@@ -53,7 +53,7 @@ proposal for the maintainers, who decide what a release holds. Ranked:
 | 4 | DirectQuery compared with Desktop; the visuals that still read rows grouped at the source | G10 (P1) | 3–10 | DAX and M engine; Data sources | a Desktop session |
 | 5 | Reader states observed in Desktop: summarized and cross-report drillthrough; highlights compared | G51 (P1), G29 | 15–45 | Features (viewer) | a Desktop session |
 | 6 | Options that change results: relationships imported and updated from a source compared with Desktop | G106 | 3–10 | DAX and M engine; File formats | |
-| 7 | Power Query interoperability: what Desktop's dialogs write when they change a step; Combine files; a PBIX's refresh flag and schema only on an untyped column | G67, G130 | 20–60 | Data sources; File formats | a Desktop session |
+| 7 | Power Query interoperability: what Desktop's dialogs write when they change a step; BIcraft's Combine files opened there; a PBIX's refresh flag and schema only on an untyped column | G67, G130 | 20–60 | Data sources; File formats | a Desktop session |
 | 8 | More connectors by weight: Teradata, Sybase, Oracle's wallets and large objects, Denodo once its facts are known | G21 | 30–60 | Data sources and refresh | test servers |
 | 9 | DAX leftovers: visual calculations compared with Desktop's drawing, several roles' blank rows | G71, G65 | 20–55 | DAX and M engine | |
 | 10 | Model and page authoring left: field parameter and group forms Desktop writes, page duplicate compared | G64, G75, G129 | 10–40 | Features | a Desktop session |

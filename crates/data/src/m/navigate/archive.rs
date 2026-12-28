@@ -325,7 +325,7 @@ fn last_part(name: &str) -> &str {
 }
 
 /// The items of a file taken out by the expression `binary`, which starts with `head`, as the Navigator lists a file of its kind.
-fn items_of(
+pub(super) fn items_of(
     binary: &str,
     file: &str,
     head: &[u8],

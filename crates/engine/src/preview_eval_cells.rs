@@ -45,6 +45,10 @@ use super::super::{
     rank_among, reads_data, strictly_equal, timed_out, to_date_args, truth, window,
 };
 use crate::preview::limit;
+#[path = "preview_eval_absent.rs"]
+pub(in crate::preview::general) mod absent;
+#[path = "preview_eval_ahead.rs"]
+pub(in crate::preview::general) mod ahead;
 #[path = "preview_eval_cellrows.rs"]
 pub(in crate::preview::general) mod cellrows;
 #[path = "preview_eval_members.rs"]
@@ -56,7 +60,7 @@ pub(in crate::preview::general) mod percell;
 #[path = "preview_eval_periods.rs"]
 pub(in crate::preview::general) mod periods;
 #[path = "preview_eval_rowaxes.rs"]
-mod rowaxes;
+pub(in crate::preview::general) mod rowaxes;
 #[path = "preview_eval_spans.rs"]
 pub(in crate::preview::general) mod spans;
 #[path = "preview_eval_sweep.rs"]
@@ -857,6 +861,10 @@ impl Engine<'_, '_> {
                     Err(Halt::Leave) => {}
                     r => return r,
                 }
+                match self.upto_node(args, at, cells) {
+                    Err(Halt::Leave) => {}
+                    r => return r,
+                }
                 match self.calc_of(e.clone(), at, cells) {
                     Err(Halt::Leave) => self.within_node(e, at, cells),
                     // (a scan for each of many contexts, where one may serve them all)
@@ -914,6 +922,10 @@ impl Engine<'_, '_> {
         at: &At,
         cells: &mut Cells<'_>,
     ) -> Done<Node> {
+        match self.absent_node(up, args, at, cells) {
+            Err(Halt::Leave) => {}
+            r => return r,
+        }
         match self.iterated(e, at, cells) {
             Err(Halt::Leave) => {}
             r => return r,
@@ -923,6 +935,10 @@ impl Engine<'_, '_> {
             r => return r,
         }
         match self.span_node(up, args, at, cells) {
+            Err(Halt::Leave) => {}
+            r => return r,
+        }
+        match self.ahead_node(up, args, at, cells) {
             Err(Halt::Leave) => {}
             r => return r,
         }
@@ -1004,10 +1020,20 @@ impl Engine<'_, '_> {
     fn leaf(&mut self, agg: Agg, c: ColId, at: &At, cells: &mut Cells<'_>) -> Done<Node> {
         let lean = self.lean_level(&at.level, self.col_table(c)?)?;
         let level = lean.as_ref().unwrap_or(&at.level);
+        // (no other measure, under another filter, would read that scan)
+        let alone = self.one_filter
+            && level.parts == 1
+            && !level.axes.is_empty()
+            && (agg != Agg::CountRows || self.rows_counted_alone(self.col_table(c)?, level)?);
         let shared = level.parts > 1
-            || cells.combos.len() < FEW_CELLS
+            || cells.combos.len() < FEW_CELLS && !alone
             || self.other_filters(self.col_table(c)?, level)?;
         let shared = shared && !self.few_rows_known(&level.fc, self.col_table(c)?)?;
+        // (one made for the days of a period under these filters holds the sums by month too)
+        let shared = shared && {
+            let axes: Vec<ColId> = level.axes.iter().map(|(c, _)| *c).collect();
+            axes.is_empty() || !self.kept_finer((agg, c), &level.fc, &axes)?
+        };
         if shared && let Some(f) = self.folded(agg, c, level, cells)? {
             self.hold(&f.entry, cells)?;
             hit(false);
@@ -1034,6 +1060,29 @@ impl Engine<'_, '_> {
             return Err(Halt::Leave);
         }
         Ok(())
+    }
+
+    /// Whether the rows of `t` in the cells of `level` cost less to count under its filters than grouped by their columns
+    /// too: the filters are on columns of `t`, or its rows follow the cells (sales in the order of their days), a block
+    /// of them being counted at once. A filter of a dimension otherwise spares no value, and its codes are met all over the key.
+    fn rows_counted_alone(&mut self, t: TabId, level: &Level) -> Done<bool> {
+        let reach = self.reach(&level.fc, t)?;
+        let reaches = |of: TabId| reach.get(of).copied().unwrap_or(true);
+        if level.fc.filters.iter().all(|f| f.table == t || !reaches(f.table)) {
+            return Ok(true);
+        }
+        for (g, _) in &level.axes {
+            let Some(l) = self.group_lut(&level.fc, t, *g)? else {
+                return Ok(false);
+            };
+            let d = self.col(l.reads())?;
+            // (segments read on demand are not read for this)
+            let in_runs = |p: &scan::Packed| !p.is_lazy() && p.run_rows() >= p.rows() / 2;
+            if !d.codes.col_packed().is_some_and(in_runs) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether a filter of `level` on few codes of a column is one of several met there
@@ -1092,6 +1141,11 @@ impl Engine<'_, '_> {
             .into_iter()
             .partition(|(g, _, _, _)| own.iter().any(|(o, _)| o == g));
         base.extend(same.into_iter().flat_map(|(_, _, _, fs)| fs));
+        if matches!(agg, Agg::Distinct | Agg::DistinctNoBlank) {
+            self.conditions_apart(t, (n, d.values.len(), own_groups), &mut keys, &mut base)?;
+        }
+        let groups: Vec<ColId> = own.iter().map(|(g, _)| *g).collect();
+        self.keep_as_filters((agg, c), fc, &groups, &mut keys, &mut base)?;
         let per_group = Self::group_bytes(agg, d.values.len());
         loop {
             let groups = keys
@@ -1321,6 +1375,10 @@ impl Engine<'_, '_> {
                 r => return r,
             }
             match self.running_node(args, at, cells) {
+                Err(Halt::Leave) => {}
+                r => return r,
+            }
+            match self.upto_node(args, at, cells) {
                 Err(Halt::Leave) => {}
                 r => return r,
             }
@@ -1722,16 +1780,13 @@ impl Engine<'_, '_> {
                     let part = self.calc_part(c, cells, i)?;
                     *c.parts.get_mut(k).ok_or(Halt::Leave)? = Some(part);
                 }
-                let bounds = match &mut c.bounds {
-                    Some(b) => Some(self.bounds_of(b, cells, i)?),
-                    None => None,
-                };
-                match c.parts.get_mut(k) {
-                    Some(Some(Node::Within(w, own))) if bounds.is_some() => {
+                match (c.parts.get_mut(k), &mut c.bounds) {
+                    (Some(Some(Node::Within(w, own))), Some(b)) => {
                         let (w, own) = (Rc::clone(w), own.clone());
-                        self.within_value(&w, cells, i, [own, bounds])?
+                        let bounds = self.bounds_of(b, cells, i)?;
+                        self.within_value(&w, cells, i, [own, Some(bounds)])?
                     }
-                    Some(Some(part)) => self.cell(part, cells, i)?,
+                    (Some(Some(part)), _) => self.cell(part, cells, i)?,
                     _ => return Err(Halt::Leave),
                 }
             }
@@ -1871,6 +1926,8 @@ impl Engine<'_, '_> {
                 };
                 self.scalar(&p.e, &s)?
             }
+            // (its variables were the limits of a value computed for every cell: [`within`])
+            Node::Let(_, body) if within::told(body) => self.cell(body, cells, i)?,
             Node::Let(slots, body) => {
                 for (k, x) in slots {
                     let v = self.cell(x, cells, i)?;

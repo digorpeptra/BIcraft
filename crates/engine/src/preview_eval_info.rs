@@ -827,18 +827,18 @@ impl Engine<'_, '_> {
             own: self.ctx.own().map(|o| {
                 let times = crate::refresh::TableTimes::of(&o.snapshot);
                 let time = |t: &str| parse_date_text(times.get(t).trim_end_matches('Z'));
-                o.snapshot
-                    .tables
-                    .iter()
-                    .map(|t| (t.name.clone(), time(&t.name)))
-                    .collect()
+                let kept =
+                    |t: &bicraft_model::Table| Some((t.name.clone(), time(&self.ctx.kept(&t.name)?.stored)));
+                self.model.tables.iter().filter_map(kept).collect()
             }),
             ranges: self.ctx.own().map_or_else(Vec::new, |o| {
                 self.model
                     .tables
                     .iter()
-                    .filter(|t| o.fresh(self.model, t).is_some())
-                    .filter_map(|t| Some((t.name.clone(), o.ranges(t)?)))
+                    .filter_map(|t| {
+                        let kept = self.ctx.kept(&t.name)?;
+                        Some((t.name.clone(), o.ranges_of(&kept.stored)?))
+                    })
                     .collect()
             }),
         };

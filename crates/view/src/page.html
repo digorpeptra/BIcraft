@@ -2708,7 +2708,10 @@ function monthNames(loc) {
 }
 const CUL = new Map();
 function culNames(loc) {
-  let c = CUL.get(loc);
+  // the model's own days and months, as the engine writes them (`model.date_names`)
+  const model = obj(S.snap && S.snap.model), names = locOf(model.culture) === loc ? obj(model.date_names) : {};
+  const key = names.days ? '*' + loc : loc;
+  let c = CUL.get(key);
   if (c) return c;
   const mk = (o, k) => { try { return new Intl.DateTimeFormat(loc, Object.assign({ timeZone: 'UTC' }, o)); } catch (e) { return new Intl.DateTimeFormat('en-US', Object.assign({ timeZone: 'UTC' }, o)); } };
   const part = (f, d, t) => { try { const x = f.formatToParts(d).find(p => p.type === t); return x ? x.value : ''; } catch (e) { return ''; } };
@@ -2716,8 +2719,10 @@ function culNames(loc) {
   const days = o => Array.from({ length: 7 }, (_, k) => mk(o).format(new Date(Date.UTC(2025, 0, 5 + k))));
   c = { m: months({ month: 'long' }), mg: months({ month: 'long' }, true), ma: monthNames(loc).fmt, mag: monthNames(loc).day,
     d: days({ weekday: 'long' }), da: days({ weekday: 'short' }) };
+  const own = (k, n, has) => arr(names[k]).length === n && names[k].every(x => typeof x === 'string') ? names[k] : has;
+  Object.assign(c, { m: own('months', 12, c.m), mg: own('months_genitive', 12, c.mg), d: own('days', 7, c.d), da: own('days_abbr', 7, c.da) });
   if (CUL.size > 20) CUL.clear();
-  CUL.set(loc, c);
+  CUL.set(key, c);
   return c;
 }
 // AM/PM designators of the cultures bicraft-locale knows (its data.rs; the `AMPM` date token prints
@@ -5672,7 +5677,8 @@ const KPI_FLUENT2 = { value: 28, goal: 16.8, dy: 23 };
 // 59.7 px centred at 0.519 of the height, raised above a goal, moved left by half the status
 // icon), a check mark or "!" after it, and the goal as two runs centred together.
 function kpiChart(ds, box, F, ctx, v) {
-  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: MAX_SCROLLED_CATEGORIES });
+  // (every step it is given, parts.rs: its value is that of the last one)
+  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: 30000 });
   const se = cd.series[0];
   if (!se) return blankVisual(box, ctx, v, null);
   const P = plane(box.w, box.h);
@@ -5683,7 +5689,8 @@ function kpiChart(ds, box, F, ctx, v) {
   const gi = ds.cols.findIndex(c => c.rc === 'goal');
   let goal = null;
   if (gi >= 0) for (let k = ds.rows.length - 1; k >= 0; k--) { const x = ds.rows[k][gi]; if (finite(x)) { goal = x; goalRow = ds.rows[k]; break; } }
-  const status = goal != null && value != null ? value >= goal : null;
+  const low = obj(F.raw.kpi).low_is_good === true;
+  const status = goal != null && value != null ? (low ? value <= goal : value >= goal) : null;
   const color = status === true ? ctx.good : status === false ? ctx.kpiBad : ctx.fg, alpha = status == null ? 0.15 : 0.2;
   const px = ctx.fluent2 ? KPI_FLUENT2.goal : 10.67, gwt = ctx.fluent2 ? 400 : 600, n = se.vals.length;
   const pts = se.vals.map((x, i) => [i, x]).filter(p => p[1] != null);

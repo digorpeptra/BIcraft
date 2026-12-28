@@ -24,13 +24,33 @@
 //! - **unseen** (only when named in `--parts`): the drawn models and questions of
 //!   `engine-bench unseen` ([`unseen`]).
 //!
+//! `set` measures one set of data whole, a drawn seed or a real one, loading and memory counted beside
+//! the questions ([`whole`]); `join` makes one table of the sets of one machine or several ([`grand`]);
+//! `grown` says what a larger size costs ([`large`]), `shared` asks for several people at once ([`shared`]).
+//!
 //! A time counts only when the system's answer is the one most systems gave ([`agreeing`]).
 //! Linux only: the page cache is emptied with `dd` and peak memory is read from `/proc`.
 //!
 //! Role: measure query table (cli)
 
+#[path = "open_bench/added.rs"]
+mod added;
+#[path = "open_bench/cold.rs"]
+mod cold;
+#[path = "open_bench/composed.rs"]
+mod composed;
+#[path = "open_bench/database.rs"]
+mod database;
+#[path = "open_bench/grand.rs"]
+mod grand;
+#[path = "open_bench/large.rs"]
+mod large;
+#[path = "open_bench/shared.rs"]
+mod shared;
 #[path = "open_bench/unseen.rs"]
 mod unseen;
+#[path = "open_bench/whole.rs"]
+mod whole;
 
 use std::cmp::Reverse;
 use std::fmt::Write as _;
@@ -53,14 +73,61 @@ usage: cargo xtask open-bench <step>   (Linux; oracles/open-bench/RESULTS.md)
                                   processors every system may use; --base: the bicraft-cli and
                                   xtask (--features bench) of an earlier version, one more column
   all --work DIR --parts unseen --seed S [--rows N,N] [--runs 5] [--threads N] [--only K1,K2]
-      [--timeout-ms 30000] [--memory-mb 3000] [--keep] [--dates] [--base DIR]
-      [--bin EXE] [--rivals duckdb,datafusion,polars]
+      [--timeout-ms 30000] [--memory-mb 3000] [--keep] [--dates | --lists] [--base DIR]
+      [--bin EXE] [--rivals duckdb,datafusion,polars] [--cores 1,2,4 [--seen 4]]
                                   the drawn models of engine-bench unseen and their questions, asked
                                   of every engine, or of DuckDB and those of --rivals; goes on where it
                                   stopped; alone in --parts;
                                   --dates: questions of measures over other days instead;
-                                  --bin: a release bicraft-cli built already
-  report --work DIR               DIR/report.md again from DIR/r*/results*.json";
+                                  --lists: the lists of rows of a fact alone (DIR/lists-tN);
+                                  --bin: a release bicraft-cli built already;
+                                  --cores: each model asked again with these numbers of threads and
+                                  as many processors, or --seen of them (DIR/cores-tN; the tables are
+                                  written by oracles/open-bench/cores.py)
+  report --work DIR               DIR/report.md again from DIR/r*/results*.json
+  set --work DIR --set SEED|weather|scenes|flights [--rows 10000000] [--sample N]
+      [--threads N] [--only K1,K2] [--timeout-ms 30000] [--bin EXE] [--every-text-twice]
+      [--questions all|older|new|composed [--seed S]] [--drop-data] [--pieces]
+      [--files-only]
+                                  one set whole, everything counted (METHOD.md): loading, memory, every
+                                  model and question, each engine's own file; results in
+                                  DIR/sets/<set>, one file for each model; goes on where it stopped.
+                                  --files-only: makes the files, load.json and ask.json of each model for
+                                  the example import_bench of bicraft-engine, and measures nothing.
+                                  A set stays whole on one machine; several sets go to several alike.
+                                  --sample: one row of a real set's facts in N; its data are kept in
+                                  DIR/data for the next build of the engine, unless --drop-data.
+                                  --questions: of a drawn seed, the older ones (sixteen models), the
+                                  forms added since (METHOD.md, rules 41 to 46), or both, the default;
+                                  the older ones open each file cold for one question, not three.
+                                  composed: twenty questions a model put together from pieces (COMPOSED.md), no form
+                                  known beforehand, over a drawn set or, with a --seed, `scenes`; no file is made or opened for them
+                                  On 4 cores expect some 40 minutes for a seed at 10 M rows and the
+                                  older questions, 100 for the added ones, 130 for both, its files made
+                                  (6 minutes of them), 5 for `scenes`; at 100,000 rows 4 for the older
+                                  ones, 11 for the added
+                                  From 40 M rows on, name the models with --only: their files are made by
+                                  pieces (--pieces: at any size), the older questions are asked unless
+                                  --questions says otherwise, two rounds are run, three where two engines are near.
+                                  Three models at 100 M rows: 50 minutes on 4 cores, 15 GB of disk
+  grown DIR/sets/S-10000000 DIR/sets/S-100000000
+                                  how much longer each engine takes at the larger size of a seed
+  shared --work DIR --set SEED|weather|scenes|flights --only K1,K2 [--rows 10000000] [--sample N]
+      [--askers 1,4,16] [--seconds 20] [--threads N] [--bin EXE] [--before EXE]
+                                  several askers at once, one engine after the other, each through the same
+                                  questions in an order of its own; results in DIR/shared/<set>.
+                                  Three models: 20 minutes.
+                                  --before: an earlier bicraft-cli in the rivals' place, the two by turns;
+                                  results in DIR/shared-before/<set>
+  cold --work DIR --set SEED [--rows 10000000] [--only K1,K2] [--threads N] [--bin EXE]
+                                  the files of a set opened cold alone (METHOD.md, rules 41 to 43); results in
+                                  DIR/cold/<set>, the engines' own files kept beside the data for the next build
+  database --work DIR --set SEED|weather --only K1,K2 [--rows N] [--sample N] [--port 55432] [--server-data DIR]
+                                  the same tables loaded from a PostgreSQL server that the run makes and starts on this machine
+                                  (its package installed, run as root), results in DIR/sets/<set>/database
+  join DIR/sets/A DIR/sets/B ... [--out FILE] [--partial]
+                                  the table of everything; refuses sets of unlike machines, builds,
+                                  engines, harness or settings, and a set not measured to its end";
 
 /// The queries (`xtask/engine-bench/queries.json`) every side expresses, with a short name.
 const QUERIES: &[(&str, &str)] = &[
@@ -132,6 +199,49 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     match a.first().copied() {
         Some("all" | "one" | "loads") if !cfg!(target_os = "linux") => {
             Err("open-bench measures on Linux only (page cache, /proc)".into())
+        }
+        Some("set" | "shared" | "cold" | "database") if !cfg!(target_os = "linux") => {
+            Err("open-bench measures on Linux only (page cache, /proc)".into())
+        }
+        // (the data of ten million rows are written by this program: an hour unoptimised)
+        Some("set" | "shared" | "cold" | "database") if cfg!(debug_assertions) => {
+            let mut c = crate::cargo();
+            c.args(["run", "--release", "--quiet", "-p", "xtask", "--", "open-bench"]);
+            c.args(args);
+            crate::run(c, "cargo run --release -p xtask -- open-bench")
+        }
+        Some("set") => set(&a),
+        Some("shared") => several(&a),
+        Some("cold") => {
+            print!("{}", whole_set(&a)?.run_cold()?);
+            Ok(())
+        }
+        Some("database") => from_database(&a),
+        Some("grown") => match a.get(1..) {
+            Some([small, large]) => {
+                print!("{}", large::report(small, large)?);
+                Ok(())
+            }
+            _ => Err(USAGE.into()),
+        },
+        Some("join") => {
+            let mut rest = a.get(1..).unwrap_or(&[]).iter();
+            let (mut dirs, mut out, mut partial) = (Vec::new(), None, false);
+            while let Some(arg) = rest.next() {
+                match *arg {
+                    "--out" => out = rest.next(),
+                    "--partial" => partial = true,
+                    dir => dirs.push(dir),
+                }
+            }
+            let md = grand::join(&dirs, partial)?;
+            match out {
+                Some(file) => crate::engine_bench::write(Path::new(file), &md),
+                None => {
+                    print!("{md}");
+                    Ok(())
+                }
+            }
         }
         // (the drawn questions of a binary built already need no crate of the workspace)
         Some("all" | "one" | "loads") if !cfg!(feature = "bench") && opt(&a, "--bin").is_none() => {
@@ -280,6 +390,178 @@ fn all(a: &[&str]) -> Result<(), String> {
     write_report(&bench.work)
 }
 
+/// `open-bench set`.
+fn set(a: &[&str]) -> Result<(), String> {
+    let out = whole_set(a)?.run()?;
+    eprintln!("cargo xtask open-bench join {}", out.display());
+    Ok(())
+}
+
+/// `open-bench shared`.
+fn several(a: &[&str]) -> Result<(), String> {
+    let count = |n: &str| n.trim().parse().map_err(|e| format!("--askers {n}: {e}"));
+    let askers = match opt(a, "--askers") {
+        Some(all) => all.split(',').map(count).collect::<Result<Vec<usize>, _>>()?,
+        None => shared::ASKERS.to_vec(),
+    };
+    if askers.iter().any(|n| !(1..=60).contains(n)) {
+        return Err("--askers: from 1 to 60".into());
+    }
+    let shared = shared::Shared {
+        askers,
+        time: Duration::from_secs(num(a, "--seconds")?.unwrap_or(20).max(1)),
+        before: opt(a, "--before").map(PathBuf::from),
+        whole: whole_set(a)?,
+    };
+    print!("{}", shared::report(&shared.run()?)?);
+    Ok(())
+}
+
+/// `open-bench database`.
+fn from_database(a: &[&str]) -> Result<(), String> {
+    let port = num(a, "--port")?.unwrap_or(55_432);
+    let d = database::Database {
+        port: u16::try_from(port).map_err(|e| format!("--port: {e}"))?,
+        data: PathBuf::from(opt(a, "--server-data").unwrap_or("/var/lib/postgresql/open-bench")),
+        whole: whole_set(a)?,
+    };
+    print!("{}", database::report(&[&d.run()?.display().to_string()])?);
+    Ok(())
+}
+
+/// The set that the options name, its engines ready.
+fn whole_set(a: &[&str]) -> Result<whole::Whole, String> {
+    let work = work_dir(a)?;
+    let of = whole::Of::parse(opt(a, "--set").ok_or("--set SEED, weather, scenes or flights is required")?)?;
+    let bin = match opt(a, "--bin") {
+        Some(bin) => PathBuf::from(bin),
+        None => {
+            crate::run_cargo(&["build", "--release", "-p", "bicraft-cli"])?;
+            let xtask = std::env::current_exe().map_err(|e| e.to_string())?;
+            xtask.with_file_name("bicraft-cli")
+        }
+    };
+    let bench = Bench {
+        own: vec![Own {
+            name: BICRAFT,
+            bin,
+            xtask: PathBuf::new(),
+            pbix: PBIX,
+        }],
+        work,
+        runs: whole::ROUNDS.0,
+    };
+    bench.setup_rivals()?;
+    if let Some(n) = num(a, "--threads")? {
+        pin(usize::try_from(n).map_err(|e| e.to_string())?)?;
+    }
+    let mut plan = bench.unseen(&["--seed", "0"])?;
+    plan.only = opt(a, "--only")
+        .map(|s| s.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
+    plan.timeout = Duration::from_millis(num(a, "--timeout-ms")?.unwrap_or(30_000));
+    let every_text_twice = a.contains(&"--every-text-twice");
+    let rows = num(a, "--rows")?.unwrap_or(10_000_000);
+    // (a hundred million rows and several askers have the thirty questions they were measured with)
+    let shared = a.first() == Some(&"shared");
+    let default = if shared || large::is(rows) { "older" } else { "all" };
+    let asked = added::Asked::parse(opt(a, "--questions").unwrap_or(default))?;
+
+    let mut versions = bench.driver(&["versions"])?;
+    versions[BICRAFT] = json!(command_text(&plan.bin, &["--version"]));
+    let machine = machine();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    let (harness, data) = harness(&plan.scripts)?;
+    let about = json!({
+        "cpu": machine["cpu"], "threads": machine["threads"], "memory_gb": (whole::memory_mb() / 1024.0).round(),
+        "machine_id": boot.trim(), "machine": machine, "versions": versions, "harness": harness, "data": data,
+        "settings": {"rounds": [whole::ROUNDS.0, whole::ROUNDS.1], "timeout_ms": plan.timeout.as_millis(), "every_text_twice": every_text_twice,
+            "questions": asked.name()},
+        "disk": cold::probe(&plan)?,
+    });
+    let files_only = a.contains(&"--files-only");
+    if !files_only {
+        let state = crate::bench::wait_quiet(Duration::from_secs(300))
+            .unwrap_or_else(|why| format!("BUSY MACHINE: {why}"));
+        eprintln!("{state}");
+        if large::is(rows) {
+            large::end_alone()?;
+        }
+    }
+    let real = matches!(of, whole::Of::Real(_));
+    Ok(whole::Whole {
+        plan,
+        of,
+        rows,
+        sample: num(a, "--sample")?.unwrap_or(1).max(1),
+        asked,
+        compose_seed: match (asked, num(a, "--seed")?) {
+            (_, Some(seed)) => seed,
+            (added::Asked::Composed, None) if real => {
+                return Err("--questions composed over a real set needs --seed".into());
+            }
+            _ => 0,
+        },
+        every_text_twice,
+        drop_data: a.contains(&"--drop-data"),
+        files_only,
+        pieces: a.contains(&"--pieces"),
+        about,
+    })
+}
+
+/// What says that two programs measure alike, and that they make the same data: the sums of their sources
+/// and scripts.
+fn harness(scripts: &Path) -> Result<(String, String), String> {
+    let read = |names: &[&str]| -> Result<String, String> {
+        let one = |n: &&str| std::fs::read_to_string(scripts.join(n)).map_err(|e| format!("{n}: {e}"));
+        names.iter().map(one).collect()
+    };
+    let sum = |texts: &[&str]| {
+        let bytes = texts.iter().flat_map(|t| t.bytes()).filter(|b| *b != b'\r');
+        let fnv = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        format!("{:016x}", bytes.fold(0xcbf2_9ce4_8422_2325, fnv))
+    };
+    let models = include_str!("engine_unseen/models.rs");
+    let ours = [
+        include_str!("open_bench.rs"),
+        include_str!("open_bench/unseen.rs"),
+        include_str!("open_bench/whole.rs"),
+        include_str!("open_bench/added.rs"),
+        include_str!("open_bench/cold.rs"),
+        include_str!("open_bench/large.rs"),
+        include_str!("engine_unseen/asks.rs"),
+        include_str!("engine_unseen/forms.rs"),
+        include_str!("engine_unseen/compose.rs"),
+        include_str!("engine_unseen/compose_sql.rs"),
+        include_str!("engine_unseen/ground.rs"),
+        include_str!("engine_unseen/sql.rs"),
+        include_str!("engine_unseen/forms_sql.rs"),
+        models,
+    ];
+    let real = [
+        "real.py",
+        "real/weather.txt",
+        "real/scenes.txt",
+        "real/flights.txt",
+    ];
+    let theirs = read(&["unseen.py", "driver.py", "pagecache.py", "requirements.txt"])? + &read(&real)?;
+    // (the rest of these scripts asks the engines: the files stay good when it changes)
+    let made: String = ["unseen.py", "real.py"]
+        .iter()
+        .map(|n| {
+            Ok(read(&[n])?
+                .split("# --- end of what makes the files")
+                .next()
+                .unwrap_or("")
+                .to_string())
+        })
+        .collect::<Result<_, String>>()?;
+    let mut all = ours.to_vec();
+    all.push(&theirs);
+    Ok((sum(&all), sum(&[models, &made])))
+}
+
 fn command_text(program: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new(program).args(args).output().ok()?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -287,6 +569,26 @@ fn command_text(program: &Path, args: &[&str]) -> Option<String> {
 
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
+/// The numbers of threads of `--cores`, each with the processors its engines see (`--seen`, else as
+/// many).
+fn cores(a: &[&str]) -> Result<Vec<(usize, usize)>, String> {
+    let all = threads();
+    let seen = num(a, "--seen")?;
+    let mut found = Vec::new();
+    for n in opt(a, "--cores").into_iter().flat_map(|t| t.split(',')) {
+        let threads: usize = n.trim().parse().map_err(|e| format!("--cores {n}: {e}"))?;
+        let seen = match seen {
+            Some(s) => usize::try_from(s).map_err(|e| e.to_string())?,
+            None => threads,
+        };
+        if threads == 0 || seen < threads || seen > all {
+            return Err(format!("--cores {n}, {seen} processors: this machine has {all}"));
+        }
+        found.push((threads, seen));
+    }
+    Ok(found)
 }
 
 /// Keeps this process, and every process it starts, on the last `n` processors.
@@ -490,12 +792,17 @@ impl Bench {
             seed: num(a, "--seed")?.ok_or("--parts unseen: --seed is required")?,
             runs: self.runs,
             threads: threads(),
+            cores: cores(a)?,
+            seen: None,
             only: only.unwrap_or_default(),
             timeout: Duration::from_millis(num(a, "--timeout-ms")?.unwrap_or(30_000)),
             keep: a.contains(&"--keep"),
             dates: a.contains(&"--dates"),
+            lists: a.contains(&"--lists"),
             base: self.own.get(1).map(|o| o.bin.clone()),
             memory: num(a, "--memory-mb")?.unwrap_or(3_000).saturating_mul(1 << 20),
+            helper: "unseen.py",
+            env: Vec::new(),
         })
     }
 
@@ -1359,6 +1666,27 @@ impl Sums {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engines_are_never_told_more_threads_than_the_processors_they_see() {
+        let all = threads();
+        let past = all.saturating_add(1).to_string();
+        assert_eq!(cores(&["--cores", "1"]), Ok(vec![(1, 1)]));
+        assert_eq!(
+            cores(&["--cores", "1", "--seen", &all.to_string()]),
+            Ok(vec![(1, all)])
+        );
+        assert_eq!(cores(&["--seed", "7"]), Ok(Vec::new()));
+        for refused in [
+            vec!["--cores", "2", "--seen", "1"],
+            vec!["--cores", "0"],
+            vec!["--cores", "1,x"],
+            vec!["--cores", past.as_str()],
+            vec!["--cores", "1", "--seen", past.as_str()],
+        ] {
+            assert!(cores(&refused).is_err(), "{refused:?}");
+        }
+    }
 
     #[test]
     fn answers_are_the_same_up_to_the_rounding_of_doubles_only() {

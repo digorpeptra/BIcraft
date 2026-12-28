@@ -7,14 +7,17 @@
 //! or, in portable mode, a `data` folder next to the executable ([`Placement`]).
 //!
 //! And it makes the temporary folders BIcraft works in ([`scratch`]), and writes files so that a
-//! crash or a full disk leaves the old ones ([`files`], [`changes`]), within the time ([`deadline`])
+//! crash or a full disk leaves the old ones ([`files`], [`changes`]), what they hold set aside on the disk
+//! while they are made ([`aside`]), within the time ([`deadline`])
 //! and the room ([`quota`]) a server gives. [`names`] says which names are one file, and which are none.
+//! It starts the threads nobody waits for ([`threads`]).
 //!
 //! With the feature `authority`, it reads the authorities of the user's organization for every TLS
 //! client ([`authority`]), which send their requests through the proxy the network needs ([`proxy`]).
 //!
 //! A foundation crate: no workspace dependency, usable by every layer (`cargo xtask layers`).
 
+pub mod aside;
 #[cfg(feature = "authority")]
 pub mod authority;
 pub mod changes;
@@ -24,6 +27,7 @@ pub mod names;
 pub mod proxy;
 pub mod quota;
 pub mod scratch;
+pub mod threads;
 pub mod timings;
 
 use std::env::VarError;

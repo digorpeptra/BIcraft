@@ -1142,7 +1142,8 @@ fn details_of_the_facts_are_listed_from_their_codes() {
     let mut sh = shape("missing", 2_000);
     (sh.products, sh.customers, sh.stores) = (60, 90, 7);
     let mut s = retail(&sh);
-    let tops = || GROUPING_TOPS.with(std::cell::Cell::get);
+    // (by the groups' codes, or by the first rows of the facts alone)
+    let tops = || GROUPING_TOPS.with(std::cell::Cell::get) + super::storage::rowlist::rowlist_hits();
     let of = |n: usize, by: &str, keys: &str| format!("EVALUATE TOPN({n}, SUMMARIZE(Sales, {by}), {keys})");
     let with = |rows: &str, keys: &str| {
         format!(

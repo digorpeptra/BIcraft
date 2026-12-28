@@ -27,7 +27,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -39,6 +39,7 @@ use bicraft_locale::collation::{self, TextOrder};
 use bicraft_locale::{Locale, calendar};
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_report::{FieldRef, Visual};
+use bicraft_scan::pool::Once as _;
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
@@ -138,7 +139,7 @@ fn max_time() -> Duration {
 /// what visuals show must not see a busy machine's refusals (`cargo xtask ci` sets it).
 fn visual_time() -> Duration {
     static SET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *SET.get_or_init(|| {
+    *SET.once(|| {
         bicraft_env::var("BICRAFT_VISUAL_SECONDS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -640,7 +641,7 @@ pub(super) fn whole_pair(a: &V, b: &V, is: impl FnMut(bool) -> Option<bool>) -> 
     whole_operands(a, b, is).then_some(both)
 }
 
-/// Whether `a op b` adds a Currency and a decimal number, which gives a double, where the value (a
+/// Whether `a op b` adds a Currency and a decimal number or a date, which gives a double, where the value (a
 /// blank, or no fraction) would pass for a whole number, which gives a Currency
 /// (docs/formats/dax-functions.md, "Currency arithmetic"). `of`: see [`arith`].
 fn currency_with_decimal(op: &str, a: &V, b: &V, mut of: impl FnMut(bool) -> Option<Kind>) -> bool {
@@ -649,7 +650,7 @@ fn currency_with_decimal(op: &str, a: &V, b: &V, mut of: impl FnMut(bool) -> Opt
         ("+" | "-", V::Cur(_), V::Num(_) | V::Whole(_) | V::Blank) => false,
         _ => return false,
     };
-    of(left) == Some(Kind::Real)
+    matches!(of(left), Some(Kind::Real | Kind::Date))
 }
 
 /// `a op b`; `of(left)` tells the type of a side by its expression (`None`: not known, and its
@@ -663,6 +664,14 @@ pub(super) fn arith(op: &str, a: &V, b: &V, mut of: impl FnMut(bool) -> Option<K
         "+" | "-" if number(a) && b.is_blank() && of(false) == Some(Kind::Currency) => (a, &zero),
         _ => (a, b),
     };
+    // a blank date plus or minus a number is a date, as those of the other rows: 0 is 1899-12-30
+    let moves = |v: &V| number(v) || matches!(v, V::Cur(_));
+    if matches!(op, "+" | "-") && a.is_blank() && moves(b) && of(true) == Some(Kind::Date) {
+        return double_arith(op, &V::Date(0.0), b);
+    }
+    if op == "+" && moves(a) && b.is_blank() && of(false) == Some(Kind::Date) {
+        return double_arith(op, a, &V::Date(0.0));
+    }
     if !currency_with_decimal(op, a, b, &mut of)
         && let Some(v) = currency_arith(op, a, b)?
     {
@@ -1109,6 +1118,17 @@ impl Combos {
         Combos::with_capacity(width, 0)
     }
 
+    /// `len` combinations of `width` codes held elsewhere too, and the group of each.
+    fn shared(width: usize, len: usize, codes: &Arc<Vec<u32>>, numbers: storage::Numbers) -> Combos {
+        Combos {
+            width,
+            len,
+            codes: ListCodes::Kept(Arc::clone(codes)),
+            charge: Default::default(),
+            numbers: Some(numbers),
+        }
+    }
+
     fn with_capacity(width: usize, n: usize) -> Combos {
         Combos {
             width,
@@ -1233,11 +1253,11 @@ impl Default for ListCodes {
     }
 }
 
-/// Columns added to the rows of a model table (`ADDCOLUMNS`): one row of values per row.
+/// Columns added to the rows of a model table (`ADDCOLUMNS`).
 #[derive(Debug)]
 struct Ext {
     cols: Cols,
-    vals: Vec<Vec<V>>,
+    vals: Tuples,
 }
 
 /// A table value.
@@ -1415,8 +1435,8 @@ struct Link {
     to: TabId,
     /// The relationships followed from the filter's table to `to`.
     hops: Vec<usize>,
-    /// The row of `to` each row reached, or [`NONE`].
-    rows: Vec<u32>,
+    /// The row of `to` each row reached, or [`NONE`]: what `hops` tell, read when others are followed.
+    rows: std::sync::OnceLock<Vec<u32>>,
     /// `to`'s columns: removing all of them drops the link.
     cols: Vec<ColId>,
     /// Its content hash ([`Engine::filter_fp`]), once computed.
@@ -1654,8 +1674,10 @@ struct Engine<'c, 'a> {
     /// Data types of columns that are not in the model (query `COLUMN` definitions).
     col_types: HashMap<ColId, DataType>,
     /// Iterators and `SUMMARIZECOLUMNS` set the filters `ALLSELECTED` restores (their shadow
-    /// filter context), as in a DAX query; the viewer keeps the visual's outer filters instead.
+    /// filter context): asked where some measure reads them, since each iteration then makes them.
     shadow: bool,
+    /// The groups of the grouping about to be evaluated, when they are known (`preview_eval_fewrows.rs`).
+    led: Option<storage::fewrows::Led>,
     /// The model's calculation groups.
     groups: Vec<calc::CalcGroup>,
     /// The measures calculation items (or format strings) are evaluated for, innermost last.
@@ -1683,12 +1705,21 @@ struct Engine<'c, 'a> {
     slow: Vec<ColId>,
     /// The next grouped scan is read one group at a time, none added to another.
     each_alone: bool,
+    /// Every measure of the visual being evaluated reads its column under the same filters
+    /// (`preview_eval_refold.rs`): a scan by the columns these are on would serve no other.
+    one_filter: bool,
     /// The query has one value ([`Engine::one_cell`]): a filter on a column is read with the rows, not
     /// made a grouping of a scan that no other cell reads ([`Engine::filters_alone`]).
     alone: bool,
     /// Each cell reads one group of the scan being asked for: a deviation is then made from the values of the
     /// rows, not from the rows of each value ([`Engine::squares`]).
     group_a_cell: bool,
+    /// The columns of tables just imported that the question is to read as the import kept them (`preview_eval_readied.rs`).
+    put_off: Vec<Arc<super::store::WaitingColumn>>,
+    /// The columns that the list asked for shows and reads nowhere else (`preview_eval_shownrows.rs`).
+    listed: BTreeSet<ColId>,
+    /// Those it read so, and how many times (`preview_eval_batch_asread.rs`).
+    served: Vec<(ColId, usize)>,
     /// The different filters met on the rows of each small table, and on each column of many codes
     /// (content hashes, at most [`storage::ROW_FILTERS`]): once they are more, a grouped scan by the
     /// table's key or the column serves them all ([`Engine::many_filters`]).
@@ -1717,6 +1748,12 @@ struct Engine<'c, 'a> {
     /// The parts of the running `FILTER` conditions that read no row, innermost last
     /// (`preview_eval_once.rs`).
     once: Vec<once::Parts>,
+    /// The relations of window functions in order, the last asked last (`preview_eval_arranged.rs`).
+    arranged: Vec<window::arranged::Kept>,
+    /// The cells of a visual that rows show, where a window function asked for its own (the same).
+    shown: window::arranged::Cells,
+    /// The members with a row of a fact, by condition (`preview_eval_absent.rs`).
+    with_rows: storage::cells::absent::Met,
     /// The filters over fact tables met (`preview_eval_factrows.rs`).
     facts: factrows::Facts,
     /// What the rows turned into filters share (`preview_eval_onerow.rs`).
@@ -1777,6 +1814,7 @@ impl Drop for Engine<'_, '_> {
         }
         if let Some(Ok(store)) = &self.ctx.st.store {
             store.forget_blocks();
+            store.forget_joins();
         }
         // the columns this evaluation held are released: the memory budget may evict them now
         if self.ctx.st.memory.budget().is_some() {
@@ -1933,7 +1971,7 @@ fn push_row(t: &Tab, i: usize, rc: &mut Vec<RowB>) -> usize {
                 Some(e) => {
                     rc.push(RowB::Tuple {
                         cols: Arc::clone(&e.cols),
-                        vals: e.vals.get(i).cloned().unwrap_or_default(),
+                        vals: e.vals.row(i).unwrap_or_default(),
                     });
                     2
                 }
@@ -1962,10 +2000,7 @@ fn subset(t: &Tab, picked: &[usize]) -> Tab {
             ext: ext.as_ref().map(|e| {
                 Arc::new(Ext {
                     cols: Arc::clone(&e.cols),
-                    vals: picked
-                        .iter()
-                        .map(|i| e.vals.get(*i).cloned().unwrap_or_default())
-                        .collect(),
+                    vals: e.vals.subset(picked),
                 })
             }),
         },
@@ -1978,6 +2013,14 @@ fn subset(t: &Tab, picked: &[usize]) -> Tab {
 }
 
 impl<'c, 'a> Engine<'c, 'a> {
+    /// The evaluator of a visual's values: `ALLSELECTED` inside an iterator restores its rows' filters
+    /// over the visual's, as in the query Power BI sends for it.
+    fn of_visual(ctx: &'c mut Ctx<'a>) -> Self {
+        let mut eng = Engine::new(ctx);
+        eng.shadow = eng.measure_facts().allselected;
+        eng
+    }
+
     fn new(ctx: &'c mut Ctx<'a>) -> Self {
         let model: &'a SemanticModel = ctx.model;
         let reg = Registry::of_ctx(ctx);
@@ -2031,6 +2074,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             max_candidates: max_candidates(),
             col_types: HashMap::new(),
             shadow: false,
+            led: None,
             // calculation items hold parsed expressions, not shared across threads: per query
             // (a pass over the tables without calculation groups)
             groups: calc::load(model, |t, c| {
@@ -2045,8 +2089,12 @@ impl<'c, 'a> Engine<'c, 'a> {
             show_hidden_blank: false,
             slow: Vec::new(),
             each_alone: false,
+            one_filter: false,
             alone: false,
             group_a_cell: false,
+            put_off: Vec::new(),
+            listed: BTreeSet::new(),
+            served: Vec::new(),
             row_filters: HashMap::new(),
             tuple_rows: Vec::new(),
             searched: HashMap::new(),
@@ -2056,6 +2104,9 @@ impl<'c, 'a> Engine<'c, 'a> {
             cells_listed: false,
             wanted: Vec::new(),
             once: Vec::new(),
+            arranged: Vec::new(),
+            shown: Vec::new(),
+            with_rows: Vec::new(),
             facts: factrows::Facts::default(),
             one_row: onerow::Kept::default(),
             paths: HashMap::new(),
@@ -2323,6 +2374,18 @@ impl<'c, 'a> Engine<'c, 'a> {
             .collect()
     }
 
+    /// The table `t` when an import read it and some of its columns may not be ready.
+    fn waiting(&mut self, t: TabId) -> Option<&super::store::LiteralTable> {
+        // (the rows an import read are the table's from the first question on)
+        let name = &self.tabs.get(t)?.name;
+        if self.ctx.s.read_rows.hold_more_than(0, name) {
+            self.rows(t).ok()?;
+        }
+        let (_, table) = self.ctx.st.literal.get(&self.tabs.get(t)?.lower)?;
+        let table = table.as_ref().ok()?;
+        (!table.waiting.is_empty()).then_some(table)
+    }
+
     /// The column a count of the rows of `t` is asked of, any of them giving the same count: one
     /// already read, else the smallest of those its relationships are by, which a count by groups or under
     /// filters reads too, else the smallest: counting rows does not read a large column nothing else
@@ -2339,17 +2402,28 @@ impl<'c, 'a> Engine<'c, 'a> {
             Some(c) => c,
             None => {
                 let stored = self.ctx.stored(&table).ok().flatten();
+                let waiting: HashMap<String, (bool, usize)> =
+                    self.waiting(t).map_or_else(HashMap::new, |w| {
+                        let cost = |c: &super::store::WaitingColumn| (c.ready().is_none(), c.bytes());
+                        w.waiting
+                            .iter()
+                            .map(|(name, c)| (name.clone(), cost(c)))
+                            .collect()
+                    });
                 let key = |c: ColId| self.rels.iter().any(|r| r.active && r.from == c);
-                let costs = cols.iter().filter_map(|c| {
-                    let name = &self.cols.get(*c)?.name;
+                let costs = cols.iter().filter_map(|id| {
+                    let name = &self.cols.get(*id)?.name;
                     // (one a role hides is not read, not even to count)
                     let hidden = self.ctx.st.security.as_ref();
                     if hidden.is_some_and(|s| s.check_column(&table, name).is_err()) {
                         return None;
                     }
+                    if let Some((unread, bytes)) = waiting.get(&name.to_lowercase()) {
+                        return Some(((*unread, !key(*id), *bytes), *id));
+                    }
                     let bytes = stored.as_ref()?.column_stored_bytes(&table, name)?;
                     let read = self.ctx.st.has_read(&table, name);
-                    Some(((!read, !key(*c), bytes), *c))
+                    Some(((!read, !key(*id), bytes), *id))
                 });
                 // (the first of equal ones)
                 costs.min_by_key(|(cost, _)| *cost).map_or(first, |(_, c)| c)
@@ -2414,6 +2488,35 @@ impl<'c, 'a> Engine<'c, 'a> {
                         } else {
                             None
                         };
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The value `[name]` reads in the innermost row context that has a column of that name: one added
+    /// ([`Engine::ext_value`]), or a model column in the rows of a table of the expression, whose other name
+    /// (`SELECTCOLUMNS(T, "h", T[g])`) says nothing of the rows that hold `T[g]` further in. A measure of that
+    /// name goes before a model column.
+    fn named_value(&mut self, name: &str, rc: &[RowB]) -> Option<V> {
+        let added = self.ext_value(name, rc);
+        if added.is_some() || self.measure_def(None, name).is_some() {
+            return added;
+        }
+        for b in rc.iter().rev() {
+            match b {
+                RowB::Row { table, .. } => {
+                    let cols = self.tabs.get(*table).into_iter().flat_map(|t| &t.cols);
+                    let mut named = cols.filter_map(|c| self.cols.get(*c));
+                    if named.any(|i| i.name.eq_ignore_ascii_case(name)) {
+                        return None;
+                    }
+                }
+                RowB::Tuple { cols, vals } => {
+                    let mut named = cols.iter();
+                    if let Some(i) = named.position(|c| self.tcol_name(c).eq_ignore_ascii_case(name)) {
+                        return Some(vals.get(i).cloned().unwrap_or(V::Blank));
                     }
                 }
             }
@@ -2524,7 +2627,7 @@ impl<'c, 'a> Engine<'c, 'a> {
         // only (docs/formats/export-data.md)
         let keys = self.text_keys();
         let index = || Arc::new(CodeIndex::new(&d.values, |v| Key::related(v, &keys)));
-        let m = Arc::clone(dv.index.get_or_init(index));
+        let m = Arc::clone(dv.index.once(index));
         drop(making);
         if let Some(info) = self.cols.get_mut(c) {
             info.index = Some(Arc::clone(&m));
@@ -2542,7 +2645,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             self.read_values(c, &d)?;
             self.keep_charge(&|| "a column's numbers".into(), d.values.len().saturating_mul(16))?;
         }
-        let n = Arc::clone(dv.nums.get_or_init(|| Arc::new(d.values.each(as_num))));
+        let n = Arc::clone(dv.nums.once(|| Arc::new(d.values.each(as_num))));
         if let Some(info) = self.cols.get_mut(c) {
             info.nums = Some(Arc::clone(&n));
         }
@@ -2601,14 +2704,36 @@ impl<'c, 'a> Engine<'c, 'a> {
         Ok(out)
     }
 
+    /// Looks for several texts among the values of `c` at once, for [`Engine::code_of`].
+    fn look_for<'t>(&mut self, c: ColId, texts: impl Iterator<Item = &'t String>) -> Result<(), Fail> {
+        // (one more than are looked for so: enough to say they are many)
+        let texts: Vec<&str> = texts
+            .take(super::store::MOST_SOUGHT.saturating_add(1))
+            .map(String::as_str)
+            .collect();
+        if texts.len() > 1 && texts.len() <= super::store::MOST_SOUGHT {
+            let d = self.col_values(c)?;
+            if d.derived.get().index.get().is_none() {
+                d.look_for(&texts, &self.text_keys());
+            }
+        }
+        Ok(())
+    }
+
     /// Code of a value in a column (`Some(0)`: blank; `None`: not in the column).
     fn code_of(&mut self, c: ColId, v: &V) -> Result<Option<u32>, Fail> {
         let keys = self.text_keys();
         let Some(k) = v.stored_key(&keys) else {
             return Ok(Some(0));
         };
+        let d = self.col_values(c)?;
+        if let V::Text(text) = v
+            && d.derived.get().index.get().is_none()
+            && let Some(code) = d.code_of_text(text, &keys)
+        {
+            return Ok(code);
+        }
         let index = self.index(c)?;
-        let d = self.col(c)?;
         Ok(index.code(&d.values, &k, |v| Key::related(v, &keys)))
     }
 
@@ -2791,6 +2916,15 @@ impl<'c, 'a> Engine<'c, 'a> {
         self.tabs.get(t).is_some_and(|i| i.hidden_blank)
     }
 
+    /// Whether View as keeps some rows of `t` and no blank row: the facts that match none of them, if there
+    /// are any, group under nothing.
+    fn loses_blank(&self, t: TabId) -> bool {
+        let (Some(info), Some(sec)) = (self.tabs.get(t), self.ctx.st.security.as_ref()) else {
+            return false;
+        };
+        info.blank_row == Some(false) && !info.hidden_blank && !matches!(sec.rows_of(&info.lower), Ok(None))
+    }
+
     /// Whether `t` has a virtual blank row: some relationship where it is the one side, active or
     /// not, has keys on the other side that it does not hold, or a blank row on the other side (its
     /// key is blank: a snowflake's blank row reaches the next table, Power BI Desktop 2.161.851.0,
@@ -2911,15 +3045,21 @@ impl<'c, 'a> Engine<'c, 'a> {
         }
         let d = self.col(c)?;
         let blank = self.blank_code_kept(&d)?;
-        let values = d.values.iter().skip(usize::from(!blank));
-        Ok(Arc::new(values.cloned().collect()))
+        let from = usize::from(!blank);
+        Ok(Arc::new(match d.values.in_place() {
+            true => {
+                let values = d.values.cells().skip(from);
+                values.map(std::borrow::Cow::into_owned).collect()
+            }
+            false => d.values.iter().skip(from).cloned().collect(),
+        }))
     }
 
     fn unique_col(&mut self, t: TabId) -> Result<Option<ColId>, Fail> {
         if let Some(u) = self.tabs.get(t).and_then(|i| i.unique_col) {
             return Ok(u);
         }
-        let n = self.rows(t)?;
+        self.rows(t)?;
         let mut found = None;
         // the columns relationships find its rows by first: the others may be long to read
         let mut cols = self.table_cols(t);
@@ -2929,13 +3069,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             .collect();
         cols.sort_by_key(|c| !keys.contains(c));
         for c in cols {
-            let Ok(d) = self.col(c) else {
-                continue;
-            };
-            // (whether some row is blank is kept by the session: a scan of the rows otherwise)
-            if d.values.len() == n.saturating_add(1)
-                && !self.blank_code_kept(&d).unwrap_or_else(|_| d.codes.contains(&0))
-            {
+            if self.row_each(c).unwrap_or(false) {
                 found = Some(c);
                 break;
             }
@@ -2944,6 +3078,15 @@ impl<'c, 'a> Engine<'c, 'a> {
             info.unique_col = Some(found);
         }
         Ok(found)
+    }
+
+    /// Whether each row of its table has a value of `c` that no other row has.
+    fn row_each(&mut self, c: ColId) -> Result<bool, Fail> {
+        let n = self.rows(self.col_table(c)?)?;
+        let d = self.col(c)?;
+        // (whether some row is blank is kept by the session: a scan of the rows otherwise)
+        Ok(d.values.len() == n.saturating_add(1)
+            && !self.blank_code_kept(&d).unwrap_or_else(|_| d.codes.contains(&0)))
     }
 
     /// `t` and the tables it reaches through active many-to-one relationships (its expanded
@@ -3366,6 +3509,11 @@ impl<'c, 'a> Engine<'c, 'a> {
                 }
                 if lineage.len() == 1 {
                     let mut codes = Vec::with_capacity(rows.len());
+                    let texts = rows.iter().filter_map(|r| match r.first() {
+                        Some(V::Text(text)) => Some(text),
+                        _ => None,
+                    });
+                    self.look_for(first, texts)?;
                     for r in rows.iter() {
                         if let Some(code) = self.code_of(first, r.first().unwrap_or(&V::Blank))? {
                             codes.push(code);
@@ -3561,7 +3709,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             });
         }
         let cols = Arc::new(self.table_cols(t));
-        out.extend(self.replaceable_links(t, &path)?.into_iter().map(|l| Filter {
+        out.extend(self.replaceable_links(&path)?.into_iter().map(|l| Filter {
             table: t,
             cols: Arc::clone(&cols),
             kind: FKind::Link(l),
@@ -3569,12 +3717,11 @@ impl<'c, 'a> Engine<'c, 'a> {
         Ok(out)
     }
 
-    /// What each row of `t` reached through a relationship of its `path` another could replace,
+    /// What each row of a table reached through a relationship of its `path` another could replace,
     /// for when another one is active (`USERELATIONSHIP`): the engine keeps the expanded table's
     /// rows as they were made (Power BI Desktop 2.161.851.0, `tests/dax_related_active`).
     fn replaceable_links(
         &mut self,
-        t: TabId,
         path: &[(TabId, Option<(usize, TabId)>)],
     ) -> Result<Vec<Arc<Link>>, Fail> {
         let mut out = Vec::new();
@@ -3588,12 +3735,10 @@ impl<'c, 'a> Engine<'c, 'a> {
             if !hops.iter().any(|r| self.has_sibling(*r)) {
                 continue;
             }
-            let n = self.rows(t)?;
-            let rows = self.rows_via(&hops, n)?;
             out.push(Arc::new(Link {
                 to: d,
                 hops,
-                rows,
+                rows: Default::default(),
                 cols: self.table_cols(d),
                 fp: Default::default(),
             }));
@@ -3673,8 +3818,15 @@ impl<'c, 'a> Engine<'c, 'a> {
             return Ok(None);
         }
         let cur = self.rows_via(&hops, n)?;
+        let made = match l.rows.get() {
+            Some(made) => made,
+            None => {
+                let made = self.rows_via(&l.hops, n)?;
+                l.rows.once(|| made)
+            }
+        };
         let mut m: Vec<bool> = (0..n)
-            .map(|i| cur.get(i).copied().unwrap_or(NONE) == l.rows.get(i).copied().unwrap_or(NONE))
+            .map(|i| cur.get(i).copied().unwrap_or(NONE) == made.get(i).copied().unwrap_or(NONE))
             .collect();
         m.push(true);
         Ok(Some(m))
@@ -4107,7 +4259,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                     return Ok(V::of_code(&d.values, code));
                 }
                 RowB::Tuple { cols, vals } => {
-                    if let Some(i) = cols.iter().position(|x| x.lin == Some(c)) {
+                    if let Some(i) = lineage_at(cols, c) {
                         return Ok(vals.get(i).cloned().unwrap_or(V::Blank));
                     }
                 }
@@ -4188,7 +4340,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             }
             Expr::Column { table, name, .. } => {
                 if table.is_none()
-                    && let Some(v) = self.ext_value(name, s.rc)
+                    && let Some(v) = self.named_value(name, s.rc)
                 {
                     return Ok(v);
                 }
@@ -4416,7 +4568,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                             })
                             .collect();
                         if let Some(e) = ext {
-                            vals.extend(e.vals.get(i).cloned().unwrap_or_default());
+                            vals.extend(e.vals.row(i).unwrap_or_default());
                         }
                         vals
                     })
@@ -4445,17 +4597,17 @@ impl<'c, 'a> Engine<'c, 'a> {
     /// The values of one column of `t`, by its position among [`Engine::tab_cols`], without those
     /// of the others (a table of hundreds of columns grouped by one).
     fn tab_column(&mut self, t: &Tab, pos: usize) -> Result<Vec<V>, Fail> {
-        let of = |r: &Vec<V>, p: usize| r.get(p).cloned().unwrap_or(V::Blank);
         self.tick(t.len())?;
         Ok(match t {
-            Tab::Tuples { rows, .. } => rows.iter().map(|r| of(r, pos)).collect(),
+            // (held by column: no row is made)
+            Tab::Tuples { rows, .. } => rows.vals(pos).to_vec(),
             Tab::Rows { table, rows, ext } => {
                 let own = self.value_cols(*table);
                 match (own.get(pos).copied(), ext) {
                     (Some(c), _) => self.column_of_rows(c, rows)?,
                     (None, Some(e)) => {
                         let p = pos.saturating_sub(own.len());
-                        e.vals.iter().map(|r| of(r, p)).collect()
+                        e.vals.vals(p).to_vec()
                     }
                     (None, None) => vec![V::Blank; rows.len()],
                 }
@@ -4497,9 +4649,27 @@ impl<'c, 'a> Engine<'c, 'a> {
     /// The values of the column `c` in the rows `rows` of its table.
     fn column_of_rows(&mut self, c: ColId, rows: &[u32]) -> Result<Vec<V>, Fail> {
         let d = self.col(c)?;
+        // (numbers on a line over their data ids need no code)
+        if rows.len() < d.codes.len()
+            && let Some(value) = d.by_id()
+        {
+            return Ok(rows.iter().map(|r| V::of_cell(&value(*r as usize))).collect());
+        }
+        if rows.len() < d.values.len() {
+            // (only theirs, of a column that may hold millions)
+            let codes = rows
+                .iter()
+                .map(|r| d.codes.get(*r as usize).unwrap_or(0) as usize);
+            d.values.ready_for(codes);
+            let value = |r: &u32| V::of_code(&d.values, d.codes.get(*r as usize).unwrap_or(0));
+            return Ok(rows.iter().map(value).collect());
+        }
         let value = |r: &u32| {
             let code = d.codes.get(*r as usize).unwrap_or(0);
-            d.values.get(code as usize).map_or(V::Blank, V::of_cell)
+            match d.values.in_place() {
+                true => V::of_code(&d.values, code),
+                false => d.values.get(code as usize).map_or(V::Blank, V::of_cell),
+            }
         };
         Ok(rows.iter().map(value).collect())
     }
@@ -4539,6 +4709,16 @@ impl<'c, 'a> Engine<'c, 'a> {
                         "COUNTROWS() without a table, outside a measure or a calculated column",
                     );
                 }
+                // the rows of a table just imported are counted: no column of it has to be ready
+                if s.fc.filters.is_empty()
+                    && let Some(Expr::Name { name, .. }) = arg(args, 0)
+                    && !s.env.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
+                    && let Some(t) = self.table_id(name)
+                    && self.waiting(t).is_some()
+                {
+                    let rows = self.rows(t)?;
+                    return Ok(if rows == 0 { V::Blank } else { V::Num(rows as f64) });
+                }
                 if self.store.is_some()
                     && let Some(Expr::Name { name, .. }) = arg(args, 0)
                     && !s.env.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -4550,6 +4730,14 @@ impl<'c, 'a> Engine<'c, 'a> {
                 }
                 if let Some((env, args)) = self.listed_args(&up, args, s) {
                     return self.call(e, name, &args, &Scope { env: &env, ..*s });
+                }
+                if let Some(v) = self.count_values(need(args, 0, &up)?, s)? {
+                    return Ok(v);
+                }
+                if let Some(of) = arg(args, 0)
+                    && let Some((of, _)) = self.behind_columns(of, None, s)
+                {
+                    return self.call(e, name, &[Some(of)], s);
                 }
                 if let Some(v) = self.count_grouping(need(args, 0, &up)?, s)? {
                     return Ok(v);
@@ -4574,6 +4762,9 @@ impl<'c, 'a> Engine<'c, 'a> {
                     return self.call(e, name, &args, &Scope { env: &env, ..*s });
                 }
                 let (src, body) = (need(args, 0, &up)?, need(args, 1, &up)?);
+                if let Some((src, Some(body))) = self.behind_columns(src, Some(body), s) {
+                    return self.call(e, name, &[Some(src), Some(body)], s);
+                }
                 let f = iterator(&up, body);
                 if let Some(v) = self.iterate_table(f, src, body, s)? {
                     return Ok(v);
@@ -4592,7 +4783,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                     return Ok(v);
                 }
                 let vals = self.each(&t, body, s)?;
-                self.iterate_agg(f, vals, src, body)
+                self.iterate_agg(f, vals, (src, body), s.env)
             }
             "RANKX" => self.rankx(args, s),
             "CONCATENATEX" => self.concatenatex(args, s),
@@ -4876,8 +5067,11 @@ impl<'c, 'a> Engine<'c, 'a> {
     /// The values `a` and `b` of the first two arguments of a function as whole numbers (blank: 0),
     /// when a double may not hold one of them and the other is whole too.
     fn whole_args(&mut self, a: &V, b: &V, args: &[Option<Expr>], s: &Scope) -> Option<(i64, i64)> {
+        // (an `IF` of a decimal and a whole number gives decimal numbers, whichever it takes)
         whole_pair(a, b, |left| {
-            arg(args, usize::from(!left)).and_then(|e| self.is_whole(e, (s.rc, Some(s.fc)), s.env))
+            let e = arg(args, usize::from(!left))?;
+            let kind = self.kind_in(e, (s.rc, Some(s.fc)), s.env)?;
+            Some(kind == Kind::Int)
         })
     }
 
@@ -5862,6 +6056,9 @@ impl<'c, 'a> Engine<'c, 'a> {
         if let Some(t) = self.filter_values(t, pred, s)? {
             return Ok(t);
         }
+        if let Some(picked) = self.held_true(t, pred, s)? {
+            return Ok(subset(t, &picked));
+        }
         let keep = self.each(t, pred, s)?;
         let mut picked = Vec::new();
         for (i, k) in keep.iter().enumerate() {
@@ -5958,7 +6155,14 @@ impl<'c, 'a> Engine<'c, 'a> {
                 let inner = Scope { env: &env, ..s };
                 self.table(body, &inner)
             }
-            Expr::Call { name, args, .. } => self.table_call(name, args, &s),
+            Expr::Call { name, args, .. } => {
+                if name.eq_ignore_ascii_case("FILTER")
+                    && let Some(t) = self.listed_filtered(e, &s)?
+                {
+                    return Ok(t);
+                }
+                self.table_call(name, args, &s)
+            }
             _ => unsupported("an expression that is not a table where a table is expected"),
         }
     }
@@ -5982,6 +6186,9 @@ impl<'c, 'a> Engine<'c, 'a> {
                     }
                     let out = subset(&t, &picked);
                     return self.keep_levels(&t, out, Some(&picked), &[pred]);
+                }
+                if let Some(kept) = self.rows_with_rows(&t, need(args, 0, &up)?, pred, s)? {
+                    return Ok(kept);
                 }
                 self.filter_tab(&t, pred, s)
             }
@@ -6308,7 +6515,13 @@ impl<'c, 'a> Engine<'c, 'a> {
         let Some(e) = e else {
             return Ok((12, 31));
         };
-        let text = match self.scalar(e, s)? {
+        let end = self.scalar(e, s)?;
+        self.year_end_of(end)
+    }
+
+    /// The month and the day that the value `end` gives as the last of the year.
+    fn year_end_of(&mut self, end: V) -> Result<(i64, i64), Fail> {
+        let text = match end {
             V::Text(t) => t,
             V::Date(x) => {
                 let (_, m, d) = ymd(x.floor() as i64);
@@ -6561,11 +6774,56 @@ fn agg_function(up: &str, n: usize) -> Option<Agg> {
 
 impl Engine<'_, '_> {
     /// [`iterate_agg`] of the values of `body` over `src`, whole numbers added as such.
-    fn iterate_agg(&mut self, f: &str, vals: Vec<V>, src: &Expr, body: &Expr) -> Result<V, Fail> {
+    fn iterate_agg(
+        &mut self,
+        f: &str,
+        vals: Vec<V>,
+        (src, body): (&Expr, &Expr),
+        env: &Env,
+    ) -> Result<V, Fail> {
         let lang = self.lang;
+        let vals = self.as_currency(f, vals, |v| v, (src, body), env);
         iterate_typed(lang, f, vals, || {
-            self.iterated_type(src, body) == Some(DataType::Int64)
+            self.iterated_type_among(src, body, env) == Some(DataType::Int64)
         })
+    }
+
+    /// The values of `body` over `src`, the whole numbers among them as Currency when the expression is one by its
+    /// type: `COALESCE(T[c], 2)`, `T[c]` a Currency, is 2 in a row without an amount, and is added up as such.
+    fn as_currency<T>(
+        &mut self,
+        f: &str,
+        mut vals: Vec<T>,
+        of: impl Fn(&mut T) -> &mut V,
+        (src, body): (&Expr, &Expr),
+        env: &Env,
+    ) -> Vec<T> {
+        if !self.has_currency || !matches!(f, "SUMX" | "AVERAGEX") {
+            return vals;
+        }
+        let (mut amounts, mut wholes) = (false, false);
+        for v in &mut vals {
+            match of(v) {
+                V::Blank => {}
+                V::Cur(_) => amounts = true,
+                V::Whole(_) => wholes = true,
+                V::Num(x) if whole::of_f64(*x).is_some() => wholes = true,
+                _ => return vals,
+            }
+        }
+        if wholes
+            && (amounts || may_stand_in(body, MAX_EXPR_DEPTH))
+            && self.iterated_type_among(src, body, env) == Some(DataType::Decimal)
+        {
+            for v in &mut vals {
+                let v = of(v);
+                let units = v.as_whole().and_then(|n| i64::try_from(whole::units_of(n)).ok());
+                if let Some(units) = units {
+                    *v = V::Cur(units);
+                }
+            }
+        }
+        vals
     }
 
     /// `SUMX` or `AVERAGEX` of the values of `body` over `src`, each counted for some rows, when
@@ -6574,10 +6832,62 @@ impl Engine<'_, '_> {
         &mut self,
         f: &str,
         vals: impl Iterator<Item = (&'v V, u64)> + Clone,
-        src: &Expr,
-        body: &Expr,
+        (src, body): (&Expr, &Expr),
+        env: &Env,
     ) -> Option<V> {
-        whole_iterated(f, vals, || self.iterated_type(src, body) == Some(DataType::Int64))
+        whole_iterated(f, vals, || {
+            self.iterated_type_among(src, body, env) == Some(DataType::Int64)
+        })
+    }
+}
+
+/// The place among `cols` of the model column `c`: that which has its own name before one renamed.
+fn lineage_at(cols: &[TCol], c: ColId) -> Option<usize> {
+    let is = |x: &TCol| x.lin == Some(c);
+    let own = cols
+        .iter()
+        .position(|x| is(x) && (x.name.is_none() || x.qualified));
+    own.or_else(|| cols.iter().position(is))
+}
+
+/// Whether `e` may give a value of another number type than its own: one that stands in for a blank or an error, or is one of
+/// several branches, there or in what a name of it holds.
+fn may_stand_in(e: &Expr, depth: usize) -> bool {
+    let Some(d) = depth.checked_sub(1) else {
+        return true;
+    };
+    let any = |all: &[Expr]| all.iter().any(|x| may_stand_in(x, d));
+    match e {
+        Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => false,
+        Expr::Name { .. } => true,
+        // (`T[c]` is a column but for a measure written so)
+        Expr::Column { table, .. } => table.is_none(),
+        Expr::Unary { operand, .. } => may_stand_in(operand, d),
+        Expr::Binary { lhs, rhs, .. } => may_stand_in(lhs, d) || may_stand_in(rhs, d),
+        Expr::Chain { operands, .. } => any(operands),
+        Expr::Tuple { items, .. } | Expr::TableCtor { rows: items, .. } => any(items),
+        // (what a variable holds may, where its name is read)
+        Expr::Var { body, .. } => may_stand_in(body, d),
+        // (filters change which rows are read, not what the value is made of)
+        Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("CALCULATE") => args
+            .first()
+            .and_then(Option::as_ref)
+            .is_none_or(|x| may_stand_in(x, d)),
+        Expr::Call { name, args, .. } => {
+            // (a branch may be of another type than the others)
+            [
+                "COALESCE",
+                "SELECTEDVALUE",
+                "IF",
+                "IF.EAGER",
+                "IFERROR",
+                "SWITCH",
+                "DIVIDE",
+            ]
+            .iter()
+            .any(|f| name.eq_ignore_ascii_case(f))
+                || args.iter().flatten().any(|x| may_stand_in(x, d))
+        }
     }
 }
 
@@ -6694,14 +7004,39 @@ fn whole_iterated<'v>(
     })
 }
 
-fn iterate_agg(lang: TextOrder, f: &str, vals: Vec<V>) -> Result<V, Fail> {
-    let present: Vec<V> = vals.into_iter().filter(|v| !v.is_blank()).collect();
-    // the engine refuses booleans there (Desktop 2.160)
-    if matches!(f, "SUMX" | "AVERAGEX" | "COUNTX" | "MINX" | "MAXX")
-        && present.iter().any(|v| matches!(v, V::Bool(_)))
+/// The sum, in units, of Currency amounts beside whole numbers (`IF(c, amount, 0)`), each counted for
+/// some rows; `None`: no amount among them, or something else. As doubles their sum depended on the
+/// order they were added in.
+fn units_among<'v>(vals: impl Iterator<Item = (&'v V, u64)> + Clone) -> Option<i128> {
+    if !vals.clone().any(|(v, _)| matches!(v, V::Cur(_))) {
+        return None;
+    }
+    let mut sum = 0i128;
+    for (v, rows) in vals {
+        let units = match v {
+            V::Blank => continue,
+            V::Cur(n) => i128::from(*n),
+            V::Num(x) => whole::units_of(whole::of_f64(*x)?),
+            V::Whole(n) => whole::units_of(*n),
+            _ => return None,
+        };
+        sum = sum.saturating_add(units.saturating_mul(i128::from(rows)));
+    }
+    Some(sum)
+}
+
+/// The engine refuses true and false values there (Desktop 2.160).
+fn refuse_logicals<'v>(f: &str, mut vals: impl Iterator<Item = &'v V>) -> Result<(), Fail> {
+    if matches!(f, "SUMX" | "AVERAGEX" | "COUNTX" | "MINX" | "MAXX") && vals.any(|v| matches!(v, V::Bool(_)))
     {
         return dax_error(format!("{f}() cannot work with values of type Boolean"));
     }
+    Ok(())
+}
+
+fn iterate_agg(lang: TextOrder, f: &str, vals: Vec<V>) -> Result<V, Fail> {
+    let present: Vec<V> = vals.into_iter().filter(|v| !v.is_blank()).collect();
+    refuse_logicals(f, present.iter())?;
     match f {
         "COUNTX" | "COUNTAX" => Ok(if present.is_empty() {
             V::Blank
@@ -6745,6 +7080,7 @@ fn iterate_agg(lang: TextOrder, f: &str, vals: Vec<V>) -> Result<V, Fail> {
             let mut sum = bicraft_scan::RealSum::NEW;
             let mut n = 0u64;
             let mut met = Bounds::NONE;
+            let fixed = units_among(present.iter().map(|v| (v, 1)));
             for v in &present {
                 if let Some(x) = num(v)? {
                     sum.add(x);
@@ -6752,7 +7088,7 @@ fn iterate_agg(lang: TextOrder, f: &str, vals: Vec<V>) -> Result<V, Fail> {
                     n = n.saturating_add(1);
                 }
             }
-            let sum = sum.value();
+            let sum = fixed.map_or_else(|| sum.value(), whole::units_sum);
             Ok(match (n, f) {
                 (0, _) => V::Blank,
                 (_, "AVERAGEX") => V::Num(met.average(sum, n)),
@@ -7217,6 +7553,12 @@ pub(super) fn column_texts(model: &SemanticModel, t: &str) -> Texts {
     (!direct).then(|| crate::datasrc::relationship_keys(model))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The lists of combinations made row by row on this thread ([`Engine::combos_table`]).
+    pub(super) static LISTED_ROW_BY_ROW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A row value as a condition operand.
 pub(super) fn out_v(o: &Out) -> V {
     match o {
@@ -7246,6 +7588,11 @@ impl Engine<'_, '_> {
         narrowed: Narrowed,
         behind: Option<&[TabId]>,
     ) -> Result<Combos, Fail> {
+        if let Some(b) = behind
+            && let Some(led) = self.led_combos(fc, groups, b)?
+        {
+            return Ok(led);
+        }
         let key = match behind {
             Some(b) => {
                 let of = held::Of::Crossing(b.to_vec(), narrowed, self.show_hidden_blank);
@@ -7365,6 +7712,8 @@ impl Engine<'_, '_> {
     /// the order of their first row, then the blank row's when it is visible; only the first
     /// `cap + 1` when there are more than `cap` (the caller refuses them, G142).
     fn combos_table(&mut self, fc: &FCtx, t: TabId, cols: &[ColId], cap: usize) -> Result<Combos, Fail> {
+        #[cfg(test)]
+        LISTED_ROW_BY_ROW.with(|n| n.set(n.get().saturating_add(1)));
         let t = &t;
         {
             let datas = cols.iter().map(|c| self.col(*c)).collect::<Result<Vec<_>, _>>()?;
@@ -7840,6 +8189,49 @@ pub(super) fn blank_member_passes(ctx: &mut Ctx<'_>, items: &[Item], table: &str
     Ok(visible(mask.as_ref(), rows))
 }
 
+/// Whether a row of `table` that the outer filters `items` leave is blank in every one of `columns`.
+pub(super) fn has_own_blank(
+    ctx: &mut Ctx<'_>,
+    items: &[Item],
+    table: &str,
+    columns: &[&str],
+) -> Result<bool, Fail> {
+    let mut eng = Engine::new(ctx);
+    let Some(t) = eng.table_id(table) else {
+        return Ok(false);
+    };
+    let mut data = Vec::new();
+    for c in columns {
+        let Some(c) = eng.col_id(table, c) else {
+            return Ok(false);
+        };
+        let d = eng.col(c)?;
+        if d.codes.known_blank() == Some(false) {
+            return Ok(false);
+        }
+        data.push(d);
+    }
+    let fc = eng.outer_ctx(items, &mut Vec::new())?;
+    let rows = eng.visible_rows(&fc, t)?;
+    Ok(rows
+        .iter()
+        .any(|r| data.iter().all(|d| d.codes.get(*r as usize) == Some(0))))
+}
+
+/// The one of `tables` that leads to all of them by many-to-one relationships.
+pub(super) fn leading_table<'t>(ctx: &mut Ctx<'_>, tables: &[&'t str]) -> Option<&'t str> {
+    let eng = Engine::new(ctx);
+    let ids: Vec<TabId> = tables.iter().filter_map(|t| eng.table_id(t)).collect();
+    if ids.len() != tables.len() {
+        return None;
+    }
+    let leads = |t: &TabId| {
+        let reached = eng.expanded(*t);
+        ids.iter().all(|x| reached.iter().any(|(r, _)| r == x))
+    };
+    ids.iter().position(leads).and_then(|i| tables.get(i).copied())
+}
+
 /// Whether some related row matches no row of `table`. The rows of DirectQuery tables are not read for
 /// this: their sources tell the distinct keys ([`Engine::by_keys`]).
 pub(super) fn has_blank_member(ctx: &mut Ctx<'_>, table: &str) -> Result<bool, Fail> {
@@ -7934,8 +8326,18 @@ pub(super) fn exact_values(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Resu
 /// query's hidden fields. `wide`: up to [`MAX_COLUMN_CANDIDATES`] combinations, their values
 /// computed over all of them at once ([`column_rows`]) or refused as past the cap.
 pub(super) fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>, wide: bool) -> Result<Grid, Fail> {
-    let mut eng = Engine::new(ctx);
+    let mut eng = Engine::of_visual(ctx);
     let (fields, columns_json, group_names) = visual_fields(&mut eng, v, q)?;
+    let mut named = String::new();
+    let mut read = eng.group_cols.clone();
+    for f in &fields {
+        match f {
+            Field::Measure(def) => named.push_str(&bicraft_daxlang::bracket(&def.name)),
+            Field::Agg(_, c) => read.push(*c),
+            Field::Group(_) => {}
+        }
+    }
+    eng.ready_together(&named, &read, &std::collections::BTreeSet::new());
     let shown = v.fields.len();
     let mut ignored = Vec::new();
     let base = eng.outer_ctx(q.filters, &mut ignored)?;
@@ -8111,8 +8513,19 @@ fn column_rows(
     }
     eng.prefetch_sums(&sums, base, groups)?;
     let mut columns: Vec<Option<(Vec<V>, mem::Charge)>> = Vec::with_capacity(fields.len());
-    for item in items {
+    // (those whose scans hold the others' come first; an error is told in its turn)
+    let mut made: Vec<Option<(Vec<V>, mem::Charge)>> = Vec::new();
+    made.resize_with(items.len(), || None);
+    for i in eng.items_first(&items) {
+        if let (Some(Some(item)), Some(slot)) = (items.get(i), made.get_mut(i))
+            && let Ok(column) = eng.cell_form(*item, &scope, base, groups, candidates)
+        {
+            *slot = column;
+        }
+    }
+    for (item, made) in items.into_iter().zip(made) {
         columns.push(match item {
+            _ if made.is_some() => made,
             None => None,
             Some(item) => match eng.cell_form(item, &scope, base, groups, candidates)? {
                 Some(c) => Some(c),
@@ -8357,7 +8770,7 @@ pub(super) fn field_types(ctx: &mut Ctx<'_>, fields: &[FieldRef], filters: &[Ite
 /// grouping (a column is blank): the grand totals, and the values a whole-visual conditional
 /// format (a title, a background) reads.
 pub(super) fn values_in(ctx: &mut Ctx<'_>, fields: &[FieldRef], filters: &[Item]) -> Result<Vec<Out>, Fail> {
-    let mut eng = Engine::new(ctx);
+    let mut eng = Engine::of_visual(ctx);
     let mut ignored = Vec::new();
     let base = eng.outer_ctx(filters, &mut ignored)?;
     let env = Env::new();
@@ -8457,12 +8870,15 @@ mod subtotals;
 mod topn;
 
 #[path = "preview_eval_leading.rs"]
-mod leading;
+pub(super) mod leading;
 
 #[path = "dax_answer.rs"]
 pub(crate) mod answer;
 #[path = "dax_query.rs"]
 pub(crate) mod query;
+
+#[path = "preview_eval_batch.rs"]
+pub(crate) mod batch;
 
 #[path = "preview_eval_query_tables.rs"]
 mod query_tables;
@@ -8478,6 +8894,9 @@ mod text;
 
 #[path = "preview_eval_textof.rs"]
 mod textof;
+
+#[path = "preview_eval_pieces.rs"]
+mod pieces;
 
 #[path = "preview_eval_math.rs"]
 mod math;
@@ -8570,6 +8989,18 @@ mod ranks;
 #[path = "preview_eval_tuples.rs"]
 mod tuples;
 
+#[path = "preview_eval_ofone.rs"]
+mod ofone;
+
+#[path = "preview_eval_readied.rs"]
+mod readied;
+
+#[path = "preview_eval_made.rs"]
+mod made;
+
+#[path = "preview_eval_currentgroup.rs"]
+mod currentgroup;
+
 #[path = "preview_eval_sets.rs"]
 mod sets;
 
@@ -8592,8 +9023,14 @@ mod storage_tests;
 mod factrows_tests;
 
 #[cfg(test)]
+#[path = "preview_eval_made_tests.rs"]
+mod made_tests;
+#[cfg(test)]
 #[path = "preview_eval_percell_tests.rs"]
 mod percell_tests;
+#[cfg(test)]
+#[path = "preview_eval_rowlist_tests.rs"]
+mod rowlist_tests;
 #[cfg(test)]
 #[path = "preview_eval_same_tests.rs"]
 mod same_tests;
@@ -8609,6 +9046,10 @@ mod whole_tests;
 #[cfg(test)]
 #[path = "preview_eval_merged_tests.rs"]
 mod merged_tests;
+
+#[cfg(test)]
+#[path = "preview_eval_wrong_tests.rs"]
+mod wrong_tests;
 
 #[cfg(test)]
 #[path = "preview_eval_fan_tests.rs"]
@@ -8680,8 +9121,16 @@ mod percentiles_tests;
 mod blocks_tests;
 
 #[cfg(test)]
+#[path = "preview_eval_combined_tests.rs"]
+mod combined_tests;
+
+#[cfg(test)]
 #[path = "preview_eval_products_tests.rs"]
 mod products_tests;
+
+#[cfg(test)]
+#[path = "preview_eval_vectors_tests.rs"]
+mod vectors_tests;
 
 #[cfg(test)]
 #[path = "preview_eval_iterx_tests.rs"]
@@ -8702,6 +9151,14 @@ mod cells_tests;
 #[cfg(test)]
 #[path = "preview_eval_periods_tests.rs"]
 mod periods_tests;
+
+#[cfg(test)]
+#[path = "preview_eval_one_scan_tests.rs"]
+mod one_scan_tests;
+
+#[cfg(test)]
+#[path = "preview_eval_upto_tests.rs"]
+mod upto_tests;
 
 #[cfg(test)]
 #[path = "preview_eval_refold_tests.rs"]
@@ -8738,6 +9195,10 @@ mod rowkeys_tests;
 #[cfg(test)]
 #[path = "preview_eval_texteq_tests.rs"]
 mod texteq_tests;
+
+#[cfg(test)]
+#[path = "preview_eval_arranged_tests.rs"]
+mod arranged_tests;
 
 #[cfg(test)]
 #[path = "preview_eval_ranks_tests.rs"]

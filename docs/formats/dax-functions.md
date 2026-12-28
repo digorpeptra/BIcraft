@@ -283,6 +283,13 @@ whole number ([G526](../gaps-open.md#g526-everyday-measures-against-another-engi
 or minus a whole number is a Currency, by the same types.
 `c * int` overflow is an error instead of wrapping.
 
+**A product has the limit of its type** (2026-12-25, [G820](../gaps-open.md#g820-a-product-whose-total-is-past-a-currency-2026-12-25)). `c * c` is a Double and has none that matters here. `int * c` and `real * c` are
+Currencies, by the engine's result types above and by the tables of implicit conversions of
+<https://learn.microsoft.com/power-bi/connect-data/desktop-data-types>, which gives ±922 337 203 685 477.5807 as the largest value of the
+type; so is their `SUMX`. When every row fits and the total does not, DAX has no right number to give, and BIcraft gives the error. What
+Desktop's engine does of such a **total** (an error, or the wrapped number it gives for a single `int * c`) has not been observed. The way out for the author of the measure is
+`SUMX(T, T[int] * CONVERT(T[c], DOUBLE))`.
+
 An error is the same from every evaluator (since 2026-12-24,
 [G597](../gaps-open.md#g597-a-visual-shows-a-number-where-dax-gives-an-error-2026-12-24)): a
 result past what a Currency holds, and a Currency divided by 0 or by a blank. An error in one row is the
@@ -1025,7 +1032,7 @@ lists those to try first in Desktop.
 | `DATEVALUE`, `TIMEVALUE` | a blank text; for the first, a time alone | blank; 1899-12-30 |
 | `HOUR`, `MINUTE`, `SECOND` | a time before 1899-12-30 | that of the day it falls in (−0.25 is 18:00) |
 | `TIME` | one negative part, the whole being positive | the time they add up to |
-| `WEEKDAY`, `WEEKNUM`, `NETWORKDAYS` | a return type or a weekend number not listed | an error |
+| `WEEKDAY`, `WEEKNUM`, `NETWORKDAYS` | a return type or a weekend number not listed; holidays of several columns | an error |
 | `ACOSH`, `ACOTH` | a blank, 0 being out of their domain | not a number |
 | `COT`, `COTH` | a blank | an error |
 | `ACOT` | a negative number | refused |

@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use bicraft_report::Visual;
+use bicraft_scan::pool::Once as _;
 use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
@@ -443,7 +444,7 @@ fn built(d: &Def) -> Result<&'static Built, String> {
     BUILT
         .get(i)
         .ok_or("internal: chart pack index out of range")?
-        .get_or_init(|| {
+        .once(|| {
             let p = project(d)?;
             let out = crate::visual_project::build(&p)?;
             let files = crate::visual_project::package_files(&p, &out.js)?;
@@ -751,7 +752,7 @@ fn control_of(ty: &Value) -> Option<&'static str> {
 pub fn pane_cards(d: &Def) -> Value {
     static CARDS: OnceLock<BTreeMap<&'static str, Value>> = OnceLock::new();
     CARDS
-        .get_or_init(|| VISUALS.iter().map(|d| (d.kind, build_cards(d))).collect())
+        .once(|| VISUALS.iter().map(|d| (d.kind, build_cards(d))).collect())
         .get(d.kind)
         .cloned()
         .unwrap_or_else(|| json!([]))

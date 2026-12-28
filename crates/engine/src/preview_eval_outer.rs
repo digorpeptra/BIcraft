@@ -205,7 +205,7 @@ impl Engine<'_, '_> {
         };
         let one = std::slice::from_ref(b);
         if table.is_none()
-            && let Some(v) = self.ext_value(name, one)
+            && let Some(v) = self.named_value(name, one)
         {
             return Ok(Some(v));
         }

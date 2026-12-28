@@ -342,6 +342,8 @@ pub(crate) struct Record {
     /// Made by `Table.ViewError` (or `Value.ViewError`, `Binary.ViewError`): an error raised from
     /// it does not make a view fall back (`MError::view`). Any change to the record drops it.
     pub view_error: bool,
+    /// The type `Value.ReplaceType` gave it, which any change to the record drops.
+    pub ty: Option<Rc<MType>>,
 }
 
 impl Record {
@@ -351,6 +353,7 @@ impl Record {
             names: Rc::new(names),
             values,
             view_error: false,
+            ty: None,
         }
     }
 

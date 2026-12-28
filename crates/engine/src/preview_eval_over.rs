@@ -34,7 +34,7 @@ use super::{
     MIN_CELLS, Names, Node, Reads, Side,
 };
 use super::{Fail, Lists, Ranked, STEP, Scope, TabId, V, off};
-use crate::preview::limit;
+use crate::preview::{bound, limit};
 
 /// Rows evaluated at a time.
 const BLOCK: usize = 1 << 19;
@@ -171,9 +171,9 @@ pub(super) struct Rows {
 }
 
 /// What a cell reads off its rows, for each different context it can see.
-struct Over<R> {
-    keys: Rc<Keys>,
-    of: Vec<R>,
+pub(super) struct Over<R> {
+    pub(super) keys: Rc<Keys>,
+    pub(super) of: Vec<R>,
 }
 
 /// Makes the values of a cell's rows, in their order, and how many rows there are into what it reads.
@@ -441,7 +441,7 @@ impl Engine<'_, '_> {
             match e {
                 Expr::Name { name, .. } => {
                     return match self.table_id(name) {
-                        Some(t) => Ok(self.rows(t)? <= MAX_ROWS
+                        Some(t) => Ok(self.rows(t)? <= bound(MAX_ROWS, 64)
                             && exprs.iter().any(|e| self.filters_by_row(e, 0))
                             && self.keyed(fc, t)?),
                         None => Ok(true),
@@ -716,7 +716,7 @@ impl Engine<'_, '_> {
                 tables.push(rows);
                 tables.len().saturating_sub(1)
             }));
-            if held > MAX_ROWS {
+            if held > bound(MAX_ROWS, 64) {
                 return Err(Halt::Leave);
             }
         }
@@ -1023,7 +1023,7 @@ impl Engine<'_, '_> {
             Ok(match body {
                 None if len == 0 => V::Blank,
                 None => V::Num(len as f64),
-                Some(body) => eng.iterate_agg(f, vals, src, body)?,
+                Some(body) => eng.iterate_agg(f, vals, (src, body), &at.names.env)?,
             })
         };
         let o = self.over_steps(src, &bodies, at, cells, &mut fold)?;
@@ -1032,7 +1032,7 @@ impl Engine<'_, '_> {
 
     /// [`Engine::over`] for the rows of `src`: the conditions of `FILTER` and the columns of `ADDCOLUMNS` in
     /// the rows too, when they are their measures (all of them, then the last one), else as its table has them.
-    fn over_steps<R: Clone>(
+    pub(super) fn over_steps<R: Clone>(
         &mut self,
         src: &Expr,
         bodies: &[&Expr],
@@ -1118,7 +1118,8 @@ impl Engine<'_, '_> {
             }
             Ok(Some(Arc::new(Ranked::new(ys))))
         };
-        let o = self.over(src, &[], &[body], at, cells, &mut fold)?;
+        // (the members a `FILTER` keeps by a measure are conditions of the rows, not asked for one by one)
+        let o = self.over_steps(src, &[body], at, cells, &mut fold)?;
         Ok((o.keys, o.of))
     }
 
@@ -1218,6 +1219,14 @@ impl Engine<'_, '_> {
                 self.tick(n.saturating_sub(i).min(STEP).saturating_add(folded))?;
             }
             out.push(self.cell(node, cells, i)?);
+            // (the first cell may have made the values of all of them)
+            if i == 0
+                && let Some(all) = super::within::all_told(node)
+                && all.len() == n
+            {
+                self.tick(n)?;
+                return Ok(all);
+            }
         }
         Ok(out)
     }

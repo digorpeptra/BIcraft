@@ -13,13 +13,13 @@
 //!   listed in `not_computed` and stays unavailable.
 //! - Nothing is written unless every requested import table loads. A refresh of some tables
 //!   keeps the other tables of the previous snapshot that still match the model.
-//! - `.pbi/cache.abf` is never read, written or copied here. The snapshot is the data the session
-//!   reads for the project while it is newer than `cache.abf` (Desktop's own refresh) and no
-//!   explicit `cache_abf` is set ([`open_snapshot`]).
+//! - `.pbi/cache.abf` is never written or copied here. Which tables the session reads from the snapshot, and which
+//!   from `cache.abf` (Desktop's own refresh), is [`crate::newest_rows`]'s to say, and so which tables a refresh
+//!   of some others keeps.
 //!
 //! Each stored table carries a stable fingerprint of what produced it (partitions, columns,
-//! culture, the queries and parameters it references): a table whose definition changed since is
-//! stale and ignored. See `docs/formats/data-sources.md`, *Refresh by bicraft*.
+//! culture, the queries and parameters it references), and the snapshot's notes say what its rows and its
+//! computed values depend on (`kept_rows.rs`, `newest_rows.rs`). See `docs/formats/data-sources.md`, *Refresh by bicraft*.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -348,7 +348,12 @@ impl OwnData {
 
     /// The ranges of `t`'s refresh policy its rows were read by, those of an older definition too.
     pub(crate) fn ranges(&self, t: &Table) -> Option<State> {
-        let st = self.snapshot.table(&t.name).filter(|st| st.origin == RANGES)?;
+        self.ranges_of(&t.name)
+    }
+
+    /// The ranges the rows of the snapshot's table `stored` were read by.
+    pub(crate) fn ranges_of(&self, stored: &str) -> Option<State> {
+        let st = self.snapshot.table(stored).filter(|st| st.origin == RANGES)?;
         State::of(&self.snapshot.notes, &st.name, st.data.row_count())
     }
 }
@@ -369,6 +374,16 @@ pub(crate) fn active_snapshot(s: &Session) -> Option<PathBuf> {
         return None;
     }
     Some(path)
+}
+
+/// The project's snapshot, whatever the age of its `.pbi/cache.abf` ([`crate::newest_rows`] says which tables
+/// it is read for); `None` too when it does not read.
+pub(crate) fn kept_snapshot(s: &Session) -> Option<Arc<OwnData>> {
+    let Some(Source::Project { project, .. }) = &s.source else {
+        return None;
+    };
+    let path = readable_snapshot_path(project).filter(|_| s.cache_abf.is_none())?;
+    read_own(&path).ok().map(Arc::new)
 }
 
 /// The project's snapshot, when it is the data to read: it exists, no explicit `cache_abf` is
@@ -986,6 +1001,11 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     // the previous refresh's rows: kept for the tables out of scope, reused for the queries
     // whose definition, options and sources did not change (refresh_cache.rs)
     let previous = open_snapshot(s).ok().flatten();
+    // the tables out of scope that are read from it, or from an older one for what cache.abf does not hold
+    let newest = crate::newest_rows::of(s).filter(|n| !n.kept.is_empty());
+    let prior = newest
+        .as_ref()
+        .and_then(|_| previous.clone().or_else(|| kept_snapshot(s)));
     // the tables an earlier load holds, so that the relationships from the sources know the new
     // ones (relationship_source.rs): the previous snapshot's; without one, `None` (every table) when the
     // project's data is Desktop's cache.abf, whose tables are not listed here
@@ -1004,7 +1024,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     };
     let mut entries: Vec<crate::refresh_cache::Entry> = Vec::new();
     // where the rows of the tables not read again came from (kept_rows.rs)
-    let rows_of = previous
+    let rows_of = prior
         .as_ref()
         .map(|p| crate::kept_rows::entries(&p.snapshot.notes))
         .unwrap_or_default();
@@ -1236,7 +1256,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                 Some(Ok(None)) => not_tried.push(t.name.clone()),
                 Some(Ok(Some((data, rows, millis, statements)))) => {
                     let state = job.state(&rows, &refreshed_at);
-                    unread.extend(crate::refresh_cache::unread_remark(&t.name, &trace));
+                    unread.extend(crate::refresh_cache::remarks(&t.name, &trace));
                     loaded.push(Loaded {
                         name: t.name.clone(),
                         origin: "m",
@@ -1259,7 +1279,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
             } => match results.next() {
                 Some(Ok(None)) => not_tried.push(t.name.clone()),
                 Some(Ok(Some((data, rows, millis, statements)))) => {
-                    unread.extend(crate::refresh_cache::unread_remark(&t.name, &trace));
+                    unread.extend(crate::refresh_cache::remarks(&t.name, &trace));
                     if let Some(e) =
                         crate::refresh_cache::Entry::recorded(&t.name, definition, &options, &trace)
                     {
@@ -1373,22 +1393,31 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     let mut ev = crate::preview::StructEval::new(None, model.clone(), MAX_ROWS);
     ev.set_clock(Some(clock), offset_minutes);
     ev.set_data_root(root.clone());
-    let mut kept: Vec<StoredTable> = Vec::new();
-    if let Some(prev) = &previous {
-        for t in &model.tables {
-            if in_scope(t) {
-                continue;
-            }
-            if let Some(st) = prev.fresh(model, t) {
-                kept.push(st.clone());
-                // a kept table keeps what its rows were read from
-                entries.extend(
-                    crate::refresh_cache::entries(&prev.snapshot.notes)
-                        .into_iter()
-                        .filter(|e| e.table == t.name),
-                );
-            }
-        }
+    let mut kept: Vec<crate::newest_rows::Taken> = Vec::new();
+    if let (Some(n), Some(prior)) = (&newest, &prior) {
+        let scope = |t: &crate::newest_rows::Taken| {
+            let of = model.tables.iter().find(|x| x.name == t.table.name);
+            of.is_none_or(in_scope)
+        };
+        kept = crate::newest_rows::taken(&n.kept, prior, model)?;
+        kept.retain(|t| !scope(t));
+        // a kept table keeps what its rows were read from
+        let read = crate::refresh_cache::entries(&prior.snapshot.notes).into_iter();
+        entries.extend(read.filter(|e| kept.iter().any(|k| k.table.name == e.table && k.from == e.table)));
+    }
+    // what is computed from the tables read again is computed again with them
+    let read_again: Vec<String> = loaded.iter().map(|l| l.name.clone()).collect();
+    let stale = crate::recalc::readers(model, &read_again);
+    let computed_again = |name: &String| stale.tables.contains(name);
+    let (again, mut kept): (Vec<_>, Vec<_>) = kept.into_iter().partition(|k| computed_again(&k.table.name));
+    for k in &mut kept {
+        let gone = |c: &ColumnData| {
+            let same = |(t, x): &(String, String)| *t == k.table.name && x.eq_ignore_ascii_case(&c.name);
+            stale.columns.iter().any(same)
+        };
+        let mut columns = std::mem::take(&mut k.table.data).into_columns();
+        columns.retain(|c| !gone(c));
+        k.table.data = TableData::new(columns).map_err(|e| format!("table '{}': {e}", k.table.name))?;
     }
     let provide = |ev: &mut crate::preview::StructEval, name: &str, data: &TableData| -> Result<(), String> {
         let cols: Vec<(String, Vec<CellValue>)> = data
@@ -1399,7 +1428,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         ev.provide(name, data.row_count(), &cols, false)
     };
     for k in &kept {
-        provide(&mut ev, &k.name, &k.data)?;
+        provide(&mut ev, &k.table.name, &k.table.data)?;
     }
     for l in &loaded {
         provide(&mut ev, &l.name, &l.data)?;
@@ -1413,6 +1442,17 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         for c in t.columns.iter().filter(|c| c.expression.is_some()) {
             work.push(Work::Column(t, c));
         }
+    }
+    for t in model.tables.iter().filter(|t| !in_scope(t)) {
+        if again.iter().any(|k| k.table.name == t.name) {
+            work.push(Work::Table(t));
+        }
+        let Some(k) = kept.iter().find(|k| k.table.name == t.name) else {
+            continue;
+        };
+        let there = |c: &&bicraft_model::Column| k.table.data.columns().iter().any(|x| x.name == c.name);
+        let missing = t.columns.iter().filter(|c| c.expression.is_some() && !there(c));
+        work.extend(missing.map(|c| Work::Column(t, c)));
     }
     let mut not_computed: Vec<Value> = Vec::new();
     let mut last_errors: Vec<(String, Option<String>, String)> = Vec::new();
@@ -1458,7 +1498,12 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                     }
                 }
                 Work::Column(t, c) => {
-                    let Some(owner) = loaded.iter_mut().find(|l| l.name == t.name) else {
+                    let read = loaded.iter_mut().find(|l| l.name == t.name).map(|l| &mut l.data);
+                    let owner = read.or_else(|| {
+                        let k = kept.iter_mut().find(|k| k.table.name == t.name);
+                        k.map(|k| &mut k.table.data)
+                    });
+                    let Some(owner) = owner else {
                         // its table is not loaded (yet)
                         last_errors.push((
                             t.name.clone(),
@@ -1478,11 +1523,10 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                             let coded = bicraft_vertipaq::CodedColumn::from_slice(&col.values)
                                 .map_err(|e| e.to_string())?;
                             ev.provide_column(&t.name, &c.name, &coded)?;
-                            let mut cols = std::mem::take(&mut owner.data).into_columns();
+                            let mut cols = std::mem::take(owner).into_columns();
                             cols.retain(|x| !x.name.eq_ignore_ascii_case(&c.name));
                             cols.push(col);
-                            owner.data =
-                                TableData::new(cols).map_err(|e| format!("table '{}': {e}", t.name))?;
+                            *owner = TableData::new(cols).map_err(|e| format!("table '{}': {e}", t.name))?;
                         }
                         Err(e) => {
                             last_errors.push((t.name.clone(), Some(c.name.clone()), e));
@@ -1525,10 +1569,10 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
             .map(crate::relationship_source::Link::note),
     );
     // the ranges the rows of a table with a refresh policy were read by (refresh_ranges.rs)
-    if let Some(prev) = &previous {
+    if let Some(prior) = &prior {
         for k in &kept {
-            if let Some(st) = State::of(&prev.snapshot.notes, &k.name, k.data.row_count()) {
-                notes.push(st.note(&k.name)?);
+            if let Some(st) = State::of(&prior.snapshot.notes, &k.from, k.table.data.row_count()) {
+                notes.push(st.note(&k.table.name)?);
             }
         }
     }
@@ -1538,13 +1582,13 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         }
     }
     // the tables whose rows were read back, not from their source: they keep their own time
-    if let Some(prev) = &previous {
-        let times = TableTimes::of(&prev.snapshot);
+    if let Some(prior) = prior.as_ref().or(previous.as_ref()) {
+        let times = TableTimes::of(&prior.snapshot);
         let older: serde_json::Map<String, Value> = kept
             .iter()
-            .map(|k| k.name.as_str())
-            .chain(loaded.iter().filter(|l| l.reused).map(|l| l.name.as_str()))
-            .map(|n| (n.to_string(), json!(times.get(n))))
+            .map(|k| (&k.table.name, &k.from))
+            .chain(loaded.iter().filter(|l| l.reused).map(|l| (&l.name, &l.name)))
+            .map(|(n, from)| (n.clone(), json!(times.get(from))))
             .collect();
         let text = Value::Object(older).to_string();
         if text != "{}" && text.len() <= MAX_NOTE_BYTES {
@@ -1556,15 +1600,25 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         let (ranges, parts) = match loaded.iter().find(|l| l.name == t.name) {
             Some(l) if l.origin == "m" => (l.ranges.is_some(), l.parts.clone()),
             Some(_) => continue,
-            None => match kept.iter().find(|k| k.name == t.name && k.origin != "dax") {
-                Some(k) => (k.origin == RANGES, held_parts(&k.name, k.data.row_count())),
+            None => match kept
+                .iter()
+                .find(|k| k.table.name == t.name && k.table.origin != "dax")
+            {
+                Some(k) => (
+                    k.table.origin == RANGES,
+                    held_parts(&k.from, k.table.data.row_count()),
+                ),
                 None => continue,
             },
         };
         came.insert(t.name.clone(), crate::kept_rows::entry(model, t, ranges, &parts));
     }
     notes.extend(crate::kept_rows::note(came));
-    let mut tables: Vec<StoredTable> = kept;
+    let renamed: Vec<(String, String)> = kept
+        .iter()
+        .map(|k| (k.from.clone(), k.table.name.clone()))
+        .collect();
+    let mut tables: Vec<StoredTable> = kept.into_iter().map(|k| k.table).collect();
     for l in &loaded {
         let Some(t) = model.tables.iter().find(|t| t.name == l.name) else {
             continue;
@@ -1578,7 +1632,8 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
     }
     // what `model.data_state` says of the tables without reading their rows (kept_data.rs)
     let mut sign_ins =
-        crate::kept_data::SignIns::of(previous.as_ref().map_or(&[], |p| p.snapshot.notes.as_slice()))?;
+        crate::kept_data::SignIns::of(prior.as_ref().map_or(&[], |p| p.snapshot.notes.as_slice()))?;
+    sign_ins.rename(&renamed);
     for l in loaded.iter().filter(|l| !l.reused) {
         if let Some(t) = model.tables.iter().find(|t| t.name == l.name) {
             sign_ins.record(s, &l.name, &crate::kept_data::families(s, t));
@@ -1588,6 +1643,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         [
             crate::kept_data::tables_note(tables.iter().map(|t| (t.name.as_str(), t.fingerprint))),
             sign_ins.note(|n| tables.iter().any(|t| t.name == n)),
+            crate::newest_rows::computed_note(model),
         ]
         .into_iter()
         .filter(|(_, v)| v.len() <= MAX_NOTE_BYTES),

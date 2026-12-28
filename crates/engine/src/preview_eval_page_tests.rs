@@ -202,8 +202,10 @@ fn the_measures_of_a_page_answer_as_the_general_evaluator() {
     let start = var("BICRAFT_FUZZ_SEED", 0x0730_0001);
     let mut tally = Tally::default();
     let before = (members_hits(), spans_hits());
-    for m in 0..cases.div_ceil(PAGES * 4) {
-        let seed = start.wrapping_add(m);
+    // (two whose members, as lists, were read by another number: G907)
+    let kept = [300_030, 400_050];
+    let drawn = (0..cases.div_ceil(PAGES * 4)).map(|m| start.wrapping_add(m));
+    for seed in kept.into_iter().chain(drawn) {
         let mut r = Rng(seed);
         let d = data(&mut r, false);
         let size = size(&d);
@@ -221,6 +223,7 @@ fn the_measures_of_a_page_answer_as_the_general_evaluator() {
                 }
             }
             // one after the other, what each keeps read by the next
+            compress_again(&s);
             run(&mut s, "dax.clear_cache", json!({}));
             for q in visuals.iter().chain(&visuals) {
                 let known = evaluate(&mut s, q, false);
@@ -239,6 +242,145 @@ fn the_measures_of_a_page_answer_as_the_general_evaluator() {
     );
     assert!(tally.answered > tally.refused * 4, "{tally:?}");
     assert!(members_hits() > before.0 && spans_hits() > before.1);
+}
+
+/// Members told by a comparison in cells whose members come as lists, not as bits (many members by many
+/// periods): new, returning and lost ones, those above a limit, and what is counted, ranked or averaged beside
+/// them. With the member of each row drawn at random, a data id is no code (G907).
+#[test]
+fn members_of_cells_too_many_for_bitmaps_answer_as_the_general_evaluator() {
+    let mut d = Few::new();
+    let day = |k: i64| CellValue::DateTime(44_197.0 + k as f64);
+    for k in 0..240 {
+        let (month, year) = (CellValue::Int(1 + k / 20), CellValue::Int(2021 + k / 120));
+        d.row("Cal", &[("Date", day(k)), ("Month", month), ("Year", year)]);
+    }
+    for k in 0..7 {
+        d.row(
+            "Prod",
+            &[("Id", CellValue::Int(k)), ("Name", text(format!("p{k}")))],
+        );
+    }
+    for k in 0..1_500u64 {
+        let r = Rng(k).below(1 << 40) as i64;
+        let mut cells = vec![
+            ("Date", day(r % 240)),
+            ("Ship", day((r >> 6) % 240)),
+            ("Prod", CellValue::Int((r >> 12) % 7)),
+            ("Qty", CellValue::Int(1 + (r >> 20) % 9)),
+        ];
+        // (some of no member)
+        if k % 50 != 0 {
+            cells.push(("Tag", text(format!("t{}", (r >> 24) % 400))));
+        }
+        d.row("Sales", &cells);
+    }
+    d.0.seg = 500;
+    let mut s = session(&d.0);
+    let first = "CALCULATE(MIN(Sales[Date]), ALL(Cal))";
+    let last = "CALCULATE(MAX(Sales[Date]), ALL(Cal))";
+    let kept = |test: &str| format!("FILTER(VALUES(Sales[Tag]), {test})");
+    let new = kept(&format!("{first} >= MIN(Cal[Date])"));
+    let mut wrong = Vec::new();
+    // (`true`: counted over the members of the cells, the path this is about, by month)
+    for (m, over) in [
+        (format!("COUNTROWS({new})"), true),
+        (
+            format!("COUNTROWS({})", kept(&format!("{first} <= MIN(Cal[Date])"))),
+            true,
+        ),
+        (
+            format!("COUNTROWS({})", kept(&format!("{first} < MIN(Cal[Date])"))),
+            true,
+        ),
+        (
+            format!("COUNTROWS({})", kept(&format!("{last} <= MAX(Cal[Date])"))),
+            true,
+        ),
+        (
+            format!(
+                "COUNTROWS({})",
+                kept(&format!("{first} >= MIN(Cal[Date]) && {last} > MAX(Cal[Date])"))
+            ),
+            true,
+        ),
+        (
+            format!(
+                "COUNTROWS({})",
+                kept("CALCULATE([Units], ALL(Cal), ALL(Prod)) > 20")
+            ),
+            true,
+        ),
+        (
+            format!(
+                "COUNTROWS({})",
+                kept("CALCULATE([Units], ALL(Cal), ALL(Prod)) > 4 * AVERAGE(Sales[Qty])")
+            ),
+            true,
+        ),
+        (
+            format!("COUNTROWS(FILTER(DISTINCT(Sales[Tag]), {first} >= MIN(Cal[Date])))"),
+            true,
+        ),
+        (format!("CALCULATE([Units], {new})"), false),
+        (
+            format!("CALCULATE(DISTINCTCOUNT(Sales[Tag]), {})", kept("[Units] > 6")),
+            false,
+        ),
+        (
+            format!(
+                "CALCULATE([Buyers], {})",
+                kept("CALCULATE([Units], ALL(Cal)) > 12")
+            ),
+            false,
+        ),
+        (
+            "SUMX(TOPN(3, VALUES(Sales[Tag]), [Units], DESC, Sales[Tag]), [Units])".into(),
+            false,
+        ),
+        (
+            "CALCULATE([Buyers], FILTER(ALL(Cal[Date]), Cal[Date] <= MAX(Cal[Date])))".into(),
+            false,
+        ),
+        (
+            format!(
+                "COUNTROWS(EXCEPT(VALUES(Sales[Tag]), CALCULATETABLE(VALUES(Sales[Tag]), {})))",
+                "FILTER(ALL(Cal), Cal[Date] < MIN(Cal[Date]))"
+            ),
+            false,
+        ),
+        ("AVERAGEX(VALUES(Sales[Tag]), [Units])".into(), false),
+    ] {
+        for by in [
+            "Cal[Month]",
+            "Cal[Date]",
+            "Cal[Month], Prod[Name]",
+            "ROLLUPADDISSUBTOTAL(Cal[Year], \"y\", Cal[Month], \"m\")",
+            "Prod[Name], TREATAS({2, 3, 5}, Sales[Qty])",
+        ] {
+            let q = format!("EVALUATE SUMMARIZECOLUMNS({by}, \"v\", {m})");
+            let known = evaluate(&mut s, &q, false);
+            assert!(known.is_ok(), "{q}: {known:?}");
+            for (lists, threads) in [(false, 4), (true, 1), (true, 4)] {
+                compress_again(&s);
+                run(&mut s, "dax.clear_cache", json!({}));
+                let before = members_hits();
+                set_lowered(lists);
+                bicraft_scan::set_threads(Some(threads));
+                let got = evaluate(&mut s, &q, true);
+                bicraft_scan::set_threads(None);
+                set_lowered(false);
+                assert!(!over || by != "Cal[Month]" || members_hits() > before, "{q}");
+                if !agree(&known, &got, false, EXACT) {
+                    wrong.push(format!(
+                        "lists {lists}, {threads} threads: {q}\n  {:?}",
+                        apart(&known, &got, EXACT)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// How many times the measures of a page read the facts: once or twice each, however many cells, and

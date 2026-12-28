@@ -12,7 +12,7 @@
 // bars, labels bolder in Bold. The TypeScript twin of crates/render/src/chart_pack/sankey.rs.
 "use strict";
 
-import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, highlighted, hlNum, langOf, lookOfInput, optBool, optColor, optNum, optionsOf, poly, rect, rowsOf, shownOr, text, textIn } from "./kit";
+import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, highlighted, hlNum, langOf, lookOfInput, optBool, optColor, optNum, optionsOf, outlined, poly, rect, rowsOf, shownOr, text, textIn } from "./kit";
 import { bar, bold, color as colorOf, dim, part, pushCard, textW } from "./runtime/style";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { word } from "./runtime/strings";
@@ -650,7 +650,7 @@ export function layoutSankey(input: any, w: number, h: number): Out {
             hit.fade = true;
         }
         out.hits.push(hit);
-        p.push(bar(k, xOf(x.col), x.y, nodeW, Math.max(x.h, 1), color(i), ""));
+        p.push(outlined(bar(k, xOf(x.col), x.y, nodeW, Math.max(x.h, 1), color(i), ""), o, k));
     }
     const weight = bold(k) ? 600 : 400;
     if (showLabels) {

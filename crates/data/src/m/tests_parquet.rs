@@ -376,6 +376,51 @@ fn packed_columns_are_the_evaluators_values() {
     }
 }
 
+/// G830: the rows of a file given on by blocks are not counted cell by cell, a type step on them or not, so that
+/// a file is not refused for having many; the limit still stops a file past it, rows held one by one, and a
+/// query without end.
+#[test]
+fn rows_given_on_by_blocks_take_few_steps() {
+    let rows = 4_000i64;
+    let bytes = File::new()
+        .group_rows(1_000)
+        .column(C::int64("Id", (0..rows).map(Some).collect()).required())
+        .column(
+            C::int64("Price", (0..rows).map(|i| Some(i * 7)).collect()).logical(Logical::Decimal {
+                scale: 2,
+                precision: 10,
+            }),
+        )
+        .to_bytes();
+    let (_dir, mut opts, p) = setup(&bytes);
+    let file = format!(
+        "let Source = Parquet.Document(File.Contents(\"{p}\")), Typed = Table.TransformColumnTypes(Source, \
+         {{{{\"Price\", Currency.Type}}}}, \"en-US\") in Typed"
+    );
+    let by_blocks = |expr: &str, opts: &SourceOptions| {
+        let mut read = 0usize;
+        let mut sink = |chunk: crate::Chunk| {
+            read += chunk.row_count();
+            Ok(())
+        };
+        super::load_m_chunks(expr, opts, &mut sink).map(|c| match c {
+            super::Chunked::Streamed { rows, .. } => assert_eq!(rows, 4_000),
+            super::Chunked::Whole(_) => panic!("not read by blocks"),
+        })?;
+        Ok::<usize, Error>(read)
+    };
+    let refused = |e: Error| matches!(&e, Error::LimitExceeded(why) if why.contains("steps"));
+    // (the bytes of the file are counted too, one in 64)
+    opts.limits.max_steps = 3_000;
+    assert_eq!(by_blocks(&file, &opts).unwrap(), 4_000);
+    // each cell is held
+    assert!(refused(super::load_m_with(&file, &opts).unwrap_err()));
+    let endless = "Table.FromList(List.Generate(() => 0, each true, each _ + 1), Splitter.SplitByNothing())";
+    assert!(refused(by_blocks(endless, &opts).unwrap_err()));
+    opts.limits.max_steps = 50;
+    assert!(refused(by_blocks(&file, &opts).unwrap_err()));
+}
+
 /// A file with nested columns: records, lists and maps in the editor, left out of a load as a binary
 /// column is, whichever path reads the others.
 #[test]

@@ -234,9 +234,10 @@ const MAX_TOLD_APART: usize = 4096;
 type DataKey = (u64, u64, u64, u64);
 
 /// The clock as the roles' filters read it (`TODAY()`): like the answers, the rows they keep are those
-/// of the day, or of the moment a caller sets.
+/// of the day, of the minute when one reads `NOW()`, or of the moment a caller sets.
 fn clock(s: &Session) -> u64 {
-    super::clock_key(s, &unlimited(s))
+    let limits = unlimited(s);
+    super::moment::Moments::of(s).shared_clock(s, super::clock_key(s, &limits), &limits)
 }
 
 /// A secured state and what it was built for.
@@ -810,6 +811,7 @@ impl PreviewCache {
                 store: main.store.clone(),
                 opened: main.opened.clone(),
                 view: main.view.clone(),
+                newest: main.newest.clone(),
                 own: main.own.clone(),
                 literal: main.literal.clone(),
                 literal_inputs: main.literal_inputs,
@@ -964,8 +966,8 @@ impl Session {
         let keys = crate::datasrc::member_keys(Some(model));
         let mut out = SeenValues::default();
         // (the kept rows' columns hold no value that none of them uses, `keep_rows`)
-        for v in data.values.iter() {
-            match v {
+        for v in data.values.cells() {
+            match v.as_ref() {
                 CellValue::Text(t) => {
                     out.texts.insert(keys.equivalence_key(t));
                     out.lower.push(t.to_lowercase());

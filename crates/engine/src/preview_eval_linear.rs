@@ -38,6 +38,7 @@ use std::sync::Arc;
 use bicraft_dax::ast::Expr;
 use bicraft_model::DataType;
 use bicraft_scan as scan;
+use bicraft_scan::pool::Once as _;
 
 use super::super::Bind;
 use super::super::currency::Kind;
@@ -45,6 +46,7 @@ use super::iterx::{Fused, KPart, Kept, MAX_CELLS, hit, off};
 use super::{
     Acc, Agg, ColId, Engine, Entry, EntryKey, FCtx, Fail, PredSet, Scope, TabId, V, folds, rel_key, trace,
 };
+use crate::preview::bound;
 
 /// Most terms of an expression.
 const MAX_TERMS: usize = 8;
@@ -55,6 +57,11 @@ const MAX_FACTORS: usize = 8;
 /// Most groups of one term's scan shared by cells evaluated one by one: beyond, the filter on the
 /// column with the most codes restricts the scan instead of grouping it.
 const MAX_SHARED_GROUPS: usize = 1 << 22;
+
+/// Rows for each group of a term's scan that make it cost less than computing the expression on vectors, and
+/// groups that are few whatever the rows.
+const ROWS_PER_GROUP: usize = 8;
+const FEW_GROUPS: usize = 1 << 12;
 
 /// Every row's value stays below this (in units), and so do the sums of whole numbers.
 const EXACT: u128 = 1 << 52;
@@ -192,7 +199,7 @@ impl Engine<'_, '_> {
             Expr::Number { .. } | Expr::Name { .. } => Ok(constant(e, s).map(|x| {
                 let kind = self.kind_in(e, (s.rc, Some(s.fc)), s.env);
                 vec![Term {
-                    real: !x.cur && kind == Some(Kind::Real),
+                    real: !x.cur && matches!(kind, Some(Kind::Real | Kind::Date)),
                     whole: !x.cur && kind == Some(Kind::Int),
                     ..x
                 }]
@@ -309,11 +316,7 @@ impl Engine<'_, '_> {
             whole,
             factors: vec![Factor {
                 col,
-                largest: *d
-                    .derived
-                    .get()
-                    .largest
-                    .get_or_init(|| largest(&vals).unwrap_or(0)),
+                largest: *d.derived.get().largest.once(|| largest(&vals).unwrap_or(0)),
                 vals,
                 part,
                 card: d.values.len(),
@@ -372,18 +375,19 @@ impl Engine<'_, '_> {
         self.fold(agg, c, &d, &e, &groups).map(Some)
     }
 
-    /// Whether no term's scan has more groups than there are rows: past it, most rows meet a group of
+    /// Whether no term's scan has more than `most` groups: past as many as rows, most rows meet a group of
     /// their own, and reading them by blocks costs less.
     pub(super) fn terms_are_few(
         &mut self,
         terms: &[Term],
-        rows: &Kept,
+        t: TabId,
         fc: &FCtx,
         cells: &[KPart],
+        most: usize,
     ) -> Result<bool, Fail> {
         for x in terms {
-            let groups = self.term_key(x, rows.t, fc, cells)?.and_then(|(_, f)| f.groups());
-            if groups.is_none_or(|g| g > rows.n) {
+            let groups = self.term_key(x, t, fc, cells)?.and_then(|(_, f)| f.groups());
+            if groups.is_none_or(|g| g > most) {
                 return Ok(false);
             }
         }
@@ -399,7 +403,7 @@ impl Engine<'_, '_> {
             let fits = self
                 .term_key(x, t, fc, cells)?
                 .and_then(|(_, f)| f.groups())
-                .is_some_and(|g| g <= MAX_SHARED_GROUPS);
+                .is_some_and(|g| g <= bound(MAX_SHARED_GROUPS, 8));
             if !fits {
                 return Ok(false);
             }
@@ -556,6 +560,26 @@ impl Engine<'_, '_> {
             }
         }
         Ok(self.fuse(fc, t, &parts)?.map(|f| (summed, f)))
+    }
+
+    /// Whether the scans of the exact products `body` adds up over `t` for `cells` have many groups beside the
+    /// rows, so that their kernels may not be the cheapest way; `false` for another expression.
+    pub(super) fn many_term_groups(
+        &mut self,
+        body: &Expr,
+        t: TabId,
+        (s, fc): (&Scope, &FCtx),
+        cells: &[KPart],
+    ) -> Result<bool, Fail> {
+        let n = self.rows(t)?;
+        let Some(terms) = self.linear_terms(body, t, s, fc, 0)? else {
+            return Ok(false);
+        };
+        if off() || column_of(&terms).is_none() {
+            return Ok(false);
+        }
+        let most = (n / ROWS_PER_GROUP).max(bound(FEW_GROUPS, 1));
+        Ok(!self.terms_are_few(&terms, t, fc, cells, most)? && exact(&terms, n))
     }
 
     /// The sum of the term `x` and its rows with a value, for each of the `n` combinations of the

@@ -253,6 +253,56 @@ fn summarized_csv_and_xlsx_equal_the_visual_query() {
     assert_eq!(body, want_sorted);
 }
 
+/// A visual drilled to a level of its hierarchy, or opened to several, exports the levels it shows.
+#[test]
+fn a_drilled_visual_exports_the_levels_it_shows() {
+    let mut s = shop();
+    for (kind, axis, value) in [
+        ("clusteredColumnChart", "Category", "Y"),
+        ("pivotTable", "Rows", "Values"),
+    ] {
+        let v = add_visual(
+            &mut s,
+            kind,
+            json!([{"role": axis, "field": "Product[Category]"}, {"role": axis, "field": "Product[Product]"},
+                   {"role": value, "field": "[Total]"}]),
+        );
+        let point = json!([{"c": 0, "v": "Wheels"}]);
+        let mut levels = std::collections::HashSet::new();
+        for action in [
+            json!({"action": "drill_up"}),
+            json!({"action": "drill_down", "point": point}),
+            json!({"action": "drill_up"}),
+            json!({"action": "drill_next"}),
+            json!({"action": "drill_up"}),
+            json!({"action": "drill_expand"}),
+        ] {
+            let mut p = action.clone();
+            p["page"] = json!("Main");
+            p["visual"] = json!(v);
+            p["role"] = json!(axis);
+            if s.execute("view.interact", &p).is_err() {
+                // (nothing to come up from at the start)
+                assert_eq!(action["action"], "drill_up");
+            }
+            let d = shown(&s, &v);
+            let names: Vec<&Value> = d["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| &c["name"])
+                .collect();
+            let r = run(&mut s, "visual.export_data", json!({"visual": v}));
+            assert_eq!(r["columns"], json!(names), "{kind} {action}");
+            if kind != "pivotTable" {
+                assert_eq!(r["rows"], d["rows"].as_array().unwrap().len(), "{kind} {action}");
+            }
+            levels.insert(r["columns"].to_string());
+        }
+        assert!(levels.len() > 1, "{kind}: {levels:?}");
+    }
+}
+
 #[test]
 fn underlying_groups_aggregated_columns_and_follows_the_setting() {
     let mut s = shop();

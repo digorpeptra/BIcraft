@@ -471,7 +471,6 @@
   "the time scale takes ISO dates (2024-01-31)": "`time` スケールにはISO形式の日付（2024-01-31）を指定します",
   "the x scale is a band (categories): give `category` or a category's text, or make spec.x.scale linear or time": "xのスケールは `band`（カテゴリ）です。`category` かカテゴリのテキストを指定するか、spec.x.scale を `linear` か `time` にしてください",
   "the y scale is linear": "yのスケールは `linear` です",
-  "top or bottom": "`top` か `bottom` です",
   "true or false is needed": "`true` または `false` が必要です",
   "true, false or \"percent\" (a 100 % stack)": "`true`、`false`、\"percent\"（100%積み上げ）のいずれかです",
   "two colours are needed": "2つの色が必要です",

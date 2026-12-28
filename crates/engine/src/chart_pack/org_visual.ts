@@ -8,7 +8,7 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine, ownFormatsOf, styleOptions } from "./base";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, outlineOptions, roleColumn, rowsOf, tipLine, ownFormatsOf, styleOptions } from "./base";
 import { Hit, Out, optNum, respelled, turnedInput } from "./kit";
 import { TextShown } from "./runtime/textsettings";
 import { MAX_TOGGLED, layoutOrg } from "./org";
@@ -96,6 +96,7 @@ export class Visual extends PackVisual implements IVisual {
                 linkColor: objectValue(dv, "links", "color", ""),
                 linkWidth: objectValue(dv, "links", "width", NaN),
                 toggled: this.toggled(),
+                ...outlineOptions(dv),
             },
         };
     }
@@ -239,6 +240,6 @@ export class Visual extends PackVisual implements IVisual {
                 number("links", "width", L("Width"), objectValue(dv, "links", "width", minimal(k) ? 1 : 1.5), 0.5, 10),
             ]),
         ]);
-        return this.pane([nodes, tree, links]) as any;
+        return this.pane([nodes, tree, links], [this.outlineCard()]) as any;
     }
 }

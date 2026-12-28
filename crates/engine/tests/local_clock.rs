@@ -488,3 +488,52 @@ fn a_snapshot_by_the_hour_is_a_minutes() {
     let (first, next) = filter("minutes");
     assert!(first.is_some() && next > first, "{first:?} {next:?}");
 }
+
+/// A measure and a role that read `NOW()` are answered at the time of the question: they kept the day's
+/// first answer. What reads no moment keeps its own, and the page is another one a minute later.
+#[test]
+fn what_reads_now_is_answered_at_the_time_of_the_question() {
+    let clock = Clock::take();
+    clock.set("2026-06-10T08:00:00Z", "UTC0");
+    let mut s = days();
+    for (name, dax) in [
+        ("Clock", "FORMAT(NOW(), \"hh:nn\")"),
+        ("Through", "\"at \" & [Clock]"),
+        ("Date now", "FORMAT(TODAY(), \"yyyy-mm-dd\")"),
+    ] {
+        let p = json!({"table": "Cal", "name": name, "expression": dax});
+        run(&mut s, "measure.add", p);
+    }
+    let [day, now, through] = ["[Date now]", "[Clock]", "[Through]"].map(|m| add_visual(&mut s, "card", m));
+    let view = Interactions::default();
+    let told = |s: &Session, v: &str| shown(s, v)["data"]["rows"][0][0].clone();
+    assert_eq!(told(&s, &now), "08:00");
+    assert_eq!(told(&s, &through), "at 08:00");
+    let minute = s.snapshot_minute(&view);
+    clock.set("2026-06-10T15:30:00Z", "UTC0");
+    assert_eq!(told(&s, &now), "15:30");
+    assert_eq!(told(&s, &through), "at 15:30");
+    assert_eq!(told(&s, &day), "2026-06-10");
+    assert!(minute.is_some() && s.snapshot_minute(&view) > minute);
+    let p = json!({"page": "Main", "visual": now});
+    assert_eq!(run(&mut s, "visual.rows", p)["data"]["rows"][0][0], "15:30");
+
+    // the days a role keeps, by the hour
+    run(&mut s, "role.add", json!({"name": "Early"}));
+    let filter = "HOUR(NOW()) < 12";
+    let p = json!({"role": "Early", "table": "Cal", "filter_expression": filter});
+    run(&mut s, "role.set_filter", p);
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "view_as", "roles": ["Early"]}),
+    );
+    let mut rows = |utc: &str| {
+        clock.set(utc, "UTC0");
+        let q = json!({"query": "EVALUATE ROW(\"n\", COUNTROWS(Cal) + 0)"});
+        run(&mut s, "dax.evaluate", q)["results"][0]["rows"][0]["[n]"].as_i64()
+    };
+    let early = rows("2026-06-11T08:00:00Z");
+    assert!(early > Some(0), "{early:?}");
+    assert_eq!(rows("2026-06-11T15:30:00Z"), Some(0));
+}

@@ -346,6 +346,13 @@ impl Pool {
         }
     }
 
+    /// The bytes of the limit not reserved; all there may be without a limit.
+    pub fn left(&self) -> usize {
+        self.limit().map_or(usize::MAX, |limit| {
+            limit.saturating_sub(self.used.load(Ordering::Relaxed))
+        })
+    }
+
     /// A query starts: it shares the limit with the others running until the ticket drops.
     pub fn enter_query(&'static self) -> QueryTicket {
         let counted = self.limit().is_some();

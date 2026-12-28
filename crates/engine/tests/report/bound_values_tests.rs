@@ -354,6 +354,24 @@ fn measure_bound_text_and_button_values_are_inserted() {
     assert!(st.iter().all(|(_, s, _)| s == "drawn"), "{st:?}");
 }
 
+/// Commas after the decimals of a format scale a bound text too: a button of `0.0,, "M"` said 1450000000.0 M.
+#[test]
+fn a_bound_text_is_scaled_as_its_format_says() {
+    let mut s = model();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Scaled", "expression": "1450000000", "format_string": "0.0,, \"M\""}),
+    );
+    add_raw(
+        &mut s,
+        "button",
+        "actionButton",
+        json!({"text": [{"properties": {"text": measure("Scaled")}, "selector": {"id": "default"}}]}),
+    );
+    assert_eq!(visual(&s, "button")["button"]["text"], "1450.0 M");
+}
+
 /// A text box has no field: a value the time budget left out still waits for a later snapshot,
 /// which computes it.
 #[test]

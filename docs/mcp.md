@@ -167,7 +167,7 @@ reach all of them.
 | `set_measure` | `measure.set` | Change, rename or reformat a measure |
 | `add_relationship` | `relationship.add` | Relate `Table[Column]` (many side) to `Table[Column]` (one side); `name?` (unique) instead of a new GUID. One-to-one cross filters in both directions (its default; `cross_filter: "single"` is refused: Desktop does not open such a file). `security_filtering?`, `assume_referential_integrity?` (DirectQuery or Dual tables); without `active` it is added inactive when another is active between the two tables or paths would become ambiguous; a "one" side with duplicates or blanks, or no unique side (unless many-to-many), is refused; `check: true` answers the review (errors, warnings, suggested cardinality and direction from the data) and changes nothing |
 | `set_relationship` | `relationship.set` | Change a relationship in place: `{from, to}` (or `{name}`) as it is now, `new_from?`, `new_to?`, `active?`, `cross_filter?`, cardinalities; a pair that is not related is answered with what `from` is related to |
-| `save` | `file.save` | Save the open file: a PBIP project (the report too when it was edited, as PBIR), a PBIX/PBIT (the edited model and/or report, written back in place), or `model.bim`. Every file of a project changes or none; refused when another program changed the file since it was opened (`overwrite: true` writes over it, [recovery.md](recovery.md#saves-that-are-cut-short)) |
+| `save` | `file.save` | Save the open file: a PBIP project (the report too when it was edited, as PBIR), a PBIX/PBIT (the edited model and/or report, written back in place), or `model.bim`. Every file of a project changes or none; refused when another program changed the file since it was opened (`overwrite: true` writes over it, [recovery.md](recovery.md#saves-that-are-cut-short)). A PBIX/PBIT with nothing to save is left as it is, its backup too: `unchanged: true` |
 | `save_as` | `file.save_as` | Save, or convert, to a new PBIP project (`out/Name.pbip`, with the report), a `.pbit`, a `.pbix` (a project's rows are the newest known, those its last refresh kept or its `.pbi/cache.abf`'s, and `read_at` says when each table's were read; for a table neither holds, a PBIT, a `model.bim` or a new model, the queries are run; `empty_tables: true` writes a table whose source BIcraft cannot run without rows), or `model.bim` (model only); the target becomes the open file. See "Conversions" in *Report rules* |
 | `convert` | `file.convert` | Convert a file without opening it (`{from, to, format?, report_format?, cache?, overwrite?, strict?}`); the open file is not touched |
 | (`run_command`) | `file.redact` | `{path, out, data?, overwrite?, dry_run?}`: a copy of a PBIX, PBIT, PBIP or model.bim for a bug report that keeps what is known to be harmless. Left out whatever they say (`left_out: [{code, count, what}]`): the text of the queries and parameters (each gives the same columns and types), comments, descriptions, tools' annotations, the settings of the data sources; connection strings, credentials, accounts, paths and URLs found elsewhere (with `data`, the stored text values) become stable placeholders; the stored rows, names, formulas and the report stay, a project copy with its cache rebuilt from the newest rows. `check: {summary, bytes_searched, kept, kept_count, unchecked, unchecked_count}` lists what the finished copy keeps on purpose and what it keeps that nobody checked, each `{code, place, what}`; `summary` is the number of the latter by kind, `{code, count, what}`, what is most likely to tell something first. **`verified` is always `false`**: nothing proves that a copy holds no secret, so show both lists before it is shared. Returns counts, placeholders and their places, never the original values; `dry_run` writes nothing; also `bicraft-cli redact IN OUT [--data]`, `bicraft-cli redact IN --dry-run` ([formats/import-sources.md](formats/import-sources.md#fileredact)) |
@@ -413,6 +413,7 @@ take `update_report: true` (see below).
 |---|---|
 | `session.revision` | `{}`: `{revision, dirty, report_dirty}`; `run_command` and `batch` take `expected_revision` ([web-deployment.md](web-deployment.md)) |
 | `view.set_as_of` | `{as_of}`: the date `TODAY()`, `NOW()` and relative filters use in previews; `null`: the clock |
+| `view.kept` | `{kind?, keep?, forget?, limit_mb?}`: what BIcraft keeps on this computer between sessions (`tables`, `aggregations`, `last_state`, `checked_files`): the room each takes, this user's settings, and its removal; without parameters, only reads. No command ever gives a value of a kept last state ([storage-engine.md](storage-engine.md#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976)) |
 | `env.list` | `{env_file?}`: read-only; the profiles of `bicraft.env.yaml` ([sources-env.md](sources-env.md)) |
 | `dax.memory` | `{budget?, query_budget?}`: the memory DAX queries may keep and use, and what is held ([beyond-ram.md](beyond-ram.md)) |
 | `dax.aggregations` | `{enabled?, build?}`: the aggregations BIcraft derives from the report and keeps in memory ([storage-engine.md](storage-engine.md)) |
@@ -2547,7 +2548,9 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   the results of a function query over each row, one argument per parameter
   (`query.list` and `query.steps` give a function's `function_parameters: [{name, type}]`).
   `split_length {column, length, parts?}` splits a text every `length` characters into
-  `column.1`, `column.2`… `count_rows` (`Table.RowCount`) and `to_list {column}` (Convert to list
+  `column.1`, `column.2`… `split_positions {column, positions: [0, 6, 14]}` cuts it at these places, a
+  column for each, and `split_transition {column, transition: lower_to_upper | upper_to_lower |
+  digit_to_non_digit | non_digit_to_digit, parts?}` where its characters change kind. `count_rows` (`Table.RowCount`) and `to_list {column}` (Convert to list
   and Drill down: `Step[Column]`) make the query a value: preview it with `scalar: true`, a list
   showing as a column `List` of its first values. Parse › JSON is `column_op
   {op: parse_json}` (`Json.Document`, typed `any`); Parse › XML `{op: parse_xml}` (`Xml.Tables`,
@@ -2695,6 +2698,14 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   parameters, m_attributes?, group?, grouped?}`; the editor adds it not loaded, in that group,
   and Close & Apply ties it (`query.apply` `function_of`): the function then follows its sample
   ([formats/model-objects.md](formats/model-objects.md), *Create function*).
+- **`query.combine_files {…, of?, after?, column?, file?, item?, skip_errors?, detect_types?}`** (read; Combine
+  files): the files of a folder's list (its `Content` column) read as the example `file` is and put one after
+  the other. Returns `query.steps`'s answer for the query with its new steps, and `queries` (`Parameter1`, `Sample
+  File`, `Transform File`, `Transform Sample File`, each with its `group`, `load: false` and the function's
+  `function_of`), `files`, `items`, `item`, `example` (its first 20 rows) and `warnings`. Give them to
+  `query.apply` (`queries`, `loads`, `moves`): change `Transform Sample File`, the function follows it. The columns are
+  the example's; a file that cannot be read fails the query unless `skip_errors`
+  ([formats/data-sources.md](formats/data-sources.md#the-steps-of-combine-files-and-of-the-splits)).
 - **`query.functions {queries?}`** (read; Invoke custom function): the queries that are functions
   (the editor's drafts first), each with its `parameters` (`name`, `type`, `nullable`,
   `optional`), read from the M text without evaluating it. `query.apply_step {step: {kind:

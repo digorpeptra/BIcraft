@@ -347,3 +347,52 @@ fn pool_rows_per_thread_asked_first_inside_a_loop_do_not_wait() {
         "the loops wait for one another"
     );
 }
+
+/// `f`, stopped when it does not end: a loop that waits for itself would hold the tests up for ever.
+fn ends(f: impl FnOnce() + Send + 'static) {
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = done.send(());
+    });
+    let ended = ended.recv_timeout(Duration::from_secs(60));
+    assert!(ended.is_ok(), "the loops wait for one another, or a task failed");
+}
+
+/// G863: a value whose making is a loop, first asked for by every task of another loop at once, is made, once.
+#[test]
+fn pool_a_value_made_by_a_loop_is_made_inside_another() {
+    ends(|| {
+        for _ in 0..50 {
+            let (cell, made) = (OnceLock::new(), AtomicUsize::new(0));
+            let make = || {
+                made.fetch_add(1, Ordering::Relaxed);
+                map(64, |i| {
+                    std::thread::sleep(Duration::from_micros(20));
+                    i
+                })
+            };
+            let read = map(16, |_| cell.once(make).as_ref().map(Vec::len));
+            assert!(read.is_some_and(|all| all.iter().all(|n| *n == Some(64))));
+            assert_eq!(made.load(Ordering::Relaxed), 1);
+        }
+    });
+}
+
+/// The loops of [`alone`] stay on the thread that starts them, and those after it do not.
+#[test]
+fn pool_alone_keeps_the_loops_on_their_thread() {
+    let here = std::thread::current().id();
+    let ids = || {
+        map(32, |_| {
+            std::thread::sleep(Duration::from_millis(1));
+            std::thread::current().id()
+        })
+    };
+    assert!(alone(ids).unwrap().iter().all(|id| *id == here));
+    assert!(catch_unwind(|| alone(|| panic!("on purpose"))).is_err());
+    assert!(!is_alone());
+    if process_threads() > 1 {
+        assert!(ids().unwrap().iter().any(|id| *id != here));
+    }
+}

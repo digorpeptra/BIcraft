@@ -627,6 +627,17 @@ fn windows_read_an_axis_expanded_two_levels_past_the_snapshots() {
         json!([{"role": "Category", "field": "Big[S]"}, {"role": "Category", "field": "Big[K]"},
                {"role": "Y", "field": "Sum(Big[N])"}]),
     );
+    // both levels shown, as Expand all down one level marks them
+    let pages = &mut s.report.as_mut().unwrap().pages;
+    let v = pages.iter_mut().flat_map(|p| &mut p.visuals).next().unwrap();
+    let mut query = bicraft_report::query::effective(v).unwrap();
+    for p in query["queryState"]["Category"]["projections"]
+        .as_array_mut()
+        .unwrap()
+    {
+        p["active"] = json!(true);
+    }
+    v.visual_extra.insert("query".into(), query);
     let snap = snapshot_data_of(&s, "c");
     assert_eq!(snap["truncated"], true, "{}", snap["truncated"]);
     let mut pairs: Vec<String> = Vec::new();

@@ -60,6 +60,11 @@ pub(super) fn build(path: &Path) {
     run(&mut s, "file.save_as", json!({"path": path}));
 }
 
+/// Bytes of the numbers of `Sales[Amount]` one by one, as a grouping by ranges reads them under a budget: 16 for each of its
+/// 997 values and the blank. A session without a budget adds the column up by its data ids and holds none: the
+/// budgets below are what it holds, and these.
+pub(super) const AMOUNTS: u64 = 16 * 998;
+
 pub(super) const QUERIES: &[&str] = &[
     "EVALUATE ROW(\"s\", SUM(Sales[Amount]), \"n\", COUNTROWS(Sales), \"d\", DISTINCTCOUNT(Sales[Store]))",
     "EVALUATE SUMMARIZECOLUMNS(Product[Category], \"a\", SUM(Sales[Amount]), \"q\", SUM(Sales[Qty])) ORDER BY Product[Category]",
@@ -101,7 +106,7 @@ fn answers_under_a_tiny_budget_are_the_answers_without_one() {
     let m = memory(&mut free, json!({}));
     assert_eq!(m["evictions"], 0);
     assert_eq!(m["backup"]["where"], "memory", "no budget: nothing is written");
-    let largest = m["largest_column_bytes"].as_u64().unwrap();
+    let largest = m["largest_column_bytes"].as_u64().unwrap() + AMOUNTS;
     let total = m["column_bytes"].as_u64().unwrap();
     assert!(
         total > largest + largest / 4,
@@ -269,7 +274,7 @@ fn a_one_off_query_does_not_evict_the_usual_columns() {
     for q in usual {
         run(&mut free, "dax.evaluate", json!({ "query": q }));
     }
-    let two = memory(&mut free, json!({}))["column_bytes"].as_u64().unwrap();
+    let two = memory(&mut free, json!({}))["column_bytes"].as_u64().unwrap() + AMOUNTS;
     let mut s = open(&path);
     // the two usual columns and a little more
     memory(&mut s, json!({"budget": two + two / 4}));

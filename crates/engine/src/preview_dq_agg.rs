@@ -2336,14 +2336,8 @@ fn numbered(
         );
     }
     Some((
-        LiteralTable {
-            rows: data.rows,
-            columns: groups,
-        },
-        LiteralTable {
-            rows: kept.len(),
-            columns,
-        },
+        LiteralTable::of(data.rows, groups),
+        LiteralTable::of(kept.len(), columns),
     ))
 }
 
@@ -2728,10 +2722,7 @@ fn dim_rows(d: &Dim<'_>, j: usize, groups: &LiteralTable) -> Option<LiteralTable
             Arc::new(ColData::from_stored(values).ok()?),
         );
     }
-    Some(LiteralTable {
-        rows: rows.len(),
-        columns,
-    })
+    Some(LiteralTable::of(rows.len(), columns))
 }
 
 /// The value of row `r` of `c` (blank past its rows).
@@ -2764,7 +2755,7 @@ fn stacked(parts: &[&LiteralTable]) -> Option<LiteralTable> {
         }
         columns.insert(n.clone(), Arc::new(ColData::from_stored(values).ok()?));
     }
-    Some(LiteralTable { rows, columns })
+    Some(LiteralTable::of(rows, columns))
 }
 
 /// The rows of `a` and then those of `b` whose value of column `key` (lower-cased) `a` does not
@@ -2781,10 +2772,7 @@ fn union_rows(a: &LiteralTable, b: &LiteralTable, key: &str) -> Option<LiteralTa
         let values = keep.iter().map(|r| cell(c, *r)).collect();
         columns.insert(n.clone(), Arc::new(ColData::from_stored(values).ok()?));
     }
-    Some(LiteralTable {
-        rows: keep.len(),
-        columns,
-    })
+    Some(LiteralTable::of(keep.len(), columns))
 }
 
 /// What the source sent for one pass: the fact's columns its query returns, as the copy names
@@ -3046,7 +3034,7 @@ fn whole(
             e.insert(Arc::new(ColData::from_stored(vec![CellValue::Null; rows]).ok()?));
         }
     }
-    Some((LiteralTable { rows, columns }, Arc::clone(&f.meta)))
+    Some((LiteralTable::of(rows, columns), Arc::clone(&f.meta)))
 }
 
 /// How the source joins each dimension of `g` ([`Dim::upper`], [`Dim::cut`]), or that it is read

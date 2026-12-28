@@ -33,6 +33,7 @@ use super::super::{Bind, FKind, MAX_EXPR_DEPTH, V, factrows::cond_text};
 use super::blocks::stops;
 use super::cells::CellItem;
 use super::{ColData, ColId, Combos, Engine, Env, FCtx, Fail, Filter, Lut, NONE, Scope, TabId, internal};
+use crate::preview::bound;
 
 /// Combinations evaluated one by one when they cannot be together.
 const ONE_BY_ONE: usize = 1 << 12;
@@ -407,7 +408,7 @@ impl Engine<'_, '_> {
         if let Some((v, _held)) = self.cell_form(CellItem::Expr(e), &sc, base, keys, combos)? {
             return Ok(Some(v.into_iter().map(Some).collect()));
         }
-        if combos.len() > ONE_BY_ONE {
+        if combos.len() > bound(ONE_BY_ONE, 2) {
             return Ok(None);
         }
         let mut out = Vec::with_capacity(combos.len());

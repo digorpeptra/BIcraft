@@ -184,11 +184,11 @@ impl Engine<'_, '_> {
             let link = match self.one_row.links.get(&key) {
                 Some(l) => Arc::clone(l),
                 None => {
-                    let rows = self.leads(t, key.1.clone())?.as_ref().clone();
+                    let rows = self.leads(t, key.1.clone())?;
                     let l = Arc::new(Link {
                         to: *d,
                         hops: key.1.clone(),
-                        rows,
+                        rows: Arc::unwrap_or_clone(rows).into(),
                         cols: self.table_cols(*d),
                         fp: Default::default(),
                     });

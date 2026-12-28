@@ -6,7 +6,7 @@
 //! Role: export csv excel
 //!
 //! - **Summarized data**: the fields of the visual in their order, aggregated as the visual
-//!   aggregates them, under its filters, slicers and cross-filters; every level of a hierarchy.
+//!   aggregates them, under its filters, slicers and cross-filters; of a hierarchy, the levels the visual shows (G646).
 //! - **Underlying data**: each aggregated column grouped instead of aggregated, and the data
 //!   flattened as Microsoft Learn (same page) describes the underlying export, in BIcraft's
 //!   reading: the other visible columns of each table that holds an aggregated column or a
@@ -339,6 +339,9 @@ pub(crate) fn export_data_on(
         .page(&page.name)
         .and_then(|pg| pg.visual(&v.name).map(|v| (pg, v)))
         .unwrap_or((page, v));
+    // the levels it shows of a hierarchy drilled or not
+    let drilled = crate::preview::at_drill_level(v);
+    let v = drilled.as_ref().unwrap_or(v);
     let limit = match format {
         Format::Csv => csv_rows(),
         Format::Xlsx => XLSX_ROWS,
@@ -1084,33 +1087,6 @@ fn escape_into(o: &mut String, s: &str) {
             c => o.push(c),
         }
     }
-}
-
-/// The text of a workbook's cell whose characters are written `_x0041_` ([`xml_escape`]).
-pub(crate) fn unescape_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(at) = rest.find("_x") {
-        let (before, from) = rest.split_at(at);
-        out.push_str(before);
-        let code = from
-            .get(2..6)
-            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
-        let c = code
-            .filter(|_| from.get(6..7) == Some("_"))
-            .and_then(|h| u32::from_str_radix(h, 16).ok())
-            .and_then(char::from_u32);
-        let used = if let Some(c) = c {
-            out.push(c);
-            7
-        } else {
-            out.push('_');
-            1
-        };
-        rest = from.get(used..).unwrap_or_default();
-    }
-    out.push_str(rest);
-    out
 }
 
 /// The spreadsheet column letters of 0-based column `i` (A, B, …, Z, AA, …).

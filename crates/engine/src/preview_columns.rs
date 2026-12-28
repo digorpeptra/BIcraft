@@ -851,10 +851,10 @@ impl lines::Rows for ColumnRows {
         };
         let code = || self.code(row, f).map(|c| c as usize);
         match self.fields.get(f) {
-            // (a text is borrowed: the values are then written out)
-            Some(Cells::Group(_, data)) if data.values.texts() => code()
-                .and_then(|c| data.values.get(c))
-                .map_or(lines::Cell::Blank, super::analytics::line_cell),
+            // (a text is borrowed: the values are written out when it is not where it was read)
+            Some(Cells::Group(_, data)) if data.values.texts() => code().map_or(lines::Cell::Blank, |c| {
+                super::analytics::line_text(&data.values, c)
+            }),
             Some(Cells::Group(_, data)) => code().map_or(lines::Cell::Blank, |c| {
                 super::analytics::line_plain(&data.values.cell(c))
             }),

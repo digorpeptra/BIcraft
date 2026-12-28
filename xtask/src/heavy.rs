@@ -200,13 +200,25 @@ pub const LONG_RUNS: &[LongRun] = &[
     LongRun {
         package: "bicraft-engine",
         filter: "test(/^preview::general::unseen_tests::unseen_/)",
-        env: &[("BICRAFT_UNSEEN_MODELS", "14"), ("BICRAFT_UNSEEN_ROWS", "2000")],
+        env: &[("BICRAFT_UNSEEN_MODELS", "17"), ("BICRAFT_UNSEEN_ROWS", "2000")],
     },
     // The fast paths over the seven models the gate leaves out: 85 s for the last one's 12 queries.
     LongRun {
         package: "bicraft-engine",
         filter: "test(=preview::general::same_tests::every_fast_path_answers_as_the_general_evaluator)",
         env: &[("BICRAFT_FUZZ_SEED", "1514012673"), ("BICRAFT_FUZZ_CASES", "84")],
+    },
+    // Every test of the engine, the random comparisons too, on tables written as the folder of kept tables
+    // has them and read back: what a second session works on (gap G904).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "all()",
+        env: &[("BICRAFT_TABLE_READ_BACK", "1")],
+    },
+    LongRun {
+        package: "bicraft-engine-tests",
+        filter: "all()",
+        env: &[("BICRAFT_TABLE_READ_BACK", "1")],
     },
     // The cells of a visual computed at once against the cells one by one, on random stars (gate:
     // 160 queries).

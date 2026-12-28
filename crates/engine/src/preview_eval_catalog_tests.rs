@@ -785,10 +785,6 @@ const APART: &[(&str, &str)] = &[
         "MATCHBY/max",
         "the engine refuses a relation its columns do not tell apart",
     ),
-    (
-        "NETWORKDAYS/max",
-        "the engine refuses holidays of several columns",
-    ),
 ];
 
 /// The calls of the signature corpus (`crates/dax/tests/oracle/signatures.json`: the shortest and the

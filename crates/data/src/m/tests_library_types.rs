@@ -80,6 +80,22 @@ fn list_and_record_types_keep_their_parts() {
 }
 
 #[test]
+fn a_record_keeps_the_type_given_to_it() {
+    let fields = |v: &str| format!("Record.FieldNames(Type.RecordFields(Value.Type({v})))");
+    let given = "Value.ReplaceType([a = 1, b = 2], type [b = text, a = number])";
+    eq(&fields(given), "{\"b\", \"a\"}");
+    yes(&format!(
+        "Type.RecordFields(Value.Type({given}))[a][Type] = type number"
+    ));
+    // a change makes another record, and a type of other fields is not its own
+    eq(&fields(&format!("{given} & [c = 3]")), "{\"a\", \"b\", \"c\"}");
+    eq(
+        &fields("Value.ReplaceType([a = 1], type [z = number])"),
+        "{\"a\"}",
+    );
+}
+
+#[test]
 fn function_types_carry_their_signatures() {
     let f = "type function (x as number, optional y as nullable text) as text";
     eq(

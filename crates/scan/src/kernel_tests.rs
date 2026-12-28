@@ -1702,7 +1702,7 @@ fn rows_noted_by_a_scan_filter_the_next_ones() {
         // half of the blocks only
         let half = Found::new(n);
         for start in (0..n).step_by(BLOCK * 2) {
-            half.note(start, &vec![true; BLOCK.min(n - start)]);
+            half.note(start, &vec![true; BLOCK.min(n - start)], true);
         }
         assert_eq!(half.set().is_some(), n <= BLOCK);
     }
@@ -1710,4 +1710,133 @@ fn rows_noted_by_a_scan_filter_the_next_ones() {
 
 fn mask_of(sel: &Selection<'_>) -> Vec<bool> {
     mask(sel, 4)
+}
+
+/// A filter on a column of many values, tested by bits of every length its table may have, alone and
+/// beside another, keeps the rows a test of each row keeps, whichever column is read first.
+#[test]
+fn filters_on_columns_of_many_values_keep_their_rows() {
+    let n = SAMPLED_FROM + 3 * BLOCK + 77;
+    let mut x = 9u64;
+    let mut next = |most: u64| {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (x >> 33) % most
+    };
+    for card in [60usize, 4_000, 70_000, (1 << 21) + 5, (1 << 23) + 9] {
+        let codes: Vec<u32> = (0..n).map(|_| next(card as u64) as u32).collect();
+        let few: Vec<u32> = (0..n).map(|_| next(9) as u32).collect();
+        for share in [2u64, 50] {
+            let allowed: Vec<bool> = (0..card).map(|_| next(share) == 0).collect();
+            let some: Vec<bool> = (0..9).map(|c| c % 4 != 1).collect();
+            let far = Pred {
+                codes: Col::Plain(&codes),
+                allowed: &allowed,
+            };
+            let near = Pred {
+                codes: Col::Plain(&few),
+                allowed: &some,
+            };
+            for preds in [vec![far], vec![far, near], vec![near, far]] {
+                let want: Vec<u32> = (0..n)
+                    .filter(|r| {
+                        let both = preds.len() == 1 || some[few[*r] as usize];
+                        both && allowed[codes[*r] as usize]
+                    })
+                    .map(|r| r as u32)
+                    .collect();
+                let sel = Selection {
+                    rows: n,
+                    preds,
+                    ..Selection::default()
+                };
+                assert_eq!(rows(&sel, 2), want, "{card} values, one in {share}");
+            }
+        }
+    }
+}
+
+/// Rows in the order of their days, some of them dropped by a filter: a block is of one day or of a few in turn, and
+/// its rows left are added together, masked or listed.
+#[test]
+fn sums_and_counts_of_rows_in_order_match_a_naive_loop() {
+    for case in 0..24u64 {
+        let r = |k: u64| splitmix(case.wrapping_mul(7_001).wrapping_add(k));
+        let n = 30_000 + (r(1) % 20_000) as usize;
+        // days of 200 to 9,000 rows, and a year of several of them
+        let (mut days, mut day) = (Vec::with_capacity(n), 0u32);
+        while days.len() < n {
+            day += 1;
+            let len = 200 + (splitmix(r(2) ^ u64::from(day)) % [800, 8_800][(case % 2) as usize]) as usize;
+            days.extend(std::iter::repeat_n(day, len.min(n - days.len())));
+        }
+        let years: Vec<u32> = days.iter().map(|d| 1 + d / 5).collect();
+        let kinds: Vec<u32> = (0..n).map(|i| (splitmix(i as u64 ^ r(3)) % 40) as u32).collect();
+        let vals: Vec<u32> = (0..n).map(|i| (splitmix(i as u64 ^ r(4)) % 150) as u32).collect();
+        let (pd, py) = (pack_rle(&days, 16_384), pack_rle(&years, 16_384));
+        let (pk, pv) = (
+            pack_as(&kinds, 16_384, Layout::Plain),
+            pack_as(&vals, 16_384, Layout::Plain),
+        );
+        // a filter that keeps one row in forty, or most of them
+        let keeps = [1u32, 3, 12, 25, 39][(r(5) % 5) as usize];
+        let allowed: Vec<bool> = (0..40).map(|k| k < keeps).collect();
+        let sel = Selection {
+            rows: n,
+            preds: vec![Pred {
+                codes: Col::Packed(&pk),
+                allowed: &allowed,
+            }],
+            ..Selection::default()
+        };
+        let part = |p, card: u32| KeyPart {
+            codes: Col::Packed(p),
+            lut: None,
+            card: card as usize + 1,
+        };
+        let keys = match case % 3 {
+            0 => vec![part(&pd, day)],
+            1 => vec![part(&pd, day), part(&py, 1 + day / 5)],
+            _ => vec![part(&py, 1 + day / 5)],
+        };
+        let key = Key::new(keys).unwrap();
+        let group = |i: usize| match case % 3 {
+            0 => days[i] as usize,
+            1 => days[i] as usize * (2 + day as usize / 5) + years[i] as usize,
+            _ => years[i] as usize,
+        };
+        let mut want = vec![(0i128, 0u64); key.groups()];
+        let mut rows = vec![0u64; key.groups()];
+        for i in (0..n).filter(|i| allowed[kinds[*i] as usize]) {
+            rows[group(i)] += 1;
+            if vals[i] != 0 {
+                want[group(i)].0 += i128::from(vals[i]) * 10 - 70;
+                want[group(i)].1 += 1;
+            }
+        }
+        // the value of a data id, computed from it or read from a table
+        let (base, step) = (-100i64, 10i64);
+        let table: Vec<i64> = (0..160).map(|id| base + step * id).collect();
+        let valid: Vec<bool> = (0..160).map(|id| id > 2).collect();
+        let read = [
+            IdValues::Affine { first: 3, base, step },
+            IdValues::Table {
+                values: &table,
+                valid: &valid,
+            },
+        ];
+        for of in read {
+            for threads in [1, 3] {
+                let got = SumScan::new(&sel, &key, &[(&pv, of)], usize::MAX)
+                    .on(threads)
+                    .run()
+                    .unwrap();
+                let got: Vec<(i128, u64)> = got[0].iter().collect();
+                assert_eq!(got, want, "case {case}, {keeps} of 40 kept, {of:?}");
+            }
+        }
+        let got = scan(&sel, &key, None, 2, || Counts::new(key.groups())).unwrap();
+        assert_eq!(got.0, rows, "case {case}: rows");
+    }
 }

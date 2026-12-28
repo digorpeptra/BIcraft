@@ -1,0 +1,291 @@
+//! The columns of a table an import read, each made ready when a question first reads it. The rows are all
+//! there, decoded and checked, from the import on; telling a column's values apart, giving each row its code and
+//! packing the codes takes as long as reading them did, and most questions read a few columns of a table. What adds up
+//! or compares numbers reads them as they are ([`WaitingColumn::as_read`]): the first answer waits for no code. The
+//! columns nobody asked for yet are made ready in the background once the session is idle ([`make_ready`]),
+//! so that a question that comes later finds them as a load gives them.
+//!
+//! Role: load column (import-mode)
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::time::Duration;
+
+use bicraft_scan::pool::{self, Once as _};
+use bicraft_vertipaq::system::TextStorage;
+use bicraft_vertipaq::{GrowingColumn, encode::Runner};
+
+use super::{ColData, LiteralTable, Miss};
+
+/// A column whose rows were read and wait to be numbered.
+#[derive(Debug)]
+pub(crate) struct WaitingColumn {
+    /// Its rows, until they are. Who reads them meanwhile holds them too.
+    rows: Mutex<Option<Arc<GrowingColumn>>>,
+    /// The questions that read them so.
+    served: AtomicUsize,
+    /// Whether codes would make no question that adds them up faster ([`GrowingColumn::has_many_numbers`]).
+    many: OnceLock<bool>,
+    /// The bytes they take, about.
+    bytes: usize,
+    storage: TextStorage,
+    /// A question waits for it: the background makes it without giving way.
+    wanted: AtomicBool,
+    data: OnceLock<Result<Arc<ColData>, Miss>>,
+}
+
+impl WaitingColumn {
+    pub fn new(rows: GrowingColumn, storage: TextStorage) -> Self {
+        WaitingColumn {
+            bytes: rows.heap_bytes(),
+            rows: Mutex::new(Some(Arc::new(rows))),
+            served: AtomicUsize::new(0),
+            many: OnceLock::new(),
+            storage,
+            wanted: AtomicBool::new(false),
+            data: OnceLock::new(),
+        }
+    }
+
+    /// The column, made ready now if it is not.
+    pub fn data(&self) -> Result<Arc<ColData>, Miss> {
+        if let Some(made) = self.data.get() {
+            return made.clone();
+        }
+        self.wanted.store(true, Ordering::Release);
+        self.data.once(|| self.make(&crate::pbix_struct::on_pool)).clone()
+    }
+
+    /// The column, if it is ready.
+    pub fn ready(&self) -> Option<&Arc<ColData>> {
+        self.data.get().and_then(|made| made.as_ref().ok())
+    }
+
+    /// Its rows as they were read, for a question that needs no code of them; `None`: they are
+    /// ready, or about to be, or enough questions read them so for the next to have them ready.
+    pub fn as_read(&self) -> Option<Arc<GrowingColumn>> {
+        let rows = self.as_kept()?;
+        let served = self.served.load(Ordering::Relaxed);
+        let most = match served < MOST_SERVED || rows.told_apart() {
+            true => MOST_SERVED,
+            false => MOST_SERVED_APART,
+        };
+        (served < most || *self.many.once(|| rows.has_many_numbers())).then_some(rows)
+    }
+
+    /// The same however many questions read them.
+    pub fn as_kept(&self) -> Option<Arc<GrowingColumn>> {
+        if self.ready().is_some() {
+            return None;
+        }
+        self.rows.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Notes that a question read its rows as they are.
+    pub fn serve(&self) {
+        self.served.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The bytes held for it, about.
+    pub fn bytes(&self) -> usize {
+        self.ready()
+            .map_or(self.bytes, |c| super::super::memory::base_bytes(c))
+    }
+
+    /// Numbers its rows on the threads of `run`.
+    fn make(&self, run: Runner<'_>) -> Result<Arc<ColData>, Miss> {
+        let held = || self.rows.lock().unwrap_or_else(PoisonError::into_inner);
+        let lost = || Miss::Error("a column could not be stored".into());
+        let rows = held().clone().ok_or_else(lost)?;
+        let form = bicraft_env::timings::on().then(|| rows.form());
+        let ready = || {
+            if let Some(form) = &form {
+                bicraft_env::timings::mark(&format!("imported column: ready, {form}"));
+            }
+        };
+        let failed = |e: bicraft_vertipaq::Error| Miss::Error(e.to_string());
+        if let Some(chunks) = rows.by_chunks(run).map_err(failed)? {
+            let made = ColData::of_chunks(chunks, &self.storage)?;
+            drop(rows);
+            *held() = None;
+            ready();
+            return Ok(Arc::new(made));
+        }
+        // (numbers that are near one another, or few: a question may read them until the codes are there)
+        let column = match rows.numbered_apart(run) {
+            Ok(None) => {
+                *held() = None;
+                // (whoever reads them now goes on with them: a copy of what is kept in few bytes is numbered)
+                Arc::unwrap_or_clone(rows).finish_loose(run)
+            }
+            made => {
+                drop(rows);
+                *held() = None;
+                made.map(Option::unwrap_or_default)
+            }
+        };
+        let column = column.and_then(|c| c.canonicalize(&self.storage));
+        let column = column.map_err(|e| Miss::Error(e.to_string()))?;
+        let made = ColData::of_loaded(column).map(Arc::new);
+        ready();
+        made
+    }
+}
+
+/// Makes ready, on this thread and those of the background, the columns of `tables` that no question read yet.
+/// Their work stops between two of its tasks as long as `idle` is false, unless a question waits for the column
+/// being made, and ends with the tables: nobody reads them any more.
+pub(crate) fn make_ready(tables: Vec<Weak<LiteralTable>>, idle: impl Fn() -> bool + Sync) {
+    // a question never waits behind them for a worker
+    let threads = bicraft_scan::configured_threads();
+    for table in tables {
+        let columns = table.upgrade().map(|t| t.waiting.values().cloned().collect());
+        let columns: Vec<Arc<WaitingColumn>> = columns.unwrap_or_default();
+        for column in columns {
+            let give_way = || {
+                while !idle() && !column.wanted.load(Ordering::Acquire) && table.strong_count() > 0 {
+                    std::thread::sleep(PAUSE);
+                }
+            };
+            give_way();
+            if table.strong_count() == 0 {
+                break;
+            }
+            column.data.once(|| {
+                pool::set_background(Some(threads));
+                let made = column.make(&|n, task| {
+                    pool::run(n, |i| {
+                        give_way();
+                        task(i);
+                    })
+                });
+                pool::set_background(None);
+                made
+            });
+        }
+    }
+    // (the rows as they were read are let go of)
+    bicraft_mem::give_back();
+}
+
+/// The questions that read a column's rows as they are before it is made ready for the next one. When each chunk has its
+/// values told apart, the first alone: the codes cost little more than one such reading, and who comes back reads them several
+/// times faster. When they are not, numbering the rows takes what some eight more such readings do over the codes': half of
+/// that is spent on them first. A column with a number of its own on nearly each row is read so however many come back: its
+/// codes make no sum faster.
+const MOST_SERVED: usize = 1;
+const MOST_SERVED_APART: usize = 4;
+
+/// How long the background waits before it looks again whether the session is idle.
+const PAUSE: Duration = Duration::from_millis(2);
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use bicraft_vertipaq::Rows;
+
+    use super::*;
+
+    /// Whole numbers far apart, each on a few rows: they wait to be numbered.
+    fn numbers(rows: usize) -> GrowingColumn {
+        let mut column = GrowingColumn::default();
+        for from in (0..rows).step_by(1 << 16) {
+            let value = |i: usize| ((i % 200_003) as i64).wrapping_mul(0x9e37_79b9_7f4a_7c15u64 as i64);
+            let values = (from..rows.min(from + (1 << 16))).map(value).collect();
+            column
+                .append(Rows::Int(values, Vec::new()), &crate::pbix_struct::on_pool)
+                .unwrap();
+        }
+        assert!(column.waiting_bytes() > 0);
+        column
+    }
+
+    /// A column whose chunks told their values apart is read as it was kept by one question, one of numbers that wait to be
+    /// numbered by a few, and one with a number of its own on each row by however many.
+    #[test]
+    fn a_column_is_read_as_kept_as_long_as_its_codes_would_cost_more() {
+        let of = |value: &dyn Fn(i64) -> i64, coded: bool| {
+            let mut kept = GrowingColumn::default();
+            for from in 0..4i64 {
+                let rows: Vec<i64> = (0..50_000).map(|i| value(from * 50_000 + i)).collect();
+                let on_pool = &crate::pbix_struct::on_pool;
+                match coded {
+                    true => {
+                        let cells = rows.into_iter().map(bicraft_vertipaq::CellValue::Int);
+                        let chunk = bicraft_vertipaq::CodedColumn::from_values(cells.collect()).unwrap();
+                        kept.append_coded_later(chunk, on_pool).unwrap();
+                    }
+                    false => kept.append_later(Rows::Int(rows, Vec::new()), on_pool).unwrap(),
+                }
+            }
+            let column = WaitingColumn::new(kept, TextStorage::default());
+            (0..20)
+                .take_while(|_| column.as_read().map(|_| column.serve()).is_some())
+                .count()
+        };
+        assert_eq!(of(&|i| i % 30, true), MOST_SERVED);
+        assert_eq!(of(&|i| i * 7 % 9_000, false), MOST_SERVED_APART);
+        assert_eq!(of(&|i| i * 7_919, false), 20);
+    }
+
+    /// Chunks that told their own values apart, some of them stored as one, make the column that numbering each row does.
+    #[test]
+    fn chunks_with_values_of_their_own_make_the_column_of_their_rows() {
+        use bicraft_vertipaq::{CellValue, CodedColumn};
+        let storage = TextStorage::for_culture("en-US", true);
+        let spelled = ["Ab", "ab", "x ", "x", "", "Zz", "ab ", "é"];
+        let text = |i: usize| match i * 7919 % 13 {
+            n if n < spelled.len() => CellValue::Text(spelled[n].into()),
+            8 => CellValue::Null,
+            n => CellValue::Text(format!("t{}", n + i / 700)),
+        };
+        // (two zeros are one value, whichever sign the first has)
+        let number = |i: usize| match i * 31 % 9 {
+            0 => CellValue::Real(-0.0),
+            1 => CellValue::Real(0.0),
+            2 => CellValue::Null,
+            n => CellValue::Real((n + i / 900) as f64 / 3.0),
+        };
+        let cells: [&dyn Fn(usize) -> CellValue; 2] = [&text, &number];
+        for cell in cells {
+            let (mut kept, mut pushed) = (GrowingColumn::default(), CodedColumn::default());
+            for from in (0..3_000).step_by(500) {
+                let mut chunk = CodedColumn::default();
+                for i in from..from + 500 {
+                    chunk.push(cell(i)).unwrap();
+                    pushed.push(cell(i)).unwrap();
+                }
+                kept.append_coded_later(chunk, &crate::pbix_struct::on_pool)
+                    .unwrap();
+            }
+            assert!(kept.by_chunks(&crate::pbix_struct::on_pool).unwrap().is_some());
+            let made = WaitingColumn::new(kept, storage).data().unwrap();
+            let want = ColData::of_loaded(pushed.canonicalize(&storage).unwrap()).unwrap();
+            assert_eq!(*made, want);
+        }
+    }
+
+    /// A question that needs the column the background is making gets it though the session is not idle, the
+    /// question itself being what keeps it busy, and gets the one it would have made.
+    #[test]
+    fn a_question_has_the_column_the_background_began() {
+        let mut table = LiteralTable::of(1 << 19, HashMap::new());
+        let column = Arc::new(WaitingColumn::new(numbers(1 << 19), TextStorage::default()));
+        table.waiting.insert("n".into(), Arc::clone(&column));
+        let table = Arc::new(table);
+        // idle until its work has begun, then never again
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let tables = vec![Arc::downgrade(&table)];
+        std::thread::spawn(move || make_ready(tables, || count.fetch_add(1, Ordering::Relaxed) < 3));
+        while asked.load(Ordering::Relaxed) < 5 {
+            std::thread::sleep(PAUSE);
+        }
+        assert!(column.ready().is_none(), "it gives way");
+        let made = table.column("n").unwrap().unwrap();
+        let whole = numbers(1 << 19).finish(&crate::pbix_struct::on_pool).unwrap();
+        assert_eq!(*made, ColData::of_loaded(whole).unwrap());
+    }
+}

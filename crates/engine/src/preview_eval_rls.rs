@@ -383,7 +383,9 @@ fn condition(
     if by_value && (datas.len() < 2 || combos <= MAX_COMBOS) {
         return of_values(eng, t, cond, &s, &datas, kept.len());
     }
-    eng.fact_rows_where(t, cond, &s)
+    // (the last is the blank row's)
+    let rows = eng.fact_rows_where(t, cond, &s)?;
+    Ok(rows.map(|m| m.split_last().map_or_else(Vec::new, |(_, own)| own.to_vec())))
 }
 
 /// The rows, of the `n` of table `t`, whose values in the columns `datas` make `cond` hold: it is

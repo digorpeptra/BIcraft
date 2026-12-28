@@ -18,13 +18,13 @@
 //!
 //! Role: group value (fast-path)
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use super::{
     BITMAP_UNION, BLOCK, Col, DataIds, Distinct, Key, KeyPart, MORSEL, Plan, RowSet, Scratch, Selection,
     SparseDistinct, Values, configured_threads, each_selected, kept_rows, morsels, pool, routes, scan_in,
-    threads_for, too_small,
+    threads_for, too_small, wide,
 };
 
 /// Parts the rows are written to: enough for a part to be sorted in cache, few enough for a worker
@@ -564,12 +564,26 @@ const OWN_BYTES: usize = 5 << 20;
 /// when the values follow the rows. The rows a filter keeps are taken to be as many as the codes
 /// it allows.
 fn own_bytes(sel: &Selection<'_>) -> usize {
+    OWN_BYTES.min(expected_rows(sel) / 2)
+}
+
+/// The rows the filters of `sel` keep, were every code met as often as another.
+fn expected_rows(sel: &Selection<'_>) -> usize {
     let kept = sel.preds.iter().fold(sel.rows, |rows, p| {
         let of = (kept_rows(p.allowed) as u128).saturating_mul(rows as u128);
         usize::try_from(of / p.allowed.len().max(1) as u128).unwrap_or(rows)
     });
-    let kept = sel.kept.map_or(kept, RowSet::len);
-    OWN_BYTES.min(kept / 2)
+    sel.kept.map_or(kept, RowSet::len)
+}
+
+/// Shares of the rows for each worker where these follow the order of the groups ([`marked_apart`]).
+const SHARES: usize = 2;
+/// Blocks of a share read first, to tell whether it meets few groups.
+const TRIED_BLOCKS: usize = 8;
+
+/// Whether `sel` keeps so many of a large table's rows that what is made once for all of them is worth it.
+pub(super) fn reads_most(sel: &Selection<'_>) -> bool {
+    !too_small(sel.rows) && expected_rows(sel) >= sel.rows / 4
 }
 
 /// Rows whose bits are written to the parts before those are marked: 4 bytes each.
@@ -605,7 +619,12 @@ pub fn distinct_bits_bytes(sel: &Selection<'_>, groups: usize, card: usize) -> u
 }
 
 /// [`distinct_bits`] of what `values` reads, below `card`.
-fn marked<W: Values>(sel: &Selection<'_>, key: &Key<'_>, values: W, card: usize) -> Option<Distinct> {
+pub(super) fn marked<W: Values>(
+    sel: &Selection<'_>,
+    key: &Key<'_>,
+    values: W,
+    card: usize,
+) -> Option<Distinct> {
     marked_in(sel, key, values, card, (own_bytes(sel), MARKED_ROWS))
 }
 
@@ -617,6 +636,9 @@ fn marked_in<W: Values>(
     card: usize,
     (own, most): (usize, usize),
 ) -> Option<Distinct> {
+    if reads_most(sel) {
+        values.ready();
+    }
     let new = || Distinct::new(key.groups(), card, usize::MAX);
     let bytes = key
         .groups()
@@ -628,6 +650,12 @@ fn marked_in<W: Values>(
         let empty = || new().unwrap_or_else(|| Distinct::empty(card));
         let threads = threads_for(sel.rows, bytes);
         return scan_in::<Distinct, false, W>(sel, key, Some(values), threads, 0, usize::MAX, empty);
+    }
+    // (the shares hold three times the bitmaps at most: no more than the rows' bits written to parts)
+    if bytes.saturating_mul(3) <= sel.rows.min(MARKED_ROWS).saturating_mul(8)
+        && let Some(all) = marked_apart(sel, key, values, card, threads)?
+    {
+        return Some(all);
     }
     let mut all = new()?;
     let plan = Plan::new(sel, key);
@@ -686,6 +714,236 @@ fn marked_in<W: Values>(
     }
     drop(parts);
     Some(all)
+}
+
+/// The bitmaps of the groups that one share of the rows meets, in the order it meets them, and room for others.
+struct Met {
+    /// The place of each group's bitmap, `u32::MAX` for a group not met.
+    place: Vec<u32>,
+    bits: Vec<u64>,
+    held: usize,
+}
+
+/// [`marked`] over rows in the order of their groups, or nearly (sales by month, in the order of their dates):
+/// each worker takes rows that follow one another, and holds the bitmaps of the groups it meets alone, as one
+/// thread holds them all. `Some(None)`: a share of the rows meets too many groups, told from blocks spread over
+/// it before the others are read; `None`: a worker failed.
+fn marked_apart<W: Values>(
+    sel: &Selection<'_>,
+    key: &Key<'_>,
+    values: W,
+    card: usize,
+    threads: usize,
+) -> Option<Option<Distinct>> {
+    let (groups, shares) = (key.groups(), threads.saturating_mul(SHARES));
+    if groups < shares.saturating_mul(2) {
+        return Some(None);
+    }
+    let most = (groups / shares).saturating_mul(2).saturating_add(2);
+    let mut all = Distinct::new(groups, card, usize::MAX)?;
+    let (words, last) = (all.words, all.card.saturating_sub(1));
+    let plan = Plan::new(sel, key);
+    let share = sel.rows.div_ceil(shares).next_multiple_of(BLOCK).max(BLOCK);
+    let spread = AtomicBool::new(false);
+    let met = pool::map(sel.rows.div_ceil(share), |i| {
+        let from = i.saturating_mul(share);
+        let to = from.saturating_add(share).min(sel.rows);
+        // (the room of them all at once: pages nobody writes cost nothing, where growing copies the bitmaps)
+        let mut met = Met {
+            place: vec![u32::MAX; groups],
+            bits: vec![0; most.saturating_mul(words)],
+            held: 0,
+        };
+        let mut scr = Scratch::default();
+        let mut mark = |at: usize| {
+            let len = BLOCK.min(to.saturating_sub(at));
+            each_selected(&plan, Some(values), at, len, &mut scr, |_, g, v| {
+                let Some(place) = met.place.get_mut(g) else {
+                    return;
+                };
+                if *place == u32::MAX {
+                    if met.held >= most {
+                        spread.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    *place = met.held as u32;
+                    met.held = met.held.saturating_add(1);
+                }
+                let v = (v as usize).min(last);
+                let at = (*place as usize).wrapping_mul(words).wrapping_add(v / 64);
+                if let Some(w) = met.bits.get_mut(at) {
+                    *w |= 1u64 << (v % 64);
+                }
+            });
+            !spread.load(Ordering::Relaxed)
+        };
+        let some = share.div_ceil(TRIED_BLOCKS).next_multiple_of(BLOCK);
+        let done = (from..to).step_by(some).all(&mut mark) && (from..to).step_by(BLOCK).all(&mut mark);
+        done.then_some(met)
+    })?;
+    let Some(met) = met.into_iter().collect::<Option<Vec<Met>>>() else {
+        return Some(None);
+    };
+    let done = pool::each(
+        all.bits.chunks_mut(words.max(1)).collect(),
+        |g, bits: &mut [u64]| {
+            for m in &met {
+                let place = m.place.get(g).copied().unwrap_or(u32::MAX);
+                if place != u32::MAX {
+                    let at = (place as usize).saturating_mul(words);
+                    add_bits(bits, m.bits.get(at..at.saturating_add(words)).unwrap_or(&[]));
+                }
+            }
+        },
+    );
+    done.then_some(Some(all))
+}
+
+/// How many bits are set.
+pub(super) fn ones(words: &[u64]) -> u64 {
+    wide(
+        #[inline(always)]
+        || words.iter().map(|w| u64::from(w.count_ones())).sum(),
+    )
+}
+
+/// Sets in `to` the bits of `from`.
+pub(super) fn add_bits(to: &mut [u64], from: &[u64]) {
+    #[inline(always)]
+    fn each(to: &mut [u64], from: &[u64]) {
+        for (a, b) in to.iter_mut().zip(from) {
+            *a |= *b;
+        }
+    }
+    wide(
+        #[inline(always)]
+        || each(to, from),
+    );
+}
+
+/// Groups of a [`Distinct`] counted one by one before all of them are: a cell or a total alone does not
+/// read every bitmap.
+const ONE_BY_ONE: u32 = 4;
+
+/// Words of bitmaps one task reads at least.
+const TASK_WORDS: usize = 1 << 13;
+
+/// The counts of the groups of a [`Distinct`], made by every worker once several are asked for.
+#[derive(Debug, Default)]
+pub(super) struct Counted {
+    asked: AtomicU32,
+    all: OnceLock<Vec<u32>>,
+}
+
+impl Clone for Counted {
+    /// None: the copy's bits may change.
+    fn clone(&self) -> Counted {
+        Counted::default()
+    }
+}
+
+impl Counted {
+    /// The count of every group; `None`: too few were asked for, or another thread is making them. Whoever comes
+    /// meanwhile counts its own group and waits for nothing: it may be a worker the loop below waits for.
+    pub(super) fn all(&self, of: &Distinct) -> Option<&Vec<u32>> {
+        if let Some(all) = self.all.get() {
+            return Some(all);
+        }
+        if self.asked.fetch_add(1, Ordering::Relaxed) != ONE_BY_ONE {
+            return None;
+        }
+        let made = || {
+            let words = of.words.max(1);
+            let count = |g: usize| u32::try_from(ones(of.group(g))).unwrap_or(u32::MAX);
+            let groups = of.bits.len() / words;
+            // (a task of enough words, whatever a group has)
+            let per = TASK_WORDS.div_ceil(words);
+            let tasks = groups.div_ceil(per);
+            let part = |t: usize| {
+                let from = t.saturating_mul(per);
+                let to = from.saturating_add(per).min(groups);
+                (from..to).map(count).collect::<Vec<u32>>()
+            };
+            if tasks > 1 && configured_threads() > 1 {
+                let share = tasks.div_ceil(configured_threads().saturating_mul(4)).max(1);
+                let made = pool::map(tasks.div_ceil(share), |s| {
+                    let from = s.saturating_mul(share);
+                    (from..from.saturating_add(share).min(tasks))
+                        .flat_map(part)
+                        .collect::<Vec<u32>>()
+                });
+                if let Some(made) = made {
+                    return made.concat();
+                }
+            }
+            (0..groups).map(count).collect()
+        };
+        let _ = self.all.set(made());
+        self.all.get()
+    }
+}
+
+impl Distinct {
+    /// The groups merged by `map` (each group → one of `coarse`), within `max_bytes`; `None`: more
+    /// bytes, a group past them, or a worker failed.
+    pub fn coarsen(&self, map: &[usize], coarse: usize, max_bytes: usize) -> Option<Distinct> {
+        let mut out = Distinct::new(coarse, self.card, max_bytes)?;
+        out.ids = self.ids;
+        let words = self.words.max(1);
+        if self.bits.len() < map.len().checked_mul(words)? {
+            return None;
+        }
+        // the groups of each coarse one: `fine[at[c]..at[c + 1]]`
+        let mut at = vec![0usize; coarse.saturating_add(1)];
+        for c in map {
+            let n = at.get_mut(c.saturating_add(1))?;
+            *n = n.saturating_add(1);
+        }
+        let mut sum = 0usize;
+        for n in &mut at {
+            sum = sum.saturating_add(*n);
+            *n = sum;
+        }
+        let mut next = at.clone();
+        let mut fine = vec![0usize; map.len()];
+        for (f, c) in map.iter().enumerate() {
+            let i = next.get_mut(*c)?;
+            *fine.get_mut(*i)? = f;
+            *i = i.saturating_add(1);
+        }
+        // the words `from..` of the bitmaps of consecutive coarse groups, `first` the first of them
+        let merge = |first: usize, from: usize, part: &mut [u64]| {
+            for (c, to) in (first..).zip(part.chunks_mut(words)) {
+                let of = at.get(c).zip(at.get(c.saturating_add(1)));
+                let of = of.and_then(|(a, b)| fine.get(*a..*b)).unwrap_or(&[]);
+                for f in of {
+                    let bits = self.group(*f);
+                    add_bits(to, bits.get(from..).unwrap_or(&[]));
+                }
+            }
+        };
+        if self.bits.len() < 2 * TASK_WORDS || configured_threads() <= 1 {
+            merge(0, 0, &mut out.bits);
+            return Some(out);
+        }
+        // tasks of about as many words, of several groups or of a part of one's
+        let share = (out.bits.len() / configured_threads().saturating_mul(16)).max(64);
+        let mut tasks: Vec<(usize, usize, &mut [u64])> = Vec::new();
+        if share >= words {
+            let groups = share / words;
+            for (t, part) in out.bits.chunks_mut(groups.saturating_mul(words)).enumerate() {
+                tasks.push((t.saturating_mul(groups), 0, part));
+            }
+        } else {
+            for (c, group) in out.bits.chunks_mut(words).enumerate() {
+                for (t, part) in group.chunks_mut(share).enumerate() {
+                    tasks.push((c, t.saturating_mul(share), part));
+                }
+            }
+        }
+        let done = pool::each(tasks, |_, (first, from, part)| merge(first, from, part));
+        done.then_some(out)
+    }
 }
 
 /// Whether two columns are one, read from the same place.

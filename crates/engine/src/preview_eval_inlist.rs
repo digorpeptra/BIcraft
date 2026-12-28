@@ -16,7 +16,8 @@
 
 use bicraft_dax::ast::Expr;
 
-use super::{Bind, Engine, Env, Scope, V, need};
+use super::once::Bound;
+use super::{Bind, Engine, Env, Scope, V, need, reads_data};
 
 /// Most values of a list written so.
 const MOST: usize = 32;
@@ -139,12 +140,14 @@ impl Engine<'_, '_> {
             Expr::TableCtor { rows, .. } => {
                 let first = rows.first().filter(|_| rows.len() <= MOST)?;
                 let kind = std::mem::discriminant(first);
-                let literal = matches!(
-                    first,
-                    Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. }
-                );
-                let alike = literal && rows.iter().all(|r| std::mem::discriminant(r) == kind);
-                alike.then(|| rows.clone())
+                let literal = |e: &Expr| {
+                    matches!(
+                        e,
+                        Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. }
+                    )
+                };
+                let alike = literal(first) && rows.iter().all(|r| std::mem::discriminant(r) == kind);
+                (alike || self.constants_alike(rows, s)).then(|| rows.clone())
             }
             Expr::Name { name, span, .. } => {
                 let lower = name.to_lowercase();
@@ -178,6 +181,28 @@ impl Engine<'_, '_> {
             }
             _ => None,
         }
+    }
+
+    /// Whether `rows` are constants, some of them computed (`DATE(2024, 5, 1)`, `TRUE()`, `-1`), whose values
+    /// are of one kind and no texts: the list compares them as they are.
+    fn constants_alike(&mut self, rows: &[Expr], s: &Scope) -> bool {
+        let mut kind = None;
+        rows.iter().all(|e| {
+            if matches!(e, Expr::Tuple { .. })
+                || reads_data(e, s.env, 0)
+                || !self.reads_no_row(e, s.env, &Bound::default(), 0)
+            {
+                return false;
+            }
+            // (one that fails is the list's error)
+            match self.scalar(e, s) {
+                Ok(V::Text(_) | V::Blank) | Err(_) => false,
+                Ok(v) => {
+                    let own = std::mem::discriminant(&v);
+                    *kind.get_or_insert(own) == own
+                }
+            }
+        })
     }
 
     /// The arguments of an iterator, or of `COUNTROWS`, over [`Engine::listed_filter`].

@@ -9,7 +9,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftSankey7B3D5F1A9C2E4B6D8F0A1C3E",
     name: "bicraftSankey",
     display_name: "BIcraft Sankey",
-    version: "1.4.11.0",
+    version: "1.4.12.0",
     description: "A Sankey diagram: weighted links from sources to destinations as ribbons between nodes in columns (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -132,6 +132,7 @@ pub(crate) const DEF: Def = Def {
                 },
             ],
         },
+        super::OUTLINE,
     ],
     text: &["labels"],
     visual_ts: include_str!("sankey_visual.ts"),

@@ -1,0 +1,772 @@
+//! Lists of the plan by blocks (`docs/batch-evaluation.md`, "Pages and lists"): the first rows of a table and its
+//! pages, found by the store before the table's columns are made; the order keys read one after the other, each for the
+//! rows that tie on those before; the columns of a few rows, read there alone; and the rows beside a value of
+//! their group.
+//!
+//! Role: select row (fast-path)
+
+use super::super::super::storage::{Quick, VecPlan};
+use super::super::super::tuples;
+use super::super::cols::some_value;
+use super::*;
+use crate::preview::limit;
+use crate::preview::sort;
+
+/// Rows of a table for each one whose columns are read alone, fewest: past that, a column is read whole.
+const ROWS_PER_FEW: usize = limit(16, 2);
+/// Different texts whose order is made whole, rather than looked through for the first ones.
+const FEW_TEXTS: usize = limit(1 << 12, 4);
+
+/// What a list is ordered by, as a column of its rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    Column(usize),
+    /// A column of the model that the rows of a table lead to.
+    Related(ColId),
+}
+
+type Keys = Vec<(By, bool)>;
+
+/// The rows wanted of a list: `take` after the first `skip`.
+#[derive(Clone, Copy)]
+struct Page {
+    skip: usize,
+    take: usize,
+}
+
+/// The rows of a list that hold those wanted, and how many are before them.
+type Held = Option<(Tables, usize)>;
+
+impl Run<'_, '_, '_> {
+    /// The rows of `src` that hold the first ones by `keys`, for the one table of `f`: found from the rows it is made
+    /// of, so that what makes its columns does it for these alone. `None`: the whole table is made.
+    pub(super) fn first_held(
+        &mut self,
+        k: &X,
+        src: &T,
+        own: Rows,
+        keys: &[(X, bool)],
+        f: &Rc<Frame>,
+    ) -> Out<Option<Tables>> {
+        let Some(keys) = columns(own, keys) else {
+            return Ok(None);
+        };
+        if f.n != 1 || !self.listing(src, 0) {
+            return Ok(None);
+        }
+        let Some(take) = self.asked_first(k, f)?.filter(|take| *take > 0) else {
+            return Ok(None);
+        };
+        let page = Page { skip: 0, take };
+        Ok(self.held(src, f, &keys, page, 0)?.map(|(t, _)| t))
+    }
+
+    /// Whether the rows of `t` are those of a table of the model, columns made and conditions apart: nothing is
+    /// evaluated to know.
+    fn listing(&self, t: &T, depth: usize) -> bool {
+        let Some(d) = depth.checked_add(1).filter(|d| *d < 64) else {
+            return false;
+        };
+        match t {
+            T::Model(_, false) => true,
+            T::Slot(s) => match self.slots.get(*s).and_then(Option::as_ref) {
+                Some(super::Held::Later(at, t)) => at.n == 1 && self.listing(t, d),
+                _ => false,
+            },
+            T::Calc(_, t) | T::Let(_, t) => self.listing(t, d),
+            T::Select(t, _, _, xs) => xs.iter().all(certain) && self.listing(t, d),
+            T::Filter(t, ..) => self.of_model(t, d),
+            T::Top(_, t, _, keys) => !keys.is_empty() && self.listing(t, d),
+            T::Cells(c) => c.alone() && !c.groups.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Whether the rows of `t` are a table's own, each with its columns.
+    fn of_model(&self, t: &T, depth: usize) -> bool {
+        let Some(d) = depth.checked_add(1).filter(|d| *d < 64) else {
+            return false;
+        };
+        match t {
+            T::Model(_, false) => true,
+            T::Slot(s) => match self.slots.get(*s).and_then(Option::as_ref) {
+                Some(super::Held::Later(at, t)) => at.n == 1 && self.of_model(t, d),
+                _ => false,
+            },
+            T::Calc(_, t) | T::Let(_, t) | T::Filter(t, ..) => self.of_model(t, d),
+            _ => false,
+        }
+    }
+
+    /// How many columns `t` has, for the tables [`Run::listing`] knows.
+    fn width_of(&self, t: &T, depth: usize) -> Option<usize> {
+        let d = depth.checked_add(1).filter(|d| *d < 64)?;
+        match t {
+            T::Model(t, _) => Some(self.eng.value_cols(*t).len()),
+            T::Slot(s) => match self.slots.get(*s).and_then(Option::as_ref) {
+                Some(super::Held::Later(_, t)) => self.width_of(t, d),
+                _ => None,
+            },
+            T::Calc(_, t) | T::Let(_, t) | T::Filter(t, ..) | T::Top(_, t, ..) => self.width_of(t, d),
+            T::Select(t, _, true, xs) => self.width_of(t, d)?.checked_add(xs.len()),
+            T::Select(_, _, false, xs) => Some(xs.len()),
+            T::Cells(c) if c.alone() => c.groups.len().checked_add(c.values.len()),
+            _ => None,
+        }
+    }
+
+    /// The rows of `t`, a table [`Run::listing`] knows, that hold those of `page` by `keys`.
+    fn held(&mut self, t: &T, f: &Rc<Frame>, keys: &Keys, page: Page, depth: usize) -> Out<Held> {
+        let Some(d) = depth.checked_add(1).filter(|d| *d < 64) else {
+            return Ok(None);
+        };
+        match t {
+            T::Slot(s) => match self.slots.get(*s).cloned().flatten() {
+                Some(super::Held::Later(at, t)) => self.held(&t, &at, keys, page, d),
+                _ => Ok(None),
+            },
+            T::Let(bs, t) => match self.bind(bs, f)? {
+                None => self.held(t, f, keys, page, d),
+                Some(_) => Ok(None),
+            },
+            T::Calc(c, t) => match self.calculated(c, f)? {
+                (inner, None) => self.held(t, &inner, keys, page, d),
+                _ => Ok(None),
+            },
+            T::Select(src, own, keeps, xs) => {
+                let kept = if *keeps { self.width_of(src, 0) } else { Some(0) };
+                let Some(inner) = kept.and_then(|kept| beneath(keys, *own, kept, xs)) else {
+                    return Ok(None);
+                };
+                let Some((t, before)) = self.held(src, f, &inner, page, d)? else {
+                    return Ok(None);
+                };
+                Ok(Some((self.selected(t, *own, *keeps, xs, f)?, before)))
+            }
+            T::Top(k, src, own, inner) => {
+                // the last rows of the first ones: a page of the list, when the order is the opposite one
+                let Some(order) = columns(*own, inner) else {
+                    return Ok(None);
+                };
+                let opposite = keys.len() <= order.len()
+                    && keys.iter().zip(&order).all(|((a, x), (b, y))| a == b && x != y);
+                if !opposite || page.skip != 0 {
+                    return Ok(None);
+                }
+                let Some(upto) = self.asked_first(k, f)?.filter(|upto| *upto > 0) else {
+                    return Ok(None);
+                };
+                let leading: Keys = order.iter().take(keys.len()).copied().collect();
+                let wanted = Page {
+                    skip: upto.saturating_sub(page.take),
+                    take: page.take.min(upto),
+                };
+                let Some((t, before)) = self.held(src, f, &leading, wanted, d)? else {
+                    return Ok(None);
+                };
+                let left = upto.saturating_sub(before);
+                Ok(Some((self.topped(t, *own, (k, Some(left)), inner, f)?, 0)))
+            }
+            T::Cells(c) => {
+                let of = |(k, desc): &(By, bool)| match k {
+                    By::Column(i) => Some((*i, *desc)),
+                    By::Related(_) => None,
+                };
+                let Some(order) = keys.iter().map(of).collect::<Option<Vec<_>>>() else {
+                    return Ok(None);
+                };
+                let upto = page.skip.saturating_add(page.take);
+                let (rel, err) = self.cells(c, Some((&order, upto)), f)?;
+                let made = Tables {
+                    err,
+                    ..Tables::one(rel)
+                };
+                Ok(Some((made, 0)))
+            }
+            T::Model(home, false) => {
+                let plain = f.n == 1 && f.ctx.alike();
+                let Some(cols) = self.of_table(*home, keys).filter(|_| plain) else {
+                    return Ok(None);
+                };
+                let base = Rc::clone(&f.ctx);
+                let wanted = (page.skip, page.take);
+                let found = self.eng.rows_in_order(*home, (&base.base, None), &cols, wanted)?;
+                Ok(found.map(|(rows, before)| (one_table(*home, rows), before)))
+            }
+            T::Filter(src, own, tests) => {
+                // (conditions the store judges by value: it finds the rows without listing those they keep)
+                let (g, taken) = self.kept_by_codes(src, *own, tests, f)?;
+                if taken > 0 && taken == tests.len() {
+                    return self.held(src, &g, keys, page, d);
+                }
+                let t = self.table(t, f)?;
+                let one = t.count == 1 && t.err.is_none();
+                let Some((home, Some(rows))) = t.rel.model.clone().filter(|_| one) else {
+                    // (every row is kept: the rows are the table's; or it is an error)
+                    return Ok(Some((t, 0)));
+                };
+                let Some(cols) = self.of_table(home, keys) else {
+                    return Ok(Some((t, 0)));
+                };
+                let base = Rc::clone(&f.ctx);
+                let wanted = (page.skip, page.take);
+                let found = self
+                    .eng
+                    .rows_in_order(home, (&base.base, Some(&rows)), &cols, wanted)?;
+                Ok(Some(match found {
+                    Some((rows, before)) => (one_table(home, rows), before),
+                    None => (t, 0),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The columns `keys` are of the rows of the table `t`.
+    fn of_table(&self, t: TabId, keys: &Keys) -> Option<Vec<(ColId, bool)>> {
+        let own = self.eng.value_cols(t);
+        let of = |(k, desc): &(By, bool)| match k {
+            By::Column(i) => own.get(*i).map(|c| (*c, *desc)),
+            By::Related(c) => Some((*c, *desc)),
+        };
+        keys.iter().map(of).collect()
+    }
+
+    /// The first rows of each table of `t` by `keys`: as many as `k` says for each, or `left`.
+    pub(super) fn topped(
+        &mut self,
+        t: Tables,
+        own: Rows,
+        (k, left): (&X, Option<usize>),
+        keys: &[(X, bool)],
+        f: &Rc<Frame>,
+    ) -> Out<Tables> {
+        let needs = self.outer(own, |r, n| {
+            r.needs_x(k, &HashSet::new(), n);
+            keys.iter().for_each(|(x, _)| r.needs_x(x, &HashSet::new(), n));
+        });
+        let (inner, t) = self.opened(t, own, f, &needs)?;
+        let mut cols = Vec::with_capacity(keys.len());
+        let mut failing = None;
+        for (x, desc) in keys {
+            let (c, err) = self.scalar(x, &inner)?.split();
+            failing = either(failing, err);
+            cols.push((c, *desc));
+        }
+        // (how many each table is asked for, the tables being those of the rows that ask)
+        let (take, not) = match left {
+            Some(left) => (vec![left; t.count], None),
+            None => {
+                let (asked, not) = self.asked_rows(k, f)?;
+                let take = (0..t.count).map(|i| rows_asked(&asked, i));
+                (take.collect(), not)
+            }
+        };
+        // (how many first, then the table, then its keys, unless none of its rows is wanted)
+        let cells = |i: usize| if t.count == 1 { 0 } else { place(&t.cell, i) };
+        let wanted = |i: usize| match take.get(cells(i)) {
+            Some(1..) => cells(i),
+            _ => usize::MAX,
+        };
+        let keys = failing.and_then(|e| t.order.firsts(&e, t.count, wanted));
+        let each: Vec<u32> = (0..t.count).map(row_number).collect();
+        let not = not.and_then(|e| e.at(&each));
+        let err = either(either(not, t.err.clone()), keys);
+        let (rows, order) = if t.count == 1 {
+            let rows = self.first_of_all(&cols, t.rel.n, take.first().copied().unwrap_or(0))?;
+            (rows, Order::by_values(cols, t.rel.n, self.known.lang, &t.order))
+        } else {
+            let mut order = Vec::with_capacity(cols.len());
+            for (c, desc) in &cols {
+                order.push(self.order(c, t.rel.n, *desc, BlankAt::First)?);
+            }
+            let rows = self.first(&t.cell, t.rel.n, t.count, &order, &take)?;
+            (rows, Order::Keys(Arc::new(order), Arc::new(t.order.clone())))
+        };
+        let rows = Some(Arc::new(rows));
+        let rel = self.rel_at(&t.rel, &rows)?;
+        Ok(Tables {
+            cell: tables::through_cells(&t.cell, &rows),
+            rel,
+            err,
+            order: order.at(&rows),
+            ..t
+        })
+    }
+
+    /// How many rows `k` asks for in each row of `f`, a number, and its errors.
+    fn asked_rows(&mut self, k: &X, f: &Rc<Frame>) -> Out<(Column, Option<Errors>)> {
+        let k = self.scalar(k, f)?;
+        let number: Kernel = Arc::new(|v| Ok(V::Num(super::super::super::num(v.get(0)?)?.unwrap_or(0.0))));
+        Ok(self.applied(&[&k], &number, f.n)?.split())
+    }
+
+    /// How many rows `k` asks for in the one row of `f`; `None`: an error.
+    fn asked_first(&mut self, k: &X, f: &Rc<Frame>) -> Out<Option<usize>> {
+        let (asked, not) = self.asked_rows(k, f)?;
+        Ok(not.is_none().then(|| rows_asked(&asked, 0)))
+    }
+
+    /// Of the cells `cells`, whose groups are `cols` and values `xs`, those among the first `take` by `keys`, columns
+    /// of the grouping: the values they are ordered by are made for all of them, the others for these alone. `None`:
+    /// a cell may be left out for its blanks, or an error is among the values, made or not.
+    pub(super) fn first_cells(
+        &mut self,
+        cols: &[Column],
+        xs: &[X],
+        keys: &[(usize, bool)],
+        take: usize,
+        cells: &Rc<Frame>,
+    ) -> Out<Option<Rel>> {
+        let n = cells.n;
+        if take.saturating_mul(2) >= n {
+            return Ok(None);
+        }
+        for x in xs {
+            match named(x) {
+                X::Agg(agg, c) if self.sure(*agg, *c)? => {}
+                _ => return Ok(None),
+            }
+        }
+        let mut order = Vec::with_capacity(keys.len());
+        let mut made: Vec<Option<Column>> = vec![None; xs.len()];
+        for (i, desc) in keys {
+            let c = match i.checked_sub(cols.len()) {
+                None => cols.get(*i).cloned(),
+                Some(v) => {
+                    let Some(x) = xs.get(v) else { return Ok(None) };
+                    let c = self.scalar(x, cells)?;
+                    if c.fails() {
+                        return Ok(None);
+                    }
+                    if let Some(slot) = made.get_mut(v) {
+                        *slot = Some(c.clone());
+                    }
+                    Some(c)
+                }
+            };
+            let Some(c) = c else { return Ok(None) };
+            order.push((c, *desc));
+        }
+        let known: Vec<Column> = made.iter().flatten().cloned().collect();
+        if known.is_empty() {
+            return Ok(None);
+        }
+        let rows = Some(Arc::new(self.first_of_all(&order, n, take)?));
+        let few = rows.as_ref().map_or(n, |r| r.len());
+        // (a cell without a value is none of the grouping's: none may be among the first ones)
+        let shown = known.iter().map(|c| self.at(c, &rows)).collect::<Out<Vec<_>>>()?;
+        if some_value(&shown.iter().collect::<Vec<_>>(), few)
+            .is_some_and(|c| (0..few).any(|i| !matches!(*c.get(i), V::Bool(true))))
+        {
+            return Ok(None);
+        }
+        let some = Frame::new(few, Some((Rc::clone(cells), rows.clone())), Rc::clone(&cells.ctx));
+        let mut out = Vec::with_capacity(cols.len().saturating_add(xs.len()));
+        for c in cols {
+            out.push(self.at(c, &rows)?);
+        }
+        for (x, c) in xs.iter().zip(made) {
+            let c = match c {
+                Some(c) => self.at(&c, &rows)?,
+                None => self.scalar(x, &some)?,
+            };
+            if c.fails() {
+                return Ok(None);
+            }
+            out.push(c);
+        }
+        Ok(Some(Rel {
+            n: few,
+            cols: out,
+            model: None,
+        }))
+    }
+
+    /// The rows of `n` that are among the first `take` by `keys`, with those that tie with the last one: a key is read
+    /// for the rows alone that tie on those before it.
+    fn first_of_all(&mut self, keys: &[(Column, bool)], n: usize, take: usize) -> Out<Vec<u32>> {
+        if take == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<u32> = Vec::new();
+        // (none yet: every row)
+        let mut tied: Option<Vec<u32>> = None;
+        let mut left = take;
+        for (c, desc) in keys {
+            let len = tied.as_ref().map_or(n, Vec::len);
+            if len <= left {
+                break;
+            }
+            let (before, ties) = self.cut(c, *desc, (tied.as_deref(), len), left)?;
+            left = left.saturating_sub(before.len());
+            out.extend(before);
+            tied = Some(ties);
+        }
+        match tied {
+            None => return Ok(pool::table(n, row_number)),
+            Some(ties) => out.extend(ties),
+        }
+        pool::sort(&mut out);
+        Ok(out)
+    }
+
+    /// Of the `len` rows `rows` (none: all), those before the `take`-th by `c`, and those that tie with it.
+    fn cut(
+        &mut self,
+        c: &Column,
+        desc: bool,
+        (rows, len): (Option<&[u32]>, usize),
+        take: usize,
+    ) -> Out<(Vec<u32>, Vec<u32>)> {
+        let row = |i: usize| match rows {
+            Some(rows) => rows.get(i).copied().unwrap_or(u32::MAX),
+            None => row_number(i),
+        };
+        if let Some(found) = self.first_texts(c, desc, len, take, &|i| row(i) as usize) {
+            return Ok(found);
+        }
+        let own;
+        let c = match rows {
+            None => {
+                own = few_values(c, len);
+                &own
+            }
+            Some(rows) => {
+                self.step(rows.len(), rows.len().saturating_mul(8))?;
+                own = few_values(&c.at(rows), rows.len());
+                &own
+            }
+        };
+        let places = self.order(c, len, desc, BlankAt::First)?;
+        let place = |i: usize| places.get(i).copied().unwrap_or(u64::MAX);
+        // the place of the last row wanted, from the first ones of each part
+        let part = |p: usize| {
+            let from = p.saturating_mul(TASK);
+            let mut of: Vec<u64> = places
+                .get(from..from.saturating_add(TASK).min(len))
+                .unwrap_or(&[])
+                .to_vec();
+            if take < of.len() {
+                of.select_nth_unstable(take.saturating_sub(1));
+                of.truncate(take);
+            }
+            of
+        };
+        let parts = len.div_ceil(TASK);
+        let mut firsts: Vec<u64> = pool::joined(
+            pool::map(parts, part).unwrap_or_else(|| (0..parts).map(part).collect::<Vec<Vec<u64>>>()),
+        );
+        let at = take.saturating_sub(1).min(firsts.len().saturating_sub(1));
+        if firsts.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let last = *firsts.select_nth_unstable(at).1;
+        let part = |p: usize| {
+            let from = p.saturating_mul(TASK);
+            let (mut before, mut ties) = (Vec::new(), Vec::new());
+            for i in from..from.saturating_add(TASK).min(len) {
+                match place(i).cmp(&last) {
+                    std::cmp::Ordering::Less => before.push(row(i)),
+                    std::cmp::Ordering::Equal => ties.push(row(i)),
+                    std::cmp::Ordering::Greater => {}
+                }
+            }
+            (before, ties)
+        };
+        let made: Vec<(Vec<u32>, Vec<u32>)> =
+            pool::map(parts, part).unwrap_or_else(|| (0..parts).map(part).collect());
+        let (before, ties): (Vec<_>, Vec<_>) = made.into_iter().unzip();
+        Ok((pool::joined(before), pool::joined(ties)))
+    }
+
+    /// [`Run::cut`] by a column of many texts, whose order is not made for the few that are wanted. `None`: other
+    /// values, or as many wanted as there are.
+    fn first_texts(
+        &self,
+        c: &Column,
+        desc: bool,
+        len: usize,
+        take: usize,
+        row: &(dyn Fn(usize) -> usize + Sync),
+    ) -> Option<(Vec<u32>, Vec<u32>)> {
+        let Data::Coded(d, codes) = &c.data else {
+            return None;
+        };
+        if d.len() < FEW_TEXTS || !d.of_texts() {
+            return None;
+        }
+        let lang = self.known.lang;
+        let key = |i: usize| {
+            let v = d.get(codes.get(row(i)).copied().unwrap_or(0));
+            match v.as_ref() {
+                V::Text(t) => Some(lang.sort_key_without_case(t)),
+                _ => None,
+            }
+        };
+        let by = |a: &Option<Vec<u8>>, b: &Option<Vec<u8>>| if desc { b.cmp(a) } else { a.cmp(b) };
+        let found = sort::first(len, take, key, by)?;
+        let keys: Vec<Option<Vec<u8>>> = found.iter().map(|i| key(*i)).collect();
+        // (more than one of the last place: the greatest key of those found is the last row's wanted)
+        let last = keys.iter().max_by(|a, b| by(a, b))?.clone();
+        let (mut before, mut ties) = (Vec::new(), Vec::new());
+        for (i, k) in found.iter().zip(&keys) {
+            let side = if *k == last { &mut ties } else { &mut before };
+            side.push(row_number(row(*i)));
+        }
+        Some((before, ties))
+    }
+
+    // --- a few rows --------------------------------------------------------------------------
+
+    /// The codes of the column `c` in the rows `rows` of its table, read there alone when they are few and the
+    /// column is not at hand whole.
+    pub(super) fn few_codes(&mut self, t: TabId, c: ColId, rows: &Map) -> Out<Option<Codes>> {
+        let Some(rows) = rows else { return Ok(None) };
+        if self.codes.contains_key(&c) || rows.len().saturating_mul(ROWS_PER_FEW) > self.eng.rows(t)? {
+            return Ok(None);
+        }
+        let same = |(of, at, _): &&(ColId, Codes, Codes)| *of == c && Arc::ptr_eq(at, rows);
+        if let Some((.., made)) = self.few.iter().find(same) {
+            return Ok(Some(Arc::clone(made)));
+        }
+        let found = self.eng.codes_of_rows((t, rows), c, false, &FCtx::default())?;
+        let Some(tuples::Held::Codes { codes, .. }) = found else {
+            return Ok(None);
+        };
+        self.step(rows.len(), rows.len().saturating_mul(4))?;
+        remember(&mut self.few, (c, Arc::clone(rows), Arc::clone(&codes)));
+        Ok(Some(codes))
+    }
+
+    // --- aggregations ------------------------------------------------------------------------
+
+    /// Whether `agg(c)` is never an error, whatever the rows: amounts may add up to more than an amount holds.
+    pub(super) fn sure(&mut self, agg: Agg, c: ColId) -> Out<bool> {
+        Ok(agg != Agg::Sum
+            || self.eng.adds_exactly_as_read(c) == Some(true)
+            || !self.eng.col(c)?.kinds().0
+            || self.adds_exactly(c)?)
+    }
+
+    /// Whether the sums of `c` over any rows are exact, and none overflows: told once for a column.
+    pub(super) fn adds_exactly(&mut self, c: ColId) -> Out<bool> {
+        if let Some((_, exact)) = self.summed.iter().find(|(of, _)| *of == c) {
+            return Ok(*exact);
+        }
+        let exact = self.eng.adds_exactly(c)?;
+        self.summed.push((c, exact));
+        Ok(exact)
+    }
+
+    /// [`Run::aggregate_where`] where each row of the facts is seen from one row of `f` at most, and the conditions
+    /// compare one of their own columns of numbers: the limits of each group first, then one pass over the rows.
+    pub(super) fn beside_limits(&mut self, agg: Agg, c: ColId, f: &Rc<Frame>) -> Out<Option<Column>> {
+        let ctx = Rc::clone(&f.ctx);
+        let t = self.eng.col_table(c)?;
+        let Some(on) = ctx.when.first().map(|w| w.col) else {
+            return Ok(None);
+        };
+        // (rows and lists of values are no limits)
+        let more = !(ctx.among.is_empty() && ctx.rowed.is_empty());
+        if more
+            || self.eng.col_table(on)? != t
+            || ctx
+                .when
+                .iter()
+                .any(|w| w.col != on || !matches!(w.op, "<" | "<=" | ">" | ">="))
+        {
+            return Ok(None);
+        }
+        let tests: Vec<&When> = ctx.when.iter().collect();
+        let Some(mut limits) = self.limits(&tests, f)? else {
+            return Ok(None);
+        };
+        if let Some(b) = self.blind(f, t)? {
+            let none = (f64::INFINITY, f64::NEG_INFINITY);
+            let blind = limits.iter_mut().zip(b).filter(|(_, b)| *b);
+            blind.for_each(|(l, _)| *l = none);
+        }
+        let (cols, codes): (Vec<ColId>, Vec<Codes>) = self.reaching(f, t)?.into_iter().unzip();
+        let made = self
+            .eng
+            .aggregate_beside((agg, c), &ctx.base, (&cols, &codes), on, &limits);
+        let made = match made {
+            Ok(made) => made,
+            // (a group's error is that of its rows, which are read one by one then)
+            Err(e) => {
+                carried(e)?;
+                return Ok(None);
+            }
+        };
+        Ok(made.map(|v| built(v.len(), |i| Ok(v.get(i).cloned().unwrap_or(V::Blank)))))
+    }
+}
+
+/// How many rows the number `k` of row `i` asks `TOPN` for; 0: none.
+fn rows_asked(k: &Column, i: usize) -> usize {
+    match *k.get(i) {
+        V::Num(x) if x >= 1.0 => x.min(1.0e12) as usize,
+        _ => 0,
+    }
+}
+
+/// What a measure is, its name aside.
+pub(super) fn named(mut x: &X) -> &X {
+    while let X::Named(_, of) = x {
+        x = of;
+    }
+    x
+}
+
+/// The values of `plan` for `combos` as an array; `None`: a scan that holds something else, or a value that is no
+/// number of one kind.
+pub(super) fn numbers_of(plan: &VecPlan, combos: &Combos) -> Option<Column> {
+    let n = combos.len();
+    let (width, codes): (usize, &[u32]) = (combos.width, &combos.codes);
+    let listed = plan.listed(combos.numbers.as_ref());
+    let group = |i: usize| match listed {
+        Some(groups) => groups.get(i).map(|g| *g as usize),
+        None => {
+            let from = i.checked_mul(width)?;
+            plan.group_of(codes.get(from..from.checked_add(width)?)?)
+        }
+    };
+    let others = std::sync::atomic::AtomicBool::new(false);
+    let blanks = std::sync::atomic::AtomicBool::new(false);
+    let note = |of: &std::sync::atomic::AtomicBool| {
+        if !of.load(std::sync::atomic::Ordering::Relaxed) {
+            of.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    // (a whole number that a double may not hold: all are made again as they are)
+    let wide = std::sync::atomic::AtomicBool::new(false);
+    let read = |i: usize| plan.quick(group(i));
+    let first = (0..n).map(read).find(|q| !matches!(q, Some(Quick::Blank)));
+    let data = match first {
+        None => Data::Const(V::Blank),
+        Some(Some(Quick::Cur(_))) => Data::Units(
+            Arc::new(pool::table(n, |i| match read(i) {
+                Some(Quick::Cur(n)) => n,
+                Some(Quick::Blank) => {
+                    note(&blanks);
+                    0
+                }
+                _ => {
+                    note(&others);
+                    0
+                }
+            })),
+            None,
+        ),
+        _ => Data::Nums(
+            false,
+            Arc::new(pool::table(n, |i| match read(i) {
+                Some(Quick::Whole(n)) if whole::is_small(n) => n as f64,
+                Some(Quick::Whole(_)) => {
+                    note(&wide);
+                    0.0
+                }
+                Some(Quick::Num(x)) if !whole::is_past(x) => x,
+                Some(Quick::Blank) => {
+                    note(&blanks);
+                    0.0
+                }
+                _ => {
+                    note(&others);
+                    0.0
+                }
+            })),
+            None,
+        ),
+    };
+    let data = match wide.into_inner() {
+        false => data,
+        true => Data::Wholes(
+            Arc::new(pool::table(n, |i| match read(i) {
+                Some(Quick::Whole(n)) => n,
+                Some(Quick::Blank) => 0,
+                _ => {
+                    note(&others);
+                    0
+                }
+            })),
+            None,
+        ),
+    };
+    if others.into_inner() {
+        return None;
+    }
+    let data = match (blanks.into_inner(), data) {
+        (false, data) => data,
+        (true, data) => {
+            let mask = Arc::new(pool::table(n, |i| matches!(read(i), Some(Quick::Blank))));
+            match data {
+                Data::Nums(dates, v, _) => Data::Nums(dates, v, Some(mask)),
+                Data::Units(v, _) => Data::Units(v, Some(mask)),
+                Data::Wholes(v, _) => Data::Wholes(v, Some(mask)),
+                data => data,
+            }
+        }
+    };
+    Some(Column::of(data))
+}
+
+/// The columns the order `keys` of the rows `own` reads; `None`: an expression.
+fn columns(own: Rows, keys: &[(X, bool)]) -> Option<Keys> {
+    let of = |(x, desc): &(X, bool)| match x {
+        X::Row(r, i) if *r == own => Some((By::Column(*i), *desc)),
+        X::Related(r, c) if *r == own => Some((By::Related(*c), *desc)),
+        _ => None,
+    };
+    keys.iter()
+        .map(of)
+        .collect::<Option<Keys>>()
+        .filter(|k| !k.is_empty())
+}
+
+/// The order `keys` of the rows a `Select` makes, by the columns of those it reads: `kept` of them first, then `xs`.
+fn beneath(keys: &Keys, own: Rows, kept: usize, xs: &[X]) -> Option<Keys> {
+    let of = |(k, desc): &(By, bool)| {
+        let By::Column(i) = k else { return None };
+        let Some(made) = i.checked_sub(kept) else {
+            return Some((By::Column(*i), *desc));
+        };
+        match xs.get(made)? {
+            X::Row(r, i) if *r == own => Some((By::Column(*i), *desc)),
+            X::Related(r, c) if *r == own => Some((By::Related(*c), *desc)),
+            _ => None,
+        }
+    };
+    keys.iter().map(of).collect()
+}
+
+/// Whether `x` has a value in every row, whatever the row: what is made of some rows alone says nothing of an
+/// error in the others.
+fn certain(x: &X) -> bool {
+    matches!(x, X::Const(_) | X::Row(..) | X::Related(..))
+}
+
+/// The one table of the rows `rows` of `t`.
+fn one_table(t: TabId, rows: Vec<u32>) -> Tables {
+    let rel = Rel {
+        n: rows.len(),
+        cols: Vec::new(),
+        model: Some((t, Some(Arc::new(rows)))),
+    };
+    Tables::one(rel)
+}
+
+/// `c` with the values of its `n` rows, when its dictionary has many more than these.
+fn few_values(c: &Column, n: usize) -> Column {
+    match &c.data {
+        Data::Coded(d, _) if d.len() > n => {
+            let read = built(n, |i| Ok(c.get(i).into_owned()));
+            Column {
+                err: c.err.clone(),
+                ..read
+            }
+        }
+        _ => c.clone(),
+    }
+}

@@ -71,6 +71,7 @@ impl DataModelEditor<'_> {
             cache: HashMap::new(),
             segment_rows: self.segment_rows,
             room: room.min(ENCODE_AHEAD_BYTES),
+            aside: self.aside.as_deref(),
         };
         if let Ok(counts) = enc.partition_counts(t, rows) {
             enc.encode_ahead(&ready, rows, &counts, None, true);
@@ -141,26 +142,37 @@ impl EncodedTable {
         Some(decoded(e, storage).map_err(|error| structural(format!("'{}'[{column}]: {error}", self.name))))
     }
 
-    /// Bytes the files and what is kept beside them take, about.
+    /// Bytes of memory the files and what is kept beside them take, about.
     pub fn heap_bytes(&self) -> usize {
         self.columns
             .values()
             .fold(0, |n, e| n.saturating_add(column_bytes(e)))
     }
 
-    /// Bytes of each of its files.
-    pub fn file_sizes(&self) -> impl Iterator<Item = usize> + '_ {
-        self.columns.values().flat_map(files).map(|f| f.len())
+    /// Bytes of each of its files, with those it takes in memory.
+    pub fn file_sizes(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.columns.values().flat_map(files).map(|f| (f.len(), f.held()))
     }
 }
 
-fn decoded(e: &Encoded, storage: &md::ColumnStorageData) -> Result<CodedColumn, bicraft_vertipaq::Error> {
+/// Why the files of an encoded column are not decoded.
+#[derive(Debug, thiserror::Error)]
+enum Unreadable {
+    #[error(transparent)]
+    Set(#[from] std::io::Error),
+    #[error(transparent)]
+    File(#[from] bicraft_vertipaq::Error),
+}
+
+fn decoded(e: &Encoded, storage: &md::ColumnStorageData) -> Result<CodedColumn, Unreadable> {
     let limits = bicraft_vertipaq::Limits {
         max_rows: MAX_ROWS as u64,
         ..bicraft_vertipaq::Limits::default()
     };
-    let read =
-        |idf: &md::FileBytes, meta: &md::FileBytes| decode_data_ids(idf, &parse_idfmeta(meta)?, &limits);
+    let read = |idf: &md::FileBytes, meta: &md::FileBytes| {
+        let ids = decode_data_ids(&idf.read()?, &parse_idfmeta(&meta.read()?)?, &limits)?;
+        Ok::<_, Unreadable>(ids)
+    };
     let ids = match &e.split {
         None => read(&storage.idf, &storage.idfmeta)?,
         Some(parts) => {
@@ -172,8 +184,10 @@ fn decoded(e: &Encoded, storage: &md::ColumnStorageData) -> Result<CodedColumn, 
         }
     };
     let file = storage.dictionary.file.as_ref();
-    let dictionary = file.map(|f| parse_dictionary(f)).transpose()?;
-    coded_ids(ids, dictionary.as_ref(), e.encoding)
+    let dictionary = file
+        .map(|f| Ok::<_, Unreadable>(parse_dictionary(&f.read()?)?))
+        .transpose()?;
+    Ok(coded_ids(ids, dictionary.as_ref(), e.encoding)?)
 }
 
 /// The files of an encoded column.
@@ -194,11 +208,11 @@ fn files(e: &Encoded) -> impl Iterator<Item = &md::FileBytes> {
 }
 
 fn column_bytes(e: &Encoded) -> usize {
-    let mut bytes = files(e).fold(0usize, |n, f| n.saturating_add(f.len()));
+    let mut bytes = files(e).fold(0usize, |n, f| n.saturating_add(f.held()));
     let mut add = |n: usize| bytes = bytes.saturating_add(n);
     add(e.ids.len().saturating_mul(4));
     add(e.members.as_ref().map_or(0, Vec::len).saturating_mul(4));
-    for (_, v) in &e.entries {
+    for (_, v) in e.entries.iter() {
         add(size_of::<(u32, CellValue)>());
         if let CellValue::Text(t) = v {
             add(t.len());

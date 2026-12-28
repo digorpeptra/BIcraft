@@ -449,6 +449,7 @@ fn give_width(args: &mut Vec<Value>, width: usize) {
                 names: Rc::new(names),
                 values,
                 view_error: r.view_error,
+                ty: r.ty.clone(),
             };
             if let Some(slot) = args.get_mut(1) {
                 *slot = Value::Record(Rc::new(record));

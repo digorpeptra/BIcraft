@@ -165,6 +165,7 @@ impl Value {
                 names: Rc::clone(&r.names),
                 values: put(&r.values),
                 view_error: r.view_error,
+                ty: r.ty.clone(),
             })),
             v => v.clone(),
         }
@@ -202,6 +203,7 @@ impl Value {
                     names: Rc::clone(&r.names),
                     values,
                     view_error: r.view_error,
+                    ty: r.ty.clone(),
                 };
                 Value::with(Value::Record(Rc::new(r)), None, items)
             }

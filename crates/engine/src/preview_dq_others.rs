@@ -233,5 +233,5 @@ pub(super) fn blank_row(t: &Table) -> Option<LiteralTable> {
         let blank = ColData::from_stored(vec![CellValue::Null]).ok()?;
         columns.insert(c.name.to_lowercase(), Arc::new(blank));
     }
-    Some(LiteralTable { rows: 1, columns })
+    Some(LiteralTable::of(1, columns))
 }

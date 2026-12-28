@@ -56,7 +56,7 @@ use serde_json::{Value, json};
 
 use super::filters::{Applied, CmpOp, Cond, Item, Operand, Val};
 use super::fork::Inherited;
-use super::store::{ColData, LiteralTable, Miss, literal_key, model_table};
+use super::store::{ColData, LiteralTable, Miss, keyed_table, literal_key, model_table};
 use super::{PreviewLimits, State, compute_visual, general, literal_inputs, memory, plan};
 use crate::Session;
 
@@ -470,14 +470,14 @@ fn run(
             other => ColData::from_stored(stored(other.into_cells())),
         }
         .map_err(Run::Miss)?;
-        columns.insert(lower, Arc::new(col));
+        columns.insert(lower, Arc::new(col.into_loaded()));
     }
     for c in shape.absent {
-        let col = ColData::from_stored(vec![CellValue::Null; rows]).map_err(Run::Miss)?;
+        let col = ColData::from_kept(vec![CellValue::Null; rows]).map_err(Run::Miss)?;
         columns.insert(c.name.to_lowercase(), Arc::new(col));
     }
     Ok(Fetched {
-        data: Arc::new(LiteralTable { rows, columns }),
+        data: Arc::new(LiteralTable::of(rows, columns)),
         meta: Arc::new(Meta {
             connectors: crate::query_folding::needed_connectors(s, expr),
             queries,
@@ -1081,6 +1081,7 @@ pub(super) fn isolated(st: &State) -> State {
         store: st.store.clone(),
         opened: st.opened.clone(),
         view: st.view.clone(),
+        newest: st.newest.clone(),
         own: st.own.clone(),
         literal: st.literal.clone(),
         literal_inputs: st.literal_inputs,
@@ -1107,6 +1108,8 @@ pub(super) fn isolated(st: &State) -> State {
 /// The data of visual `v` under `applied` (`super::compute`): [`compute_under`], its top N filters
 /// answered by the source first where it can tell which values they keep (`agg::having::tops`),
 /// the statements sent for that in its note as `top_n`.
+///
+/// The answer names the tables it may read whose rows are older than the model ([`crate::newest_rows`]).
 pub(super) fn compute(
     s: &Session,
     st: &mut State,
@@ -1114,6 +1117,15 @@ pub(super) fn compute(
     applied: &Applied,
     limits: &PreviewLimits,
 ) -> Value {
+    let mut d = answered(s, st, v, applied, limits);
+    if d.get("status").and_then(Value::as_str) == Some("ok") {
+        let named = || format!("{} {:?}", serde_json::to_string(v).unwrap_or_default(), applied);
+        crate::newest_rows::name(s, &mut d, &named);
+    }
+    d
+}
+
+fn answered(s: &Session, st: &mut State, v: &Visual, applied: &Applied, limits: &PreviewLimits) -> Value {
     // under roles the source is asked nothing about this visual: the rows they keep are places in
     // the table as it was read whole for them (`preview_rls.rs`), which another read of the source
     // may give in another order, and a top N of every row is not the caller's
@@ -1421,8 +1433,9 @@ pub(super) fn note(
     let tables: Vec<Value> = used
         .iter()
         .map(|lower| {
-            let name = model_table(model, lower).map_or(lower.as_str(), |t| t.name.as_str());
-            let parts = model_table(model, lower).map_or(0, |t| t.partitions.len());
+            let table = keyed_table(model, lower);
+            let name = table.map_or(lower.as_str(), |t| t.name.as_str());
+            let parts = table.map_or(0, |t| t.partitions.len());
             match metas.get(lower).or_else(|| last.get(lower)).filter(|_| told) {
                 Some(m) => {
                     aggregated |= m.path == "aggregate";

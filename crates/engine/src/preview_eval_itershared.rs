@@ -28,6 +28,7 @@ use super::super::factrows::cond_text;
 use super::{
     Acc, Agg, ColId, Combos, Engine, FCtx, Fail, Lut, Scope, Store, TabId, V, iterx, numbered, rel_key,
 };
+use crate::preview::bound;
 
 /// Fewest rows of a table whose iterators are shared: fewer are read at once.
 const MIN_ROWS: usize = limit(1 << 13, 16);
@@ -181,7 +182,7 @@ impl Engine<'_, '_> {
         groups: &[ColId],
         combos: &Combos,
     ) -> Result<Option<Vec<V>>, Fail> {
-        if !fc.filters.is_empty() && combos.len() <= MAX_CELLS {
+        if !fc.filters.is_empty() && combos.len() <= bound(MAX_CELLS, 2) {
             let m = self.cache_tag(&[src, body], fc)?;
             let text = format!("{m}\u{0}{f}\u{0}{src:?}\u{0}{body:?}");
             let own = Scope { fc, rc: &[], ..*s };
@@ -298,7 +299,7 @@ impl Engine<'_, '_> {
         }
         // (the sums of exact products of a context, and its rows added one by one, are shared already:
         // [`Engine::terms_total`], [`Engine::iterate_blocks`])
-        let shared = groups.is_empty() && (sums || self.row_after_row(body, t, 1, s)?);
+        let shared = groups.is_empty() && (sums || self.by_rows(body, t, s)?);
         // (kept from one query to the next: it must depend on nothing else)
         let values = match !shared && self.pure_exprs(&[src, body]) {
             true => self.iterated_values(
@@ -362,7 +363,7 @@ impl Engine<'_, '_> {
         };
         let count = rows.iter().filter(|n| **n > 0).count();
         let store = self.store_mut()?;
-        if count > MAX_VALUES
+        if count > bound(MAX_VALUES, 2)
             || count.saturating_mul(VALUE_BYTES) > store.most_iterated()
             || !self.keep_soft(
                 &move || format!("the values of an iterator in {count} contexts"),

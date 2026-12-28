@@ -15,6 +15,9 @@ and v0.4.0 (2026-12-04) followed.
 
 ## Building a release
 
+What only Power BI Desktop can show is seen first, in one sitting on Windows:
+[desktop-session.md](desktop-session.md).
+
 1. Set the version in the workspace `Cargo.toml` (`[workspace.package] version`). Both programs
    take it from there; `bicraft-cli --version` prints it with the git commit the binary was built
    from, `bicraft --version` prints `bicraft <version>`.

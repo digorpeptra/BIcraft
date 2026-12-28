@@ -711,3 +711,24 @@ path = "fuzz_targets/redact_files.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "xpress9_blocks"
+path = "fuzz_targets/xpress9_blocks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kept_files"
+path = "fuzz_targets/kept_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "waiting_columns"
+path = "fuzz_targets/waiting_columns.rs"
+test = false
+doc = false
+bench = false

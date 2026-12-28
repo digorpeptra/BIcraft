@@ -431,3 +431,37 @@ fn the_first_rows_of_a_sort_of_a_csv_file_are_those_of_the_whole_read() {
         }
     }
 }
+
+/// Combine files (G67): the rows a function gives for each file, expanded. The first rows call it for
+/// the first files only, whichever columns were taken away since, and are those of the whole.
+#[test]
+fn the_first_rows_of_expanded_files_read_the_first_files_only() {
+    let query = |files: usize, each: &str, errors: &str| {
+        format!(
+            "let Source = #table({{\"Name\", \"N\"}}, List.Transform(List.Numbers(1, {files}), each {{\"f\" & Text.From(_), _}})), \
+             Read = (n) => {each}, \
+             Shown = Table.SelectRows(Source, each [N] > 0), Added = Table.AddColumn(Shown, \"T\", each Read([N])), \
+             Renamed = Table.RenameColumns(Added, {{\"Name\", \"File\"}}), \
+             Kept = Table.SelectColumns(Renamed, {{\"File\", \"T\"}}), {errors} \
+             Expanded = Table.ExpandTableColumn(Clean, \"T\", {{\"a\"}}) in Expanded"
+        )
+    };
+    let clean = "Clean = Table.RemoveRowsWithErrors(Kept, {\"T\"}),";
+    // (a filter gives every row it was read: the column is added to the first ones only)
+    let large = "Table.FromColumns({List.Transform(List.Numbers(1, 3000), each _ + n)}, {\"a\"})";
+    let mut opts = SourceOptions::default();
+    opts.limits.max_steps = 200_000;
+    for errors in ["Clean = Kept,", clean] {
+        let q = query(400, large, errors);
+        let whole = load_m_with(&format!("Table.FirstN(Table.Buffer({q}), 100)"), &opts);
+        assert!(matches!(whole, Err(Error::LimitExceeded(_))), "{whole:?}");
+        let first = load_m_with(&format!("Table.FirstN({q}, 100)"), &opts).unwrap();
+        assert_eq!(first.columns().first().map(|c| c.values.len()), Some(100));
+    }
+    // files of a few rows or none, one that cannot be read left out
+    let small = "if Number.Mod(n, 5) = 3 then error \"no\" else \
+                 #table({\"a\"}, List.Transform(List.Numbers(1, Number.Mod(n, 4)), each {_ * n}))";
+    for n in [1, 7, 40, 1000] {
+        same_first_rows(&query(60, small, clean), n, &SourceOptions::default());
+    }
+}

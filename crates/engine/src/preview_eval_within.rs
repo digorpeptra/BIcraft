@@ -25,13 +25,16 @@ use std::sync::Arc;
 use bicraft_dax::ast::Expr;
 
 use super::super::super::onerow::Order;
+use super::super::super::whole;
 use super::super::super::{Filter, Mix, arg, keyword, need, num};
-use super::super::{Acc, RelKey, numbered, rel_key};
+use super::super::{Acc, PredSet, Quick, RelKey, numbered, rel_key};
+use super::percell::shown;
 use super::{
     Agg, At, Calc, Cells, ColData, ColId, Done, Engine, Entry, FCtx, FKind, Halt, Level, Lut, Node, TabId, V,
-    literal,
+    VecPlan, literal, scan,
 };
-use crate::preview::currency;
+use crate::preview::store::Kinds;
+use crate::preview::{bound, currency, limit};
 
 /// How a value is compared with the column's, the column at the left.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,6 +89,8 @@ pub(super) struct Same(Asked, Vec<(ColId, usize)>, Vec<u64>, RelKey);
 pub(super) struct Bounds {
     pub(super) asked: Asked,
     ops: Vec<(Op, Node)>,
+    /// The same values as they are written, for every cell at once.
+    written: Vec<(Op, Expr)>,
     /// The column compared holds a blank, which has another place beside a bound than for `TOPN`.
     blanks: bool,
     /// The columns whose other filters they replace.
@@ -141,8 +146,50 @@ enum Ready {
     Nothing,
 }
 
+/// Rows for each place a grouping by the cells' columns and the column compared would have, from which the
+/// groups are made and kept: they then serve every condition on that column.
+const ROWS_A_PLACE: usize = limit(8, 4);
+/// Groups the limits are held for whatever the rows.
+const MOST_FEW: usize = 1 << 16;
+/// The value of a cell, when its scan holds it as a number.
+#[derive(Clone, Copy, Default)]
+enum Read {
+    #[default]
+    No,
+    Is(Quick),
+}
+
+/// The limits of a group no cell reads.
+const NO_ROW: (f64, f64) = (f64::INFINITY, f64::NEG_INFINITY);
+
 /// No value among the groups.
 const NO_RANK: u32 = u32::MAX;
+
+/// The numbers of a column that conditions compare with limits.
+pub(super) enum Numbers {
+    /// By code; a NaN is within none.
+    Codes(Vec<f64>),
+    /// Those the column's sums keep, one a row, and whether a blank is compared, as zero.
+    Rows(Arc<scan::RealValues>, bool),
+}
+
+impl Numbers {
+    /// As a scan reads them, `col` having the codes.
+    pub(super) fn of<'a>(&'a self, col: scan::Col<'a>) -> scan::Beside<'a> {
+        match self {
+            Numbers::Codes(v) => scan::Beside::Codes(col, v),
+            Numbers::Rows(v, blank) => scan::Beside::Rows(v.by_rows(), *blank),
+        }
+    }
+
+    /// Bytes made for the question alone.
+    fn bytes(&self) -> usize {
+        match self {
+            Numbers::Codes(v) => v.len().saturating_mul(8),
+            Numbers::Rows(..) => 0,
+        }
+    }
+}
 
 impl Engine<'_, '_> {
     /// `CALCULATE(…)` (`e`) with conditions that differ from cell to cell.
@@ -211,6 +258,7 @@ impl Engine<'_, '_> {
         calc.bounds = Some(Box::new(Bounds {
             asked,
             ops: nodes,
+            written: ops,
             blanks: asked.end.is_some() && {
                 let d = self.col(on)?;
                 self.blank_code_kept(&d)?
@@ -619,14 +667,7 @@ impl Engine<'_, '_> {
         }
         let mut out = 0..u32::try_from(order.xs.len()).map_err(|_| Halt::Leave)?;
         for (op, node) in &mut b.ops {
-            let x = match self.cell(node, cells, i)? {
-                V::Blank => 0.0,
-                v @ (V::Num(_) | V::Date(_) | V::Cur(_)) => num(&v)?.ok_or(Halt::Leave)?,
-                _ => return Err(Halt::Leave),
-            };
-            if x.is_nan() {
-                return Err(Halt::Leave);
-            }
+            let x = number_beside(&self.cell(node, cells, i)?)?;
             let below = order.xs.partition_point(|y| *y < x);
             let upto = order.xs.partition_point(|y| *y <= x);
             let place = |p: usize| u32::try_from(p).unwrap_or(u32::MAX);
@@ -645,9 +686,380 @@ impl Engine<'_, '_> {
 
     /// The part of `calc`, whose conditions differ from cell to cell, in the context `level`.
     pub(super) fn bounded_part(&mut self, calc: &Calc, level: &Level, cells: &mut Cells<'_>) -> Done<Node> {
+        let whole = calc.keys.count == 1;
         let b = calc.bounds.as_ref().ok_or(Halt::Leave)?;
+        if whole {
+            match self.beside_groups(b, &calc.at, level, cells) {
+                Ok(Some(values)) => return Ok(Node::Values(values, None)),
+                Ok(None) | Err(Halt::Leave) => {}
+                Err(e) => return Err(e),
+            }
+        }
         let (w, own) = self.within(b.asked, level, cells)?;
         Ok(Node::Within(w, own))
+    }
+
+    /// The value of every cell at once, when each reads rows of its own (`docs/storage-engine.md`, "Rows
+    /// beside a value of their group"): the limits of each cell are computed first, one pass over the rows
+    /// keeps those within the limits of their cell, and the aggregation reads these. For a column of many
+    /// values: the groups of every cell and value would be about as many as the rows. `None`: two
+    /// cells read the same rows, or the groups are few.
+    fn beside_groups(
+        &mut self,
+        b: &Bounds,
+        at: &At,
+        level: &Level,
+        cells: &mut Cells<'_>,
+    ) -> Done<Option<Vec<V>>> {
+        let Asked { agg, c, on, end } = b.asked;
+        if end.is_some() {
+            return Ok(None);
+        }
+        let t = self.col_table(c)?;
+        let lean = self.lean_level(level, t)?;
+        let level = lean.as_ref().unwrap_or(level);
+        let fc = &level.fc;
+        let n = self.rows(t)?;
+        let reach = self.reach(fc, t)?;
+        let mut keys: Vec<(ColId, Arc<Lut>)> = Vec::new();
+        let mut axes = Vec::new();
+        for (g, p) in &level.axes {
+            if !reach.get(self.col_table(*g)?).copied().unwrap_or(true) {
+                continue;
+            }
+            let l = self
+                .group_lut(fc, t, *g)?
+                .filter(|_| *g != on)
+                .ok_or(Halt::Leave)?;
+            axes.push((l.card.max(1), *p));
+            keys.push((*g, l));
+        }
+        let own = self.group_lut(fc, t, on)?.ok_or(Halt::Leave)?;
+        let groups = axes
+            .iter()
+            .try_fold(1usize, |all, (card, _)| all.checked_mul(*card))
+            .filter(|g| *g <= bound(n.max(MOST_FEW), 2))
+            .ok_or(Halt::Leave)?;
+        if groups.saturating_mul(own.card) < n / ROWS_A_PLACE {
+            return Ok(None);
+        }
+        let Some(xs) = self.numbers_beside(on, own.map_codes())? else {
+            return Ok(None);
+        };
+        let what = move || format!("the limits of {groups} groups and the rows within them");
+        let _held = self.charge_bytes(
+            &what,
+            groups
+                .saturating_mul(16)
+                .saturating_add(n)
+                .saturating_add(xs.bytes()),
+        )?;
+        let count = cells.combos.len();
+        let own_limits = self.limits_of(b, at, cells)?;
+        let mut limits = vec![NO_ROW; groups];
+        let mut group_of = Vec::with_capacity(count);
+        for (i, of) in own_limits.into_iter().enumerate() {
+            let combo = cells.combos.get(i).ok_or(Halt::Leave)?;
+            let codes = axes
+                .iter()
+                .map(|(card, p)| (*card, combo.get(*p).copied().unwrap_or(0)));
+            // (a code past its column's: no row has it)
+            let group = key_of(codes).and_then(|k| usize::try_from(k).ok());
+            group_of.push(group);
+            if let Some(slot) = group.and_then(|g| limits.get_mut(g)) {
+                if *slot != NO_ROW {
+                    return Ok(None);
+                }
+                *slot = of;
+            }
+        }
+        self.rows_beside((agg, c), (fc, &keys), on, &xs, (&limits, &group_of))
+    }
+
+    /// `agg(c)` for each group of `group_of`, over the rows seen in `fc` whose column `on` has a number (`xs`, by
+    /// code) within the limits, both kept, of the group `keys` put them in.
+    fn rows_beside(
+        &mut self,
+        (agg, c): (Agg, ColId),
+        (fc, keys): (&FCtx, &[(ColId, Arc<Lut>)]),
+        on: ColId,
+        xs: &Numbers,
+        (limits, group_of): (&[(f64, f64)], &[Option<usize>]),
+    ) -> Done<Option<Vec<V>>> {
+        let t = self.col_table(c)?;
+        let (n, d) = (self.rows(t)?, self.col(c)?);
+        let reach = self.reach(fc, t)?;
+        let own = self.group_lut(fc, t, on)?.ok_or(Halt::Leave)?;
+        let count = group_of.len();
+        let mut base = fc.child();
+        base.filters
+            .retain(|f| reach.get(f.table).copied().unwrap_or(true));
+        let mut p = self.pred(&base, t)?.unwrap_or_else(|| PredSet::all(n));
+        let (compared, datas) = {
+            let mut datas = Vec::with_capacity(keys.len());
+            for (_, l) in keys {
+                datas.push(self.col(l.col)?);
+            }
+            (self.col(own.col)?, datas)
+        };
+        let parts = keys.iter().zip(&datas).map(|((_, l), d)| scan::KeyPart {
+            codes: d.codes.col(),
+            lut: l.map_codes(),
+            card: l.card,
+        });
+        let key = scan::Key::new(parts.collect()).ok_or(Halt::Leave)?;
+        self.tick_scan(n)?;
+        self.trace_scanned(n);
+        let kept = scan::rows_between(n, &key, xs.of(compared.codes.col()), limits).ok_or(Halt::Leave)?;
+        drop(key);
+        p.mask(Arc::new(kept));
+        let entry = self
+            .compute_with(agg, c, &d, n, Some(p), keys)?
+            .ok_or(Halt::Leave)?;
+        beside_hit();
+        self.tick(count)?;
+        // (a number for each group, as most aggregations have: read by every thread)
+        let plan = VecPlan {
+            agg,
+            c,
+            d: Arc::clone(&d),
+            entry: Arc::new(entry),
+            pos: Vec::new(),
+        };
+        let group = |i: usize| group_of.get(i).copied().flatten();
+        let quick = scan::pool::table(count, |i| plan.quick(group(i)).map_or(Read::No, Read::Is));
+        if !quick.iter().any(|q| matches!(q, Read::No)) {
+            let value = |q: Read| match q {
+                Read::Is(q) => shown(q),
+                Read::No => V::Blank,
+            };
+            return Ok(Some(quick.into_iter().map(value).collect()));
+        }
+        let entry = &plan.entry;
+        let mut out = Vec::with_capacity(count);
+        for g in group_of.iter().copied() {
+            out.push(match g {
+                Some(g) => self.value_of(agg, c, &d, entry, g)?,
+                None => V::Blank,
+            });
+        }
+        Ok(Some(out))
+    }
+
+    /// `agg(c)` in `fc` for each of the rows that have the codes `codes` of the columns `cols`, over the rows of its
+    /// table whose own column `on` is within the limits, both kept, that go with the codes. `None`: two of them
+    /// see the same rows, or a row is seen through several members, or the numbers are not those of doubles.
+    pub(in crate::preview::general) fn aggregate_beside(
+        &mut self,
+        (agg, c): (Agg, ColId),
+        fc: &FCtx,
+        (cols, codes): (&[ColId], &[Arc<Vec<u32>>]),
+        on: ColId,
+        own_limits: &[(f64, f64)],
+    ) -> Result<Option<Vec<V>>, super::super::super::Fail> {
+        self.aggregate_beside_numbers((agg, c), fc, (cols, codes), (on, None), own_limits)
+    }
+
+    /// [`Engine::aggregate_beside`], what is within the limits being the number `xs` gives for each code of `on` (`None`: its
+    /// own; a NaN is within none).
+    pub(in crate::preview::general) fn aggregate_beside_numbers(
+        &mut self,
+        (agg, c): (Agg, ColId),
+        fc: &FCtx,
+        (cols, codes): (&[ColId], &[Arc<Vec<u32>>]),
+        on: (ColId, Option<Vec<f64>>),
+        own_limits: &[(f64, f64)],
+    ) -> Result<Option<Vec<V>>, super::super::super::Fail> {
+        match self.beside_codes((agg, c), fc, (cols, codes), on, own_limits) {
+            Ok(v) => Ok(v),
+            Err(Halt::Leave) => Ok(None),
+            Err(Halt::Stop(f)) => Err(f),
+        }
+    }
+
+    fn beside_codes(
+        &mut self,
+        (agg, c): (Agg, ColId),
+        fc: &FCtx,
+        (cols, codes): (&[ColId], &[Arc<Vec<u32>>]),
+        (on, numbers): (ColId, Option<Vec<f64>>),
+        own_limits: &[(f64, f64)],
+    ) -> Done<Option<Vec<V>>> {
+        let t = self.col_table(c)?;
+        let n = self.rows(t)?;
+        if self.col_table(on)? != t || cols.contains(&on) {
+            return Ok(None);
+        }
+        let mut keys: Vec<(ColId, Arc<Lut>)> = Vec::with_capacity(cols.len());
+        for g in cols {
+            let l = self.group_lut(fc, t, *g)?.filter(|l| !l.numbers_rows());
+            keys.push((*g, l.ok_or(Halt::Leave)?));
+        }
+        let groups = keys
+            .iter()
+            .try_fold(1usize, |all, (_, l)| all.checked_mul(l.card.max(1)))
+            .filter(|g| *g <= n.max(MOST_FEW))
+            .ok_or(Halt::Leave)?;
+        let numbers = match numbers {
+            None => self.numbers_beside(on, None)?,
+            Some(xs) => Some(Numbers::Codes(xs)),
+        };
+        let Some(xs) = numbers else {
+            return Ok(None);
+        };
+        let what = move || format!("the limits of {groups} groups and the rows within them");
+        let bytes = groups.saturating_mul(16).saturating_add(n);
+        let _held = self.charge_bytes(&what, bytes.saturating_add(xs.bytes()))?;
+        let mut limits = vec![NO_ROW; groups];
+        let mut met = vec![false; groups];
+        let mut group_of = Vec::with_capacity(own_limits.len());
+        for (i, of) in own_limits.iter().enumerate() {
+            let digits = keys
+                .iter()
+                .zip(codes)
+                .map(|((_, l), k)| (l.card.max(1), k.get(i).copied().unwrap_or(0)));
+            // (a code past its column's: no row has it)
+            let group = key_of(digits).and_then(|k| usize::try_from(k).ok());
+            group_of.push(group);
+            if let Some(g) = group
+                && let (Some(slot), Some(met)) = (limits.get_mut(g), met.get_mut(g))
+            {
+                if std::mem::replace(met, true) {
+                    return Ok(None);
+                }
+                *slot = *of;
+            }
+        }
+        self.rows_beside((agg, c), (fc, &keys), on, &xs, (&limits, &group_of))
+    }
+
+    /// The number of `e` in every cell, a blank as 0, when it is what a scan holds for each, or a variable that is:
+    /// read by every thread. `None`: it is evaluated in each cell.
+    fn numbers_scanned(&mut self, e: &Expr, at: &At, cells: &mut Cells<'_>) -> Done<Option<Vec<f64>>> {
+        let (of, there) = match e {
+            Expr::Name { name, .. } => {
+                let Some((k, _)) = at.names.slot(name) else {
+                    return Ok(None);
+                };
+                if cells.fixed.contains_key(k) {
+                    return Ok(None);
+                }
+                cells.given.get(*k).cloned().ok_or(Halt::Leave)?
+            }
+            e => (Rc::new(e.clone()), at.clone()),
+        };
+        let mut node = self.node(&of, &there, cells)?;
+        // (a `CALCULATE` whose filters are the same in every cell is what it computes)
+        while let Node::Calc(calc) = &node
+            && calc.keys.count == 1
+            && calc.bounds.is_none()
+            && cells.combos.len() > 0
+        {
+            node = self.calc_part(calc, cells, 0)?;
+        }
+        let Node::Scan(plan) = node else {
+            return Ok(None);
+        };
+        let combos = cells.combos;
+        let (codes, width): (&[u32], usize) = (&combos.codes, combos.width);
+        if plan.entry.by.is_some() {
+            return Ok(None);
+        }
+        self.tick(combos.len())?;
+        let number = |q: Quick| match q {
+            Quick::Blank => Some(0.0),
+            Quick::Cur(n) => Some(currency::to_f64(n)),
+            Quick::Whole(n) => whole::is_small(n).then_some(n as f64),
+            Quick::Num(x) => Some(x),
+        };
+        // (a NaN: a cell to be evaluated)
+        let xs = scan::pool::table(combos.len(), |i| {
+            let from = i.saturating_mul(width);
+            let combo = codes.get(from..from.saturating_add(width));
+            let group = combo.and_then(|c| plan.group_of(c));
+            plan.quick(group).and_then(number).unwrap_or(f64::NAN)
+        });
+        Ok((!xs.iter().any(|x| x.is_nan())).then_some(xs))
+    }
+
+    /// The number a condition compares for each code of a column whose codes give those of `on` through
+    /// `map`; `None`: not numbers a double holds.
+    pub(super) fn numbers_beside(&mut self, on: ColId, map: Option<&[u32]>) -> Done<Option<Numbers>> {
+        let d = self.col(on)?;
+        if d.values.texts() {
+            return Ok(None);
+        }
+        let of = self.col_table(on)?;
+        // (a condition keeps values the column has: see [`Engine::within`])
+        let blank = self.blank_code_kept(&d)? || self.has_blank_row(of)?;
+        self.tick(d.values.len())?;
+        d.values.ready();
+        // (the numbers that the column's sums keep: one a row where a value is met about once)
+        let (len, n) = (d.values.len(), d.codes.len());
+        let kinds = d.values.kinds();
+        let real = !kinds.none() && kinds.all(Kinds::REAL);
+        if real && map.is_none() && scan::RealValues::by_row(n, len) {
+            let alone = || d.values.blank_codes().iter().all(|c| *c == 0);
+            if blank || alone() {
+                let nums = self.nums(on)?;
+                if let Some(rows) = self.real_values(&d, &nums, n)?.filter(|v| v.by_rows().len() == n) {
+                    return Ok(Some(Numbers::Rows(rows, blank)));
+                }
+            }
+        }
+        let number = |code: usize| match V::of_code(&d.values, u32::try_from(code).unwrap_or(0)) {
+            V::Blank if code == 0 && !blank => f64::NAN,
+            V::Blank => 0.0,
+            v @ (V::Num(_) | V::Date(_) | V::Cur(_)) => num(&v).ok().flatten().unwrap_or(f64::NAN),
+            _ => f64::NAN,
+        };
+        let xs: Vec<f64> = if kinds.numbers() && !kinds.none() && !kinds.any(Kinds::CURRENCY) {
+            // (kept with the column too, sooner read than its values one by one)
+            let nums = self.nums(on)?;
+            scan::pool::table(len, |code| match nums.get(code).copied().flatten() {
+                Some(x) if real || !whole::is_past(x) => x,
+                Some(_) => f64::NAN,
+                None if code == 0 && !blank => f64::NAN,
+                None => 0.0,
+            })
+        } else {
+            scan::pool::table(len, number)
+        };
+        if xs.iter().skip(1).any(|x| !x.is_finite()) {
+            return Ok(None);
+        }
+        Ok(Some(Numbers::Codes(match map {
+            None => xs,
+            Some(map) => {
+                let of = |code: &u32| xs.get(*code as usize).copied().unwrap_or(f64::NAN);
+                map.iter().map(of).collect()
+            }
+        })))
+    }
+
+    /// The least and the greatest number the conditions of `b`, written at `at`, leave in each cell, both of
+    /// them kept.
+    fn limits_of(&mut self, b: &Bounds, at: &At, cells: &mut Cells<'_>) -> Done<Vec<(f64, f64)>> {
+        let mut out = vec![(f64::NEG_INFINITY, f64::INFINITY); cells.combos.len()];
+        for (op, value) in &b.written {
+            let xs = match self.numbers_scanned(value, at, cells)? {
+                Some(xs) => xs,
+                None => {
+                    let of = self.values_everywhere(value, at, cells)?;
+                    of.iter().map(number_beside).collect::<Done<Vec<f64>>>()?
+                }
+            };
+            for ((least, most), x) in out.iter_mut().zip(xs) {
+                match op {
+                    Op::Below => *most = most.min(x.next_down()),
+                    Op::UpTo => *most = most.min(x),
+                    Op::Equal => (*least, *most) = (least.max(x), most.min(x)),
+                    Op::From => *least = least.max(x),
+                    Op::Above => *least = least.max(x.next_up()),
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Whether the filter argument `e` differs from row to row by the values of variables alone.
@@ -678,6 +1090,34 @@ impl Engine<'_, '_> {
                 .all(|x| self.values_alone(x, d)),
         }
     }
+}
+
+/// Whether `n` is a `CALCULATE` whose value is known in every cell: nothing reads its variables any more.
+pub(super) fn told(n: &Node) -> bool {
+    matches!(n, Node::Calc(c) if c.bounds.is_some()
+        && matches!(c.parts.as_slice(), [Some(Node::Values(_, None))]))
+}
+
+/// The values of `n` in every cell, taken from it, when they are such ([`told`]).
+pub(super) fn all_told(n: &mut Node) -> Option<Vec<V>> {
+    match n {
+        Node::Let(_, body) => all_told(body),
+        Node::Calc(c) if c.bounds.is_some() => match c.parts.as_mut_slice() {
+            [Some(Node::Values(all, None))] => Some(std::mem::take(all)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The number a column's are compared with, a blank as 0.
+fn number_beside(v: &V) -> Done<f64> {
+    let x = match v {
+        V::Blank => 0.0,
+        V::Num(_) | V::Date(_) | V::Cur(_) => num(v)?.ok_or(Halt::Leave)?,
+        _ => return Err(Halt::Leave),
+    };
+    if x.is_nan() { Err(Halt::Leave) } else { Ok(x) }
 }
 
 /// One number for codes, each below its column's number of codes.
@@ -765,6 +1205,19 @@ fn summed(agg: Agg, acc: &Acc, sum: i128, count: u64) -> Done<V> {
 #[cfg(test)]
 thread_local! {
     static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BESIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Expressions whose rows were kept beside a value of their group so far on this thread.
+#[cfg(test)]
+pub(in crate::preview::general) fn beside_hits() -> usize {
+    BESIDE.with(std::cell::Cell::get)
+}
+
+/// One more expression.
+fn beside_hit() {
+    #[cfg(test)]
+    BESIDE.with(|h| h.set(h.get() + 1));
 }
 
 /// Expressions read from groups in the order of a column so far on this thread.

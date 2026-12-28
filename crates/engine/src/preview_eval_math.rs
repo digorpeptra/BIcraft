@@ -202,6 +202,21 @@ pub(super) fn quotient(up: &str, a: &V, b: &V) -> Result<V, Fail> {
     }
 }
 
+/// [`quotient`] or [`to_multiple`], as `up` says, of whole numbers a double may not hold (`whole`:
+/// [`super::whole_pair`]); `None`: they are not.
+pub(super) fn of_wholes(up: &str, whole: Option<(i64, i64)>) -> Result<Option<V>, Fail> {
+    let Some((x, y)) = whole else {
+        return Ok(None);
+    };
+    if up == "QUOTIENT" {
+        let q = i128::from(x).checked_div(i128::from(y));
+        return Ok(q.map(V::whole_result));
+    }
+    // (their signs)
+    multiple(up, x as f64, y as f64)?;
+    Ok(whole_multiple(up, x.into(), y.into()).map(V::whole_result))
+}
+
 /// `CEILING(x, m)`, `FLOOR(x, m)`, `ISO.CEILING(x, m)` or `MROUND(x, m)`, as `up` says, of numbers a
 /// double holds.
 pub(super) fn to_multiple(up: &str, xv: &V, mv: &V) -> Result<V, Fail> {
@@ -762,12 +777,11 @@ impl Engine<'_, '_> {
             "QUOTIENT" => {
                 let av = self.scalar(need(args, 0, up)?, s)?;
                 let bv = self.scalar(need(args, 1, up)?, s)?;
-                if let Some((x, y)) = self.whole_args(&av, &bv, args, s)
-                    && let Some(q) = i128::from(x).checked_div(i128::from(y))
-                {
-                    return Ok(V::whole_result(q));
+                let whole = self.whole_args(&av, &bv, args, s);
+                match of_wholes(up, whole)? {
+                    Some(q) => Ok(q),
+                    None => quotient(up, &av, &bv),
                 }
-                quotient(up, &av, &bv)
             }
             "CEILING" | "FLOOR" | "ISO.CEILING" | "MROUND" => {
                 let xv = self.scalar(need(args, 0, up)?, s)?;
@@ -775,14 +789,11 @@ impl Engine<'_, '_> {
                     ("ISO.CEILING", None) => V::Num(1.0),
                     _ => self.scalar(need(args, 1, up)?, s)?,
                 };
-                if let Some((x, m)) = self.whole_args(&xv, &mv, args, s) {
-                    // (their signs)
-                    multiple(up, x as f64, m as f64)?;
-                    if let Some(r) = whole_multiple(up, x.into(), m.into()) {
-                        return Ok(V::whole_result(r));
-                    }
+                let whole = self.whole_args(&xv, &mv, args, s);
+                match of_wholes(up, whole)? {
+                    Some(r) => Ok(r),
+                    None => to_multiple(up, &xv, &mv),
                 }
-                to_multiple(up, &xv, &mv)
             }
             "BITAND" | "BITOR" | "BITXOR" | "BITLSHIFT" | "BITRSHIFT" => {
                 let a = self.whole_arg(need(args, 0, up)?, s, up)?;
@@ -1098,6 +1109,9 @@ impl Engine<'_, '_> {
         let mut holidays = Vec::new();
         if let Some(h) = arg(args, 3) {
             let t = self.table(h, s)?;
+            if self.tab_cols(&t).len() > 1 {
+                return dax_error("NETWORKDAYS(): the holidays must be a table of one column");
+            }
             for r in self.tab_values(&t)?.iter() {
                 if let Some(x) = r.first().map(num).transpose()?.flatten() {
                     holidays.push(x.floor() as i64);

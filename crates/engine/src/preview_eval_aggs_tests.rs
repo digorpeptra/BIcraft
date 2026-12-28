@@ -1096,6 +1096,65 @@ fn aggregations_are_kept_between_sessions() {
     set_test_aggregations(None, None, false);
 }
 
+/// A file of aggregations damaged anywhere, its CRC-32 made right as no damage does: each question has an answer, never a
+/// fault, whatever the numbers in it.
+#[test]
+fn damaged_aggregations_with_a_right_crc_never_fault() {
+    use super::storage::aggs::disk::set_test_dir;
+    let dir = kept_dir("right-crc");
+    let sp = Spec {
+        rows: 600,
+        ..big_spec()
+    };
+    let mut s = model(&sp, 31);
+    let facts = || fact_rows_few_reals(&sp, 31);
+    super::super::inject_table(&s, "Ventes", sp.rows as usize, facts());
+    add_report(&mut s);
+    add_spread_report(&mut s);
+    set_test_aggregations(Some(true), Some(0), true);
+    set_test_dir(Some(dir.to_path_buf()), Some(7));
+    build_now(&mut s);
+    let [file] = files_in(&dir).try_into().unwrap();
+    let good = std::fs::read(&file).unwrap();
+    let mut r = Rng(0x0968);
+    let cases = std::env::var("BICRAFT_FUZZ_CASES").ok();
+    let cases: usize = cases.and_then(|n| n.parse().ok()).unwrap_or(150);
+    let mut read = 0;
+    for case in 0..cases {
+        let mut bad = good.clone();
+        for _ in 0..1 + r.below(3) {
+            let at = r.below(good.len() as u64 / 8 - 1) as usize * 8;
+            // (a number of the file, one near it, or one that lies)
+            let n = u64::from_le_bytes(bad[at..at + 8].try_into().unwrap());
+            let n = match r.below(4) {
+                0 => n ^ 1 << r.below(64),
+                1 => n.wrapping_add(1),
+                2 => u64::MAX,
+                _ => r.below(9),
+            };
+            bad[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        }
+        std::fs::write(&file, crate::preview::crc_file::with_its_crc(&bad)).unwrap();
+        // the same data once more: what the session holds of its aggregations goes, the file is read
+        super::super::inject_table(&s, "Ventes", sp.rows as usize, facts());
+        read += usize::from(build_now(&mut s)["reused_tables"].as_u64() > Some(0));
+        for q in [
+            Q,
+            "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"d\", [Nb clients])",
+            "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"m\", [Poids med], \"p\", [Poids total])",
+        ] {
+            s.execute("dax.clear_cache", &json!({})).unwrap();
+            if let Err(e) = evaluate(&mut s, q, true) {
+                assert!(!e.to_string().contains("internal error"), "case {case}, {q}: {e}");
+            }
+        }
+    }
+    println!("{read} files read of {cases}");
+    assert!(read * 20 > cases, "{read}");
+    set_test_dir(None, None);
+    set_test_aggregations(None, None, false);
+}
+
 /// After a refresh the report's aggregations are built without waiting for a query to want
 /// them (a job starts once the answer is sent, and works while the session is idle).
 #[test]

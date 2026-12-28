@@ -104,6 +104,9 @@ pub(crate) struct Interp {
     /// With [`Self::row_hint`], the first rows are only looked at (the Navigator checks whether a
     /// sheet starts with headers): a workbook item may then have fewer columns than a full read.
     pub peek_rows: bool,
+    /// The next added column is wanted for no row past those asked for: each may read a file
+    /// (`prefix`).
+    few_rows: bool,
     /// The data privacy firewall (`super::firewall`), when it runs.
     pub(crate) firewall: Option<Box<super::firewall::Firewall>>,
     /// The step tables read and kept (`reuse`), when the caller asked for it.
@@ -169,6 +172,11 @@ impl Interp {
         if let Some(t) = &self.trace {
             t.source(kind, path);
         }
+    }
+
+    /// Where the type step of the column `name` notes the numbers it rounds, when the caller keeps it.
+    pub(crate) fn losing(&self, name: &str) -> Option<crate::stamp::Losing> {
+        self.trace.as_ref().map(|t| t.losing(name))
     }
 
     /// The UTC clock the caller gave; reading it makes the evaluation volatile.
@@ -242,6 +250,7 @@ impl Interp {
             random_draws: 0,
             row_hint: None,
             peek_rows: false,
+            few_rows: false,
             firewall: super::firewall::Firewall::new(&opts.privacy),
             requests: None,
             request_log: opts.requests.clone(),
@@ -666,6 +675,7 @@ impl Interp {
                 Ok(self.gather(Value::Record(Rc::new(Record {
                     names: Rc::new(names),
                     view_error: false,
+                    ty: None,
                     values,
                 }))))
             }
@@ -1512,6 +1522,7 @@ pub(crate) fn row_record(t: &Table, row: &[Value]) -> Value {
     Value::Record(Rc::new(Record {
         names: t.names(),
         view_error: false,
+        ty: None,
         values: row.to_vec(),
     }))
 }

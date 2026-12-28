@@ -119,7 +119,31 @@ A faithful port of the ESE source decodes Desktop's `DataModel` and produces str
 |---|---|---|
 | `Exact` | One encoder session over the whole part; history and MTF state carry across chunks. Single-threaded. | With Desktop's parameters, Desktop's bytes apart from the session signature and header CRC |
 | `Balanced` | One encoder per chunk, started fresh (block indices from 0, MTF offsets reset), then *primed*: the 256 KiB of input before the chunk are loaded into its window and hash chains without being encoded, so matches can reach back into earlier chunks. Chunks run on up to 8 threads; afterwards each block's index (header word 6) is rewritten to continue the count and its header CRC recomputed. | A different but valid single session: the decoder has the earlier chunks in its history, and every block header carries its own MTF state. About as small as `Exact` |
-| `Fast` (default) | `Balanced` with the lookup depth capped at 1, which also selects upstream's 2^12-entry hash table | 2.5–4% larger than `Exact`; 5–10× faster per thread than `Balanced` |
+| `Fast` (default) | `Balanced` with the lookup depth capped at 1, which also selects upstream's 2^12-entry hash table; a chunk of 1 MiB or more is not primed (below) | 2.5–4% larger than `Exact`; 5–10× faster per thread than `Balanced` |
+
+A chunk of `Fast` of 1 MiB or more is compressed as if it were the first (G852, 2026-12-26): none of its matches reaches
+the chunks before it, so a column is read from its own chunks, on every thread at once. Primed, a few bytes of a column
+led to the chunk before it, and from there through the texts stored ahead of it. Four parts of 70 to 657 MB
+change by -0.01 to +0.08 % and take the same time to compress. It is still one session: a decoder that has the earlier chunks reads it as
+it reads the others. **Not opened in Power BI Desktop yet**; the first chunk of every part it opened was already such a chunk.
+
+**A block says the checksum of its bytes** (G950, 2026-12-28, `crates/xpress9/src/sums.rs`). XPress9 has a checksum of a block's header
+alone (§3.1). A block also starts with its MTF state: the distances of the four matches before it (§3.1), which a later match
+may name in a few bits. The first block of a session has none before it, nor has a chunk `Fast` compresses on its own: any four distances a
+decoder accepts (less than the window) are as good, for the encoder names one only where the bytes there are alike. These chunks start with
+four distances of 2^20 to 2^21 - 1, whose 20 lower bits each make 80: from the lowest, the CRC-32 of the bytes the block decodes to (32) and `BIcraf` (48). Nothing is added to the part, and any decoder reads it as before.
+`RangedDataModel` compares it with what it decoded: a difference is an error, and `said_right` says whether every block read had one.
+What a chunk says depends on its bytes alone, so one copied into a new version (§6.1.1) stays right. A block with other distances says nothing;
+one in 2^48 of those with four distances of that size would be taken for one that does, and the part would then be decompressed whole and checked by its own CRC-32.
+
+**A block that hardly compresses is written in codewords of eight bits** (G950). Where Huffman codes would leave 13/16 of the bytes or more (packed ids,
+distinct numbers), a block of `Fast` of 64 KiB or more is written as literals alone, whose 256 codewords have eight bits each: a table the format allows (§4), and a literal
+is then its byte with the bits in the other order (canonical codewords, written from their last bit), at the place its number says. Such a block decodes at 1.1 GB/s on one thread
+of a cloud machine, where the same kind of bytes in codewords of 6 to 8 bits do at 0.25 to 0.4. Three parts of 158 to 679 MB grow by 4.4 to 8.3 %; at 7/8 they would by 0.8 to 3.8, at 3/4 by 8.6 to 15.
+Both decoders read it; the reference one is the port of the ESE source.
+
+**Not opened in Power BI Desktop yet**, to be done with a file of over 4 MiB of data, by hand: (1) blocks whose first four distances are the ones above; (2) blocks of 256 literals of eight bits; (3) both, after a
+measure was added in Desktop and the file saved and opened again.
 
 `Fast` looks for no matches where they are few (G736, 2026-12-24): packed ids and distinct numbers, most of a large
 backup, hold next to none. The chunk is read by pieces of 32 KiB. When the matches of a piece saved less than one bit
@@ -283,10 +307,19 @@ the rest left compressed.
   matches whose source is known are written, the others recorded.
 - From the last byte asked for to the first, each recorded match that wrote one of them tells the
   bytes it was copied from, in its own job or in earlier ones, which are decoded in their turn and
-  followed in the same way (in steps of 64 bytes). A match reads earlier bytes than it writes, so
-  one walk back is enough. The matches found are then copied, first to last.
+  followed in the same way, each byte on its own (G852, 2026-12-26): a byte has one source, so the bytes asked for never grow, where
+  steps of 64 bytes led to nearly every match of the blocks passed. A match reads earlier bytes than it writes, so
+  one walk back is enough. The matches found are then copied, first to last; one of which some bytes only were asked for is
+  kept, to be copied again when the others are. The blocks a range holds whole are not walked: all their matches are copied.
+- A range of 8 MiB or more whose blocks lead to no other is decoded where its bytes go, without a copy of them.
+- **The list of the blocks is a chain**: a chunk's envelope says where the next one is and nothing else does, a read of the disk for
+  each 2 MiB. For a part of 128 MiB or more left in its file, up to 16 threads look for a chunk (an envelope, then a header whose CRC is right)
+  from places spread over it, and read the headers from there on (`dec_heads.rs`). The walk from the first chunk
+  stays the one that decides: it takes a header read ahead where it comes to one, so a wrong guess changes nothing.
 - Decoded jobs are kept with the matches not copied yet: those decoded ahead until they are read, then up to 32 MiB, 16 of them in jobs that hardly compress. A
   range is given as the pieces of the jobs it is in (`Pieces`), without a copy.
+- A block of eight-bit codewords (§6.1) is not decoded symbol by symbol: its bytes are shifted into place and their bits turned round, many at a time. The jobs that take the longest are decoded first.
+- A source may keep where the chunks are (`RangedDataModel::heads`, `PartSource::heads`, 48 bytes a chunk): the list of the blocks is then read from it. A block's header is compared with the listed one when it is decoded, as always.
 - A thread decodes two jobs at once (2026-12-24, `decode_beside`), where their blocks hardly compress (seven bits a byte or
   more): the literals of both, up to eight bytes each from one filled bit buffer, in one loop, until either meets a
   match. One block is a chain of dependent reads, the place of a codeword following from the length of the one before; two

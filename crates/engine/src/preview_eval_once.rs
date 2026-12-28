@@ -394,6 +394,18 @@ impl Engine<'_, '_> {
         r.map(Some)
     }
 
+    /// The value of `e`, which reads no row ([`Engine::reads_no_row`]), evaluated once for all the rows of
+    /// an expression.
+    pub(super) fn once_for_all(&mut self, e: &Expr, s: &Scope) -> Result<V, Fail> {
+        if !matches!(
+            e,
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. }
+        ) {
+            hit(0);
+        }
+        self.scalar(e, s)
+    }
+
     /// Runs `f`, which evaluates `e` once for the rows `tab` of a condition: `ALLSELECTED` in it
     /// restores what they do ([`Engine::each_with`]).
     fn for_rows<R>(

@@ -105,6 +105,7 @@ mod images;
 mod import;
 mod interact;
 mod kept_data;
+mod kept_here;
 mod kept_rows;
 mod kusto;
 mod label_contrast;
@@ -128,6 +129,7 @@ mod mquery;
 mod mysql;
 mod netezza;
 pub mod network;
+mod newest_rows;
 mod not_found;
 mod obs;
 mod opensearch;
@@ -148,8 +150,11 @@ mod perspectives;
 mod point_filter;
 mod postgres;
 mod preview;
+#[doc(hidden)]
+pub use preview::fuzz;
 mod query_by_example;
 mod query_check;
+mod query_combine;
 mod query_deps;
 mod query_detect;
 mod query_diagnose;
@@ -167,6 +172,7 @@ mod query_steps;
 mod query_transforms;
 mod quick;
 mod rdl_outline;
+mod read_rows;
 pub mod readers;
 mod recalc;
 mod recovery;
@@ -294,6 +300,7 @@ use std::sync::{Arc, OnceLock};
 
 use bicraft_model::SemanticModel;
 use bicraft_opc::Package;
+use bicraft_scan::pool::Once as _;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -776,16 +783,26 @@ pub struct Session {
     server: Option<sandbox::ServerConfig>,
     /// Raised from another thread to stop the running evaluation ([`Session::set_cancel`]).
     cancel: Option<Arc<AtomicBool>>,
+    /// Told what a save or a refresh does ([`Session::set_writing`]).
+    pub(crate) writing: Option<Teller>,
     /// Told which table is loading ([`Session::set_loading`]).
     loading: Option<Loading>,
     /// The query steps' tables the previews keep for the next ones (`query_preview.rs`, G221).
     pub(crate) kept_steps: query_preview::KeptSteps,
+    /// Where what is kept between sessions is, instead of this user's own folders (`kept_here.rs`).
+    pub(crate) kept_folder: Option<PathBuf>,
     /// The tables this session's queries load, kept for the next sessions (`preview_kept.rs`, G270).
     pub(crate) kept_tables: preview::kept::KeptTables,
+    /// What the report last showed, for its next opening in a window (`preview_last.rs`).
+    pub(crate) last_state: preview::last::LastState,
+    /// The rows imports read, for the first question about each table (`read_rows.rs`, G806).
+    pub(crate) read_rows: read_rows::ReadRows,
     /// The user names `source.credentials` gave the session's sources, in memory only, and what was
     /// last said of the rows the open project keeps (`kept_data.rs`, G270).
     pub(crate) source_users: kept_data::SourceUsers,
     pub(crate) data_state: kept_data::Cache,
+    /// Which rows are the newest of each table of the open project (`newest_rows.rs`, G706).
+    pub(crate) newest: newest_rows::Cache,
     /// The DAX query view's tabs of the open file (`dax_queries.rs`).
     pub(crate) dax_queries: dax_queries::State,
     /// The TMDL view's script tabs of the open file (`dax_queries.rs`).
@@ -875,6 +892,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "query.create_function",
     "query.functions",
     "query.column_from_examples",
+    "query.combine_files",
     "query.rename",
     "query.folding",
     "query.native",
@@ -970,6 +988,8 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "report.refresh_visuals",
     // a visual's Refresh, likewise
     "visual.refresh",
+    // this user's settings and caches: nothing of the open file
+    "view.kept",
 ];
 
 /// Whether `id` may change the session (every command but [`READ_ONLY_COMMANDS`]).
@@ -981,7 +1001,7 @@ pub fn is_mutating(id: &str) -> bool {
 /// the tables hold hundreds of names.
 fn commands_by_id() -> &'static HashMap<&'static str, (&'static Command, bool)> {
     static BY_ID: OnceLock<HashMap<&'static str, (&'static Command, bool)>> = OnceLock::new();
-    BY_ID.get_or_init(|| {
+    BY_ID.once(|| {
         let mutating = |c: &Command| !READ_ONLY_COMMANDS.contains(&c.id);
         COMMANDS.iter().map(|c| (c.id, (c, mutating(c)))).collect()
     })
@@ -1109,6 +1129,34 @@ impl std::fmt::Debug for Loading {
     }
 }
 
+/// What a save of a `.pbix` or its refresh does now, table after table ([`Session::set_writing`]). Several
+/// tables may be loaded at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Writing<'a> {
+    /// The rows of this table are loaded, or taken where they are.
+    Loading(&'a str),
+    /// This table's rows, so many of them, are written in the form the file has them in.
+    Table(&'a str, usize),
+    /// Every table is: the file is put together.
+    File,
+}
+
+/// Who is told what a save or a refresh does ([`Session::set_writing`]).
+#[derive(Clone)]
+pub(crate) struct Teller(Arc<dyn Fn(Writing<'_>) + Send + Sync>);
+
+impl Teller {
+    pub(crate) fn tell(&self, now: Writing<'_>) {
+        (self.0)(now);
+    }
+}
+
+impl std::fmt::Debug for Teller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Teller")
+    }
+}
+
 /// The error text of a DAX evaluation stopped by [`Session::set_cancel`]'s flag.
 pub const CANCELLED: &str = "cancelled by the client";
 
@@ -1126,17 +1174,17 @@ impl Session {
         self.cancel = flag;
     }
 
-    /// Keeps the tables this session loads in `folder` instead of the user's own cache folder
-    /// (`preview_kept.rs`): a test that empties it touches nobody's.
-    pub fn set_table_cache(&mut self, folder: PathBuf) {
-        self.kept_tables.place = preview::kept::Place::Named(folder);
-    }
-
     /// `told` gets a table's name just before a visual's query loads its rows from their source
     /// (its Power Query query runs, for a file that keeps no data), so that a front end says what
     /// the reader waits for. Called from the threads that evaluate the visuals.
     pub fn set_loading(&mut self, told: impl Fn(&str) + Send + Sync + 'static) {
         self.loading = Some(Loading(Box::new(told)));
+    }
+
+    /// `told` gets what a save of a `.pbix` or its refresh does, as it begins it, so that a front end says how far a
+    /// long one is. Called from the threads that load the tables.
+    pub fn set_writing(&mut self, told: impl Fn(Writing<'_>) + Send + Sync + 'static) {
+        self.writing = Some(Teller(Arc::new(told)));
     }
 
     /// The rows of `table` are about to be loaded ([`Session::set_loading`]).
@@ -1270,6 +1318,16 @@ impl Session {
         let queries = mquery::before(self, id);
         let kept = history::keeps_others(self, id);
         let within = self.within_limits([id]);
+        // (what opens or refreshes loads the tables itself, and needs the memory; a save takes the rows as they
+        // were read)
+        let forgets = ["file.", "project."].iter().any(|p| id.starts_with(p))
+            || matches!(id, "model.new" | "model.refresh");
+        let takes = matches!(id, "file.save" | "file.save_as") && !self.read_rows.is_empty();
+        if takes {
+            self.read_rows.spare(self.model.as_ref());
+        } else if forgets {
+            self.read_rows.clear();
+        }
         let mut result = match find_command(id) {
             // a step of a batch whose time is over
             Some(_) if let Some(why) = server_limits::out_of_time(id) => Err(why),
@@ -1285,6 +1343,9 @@ impl Session {
                 }
             },
         };
+        if takes {
+            self.read_rows.clear();
+        }
         result = server_limits::in_time(id, params, result).map_err(|e| refusal::said(id, e));
         // what follows a command that is done is done too
         let unhurried = server_limits::unhurried();
@@ -1388,10 +1449,11 @@ mod m92_tests;
 #[cfg(test)]
 mod m_error_context_tests;
 #[cfg(test)]
-#[path = "../../../testsupport/pace.rs"]
-mod pace;
+use preview::fuzz::smoke::pace;
 #[cfg(test)]
 mod query_check_tests;
+#[cfg(test)]
+mod query_combine_tests;
 #[cfg(test)]
 mod query_deps_tests;
 #[cfg(test)]

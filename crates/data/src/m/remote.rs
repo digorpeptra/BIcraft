@@ -97,7 +97,7 @@ use super::lib::table::MANY_RECORDS;
 use super::value::{
     Bin, Column, Facet, Flow, Func, Kind, MError, MType, Num, Record, Res, Table, Value, err, fatal,
 };
-use super::wire::{Made, Untyped};
+use super::wire::{Made, Stepped, Untyped};
 use crate::connect::{
     AggFn, Aggregate, Arg, Branch, Change, CmpOp, ColumnChunks, ConnectError, ConnectErrorKind, CubeColumn,
     CubeFields, CubeQuery, FnParam, Grouping, Handed, Join, JoinKey, JoinKind, JoinRule, ListFn, Literal,
@@ -1052,6 +1052,7 @@ pub(crate) fn lookup(interp: &mut Interp, r: &Remote, key: &Record) -> Res<Optio
     Ok(Some(Value::Record(Rc::new(Record {
         names: Rc::new(names),
         view_error: false,
+        ty: None,
         values: row,
     }))))
 }
@@ -1170,6 +1171,7 @@ pub(crate) fn m_value(interp: &Interp, connector: &'static str, v: RemoteValue) 
             Value::Record(Rc::new(Record {
                 names: Rc::new(names),
                 view_error: false,
+                ty: None,
                 values,
             }))
         }
@@ -1317,7 +1319,7 @@ fn fetch(interp: &mut Interp, r: &Remote, plan: &Plan) -> Res<Table> {
     // each value written into its column as it comes
     let mut made: Vec<Joined> = Vec::new();
     let mut count = 0usize;
-    let columns = fetch_chunks(interp, r, plan, false, &mut |interp, got| {
+    let columns = fetch_chunks(interp, r, plan, None, &mut |interp, got| {
         let Handed::Rows(chunk) = got else {
             return fatal(Error::Connector("the source handed columns over unasked".into()));
         };
@@ -1400,7 +1402,15 @@ pub(crate) fn streamable(v: &Value) -> Option<Rc<Remote>> {
 /// the table's width), without converting them to M values or keeping them; a connector that
 /// writes its values into columns ([`crate::connect::Source::fetch_columns`]) hands them over
 /// by column: the table's columns. The request is checked and logged as [`force`] does, and the caps apply.
-pub(crate) fn stream(interp: &mut Interp, r: &Remote, chunk: ChunkSink<'_>) -> Res<Vec<Column>> {
+///
+/// `steps`: the columns whose values the caller converts, and the types they get
+/// ([`super::fastremote::typed`]).
+pub(crate) fn stream(
+    interp: &mut Interp,
+    r: &Remote,
+    steps: &Stepped,
+    chunk: ChunkSink<'_>,
+) -> Res<Vec<Column>> {
     let Node::Table(plan) = &r.node else {
         return fatal(Error::Connector(
             "a navigation table has no rows to stream".into(),
@@ -1413,7 +1423,7 @@ pub(crate) fn stream(interp: &mut Interp, r: &Remote, chunk: ChunkSink<'_>) -> R
         ));
     }
     r.request(interp, 0)?;
-    fetch_chunks(interp, r, plan, true, chunk)
+    fetch_chunks(interp, r, plan, Some(steps), chunk)
 }
 
 /// Converts one value of a remote row as the evaluator does (`M` value of a source value).
@@ -1422,14 +1432,14 @@ pub(crate) fn value_of(interp: &Interp, r: &Remote, v: RemoteValue) -> Res<Value
 }
 
 /// Runs a remote table's query, handing the rows to `chunk` as the source sends them (each row
-/// of the columns' width), `by_column`: as the source writes them into columns
+/// of the columns' width), `by_column` (the columns a step types): as the source writes them into columns
 /// ([`crate::connect::Source::fetch_columns`]); the columns. The rows are never held whole
 /// here.
 fn fetch_chunks(
     interp: &mut Interp,
     r: &Remote,
     plan: &Plan,
-    by_column: bool,
+    by_column: Option<&Stepped>,
     chunk: ChunkSink<'_>,
 ) -> Res<Vec<Column>> {
     let q = query_of(r, plan);
@@ -1564,8 +1574,10 @@ fn fetch_chunks(
         };
         let rows = r.source.borrow_mut().fetch_cube(&cq, max_rows);
         rows.and_then(|rows| handed(Handed::Rows(rows)))
-    } else if by_column {
-        let mut out = ColumnChunks::new(max_text, &mut handed).untyped(untyped.clone());
+    } else if let Some(steps) = by_column {
+        let mut out = ColumnChunks::new(max_text, &mut handed)
+            .untyped(untyped.clone())
+            .stepped(steps.clone());
         r.source.borrow_mut().fetch_columns(&q, max_rows, &mut out)
     } else {
         r.source
@@ -1619,6 +1631,24 @@ pub(crate) fn nothing_to_load(names: &[String]) -> Error {
          ({}): expand or convert one, or add a column built from it",
         names.join(", ")
     ))
+}
+
+/// The columns of the [`streamable`] table `r` as its source types them, when it is a table of the source or
+/// some of its columns and rows: `None` for one the query makes (a grouping, a join, a native query).
+pub(crate) fn plain_columns(r: &Rc<Remote>) -> Option<Vec<RemoteColumn>> {
+    let Node::Table(plan) = &r.node else {
+        return None;
+    };
+    let made = plan.group.is_some() || !plan.joins.is_empty() || !plan.cube.is_empty() || plan.rows.is_some();
+    if made || plan.fixed || r.path.is_empty() || !plan.any.is_empty() || !plan.computed.is_empty() {
+        return None;
+    }
+    let shown = visible(r, plan).ok()?;
+    let all = plan
+        .columns
+        .as_ref()
+        .is_none_or(|names| names.len() == shown.len());
+    all.then_some(shown)
 }
 
 /// The streamable table `r` without the columns a model load leaves out (the source's

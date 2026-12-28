@@ -550,12 +550,7 @@ fn micro() {
                 "distinct customers by category",
                 time(&mut || {
                     scan(&all, &by_cat, Some(Col::Plain(&hi)), cap(n / 8), || {
-                        Distinct::new(10, n / 10, 1 << 30).unwrap_or(Distinct {
-                            card: 1,
-                            words: 1,
-                            bits: Vec::new(),
-                            ids: false,
-                        })
+                        Distinct::new(10, n / 10, 1 << 30).unwrap_or(Distinct::empty(1))
                     });
                 }),
             ),
@@ -898,6 +893,74 @@ fn a_few_ids_of_a_small_table_keep_their_rows() {
     }
 }
 
+/// A few codes of a large column, near one another or not, keep their rows whatever the ids say of the codes: in
+/// their order, in another, far apart, or two of them one code.
+#[test]
+fn a_few_codes_of_many_keep_their_rows() {
+    let mut kept = 0usize;
+    for case in 0..600u64 {
+        let r = |k: u64| kernel_tests::splitmix(case.wrapping_mul(37).wrapping_add(k));
+        let n = 1 + (r(1) % 9_000) as usize;
+        let card = 30 + r(2) % 3_000;
+        let held: Vec<u32> = (0..n as u64)
+            .map(|i| (kernel_tests::splitmix(i ^ r(3)) % (card + 1)) as u32)
+            .collect();
+        let layout = [Layout::Plain, Layout::Rle, Layout::Mixed][(r(4) % 3) as usize];
+        let packed = pack_as(&held, [2_048usize, 5_000][(r(5) % 2) as usize], layout);
+        // the code of each value the ids hold
+        let shape = r(6) % 5;
+        let of = |c: u32| match shape {
+            _ if c == 0 => 0,
+            0 => c,
+            1 => card as u32 + 1 - c,
+            // (rising, with ids between that hold none)
+            4 if c % 3 != 1 => 0,
+            4 => c,
+            _ => 1 + (c - 1) / 2 * 2,
+        };
+        let col = match shape {
+            3 => {
+                let ids: Vec<u32> = (0..=card as u32)
+                    .map(|c| if c == 0 { 2 } else { c + 3 })
+                    .collect();
+                Packed::with_ids(
+                    packed.segments().to_vec(),
+                    IdTable::new(&ids, |k, _| of(k as u32)),
+                )
+            }
+            _ => {
+                let lut = (0..card as u32 + 4).map(|id| of(id.saturating_sub(3)));
+                Packed::new(packed.segments().to_vec(), lut.collect())
+            }
+        };
+        let mut allowed = vec![false; card as usize + 1];
+        for k in 0..r(7) % 20 {
+            let near = [card, 9][(r(8) % 2) as usize];
+            allowed[((r(9) + kernel_tests::splitmix(r(10) ^ k) % near) % (card + 1)) as usize] = true;
+        }
+        let sel = Selection {
+            rows: n,
+            preds: vec![Pred {
+                codes: Col::Packed(&col),
+                allowed: &allowed,
+            }],
+            ..Selection::default()
+        };
+        let want: Vec<u32> = (0..n as u32)
+            .filter(|i| allowed[of(held[*i as usize]) as usize])
+            .collect();
+        kept += want.len();
+        for threads in [1, 4] {
+            assert_eq!(
+                rows(&sel, threads),
+                want,
+                "case {case}: {n} rows of {card}, {shape}, {layout:?}"
+            );
+        }
+    }
+    assert!(kept > 10_000, "{kept}");
+}
+
 /// Rows are counted by the place of their id, then by its code: id 0 is a place like the others, two ids
 /// may hold one code, and the ids the table does not know are blanks.
 #[test]
@@ -926,6 +989,74 @@ fn rows_are_counted_under_the_codes_of_their_ids() {
         max_id: 7,
     };
     assert_eq!(Packed::new(vec![seg], lut).counts(4), want);
+}
+
+/// A segment made of ids is read as them, in the smallest form: ids that follow one another take nothing, long
+/// runs take what the runs do.
+#[test]
+fn a_segment_of_ids_is_read_as_them() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n) as u32
+    };
+    let mut forms = [0; 3];
+    for case in 0..300usize {
+        let rows = [0, 1, 2, 63, 64, 5_000][case % 6];
+        let (first, spread) = (
+            // (the first ids too, which the statistics count apart)
+            next([1 << 20, 3][case / 4 % 2]),
+            1 + u64::from(next([2, 200, 70_000, 1 << 31][case % 4])),
+        );
+        let run = [1, 1, 200][case % 3];
+        let mut ids: Vec<u32> = Vec::new();
+        while ids.len() < rows {
+            let id = match case % 5 {
+                0 => first + ids.len() as u32,
+                _ => first.saturating_add(next(spread)),
+            };
+            ids.extend((0..run).map(|_| id));
+        }
+        ids.truncate(rows);
+        let segment = Segment::of_ids(&ids);
+        match &segment.data {
+            SegData::Plain(Ids::Seq { .. }) => forms[0] += 1,
+            SegData::Rle { runs, .. } => {
+                forms[1] += 1;
+                assert_eq!(runs.len(), ids.chunk_by(|a, b| a == b).count());
+            }
+            SegData::Plain(Ids::Bits { .. }) => forms[2] += 1,
+        }
+        assert_eq!(segment.rows, rows);
+        if rows > 0 {
+            let ends = (*ids.iter().min().unwrap(), *ids.iter().max().unwrap());
+            assert_eq!((segment.min_id, segment.max_id), ends);
+        }
+        // the sum, the rows of each of the first three ids and the largest, added up one by one
+        let rows_of = |id| ids.iter().filter(|i| **i == id).count() as u64;
+        let want = SegStats {
+            sum: ids.iter().map(|id| u64::from(*id)).sum(),
+            low: [0, 1, 2].map(rows_of),
+            max: ids.iter().max().copied().unwrap_or(0),
+        };
+        assert_eq!(Packed::segment_stats(&segment), want, "case {case}");
+        let mut read = vec![0u32; rows];
+        segment.data.fill(0, &mut read);
+        assert_eq!(read, ids, "case {case}");
+        if rows > 3 {
+            let mut some = vec![0u32; rows - 3];
+            segment.data.fill(2, &mut some);
+            assert_eq!(some, ids[2..rows - 1], "case {case}");
+        }
+    }
+    assert!(forms.iter().all(|n| *n > 10), "{forms:?}");
+    // short runs are kept as fields, though the runs would take less: a scan reads these sooner
+    let sparse: Vec<u32> = (0..5_000u32)
+        .map(|i| if i % 20 == 0 { 100 + i * 200 } else { 2 })
+        .collect();
+    assert!(matches!(Segment::of_ids(&sparse).data, SegData::Plain(_)));
 }
 
 /// Encoding edges: block (2,048) and segment boundaries, RLE runs across blocks, segments of
@@ -1421,6 +1552,18 @@ fn a_column_is_looked_up_as_row_by_row() {
         let allowed: Vec<bool> = (0..card).map(keeps).collect();
         let expected: Vec<bool> = packed.lut().iter().map(|c| keeps(*c)).collect();
         assert_eq!(allowed_ids(&packed, &allowed), expected, "{kind}");
+        // (a dictionary in another order than the codes)
+        let of_other = |c: u32| if c == 0 { 0 } else { card - c };
+        let other = Packed::new(
+            packed.segments().to_vec(),
+            packed.lut().iter().map(|c| of_other(*c)).collect(),
+        );
+        let expected: Vec<bool> = other.lut().iter().map(|c| keeps(*c)).collect();
+        assert_eq!(
+            allowed_ids(&other, &allowed),
+            expected,
+            "{kind}, in another order"
+        );
         let sel = Selection {
             rows: codes.len(),
             none: false,

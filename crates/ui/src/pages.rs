@@ -12,6 +12,7 @@ use bicraft_render::fallback::Fallback;
 use bicraft_render::gantt::View as GanttView;
 use bicraft_render::states::Pointer;
 use bicraft_render::{FontBook, GridDots, PageImage, RenderOptions};
+use serde_json::Value;
 
 use crate::source::{Assets, Loaded, Notify};
 use crate::visual_rows::Further;
@@ -519,9 +520,30 @@ impl Pages {
     }
 }
 
+/// The day snapshot `snap` was asked as of (`view.set_as_of`), which the visuals' `TODAY()` reads: a Gantt's
+/// today line is there, not at the reader's today. `None`: the clock's.
+pub(crate) fn reference_day(snap: &Value) -> Option<i64> {
+    let day = snap.get("as_of")?.as_f64().filter(|d| d.is_finite())?;
+    // `as` saturates
+    Some(day.floor() as i64)
+}
+
 #[cfg(test)]
 mod stand_in_tests {
     use super::*;
+
+    /// The today line stood at the reader's today while every value went by the day set.
+    #[test]
+    fn the_today_line_follows_the_day_set() {
+        let mut s = bicraft_engine::Session::new();
+        assert_eq!(reference_day(&s.snapshot()), None);
+        s.execute(
+            "view.set_as_of",
+            &serde_json::json!({"as_of": "2026-01-15T10:30:00"}),
+        )
+        .unwrap();
+        assert_eq!(reference_day(&s.snapshot()), Some(46_037));
+    }
 
     /// G246: what stands in for a page being drawn is the page asked for last, not the one drawn
     /// last: a page on the way to a position left since does not come back when it is done.

@@ -144,6 +144,15 @@ pub(super) fn line_cell(c: &CellValue) -> Cell<'_> {
     }
 }
 
+/// [`line_cell`] of the value of `code`, a text borrowed where it was read or from the values written out.
+pub(super) fn line_text(values: &super::store::Values, code: usize) -> Cell<'_> {
+    match values.text_in_place(code) {
+        Some(t) => Cell::Text(t),
+        None if values.in_place() => Cell::Blank,
+        None => values.get(code).map_or(Cell::Blank, line_cell),
+    }
+}
+
 /// [`line_cell`] of any value but a text.
 pub(super) fn line_plain(c: &CellValue) -> Cell<'static> {
     match c {

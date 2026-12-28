@@ -923,7 +923,7 @@ fn reads_context(e: &Expr, depth: usize) -> bool {
 }
 
 /// `e` with what `of` gives in the place of the expressions it gives something for.
-pub(super) fn mapped(e: &Expr, of: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+pub(in crate::preview::general) fn mapped(e: &Expr, of: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
     if let Some(x) = of(e) {
         return x;
     }
@@ -999,6 +999,7 @@ pub(super) fn tables_written(
                     | "COUNTROWS"
                     | "FILTER"
                     | "ADDCOLUMNS"
+                    | "RANKX"
             );
             let (first, rest) = args.split_first_mut()?;
             if iterates {

@@ -58,6 +58,13 @@ fn topn_queries(customers: u64) -> Vec<String> {
         "EVALUATE TOPN(8, SUMMARIZECOLUMNS(Ventes[ClientKey], \"Q\", SUM(Ventes[Quantite]), \"B\", COUNTBLANK(Ventes[Montant])), \
          [B], ASC, Ventes[ClientKey], ASC) ORDER BY [B], Ventes[ClientKey]"
             .to_string(),
+        // (the rows of the first values, read alone where there is room)
+        "EVALUATE TOPN(20, SUMMARIZECOLUMNS(Ventes[ClientKey], Produit[Produit], \"CA\", [CA]), Ventes[ClientKey], ASC, \
+         Produit[Produit], ASC) ORDER BY Ventes[ClientKey], Produit[Produit]"
+            .to_string(),
+        "EVALUATE TOPN(9, SUMMARIZECOLUMNS(Produit[Produit], Ventes[ClientKey], \"Q\", SUM(Ventes[Quantite])), \
+         Produit[Produit], DESC, Ventes[ClientKey], ASC) ORDER BY Produit[Produit] DESC, Ventes[ClientKey]"
+            .to_string(),
         "DEFINE VAR __DS0Core = SUMMARIZECOLUMNS(Ventes[ClientKey], \"CA\", [CA]) \
          VAR __DS0PrimaryWindowed = TOPN(501, __DS0Core, [CA], 0, Ventes[ClientKey], 1) \
          EVALUATE __DS0PrimaryWindowed ORDER BY [CA] DESC, Ventes[ClientKey]"

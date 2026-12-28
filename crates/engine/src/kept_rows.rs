@@ -36,7 +36,7 @@ use crate::{Session, Source};
 pub(crate) const NOTE: &str = "rows_of";
 
 /// The data columns of `t`: those its query gives.
-fn data_columns(t: &Table) -> impl Iterator<Item = &Column> {
+pub(crate) fn data_columns(t: &Table) -> impl Iterator<Item = &Column> {
     t.columns
         .iter()
         .filter(|c| c.expression.is_none() && !c.is_row_number())
@@ -50,7 +50,7 @@ fn origin(c: &Column) -> (&str, String) {
 
 /// What the rows of `t` depend on but its columns: its partitions, the queries they read, the
 /// model's cultures. `ranges`: read by the ranges of its refresh policy.
-fn query_print(model: &SemanticModel, t: &Table, ranges: bool) -> String {
+pub(crate) fn query_print(model: &SemanticModel, t: &Table, ranges: bool) -> String {
     let mut of = t.clone();
     of.columns.clear();
     format!("{:016x}", stored_fingerprint(model, &of, ranges))
@@ -230,8 +230,15 @@ impl Kept {
     }
 
     /// The tables of `model` that take their rows here, `ch` being what the model changes in the backup
-    /// of the model `held`.
-    pub(crate) fn taken(&self, held: &SemanticModel, model: &SemanticModel, ch: &Changes) -> Vec<String> {
+    /// of the model `held`; `asked`: the tables whose query asks something else though its text is the same
+    /// ([`crate::newest_rows::asked_otherwise`]).
+    pub(crate) fn taken(
+        &self,
+        held: &SemanticModel,
+        model: &SemanticModel,
+        ch: &Changes,
+        asked: &[String],
+    ) -> Vec<String> {
         // a data column the backup lacks, or has the values of another source column of (those of another
         // type are converted)
         let resourced = |(t, c): &&(String, String)| {
@@ -249,7 +256,8 @@ impl Kept {
             |t: &Table| data_columns(t).any(|c| other.iter().any(|(n, x)| *n == t.name && *x == c.name));
         let mut taken = Vec::new();
         for t in &model.tables {
-            let missing = ch.tables_needing_data().any(|n| *n == t.name) || new_column(t);
+            let missing =
+                ch.tables_needing_data().any(|n| *n == t.name) || new_column(t) || asked.contains(&t.name);
             if self.find(t).is_some() {
                 if self.newest || missing {
                     taken.push(t.name.clone());
@@ -349,39 +357,50 @@ fn ranges(snap: &Snapshot, stored: &str) -> Option<State> {
     State::of(&snap.notes, stored, st.data.row_count())
 }
 
+/// What [`NOTE`]'s `entries` say of `t`, and its name there: the table of its name, else the one renamed since.
+pub(crate) fn entry_of<'e>(entries: &'e Map<String, Value>, t: &Table) -> Option<(&'e String, &'e Value)> {
+    let tag = |e: &Value| e.get("tag").and_then(Value::as_str).map(str::to_string);
+    let other = |e: &Value| tag(e).is_some() && t.lineage_tag.is_some() && tag(e) != t.lineage_tag;
+    let named = entries.get_key_value(&t.name).filter(|(_, e)| !other(e));
+    named.or_else(|| {
+        let same = |e: &Value| t.lineage_tag.is_some() && tag(e) == t.lineage_tag;
+        entries.iter().find(|(_, e)| same(e))
+    })
+}
+
+/// The data columns of `t` by their names in the model and in the rows `e` tells of, when its query and its
+/// columns still give them; whether they were read by the ranges of its refresh policy.
+pub(crate) fn columns_of(
+    e: &Value,
+    model: &SemanticModel,
+    t: &Table,
+) -> Option<(Vec<(String, String)>, bool)> {
+    let query = e.get("query")?.as_str()?;
+    let ranges = [false, true]
+        .into_iter()
+        .find(|r| query == query_print(model, t, *r))?;
+    let held: Vec<[&str; 3]> = e
+        .get("columns")?
+        .as_array()?
+        .iter()
+        .map(|c| Some([c.get(0)?.as_str()?, c.get(1)?.as_str()?, c.get(2)?.as_str()?]))
+        .collect::<Option<_>>()?;
+    let columns = data_columns(t).map(|c| {
+        let (source, kind) = origin(c);
+        let same = |h: &&[&str; 3]| h[1] == source && h[2] == kind;
+        // two columns may come from one: its own name first
+        let at = held.iter().filter(same).find(|h| h[0] == c.name);
+        let at = at.or_else(|| held.iter().find(same))?;
+        Some((c.name.clone(), at[0].to_string()))
+    });
+    Some((columns.collect::<Option<_>>()?, ranges))
+}
+
 /// The rows `own` holds for `t`, when its query and its columns still give them.
 fn rows_of(own: &OwnData, entries: &Map<String, Value>, model: &SemanticModel, t: &Table) -> Option<Rows> {
     let snap = &own.snapshot;
-    let tag = |e: &Value| e.get("tag").and_then(Value::as_str).map(str::to_string);
-    let other = |e: &Value| tag(e).is_some() && t.lineage_tag.is_some() && tag(e) != t.lineage_tag;
-    // the table of this name, else the one renamed since
-    let named = entries.get_key_value(&t.name).filter(|(_, e)| !other(e));
-    let found = named.or_else(|| {
-        let same = |e: &Value| t.lineage_tag.is_some() && tag(e) == t.lineage_tag;
-        entries.iter().find(|(_, e)| same(e))
-    });
-    let (stored, columns, entry) = match found {
-        Some((name, e)) => {
-            let st = snap.table(name)?;
-            if e.get("query")?.as_str()? != query_print(model, t, st.origin == RANGES) {
-                return None;
-            }
-            let held: Vec<[&str; 3]> = e
-                .get("columns")?
-                .as_array()?
-                .iter()
-                .map(|c| Some([c.get(0)?.as_str()?, c.get(1)?.as_str()?, c.get(2)?.as_str()?]))
-                .collect::<Option<_>>()?;
-            let columns = data_columns(t).map(|c| {
-                let (source, kind) = origin(c);
-                let same = |h: &&[&str; 3]| h[1] == source && h[2] == kind;
-                // two columns may come from one: its own name first
-                let at = held.iter().filter(same).find(|h| h[0] == c.name);
-                let at = at.or_else(|| held.iter().find(same))?;
-                Some((c.name.clone(), at[0].to_string()))
-            });
-            (st, columns.collect::<Option<Vec<_>>>()?, Some(e))
-        }
+    let (stored, columns, entry) = match entry_of(entries, t) {
+        Some((name, e)) => (snap.table(name)?, columns_of(e, model, t)?.0, Some(e)),
         // a file of before the note
         None => {
             let same = |c: &Column| (c.name.clone(), c.name.clone());

@@ -161,6 +161,11 @@ the reason. With `--control` the whole app shows, as before: an agent asks for i
 - **Under 860 points of width** a pane opens over the page, one at a time (`crates/ui/src/panes.rs`,
   in every shell).
 
+**The last state.** `bicraft-cli view` keeps what the report last showed as the desktop app does, in the same folder, so either opens on what the other left
+([desktop.md](desktop.md#the-last-state-of-a-report-2026-12-27-g936)): the page gets it in the first snapshot, before the file's data is read. The browser itself stores
+nothing of it. `bicraft-cli serve` keeps no values: only the reader's page, slicers and filters, as before. `mcp --view` shows an agent's session, which keeps nothing.
+There a reader's click still waits for the snapshot being computed (a second at most, or one visual); only the desktop app stops it.
+
 ## Screen readers
 
 The canvas is one picture to the browser, and eframe 0.38 drops the accessibility tree egui builds

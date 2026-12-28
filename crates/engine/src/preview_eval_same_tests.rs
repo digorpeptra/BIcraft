@@ -12,21 +12,25 @@
 //! `BICRAFT_FUZZ_CASES` and `BICRAFT_FUZZ_SEED` run more or others.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
-use bicraft_vertipaq::CellValue;
+use bicraft_vertipaq::{CellValue, CodedColumn, GrowingColumn, Rows, TextRows};
 use serde_json::{Value, json};
 
-use super::super::store::{Codes, ColData};
+use super::super::store::{Codes, ColData, LiteralTable, WaitingColumn};
 use super::storage::aggs::set_test_aggregations;
 use super::storage_fuzz::Rng;
 use super::storage_tests::evaluate;
 use crate::Session;
+use crate::preview::{compress_again, set_lowered};
 use crate::tempdir::TempDir;
 
 #[path = "preview_eval_same_bodies_tests.rs"]
 mod bodies;
 #[path = "preview_eval_same_inside_tests.rs"]
 mod inside;
+#[path = "preview_eval_same_outside_tests.rs"]
+mod outside;
 
 // ---------------------------------------------------------------------------------------------
 // models
@@ -63,7 +67,7 @@ pub(super) struct Data {
     /// The model has calculation groups.
     calc: bool,
     /// The row filters of each role.
-    roles: Vec<Vec<(&'static str, &'static str)>>,
+    pub(super) roles: Vec<Vec<(&'static str, &'static str)>>,
     /// The roles filter `Prod` from `Sales` too.
     secured_both: bool,
     /// How the calendar is told to be one.
@@ -79,6 +83,8 @@ enum Told {
     Related,
     /// Neither: related by a whole number, `Day`.
     Numbered,
+    /// Related many-to-many by its dates, which may be on several rows.
+    Several,
 }
 
 /// A generator that knows what the model has, so that its queries use it.
@@ -86,6 +92,8 @@ pub(super) struct Draw {
     pub(super) r: Rng,
     many: bool,
     calc: bool,
+    /// The calendar has a relationship to the day of shipping.
+    shipped: bool,
 }
 
 impl Draw {
@@ -94,7 +102,13 @@ impl Draw {
             r,
             many: d.many.is_some(),
             calc: d.calc,
+            shipped: d.calendar != Told::Numbered,
         }
+    }
+
+    /// Whether the model has many-to-many relationships.
+    pub(super) fn has_many(&self) -> bool {
+        self.many
     }
 
     /// A column to group by.
@@ -215,6 +229,148 @@ fn data(r: &mut Rng, exact: bool) -> Data {
 /// A random model.
 pub(super) fn random(r: &mut Rng) -> Data {
     data(r, false)
+}
+
+/// [`plain`] with `rows` rows of sales.
+pub(super) fn of_rows(r: &mut Rng, rows: u64) -> Data {
+    Data {
+        calc: false,
+        roles: Vec::new(),
+        ..data_of(r, false, rows)
+    }
+}
+
+/// A random model without calculation groups nor roles.
+pub(super) fn plain(r: &mut Rng) -> Data {
+    Data {
+        calc: false,
+        roles: Vec::new(),
+        ..data(r, false)
+    }
+}
+
+/// The start of the texts a role hides in the models of [`several`].
+pub(super) const HIDDEN: &str = "hidden";
+
+/// A random model without calculation groups whose rows lead to several members in every way a model has: a
+/// many-to-many relationship filtered one way or both, one filtered both ways, dates on several rows of the
+/// calendar. `held`: its readers are held to roles, some by their name ([`view_as_reader`]).
+pub(super) fn several(r: &mut Rng, held: bool) -> Data {
+    let mut d = loop {
+        let d = data(r, false);
+        if d.roles.is_empty() != held {
+            break d;
+        }
+    };
+    d.calc = false;
+    d.many = Some(r.chance(60));
+    d.both |= r.chance(40);
+    if r.chance(30) && !(held && d.both) {
+        d.calendar = Told::Several;
+        let cal = d.tables.iter_mut().find(|t| t.name == "Cal").unwrap();
+        let dates = &mut cal.columns[0].values;
+        for k in (1..dates.len()).filter(|_| r.chance(20)) {
+            dates[k] = dates[k - 1].clone();
+        }
+    }
+    if held && r.chance(40) {
+        let by_name = [
+            ("Team", "Team[Squad] = USERPRINCIPALNAME() || Team[Size] > 2"),
+            ("Prod", "Prod[Name] <> USERNAME()"),
+            ("Sales", "Sales[Tag] <> USERPRINCIPALNAME()"),
+        ];
+        d.secured_both = false;
+        d.roles[0].push(*r.pick(&by_name));
+    }
+    d
+}
+
+/// The same, where texts that start by [`HIDDEN`] are on rows the one role hides, in three tables.
+pub(super) fn hiding(r: &mut Rng) -> Data {
+    let mut d = several(r, true);
+    d.secured_both = false;
+    for (table, column) in [("Prod", 2), ("Sales", 6), ("Team", 1)] {
+        let t = d.tables.iter_mut().find(|t| t.name == table).unwrap();
+        for v in &mut t.columns[column].values {
+            if r.chance(30) {
+                *v = text(format!("{HIDDEN} {}", r.below(4)));
+            }
+        }
+    }
+    let filters = [
+        ("Prod", "LEFT(Prod[Name], 6) <> \"hidden\""),
+        ("Sales", "LEFT(Sales[Tag], 6) <> \"hidden\""),
+        ("Team", "LEFT(Team[Squad], LEN(USERNAME()) + 4) <> \"hidden\""),
+    ];
+    d.roles = vec![filters.to_vec()];
+    d
+}
+
+/// `d` where the row `i` of `Sales` has the tag `of(i)`.
+pub(super) fn tagged(mut d: Data, of: impl Fn(usize) -> String) -> Data {
+    let sales = d.tables.iter_mut().find(|t| t.name == "Sales").unwrap();
+    for (i, v) in sales.columns[6].values.iter_mut().enumerate() {
+        *v = text(of(i));
+    }
+    d
+}
+
+/// `d` where the row `i` of `Sales` has the value `of(i)` in `column`.
+pub(super) fn filled(mut d: Data, column: &str, of: impl Fn(usize) -> CellValue) -> Data {
+    let sales = d.tables.iter_mut().find(|t| t.name == "Sales").unwrap();
+    let c = sales.columns.iter_mut().find(|c| c.name == column).unwrap();
+    for (i, v) in c.values.iter_mut().enumerate() {
+        *v = of(i);
+    }
+    d
+}
+
+/// Every evaluation of `s` from now on is of a reader named `ab`, held to the roles of `d` when it has some.
+pub(super) fn view_as_reader(s: &mut Session, d: &Data) {
+    if !d.roles.is_empty() {
+        let roles: Vec<_> = ROLES.iter().take(d.roles.len()).collect();
+        run(
+            s,
+            "view.interact",
+            json!({"action": "view_as", "roles": roles, "user": "ab"}),
+        );
+    }
+}
+
+/// [`plain`] where, one time of two, more columns hold what a type or a value alone can spoil: whole numbers
+/// past 2^53, amounts next to the most Currency holds, texts of which some are numbers.
+pub(super) fn wider(r: &mut Rng) -> Data {
+    let mut d = plain(r);
+    if !r.chance(50) {
+        return d;
+    }
+    let big = |r: &mut Rng| CellValue::Int(whole(r, Numbers::Huge));
+    let amount = |r: &mut Rng| CellValue::Decimal(currency(r, Numbers::Large));
+    let written = |r: &mut Rng| match r.chance(85) {
+        true => text(*r.pick(&["1", "01", "2.5", "-3", "0", "12", "1e3"])),
+        false => blank_text(r, 0),
+    };
+    type Change<'a> = (&'a str, &'a str, u64, &'a dyn Fn(&mut Rng) -> CellValue);
+    let changes: [Change; 7] = [
+        ("Sales", "Qty", 45, &big),
+        ("Info", "Grade", 25, &big),
+        ("Team", "Size", 25, &big),
+        ("Sales", "Amount", 20, &amount),
+        ("Prod", "Price", 20, &amount),
+        ("Sales", "Tag", 30, &written),
+        ("Prod", "Name", 30, &written),
+    ];
+    for (table, column, chance, of) in changes {
+        if !r.chance(chance) {
+            continue;
+        }
+        let t = d.tables.iter_mut().filter(|t| t.name == table);
+        let c = t.flat_map(|t| &mut t.columns).filter(|c| c.name == column);
+        for v in c.flat_map(|c| &mut c.values).filter(|v| **v != CellValue::Null) {
+            *v = of(r);
+        }
+    }
+    d
 }
 
 /// A model of `rows` sales.
@@ -607,6 +763,13 @@ pub(super) fn steps(d: &Data, literal: bool) -> Vec<(&'static str, Value)> {
             }
         }
     }
+    if d.calendar == Told::Several {
+        for (_, p) in steps.iter_mut().filter(|(_, p)| p["to"] == "Cal[Date]") {
+            p["from_cardinality"] = json!("many");
+            p["to_cardinality"] = json!("many");
+            p["cross_filter"] = json!("single");
+        }
+    }
     for (name, dax) in MEASURES.iter().chain([&ALWAYS]) {
         if d.calendar == Told::Numbered && *name == "Shipped" {
             continue;
@@ -729,6 +892,92 @@ pub(super) fn inject(s: &Session, d: &Data) {
     }
 }
 
+/// Puts the data of `d` in `s` as an import leaves them: the rows of each column wait to be numbered, read in chunks.
+/// The columns are given too, to be made ready by whoever wants them so. `chunk`: the rows of one, fewest.
+pub(super) fn inject_waiting(s: &Session, d: &Data, r: &mut Rng, chunk: usize) -> Vec<Arc<WaitingColumn>> {
+    let model = s.model.clone().unwrap();
+    let storage = crate::datasrc::text_storage(&model, true);
+    let mut all = Vec::new();
+    for t in &d.tables {
+        let mut table = LiteralTable::of(t.rows(), std::collections::HashMap::new());
+        for c in &t.columns {
+            let mut column = GrowingColumn::default();
+            let mut rest = c.values.as_slice();
+            while !rest.is_empty() {
+                let (now, after) = {
+                    // (a short one first: its rows are numbered as they come, those after them are not)
+                    let chunk = if column.is_empty() {
+                        chunk.div_ceil(4)
+                    } else {
+                        chunk
+                    };
+                    rest.split_at((chunk + r.below(200) as usize).min(rest.len()))
+                };
+                let run = &crate::pbix_struct::on_pool;
+                match numbers_as_rows(c.ty, now) {
+                    Some(rows) => column.append_later(rows, run).unwrap(),
+                    None => {
+                        let mut coded = CodedColumn::default();
+                        now.iter().for_each(|v| coded.push(v.clone()).unwrap());
+                        column.append_coded_later(coded, run).unwrap();
+                    }
+                }
+                rest = after;
+            }
+            let waiting = Arc::new(WaitingColumn::new(column, storage));
+            all.push(Arc::clone(&waiting));
+            table.waiting.insert(c.name.to_lowercase(), waiting);
+        }
+        super::super::inject_literal(s, t.name, table);
+    }
+    all
+}
+
+/// `values` as the rows of a column of numbers of the type `ty`; `None`: another type.
+fn numbers_as_rows(ty: &str, values: &[CellValue]) -> Option<Rows> {
+    let blank = || {
+        values
+            .iter()
+            .map(|v| matches!(v, CellValue::Null))
+            .collect::<Vec<bool>>()
+    };
+    let whole = || {
+        let of = |v: &CellValue| match v {
+            CellValue::Int(n) | CellValue::Decimal(n) => *n,
+            _ => 0,
+        };
+        values.iter().map(of).collect::<Vec<i64>>()
+    };
+    let real = || {
+        let of = |v: &CellValue| match v {
+            CellValue::Real(x) | CellValue::DateTime(x) => *x,
+            _ => 0.0,
+        };
+        values.iter().map(of).collect::<Vec<f64>>()
+    };
+    Some(match ty {
+        "int64" => Rows::Int(whole(), blank()),
+        "decimal" => Rows::Decimal(whole(), blank()),
+        "double" => Rows::Real(real(), blank()),
+        "dateTime" => Rows::DateTime(real(), blank()),
+        // (as a page of a Parquet file has them: the length of each before it, which may be a letter or a digit)
+        "string" => {
+            let (mut bytes, mut ends, mut marks) = (String::new(), Vec::new(), 0u8);
+            for v in values {
+                let CellValue::Text(t) = v else { continue };
+                bytes.push(char::from(t.len() as u8 + b'0' - 1));
+                bytes.push_str("\0\0\0");
+                bytes.push_str(t);
+                ends.push(bytes.len() as u32);
+                marks |= bicraft_vertipaq::text_marks(t.as_bytes());
+            }
+            let held = |row: usize| !matches!(values[row], CellValue::Null);
+            Rows::Texts(TextRows::of_pages(bytes, (ends, marks), (0, 4), values.len(), held).unwrap())
+        }
+        _ => return None,
+    })
+}
+
 /// `t` written as an M table.
 fn m_table(t: &Table) -> String {
     let types: Vec<String> = t
@@ -803,7 +1052,7 @@ enum Kind {
 
 /// A part of a query: texts around its own parts.
 #[derive(Debug, Clone)]
-struct Part {
+pub(super) struct Part {
     kind: Kind,
     around: Vec<String>,
     parts: Vec<Part>,
@@ -833,7 +1082,7 @@ impl Part {
         }
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         if let Kind::List(_) = self.kind {
             let all: Vec<String> = self.parts.iter().map(Part::text).collect();
             return all.join(", ");
@@ -1370,6 +1619,243 @@ fn query_over_days(r: &mut Draw) -> Part {
         _ => format!("EVALUATE {of} ORDER BY {by}"),
     };
     Part::new(Kind::Query, &query, vec![values])
+}
+
+/// A filter that keeps the rows of the calendar, or of products, by values of the cell.
+fn condition_of_the_cell(r: &mut Draw) -> (String, String) {
+    let op = *r.pick(&["<=", "<=", "<", ">=", ">", "=", "=="]);
+    let last = *r.pick(&[
+        "MAX(Cal[Date])",
+        "MAX(Cal[Date])",
+        "MIN(Cal[Date])",
+        "SELECTEDVALUE(Cal[Date])",
+        "CALCULATE(MAX(Sales[Date]), ALL(Prod))",
+        "MAX(Cal[Date]) - 40",
+        "EDATE(MAX(Cal[Date]), -2)",
+        "EOMONTH(MAX(Cal[Date]), -1)",
+    ]);
+    let among = *r.pick(&[
+        "ALL(Cal)",
+        "ALL(Cal)",
+        "ALL(Cal[Date])",
+        "ALLSELECTED(Cal)",
+        "ALLSELECTED(Cal[Date])",
+    ]);
+    match r.below(9) {
+        0 => (
+            "VAR none = 0 ".into(),
+            format!("FILTER({among}, Cal[Date] {op} MAX(Cal[Date]))"),
+        ),
+        1 => (format!("VAR last = {last} "), format!("Cal[Date] {op} last")),
+        2 => (
+            format!("VAR last = {last} "),
+            format!(
+                "FILTER({among}, Cal[Date] <= last && Cal[Date] > last - {})",
+                1 + r.below(70)
+            ),
+        ),
+        3 => (
+            format!("VAR last = {last} VAR y = MAX(Cal[Year]) "),
+            format!(
+                "FILTER({}, Cal[Year] = y && Cal[Date] {op} last)",
+                r.pick(&["ALL(Cal)", "ALLSELECTED(Cal)"])
+            ),
+        ),
+        4 => (
+            "VAR y = SELECTEDVALUE(Cal[Year]) VAR m = SELECTEDVALUE(Cal[Month]) ".into(),
+            format!(
+                "FILTER(ALL(Cal), Cal[Year] = y - {} && Cal[Month] {op} m)",
+                r.below(2)
+            ),
+        ),
+        5 => (
+            "VAR m = MAX(Cal[Month]) ".into(),
+            format!(
+                "FILTER({}, Cal[Month] {op} m)",
+                r.pick(&["ALL(Cal)", "ALL(Cal[Month])", "ALL(Cal[Year], Cal[Month])"])
+            ),
+        ),
+        6 => (
+            "VAR p = MAX(Prod[Price]) ".into(),
+            format!(
+                "FILTER({}, Prod[Price] {op} p)",
+                r.pick(&["ALL(Prod)", "ALL(Prod[Price])", "ALLSELECTED(Prod)"])
+            ),
+        ),
+        _ => (
+            format!("VAR last = {last} "),
+            format!("FILTER({among}, last {op} Cal[Date])"),
+        ),
+    }
+}
+
+/// A measure over the rows a condition keeps by values of the cell: a running total, a share of the end, what is
+/// left of it, a year before.
+fn upto(r: &mut Draw) -> String {
+    let of = *r.pick(&[
+        "[Units]",
+        "[Lines]",
+        "SUM(Sales[Amount])",
+        "SUM(Sales[Weight])",
+        "AVERAGE(Sales[Weight])",
+        "MIN(Sales[Weight])",
+        "MAX(Sales[Qty])",
+        "DISTINCTCOUNT(Sales[Tag])",
+        "STDEV.P(Sales[Qty])",
+        "DIVIDE([Units], [Lines])",
+        "([Units] - SUM(Sales[Amount]) * 2)",
+        "COUNTROWS(Cal)",
+        "SUM(Stock[Level])",
+        "CALCULATE([Units], Cal[Year] = 2021)",
+        "CALCULATE([Units], ALL(Cal[Date]))",
+        "CALCULATE([Units], ALL(Prod))",
+        "TOTALYTD([Units], Cal[Date])",
+    ]);
+    let (vars, filter) = condition_of_the_cell(r);
+    let more = *r.pick(&[
+        "",
+        "",
+        "",
+        ", ALL(Prod)",
+        ", Sales[Qty] > 0",
+        ", Cal[Month] > 2",
+        ", VALUES(Cal[Year])",
+    ]);
+    let kept = format!("CALCULATE({of}, {filter}{more})");
+    let all = *r.pick(&["ALL(Cal)", "ALLSELECTED(Cal)", "ALLSELECTED()"]);
+    // a running total read in another period, as a measure's own text is
+    if r.chance(15) {
+        let at = *r.pick(&[
+            "PREVIOUSMONTH(Cal[Date])",
+            "SAMEPERIODLASTYEAR(Cal[Date])",
+            "DATEADD(Cal[Date], -1, MONTH)",
+        ]);
+        return format!("([Units] - CALCULATE({vars}RETURN {kept}, {at}))");
+    }
+    match r.below(6) {
+        0 => format!("({vars}RETURN DIVIDE({kept}, CALCULATE({of}, {all})))"),
+        1 => format!("({vars}RETURN IF([Lines] > 1, {kept}))"),
+        2 => format!("({vars}VAR a = {kept} RETURN a - [Units])"),
+        _ => format!("({vars}RETURN {kept})"),
+    }
+}
+
+/// A rank among the members a condition keeps, or a count and a sum of those ahead (G240).
+fn rank_among_kept(r: &mut Draw) -> String {
+    let k = *r.pick(&[
+        "Prod[Name]",
+        "Prod[Id]",
+        "Sales[Tag]",
+        "Cal[Month]",
+        "Cat[Name]",
+        "Prod",
+    ]);
+    let of = *r.pick(&[
+        "[Units]",
+        "[Amt]",
+        "CALCULATE(AVERAGE(Sales[Weight]) / 10, Sales[Qty] > 0)",
+        "CALCULATE(AVERAGE(Sales[Weight]), ISBLANK(Sales[Tag]))",
+        "DIVIDE([Units], [Lines])",
+    ]);
+    let all = *r.pick(&["ALL", "ALL", "ALLSELECTED"]);
+    let kept = r
+        .pick(&["NOT ISBLANK($)", "$ > 1", "[Lines] > 2", "$ <> 0 && [Lines] > 1"])
+        .replace('$', of);
+    let table = format!("FILTER({all}({k}), {kept})");
+    let how = *r.pick(&["", ", , DESC, SKIP", ", , ASC, DENSE", ", , DESC, DENSE"]);
+    let op = *r.pick(&[">", ">=", "<", "<="]);
+    let sum = *r.pick(&[
+        "[Units]",
+        "SUM(Sales[Weight])",
+        "CALCULATE(SUM(Sales[Weight]))",
+        "[Amt]",
+        "[Lines]",
+    ]);
+    let more = *r.pick(&["", "", " && [Lines] > 1"]);
+    match r.below(8) {
+        4 => format!("(VAR me = {of} RETURN SUMX(FILTER({all}({k}), {of} {op} me{more}), {sum}))"),
+        5 => format!("(VAR me = {of} RETURN SUMX(FILTER({all}({k}), me {op} {of}), {of}))"),
+        6 => format!("(VAR me = {of} RETURN COUNTROWS(FILTER({all}({k}), {of} {op} me{more})))"),
+        0 => format!("(VAR t = {table} RETURN RANKX(t, {of}{how}))"),
+        1 => format!("(VAR me = {of} RETURN COUNTROWS(FILTER({all}({k}), {of} > me)) + 1)"),
+        2 => format!("IF(NOT ISBLANK({of}), RANKX({table}, {of}{how}))"),
+        _ => format!("RANKX({table}, {of}{how})"),
+    }
+}
+
+/// Ranks among kept members, by one of the columns or two.
+fn query_ranks(r: &mut Draw) -> Part {
+    let mut by = vec![*r.pick(&["Prod[Name]", "Prod[Id]", "Sales[Tag]", "Cal[Month]", "Cat[Name]"])];
+    if r.chance(40) {
+        let more = *r.pick(&["Cal[Year]", "Cat[Rank]", "Sales[Qty]"]);
+        by.push(more);
+    }
+    let by = by.join(", ");
+    let slicer = match r.below(5) {
+        0 => "TREATAS({2021}, Cal[Year]), ".to_string(),
+        1 => format!(
+            "TREATAS({{{}, {}}}, Prod[Name]), ",
+            text_literal(r),
+            text_literal(r)
+        ),
+        _ => String::new(),
+    };
+    let one = |r: &mut Draw| Part::leaf(Kind::Number, rank_among_kept(r));
+    let values = Part::list(1, vec![item(0, one(r)), item(1, one(r))]);
+    Part::new(
+        Kind::Query,
+        &format!("EVALUATE SUMMARIZECOLUMNS({by}, {slicer}$) ORDER BY {by}"),
+        vec![values],
+    )
+}
+
+/// A visual of such measures, by month, year or day and by another column.
+fn query_upto(r: &mut Draw) -> Part {
+    let mut by = vec![*r.pick(&[
+        "Cal[Month]",
+        "Cal[Month]",
+        "Cal[Year]",
+        "Cal[Date]",
+        "Prod[Name]",
+        "Prod[Id]",
+    ])];
+    if r.chance(50) {
+        let more = *r.pick(&[
+            "Prod[Name]",
+            "Sales[Tag]",
+            "Cat[Name]",
+            "Cal[Year]",
+            "Prod[Price]",
+        ]);
+        if !by.contains(&more) {
+            by.push(more);
+        }
+    }
+    let by = by.join(", ");
+    let slicer = match r.below(6) {
+        0 => "TREATAS({2021}, Cal[Year]), ".to_string(),
+        1 => "FILTER(KEEPFILTERS(VALUES(Cal[Date])), Cal[Date] >= DATE(2021, 2, 1)), ".into(),
+        2 => format!(
+            "TREATAS({{{}, {}}}, Prod[Name]), ",
+            text_literal(r),
+            text_literal(r)
+        ),
+        _ => String::new(),
+    };
+    let one = |r: &mut Draw| Part::leaf(Kind::Number, upto(r));
+    let values = Part::list(
+        1,
+        vec![
+            item(0, one(r)),
+            item(1, one(r)),
+            item(2, Part::leaf(Kind::Number, "[Units]")),
+        ],
+    );
+    Part::new(
+        Kind::Query,
+        &format!("EVALUATE SUMMARIZECOLUMNS({by}, {slicer}$) ORDER BY {by}"),
+        vec![values],
+    )
 }
 
 fn filter(r: &mut Draw, depth: u32) -> Part {
@@ -2080,7 +2566,7 @@ fn item(i: usize, n: Part) -> Part {
     Part::new(Kind::Fixed, &format!("\"v{i}\", $"), vec![n])
 }
 
-fn query(r: &mut Draw) -> Part {
+pub(super) fn query(r: &mut Draw) -> Part {
     use Kind::Query as Q;
     let mut groups: Vec<&str> = Vec::new();
     // (two columns of many values make too many cells for the reference)
@@ -2340,7 +2826,8 @@ pub(super) fn agree(a: &Answer, b: &Answer, ordered: bool, size: f64) -> bool {
     let mut pairs: (Vec<&Value>, Vec<&Value>) = (x.iter().collect(), y.iter().collect());
     if !ordered {
         for v in [&mut pairs.0, &mut pairs.1] {
-            v.sort_by_cached_key(|r| r.to_string());
+            // (zero and minus zero are one number, for `cell` too)
+            v.sort_by_cached_key(|r| r.to_string().replace(":-0.0", ":0.0"));
         }
     }
     pairs.0.iter().zip(&pairs.1).all(|(a, b)| {
@@ -2361,6 +2848,8 @@ enum Way {
     NoIterx,
     /// Groupings of more than a few combinations numbered by those that exist, where they can be.
     Fused,
+    /// The ways that many members, groups or combinations take: lists for bitmaps, sorts for tables.
+    Large,
 }
 
 /// Forgets every result kept, those of the roles' states too (`dax.clear_cache` keeps them).
@@ -2370,7 +2859,9 @@ fn fresh(s: &mut Session) {
 }
 
 fn answer(s: &mut Session, q: &str, way: Way) -> Answer {
+    // (warm: the columns too are as the ways before left them)
     if way != Way::Warm {
+        compress_again(s);
         fresh(s);
     }
     super::factrows::set_facts_off(way == Way::NoFacts);
@@ -2379,7 +2870,9 @@ fn answer(s: &mut Session, q: &str, way: Way) -> Answer {
     // (the combinations of values of every cell sorted instead of counted, for one query of two)
     super::storage::iterx::set_tally_few(way == Way::Cold && q.len().is_multiple_of(2));
     super::storage::fused::set_most_groups((way == Way::Fused).then_some(6));
+    set_lowered(way == Way::Large);
     let a = evaluate(s, q, true);
+    set_lowered(false);
     super::storage::iterx::set_tally_few(false);
     super::factrows::set_facts_off(false);
     super::storage::cells::set_cells_off(false);
@@ -2436,6 +2929,7 @@ fn differs(s: &mut Session, q: &str, size: f64, tally: &mut Tally) -> Option<Str
         Way::NoCells,
         Way::NoIterx,
         Way::Fused,
+        Way::Large,
     ] {
         let got = answer(s, q, way);
         if gave_up(&reference) && got.is_ok() {
@@ -2472,7 +2966,7 @@ pub(super) fn apart(a: &Answer, b: &Answer, size: f64) -> (String, String) {
     (rest(x), rest(y))
 }
 
-fn shown(a: &Answer) -> String {
+pub(super) fn shown(a: &Answer) -> String {
     let t = match a {
         Ok(v) => Value::from(rows_of(v)).to_string(),
         Err(e) => format!("error: {e}"),
@@ -2812,8 +3306,11 @@ fn the_first_rows_of_a_grouping_are_those_of_the_whole() {
     let count = |of: &'static std::thread::LocalKey<std::cell::Cell<usize>>| of.with(std::cell::Cell::get);
     let (n0, p0) = (count(&super::leading::LEADING), count(&super::leading::PARTS));
     let mut tally = Tally::default();
-    // (first a model whose blank name comes before an empty text of many rows)
-    let seeds = std::iter::once(100_003).chain((0..cases.div_ceil(PER_MODEL)).map(|m| start.wrapping_add(m)));
+    // (first a model whose blank name comes before an empty text of many rows, then one whose role takes away the
+    // blank row that every sale is under: G920)
+    let seeds = [100_003, 10_907_815]
+        .into_iter()
+        .chain((0..cases.div_ceil(PER_MODEL)).map(|m| start.wrapping_add(m)));
     for seed in seeds {
         let mut r = Rng(seed);
         let rows = 60 + r.below(300);
@@ -2870,6 +3367,31 @@ fn measures_over_other_days_answer_as_the_general_evaluator() {
     }
     assert!(firsts() > cut);
     assert!(hits * 2 > compared, "{hits} of {compared}");
+}
+
+/// Running totals by month, years to date and years before written by hand: conditions on the rows of a table
+/// against values of the cell (G804).
+#[test]
+fn conditions_up_to_a_value_of_the_cell_answer_as_the_general_evaluator() {
+    use super::storage::cells::periods::upto::upto_hits;
+    let before = upto_hits();
+    let compared = compare_drawn_over(&[8_202_060], |_, _| {}, query_upto);
+    let hits = upto_hits() - before;
+    println!("{hits} measures in one pass, over {compared} queries");
+    // (a few queries alone may all be of data the path leaves)
+    assert!(compared < 100 || hits * 4 > compared, "{hits} of {compared}");
+}
+
+/// Ranks among the members that a condition on a measure keeps.
+#[test]
+fn ranks_among_kept_members_answer_as_the_general_evaluator() {
+    use super::storage::cells::ahead::ahead_hits;
+    let before = ahead_hits();
+    let compared = compare_drawn(query_ranks);
+    let hits = ahead_hits() - before;
+    println!("{hits} counts and sums of the members ahead, over {compared} queries");
+    // (a few queries alone may hold none)
+    assert!(compared < 100 || hits * 8 > compared, "{hits} of {compared}");
 }
 
 /// Queries of `query` on every path; how many were answered.
@@ -4560,6 +5082,12 @@ impl Few {
         self.0.roles = sales.iter().map(|dax| vec![("Sales", *dax)]).collect();
     }
 
+    /// The values of `table[column]`, by row.
+    pub(super) fn cells(&mut self, table: &str, column: &str) -> &mut [CellValue] {
+        let t = self.0.tables.iter_mut().find(|t| t.name == table).unwrap();
+        &mut t.columns.iter_mut().find(|c| c.name == column).unwrap().values
+    }
+
     /// Adds a row to `table`: the columns named, the others blank.
     pub(super) fn row(&mut self, table: &str, cells: &[(&str, CellValue)]) {
         let t = self.0.tables.iter_mut().find(|t| t.name == table).unwrap();
@@ -4581,7 +5109,14 @@ pub(super) fn all_answers(s: &mut Session, q: &str) -> Vec<(String, Answer)> {
 /// of thousands of contexts, a quarter of a minute for one query.
 pub(super) fn most_answers(s: &mut Session, q: &str) -> Vec<(String, Answer)> {
     let mut all = vec![("reference".to_string(), evaluate(s, q, false))];
-    for way in [Way::Cold, Way::Warm, Way::NoFacts, Way::NoCells, Way::NoIterx] {
+    for way in [
+        Way::Cold,
+        Way::Warm,
+        Way::NoFacts,
+        Way::NoCells,
+        Way::NoIterx,
+        Way::Large,
+    ] {
         all.push((format!("{way:?}"), answer(s, q, way)));
     }
     all
@@ -4597,6 +5132,7 @@ fn all_ways(s: &mut Session, q: &str) -> Vec<Value> {
         Way::NoCells,
         Way::NoIterx,
         Way::Fused,
+        Way::Large,
     ] {
         let got = answer(s, q, way).unwrap();
         assert_eq!(rows_of(&got), rows_of(&want), "{way:?} {q}");
@@ -5899,3 +6435,47 @@ fn measures_read_twice_at_each_level_are_followed_once() {
 mod comboset;
 #[path = "preview_eval_subtotals_tests.rs"]
 mod subtotals;
+
+/// `MINX` and `MAXX` of true and false are refused on every path, as Desktop refuses them (G285).
+#[test]
+fn the_least_of_true_and_false_is_refused_on_every_path() {
+    let mut d = Few::new();
+    for (k, n) in [(1, 5), (1, -5), (2, 7), (2, 7)] {
+        d.row(
+            "Sales",
+            &[("Prod", CellValue::Int(k)), ("Qty", CellValue::Int(n))],
+        );
+    }
+    let mut s = session(&d.0);
+    for of in [
+        "MINX(Sales, Sales[Qty] > 0)",
+        "MAXX(VALUES(Sales[Qty]), [Units] > 0)",
+        "MAXX(Sales, Sales[Paid] = TRUE())",
+    ] {
+        for q in [
+            format!("EVALUATE SUMMARIZECOLUMNS(Sales[Prod], \"v\", {of})"),
+            format!("EVALUATE ROW(\"v\", {of})"),
+        ] {
+            for (way, a) in all_answers(&mut s, &q) {
+                let refused = matches!(&a, Err(e) if e.contains("values of type Boolean"));
+                assert!(refused, "{way} {q}: {}", shown(&a));
+            }
+        }
+    }
+}
+
+/// The texts of a query's own column are stored as a model's are: two spellings are the first one met (G404).
+#[test]
+fn a_querys_column_holds_one_spelling_of_a_text() {
+    let mut d = Few::new();
+    for n in [1, 2, 3] {
+        d.row("Sales", &[("Qty", CellValue::Int(n))]);
+    }
+    let mut s = session(&d.0);
+    let q = "DEFINE COLUMN Sales[Word] = SWITCH(Sales[Qty], 1, \"ab\", 2, \"AB\", \"b\") \
+             EVALUATE SUMMARIZECOLUMNS(Sales[Word], \"v\", [Units]) ORDER BY Sales[Word]";
+    assert_eq!(
+        json!(all_ways(&mut s, q)),
+        json!([{"Sales[Word]": "ab", "[v]": 3}, {"Sales[Word]": "b", "[v]": 3}])
+    );
+}

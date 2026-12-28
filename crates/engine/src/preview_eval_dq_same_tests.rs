@@ -1755,6 +1755,48 @@ fn a_nan_of_a_joined_dimension_passes_no_condition() {
     }
 }
 
+/// Neither does a NaN of the rows' own column, on the source that orders it after every number (G482).
+#[test]
+fn a_nan_of_the_rows_passes_no_condition() {
+    let mut d = few_sales();
+    let sales = d.0.tables.iter_mut().find(|t| t.name == "Sales").unwrap();
+    let weights = sales.columns.iter_mut().find(|c| c.name == "Weight").unwrap();
+    let odd = [f64::NAN, 9.0].into_iter().cycle();
+    weights.values = weights
+        .values
+        .iter()
+        .zip(odd)
+        .map(|(_, x)| CellValue::Real(x))
+        .collect();
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    let measure = "SUMX(FILTER(Sales, Sales[Weight] > 5), Sales[Qty])";
+    let shown = Shown {
+        add: json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+                    "fields": [{"role": "Values", "field": "Prod[Name]"}, {"role": "Values", "field": "[Own A]"}]}),
+        then: Vec::new(),
+        what: measure.into(),
+    };
+    let asked = Asked::Measured(shown, vec![Part::new(Kind::Number, measure, Vec::new())]);
+    let why = asked.differs(&mut p, (true, false, false), 1.0, &mut Seen::default());
+    assert!(why.is_none(), "{why:?}");
+}
+
+/// A slicer over a table without a row, that the rows of another point to, lists "(Blank)" from a source as from
+/// imported rows.
+#[test]
+fn a_slicer_over_an_empty_table_of_a_source_lists_the_blank_item() {
+    let fake = Server::fake();
+    let mut d = few_sales();
+    let prod = d.0.tables.iter_mut().find(|t| t.name == "Prod").unwrap();
+    prod.columns.iter_mut().for_each(|c| c.values.clear());
+    for fields in [&["Prod[Name]"][..], &["Cat[Key]", "Prod[Name]"]] {
+        let kind = if fields.len() == 1 { "listSlicer" } else { "slicer" };
+        let (rows, _) = shown_rows(&mut over(&fake, &d.0), kind, fields, &[]);
+        assert_eq!(rows, json!([vec![Value::Null; fields.len()]]), "{fields:?}");
+    }
+}
+
 /// "Show items with no data" lists the products never sold when the source joins the products to the sales too,
 /// whose groups do not hold them.
 #[test]

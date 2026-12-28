@@ -247,9 +247,10 @@ fn launch(path: &Path) -> Result<(), String> {
 }
 
 fn reap(mut child: std::process::Child) {
-    let _ = std::thread::Builder::new()
-        .name("open-in-desktop".into())
-        .spawn(move || child.wait());
+    let _ = bicraft_env::threads::let_go(
+        std::thread::Builder::new().name("open-in-desktop".into()),
+        move || child.wait(),
+    );
 }
 
 #[cfg(windows)]

@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use bicraft_env::aside::FileBytes;
+
 /// A reader that can also seek.
 pub trait ReadSeek: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeek for T {}
@@ -29,6 +31,23 @@ pub trait ArchiveSource: Send + Sync + std::fmt::Debug {
     fn positional(&self) -> Option<io::Result<Box<dyn ReadAt>>> {
         None
     }
+
+    /// The archive in memory, when it was set aside in a temporary file: `None`: it was not.
+    fn held(&self) -> Option<io::Result<Arc<dyn ArchiveSource>>> {
+        None
+    }
+
+    /// Where the archive is, and what says that it is still the one opened: its length, its time and the system's own mark
+    /// of it. `None`: nothing says it.
+    fn identity(&self) -> Option<(&Path, String)> {
+        None
+    }
+
+    /// Whether the archive may have been written since it was opened although its length and time say no: a
+    /// caller that has not read all of it checks what it has before it relies on it.
+    fn touched(&self) -> bool {
+        false
+    }
 }
 
 /// An open archive read at any place, from several threads at once.
@@ -45,7 +64,18 @@ struct OpenFile {
 
 impl ReadAt for OpenFile {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        crate::parread::fill(&self.file, offset, buf)?;
+        crate::parread::fill(&self.file, offset, buf).map_err(|e| {
+            // another program that writes the file cuts it first: its end is met where it had bytes, and it
+            // may have its length again by now
+            let had = offset
+                .checked_add(buf.len() as u64)
+                .is_some_and(|end| end <= self.source.len);
+            if had && e.kind() == io::ErrorKind::UnexpectedEof {
+                self.source.changed()
+            } else {
+                e
+            }
+        })?;
         self.source.check(&self.file)
     }
 }
@@ -57,6 +87,28 @@ pub struct FileSource {
     path: PathBuf,
     len: u64,
     modified: Option<SystemTime>,
+    mark: Mark,
+}
+
+/// What the system says of a file that a program which sets its modification time back does not: on Unix the
+/// file itself and the time of its last change of any kind, on Windows when it was made.
+type Mark = (u64, u64, i64, i64);
+
+#[cfg(unix)]
+fn mark(meta: &std::fs::Metadata) -> Mark {
+    use std::os::unix::fs::MetadataExt as _;
+    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+}
+
+#[cfg(windows)]
+fn mark(meta: &std::fs::Metadata) -> Mark {
+    use std::os::windows::fs::MetadataExt as _;
+    (meta.creation_time(), 0, 0, 0)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn mark(_: &std::fs::Metadata) -> Mark {
+    (0, 0, 0, 0)
 }
 
 impl FileSource {
@@ -67,6 +119,7 @@ impl FileSource {
             path: path.to_path_buf(),
             len: meta.len(),
             modified: meta.modified().ok(),
+            mark: mark(&meta),
         })
     }
 
@@ -85,12 +138,16 @@ impl FileSource {
     fn check(&self, file: &std::fs::File) -> io::Result<()> {
         let meta = file.metadata()?;
         if meta.len() != self.len || meta.modified().ok() != self.modified {
-            return Err(io::Error::other(format!(
-                "{} changed since it was opened; open it again",
-                self.path.display()
-            )));
+            return Err(self.changed());
         }
         Ok(())
+    }
+
+    fn changed(&self) -> io::Error {
+        io::Error::other(format!(
+            "{} changed since it was opened; open it again",
+            self.path.display()
+        ))
     }
 }
 
@@ -115,49 +172,88 @@ impl ArchiveSource for FileSource {
         };
         Some(self.reopen().map(open))
     }
+
+    fn identity(&self) -> Option<(&Path, String)> {
+        let written = self.modified?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        let state = format!("{}|{}|{:?}", self.len, written.as_nanos(), self.mark);
+        Some((&self.path, state))
+    }
+
+    fn touched(&self) -> bool {
+        // (a file gone, or of another length or time, is told by the next read of it)
+        std::fs::metadata(&self.path).is_ok_and(|now| {
+            now.len() == self.len && now.modified().ok() == self.modified && mark(&now) != self.mark
+        })
+    }
 }
 
-/// A part's bytes held once in memory, whatever the copies of the package
-/// ([`crate::Package::put_shared`]): the source, for as long as no file holds them.
-#[derive(Clone)]
-pub struct MemorySource(Arc<Vec<u8>>);
+/// A part's bytes held once, whatever the copies of the package ([`crate::Package::put_shared`]), in memory or
+/// set aside: the source, for as long as no file holds them.
+#[derive(Debug, Clone)]
+pub struct MemorySource(FileBytes);
 
 impl MemorySource {
-    pub fn new(bytes: Vec<u8>) -> MemorySource {
-        MemorySource(Arc::new(bytes))
-    }
-}
-
-impl std::fmt::Debug for MemorySource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "MemorySource({} bytes)", self.0.len())
-    }
-}
-
-impl AsRef<[u8]> for MemorySource {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
+    pub fn new(bytes: impl Into<FileBytes>) -> MemorySource {
+        MemorySource(bytes.into())
     }
 }
 
 impl ReadAt for MemorySource {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let bytes = usize::try_from(offset)
-            .ok()
-            .and_then(|at| self.0.get(at..at.checked_add(buf.len())?))
-            .ok_or(io::ErrorKind::UnexpectedEof)?;
-        buf.copy_from_slice(bytes);
+        let end = |at: usize| at.checked_add(buf.len());
+        let range = usize::try_from(offset).ok().and_then(|at| Some(at..end(at)?));
+        let bytes = self.0.read_range(range.ok_or(io::ErrorKind::UnexpectedEof)?)?;
+        buf.copy_from_slice(&bytes);
         Ok(())
+    }
+}
+
+/// [`MemorySource`] read one piece after the other.
+struct Cursor {
+    source: MemorySource,
+    at: u64,
+}
+
+impl Read for Cursor {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = (self.source.0.len() as u64).saturating_sub(self.at);
+        let n = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+        self.source
+            .read_exact_at(self.at, buf.get_mut(..n).unwrap_or_default())?;
+        self.at = self.at.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for Cursor {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+            SeekFrom::End(by) => (self.source.0.len() as u64).checked_add_signed(by),
+        };
+        self.at = at.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
     }
 }
 
 impl ArchiveSource for MemorySource {
     fn open(&self) -> io::Result<Box<dyn ReadSeek>> {
-        Ok(Box::new(io::Cursor::new(self.clone())))
+        let read = Cursor {
+            source: self.clone(),
+            at: 0,
+        };
+        // (each read of what is set aside checks 64 KiB at least)
+        Ok(Box::new(io::BufReader::with_capacity(1 << 18, read)))
     }
 
     fn positional(&self) -> Option<io::Result<Box<dyn ReadAt>>> {
         Some(Ok(Box::new(self.clone())))
+    }
+
+    fn held(&self) -> Option<io::Result<Arc<dyn ArchiveSource>>> {
+        let held = |bytes| Arc::new(MemorySource::new(bytes)) as Arc<dyn ArchiveSource>;
+        self.0.is_aside().then(|| self.0.clone().into_vec().map(held))
     }
 }
 
@@ -277,6 +373,29 @@ mod tests {
         assert_eq!(b[..5], [25, 26, 27, 28, 29]);
         assert!(w.seek(SeekFrom::Current(-100)).is_err());
         assert!(Window::new(Cursor::new(vec![]), u64::MAX, 2).is_err());
+    }
+
+    /// Another program writes the file: cut for a moment, it is a file that changed, not a system's error.
+    #[test]
+    fn a_file_cut_while_it_is_read_has_changed() {
+        let dir = crate::tempdir::TempDir::new("opc-cut");
+        let path = dir.join("p.pbix");
+        std::fs::write(&path, [7u8; 100]).unwrap();
+        let file = FileSource::new(&path).unwrap().positional().unwrap().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(10)
+            .unwrap();
+        let said = |at| file.read_exact_at(at, &mut [0; 50]).unwrap_err();
+        assert!(
+            said(20).to_string().contains("changed since it was opened"),
+            "{}",
+            said(20)
+        );
+        // a place the file never had
+        assert_eq!(said(90).kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

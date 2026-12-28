@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::memory_budget_tests::{QUERIES, answers, build, files_in, memory, run, with_spill_dir};
+use super::memory_budget_tests::{AMOUNTS, QUERIES, answers, build, files_in, memory, run, with_spill_dir};
 use crate::Session;
 use crate::tempdir::TempDir;
 
@@ -28,7 +28,7 @@ fn open_in(path: &Path, p: &'static bicraft_mem::Pool) -> Session {
     s
 }
 
-/// What the unlimited session reads: its answers and its largest column's bytes.
+/// What the unlimited session reads: its answers, the bytes of its largest column ([`AMOUNTS`] with them) and those of all.
 fn reference(path: &Path) -> (Vec<Value>, u64, u64) {
     let mut free = Session::new();
     free.preview.lock().memory.pool = Some(pool(None));
@@ -37,7 +37,7 @@ fn reference(path: &Path) -> (Vec<Value>, u64, u64) {
     let m = memory(&mut free, json!({}));
     (
         r,
-        m["largest_column_bytes"].as_u64().unwrap(),
+        m["largest_column_bytes"].as_u64().unwrap() + AMOUNTS,
         m["column_bytes"].as_u64().unwrap(),
     )
 }
@@ -178,8 +178,9 @@ fn two_sessions_share_one_limit() {
     let path = dir.join("limit.pbix");
     build(&path);
     let (reference, _, total) = reference(&path);
-    // what both sessions keep, and as much again for one of them
-    let limit = usize::try_from(total * 3).unwrap();
+    // what both sessions keep, and as much again for one of them, with the numbers of each amount that a free
+    // session does not make
+    let limit = usize::try_from((total + AMOUNTS) * 3).unwrap();
     let p = pool(Some(limit));
     let spill = TempDir::new("limit-two-spill");
     let spill_path = spill.path().to_path_buf();
@@ -231,13 +232,13 @@ fn one_session_frees_what_it_keeps_for_another() {
     let held = memory(&mut a, json!({}))["columns"].as_u64().unwrap();
     assert!(held > 1);
     // then a limit just over what A keeps, half of which is what one query may take (the columns no
-    // longer keep their codes unpacked: that half, too, shrank with them): B's columns need A's
-    // to go
+    // longer keep their codes unpacked, nor a sum's its numbers one by one: that half, too, shrank with
+    // them): B's columns need A's to go
     p.set_limit(Some(usize::MAX / 2));
     memory(&mut a, json!({}));
     let kept = p.stats().used;
     assert!(kept as u64 >= total, "{:?}", p.stats());
-    let limit = kept + kept / 5;
+    let limit = kept + kept / 3;
     p.set_limit(Some(limit));
     let mut b = open_in(&path, p);
     assert_eq!(answers(&mut b), reference);

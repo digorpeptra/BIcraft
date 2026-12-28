@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use super::comboset::{ComboSet, Read};
 use super::tuples::{Held, Tuples};
-use super::{ColId, Combos, Engine, FCtx, FKind, Fail, Filter, TCol, Tab, TabId, V, hops_to};
+use super::{ColId, Combos, Engine, FCtx, FKind, Fail, Filter, TCol, Tab, TabId, V, hops_to, lineage_at};
 use crate::preview::limit;
 
 /// Fewest rows of a table held as codes whose filters are made from them.
@@ -174,7 +174,7 @@ impl Engine<'_, '_> {
         }
         let (mut held, mut cards, mut tables) = (Vec::new(), Vec::new(), Vec::new());
         for c in lineage {
-            let at = cols.iter().position(|x| x.lin == Some(*c));
+            let at = lineage_at(cols, *c);
             let Some(codes) = at.and_then(|at| rows.codes_of(at, *c)) else {
                 return Ok(None);
             };

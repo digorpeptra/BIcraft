@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 
+use super::storage::blocks::vectors::set_vectors_off;
 use super::storage::blocks::{blocks_hits, set_blocks_off};
 use super::storage_fuzz::{Rng, Spec, big_spec, model, spec};
 use super::storage_tests::evaluate;
@@ -187,14 +188,18 @@ fn row_expressions_by_blocks_give_the_bits_of_the_evaluation_row_by_row() {
             set_blocks_off(true);
             let off = cleared(&mut s, &q);
             set_blocks_off(false);
+            // (as arrays of numbers or tagged values, then on vectors)
+            set_vectors_off(true);
             let before = blocks_hits();
             let got = cleared(&mut s, &q);
             fast += u64::from(blocks_hits().1 > before.1);
             let warm = evaluate(&mut s, &q, true);
+            set_vectors_off(false);
+            let on = cleared(&mut s, &q);
             answered += u64::from(reference.is_ok());
-            if reference != got || off != got || got != warm {
+            if reference != got || off != got || got != warm || on != got {
                 failures.push(format!(
-                    "seed {seed} {sp:?}\n  {q}\n  reference {reference:?}\n  off       {off:?}\n  got       {got:?}\n  warm      {warm:?}"
+                    "seed {seed} {sp:?}\n  {q}\n  reference {reference:?}\n  off       {off:?}\n  got       {got:?}\n  warm      {warm:?}\n  vectors   {on:?}"
                 ));
             }
         }

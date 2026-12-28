@@ -483,6 +483,9 @@ before it, so a 10 s DAX query blocked everyone, readers on the clean editor ses
   running first; one caller's reads never take every place, one is left to the others. A viewer's read that finds
   `--max-waiting-reads` (64) before it is refused at once (503, `Retry-After`), and one whose reader left
   gives its place up ([Many readers](#many-readers)).
+- **That order was looked at again** on 2026-12-25, for sixteen callers who never pause: worked out from the
+  measured times of thirty questions, not tried on a server, letting the short ones go first always makes the
+  95th percentile and the longest wait longer, and shortens the median little unless hardly bounded. It stays the order of arrival.
 - A write waits for the running reads and then runs alone. **Writers do not starve**: a waiting
   write stops new reads from entering (writer-preferring gate, not the platform's lock, whose
   fairness is unspecified); the reads behind it see its change.
@@ -501,11 +504,19 @@ the server policy). What such a run still updates is synchronized on its own:
   live in one state that an evaluation holds while it runs. A second evaluation that finds it busy
   **forks** (`preview_fork.rs`): a private state seeded from what the busy one published (the
   opened backup, bicraft's data snapshot, the model registry, weak references to the decoded
-  columns, the memory settings). It never opens a backup or reads a data snapshot itself: when the
+  columns and to the code maps of the relationships, the memory settings). It never opens a backup or
+  reads a data snapshot itself: when the
   seed does not fit the session's revision and data, it waits for the main state (as before). At
-  the end, the columns and literal tables it read go back to the main state, only for the same
-  revision and data generation and only where the main state has nothing (else they are dropped);
-  its storage-engine caches are dropped. Forks answer from a read-only snapshot of the
+  the end, the columns, code maps and literal tables it made go back to the main state, only for the same
+  revision and data generation and only where the main state has nothing (else they are dropped).
+  Until 2026-12-25 each fork made the code maps of the relationships again, a look at every key of a dimension
+  for each question ([G836](gaps-open.md#g836-several-evaluations-at-once-what-is-left-2026-12-25)).
+- **What the storage engine keeps** (grouped scans, lookup tables, distinct values) is lent to the forks
+  (2026-12-25, `preview_eval_lent.rs`): shared, not copied, from the first time two evaluations of a session meet.
+  What a fork adds goes back with the rest, so a scan is made once for everybody. `dax.clear_cache`, a change of the
+  model or the data and a shortage of memory end the loan. A question with tables or columns of its own keeps nothing,
+  as when it is alone.
+- **The aggregations.** Forks answer from a read-only snapshot of the
   report-derived aggregations the main state built (the same plans and tables, published with the
   seed for its revision and data; a model or data change drops them as before). The aggregation
   hits a fork counts and the facts it wished aggregations for go back to the main state, whose
@@ -516,8 +527,7 @@ the server policy). What such a run still updates is synchronized on its own:
   runs on it; a question another caller is evaluating is waited for, not evaluated twice; an evaluation
   its caller left keeps nothing.
 - **A short wait before forking.** An evaluation that finds the main state busy waits up to 50 ms
-  for it (woken when it is released) before it forks: a fork starts with empty storage-engine
-  result caches, so a warm query is answered faster on the main state a few ms later. An
+  for it (woken when it is released) before it forks, which costs more than a warm query takes. An
   evaluation that has held it for 10 ms is a long one, which is not waited for: the others fork
   at once.
 - **One read per column.** Evaluations that miss the same stored column at the same time read it

@@ -65,7 +65,7 @@ pub(super) fn tab_bytes(t: &Tab) -> usize {
         Tab::Rows { rows, ext, .. } => {
             let mut b = rows.capacity().saturating_mul(4);
             if let Some(e) = ext {
-                b = b.saturating_add(tuples_bytes(&e.vals, e.cols.len()));
+                b = b.saturating_add(held_bytes(&e.vals, e.cols.len()));
             }
             b
         }
@@ -73,15 +73,13 @@ pub(super) fn tab_bytes(t: &Tab) -> usize {
     }
 }
 
-/// Bytes of rows of values: their vectors and values (estimated from the width), plus their text.
-pub(super) fn tuples_bytes(rows: &[Vec<V>], width: usize) -> usize {
-    let text = |i: usize| rows.get(i).map_or(0, |r| r.iter().map(text_bytes).sum());
-    values_bytes(rows.len(), width, text)
-}
-
-/// [`tuples_bytes`] of a table's rows, counted as rows even while they are held by column: what
-/// reads them may build them.
+/// Bytes of a table's rows: their vectors and values (estimated from the width), plus their text. Counted as rows
+/// even while they are held by column, what reads them may build them, unless some column was made to be read as
+/// one ([`Tuples::column_bytes`]).
 fn held_bytes(rows: &Tuples, width: usize) -> usize {
+    if let Some(bytes) = rows.column_bytes() {
+        return bytes;
+    }
     values_bytes(rows.len(), width, |i| rows.text_bytes(i))
 }
 

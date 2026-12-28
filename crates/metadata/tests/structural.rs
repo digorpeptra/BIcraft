@@ -703,28 +703,28 @@ fn a_new_column_joins_every_partition_of_a_table() {
     let mut by_partition: Vec<i64> = cps.iter().map(|r| int(r, "PartitionStorageID")).collect();
     by_partition.sort_unstable();
     assert_eq!(by_partition, vec![int(&ps, "ID"), ps2]);
-    let files: Vec<(&str, &[u8])> = edit
+    let files: Vec<(&str, std::borrow::Cow<'_, [u8]>)> = edit
         .plan
         .add
         .iter()
         .filter(|f| f.path.contains("Qty ("))
-        .map(|f| (f.path.as_str(), f.bytes.as_slice()))
+        .map(|f| (f.path.as_str(), f.bytes.read().unwrap()))
         .collect();
     let second = files
         .iter()
         .find(|(p, _)| p.ends_with(".1.idf"))
         .expect("the second partition's .idf");
     assert!(second.0.contains(&format!("{p2}.prt/")), "{}", second.0);
-    assert_eq!(second.1, b"p1-idf");
+    assert_eq!(*second.1, *b"p1-idf");
     assert!(
         files
             .iter()
-            .any(|(p, b)| p.ends_with(".0.idfmeta") && *b == b"p0-idfmeta")
+            .any(|(p, b)| p.ends_with(".0.idfmeta") && **b == *b"p0-idfmeta")
     );
     assert!(
         files
             .iter()
-            .any(|(p, b)| p.ends_with(".1.idfmeta") && *b == b"p1-idfmeta")
+            .any(|(p, b)| p.ends_with(".1.idfmeta") && **b == *b"p1-idfmeta")
     );
     assert_eq!(files.iter().filter(|(p, _)| p.ends_with(".hidx")).count(), 1);
     assert!(dangling_references(&edit.tables).is_empty());

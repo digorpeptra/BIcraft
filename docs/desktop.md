@@ -610,8 +610,8 @@ programs use the folders of the table above, write one line on stderr and show "
 is off: … cannot be written" on the start screen. The marker is read once per process.
 
 The order, for each folder: an explicit variable first (`BICRAFT_RECOVERY_DIR` for the
-journals, `BICRAFT_AGG_CACHE` for the aggregation cache, `BICRAFT_TABLE_CACHE` for the tables kept
-between sessions, which a portable copy keeps only there), then the portable `data` folder, then
+journals; `BICRAFT_AGG_CACHE`, `BICRAFT_TABLE_CACHE`, `BICRAFT_LAST_STATE` and `BICRAFT_CHECKED_FILES` for
+[what is kept between sessions](storage-engine.md#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976), which a portable copy keeps only there), then the portable `data` folder, then
 the user's folder. Sign-ins are the exception: they stay in the Windows Credential Manager, or
 the user's own `sign-ins` folder elsewhere, also in portable mode, because a removable drive may
 not keep owner-only permissions and tokens should not travel. `--register` (Start menu entry
@@ -1509,12 +1509,48 @@ report made in the window has its folder already, from Get data. The Power Query
 opened asks the same question for the query it shows (**Allow**), and the Data view of a table whose rows were
 never read has a **Load data** button (G618).
 
+A project over files saved without its rows (by 0.14 or before, or by another program) says **Data not loaded** in
+the status bar since 2026-12-25 (#50, G814). A click opens **Data of this project**, which lists the tables not loaded and
+names the folder of their files; **Refresh…** goes on in **Allow access to files**. Nothing is read, and no rule on files
+changes, before the user agrees. What each place shows of such a project (walked on an engine session, Linux,
+2026-12-25; the browser app by its settings in the same test, not in a browser; the made-up values are those
+`bicraft-cli render` draws):
+
+| Place | Before | Now |
+|---|---|---|
+| Status bar | nothing | **Data not loaded**, which leads to the rows |
+| Report view, focus mode, a visual shown as a table, mobile layout | made-up values, no way on | the same, with the status bar's button under them |
+| Reading view | made-up values | the same: its status bar has no such button (G815) |
+| Browser app over `bicraft-cli view FILE` | made-up values | the same; `--data-root DIR` gives the files (G815) |
+| Data view | **Load data**; where no folder can be chosen, the engine's refusal, which names `data_root` | the same (G815) |
+| Model view | the model: it shows no rows | the same, with the status bar's button |
+| Power Query editor | asks for the folder; where none can be chosen, the refusal, which names `data_root` | the same (G815) |
+| DAX query view | the refusal, which names `data_root` and `--data-root` | the same, with the status bar's button (G815) |
+| `model.data_state` (CLI, MCP) | no table, `missing` empty | the tables in `missing`, and `files: true` |
+
+In French the refusal is translated without the parameter's name (`engine_phrases.rs`).
+
 **Load** in Get data and **Close & Apply** in the Power Query editor read the rows of the tables they changed at
 once (`crates/ui/src/data_load.rs`, `model.refresh {tables}`), from a file or a database, and the status bar says how
 many. The project keeps them ([data-sources.md](formats/data-sources.md#the-rows-a-project-keeps-g270)), so that it opens
 with its data. A PBIX and a server's workspace are left to **Refresh**: there it writes the file, or the server's
 policy decides. A refresh that lacks a user name and password opens **Data source settings** on that source and
 goes on once they are given.
+
+## The last state of a report (2026-12-27, G936)
+
+A report opened again shows at once the page, the slicers and the filters it was left with, and the values its visuals had, while the file is
+read behind ([storage-engine.md](storage-engine.md#the-last-state-of-a-report-cratesenginesrcpreview_lastrs-2026-12-27-g936) says what is kept, where, and when it is not
+shown). `crates/ui/src/last_state.rs`, the same in the browser:
+
+- the status bar says **Updating data…** with an icon while the page shows values of an earlier session, then **Data up to date** for three seconds: a
+  live region of its own, which a screen reader hears wherever the focus is;
+- a visual replaced by the same values does not move: the page is drawn again and is the same picture;
+- a visual that has nothing to show yet says **Loading…** on itself, after 0.4 s;
+- what the person does goes first: the page being evaluated behind stops at the first request (`Link::asked`, raised by the window after it sent
+  one), the request is answered, then the rest goes on. What was computed is not computed again.
+
+The control channel does not say the app is idle while a value of an earlier session is shown.
 
 ## Live reload
 
@@ -1582,7 +1618,9 @@ closed line after the settings ("3 options BIcraft does not apply"; the search o
 control that does nothing: the global Power Query editor, DirectQuery, R, Python, Security,
 Updates, Usage data, Diagnostics, Preview features and AI assistant pages hold only notes. Page by
 page: Global › Data load has type detection (a window preference Get data sends as
-`source.navigate {detect_types}`); Global › Save and recover has Save automatically; Global › Network opens the form of the network's
+`source.navigate {detect_types}`); Global › Kept on this computer lists, once a file is open, what BIcraft keeps between two sessions, each kind with what it is
+for, the room it takes, whether it is kept and a button that removes it at once, then the most they take together (`view.kept`,
+[storage-engine.md](storage-engine.md#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976)); Global › Save and recover has Save automatically; Global › Network opens the form of the network's
 proxy (`source.proxy`, [proxy.md](proxy.md)), once a file is open; Current file
 › Data load has the three relationship options, auto date/time and parallel loading of tables
 (Default, One table at a time, Custom with the most tables loaded at once); Current file ›

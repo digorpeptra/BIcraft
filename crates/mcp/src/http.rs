@@ -2702,9 +2702,10 @@ impl Watcher {
         let finished = Arc::new(Mutex::new(false));
         let (f, c) = (Arc::clone(&finished), Arc::clone(cancel));
         // without a thread (none left), the call still runs; it cannot be cancelled
-        let _ = thread::Builder::new()
-            .name("bicraft-watch".into())
-            .spawn(move || watch(stream, &c, &f, keepalive));
+        let _ =
+            bicraft_env::threads::let_go(thread::Builder::new().name("bicraft-watch".into()), move || {
+                watch(stream, &c, &f, keepalive)
+            });
         Watcher { finished }
     }
 

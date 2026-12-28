@@ -199,6 +199,7 @@ pub(crate) fn report_estimates(
     let (generation, model_hash) = (st.generation, st.model_hash(s));
     let now = limits.now;
     let clock = super::clock_key(s, limits);
+    let moments = super::moment::Moments::of(s);
     for page in report.pages.iter().take(pages) {
         for v in page
             .visuals
@@ -207,6 +208,7 @@ pub(crate) fn report_estimates(
             .filter(|v| is_key_influencers(v))
         {
             let applied = filters::collect(report, page, v, now);
+            let clock = moments.clock(s, v, clock, limits);
             let key = hash_of(&[
                 b"key_influencers",
                 &generation.to_le_bytes(),

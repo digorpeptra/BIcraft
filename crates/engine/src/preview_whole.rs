@@ -34,6 +34,22 @@ pub(super) fn of_f64(x: f64) -> Option<i64> {
     (x.fract() == 0.0 && !is_past(x)).then_some(x as i64)
 }
 
+/// The number `units` ten thousandths are: the sum of Currency amounts and whole numbers, which is a
+/// decimal number. Added up in units, it is the same in any order.
+pub(super) fn units_sum(units: i128) -> f64 {
+    units as f64 / super::currency::SCALE
+}
+
+/// The sum of amounts, in units, and of whole numbers.
+pub(super) fn units_among(units: i128, wholes: i128) -> f64 {
+    units_sum(units.saturating_add(wholes.saturating_mul(10_000)))
+}
+
+/// The whole number `n` in ten thousandths.
+pub(super) fn units_of(n: i64) -> i128 {
+    i128::from(n).saturating_mul(10_000)
+}
+
 /// A number's place among numbers: its nearest double, then what tells apart those that share it
 /// (the whole number itself; 0 for a small one, which shares its double with none).
 pub(super) type Place = (f64, i64);

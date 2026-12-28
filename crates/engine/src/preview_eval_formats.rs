@@ -314,7 +314,7 @@ fn evaluate(
         why.push("the data's columns could not be matched to the visual's fields".into());
         return None;
     }
-    let mut eng = Engine::new(ctx);
+    let mut eng = Engine::of_visual(ctx);
     let mut wanted = Vec::new();
     for (at, (b, c)) in v.fields.iter().zip(columns).enumerate() {
         let FieldRef::Measure { table, measure } = &b.field else {

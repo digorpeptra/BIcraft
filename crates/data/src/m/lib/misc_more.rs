@@ -13,6 +13,8 @@
 //! adapted to `data::m` values.
 
 use crate::m::described::Meta;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -398,7 +400,10 @@ fn value_type(_: &mut Interp, a: &[Value]) -> Res<Value> {
         Value::Table(t) => t.ty(),
         Value::Type(_) => MType::prim(Kind::Type),
         Value::Function(f) => super::types::function_type(f),
-        Value::Record(r) => super::types::record_type(r),
+        Value::Record(r) => match &r.ty {
+            Some(t) => (**t).clone(),
+            None => super::types::record_type(r),
+        },
         other => MType::prim(other.kind()),
     }))
 }
@@ -518,13 +523,17 @@ pub(crate) fn opt_bool(v: &Value) -> Res<bool> {
 #[derive(Debug, Clone)]
 pub(crate) enum CharTest {
     Chars(Vec<char>),
-    Func(Value),
+    /// The function, and what it said of the characters it was asked.
+    Func(Value, Rc<RefCell<HashMap<char, bool>>>),
 }
+
+/// Most characters whose test is kept.
+const MAX_TESTED: usize = 4_096;
 
 impl CharTest {
     fn from_arg(v: &Value) -> Res<CharTest> {
         match v {
-            Value::Function(_) => Ok(CharTest::Func(v.clone())),
+            Value::Function(_) => Ok(CharTest::Func(v.clone(), Rc::default())),
             Value::List(_) => {
                 let mut chars = Vec::new();
                 for item in items(v)? {
@@ -546,10 +555,22 @@ impl CharTest {
     fn test(&self, interp: &mut Interp, c: char) -> Res<bool> {
         match self {
             CharTest::Chars(chars) => Ok(chars.contains(&c)),
-            CharTest::Func(f) => match interp.call(f, vec![Value::text(c.to_string())])? {
-                Value::Logical(b) => Ok(b),
-                other => conv_err(&other, "Logical"),
-            },
+            CharTest::Func(f, tested) => {
+                let known = tested.borrow().get(&c).copied();
+                if let Some(b) = known {
+                    return Ok(b);
+                }
+                match interp.call(f, vec![Value::text(c.to_string())])? {
+                    Value::Logical(b) => {
+                        let mut tested = tested.borrow_mut();
+                        if tested.len() < MAX_TESTED {
+                            tested.insert(c, b);
+                        }
+                        Ok(b)
+                    }
+                    other => conv_err(&other, "Logical"),
+                }
+            }
         }
     }
 }

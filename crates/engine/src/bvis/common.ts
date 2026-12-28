@@ -436,7 +436,7 @@ export function plotBack(out: Prim[], l: Lines, left: number, right: number, top
     }
 }
 
-/** Bar `p` with the border the options set (`outline`). */
+/** Bar or point `p` with the border the options set (`outline`). */
 export function outlined(p: Prim, o: any, k: Look): Prim {
     if (optFlag(o, "outline", "show", false)) {
         p.stroke = optColor(o, "outline", "color", k.label);

@@ -560,6 +560,7 @@ fn combine_columns_to_record(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         let rec = Value::Record(Rc::new(Record {
             names: field_names.clone(),
             view_error: false,
+            ty: None,
             values: src
                 .iter()
                 .map(|&i| r.get(i).cloned().unwrap_or(Value::Null))

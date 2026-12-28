@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use super::{
     Out, PAD, cell_label, cell_text, circle, est, fit, lang_of, legend, legend_aside, legend_extra,
-    legend_place, legend_title, line, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, poly,
-    rows_of, text, text_in,
+    legend_place, legend_title, line, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, outlined,
+    poly, rows_of, text, text_in,
 };
 use crate::inks::Ink;
 use crate::spec::{Prim, dressed, fmt_fixed, local_num, r2, unit_text};
@@ -182,7 +182,8 @@ fn matrix(
         let bh = *count as f64 / most * (bb - bt);
         let y = bb - bh;
         out.hit(-1, json!({"region": m, "n": count}));
-        out.prims.push(lk.bar(xc - bw / 2.0, y, bw, bh, &combo, "b"));
+        out.prims
+            .push(outlined(lk.bar(xc - bw / 2.0, y, bw, bh, &combo, "b"), o, lk));
         if show_counts {
             let s = unit_text(
                 tl,
@@ -223,8 +224,8 @@ fn matrix(
             .push(dressed(text(ax + lw - 4.0, y, name, ns, lk.text, "end"), tg));
         let bw = s.items.len() as f64 / biggest * (sw - 4.0);
         out.hit(d_first(s), json!({"set": j, "n": s.items.len()}));
-        out.prims
-            .push(lk.bar(ax + lw, y - rh * 0.3, bw, rh * 0.6, &color(j), "l"));
+        let bar = lk.bar(ax + lw, y - rh * 0.3, bw, rh * 0.6, &color(j), "l");
+        out.prims.push(outlined(bar, o, lk));
     }
     out
 }
@@ -566,7 +567,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let Some(s) = sets.get(d) else { continue };
         out.hit(s.first as i64, json!({"set": j, "n": s.items.len()}));
         out.prims
-            .push(lk.blob(c.0, c.1, r, color, 0.35).inked(Ink::Veil(j + 1)));
+            .push(outlined(lk.blob(c.0, c.1, r, color, 0.35), o, &lk).inked(Ink::Veil(j + 1)));
     }
     for (j, pts) in ellipses.iter().enumerate() {
         let (Some(&d), Some(color)) = (drawn.get(j), colors.get(j)) else {

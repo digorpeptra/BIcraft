@@ -683,6 +683,10 @@ pub fn read_report(pkg: &Package) -> Result<Report, Error> {
     Ok(report)
 }
 
+#[cfg(test)]
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+
 pub mod fresh;
 pub mod large;
 pub mod mashup;

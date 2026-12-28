@@ -289,7 +289,8 @@ fn value_as(_: &mut Interp, a: &[Value]) -> Res<Value> {
     }
 }
 
-/// `Value.ReplaceType`: for tables, the new type's columns rename and retype by position.
+/// `Value.ReplaceType`: for tables, the new type's columns rename and retype by position; a record keeps its
+/// type with it.
 pub(crate) fn replace_type(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = mtype(arg(a, 1))?;
     match (arg(a, 0), &t.fields) {
@@ -314,6 +315,15 @@ pub(crate) fn replace_type(interp: &mut Interp, a: &[Value]) -> Res<Value> {
                 }
                 v => Ok(v),
             }
+        }
+        // (a type of other fields than the record's is not given)
+        (Value::Record(r), Some(f)) if t.kind == Kind::Record => {
+            let same = f.len() == r.names.len() && f.iter().all(|(n, _)| r.index(n).is_some());
+            let mut r = Rc::clone(r);
+            if same {
+                Rc::make_mut(&mut r).ty = Some(Rc::new(t.clone()));
+            }
+            Ok(Value::Record(r))
         }
         (v, _) => Ok(v.clone()),
     }

@@ -524,6 +524,7 @@ dependencies = [
 name = "bicraft-abf"
 version = "0.15.2"
 dependencies = [
+ "bicraft-env",
  "thiserror 2.0.21",
 ]
 
@@ -814,6 +815,7 @@ dependencies = [
  "bicraft-xmla",
  "bicraft-xpress9",
  "crc32fast",
+ "flate2",
  "memchr",
  "regex",
  "serde",
@@ -828,6 +830,7 @@ name = "bicraft-env"
 version = "0.15.2"
 dependencies = [
  "base64 0.22.1",
+ "crc32fast",
  "icu_normalizer",
  "icu_properties",
  "rustls",
@@ -957,6 +960,7 @@ name = "bicraft-http"
 version = "0.15.2"
 dependencies = [
  "aws-lc-rs",
+ "bicraft-env",
  "jiff",
  "rustls",
 ]
@@ -1050,6 +1054,7 @@ dependencies = [
 name = "bicraft-metadata"
 version = "0.15.2"
 dependencies = [
+ "bicraft-env",
  "bicraft-locale",
  "bicraft-model",
  "bicraft-sqlite",
@@ -1168,6 +1173,7 @@ dependencies = [
  "bicraft-env",
  "bicraft-layout",
  "bicraft-locale",
+ "bicraft-mem",
  "bicraft-metadata",
  "bicraft-model",
  "bicraft-opc",
@@ -1289,6 +1295,7 @@ name = "bicraft-salesforce"
 version = "0.15.2"
 dependencies = [
  "bicraft-data",
+ "bicraft-env",
  "bicraft-locale",
  "serde_json",
  "ureq",
@@ -1515,6 +1522,8 @@ dependencies = [
 name = "bicraft-xpress9"
 version = "0.15.2"
 dependencies = [
+ "bicraft-env",
+ "crc32fast",
  "thiserror 2.0.21",
 ]
 

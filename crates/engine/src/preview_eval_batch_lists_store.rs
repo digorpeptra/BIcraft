@@ -1,0 +1,621 @@
+//! Aggregations of cells that each see several values of a column (`docs/batch-evaluation.md`, "Lists of
+//! values"): the days of a period, the members a filter keeps. One scan by that column and by those the cells are told by, whose
+//! groups are added for each cell, exactly: differences of running totals where the sums are exact, else the groups of the list one after another.
+//!
+//! Role: aggregate column value
+
+use std::sync::{Arc, OnceLock};
+
+use bicraft_scan::pool::Once as _;
+
+use super::total::Total;
+use super::{Acc, Agg, ColId, Combos, Engine, FCtx, Fail, V};
+
+/// Places from the first one up to the second, not included.
+pub(in crate::preview::general) type Run = (u32, u32);
+
+/// The first run of each list, and one past the last; then the runs.
+pub(in crate::preview::general) type Runs = (Vec<u32>, Vec<Run>);
+
+/// Lists of values of a column, as runs of places in an order of its codes, made when they are first read.
+pub(in crate::preview::general) struct Lists {
+    pub(in crate::preview::general) col: ColId,
+    /// The code at each place.
+    pub(in crate::preview::general) order: Arc<Vec<u32>>,
+    count: usize,
+    runs: OnceLock<Runs>,
+    later: Option<Box<dyn Fn() -> Runs + Send + Sync>>,
+}
+
+impl Lists {
+    pub(in crate::preview::general) fn new(col: ColId, order: Arc<Vec<u32>>, runs: Runs) -> Lists {
+        Lists {
+            col,
+            order,
+            count: runs.0.len().saturating_sub(1),
+            runs: OnceLock::from(runs),
+            later: None,
+        }
+    }
+
+    /// `count` lists that `make` makes when one is read.
+    pub(in crate::preview::general) fn later(
+        (col, order, count): (ColId, Arc<Vec<u32>>, usize),
+        make: impl Fn() -> Runs + Send + Sync + 'static,
+    ) -> Lists {
+        Lists {
+            col,
+            order,
+            count,
+            runs: OnceLock::new(),
+            later: Some(Box::new(make)),
+        }
+    }
+
+    fn runs(&self) -> &Runs {
+        let make = || self.later.as_ref().map(|make| make()).unwrap_or_default();
+        self.runs.once(make)
+    }
+
+    pub(in crate::preview::general) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(in crate::preview::general) fn runs_of(&self, k: usize) -> &[Run] {
+        let (first, runs) = self.runs();
+        let at = |i: usize| first.get(i).map(|x| *x as usize);
+        match (at(k), at(k.saturating_add(1))) {
+            (Some(a), Some(b)) => runs.get(a..b).unwrap_or_default(),
+            _ => &[],
+        }
+    }
+
+    /// The codes of list `k`, in the order of the places.
+    pub(in crate::preview::general) fn codes(&self, k: usize) -> impl Iterator<Item = u32> + '_ {
+        let of = |r: &Run| self.order.get(r.0 as usize..r.1 as usize).unwrap_or_default();
+        self.runs_of(k).iter().flat_map(of).copied()
+    }
+
+    /// Whether list `k` has the code `c`, whose place in the order `place` tells; without one of them it has not.
+    pub(in crate::preview::general) fn holds(&self, k: Option<u32>, c: Option<u32>, place: &[u32]) -> bool {
+        let (Some(k), Some(p)) = (k, c.and_then(|c| place.get(c as usize))) else {
+            return false;
+        };
+        let runs = self.runs_of(k as usize);
+        let next = runs.get(runs.partition_point(|r| r.1 <= *p));
+        next.is_some_and(|r| r.0 <= *p)
+    }
+
+    /// The stretches of the lists `used`; `None`: they would be no less than half as many as the places.
+    fn stretches(&self, used: impl Iterator<Item = u32>) -> Option<Stretches> {
+        let places = self.order.len();
+        let mut seen = vec![false; self.len()];
+        // (how many runs begin less how many end at each place, and whether one does)
+        let mut ends = vec![(0i64, false); places.saturating_add(1)];
+        for k in used {
+            if std::mem::replace(seen.get_mut(k as usize)?, true) {
+                continue;
+            }
+            for (a, b) in self.runs_of(k as usize).iter().filter(|r| r.0 < r.1) {
+                for (at, by) in [(*a, 1), (*b, -1)] {
+                    let slot = ends.get_mut(at as usize)?;
+                    *slot = (slot.0.saturating_add(by), true);
+                }
+            }
+        }
+        let mut of_code = vec![0u32; places];
+        // (how many stretches begin before each place)
+        let mut before = Vec::with_capacity(ends.len());
+        let (mut open, mut count) = (0i64, 0u32);
+        for (place, (by, end)) in ends.iter().enumerate() {
+            before.push(count);
+            open = open.saturating_add(*by);
+            if open > 0 {
+                count = count.saturating_add(u32::from(*end));
+                *of_code.get_mut(*self.order.get(place)? as usize)? = count;
+            }
+        }
+        if (count as usize).saturating_mul(2) > places {
+            return None;
+        }
+        let at = |p: u32| before.get(p as usize).copied();
+        let (first, runs) = self.runs();
+        let runs = runs.iter().map(|(a, b)| Some((at(*a)?, at(*b)?)));
+        let runs = (first.clone(), runs.collect::<Option<_>>()?);
+        Some(Stretches {
+            lists: Lists::new(self.col, Arc::new((1..=count).collect()), runs),
+            of_code,
+        })
+    }
+
+    pub(in crate::preview::general) fn size(&self, k: usize) -> usize {
+        self.runs_of(k)
+            .iter()
+            .fold(0usize, |n, r| n.saturating_add(r.1.saturating_sub(r.0) as usize))
+    }
+}
+
+/// The cells of an aggregation: each a combination of the columns they are told by, and a list of each column
+/// that has several values.
+pub(in crate::preview::general) struct Told<'l> {
+    /// The columns the cells are told by, the combinations met, and that of each cell.
+    pub(in crate::preview::general) by: Vec<ColId>,
+    pub(in crate::preview::general) combos: Combos,
+    pub(in crate::preview::general) own: Vec<u32>,
+    /// The lists, and that of each cell.
+    pub(in crate::preview::general) lists: Vec<(&'l Lists, Vec<u32>)>,
+}
+
+/// The groups of a scan that numbers only the combinations its rows hold, by the combination of the columns besides the
+/// listed one, in the order of the places: a cell goes through those there are, not through every place of its lists.
+struct ByPlace {
+    /// The entries of each combination the cells are told by, and those entries: a place, and its group.
+    of: Vec<(u32, u32)>,
+    held: Vec<(u32, u32, u32)>,
+}
+
+/// Groups looked for by their codes in the time one is listed and sorted.
+const LOOKED: usize = 4;
+
+/// Places of a list that each combination looks for in less time than it is numbered.
+const FEW_LISTED: usize = crate::preview::limit(64, 2);
+
+/// Groups of a scan by each listed value that a processor's cache holds: beyond, the values that no list tells apart are put
+/// together before the scan ([`Lists::stretches`]).
+const CACHED: usize = crate::preview::limit(1 << 16, 8);
+
+/// The places of an order put together where no list begins or ends between them.
+struct Stretches {
+    /// The lists, their runs being of stretches: the code of each is its number, from 1 on.
+    lists: Lists,
+    /// The stretch of each code of the column; 0: no list has it.
+    of_code: Vec<u32>,
+}
+
+impl ByPlace {
+    /// `None`: a scan with a group for every combination, cells told by more than two columns, or few places to look at.
+    fn of(plan: &super::VecPlan, cells: &Told<'_>, last: &Lists) -> Option<ByPlace> {
+        let by = plan.entry.by.as_ref()?;
+        // (going through every group costs more than looking for those of a few combinations)
+        let looked = cells.combos.len().max(1).saturating_mul(last.order.len());
+        if looked < by.groups().saturating_mul(LOOKED) || last.order.len() < FEW_LISTED {
+            return None;
+        }
+        let listed = plan.pos.iter().position(|p| *p == cells.by.len())?;
+        // (where the scan has the columns the cells are told by: one that does not reach it is not there)
+        let own: Vec<(usize, usize)> = plan
+            .pos
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| *k != listed)
+            .map(|(k, p)| (k, *p))
+            .collect();
+        if own.len() > 2 {
+            return None;
+        }
+        let key = |code: &dyn Fn(usize, usize) -> u32| {
+            own.iter()
+                .fold(0u64, |key, (k, p)| (key << 32) | u64::from(code(*k, *p)))
+        };
+        let mut numbers: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+        let mut number_of = Vec::with_capacity(cells.combos.len());
+        // (cells that no column tells apart are of one combination, which is not listed)
+        for i in 0..cells.combos.len().max(1) {
+            let combo = cells.combos.get(i).unwrap_or_default();
+            let next = u32::try_from(numbers.len()).ok()?;
+            let key = key(&|_, p| combo.get(p).copied().unwrap_or(0));
+            number_of.push(*numbers.entry(key).or_insert(next));
+        }
+        // (the codes of stretches start from one)
+        let most = last.order.iter().max().map_or(0, |c| *c as usize);
+        let mut place = vec![u32::MAX; most.saturating_add(1)];
+        for (p, code) in (0u32..).zip(last.order.iter()) {
+            if let Some(slot) = place.get_mut(*code as usize) {
+                *slot = p;
+            }
+        }
+        let mut held: Vec<(u32, u32, u32)> = Vec::new();
+        let (mut work, mut codes) = (super::numbered::Work::default(), vec![0u32; by.columns()]);
+        for g in 0..by.groups() {
+            by.codes(g, &mut work, &mut codes);
+            let at = codes.get(listed).and_then(|c| place.get(*c as usize)).copied();
+            let key = key(&|k, _| codes.get(k).copied().unwrap_or(0));
+            if let (Some(p), Some(k)) = (at.filter(|p| *p != u32::MAX), numbers.get(&key)) {
+                held.push((*k, p, u32::try_from(g).ok()?));
+            }
+        }
+        super::scan::pool::sort(&mut held);
+        let from = |k: u32| u32::try_from(held.partition_point(|x| x.0 < k)).unwrap_or(u32::MAX);
+        let of = number_of
+            .into_iter()
+            .map(|k| (from(k), from(k.saturating_add(1))));
+        Some(ByPlace {
+            of: of.collect(),
+            held,
+        })
+    }
+
+    /// The groups of the combination `own`, each with its place, ascending.
+    fn groups(&self, own: usize) -> &[(u32, u32, u32)] {
+        let (a, b) = self.of.get(own).copied().unwrap_or((0, 0));
+        self.held.get(a as usize..b as usize).unwrap_or_default()
+    }
+}
+
+impl Engine<'_, '_> {
+    /// `agg(c)` under `fc` in each cell of `cells`; `None`: not from one scan.
+    pub(in crate::preview::general) fn listed_agg(
+        &mut self,
+        agg: Agg,
+        c: ColId,
+        fc: &FCtx,
+        cells: &Told<'_>,
+    ) -> Result<Option<Vec<V>>, Fail> {
+        let Some(((last, of), more)) = cells.lists.split_last() else {
+            return Ok(None);
+        };
+        let t = self.col_table(c)?;
+        let mut cols = cells.by.clone();
+        let mut fc = fc.child();
+        for (l, of) in &cells.lists {
+            // (a row of several values of the list would be added several times)
+            if self.group_lut(&fc, t, l.col)?.is_none() {
+                return Ok(None);
+            }
+            cols.push(l.col);
+            if let Some(f) = self.few_listed(l, of)? {
+                fc.filters.push(f);
+            }
+        }
+        let many = cells.combos.len().max(1).saturating_mul(last.order.len()) > CACHED;
+        let stretches = match many && more.is_empty() {
+            true => last.stretches(of.iter().copied()),
+            false => None,
+        };
+        let by_stretch = match &stretches {
+            Some(s) => self.plan_by((agg, c), &fc, &cols, &s.of_code, s.lists.order.len())?,
+            None => None,
+        };
+        let (last, plan) = match (&stretches, by_stretch) {
+            (Some(s), Some(plan)) => {
+                #[cfg(test)]
+                STRETCHED.with(|n| n.set(n.get().saturating_add(1)));
+                (&s.lists, plan)
+            }
+            _ => match self.grouped_plan((agg, c), &fc, &cols, false)? {
+                Some(plan) => (*last, plan),
+                None => return Ok(None),
+            },
+        };
+        let acc = &plan.entry.acc;
+        // (made for each group alone: those of several do not add)
+        if matches!(acc, Acc::Values(_) | Acc::Numbers(..)) {
+            return Ok(None);
+        }
+        let exact = more.is_empty()
+            && matches!(
+                acc,
+                Acc::Rows(_) | Acc::Blanks(_) | Acc::Cur(_) | Acc::Int(_) | Acc::Real(..)
+            );
+        let carried = Total::carries(agg, acc);
+        let n = cells.own.len();
+        let _held = self.charge_bytes(
+            &|| format!("the lists of values of {n} cells"),
+            n.saturating_mul(std::mem::size_of::<V>().saturating_add(12)),
+        )?;
+        let at = |v: &[u32], i: usize| v.get(i).copied().unwrap_or(0);
+        // the cells of one combination together, those that start alike and go further next to one another
+        let mut order: Vec<(u32, Run, u32)> = (0..n)
+            .map(|i| {
+                let runs = last.runs_of(at(of, i) as usize);
+                let run = runs.first().copied().unwrap_or((0, 0));
+                (at(&cells.own, i), run, u32::try_from(i).unwrap_or(u32::MAX))
+            })
+            .collect();
+        order.sort_unstable();
+        let mut out = vec![V::Blank; n];
+        let mut combo: Vec<u32> = Vec::with_capacity(cols.len());
+        let by_place = match more.is_empty() {
+            true => ByPlace::of(&plan, cells, last),
+            false => None,
+        };
+        let _places = self.charge_bytes(
+            &|| "the groups of a scan in the order of a list of values".to_string(),
+            by_place.as_ref().map_or(0, |b| {
+                b.held
+                    .len()
+                    .saturating_mul(12)
+                    .saturating_add(b.of.len().saturating_mul(8))
+            }),
+        )?;
+        // the groups there are, each with its place
+        let mut groups: Vec<(u32, usize)> = Vec::new();
+        let mut sums: Vec<Total> = Vec::new();
+        let mut buf: Vec<usize> = Vec::new();
+        for of_one in order.chunk_by(|a, b| a.0 == b.0) {
+            let Some((own, ..)) = of_one.first() else { continue };
+            combo.clear();
+            combo.extend_from_slice(cells.combos.get(*own as usize).unwrap_or_default());
+            let width = combo.len();
+            let runs_of = |i: u32| last.runs_of(at(of, i as usize) as usize);
+            let from = of_one
+                .iter()
+                .filter_map(|x| runs_of(x.2).first())
+                .map(|r| r.0)
+                .min();
+            let to = of_one
+                .iter()
+                .filter_map(|x| runs_of(x.2).last())
+                .map(|r| r.1)
+                .max();
+            let (Some(from), Some(to)) = (from, to) else {
+                continue;
+            };
+            let codes = last.order.get(from as usize..to as usize).unwrap_or_default();
+            // the lists besides the last tell more columns: the groups are theirs, cell by cell
+            if !more.is_empty() {
+                for (.., i) in of_one {
+                    buf.clear();
+                    let mut left: Vec<Vec<u32>> = Vec::with_capacity(more.len());
+                    for (l, of) in more {
+                        left.push(l.codes(at(of, *i as usize) as usize).collect());
+                    }
+                    let each = left.iter().fold(1usize, |k, l| k.saturating_mul(l.len()));
+                    let own: Vec<u32> = last.codes(at(of, *i as usize) as usize).collect();
+                    self.tick(each.saturating_mul(own.len()))?;
+                    for mut k in 0..each {
+                        combo.truncate(width);
+                        for l in &left {
+                            let len = l.len().max(1);
+                            combo.push(at(l, k.checked_rem(len).unwrap_or(0)));
+                            k = k.checked_div(len).unwrap_or(0);
+                        }
+                        combo.push(0);
+                        for code in &own {
+                            if let Some(x) = combo.last_mut() {
+                                *x = *code;
+                            }
+                            buf.extend(plan.group_of(&combo));
+                        }
+                    }
+                    let v = self.groups_value(agg, c, &plan, carried, &mut buf)?;
+                    if let Some(slot) = out.get_mut(*i as usize) {
+                        *slot = v;
+                    }
+                }
+                continue;
+            }
+            groups.clear();
+            match &by_place {
+                Some(b) => {
+                    let own = b.groups(*own as usize).iter();
+                    let within = own.filter(|(_, p, _)| *p >= from && *p < to);
+                    groups.extend(within.map(|(_, p, g)| (*p, *g as usize)));
+                    self.tick(groups.len().saturating_add(1))?;
+                }
+                None => {
+                    self.tick(codes.len())?;
+                    combo.push(0);
+                    for (p, code) in (from..).zip(codes) {
+                        if let Some(x) = combo.last_mut() {
+                            *x = *code;
+                        }
+                        groups.extend(plan.group_of(&combo).map(|g| (p, g)));
+                    }
+                }
+            }
+            // (where the groups from a place on begin: a group for every place, or those there are)
+            let every = groups.len() == codes.len();
+            let place = |p: u32| match every {
+                true => p.saturating_sub(from) as usize,
+                false => groups.partition_point(|(x, _)| *x < p),
+            };
+            if exact {
+                sums.clear();
+                let mut sum = Total::new(acc);
+                sums.push(sum.clone());
+                for (_, g) in &groups {
+                    sum.add(agg, acc, *g);
+                    sums.push(sum.clone());
+                }
+            }
+            let mut last_made: Option<(Run, V)> = None;
+            let mut grown: Option<(Run, Total)> = None;
+            for (.., i) in of_one {
+                let runs = runs_of(*i);
+                if let ([r], Some((run, v))) = (runs, &last_made)
+                    && r == run
+                {
+                    if let Some(slot) = out.get_mut(*i as usize) {
+                        *slot = v.clone();
+                    }
+                    continue;
+                }
+                let v = if exact {
+                    let mut sum = Total::new(acc);
+                    for r in runs {
+                        if let (Some(a), Some(b)) = (sums.get(place(r.0)), sums.get(place(r.1))) {
+                            sum.add_between(a, b);
+                        }
+                    }
+                    self.total_value(&sum, agg, c, &plan.d, acc)?
+                } else if let ([r], true) = (runs, carried) {
+                    let (start, mut sum) = match grown.take() {
+                        Some((run, sum)) if run.0 == r.0 && run.1 <= r.1 => (run.1, sum),
+                        _ => (r.0, Total::new(acc)),
+                    };
+                    let new = groups.get(place(start)..place(r.1)).unwrap_or_default();
+                    self.tick(new.len())?;
+                    for (_, g) in new {
+                        sum.add(agg, acc, *g);
+                    }
+                    let v = self.total_value(&sum, agg, c, &plan.d, acc)?;
+                    grown = Some((*r, sum));
+                    v
+                } else {
+                    buf.clear();
+                    for r in runs {
+                        let own = groups.get(place(r.0)..place(r.1)).unwrap_or_default();
+                        buf.extend(own.iter().map(|(_, g)| *g));
+                    }
+                    self.tick(buf.len())?;
+                    self.groups_value(agg, c, &plan, carried, &mut buf)?
+                };
+                if let [r] = runs {
+                    last_made = Some((*r, v.clone()));
+                }
+                if let Some(slot) = out.get_mut(*i as usize) {
+                    *slot = v;
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// [`Engine::grouped_plan`] with the last of `groups` read by the number that `of_code` gives each of its codes, `most` the
+    /// largest; `None` too where a row leads to several values of a column.
+    fn plan_by(
+        &mut self,
+        (agg, c): (Agg, ColId),
+        fc: &FCtx,
+        groups: &[ColId],
+        of_code: &[u32],
+        most: usize,
+    ) -> Result<Option<super::VecPlan>, Fail> {
+        let t = self.col_table(c)?;
+        let (n, d) = (self.rows(t)?, self.col(c)?);
+        let mut read = self.read_through(fc, t, groups)?;
+        let listed = groups.len().saturating_sub(1);
+        let Some(at) = read.pos.iter().position(|p| *p == listed) else {
+            return Ok(None);
+        };
+        let Some((_, l)) = read.keys.get_mut(at).filter(|_| read.fanned.is_empty()) else {
+            return Ok(None);
+        };
+        let number = |code: &u32| of_code.get(*code as usize).copied().unwrap_or(0);
+        let map: Vec<u32> = match l.map_codes() {
+            Some(codes) => codes.iter().map(number).collect(),
+            None => of_code.to_vec(),
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(of_code, &mut h);
+        *l = std::sync::Arc::new(super::Lut {
+            col: l.reads(),
+            map: Some(map.into()),
+            card: most.saturating_add(1),
+            ids: None,
+            fp: std::hash::Hasher::finish(&h) | 1,
+            one_each: Default::default(),
+        });
+        let entry = self.entry(agg, c, &d, t, n, fc, read.base.filters, &read.keys)?;
+        Ok(entry.map(|entry| super::VecPlan {
+            agg,
+            c,
+            d,
+            entry,
+            pos: read.pos,
+        }))
+    }
+
+    /// `agg(c)` of the groups `of` of `plan` together.
+    fn groups_value(
+        &mut self,
+        agg: Agg,
+        c: ColId,
+        plan: &super::VecPlan,
+        carried: bool,
+        of: &mut [usize],
+    ) -> Result<V, Fail> {
+        of.sort_unstable();
+        if !carried || of.len() < 2 {
+            return self.fold(agg, c, &plan.d, &plan.entry, of);
+        }
+        let mut sum = Total::new(&plan.entry.acc);
+        for g in of.iter() {
+            sum.add(agg, &plan.entry.acc, *g);
+        }
+        self.total_value(&sum, agg, c, &plan.d, &plan.entry.acc)
+    }
+
+    /// The filter on the values of `l` that some of the cells' lists `of` hold, when these are few: the scan reads
+    /// their rows alone.
+    fn few_listed(&mut self, l: &Lists, of: &[u32]) -> Result<Option<super::super::Filter>, Fail> {
+        let mut used = vec![false; l.len()];
+        for k in of {
+            if let Some(u) = used.get_mut(*k as usize) {
+                *u = true;
+            }
+        }
+        // (where each run begins and ends, then whether a place is within one)
+        let mut ends = vec![0i64; l.order.len().saturating_add(1)];
+        for (k, _) in used.iter().enumerate().filter(|(_, u)| **u) {
+            for r in l.runs_of(k) {
+                if let Some(x) = ends.get_mut(r.0 as usize) {
+                    *x = x.saturating_add(1);
+                }
+                if let Some(x) = ends.get_mut(r.1 as usize) {
+                    *x = x.saturating_sub(1);
+                }
+            }
+        }
+        let mut open = 0i64;
+        let mut codes = Vec::new();
+        for (code, x) in l.order.iter().zip(&ends) {
+            open = open.saturating_add(*x);
+            if open > 0 {
+                codes.push(*code);
+            }
+        }
+        self.tick(l.order.len())?;
+        if codes.len().saturating_mul(4) >= l.order.len() {
+            return Ok(None);
+        }
+        self.codes_filter(l.col, &codes).map(Some)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times values that no list tells apart were put together.
+    pub(in crate::preview::general) static STRETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stretches_hold_what_the_lists_hold() {
+        let order: Vec<u32> = (0..40).rev().collect();
+        // (the last list is not asked for; one begins where another ends, one has two runs, one none)
+        let of: [&[Run]; 6] = [
+            &[(3, 12)],
+            &[(5, 20)],
+            &[(20, 31)],
+            &[(0, 3), (12, 14)],
+            &[(7, 7)],
+            &[(1, 2)],
+        ];
+        let mut first = vec![0u32];
+        let mut runs = Vec::new();
+        for r in of {
+            runs.extend_from_slice(r);
+            first.push(runs.len() as u32);
+        }
+        let l = Lists::new(0, Arc::new(order), (first, runs));
+        let s = l.stretches([0, 1, 2, 3, 4, 1].into_iter()).unwrap();
+        assert!(s.lists.order.len() < 12, "{:?}", s.lists.order);
+        for k in 0..5 {
+            let want: std::collections::BTreeSet<u32> = l.codes(k).collect();
+            let has: Vec<u32> = s.lists.codes(k).collect();
+            let got = (0u32..40)
+                .filter(|c| has.contains(&s.of_code[*c as usize]))
+                .collect();
+            assert_eq!(want, got, "list {k}");
+        }
+        assert!(
+            l.stretches([5].into_iter())
+                .is_some_and(|s| s.lists.order.len() == 1)
+        );
+    }
+}

@@ -419,6 +419,7 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         return Err((INVALID, format!("command {i} (`{id}`): {e}; no command ran")));
     }
     let mut session = Session::new();
+    refresh_cmd::say_how_far(&mut session);
     let opened = open_path.is_some();
     if let Some(path) = open_path {
         open(&mut session, path)?;
@@ -656,6 +657,7 @@ fn convert(args: &[String]) -> Result<u8, Failure> {
     params.insert("from".into(), json!(from));
     params.insert("to".into(), json!(to));
     let mut session = Session::new();
+    refresh_cmd::say_how_far(&mut session);
     let v = session
         .execute("file.convert", &Value::Object(params))
         .map_err(|e| (INVALID, files::explain(&[from, to], e)))?;

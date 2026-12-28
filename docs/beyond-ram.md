@@ -124,7 +124,7 @@ the dictionaries of the 10 M customers, and (8) the formula engine's tables of Q
   `dax.memory` reports them under `answers {kept, bytes, window_bytes}` (the last: the whole results kept for
   the windows a reader scrolls through, 256 MiB at most for a session, or a larger one alone, up to 1 GiB; the first to go
   under a memory limit).
-- `BICRAFT_SPILL_DIR`: where the backup's temporary file goes (default: the system's temporary
+- `BICRAFT_SPILL_DIR`: where the backup's temporary file goes, and those of a large save or refresh (default: the system's temporary
   folder). On Linux, a `/tmp` mounted as `tmpfs` lives in memory: point this at a disk folder.
 
 ### What it bounds
@@ -1232,8 +1232,10 @@ The same page with the static musl build, the container image's, in a container 
 
 ### Left
 
-- A refresh and an import hold the rows of one table at a time since 2026-12-24, but the encoded files of all until the part
-  is written ([G438](gaps-open.md#g438-a-save-and-a-refresh-hold-the-whole-datamodel-2026-12-23)).
+- A refresh and an import hold the rows of one table at a time since 2026-12-24, and no longer the encoded files nor the new part since
+  2026-12-28: large ones wait in a temporary file
+  ([pbix-package.md](formats/pbix-package.md#writes-that-do-not-hold-the-backup-bicraft_pbixmetadata_save-g438-2026-12-24)). The rows of the largest
+  table are still held whole ([G438](gaps-open.md#g438-a-save-and-a-refresh-hold-the-whole-datamodel-2026-12-23)).
 - What the allocator keeps, on Linux since 2026-12-24 with another allocator
   ([below](#what-the-allocator-keeps)).
 - The ranks of a text column (sorting 3 M customers by name) read its whole dictionary and take 8 bytes per

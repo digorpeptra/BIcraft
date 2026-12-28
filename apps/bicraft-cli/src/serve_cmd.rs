@@ -1257,12 +1257,22 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     // harnesses): with `--drain-on-stdin-close`, the end of standard input starts the same drain.
     if o.drain_on_stdin_close {
         let stdin_signal = Arc::clone(&signal);
-        std::thread::spawn(move || {
+        let stdin = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
             let mut buf = [0u8; 4096];
             let mut stdin = std::io::stdin().lock();
             while matches!(stdin.read(&mut buf), Ok(n) if n > 0) {}
             stdin_signal.raise();
         });
+        if let Err(e) = stdin {
+            say(
+                format,
+                "warn",
+                "start",
+                &format!(
+                    "bicraft serve: warning: the end of standard input is not watched ({e}): it starts no drain"
+                ),
+            );
+        }
     }
     signal.wait();
     say(

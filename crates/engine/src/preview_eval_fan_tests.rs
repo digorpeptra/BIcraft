@@ -275,6 +275,12 @@ const MEASURES: &[(&str, &str)] = &[
     ("Kept", "CALCULATE([Amt], Sales[Kind] = \"k1\")"),
     ("Worth", "SUMX(Sales, Sales[Qty] * Sales[Amount])"),
     ("Dear", "SUMX(FILTER(Sales, Sales[Amount] > 5), Sales[Qty])"),
+    ("Priced", "SUMX(Sales, IF(Sales[Qty] > 1, Sales[Amount], 0))"),
+    (
+        "Weighed",
+        "SUMX(FILTER(Sales, Sales[Qty] > 0), Sales[Weight] * Sales[Amount])",
+    ),
+    ("Each", "AVERAGEX(Sales, DIVIDE(Sales[Amount], Sales[Qty]))"),
     ("Dear too", "CALCULATE([Units], FILTER(Sales, Sales[Amount] > 5))"),
     ("Themed", "CALCULATE([Units], Panel[Theme] = \"h1\")"),
     (
@@ -696,6 +702,11 @@ fn a_top_n_filter_ranks_members_as_one_by_one() {
 /// `n` people of one sale each, who are in each of 20 panels `share` times in 100: the same ones as one in
 /// `sets` others, or their own.
 fn panels(n: u64, sets: u64, share: u64) -> Session {
+    panels_of(n, sets, share, 1)
+}
+
+/// [`panels`] of people of `each` sales, who live in a hundred cities when they have several.
+fn panels_of(n: u64, sets: u64, share: u64, each: u64) -> Session {
     let mut m = model(&mut Rng(1));
     (m.seg, m.roles) = (0, false);
     m.relationships[3]["cross_filter"] = json!("both");
@@ -712,9 +723,14 @@ fn panels(n: u64, sets: u64, share: u64) -> Session {
     for (t, cols) in &mut m.tables {
         for (c, _, values) in cols.iter_mut() {
             *values = match (*t, *c) {
-                ("Sales", "Person" | "Qty") | ("People", "Id") => (0..n).map(whole).collect(),
-                ("Sales", "Kind") => (0..n).map(|k| text(format!("k{}", k % 7))).collect(),
-                ("Sales", _) | ("People", _) => vec![CellValue::Null; n as usize],
+                ("Sales", "Person") => (0..n * each).map(|k| whole(k % n)).collect(),
+                ("People", "Id") => (0..n).map(whole).collect(),
+                ("Sales", "Qty") => (0..n * each).map(whole).collect(),
+                ("Sales", "Kind") => (0..n * each).map(|k| text(format!("k{}", k % 7))).collect(),
+                ("People", "City") if each > 1 => (0..n).map(|k| text(format!("c{}", k % 100))).collect(),
+                ("People", "Age") if each > 1 => (0..n).map(|k| whole(20 + k % 5)).collect(),
+                ("Sales", _) => vec![CellValue::Null; (n * each) as usize],
+                ("People", _) => vec![CellValue::Null; n as usize],
                 ("Link", "Person") => links.0.clone(),
                 ("Link", "Panel") => links.1.clone(),
                 ("Link", _) => vec![CellValue::Null; links.0.len()],
@@ -766,6 +782,42 @@ fn rows_with_a_group_each_are_added_to_their_members() {
             // (two panels alone: few sets of them, each with many sales)
             let few = filter.contains("Panel");
             assert_eq!(fan::rows_added() > before, !few, "{q}");
+        }
+    }
+}
+
+/// People of several sales by columns that their key alone leads to, their panels among them: the sales are added
+/// up by person, then each person's to the cells they are in. Not when the filters leave fewer sales than there
+/// are people.
+#[test]
+fn rows_of_a_key_are_added_up_before_they_are_dealt_out() {
+    let by_key = || fan::BY_KEY.with(std::cell::Cell::get);
+    let cities: Vec<String> = (3..13).map(|c| format!("\"c{c}\"")).collect();
+    let tenth = format!("TREATAS({{{}}}, People[City]), ", cities.join(", "));
+    for (people, each) in [(3_000, 6), (900, 20)] {
+        let mut s = panels_of(people, u64::MAX, 10, each);
+        let by = "Panel[Name], People[Age], People[City]";
+        for (filter, one_in) in [
+            ("", 1),
+            ("TREATAS({\"k1\", \"k4\"}, Sales[Kind]), ", 4),
+            ("TREATAS({\"c3\", \"c7\", \"c8\"}, People[City]), ", 34),
+            (tenth.as_str(), 11),
+        ] {
+            for value in ["[Units]", "COUNTROWS(Sales)", "AVERAGE(Sales[Qty])"] {
+                let q = format!("EVALUATE SUMMARIZECOLUMNS({by}, {filter}\"x\", {value}) ORDER BY {by}");
+                let reference = evaluate(&mut s, &q, false);
+                run(&mut s, "dax.clear_cache", json!({}));
+                let (before, added) = (by_key(), fan::rows_added());
+                let got = evaluate(&mut s, &q, true);
+                assert!(
+                    agree(&reference, &got, true, 1.0),
+                    "{q} {:?}",
+                    apart(&reference, &got, 1.0)
+                );
+                let many = each > one_in;
+                assert_eq!(by_key() > before, many, "{people} {q}");
+                assert_eq!(fan::rows_added() > added, !many, "{people} {q}");
+            }
         }
     }
 }

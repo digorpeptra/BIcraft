@@ -32,6 +32,7 @@ Producers may add fields; consumers ignore unknown fields. All names are as in t
   "dax_queries": { "generation": 3, "tabs": [ { "name": "Query 1", "text": "EVALUATE …" } ], "default_tab": "Query 1" | null,
                    "saved_in": "project|session" },
   "last_command": { "id": "visual.add", "ok": true, "error": null, "at_ms": 1760363000000 },  // "dry": true after a preview or a check
+  "as_of": 46022,  // only when `view.set_as_of` set a day in the place of today: its serial number (a Gantt's today line)
   "model": null | {
     "name": "Sales", "culture": "fr-FR", "ignore_privacy_levels": false,
     "currency_format": "#,##0.00\" €\";-#,##0.00\" €\"",  // what the format string `Currency` stands for in the culture
@@ -73,6 +74,11 @@ Producers may add fields; consumers ignore unknown fields. All names are as in t
   }
 }
 ```
+
+`last_state: {"keep": true}` is there in a window that keeps what the report last showed (`view.kept`,
+[storage-engine.md](storage-engine.md#the-last-state-of-a-report-cratesenginesrcpreview_lastrs-2026-12-27-g936)). A visual's `data.kept: true` says that its rows
+are those an earlier session kept, `bound_kept: true` that its measure-bound values are: a later snapshot has them evaluated.
+Only `SnapshotLimits::last_state` brings them.
 
 `validation.pending` is true, and `model` and `report` null, when the snapshot leaves the checks to a
 later one (`SnapshotLimits::validate`: the desktop app shows a file's first page before it checks

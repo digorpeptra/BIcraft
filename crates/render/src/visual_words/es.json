@@ -471,7 +471,6 @@
   "the time scale takes ISO dates (2024-01-31)": "la escala `time` toma fechas ISO (2024-01-31)",
   "the x scale is a band (categories): give `category` or a category's text, or make spec.x.scale linear or time": "la escala x es `band` (categorías): indique `category` o el texto de una categoría, o ponga spec.x.scale en `linear` o `time`",
   "the y scale is linear": "la escala y es `linear`",
-  "top or bottom": "`top` o `bottom`",
   "true or false is needed": "se necesita `true` o `false`",
   "true, false or \"percent\" (a 100 % stack)": "`true`, `false` o \"percent\" (apilado al 100 %)",
   "two colours are needed": "se necesitan dos colores",

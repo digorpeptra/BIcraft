@@ -22,8 +22,9 @@ pub(crate) mod sorting;
 mod user_hierarchy;
 
 pub use attribute::{
-    AttributeHierarchy, AttributeHierarchyOptions, build_attribute_hierarchy, build_attribute_hierarchy_with,
-    compare_values,
+    AttributeHierarchy, AttributeHierarchyOptions, are_numbers_alike, build_attribute_hierarchy,
+    build_attribute_hierarchy_with, build_ordered_hierarchy, build_text_hierarchy, compare_values,
+    number_members, text_places,
 };
 pub use collation::{Collation, EquivalenceKey, SortKey, Tailoring, TextEquivalence, TextStorage};
 pub use relationship::{RelationshipIndex, build_relationship_index};
@@ -225,16 +226,18 @@ pub fn encode_column(
         column.values.chunks(per_segment).collect()
     };
     for chunk in chunks {
-        let mut block = bitpack::pack(chunk, column.width).ok_or_else(|| {
-            let max = chunk.iter().copied().max().unwrap_or(0);
-            SystemTableError::ValueOverflow(i64::from(max))
-        })?;
         // The engine allocates room for one more value than it stores.
         let words = (chunk.len() + 1).div_ceil(per_word);
-        block.resize(words * 8, 0);
         let offset = idf.len() as u64;
+        idf.reserve_exact(words.saturating_add(1).saturating_mul(8));
         idf.extend_from_slice(&(words as u64).to_le_bytes());
-        idf.extend_from_slice(&block);
+        let end = idf.len().saturating_add(words.saturating_mul(8));
+        // (packed where they are written, not beside)
+        if !bitpack::pack_over(chunk, 0, column.width, &mut idf) {
+            let max = chunk.iter().copied().max().unwrap_or(0);
+            return Err(SystemTableError::ValueOverflow(i64::from(max)));
+        }
+        idf.resize(end, 0);
         objects.push(SegmentDataObject {
             primary: DataObject {
                 offset,

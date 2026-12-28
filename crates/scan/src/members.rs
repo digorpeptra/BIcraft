@@ -421,6 +421,110 @@ impl<'s, 'a> Members<'s, 'a> {
     }
 }
 
+/// The rows of `sel` by cell where no two of them have the same member (its column has a value for each row):
+/// a member is its row, met without being looked for.
+pub struct Alone<'s, 'a> {
+    sel: &'s Selection<'a>,
+    cells: Key<'a>,
+}
+
+impl<'s, 'a> Alone<'s, 'a> {
+    /// `None`: too many cells.
+    pub fn new(sel: &'s Selection<'a>, cells: Vec<KeyPart<'a>>) -> Option<Alone<'s, 'a>> {
+        Key::within(cells, CODES_32).map(|cells| Alone { sel, cells })
+    }
+
+    /// As [`Members::whole`], for shares of consecutive rows in place of the lanes and as many of them at most.
+    pub fn whole<L: Send>(
+        &self,
+        values: MemberValues<'_>,
+        make: impl Fn() -> L + Sync,
+        f: impl Fn(&mut L, usize, i64, u64) + Sync,
+    ) -> Option<Vec<L>> {
+        match values {
+            MemberValues::Rows => self.each(|_, _, _| None, make, |l, cell, _| f(l, cell, 0, 1)),
+            MemberValues::Affine {
+                col,
+                first,
+                base,
+                step,
+            } => self.each(ids_of(col), make, |l, cell, id| {
+                if id >= first {
+                    f(l, cell, base.wrapping_add(step.wrapping_mul(i64::from(id))), 1);
+                }
+            }),
+            MemberValues::Whole { col, values } => self.each(places_of(col), make, |l, cell, p| {
+                if let Some(x) = values.get(p as usize).filter(|x| **x != NONE) {
+                    f(l, cell, *x, 1);
+                }
+            }),
+        }
+    }
+
+    /// As [`Members::real`]: a member's value is its row's, nothing is added up.
+    pub fn real<L: Send>(
+        &self,
+        col: Col<'_>,
+        values: &[f64],
+        make: impl Fn() -> L + Sync,
+        f: impl Fn(&mut L, usize, f64, u64) + Sync,
+    ) -> Option<Vec<L>> {
+        self.each(places_of(col), make, |l, cell, p| {
+            if let Some(x) = values.get(p as usize).filter(|x| !x.is_nan()) {
+                f(l, cell, *x, 1);
+            }
+        })
+    }
+
+    /// `f(state, cell, what read gives)` of each selected row.
+    fn each<L: Send>(
+        &self,
+        read: impl Fn(usize, usize, &mut Vec<u32>) -> Option<()> + Sync,
+        make: impl Fn() -> L + Sync,
+        f: impl Fn(&mut L, usize, u32) + Sync,
+    ) -> Option<Vec<L>> {
+        let rows = self.sel.rows;
+        let by_cell = Plan::new(self.sel, &self.cells);
+        if by_cell.none {
+            return Some(Vec::new());
+        }
+        let tasks = match too_small(rows) {
+            true => 1,
+            false => Members::lanes(),
+        };
+        let share = rows
+            .div_ceil(MORSEL)
+            .div_ceil(tasks)
+            .max(1)
+            .saturating_mul(MORSEL);
+        pool::map(tasks, |task| {
+            let mut state = make();
+            let first = task.saturating_mul(share).min(rows);
+            let end = first.saturating_add(share).min(rows);
+            let (mut scr, mut values) = (Scratch::default(), Vec::new());
+            for at in (first..end).step_by(BLOCK) {
+                let len = BLOCK.min(end - at);
+                scr.ok.clear();
+                scr.ok.resize(len, false);
+                if by_cell.block(at, &mut scr.ok, &mut scr.preds) == 0 {
+                    continue;
+                }
+                by_cell.groups(at, len, &mut scr.keys, &mut scr.groups);
+                if read(at, len, &mut values).is_none() {
+                    values.clear();
+                    values.resize(len, 0);
+                }
+                for ((c, v), ok) in scr.groups.iter().zip(&values).zip(&scr.ok) {
+                    if *ok {
+                        f(&mut state, *c as usize, *v);
+                    }
+                }
+            }
+            state
+        })
+    }
+}
+
 /// Reads the data ids of a compressed column.
 fn ids_of(col: &Packed) -> impl Fn(usize, usize, &mut Vec<u32>) -> Option<()> + Sync + '_ {
     |start, len, out| {

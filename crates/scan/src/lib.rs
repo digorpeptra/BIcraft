@@ -36,40 +36,55 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::pool::Once as _;
+
+mod between;
+mod blocks_of;
 mod combined;
 pub mod count;
 mod counts;
 mod distinct;
+mod ends;
 pub mod exact;
+mod firstmet;
 mod grouped;
 mod idset;
 mod idtable;
 mod keep;
 pub mod lazy;
 mod members;
+mod onepass;
 mod ordered;
 mod packed;
 pub mod pool;
 mod reals;
 mod routed;
 mod sums;
+mod tuples;
 mod wide;
 
+pub use between::{Beside, rows_between};
+pub use blocks_of::{RowBlock, row_blocks};
 pub use combined::Combined;
 pub use counts::{ValueCounts, value_counts};
 pub use distinct::{distinct_bits, distinct_bits_bytes, distinct_lists, distinct_own, distinct_own_bytes};
-pub use exact::{Grid, RealSum, cut_by_cell};
+pub use ends::{END_BYTES, Ends, id_ends, rank_ends};
+pub use exact::{CellSums, Grid, RealSum};
+pub use firstmet::{Extents, FirstMet, Numbering, extents, first_met, follow, may_follow};
 pub use grouped::{GroupedValues, grouped_values, nth};
 pub use idset::IdSet;
 pub use idtable::IdTable;
-pub use keep::{Found, RowSet};
-pub use members::{MemberValues, Members, NONE as NO_MEMBER_VALUE};
+pub use keep::{ByValue, Found, RowSet, rows_of_groups};
+pub use members::{Alone, MemberValues, Members, NONE as NO_MEMBER_VALUE};
+pub use onepass::{Added, Cell, Fill, Kept, OnePass, Part, Total};
 pub use ordered::{FloatTotals, float_sums, float_sums_bytes};
-pub use packed::{Col, Ids, Packed, Run, SegData, SegStats, Segment};
+pub use packed::{Col, Ids, Packed, Run, SegData, SegStats, Segment, ZONE_ROWS};
 pub use reals::{REAL_BYTES, RealRange, RealValues, real_squares, real_sums, squares_bytes, squares_fit};
 pub use routed::{scan_routed, scan_routed_bytes};
 pub use sums::{IdValues, SumScan, Sums, ValueTable};
-use wide::{wide, wide_or};
+pub use tuples::{combination_bits, combination_counts, combination_counts_bytes, combinations_fit};
+pub use wide::wide;
+use wide::wide_or;
 
 /// Rows filtered at a time into a selection vector.
 const BLOCK: usize = 2048;
@@ -109,7 +124,7 @@ fn rows_measured(t: &std::sync::OnceLock<usize>) -> usize {
     if t.get().is_none() && pool::is_inside() {
         return ROWS_PER_THREAD;
     }
-    *t.get_or_init(|| {
+    *t.once(|| {
         env_rows("BICRAFT_SCAN_ROWS_PER_THREAD").unwrap_or_else(|| {
             let rt = usize::try_from(pool::wake_round_trip_ns()).unwrap_or(usize::MAX);
             rt.checked_next_power_of_two()
@@ -122,7 +137,7 @@ fn rows_measured(t: &std::sync::OnceLock<usize>) -> usize {
 /// Whether a scan of `rows` rows is too small to run in parallel (no pool needed to tell).
 fn too_small(rows: usize) -> bool {
     static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    rows < *T.get_or_init(|| env_rows("BICRAFT_SCAN_PARALLEL_MIN_ROWS").unwrap_or(PARALLEL_MIN_ROWS))
+    rows < *T.once(|| env_rows("BICRAFT_SCAN_PARALLEL_MIN_ROWS").unwrap_or(PARALLEL_MIN_ROWS))
 }
 
 /// Rows per worker of the cheapest loops (`mask`, `rows`: one predicate lookup per row, ~2 G rows
@@ -252,6 +267,10 @@ struct PlanPred<'a> {
     /// The range is a small part of the ids: the few rows to keep are looked for in the packed words
     /// first ([`Packed::few_within`]).
     rare: bool,
+    /// The ids allowed, two or some more, far from one another in a large column: each is looked for so.
+    few: Vec<u32>,
+    /// How many codes or ids the table allows.
+    count: usize,
     /// Segments of a compressed column where no row can be allowed: their statistics' id range
     /// holds no allowed id.
     dead: Vec<bool>,
@@ -290,7 +309,11 @@ pub fn word_of(ok: &[bool]) -> u64 {
     let mut bits = 0u64;
     for (i, e) in eights.iter().enumerate() {
         // (the product brings the low bit of each of the eight bytes to the top one)
-        let byte = u64::from_le_bytes(e.map(u8::from)).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        let [a, b, c, d, e, f, g, h] = *e;
+        let e = [
+            a as u8, b as u8, c as u8, d as u8, e as u8, f as u8, g as u8, h as u8,
+        ];
+        let byte = u64::from_le_bytes(e).wrapping_mul(0x0102_0408_1020_4080) >> 56;
         bits |= byte << (8 * i);
     }
     for (i, x) in (8 * eights.len()..).zip(rest) {
@@ -351,7 +374,10 @@ fn list_words(words: impl Iterator<Item = (u32, u64)>, rows: &mut [u32]) {
         for (first, byte) in (first..).step_by(8).zip(bits.to_le_bytes()) {
             if let Some(to) = rows.get_mut(n..).and_then(<[u32]>::first_chunk_mut::<8>) {
                 let places = PLACES.get(usize::from(byte)).copied().unwrap_or(0);
-                *to = places.to_le_bytes().map(|p| first + u32::from(p));
+                // (a loop: `map` of an array is a call here, a value at a time)
+                for (to, p) in to.iter_mut().zip(places.to_le_bytes()) {
+                    *to = first + u32::from(p);
+                }
             }
             n += byte.count_ones() as usize;
         }
@@ -380,6 +406,8 @@ fn test_each(ok: &mut [bool], codes: &[u32], table: &[bool], bits: &[u32]) {
         32 => test_bits::<32>(ok, codes, table, bits),
         128 => test_bits::<128>(ok, codes, table, bits),
         2048 => test_bits::<2048>(ok, codes, table, bits),
+        FAR_BITS => test_bits::<FAR_BITS>(ok, codes, table, bits),
+        FARTHER_BITS => test_bits::<FARTHER_BITS>(ok, codes, table, bits),
         _ => test_table(ok, codes, table),
     }
 }
@@ -419,17 +447,25 @@ fn test_table(ok: &mut [bool], codes: &[u32], table: &[bool]) {
 
 /// A table of allowed codes or ids as bits, in as many words as [`test_each`] has a loop for (none: it
 /// reads the table itself).
-fn in_bits(table: &[bool]) -> Vec<u32> {
-    let words = [2usize, 32, 128, 2048]
+fn in_bits(table: &Allowed, len: usize) -> Vec<u32> {
+    let words = [2usize, 32, 128, 2048, FAR_BITS, FARTHER_BITS]
         .into_iter()
-        .find(|n| table.len() <= n * 32);
+        .find(|n| len <= n * 32);
     let Some(n) = words else {
         return Vec::new();
     };
-    let mut bits: Vec<u32> = table.chunks(32).map(|t| word_of(t) as u32).collect();
+    let mut bits = Vec::with_capacity(n);
+    for w in &table.words {
+        bits.extend([*w as u32, (*w >> 32) as u32]);
+    }
     bits.resize(n, 0);
     bits
 }
+
+/// Words of the tables of bits of columns of up to two million values, and eight: eight times smaller than
+/// the tables they stand for, which no longer fit the caches near the processor.
+const FAR_BITS: usize = 1 << 16;
+const FARTHER_BITS: usize = 1 << 18;
 
 /// A table of allowed codes or ids as bits, and the allowed ones before each word (a prefix sum):
 /// tells in constant time whether a range of them holds one.
@@ -438,9 +474,41 @@ struct Allowed {
     before: Vec<u64>,
 }
 
+/// Slots added up in the time a word of [`Allowed`] is made.
+const WORD_COST: usize = 4;
+
 impl Allowed {
     fn new(t: &[bool]) -> Allowed {
-        let words: Vec<u64> = t.chunks(64).map(word_of).collect();
+        // (by several threads for a column of millions of values)
+        let mut words = vec![0u64; t.len().div_ceil(64)];
+        let fill = |from: usize, out: &mut [u64]| {
+            let of = t.get(from.saturating_mul(64)..).unwrap_or(&[]);
+            for (o, t) in out.iter_mut().zip(of.chunks(64)) {
+                *o = word_of(t);
+            }
+        };
+        // (a failed worker: all of them again on this thread)
+        if pool::parts(&mut words, WORD_COST, fill).is_none() {
+            fill(0, &mut words);
+        }
+        Allowed::of_words(words)
+    }
+
+    /// The table of `len` ids that allows the few `ids`, and what [`Allowed::new`] makes of it.
+    fn of_few(ids: &[u32], len: usize) -> (Vec<bool>, Allowed) {
+        let mut table = vec![false; len];
+        let mut words = vec![0u64; len.div_ceil(64)];
+        for id in ids {
+            let at = *id as usize;
+            if let (Some(t), Some(w)) = (table.get_mut(at), words.get_mut(at / 64)) {
+                *t = true;
+                *w |= 1 << (at % 64);
+            }
+        }
+        (table, Allowed::of_words(words))
+    }
+
+    fn of_words(words: Vec<u64>) -> Allowed {
         let mut before = Vec::with_capacity(words.len().saturating_add(1));
         let mut n = 0u64;
         before.push(0);
@@ -503,11 +571,125 @@ fn by_id<T: Copy + Default + Send>(column: &Packed, f: impl Fn(u32) -> T + Sync)
 /// The places of the data ids of `column` whose code is allowed. The codes are tested as a range or as bits, not
 /// in the table of `codes`: a column of millions of values has as many entries, met in no order.
 fn allowed_ids(column: &Packed, codes: &[bool]) -> Vec<bool> {
+    // (ids in the order of the codes: the same table, some places further)
+    if let Some(first) = column.in_order()
+        && let Some((blank, codes)) = codes.split_first()
+    {
+        column.number();
+        let mut table = vec![*blank; column.lut().len()];
+        let after = table.get_mut(first..).unwrap_or(&mut []);
+        let (told, others) = after.split_at_mut(codes.len().min(after.len()));
+        told.copy_from_slice(codes.get(..told.len()).unwrap_or(&[]));
+        // (codes past the table are not allowed)
+        others.fill(false);
+        return table;
+    }
     let codes = Allowed::new(codes);
     match codes.range() {
         Some((lo, hi)) => by_id(column, |c| c.wrapping_sub(lo) <= hi - lo),
         None => by_id(column, |c| codes.has(c)),
     }
+}
+
+/// Fewest values of a column for a few of them to be looked for one by one: the tables of a smaller one are
+/// made as fast.
+const MANY_CODES: usize = if cfg!(test) { 24 } else { 1 << 16 };
+/// Most codes looked for so.
+const FEW_CODES: usize = 16;
+/// Most ids looked for in the packed words one after the other: past them, a block is unpacked once as fast.
+const FEW_LOOKED_FOR: usize = 4;
+
+/// The places of the data ids of `column` whose code is allowed, ascending, when they are a few of many: found
+/// without a table of every id. `None`: they are not, or the blank is one, which several ids may stand for.
+fn few_ids(column: &Packed, codes: &[bool]) -> Option<Vec<u32>> {
+    if codes.len() < MANY_CODES || codes.first() == Some(&true) {
+        return None;
+    }
+    let few = positions(codes, |ok| *ok)?;
+    let (Some(lo), Some(hi)) = (few.first().copied(), few.last().copied()) else {
+        return Some(Vec::new());
+    };
+    column.number();
+    if let Some(first) = column.in_order() {
+        // (codes past the ids: none)
+        let place = |c: u32| u32::try_from(first).ok()?.checked_add(c.checked_sub(1)?);
+        let places: Option<Vec<u32>> = few.into_iter().map(place).collect();
+        let held = |p: &u32| (*p as usize) < column.places();
+        return Some(places?.into_iter().filter(held).collect());
+    }
+    let rising: Option<Vec<Option<u32>>> = few.iter().map(|c| column.place_among_rising(*c)).collect();
+    if let Some(places) = rising {
+        return Some(places.into_iter().flatten().collect());
+    }
+    let span = hi - lo;
+    positions(column.lut(), |c| {
+        c.wrapping_sub(lo) <= span && few.binary_search(c).is_ok()
+    })
+}
+
+/// Where `is` holds in `all`, ascending, when at most [`FEW_CODES`] times.
+fn positions<T: Sync>(all: &[T], is: impl Fn(&T) -> bool + Sync) -> Option<Vec<u32>> {
+    const PIECE: usize = 1 << 18;
+    let piece = |i: usize| {
+        let from = i.saturating_mul(PIECE);
+        let of = all
+            .get(from..from.saturating_add(PIECE).min(all.len()))
+            .unwrap_or(&[]);
+        let mut found = Vec::new();
+        for (at, some) in (from..).step_by(64).zip(of.chunks(64)) {
+            // (most hold none: tested together)
+            if some.iter().fold(false, |any, x| any | is(x)) {
+                let held = (at..).zip(some).filter(|(_, x)| is(x));
+                found.extend(held.filter_map(|(i, _)| u32::try_from(i).ok()));
+            }
+            if found.len() > FEW_CODES {
+                break;
+            }
+        }
+        found
+    };
+    let pieces = all.len().div_ceil(PIECE);
+    let found = match pieces {
+        0 | 1 => piece(0),
+        _ => pool::map(pieces, piece)?.concat(),
+    };
+    (found.len() <= FEW_CODES).then_some(found)
+}
+
+/// The rows of `start..start + len` that hold one of `ids`, as offsets, ascending, in `rows`, by looking for
+/// each ([`Packed::few_within`]); `None`: some is not looked for so.
+fn few_among(
+    column: &Packed,
+    start: usize,
+    len: usize,
+    ids: &[u32],
+    some: &mut Vec<u32>,
+    rows: &mut Vec<u32>,
+) -> Option<()> {
+    rows.clear();
+    for id in ids {
+        column.few_within(start, len, (*id, *id), some)?;
+        rows.extend_from_slice(some);
+    }
+    rows.sort_unstable();
+    Some(())
+}
+
+/// Which of `values` lie between `lo` and `hi`, both included, into `out`; `false`: one of them is a NaN, which has no
+/// place (`out` is then unspecified).
+pub fn within(values: &[f64], (lo, hi): (f64, f64), out: &mut [bool]) -> bool {
+    let nans = wide(
+        #[inline(always)]
+        || {
+            let mut nans = 0u8;
+            for (o, x) in out.iter_mut().zip(values) {
+                *o = (*x >= lo) & (*x <= hi);
+                nans |= u8::from(x.is_nan());
+            }
+            nans
+        },
+    );
+    nans == 0
 }
 
 /// `f` of the code of each row of `column`, in parallel.
@@ -590,6 +772,46 @@ fn look_up_keys<const K: usize>(keys: [Lookup<'_>; K], out: &mut Vec<u32>) -> bo
     }
 }
 
+/// Fewest rows of a table whose filters are ordered by what they keep of some of its rows: reading these
+/// costs more than it spares on a small one. (Few in this crate's tests.)
+const SAMPLED_FROM: usize = if cfg!(test) { 1 << 16 } else { 1 << 20 };
+/// The rows read for that: so many places of the table, and rows at each.
+const SAMPLES: usize = 16;
+const SAMPLE_ROWS: usize = 64;
+
+impl PlanPred<'_> {
+    /// Whether the statistics of its column say that it keeps no row of the part `row` is in.
+    fn is_dead(&self, row: usize) -> bool {
+        let Read::Ids(pk) = self.col else {
+            return false;
+        };
+        let Some((si, first, _)) = pk.segment_at(row) else {
+            return false;
+        };
+        let z = row.saturating_sub(first) / packed::ZONE_ROWS;
+        let zone = self.dead_zones.get(si).and_then(|d| d.get(z));
+        self.dead.get(si) == Some(&true) || zone == Some(&true)
+    }
+
+    /// How many of some rows it keeps, taken all over a table of `rows` rows. (All of them for a column whose
+    /// segments are read when a scan needs them: none is read for this.)
+    fn kept_of_some(&self, rows: usize) -> usize {
+        if matches!(self.col, Read::Ids(pk) if pk.is_lazy()) {
+            return SAMPLES * SAMPLE_ROWS;
+        }
+        let mut buf = Vec::new();
+        let step = rows / SAMPLES;
+        let kept = (0..SAMPLES).map(|i| {
+            let some = self.col.block(i.saturating_mul(step), SAMPLE_ROWS, &mut buf);
+            let kept = some
+                .iter()
+                .filter(|c| self.table.get(**c as usize) == Some(&true));
+            kept.count()
+        });
+        kept.sum()
+    }
+}
+
 /// A [`Selection`] and a [`Key`] with their tables composed for the columns they read.
 struct Plan<'a> {
     none: bool,
@@ -604,8 +826,17 @@ struct Plan<'a> {
 
 impl<'a> Plan<'a> {
     fn new(sel: &Selection<'a>, key: &Key<'a>) -> Plan<'a> {
-        use std::borrow::Cow;
         count::scan();
+        Plan::made(sel, key)
+    }
+
+    /// The groups of `key` read beside another plan's, for the rows that one selects: no scan of its own.
+    fn beside(rows: usize, key: &Key<'a>) -> Plan<'a> {
+        Plan::made(&Selection::all(rows), key)
+    }
+
+    fn made(sel: &Selection<'a>, key: &Key<'a>) -> Plan<'a> {
+        use std::borrow::Cow;
         let kept = sel.kept.filter(|k| k.rows() == sel.rows);
         let (preds, masks) = match kept {
             Some(_) => (&[][..], Vec::new()),
@@ -618,17 +849,28 @@ impl<'a> Plan<'a> {
                     col: Read::Codes(c),
                     table: Cow::Borrowed(p.allowed),
                     range: Allowed::new(p.allowed).range(),
-                    bits: in_bits(p.allowed),
+                    bits: in_bits(&Allowed::new(p.allowed), p.allowed.len()),
                     rare: false,
+                    few: Vec::new(),
+                    count: kept_rows(p.allowed),
                     dead: Vec::new(),
                     dead_zones: Vec::new(),
                     folded: false,
                 },
                 Col::Packed(pk) => {
-                    let t = allowed_ids(pk, p.allowed);
+                    let (t, any, few) = match few_ids(pk, p.allowed) {
+                        Some(few) => {
+                            let (t, any) = Allowed::of_few(&few, pk.places());
+                            (t, any, few)
+                        }
+                        None => {
+                            let t = allowed_ids(pk, p.allowed);
+                            let any = Allowed::new(&t);
+                            (t, any, Vec::new())
+                        }
+                    };
                     // segment statistics and zone maps: skip what cannot match, whatever the
                     // width of the id range (a min-max skip index)
-                    let any = Allowed::new(&t);
                     let none = |lo: u32, hi: u32| {
                         let (lo, hi) = pk.places_within(lo, hi);
                         !any.any(lo, hi)
@@ -645,11 +887,16 @@ impl<'a> Plan<'a> {
                     PlanPred {
                         col: Read::Ids(pk),
                         range: any.range(),
-                        bits: in_bits(&t),
+                        bits: in_bits(&any, t.len()),
                         rare: pk.is_numbered()
                             && any.range().is_some_and(|(lo, hi)| {
                                 ((hi - lo) as usize).saturating_mul(packed::ALONE) < pk.places()
                             }),
+                        few: match few.len() {
+                            2..=FEW_LOOKED_FOR if pk.is_numbered() => few,
+                            _ => Vec::new(),
+                        },
+                        count: usize::try_from(any.count()).unwrap_or(usize::MAX),
                         table: Cow::Owned(t),
                         dead,
                         dead_zones,
@@ -658,18 +905,20 @@ impl<'a> Plan<'a> {
                 }
             })
             .collect::<Vec<PlanPred<'a>>>();
-        // the most selective first (PREWHERE-style): the fraction of its codes or ids allowed,
-        // then the fewest of them (a conjunction gives the same rows in any order)
-        let mut preds: Vec<(f64, usize, PlanPred<'a>)> = preds
+        // the most selective first (PREWHERE-style): the fraction of some rows it keeps, then that of its
+        // codes or ids allowed, then the fewest of them (a conjunction gives the same rows in any order)
+        let sampled = preds.len() > 1 && sel.rows >= SAMPLED_FROM;
+        let mut preds: Vec<(usize, f64, usize, PlanPred<'a>)> = preds
             .into_iter()
             .map(|p| {
                 let n = p.table.len();
-                let allowed = kept_rows(&p.table);
-                (allowed as f64 / n.max(1) as f64, n, p)
+                let allowed = p.count;
+                let some = if sampled { p.kept_of_some(sel.rows) } else { 0 };
+                (some, allowed as f64 / n.max(1) as f64, n, p)
             })
             .collect();
-        preds.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let preds: Vec<PlanPred<'a>> = preds.into_iter().map(|(_, _, p)| p).collect();
+        preds.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let preds: Vec<PlanPred<'a>> = preds.into_iter().map(|(.., p)| p).collect();
         let parts = key
             .parts
             .iter()
@@ -757,7 +1006,7 @@ impl<'a> Plan<'a> {
             if let Read::Ids(c) = p.col
                 && std::ptr::eq(c, *key)
                 // (few rows left: better listed by the predicate, then read alone)
-                && kept_rows(&p.table).saturating_mul(2 * FEW) >= p.table.len()
+                && p.count.saturating_mul(2 * FEW) >= p.table.len()
             {
                 for (g, keep) in table.to_mut().iter_mut().zip(p.table.iter()) {
                     if !*keep {
@@ -813,7 +1062,7 @@ impl<'a> Plan<'a> {
         }
         let left = self.tested(start, ok, bufs);
         if let Some(found) = self.found {
-            found.note(start, ok);
+            found.note(start, ok, left > 0);
         }
         left
     }
@@ -906,6 +1155,24 @@ impl<'a> Plan<'a> {
                 && kept == len
                 && let (Read::Ids(pk), Some(range)) = (col, p.range)
                 && pk.few_within(start, len, range, left).is_some()
+            {
+                ok.fill(false);
+                for r in left.iter() {
+                    if let Some(o) = ok.get_mut(*r as usize) {
+                        *o = true;
+                    }
+                }
+                kept = left.len();
+                if kept == 0 {
+                    return 0;
+                }
+                few = true;
+                continue;
+            }
+            if !p.few.is_empty()
+                && kept == len
+                && let Read::Ids(pk) = col
+                && few_among(pk, start, len, &p.few, buf, left).is_some()
             {
                 ok.fill(false);
                 for r in left.iter() {
@@ -1060,6 +1327,20 @@ impl<'a> Plan<'a> {
         true
     }
 
+    /// The group of the rows `start..end` when each key holds one value over them (rows in the order of their
+    /// days): `None`: they may be of several.
+    fn one_group(&self, start: usize, end: usize) -> Option<u32> {
+        let mut group = 0u32;
+        for (col, table, last) in &self.keys {
+            let Read::Ids(pk) = col else {
+                return None;
+            };
+            let id = pk.place_through(start, end)?;
+            group = group.wrapping_add(table.get(id as usize).copied().unwrap_or(*last));
+        }
+        Some(group)
+    }
+
     /// The group of row `row`.
     #[inline]
     fn group_of(&self, row: usize) -> usize {
@@ -1118,7 +1399,22 @@ impl Selection<'_> {
     fn filtered(&self) -> bool {
         !self.preds.is_empty() || !self.masks.is_empty() || self.kept.is_some()
     }
+
+    /// About how many rows a scan of it reads: those of the parts of its compressed columns whose statistics
+    /// say that they may hold a value allowed.
+    pub fn rows_read(&self) -> usize {
+        if self.none {
+            return 0;
+        }
+        let plan = Plan::made(self, &Key::single());
+        let alive = |start: &usize| !plan.preds.iter().any(|p| p.is_dead(*start));
+        let zones = (0..self.rows).step_by(READ_BY).filter(alive).count();
+        zones.saturating_mul(READ_BY).min(self.rows)
+    }
 }
+
+/// Rows of the parts [`Selection::rows_read`] looks at.
+const READ_BY: usize = 1 << 14;
 
 /// One grouping column: its code per row, mapped through `lut` when given (a code of the
 /// scanned column → the group column's code), with `card` group codes.
@@ -1242,9 +1538,18 @@ trait Values: Copy + Send + Sync {
     fn values<'b>(&'b self, start: usize, len: usize, buf: &'b mut Vec<u32>) -> &'b [u32];
     /// Those of the rows `start + r` for each `r` of `rows` (ascending, below `len`).
     fn gather(&self, start: usize, len: usize, rows: &[u32], out: &mut Vec<u32>);
+    /// Before a scan that reads most of the rows, on the thread that starts it.
+    fn ready(&self) {}
 }
 
 impl Values for Col<'_> {
+    /// (ids far apart are looked for once, not by each scan)
+    fn ready(&self) {
+        if let Col::Packed(p) = self {
+            p.number();
+        }
+    }
+
     #[inline]
     fn values<'b>(&'b self, start: usize, len: usize, buf: &'b mut Vec<u32>) -> &'b [u32] {
         self.block(start, len, buf)
@@ -1261,6 +1566,10 @@ impl Values for Col<'_> {
 struct DataIds<'a>(&'a Packed);
 
 impl Values for DataIds<'_> {
+    fn ready(&self) {
+        self.0.number();
+    }
+
     #[inline]
     fn values<'b>(&'b self, start: usize, len: usize, buf: &'b mut Vec<u32>) -> &'b [u32] {
         buf.resize(len, 0);
@@ -1387,6 +1696,37 @@ fn each_listed<W: Values>(
     None
 }
 
+/// Where one row in so many of a block is kept, or more, rows are counted without a list of those kept.
+const MARKED: usize = 4;
+
+/// Counts the rows of a block that the filters keep, by group.
+#[inline(never)]
+fn counted<S: Sink>(sel: &Plan<'_>, sink: &mut S, (start, len): (usize, usize), scr: &mut Scratch) {
+    let Scratch {
+        ok,
+        preds,
+        keys,
+        groups,
+        rows,
+        ..
+    } = scr;
+    ok.resize(len, false);
+    let kept = sel.block(start, ok, preds);
+    if kept == 0 {
+        return;
+    }
+    if kept.saturating_mul(MARKED) >= len {
+        sel.groups(start, len, keys, groups);
+        return sink.add_marked(groups, ok);
+    }
+    list_rows(ok, kept, rows);
+    keys.resize_with(keys.len().max(1), Vec::new);
+    if let Some(buf) = keys.first_mut() {
+        sel.groups_at(start, len, rows, buf, groups);
+    }
+    groups.iter().for_each(|g| sink.add_rows(*g as usize, 1));
+}
+
 /// Per-group state of one scan.
 pub trait Sink: Send + Sized {
     /// The selected row `row` of group `group`, whose aggregated code is `value` (0 without one).
@@ -1397,6 +1737,16 @@ pub trait Sink: Send + Sized {
     /// Whether [`Sink::add`] reads the row rather than the value (a radix-partitioned scan then
     /// routes the row).
     const NEEDS_ROW: bool = false;
+    /// Whether it counts rows, whatever their values: [`Sink::add_rows`] then takes several at once.
+    const COUNTS_ROWS: bool = false;
+    /// So many rows of group `group`, for a sink that counts them.
+    fn add_rows(&mut self, _group: usize, _rows: usize) {}
+    /// The rows of a block that `ok` keeps, each of the group `groups` gives it, for a sink that counts them.
+    fn add_marked(&mut self, _groups: &[u32], _ok: &[bool]) {}
+    /// Whether it takes the values of a block of one group together: [`Sink::add_values`].
+    const TAKES_BLOCKS: bool = false;
+    /// The values of a block of rows, all of group `group`.
+    fn add_values(&mut self, _group: usize, _values: &[u32]) {}
 }
 
 /// A sink whose groups can be split in ranges: one worker per range of groups, the ranges joined
@@ -1817,8 +2167,11 @@ pub fn set_threads(n: Option<usize>) {
 }
 
 /// [`set_threads`] for this thread, else `BICRAFT_SCAN_THREADS`, else the available
-/// parallelism.
+/// parallelism; one where the loops stay on this thread ([`pool::alone`]).
 pub fn configured_threads() -> usize {
+    if pool::is_alone() {
+        return 1;
+    }
     if let Some(n) = THREADS.with(std::cell::Cell::get) {
         return n;
     }
@@ -1847,6 +2200,9 @@ fn scan_in<S: Sink, const RANGE: bool, W: Values>(
     groups: usize,
     make: impl Fn() -> S + Sync,
 ) -> Option<S> {
+    if let Some(v) = values.filter(|_| distinct::reads_most(sel)) {
+        v.ready();
+    }
     let plan = Plan::new(sel, key);
     let states = morsels(
         sel.rows,
@@ -1856,6 +2212,41 @@ fn scan_in<S: Sink, const RANGE: bool, W: Values>(
             let mut at = start;
             while at < end {
                 let len = (end - at).min(BLOCK);
+                // (the rows of one group are counted together)
+                if S::COUNTS_ROWS
+                    && !plan.none
+                    && let Some(g) = plan.one_group(at, at.saturating_add(len))
+                {
+                    let kept = match plan.filtered() {
+                        true => {
+                            scr.ok.resize(len, false);
+                            plan.block(at, &mut scr.ok, &mut scr.preds)
+                        }
+                        false => len,
+                    };
+                    if let Some(g) = in_range::<RANGE>(g as usize, lo, groups) {
+                        sink.add_rows(g, kept);
+                    }
+                    at = at.saturating_add(len);
+                    continue;
+                }
+                if S::COUNTS_ROWS && !RANGE && !plan.none && plan.filtered() && !plan.keys.is_empty() {
+                    counted(&plan, sink, (at, len), scr);
+                    at = at.saturating_add(len);
+                    continue;
+                }
+                if S::TAKES_BLOCKS
+                    && !plan.none
+                    && !plan.filtered()
+                    && let Some(values) = &values
+                    && let Some(g) = plan.one_group(at, at.saturating_add(len))
+                {
+                    if let Some(g) = in_range::<RANGE>(g as usize, lo, groups) {
+                        sink.add_values(g, values.values(at, len, &mut scr.values));
+                    }
+                    at = at.saturating_add(len);
+                    continue;
+                }
                 each_selected(&plan, values, at, len, scr, |row, g, v| {
                     if let Some(g) = in_range::<RANGE>(g, lo, groups) {
                         sink.add(g, v, row);
@@ -2168,16 +2559,17 @@ pub fn rows(sel: &Selection<'_>, threads: usize) -> Vec<u32> {
         let end = start.saturating_add(chunk).min(n);
         let mut out = Vec::new();
         let mut ok = vec![false; BLOCK];
-        let mut bufs = Vec::new();
+        let (mut bufs, mut listed) = (Vec::new(), Vec::new());
         let mut at = start;
         while at < end {
             let len = (end - at).min(BLOCK);
             ok.resize(len, false);
-            sel.block(at, &mut ok, &mut bufs);
-            for (i, keep) in ok.iter().enumerate() {
-                if *keep && let Ok(r) = u32::try_from(at.wrapping_add(i)) {
-                    out.push(r);
-                }
+            let kept = sel.block(at, &mut ok, &mut bufs);
+            if kept > 0 {
+                list_rows(&ok, kept, &mut listed);
+                // (the numbers of the rows fit in 32 bits, as the list's do)
+                let from = u32::try_from(at).unwrap_or(u32::MAX);
+                out.extend(listed.iter().map(|r| from.saturating_add(*r)));
             }
             at = at.saturating_add(len);
         }
@@ -2190,6 +2582,45 @@ pub fn rows(sel: &Selection<'_>, threads: usize) -> Vec<u32> {
     // a failed worker: every chunk again on this thread (never a partial answer)
     pool::map(starts.len(), |i| starts.get(i).map_or_else(Vec::new, |s| one(*s)))
         .map_or_else(serial, |parts| pool::concat(&parts))
+}
+
+/// `block(state, first row, rows, len)` of each block of `len` rows that keeps some: the rows it keeps, as
+/// offsets from the first one, ascending. One state for each piece of the table a thread takes; they are
+/// returned in the order of the rows. `None`: a worker failed.
+pub fn kept_blocks<T: Default + Send>(
+    sel: &Selection<'_>,
+    threads: usize,
+    block: impl Fn(&mut T, usize, &[u32], usize) + Sync,
+) -> Option<Vec<T>> {
+    let n = sel.rows;
+    if sel.none {
+        return Some(Vec::new());
+    }
+    let threads = cheap_threads(n, threads);
+    let chunk = n.div_ceil(pieces(threads)).max(1).next_multiple_of(BLOCK);
+    let plan = Plan::new(sel, &Key::single());
+    let one = |i: usize| {
+        let start = i.saturating_mul(chunk);
+        let end = start.saturating_add(chunk).min(n);
+        let mut state = T::default();
+        let mut ok = vec![false; BLOCK];
+        let (mut bufs, mut listed) = (Vec::new(), Vec::new());
+        for at in (start..end).step_by(BLOCK) {
+            let len = (end - at).min(BLOCK);
+            ok.resize(len, false);
+            let kept = plan.block(at, &mut ok, &mut bufs);
+            if kept > 0 {
+                list_rows(&ok, kept, &mut listed);
+                block(&mut state, at, &listed, len);
+            }
+        }
+        state
+    };
+    let pieces = n.div_ceil(chunk);
+    match threads {
+        1 => Some((0..pieces).map(one).collect()),
+        _ => pool::map(pieces, one),
+    }
 }
 
 /// The first selected row of each group (`u32::MAX`: none), to list the groups in the order
@@ -2290,6 +2721,39 @@ impl Counts {
 }
 
 impl Sink for Counts {
+    const COUNTS_ROWS: bool = true;
+
+    fn add_rows(&mut self, group: usize, rows: usize) {
+        if let Some(c) = self.0.get_mut(group) {
+            *c = c.wrapping_add(rows as u64);
+        }
+    }
+
+    fn add_marked(&mut self, groups: &[u32], ok: &[bool]) {
+        // (rows that follow each other are often of one group, whose count waits for the one before: four in turn)
+        const TURNS: usize = 4;
+        const FEW: usize = 64;
+        if self.0.len() > FEW {
+            for (g, k) in groups.iter().zip(ok) {
+                if let Some(n) = self.0.get_mut(*g as usize) {
+                    *n = n.wrapping_add(u64::from(*k));
+                }
+            }
+            return;
+        }
+        let mut few = [[0u32; TURNS]; FEW];
+        for (g, k) in groups.chunks(TURNS).zip(ok.chunks(TURNS)) {
+            for (turn, (g, k)) in g.iter().zip(k).enumerate() {
+                if let Some(n) = few.get_mut(*g as usize).and_then(|n| n.get_mut(turn)) {
+                    *n = n.wrapping_add(u32::from(*k));
+                }
+            }
+        }
+        for (n, few) in self.0.iter_mut().zip(&few) {
+            *n = n.wrapping_add(few.iter().map(|k| u64::from(*k)).sum());
+        }
+    }
+
     #[inline]
     fn add(&mut self, group: usize, _value: u32, _row: usize) {
         if let Some(n) = self.0.get_mut(group) {
@@ -2725,6 +3189,8 @@ pub struct Distinct {
     /// Whether the bits are a compressed column's data ids ([`distinct_bits`]) and not its codes: bit
     /// 0 is the blank all the same.
     pub ids: bool,
+    /// The count of each group, once several were asked for ([`Distinct::count`]).
+    counted: distinct::Counted,
 }
 
 impl Distinct {
@@ -2740,6 +3206,7 @@ impl Distinct {
             words,
             bits: vec![0; total],
             ids: false,
+            counted: Default::default(),
         })
     }
 
@@ -2750,6 +3217,7 @@ impl Distinct {
             words: card.max(1).div_ceil(64),
             bits: Vec::new(),
             ids: false,
+            counted: Default::default(),
         }
     }
 
@@ -2826,32 +3294,31 @@ impl Distinct {
         }))
     }
 
-    /// (distinct codes, whether the blank code 0 is among them) of one group.
+    /// (distinct codes, whether the blank code 0 is among them) of one group. Its bits are not to
+    /// change afterwards: past a few groups, all are counted at once.
     pub fn count(&self, g: usize) -> (u64, bool) {
-        let start = g.saturating_mul(self.words);
-        let w = self
-            .bits
-            .get(start..start.saturating_add(self.words))
-            .unwrap_or(&[]);
-        let n: u64 = w.iter().map(|x| u64::from(x.count_ones())).sum();
+        let w = self.group(g);
+        let n = match self.counted.all(self) {
+            Some(all) => u64::from(all.get(g).copied().unwrap_or(0)),
+            None => distinct::ones(w),
+        };
         (n, w.first().is_some_and(|x| x & 1 == 1))
+    }
+
+    /// The bitmap of group `g`.
+    fn group(&self, g: usize) -> &[u64] {
+        let start = g.saturating_mul(self.words);
+        let end = start.saturating_add(self.words);
+        self.bits.get(start..end).unwrap_or(&[])
     }
 
     /// [`Distinct::count`] of the union of several groups.
     pub fn count_union(&self, groups: &[usize]) -> (u64, bool) {
         let mut acc = vec![0u64; self.words];
         for g in groups {
-            let start = g.saturating_mul(self.words);
-            let w = self
-                .bits
-                .get(start..start.saturating_add(self.words))
-                .unwrap_or(&[]);
-            for (a, b) in acc.iter_mut().zip(w) {
-                *a |= *b;
-            }
+            distinct::add_bits(&mut acc, self.group(*g));
         }
-        let n: u64 = acc.iter().map(|x| u64::from(x.count_ones())).sum();
-        (n, acc.first().is_some_and(|x| x & 1 == 1))
+        (distinct::ones(&acc), acc.first().is_some_and(|x| x & 1 == 1))
     }
 }
 

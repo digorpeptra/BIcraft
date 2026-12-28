@@ -1063,6 +1063,7 @@ impl Worker<'_> {
         Value::Record(Rc::new(Record {
             names: Rc::clone(self.names.get_or_insert_with(shared)),
             view_error: false,
+            ty: None,
             values,
         }))
     }
@@ -1802,6 +1803,7 @@ pub(crate) fn row_of(t: &Table, names: &Rc<Vec<Rc<str>>>, used: Option<&[bool]>,
     Value::Record(Rc::new(Record {
         names: Rc::clone(names),
         view_error: false,
+        ty: None,
         values: t.rows.row_of(row, used),
     }))
 }

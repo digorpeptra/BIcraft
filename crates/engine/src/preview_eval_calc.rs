@@ -78,8 +78,8 @@ pub(super) struct CalcGroup {
 }
 
 /// What a calculation group applies to a measure reference.
-#[derive(Clone, Copy)]
-enum Applies {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Applies {
     Item(usize),
     Multiple,
     Unfiltered,
@@ -106,6 +106,30 @@ fn blank_when_several(model: &SemanticModel) -> bool {
 }
 
 impl CalcGroup {
+    pub(super) fn precedence(&self) -> i64 {
+        self.precedence
+    }
+
+    /// The item of this name.
+    pub(super) fn item_named(&self, name: &str) -> Option<Applies> {
+        let at = self.items.iter().position(|i| i.name.eq_ignore_ascii_case(name));
+        at.map(Applies::Item)
+    }
+
+    /// The expression and the format string of `a`; `None`: the group has none such.
+    pub(super) fn written(&self, a: Applies) -> Option<[Option<Rc<Expr>>; 2]> {
+        self.applied(a).map(|i| [i.expr.clone(), i.format.clone()])
+    }
+
+    /// All that the group may apply.
+    pub(super) fn every(&self) -> Vec<Applies> {
+        let items = (0..self.items.len()).map(Applies::Item);
+        items
+            .chain([Applies::Multiple, Applies::Unfiltered])
+            .filter(|a| self.applied(*a).is_some())
+            .collect()
+    }
+
     /// The expressions and format strings of the items, and of what applies without one.
     pub(super) fn expressions(&self) -> impl Iterator<Item = Rc<Expr>> + '_ {
         let items = self.items.iter().chain(&self.multiple).chain(&self.unfiltered);
@@ -396,7 +420,7 @@ impl Engine<'_, '_> {
     }
 
     /// The expressions of `applied`, highest precedence first.
-    fn type_items_of(&self, applied: Vec<(usize, Applies)>) -> TypeItems {
+    pub(super) fn type_items_of(&self, applied: Vec<(usize, Applies)>) -> TypeItems {
         let items: Vec<Rc<Expr>> = applied
             .into_iter()
             .rev()

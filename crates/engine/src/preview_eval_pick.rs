@@ -50,7 +50,8 @@ use bicraft_model::DataType;
 use super::super::Fail;
 use super::tables::{sort_cmp, sort_rows, stored_row_key};
 use super::{
-    ColId, Engine, Scope, TCol, Tab, TabId, V, arg, dax_error, keyword, need, num, subset, truth, unsupported,
+    ColId, Engine, Scope, TCol, Tab, TabId, V, arg, dax_error, keyword, lineage_at, need, num, subset, truth,
+    unsupported,
 };
 
 /// Most rows `ADDMISSINGITEMS` builds.
@@ -117,7 +118,7 @@ impl Engine<'_, '_> {
 
     /// The `(order_by, descending)` keys from argument `from` on; an order argument is `ASC`,
     /// `DESC`, a number or a boolean after its expression.
-    fn order_args<'e>(
+    pub(super) fn order_args<'e>(
         &mut self,
         args: &'e [Option<Expr>],
         from: usize,
@@ -244,7 +245,19 @@ impl Engine<'_, '_> {
                 "TOPNSKIP(): rows cannot be skipped when ties are kept (DENSE, or an order key that is not a column)",
             );
         }
-        let t = self.table(source, s)?;
+        let mut skip = skip;
+        let mut first = None;
+        if let Some(page) = self.listed_page(skip, n, source, &keys, s)? {
+            skip = skip.saturating_sub(page.before);
+            first = Some(page.first);
+        } else if n > 0 {
+            // (with the rows that tie with the last)
+            first = self.first_listed(skip.saturating_add(n) as f64, source, &keys, s)?;
+        }
+        let t = match first {
+            Some(t) => t,
+            None => self.table(source, s)?,
+        };
         if n == 0 {
             return Ok(subset(&t, &[]));
         }
@@ -472,7 +485,7 @@ impl Engine<'_, '_> {
         let tcols = self.tab_cols(&t);
         let mut at_col: HashMap<ColId, usize> = HashMap::new();
         for (c, _) in &all {
-            match tcols.iter().position(|x| x.lin == Some(*c)) {
+            match lineage_at(&tcols, *c) {
                 Some(p) => {
                     at_col.insert(*c, p);
                 }

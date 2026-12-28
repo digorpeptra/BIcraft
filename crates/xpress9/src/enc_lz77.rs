@@ -161,6 +161,8 @@ pub struct Encoder {
 
     /// bicraft addition: [`Encoder::skip_where_matches_are_few`].
     skips: Option<Skips>,
+    /// The block is of literals of eight bits each ([`Encoder::even_literals`]), so many of them counted that are not there.
+    even: Option<usize>,
 }
 
 /// Where the match search stands in data it finds little in (not in upstream).
@@ -182,6 +184,11 @@ const SAMPLE: usize = 1 << 10;
 const MOST_SKIPPED: u32 = 8;
 /// A piece's matches are too few when they save less than one bit out of so many.
 const SKIP_BELOW: usize = 50;
+
+/// A block of at least so many bytes that takes at least this part of eight bits a byte is written as literals of eight
+/// bits each.
+const EVEN_FROM: u64 = 64 << 10;
+const EVEN_ABOVE: (u128, u128) = (13, 16);
 
 impl Encoder {
     /// `Xpress9EncoderCreate` with no runtime flags. Memory use is about
@@ -225,6 +232,7 @@ impl Encoder {
             session_signature: 0,
             block_index: 0,
             skips: None,
+            even: None,
         })
     }
 
@@ -347,6 +355,19 @@ impl Encoder {
         self.data_size = keep;
         self.insert(keep)?;
         self.encode_position = keep;
+        Ok(())
+    }
+
+    /// bicraft addition (not in upstream): the next block starts with these distances of matches, as if they were
+    /// those of the matches before it ([`crate::sums`]). To be called before the first input of a session.
+    pub(crate) fn start_with(&mut self, distances: [usize; 4]) -> Result<(), Error> {
+        if self.block_index != 0 || !self.ir.is_empty() || self.params.mtf_entry_count != 4 {
+            return Err(Error::BadArgument("distances must directly follow start_session"));
+        }
+        for (to, d) in self.mtf.offset.iter_mut().zip(distances) {
+            let d = i64::try_from(d).ok().filter(|&d| d > 0);
+            *to = -d.ok_or(Error::BadArgument("a distance out of range"))?;
+        }
         Ok(())
     }
 
@@ -582,12 +603,6 @@ impl Encoder {
                 h ^= h >> 17;
                 h as usize
             };
-            let lane = |v: u32| -> usize {
-                let mut h = (v ^ 0xdead_beef).wrapping_add(v >> 5);
-                h ^= h >> 11;
-                h ^= h >> 17;
-                h as usize
-            };
             last_position -= 4;
             while position < last_position && position & 15 != 0 {
                 let h = scalar(self.read_u32(position)) & hash_mask;
@@ -597,10 +612,7 @@ impl Encoder {
             if last_position >= 32 && last_position - 32 >= position {
                 last_position -= 32;
                 loop {
-                    for k in 0..16 {
-                        let h = lane(self.read_u32(position + k)) & hash_mask;
-                        self.link(position + k, h)?;
-                    }
+                    self.link_sixteen(position)?;
                     position += 16;
                     if position >= last_position {
                         break;
@@ -619,6 +631,37 @@ impl Encoder {
         while position < last_position {
             self.set_next(position, 0)?;
             position += 1;
+        }
+        Ok(())
+    }
+
+    /// Links the sixteen positions from `position` on, hashed together in 32-bit lanes.
+    #[inline]
+    fn link_sixteen(&mut self, position: usize) -> Result<(), Error> {
+        let range = Error::Internal("hash range");
+        let bytes = self.data.get(position..).and_then(|d| d.first_chunk::<19>());
+        let next = self
+            .next
+            .get_mut(position..)
+            .and_then(|n| n.first_chunk_mut::<16>());
+        let table = self.hash_table.get_mut(..self.hash_table_size_current);
+        let (Some(bytes), Some(next), Some(table)) = (bytes, next, table) else {
+            return Err(range);
+        };
+        let mut hashes = [0u32; 16];
+        for (h, v) in hashes.iter_mut().zip(bytes.windows(4)) {
+            let v = v.first_chunk::<4>().map_or(0, |v| u32::from_le_bytes(*v));
+            let mut lane = (v ^ 0xdead_beef).wrapping_add(v >> 5);
+            lane ^= lane >> 11;
+            lane ^= lane >> 17;
+            *h = lane;
+        }
+        let mask = table.len().wrapping_sub(1);
+        for ((h, next), at) in hashes.iter().zip(next).zip(position as u32..) {
+            let slot = table
+                .get_mut(*h as usize & mask)
+                .ok_or(Error::Internal("hash index"))?;
+            *next = std::mem::replace(slot, at);
         }
         Ok(())
     }
@@ -1179,6 +1222,78 @@ impl Encoder {
         if self.ir.is_empty() {
             return Err(Error::Internal("flushing an empty block"));
         }
+        let (mut w, mut computed_encoded_size_bits, mut encoded_huffman_tables_bits) = self.tables()?;
+        if self.skips.is_some() && self.hardly_compresses(computed_encoded_size_bits) {
+            self.even_literals()?;
+            (w, computed_encoded_size_bits, encoded_huffman_tables_bits) = self.tables()?;
+        }
+
+        self.pass2(&mut w)?;
+        if w.bit_position() != computed_encoded_size_bits as u64 {
+            return Err(Error::Internal("computed and actual block sizes differ"));
+        }
+
+        let p = &self.params;
+        let mut flags = (encoded_huffman_tables_bits & 0x1fff) as u32;
+        flags |= (p.window_size_log2.wrapping_sub(16) & 7) << 13;
+        flags |= (p.mtf_entry_count >> 1) << 16;
+        flags |= (p.ptr_min_match_length.wrapping_sub(3) & 1) << 18;
+        flags |= (p.mtf_min_match_length.wrapping_sub(2) & 1) << 19;
+
+        let mut bytes = w.finish();
+        let words = [
+            XPRESS9_MAGIC,
+            self.block_orig_size as u32,
+            computed_encoded_size_bits as u32,
+            flags,
+            0,
+            self.session_signature,
+            self.block_index,
+        ];
+        for (i, &v) in words.iter().enumerate() {
+            BitWriter::patch_u32(&mut bytes, i, v)?;
+        }
+        let crc = xpress9_crc32(bytes.get(..28).ok_or(Error::Internal("header"))?, 0);
+        BitWriter::patch_u32(&mut bytes, 7, crc)?;
+        self.block_index = self.block_index.wrapping_add(1);
+
+        out.extend_from_slice(&bytes);
+        self.ir.clear();
+        self.block_orig_size = 0;
+        Ok(())
+    }
+
+    /// Whether a block of `bits` is written as literals of eight bits each instead (not in upstream).
+    fn hardly_compresses(&self, bits: usize) -> bool {
+        let plain = u128::from(self.block_orig_size) * 8;
+        let within = u64::try_from(self.encode_position).is_ok_and(|at| self.block_orig_size <= at);
+        within && self.block_orig_size >= EVEN_FROM && (bits as u128) * EVEN_ABOVE.1 >= plain * EVEN_ABOVE.0
+    }
+
+    /// Makes of the block its bytes as literals whose codewords all have eight bits: a decoder that knows it
+    /// reads them many at a time, any other reads them as it reads all.
+    fn even_literals(&mut self) -> Result<(), Error> {
+        let len = usize::try_from(self.block_orig_size).map_err(|_| Error::Internal("block size"))?;
+        let from = self.encode_position.checked_sub(len);
+        let bytes = from.and_then(|from| self.data.get(from..self.encode_position));
+        let bytes = bytes.ok_or(Error::Internal("block range"))?;
+        self.ir.clear();
+        self.ir.extend(bytes.iter().map(|&b| u16::from(b)));
+        self.short_symbol_count.fill(0);
+        let each = u32::try_from(len.div_ceil(256)).map_err(|_| Error::Internal("block size"))?;
+        self.short_symbol_count
+            .iter_mut()
+            .take(256)
+            .for_each(|c| *c = each);
+        self.long_length_count.fill(0);
+        self.stored_bit_count = 0;
+        self.even = Some(len.next_multiple_of(256) - len);
+        Ok(())
+    }
+
+    /// The start of the block: room for its header, its match state and its tables; then the bits the whole block will
+    /// take, and those of the state and the tables.
+    fn tables(&mut self) -> Result<(BitWriter, usize, usize), Error> {
         let mtf_count = self.params.mtf_entry_count as usize;
         let mut w = BitWriter::new();
         // leave room for the header
@@ -1218,42 +1333,11 @@ impl Encoder {
         )?;
         let encoded_huffman_tables_bits = w.bit_position() as usize - 8 * 32;
 
-        let computed_encoded_size_bits =
-            header_cost + short_symbol_cost + long_length_cost + self.stored_bit_count as usize;
-
-        self.pass2(&mut w)?;
-        if w.bit_position() != computed_encoded_size_bits as u64 {
-            return Err(Error::Internal("computed and actual block sizes differ"));
-        }
-
-        let p = &self.params;
-        let mut flags = (encoded_huffman_tables_bits & 0x1fff) as u32;
-        flags |= (p.window_size_log2.wrapping_sub(16) & 7) << 13;
-        flags |= (p.mtf_entry_count >> 1) << 16;
-        flags |= (p.ptr_min_match_length.wrapping_sub(3) & 1) << 18;
-        flags |= (p.mtf_min_match_length.wrapping_sub(2) & 1) << 19;
-
-        let mut bytes = w.finish();
-        let words = [
-            XPRESS9_MAGIC,
-            self.block_orig_size as u32,
-            computed_encoded_size_bits as u32,
-            flags,
-            0,
-            self.session_signature,
-            self.block_index,
-        ];
-        for (i, &v) in words.iter().enumerate() {
-            BitWriter::patch_u32(&mut bytes, i, v)?;
-        }
-        let crc = xpress9_crc32(bytes.get(..28).ok_or(Error::Internal("header"))?, 0);
-        BitWriter::patch_u32(&mut bytes, 7, crc)?;
-        self.block_index = self.block_index.wrapping_add(1);
-
-        out.extend_from_slice(&bytes);
-        self.ir.clear();
-        self.block_orig_size = 0;
-        Ok(())
+        // (literals counted alike: a few more than there are)
+        let more = std::mem::take(&mut self.even).unwrap_or(0);
+        let short_symbol_cost = short_symbol_cost.saturating_sub(more.saturating_mul(8));
+        let size = header_cost + short_symbol_cost + long_length_cost + self.stored_bit_count as usize;
+        Ok((w, size, encoded_huffman_tables_bits))
     }
 
     /// `Xpress9Lz77EncPass2`: Huffman-code the intermediate representation.
@@ -1284,7 +1368,23 @@ impl Encoder {
                 .ok_or(Error::Internal("long symbol"))
         };
 
+        let literals = self
+            .short_symbol_mask
+            .first_chunk::<256>()
+            .ok_or(Error::Internal("short symbol"))?;
+        w.reserve(ir.len());
         while i < ir.len() {
+            // bicraft addition (same bits): literals two at a time
+            while let Some(&[a, b]) = ir.get(i..).and_then(|ir| ir.first_chunk::<2>())
+                && let (Ok(a), Ok(b)) = (u8::try_from(a), u8::try_from(b))
+                && let (Some(a), Some(b)) = (literals.get(usize::from(a)), literals.get(usize::from(b)))
+                && w.write_two(*a, *b)
+            {
+                i += 2;
+            }
+            if i >= ir.len() {
+                break;
+            }
             let symbol = take(&mut i, 1)?;
             w.write_symbol(short(symbol)?);
             if symbol >= 256 {
@@ -1309,5 +1409,78 @@ impl Encoder {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// G838: sixteen places hashed and linked together leave the chains that linking them one by one does, so
+    /// the same matches are found and the same bytes written.
+    #[test]
+    fn sixteen_places_are_linked_as_one_by_one() {
+        let (params, flags) = EncoderParams::power_bi_desktop();
+        for depth in [1, 3] {
+            let params = EncoderParams {
+                lookup_depth: depth,
+                window_size_log2: 16,
+                ..params
+            };
+            let filled = || {
+                let mut e = Encoder::with_flags(16, flags).unwrap();
+                e.start_session(&params, 7).unwrap();
+                let mut x = 0x9E37_79B9u32;
+                for (i, b) in e.data.iter_mut().enumerate() {
+                    x = x.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+                    // (random bytes, then few of them, which come back)
+                    *b = if i < 2048 {
+                        (x >> 24) as u8
+                    } else {
+                        (x >> 30) as u8
+                    };
+                }
+                e
+            };
+            let (mut together, mut apart) = (filled(), filled());
+            let mask = apart.hash_table_size_current - 1;
+            for position in (0..8192).step_by(16) {
+                together.link_sixteen(position).unwrap();
+                for at in position..position + 16 {
+                    let v = apart.read_u32(at);
+                    let mut h = (v ^ 0xdead_beef).wrapping_add(v >> 5);
+                    h ^= h >> 11;
+                    h ^= h >> 17;
+                    apart.link(at, h as usize & mask).unwrap();
+                }
+            }
+            assert!(
+                together.hash_table == apart.hash_table && together.next == apart.next,
+                "{depth}"
+            );
+        }
+    }
+
+    /// Two symbols written at once are the bits of one after the other, codewords of any length.
+    #[test]
+    fn two_symbols_are_written_as_one_by_one() {
+        let (mut twos, mut ones) = (BitWriter::new(), BitWriter::new());
+        let (mut together, mut long) = (0, 0);
+        let packed = |len: u32, x: u32| (x & ((1 << len) - 1)) << 5 | len;
+        for i in 0..4_000u32 {
+            let x = i.wrapping_mul(0x9E37_79B1);
+            let (a, b) = (packed(1 + x % 27, x >> 3), packed(1 + (x >> 8) % 27, x >> 4));
+            if twos.write_two(a, b) {
+                together += 1;
+            } else {
+                long += 1;
+                twos.write_symbol(a);
+                twos.write_symbol(b);
+            }
+            ones.write_symbol(a);
+            ones.write_symbol(b);
+        }
+        assert!(together > 500 && long > 500, "{together} {long}");
+        assert_eq!(twos.finish(), ones.finish());
     }
 }

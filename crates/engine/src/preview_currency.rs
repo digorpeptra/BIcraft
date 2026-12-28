@@ -151,6 +151,8 @@ pub(super) enum Kind {
     /// Double (`Decimal Number`).
     Real,
     Currency,
+    /// A date, which a number moves by days.
+    Date,
 }
 
 impl Kind {
@@ -295,7 +297,7 @@ mod tests {
         let side = |x: f64, k: Kind| match k {
             C => Side::Currency(from_f64(x).unwrap()),
             I => Side::Int(x),
-            R => Side::Real(x),
+            R | Kind::Date => Side::Real(x),
         };
         let binary = |op, a, ka, b, kb| super::binary(op, side(a, ka), side(b, kb)).map(Result::ok);
         // Values and types the engine returned (see docs/formats/dax-functions.md).

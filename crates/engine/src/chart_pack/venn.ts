@@ -6,7 +6,7 @@
 // crates/render/src/chart_pack/venn.rs.
 "use strict";
 
-import { Out, PAD, Prim, cellLabel, cellText, circle, dressed, est, fit, fmtFixed, legend, legendAside, legendExtra, legendPlace, legendTitle, line, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { Out, PAD, Prim, cellLabel, cellText, circle, dressed, est, fit, fmtFixed, legend, legendAside, legendExtra, legendPlace, legendTitle, line, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, outlined, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
 import { Look, bar, blob, bold, color, dot, minimal, pushCard, valueLabel } from "./runtime/style";
 import { inked } from "./runtime/contrast";
 import { Cut, MAX_ROWS, nothing } from "./runtime/cuts";
@@ -109,7 +109,7 @@ function matrix(sets: VennSet[], colors: string[], lk: Look, o: any, tl: TextOpt
         const bh = (count / most) * (bb - bt);
         const y = bb - bh;
         out.hits.push({ row: -1, prim: p.length, region: m, n: count });
-        p.push(bar(lk, xc - bw / 2, y, bw, bh, combo, "b"));
+        p.push(outlined(bar(lk, xc - bw / 2, y, bw, bh, combo, "b"), o, lk));
         if (showCounts) {
             const t = valueLabel(p, lk, xc, y, unitText(tl, count, most, lang, localNum(fmtFixed(count, 0), lang)), "n", 7, size);
             p[t] = dressed(p[t], tl);
@@ -141,7 +141,7 @@ function matrix(sets: VennSet[], colors: string[], lk: Look, o: any, tl: TextOpt
         p.push(dressed(text(ax + lw - 4, y, fit(s.name, ns, lw - 5.5), ns, lk.text, "end"), tg));
         const bw = (s.items.size / biggest) * (sw - 4);
         out.hits.push({ row: s.first, prim: p.length, set: j, n: s.items.size });
-        p.push(bar(lk, ax + lw, y - rh * 0.3, bw, rh * 0.6, colorOf(j), "l"));
+        p.push(outlined(bar(lk, ax + lw, y - rh * 0.3, bw, rh * 0.6, colorOf(j), "l"), o, lk));
     }
     return out;
 }
@@ -373,7 +373,7 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     }
     for (let j = 0; j < cs.length; j++) {
         out.hits.push({ row: sets[drawn[j]].first, prim: p.length, set: j, n: sets[drawn[j]].items.size });
-        p.push(inked(blob(lk, cs[j][0], cs[j][1], rs[j], colors[j], 0.35), "veil", j + 1));
+        p.push(inked(outlined(blob(lk, cs[j][0], cs[j][1], rs[j], colors[j], 0.35), o, lk), "veil", j + 1));
     }
     for (let j = 0; j < ellipses.length && j < k; j++) {
         out.hits.push({ row: sets[drawn[j]].first, prim: p.length, set: j, n: sets[drawn[j]].items.size });

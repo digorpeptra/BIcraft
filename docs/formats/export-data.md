@@ -302,6 +302,7 @@ Desktop was not observed:
 | | Rule |
 |---|---|
 | Rows | the visual's, in its order. A visual with visual calculations, "Show value as", an axis sorted by a value over several fields, or items with no data is evaluated as itself (its rows, columns and legend are what those read), any other as a table of its fields. Where the axis' order cannot be computed (too many rows), the rows come in the order of their own values, with a warning |
+| Levels | of a hierarchy, those the visual shows: the one drilled to, or all it is expanded to (2026-12-26; every level before) |
 | Columns | those shown, under the names shown (a rename, a translated caption, `%GT Sum of X`); a field the visual hides, as a visual calculation's input can be, is left out |
 | Format of a number | the field's own in the visual (Data format, a percentage of a total), else the value's dynamic one, else the measure's or column's, a hierarchy level's included |
 | Named number formats | `Currency`, `Fixed`, `Standard` and `Percent` are drawn as `FORMAT` writes them (they were drawn as if there were no format) |

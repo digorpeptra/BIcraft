@@ -23,6 +23,8 @@ Since 2026-12-23 the histogram and box plot are 1.7.0.0, the bullet chart and th
 "Axes, plot area and borders" below (G151). The versions before them, of the same day, added the
 Style card's reading direction ([community-visuals.md](../community-visuals.md#reading-direction), G274);
 unset, they draw as before.
+Since 1.13.0.0 (2026-12-28, G151) the dumbbell and slope chart take the Outline card: a border on their points. The
+bullet 1.13.0.0, the histogram and box plot 1.12.0.0 change only in what they bundle.
 Since 1.11.0.0 (histogram, box plot) and 1.12.0.0 (bullet, dumbbell; 2026-12-24) what the visual leaves out is said on a
 line under the drawing ([drawing-limits.md](../drawing-limits.md), G462, G110).
 Since 1.10.0.0 (histogram, box plot) and 1.11.0.0 (bullet, dumbbell) a row's value is written with its own
@@ -120,7 +122,7 @@ as before:
 | `axis.color` | colour of the axis line | the look's | all four |
 | `colors.grid` | colour | the look's | all four (new on the bullet) |
 | `plotArea.color`, `plotArea.transparency` | colour, 0–100 % | none, 0 | all four (not the slope chart) |
-| `outline.show`, `outline.color`, `outline.width` | bool, colour, 0.5–10 px: the bars' border | false, the look's label ink, 1 | histogram, bullet |
+| `outline.show`, `outline.color`, `outline.width` | bool, colour, 0.5–10 px: the bars' border, the points' on the dumbbell and slope chart (since 1.13.0.0) | false, the look's label ink, 1 | histogram, bullet, dumbbell |
 | `legend.position` | `Top`, `Bottom`, `Left`, `Right` (the sides since 1.11.0.0) | `Top` | dumbbell (not the slope chart) |
 | `legend.showTitle`, `legend.titleText` | bool, text of at most 200 characters (since 1.11.0.0) | false, none | dumbbell (not the slope chart) |
 

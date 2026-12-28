@@ -128,7 +128,8 @@ fn send(addr: SocketAddr, bytes: &[u8]) -> Response {
     }
 }
 
-/// A request with extra header lines (each ending in `\r\n`).
+/// A request with extra header lines (each ending in `\r\n`). The answer's end can come before the server
+/// counts its connection out: a refusal for too many connections is asked again, for ten seconds at most.
 fn request(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &[u8]) -> Response {
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}Content-Length: {}\r\n\r\n",
@@ -136,7 +137,15 @@ fn request(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &[u8
     );
     let mut bytes = req.into_bytes();
     bytes.extend_from_slice(body);
-    send(addr, &bytes)
+    let start = std::time::Instant::now();
+    loop {
+        let r = send(addr, &bytes);
+        let refused = r.status == 503 && r.text().contains("too many connections");
+        if !refused || start.elapsed() > Duration::from_secs(10) {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn bearer(token: &str) -> String {

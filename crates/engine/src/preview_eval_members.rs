@@ -20,6 +20,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
+use bicraft_scan::pool::Once as _;
 
 use super::super::super::once::Bound;
 use super::super::super::{arg, compares, currency, need};
@@ -297,7 +298,7 @@ impl Engine<'_, '_> {
 
     /// The column of `t` that tells the values of `c`, a column of another table: the key that reaches
     /// it, when each of its codes leads to a value of its own.
-    fn key_of_members(&mut self, c: ColId, t: TabId, fc: &FCtx) -> Done<Option<ColId>> {
+    pub(super) fn key_of_members(&mut self, c: ColId, t: TabId, fc: &FCtx) -> Done<Option<ColId>> {
         let l: Arc<Lut> = match self.group_lut(fc, t, c)? {
             Some(l) if !l.numbers_rows() && l.col != c => l,
             _ => return Ok(None),
@@ -315,7 +316,7 @@ impl Engine<'_, '_> {
         }
         self.tick(map.len())?;
         let mut met = vec![0u64; l.card.div_ceil(64).max(1)];
-        for to in map {
+        for to in map.iter() {
             let Some(w) = met.get_mut(*to as usize / 64) else {
                 return Ok(None);
             };
@@ -339,8 +340,10 @@ impl Engine<'_, '_> {
             return Ok(false);
         };
         self.tick(values.len())?;
-        let largest = values.iter().flatten().map(|v| v.unsigned_abs()).max();
-        Ok(u128::from(largest.unwrap_or(0)).saturating_mul(n as u128) < most)
+        // (kept with the column: it is asked for each question that adds it)
+        let of = || values.iter().flatten().map(|v| v.unsigned_abs()).max();
+        let largest = *d.derived.get().largest.once(|| of().unwrap_or(0));
+        Ok(u128::from(largest).saturating_mul(n as u128) < most)
     }
 
     /// The value of `m` in cell `i`.
@@ -407,13 +410,16 @@ impl Engine<'_, '_> {
             *p = at.level.axes.get(*p).map(|(_, p)| *p).ok_or(Halt::Leave)?;
         }
         self.hold(&met.entry, cells)?;
-        if !matches!(&met.entry.acc, Acc::Distinct(_) | Acc::Sparse(_)) {
-            return Err(Halt::Leave);
-        }
-        let ids = match (&met.entry.acc, met.d.codes.col_packed()) {
-            (Acc::Distinct(s), Some(packed)) if s.ids => Some(packed.lut()),
-            (Acc::Distinct(s), None) if s.ids => return Err(Halt::Leave),
-            _ => None,
+        // (bitmaps and lists alike may tell the members by data id)
+        let by_id = match &met.entry.acc {
+            Acc::Distinct(s) => s.ids,
+            Acc::Sparse(s) => s.ids,
+            _ => return Err(Halt::Leave),
+        };
+        let ids = match by_id {
+            // (unpacked since or not)
+            true => Some(met.d.codes.as_packed().ok_or(Halt::Leave)?.lut()),
+            false => None,
         };
         let mut tests = Vec::with_capacity(sides.len());
         for (op, own, cell) in sides {

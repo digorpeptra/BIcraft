@@ -829,7 +829,8 @@ const KPI_FLUENT2_GOAL_PX: f32 = 16.8;
 const KPI_FLUENT2_GOAL_DY: f32 = 23.0;
 
 pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), false, crate::charts::MAX_SCROLLED_CATEGORIES);
+    // (every step it is given: its value is that of the last one)
+    let cd = chart_data(ds, ctx, Some(f), false, crate::cuts::MAX_ROWS);
     let Some(se) = cd.series.first() else {
         return blank_visual(cv, ctx, b, ICON_KPI);
     };
@@ -847,8 +848,10 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         |k: &str| Rgb::from_value(f.raw.get("kpi").and_then(|x| x.get(k)).unwrap_or(&Value::Null));
     let bad = kpi_color("bad_color").unwrap_or_else(|| ctx.bad(Rgb(0xe8, 0x11, 0x23)));
     let good = kpi_color("good_color").unwrap_or_else(|| ctx.good());
+    // the direction: high is good, unless the visual says that low is
+    let low = f.raw.pointer("/kpi/low_is_good").and_then(Value::as_bool) == Some(true);
     let status = match (goal, value) {
-        (Some(g), Some(v)) => Some(v >= g),
+        (Some(g), Some(v)) => Some(if low { v <= g } else { v >= g }),
         _ => None,
     };
     // at the goal, the Neutral colour when one is set (`status.neutralColor`, or its fx); without

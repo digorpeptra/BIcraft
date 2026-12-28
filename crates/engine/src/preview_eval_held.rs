@@ -76,7 +76,12 @@ pub(super) struct Listed {
 }
 
 impl Listed {
-    fn bytes(&self) -> usize {
+    /// The numbers of the groups they are, when they are told.
+    pub(super) fn by(&self) -> Option<&Arc<Numbered>> {
+        self.numbers.as_ref().map(|(by, _)| by)
+    }
+
+    pub(super) fn bytes(&self) -> usize {
         let numbers = self.numbers.as_ref().map_or(0, |(_, g)| g.len());
         self.codes.len().saturating_add(numbers).saturating_mul(4)
     }
@@ -816,6 +821,8 @@ impl Places {
             for i in 0..at.len() {
                 columns.push((column(i), card(i)?));
             }
+            let columns: Vec<(&[u32], usize)> =
+                columns.iter().map(|(c, card)| (c.as_slice(), *card)).collect();
             let Some((held, ids)) = Numbered::of_list(&columns, list.len())? else {
                 return super::internal();
             };

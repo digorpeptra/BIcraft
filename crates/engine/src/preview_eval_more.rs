@@ -25,8 +25,8 @@ use bicraft_dax::ast::Expr;
 use super::super::{Fail, Nth, number_order};
 use super::ranks::InOrder;
 use super::{
-    ColId, Dir, Engine, FCtx, FKind, RowB, Scope, TCol, Tab, TabId, V, arg, dax_error, need, num, place_of,
-    strictly_equal, unsupported, visible, whole_median,
+    ColId, Dir, Engine, FCtx, FKind, RowB, Scope, TCol, Tab, TabId, V, arg, dax_error, lineage_at, need, num,
+    place_of, strictly_equal, unsupported, visible, whole_median,
 };
 
 /// Scalar functions this module evaluates.
@@ -59,6 +59,38 @@ pub(super) fn handles(up: &str) -> bool {
             | "AVERAGEA"
             | "RANK.EQ"
     )
+}
+
+/// A statistic of the numbers `xs`, added in their order.
+pub(super) fn statistic(up: &str, xs: &[f64]) -> Result<V, Fail> {
+    let n = xs.len() as f64;
+    match up {
+        "PRODUCT" | "PRODUCTX" => Ok(if xs.is_empty() {
+            V::Blank
+        } else {
+            V::Num(xs.iter().product())
+        }),
+        "GEOMEAN" | "GEOMEANX" => {
+            if xs.is_empty() {
+                return Ok(V::Blank);
+            }
+            if xs.iter().any(|x| *x <= 0.0) {
+                return dax_error(format!("{up}() of a number that is not positive"));
+            }
+            Ok(V::Num((xs.iter().map(|x| x.ln()).sum::<f64>() / n).exp()))
+        }
+        "STDEVX.S" | "STDEVX.P" | "VARX.S" | "VARX.P" => {
+            let population = up.ends_with('P');
+            if xs.len() < if population { 1 } else { 2 } {
+                return Ok(V::Blank);
+            }
+            let mean = xs.iter().sum::<f64>() / n;
+            let ss: f64 = xs.iter().map(|x| (x - mean) * (x - mean)).sum();
+            let var = ss / if population { n } else { n - 1.0 };
+            Ok(V::Num(if up.starts_with("STDEV") { var.sqrt() } else { var }))
+        }
+        _ => unsupported(format!("{up}() is not evaluated by the preview")),
+    }
 }
 
 /// The values sorted, blanks aside, when all are whole numbers and a double may not hold one.
@@ -444,7 +476,7 @@ impl Engine<'_, '_> {
                     let ce = need(args, i, up)?;
                     // a model column of the table, or `[name]` naming a column the table computes
                     let (pos, lin) = match self.col_arg(ce, s.rc, up) {
-                        Ok(c) => match cols.iter().position(|x| x.lin == Some(c)) {
+                        Ok(c) => match lineage_at(&cols, c) {
                             Some(pos) => (pos, Some(c)),
                             None => return unsupported("CONTAINS() of a column that is not in the table"),
                         },
@@ -640,20 +672,6 @@ impl Engine<'_, '_> {
                 let mut xs = Self::numbers_of(up, &vals, iterator)?;
                 let n = xs.len() as f64;
                 match up {
-                    "PRODUCT" | "PRODUCTX" => Ok(if xs.is_empty() {
-                        V::Blank
-                    } else {
-                        V::Num(xs.iter().product())
-                    }),
-                    "GEOMEAN" | "GEOMEANX" => {
-                        if xs.is_empty() {
-                            return Ok(V::Blank);
-                        }
-                        if xs.iter().any(|x| *x <= 0.0) {
-                            return dax_error(format!("{up}() of a number that is not positive"));
-                        }
-                        Ok(V::Num((xs.iter().map(|x| x.ln()).sum::<f64>() / n).exp()))
-                    }
                     "AVERAGEA" => Ok(if xs.is_empty() {
                         V::Blank
                     } else {
@@ -676,17 +694,7 @@ impl Engine<'_, '_> {
                             None => dax_error(format!("{up}(): the percentile is out of range")),
                         }
                     }
-                    "STDEVX.S" | "STDEVX.P" | "VARX.S" | "VARX.P" => {
-                        let population = up.ends_with('P');
-                        if xs.len() < if population { 1 } else { 2 } {
-                            return Ok(V::Blank);
-                        }
-                        let mean = xs.iter().sum::<f64>() / n;
-                        let ss: f64 = xs.iter().map(|x| (x - mean) * (x - mean)).sum();
-                        let var = ss / if population { n } else { n - 1.0 };
-                        Ok(V::Num(if up.starts_with("STDEV") { var.sqrt() } else { var }))
-                    }
-                    _ => unsupported(format!("{up}() is not evaluated by the preview")),
+                    _ => statistic(up, &xs),
                 }
             }
         }

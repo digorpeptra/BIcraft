@@ -47,6 +47,7 @@ use std::time::{Duration, Instant};
 use bicraft_env::files::{Replacement, TMP_SUFFIX};
 use bicraft_model::SemanticModel;
 use bicraft_report::Report;
+use bicraft_scan::pool::Once as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -427,7 +428,7 @@ fn data_json(s: &Session) -> Value {
 /// id it names the instance holding a journal.
 fn instance_started_ms() -> u64 {
     static STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *STARTED.get_or_init(now_ms)
+    *STARTED.once(now_ms)
 }
 
 /// A new session id (unique per process run and per base change).

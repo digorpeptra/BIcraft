@@ -115,7 +115,7 @@ undo or redo of a step made before it writes a new copy.
 |---|---|---|
 | `Exact` | model, report, theme, translation and role edits, `edit.undo`, `edit.redo` (86 commands) | one line |
 | `Copy` | `objects.import`, `table.import`, `table.set_data`, `model.remove_unused`, `env.apply`, `theme.import`, `model.refresh`: outside inputs (a file, a CSV, a folder, the network) | a recovery copy after it |
-| `Skip` | read-only commands; `view.set_language`, `view.set_culture`, `view.set_as_of`, `view.set_direct_query` (never journaled: it opens network connections), `dax.clear_cache`, `dax.aggregations`, `dax.memory`, `file.set_cache_abf` (view settings and caches, not the file) | nothing (the view settings and the reader's page: a `view` line when a journal exists) |
+| `Skip` | read-only commands; `view.set_language`, `view.set_culture`, `view.set_as_of`, `view.set_direct_query` (never journaled: it opens network connections), `dax.clear_cache`, `dax.aggregations`, `dax.memory`, `view.kept`, `file.set_cache_abf` (view settings and caches, not the file) | nothing (the view settings and the reader's page: a `view` line when a journal exists) |
 | `Base` | `file.open`, `file.save`, `file.save_as`, `project.new`, `model.new`, `recovery.apply`, `recovery.discard` | a new base (below) |
 
 - **Undo and redo** are lines too, so a replay runs them in the same order. An undo or redo that

@@ -22,6 +22,8 @@
 //! - **Background pool**: a thread marked by [`set_background`] (the aggregation build's) runs
 //!   its tasks on a small pool of its own, so a background job never queues work in front of a
 //!   query's.
+//! - **No waiting under a lock**: a value made once ([`Once`]) by a task of a loop is made without the
+//!   workers ([`alone`]). They may all wait for it, and the loop that makes it would wait for them.
 //! - A task that panics is caught: the loop reports a failure (`false` / `None`) and the panic
 //!   goes no further. The pool's threads never die of it.
 //! - When a pool cannot be started (the system refuses threads), the tasks run on scoped threads
@@ -42,6 +44,8 @@ thread_local! {
     static LINGERING: Cell<bool> = const { Cell::new(false) };
     /// The loops this worker is inside of.
     static LOOPS: Cell<u32> = const { Cell::new(0) };
+    /// Whether the loops this thread starts stay on it ([`alone`]).
+    static ALONE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Teams of workers for the loops of queries running at once. Past them a loop runs on its own
@@ -73,7 +77,7 @@ pub fn is_background() -> bool {
 /// parallelism), at most 256.
 pub(crate) fn process_threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
+    *N.once(|| {
         bicraft_env::var("BICRAFT_SCAN_THREADS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -149,14 +153,15 @@ fn run_dyn(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
         }
     };
     // (counted work is the calling thread's: one thread is then that one alone, `count.rs`)
-    let alone = cfg!(feature = "count-work") && super::configured_threads() <= 1;
+    let counted = cfg!(feature = "count-work") && super::configured_threads() <= 1;
+    let alone = counted || is_alone();
     if n <= 1 || alone {
         (0..n).for_each(one);
         return !failed.load(Ordering::Relaxed);
     }
     if let Some(threads) = BACKGROUND.with(Cell::get) {
         let pool = BACKGROUND_POOL
-            .get_or_init(|| build("bg".into(), threads.saturating_sub(1), Some(threads), None))
+            .once(|| build("bg".into(), threads.saturating_sub(1), Some(threads), None))
             .as_ref();
         by_turns(pool, threads.saturating_sub(1).max(1), n, &one);
     } else {
@@ -170,7 +175,7 @@ fn run_dyn(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
                 let start = || build(format!("scan-{team}"), workers, None, Some(team));
                 let few = helpers(threads, loops);
                 let pool = POOLS.get(team).filter(|_| few > 0);
-                by_turns(pool.and_then(|p| p.get_or_init(start).as_ref()), few, n, &one);
+                by_turns(pool.and_then(|p| p.once(start).as_ref()), few, n, &one);
             }
             None => (0..n).for_each(one),
         }
@@ -233,7 +238,7 @@ fn by_turns(pool: Option<&rayon_core::ThreadPool>, helpers: usize, n: usize, one
         std::thread::scope(|sc| {
             for _ in 0..helpers {
                 // (the threads that start do all the tasks)
-                if std::thread::Builder::new().spawn_scoped(sc, turns).is_err() {
+                if bicraft_env::threads::let_go_in(sc, std::thread::Builder::new(), turns).is_err() {
                     break;
                 }
             }
@@ -298,6 +303,46 @@ fn worth(steps: usize) -> bool {
 /// Whether this thread runs a task of a loop, or the background's.
 pub(crate) fn is_inside() -> bool {
     TEAM.with(Cell::get).is_some() || is_background()
+}
+
+/// Whether the loops this thread starts stay on it ([`alone`]).
+pub(crate) fn is_alone() -> bool {
+    ALONE.with(Cell::get)
+}
+
+/// A cell filled the first time it is read. The one way to fill a [`OnceLock`] by a closure in this crate and the
+/// engine: the `clippy.toml` of each refuses `get_or_init`.
+pub trait Once<T> {
+    /// The value of the cell, made by `make` when there is none. Whoever comes meanwhile waits.
+    ///
+    /// When a task of a loop makes it, those who wait may be all the workers a loop of `make` would wait for, and
+    /// a worker that waits for its loop takes other tasks, which may ask for the same value: the question would
+    /// never end (G863). `make` then runs its loops on this thread ([`alone`]). A thread outside every loop makes
+    /// it with a team of its own, whose workers wait for nothing else.
+    fn once(&self, make: impl FnOnce() -> T) -> &T;
+}
+
+impl<T> Once<T> for OnceLock<T> {
+    fn once(&self, make: impl FnOnce() -> T) -> &T {
+        if let Some(made) = self.get() {
+            return made;
+        }
+        #[allow(clippy::disallowed_methods)]
+        self.get_or_init(|| if is_inside() { alone(make) } else { make() })
+    }
+}
+
+/// `f`, whose loops run on this thread alone: for what is done while other tasks may wait for this one, such as
+/// under a lock they take.
+pub fn alone<R>(f: impl FnOnce() -> R) -> R {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            ALONE.with(|a| a.set(self.0));
+        }
+    }
+    let _before = Before(ALONE.with(|a| a.replace(true)));
+    f()
 }
 
 /// The shortest of a few loops of two empty tasks, in nanoseconds, measured each time: what

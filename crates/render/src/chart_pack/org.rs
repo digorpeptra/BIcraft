@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use super::table::{BAR, Scroll, scroll_bar};
 use super::{
     Out, PAD, cell_label, cell_num, cell_text, circle, est, fit, highlighted, hl_num, line, look_of,
-    opt_bool, opt_color, opt_num, opt_texts, options_of, rect, respelled_in, rows_of, text, text_in,
+    opt_bool, opt_color, opt_num, opt_texts, options_of, outlined, rect, respelled_in, rows_of, text,
+    text_in,
 };
 use crate::hits::ScrollView;
 use crate::inks::Ink;
@@ -666,14 +667,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let hit_at = out.hits.len() - 1;
         if lk.minimal() && !lk.rounded && !lk.shadow {
             // high contrast: an outline, which its texts read on
-            out.prims
-                .push(rect(l, t, seen_w, seen_h, &pc.color, 1.0).inked(Ink::Empty));
+            let node = rect(l, t, seen_w, seen_h, &pc.color, 1.0);
+            out.prims.push(outlined(node, o, &lk).inked(Ink::Empty));
         } else {
             let mut card = lk.card(l, t, seen_w, seen_h, &pc.fill, &pc.edge);
             if let Prim::Rect { deco, .. } = &mut card {
                 deco.grad = pc.grad.clone();
             }
-            out.prims.push(card.inked(Ink::Empty));
+            out.prims.push(outlined(card, o, &lk).inked(Ink::Empty));
             if modern && bw >= 16.0 && (whole || (l == x - bw / 2.0 && seen_w > 4.0)) {
                 out.prims.push(lk.accent(l, t, 4.0, seen_h, &pc.color));
             }

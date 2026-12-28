@@ -294,14 +294,22 @@ fn chunked(
                     return Ok(Chunked::Streamed { columns, rows });
                 }
                 drop(interp);
-                // a connector's folded query streams too
-                let mut interp = eval::Interp::new(&opts, shared);
+                // a connector's folded query streams too, and one a type step ends
+                let mut interp = eval::Interp::new(&opts, shared.clone());
                 let mut errors = Vec::new();
                 let mut counted = |t: crate::Chunk, more: &[usize]| {
                     crate::tally(&mut errors, more);
                     sink(t)
                 };
-                match fastremote::evaluate(&main, &mut interp, !opts.strict_errors, Some(&mut counted))? {
+                let typed = fastremote::typed(&main, &mut interp, &opts, Some(&mut counted));
+                let read = match typed {
+                    Some(r) => r?,
+                    None => {
+                        let mut interp = eval::Interp::new(&opts, shared);
+                        fastremote::evaluate(&main, &mut interp, !opts.strict_errors, Some(&mut counted))?
+                    }
+                };
+                match read {
                     fastremote::Outcome::Streamed(columns, rows) => {
                         told(&columns, &errors);
                         Ok(Chunked::Streamed { columns, rows })

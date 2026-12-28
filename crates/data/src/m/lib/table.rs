@@ -167,6 +167,7 @@ pub(crate) fn row_fn(interp: &mut Interp, t: &Table, row: &[Value], f: &Value) -
         vec![Value::Record(Rc::new(Record {
             names,
             view_error: false,
+            ty: None,
             values: row.to_vec(),
         }))],
     )
@@ -185,6 +186,7 @@ fn map_rows(
         let rec = Value::Record(Rc::new(Record {
             names: names.clone(),
             view_error: false,
+            ty: None,
             values: row.clone(),
         }));
         let r = interp.call(f, vec![rec]);
@@ -583,6 +585,7 @@ fn to_records(_: &mut Interp, a: &[Value]) -> Res<Value> {
                 Value::Record(Rc::new(Record {
                     names: names.clone(),
                     view_error: false,
+                    ty: None,
                     values: r.clone(),
                 }))
             })
@@ -803,14 +806,19 @@ fn transform_column_types(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         let out = make_rows(interp, cols, rows)?;
         return with_null_columns(interp, out, &added);
     }
+    let losing: Vec<_> = ops
+        .iter()
+        .map(|(i, ty)| columns::losing(interp, &t, *i, ty))
+        .collect();
     let mut rows = t.rows.to_vec();
     for row in &mut rows {
         interp.tick(ops.len() as u64)?;
-        for (i, ty) in &ops {
+        for ((i, ty), losing) in ops.iter().zip(&losing) {
             if let Some(cell) = row.get_mut(*i) {
                 if matches!(cell, Value::Error(_)) {
                     continue;
                 }
+                columns::note_rounded(losing.as_ref(), cell, &culture);
                 let r = convert::convert_to(cell, ty, &culture);
                 *cell = Value::store(r)?;
             }
@@ -1259,6 +1267,7 @@ impl TopRows {
                         vec![Value::Record(Rc::new(Record {
                             names: names.clone(),
                             view_error: false,
+                            ty: None,
                             values: rows.row(r),
                         }))],
                     )?,
@@ -1378,6 +1387,7 @@ pub(crate) fn sorted_rows(
                     vec![Value::Record(Rc::new(Record {
                         names: names.clone(),
                         view_error: false,
+                        ty: None,
                         values: t.rows.row(r),
                     }))],
                 )?,

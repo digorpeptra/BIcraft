@@ -11,7 +11,8 @@ import { dateLabel, formatNumber, isDateFormat } from "./runtime/format";
 import { cultureOf, langOf, word } from "./runtime/strings";
 import { Ink, inked } from "./runtime/contrast";
 import { nothing, roomOver, sayCuts, sayEmpty, unread, whyEmpty, withRows } from "./runtime/cuts";
-import { LegendView, SWATCH, legendFirst, legendRowOf, mirrorLegend } from "./runtime/legend";
+import { LegendView, SWATCH, legendFirst, legendRowOf, legendTitleBefore, mirrorLegend } from "./runtime/legend";
+import { aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
 import { Look, PALETTES, PRESETS, bar, clipTo, dim, dot, estW, lookOf, minimal, part, pushCard, radius, swatch, tile, valueLabel, widthUnits } from "./runtime/style";
 
 export const SPEC_VERSION = 1;
@@ -39,6 +40,8 @@ const MAX_SERIES_MARKS = 64;
 /** The text elements of `spec.text` and their settings (docs/formats/spec-visual.md "Text"). */
 const TEXT_PARTS = ["labels", "x", "y", "xTitle", "yTitle", "legend"];
 const TEXT_KEYS = ["show", "size", "family", "color", "bold", "italic", "underline"];
+/** The legend's places in `spec.legendPosition`. */
+const LEGEND_PLACES = ["top", "bottom", "left", "right"];
 /** Display units: 0 automatic, 1 none, then thousands to trillions. */
 export const UNITS = [0, 1, 1000, 1000000, 1000000000, 1000000000000];
 
@@ -87,6 +90,12 @@ export interface Axis {
     /** The order of a band scale's rows (null: the data view's). */
     sort: Sort | null;
 }
+/** How the gridlines are drawn (`spec.grid`; a null colour: the look's), whichever axis draws them. */
+export interface GridLook { color: string | null; width: number; style: string; }
+/** The plot area's background (`spec.plotArea`; a null colour: none) and its transparency in percent. */
+export interface PlotLook { color: string | null; transparency: number; }
+/** The border of the bars, rectangles and points (`spec.outline`; a null colour: the look's). */
+export interface OutlineLook { show: boolean; color: string | null; width: number; }
 export interface Spec {
     padding: number;
     palette: string[];
@@ -103,6 +112,15 @@ export interface Spec {
     legend: boolean | null;
     /** The legend is under the plot (`legendPosition` bottom). */
     legendBelow: boolean;
+    /** The side the legend stands at (`Left` or `Right`; "": at the top or under the plot). */
+    legendSide: string;
+    /** The legend's title (`legendTitle`): drawn when `show`; without a text the category field's name, where the legend names categories. */
+    legendTitle: { show: boolean; text: string };
+    grid: GridLook;
+    /** The X axis's line (null: the look's). */
+    axisColor: string | null;
+    plotArea: PlotLook;
+    outline: OutlineLook;
     marks: Mark[];
     /** The small multiples' options (panels are drawn when the `facet` role has a field). */
     facet: Facet;
@@ -483,12 +501,24 @@ function facetOf(v: any): Facet {
     return { columns, independent: s === "independent" };
 }
 
+/** An optional object of the spec with none but the keys `allowed` (`{}` when not given). */
+function partOf(v: any, allowed: string[], at: string): any {
+    if (v === undefined) {
+        return {};
+    }
+    if (!isObj(v)) {
+        throw fault("an object is needed", at);
+    }
+    keys(v, allowed, at);
+    return v;
+}
+
 /** Parses and checks a spec; throws an Error naming the faulty place. */
 export function parse(v: any): Spec {
     if (!isObj(v)) {
         throw fault("the spec must be a JSON object", "");
     }
-    keys(v, ["$schema", "version", "padding", "palette", "style", "text", "x", "y", "y2", "legend", "legendPosition", "marks", "facet"], "spec");
+    keys(v, ["$schema", "version", "padding", "palette", "style", "text", "x", "y", "y2", "legend", "legendPosition", "legendTitle", "grid", "axisColor", "plotArea", "outline", "marks", "facet"], "spec");
     if (v.version !== undefined && v.version !== SPEC_VERSION) {
         throw fault("{0} is the version BIcraft reads", "spec.version", SPEC_VERSION);
     }
@@ -515,10 +545,37 @@ export function parse(v: any): Spec {
         throw fault("only a band scale sorts (a linear or time scale places rows by their value)", "spec.x.sort");
     }
     const legend = v.legend === undefined ? null : boolOf(v.legend, "spec.legend");
-    if (v.legendPosition !== undefined && v.legendPosition !== "top" && v.legendPosition !== "bottom") {
-        throw fault("top or bottom", "spec.legendPosition");
+    if (v.legendPosition !== undefined && LEGEND_PLACES.indexOf(v.legendPosition) < 0) {
+        throw fault("one of {0}", "spec.legendPosition", LEGEND_PLACES.join(", "));
     }
     const legendBelow = v.legendPosition === "bottom";
+    const legendSide = v.legendPosition === "left" ? "Left" : v.legendPosition === "right" ? "Right" : "";
+    const lt = partOf(v.legendTitle, ["show", "text"], "spec.legendTitle");
+    const legendTitle = {
+        show: lt.show === undefined ? false : boolOf(lt.show, "spec.legendTitle.show"),
+        text: lt.text === undefined ? "" : textOf(lt.text, "spec.legendTitle.text"),
+    };
+    const gl = partOf(v.grid, ["color", "width", "style"], "spec.grid");
+    const grid: GridLook = {
+        color: gl.color === undefined ? null : colorOf(gl.color, "spec.grid.color"),
+        width: gl.width === undefined ? 1 : numOf(gl.width, "spec.grid.width", 0.5, 10),
+        style: gl.style === undefined ? "solid" : gl.style,
+    };
+    if (GRID_STYLES.indexOf(grid.style) < 0) {
+        throw fault("one of {0}", "spec.grid.style", GRID_STYLES.join(", "));
+    }
+    const axisColor = v.axisColor === undefined ? null : colorOf(v.axisColor, "spec.axisColor");
+    const pa = partOf(v.plotArea, ["color", "transparency"], "spec.plotArea");
+    const plotArea: PlotLook = {
+        color: pa.color === undefined ? null : colorOf(pa.color, "spec.plotArea.color"),
+        transparency: pa.transparency === undefined ? 0 : numOf(pa.transparency, "spec.plotArea.transparency", 0, 100),
+    };
+    const ol = partOf(v.outline, ["show", "color", "width"], "spec.outline");
+    const outline: OutlineLook = {
+        show: ol.show === undefined ? false : boolOf(ol.show, "spec.outline.show"),
+        color: ol.color === undefined ? null : colorOf(ol.color, "spec.outline.color"),
+        width: ol.width === undefined ? 1 : numOf(ol.width, "spec.outline.width", 0.5, 10),
+    };
     if (!Array.isArray(v.marks) || v.marks.length === 0 || v.marks.length > MAX_MARKS) {
         throw fault("a list of 1 to {0} marks is needed", "spec.marks", MAX_MARKS);
     }
@@ -577,7 +634,7 @@ export function parse(v: any): Spec {
     if (x.sort !== null && x.sort.by === null && !marks.some((m) => m.stack)) {
         throw fault("`stack` sorts by the stacked bars' total, and no mark has `stack`", "spec.x.sort.field");
     }
-    return { padding, palette, ownPalette, style, text, x, y, y2, legend, legendBelow, marks, facet };
+    return { padding, palette, ownPalette, style, text, x, y, y2, legend, legendBelow, legendSide, legendTitle, grid, axisColor, plotArea, outline, marks, facet };
 }
 
 /** The spec's `text` (font and number settings of its text elements), checked; colours upper case, decimals whole. */
@@ -1422,6 +1479,9 @@ export function dashes(out: Prim[], points: number[][], stroke: string, width: n
     }
 }
 
+/** Most dashes the gridlines of a chart, or of a whole grid of small multiples, are drawn with: past them the dashes and gaps grow longer. */
+const MAX_GRID_DASHES = 12000;
+
 /** The gridline styles (`gridStyle`). */
 export const GRID_STYLES = ["solid", "dashed", "dotted"];
 
@@ -1688,16 +1748,16 @@ export function layout(given: Spec, data: SpecData, w: number, h: number, hits?:
 
 function laidOut(given: Spec, data: SpecData, w: number, h: number, hits: Hit[] | undefined, theme: any, extra: Extra): Prim[] {
     if (data.facets && data.facets.length > 0) {
-        return layoutFacets(given, data, w, h, hits, theme, extra);
+        return layoutFacets(given, data, w, h, hits, theme, false, extra);
     }
     return layoutSorted(given, data, w, h, hits, theme, noPanel(), extra);
 }
 
-/** What a layout draws besides its spec: a small multiple's title (in place of the notice and the legend) and the grid's shared scales. */
-interface Panel { title: string | null; y: Domain | null; y2: Domain | null; x: Domain | null; }
+/** What a layout draws besides its spec: a small multiple's title (in place of the notice and the legend) and the grid's shared scales; `beside`: the legend's column and the card behind both are drawn already; `count`: how many panels the grid has. */
+interface Panel { title: string | null; y: Domain | null; y2: Domain | null; x: Domain | null; beside: boolean; count: number; }
 
 function noPanel(): Panel {
-    return { title: null, y: null, y2: null, x: null };
+    return { title: null, y: null, y2: null, x: null, beside: false, count: 1 };
 }
 
 /** One chart (or panel) with its rows sorted; the hits keep the data's row numbers. */
@@ -1975,12 +2035,68 @@ function legendItems(spec: Spec, data: SpecData, palette: string[]): Item[] {
     return items;
 }
 
-/** The legend row at `head`: a swatch and a name per item, from item `first` with how many are out of view when they do not all fit. Returns the view of a row that overflows. */
-function pushLegend(out: Prim[], look: Look, items: Item[], pad: number, head: number, w: number, TL: TextSet, name: number, first: number): LegendView | null {
+/** The legend's title: the text given, else the category field's name where the legend names categories; "" when it is not shown. */
+function legendTitleOf(spec: Spec, data: SpecData): string {
+    if (!spec.legendTitle.show) {
+        return "";
+    }
+    const own = spec.legendTitle.text.trim();
+    if (own !== "") {
+        return own;
+    }
+    return spec.marks.some((m) => m.name !== null) || !data.catName ? "" : data.catName.trim();
+}
+
+/** A visual whose legend stands at one side: the legend in its column, then `plot` drawn in the width that is left (null: no side named, or no room for both). `card`: the card behind both. */
+function withSide(spec: Spec, data: SpecData, look: Look, items: Item[], w: number, h: number, hits: Hit[] | undefined, card: boolean, plot: (w: number, hits: Hit[] | undefined) => Prim[]): Prim[] | null {
+    if (!aside(spec.legendSide)) {
+        return null;
+    }
+    const place = placed(spec.legendSide, turned(spec.style && spec.style.direction, data.locale));
+    const t = textOpts(spec.text, "legend", look.name, look.text);
+    const title = legendTitleOf(spec, data);
+    const names = items.map((i) => i[0]);
+    const wide = sideWidth(title, names, t.set.size, w);
+    const mine: Hit[] = [];
+    const inner = wide > 0 ? plot(w - wide, hits ? mine : undefined) : [];
+    if (inner.length === 0) {
+        return null;
+    }
+    const out: Prim[] = [];
+    if (card) {
+        pushCard(out, look, w, h);
+    }
+    sideLegend(out, look, place, wide, title, names, items.map((i) => i[1]), t.set.size, look.text, w, h, (p) => dressed(p, t), (p, i) => inked(p, items[i][2].kind, items[i][2].n));
+    const dx = place === "Left" ? wide : 0;
+    const base = out.length;
+    for (const hit of mine) {
+        if (hit.prim >= 0) {
+            hit.prim += base;
+        }
+        if (typeof hit.x === "number") {
+            hit.x = r2(hit.x + dx);
+        }
+        (hits || []).push(hit);
+    }
+    for (const p of inner) {
+        out.push(shifted(p, dx, 0));
+    }
+    return out;
+}
+
+/** The legend row at `head`, after its `title` ("": none): a swatch and a name per item, from item `first` with how many are out of view when they do not all fit. Returns the view of a row that overflows. */
+function pushLegend(out: Prim[], look: Look, title: string, items: Item[], pad: number, head: number, w: number, TL: TextSet, name: number, first: number): LegendView | null {
     const ly = head + (TL.size - name) / 2;
     const height = 18 + (TL.size - name);
-    const at = { x0: pad, right: w - pad, top: head, height, bar: head + height - 4, gap: 12, size: TL.size };
+    const before = out.length;
+    const x0 = legendTitleBefore(out, look, title, pad, ly + 9, w - pad, TL.size, (p) => styled(TL.color === look.text ? p : Object.assign(p, { fill: TL.color }), TL));
+    const at = { x0, right: w - pad, top: head, height, bar: head + height - 4, gap: 12, size: TL.size };
     const row = legendRowOf(items.map((i) => i[0]), (s) => clipTo(s, 30), at, first, look.text);
+    if (row.entries.length === 0 && title !== "") {
+        // the title left no room for an entry: the entries alone
+        out.length = before;
+        return pushLegend(out, look, "", items, pad, head, w, TL, name, first);
+    }
     const written = (x: number, s: string) => styled(text(x, ly + 9, s, TL.size, TL.color, "start", 0), TL);
     for (const e of row.entries) {
         const it = items[e.i];
@@ -2003,6 +2119,24 @@ export function percentText(s: string, lang: string): string {
     return s + cultureOf(lang).percent;
 }
 
+/** The gridlines `lines` ([x1, y1, x2, y2] each) of one of `count` panels, as the spec's `grid` draws them. */
+function pushGrid(out: Prim[], g: GridLook, look: Look, lines: number[][], count: number): void {
+    const ink = g.color !== null ? g.color : look.grid;
+    const [on, off] = g.style === "dashed" ? [4 * g.width, 3 * g.width] : [g.width, 2 * g.width];
+    let long = 0;
+    for (const l of lines) {
+        long += l[2] - l[0] + (l[3] - l[1]);
+    }
+    const f = Math.max((long / (on + off)) * count / MAX_GRID_DASHES, 1);
+    for (const l of lines) {
+        if (g.style === "solid" || f === 1) {
+            styledLine(out, [l[0], l[1]], [l[2], l[3]], ink, g.width, g.style);
+        } else {
+            dashes(out, [[l[0], l[1]], [l[2], l[3]]], ink, g.width, on * f, off * f);
+        }
+    }
+}
+
 /** `layout` over the rows in the data's order. */
 function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit[] | undefined, theme: any, panel: Panel, extra: Extra): Prim[] {
     const out: Prim[] = [];
@@ -2022,8 +2156,12 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
     const n = rows(data);
     const pad = spec.padding;
     // the legend (none in a small multiple: the grid has it)
-    const items = panel.title !== null ? [] : legendItems(spec, data, palette);
+    const items = panel.title !== null || panel.beside ? [] : legendItems(spec, data, palette);
     let legend = (spec.legend === null ? true : spec.legend) && items.length > 0;
+    const sided = legend ? withSide(spec, data, look, items, w, h, hits, true, (room, mine) => layoutRows(given, data, room, h, mine, theme, Object.assign({}, panel, { beside: true }), {})) : null;
+    if (sided !== null) {
+        return sided;
+    }
     // the right axis: its ticks and title take room on the right
     const rightMarks = spec.marks.some((m) => m.right);
     const raxis = rightMarks && spec.y2.axis;
@@ -2060,7 +2198,13 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
     if (right - left < 8 || bottom - top < 8) {
         return out;
     }
-    pushCard(out, look, w, h);
+    if (!panel.beside) {
+        pushCard(out, look, w, h);
+    }
+    if (spec.plotArea.color !== null) {
+        // (`role: plot`: the host's background in high contrast)
+        out.push(Object.assign(rect(left, top, right - left, bottom - top, spec.plotArea.color, r2(1 - spec.plotArea.transparency / 100)), { role: "plot" }));
+    }
     // the y domains: every y and y2 (a stacked mark's end) of the marks on each axis, unless the
     // grid of small multiples shares them
     const stack = stackBases(spec, data, n);
@@ -2070,24 +2214,29 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
     if (spec.x.scale !== "band") {
         f.x = panel.x !== null ? panel.x : domain(xValues(spec, data), spec.x.zero, spec.x.min, spec.x.max, spec.x.scale === "time" ? 4 : 5);
     }
+    const grid: number[][] = [];
+    const gridline = (x1: number, y1: number, x2: number, y2: number) => {
+        grid.push([x1, y1, x2, y2]);
+    };
     if (spec.y.grid) {
         for (const t of f.y.ticks) {
             const yy = f.ys(t);
-            out.push(line(left, yy, right, yy, look.grid, 1));
+            gridline(left, yy, right, yy);
         }
     }
     if (spec.x.grid && f.x) {
         for (const t of f.x.ticks) {
             const xx = f.xs(t);
-            out.push(line(xx, top, xx, bottom, look.grid, 1));
+            gridline(xx, top, xx, bottom);
         }
     }
     if (spec.y2.grid && y2dom !== null) {
         for (const t of y2dom.ticks) {
             const yy = f.ysIn(y2dom, t);
-            out.push(line(left, yy, right, yy, look.grid, 1));
+            gridline(left, yy, right, yy);
         }
     }
+    pushGrid(out, spec.grid, look, grid, panel.count);
     // each bar mark has its slot of the band, the stacked ones share the slot of the first
     const slots: number[] = spec.marks.map(() => 0);
     let nb = 0;
@@ -2153,7 +2302,7 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
         }
     }
     if (spec.x.axis) {
-        out.push(line(left, bottom, right, bottom, look.axis, 1));
+        out.push(line(left, bottom, right, bottom, spec.axisColor !== null ? spec.axisColor : look.axis, 1));
         const ly = bottom + 9 + (TX.size - tick) / 2;
         const dx = f.x;
         if (dx === null) {
@@ -2199,7 +2348,7 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
         pushNotice(out, look, notice, pad, w);
     }
     if (legend) {
-        extra.legend = pushLegend(out, look, items, pad, below ? footOf() - pad : head, w, TL, name, legendFirst(data.legendFirst));
+        extra.legend = pushLegend(out, look, legendTitleOf(spec, data), items, pad, below ? footOf() - pad : head, w, TL, name, legendFirst(data.legendFirst));
     }
     return out;
 }
@@ -2247,10 +2396,10 @@ function shifted(p: Prim, dx: number, dy: number): Prim {
  * Small multiples (docs/formats/spec-visual.md "Small multiples"): one panel per value of the
  * `facet` role (in the order the values first come, at most MAX_PANELS) in a grid, each laid out
  * as the spec over its rows and titled with its value; the notice line and the legend above the
- * grid. With shared scales every panel has every category (each once, in the data's order,
+ * grid (`beside`: the legend is drawn already, in its column). With shared scales every panel has every category (each once, in the data's order,
  * sorted by the totals over the panels) and the same y, right y and x domains.
  */
-function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: Hit[] | undefined, theme: any, extra: Extra): Prim[] {
+function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: Hit[] | undefined, theme: any, beside: boolean, extra: Extra): Prim[] {
     const out: Prim[] = [];
     if (!isFinite(w) || !isFinite(h)) {
         return out;
@@ -2359,8 +2508,12 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
         notes.push(panelsNotice(keys.length - shown, keys.length, data.lang));
     }
     let notice = notes.length > 0 ? notes.join("; ") : null;
-    const items = legendItems(spec, subset(data, union.slice(), union.map(() => null)), palette);
+    const items = beside ? [] : legendItems(spec, subset(data, union.slice(), union.map(() => null)), palette);
     let legend = (spec.legend === null ? true : spec.legend) && items.length > 0;
+    const sided = legend ? withSide(spec, data, look, items, w, h, hits, false, (room, mine) => layoutFacets(given, data, room, h, mine, theme, true, {})) : null;
+    if (sided !== null) {
+        return sided;
+    }
     const headOf = (n: boolean) => pad + (n ? 14 : 0);
     const below = spec.legendBelow;
     const legendH = 18 + (TL.size - name);
@@ -2387,7 +2540,7 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
     panels.forEach(([d, map], p) => {
         const px = half + cw * (p % cols);
         const py = gy + ch * Math.floor(p / cols);
-        const panel: Panel = { title: keys[p] ? facetLabel(keys[p], data.lang) : "", y: shared.y, y2: shared.y2, x: shared.x };
+        const panel: Panel = { title: keys[p] ? facetLabel(keys[p], data.lang) : "", y: shared.y, y2: shared.y2, x: shared.x, beside: false, count: shown };
         const mine: Hit[] = [];
         const prims = layoutSorted(pspec, d, cw, ch, hits ? mine : undefined, theme, panel, {});
         const base = out.length;
@@ -2413,7 +2566,7 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
         pushNotice(out, look, notice, pad, w);
     }
     if (legend) {
-        extra.legend = pushLegend(out, look, items, pad, below ? foot - pad : head, w, TL, name, legendFirst(data.legendFirst));
+        extra.legend = pushLegend(out, look, legendTitleOf(spec, data), items, pad, below ? foot - pad : head, w, TL, name, legendFirst(data.legendFirst));
     }
     return out;
 }
@@ -2479,6 +2632,16 @@ function stackedArea(f: Frame, m: Mark, mi: number, r: number[][], c: string, ou
             }
         }
     }
+}
+
+/** Bar, rectangle or point `p` with the border the spec sets (`outline`). */
+function bordered(f: Frame, p: Prim): Prim {
+    const o = f.spec.outline;
+    if (o.show) {
+        p.stroke = o.color !== null ? o.color : f.look.label;
+        p.sw = r2(o.width);
+    }
+    return p;
 }
 
 /** `slot`: how many bar slots a band has, and this mark's. */
@@ -2572,7 +2735,7 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits?:
                     delete p.rx;
                     delete p.sq;
                 }
-                return p;
+                return bordered(f, p);
             };
             // highlighted: a bar of a value from zero draws its highlighted part over the dimmed
             // full value; other bars are dimmed with their row
@@ -2657,7 +2820,7 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits?:
             const y = v !== null ? f.ys(v) : (f.top + f.bottom) / 2;
             if (m.kind === "point") {
                 const r = f.sizeAt(m, i, 4);
-                out.push(told(dot(f.look, x, y, r, f.colorAt(m, mi, i), m.opacity), i));
+                out.push(told(bordered(f, dot(f.look, x, y, r, f.colorAt(m, mi, i), m.opacity)), i));
                 hit(i);
                 label(i, x, y, "n", r + 6);
             } else {

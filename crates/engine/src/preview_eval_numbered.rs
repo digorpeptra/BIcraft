@@ -90,11 +90,45 @@ impl Numbered {
         }
     }
 
+    /// The combinations of `parts` that the `kept` rows of `sel` hold, in as many steps as they need.
+    /// `None`: a worker failed.
+    pub(super) fn of_rows(
+        sel: &scan::Selection<'_>,
+        parts: &[scan::KeyPart<'_>],
+        kept: usize,
+    ) -> Result<Option<Numbered>, Fail> {
+        let steps = in_steps(sel, parts, kept, || Ok(()))?;
+        Ok(steps.map(|steps| Numbered {
+            takes: (0..parts.len()).map(|i| (vec![i], None)).collect(),
+            cards: parts.iter().map(|p| p.card).collect(),
+            steps,
+            columns: parts.len(),
+        }))
+    }
+
+    /// The first row of each group among those of `sel`, the rows they were numbered for, with the groups.
+    /// `None`: they number no rows, or a worker failed.
+    pub(super) fn first_of_each(&self, sel: &scan::Selection<'_>) -> Option<(Vec<u32>, Vec<u32>)> {
+        self.steps.last()?.1.first_rows(sel)
+    }
+
+    /// The code of each column in group `g`, into `out`, for groups that are the combinations of the columns
+    /// themselves ([`Numbered::of_rows`], [`Numbered::of_combinations`]).
+    pub(super) fn codes_into(&self, g: usize, out: &mut [u32]) {
+        let (mut id, mut end) = (g, out.len());
+        for (take, held) in self.steps.iter().rev() {
+            let start = end.saturating_sub(*take);
+            let own = out.get_mut(start..end).unwrap_or_default();
+            id = held.last_codes(id, own) as usize;
+            end = start;
+        }
+    }
+
     /// The combinations a list of `len` holds, `columns` giving the codes of each of its columns and how
     /// many codes that column has, with the number of each: however many the columns could make.
     /// `None`: a worker failed.
     pub(in crate::preview::general) fn of_list(
-        columns: &[(Vec<u32>, usize)],
+        columns: &[(&[u32], usize)],
         len: usize,
     ) -> Result<Option<(Numbered, Vec<u32>)>, Fail> {
         let parts: Vec<scan::KeyPart<'_>> = columns
@@ -315,7 +349,7 @@ impl Engine<'_, '_> {
         if keys.is_empty() || whole && !self.classes_share(keys)? && !self.fewer_as_one(keys, n)? {
             return Ok(None);
         }
-        let (mut own, takes) = self.one_key_each(keys)?;
+        let (mut own, takes) = self.one_key_each(base, p, keys)?;
         let own_cards: Vec<usize> = own.iter().map(|(_, l)| l.card).collect();
         if !each && every(product(&own_cards), bytes, n) {
             let by = Numbered {
@@ -374,30 +408,46 @@ impl Engine<'_, '_> {
     /// Whether `keys` make far fewer groups over `rows` rows when those read through one column of the table are one key: at
     /// most a group for each of that column's codes.
     pub(super) fn fewer_as_one(&mut self, keys: &[(ColId, Arc<Lut>)], rows: usize) -> Result<bool, Fail> {
+        let cards = keys.iter().map(|(_, l)| l.card.max(1));
+        let groups = cards.fold(1usize, usize::saturating_mul);
+        let many = (rows / ROWS_PER_GROUP).clamp(MANY_GROUPS, MANY_ORDERED);
+        if groups < many {
+            return Ok(false);
+        }
+        Ok(self
+            .groups_as_one(keys)?
+            .is_some_and(|fewer| fewer <= groups / FEWER_GROUPS))
+    }
+
+    /// The most groups `keys` make when those read through one column of the table are one key; `None`: no
+    /// two are.
+    pub(super) fn groups_as_one(&mut self, keys: &[(ColId, Arc<Lut>)]) -> Result<Option<usize>, Fail> {
         // each column read, and the combinations of the keys read through it
         let mut columns: Vec<(ColId, usize)> = Vec::new();
-        let mut groups = 1usize;
         for (_, l) in keys {
-            groups = groups.saturating_mul(l.card.max(1));
             match columns.iter_mut().find(|(c, _)| *c == l.col && l.ids.is_none()) {
                 Some((_, n)) => *n = n.saturating_mul(l.card.max(1)),
                 None => columns.push((l.col, l.card.max(1))),
             }
         }
-        let many = (rows / ROWS_PER_GROUP).clamp(MANY_GROUPS, MANY_ORDERED);
-        if groups < many || columns.len() == keys.len() {
-            return Ok(false);
+        if columns.len() == keys.len() {
+            return Ok(None);
         }
-        let mut fewer = 1usize;
+        let mut groups = 1usize;
         for (c, n) in columns {
-            fewer = fewer.saturating_mul(n.min(self.col(c)?.values.len().max(1)));
+            groups = groups.saturating_mul(n.min(self.col(c)?.values.len().max(1)));
         }
-        Ok(fewer <= groups / FEWER_GROUPS)
+        Ok(Some(groups))
     }
 
     /// `keys` with those read through one column of the table as one, and the places in `keys` each
-    /// stands for.
-    fn one_key_each(&mut self, keys: &[(ColId, Arc<Lut>)]) -> Result<(Keys, Takes), Fail> {
+    /// stands for. Of that column, only the codes that `p` (the filters `base`) leaves are combined.
+    fn one_key_each(
+        &mut self,
+        base: &FCtx,
+        p: Option<&PredSet>,
+        keys: &[(ColId, Arc<Lut>)],
+    ) -> Result<(Keys, Takes), Fail> {
         let fps = self.wanted_fps(keys);
         let mut own: Keys = Vec::new();
         let mut takes = Takes::new();
@@ -418,9 +468,25 @@ impl Engine<'_, '_> {
                 continue;
             };
             let mut held = None;
+            // (the numbers are those of the codes left: another filter's are others)
+            let mut left_by: Vec<u64> = Vec::new();
             if of.len() > 1 {
-                let codes = self.col(l.col)?.values.len();
+                let read = self.col(l.col)?;
+                let codes = read.values.len();
                 self.tick(codes)?;
+                let mut left = scan::Selection::all(codes);
+                left.masks = p.map_or_else(Vec::new, |p| p.allowed_of(&read));
+                let mut kept = codes;
+                if !left.masks.is_empty() {
+                    kept = self.count_left(&left)?;
+                    for f in &base.filters {
+                        left_by.push(self.filter_fp(f)?);
+                    }
+                    left_by.sort_unstable();
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    rel_key(base).hash(&mut h);
+                    left_by.push(h.finish());
+                }
                 let own: Vec<u32> = (0..u32::try_from(codes).unwrap_or(u32::MAX)).collect();
                 let parts: Vec<scan::KeyPart<'_>> = of
                     .iter()
@@ -430,7 +496,11 @@ impl Engine<'_, '_> {
                         card: l.card,
                     })
                     .collect();
-                held = Combined::of(&scan::Selection::all(codes), &parts, codes);
+                held = Combined::of(&left, &parts, kept);
+                #[cfg(test)]
+                if !left.masks.is_empty() {
+                    AS_ONE.with(|n| n.set(n.get().max(held.as_ref().map_or(0, Combined::len))));
+                }
             }
             match held {
                 Some(h) => {
@@ -438,11 +508,12 @@ impl Engine<'_, '_> {
                     at.iter()
                         .filter_map(|i| Some((keys.get(*i)?.0, fps.get(*i)?)))
                         .for_each(|of| of.hash(&mut fp));
+                    left_by.hash(&mut fp);
                     own.push((
                         *g,
                         Arc::new(Lut {
                             col: l.col,
-                            map: Some(h.ids().to_vec()),
+                            map: Some(h.ids().to_vec().into()),
                             card: h.len(),
                             ids: None,
                             fp: fp.finish() | 1,
@@ -471,10 +542,19 @@ impl Engine<'_, '_> {
         let Some(p) = p else {
             return Ok(n);
         };
+        self.count_left(&p.selection())
+    }
+
+    /// How many rows `sel` selects.
+    pub(in crate::preview::general) fn count_left(
+        &mut self,
+        sel: &scan::Selection<'_>,
+    ) -> Result<usize, Fail> {
+        let n = sel.rows;
         self.tick_scan(n)?;
         let threads = scan::threads_for(n, 0);
         let one = || scan::Counts::new(1);
-        match scan::scan(&p.selection(), &scan::Key::single(), None, threads, one) {
+        match scan::scan(sel, &scan::Key::single(), None, threads, one) {
             Some(c) => Ok(c.0.first().map_or(0, |k| usize::try_from(*k).unwrap_or(n))),
             None => internal(),
         }
@@ -580,4 +660,10 @@ fn in_steps(
     }
     out.extend(last.map(|(take, h)| (take, Arc::new(h))));
     Ok((!out.is_empty()).then_some(out))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most combinations made one key under a filter on this thread.
+    pub(in crate::preview) static AS_ONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

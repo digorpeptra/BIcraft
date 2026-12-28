@@ -26,6 +26,7 @@ const VALUES: &[&str] = &["start", "end"];
 struct Rows<'a> {
     d: &'a Data,
     n: usize,
+    o: &'a Opts<'a>,
 }
 
 impl Rows<'_> {
@@ -81,6 +82,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let r = Rows {
         d,
         n: d.rows().min(MAX_ROWS),
+        o: &o,
     };
     if r.values().is_empty() {
         u.cuts.nothing(false);
@@ -218,6 +220,7 @@ fn dumbbell(
     let r = &Rows {
         d: r.d,
         n: r.n.min(room_for(bottom - top, least)),
+        o: r.o,
     };
     let rh = (bottom - top) / r.n as f64;
     u.cuts.add("Categories not drawn: {0}", r.d.rows() - r.n);
@@ -358,24 +361,30 @@ fn dumbbell(
         if let Some(a) = a {
             dots.push(out.len());
             out.push(
-                k.dot(
-                    xs(a),
-                    y,
-                    rad,
-                    r.d.row_color("colors.start", i).unwrap_or(&c.start),
-                    1.0,
+                r.o.outlined(
+                    k.dot(
+                        xs(a),
+                        y,
+                        rad,
+                        r.d.row_color("colors.start", i).unwrap_or(&c.start),
+                        1.0,
+                    ),
+                    k,
                 )
                 .inked(Ink::Hollow),
             );
         }
         if let Some(b) = b {
             dots.push(out.len());
-            out.push(k.dot(
-                xs(b),
-                y,
-                rad,
-                r.d.row_color("colors.end", i).unwrap_or(&c.end),
-                1.0,
+            out.push(r.o.outlined(
+                k.dot(
+                    xs(b),
+                    y,
+                    rad,
+                    r.d.row_color("colors.end", i).unwrap_or(&c.end),
+                    1.0,
+                ),
+                k,
             ));
         }
         for (t, ty) in tags.iter().zip(&at).filter(|(t, _)| t.row == i) {
@@ -623,12 +632,15 @@ fn slope(
         if let Some(a) = a {
             dots.push(out.len());
             out.push(
-                k.dot(
-                    x0,
-                    ys(a),
-                    dot_r,
-                    r.d.row_color("colors.start", i).unwrap_or(&c.start),
-                    1.0,
+                r.o.outlined(
+                    k.dot(
+                        x0,
+                        ys(a),
+                        dot_r,
+                        r.d.row_color("colors.start", i).unwrap_or(&c.start),
+                        1.0,
+                    ),
+                    k,
                 )
                 .inked(Ink::Hollow),
             );
@@ -646,12 +658,15 @@ fn slope(
         }
         if let Some(b) = b {
             dots.push(out.len());
-            out.push(k.dot(
-                x1,
-                ys(b),
-                dot_r,
-                r.d.row_color("colors.end", i).unwrap_or(&c.end),
-                1.0,
+            out.push(r.o.outlined(
+                k.dot(
+                    x1,
+                    ys(b),
+                    dot_r,
+                    r.d.row_color("colors.end", i).unwrap_or(&c.end),
+                    1.0,
+                ),
+                k,
             ));
             if let Some(s) = right_text(i).filter(|_| labels)
                 && let Some(y) = at[1].get(i).copied().flatten()

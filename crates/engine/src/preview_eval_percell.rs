@@ -7,7 +7,8 @@
 //! grouped by the cells' columns and the members' is the list: a member without a value counts for
 //! nothing in these iterators, and one with a value has rows in the cell, so it is among the members
 //! the cell sees. The groups are folded by cell, from a scan already kept when there is one, else from a
-//! dense one, else, when most pairs would be empty, without holding them ([`scan::Members`]).
+//! dense one, else, when most pairs would be empty, without holding them ([`scan::Members`]). Members with
+//! a row each are the rows, read once and never listed ([`scan::Alone`]).
 //!
 //! What this takes: the values of columns (one, or several of a `SUMMARIZE` or `CROSSJOIN`), one
 //! aggregation for each, conditions that compare it with a value the same in every cell, iterators
@@ -26,7 +27,10 @@ use super::super::{Acc, EntryKey, Lut, PredSet, Quick, rel_key, trace};
 use super::{
     Agg, At, Cells, ColData, ColId, Done, Engine, FCtx, FKind, Halt, Node, Scope, TabId, V, VecPlan, scan,
 };
-use crate::preview::limit;
+use crate::preview::{bound, limit};
+
+#[path = "preview_eval_percell_fold.rs"]
+pub(in crate::preview::general) mod fold;
 
 /// Most cells whose members are folded without holding the groups: each lane of the scan has a state
 /// for every cell.
@@ -54,13 +58,17 @@ struct Each {
     cols: Vec<ColId>,
     /// What the value of a member must be to count.
     tests: Vec<Test>,
+    /// What is folded, made of that value; none: the value.
+    made: Option<fold::Made>,
+    /// What is folded is a decimal number by its type ([`Met::decimal`]).
+    decimals: bool,
 }
 
 /// `value op with`.
-#[derive(Debug)]
-struct Test {
-    op: String,
-    with: V,
+#[derive(Debug, Clone)]
+pub(in crate::preview::general) struct Test {
+    pub(in crate::preview::general) op: String,
+    pub(in crate::preview::general) with: V,
 }
 
 /// Iterators in one another, the outer first, over an aggregation.
@@ -71,7 +79,7 @@ struct Shape {
 
 /// The values of a cell's members met so far, all of one type.
 #[derive(Debug, Clone)]
-pub(in super::super) struct Met {
+pub(in crate::preview::general) struct Met {
     n: u64,
     units: i128,
     sum: scan::RealSum,
@@ -82,12 +90,16 @@ pub(in super::super) struct Met {
     least_units: i64,
     most_units: i64,
     currency: bool,
+    /// The numbers are sums or averages of decimal ones: the evaluator adds them up as such, however large.
+    decimals: bool,
     /// A value this does not add up as the evaluator does.
     refused: bool,
+    /// The members met with a value, folded or not, where what is folded is made of it.
+    seen: u64,
 }
 
 /// The cells by number, ascending, with what their members give.
-pub(in super::super) type Folded = Vec<(u64, Met)>;
+pub(in crate::preview::general) type Folded = Vec<(u64, Met)>;
 
 /// What the kept folds are kept under: the scan, how many of its columns are the cells', and the
 /// conditions.
@@ -104,7 +116,9 @@ impl Met {
         least_units: i64::MAX,
         most_units: i64::MIN,
         currency: false,
+        decimals: false,
         refused: false,
+        seen: 0,
     };
 
     #[inline]
@@ -134,14 +148,27 @@ impl Met {
         match v {
             Quick::Blank => {}
             Quick::Cur(x) => self.units(x),
-            Quick::Whole(x) if whole::is_small(x) => self.number(x as f64),
+            Quick::Whole(x) if whole::is_small(x) => {
+                self.decimals = false;
+                self.number(x as f64);
+            }
             Quick::Whole(_) => self.refused = true,
-            Quick::Num(x) => self.number(x),
+            Quick::Num(x) => {
+                self.decimals = false;
+                self.number(x);
+            }
         }
     }
 
+    /// Adds a value of a column of decimal numbers.
+    #[inline]
+    fn decimal(&mut self, x: f64) {
+        self.decimals |= self.n == 0;
+        self.number(x);
+    }
+
     fn join(&mut self, o: &Met) {
-        self.n += o.n;
+        self.decimals = (self.decimals || self.n == 0) && (o.decimals || o.n == 0);
         self.units += o.units;
         self.sum.merge(&o.sum);
         self.size += o.size;
@@ -149,8 +176,11 @@ impl Met {
         self.most = self.most.max(o.most);
         self.least_units = self.least_units.min(o.least_units);
         self.most_units = self.most_units.max(o.most_units);
+        // (amounts and other numbers together are added otherwise)
+        self.refused |= o.refused || self.n > 0 && o.n > 0 && self.currency != o.currency;
         self.currency |= o.currency;
-        self.refused |= o.refused;
+        self.n += o.n;
+        self.seen += o.seen;
     }
 
     /// What `f` gives of them, as the evaluator's `iterate_agg` does; `None`: it must be asked.
@@ -178,7 +208,7 @@ impl Met {
             "MINX" => self.least,
             "MAXX" => self.most,
             // (whole numbers there add up in 128 bits)
-            _ if whole::is_past(self.size) => return None,
+            _ if !self.decimals && whole::is_past(self.size) => return None,
             "SUMX" => self.sum.value(),
             "AVERAGEX" => Bounds(self.least, self.most).average(self.sum.value(), self.n),
             _ => return None,
@@ -188,7 +218,7 @@ impl Met {
 }
 
 /// A value as the evaluator has it.
-fn shown(q: Quick) -> V {
+pub(in crate::preview::general) fn shown(q: Quick) -> V {
     match q {
         Quick::Blank => V::Blank,
         Quick::Cur(x) => V::Cur(x),
@@ -198,30 +228,42 @@ fn shown(q: Quick) -> V {
 }
 
 /// Joins the entries of one cell that follow each other, after putting them in order.
-fn in_order(mut all: Folded) -> Folded {
-    if !all.is_sorted_by_key(|(k, _)| *k) {
-        // (stable: the parts of a cell stay in the order they were met)
-        all.sort_by_key(|(k, _)| *k);
+fn in_order(all: Folded) -> Folded {
+    if all.is_sorted_by_key(|(k, _)| *k) {
+        return joined(all.iter().map(|(k, m)| (*k, m)));
     }
-    let mut out: Folded = Vec::with_capacity(all.len());
+    // (their places are sorted, not the entries, which are wide; the parts of a cell stay in the order they were met)
+    let mut places: Vec<(u64, usize)> = (all.iter().enumerate()).map(|(at, (k, _))| (*k, at)).collect();
+    scan::pool::sort(&mut places);
+    joined((places.iter()).filter_map(|(k, at)| all.get(*at).map(|(_, m)| (*k, m))))
+}
+
+/// The entries `all`, by cell, with those of one cell joined.
+fn joined<'m>(all: impl Iterator<Item = (u64, &'m Met)> + Clone) -> Folded {
+    let mut last = None;
+    let cells = (all.clone())
+        .filter(|(k, _)| last.replace(*k) != Some(*k))
+        .count();
+    let mut out: Folded = Vec::with_capacity(cells);
     for (k, m) in all {
         match out.last_mut() {
-            Some((last, met)) if *last == k => met.join(&m),
-            _ => out.push((k, m)),
+            Some((last, met)) if *last == k => met.join(m),
+            _ => out.push((k, m.clone())),
         }
     }
     out
 }
 
-/// Adds `v` to the last cell of `out`, or to a new one.
+/// Adds `v` to the last cell of `out`, or to a new one (`decimals`: [`Met::decimal`]).
 #[inline]
-fn push(out: &mut Folded, cell: u64, v: Quick) {
-    match out.last_mut() {
-        Some((last, met)) if *last == cell => met.add(v),
-        _ => {
-            let mut met = Met::NONE;
-            met.add(v);
-            out.push((cell, met));
+fn push(out: &mut Folded, cell: u64, v: Quick, decimals: bool) {
+    if out.last().is_none_or(|(last, _)| *last != cell) {
+        out.push((cell, Met::NONE));
+    }
+    if let Some((_, met)) = out.last_mut() {
+        match v {
+            Quick::Num(x) if decimals => met.decimal(x),
+            v => met.add(v),
         }
     }
 }
@@ -272,7 +314,7 @@ impl Engine<'_, '_> {
             }
         }
         let cols: Vec<ColId> = axes.iter().map(|(c, _)| *c).collect();
-        let (cards, folded) = self.folded_members(&shape, &level.fc, &cols)?;
+        let (cards, folded) = self.folded_members(&shape, &[], &level.fc, &cols)?;
         let mut seen: Vec<usize> = axes.iter().map(|(_, p)| *p).collect();
         seen.sort_unstable();
         let keys = self.keys(&seen, cells)?;
@@ -332,7 +374,7 @@ impl Engine<'_, '_> {
         let (work, refused) = (self.work, self.mem.refused);
         let mut run = || {
             let shape = self.shape(f, args, &at)?;
-            let (_, folded) = self.folded_members(&shape, s.fc, &[])?;
+            let (_, folded) = self.folded_members(&shape, &[], s.fc, &[])?;
             self.member_result(f, &folded, Some(0))
         };
         match run() {
@@ -407,9 +449,18 @@ impl Engine<'_, '_> {
                 if tested.is_some_and(|t| t != leaf) {
                     return Err(Halt::Leave);
                 }
-                each.push(Each { f, cols, tests });
+                each.push(Each {
+                    f,
+                    cols,
+                    tests,
+                    made: None,
+                    decimals: false,
+                });
                 let shape = Shape { each, leaf };
-                self.members_seen(&shape, of, at)?;
+                if of.is_some_and(|x| x != self.col_table(leaf.1).unwrap_or(x)) {
+                    return Err(Halt::Leave);
+                }
+                self.members_seen(&shape, &at.level.fc)?;
                 return Ok(shape);
             }
             // an iterator in the rows of this one
@@ -417,7 +468,13 @@ impl Engine<'_, '_> {
                 return Err(Halt::Leave);
             }
             let (inner, inner_args) = self.iterator_in(&body.ok_or(Halt::Leave)?, at)?;
-            each.push(Each { f, cols, tests });
+            each.push(Each {
+                f,
+                cols,
+                tests,
+                made: None,
+                decimals: false,
+            });
             (f, args) = (inner, inner_args);
         }
     }
@@ -576,10 +633,9 @@ impl Engine<'_, '_> {
 
     /// Whether each member with a value in a cell is one the cell's table lists, and its row makes the
     /// context the scan's groups are.
-    fn members_seen(&mut self, shape: &Shape, of: Option<TabId>, at: &At) -> Done<()> {
-        let fc = &at.level.fc;
+    fn members_seen(&mut self, shape: &Shape, fc: &FCtx) -> Done<()> {
         let t = self.col_table(shape.leaf.1)?;
-        if of.is_some_and(|x| x != t) || !fc.rels.is_empty() {
+        if !fc.rels.is_empty() {
             return Err(Halt::Leave);
         }
         let reach = self.reach(fc, t)?;
@@ -639,10 +695,12 @@ impl Engine<'_, '_> {
 
     // --- the folds ----------------------------------------------------------------------------
 
-    /// The members of `shape` folded by the columns `axes` in `fc`, with the codes of each of them.
+    /// The members of `shape` folded by the columns `axes` in `fc`, with the codes of each of them; `leaves`: what
+    /// is made of a member's value is made of these, where they are not the shape's own aggregation alone.
     fn folded_members(
         &mut self,
         shape: &Shape,
+        leaves: &[fold::Leaf],
         fc: &FCtx,
         axes: &[ColId],
     ) -> Done<(Vec<usize>, Arc<Folded>)> {
@@ -659,7 +717,10 @@ impl Engine<'_, '_> {
             base,
         } = self.read_through(fc, t, &cols)?;
         let (mut cards, mut folded);
-        if fanned.is_empty() {
+        if !leaves.is_empty() {
+            let (of, by) = self.fold_several(leaves, fc, &cols, cells, inner)?;
+            (cards, folded) = (of, Arc::new(by));
+        } else if fanned.is_empty() {
             if pos.len() != cols.len() {
                 return Err(Halt::Leave);
             }
@@ -697,11 +758,15 @@ impl Engine<'_, '_> {
             self.tick(folded.len())?;
             let mut next = Folded::new();
             for (cell, met) in folded.iter() {
-                push(&mut next, cell / of, met.result(f).ok_or(Halt::Leave)?);
+                let v = met.result(f).ok_or(Halt::Leave)?;
+                match &e.made {
+                    None => fold::push_result(&mut next, cell / of, v, e.decimals),
+                    Some(made) => fold::push_made(&mut next, cell / of, &[v], &[], (made, e.decimals))
+                        .ok_or(Halt::Leave)?,
+                }
             }
             folded = Arc::new(in_order(next));
         }
-        cards.truncate(axes.len());
         Ok((cards, folded))
     }
 
@@ -731,15 +796,19 @@ impl Engine<'_, '_> {
         };
         let held = self.store_mut()?.entries.contains_key(&key);
         let key: FoldKey = (key, pairs.cells, format!("{:?}", inner.tests));
-        if let Some(f) = self.store_mut()?.folds.get(&key) {
+        if inner.made.is_none()
+            && let Some(f) = self.store_mut()?.folds.get(&key)
+        {
             return Ok(Arc::clone(f));
         }
         let cards = pairs.cards();
         let places = numbered::product(&cards);
-        let few = places.is_some_and(|p| p <= FEW_PAIRS || p.saturating_mul(ROWS_PER_PAIR) <= pairs.rows);
+        let few = fold::few(places, pairs.rows);
         let mut folded = None;
-        if !held && !few {
-            folded = self.met_pairs((agg, c), pairs, inner)?;
+        // (one row for each member: what is held of them is as long as the table)
+        let alone = !few && self.a_row_each(pairs)?;
+        if alone || !held && !few {
+            folded = self.met_pairs((agg, c), pairs, inner, alone)?;
         }
         let folded = Arc::new(match folded {
             Some(f) => f,
@@ -748,7 +817,7 @@ impl Engine<'_, '_> {
                 self.fold_groups(&plan, &cards, pairs.cells, inner)?
             }
         });
-        if folded.len() <= MAX_KEPT_CELLS {
+        if inner.made.is_none() && folded.len() <= MAX_KEPT_CELLS {
             let store = self.store_mut()?;
             if store.folds.len() >= MAX_KEPT {
                 store.folds.clear();
@@ -778,12 +847,15 @@ impl Engine<'_, '_> {
             }
         }
         let lang = self.lang;
-        if !matches!(
-            entry.acc,
-            Acc::Rows(_) | Acc::Cur(_) | Acc::Int(_) | Acc::Real(..)
-        ) {
+        let extremes = self.extremes(plan, groups)?;
+        if extremes.is_none()
+            && !matches!(
+                entry.acc,
+                Acc::Rows(_) | Acc::Cur(_) | Acc::Int(_) | Acc::Real(..)
+            )
+        {
             // each group's value is made from what the scan holds of it
-            if groups > MAX_MADE {
+            if groups > bound(MAX_MADE, 4) {
                 return Err(Halt::Leave);
             }
             let mut out = Folded::new();
@@ -799,25 +871,37 @@ impl Engine<'_, '_> {
                 };
                 if keeps(lang, &inner.tests, v).ok_or(Halt::Leave)? {
                     entry.codes(g, &mut w, &mut codes);
-                    push(&mut out, cell_of(&codes, &strides), v);
+                    let cell = cell_of(&codes, &strides);
+                    match &inner.made {
+                        None => push(&mut out, cell, v, false),
+                        Some(made) => fold::push_made(&mut out, cell, &[v], &[], (made, inner.decimals))
+                            .ok_or(Halt::Leave)?,
+                    }
                 }
             }
             return Ok(in_order(out));
         }
         let keeps = |v: Quick| keeps(lang, &inner.tests, v);
+        let decimals = matches!(entry.acc, Acc::Real(..));
         let one = |task: usize| -> Option<Folded> {
             let first = task.checked_mul(TASK)?;
             let mut out = Folded::new();
             let mut codes = vec![0u32; plan.pos.len()];
             let mut w = Work::default();
             for g in first..first.saturating_add(TASK).min(groups) {
-                let v = plan.quick(Some(g))?;
+                let v = match &extremes {
+                    Some(e) => e.at(plan, g)?,
+                    None => plan.quick(Some(g))?,
+                };
                 if matches!(v, Quick::Blank) || !keeps(v)? {
                     continue;
                 }
                 entry.codes(g, &mut w, &mut codes);
                 let cell = cell_of(&codes, &strides);
-                push(&mut out, cell, v);
+                match &inner.made {
+                    None => push(&mut out, cell, v, decimals),
+                    Some(made) => fold::push_made(&mut out, cell, &[v], &[], (made, inner.decimals))?,
+                }
             }
             Some(out)
         };
@@ -829,8 +913,26 @@ impl Engine<'_, '_> {
         Ok(in_order(parts.ok_or(Halt::Leave)?.concat()))
     }
 
-    /// The pairs of `pairs` met and folded without being held. `None`: not this way.
-    fn met_pairs(&mut self, (agg, c): (Agg, ColId), pairs: &Pairs, inner: &Each) -> Done<Option<Folded>> {
+    /// Whether no two rows have the same members: one of their columns is the facts' own and has a value for
+    /// each row.
+    fn a_row_each(&mut self, pairs: &Pairs) -> Done<bool> {
+        for (c, l) in pairs.keys.get(pairs.cells..).unwrap_or(&[]) {
+            if self.col_table(*c)? == pairs.t && l.col == *c && self.row_each(*c)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The pairs of `pairs` met and folded without being held; `alone`: each is one row
+    /// ([`Engine::a_row_each`]). `None`: not this way.
+    fn met_pairs(
+        &mut self,
+        (agg, c): (Agg, ColId),
+        pairs: &Pairs,
+        inner: &Each,
+        alone: bool,
+    ) -> Done<Option<Folded>> {
         let (n, t) = (pairs.rows, pairs.t);
         let cards = pairs.cards();
         let (of_cells, of_members) = pairs.keys.split_at_checked(pairs.cells).ok_or(Halt::Leave)?;
@@ -839,7 +941,7 @@ impl Engine<'_, '_> {
             return Ok(None);
         };
         // (whose groups another request numbered: that scan has no more of them than the rows hold)
-        if self.numbers_known(t, &pairs.base, &pairs.keys, numbered::product(&cards))? {
+        if !alone && self.numbers_known(t, &pairs.base, &pairs.keys, numbered::product(&cards))? {
             return Ok(None);
         }
         let d = self.col(c)?;
@@ -859,14 +961,19 @@ impl Engine<'_, '_> {
             of_cells.iter().zip(first).map(|((_, l), d)| l.part(d)).collect();
         let by_member: Vec<scan::KeyPart<'_>> =
             of_members.iter().zip(last).map(|((_, l), d)| l.part(d)).collect();
-        let Some(members) = scan::Members::new(&sel, by_cell, by_member, kept) else {
+        let met = match alone {
+            true => scan::Alone::new(&sel, by_cell).map(Pass::Rows),
+            false => scan::Members::new(&sel, by_cell, by_member, kept).map(Pass::Pairs),
+        };
+        let Some(members) = met else {
             return Ok(None);
         };
         let states = cells
             .saturating_mul(scan::Members::lanes())
             .saturating_mul(std::mem::size_of::<Met>());
         let what = || format!("the members of {cells} cells over {kept} rows");
-        let Some(_held) = self.room_for(&what, scan::Members::bytes(kept).saturating_add(states)) else {
+        let routed = if alone { 0 } else { scan::Members::bytes(kept) };
+        let Some(_held) = self.room_for(&what, routed.saturating_add(states)) else {
             return Ok(None);
         };
         if self.tracing() {
@@ -879,6 +986,9 @@ impl Engine<'_, '_> {
         let make = || vec![Met::NONE; cells];
         let add = |s: &mut Vec<Met>, cell: usize, v: Option<Quick>| {
             if let Some(m) = s.get_mut(cell) {
+                if let Some(made) = &inner.made {
+                    return m.made(cell as u64, v, (made, inner.decimals));
+                }
                 match v.and_then(|v| Some((v, keeps(lang, &inner.tests, v)?))) {
                     Some((v, true)) => m.add(v),
                     Some((_, false)) => {}
@@ -912,9 +1022,25 @@ impl Engine<'_, '_> {
                     add(s, cell, whole_value(x, k, *currency, average));
                 })
             }
-            Read::Real(values, grid) => members.real(col, values, *grid, make, |s, cell, x, k| {
+            Read::Real(values, grid) => members.real(col, (values, *grid), make, |s, cell, x, k| {
                 let x = if average { x / k as f64 } else { x };
-                add(s, cell, (!x.is_nan()).then_some(Quick::Num(x)));
+                let kept = (!x.is_nan())
+                    .then(|| keeps(lang, &inner.tests, Quick::Num(x)))
+                    .flatten();
+                if let Some(m) = s.get_mut(cell) {
+                    if let Some(made) = &inner.made {
+                        return m.made(
+                            cell as u64,
+                            (!x.is_nan()).then_some(Quick::Num(x)),
+                            (made, inner.decimals),
+                        );
+                    }
+                    match kept {
+                        Some(true) => m.decimal(x),
+                        Some(false) => {}
+                        None => m.refused = true,
+                    }
+                }
             }),
         };
         self.trace_end(lanes.is_some(), Some(cells));
@@ -925,9 +1051,11 @@ impl Engine<'_, '_> {
                 a.join(b);
             }
         }
-        let met = |(_, m): &(u64, Met)| m.n > 0 || m.refused;
+        let met = |(_, m): &(u64, Met)| m.n > 0 || m.refused || m.seen > 0;
         #[cfg(test)]
         MET.with(|n| n.set(n.get().saturating_add(1)));
+        #[cfg(test)]
+        ALONE.with(|n| n.set(n.get().saturating_add(usize::from(alone))));
         Ok(Some((0u64..).zip(all).filter(met).collect()))
     }
 
@@ -1010,6 +1138,40 @@ impl Engine<'_, '_> {
     }
 }
 
+/// The scan that meets the pairs.
+enum Pass<'s, 'a> {
+    Pairs(scan::Members<'s, 'a>),
+    /// Each row is one.
+    Rows(scan::Alone<'s, 'a>),
+}
+
+impl Pass<'_, '_> {
+    fn whole<L: Send>(
+        &self,
+        values: scan::MemberValues<'_>,
+        make: impl Fn() -> L + Sync,
+        f: impl Fn(&mut L, usize, i64, u64) + Sync,
+    ) -> Option<Vec<L>> {
+        match self {
+            Pass::Pairs(m) => m.whole(values, make, f),
+            Pass::Rows(m) => m.whole(values, make, f),
+        }
+    }
+
+    fn real<L: Send>(
+        &self,
+        col: scan::Col<'_>,
+        (values, grid): (&[f64], scan::Grid),
+        make: impl Fn() -> L + Sync,
+        f: impl Fn(&mut L, usize, f64, u64) + Sync,
+    ) -> Option<Vec<L>> {
+        match self {
+            Pass::Pairs(m) => m.real(col, values, grid, make, f),
+            Pass::Rows(m) => m.real(col, values, make, f),
+        }
+    }
+}
+
 /// How the values of a column's rows are read.
 enum Read {
     Rows,
@@ -1045,6 +1207,14 @@ thread_local! {
     /// Iterators folded so far on this thread, and those whose groups were not held.
     static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Those of [`MET`] whose members were the rows.
+    static ALONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Iterators folded so far on this thread whose members were the rows.
+#[cfg(test)]
+pub(in crate::preview::general) fn alone_hits() -> usize {
+    ALONE.with(std::cell::Cell::get)
 }
 
 /// Iterators folded so far on this thread, and those whose groups were not held.

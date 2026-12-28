@@ -134,7 +134,7 @@ pub(in crate::preview) fn first_rows(
         }
         _ => None,
     };
-    let mut eng = Engine::new(ctx);
+    let mut eng = Engine::of_visual(ctx);
     let (fields, columns, group_names) = visual_fields(&mut eng, v, q)?;
     let shown = v.fields.len();
     let groups = eng.group_cols.clone();

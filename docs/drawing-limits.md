@@ -71,6 +71,7 @@ What shows by itself, without a line:
 | Visual | Limit | How the reader learns it |
 |---|---|---|
 | Table, multi-row card, slicer, matrix with rows, bar, column, line, area and combo chart, waterfall with a breakdown | the snapshot's 1,000 rows | none is left out in the app and the exports: a window is read where the reader scrolls (`further.rs`); a window that is refused, and the HTML viewer, say "First rows only: 1,000 / 5,000" |
+| KPI | 30,000 steps (1,000 before 2026-12-26, its value then the 1,000th's) | "First rows only" |
 | Pie, donut, funnel, treemap, ribbon, scatter, maps, Gantt, matrix without rows, waterfall without a breakdown, any other data visual | the snapshot's 1,000 rows | "First rows only: 1,000 / 5,000" (silent before) |
 | Chart with a legend or many values | 60 series (`data::MAX_SERIES`) | "Series not drawn: 15" (silent before) |
 | Table, matrix | 200 columns or values (`data::MAX_FIELDS`) | "Columns not drawn: 7". A table drew 24 before, and the HTML viewer 4 values of a matrix, both silent |
@@ -80,7 +81,7 @@ What shows by itself, without a line:
 | Chart over dates or numbers | 3,500 points (`sampling::MAX_POINTS`) | sampled: each stretch keeps its lowest and highest value, so no peak is lost ([render.md](render.md)) |
 | Small multiples | 36 panels at once | a scroll bar |
 | Waterfall with a breakdown | the items shown, 5 by default | a step called Other |
-| Decomposition tree | the bars that fit (100 at most) and 1,000 members a level | arrows scroll a level's bars; past 1,000 members see [G546](gaps-open.md#g546-limits-still-without-a-word-2026-12-24) |
+| Decomposition tree | the bars that fit (100 at most) and 1,000 members a level | arrows scroll a level's bars; past 1,000 members, "First rows only" (silent before 2026-12-26) |
 | Forecast, anomalies, analysis lines, error bars | 100,000 points, 1,000 forecast points, 12 legend series, first rows only | the sentences of `limits.rs`: Analytics pane, `visual.analytics`, the render note |
 | Key influencers | 12 Explain by fields, 20,000 rows a field, 10 influencers | the analysis' `notes` name the fields left out; the visual is badged as an estimate |
 | Map | 10 places named in the note and the tooltip | "and N more" |
@@ -99,7 +100,7 @@ What shows by itself, without a line:
 | `query.preview`, `query.profile`, `data.preview` rows | `truncated` in the answer, "more than" in the pane |
 | `visual.export_data`: 30,000 rows in CSV, 150,000 in Excel | `truncated` and a warning; a note in the workbook |
 | Text box: 500 paragraphs, 2,000 runs, 20,000 characters | `truncated` on the visual; see [G546](gaps-open.md#g546-limits-still-without-a-word-2026-12-24) |
-| Conditional formats: 50 rules, 50 cases; colours, sorts and lines of a visual: 500 and 50 | not said: [G546](gaps-open.md#g546-limits-still-without-a-word-2026-12-24) |
+| Conditional formats: 500 rules, 500 cases; colours, sorts and lines of a visual: 500 and 50 | not said: [G546](gaps-open.md#g546-limits-still-without-a-word-2026-12-24) |
 
 ## Limits of the machinery
 

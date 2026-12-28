@@ -193,7 +193,7 @@ impl VertipaqStore {
                     .collect::<Result<Vec<_>, Miss>>()?
             };
             let mut segs = read;
-            let Some(ids) = first_seen_ids(&mut segs)? else {
+            let Some((ids, _)) = first_seen_ids(&mut segs)? else {
                 return Err(Miss::Error(format!(
                     "column '{table}'[{column}] cannot be read segment by segment (data ids outside its \
                      segments' statistics)"
@@ -214,7 +214,10 @@ impl VertipaqStore {
             i = j;
         }
         drop(seen);
-        let (values, lut, blank, affine) = self.codes(loc, distinct)?;
+        let (values, lut, blank, affine) = self.codes(loc, super::Met::Each(distinct, None))?;
+        let super::CodeTable::Made(lut) = lut else {
+            return Err(Miss::Error("a column's codes were not found".into()));
+        };
         let packed = Packed::new_lazy(placeholders, lut, stats, lazy)
             .ok_or_else(|| Miss::Error("a column reader failed".into()))?;
         Ok(ColData {

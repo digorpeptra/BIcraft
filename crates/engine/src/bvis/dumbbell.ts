@@ -3,7 +3,7 @@
 "use strict";
 
 import { Prim, TextOpts, dressed, est, inside, line, shownOr, text, unitText } from "./spec";
-import { Axis, Data, Lines, Out, Title, axisDomain, axisOf, fade, PAD, col, fit, labelOf, labelWidth, langIn, legend, legendRow, linesOf, namesOf, num, optColor, optFlag, path, plotBack, rowColor, rowExtra, roomFor, rows, scale, textAt, titleBelow, titleBeside, titleOf, turnedOptions, valueText, xAxis, xGrid, ownText } from "./common";
+import { Axis, Data, Lines, Out, Title, axisDomain, axisOf, fade, PAD, col, fit, labelOf, labelWidth, langIn, legend, legendRow, linesOf, namesOf, num, optColor, optFlag, outlined, path, plotBack, rowColor, rowExtra, roomFor, rows, scale, textAt, titleBelow, titleBeside, titleOf, turnedOptions, valueText, xAxis, xGrid, ownText } from "./common";
 import { legendFirst } from "./runtime/legend";
 import { Look, clipTo, color, dot, lineWidth, lookOf, minimal, mix, pushCard, stemWidth, valueLabel } from "./runtime/style";
 import { inked } from "./runtime/contrast";
@@ -46,7 +46,7 @@ interface Colors {
 }
 
 class Rows {
-    constructor(public d: Data, public n: number) {}
+    constructor(public d: Data, public n: number, public o: any) {}
     start(i: number): number | null {
         return num(col(this.d, "start", 0), i);
     }
@@ -122,7 +122,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
 function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const prims: Prim[] = [];
     const slopeMode = optFlag(o, "style", "slope", false);
-    const r = new Rows(d, Math.min(rows(d), MAX_ROWS));
+    const r = new Rows(d, Math.min(rows(d), MAX_ROWS), o);
     if (r.values().length === 0) {
         nothing((out && out.cuts) || [], false);
         return prims;
@@ -182,7 +182,7 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
         return;
     }
     // the rows that have the room to be read; the others are counted
-    r = new Rows(r.d, Math.min(r.n, roomFor(bottom - top, showX ? tt.x.set.size * 0.9 : LEAST)));
+    r = new Rows(r.d, Math.min(r.n, roomFor(bottom - top, showX ? tt.x.set.size * 0.9 : LEAST)), r.o);
     const rh = (bottom - top) / r.n;
     cut((out && out.cuts) || [], "Categories not drawn: {0}", rows(r.d) - r.n);
     const rad = Math.min(Math.max(rh * 0.3, 2), minimal(k) ? 6 : 7);
@@ -304,11 +304,11 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
         }
         if (a !== null) {
             dots.push(prims.length);
-            prims.push(inked(dot(k, xs(a), y, rad, rowColor(r.d, "colors.start", i) || c.start, 1), "hollow"));
+            prims.push(inked(outlined(dot(k, xs(a), y, rad, rowColor(r.d, "colors.start", i) || c.start, 1), r.o, k), "hollow"));
         }
         if (b !== null) {
             dots.push(prims.length);
-            prims.push(dot(k, xs(b), y, rad, rowColor(r.d, "colors.end", i) || c.end, 1));
+            prims.push(outlined(dot(k, xs(b), y, rad, rowColor(r.d, "colors.end", i) || c.end, 1), r.o, k));
         }
         for (let j = 0; j < tags.length; j++) {
             const t = tags[j];
@@ -511,7 +511,7 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: numbe
         }
         if (a !== null) {
             dots.push(prims.length);
-            prims.push(inked(dot(k, x0, ys(a), dotR, rowColor(r.d, "colors.start", i) || c.start, 1), "hollow"));
+            prims.push(inked(outlined(dot(k, x0, ys(a), dotR, rowColor(r.d, "colors.start", i) || c.start, 1), r.o, k), "hollow"));
             const s = leftText(i);
             const ly = at[0][i];
             if (labels && s !== null && ly !== null) {
@@ -525,7 +525,7 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: numbe
         }
         if (b !== null) {
             dots.push(prims.length);
-            prims.push(dot(k, x1, ys(b), dotR, rowColor(r.d, "colors.end", i) || c.end, 1));
+            prims.push(outlined(dot(k, x1, ys(b), dotR, rowColor(r.d, "colors.end", i) || c.end, 1), r.o, k));
             const s = rightText(i);
             const ry = at[1][i];
             if (labels && s !== null && ry !== null) {

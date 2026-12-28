@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+use bicraft_scan::pool::Once as _;
 use serde_json::{Value, json};
 
 use super::store::{Codes, ColData, Miss};
@@ -33,7 +34,7 @@ pub(crate) fn parse_budget(text: &str) -> Result<Option<u64>, String> {
 /// `BICRAFT_MEMORY_BUDGET`, read once per process (an unreadable value: no budget).
 fn env_budget() -> Option<u64> {
     static BUDGET: OnceLock<Option<u64>> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
+    *BUDGET.once(|| {
         bicraft_env::var("BICRAFT_MEMORY_BUDGET")
             .ok()
             .and_then(|v| parse_budget(&v).ok().flatten())
@@ -44,7 +45,7 @@ fn env_budget() -> Option<u64> {
 /// to no cap (`0`, `unlimited`).
 fn env_query_budget() -> Option<Option<u64>> {
     static BUDGET: OnceLock<Option<Option<u64>>> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
+    *BUDGET.once(|| {
         bicraft_env::var("BICRAFT_QUERY_BUDGET")
             .ok()
             .and_then(|v| parse_budget(&v).ok())
@@ -357,6 +358,11 @@ impl Memory {
     }
 }
 
+/// Whether `bytes` are little of `budget`: what takes them need not be weighed against what is kept.
+pub(super) fn small_beside(bytes: usize, budget: Option<usize>) -> bool {
+    budget.is_none_or(|b| bytes <= b / 4)
+}
+
 /// Bytes of a column that do not change once it is read: its codes (compressed segments and id
 /// table, or one code per row) and its values, those read when a query needs them aside.
 pub(crate) fn base_bytes(c: &ColData) -> usize {
@@ -386,18 +392,27 @@ fn values_bytes(c: &ColData) -> usize {
         d.wholes.get().is_some(),
     ];
     let sets = numbers.iter().filter(|held| **held).count();
+    // (as vectors read them: 8 bytes each)
+    let flat = usize::from(d.flat.get().is_some_and(Option::is_some));
+    let each = sets.saturating_mul(16).saturating_add(flat.saturating_mul(8));
     c.values
         .read_bytes()
-        .saturating_add(c.values.len().saturating_mul(16).saturating_mul(sets))
+        .saturating_add(c.values.len_at_most().saturating_mul(each))
         .saturating_add(d.sums.get().map_or(0, bicraft_scan::ValueTable::bytes))
         .saturating_add(d.reals.get().map_or(0, |r| r.as_ref().map_or(0, |v| v.bytes())))
+        .saturating_add(
+            d.by_value
+                .get()
+                .map_or(0, |r| r.as_ref().map_or(0, |v| v.bytes())),
+        )
+        .saturating_add(d.cuts.bytes())
 }
 
 /// Bytes of what queries add to a column: its unpacked codes, its values once read and its derived
 /// tables.
 fn changing_bytes(c: &ColData) -> usize {
     let d = c.derived.get();
-    let n = c.values.len();
+    let n = c.values.len_at_most();
     let per = |set: bool, b: usize| if set { n.saturating_mul(b) } else { 0 };
     let mut derived = d
         .index

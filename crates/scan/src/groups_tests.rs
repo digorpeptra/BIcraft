@@ -121,8 +121,36 @@ fn columns_past_64_bits_are_not_numbered() {
     assert!(Combined::fits(&[big, big]));
     assert!(Combined::fits(&[1 << 20, 1 << 11, 1 << 20, 1 << 11]));
     assert!(!Combined::fits(&[big, big, 2]));
-    // (each half has to fit in 32 bits)
-    assert!(!Combined::fits(&[1 << 20, 1 << 20, 1 << 20]));
+    // (no cut in two halves of 32 bits: three numbers read them)
+    assert!(Combined::fits(&[1 << 20, 1 << 20, 1 << 20]));
+    assert!(!Combined::fits(&[1 << 22, 1 << 22, 1 << 22]));
+    assert!(!Combined::fits(&[1 << 33, 2]));
+}
+
+#[test]
+fn columns_of_many_values_that_no_two_halves_hold_are_numbered_alike() {
+    // (told to have far more codes than the rows meet, as the names and birthdays of millions of members)
+    let cards: [&[usize]; 4] = [
+        &[1 << 20, 1 << 20, 1 << 20],
+        &[100_000, 2_500_000, 30_000],
+        &[4_096, 4_096, 4_096, 4_096, 4_096],
+        &[2, 1 << 20, 9_000, 1 << 20, 500],
+    ];
+    for (case, cards) in (0u64..).zip(cards) {
+        assert_eq!(super::combined::halves(cards), None);
+        let r = |k: u64| splitmix(case * 91 + k);
+        let n = [150_000usize, 900][(case % 2) as usize];
+        let columns: Vec<Column> = (0u64..)
+            .zip(cards)
+            .map(|(c, card)| (codes(r(c), n, *card as u32, c == 1, case == 2), None, *card))
+            .collect();
+        for out_of in [1, 2, 40] {
+            let keep: Vec<bool> = (0..n as u64)
+                .map(|i| splitmix(i ^ r(9)).is_multiple_of(out_of))
+                .collect();
+            check_combined(&columns, &keep);
+        }
+    }
 }
 
 #[test]
@@ -237,7 +265,15 @@ fn groups_edges_micro() {
             "doubles by {groups}: a sink per morsel {ordered:.0?} ms, by ranges {ranged:.0} ms; integers {whole:.0} ms"
         );
     }
-    for (a, b, c) in [(100_000u32, 2_000u32, 1u32), (400_000, 2_000, 1_826), (12, 60, 1)] {
+    for (a, b, c) in [
+        (100_000u32, 2_000u32, 1u32),
+        (400_000, 2_000, 1_826),
+        (12, 60, 1),
+        (430, 507, 1),
+        (2_000, 5_000, 1),
+        (10_000, 3_000, 1),
+        (10_000, 7_000, 1),
+    ] {
         let cols = [
             codes(1, n, a, false, false),
             codes(2, n, b, false, false),

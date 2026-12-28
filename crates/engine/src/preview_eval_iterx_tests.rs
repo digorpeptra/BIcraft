@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 
 use super::super::store::{Codes, ColData};
 use super::storage::blocks::blocks_hits;
+use super::storage::blocks::vectors::{set_vectors_off, vector_hits};
 use super::storage::cells::set_cells_off;
-use super::storage::iterx::{iterx_hits, numbered_hits, set_tally_few};
+use super::storage::iterx::{iterx_hits, kept_columns, numbered_hits, set_tally_few};
 use super::storage_tests::{evaluate, same};
 use crate::Session;
 
@@ -431,11 +432,10 @@ fn grouped_iterators_match_the_reference_evaluator() {
     );
 }
 
-/// Decimals whose compensated sum follows their order: each cell adds its combinations in the order of
-/// their first rows, two products of one weight as one combination, as a cell on its own does.
-#[test]
-fn grouped_iterators_add_in_the_order_of_the_rows() {
-    let mut s = snowflake(1, 300, false);
+/// A snowflake whose facts are `rows`: a product (1 and 2 are of the group "repeated", 3 of "ordered"), and a
+/// decimal number (NaN: a blank).
+fn decimals(rows: &[(i64, f64)]) -> Session {
+    let s = snowflake(1, 300, false);
     let ints = |v: &[i64]| col(v.iter().map(|x| CellValue::Int(*x)).collect());
     let texts = |v: &[&str]| col(v.iter().map(|x| CellValue::Text((*x).into())).collect());
     super::super::inject_table(
@@ -460,22 +460,6 @@ fn grouped_iterators_add_in_the_order_of_the_rows() {
             ("Poids".into(), ints(&[1, 1, 1])),
         ],
     );
-    let (large, small) = (2f64.powi(100), 2f64.powi(-60));
-    let mut rows = vec![
-        // (the small number comes back by the other product once the ones are gone)
-        (1, large),
-        (1, small),
-        (1, 1.0),
-        (1, -1.0),
-        (2, small),
-        (1, -large),
-        (3, large),
-        (3, small),
-        (3, 1.0),
-        (3, -1.0),
-        (3, -large),
-    ];
-    rows.resize(300, (3, 0.0));
     let n = rows.len();
     let one = |v: i64| packed(vec![CellValue::Int(v); n], 64);
     super::super::inject_table(
@@ -493,16 +477,159 @@ fn grouped_iterators_add_in_the_order_of_the_rows() {
             ("Amt".into(), packed(vec![CellValue::Decimal(10_000); n], 64)),
             (
                 "Real".into(),
-                packed(rows.iter().map(|(_, x)| CellValue::Real(*x)).collect(), 64),
+                packed(
+                    rows.iter()
+                        .map(|(_, x)| {
+                            if x.is_nan() {
+                                CellValue::Null
+                            } else {
+                                CellValue::Real(*x)
+                            }
+                        })
+                        .collect(),
+                    64,
+                ),
             ),
         ],
     );
+    s
+}
+
+/// Decimals that take each other away: each cell adds its combinations, two products of one weight as one, without
+/// losing a small number beside a large one.
+#[test]
+fn grouped_iterators_keep_what_is_small_beside_what_goes() {
+    let (large, small) = (2f64.powi(100), 2f64.powi(-60));
+    let mut rows = vec![
+        // (the small number comes back by the other product once the ones are gone)
+        (1, large),
+        (1, small),
+        (1, 1.0),
+        (1, -1.0),
+        (2, small),
+        (1, -large),
+        (3, large),
+        (3, small),
+        (3, 1.0),
+        (3, -1.0),
+        (3, -large),
+    ];
+    rows.resize(300, (3, 0.0));
+    let mut s = decimals(&rows);
+    let q =
+        "EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", SUMX(F, F[Real] * RELATED(D[Poids]))) ORDER BY G[GName]";
     let before = iterx_hits();
-    check(
-        &mut s,
-        "EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", SUMX(F, F[Real] * RELATED(D[Poids]))) ORDER BY G[GName]",
-    );
+    check(&mut s, q);
     assert!(iterx_hits().1 > before.1, "the weighted path taken");
+}
+
+/// Sums of doubles on vectors are exact, whichever thread adds a row: a small number beside a large one that goes, rows
+/// later, is not lost.
+#[test]
+fn doubles_far_apart_add_up_on_vectors_whoever_adds_them() {
+    let (large, small) = (2f64.powi(100), 2f64.powi(-60));
+    // (many values, so that the combinations are not evaluated one by one)
+    let mut rows: Vec<(i64, f64)> = (0..40_000).map(|i| (3, f64::from(i % 900))).collect();
+    for (at, x) in [
+        (0, large),
+        (1, 1.0),
+        (30_000, -1.0),
+        (30_001, small),
+        (30_002, -large),
+    ] {
+        rows[at] = (1, x);
+    }
+    let mut s = decimals(&rows);
+    let q = "EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", SUMX(F, F[Real] * RELATED(D[Poids])), \
+             \"y\", AVERAGEX(F, F[Real] * RELATED(D[Poids]))) ORDER BY G[GName]";
+    let reference = evaluate(&mut s, q, false).unwrap();
+    for threads in [1, 3] {
+        let before = vector_hits();
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        bicraft_scan::set_threads(Some(threads));
+        let got = evaluate(&mut s, q, true).unwrap();
+        bicraft_scan::set_threads(None);
+        assert_eq!(vector_hits(), before + 2);
+        assert_eq!(got, reference, "{threads} threads");
+    }
+}
+
+/// A column with nearly as many numbers as rows is read by row on vectors: its blanks, the rows a condition keeps, many
+/// or few, and those of each cell are the evaluator's.
+#[test]
+fn numbers_read_by_row_on_vectors_are_the_columns() {
+    let value = |i: i32| match i % 11 {
+        3 => f64::NAN,
+        _ => f64::from(i.wrapping_mul(7_919) % 100_003) / 7.0,
+    };
+    let rows: Vec<(i64, f64)> = (0..90_000).map(|i| (1 + i64::from(i % 3), value(i))).collect();
+    let mut s = decimals(&rows);
+    for body in [
+        "SUMX(F, F[Real] / 3)",
+        "AVERAGEX(F, F[Real] * 1.5)",
+        "COUNTX(F, F[Real] * 2)",
+        "SUMX(F, IF(F[Real] > 7000, F[Real], 1))",
+        "SUMX(FILTER(F, F[Real] > 14100), F[Real] * F[DKey])",
+        "SUMX(F, IF(ISBLANK(F[Real]), 0.1, 0))",
+    ] {
+        let q = format!("EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", {body}) ORDER BY G[GName]");
+        let reference = evaluate(&mut s, &q, false).unwrap();
+        let before = vector_hits();
+        let got = evaluate(&mut s, &q, true).unwrap();
+        assert_eq!(got, reference, "{q}");
+        assert!(vector_hits() > before, "on vectors: {q}");
+    }
+}
+
+/// A condition on many values is computed with the rows, whether it keeps many of them or few.
+#[test]
+fn a_condition_on_many_values_is_computed_with_the_rows() {
+    // (values enough to be judged with the rows, and a body of few to be evaluated once each)
+    let rows: Vec<(i64, f64)> = (0..40_000i32)
+        .map(|i| (1 + i64::from(i % 3), f64::from(i % 4_000)))
+        .collect();
+    let mut s = decimals(&rows);
+    let q = |least: u32| {
+        format!(
+            "EVALUATE SUMMARIZECOLUMNS(G[GName], \"x\", SUMX(FILTER(F, F[Real] > {least}), F[DKey] / 7)) ORDER BY G[GName]"
+        )
+    };
+    for least in [900, 3_998] {
+        let reference = evaluate(&mut s, &q(least), false).unwrap();
+        let before = vector_hits();
+        let got = evaluate(&mut s, &q(least), true).unwrap();
+        assert_eq!(got, reference);
+        assert!(vector_hits() > before, "over {least}");
+    }
+}
+
+/// An iterator that adds one column in the rows a condition on another keeps aggregates it under that filter, when
+/// the values judged are few beside the rows; the same as the evaluator, under slicers too.
+#[test]
+fn one_column_of_the_rows_a_condition_keeps_is_aggregated_under_it() {
+    let rows: Vec<(i64, f64)> = (0..40_000i32)
+        .map(|i| (1 + i64::from(i % 3), f64::from(i % 4_000)))
+        .collect();
+    let mut s = decimals(&rows);
+    for f in ["SUMX", "AVERAGEX", "MINX", "MAXX", "COUNTX"] {
+        for holds in [
+            "F[Real] > 900",
+            "F[Real] >= 10 && F[Real] < 1200",
+            "F[Real] > 9000",
+        ] {
+            for outer in ["", ", TREATAS({1, 2}, F[DKey])"] {
+                let q = format!(
+                    "EVALUATE SUMMARIZECOLUMNS(G[GName]{outer}, \"x\", {f}(FILTER(F, {holds}), F[DKey]), \"n\", COUNTROWS(F)) \
+                     ORDER BY G[GName]"
+                );
+                let reference = evaluate(&mut s, &q, false).unwrap();
+                s.execute("dax.clear_cache", &json!({})).unwrap();
+                let before = kept_columns();
+                assert_eq!(evaluate(&mut s, &q, true).unwrap(), reference, "{q}");
+                assert!(kept_columns() > before, "{q}");
+            }
+        }
+    }
 }
 
 /// The same iterators evaluated one cell at a time, as a visual on the canvas and `CALCULATE` do:
@@ -647,9 +774,12 @@ fn grouped_iterator_shapes_take_their_paths() {
         assert!(after.0 > before.0 || after.1 > before.1, "weighted path: {q}");
         // (too many to count in one table: numbered, or by blocks as above)
         let before = (numbered_hits(), blocks_hits().1);
+        // (what vectors compute is no tally)
+        set_vectors_off(true);
         set_tally_few(true);
         check(&mut s, q);
         set_tally_few(false);
+        set_vectors_off(false);
         numbered += usize::from(numbered_hits() > before.0);
         assert!(
             numbered_hits() > before.0 || blocks_hits().1 > before.1,

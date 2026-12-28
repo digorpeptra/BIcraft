@@ -454,7 +454,7 @@ fn topn_by_customer_read_from_the_scans_matches_the_generic_evaluator() {
 
 /// `TOPN` over the rows of a model table keeps the same rows, ties and blanks included, whether its
 /// keys are columns (read by their codes) or expressions of the same order (a value per row), and
-/// counts the second under the query's memory cap, not the first.
+/// counts keys it makes a value of for each row (a text) under the query's memory cap, not the others.
 #[test]
 fn topn_over_model_rows_by_columns_is_the_one_by_expressions() {
     let mut s = star_with(3_000, true, true);
@@ -484,7 +484,8 @@ fn topn_over_model_rows_by_columns_is_the_one_by_expressions() {
         evaluate(s, &q, true)
     };
     assert!(capped(&mut s, "Ventes[Montant]").is_ok());
-    let e = capped(&mut s, "Ventes[Montant] * 2").unwrap_err();
+    assert!(capped(&mut s, "Ventes[Montant] * 2").is_ok());
+    let e = capped(&mut s, "Ventes[Montant] & \"\"").unwrap_err();
     assert!(e.contains("TOPN keys of"), "{e}");
 }
 

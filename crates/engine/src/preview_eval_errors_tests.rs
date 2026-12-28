@@ -132,6 +132,57 @@ fn a_visual_shows_the_error_dax_gives() {
     }
 }
 
+/// Two Currency columns multiplied are a decimal number, past what a Currency holds too; a whole number or a
+/// decimal one times a Currency is a Currency, whose total has its limit though each row fits
+/// (docs/formats/dax-functions.md, "Currency arithmetic"; G820).
+#[test]
+fn a_product_has_the_limit_of_its_type() {
+    let mut s = session(&[("G", "int64"), ("W", "int64"), ("C", "decimal"), ("R", "double")]);
+    let cases: [(&str, Result<f64, &str>); 11] = [
+        ("SUMX(T, T[C] * T[C])", Ok(4e24)),
+        ("SUMX(T, T[C] * T[C] * T[W])", Ok(2e27)),
+        ("AVERAGEX(T, T[C] * T[C])", Ok(1e24)),
+        ("PRODUCTX(T, T[C])", Ok(1e48)),
+        ("SUMX(T, CONVERT(T[C], DOUBLE) * T[W])", Ok(2e15)),
+        ("SUMX(T, T[C] / T[C])", Ok(4.0)),
+        ("SUM(T[C]) * SUM(T[C])", Ok(1.6e25)),
+        ("SUMX(T, T[W] * T[C])", Err(TOO_LARGE)),
+        ("SUMX(T, T[R] * T[C])", Err(TOO_LARGE)),
+        ("SUMX(T, T[W] * CURRENCY(T[C]))", Err(TOO_LARGE)),
+        // (the average fits where the total does not)
+        ("AVERAGEX(T, T[W] * T[C])", Ok(5e14)),
+    ];
+    let of = visuals(&mut s, CHART, &cases.map(|c| c.0.to_string()));
+    // a row of T[W] * T[C] is 5 * 10^14, a Currency; four of them are past one
+    inject(
+        &s,
+        vec![
+            ("G", vec![CellValue::Int(1); 4]),
+            ("W", vec![CellValue::Int(500); 4]),
+            ("C", vec![CellValue::Decimal(10_000_000_000_000_000); 4]),
+            ("R", vec![CellValue::Real(500.5); 4]),
+        ],
+    );
+    for (i, ((dax, want), v)) in cases.iter().zip(&of).enumerate() {
+        let want: Answer = match want {
+            Ok(x) => Ok(vec![(1, Some(*x))]),
+            Err(e) => Err(e.to_string()),
+        };
+        let q = format!("EVALUATE SUMMARIZECOLUMNS(T[G], \"v\", [M{i}])");
+        for storage in [false, true] {
+            let got = answer(&mut s, &q, storage);
+            assert!(
+                agree(&want, &got, true),
+                "{dax}, storage engine {storage}: {got:?}"
+            );
+        }
+        for by_row in [false, true] {
+            let got = seen(&shown(&mut s, v, by_row)).unwrap();
+            assert!(agree(&want, &got, true), "{dax}, row by row {by_row}: {got:?}");
+        }
+    }
+}
+
 /// An error in a branch not taken, or in the rows a filter leaves out, is none.
 #[test]
 fn an_error_nothing_reads_is_not_shown() {
@@ -337,7 +388,7 @@ fn number(r: &mut Rng, depth: u32, atom: &dyn Fn(&mut Rng) -> String) -> String 
     }
     let a = number(r, depth - 1, atom);
     let b = number(r, depth - 1, atom);
-    match r.below(16) {
+    match r.below(18) {
         0..=2 => format!("({a} + {b})"),
         3..=5 => format!("({a} - {b})"),
         6..=8 => format!("({a} * {b})"),
@@ -346,7 +397,12 @@ fn number(r: &mut Rng, depth: u32, atom: &dyn Fn(&mut Rng) -> String) -> String 
         13 => format!("(- {a})"),
         // (branches of one type: G656)
         14 => format!("IF({a} > {b}, {a}, (- {a}))"),
-        _ => format!("COALESCE({a}, (- {a}))"),
+        // (a whole number in place of a blank is of the first one's type)
+        15 if r.below(2) == 0 => format!("COALESCE({a}, 2)"),
+        15 => format!("COALESCE({a}, (- {a}))"),
+        // (a type taken before the operation around it)
+        16 => format!("({a} * CONVERT({b}, DOUBLE))"),
+        _ => format!("({a} * CURRENCY({b}))"),
     }
 }
 
@@ -361,7 +417,7 @@ fn measure(r: &mut Rng) -> String {
             format!("{f}({c})")
         }
         _ => {
-            let f = *r.pick(&["SUMX", "SUMX", "AVERAGEX", "MINX", "MAXX", "COUNTX"]);
+            let f = *r.pick(&["SUMX", "SUMX", "AVERAGEX", "MINX", "MAXX", "COUNTX", "PRODUCTX"]);
             let depth = 1 + r.below(2) as u32;
             format!("{f}(T, {})", number(r, depth, &|r| column(r).to_string()))
         }

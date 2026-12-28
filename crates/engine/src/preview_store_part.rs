@@ -2,30 +2,93 @@
 //! read there when it needs it, by [`bicraft_xpress9::RangedDataModel`].
 //! Role: read xpress9 (incremental)
 //!
-//! The part's CRC-32 is not taken before the first answer starts, but beside it: every read takes the
-//! CRC of the pieces of [`PIECE`] bytes it reads, a thread takes that of the others, and all of them
-//! together must give the part's. No value leaves the store before that ([`FilePart::settled`]), and a
-//! piece read again must have the CRC it had. So a file that changes while it is open gives an error,
-//! even when its size and time are the same, never other values.
+//! Nothing in a block tells that its bytes are damaged: XPress9 checks its headers alone, and the package has one
+//! CRC-32 for the whole part. Every read takes the CRC of the pieces of [`PIECE`] bytes it reads, a thread
+//! takes that of the others, and all of them together must give the part's.
 //!
-//! The thread starts once the blocks are listed ([`FilePart::check_beside`]): reading the whole part
-//! takes all the disk gives, and finding the blocks' headers meanwhile took ten times as long. A header
-//! is therefore read alone, without its piece, and compared with it at the end.
+//! - **No value comes from damaged bytes**: what an answer read was checked before it is given. By default it waits for
+//!   that alone where the file allows it (`known,read` below), else for the check of the whole part
+//!   ([`FilePart::answerable`]), which goes on beside it from the opening ([`FilePart::check`]); every thread that waits
+//!   takes part in it. With `BICRAFT_CHECK_LATER=0` it waits for the whole part always.
+//! - **With `BICRAFT_CHECK_LATER=1`** an answer reads the blocks it needs and waits for nothing else. The thread reads the others
+//!   once nobody has asked for anything for [`QUIET`]. When the part is then found damaged, every question gets the
+//!   error from there on, which says that the answers before it may be wrong.
+//! - **With `read`** it waits for nothing else when every block it read said its own checksum
+//!   ([`bicraft_xpress9::RangedDataModel::said_right`]), as the blocks BIcraft writes do, else for the whole check.
+//! - **With `known`** it waits for nothing else when the file was checked whole before and has not
+//!   changed since ([`Known`]): the pieces it reads must have the CRC they had then. `known,read` takes either.
+//! - **What is written to a file** waits for the whole check, whatever the setting ([`FilePart::settled`]).
+//! - **A file changed while it is open** gives an error, never other values: each read compares its size and time, a
+//!   piece read again must have the CRC it had, and where only the system's own mark of the file changed
+//!   ([`bicraft_opc::ArchiveSource::touched`]) the whole part is checked before the answer.
+//!
+//! A header is read alone, without its piece, and compared with it at the end.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use bicraft_opc::{Deferred, Part, ReadAt};
+use bicraft_scan::pool::Once as _;
 use bicraft_xpress9::{Error, PartReader, PartSource};
+
+use super::known::{Found, Known};
+use crate::kept_here::Home;
 
 /// Bytes whose CRC-32 is taken together.
 const PIECE: usize = 64 << 10;
 
-/// Pieces the checking thread reads at once.
-const CHECKED_AT_ONCE: usize = 16;
+/// Pieces a thread that checks reads at once: a disk gives one after the other half as fast by 1 MiB as by 4.
+const CHECKED_AT_ONCE: usize = 64;
+
+/// Threads that read what is to be checked beside the questions, and once an answer waits for it alone; and the pieces
+/// left from which there are more than one.
+const BESIDE: usize = 2;
+const WAITING: usize = 4;
+const SHARED_FROM: usize = 8 * CHECKED_AT_ONCE;
+
+/// What lets an answer be given before the whole part was checked (`BICRAFT_CHECK_LATER`, [`BY_DEFAULT`] when it says nothing).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Later {
+    /// `1`: whatever it read.
+    always: bool,
+    /// `known`: the file was checked before.
+    known: bool,
+    /// `read`: the blocks it read say that they are right.
+    read: bool,
+}
+
+/// The maintainers' choice of 2026-12-28 (G951): sooner, and never from bytes that were not checked.
+const BY_DEFAULT: &str = "known,read";
+
+impl Later {
+    fn of(value: &str) -> Later {
+        let named = |name: &str| value.split(',').any(|v| v.trim().eq_ignore_ascii_case(name));
+        Later {
+            always: value.trim() == "1",
+            known: named("known"),
+            read: named("read"),
+        }
+    }
+
+    fn set() -> Later {
+        static LATER: OnceLock<Later> = OnceLock::new();
+        let said = || bicraft_env::var("BICRAFT_CHECK_LATER").ok();
+        *LATER.once(|| Later::of(said().as_deref().unwrap_or(BY_DEFAULT)))
+    }
+}
 
 /// How long the checking thread leaves the disk to a query's read before it looks again.
-const AFTER: std::time::Duration = std::time::Duration::from_micros(50);
+const AFTER: Duration = Duration::from_micros(50);
+
+/// How long nobody asks for anything before the rest of a part is read to check it.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// How long the check waits for such a pause: from then on it goes on beside the questions, half of the time.
+const AT_THE_LATEST: Duration = Duration::from_secs(60);
+
+/// Pieces a check that waits reads before it looks whether the store is still there.
+const BURST: usize = 4 * CHECKED_AT_ONCE;
 
 /// Reads of at most this many bytes are headers.
 const HEADER: usize = 64;
@@ -55,16 +118,35 @@ struct Inner {
     whole: OnceLock<Result<(), String>>,
     /// The headers read alone, and where; `None` once they are compared.
     headers: Mutex<Option<Headers>>,
+    later: Later,
+    /// What an earlier check found, when the file has not changed since.
+    known: Option<Found>,
+    /// Where the chunks of the part are, once they were listed.
+    heads: OnceLock<Vec<u8>>,
+    /// Set when a piece read was not what it had found.
+    other: OnceLock<()>,
+    /// Where to keep what this one finds.
+    record: Option<Known>,
+    opened: Instant,
+    /// Milliseconds from `opened` to the last question or read.
+    last: AtomicU64,
 }
 
 impl FilePart {
-    /// `part` left in its file; `None` for a part in memory or a deflated one.
-    pub fn open(part: &Part) -> Option<FilePart> {
+    /// `part` left in its file; `None` for a part in memory or a deflated one. `home`: where it is kept that the file was
+    /// checked; `None`: nothing of before is asked, nor kept.
+    pub fn open(part: &Part, home: Option<&Home>) -> Option<FilePart> {
+        Self::open_as(part, Later::set(), home)
+    }
+
+    fn open_as(part: &Part, later: Later, home: Option<&Home>) -> Option<FilePart> {
         let at = part.deferred.as_ref().filter(|_| part.stored)?;
         if at.size != at.compressed_size {
             return None;
         }
         let size = usize::try_from(at.size).ok()?;
+        let record = home.filter(|_| later.known).and_then(|h| Known::of(at, h));
+        let known = record.as_ref().and_then(|r| r.read(size.div_ceil(PIECE)));
         Some(FilePart(Arc::new(Inner {
             size,
             at: RwLock::new(at.clone()),
@@ -73,7 +155,64 @@ impl FilePart {
             asked: AtomicUsize::new(0),
             whole: OnceLock::new(),
             headers: Mutex::new(Some(Vec::new())),
+            later,
+            known,
+            heads: OnceLock::new(),
+            other: OnceLock::new(),
+            record,
+            opened: Instant::now(),
+            last: AtomicU64::new(0),
         })))
+    }
+
+    /// Starts the check answers wait for, or the one that waits until nobody asks for anything. `said_right`: as for
+    /// [`FilePart::answerable`].
+    pub fn check(&self, said_right: bool) {
+        if !self.0.first(said_right) {
+            return self.check_beside();
+        }
+        let part = Arc::downgrade(&self.0);
+        // (no thread to be had: checked when the file is written)
+        let _ = bicraft_env::threads::let_go(
+            std::thread::Builder::new().name("bicraft-part-check".into()),
+            move || check_when_quiet(&part, QUIET, AT_THE_LATEST),
+        );
+    }
+
+    /// The chunks of the part were listed: kept with what the check finds.
+    pub fn listed(&self, heads: &[u8]) {
+        if self.0.record.is_some() && self.0.known.is_none() {
+            let _ = self.0.heads.set(heads.to_vec());
+        }
+    }
+
+    /// Somebody asks something: the check waits.
+    pub fn asked(&self) {
+        self.0.note_asked();
+    }
+
+    /// Whether what was read of the part may be given as an answer: the whole of it was checked. When answers do not wait
+    /// for that, nothing says yet that it is damaged, or that the file changed: nothing is read to tell,
+    /// unless the file may have changed without its size and time saying so. `said_right`: every block decoded had the
+    /// checksum it says.
+    pub fn answerable(&self, said_right: bool) -> Result<(), String> {
+        if !self.0.first(said_right) {
+            return self.settled();
+        }
+        self.0.note_asked();
+        if self.0.other.get().is_some() {
+            return Err(damaged());
+        }
+        match self.0.whole.get() {
+            Some(done) => done.clone(),
+            None if self.0.place().source.touched() => self.0.settle(false),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the whole part was read and is right.
+    pub fn checked(&self) -> bool {
+        matches!(self.0.whole.get(), Some(Ok(())))
     }
 
     /// Starts the check on a thread of its own.
@@ -84,9 +223,10 @@ impl FilePart {
             bicraft_env::timings::mark("part: checked");
         };
         // (no thread to be had: checked when a value is asked for)
-        let _ = std::thread::Builder::new()
-            .name("bicraft-part-check".into())
-            .spawn(check);
+        let _ = bicraft_env::threads::let_go(
+            std::thread::Builder::new().name("bicraft-part-check".into()),
+            check,
+        );
     }
 
     /// The part is now where `part`, of the same bytes, says: the file was saved.
@@ -115,7 +255,7 @@ pub(crate) enum StoredPart<'p> {
 
 impl<'p> StoredPart<'p> {
     pub fn of(part: &'p Part) -> Self {
-        match FilePart::open(part) {
+        match FilePart::open(part, None) {
             Some(file) => {
                 file.check_beside();
                 StoredPart::File(file)
@@ -142,6 +282,40 @@ impl<'p> StoredPart<'p> {
     }
 }
 
+/// The thread of a check that waits ([`FilePart::check`]): ends when the part was checked, cannot be read, or is no longer used.
+fn check_when_quiet(part: &Weak<Inner>, quiet: Duration, at_the_latest: Duration) {
+    let (mut pause, mut failed) = (quiet, quiet);
+    loop {
+        std::thread::sleep(pause);
+        let Some(part) = part.upgrade() else { return };
+        if part.whole.get().is_some() || part.other.get().is_some() {
+            return;
+        }
+        let late = part.opened.elapsed() >= at_the_latest;
+        let left = quiet.saturating_sub(part.quiet_for());
+        if !left.is_zero() && !late {
+            pause = left;
+            continue;
+        }
+        let begun = Instant::now();
+        let read = part.read_some(quiet, late);
+        pause = match read.and_then(|all| if all { part.end_later() } else { Ok(()) }) {
+            Ok(()) if late => begun.elapsed(),
+            Ok(()) => Duration::ZERO,
+            // the file is being saved, or is another one, which the next read says: tried again later, each time
+            // after a longer pause
+            Err(_) => {
+                failed = failed.saturating_mul(2);
+                failed
+            }
+        };
+    }
+}
+
+fn damaged() -> String {
+    "part `DataModel`: a piece is not what it was when the file was checked: the file is damaged".to_string()
+}
+
 fn changed() -> String {
     "the file changed since it was opened; open it again".to_string()
 }
@@ -151,15 +325,117 @@ impl Inner {
         self.at.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// Whether answers go before the check.
+    fn first(&self, said_right: bool) -> bool {
+        self.later.always || self.known.is_some() || (self.later.read && said_right)
+    }
+
+    /// An error when piece `i`, of CRC-32 `crc`, is not what it was when the file was checked before: no answer is
+    /// given from there on, and the next opening checks the file first.
+    fn as_known(&self, i: usize, crc: u32) -> Result<(), String> {
+        let before = self.known.as_ref().map(|k| k.pieces.get(i).copied());
+        if before.is_none_or(|before| before == Some(crc)) {
+            return Ok(());
+        }
+        if let Some(record) = &self.record {
+            record.forget();
+        }
+        let _ = self.other.set(());
+        Err(damaged())
+    }
+
+    /// Notes what the check of the whole part found, for the next opening.
+    fn keep(&self, found: &Result<(), String>) {
+        let Some(record) = &self.record else { return };
+        match found {
+            Err(_) => record.forget(),
+            // (a file written meanwhile, its length and time put back, is not the one the record names)
+            Ok(()) if self.known.is_none() && !self.place().source.touched() => {
+                let heads = self.heads.get().map_or(&[][..], Vec::as_slice);
+                let _ = record.write(self.pieces.iter().filter_map(|p| p.get().copied()), heads);
+            }
+            Ok(()) => {}
+        }
+    }
+
+    fn note_asked(&self) {
+        let now = u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last.fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// How long ago somebody asked something.
+    fn quiet_for(&self) -> Duration {
+        let last = Duration::from_millis(self.last.load(Ordering::Relaxed));
+        self.opened.elapsed().saturating_sub(last)
+    }
+
+    /// Reads some of the pieces nobody read, until somebody asks something (`late`: whether or not they do); whether
+    /// there are none left.
+    fn read_some(&self, quiet: Duration, late: bool) -> Result<bool, String> {
+        let reader = self.open()?;
+        let mut buf = Vec::new();
+        for _ in 0..BURST / CHECKED_AT_ONCE {
+            if self.quiet_for() < quiet && !late {
+                return Ok(false);
+            }
+            let from = self.next.fetch_add(CHECKED_AT_ONCE, Ordering::Relaxed);
+            if from >= self.pieces.len() {
+                // (those another thread took, or that a read which failed left)
+                drop(reader);
+                return self.read_missing().map(|()| true);
+            }
+            self.read_unread(&reader, from..from.saturating_add(CHECKED_AT_ONCE), &mut buf)?;
+        }
+        Ok(false)
+    }
+
+    /// Says what the check found once every piece was read, answers having been given meanwhile. An error: the
+    /// file cannot be read (a save is replacing it, say), which is not a finding.
+    fn end_later(&self) -> Result<(), String> {
+        let found = self.verify()?;
+        let before = match self.later.always {
+            true => "may be wrong",
+            false => "did not read what is damaged",
+        };
+        let said = |e| format!("{e}; the answers given since it was opened {before}");
+        self.whole.once(|| {
+            self.keep(&found);
+            found.map_err(said)
+        });
+        bicraft_env::timings::mark("part: checked");
+        Ok(())
+    }
+
     /// [`FilePart::settled`]; `behind`: by a thread that lets the queries' reads go first.
     fn settle(&self, behind: bool) -> Result<(), String> {
         if let Some(done) = self.whole.get() {
             return done.clone();
         }
         // every thread that waits takes some of the pieces; then those taken and not read yet
-        let read = self.read_left(behind).and_then(|()| self.read_missing());
+        let left = self
+            .pieces
+            .len()
+            .saturating_sub(self.next.load(Ordering::Relaxed));
+        let threads = match (left < SHARED_FROM, behind) {
+            (true, _) => 1,
+            (_, true) => BESIDE,
+            (_, false) => WAITING,
+        };
+        let read = std::thread::scope(|scope| {
+            for _ in 1..threads {
+                // (what one of them does not read is read below, or its error found again)
+                let help = || drop(self.read_left(behind));
+                let _ = bicraft_env::threads::let_go_in(scope, std::thread::Builder::new(), help);
+            }
+            self.read_left(behind)
+        });
+        let read = read.and_then(|()| self.read_missing());
         self.whole
-            .get_or_init(|| read.and_then(|()| self.verify()))
+            .once(|| {
+                let found = read.and_then(|()| self.verify().and_then(|found| found));
+                self.keep(&found);
+                found
+            })
             .clone()
     }
 
@@ -224,8 +500,9 @@ impl Inner {
         first.saturating_mul(PIECE).min(to)..to
     }
 
-    /// Whether the pieces read together have the part's CRC-32, and the headers read alone are theirs.
-    fn verify(&self) -> Result<(), String> {
+    /// Whether the pieces read together have the part's CRC-32, and the headers read alone are theirs. The outer
+    /// error: the file could not be read to tell.
+    fn verify(&self) -> Result<Result<(), String>, String> {
         let at = self.place();
         let mut whole = crc32fast::Hasher::new();
         for (i, crc) in self.pieces.iter().enumerate() {
@@ -234,18 +511,29 @@ impl Inner {
             whole.combine(&crc32fast::Hasher::new_with_initial_len(crc, n as u64));
         }
         if whole.finalize() != at.crc32 {
-            return Err("part `DataModel`: CRC-32 mismatch: the file is damaged".into());
+            return Ok(Err(
+                "part `DataModel`: CRC-32 mismatch: the file is damaged".into()
+            ));
         }
-        let headers = self.headers.lock().unwrap_or_else(PoisonError::into_inner).take();
         let reader = self.open()?;
-        for (from, read) in headers.into_iter().flatten() {
+        let headers = self.headers.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let mut left = headers.iter().flatten();
+        let same = loop {
+            let Some((from, read)) = left.next() else {
+                break Ok(true);
+            };
             let mut now = vec![0; read.len()];
-            reader.checked(from, &mut now)?;
-            if now != read {
-                return Err(changed());
+            match reader.checked(*from, &mut now) {
+                Ok(()) if now == *read => {}
+                Ok(()) => break Ok(false),
+                Err(e) => break Err(e),
             }
+        };
+        if same.is_err() {
+            // (compared another time; those read meanwhile were compared with their piece)
+            *self.headers.lock().unwrap_or_else(PoisonError::into_inner) = headers;
         }
-        Ok(())
+        same.map(|same| if same { Ok(()) } else { Err(changed()) })
     }
 
     fn open(&self) -> Result<Reader<'_>, String> {
@@ -274,6 +562,15 @@ impl PartSource for FilePart {
     fn reader(&self) -> Result<Box<dyn PartReader + '_>, Error> {
         Ok(Box::new(self.0.open().map_err(Error::Read)?))
     }
+
+    fn waits(&self) -> bool {
+        true
+    }
+
+    fn heads(&self) -> Option<Vec<u8>> {
+        let known = self.0.known.as_ref()?;
+        (!known.heads.is_empty()).then(|| known.heads.clone())
+    }
 }
 
 /// The file open for a few reads.
@@ -300,9 +597,10 @@ impl Reader<'_> {
         for (i, piece) in (first..).zip(buf.chunks(PIECE)) {
             let crc = crc32fast::hash(piece);
             let known = self.part.pieces.get(i).ok_or("a piece outside the part")?;
-            if *known.get_or_init(|| crc) != crc {
+            if *known.once(|| crc) != crc {
                 return Err(changed());
             }
+            self.part.as_known(i, crc)?;
         }
         Ok(())
     }
@@ -371,11 +669,13 @@ impl PartReader for Reader<'_> {
     fn read(&self, at: usize, buf: &mut [u8]) -> Result<(), Error> {
         let end = at.checked_add(buf.len()).filter(|&e| e <= self.part.size);
         end.ok_or(Error::Internal("a read outside the part"))?;
+        self.part.note_asked();
+        // (the headers are read when the file is opened, a few KiB each: the check goes on beside them)
+        if buf.len() <= HEADER {
+            return self.header(at, buf).map_err(Error::Read);
+        }
         self.part.asked.fetch_add(1, Ordering::Relaxed);
-        let read = match buf.len() <= HEADER {
-            true => self.header(at, buf),
-            false => self.checked(at, buf),
-        };
+        let read = self.checked(at, buf);
         self.part.asked.fetch_sub(1, Ordering::Relaxed);
         read.map_err(Error::Read)
     }
@@ -387,6 +687,13 @@ mod tests {
     use super::*;
     use crate::tempdir::TempDir;
     use bicraft_opc::{Package, ReadLimits};
+
+    /// `BICRAFT_CHECK_LATER=1`.
+    const ALWAYS: Later = Later {
+        always: true,
+        known: false,
+        read: false,
+    };
 
     fn random(x: &mut u64) -> usize {
         *x = x
@@ -417,7 +724,7 @@ mod tests {
         let dir = TempDir::new("part-reads");
         let path = dir.join("p.pbix");
         let (bytes, part) = left(&path, 3 * CHECKED_AT_ONCE * PIECE + 12_345);
-        let file = FilePart::open(&part).unwrap();
+        let file = FilePart::open(&part, None).unwrap();
         let mut x = 9u64;
         for round in 0..300 {
             let from = random(&mut x) % (bytes.len() + 1);
@@ -437,7 +744,7 @@ mod tests {
         }
         assert!(read(&file, bytes.len()..bytes.len() + 1).is_err());
         assert!(
-            FilePart::open(&Part::new("DataModel", bytes, true)).is_none(),
+            FilePart::open(&Part::new("DataModel", bytes, true), None).is_none(),
             "in memory"
         );
     }
@@ -461,7 +768,7 @@ mod tests {
         other[place + 5 * PIECE + 7] ^= 1;
 
         // changed after the check
-        let file = FilePart::open(&part).unwrap();
+        let file = FilePart::open(&part, None).unwrap();
         file.settled().unwrap();
         write(&other);
         assert!(
@@ -471,7 +778,7 @@ mod tests {
         assert!(read(&file, 5 * PIECE + 100..6 * PIECE).is_err());
 
         // read changed, before the check of the file put back as it was
-        let file = FilePart::open(&part).unwrap();
+        let file = FilePart::open(&part, None).unwrap();
         assert!(read(&file, 5 * PIECE..6 * PIECE).unwrap() != bytes[5 * PIECE..6 * PIECE]);
         write(&sound);
         assert!(file.settled().is_err());
@@ -479,7 +786,227 @@ mod tests {
 
         // changed before the check
         write(&other);
-        assert!(FilePart::open(&part).unwrap().settled().is_err());
+        assert!(FilePart::open(&part, None).unwrap().settled().is_err());
+    }
+
+    fn unread(file: &FilePart) -> usize {
+        file.0.pieces.iter().filter(|p| p.get().is_none()).count()
+    }
+
+    /// An answer reads its own pieces; the others are read once nobody asks, and only then.
+    #[test]
+    fn an_answer_does_not_wait_for_the_whole_part() {
+        let dir = TempDir::new("part-answer");
+        let (_, part) = left(&dir.join("p.pbix"), 40 * PIECE);
+        let file = FilePart::open_as(&part, ALWAYS, None).unwrap();
+        read(&file, 3 * PIECE..5 * PIECE).unwrap();
+        file.answerable(false).unwrap();
+        assert_eq!(unread(&file), 38);
+        // somebody just asked
+        assert!(!file.0.read_some(Duration::from_secs(3600), false).unwrap());
+        assert_eq!(unread(&file), 38);
+        // they never stop: beside them
+        while !file.0.read_some(Duration::from_secs(3600), true).unwrap() {}
+        assert_eq!(unread(&file), 0);
+        // the thread ends with the store, or with the check
+        let file = FilePart::open_as(&part, ALWAYS, None).unwrap();
+        check_when_quiet(&Arc::downgrade(&file.0), Duration::ZERO, AT_THE_LATEST);
+        assert_eq!(file.0.whole.get(), Some(&Ok(())));
+        file.answerable(false).unwrap();
+        let gone = Arc::downgrade(&file.0);
+        drop(file);
+        check_when_quiet(&gone, Duration::ZERO, AT_THE_LATEST);
+    }
+
+    /// Damage where no answer read is said once the rest was read, and every answer after it is refused.
+    #[test]
+    fn damage_found_after_an_answer_is_said() {
+        let dir = TempDir::new("part-damaged");
+        let path = dir.join("p.pbix");
+        let (bytes, part) = left(&path, 40 * PIECE);
+        let place = usize::try_from(part.deferred.as_ref().unwrap().data_offset).unwrap();
+        let mut damaged = std::fs::read(&path).unwrap();
+        damaged[place + 30 * PIECE + 7] ^= 1;
+        std::fs::write(&path, damaged).unwrap();
+        let open = Package::open_deferring_large(&path, &ReadLimits::default(), "datamodel", 1).unwrap();
+        let file = FilePart::open_as(open.get("DataModel").unwrap(), ALWAYS, None).unwrap();
+        assert!(read(&file, 0..PIECE).unwrap() == bytes[..PIECE]);
+        file.answerable(false).unwrap();
+        check_when_quiet(&Arc::downgrade(&file.0), Duration::ZERO, AT_THE_LATEST);
+        let said = file.answerable(false).unwrap_err();
+        assert!(
+            said.contains("damaged") && said.contains("may be wrong"),
+            "{said}"
+        );
+        assert!(file.settled().is_err());
+        // an answer that waits for the check
+        let file = FilePart::open_as(open.get("DataModel").unwrap(), Later::default(), None).unwrap();
+        read(&file, 0..PIECE).unwrap();
+        assert!(file.answerable(false).unwrap_err().contains("CRC-32"));
+    }
+
+    /// `BICRAFT_CHECK_LATER=known`.
+    const KNOWN: Later = Later {
+        always: false,
+        known: true,
+        read: false,
+    };
+
+    /// A file checked before answers at once while it is the same, and what is damaged of it since is never given.
+    #[test]
+    fn a_file_checked_before_answers_at_once_and_never_wrong() {
+        let dir = TempDir::new("part-known");
+        let home = Home::in_folder(dir.join("kept"));
+        let path = dir.join("p.pbix");
+        let (bytes, part) = left(&path, 40 * PIECE);
+        let first = |part: &Part| {
+            let file = FilePart::open_as(part, KNOWN, Some(&home)).unwrap();
+            read(&file, 3 * PIECE..5 * PIECE).unwrap();
+            file.answerable(false).unwrap();
+            unread(&file)
+        };
+        assert_eq!(first(&part), 0, "never seen: checked first");
+        assert_eq!(first(&part), 38, "known");
+
+        // one bit changed below the file system: length, time and mark are the same
+        let sound = std::fs::read(&path).unwrap();
+        let place = usize::try_from(part.deferred.as_ref().unwrap().data_offset).unwrap();
+        let mut other = sound.clone();
+        other[place + 30 * PIECE + 7] ^= 1;
+        let known = |bytes: &[u8]| {
+            let file = FilePart::open_as(&part, KNOWN, Some(&home)).unwrap();
+            let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(time).unwrap();
+            assert!(file.0.known.is_some());
+            file
+        };
+        let file = known(&other);
+        assert!(read(&file, 0..PIECE).unwrap() == bytes[..PIECE]);
+        assert!(read(&file, 30 * PIECE + 100..30 * PIECE + 200).is_err());
+        assert!(file.answerable(false).unwrap_err().contains("damaged"));
+        // the record went with it
+        assert!(
+            FilePart::open_as(&part, KNOWN, Some(&home))
+                .unwrap()
+                .0
+                .known
+                .is_none()
+        );
+
+        // the damage met by the check behind alone
+        std::fs::write(&path, &sound).unwrap();
+        let open = Package::open_deferring_large(&path, &ReadLimits::default(), "datamodel", 1).unwrap();
+        let part = open.get("DataModel").unwrap().clone();
+        assert_eq!(first(&part), 0, "written again: checked first");
+        let file = FilePart::open_as(&part, KNOWN, Some(&home)).unwrap();
+        std::fs::write(&path, &other).unwrap();
+        let time = part.deferred.as_ref().unwrap().source.identity().unwrap().1;
+        let nanos: u64 = time.split('|').nth(1).unwrap().parse().unwrap();
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos))
+            .unwrap();
+        check_when_quiet(&Arc::downgrade(&file.0), Duration::ZERO, AT_THE_LATEST);
+        assert!(file.answerable(false).is_err());
+
+        // a record cut or of another build says nothing
+        std::fs::write(&path, &sound).unwrap();
+        let open = Package::open_deferring_large(&path, &ReadLimits::default(), "datamodel", 1).unwrap();
+        let part = open.get("DataModel").unwrap().clone();
+        first(&part);
+        let kept = std::fs::read_dir(dir.join("kept/checked-files"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let whole = std::fs::read(&kept).unwrap();
+        for wrong in [&whole[..whole.len() - 4], &whole[..50], &[]] {
+            std::fs::write(&kept, wrong).unwrap();
+            assert_eq!(first(&part), 0, "{} bytes", wrong.len());
+        }
+    }
+
+    /// Answers go first where every block read said its checksum, and only there.
+    #[test]
+    fn blocks_that_say_they_are_right_are_answered_first() {
+        let dir = TempDir::new("part-said");
+        let (_, part) = left(&dir.join("p.pbix"), 40 * PIECE);
+        let file = FilePart::open_as(&part, Later::of("read"), None).unwrap();
+        read(&file, 3 * PIECE..5 * PIECE).unwrap();
+        file.answerable(true).unwrap();
+        assert_eq!(unread(&file), 38);
+        file.answerable(false).unwrap();
+        assert_eq!(unread(&file), 0);
+        let both = Later::of(" known, READ");
+        assert!(both.known && both.read && !both.always);
+        assert!(Later::of("1").always);
+        assert_eq!(Later::of(BY_DEFAULT), both);
+        for off in ["", "0", "yes", "11"] {
+            assert_eq!(Later::of(off), Later::default(), "{off}");
+        }
+    }
+
+    /// Other bytes of the same length and time, read for the first time after they were written: the system's
+    /// mark of the file has the whole of it checked before the answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_change_that_hides_its_time_is_an_error_before_the_answer() {
+        let dir = TempDir::new("part-hidden");
+        let path = dir.join("p.pbix");
+        let (_, part) = left(&path, 10 * PIECE);
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let place = usize::try_from(part.deferred.as_ref().unwrap().data_offset).unwrap();
+        let sound = std::fs::read(&path).unwrap();
+        // (the system's clock of files goes by a few milliseconds)
+        let write = |b: &[u8]| {
+            std::thread::sleep(Duration::from_millis(30));
+            std::fs::write(&path, b).unwrap();
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(time).unwrap();
+        };
+        // the same bytes again: checked, and right
+        let same = FilePart::open_as(&part, ALWAYS, None).unwrap();
+        write(&sound);
+        read(&same, 0..PIECE).unwrap();
+        same.answerable(false).unwrap();
+        assert_eq!(unread(&same), 0);
+        let file = FilePart::open_as(&part, ALWAYS, None).unwrap();
+        let mut other = sound.clone();
+        other[place + 5 * PIECE + 7] ^= 1;
+        write(&other);
+        read(&file, 5 * PIECE..6 * PIECE).unwrap();
+        assert!(file.answerable(false).is_err());
+    }
+
+    /// The file is not there while a save replaces it: that is no finding, and the check goes on after it.
+    #[test]
+    fn a_check_that_cannot_read_finds_nothing() {
+        let dir = TempDir::new("part-away");
+        let path = dir.join("p.pbix");
+        let (_, part) = left(&path, 40 * PIECE);
+        let file = FilePart::open_as(&part, ALWAYS, None).unwrap();
+        let away = dir.join("away.pbix");
+        std::fs::rename(&path, &away).unwrap();
+        assert!(file.0.read_some(Duration::ZERO, false).is_err());
+        assert!(file.0.end_later().is_err());
+        assert_eq!(file.0.whole.get(), None);
+        std::fs::rename(&away, &path).unwrap();
+        while !file.0.read_some(Duration::ZERO, false).unwrap() {}
+        file.0.end_later().unwrap();
+        assert_eq!(file.0.whole.get(), Some(&Ok(())));
+    }
+
+    /// A long part that an answer waits for is read by several threads, each piece once.
+    #[test]
+    fn the_threads_that_wait_read_the_whole_part() {
+        let dir = TempDir::new("part-shared");
+        let (bytes, part) = left(&dir.join("p.pbix"), (SHARED_FROM + 40) * PIECE + 77);
+        let file = FilePart::open_as(&part, Later::default(), None).unwrap();
+        file.answerable(false).unwrap();
+        assert_eq!(unread(&file), 0);
+        assert!(read(&file, 0..bytes.len()).unwrap() == bytes);
     }
 
     /// A file saved again, its part elsewhere in it, is read there once the part says so; a part of
@@ -489,7 +1016,7 @@ mod tests {
         let dir = TempDir::new("part-moved");
         let path = dir.join("p.pbix");
         let (bytes, part) = left(&path, 3 * PIECE);
-        let file = FilePart::open(&part).unwrap();
+        let file = FilePart::open(&part, None).unwrap();
         file.settled().unwrap();
         let mut package = Package::default();
         package.put("Longer", vec![7; 999], true);

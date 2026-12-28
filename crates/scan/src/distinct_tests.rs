@@ -329,6 +329,51 @@ fn a_workers_own_bitmaps_follow_the_rows() {
     assert!(all > own_bytes(&few));
 }
 
+/// Bitmaps of groups counted all at once, and merged to fewer groups, are those of the values: few and
+/// many groups and values, every group into one or a few, some coarse ones left empty.
+#[test]
+fn merged_bitmaps_hold_the_values_of_their_groups() {
+    for (groups, card, coarse) in [
+        (1_500usize, 200_000usize, 1usize),
+        (3_000, 700, 40),
+        (90_000, 60, 700),
+        (5, 9, 3),
+    ] {
+        let mut fine = Distinct::new(groups, card, usize::MAX).expect("room");
+        let map: Vec<usize> = (0..groups as u64)
+            .map(|g| splitmix(g) as usize % coarse.div_ceil(2))
+            .collect();
+        let mut held = vec![std::collections::BTreeSet::new(); groups];
+        let mut merged = vec![std::collections::BTreeSet::new(); coarse];
+        for i in 0..200_000u64 {
+            let (g, v) = (splitmix(i) as usize % groups, splitmix(!i) as usize % card);
+            fine.add(g, v as u32, 0);
+            held[g].insert(v);
+            merged[map[g]].insert(v);
+        }
+        let of = |s: &std::collections::BTreeSet<usize>| (s.len() as u64, s.contains(&0));
+        for threads in [1, 4] {
+            set_threads(Some(threads));
+            let fine = fine.clone();
+            let out = fine.coarsen(&map, coarse, usize::MAX).expect("merged");
+            assert!(
+                (0..groups).all(|g| fine.count(g) == of(&held[g])),
+                "{groups} groups"
+            );
+            assert!(
+                (0..coarse).all(|c| out.count(c) == of(&merged[c])),
+                "{groups} to {coarse}"
+            );
+            set_threads(None);
+        }
+    }
+    let one = Distinct::new(2, 10, usize::MAX).expect("room");
+    assert!(
+        one.coarsen(&[0, 3], 2, usize::MAX).is_none(),
+        "a group past the coarse ones"
+    );
+}
+
 /// The groups of each code are those whose bitmap holds it, for as many groups as a word has bits and no
 /// more.
 #[test]
@@ -355,4 +400,141 @@ fn the_groups_of_a_code_are_those_that_hold_it() {
         }
         assert!(across.is_none_or(|a| a.len() == card));
     }
+}
+
+/// Rows in the order of their groups, in no order, and in order but for a few: every way of marking gives
+/// the values of each group.
+#[test]
+fn rows_in_the_order_of_their_groups_are_marked_apart() {
+    let n = 400_000usize;
+    let (groups, card) = (60usize, 30_000usize);
+    for (stray, filtered) in [
+        (None, false),
+        (Some(1usize), false),
+        (Some(90_000), true),
+        (None, true),
+    ] {
+        let own: Vec<u32> = (0..n)
+            .map(|i| match stray {
+                Some(s) if i % s == 0 => (splitmix(i as u64) % groups as u64) as u32,
+                _ => (i * groups / n) as u32,
+            })
+            .collect();
+        let values: Vec<u32> = (0..n as u64)
+            .map(|i| (splitmix(i ^ 77) % card as u64) as u32)
+            .collect();
+        let keep: Vec<bool> = (0..n).map(|i| !filtered || i % 3 == 0).collect();
+        let key = Key::new(vec![KeyPart {
+            codes: Col::Plain(&own),
+            lut: None,
+            card: groups,
+        }])
+        .unwrap();
+        let sel = Selection {
+            rows: n,
+            masks: vec![&keep],
+            ..Selection::default()
+        };
+        let mut want = Distinct::new(groups, card, usize::MAX).unwrap();
+        for i in (0..n).filter(|i| keep[*i]) {
+            let at = own[i] as usize * want.words * 64 + values[i] as usize;
+            want.bits[at / 64] |= 1 << (at % 64);
+        }
+        for threads in [2, 4] {
+            let apart = marked_apart(&sel, &key, Col::Plain(&values), card, threads).unwrap();
+            assert_eq!(apart.is_none(), stray == Some(1), "{stray:?}");
+            if let Some(d) = apart {
+                assert!(d.bits == want.bits, "{stray:?} {filtered} {threads}");
+            }
+        }
+    }
+}
+
+/// The marks of a value for each row, by groups and values as many as those of a month's customers.
+/// `cargo test --release -p bicraft-scan marks_micro -- --ignored --nocapture`
+#[test]
+#[ignore = "a micro-benchmark, not a check"]
+fn marks_micro() {
+    let n = 10_000_000usize;
+    let col = |card: u64, salt: u64, sorted: bool| -> Packed {
+        let mut codes: Vec<u32> = (0..n as u64)
+            .map(|i| 1 + (splitmix(i ^ (salt << 40)) % card) as u32)
+            .collect();
+        if sorted {
+            codes.sort_unstable();
+        }
+        pack_as(&codes, 1 << 20, Layout::Plain)
+    };
+    for (values, groups, sorted) in [
+        (1_000_000u64, 60u64, false),
+        (1_000_000, 60, true),
+        (3_300_000, 13, false),
+        (300_000, 1_000, false),
+        (10_000_000, 5, false),
+        (2_000_000, 200, false),
+    ] {
+        let (c, g) = (col(values, 1, false), col(groups, 2, sorted));
+        for threads in [1usize, 2, 3, 4] {
+            set_threads(Some(threads));
+            let key = Key::new(vec![KeyPart {
+                codes: Col::Packed(&g),
+                lut: None,
+                card: groups as usize + 1,
+            }])
+            .unwrap();
+            let sel = Selection::all(n);
+            let mut ms: Vec<f64> = (0..9)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    let d = distinct_bits(&sel, &key, Col::Packed(&c), values as usize + 1).unwrap();
+                    std::hint::black_box(&d);
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            eprintln!(
+                "{values} values, {groups} groups, sorted {sorted}, {threads} threads: {:.1} ms",
+                ms[4]
+            );
+        }
+        set_threads(None);
+    }
+}
+
+/// G863: the counts of many groups, first asked for by several tasks of one loop at the same time, are given: no
+/// task waits for the loop that makes them.
+#[test]
+fn counts_first_asked_for_by_the_tasks_of_a_loop_do_not_wait() {
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (groups, card) = (4_096usize, 4_096u32);
+        let values = codes(200_000, card, 5);
+        let by: Vec<u32> = (0..values.len()).map(|r| (r % groups) as u32).collect();
+        let key = Key::new(vec![KeyPart {
+            codes: Col::Plain(&by),
+            lut: None,
+            card: groups,
+        }]);
+        let made = distinct_bits(
+            &Selection::all(values.len()),
+            &key.unwrap(),
+            Col::Plain(&values),
+            card as usize,
+        )
+        .unwrap();
+        let alone: Vec<u64> = (0..groups).map(|g| ones(made.group(g))).collect();
+        for _ in 0..200 {
+            let fresh = made.clone();
+            let read = pool::map(64, |t| {
+                (0..groups)
+                    .skip(t)
+                    .step_by(64)
+                    .all(|g| fresh.count(g).0 == alone[g])
+            });
+            assert!(read.is_some_and(|all| all.iter().all(|same| *same)));
+        }
+        let _ = done.send(());
+    });
+    let ended = ended.recv_timeout(std::time::Duration::from_secs(60));
+    assert!(ended.is_ok(), "the tasks wait for one another");
 }

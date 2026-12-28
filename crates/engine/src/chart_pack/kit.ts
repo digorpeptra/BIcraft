@@ -8,13 +8,13 @@
 
 import { compact, GRID_STYLES, TextOpts, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText } from "./spec";
 import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unread, whyEmpty, withRows } from "./runtime/cuts";
-import { Look, clipTo, lookFlat, mix, swatch, textW, widthUnits } from "./runtime/style";
+import { Look, clipTo, lookFlat, mix, swatch, widthUnits } from "./runtime/style";
 import { Kept, mirror, shift, turned } from "./runtime/direction";
 import { dateLabel, formatNumber } from "./runtime/format";
 import { Ink, inked } from "./runtime/contrast";
 import { PLACES, aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
 import { langOf as langOfTag, word } from "./runtime/strings";
-import { LegendView, SWATCH, legendFirst, legendRowOf, mirrorLegend } from "./runtime/legend";
+import { LegendView, SWATCH, legendFirst, legendRowOf, legendTitleBefore, mirrorLegend } from "./runtime/legend";
 
 export { GRID_STYLES, compact, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText };
 
@@ -386,13 +386,7 @@ export function legend(out: Out, input: any, k: Look, title: string, names: stri
 
 /** A legend's title before its items, its middle at `cy`, when it fits; where the items start. */
 export function titleBefore(out: Prim[], k: Look, title: string, x0: number, cy: number, right: number, t: TextOpts): number {
-    const s = title === "" ? "" : fit(title, t.set.size, 140);
-    const wd = est(s, t.set.size);
-    if (s === "" || x0 + wd > right) {
-        return x0;
-    }
-    out.push(dressed(textW(x0, cy, s, t.set.size, k.label, "start", 0, 600), t));
-    return x0 + wd + 14;
+    return legendTitleBefore(out, k, title, x0, cy, right, t.set.size, (p) => dressed(p, t));
 }
 
 /** The legend's place in the input's options (`legendPosition`, else `def`), before the layout is turned. */

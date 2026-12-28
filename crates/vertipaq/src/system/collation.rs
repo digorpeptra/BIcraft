@@ -8,8 +8,11 @@
 use std::collections::hash_map::{Entry, HashMap};
 use std::hash::BuildHasherDefault;
 
-use crate::coded::Prehashed;
+use crate::CellValue;
+use crate::coded::{Prehashed, lowered};
 use crate::encode::on_threads;
+use crate::textpool::TextPool;
+use crate::texts::is_kept_whole;
 
 use bicraft_collation::TextIdentity;
 pub use bicraft_collation::{Collation, EquivalenceKey, SortKey, Tailoring};
@@ -49,11 +52,44 @@ fn removed_on_import(c: char) -> bool {
     matches!(c, '\u{0}'..='\u{8}' | '\u{B}' | '\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}')
 }
 
-/// Whether nothing of `s` is removed on import, as its bytes tell at once for most texts: visible ASCII
-/// characters and spaces, the last one no space.
-fn is_plain(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.last() != Some(&b' ') && b.iter().fold(true, |plain, c| plain & (0x20..0x7f).contains(c))
+/// The distinct values of a column by code, held as cells or as texts where they were read.
+trait Values: Sync {
+    fn count(&self) -> usize;
+    fn text(&self, code: usize) -> Option<&str>;
+    /// The value of `code` as a cell of its own.
+    fn cell(&self, code: usize) -> CellValue;
+}
+
+impl Values for [CellValue] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn text(&self, code: usize) -> Option<&str> {
+        match self.get(code) {
+            Some(CellValue::Text(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn cell(&self, code: usize) -> CellValue {
+        self.get(code).cloned().unwrap_or(CellValue::Null)
+    }
+}
+
+impl Values for TextPool {
+    fn count(&self) -> usize {
+        self.len().saturating_add(1)
+    }
+
+    fn text(&self, code: usize) -> Option<&str> {
+        self.get(code.checked_sub(1)?)
+    }
+
+    fn cell(&self, code: usize) -> CellValue {
+        self.text(code)
+            .map_or(CellValue::Null, |s| CellValue::Text(s.to_string()))
+    }
 }
 
 /// Texts whose keys a thread makes at a time (few in tests).
@@ -107,7 +143,7 @@ impl TextStorage {
     /// not allow and without trailing blanks.
     pub fn stored<'a>(&self, s: &'a str) -> std::borrow::Cow<'a, str> {
         use std::borrow::Cow;
-        if !self.imported || is_plain(s) {
+        if !self.imported || is_kept_whole(s.as_bytes()) {
             return Cow::Borrowed(s);
         }
         if s.chars().any(removed_on_import) {
@@ -128,6 +164,17 @@ impl TextStorage {
         self.identity.same(&self.stored(a), &self.stored(b))
     }
 
+    /// Whether two ASCII texts are one value when their bytes are the same (`Some(false)`), or are but for the
+    /// case of the letters (`Some(true)`). `None`: a language says it, or a text is changed when it is stored.
+    pub fn by_bytes(&self) -> Option<bool> {
+        match self.identity {
+            _ if self.imported => None,
+            TextIdentity::Exact => Some(false),
+            TextIdentity::AsciiCase => Some(true),
+            TextIdentity::Collation(_) => None,
+        }
+    }
+
     /// Whether values canonical for `self` are canonical for `other` too: the same identity, and
     /// import trimming already done when `other` asks for it.
     pub(crate) fn covers(&self, other: &TextStorage) -> bool {
@@ -136,8 +183,31 @@ impl TextStorage {
 
     /// [`TextStorage::canonicalize`] of a column's distinct values, `None` when it would return
     /// them as they are: no text is copied before one is known to change.
-    pub(crate) fn changed(&self, distinct: &[crate::CellValue]) -> Option<Vec<crate::CellValue>> {
-        use crate::CellValue;
+    pub(crate) fn changed(&self, distinct: &[CellValue]) -> Option<Vec<CellValue>> {
+        self.changed_in(distinct)
+    }
+
+    /// Whether the texts of `texts` are surely as many values, each stored as it is; `false`: two may be one.
+    pub fn tells_apart(&self, texts: &TextPool) -> bool {
+        self.changed_pool(texts).is_none()
+    }
+
+    /// [`TextStorage::tells_apart`] of the distinct texts among `values`.
+    pub fn tells_cells_apart(&self, values: &[CellValue]) -> bool {
+        self.changed(values).is_none()
+    }
+
+    /// [`TextStorage::changed`] of the texts of a pool, the blank first. Texts known to be apart whatever the
+    /// case of their letters, and to be stored whole, are not read.
+    pub(crate) fn changed_pool(&self, texts: &TextPool) -> Option<Vec<CellValue>> {
+        let by_case = matches!(self.identity, TextIdentity::Exact | TextIdentity::AsciiCase);
+        if by_case && texts.is_apart() && !(self.imported && texts.is_odd()) {
+            return None;
+        }
+        self.changed_in(texts)
+    }
+
+    fn changed_in<V: Values + ?Sized>(&self, distinct: &V) -> Option<Vec<CellValue>> {
         let by = std::hash::RandomState::new();
         let keyed = |s: &str, bytes: &mut Vec<u8>| self.key_hash(s, &by, bytes);
         // the usual column first, of texts stored as they are and apart: equal hashes prove nothing, so
@@ -157,9 +227,9 @@ impl TextStorage {
         let mut changed = !kept;
         // The values equal to one before them, and the first one they equal: each thread looks at the
         // hashes of one remainder.
-        let parts = parts_of(distinct.len());
+        let parts = parts_of(distinct.count());
         let repeated = on_threads(parts, |p| self.repeated(distinct, &hashes, (p, parts)));
-        let mut same_as: Vec<usize> = (0..distinct.len()).collect();
+        let mut same_as: Vec<usize> = (0..distinct.count()).collect();
         for (i, first) in repeated.into_iter().flatten() {
             changed = true;
             if let Some(s) = same_as.get_mut(i) {
@@ -169,10 +239,9 @@ impl TextStorage {
         changed.then(|| {
             same_as
                 .iter()
-                .map(|&i| match distinct.get(i) {
-                    Some(CellValue::Text(s)) => CellValue::Text(self.stored(s).into_owned()),
-                    Some(v) => v.clone(),
-                    None => CellValue::Null,
+                .map(|&i| match distinct.text(i) {
+                    Some(s) => CellValue::Text(self.stored(s).into_owned()),
+                    None => distinct.cell(i),
                 })
                 .collect()
         })
@@ -180,23 +249,23 @@ impl TextStorage {
 
     /// `hash` of each text of `distinct` (0 of another value), given room to work in, and whether they
     /// are all stored as they are.
-    fn hashes(
+    fn hashes<V: Values + ?Sized>(
         &self,
-        distinct: &[crate::CellValue],
+        distinct: &V,
         hash: impl Fn(&str, &mut Vec<u8>) -> u64 + Sync,
     ) -> (Vec<u64>, bool) {
-        let done = on_threads(distinct.len().div_ceil(KEYED), |b| {
+        let done = on_threads(distinct.count().div_ceil(KEYED), |b| {
             let from = b.saturating_mul(KEYED);
-            let values = distinct.get(from..from.saturating_add(KEYED).min(distinct.len()));
             let (mut kept, mut bytes) = (true, Vec::new());
-            let of = |v: &crate::CellValue| match v {
-                crate::CellValue::Text(s) => {
+            let of = |code| match distinct.text(code) {
+                Some(s) => {
                     kept &= self.stored(s).len() == s.len();
                     hash(s, &mut bytes)
                 }
-                _ => 0,
+                None => 0,
             };
-            let hashes: Vec<u64> = values.unwrap_or_default().iter().map(of).collect();
+            let codes = from..from.saturating_add(KEYED).min(distinct.count());
+            let hashes: Vec<u64> = codes.map(of).collect();
             (hashes, kept)
         });
         let kept = done.iter().all(|(_, kept)| *kept);
@@ -205,15 +274,14 @@ impl TextStorage {
 
     /// Among the texts of `distinct` whose hash (`hashes`) has the remainder `part.0` by `part.1`, those
     /// stored as one before them, each with the first such one.
-    fn repeated(
+    fn repeated<V: Values + ?Sized>(
         &self,
-        distinct: &[crate::CellValue],
+        distinct: &V,
         hashes: &[u64],
         part: (usize, usize),
     ) -> Vec<(usize, usize)> {
-        use crate::CellValue;
         // (the hashes are shared out evenly: room for a little more than a share)
-        let share = distinct.len() / part.1.max(1);
+        let share = distinct.count() / part.1.max(1);
         let mut first: HashMap<u64, usize, BuildHasherDefault<Prehashed>> =
             HashMap::with_capacity_and_hasher(share + share / 32, BuildHasherDefault::default());
         // the texts whose hash is another's and whose key is not
@@ -223,13 +291,10 @@ impl TextStorage {
             if !in_part(h, part) {
                 continue;
             }
-            let Some(CellValue::Text(s)) = distinct.get(i) else {
+            let Some(s) = distinct.text(i) else {
                 continue;
             };
-            let same = |j: usize| match distinct.get(j) {
-                Some(CellValue::Text(t)) => self.equivalent(t, s),
-                _ => false,
-            };
+            let same = |j: usize| distinct.text(j).is_some_and(|t| self.equivalent(t, s));
             match first.entry(h) {
                 Entry::Vacant(e) => {
                     e.insert(i);
@@ -275,8 +340,7 @@ impl TextStorage {
 
     /// The values as the engine stores them: every text replaced by the stored form of the first
     /// equivalent text of the column. Other values are unchanged.
-    pub fn canonicalize(&self, values: &[crate::CellValue]) -> Vec<crate::CellValue> {
-        use crate::CellValue;
+    pub fn canonicalize(&self, values: &[CellValue]) -> Vec<CellValue> {
         let mut first: HashMap<EquivalenceKey, String> = HashMap::new();
         // Exact text → stored text, so repeated values are keyed once.
         let mut seen: HashMap<&str, String> = HashMap::new();
@@ -313,12 +377,12 @@ fn in_part(h: u64, part: (usize, usize)) -> bool {
 
 /// Whether the hashes of the texts of `distinct` all differ: the texts are then apart. `false` may also
 /// be two texts of one hash.
-fn all_apart(distinct: &[crate::CellValue], hashes: &[u64]) -> bool {
+fn all_apart<V: Values + ?Sized>(distinct: &V, hashes: &[u64]) -> bool {
     let parts = parts_of(hashes.len());
     let apart = on_threads(parts, |p| {
         let mut own: Vec<u64> = Vec::with_capacity(hashes.len() / parts + KEYED);
         for (i, &h) in hashes.iter().enumerate() {
-            if in_part(h, (p, parts)) && matches!(distinct.get(i), Some(crate::CellValue::Text(_))) {
+            if in_part(h, (p, parts)) && distinct.text(i).is_some() {
                 own.push(h);
             }
         }
@@ -331,15 +395,8 @@ fn all_apart(distinct: &[crate::CellValue], hashes: &[u64]) -> bool {
 /// A hash equal for texts equal up to the case of ASCII letters, eight bytes at a time. Texts of one hash
 /// are easy to make: it only tells texts apart, never finds one in a table.
 fn ascii_case_hash(text: &[u8]) -> u64 {
-    const LOW: u64 = 0x0101_0101_0101_0101;
-    const HIGH: u64 = 0x80 * LOW;
     let mix = |h: u64, w: u64| {
-        // the bytes from A to Z, without a carry from one byte into the next
-        let low = w & !HIGH;
-        let from_a = low.wrapping_add((0x80 - 0x41) * LOW);
-        let past_z = low.wrapping_add((0x80 - 0x5b) * LOW);
-        let w = w | ((from_a & !past_z & !w & HIGH) >> 2);
-        let h = (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let h = (h ^ lowered(w)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         h ^ (h >> 32)
     };
     let (words, rest) = text.as_chunks::<8>();
@@ -354,7 +411,7 @@ fn ascii_case_hash(text: &[u8]) -> u64 {
 mod tests {
     use super::*;
 
-    fn texts(values: &[Option<&str>]) -> Vec<crate::CellValue> {
+    fn texts(values: &[Option<&str>]) -> Vec<CellValue> {
         values
             .iter()
             .map(|v| v.map_or(crate::CellValue::Null, |s| crate::CellValue::Text(s.into())))
@@ -375,7 +432,7 @@ mod tests {
                 let kept: String = s.chars().filter(|c| !removed_on_import(*c)).collect();
                 let kept = kept.trim_end_matches(TRAILING_BLANKS);
                 assert_eq!(TextStorage::for_culture("en-US", true).stored(&s), kept, "{s:?}");
-                plain += usize::from(is_plain(&s));
+                plain += usize::from(is_kept_whole(s.as_bytes()));
             }
         }
         assert!(plain > 300, "{plain}");

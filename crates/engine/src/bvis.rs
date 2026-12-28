@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use bicraft_report::{FieldBinding, FieldRef, Visual};
+use bicraft_scan::pool::Once as _;
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -219,8 +220,10 @@ fn enum_display(v: &str) -> &'static str {
         .map_or("", |(_, name)| *name)
 }
 
-/// The Spec visual's options over its spec: the left axis's range and gridlines, the legend's
-/// place (docs/formats/spec-visual.md "Axis and legend cards").
+/// The Spec visual's options over its spec: the left axis's range, the gridlines, the axis line,
+/// the legend's place and title, the plot area and the marks' border, under the names, in the
+/// order and with the defaults of the chart pack's cards (docs/formats/spec-visual.md "Format
+/// pane").
 pub(crate) const SPEC_PROPS: &[Prop] = &[
     Prop {
         object: "valueAxis",
@@ -249,11 +252,49 @@ pub(crate) const SPEC_PROPS: &[Prop] = &[
         display: "Gridlines",
     },
     Prop {
+        object: "valueAxis",
+        property: "gridlineColor",
+        kind: PropKind::Color,
+        display: "Gridline color",
+    },
+    Prop {
+        object: "valueAxis",
+        property: "gridlineThickness",
+        ..GRID_WIDTH
+    },
+    Prop {
+        object: "valueAxis",
+        property: "gridlineStyle",
+        ..GRID_STYLE
+    },
+    Prop {
+        object: "valueAxis",
+        property: "axisColor",
+        ..AXIS_COLOR
+    },
+    Prop {
         object: "legend",
         property: "position",
-        kind: PropKind::Enum(&["Top", "Bottom"]),
+        kind: PropKind::Enum(&["Top", "Bottom", "Left", "Right"]),
         display: "Position",
     },
+    Prop {
+        object: "legend",
+        property: "showTitle",
+        kind: PropKind::Bool,
+        display: "Title",
+    },
+    Prop {
+        object: "legend",
+        property: "titleText",
+        kind: PropKind::Text,
+        display: "Title text",
+    },
+    PLOT_COLOR,
+    PLOT_TRANSPARENCY,
+    OUTLINE[0],
+    OUTLINE[1],
+    OUTLINE[2],
 ];
 
 /// The visual's format options: its own, then the Style card's.
@@ -424,7 +465,7 @@ fn built(d: &Def) -> Result<&'static Built, String> {
     BUILT
         .get(i)
         .ok_or("internal: chart visual index out of range")?
-        .get_or_init(|| {
+        .once(|| {
             let p = project(d)?;
             let out = crate::visual_project::build(&p)?;
             let files = crate::visual_project::package_files(&p, &out.js)?;
@@ -670,7 +711,7 @@ pub fn pane_cards(d: &Def) -> Value {
     static CARDS: std::sync::OnceLock<std::collections::BTreeMap<&'static str, Value>> =
         std::sync::OnceLock::new();
     CARDS
-        .get_or_init(|| {
+        .once(|| {
             DEFS.iter()
                 .map(|d| {
                     (

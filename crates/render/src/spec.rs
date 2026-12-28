@@ -15,11 +15,13 @@
 use serde_json::{Map, Value, json};
 
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, corner_rect_path};
+use crate::chart_pack::{GRID_STYLES, dashes, styled_line};
 use crate::charts::{Bx, font};
 use crate::data::{Ctx, Dataset};
 use crate::inks::Ink;
 use crate::legends::{LegendView, Place, SWATCH};
 use crate::look::clip_to;
+use crate::side_legend;
 
 /// The spec version this code reads.
 pub const SPEC_VERSION: u64 = 1;
@@ -45,6 +47,11 @@ pub const DEFAULT_PALETTE: [&str; 8] = [
 const VALUE_RANGE: [&str; 2] = ["#D6E6EE", "#1F6F8B"];
 /// The colour of a palette slot that is missing (never drawn: palettes are not empty).
 const TEXT: &str = "#555555";
+/// Most dashes the gridlines of a chart, or of a whole grid of small multiples, are drawn with:
+/// past them the dashes and gaps grow longer.
+const MAX_GRID_DASHES: f64 = 12_000.0;
+/// The legend's places in `spec.legendPosition`.
+const LEGEND_PLACES: [&str; 4] = ["top", "bottom", "left", "right"];
 const MS_PER_DAY: f64 = 86_400_000.0;
 /// Most axis ticks.
 const MAX_TICKS: usize = 50;
@@ -165,6 +172,37 @@ pub struct Facet {
     pub independent: bool,
 }
 
+/// How the gridlines are drawn (`spec.grid`; no colour: the look's), whichever axis draws them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GridLook {
+    pub color: Option<String>,
+    pub width: f64,
+    pub style: &'static str,
+}
+
+/// The plot area's background (`spec.plotArea`; no colour: none) and its transparency in percent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlotLook {
+    pub color: Option<String>,
+    pub transparency: f64,
+}
+
+/// The border of the bars, rectangles and points (`spec.outline`; no colour: the look's).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutlineLook {
+    pub show: bool,
+    pub color: Option<String>,
+    pub width: f64,
+}
+
+/// The legend's title (`spec.legendTitle`): drawn when `show`; without a text the category
+/// field's name, where the legend names categories.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LegendTitle {
+    pub show: bool,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spec {
     pub padding: f64,
@@ -184,6 +222,14 @@ pub struct Spec {
     pub legend: Option<bool>,
     /// The legend is under the plot (`legendPosition` bottom).
     pub legend_below: bool,
+    /// The side the legend stands at (`Left` or `Right`; empty: at the top or under the plot).
+    pub legend_side: &'static str,
+    pub legend_title: LegendTitle,
+    pub grid: GridLook,
+    /// The X axis's line (none: the look's).
+    pub axis_color: Option<String>,
+    pub plot_area: PlotLook,
+    pub outline: OutlineLook,
     pub marks: Vec<Mark>,
     /// The small multiples' options (panels are drawn when the `facet` role has a field).
     pub facet: Facet,
@@ -638,6 +684,47 @@ fn facet_of(v: Option<&Value>) -> Result<Facet, String> {
     Ok(Facet { columns, independent })
 }
 
+/// An optional object of the spec (`spec.<key>`), its keys checked.
+struct Part<'a> {
+    at: String,
+    o: Option<&'a Map<String, Value>>,
+}
+
+/// The object `key` of the spec `o`, with none but the keys `allowed`.
+fn part_of<'a>(o: &'a Map<String, Value>, key: &str, allowed: &[&str]) -> Result<Part<'a>, String> {
+    let at = format!("spec.{key}");
+    let o = match o.get(key) {
+        None => None,
+        Some(v) => {
+            let o = v
+                .as_object()
+                .ok_or_else(|| format!("{at}: an object is needed"))?;
+            keys(o, allowed, &at)?;
+            Some(o)
+        }
+    };
+    Ok(Part { at, o })
+}
+
+impl<'a> Part<'a> {
+    /// The value of `key`, when given, and its place.
+    fn get(&self, key: &str) -> Option<(&'a Value, String)> {
+        Some((self.o?.get(key)?, format!("{}.{key}", self.at)))
+    }
+
+    fn bool(&self, key: &str) -> Result<bool, String> {
+        self.get(key).map_or(Ok(false), |(v, at)| bool_of(v, &at))
+    }
+
+    fn color(&self, key: &str) -> Result<Option<String>, String> {
+        self.get(key).map(|(v, at)| color_of(v, &at)).transpose()
+    }
+
+    fn num(&self, key: &str, lo: f64, hi: f64, def: f64) -> Result<f64, String> {
+        self.get(key).map_or(Ok(def), |(v, at)| num_of(v, &at, lo, hi))
+    }
+}
+
 /// Parses and checks a spec (docs/formats/spec-visual.md).
 pub fn parse(v: &Value) -> Result<Spec, String> {
     let o = v.as_object().ok_or("the spec must be a JSON object")?;
@@ -655,6 +742,11 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
             "y2",
             "legend",
             "legendPosition",
+            "legendTitle",
+            "grid",
+            "axisColor",
+            "plotArea",
+            "outline",
             "marks",
             "facet",
         ],
@@ -700,10 +792,53 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
         None => None,
         Some(v) => Some(bool_of(v, "spec.legend")?),
     };
-    let legend_below = match o.get("legendPosition").map(Value::as_str) {
-        None | Some(Some("top")) => false,
-        Some(Some("bottom")) => true,
-        _ => return Err("spec.legendPosition: top or bottom".into()),
+    let (legend_below, legend_side) = match o.get("legendPosition").map(Value::as_str) {
+        None | Some(Some("top")) => (false, ""),
+        Some(Some("bottom")) => (true, ""),
+        Some(Some("left")) => (false, "Left"),
+        Some(Some("right")) => (false, "Right"),
+        _ => {
+            return Err(format!(
+                "spec.legendPosition: one of {}",
+                LEGEND_PLACES.join(", ")
+            ));
+        }
+    };
+    let lt = part_of(o, "legendTitle", &["show", "text"])?;
+    let legend_title = LegendTitle {
+        show: lt.bool("show")?,
+        text: match lt.get("text") {
+            Some((v, at)) => text_of(v, &at)?,
+            None => String::new(),
+        },
+    };
+    let gl = part_of(o, "grid", &["color", "width", "style"])?;
+    let grid = GridLook {
+        color: gl.color("color")?,
+        width: gl.num("width", 0.5, 10.0, 1.0)?,
+        style: match gl.get("style") {
+            None => "solid",
+            Some((v, at)) => GRID_STYLES
+                .iter()
+                .copied()
+                .find(|s| v.as_str() == Some(s))
+                .ok_or_else(|| format!("{at}: one of {}", GRID_STYLES.join(", ")))?,
+        },
+    };
+    let axis_color = match o.get("axisColor") {
+        None => None,
+        Some(c) => Some(color_of(c, "spec.axisColor")?),
+    };
+    let pa = part_of(o, "plotArea", &["color", "transparency"])?;
+    let plot_area = PlotLook {
+        color: pa.color("color")?,
+        transparency: pa.num("transparency", 0.0, 100.0, 0.0)?,
+    };
+    let ol = part_of(o, "outline", &["show", "color", "width"])?;
+    let outline = OutlineLook {
+        show: ol.bool("show")?,
+        color: ol.color("color")?,
+        width: ol.num("width", 0.5, 10.0, 1.0)?,
     };
     let marks = match o.get("marks") {
         Some(Value::Array(l)) if !l.is_empty() && l.len() <= MAX_MARKS => l
@@ -794,6 +929,12 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
         y2,
         legend,
         legend_below,
+        legend_side,
+        legend_title,
+        grid,
+        axis_color,
+        plot_area,
+        outline,
         marks,
         facet,
     })
@@ -2550,9 +2691,12 @@ fn reordered(data: &SpecData, order: &[usize]) -> SpecData {
 }
 
 /// What a layout draws besides its spec: a small multiple's title (in place of the notice and
-/// the legend) and the grid's shared scales.
+/// the legend) and the grid's shared scales; `beside`: the legend's column and the card behind
+/// both are drawn already; `count`: how many panels the grid has (0: no grid).
 #[derive(Debug, Clone, Default)]
 struct Panel {
+    beside: bool,
+    count: usize,
     title: Option<String>,
     y: Option<Domain>,
     y2: Option<Domain>,
@@ -2589,7 +2733,7 @@ pub fn layout_scrolled(
     let (mut prims, mut hits) = if data.facets.is_empty() {
         layout_sorted(given, data, w, room, theme, &Panel::default(), &mut view)
     } else {
-        layout_facets(given, data, w, room, theme, &mut view)
+        layout_facets(given, data, w, room, theme, false, &mut view)
     };
     let look = crate::look::Look::of(Some(&given.style), Some(theme));
     if room < h {
@@ -2817,12 +2961,82 @@ fn legend_items(spec: &Spec, data: &SpecData, pal: &[String]) -> Vec<(String, St
     items
 }
 
-/// The legend row at `head`: a swatch and a name per item, from item `first` with how many are out
+/// The legend's title: the text given, else the category field's name where the legend names
+/// categories; empty when it is not shown.
+fn legend_title_of(spec: &Spec, data: &SpecData) -> String {
+    if !spec.legend_title.show {
+        return String::new();
+    }
+    let own = spec.legend_title.text.trim();
+    if own.is_empty() && spec.marks.iter().all(|m| m.name.is_none()) {
+        return data.cat_name.trim().to_string();
+    }
+    own.to_string()
+}
+
+/// What a layout drew.
+type Drawn = (Vec<Prim>, Vec<Hit>);
+
+/// A visual whose legend stands at one side: the legend in its column, then `plot` drawn in the
+/// width that is left (none: no side named, or no room for both). `card`: the card behind both.
+fn with_side(
+    spec: &Spec,
+    data: &SpecData,
+    look: &crate::look::Look,
+    items: &[(String, String, Ink)],
+    (w, h): (f64, f64),
+    card: bool,
+    plot: &mut dyn FnMut(f64) -> Drawn,
+) -> Option<Drawn> {
+    if !side_legend::aside(spec.legend_side) {
+        return None;
+    }
+    let direction = spec.style.get("direction").and_then(Value::as_str);
+    let place = side_legend::placed(
+        spec.legend_side,
+        crate::direction::turned(direction, &data.locale),
+    );
+    let t = text_opts(&spec.text, "legend", look.name, look.text);
+    let title = legend_title_of(spec, data);
+    let wide = side_legend::width(&title, items.iter().map(|(n, _, _)| n.as_str()), t.set.size, w);
+    if wide <= 0.0 {
+        return None;
+    }
+    let (inner, mut hits) = plot(w - wide);
+    if inner.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    if card {
+        look.push_card(&mut out, w, h);
+    }
+    let side = side_legend::Side {
+        place,
+        wide,
+        title: &title,
+        ink: look.text,
+    };
+    let pairs = items.iter().map(|(n, c, _)| (n.as_str(), c.as_str()));
+    side_legend::draw(&mut out, look, &side, pairs, &t, (w, h), &|p, i| {
+        p.inked(items.get(i).map_or(Ink::Plain, |(_, _, ink)| *ink))
+    });
+    let dx = if place == "Left" { wide } else { 0.0 };
+    let base = out.len();
+    for hit in &mut hits {
+        hit.prim = hit.prim.map(|k| k + base);
+        hit.at = hit.at.map(|(x, y)| (r2(x + dx), y));
+    }
+    out.extend(inner.into_iter().map(|p| p.shifted(dx, 0.0)));
+    Some((out, hits))
+}
+
+/// The legend row at `head`, after its `title` (empty: none): a swatch and a name per item, from item `first` with how many are out
 /// of view when they do not all fit. Returns the view of a row that overflows.
 #[allow(clippy::too_many_arguments)]
 fn push_legend(
     out: &mut Vec<Prim>,
     look: &crate::look::Look,
+    title: &str,
     items: &[(String, String, Ink)],
     pad: f64,
     head: f64,
@@ -2834,8 +3048,16 @@ fn push_legend(
     let ly = head + (tl.size - size) / 2.0;
     let height = 18.0 + (tl.size - size);
     let names: Vec<String> = items.iter().map(|(n, _, _)| n.clone()).collect();
+    let before = out.len();
+    let t = TextOpts {
+        inked: tl.color != look.text,
+        set: tl.clone(),
+        show: None,
+        units: None,
+        decimals: None,
+    };
     let at = Place {
-        x0: pad,
+        x0: crate::chart_pack::title_before(out, look, title, pad, ly + 9.0, w - pad, &t),
         right: w - pad,
         top: head,
         height,
@@ -2844,6 +3066,11 @@ fn push_legend(
         size: tl.size,
     };
     let row = crate::legends::row(&names, &|s| clip_to(s, 30), at, first, look.text);
+    if row.entries.is_empty() && !title.is_empty() {
+        // the title left no room for an entry: the entries alone
+        out.truncate(before);
+        return push_legend(out, look, "", items, pad, head, w, tl, size, first);
+    }
     let written = |x: f64, s: String| styled(text(x, ly + 9.0, s, tl.size, &tl.color, "start", 0.0), tl);
     for (j, x, name) in row.entries {
         let Some((_, c, ink)) = items.get(j) else {
@@ -2875,6 +3102,28 @@ fn push_notice(out: &mut Vec<Prim>, look: &crate::look::Look, s: &str, pad: f64,
 /// A tick label of a 100 % stack's axis: the share with a percent sign.
 fn percent_text(s: String, lang: &str) -> String {
     crate::visual_words::percent(&s, lang)
+}
+
+/// A gridline's two ends.
+type GridLine = ((f64, f64), (f64, f64));
+
+/// The gridlines `lines` of one of `count` panels, as the spec's `grid` draws them.
+fn push_grid(out: &mut Vec<Prim>, g: &GridLook, look: &crate::look::Look, lines: &[GridLine], count: usize) {
+    let ink = g.color.as_deref().unwrap_or(look.grid);
+    let (on, off) = if g.style == "dashed" {
+        (4.0 * g.width, 3.0 * g.width)
+    } else {
+        (g.width, 2.0 * g.width)
+    };
+    let long = lines.iter().fold(0.0, |n, (a, b)| n + (b.0 - a.0 + (b.1 - a.1)));
+    let f = (long / (on + off) * count as f64 / MAX_GRID_DASHES).max(1.0);
+    for (a, b) in lines {
+        if g.style == "solid" || f == 1.0 {
+            styled_line(out, *a, *b, ink, g.width, g.style);
+        } else {
+            dashes(out, &[*a, *b], ink, g.width, on * f, off * f);
+        }
+    }
 }
 
 /// [`layout_hits`] over the rows in the data's order.
@@ -2909,12 +3158,24 @@ fn layout_rows(
     let n = data.rows();
     let pad = spec.padding;
     // the legend (none in a small multiple: the grid has it)
-    let items = if panel.title.is_some() {
+    let items = if panel.title.is_some() || panel.beside {
         Vec::new()
     } else {
         legend_items(spec, data, &pal)
     };
     let mut legend = spec.legend.unwrap_or(true) && !items.is_empty();
+    if legend {
+        let beside = Panel {
+            beside: true,
+            ..panel.clone()
+        };
+        let drawn = with_side(spec, data, &look, &items, (w, h), true, &mut |room| {
+            layout_rows(given, data, room, h, theme, &beside, &mut None)
+        });
+        if let Some(drawn) = drawn {
+            return drawn;
+        }
+    }
     // the right axis: its ticks and title take room on the right
     let right_marks = spec.marks.iter().any(|m| m.right);
     let raxis = right_marks && spec.y2.axis;
@@ -2985,7 +3246,20 @@ fn layout_rows(
     if right - left < 8.0 || bottom - top < 8.0 {
         return (out, hits);
     }
-    look.push_card(&mut out, w, h);
+    if !panel.beside {
+        look.push_card(&mut out, w, h);
+    }
+    if let Some(c) = &spec.plot_area.color {
+        let opacity = r2(1.0 - spec.plot_area.transparency / 100.0);
+        out.push(crate::chart_pack::plot_rect(
+            left,
+            top,
+            right - left,
+            bottom - top,
+            c,
+            opacity,
+        ));
+    }
     // the y domains: every y and y2 (a stacked mark's end) of the marks on each axis, unless the
     // grid of small multiples shares them
     let stack = stack_bases(spec, data, n);
@@ -3031,10 +3305,11 @@ fn layout_rows(
             }));
     }
     // gridlines
+    let mut grid: Vec<GridLine> = Vec::new();
     if spec.y.grid {
         for t in &f.y.ticks {
             let yy = f.ys(*t);
-            out.push(line(left, yy, right, yy, f.look.grid, 1.0));
+            grid.push(((left, yy), (right, yy)));
         }
     }
     if spec.x.grid
@@ -3042,7 +3317,7 @@ fn layout_rows(
     {
         for t in &d.ticks {
             let xx = f.xs(*t);
-            out.push(line(xx, top, xx, bottom, f.look.grid, 1.0));
+            grid.push(((xx, top), (xx, bottom)));
         }
     }
     if spec.y2.grid
@@ -3050,9 +3325,10 @@ fn layout_rows(
     {
         for t in &d.ticks {
             let yy = f.ys_in(d, *t);
-            out.push(line(left, yy, right, yy, f.look.grid, 1.0));
+            grid.push(((left, yy), (right, yy)));
         }
     }
+    push_grid(&mut out, &spec.grid, &f.look, &grid, panel.count.max(1));
     // marks, each followed by its labels; each bar mark has its slot of the band, the stacked
     // ones share the slot of the first
     let mut slots = vec![0usize; spec.marks.len()];
@@ -3165,7 +3441,8 @@ fn layout_rows(
         }
     }
     if spec.x.axis {
-        out.push(line(left, bottom, right, bottom, f.look.axis, 1.0));
+        let ink = spec.axis_color.as_deref().unwrap_or(f.look.axis);
+        out.push(line(left, bottom, right, bottom, ink, 1.0));
         let ly = bottom + 9.0 + (tx.size - tick) / 2.0;
         match &f.x {
             None => {
@@ -3262,6 +3539,7 @@ fn layout_rows(
         *view = push_legend(
             &mut out,
             &f.look,
+            &legend_title_of(spec, data),
             &items,
             pad,
             at,
@@ -3294,7 +3572,7 @@ fn panels_notice(hidden: usize, total: usize, lang: &str) -> String {
 /// Small multiples (docs/formats/spec-visual.md "Small multiples"): one panel per value of the
 /// `facet` role (in the order the values first come, at most [`MAX_PANELS`]) in a grid, each
 /// laid out as the spec over its rows and titled with its value; the notice line and the legend
-/// above the grid. With shared scales every panel has every category (each once, in the data's
+/// above the grid (`beside`: the legend is drawn already, in its column). With shared scales every panel has every category (each once, in the data's
 /// order, sorted by the totals over the panels) and the same y, right y and x domains.
 fn layout_facets(
     given: &Spec,
@@ -3302,6 +3580,7 @@ fn layout_facets(
     w: f64,
     h: f64,
     theme: &Value,
+    beside: bool,
     view: &mut Option<LegendView>,
 ) -> (Vec<Prim>, Vec<Hit>) {
     let mut out = Vec::new();
@@ -3424,8 +3703,20 @@ fn layout_facets(
     }
     let mut notice = (!notes.is_empty()).then(|| notes.join("; "));
     let none: Vec<Option<usize>> = vec![None; union.len()];
-    let items = legend_items(&spec, &subset(data, union.clone(), &none), &pal);
+    let items = if beside {
+        Vec::new()
+    } else {
+        legend_items(&spec, &subset(data, union.clone(), &none), &pal)
+    };
     let mut legend = spec.legend.unwrap_or(true) && !items.is_empty();
+    if legend {
+        let drawn = with_side(&spec, data, &look, &items, (w, h), false, &mut |room| {
+            layout_facets(given, data, room, h, theme, true, &mut None)
+        });
+        if let Some(drawn) = drawn {
+            return drawn;
+        }
+    }
     let head_of = |n: bool| pad + if n { 14.0 } else { 0.0 };
     let below = spec.legend_below;
     let legend_h = 18.0 + (tl.size - size);
@@ -3462,6 +3753,7 @@ fn layout_facets(
                 keys.get(p)
                     .map_or_else(String::new, |k| facet_label(k, &data.lang)),
             ),
+            count: shown,
             ..shared.clone()
         };
         let (prims, phits) = layout_sorted(&pspec, d, cw, ch, theme, &panel, &mut None);
@@ -3483,7 +3775,18 @@ fn layout_facets(
     }
     if legend {
         let at = if below { foot - pad } else { head };
-        *view = push_legend(&mut out, &look, &items, pad, at, w, &tl, size, data.legend_first);
+        *view = push_legend(
+            &mut out,
+            &look,
+            &legend_title_of(&spec, data),
+            &items,
+            pad,
+            at,
+            w,
+            &tl,
+            size,
+            data.legend_first,
+        );
     }
     (out, hits)
 }
@@ -3570,6 +3873,18 @@ fn stacked_area(f: &Frame<'_>, m: &Mark, mi: usize, r: &[(f64, f64, usize)], c: 
 }
 
 // The primitives of one mark.
+/// Bar, rectangle or point `p` with the border the spec sets (`outline`).
+fn bordered(f: &Frame<'_>, mut p: Prim) -> Prim {
+    let o = &f.spec.outline;
+    if o.show
+        && let Prim::Rect { deco, .. } | Prim::Circle { deco, .. } = &mut p
+    {
+        deco.stroke = o.color.clone().unwrap_or_else(|| f.look.label.to_string());
+        deco.sw = r2(o.width);
+    }
+    p
+}
+
 /// `slot`: how many bar slots a band has, and this mark's.
 fn mark(f: &Frame<'_>, m: &Mark, mi: usize, slot: (usize, usize), out: &mut Vec<Prim>, hits: &mut Vec<Hit>) {
     let n = f.n;
@@ -3669,7 +3984,7 @@ fn mark(f: &Frame<'_>, m: &Mark, mi: usize, slot: (usize, usize), out: &mut Vec<
                             deco.sq = "";
                         }
                     }
-                    p
+                    bordered(f, p)
                 };
                 // highlighted: a bar of a value from zero draws its highlighted part over the
                 // dimmed full value; other bars are dimmed with their row
@@ -3772,11 +4087,8 @@ fn mark(f: &Frame<'_>, m: &Mark, mi: usize, slot: (usize, usize), out: &mut Vec<
                 };
                 if m.kind == MarkType::Point {
                     let r = f.size_at(m, i, 4.0);
-                    out.push(
-                        f.look
-                            .dot(x, y, r, &f.color_at(m, mi, i), m.opacity)
-                            .inked(told(i)),
-                    );
+                    let dot = f.look.dot(x, y, r, &f.color_at(m, mi, i), m.opacity);
+                    out.push(bordered(f, dot).inked(told(i)));
                     hit(hits, out, i);
                     label(f, i, x, y, 'n', r + 6.0);
                 } else if let Some(s) = f.label_text(m, i) {

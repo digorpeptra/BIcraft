@@ -160,6 +160,16 @@ fn sum(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     if xs.is_empty() {
         return Ok(Value::Null);
     }
+    // (durations hold whole ticks, more of them past 28 years than a double tells apart)
+    if d {
+        let ticks = items(arg(a, 0))?.iter().fold(0i128, |sum, x| match x {
+            Value::Duration(t) => sum.saturating_add(i128::from(*t)),
+            _ => sum,
+        });
+        if let Ok(t) = i64::try_from(ticks) {
+            return Ok(Value::Duration(t));
+        }
+    }
     wrap(xs.iter().sum(), d)
 }
 

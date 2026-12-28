@@ -21,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 use bicraft_dax::ast::Expr;
 use bicraft_locale::collation::TextOrder;
 use bicraft_scan::pool;
+use bicraft_scan::pool::Once as _;
 
 use crate::preview::limit;
 
@@ -28,11 +29,14 @@ use super::super::Fail;
 use super::super::sort::BLOCK;
 use super::super::store::{ColData, Head, Values};
 use super::super::whole;
+use super::currentgroup::numbers_held;
 use super::leading::Kept;
 use super::ranks::{first_codes, first_texts, in_order};
 use super::storage::{Quick, VecPlan};
 use super::tables::{pairs, sort_cmp};
+use super::tuples::{Held, Numbers, NumbersOf};
 use super::{Agg, Bind, ColId, Combos, Engine, Env, FCtx, MeasureDef, Scope, TCol, Tab, V, arg, num};
+use bicraft_vertipaq::CellValue;
 
 /// One order key of every row, read once.
 pub(super) enum TopKey {
@@ -166,6 +170,203 @@ impl TopKey {
         }
         .unwrap_or_else(|| (0..self.len()).collect())
     }
+}
+
+/// The place of each of the rows `of` (all of `len` without it) in the order of the column `h`, numbers of one
+/// kind, `desc` from its last value on: rows with one place tie, a blank comes before any number. `None`: another
+/// column.
+fn places_held(h: &Held, of: Option<&[u32]>, len: usize, desc: bool) -> Option<Vec<u64>> {
+    let col = numbers_held(h)?;
+    let blank = Numbers::blank(col.of);
+    let place = |bits: u64| match col.of {
+        _ if bits == blank => 0,
+        NumbersOf::Cur => bits ^ 1 << 63,
+        _ => {
+            // (a zero has one place whatever its sign)
+            let bits = (f64::from_bits(bits) + 0.0).to_bits();
+            if bits >> 63 == 1 { !bits } else { bits | 1 << 63 }
+        }
+    };
+    Some(pool::table(of.map_or(len, <[u32]>::len), |i| {
+        let row = of.map_or(i, |of| of.get(i).map_or(usize::MAX, |r| *r as usize));
+        let p = place(col.at(row));
+        if desc { !p } else { p }
+    }))
+}
+
+/// The `wanted`-th of `places` in order, when there are as many.
+fn place_wanted(places: &[u64], wanted: usize) -> Option<u64> {
+    let at = wanted.checked_sub(1)?;
+    let shares = finer_shares(places.len());
+    let size = places.len().div_ceil(shares).max(1);
+    let mut kept: Vec<u64> = on_shares(shares, &|s| {
+        let some = places.iter().skip(s.saturating_mul(size)).take(size);
+        let (mut kept, mut last) = (Vec::with_capacity(wanted.saturating_mul(2)), u64::MAX);
+        for p in some.filter(|p| **p != u64::MAX) {
+            if *p >= last {
+                continue;
+            }
+            kept.push(*p);
+            if kept.len() >= wanted.saturating_mul(2) {
+                last = *kept.select_nth_unstable(at).1;
+                kept.truncate(wanted);
+            }
+        }
+        kept
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    match kept.len() > at {
+        true => Some(*kept.select_nth_unstable(at).1),
+        // (those left out have the last place there is)
+        false => (places.len() > at).then_some(u64::MAX),
+    }
+}
+
+/// The rows whose place `is`, `of` naming them, in their order.
+fn rows_where(places: &[u64], of: Option<&[u32]>, is: impl Fn(u64) -> bool + Sync) -> Vec<u32> {
+    let shares = par_shares(places.len());
+    let size = places.len().div_ceil(shares).max(1);
+    let lists = on_shares(shares, &|s| {
+        let from = s.saturating_mul(size);
+        let some = (from..).zip(places.iter().skip(from).take(size));
+        some.filter(|(_, p)| is(**p))
+            .filter_map(|(i, _)| match of {
+                Some(of) => of.get(i).copied(),
+                None => u32::try_from(i).ok(),
+            })
+            .collect::<Vec<u32>>()
+    });
+    pool::joined(lists)
+}
+
+/// Those of `rows` whose text (its code by row in `codes`) is among the first `wanted` ones, from the last on or not,
+/// ties with the last of them too. A text is compared with the last one kept as it is where both are plain; its
+/// key is made only when that does not leave it out.
+fn first_texts_held(
+    lang: TextOrder,
+    (values, codes): (&Values, &[u32]),
+    rows: &[u32],
+    wanted: usize,
+    desc: bool,
+) -> Option<Vec<u32>> {
+    type Keyed = (Option<Vec<u8>>, u32);
+    let at = wanted.checked_sub(1)?;
+    let by = |a: &Option<Vec<u8>>, b: &Option<Vec<u8>>| if desc { b.cmp(a) } else { a.cmp(b) };
+    // the first of them, and the rows that tie with the last
+    let cut = |kept: &mut Vec<Keyed>| -> Option<Keyed> {
+        if kept.len() <= wanted {
+            return None;
+        }
+        kept.select_nth_unstable_by(at, |a, b| by(&a.0, &b.0));
+        let last = kept.get(at)?.clone();
+        kept.retain(|k| by(&k.0, &last.0) != Ordering::Greater);
+        Some(last)
+    };
+    let code = |row: u32| codes.get(row as usize).copied().unwrap_or(0) as usize;
+    let shares = finer_shares(rows.len());
+    let size = rows.len().div_ceil(shares).max(1);
+    let lists = on_shares(shares, &|s| {
+        let mut kept: Vec<Keyed> = Vec::new();
+        let mut last: Option<(Keyed, Option<String>)> = None;
+        let mut most = wanted.saturating_mul(2).max(64);
+        let mut room = Vec::new();
+        for row in rows.iter().skip(s.saturating_mul(size)).take(size) {
+            let mut read = |t: Option<&str>| {
+                let out = if desc { Ordering::Less } else { Ordering::Greater };
+                if let (Some(t), Some(((Some(key), _), Some(l)))) = (t, &last) {
+                    let told = lang.compare_ascii(t, l);
+                    if told.or_else(|| lang.compare_start(t, key, &mut room)) == Some(out) {
+                        return None;
+                    }
+                }
+                let key = t.map(|t| lang.sort_key_without_case(t));
+                let after = last
+                    .as_ref()
+                    .is_some_and(|((l, _), _)| by(&key, l) == Ordering::Greater);
+                (!after).then_some(key)
+            };
+            let key = match values.text_in_place(code(*row)) {
+                Some(t) => read(Some(t)),
+                None => values.with(code(*row), |v| match v {
+                    CellValue::Text(t) => read(Some(t)),
+                    _ => read(None),
+                }),
+            };
+            let Some(key) = key else {
+                continue;
+            };
+            kept.push((key, *row));
+            if kept.len() >= most {
+                if let Some(l) = cut(&mut kept) {
+                    let text = values.with(code(l.1), |v| match v {
+                        CellValue::Text(t) => Some(t.clone()),
+                        _ => None,
+                    });
+                    last = Some((l, text));
+                }
+                most = most.max(kept.len().saturating_mul(2));
+            }
+        }
+        cut(&mut kept);
+        kept
+    });
+    let mut kept: Vec<Keyed> = lists.into_iter().flatten().collect();
+    cut(&mut kept);
+    Some(kept.into_iter().map(|(_, row)| row).collect())
+}
+
+/// The places of the rows that may be among the first `take` of `len` by `keys`, columns that hold them, each from
+/// its last value on or not; in their order. Those before the last one kept by the first key are, and of those
+/// that tie with it the first ones by the next key. `None`: the first key is not read so.
+pub(super) fn first_held(
+    lang: TextOrder,
+    len: usize,
+    keys: &[(&Held, bool)],
+    take: usize,
+) -> Option<Vec<usize>> {
+    // those surely kept, then those that tie so far (all of them before the first key) and how many are wanted
+    let mut sure: Vec<u32> = Vec::new();
+    let mut tied: Option<Vec<u32>> = None;
+    let mut wanted = take;
+    u32::try_from(len).ok()?;
+    for (h, desc) in keys {
+        let n = tied.as_ref().map_or(len, Vec::len);
+        if wanted == 0 || n <= wanted.saturating_mul(4) {
+            break;
+        }
+        if matches!(h, Held::One(..)) {
+            continue;
+        }
+        if let Held::Codes { data, codes, .. } | Held::Made { data, codes } = h
+            && data.values.texts()
+        {
+            if data.values.ready() {
+                let rows = tied.take().unwrap_or_else(|| pool::table(len, |i| i as u32));
+                tied = Some(first_texts_held(
+                    lang,
+                    (&data.values, codes),
+                    &rows,
+                    wanted,
+                    *desc,
+                )?);
+            }
+            // (which of them tie is not told)
+            break;
+        }
+        let Some(places) = places_held(h, tied.as_deref(), len, *desc) else {
+            break;
+        };
+        let last = place_wanted(&places, wanted)?;
+        let before = rows_where(&places, tied.as_deref(), |p| p < last);
+        tied = Some(rows_where(&places, tied.as_deref(), |p| p == last));
+        wanted = wanted.saturating_sub(before.len());
+        sure.extend(before);
+    }
+    sure.extend(tied?);
+    sure.sort_unstable();
+    Some(sure.into_iter().map(|r| r as usize).collect())
 }
 
 fn cmp_f(x: &(u8, f64), y: &(u8, f64)) -> Ordering {
@@ -631,7 +832,7 @@ pub(super) fn top_by<'v>(
             .get(k)
             .or_else(|| shared.get(row.0.checked_mul(width)?.checked_add(k)?));
         made.map_or(Ordering::Equal, |m| {
-            other(m.get_or_init(|| {
+            other(m.once(|| {
                 #[cfg(test)]
                 super::ranks::TEXTS_KEYED.with(|n| n.set(n.get().saturating_add(1)));
                 lang.sort_key_without_case(text)
@@ -747,6 +948,14 @@ pub(in crate::preview) fn waits(e: &Expr) -> bool {
         || of("SUMMARIZE")
         || (of("ADDCOLUMNS")
             && matches!(arg(args, 0), Some(Expr::Call { name, .. }) if name.eq_ignore_ascii_case("SUMMARIZE")))
+        || lists(e)
+}
+
+/// Whether `e` is a list of rows of which a page may be all that is read: a `TOPN`, or the columns made of
+/// other rows (`preview_eval_rowpage.rs`).
+pub(super) fn lists(e: &Expr) -> bool {
+    let of = ["TOPN", "SELECTCOLUMNS", "ADDCOLUMNS"];
+    matches!(e, Expr::Call { name, .. } if of.iter().any(|f| name.eq_ignore_ascii_case(f)))
 }
 
 /// The turn of each code of `head` ([`first_codes`]: the values of a column in order) that some group has,
@@ -1142,7 +1351,7 @@ impl Engine<'_, '_> {
             .filter(|ii| !ignored.get(*ii).copied().unwrap_or(false))
             .collect();
         // the first values of the first key alone, when there are many groups
-        let narrowed = match exact || rows_of.is_some() || groups.len() < 2 {
+        let narrowed = match exact || rows_of.is_some() || groups.len() < 2 || self.led.is_some() {
             true => None,
             false => {
                 let items: Vec<(Agg, ColId)> =
@@ -1208,6 +1417,7 @@ impl Engine<'_, '_> {
                     nc.saturating_mul(per),
                 )?;
                 let mut plans = Vec::with_capacity(direct.len());
+                self.scan_sums_first(&direct, &values_fc, &groups);
                 for (agg, c) in &direct {
                     match self.vector_plan(*agg, *c, &values_fc, &groups)? {
                         Some(p) => plans.push(p),
@@ -1462,6 +1672,22 @@ impl Engine<'_, '_> {
         Ok(Some((Tab::tuples(cols, rows), len)))
     }
 
+    /// Makes the scans of the sums that count the rows another of `direct` counts, which are then found again in
+    /// their turn, as is an error ([`Engine::items_first`]).
+    fn scan_sums_first(&mut self, direct: &[(Agg, ColId)], fc: &FCtx, groups: &[ColId]) {
+        let items: Vec<_> = direct
+            .iter()
+            .map(|(agg, c)| Some(super::storage::cells::CellItem::Agg(*agg, *c)))
+            .collect();
+        for i in self.items_first(&items) {
+            if let Some((agg, c)) = direct.get(i) {
+                let refused = self.mem.refused;
+                let _ = self.vector_plan(*agg, *c, fc, groups);
+                self.mem.refused = refused;
+            }
+        }
+    }
+
     /// [`Engine::grouping_top`] when the values of every group would not fit in what the query's
     /// memory cap leaves: the groups go by blocks, each block's values read from the grouped
     /// scans (computed once, held for the whole loop), and only the candidates are kept: the
@@ -1491,6 +1717,9 @@ impl Engine<'_, '_> {
         #[cfg(test)]
         if TEST_RANGE_LEN.with(std::cell::Cell::get).is_some() {
             over = Some(Fail::Unsupported("ranges forced by a test".into()));
+        }
+        if over.is_none() {
+            self.scan_sums_first(pick.direct, fc, pick.groups);
         }
         for (agg, c) in pick
             .direct
@@ -1701,6 +1930,16 @@ impl Engine<'_, '_> {
             outer: std::mem::take(&mut self.outer),
             selected: std::mem::take(&mut self.selected),
         }
+    }
+
+    /// Whether [`Engine::take_dynamic`] has nothing to take.
+    pub(super) fn no_dynamic(&self) -> bool {
+        self.group_cols.is_empty()
+            && self.rolled.is_empty()
+            && self.type_scope.is_empty()
+            && self.outer.filters.is_empty()
+            && self.outer.rels.is_empty()
+            && self.selected.is_empty()
     }
 
     pub(super) fn restore_dynamic(&mut self, d: Dynamic) {

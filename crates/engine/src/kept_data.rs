@@ -6,9 +6,12 @@
 //!
 //! A table over a database or the web cannot be known unchanged without asking its source, so its
 //! rows are shown with their age and read again only when asked. `model.data_state` says of each:
-//! `kept`; `query_changed` (its query, a parameter or its columns are no longer the ones the rows
+//! `kept`; `older` (the rows shown are those of `.pbi/cache.abf`, whose table was defined otherwise, and its
+//! query cannot run here: `newest_rows.rs`, G706); `query_changed` (its query, a parameter or its columns are no longer the ones the rows
 //! came from: they are not shown); `other_sign_in` (they were read under another user name than
-//! the one this session has for the same source, which may see other rows); `not_kept`.
+//! the one this session has for the same source, which may see other rows); `not_kept`. A query over
+//! local files runs by itself once a folder is allowed (`data_root`); before that its table is
+//! `not_kept` too (#50).
 //!
 //! The file holds no user name: [`SignIns`] keeps salted SHA-256 digests of the source and of the
 //! name, enough to see that a name differs. A token has no name: it is not compared. A database
@@ -19,7 +22,7 @@
 //!
 //! [`carry`] gives a project saved as another project the rows it showed (gap G644).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -28,10 +31,10 @@ use bicraft_data::store::{Head, read_head, write_snapshot};
 use bicraft_model::{SemanticModel, Table};
 use serde_json::{Map, Value, json};
 
+use crate::kept_here::Kind;
+use crate::newest_rows::KeptTable;
 use crate::params::{allow, opt_bool, opt_str};
-use crate::refresh::{
-    OLDER_NOTE, SNAPSHOT_FILE, TableTimes, active_snapshot, read_own, snapshot_path, stored_fingerprint,
-};
+use crate::refresh::{OLDER_NOTE, SNAPSHOT_FILE, TableTimes, active_snapshot, read_own, snapshot_path};
 use crate::{Session, Source};
 
 /// The snapshot note with each table's fingerprint: `{table: 16 hex digits}`.
@@ -174,6 +177,22 @@ impl SignIns {
         self.tables.insert(table.to_string(), read);
     }
 
+    /// Calls each table by its new name (old, new).
+    pub(crate) fn rename(&mut self, names: &[(String, String)]) {
+        let was = std::mem::take(&mut self.tables);
+        for (table, read) in was {
+            let new = names.iter().filter(|(old, _)| *old == table);
+            let mut new = new.map(|(_, n)| n.clone()).peekable();
+            if new.peek().is_none() {
+                self.tables.insert(table, read);
+                continue;
+            }
+            for n in new {
+                self.tables.insert(n, read.clone());
+            }
+        }
+    }
+
     /// Keeps the tables `held` only, as a note.
     pub(crate) fn note(mut self, held: impl Fn(&str) -> bool) -> (String, String) {
         self.tables.retain(|t, read| held(t) && !read.is_empty());
@@ -211,17 +230,33 @@ impl SignIns {
     }
 }
 
-/// After the session's project was saved as another one: writes the rows of `from`, the file the
-/// session read them from, into the new project. Only those the model still shows go: a removed
-/// table's stay behind, with what the notes say of it. What to tell the user, if anything.
-pub(crate) fn carry(s: &Session, from: &Path) -> Vec<String> {
+/// The rows of the last refresh a project shows, before it is saved as another one.
+pub(crate) struct Carried {
+    from: PathBuf,
+    kept: HashMap<String, KeptTable>,
+}
+
+/// What [`carry`] is to take of the open project; `None`: nothing shown is from a refresh of BIcraft.
+pub(crate) fn to_carry(s: &Session) -> Option<Carried> {
+    let Some(Source::Project { project, .. }) = &s.source else {
+        return None;
+    };
+    let kept = crate::newest_rows::of(s)?.kept.clone();
+    let from = crate::refresh::readable_snapshot_path(project).filter(|_| !kept.is_empty())?;
+    Some(Carried { from, kept })
+}
+
+/// After the session's project was saved as another one: writes the rows of the last refresh it showed into
+/// the new project, under the names they have now. A removed table's stay behind, with what the notes say of
+/// it. What to tell the user, if anything.
+pub(crate) fn carry(s: &Session, rows: &Carried) -> Vec<String> {
     let (Some(Source::Project { project, .. }), Some(model)) = (&s.source, &s.model) else {
         return Vec::new();
     };
-    let Some(to) = snapshot_path(project).filter(|to| to != from) else {
+    let Some(to) = snapshot_path(project).filter(|to| *to != rows.from) else {
         return Vec::new();
     };
-    match carried(s, model, from, &to) {
+    match carried(s, model, rows, &to) {
         Ok(git) => git.into_iter().collect(),
         Err(e) => vec![format!(
             "the rows of the last refresh were not copied into the new project ({e}): refresh it to load them"
@@ -229,44 +264,67 @@ pub(crate) fn carry(s: &Session, from: &Path) -> Vec<String> {
     }
 }
 
-fn carried(s: &Session, model: &SemanticModel, from: &Path, to: &Path) -> Result<Option<String>, String> {
-    let own = read_own(from)?;
-    let held: BTreeSet<String> = model
-        .tables
-        .iter()
-        .filter_map(|t| own.fresh(model, t))
-        .map(|st| st.name.clone())
-        .collect();
-    if held.is_empty() {
+fn carried(s: &Session, model: &SemanticModel, rows: &Carried, to: &Path) -> Result<Option<String>, String> {
+    let own = read_own(&rows.from)?;
+    let taken = crate::newest_rows::taken(&rows.kept, &own, model)?;
+    if taken.is_empty() {
         return Ok(None);
     }
-    let sign_ins = SignIns::read(&own.snapshot.notes).map(|r| r.note(|t| held.contains(t)));
+    let names: Vec<(String, String)> = taken
+        .iter()
+        .map(|t| (t.from.clone(), t.table.name.clone()))
+        .collect();
+    let now = |from: &str| names.iter().find(|(f, _)| f == from).map(|(_, n)| n.clone());
+    // `{table: …}`, of the tables taken and by their names now
+    let of_tables = |v: &str| -> Option<Map<String, Value>> {
+        let o: Map<String, Value> = serde_json::from_str(v).ok()?;
+        Some(o.into_iter().filter_map(|(t, x)| Some((now(&t)?, x))).collect())
+    };
+    let mut sign_ins = SignIns::read(&own.snapshot.notes);
+    if let Some(r) = &mut sign_ins {
+        r.rename(&names);
+    }
+    let sign_ins = sign_ins.map(|r| r.note(|t| names.iter().any(|(_, n)| n == t)));
+    let entries = crate::kept_rows::entries(&own.snapshot.notes);
     let mut snap = own.snapshot;
-    snap.tables.retain(|t| held.contains(&t.name));
-    snap.notes = std::mem::take(&mut snap.notes)
+    let notes = std::mem::take(&mut snap.notes);
+    snap.notes = notes
         .into_iter()
         .filter_map(|(k, v)| match k.as_str() {
             TABLES_NOTE => Some(tables_note(
-                snap.tables.iter().map(|t| (t.name.as_str(), t.fingerprint)),
+                taken.iter().map(|t| (t.table.name.as_str(), t.table.fingerprint)),
             )),
             SIGN_INS_NOTE => sign_ins.clone(),
-            OLDER_NOTE => {
-                let mut times: Map<String, Value> = serde_json::from_str(&v).ok()?;
-                times.retain(|t, _| held.contains(t));
-                Some((k, Value::Object(times).to_string()))
-            }
+            OLDER_NOTE => Some((k, Value::Object(of_tables(&v)?).to_string())),
+            crate::newest_rows::COMPUTED_NOTE => Some(crate::newest_rows::computed_note(model)),
             crate::kept_rows::NOTE => {
-                let mut came: Map<String, Value> = serde_json::from_str(&v).ok()?;
-                came.retain(|t, _| held.contains(t));
+                let mut came = Map::new();
+                for t in &taken {
+                    let of = model.tables.iter().find(|x| x.name == t.table.name);
+                    if let (Some(of), Some(e)) = (of, entries.get(&t.from)) {
+                        let rows = t.table.data.row_count();
+                        let parts = crate::kept_rows::partition_rows(Some(e), rows).unwrap_or_default();
+                        let ranges = t.table.origin == crate::refresh::RANGES;
+                        came.insert(
+                            of.name.clone(),
+                            crate::kept_rows::entry(model, of, ranges, &parts),
+                        );
+                    }
+                }
                 Some((k, Value::Object(came).to_string()))
             }
             // a note about one table names it
             _ => match serde_json::from_str::<Value>(&v) {
-                Ok(o) if o["table"].as_str().is_some_and(|t| !held.contains(t)) => None,
+                Ok(mut o) if o["table"].is_string() => {
+                    let name = now(o["table"].as_str()?)?;
+                    o["table"] = json!(name);
+                    Some((k, o.to_string()))
+                }
                 _ => Some((k, v)),
             },
         })
         .collect();
+    snap.tables = taken.into_iter().map(|t| t.table).collect();
     let bytes = write_snapshot(&snap).map_err(|e| e.to_string())?;
     let failed = |e: &std::io::Error| format!("{}: {}", to.display(), bicraft_env::files::explain(e));
     if let Some(dir) = to.parent() {
@@ -287,7 +345,12 @@ pub(crate) fn tables_note<'a>(tables: impl Iterator<Item = (&'a str, u64)>) -> (
 
 /// The connector families `t`'s queries call.
 pub(crate) fn families(s: &Session, t: &Table) -> Vec<&'static str> {
-    let mut out = Vec::new();
+    needs(s, t).0
+}
+
+/// [`families`], and whether `t`'s queries read local files.
+fn needs(s: &Session, t: &Table) -> (Vec<&'static str>, bool) {
+    let (mut out, mut files) = (Vec::new(), false);
     let ranges = crate::refresh_ranges::ranged(t)
         .then(|| crate::refresh_policy::query_of(t))
         .flatten();
@@ -298,13 +361,21 @@ pub(crate) fn families(s: &Session, t: &Table) -> Vec<&'static str> {
         .filter_map(|p| p.expression.as_deref())
         .chain(ranges.as_deref());
     for q in queries {
-        for f in crate::query_folding::needed_connectors(s, q) {
+        let (connectors, reads) = crate::query_folding::needs(s, q);
+        files |= reads;
+        for f in connectors {
             if !out.contains(&f) {
                 out.push(f);
             }
         }
     }
-    out
+    (out, files)
+}
+
+/// Whether the queries of `t` run without being allowed to: over nothing outside, or over files it may read.
+pub(crate) fn runs_by_itself(s: &Session, t: &Table) -> bool {
+    let (connectors, files) = needs(s, t);
+    connectors.is_empty() && !(files && s.data_root.is_none())
 }
 
 /// Whether `t` holds rows a refresh loads from a query.
@@ -320,8 +391,16 @@ fn imported(model: &SemanticModel, t: &Table) -> bool {
 }
 
 /// What [`state`] last said, and what it said it for: the session's revision, the file's size and time,
-/// the accounts signed in (a sign-in ends on a thread of its own, between two revisions).
-type Seen = (u64, Option<(u64, std::time::SystemTime)>, Vec<Option<String>>);
+/// the accounts signed in (a sign-in ends on a thread of its own, between two revisions), whether a
+/// folder is allowed.
+type Seen = (
+    u64,
+    Option<(u64, std::time::SystemTime)>,
+    Vec<Option<String>>,
+    bool,
+    // the queries a question tried in vain since (`newest_rows.rs`)
+    usize,
+);
 
 /// See [`Seen`].
 #[derive(Default)]
@@ -356,7 +435,8 @@ pub(crate) fn state(s: &Session) -> Value {
         .iter()
         .map(|(kind, place)| account(s, kind, place))
         .collect();
-    let seen: Seen = (s.revision, meta, accounts);
+    let tried = crate::newest_rows::of(s).map_or(0, |n| n.tried());
+    let seen: Seen = (s.revision, meta, accounts, s.data_root.is_some(), tried);
     if let Some((before, v)) = &*lock()
         && *before == seen
     {
@@ -373,9 +453,12 @@ fn compute(s: &Session, model: &SemanticModel, path: &Path, bytes: Option<u64>) 
         .and_then(read_head);
     let stop = s.server_config().map(crate::ServerConfig::root);
     // Desktop's data, or a backup named: the rows on show are not a refresh's of BIcraft
-    if head.is_none() && matches!(crate::cache_abf::path(s), Ok(Some(_))) {
+    let backup = head.is_none() && matches!(crate::cache_abf::path(s), Ok(Some(_)));
+    let newest = crate::newest_rows::of(s).unwrap_or_default();
+    let older = crate::newest_rows::older(s);
+    if backup && older.is_empty() {
         return json!({"from": "cache.abf", "path": null, "read_at": null, "bytes": null, "git": null,
-                      "tables": [], "stale": [], "missing": [], "connectors": [], "sources": []});
+                      "tables": [], "stale": [], "missing": [], "connectors": [], "files": false, "sources": []});
     }
     let Head {
         refreshed_at, notes, ..
@@ -388,43 +471,57 @@ fn compute(s: &Session, model: &SemanticModel, path: &Path, bytes: Option<u64>) 
     let sign_ins = SignIns::read(&notes).unwrap_or_default();
     let (mut tables, mut stale, mut missing) = (Vec::new(), Vec::new(), Vec::new());
     let mut connectors: Vec<&'static str> = Vec::new();
+    let mut files = false;
+    // when the backup's rows were read, for those shown though they are older than the model
+    let backup_times: HashMap<String, String> = match older.is_empty() {
+        true => HashMap::new(),
+        false => crate::refresh_info::shown(s).map_or_else(HashMap::new, |i| i.times()),
+    };
     for t in model.tables.iter().filter(|t| imported(model, t)) {
-        let needs = families(s, t);
-        let print = prints
-            .as_ref()
-            .and_then(|p| p.get(&t.name))
-            .and_then(Value::as_str);
+        let (needs, reads) = needs(s, t);
+        // files no folder was allowed for: a refresh asks for it
+        let shut = reads && s.data_root.is_none();
+        let lower = t.name.to_lowercase();
+        let from = newest.kept.get(&lower).map_or(&t.name, |k| &k.stored);
+        let shown_older = older.iter().any(|o| o.table == t.name);
+        let of_backup = newest.gives(s, &lower);
+        // Desktop's rows are its model's: only those older than it are listed
+        if backup && !shown_older {
+            continue;
+        }
+        let print = prints.as_ref().and_then(|p| p.get(from)).and_then(Value::as_str);
         let state = match (print, &prints, &head) {
-            (Some(p), _, _)
-                if [false, true]
-                    .iter()
-                    .all(|ranges| p != format!("{:016x}", stored_fingerprint(model, t, *ranges))) =>
-            {
-                "query_changed"
-            }
-            (Some(_), _, _) if sign_ins.other(s, &t.name) => "other_sign_in",
+            _ if shown_older => "older",
+            _ if of_backup => continue,
+            (Some(_), _, _) if !newest.kept.contains_key(&lower) => "query_changed",
+            (Some(_), _, _) if sign_ins.other(s, from) => "other_sign_in",
             (Some(_), _, _) => "kept",
             // a file of before this note: its tables are not named without reading the rows
             (None, None, Some(_)) => "unknown",
-            // a query over local files runs by itself
-            _ if needs.is_empty() => continue,
+            // a query over nothing outside, or over files it may read, runs by itself
+            _ if needs.is_empty() && !shut => continue,
             _ => "not_kept",
         };
+        files |= shut;
         for f in &needs {
             if !connectors.contains(f) {
                 connectors.push(f);
             }
         }
         match state {
-            "query_changed" | "other_sign_in" => stale.push(t.name.as_str()),
+            "query_changed" | "other_sign_in" | "older" => stale.push(t.name.as_str()),
             "not_kept" => missing.push(t.name.as_str()),
             _ => {}
         }
-        let read_at = (state != "not_kept").then(|| times.get(&t.name));
+        let read_at = match state {
+            "not_kept" => None,
+            "older" => backup_times.get(&lower).cloned(),
+            _ => Some(times.get(from).to_string()),
+        };
         tables.push(json!({"table": t.name, "state": state, "read_at": read_at, "connectors": needs}));
     }
     json!({
-        "from": head.as_ref().map(|_| "bicraft-data"),
+        "from": if backup { Some("cache.abf") } else { head.as_ref().map(|_| "bicraft-data") },
         "path": bytes.map(|_| path.display().to_string()),
         "read_at": head.as_ref().map(|_| refreshed_at.as_str()),
         "bytes": bytes,
@@ -434,6 +531,7 @@ fn compute(s: &Session, model: &SemanticModel, path: &Path, bytes: Option<u64>) 
         "missing": missing,
         "sources": if connectors.is_empty() { json!([]) } else { sources(s) },
         "connectors": connectors,
+        "files": files,
     })
 }
 
@@ -459,9 +557,12 @@ fn sources(s: &Session) -> Value {
 }
 
 /// Why the rows an earlier refresh read for `t` are not shown, when it left some.
-pub(crate) fn changed_since(own: &crate::refresh::OwnData, t: &Table) -> Option<String> {
-    own.snapshot.table(&t.name)?;
-    let at = TableTimes::of(&own.snapshot).get(&t.name).to_string();
+pub(crate) fn changed_since(s: &Session, t: &Table) -> Option<String> {
+    let head = read_head(std::fs::File::open(active_snapshot(s)?).ok()?)?;
+    let (_, tables) = head.notes.iter().find(|(k, _)| k == TABLES_NOTE)?;
+    let tables: Map<String, Value> = serde_json::from_str(tables).ok()?;
+    let at = TableTimes::new(&head.refreshed_at, &head.notes);
+    let at = tables.contains_key(&t.name).then(|| at.get(&t.name))?;
     Some(format!(
         "its query, a parameter or its columns changed since its rows were read ({at}): refresh the data"
     ))
@@ -508,12 +609,14 @@ pub(crate) fn model_forget_data(s: &mut Session, p: &Value) -> Result<Value, Str
         // what a refresh that was killed left holds rows too
         bicraft_env::files::remove_left(&path);
         s.refresh = Default::default();
+        // the sums and the values kept of these rows
+        s.kept_home().sweep();
         out["project"] = json!({"removed": removed, "path": path.display().to_string(), "bytes": bytes});
     }
     if cache {
-        let (folder, files, bytes) = s.kept_tables.clear();
-        out["cache"] =
-            json!({"folder": folder.map(|f| f.display().to_string()), "files": files, "bytes": bytes});
+        let (folder, gone) = s.forget_kept(Kind::Tables);
+        out["cache"] = gone.json();
+        out["cache"]["folder"] = json!(folder.map(|f| f.display().to_string()));
     }
     Ok(out)
 }

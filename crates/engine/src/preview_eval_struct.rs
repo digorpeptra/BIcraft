@@ -8,6 +8,7 @@
 //! evaluated once per row of its table, with that row as the row context and no filter. Anything
 //! the evaluator does not support is an error with its reason: the save is then refused.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,8 +17,11 @@ use bicraft_model::{DataType, SemanticModel};
 use bicraft_pbix::structural::EncodedTable;
 use bicraft_vertipaq::{CellValue, CodedColumn};
 
-use super::super::store::{ColData, LateColumn, LiteralTable, Miss, VertipaqStore, literal_key, model_table};
+use super::super::store::{
+    ColData, LateColumn, LiteralTable, Miss, VertipaqStore, keyed_table, literal_key, model_table,
+};
 use super::super::{Ctx, Fail, MAX_BACKUP_BYTES, PreviewLimits, State};
+use super::tuples::Held;
 use super::{Engine, Env, FCtx, RowB, Scope, Tab, V};
 
 /// Longest time spent evaluating one calculated table or column.
@@ -113,7 +117,7 @@ impl StructEval {
         // Literal tables are keyed by their definition: re-key what was provided.
         let keys: Vec<String> = self.st.literal.keys().cloned().collect();
         for k in keys {
-            if let (Some(t), Some((key, _))) = (model_table(&self.model, &k), self.st.literal.get_mut(&k)) {
+            if let (Some(t), Some((key, _))) = (keyed_table(&self.model, &k), self.st.literal.get_mut(&k)) {
                 *key = literal_key(t);
             }
         }
@@ -131,7 +135,7 @@ impl StructEval {
     ) -> Result<(), String> {
         let made = columns
             .iter()
-            .map(|(n, v)| (n.as_str(), ColData::from_stored(v.clone())));
+            .map(|(n, v)| (n.as_str(), ColData::from_kept(v.clone())));
         self.provide_made(table, rows, made, stored)
     }
 
@@ -194,7 +198,7 @@ impl StructEval {
             let key = model_table(&self.model, table).map_or(0, literal_key);
             self.st
                 .literal
-                .insert(lower, (key, Ok(Arc::new(LiteralTable { rows, columns: map }))));
+                .insert(lower, (key, Ok(Arc::new(LiteralTable::of(rows, map)))));
         }
         Ok(())
     }
@@ -210,10 +214,9 @@ impl StructEval {
         let data = Arc::new(ColData::of_coded(values).map_err(miss_text)?);
         let lower = table.to_lowercase();
         if let Some((_, Ok(lit))) = self.st.literal.get_mut(&lower) {
-            let mut next = LiteralTable {
-                rows: lit.rows,
-                columns: lit.columns.clone(),
-            };
+            let mut next = LiteralTable::of(lit.rows, lit.columns.clone());
+            next.waiting = lit.waiting.clone();
+            next.waiting.remove(&column.to_lowercase());
             next.columns.insert(column.to_lowercase(), data);
             *lit = Arc::new(next);
         } else {
@@ -289,7 +292,15 @@ impl StructEval {
         };
         let (time, work) = (eng.max_time, eng.max_work);
         (eng.max_time, eng.max_work) = (MAX_TOTAL, u64::MAX);
-        let at_once = eng.each_cells(&Tab::rows_of(t, all), &expr, &around);
+        let rows = Tab::rows_of(t, all);
+        // an expression of one column: once for each of its values (`preview_eval_made.rs`; an error is said
+        // with its row, below)
+        if let Ok(Some(Held::Made { data, codes })) = eng.held_column(&rows, &expr, &around) {
+            let mut values: Vec<CellValue> = data.values.cells().skip(1).map(Cow::into_owned).collect();
+            super::super::whole::one_kind(&mut values);
+            return CodedColumn::from_codes(values, codes.to_vec()).map_err(|e| e.to_string());
+        }
+        let at_once = eng.each_cells(&rows, &expr, &around);
         (eng.max_time, eng.max_work) = (time, work);
         let known = at_once.map_err(Fail::told)?;
         for v in known.iter().flatten() {

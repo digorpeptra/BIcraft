@@ -697,8 +697,13 @@ fn to_json(
     o.insert("columns".into(), Value::Array(columns));
     let n = rows.len();
     o.insert("rows".into(), Value::Array(rows));
-    o.insert("truncated".into(), json!(false));
-    o.insert("total_rows".into(), json!(n));
+    // the members past a level's most: the tree says how many rows it draws of how many
+    let left = levels
+        .iter()
+        .map(|l| l.total.saturating_sub(l.nodes.len()))
+        .fold(0, usize::saturating_add);
+    o.insert("truncated".into(), json!(left > 0));
+    o.insert("total_rows".into(), json!(n.saturating_add(left)));
     o.insert(
         "decomp".into(),
         json!({"analyze": analyze, "root": root, "levels": levels_json, "shift": shift, "options": options(v)}),

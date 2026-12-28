@@ -3,7 +3,7 @@
 // each node a box with its label (and value), collapsible; a tree larger than the visual is moved. The TypeScript twin of crates/render/src/chart_pack/org.rs.
 "use strict";
 
-import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, fit, fmtAuto, highlighted, hlNum, line, localNum, langOf, lookOfInput, optBool, optColor, optNum, optTexts, optionsOf, rect, respelled, rowsOf, shownOr, text, textIn, unitText, ownText, est } from "./kit";
+import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, fit, fmtAuto, highlighted, hlNum, line, localNum, langOf, lookOfInput, optBool, optColor, optNum, optTexts, optionsOf, outlined, rect, respelled, rowsOf, shownOr, text, textIn, unitText, ownText, est } from "./kit";
 import { styled } from "./spec";
 import { accent, bold, card, color as colorOf, dot, gradTop, minimal, mix, onColor, pushCard, textW, valueWeight } from "./runtime/style";
 import { inked } from "./runtime/contrast";
@@ -491,9 +491,9 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
         out.hits.push(hit);
         if (minimal(lk) && !lk.rounded && !lk.shadow) {
             // high contrast: an outline, which its texts read on
-            p.push(inked(rect(l, t, seenW, seenH, pc.color, 1), "empty"));
+            p.push(inked(outlined(rect(l, t, seenW, seenH, pc.color, 1), o, lk), "empty"));
         } else {
-            const box = inked(card(lk, l, t, seenW, seenH, pc.fill, pc.edge), "empty");
+            const box = inked(outlined(card(lk, l, t, seenW, seenH, pc.fill, pc.edge), o, lk), "empty");
             if (pc.grad !== "") {
                 box.grad = pc.grad;
             }

@@ -305,6 +305,13 @@ fn format_strings_are_written_as_the_renderer_does() {
                 cases.push((culture.clone(), f, day, "column", "dateTime"));
             }
         }
+        // the names of the days and of the months, which a browser writes otherwise in some cultures
+        for f in ["dddd d mmmm yyyy", "ddd", "dddd", "mmmm yyyy"] {
+            for m in 1..=12 {
+                let day = json!(format!("2026-{m:02}-{:02}", m + 1));
+                cases.push((culture.clone(), f, day, "column", "dateTime"));
+            }
+        }
         // the order and the separators of a date, the minus sign and the groups of digits
         for f in ["", "dd/mm/yyyy hh:nn"] {
             let moment = json!("2026-08-09T15:04:05");
@@ -316,9 +323,21 @@ fn format_strings_are_written_as_the_renderer_does() {
             }
         }
     }
+    // the names each culture's snapshot gives the page
+    let mut names: HashMap<String, Value> = HashMap::new();
+    for (culture, ..) in &cases {
+        names.entry(culture.clone()).or_insert_with(|| {
+            let mut s = bicraft_engine::Session::new();
+            s.execute("model.new", &json!({"name": "M", "culture": culture}))
+                .unwrap();
+            s.snapshot()["model"]["date_names"].clone()
+        });
+    }
     let input: Vec<Value> = cases
         .iter()
-        .map(|(c, f, x, kind, ty)| json!({"culture": c, "format": f, "value": x, "kind": kind, "type": ty}))
+        .map(|(c, f, x, kind, ty)| {
+            json!({"culture": c, "format": f, "value": x, "kind": kind, "type": ty, "date_names": names[c]})
+        })
         .collect();
     let Some(out) = crate::viewer_page::draw_with_node(&json!([{"formats": input}])) else {
         return;

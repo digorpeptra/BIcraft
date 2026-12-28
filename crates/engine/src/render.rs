@@ -349,6 +349,8 @@ fn render_on(
         ));
     }
     warnings.extend(no_language);
+    // (whatever the page shows of them: it is the picture's reader who is told)
+    warnings.extend(crate::newest_rows::told(s));
     let mut r = json!({"pages": results, "font": drawn_by});
     // characters no font has: drawn as boxes, listed once per render (docs/render.md, "Text")
     let missing = fonts.missing_glyphs();

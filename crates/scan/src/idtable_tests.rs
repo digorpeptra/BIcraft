@@ -321,3 +321,48 @@ fn the_places_kept_are_those_of_the_ids() {
         }
     }
 }
+
+/// The ids of a block have the codes the table gives each, where the codes follow the ids too, whether
+/// the first ids are blanks', a code is missing, or an id is past the table.
+#[test]
+fn a_block_of_ids_has_the_code_of_each() {
+    let after = |blanks: usize, n: u32| -> Vec<u32> { std::iter::repeat_n(0, blanks).chain(1..=n).collect() };
+    let mut gap = after(3, 9);
+    gap[6] = 0;
+    let mut turned = after(3, 9);
+    turned.swap(5, 6);
+    for codes in [
+        after(3, 9),
+        after(1, 4),
+        after(0, 4),
+        after(3, 0),
+        Vec::new(),
+        gap,
+        turned,
+    ] {
+        let t = IdTable::from(codes.clone());
+        let ids: Vec<u32> = (0..20).chain([u32::MAX]).collect();
+        let mut block = ids.clone();
+        t.to_codes(&mut block);
+        let each: Vec<u32> = ids
+            .iter()
+            .map(|id| codes.get(*id as usize).copied().unwrap_or(0))
+            .collect();
+        assert_eq!(block, each, "{codes:?}");
+    }
+}
+
+/// A table of ids that follow one another is the one of its codes, short or long enough for every thread.
+#[test]
+fn a_table_of_following_ids_is_the_one_of_its_codes() {
+    for below in [0u32, 1, 2, 7] {
+        for len in [0usize, 1, 2, 3, 8, 9, 5_000, 300_000] {
+            let codes: Vec<u32> = (0..len as u32).map(|id| id.saturating_sub(below)).collect();
+            assert_eq!(
+                IdTable::following(below, len),
+                IdTable::from(codes),
+                "{below}, {len}"
+            );
+        }
+    }
+}

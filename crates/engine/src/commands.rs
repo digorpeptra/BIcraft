@@ -763,8 +763,8 @@ pub static COMMANDS: &[Command] = &[
                  annotations, extra}], annotations, extra}], expressions: [{name, kind, expression, \
                  description, query_group, lineage_tag, annotations, extra}], perspectives, cultures, \
                  data_sources, query_groups, functions (TMSL objects as stored), annotations, database, \
-                 extra, and, when the open file has stored data (PBIX DataModel or PBIP \
-                 .pbi/cache.abf), refresh: {source, last_refresh, last_data_change, last_schema_change, \
+                 extra, and, when the open file has stored data (PBIX DataModel, or a PBIP's rows of the last \
+                 model.refresh (source bicraft-data), else its .pbi/cache.abf), refresh: {source, last_refresh, last_data_change, last_schema_change, \
                  modified_time, structure_modified_time, partition_count, partitions_not_ready: [{table, \
                  partition, state}]} (times ISO-8601 UTC, null = never) and table.get's refresh blocks. \
                  Every object has `annotations` [{name, value}] and `extra` (unmodelled TMSL \
@@ -1736,6 +1736,10 @@ pub static COMMANDS: &[Command] = &[
                  count_rows {} (the query's value then: the number of rows); to_list {column} (Convert to \
                  list, Drill down: the query's value then: the column's values); split_length {column, \
                  length (characters), parts? (default 2)}; \
+                 split_positions {column, positions: [0, 6, 14] (where each part starts, from 0, going up: a \
+                 column for each)}; split_transition {column, transition: lower_to_upper|upper_to_lower|\
+                 digit_to_non_digit|non_digit_to_digit (cut between such a character and the next), parts? \
+                 (default 2)}; \
                  conditional_column {name?, rules: [{column, op (as filter_rows), value, output}], \
                  otherwise?}; column_op {op: lower|upper|proper|trim|clean|prefix|suffix (text)|length|\
                  first_chars|last_chars (count)|text_range (start, count)|before_delimiter|\
@@ -2015,6 +2019,57 @@ pub static COMMANDS: &[Command] = &[
             P::opt("columns", K::List),
             P::opt("new_name", K::Text),
             P::opt("limit", K::Integer),
+            P::opt("queries", K::Json),
+            P::opt("data_root", K::Path),
+            P::opt("allow_connectors", K::List),
+            P::opt("timeout_ms", K::Integer),
+        ],
+    },
+    Command {
+        id: "query.combine_files",
+        label: "Combine files: the files of a folder read as one of them is and put one after the other, with the queries that do it",
+        params: "{name? | expression? (as query.steps), partition?, of? (the query whose draft \
+                 `expression` is), after?: a step (default the last), column? (the files' column of \
+                 binaries, default Content), file?: the example file, one of the answer's `files` or its \
+                 name (default the first that is not hidden), item?: what is read in each file, one of \
+                 the answer's `items` (a workbook's sheet or table, a JSON file's list; default the first), \
+                 skip_errors? (default false; true: a file that cannot be read is left out, else it fails \
+                 the query), delimiter?, encoding?, culture? (as source.navigate), detect_types? (default \
+                 true: a type step from the first 200 rows of the files put together), ui_language? (the \
+                 steps' names, as query.apply_step), names?: [the names already taken], queries?: [{name, \
+                 expression}] (the editor's drafts), data_root?, allow_connectors?, timeout_ms? (as \
+                 query.preview)}: the query must give a list of files (Folder.Files, SharePoint.Files…) \
+                 with its Name column. Returns query.steps' answer for the query with its new steps, and \
+                 queries: [{name, expression, group, load: false, function_of?}] (Parameter1, Sample File, \
+                 Transform File, the function called for each file, and Transform Sample File, the query to \
+                 change: the function follows it), files, file, items: [{name, kind, error}], item, \
+                 example: {columns, rows (the first 20), truncated}, warnings. The columns are those of \
+                 the example: one that only another file has is left out, one a file lacks is blank there. \
+                 Nothing in the model changes: query.apply writes the query and `queries` (their \
+                 function_of, loads and moves to their groups)",
+        run: |s, p| crate::query_combine::query_combine_files(s, p),
+        server: ServerPolicy::paths(&[PathParam::clearable("data_root")])
+            .read_only_unless(&["allow_connectors"]),
+        replay: Replay::Skip,
+        place: Place::menu(Menu::QueryEditor, "Combine files", "layers"),
+        shortcut: None,
+        enabled: &[Need::Model],
+        form: &[
+            P::opt("name", K::Name(Obj::Expression)),
+            P::opt("partition", K::Text),
+            P::opt("expression", K::M),
+            P::opt("of", K::Text),
+            P::opt("after", K::Text),
+            P::opt("column", K::Text),
+            P::opt("file", K::Text),
+            P::opt("item", K::Text),
+            P::flag("skip_errors", false),
+            P::opt("delimiter", K::Text),
+            P::opt("encoding", K::Text),
+            P::opt("culture", K::Text),
+            P::flag("detect_types", true),
+            P::opt("ui_language", K::Text),
+            P::opt("names", K::List),
             P::opt("queries", K::Json),
             P::opt("data_root", K::Path),
             P::opt("allow_connectors", K::List),
@@ -2543,15 +2598,14 @@ pub static COMMANDS: &[Command] = &[
                  views (.db, .sqlite, .sqlite3, .db3; Table, View: Odbc.DataSource(\"driver={SQLite3 ODBC \
                  Driver};database=path\", [HierarchicalNavigation=true]) then a step name_Table, \
                  Source{[Name=name,Kind=\"Table\"]}[Data] (_View for a view); read by BIcraft without a \
-                 driver, typed by the declared columns, no type step; a view that is not SELECT * FROM a \
-                 table has `error`), a DuckDB database's tables and views (.duckdb, .ddb, or kind duckdb \
+                 driver, typed by the declared columns, no type step; a view's SQL is run by \
+                 BIcraft, one it does not read has `error`), a DuckDB database's tables and views (.duckdb, .ddb, or kind duckdb \
                  for another extension such as .db; Table, View, each schema's: \
                  Odbc.DataSource(\"driver={DuckDB Driver};database=path\", [HierarchicalNavigation=true]) \
                  then steps db_Database, schema_Schema, name_Table (_View for a view), each \
                  previous{[Name=…,Kind=…]}[Data]; read by BIcraft without a driver, typed by the file, \
-                 no type step; an item that another schema also has is named schema.name; a view that \
-                 is not SELECT * FROM a table has `error`; a file whose .wal still holds changes is \
-                 refused, saying to checkpoint), a ZIP archive's files (.zip: the items of each file as if it were \
+                 no type step; an item that another schema also has is named schema.name; a view's SQL \
+                 is run by BIcraft, one it does not read has `error`; the changes left in the file's .wal are applied), a ZIP archive's files (.zip: the items of each file as if it were \
                  alone, named after the file when the archive holds several; Combined: its CSV files \
                  appended when two or more have the same headers; the query reads the archive's own list of \
                  files, then unpacks the one it names with Binary.Decompress; a file that is protected, damaged \
@@ -3976,8 +4030,8 @@ pub static COMMANDS: &[Command] = &[
                  a source with no connector (Enter data, #table: Import only), and an Import table \
                  whose rows a PBIX stores (Desktop changes only DirectQuery tables). Warns about the \
                  relationships that become limited (Import and DirectQuery tables are in different \
-                 source groups) and Dual on a table on the many side. BIcraft evaluates imported data \
-                 only: a DirectQuery table is \"not evaluated: DirectQuery\" in visuals. Returns {table, \
+                 source groups) and Dual on a table on the many side. BIcraft evaluates a DirectQuery table once \
+                 view.set_direct_query allows its connector; until then it is \"not evaluated: DirectQuery\" in visuals. Returns {table, \
                  mode, previous_mode, set_to_dual, dual_candidates, limited_relationships}. One undo step",
         run: crate::storage_mode::table_set_storage_mode,
         server: ServerPolicy::ALLOWED,
@@ -5665,7 +5719,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "visual.export_data",
         label: "Export a visual's data (summarized or underlying) to a CSV or XLSX file, as the visual's More options > Export data",
-        params: "{visual: string, page?: string (needed when several pages have a visual of that name), out?: string (.csv or .xlsx; without it nothing is written and the answer carries the file: {name, media_type, data (base64, at most 64 MB)}, so a reader of a server workspace may run it), format?: \"csv\"|\"xlsx\" (default from out's extension, else csv), kind?: \"summarized\" (default: the visual's fields as it aggregates them) | \"underlying\" (aggregated columns grouped instead, flattened with the other visible columns of the tables holding its aggregated columns and measures and the visible measures of the tables holding its measures, measures on each row; only when the report allows it) | \"current_layout\" (XLSX only: the summarized data in the visual's shape, a matrix with column fields as a cross table; at most 150,000 cells of values), format_culture?: string (CSV: the culture numbers with a format string are written in, e.g. \"fr-FR\"; default the model's culture)}: under the visual's filters, slicers and cross-filters; at most 30,000 rows to CSV and 150,000 to XLSX (Power BI's limits; `truncated` says when rows were left out); refused when the report's export setting (report.settings {export_data}) forbids it; an XLSX file starts with an \"Applied filters: …\" row when filters apply; a CSV file is written as Power BI Desktop writes one (UTF-8 with a byte order mark, CRLF; true/false; dates as yyyy-mm-dd hh:mm:ss; a number with a format string formatted by it without group separators, one without as its exact text; docs/formats/export-data.md); returns {path (with out), bytes, format, kind, page, visual, columns, rows, total_rows, limit, truncated, export_data_mode, applied_filters: [string], warnings?}",
+        params: "{visual: string, page?: string (needed when several pages have a visual of that name), out?: string (.csv or .xlsx; without it nothing is written and the answer carries the file: {name, media_type, data (base64, at most 64 MB)}, so a reader of a server workspace may run it), format?: \"csv\"|\"xlsx\" (default from out's extension, else csv), kind?: \"summarized\" (default: the visual's fields as it aggregates them, a drilled hierarchy at the levels shown) | \"underlying\" (aggregated columns grouped instead, flattened with the other visible columns of the tables holding its aggregated columns and measures and the visible measures of the tables holding its measures, measures on each row; only when the report allows it) | \"current_layout\" (XLSX only: the summarized data in the visual's shape, a matrix with column fields as a cross table; at most 150,000 cells of values), format_culture?: string (CSV: the culture numbers with a format string are written in, e.g. \"fr-FR\"; default the model's culture)}: under the visual's filters, slicers and cross-filters; at most 30,000 rows to CSV and 150,000 to XLSX (Power BI's limits; `truncated` says when rows were left out); refused when the report's export setting (report.settings {export_data}) forbids it; an XLSX file starts with an \"Applied filters: …\" row when filters apply; a CSV file is written as Power BI Desktop writes one (UTF-8 with a byte order mark, CRLF; true/false; dates as yyyy-mm-dd hh:mm:ss; a number with a format string formatted by it without group separators, one without as its exact text; docs/formats/export-data.md); returns {path (with out), bytes, format, kind, page, visual, columns, rows, total_rows, limit, truncated, export_data_mode, applied_filters: [string], warnings?}",
         run: |s, p| crate::export_data::visual_export_data(s, p),
         server: ServerPolicy::paths(&[PathParam::one("out")]).read_only_unless(&["out"]),
         replay: Replay::Skip,
@@ -5720,6 +5774,34 @@ pub static COMMANDS: &[Command] = &[
         shortcut: None,
         enabled: &[],
         form: &[P::req("as_of", K::Text)],
+    },
+    Command {
+        id: "view.kept",
+        label: "Say, limit or remove what BIcraft keeps on this computer between sessions",
+        params: "{kind?: tables | aggregations | last_state | checked_files (default: all four), keep?: bool (this user's \
+                 setting; false also removes what is kept), forget?: bool (default false): removes what is kept, limit_mb?: \
+                 int (1 to 1048576; this user's setting, 8192 without one): the most all four take together, those used \
+                 longest ago go first}; without parameters, only reads. tables: rows of tables loaded from local files; \
+                 aggregations: sums and counts made ahead for a report; last_state: the page, the slicers and the values a \
+                 window on a report last showed (no command ever gives one); checked_files: checksums of the files read whole \
+                 and found right. All in this user's cache folder, never in a report or a project; what a project keeps \
+                 beside it is model.forget_data's. Returns {limit_mb, limit_by: setting | variable | default, files, bytes, \
+                 kinds: [{kind, for, keep, why_not: setting | variable | portable | git | no_folder | null, folder, files, \
+                 bytes}], removed?: {files, bytes}}. Not available in server mode",
+        run: crate::kept_here::view_kept,
+        server: ServerPolicy::denied(
+            "what is kept on a computer is its user's own: a server keeps none for its readers",
+        ),
+        replay: Replay::Skip,
+        place: Place::palette("Kept on this computer", "layers"),
+        shortcut: None,
+        enabled: &[],
+        form: &[
+            P::opt("kind", K::Enum(crate::kept_here::KINDS)),
+            P::opt("keep", K::Bool),
+            P::flag("forget", false),
+            P::opt("limit_mb", K::Integer),
+        ],
     },
     Command {
         id: "view.set_direct_query",
@@ -6411,7 +6493,8 @@ pub static COMMANDS: &[Command] = &[
         label: "Add a report-level measure (PBIR reportExtensions.json); its DAX is validated against the model",
         params: "{table, name, expression, format_string?, data_type? (default: the expression's type), \
                  description?, display_folder?, hidden?, force?: keep invalid DAX}: visuals bind it as \
-                 [name] or table[name]; refused on a legacy layout",
+                 [name] or table[name]; on a legacy layout, only one that has report measures, without \
+                 description or display_folder",
         run: crate::report_measures::report_measure_add,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -6435,7 +6518,7 @@ pub static COMMANDS: &[Command] = &[
         label: "Change a report-level measure's expression or properties",
         params: "{name, table?, expression?, format_string?, data_type?, description?, display_folder?, \
                  hidden?, force?}: null or \"\" removes format_string, description, display_folder; on a \
-                 legacy layout only expression and hidden",
+                 legacy layout neither description nor display_folder",
         run: crate::report_measures::report_measure_set,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -9242,12 +9325,13 @@ pub static COMMANDS: &[Command] = &[
                  (default true), cache_abf?: string (PBIP: read this cache.abf instead of the \
                  project's, read-only), detail?: bool (default false: also return the query detail)}: \
                  data comes from a PBIX's DataModel, a PBIP's bicraft data \
-                 snapshot (.pbi/bicraft-data.bin, written by model.refresh, while it is newer than \
-                 .pbi/cache.abf), else its .pbi/cache.abf (or the session's or the command's cache_abf, \
+                 snapshot (.pbi/bicraft-data.bin, written by model.refresh) or its .pbi/cache.abf, for each table the \
+                 newest rows its present query gave (or the session's or the command's cache_abf, \
                  which wins; not read when allow_cache_abf is false), then the tables' partitions (M queries, calculated \
                  tables computed over them). The query is validated first. DEFINE MEASURE/VAR/TABLE/COLUMN/FUNCTION are supported. \
                  Returns {results: [{columns: [{name, type}], rows: [{column: value}], \
-                 row_count, truncated}] (one per EVALUATE), data_source, elapsed_ms, detail?, \
+                 row_count, truncated}] (one per EVALUATE), data_source, older_rows? ([table]: those it may read \
+                 whose rows are older than the model, said in warnings too, until a refresh), elapsed_ms, detail?, \
                  aggregations? (the user-defined aggregation tables that answered the query, or why none did)}: with \
                  detail: true, detail is {total_ms, storage_ms (BIcraft's column-store requests), \
                  evaluation_ms (the rest of its evaluation), storage_requests, cache_hits, rows_scanned, \
@@ -9752,11 +9836,15 @@ pub static COMMANDS: &[Command] = &[
                  {from: \"bicraft-data\" | \"cache.abf\" (Desktop's data is newer, or a cache_abf is set) | null, path, \
                  read_at (ISO-8601 UTC), bytes, git: ignored | not_ignored | tracked | null (whether git would take the \
                  file), tables: [{table, state, read_at, connectors}], stale: [table], missing: [table], connectors: the \
-                 allow_connectors a refresh needs, sources: [{kind, source}]}. state: kept | query_changed (its query, a \
+                 allow_connectors a refresh needs, files: whether it needs a data_root too (none is set and a table \
+                 reads local files), sources: [{kind, source}]}. state: kept | older (its rows are shown from \
+                 .pbi/cache.abf though its query, a parameter or its columns changed since, and its query cannot run \
+                 here: refresh) | query_changed (its query, a \
                  parameter, a source option such as a role, or its columns changed since: its rows are not shown) | \
                  other_sign_in (its rows were read under another user name than this session's for the same source) | \
-                 not_kept (a table over a database or the web that no refresh loaded) | unknown (a file written before \
-                 0.15). A query over local files is listed once a refresh kept it. Under model roles (server mode) only \
+                 not_kept (a table over a database, the web, or local files without a data_root, that no refresh \
+                 loaded) | unknown (a file written before \
+                 0.15). With a data_root, a query over local files is listed once a refresh kept it. Under model roles (server mode) only \
                  read_at. Read-only",
         run: |s, p| crate::kept_data::model_data_state(s, p),
         server: ServerPolicy::ALLOWED.read_only(),
@@ -10077,7 +10165,7 @@ fn open_file(s: &mut Session, params: &Value) -> Result<Value, String> {
                         && part.len() <= bicraft_opc::MAX_PART_BYTES
                         && package.get(bicraft_pbix::DATA_MODEL_SCHEMA).is_none() =>
                 {
-                    crate::preview::open_ranged(part)
+                    crate::preview::open_ranged(part, Some(&s.kept_home()))
                 }
                 _ => None,
             };
@@ -10115,6 +10203,9 @@ fn open_file(s: &mut Session, params: &Value) -> Result<Value, String> {
             let report = crate::turn::read_package(&package)
                 .map(Some)
                 .map_err(|e| e.to_string());
+            if let (Some(store), Ok(model), Ok(Some(report))) = (&streamed, &model, &report) {
+                crate::preview::read_first_page_ahead(store, model, report);
+            }
             (Source::Package { path, package }, model, report)
         }
         Some("bim") => {

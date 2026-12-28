@@ -82,6 +82,13 @@ impl Engine<'_, '_> {
             };
             own.push((c, codes));
         }
+        // (nothing filters them: the keys, which may wait to be numbered, are not asked for)
+        if own.is_empty() {
+            let reach = self.reach(fc, one)?;
+            if !(fc.filters.iter()).any(|f| reach.get(f.table).copied().unwrap_or(true)) {
+                return Ok(None);
+            }
+        }
         // each member has a key of its own, whose code tells the row
         let (keys, held) = (self.col(one_c)?, self.col(many_c)?);
         if !keys.one_each() || held.values.len().saturating_mul(MEMBERS_PER_KEY) > rows {

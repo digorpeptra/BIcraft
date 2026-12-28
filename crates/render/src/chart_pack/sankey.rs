@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::{
     Out, PAD, cell_label, cell_num, cell_text, est, fit, highlighted, hl_num, lang_of, look_of, opt_bool,
-    opt_color, opt_num, options_of, poly, rect, rows_of, text, text_in,
+    opt_color, opt_num, options_of, outlined, poly, rect, rows_of, text, text_in,
 };
 use crate::look::text_w;
 use crate::visual_words;
@@ -818,8 +818,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             hit["fade"] = json!(true);
         }
         out.hit(x.first as i64, hit);
-        out.prims
-            .push(k.bar(x_of(x.col), x.y, node_w, x.h.max(1.0), &color(i), ""));
+        let bar = k.bar(x_of(x.col), x.y, node_w, x.h.max(1.0), &color(i), "");
+        out.prims.push(outlined(bar, o, &k));
     }
     let weight = if k.bold() { 600 } else { 400 };
     if show_labels {

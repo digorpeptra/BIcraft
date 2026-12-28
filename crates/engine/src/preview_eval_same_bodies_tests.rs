@@ -609,3 +609,159 @@ fn a_moving_period_adds_a_row_of_several_days_once() {
     assert_eq!(of("[v]"), [10, 10, 10, 10, 10]);
     assert_eq!(of("[n]"), [10, 20, 30, 30, 30]);
 }
+
+/// A sum of whole numbers past the greatest of 64 bits is a decimal number; read by each row of an iterator, it was
+/// taken for that greatest one when it was the next, 2^63.
+#[test]
+fn a_whole_sum_of_two_to_the_63_stays_a_decimal_number_in_a_body() {
+    let mut d = Few::new();
+    for weight in [2.0, 3.0] {
+        let cells = [
+            ("Qty", CellValue::Int(1 << 62)),
+            ("Weight", CellValue::Real(weight)),
+        ];
+        d.row("Sales", &cells);
+    }
+    for _ in 0..12 {
+        d.row(
+            "Sales",
+            &[("Qty", CellValue::Int(0)), ("Weight", CellValue::Real(1.0))],
+        );
+    }
+    let mut s = session(&d.0);
+    let q = "EVALUATE ROW(\"v\", SUMX(FILTER(Sales, Sales[Weight] = 2), SUMX(Sales, Sales[Qty] * 1)))";
+    assert_eq!(all_ways(&mut s, q), [json!({"[v]": 9_223_372_036_854_775_808.0})]);
+}
+
+/// `IF` of a decimal and a whole number gives decimal numbers, whichever it takes
+/// (<https://learn.microsoft.com/dax/if-function-dax>), and so do `MIN` and `MAX` of it: a decimal number without a
+/// fraction passed for a whole one there, beside a whole number past what a double holds.
+#[test]
+fn the_greatest_of_a_whole_number_and_a_decimal_branch_is_decimal() {
+    let mut d = Few::new();
+    let id = 1_234_567_890_123_456_781i64;
+    d.row(
+        "Sales",
+        &[("Qty", CellValue::Int(id)), ("Weight", CellValue::Real(2.0))],
+    );
+    let mut s = session(&d.0);
+    let q = "EVALUATE ROW(\"v\", MAX([Units], IF([Lines] > 0, SUM(Sales[Weight]), [Units])), \
+             \"w\", MAX([Units], IF([Lines] > 0, [Lines], [Units])))";
+    assert_eq!(all_ways(&mut s, q), [json!({"[v]": id as f64, "[w]": id})]);
+}
+
+/// Sales that filter the products both ways leave a stock one way to the calendar: through the products sold, on
+/// several days. A window of these days holds each row of the stock once (G760).
+#[test]
+fn a_window_adds_a_stock_of_products_sold_on_several_days_once() {
+    let mut d = Few::new();
+    d.0.both = true;
+    let date = |k: u32| ("Date", CellValue::DateTime(44_240.0 + f64::from(k)));
+    d.row("Prod", &[("Id", CellValue::Int(1))]);
+    for k in 0..4 {
+        d.row("Cal", &[date(k), ("Month", CellValue::Int(2))]);
+        d.row(
+            "Sales",
+            &[date(k), ("Prod", CellValue::Int(1)), ("Qty", CellValue::Int(1))],
+        );
+    }
+    d.row(
+        "Stock",
+        &[date(0), ("Prod", CellValue::Int(1)), ("Level", CellValue::Int(5))],
+    );
+    let mut s = session(&d.0);
+    for days in [
+        "DATESINPERIOD(Cal[Date], MAX(Cal[Date]), -3, DAY)",
+        "DATESBETWEEN(Cal[Date], BLANK(), MAX(Cal[Date]))",
+        "DATESINPERIOD(Cal[Date], MAX(Cal[Date]), -1, MONTH)",
+        "FILTER(ALL(Cal[Date]), Cal[Date] <= MAX(Cal[Date]))",
+    ] {
+        let q = format!(
+            "EVALUATE SUMMARIZECOLUMNS(Cal[Date], \"v\", CALCULATE([Held], {days})) ORDER BY Cal[Date]"
+        );
+        let rows = all_ways(&mut s, &q);
+        // (a blank day beside them where the window has no start)
+        let once = rows.iter().all(|r| r["[v]"] == 5);
+        assert!(once && rows.len() >= 4, "{days}: {rows:?}");
+    }
+}
+
+/// Under a role that keeps some years, the row of the facts without a day is hidden, and `ALL` of the days does not give it:
+/// a sale shipped after the calendar is in no running total by the day of shipping (found by the draw of
+/// `preview_eval_same_outside_tests.rs`, seed 1603305996).
+#[test]
+fn a_running_total_leaves_out_the_day_a_role_hides() {
+    let mut d = Few::new();
+    let date = |k: u32| CellValue::DateTime(44_290.0 + f64::from(k));
+    for k in 0..3 {
+        d.row(
+            "Cal",
+            &[
+                ("Date", date(k)),
+                ("Year", CellValue::Int(2021)),
+                ("Month", CellValue::Int(4)),
+            ],
+        );
+    }
+    for (ship, n) in [(1, 10), (20, 500)] {
+        d.row(
+            "Sales",
+            &[
+                ("Date", date(1)),
+                ("Ship", date(ship)),
+                ("Qty", CellValue::Int(n)),
+            ],
+        );
+    }
+    d.0.roles = vec![vec![("Cal", "Cal[Year] = 2021")]];
+    let mut s = session(&d.0);
+    let ship = "USERELATIONSHIP(Sales[Ship], Cal[Date])";
+    for days in [
+        "FILTER(ALL(Cal[Date]), Cal[Date] <= MAX(Cal[Date]))",
+        "FILTER(ALL(Cal), Cal[Date] <= MAX(Cal[Date]))",
+    ] {
+        let q = format!(
+            "EVALUATE SUMMARIZECOLUMNS(Cal[Date], \"v\", CALCULATE([Units], {days}, {ship})) ORDER BY Cal[Date]"
+        );
+        for secured in [true, false] {
+            view(&mut s, &d.0, secured);
+            let rows = all_ways(&mut s, &q);
+            let last = rows.last().map(|r| r["[v]"].clone());
+            assert_eq!(
+                last,
+                Some(json!(if secured { 10 } else { 510 })),
+                "{days}: {rows:?}"
+            );
+        }
+    }
+}
+
+/// A row of the calendar without a date is not that of the facts without a day: the first day with a stock of its month
+/// is not looked for among the stocks of no month (found by the same draw, seed 1002328180).
+#[test]
+fn a_row_without_a_date_has_not_the_stocks_of_no_day() {
+    let mut d = Few::new();
+    d.0.calendar = Told::Numbered;
+    for (name, ty) in [("Cal", "int64"), ("Sales", "int64"), ("Stock", "int64")] {
+        let t = inside::table_of(&mut d.0, name);
+        t.columns.push(Column {
+            name: "Day",
+            ty,
+            values: Vec::new(),
+        });
+    }
+    let at = |k: u32| ("Date", CellValue::DateTime(44_290.0 + f64::from(k)));
+    let day = |k: i64| ("Day", CellValue::Int(k));
+    d.row("Cal", &[day(1), ("Month", CellValue::Int(2))]);
+    d.row("Cal", &[at(5), day(5), ("Month", CellValue::Int(3))]);
+    d.row("Sales", &[day(1), ("Qty", CellValue::Int(1))]);
+    d.row("Sales", &[day(5), ("Qty", CellValue::Int(1))]);
+    d.row("Stock", &[day(9), ("Level", CellValue::Int(8))]);
+    d.row("Stock", &[day(5), ("Level", CellValue::Int(8))]);
+    let mut s = session(&d.0);
+    let q = "EVALUATE SUMMARIZECOLUMNS(Cal[Month], \"v\", CALCULATE([Lines], FIRSTNONBLANK(Cal[Date], \
+             CALCULATE(COUNTROWS(Stock))), Cal[Month] > 1)) ORDER BY Cal[Month]";
+    let rows = all_ways(&mut s, q);
+    assert!(rows.iter().all(|r| r["Cal[Month]"] != 2), "{rows:?}");
+    assert!(rows.iter().any(|r| r["Cal[Month]"] == 3), "{rows:?}");
+}

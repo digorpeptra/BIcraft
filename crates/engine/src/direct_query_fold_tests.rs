@@ -28,6 +28,7 @@
 //! `COLLATE`. Sales[REGION] is also a text key (`text_keyed`).
 
 use super::*;
+use bicraft_scan::pool::Once as _;
 
 /// Sales: ID, GRP, QTY, PRICE (a double), AMOUNT (a decimal in ten-thousandths) and PK (the
 /// product): blanks, negatives, fractions, a product the dimension does not hold (30), one whose
@@ -90,7 +91,7 @@ struct Interned {
 
 fn interned() -> std::sync::MutexGuard<'static, Interned> {
     static ALL: std::sync::OnceLock<std::sync::Mutex<Interned>> = std::sync::OnceLock::new();
-    let all = ALL.get_or_init(|| {
+    let all = ALL.once(|| {
         let mut all = Interned::default();
         for t in TEXTS {
             all.id(t);

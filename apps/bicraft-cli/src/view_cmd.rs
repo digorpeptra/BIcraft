@@ -37,14 +37,17 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bicraft_engine::watch::{POLL, Watcher, data_pending};
-use bicraft_engine::{Session, UiLanguage};
+use bicraft_engine::{Session, SnapshotLimits, UiLanguage};
 use bicraft_view::ViewHandle;
 use serde_json::{Value, json};
 
 use super::{Failure, OK, USAGE_ERROR, usage};
+
+/// How long the reader does nothing before what the report shows is kept for its next opening.
+const IDLE: Duration = Duration::from_secs(2);
 
 fn parse_port(text: &str, flag: &str) -> Result<u16, Failure> {
     text.parse()
@@ -208,9 +211,10 @@ fn open_browser(url: &str) {
     match spawned {
         // Reap it in the background so it does not linger as a zombie.
         Ok(mut child) => {
-            let _ = std::thread::Builder::new()
-                .name("open-browser".into())
-                .spawn(move || child.wait());
+            let _ = bicraft_env::threads::let_go(
+                std::thread::Builder::new().name("open-browser".into()),
+                move || child.wait(),
+            );
         }
         Err(e) => errln!("bicraft: cannot open a browser ({e}); open the URL above"),
     }
@@ -220,8 +224,16 @@ fn open_browser(url: &str) {
 /// at `/api/asset/<id>`). Returns whether visuals still wait for their data: a snapshot computes
 /// data within a time budget and leaves the rest `null` for the next snapshot.
 fn publish(handle: &ViewHandle, session: &Session) -> bool {
+    publish_with(handle, session, &SnapshotLimits::default())
+}
+
+fn publish_with(handle: &ViewHandle, session: &Session, limits: &SnapshotLimits) -> bool {
     let images = session.snapshot_assets();
-    let mut snap = session.snapshot();
+    // (of a session that keeps it: `view`'s, never an agent's)
+    let mut snap = session.snapshot_with(&SnapshotLimits {
+        last_state: true,
+        ..*limits
+    });
     let pending = data_pending(&snap);
     // BIcraft's own visuals: the renderer's drawing and hit map (the page has no drawing of them)
     let by_id = images.iter().map(|a| (a.id.clone(), a.bytes.clone())).collect();
@@ -385,6 +397,8 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     }
     let mut session = Session::new();
     session.ui_language = lang;
+    // the page opens on what the report last showed, while its data loads (docs/webui.md)
+    session.set_last_state();
     // `--culture`: captions in that model culture (M10.4); kept across re-reads.
     session.display_culture = culture;
     // `--as-of`: the date TODAY()/NOW() return (reproducible previews).
@@ -431,8 +445,18 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         control_file.as_deref(),
         font_dirs,
     )?;
+    if session.restore_last_state() {
+        let layout = SnapshotLimits {
+            data_budget_ms: 0,
+            validate: false,
+            ..SnapshotLimits::default()
+        };
+        publish_with(&handle, &session, &layout);
+    }
     // republished until every visual has its data (each snapshot computes for a bounded time)
     let mut data_left = publish(&handle, &session);
+    // when what the report shows is to be kept: some time after the reader's last action
+    let mut keep = Instant::now().checked_add(IDLE);
     errln!("bicraft: watching {} (Ctrl+C to stop)", path.display());
 
     let mut follow = Follow {
@@ -444,6 +468,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         let wait = if data_left { POLL } else { watcher.wait() };
         if let Some(left) = serve_interactions(&handle, &mut session, wait, Some(&mut follow)) {
             watcher.used();
+            keep = Instant::now().checked_add(IDLE);
             // a cross-report drillthrough opened another report: watch that one now
             if let Some(other) = follow.opened.take() {
                 errln!("bicraft: drilled through to {}", other.display());
@@ -457,6 +482,9 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         if !watcher.poll() {
             if data_left {
                 data_left = publish(&handle, &session);
+            } else if keep.is_some_and(|at| Instant::now() >= at) {
+                session.keep_last_state();
+                keep = None;
             }
             continue;
         }

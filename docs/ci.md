@@ -45,18 +45,21 @@ function that cannot unwind) passed every macOS check. Two macOS-only tests now 
 app in a real window; elsewhere each prints a note and passes:
 
 - **`macos_dialog`** (`apps/bicraft-desktop/tests/macos_dialog.rs`, `harness = false`: eframe
-  needs the main thread), run with `BICRAFT_MACOS_GUI_TEST=1`. The app, in the desktop's own
-  shell (no settings file, no recovery journal) with the Retail template open, gets Cmd+O as an
-  egui key event through eframe's `raw_input_hook` (in-process input, never OS-level input),
-  which takes the app's own path to the native Open dialog. While the dialog is up, a second
-  thread asks for a repaint every 5 ms for 10 s, then ends the process with exit 0 and prints
-  how many wake-ups it sent. It does not reproduce the abort: on GitHub's `macos-15-intel`
-  runner (2026-12-16) the 0.8.0 code passed it too (the dialog up, 531 wake-ups in 10 s, no
-  abort); the Apple silicon runner was not available that day. Wake-ups alone do not reach the
-  abort, which likely needs input events delivered to the window while the dialog is up (the
-  report's trackpad). So the test guards that the native Open dialog comes up and the app keeps
-  running, not the abort itself. Reproducing the abort would take a mouse event posted through
-  AppKit, which needs `unsafe` code and the maintainers' decision.
+  needs the main thread), run with `BICRAFT_MACOS_GUI_TEST=1`. What aborts the app is the main run
+  loop running for a moment in its default mode while a dialog blocks inside winit's handler, as
+  AppKit runs it for a trackpad gesture: winit then delivers there the events it held back.
+  Wake-ups, clicks, drags and the wheel do not do it (the test of 2026-12-16 only woke the loop,
+  and 0.8.0's code passed it). The test makes that nested run itself. The AppKit calls need
+  `unsafe` in Rust, which the workspace forbids, so it writes a small Objective-C library, builds it
+  with the runner's `clang` and loads it with `DYLD_INSERT_LIBRARIES` into copies of itself: a timer
+  that, every 100 ms while a file panel is up, runs the main run loop for 20 ms, a hundred times.
+  Six copies, one after the other, each the app in the desktop's own shell (no settings file, no
+  recovery journal) with the Retail template open: `open` (Cmd+O through eframe's `raw_input_hook`,
+  never OS-level input), `save-as` and `folder` (New project) with the app's own dialogs, which must
+  live through the hundred runs; then `open-blocking`, `save-as-blocking` and `folder-blocking`, with
+  a blocking `rfd::FileDialog` called from the frame as in 0.8.0, which must end with SIGABRT and
+  winit's message. A blocking dialog that lives fails the test: it would no longer see the issue. The
+  log has a line for each copy, `ok` or `FAILED` and why; the three aborts in it are expected.
 - **The release smoke test's window check** (`xtask/src/dist/smoke.rs`, `window`), run by
   `cargo xtask dist` on a macOS target with `BICRAFT_SMOKE_WINDOW=1`: the test cannot tell by
   itself whether the session can show a window, so the workflow says so. It saves the synthetic
@@ -70,7 +73,7 @@ app in a real window; elsewhere each prints a note and passes:
 
 Where they run: the `test (macos-latest)` job of `ci.yml` runs `macos_dialog` in a step of its
 own after the gate's tests (`BICRAFT_MACOS_GUI_TEST=1 cargo test -p bicraft-desktop --test
-macos_dialog`; the step fails on an abort or a signal), and `release.yml` sets
+macos_dialog`; the step fails when a copy does not end as it must), and `release.yml` sets
 `BICRAFT_SMOKE_WINDOW=1` on the `cargo xtask dist` step of its two macOS builds. In the gate's own
 test run (nextest, or `cargo test`) `macos_dialog` lists one test and prints its note.
 
@@ -79,8 +82,10 @@ open the window, the app starts again with OpenGL by itself (`--renderer gl`, G1
 test's window check also tries OpenGL with no change of its own; `macos_dialog` builds its own
 window with wgpu and does not. When no renderer starts, the app ends with eframe's
 `WGPU error: …` (and OpenGL's error), and both tests say "no GPU surface on this runner" so it is
-not taken for a BIcraft bug. Neither test has run yet (2026-12-16): the
-first run is a manual workflow run on the public repository, and what it shows goes here.
+not taken for a BIcraft bug. The library was tried by the maintainers on GitHub's Macs on 2026-12-25 with the
+published archives: 0.8.0 aborts at the first nested run, 0.10.0 lives. `macos_dialog` as rewritten that day ran on
+GitHub's Macs, Apple silicon and Intel, the same night: the app's three dialogs lived through a hundred runs of the loop each, and the three blocking ones ended
+with SIGABRT and winit's message.
 
 ## The gate
 
@@ -197,7 +202,7 @@ The gate shares its machines, so a test must not take a busy machine for a fault
   `HttpConfig::idle_clock` when a test gives one, which moves only when told to.
 - **Nothing of the user's**: `cargo xtask ci` turns off the caches kept from one session to the next
   (`BICRAFT_TABLE_CACHE`, `BICRAFT_AGG_CACHE`), which a slow load fills; a test run by hand that counts loads
-  names a folder of its own (`Session::set_table_cache`).
+  names a folder of its own (`Session::set_kept_folder`).
 - **A minute for each visual**: a visual evaluated for more than five seconds shows its refusal instead of its
   data, which a test then compares. `cargo xtask ci` sets `BICRAFT_VISUAL_SECONDS=60`; a run by hand on a busy
   machine does the same.
@@ -206,6 +211,19 @@ The gate shares its machines, so a test must not take a busy machine for a fault
   computation is done again beside a fixed piece of work, which says how many times slower than a quiet machine
   this one is just then, and the budget is that much longer. The time that follows the square of an
   input's size is over it all the same (30 times the budget was refused on a machine 33 times slower).
+
+## The tables of a second session
+
+A project opened again reads its tables from the folder that keeps them
+([storage-engine.md](storage-engine.md#tables-kept-between-sessions-cratesenginesrcpreview_keptrs-2026-12-23-g270)) instead of loading them. With
+`BICRAFT_TABLE_READ_BACK=1`, every table a session takes in (loaded, computed, queried, given by a test) is written as a file
+of that folder is, read back, and used so; nothing is put on the disk. Any test runs so:
+
+```sh
+BICRAFT_TABLE_READ_BACK=1 cargo test -p bicraft-engine
+```
+
+`cargo xtask heavy` runs all those of `bicraft-engine` and `bicraft-engine-tests` this way each night.
 
 ## The engine's work, counted
 
@@ -216,8 +234,12 @@ of `bicraft-engine-tests` (`crates/engine/tests/work_counts/`), a part of the or
 
 - **The questions**: the 22 of the engine bench and two more on its sales star, and those of three models drawn from
   a seed ([benchmarks.md](benchmarks.md#data-nobody-tuned-for-2026-12-23)): a survey with a many-to-many
-  relationship and many blanks, orders with three tables of facts, timesheets with a parent-child table. 200,000 rows each,
+  relationship and many blanks, orders with three tables of facts, timesheets with a parent-child table, the last two over
+  calendars of 47 and 35 years. 200,000 rows each,
   loaded from CSV files, saved and opened again. Each is asked from cold caches.
+- **When the drawing changes** (`xtask/src/engine_unseen/models.rs`), the questions of the drawn models are written again
+  for the names and values now drawn, one for one, and counted. First count the former questions over the former drawing with
+  the engine of the day: what goes up there is the engine's, the rest is the data's.
 - **The counts**: `scans` started, `passes` over a column, `blocks` of 2,048 rows and `values` read from columns (the
   scan kernels, `crates/scan/src/count.rs`), `rows` scanned for the evaluator, its `steps`, the rows it took
   `one_by_one` (`dax.evaluate {detail: true}`: [mcp.md](mcp.md)) and the `bytes` allocated. `fast` or `general` before
@@ -309,8 +331,9 @@ cargo xtask heavy [--list | --filter-out]
 | `bicraft-engine` | `storage_fuzz::storage_fuzz_matches_the_reference_evaluator`, `aggs_tests::aggregations_fuzz_matches_the_fact`, `percentiles_tests` (percentiles, deviations, sums of doubles and running totals, to the bit) | `BICRAFT_FUZZ_CASES=2400` (240, 120 and 240) |
 | `bicraft-engine` | `same_tests` (every fast path, a saved and reopened model, a visual's rows made every way, a continuous axis' points, DirectQuery over the fake server) | `BICRAFT_FUZZ_CASES=2400` (240, 96, 60, 48 and 72) |
 | `bicraft-engine` | `same_tests::every_fast_path_answers_as_the_general_evaluator` over the seven random models the gate leaves out | `BICRAFT_FUZZ_SEED=1514012673` `BICRAFT_FUZZ_CASES=84` |
+| `bicraft-engine`, `bicraft-engine-tests` | every test, the random comparisons at the gate's size, on tables written as the folder of kept tables has them and read back ([below](#the-tables-of-a-second-session)) | `BICRAFT_TABLE_READ_BACK=1` (unset: tables as loaded) |
 | `bicraft-engine` | `cells_tests::composite_cells_agree_with_the_cells_one_by_one` | `BICRAFT_FUZZ_CASES=800` (160) |
-| `bicraft-engine` | `unseen_tests::unseen_answers_match_the_general_evaluator` and `unseen_blank_members_match_the_rows` (the answers of the [unseen-data bench](benchmarks.md#data-nobody-tuned-for-2026-12-23), never its times) | `BICRAFT_UNSEEN_MODELS=14`, `BICRAFT_UNSEEN_ROWS=2000` (2 models of 300 rows) |
+| `bicraft-engine` | `unseen_tests::unseen_answers_match_the_general_evaluator` and `unseen_blank_members_match_the_rows` (the answers of the [unseen-data bench](benchmarks.md#data-nobody-tuned-for-2026-12-23), never its times) | `BICRAFT_UNSEEN_MODELS=17`, `BICRAFT_UNSEEN_ROWS=2000` (2 models of 300 rows) |
 | `bicraft-engine-tests` | `undo::tests` (random sequences of every command, undone and redone) | `BICRAFT_FUZZ_CASES=1095` (56; 219 give each command that changes the session a sequence) |
 | `bicraft-data` | `m::tests_same` (CSV, Parquet, JSON and Excel files read packed and value by value) | `BICRAFT_FUZZ_CASES=6000` (200, and 150 each for the others) |
 | `bicraft-engine-tests` | `merge::pairs` (random pairs of changes to one project, merged both ways round) | `BICRAFT_FUZZ_CASES=1200` (120) |

@@ -1049,6 +1049,7 @@ name = "bicraft-env"
 version = "0.15.2"
 dependencies = [
  "base64 0.22.1",
+ "crc32fast",
  "icu_normalizer",
  "icu_properties",
  "rustls",
@@ -1349,6 +1350,7 @@ dependencies = [
  "bicraft-env",
  "bicraft-layout",
  "bicraft-locale",
+ "bicraft-mem",
  "bicraft-metadata",
  "bicraft-model",
  "bicraft-opc",
@@ -1752,6 +1754,7 @@ name = "bicraft-xpress9"
 version = "0.15.2"
 dependencies = [
  "bicraft-env",
+ "crc32fast",
  "thiserror 2.0.21",
 ]
 

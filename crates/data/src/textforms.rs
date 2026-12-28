@@ -720,6 +720,8 @@ pub struct Watch {
     /// A date only the culture's order reads; a number only its separators do.
     order_proved: bool,
     separators_proved: bool,
+    /// The letters of the language whose code page was taken for the file, when the bytes did not tell one.
+    letters: Option<&'static str>,
 }
 
 impl Watch {
@@ -740,7 +742,15 @@ impl Watch {
             marked: Vec::new(),
             order_proved: false,
             separators_proved: false,
+            letters: None,
         }
+    }
+
+    /// The same of a file read with the code page of the culture `name` for want of another sign: a letter
+    /// its language does not write (`Gdañsk` in a French model) is likely one of another page.
+    pub(crate) fn guessed(mut self, name: &str) -> Self {
+        self.letters = letters_of(name);
+        self
     }
 
     /// The column's name.
@@ -792,7 +802,7 @@ impl Watch {
     pub fn add(&mut self, text: Option<&str>, read: impl FnOnce(&str) -> Option<CellValue>) {
         self.rows += 1;
         let Some(text) = text else { return };
-        if !text.is_ascii() && strange(text) {
+        if !text.is_ascii() && (strange(text) || self.letters.is_some_and(|l| foreign(text, l))) {
             self.characters.add(self.rows, text, String::new(), String::new());
         }
         let t = text.trim();
@@ -968,6 +978,34 @@ fn strange(text: &str) -> bool {
         last = [mark, c];
     }
     false
+}
+
+/// The letters beside `a` to `z` that the language of the culture `name` writes; `None` for one not listed. The
+/// texts of an English file hold the names of any country, so only letters rare in them are left out.
+fn letters_of(name: &str) -> Option<&'static str> {
+    let language = name.split(['-', '_']).next()?.to_ascii_lowercase();
+    Some(match language.as_str() {
+        "en" => "àáâäåæçèéêëíîïñóôöøùúûüœ",
+        "fr" => "àâäæçèéêëîïôöùûüÿœ",
+        "de" => "äöüßéèêàâ",
+        "es" => "áéíñóúü",
+        "pt" => "àáâãçéêíóôõúü",
+        "it" => "àáèéìíîòóùú",
+        "nl" => "áäèéêëíïóöúü",
+        "sv" | "fi" => "àáäåéöü",
+        "da" | "nb" | "nn" | "no" => "àåæéèêòóôøäöü",
+        "pl" => "ąćęłńóśźż",
+        "cs" | "sk" => "áäčďéěíĺľňóôŕřšťúůýž",
+        "hu" => "áéíóöőúüű",
+        _ => return None,
+    })
+}
+
+/// Whether `text` has a letter that is not one of `letters`, nor of `a` to `z`.
+fn foreign(text: &str, letters: &str) -> bool {
+    let other = |c: char| !c.to_lowercase().all(|l| letters.contains(l));
+    text.chars()
+        .any(|c| !c.is_ascii() && c.is_alphabetic() && other(c))
 }
 
 /// The remarks on the columns of one file. `told`: the caller gave the file's culture, so what the

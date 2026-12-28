@@ -6,7 +6,7 @@ use super::super::{V, currency, overflow, spread};
 use super::{Acc, Agg, ColData, ColId, Engine, Fail, scan};
 
 /// The groups added so far.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum Total {
     /// Rows, or values (`COUNT`, `COUNTBLANK`).
     Rows(u64),
@@ -89,6 +89,21 @@ impl Total {
                         *a = a.saturating_add(n);
                     }
                 }
+            }
+            _ => {}
+        }
+    }
+
+    /// Adds what the running total `b` has more than `a`, which it went on from: exact sums and counts alone.
+    pub(super) fn add_between(&mut self, a: &Total, b: &Total) {
+        match (self, a, b) {
+            (Total::Rows(n), Total::Rows(a), Total::Rows(b)) => {
+                *n = n.saturating_add(b.saturating_sub(*a));
+            }
+            (Total::Exact(_, sum, n), Total::Exact(_, x, k), Total::Exact(_, y, m))
+            | (Total::Real(_, sum, n), Total::Real(_, x, k), Total::Real(_, y, m)) => {
+                *sum = sum.saturating_add(y.saturating_sub(*x));
+                *n = n.saturating_add(m.saturating_sub(*k));
             }
             _ => {}
         }

@@ -22,6 +22,7 @@ use super::{
     TABLE_MIDDLE, TABLE_SMALL, configured_threads, drop_groups, env_rows, list_rows, morsels, pool,
     rows_per_thread, threads_for, too_small, wide::wide,
 };
+use crate::pool::Once as _;
 
 /// The values summed, by data id of a compressed column.
 #[derive(Debug, Clone, Copy)]
@@ -264,11 +265,14 @@ const LISTED_LOOKED: (usize, usize) = (1, 3);
 /// and a sum by group, where a dropped row costs as much as another.
 const LISTED_BY_GROUP: (usize, usize) = (7, 8);
 
+/// Runs of groups in a block of which some rows are dropped, at most, for the others not to be listed.
+const FEW_RUNS: usize = 8;
+
 /// [`EVERY_GROUP_BYTES`], or `BICRAFT_SCAN_EVERY_GROUP_BYTES` (tuning, and random comparisons through the
 /// ranges of groups on small tables).
 fn every_group_bytes() -> usize {
     static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *T.get_or_init(|| env_rows("BICRAFT_SCAN_EVERY_GROUP_BYTES").unwrap_or(EVERY_GROUP_BYTES))
+    *T.once(|| env_rows("BICRAFT_SCAN_EVERY_GROUP_BYTES").unwrap_or(EVERY_GROUP_BYTES))
 }
 
 /// What a data id adds to its group's word.
@@ -479,7 +483,7 @@ impl ValueTable {
     fn parts(&self, slots: usize) -> &[Part] {
         match &self.whole {
             Some(whole) if self.rows >= (slots as u64).saturating_mul(4) => std::slice::from_ref(whole),
-            Some(whole) => self.halves.get_or_init(|| {
+            Some(whole) => self.halves.once(|| {
                 let above = |id: usize| match whole.add(u32::try_from(id).unwrap_or(NO_VALUE)) {
                     0 => None,
                     word => Some(whole.split(word).0),
@@ -1319,10 +1323,9 @@ impl<'s, 'a> SumScan<'s, 'a> {
             copied,
             dropped: u32::try_from(slots.checked_mul(copies)?).ok()?,
             len,
-            listed: match (self.key.parts.is_empty(), self.cols.iter().all(SumCol::reads_ids)) {
-                (true, true) => LISTED_IN_ALL,
-                (true, false) => LISTED_LOOKED,
-                (false, _) => LISTED_BY_GROUP,
+            listed: match self.cols.iter().all(SumCol::reads_ids) {
+                true => LISTED_IN_ALL,
+                false => LISTED_LOOKED,
             },
             room: words_for(len, copied)?,
         };
@@ -1842,8 +1845,8 @@ struct Every<'p, 'a> {
     dropped: u32,
     /// Words per part: every copy of the groups', and the dropped rows'.
     len: usize,
-    /// The rows a filter leaves of a block are listed and read alone where they are at most this part of
-    /// it, a numerator and a denominator.
+    /// The rows a filter leaves of a block of one group are listed and read alone where they are at most this
+    /// part of it, a numerator and a denominator; those of several groups, [`LISTED_BY_GROUP`].
     listed: (usize, usize),
     /// The words made room for ([`words_for`]).
     room: usize,
@@ -1879,12 +1882,26 @@ impl Every<'_, '_> {
                 }
             }
             let part = kept < len;
-            let few = part && kept.saturating_mul(self.listed.1) <= len.saturating_mul(self.listed.0);
+            let at_most = |(n, of): (usize, usize)| part && kept.saturating_mul(of) <= len.saturating_mul(n);
+            // the rows of one group, or of a few in turn (the days of sales sorted by date), are added a vector at
+            // a time, those dropped masked: where the filter leaves enough of them
+            let in_runs = grouped && part && self.runs(at, len, &mut scr.runs);
+            let lone = !grouped || in_runs && scr.runs.len() == 1;
+            let few = match lone || in_runs && !at_most(self.listed) {
+                true => lone && at_most(self.listed),
+                false => at_most(LISTED_BY_GROUP),
+            };
             if few {
                 list_rows(&scr.ok, kept, &mut scr.rows);
             }
+            let of_runs = in_runs && (lone || !few);
             let rows = if few && !grouped {
                 Rows::One(0)
+            } else if of_runs {
+                match scr.runs.as_slice() {
+                    [(_, _, g)] => Rows::One(*g as usize),
+                    runs => Rows::Runs(runs),
+                }
             } else if few {
                 // few rows left: their words and values are read alone
                 self.plan
@@ -1948,6 +1965,20 @@ impl Every<'_, '_> {
         if w.stretch.is_some() {
             self.close(w);
         }
+    }
+
+    /// The runs of the rows of a block that are of one group each, into `out`; `false`: they are not in runs, or
+    /// in many.
+    fn runs(&self, at: usize, len: usize, out: &mut Vec<(u32, u32, u32)>) -> bool {
+        if let [_] = self.plan.keys.as_slice() {
+            return self.plan.group_runs(at, len, out) && out.len() <= FEW_RUNS;
+        }
+        let Some(group) = self.plan.one_group(at, at + len) else {
+            return false;
+        };
+        out.clear();
+        out.push((0, u32::try_from(len).unwrap_or(u32::MAX), group));
+        true
     }
 
     /// Adds a block's rows to every column's words.

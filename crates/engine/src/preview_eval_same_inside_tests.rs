@@ -20,12 +20,12 @@ fn numbered(v: &CellValue) -> CellValue {
     }
 }
 
-fn table_of<'d>(d: &'d mut Data, name: &str) -> &'d mut Table {
+pub(super) fn table_of<'d>(d: &'d mut Data, name: &str) -> &'d mut Table {
     d.tables.iter_mut().find(|t| t.name == name).unwrap()
 }
 
 /// Keeps the rows of `t` that `keep` tells by their first column's value.
-fn keep_rows(t: &mut Table, column: &str, mut keep: impl FnMut(&CellValue) -> bool) {
+pub(super) fn keep_rows(t: &mut Table, column: &str, mut keep: impl FnMut(&CellValue) -> bool) {
     let by = t.columns.iter().find(|c| c.name == column).unwrap();
     let kept: Vec<bool> = by.values.iter().map(&mut keep).collect();
     for c in &mut t.columns {
@@ -53,7 +53,7 @@ fn dates_on_two_rows(r: &mut Rng, d: &mut Data) {
     }
 }
 
-fn calendar_told(told: Told, r: &mut Rng, d: &mut Data) {
+pub(super) fn calendar_told(told: Told, r: &mut Rng, d: &mut Data) {
     d.calendar = told;
     let first = match table_of(d, "Cal").columns[0].values.first() {
         Some(CellValue::DateTime(x)) => *x,
@@ -108,6 +108,17 @@ fn calendar_told(told: Told, r: &mut Rng, d: &mut Data) {
                 if r.chance(10) {
                     dates[k] = dates[k - 1].clone();
                 }
+            }
+        }
+    }
+    // (many-to-many: a date on two rows of the calendar, of two weeks)
+    if d.calendar == Told::Several && r.chance(60) {
+        let cal = table_of(d, "Cal");
+        let n = cal.rows();
+        let dates = &mut cal.columns[0].values;
+        for k in 1..n {
+            if r.chance(20) {
+                dates[k] = dates[k - 1].clone();
             }
         }
     }
@@ -266,254 +277,18 @@ fn query_within(r: &mut Draw) -> Part {
 /// day of the week, one within the other.
 #[test]
 fn periods_within_conditions_on_other_columns_answer_as_the_general_evaluator() {
-    use super::super::storage::cells::periods::period_hits;
-    let before = period_hits();
+    use super::super::storage::cells::periods::{period_hits, upto::upto_hits};
+    let hits = || period_hits() + upto_hits();
+    let before = hits();
     let compared = compare_drawn_over(
         &[82_200_000, 82_200_020, 82_200_041, 82_480_088],
         calendars,
         query_within,
     );
-    let hits = period_hits() - before;
+    let hits = hits() - before;
     println!("{hits} measures in one pass, over {compared} queries");
     // (a few queries alone may all be of data the path leaves)
     assert!(compared < 100 || hits * 4 > compared, "{hits} of {compared}");
-}
-
-/// A filter that keeps the rows of the calendar, or of products, by values of the cell.
-fn condition_of_the_cell(r: &mut Draw) -> (String, String) {
-    let op = *r.pick(&["<=", "<=", "<", ">=", ">", "=", "=="]);
-    let last = *r.pick(&[
-        "MAX(Cal[Date])",
-        "MAX(Cal[Date])",
-        "MIN(Cal[Date])",
-        "SELECTEDVALUE(Cal[Date])",
-        "CALCULATE(MAX(Sales[Date]), ALL(Prod))",
-        "MAX(Cal[Date]) - 40",
-        "EDATE(MAX(Cal[Date]), -2)",
-        "EOMONTH(MAX(Cal[Date]), -1)",
-    ]);
-    let among = *r.pick(&[
-        "ALL(Cal)",
-        "ALL(Cal)",
-        "ALL(Cal[Date])",
-        "ALLSELECTED(Cal)",
-        "ALLSELECTED(Cal[Date])",
-    ]);
-    match r.below(9) {
-        0 => (
-            "VAR none = 0 ".into(),
-            format!("FILTER({among}, Cal[Date] {op} MAX(Cal[Date]))"),
-        ),
-        1 => (format!("VAR last = {last} "), format!("Cal[Date] {op} last")),
-        2 => (
-            format!("VAR last = {last} "),
-            format!(
-                "FILTER({among}, Cal[Date] <= last && Cal[Date] > last - {})",
-                1 + r.below(70)
-            ),
-        ),
-        3 => (
-            format!("VAR last = {last} VAR y = MAX(Cal[Year]) "),
-            format!(
-                "FILTER({}, Cal[Year] = y && Cal[Date] {op} last)",
-                r.pick(&["ALL(Cal)", "ALLSELECTED(Cal)"])
-            ),
-        ),
-        4 => (
-            "VAR y = SELECTEDVALUE(Cal[Year]) VAR m = SELECTEDVALUE(Cal[Month]) ".into(),
-            format!(
-                "FILTER(ALL(Cal), Cal[Year] = y - {} && Cal[Month] {op} m)",
-                r.below(2)
-            ),
-        ),
-        5 => (
-            "VAR m = MAX(Cal[Month]) ".into(),
-            format!(
-                "FILTER({}, Cal[Month] {op} m)",
-                r.pick(&["ALL(Cal)", "ALL(Cal[Month])", "ALL(Cal[Year], Cal[Month])"])
-            ),
-        ),
-        6 => (
-            "VAR p = MAX(Prod[Price]) ".into(),
-            format!(
-                "FILTER({}, Prod[Price] {op} p)",
-                r.pick(&["ALL(Prod)", "ALL(Prod[Price])", "ALLSELECTED(Prod)"])
-            ),
-        ),
-        _ => (
-            format!("VAR last = {last} "),
-            format!("FILTER({among}, last {op} Cal[Date])"),
-        ),
-    }
-}
-
-/// A measure over the rows a condition keeps by values of the cell: a running total, a share of the end, what is
-/// left of it, a year before.
-fn upto(r: &mut Draw) -> String {
-    let of = *r.pick(&[
-        "[Units]",
-        "[Lines]",
-        "SUM(Sales[Amount])",
-        "SUM(Sales[Weight])",
-        "AVERAGE(Sales[Weight])",
-        "MIN(Sales[Weight])",
-        "MAX(Sales[Qty])",
-        "DISTINCTCOUNT(Sales[Tag])",
-        "STDEV.P(Sales[Qty])",
-        "DIVIDE([Units], [Lines])",
-        "([Units] - SUM(Sales[Amount]) * 2)",
-        "COUNTROWS(Cal)",
-        "SUM(Stock[Level])",
-        "CALCULATE([Units], Cal[Year] = 2021)",
-        "CALCULATE([Units], ALL(Cal[Date]))",
-        "CALCULATE([Units], ALL(Prod))",
-        "TOTALYTD([Units], Cal[Date])",
-    ]);
-    let (vars, filter) = condition_of_the_cell(r);
-    let more = *r.pick(&[
-        "",
-        "",
-        "",
-        ", ALL(Prod)",
-        ", Sales[Qty] > 0",
-        ", Cal[Month] > 2",
-        ", VALUES(Cal[Year])",
-    ]);
-    let kept = format!("CALCULATE({of}, {filter}{more})");
-    let all = *r.pick(&["ALL(Cal)", "ALLSELECTED(Cal)", "ALLSELECTED()"]);
-    // a running total read in another period, as a measure's own text is
-    if r.chance(15) {
-        let at = *r.pick(&[
-            "PREVIOUSMONTH(Cal[Date])",
-            "SAMEPERIODLASTYEAR(Cal[Date])",
-            "DATEADD(Cal[Date], -1, MONTH)",
-        ]);
-        return format!("([Units] - CALCULATE({vars}RETURN {kept}, {at}))");
-    }
-    match r.below(6) {
-        0 => format!("({vars}RETURN DIVIDE({kept}, CALCULATE({of}, {all})))"),
-        1 => format!("({vars}RETURN IF([Lines] > 1, {kept}))"),
-        2 => format!("({vars}VAR a = {kept} RETURN a - [Units])"),
-        _ => format!("({vars}RETURN {kept})"),
-    }
-}
-
-/// A rank among the members a condition keeps, or a count and a sum of those ahead (G240).
-fn rank_among_kept(r: &mut Draw) -> String {
-    let k = *r.pick(&[
-        "Prod[Name]",
-        "Prod[Id]",
-        "Sales[Tag]",
-        "Cal[Month]",
-        "Cat[Name]",
-        "Prod",
-    ]);
-    let of = *r.pick(&[
-        "[Units]",
-        "[Amt]",
-        "CALCULATE(AVERAGE(Sales[Weight]) / 10, Sales[Qty] > 0)",
-        "CALCULATE(AVERAGE(Sales[Weight]), ISBLANK(Sales[Tag]))",
-        "DIVIDE([Units], [Lines])",
-    ]);
-    let all = *r.pick(&["ALL", "ALL", "ALLSELECTED"]);
-    let kept = r
-        .pick(&["NOT ISBLANK($)", "$ > 1", "[Lines] > 2", "$ <> 0 && [Lines] > 1"])
-        .replace('$', of);
-    let table = format!("FILTER({all}({k}), {kept})");
-    let how = *r.pick(&["", ", , DESC, SKIP", ", , ASC, DENSE", ", , DESC, DENSE"]);
-    let op = *r.pick(&[">", ">=", "<", "<="]);
-    let sum = *r.pick(&[
-        "[Units]",
-        "SUM(Sales[Weight])",
-        "CALCULATE(SUM(Sales[Weight]))",
-        "[Amt]",
-        "[Lines]",
-    ]);
-    let more = *r.pick(&["", "", " && [Lines] > 1"]);
-    match r.below(8) {
-        4 => format!("(VAR me = {of} RETURN SUMX(FILTER({all}({k}), {of} {op} me{more}), {sum}))"),
-        5 => format!("(VAR me = {of} RETURN SUMX(FILTER({all}({k}), me {op} {of}), {of}))"),
-        6 => format!("(VAR me = {of} RETURN COUNTROWS(FILTER({all}({k}), {of} {op} me{more})))"),
-        0 => format!("(VAR t = {table} RETURN RANKX(t, {of}{how}))"),
-        1 => format!("(VAR me = {of} RETURN COUNTROWS(FILTER({all}({k}), {of} > me)) + 1)"),
-        2 => format!("IF(NOT ISBLANK({of}), RANKX({table}, {of}{how}))"),
-        _ => format!("RANKX({table}, {of}{how})"),
-    }
-}
-
-/// Ranks among kept members, by one of the columns or two.
-fn query_ranks(r: &mut Draw) -> Part {
-    let mut by = vec![*r.pick(&["Prod[Name]", "Prod[Id]", "Sales[Tag]", "Cal[Month]", "Cat[Name]"])];
-    if r.chance(40) {
-        let more = *r.pick(&["Cal[Year]", "Cat[Rank]", "Sales[Qty]"]);
-        by.push(more);
-    }
-    let by = by.join(", ");
-    let slicer = match r.below(5) {
-        0 => "TREATAS({2021}, Cal[Year]), ".to_string(),
-        1 => format!(
-            "TREATAS({{{}, {}}}, Prod[Name]), ",
-            text_literal(r),
-            text_literal(r)
-        ),
-        _ => String::new(),
-    };
-    let one = |r: &mut Draw| Part::leaf(Kind::Number, rank_among_kept(r));
-    let values = Part::list(1, vec![item(0, one(r)), item(1, one(r))]);
-    Part::new(
-        Kind::Query,
-        &format!("EVALUATE SUMMARIZECOLUMNS({by}, {slicer}$) ORDER BY {by}"),
-        vec![values],
-    )
-}
-
-/// A visual of such measures, by month, year or day and by another column.
-fn query_upto(r: &mut Draw) -> Part {
-    let mut by = vec![*r.pick(&[
-        "Cal[Month]",
-        "Cal[Month]",
-        "Cal[Year]",
-        "Cal[Date]",
-        "Prod[Name]",
-        "Prod[Id]",
-    ])];
-    if r.chance(50) {
-        let more = *r.pick(&[
-            "Prod[Name]",
-            "Sales[Tag]",
-            "Cat[Name]",
-            "Cal[Year]",
-            "Prod[Price]",
-        ]);
-        if !by.contains(&more) {
-            by.push(more);
-        }
-    }
-    let by = by.join(", ");
-    let slicer = match r.below(6) {
-        0 => "TREATAS({2021}, Cal[Year]), ".to_string(),
-        1 => "FILTER(KEEPFILTERS(VALUES(Cal[Date])), Cal[Date] >= DATE(2021, 2, 1)), ".into(),
-        2 => format!(
-            "TREATAS({{{}, {}}}, Prod[Name]), ",
-            text_literal(r),
-            text_literal(r)
-        ),
-        _ => String::new(),
-    };
-    let one = |r: &mut Draw| Part::leaf(Kind::Number, upto(r));
-    let values = Part::list(
-        1,
-        vec![
-            item(0, one(r)),
-            item(1, one(r)),
-            item(2, Part::leaf(Kind::Number, "[Units]")),
-        ],
-    );
-    Part::new(
-        Kind::Query,
-        &format!("EVALUATE SUMMARIZECOLUMNS({by}, {slicer}$) ORDER BY {by}"),
-        vec![values],
-    )
 }
 
 /// The periods, the conditions up to a value of the cell and the ranks of the other comparisons, over calendars

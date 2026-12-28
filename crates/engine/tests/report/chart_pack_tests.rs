@@ -580,6 +580,7 @@ fn ink_cases(
 ) -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     let lines = json!({"gridColor": "#AB0001", "gridWidth": 2, "gridStyle": "dashed", "axisColor": "#AB0002",
                        "plotColor": "#AB0003", "plotTransparency": 40});
+    let border = |c: &str| json!({"outlineShow": true, "outlineColor": c, "outlineWidth": 2.5});
     let mut out = Vec::new();
     for (name, from, options) in [
         (
@@ -619,6 +620,15 @@ fn ink_cases(
             "venn_matrix",
             json!({"comboColor": "#AB000F", "emptyDotColor": "#AB0010"}),
         ),
+        ("outline_org", "org_toggled", border("#AB0011")),
+        (
+            "outline_org_minimal",
+            "org_left_to_right_slots_minimal",
+            border("#AB0012"),
+        ),
+        ("outline_venn", "venn_three", border("#AB0015")),
+        ("outline_venn_matrix", "venn_matrix", border("#AB0016")),
+        ("outline_sankey", "sankey_basic", border("#AB0017")),
     ] {
         if let Some((_, kind, input, w, h)) = base.iter().find(|c| c.0 == from) {
             let mut input = input.clone();
@@ -3311,7 +3321,7 @@ fn the_packaged_visuals_run_under_node() {
             "rects": 5, "targets": 4, "role": "listbox", "label": "Label: B, Id: b, Parent: a, Value: 2",
             "tip": ["show", 4], "selected": ["b|a|B"], "dimmed": 3, "menu": "b|a|B",
             "toggle": ["button", "true", "Collapse A"], "persisted": "[\"a\"]", "after_toggle": 2,
-            "contrast": "#FFFF00", "cards": ["nodes", "tree", "links", "labels", "style"],
+            "contrast": "#FFFF00", "cards": ["nodes", "tree", "links", "labels", "outline", "style"],
             "images": [["data:image/png;base64,iVBORw0KGgo=", "circle(50%)", "true"]], "avatars": 3,
             // a tree larger than the visual: two labelled bars, no button at the start
             "bars": [["vertical", "Move the tree up or down"], ["horizontal", "Move the tree sideways"]],
@@ -3329,7 +3339,7 @@ fn the_packaged_visuals_run_under_node() {
             "rects": 3, "targets": 5, "role": "listbox", "label": "Set: Q, Items: 2",
             "tip": ["show", 2], "selected": ["2|Q", "3|Q"], "dimmed": 4, "menu": "2|Q",
             "region": "Region: P ∩ Q, Items: 1",
-            "contrast": "#FFFF00", "cards": ["sets", "labels", "legend", "style"]
+            "contrast": "#FFFF00", "cards": ["sets", "labels", "legend", "outline", "style"]
         },
         "mekko": {
             "landing": "BIcraft Marimekko|Add fields to Category and Value to draw this visual.",
@@ -3353,7 +3363,7 @@ fn the_packaged_visuals_run_under_node() {
             "tip": ["show", 3], "selected": ["a|b", "b|c"], "dimmed": 3, "menu": "a|b",
             "link": ["From: a, To: b, Flow: 1", 34], "link_selected": ["a|b"],
             "swatches": [["a", "sourceFill", "a|b"], ["b", "destinationFill", "a|b"], ["c", "destinationFill", "a|c"]],
-            "contrast": "#FFFF00", "cards": ["nodes", "colors", "links", "labels", "style"]
+            "contrast": "#FFFF00", "cards": ["nodes", "colors", "links", "labels", "outline", "style"]
         },
         "scatter": {
             "landing": "BIcraft Scatter+|Add fields to Details, X axis and Y axis to draw this visual.",
@@ -4208,6 +4218,11 @@ fn each_pack_ink_changes_the_drawing() {
         ("org_inks_minimal", "org_left_to_right_slots_minimal"),
         ("calendar_inks", "calendar_year"),
         ("venn_inks", "venn_matrix"),
+        ("outline_org", "org_toggled"),
+        ("outline_org_minimal", "org_left_to_right_slots_minimal"),
+        ("outline_venn", "venn_three"),
+        ("outline_venn_matrix", "venn_matrix"),
+        ("outline_sankey", "sankey_basic"),
     ] {
         let (after, before) = (find_case(ink), find_case(from));
         let (drawn, plain) = (draw(&after), draw(&before));

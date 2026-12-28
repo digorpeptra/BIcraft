@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use super::super::store::ColData;
 use super::once::once_hits;
+use super::storage::cells::periods::upto::upto_hits;
 use super::storage::running::{running_hits, set_running_off};
 use super::storage::{set_dense_distinct_limit, set_histogram_limit};
 use super::storage_tests::{evaluate, same};
@@ -519,7 +520,7 @@ fn running_totals_take_the_paths() {
     let once = [
         "FILTER(ALL(D[Day]), D[Day] <= MAX(D[Day]))",
         "FILTER(ALL(D), YEAR(D[Day]) = YEAR(MAX(D[Day])) && D[Day] <= MAX(D[Day]))",
-        "FILTER(ALL(D[Day], D[Month]), D[Day] <= MAX(D[Day]))",
+        "FILTER(ALL(D[Day], D[Month]), YEAR(D[Day]) <= YEAR(MAX(D[Day])) && D[Day] <= MAX(D[Day]))",
     ];
     for t in once {
         let q = format!(
@@ -532,6 +533,12 @@ fn running_totals_take_the_paths() {
         // (cold and warm; a value per part and cell, not per row)
         assert!(cells > 0 && cells < 200, "{cells} evaluations: {q}");
     }
+    // comparisons of the columns alone are read for all the cells at once (`preview_eval_upto.rs`)
+    let q = "DEFINE MEASURE F[M] = CALCULATE(COUNTROWS(F), FILTER(ALL(D[Day], D[Month]), D[Day] <= MAX(D[Day]))) \
+             EVALUATE SUMMARIZECOLUMNS(D[Month], \"m\", [M])";
+    let before = upto_hits();
+    check(&mut s, q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    assert!(upto_hits() > before, "cell by cell: {q}");
 }
 
 /// `CALCULATE` under `ALLSELECTED` of every column the rows filter has one value, whatever the row,

@@ -10,14 +10,25 @@
 //!
 //! Role: index column (fast-path)
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 /// Ids a table always has an entry for each of, held or not.
 const NEAR_IDS: usize = 1 << 20;
 
 /// Ids for each one held from which they are far apart.
 const FAR: usize = 16;
 
+/// Ids from which every thread writes the table.
+const MANY: usize = if cfg!(test) { 1 << 8 } else { 1 << 20 };
+
+/// Ids a thread writes at once.
+const SHARE: usize = if cfg!(test) { 1 << 6 } else { 1 << 16 };
+
 /// Ids of a bucket looked at one after the other; in a longer one they are searched by halves.
 const FEW: usize = 8;
+
+/// Entries of a table that stays in the nearest cache: reading them costs less than computing the codes.
+const NEAR_CODES: usize = if cfg!(test) { 0 } else { 1 << 12 };
 
 /// Which ids are held, in its own allocation: a table is part of every column, few have one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,11 +42,56 @@ struct Far {
 }
 
 impl Far {
+    /// What the bucket of an id takes of it, for `ids` of them up to `max`: about as many buckets as ids, a quarter of
+    /// them for millions, whose buckets would take as much memory as they do.
+    fn shift(ids: usize, max: u32) -> u32 {
+        let bits = u32::BITS - max.leading_zeros();
+        let wanted = ids.next_power_of_two().trailing_zeros();
+        let wanted = if ids >= MANY {
+            wanted.saturating_sub(2)
+        } else {
+            wanted
+        };
+        bits.saturating_sub(wanted).min(31)
+    }
+
+    /// The distinct ids `ids`, in ascending order.
+    fn of_ascending(ids: Vec<u32>) -> Far {
+        let max = ids.last().copied().unwrap_or(0);
+        let shift = Self::shift(ids.len(), max);
+        let buckets = ((max >> shift) as usize).saturating_add(2);
+        let starts = crate::pool::filled(buckets, |from, out: &mut [u32]| {
+            let below = |id: &u32, bucket: usize| ((*id >> shift) as usize) < bucket;
+            let mut at = ids.partition_point(|id| below(id, from));
+            for (start, bucket) in out.iter_mut().zip(from..) {
+                while ids.get(at).is_some_and(|id| below(id, bucket)) {
+                    at = at.saturating_add(1);
+                }
+                *start = u32::try_from(at).unwrap_or(u32::MAX);
+            }
+        });
+        Far {
+            ids: ids.into_boxed_slice(),
+            starts: starts.into_boxed_slice(),
+            shift,
+        }
+    }
+
     /// The distinct ids `ids`, the largest `max`, and the position each had among them.
     fn new(ids: &[u32], max: u32) -> (Far, Vec<u32>) {
-        let bits = u32::BITS - max.leading_zeros();
-        let wanted = ids.len().next_power_of_two().trailing_zeros();
-        let shift = bits.saturating_sub(wanted).min(31);
+        if ids.len() >= MANY {
+            let mut dealt: Vec<u64> = (0u64..)
+                .zip(ids)
+                .map(|(k, id)| u64::from(*id) << 32 | k)
+                .collect();
+            crate::pool::sort(&mut dealt);
+            let ascending = dealt.iter().map(|d| (d >> 32) as u32).collect();
+            return (
+                Self::of_ascending(ascending),
+                dealt.into_iter().map(|d| d as u32).collect(),
+            );
+        }
+        let shift = Self::shift(ids.len(), max);
         // (each one's bucket is counted, then the ids are dealt to them: a pass each)
         let mut starts = vec![0u32; ((max >> shift) as usize).saturating_add(2)];
         for id in ids {
@@ -98,6 +154,23 @@ impl Far {
     }
 }
 
+/// The codes of `len` places, that of each of `ids` given by `code`, written by every thread: millions of ids in
+/// no order wait for the memory at each, which the threads do at once. `None`: no pool.
+fn written_by_all(ids: &[u32], len: usize, code: &(impl Fn(usize, u32) -> u32 + Sync)) -> Option<Vec<u32>> {
+    let places: Vec<AtomicU32> = std::iter::repeat_with(AtomicU32::default).take(len).collect();
+    crate::pool::map(ids.len().div_ceil(SHARE), |s| {
+        let from = s.saturating_mul(SHARE);
+        let share = ids.get(from..).unwrap_or_default();
+        for (k, id) in (from..).zip(share.iter().take(SHARE)) {
+            if let Some(place) = places.get(*id as usize) {
+                place.store(code(k, *id), Ordering::Relaxed);
+            }
+        }
+    })?;
+    let read = |at: usize| places.get(at).map_or(0, |p| p.load(Ordering::Relaxed));
+    Some(crate::pool::table(len, read))
+}
+
 /// The code of each data id (see the module documentation).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IdTable {
@@ -105,12 +178,21 @@ pub struct IdTable {
     codes: Box<[u32]>,
     /// `None`: an id is its own place.
     held: Option<Box<Far>>,
+    /// `k` when the code of every id is what it is above `k` (0 up to it): a dictionary whose values are
+    /// all used. No entry has to be read then.
+    above: Option<u32>,
 }
 
 impl From<Vec<u32>> for IdTable {
     /// The code of each id, one entry for each.
     fn from(codes: Vec<u32>) -> IdTable {
+        let zeros = codes.iter().take_while(|c| **c == 0).count();
+        let follow = codes.iter().skip(zeros).zip(1u32..).all(|(c, k)| *c == k);
         IdTable {
+            above: u32::try_from(zeros)
+                .ok()
+                .and_then(|z| z.checked_sub(1))
+                .filter(|_| follow && zeros < codes.len() && codes.len() > NEAR_CODES),
             codes: codes.into_boxed_slice(),
             held: None,
         }
@@ -118,11 +200,62 @@ impl From<Vec<u32>> for IdTable {
 }
 
 impl IdTable {
+    /// The table of the ids below `len`, the code of each what it is above `below`, 0 up to it: written by every
+    /// thread, where [`IdTable::from`] writes and reads one entry after the other.
+    pub fn following(below: u32, len: usize) -> IdTable {
+        let codes = crate::pool::filled(len, |from, out: &mut [u32]| {
+            for (code, id) in out.iter_mut().zip(from..) {
+                *code = u32::try_from(id).unwrap_or(u32::MAX).saturating_sub(below);
+            }
+        });
+        let told = len > NEAR_CODES && len > (below as usize).saturating_add(1);
+        IdTable {
+            above: told.then_some(below),
+            codes: codes.into_boxed_slice(),
+            held: None,
+        }
+    }
+
+    /// Whether the table of `ids` distinct ids up to `max` numbers those held, not every one.
+    pub(crate) fn is_for_far(max: u32, ids: usize) -> bool {
+        let len = (max as usize).saturating_add(1);
+        len > NEAR_IDS && len / FAR > ids
+    }
+
+    /// [`IdTable::new`] of ids far apart, in ascending order, `codes` having 0, then that of each.
+    pub(crate) fn of_ascending(ids: Vec<u32>, codes: Vec<u32>) -> IdTable {
+        IdTable {
+            codes: codes.into_boxed_slice(),
+            held: Some(Box::new(Far::of_ascending(ids))),
+            above: None,
+        }
+    }
+
+    /// The table with an entry for each id up to `max`: `codes` are those of `ids`, in ascending order.
+    pub(crate) fn of_every((ids, codes): (&[u32], &[u32]), max: u32) -> IdTable {
+        let len = (max as usize).saturating_add(1);
+        let table = crate::pool::filled(len, |from, out: &mut [u32]| {
+            let first = ids.partition_point(|id| (*id as usize) < from);
+            for (id, code) in ids.iter().zip(codes).skip(first) {
+                match out.get_mut((*id as usize).wrapping_sub(from)) {
+                    Some(o) => *o = *code,
+                    None => break,
+                }
+            }
+        });
+        table.into()
+    }
+
     /// The table of the distinct data ids `ids`, `code` giving the code of the `k`-th one; any other
     /// id has code 0.
-    pub fn new(ids: &[u32], code: impl Fn(usize, u32) -> u32) -> IdTable {
+    pub fn new(ids: &[u32], code: impl Fn(usize, u32) -> u32 + Sync) -> IdTable {
         let len = ids.iter().max().map_or(0, |m| *m as usize).saturating_add(1);
-        if len <= NEAR_IDS || len / FAR <= ids.len() {
+        if !Self::is_for_far((len - 1) as u32, ids.len()) {
+            if ids.len() >= MANY
+                && let Some(codes) = written_by_all(ids, len, &code)
+            {
+                return codes.into();
+            }
             let mut codes = vec![0u32; len];
             for (k, id) in ids.iter().enumerate() {
                 if let Some(c) = codes.get_mut(*id as usize) {
@@ -137,6 +270,7 @@ impl IdTable {
         IdTable {
             codes: codes.collect(),
             held: Some(Box::new(far)),
+            above: None,
         }
     }
 
@@ -176,6 +310,15 @@ impl IdTable {
 
     /// Each place's code, in place of it.
     pub(crate) fn codes_at(&self, places: &mut [u32]) {
+        // (each id is its own place then)
+        if let Some(k) = self.above {
+            // (an id past the table is no value's)
+            let last = u32::try_from(self.codes.len()).unwrap_or(u32::MAX);
+            for p in places {
+                *p = if *p < last { p.saturating_sub(k) } else { 0 };
+            }
+            return;
+        }
         for p in places {
             *p = self.codes.get(*p as usize).copied().unwrap_or(0);
         }

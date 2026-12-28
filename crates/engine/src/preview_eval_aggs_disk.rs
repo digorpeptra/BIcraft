@@ -10,24 +10,31 @@
 //! allocated, every column must exist in the model with the dictionary size it was built with,
 //! the finest aggregation's rows must add up to the fact's, and a CRC-32 of the whole file must
 //! match. Any mismatch drops the file's content (the aggregations are then built again).
+//!
+//! It begins with the files the data came from: it goes once one of them has ([`crate::kept_here`]), and those of what
+//! the same files held before go when it is written.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::super::super::super::crc_file::{In, Out};
+use super::super::super::super::crc_file::{In, Out, with_its_crc};
 use super::super::super::super::store::ColData;
 use super::super::super::ColId;
 use super::{AggTable, DistAgg, Grain, GrainSet, ReuseKey, SumVals, Sums, ValAgg, ValHist};
+use crate::Session;
+use crate::kept_here::{Home, Kind, came_from, owner_only, private, used};
 
 /// The file's first bytes.
-const MAGIC: &[u8; 8] = b"BCAGGS\x00\x02";
-/// Most bytes of the cache folder; the least recently used files go first beyond it.
-const DEFAULT_MAX_BYTES: u64 = 8 << 30;
+const MAGIC: &[u8; 8] = b"BCAGGS\x00\x03";
+/// Longest text of the head of a file, and most of them.
+const MAX_FROM: usize = 1 << 16;
+const MAX_FILES: usize = 16;
 
+#[cfg(test)]
 thread_local! {
-    /// Tests: the cache folder for this thread (`None`: none, the default under `cfg(test)`).
+    /// Tests: the cache folder for this thread (`None`: the session's).
     static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -51,29 +58,13 @@ pub(crate) fn test_identity() -> Option<u64> {
     TEST_IDENTITY.with(std::cell::Cell::get)
 }
 
-/// The cache folder: `BICRAFT_AGG_CACHE` (`off` / `0`: none), else
-/// `%LOCALAPPDATA%\bicraft\aggregations` on Windows, `~/Library/Caches/BIcraft/aggregations` on
-/// macOS, `$XDG_CACHE_HOME/bicraft/aggregations` (else `~/.cache/bicraft/aggregations`) elsewhere.
-/// Tests use their own folder or none.
-pub(in crate::preview) fn dir() -> Option<PathBuf> {
-    if cfg!(test) {
-        return TEST_DIR.with(|d| d.borrow().clone());
+/// The folder of session `s`; `None`: they are not kept.
+pub(in crate::preview) fn dir(s: &Session) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(d) = TEST_DIR.with(|d| d.borrow().clone()) {
+        return Some(d);
     }
-    if let Some(v) = bicraft_env::var_os("BICRAFT_AGG_CACHE").filter(|v| !v.is_empty()) {
-        let off = v
-            .to_str()
-            .is_some_and(|t| matches!(t.trim(), "0" | "off" | "false" | "OFF" | "FALSE"));
-        return (!off).then(|| PathBuf::from(v));
-    }
-    bicraft_env::app_dir(bicraft_env::Folder::Cache).map(|b| b.join("aggregations"))
-}
-
-/// Most bytes of the cache folder (`BICRAFT_AGG_CACHE_MAX_MB`, default 8 GiB).
-fn max_bytes() -> u64 {
-    bicraft_env::var("BICRAFT_AGG_CACHE_MAX_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(DEFAULT_MAX_BYTES, |mb| mb.saturating_mul(1 << 20))
+    s.kept_home().dir(Kind::Aggregations)
 }
 
 /// The file of a fact's aggregations: its name is a hash of the data's identity, the model's
@@ -93,12 +84,62 @@ pub(in crate::preview) fn file(dir: &Path, data: u64, model_hash: u64, fact: &st
         h2.update(part);
         h2.update(&[0xfe]);
     }
-    dir.join(format!(
-        "{:08x}{:08x}{:016x}.aggs",
-        h.finalize(),
-        h2.finalize(),
-        data
-    ))
+    let name = format!("{:08x}{:08x}{:016x}", h.finalize(), h2.finalize(), data);
+    Kind::Aggregations.file(dir, &name)
+}
+
+/// The file of a fact's aggregations, and what writing it takes.
+#[derive(Debug, Clone)]
+pub(in crate::preview) struct Place {
+    pub path: PathBuf,
+    home: Home,
+    /// The files the data came from ([`came_from`]).
+    from: Vec<String>,
+}
+
+impl Place {
+    /// The place of `fact` in `dir`: see [`file`].
+    pub fn of(s: &Session, dir: &Path, data: u64, model_hash: u64, fact: &str) -> Self {
+        Self {
+            path: file(dir, data, model_hash, fact),
+            home: s.kept_home(),
+            from: came_from(s),
+        }
+    }
+
+    /// Removes what was kept of other data of the same files: they were saved or refreshed since.
+    fn drop_outdated(&self) {
+        // (the name ends with the data's identity)
+        let data = |p: &Path| Some(p.file_stem()?.to_str()?.get(16..)?.to_string());
+        let (Some(dir), false) = (self.path.parent(), self.from.is_empty()) else {
+            return;
+        };
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.extension() == self.path.extension()
+                && data(&p) != data(&self.path)
+                && sources_of(&p).is_some_and(|f| f == self.from)
+            {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// The files the data of the file at `path` came from; `None` when it is not one of this form.
+pub(crate) fn sources_of(path: &Path) -> Option<Vec<String>> {
+    let f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut r = In::new(std::io::BufReader::new(f), len, MAX_FROM);
+    read_from(&mut r)
+}
+
+fn read_from(r: &mut In<impl Read>) -> Option<Vec<String>> {
+    if r.array::<8>()? != *MAGIC {
+        return None;
+    }
+    let n = r.count(8).filter(|n| *n <= MAX_FILES)?;
+    (0..n).map(|_| r.str()).collect()
 }
 
 /// A column's model names (table, column).
@@ -110,36 +151,57 @@ pub(in crate::preview) type Resolve<'r> = dyn FnMut(&str, &str) -> Option<(ColId
 /// Writes the aggregations of a fact of `fact_rows` rows to `path` (through a temporary file),
 /// then keeps the folder within its size. Errors leave no file behind.
 pub(in crate::preview) fn save(
-    path: &Path,
+    place: &Place,
     fact_rows: usize,
     tables: &[(&ReuseKey, &AggTable)],
     names: &dyn Fn(ColId) -> Option<Names>,
 ) -> std::io::Result<()> {
-    let Some(folder) = path.parent() else {
-        return Err(std::io::Error::other("no folder"));
-    };
-    std::fs::create_dir_all(folder)?;
+    let path = &*place.path;
+    path.parent()
+        .and_then(|dir| place.home.ready(Kind::Aggregations, dir))
+        .ok_or_else(|| std::io::Error::other("no folder"))?;
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let r = write_file(&tmp, fact_rows, tables, names).and_then(|()| std::fs::rename(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    let r = write_file(&tmp, place, fact_rows, tables, names).and_then(|()| std::fs::rename(&tmp, path));
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     r?;
-    trim(folder, path);
+    place.drop_outdated();
+    place.home.tidy(Kind::Aggregations, path);
     Ok(())
 }
 
 fn write_file(
     path: &Path,
+    place: &Place,
     fact_rows: usize,
     tables: &[(&ReuseKey, &AggTable)],
     names: &dyn Fn(ColId) -> Option<Names>,
 ) -> std::io::Result<()> {
-    let f = std::fs::File::create(path)?;
-    // the folder is trimmed after the file is written: no limit here
-    let mut w = Out::new(std::io::BufWriter::with_capacity(1 << 20, f), u64::MAX);
+    let f = std::io::BufWriter::with_capacity(1 << 20, owner_only().open(path)?);
+    let most = place.home.most(Kind::Aggregations);
+    let f = write_to(f, most, &place.from, fact_rows, tables, names)?;
+    f.into_inner().map_err(|e| e.into_error())?.sync_all()
+}
+
+fn write_to<W: Write>(
+    f: W,
+    most: u64,
+    from: &[String],
+    fact_rows: usize,
+    tables: &[(&ReuseKey, &AggTable)],
+    names: &dyn Fn(ColId) -> Option<Names>,
+) -> std::io::Result<W> {
+    let mut w = Out::new(f, most);
     let name = |c: ColId| names(c).ok_or_else(|| std::io::Error::other("unknown column"));
     w.bytes(MAGIC)?;
+    let named = from.len() <= MAX_FILES && from.iter().all(|f| f.len() <= MAX_FROM);
+    let from = if named { from } else { &[] };
+    w.u64(from.len() as u64)?;
+    for f in from {
+        w.str(f)?;
+    }
     w.u64(fact_rows as u64)?;
     w.u64(tables.len() as u64)?;
     for (key, t) in tables {
@@ -254,48 +316,7 @@ fn write_file(
         w.str(&t.from)?;
         w.u64(t.build_ms.to_bits())?;
     }
-    let f = w.finish()?.into_inner().map_err(|e| e.into_error())?;
-    f.sync_all()
-}
-
-/// Keeps the folder within [`max_bytes`]: the least recently used `.aggs` files go first (never
-/// `keep`), with temporary files a crashed writer left.
-fn trim(folder: &Path, keep: &Path) {
-    let Ok(rd) = std::fs::read_dir(folder) else {
-        return;
-    };
-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let p = e.path();
-            let m = e.metadata().ok()?;
-            let ext = p.extension()?.to_str()?.to_string();
-            if !m.is_file() || (ext != "aggs" && !ext.starts_with("tmp")) {
-                return None;
-            }
-            let t = m.modified().unwrap_or(std::time::UNIX_EPOCH);
-            Some((t, m.len(), p))
-        })
-        .collect();
-    let mut total: u64 = files.iter().map(|f| f.1).fold(0, u64::saturating_add);
-    let max = max_bytes();
-    files.sort();
-    let old = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(24 * 3600))
-        .unwrap_or(std::time::UNIX_EPOCH);
-    for (t, len, p) in files {
-        if p == keep {
-            continue;
-        }
-        let stale_tmp = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.starts_with("tmp"))
-            && t < old;
-        if (total > max || stale_tmp) && std::fs::remove_file(&p).is_ok() {
-            total = total.saturating_sub(len);
-        }
-    }
+    w.finish()
 }
 
 impl<W: Write> Out<W> {
@@ -339,6 +360,10 @@ pub(in crate::preview) fn load(
     fact_rows: usize,
     resolve: &mut Resolve<'_>,
 ) -> Option<Vec<(ReuseKey, AggTable)>> {
+    // a folder others may write in could hold sums no session of this user made
+    if !private(path.parent()?) {
+        return None;
+    }
     let f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let mut r = In::new(std::io::BufReader::with_capacity(1 << 20, f), len, MAX_STR);
@@ -347,10 +372,7 @@ pub(in crate::preview) fn load(
         let _ = std::fs::remove_file(path);
         return None;
     }
-    // used now: the folder's trimming keeps it longest
-    if let Ok(f) = std::fs::File::options().append(true).open(path) {
-        let _ = f.set_modified(std::time::SystemTime::now());
-    }
+    used(path);
     got
 }
 
@@ -359,13 +381,13 @@ fn read_file(
     fact_rows: usize,
     resolve: &mut Resolve<'_>,
 ) -> Option<Vec<(ReuseKey, AggTable)>> {
-    let mut magic = [0u8; 8];
-    r.bytes(&mut magic)?;
-    if &magic != MAGIC || r.usize()? != fact_rows {
+    read_from(r)?;
+    if r.usize()? != fact_rows {
         return None;
     }
     let n = r.count(1)?;
-    let mut out = Vec::with_capacity(n);
+    // (a table takes far more room than the byte a count that lies has for it: grown as they are read)
+    let mut out = Vec::new();
     for _ in 0..n {
         let mut set = GrainSet::new();
         for _ in 0..r.count(1)? {
@@ -396,7 +418,8 @@ fn read_file(
             if data.values.len() != card {
                 return None;
             }
-            let classes = r.usize()?;
+            // (whoever reads the aggregation makes room for each class)
+            let classes = r.usize().filter(|k| *k <= card.max(1))?;
             let class = r.u32s()?;
             if class.len() != card || class.iter().any(|k| *k as usize >= classes.max(1)) {
                 return None;
@@ -599,6 +622,49 @@ fn read_file(
     Some(out)
 }
 
+/// The rows of the fact [`fuzz`] reads aggregations of.
+const FUZZED_ROWS: usize = 1_000;
+
+/// The columns of that fact: a key of 5 values, one of 70, and whole numbers.
+fn fuzzed() -> Vec<(&'static str, Arc<ColData>)> {
+    let column = |n: i64| {
+        let of = |i: i64| bicraft_vertipaq::CellValue::Int(i % n);
+        ColData::from_kept((0..FUZZED_ROWS as i64).map(of).collect()).ok()
+    };
+    [("few", 5), ("many", 70), ("amount", 90)]
+        .into_iter()
+        .filter_map(|(name, n)| Some((name, Arc::new(column(n)?))))
+        .collect()
+}
+
+/// The fuzzers' entry ([`crate::fuzz`]): `data` as a file, as it is and with the CRC-32 it should have.
+pub(crate) fn fuzz(data: &[u8]) {
+    let columns = fuzzed();
+    let mut resolve = |t: &str, c: &str| {
+        let i = columns.iter().position(|(name, _)| t == "Fact" && *name == c)?;
+        Some((i, Arc::clone(&columns.get(i)?.1)))
+    };
+    let names = |c: ColId| Some(("Fact".to_string(), columns.get(c)?.0.to_string()));
+    for bytes in [data, &with_its_crc(data)] {
+        let mut read = |bytes: &[u8]| {
+            let mut r = In::new(bytes, bytes.len() as u64, MAX_STR);
+            read_file(&mut r, FUZZED_ROWS, &mut resolve).filter(|_| r.ends_well())
+        };
+        let Some(tables) = read(bytes) else { continue };
+        for (_, t) in &tables {
+            assert!(t.grain.iter().all(|g| g.classes <= g.data.values.len().max(1)));
+            assert!(t.keys.iter().all(|k| k.len() == t.rows()));
+        }
+        // written, it reads back as itself
+        let write = |tables: &[(ReuseKey, AggTable)]| {
+            let tables: Vec<_> = tables.iter().map(|(k, t)| (k, t)).collect();
+            write_to(Vec::new(), u64::MAX, &[], FUZZED_ROWS, &tables, &names).unwrap_or_default()
+        };
+        let written = write(&tables);
+        assert!(read(&written).is_some_and(|again| write(&again) == written));
+    }
+}
+
 /// Whether rows per code read back are well formed: one range per row, increasing codes of the
 /// dictionary (`card` codes), positive counts adding up to each row's fact rows.
 fn hist_holds(h: &ValHist, count: &[u64], card: usize) -> bool {
@@ -671,5 +737,135 @@ impl<R: Read> In<R> {
                 .map(|c| u64::from_le_bytes(*c))
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A file of two aggregations with every part one may have.
+    pub(crate) fn seed() -> Vec<u8> {
+        let columns = fuzzed();
+        let data = |c: ColId| Arc::clone(&columns[c].1);
+        let card = |c: ColId| data(c).values.len();
+        let grain = |c: ColId, classes: usize| Grain {
+            col: c,
+            label: format!("'Fact'[{}]", columns[c].0),
+            by: vec!["'Dim'[Group]".into()],
+            data: data(c),
+            class: Arc::new((0..card(c)).map(|i| (i % classes) as u32).collect()),
+            classes,
+            code_of: (classes == card(c)).then(|| (0..classes as u32).collect()),
+        };
+        let count = vec![400u64, 300, 200, 100];
+        let value = |wide: bool, hist: bool| ValAgg {
+            col: 2,
+            label: "'Fact'[amount]".into(),
+            data: data(2),
+            nonblank: vec![400, 299, 200, 0],
+            sums: Some(Sums {
+                currency: wide,
+                sums: match wide {
+                    true => SumVals::Wide(vec![1 << 90, -5, 0, i128::MIN]),
+                    false => SumVals::Narrow(vec![1, -5, 0, i64::MIN]),
+                },
+                counts: wide.then(|| vec![400, 298, 200, 0]),
+            }),
+            min: vec![1, 2, 3, 0],
+            max: vec![4, 5, 6, 0],
+            hist: hist.then(|| ValHist {
+                start: vec![0, 2, 3, 4, 5],
+                codes: vec![1, 4, 2, 3, 0],
+                rows: vec![300, 100, 300, 200, 100],
+            }),
+        };
+        let distinct = |when: Option<ColId>| {
+            let words = card(1).div_ceil(64);
+            DistAgg {
+                col: 1,
+                when,
+                label: "'Fact'[many]".into(),
+                data: data(1),
+                words,
+                bits: vec![0x5a; 4 * words],
+            }
+        };
+        let table = |grain: Vec<Grain>, v: ValAgg, d: Vec<DistAgg>| AggTable {
+            keys: grain.iter().map(|_| vec![0, 1, 2, 0]).collect(),
+            grain,
+            count: count.clone(),
+            spread: v.hist.iter().map(|_| v.col).collect(),
+            values: vec![v],
+            when: d.iter().filter_map(|d| d.when.map(|w| (d.col, w))).collect(),
+            distinct: d,
+            from: "the fact".into(),
+            build_ms: 1.5,
+            id: 0,
+        };
+        let tables = [
+            table(
+                vec![grain(0, card(0)), grain(1, 3)],
+                value(true, true),
+                vec![distinct(None), distinct(Some(2))],
+            ),
+            table(vec![grain(1, card(1))], value(false, false), Vec::new()),
+        ];
+        let key = |t: &AggTable| -> ReuseKey {
+            let grain = t.grain.iter().map(|g| (g.col, BTreeSet::from([g.col]))).collect();
+            let distinct = t
+                .distinct
+                .iter()
+                .filter(|d| d.when.is_none())
+                .map(|d| d.col)
+                .collect();
+            (
+                String::new(),
+                grain,
+                t.values.iter().map(|v| v.col).collect(),
+                distinct,
+            )
+        };
+        let keys = tables.each_ref().map(key);
+        let kept: Vec<_> = keys.iter().zip(&tables).collect();
+        let names = |c: ColId| Some(("Fact".to_string(), columns[c].0.to_string()));
+        write_to(Vec::new(), u64::MAX, &[], FUZZED_ROWS, &kept, &names).unwrap()
+    }
+
+    fn read(bytes: &[u8], len: u64) -> Option<usize> {
+        let columns = fuzzed();
+        let mut resolve = |_: &str, c: &str| {
+            let i = columns.iter().position(|(name, _)| *name == c)?;
+            Some((i, Arc::clone(&columns[i].1)))
+        };
+        let mut r = In::new(bytes, len, MAX_STR);
+        let tables = read_file(&mut r, FUZZED_ROWS, &mut resolve)?;
+        r.ends_well().then_some(tables.len())
+    }
+
+    /// How many aggregations a large file says it has is a number of eight bytes: one that lies takes no memory for
+    /// aggregations that are not there.
+    #[test]
+    fn a_count_that_lies_makes_no_room() {
+        let mut file = MAGIC.to_vec();
+        for n in [0, FUZZED_ROWS as u64, 1 << 40] {
+            file.extend_from_slice(&n.to_le_bytes());
+        }
+        assert_eq!(read(&file, 1 << 41), None);
+    }
+
+    /// The classes of a grain are at most the values of its column, whatever the file says: who reads the aggregation
+    /// makes room for each.
+    #[test]
+    fn classes_no_value_has_are_refused() {
+        let good = seed();
+        assert_eq!(read(&good, good.len() as u64), Some(2));
+        // (the grain of three classes: its number of values, then theirs)
+        let said = [71u64, 3].map(u64::to_le_bytes).concat();
+        let at = good.windows(16).position(|w| w == said).unwrap() + 8;
+        let mut lying = good.clone();
+        lying[at..at + 8].copy_from_slice(&(1u64 << 60).to_le_bytes());
+        let lying = with_its_crc(&lying);
+        assert_eq!(read(&lying, lying.len() as u64), None);
     }
 }

@@ -20,11 +20,12 @@
 //!   holding it.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Weak};
 
 use bicraft_vertipaq::CellValue;
 
-use super::super::store::{CodeIndex, ColData};
+use super::super::store::{CodeIndex, ColData, Kinds};
 use super::{ColId, Engine, Fail, Key, NONE, V};
 
 /// Most entries kept (an entry is a few small vectors; the bound only stops pathological growth,
@@ -38,7 +39,7 @@ pub(in crate::preview) struct RelIndexes {
     key: Option<(u64, u64)>,
     /// (source column, target column, keys compared as `=` does and not as stored) → the code map from
     /// source to target.
-    maps: HashMap<(Of, Of, bool), MapEntry>,
+    maps: HashMap<MapKey, MapEntry>,
     /// Column → some row holds the blank code (with the column when its address tells it).
     blank_codes: HashMap<Of, (Option<Arc<ColData>>, bool)>,
     /// (many side, one side) of a relationship between columns of the backup → whether some row of
@@ -47,6 +48,8 @@ pub(in crate::preview) struct RelIndexes {
     orphans: HashMap<(u64, u64), (Option<String>, bool)>,
     /// One step per map read: the least recently used go first ([`RelIndexes::trim`]).
     tick: u64,
+    /// One step per change of what is held ([`RelIndexes::version`]).
+    changes: u64,
     /// Tests: code maps built.
     #[cfg(test)]
     pub(in crate::preview) builds: u64,
@@ -74,9 +77,12 @@ impl Of {
     }
 }
 
+/// (source column, target column, keys compared as `=` does).
+type MapKey = (Of, Of, bool);
+
 struct MapEntry {
     /// The columns told by their address.
-    _held: [Option<Arc<ColData>>; 2],
+    held: [Option<Arc<ColData>>; 2],
     culture: Option<String>,
     map: Arc<Vec<u32>>,
     /// Some non-blank source code maps to no target code.
@@ -90,9 +96,136 @@ pub(super) struct RelMap {
     pub(super) unmatched: bool,
 }
 
+/// The relationship indexes of a state as those of another one start from them (`preview_fork.rs`), all of it
+/// held weakly: it keeps neither a map nor a column alive.
+#[derive(Default)]
+pub(in crate::preview) struct RelSeed {
+    key: Option<(u64, u64)>,
+    maps: Vec<MapSeed>,
+    blank_codes: Vec<(Of, Weakly, bool)>,
+    orphans: HashMap<(u64, u64), (Option<String>, bool)>,
+}
+
+/// A [`MapEntry`] and its key, held weakly.
+struct MapSeed {
+    key: MapKey,
+    held: [Weakly; 2],
+    culture: Option<String>,
+    map: Weak<Vec<u32>>,
+    unmatched: bool,
+}
+
+/// A column an entry may hold ([`Of::hold`]).
+type Weakly = Option<Weak<ColData>>;
+
+/// The column of `w` for an entry to hold (`Err`: it is gone, and the entry with it).
+fn held(w: &Weakly) -> Result<Option<Arc<ColData>>, ()> {
+    w.as_ref().map(|w| w.upgrade().ok_or(())).transpose()
+}
+
+impl RelSeed {
+    /// The indexes a state starts with: what is still held somewhere.
+    pub(in crate::preview) fn start(&self) -> RelIndexes {
+        let map = |m: &MapSeed| {
+            let [src, dst] = &m.held;
+            let entry = MapEntry {
+                held: [held(src).ok()?, held(dst).ok()?],
+                culture: m.culture.clone(),
+                map: m.map.upgrade()?,
+                unmatched: m.unmatched,
+                used: 0,
+            };
+            Some((m.key, entry))
+        };
+        let blank = |(of, c, b): &(Of, Weakly, bool)| Some((*of, (held(c).ok()?, *b)));
+        RelIndexes {
+            key: self.key,
+            maps: self.maps.iter().filter_map(map).collect(),
+            blank_codes: self.blank_codes.iter().filter_map(blank).collect(),
+            orphans: self.orphans.clone(),
+            ..RelIndexes::default()
+        }
+    }
+}
+
 impl RelIndexes {
+    /// What the indexes of another state of the same data start from.
+    pub(in crate::preview) fn seed(&self) -> RelSeed {
+        let weakly = |c: &Option<Arc<ColData>>| c.as_ref().map(Arc::downgrade);
+        let map = |(k, e): (&MapKey, &MapEntry)| {
+            let [src, dst] = &e.held;
+            MapSeed {
+                key: *k,
+                held: [weakly(src), weakly(dst)],
+                culture: e.culture.clone(),
+                map: Arc::downgrade(&e.map),
+                unmatched: e.unmatched,
+            }
+        };
+        let blank_codes = self.blank_codes.iter();
+        RelSeed {
+            key: self.key,
+            maps: self.maps.iter().map(map).collect(),
+            blank_codes: blank_codes.map(|(of, (c, b))| (*of, weakly(c), *b)).collect(),
+            orphans: self.orphans.clone(),
+        }
+    }
+
+    /// Changes with what is held, never with what is only read.
+    pub(in crate::preview) fn version(&self) -> u64 {
+        self.changes
+    }
+
+    /// Takes the entries of `other` it has none for, when they are for the same model and data. Those that
+    /// tell a column by its address only for the columns at the addresses `kept`: the others are of one
+    /// evaluation, gone with it. Whether it took one.
+    pub(in crate::preview) fn absorb(
+        &mut self,
+        other: RelIndexes,
+        kept: &std::collections::HashSet<usize>,
+    ) -> bool {
+        if other.key.is_none() || (self.key.is_some() && self.key != other.key) {
+            return false;
+        }
+        self.key = other.key;
+        #[cfg(test)]
+        {
+            self.builds = self.builds.saturating_add(other.builds);
+        }
+        let before = self.changes;
+        let lasts = |of: &Of| match of {
+            Of::Stored(_) => true,
+            Of::At(at) => kept.contains(at),
+        };
+        for (k, mut e) in other.maps {
+            if lasts(&k.0) && lasts(&k.1) && self.maps.len() < MAX_ENTRIES && !self.maps.contains_key(&k) {
+                e.used = self.tick;
+                self.maps.insert(k, e);
+                self.changed();
+            }
+        }
+        for (of, b) in other.blank_codes {
+            if lasts(&of) && self.blank_codes.len() < MAX_ENTRIES && !self.blank_codes.contains_key(&of) {
+                self.blank_codes.insert(of, b);
+                self.changed();
+            }
+        }
+        for (k, o) in other.orphans {
+            if self.orphans.len() < MAX_ENTRIES && !self.orphans.contains_key(&k) {
+                self.orphans.insert(k, o);
+                self.changed();
+            }
+        }
+        self.changes != before
+    }
+
+    fn changed(&mut self) {
+        self.changes = self.changes.wrapping_add(1);
+    }
+
     /// Drops everything (the data they were built from changed).
     pub(in crate::preview) fn clear(&mut self) {
+        self.changed();
         self.key = None;
         self.maps.clear();
         self.blank_codes.clear();
@@ -114,6 +247,7 @@ impl RelIndexes {
     /// Drops the entries that recognize the column at address `at`.
     pub(in crate::preview) fn forget(&mut self, at: usize) {
         let of = Of::At(at);
+        self.changed();
         self.maps.retain(|(src, dst, _), _| *src != of && *dst != of);
         self.blank_codes.remove(&of);
     }
@@ -133,12 +267,14 @@ impl RelIndexes {
                 return;
             };
             self.maps.remove(&k);
+            self.changed();
         }
     }
 
     /// Drops everything unless it is for this model and data.
     fn sync(&mut self, key: (u64, u64)) {
         if self.key != Some(key) {
+            self.changed();
             self.key = Some(key);
             self.maps.clear();
             self.blank_codes.clear();
@@ -185,10 +321,11 @@ impl RelIndexes {
         if self.maps.len() >= MAX_ENTRIES {
             self.maps.clear();
         }
+        self.changed();
         self.maps.insert(
             (Of::new(src), Of::new(dst), equal),
             MapEntry {
-                _held: [Of::hold(src), Of::hold(dst)],
+                held: [Of::hold(src), Of::hold(dst)],
                 culture: culture.map(str::to_string),
                 map: Arc::clone(&m.map),
                 unmatched: m.unmatched,
@@ -205,6 +342,7 @@ impl RelIndexes {
         if self.blank_codes.len() >= MAX_ENTRIES {
             self.blank_codes.clear();
         }
+        self.changed();
         self.blank_codes.insert(Of::new(d), (Of::hold(d), b));
     }
 }
@@ -216,6 +354,20 @@ fn build(src: &ColData, dst: &ColData, keys: &bicraft_vertipaq::system::TextStor
         return m;
     }
     let key = |v: &CellValue| Key::related(v, keys);
+    if src.values.len() < dst.values.len() / 2
+        && let Some(m) = build_from_few(src, dst, key)
+    {
+        return m;
+    }
+    build_by_index(src, dst, key)
+}
+
+/// [`build`], each key of `src` looked up among those of `dst`.
+fn build_by_index(
+    src: &ColData,
+    dst: &ColData,
+    key: impl Fn(&CellValue) -> Option<Key> + Sync + Copy,
+) -> RelMap {
     let index = CodeIndex::new(&dst.values, key);
     // (its file is read by this thread, before those that look its values up)
     dst.values.ready();
@@ -229,6 +381,43 @@ fn build(src: &ColData, dst: &ColData, keys: &bicraft_vertipaq::system::TextStor
         map: Arc::new(map),
         unmatched,
     }
+}
+
+/// [`build`] when `src` has far fewer values than `dst`: the index is of its values, and those of `dst` are looked up there on every
+/// thread, where an index of `dst` is made by one. `None`: a worker failed.
+fn build_from_few(
+    src: &ColData,
+    dst: &ColData,
+    key: impl Fn(&CellValue) -> Option<Key> + Sync + Copy,
+) -> Option<RelMap> {
+    const PART: usize = 1 << 14;
+    let index = CodeIndex::new(&src.values, key);
+    let of = |v: &CellValue| key(v).and_then(|k| index.code(&src.values, &k, key));
+    // (its file is read by this thread, before those that look its values up)
+    dst.values.ready();
+    // the first code of `dst` that has the key of each code of `src`, of codes that share one the first alone
+    let first: Vec<AtomicU32> = (0..src.values.len()).map(|_| AtomicU32::new(NONE)).collect();
+    let codes = dst.values.len();
+    let done = bicraft_scan::pool::run(codes.div_ceil(PART), |part| {
+        let from = part.saturating_mul(PART);
+        for code in from..from.saturating_add(PART).min(codes) {
+            if let Some(slot) = dst.values.with(code, of).and_then(|c| first.get(c as usize)) {
+                slot.fetch_min(code as u32, Ordering::Relaxed);
+            }
+        }
+    });
+    if !done {
+        return None;
+    }
+    let map: Vec<u32> = src.values.each(|v| {
+        let slot = of(v).and_then(|c| first.get(c as usize));
+        slot.map_or(NONE, |slot| slot.load(Ordering::Relaxed))
+    });
+    let unmatched = map.iter().skip(1).any(|m| *m == NONE);
+    Some(RelMap {
+        map: Arc::new(map),
+        unmatched,
+    })
 }
 
 /// The key each text of `d` has under `=` (`None`: a blank), made on the pool; `None`: another kind of value
@@ -252,58 +441,121 @@ fn text_keys(d: &ColData) -> Option<Vec<Option<Key>>> {
     Some(shares.into_iter().collect::<Option<Vec<_>>>()?.concat())
 }
 
+/// `f(from, part)` of the parts of `all`, on every thread when they are many.
+fn by_parts<T: Send>(all: &[i64], f: impl Fn(usize, &[i64]) -> T + Sync) -> Vec<T> {
+    const PART: usize = 1 << 16;
+    let parts: Vec<&[i64]> = all.chunks(PART).collect();
+    let one = |i: usize| f(i.saturating_mul(PART), parts.get(i).copied().unwrap_or(&[]));
+    let serial = || (0..parts.len()).map(one).collect();
+    match parts.len() {
+        0 | 1 => serial(),
+        n => bicraft_scan::pool::map(n, one).unwrap_or_else(serial),
+    }
+}
+
+/// What [`build_ints`] reads a blank as: no key is that far from 0.
+const BLANK_KEY: i64 = i64::MIN;
+
 /// [`build`] for keys that are whole numbers, or Currency amounts, on both sides, each less than 2^32 from
 /// the smallest of `dst`: the places of its keys ([`bicraft_scan::IdTable`]) instead of a hash of each.
 /// Keys within ±2^53 only (a hash takes two past them for one when their doubles are). `None`: other keys.
-fn build_ints(src: &ColData, dst: &ColData) -> Option<RelMap> {
+pub(super) fn build_ints(src: &ColData, dst: &ColData) -> Option<RelMap> {
     const EXACT: u64 = 1 << 53;
     // (ten-thousandths: the double of an amount is that of its quotient)
     const EXACT_AMOUNT: u64 = 1 << 50;
-    let amounts = [src, dst]
-        .iter()
-        .find_map(|d| d.values.cells().skip(1).find(|v| !matches!(**v, CellValue::Null)))
-        .is_some_and(|v| matches!(*v, CellValue::Decimal(_)));
-    let units = |v: &CellValue| match v {
-        CellValue::Int(n) if !amounts => Some(*n),
-        CellValue::Decimal(n) if amounts => Some(*n),
-        _ => None,
-    };
-    let most = if amounts { EXACT_AMOUNT } else { EXACT };
-    let held = |d: &ColData| {
-        d.values
-            .cells()
-            .skip(1)
-            .all(|v| matches!(*v, CellValue::Null) || units(&v).is_some_and(|n| n.unsigned_abs() <= most))
-    };
-    if !held(src) || !held(dst) {
+    // (told without a value being read, for a column that keeps them as its file does)
+    let kinds = [src, dst].map(|d| d.values.kinds());
+    let amounts = kinds.iter().find(|k| !k.none());
+    let amounts = amounts.is_some_and(|k| k.any(Kinds::CURRENCY));
+    let kind = if amounts { Kinds::CURRENCY } else { Kinds::INT };
+    if !kinds.iter().all(|k| k.all(kind)) {
         return None;
     }
-    let lo = dst
-        .values
-        .cells()
-        .skip(1)
-        .filter_map(|v| units(&v))
-        .min()
-        .unwrap_or(0);
-    // (a key's distance from the smallest; those of `src` past any of `dst` are none of its)
-    let offset = |v: &CellValue| u32::try_from(units(v)?.checked_sub(lo)?).ok();
-    let mut offsets = Vec::with_capacity(dst.values.len());
-    let mut codes = Vec::with_capacity(dst.values.len());
-    for (code, v) in dst.values.cells().enumerate().skip(1) {
-        if units(&v).is_some() {
-            offsets.push(offset(&v).filter(|o| *o < u32::MAX)?);
-            codes.push(u32::try_from(code).ok()?);
+    let most = if amounts { EXACT_AMOUNT } else { EXACT };
+    // each key once, on every thread: those of a file just opened are decoded where they are read
+    let held = |d: &ColData| -> Option<Vec<i64>> {
+        d.values.ready();
+        let read = AtomicBool::new(true);
+        let mut all = bicraft_scan::pool::filled(d.values.len(), |from, part| {
+            if !d.values.numbers(from, part) {
+                read.store(false, Ordering::Relaxed);
+            }
+        });
+        if !read.into_inner() {
+            all = d.values.each(|v| match v {
+                CellValue::Int(n) | CellValue::Decimal(n) => *n,
+                _ => 0,
+            });
         }
-    }
-    let table = bicraft_scan::IdTable::new(&offsets, |k, _| codes.get(k).copied().unwrap_or(0));
-    let map: Vec<u32> = src
-        .values
-        .cells()
-        .map(|v| match offset(&v).map(|o| table.code(o)) {
-            None | Some(0) => NONE,
-            Some(code) => code,
+        if !by_parts(&all, |_, some| some.iter().all(|n| n.unsigned_abs() <= most))
+            .into_iter()
+            .all(|fit| fit)
+        {
+            return None;
+        }
+        for code in d.values.blank_codes() {
+            if let Some(n) = all.get_mut(code) {
+                *n = BLANK_KEY;
+            }
+        }
+        Some(all)
+    };
+    let (from, to) = (held(src)?, held(dst)?);
+    // the least key and the greatest, whether one is a blank, and whether each is one more than the one before
+    let keys = to.get(1..).unwrap_or(&[]);
+    let first = keys.first().copied().unwrap_or(0);
+    let told = by_parts(keys, |at, some| {
+        let (mut lo, mut hi, mut blank, mut follow) = (i64::MAX, i64::MIN, false, true);
+        for (want, n) in (0i64..).zip(some) {
+            follow &= n.wrapping_sub(want) == first.wrapping_add(at as i64);
+            match *n == BLANK_KEY {
+                true => blank = true,
+                false => (lo, hi) = (lo.min(*n), hi.max(*n)),
+            }
+        }
+        (lo, hi, blank, follow)
+    });
+    let lo = told
+        .iter()
+        .map(|t| t.0)
+        .min()
+        .filter(|lo| *lo != i64::MAX)
+        .unwrap_or(0);
+    let hi = told
+        .iter()
+        .map(|t| t.1)
+        .max()
+        .filter(|hi| *hi != i64::MIN)
+        .unwrap_or(lo);
+    // (a key's distance from the smallest; those of `src` past any of `dst` are none of its)
+    let offset = |n: i64| u32::try_from(n.checked_sub(lo)?).ok();
+    offset(hi).filter(|o| *o < u32::MAX)?;
+    u32::try_from(to.len()).ok()?;
+    let found = |code_of: &(dyn Fn(u32) -> u32 + Sync)| {
+        bicraft_scan::pool::table(from.len(), |code| {
+            let key = from.get(code).copied().filter(|n| code > 0 && *n != BLANK_KEY);
+            match key.and_then(offset).map(code_of) {
+                None | Some(0) => NONE,
+                Some(code) => code,
+            }
         })
-        .collect();
+    };
+    let blank = told.iter().any(|t| t.2);
+    let map: Vec<u32> = if !blank && told.iter().all(|t| t.3) {
+        // (the keys of a dimension numbered in order: the place of each is its distance)
+        found(&|o| if (o as usize) < keys.len() { o + 1 } else { 0 })
+    } else if !blank {
+        let offsets =
+            bicraft_scan::pool::table(keys.len(), |k| keys.get(k).copied().and_then(offset).unwrap_or(0));
+        let table = bicraft_scan::IdTable::new(&offsets, |k, _| (k as u32).saturating_add(1));
+        found(&|o| table.code(o))
+    } else {
+        let held = (1u32..).zip(keys).filter(|(_, n)| **n != BLANK_KEY);
+        let (codes, offsets): (Vec<u32>, Vec<u32>) =
+            held.filter_map(|(code, n)| Some((code, offset(*n)?))).unzip();
+        let table = bicraft_scan::IdTable::new(&offsets, |k, _| codes.get(k).copied().unwrap_or(0));
+        found(&|o| table.code(o))
+    };
     let unmatched = map.iter().skip(1).any(|m| *m == NONE);
     Some(RelMap {
         map: Arc::new(map),
@@ -355,12 +607,17 @@ impl Engine<'_, '_> {
         if let Some(m) = self.rel_indexes().map(src, dst, culture.as_deref()) {
             return Ok(m);
         }
-        let keys = crate::datasrc::relationship_keys(self.model);
-        let _keys = self.charge_bytes(
-            &|| "the keys of a relationship".into(),
-            CodeIndex::making_bytes(dst.values.len()),
-        )?;
-        let m = build(src, dst, &keys);
+        let m = match self.map_of_file(src, dst) {
+            Some(m) => m,
+            None => {
+                let keys = crate::datasrc::relationship_keys(self.model);
+                let _keys = self.charge_bytes(
+                    &|| "the keys of a relationship".into(),
+                    CodeIndex::making_bytes(dst.values.len()),
+                )?;
+                build(src, dst, &keys)
+            }
+        };
         // counted with the query until it ends, then with what the session keeps; a map that does
         // not fit serves this query only
         let bytes = m.map.len().saturating_mul(4);
@@ -374,6 +631,58 @@ impl Engine<'_, '_> {
         }
         idx.keep_map(src, dst, culture.as_deref(), &m);
         Ok(m)
+    }
+
+    /// The code map that the file of the two columns says ([`super::super::store::VertipaqStore::joined_rows`]), none of their values
+    /// being read; `None`: it says none, or their values are read already and are no texts.
+    fn map_of_file(&mut self, src: &ColData, dst: &ColData) -> Option<RelMap> {
+        #[cfg(test)]
+        if !FROM_FILE.get() {
+            return None;
+        }
+        let (from, to) = (src.codes.origin()?, dst.codes.origin()?);
+        // (whole numbers on a line over their ids are matched as fast)
+        if ![src, dst]
+            .iter()
+            .any(|d| d.values.texts() || d.values.unread() > 0)
+        {
+            return None;
+        }
+        let packed = src.codes.col_packed()?;
+        let store = self.ctx.st.store.as_ref()?.as_ref().ok()?;
+        let rows = store.joined_rows(from, to, self.model.culture.as_deref())?;
+        // the code of each row of the other table (each its own, in their order: one more than the row)
+        let own = dst.values.len_at_most() == dst.codes.len().saturating_add(1)
+            && dst.values.len() == dst.codes.len().saturating_add(1);
+        let column = dst.codes.col();
+        let codes = if own {
+            Vec::new()
+        } else {
+            bicraft_scan::pool::filled(dst.codes.len(), |from, out: &mut [u32]| {
+                const BLOCK: usize = 1 << 10;
+                let mut read = Vec::new();
+                for (at, out) in (from..).step_by(BLOCK).zip(out.chunks_mut(BLOCK)) {
+                    out.copy_from_slice(column.block(at, out.len(), &mut read));
+                }
+            })
+        };
+        let mut map = vec![NONE; src.values.len()];
+        for (id, code) in packed.codes_by_id().filter(|(_, code)| *code != 0) {
+            // (an id past the index, or a row past the table: not the index of this column)
+            let found = match rows.get(id as usize)?.checked_sub(1) {
+                Some(row) if own => Some(row.checked_add(1).filter(|c| *c as usize <= dst.codes.len())?),
+                Some(row) => Some(*codes.get(row as usize)?).filter(|c| *c != 0),
+                None => None,
+            };
+            if let (Some(to), Some(found)) = (map.get_mut(code as usize), found) {
+                *to = found;
+            }
+        }
+        let unmatched = map.iter().skip(1).any(|m| *m == NONE);
+        Some(RelMap {
+            map: Arc::new(map),
+            unmatched,
+        })
     }
 
     /// The code of `dst` that holds each text of `src`, as `=` compares them (the first of those equal to one
@@ -440,11 +749,12 @@ impl Engine<'_, '_> {
         let data = self.col(many)?;
         let b = self.blank_code_kept(&data)? || unmatched;
         if let Some(key) = key {
-            let orphans = &mut self.rel_indexes().orphans;
-            if orphans.len() >= MAX_ENTRIES {
-                orphans.clear();
+            let idx = self.rel_indexes();
+            if idx.orphans.len() >= MAX_ENTRIES {
+                idx.orphans.clear();
             }
-            orphans.insert(key, (culture, b));
+            idx.changed();
+            idx.orphans.insert(key, (culture, b));
         }
         Ok(b)
     }
@@ -477,6 +787,13 @@ impl Engine<'_, '_> {
 #[cfg(test)]
 thread_local! {
     static KEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static FROM_FILE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether the indexes a file holds are read, on this thread (tests).
+#[cfg(test)]
+pub(in crate::preview) fn set_from_file(read: bool) {
+    FROM_FILE.set(read);
 }
 
 #[cfg(test)]
@@ -604,5 +921,37 @@ mod int_keys {
         assert!(build_ints(&src, &sparse).is_none());
         let huge = col(vec![int(i64::MAX)]);
         assert!(build_ints(&huge, &dst).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The map from few values to many is the one that looking each up gives: values of `dst` that share a key, of `src` that
+    /// do, blanks, keys the other side does not have, numbers among texts.
+    #[test]
+    fn a_map_from_few_values_is_the_one_from_an_index_of_the_many() {
+        let column = |cells: Vec<CellValue>| {
+            ColData::of_loaded(bicraft_vertipaq::CodedColumn::from_values(cells).unwrap()).unwrap()
+        };
+        let text = |i: usize| match i % 7 {
+            0 => CellValue::Text(format!("KEY {}", i / 3)),
+            1 => CellValue::Text(format!("key {} ", i / 3)),
+            2 => CellValue::Int((i / 3) as i64),
+            _ => CellValue::Text(format!("key {}", i / 3)),
+        };
+        let keys = bicraft_vertipaq::system::TextStorage::for_culture("en-US", true);
+        let key = |v: &CellValue| Key::related(v, &keys);
+        let many = column((0..60_000).map(text).collect());
+        for step in [1usize, 37, 401] {
+            let few = column((0..400).map(|i| text(59_000 + i * step)).collect());
+            let got = build_from_few(&few, &many, key).unwrap();
+            let want = build_by_index(&few, &many, key);
+            assert_eq!(got.map, want.map, "step {step}");
+            assert_eq!(got.unmatched, want.unmatched, "step {step}");
+            assert!(got.map.iter().any(|code| *code != NONE));
+            assert_eq!(build(&few, &many, &keys).map, want.map);
+        }
     }
 }

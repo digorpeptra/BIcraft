@@ -199,22 +199,6 @@ pub fn hybrid(cur: &mut Cur, w: u32, n: usize) -> Result<Vec<u32>> {
     Ok(out)
 }
 
-/// What `value` makes of eight codes.
-#[inline(always)]
-fn all_of<T: Copy>(codes: [u32; 8], value: &mut impl FnMut(u32) -> Result<T>) -> Result<[T; 8]> {
-    let [a, b, c, d, e, f, g, h] = codes;
-    Ok([
-        value(a)?,
-        value(b)?,
-        value(c)?,
-        value(d)?,
-        value(e)?,
-        value(f)?,
-        value(g)?,
-        value(h)?,
-    ])
-}
-
 /// [`hybrid`]'s values, each appended to `out` as what `value` makes of it: a dictionary's entry,
 /// `None` for an index the dictionary does not have (what is in `out` is then of no use).
 pub fn hybrid_into<T: Copy + Default>(
@@ -224,10 +208,46 @@ pub fn hybrid_into<T: Copy + Default>(
     out: &mut Vec<T>,
     mut value: impl FnMut(u32) -> Option<T>,
 ) -> Result<()> {
+    let outside = || bad("a dictionary index out of range");
+    hybrid_each(cur, w, n, |some| {
+        match some {
+            Codes::Same(code, rows) => {
+                out.extend(std::iter::repeat_n(value(code).ok_or_else(outside)?, rows))
+            }
+            Codes::Each(codes) => {
+                // (no way out for each value: one look at the end)
+                let mut all = true;
+                out.extend(codes.iter().map(|code| {
+                    let value = value(*code);
+                    all &= value.is_some();
+                    value.unwrap_or_default()
+                }));
+                if !all {
+                    return Err(outside());
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Consecutive values of [`hybrid_each`].
+pub enum Codes<'a> {
+    /// One, as many times.
+    Same(u32, usize),
+    Each(&'a [u32]),
+}
+
+/// The values of [`hybrid`], some at a time, in their order.
+pub fn hybrid_each(
+    cur: &mut Cur,
+    w: u32,
+    n: usize,
+    mut take: impl FnMut(Codes<'_>) -> Result<()>,
+) -> Result<()> {
     if w > 32 {
         return Err(bad("an RLE bit width is over 32"));
     }
-    let mut value = |code: u32| value(code).ok_or_else(|| bad("a dictionary index out of range"));
     let mut want = n;
     while want > 0 {
         if cur.left() == 0 {
@@ -246,55 +266,46 @@ pub fn hybrid_into<T: Copy + Default>(
             }
             let run = count.min(want);
             if run > 0 {
-                out.extend(std::iter::repeat_n(value(v)?, run));
+                take(Codes::Same(v, run))?;
                 want -= run;
             }
+            continue;
+        }
+        let groups = usize::try_from(header >> 1).unwrap_or(usize::MAX);
+        let count = groups.saturating_mul(8);
+        let need = groups.saturating_mul(w as usize);
+        // a last bit-packed run may stop short of its padding
+        let avail = need.min(cur.left());
+        let data = cur.take(avail)?;
+        let have = if w == 0 {
+            count
         } else {
-            let groups = usize::try_from(header >> 1).unwrap_or(usize::MAX);
-            let count = groups.saturating_mul(8);
-            let need = groups.saturating_mul(w as usize);
-            // a last bit-packed run may stop short of its padding
-            let avail = need.min(cur.left());
-            let data = cur.take(avail)?;
-            let have = if w == 0 {
-                count
-            } else {
-                (avail * 8 / w as usize).min(count)
-            };
-            let take = have.min(want);
-            if take == 0 {
-                return Err(bad("an RLE run is truncated"));
-            }
-            want -= take;
-            if w == 0 {
-                out.extend(std::iter::repeat_n(value(0)?, take));
-                continue;
-            }
-            // a bit-packed group holds 8 values in its `w` bytes
-            let w = w as usize;
-            let runs = take / RUN;
-            let (mut codes, mut outside) = ([0u32; RUN], false);
-            for run in 0..runs {
-                unpack(data.get(run * (RUN / 8 * w)..).unwrap_or_default(), w, &mut codes);
-                // (no way out for each value: one look at the end)
-                out.extend(codes.iter().map(|code| {
-                    value(*code).unwrap_or_else(|_| {
-                        outside = true;
-                        T::default()
-                    })
-                }));
-                if outside {
-                    return Err(bad("a dictionary index out of range"));
-                }
-            }
-            for group in runs * (RUN / 8)..take / 8 {
-                let codes = unpack8(&group_at(data, group * w), w);
-                out.extend_from_slice(&all_of(codes, &mut value)?);
-            }
-            let codes = unpack8(&group_at(data, take / 8 * w), w);
-            for code in codes.into_iter().take(take % 8) {
-                out.push(value(code)?);
-            }
+            (avail * 8 / w as usize).min(count)
+        };
+        let some = have.min(want);
+        if some == 0 {
+            return Err(bad("an RLE run is truncated"));
+        }
+        want -= some;
+        if w == 0 {
+            take(Codes::Same(0, some))?;
+            continue;
+        }
+        // a bit-packed group holds 8 values in its `w` bytes
+        let w = w as usize;
+        let runs = some / RUN;
+        let mut codes = [0u32; RUN];
+        for run in 0..runs {
+            unpack(data.get(run * (RUN / 8 * w)..).unwrap_or_default(), w, &mut codes);
+            take(Codes::Each(&codes))?;
+        }
+        let left = some % RUN;
+        let groups = runs * (RUN / 8)..some.div_ceil(8);
+        for (group, to) in groups.zip(codes.as_chunks_mut::<8>().0) {
+            *to = unpack8(&group_at(data, group * w), w);
+        }
+        if let Some(codes) = codes.get(..left).filter(|codes| !codes.is_empty()) {
+            take(Codes::Each(codes))?;
         }
     }
     Ok(())
@@ -326,6 +337,14 @@ pub fn big_endian_into(cur: &mut Cur, len: usize, n: usize, out: &mut Vec<i128>)
     let shift = 128 - 8 * len.min(16) as u32;
     out.extend(bytes.chunks_exact(len).enumerate().map(|(i, b)| {
         let end = (i + 1) * len;
+        // (the usual ones are in one word)
+        if len <= 8
+            && let Some(word) = end.checked_sub(8).and_then(|from| bytes.get(from..end))
+            && let Some(word) = word.first_chunk::<8>()
+        {
+            let shift = 64 - 8 * len as u32;
+            return i128::from(i64::from_be_bytes(*word) << shift >> shift);
+        }
         let word = end.checked_sub(16).and_then(|from| bytes.get(from..end));
         if let Some(word) = word.and_then(<[u8]>::first_chunk::<16>) {
             return i128::from_be_bytes(*word) << shift >> shift;

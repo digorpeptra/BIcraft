@@ -11,7 +11,7 @@ the operator allows it. `bicraft-cli serve` relies on it for every caller; how t
 |---|---|---|
 | How | `Session::new()` | `Session::server(ServerConfig::new(root)?)`, or `Session::from_env()` with `BICRAFT_SERVER_ROOT` set |
 | Paths | as given, relative to the process' current directory | relative to the workspace root, checked (below) |
-| Commands | all | five refused: `file.open_in_desktop`, `source.credentials`, `source.sign_in`, `source.sign_out`, `source.proxy`; every connector that uses the network needs the network setting; Python and R scripts (`allow_connectors: ["python"]`, `["r"]`) refused |
+| Commands | all | six refused: `file.open_in_desktop`, `source.credentials`, `source.sign_in`, `source.sign_out`, `source.proxy`, `view.kept`; every connector that uses the network needs the network setting; Python and R scripts (`allow_connectors: ["python"]`, `["r"]`) refused |
 | Who uses it | the CLI, `bicraft-cli mcp` (stdio), `bicraft-cli view` | `bicraft-cli serve` (one session per workspace, rooted at the workspace folder) |
 
 The CLI and the stdio MCP server call `Session::new()`: they are in local mode. The mode is fixed when the session is built (`Session::server` / `from_env`); the field is private and
@@ -113,6 +113,7 @@ pins the policies of this table.
 | `report.print` | in local mode, the system's PDF application | no | allowed: on a server it needs `out`, writes the file and opens nothing |
 | `source.credentials`, `source.sign_in`, `source.sign_out` | no | the sign-in page of the source's provider | **denied**: what a shared session holds would serve every user of the workspace |
 | `source.proxy` | no | none | **denied**: a server's proxy is its operator's (`--proxy`, [proxy.md](proxy.md)) |
+| `view.kept` | no | no | **denied**: what is kept on a computer is its user's own; a server keeps nothing for its readers ([storage-engine.md](storage-engine.md#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976)) |
 | `model.refresh`, `model.refresh_schema` | no | the connectors `allow_connectors` names | **network** |
 | any other command taking `allow_connectors` (previews of queries, `source.navigate`), and visuals over DirectQuery tables | the user's Python or R when it names `python` or `r` | the connectors it names | allowed; each connector refuses to connect unless `BICRAFT_SERVER_NETWORK` / `allow_network`, and `python` and `r` are always refused |
 | the others | no | no | allowed (paths sandboxed where they take one) |
@@ -486,7 +487,7 @@ several processes can serve the same folder at once (read replicas, docs/web-dep
 - the server takes no lock on the workspace's files. Reading them from several processes is safe:
   a read view opens the saved file into memory. What sessions write besides goes outside the root,
   per process: spill files and export temporaries, removed after use, under the process' temporary folder
-  (`TMPDIR`, `BICRAFT_SPILL_DIR`), the kept aggregations in the user's cache folder (each written
+  (`TMPDIR`, `BICRAFT_SPILL_DIR`), and, only where `BICRAFT_AGG_CACHE` names a folder, the kept aggregations (each written
   to a file named after the process id, then renamed into place).
 
 A file changed on disk by someone else (a writable server, a copy) is read again on the next

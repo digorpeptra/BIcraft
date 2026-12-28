@@ -38,6 +38,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use bicraft_dax::ast::Expr;
+use bicraft_scan::pool::Once as _;
 
 use super::super::store::ColData;
 use super::once::{Bound, Rows};
@@ -49,7 +50,7 @@ use super::{
     Agg, Bind, ColId, Engine, Env, FCtx, FKind, Fail, Filter, Link, NONE, RelOverride, Scope, Tab, TabId, V,
     hops_to, internal, truth,
 };
-use crate::preview::limit;
+use crate::preview::{bound, limit};
 
 /// Fewest rows of a table filtered this way.
 const MIN_ROWS: usize = 64;
@@ -343,6 +344,10 @@ impl Engine<'_, '_> {
     /// of the filter context, or has not been asked for as many rows in all yet (another in each
     /// cell, by a variable, never is).
     fn better_listed(&mut self, t: TabId, conds: &[&Expr], e: &Expr, s: &Scope) -> Result<bool, Fail> {
+        // (every row is shown)
+        if s.fc.filters.is_empty() {
+            return Ok(false);
+        }
         let mut contextual = false;
         for c in conds {
             match self.cond_deps(c, t, s, &mut Vec::new(), &mut Vec::new(), 0)? {
@@ -461,7 +466,7 @@ impl Engine<'_, '_> {
         }
         Ok(Some(Shape {
             cols: path.iter().map(|(d, _)| Arc::new(self.table_cols(*d))).collect(),
-            links: self.replaceable_links(t, &path)?,
+            links: self.replaceable_links(&path)?,
             path,
         }))
     }
@@ -546,14 +551,14 @@ impl Engine<'_, '_> {
         Ok(Some(cond_filter(t, cols, k)))
     }
 
-    /// The rows of `t`, of all of them, the condition `e` keeps, a measure in it written over the row;
-    /// `None`: the general path.
+    /// The rows of `t`, of all of them, the condition `e` keeps, a measure in it written over the row (one more slot,
+    /// never kept: the virtual blank row); `None`: the general path.
     pub(super) fn fact_rows_where(
         &mut self,
         t: TabId,
         e: &Expr,
         s: &Scope,
-    ) -> Result<Option<Vec<bool>>, Fail> {
+    ) -> Result<Option<Arc<Vec<bool>>>, Fail> {
         if off() || self.store.is_none() {
             return Ok(None);
         }
@@ -563,10 +568,14 @@ impl Engine<'_, '_> {
         let Some(f) = self.row_condition(&shape, true, e, s, &[])? else {
             return Ok(None);
         };
-        let mut m = self.rows_passing(t, &[f], s.fc)?;
-        // (the last is the blank row's)
-        m.pop();
-        Ok(Some(m))
+        if let FKind::Cond(k) = &f.kind {
+            // (known by what it is made of: its rows are neither copied nor read to tell it from others)
+            let m = self.cond_mask(k)?;
+            let fp = self.filter_fp(&f)?;
+            self.know_rows(&m, fp)?;
+            return Ok(Some(m));
+        }
+        Ok(Some(Arc::new(self.rows_passing(t, &[f], s.fc)?)))
     }
 
     /// The condition `e` over the rows of `t` with the variables it defines that read no row evaluated,
@@ -676,7 +685,7 @@ impl Engine<'_, '_> {
         };
         let m = Arc::new(m);
         self.hold_mask(&m, &move || format!("the rows of a condition over {rows} rows"))?;
-        Ok(Arc::clone(k.mask.get_or_init(|| m)))
+        Ok(Arc::clone(k.mask.once(|| m)))
     }
 
     /// The rows of `t` the condition `e` keeps (`all`: of every row, else of those `s` shows), as a
@@ -714,7 +723,7 @@ impl Engine<'_, '_> {
         for c in &deps {
             combos = combos.saturating_mul(self.col(*c)?.values.len());
         }
-        if !by_row && deps.len() > 1 && combos <= MAX_GROUPED_COMBOS {
+        if !by_row && deps.len() > 1 && combos <= bound(MAX_GROUPED_COMBOS, 1) {
             return self.combos_kept(t, &deps, e, s, blocks);
         }
         let key = (
@@ -730,6 +739,23 @@ impl Engine<'_, '_> {
         };
         let ordered =
             !blocks && deps.len() == 1 && self.with_parts(e, s, &rows, |eng| eng.compares_values(e, t, s))?;
+        // (what the values of the one column tell needs no program, whose table of them all costs more)
+        if by_row
+            && !blocks
+            && !ordered
+            && let [c] = deps.as_slice()
+        {
+            let mut told = self.codes_kept(t, *c, e, s, None, true).ok().flatten();
+            if told.is_none()
+                && let Some(kept) = self.truths_by_code(e, t, s)?
+            {
+                told = Some(self.codes_allowed(*c, kept)?);
+            }
+            if let Some(f) = told {
+                self.facts.conds.insert(key, Known::Is(f.clone()));
+                return Ok(Some(f));
+            }
+        }
         let cheap = ordered || deps.len() < 2 && combos.min(n) <= FEW_COMBOS;
         // (a condition of few values that is the same in every cell is evaluated once)
         let program = if ordered || cheap && by_row && !blocks {
@@ -756,11 +782,15 @@ impl Engine<'_, '_> {
         let made = match deps.as_slice() {
             // (one value for every row: all of them or none, by the values of any column)
             [] if blocks => match self.counted_col(t) {
-                Some(c) => self.codes_kept(t, c, e, s, program.as_ref()),
+                Some(c) => self.codes_kept(t, c, e, s, program.as_ref(), false),
                 None => Ok(None),
             },
             [] => Ok(None),
-            [c] => self.codes_kept(t, *c, e, s, program.as_ref()),
+            // (by its values when they tell, whatever the way by blocks: no row is looked for)
+            [c] => match self.codes_kept(t, *c, e, s, None, !blocks)? {
+                Some(f) => Ok(Some(f)),
+                None => self.codes_kept(t, *c, e, s, program.as_ref(), false),
+            },
             _ => {
                 let seen = if by_row { &[][..] } else { seen };
                 self.rows_kept_by(t, &deps, e, s, program.as_ref(), seen)
@@ -864,8 +894,21 @@ impl Engine<'_, '_> {
         })
     }
 
+    /// The filter of the rows of a table whose code of `c` is `kept`.
+    fn codes_allowed(&mut self, c: ColId, mut kept: Vec<bool>) -> Result<Filter, Fail> {
+        // (a blank no row holds is that of the blank row, which is not a row of the table)
+        if let Some(blank) = kept.first_mut()
+            && *blank
+            && !self.col(c)?.codes.holds_blank()
+        {
+            *blank = false;
+        }
+        self.filter_allowing(c, kept)
+    }
+
     /// The values of `c`, the one column of `t` the condition `e` reads, for which it holds
-    /// (`program`: `e` by blocks).
+    /// (`by_value`: read off the values alone, or not told; else in a row of each, by blocks with
+    /// `program`).
     fn codes_kept(
         &mut self,
         t: TabId,
@@ -873,16 +916,13 @@ impl Engine<'_, '_> {
         e: &Expr,
         s: &Scope,
         program: Option<&Program>,
+        by_value: bool,
     ) -> Result<Option<Filter>, Fail> {
-        // (compiled over the column's values, no row is read)
-        if program.is_none()
-            && let Some(mut codes) = self.codes_holding(t, c, e, s)?
-        {
-            // (a blank no row holds is that of the blank row, which is not a row of the table)
-            if codes.contains(&0) && !self.col(c)?.codes.holds_blank() {
-                codes.retain(|code| *code != 0);
-            }
-            return self.codes_filter(c, &codes).map(Some);
+        if by_value {
+            let Some(kept) = self.codes_holding(t, c, e, s)? else {
+                return Ok(None);
+            };
+            return self.codes_allowed(c, kept).map(Some);
         }
         let d = self.col(c)?;
         let Some(first) = d.rows_of_codes() else {
@@ -1050,7 +1090,22 @@ impl Engine<'_, '_> {
                 }),
             })));
         }
+        if self.store.is_some() && super::topn::lists(e) && self.at_top(s) {
+            return Ok(Bind::L(Rc::new(Lazy {
+                expr: e.clone(),
+                env: s.env.clone(),
+                cell: Default::default(),
+                fact: None,
+            })));
+        }
         Ok(Bind::T(self.table(e, s)?))
+    }
+
+    /// Whether `s` is the top level of a query, where its own variables are evaluated: no filter, no row.
+    fn at_top(&self, s: &Scope) -> bool {
+        let fc = s.fc;
+        let alone = fc.filters.is_empty() && fc.rels.is_empty() && fc.applied == 0 && fc.untold.is_empty();
+        alone && s.rc.is_empty() && s.mdepth == 0 && self.no_dynamic()
     }
 
     /// The rows of a table variable held as the filters that select them.
@@ -1208,7 +1263,7 @@ impl Engine<'_, '_> {
         };
         let m = Arc::new(m);
         self.hold_mask(&m, &move || format!("a row mask of {n} rows"))?;
-        Ok(Arc::clone(slot.get_or_init(|| m)))
+        Ok(Arc::clone(slot.once(|| m)))
     }
 
     /// The content hash of a filter over a fact table's rows: of the filters it is made of.
@@ -1223,7 +1278,7 @@ impl Engine<'_, '_> {
         fps.sort_unstable();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (k.parts().0, fps, rel_key_of(&k.rels)).hash(&mut h);
-        Ok(*k.fp.get_or_init(|| h.finish()))
+        Ok(*k.fp.once(|| h.finish()))
     }
 }
 
@@ -1243,6 +1298,13 @@ pub(super) struct FactVar {
 }
 
 impl Lazy {
+    /// The table whose rows the variable holds, when it holds what selects them.
+    pub(super) fn fact_table(&self) -> Option<TabId> {
+        let filters = self.fact.iter().flat_map(|f| &f.filters);
+        let mut own = filters.filter(|f| matches!(f.kind, FKind::Fact(_, 0)));
+        own.next().map(|f| f.table)
+    }
+
     /// The filters of the variable, a fact table's rows, as a filter argument in `fc`; `None`: from
     /// its rows.
     pub(super) fn fact_filters(&self, fc: &FCtx) -> Option<Vec<Filter>> {

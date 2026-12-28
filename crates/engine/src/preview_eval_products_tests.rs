@@ -7,6 +7,7 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::storage::blocks::blocks_hits;
+use super::storage::blocks::vectors::{set_vectors_off, vector_hits};
 use super::storage::iterx::iterx_hits;
 use super::storage_fuzz::{Rng, col, packed};
 use super::storage_tests::evaluate;
@@ -221,6 +222,12 @@ fn products_of_columns_have_the_digits_of_the_evaluation_row_by_row() {
         for _ in 0..25 {
             let (q, of) = query(&mut r);
             let reference = evaluate(&mut s, &q, false);
+            // (without vectors, blocks compute what is added row after row alone)
+            set_vectors_off(true);
+            let before = blocks_hits().1;
+            let off = cleared(&mut s, &q);
+            let by_row = blocks_hits().1 > before;
+            set_vectors_off(false);
             let before = blocks_hits().1;
             let got = cleared(&mut s, &q);
             let fast = blocks_hits().1 > before;
@@ -233,10 +240,10 @@ fn products_of_columns_have_the_digits_of_the_evaluation_row_by_row() {
                     .or_insert(0u64) += 1;
             }
             at.1 += u64::from(fast);
-            if reference != got || got != warm {
+            if reference != off || reference != got || got != warm {
                 failures.push(format!(
-                    "seed {seed}, {rows} rows, {of:?}, by blocks: {fast}\n  {q}\n  reference {reference:?}\n  got       \
-                     {got:?}\n  warm      {warm:?}"
+                    "seed {seed}, {rows} rows, {of:?}, by blocks: {fast}, row after row: {by_row}\n  {q}\n  reference \
+                     {reference:?}\n  off       {off:?}\n  got       {got:?}\n  warm      {warm:?}"
                 ));
             }
         }
@@ -286,8 +293,8 @@ fn whole_products_past_a_double_take_a_fast_path() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Few combinations of values met in many cells go by blocks, sums of doubles too (they are exact, whatever the
-/// order), and each cell has the bits it has on its own.
+/// Few combinations of values met in many cells go by blocks, on vectors or not, sums of doubles too, and each
+/// cell has the bits it has on its own.
 #[test]
 fn combinations_met_in_many_cells_go_by_blocks() {
     // a fact of many values of `N`
@@ -303,20 +310,26 @@ fn combinations_met_in_many_cells_go_by_blocks() {
     for body in ["IF(F[G] > 1, F[G] * 7, F[G])", "(F[G] + 10) / 7"] {
         let q = format!("SUMX(F, {body})");
         let all = format!("EVALUATE SUMMARIZECOLUMNS(F[N], \"v\", {q}) ORDER BY F[N]");
-        let before = blocks_hits().1;
-        let got = cleared(&mut s, &all).unwrap();
-        let hit = blocks_hits().1 > before;
         let reference = evaluate(&mut s, &all, false).unwrap();
-        let alone = cleared(
-            &mut s,
-            &format!("EVALUATE ROW(\"v\", CALCULATE({q}, F[N] = {n}))"),
-        )
-        .unwrap();
-        let rows = got.pointer("/results/0/rows").and_then(Value::as_array).unwrap();
-        let of_one = rows.iter().find(|r| r["F[N]"] == n).unwrap();
-        let same_alone = Some(&of_one["[v]"]) == alone.pointer("/results/0/rows/0/[v]");
-        if !hit || got != reference || !same_alone {
-            wrong.push(format!("{q}: by blocks {hit}, alone {same_alone}"));
+        for vectors in [false, true] {
+            set_vectors_off(!vectors);
+            let before = (blocks_hits().1, vector_hits());
+            let got = cleared(&mut s, &all).unwrap();
+            let hit = (blocks_hits().1 > before.0, vector_hits() > before.1);
+            let alone = cleared(
+                &mut s,
+                &format!("EVALUATE ROW(\"v\", CALCULATE({q}, F[N] = {n}))"),
+            )
+            .unwrap();
+            set_vectors_off(false);
+            let rows = got.pointer("/results/0/rows").and_then(Value::as_array).unwrap();
+            let of_one = rows.iter().find(|r| r["F[N]"] == n).unwrap();
+            let same_alone = Some(&of_one["[v]"]) == alone.pointer("/results/0/rows/0/[v]");
+            if hit != (true, vectors) || got != reference || !same_alone {
+                wrong.push(format!(
+                    "{q}, vectors {vectors}: by blocks and on vectors {hit:?}, alone {same_alone}\n  {reference}\n  {got}"
+                ));
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

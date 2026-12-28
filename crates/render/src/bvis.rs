@@ -463,10 +463,10 @@ impl Opts<'_> {
         }
     }
 
-    /// Bar `p` with the border the options set (`outline`).
+    /// Bar or point `p` with the border the options set (`outline`).
     pub(crate) fn outlined(&self, mut p: Prim, k: &Look) -> Prim {
         if self.flag("outline", "show", false)
-            && let Prim::Rect { deco, .. } = &mut p
+            && let Prim::Rect { deco, .. } | Prim::Circle { deco, .. } = &mut p
         {
             deco.stroke = self.color("outline", "color", k.label);
             deco.sw = r2(self.num("outline", "width", 1.0, 0.5, 10.0));

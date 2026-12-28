@@ -752,6 +752,8 @@ fn every_command_declares_how_it_is_journaled() {
         "source.privacy",
         // the rows a refresh keeps, read again from the sources: no edit of the open file
         "model.forget_data",
+        // what this user's windows keep between two openings of a report, never in the file
+        "view.kept",
         // which connectors DirectQuery tables may query: a session setting, never saved
         "view.set_direct_query",
     ];
