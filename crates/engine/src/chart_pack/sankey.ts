@@ -12,9 +12,10 @@
 // bars, labels bolder in Bold. The TypeScript twin of crates/render/src/chart_pack/sankey.rs.
 "use strict";
 
-import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, highlighted, hlNum, langOf, lookOfInput, optBool, optColor, optNum, optionsOf, poly, rect, rowsOf, shownOr, text, textIn } from "./kit";
+import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, highlighted, hlNum, langOf, lookOfInput, optBool, optColor, optNum, optionsOf, outlined, poly, rect, rowsOf, shownOr, text, textIn } from "./kit";
 import { bar, bold, color as colorOf, dim, part, pushCard, textW } from "./runtime/style";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
+import { nameIn } from "./runtime/room";
 import { word } from "./runtime/strings";
 
 /** Most step fields (the `steps` role) between a row's source and destination. */
@@ -458,8 +459,10 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     }
     const withNote = broken > 0;
     // the first column's labels on the left of their nodes, the last column's on the right: room
-    // beside the nodes for the widest of each (at most 30% of the width on each side)
-    const room = (w - 2 * PAD) * 0.3;
+    // beside the nodes for the widest of each (at most 30% of the width on each side, or the five
+    // letters that still name one)
+    const inner = w - 2 * PAD;
+    const room = Math.max(inner * 0.3, Math.min(5 * 0.55 * size + 7, inner * 0.4));
     let ml = 0;
     let mr = 0;
     if (showLabels) {
@@ -650,7 +653,7 @@ export function layoutSankey(input: any, w: number, h: number): Out {
             hit.fade = true;
         }
         out.hits.push(hit);
-        p.push(bar(k, xOf(x.col), x.y, nodeW, Math.max(x.h, 1), color(i), ""));
+        p.push(outlined(bar(k, xOf(x.col), x.y, nodeW, Math.max(x.h, 1), color(i), ""), o, k));
     }
     const weight = bold(k) ? 600 : 400;
     if (showLabels) {
@@ -663,7 +666,7 @@ export function layoutSankey(input: any, w: number, h: number): Out {
             // to the next column
             const outer = ncols > 1 && x.col === 0 ? ml : x.col === ncols - 1 ? mr : 0;
             const avail = outer > 0 ? outer - 6 : step - nodeW - 8;
-            const label = fit(x.label, size, avail);
+            const label = nameIn(x.label, size, avail);
             if (label !== "") {
                 labs.push({ i, y, label, keep: false });
             }

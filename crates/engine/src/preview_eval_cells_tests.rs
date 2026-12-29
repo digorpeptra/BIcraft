@@ -150,7 +150,7 @@ const MEASURES: &[(&str, &str, bool)] = &[
         true,
     ),
     // errors in some cells
-    ("Débordement", "[CA] * 100000000 * 100000000", false),
+    ("Débordement", "[CA] * 1E35", false),
     ("Texte + 1", "IF([Qte] > 5, [Niveau] + 1, [CA])", false),
     ("Erreur", "IF([Qte] > 5, ERROR(\"trop\"), [CA])", false),
 ];
@@ -235,6 +235,9 @@ fn agree(s: &mut Session, q: &str) -> bool {
     set_cells_off(true);
     let want = evaluate(s, q, true);
     set_cells_off(false);
+    if let Some(why) = super::batch::plan_differs(s, q, &want, 1e3) {
+        panic!("{why}");
+    }
     s.execute("dax.clear_cache", &json!({})).unwrap();
     let got = evaluate(s, q, true);
     let ok = match (&want, &got) {
@@ -247,6 +250,7 @@ fn agree(s: &mut Session, q: &str) -> bool {
 
 #[test]
 fn composite_cells_agree_with_the_cells_one_by_one() {
+    let _evaluator = crate::preview::by_evaluator();
     let cases = std::env::var("BICRAFT_FUZZ_CASES")
         .ok()
         .and_then(|n| n.parse().ok())
@@ -302,6 +306,7 @@ fn composite_cells_agree_with_the_cells_one_by_one() {
 
 #[test]
 fn the_measures_of_a_report_are_computed_at_once() {
+    let _evaluator = crate::preview::by_evaluator();
     let sp = Spec {
         rows: 2500,
         products: 60,
@@ -315,8 +320,9 @@ fn the_measures_of_a_report_are_computed_at_once() {
     };
     let mut s = star(&sp, 7);
     for (name, _, at_once) in MEASURES {
+        // (by year and not by month alone: the days of one month of several years are refused by `SAMEPERIODLASTYEAR`)
         for groups in [
-            "Calendrier[Mois], Produit[ProduitKey]",
+            "Calendrier[Annee], Produit[ProduitKey]",
             "Magasin[Region], Produit[ProduitKey]",
             "Calendrier[Annee], Calendrier[Mois], Produit[Categorie]",
         ] {
@@ -332,6 +338,7 @@ fn the_measures_of_a_report_are_computed_at_once() {
 /// one; with a filter around them, and `ALLSELECTED` in the measure.
 #[test]
 fn composite_measures_of_a_tables_rows_are_computed_at_once() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut r = Rng(77);
     let sp = Spec {
         both: false,
@@ -349,7 +356,9 @@ fn composite_measures_of_a_tables_rows_are_computed_at_once() {
     ] {
         for q in [
             format!("EVALUATE {q}"),
-            format!("EVALUATE CALCULATETABLE({q}, Produit[Categorie] <> \"C01\", Calendrier[Mois] < 9)"),
+            format!(
+                "EVALUATE CALCULATETABLE({q}, Produit[Categorie] <> \"C01\", Calendrier[Annee] = 2022, Calendrier[Mois] < 9)"
+            ),
         ] {
             let before = over_hits()[0];
             assert!(agree(&mut s, &q), "{q}");
@@ -362,6 +371,7 @@ fn composite_measures_of_a_tables_rows_are_computed_at_once() {
 /// the grouping unless a measure tells whether it is filtered.
 #[test]
 fn a_grouping_column_the_rows_imply_changes_nothing() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut r = Rng(79);
     let sp = Spec {
         both: false,
@@ -393,6 +403,7 @@ fn a_grouping_column_the_rows_imply_changes_nothing() {
 /// A column the grouping's own column decides, or not: a product's category, a category's product.
 #[test]
 fn another_column_of_the_groupings_table_is_read_off_its_rows() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut r = Rng(78);
     let sp = Spec {
         both: false,
@@ -469,6 +480,7 @@ fn measures_used_many_times_are_looked_into_once() {
 /// The usual form of a ranking, by the ranked column alone.
 #[test]
 fn a_ranking_by_its_only_column_is_computed_at_once() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut r = Rng(31);
     let sp = Spec {
         both: false,
@@ -530,6 +542,49 @@ pub(super) fn shown(s: &mut Session, fields: &Value, cap: Option<usize>, off: bo
     data
 }
 
+/// By blocks, a chart with more combinations than are evaluated one by one says what stopped it: DAX's error, as with
+/// few of them, and not their number.
+#[test]
+fn a_chart_past_the_cap_says_the_error_of_its_measure() {
+    let mut r = Rng(5);
+    let sp = Spec {
+        both: false,
+        rows: 1500,
+        ..spec(&mut r)
+    };
+    let mut s = star(&sp, 11);
+    run(&mut s, "report.new", json!({}));
+    run(&mut s, "page.add", json!({"display_name": "Main"}));
+    let failing = "IF(ISBLANK([CA]), BLANK(), ERROR(\"too much\"))";
+    let measure = json!({"table": "Ventes", "name": "Failing", "expression": failing});
+    run(&mut s, "measure.add", measure);
+    run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "clusteredColumnChart", "x": 0, "y": 0, "width": 400, "height": 300,
+               "fields": [{"role": "Category", "field": "Produit[ProduitKey]"},
+                          {"role": "Series", "field": "Magasin[Region]"},
+                          {"role": "Y", "field": "[Failing]"}]}),
+    );
+    let mut said = |cap: Option<usize>| {
+        run(&mut s, "dax.clear_cache", json!({}));
+        super::set_candidates_cap(cap);
+        super::set_wide(cap.is_some());
+        let (snap, _) = super::batch::by_plan(|| s.snapshot());
+        super::set_wide(false);
+        super::set_candidates_cap(None);
+        let pages = snap["report"]["pages"].as_array().cloned().unwrap_or_default();
+        let visuals = pages
+            .iter()
+            .flat_map(|p| p["visuals"].as_array().cloned().unwrap_or_default());
+        let data: Vec<Value> = visuals.map(|v| v["data"].clone()).collect();
+        (data[0]["status"].clone(), data[0]["reason"].clone())
+    };
+    let (few, past) = (said(None), said(Some(3)));
+    assert!(few.1.as_str().is_some_and(|r| r.contains("too much")), "{few:?}");
+    assert_eq!(few, past);
+}
+
 #[test]
 fn a_visual_past_the_cap_shows_what_its_cells_give() {
     let mut r = Rng(5);
@@ -585,6 +640,7 @@ fn a_tie_shares_its_place() {
 /// value is folded.
 #[test]
 fn the_values_of_every_cell_are_listed_from_one_scan() {
+    let _evaluator = crate::preview::by_evaluator();
     let listed = || super::storage::LISTED_BY_CELL.with(std::cell::Cell::get);
     let folded = || super::storage::cells::percell::per_cell_hits().0;
     for (dirty, packed) in [(true, true), (true, false), (false, true)] {

@@ -483,6 +483,7 @@ fn sums_of_whole_numbers_keep_their_last_digits() {
 /// such: two totals of one double have their own ranks, and their sum its last digit.
 #[test]
 fn rows_iterated_in_the_cells_keep_the_last_digits() {
+    let _evaluator = crate::preview::by_evaluator();
     let big = 9_007_199_254_740_992i64;
     let mut d = Few::new();
     for (id, cat, n) in [(1, "k", big), (2, "k", big + 1), (3, "k", 2), (4, "l", 5)] {

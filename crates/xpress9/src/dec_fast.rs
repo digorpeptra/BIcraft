@@ -386,7 +386,7 @@ impl<'a> Bits<'a> {
     #[inline(always)]
     fn consume(&mut self, k: u32) {
         self.buf >>= k & 63;
-        self.n = self.n.saturating_sub(k);
+        self.n = self.n.wrapping_sub(k);
     }
 
     /// Reads `k <= 31` bits.
@@ -628,9 +628,10 @@ impl Scratch {
     }
 }
 
-/// Literal-table entry fields: first literal (bits 0-7), second literal (8-15), length of the
-/// first codeword (16-20), length of both (21-25), number of literals (30-31; 0 = none, decode
-/// the general way).
+/// Literal-table entry fields: length of both codewords (bits 0-7), first literal (8-15), second literal (16-23),
+/// length of the first codeword (24-28), number of literals (30-31). The length is where a shift takes it from as it is.
+/// Without a literal (0 in 30-31): the pointer whose codeword the bits start with (its symbol in 8-23, its length in
+/// 0-7), or 0 when it is longer than them, to decode the general way.
 const LIT_ONE: u32 = 1 << 30;
 const LIT_TWO: u32 = 2 << 30;
 
@@ -639,23 +640,24 @@ const LIT_TWO: u32 = 2 << 30;
 /// do; 0 when it is not. Two literals per lookup halve the dependent table loads on text-like
 /// data. Derived from the root of the short-symbol table, so it decodes exactly the same.
 fn build_literal_table(short: &[DecodeEntry], root: usize, out: &mut Literals) {
-    let entry = |i: usize| -> Option<(u32, u32)> {
+    let symbol = |i: usize| -> Option<(u32, u32)> {
         let e = i32::from(*short.get(root + i)?);
         let (symbol, len) = (e >> 4, (e & 15) as u32);
-        (e >= 0 && symbol < 256 && (1..=LITERAL_BITS).contains(&len)).then_some((symbol as u32, len))
+        (e >= 0 && (1..=LITERAL_BITS).contains(&len)).then_some((symbol as u32, len))
     };
+    let entry = |i: usize| symbol(i).filter(|&(symbol, _)| symbol < 256);
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = match entry(i) {
-            None => 0,
+            None => symbol(i).map_or(0, |(pointer, len)| pointer << 8 | len),
             Some((first, len1)) => {
                 // the bits after the first codeword pick the second root entry when the second
                 // codeword is that short
                 let rest = i >> len1;
                 match entry(rest) {
                     Some((second, len2)) if len1 + len2 <= LITERAL_BITS => {
-                        LIT_TWO | first | second << 8 | len1 << 16 | (len1 + len2) << 21
+                        LIT_TWO | first << 8 | second << 16 | len1 << 24 | (len1 + len2)
                     }
-                    _ => LIT_ONE | first | len1 << 16 | len1 << 21,
+                    _ => LIT_ONE | first << 8 | len1 << 24 | len1,
                 }
             }
         };
@@ -713,12 +715,22 @@ pub(crate) fn decode_job(
     Ok(true)
 }
 
+/// What the start of a block says.
+struct Opened {
+    last_ptr: bool,
+    offsets: [usize; 4],
+    short_root: usize,
+    long_root: usize,
+    /// Its symbols are the 256 literals, of eight bits each.
+    even: bool,
+}
+
 /// `Xpress9DecodeState`: the MTF state and both Huffman tables of a block.
 fn read_state(
     br: &mut BitReader<'_>,
     params: &SessionParams,
     scratch: &mut Scratch,
-) -> Result<(bool, [usize; 4], usize, usize), Error> {
+) -> Result<Opened, Error> {
     let mut last_ptr = false;
     let mut offsets = [0usize; 4];
     if params.mtf_count > 0 {
@@ -758,7 +770,16 @@ fn read_state(
         LZ77_LONG_LENGTH_DECODE_ROOT_BITS,
         LZ77_LONG_LENGTH_DECODE_TAIL_BITS,
     )?;
-    Ok((last_ptr, offsets, short_root, long_root))
+    let even = short_lengths
+        .split_first_chunk::<256>()
+        .is_some_and(|(literals, others)| *literals == [8; 256] && others.iter().all(|&n| n == 0));
+    Ok(Opened {
+        last_ptr,
+        offsets,
+        short_root,
+        long_root,
+        even,
+    })
 }
 
 /// Is any byte of `start..start + len` (job positions) still unknown?
@@ -786,6 +807,8 @@ struct Run<'a> {
     offsets: [usize; 4],
     short_root: usize,
     long_root: usize,
+    /// [`Opened::even`].
+    even: bool,
 }
 
 impl<'a> Run<'a> {
@@ -797,7 +820,13 @@ impl<'a> Run<'a> {
             .get(BLOCK_HEADER_SIZE..)
             .ok_or(Error::Truncated("block payload"))?;
         let mut br = BitReader::new(payload);
-        let (last_ptr, offsets, short_root, long_root) = read_state(&mut br, &job.params, scratch)?;
+        let Opened {
+            last_ptr,
+            offsets,
+            short_root,
+            long_root,
+            even,
+        } = read_state(&mut br, &job.params, scratch)?;
         if br.consumed_bits() != u64::from(header.huffman_table_bits()) {
             return Err(Error::CorruptedData("Huffman table size mismatch"));
         }
@@ -805,7 +834,9 @@ impl<'a> Run<'a> {
             .checked_add(header.original_size as usize)
             .filter(|e| *e <= job.out_len)
             .ok_or(Error::CorruptedData("block size mismatch"))?;
-        build_literal_table(&scratch.short, short_root, &mut scratch.literals);
+        if !even {
+            build_literal_table(&scratch.short, short_root, &mut scratch.literals);
+        }
         Ok(Run {
             bits: Bits::new(payload, br.consumed_bits()),
             payload_bits: u64::from(header.encoded_size_bits)
@@ -817,7 +848,37 @@ impl<'a> Run<'a> {
             offsets,
             short_root,
             long_root,
+            even,
         })
+    }
+
+    /// Decodes the literals of a block of nothing else, all of eight bits: each is where its place says, its bits
+    /// from the last to the first, as canonical codewords of one length are.
+    fn even_literals(&mut self, dst: &mut [u8]) -> Result<(), Error> {
+        let from = self.bits.consumed_bits();
+        let dst = dst.get_mut(self.at..self.end).ok_or_else(literal_position)?;
+        if from.checked_add((dst.len() as u64).saturating_mul(8)) != Some(self.payload_bits) {
+            return Err(Error::CorruptedData("block size mismatch"));
+        }
+        let cut = || Error::Truncated("block payload");
+        let first = usize::try_from(from >> 3).map_err(|_| cut())?;
+        let bytes = self.bits.data.get(first..).ok_or_else(cut)?;
+        let shift = (from & 7) as u32;
+        let low = bytes.get(..dst.len()).ok_or_else(cut)?;
+        if shift == 0 {
+            for (to, b) in dst.iter_mut().zip(low) {
+                *to = b.reverse_bits();
+            }
+        } else {
+            let high = bytes.get(1..=dst.len()).ok_or_else(cut)?;
+            for ((to, a), b) in dst.iter_mut().zip(low).zip(high) {
+                *to = (a >> shift | b << (8 - shift)).reverse_bits();
+            }
+        }
+        self.bits = Bits::new(self.bits.data, self.payload_bits);
+        self.at = self.end;
+        self.last_ptr = false;
+        Ok(())
     }
 
     /// The position after the block, once every byte is decoded.
@@ -857,6 +918,9 @@ fn decode_symbols<const ONE: bool>(
     dst: &mut [u8],
     scratch: &mut Scratch,
 ) -> Result<bool, Error> {
+    if run.even {
+        return run.even_literals(dst).map(|()| true);
+    }
     let params = &job.params;
     let window = 1usize << params.window_size_log2;
     let hist_len = job.history_len();
@@ -879,10 +943,13 @@ fn decode_symbols<const ONE: bool>(
     while p < end && !(ONE && p > start) {
         // literals follow one another where the data does not compress: up to eight of them from one
         // filled buffer, written together
+        let mut met = None;
         while !ONE && let Some(room) = dst.get_mut(p..end).and_then(|d| d.first_chunk_mut::<8>()) {
             bits.fill();
             let (mut word, mut n) = (0u64, 0u32);
             let mut only = true;
+            // (the lengths are added up as the entries are, in their lowest bits)
+            let mut used = 0u32;
             for _ in 0..LOOKUPS {
                 let lit = literals
                     .get((bits.buf & (LITERAL_TABLE_SIZE as u64 - 1)) as usize)
@@ -890,12 +957,15 @@ fn decode_symbols<const ONE: bool>(
                     .unwrap_or(0);
                 if lit < LIT_ONE {
                     only = false;
+                    met = Some(lit);
                     break;
                 }
-                bits.consume((lit >> 21) & 31);
-                word |= u64::from(lit & 0xffff) << (8 * n);
+                bits.buf >>= lit & 63;
+                used = used.wrapping_add(lit);
+                word |= u64::from((lit >> 8) & 0xffff) << ((8 * n) & 63);
                 n += lit >> 30;
             }
+            bits.n = bits.n.wrapping_sub(used & 63);
             *room = word.to_le_bytes();
             p += n as usize;
             last_ptr &= n == 0;
@@ -908,27 +978,32 @@ fn decode_symbols<const ONE: bool>(
         }
         bits.ensure();
         // then one symbol, or two literals when their codewords are short
-        let lit = literals
-            .get((bits.buf & (LITERAL_TABLE_SIZE as u64 - 1)) as usize)
-            .copied()
-            .unwrap_or(0);
+        let lit = met.unwrap_or_else(|| {
+            let next = literals.get((bits.buf & (LITERAL_TABLE_SIZE as u64 - 1)) as usize);
+            next.copied().unwrap_or(0)
+        });
         if lit >= LIT_TWO && p + 2 <= end {
-            bits.consume((lit >> 21) & 31);
+            bits.consume(lit & 31);
             *dst.get_mut(p..)
                 .and_then(|d| d.first_chunk_mut::<2>())
-                .ok_or_else(literal_position)? = [lit as u8, (lit >> 8) as u8];
+                .ok_or_else(literal_position)? = [(lit >> 8) as u8, (lit >> 16) as u8];
             p += 2;
             last_ptr = false;
             continue;
         }
         if lit >= LIT_ONE {
-            bits.consume((lit >> 16) & 31);
-            *dst.get_mut(p).ok_or_else(literal_position)? = lit as u8;
+            bits.consume((lit >> 24) & 31);
+            *dst.get_mut(p).ok_or_else(literal_position)? = (lit >> 8) as u8;
             p += 1;
             last_ptr = false;
             continue;
         }
-        let mut symbol = decode_symbol(&mut bits, short, short_root, SHORT_ROOT_BITS, SHORT_TAIL_BITS)?;
+        let mut symbol = if lit == 0 {
+            decode_symbol(&mut bits, short, short_root, SHORT_ROOT_BITS, SHORT_TAIL_BITS)?
+        } else {
+            bits.consume(lit & 31);
+            (lit >> 8) as usize
+        };
         if symbol < 256 {
             *dst.get_mut(p).ok_or_else(literal_position)? = symbol as u8;
             p += 1;
@@ -1114,7 +1189,7 @@ impl Lane<'_, '_> {
             };
             self.run = Run::open(block, self.of.job, at, self.of.scratch)?;
             // where matches are many, the bytes of one block already keep the processor busy
-            if !mostly_literals(&block.header) {
+            if self.run.even || !mostly_literals(&block.header) {
                 self.symbols::<false>()?;
             }
         }
@@ -1143,7 +1218,7 @@ pub(crate) fn decode_beside(jobs: Vec<Beside<'_, '_>>) -> Result<(), Error> {
         };
         let run = Run::open(first, of.job, 0, of.scratch)?;
         let mut lane = Lane { of, left, run };
-        if !mostly_literals(&first.header) {
+        if lane.run.even || !mostly_literals(&first.header) {
             lane.symbols::<false>()?;
         }
         if lane.go_on()? {
@@ -1177,6 +1252,8 @@ struct Hot<'l> {
     /// The literals found since the last write, and how many.
     word: u64,
     n: u32,
+    /// The bits they took, in the lowest ones.
+    used: u32,
     room: &'l mut [u8],
     literals: &'l Literals,
 }
@@ -1189,6 +1266,7 @@ fn literals_beside(lanes: &mut [Lane<'_, '_>; SIDE_BY_SIDE]) {
         at: 0,
         word: 0,
         n: 0,
+        used: 0,
         room: l.of.dst.get_mut(l.run.at..l.run.end).unwrap_or_default(),
         literals: &l.of.scratch.literals,
     });
@@ -1199,7 +1277,7 @@ fn literals_beside(lanes: &mut [Lane<'_, '_>; SIDE_BY_SIDE]) {
             .all(|h| h.at + 8 <= h.room.len() && h.bits.fill_fast())
     {
         for h in &mut hot {
-            (h.word, h.n) = (0, 0);
+            (h.word, h.n, h.used) = (0, 0, 0);
         }
         for _ in 0..LOOKUPS {
             for h in &mut hot {
@@ -1208,10 +1286,12 @@ fn literals_beside(lanes: &mut [Lane<'_, '_>; SIDE_BY_SIDE]) {
                     .get((h.bits.buf & (LITERAL_TABLE_SIZE as u64 - 1)) as usize)
                     .copied()
                     .unwrap_or(0);
-                // (an entry of no literal is 0: nothing is read, nothing is added)
                 on &= lit >= LIT_ONE;
-                h.bits.consume((lit >> 21) & 31);
-                h.word |= u64::from(lit & 0xffff) << ((8 * h.n) & 63);
+                // (nothing is read of a pointer, and nothing added)
+                let lit = if lit >= LIT_ONE { lit } else { 0 };
+                h.bits.buf >>= lit & 63;
+                h.used = h.used.wrapping_add(lit);
+                h.word |= u64::from((lit >> 8) & 0xffff) << ((8 * h.n) & 63);
                 h.n += lit >> 30;
             }
         }
@@ -1220,6 +1300,7 @@ fn literals_beside(lanes: &mut [Lane<'_, '_>; SIDE_BY_SIDE]) {
                 *room = h.word.to_le_bytes();
             }
             h.at += h.n as usize;
+            h.bits.n = h.bits.n.wrapping_sub(h.used & 63);
         }
     }
     let done = hot.map(|h| (h.bits.next, h.bits.buf, h.bits.n, h.at));

@@ -23,7 +23,8 @@ use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
 use super::filters::{self, Cond, Item, Operand, Val};
-use super::{Ctx, Fail, Plan, Query, data_type_name, finish_data, format, grid, whole};
+use super::said::Lacks;
+use super::{Ctx, Fail, Plan, Query, data_type_name, failed, finish_data, format, grid, whole};
 
 /// Most levels shown (Desktop takes one per Explain-by field).
 const MAX_LEVELS: usize = 16;
@@ -309,41 +310,38 @@ fn sub_visual(v: &Visual, fields: Vec<FieldBinding>) -> Visual {
     d
 }
 
-/// The rows (`data.rows` JSON) of `v` under `filters`.
-fn run(
-    ctx: &mut Ctx<'_>,
-    v: &Visual,
-    filters: &[Item],
-    plan: &Plan,
-) -> Result<(Vec<Value>, usize, Vec<String>), String> {
+/// The rows (`data.rows` JSON) of `v` under `filters` and the measure filters of `plan`, and how many there are.
+fn run(ctx: &mut Ctx<'_>, v: &Visual, filters: &[Item], plan: &Plan) -> Result<(Vec<Value>, usize), Fail> {
+    // (a measure that filters the tree is not always the one it analyses)
+    let mut extra = Vec::new();
+    for o in plan.values.iter().flat_map(Cond::operands) {
+        super::add_extra(v, &mut extra, super::operand_field(o));
+    }
     let q = Query {
         filters,
-        extra: &[],
-        conditions: false,
+        extra: &extra,
+        conditions: !plan.values.is_empty(),
     };
-    let grid = grid(ctx, v, &q).map_err(Fail::reason)?;
+    let grid = grid(ctx, v, &q)?;
     let level_plan = Plan {
         items: filters.to_vec(),
         values: plan.values.clone(),
+        lines: None,
         ignored: Vec::new(),
     };
     let rules = format::Rules::of(v, None);
-    let mut notes = Vec::new();
     let (d, _) = finish_data(
         ctx,
         v,
         grid,
-        &[],
+        &extra,
         &level_plan,
         &rules,
         Vec::new(),
         &[],
         super::Keep::First,
         0,
-    );
-    if let Some(r) = d.get("filters_ignored_reason").and_then(Value::as_str) {
-        notes.push(r.to_string());
-    }
+    )?;
     let total = d
         .get("total_rows")
         .and_then(Value::as_u64)
@@ -354,7 +352,7 @@ fn run(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    Ok((rows, total, notes))
+    Ok((rows, total))
 }
 
 /// A member value as a filter literal (dates are ISO text in the rows).
@@ -386,9 +384,8 @@ pub(super) fn same_member(a: &Value, b: &Value, keys: &TextStorage) -> bool {
 type Members = Vec<(Value, Value)>;
 /// Each member's tooltip fields.
 type Tips = Vec<Vec<Value>>;
-/// A level's members, its member count before the cap, the filters it could not apply, and
-/// each member's tooltip fields.
-type LevelRows = (Members, usize, Vec<String>, Tips);
+/// A level's members, its member count before the cap, and each member's tooltip fields.
+type LevelRows = (Members, usize, Tips);
 
 /// The visual's tooltip fields that a member's row can evaluate (measures and aggregations: a
 /// bare column would split the members), as indices in `Visual::fields`. Desktop 2.161.732.0
@@ -412,15 +409,15 @@ fn level_nodes(
     analyze: usize,
     filters: &[Item],
     plan: &Plan,
-) -> Result<LevelRows, String> {
+) -> Result<LevelRows, Fail> {
     let (Some(f), Some(m)) = (v.fields.get(field), v.fields.get(analyze)) else {
-        return Err("a level names no field of the visual".into());
+        return super::unsupported("a level names no field of the visual");
     };
     let tips = tooltip_fields(v);
     let mut fields = vec![f.clone(), m.clone()];
     fields.extend(tips.iter().filter_map(|t| v.fields.get(*t)).cloned());
     let pv = sub_visual(v, fields);
-    let (rows, total, notes) = run(ctx, &pv, filters, plan)?;
+    let (rows, total) = run(ctx, &pv, filters, plan)?;
     let mut nodes = Vec::with_capacity(rows.len());
     let mut cells = Vec::with_capacity(rows.len());
     for r in rows {
@@ -429,7 +426,7 @@ fn level_nodes(
         nodes.push((cell(0), cell(1)));
         cells.push((0..tips.len()).map(|k| cell(k.saturating_add(2))).collect());
     }
-    Ok((nodes, total, notes, cells))
+    Ok((nodes, total, cells))
 }
 
 /// An AI split's score of `nodes`: the extreme measure (absolute mode) or the extreme ratio of a
@@ -486,6 +483,37 @@ fn path_item(v: &Visual, field: usize, value: &Value, model: &bicraft_model::Sem
     }))
 }
 
+/// The value of the root: the measure `m` alone. A filter on a measure is on the groups of all the columns
+/// `explain`, as in a table of them, and the root is the total of the groups it keeps, whatever levels are shown
+/// (Power BI Desktop 2.161.851.0, 2026-12-29, docs/render.md "Decomposition tree").
+fn root_of(
+    ctx: &mut Ctx<'_>,
+    v: &Visual,
+    m: &FieldBinding,
+    explain: &[usize],
+    plan: &Plan,
+) -> Result<Value, Fail> {
+    let last = |mut l: Vec<Value>| l.pop().unwrap_or(Value::Null);
+    if plan.values.is_empty() || explain.is_empty() {
+        let (rows, _) = run(ctx, &sub_visual(v, vec![m.clone()]), &plan.items, plan)?;
+        return Ok(rows
+            .first()
+            .and_then(Value::as_array)
+            .map_or(Value::Null, |r| last(r.clone())));
+    }
+    let by = explain.iter().filter_map(|i| v.fields.get(*i)).chain([m]);
+    let all = sub_visual(v, by.cloned().collect());
+    run(ctx, &all, &plan.items, plan)?;
+    let Some(kept) = ctx.st.kept_groups.take() else {
+        // (its levels are shown all the same)
+        ctx.st.note_lack(Lacks::Totals, super::untotalled::MANY_KEPT);
+        return Ok(Value::Null);
+    };
+    let filters = super::untotalled::filtered(ctx, &plan.items, kept)?;
+    let total = super::general::totals(ctx, &all, &filters)?;
+    Ok(last(total.iter().map(super::out_json).collect()))
+}
+
 /// The tree's `data` (`status`, `columns`, `rows`, `decomp`), or why it cannot be evaluated.
 pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<String>) -> Value {
     let spec = Spec::of(v);
@@ -494,23 +522,11 @@ pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<Str
         return super::status("unsupported", "the decomposition tree has no field to analyze");
     };
     let model = ctx.model;
-    let mut notes = notes;
-    // the root: the measure alone
     let root = match v.fields.get(analyze) {
-        Some(m) => {
-            let pv = sub_visual(v, vec![m.clone()]);
-            match run(ctx, &pv, &plan.items, plan) {
-                Ok((rows, _, n)) => {
-                    notes.extend(n);
-                    rows.first()
-                        .and_then(Value::as_array)
-                        .and_then(|r| r.first())
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                }
-                Err(r) => return super::status("unsupported", r),
-            }
-        }
+        Some(m) => match root_of(ctx, v, m, &spec.explain, plan) {
+            Ok(x) => x,
+            Err(f) => return failed(f),
+        },
         None => Value::Null,
     };
     let relative = v
@@ -544,27 +560,24 @@ pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<Str
                     break;
                 };
                 match level_nodes(ctx, v, f, analyze, &filters, plan) {
-                    Ok((nodes, total, n, tips)) => {
-                        notes.extend(n);
-                        Some((f, nodes, total, tips))
-                    }
-                    Err(r) => return super::status("unsupported", r),
+                    Ok((nodes, total, tips)) => Some((f, nodes, total, tips)),
+                    Err(f) => return failed(f),
                 }
             }
             Some(ai) => {
                 let mut best: Option<(f64, usize, Members, usize, Tips)> = None;
-                for f in spec
-                    .explain
-                    .iter()
-                    .copied()
-                    .filter(|f| !used.contains(f) && !later.contains(f))
-                    .take(MAX_CANDIDATES)
-                {
-                    let (nodes, total, n, tips) = match level_nodes(ctx, v, f, analyze, &filters, plan) {
+                let fields = spec.explain.iter().copied();
+                let mut fields = fields.filter(|f| !used.contains(f) && !later.contains(f));
+                for f in fields.by_ref().take(MAX_CANDIDATES) {
+                    let (nodes, total, tips) = match level_nodes(ctx, v, f, analyze, &filters, plan) {
                         Ok(x) => x,
-                        Err(r) => return super::status("unsupported", r),
+                        Err(f) => return failed(f),
                     };
-                    notes.extend(n);
+                    if total > nodes.len() {
+                        let read = nodes.len();
+                        let why = format!("an AI split compares the first {read} of {total} members");
+                        ctx.st.note_lack(Lacks::Calculations, why);
+                    }
                     let Some((_, x)) = score(&nodes, ai, relative) else {
                         continue;
                     };
@@ -578,6 +591,10 @@ pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<Str
                     if better {
                         best = Some((x, f, nodes, total, tips));
                     }
+                }
+                if fields.next().is_some() {
+                    let why = format!("an AI split compares {MAX_CANDIDATES} fields at most");
+                    ctx.st.note_lack(Lacks::Calculations, why);
                 }
                 best.map(|(_, f, nodes, total, tips)| (f, nodes, total, tips))
             }
@@ -628,7 +645,7 @@ fn to_json(
     root: &Value,
     levels: &[Level],
     shift: usize,
-    mut notes: Vec<String>,
+    notes: Vec<String>,
 ) -> Value {
     let width = v.fields.len();
     let columns: Vec<Value> = v
@@ -697,22 +714,18 @@ fn to_json(
     o.insert("columns".into(), Value::Array(columns));
     let n = rows.len();
     o.insert("rows".into(), Value::Array(rows));
-    o.insert("truncated".into(), json!(false));
-    o.insert("total_rows".into(), json!(n));
+    // the members past a level's most: the tree says how many rows it draws of how many
+    let left = levels
+        .iter()
+        .map(|l| l.total.saturating_sub(l.nodes.len()))
+        .fold(0, usize::saturating_add);
+    o.insert("truncated".into(), json!(left > 0));
+    o.insert("total_rows".into(), json!(n.saturating_add(left)));
     o.insert(
         "decomp".into(),
         json!({"analyze": analyze, "root": root, "levels": levels_json, "shift": shift, "options": options(v)}),
     );
-    notes.dedup();
-    if !notes.is_empty() {
-        o.insert("filters_ignored".into(), Value::Bool(true));
-        let mut text = notes.join("; ");
-        if text.len() > 1000 {
-            let cut = text.char_indices().nth(1000).map_or(text.len(), |(i, _)| i);
-            text.truncate(cut);
-        }
-        o.insert("filters_ignored_reason".into(), json!(text));
-    }
+    super::put_ignored(&mut o, notes);
     Value::Object(o)
 }
 

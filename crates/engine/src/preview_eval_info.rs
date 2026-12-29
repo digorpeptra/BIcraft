@@ -32,7 +32,7 @@ use serde_json::Value;
 
 use super::super::Fail;
 use super::tables::parse_date_text;
-use super::{Engine, Scope, TCol, Tab, V, arg, dax_error, equal_vals, text_of};
+use super::{Engine, Scope, TCol, Tab, V, dax_error, equal_vals, text_of};
 use crate::refresh_info::{RefreshInfo, TableRefresh};
 
 /// Most rows an INFO function returns (one per object of the model).
@@ -52,6 +52,12 @@ fn data_type(t: T) -> DataType {
 /// The INFO functions this module evaluates, with their columns.
 fn layout(up: &str) -> Option<&'static [(&'static str, T)]> {
     info_columns(up)
+}
+
+/// The columns of an `INFO` function; `None`: it is one that is not answered.
+pub(super) fn columns(up: &str) -> Option<Vec<TCol>> {
+    let of = |(n, t): &(&'static str, T)| TCol::named(*n, Some(data_type(*t)));
+    Some(layout(up)?.iter().map(of).collect())
 }
 
 // --- values -----------------------------------------------------------------------------------
@@ -785,11 +791,29 @@ impl Engine<'_, '_> {
         if !up.starts_with("INFO.") {
             return Ok(None);
         }
+        let mut given = Vec::with_capacity(args.len());
+        for a in args {
+            given.push(match a {
+                Some(e) => Some(self.scalar(e, s)?),
+                None => None,
+            });
+        }
+        self.info_rows(up, &given).map(Some)
+    }
+
+    /// Refuses, in a measure of the model, a function that a query alone may ask.
+    pub(super) fn info_allowed(&self, up: &str) -> Result<(), Fail> {
         if bicraft_dax::is_query_only_info(up) && self.in_model_measure > 0 {
             return dax_error(format!(
                 "{up} can only be used in a DAX query, not in a measure of the model"
             ));
         }
+        Ok(())
+    }
+
+    /// The table of a function of [`Engine::info_table`], for the values of its arguments.
+    pub(super) fn info_rows(&mut self, up: &str, args: &[Option<V>]) -> Result<Tab, Fail> {
+        self.info_allowed(up)?;
         let Some(layout) = layout(up) else {
             return super::unsupported(format!(
                 "{up}() lists what a running engine holds or works out, which bicraft does not have"
@@ -809,36 +833,33 @@ impl Engine<'_, '_> {
         let mut restrictions: Vec<(usize, V)> = Vec::new();
         for pair in args.chunks(2) {
             let name = match pair.first().and_then(Option::as_ref) {
-                Some(e) => text_of(&self.scalar(e, s)?),
+                Some(v) => text_of(v),
                 None => return dax_error(format!("{up}(): a restriction without a name")),
             };
             let Some(pos) = layout.iter().position(|(n, _)| n.eq_ignore_ascii_case(&name)) else {
                 return dax_error(format!("{up}(): `{name}` is not a restriction of this function"));
             };
-            let value = match arg(pair, 1) {
-                Some(e) => self.scalar(e, s)?,
-                None => V::Blank,
-            };
+            let value = pair.get(1).cloned().flatten().unwrap_or(V::Blank);
             restrictions.push((pos, value));
         }
         let session: &crate::Session = self.ctx.s;
         let times = Times {
             backup: crate::refresh_info::load(session),
             own: self.ctx.own().map(|o| {
-                let times = crate::refresh::TableTimes::of(&o.snapshot);
+                let times = crate::refresh::TableTimes::new(&o.refreshed_at, &o.notes);
                 let time = |t: &str| parse_date_text(times.get(t).trim_end_matches('Z'));
-                o.snapshot
-                    .tables
-                    .iter()
-                    .map(|t| (t.name.clone(), time(&t.name)))
-                    .collect()
+                let kept =
+                    |t: &bicraft_model::Table| Some((t.name.clone(), time(&self.ctx.kept(&t.name)?.stored)));
+                self.model.tables.iter().filter_map(kept).collect()
             }),
             ranges: self.ctx.own().map_or_else(Vec::new, |o| {
                 self.model
                     .tables
                     .iter()
-                    .filter(|t| o.fresh(self.model, t).is_some())
-                    .filter_map(|t| Some((t.name.clone(), o.ranges(t)?)))
+                    .filter_map(|t| {
+                        let kept = self.ctx.kept(&t.name)?;
+                        Some((t.name.clone(), o.ranges_of(&kept.stored)?))
+                    })
                     .collect()
             }),
         };
@@ -856,11 +877,7 @@ impl Engine<'_, '_> {
                 .iter()
                 .all(|(pos, want)| r.get(*pos).is_some_and(|cell| restriction_matches(cell, want)))
         });
-        let cols = layout
-            .iter()
-            .map(|(n, t)| TCol::named(*n, Some(data_type(*t))))
-            .collect();
-        Ok(Some(Tab::tuples(cols, rows)))
+        Ok(Tab::tuples(columns(up).unwrap_or_default(), rows))
     }
 }
 

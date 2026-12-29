@@ -262,14 +262,14 @@ fn a_hidden_group_hides_its_members() {
 }
 
 #[test]
-fn no_data_is_a_faded_preview() {
+fn no_data_says_so() {
     let s = snap(
         json!([{"name": "v", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": 300, "height": 200,
         "fields": [{"role": "Category", "kind": "column", "table": "Sales", "name": "Region"}, {"role": "Y", "kind": "measure", "table": "Sales", "name": "Total"}],
         "data": {"status": "unavailable", "reason": "no table data"}}]),
     );
     let img = render(&s);
-    assert_eq!(img.visuals[0].status, "preview");
+    assert_eq!(img.visuals[0].status, "no_data");
     assert!(
         img.visuals[0]
             .note
@@ -690,10 +690,11 @@ fn parts_and_cards_formatting() {
         assert_eq!(img.visuals.len(), 1, "{v}");
         assert!(ink(&img) > 0.0005, "{v}: nothing drawn");
     }
-    // Desktop draws a KPI without a trend axis as an empty box
+    // Desktop draws a KPI without a trend axis as an empty box: here it says that it lacks a field
     let kpi = json!([{"name": "k", "type": "kpi", "x": 0, "y": 0, "width": 300, "height": 200,
         "data": data(json!([{"name": "Total", "role": "Indicator", "kind": "measure"}]), json!([[5.0]]))}]);
-    assert!(ink(&render(&snap(kpi))) < 0.0005);
+    let said: Vec<String> = texts(&snap(kpi)).into_iter().map(|t| t.text).collect();
+    assert_eq!(said, ["Add fields to show data in this visual"]);
 }
 
 fn texts(s: &Value) -> Vec<canvas::TextRun> {
@@ -1710,7 +1711,7 @@ fn decomposition_trees_draw_and_click() {
         json!({"analyze": 99, "root": "x", "levels": [{"column": 1e30, "nodes": [[{}, []]], "selected": 5}]});
     let _ = render(&bad);
     bad["report"]["pages"][0]["visuals"][0]["data"] = json!({"status": "unavailable"});
-    assert_eq!(render(&bad).visuals[0].status, "preview");
+    assert_eq!(render(&bad).visuals[0].status, "no_data");
 }
 
 /// A tree's scroll arrows and its Collapse click action (G34): the arrows send the window
@@ -2727,6 +2728,41 @@ fn the_kpi_at_its_goal_is_drawn_in_the_neutral_colour() {
         value(kpi(4.0, json!({}), json!({"neutral_color": "#00AAAA"})), "4"),
         Some(rgb(0x00AAAA))
     );
+}
+
+/// A KPI's value is that of its last step, however many it has: past 1,000 it was the 1,000th's.
+#[test]
+fn a_kpi_of_many_steps_shows_the_last() {
+    let steps: Vec<Value> = (0..1_500).map(|i| json!([i, 10_000 + i])).collect();
+    let kpi = json!([{"name": "k", "type": "kpi", "x": 0, "y": 0, "width": 500, "height": 300,
+        "format": {"kpi": {"display_units": 1}},
+        "data": data(json!([{"name": "Step", "role": "TrendLine", "kind": "column", "data_type": "int64"},
+                            {"name": "Total", "role": "Indicator", "kind": "measure", "format_string": "0"}]),
+                     json!(steps))}]);
+    let shown: Vec<String> = texts(&snap(kpi)).into_iter().map(|r| r.text).collect();
+    assert!(shown.iter().any(|t| t == "11499"), "{shown:?}");
+}
+
+/// A KPI whose direction is *Low is good* is good under its goal and bad over it (it was read as *High
+/// is good*).
+#[test]
+fn a_kpi_of_which_low_is_good_is_good_under_its_goal() {
+    let kpi = |last: f64| {
+        json!([{"name": "k", "type": "kpi", "x": 0, "y": 0, "width": 500, "height": 300,
+            "format": {"kpi": {"good_color": "#00AA00", "bad_color": "#AA0000", "low_is_good": true}},
+            "data": data(json!([{"name": "Month", "role": "TrendLine", "kind": "column", "data_type": "string"},
+                                {"name": "Total", "role": "Indicator", "kind": "measure"},
+                                {"name": "Target", "role": "Goal", "kind": "measure"}]),
+                         json!([["Jan", 5.0, 4.0], ["Feb", last, 4.0]]))}])
+    };
+    let value = |last: f64, t: &str| {
+        let shown = texts(&snap(kpi(last)));
+        shown.into_iter().find(|r| r.text == t).map(|r| r.color)
+    };
+    let (good, bad) = (canvas::Rgb(0, 0xAA, 0), canvas::Rgb(0xAA, 0, 0));
+    assert_eq!(value(3.0, "3"), Some(good), "under");
+    assert_eq!(value(4.0, "4"), Some(good), "at its goal");
+    assert_eq!(value(8.0, "8"), Some(bad), "over");
 }
 
 #[test]
@@ -7361,8 +7397,8 @@ fn a_clustered_bar_chart_of_3000_categories_and_3_series_keeps_its_legend_and_co
     let ctx = data::Ctx::new(&first, &fonts, None);
     let colours = |p: &Value| -> Vec<(String, canvas::Rgb)> {
         let v = &p["report"]["pages"][0]["visuals"][0];
-        let ds = data::dataset(v, "bar", &ctx);
-        data::chart_data(&ds, &ctx, None, true, 1000)
+        let ds = data::dataset(v, &ctx);
+        data::chart_data(&ds, &ctx, None, 1000)
             .series
             .iter()
             .map(|s| (s.name.clone(), s.color))
@@ -7578,8 +7614,8 @@ fn a_stacked_area_keeps_its_legend_and_colours_across_windows() {
     let ctx = data::Ctx::new(&first, &fonts, None);
     let colours = |p: &Value| -> Vec<(String, canvas::Rgb)> {
         let v = &p["report"]["pages"][0]["visuals"][0];
-        let ds = data::dataset(v, "areaS", &ctx);
-        data::chart_data(&ds, &ctx, None, false, 1000)
+        let ds = data::dataset(v, &ctx);
+        data::chart_data(&ds, &ctx, None, 1000)
             .series
             .iter()
             .map(|s| (s.name.clone(), s.color))

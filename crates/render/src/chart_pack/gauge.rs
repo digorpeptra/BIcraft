@@ -10,6 +10,7 @@ use std::f64::consts::PI;
 
 use serde_json::{Value, json};
 
+use super::table::BAR;
 use super::waterfall::{fmt_num, format_at, pct_text, signed};
 use super::{
     Out, PAD, axis_ink, cell_label, cell_num, circle, est, fit, highlighted, hl_num, lang_of, line, look_of,
@@ -17,6 +18,7 @@ use super::{
 };
 use crate::data::{Ctx, Dataset};
 use crate::direction::Kept;
+use crate::item_scroll::{Reader, View};
 use crate::look::{Look, dim, mix, part, text_w};
 use crate::own_hits::{Target, num_text, role_col, tip_line, word};
 use crate::spec::{Prim, TextOpts, domain, dressed, inside, r2, unit_text};
@@ -28,12 +30,14 @@ pub use crate::cuts::MAX_ROWS;
 pub const MAX_DOTS: usize = 60;
 /// Values beyond this size are not read.
 pub const MAX_ABS: f64 = 1e15;
-/// Most small multiples drawn (a gauge each); the rows of later ones are left out.
+/// Most small multiples in view at once (a gauge each); the others scroll.
 pub const MAX_CELLS: usize = 36;
 /// The input cell of the `multiples` role.
 const MULTIPLES: usize = 9;
 /// The space between two small multiples.
 const GAP: f64 = 8.0;
+/// The least width of a small multiple.
+const LEAST_W: f64 = 64.0;
 /// The band colours' bases, worst to best (drawn softened unless a band colour is set).
 pub const BAND_BASES: [&str; 4] = ["#D64545", "#E0A100", "#2E9E5B", "#1C7A45"];
 /// The bases each band count takes, worst to best.
@@ -583,7 +587,7 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     if big_r.is_nan() || big_r < 16.0 {
         let vs = g.vs_own.unwrap_or_else(|| (h * 0.3).clamp(10.0, 28.0));
         let vs = whole_size(g, vs, w - 2.0 * PAD);
-        let s = fit(&g.val_text, vs, w - 2.0 * PAD);
+        let s = whole_text(g, vs, w - 2.0 * PAD);
         if !s.is_empty() {
             out.hit(g.row as i64, g.value_hit());
             out.prims.push(dressed(
@@ -676,7 +680,7 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     let vs = g.vs_own.unwrap_or_else(|| (big_r * 0.3).clamp(12.0, 40.0));
     let vs = whole_size(g, vs, 2.0 * inner - 8.0);
     let vy = cy - inner * 0.35;
-    let s = fit(&g.val_text, vs, 2.0 * inner - 8.0);
+    let s = whole_text(g, vs, 2.0 * inner - 8.0);
     // the variance under the value: the most of it that fits whole inside the ring, and between
     // the minimum and the maximum when it reaches their line, at the name size, else the tick size
     let gap = (cx - min_x - est(&g.min_text, ss) / 2.0).min(max_x - est(&g.max_text, ss) / 2.0 - cx);
@@ -773,9 +777,9 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
 fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64, h: f64) {
     let ss = g.st.set.size;
     let vs = g.vs_own.unwrap_or_else(|| (h * 0.2).clamp(12.0, 30.0));
-    let hy = PAD + vs / 2.0 + 2.0;
     let vs = whole_size(g, vs, (w - 2.0 * PAD) * 0.6);
-    let s = fit(&g.val_text, vs, (w - 2.0 * PAD) * 0.6);
+    let hy = PAD + vs / 2.0 + 2.0;
+    let s = whole_text(g, vs, (w - 2.0 * PAD) * 0.6);
     let room = w - 2.0 * PAD - est(&s, vs) - 12.0;
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
@@ -784,7 +788,7 @@ fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f
             &g.tl,
         ));
     }
-    let v = fit(&g.var_text, k.name, room);
+    let v = whole_variance(g, k.name, room);
     if !v.is_empty() {
         out.prims
             .push(text_w(w - PAD - 2.0, hy, v, k.name, &g.var_ink, "end", 0.0, 600));
@@ -918,7 +922,7 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     let block = block_of(show_var, show_ref);
     let mut y = PAD + ((area - block) / 2.0).max(0.0);
     let cx = w / 2.0;
-    let s = fit(&g.val_text, vs, w - 2.0 * PAD);
+    let s = whole_text(g, vs, w - 2.0 * PAD);
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
         let ink = if g.lit && g.hv.is_none() {
@@ -932,13 +936,8 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         ));
     }
     y += vs;
-    // the most of the variance that fits whole, else the whole line shortened
-    let v = g
-        .var_texts
-        .iter()
-        .find(|t| !t.is_empty() && est(t, k.name) <= w - 2.0 * PAD)
-        .cloned()
-        .unwrap_or_else(|| fit(&g.var_text, k.name, w - 2.0 * PAD));
+    // the most of the variance that fits whole
+    let v = whole_variance(g, k.name, w - 2.0 * PAD);
     if show_var && !v.is_empty() {
         out.prims.push(text_w(
             cx,
@@ -952,10 +951,10 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         ));
         y += k.name + 6.0;
     }
-    let r = fit(&g.ref_text, rs, w - 2.0 * PAD);
-    if show_ref && !r.is_empty() {
+    let r = &g.ref_text;
+    if show_ref && est(r, rs) <= w - 2.0 * PAD {
         out.prims.push(dressed(
-            text(cx, y + 4.0 + rs / 2.0, r, rs, &g.scale_ink, "middle"),
+            text(cx, y + 4.0 + rs / 2.0, r.clone(), rs, &g.scale_ink, "middle"),
             &g.rt,
         ));
     }
@@ -984,6 +983,23 @@ fn whole_size(g: &G, size: f64, room: f64) -> f64 {
     (size * room / wide * 100.0 - 0.5).floor().max(900.0) / 100.0
 }
 
+/// The value where it is whole in `room` pixels at `size`, else nothing.
+fn whole_text(g: &G, size: f64, room: f64) -> String {
+    if est(&g.val_text, size) <= room {
+        g.val_text.clone()
+    } else {
+        String::new()
+    }
+}
+
+/// The most of the variance that is whole in `room` pixels at `size`, else nothing.
+fn whole_variance(g: &G, size: f64, room: f64) -> String {
+    let mut all = g.var_texts.iter();
+    all.find(|t| !t.is_empty() && est(t, size) <= room)
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// The gauge `g` in a `w`×`h` box at the origin, in its style.
 fn draw_one(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
     let o = options_of(input);
@@ -995,14 +1011,9 @@ fn draw_one(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
     }
 }
 
-/// The rows of each small multiple, by the `multiples` cell's text in the order first seen (at
-/// most [`MAX_CELLS`]; rows of a later one are left out, how many counted in `cuts`), a blank one
-/// named `(Blank)`; `None` when no row has a `multiples` value (one gauge of every row).
-fn multiples(
-    input: &Value,
-    rows: &[&[Value]],
-    cuts: &mut crate::cuts::Cuts,
-) -> Option<Vec<(String, Vec<usize>)>> {
+/// The rows of each small multiple, by the `multiples` cell's text in the order first seen, a blank
+/// one named `(Blank)`; `None` when no row has a `multiples` value (one gauge of every row).
+fn multiples(input: &Value, rows: &[&[Value]]) -> Option<Vec<(String, Vec<usize>)>> {
     if !rows
         .iter()
         .any(|r| r.get(MULTIPLES).is_some_and(|v| !v.is_null()))
@@ -1010,21 +1021,20 @@ fn multiples(
         return None;
     }
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-    let mut left: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut places: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (i, r) in rows.iter().enumerate() {
         let mut name = cell_label(input, MULTIPLES, r.get(MULTIPLES));
         if name.is_empty() {
             name = visual_words::word(lang_of(input), "(Blank)").to_string();
         }
-        if let Some(g) = groups.iter_mut().find(|g| g.0 == name) {
-            g.1.push(i);
-        } else if groups.len() < MAX_CELLS {
-            groups.push((name, vec![i]));
-        } else {
-            left.insert(name);
+        match places.get(&name).and_then(|g| groups.get_mut(*g)) {
+            Some(g) => g.1.push(i),
+            None => {
+                places.insert(name.clone(), groups.len());
+                groups.push((name, vec![i]));
+            }
         }
     }
-    cuts.add("Small multiples not drawn: {0}", left.len());
     Some(groups)
 }
 
@@ -1089,7 +1099,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let large = |r: &&&[Value]| cell_num(r.get(1)).is_some_and(|v| v.abs() > MAX_ABS);
     out.cuts
         .add("Values too large to draw: {0}", rows.iter().filter(large).count());
-    let Some(groups) = multiples(input, &rows, &mut out.cuts) else {
+    let Some(groups) = multiples(input, &rows) else {
         let all: Vec<usize> = (0..rows.len()).collect();
         let Some(g) = prepare(input, &k, &all) else {
             out.cuts.nothing(false);
@@ -1102,28 +1112,61 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         draw_one(&mut out, &k, &g, input, w, h);
         return out;
     };
+    // as many as have the room for a dial with its scale (a number needs less of it, a bar more)
+    let band = k.name + 6.0;
+    let style = options_of(input).get("gaugeStyle").and_then(Value::as_str);
+    let least = band
+        + match style {
+            Some("kpi") => 40.0,
+            Some("bullet") => 64.0,
+            _ => 56.0,
+        };
+    if !rows.iter().any(|r| num_of(r.get(1)).is_some()) {
+        out.cuts.nothing(false);
+        return out;
+    }
+    let all = groups.len();
+    // the largest grid of at most `n` cells that have that room in `w` pixels
+    let fitting = |n: usize, w: f64| {
+        let fits = |n: &usize| {
+            let (_, cw, ch) = grid(*n, w, h);
+            cw >= LEAST_W && ch >= least
+        };
+        let n = (2..=n).rev().find(fits).unwrap_or(1);
+        (n, grid(n, w, h))
+    };
+    let reader = Reader::of(input);
+    let (mut shown, (mut cols, mut cw, mut ch)) = fitting(all.min(MAX_CELLS), w);
+    // with a scroll bar at its right, whole rows of cells
+    let mut view = View::new(reader, all, shown, 1);
+    if view.bar {
+        (shown, (cols, cw, ch)) = fitting(all.min(MAX_CELLS), w - BAR);
+        shown = shown.div_ceil(cols) * cols;
+        view = View::new(reader, all, shown, cols);
+    }
+    view.count_in(
+        &mut out.cuts,
+        "Small multiples not drawn: {0}",
+        "Small multiples {0}–{1} of {2}",
+    );
     let gauges: Vec<(String, Option<G>)> = groups
         .into_iter()
+        .skip(view.first)
+        .take(shown)
         .map(|(name, keep)| {
             let g = prepare(input, &k, &keep);
             (name, g)
         })
         .collect();
-    if gauges.iter().all(|g| g.1.is_none()) {
-        out.cuts.nothing(false);
-        return out;
-    }
     if !(w >= 24.0 && h >= 24.0) {
         return out;
     }
     k.push_card(&mut out.prims, w, h);
-    let (cols, cw, ch) = grid(gauges.len(), w, h);
     // the name's band over each gauge
-    let band = k.name + 6.0;
     for (j, (name, g)) in gauges.iter().enumerate() {
         let ox = (j % cols) as f64 * (cw + GAP);
         let oy = (j / cols) as f64 * (ch + GAP);
-        let s = fit(name, k.name, cw - 2.0 * PAD);
+        let s = crate::room::name(name, k.name, cw - 2.0 * PAD);
         if !s.is_empty() && ch >= band {
             out.prims.push(text_w(
                 ox + cw / 2.0,
@@ -1160,6 +1203,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             out.hits.push(hit);
         }
     }
+    let area = [0.0, 0.0, w, h];
+    let bar = view.down(&mut out.prims, &k, "multiples", ch + GAP, [w, 0.0, h], area);
+    out.scroll.extend(bar);
     out
 }
 

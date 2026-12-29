@@ -9,13 +9,14 @@
 //!
 //! Role: count value (fast-path)
 
+use bicraft_env::seams::Seam;
 use std::sync::Mutex;
 
 use super::distinct::Cut;
 use super::{BLOCK, Col, Key, Plan, Scratch, Selection, configured_threads, each_selected, morsels, pool};
 
 /// Places of a part per row it holds up to which they are counted in a table, not sorted.
-const TABLE_PLACES: usize = 4;
+const TABLE_PLACES: Seam = Seam::new("scan::counts::TABLE_PLACES", 4);
 
 /// The codes each group holds, ascending, with their rows.
 #[derive(Debug, Clone)]
@@ -147,7 +148,7 @@ fn counted<P: Place>(written: &[Vec<P>], cut: &Cut, p: usize) -> Part {
         return out;
     }
     let places = 1usize.checked_shl(cut.per.saturating_add(cut.codes));
-    if let Some(places) = places.filter(|k| *k <= n.saturating_mul(TABLE_PLACES)) {
+    if let Some(places) = places.filter(|k| *k <= n.saturating_mul(TABLE_PLACES.get())) {
         let mut table = vec![0u32; places];
         for at in written.iter().flatten() {
             if let Some(k) = table.get_mut(at.get() as usize) {
@@ -207,6 +208,7 @@ fn counts_of<P: Place>(
         || (vec![Vec::new(); cut.parts], Scratch::default()),
         |(out, scr): &mut (Vec<Vec<P>>, Scratch), start, end| {
             for at in (start..end).step_by(BLOCK) {
+                pool::read(BLOCK);
                 let len = BLOCK.min(end.saturating_sub(at));
                 each_selected(&plan, Some(values), at, len, scr, |_, g, v| {
                     let v = v.min(last);

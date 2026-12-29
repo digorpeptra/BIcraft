@@ -144,13 +144,21 @@ pub(super) fn line_cell(c: &CellValue) -> Cell<'_> {
     }
 }
 
+/// [`line_cell`] of the value of `code`, a text borrowed where it was read or from the values written out.
+pub(super) fn line_text(values: &super::store::Values, code: usize) -> Cell<'_> {
+    match values.text_in_place(code) {
+        Some(t) => Cell::Text(t),
+        None if values.in_place() => Cell::Blank,
+        None => values.get(code).map_or(Cell::Blank, line_cell),
+    }
+}
+
 /// [`line_cell`] of any value but a text.
 pub(super) fn line_plain(c: &CellValue) -> Cell<'static> {
     match c {
         CellValue::Null | CellValue::Text(_) => Cell::Blank,
         CellValue::Int(n) => Cell::Num(*n as f64),
-        CellValue::Real(x) if x.is_finite() => Cell::Num(*x),
-        CellValue::Real(_) => Cell::Blank,
+        CellValue::Real(x) => Cell::Num(*x),
         CellValue::Decimal(n) => Cell::Num(*n as f64 / 10_000.0),
         CellValue::Bool(b) => Cell::Bool(*b),
         // the milliseconds rounded, then the second written (`ole_to_iso`)
@@ -173,8 +181,9 @@ impl lines::Rows for Evaluated<'_> {
 
     fn cell(&self, row: usize, column: usize) -> Cell<'_> {
         match self.0.get(row).and_then(|r| r.get(column)) {
-            Some(Out::Num(x)) if x.is_finite() => Cell::Num(*x),
+            Some(Out::Num(x)) => Cell::Num(*x),
             Some(Out::Cell(c)) => line_cell(c),
+            Some(o @ Out::Large(_)) => out_num(o).map_or(Cell::Blank, Cell::Num),
             _ => Cell::Blank,
         }
     }
@@ -343,7 +352,7 @@ fn forecasts(rows: &[Vec<Out>], v: &Visual, spec: &ForecastSpec) -> (Option<Valu
             r.get(ci).and_then(|o| match o {
                 Out::Num(x) => Some(*x),
                 Out::Cell(c) => as_num(c),
-                Out::Blank | Out::Wrong(_) => None,
+                Out::Blank | Out::Large(_) | Out::Wrong(_) => None,
             }),
             r.get(spec.series).and_then(out_num),
         ) else {

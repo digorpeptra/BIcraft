@@ -3,10 +3,13 @@
 "use strict";
 
 import { Prim, dressed, est, inside, line, shownOr, text, unitText } from "./spec";
-import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, linesOf, namesOf, num, optColor, optFlag, path, plotBack, poly, roomFor, rowExtra, rows, scale, textAt, textOf, titleBelow, titleBeside, titleOf, valueText, xAxis, xGrid, yGrid, yLabels } from "./common";
+import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, linesOf, namesOf, num, optColor, optFlag, path, plotBack, poly, roomFor, rowExtra, rows, scale, textAt, textOf, titleBelow, titleBeside, titleOf, titleWithin, valueText, xAxis, xGrid, yGrid, yLabels } from "./common";
 import { cut, nothing } from "./runtime/cuts";
+import { bandNames } from "./runtime/room";
 import { boxPlain, boxed, clipTo, color, dot, lookOf, minimal, mix, pushCard } from "./runtime/style";
+import { LEFT, SEEN, SIDE, View } from "./runtime/scroll";
 
+/** Most boxes in view: the others scroll. */
 export const MAX_BOXES = 100;
 export const MAX_OUTLIERS = 500;
 /** Points along each side of a violin. */
@@ -73,16 +76,15 @@ export interface Group {
     rows: number[];
 }
 
-/** The categories in the order seen, each with its values and rows; `left` how many are past the first MAX_BOXES. */
-export function groups(d: Data): { groups: Group[]; left: number } {
+/** The categories in the order seen, each with its values and rows. */
+export function groups(d: Data): Group[] {
     const out: Group[] = [];
     const vc = col(d, "value", 0);
     if (!vc) {
-        return { groups: out, left: 0 };
+        return out;
     }
     const cat = col(d, "category", 0);
     const index: { [k: string]: number } = {};
-    const over = new Set<string>();
     const n = rows(d);
     for (let i = 0; i < n; i++) {
         const v = num(vc, i);
@@ -94,14 +96,12 @@ export function groups(d: Data): { groups: Group[]; left: number } {
         if (at >= 0) {
             out[at].values.push(v);
             out[at].rows.push(i);
-        } else if (out.length < MAX_BOXES) {
+        } else {
             index[key] = out.length;
             out.push({ name: cat ? labelOf(cat, i) : "", values: [v], rows: [i] });
-        } else {
-            over.add(key);
         }
     }
-    return { groups: out, left: over.size };
+    return out;
 }
 
 /** Lays the box plot out (`draw`). Another visual's selection dims the boxes none of whose rows it highlights (`fade`; docs/formats/bicraft-visuals.md "Highlights"). */
@@ -132,8 +132,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const violin = optFlag(o, "box", "violin", false);
     const boxes: { g: Group; s: Stats }[] = [];
     const cuts = (out && out.cuts) || [];
-    const found = groups(d);
-    for (const g of found.groups) {
+    for (const g of groups(d)) {
         const s = stats(g.values);
         if (s) {
             boxes.push({ g, s });
@@ -143,23 +142,25 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         nothing(cuts, false);
         return prims;
     }
-    if (showOut) {
-        cut(cuts, "Outliers not drawn: {0}", boxes.reduce((a, b) => a + Math.max(b.s.outliers.length - MAX_OUTLIERS, 0), 0));
-    }
     const hasCat = col(d, "category", 0) !== null;
     const lang = langIn(d);
     // the category names are the X axis's text, the values the Y axis's (whatever the orientation)
     const tx = textAt(o, "x", k.tick, k.text);
     const ty = textAt(o, "y", k.tick, k.text);
     const showX = hasCat && shownOr(tx, true);
-    // the boxes that have the room to be read; the others are counted
-    const all = boxes.length + found.left;
+    // the boxes that have the room to be read; the others scroll, or are counted
     const along = horizontal ? h - 2 * PAD - 18 : w - 2 * PAD - 36;
-    boxes.length = Math.min(boxes.length, roomFor(along, showX ? (horizontal ? tx.set.size * 0.9 : 14) : 6));
-    cut(cuts, "Categories not drawn: {0}", all - boxes.length);
+    const n = Math.min(boxes.length, MAX_BOXES, roomFor(along, showX ? (horizontal ? tx.set.size * 0.9 : 14) : 6));
+    const view = new View(o, boxes.length, n, 1);
+    const shown = boxes.slice(view.first, view.end);
+    if (showOut) {
+        cut(cuts, "Outliers not drawn: {0}", shown.reduce((a, b) => a + Math.max(b.s.outliers.length - MAX_OUTLIERS, 0), 0));
+    }
+    view.countIn(cuts, LEFT, SEEN, lang);
     // the medians' values, beside their boxes
     const tl = textAt(o, "labels", k.value, k.label);
     const labels = shownOr(tl, false);
+    // one scale for every box, in view or not
     const vals: number[] = [];
     for (const b of boxes) {
         vals.push(b.s.low, b.s.high);
@@ -180,15 +181,17 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const dom = axisDomain(ax, vals, false);
     const most = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
     // the axis titles: the values' name at the left and the categories' below, or the other way round when horizontal
-    const vt = titleOf(o, "yTitle", "y", k, namesOf(d, ["value"]), ax.title);
-    const ct = titleOf(o, "xTitle", "x", k, namesOf(d, ["category"]), false);
+    const vt = titleWithin(titleOf(o, "yTitle", "y", k, namesOf(d, ["value"]), ax.title), h);
+    const ct = titleWithin(titleOf(o, "xTitle", "x", k, namesOf(d, ["category"]), false), h);
     const side = horizontal ? ct : vt;
     const foot = horizontal ? vt : ct;
     // horizontal: the category names in a column on the left, the values along the bottom
     const names = boxes.map((b) => clipTo(b.g.name, 24));
     const lw = horizontal && showX ? labelWidth(names, tx.set.size, (w - 2 * PAD) * 0.4) : 0;
     const left = horizontal ? PAD + side.h + lw : PAD + side.h + 36 + gutterExtra(k, ty, dom, lang);
-    const right = w - PAD;
+    // the bar's room, at the right
+    const edge = horizontal && view.bar ? w - SIDE : w;
+    const right = edge - PAD;
     const top = horizontal ? PAD : PAD + 6;
     const bottom = horizontal ? h - PAD - 18 - rowExtra(k, ty) - foot.h : h - PAD - (showX ? 18 + Math.max(tx.set.size - k.tick, 0) : 0) - foot.h;
     if (right - left < 8 || bottom - top < 8) {
@@ -206,17 +209,17 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     if (ax.gridlines) {
         (horizontal ? xGrid : yGrid)(prims, ln, dom, left, right, top, bottom);
     }
-    const step = (horizontal ? bottom - top : right - left) / boxes.length;
+    const step = (horizontal ? bottom - top : right - left) / n;
     // with violins, each violin as wide as 80 % of its band (at most 96 px), the box a quarter of it
     const vw = Math.min(step * 0.8, 96);
     const bw = violin ? vw / 4 : Math.min(step * 0.5, 48);
     const lineW = minimal(k) ? 1 : 1.5;
-    for (let g = 0; g < boxes.length; g++) {
-        const s = boxes[g].s;
+    for (let g = 0; g < shown.length; g++) {
+        const s = shown[g].s;
         const c = (horizontal ? top : left) + step * (g + 0.5);
         const first = prims.length;
         if (violin) {
-            const ds = density(boxes[g].g.values.map((v) => [v, 1]), s.min, s.max, VIOLIN_POINTS);
+            const ds = density(shown[g].g.values.map((v) => [v, 1]), s.min, s.max, VIOLIN_POINTS);
             if (ds) {
                 let most = 0;
                 for (const y of ds) {
@@ -282,14 +285,14 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
             const wide = est(s2, tl.set.size);
             const half2 = (violin ? vw : bw) / 2;
             const at = pt(s.median, c + half2 + 4);
-            const free = g + 1 < boxes.length ? step - 2 * half2 - 8 : step / 2 - half2 - 4;
+            const free = g + 1 < n ? step - 2 * half2 - 8 : step / 2 - half2 - 4;
             if (horizontal ? tl.set.size <= free : wide <= free) {
                 const x = horizontal ? inside(at[0], s2, tl.set.size, w) : at[0];
                 prims.push(dressed(text(x, horizontal ? at[1] + tl.set.size / 2 : at[1], s2, tl.set.size, k.label, horizontal ? "middle" : "start", 0), tl));
             }
         }
         if (out) {
-            out.units.push({ rows: boxes[g].g.rows, stats: [s.n, s.min, s.q1, s.median, s.q3, s.max, s.mean, s.outliers.length] });
+            out.units.push({ rows: shown[g].g.rows, stats: [s.n, s.min, s.q1, s.median, s.q3, s.max, s.mean, s.outliers.length] });
             // the box first: it takes the keyboard focus
             out.hits.push({ unit: g, prim: box });
             out.outline = (out.outline || []).concat([box]);
@@ -306,9 +309,13 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         titleBelow(prims, k, foot, left, right, h - PAD);
         titleBeside(prims, k, side, top, bottom);
         if (showX) {
-            for (let g = 0; g < boxes.length; g++) {
-                prims.push(dressed(text(left - 6, top + step * (g + 0.5), fit(names[g], lw - 6, size), size, k.text, "end", 0), tx));
+            for (let g = 0; g < shown.length; g++) {
+                prims.push(dressed(text(left - 6, top + step * (g + 0.5), fit(names[view.first + g], lw - 6, size), size, k.text, "end", 0), tx));
             }
+        }
+        const strip = view.down(prims, k, "categories", step, w, top, bottom, [0, 0, w, h]);
+        if (out) {
+            out.scroll = strip;
         }
         return prims;
     }
@@ -317,11 +324,17 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     titleBelow(prims, k, foot, left, right, h - PAD);
     prims.push(line(left, bottom, right, bottom, ln.axis, 1));
     if (showX) {
-        for (let g = 0; g < boxes.length; g++) {
-            const cx = left + step * (g + 0.5);
-            const s = fit(boxes[g].g.name, step - 4, size);
-            prims.push(dressed(text(inside(cx, s, size, w), bottom + 9 + (size - k.tick) / 2, s, size, k.text, "middle", 0), tx));
+        const row = bandNames(shown.map((b) => b.g.name), size, step, w);
+        for (let g = 0; g < shown.length; g++) {
+            const at = row(view.first + g, left + step * (g + 0.5), shown[g].g.name);
+            if (at !== null) {
+                prims.push(dressed(text(at.x, bottom + 9 + (size - k.tick) / 2, at.s, size, k.text, "middle", 0), tx));
+            }
         }
+    }
+    const strip = view.across(prims, k, "categories", step, left, right, h, [0, 0, w, h]);
+    if (out) {
+        out.scroll = strip;
     }
     return prims;
 }

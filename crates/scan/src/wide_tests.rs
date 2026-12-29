@@ -76,6 +76,7 @@ fn a_filter_and_a_sum_match_a_naive_loop_on_every_vector() {
         let values: Vec<i64> = (0..5_004i64).map(|i| i * 1_000_003 - 77).collect();
         let valid: Vec<bool> = (0..5_004usize).map(|i| i >= 3 && i % 13 != 4).collect();
         let sel = Selection {
+            spans: Vec::new(),
             rows: n,
             preds: vec![Pred {
                 codes: Col::Packed(&ptest),

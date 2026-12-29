@@ -101,9 +101,19 @@ fn snowflake_tables_refresh_and_preview() {
     );
     assert_eq!(r["connectors"], json!(["snowflake"]), "{r}");
     assert_eq!(r["tables"][0]["rows"], 2, "{r}");
+    // (its rows are streamed as a .pbix's are: the columns are asked first)
+    let sql: Vec<&Value> = r["tables"][0]["statements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| &x["sql"])
+        .collect();
     assert_eq!(
-        r["tables"][0]["statements"][0]["sql"],
-        "SELECT * FROM \"SALES\".\"PUBLIC\".\"ORDERS\""
+        sql,
+        [
+            "SELECT * FROM \"SALES\".\"PUBLIC\".\"ORDERS\" LIMIT 0",
+            "SELECT * FROM \"SALES\".\"PUBLIC\".\"ORDERS\""
+        ]
     );
     assert_eq!(r["tables"][0]["statements"][0]["host"], HOST);
     let v = run(

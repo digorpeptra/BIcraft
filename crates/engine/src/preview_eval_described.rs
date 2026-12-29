@@ -38,27 +38,40 @@ impl Engine<'_, '_> {
     /// `TOCSV(table [, max_rows [, delimiter [, include_headers]]])` and
     /// `TOJSON(table [, max_rows])`.
     pub(super) fn table_as_text(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
-        let json = up == "TOJSON";
         let t = self.table(need(args, 0, up)?, s)?;
-        let most = match arg(args, 1) {
-            Some(e) => num(&self.scalar(e, s)?)?.unwrap_or(0.0),
+        let mut given = Vec::new();
+        for i in 1..4 {
+            given.push(match arg(args, i) {
+                Some(e) => Some(self.scalar(e, s)?),
+                None => None,
+            });
+        }
+        self.text_of_table(up, &t, &given)
+    }
+
+    /// [`Engine::table_as_text`] of the table `t`, with the values of the arguments after it.
+    pub(super) fn text_of_table(&mut self, up: &str, t: &Tab, given: &[Option<V>]) -> Result<V, Fail> {
+        let json = up == "TOJSON";
+        let given = |i: usize| given.get(i).and_then(Option::as_ref);
+        let most = match given(0) {
+            Some(v) => num(v)?.unwrap_or(0.0),
             None => DEFAULT_ROWS,
         };
         if most < 0.0 || most.fract() != 0.0 {
             return unsupported(format!("{up}() of {most} rows: a whole number of rows is needed"));
         }
-        let comma = match arg(args, 2) {
-            Some(e) => text_of(&self.scalar(e, s)?),
+        let comma = match given(1) {
+            Some(v) => text_of(v),
             None => ",".to_string(),
         };
-        let headers = match arg(args, 3) {
-            Some(e) => truth(&self.scalar(e, s)?)?,
+        let headers = match given(2) {
+            Some(v) => truth(v)?,
             None => true,
         };
-        let cols = self.tab_cols(&t);
+        let cols = self.tab_cols(t);
         let names: Vec<String> = cols.iter().map(|c| self.full_name(c)).collect();
         let picked: Vec<usize> = (0..t.len()).take_while(|i| (*i as f64) < most).collect();
-        let rows = self.tab_values(&super::subset(&t, &picked))?;
+        let rows = self.tab_values(&super::subset(t, &picked))?;
         let mut lines: Vec<String> = Vec::with_capacity(rows.len().saturating_add(1));
         let mut bytes = 0usize;
         if headers && !json {
@@ -125,8 +138,8 @@ impl Engine<'_, '_> {
 
     /// `COLUMNSTATISTICS()`: the smallest and largest value of each column of the model, how many
     /// different ones it holds (a blank is one) and the length of its longest text.
-    pub(super) fn column_statistics(&mut self, s: &Scope) -> Result<Tab, Fail> {
-        if !s.fc.filters.is_empty() {
+    pub(super) fn column_statistics(&mut self, filtered: bool) -> Result<Tab, Fail> {
+        if filtered {
             return dax_error("COLUMNSTATISTICS() cannot be evaluated under a filter");
         }
         if self.ctx.st.security.is_some() {
@@ -179,18 +192,23 @@ impl Engine<'_, '_> {
                 ]);
             }
         }
-        let cols = [
-            ("Table Name", Some(DataType::String)),
-            ("Column Name", Some(DataType::String)),
-            ("Min", None),
-            ("Max", None),
-            ("Cardinality", Some(DataType::Int64)),
-            ("Max Length", Some(DataType::Int64)),
-        ];
         Ok(Tab::Tuples {
-            cols: Arc::new(cols.iter().map(|(n, t)| TCol::named(*n, *t)).collect()),
+            cols: Arc::new(statistics_cols()),
             rows: rows.into(),
             levels: None,
         })
     }
+}
+
+/// The columns of `COLUMNSTATISTICS`.
+pub(super) fn statistics_cols() -> Vec<TCol> {
+    let cols = [
+        ("Table Name", Some(DataType::String)),
+        ("Column Name", Some(DataType::String)),
+        ("Min", None),
+        ("Max", None),
+        ("Cardinality", Some(DataType::Int64)),
+        ("Max Length", Some(DataType::Int64)),
+    ];
+    cols.iter().map(|(n, t)| TCol::named(*n, *t)).collect()
 }

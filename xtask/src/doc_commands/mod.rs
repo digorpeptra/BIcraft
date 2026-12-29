@@ -106,7 +106,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     check.report()
 }
 
-fn build() -> Result<PathBuf, String> {
+pub fn build() -> Result<PathBuf, String> {
     crate::run_cargo(&["build", "--locked", "-p", "bicraft-cli"])?;
     let meta = crate::metadata()?;
     let dir = meta

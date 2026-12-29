@@ -324,6 +324,9 @@ run nightly (`cargo xtask heavy`, [docs/ci.md](docs/ci.md)).
 `cargo xtask plan-check` (planning docs: gaps rows and entries, links, ROADMAP counters, the progress
 log) runs at each merge and in its own CI job, apart from the code gate.
 
+- **Engine speed.** Any change that affects the engine's speed follows `oracles/open-bench/METHOD.md` (kept by the
+  maintainers, not in the public repository): right answers first, a gain shown on at least three unlike data sets, no
+  code written for a bench's data. Without that file, say in the PR which data sets you measured, before and after.
 - `cargo test -p <crate> [<test>]`: one crate or one test.
 - `cargo xtask deny`: `cargo deny check` over `deny.toml` (licences, sources, advisories); skipped
   with a note when cargo-deny is not installed, run by CI on every push.

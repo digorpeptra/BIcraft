@@ -21,7 +21,9 @@ use std::rc::Rc;
 use super::{Builtin, arg, b, func, native, opt_text, tbl};
 use crate::m::eval::Interp;
 use crate::m::remote;
-use crate::m::value::{Column, Func, Kind, MType, Native, Record, Res, Value, expr_err, unsupported};
+use crate::m::value::{
+    Column, Func, Kind, MType, Native, Record, Res, Value, expr_err, missing_column, unsupported,
+};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Diagnostics.ActivityId", 0, 0, activity_id),
@@ -56,7 +58,7 @@ fn get_relationships(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?;
     let column = opt_text(arg(a, 1))?.unwrap_or("Data");
     let Some(i) = t.index(column) else {
-        return expr_err(format!("The column '{column}' of the table wasn't found."));
+        return missing_column(column);
     };
     let name_at = t.index("Name");
     interp.tick(t.rows.len() as u64)?;

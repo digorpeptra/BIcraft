@@ -680,3 +680,30 @@ fn counts_give_each_influencer_its_share_and_can_sort_them() {
         .collect();
     assert!(counts.windows(2).all(|w| w[0] >= w[1]), "{counts:?}");
 }
+
+/// An estimate made without a filter that could not be read says so, as the figures of any visual do.
+#[test]
+fn an_estimate_without_one_of_its_filters_says_so() {
+    let mut s = session("Sum(T[Score])", &["T[Region]"], None);
+    assert!(estimate(&mut s)["estimate"]["filters_ignored"].is_null());
+    let filter = json!({"Version": 2, "From": [], "Where": [{"Condition": {"NotYetKnown": {}}}]});
+    if let Some(p) = s.report.as_mut().and_then(|r| r.pages.first_mut()) {
+        p.filter_config = Some(json!({"filters": [{"name": "f", "type": "Advanced", "filter": filter}]}));
+    }
+    s.revision += 1;
+    let e = estimate(&mut s)["estimate"].clone();
+    assert_eq!(
+        (&e["status"], &e["filters_ignored"]),
+        (&json!("ok"), &json!(true)),
+        "{e}"
+    );
+    assert!(
+        e["filters_ignored_reason"]
+            .as_str()
+            .is_some_and(|w| w.contains("NotYetKnown")),
+        "{e}"
+    );
+    let ask = json!({"system_fonts": false, "key_influencers": "estimate"});
+    let r = s.execute("report.render", &ask).unwrap();
+    assert_eq!(r["visuals_filters_ignored"], 1, "{r}");
+}

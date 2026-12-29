@@ -17,6 +17,7 @@
 //!
 //! `SELECTEDVALUE(Customer[City])` by customer ([`Sole`]) is read off the customers' own rows.
 
+use bicraft_env::seams::Seam;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::rc::Rc;
@@ -26,7 +27,7 @@ use std::time::Instant;
 use bicraft_dax::ast::Expr;
 
 use super::super::super::once::inside;
-use super::super::super::{MAX_EXPR_DEPTH, Tab, arg, iterator, joined_order, need, place_of, truth};
+use super::super::super::{MAX_EXPR_DEPTH, Tab, arg, joined_order, need, place_of, truth};
 use super::super::pure_function;
 use super::rowaxes::{Listed, RowAxis, mapped, unseen};
 use super::{
@@ -34,23 +35,23 @@ use super::{
     MIN_CELLS, Names, Node, Reads, Side,
 };
 use super::{Fail, Lists, Ranked, STEP, Scope, TabId, V, off};
-use crate::preview::limit;
+use crate::preview::{bound, seam};
 
 /// Rows evaluated at a time.
-const BLOCK: usize = 1 << 19;
+const BLOCK: Seam = Seam::new("over::BLOCK", 1 << 19);
 
 /// Most rows the tables of the different contexts hold together.
 pub(super) const MAX_ROWS: usize = 1 << 24;
 
 /// Rows of a table iterated alone up to which its scans are grouped by its filters' columns too.
-const SMALL: usize = limit(1 << 12, 64);
+const SMALL: Seam = seam("over::SMALL", 1 << 12, 64);
 
 /// Cells from which the values each lists are read from one scan of all of them: it costs two or three
 /// scans of one cell.
-const MIN_LISTED: usize = 4;
+const MIN_LISTED: Seam = Seam::new("over::MIN_LISTED", 4);
 
 /// Groups past which the grouping columns the rows imply are left out ([`Engine::implied`]).
-const MANY_GROUPS: usize = limit(1 << 20, 64);
+const MANY_GROUPS: Seam = seam("over::MANY_GROUPS", 1 << 20, 64);
 
 /// A table a row of another leads to (or its own): its columns, and the relationship that leads to it, from
 /// which table.
@@ -171,9 +172,9 @@ pub(super) struct Rows {
 }
 
 /// What a cell reads off its rows, for each different context it can see.
-struct Over<R> {
-    keys: Rc<Keys>,
-    of: Vec<R>,
+pub(super) struct Over<R> {
+    pub(super) keys: Rc<Keys>,
+    pub(super) of: Vec<R>,
 }
 
 /// Makes the values of a cell's rows, in their order, and how many rows there are into what it reads.
@@ -441,7 +442,7 @@ impl Engine<'_, '_> {
             match e {
                 Expr::Name { name, .. } => {
                     return match self.table_id(name) {
-                        Some(t) => Ok(self.rows(t)? <= MAX_ROWS
+                        Some(t) => Ok(self.rows(t)? <= bound(MAX_ROWS, 64)
                             && exprs.iter().any(|e| self.filters_by_row(e, 0))
                             && self.keyed(fc, t)?),
                         None => Ok(true),
@@ -494,12 +495,20 @@ impl Engine<'_, '_> {
 
     /// `body` for each row of `t` in `s` (context transition), computed over the rows at once;
     /// `None`: the rows are evaluated one by one.
+    #[track_caller]
     pub(in crate::preview::general) fn each_cells(
         &mut self,
         t: &Tab,
         body: &Expr,
         s: &Scope,
     ) -> Result<Option<Vec<V>>, Fail> {
+        let door = self.enter();
+        let r = self.each_cells_inside(t, body, s);
+        self.leave(door);
+        r
+    }
+
+    fn each_cells_inside(&mut self, t: &Tab, body: &Expr, s: &Scope) -> Result<Option<Vec<V>>, Fail> {
         if off()
             || self.store.is_none()
             || !self.groups.is_empty()
@@ -544,13 +553,17 @@ impl Engine<'_, '_> {
         {
             self.drop_implied_filters(t, *key, &mut fc)?;
         }
+        // what `ALLSELECTED` goes back to in the rows ([`Engine::each_with`])
+        if self.shadow && self.reads_shown(body, 0, &mut HashSet::new()) {
+            fc.back = Some(Rc::new(self.shadow_of(s.fc, t)?));
+        }
         let level = Rc::new(Level {
             fc,
             axes: source.cols.iter().copied().zip(0..).collect(),
             rows: source.axes(0),
             // a small table is often iterated again in the next cell, under another filter: a scan
             // grouped by the filter's column serves them all ([`Engine::folded`])
-            parts: if rows.len <= SMALL { 2 } else { 1 },
+            parts: if rows.len <= SMALL.get() { 2 } else { 1 },
         });
         let own = Rc::new(source.own(0, values));
         let around = At {
@@ -579,17 +592,7 @@ impl Engine<'_, '_> {
             combos.push(&combo);
             combo.clear();
         }
-        // what `ALLSELECTED` restores in the rows ([`Engine::each_with`])
-        let shadow = if self.shadow && self.reads_shown(body, 0, &mut HashSet::new()) {
-            let sc = self.shadow_of(s.fc, t)?;
-            Some(std::mem::replace(&mut self.outer, sc))
-        } else {
-            None
-        };
         let v = self.row_values(body, &level, &own, &around, &[], &combos);
-        if let Some(o) = shadow {
-            self.outer = o;
-        }
         drop(charge);
         v
     }
@@ -692,7 +695,7 @@ impl Engine<'_, '_> {
         let mut values = Vec::new();
         for k in 0..of_tables.count {
             let i = of_tables.a_cell(k).ok_or(Halt::Leave)?;
-            let listed = std::mem::replace(&mut self.cells_listed, of_tables.count >= MIN_LISTED);
+            let listed = std::mem::replace(&mut self.cells_listed, of_tables.count >= MIN_LISTED.get());
             let t = self.in_cell(at, cells, i, |eng, s, _| eng.table(src, s));
             self.cells_listed = listed;
             let t = t?;
@@ -716,7 +719,7 @@ impl Engine<'_, '_> {
                 tables.push(rows);
                 tables.len().saturating_sub(1)
             }));
-            if held > MAX_ROWS {
+            if held > bound(MAX_ROWS, 64) {
                 return Err(Halt::Leave);
             }
         }
@@ -837,7 +840,7 @@ impl Engine<'_, '_> {
             let mut total = 0usize;
             for (t, _) in groups.iter().skip(from) {
                 let len = tables.get(*t).map_or(0, |t| t.len);
-                if !lens.is_empty() && total.saturating_add(len) > BLOCK {
+                if !lens.is_empty() && total.saturating_add(len) > BLOCK.get() {
                     break;
                 }
                 total = total.saturating_add(len);
@@ -946,7 +949,7 @@ impl Engine<'_, '_> {
         for c in level.axes.iter().map(|(c, _)| c).chain(&source.cols) {
             size = size.saturating_mul(self.col(*c)?.values.len().max(1));
         }
-        if size <= MANY_GROUPS {
+        if size <= MANY_GROUPS.get() {
             return Ok(());
         }
         for (j, key) in source.cols.iter().enumerate() {
@@ -1017,13 +1020,12 @@ impl Engine<'_, '_> {
             "COUNTROWS" => None,
             _ => Some(need(args, 1, f)?),
         };
-        let f = body.map_or(f, |b| iterator(f, b));
         let bodies: Vec<&Expr> = body.into_iter().collect();
         let mut fold = |eng: &mut Self, vals: Vec<V>, len: usize| -> Done<V> {
             Ok(match body {
                 None if len == 0 => V::Blank,
                 None => V::Num(len as f64),
-                Some(body) => eng.iterate_agg(f, vals, src, body)?,
+                Some(body) => eng.iterate_agg(f, vals, (src, body), &at.names.env)?,
             })
         };
         let o = self.over_steps(src, &bodies, at, cells, &mut fold)?;
@@ -1032,7 +1034,7 @@ impl Engine<'_, '_> {
 
     /// [`Engine::over`] for the rows of `src`: the conditions of `FILTER` and the columns of `ADDCOLUMNS` in
     /// the rows too, when they are their measures (all of them, then the last one), else as its table has them.
-    fn over_steps<R: Clone>(
+    pub(super) fn over_steps<R: Clone>(
         &mut self,
         src: &Expr,
         bodies: &[&Expr],
@@ -1118,7 +1120,8 @@ impl Engine<'_, '_> {
             }
             Ok(Some(Arc::new(Ranked::new(ys))))
         };
-        let o = self.over(src, &[], &[body], at, cells, &mut fold)?;
+        // (the members a `FILTER` keeps by a measure are conditions of the rows, not asked for one by one)
+        let o = self.over_steps(src, &[body], at, cells, &mut fold)?;
         Ok((o.keys, o.of))
     }
 
@@ -1218,6 +1221,14 @@ impl Engine<'_, '_> {
                 self.tick(n.saturating_sub(i).min(STEP).saturating_add(folded))?;
             }
             out.push(self.cell(node, cells, i)?);
+            // (the first cell may have made the values of all of them)
+            if i == 0
+                && let Some(all) = super::within::all_told(node)
+                && all.len() == n
+            {
+                self.tick(n)?;
+                return Ok(all);
+            }
         }
         Ok(out)
     }

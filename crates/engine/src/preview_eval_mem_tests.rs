@@ -58,6 +58,13 @@ fn topn_queries(customers: u64) -> Vec<String> {
         "EVALUATE TOPN(8, SUMMARIZECOLUMNS(Ventes[ClientKey], \"Q\", SUM(Ventes[Quantite]), \"B\", COUNTBLANK(Ventes[Montant])), \
          [B], ASC, Ventes[ClientKey], ASC) ORDER BY [B], Ventes[ClientKey]"
             .to_string(),
+        // (the rows of the first values, read alone where there is room)
+        "EVALUATE TOPN(20, SUMMARIZECOLUMNS(Ventes[ClientKey], Produit[Produit], \"CA\", [CA]), Ventes[ClientKey], ASC, \
+         Produit[Produit], ASC) ORDER BY Ventes[ClientKey], Produit[Produit]"
+            .to_string(),
+        "EVALUATE TOPN(9, SUMMARIZECOLUMNS(Produit[Produit], Ventes[ClientKey], \"Q\", SUM(Ventes[Quantite])), \
+         Produit[Produit], DESC, Ventes[ClientKey], ASC) ORDER BY Produit[Produit] DESC, Ventes[ClientKey]"
+            .to_string(),
         "DEFINE VAR __DS0Core = SUMMARIZECOLUMNS(Ventes[ClientKey], \"CA\", [CA]) \
          VAR __DS0PrimaryWindowed = TOPN(501, __DS0Core, [CA], 0, Ventes[ClientKey], 1) \
          EVALUATE __DS0PrimaryWindowed ORDER BY [CA] DESC, Ventes[ClientKey]"
@@ -135,6 +142,7 @@ impl Size {
 
 #[test]
 fn topn_over_a_grouping_under_small_caps_gives_the_same_rows() {
+    let _evaluator = crate::preview::by_evaluator();
     let size = Size::get();
     let blocks0 = super::topn::GROUPING_BLOCKS.with(std::cell::Cell::get);
     let mut failures = Vec::new();
@@ -193,6 +201,7 @@ fn topn_over_a_grouping_under_small_caps_gives_the_same_rows() {
 /// histograms), and the ranges the room gives under small caps.
 #[test]
 fn topn_over_a_grouping_by_ranges_gives_the_same_rows() {
+    let _evaluator = crate::preview::by_evaluator();
     let size = Size::get();
     let customers = size.customers();
     let ranges0 = super::topn::GROUPING_RANGES.with(std::cell::Cell::get);
@@ -293,6 +302,7 @@ fn topn_over_a_grouping_by_ranges_gives_the_same_rows() {
 /// range of one group refuses it.
 #[test]
 fn a_grouping_whose_states_do_not_fit_is_answered_by_ranges() {
+    let _evaluator = crate::preview::by_evaluator();
     let q = "EVALUATE TOPN(501, SUMMARIZECOLUMNS(Ventes[ClientKey], \"CA\", [CA]), [CA], DESC, Ventes[ClientKey], ASC) \
              ORDER BY [CA] DESC, Ventes[ClientKey]";
     // 30,000 customers: their sums take 720 KB (twice while joined)
@@ -403,7 +413,7 @@ fn a_query_over_its_cap_is_refused_and_the_session_goes_on() {
         assert!(peak <= 64 << 20, "{m}");
     }
     // no cap: nothing is counted
-    let m = query_budget(&mut s, json!(0));
+    let m = query_budget(&mut s, Value::Null);
     assert!(m["query"]["cap"].is_null(), "{m}");
     assert_eq!(m["query"]["cap_source"], "none");
     for (q, r) in queries.iter().zip(&reference) {
@@ -450,6 +460,7 @@ fn capped(s: &mut Session, q: &str, cap: usize) -> Result<Value, String> {
 
 #[test]
 fn a_grouping_is_refused_exactly_past_its_rows() {
+    let _evaluator = crate::preview::by_evaluator();
     for (dirty, packed) in [(true, true), (false, false)] {
         let mut s = star_with(4_000, dirty, packed);
         for g in GROUPINGS {
@@ -469,6 +480,7 @@ fn a_grouping_is_refused_exactly_past_its_rows() {
 
 #[test]
 fn a_grouping_past_its_limit_is_refused_before_its_rows_are_read() {
+    let _evaluator = crate::preview::by_evaluator();
     // the rows as values would not fit this budget: the refusal comes before they are made
     let mut s = star_with(20_000, true, true);
     let whole = |g: &&&str| !g.contains("ADDCOLUMNS") && !g.contains("CALCULATETABLE");
@@ -527,7 +539,7 @@ fn a_grouping_within_its_limit_needs_no_room_for_its_rows() {
         "SUMMARIZE(Ventes, ROLLUP(Produit[Categorie], Calendrier[Annee]))",
         "SUMMARIZE(Ventes, Produit[Categorie], \"n\", COUNTROWS(Ventes))",
     ] {
-        query_budget(&mut s, json!(0));
+        query_budget(&mut s, Value::Null);
         let q = format!("EVALUATE {g}");
         let all = evaluate(&mut s, &q, true).unwrap();
         // the rows as values would not fit
@@ -551,4 +563,141 @@ fn groups_of_one_column_need_no_room_for_the_others() {
     query_budget(&mut s, json!("3M"));
     let r = evaluate(&mut s, q, true).unwrap_or_else(|e| panic!("{e}"));
     assert!(same(&all["results"], &r["results"]));
+}
+
+/// A question asked of the plan by blocks under a small cap is answered, half of its cells after the other as far as one row
+/// alone under its filters, or its error names what did not fit and the cap; the session answers as before after it (G932).
+#[test]
+fn under_a_cap_the_plan_answers_or_says_what_did_not_fit() {
+    let mut s = star_with(20_000, false, true);
+    let questions = [
+        "EVALUATE SUMMARIZECOLUMNS(Calendrier[Annee], Magasin[Region], \"CA\", [CA], \"n\", COUNTROWS(Ventes)) \
+         ORDER BY Calendrier[Annee], Magasin[Region]",
+        "EVALUATE SUMMARIZECOLUMNS(Ventes[ProduitKey], \"CA\", [CA], \"m\", CALCULATE([CA], ALL(Produit))) \
+         ORDER BY Ventes[ProduitKey]",
+        "EVALUATE ADDCOLUMNS(VALUES(Magasin[Region]), \"p\", MAXX(VALUES(Calendrier[Annee]), [CA])) ORDER BY Magasin[Region]",
+        "EVALUATE ROW(\"n\", COUNTROWS(FILTER(Ventes, Ventes[Quantite] > 2 && Ventes[Montant] > 10)))",
+    ];
+    let (mut answered, mut refused) = (0, 0);
+    for q in questions {
+        query_budget(&mut s, Value::Null);
+        let want = evaluate(&mut s, q, true).unwrap();
+        for cap in [1u64 << 12, 1 << 14, 1 << 15, 1 << 16, 1 << 17, 1 << 18, 1 << 20] {
+            query_budget(&mut s, json!(cap));
+            s.execute("dax.clear_cache", &json!({})).unwrap();
+            let (got, left) = super::batch::by_plan(|| evaluate(&mut s, q, true));
+            assert_eq!(left, None, "{cap}: {q}");
+            match got {
+                Ok(got) => {
+                    assert!(same(&got["results"], &want["results"]), "{cap}: {q}");
+                    answered += 1;
+                }
+                Err(e) => {
+                    assert!(
+                        e.contains("the query needs more memory than its cap"),
+                        "{cap}: {q}: {e}"
+                    );
+                    refused += 1;
+                }
+            }
+        }
+        query_budget(&mut s, Value::Null);
+        let (got, _) = super::batch::by_plan(|| evaluate(&mut s, q, true));
+        assert!(same(&got.unwrap()["results"], &want["results"]), "{q}");
+    }
+    assert!(
+        answered > 8 && refused > 0,
+        "{answered} answered, {refused} refused"
+    );
+}
+
+/// The first cells of a grouping whose list the cap does not hold are those of the whole: the plan by blocks lists them a
+/// range at a time, as the evaluator read them (G932).
+#[test]
+fn the_plan_lists_the_first_cells_by_ranges_under_a_small_cap() {
+    let size = Size { rows: 10_000 };
+    let mut queries = topn_queries(size.customers());
+    // (a measure that takes the filter of the column away sees no range of it, nor does one that divides by the whole)
+    queries.push(
+        "EVALUATE TOPN(6, SUMMARIZECOLUMNS(Ventes[ClientKey], \"p\", DIVIDE([CA], CALCULATE([CA], ALL(Ventes[ClientKey]))), \
+         \"s\", CALCULATE([CA], ALLSELECTED())), [p], DESC, Ventes[ClientKey], ASC) ORDER BY [p] DESC, Ventes[ClientKey]"
+            .to_string(),
+    );
+    // (an answer cut by `max_rows`: the rows shown, and how many there are of all)
+    let shown = [
+        "EVALUATE SUMMARIZECOLUMNS(Ventes[ClientKey], \"CA\", [CA]) ORDER BY [CA] DESC, Ventes[ClientKey]",
+        "EVALUATE SUMMARIZECOLUMNS(Ventes[ClientKey], \"M\", MAX(Ventes[Quantite]), \"CA\", [CA]) ORDER BY [M], [CA] DESC",
+        "DEFINE VAR t = SUMMARIZECOLUMNS(Produit[Produit], Ventes[ClientKey], \"Q\", SUM(Ventes[Quantite])) \
+         EVALUATE t ORDER BY Produit[Produit] DESC, Ventes[ClientKey]",
+    ];
+    let mut asked: Vec<(String, u64)> = queries.into_iter().map(|q| (q, 1_000_000)).collect();
+    asked.extend(
+        shown
+            .iter()
+            .flat_map(|q| [1, 10, 90].map(|most| (q.to_string(), most))),
+    );
+    let from = super::batch::ranges_read();
+    let (mut answered, mut refused, mut wrong) = (0, Vec::new(), Vec::new());
+    for (dirty, packed) in [(false, true), (true, false)] {
+        let mut s = star_with(size.rows, dirty, packed);
+        for (q, most) in &asked {
+            query_budget(&mut s, Value::Null);
+            let want = evaluate_rows(&mut s, q, *most).unwrap();
+            for cap in [128u64, 256, 512] {
+                query_budget(&mut s, json!(cap << 10));
+                s.execute("dax.clear_cache", &json!({})).unwrap();
+                let (got, left) = super::batch::by_plan(|| evaluate_rows(&mut s, q, *most));
+                assert_eq!(left, None, "{cap}: {q}");
+                match got {
+                    Ok(got) if same(&got["results"], &want["results"]) => answered += 1,
+                    Ok(got) => wrong.push(format!("{cap}K, dirty {dirty}: {q}\n  {want}\n  {got}")),
+                    // (the rows of the answer itself do not fit)
+                    Err(e) if e.contains("query's cap") && e.contains("the answer's") => {}
+                    Err(e) if e.contains("query's cap") => refused.push(format!("{cap}K: {q}: {e}")),
+                    Err(e) => wrong.push(format!("{cap}K, dirty {dirty}: {q}: {e}")),
+                }
+            }
+        }
+    }
+    let ranges = super::batch::ranges_read() - from;
+    println!(
+        "{answered} answered, {ranges} ranges, {} refused:\n{}",
+        refused.len(),
+        refused.join("\n")
+    );
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(ranges > 20, "{ranges} ranges listed");
+    assert!(refused.is_empty(), "{} refused", refused.len());
+}
+
+/// Thousands of cells for each of which the cap has no room are not asked one by one: some parts are tried, then the error
+/// says what did not fit (G960).
+#[test]
+fn many_cells_without_room_are_refused_before_each_is_scanned() {
+    let mut s = star_with(20_000, false, true);
+    let q = "EVALUATE SUMMARIZECOLUMNS(Ventes[ClientKey], Ventes[ProduitKey], \"CA\", [CA], \"q\", SUM(Ventes[Quantite]))";
+    let mut told = Vec::new();
+    let parts = super::batch::parts_made();
+    for cap in [600u64 << 10, 700 << 10, 800 << 10, 900 << 10, 1 << 20] {
+        query_budget(&mut s, json!(cap));
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        let from = super::batch::read_again();
+        let (got, _) = super::batch::by_plan(|| evaluate(&mut s, q, true));
+        let again = super::batch::read_again() - from;
+        println!("{cap}: {again} rows again, {:?}", got.as_ref().err());
+        // (the rows of the table for each of its twenty thousand cells would be hundreds of millions)
+        assert!(again < 20_000_000, "{cap}: {again} rows read again");
+        if let Err(e) = got {
+            assert!(
+                e.contains("the query needs more memory than its cap"),
+                "{cap}: {e}"
+            );
+            told.push(again);
+        }
+    }
+    // (halved, or since G1003 made by parts of its groups)
+    assert!(
+        told.iter().any(|again| *again > 0) || super::batch::parts_made() > parts,
+        "no cap had it halved nor parted: {told:?}"
+    );
 }

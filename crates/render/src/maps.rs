@@ -30,6 +30,7 @@ use crate::data::{Col, Ctx, Dataset, Fmt, Rc, arr, clip, fin, get, key_of, sk};
 use crate::geo::{self, Bounds};
 use crate::hits::{self, HitAction, HitShape, Point};
 use crate::inks::{Kind, tell_apart};
+use crate::nothing::{self, Why};
 use crate::places::{self, Answer, Beside, Meaning, Miss, Place};
 use crate::regions::{Nation, regions};
 use crate::towns::{City, towns};
@@ -84,7 +85,7 @@ fn col_at(cols: &[Col], role: &str) -> Option<usize> {
 }
 
 fn rows(ds: &Dataset) -> &[Vec<Value>] {
-    if ds.fake { &[] } else { &ds.rows }
+    &ds.rows
 }
 
 /// The tooltip rows of a data row: every column but the ones in `skip`, formatted.
@@ -873,7 +874,11 @@ pub(crate) fn bubble_map(
     let li = col_at(cols, "Series");
     let si = col_at(cols, "Size");
     if latlon.is_none() && ci.is_none() {
-        blank_visual(cv, ctx, b, ICON_MAP);
+        if arr(get(v, "fields")).is_empty() {
+            blank_visual(cv, ctx, b, ICON_MAP);
+        } else {
+            nothing::draw(cv, ctx, b, kind, Why::Fields);
+        }
         return MapOut {
             status: "blank",
             note: None,

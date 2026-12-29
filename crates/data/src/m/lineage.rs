@@ -105,6 +105,18 @@ enum Next {
 /// The way of column `column` through query `src`, from step `from_step` (default: the result)
 /// back to where it starts.
 pub fn trace(src: &str, column: &str, from_step: Option<&str>, limits: &Limits) -> Trace {
+    let traced = super::with_room(src, || Ok(traced(src, column, from_step, limits)));
+    traced.unwrap_or_else(|e| Trace {
+        hops: Vec::new(),
+        origin: Origin::Unknown {
+            step: None,
+            reason: e.to_string(),
+        },
+    })
+}
+
+/// [`trace`], on a stack with room for the tree of `src`.
+fn traced(src: &str, column: &str, from_step: Option<&str>, limits: &Limits) -> Trace {
     let st = match steps::steps(src, limits) {
         Ok(st) => st,
         Err(e) => {

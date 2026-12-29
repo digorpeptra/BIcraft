@@ -24,8 +24,8 @@ use std::sync::Arc;
 use bicraft_dax::ast::Expr;
 
 use super::super::super::{
-    Filter, Interval, Rel, TCol, Tab, held_codes, moved_dates, moves_by_ends, moves_dates, num,
-    period_around, period_from, reads_data, shift_of, spread, to_date_args,
+    Filter, Interval, Rel, TCol, Tab, breaks_off_among, held_codes, moved_dates, moves_by_ends, moves_dates,
+    num, period_around, period_from, reads_data, shift_of, spread, to_date_args,
 };
 use super::super::found::added;
 use super::super::total::Total;
@@ -35,6 +35,11 @@ use super::{
     Names, Node, Reads, Scope, Side, TabId, V, arg, literal, need,
 };
 
+use crate::preview::{bound, limit};
+
+#[path = "preview_eval_upto.rs"]
+pub(in crate::preview::general) mod upto;
+
 /// Most rows of a calendar read here.
 const MAX_DAYS: usize = 1 << 20;
 
@@ -42,7 +47,7 @@ const MAX_DAYS: usize = 1 << 20;
 const DAYS_PER_CELL: usize = 4_096;
 
 /// Groups by day past which the days a period needs are read alone, when they are few.
-const MANY_GROUPS: usize = 1 << 18;
+const MANY_GROUPS: usize = limit(1 << 18, 2_000);
 
 /// The latest day the evaluator takes ([`Engine::all_dates`]).
 const LAST_DAY: f64 = 3_000_000.0;
@@ -145,9 +150,9 @@ impl Spans {
 /// What the cells of an expression see besides its days.
 struct Around {
     calendar: Rc<Calendar>,
-    /// The days.
+    /// The days that their own filter leaves. What a function reads of them is [`Engine::shown_days`].
     seen: Rc<Spans>,
-    /// `seen` accounts for the filters of `fc` too: no period or filter has set the days yet.
+    /// `seen` accounts for the filters of `fc` too: the days are those of the cells, no filter was set on them.
     told: bool,
     /// The filters the cells share, none on the days that `seen` tells.
     fc: FCtx,
@@ -166,6 +171,10 @@ struct Around {
     slicer: Rc<(Vec<Filter>, Vec<bool>)>,
     /// Filters may hide the row of the facts without a day, which `seen` then does not tell.
     blank_unsure: bool,
+    /// The days stand for a filter on other columns of their table ([`upto`]).
+    stands: bool,
+    /// They may be all the days before the cell's, not those of a period.
+    long: bool,
 }
 
 /// A bound of `DATESBETWEEN`, or the start of `DATESINPERIOD`.
@@ -277,7 +286,8 @@ impl Engine<'_, '_> {
         }
     }
 
-    fn places_of(&mut self, column: ColId) -> Done<Calendar> {
+    /// The values of `column` in their order, all of them above 0 and below `most`.
+    fn places_of(&mut self, column: ColId, most: f64) -> Done<Calendar> {
         let table = self.col_table(column)?;
         let nums = self.nums(column)?;
         if nums.len() > MAX_DAYS {
@@ -287,7 +297,7 @@ impl Engine<'_, '_> {
         let mut all = Vec::with_capacity(nums.len());
         for (code, x) in (0u32..).zip(nums.iter()).skip(1) {
             match x {
-                Some(x) if *x > 0.0 && *x < LAST_DAY => all.push((*x, code)),
+                Some(x) if *x > 0.0 && *x < most => all.push((*x, code)),
                 _ => return Err(Halt::Leave),
             }
         }
@@ -314,6 +324,11 @@ impl Engine<'_, '_> {
     /// The days each cell sees of the column that the period `dates` is over.
     fn seen_days(&mut self, dates: &Expr, at: &At, cells: &mut Cells<'_>) -> Done<Around> {
         let column = self.date_column(dates, 0)?;
+        self.seen_places(column, LAST_DAY, at, cells)
+    }
+
+    /// The values each cell sees of `column`, numbers above 0 and below `most`.
+    fn seen_places(&mut self, column: ColId, most: f64, at: &At, cells: &mut Cells<'_>) -> Done<Around> {
         let level = &at.level;
         let table = self.col_table(column)?;
         let reach = self.reach(&level.fc, table)?;
@@ -328,7 +343,7 @@ impl Engine<'_, '_> {
                 axes.push((*c, *p));
             }
         }
-        let calendar = self.places_of(column)?;
+        let calendar = self.places_of(column, most)?;
         let mut pos: Vec<usize> = own.iter().map(|(_, p)| *p).collect();
         pos.sort_unstable();
         let keys = self.keys(&pos, cells)?;
@@ -436,45 +451,52 @@ impl Engine<'_, '_> {
             axes,
             dates: own,
             blank_unsure,
+            stands: false,
+            long: false,
         })
     }
 
-    /// Whether `around.seen` are the days a function of dates reads: once a period has set them, a condition on the
-    /// month beside it, or within it, stays a filter of `fc` that the runs do not tell (G822).
-    fn days_are_told(&mut self, around: &Around) -> Done<bool> {
+    /// The days that a function of dates, or the first and the last of them, reads in each context: those of
+    /// `around.seen` that the other filters leave. A condition on the month set beside a period, or within it, stays
+    /// a filter of its own (G822).
+    fn shown_days(&mut self, around: &Around) -> Done<Rc<Spans>> {
+        let (cal, seen) = (&around.calendar, &around.seen);
         if around.told {
-            return Ok(true);
+            return Ok(Rc::clone(seen));
         }
-        let reach = self.reach(&around.fc, around.calendar.table)?;
+        let reach = self.reach(&around.fc, cal.table)?;
         let reaches = |t: TabId| reach.get(t).copied().unwrap_or(true);
+        // (each cell would have other days)
         for (c, _) in &around.axes {
             if reaches(self.col_table(*c)?) {
-                return Ok(false);
+                return Err(Halt::Leave);
             }
         }
-        Ok(!around.fc.filters.iter().any(|f| reaches(f.table)))
-    }
-
-    /// Whether the days of a cell tell its rows of the calendar: with a date on two rows, that of another month or
-    /// day of the week would be read with the cell's own (G858). Once a filter on the days has replaced
-    /// the cells' own, the days alone tell them.
-    fn days_tell_rows(&mut self, around: &Around) -> Done<bool> {
-        let cal = &around.calendar;
-        // (nor has the one side of a relationship a value on two rows)
-        let one = |r: &Rel| r.to == cal.column && r.to_one || r.from == cal.column && r.from_one;
-        if around.dates.iter().all(|(c, _)| *c == cal.column) || self.rels.iter().any(one) {
-            return Ok(true);
+        if !around.fc.filters.iter().any(|f| reaches(f.table)) {
+            return Ok(Rc::clone(seen));
         }
-        let days = self.col(cal.column)?;
-        self.tick(days.codes.len())?;
-        let mut met = vec![false; cal.len()];
-        for code in days.codes.iter() {
-            match met.get_mut(*code as usize) {
-                Some(m) if !*m => *m = true,
-                _ => return Ok(false),
+        let mut shown = vec![false; cal.len()];
+        for code in self.values_codes(&around.fc, cal.column, true)? {
+            let p = cal.place.get(code as usize).copied().ok_or(Halt::Leave)?;
+            *shown.get_mut(p as usize).ok_or(Halt::Leave)? = true;
+        }
+        let shown = upto::runs_of(shown.into_iter());
+        let mut out = Spans::new(&seen.keys, &seen.pos);
+        let mut runs: Vec<Run> = Vec::new();
+        let mut read = 0usize;
+        for k in 0..seen.keys.count {
+            let of = seen.of(k);
+            // (the runs shown that end before the first day are not gone through)
+            let from = of.first().map_or(0, |r| shown.partition_point(|s| s.1 <= r.0));
+            upto::common(of, shown.get(from..).unwrap_or_default(), &mut runs);
+            read = read.saturating_add(of.len()).saturating_add(runs.len());
+            if read > bound(MAX_DAYS.max(seen.keys.count.saturating_mul(DAYS_PER_CELL)), 16) {
+                return Err(Halt::Leave);
             }
+            out.push(&mut runs);
         }
-        Ok(true)
+        self.tick(read)?;
+        Ok(Rc::new(out))
     }
 
     /// The days that `e` (the date column, or a function of dates over it) gives in each context.
@@ -487,12 +509,12 @@ impl Engine<'_, '_> {
         depth: usize,
     ) -> Done<Rc<Spans>> {
         let cal = Rc::clone(&around.calendar);
-        if depth > MAX_EXPR_DEPTH || !self.days_are_told(around)? {
+        if depth > MAX_EXPR_DEPTH {
             return Err(Halt::Leave);
         }
         if let Some(c) = column(self, e) {
             return match c == cal.column {
-                true => Ok(Rc::clone(&around.seen)),
+                true => self.shown_days(around),
                 false => Err(Halt::Leave),
             };
         }
@@ -515,9 +537,10 @@ impl Engine<'_, '_> {
                 let start = self.bound(arg(args, 1).ok_or(Halt::Leave)?, around, at, cells, 0)?;
                 let k = self.shift(arg(args, 2), at)?;
                 let iv = self.interval(arg(args, 3), &up)?;
-                let mut out = Spans::new(&around.seen.keys, &around.seen.pos);
-                for i in 0..around.seen.keys.count {
-                    if let Some(day) = day_at(start, around, i)?
+                let shown = self.shown_days(around)?;
+                let mut out = Spans::new(&shown.keys, &shown.pos);
+                for i in 0..shown.keys.count {
+                    if let Some(day) = day_at(start, &cal, &shown, i)?
                         && let Some(range) = period_from(day, k, iv)
                     {
                         runs.push(cal.within(range));
@@ -532,10 +555,11 @@ impl Engine<'_, '_> {
                 }
                 let lo = self.bound(arg(args, 1).ok_or(Halt::Leave)?, around, at, cells, 0)?;
                 let hi = self.bound(arg(args, 2).ok_or(Halt::Leave)?, around, at, cells, 0)?;
-                let mut out = Spans::new(&around.seen.keys, &around.seen.pos);
-                for i in 0..around.seen.keys.count {
-                    let lo = day_at(lo, around, i)?.unwrap_or(i64::MIN.saturating_add(1));
-                    let hi = day_at(hi, around, i)?.unwrap_or(i64::MAX);
+                let shown = self.shown_days(around)?;
+                let mut out = Spans::new(&shown.keys, &shown.pos);
+                for i in 0..shown.keys.count {
+                    let lo = day_at(lo, &cal, &shown, i)?.unwrap_or(i64::MIN.saturating_add(1));
+                    let hi = day_at(hi, &cal, &shown, i)?.unwrap_or(i64::MAX);
                     if lo <= hi {
                         runs.push(cal.within((lo, hi)));
                     }
@@ -603,6 +627,15 @@ impl Engine<'_, '_> {
                 }
                 d.dedup();
                 read = read.saturating_add(d.len());
+                // (an error, of this cell alone: the evaluator tells it)
+                if self.takes_no_hole(&up, cal.column)
+                    && breaks_off_among(d.iter().copied(), |lo, hi| {
+                        let (from, to) = cal.within((lo.saturating_add(1), hi.saturating_sub(1)));
+                        from < to
+                    })
+                {
+                    return Err(Halt::Leave);
+                }
                 runs.extend(
                     moved_dates(&up, &d, shift, year_end)
                         .into_iter()
@@ -675,6 +708,35 @@ impl Engine<'_, '_> {
         })
     }
 
+    /// Whether the days of a cell tell its rows of the calendar: with a date on two rows, that of another month or
+    /// day of the week would be read with the cell's own (G858). Once a filter on the days has replaced
+    /// the cells' own, the days alone tell them.
+    fn days_tell_rows(&mut self, around: &Around) -> Done<bool> {
+        let cal = &around.calendar;
+        // (nor has the one side of a relationship a value on two rows)
+        let one = |r: &Rel| r.to == cal.column && r.to_one || r.from == cal.column && r.from_one;
+        if around.dates.iter().all(|(c, _)| *c == cal.column) {
+            return Ok(true);
+        }
+        // (a row without a date is told from the row of the facts without a day by its other columns alone)
+        let days = self.col(cal.column)?;
+        if self.blank_code_kept(&days)? {
+            return Ok(false);
+        }
+        if self.rels.iter().any(one) {
+            return Ok(true);
+        }
+        self.tick(days.codes.len())?;
+        let mut met = vec![false; cal.len()];
+        for code in days.codes.iter() {
+            match met.get_mut(*code as usize) {
+                Some(m) if !*m => *m = true,
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     /// The first or last day of each cell on which `body` is not blank.
     fn non_blank_days(
         &mut self,
@@ -696,8 +758,9 @@ impl Engine<'_, '_> {
             },
         };
         let (agg, c) = self.direct_agg(inner, &at.names.env, 0).ok_or(Halt::Leave)?;
+        let shown = self.shown_days(around)?;
         let (plan, others) = self.by_day(agg, c, around, None, cells)?;
-        let mut pos = around.seen.pos.clone();
+        let mut pos = shown.pos.clone();
         pos.extend(&others.pos);
         pos.sort_unstable();
         pos.dedup();
@@ -710,7 +773,7 @@ impl Engine<'_, '_> {
         for k in 0..keys.count {
             let i = keys.a_cell(k).ok_or(Halt::Leave)?;
             others.fill(&mut combo, cells, i)?;
-            let days = around.seen.of(around.seen.keys.at(i));
+            let days = shown.of(shown.keys.at(i));
             let mut found = None;
             let mut turn = |p: u32| -> Done<bool> {
                 tried = tried.saturating_add(1);
@@ -754,9 +817,26 @@ impl Engine<'_, '_> {
         cells: &mut Cells<'_>,
     ) -> Done<Node> {
         let body = arg(args, 0).ok_or(Halt::Leave)?;
+        // (what `ALLSELECTED` goes back to under the days of each cell is of each cell)
+        let goes_back = self.shadow && self.reads_shown(body, 0, &mut std::collections::HashSet::new());
+        if goes_back || !self.leaves_days(args, around) {
+            return Err(Halt::Leave);
+        }
         let (dates, filters) = match split(args) {
             Ok((d, f)) => (Some(d), f),
-            Err(_) => (None, args.iter().skip(1).flatten().collect()),
+            Err(_) => match self.days_upto(args, around, at)? {
+                Some((seen, others, whole)) => {
+                    for f in &others {
+                        if !self.same_for_all(f, around, at)? {
+                            return Err(Halt::Leave);
+                        }
+                    }
+                    let mut inner = self.inside(&others, Some(seen), around, at, cells)?;
+                    (inner.stands, inner.long) = (whole, true);
+                    return self.over_days(body, &inner, &at.deeper(), cells);
+                }
+                None => (None, args.iter().skip(1).flatten().collect()),
+            },
         };
         for f in &filters {
             if !self.same_for_all(f, around, at)? {
@@ -889,6 +969,8 @@ impl Engine<'_, '_> {
             axes,
             dates: Vec::new(),
             blank_unsure: seen.is_none() && around.blank_unsure,
+            stands: around.stands,
+            long: around.long,
         })
     }
 
@@ -900,6 +982,10 @@ impl Engine<'_, '_> {
             return Err(Halt::Leave);
         }
         if let Some((agg, c)) = self.direct_agg(e, &at.names.env, 0) {
+            // (these are changed from one cell to the next elsewhere: `preview_eval_running.rs`)
+            if around.long && listed(agg) {
+                return Err(Halt::Leave);
+            }
             return self.day_totals(agg, c, around, cells);
         }
         let d = at.deeper();
@@ -929,6 +1015,19 @@ impl Engine<'_, '_> {
                     ..d
                 };
                 self.over_days(body, around, &inner, cells)
+            }
+            // (variables of the days seen are written where a condition compares with them)
+            Expr::Var { bindings, body, .. } => {
+                let mut known: Vec<(String, Expr)> = Vec::new();
+                for b in bindings {
+                    let value = upto::bounds_written(&b.value, &known, 0).ok_or(Halt::Leave)?;
+                    if at.names.in_expr(&value) || !upto::rowless(self, &value, 0) {
+                        return Err(Halt::Leave);
+                    }
+                    known.push((b.name.to_lowercase(), value));
+                }
+                let body = upto::bounds_written(body, &known, 0).ok_or(Halt::Leave)?;
+                self.over_days(&body, around, &d, cells)
             }
             Expr::Unary { op, operand, .. } => {
                 let x = self.over_days(operand, around, &d, cells)?;
@@ -1047,18 +1146,29 @@ impl Engine<'_, '_> {
             true => to_date_args(e, &up, args)?,
             false => args.to_vec(),
         };
-        let Ok((dates, others)) = split(&args) else {
-            return Ok(false);
+        let axis = match args.as_slice() {
+            [_, Some(one)] => self.compared_axis(one),
+            _ => None,
         };
-        let Ok(column) = self.date_column(dates, 0) else {
-            return Ok(false);
+        // (a condition up to a value of the cell reads the days as a period does)
+        let (column, to_date) = if let Some(column) = axis {
+            (column, false)
+        } else {
+            let Ok((dates, others)) = split(&args) else {
+                return Ok(false);
+            };
+            let Ok(column) = self.date_column(dates, 0) else {
+                return Ok(false);
+            };
+            if !others.is_empty() {
+                return Ok(false);
+            }
+            let to_date = up_to_a_day(dates);
+            (column, to_date)
         };
-        if !others.is_empty() {
-            return Ok(false);
-        }
         let table = self.col_table(column)?;
-        // (by day, the plain scan is the one)
-        if groups.contains(&column) {
+        // (by day, the plain scan is the one, but where a slicer leaves some of the days)
+        if groups.contains(&column) && !base.filters.iter().any(|f| f.table == table) {
             return Ok(true);
         }
         let mut fc = base.child();
@@ -1068,10 +1178,11 @@ impl Engine<'_, '_> {
             // those of a period up to a day are among them (an earlier year's are read on their own)
             let days = self.values_codes(base, column, false)?.len();
             few = days.saturating_mul(4) < self.col(column)?.values.len();
-            let to_date = call(dates)
-                .is_some_and(|(up, _)| matches!(up.as_str(), "DATESYTD" | "DATESQTD" | "DATESMTD"));
             if few && !(to_date && self.is_date_key(column)) {
-                return Ok(true);
+                if self.slicer_spares(c, base, table)? {
+                    return Ok(true);
+                }
+                few = false;
             }
             if !few && self.is_date_key(column) {
                 let cols = self.table_cols(table).into_iter().collect();
@@ -1081,12 +1192,15 @@ impl Engine<'_, '_> {
         let base = &fc;
         let t = self.col_table(c)?;
         let reach = self.reach(base, t)?;
-        let mut cols = vec![column];
+        let mut cols = Vec::with_capacity(groups.len().saturating_add(1));
         for g in groups {
             let of = self.col_table(*g)?;
-            if of != table && reach.get(of).copied().unwrap_or(true) {
+            if *g == column || of != table && reach.get(of).copied().unwrap_or(true) {
                 cols.push(*g);
             }
+        }
+        if !cols.contains(&column) {
+            cols.insert(0, column);
         }
         if !reach.get(table).copied().unwrap_or(true) {
             return Ok(few);
@@ -1103,6 +1217,31 @@ impl Engine<'_, '_> {
         Ok(self.grouped_plan((agg, c), base, &cols, false)?.is_some() || few)
     }
 
+    /// Whether `e` shows the days up to those of the cell (`TOTALYTD`, `CALCULATE` over `DATESYTD`), which are among a slicer's.
+    pub(in crate::preview::general::storage) fn to_date(&self, e: &Expr) -> bool {
+        call(e).is_some_and(|(up, args)| match up.as_str() {
+            "TOTALYTD" | "TOTALQTD" | "TOTALMTD" => true,
+            "CALCULATE" => args.get(1).and_then(Option::as_ref).is_some_and(up_to_a_day),
+            _ => false,
+        })
+    }
+
+    /// Whether the slicers on the calendar `table` spare a scan of `c` under `base` more than half of the rows it
+    /// reads without them: the plain sum and that of a period, a scan each under them, then cost less
+    /// than the one of every day that gives both.
+    fn slicer_spares(&mut self, c: ColId, base: &FCtx, table: TabId) -> Result<bool, Fail> {
+        let t = self.col_table(c)?;
+        let mut other = base.child();
+        other.filters.retain(|f| f.table != table);
+        let n = self.rows(t)?;
+        let left = |eng: &mut Self, fc: &FCtx| {
+            let p = eng.pred(fc, t)?;
+            Ok::<usize, Fail>(p.map_or(n, |p| p.selection().rows_read()))
+        };
+        let (under, without) = (left(self, base)?, left(self, &other)?);
+        Ok(under.saturating_mul(2) < without)
+    }
+
     /// Whether the plain `agg(c)` by month is worth adding up from a scan of every day by `cols`: not when
     /// the days make many more groups.
     fn serves_the_plain_sum(&mut self, cols: &[ColId]) -> Result<bool, Fail> {
@@ -1113,8 +1252,78 @@ impl Engine<'_, '_> {
         Ok(groups <= MANY_GROUPS)
     }
 
+    /// `agg(c)` over the days of each cell, when these are the same days in all of them (last year's, by customer,
+    /// under a slicer of a year) and a scan by day would make far more groups than the cells ask for: the days are
+    /// then a filter as any other. `None`: another way.
+    fn one_period(
+        &mut self,
+        agg: Agg,
+        c: ColId,
+        around: &Around,
+        cells: &mut Cells<'_>,
+    ) -> Done<Option<Node>> {
+        let (cal, seen) = (&around.calendar, &around.seen);
+        let runs = seen.of(0);
+        if runs.is_empty() || (1..seen.keys.count).any(|k| seen.of(k) != runs) {
+            return Ok(None);
+        }
+        let t = self.col_table(c)?;
+        let reach = self.reach(&around.fc, t)?;
+        let reaches = |of: Option<&bool>| of.copied().unwrap_or(true);
+        if !reaches(reach.get(cal.table)) || self.group_lut(&around.fc, t, cal.column)?.is_none() {
+            return Ok(None);
+        }
+        let (mut cols, mut pos) = (vec![cal.column], Vec::new());
+        for (a, p) in &around.axes {
+            if reaches(reach.get(self.col_table(*a)?)) {
+                cols.push(*a);
+                pos.push(*p);
+            }
+        }
+        if around.day_at.is_some() || self.serves_the_plain_sum(&cols)? {
+            return Ok(None);
+        }
+        cols.remove(0);
+        for g in &cols {
+            if self.group_lut(&around.fc, t, *g)?.is_none() {
+                return Ok(None);
+            }
+        }
+        let codes = runs.iter().map(|r| cal.code.get(r.0 as usize..r.1 as usize));
+        let codes = codes.collect::<Option<Vec<_>>>().ok_or(Halt::Leave)?.concat();
+        let mut fc = around.fc.child();
+        fc.filters.push(self.codes_filter(cal.column, &codes)?);
+        let Some(plan) = self.grouped_plan((agg, c), &fc, &cols, false)? else {
+            return Ok(None);
+        };
+        self.hold(&plan.entry, cells)?;
+        let n = cells.combos.len();
+        let charge = self.charge_bytes(
+            &|| format!("the periods of {n} combinations"),
+            n.saturating_mul(std::mem::size_of::<V>()),
+        )?;
+        cells.charges.push(charge);
+        self.tick(n)?;
+        let mut out = Vec::with_capacity(n);
+        let mut combo = Vec::with_capacity(pos.len());
+        for i in 0..n {
+            let of = cells.combos.get(i).ok_or(Halt::Leave)?;
+            combo.clear();
+            for p in &pos {
+                combo.push(*of.get(*p).ok_or(Halt::Leave)?);
+            }
+            out.push(self.plan_value(&plan, plan.group_of(&combo))?);
+        }
+        #[cfg(test)]
+        ONE_PERIOD.with(|h| h.set(h.get().saturating_add(1)));
+        Ok(Some(Node::Values(out, None)))
+    }
+
     /// `agg(c)` over the days of each cell.
     fn day_totals(&mut self, agg: Agg, c: ColId, around: &Around, cells: &mut Cells<'_>) -> Done<Node> {
+        if let Some(node) = self.one_period(agg, c, around, cells)? {
+            return Ok(node);
+        }
         let (cal, seen) = (&around.calendar, &around.seen);
         let (plan, others) = self.by_day(agg, c, around, Some(seen), cells)?;
         let n = cells.combos.len();
@@ -1338,6 +1547,19 @@ fn exact_of(agg: Agg, acc: &Acc, g: usize) -> (i128, u64) {
     }
 }
 
+/// Whether every value of the days is needed together: nothing goes on from one cell to the next.
+fn listed(agg: Agg) -> bool {
+    matches!(
+        agg,
+        Agg::Distinct | Agg::DistinctNoBlank | Agg::Median | Agg::Percentile(_)
+    )
+}
+
+/// Whether the days `dates` are those of a period up to a day of the cell.
+fn up_to_a_day(dates: &Expr) -> bool {
+    call(dates).is_some_and(|(up, _)| matches!(up.as_str(), "DATESYTD" | "DATESQTD" | "DATESMTD"))
+}
+
 /// Whether a quarter of the days, or fewer, are among them.
 fn few(read: &[bool]) -> bool {
     read.iter().filter(|x| **x).count().saturating_mul(4) < read.len()
@@ -1446,13 +1668,13 @@ fn codes_of(cal: &Calendar, runs: &[Run]) -> Vec<u32> {
     runs.iter().flat_map(of).copied().collect()
 }
 
-/// The day of a bound in context `i`, as the evaluator reads it; `None`: a blank.
-fn day_at(b: Bound, around: &Around, i: usize) -> Done<Option<i64>> {
-    let value = |p: u32| around.calendar.value.get(p as usize).copied();
+/// The day of a bound in context `i`, which shows the days `shown`, as the evaluator reads it; `None`: a blank.
+fn day_at(b: Bound, cal: &Calendar, shown: &Spans, i: usize) -> Done<Option<i64>> {
+    let value = |p: u32| cal.value.get(p as usize).copied();
     let of = match b.of {
         From::Is(x) => x,
-        From::First => around.seen.ends(i).and_then(|(p, _)| value(p)),
-        From::Last => around.seen.ends(i).and_then(|(_, p)| value(p)),
+        From::First => shown.ends(i).and_then(|(p, _)| value(p)),
+        From::Last => shown.ends(i).and_then(|(_, p)| value(p)),
     };
     let x = match b.plus {
         // (a blank adds as zero)
@@ -1512,6 +1734,13 @@ fn constant_scope<'s>(fc: &'s FCtx, env: &'s super::Env) -> Scope<'s> {
 thread_local! {
     /// The measures computed so on this thread, for the tests.
     static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Those whose days were the same in every cell ([`Engine::one_period`]).
+    static ONE_PERIOD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::preview::general) fn one_periods() -> usize {
+    ONE_PERIOD.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]

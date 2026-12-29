@@ -68,10 +68,22 @@ the analysed fields, "Computed by Power BI — not reproduced by BIcraft"), or, 
 `key_influencers: "estimate"`, BIcraft's own badged estimate (status `estimate`):
 [key-influencers.md](key-influencers.md).
 
-**No data.** A visual whose snapshot data is not `ok` (a PBIP without cache, an unsupported
-measure…) is drawn at half opacity with deterministic made-up values (the viewer's generator) and
-a "no data · preview" badge; the result says `preview` with the reason. `badges: false` removes
-the badges.
+**A visual without its data.** No value is ever made up (G1092, 2026-12-29; until 0.15.2 the renderer
+drew invented ones, half transparent). A visual whose snapshot data is not `ok` keeps its title and says
+why in its place (`crates/render/src/without.rs`, `withoutData` in `page.html`), in the UI language:
+"This visual can't show its data" under a crossed circle and the reason (memory, time, cancelled, the
+security roles, a field that cannot be found, the data source, what BIcraft cannot compute, a fault of
+its own; status `error`), that its data has not been read yet (`pending`), or that there is no data yet
+(`no_data`), the last two over the names of its fields. The engine gives the reason as a code
+(`data.cause`, [view-snapshot.md](view-snapshot.md)); an error of DAX's keeps its own words. The answer
+of `report.render`, `report.export_pdf` and `report.print` then begins with `visuals_not_shown`, their
+number, and its first `warnings` entry names five of them with the reason. A visual shown without a filter whose
+condition could not be read keeps its figures under the badge "filters ignored": the answer counts these in
+`visuals_filters_ignored` and names five of them in the same way, the visual's `note` says which filter, and
+`visual.export_data` and `visual.analyze` say it in their `warnings`. The badge "partly computed"
+stays for a visual whose values are there and a format or a bound value is not; `badges: false`
+removes the badges. A visual with data and nothing to draw of them says why, in place of its axes
+([drawing-limits.md](drawing-limits.md#a-visual-without-anything-to-draw)).
 
 **Numbers and dates.** Power BI's display units (K, M, bn), the measure's format string
 (decimals, %, currency, grouping, a leading `+`), with the culture's separators and dates. The
@@ -370,7 +382,9 @@ script; its `text` feature is off, so SVG text is not drawn). `bicraft_render::i
 same decode, used by `image.add` to check bytes before storing them.
 
 **Never crash.** The renderer runs under `catch_unwind`; every number from the snapshot is
-clamped; images are capped (16 M pixels, 16 384 px a side, sniffed by content, decoded in a
+clamped; the elements of an SVG are at most 64 one within another, references followed (`MAX_SVG_NESTED`: its
+parser and its renderer call themselves for each, and 1,000 filled a stack of 2 MB, which nothing catches; G1136);
+images are capped (16 M pixels, 16 384 px a side, sniffed by content, decoded in a
 `catch_unwind`); the page is capped at 40 M device pixels (`scale` is lowered to fit, the result
 says the scale used); text, rows and series are bounded like the viewer's.
 
@@ -643,6 +657,11 @@ pixels; no Desktop UI string). `cargo test -p xtask decomp` (Linux too) builds t
 takes the snapshot and compares, tree by tree: the root value, the levels and their fields, the
 AI levels, each level's window (members, values, order), the selected path, the level x, bar
 centres and bar lengths (1.5 px). Result: see the progress log of 2026-11-04 in docs/history/roadmap-log.md.
+
+**A filter on a measure (2026-12-29, G1134).** It is on the groups of all the Explain-by columns, as in a table of them, and the
+root is the total of the groups it keeps, whatever levels are shown: Power BI Desktop 2.161.851.0 wrote 610 at the root of a tree of
+`Amount sold` by kind, then name, under `Amount sold > 100`, where everything is 824. When there are more groups than a total can be
+filtered by, the root has no value and the visual says why. The members keep the condition on their own value: Desktop's were not seen.
 
 **Hit map.** A bar on the selected path sends `select` with its path (`{c, v}` per level: the
 other visuals are highlighted or filtered as by any data point); another bar sends
@@ -1593,7 +1612,7 @@ test report*). The tests are `a_dark_theme_over_fluent2_colours_texts_and_grids_
 ## Tests
 
 - `crates/render/src/tests.rs`: every family renders and draws something; scatter, text, shapes,
-  buttons, images, unknown types, hidden visuals and groups; made-up values; page selection and
+  buttons, images, unknown types, hidden visuals and groups; visuals without data; page selection and
   the pixel cap; page images; hostile snapshots (huge sizes, NaN-like values, bad colours and
   icon names, 50 000-character runs, log axes over non-positive values, a small-multiples column
   out of range).
@@ -2496,10 +2515,10 @@ given a zone: [data-sources.md](formats/data-sources.md), "Clock"), or the fixed
 reproducible renders; a Desktop capture taken on another day shows other ages.
 
 All statuses: `drawn` (the renderer drew the visual from evaluated values, or a text box,
-shape, image, button), `preview` (made-up values or an unevaluated bound value, with the
-reason in `note`), `placeholder` (a type drawn as a labelled box), `blank` (a data visual with
-no field bound: Desktop's empty-visual prompt), `error` (the visual's query fails as a whole, its
-data's `error`: a measure, an aggregated column or a visual calculation with an error in a cell or in a total
+shape, image, button), `pending` (its data is not read yet), `no_data` (the report has none yet),
+`preview` (a format or a bound value that could not be evaluated, with the reason in `note`), `placeholder` (a type drawn as a labelled box), `blank` (a data visual with
+no field bound: Desktop's empty-visual prompt), `error` (it has no values and says why; or its query
+fails as a whole, its data's `error`: a measure, an aggregated column or a visual calculation with an error in a cell or in a total
 shown, a chart with a legend and a second
 value, a calculation group over whole sparklines; drawn as an error state with the reason in
 `note`, as Desktop 2.160.1233.0 shows such visuals,
@@ -2520,7 +2539,7 @@ snapshot's `data`), never from the drawn text, so it does not depend on the UI l
 | `blank_values` | Every measure/aggregation cell is blank, or zero rows with no grouping column (a card, multi-row card, gauge or KPI bound to measures only: the engine's query returned nothing) |
 | `partial_blank` | Rows, some value cells blank and some not (sparse matrices, gaps in a series): informational |
 | `not_bound` | No data field: text box, shape, image, button, navigator, a data visual with nothing bound (`status: blank`) |
-| `not_evaluated` | Fields are bound but the engine returned no dataset (`data.status` ≠ `ok`: no table data, an expression it cannot evaluate, an error); `status` is then `preview` |
+| `not_evaluated` | Fields are bound but the engine returned no dataset (`data.status` ≠ `ok`: no table data, an expression it cannot evaluate, an error); `status` is then `error`, `pending` or `no_data` |
 
 With a dataset, the visual also has `rows` (the whole result's row count, `data.total_rows`
 when truncated), `value_cells` (measure and aggregation cells of the returned rows, at most
@@ -2620,7 +2639,7 @@ visual's first 1,000 rows. What every visual leaves out, and how it says so, is 
   the first 12.
 - **Trend of a chart that scrolls.** Fitted on every category, so it no longer changes as the chart
   scrolls. Not compared with Desktop.
-- **From the points held** when the data gives no value: made-up values, or axis ends that come from a
+- **From the points held** when the data gives no value: axis ends that come from a
   measure.
 - **"Show value as" and visual calculations.** The lines follow the values shown, once the whole result is
   read; until then `data.analytics_limits` says they read the first rows only.

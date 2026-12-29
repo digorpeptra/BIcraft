@@ -37,6 +37,8 @@ const UNITS: u64 = (1 << 48) - 1;
 enum Held {
     Whole(i64),
     Currency(i64),
+    /// An amount past a Currency.
+    Amount(i128),
     Date(u64),
 }
 
@@ -150,6 +152,7 @@ impl Words {
             V::Num(x) => Cell::number(*x),
             V::Whole(n) => Cell(self.hold(Held::Whole(*n))),
             V::Cur(n) => Cell::packed(CURRENCY, *n).unwrap_or_else(|| Cell(self.hold(Held::Currency(*n)))),
+            V::Large(n) => Cell(self.hold(Held::Amount(**n))),
             V::Date(x) => Some(*x as i64)
                 .filter(|day| *day as f64 == *x)
                 .and_then(|day| Cell::packed(DAY, day))
@@ -173,6 +176,7 @@ impl Words {
                 HELD => match self.held_at(c) {
                     Some(Held::Whole(n)) => V::Whole(n),
                     Some(Held::Currency(n)) => V::Cur(n),
+                    Some(Held::Amount(n)) => V::amount(n),
                     Some(Held::Date(x)) => V::Date(f64::from_bits(x)),
                     None => V::Blank,
                 },
@@ -223,7 +227,7 @@ impl Words {
                 let number = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
                 match self.value(c) {
                     V::Num(x) | V::Date(x) => number(x),
-                    V::Cur(n) => number(currency::to_f64(n)),
+                    V::Cur(n) if currency::is_small(n) => number(currency::to_f64(n)),
                     // a whole number is one with the double that holds it ([`Key::of`])
                     V::Whole(n) if (n as f64) as i128 == i128::from(n) => number(n as f64),
                     _ => c.0,

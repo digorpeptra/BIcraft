@@ -200,13 +200,90 @@ pub const LONG_RUNS: &[LongRun] = &[
     LongRun {
         package: "bicraft-engine",
         filter: "test(/^preview::general::unseen_tests::unseen_/)",
-        env: &[("BICRAFT_UNSEEN_MODELS", "14"), ("BICRAFT_UNSEEN_ROWS", "2000")],
+        env: &[("BICRAFT_UNSEEN_MODELS", "17"), ("BICRAFT_UNSEEN_ROWS", "2000")],
+    },
+    // Every cut of the loops and every choice of a way drawn at random (gate: 2 draws; 240, 240 and 120 questions).
+    LongRun {
+        package: "bicraft-scan",
+        filter: "test(/^seams_tests::/)",
+        env: &[("BICRAFT_SEAM_DRAWS", "40")],
+    },
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/^preview::general::batch::seams_tests::/)",
+        env: &[("BICRAFT_FUZZ_CASES", "3000")],
+    },
+    // Hostile questions over hostile models: an answer or an error in words (gate: 600 and 400 questions).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/^preview::general::batch::hostile_tests::a_(question_made|function_given)/)",
+        env: &[("BICRAFT_HOSTILE_CASES", "20000")],
+    },
+    // Tables that cross the program's own sizes, on one thread and on several.
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(=preview::general::batch::seams_tests::the_plan_answers_the_same_wherever_its_loops_are_cut)",
+        env: &[("BICRAFT_FUZZ_ROWS", "140000"), ("BICRAFT_FUZZ_CASES", "240")],
+    },
+    // The questions of each comparison of the plan by blocks over its own models, asked so too (gate: not).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/^preview::general::batch::.*answers?_as_the_general_evaluator$/)",
+        env: &[("BICRAFT_FUZZ_CUTS", "2")],
     },
     // The fast paths over the seven models the gate leaves out: 85 s for the last one's 12 queries.
     LongRun {
         package: "bicraft-engine",
         filter: "test(=preview::general::same_tests::every_fast_path_answers_as_the_general_evaluator)",
         env: &[("BICRAFT_FUZZ_SEED", "1514012673"), ("BICRAFT_FUZZ_CASES", "84")],
+    },
+    // Every test of the engine, the random comparisons too, on tables written as the folder of kept tables
+    // has them and read back: what a second session works on (gap G904).
+    LongRun {
+        package: "bicraft-engine",
+        filter: "all()",
+        env: &[("BICRAFT_TABLE_READ_BACK", "1")],
+    },
+    LongRun {
+        package: "bicraft-engine-tests",
+        filter: "all()",
+        env: &[("BICRAFT_TABLE_READ_BACK", "1")],
+    },
+    // The random comparisons of the plan by blocks with the sizes that ship, which the tests lower elsewhere (G1060; read
+    // when the engine is compiled: these runs build it again): over the models of the gate, then over tables and members past
+    // those sizes, a question left out past 20 seconds. (The gate asks none of them so.)
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/^preview::general::batch::.*answers?_as_the_general_evaluator$/) \
+                 | test(/^preview::general::batch::limits_tests::/)",
+        env: &[
+            ("BICRAFT_REAL_LIMITS", "1"),
+            ("BICRAFT_FUZZ_SEED", "10600001"),
+            ("BICRAFT_FUZZ_CASES", "960"),
+        ],
+    },
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/^preview::general::batch::.*answers?_as_the_general_evaluator$/)",
+        env: &[
+            ("BICRAFT_REAL_LIMITS", "1"),
+            ("BICRAFT_FUZZ_SEED", "10600002"),
+            ("BICRAFT_FUZZ_ROWS", "140000"),
+            ("BICRAFT_FUZZ_MEMBERS", "20000"),
+            ("BICRAFT_FUZZ_CASES", "48"),
+        ],
+    },
+    // The pages of every report, and more drawn from a seed, by the evaluator and by the plan by blocks, each
+    // gesture on every visual (gate: on the first of each page).
+    LongRun {
+        package: "bicraft-engine-tests",
+        filter: "test(/^pages_both_ways_tests::/)",
+        env: &[("BICRAFT_BOTH", "all"), ("BICRAFT_FUZZ_CASES", "36")],
+    },
+    LongRun {
+        package: "bicraft-engine",
+        filter: "test(/::pages_tests::/)",
+        env: &[("BICRAFT_BOTH", "all")],
     },
     // The cells of a visual computed at once against the cells one by one, on random stars (gate:
     // 160 queries).
@@ -237,7 +314,7 @@ pub const LONG_RUNS: &[LongRun] = &[
     },
     // Generated files through chains of conversions (gate: 200 chains).
     LongRun {
-        package: "bicraft-engine",
+        package: "bicraft-engine-tests",
         filter: "test(=chains_tests::generated_files_survive_chains_of_conversions)",
         env: &[("BICRAFT_GENERATED_CASES", "3000")],
     },
@@ -278,6 +355,12 @@ pub const LONG_RUNS: &[LongRun] = &[
         package: "bicraft-scan",
         filter: "test(=kernel_tests::kernel_matches_a_naive_loop_on_random_shapes)",
         env: &[("BICRAFT_KERNEL_CASES", "640")],
+    },
+    // The values of each group past the rows that a scan holds at once (gate: 40,000 rows).
+    LongRun {
+        package: "bicraft-scan",
+        filter: "test(/rows_past_what_is_held_at_once_are_in_their_groups$/)",
+        env: &[("BICRAFT_SCAN_ROWS", "34000000")],
     },
     // The UI soak of seeded random input (docs/ui-perf.md; gate: 150 actions).
     LongRun {

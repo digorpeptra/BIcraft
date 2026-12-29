@@ -253,6 +253,35 @@ pub(crate) fn reaches(model: &SemanticModel, from: &str, to: &str) -> bool {
     false
 }
 
+/// Whether a filter on table `from` reaches the rows of `to` by the active relationships, as the model
+/// says they filter: from the one side to the many one, and back where they filter both ways.
+fn filters(model: &SemanticModel, from: &str, to: &str) -> bool {
+    let is = |c: &Option<String>, k: &str| c.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(k));
+    let mut met: Vec<&str> = vec![from];
+    let mut i = 0usize;
+    while let Some(t) = met.get(i).copied() {
+        i = i.saturating_add(1);
+        for r in model.relationships.iter().filter(|r| r.is_active) {
+            let both = is(&r.cross_filtering_behavior, "bothDirections")
+                || is(&r.from_cardinality, "one") && !is(&r.to_cardinality, "many");
+            let next = if r.to_table.eq_ignore_ascii_case(t) {
+                r.from_table.as_str()
+            } else if both && r.from_table.eq_ignore_ascii_case(t) {
+                r.to_table.as_str()
+            } else {
+                continue;
+            };
+            if next.eq_ignore_ascii_case(to) {
+                return true;
+            }
+            if !met.iter().any(|x| x.eq_ignore_ascii_case(next)) {
+                met.push(next);
+            }
+        }
+    }
+    false
+}
+
 /// A column condition as a filter argument (`scope`: the records, for a condition over several
 /// tables).
 fn cond_arg(c: &Cond, scope: Option<&RecordScope<'_>>) -> Result<String, String> {
@@ -417,7 +446,8 @@ enum MeasureFilter {
 }
 
 /// The visual's points, in two parts: the grouping columns the records' table reaches (itself,
-/// or through `RELATED`): `VALUES` of one, else `SUMMARIZE` of the records' table by them; and
+/// or through `RELATED`), `VALUES` of one, else `SUMMARIZE` of the records' table by them, crossed with
+/// those of the tables that filter it otherwise (a relationship both ways, or many-to-many); and
 /// the values of the other grouping columns (a table with no relationship, the many side),
 /// `CROSSJOIN`ed when they come from several tables, as the visual crosses them. The second
 /// part does not filter the records' rows: it is iterated inside the condition.
@@ -441,9 +471,10 @@ fn point_parts(sc: &RecordScope<'_>) -> (Option<String>, Option<String>) {
             others.push(t);
         }
     }
-    let parts: Vec<String> = others
-        .iter()
-        .map(|t| {
+    let (filtering, others): (Vec<&str>, Vec<&str>) =
+        others.into_iter().partition(|t| filters(sc.model, t, sc.fact));
+    let values = |tables: &[&str]| -> Vec<String> {
+        let one = |t: &&str| {
             let cols: Vec<&(String, String)> = sc
                 .groups
                 .iter()
@@ -453,14 +484,16 @@ fn point_parts(sc: &RecordScope<'_>) -> (Option<String>, Option<String>) {
                 [(t, c)] => format!("VALUES({})", column_ref(t, c)),
                 _ => format!("SUMMARIZE({}, {})", quote_table(t), refs(&cols)),
             }
-        })
-        .collect();
-    let far_part = match parts.as_slice() {
+        };
+        tables.iter().map(one).collect()
+    };
+    let crossed = |parts: Vec<String>| match parts.as_slice() {
         [] => None,
         [one] => Some(one.clone()),
         _ => Some(format!("CROSSJOIN({})", parts.join(", "))),
     };
-    (near_part, far_part)
+    let near_part = crossed(near_part.into_iter().chain(values(&filtering)).collect());
+    (near_part, crossed(values(&others)))
 }
 
 /// A condition on a measure or an aggregation as a filter of the visual's points (see the

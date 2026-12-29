@@ -155,7 +155,13 @@ pub(super) struct Applied {
     pub ignored: Vec<String>,
     /// Hash of everything the filters depend on (for the result cache).
     pub hash: u64,
+    /// Why what filters the visual is not known, when it is not: it then has no values ([`NO_FIRST_ITEM`]).
+    pub unknown: Option<String>,
 }
+
+/// The entry of a single-select slicer of the report as the reader sees it (never of the session's report or its
+/// files) whose first item, the one it selects, could not be found in the time or the memory there is: why.
+pub(crate) const NO_FIRST_ITEM: &str = "bicraft_no_first_item";
 
 /// A slicer visual (classic, list, tile, text…).
 pub(crate) fn is_slicer(v: &Visual) -> bool {
@@ -439,6 +445,7 @@ pub(crate) fn parse_as_of(text: &str) -> Result<f64, String> {
 /// 1899-12-30, for relative dates.
 pub(super) fn collect(report: &Report, page: &Page, v: &Visual, now: f64) -> Applied {
     let mut sources: Vec<(String, &Value)> = Vec::new();
+    let mut unknown: Option<&str> = None;
     for f in config_filters(report.filter_config.as_ref()) {
         sources.push(("report filter".into(), f));
     }
@@ -460,9 +467,14 @@ pub(super) fn collect(report: &Report, page: &Page, v: &Visual, now: f64) -> App
         }
         if let Some(f) = slicer_filter(s) {
             sources.push(("slicer selection".into(), f));
+        } else if let Some(why) = s.visual_extra.get(NO_FIRST_ITEM).and_then(Value::as_str) {
+            unknown = unknown.or(Some(why));
         }
     }
-    let mut out = Applied::default();
+    let mut out = Applied {
+        unknown: unknown.map(str::to_string),
+        ..Applied::default()
+    };
     let mut relative = false;
     let mut fine = false;
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -496,6 +508,9 @@ pub(super) fn collect(report: &Report, page: &Page, v: &Visual, now: f64) -> App
             // relative time: recomputed every minute
             ((now * 1440.0) as i64).hash(&mut h);
         }
+    }
+    if let Some(why) = &out.unknown {
+        why.hash(&mut h);
     }
     out.ignored.dedup();
     out.hash = h.finish();

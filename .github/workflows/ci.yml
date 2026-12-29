@@ -117,8 +117,11 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # A build without a cache takes 30 to 40 minutes on Windows (2026-12-21), the tests about 13.
-    timeout-minutes: 75
+    # A build without a cache takes 30 to 40 minutes on Windows (2026-12-21), the tests 43
+    # (2026-12-27: stopped at 75 minutes with 8,771 of 9,825 passed and none failed).
+    # On macOS 72 minutes without a cache, before its window test is built (2026-12-26).
+    # (its build took 84 minutes on 2026-12-29: stopped at 110 with 5,900 of 10,208 run)
+    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 75 || matrix.os == 'macos-latest' && 150 || 110 }}
     strategy:
       fail-fast: false
       matrix:

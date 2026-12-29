@@ -325,23 +325,98 @@ impl Iterator for Letters<'_> {
 /// Appends `most` bytes or a few more, those [`plain_bytes`] starts with for the ASCII text `s`.
 /// `false`, and `out` as it was: it gives fewer.
 fn latin_start(s: &str, most: usize, out: &mut Vec<u8>) -> bool {
-    let kept = kept_weights();
+    let letters = ascii_letters();
     let start = out.len();
     let end = start.saturating_add(most);
+    out.reserve(most.saturating_add(8));
     for b in s.bytes() {
-        match kept.get(usize::from(b)) {
-            Some(Common::Letter(bytes, len, ..)) => {
-                out.extend_from_slice(bytes.get(..usize::from(*len)).unwrap_or_default());
-                if out.len() >= end {
-                    return true;
-                }
-            }
-            Some(Common::WordSort(_) | Common::Ignorable) => {}
-            Some(Common::Mark) | None => break,
+        let Some(letter) = letters.get(usize::from(b)) else {
+            break;
+        };
+        letter.push(out);
+        if out.len() >= end {
+            return true;
         }
     }
     out.truncate(start);
     false
+}
+
+/// What an ASCII character adds to the first level of a key.
+#[derive(Clone, Copy, Default)]
+struct AsciiLetter {
+    bytes: [u8; 4],
+    /// How many of them; none for a character that is no letter.
+    len: u8,
+    /// It is one letter without an accent or a variant, and adds nothing else.
+    alone: bool,
+}
+
+impl AsciiLetter {
+    #[inline]
+    fn push(&self, out: &mut Vec<u8>) {
+        // (as many bytes whatever it is, then those that count)
+        let to = out.len().saturating_add(usize::from(self.len));
+        out.extend_from_slice(&self.bytes);
+        out.truncate(to);
+    }
+}
+
+fn ascii_letters() -> &'static [AsciiLetter; 128] {
+    static LETTERS: std::sync::OnceLock<[AsciiLetter; 128]> = std::sync::OnceLock::new();
+    LETTERS.get_or_init(|| {
+        let mut letters = [AsciiLetter::default(); 128];
+        for (letter, common) in letters.iter_mut().zip(kept_weights()) {
+            if let Common::Letter(bytes, len, n, marks) = common {
+                // (two bytes a weight at most: a letter of these is never longer)
+                for (to, from) in letter.bytes.iter_mut().zip(bytes) {
+                    *to = *from;
+                }
+                letter.len = *len;
+                letter.alone = *n == 1 && marks.first() == Some(&(0, 0));
+            }
+        }
+        letters
+    })
+}
+
+/// A list that asks for no memory while it is short: a sort makes the keys of millions of texts, few of which
+/// have more accents or hyphens.
+struct Few<T> {
+    few: [T; 16],
+    len: usize,
+    /// All of them once they are more.
+    many: Vec<T>,
+}
+
+impl<T: Copy + Default> Few<T> {
+    fn new() -> Self {
+        Few {
+            few: [T::default(); 16],
+            len: 0,
+            many: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, item: T) {
+        if let Some(slot) = self.few.get_mut(self.len) {
+            *slot = item;
+            self.len += 1;
+            return;
+        }
+        if self.many.is_empty() {
+            self.many.extend_from_slice(&self.few);
+        }
+        self.many.push(item);
+    }
+
+    fn all(&self) -> &[T] {
+        if self.many.is_empty() {
+            self.few.get(..self.len).unwrap_or_default()
+        } else {
+            &self.many
+        }
+    }
 }
 
 /// [`Collation::sort_bytes`] of a text without combining marks, in a culture that moves none of its
@@ -349,14 +424,20 @@ fn latin_start(s: &str, most: usize, out: &mut Vec<u8>) -> bool {
 /// [`SortKey::bytes`]). `false`, and `out` as it was: another text.
 fn plain_bytes(s: &str, french_accents: bool, expansions: bool, out: &mut Vec<u8>) -> bool {
     let kept = kept_weights();
+    let ascii = ascii_letters();
     let start = out.len();
     // two or three bytes a letter, the text that may follow, the levels' ends
     out.reserve(s.len().saturating_mul(4).saturating_add(8));
     let mut letters = 0u32;
     // the letters with an accent or a variant, and the word-sort characters
-    let mut marked: Vec<(u32, u16, u8)> = Vec::new();
-    let mut special: Vec<(u32, u8)> = Vec::new();
+    let mut marked = Few::<(u32, u16, u8)>::new();
+    let mut special = Few::<(u32, u8)>::new();
     for c in s.chars() {
+        if let Some(letter) = ascii.get(c as usize).filter(|l| l.alone) {
+            letter.push(out);
+            letters = letters.saturating_add(1);
+            continue;
+        }
         let other;
         let weights = match kept.get(kept_at(c)) {
             Some(w) => w,
@@ -383,6 +464,7 @@ fn plain_bytes(s: &str, french_accents: bool, expansions: bool, out: &mut Vec<u8
             }
         }
     }
+    let (marked, special) = (marked.all(), special.all());
     out.push(LEVEL_END);
     let variants = |t: &dyn Fn(u8) -> u8, out: &mut Vec<u8>| {
         push_marked(marked.iter().map(|(at, _, v)| (*at, u32::from(t(*v)))), out);
@@ -395,7 +477,7 @@ fn plain_bytes(s: &str, french_accents: bool, expansions: bool, out: &mut Vec<u8
         push_marked(marked.iter().map(|(at, a, _)| (*at, u32::from(*a))), out);
     }
     variants(&without_expansion, out);
-    push_special(letters == 0, &special, out);
+    push_special(letters == 0, special, out);
     if expansions {
         variants(&|t| t, out);
     }
@@ -1302,6 +1384,43 @@ mod tests {
         );
         let digits = ["2", "10", "1", "01", "½", "¾", "3", "4"];
         assert_eq!(sorted(c, &digits), ["01", "½", "1", "10", "2", "3", "¾", "4"]);
+    }
+
+    /// G838: the bytes made from the table of ASCII letters are those of the key, whatever the characters.
+    #[test]
+    fn the_bytes_of_ascii_texts_are_those_of_their_keys() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let c = Collation::for_culture("en-US");
+        for round in 0..2_000 {
+            // (every character by itself first; then hyphens enough to outgrow the list on the stack)
+            let text: String = if round < 128 {
+                char::from(round as u8).to_string()
+            } else {
+                let hyphens = round % 3 == 0;
+                let char_at = |n: usize| {
+                    if hyphens && n < 64 {
+                        '-'
+                    } else {
+                        char::from(n as u8)
+                    }
+                };
+                (0..next(120)).map(|_| char_at(next(128))).collect()
+            };
+            let (mut want, mut got) = (Vec::new(), Vec::new());
+            c.sort_key(&text).bytes(true, &mut want);
+            c.sort_bytes(&text, &mut got);
+            assert_eq!(got, want, "{text:?}");
+            let most = 1 + next(80);
+            let mut start = Vec::new();
+            c.sort_bytes_start(&text, most, &mut start);
+            assert_eq!(start, want.get(..most).unwrap_or(&want), "{text:?} {most}");
+        }
     }
 
     #[test]

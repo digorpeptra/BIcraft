@@ -115,6 +115,11 @@ fn snowflake(r: &mut Rng, rows: u64, odd: u64) -> Session {
     s
 }
 
+/// The model of a seed, whose last digit says what is odd in it.
+pub(super) fn seeded(seed: u64) -> Session {
+    snowflake(&mut Rng(seed), 30, seed % 10)
+}
+
 fn condition(r: &mut Rng, t: &str) -> String {
     let one = |r: &mut Rng| match (t, r.below(6)) {
         ("A", 0) => "A[Key] >= MIN(A[Key]) - 3".to_string(),
@@ -214,6 +219,7 @@ fn scanned(s: &mut Session, q: &str) -> u64 {
 /// of the small table.
 #[test]
 fn a_running_total_over_a_whole_table_shares_its_scans() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut r = Rng(0x236);
     let mut s = snowflake(&mut r, 400, 0);
     let one = scanned(&mut s, "EVALUATE ROW(\"n\", SUM(F[Qty]))");

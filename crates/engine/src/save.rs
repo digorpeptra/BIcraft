@@ -115,6 +115,38 @@ pub(crate) fn backup_path(path: &Path) -> Result<PathBuf, String> {
 /// A check of the written temporary file ([`replace_file_checked`]).
 pub(crate) type Check<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
 
+/// `package` written to the temporary file that is to take the place of `path`. On a disk too full for it beside
+/// the new part set aside there, the part goes to the memory, if there is room, and gives its place.
+pub(crate) fn written_beside(
+    path: &Path,
+    package: &mut bicraft_opc::Package,
+) -> Result<Replacement, bicraft_opc::Error> {
+    use std::io::ErrorKind;
+    let once = |package: &bicraft_opc::Package| {
+        let r = Replacement::begin(path)?;
+        let file = std::io::BufWriter::new(r.file()?);
+        let out = package.write_with(file, &bicraft_opc::WriteOptions::default())?;
+        out.into_inner().map_err(|e| e.into_error())?;
+        Ok(r)
+    };
+    let full = |e: &bicraft_opc::Error| match e {
+        bicraft_opc::Error::Io(e) => matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded),
+        _ => false,
+    };
+    match once(package) {
+        Err(e) if full(&e) => {
+            let part = package.get(bicraft_pbix::DATA_MODEL).map_or(0, |p| p.len());
+            let part = usize::try_from(part).unwrap_or(usize::MAX);
+            let room = bicraft_mem::global().reserve(bicraft_mem::Class::Io, part);
+            match room.is_ok() && package.hold_set_aside().unwrap_or(false) {
+                true => once(package),
+                false => Err(e),
+            }
+        }
+        r => r,
+    }
+}
+
 /// [`replace_file`] with `check` run on the written temporary file before it replaces `path`
 /// (`model.refresh` reopens it with bicraft's reader): an error there removes the temporary
 /// file and leaves `path` untouched.
@@ -125,17 +157,10 @@ pub(crate) fn replace_file_checked(
     check: Option<Check<'_>>,
 ) -> Result<(), String> {
     let fail = |e: std::io::Error| not_saved(path, &e);
-    let r = Replacement::begin(path).map_err(fail)?;
-    package
-        .write_with(
-            std::io::BufWriter::new(r.file().map_err(fail)?),
-            &bicraft_opc::WriteOptions::default(),
-        )
-        .map_err(|e| match e {
-            bicraft_opc::Error::Io(e) => fail(e),
-            e => format!("{}: {e}; nothing was saved", path.display()),
-        })
-        .and_then(|out| out.into_inner().map(drop).map_err(|e| fail(e.into_error())))?;
+    let r = written_beside(path, package).map_err(|e| match e {
+        bicraft_opc::Error::Io(e) => fail(e),
+        e => format!("{}: {e}; nothing was saved", path.display()),
+    })?;
     if let Some(check) = check {
         check(r.temp_path())?;
     }
@@ -213,6 +238,8 @@ fn rows_of_the_file_now(path: &Path) -> String {
 fn sources(s: &Session) -> crate::pbix_struct::Load<'_> {
     crate::pbix_struct::Load {
         pool: Some(s.preview.memory_pool()),
+        read: Some((&s.read_rows, &s.privacy)),
+        told: s.writing.clone(),
         ..crate::pbix_struct::Load::files(s.data_root.as_deref())
     }
 }
@@ -274,7 +301,7 @@ pub(crate) fn read_model(package: &bicraft_opc::Package) -> Result<SemanticModel
     let large = package
         .get(bicraft_pbix::DATA_MODEL)
         .filter(|_| package.get(bicraft_pbix::DATA_MODEL_SCHEMA).is_none())
-        .and_then(crate::preview::open_ranged);
+        .and_then(|p| crate::preview::open_ranged(p, None));
     match large {
         Some((store, sqlitedb)) => bicraft_pbix::model_from_sqlitedb(&sqlitedb, store.compatibility_level),
         None => bicraft_pbix::read_model(package),
@@ -381,19 +408,30 @@ fn save_package(
     let mut built = build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
     crate::editor_settings::put_in_package(s, &mut built.package)?;
-    let bak = if backup {
+    let seen = s.disk.as_ref().filter(|_| !overwrite);
+    // the file holds all of it already: a large one is not copied to be the same, nor is the version before
+    // it, kept as its backup, lost for that
+    let known = seen.is_some_and(|seen| seen.identity_of(source).is_some());
+    let unchanged = known
+        && now.is_none()
+        && built.model.is_none()
+        && built.report.is_none()
+        && built.package == *package
+        && disk::check(seen, source)? == disk::State::Same;
+    let bak = if backup && !unchanged {
         Some(sibling(path, BACKUP_SUFFIX)?)
     } else {
         None
     };
-    let seen = s.disk.as_ref().filter(|_| !overwrite);
     let gone = Cell::new(false);
     let check = |tmp: &Path| {
         gone.set(disk::check(seen, source)? == disk::State::Gone);
         note_file(journal, tmp);
         Ok(())
     };
-    replace_file_checked(path, &mut built.package, bak.as_deref(), Some(&check))?;
+    if !unchanged {
+        replace_file_checked(path, &mut built.package, bak.as_deref(), Some(&check))?;
+    }
     let mut warnings = save_warnings(&built);
     warnings.extend(now.map(|_| rows_of_the_file_now(path)));
     if gone.get() {
@@ -405,6 +443,7 @@ fn save_package(
     out.insert("saved".into(), json!(path.display().to_string()));
     out.insert("format".into(), json!(package_format(&built.package)));
     out.insert("backup".into(), json!(bak.map(|b| b.display().to_string())));
+    out.insert("unchanged".into(), json!(unchanged));
     out.insert("warnings".into(), json!(warnings));
     out.extend(adopt_package(s, path, built));
     Ok(Value::Object(out))
@@ -648,7 +687,7 @@ fn warn_direction(s: &Session, out: &mut Value) {
 
 pub(crate) fn file_save_as(s: &mut Session, p: &Value) -> Result<Value, String> {
     crate::builtin_visuals::drop_unused(s);
-    let rows = crate::refresh::active_snapshot(s);
+    let rows = crate::kept_data::to_carry(s);
     let mut out = with_data_root(s, p, file_save_as_inner)?;
     disk::wrote(s);
     // `cache: false` asks for a project without data
@@ -760,6 +799,7 @@ fn file_save_noted(s: &mut Session, p: &Value, journal: &RefCell<Recovery>) -> R
                 warnings
                     .push("a model.bim holds no model diagram: the moved tables are not saved".to_string());
             }
+            warnings.extend(crate::editor_settings::lost_in_bim(s));
             if s.report_dirty && s.report.is_some() {
                 warnings.push(
                     "a model.bim holds no report: the report edits are not saved (use file.save_as to a .pbip)"
@@ -838,6 +878,11 @@ fn file_save_as_inner(s: &mut Session, p: &Value) -> Result<Value, String> {
     };
     let model = model(s)?;
     let mut warnings = Vec::new();
+    let versioned = match target {
+        Target::Pbip(_) => crate::convert::with_source_version(model),
+        _ => None,
+    };
+    let model = versioned.as_ref().unwrap_or(model);
     let mut new_report = None;
     let held_report = s.report.is_some();
     let source = match target {
@@ -857,6 +902,7 @@ fn file_save_as_inner(s: &mut Session, p: &Value) -> Result<Value, String> {
                 warnings
                     .push("a model.bim holds no model diagram: the moved tables were not saved".to_string());
             }
+            warnings.extend(crate::editor_settings::lost_in_bim(s));
             if s.report.is_some() {
                 warnings.push(
                     "a model.bim holds no report: the report was not saved (save to a .pbip to keep it)"
@@ -907,6 +953,10 @@ fn file_save_as_inner(s: &mut Session, p: &Value) -> Result<Value, String> {
         }
     };
     let saved = source_path(&source).display().to_string();
+    if versioned.is_some() {
+        warnings.push(crate::convert::VERSION_ADDED.to_string());
+        s.model = versioned;
+    }
     if target == Target::Pbip(ModelFormat::Tmdl)
         && let Some(m) = s.model.as_mut()
     {
@@ -998,7 +1048,7 @@ pub(crate) fn project_new(s: &mut Session, p: &Value) -> Result<Value, String> {
     if editor.is_some() {
         s.editor_settings = editor;
     }
-    let rows = crate::refresh::active_snapshot(s);
+    let rows = crate::kept_data::to_carry(s);
     // the session had none: it takes the one written, as it reads back
     if let (Some(_), Source::Project { project, .. }) = (&blank, &source) {
         let read = crate::turn::read_project(project);

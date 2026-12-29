@@ -32,6 +32,7 @@ use super::currency::{self, Kind};
 use super::every::Every;
 use super::general::calculated::{self, Cells, Evaluator, Types};
 use super::general::{self, V};
+use super::said::Lacks;
 use super::store::Key;
 use super::{CellValue as Stored, Ctx, Item, Out, matrix, number_order, show, whole};
 use crate::row_slots::Slots;
@@ -250,16 +251,17 @@ fn number_of(x: f64, ty: Option<DataType>) -> V {
 /// The value of a cell evaluated, of a field whose type is `ty`.
 fn of_out(o: &Out, ty: Option<DataType>) -> V {
     match o {
-        Out::Num(x) | Out::Cell(Stored::Real(x)) if x.is_finite() => number_of(*x, ty),
+        Out::Num(x) | Out::Cell(Stored::Real(x)) if !x.is_nan() => number_of(*x, ty),
         Out::Blank | Out::Wrong(_) | Out::Num(_) | Out::Cell(Stored::Real(_)) => V::Blank,
         Out::Cell(c) => V::of_cell(c),
+        Out::Large(n) => V::Large(n.clone()),
     }
 }
 
-/// `v`, shown: a number that is not finite is blank.
+/// `v`, shown: an infinite number is one, as a measure's, and what is not a number is blank.
 fn shown(v: V) -> Out {
     match v {
-        V::Num(x) if !x.is_finite() => Out::Blank,
+        V::Num(x) if x.is_nan() => Out::Blank,
         v => v.out(),
     }
 }
@@ -275,6 +277,7 @@ fn place_of(v: &V) -> Option<whole::Place> {
         V::Num(x) | V::Date(x) => Some(whole::place_f64(*x)),
         V::Whole(n) => Some(whole::place(*n)),
         V::Cur(n) => Some(currency::place(*n)),
+        V::Large(n) => Some(currency::wide_place(**n)),
         V::Blank | V::Text(_) | V::Bool(_) => None,
     }
 }
@@ -345,7 +348,7 @@ fn order_places(a: whole::Place, b: whole::Place) -> Ordering {
 fn rank(v: &V) -> u8 {
     match v {
         V::Blank => 0,
-        V::Num(_) | V::Whole(_) | V::Cur(_) | V::Date(_) => 1,
+        V::Num(_) | V::Whole(_) | V::Cur(_) | V::Large(_) | V::Date(_) => 1,
         V::Text(_) => 2,
         V::Bool(_) => 3,
     }
@@ -397,8 +400,8 @@ impl Sum {
             v => match double(v) {
                 Some(x) => {
                     self.truths |= matches!(v, V::Bool(_));
-                    if let V::Cur(n) = v {
-                        self.currency = self.currency.saturating_add(i128::from(*n));
+                    if let Some(n) = v.units() {
+                        self.currency = self.currency.saturating_add(n);
                         self.currencies = self.currencies.saturating_add(1);
                     }
                     (x, v.as_whole())
@@ -458,7 +461,7 @@ impl Sum {
             return Ok(V::Blank);
         }
         if self.is_currency() {
-            return of_units(i64::try_from(self.currency).ok());
+            return of_units(Some(self.currency));
         }
         Ok(self.past(is).map_or(V::Num(self.x), V::whole_result))
     }
@@ -470,7 +473,7 @@ impl Sum {
             return Ok(V::Blank);
         }
         if self.is_currency() {
-            return of_units(currency::div_round(self.currency, i128::from(self.n)));
+            return of_units(currency::div_wide(self.currency, i128::from(self.n)));
         }
         let mean = self.past(is).map_or(self.x, |n| n as f64) / f64::from(self.n);
         // (a third of three times 0.1 is more than 0.1)
@@ -496,11 +499,9 @@ fn ends_with(ends: Option<(f64, f64)>, x: f64) -> (f64, f64) {
     ends.map_or((x, x), |(least, most)| (least.min(x), most.max(x)))
 }
 
-/// The Currency value of `units`; `None`: past what one holds.
-fn of_units(units: Option<i64>) -> Result<V, Fail> {
-    units
-        .map(V::Cur)
-        .ok_or_else(|| Fail::Error("a Currency value out of its range".into()))
+/// The amount of `units`; `None`: past what 128 bits hold.
+fn of_units(units: Option<i128>) -> Result<V, Fail> {
+    V::amount_of(units).map_err(|_| Fail::Error("a Currency value out of its range".into()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1171,10 +1172,8 @@ impl<'m> Eval<'m> {
 
     /// The evaluator's function `up` of the numbers `a` and `b`, the values of `args`.
     fn of_numbers(&self, up: &str, a: &V, b: &V, args: &[Option<Expr>]) -> Result<V, Fail> {
-        let whole = general::whole_pair(a, b, |left| {
-            arg(args, usize::from(!left)).and_then(|e| self.types.is_whole(e))
-        });
-        Ok(general::of_numbers(up, a, b, whole)?)
+        let of = |left: bool| arg(args, usize::from(!left)).and_then(|e| self.types.kind(e));
+        Ok(general::of_numbers(up, a, b, of)?)
     }
 
     fn tick(&mut self, n: usize) -> Result<(), Fail> {
@@ -3058,12 +3057,25 @@ fn full_row(sp: &Split, types: &[Option<DataType>], base: &[Value]) -> Vec<V> {
 }
 
 /// Inserts the calculations' cells into `row` (a base row of the data): those of row `at` of level
-/// `lv` of `m`.
-fn insert_cells(row: &mut Value, sp: &Split, m: &Matrix, lv: Lv, at: usize, results: &Results) {
+/// `lv` of `m`. Marks in `past` the fields whose value is past what a Currency holds.
+fn insert_cells(
+    row: &mut Value,
+    sp: &Split,
+    m: &Matrix,
+    (lv, at): (Lv, usize),
+    results: &Results,
+    past: &mut [bool],
+) {
     let Some(cells) = row.as_array_mut() else { return };
     for (k, c) in sp.in_order() {
         let v = match results.get(k) {
-            Some(Ok(())) => super::out_json(&shown(m.cell(lv, at, c.at))),
+            Some(Ok(())) => {
+                let o = shown(m.cell(lv, at, c.at));
+                if let (Out::Large(_), Some(p)) = (&o, past.get_mut(c.at)) {
+                    *p = true;
+                }
+                super::out_json(&o)
+            }
             _ => Value::Null,
         };
         cells.insert(c.at.min(cells.len()), v);
@@ -3094,16 +3106,31 @@ fn placed(places: Option<&Vec<u32>>, i: usize) -> usize {
     places.and_then(|p| p.get(i)).map_or(i, |r| *r as usize)
 }
 
-/// `row`, the grand total of `v` as its data writes it, with its times of day as they were evaluated:
-/// written, a time is cut to the second.
-fn exact_total(ctx: &mut Ctx<'_>, v: &Visual, sp: &Split, filters: &[Item], mut row: Vec<V>) -> Vec<V> {
-    let timed = |x: &V| matches!(x, V::Date(x) if x.fract() != 0.0);
+/// `row`, the grand total of `v` as its data writes it, with its times of day and its large amounts as they were evaluated:
+/// written, a time is cut to the second, and a large amount is the nearest double.
+fn exact_total(
+    ctx: &mut Ctx<'_>,
+    v: &Visual,
+    sp: &Split,
+    filters: &Result<&[Item], String>,
+    mut row: Vec<V>,
+) -> Vec<V> {
+    let timed = |x: &V| match x {
+        V::Date(x) => x.fract() != 0.0,
+        V::Cur(n) => !currency::is_small(*n),
+        // (an amount past a Currency, as it is written)
+        V::Num(x) => x.abs() > currency::to_f64(i64::MAX),
+        _ => false,
+    };
     if row.iter().any(timed)
+        && let Ok(filters) = filters
         && let Ok(total) = general::totals(ctx, v, filters)
     {
         for (x, b) in row.iter_mut().zip(&sp.map).filter(|(x, _)| timed(x)) {
-            if let Some(Out::Cell(c @ Stored::DateTime(_))) = b.and_then(|i| total.get(i)) {
-                *x = V::of_cell(c);
+            match b.and_then(|i| total.get(i)) {
+                Some(Out::Cell(c @ (Stored::DateTime(_) | Stored::Decimal(_)))) => *x = V::of_cell(c),
+                Some(Out::Large(n)) => *x = V::Large(n.clone()),
+                _ => {}
             }
         }
     }
@@ -3201,13 +3228,13 @@ impl<'a> Sort<'a> {
 
 /// Adds the visual calculations of `sp` to `d` (the data of `sp.base`, evaluated as `v`, whose
 /// grouping fields are `is_group`) and to its rows kept in `every`, and flags the hidden fields'
-/// columns. Whether the rows of `every` are in another order than those written in `d`.
+/// columns; `filters`, those its totals are evaluated under, or why they are not. Whether the rows of `every` are in another order than those written in `d`.
 pub(super) fn apply(
     ctx: &mut Ctx<'_>,
     v: &Visual,
     sp: &Split,
     is_group: &[bool],
-    filters: &[Item],
+    filters: Result<&[Item], String>,
     d: &mut Value,
     mut every: Option<&mut Every>,
 ) -> bool {
@@ -3241,7 +3268,7 @@ pub(super) fn apply(
     // the axes follow the model's sort-by columns (a month name by its month number)
     if !sp.calcs.is_empty() {
         let fields: Vec<FieldRef> = sp.base.fields.iter().map(|b| b.field.clone()).collect();
-        let types = general::field_types(ctx, &fields, filters);
+        let types = general::field_types(ctx, &fields, filters.as_ref().copied().unwrap_or_default());
         // (a share of a Currency value is no Currency value)
         let ratio = |i: usize| v.fields.get(i).is_some_and(|b| b.show_as.is_some());
         let type_of = |i: usize| match ratio(i) {
@@ -3328,7 +3355,7 @@ pub(super) fn apply(
             }
         }
         if let Some(t) = d.get("totals").and_then(Value::as_array) {
-            let row = exact_total(ctx, v, sp, filters, full_row(sp, &m.types, t));
+            let row = exact_total(ctx, v, sp, &filters, full_row(sp, &m.types, t));
             m.add((0, 0, p), vec![row]);
         }
         for (i, lv) in levels.iter().enumerate() {
@@ -3343,7 +3370,7 @@ pub(super) fn apply(
                     if m.kept(*lv).is_empty() {
                         rows = rows
                             .into_iter()
-                            .map(|r| exact_total(ctx, v, sp, filters, r))
+                            .map(|r| exact_total(ctx, v, sp, &filters, r))
                             .collect();
                     }
                     m.add(*lv, rows)
@@ -3366,6 +3393,7 @@ pub(super) fn apply(
     });
     // those whose members a sort by a calculation orders whole
     let sorted = aligned && sorted_by_calculation(sp);
+    let mut unread: Option<String> = None;
     let whole: Vec<Lv> = match sorted && super::axis_order::applies(&sp.full) {
         true if super::is_matrix(&sp.full) => (1..=n).map(|i| (i, 0, 0)).collect(),
         true => vec![(n, 0, 0)],
@@ -3393,7 +3421,11 @@ pub(super) fn apply(
                     continue;
                 }
                 let kept: Vec<usize> = m.kept(lv).into_iter().filter_map(base_of).collect();
-                match show::totals_at(ctx, v, is_group, filters, &kept) {
+                let made = match &filters {
+                    Ok(filters) => show::totals_at(ctx, v, is_group, filters, &kept),
+                    Err(why) => super::unsupported(why.as_str()),
+                };
+                match made {
                     Ok(rows) => {
                         let rows: Vec<Vec<V>> = rows
                             .iter()
@@ -3409,9 +3441,13 @@ pub(super) fn apply(
                     }
                     Err(f) => {
                         let r = f.reason();
-                        notes.push(format!(
-                            "level {lv:?} of the visual matrix could not be evaluated: {r}"
-                        ));
+                        if whole.iter().any(|l| !m.levels.contains_key(l)) {
+                            ctx.st.note_lack(Lacks::Order, r.as_str());
+                        }
+                        let why = format!("level {lv:?} of the visual matrix could not be evaluated: {r}");
+                        // (a calculation that goes to a level that is not there gives another value)
+                        unread = nav.then(|| why.clone());
+                        notes.push(why);
                         break;
                     }
                 }
@@ -3425,7 +3461,7 @@ pub(super) fn apply(
             whole_rows()
         ));
     }
-    let (results, cell_errors) = if aligned {
+    let (mut results, cell_errors) = if aligned {
         calculated::with_evaluator(ctx, |e| evaluate(&mut m, &sp.calcs, e))
     } else {
         (
@@ -3437,6 +3473,10 @@ pub(super) fn apply(
         )
     };
     let error = visual_error(sp, &results, &cell_errors);
+    if let Some(why) = unread {
+        let computed = results.iter_mut().filter(|r| r.is_ok());
+        computed.for_each(|r| *r = Err(why.clone()));
+    }
 
     // the data: columns, rows, total row, subtotals; then the indices that follow columns
     let Some(o) = d.as_object_mut() else { return false };
@@ -3445,6 +3485,7 @@ pub(super) fn apply(
         return false;
     }
     let mut moved = false;
+    let mut past = vec![false; sp.map.len()];
     if !sp.calcs.is_empty() {
         for (i, r) in o
             .get_mut("rows")
@@ -3454,10 +3495,10 @@ pub(super) fn apply(
             .enumerate()
         {
             let at = placed(leaf_places.as_ref(), i);
-            insert_cells(r, sp, &m, leaves, at, &results);
+            insert_cells(r, sp, &m, (leaves, at), &results, &mut past);
         }
         if let Some(t) = o.get_mut("totals") {
-            insert_cells(t, sp, &m, (0, 0, p), 0, &results);
+            insert_cells(t, sp, &m, ((0, 0, p), 0), &results, &mut past);
         }
         for ((l, lv), places) in o
             .get_mut("subtotals")
@@ -3474,7 +3515,14 @@ pub(super) fn apply(
                 .flatten()
                 .enumerate()
             {
-                insert_cells(row, sp, &m, *lv, placed(places.as_ref(), i), &results);
+                insert_cells(
+                    row,
+                    sp,
+                    &m,
+                    (*lv, placed(places.as_ref(), i)),
+                    &results,
+                    &mut past,
+                );
             }
         }
         if let Some(e) = &mut every {
@@ -3482,6 +3530,13 @@ pub(super) fn apply(
             for ((part, lv), places) in e.levels.iter_mut().zip(&levels).zip(&level_places) {
                 if let Some(p) = part {
                     insert_columns(&mut p.rows, sp, &m, *lv, places.as_ref(), &results);
+                }
+            }
+            for (_, c) in sp.in_order() {
+                let mut kept = std::iter::once(&e.main).chain(e.levels.iter().flatten());
+                let large = kept.any(|p| p.rows.field(c.at).is_some_and(|f| p.rows.past_currency(f)));
+                if let Some(p) = past.get_mut(c.at).filter(|_| large) {
+                    *p = true;
                 }
             }
             // (what is estimated along a line of dates is written by row)
@@ -3554,6 +3609,16 @@ pub(super) fn apply(
             let pos = calc.at.min(cols.len());
             cols.insert(pos, Value::Object(col));
         }
+        // (what is said of an amount past a Currency is of the fields shown)
+        let hidden = |i: usize| sp.hidden.get(i) == Some(&true);
+        for (i, _) in past.iter().enumerate().filter(|(i, p)| **p && !hidden(*i)) {
+            let name = cols.get(i).and_then(|c| c.get("name")).and_then(Value::as_str);
+            ctx.st.note_past(name.unwrap_or_default());
+        }
+        ctx.st.past_currency.retain(|n| {
+            let named = |c: &Value| c.get("name").and_then(Value::as_str) == Some(n);
+            cols.iter().enumerate().any(|(i, c)| named(c) && !hidden(i))
+        });
         for (i, h) in sp.hidden.iter().enumerate() {
             if *h && let Some(col) = cols.get_mut(i).and_then(Value::as_object_mut) {
                 col.insert("hidden".into(), json!(true));
@@ -3563,7 +3628,8 @@ pub(super) fn apply(
     if !info.is_empty() {
         o.insert("visual_calculations".into(), Value::Array(info));
     }
-    if !notes.is_empty() {
+    if let Some(why) = notes.first() {
+        ctx.st.note_lack(Lacks::Calculations, why.as_str());
         o.insert("visual_calculations_notes".into(), json!(notes));
     }
     if let Some(e) = error {

@@ -385,6 +385,24 @@ fn lines_follow_the_values_shown_not_those_evaluated() {
         );
         (s, v)
     };
+    // a line that follows one value: it had no measure to follow
+    let (mut s, v) = make(50);
+    let average = json!([{"kind": "average"}]);
+    run(
+        &mut s,
+        "visual.analytics",
+        json!({"page": "Main", "visual": v, "lines": average}),
+    );
+    let d = data(&s, &v);
+    let shares: Vec<f64> = d["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r[1].as_f64())
+        .collect();
+    let mean = shares.iter().sum::<f64>() / shares.len() as f64;
+    close(&d["lines"][0]["average"], mean, "the average share");
+
     let (s, v) = make(50);
     let d = data(&s, &v);
     assert!(d["lines"].is_array(), "{d}");

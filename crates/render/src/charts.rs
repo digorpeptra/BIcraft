@@ -5,13 +5,14 @@
 use serde_json::Value;
 
 use crate::canvas::{Anchor, Base, Canvas, Dash, Rgb, Text, poly};
-use crate::data::{BAD, ChartData, Ctx, Dataset, Fmt, Rc, Series, chart_data, clampf, fin, key_of, nk, sk};
+use crate::data::{BAD, ChartData, Ctx, Dataset, Fmt, Rc, Series, clampf, fin, key_of, nk, plot_data, sk};
 use crate::error_text::BoundFormat;
 use crate::fmt::{ColFmt, fmt_cell, fmt_val};
 use crate::fonts::Font;
 use crate::hits;
 use crate::inks::{self, Kind, tell_apart, tell_values_apart};
 use crate::lines::Values;
+use crate::nothing::{self, Why};
 use crate::timeaxis::TimeAxis;
 
 /// A data label with the report's label display units and precision (`format.labels`).
@@ -951,9 +952,16 @@ pub(crate) fn want_legend(f: &Fmt, cd: &ChartData) -> bool {
     f.legend_show != Some(false) && (cd.series.len() > 1 || !cd.legend_name.is_empty())
 }
 
-/// The visual-type icon drawn when a visual has nothing to show.
+/// The visual-type icon drawn when a visual holds no field, where the prompt leaves it a place.
 pub fn blank_visual(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, icon: &[&str]) {
-    let m = b.w.min(b.h) * 0.42;
+    if b.w < 200.0 && b.h < 90.0 {
+        return;
+    }
+    icon_in(cv, ctx, b, icon, b.w.min(b.h) * 0.42);
+}
+
+/// `icon`, `m` px high, in the middle of `b`.
+pub(crate) fn icon_in(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, icon: &[&str], m: f32) {
     if m < 6.0 {
         return;
     }
@@ -1714,11 +1722,14 @@ pub(crate) const MAX_SCROLLED_CATEGORIES: usize = 1000;
 
 pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: BarOpts) {
     use crate::axes::{self, Bands, Label, LabelPos, line_h};
-    let mut cd = chart_data(ds, ctx, Some(f), true, MAX_SCROLLED_CATEGORIES);
+    let mut cd = plot_data(ds, ctx, Some(f), MAX_SCROLLED_CATEGORIES);
+    if o.pct {
+        cd.only_finite();
+    }
     crate::timeaxis::clip_to_range(&mut cd, &ds.cols, f);
     let (ser, n, m) = (&cd.series, cd.cats.len(), cd.series.len());
     if m == 0 || n == 0 {
-        return blank_visual(cv, ctx, b, ICON_BAR);
+        return nothing::draw(cv, ctx, b, "col", Why::of(m));
     }
     let px = ctx.chart_px;
     let cpx = f.x.px.unwrap_or(px);
@@ -1762,7 +1773,10 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
     for i in 0..n {
         let (mut p, mut q) = (0.0, 0.0);
         for j in 0..m {
-            let Some(x) = val(j, i) else { continue };
+            // an infinite value goes to the end of the axis, which the others give
+            let Some(x) = val(j, i).filter(|x| x.is_finite()) else {
+                continue;
+            };
             if o.stacked {
                 if x >= 0.0 { p += x } else { q += x }
             } else {
@@ -2826,13 +2840,7 @@ pub(crate) fn panel_range(ds: &Dataset, f: &Fmt, ctx: &Ctx<'_>, k: &str) -> Opti
         "areaS" => (false, true),
         _ => return None,
     };
-    let cd = chart_data(
-        ds,
-        ctx,
-        Some(f),
-        bars,
-        if bars { MAX_SCROLLED_CATEGORIES } else { 400 },
-    );
+    let cd = plot_data(ds, ctx, Some(f), if bars { MAX_SCROLLED_CATEGORIES } else { 400 });
     let list: Vec<&Series> = cd.series.iter().filter(|s| !s.y2).collect();
     if list.is_empty() || cd.cats.is_empty() {
         return None;
@@ -2854,7 +2862,8 @@ fn range(list: &[&Series], n: usize, stacked: bool, zero: bool) -> (f64, f64) {
     for i in 0..n {
         let (mut p, mut q) = (0.0, 0.0);
         for se in list {
-            let Some(x) = se.vals.get(i).copied().flatten() else {
+            // (an infinite value goes to the end of the axis, which the others give)
+            let Some(x) = se.vals.get(i).copied().flatten().filter(|x| x.is_finite()) else {
                 continue;
             };
             if stacked {
@@ -2898,7 +2907,7 @@ fn merge_axes(f: &Fmt, l: (f64, f64), r: (f64, f64)) -> bool {
 /// (`data.categories.sampled`, `bicraft_render::continuous_keep`) up to
 /// [`crate::sampling::MAX_POINTS`], the whole axis' range.
 fn line_data(ds: &Dataset, f: &Fmt, ctx: &Ctx<'_>) -> ChartData {
-    let mut cd = chart_data(ds, ctx, Some(f), false, MAX_SCROLLED_CATEGORIES);
+    let mut cd = plot_data(ds, ctx, Some(f), MAX_SCROLLED_CATEGORIES);
     crate::timeaxis::clip_to_range(&mut cd, &ds.cols, f);
     cd
 }
@@ -2906,9 +2915,12 @@ fn line_data(ds: &Dataset, f: &Fmt, ctx: &Ctx<'_>) -> ChartData {
 pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: LineOpts) {
     use crate::axes::{self, Bands, Label, LabelPos, line_h};
     let mut cd = line_data(ds, f, ctx);
+    if o.pct || (o.area && o.stacked) {
+        cd.only_finite();
+    }
     let n = cd.cats.len();
     if cd.series.is_empty() || n == 0 {
-        return blank_visual(cv, ctx, b, ICON_LINE);
+        return nothing::draw(cv, ctx, b, "line", Why::of(cd.series.len()));
     }
     // which series are columns (combo) and which are lines
     let mut is_col: Vec<bool> = vec![false; cd.series.len()];
@@ -4155,19 +4167,20 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
     // first steps change from, and where its steps lie among every step
     let window = ds.cats.as_ref().filter(|_| scrolls);
     let held = window.and_then(|w| w.steps.map(|(all, before)| (all, before, w.lead)));
-    let cd = crate::data::chart_data_of(
+    let mut cd = crate::data::chart_data_of(
         ds,
         ctx,
         Some(f),
-        false,
         match window {
             Some(w) => w.lead.saturating_add(w.count),
             None => MAX_SCROLLED_CATEGORIES,
         },
         None,
     );
+    // no step can start from an infinite one
+    cd.only_finite();
     let Some(se) = cd.series.first().filter(|_| !cd.cats.is_empty()) else {
-        return blank_visual(cv, ctx, b, ICON_BAR);
+        return nothing::draw(cv, ctx, b, "waterfall", Why::of(cd.series.len()));
     };
     let max = max_breakdowns(crate::data::get(&f.raw, "waterfall"));
     let parts = waterfall_breakdown(ds, &cd, se.src, ctx, max);
@@ -4583,7 +4596,7 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     let (cols, rows) = (&ds.cols, &ds.rows);
     let at = |r: &str| cols.iter().position(|c| c.role.to_lowercase() == r);
     let (Some(xi), Some(yi)) = (at("x"), at("y")) else {
-        return blank_visual(cv, ctx, b, ICON_SCATTER);
+        return nothing::draw(cv, ctx, b, "scatter", Why::Fields);
     };
     let si = at("size");
     let li = cols.iter().position(|c| c.rc == Rc::Leg);
@@ -4602,7 +4615,7 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         }
     }
     if pts.is_empty() {
-        return blank_visual(cv, ctx, b, ICON_SCATTER);
+        return nothing::draw(cv, ctx, b, "scatter", Why::Values);
     }
     let px = ctx.chart_px;
     let mut legs: Vec<Value> = Vec::new();

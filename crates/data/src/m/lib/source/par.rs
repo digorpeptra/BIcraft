@@ -161,71 +161,69 @@ impl Par {
         #[cfg(test)]
         let counted = Arc::clone(&received);
         let mut reader = reader;
-        let spawned = std::thread::Builder::new()
-            .name("bicraft-m-sheet".into())
-            .spawn(move || {
-                let mut buf = String::new();
-                let mut pending = Vec::new();
-                let mut first = true;
-                // sends `text` to be walked on a new thread; false: the walk is no longer wanted
-                let send = |text: String, first: bool, last: bool| -> bool {
-                    let (ptx, prx) = sync_channel::<Piece>(1);
-                    let walker = std::thread::Builder::new()
-                        .name("bicraft-m-sheet-piece".into())
-                        .spawn(move || {
-                            let _ = ptx.send(walk(text, first, last, None));
-                        });
-                    match walker {
-                        Ok(_) => tx.send(Ok(prx)).is_ok(),
-                        Err(e) => {
-                            let _ = tx.send(Err(StreamError::Read(format!(
-                                "could not start a reader thread: {e}"
-                            ))));
-                            false
-                        }
+        let thread = std::thread::Builder::new().name("bicraft-m-sheet".into());
+        let spawned = bicraft_env::threads::let_go(thread, move || {
+            let mut buf = String::new();
+            let mut pending = Vec::new();
+            let mut first = true;
+            // sends `text` to be walked on a new thread; false: the walk is no longer wanted
+            let send = |text: String, first: bool, last: bool| -> bool {
+                let (ptx, prx) = sync_channel::<Piece>(1);
+                let thread = std::thread::Builder::new().name("bicraft-m-sheet-piece".into());
+                let walker = bicraft_env::threads::let_go(thread, move || {
+                    let _ = ptx.send(walk(text, first, last, None));
+                });
+                match walker {
+                    Ok(_) => tx.send(Ok(prx)).is_ok(),
+                    Err(e) => {
+                        let _ = tx.send(Err(StreamError::Read(format!(
+                            "could not start a reader thread: {e}"
+                        ))));
+                        false
                     }
-                };
-                loop {
-                    let mut chunk = vec![0u8; xml::CHUNK];
-                    let n = match reader.read(&mut chunk) {
-                        Ok(n) => n,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            let _ = tx.send(Err(StreamError::Read(e.to_string())));
-                            return;
-                        }
-                    };
-                    if n == 0 {
-                        if !pending.is_empty() {
-                            let _ = tx.send(Err(StreamError::NotText));
-                            return;
-                        }
-                        send(buf, first, true);
+                }
+            };
+            loop {
+                let mut chunk = vec![0u8; xml::CHUNK];
+                let n = match reader.read(&mut chunk) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = tx.send(Err(StreamError::Read(e.to_string())));
                         return;
                     }
-                    chunk.truncate(n);
-                    #[cfg(test)]
-                    counted.fetch_add(n as u64, Ordering::Relaxed);
-                    if xml::join_utf8(&mut pending, chunk, &mut buf).is_err() {
+                };
+                if n == 0 {
+                    if !pending.is_empty() {
                         let _ = tx.send(Err(StreamError::NotText));
                         return;
                     }
-                    if buf.len() < PIECE {
-                        continue;
-                    }
-                    // cut before the last `<row` (the first piece keeps its first bytes, a byte
-                    // order mark)
-                    let Some(cut) = buf.rfind("<row").filter(|c| *c > 0) else {
-                        continue;
-                    };
-                    let tail = buf.split_off(cut);
-                    let text = std::mem::replace(&mut buf, tail);
-                    if !send(text, first, false) {
-                        return;
-                    }
-                    first = false;
+                    send(buf, first, true);
+                    return;
                 }
-            });
+                chunk.truncate(n);
+                #[cfg(test)]
+                counted.fetch_add(n as u64, Ordering::Relaxed);
+                if xml::join_utf8(&mut pending, chunk, &mut buf).is_err() {
+                    let _ = tx.send(Err(StreamError::NotText));
+                    return;
+                }
+                if buf.len() < PIECE {
+                    continue;
+                }
+                // cut before the last `<row` (the first piece keeps its first bytes, a byte
+                // order mark)
+                let Some(cut) = buf.rfind("<row").filter(|c| *c > 0) else {
+                    continue;
+                };
+                let tail = buf.split_off(cut);
+                let text = std::mem::replace(&mut buf, tail);
+                if !send(text, first, false) {
+                    return;
+                }
+                first = false;
+            }
+        });
         let mut p = Par {
             rx,
             cur: None,

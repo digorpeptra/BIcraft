@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::storage::{RelKey, rel_key};
-use super::{ColId, Engine, FCtx, FKind, Fail, Filter, Link, NONE, TabId, V, hops_to, num};
+use super::{ColId, Engine, FCtx, FKind, Fail, Filter, Link, NONE, TabId, V, currency, hops_to, num};
 
 /// What the rows of a table lead to, by the relationships followed.
 type Path = (TabId, Vec<usize>);
@@ -184,11 +184,11 @@ impl Engine<'_, '_> {
             let link = match self.one_row.links.get(&key) {
                 Some(l) => Arc::clone(l),
                 None => {
-                    let rows = self.leads(t, key.1.clone())?.as_ref().clone();
+                    let rows = self.leads(t, key.1.clone())?;
                     let l = Arc::new(Link {
                         to: *d,
                         hops: key.1.clone(),
-                        rows,
+                        rows: Arc::unwrap_or_clone(rows).into(),
                         cols: self.table_cols(*d),
                         fp: Default::default(),
                     });
@@ -219,10 +219,22 @@ impl Engine<'_, '_> {
         Ok(f.cols.iter().filter_map(|c| code(self, *c)).collect())
     }
 
+    /// Whether the filter `f` on row `row` of its table, of `n` rows, keeps the blank row: the row itself, or a row that is blank
+    /// in all the columns it is left with, as a written filter on a blank does (Desktop 2.161.851.0, G892).
+    pub(super) fn row_keeps_blank(&mut self, f: &Filter, row: u32, n: usize) -> Result<bool, Fail> {
+        if row as usize >= n {
+            return Ok(true);
+        }
+        if self.tells_row(f.table, &f.cols)?.is_some() {
+            return Ok(false);
+        }
+        Ok(self.row_codes_of(f, row)?.iter().all(|(_, code)| *code == 0))
+    }
+
     /// Which of the `n` rows of its table (the last one its blank row) the filter `f` on row `row` keeps.
     pub(super) fn row_mask(&mut self, f: &Filter, row: u32, n: usize) -> Result<Vec<bool>, Fail> {
         let mut m = vec![false; n.saturating_add(1)];
-        if row as usize >= n || self.tells_row(f.table, &f.cols)?.is_some() {
+        if self.tells_row(f.table, &f.cols)?.is_some() {
             if let Some(kept) = m.get_mut((row as usize).min(n)) {
                 *kept = true;
             }
@@ -237,14 +249,14 @@ impl Engine<'_, '_> {
                 *kept &= *own == code;
             }
         }
+        let blank = self.row_keeps_blank(f, row, n)?;
         if let Some(last) = m.last_mut() {
-            *last = false;
+            *last = blank;
         }
         Ok(m)
     }
 
-    /// `f`, on row `row` of its table, on its columns but those `removed` keeps out; `None`: on none. That
-    /// of the blank row still keeps the blank row alone.
+    /// `f`, on row `row` of its table, on its columns but those `removed` keeps out; `None`: on none.
     pub(super) fn shorter_row(
         &self,
         f: &Filter,
@@ -268,11 +280,12 @@ impl Engine<'_, '_> {
         }
         let d = self.col(c)?;
         self.tick(d.values.len())?;
-        // (no number: a whole one a double may not hold, a text or a boolean)
+        // (no number: a whole one or an amount a double may not hold, a text or a boolean)
         let number = |code: usize| {
             let v = V::of_code(&d.values, u32::try_from(code).unwrap_or(0));
             match v {
                 V::Blank => 0.0,
+                V::Cur(n) if !currency::is_small(n) => f64::NAN,
                 V::Num(_) | V::Date(_) | V::Cur(_) => num(&v).ok().flatten().unwrap_or(f64::NAN),
                 _ => f64::NAN,
             }

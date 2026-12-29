@@ -17,11 +17,12 @@ use std::rc::Rc;
 use super::criteria::{Equation, RowEquation};
 use super::table::{col, count_or_while, index_of, make, make_rows, nested_join, sorted_rows, sub_table};
 use super::{
-    Builtin, NOT_ENOUGH, TOO_MANY, arg, b, conv_err, count, func, items, names, opt_number, out_of_range,
-    record, tbl, text, unfold,
+    Builtin, arg, b, conv_err, count, func, items, names, opt_number, out_of_range, record, tbl, text, unfold,
 };
 use crate::m::eval::{Interp, values_equal};
-use crate::m::value::{Column, Facet, Kind, MType, Record, Res, Table, Value, expr_err};
+use crate::m::value::{
+    Column, Facet, Kind, MType, Record, Res, Table, Value, expr_err, not_enough, too_many,
+};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Table.AddJoinColumn", 5, 5, add_join_column),
@@ -353,7 +354,7 @@ fn splice_rows(
 ) -> Res<Value> {
     let n = t.rows.len();
     let Some(end) = offset.checked_add(remove).filter(|&e| e <= n) else {
-        return expr_err(NOT_ENOUGH);
+        return not_enough(&Value::Table(Rc::new(t.clone())));
     };
     interp.check_rows(n.saturating_sub(remove).saturating_add(insert.len()))?;
     let mut rows = Vec::with_capacity(n - remove + insert.len());
@@ -387,9 +388,9 @@ fn replace_rows(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 fn single_row(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?;
     match t.rows.as_slice() {
-        [] => expr_err(NOT_ENOUGH),
+        [] => not_enough(arg(a, 0)),
         [row] => Ok(crate::m::eval::row_record(t, row)),
-        _ => expr_err(TOO_MANY),
+        _ => too_many(arg(a, 0)),
     }
 }
 
@@ -560,6 +561,7 @@ fn combine_columns_to_record(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         let rec = Value::Record(Rc::new(Record {
             names: field_names.clone(),
             view_error: false,
+            ty: None,
             values: src
                 .iter()
                 .map(|&i| r.get(i).cloned().unwrap_or(Value::Null))

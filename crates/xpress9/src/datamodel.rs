@@ -38,6 +38,7 @@ use crate::dec_par;
 use crate::dec_ranges::PartSource;
 use crate::enc_lz77::{Encoder, EncoderParams};
 use crate::misc::xpress9_crc32;
+use crate::sums;
 use crate::{Error, WINDOW_SIZE_LOG2_MAX, WINDOW_SIZE_LOG2_MIN};
 
 /// Size of the UTF-16LE banner at the start of an XPress9-framed part.
@@ -555,7 +556,8 @@ pub enum CompressionMode {
     Balanced,
     /// [`CompressionMode::Balanced`] with a lookup depth of at most 1, which also selects
     /// upstream's small 2^12-entry hash table: several times faster again per thread, for a
-    /// part a few percent larger. The default.
+    /// part a few percent larger. A chunk of [`ALONE_FROM`] bytes or more is not primed: it decodes
+    /// without those before it. The default.
     #[default]
     Fast,
 }
@@ -563,6 +565,11 @@ pub enum CompressionMode {
 /// [`CompressionMode::Balanced`] and [`CompressionMode::Fast`]: bytes of preceding input each
 /// chunk's encoder is primed with (capped at half the window).
 pub const PARALLEL_HISTORY: usize = 256 << 10;
+
+/// Bytes from which a chunk of [`CompressionMode::Fast`] is compressed as if it were the first. Reading a column
+/// then decodes its own chunks and no other, on every thread at once; primed, each led to the one before it. A chunk
+/// of 2 MiB is less than 0.1 % larger for it (docs/formats/xpress9.md §6.1).
+pub(crate) const ALONE_FROM: usize = 1 << 20;
 
 /// [`FramingPlan::threads`] = 0 uses the machine's parallelism, capped at this many threads
 /// (each worker holds an encoder of about `9 * 2^window` bytes).
@@ -661,6 +668,23 @@ impl FramingPlan {
             plan.params.lookup_depth = plan.params.lookup_depth.min(1);
         }
         plan
+    }
+
+    /// Bytes of the input before a chunk that its encoder of the parallel modes is primed with.
+    fn history(&self) -> usize {
+        if self.mode == CompressionMode::Fast && self.chunk_size >= ALONE_FROM {
+            0
+        } else {
+            PARALLEL_HISTORY
+        }
+    }
+
+    /// Whether the chunks say the checksum of what they decode to ([`crate::sums`]): those compressed on their own, of
+    /// one block each.
+    fn says_sums(&self) -> bool {
+        self.history() == 0
+            && self.params.mtf_entry_count == 4
+            && self.params.window_size_log2 == WINDOW_SIZE_LOG2_MAX
     }
 
     /// The same plan with another [`CompressionMode`].
@@ -796,23 +820,28 @@ fn compress_until(abf: &[u8], plan: &FramingPlan, until: Option<Instant>) -> Res
                 until,
                 verified: false,
             };
-            out = work.append(0..chunks, Appended { out, blocks: 0 })?.out;
+            let mut blocks = 0;
+            work.append(
+                0..chunks,
+                &mut Appended {
+                    out: &mut out,
+                    blocks: &mut blocks,
+                },
+            )?;
         }
     }
     Ok(out)
 }
 
 /// Appends one chunk envelope and its payload.
-fn push_chunk(out: &mut Vec<u8>, uncompressed: usize, payload: &[u8]) -> Result<(), Error> {
+fn push_chunk(out: &mut dyn PartSink, uncompressed: usize, payload: &[u8]) -> Result<(), Error> {
     let uncompressed = u32::try_from(uncompressed).map_err(|_| Error::Internal("chunk size"))?;
     let compressed =
         u32::try_from(payload.len()).map_err(|_| Error::Framing("a compressed chunk exceeds 4 GiB"))?;
-    out.try_reserve(CHUNK_HEADER_SIZE + payload.len())
-        .map_err(|_| Error::LimitExceeded(payload.len()))?;
-    out.extend_from_slice(&uncompressed.to_le_bytes());
-    out.extend_from_slice(&compressed.to_le_bytes());
-    out.extend_from_slice(payload);
-    Ok(())
+    out.reserve(CHUNK_HEADER_SIZE.saturating_add(payload.len()))?;
+    out.put(&uncompressed.to_le_bytes())?;
+    out.put(&compressed.to_le_bytes())?;
+    out.put(payload)
 }
 
 /// Rewrites the block index (header word 6) of every block in `payload` so they continue the
@@ -880,10 +909,31 @@ pub(crate) struct ChunkWork<'a> {
     pub verified: bool,
 }
 
-/// A part being written: its bytes, and how many blocks they hold.
-pub(crate) struct Appended {
-    pub out: Vec<u8>,
-    pub blocks: u32,
+/// Takes the bytes of a part as they are compressed, in order.
+pub trait PartSink: Send {
+    fn put(&mut self, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Told that `bytes` more come at most.
+    fn reserve(&mut self, _bytes: usize) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl PartSink for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<(), Error> {
+        self.try_reserve(bytes).map_err(|_| Error::LimitExceeded(bytes))
+    }
+}
+
+/// A part being written: where its bytes go, and how many blocks they hold.
+pub(crate) struct Appended<'o> {
+    pub out: &'o mut dyn PartSink,
+    pub blocks: &'o mut u32,
 }
 
 impl ChunkWork<'_> {
@@ -901,7 +951,7 @@ impl ChunkWork<'_> {
                 self.chunk(next)
                     .start
                     .min(self.input.len())
-                    .saturating_sub(PARALLEL_HISTORY),
+                    .saturating_sub(self.plan.history()),
             );
         }
     }
@@ -909,7 +959,7 @@ impl ChunkWork<'_> {
     /// One chunk: a fresh session (block indices from 0), primed with the input that precedes it.
     fn compress(&self, encoder: &mut Encoder, index: usize) -> Result<Vec<u8>, Error> {
         let Range { start, end } = self.chunk(index);
-        let from = start.saturating_sub(PARALLEL_HISTORY);
+        let from = start.saturating_sub(self.plan.history());
         let bytes = self.input.get(from..end)?;
         let (history, chunk) = bytes
             .split_at_checked(start.saturating_sub(from))
@@ -917,6 +967,9 @@ impl ChunkWork<'_> {
         encoder.start_session(&self.plan.params, self.seed)?;
         if !history.is_empty() {
             encoder.prime(history)?;
+        }
+        if self.plan.says_sums() {
+            encoder.start_with(sums::distances(sums::of(chunk)))?;
         }
         let payload = encoder.compress(chunk, true)?;
         if self.verified && !dec_par::verify_after(&payload, &bytes, history.len(), WINDOW_SIZE_LOG2_MAX) {
@@ -928,7 +981,7 @@ impl ChunkWork<'_> {
     /// Appends the chunks `run` to `to`, in order, compressed independently on up to
     /// [`worker_count`] threads. Workers take chunk indices from a shared counter and hand their
     /// results to one [`Ordered`], so the output does not depend on scheduling.
-    pub(crate) fn append(&self, run: Range<usize>, to: Appended) -> Result<Appended, Error> {
+    pub(crate) fn append(&self, run: Range<usize>, to: &mut Appended<'_>) -> Result<(), Error> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Mutex, PoisonError};
 
@@ -985,7 +1038,7 @@ impl ChunkWork<'_> {
         let done = ordered.into_inner().unwrap_or_else(PoisonError::into_inner);
         match done.failed {
             Some((_, e)) => Err(e),
-            None if done.next == run.end => Ok(done.to),
+            None if done.next == run.end => Ok(()),
             None => Err(Error::Internal("a chunk was not compressed")),
         }
     }
@@ -993,9 +1046,9 @@ impl ChunkWork<'_> {
 
 /// The part being written by the parallel modes: chunks end in any order and are appended in
 /// theirs, so only those ahead of a chunk still being compressed are held beside the part.
-struct Ordered<'w, 'a> {
+struct Ordered<'w, 'a, 'o> {
     work: &'w ChunkWork<'a>,
-    to: Appended,
+    to: &'w mut Appended<'o>,
     /// The next chunk to append.
     next: usize,
     ahead: std::collections::BTreeMap<usize, Vec<u8>>,
@@ -1003,7 +1056,7 @@ struct Ordered<'w, 'a> {
     failed: Option<(usize, Error)>,
 }
 
-impl Ordered<'_, '_> {
+impl Ordered<'_, '_, '_> {
     fn put(&mut self, index: usize, payload: Result<Vec<u8>, Error>) {
         match payload {
             Ok(p) => {
@@ -1016,8 +1069,8 @@ impl Ordered<'_, '_> {
         {
             let at = self.next;
             let len = self.work.chunk(at).len();
-            let done = renumber_blocks(&mut payload, &mut self.to.blocks, None)
-                .and_then(|()| push_chunk(&mut self.to.out, len, &payload));
+            let done = renumber_blocks(&mut payload, self.to.blocks, None)
+                .and_then(|()| push_chunk(self.to.out, len, &payload));
             if let Err(e) = done {
                 self.fail(at, e);
             }

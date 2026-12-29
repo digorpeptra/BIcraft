@@ -1,0 +1,218 @@
+{
+ "statement_id": "x",
+ "status": {
+  "state": "SUCCEEDED"
+ },
+ "manifest": {
+  "format": "JSON_ARRAY",
+  "schema": {
+   "columns": [
+    {
+     "name": "s",
+     "type_name": "STRING",
+     "type_text": "string",
+     "position": 0
+    },
+    {
+     "name": "b",
+     "type_name": "BOOLEAN",
+     "type_text": "boolean",
+     "position": 1
+    },
+    {
+     "name": "i8",
+     "type_name": "BYTE",
+     "type_text": "tinyint",
+     "position": 2
+    },
+    {
+     "name": "i16",
+     "type_name": "SHORT",
+     "type_text": "smallint",
+     "position": 3
+    },
+    {
+     "name": "i32",
+     "type_name": "INT",
+     "type_text": "int",
+     "position": 4
+    },
+    {
+     "name": "i64",
+     "type_name": "LONG",
+     "type_text": "bigint",
+     "position": 5
+    },
+    {
+     "name": "f",
+     "type_name": "FLOAT",
+     "type_text": "float",
+     "position": 6
+    },
+    {
+     "name": "d",
+     "type_name": "DOUBLE",
+     "type_text": "double",
+     "position": 7
+    },
+    {
+     "name": "m",
+     "type_name": "DECIMAL",
+     "type_text": "decimal(18,2)",
+     "position": 8
+    },
+    {
+     "name": "w",
+     "type_name": "DECIMAL",
+     "type_text": "decimal(38,18)",
+     "position": 9
+    },
+    {
+     "name": "dt",
+     "type_name": "DATE",
+     "type_text": "date",
+     "position": 10
+    },
+    {
+     "name": "ts",
+     "type_name": "TIMESTAMP",
+     "type_text": "timestamp",
+     "position": 11
+    },
+    {
+     "name": "nt",
+     "type_name": "TIMESTAMP_NTZ",
+     "type_text": "timestamp_ntz",
+     "position": 12
+    },
+    {
+     "name": "bin",
+     "type_name": "BINARY",
+     "type_text": "binary",
+     "position": 13
+    },
+    {
+     "name": "v",
+     "type_name": "NULL",
+     "type_text": "void",
+     "position": 14
+    },
+    {
+     "name": "n",
+     "type_name": "INT",
+     "type_text": "int",
+     "position": 15
+    },
+    {
+     "name": "code",
+     "type_name": "STRING",
+     "type_text": "string",
+     "position": 16
+    }
+   ]
+  },
+  "total_chunk_count": 1,
+  "total_row_count": 5,
+  "truncated": false
+ },
+ "result": {
+  "chunk_index": 0,
+  "data_array": [
+   [
+    "café",
+    "true",
+    "-128",
+    "32767",
+    "-2147483648",
+    "9223372036854775807",
+    "0.1",
+    "0.1",
+    "-12.50",
+    "12345678901234567890.123456789012345678",
+    "2026-01-05",
+    "2026-01-05T10:00:00.123999Z",
+    "2026-01-05T10:00:00.000000",
+    "SGVsbG8=",
+    null,
+    "1",
+    "x"
+   ],
+   [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    "2",
+    null
+   ],
+   [
+    "",
+    "false",
+    "127",
+    "-32768",
+    "2147483647",
+    "-9223372036854775808",
+    "-3.4028235e38",
+    "-1.7976931348623157e+308",
+    "0.01",
+    "-0.000000000000000001",
+    "0001-01-01",
+    "1969-12-31T23:59:59.999999Z",
+    "0001-01-01T00:00:00.000000",
+    "",
+    null,
+    "3",
+    "yy"
+   ],
+   [
+    "a \"quote\"\n漢",
+    "true",
+    "0",
+    "0",
+    "0",
+    "0",
+    "Infinity",
+    "-Infinity",
+    "0.00",
+    "0.000000000000000000",
+    "9999-12-31",
+    "9999-12-31T23:59:59.999999Z",
+    "1900-02-28T00:00:00.000001",
+    "AAECAwQFBgcI",
+    null,
+    "4",
+    "x"
+   ],
+   [
+    "z",
+    "false",
+    "1",
+    "2",
+    "3",
+    "-4",
+    "16777216.0",
+    "2.5",
+    "9999999999999999.99",
+    "1.000000000000000000",
+    "1970-01-01",
+    "1970-01-01T00:00:00.000000Z",
+    "1970-01-01T00:00:00.000000",
+    "AP8=",
+    null,
+    "5",
+    "x"
+   ]
+  ]
+ }
+}

@@ -36,6 +36,18 @@ fn fails(s: &mut Session, id: &str, params: Value) -> String {
 
 /// The cases: a spec, data and a size. Specs that must be refused carry no size.
 pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
+    // every line, plot area and border option in an ink of its own, `more` over them
+    let framed = |mut spec: Value, more: Value| {
+        let all = json!({"grid": {"color": "#1A1B1C", "width": 2, "style": "dashed"}, "axisColor": "#0A0B0C",
+            "plotArea": {"color": "#2A2B2C", "transparency": 40}, "outline": {"show": true, "color": "#3A3B3C", "width": 1.5}});
+        for o in [&all, &more] {
+            for (k, v) in o.as_object().unwrap() {
+                spec[k.as_str()] = v.clone();
+            }
+        }
+        spec
+    };
+    let sides = json!({"categories": ["a", "b", "c"], "values": [[10, 250, 30], [20, 100, 60]]});
     let abc = json!({"categories": ["a", "b", "c"], "values": [[100, 200, 442], [30, null, 10]]});
     let months = json!({"categories": [{"date": "2024-01-01"}, {"date": "2024-02-01"}, {"date": "2024-03-01"}, {"date": "2024-04-01"}],
         "values": [[5.5, 7.25, -2, 12], [1, 2, 3, 4]]});
@@ -426,6 +438,133 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
             json!({"categories": ["a"], "values": [[1]]}),
             90.0,
             50.0,
+        ),
+        // the lines, plot area, border and titled legend at each place (G151)
+        (
+            "frame_combo",
+            framed(
+                json!({"x": {"title": "Region"}, "marks": [{"type": "bar", "y": "value", "name": "Sales"}, {"type": "line", "y": "value.1", "name": "Target"}, {"type": "point", "y": "value.1"}]}),
+                json!({"legendTitle": {"show": true, "text": "Measures"}}),
+            ),
+            sides.clone(),
+            400.0,
+            240.0,
+        ),
+        (
+            "frame_scatter_dotted",
+            framed(
+                spec::template("scatter").unwrap(),
+                json!({"x": {"scale": "linear", "grid": true, "zero": false}, "grid": {"style": "dotted", "width": 4}, "plotArea": {"color": "#2A2B2C"}}),
+            ),
+            json!({"categories": ["p", "q", "r"], "values": [[1.5, 3, 4.25], [10, 40, 20]]}),
+            260.0,
+            180.0,
+        ),
+        (
+            "frame_highlighted_stack",
+            framed(
+                json!({"marks": [{"type": "bar", "y": "value", "name": "A", "stack": true}, {"type": "bar", "y": "value.1", "name": "B", "stack": true}]}),
+                json!({"style": {"preset": "bold"}}),
+            ),
+            json!({"categories": ["a", "b", "c"], "values": [[10, 250, 30], [20, 100, 60]], "highlights": [[5, null, 30], [null, 50, 60]]}),
+            320.0,
+            200.0,
+        ),
+        (
+            "side_left",
+            framed(
+                json!({"marks": [{"type": "bar", "y": "value", "name": "Sales"}, {"type": "line", "y": "value.1", "name": "Target"}]}),
+                json!({"legendPosition": "left", "legendTitle": {"show": true, "text": "Measures"}}),
+            ),
+            sides.clone(),
+            420.0,
+            240.0,
+        ),
+        (
+            "side_right_by_category",
+            json!({"legendPosition": "right", "legendTitle": {"show": true}, "x": {"sort": {"field": "value"}}, "marks": [{"type": "bar", "color": {"field": "category"}, "label": "value"}]}),
+            json!({"categories": ["a", "b", "c"], "values": [[10, 250, 30]], "categoryName": "Region"}),
+            420.0,
+            240.0,
+        ),
+        (
+            "side_left_turned",
+            json!({"legendPosition": "left", "legendTitle": {"show": true, "text": "Measures"}, "style": {"direction": "rtl", "preset": "minimal"}, "text": {"legend": {"size": 14, "color": "#4A4B4C", "bold": true}},
+                   "marks": [{"type": "area", "y": "value", "name": "Sales"}, {"type": "line", "y": "value.1", "name": "Target"}]}),
+            sides.clone(),
+            420.0,
+            240.0,
+        ),
+        (
+            "side_right_facets",
+            json!({"legendPosition": "right", "legendTitle": {"show": true, "text": "Measures"}, "plotArea": {"color": "#2A2B2C", "transparency": 80}, "marks": [{"type": "line", "y": "value", "name": "Sales"}]}),
+            json!({"categories": ["a", "b", "a", "b"], "values": [[1, 5, 2, 3]], "facets": ["x", "x", "y", "y"]}),
+            420.0,
+            240.0,
+        ),
+        (
+            "side_no_room",
+            json!({"legendPosition": "left", "legendTitle": {"show": true, "text": "Measures"}, "marks": [{"type": "bar", "y": "value", "name": "Sales"}]}),
+            json!({"categories": ["a"], "values": [[1]]}),
+            90.0,
+            90.0,
+        ),
+        // measures name the legend: a title without a text is none
+        (
+            "legend_title_of_measures",
+            json!({"legendTitle": {"show": true}, "marks": [{"type": "bar", "y": "value", "name": "Sales"}]}),
+            json!({"categories": ["a"], "values": [[1]], "categoryName": "Region"}),
+            240.0,
+            160.0,
+        ),
+        (
+            "bad_legend_place",
+            json!({"legendPosition": "middle", "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_legend_title",
+            json!({"legendTitle": "Region", "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_grid_style",
+            json!({"grid": {"style": "wavy"}, "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_grid_width",
+            json!({"grid": {"width": 0}, "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_plot_key",
+            json!({"plotArea": {"colour": "#FFFFFF"}, "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_axis_color",
+            json!({"axisColor": "red", "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_outline",
+            json!({"outline": {"show": 1}, "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
         ),
         (
             "facets_many_with_right_axis",
@@ -845,10 +984,15 @@ fn the_rust_layout_matches_the_golden_file() {
     )
     .unwrap();
     same(&Value::Object(got), &want, "golden").unwrap();
-    // every drawn case draws something, except the visual too small for a plot
+    // every drawn case draws something, except the visual too small for a plot, which says so
     for (name, v) in rust_results() {
         if let Some(a) = v.as_array() {
-            assert_eq!(a.is_empty(), name == "too_small", "{name}");
+            assert!(!a.is_empty(), "{name}: an empty box without a word");
+            assert_eq!(
+                crate::chart_pack_tests::draws_nothing(&v),
+                ["too_small", "empty_data"].contains(&name.as_str()),
+                "{name}"
+            );
         }
     }
 }
@@ -911,7 +1055,9 @@ fn axis_labels_clear_the_legend_and_stay_inside_the_visual() {
             .filter(|p| axis_text(p, "end"))
             .map(|p| num(p, "y") - num(p, "size") / 2.0)
             .fold(f64::INFINITY, f64::min);
-        if s.legend_below {
+        if name.starts_with("side_") {
+            // beside the plot, or no room for it: `lines_plot_area_border_and_the_legends_side_are_drawn`
+        } else if s.legend_below {
             // the legend under the plot: its swatches start below every tick label
             let labels = prims
                 .iter()
@@ -954,6 +1100,77 @@ fn axis_labels_clear_the_legend_and_stay_inside_the_visual() {
         checked >= 2,
         "the combo and time_legend cases carry a legend and a y axis"
     );
+}
+
+/// The gridlines, axis line, plot area and border take the spec's inks (G151); a legend at a side
+/// stands beside the whole plot under its title, on the side named when the visual reads from
+/// right to left too, and goes back to a row where the column has no room.
+#[test]
+fn lines_plot_area_border_and_the_legends_side_are_drawn() {
+    let r = rust_results();
+    let prims = |name: &str| r[name].as_array().unwrap().clone();
+    let mut errors = Vec::new();
+    for name in ["frame_combo", "frame_highlighted_stack", "side_left"] {
+        let l = prims(name);
+        let at = |f: &dyn Fn(&Value) -> bool| l.iter().position(f);
+        let plot = at(&|p| p["fill"] == "#2A2B2C" && p["role"] == "plot" && p["opacity"] == 0.6);
+        let grid = at(&|p| p["stroke"] == "#1A1B1C" && p["width"] == 2.0);
+        let border = at(&|p| p["t"] == "rect" && p["stroke"] == "#3A3B3C" && p["sw"] == 1.5);
+        let axis = at(&|p| p["t"] == "line" && p["stroke"] == "#0A0B0C");
+        // the background under the gridlines, they under the marks
+        if !(plot.is_some() && plot < grid && grid < border && border < axis) {
+            errors.push(format!(
+                "{name}: plot {plot:?}, grid {grid:?}, border {border:?}, axis {axis:?}"
+            ));
+        }
+    }
+    if !prims("frame_combo")
+        .iter()
+        .any(|p| p["t"] == "circle" && p["stroke"] == "#3A3B3C")
+    {
+        errors.push("frame_combo: the points have no border".into());
+    }
+    let x = |l: &[Value], s: &str| l.iter().find(|p| p["text"] == s).and_then(|p| p["x"].as_f64());
+    for (name, title, item, left) in [
+        ("side_left", "Measures", "Sales", true),
+        ("side_right_by_category", "Region", "a", false),
+        ("side_left_turned", "Measures", "Sales", true),
+        ("side_right_facets", "Measures", "Sales", false),
+    ] {
+        let l = prims(name);
+        // the marks: bars, lines and areas (the swatches are 10 px squares, the card has its role)
+        let mut xs: Vec<f64> = Vec::new();
+        for p in &l {
+            if p["t"] == "rect" && p["w"] != 10.0 && p["role"].is_null() {
+                let v = p["x"].as_f64().unwrap();
+                xs.extend([v, v + p["w"].as_f64().unwrap()]);
+            }
+            for q in p["points"].as_array().into_iter().flatten() {
+                xs.push(q[0].as_f64().unwrap());
+            }
+        }
+        for s in [title, item] {
+            let at = l
+                .iter()
+                .find(|p| p["text"] == s && (p["anchor"] == "start" || p["anchor"] == "end"))
+                .and_then(|p| p["x"].as_f64());
+            if xs.is_empty() || !at.is_some_and(|at| xs.iter().all(|v| (at < *v) == left)) {
+                errors.push(format!("{name}: {s:?} at {at:?}, the marks {xs:?}"));
+            }
+        }
+    }
+    let l = prims("side_no_room");
+    if x(&l, "Measures").is_some() || x(&l, "Sales").is_none() {
+        errors.push("side_no_room: the entries alone where the title leaves them no room".into());
+    }
+    if x(&prims("legend_title_of_measures"), "Region").is_some() {
+        errors.push("legend_title_of_measures: the category's name over measures".into());
+    }
+    let l = prims("frame_combo");
+    if !(x(&l, "Measures").is_some() && x(&l, "Measures") < x(&l, "Sales")) {
+        errors.push("frame_combo: no title before the legend's items".into());
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
 /// The visual's TypeScript, compiled by BIcraft's bundler and run by Node, lays out every case
@@ -1183,6 +1400,17 @@ fn the_axis_and_legend_cards_reach_the_spec() {
         ("valueAxis", "end", json!(500)),
         ("valueAxis", "gridlineShow", json!(false)),
         ("legend", "position", json!("Bottom")),
+        ("valueAxis", "gridlineColor", json!({"color": "#1a1b1c"})),
+        ("valueAxis", "gridlineThickness", json!(40)),
+        ("valueAxis", "gridlineStyle", json!("dotted")),
+        ("valueAxis", "axisColor", json!({"color": "#0A0B0C"})),
+        ("legend", "showTitle", json!(true)),
+        ("legend", "titleText", json!("Measures")),
+        ("plotArea", "color", json!({"color": "#2A2B2C"})),
+        ("plotArea", "transparency", json!(25)),
+        ("outline", "show", json!(true)),
+        ("outline", "color", json!({"color": "#3A3B3C"})),
+        ("outline", "width", json!(3)),
     ] {
         run(
             &mut s,
@@ -1197,6 +1425,193 @@ fn the_axis_and_legend_cards_reach_the_spec() {
     assert_eq!(got["legendPosition"], json!("bottom"), "{got}");
     let parsed = bicraft_render::spec::parse(&got).unwrap();
     assert!(parsed.legend_below, "{got}");
+    // a width out of range is brought into it, as the chart pack does
+    assert_eq!(
+        got["grid"],
+        json!({"color": "#1A1B1C", "width": 10.0, "style": "dotted"})
+    );
+    assert_eq!(got["axisColor"], "#0A0B0C");
+    assert_eq!(got["legendTitle"], json!({"show": true, "text": "Measures"}));
+    assert_eq!(got["plotArea"], json!({"color": "#2A2B2C", "transparency": 25.0}));
+    assert_eq!(
+        got["outline"],
+        json!({"show": true, "color": "#3A3B3C", "width": 3.0})
+    );
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": page, "visual": name, "objects": [{"object": "legend", "property": "position", "value": "Left"}]}),
+    );
+    assert_eq!(snap_visual(&s, &name)["spec"]["legendPosition"], "left");
+}
+
+/// BIcraft's own Format pane has the Spec visual's cards (G151): the chart pack's names, order and
+/// values, in English and French; the spec's text keeps its command.
+#[test]
+fn the_format_pane_has_the_chart_packs_cards() {
+    let mut s = session();
+    let name = add_chart(&mut s);
+    let page = page(&s);
+    run(
+        &mut s,
+        "visual.set_spec",
+        json!({"page": page, "visual": name, "spec": {"marks": [{"type": "bar"}]}}),
+    );
+    let cards = snap_visual(&s, &name)["spec_cards"].clone();
+    let pack = bicraft_engine::chart_pack::pane_cards(bicraft_engine::chart_pack::find("mekko").unwrap());
+    let rows = |cards: &Value, object: &str, only: &[&str]| -> Vec<Value> {
+        let card = cards.as_array().unwrap().iter().find(|c| c["object"] == object);
+        let card = card.unwrap_or_else(|| panic!("no card {object}"));
+        let rows = card["props"].as_array().unwrap().iter();
+        rows.filter(|r| only.is_empty() || only.contains(&r["name"].as_str().unwrap()))
+            .cloned()
+            .collect()
+    };
+    let grid = [
+        "gridlineShow",
+        "gridlineColor",
+        "gridlineThickness",
+        "gridlineStyle",
+        "axisColor",
+    ];
+    for (object, only) in [
+        ("valueAxis", &grid[..]),
+        ("legend", &["position", "showTitle", "titleText"]),
+        ("plotArea", &[]),
+        ("outline", &[]),
+    ] {
+        let mine = rows(&cards, object, only);
+        assert!(!mine.is_empty(), "{object}");
+        assert_eq!(mine, rows(&pack, object, only), "{object}");
+    }
+    assert!(
+        cards.as_array().unwrap().iter().all(|c| c["object"] != "spec"),
+        "{cards}"
+    );
+}
+
+/// The packaged visual reads its format pane as the engine does (G151): the settings on the cards
+/// draw what the same settings in the spec draw, and the pane shows them.
+#[test]
+fn the_packaged_visual_draws_what_its_format_pane_says() {
+    let lib = format!(
+        "(function () {{ {}\n{}\nvar V = {SPEC_GUID}.default; return function (spec, objects, contrast) {{\n\
+           var el = new El('div'), v = V.create({{element: el, host: makeHost('en-US', contrast)}});\n\
+           var dv = dataView([col('Region', 'category', ['a', 'b'])], [col('N', 'values', [1, 5])], Object.assign({{spec: {{json: spec}}}}, objects));\n\
+           v.update({{dataViews: [dv], viewport: {{width: 400, height: 300}}, type: 2}});\n\
+           var drawn = (function walk(e) {{ return [e.tagName, e.attrs, e.textContent, e.children.map(walk)]; }})(el);\n\
+           var values = {{}};\n\
+           v.getFormattingModel().cards.forEach(function (c) {{ c.groups.forEach(function (g) {{ g.slices.forEach(function (s) {{\n\
+             var p = s.control.properties, d = p.descriptor;\n\
+             if (d) {{ values[d.objectName + '.' + d.propertyName] = p.value && p.value.value !== undefined ? p.value.value : p.value; }}\n\
+           }}); }}); }});\n\
+           return {{drawn: JSON.stringify(drawn).replace(/bc[a-z0-9]+-\\d+/g, 'id'), values: values, cards: v.getFormattingModel().cards.map(function (c) {{ return c.uid; }})}};\n\
+         }}; }})()",
+        crate::chart_pack_tests::DOM,
+        crate::chart_pack_tests::package_json(
+            SPEC_GUID,
+            &bicraft_engine::spec_visual::package_bytes().unwrap()
+        )["content"]["js"]
+            .as_str()
+            .unwrap(),
+    );
+    let marks = json!([{"type": "bar", "color": {"field": "category"}}]);
+    let own = json!({"marks": marks, "legendPosition": "left", "legendTitle": {"show": true, "text": "Places"},
+        "grid": {"color": "#1A1B1C", "width": 10, "style": "dashed"}, "axisColor": "#0A0B0C",
+        "plotArea": {"color": "#2A2B2C", "transparency": 25}, "outline": {"show": true, "color": "#3A3B3C", "width": 3}});
+    let fill = |c: &str| json!({"solid": {"color": c}});
+    let pane = json!({
+        "valueAxis": {"gridlineColor": fill("#1a1b1c"), "gridlineThickness": 99, "gridlineStyle": "dashed", "axisColor": fill("#0A0B0C")},
+        "legend": {"position": "Left", "showTitle": true, "titleText": "Places"},
+        "plotArea": {"color": fill("#2A2B2C"), "transparency": 25},
+        "outline": {"show": true, "color": fill("#3A3B3C"), "width": 3}
+    });
+    let plain = json!({ "marks": marks }).to_string();
+    // values no drawer takes change nothing
+    let stray = json!({"valueAxis": {"gridlineStyle": "wavy", "axisColor": fill("red"), "gridlineThickness": "x"},
+        "legend": {"position": "Middle", "titleText": 4}, "outline": {"show": "yes"}});
+    let mut cases = Vec::new();
+    for contrast in [false, true] {
+        cases.push(json!({"spec": own.to_string(), "objects": {}, "contrast": contrast}));
+        cases.push(json!({"spec": plain, "objects": pane, "contrast": contrast}));
+    }
+    cases.push(json!({"spec": plain, "objects": {}}));
+    cases.push(json!({"spec": plain, "objects": stray}));
+    let body = "return M(c.spec, c.objects, c.contrast);";
+    let Some(got) = crate::visual_languages_tests::node(&lib, body, &cases) else {
+        return;
+    };
+    let drawn = |i: usize| {
+        got[i]["drawn"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{}", got[i]))
+            .to_string()
+    };
+    assert_eq!(drawn(0), drawn(1), "the cards draw what the spec's keys draw");
+    assert_eq!(drawn(2), drawn(3), "in high contrast too");
+    assert_eq!(drawn(4), drawn(5), "stray values change nothing");
+    assert_ne!(drawn(1), drawn(5));
+    assert!(drawn(1).contains("Places") && drawn(1).contains("#3A3B3C"));
+    // two colours alone in high contrast
+    for ink in ["#1A1B1C", "#0A0B0C", "#2A2B2C", "#3A3B3C"] {
+        assert!(!drawn(3).contains(ink), "{ink} in high contrast");
+    }
+    let values = &got[1]["values"];
+    for (key, want) in [
+        ("valueAxis.gridlineShow", json!(true)),
+        ("valueAxis.gridlineColor", json!("#1A1B1C")),
+        ("valueAxis.gridlineThickness", json!(10)),
+        ("valueAxis.gridlineStyle", json!("dashed")),
+        ("valueAxis.axisColor", json!("#0A0B0C")),
+        ("legend.position", json!("Left")),
+        ("legend.showTitle", json!(true)),
+        ("legend.titleText", json!("Places")),
+        ("plotArea.color", json!("#2A2B2C")),
+        ("plotArea.transparency", json!(25)),
+        ("outline.show", json!(true)),
+        ("outline.color", json!("#3A3B3C")),
+        ("outline.width", json!(3)),
+    ] {
+        assert_eq!(values[key], want, "{key}: {values}");
+    }
+    assert_eq!(
+        got[4]["cards"],
+        json!([
+            "spec",
+            "valueAxis",
+            "legend",
+            "labels",
+            "categoryAxis",
+            "plotArea",
+            "outline",
+            "style"
+        ])
+    );
+}
+
+/// The gridlines of a full grid of small multiples, as fine as they go, leave room for the marks
+/// among the primitives the packaged visual draws (its `MAX_PRIMS`).
+#[test]
+fn the_finest_gridlines_leave_room_for_the_marks() {
+    let ts = std::fs::read_to_string(Path::new(crate::ENGINE).join("src/spec_visual/visual.ts")).unwrap();
+    let max: usize = ts
+        .split("const MAX_PRIMS = ")
+        .nth(1)
+        .and_then(|s| s.split(';').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap();
+    let n = 36 * 6;
+    let data = json!({"categories": (0..n).map(|i| i % 6).collect::<Vec<i32>>(), "values": [(0..n).map(|i| i % 7).collect::<Vec<i32>>()],
+        "facets": (0..n).map(|i| i / 6).collect::<Vec<i32>>()});
+    let sp = json!({"grid": {"width": 0.5, "style": "dotted"}, "x": {"scale": "linear", "grid": true}, "marks": [{"type": "point", "x": "category", "y": "value", "label": "value"}]});
+    let prims = spec::layout_json(
+        &spec::parse(&sp).unwrap(),
+        &spec::SpecData::from_json(&data),
+        1920.0,
+        1080.0,
+    );
+    let count = prims.as_array().unwrap().len();
+    assert!(count < max, "{count} primitives, {max} drawn");
 }
 
 #[test]
@@ -1400,7 +1815,9 @@ fn the_spec_template_scaffolds_a_project_that_packs() {
             "src/runtime/landing.ts",
             "src/runtime/legend.ts",
             "src/runtime/paint.ts",
+            "src/runtime/room.ts",
             "src/runtime/selection.ts",
+            "src/runtime/side_legend.ts",
             "src/runtime/strings.ts",
             "src/runtime/style.ts",
             "src/runtime/textsettings.ts",

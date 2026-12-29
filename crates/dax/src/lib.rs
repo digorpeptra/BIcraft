@@ -147,6 +147,19 @@ pub(crate) fn validate_overlay(
     )
 }
 
+/// [`validate`] against a model whose names are indexed already.
+pub(crate) fn validate_indexed(text: &str, index: &ModelIndex<'_>, table: Option<&str>) -> Validation {
+    let names = Some(index::Names::Index(index));
+    run(
+        text,
+        names,
+        table,
+        ExprKind::Expression,
+        functions::signature,
+        None,
+    )
+}
+
 /// Text from which building a [`ModelIndex`] costs less than scanning the model for every name:
 /// a few dozen references. Both give the same answers.
 const INDEXED_FROM: usize = 2048;
@@ -371,6 +384,9 @@ fn starts(piece: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_deep;
 
 #[cfg(test)]
 mod tests_query;

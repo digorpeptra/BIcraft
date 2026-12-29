@@ -13,26 +13,34 @@
 //!   opened backup, bicraft's own data snapshot, the model's registry and measure facts, its
 //!   memory settings. The decoded columns are **weak** references, upgraded only when the fork
 //!   reads them: the seed never keeps a column alive, so the memory budget can still evict any
-//!   column no query holds. A fork's own memory accounting is per query, like the main's (the
+//!   column no query holds. The relationships' code maps are inherited the same way: one costs a
+//!   look at every key of a dimension, which each question would pay again. A fork's own memory
+//!   accounting is per query, like the main's (the
 //!   query budget `BICRAFT_QUERY_BUDGET` caps each evaluation; every reservation goes to the
 //!   same pool, so the process limit holds across all of them). It answers from a
 //!   read-only snapshot of the report-derived aggregations the main state built (same plans,
-//!   same tables; its counters and build wishes go back); its storage-engine caches start empty
-//!   and are dropped at the end.
+//!   same tables; its counters and build wishes go back), and its storage-engine caches start from
+//!   what the main state's hold (`preview_eval_lent.rs`).
 //! - **Never stale.** A seed is used only for the session revision it was published at, and only
 //!   when the data it points to is still alive; otherwise the evaluation waits for the main
 //!   state, as before. Under the server's read lock no command can change the session while a
 //!   fork runs; the checks are for every other caller.
-//! - **Merge-back.** At the end, what the fork read that the main state lacks (decoded columns,
-//!   literal tables; the viewer's answers are shared by all, `preview_answers.rs`) goes back to it: at once when the main state is free, else
+//! - **Merge-back.** At the end, what the fork made that the main state lacks (decoded columns,
+//!   relationships' code maps, what its storage engine keeps, literal tables; the viewer's answers
+//!   are shared by all, `preview_answers.rs`) goes back to it: at once when the main state is free, else
 //!   in a short list that the next holder applies after synchronizing. An entry is applied only
 //!   to the same session revision and data generation it was computed for, and only where the
 //!   main state has nothing for that key; anything else is dropped (a reuse lost, never a stale
 //!   value).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, MutexGuard, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
+use super::making::Making;
+use super::moment::{At, ReadClock};
+use super::rls::{DataKey, Ident, SecuredSlot, SecuredStates, Security};
 use super::store::{ColData, LiteralTable, Miss, VertipaqStore};
 use super::{PreviewCache, State, general, memory, source_fingerprint};
 use crate::{Session, Source};
@@ -50,18 +58,19 @@ type AggHarvest = (
 );
 
 /// How long an evaluation waits for a busy main state before it forks, whoever holds it.
-pub(crate) const FORK_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+pub(crate) const FORK_AFTER: Duration = Duration::from_millis(50);
 /// How long an evaluation has held the main state when it is taken for a long one, which the
 /// others do not wait for.
-const HELD_LONG: std::time::Duration = std::time::Duration::from_millis(10);
+const HELD_LONG: Duration = Duration::from_millis(10);
 /// Longest wait between two tries for the main state while waiting for it.
-const FREED_SLICE: std::time::Duration = std::time::Duration::from_millis(2);
+const FREED_SLICE: Duration = Duration::from_millis(2);
 
 /// Merge-backs waiting for the main state at most; beyond, the oldest is dropped.
 const MAX_HARVESTS: usize = 8;
-/// Waits for the seed of the session's revision before an evaluation waits for the main state.
-const SEED_WAITS: usize = 4;
-const SEED_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+/// The next generation of a fork whose data are of another time than the main state's: none that this one will have.
+static APART: AtomicU64 = AtomicU64::new(1 << 63);
+/// Longest wait for the seed of the session's revision between two looks at the state and at whether the caller left.
+const SEED_WAIT: Duration = Duration::from_millis(10);
 
 /// What a fork starts from, published by the main state's holder ([`PreviewCache::publish`]).
 pub(super) struct Seed {
@@ -74,11 +83,18 @@ pub(super) struct Seed {
     store: Option<Result<Weak<VertipaqStore>, String>>,
     /// What unsaved edits changed of what it holds (`preview_stored.rs`).
     view: Option<Arc<super::stored::View>>,
-    own: Option<Option<Weak<crate::refresh::OwnData>>>,
+    newest: Option<Arc<crate::newest_rows::Newest>>,
+    own: Option<Option<Weak<super::own_rows::OwnRows>>>,
     columns: Arc<HashMap<(String, String), Weak<ColData>>>,
     literal: HashMap<String, (u64, Weak<LiteralTable>)>,
     registry: Option<Arc<general::Registry>>,
     measure_facts: Option<general::rels::MeasureFacts>,
+    /// When the evaluation that held the state was asked.
+    at: At,
+    /// The clock that what the main state computed was computed at.
+    read_clock: Arc<ReadClock>,
+    /// The relationships' code maps, weakly as the columns: a fork makes only those nobody made.
+    rels: general::rels::RelSeed,
     segs: Option<Weak<bicraft_scan::lazy::SegCache>>,
     aggs_config: general::storage::aggs::AggConfig,
     memory_setting: Option<Option<u64>>,
@@ -86,10 +102,64 @@ pub(super) struct Seed {
     pool: &'static bicraft_mem::Pool,
     activity: Arc<general::storage::aggs::Activity>,
     /// What the seed was built from: (columns, columns let go under the budget, literal tables,
-    /// store opened, own read).
-    shape: (usize, u64, usize, bool, bool, Option<AggShape>),
+    /// store opened, own read, aggregations, relationships' code maps).
+    shape: (usize, u64, usize, bool, bool, Option<AggShape>, u64),
     /// A read-only snapshot of the report-derived aggregations (plans and built tables, shared).
     aggs: Option<Arc<AggState>>,
+    lent: Arc<general::storage::lent::Lent>,
+    together: Arc<super::Together>,
+    results: super::answers::Results,
+    /// Of a state under roles: whose it is, the rows it keeps, and the columns of those rows.
+    secured: Option<SecuredSeed>,
+}
+
+/// What a state under roles adds to its seed. A fork made of it keeps the same rows.
+struct SecuredSeed {
+    of: (DataKey, Ident),
+    security: Arc<Security>,
+    columns: HashMap<(String, String), Weak<ColData>>,
+}
+
+/// What the evaluations beside the one that holds a state start from, and what they give back: of the main state, and
+/// of each state under roles.
+#[derive(Default)]
+pub(super) struct Beside {
+    seed: Mutex<Option<Arc<Seed>>>,
+    seeded: Condvar,
+    /// Notified when an evaluation leaves the state ([`FORK_AFTER`]).
+    freed: (Mutex<()>, Condvar),
+    /// Since when an evaluation holds the state; `None` while none does.
+    held_since: Mutex<Option<Instant>>,
+    harvests: Mutex<Vec<Harvest>>,
+    /// Forks made, harvests merged, harvests dropped as stale.
+    forks: AtomicU64,
+    merged: AtomicU64,
+    stale: AtomicU64,
+    /// Tests: an evaluation that finds the state busy forks at once.
+    #[cfg(test)]
+    hurried: std::sync::atomic::AtomicBool,
+}
+
+/// How an evaluation starts ([`Beside::enter`]).
+pub(super) enum Entered<'a, T> {
+    /// It holds the state (`Err`: one before it panicked there).
+    Held(Result<MutexGuard<'a, T>, MutexGuard<'a, T>>),
+    Fork(Box<State>),
+    /// Its caller left while it waited.
+    Left,
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `m` when nobody holds it.
+fn free<T>(m: &Mutex<T>) -> Option<Result<MutexGuard<'_, T>, MutexGuard<'_, T>>> {
+    match m.try_lock() {
+        Ok(g) => Some(Ok(g)),
+        Err(TryLockError::Poisoned(p)) => Some(Err(p.into_inner())),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 /// A fork's state: the inherited (weak) columns of its seed, and what it holds of them.
@@ -128,20 +198,28 @@ pub(super) struct Harvest {
     source_fp: Option<u64>,
     columns: Vec<((String, String), Arc<ColData>)>,
     literal: Vec<(String, LiteralEntry)>,
+    /// What its storage engine kept, when it is more than it was lent.
+    storage: Option<general::storage::Store>,
+    /// The relationships' code maps, those of its seed among them.
+    rels: general::rels::RelIndexes,
+    /// Whether it made one the seed did not have.
+    made_rels: bool,
     /// What it counted on the aggregations' snapshot, and the facts it wished aggregations for.
     aggs: Option<AggHarvest>,
+    /// Under roles: the rows it kept, and the columns of those rows it made.
+    security: Option<Arc<Security>>,
+    secured: Vec<((String, String), Arc<ColData>)>,
 }
 
-/// The state an evaluation runs on: the main one, a fork that merges back when dropped, or the
-/// View as state (`preview_rls.rs`), which never merges back.
+/// The state an evaluation runs on: the main one, that of some roles (`preview_rls.rs`), or a fork of either, which
+/// merges back when dropped.
 pub(in crate::preview) enum StateRef<'a> {
     Main(&'a PreviewCache, MutexGuard<'a, State>),
     Fork(&'a PreviewCache, &'a Session, Box<State>),
-    Secured(
-        &'a super::rls::SecuredStates,
-        usize,
-        MutexGuard<'a, super::rls::SecuredSlot>,
-    ),
+    Secured(&'a SecuredStates, usize, MutexGuard<'a, SecuredSlot>),
+    SecuredFork(&'a PreviewCache, usize, Box<SecuredSlot>),
+    /// Of a caller who left while waiting for one: nothing can be read from it, and nothing of it is kept.
+    Left(Box<State>),
 }
 
 impl std::ops::Deref for StateRef<'_> {
@@ -149,8 +227,9 @@ impl std::ops::Deref for StateRef<'_> {
     fn deref(&self) -> &State {
         match self {
             StateRef::Main(_, g) => g,
-            StateRef::Fork(_, _, st) => st,
+            StateRef::Fork(_, _, st) | StateRef::Left(st) => st,
             StateRef::Secured(_, _, g) => &g.state,
+            StateRef::SecuredFork(_, _, slot) => &slot.state,
         }
     }
 }
@@ -159,8 +238,9 @@ impl std::ops::DerefMut for StateRef<'_> {
     fn deref_mut(&mut self) -> &mut State {
         match self {
             StateRef::Main(_, g) => g,
-            StateRef::Fork(_, _, st) => st,
+            StateRef::Fork(_, _, st) | StateRef::Left(st) => st,
             StateRef::Secured(_, _, g) => &mut g.state,
+            StateRef::SecuredFork(_, _, slot) => &mut slot.state,
         }
     }
 }
@@ -170,10 +250,8 @@ impl Drop for StateRef<'_> {
         match self {
             // what this evaluation read is offered to the forks to come
             StateRef::Main(cache, g) => {
-                cache.publish(g);
-                cache.hold(None);
-                // evaluations waiting a little for the main state try again
-                cache.freed.1.notify_all();
+                cache.beside.publish(g, None);
+                cache.beside.leaving();
             }
             StateRef::Fork(cache, s, st) => {
                 let h = harvest(st);
@@ -184,12 +262,24 @@ impl Drop for StateRef<'_> {
             // what a View as evaluation read stays in its own state, counted against the
             // secured states' share of the budget (unless it read who the caller is)
             StateRef::Secured(states, i, g) => states.settle(*i, g),
+            StateRef::SecuredFork(cache, i, slot) => cache.secured.settle_fork(cache, *i, slot),
+            StateRef::Left(_) => {}
         }
     }
 }
 
+impl<'a> StateRef<'a> {
+    /// The state of a caller who left: every read fails with it.
+    pub(super) fn left() -> StateRef<'a> {
+        StateRef::Left(Box::new(State {
+            security: Some(Arc::new(Security::unknown(crate::CANCELLED))),
+            ..State::default()
+        }))
+    }
+}
+
 /// How much longer an evaluation that has waited `waited` waits for a main state held for `held`.
-fn patience(waited: std::time::Duration, held: Option<std::time::Duration>) -> std::time::Duration {
+fn patience(waited: Duration, held: Option<Duration>) -> Duration {
     let for_this_one = HELD_LONG.saturating_sub(held.unwrap_or_default());
     FORK_AFTER.saturating_sub(waited).min(for_this_one)
 }
@@ -199,97 +289,180 @@ impl PreviewCache {
     /// free, else a fork when the seed fits `s`, else the main state once it is free. The data
     /// as stored: [`PreviewCache::acquire`] applies View as.
     pub(in crate::preview) fn acquire_raw<'a>(&'a self, s: &'a Session) -> StateRef<'a> {
-        // a short evaluation on the main state ends soon: waiting for it a little is faster than a
-        // fork, whose result caches start empty (a warm query answered from them takes a few
-        // ms); a long one is not waited for
-        let asked = std::time::Instant::now();
-        loop {
-            match self.state.0.try_lock() {
-                Ok(g) => return self.main(s, self.adopt(g)),
-                Err(std::sync::TryLockError::Poisoned(p)) => {
-                    return self.main(s, self.adopt_poisoned(p.into_inner()));
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {}
-            }
-            let left = patience(asked.elapsed(), self.held_for());
-            if left.is_zero() {
-                break;
-            }
-            // woken when an evaluation leaves the main state (it may not have unlocked yet: a
-            // short slice, then try again)
-            let g = self
-                .freed
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            drop(self.freed.1.wait_timeout(g, left.min(FREED_SLICE)));
+        self.acquire_raw_at(s, At::of(s))
+    }
+
+    /// The same for an evaluation asked at `at` ([`State::follow_clock`]).
+    pub(super) fn acquire_raw_at<'a>(&'a self, s: &'a Session, at: At) -> StateRef<'a> {
+        match self
+            .beside
+            .enter(&self.state.0, s, at, |seed| seed.secured.is_none())
+        {
+            Entered::Held(Ok(g)) => self.main(s, self.adopt(g), at),
+            Entered::Held(Err(g)) => self.main(s, self.adopt_poisoned(g), at),
+            Entered::Fork(st) => StateRef::Fork(self, s, st),
+            Entered::Left => StateRef::left(),
         }
-        // the holder may not have published the seed of this revision yet (it synchronizes
-        // first): a few short waits for it, then the main state as before
-        for _ in 0..SEED_WAITS {
-            if let Some(st) = self.fork(s) {
-                self.forks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return StateRef::Fork(self, s, Box::new(st));
-            }
-            let seed = self
-                .seed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            drop(self.seeded_cv.wait_timeout(seed, SEED_WAIT));
-            match self.state.0.try_lock() {
-                Ok(g) => return self.main(s, self.adopt(g)),
-                Err(std::sync::TryLockError::Poisoned(p)) => {
-                    return self.main(s, self.adopt_poisoned(p.into_inner()));
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {}
-            }
-        }
-        self.main(s, self.lock())
     }
 
-    /// How long the evaluation that holds the main state has held it (`None`: nobody said).
-    fn held_for(&self) -> Option<std::time::Duration> {
-        self.held_since
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .map(|t| t.elapsed())
-    }
-
-    /// Says since when an evaluation holds the main state, for those that would wait for it.
-    fn hold(&self, since: Option<std::time::Instant>) {
-        *self
-            .held_since
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = since;
-    }
-
-    fn main<'a>(&'a self, s: &Session, mut g: MutexGuard<'a, State>) -> StateRef<'a> {
-        self.hold(Some(std::time::Instant::now()));
+    fn main<'a>(&'a self, s: &Session, mut g: MutexGuard<'a, State>, at: At) -> StateRef<'a> {
+        self.beside.hold(Some(Instant::now()));
         g.sync(s);
+        let next = g.generation.wrapping_add(1);
+        g.follow_clock(s, at, next);
         self.answers.follow(g.memory.budget(), g.memory.pool());
-        self.drain(&mut g);
+        self.beside.drain(self, &mut g);
         // forks of this revision may start while this evaluation runs
-        self.publish(&g);
+        self.beside.publish(&g, None);
         StateRef::Main(self, g)
     }
 
-    /// Publishes the seed when what `st` holds changed since the last one.
-    fn publish(&self, st: &State) {
+    /// The generation of the data and the hash of the model for the session as it is, without its
+    /// evaluation state; `None` when no evaluation of this revision has told them yet.
+    pub(super) fn data_now(&self, s: &Session) -> Option<(u64, u64)> {
+        let seed = locked(&self.beside.seed);
+        let seed = seed
+            .as_ref()
+            .filter(|x| x.revision == s.revision && x.read_clock.holds(&At::of(s)))?;
+        Some((seed.generation, seed.model_hash?))
+    }
+
+    /// Whether a column or a table computed in the session reads the time of day.
+    pub(crate) fn computed_of_a_moment(&self, s: &Session) -> bool {
+        let known = self.of_a_moment.load(Ordering::Relaxed);
+        let seed = locked(&self.beside.seed);
+        known == s.revision.wrapping_add(1) || seed.as_ref().is_some_and(|x| x.read_clock.of_a_moment())
+    }
+
+    /// Hands a fork's harvest to the main state: now when it is free, else to the next holder.
+    fn give_back(&self, s: &Session, h: Harvest) {
+        if h.is_empty() {
+            return;
+        }
+        let g = free(&self.state.0).map(|g| match g {
+            Ok(g) => self.adopt(g),
+            Err(g) => self.adopt_poisoned(g),
+        });
+        match g {
+            Some(mut g) => {
+                g.sync(s);
+                self.beside.drain(self, &mut g);
+                self.beside.apply(self, &mut g, h);
+                self.beside.publish(&g, None);
+            }
+            None => self.beside.wait_for_holder(h),
+        }
+    }
+
+    /// Tests: evaluations that find a state busy fork at once, so that small questions run beside one another.
+    #[cfg(test)]
+    pub(crate) fn never_wait(&self) {
+        for beside in self.secured.besides().chain([&self.beside]) {
+            beside.hurried.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Tests: forks made, and harvests (applied, dropped as stale).
+    #[cfg(test)]
+    pub(crate) fn fork_counters(&self) -> (u64, u64, u64) {
+        self.beside.counters()
+    }
+}
+
+impl Beside {
+    /// `state` when it is free, or soon; else a fork of it, when the seed is one `fits` and is of `s` as it is; else
+    /// `state` once it is free. The wait ends when the caller leaves.
+    pub(super) fn enter<'a, T>(
+        &self,
+        state: &'a Mutex<T>,
+        s: &Session,
+        at: At,
+        fits: impl Fn(&Seed) -> bool,
+    ) -> Entered<'a, T> {
+        // a short evaluation on the state ends soon: waiting for it a little costs less than a
+        // fork (a warm query takes a few ms); a long one is not waited for
+        let asked = Instant::now();
+        loop {
+            if let Some(g) = free(state) {
+                return Entered::Held(g);
+            }
+            let left = patience(asked.elapsed(), self.held_for());
+            #[cfg(test)]
+            let left = if self.hurried.load(Ordering::Relaxed) {
+                Duration::ZERO
+            } else {
+                left
+            };
+            if left.is_zero() {
+                break;
+            }
+            // woken when an evaluation leaves the state (it may not have unlocked yet: a
+            // short slice, then try again)
+            let g = locked(&self.freed.0);
+            drop(self.freed.1.wait_timeout(g, left.min(FREED_SLICE)));
+        }
+        // the holder may not have published the seed of this revision yet (it synchronizes first), or what a fork
+        // needs is not open: it is waited for, and the state too
+        loop {
+            if let Some(st) = self.fork(s, at, &fits) {
+                self.forks.fetch_add(1, Ordering::Relaxed);
+                return Entered::Fork(Box::new(st));
+            }
+            if s.is_cancelled() {
+                return Entered::Left;
+            }
+            let seed = locked(&self.seed);
+            drop(self.seeded.wait_timeout(seed, SEED_WAIT));
+            if let Some(g) = free(state) {
+                return Entered::Held(g);
+            }
+        }
+    }
+
+    /// How long the evaluation that holds the state has held it (`None`: nobody said).
+    fn held_for(&self) -> Option<Duration> {
+        locked(&self.held_since).map(|t| t.elapsed())
+    }
+
+    /// Says since when an evaluation holds the state, for those that would wait for it.
+    pub(super) fn hold(&self, since: Option<Instant>) {
+        *locked(&self.held_since) = since;
+    }
+
+    /// The evaluation that holds the state is about to let it go: those waiting a little for it try again.
+    pub(super) fn leaving(&self) {
+        self.hold(None);
+        self.freed.1.notify_all();
+        self.seeded.notify_all();
+    }
+
+    /// Forgets what the state offered and what was given back to it: it starts over.
+    pub(super) fn forget(&self) {
+        *locked(&self.seed) = None;
+        locked(&self.harvests).clear();
+    }
+
+    /// Publishes the seed when what `st` holds changed since the last one (`of`: whose it is, under roles).
+    pub(super) fn publish(&self, st: &State, of: Option<&(DataKey, Ident)>) {
         let Some(revision) = st.revision else { return };
+        // (a session whose evaluations never met lends nothing, and pays nothing for it)
+        if self.forks.load(Ordering::Relaxed) > 0 {
+            st.lent.lend(st.storage.as_ref());
+        }
         let shape = (
-            st.columns.len(),
+            st.columns.len().saturating_add(st.secured_columns.len()),
             st.memory.let_go(),
             st.literal.len(),
             st.store.is_some(),
             st.own.is_some(),
             st.aggs.as_ref().map(AggState::shape),
+            st.rel_indexes.version(),
         );
-        let mut seed = self
-            .seed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seed = locked(&self.seed);
         if seed.as_ref().is_some_and(|x| {
             x.revision == revision
+                && Arc::ptr_eq(&x.together, &st.together)
+                && x.at.same(&st.at, true)
                 && x.generation == st.generation
                 && x.shape == shape
                 && x.model_hash == st.model_hash
@@ -297,6 +470,24 @@ impl PreviewCache {
         }) {
             return;
         }
+        let weakly = |all: &HashMap<(String, String), Result<Arc<ColData>, Miss>>| {
+            let of = |(k, c): (&(String, String), &Result<Arc<ColData>, Miss>)| {
+                Some((k.clone(), Arc::downgrade(c.as_ref().ok()?)))
+            };
+            all.iter().filter_map(of).collect::<HashMap<_, _>>()
+        };
+        // (a state under roles reads the columns of the main one too)
+        let mut columns = st
+            .inherited
+            .as_ref()
+            .map(|i| (*i.columns).clone())
+            .unwrap_or_default();
+        columns.extend(weakly(&st.columns));
+        let secured = of.zip(st.security.as_ref()).map(|(of, security)| SecuredSeed {
+            of: of.clone(),
+            security: Arc::clone(security),
+            columns: weakly(&st.secured_columns),
+        });
         *seed = Some(Arc::new(Seed {
             revision,
             source_fp: st.source_fp.unwrap_or(0),
@@ -308,13 +499,9 @@ impl PreviewCache {
                 .as_ref()
                 .map(|r| r.as_ref().map(Arc::downgrade).map_err(Clone::clone)),
             view: st.view.clone(),
+            newest: st.newest.clone(),
             own: st.own.as_ref().map(|o| o.as_ref().map(Arc::downgrade)),
-            columns: Arc::new(
-                st.columns
-                    .iter()
-                    .filter_map(|(k, c)| c.as_ref().ok().map(|c| (k.clone(), Arc::downgrade(c))))
-                    .collect(),
-            ),
+            columns: Arc::new(columns),
             literal: st
                 .literal
                 .iter()
@@ -322,6 +509,9 @@ impl PreviewCache {
                 .collect(),
             registry: st.registry.clone(),
             measure_facts: st.measure_facts,
+            at: st.at,
+            read_clock: Arc::clone(&st.read_clock),
+            rels: st.rel_indexes.seed(),
             segs: st.segs.as_ref().map(Arc::downgrade),
             aggs_config: st.aggs_config,
             memory_setting: st.memory.setting,
@@ -330,28 +520,17 @@ impl PreviewCache {
             activity: Arc::clone(&st.activity),
             aggs: st.aggs.as_ref().map(|a| Arc::new(a.snapshot())),
             shape,
+            lent: Arc::clone(&st.lent),
+            together: Arc::clone(&st.together),
+            results: st.results.clone(),
+            secured,
         }));
-        self.seeded_cv.notify_all();
+        self.seeded.notify_all();
     }
 
-    /// The generation of the data and the hash of the model for the session as it is, without its
-    /// evaluation state; `None` when no evaluation of this revision has told them yet.
-    pub(super) fn data_now(&self, s: &Session) -> Option<(u64, u64)> {
-        let seed = self
-            .seed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let seed = seed.as_ref().filter(|x| x.revision == s.revision)?;
-        Some((seed.generation, seed.model_hash?))
-    }
-
-    /// A fork for an evaluation of `s`, when the seed fits it (`None`: wait for the main state).
-    fn fork(&self, s: &Session) -> Option<State> {
-        let seed = self
-            .seed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()?;
+    /// A fork for an evaluation of `s` asked at `at`, when the seed fits it (`None`: wait for the state).
+    fn fork(&self, s: &Session, at: At, fits: &impl Fn(&Seed) -> bool) -> Option<State> {
+        let seed = locked(&self.seed).clone().filter(|x| fits(x))?;
         if seed.revision != s.revision || seed.source_fp != source_fingerprint(s) {
             return None;
         }
@@ -360,7 +539,8 @@ impl PreviewCache {
         let store = match &seed.store {
             Some(Ok(w)) => Some(Ok(w.upgrade()?)),
             Some(Err(e)) => Some(Err(e.clone())),
-            None if seed.source_fp != 0 => return None,
+            // (a refreshed project is read from bicraft's own snapshot: its backup is never opened)
+            None if seed.source_fp != 0 && !matches!(seed.own, Some(Some(_))) => return None,
             None => None,
         };
         let own = match &seed.own {
@@ -381,12 +561,16 @@ impl PreviewCache {
         let mut memory = memory::Memory::background(seed.memory_setting, seed.pool);
         memory.background = false;
         memory.query_setting = seed.query_setting;
-        Some(State {
+        let storage = seed.lent.borrow(memory.pool().empty(memory.kept_class()));
+        let secured = seed.secured.as_ref();
+        let mut st = State {
+            storage,
             revision: Some(seed.revision),
             source_fp: Some(seed.source_fp),
             generation: seed.generation,
             store,
             view: seed.view.clone(),
+            newest: seed.newest.clone(),
             own,
             inherited: Some(Inherited {
                 columns: Arc::clone(&seed.columns),
@@ -398,6 +582,9 @@ impl PreviewCache {
             model_hash: seed.model_hash,
             registry: seed.registry.clone(),
             measure_facts: seed.measure_facts,
+            at,
+            read_clock: Arc::clone(&seed.read_clock),
+            rel_indexes: seed.rels.start(),
             segs,
             // the aggregations the main state built answer here too: the same plans and
             // tables, for the same revision and data (`AggState` follows both); a fork never
@@ -405,72 +592,82 @@ impl PreviewCache {
             aggs: seed.aggs.as_ref().map(|a| a.snapshot()),
             aggs_config: seed.aggs_config,
             activity: Arc::clone(&seed.activity),
-            results: super::answers::Results {
-                answers: Arc::clone(&self.answers),
-                rows: None,
+            lent: Arc::clone(&seed.lent),
+            // (those asked at another minute may compute other columns: they make theirs)
+            together: match at.same(&seed.at, true) {
+                true => Arc::clone(&seed.together),
+                false => Arc::default(),
             },
+            results: seed.results.clone(),
+            // (the same rows, never more: a state under roles has forks under these roles alone)
+            security: secured.map(|x| Arc::clone(&x.security)),
+            secured_columns: secured
+                .iter()
+                .flat_map(|x| &x.columns)
+                .filter_map(|(k, w)| Some((k.clone(), Ok(w.upgrade()?))))
+                .collect(),
             memory,
             ..State::default()
-        })
-    }
-
-    /// Hands a fork's harvest to the main state: now when it is free, else to the next holder.
-    fn give_back(&self, s: &Session, h: Harvest) {
-        let aggs_empty = h
-            .aggs
-            .as_ref()
-            .is_none_or(|(_, hits, misses, wanted)| *hits == 0 && *misses == 0 && wanted.is_empty());
-        if h.columns.is_empty() && h.literal.is_empty() && aggs_empty {
-            return;
-        }
-        let g = match self.state.0.try_lock() {
-            Ok(g) => Some(self.adopt(g)),
-            Err(std::sync::TryLockError::Poisoned(p)) => Some(self.adopt_poisoned(p.into_inner())),
-            Err(std::sync::TryLockError::WouldBlock) => None,
         };
-        match g {
-            Some(mut g) => {
-                g.sync(s);
-                self.drain(&mut g);
-                apply(self, &mut g, h);
-                self.publish(&g);
-            }
-            None => {
-                let mut list = self
-                    .harvests
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if list.len() >= MAX_HARVESTS {
-                    list.remove(0);
-                }
-                list.push(h);
-            }
+        // (under roles the state is built again: the rows they keep may be of another time too)
+        if secured.is_some() && !st.read_clock.holds(&at) {
+            return None;
         }
+        // at another time than what the main state computed, the fork computes its own, which nobody shares
+        st.follow_clock(s, at, APART.fetch_add(1, Ordering::Relaxed));
+        Some(st)
     }
 
-    /// Applies the waiting harvests to the main state (synchronized by the caller).
-    fn drain(&self, st: &mut State) {
-        let list = std::mem::take(
-            &mut *self
-                .harvests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+    /// Keeps `h` for the next evaluation that holds the state.
+    pub(super) fn wait_for_holder(&self, h: Harvest) {
+        let mut list = locked(&self.harvests);
+        if list.len() >= MAX_HARVESTS {
+            list.remove(0);
+        }
+        list.push(h);
+    }
+
+    /// Applies the waiting harvests to the state (synchronized by the caller).
+    pub(super) fn drain(&self, cache: &PreviewCache, st: &mut State) {
+        let list = std::mem::take(&mut *locked(&self.harvests));
         for h in list {
-            apply(self, st, h);
+            self.apply(cache, st, h);
         }
     }
 
-    /// Tests: forks made, and harvests (applied, dropped as stale).
+    /// Forks made, and harvests (applied, dropped as stale).
     #[cfg(test)]
-    pub(crate) fn fork_counters(&self) -> (u64, u64, u64) {
-        let o = std::sync::atomic::Ordering::Relaxed;
+    pub(super) fn counters(&self) -> (u64, u64, u64) {
+        let o = Ordering::Relaxed;
         (self.forks.load(o), self.merged.load(o), self.stale.load(o))
     }
 }
 
+impl Seed {
+    /// Whose state under roles it is of.
+    pub(super) fn whose(&self) -> Option<&(DataKey, Ident)> {
+        self.secured.as_ref().map(|x| &x.of)
+    }
+}
+
+impl Harvest {
+    /// Whether the fork made nothing that the state it came from lacks.
+    pub(super) fn is_empty(&self) -> bool {
+        let aggs = self
+            .aggs
+            .as_ref()
+            .is_none_or(|(_, hits, misses, wanted)| *hits == 0 && *misses == 0 && wanted.is_empty());
+        self.columns.is_empty()
+            && self.literal.is_empty()
+            && self.storage.is_none()
+            && !self.made_rels
+            && self.secured.is_empty()
+            && aggs
+    }
+}
+
 /// What fork `st` read that its seed did not have.
-fn harvest(st: &mut State) -> Harvest {
+pub(super) fn harvest(st: &mut State) -> Harvest {
     let inherited = st.inherited.take().unwrap_or_default();
     Harvest {
         revision: st.revision,
@@ -486,44 +683,87 @@ fn harvest(st: &mut State) -> Harvest {
             .drain()
             .filter(|(k, (_, t))| t.is_ok() && !inherited.literal_keys.contains(k))
             .collect(),
+        // (counted by its own reservation until the main state takes it)
+        storage: st.storage.take().filter(general::storage::Store::has_more),
+        // (a fork's indexes start at version 0)
+        made_rels: st.rel_indexes.version() != 0,
+        rels: std::mem::take(&mut st.rel_indexes),
         aggs: st.aggs.as_mut().map(AggState::harvest),
+        security: st.security.take(),
+        secured: st
+            .secured_columns
+            .drain()
+            .filter_map(|(k, c)| c.ok().map(|c| (k, c)))
+            .collect(),
     }
 }
 
-/// Applies `h` to the main state `st` when it is for the same revision and data; only keys the
-/// main state has no entry for are filled (two forks reading one column give the same data).
-fn apply(cache: &PreviewCache, st: &mut State, h: Harvest) {
-    let o = std::sync::atomic::Ordering::Relaxed;
-    if st.revision != h.revision || st.generation != h.generation || st.source_fp != h.source_fp {
-        cache.stale.fetch_add(1, o);
-        return;
-    }
-    let mut columns = false;
-    for (k, c) in h.columns {
-        if !st.columns.contains_key(&k) {
-            st.memory.touch(&k);
-            st.columns.insert(k, Ok(c));
-            columns = true;
+impl Beside {
+    /// Applies `h` to the state `st` when it is for the same revision and data, and the same rows; only keys the
+    /// state has no entry for are filled (two forks reading one column give the same data).
+    pub(super) fn apply(&self, cache: &PreviewCache, st: &mut State, h: Harvest) {
+        let o = Ordering::Relaxed;
+        let rows = match (&st.security, &h.security) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !rows || st.revision != h.revision || st.generation != h.generation || st.source_fp != h.source_fp
+        {
+            self.stale.fetch_add(1, o);
+            return;
         }
+        for (k, c) in h.secured {
+            st.secured_columns.entry(k).or_insert(Ok(c));
+        }
+        let mut columns = false;
+        for (k, c) in h.columns {
+            if !st.columns.contains_key(&k) {
+                st.memory.touch(&k);
+                st.columns.insert(k, Ok(c));
+                columns = true;
+            }
+        }
+        for (k, t) in h.literal {
+            st.literal.entry(k).or_insert(t);
+        }
+        if let (Some((key, hits, misses, wanted)), Some(a)) = (h.aggs, st.aggs.as_mut())
+            && a.absorb(key, hits, misses, wanted)
+        {
+            // the main state's caller starts the builds the fork wished for
+            cache.set_pending();
+        }
+        if let Some(made) = h.storage {
+            st.take_storage(made);
+        }
+        if h.made_rels {
+            let kept = st.columns.values().flatten().map(|c| Arc::as_ptr(c) as usize);
+            let kept = kept.collect();
+            columns |= st.rel_indexes.absorb(h.rels, &kept);
+        }
+        if columns {
+            // what the main state keeps follows the memory budget and the process limit again
+            st.enforce_budget();
+            st.sync_kept();
+        }
+        self.merged.fetch_add(1, o);
     }
-    for (k, t) in h.literal {
-        st.literal.entry(k).or_insert(t);
-    }
-    if let (Some((key, hits, misses, wanted)), Some(a)) = (h.aggs, st.aggs.as_mut())
-        && a.absorb(key, hits, misses, wanted)
-    {
-        // the main state's caller starts the builds the fork wished for
-        cache.set_pending();
-    }
-    if columns {
-        // what the main state keeps follows the memory budget and the process limit again
-        st.enforce_budget();
-        st.sync_kept();
-    }
-    cache.merged.fetch_add(1, o);
 }
 
 impl State {
+    /// Keeps what the storage engine of a fork made, beside what this state keeps.
+    fn take_storage(&mut self, made: general::storage::Store) {
+        if self.storage.is_none() {
+            let res = self.memory.pool().empty(self.memory.kept_class());
+            self.storage = Some(made.like(res));
+        }
+        if let Some(s) = &mut self.storage {
+            // (its reservation goes before this state counts what it took)
+            s.take_from(made);
+            s.sync_res();
+        }
+    }
+
     /// A fork's inherited column `key` (upgraded and held on first read); `None` elsewhere.
     pub(super) fn inherited_column(&mut self, key: &(String, String)) -> Option<Arc<ColData>> {
         let inh = self.inherited.as_mut()?;
@@ -546,137 +786,16 @@ impl State {
 
 // ---------------------------------------------------------------------------------------------
 // One read per stored column: concurrent evaluations that miss the same column wait for the one
-// reading it instead of each decoding a copy of it.
+// reading it instead of each decoding a copy of it (`preview_making.rs`).
 
-/// A column read: in progress (`done` is `None`), done (its column, weakly: listed while it is
-/// alive somewhere, for the evaluations that miss it later), or failed.
-#[derive(Default)]
-pub(super) struct Loading {
-    done: std::sync::Mutex<Option<Option<Weak<ColData>>>>,
-    cv: std::sync::Condvar,
-}
-
-/// Column reads listed at most before the dead ones are pruned.
-const MAX_LOADING: usize = 4096;
-
-impl Loading {
-    /// In progress, or done with its column still alive somewhere.
-    fn live(&self) -> bool {
-        match &*self
-            .done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            None => true,
-            Some(Some(w)) => w.strong_count() > 0,
-            Some(None) => false,
-        }
-    }
-}
-
-/// What [`PreviewCache::claim`] says about a column to read.
-pub(super) enum Claim<'a> {
-    /// This evaluation reads it, and hands it over with [`LoadGuard::finish`].
-    Mine(LoadGuard<'a>),
-    /// Another evaluation read it.
-    Loaded(Arc<ColData>),
-    /// Another evaluation could not read it: read it here.
-    Failed,
-}
-
-/// The read of one column by this evaluation: dropped without [`LoadGuard::finish`], the
-/// waiting evaluations read it themselves.
-pub(super) struct LoadGuard<'a> {
-    cache: &'a PreviewCache,
-    key: (u64, String, String),
-    slot: Arc<Loading>,
-}
-
-impl LoadGuard<'_> {
-    pub(super) fn finish(self, c: &Arc<ColData>) {
-        self.end(Some(Arc::downgrade(c)));
-    }
-
-    fn end(&self, result: Option<Weak<ColData>>) {
-        let mut d = self
-            .slot
-            .done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if d.is_some() {
-            return; // finished already (`finish`, then drop)
-        }
-        let failed = result.is_none();
-        *d = Some(result);
-        drop(d);
-        self.slot.cv.notify_all();
-        if failed {
-            let mut map = self
-                .cache
-                .loading
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if map.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
-                map.remove(&self.key);
-            }
-        }
-    }
-}
-
-impl Drop for LoadGuard<'_> {
-    fn drop(&mut self) {
-        self.end(None);
-    }
-}
+/// The stored columns being read, or read and still held, by (data generation, table, column).
+pub(super) type Reads = Making<(u64, String, String), ColData, 0>;
 
 impl PreviewCache {
-    /// Claims the read of column `key` of data `generation`, or takes it from the evaluation
-    /// that read it (waiting while it reads). A claim is held only while its column is read,
-    /// never while waiting for another: no evaluation waits on one that waits on it.
-    pub(super) fn claim(&self, generation: u64, key: &(String, String)) -> Claim<'_> {
-        let k = (generation, key.0.clone(), key.1.clone());
-        let slot = {
-            let mut map = self
-                .loading
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if map.len() >= MAX_LOADING {
-                // reads of other data generations, and those whose column is gone
-                map.retain(|key, s| key.0 == generation && s.live());
-            }
-            match map.get(&k).filter(|s| s.live()) {
-                Some(s) => Arc::clone(s),
-                None => {
-                    let s = Arc::new(Loading::default());
-                    map.insert(k.clone(), Arc::clone(&s));
-                    return Claim::Mine(LoadGuard {
-                        cache: self,
-                        key: k,
-                        slot: s,
-                    });
-                }
-            }
-        };
-        let mut d = slot
-            .done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while d.is_none() {
-            d = slot.cv.wait(d).unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        match d.as_ref().and_then(|r| r.as_ref()).and_then(Weak::upgrade) {
-            Some(c) => {
-                self.dedups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Claim::Loaded(c)
-            }
-            None => Claim::Failed,
-        }
-    }
-
     /// Tests: column reads taken from another evaluation instead of read again.
     #[cfg(test)]
     pub(crate) fn dedup_count(&self) -> u64 {
-        self.dedups.load(std::sync::atomic::Ordering::Relaxed)
+        self.loading.taken()
     }
 }
 

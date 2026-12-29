@@ -13,19 +13,25 @@
 //!   steps `edit.undo` takes back (`history.rs`).
 //!
 //! They are read only on the thread that runs the command (the DAX evaluator checks the cancel
-//! flag where it checks its time budget, on that thread; the clock and the UI language are read
+//! flag where it checks its time budget, on that thread, and hands its loops what stops them,
+//! [`Session::stop_at`]; the clock and the UI language are read
 //! before any worker starts). Each setter returns a guard that restores the previous value, so
 //! scopes nest and a panic unwinding through a command leaves nothing behind.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use bicraft_scan::pool::Stop;
 
 use crate::{Session, UiLanguage};
 
 #[derive(Default, Clone)]
 struct Scope {
     cancel: Option<Arc<AtomicBool>>,
+    /// A second one, of whoever runs the call ([`stop_with`]).
+    stop: Option<Arc<AtomicBool>>,
     ui_language: Option<UiLanguage>,
     /// `Some(x)`: the display culture is `x` for this call (`Some(None)`: the stored names).
     display_culture: Option<Option<String>>,
@@ -101,6 +107,14 @@ pub fn cancel_with(flag: Arc<AtomicBool>) -> CancelScope {
     }
 }
 
+/// What runs on this thread for the guard's lifetime stops once `flag` is raised as well: its server
+/// wants the session it reads, and asks again elsewhere. The caller's own flag is another.
+pub fn stop_with(flag: Arc<AtomicBool>) -> CancelScope {
+    CancelScope {
+        _guard: change(|s| s.stop = Some(flag)),
+    }
+}
+
 /// The call's cancel flag for the guard's lifetime.
 pub(crate) fn cancel(flag: Option<Arc<AtomicBool>>) -> Guard {
     change(|s| s.cancel = flag)
@@ -135,23 +149,43 @@ pub(crate) fn dax_epoch_now() -> Option<u64> {
     SCOPE.with(|s| s.borrow().dax_epoch)
 }
 
-/// The call's cancel flag, when it has one.
-pub(crate) fn cancel_flag() -> Option<Arc<AtomicBool>> {
-    SCOPE.with(|s| s.borrow().cancel.clone())
+/// The call's cancel flags.
+pub(crate) fn cancel_flags() -> Vec<Arc<AtomicBool>> {
+    SCOPE.with(|s| {
+        let s = s.borrow();
+        s.cancel.iter().chain(&s.stop).cloned().collect()
+    })
 }
 
 /// The call's cancel flag is raised, or the time a server gives it is over.
 pub(crate) fn cancelled() -> bool {
     bicraft_env::deadline::passed()
         || SCOPE.with(|s| {
-            s.borrow()
-                .cancel
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::Relaxed))
+            let s = s.borrow();
+            let mut flags = s.cancel.iter().chain(&s.stop);
+            flags.any(|f| f.load(Ordering::Relaxed))
         })
 }
 
 impl Session {
+    /// What stops the loops of the evaluation run on this thread, asked from any thread: whatever makes
+    /// [`Session::is_cancelled`] true here, or `until`.
+    pub(crate) fn stop_at(&self, until: Option<Instant>) -> Stop {
+        let flags = self.cancel_flags();
+        let ends = [until, bicraft_env::deadline::until()]
+            .into_iter()
+            .flatten()
+            .min();
+        let dax = dax_epoch_now().map(|e| (self.dax_cancel.epoch(), e));
+        Stop::when(move || {
+            flags.iter().any(|f| f.load(Ordering::Relaxed))
+                || dax
+                    .as_ref()
+                    .is_some_and(|(now, e)| now.load(Ordering::Relaxed) != *e)
+                || ends.is_some_and(|at| Instant::now() >= at)
+        })
+    }
+
     /// The UI language the current call draws in: a render's override, else the session's.
     pub(crate) fn ui_language_now(&self) -> UiLanguage {
         SCOPE

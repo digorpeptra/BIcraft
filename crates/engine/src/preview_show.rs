@@ -97,7 +97,7 @@ pub(super) fn add_items_with_no_data(
         }
     }
     let names: Vec<String> = tables.iter().map(|(t, _)| t.clone()).collect();
-    let (masks, _) = general::masks(ctx, filters, &names).map_err(Fail::reason)?;
+    let masks = general::masks(ctx, filters, &names).map_err(Fail::reason)?;
     // each table's combinations, then every combination across the tables
     let mut combos: Vec<Vec<(usize, Out)>> = vec![Vec::new()];
     for (t, cols) in &tables {
