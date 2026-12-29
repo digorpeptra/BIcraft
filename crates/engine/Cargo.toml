@@ -94,6 +94,8 @@ crc32fast.workspace = true
 # SHA-256 of the sources of the tables kept between sessions (preview_kept.rs) and of the corpus
 # files (tests/corpus.rs); already in the tree through rustls
 aws-lc-rs.workspace = true
+# What a report last showed, kept compressed (src/preview_last.rs).
+flate2.workspace = true
 # visual.scaffold draws the project's icon (the PNG encoder bicraft-render already uses)
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
 # `raw_value`: the line of a value of pbiviz.json, for its errors (visual_project.rs)
@@ -106,6 +108,8 @@ yaml-rust2 = { version = "0.13", default-features = false }
 memchr = "2.8"
 
 [dev-dependencies]
+# the cuts of the loops drawn at random (src/preview_eval_seams_tests.rs)
+bicraft-scan = { workspace = true, features = ["drawn-seams"] }
 # what is really allocated, beside what the memory limit counts (examples/memory_count.rs; MIT OR Apache-2.0)
 cap = "0.1"
 # time zones by their POSIX rules (testsupport/zones.rs)
@@ -168,8 +172,6 @@ bicraft-hive = { workspace = true, features = ["fake-server"] }
 bicraft-webdata = { workspace = true, features = ["fake-server"] }
 # the local OAuth 2.0 provider of the sign-in tests
 bicraft-auth = { workspace = true, features = ["fake-provider"] }
-# gzip partitions of the fake Snowflake account (testsupport/fake_snowflake.rs; already in the tree)
-flate2.workspace = true
 
 [lints]
 workspace = true

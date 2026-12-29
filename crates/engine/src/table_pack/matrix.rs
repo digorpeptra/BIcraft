@@ -22,7 +22,7 @@ pub(crate) const DEF: Def = Def {
     guid: GUID,
     name: "bicraftMatrix",
     display_name: "BIcraft Matrix",
-    version: "1.0.3.0",
+    version: "1.0.6.0",
     description: "Row and column members with their values where they meet, expanded and collapsed, with subtotals and headers that stay in place, read from left to right or from right to left (BIcraft, docs/formats/table-pack.md)",
     roles: &[
         Role {
@@ -154,6 +154,14 @@ pub(super) fn capabilities(caps: &mut Value) {
     {
         m.insert("matrix".into(), x);
     }
+    // (Power BI refuses a field past these: the most the visual draws, G984)
+    let most = |n: usize| json!({"max": n});
+    let (levels, values) = (
+        bicraft_render::chart_pack::matrix::MAX_LEVELS,
+        bicraft_render::chart_pack::matrix::MAX_VALUES,
+    );
+    caps["dataViewMappings"][0]["conditions"] =
+        json!([{"Rows": most(levels), "Columns": most(levels), "Values": most(values)}]);
     caps["drilldown"] = json!({"roles": ["Rows"]});
     caps["expandCollapse"] = json!({"roles": ["Rows"], "addDataViewFlags": {"defaultValue": true}});
     // the switches the API wants mapped, which no format pane shows ([`LEVELS`])

@@ -759,7 +759,10 @@ mod icon_shots;
 #[cfg(feature = "gpu-tests")]
 mod import_notes_shots;
 #[cfg(feature = "gpu-tests")]
+mod kept_shots;
+#[cfg(feature = "gpu-tests")]
 mod keyboard_shots;
+mod last_state_tests;
 #[cfg(feature = "gpu-tests")]
 mod maps_shots;
 #[cfg(feature = "gpu-tests")]

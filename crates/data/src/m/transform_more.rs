@@ -4,7 +4,8 @@
 //! Conditional column, and the Transform / Add column menus' Format, Extract, Standard,
 //! Scientific, Trigonometry, Rounding, Information, Date, Time and Duration items, each in place
 //! (`Table.TransformColumns`) or as a new column (`Table.AddColumn`); Count rows, Convert to list,
-//! Split column by number of characters, Invoke custom function, and the Add column tab's
+//! Split column by number of characters, by positions and by a change of kind of character
+//! (lowercase to uppercase, digit to non-digit and the reverse), Invoke custom function, and the Add column tab's
 //! Standard operations between columns.
 //!
 //! The function shapes follow the public Power Query M function reference (Microsoft Learn:
@@ -13,10 +14,13 @@
 //! `Table.ReplaceErrorValues`, `Table.FillDown`, `Table.FillUp`, `Table.Transpose`,
 //! `Table.ReverseRows`, `Table.DemoteHeaders`, `Table.ReorderColumns`, `Table.DuplicateColumn`,
 //! `Table.AddIndexColumn`, `Table.CombineColumns`, `Table.TransformColumns`, `Table.AddColumn`,
-//! `Table.RowCount`, `Table.SplitColumn`, `Splitter.SplitTextByRepeatedLengths`, `List.Product`
+//! `Table.RowCount`, `Table.SplitColumn`, `Splitter.SplitTextByRepeatedLengths`,
+//! `Splitter.SplitTextByPositions`, `Splitter.SplitTextByCharacterTransition`, `List.Product`
 //! and the `Text.*`, `Number.*`, `Date.*`, `DateTime.*` and `Time.*` functions they call). The
 //! English step and column names are BIcraft's choice in the style of the first ribbon's; they are
 //! not compared with what Desktop writes.
+
+use crate::DateKind;
 
 use super::transform::{FilterOp, Literal, MAX_COLUMNS, MAX_PARTS, field, ident, text, texts};
 
@@ -101,14 +105,14 @@ pub enum ColumnOp {
     EndOfQuarter,
     StartOfWeek,
     EndOfWeek,
-    StartOfDay,
-    EndOfDay,
+    StartOfDay(Option<DateKind>),
+    EndOfDay(Option<DateKind>),
     DaysInMonth,
     WeekOfMonth,
     /// The time part of a date/time.
     TimeOnly,
-    StartOfHour,
-    EndOfHour,
+    StartOfHour(Option<DateKind>),
+    EndOfHour(Option<DateKind>),
     DurationDays,
     DurationHours,
     DurationMinutes,
@@ -341,13 +345,13 @@ impl ColumnOp {
             "end_of_quarter" => ColumnOp::EndOfQuarter,
             "start_of_week" => ColumnOp::StartOfWeek,
             "end_of_week" => ColumnOp::EndOfWeek,
-            "start_of_day" => ColumnOp::StartOfDay,
-            "end_of_day" => ColumnOp::EndOfDay,
+            "start_of_day" => ColumnOp::StartOfDay(None),
+            "end_of_day" => ColumnOp::EndOfDay(None),
             "days_in_month" => ColumnOp::DaysInMonth,
             "week_of_month" => ColumnOp::WeekOfMonth,
             "time_only" => ColumnOp::TimeOnly,
-            "start_of_hour" => ColumnOp::StartOfHour,
-            "end_of_hour" => ColumnOp::EndOfHour,
+            "start_of_hour" => ColumnOp::StartOfHour(None),
+            "end_of_hour" => ColumnOp::EndOfHour(None),
             "duration_days" => ColumnOp::DurationDays,
             "duration_hours" => ColumnOp::DurationHours,
             "duration_minutes" => ColumnOp::DurationMinutes,
@@ -433,13 +437,13 @@ impl ColumnOp {
             ColumnOp::EndOfQuarter => "end_of_quarter",
             ColumnOp::StartOfWeek => "start_of_week",
             ColumnOp::EndOfWeek => "end_of_week",
-            ColumnOp::StartOfDay => "start_of_day",
-            ColumnOp::EndOfDay => "end_of_day",
+            ColumnOp::StartOfDay(_) => "start_of_day",
+            ColumnOp::EndOfDay(_) => "end_of_day",
             ColumnOp::DaysInMonth => "days_in_month",
             ColumnOp::WeekOfMonth => "week_of_month",
             ColumnOp::TimeOnly => "time_only",
-            ColumnOp::StartOfHour => "start_of_hour",
-            ColumnOp::EndOfHour => "end_of_hour",
+            ColumnOp::StartOfHour(_) => "start_of_hour",
+            ColumnOp::EndOfHour(_) => "end_of_hour",
             ColumnOp::DurationDays => "duration_days",
             ColumnOp::DurationHours => "duration_hours",
             ColumnOp::DurationMinutes => "duration_minutes",
@@ -523,13 +527,13 @@ impl ColumnOp {
             ColumnOp::EndOfQuarter => call("Date.EndOfQuarter"),
             ColumnOp::StartOfWeek => call("Date.StartOfWeek"),
             ColumnOp::EndOfWeek => call("Date.EndOfWeek"),
-            ColumnOp::StartOfDay => call("Date.StartOfDay"),
-            ColumnOp::EndOfDay => call("Date.EndOfDay"),
+            ColumnOp::StartOfDay(_) => call("Date.StartOfDay"),
+            ColumnOp::EndOfDay(_) => call("Date.EndOfDay"),
             ColumnOp::DaysInMonth => call("Date.DaysInMonth"),
             ColumnOp::WeekOfMonth => call("Date.WeekOfMonth"),
             ColumnOp::TimeOnly => call("DateTime.Time"),
-            ColumnOp::StartOfHour => call("Time.StartOfHour"),
-            ColumnOp::EndOfHour => call("Time.EndOfHour"),
+            ColumnOp::StartOfHour(_) => call("Time.StartOfHour"),
+            ColumnOp::EndOfHour(_) => call("Time.EndOfHour"),
             ColumnOp::DurationDays => call("Duration.Days"),
             ColumnOp::DurationHours => call("Duration.Hours"),
             ColumnOp::DurationMinutes => call("Duration.Minutes"),
@@ -551,6 +555,28 @@ impl ColumnOp {
         match a.strip_suffix("(_)") {
             Some(f) if !f.contains(' ') => f.to_string(),
             _ => format!("each {a}"),
+        }
+    }
+
+    /// Whether the values have the type of the column read ([`ColumnOp::reads`]).
+    pub fn follows_column(&self) -> bool {
+        matches!(
+            self,
+            ColumnOp::StartOfDay(_)
+                | ColumnOp::EndOfDay(_)
+                | ColumnOp::StartOfHour(_)
+                | ColumnOp::EndOfHour(_)
+        )
+    }
+
+    /// Tells an operation that [follows its column](ColumnOp::follows_column) what the type of that is.
+    pub fn reads(&mut self, column: Option<DateKind>) {
+        if let ColumnOp::StartOfDay(kind)
+        | ColumnOp::EndOfDay(kind)
+        | ColumnOp::StartOfHour(kind)
+        | ColumnOp::EndOfHour(kind) = self
+        {
+            *kind = column;
         }
     }
 
@@ -630,11 +656,16 @@ impl ColumnOp {
             | ColumnOp::EndOfQuarter
             | ColumnOp::StartOfWeek
             | ColumnOp::EndOfWeek => "type date",
-            // Start and End of day and hour keep the date/time; BIcraft writes datetime whatever
-            // the column's type (a time column's result is not typed `time`)
-            ColumnOp::StartOfDay | ColumnOp::EndOfDay | ColumnOp::StartOfHour | ColumnOp::EndOfHour => {
-                "type datetime"
-            }
+            // Start and End of day and hour give the type of the column they read
+            ColumnOp::StartOfDay(kind)
+            | ColumnOp::EndOfDay(kind)
+            | ColumnOp::StartOfHour(kind)
+            | ColumnOp::EndOfHour(kind) => match kind {
+                Some(DateKind::Date) => "type date",
+                Some(DateKind::Time) => "type time",
+                Some(DateKind::DateTimeZone) => "type datetimezone",
+                _ => "type datetime",
+            },
             ColumnOp::TimeOnly => "type time",
             // a record, a list or a value: the step before an Expand
             ColumnOp::ParseJson => "type any",
@@ -711,13 +742,13 @@ impl ColumnOp {
             ColumnOp::EndOfQuarter => ("Calculated End of Quarter", "End of Quarter"),
             ColumnOp::StartOfWeek => ("Calculated Start of Week", "Start of Week"),
             ColumnOp::EndOfWeek => ("Calculated End of Week", "End of Week"),
-            ColumnOp::StartOfDay => ("Calculated Start of Day", "Start of Day"),
-            ColumnOp::EndOfDay => ("Calculated End of Day", "End of Day"),
+            ColumnOp::StartOfDay(_) => ("Calculated Start of Day", "Start of Day"),
+            ColumnOp::EndOfDay(_) => ("Calculated End of Day", "End of Day"),
             ColumnOp::DaysInMonth => ("Calculated Days in Month", "Days in Month"),
             ColumnOp::WeekOfMonth => ("Extracted Week of Month", "Week of Month"),
             ColumnOp::TimeOnly => ("Extracted Time", "Time"),
-            ColumnOp::StartOfHour => ("Calculated Start of Hour", "Start of Hour"),
-            ColumnOp::EndOfHour => ("Calculated End of Hour", "End of Hour"),
+            ColumnOp::StartOfHour(_) => ("Calculated Start of Hour", "Start of Hour"),
+            ColumnOp::EndOfHour(_) => ("Calculated End of Hour", "End of Hour"),
             ColumnOp::DurationDays => ("Extracted Days", "Days"),
             ColumnOp::DurationHours => ("Extracted Hours", "Hours"),
             ColumnOp::DurationMinutes => ("Extracted Minutes", "Minutes"),
@@ -938,6 +969,55 @@ pub enum Argument {
     Value(Literal),
 }
 
+/// Where Split column cuts a text by its characters: between one of the first kind and one of the
+/// second that follows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    LowerToUpper,
+    UpperToLower,
+    DigitToNonDigit,
+    NonDigitToDigit,
+}
+
+impl Transition {
+    pub const ALL: [Transition; 4] = [
+        Transition::LowerToUpper,
+        Transition::UpperToLower,
+        Transition::DigitToNonDigit,
+        Transition::NonDigitToDigit,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Transition::LowerToUpper => "lower_to_upper",
+            Transition::UpperToLower => "upper_to_lower",
+            Transition::DigitToNonDigit => "digit_to_non_digit",
+            Transition::NonDigitToDigit => "non_digit_to_digit",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.name() == name)
+    }
+
+    /// The two arguments of `Splitter.SplitTextByCharacterTransition`: lists of characters, or a
+    /// function that says whether a character is no digit.
+    fn arguments(self) -> &'static str {
+        match self {
+            Transition::LowerToUpper => "{\"a\"..\"z\"}, {\"A\"..\"Z\"}",
+            Transition::UpperToLower => "{\"A\"..\"Z\"}, {\"a\"..\"z\"}",
+            Transition::DigitToNonDigit => "{\"0\"..\"9\"}, (c) => not List.Contains({\"0\"..\"9\"}, c)",
+            Transition::NonDigitToDigit => "(c) => not List.Contains({\"0\"..\"9\"}, c), {\"0\"..\"9\"}",
+        }
+    }
+}
+
+/// The names `column.1`… of the parts a column is split into.
+fn part_names(column: &str, parts: usize) -> String {
+    let names: Vec<String> = (1..=parts).map(|i| format!("{column}.{i}")).collect();
+    texts(&names)
+}
+
 /// The transforms of this module.
 #[derive(Debug, Clone, PartialEq)]
 pub enum More {
@@ -949,6 +1029,17 @@ pub enum More {
     SplitLength {
         column: String,
         length: u64,
+        parts: usize,
+    },
+    /// Split a text column at `positions` (from 0, in order), one column for each.
+    SplitPositions {
+        column: String,
+        positions: Vec<u64>,
+    },
+    /// Split a text column where its characters change kind, into `parts` columns.
+    SplitTransition {
+        column: String,
+        transition: Transition,
         parts: usize,
     },
     RemoveTopRows(u64),
@@ -1077,6 +1168,8 @@ impl More {
             More::CountRows => "count_rows",
             More::ToList(_) => "to_list",
             More::SplitLength { .. } => "split_length",
+            More::SplitPositions { .. } => "split_positions",
+            More::SplitTransition { .. } => "split_transition",
             More::RemoveTopRows(_) => "remove_top_rows",
             More::RemoveBottomRows(_) => "remove_bottom_rows",
             More::KeepTopRows(_) => "keep_top_rows",
@@ -1109,7 +1202,8 @@ impl More {
             More::CountRows => "Counted Rows".into(),
             // the column's name, as a drill down reads in the steps list
             More::ToList(column) => column.clone(),
-            More::SplitLength { .. } => "Split Column by Position".into(),
+            More::SplitLength { .. } | More::SplitPositions { .. } => "Split Column by Position".into(),
+            More::SplitTransition { .. } => "Split Column by Character Transition".into(),
             More::RemoveTopRows(_) => "Removed Top Rows".into(),
             More::RemoveBottomRows(_) => "Removed Bottom Rows".into(),
             More::KeepTopRows(_) => "Kept First Rows".into(),
@@ -1178,11 +1272,51 @@ impl More {
                 if !(1..=MAX_PARTS).contains(parts) {
                     return Err(format!("split_length: 1 to {MAX_PARTS} parts"));
                 }
-                let names: Vec<String> = (1..=*parts).map(|i| format!("{column}.{i}")).collect();
                 format!(
                     "Table.SplitColumn({p}, {}, Splitter.SplitTextByRepeatedLengths({length}), {})",
                     text(column),
-                    texts(&names)
+                    part_names(column, *parts)
+                )
+            }
+            More::SplitPositions { column, positions } => {
+                if column.is_empty() {
+                    return Err("split_positions: name the column".into());
+                }
+                if !(1..=MAX_PARTS).contains(&positions.len()) {
+                    return Err(format!("split_positions: 1 to {MAX_PARTS} positions"));
+                }
+                if positions.windows(2).any(|w| matches!(w, [a, b] if a >= b))
+                    || positions.iter().any(|x| *x > MAX_ROWS)
+                {
+                    return Err(format!(
+                        "split_positions: `positions` go up, each from 0 (the start of the text) to {MAX_ROWS}, \
+                         such as 0, 6, 14"
+                    ));
+                }
+                let at: Vec<String> = positions.iter().map(u64::to_string).collect();
+                format!(
+                    "Table.SplitColumn({p}, {}, Splitter.SplitTextByPositions({{{}}}), {})",
+                    text(column),
+                    at.join(", "),
+                    part_names(column, positions.len())
+                )
+            }
+            More::SplitTransition {
+                column,
+                transition,
+                parts,
+            } => {
+                if column.is_empty() {
+                    return Err("split_transition: name the column".into());
+                }
+                if !(1..=MAX_PARTS).contains(parts) {
+                    return Err(format!("split_transition: 1 to {MAX_PARTS} parts"));
+                }
+                format!(
+                    "Table.SplitColumn({p}, {}, Splitter.SplitTextByCharacterTransition({}), {})",
+                    text(column),
+                    transition.arguments(),
+                    part_names(column, *parts)
                 )
             }
             More::RemoveTopRows(n) => format!("Table.Skip({p},{})", rows_ok("remove_top_rows", *n)?),

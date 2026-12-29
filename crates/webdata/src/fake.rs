@@ -184,7 +184,7 @@ pub fn start(handler: Handler) -> std::io::Result<FakeHttp> {
             }
             let Ok(conn) = conn else { continue };
             let (h, s, b) = (Arc::clone(&handler), Arc::clone(&s2), base.clone());
-            std::thread::spawn(move || {
+            let _ = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
                 let _ = serve(conn, &h, &s, &b);
             });
         }

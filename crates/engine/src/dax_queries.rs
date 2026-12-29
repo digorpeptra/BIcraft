@@ -13,6 +13,7 @@
 //! fails with [`crate::CANCELLED`]. `dax.cancel` is read-only, so a server runs it beside the
 //! evaluation it stops (`shared.rs`).
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bicraft_pbip::{DaxQueries, DaxQuery};
@@ -37,7 +38,7 @@ pub(crate) struct State {
 /// The session's cancel epoch and how many evaluations run.
 #[derive(Debug, Default)]
 pub(crate) struct Cancel {
-    epoch: AtomicU64,
+    epoch: Arc<AtomicU64>,
     running: AtomicUsize,
 }
 
@@ -419,6 +420,13 @@ impl Session {
     /// The run's `dax.evaluate` started before the last `dax.cancel`.
     pub(crate) fn dax_cancelled(&self) -> bool {
         crate::call_scope::dax_epoch_now().is_some_and(|e| e != self.dax_cancel.epoch.load(Ordering::SeqCst))
+    }
+}
+
+impl Cancel {
+    /// Moves with every `dax.cancel` ([`Session::dax_cancelled`]).
+    pub(crate) fn epoch(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.epoch)
     }
 }
 

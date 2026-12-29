@@ -45,8 +45,8 @@ use super::topn::{SHARED_KEYS, TopKey, top_by, top_rows};
 use super::tuples::{Held, Tuples};
 use super::{
     Bind, ColId, Engine, Env, Ext, FCtx, RowB, Scope, TCol, Tab, V, arg, big_whole, currency, dax_error,
-    days_in_month, keyword, need, num, order_vals, push_row, serial, subset, text_of, truth, unsupported,
-    ymd,
+    days_in_month, descends, lineage_at, need, num, order_vals, push_row, serial, subset, text_of, truth,
+    unsupported, ymd,
 };
 
 /// Most rows a table function builds.
@@ -105,6 +105,7 @@ pub(super) fn number_kind(t: DataType) -> currency::Kind {
     match t {
         DataType::Int64 | DataType::Boolean => currency::Kind::Int,
         DataType::Decimal => currency::Kind::Currency,
+        DataType::DateTime => currency::Kind::Date,
         _ => currency::Kind::Real,
     }
 }
@@ -142,6 +143,38 @@ pub(super) struct RollupPair<'e> {
     pub(super) at: Vec<usize>,
     pub(super) name: String,
     pub(super) filter: Option<&'e Expr>,
+}
+
+/// The group-by columns a level rolls up, and its own filters.
+pub(super) type RollupLevel<'e> = (Vec<usize>, Vec<&'e Expr>);
+
+/// The levels of the subtotals `rollups`, the detail first: the group-by columns each rolls up, and its own filters.
+pub(super) fn rollup_levels<'e>(rollups: &[Rollup<'e>]) -> Result<Vec<RollupLevel<'e>>, Fail> {
+    let mut levels: Vec<RollupLevel> = vec![(Vec::new(), Vec::new())];
+    for r in rollups {
+        let mut next = Vec::new();
+        for (rolled, extra) in &levels {
+            for keep in (0..=r.pairs.len()).rev() {
+                let mut l = rolled.clone();
+                let mut x = extra.clone();
+                for p in r.pairs.iter().skip(keep) {
+                    l.extend(p.at.iter().copied());
+                }
+                match keep.checked_sub(1) {
+                    Some(last) => x.extend(r.pairs.get(last).and_then(|p| p.filter)),
+                    None => x.extend(r.grand),
+                }
+                next.push((l, x));
+            }
+        }
+        if next.len() > MAX_ROLLUP_LEVELS {
+            return unsupported(format!(
+                "SUMMARIZECOLUMNS() with more than {MAX_ROLLUP_LEVELS} subtotal levels"
+            ));
+        }
+        levels = next;
+    }
+    Ok(levels)
 }
 
 /// A group of `ROLLUPADDISSUBTOTAL`: a column or a `ROLLUPGROUP`.
@@ -186,7 +219,7 @@ pub(super) fn stored_row_key(r: &[V], keys: &bicraft_vertipaq::system::TextStora
 pub(super) fn sort_cmp(lang: TextOrder, a: &V, b: &V) -> Ordering {
     let rank = |v: &V| match v {
         V::Blank => 0,
-        V::Num(_) | V::Whole(_) | V::Cur(_) | V::Date(_) => 1,
+        V::Num(_) | V::Whole(_) | V::Cur(_) | V::Large(_) | V::Date(_) => 1,
         V::Text(_) => 2,
         V::Bool(_) => 3,
     };
@@ -281,11 +314,11 @@ pub(super) fn parse_date_text(t: &str) -> Option<f64> {
 }
 
 /// The rows of `t` plus `new` columns with their values (one row of values per row).
-fn extend(t: Tab, new: Vec<TCol>, vals: Vec<Vec<V>>) -> Tab {
+pub(super) fn extend(t: Tab, new: Vec<TCol>, vals: Vec<Vec<V>>) -> Tab {
     match t {
         Tab::Rows { table, rows, ext } => {
             let (mut cols, mut old) = match ext {
-                Some(e) => (e.cols.as_ref().clone(), e.vals.clone()),
+                Some(e) => (e.cols.as_ref().clone(), e.vals.to_vec()),
                 None => (Vec::new(), vec![Vec::new(); rows.len()]),
             };
             cols.extend(new);
@@ -297,7 +330,7 @@ fn extend(t: Tab, new: Vec<TCol>, vals: Vec<Vec<V>>) -> Tab {
                 rows,
                 ext: Some(Arc::new(Ext {
                     cols: Arc::new(cols),
-                    vals: old,
+                    vals: old.into(),
                 })),
             }
         }
@@ -309,6 +342,34 @@ fn extend(t: Tab, new: Vec<TCol>, vals: Vec<Vec<V>>) -> Tab {
                 }
             }
             with_columns(&cols, &rows, new, added)
+        }
+    }
+}
+
+/// The rows of `t` plus the columns `new`, held by column.
+fn extend_held(t: Tab, new: Vec<TCol>, held: Vec<Held>) -> Tab {
+    match t {
+        Tab::Rows { table, rows, ext } => {
+            let (mut cols, vals) = match ext {
+                Some(e) => (e.cols.as_ref().clone(), e.vals.with_held(held)),
+                None => (Vec::new(), Tuples::of_cols(held)),
+            };
+            cols.extend(new);
+            let cols = Arc::new(cols);
+            Tab::Rows {
+                table,
+                rows,
+                ext: Some(Arc::new(Ext { cols, vals })),
+            }
+        }
+        Tab::Tuples { cols, rows, .. } => {
+            let mut cols = cols.to_vec();
+            cols.extend(new);
+            Tab::Tuples {
+                cols: Arc::new(cols),
+                rows: rows.with_held(held),
+                levels: None,
+            }
         }
     }
 }
@@ -325,12 +386,18 @@ fn with_columns(cols: &[TCol], rows: &Tuples, new: Vec<TCol>, added: Vec<Vec<V>>
     }
 }
 
+/// Fewest rows held by column that a `TOPN` narrows before it makes any.
+const NARROWED: usize = crate::preview::limit(1 << 14, 8);
+
+/// The values of a column copied at once for the order of a `TOPN`.
+const COPIED: usize = 1 << 16;
+
 /// The order keys of the rows of a `TOPN`.
 enum TopKeys {
     /// Columns of a table of values, by their places.
     Tuples(Vec<usize>, Tuples),
-    /// Columns of a model table: each one's data and its values by code, and the rows.
-    Stored(Vec<(Arc<ColData>, Vec<V>)>, Arc<Vec<u32>>),
+    /// Columns of a model table: each one's data and its values by code, [`COPIED`] to a list, and the rows.
+    Stored(Vec<(Arc<ColData>, Vec<Vec<V>>)>, Arc<Vec<u32>>),
     /// Each key's values.
     Columns(Vec<Vec<V>>),
     /// Each row's keys.
@@ -343,8 +410,8 @@ impl TopKeys {
         match self {
             TopKeys::Tuples(at, rows) => at.get(k).and_then(|i| rows.get(row).and_then(|r| r.get(*i))),
             TopKeys::Stored(cols, rows) => cols.get(k).and_then(|(data, values)| {
-                let code = data.codes.get(*rows.get(row)? as usize)?;
-                values.get(code as usize)
+                let code = data.codes.get(*rows.get(row)? as usize)? as usize;
+                values.get(code / COPIED)?.get(code % COPIED)
             }),
             TopKeys::Columns(cols) => cols.get(k).and_then(|c| c.get(row)),
             TopKeys::Rows(rows) => rows.get(row).and_then(|r| r.get(k)),
@@ -411,6 +478,79 @@ pub(super) struct GroupCol {
     pub(super) col: TCol,
     /// Position in the summarized table's columns; `None`: a column related to its rows.
     pub(super) pos: Option<usize>,
+}
+
+/// The engine refuses `EXCEPT` and `INTERSECT` straight inside `NONVISUAL` (not under `FILTER` or `CALCULATETABLE`;
+/// Desktop 2.160).
+pub(super) fn not_a_set(e: &Expr) -> Result<(), Fail> {
+    match e {
+        Expr::Call { name: set, .. }
+            if set.eq_ignore_ascii_case("EXCEPT") || set.eq_ignore_ascii_case("INTERSECT") =>
+        {
+            dax_error(format!(
+                "{}() can only filter SUMMARIZECOLUMNS() directly, not inside NONVISUAL()",
+                set.to_ascii_uppercase()
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The values of a row of a `DATATABLE` of `width` columns.
+pub(super) fn datatable_items(r: &Expr, width: usize) -> Result<Vec<&Expr>, Fail> {
+    let items: Vec<&Expr> = match r {
+        Expr::Tuple { items, .. } => items.iter().collect(),
+        Expr::TableCtor { rows: inner, .. } => inner.iter().collect(),
+        other => vec![other],
+    };
+    if items.len() != width {
+        return dax_error("DATATABLE(): a row does not have a value for each column");
+    }
+    Ok(items)
+}
+
+/// The value `v` in a column of a `DATATABLE` of the type `ty`.
+pub(super) fn typed(ty: Option<DataType>, v: &V) -> Result<V, Fail> {
+    Ok(if v.is_blank() {
+        V::Blank
+    } else {
+        match ty {
+            Some(DataType::Int64) => match big_whole(v) {
+                Some(n) => V::whole(n),
+                None => V::whole_of(num(v)?.unwrap_or(0.0).trunc()),
+            },
+            Some(DataType::Double) => V::Num(num(v)?.unwrap_or(0.0)),
+            Some(DataType::String) => V::Text(text_of(v)),
+            Some(DataType::Boolean) => V::Bool(truth(v)?),
+            Some(DataType::Decimal) => match num(v)?.and_then(currency::from_f64) {
+                Some(n) => V::Cur(n),
+                None => return super::overflow(),
+            },
+            _ => match v {
+                V::Text(t) => match parse_date_text(t) {
+                    Some(x) => V::Date(x),
+                    None => return dax_error(format!("DATATABLE(): `{t}` is not a date")),
+                },
+                other => V::Date(num(other)?.unwrap_or(0.0)),
+            },
+        }
+    })
+}
+
+/// The bounds and the increment (positive) of a `GENERATESERIES` as whole numbers, when they are
+/// and a double may not hold one of them.
+fn whole_series(of: [&V; 3], real: [bool; 3]) -> Option<[i128; 3]> {
+    if !of.iter().any(|v| matches!(v, V::Whole(_))) {
+        return None;
+    }
+    let mut out = [0; 3];
+    for ((v, real), slot) in of.iter().zip(real).zip(&mut out) {
+        *slot = i128::from(v.as_whole()?);
+        if real && !matches!(v, V::Whole(_)) {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 impl Engine<'_, '_> {
@@ -484,11 +624,11 @@ impl Engine<'_, '_> {
                 let mut all = scope;
                 all.extend(new.iter().cloned());
                 self.check_names(&all, f)?;
-                let mut vals = match self.each_direct_items(
-                    &t,
-                    &items.iter().map(|(_, e)| *e).collect::<Vec<_>>(),
-                    s,
-                )? {
+                let exprs: Vec<&Expr> = items.iter().map(|(_, e)| *e).collect();
+                if let Some(held) = self.held_columns(&t, &exprs, s)? {
+                    return Ok(Some(extend_held(t, new, held)));
+                }
+                let mut vals = match self.each_direct_items(&t, &exprs, s)? {
                     Some(added) => {
                         // (a table with subtotals keeps its levels below, a text its spelling)
                         if let Tab::Tuples {
@@ -502,10 +642,7 @@ impl Engine<'_, '_> {
                         }
                         rows_of_columns(added, t.len())
                     }
-                    None => {
-                        let exprs: Vec<&Expr> = items.iter().map(|(_, e)| *e).collect();
-                        self.each_row_items(&t, &exprs, s)?
-                    }
+                    None => self.each_row_items(&t, &exprs, s)?,
                 };
                 // a computed column holds one spelling per stored value, the first met (Desktop
                 // 2.161.732.0 wrote `IF(…, UPPER("apple"), "apple")` as `apple` after `apple`)
@@ -515,7 +652,6 @@ impl Engine<'_, '_> {
                 }
                 let src = t.clone();
                 let out = extend(t, new, vals);
-                let exprs: Vec<&Expr> = items.iter().map(|(_, e)| *e).collect();
                 self.keep_levels(&src, out, None, &exprs)?
             }
             "SELECTCOLUMNS" => {
@@ -552,11 +688,24 @@ impl Engine<'_, '_> {
                         ty,
                         qualified: qualified && lin.is_some(),
                         origin: None,
+                        by_branches: None,
                     });
                     exprs.push(e);
                 }
                 self.check_names(&cols, f)?;
                 let t = self.level_view_of(t, &exprs)?;
+                // columns of the rows: held by the codes of their values, each of one spelling
+                let mut held = self.columns_of_rows(&t, &exprs, s)?;
+                if held.is_none() {
+                    held = self.held_columns(&t, &exprs, s)?.map(Tuples::of_cols);
+                }
+                if let Some(held) = held {
+                    return Ok(Some(Tab::Tuples {
+                        cols: std::sync::Arc::new(cols),
+                        rows: held,
+                        levels: None,
+                    }));
+                }
                 let mut rows = self.each_row_items(&t, &exprs, s)?;
                 // a computed column holds one spelling per stored value, the first met (Desktop
                 // 2.161.732.0 wrote `SWITCH(…, "apple", "Apple")` as `apple` twice)
@@ -624,11 +773,8 @@ impl Engine<'_, '_> {
                 }
                 let cols2 = match cols2 {
                     Some(c) => c,
-                    // no row on the left: the right table's columns, if it evaluates alone
-                    None => match self.table(e2, s) {
-                        Ok(t2) => self.tab_cols(&t2),
-                        Err(_) => Vec::new(),
-                    },
+                    // no row on the left: the right table's columns are given all the same (Desktop 2.161.851.0)
+                    None => self.cols_without_a_row(e2, &cols1, s)?,
                 };
                 let mut cols = cols1;
                 cols.extend(cols2);
@@ -782,26 +928,7 @@ impl Engine<'_, '_> {
                     },
                 };
                 // No date in the data tables: an empty calendar (Desktop 2.158).
-                let Some((lo, hi)) = self.model_date_range()? else {
-                    return Ok(Some(Tab::tuples(
-                        vec![TCol::named("Date", Some(DataType::DateTime))],
-                        Vec::new(),
-                    )));
-                };
-                let fiscal = |x: i64, last: bool| -> i64 {
-                    let (y, m, _) = ymd(x);
-                    if end_month == 12 {
-                        return if last { serial(y, 12, 31) } else { serial(y, 1, 1) };
-                    }
-                    // the fiscal year ending in `end_month` of year `fy`
-                    let fy = if m > end_month { y + 1 } else { y };
-                    if last {
-                        serial(fy, end_month, days_in_month(fy, end_month))
-                    } else {
-                        serial(fy - 1, end_month + 1, 1)
-                    }
-                };
-                self.calendar(fiscal(lo, false), fiscal(hi, true))?
+                return self.calendar_auto(end_month).map(Some);
             }
             "ROW" => {
                 let items = pairs(args, 0, f)?;
@@ -820,6 +947,30 @@ impl Engine<'_, '_> {
             "DATATABLE" => self.datatable(args, s)?,
             _ => return Ok(None),
         }))
+    }
+
+    /// `CALENDARAUTO`, the year ending with the month `end_month`.
+    pub(super) fn calendar_auto(&mut self, end_month: i64) -> Result<Tab, Fail> {
+        let Some((lo, hi)) = self.model_date_range()? else {
+            return Ok(Tab::tuples(
+                vec![TCol::named("Date", Some(DataType::DateTime))],
+                Vec::new(),
+            ));
+        };
+        let fiscal = |x: i64, last: bool| -> i64 {
+            let (y, m, _) = ymd(x);
+            if end_month == 12 {
+                return if last { serial(y, 12, 31) } else { serial(y, 1, 1) };
+            }
+            // the fiscal year ending in `end_month` of year `fy`
+            let fy = if m > end_month { y + 1 } else { y };
+            if last {
+                serial(fy, end_month, days_in_month(fy, end_month))
+            } else {
+                serial(fy - 1, end_month + 1, 1)
+            }
+        };
+        self.calendar(fiscal(lo, false), fiscal(hi, true))
     }
 
     /// `VALUES(table)`, `DISTINCT(table)` and `DISTINCT(table expression)`.
@@ -847,6 +998,9 @@ impl Engine<'_, '_> {
         if let Tab::Rows { table, ext: None, .. } = &t
             && self.unique_col(*table)?.is_some()
         {
+            return Ok(t);
+        }
+        if let Some(t) = self.distinct_held(&t)? {
             return Ok(t);
         }
         let vals = self.tab_values(&t)?;
@@ -1017,7 +1171,7 @@ impl Engine<'_, '_> {
     }
 
     /// The lineage of `e` when it is a column of the table whose columns are `tcols`.
-    fn lineage_in(&mut self, e: &Expr, tcols: &[TCol]) -> Option<ColId> {
+    pub(super) fn lineage_in(&mut self, e: &Expr, tcols: &[TCol]) -> Option<ColId> {
         let Expr::Column {
             table,
             name,
@@ -1056,7 +1210,7 @@ impl Engine<'_, '_> {
                 let Some(c) = self.col_id(t, name) else {
                     return unsupported(format!("unknown column '{t}'[{name}]"));
                 };
-                match tcols.iter().position(|x| x.lin == Some(c)) {
+                match lineage_at(tcols, c) {
                     Some(p) => p,
                     None => {
                         let reach = base.is_some_and(|b| {
@@ -1196,6 +1350,12 @@ impl Engine<'_, '_> {
             _ => None,
         };
 
+        // (`ALLSELECTED` goes back to the filters around and to the rows summarized, as its page's example shows:
+        // <https://learn.microsoft.com/dax/allselected-function-dax>)
+        let shown = match self.shadow && !items.is_empty() {
+            true => Some(Rc::new(self.shadow_of(s.fc, &t)?)),
+            false => None,
+        };
         // groups at each ROLLUP level: every column, then without the last rolled-up items
         let levels = units.len();
         let mut out_rows: Vec<Vec<V>> = Vec::new();
@@ -1276,6 +1436,9 @@ impl Engine<'_, '_> {
                     let on: HashSet<ColId> = filters.iter().flat_map(|x| x.cols.iter().copied()).collect();
                     self.remove_cols(&mut fc.filters, &on)?;
                     fc.filters.extend(filters);
+                    if shown.is_some() {
+                        fc.back.clone_from(&shown);
+                    }
                     let mut rc: Vec<RowB> = s.rc.to_vec();
                     rc.push(RowB::Tuple {
                         cols: Arc::clone(&group_cols),
@@ -1535,16 +1698,7 @@ impl Engine<'_, '_> {
                     let Some(inner) = arg(na, 0).filter(|x| self.is_table_expr(x, s.env)) else {
                         return dax_error("NONVISUAL() takes one filter table");
                     };
-                    // the engine refuses EXCEPT and INTERSECT straight inside NONVISUAL (not
-                    // under FILTER or CALCULATETABLE; Desktop 2.160)
-                    if let Expr::Call { name: set, .. } = inner
-                        && (set.eq_ignore_ascii_case("EXCEPT") || set.eq_ignore_ascii_case("INTERSECT"))
-                    {
-                        return dax_error(format!(
-                            "{}() can only filter SUMMARIZECOLUMNS() directly, not inside NONVISUAL()",
-                            set.to_ascii_uppercase()
-                        ));
-                    }
+                    not_a_set(inner)?;
                     nonvisual.push(filters.len());
                     filters.push(Some(inner.clone()));
                 }
@@ -1624,41 +1778,20 @@ impl Engine<'_, '_> {
         }
         self.check_names(&cols, f)?;
         let saved = std::mem::replace(&mut self.group_cols, groups.clone());
-        // In a query, `ALLSELECTED` restores the context with the filter arguments.
-        let saved_outer = self.shadow.then(|| {
-            let shown = visual_fc.as_ref().map_or_else(|| fc.child(), super::FCtx::child);
-            std::mem::replace(&mut self.outer, shown)
-        });
+        // (the groups shown are not among what `ALLSELECTED` goes back to, the filter arguments are)
+        let shown = self
+            .shadow
+            .then(|| Rc::new(self.back_of(visual_fc.as_ref().unwrap_or(&fc))));
+        if shown.is_some() {
+            fc.back.clone_from(&shown);
+        }
         // the detail level, then the subtotal levels: a `ROLLUPADDISSUBTOTAL` of n groups rolls
         // up its last 1, 2 … n groups (Desktop 2.160), and several of them cross their levels.
         // A level's rows have its rolled-up columns blank and their flag columns TRUE. A group's
         // level filter applies to the rows of its level only (it is the last group not rolled
         // up), a grand total filter where every group of its `ROLLUPADDISSUBTOTAL` is rolled up
         // (Desktop 2.160).
-        let mut levels: Vec<(Vec<usize>, Vec<&Expr>)> = vec![(Vec::new(), Vec::new())];
-        for r in &rollups {
-            let mut next = Vec::new();
-            for (rolled, extra) in &levels {
-                for keep in (0..=r.pairs.len()).rev() {
-                    let mut l = rolled.clone();
-                    let mut x = extra.clone();
-                    for p in r.pairs.iter().skip(keep) {
-                        l.extend(p.at.iter().copied());
-                    }
-                    match keep.checked_sub(1) {
-                        Some(last) => x.extend(r.pairs.get(last).and_then(|p| p.filter)),
-                        None => x.extend(r.grand),
-                    }
-                    next.push((l, x));
-                }
-            }
-            if next.len() > MAX_ROLLUP_LEVELS {
-                return unsupported(format!(
-                    "{f}() with more than {MAX_ROLLUP_LEVELS} subtotal levels"
-                ));
-            }
-            levels = next;
-        }
+        let levels = rollup_levels(&rollups)?;
         // items that are one aggregation each: evaluated for every combination by one grouped scan
         let mut direct = Vec::with_capacity(items.len());
         let mut unwrapped: Vec<&Expr> = Vec::with_capacity(items.len());
@@ -1690,7 +1823,11 @@ impl Engine<'_, '_> {
                 } else {
                     let mut all: Vec<&Expr> = filters.iter().flatten().collect();
                     all.extend(extra);
-                    level_fc = self.calc_ctx_with(&all, Vec::new(), &scope)?;
+                    let mut own = self.calc_ctx_with(&all, Vec::new(), &scope)?;
+                    if shown.is_some() {
+                        own.back.clone_from(&shown);
+                    }
+                    level_fc = own;
                     &level_fc
                 };
                 let active: Vec<ColId> = groups
@@ -1735,8 +1872,33 @@ impl Engine<'_, '_> {
                 let read = unwrapped.iter().map(|e| CellItem::Expr(e));
                 self.read_dates_first(read, fc, &active, &combos)?;
                 let mut vectors: Vec<Option<Vec<V>>> = Vec::with_capacity(items.len());
-                for (d, e) in direct.iter().zip(&unwrapped) {
+                // (those whose scans hold the others' come first; an error is told in its turn)
+                let read = direct.iter().zip(&unwrapped).map(|(d, e)| match d {
+                    Some((agg, c)) => CellItem::Agg(*agg, *c),
+                    None => CellItem::Expr(e),
+                });
+                let read: Vec<_> = read.map(Some).collect();
+                let mut made: Vec<Option<Vec<V>>> = vec![None; items.len()];
+                for i in self.items_first(&read) {
+                    let column = match (direct.get(i), unwrapped.get(i)) {
+                        (Some(Some((agg, c))), _) => self.vector_agg(*agg, *c, fc, &active, &combos),
+                        (_, Some(e)) => self
+                            .cell_form(CellItem::Expr(e), &scope, fc, &active, &combos)
+                            .map(|made| {
+                                made.map(|(v, held)| {
+                                    charges.push(held);
+                                    v
+                                })
+                            }),
+                        _ => Ok(None),
+                    };
+                    if let (Ok(column), Some(slot)) = (column, made.get_mut(i)) {
+                        *slot = column;
+                    }
+                }
+                for ((d, e), made) in direct.iter().zip(&unwrapped).zip(made) {
                     vectors.push(match d {
+                        _ if made.is_some() => made,
                         Some((agg, c)) => self.vector_agg(*agg, *c, fc, &active, &combos)?,
                         // a row iterator over a fact: every cell from one grouped scan; else a
                         // measure made of several values, from the scans it reads
@@ -1861,9 +2023,6 @@ impl Engine<'_, '_> {
             Ok(rows)
         })();
         self.group_cols = saved;
-        if let Some(o) = saved_outer {
-            self.outer = o;
-        }
         // (a filter may read the clock, a user or a random number, whatever the items are)
         let cacheable = self.pure_args(args.get(..i).unwrap_or(args))
             && (direct.iter().all(Option::is_some) || self.pure_args(args));
@@ -2005,10 +2164,30 @@ impl Engine<'_, '_> {
             Some(e) => self.scalar(e, s)?,
             None => V::Num(1.0),
         };
+        let real = |eng: &mut Self, i: usize| {
+            arg(args, i).is_some_and(|e| eng.is_whole(e, (&[], None), &Env::new()) == Some(false))
+        };
+        let real = [real(self, 0), real(self, 1), real(self, 2)];
+        let mut int = true;
+        for i in 0..3 {
+            if let Some(e) = arg(args, i) {
+                int &= self.static_type(e, 0) == Some(DataType::Int64);
+            }
+        }
+        self.series([&a, &b, &st], real, int)
+    }
+
+    /// `GENERATESERIES` between two values by a step; `real`: which of them are no whole numbers by their
+    /// expressions; `int`: all are.
+    pub(super) fn series(&mut self, [a, b, st]: [&V; 3], real: [bool; 3], int: bool) -> Result<Tab, Fail> {
+        let f = "GENERATESERIES";
         if a.is_blank() || b.is_blank() || st.is_blank() {
             return dax_error("GENERATESERIES(): a blank argument");
         }
-        let (Some(x0), Some(x1), Some(dx)) = (num(&a)?, num(&b)?, num(&st)?) else {
+        if [a, b, st].iter().any(|v| matches!(v, V::Bool(_))) {
+            return dax_error("GENERATESERIES(): True/False where it takes a number or a date and time");
+        }
+        let (Some(x0), Some(x1), Some(dx)) = (num(a)?, num(b)?, num(st)?) else {
             return dax_error("GENERATESERIES(): a blank argument");
         };
         if dx.partial_cmp(&0.0) != Some(Ordering::Greater)
@@ -2019,10 +2198,10 @@ impl Engine<'_, '_> {
             return dax_error("GENERATESERIES(): the increment must be a positive number");
         }
         let date = matches!(a, V::Date(_)) || matches!(b, V::Date(_));
-        let cur = !date && [&a, &b, &st].iter().any(|v| matches!(v, V::Cur(_)));
+        let cur = !date && [a, b, st].iter().any(|v| v.is_amount());
         let mut vals = Vec::new();
         // whole numbers a double may not hold are counted as such
-        if let Some([from, to, step]) = self.whole_series([&a, &b, &st], args) {
+        if let Some([from, to, step]) = whole_series([a, b, st], real) {
             let rows = to.saturating_sub(from).checked_div(step).unwrap_or(0);
             if rows >= MAX_TABLE_ROWS as i128 {
                 return unsupported(format!("{f}() builds more than {MAX_TABLE_ROWS} rows"));
@@ -2083,33 +2262,9 @@ impl Engine<'_, '_> {
         let ty = if date {
             Some(DataType::DateTime)
         } else {
-            let mut int = true;
-            for i in 0..3 {
-                if let Some(e) = arg(args, i) {
-                    int &= self.static_type(e, 0) == Some(DataType::Int64);
-                }
-            }
             Some(if int { DataType::Int64 } else { DataType::Double })
         };
         Ok(Tab::tuples(vec![TCol::named("Value", ty)], vals))
-    }
-
-    /// The bounds and the increment (positive) of a `GENERATESERIES` as whole numbers, when they are
-    /// and a double may not hold one of them.
-    fn whole_series(&mut self, of: [&V; 3], args: &[Option<Expr>]) -> Option<[i128; 3]> {
-        if !of.iter().any(|v| matches!(v, V::Whole(_))) {
-            return None;
-        }
-        let mut out = [0; 3];
-        for (i, (v, slot)) in of.iter().zip(&mut out).enumerate() {
-            *slot = i128::from(v.as_whole()?);
-            if !matches!(v, V::Whole(_))
-                && arg(args, i).is_some_and(|e| self.is_whole(e, (&[], None), &Env::new()) == Some(false))
-            {
-                return None;
-            }
-        }
-        Some(out)
     }
 
     pub(super) fn top_n_table(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
@@ -2122,20 +2277,9 @@ impl Engine<'_, '_> {
         while let Some(e) = arg(args, i) {
             i = i.saturating_add(1);
             let mut desc = true;
-            if let Some(o) = arg(args, i) {
-                let order = match o {
-                    Expr::Name { .. } => match keyword(o).as_deref() {
-                        Some("ASC") => Some(false),
-                        Some("DESC") => Some(true),
-                        _ => None,
-                    },
-                    Expr::Number { .. } | Expr::Bool { .. } => Some(!truth(&self.scalar(o, s)?)?),
-                    _ => None,
-                };
-                if let Some(d) = order {
-                    desc = d;
-                    i = i.saturating_add(1);
-                }
+            if let Some(d) = arg(args, i).and_then(descends) {
+                desc = d;
+                i = i.saturating_add(1);
             }
             keys_of.push((e, desc));
         }
@@ -2154,6 +2298,10 @@ impl Engine<'_, '_> {
         keys_of: &[(&Expr, bool)],
         s: &Scope,
     ) -> Result<Tab, Fail> {
+        // over the rows of a fact, one group each or nearly
+        if let Some(t) = self.first_details(n, source, keys_of, s)? {
+            return self.top_n_kept(n, t, keys_of, s);
+        }
         // over a grouping of aggregations: only the kept groups' rows are built
         if n >= 1.0
             && let Some((t, _)) = self.top_n_grouping(n, source, keys_of, s, false)?
@@ -2171,16 +2319,38 @@ impl Engine<'_, '_> {
                 // over a grouping with subtotals: the first rows of each of its levels
                 first = self.first_of_levels(n, source, keys_of, s)?;
             }
+            if first.is_none() {
+                // over the first rows in the other direction: a page of them
+                first = self.last_of_first(n, source, keys_of, s)?;
+            }
+            if first.is_none() {
+                // over the rows of a table: those that can be kept
+                first = self.first_listed(n, source, keys_of, s)?;
+            }
         }
         let t = match first {
             Some(t) => t,
             None => self.table(source, s)?,
         };
+        self.top_n_kept(n, t, keys_of, s)
+    }
+
+    /// The first `n` rows of `t`, with those that tie with the last, in the order of the keys.
+    pub(super) fn top_n_kept(
+        &mut self,
+        n: f64,
+        t: Tab,
+        keys_of: &[(&Expr, bool)],
+        s: &Scope,
+    ) -> Result<Tab, Fail> {
         let len = t.len();
         if n.partial_cmp(&1.0).is_none_or(|o| o == Ordering::Less) {
             return Ok(subset(&t, &[]));
         }
         let take = if n >= len as f64 { len } else { n as usize };
+        if let Some(fewer) = self.narrowed_held(&t, keys_of, take) {
+            return self.top_n_kept(n, fewer, keys_of, s);
+        }
         // the rows of a table with subtotals keep their levels, with the columns the order keys
         // read (`preview_eval_levels.rs`)
         let order: Vec<&Expr> = keys_of.iter().map(|(e, _)| *e).collect();
@@ -2238,7 +2408,11 @@ impl Engine<'_, '_> {
             });
             each.find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
         };
-        let picked = if few_to_order(cands.len(), take) {
+        let few = few_to_order(cands.len(), take);
+        let picked = if few && k0.as_ref().is_some_and(TopKey::is_past_doubles) {
+            // (ordered by numbers, amounts that a double does not tell apart would be in their rows' order)
+            top_rows(cands, take, &plain)
+        } else if few {
             top_rows_by(lang, cands, take, &descs, &key_of, &plain)
         } else {
             let keys = descs.len().saturating_mul(cands.len()).min(SHARED_KEYS);
@@ -2250,6 +2424,28 @@ impl Engine<'_, '_> {
         };
         let out = subset(&t, &picked);
         self.keep_levels(&t, out, Some(&picked), &order)
+    }
+
+    /// The rows of `t`, held by column, that may be among the first `take` by `keys_of`, in their order: none is made
+    /// to be compared. `None`: they are as many, or an order key is not held so.
+    fn narrowed_held(&mut self, t: &Tab, keys_of: &[(&Expr, bool)], take: usize) -> Option<Tab> {
+        let Tab::Tuples {
+            rows, levels: None, ..
+        } = t
+        else {
+            return None;
+        };
+        if rows.len() < NARROWED || take == 0 || take > rows.len() / 4 || !rows.by_column() {
+            return None;
+        }
+        let at = self.tuple_keys(t, keys_of)?;
+        let keys: Vec<(&Held, bool)> = at
+            .iter()
+            .zip(keys_of)
+            .map(|(at, (_, desc))| Some((rows.held(*at)?, *desc)))
+            .collect::<Option<_>>()?;
+        let kept = super::topn::first_held(self.lang, rows.len(), &keys, take)?;
+        (kept.len() < rows.len()).then(|| subset(t, &kept))
     }
 
     /// The `TOPN` order keys of rows of a model table when each is one of its columns (`T[c]`): read by
@@ -2283,10 +2479,40 @@ impl Engine<'_, '_> {
             }
         }
         self.tick(rows.len().saturating_mul(cols.len()))?;
+        // (the values of these rows alone, where the columns hold more)
+        let mut values = 0usize;
+        for c in &cols {
+            values = values.saturating_add(self.col(*c)?.values.len());
+        }
+        if rows.len() < values / cols.len().max(1) {
+            let of = cols.iter().map(|c| self.column_of_rows(*c, rows));
+            return Ok(Some(TopKeys::Columns(of.collect::<Result<_, _>>()?)));
+        }
         let mut keys = Vec::with_capacity(cols.len());
         for c in cols {
             let data = self.col(c)?;
-            let values = data.values.iter().map(V::of_cell).collect();
+            // (what is not in place is written out by this thread, which reserves it)
+            let held = (!data.values.in_place()).then(|| std::ops::Deref::deref(&data.values));
+            let n = held.map_or(data.values.len(), |cells| cells.len());
+            let part = |b: usize| -> Vec<V> {
+                let from = b.saturating_mul(COPIED);
+                let codes = from..from.saturating_add(COPIED).min(n);
+                match held {
+                    Some(cells) => cells
+                        .get(codes)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(V::of_cell)
+                        .collect(),
+                    None => {
+                        let codes = codes.filter_map(|c| u32::try_from(c).ok());
+                        codes.map(|c| V::of_code(&data.values, c)).collect()
+                    }
+                }
+            };
+            let parts = n.div_ceil(COPIED);
+            let values = bicraft_scan::pool::map(parts, part);
+            let values = values.unwrap_or_else(|| (0..parts).map(part).collect());
             keys.push((data, values));
         }
         Ok(Some(TopKeys::Stored(keys, Arc::clone(rows))))
@@ -2326,7 +2552,7 @@ impl Engine<'_, '_> {
                         return None;
                     }
                     let c = self.col_id(tn, name)?;
-                    cols.iter().position(|x| x.lin == Some(c))?
+                    lineage_at(cols, c)?
                 }
             };
             at.push(i);
@@ -2335,7 +2561,7 @@ impl Engine<'_, '_> {
     }
 
     /// One `Date` column of the days `lo..=hi`.
-    fn calendar(&mut self, lo: i64, hi: i64) -> Result<Tab, Fail> {
+    pub(super) fn calendar(&mut self, lo: i64, hi: i64) -> Result<Tab, Fail> {
         if lo > hi {
             return dax_error("CALENDAR(): the start date is after the end date");
         }
@@ -2385,7 +2611,11 @@ impl Engine<'_, '_> {
         Ok(range)
     }
 
-    fn datatable(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
+    /// The columns of a `DATATABLE` and its rows as they are written.
+    pub(super) fn datatable_cols<'e>(
+        &mut self,
+        args: &'e [Option<Expr>],
+    ) -> Result<(Vec<TCol>, &'e [Expr]), Fail> {
         let f = "DATATABLE";
         let Some(Expr::TableCtor { rows, .. }) = args.last().and_then(Option::as_ref) else {
             return unsupported("DATATABLE() without its rows");
@@ -2396,7 +2626,7 @@ impl Engine<'_, '_> {
             let Some(Expr::Str { value, .. }) = arg(args, i) else {
                 return unsupported("DATATABLE() column name");
             };
-            let ty = match arg(args, i.saturating_add(1)).and_then(keyword).as_deref() {
+            let ty = match arg(args, i.saturating_add(1)).and_then(super::keyword).as_deref() {
                 Some("INTEGER") => DataType::Int64,
                 Some("DOUBLE") => DataType::Double,
                 Some("STRING") => DataType::String,
@@ -2409,43 +2639,18 @@ impl Engine<'_, '_> {
             i = i.saturating_add(2);
         }
         self.check_names(&cols, f)?;
+        Ok((cols, rows))
+    }
+
+    pub(super) fn datatable(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
+        let (cols, rows) = self.datatable_cols(args)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            let items: Vec<&Expr> = match r {
-                Expr::Tuple { items, .. } => items.iter().collect(),
-                Expr::TableCtor { rows: inner, .. } => inner.iter().collect(),
-                other => vec![other],
-            };
-            if items.len() != cols.len() {
-                return dax_error("DATATABLE(): a row does not have a value for each column");
-            }
+            let items = datatable_items(r, cols.len())?;
             let mut row = Vec::with_capacity(cols.len());
             for (c, e) in cols.iter().zip(items) {
                 let v = self.scalar(e, s)?;
-                row.push(if v.is_blank() {
-                    V::Blank
-                } else {
-                    match c.ty {
-                        Some(DataType::Int64) => match big_whole(&v) {
-                            Some(n) => V::whole(n),
-                            None => V::whole_of(num(&v)?.unwrap_or(0.0).trunc()),
-                        },
-                        Some(DataType::Double) => V::Num(num(&v)?.unwrap_or(0.0)),
-                        Some(DataType::String) => V::Text(text_of(&v)),
-                        Some(DataType::Boolean) => V::Bool(truth(&v)?),
-                        Some(DataType::Decimal) => match num(&v)?.and_then(currency::from_f64) {
-                            Some(n) => V::Cur(n),
-                            None => return super::overflow(),
-                        },
-                        _ => match &v {
-                            V::Text(t) => match parse_date_text(t) {
-                                Some(x) => V::Date(x),
-                                None => return dax_error(format!("DATATABLE(): `{t}` is not a date")),
-                            },
-                            other => V::Date(num(other)?.unwrap_or(0.0)),
-                        },
-                    }
-                });
+                row.push(typed(c.ty, &v)?);
             }
             out.push(row);
         }
@@ -2554,15 +2759,19 @@ impl Engine<'_, '_> {
     }
 
     /// The type of a value that is one of `results`, for [`Engine::typing`]: a decimal number when one
-    /// of them is (docs/formats/dax-functions.md, "Currency arithmetic"), else the type of all.
+    /// of them is (docs/formats/dax-functions.md, "Currency arithmetic"), an amount when whole numbers are the others
+    /// (Desktop 2.161.851.0), else the type of all.
     fn branch_type(&mut self, results: &[&Expr], depth: usize) -> Option<DataType> {
-        let blank = |e: &Expr| matches!(e, Expr::Call { name, .. } if name.eq_ignore_ascii_case("BLANK"));
         let mut types = Vec::new();
-        for r in results.iter().filter(|e| !blank(e)) {
+        for r in results.iter().filter(|e| !is_blank_call(e)) {
             types.push(self.static_type(r, depth));
         }
         if types.contains(&Some(DataType::Double)) {
             return Some(DataType::Double);
+        }
+        let amounts = |t: &Option<DataType>| matches!(t, Some(DataType::Decimal | DataType::Int64));
+        if types.contains(&Some(DataType::Decimal)) && types.iter().all(amounts) {
+            return Some(DataType::Decimal);
         }
         let first = types.first().copied().flatten();
         first.filter(|_| types.iter().all(|t| *t == first))
@@ -2604,11 +2813,11 @@ impl Engine<'_, '_> {
         while known.operands < n {
             let next = operands.get(known.operands)?;
             known.ty = match known.operands.checked_sub(1) {
-                None => self.static_type(next, depth),
+                None => self.operand_type(next, depth),
                 // (one operand of an unknown type: the rest is not known either)
                 Some(i) => known
                     .ty
-                    .zip(self.static_type(next, depth))
+                    .zip(self.operand_type(next, depth))
                     .and_then(|(a, b)| ops.get(i).map(|op| arithmetic_type(op, a, b))),
             };
             known.operands = known.operands.saturating_add(1);
@@ -2616,9 +2825,80 @@ impl Engine<'_, '_> {
         known.ty
     }
 
+    /// [`Engine::static_type`] of an operand of arithmetic: `BLANK()` counts as a whole number there
+    /// ([`currency::Kind`]), so what stands beside it decides.
+    fn operand_type(&mut self, e: &Expr, depth: usize) -> Option<DataType> {
+        match e {
+            e if is_blank_call(e) => Some(DataType::Int64),
+            e => self.static_type(e, depth),
+        }
+    }
+
     /// The type of the values of `body` on the rows of `src`, when it can be told.
     pub(super) fn iterated_type(&mut self, src: &Expr, body: &Expr) -> Option<DataType> {
         self.iterated_type_at(src, body, 0)
+    }
+
+    /// [`Engine::iterated_type`] with the variables of `env` in reach: a table one of them holds, or the rows
+    /// of a group, have the columns they were computed with.
+    pub(super) fn iterated_type_among(&mut self, src: &Expr, body: &Expr, env: &Env) -> Option<DataType> {
+        let noted = self.noted_types();
+        for (name, held) in env {
+            let mut cols = match held {
+                Bind::T(t) => self.tab_cols(t),
+                Bind::L(l) => match l.cell.get() {
+                    Some(t) => self.tab_cols(t),
+                    None => match self.static_cols(&l.expr, 0) {
+                        Some(cols) => cols,
+                        None => continue,
+                    },
+                },
+                Bind::S(_) | Bind::C(_) | Bind::D(_) => {
+                    let mut tables = self.type_tables.iter().skip(noted);
+                    if tables.any(|(n, ..)| n.eq_ignore_ascii_case(name)) {
+                        self.type_tables.push((name.clone(), None, None));
+                    }
+                    continue;
+                }
+            };
+            // (what the definition says of a column that says nothing of itself)
+            if cols.iter().any(|c| c.ty.is_none() && c.lin.is_none()) {
+                let mut told = self.type_tables.iter().rev();
+                let told = told.find(|(n, ..)| n.eq_ignore_ascii_case(name));
+                let told = told.and_then(|(_, c, _)| c.clone()).unwrap_or_default();
+                for (c, t) in cols.iter_mut().zip(told) {
+                    if c.lin.is_none() {
+                        c.ty = c.ty.or(t.ty);
+                    }
+                }
+            }
+            self.type_tables.push((name.clone(), Some(cols), None));
+        }
+        let t = self.iterated_type(src, body);
+        self.forget_types(noted);
+        t
+    }
+
+    /// Whether `body` over `src` is a whole number by its type, as [`Engine::iterated_type_among`] reads it: a blank among its
+    /// branches says nothing of their type.
+    pub(super) fn iterated_whole(&mut self, src: &Expr, body: &Expr, env: &Env) -> bool {
+        let whole = Some(DataType::Int64);
+        self.iterated_type_among(src, body, env) == whole
+            || self.iterated_by_branches(src, body, env) == whole
+    }
+
+    /// Whether `body` over `src` is an amount by its type ([`is_amount`]).
+    pub(super) fn iterated_amount(&mut self, src: &Expr, body: &Expr, env: &Env) -> bool {
+        let told = self.iterated_type_among(src, body, env);
+        is_amount(told, self.iterated_by_branches(src, body, env))
+    }
+
+    /// [`Engine::iterated_type_among`] by the types of the branches and of the quotients.
+    fn iterated_by_branches(&mut self, src: &Expr, body: &Expr, env: &Env) -> Option<DataType> {
+        let outer = std::mem::replace(&mut self.type_branches, true);
+        let told = self.iterated_type_among(src, body, env);
+        self.type_branches = outer;
+        told
     }
 
     /// [`Engine::iterated_type`] at a depth.
@@ -2630,7 +2910,7 @@ impl Engine<'_, '_> {
     }
 
     /// [`Engine::static_type`] with `[Name]` read as a column of a table with columns `scope`.
-    fn type_in(&mut self, e: &Expr, scope: &[TCol]) -> Option<DataType> {
+    pub(super) fn type_in(&mut self, e: &Expr, scope: &[TCol]) -> Option<DataType> {
         self.scoped(scope.to_vec(), |eng| eng.static_type(e, 0))
     }
 
@@ -2692,6 +2972,27 @@ impl Engine<'_, '_> {
         }
     }
 
+    /// The columns of the table `e` of each row of another of the columns `of`, which has none: those it has alone, in a row of
+    /// blanks, or as it is written.
+    fn cols_without_a_row(&mut self, e: &Expr, of: &[TCol], s: &Scope) -> Result<Vec<TCol>, Fail> {
+        let mut rc: Vec<RowB> = s.rc.to_vec();
+        for blank in [false, true] {
+            if blank {
+                rc.push(RowB::Tuple {
+                    vals: vec![V::Blank; of.len()],
+                    cols: Arc::new(of.to_vec()),
+                });
+            }
+            match self.table(e, &Scope { rc: &rc, ..*s }) {
+                Ok(t) => return Ok(self.tab_cols(&t)),
+                Err(f @ Fail::Miss(_)) => return Err(f),
+                Err(Fail::Unsupported(r)) if super::timed_out(&r) => return Err(Fail::Unsupported(r)),
+                Err(_) => {}
+            }
+        }
+        Ok(self.static_cols(e, 0).unwrap_or_default())
+    }
+
     /// The columns of a table expression, with their types, when they can be told without
     /// evaluating it: what `[Name]` reads in an iterator over it (`SUMX(SELECTCOLUMNS(…, "i",
     /// T[Int]), [i])` is an integer, as in the engine; Desktop 2.160).
@@ -2743,6 +3044,10 @@ impl Engine<'_, '_> {
                         self.static_cols(arg(args, 0)?, d)
                     }
                     "TOPN" | "SAMPLE" | "TOPNSKIP" => self.static_cols(arg(args, 1)?, d),
+                    "CURRENTGROUP" => {
+                        let mut held = self.type_tables.iter().rev();
+                        held.find(|(n, ..)| n == super::window::CURRENT_GROUP)?.1.clone()
+                    }
                     // the first table's columns, each of a type wide enough for every table
                     "UNION" => {
                         let mut out = self.static_cols(arg(args, 0)?, d)?;
@@ -2850,7 +3155,7 @@ impl Engine<'_, '_> {
                         while let (Some(Expr::Str { value, .. }), Some(t)) =
                             (arg(args, i), arg(args, i.saturating_add(1)))
                         {
-                            let ty = match keyword(t).as_deref() {
+                            let ty = match super::keyword(t).as_deref() {
                                 Some("INTEGER") => DataType::Int64,
                                 Some("DOUBLE") => DataType::Double,
                                 Some("CURRENCY") => DataType::Decimal,
@@ -2900,7 +3205,7 @@ impl Engine<'_, '_> {
     /// The data type of a measure's value, told once: a measure of many operands that names another of
     /// many, a few levels down, would be read millions of times. The measures it reads are told
     /// before it, not by recursion: they nest as deep as people write them.
-    fn measure_type(&mut self, m: &Rc<super::MeasureDef>) -> Option<DataType> {
+    pub(super) fn measure_type(&mut self, m: &Rc<super::MeasureDef>) -> Option<DataType> {
         let key = |m: &super::MeasureDef, branches: bool| (m.name.to_lowercase(), branches);
         let branches = self.type_branches;
         if let Some(t) = self.measure_types.get(&key(m, branches)) {
@@ -3037,9 +3342,9 @@ impl Engine<'_, '_> {
                         rest.push((op, rhs));
                         left = &**lhs;
                     }
-                    let mut t = self.static_type(left, d)?;
+                    let mut t = self.operand_type(left, d)?;
                     for (op, rhs) in rest.into_iter().rev() {
-                        t = arithmetic_type(op, t, self.static_type(rhs, d)?);
+                        t = arithmetic_type(op, t, self.operand_type(rhs, d)?);
                     }
                     Some(t)
                 }
@@ -3117,7 +3422,6 @@ impl Engine<'_, '_> {
                     | "MINUTE"
                     | "SECOND"
                     | "LEN"
-                    | "INT"
                     | "ROWNUMBER"
                     | "RANK"
                     | "FIND"
@@ -3135,6 +3439,11 @@ impl Engine<'_, '_> {
                     | "PATHLENGTH"
                     | "NETWORKDAYS"
                     | "RANDBETWEEN" => Some(D::Int64),
+                    // (that of an amount is an amount, docs/formats/dax-functions.md, "Currency arithmetic")
+                    "INT" => match first(self) {
+                        Some(D::Decimal) => Some(D::Decimal),
+                        _ => Some(D::Int64),
+                    },
                     "PI" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "ATAN" | "SINH" | "COSH" | "TANH"
                     | "ASINH" | "ACOSH" | "ATANH" | "COT" | "COTH" | "DEGREES" | "RADIANS" | "LOG10"
                     | "SQRTPI" | "FACT" | "COMBIN" | "COMBINA" | "PERMUT" | "YEARFRAC" | "ACOT" | "ACOTH"
@@ -3216,6 +3525,13 @@ impl Engine<'_, '_> {
                     | "STDEV.S" | "STDEV.P" | "VAR.S" | "VAR.P" | "SQRT" | "POWER" | "LN" | "LOG" | "EXP"
                     | "PERCENTILE.INC" => match (up.as_str(), first(self)) {
                         ("MOVINGAVERAGE" | "AVERAGE" | "MEDIAN", Some(D::Decimal)) => Some(D::Decimal),
+                        // (Desktop 2.159, `fn-averagex-blank` of `tests/dax_coverage`)
+                        ("AVERAGEX" | "MEDIANX", _)
+                            if let (Some(t), Some(x)) = (arg(args, 0), arg(args, 1))
+                                && self.iterated_type_at(t, x, d) == Some(D::Decimal) =>
+                        {
+                            Some(D::Decimal)
+                        }
                         _ => Some(D::Double),
                     },
                     // two-argument MIN and MAX: the wider type of both (Desktop 2.159)
@@ -3224,6 +3540,8 @@ impl Engine<'_, '_> {
                         let b = arg(args, 1).and_then(|x| self.static_type(x, d));
                         widen(a, b)
                     }
+                    // (nothing but blanks: `fn-abs-blank`, `fn-coalesce-blank` of `tests/dax_coverage`)
+                    "ABS" | "COALESCE" if args.iter().flatten().all(is_blank_call) => Some(D::Int64),
                     // rounding keeps the type: ROUND(5, 2) and TRUNC(5) are integers (Desktop 2.159)
                     "SUM" | "MIN" | "MAX" | "FIRSTNONBLANK" | "LASTNONBLANK" | "ABS" | "CALCULATE"
                     | "COALESCE" | "SELECTEDVALUE" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" => first(self),
@@ -3253,8 +3571,15 @@ impl Engine<'_, '_> {
                     | "COMBINEVALUES" | "NAMEOF" | "PATH" | "TOCSV" | "TOJSON" => Some(D::String),
                     "CURRENCY" => Some(D::Decimal),
                     "SELECTEDMEASURE" => {
-                        let m = self.under_items.selected.clone()?;
-                        self.type_under_items(&m)
+                        match self.under_items.selected.clone() {
+                            Some(m) => self.type_under_items(&m),
+                            // (asked while an item's value is computed)
+                            None => {
+                                let m = self.selected.last().cloned()?;
+                                let fc = self.selected_in.last()?.child();
+                                self.shown_type(&m, &fc, &[])
+                            }
+                        }
                     }
                     "TRUE"
                     | "FALSE"
@@ -3332,10 +3657,26 @@ impl Engine<'_, '_> {
     }
 }
 
+/// Whether an expression is an amount by its type `told`, and by that which the types of its branches and of its quotients give
+/// it: a quotient of an amount is one, so that an amount times it is not; and so is an `IF` of an amount and a whole number,
+/// which has no one type otherwise.
+pub(super) fn is_amount(told: Option<DataType>, by_branches: Option<DataType>) -> bool {
+    match told {
+        Some(DataType::Decimal) => by_branches != Some(DataType::Double),
+        Some(_) => false,
+        None => by_branches == Some(DataType::Decimal),
+    }
+}
+
+/// Whether `e` is `BLANK()`.
+pub(super) fn is_blank_call(e: &Expr) -> bool {
+    matches!(e, Expr::Call { name, args, .. } if args.is_empty() && name.eq_ignore_ascii_case("BLANK"))
+}
+
 /// The type of `a op b` for `+`, `-`, `*` and `/`. Numbers: the engine's rules, as the evaluator
 /// applies them (`currency::binary_kind`: Currency × Currency is a double, Currency × double is
 /// Currency, …).
-fn arithmetic_type(op: &str, a: DataType, b: DataType) -> DataType {
+pub(super) fn arithmetic_type(op: &str, a: DataType, b: DataType) -> DataType {
     use DataType as D;
     let kind = |t: DataType| match t {
         D::Int64 | D::Boolean => Some(currency::Kind::Int),
@@ -3354,7 +3695,7 @@ fn arithmetic_type(op: &str, a: DataType, b: DataType) -> DataType {
             (Some(ka), Some(kb)) => match currency::binary_kind(c, ka, kb) {
                 currency::Kind::Int => D::Int64,
                 currency::Kind::Currency => D::Decimal,
-                currency::Kind::Real => D::Double,
+                currency::Kind::Real | currency::Kind::Date => D::Double,
             },
             _ => D::Double,
         },

@@ -75,7 +75,27 @@ fn input(kind: &str, rows: &[Row]) -> Value {
     };
     match kind {
         "org" => {
-            json!({"rows": of(&|i, r| json!([i.to_string(), if i == 0 { Value::Null } else { json!(((i - 1) / 3).to_string()) }, r.0, r.1]))})
+            let mut people: Vec<Value> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    json!([
+                        i.to_string(),
+                        if i == 0 {
+                            Value::Null
+                        } else {
+                            json!(((i - 1) / 3).to_string())
+                        },
+                        r.0,
+                        r.1
+                    ])
+                })
+                .collect();
+            // of too many, the managers after those they manage: both drawers keep the same ones
+            if people.len() > 1_000 {
+                people.reverse();
+            }
+            json!({"rows": people})
         }
         "venn" => json!({"rows": of(&|i, r| json!([r.0, group(i)]))}),
         "mekko" | "sankey" => json!({"rows": of(&|i, r| json!([r.0, group(i), r.1]))}),

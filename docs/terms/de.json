@@ -94,6 +94,14 @@
     {"en": "warning", "note": "a proposal: not read on a page", "to": "Warnung", "source": ""},
     {"en": "bug report", "note": "a proposal: not read on a page", "to": "Fehlerbericht", "source": ""},
     {"en": "data bar", "note": "a proposal: not read on a page", "to": "Datenbalken", "source": ""},
-    {"en": "trend line", "note": "a proposal: not read on a page", "to": "Trendlinie", "source": ""}
+    {"en": "trend line", "note": "a proposal: not read on a page", "to": "Trendlinie", "source": ""},
+    {"en": "annotation", "note": "a proposal: not read on a page", "to": "Anmerkung", "said": ["anmerkung"], "source": ""},
+    {"en": "cache", "note": "a proposal: not read on a page", "to": "Cache", "source": ""},
+    {"en": "custom visual", "note": "a proposal: not read on a page", "to": "benutzerdefiniertes Visual", "said": ["benutzerdefinierte"], "source": ""},
+    {"en": "environment variable", "note": "a proposal: not read on a page", "to": "Umgebungsvariable", "source": ""},
+    {"en": "identifier", "note": "a proposal: not read on a page", "to": "Kennung", "said": ["Kennung", "ID"], "source": ""},
+    {"en": "lineage", "note": "a proposal: not read on a page", "to": "Herkunft", "source": ""},
+    {"en": "placeholder", "note": "a proposal: not read on a page", "to": "Platzhalter", "source": ""},
+    {"en": "synonym", "note": "a proposal: not read on a page", "to": "Synonym", "source": ""}
   ]
 }

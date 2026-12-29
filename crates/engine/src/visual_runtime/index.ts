@@ -17,6 +17,7 @@ export { keyAction, moveFocus } from "./keys";
 export { PLACES, aside, placed, sideWidth } from "./side_legend";
 export { categoryIds, clickPlan, dimmed, multiIds, rowsOf } from "./selection";
 export { cultureOf, joinNames, langOf, word } from "./strings";
+export { SCALE, Taken, bandNames, every, everyTick, legendIn, meets, nameIn, titled } from "./room";
 export { cornerPath, decorate, freshData, motionAllowed } from "./paint";
 export { BICRAFT_PALETTE, PALETTES, PRESETS, lookFlat, lookOf } from "./style";
 export { TEXT_PROPS, mergeText, textCards, textOf } from "./textsettings";

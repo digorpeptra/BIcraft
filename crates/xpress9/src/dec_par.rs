@@ -196,9 +196,7 @@ fn decode_parallel<'o>(plan: &Plan<'_>, jobs: &[Job], out: &'o mut [u8], threads
         let mut started = 0usize;
         for _ in 0..threads {
             let tx = tx.clone();
-            if std::thread::Builder::new()
-                .spawn_scoped(scope, move || worker(tx))
-                .is_ok()
+            if bicraft_env::threads::let_go_in(scope, std::thread::Builder::new(), move || worker(tx)).is_ok()
             {
                 started += 1;
             }
@@ -556,9 +554,7 @@ pub(crate) fn decode_stream(
         let mut started = 0usize;
         for _ in 0..threads {
             let tx = tx.clone();
-            if std::thread::Builder::new()
-                .spawn_scoped(scope, move || worker(tx))
-                .is_ok()
+            if bicraft_env::threads::let_go_in(scope, std::thread::Builder::new(), move || worker(tx)).is_ok()
             {
                 started += 1;
             }

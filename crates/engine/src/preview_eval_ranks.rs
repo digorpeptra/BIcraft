@@ -10,8 +10,9 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use bicraft_locale::collation::TextOrder;
+use bicraft_locale::collation::{Bound, TextOrder};
 use bicraft_scan::pool;
+use bicraft_scan::pool::Once as _;
 use bicraft_vertipaq::CellValue;
 
 use super::super::sort::{self, BLOCK};
@@ -177,7 +178,25 @@ pub(super) fn first_codes(
     let first = match all {
         true => (0..card).collect(),
         // (made once: worth the threads there are, though each keeps most of what it reads)
-        false => sort::first_by(card, asked, asked, key, by)?,
+        false => {
+            // (most texts are told to come after the last of the first ones by their characters, without a key)
+            let bound = |code: usize| {
+                let of = |v: &CellValue| match v {
+                    CellValue::Text(t) => Some(Bound::new(lang, t)),
+                    _ => None,
+                };
+                d.values.with(code, of)
+            };
+            let beyond = |code: usize, last: &Option<Bound>| {
+                let after = |v: &CellValue| match (v, last) {
+                    (CellValue::Text(t), Some(last)) if desc => last.place_of(t).is_lt(),
+                    (CellValue::Text(t), Some(last)) => last.place_of(t).is_gt(),
+                    _ => false,
+                };
+                d.values.with(code, after)
+            };
+            sort::first_by(card, asked, asked, (key, by), (bound, beyond))?
+        }
     };
     let mut keyed: Vec<(Option<Vec<u8>>, usize)> = first.into_iter().map(|c| (key(c), c)).collect();
     if others.load(Relaxed) {
@@ -336,14 +355,38 @@ impl Engine<'_, '_> {
         super::super::column_places(self.lang, d).0
     }
 
-    /// The code of the first value (`last`: the last) of a column in the order of its ranks,
+    /// [`Self::rank_table`] as `MIN` and `MAX` read it: NaN is the greatest number (Power BI Desktop 2.161.851.0,
+    /// 2026-12-29: of NaN, 0.5, 1 and 2, `MAX` is NaN and `MIN` 0.5), where a sort has it before them all.
+    pub(super) fn end_table(&self, d: &ColData) -> Arc<(Vec<u32>, Vec<u32>)> {
+        let sorted = self.rank_table(d);
+        let made = || {
+            let nan = |code: &u32| d.values.with(*code as usize, not_a_number);
+            let blanks = (sorted.1).partition_point(|code| d.values.is_blank(*code as usize));
+            let (blank, rest) = sorted.1.split_at_checked(blanks)?;
+            let (nans, numbers) = rest.split_at_checked(rest.partition_point(nan))?;
+            if nans.is_empty() {
+                return None;
+            }
+            let codes = [blank, numbers, nans].concat();
+            let mut ranks = vec![0u32; sorted.0.len()];
+            for (rank, code) in (0u32..).zip(&codes) {
+                if let Some(slot) = ranks.get_mut(*code as usize) {
+                    *slot = rank;
+                }
+            }
+            Some(Arc::new((ranks, codes)))
+        };
+        d.derived.get().ends_ranks.once(made).clone().unwrap_or(sorted)
+    }
+
+    /// The code of the first value (`last`: the last) of a column in the order of [`Self::end_table`],
     /// blanks aside; `None` without any. Found without ranking the column, and kept with it.
     pub(super) fn end_code(&self, d: &ColData, last: bool) -> Option<u32> {
         let dv = d.derived.get();
         let end = if last { &dv.ends.1 } else { &dv.ends.0 };
         let lang = self.lang;
         let find = || end_among(lang, d, last, |_| true);
-        match *end.get_or_init(|| (lang, find())) {
+        match *end.once(|| (lang, find())) {
             (of, code) if of == lang => code,
             _ => {
                 let code = find();
@@ -364,7 +407,7 @@ impl Engine<'_, '_> {
             && dv.compared.load(Relaxed) < n.saturating_mul(2)
     }
 
-    /// The codes `held` (ascending) in the order of the column's ranks, as if every value had been
+    /// The codes `held` (ascending) in the order of [`Self::end_table`], as if every value had been
     /// ranked.
     pub(super) fn codes_in_order(&self, d: &ColData, held: &[u32]) -> Vec<u32> {
         d.derived.get().compared.fetch_add(held.len(), Relaxed);
@@ -374,10 +417,16 @@ impl Engine<'_, '_> {
             let read = |v: &CellValue| cell_sort_key_in(lang, v, spare);
             d.values.with(code(i) as usize, read)
         };
-        sort::ordered_reusing(held.len(), key, compare_keys)
-            .into_iter()
-            .map(|i| code(i as usize))
-            .collect()
+        let number = |i: usize| d.values.with(code(i) as usize, super::super::a_number);
+        let order = match sort::numbers(held.len(), number) {
+            Some((order, _)) => order,
+            None => sort::ordered_reusing(held.len(), key, compare_keys),
+        };
+        let nan = |code: &u32| d.values.with(*code as usize, not_a_number);
+        let (nans, mut codes): (Vec<u32>, Vec<u32>) =
+            order.into_iter().map(|i| code(i as usize)).partition(nan);
+        codes.extend(nans);
+        codes
     }
 
     /// The code of the first value (`last`: the last) in the order of the ranks, blanks aside,
@@ -397,8 +446,21 @@ impl Engine<'_, '_> {
     }
 }
 
-/// The code of the first value (`last`: the last) of the codes `held` in the order of a column's
-/// ranks, blanks aside; `None` without any. Each value's key is made once.
+fn not_a_number(v: &CellValue) -> bool {
+    matches!(v, CellValue::Real(x) | CellValue::DateTime(x) if x.is_nan())
+}
+
+/// The key of a value in the order of [`Engine::end_table`].
+fn end_key(lang: TextOrder, v: &CellValue, spare: sort::Spare<SortKey>) -> SortKey {
+    match not_a_number(v) {
+        // (after an infinity, whose place is the same)
+        true => (1, (f64::INFINITY, i64::MAX), vec![1]),
+        false => cell_sort_key_in(lang, v, spare),
+    }
+}
+
+/// The code of the first value (`last`: the last) of the codes `held` in the order of
+/// [`Engine::end_table`], blanks aside; `None` without any. Each value's key is made once.
 fn end_among(lang: TextOrder, d: &ColData, last: bool, held: impl Fn(u32) -> bool + Sync) -> Option<u32> {
     if !d.values.ready() {
         return None;
@@ -417,7 +479,7 @@ fn end_among(lang: TextOrder, d: &ColData, last: bool, held: impl Fn(u32) -> boo
             let Some(code) = u32::try_from(code).ok().filter(held) else {
                 continue;
             };
-            let key = |v: &CellValue| cell_sort_key_in(lang, v, spare.take());
+            let key = |v: &CellValue| end_key(lang, v, spare.take());
             let one = (d.values.with(code as usize, key), code);
             spare = match &best {
                 Some(b) if !better(&one, b) => Some(one.0),

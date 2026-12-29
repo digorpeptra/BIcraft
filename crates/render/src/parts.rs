@@ -4,14 +4,12 @@
 use serde_json::Value;
 
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, annulus};
-use crate::charts::{
-    Bx, ICON_BAR, ICON_GAUGE, ICON_KPI, ICON_PIE, ICON_TABLE, blank_visual, fit, font, lbl, place_legend, tx,
-    tx_w,
-};
-use crate::data::{Ctx, Dataset, Fmt, PT, Rc, chart_data, clampf, fin, get, is_num_col, sk};
+use crate::charts::{Bx, fit, font, lbl, place_legend, tx, tx_w};
+use crate::data::{Ctx, Dataset, Fmt, PT, Rc, chart_data, clampf, fin, get, is_num_col, plot_data, sk};
 use crate::fmt::{ColFmt, fmt_kpi, fmt_label, fmt_val};
 use crate::hits;
 use crate::inks::{Kind, tell_apart};
+use crate::nothing::{self, Why};
 
 /// Desktop's pie, donut and funnel labels: 12 px, in `wf_standard-font` (DIN) in the classic
 /// look (Desktop 2.158 DOM; DIN is not a system font, so Segoe UI stands in). Themed reports
@@ -156,7 +154,7 @@ struct PieLabel {
 }
 
 pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, donut: bool) {
-    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
+    let cd = chart_data(ds, ctx, Some(f), crate::charts::MAX_SCROLLED_CATEGORIES);
     let by_series = cd.cats.len() <= 1 && cd.series.len() > 1;
     let mut sl: Vec<Slice> = if by_series {
         cd.series
@@ -207,7 +205,12 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     };
     sl.retain(|x| x.v.is_finite() && x.v > 0.0);
     if sl.is_empty() {
-        return blank_visual(cv, ctx, b, ICON_PIE);
+        let why = if cd.series.is_empty() {
+            Why::Fields
+        } else {
+            Why::Above
+        };
+        return nothing::draw(cv, ctx, b, "pie", why);
     }
     let lab = get(&f.raw, "labels");
     let its: Vec<(String, Rgb)> = sl.iter().map(|x| (x.name.clone(), x.color)).collect();
@@ -633,7 +636,7 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         })
     });
     let Some(vi) = vi else {
-        return blank_visual(cv, ctx, b, ICON_GAUGE);
+        return nothing::draw(cv, ctx, b, "gauge", Why::Fields);
     };
     let cell = |i: Option<usize>| i.and_then(|i| r0.get(i)).and_then(fin);
     // a bound is a literal, or `{field, column}` (Desktop's fx binding) read from the data
@@ -642,8 +645,10 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         fin(x).or_else(|| fin(get(x, "column")).and_then(|c| cell(Some(c.clamp(0.0, 4096.0) as usize))))
     };
     let col = ds.cf(0, vi);
-    let blank = cell(Some(vi)).is_none();
-    let value = cell(Some(vi)).unwrap_or(0.0);
+    // (an infinite value fills the arc)
+    let given = r0.get(vi).and_then(crate::data::amount);
+    let blank = given.is_none();
+    let value = given.unwrap_or(0.0);
     let lo = bound("min").or(cell(at(Rc::Min))).unwrap_or(0.0);
     let mut hi = bound("max").or(cell(at(Rc::Max))).unwrap_or(f64::NAN);
     let pct = col.as_ref().is_some_and(|c| crate::fmt::fmt_parts(&c.fmt).pct);
@@ -652,7 +657,7 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         hi = 1.0;
     }
     if hi.is_nan() || hi <= lo {
-        hi = if value > lo {
+        hi = if value > lo && value.is_finite() {
             lo + (value - lo) * 2.0
         } else {
             lo + 1.0
@@ -829,13 +834,14 @@ const KPI_FLUENT2_GOAL_PX: f32 = 16.8;
 const KPI_FLUENT2_GOAL_DY: f32 = 23.0;
 
 pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), false, crate::charts::MAX_SCROLLED_CATEGORIES);
+    // (every step it is given: its value is that of the last one)
+    let cd = plot_data(ds, ctx, Some(f), crate::cuts::MAX_ROWS);
     let Some(se) = cd.series.first() else {
-        return blank_visual(cv, ctx, b, ICON_KPI);
+        return nothing::draw(cv, ctx, b, "kpi", Why::Fields);
     };
-    // Desktop draws nothing without a trend axis
+    // Desktop draws nothing without a trend axis: the visual says that it lacks a field
     if !ds.cols.iter().any(|c| c.rc == Rc::Cat) && cd.cats.len() <= 1 {
-        return;
+        return nothing::draw(cv, ctx, b, "kpi", Why::Fields);
     }
     let at = se.vals.iter().rposition(Option::is_some);
     let value = at.and_then(|i| se.vals.get(i).copied().flatten());
@@ -847,8 +853,10 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         |k: &str| Rgb::from_value(f.raw.get("kpi").and_then(|x| x.get(k)).unwrap_or(&Value::Null));
     let bad = kpi_color("bad_color").unwrap_or_else(|| ctx.bad(Rgb(0xe8, 0x11, 0x23)));
     let good = kpi_color("good_color").unwrap_or_else(|| ctx.good());
+    // the direction: high is good, unless the visual says that low is
+    let low = f.raw.pointer("/kpi/low_is_good").and_then(Value::as_bool) == Some(true);
     let status = match (goal, value) {
-        (Some(g), Some(v)) => Some(v >= g),
+        (Some(g), Some(v)) => Some(if low { v <= g } else { v >= g }),
         _ => None,
     };
     // at the goal, the Neutral colour when one is set (`status.neutralColor`, or its fx); without
@@ -866,7 +874,7 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         .vals
         .iter()
         .enumerate()
-        .filter_map(|(i, x)| x.map(|x| (i, x)))
+        .filter_map(|(i, x)| x.filter(|x| x.is_finite()).map(|x| (i, x)))
         .collect();
     let (_, vy, _, vh) = viewport(f, ctx, b);
     let lo = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
@@ -988,7 +996,7 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
             fmt_val(g, Some(&gcf), &ctx.loc, gcf.fmt.is_empty())
         );
         let mut dist = String::new();
-        if let Some(v) = value
+        if let Some(v) = value.filter(|v| v.is_finite())
             && g != 0.0
         {
             let d = (v - g) / g.abs();
@@ -1045,7 +1053,7 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
 /// How many negative values pie, donut, funnel or treemap `ds` holds: a share of a whole has no
 /// negative part, so none of them is drawn.
 pub(crate) fn negatives(ds: &Dataset, f: &Fmt, ctx: &Ctx<'_>) -> usize {
-    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
+    let cd = chart_data(ds, ctx, Some(f), crate::charts::MAX_SCROLLED_CATEGORIES);
     let below = |s: &crate::data::Series| s.vals.iter().filter(|x| x.is_some_and(|x| x < 0.0)).count();
     if cd.cats.len() <= 1 {
         // a pie of measures, a slice each
@@ -1170,10 +1178,10 @@ fn funnel_scroll(
 /// value scroll from the reader's first one, over a scroll bar at the right; the rates stay the
 /// first and the last stage's. A negative value has its name and its value, no bar.
 pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
+    let cd = chart_data(ds, ctx, Some(f), crate::charts::MAX_SCROLLED_CATEGORIES);
     let n = cd.cats.len();
     let Some(se) = cd.series.first().filter(|_| n > 0) else {
-        return blank_visual(cv, ctx, b, ICON_BAR);
+        return nothing::draw(cv, ctx, b, "funnel", Why::Fields);
     };
     crate::charts::tell_series_apart(ds, &cd.series);
     let px = 12.0;
@@ -1381,9 +1389,9 @@ const TREEMAP_FLUENT2_PX: f32 = 14.0;
 const TREEMAP_DETAIL_FLUENT2_PX: f32 = 12.67;
 
 pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
+    let cd = chart_data(ds, ctx, Some(f), crate::charts::MAX_SCROLLED_CATEGORIES);
     let Some(se) = cd.series.first() else {
-        return blank_visual(cv, ctx, b, ICON_TABLE);
+        return nothing::draw(cv, ctx, b, "treemap", Why::Fields);
     };
     let mut items: Vec<(String, f64, Rgb, f64, usize)> = cd
         .cats
@@ -1404,7 +1412,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         .collect();
     let total: f64 = items.iter().map(|x| x.1).sum();
     if items.is_empty() || total <= 0.0 {
-        return blank_visual(cv, ctx, b, ICON_TABLE);
+        return nothing::draw(cv, ctx, b, "treemap", Why::Above);
     }
     // stable descending sort (d3 pops the largest of an ascending sort)
     items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));

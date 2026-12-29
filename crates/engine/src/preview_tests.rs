@@ -1068,3 +1068,227 @@ fn a_table_left_out_is_the_columns_own_and_a_doubtful_row_is_refused() {
         ask("CALCULATE(COUNTROWS(Product), Product[Category] = \"Toys\")").unwrap()
     );
 }
+
+/// A chart whose axis has several levels and no `active` flag shows the first one, as Desktop does
+/// (docs/formats/pbir.md, "A chart without `active` flags"): it drew every level.
+#[test]
+fn an_axis_of_several_levels_without_flags_shows_the_first() {
+    let mut s = shop();
+    let v = add_visual(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Product[Category]"}, {"role": "Category", "field": "Product[Product]"},
+               {"role": "Y", "field": "[Total]"}, {"role": "Y", "field": "[Lines]"}]),
+    );
+    // both measures, of the first level alone
+    assert_eq!(
+        rows(&data(&s, &v)),
+        vec![
+            json!([null, 7, 1]),
+            json!(["Toys", 5, 1]),
+            json!(["Wheels", 1150.5, 3])
+        ]
+    );
+    let report = s.report.as_ref().unwrap();
+    let visual = report.pages.iter().flat_map(|p| &p.visuals).next().unwrap();
+    let hier = crate::interact::drill::hierarchy(s.model.as_ref(), visual, None).unwrap();
+    let d = crate::interact::drill::stored(visual, &hier);
+    assert_eq!((d.top, d.bottom), (0, 0), "the drill buttons go by it too");
+}
+
+/// A slicer over several tables of one chain, and one sorted downwards of which the first rows alone
+/// are read, offer the blank item of the rows no product matches, as any slicer does.
+#[test]
+fn every_slicer_offers_the_blank_item() {
+    let mut s = shop();
+    let region = r##"#table({"Category", "Region"}, {{"Wheels", "North"}, {"Toys", "South"}})"##;
+    for (id, p) in [
+        (
+            "table.add",
+            json!({"name": "Area", "partition": {"source_type": "m", "expression": region}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Area", "name": "Category", "data_type": "string"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Area", "name": "Region", "data_type": "string"}),
+        ),
+        (
+            "relationship.add",
+            json!({"from": "Product[Category]", "to": "Area[Category]"}),
+        ),
+    ] {
+        run(&mut s, id, p);
+    }
+    let two = add_visual(
+        &mut s,
+        "slicer",
+        json!([{"role": "Values", "field": "Area[Region]"}, {"role": "Values", "field": "Product[Product]"}]),
+    );
+    assert_eq!(
+        rows(&data(&s, &two)),
+        vec![
+            json!([null, null]),
+            json!(["North", "Bike"]),
+            json!(["North", "Car"]),
+            json!(["South", "Ball"])
+        ]
+    );
+    let down = add_visual(
+        &mut s,
+        "slicer",
+        json!([{"role": "Values", "field": "Product[Product]"}]),
+    );
+    run(
+        &mut s,
+        "visual.set_sort",
+        json!({"page": "Main", "visual": down, "field": "Product[Product]", "direction": "desc"}),
+    );
+    // read two by two, and whole
+    super::set_first_rows(Some(true));
+    let mut shown = Vec::new();
+    for offset in [0, 2, 4] {
+        let p = json!({"page": "Main", "visual": down, "offset": offset, "limit": 2});
+        let r = run(&mut s, "visual.rows", p);
+        assert_eq!(r["data"]["total_rows"], 4, "{offset}: {r}");
+        shown.extend(rows(&r["data"]));
+    }
+    super::set_first_rows(None);
+    assert_eq!(
+        shown,
+        vec![json!(["Car"]), json!(["Bike"]), json!(["Ball"]), json!([null])]
+    );
+}
+
+/// Every colour rule of a wide table is applied: those past the fiftieth were left out without a word.
+#[test]
+fn every_rule_of_a_wide_table_is_applied() {
+    let mut s = shop();
+    let measures: Vec<String> = (0..60).map(|i| format!("M{i}")).collect();
+    for m in &measures {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Sales", "name": m, "expression": "SUM(Sales[Qty])"}),
+        );
+    }
+    let fields: Vec<Value> = std::iter::once(json!({"role": "Values", "field": "Sales[Product]"}))
+        .chain(
+            measures
+                .iter()
+                .map(|m| json!({"role": "Values", "field": format!("[{m}]")})),
+        )
+        .collect();
+    let v = add_visual(&mut s, "tableEx", json!(fields));
+    let rules: Vec<Value> = measures
+        .iter()
+        .map(|m| {
+            json!({"series": format!("[{m}]"), "target": "font_color",
+                   "rule": {"rules": {"field": format!("[{m}]"),
+                                      "cases": [{"op": ">=", "value": 0, "color": "#FF0000"}]}}})
+        })
+        .collect();
+    run(
+        &mut s,
+        "visual.conditional",
+        json!({"page": "Main", "visual": v, "conditional": rules}),
+    );
+    let d = data(&s, &v);
+    let styles = d["cell_styles"].as_array().unwrap();
+    for column in 1..=60 {
+        let has = styles.iter().any(|x| x["r"] == 0 && x["c"] == column);
+        assert!(has, "column {column}: {styles:?}");
+    }
+}
+
+/// The snapshot gives a KPI every step of its trend, whose last one is its value: it gave the first 1,000.
+/// Its direction, *Low is good*, reaches the drawing.
+#[test]
+fn a_kpi_has_its_last_step_and_its_direction() {
+    let mut s = shop();
+    let m = "#table({\"Step\", \"V\"}, List.Transform({1..1500}, each {_, _ * 2}))";
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Trend", "partition": {"source_type": "m", "expression": m}}),
+    );
+    for c in ["Step", "V"] {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Trend", "name": c, "data_type": "int64"}),
+        );
+    }
+    let k = add_visual(
+        &mut s,
+        "kpi",
+        json!([{"role": "Indicator", "field": "Sum(Trend[V])"}, {"role": "TrendLine", "field": "Trend[Step]"}]),
+    );
+    let d = data(&s, &k);
+    assert_eq!(
+        rows(&d).last(),
+        Some(&json!([3000, 1500])),
+        "{} rows",
+        rows(&d).len()
+    );
+    let low = |s: &Session| {
+        let snap = s.snapshot();
+        let visuals = snap["report"]["pages"][1]["visuals"].as_array().unwrap().clone();
+        let v = visuals.iter().find(|v| v["name"] == json!(k)).unwrap().clone();
+        v["format"]["kpi"]["low_is_good"].clone()
+    };
+    assert_eq!(low(&s), Value::Null);
+    let word =
+        |w: &str| json!({"status": [{"properties": {"direction": {"expr": {"Literal": {"Value": w}}}}}]});
+    for (written, want) in [("'Negative'", json!(true)), ("'Positive'", Value::Null)] {
+        set_objects(&mut s, &k, word(written));
+        assert_eq!(low(&s), want, "{written}");
+    }
+}
+
+/// A decomposition tree's level of more members than it reads says so: it was cut at 1,000 without a word.
+#[test]
+fn a_cut_level_of_a_decomposition_tree_is_said() {
+    let mut s = shop();
+    for (table, members) in [("Few", 40), ("Many", 1_200)] {
+        let m = format!("#table({{\"Who\", \"V\"}}, List.Transform({{1..{members}}}, each {{_, 1}}))");
+        run(
+            &mut s,
+            "table.add",
+            json!({"name": table, "partition": {"source_type": "m", "expression": m}}),
+        );
+        for c in ["Who", "V"] {
+            run(
+                &mut s,
+                "column.add",
+                json!({"table": table, "name": c, "data_type": "int64"}),
+            );
+        }
+        let v = add_visual(
+            &mut s,
+            "decompositionTreeVisual",
+            json!([{"role": "Analyze", "field": format!("Sum({table}[V])")},
+                   {"role": "ExplainBy", "field": format!("{table}[Who]")}]),
+        );
+        let level = json!({"queryRefs": [format!("{table}.Who")], "isPinned": true});
+        let mut visuals = s
+            .report
+            .as_mut()
+            .unwrap()
+            .pages
+            .iter_mut()
+            .flat_map(|p| &mut p.visuals);
+        visuals.find(|x| x.name == v).unwrap().visual_extra.insert(
+            "expansionStates".into(),
+            json!([{"roles": ["ExplainBy"], "levels": [level], "root": {}}]),
+        );
+        let d = data(&s, &v);
+        let shown = d["decomp"]["levels"][0]["nodes"].as_array().map(Vec::len);
+        // the root, and the members read
+        assert_eq!(shown, Some(members.min(1_000)), "{d}");
+        assert_eq!(d["truncated"], members > 1_000);
+        assert_eq!(d["total_rows"], members + 1);
+    }
+}

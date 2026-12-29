@@ -11,7 +11,7 @@ the operator allows it. `bicraft-cli serve` relies on it for every caller; how t
 |---|---|---|
 | How | `Session::new()` | `Session::server(ServerConfig::new(root)?)`, or `Session::from_env()` with `BICRAFT_SERVER_ROOT` set |
 | Paths | as given, relative to the process' current directory | relative to the workspace root, checked (below) |
-| Commands | all | five refused: `file.open_in_desktop`, `source.credentials`, `source.sign_in`, `source.sign_out`, `source.proxy`; every connector that uses the network needs the network setting; Python and R scripts (`allow_connectors: ["python"]`, `["r"]`) refused |
+| Commands | all | six refused: `file.open_in_desktop`, `source.credentials`, `source.sign_in`, `source.sign_out`, `source.proxy`, `view.kept`; every connector that uses the network needs the network setting; Python and R scripts (`allow_connectors: ["python"]`, `["r"]`) refused |
 | Who uses it | the CLI, `bicraft-cli mcp` (stdio), `bicraft-cli view` | `bicraft-cli serve` (one session per workspace, rooted at the workspace folder) |
 
 The CLI and the stdio MCP server call `Session::new()`: they are in local mode. The mode is fixed when the session is built (`Session::server` / `from_env`); the field is private and
@@ -86,7 +86,7 @@ Windows `time,12:30`) is CSV text and is never looked up relative to the process
   The viewer's `GET …/api/font/<languages>/<characters>` sends parts of those fonts to the browser
   app: the request takes code points and language names only, never a file
   ([webui.md](webui.md#characters-the-bundled-faces-lack-2026-12-22-g43)).
-- **Spill files** go to `BICRAFT_SPILL_DIR` (else the temp folder): operator-controlled.
+- **Spill files**, what a large save or refresh has made and not written yet included, go to `BICRAFT_SPILL_DIR` (else the temp folder): operator-controlled.
 
 ## Command policy
 
@@ -113,6 +113,7 @@ pins the policies of this table.
 | `report.print` | in local mode, the system's PDF application | no | allowed: on a server it needs `out`, writes the file and opens nothing |
 | `source.credentials`, `source.sign_in`, `source.sign_out` | no | the sign-in page of the source's provider | **denied**: what a shared session holds would serve every user of the workspace |
 | `source.proxy` | no | none | **denied**: a server's proxy is its operator's (`--proxy`, [proxy.md](proxy.md)) |
+| `view.kept` | no | no | **denied**: what is kept on a computer is its user's own; a server keeps nothing unless its operator names a folder (`BICRAFT_AGG_CACHE`, `BICRAFT_CHECKED_FILES`) ([storage-engine.md](storage-engine.md#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976)) |
 | `model.refresh`, `model.refresh_schema` | no | the connectors `allow_connectors` names | **network** |
 | any other command taking `allow_connectors` (previews of queries, `source.navigate`), and visuals over DirectQuery tables | the user's Python or R when it names `python` or `r` | the connectors it names | allowed; each connector refuses to connect unless `BICRAFT_SERVER_NETWORK` / `allow_network`, and `python` and `r` are always refused |
 | the others | no | no | allowed (paths sandboxed where they take one) |
@@ -397,7 +398,7 @@ flag (security item 3 of `docs/web-deployment.md`):
 
 | Cap | Default | Flag | Over it |
 |---|---|---|---|
-| Memory: the process-wide limit of what BIcraft reserves (`bicraft_mem::set_limit`, docs/beyond-ram.md) | `BICRAFT_MEMORY_LIMIT` when set; else three quarters of the memory the system gives the process (the cgroup's `memory.max` in a container, else the machine's); else 4 GiB | `--memory-limit SIZE` (`6G`, `512M`) | a reservation past it fails as on any memory-limited run; `none` or `unlimited` are refused: a server always has a limit |
+| Memory: the process-wide limit of what BIcraft reserves (`bicraft_mem::set_limit`, docs/beyond-ram.md) | `BICRAFT_MEMORY_LIMIT` when set; else two thirds, but for 256 MiB, of the memory the system gives the process (the cgroup's `memory.max` in a container, else the machine's); else 4 GiB | `--memory-limit SIZE` (`6G`, `512M`) | a reservation past it fails as on any memory-limited run; `none` or `unlimited` are refused: a server always has a limit |
 | DAX query timeout: the longest `timeout_ms` of `dax.evaluate` (and the tools over it) | 120 s | `--max-dax-timeout SECS` (1 to 600) | ``"`timeout_ms` 600000 is over this server's cap of 120000 ms (bicraft-cli serve --max-dax-timeout); ask for 120000 or less"``; without `timeout_ms` a query gets the engine's default or the cap, whichever is shorter |
 | Batch length: the commands of one `batch` tool call | 500 | `--max-batch N` | the whole batch is refused before any step runs (`nothing ran: split it`) |
 | Time of a call: one command, or a whole `batch`, over MCP, or an export or an interaction of a viewer (2026-12-24) | 600 s | `--max-command-time SECS` (1 to 86400) | the call is stopped and fails, naming the flag; the files are as they were, and the workspace answers the next caller ("The time of a call") |
@@ -408,6 +409,11 @@ The memory limit covers what callers make the server build, too: what a DAX quer
 Query evaluation allocates counts against it as it grows (a query is refused, the server goes on), the
 parts of a package held in memory take a quarter of it at most, and the texts of a model and a report
 half of it once read. Attacks and tests: [server-attacks.md](server-attacks.md).
+
+The limit counts what is reserved, and what the process holds beyond that past a quarter of the limit. With several askers and large columns the process
+itself still passes it for moments: a container needs the limit, half of it and 256 MiB, which the Helm charts give
+([What a server holds beyond its limit](beyond-ram.md#what-a-server-holds-beyond-its-limit)). A question refused because others hold the memory waits for its turn and is asked again.
+Once nobody has asked for a second, what the questions freed goes back to the system (Linux).
 
 The startup log says the values and where the memory limit came from. The caps live in the
 session's `ServerConfig` (`max_dax_timeout_ms`, `max_batch_steps`, `max_time`, `with_quota`; `ServerConfig::dax_timeout_cap`,
@@ -450,8 +456,9 @@ refresh keeps in `.pbi`, the `.bak` of the last save) and its recovery journals 
   always when the save adds nothing. So a workspace holds its quota and one open file at most.
 
 Choose a quota below the size of the volume: a file is written beside the one it replaces, so a save
-needs the size of the largest file free on the disk itself. Spill files and the temporary copies of a
-download go to the process's temporary folder, outside the quota: give that folder a size of its own (the
+needs the size of the largest file free on the disk itself. Spill files, what a large save or refresh has made and
+not written yet, and the temporary copies of a download go to the process's temporary folder (`BICRAFT_SPILL_DIR` names
+another for the first two), outside the quota: give that folder a size of its own (the
 Helm charts do, `spill.sizeLimit` and the class's `spillSize`).
 
 Code: `crates/env/src/quota.rs`, `crates/env/src/deadline.rs`, `crates/engine/src/server_limits.rs`; tests:
@@ -484,9 +491,11 @@ several processes can serve the same folder at once (read replicas, docs/web-dep
   browser") stay in memory unless `--viewer-logins-dir` names a folder (outside
   the root, as always);
 - the server takes no lock on the workspace's files. Reading them from several processes is safe:
-  a read view opens the saved file into memory. What sessions write besides goes outside the root,
+  a read view writes nothing to the saved file; the data of a large `.pbix` stays in it and is read as questions
+  need it, and a file changed meanwhile gives an error, never other values. What sessions write besides goes outside the root,
   per process: spill files and export temporaries, removed after use, under the process' temporary folder
-  (`TMPDIR`, `BICRAFT_SPILL_DIR`), the kept aggregations in the user's cache folder (each written
+  (`TMPDIR`, `BICRAFT_SPILL_DIR`), and, only where a variable names a folder, the kept aggregations and facts of
+  columns (`BICRAFT_AGG_CACHE`) and the checksums of files already checked (`BICRAFT_CHECKED_FILES`) (each written
   to a file named after the process id, then renamed into place).
 
 A file changed on disk by someone else (a writable server, a copy) is read again on the next

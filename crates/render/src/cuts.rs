@@ -22,6 +22,11 @@ pub const ROW: f64 = 14.0;
 const LEAST: f64 = 72.0;
 /// From the visual's edges to the line.
 const PAD: f64 = 8.0;
+/// The smallest visual that draws its data whatever they are (docs/drawing-limits.md "In a small
+/// place"): one under it that draws none of them says that it has no room.
+const SMALLEST: [f64; 2] = [120.0, 80.0];
+/// From a line of the words in the middle to the next, in text sizes.
+const LINE: f64 = 1.3;
 
 const FIRST_ROWS: &str = "First rows only: {0}";
 const NO_VALUE: &str = "No values to draw.";
@@ -36,11 +41,43 @@ struct Cut {
     counts: Vec<usize>,
     /// The layout writes it itself: only the note repeats it.
     drawn: bool,
+    /// The items in view of a visual that scrolls: the first, the last and how many there are
+    /// (then `counts` are those out of view).
+    seen: Option<[usize; 3]>,
 }
 
 /// What a layout left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cuts(Vec<Cut>);
+
+/// `s` on lines at most `room` wide, broken between its words, or between the letters of a language
+/// that writes no space; `None` when a word is wider.
+fn lines(s: &str, size: f64, room: f64) -> Option<Vec<String>> {
+    let spaced = s.contains(' ');
+    let words: Vec<String> = if spaced {
+        s.split(' ').map(str::to_string).collect()
+    } else {
+        s.chars().map(String::from).collect()
+    };
+    let wide = |s: &str| width_units(s) as f64 * size * 0.55 > room;
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for w in words {
+        if wide(&w) {
+            return None;
+        }
+        let gap = if spaced && !line.is_empty() { " " } else { "" };
+        let next = format!("{line}{gap}{w}");
+        // (a full stop does not begin a line)
+        if wide(&next) && w != "。" {
+            out.push(std::mem::replace(&mut line, w));
+        } else {
+            line = next;
+        }
+    }
+    out.push(line);
+    Some(out)
+}
 
 fn whole(n: usize, lang: &str) -> String {
     local_num(&fmt_fixed(n as f64, 0), lang)
@@ -52,6 +89,13 @@ impl Cut {
     }
 
     fn text(&self, lang: &str) -> String {
+        if let Some(seen) = self.seen {
+            return fill(
+                lang,
+                self.key,
+                &seen.map(|n| whole(n, lang)).each_ref().map(String::as_str),
+            );
+        }
         let c = self.counts(lang);
         if self.drawn {
             return fill(lang, self.key, &c.iter().map(String::as_str).collect::<Vec<_>>());
@@ -78,8 +122,20 @@ impl Cuts {
                 key,
                 counts: vec![n],
                 drawn: false,
+                seen: None,
             });
         }
+    }
+
+    /// Items `first` to `last` of `all` are in view of a reader who scrolls, in the words of phrase
+    /// `key` (`counted` of scroll.ts).
+    pub(crate) fn seen(&mut self, key: &'static str, first: usize, last: usize, all: usize) {
+        self.0.push(Cut {
+            key,
+            counts: vec![all.saturating_sub(last.saturating_sub(first) + 1)],
+            drawn: false,
+            seen: Some([first, last, all]),
+        });
     }
 
     /// The layout writes phrase `key` with `counts` itself.
@@ -88,6 +144,7 @@ impl Cuts {
             key,
             counts: counts.to_vec(),
             drawn: true,
+            seen: None,
         });
     }
 
@@ -107,9 +164,23 @@ impl Cuts {
         self.why().is_some()
     }
 
+    /// Whether a `w`×`h` visual has no room for its `items` rows: it is under the smallest size and
+    /// none of its marks is of the data (`drawn`).
+    pub(crate) fn unplaced(&self, drawn: bool, items: usize, w: f64, h: f64) -> bool {
+        !drawn && items > 0 && !self.empty() && (w < SMALLEST[0] || h < SMALLEST[1])
+    }
+
     /// A `w`×`h` visual that draws nothing (`prims` empty) says why in its middle: no value, or no
-    /// room for them (said there only where the words are whole).
-    pub(crate) fn say_empty(&mut self, prims: &mut Vec<Prim>, k: &Look, lang: &str, w: f64, h: f64) {
+    /// room for its `items` rows. The words go on several lines, then smaller; where they have no
+    /// room either, the rows not drawn are counted ("+250").
+    pub(crate) fn say_empty(
+        &mut self,
+        prims: &mut Vec<Prim>,
+        k: &Look,
+        lang: &str,
+        (w, h): (f64, f64),
+        items: usize,
+    ) {
         if !prims.is_empty() || !w.is_finite() || !h.is_finite() {
             return;
         }
@@ -117,12 +188,33 @@ impl Cuts {
         if why.is_none() {
             self.drawn(NO_ROOM, &[]);
         }
-        let s = fit(word(lang, why.unwrap_or(NO_ROOM)), k.name, w - 2.0 * PAD);
-        if s.is_empty() || h < 24.0 || (why.is_none() && s.ends_with('…')) {
+        let words = word(lang, why.unwrap_or(NO_ROOM));
+        let room = w - 2.0 * PAD;
+        let fits = [k.name, k.tick].into_iter().find_map(|size| {
+            let l = lines(words, size, room)?;
+            (l.len() as f64 * size * LINE <= h - 4.0).then_some((l, size))
+        });
+        let (l, size) = fits.unwrap_or_else(|| {
+            let s = if why.is_some() {
+                fit(words, k.tick, room)
+            } else if items > 0 {
+                Some(format!("+{}", whole(items, lang)))
+                    .filter(|s| width_units(s) as f64 * k.tick * 0.55 <= w - 4.0)
+                    .unwrap_or_else(|| "+".to_string())
+            } else {
+                String::new()
+            };
+            (vec![s], k.tick)
+        });
+        if l.iter().all(String::is_empty) || h < size + 2.0 {
             return;
         }
         k.push_card(prims, w, h);
-        prims.push(text(w / 2.0, h / 2.0, s, k.name, k.text, "middle", 0.0));
+        let mid = (l.len() as f64 - 1.0) / 2.0;
+        for (i, s) in l.into_iter().enumerate() {
+            let y = h / 2.0 + (i as f64 - mid) * size * LINE;
+            prims.push(text(w / 2.0, y, s, size, k.text, "middle", 0.0));
+        }
     }
 
     /// Only the first `read` rows are read, of `all` when that is known.
@@ -133,6 +225,7 @@ impl Cuts {
                 key: FIRST_ROWS,
                 counts: std::iter::once(read).chain(all).collect(),
                 drawn: false,
+                seen: None,
             },
         );
     }
@@ -192,7 +285,7 @@ impl Cuts {
 
 /// What dataset `ds` leaves unread, as a layout's input says it (`unread`); `None` for a whole one.
 pub(crate) fn unread_value(ds: &Dataset) -> Option<Value> {
-    (ds.truncated && !ds.fake).then(|| json!({"all": ds.total_rows}))
+    ds.truncated.then(|| json!({"all": ds.total_rows}))
 }
 
 /// How many rows of a layout's input are read, and of how many, when some are not: those past

@@ -118,6 +118,39 @@ fn case_follows_the_culture() {
     eq("Text.Upper(\"i\", \"fr-FR\")", "\"I\"");
 }
 
+/// The letters `i` and `İ` are one to a Turkish comparer that ignores case, `i` and `I` to an English one (G108).
+#[test]
+fn a_text_is_looked_for_by_the_culture_of_the_comparer() {
+    let by = |culture: &str| format!("Comparer.FromCulture(\"{culture}\", true)");
+    for (culture, found) in [("tr-TR", "true"), ("az", "true"), ("en-US", "false")] {
+        let by = by(culture);
+        eq(
+            &format!("Text.Contains(\"EV İSTANBUL\", \"istanbul\", {by})"),
+            found,
+        );
+        eq(&format!("Text.StartsWith(\"İSTANBUL\", \"ist\", {by})"), found);
+        eq(&format!("Text.EndsWith(\"EVİ\", \"vi\", {by})"), found);
+    }
+    let tr = by("tr-TR");
+    eq(
+        &format!("Text.PositionOf(\"EV İSTANBUL\", \"istanbul\", Occurrence.First, {tr})"),
+        "3",
+    );
+    eq(&format!("Text.Contains(\"ISPARTA\", \"isparta\", {tr})"), "false");
+    eq(&format!("Text.Contains(\"ISPARTA\", \"ısparta\", {tr})"), "true");
+}
+
+/// A sum of long durations keeps its last ticks, as adding them one by one does (G460).
+#[test]
+fn a_sum_of_durations_is_exact() {
+    let (a, b) = (
+        "#duration(20000, 0, 0, 0.0000001)",
+        "#duration(20000, 0, 0, 0.0000002)",
+    );
+    eq(&format!("List.Sum({{{a}, null, {b}}}) = {a} + {b}"), "true");
+    eq(&format!("List.Sum({{{a}, {b}, -{b}}}) = {a}"), "true");
+}
+
 #[test]
 fn a_culture_comparer_orders_two_values() {
     // the lower case first, where the ordinal order has the upper case first

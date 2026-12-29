@@ -85,6 +85,8 @@ struct Reads {
     redefined: bool,
     /// The relationships its filters go through, and those whose rows without a match it shows.
     links: Vec<usize>,
+    /// The expressions of the measures, functions and calculation items it goes through.
+    through: Vec<String>,
 }
 
 /// A calculated table (`column` empty) or a calculated column.
@@ -468,6 +470,7 @@ impl<'m> Reader<'m> {
                             .is_some_and(|(_, then)| self.names.same_text(&then, &e, None))
                     });
                     out.redefined |= !same;
+                    out.through.push(e.clone());
                     let body = e.split_once("=>").map_or(e.as_str(), |(_, body)| body);
                     stack.push((body.to_string(), at.clone(), row));
                 }
@@ -481,6 +484,7 @@ impl<'m> Reader<'m> {
                             && let Some((t, e, same)) = self.measures.get(&low(&name))
                         {
                             out.redefined |= !same;
+                            out.through.push((*e).to_string());
                             stack.push(((*e).to_string(), Some((*t).to_string()), false));
                         }
                         continue;
@@ -511,6 +515,7 @@ impl<'m> Reader<'m> {
                         })
                     };
                     out.redefined |= self.base.is_some() && !now.iter().all(same);
+                    out.through.extend(now.iter().map(|(n, e)| format!("{n}={e}")));
                     stack.extend(now.into_iter().map(|(_, e)| (e, None, false)));
                 }
             }
@@ -748,6 +753,114 @@ pub(crate) fn readers(m: &SemanticModel, refreshed: &[String]) -> Affected {
         ..Changed::default()
     };
     spread(&reader, changed, &HashSet::new())
+}
+
+/// What the values of each calculated table (no column) and calculated column of `m` come from but the
+/// rows read, as a print that is the same in every build: its expression, those of the measures, functions,
+/// calculated tables and columns it goes through, the queries and columns of the tables it reads (`query`
+/// gives a table's) and the relationships on the way. All names count: one renamed gives another print.
+pub(crate) fn prints(
+    m: &SemanticModel,
+    query: &dyn Fn(&Table) -> String,
+) -> HashMap<(String, Option<String>), u64> {
+    use bicraft_data::store::fingerprint;
+    let print = |parts: &[String]| fingerprint(&parts.iter().map(String::as_str).collect::<Vec<_>>());
+    let calculated = |t: &Table| calculated_table_expression(t).is_some();
+    if !m
+        .tables
+        .iter()
+        .any(|t| calculated(t) || t.columns.iter().any(|c| c.expression.is_some()))
+    {
+        return HashMap::new();
+    }
+    let reader = Reader::new(None, m, &Changes::default());
+    let objects = reader.objects();
+    // what a table read as a whole, or by one of its data columns, is
+    let tables: HashMap<String, String> = m
+        .tables
+        .iter()
+        .map(|t| {
+            let mut parts = vec![low(&t.name), format!("{:?}", date_mark(t))];
+            if !calculated(t) {
+                parts.push(query(t));
+            }
+            for c in t.columns.iter().filter(|c| !c.is_row_number()) {
+                parts.push(c.name.clone());
+                parts.push(c.source_column.clone().unwrap_or_default());
+                parts.push(format!("{:?}", c.data_type));
+            }
+            (low(&t.name), format!("{:016x}", print(&parts)))
+        })
+        .collect();
+    // each object's own part, then the objects it reads
+    let mut own: Vec<u64> = Vec::with_capacity(objects.len());
+    let mut reads: Vec<Vec<usize>> = Vec::with_capacity(objects.len());
+    for o in &objects {
+        let home = low(&o.table.name);
+        let expression = match o.column {
+            Some(c) => c.expression.as_deref(),
+            None => calculated_table_expression(o.table),
+        };
+        let mut parts = vec![
+            home.clone(),
+            o.column
+                .map(|c| format!("{} {:?}", c.name, c.data_type))
+                .unwrap_or_default(),
+            expression.unwrap_or_default().to_string(),
+        ];
+        let mut named: HashSet<&String> = o.reads.tables.iter().chain(&o.reads.rows).collect();
+        named.extend(o.reads.columns.iter().map(|(t, _)| t));
+        named.insert(&home);
+        let mut texts: Vec<String> = o.reads.through.clone();
+        texts.extend(named.iter().filter_map(|t| tables.get(*t)).cloned());
+        texts.extend(
+            o.reads
+                .links
+                .iter()
+                .filter_map(|i| reader.links.all.get(*i))
+                .map(|l| {
+                    let ends = [&l.from.0, &l.from.1, &l.to.0, &l.to.1];
+                    format!("{ends:?} {} {} {}", l.active, l.both, l.blank_row)
+                }),
+        );
+        texts.sort();
+        texts.dedup();
+        parts.extend(texts);
+        own.push(print(&parts));
+        let read = objects.iter().enumerate().filter(|(_, x)| {
+            let table = low(&x.table.name);
+            match x.column {
+                None => named.contains(&table),
+                Some(c) => {
+                    o.reads.tables.contains(&table) || o.reads.columns.contains(&(table, low(&c.name)))
+                }
+            }
+        });
+        reads.push(read.map(|(i, _)| i).collect());
+    }
+    let mut out = HashMap::with_capacity(objects.len());
+    for (i, o) in objects.iter().enumerate() {
+        let mut seen: HashSet<usize> = HashSet::from([i]);
+        let mut stack = vec![i];
+        while let Some(x) = stack.pop() {
+            for r in reads.get(x).into_iter().flatten() {
+                if seen.insert(*r) {
+                    stack.push(*r);
+                }
+            }
+        }
+        let mut all: Vec<String> = seen
+            .iter()
+            .filter(|x| **x != i)
+            .filter_map(|x| own.get(*x))
+            .map(|p| format!("{p:016x}"))
+            .collect();
+        all.sort();
+        all.insert(0, format!("{:016x}", own.get(i).copied().unwrap_or(0)));
+        let key = (low(&o.table.name), o.column.map(|c| low(&c.name)));
+        out.insert(key, print(&all));
+    }
+    out
 }
 
 /// What other values in `columns` (table, column) make stale in `m`, those columns left out.

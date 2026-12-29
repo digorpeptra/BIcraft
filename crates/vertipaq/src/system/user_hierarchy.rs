@@ -107,7 +107,7 @@ pub fn build_user_hierarchy(levels: &[UserHierarchyLevel<'_>]) -> Result<UserHie
             let level = levels.get(l).ok_or(SystemTableError::NoLevels)?;
             let id = level
                 .hierarchy
-                .members
+                .members()
                 .get(pos as usize)
                 .copied()
                 .ok_or(SystemTableError::UnknownMember(pos))?;

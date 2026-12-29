@@ -3,16 +3,18 @@
 "use strict";
 
 import { Prim, TextOpts, dressed, est, inside, line, shownOr, text, unitText } from "./spec";
-import { Axis, Data, Lines, Out, Title, axisDomain, axisOf, fade, PAD, col, fit, labelOf, labelWidth, langIn, legend, legendRow, linesOf, namesOf, num, optColor, optFlag, path, plotBack, rowColor, rowExtra, roomFor, rows, scale, textAt, titleBelow, titleBeside, titleOf, turnedOptions, valueText, xAxis, xGrid, ownText } from "./common";
+import { Axis, Data, Lines, Out, Title, axisDomain, axisOf, fade, PAD, col, fit, labelOf, labelWidth, langIn, legend, legendRow, linesOf, namesOf, num, optColor, optFlag, outlined, path, plotBack, rowColor, rowExtra, roomFor, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, turnedOptions, valueText, xAxis, xGrid, ownText } from "./common";
 import { legendFirst } from "./runtime/legend";
 import { Look, clipTo, color, dot, lineWidth, lookOf, minimal, mix, pushCard, stemWidth, valueLabel } from "./runtime/style";
 import { inked } from "./runtime/contrast";
 import { cut, nothing } from "./runtime/cuts";
 import { shift } from "./runtime/direction";
+import { SCALE, legendIn, nameIn } from "./runtime/room";
+import { LEFT, SEEN, SIDE, View, shiftBar } from "./runtime/scroll";
 import { PLACES, aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
 
+/** Most rows in view, and the least pixels each one takes: the others scroll. A slope chart, whose lines share one room, draws the first of them. */
 export const MAX_ROWS = 200;
-/** The least pixels each row takes: those without room are left out. */
 const LEAST = 3;
 
 /** The roles whose format string writes the values' labels. */
@@ -46,7 +48,7 @@ interface Colors {
 }
 
 class Rows {
-    constructor(public d: Data, public n: number) {}
+    constructor(public d: Data, public n: number, public o: any) {}
     start(i: number): number | null {
         return num(col(this.d, "start", 0), i);
     }
@@ -122,7 +124,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
 function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const prims: Prim[] = [];
     const slopeMode = optFlag(o, "style", "slope", false);
-    const r = new Rows(d, Math.min(rows(d), MAX_ROWS));
+    const r = new Rows(d, slopeMode ? Math.min(rows(d), MAX_ROWS) : rows(d), o);
     if (r.values().length === 0) {
         nothing((out && out.cuts) || [], false);
         return prims;
@@ -131,9 +133,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const c = colorsOf(o, k);
     const tl = textAt(o, "labels", slopeMode ? k.tick : k.value, k.label);
     const labels = shownOr(tl, optFlag(o, "labels", "show", true));
-    const tt: Texts = { l: tl, x: textAt(o, "x", k.name, k.label), y: textAt(o, "y", k.tick, k.text), g: textAt(o, "legend", k.name, k.text), lang: langIn(d), axis: axisOf(o), lines: linesOf(o, k), xt: titleOf(o, "xTitle", "x", k, namesOf(d, ["category"]), false), yt: titleOf(o, "yTitle", "y", k, namesOf(d, VALUES), false), at: placed(legendAt(o), turnedOptions(o, d.locale)), title: optFlag(o, "legend", "showTitle", false) ? legendTitleText(o) : "", first: legendFirst(o ? o.$legendFirst : 0) };
+    const tt: Texts = { l: tl, x: textAt(o, "x", k.name, k.label), y: textAt(o, "y", k.tick, k.text), g: textAt(o, "legend", k.name, k.text), lang: langIn(d), axis: axisOf(o), lines: linesOf(o, k), xt: titleWithin(titleOf(o, "xTitle", "x", k, namesOf(d, ["category"]), false), h), yt: titleWithin(titleOf(o, "yTitle", "y", k, namesOf(d, VALUES), false), h), at: legendIn(placed(legendAt(o), turnedOptions(o, d.locale)), w, h), title: optFlag(o, "legend", "showTitle", false) ? legendTitleText(o) : "", first: legendFirst(o ? o.$legendFirst : 0) };
     if (slopeMode) {
-        cut((out && out.cuts) || [], "Categories not drawn: {0}", rows(d) - r.n);
+        cut((out && out.cuts) || [], LEFT, rows(d) - r.n);
         slope(r, c, k, labels, tt, w, h, prims, out);
     } else {
         dumbbell(r, c, k, labels, tt, w, h, prims, out);
@@ -151,9 +153,10 @@ function unit(r: Rows, i: number, marks: number[], out?: Out): void {
     if (out) {
         const a = r.start(i);
         const b = r.end(i);
+        const at = out.units.length;
         out.units.push({ rows: [i], stats: [a === null ? NaN : a, b === null ? NaN : b] });
         for (const p of marks) {
-            out.hits.push({ unit: i, prim: p });
+            out.hits.push({ unit: at, prim: p });
         }
     }
 }
@@ -165,7 +168,7 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     }
     const hasCat = col(r.d, "category", 0) !== null;
     const showX = hasCat && shownOr(tt.x, true);
-    const showG = shownOr(tt.g, true);
+    const showG = shownOr(tt.g, true) && tt.at !== "";
     // the legend at the left or right takes its column from the plot
     const keys = [r.field("start", "Start"), r.field("end", "End")];
     const side = showG && aside(tt.at) ? sideWidth(tt.title, keys, tt.g.set.size, w) : 0;
@@ -181,10 +184,15 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     if (bottom - top < 8) {
         return;
     }
-    // the rows that have the room to be read; the others are counted
-    r = new Rows(r.d, Math.min(r.n, roomFor(bottom - top, showX ? tt.x.set.size * 0.9 : LEAST)));
-    const rh = (bottom - top) / r.n;
-    cut((out && out.cuts) || [], "Categories not drawn: {0}", rows(r.d) - r.n);
+    // the rows that have the room to be read; the others scroll, or are counted. The scale, the
+    // names' column and the labels' margins are those of every row, in view or not
+    const n = Math.min(r.n, MAX_ROWS, roomFor(bottom - top, showX ? tt.x.set.size * 0.9 : LEAST));
+    const view = new View(r.o, r.n, n, 1);
+    const rh = (bottom - top) / n;
+    view.countIn((out && out.cuts) || [], LEFT, SEEN, tt.lang);
+    const mid = (i: number) => top + rh * (i - view.first + 0.5);
+    // the bar's room, at the right
+    const edge = view.bar ? w - SIDE : w;
     const rad = Math.min(Math.max(rh * 0.3, 2), minimal(k) ? 6 : 7);
     const stem = Math.min(stemWidth(k), rad * 1.2);
     const gap = rad + 4;
@@ -229,8 +237,14 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     const room = (w - 2 * PAD - tt.xt.h - lw) * 0.3;
     const margin = (wd: number) => (labels ? Math.max(base, Math.min(gap + wd + 2, room)) : 0);
     const nameX = PAD + tt.xt.h + lw;
-    const left = nameX + margin(wLo);
-    const right = w - PAD - margin(wHi);
+    let left = nameX + margin(wLo);
+    let right = edge - PAD - margin(wHi);
+    // the dots come before their labels where there is no room for both
+    if (labels && right - left < SCALE) {
+        labels = false;
+        left = nameX + rad;
+        right = edge - PAD - rad;
+    }
     if (right - left < 8) {
         return;
     }
@@ -249,11 +263,11 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     // has room), moved apart where they would overlap (`spreadBoxes`, kept above the axis),
     // those that cannot fit in the plot left out (`fitInside`)
     const loX = nameX;
-    const hiX = w - 2;
+    const hiX = view.bar ? edge - PAD : w - 2;
     const tags: Tag[] = [];
     if (labels) {
-        for (let i = 0; i < r.n; i++) {
-            const y = top + rh * (i + 0.5);
+        for (let i = view.first; i < view.end; i++) {
+            const y = mid(i);
             const [lo, hi] = ends(i);
             const sides: [number | null, string | null, string][] = [[lo, tagTexts[i][0], "w"], [hi, tagTexts[i][1], "e"]];
             for (const [v, s, want] of sides) {
@@ -284,6 +298,17 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     const ys = tags.map((t) => t.y);
     const gapY = ls + 1 + (k.pills ? 6 : 0);
     const lo = Math.min(top + ls / 2, top + rh / 2);
+    // a label over the dots or the line of a row is left out
+    const over = (ty: number, span: number[]) => {
+        for (let i = view.first; i < view.end; i++) {
+            const y = mid(i);
+            const x = [r.start(i), r.end(i)].filter((v) => v !== null).map((v) => xs(v as number));
+            if (Math.abs(y - ty) < ls * 0.35 + stem / 2 && Math.min(...x) - rad < span[1] && Math.max(...x) + rad > span[0]) {
+                return true;
+            }
+        }
+        return false;
+    };
     const at = fitInside(ys, lo, (keep) =>
         spreadBoxes(
             keep.map((i) => ys[i]),
@@ -291,9 +316,9 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
             gapY,
             bottom - ls / 2
         )
-    );
-    for (let i = 0; i < r.n; i++) {
-        const y = top + rh * (i + 0.5);
+    ).map((y, j) => (y !== null && over(y, spans[j]) ? null : y));
+    for (let i = view.first; i < view.end; i++) {
+        const y = mid(i);
         const a = r.start(i);
         const b = r.end(i);
         const marks: number[] = [];
@@ -304,11 +329,11 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
         }
         if (a !== null) {
             dots.push(prims.length);
-            prims.push(inked(dot(k, xs(a), y, rad, rowColor(r.d, "colors.start", i) || c.start, 1), "hollow"));
+            prims.push(inked(outlined(dot(k, xs(a), y, rad, rowColor(r.d, "colors.start", i) || c.start, 1), r.o, k), "hollow"));
         }
         if (b !== null) {
             dots.push(prims.length);
-            prims.push(dot(k, xs(b), y, rad, rowColor(r.d, "colors.end", i) || c.end, 1));
+            prims.push(outlined(dot(k, xs(b), y, rad, rowColor(r.d, "colors.end", i) || c.end, 1), r.o, k));
         }
         for (let j = 0; j < tags.length; j++) {
             const t = tags[j];
@@ -340,6 +365,13 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     }
     titleBelow(prims, k, tt.yt, left, right, h - PAD - (below ? row : 0));
     titleBeside(prims, k, tt.xt, top, bottom);
+    const start = PAD + (rowed && !below ? row : 0);
+    // (a legend at the left has its column moved in below)
+    const by = side > 0 && tt.at === "Left" ? side : 0;
+    const strip = view.down(prims, k, "categories", rh, w, top, bottom, [0, start, w, h - PAD - (below ? row : 0) - start]);
+    if (out) {
+        out.scroll = strip && by > 0 ? shiftBar(strip, by) : strip;
+    }
     if (side > 0 && tt.at === "Left") {
         shift(prims, plot, side);
     }
@@ -443,11 +475,11 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: numbe
     const most = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
     const leftText = (i: number) => {
         const s = r.label("start", i, tt, most);
-        return s === null ? null : `${r.name(i)} ${s}`;
+        return s === null ? null : [r.name(i), s];
     };
     const rightText = (i: number) => {
         const s = r.label("end", i, tt, most);
-        return s === null ? null : `${s} ${r.name(i)}`;
+        return s === null ? null : [r.name(i), s];
     };
     let lw = 0;
     if (labels) {
@@ -455,12 +487,18 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: numbe
         for (let i = 0; i < r.n; i++) {
             for (const s of [leftText(i), rightText(i)]) {
                 if (s !== null) {
-                    texts.push(s);
+                    texts.push(s.join(" "));
                 }
             }
         }
         lw = labelWidth(texts, ls, (w - 2 * PAD) * 0.3);
     }
+    // a row's name and value in the room of a side: the name is cut, never the value
+    const beside = (t: string[], before: boolean) => {
+        const name = nameIn(t[0], ls, lw - 8 - est(t[1], ls) - ls * 0.55);
+        // no room for the value either: a value cut short is another value
+        return name === "" ? (est(t[1], ls) > lw - 4 ? "" : t[1]) : before ? `${name} ${t[1]}` : `${t[1]} ${name}`;
+    };
     const showG = shownOr(tt.g, true);
     const x0 = PAD + Math.max(lw, 4);
     const x1 = w - PAD - Math.max(lw, 4);
@@ -492,10 +530,13 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: numbe
     }
     const heads: [number, string, string][] = [[x0, "start", "Start"], [x1, "end", "End"]];
     for (const [x, role, def] of heads) {
-        const name = clipTo(r.field(role, def), 30);
         const gs = tt.g.set.size;
+        const name = nameIn(clipTo(r.field(role, def), 30), gs, w / 2 - 4);
         if (showG) {
-            prims.push(dressed(text(inside(x, name, gs, w), PAD + 7 + Math.max(gs - k.name, 0) / 2, name, gs, k.text, "middle", 0), tt.g));
+            // each on its own half
+            const half = est(name, gs) / 2;
+            const cx = role === "start" ? Math.min(x, w / 2 - 2 - half) : Math.max(x, w / 2 + 2 + half);
+            prims.push(dressed(text(inside(cx, name, gs, w), PAD + 7 + Math.max(gs - k.name, 0) / 2, name, gs, k.text, "middle", 0), tt.g));
         }
         prims.push(line(x, top, x, bottom, tt.lines.axis, 1));
     }
@@ -511,30 +552,36 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: numbe
         }
         if (a !== null) {
             dots.push(prims.length);
-            prims.push(inked(dot(k, x0, ys(a), dotR, rowColor(r.d, "colors.start", i) || c.start, 1), "hollow"));
+            prims.push(inked(outlined(dot(k, x0, ys(a), dotR, rowColor(r.d, "colors.start", i) || c.start, 1), r.o, k), "hollow"));
             const s = leftText(i);
             const ly = at[0][i];
             if (labels && s !== null && ly !== null) {
-                if (Math.abs(ly - ys(a)) > 1) {
+                const at = beside(s, true);
+                if (Math.abs(ly - ys(a)) > 1 && at !== "") {
                     marks.push(prims.length);
                     prims.push(leader(k, x0, ys(a), dotR, x0 - 8, ly));
                 }
-                marks.push(prims.length);
-                prims.push(dressed(text(x0 - 8, ly, fit(s, lw - 8, ls), ls, k.label, "end", 0), tt.l));
+                if (at !== "") {
+                    marks.push(prims.length);
+                    prims.push(dressed(text(x0 - 8, ly, at, ls, k.label, "end", 0), tt.l));
+                }
             }
         }
         if (b !== null) {
             dots.push(prims.length);
-            prims.push(dot(k, x1, ys(b), dotR, rowColor(r.d, "colors.end", i) || c.end, 1));
+            prims.push(outlined(dot(k, x1, ys(b), dotR, rowColor(r.d, "colors.end", i) || c.end, 1), r.o, k));
             const s = rightText(i);
             const ry = at[1][i];
             if (labels && s !== null && ry !== null) {
-                if (Math.abs(ry - ys(b)) > 1) {
+                const at = beside(s, false);
+                if (Math.abs(ry - ys(b)) > 1 && at !== "") {
                     marks.push(prims.length);
                     prims.push(leader(k, x1, ys(b), dotR, x1 + 8, ry));
                 }
-                marks.push(prims.length);
-                prims.push(dressed(text(x1 + 8, ry, fit(s, lw - 8, ls), ls, k.label, "start", 0), tt.l));
+                if (at !== "") {
+                    marks.push(prims.length);
+                    prims.push(dressed(text(x1 + 8, ry, at, ls, k.label, "start", 0), tt.l));
+                }
             }
         }
         unit(r, i, dots.concat(marks), out);
