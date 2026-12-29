@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use bicraft_report::Visual;
+use bicraft_scan::pool::Once as _;
 use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
@@ -313,6 +314,8 @@ pub const VISUALS: &[Def] = &[
 
 pub(crate) const KIT_TS: &str = include_str!("chart_pack/kit.ts");
 pub(crate) const BASE_TS: &str = include_str!("chart_pack/base.ts");
+/// One spelling for a value two columns share (the Sankey, the organization chart).
+const SPELLINGS_TS: &str = include_str!("chart_pack/spellings.ts");
 /// Moves a drawing larger than its visual (the organization chart's tree).
 const PAN_TS: &str = include_str!("chart_pack/pan.ts");
 pub(crate) const LAYOUTS_TS: &str = include_str!("chart_pack/layouts.ts");
@@ -406,9 +409,15 @@ pub fn sources(d: &Def) -> BTreeMap<String, String> {
     if crate::table_pack::has(d.kind) {
         crate::table_pack::add_sources(&mut s);
     }
+    if matches!(d.kind, "org" | "sankey") {
+        s.insert("src/spellings.ts".to_string(), SPELLINGS_TS.to_string());
+    }
     if d.kind == "org" {
         s.insert("src/pan.ts".to_string(), PAN_TS.to_string());
         crate::table_pack::add_scroll_sources(&mut s);
+    }
+    if d.kind == "gauge" {
+        crate::visual_runtime::add_scroll(&mut s);
     }
     crate::visual_runtime::add_sources(&mut s);
     s
@@ -443,7 +452,7 @@ fn built(d: &Def) -> Result<&'static Built, String> {
     BUILT
         .get(i)
         .ok_or("internal: chart pack index out of range")?
-        .get_or_init(|| {
+        .once(|| {
             let p = project(d)?;
             let out = crate::visual_project::build(&p)?;
             let files = crate::visual_project::package_files(&p, &out.js)?;
@@ -474,6 +483,7 @@ pub fn layout_script() -> Result<String, String> {
     files.insert("src/layouts.ts".to_string(), LAYOUTS_TS.to_string());
     files.insert("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string());
     crate::table_pack::add_scroll_sources(&mut files);
+    crate::visual_runtime::add_scroll(&mut files);
     crate::visual_runtime::add_sources(&mut files);
     bicraft_tsbuild::bundle(&files, "src/layouts.ts").map(|o| o.js)
 }
@@ -751,7 +761,7 @@ fn control_of(ty: &Value) -> Option<&'static str> {
 pub fn pane_cards(d: &Def) -> Value {
     static CARDS: OnceLock<BTreeMap<&'static str, Value>> = OnceLock::new();
     CARDS
-        .get_or_init(|| VISUALS.iter().map(|d| (d.kind, build_cards(d))).collect())
+        .once(|| VISUALS.iter().map(|d| (d.kind, build_cards(d))).collect())
         .get(d.kind)
         .cloned()
         .unwrap_or_else(|| json!([]))

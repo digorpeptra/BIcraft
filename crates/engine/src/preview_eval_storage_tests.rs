@@ -377,7 +377,18 @@ pub(super) fn edge_queries() -> Vec<(String, String)> {
     .collect()
 }
 
+/// The rows of `q`, by the storage engine or by the general evaluator, whose columns are compressed again
+/// afterwards: it unpacks those it reads, and what answers next is asked of them as they were.
 pub(super) fn evaluate(s: &mut Session, q: &str, storage: bool) -> Result<Value, String> {
+    let r = evaluate_kept(s, q, storage);
+    if !storage {
+        crate::preview::compress_again(s);
+    }
+    r
+}
+
+/// [`evaluate`], the columns left as the evaluation leaves them.
+pub(super) fn evaluate_kept(s: &mut Session, q: &str, storage: bool) -> Result<Value, String> {
     super::set_storage_engine(storage);
     // no wall-clock budget: a correctness test must not fail because the machine is busy
     let r = super::query::without_time_budget(|| {
@@ -739,6 +750,7 @@ fn rows_read_by_column_match_the_reference() {
 /// The combinations a table's rows hold, counted from distinct counts the cells share.
 #[test]
 fn combinations_are_counted_from_distinct_counts() {
+    let _evaluator = crate::preview::by_evaluator();
     use super::storage::combined::combined_counts;
     let mut s = star_with(4_000, true, true);
     let count = "COUNTROWS(SUMMARIZE(Ventes, Ventes[ProduitKey], Ventes[Quantite], Ventes[MagasinKey]))";
@@ -807,6 +819,7 @@ fn a_kept_condition_is_the_one_asked() {
 /// chooses among are the same ones, and is made again once the caches are emptied.
 #[test]
 fn a_slicers_condition_is_kept_for_the_next_query() {
+    let _evaluator = crate::preview::by_evaluator();
     use super::pred::conditions_made;
     // (the reference in a session of its own: it does not use what the other one keeps)
     let (mut s, mut apart) = (star_with(4_000, true, true), star_with(4_000, true, true));
@@ -833,10 +846,94 @@ fn a_slicers_condition_is_kept_for_the_next_query() {
     assert_eq!(conditions_made() - before, 1);
 }
 
+/// A deviation of a Currency column of many values is the one of its values taken one by one, by group and in
+/// all, rows without a value and groups of one row among them.
+#[test]
+fn a_deviation_of_currency_is_added_up_by_row() {
+    let mut s = Session::new();
+    s.execute("model.new", &json!({"name": "Amounts"})).unwrap();
+    let of = "SELECTCOLUMNS(GENERATESERIES(1, 6000), \"G\", IF([Value] = 6000, 9, MOD([Value], 5)), \"X\", \
+              IF(MOD([Value], 7) = 0, BLANK(), CONVERT(MOD([Value] * 7919, 50021) / 100 - 90, CURRENCY)))";
+    s.execute("table.import", &json!({"name": "T", "dax": of}))
+        .unwrap();
+    for f in ["STDEV.P", "STDEV.S", "VAR.P", "AVERAGE"] {
+        for q in [
+            format!("EVALUATE SUMMARIZECOLUMNS(T[G], \"d\", {f}(T[X])) ORDER BY T[G]"),
+            format!("EVALUATE ROW(\"d\", {f}(T[X]))"),
+            format!(
+                "EVALUATE SUMMARIZECOLUMNS(T[G], TREATAS({{1, 9}}, T[G]), \"d\", {f}(T[X])) ORDER BY T[G]"
+            ),
+        ] {
+            let want = evaluate(&mut s, &q, false).unwrap();
+            s.execute("dax.clear_cache", &json!({})).unwrap();
+            let got = evaluate(&mut s, &q, true).unwrap();
+            assert_eq!(want["results"][0]["rows"], got["results"][0]["rows"], "{q}");
+        }
+    }
+}
+
+/// The first choice of a slicer that keeps few values is a filter of the scan; another choice makes one scan
+/// grouped by the column, which the choices after it read. Same answers.
+#[test]
+fn a_slicers_first_choice_is_a_filter_and_the_next_ones_share_a_scan() {
+    let _evaluator = crate::preview::by_evaluator();
+    use super::storage::FIRST_CHOICES;
+    let (mut s, mut apart) = (star_with(4_000, true, true), star_with(4_000, true, true));
+    // (fewer cells than ask for a scan of their own)
+    let mut ask = |choice: &str| {
+        let q = format!(
+            "EVALUATE SUMMARIZECOLUMNS(Calendrier[Annee], TREATAS({{{choice}}}, Ventes[ProduitKey]), \
+             \"v\", CALCULATE([CA], KEEPFILTERS(Ventes[Quantite] > 2)))"
+        );
+        let want = evaluate(&mut apart, &q, false).unwrap();
+        let before = FIRST_CHOICES.with(std::cell::Cell::get);
+        let asked = json!({"query": q, "detail": true});
+        let got = s.execute("dax.evaluate", &asked).unwrap();
+        let rows = |v: &Value| v["results"][0]["rows"].clone();
+        assert!(same(&rows(&want), &rows(&got)), "{choice}");
+        let read = got["detail"]["rows_scanned"].as_u64().unwrap();
+        (FIRST_CHOICES.with(std::cell::Cell::get) - before, read)
+    };
+    let (first, _) = ask("1, 2");
+    let (second, read) = ask("3, 5");
+    let (third, reread) = ask("4, 6");
+    assert!(first > 0);
+    assert_eq!((second, third), (0, 0));
+    assert!(read > 0);
+    assert_eq!(reread, 0, "the third choice reads the scan of the second");
+}
+
+/// A range of a slicer on a column is compared with its values where they are stored when no filter around it
+/// reaches its table, and with those that the filters leave when one does. Same answers.
+#[test]
+fn a_range_under_filters_of_other_tables_reads_the_values_where_they_are() {
+    let _evaluator = crate::preview::by_evaluator();
+    use super::pred::ALL_COMPARED;
+    let mut s = star_with(4_000, true, true);
+    let range =
+        "FILTER(KEEPFILTERS(VALUES(Ventes[ClientKey])), AND(Ventes[ClientKey] >= 7, Ventes[ClientKey] < 60))";
+    let mut compared = |q: &str| {
+        let want = evaluate(&mut s, q, false).unwrap();
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        let before = ALL_COMPARED.with(std::cell::Cell::get);
+        let got = evaluate(&mut s, q, true).unwrap();
+        assert!(same(&want, &got), "{q}");
+        ALL_COMPARED.with(std::cell::Cell::get) - before
+    };
+    let v = format!("\"v\", CALCULATE([CA], {range})");
+    // (a table that no relationship leads from)
+    let apart = "TREATAS({1, 2}, Apart[Value])";
+    let of = "DEFINE TABLE Apart = GENERATESERIES(1, 3)";
+    let with = |filter: &str| format!("{of} EVALUATE CALCULATETABLE(ROW({v}), {filter})");
+    assert_eq!(compared(&with(apart)), 1);
+    assert_eq!(compared(&with("Magasin[Region] = \"R1\"")), 0);
+}
+
 /// A column with blanks read from a file has as many values of its own as one without: the shared
 /// scans take it too.
 #[test]
 fn a_blank_in_an_imported_column_leaves_its_values_their_own_keys() {
+    let _evaluator = crate::preview::by_evaluator();
     use super::storage::combined::combined_counts;
     let dir = crate::tempdir::TempDir::new("blank-keys");
     let path = dir.join("m.pbix").display().to_string();
@@ -866,4 +963,118 @@ fn a_blank_in_an_imported_column_leaves_its_values_their_own_keys() {
     let before = combined_counts();
     assert!(same(&reference, &evaluate(&mut s, q, true).unwrap()));
     assert!(combined_counts() > before);
+}
+
+/// A slicer that looks for a piece of text under no filter of its table searches the texts of a part together, from
+/// their file or written out, and those with accents alone: the same rows.
+#[test]
+fn a_text_is_looked_for_in_many_at_once() {
+    use super::pred::SEARCHED_TOGETHER;
+    let dir = crate::tempdir::TempDir::new("slicers-whole");
+    let path = dir.join("m.pbix").display().to_string();
+    let rows: Vec<String> = (0..600)
+        .map(|i| {
+            let code = match i % 9 {
+                0 => "null".to_string(),
+                1 => format!("\"Été-{i}x\""),
+                2 => format!("\"Ж{i}\""),
+                3 => format!("\"１{i}\""),
+                _ => format!("\"Id-{}-{i}aB\"", i * 7 % 600),
+            };
+            let y = match i % 11 {
+                0 => "null".to_string(),
+                _ => (i * 13 % 600).to_string(),
+            };
+            format!("{{{}, {code}, {}.5, {y}}}", i % 5, i * 37 % 600)
+        })
+        .collect();
+    let m = format!(
+        "#table(type table [A = Int64.Type, Code = text, X = number, Y = Int64.Type], {{{}}})",
+        rows.join(", ")
+    );
+    let mut s = Session::new();
+    for (id, p) in [
+        ("model.new", json!({"name": "M", "culture": "en-US"})),
+        ("table.import", json!({"name": "T", "m": m})),
+        ("report.new", json!({})),
+        ("file.save_as", json!({"path": path})),
+        ("file.open", json!({"path": path})),
+    ] {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    // (the texts decoded from their file, then written out, those with accents among them)
+    for written in [false, true] {
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        if written {
+            let st = s.preview.lock();
+            let codes = st.columns.iter().find(|((_, c), _)| c == "code");
+            codes
+                .and_then(|(_, d)| d.as_ref().ok())
+                .unwrap()
+                .values
+                .decoded_often();
+        }
+        let mut asked = |of: &str, holds: &str, outer: &str| {
+            let q = format!(
+                "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(T[A], FILTER(KEEPFILTERS(VALUES(T[{of}])), {holds}), \
+             \"n\", COUNTROWS(T), \"x\", SUM(T[X])){outer})"
+            );
+            let reference = evaluate(&mut s, &q, false).unwrap();
+            let before = SEARCHED_TOGETHER.with(std::cell::Cell::get);
+            let got = evaluate(&mut s, &q, true).unwrap();
+            assert!(same(&reference, &got), "{q}");
+            SEARCHED_TOGETHER.with(std::cell::Cell::get) - before
+        };
+        for holds in [
+            "SEARCH(\"1\", T[Code], 1, 0) >= 1",
+            "SEARCH(\"5AB\", T[Code], 1, 0) > 0",
+            "1 <= SEARCH(\"d-1\", T[Code], 1, 0)",
+            "FIND(\"aB\", T[Code], 1, -1) <> -1 && FIND(\"aB\", T[Code], 1, 0) <> 0",
+            "FIND(\"ab\", T[Code], 1, BLANK()) > 0",
+            "CONTAINSSTRING(T[Code], \"-3\")",
+            "NOT CONTAINSSTRINGEXACT(T[Code], \"-3\")",
+            "SEARCH(\"1\", T[Code], 1, 3) >= 1",
+            "SEARCH(\"1\", T[Code], 1, 0) >= 5",
+            "SEARCH(\"1\", T[Code], 4, 0) >= 1",
+            "SEARCH(\"é\", T[Code], 1, 0) >= 1",
+            "SEARCH(\"\", T[Code], 1, 0) >= 1",
+            "SEARCH(\"1?x\", T[Code], 1, 0) >= 1",
+            "SEARCH(\"1\", T[Code], 1, 0) = 0",
+        ] {
+            asked("Code", holds, "");
+            asked("Code", holds, ", T[A] = 2");
+        }
+        for holds in [
+            "SEARCH(\"17\", T[Code], 1, 0) >= 1",
+            "SEARCH(\"17A\", T[Code], 1, 0) > 0",
+            "0 < FIND(\"17\", T[Code], 1, 0)",
+        ] {
+            assert_eq!(asked("Code", holds, ""), 1, "{holds}");
+        }
+        for holds in [
+            "T[Code] IN {\"id-35-5AB\", \"Id-28-4aB  \", \"ÉTÉ-10X\"}",
+            "T[Code] IN {\"id-35-5AB\", \"Id-28-4aB  \", \"nobody\"}",
+            "T[Code] IN {\"id-35-5AB\", BLANK()}",
+            "T[Code] = \"ID-35-5ab\"",
+            "T[Code] <> \"ID-35-5ab\"",
+            "T[Code] == \"\"",
+            "T[Code] <> \"été-1x\"",
+        ] {
+            asked("Code", holds, "");
+            asked("Code", holds, ", T[A] IN {0, 4}");
+        }
+        for (of, holds) in [
+            ("X", "AND(T[X] >= 20.5, T[X] < 300)"),
+            ("X", "T[X] > 17"),
+            ("Y", "AND(T[Y] >= 20, T[Y] < 300)"),
+            ("Y", "T[Y] < 100"),
+        ] {
+            asked(of, holds, "");
+            asked(of, holds, ", T[A] IN {1, 3}");
+        }
+        let st = s.preview.lock();
+        let codes = st.columns.iter().find(|((_, c), _)| c == "code");
+        let codes = codes.and_then(|(_, d)| d.as_ref().ok()).unwrap();
+        assert_eq!(codes.values.texts_kept(), written);
+    }
 }

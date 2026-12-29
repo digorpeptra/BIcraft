@@ -1,5 +1,5 @@
 //! The render context (theme, culture, model formats), each visual's format and its data set:
-//! the snapshot's evaluated rows, or deterministic made-up values when there are none. Ported
+//! the snapshot's evaluated rows, and nothing when there are none. Ported
 //! from the live viewer (`crates/view/src/page.html`: `renderCtx`, `visFormat`, `dataset`,
 //! `chartData`).
 
@@ -16,9 +16,6 @@ use crate::fonts::FontBook;
 use crate::places::Meaning;
 
 pub const PT: f32 = 4.0 / 3.0;
-/// The viewer's placeholder phase range (kept as written there, not 2π).
-#[allow(clippy::approx_constant)]
-const PHASE_SPAN: f64 = 6.28;
 
 /// The data colours of the snapshot's report theme `t` (`report.theme`), in series order: the
 /// theme's own, else the classic palette for a report without a theme collection (as Desktop
@@ -1437,7 +1434,7 @@ fn formats(
 
 #[derive(Debug, Clone, Default)]
 pub struct Dataset {
-    pub fake: bool,
+    /// No field, or no values for them.
     pub empty: bool,
     pub cols: Vec<Col>,
     pub rows: Vec<Vec<Value>>,
@@ -1449,8 +1446,6 @@ pub struct Dataset {
     pub unformatted_values: Option<String>,
     /// Filters were ignored (the reason).
     pub note: Option<String>,
-    /// Why the values are made up.
-    pub reason: Option<String>,
     /// The engine's total row (one cell per column, evaluated in the grand-total filter
     /// context); `None`: the renderer adds the additive columns up.
     pub totals: Option<Vec<Value>>,
@@ -1648,7 +1643,7 @@ fn err_rows(d: &Value) -> Vec<ErrRows> {
         arr(x)
             .iter()
             .take(MAX_ROWS)
-            .map(|n| fin(n).map(|n| n.clamp(-1e15, 1e15)))
+            .map(|n| fin(n).map(|n| n.clamp(-MOST_DRAWN, MOST_DRAWN)))
             .collect()
     };
     arr(get(d, "error_bars"))
@@ -1892,7 +1887,7 @@ pub fn fields_left(v: &Value) -> usize {
         .count()
 }
 
-pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
+pub fn dataset(v: &Value, ctx: &Ctx<'_>) -> Dataset {
     let fields: Vec<Value> = arr(get(v, "fields"))
         .iter()
         .filter(|f| f.is_object())
@@ -1979,14 +1974,12 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                     .filter(|r| !r.is_empty())
                     .map(|r| clip(r, 600)),
                 legend: Vec::new(),
-                fake: false,
                 empty: false,
                 cols,
                 rows,
                 truncated: get(d, "truncated") == &Value::Bool(true),
                 styles,
                 note,
-                reason: None,
                 totals: get(d, "totals").as_array().cloned(),
                 unformatted: Some(sk(d, "formatting_ignored_reason"))
                     .filter(|r| !r.is_empty())
@@ -2045,30 +2038,11 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
             return ds;
         }
     }
-    if fields.is_empty() {
-        return Dataset {
-            empty: true,
-            ..Dataset::default()
-        };
+    // no values: none is made up ([`crate::without`] says why)
+    Dataset {
+        empty: true,
+        ..Dataset::default()
     }
-    let why = if d.is_object() {
-        let mut parts = vec![if sk(d, "status").is_empty() {
-            "?".to_string()
-        } else {
-            sk(d, "status").to_string()
-        }];
-        let r = clip(sk(d, "reason"), 400);
-        if !r.is_empty() {
-            parts.push(r);
-        }
-        parts.join(": ")
-    } else {
-        "no data in the snapshot".to_string()
-    };
-    let mut ds = fake_data(v, kind, &fields, ctx);
-    ds.fake = true;
-    ds.reason = Some(format!("made-up values: {why}"));
-    ds
 }
 
 /// `ds` without the columns `hidden` flags (their cells, totals, subtotals, styles, highlights
@@ -2144,201 +2118,6 @@ fn drop_hidden(ds: &mut Dataset, hidden: &[bool]) {
             Some(l)
         })
         .collect();
-}
-
-// --- placeholder values (the viewer's deterministic PRNG) ------------------------------------
-
-fn hash32(s: &str) -> u32 {
-    let mut x: u32 = 2_166_136_261;
-    for c in s.encode_utf16() {
-        x ^= u32::from(c);
-        x = x.wrapping_mul(16_777_619);
-    }
-    x
-}
-
-/// mulberry32, seeded like the viewer.
-struct Rng(u32);
-impl Rng {
-    fn new(seed: &str) -> Rng {
-        let h = hash32(seed);
-        Rng(if h == 0 { 1 } else { h })
-    }
-    fn next(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x6D2B_79F5);
-        let a = self.0;
-        let mut t = (a ^ (a >> 15)).wrapping_mul(1 | a);
-        t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t)) ^ t;
-        f64::from(t ^ (t >> 14)) / 4_294_967_296.0
-    }
-}
-
-fn domain_size(kind: &str, rc: Rc) -> usize {
-    if rc == Rc::Leg || rc == Rc::Col {
-        return 3;
-    }
-    match kind {
-        "line" | "area" | "combo" | "comboS" | "kpi" => 12,
-        "pie" | "donut" => 5,
-        "table" => 10,
-        "matrix" => 4,
-        "slicer" | "slicerList" | "slicerTiles" | "slicerText" => 6,
-        "multiRow" => 3,
-        "card" | "cardNew" | "gauge" => 1,
-        _ => 6,
-    }
-}
-
-fn fake_domain(c: &Col, n: usize, ctx: &Ctx<'_>) -> Vec<Value> {
-    let nm = c.name.to_lowercase();
-    let t = c.typ.to_lowercase();
-    (0..n)
-        .map(|i| {
-            if t.contains("date") || t.contains("time") {
-                Value::from(format!("2025-{:02}-01", i % 12 + 1))
-            } else if ["année", "annee", "year", "jahr", "año", "anno"]
-                .iter()
-                .any(|k| nm.contains(k))
-            {
-                Value::from(2026 - n as i64 + i as i64)
-            } else if c.is_num_type() {
-                Value::from(i as i64 + 1)
-            } else if t.contains("bool") {
-                Value::from(i % 2 == 0)
-            } else if ["mois", "month", "monat", "mes"].iter().any(|k| nm.contains(k)) {
-                Value::from(month_name(i, &ctx.loc))
-            } else {
-                let letter = char::from(b'A' + (i % 26) as u8);
-                let suffix = if i >= 26 {
-                    (i / 26).to_string()
-                } else {
-                    String::new()
-                };
-                Value::from(format!("{} {letter}{suffix}", clip(&c.name, 14)))
-            }
-        })
-        .collect()
-}
-
-const ZIP: [&str; 6] = [
-    "table",
-    "slicer",
-    "slicerList",
-    "slicerTiles",
-    "slicerText",
-    "multiRow",
-];
-
-fn fake_data(v: &Value, kind: &str, fields: &[Value], ctx: &Ctx<'_>) -> Dataset {
-    let seed = if sk(v, "name").is_empty() {
-        if sk(v, "type").is_empty() {
-            "visual"
-        } else {
-            sk(v, "type")
-        }
-    } else {
-        sk(v, "name")
-    };
-    let mut rng = Rng::new(seed);
-    let cols: Vec<Col> = fields.iter().map(|f| field_col(f, ctx)).collect();
-    let is_n: Vec<bool> = cols.iter().map(Col::is_num_type).collect();
-    let dims: Vec<usize> = cols
-        .iter()
-        .zip(&is_n)
-        .map(|(c, n)| if *n { 0 } else { domain_size(kind, c.rc) })
-        .collect();
-    let domains: Vec<Vec<Value>> = cols
-        .iter()
-        .zip(&dims)
-        .map(|(c, d)| fake_domain(c, *d, ctx))
-        .collect();
-    const BASES: [f64; 7] = [
-        900.0,
-        4200.0,
-        12500.0,
-        86000.0,
-        240_000.0,
-        1_350_000.0,
-        4_700_000.0,
-    ];
-    let bases: Vec<f64> = cols
-        .iter()
-        .map(|c| {
-            if fmt_parts(&c.fmt).pct {
-                0.15 + rng.next() * 0.5
-            } else {
-                BASES.get((rng.next() * 7.0) as usize).copied().unwrap_or(900.0)
-            }
-        })
-        .collect();
-    let phases: Vec<f64> = cols.iter().map(|_| rng.next() * PHASE_SPAN).collect();
-    let dim_idx: Vec<usize> = (0..cols.len())
-        .filter(|i| !is_n.get(*i).copied().unwrap_or(true))
-        .collect();
-    let mut combos: Vec<Vec<usize>> = vec![Vec::new()];
-    if !dim_idx.is_empty() && ZIP.contains(&kind) {
-        let m = dim_idx
-            .iter()
-            .map(|i| dims.get(*i).copied().unwrap_or(1))
-            .max()
-            .unwrap_or(1);
-        combos = (0..m)
-            .map(|r| {
-                dim_idx
-                    .iter()
-                    .map(|i| r % dims.get(*i).copied().unwrap_or(1).max(1))
-                    .collect()
-            })
-            .collect();
-    } else {
-        for i in &dim_idx {
-            let mut next = Vec::new();
-            for c in &combos {
-                for k in 0..dims.get(*i).copied().unwrap_or(0) {
-                    if next.len() >= 240 {
-                        break;
-                    }
-                    let mut c2 = c.clone();
-                    c2.push(k);
-                    next.push(c2);
-                }
-            }
-            combos = next;
-        }
-    }
-    let rows = combos
-        .iter()
-        .enumerate()
-        .map(|(r, c)| {
-            cols.iter()
-                .enumerate()
-                .map(|(i, col)| {
-                    if !is_n.get(i).copied().unwrap_or(false) {
-                        let pos = dim_idx.iter().position(|d| *d == i).unwrap_or(0);
-                        let k = c.get(pos).copied().unwrap_or(0);
-                        return domains
-                            .get(i)
-                            .and_then(|d| d.get(k))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                    }
-                    let base = bases.get(i).copied().unwrap_or(1.0);
-                    let ph = phases.get(i).copied().unwrap_or(0.0);
-                    let x = base * (0.62 + 0.25 * (r as f64 * 0.7 + ph).sin() + 0.22 * rng.next());
-                    if fmt_parts(&col.fmt).pct {
-                        Value::from((x * 1000.0).round() / 1000.0)
-                    } else {
-                        Value::from(x.round())
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    Dataset {
-        cols,
-        rows,
-        ..Dataset::default()
-    }
 }
 
 // --- visual format ---------------------------------------------------------------------------
@@ -3092,12 +2871,15 @@ pub(crate) fn series_left(ds: &Dataset) -> usize {
     n.saturating_sub(MAX_SERIES)
 }
 
+/// The largest value a chart draws: far past any amount, and near enough for the arithmetic of an axis.
+const MOST_DRAWN: f64 = 1e21;
+
 fn add_to(a: &mut Vec<Option<f64>>, i: usize, x: &Value) {
     if a.len() <= i {
         a.resize(i + 1, None);
     }
     if let (Some(x), Some(slot)) = (fin(x), a.get_mut(i)) {
-        *slot = Some(slot.unwrap_or(0.0) + x.clamp(-1e15, 1e15));
+        *slot = Some(slot.unwrap_or(0.0) + x.clamp(-MOST_DRAWN, MOST_DRAWN));
     }
 }
 
@@ -3105,14 +2887,8 @@ fn add_to(a: &mut Vec<Option<f64>>, i: usize, x: &Value) {
 /// categories read past the snapshot's (`data.categories`, #35) gives those it holds and, blank
 /// and without values, those not read yet around the reader's position, not every one of the
 /// whole result ([`ChartData::among`]).
-pub fn chart_data(
-    ds: &Dataset,
-    ctx: &Ctx<'_>,
-    f: Option<&Fmt>,
-    sort_desc: bool,
-    max_cats: usize,
-) -> ChartData {
-    chart_data_of(ds, ctx, f, sort_desc, max_cats, ds.cats.as_ref())
+pub fn chart_data(ds: &Dataset, ctx: &Ctx<'_>, f: Option<&Fmt>, max_cats: usize) -> ChartData {
+    chart_data_of(ds, ctx, f, max_cats, ds.cats.as_ref())
 }
 
 /// [`chart_data`] with the categories of window `window` placed among all of them; `None`: the
@@ -3121,7 +2897,6 @@ pub(crate) fn chart_data_of(
     ds: &Dataset,
     ctx: &Ctx<'_>,
     f: Option<&Fmt>,
-    sort_desc: bool,
     max_cats: usize,
     window: Option<&CatWindow>,
 ) -> ChartData {
@@ -3466,60 +3241,6 @@ pub(crate) fn chart_data_of(
             s.hvals.get_or_insert_with(Vec::new).resize(n, None);
         }
     }
-    // Desktop sorts text categories by the measure, descending; dates and numbers keep their order.
-    if sort_desc
-        && ds.fake
-        && ci.is_some_and(|i| !isn(i) && !cols.get(i).is_some_and(Col::is_date))
-        && !series.is_empty()
-        && n > 1
-    {
-        let weight = |i: usize| -> f64 {
-            if li.is_some() {
-                series
-                    .iter()
-                    .map(|s| s.vals.get(i).copied().flatten().unwrap_or(0.0))
-                    .sum()
-            } else {
-                series
-                    .first()
-                    .and_then(|s| s.vals.get(i).copied().flatten())
-                    .unwrap_or(0.0)
-            }
-        };
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|a, b| {
-            weight(*b)
-                .partial_cmp(&weight(*a))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.cmp(b))
-        });
-        cd.cats = order.iter().filter_map(|i| cd.cats.get(*i).cloned()).collect();
-        cd.raw = order.iter().filter_map(|i| cd.raw.get(*i).cloned()).collect();
-        if !cd.raw_more.is_empty() {
-            cd.raw_more = order
-                .iter()
-                .filter_map(|i| cd.raw_more.get(*i).cloned())
-                .collect();
-        }
-        for s in &mut series {
-            s.vals = order.iter().map(|i| s.vals.get(*i).copied().flatten()).collect();
-            if !s.pts.is_empty() {
-                s.pts = order.iter().map(|i| s.pts.get(*i).copied().flatten()).collect();
-            }
-            if !s.fmts.is_empty() {
-                s.fmts = order.iter().map(|i| s.fmts.get(*i).cloned().flatten()).collect();
-            }
-            if !s.lpts.is_empty() {
-                s.lpts = order.iter().map(|i| s.lpts.get(*i).copied().flatten()).collect();
-            }
-            if !s.err.is_empty() {
-                s.err = order
-                    .iter()
-                    .map(|i| s.err.get(*i).copied().unwrap_or((None, None)))
-                    .collect();
-            }
-        }
-    }
     let colors = f.map(|f| &f.colors);
     let m = series.len();
     for (i, s) in series.iter_mut().enumerate() {
@@ -3594,16 +3315,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn rng_matches_the_viewer() {
-        // mulberry32 seeded with FNV-1a("visual"), as in page.html
-        let mut r = Rng::new("visual");
-        let a = r.next();
-        assert!((0.0..1.0).contains(&a));
-        let mut r2 = Rng::new("visual");
-        assert_eq!(a, r2.next());
-    }
-
-    #[test]
     fn chart_data_groups_by_legend() {
         let fonts = FontBook::bundled_only();
         let snap = json!({});
@@ -3613,8 +3324,8 @@ mod tests {
                         {"name": "Leg", "role": "Series", "data_type": "string"},
                         {"name": "Val", "role": "Y", "kind": "measure"}],
             "rows": [["a", "x", 1], ["a", "y", 2], ["b", "x", 3]]}});
-        let ds = dataset(&v, "col", &ctx);
-        let cd = chart_data(&ds, &ctx, None, true, 60);
+        let ds = dataset(&v, &ctx);
+        let cd = chart_data(&ds, &ctx, None, 60);
         assert_eq!(cd.cats, vec!["a", "b"]);
         assert_eq!(cd.series.len(), 2);
         assert_eq!(cd.series[0].vals, vec![Some(1.0), Some(3.0)]);
@@ -3638,7 +3349,7 @@ mod tests {
                             {"name": "Leg", "role": "Series", "data_type": "string"},
                             {"name": "Val", "role": "Y", "kind": "measure"}],
                 "rows": [["a", "coté", 1], ["a", "côte", 2], ["b", "cote", 3]]}});
-            let cd = chart_data(&dataset(&v, "col", &ctx), &ctx, None, true, 60);
+            let cd = chart_data(&dataset(&v, &ctx), &ctx, None, 60);
             let got: Vec<&str> = cd.series.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(got, want, "{culture:?}");
         }
@@ -3656,28 +3367,15 @@ mod tests {
                         {"name": "Run", "role": "Y", "kind": "visual_calculation"}],
             "rows": [["a", 1, 1], ["b", 3, 4]],
             "totals": [null, 4, 4]}});
-        let ds = dataset(&v, "col", &ctx);
+        let ds = dataset(&v, &ctx);
         assert_eq!(ds.cols.len(), 2);
         assert_eq!(
             ds.rows,
             vec![vec![json!("a"), json!(1)], vec![json!("b"), json!(4)]]
         );
         assert_eq!(ds.totals, Some(vec![Value::Null, json!(4)]));
-        let cd = chart_data(&ds, &ctx, None, true, 60);
+        let cd = chart_data(&ds, &ctx, None, 60);
         assert_eq!(cd.series.len(), 1);
         assert_eq!(cd.series[0].vals, vec![Some(1.0), Some(4.0)]);
-    }
-
-    #[test]
-    fn fake_data_is_deterministic() {
-        let fonts = FontBook::bundled_only();
-        let snap = json!({});
-        let ctx = Ctx::new(&snap, &fonts, None);
-        let v = json!({"name": "abc", "fields": [{"role": "Category", "kind": "column", "name": "Region"},
-                                                 {"role": "Y", "kind": "measure", "name": "Sales"}]});
-        let a = dataset(&v, "col", &ctx);
-        let b = dataset(&v, "col", &ctx);
-        assert!(a.fake && a.rows.len() == 6);
-        assert_eq!(a.rows, b.rows);
     }
 }

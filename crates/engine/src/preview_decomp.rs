@@ -23,6 +23,7 @@ use bicraft_vertipaq::system::TextStorage;
 use serde_json::{Map, Value, json};
 
 use super::filters::{self, Cond, Item, Operand, Val};
+use super::said::Lacks;
 use super::{Ctx, Fail, Plan, Query, data_type_name, finish_data, format, grid, whole};
 
 /// Most levels shown (Desktop takes one per Explain-by field).
@@ -309,19 +310,28 @@ fn sub_visual(v: &Visual, fields: Vec<FieldBinding>) -> Visual {
     d
 }
 
+/// The data of a tree one of whose questions fails, as of any other visual.
+fn failed(f: Fail) -> Value {
+    match f {
+        Fail::Unsupported(r) => super::status("unsupported", r),
+        Fail::Miss(m) => super::miss_json(m),
+        Fail::Dax(e) => e.json(),
+    }
+}
+
 /// The rows (`data.rows` JSON) of `v` under `filters`.
 fn run(
     ctx: &mut Ctx<'_>,
     v: &Visual,
     filters: &[Item],
     plan: &Plan,
-) -> Result<(Vec<Value>, usize, Vec<String>), String> {
+) -> Result<(Vec<Value>, usize, Vec<String>), Fail> {
     let q = Query {
         filters,
         extra: &[],
         conditions: false,
     };
-    let grid = grid(ctx, v, &q).map_err(Fail::reason)?;
+    let grid = grid(ctx, v, &q)?;
     let level_plan = Plan {
         items: filters.to_vec(),
         values: plan.values.clone(),
@@ -412,9 +422,9 @@ fn level_nodes(
     analyze: usize,
     filters: &[Item],
     plan: &Plan,
-) -> Result<LevelRows, String> {
+) -> Result<LevelRows, Fail> {
     let (Some(f), Some(m)) = (v.fields.get(field), v.fields.get(analyze)) else {
-        return Err("a level names no field of the visual".into());
+        return super::unsupported("a level names no field of the visual");
     };
     let tips = tooltip_fields(v);
     let mut fields = vec![f.clone(), m.clone()];
@@ -508,7 +518,7 @@ pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<Str
                         .cloned()
                         .unwrap_or(Value::Null)
                 }
-                Err(r) => return super::status("unsupported", r),
+                Err(f) => return failed(f),
             }
         }
         None => Value::Null,
@@ -548,23 +558,24 @@ pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<Str
                         notes.extend(n);
                         Some((f, nodes, total, tips))
                     }
-                    Err(r) => return super::status("unsupported", r),
+                    Err(f) => return failed(f),
                 }
             }
             Some(ai) => {
                 let mut best: Option<(f64, usize, Members, usize, Tips)> = None;
-                for f in spec
-                    .explain
-                    .iter()
-                    .copied()
-                    .filter(|f| !used.contains(f) && !later.contains(f))
-                    .take(MAX_CANDIDATES)
-                {
+                let fields = spec.explain.iter().copied();
+                let mut fields = fields.filter(|f| !used.contains(f) && !later.contains(f));
+                for f in fields.by_ref().take(MAX_CANDIDATES) {
                     let (nodes, total, n, tips) = match level_nodes(ctx, v, f, analyze, &filters, plan) {
                         Ok(x) => x,
-                        Err(r) => return super::status("unsupported", r),
+                        Err(f) => return failed(f),
                     };
                     notes.extend(n);
+                    if total > nodes.len() {
+                        let read = nodes.len();
+                        let why = format!("an AI split compares the first {read} of {total} members");
+                        ctx.st.note_lack(Lacks::Calculations, why);
+                    }
                     let Some((_, x)) = score(&nodes, ai, relative) else {
                         continue;
                     };
@@ -578,6 +589,10 @@ pub(super) fn compute(ctx: &mut Ctx<'_>, v: &Visual, plan: &Plan, notes: Vec<Str
                     if better {
                         best = Some((x, f, nodes, total, tips));
                     }
+                }
+                if fields.next().is_some() {
+                    let why = format!("an AI split compares {MAX_CANDIDATES} fields at most");
+                    ctx.st.note_lack(Lacks::Calculations, why);
                 }
                 best.map(|(_, f, nodes, total, tips)| (f, nodes, total, tips))
             }
@@ -697,8 +712,13 @@ fn to_json(
     o.insert("columns".into(), Value::Array(columns));
     let n = rows.len();
     o.insert("rows".into(), Value::Array(rows));
-    o.insert("truncated".into(), json!(false));
-    o.insert("total_rows".into(), json!(n));
+    // the members past a level's most: the tree says how many rows it draws of how many
+    let left = levels
+        .iter()
+        .map(|l| l.total.saturating_sub(l.nodes.len()))
+        .fold(0, usize::saturating_add);
+    o.insert("truncated".into(), json!(left > 0));
+    o.insert("total_rows".into(), json!(n.saturating_add(left)));
     o.insert(
         "decomp".into(),
         json!({"analyze": analyze, "root": root, "levels": levels_json, "shift": shift, "options": options(v)}),

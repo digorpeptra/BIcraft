@@ -1063,6 +1063,7 @@ impl Worker<'_> {
         Value::Record(Rc::new(Record {
             names: Rc::clone(self.names.get_or_insert_with(shared)),
             view_error: false,
+            ty: None,
             values,
         }))
     }
@@ -1772,11 +1773,15 @@ pub(crate) fn fields_read(f: &Value, t: &Table) -> Option<Vec<bool>> {
 fn fields_of(e: &Expr, param: &str, t: &Table, used: &mut [bool]) -> bool {
     let mut all = |xs: Vec<&Expr>| xs.into_iter().all(|x| fields_of(x, param, t, used));
     match e {
-        Expr::Field(of, name, _) if matches!(&**of, Expr::Ident(p) if **p == *param) => {
-            if let Some(u) = t.index(name).and_then(|i| used.get_mut(i)) {
-                *u = true;
+        Expr::Field(of, name, opt) if matches!(&**of, Expr::Ident(p) if **p == *param) => {
+            match t.index(name).and_then(|i| used.get_mut(i)) {
+                Some(u) => {
+                    *u = true;
+                    true
+                }
+                // the error of a missing field holds the whole record
+                None => *opt,
             }
-            true
         }
         Expr::Ident(name) | Expr::Inclusive(name) => **name != *param && !name.starts_with('#'),
         Expr::Const(_) | Expr::NotImplemented | Expr::StepCycle => true,
@@ -1802,6 +1807,7 @@ pub(crate) fn row_of(t: &Table, names: &Rc<Vec<Rc<str>>>, used: Option<&[bool]>,
     Value::Record(Rc::new(Record {
         names: Rc::clone(names),
         view_error: false,
+        ty: None,
         values: t.rows.row_of(row, used),
     }))
 }

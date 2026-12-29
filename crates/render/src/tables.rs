@@ -1915,7 +1915,7 @@ fn expand_button(cv: &mut Canvas, x: f32, cy: f32, s: f32, open: bool, color: Rg
 
 fn additive(c: &Col, ds: &Dataset) -> bool {
     !ds.truncated
-        && if ds.fake || c.kind == "measure" {
+        && if c.kind == "measure" {
             !fmt_parts(&c.fmt).pct
         } else {
             c.kind == "aggregation"
@@ -1977,10 +1977,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
         .map(|(i, c)| is_n.get(i).copied().unwrap_or(false) && additive(c, ds))
         .collect();
     // the engine's total row (evaluated like Desktop's, not added up) when it has one
-    let engine_total = ds
-        .totals
-        .as_ref()
-        .filter(|t| !ds.fake && t.iter().any(|x| !x.is_null()));
+    let engine_total = ds.totals.as_ref().filter(|t| t.iter().any(|x| !x.is_null()));
     let total: Option<Vec<Cell>> = if let Some(t) = engine_total {
         (rows.len() > 1).then(|| {
             cols.iter()
@@ -2026,11 +2023,11 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
     lay.rows = ds.total_rows;
     lay.over = ds.over;
     lay.offset = ds.offset;
-    lay.further = ctx.reads_further() && !ds.fake;
+    lay.further = ctx.reads_further();
     lay.first = ctx.scrolled_to();
     lay.first_col = ctx.scrolled_across();
     // a row is a point: its grouping columns (the selected rows stay, the others fade)
-    if !ds.fake && ctx.ix.on() {
+    if ctx.ix.on() {
         lay.row_hits = rows
             .iter()
             .take(MAX_GRID_ROWS)
@@ -2613,7 +2610,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     let row_label = |d: usize| lvl_label(&ds.row_level_totals, d, &opt.row_label);
     let col_label = |d: usize| lvl_label(&ds.col_level_totals, d, &opt.col_label);
     let cube = Cube::new(ds, &r_i, &c_i, &v_i, (nr, nc));
-    let engine = !ds.subtotals.is_empty() && !ds.fake;
+    let engine = !ds.subtotals.is_empty();
     let n_v = v_i.len().max(1);
     let col_cf = |vi: Option<&usize>| vi.and_then(|i| cols.get(*i)).map(|c| c.cf());
     // column member paths per depth, ascending; a window of the body rows (#35) holds the leaves
@@ -2879,7 +2876,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         && f.drill.get("can_down").and_then(Value::as_bool) == Some(true);
     // each value cell is a data point: its row members' and column members' values (a subtotal
     // cell holds fewer of them, the grand total's none of the rows')
-    let ix_on = !ds.fake && ctx.ix.on();
+    let ix_on = ctx.ix.on();
     let field_name = |i: &usize| cols.get(*i).map(|c| c.name.clone()).unwrap_or_default();
     let hits_of = |p: &[Value], cells: &[Cell], vc: &[usize]| -> Vec<CellHit> {
         if !ix_on {
@@ -3079,7 +3076,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     {
         lay.rows = Some(w.all);
         lay.offset = ds.offset;
-        lay.further = ctx.reads_further() && !ds.fake;
+        lay.further = ctx.reads_further();
     }
     // Fluent 2: the grid under the visual's Filter button (Desktop 2.161.732.0)
     if ctx.fluent2 && !ctx.classic {

@@ -7,6 +7,7 @@
 //! caller chooses the points from the evaluated rows as before.
 //! Role: cap row visual (fast-path)
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use bicraft_report::Visual;
 use bicraft_vertipaq::CellValue;
 use serde_json::{Map, Value, json};
 
+use super::store::Values;
 use super::{
     Agg, Ctx, Eval, Fail, Field, GROUP_BLOCK, Grid, HIDDEN, Kind, Leaf, LeafRead, LeafValue, Miss, Out,
     Query, Total, add_row, cell_json, compare, eval, fill_codes, model_table, order_spec, unsupported,
@@ -43,7 +45,8 @@ pub(super) struct Shape<'s> {
 /// the reason recorded in the query detail. `row_reader`: what reads every row after the
 /// evaluation, so that every row must be evaluated.
 pub(super) fn first(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>, row_reader: Option<&str>) -> Option<Grid> {
-    if !ctx.limits.reduce || !super::reduce_by_codes() {
+    // (by blocks, the points are chosen from the evaluated rows, held as columns)
+    if !ctx.limits.reduce || !super::reduce_by_codes() || super::general::by_blocks() {
         return None;
     }
     let why = match row_reader {
@@ -90,15 +93,25 @@ fn point_y(o: &Out) -> Option<f64> {
         Out::Cell(CellValue::Int(n)) => Some(*n as f64),
         Out::Cell(CellValue::Real(x)) => x.is_finite().then_some(*x),
         Out::Cell(CellValue::Decimal(n)) => Some(*n as f64 / 10_000.0),
+        Out::Large(_) => super::out_num(o),
         Out::Blank | Out::Cell(_) | Out::Wrong(_) => None,
     }
 }
 
 /// A grouping column's value of code `c`, as the evaluated rows hold it.
-fn cell_of(values: &[CellValue], c: usize) -> Out {
-    match values.get(c) {
-        None | Some(CellValue::Null) => Out::Blank,
-        Some(v) => Out::Cell(v.clone()),
+fn cell_of(values: Option<&Values>, c: usize) -> Out {
+    match value_at(values, c).into_owned() {
+        CellValue::Null => Out::Blank,
+        v => Out::Cell(v),
+    }
+}
+
+/// The value of code `c`: the text where it was read, else among the values written out.
+fn value_at(values: Option<&Values>, c: usize) -> Cow<'_, CellValue> {
+    match values {
+        Some(v) if v.in_place() => v.cell(c),
+        Some(v) => v.get(c).map_or(Cow::Owned(CellValue::Null), Cow::Borrowed),
+        None => Cow::Owned(CellValue::Null),
     }
 }
 
@@ -107,8 +120,8 @@ struct Coded<'a> {
     /// Each row's axis and legend codes, in the visual's order.
     rows: Vec<(u32, u32)>,
     /// The axis' and the legend's data columns and values.
-    axis: (usize, &'a [CellValue]),
-    legend: Option<(usize, &'a [CellValue])>,
+    axis: (usize, &'a Values),
+    legend: Option<(usize, &'a Values)>,
     /// The data column of each point, and every slot's points.
     points: &'a [usize],
     ys: &'a [Option<f64>],
@@ -117,12 +130,12 @@ struct Coded<'a> {
 }
 
 impl Coded<'_> {
-    /// The stored value of a grouping cell; `None` for a point's.
-    fn stored(&self, row: usize, column: usize) -> Option<&CellValue> {
+    /// The values of a grouping cell's column and its code; `None` for a point's.
+    fn stored(&self, row: usize, column: usize) -> Option<(&Values, usize)> {
         let (c, s) = self.rows.get(row)?;
         match self.legend {
-            _ if column == self.axis.0 => self.axis.1.get(*c as usize),
-            Some((l, values)) if column == l => values.get(*s as usize),
+            _ if column == self.axis.0 => Some((self.axis.1, *c as usize)),
+            Some((l, values)) if column == l => Some((values, *s as usize)),
             _ => None,
         }
     }
@@ -145,13 +158,16 @@ impl Rows for Coded<'_> {
 
     fn cell(&self, row: usize, column: usize) -> Cell<'_> {
         match self.stored(row, column) {
-            Some(v) => super::analytics::line_cell(v),
+            Some((values, code)) => super::analytics::line_text(values, code),
             None => self.point(row, column).map_or(Cell::Blank, Cell::Num),
         }
     }
 
     fn value(&self, row: usize, column: usize) -> Value {
-        self.stored(row, column).map_or(Value::Null, cell_json)
+        let stored = self.stored(row, column);
+        stored.map_or(Value::Null, |(values, code)| {
+            cell_json(&value_at(Some(values), code))
+        })
     }
 }
 
@@ -485,14 +501,14 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
     }
 
     // the legend's values, each told apart as its JSON text is, in their order
-    let svalues: &[CellValue] = sdata.as_ref().map_or(&[], |d| &d.values);
+    let svalues: Option<&Values> = sdata.as_ref().map(|d| &d.values);
     let mut series: Vec<usize> = (0..scard)
         .filter(|s| ser_here.get(*s).copied().unwrap_or(false))
         .collect();
     if sdata.is_some() {
         let mut seen = HashSet::new();
         for s in &series {
-            if !seen.insert(svalues.get(*s).map_or(Value::Null, cell_json).to_string()) {
+            if !seen.insert(cell_json(&value_at(svalues, *s)).to_string()) {
                 return unsupported("two legend values written alike");
             }
         }
@@ -689,7 +705,7 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
         let coded = Coded {
             rows,
             axis: (ci, &cdata.values),
-            legend: li.map(|li| (li, svalues)),
+            legend: li.zip(svalues),
             points: &point_cols,
             ys: &ys,
             cards: ccard,
@@ -698,7 +714,7 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
     });
 
     // the rows of the categories kept (the caller sorts them)
-    let cvalues = &cdata.values;
+    let cvalues = Some(&cdata.values);
     let mut rows: Vec<Vec<Out>> = Vec::new();
     for (_, c) in &order {
         if !keep_cat.get(*c).copied().unwrap_or(false) {
@@ -730,7 +746,7 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
             let firsts: Vec<Value> = first_rows
                 .iter()
                 .take(crate::visual_rows::MAX_WINDOW)
-                .map(|s| svalues.get(*s).map_or(Value::Null, cell_json))
+                .map(|s| cell_json(&value_at(svalues, *s)))
                 .collect();
             m.insert("series".into(), Value::Array(firsts));
         }

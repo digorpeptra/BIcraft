@@ -78,7 +78,7 @@ use serde_json::{Value, json};
 
 use super::logins::Login;
 use super::ops::Reopen;
-use super::readview::{Served, Target, ViewError, Views, identity_key};
+use super::readview::{Served, Target, ViewError, Views, Way, identity_key};
 use super::{Done, Reject, State, Workspace, public_base, unauthorized};
 
 /// The login cookie's name.
@@ -2123,7 +2123,7 @@ fn on_view<R>(
         }
         Some(DocView::Read(spec)) => {
             let target = Target::File(spec.clone());
-            return state.with_read_view(id, dir, &target, false, |s, served| f(s.get(), served));
+            return state.with_read_view(id, dir, &target, Way::Shared, |s, served| f(s.get(), served));
         }
         None => {}
     }
@@ -2133,7 +2133,7 @@ fn on_view<R>(
             .with_editor(id, dir, |s| f(s, &served))
             .map(|r| (r, Served::Editor))
     } else {
-        state.with_read_view(id, dir, &target_of(views, caller), false, |s, served| {
+        state.with_read_view(id, dir, &target_of(views, caller), Way::Shared, |s, served| {
             f(s.get(), served)
         })
     }
@@ -3253,7 +3253,7 @@ fn new_doc_view(
         // a reader reads the saved file: load it now (the shared copy), so a bad file says so
         let target = Target::File(spec.clone());
         let (summary, _) = state
-            .with_read_view(id, dir, &target, false, |s, _| {
+            .with_read_view(id, dir, &target, Way::Shared, |s, _| {
                 s.get().execute_shared("model.summary", &json!({}), None)
             })
             .map_err(|e| view_error(state, e))?;

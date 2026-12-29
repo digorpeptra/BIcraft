@@ -32,6 +32,7 @@ Producers may add fields; consumers ignore unknown fields. All names are as in t
   "dax_queries": { "generation": 3, "tabs": [ { "name": "Query 1", "text": "EVALUATE …" } ], "default_tab": "Query 1" | null,
                    "saved_in": "project|session" },
   "last_command": { "id": "visual.add", "ok": true, "error": null, "at_ms": 1760363000000 },  // "dry": true after a preview or a check
+  "as_of": 46022,  // only when `view.set_as_of` set a day in the place of today: its serial number (a Gantt's today line)
   "model": null | {
     "name": "Sales", "culture": "fr-FR", "ignore_privacy_levels": false,
     "currency_format": "#,##0.00\" €\";-#,##0.00\" €\"",  // what the format string `Currency` stands for in the culture
@@ -73,6 +74,11 @@ Producers may add fields; consumers ignore unknown fields. All names are as in t
   }
 }
 ```
+
+`last_state: {"keep": true}` is there in a window that keeps what the report last showed (`view.kept`,
+[storage-engine.md](storage-engine.md#the-last-state-of-a-report-cratesenginesrcpreview_lastrs-2026-12-27-g936)). A visual's `data.kept: true` says that its rows
+are those an earlier session kept, `bound_kept: true` that its measure-bound values are: a later snapshot has them evaluated.
+Only `SnapshotLimits::last_state` brings them.
 
 `validation.pending` is true, and `model` and `report` null, when the snapshot leaves the checks to a
 later one (`SnapshotLimits::validate`: the desktop app shows a file's first page before it checks
@@ -158,8 +164,12 @@ reads as doubles: `[row, column, "digits"]` each, `null` for the row of `data.to
   aggregate the bound aggregations and the measures BIcraft can evaluate. Values are JSON
   numbers, strings, booleans or null; dates are ISO 8601 strings. Rows are capped (truncated
   sets `truncated`). `unavailable` = the session has no table data (e.g. a PBIP without cache, a
-  PBIT); `unsupported` = a measure or visual BIcraft cannot evaluate yet. The viewer falls back
-  to a labelled placeholder rendering whenever `status` ≠ `ok`.
+  PBIT); `unsupported` = a measure or visual BIcraft cannot evaluate yet. `error` = the question
+  failed; `pending` = not read yet, as is `data: null` on a visual with fields. Whatever draws the
+  snapshot shows no value then, and says why from `data.cause` (absent where only `reason` tells):
+  `reading`, `paused`, `no_data`, `memory`, `time`, `cancelled`, `roles`, `field`, `source`,
+  `unsupported` or `fault`, worded by `ui.strings.cause_<code>` (`crates/engine/src/preview_no_values.rs`,
+  `crates/render/src/without.rs`).
 - `data_state` (every visual): `{"state": "ok | no_rows | blank_values | partial_blank |
   not_bound | not_evaluated", "rows": 3, "value_cells": 3, "blank_cells": 0}`, what `data`
   holds, independent of the UI language; the counts only when there is a dataset. Same rules
@@ -184,7 +194,9 @@ Colors resolve literals and `ThemeDataColor` (`ColorId` 0 = background, 1 = fore
 **Data.** Computed for visuals with at least one field (others: `data: null`).
 - Fields: a column groups; an aggregation (`Sum`, `Avg`, `Min`, `Max`, `Count` = distinct,
   `CountNonNull`, `Median`, `StandardDeviation`, `Variance`) and a measure produce values.
-- Which evaluator (since 2026-11-25, G70): a visual with a value field goes to the general
+- Which evaluator: since 2026-12-28 the values are computed by the plan by blocks
+  ([batch-evaluation.md](batch-evaluation.md)), every cell at once; `BICRAFT_BATCH=0` asks the general evaluator told below, whose
+  answers are the same. What follows says which cells are asked for (since 2026-11-25, G70): a visual with a value field goes to the general
   evaluator below first, whose aggregations the storage engine answers (`docs/storage-engine.md`:
   one grouped scan over the columns' codes serves every cell, as for `dax.evaluate`); the fast
   path below runs only when the general evaluator cannot (more than 20 000 groups, the work it
@@ -395,7 +407,14 @@ bottom, 2 top), evaluated in the other filters, ties at the N-th value kept, bla
   literals or fields, a measure the evaluator does not support) is skipped and named in
   `filters_ignored_reason` with `filters_ignored: true`; when the filters make the evaluation
   unsupported, the visual's unfiltered data is returned with that flag (never when the
-  evaluation was stopped by its time cap: that stop is reported instead).
+  evaluation was stopped by its time cap, nor when one of the filters chooses a calculation item, without which
+  the measures are others: `status` is then `unsupported`, with the reason; G1108).
+- `past_currency`: the names of the values that hold an amount past the largest Currency (922,337,203,685,477.5807), when some do: they are the true
+  amounts, where Power BI Desktop shows others ([dax-functions.md](formats/dax-functions.md#past-the-largest-amount)). `warnings` says it in words, one sentence a name.
+- `cut_short` (2026-12-29, absent when nothing is missing): what the answer lacks for want of time, rows or memory, `[{what, why}]`, each `what` once:
+  `order` (the rows are not in the order asked), `totals`, `shares` ("Show value as": the values are given), `items` (without data, or the blank one),
+  `sparklines`, `calculations`, `highlight`; `why` in English. The renderer and the page say it under the visual
+  ([drawing-limits.md](drawing-limits.md#what-was-cut-short)); `visual.rows` gives it too. A key influencers `estimate` has it as well.
 - The result cache key includes a hash of the filter sources (and today's date when a relative
   date is used).
 
@@ -921,7 +940,7 @@ session's UI language, so the viewer and the PNG renderer only draw it.
   "Select all", "All", "Multiple selections", the relative-date slicer's "Last", "Next",
   "This", "Months", "Days", "Week", "Select", a line telling that no filter is active, and a
   prompt on an empty visual. BIcraft draws its own wording for those two prompts
-  (`no_filters_applied` and `empty_visual` in `ui.strings`). Tooltips list "field label  value" rows (a pie adds the
+  (`no_filters_applied` and `empty_visual` in `ui.strings`; why a visual draws nothing: `no_values`, `no_values_above_zero`, `no_items`, `no_room`; the badges of a picture: `badge_preview`, `badge_filters`). Tooltips list "field label  value" rows (a pie adds the
   share: "60 521,95 (6,65%)"). The values of an implicit "Standard deviation of" / "Variance of"
   are the population forms (STDEV.P / VAR.P), which the engine now computes. de, es, it, nl, pt,
   ja remain unverified.
@@ -1727,7 +1746,10 @@ Object-level security (2026-11-19): a table or column that every chosen role hid
 fails with "cannot find table 'T' (object-level security)" or "cannot find column 'T'[C]
 (object-level security)", so a visual or measure that uses it shows that error. Roles that
 filter rows and roles that secure objects chosen together fail every read, as the engine refuses
-that mix at query time (docs/formats/model-objects.md, "Object-level security").
+that mix at query time (docs/formats/model-objects.md, "Object-level security"). Since
+2026-12-29 a column hidden by one role in a table hidden by the other is hidden from who holds both; a
+table is read without its hidden columns, instead of being refused; and a relationship by a hidden key
+filters, though nothing reads the key (G1080).
 
 These rules were checked against Analysis Services on 2026-12-02 (Power BI Desktop
 2.160.1151.0, `crates/engine/tests/dax_rls`, [dax-oracle.md](dax-oracle.md) "Row-level

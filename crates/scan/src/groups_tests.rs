@@ -92,7 +92,7 @@ fn check_combined(columns: &[Column], keep: &[bool]) {
 }
 
 #[test]
-fn combinations_are_numbered_in_the_order_of_their_codes() {
+pub(super) fn combinations_are_numbered_in_the_order_of_their_codes() {
     for case in 0..12u64 {
         let r = |k: u64| splitmix(case * 31 + k);
         // (past 128 Ki rows the ranges go to the workers)
@@ -115,14 +115,54 @@ fn combinations_are_numbered_in_the_order_of_their_codes() {
     }
 }
 
+/// One to three rows kept of columns whose combinations need all 64 bits, the greatest of them held.
+#[test]
+fn a_few_combinations_past_63_bits_are_found() {
+    for (columns, card) in [(6, 1_500u32), (4, 60_000)] {
+        for n in 1..=5u32 {
+            let codes: Vec<u32> = (0..n).map(|i| card - 1 - i).collect();
+            let of: Column = (codes, None, card as usize);
+            check_combined(&vec![of; columns], &vec![true; n as usize]);
+        }
+    }
+}
+
 #[test]
 fn columns_past_64_bits_are_not_numbered() {
     let big = u32::MAX as usize;
     assert!(Combined::fits(&[big, big]));
     assert!(Combined::fits(&[1 << 20, 1 << 11, 1 << 20, 1 << 11]));
     assert!(!Combined::fits(&[big, big, 2]));
-    // (each half has to fit in 32 bits)
-    assert!(!Combined::fits(&[1 << 20, 1 << 20, 1 << 20]));
+    // (no cut in two halves of 32 bits: three numbers read them)
+    assert!(Combined::fits(&[1 << 20, 1 << 20, 1 << 20]));
+    assert!(!Combined::fits(&[1 << 22, 1 << 22, 1 << 22]));
+    assert!(!Combined::fits(&[1 << 33, 2]));
+}
+
+#[test]
+fn columns_of_many_values_that_no_two_halves_hold_are_numbered_alike() {
+    // (told to have far more codes than the rows meet, as the names and birthdays of millions of members)
+    let cards: [&[usize]; 4] = [
+        &[1 << 20, 1 << 20, 1 << 20],
+        &[100_000, 2_500_000, 30_000],
+        &[4_096, 4_096, 4_096, 4_096, 4_096],
+        &[2, 1 << 20, 9_000, 1 << 20, 500],
+    ];
+    for (case, cards) in (0u64..).zip(cards) {
+        assert_eq!(super::combined::halves(cards), None);
+        let r = |k: u64| splitmix(case * 91 + k);
+        let n = [150_000usize, 900][(case % 2) as usize];
+        let columns: Vec<Column> = (0u64..)
+            .zip(cards)
+            .map(|(c, card)| (codes(r(c), n, *card as u32, c == 1, case == 2), None, *card))
+            .collect();
+        for out_of in [1, 2, 40] {
+            let keep: Vec<bool> = (0..n as u64)
+                .map(|i| splitmix(i ^ r(9)).is_multiple_of(out_of))
+                .collect();
+            check_combined(&columns, &keep);
+        }
+    }
 }
 
 #[test]
@@ -173,7 +213,7 @@ fn double_sums_by_many_groups_have_the_bits_of_the_ordered_scan() {
         for threads in [1, 3, 8] {
             set_threads(Some(threads));
             // (all the rows at once, then two morsels and one at a time)
-            for step in [n, 2 * MORSEL, MORSEL] {
+            for step in [n, 2 * MORSEL.get(), MORSEL.get()] {
                 let got = ordered::by_windows(&sel, &key, Col::Plain(&vals), &per_code, step).unwrap();
                 assert_eq!(got.counts, want.counts);
                 for (g, x) in got.sums.iter().enumerate() {
@@ -237,7 +277,15 @@ fn groups_edges_micro() {
             "doubles by {groups}: a sink per morsel {ordered:.0?} ms, by ranges {ranged:.0} ms; integers {whole:.0} ms"
         );
     }
-    for (a, b, c) in [(100_000u32, 2_000u32, 1u32), (400_000, 2_000, 1_826), (12, 60, 1)] {
+    for (a, b, c) in [
+        (100_000u32, 2_000u32, 1u32),
+        (400_000, 2_000, 1_826),
+        (12, 60, 1),
+        (430, 507, 1),
+        (2_000, 5_000, 1),
+        (10_000, 3_000, 1),
+        (10_000, 7_000, 1),
+    ] {
         let cols = [
             codes(1, n, a, false, false),
             codes(2, n, b, false, false),
@@ -262,7 +310,7 @@ fn groups_edges_micro() {
 
 /// The states of several workers, large enough to be folded by all of them, are the state of one.
 #[test]
-fn large_states_are_those_of_one_worker() {
+pub(super) fn large_states_are_those_of_one_worker() {
     let rows = 700_000usize;
     let mut r = 11u64;
     let mut next = |n: usize| {
@@ -320,7 +368,7 @@ fn large_states_are_those_of_one_worker() {
 /// The counts of a column whose segments are long, packed or in runs, do not depend on who counts
 /// them.
 #[test]
-fn counts_by_pieces_are_the_counts_of_the_rows() {
+pub(super) fn counts_by_pieces_are_the_counts_of_the_rows() {
     // (runs of 1 to 40 rows: long ones and stretches of short ones)
     let codes: Vec<u32> = (0..700_000u32).map(|i| (i / (1 + i / 1000 % 40)) % 300).collect();
     let mut want = vec![0u64; 300];
@@ -333,7 +381,7 @@ fn counts_by_pieces_are_the_counts_of_the_rows() {
 
 /// Rows put together by group, in windows or all at once, reach a sink as those of a plain scan do.
 #[test]
-fn routed_rows_are_those_of_a_plain_scan() {
+pub(super) fn routed_rows_are_those_of_a_plain_scan() {
     let n = 300_000;
     let (a, b, v) = (
         codes(1, n, 5_000, true, false),
@@ -374,7 +422,7 @@ fn routed_rows_are_those_of_a_plain_scan() {
 #[test]
 fn a_filtered_scan_is_not_partitioned_for_the_rows_it_drops() {
     set_threads(Some(4));
-    let (rows, bytes) = (1 << 21, RANGED_MIN_BYTES - 1);
+    let (rows, bytes) = (1 << 21, RANGED_MIN_BYTES.get() - 1);
     let keep = [true];
     let all = Selection::all(rows);
     let some = Selection {

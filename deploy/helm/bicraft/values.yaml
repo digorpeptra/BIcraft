@@ -57,9 +57,9 @@ persistence:
 # Model size: an admin setting per workspace (docs/beyond-ram.md, docs/kubernetes.md "Sizing").
 model:
   # BICRAFT_MEMORY_LIMIT, in MiB: the process-wide ceiling of what BIcraft reserves. The pod's
-  # memory limit is this plus 64 MiB (the measured base margin). 0: the server takes three quarters
-  # of the memory the pod gets (a server always has a limit; docs/server-mode.md, "Caps").
-  memoryLimitMiB: 1984
+  # memory limit is this, half of it and 256 MiB (measured with several askers at once). 0: the server
+  # takes two thirds of the memory the pod gets but for 256 MiB (a server always has a limit; docs/server-mode.md, "Caps").
+  memoryLimitMiB: 1152
   # BICRAFT_MEMORY_BUDGET in MiB (decoded columns kept; spill beyond). 0: half of the limit.
   memoryBudgetMiB: 0
   # Memory request in MiB. 0: equal to the pod limit (Guaranteed QoS when the CPU matches too).

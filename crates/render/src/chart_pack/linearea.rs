@@ -21,6 +21,7 @@ use super::{
 };
 use crate::inks::Ink;
 use crate::look::{dim, mix, text_w};
+use crate::room;
 use crate::spec::{
     Domain, Prim, TextOpts, civil_from_days, date_text, domain, dressed, fmt_fixed, inside, local_num,
     parse_iso, r2, tick_decimals, unit_text,
@@ -334,6 +335,8 @@ enum Kind {
     Category,
 }
 
+/// The least width of a visual whose series are named at their lines' ends.
+const ENDS: f64 = 150.0;
 /// The width a category's name is given at least, in its text size: some 14 letters.
 const LONG_NAME: f64 = 7.7;
 
@@ -568,10 +571,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     );
     let font_size = tl.set.size;
     let show_labels = label_mode != "none" && tl.shown(true);
-    let end_labels = opt_bool(o, "endLabels", true);
+    // the names at the lines' ends leave most of a narrow visual to the lines: the legend names them there
+    let end_labels = opt_bool(o, "endLabels", true) && w >= ENDS;
     let tg = text_in(input, "legend", k.name, k.label);
     let show_legend = tg.shown(opt_bool(o, "showLegend", true));
-    let place = legend_place(input, "Top");
+    let place = legend_place(input, "Top", w, h);
     let legend_top = place != "Bottom";
     let lg_title = legend_title(input, 1);
     let tx = text_in(input, "x", k.tick, k.text);
@@ -580,7 +584,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let txt = text_in(input, "xTitle", k.tick, k.text);
     let tyt = text_in(input, "yTitle", k.tick, k.text);
     let titled = |t: &TextOpts, f: &[usize]| {
-        if t.shown(false) {
+        if t.shown(false) && room::titled(h) {
             names_of(input, f)
         } else {
             String::new()
@@ -643,7 +647,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     k.push_card(&mut out.prims, w, h);
     let mut top = PAD;
     // the legend at the left or right takes its column from the plot
-    let listed = named && !end_labels && show_legend;
+    let listed = named && !end_labels && show_legend && !place.is_empty();
     let side = if listed {
         let size = (w, h);
         legend_aside(
@@ -708,7 +712,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     let x0 = PAD + lw.max(10.0) + 6.0;
     // the end labels' room
-    let ends: Vec<String> = series.iter().map(|s| fit(s, tg.set.size, 110.0)).collect();
+    let ends: Vec<String> = series
+        .iter()
+        .map(|s| room::name(s, tg.set.size, 110f64.min(w * 0.3)))
+        .collect();
     let mut end_w: f64 = 0.0;
     if named && end_labels && show_legend {
         for s in &ends {
@@ -777,10 +784,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // grid, y ticks, x ticks
     plot_back(p, o, x0, y0, x1 - x0, y1 - y0);
     let axis = axis_ink(o, &k);
-    for (t, l) in yd.ticks.iter().zip(&y_labels) {
+    let every_y = room::ticks(&yd, y1 - y0, ty.set.size);
+    for (i, (t, l)) in yd.ticks.iter().zip(&y_labels).enumerate() {
         let yy = sy(*t);
         grid_line(p, o, &k, x0, yy, x1, yy);
-        if show_y {
+        if show_y && i % every_y == 0 {
             p.push(dressed(
                 text(x0 - 4.0, yy, l.clone(), ty.set.size, k.text, "end"),
                 &ty,
@@ -835,7 +843,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         let s = if kind == Kind::Category {
             let long = (LONG_NAME * tx.set.size).max(room * every as f64 - 4.0);
-            fit(l, tx.set.size, long.min(x1 - x0).max(0.0))
+            room::name(l, tx.set.size, long.min(x1 - x0).max(0.0))
         } else {
             l.clone()
         };
@@ -844,7 +852,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         // (the first name, moved inside the visual, can reach the second)
         let (mid, half) = (inside(*x, &s, tx.set.size, w), est(&s, tx.set.size) / 2.0);
-        if mid - half < end {
+        if mid - half < end + 2.0 {
             continue;
         }
         end = mid + half;
@@ -1204,6 +1212,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // point, or is left out
     if show_labels {
         let mut boxes: Vec<[f64; 4]> = Vec::new();
+        // the lines' ends: no label lies over another line's
+        let dots: Vec<(usize, [f64; 4])> = pts
+            .iter()
+            .enumerate()
+            .filter_map(|(si, l)| {
+                let i = l.iter().rposition(|q| q.v.is_some())?;
+                let (x, y) = (*xs_of(si).get(i)?, sy(l.get(i)?.v?));
+                Some((si, [x - 2.0, y - 2.0, x + 2.0, y + 2.0]))
+            })
+            .collect();
         for (si, l) in pts.iter().enumerate() {
             let (mut last, mut lo2, mut hi2): (Option<usize>, Option<usize>, Option<usize>) =
                 (None, None, None);
@@ -1260,13 +1278,20 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 let half = est(&s, font_size) / 2.0 + if k.pills { 5.0 } else { 0.0 };
                 // clear of the names at the lines' ends
                 let edge = if end_w > 0.0 { x1 + 3.0 } else { w };
-                let x = xs_of(si).get(i).copied().unwrap_or(x0).min(edge - half).max(half);
+                let from = if show_y { x0 - 3.0 } else { 0.0 };
+                let x = xs_of(si)
+                    .get(i)
+                    .copied()
+                    .unwrap_or(x0)
+                    .min(edge - half)
+                    .max(from + half);
                 let tall = font_size / 2.0 + if k.pills { 3.0 } else { 0.0 };
                 let away = 7.0 + tall - 5.0;
                 let free = |side: char| {
                     let y = sy(top) + if side == 'n' { -away } else { away };
                     let b = [x - half, y - tall, x + half, y + tall];
-                    let clear = !boxes.iter().any(|q| super::scatter::meets(&b, q));
+                    let clear = !boxes.iter().any(|q| super::scatter::meets(&b, q))
+                        && !dots.iter().any(|(o, q)| *o != si && super::scatter::meets(&b, q));
                     (clear && (side == 'n' || b[3] <= y1)).then_some((side, b))
                 };
                 let Some((side, b)) = free(side).or_else(|| free(if side == 'n' { 's' } else { 'n' })) else {

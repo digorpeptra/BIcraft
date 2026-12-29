@@ -17,7 +17,7 @@
 //!   filter that keeps blanks keeps the facts whose key matches no row;
 //! - a filter that reads another table sees it unsecured;
 //! - each table's filter spreads through the relationships on its own, never back into its own
-//!   table, and the spreads intersect;
+//!   table, nor back across the relationship it came by, and the spreads intersect;
 //! - a one-to-one relationship carries the filter both ways whatever its
 //!   `securityFilteringBehavior`; a row without a partner goes with the other side's blank row;
 //! - a table no role restricts keeps its blank row as stored; a restricted one when some role
@@ -88,6 +88,9 @@ struct SecRel {
     /// One-to-one: each side filters the other, whatever the security filtering direction
     /// (Desktop 2.160), and the rows without a partner go with the other side's blank row.
     one_to_one: bool,
+    /// The to side has one row a key: it has a blank row for the rows without a match. The table of many owners has none, and a role
+    /// on it keeps the rows that match those it keeps, as a filter does (Microsoft Learn, "Model relationships", "Limited relationships").
+    to_one: bool,
 }
 
 /// What the selected roles keep: lower-cased table name → rows kept, for every table some
@@ -143,6 +146,7 @@ pub(in crate::preview) fn secured_rows(ctx: &mut Ctx<'_>, roles: &[&Role]) -> Re
                     .as_deref()
                     .is_some_and(|c| c.eq_ignore_ascii_case("one"))
                     && one(r.to_cardinality.as_deref()),
+                to_one: one(r.to_cardinality.as_deref()),
             });
         }
     }
@@ -288,6 +292,9 @@ fn row_filter(
     }
     let expr = expr.ok_or("the filter does not parse")?;
     let out = kept_rows(eng, t, &expr, start)?;
+    if let Some(blank) = eng.blank_row_by_plan(t, &expr) {
+        return Ok((out, blank.and_then(|v| truth(&v)).unwrap_or(false)));
+    }
     let fc = FCtx::default();
     let env = Env::new();
     let cols: Vec<TCol> = eng.value_cols(t).into_iter().map(TCol::of).collect();
@@ -333,6 +340,11 @@ fn kept_rows(eng: &mut Engine<'_, '_>, t: TabId, expr: &Expr, start: Instant) ->
         return tests::kept_rows(eng, t, expr);
     }
     let n = eng.rows(t).map_err(fail_text)?;
+    if let Some(made) = eng.rows_by_plan(t, expr, None) {
+        stopped(eng, start)?;
+        let truths = made.map_err(fail_text)?.each(truth);
+        return truths.map_err(|(row, f)| format!("row {}: {}", row.saturating_add(1), fail_text(f)));
+    }
     let mut kept = vec![true; n];
     let mut conds = Vec::new();
     conjuncts(expr, &mut conds);
@@ -383,7 +395,9 @@ fn condition(
     if by_value && (datas.len() < 2 || combos <= MAX_COMBOS) {
         return of_values(eng, t, cond, &s, &datas, kept.len());
     }
-    eng.fact_rows_where(t, cond, &s)
+    // (the last is the blank row's)
+    let rows = eng.fact_rows_where(t, cond, &s)?;
+    Ok(rows.map(|m| m.split_last().map_or_else(Vec::new, |(_, own)| own.to_vec())))
 }
 
 /// The rows, of the `n` of table `t`, whose values in the columns `datas` make `cond` hold: it is
@@ -708,16 +722,19 @@ fn propagate(
     start: Instant,
 ) -> Result<(), String> {
     // per table, how often what it keeps changed; per relationship and way, that of the table it
-    // was last crossed from (crossed again from the same rows it narrows nothing)
+    // was last crossed from (crossed again from the same rows it narrows nothing), what it changed there itself left out:
+    // a filter does not go back the way it came. Back across a one-to-one relationship it would take away the rows without a
+    // partner that it has just kept, for the partner's blank row went with those it has not (Desktop 2.161.851.0).
     let mut versions = vec![1usize; masks.len()];
     let mut crossed = vec![(0usize, 0usize); rels.len()];
+    let mut caused = vec![(0usize, 0usize); rels.len()];
     for _ in 0..MAX_ROUNDS {
         stopped(eng, start)?;
         let mut changed = false;
         let restricted = |masks: &[Option<Vec<bool>>], blanks: &Blanks, t: usize| {
             masks.get(t).is_some_and(Option::is_some) || !blanks.shown(t) || !blanks.reach(t)
         };
-        for (r, last) in rels.iter().zip(&mut crossed) {
+        for ((r, last), caused) in rels.iter().zip(&mut crossed).zip(&mut caused) {
             // the one side filters the many side, then back
             for down in [true, false] {
                 if !(down || r.both || r.one_to_one) {
@@ -728,15 +745,24 @@ fn propagate(
                 } else {
                     (r.from_t, r.to_t)
                 };
-                let now = versions.get(src).copied().unwrap_or(0);
+                // (what the relationship changed in the table it is crossed from, and in the other)
+                let (own, other) = if down {
+                    (&caused.1, &mut caused.0)
+                } else {
+                    (&caused.0, &mut caused.1)
+                };
+                let now = versions.get(src).copied().unwrap_or(0).saturating_sub(*own);
                 let last = if down { &mut last.0 } else { &mut last.1 };
-                if dst == origin || *last == now || !restricted(masks, blanks, src) {
+                // (nothing but itself has narrowed it: its version is the first)
+                let back = *own > 0 && now <= 1 && src != origin;
+                if dst == origin || back || *last == now || !restricted(masks, blanks, src) {
                     continue;
                 }
                 *last = now;
                 let (m, shown, reach) = cross(eng, masks, blanks, r, down)?;
                 if narrow(masks, dst, m) | blanks.narrow(dst, shown, reach) {
                     changed = true;
+                    *other = other.saturating_add(1);
                     if let Some(v) = versions.get_mut(dst) {
                         *v = v.saturating_add(1);
                     }
@@ -787,7 +813,7 @@ fn narrow(masks: &mut [Option<Vec<bool>>], t: usize, m: Vec<bool>) -> bool {
 /// The rows of one end of `r` related to the kept rows of the other, and whether its blank row
 /// stays (shown, reached; [`Blanks`]): of the from table when `down` (from the to side), else of
 /// the to table. A many-side row whose key matches no row of the other side goes with that
-/// side's reached blank row. The to side's blank row, filtered from the many side, is reached
+/// side's reached blank row, and so does the blank row of the many side, of a table between two others. The to side's blank row, filtered from the many side, is reached
 /// when a kept row matches nothing and shown when such a row's key is blank (with one role: when
 /// reached). Across a one-to-one relationship each blank row follows the other's, and a row
 /// without a partner goes with the other's shown blank row (Desktop 2.160).
@@ -810,7 +836,7 @@ fn cross(
     let kept = |t: usize| masks.get(t).and_then(Option::as_deref);
     if down {
         let (shown, reach) = (blanks.shown(r.to_t), blanks.reach(r.to_t));
-        let blank = if r.one_to_one { shown } else { reach };
+        let blank = if r.one_to_one { shown } else { reach && r.to_one };
         let ok = codes_held(&to, kept(r.to_t))?;
         let allowed: Vec<bool> = (0..from.values.len())
             .map(|c| match partner(c) {
@@ -819,11 +845,12 @@ fn cross(
             })
             .collect();
         let m = rows_of_codes(&from, &allowed);
-        // a one-to-one's blank row follows the other side's; a many side has none
+        // a one-to-one's blank row follows the other side's; so does that of a many side (a snowflake: the facts without a product
+        // are without a range too), whose key is blank
         if r.one_to_one {
             Ok((m, shown, reach))
         } else {
-            Ok((m, true, true))
+            Ok((m, blank, blank))
         }
     } else {
         // the to codes a from code of `held` goes with

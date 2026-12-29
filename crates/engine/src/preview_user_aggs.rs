@@ -1013,6 +1013,11 @@ pub(super) fn compute(
     if listed && !p.swaps.is_empty() && !v.fields.iter().any(|b| replaced(&b.field)) {
         return Some(miss(st, vec![LISTED.into()]));
     }
+    // (nor do the values of a measure that filters them say what is listed, G355)
+    let column = |f: &FieldRef| matches!(f, FieldRef::Column { .. });
+    if v.fields.iter().all(|b| column(&b.field)) && !super::plan(applied).values.is_empty() {
+        return Some(miss(st, vec![LISTED.into()]));
+    }
     let hit = rewrite(model, &aggs, v, applied, &read, &p, listed && p.swaps.is_empty())?;
     let mut iso = dq::isolated(st);
     iso.dq_model = Some(Arc::new(hit.model));

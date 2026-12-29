@@ -52,7 +52,7 @@ en lecture seule. État au 2026-10-26 (étape 1, réservée aux agents) :
 
 5. **Kubernetes** (`docs/kubernetes.md`) : image `FROM scratch` (binaire musl statique, UID 65532),
    chart Helm générique (un espace de travail par release, PVC, NetworkPolicy, sondes, sécurité
-   « restricted », mémoire du pod = `BICRAFT_MEMORY_LIMIT` + 64 Mio), manifestes simples, contrôles
+   « restricted », mémoire du pod = `BICRAFT_MEMORY_LIMIT`, sa moitié et 256 Mio), manifestes simples, contrôles
    `cargo xtask deploy check|smoke|kind-smoke`.
 
 **Reste à faire** :
@@ -86,7 +86,7 @@ this section wins.
    to stage 2.
 5. **Model sizes are an admin setting.** Per workspace (with a deployment default): the pod's
    memory and CPU requests and limits, `BICRAFT_MEMORY_LIMIT` (since lot 5, `docs/beyond-ram.md`:
-   **pod memory limit = `BICRAFT_MEMORY_LIMIT` + 64 MiB**), `BICRAFT_MEMORY_BUDGET`, aggregations
+   **pod memory limit = `BICRAFT_MEMORY_LIMIT`, half of it and 256 MiB**), `BICRAFT_MEMORY_BUDGET`, aggregations
    on/off, and the volume size. The process-wide cap the plan listed for stage 3 already exists.
 6. **Databricks refresh: allowed.** The `NetworkPolicy` allows egress to the configured Databricks
    hosts only. The token is a per-workspace `Secret`.
@@ -483,9 +483,19 @@ before it, so a 10 s DAX query blocked everyone, readers on the clean editor ses
   running first; one caller's reads never take every place, one is left to the others. A viewer's read that finds
   `--max-waiting-reads` (64) before it is refused at once (503, `Retry-After`), and one whose reader left
   gives its place up ([Many readers](#many-readers)).
+- **That order was looked at again** on 2026-12-25, for sixteen callers who never pause: worked out from the
+  measured times of thirty questions, not tried on a server, letting the short ones go first always makes the
+  95th percentile and the longest wait longer, and shortens the median little unless hardly bounded. It stays the order of arrival.
 - A write waits for the running reads and then runs alone. **Writers do not starve**: a waiting
   write stops new reads from entering (writer-preferring gate, not the platform's lock, whose
   fairness is unspecified); the reads behind it see its change.
+- **A long question holds neither a command nor those behind it** (2026-12-29,
+  [G1066](gaps-open.md#g1066-a-long-question-beside-an-editors-command-what-is-left-2026-12-29)). A command
+  that has waited 250 ms asks the readers' questions that run to give it the session: they stop, and begin again on the
+  read-only copy of the saved file, once, whatever the editors do then. Readers who come while a command waits read
+  that copy at once. Such a question takes longer by the time it had already run, and its `timeout_ms` counts from its
+  second beginning. What runs for an editor and a page being drawn are not asked: the command waits for them, the readers
+  do not. A command or a read whose client closed its connection leaves the line.
 - Local `bicraft-cli mcp` (stdio) and the CLI are unchanged: one call at a time, `Session::execute`.
 
 **In the engine.** Read-only commands have a second entry point, `Session::execute_shared(&self)`
@@ -501,11 +511,19 @@ the server policy). What such a run still updates is synchronized on its own:
   live in one state that an evaluation holds while it runs. A second evaluation that finds it busy
   **forks** (`preview_fork.rs`): a private state seeded from what the busy one published (the
   opened backup, bicraft's data snapshot, the model registry, weak references to the decoded
-  columns, the memory settings). It never opens a backup or reads a data snapshot itself: when the
+  columns and to the code maps of the relationships, the memory settings). It never opens a backup or
+  reads a data snapshot itself: when the
   seed does not fit the session's revision and data, it waits for the main state (as before). At
-  the end, the columns and literal tables it read go back to the main state, only for the same
-  revision and data generation and only where the main state has nothing (else they are dropped);
-  its storage-engine caches are dropped. Forks answer from a read-only snapshot of the
+  the end, the columns, code maps and literal tables it made go back to the main state, only for the same
+  revision and data generation and only where the main state has nothing (else they are dropped).
+  Until 2026-12-25 each fork made the code maps of the relationships again, a look at every key of a dimension
+  for each question ([G836](gaps-open.md#g836-several-evaluations-at-once-what-is-left-2026-12-25)).
+- **What the storage engine keeps** (grouped scans, lookup tables, distinct values) is lent to the forks
+  (2026-12-25, `preview_eval_lent.rs`): shared, not copied, from the first time two evaluations of a session meet.
+  What a fork adds goes back with the rest, so a scan is made once for everybody. `dax.clear_cache`, a change of the
+  model or the data and a shortage of memory end the loan. A question with tables or columns of its own keeps nothing,
+  as when it is alone.
+- **The aggregations.** Forks answer from a read-only snapshot of the
   report-derived aggregations the main state built (the same plans and tables, published with the
   seed for its revision and data; a model or data change drops them as before). The aggregation
   hits a fork counts and the facts it wished aggregations for go back to the main state, whose
@@ -516,8 +534,7 @@ the server policy). What such a run still updates is synchronized on its own:
   runs on it; a question another caller is evaluating is waited for, not evaluated twice; an evaluation
   its caller left keeps nothing.
 - **A short wait before forking.** An evaluation that finds the main state busy waits up to 50 ms
-  for it (woken when it is released) before it forks: a fork starts with empty storage-engine
-  result caches, so a warm query is answered faster on the main state a few ms later. An
+  for it (woken when it is released) before it forks, which costs more than a warm query takes. An
   evaluation that has held it for 10 ms is a long one, which is not waited for: the others fork
   at once.
 - **One read per column.** Evaluations that miss the same stored column at the same time read it
@@ -741,6 +758,25 @@ a server just started, the first opening costs the most: the p95 of "open" is 0.
 somebody about 10 ms.
 Every answer of a run of 738 steps by 50 readers was the one a reader alone gets.
 
+**Beside 0.15.2** (2026-12-29, branch `claude/server-on-plan` with `claude/many-readers-plan`, whose readers of one role no longer wait for one another; two release builds by turns, three runs of 20 s each, 5 M rows,
+each reader a visit of its own, a pause of 0.3 s, each server in an empty home; milliseconds, medians of the runs, the worst of all):
+
+| Forty readers | 0.15.2: p50, p95, worst | Now: p50, p95, worst |
+|---|---:|---:|
+| the report opened | 6.8, 61, 191 | 6.0, 50, 162 |
+| a page | 7.3, 41, 241 | 6.3, 22, 188 |
+| a slicer | 10.1, 126, 351 | 9.2, 100, 344 |
+| a table scrolled | 8.2, 70, 163 | 3.7, 48, 129 |
+| an export | 9.3, 253, 430 | 5.1, 200, 284 |
+| all | 8.5, 120, 430 | 7.2, 80, 344 |
+
+The first page of a server just started: 87 → 91 ms, under a role 124 → 128. One reader, and ten, are level, but for a slicer clicked again on a page of cards, 5 → 14 ms ([G960](gaps-open.md#g960-many-askers-and-little-memory-with-the-plan-by-blocks-what-is-left-2026-12-28)).
+0.15.2 kept sums in the cache folder of the server's user from one start to the next, which this version does in the folder `BICRAFT_AGG_CACHE` names alone: with such sums there, its slicers took 83 ms at the 95th percentile. Name one for a server that starts often.
+
+**Edited and refreshed meanwhile**: `cargo xtask readers mixed --bin BICRAFT --out DIR [--duration 3600]` plays readers of five reports, two of them projects, under four roles, while an editor changes a measure and a role, saves, takes
+edits back and refreshes other rows. Each answer is judged by what a reader alone gets, on a server just started, from one of the states that the report had while it was asked; whatever a reader held to a role receives, refusals included,
+is searched for the names its role hides. Fifty readers for 61 minutes (2026-12-29), 1,424 changes meanwhile and 16,484 readers who left before their answer: 490,314 answers judged, none unlike the one given alone, no hidden name, no request refused or failed; the longest step 2.0 s on a machine busy with builds and tests; the memory held level from the twentieth minute on (1.5 GB, medians of ten minutes).
+
 **What made them wait, in order, and what the server does now.**
 
 1. **Open pages took their address's connections.** Each page holds an event stream, and an address could have 32
@@ -786,6 +822,10 @@ Advice for whoever runs the server, from these measures:
   256 MiB of scrolled tables (or a larger one alone, up to 1 GiB). The rest is memory the C library keeps for each thread: `MALLOC_ARENA_MAX=8` in the
   server's environment brought 50 readers from 1,148 to 778 MiB at the same speed (glibc builds; the container
   image uses musl, not measured). `dax.memory` says what a session holds.
+- **Once nobody asks** for a second, the server gives back to the system what the questions have freed (2026-12-29, Linux,
+  [G1067](history/gaps-done.md#g1067-a-server-nobody-asks-goes-on-holding-what-its-questions-freed-2026-12-29-closed-2026-12-29)):
+  each worker's thread is asked for its own, and the allocator may split the system's 2 MiB pages, which it otherwise
+  gives back only when wholly free. `MIMALLOC_ALLOW_THP`, when set, stands.
 - **Slow queries.** One caller never takes every place, and answers already known do not wait. `--max-dax-timeout`
   bounds what an agent may run beside the readers.
 
@@ -1103,7 +1143,7 @@ declared by hand per workspace.
   memory or CPU; a requested volume above the class's maximum is refused (`Failed`).
 - **The controller owns, per workspace**, a `Deployment` `bws-<id>` (1 or 0 replicas, Recreate,
   the same pod as the stage-1 chart: non-root 65532, read-only root, no capabilities, seccomp,
-  disk-backed `/tmp`, probes, memory limit = `BICRAFT_MEMORY_LIMIT` + 64 MiB), a `Service`, a
+  disk-backed `/tmp`, probes, memory limit = `BICRAFT_MEMORY_LIMIT`, half of it and 256 MiB), a `Service`, a
   `NetworkPolicy` (ingress only from the controller's pods, egress DNS plus the chosen profiles)
   and a `PersistentVolumeClaim` `bws-<id>-data`. Everything is written with **server-side
   apply** (one idempotent PATCH per object, field manager `bicraft-controller`) and carries an

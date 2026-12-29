@@ -322,6 +322,33 @@ fn the_view_in_french() {
     assert_eq!(measure(&h, "Nombre").as_deref(), Some("COUNTROWS(Sales)"));
 }
 
+/// A result past the largest amount is shown with its note, in the window's language; another has none.
+#[test]
+fn an_amount_past_the_largest_one_has_its_note() {
+    for (lang, words) in [
+        ("en-US", "[v] — Past the largest amount Power BI can hold"),
+        (
+            "fr-FR",
+            "[v] — Au-delà du plus grand montant que contient Power BI",
+        ),
+    ] {
+        for (rows, notes) in [(4, 1), (1, 0)] {
+            let mut h = view(lang);
+            type_query(
+                &mut h,
+                &format!("EVALUATE ROW(\"v\", SUMX(GENERATESERIES(1, {rows}), CURRENCY(500000000000000)))"),
+            );
+            press(&mut h, Key::Enter, Modifiers::COMMAND);
+            wait_run(&mut h);
+            assert_eq!(
+                h.query_all_by_label_contains(words).count(),
+                notes,
+                "{lang}, {rows} rows"
+            );
+        }
+    }
+}
+
 /// Steps until a command was sent, at most `n` frames.
 fn wait_sent(h: &mut Harness<'_, App>, id: &str, n: usize) -> Option<Value> {
     for _ in 0..n {

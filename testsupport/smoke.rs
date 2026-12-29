@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[path = "pace.rs"]
-mod pace;
+pub mod pace;
 
 /// Slowest acceptable single input in a debug build on a quiet machine: catches pathological
 /// slowness ([`pace::within`]).

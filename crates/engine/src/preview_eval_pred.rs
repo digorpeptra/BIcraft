@@ -27,6 +27,7 @@
 //!   anything else; and any evaluation error, so that the reference reports it (or not, when it
 //!   stops earlier) exactly as before.
 
+use bicraft_env::seams::Seam;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -36,17 +37,20 @@ use std::sync::{Arc, OnceLock};
 
 use bicraft_dax::ast::Expr;
 use bicraft_locale::collation::TextOrder;
-use bicraft_vertipaq::CellValue;
+use bicraft_scan::pool::Once as _;
+use bicraft_vertipaq::{CellValue, FIRST_DATA_ID};
 
 use bicraft_vertipaq::system::TextStorage;
 
+use super::super::store::{ColData, Values};
 use super::once::Rows;
 use super::textof::TextOf;
 use super::{
     ColId, Engine, Fail, Scope, Tab, TabId, V, compare_vals, currency, equal_vals, internal, reads_data,
     same_value, strictly_equal, subset, truth,
 };
-use crate::preview::limit;
+use crate::preview::general::limits::{self, Limits};
+use crate::preview::{limit, seam};
 
 /// The blank value a measure gives a row it has no value for.
 static BLANK: V = V::Blank;
@@ -63,8 +67,11 @@ const MANY_VALUES: usize = 64;
 /// Fewest values for which the compiled path is taken (below, the reference is as fast).
 const MIN_ROWS: usize = 64;
 
+/// Constants compared with each value of a column one after the other.
+const FEW_WANTED: Seam = Seam::new("pred::FEW_WANTED", 8);
+
 /// The same over the rows of a grouping by several columns.
-const MIN_GROUPS: usize = limit(64, 2);
+const MIN_GROUPS: Seam = seam("pred::MIN_GROUPS", 64, 2);
 
 /// A compiled predicate (or value) over a row: its value `x` of the column, its position `i`.
 #[derive(Debug, Clone)]
@@ -130,6 +137,11 @@ impl Cmp {
             ">=" => Cmp::Ge,
             _ => return None,
         })
+    }
+
+    /// Whether it asks which of two values comes first.
+    fn orders(self) -> bool {
+        matches!(self, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge)
     }
 
     /// The operator that gives `b op a` the value of `a op b`.
@@ -272,6 +284,52 @@ impl P {
         })
     }
 
+    /// The numbers it holds for, between two bounds that are among them, when it compares the column with
+    /// numbers and joins the comparisons by `&&`; none when the first is after the last. `None`: another
+    /// predicate.
+    fn between(&self) -> Option<(f64, f64)> {
+        const ALL: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+        let (op, x) = match self {
+            P::AndThen(a, b) | P::And(a, b) => {
+                let ((a, b), (c, d)) = (a.between()?, b.between()?);
+                return Some((a.max(c), b.min(d)));
+            }
+            P::Cmp(op, a, b, _) => match (a.as_ref(), b.as_ref()) {
+                // (not the column with itself)
+                (P::Col, b @ (P::Const(_) | P::Part(_))) => (*op, b.number(0, 0.0)?),
+                (a @ (P::Const(_) | P::Part(_)), P::Col) => (op.flipped(), a.number(0, 0.0)?),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        // (a NaN compares as equal to everything)
+        if x.is_nan() {
+            return None;
+        }
+        Some(match op {
+            Cmp::Eq => (x, x),
+            Cmp::Le => (ALL.0, x),
+            Cmp::Ge => (x, ALL.1),
+            // (nothing is before the first number, or after the last)
+            Cmp::Lt if x == ALL.0 => (ALL.1, ALL.0),
+            Cmp::Gt if x == ALL.1 => (ALL.1, ALL.0),
+            Cmp::Lt => (ALL.0, x.next_down()),
+            Cmp::Gt => (x.next_up(), ALL.1),
+            Cmp::StrictEq | Cmp::Ne => return None,
+        })
+    }
+
+    /// The same when it only tells the column's blanks from its values.
+    fn of_blanks(&self) -> Option<(f64, f64)> {
+        match self {
+            P::IsBlank(of) if matches!(**of, P::Col) => Some((f64::INFINITY, f64::NEG_INFINITY)),
+            P::Not(of) if matches!(of.as_ref(), P::IsBlank(x) if matches!(**x, P::Col)) => {
+                Some((f64::NEG_INFINITY, f64::INFINITY))
+            }
+            _ => None,
+        }
+    }
+
     /// The value of a text function of the text `x` of the column.
     fn of_text(&self, x: &str) -> Option<V> {
         match self {
@@ -300,12 +358,63 @@ impl P {
             P::Cmp(op, a, b, lang) => match (a.as_ref(), b.as_ref()) {
                 (a @ P::Text(..), P::Const(v)) => cmp(*lang, *op, &a.of_text(x)?, v).ok(),
                 (P::Const(v), b @ P::Text(..)) => cmp(*lang, *op, v, &b.of_text(x)?).ok(),
+                (P::Col, P::Const(V::Text(v))) if op.orders() => {
+                    Some(op.holds(lang.compare_without_case(x, v)))
+                }
+                (P::Const(V::Text(v)), P::Col) if op.orders() => {
+                    Some(op.holds(lang.compare_without_case(v, x)))
+                }
                 _ => None,
             },
             P::Text(..) => truth(&p.of_text(x)?).ok(),
             P::IsBlank(a) if matches!(**a, P::Col) => Some(false),
             _ => None,
         })
+    }
+
+    /// The constant texts one of which the column is to be, stored as one value with it.
+    fn texts_wanted(&self) -> Option<(Vec<&str>, &TextStorage)> {
+        let col = |a: &P| matches!(a, P::Col);
+        match self {
+            P::Stored(Cmp::Eq | Cmp::StrictEq, a, V::Text(v), keys) if col(a) => {
+                Some((vec![v.as_str()], keys))
+            }
+            P::In(a, set, Some(keys)) if col(a) && !set.is_empty() => {
+                let texts = set.iter().map(|v| match v {
+                    V::Text(v) => Some(v.as_str()),
+                    _ => None,
+                });
+                Some((texts.collect::<Option<Vec<_>>>()?, keys))
+            }
+            _ => None,
+        }
+    }
+
+    /// The few plain numbers one of which the column is to be.
+    fn numbers_wanted(&self) -> Option<Vec<f64>> {
+        let wanted = match self {
+            P::In(a, set, _) if matches!(**a, P::Col) && set.len() <= FEW_WANTED.get() => {
+                set.iter().map(plain).collect::<Option<Vec<_>>>()?
+            }
+            P::Cmp(Cmp::StrictEq, a, b, _) => match (a.as_ref(), b.as_ref()) {
+                (P::Col, P::Const(v)) | (P::Const(v), P::Col) => vec![plain(v)?],
+                _ => return None,
+            },
+            _ => {
+                let (x, _) = self.between().filter(|(first, last)| first == last)?;
+                vec![x]
+            }
+        };
+        // (a NaN compares as equal to everything)
+        (!wanted.is_empty() && !wanted.iter().any(|x| x.is_nan())).then_some(wanted)
+    }
+
+    /// [`P::texts_wanted`], a few ASCII ones told apart by their bytes, and whether the case of the letters is left
+    /// out.
+    fn one_of_texts(&self) -> Option<(Vec<&str>, bool)> {
+        let (texts, keys) = self.texts_wanted()?;
+        let cased = keys.by_bytes()?;
+        (texts.len() <= FEW_WANTED.get() && texts.iter().all(|t| t.is_ascii())).then_some((texts, cased))
     }
 
     /// Whether it holds for a value of the column, read by no other operand than
@@ -316,6 +425,20 @@ impl P {
             _ => plain_cell(cell).and_then(|x| self.holds_number(0, x)),
         };
         direct.or_else(|| self.holds(0, &V::of_cell(cell)).ok())
+    }
+
+    /// [`P::holds_cell`] of the value of `code`: a text is compared where it is, when it can be.
+    fn holds_code(&self, values: &super::super::store::Values, code: usize) -> Option<bool> {
+        // (whether it is blank is known without reading it)
+        match self {
+            P::IsBlank(of) if matches!(**of, P::Col) => return Some(values.is_blank(code)),
+            P::Not(of) if matches!(of.as_ref(), P::IsBlank(x) if matches!(**x, P::Col)) => {
+                return Some(!values.is_blank(code));
+            }
+            _ => {}
+        }
+        let there = values.text_in_place(code).and_then(|x| self.holds_text(x));
+        there.or_else(|| values.with(code, |v| self.holds_cell(v)))
     }
 
     /// Whether it says all that a value's result depends on: it holds no value of its own per row,
@@ -373,11 +496,11 @@ pub(super) fn cmp(lang: TextOrder, op: Cmp, a: &V, b: &V) -> Result<bool, Fail> 
 }
 
 /// The number a value other than a blank is compared as, when that is the whole of it: not a whole
-/// number past the doubles' ([`V::Whole`]), a text or a boolean.
+/// number past the doubles' ([`V::Whole`]), an amount that a double does not tell from the next one, a text or a boolean.
 fn plain(v: &V) -> Option<f64> {
     match v {
         V::Num(x) | V::Date(x) => Some(*x),
-        V::Cur(n) => Some(currency::to_f64(*n)),
+        V::Cur(n) => currency::is_small(*n).then(|| currency::to_f64(*n)),
         _ => None,
     }
 }
@@ -386,21 +509,21 @@ fn plain(v: &V) -> Option<f64> {
 fn plain_cell(c: &CellValue) -> Option<f64> {
     match c {
         CellValue::Real(x) | CellValue::DateTime(x) => Some(*x),
-        CellValue::Decimal(n) => Some(currency::to_f64(*n)),
+        CellValue::Decimal(n) => plain(&V::Cur(*n)),
         CellValue::Int(n) => plain(&V::whole(*n)),
         _ => None,
     }
 }
 
 /// Values per task of [`picks`].
-const PICK_CHUNK: usize = 1 << 15;
+const PICK_CHUNK: Seam = Seam::new("pred::PICK_CHUNK", 1 << 15);
 
 /// The positions `0..n` where `holds` is true, in order, on the worker pool for many values;
 /// `None` when `holds` fails somewhere (`None` for a position).
 fn picks(n: usize, holds: impl Fn(usize) -> Option<bool> + Sync) -> Option<Vec<usize>> {
     let chunk = |k: usize| -> Option<Vec<usize>> {
-        let lo = k.saturating_mul(PICK_CHUNK);
-        let hi = lo.saturating_add(PICK_CHUNK).min(n);
+        let lo = k.saturating_mul(PICK_CHUNK.get());
+        let hi = lo.saturating_add(PICK_CHUNK.get()).min(n);
         let mut out = Vec::new();
         for i in lo..hi {
             if holds(i)? {
@@ -409,7 +532,7 @@ fn picks(n: usize, holds: impl Fn(usize) -> Option<bool> + Sync) -> Option<Vec<u
         }
         Some(out)
     };
-    let tasks = n.div_ceil(PICK_CHUNK);
+    let tasks = n.div_ceil(PICK_CHUNK.get());
     if tasks <= 1 {
         return chunk(0);
     }
@@ -434,6 +557,315 @@ fn held(n: usize, holds: impl Fn(usize) -> Option<bool> + Sync) -> Option<Vec<bo
             })
     });
     (!failed.load(Atomic::Relaxed)).then_some(out)
+}
+
+/// Codes of a task of [`allowed`].
+const ALLOWED_CODES: Seam = seam("pred::ALLOWED_CODES", 1 << 16, 24);
+/// Those whose numbers are read at once.
+const READ_AT_ONCE: usize = limit(1 << 10, 7);
+
+/// The numbers ([`plain`]) of the codes of `d` from `from` on, into `out`, what is no such number left as it
+/// was; `false`: they are not read so.
+fn plain_numbers(d: &ColData, from: usize, out: &mut [f64]) -> bool {
+    if d.values.numbers(from, out) {
+        return true;
+    }
+    out.fill(f64::NAN);
+    let (_, currency, whole) = d.kinds();
+    if !currency && !whole {
+        return false;
+    }
+    // (a blank's place, no small whole number)
+    let mut read = [i64::MIN; READ_AT_ONCE];
+    let read = read.get_mut(..out.len()).unwrap_or(&mut []);
+    if !d.values.numbers(from, read) {
+        return false;
+    }
+    for (o, n) in out.iter_mut().zip(read.iter()) {
+        *o = match (*n == i64::MIN, currency) {
+            (true, _) => f64::NAN,
+            (_, true) if currency::is_small(*n) => currency::to_f64(*n),
+            (_, false) if super::whole::is_small(*n) => *n as f64,
+            _ => f64::NAN,
+        };
+    }
+    true
+}
+
+/// Marks in `out` the texts of `all`, ASCII ones one after the other that end at `ends`, equal to `find`, but for the
+/// case of their letters when `cased`: only those as long are read.
+fn mark_equal(all: &[u8], ends: &[u32], find: &[u8], cased: bool, out: &mut [bool]) {
+    let mut from = 0usize;
+    for (o, end) in out.iter_mut().zip(ends) {
+        let end = *end as usize;
+        if end.wrapping_sub(from) == find.len()
+            && let Some(text) = all.get(from..end)
+        {
+            // (its last character first: identifiers made one after the other begin alike)
+            let last = |t: &[u8]| t.last().map(u8::to_ascii_lowercase);
+            *o |= last(text) == last(find)
+                && match cased {
+                    true => text.eq_ignore_ascii_case(find),
+                    false => text == find,
+                };
+        }
+        from = end;
+    }
+}
+
+/// Whether `p` holds for the value of each code of `d`, whose values are ready, a blank one's aside (`false`);
+/// `None` when it fails for one. Bounds are compared with the numbers of the column where they are stored, a
+/// block of them at a time.
+fn allowed(p: &P, d: &ColData) -> Option<Vec<bool>> {
+    #[cfg(test)]
+    ALL_COMPARED.with(|n| n.set(n.get().saturating_add(1)));
+    let card = d.values.len();
+    let failed = AtomicBool::new(false);
+    let between = p.between();
+    let one = |code: usize| {
+        !d.values.is_blank(code)
+            && p.holds_code(&d.values, code).unwrap_or_else(|| {
+                failed.store(true, Atomic::Relaxed);
+                false
+            })
+    };
+    // (whether a value is blank is known without reading it)
+    if let P::Not(of) = p
+        && let P::IsBlank(of) = of.as_ref()
+        && matches!(**of, P::Col)
+    {
+        return Some(bicraft_scan::pool::table(card, |code| !d.values.is_blank(code)));
+    }
+    let mut out = vec![false; card];
+    if let P::Text(TextOf::Contains(find), of) = p
+        && matches!(**of, P::Col)
+        && d.values.by_parts()
+    {
+        let part = |part: usize, out: &mut [bool]| {
+            let from = part.saturating_mul(Values::PART);
+            let told = find.plain().then(|| {
+                d.values.ascii_part(part, |all, ends| {
+                    find.in_texts(all, ends, |i| {
+                        if let Some(o) = out.get_mut(i) {
+                            *o = true;
+                        }
+                    })
+                })
+            });
+            match told.flatten() {
+                Some((true, others)) => {
+                    for code in others {
+                        if let Some(o) = code.checked_sub(from).and_then(|i| out.get_mut(i)) {
+                            *o = one(code);
+                        }
+                    }
+                }
+                _ => {
+                    for (o, code) in out.iter_mut().zip(from..) {
+                        *o = one(code);
+                    }
+                }
+            }
+        };
+        #[cfg(test)]
+        SEARCHED_TOGETHER.with(|n| n.set(n.get().saturating_add(1)));
+        let all = bicraft_scan::pool::each(out.chunks_mut(Values::PART).collect(), part);
+        return (all && !failed.load(Atomic::Relaxed)).then_some(out);
+    }
+    if let Some((finds, cased)) = p.one_of_texts()
+        && d.values.texts_kept()
+    {
+        let part = |part: usize, out: &mut [bool]| {
+            let from = part.saturating_mul(Values::PART);
+            let told = d.values.ascii_part(part, |all, ends| {
+                for find in &finds {
+                    mark_equal(all, ends, find.as_bytes(), cased, out);
+                }
+            });
+            let Some((_, others)) = told else {
+                for (o, code) in out.iter_mut().zip(from..) {
+                    *o = one(code);
+                }
+                return;
+            };
+            for code in others {
+                if let Some(o) = code.checked_sub(from).and_then(|i| out.get_mut(i)) {
+                    *o = one(code);
+                }
+            }
+            // (a blank's place holds no text: it is not one of them)
+            for o in d.values.blank_codes().iter().filter_map(|c| c.checked_sub(from)) {
+                if let Some(o) = out.get_mut(o) {
+                    *o = false;
+                }
+            }
+        };
+        let all = bicraft_scan::pool::each(out.chunks_mut(Values::PART).collect(), part);
+        return (all && !failed.load(Atomic::Relaxed)).then_some(out);
+    }
+    let part = |task: usize, out: &mut [bool]| {
+        let from = task.saturating_mul(ALLOWED_CODES.get());
+        for (at, out) in (from..).step_by(READ_AT_ONCE).zip(out.chunks_mut(READ_AT_ONCE)) {
+            if failed.load(Atomic::Relaxed) {
+                return;
+            }
+            let mut read = [f64::NAN; READ_AT_ONCE];
+            let read = read.get_mut(..out.len()).unwrap_or(&mut []);
+            if let Some(ends) = between
+                && plain_numbers(d, at, read)
+                // (a NaN is one of them, or a blank's place)
+                && bicraft_scan::within(read, ends, out)
+            {
+                continue;
+            }
+            for (o, code) in out.iter_mut().zip(at..) {
+                *o = one(code);
+            }
+        }
+    };
+    if !bicraft_scan::pool::each(out.chunks_mut(ALLOWED_CODES.get()).collect(), part) {
+        return None;
+    }
+    (!failed.load(Atomic::Relaxed)).then_some(out)
+}
+
+/// `a op b`; when it asks no more of the position of a text in others than whether it is there
+/// (`SEARCH("x", T[c], 1, 0) >= 1`), that alone, which needs no position.
+fn found(op: Cmp, a: Box<P>, b: Box<P>, lang: TextOrder) -> P {
+    let asked = match (&*a, &*b) {
+        (P::Text(TextOf::Position(find, Some(0), Some(other)), of), P::Const(v)) => {
+            Some((op, find, other, of, v))
+        }
+        (P::Const(v), P::Text(TextOf::Position(find, Some(0), Some(other)), of)) => {
+            Some((op.flipped(), find, other, of, v))
+        }
+        _ => None,
+    };
+    if let Some((op, find, other, of, v)) = asked
+        && let Some(least) = plain(v)
+        // (a position is 1 or more: it holds for each of them)
+        && matches!(op, Cmp::Ge | Cmp::Gt | Cmp::Ne)
+        && (least < 1.0 || least == 1.0 && matches!(op, Cmp::Ge))
+        && matches!(cmp(lang, op, other, v), Ok(false))
+    {
+        return P::Text(TextOf::Contains(find.clone()), of.clone());
+    }
+    P::Cmp(op, a, b, lang)
+}
+
+/// Whether `p` compares the column with values by order, or is several such conditions together.
+fn limited(p: &P) -> bool {
+    match p {
+        P::Cmp(Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge, a, b, _) => {
+            matches!(
+                (a.as_ref(), b.as_ref()),
+                (P::Col, P::Const(_) | P::Part(_)) | (P::Const(_) | P::Part(_), P::Col)
+            )
+        }
+        P::AndThen(a, b) | P::And(a, b) => limited(a) && limited(b),
+        _ => false,
+    }
+}
+
+/// The numbers of `d` that `p`, which is [`limited`], keeps, by their ends. `None`: it compares them with something else than a
+/// number, or the column's rows have no ids that follow its numbers.
+fn between_limits(p: &P, d: &Arc<ColData>) -> Option<Limits> {
+    match p {
+        P::AndThen(a, b) | P::And(a, b) => between_limits(a, d)?.and(&between_limits(b, d)?),
+        P::Cmp(op, a, b, _) => {
+            let (op, with) = match (op, a.as_ref(), b.as_ref()) {
+                (Cmp::Lt, P::Col, x) | (Cmp::Gt, x, P::Col) => ("<", x),
+                (Cmp::Le, P::Col, x) | (Cmp::Ge, x, P::Col) => ("<=", x),
+                (Cmp::Gt, P::Col, x) | (Cmp::Lt, x, P::Col) => (">", x),
+                (Cmp::Ge, P::Col, x) | (Cmp::Le, x, P::Col) => (">=", x),
+                _ => return None,
+            };
+            match with.operand(0, &BLANK).ok()?.as_ref() {
+                V::Num(x) if x.is_finite() => {}
+                V::Cur(_) | V::Whole(_) => {}
+                _ => return None,
+            }
+            Limits::new(d, op, |v| p.holds(0, v).ok())
+        }
+        _ => None,
+    }
+}
+
+/// The codes of the few values of `d` equal to the numbers `p` wants the column to be, without a table of every
+/// code. `None`: another predicate, or numbers that are not read so.
+fn equal_to(p: &P, d: &ColData) -> Option<Vec<u32>> {
+    let wanted = p.numbers_wanted()?;
+    let card = d.values.len();
+    if card < MANY_VALUES {
+        return None;
+    }
+    let is = |r: f64| wanted.contains(&r);
+    // (each is one of the values, whatever kinds of numbers are compared)
+    let held = |codes: Vec<u32>| {
+        let one = |code: &u32| p.holds_code(&d.values, *code as usize) == Some(true);
+        codes.iter().all(one).then_some(codes)
+    };
+    if let Some(ids) = told_by_scale(&wanted, d) {
+        return held(ids);
+    }
+    let task = |task: usize| {
+        let from = task.saturating_mul(ALLOWED_CODES.get());
+        let to = from.saturating_add(ALLOWED_CODES.get()).min(card);
+        let mut found = Vec::new();
+        for at in (from..to).step_by(READ_AT_ONCE) {
+            let mut read = [f64::NAN; READ_AT_ONCE];
+            let read = read.get_mut(..READ_AT_ONCE.min(to.saturating_sub(at)))?;
+            if !plain_numbers(d, at, read) {
+                return None;
+            }
+            // (a NaN is one of them, or a blank's place)
+            if read.iter().fold(false, |any, r| any | r.is_nan() | is(*r)) {
+                let blank = |code: usize| d.values.is_blank(code);
+                for (code, r) in (at..).zip(read.iter()) {
+                    match r.is_nan() && !blank(code) {
+                        true => return None,
+                        false if is(*r) && !blank(code) => found.push(u32::try_from(code).ok()?),
+                        false => {}
+                    }
+                }
+            }
+        }
+        Some(found)
+    };
+    let found = bicraft_scan::pool::map(card.div_ceil(ALLOWED_CODES.get()), task)?;
+    held(found.into_iter().collect::<Option<Vec<_>>>()?.concat())
+}
+
+/// The codes of the whole numbers `wanted` in a compressed column whose ids are a scale of whole numbers: each has
+/// one id, whose code is looked up. `None`: another column.
+fn told_by_scale(wanted: &[f64], d: &ColData) -> Option<Vec<u32>> {
+    let (first, step) = d.values.linear().filter(|(_, step)| *step != 0)?;
+    let ids = d.codes.col_packed()?;
+    let (_, currency, whole) = d.kinds();
+    if currency || !whole {
+        return None;
+    }
+    let mut codes = Vec::with_capacity(wanted.len());
+    for x in wanted {
+        let n = *x as i64;
+        if x.fract() != 0.0 || !super::whole::is_small(n) {
+            return None;
+        }
+        let far = n.checked_sub(first)?;
+        let id = u32::try_from(far.checked_div(step)?);
+        if let (Some(0), Ok(id)) = (far.checked_rem(step), id)
+            && id >= FIRST_DATA_ID
+        {
+            // (0: no row holds it)
+            codes.push(ids.code_of(id));
+        }
+    }
+    #[cfg(test)]
+    BY_SCALE.with(|n| n.set(n.get().saturating_add(1)));
+    codes.retain(|c| *c != 0);
+    codes.sort_unstable();
+    codes.dedup();
+    Some(codes)
 }
 
 /// What a predicate is compiled against.
@@ -463,7 +895,11 @@ impl Engine<'_, '_> {
         let (Some(c), None) = (col.lin, &col.name) else {
             return Ok(None);
         };
-        let least = if other.is_some() { MIN_GROUPS } else { MIN_ROWS };
+        let least = if other.is_some() {
+            MIN_GROUPS.get()
+        } else {
+            MIN_ROWS
+        };
         if rows.len() < least || self.store.is_none() {
             return Ok(None);
         }
@@ -600,10 +1036,10 @@ impl Engine<'_, '_> {
                             (P::Col, P::Const(v @ V::Text(_))) | (P::Const(v @ V::Text(_)), P::Col) => {
                                 return Ok(Some(P::Stored(k, Box::new(P::Col), v, self.text_keys())));
                             }
-                            (a, b) => return Ok(Some(P::Cmp(k, Box::new(a), Box::new(b), self.lang))),
+                            (a, b) => return Ok(Some(found(k, Box::new(a), Box::new(b), self.lang))),
                         }
                     }
-                    return Ok(Some(P::Cmp(k, a, b, self.lang)));
+                    return Ok(Some(found(k, a, b, self.lang)));
                 }
                 match op.as_str() {
                     "&&" => return Ok(two(self, lhs, rhs)?.map(|(a, b)| P::AndThen(a, b))),
@@ -722,7 +1158,7 @@ impl Engine<'_, '_> {
         if !self.row_deps(s.fc, e, t, s.env, &mut deps, 0)? || !deps.is_empty() {
             return Ok(None);
         }
-        Ok(self.scalar(e, s).ok())
+        Ok(self.value_once(e, s).ok())
     }
 }
 
@@ -815,16 +1251,53 @@ impl Engine<'_, '_> {
         pred: &Expr,
         s: &Scope,
     ) -> Result<Option<super::Filter>, Fail> {
-        let d = self.col(c)?;
-        if d.values.len() < MIN_ROWS {
-            return Ok(None);
-        }
         let on = On {
             tab: None,
             c,
             t: self.col_table(c)?,
             parts: RefCell::default(),
         };
+        // (a range of numbers whose codes nobody made yet is looked for row by row)
+        let whole = match domain_fc {
+            Some(fc) => {
+                let reach = self.reach(fc, on.t)?;
+                !(fc.filters.iter()).any(|f| reach.get(f.table).copied().unwrap_or(true))
+            }
+            None => true,
+        };
+        if whole
+            && self.is_waiting(c)
+            && let Some(p) = self.compile(pred, &on, s, 0)?
+            && let Ok(blank) = p.holds(0, &BLANK)
+        {
+            let made = match (&p, p.between().or_else(|| p.of_blanks())) {
+                (_, Some(between)) => self.between_as_read(c, between, (blank, blank_row))?,
+                (P::Text(TextOf::Contains(find), of), _)
+                    if matches!(**of, P::Col) && find.plain() && find.in_any_case() =>
+                {
+                    let holds = |all: &[u8], ends: &[u32], out: &mut [bool]| {
+                        find.in_texts(all, ends, |i| {
+                            if let Some(o) = out.get_mut(i) {
+                                *o = true;
+                            }
+                        })
+                    };
+                    self.holding_as_read(
+                        c,
+                        (&holds, &|t| find.position(t, 0).is_some()),
+                        (blank, blank_row),
+                    )?
+                }
+                _ => None,
+            };
+            if made.is_some() {
+                return Ok(made);
+            }
+        }
+        let d = self.col(c)?;
+        if d.values.len() < MIN_ROWS {
+            return Ok(None);
+        }
         let Some(p) = self.compile(pred, &on, s, 0)?.filter(P::reads_row) else {
             return Ok(None);
         };
@@ -860,6 +1333,78 @@ impl Engine<'_, '_> {
         if self.different_keys(c)? != d.values.present() {
             return Ok(None);
         }
+        // (filters that leave every row of the table leave every value)
+        let domain_fc = match domain_fc {
+            Some(fc) => {
+                let reach = self.reach(fc, on.t)?;
+                let reaches = |f: &super::Filter| reach.get(f.table).copied().unwrap_or(true);
+                fc.filters.iter().any(reaches).then_some(fc)
+            }
+            None => None,
+        };
+        // (the numbers between two limits, of many: no value is compared but some thirty, and none is listed)
+        let (_, amounts, wholes) = d.kinds();
+        if domain_fc.is_none()
+            && (amounts || wholes)
+            && d.values.len() >= limits::from()
+            && limited(&p)
+            && (d.codes.affine().is_some() || self.numbers_in_rows(&d, d.codes.len(), 1))
+            && let Some(l) = self.look(&on, s, || between_limits(&p, &d))
+        {
+            #[cfg(test)]
+            CONDITIONS_MADE.with(|n| n.set(n.get().saturating_add(1)));
+            // (the blank's own turn: it is one of the values when a row holds it, or the blank row)
+            let l = match d.codes.holds_blank() || blank_row && self.has_blank_row(on.t)? {
+                true => l,
+                false => l.without_blank(),
+            };
+            return Ok(Some(super::Filter {
+                table: on.t,
+                cols: Arc::new(vec![c]),
+                kind: super::FKind::Limits(Arc::new(l)),
+            }));
+        }
+        if domain_fc.is_none()
+            && let Some(blank) = d.codes.known_blank()
+        {
+            // every value there is, whose codes need no list
+            self.tick(d.values.len())?;
+            if !d.values.ready() {
+                return Ok(None);
+            }
+            let one = match equal_to(&p, &d) {
+                // (the blank's own turn: a blank is equal to zero)
+                Some(codes) if matches!(p.holds(0, &BLANK), Ok(false)) => Some(self.codes_filter(c, &codes)?),
+                _ => self.texts_looked_up(&p, c, &d)?,
+            };
+            if let Some(f) = one {
+                #[cfg(test)]
+                CONDITIONS_MADE.with(|n| n.set(n.get().saturating_add(1)));
+                if let Some(k) = kept_as {
+                    self.keep_condition(k, &f, d.values.len())?;
+                }
+                return Ok(Some(f));
+            }
+            let Some(mut kept) = self.look(&on, s, || {
+                let kept = allowed(&p, &d)?;
+                // (the blank's own turn: it is one of the values when a row holds it, or the blank row)
+                let holds = p.holds(0, &BLANK).ok()?;
+                Some((kept, holds))
+            }) else {
+                return Ok(None);
+            };
+            let blank = blank || blank_row && self.has_blank_row(on.t)?;
+            if let Some(first) = kept.0.first_mut() {
+                *first = blank && kept.1;
+            }
+            let f = self.filter_allowing(c, kept.0)?;
+            #[cfg(test)]
+            CONDITIONS_MADE.with(|n| n.set(n.get().saturating_add(1)));
+            if let Some(k) = kept_as {
+                self.keep_condition(k, &f, d.values.len())?;
+            }
+            return Ok(Some(f));
+        }
         let none = super::FCtx::default();
         let domain = self.values_codes(domain_fc.unwrap_or(&none), c, blank_row)?;
         self.tick(domain.len())?;
@@ -869,7 +1414,7 @@ impl Engine<'_, '_> {
         }
         let holds = |i: usize| {
             let code = domain.get(i).copied().unwrap_or(0);
-            d.values.with(code as usize, |v| p.holds_cell(v))
+            p.holds_code(&d.values, code as usize)
         };
         let Some(kept) = self.look(&on, s, || held(domain.len(), holds)) else {
             return Ok(None);
@@ -903,19 +1448,50 @@ impl Engine<'_, '_> {
         Ok(Some(f))
     }
 
-    /// The codes of `c`, the one column of `t` the row condition `e` reads, for whose value it holds
-    /// (the blank's among them, whether a row holds it or not); `None`: another way.
+    /// The filter that keeps the texts `p` wants of `c`, looked up in the index of its values when an earlier
+    /// question made it (`TREATAS`, a slicer): making it takes longer than comparing them all once.
+    fn texts_looked_up(&mut self, p: &P, c: ColId, d: &ColData) -> Result<Option<super::Filter>, Fail> {
+        let Some((texts, _)) = p.texts_wanted() else {
+            return Ok(None);
+        };
+        // (a blank is equal to an empty text)
+        // (another type than a text is an error of the comparison, told where each value is judged)
+        if d.derived.get().index.get().is_none() || !d.values.texts() || texts.iter().any(|t| t.is_empty()) {
+            return Ok(None);
+        }
+        let mut codes = Vec::with_capacity(texts.len());
+        for t in texts {
+            codes.extend(self.code_of(c, &V::Text(t.to_string()))?);
+        }
+        self.codes_filter(c, &codes).map(Some)
+    }
+
+    /// The filter that keeps the codes `allowed` of `c`.
+    pub(super) fn filter_allowing(&mut self, c: ColId, allowed: Vec<bool>) -> Result<super::Filter, Fail> {
+        let part = |t: &[bool]| usize::from(t.iter().fold(0u8, |n, x| n.wrapping_add(u8::from(*x))));
+        if allowed.chunks(128).map(part).sum::<usize>() == 1
+            && let Some(one) = allowed.iter().position(|a| *a)
+            && let Ok(one) = u32::try_from(one)
+        {
+            return self.codes_filter(c, &[one]);
+        }
+        Ok(super::Filter {
+            table: self.col_table(c)?,
+            cols: Arc::new(vec![c]),
+            kind: super::FKind::Codes(Arc::new(allowed)),
+        })
+    }
+
+    /// Whether the row condition `e`, which reads the one column `c` of `t`, holds for the value of each code of
+    /// `c` (the blank's among them, whether a row holds it or not); `None`: another way.
     pub(super) fn codes_holding(
         &mut self,
         t: TabId,
         c: ColId,
         e: &Expr,
         s: &Scope,
-    ) -> Result<Option<Vec<u32>>, Fail> {
+    ) -> Result<Option<Vec<bool>>, Fail> {
         let d = self.col(c)?;
-        if d.values.len() < MIN_ROWS {
-            return Ok(None);
-        }
         self.with_parts(e, s, &Rows::of_table(t), |eng| {
             let on = On {
                 tab: None,
@@ -931,10 +1507,18 @@ impl Engine<'_, '_> {
             if !d.values.ready() {
                 return Ok(None);
             }
-            let kept = eng.pick_rows(&on, s, d.values.len(), |code| {
-                d.values.with(code, |v| p.holds_cell(v))
+            let kept = eng.look(&on, s, || {
+                let mut kept = allowed(&p, &d)?;
+                if p.holds(0, &BLANK).ok()? {
+                    for c in d.blank_codes() {
+                        if let Some(k) = kept.get_mut(c) {
+                            *k = true;
+                        }
+                    }
+                }
+                Some(kept)
             });
-            Ok(kept.map(|k| k.into_iter().filter_map(|c| u32::try_from(c).ok()).collect()))
+            Ok(kept)
         })
     }
 
@@ -980,7 +1564,10 @@ impl Engine<'_, '_> {
         }
         let _hashes = self.charge_bytes(
             &|| "the keys of a column's values".into(),
-            d.values.len().saturating_mul(size_of::<u64>()),
+            d.values
+                .len()
+                .saturating_mul(size_of::<u64>())
+                .saturating_add(bicraft_scan::pool::sort_bytes::<u64>(d.values.len())),
         )?;
         self.tick(d.values.len())?;
         let keys = self.text_keys();
@@ -992,10 +1579,10 @@ impl Engine<'_, '_> {
                 h.finish().max(1)
             })
         });
-        hashes.sort_unstable();
+        bicraft_scan::pool::sort(&mut hashes);
         let blanks = hashes.partition_point(|h| *h == 0);
         let different = hashes.get(blanks..).unwrap_or_default().chunk_by(|a, b| a == b);
-        Ok(*dv.keys.get_or_init(|| different.count()))
+        Ok(*dv.keys.once(|| different.count()))
     }
 
     /// The code of each row's value in the first column of `t` that comes from `c`, when that
@@ -1048,10 +1635,23 @@ impl Engine<'_, '_> {
 
 #[cfg(test)]
 thread_local! {
+    /// Texts looked for in a column's, those of a part read together ([`allowed`]).
+    pub(super) static SEARCHED_TOGETHER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Conditions looked at value by value to filter a column (tests).
     static CONDITIONS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Conditions compared with the values where they are stored, a block at a time ([`allowed`]).
+    pub(super) static ALL_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Numbers whose codes were told by the scale of their column's ids (tests).
+    static BY_SCALE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How many times the codes of numbers were told by a scale on this thread (tests).
+#[cfg(test)]
+pub(super) fn told_by_a_scale() -> usize {
+    BY_SCALE.with(std::cell::Cell::get)
+}
+
+/// How many filters were made of conditions so far on this thread (tests).
 #[cfg(test)]
 pub(super) fn conditions_made() -> usize {
     CONDITIONS_MADE.with(std::cell::Cell::get)

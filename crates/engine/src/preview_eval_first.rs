@@ -22,6 +22,8 @@
 //!   table's later columns within the values its earlier ones picked: its run of the columns so
 //!   far, its rows whose earlier columns have the rank picked ([`Level::prefix`]); only when no
 //!   two values of a grouping column tie, since a tie's order would then depend on both runs.
+//! - By blocks, grouping columns of several tables are not crossed: the combinations some row of the values holds are
+//!   listed, and the first ones in the same order are evaluated ([`Met`]).
 //! - Sorted by a value, then by the grouping columns, when the row-by-row evaluator computes that
 //!   value ([`valued`]): its rows of the grouping columns and that value alone are the groups
 //!   whose value is not blank, in the visual's order, so the first ones are evaluated in full; the
@@ -48,23 +50,30 @@
 //!   ([`Total::Stopped`]), which are the first rows of the visual's order.
 
 use std::collections::{BTreeMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use bicraft_report::{FieldRef, Visual};
+use bicraft_scan::pool;
 
+use super::super::columns::AsColumns;
 use super::super::{
     Ctx, Fail, GROUP_BLOCK, Grid, Out, PreviewLimits, Query, Ranked, Reach, Sorter, Total, each_once,
     order_spec, rank_classes, rank_keys, row_by_row,
 };
 use super::storage::Wanted;
-use super::{ColId, Engine, FCtx, Field, TabId, candidate_row, out_v, visible, visual_fields, visual_time};
+use super::{
+    ColId, Combos, Engine, Env, FCtx, Field, Narrowed, TabId, candidate_row, out_v, planned_columns, row_of,
+    visible, visual_fields, visual_time,
+};
 
 #[cfg(test)]
 thread_local! {
     /// Tests stop the export sooner than its time budget.
     static DEADLINE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    /// The candidates asked of the plan by blocks on this thread.
+    pub(in crate::preview) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Stops an export's evaluation of its groups after `d` instead of its time budget (tests).
@@ -97,6 +106,9 @@ fn first_batch(n: usize) -> usize {
 fn first_batch(_n: usize) -> usize {
     4
 }
+
+/// Most groups whose value is computed to find the first ones, by blocks: some 50 bytes each.
+const MOST_GROUPS: usize = 50_000_000;
 
 /// Most combinations of one table counted ([`Walk::count`]): a key each, about 50 MB.
 const MAX_COUNTED: usize = 2_000_000;
@@ -134,7 +146,7 @@ pub(in crate::preview) fn first_rows(
         }
         _ => None,
     };
-    let mut eng = Engine::new(ctx);
+    let mut eng = Engine::of_visual(ctx);
     let (fields, columns, group_names) = visual_fields(&mut eng, v, q)?;
     let shown = v.fields.len();
     let groups = eng.group_cols.clone();
@@ -160,10 +172,21 @@ pub(in crate::preview) fn first_rows(
     let mut ignored = Vec::new();
     let base = eng.outer_ctx(q.filters, &mut ignored)?;
     let valued = fields.iter().take(shown).any(|f| !matches!(f, Field::Group(_)));
-    let walk = eng.listing(valued, |eng| Walk::new(eng, &base, &groups, &order, n))?;
-    let Some(mut walk) = walk else {
-        return Ok(None);
+    // by blocks, columns of several tables: the combinations the values' rows hold, not every crossing
+    let mut met = None;
+    if by_value.is_none() && valued && super::batch::on() {
+        let shown_values = fields.iter().take(shown).filter_map(Field::item);
+        if let Some(behind) = eng.rows_behind(shown_values, &Env::new(), &base, &groups) {
+            met = eng.listing(true, |eng| Met::new(eng, &base, &groups, &order, &behind))?;
+        }
+    }
+    let walk = match met {
+        Some(_) => None,
+        None => eng.listing(valued, |eng| Walk::new(eng, &base, &groups, &order, n))?,
     };
+    if walk.is_none() && met.is_none() {
+        return Ok(None);
+    }
     // the groups come in the visual's order: every grouping column but the last changes slower
     // than the next one, so a grouped aggregation keeps their filters in its cached scan's base
     let slow: Vec<ColId> = order
@@ -180,19 +203,31 @@ pub(in crate::preview) fn first_rows(
         n,
         until,
         stopped: false,
+        waiting: Vec::new(),
+        at_once: 0,
         fields: &fields,
         shown,
         base: &base,
         groups: &groups,
         named: &named,
     };
-    let total = match by_value {
-        None => {
-            eng.slow = slow;
-            walk.run(&mut eng, &mut |eng, cand, held| made.take(eng, cand, held, None))?;
+    let total = match (by_value, walk) {
+        (_, None) => {
+            if let Some(met) = met {
+                // (nearly each of them has a value: one reading of the rows for all those wanted)
+                made.at_once = usize::MAX;
+                met.run(&mut eng, n, &mut |eng, cand| made.take(eng, cand, false, None))?;
+                made.those_waiting(&mut eng)?;
+            }
             Total::All
         }
-        Some((at, desc, rows)) => {
+        (None, Some(mut walk)) => {
+            eng.slow = slow;
+            walk.run(&mut eng, &mut |eng, cand, held| made.take(eng, cand, held, None))?;
+            made.those_waiting(&mut eng)?;
+            Total::All
+        }
+        (Some((at, desc, rows)), Some(mut walk)) => {
             if !walk.strict() {
                 return Ok(None);
             }
@@ -260,6 +295,7 @@ pub(in crate::preview) fn first_rows(
                         }
                     }
                 }
+                let go = go.and_then(|go| Ok(made.those_waiting(eng)? && go));
                 eng.wanted = Vec::new();
                 go
             };
@@ -273,6 +309,7 @@ pub(in crate::preview) fn first_rows(
                             false => made.take(eng, cand, held, Some(at)),
                         },
                     );
+                    let go = go.and_then(|go| Ok(made.those_waiting(eng)? && go));
                     eng.slow = Vec::new();
                     go
                 };
@@ -380,11 +417,34 @@ fn valued(
         model: ctx.model,
         limits,
     };
-    let mut g = match row_by_row(&mut c, &one, &q1) {
+    // by blocks: the value of every group, held as columns in the visual's order
+    let by_blocks = super::batch::on();
+    let before = std::mem::take(&mut c.st.as_columns);
+    if by_blocks {
+        c.st.as_columns = AsColumns::wanted(true);
+    }
+    let made = match by_blocks {
+        true => super::evaluate_among(&mut c, &one, &q1, Some(MOST_GROUPS)),
+        false => row_by_row(&mut c, &one, &q1),
+    };
+    let held = match by_blocks {
+        true => c.st.as_columns.take(),
+        false => None,
+    };
+    c.st.as_columns = before;
+    let mut g = match made {
         Ok(g) => g,
         Err(Fail::Unsupported(r)) if r == crate::CANCELLED => return Err(Fail::Unsupported(r)),
         Err(_) => return Ok(None),
     };
+    if let (Some(held), Total::Counted(total)) = (held, &g.total) {
+        let most = limits.rows_per_visual.min(held.len());
+        return Ok(Some(Valued {
+            rows: (0..most).map(|i| held.row(i)).collect(),
+            fields: keep,
+            total: *total,
+        }));
+    }
     let total = match g.total {
         Total::All => g.rows.len(),
         Total::Counted(k) => k.max(g.rows.len()),
@@ -406,6 +466,10 @@ struct Made<'f> {
     n: usize,
     until: Duration,
     stopped: bool,
+    /// The candidates the plan by blocks is to be asked for together, with what [`Made::take`] is told of each, and how
+    /// many it is asked for at a time: [`MORE`] times as many each time.
+    waiting: Vec<Candidate>,
+    at_once: usize,
     fields: &'f [Field],
     shown: usize,
     base: &'f FCtx,
@@ -414,11 +478,93 @@ struct Made<'f> {
     named: &'f dyn Fn(usize, Fail) -> Fail,
 }
 
+/// A candidate's codes, whether one table's row holds it, and the field whose value has to be blank.
+type Candidate = (Vec<u32>, bool, Option<usize>);
+
+/// Candidates asked of the plan by blocks at first.
+const AT_ONCE: usize = crate::preview::limit(1024, 3);
+
+/// How many times as many candidates each time: whatever their number, a scan of the rows is most of the time.
+const MORE: usize = 8;
+
 impl Made<'_> {
+    /// [`Made::take`], by the plan by blocks where it is on: the candidate waits for others.
+    fn take(
+        &mut self,
+        eng: &mut Engine<'_, '_>,
+        cand: &[u32],
+        held: bool,
+        blank_at: Option<usize>,
+    ) -> Result<bool, Fail> {
+        if !super::batch::on() || eng.store.is_none() {
+            return self.take_one(eng, cand, held, blank_at);
+        }
+        self.waiting.push((cand.to_vec(), held, blank_at));
+        let wanted = self.n.saturating_add(1).saturating_sub(self.kept.len());
+        match self.waiting.len() < wanted.min(self.at_once.max(AT_ONCE)) {
+            true => Ok(true),
+            false => self.those_waiting(eng),
+        }
+    }
+
+    /// Takes the candidates that wait, in their order; `false` as [`Made::take_one`] says it.
+    fn those_waiting(&mut self, eng: &mut Engine<'_, '_>) -> Result<bool, Fail> {
+        let waiting = std::mem::take(&mut self.waiting);
+        if waiting.is_empty() {
+            return Ok(!self.stopped && self.kept.len() <= self.n);
+        }
+        if !self.kept.is_empty() && eng.start.elapsed() >= self.until {
+            self.stopped = true;
+            return Ok(false);
+        }
+        #[cfg(test)]
+        ASKED.with(|n| n.set(n.get().saturating_add(waiting.len())));
+        self.at_once = waiting.len().saturating_mul(MORE);
+        let mut cells = Combos::with_capacity(self.groups.len(), waiting.len());
+        waiting.iter().for_each(|(cand, ..)| cells.push(cand));
+        // (they have the time of an export, as one after the other)
+        let most = std::mem::replace(&mut eng.max_work, u64::MAX);
+        let made = planned_columns(eng, self.fields, self.base, self.groups, &cells);
+        eng.max_work = most;
+        let made = match made {
+            Some(Ok(made)) => made,
+            Some(Err(Fail::Unsupported(_))) if !self.kept.is_empty() && eng.start.elapsed() >= self.until => {
+                self.stopped = true;
+                return Ok(false);
+            }
+            Some(Err(e)) => return Err(e),
+            None => {
+                for (cand, held, blank_at) in &waiting {
+                    if !self.take_one(eng, cand, *held, *blank_at)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+        };
+        for (i, (cand, _, blank_at)) in waiting.iter().enumerate() {
+            let named = self.named;
+            let row = row_of(eng, self.fields, self.shown, self.groups, cand, |_, f, _| {
+                made.at(f, i).map_err(|e| named(f, e))
+            })?;
+            self.keep(row, *blank_at);
+            if self.kept.len() > self.n {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Keeps the row of a candidate, unless `blank_at` is a field of it that has a value.
+    fn keep(&mut self, row: Option<Vec<Out>>, blank_at: Option<usize>) {
+        let there = |row: &Vec<Out>| blank_at.is_none_or(|i| row.get(i).is_none_or(|o| *o == Out::Blank));
+        self.kept.extend(row.filter(there));
+    }
+
     /// Evaluates candidate `cand` (`held`: one table's row holds it) and keeps its row, unless
     /// every shown value is blank or, with `blank_at`, that field's value is not blank; `false`
     /// once the rows wanted are made or the time budget passed.
-    fn take(
+    fn take_one(
         &mut self,
         eng: &mut Engine<'_, '_>,
         cand: &[u32],
@@ -441,13 +587,10 @@ impl Made<'_> {
             held,
             self.named,
         ) {
-            Ok(Some(row)) => {
-                if blank_at.is_none_or(|i| row.get(i).is_none_or(|o| *o == Out::Blank)) {
-                    self.kept.push(row);
-                }
+            Ok(row) => {
+                self.keep(row, blank_at);
                 Ok(self.kept.len() <= self.n)
             }
-            Ok(None) => Ok(true),
             // the deadline passed during this group's evaluation: the rows made so far
             Err(Fail::Unsupported(_)) if !self.kept.is_empty() && eng.start.elapsed() >= self.until => {
                 self.stopped = true;
@@ -470,10 +613,145 @@ impl Made<'_> {
     }
 }
 
+/// The combinations of a visual's columns of several tables that some row of its values holds
+/// ([`Engine::held_combos`]), read in the visual's order: at 10 M rows, a day's customers with 2,000 products
+/// and 200 stores are 400,000 crossings each, nearly all without a value.
+struct Met {
+    cells: Combos,
+    /// Each column in the visual's order: its place in a combination, its codes' ranks (tied values share one).
+    ranked: Vec<(usize, Ranked)>,
+}
+
+/// A combination's rank key, then its place in the list, which orders those that tie.
+type Place = (u128, u32);
+
+impl Met {
+    /// `None` when `groups` are of one table (its rows are walked), when the combinations are not listed from the rows of
+    /// `behind` or are too many, or when the ranks do not fit a key.
+    fn new(
+        eng: &mut Engine<'_, '_>,
+        base: &FCtx,
+        groups: &[ColId],
+        order: &[(usize, bool)],
+        behind: &[TabId],
+    ) -> Result<Option<Met>, Fail> {
+        let mut spec = Vec::with_capacity(order.len());
+        let mut tables = HashSet::new();
+        for (g, desc) in order {
+            let Some(c) = groups.get(*g).copied() else {
+                return Ok(None);
+            };
+            let t = eng.col_table(c)?;
+            tables.insert(t);
+            let table = eng.tabs.get(t).map(|x| x.name.clone()).unwrap_or_default();
+            let column = eng.cols.get(c).map(|i| i.name.clone()).unwrap_or_default();
+            spec.push((table, column, eng.col(c)?, *desc));
+        }
+        if tables.len() < 2 {
+            return Ok(None);
+        }
+        let most = std::mem::replace(&mut eng.max_candidates, MOST_GROUPS);
+        let cells = eng.combos(base, groups, Narrowed::OwnWithPartner, Some(behind));
+        eng.max_candidates = most;
+        let cells = match cells {
+            Ok(cells) => cells,
+            Err(Fail::Unsupported(r)) if r.ends_with(super::CANDIDATES_CAP) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if u32::try_from(cells.len()).is_err() {
+            return Ok(None);
+        }
+        let Some((ranked, _)) = rank_classes(eng.ctx, &spec) else {
+            return Ok(None);
+        };
+        let ranked = order.iter().map(|(g, _)| *g).zip(ranked).collect();
+        Ok(Some(Met { cells, ranked }))
+    }
+
+    /// Hands the combinations to `f` in order until it returns `false`, those of `n` rows first, then twice as many each time.
+    fn run<F>(&self, eng: &mut Engine<'_, '_>, n: usize, f: &mut F) -> Result<(), Fail>
+    where
+        F: FnMut(&mut Engine<'_, '_>, &[u32]) -> Result<bool, Fail>,
+    {
+        let (mut after, mut m) = (None, first_batch(n));
+        loop {
+            eng.tick(self.cells.len())?;
+            let bytes = m.min(self.cells.len()).saturating_mul(size_of::<Place>());
+            let _held = eng.charge_bytes(&|| format!("the order of {m} rows"), bytes.saturating_mul(2))?;
+            let first = self.first(after, m);
+            for (_, i) in &first {
+                if !f(eng, self.codes(*i as usize))? {
+                    return Ok(());
+                }
+            }
+            match first.last() {
+                Some(last) if first.len() >= m => after = Some(*last),
+                _ => return Ok(()),
+            }
+            m = m.saturating_mul(2);
+        }
+    }
+
+    /// The codes of combination `i`.
+    fn codes(&self, i: usize) -> &[u32] {
+        let width = self.cells.width;
+        let from = i.saturating_mul(width);
+        self.cells
+            .codes
+            .get(from..from.saturating_add(width))
+            .unwrap_or(&[])
+    }
+
+    /// The `m` first places after `after`, in order.
+    fn first(&self, after: Option<Place>, m: usize) -> Vec<Place> {
+        let cut = |found: &mut Vec<Place>| {
+            if let Some(last) = m.checked_sub(1).filter(|last| *last < found.len()) {
+                found.select_nth_unstable(last);
+                found.truncate(m);
+            }
+        };
+        let room = m.saturating_mul(2);
+        let mut found: Vec<Place> = Vec::with_capacity(room.min(self.cells.len()));
+        // no place past the greatest of `m` found is one of the first
+        let mut most: Option<Place> = None;
+        for i in 0..self.cells.len() {
+            let codes = self.codes(i);
+            let key = self.ranked.iter().fold(0u128, |k, (g, (ranks, _))| {
+                let rank = &ranks.0;
+                let own = codes
+                    .get(*g)
+                    .and_then(|c| rank.get(*c as usize))
+                    .copied()
+                    .unwrap_or(0);
+                k.saturating_mul(rank.len().max(1) as u128)
+                    .saturating_add(u128::from(own))
+            });
+            let place = (key, u32::try_from(i).unwrap_or(u32::MAX));
+            if after.is_some_and(|a| place <= a) || most.is_some_and(|most| place > most) {
+                continue;
+            }
+            found.push(place);
+            if found.len() >= room {
+                cut(&mut found);
+                most = found.iter().max().copied();
+            }
+        }
+        cut(&mut found);
+        found.sort_unstable();
+        found
+    }
+}
+
 /// A run of tied combinations of one table: its rank key and its combinations (first row, or
 /// code, where the general evaluator lists them so; key of their codes), in the general
 /// evaluator's order.
 type Block = (u128, Vec<(u64, u128)>);
+
+/// A row's rank key, its combination's key and its place among tied combinations.
+type Offered = (u128, u128, u64);
+
+/// Rows of a table from which those of its first ranks are found before any key is made.
+const MANY_ROWS: usize = crate::preview::limit(1 << 18, 256);
 
 /// A run of one table's grouping columns in the visual's order: the table, its columns so far
 /// (grouping column, descending), and for a table met before the run before it and how many of
@@ -510,7 +788,7 @@ struct Level {
     /// The blank row is a candidate.
     blank: bool,
     /// Every block, when one pass read them all.
-    all: Option<Rc<Vec<Block>>>,
+    all: Option<Arc<Vec<Block>>>,
     /// A run of a table met before in the order: the level of its last run there and how many of
     /// `cols` are that run's (the first ones); its combinations are walked within the one picked
     /// there.
@@ -708,21 +986,21 @@ impl Walk {
         after: Option<u128>,
         m: usize,
         within: Option<u128>,
-    ) -> Result<(Rc<Vec<Block>>, bool), Fail> {
+    ) -> Result<(Arc<Vec<Block>>, bool), Fail> {
         let Some(level) = self.levels.get_mut(li) else {
-            return Ok((Rc::default(), false));
+            return Ok((Arc::default(), false));
         };
         if after.is_none()
             && within.is_none()
             && let Some(all) = &level.all
         {
-            return Ok((Rc::clone(all), false));
+            return Ok((Arc::clone(all), false));
         }
         eng.tick(level.rows)?;
         let (blocks, more) = level.first_blocks(after, m, within);
-        let blocks = Rc::new(blocks);
+        let blocks = Arc::new(blocks);
         if after.is_none() && within.is_none() && !more {
-            level.all = Some(Rc::clone(&blocks));
+            level.all = Some(Arc::clone(&blocks));
         }
         Ok((blocks, more))
     }
@@ -842,14 +1120,7 @@ impl Level {
                     continue;
                 }
                 let key = if self.strict { *r } else { *k };
-                // a combination's place among those it ties with: its first row, or its code
-                // (the blank code last) where the general evaluator lists them by code
-                let place = match self.by_code {
-                    true if key == 0 => u64::MAX,
-                    true => u64::try_from(key).unwrap_or(u64::MAX),
-                    false => row as u64,
-                };
-                f(*r, key, place);
+                f(*r, key, self.place(key, row));
             }
             start += len;
         }
@@ -858,6 +1129,103 @@ impl Level {
             if keep(r) {
                 f(r, k, u64::MAX);
             }
+        }
+    }
+
+    /// What [`Level::each_row`] hands of the rows whose first column has the first ranks from that of `after` on, as many
+    /// ranks as hold more than `m` rows after it, and whether rows are left after them: the rows of each rank are counted
+    /// first, so that no key is made for the others. `None`: too few rows for that.
+    fn leading(&self, after: Option<u128>, m: usize) -> Option<(Vec<Offered>, bool)> {
+        if self.rows < MANY_ROWS || self.prefix.is_some() || self.reaches.iter().any(|r| !r.hops.is_empty()) {
+            return None;
+        }
+        let (first, (ranks, _)) = (self.reaches.first()?, self.ranked.first()?);
+        let ranks = &ranks.0;
+        let div = self
+            .ranked
+            .iter()
+            .skip(1)
+            .fold(1u128, |d, (r, _)| d.saturating_mul(r.0.len().max(1) as u128));
+        let from = after.map_or(0, |a| usize::try_from(a / div).unwrap_or(usize::MAX));
+        let tasks = self.rows.div_ceil(GROUP_BLOCK);
+        // the rank of the first column of each visible row of a task
+        let each = |task: usize, f: &mut dyn FnMut(usize, usize)| {
+            let start = task.saturating_mul(GROUP_BLOCK);
+            let mut codes = vec![0u32; GROUP_BLOCK.min(self.rows.saturating_sub(start))];
+            first.fill(start, &mut codes, &mut Vec::new());
+            for (i, c) in codes.iter().enumerate() {
+                let row = start.saturating_add(i);
+                if visible(self.mask.as_ref(), row) {
+                    f(row, ranks.get(*c as usize).copied().unwrap_or(0) as usize);
+                }
+            }
+        };
+        let counts: Vec<AtomicU32> = std::iter::repeat_with(AtomicU32::default)
+            .take(ranks.len().max(1))
+            .collect();
+        let count = |task: usize| {
+            each(task, &mut |_, rank| {
+                if let Some(n) = counts.get(rank) {
+                    n.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        };
+        pool::map(tasks, count)?;
+        // (the rows of the first rank may all be before `after`)
+        let (mut held, mut to, mut beyond) = (0usize, from, false);
+        for (rank, n) in counts.iter().enumerate().skip(from.saturating_add(1)) {
+            let n = n.load(Ordering::Relaxed) as usize;
+            if held > m && n > 0 {
+                beyond = true;
+                break;
+            }
+            held = held.saturating_add(n);
+            to = rank;
+        }
+        let made = pool::map(tasks, |task| {
+            let mut out: Vec<Offered> = Vec::new();
+            each(task, &mut |row, rank| {
+                if (from..=to).contains(&rank) {
+                    out.push(self.offered(row));
+                }
+            });
+            out
+        })?;
+        let mut rows: Vec<Offered> = made.into_iter().flatten().collect();
+        if self.blank {
+            let (rank, key) = self.blank_keys();
+            // (past the ranks read, those between are to come first)
+            match rank / div <= to as u128 {
+                true => rows.push((rank, key, u64::MAX)),
+                false => beyond = true,
+            }
+        }
+        Some((rows, beyond))
+    }
+
+    /// Row `row` as [`Level::each_row`] hands it.
+    fn offered(&self, row: usize) -> Offered {
+        let (mut rank, mut own) = (0u128, 0u128);
+        for ((reach, (ranks, _)), card) in self.reaches.iter().zip(&self.ranked).zip(&self.cards) {
+            let code = reach.data.codes.get(row).unwrap_or(0);
+            let ranks = &ranks.0;
+            let place = ranks.get(code as usize).copied().unwrap_or(0);
+            rank = rank
+                .saturating_mul(ranks.len().max(1) as u128)
+                .saturating_add(u128::from(place));
+            own = own.saturating_mul(*card).saturating_add(u128::from(code));
+        }
+        let key = if self.strict { rank } else { own };
+        (rank, key, self.place(key, row))
+    }
+
+    /// A combination's place among those it ties with: its first row, or its code (the blank code last) where the
+    /// general evaluator lists them by code.
+    fn place(&self, key: u128, row: usize) -> u64 {
+        match self.by_code {
+            true if key == 0 => u64::MAX,
+            true => u64::try_from(key).unwrap_or(u64::MAX),
+            false => row as u64,
         }
     }
 
@@ -871,7 +1239,15 @@ impl Level {
             after,
             more: false,
         };
-        self.each_row(within, &mut |rank, key, place| top.offer(rank, key, place));
+        match self.leading(after, top.m).filter(|_| within.is_none()) {
+            Some((rows, beyond)) => {
+                for (rank, key, place) in rows {
+                    top.offer(rank, key, place);
+                }
+                top.more |= beyond;
+            }
+            None => self.each_row(within, &mut |rank, key, place| top.offer(rank, key, place)),
+        }
         let more = top.more;
         let mut blocks: Vec<Block> = Vec::with_capacity(top.sizes.len());
         for ((rank, key), place) in top.keys {

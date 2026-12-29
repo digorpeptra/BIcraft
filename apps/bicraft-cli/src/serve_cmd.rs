@@ -45,6 +45,8 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:7878";
 const DEFAULT_GRACE_SECS: u64 = 30;
 /// Exit code of a shutdown that cancelled requests or discarded unsaved changes.
 const SHUTDOWN_LOST: u8 = 3;
+/// What a server that sizes itself leaves aside first (docs/beyond-ram.md, "What a server holds beyond its limit").
+const SERVER_BASE: u64 = 256 << 20;
 /// The memory limit of a server whose system says nothing of its memory (Windows, macOS) and
 /// that was given none (docs/server-mode.md, "Caps").
 const FALLBACK_MEMORY_LIMIT: u64 = 4 << 30;
@@ -512,7 +514,7 @@ fn call_time(flag: &str, v: &str) -> Result<u64, Failure> {
 }
 
 /// The process' memory limit in server mode, and where it comes from: `--memory-limit`, else
-/// `BICRAFT_MEMORY_LIMIT`, else three quarters of the memory the system gives the process
+/// `BICRAFT_MEMORY_LIMIT`, else two thirds of what the system gives the process but for 256 MiB
 /// (`system`: a container's limit or the machine's memory), else 4 GiB. A server always has
 /// one (docs/server-mode.md, "Caps"); a variable saying `none` is refused.
 pub(crate) fn memory_limit(
@@ -534,8 +536,11 @@ pub(crate) fn memory_limit(
     }
     Ok(match system {
         Some(total) => (
-            (total / 4).saturating_mul(3),
-            "three quarters of the system's memory",
+            // (the margin of the Helm charts, the other way round; a small container keeps a third)
+            (total.saturating_sub(SERVER_BASE) / 3)
+                .saturating_mul(2)
+                .max(total / 3),
+            "two thirds of the system's memory but for 256 MiB",
         ),
         None => (
             FALLBACK_MEMORY_LIMIT,
@@ -916,6 +921,7 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     )
     .map_err(|e| usage(format!("serve: {e}")))?;
     bicraft_mem::set_limit(Some(usize::try_from(memory).unwrap_or(usize::MAX)));
+    crate::keep_little();
     if let Some(d) = &o.viewer_logins_dir {
         logins_dir_check(d, &o.root).map_err(|e| usage(format!("serve: --viewer-logins-dir {e}")))?;
     }
@@ -1257,12 +1263,22 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     // harnesses): with `--drain-on-stdin-close`, the end of standard input starts the same drain.
     if o.drain_on_stdin_close {
         let stdin_signal = Arc::clone(&signal);
-        std::thread::spawn(move || {
+        let stdin = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
             let mut buf = [0u8; 4096];
             let mut stdin = std::io::stdin().lock();
             while matches!(stdin.read(&mut buf), Ok(n) if n > 0) {}
             stdin_signal.raise();
         });
+        if let Err(e) = stdin {
+            say(
+                format,
+                "warn",
+                "start",
+                &format!(
+                    "bicraft serve: warning: the end of standard input is not watched ({e}): it starts no drain"
+                ),
+            );
+        }
     }
     signal.wait();
     say(
@@ -1985,7 +2001,14 @@ mod tests {
             2 * gib
         );
         assert_eq!(memory_limit(None, Some("8G"), Some(16 * gib)).unwrap().0, 8 * gib);
-        assert_eq!(memory_limit(None, None, Some(16 * gib)).unwrap().0, 12 * gib);
+        // (sized by itself, it holds in its container with the margin of the charts, whatever its size)
+        for container in [gib, 4 * gib, 16 * gib] {
+            let limit = memory_limit(None, None, Some(container)).unwrap().0;
+            assert!(
+                limit + limit / 2 + SERVER_BASE <= container && limit > container / 4,
+                "{limit}"
+            );
+        }
         assert_eq!(
             memory_limit(None, Some(" "), None).unwrap().0,
             FALLBACK_MEMORY_LIMIT

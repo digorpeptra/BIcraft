@@ -11,12 +11,17 @@ use std::sync::Arc;
 use super::{
     Acc, Agg, ColData, ColId, Engine, Entry, EntryKey, FCtx, Fail, Lut, MAX_ENTRY_BYTES, TabId, scan,
 };
+use crate::preview::bound;
 use crate::preview::general::FKind;
 
 /// Groups the scan by both may make for each row of the facts, and whatever the rows, to be read after one
 /// other value. With more, those the rows hold have to be numbered first.
 const GROUPS_PER_ROW: usize = 4;
 const FEW_GROUPS: usize = 1 << 14;
+/// Groups of a scan by both that a core keeps near; and with more, the other values asked before it is worth it: the
+/// rows are then sorted by group, which takes as long as three scans or so of one value each.
+const NEAR_GROUPS: usize = crate::preview::limit(1 << 17, 1 << 10);
+const OTHERS_FAR: usize = 3;
 /// The other values asked before that is worth it, and the rows for each group of one value: finding the
 /// place of a group among the numbered ones costs as much as reading some rows.
 const OTHERS: usize = crate::preview::limit(8, 2);
@@ -71,11 +76,13 @@ impl Engine<'_, '_> {
             .iter()
             .fold(1usize, |n, (_, l)| n.saturating_mul(l.card.max(1)));
         let both = groups.saturating_mul(card);
-        let others = match both <= n.saturating_mul(GROUPS_PER_ROW).max(FEW_GROUPS) {
-            true => 1,
-            false => OTHERS,
+        let numbered = both > n.saturating_mul(GROUPS_PER_ROW).max(bound(FEW_GROUPS, 2));
+        let others = match numbered {
+            true => OTHERS,
+            false if both > NEAR_GROUPS => OTHERS_FAR,
+            false => 1,
         };
-        if others > 1 && groups > n / ROWS_PER_GROUP {
+        if numbered && groups > n / ROWS_PER_GROUP {
             return Ok(None);
         }
         // the grouping by both, without that filter

@@ -19,8 +19,11 @@ pub const KIND: &str = "BicraftWorkspace";
 pub const PLURAL: &str = "bicraftworkspaces";
 /// Field manager of every server-side apply, and the `app.kubernetes.io/managed-by` label.
 pub const MANAGER: &str = "bicraft-controller";
-/// The pod margin above `BICRAFT_MEMORY_LIMIT` (docs/beyond-ram.md, lot 5).
-pub const POD_MARGIN_MIB: u64 = 64;
+/// The memory of a pod in MiB for `limit`, its `BICRAFT_MEMORY_LIMIT`: half as much again, and 256 MiB. Measured with 1 to 16
+/// askers at once (docs/beyond-ram.md, "What a server holds beyond its limit").
+pub fn pod_memory_mib(limit: u64) -> u64 {
+    limit.saturating_add(limit / 2).saturating_add(256)
+}
 /// Identity headers the gateway sets on forwarded requests (the workspace pods trust them from the
 /// gateway's address only; any incoming copy is removed).
 pub const USER_HEADER: &str = "X-Bicraft-Gateway-User";
@@ -86,7 +89,7 @@ impl AccessMode {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SizeClass {
-    /// `BICRAFT_MEMORY_LIMIT` in MiB; the pod limit is this + 64 MiB. 0 = no limit.
+    /// `BICRAFT_MEMORY_LIMIT` in MiB; the pod limit is this, half of it and 256 MiB ([`pod_memory_mib`]). 0 = no limit.
     #[serde(rename = "memoryLimitMiB")]
     pub memory_limit_mib: u64,
     /// `BICRAFT_MEMORY_BUDGET` in MiB; 0 = half of the limit (the server's default).

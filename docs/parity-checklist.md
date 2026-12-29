@@ -83,7 +83,7 @@ Open P0 authoring items: Refresh from databases and online services (SQL Server,
 
 Open P0 viewer items in the app: none.
 
-**Desktop UI inventory** (185 groups, 1615 controls read in Desktop, 127 of them out of scope): of the 1488 in-scope controls, 776 sit in groups BIcraft has done, 585 partial, 127 missing; **coverage 72%** (done 1, partial 0.5, weighted by controls).
+**Desktop UI inventory** (185 groups, 1615 controls read in Desktop, 127 of them out of scope): of the 1488 in-scope controls, 779 sit in groups BIcraft has done, 582 partial, 127 missing; **coverage 72%** (done 1, partial 0.5, weighted by controls).
 
 | Surface | Groups | Controls | Done | Partial | Missing | Out of scope | Coverage |
 |---|---|---|---|---|---|---|---|
@@ -98,7 +98,7 @@ Open P0 viewer items in the app: none.
 | File view | 9 | 36 | 6 | 27 | 0 | 3 | 59% |
 | Panes | 29 | 420 | 296 | 109 | 0 | 15 | 87% |
 | Dialogs | 43 | 480 | 78 | 207 | 126 | 69 | 44% |
-| Power Query | 22 | 151 | 95 | 43 | 0 | 13 | 84% |
+| Power Query | 22 | 151 | 98 | 40 | 0 | 13 | 86% |
 <!-- /SUMMARY -->
 
 ## Authoring rows
@@ -516,7 +516,7 @@ Publish, Share and sign-in (they need an account).
 | Dialogs | About (first read): version, copy diagnostics, privacy statement | 3 | D | Licences page · none; the statement a link to Microsoft's site · File › About (placed) · G132 |
 | Dialogs | Options › Global: data load, Power Query editor, DirectQuery, R scripting, Python scripting, security, privacy, regional settings, updates, usage data, diagnostics, preview features, save and recover, report settings, Copilot | 15 | P | Options dialog (P) · none · File › Options (placed) · G106 |
 | Dialogs | Options › Global › Data load (first read): type detection (3), background data (3), parallel loading (2), auto date/time, value filter behaviour independent in new files (new in 2.160), data cache (3), Q&A cache (3), folded artifacts cache | 17 | P | Options dialog (P: auto date/time and type detection; caches are Desktop's own) · none · File › Options (placed) · G106 |
-| Dialogs | Options › Global › Power Query editor (first read): query settings pane, formula bar, monospaced, show whitespace, always allow parameters, M IntelliSense | 6 | P | Power Query editor (its View tab; no monospaced or whitespace switch) · none · Power Query editor › View (misplaced: not in Options) · G128 |
+| Dialogs | Options › Global › Power Query editor (first read): query settings pane, formula bar, monospaced, show whitespace, always allow parameters, M IntelliSense | 6 | P | Power Query editor (its View tab; left: always allow parameters) · none · Power Query editor › View (misplaced: not in Options) · G128 |
 | Dialogs | Options › Global › DirectQuery (first read): SAP HANA as relational | 1 | M | DirectQuery · user's own · none · G21 |
 | Dialogs | Options › Global › R scripting and Python scripting (first read): home folders, IDE, detected installs | 9 | O | Python and R (BIcraft never runs scripts) · none · none |
 | Dialogs | Options › Global › Security (first read): native query approval, certificate revocation (3), web preview warning, data extensions (2), desktop bridge for external tools (new in 2.160), custom visual warning, ArcGIS, map visuals, authentication browser, protection rights cache, new connection experience, approved AD FS services | 15 | P | Options dialog (P: native query approval and data extensions are BIcraft's own allow lists) · none; ArcGIS and map visuals closed (map tiles/geocoding), AD FS and protection closed (sign-in/tenant) · File › Options (placed) · G106 |
@@ -551,10 +551,10 @@ Publish, Share and sign-in (they need an account).
 | Power Query | Home › Query: refresh preview, properties, advanced editor, manage | 4 | D | Power Query editor; Advanced editor · none · Power Query editor › Home (placed) |
 | Power Query | Home › Manage columns, Reduce rows, Sort: choose columns, remove columns, keep rows, remove rows, sort ascending, sort descending | 6 | D | Editor's other transforms (keep and remove rows) · none · Power Query editor › Home (placed) |
 | Power Query | Home › Transform: split column, group by, data type, use first row as headers, replace values | 5 | D | Power Query editor · none · Power Query editor › Home (placed) |
-| Power Query | Home › Combine: merge queries, append queries, combine files (the right end of the tab, re-checked: nothing after it) | 3 | P | Editor's other transforms (combine files) · none · Power Query editor › Home (placed) · G67 |
+| Power Query | Home › Combine: merge queries, append queries, combine files (the right end of the tab, re-checked: nothing after it) | 3 | D | Editor's other transforms (combine files: `query.combine_files`) · none · Power Query editor › Home (placed) · G67 |
 | Power Query | Transform › Table: group by, use first row as headers, transpose, reverse rows, count rows | 5 | D | Editor's other transforms (count rows 2026-12-23) · none · Power Query editor › Transform (placed) · G67 |
 | Power Query | Transform › Any column: data type, detect data type, rename, replace values, fill, pivot, unpivot, move, convert to list | 9 | D | Editor's other transforms (`query.detect_types`, `to_list` 2026-12-23) · none · Power Query editor › Transform (placed) · G67 |
-| Power Query | Transform › Text column: split column, format, merge columns, extract, parse | 5 | P | Editor's other transforms (Split by delimiter or number of characters; left: by positions and case) · none · Power Query editor › Transform (placed) · G67 |
+| Power Query | Transform › Text column: split column, format, merge columns, extract, parse | 5 | P | Editor's other transforms (Split by delimiter, number of characters, positions and case; left: split into rows) · none · Power Query editor › Transform (placed) · G67 |
 | Power Query | Transform › Number column: statistics, standard, scientific, trigonometry, rounding, information | 6 | D | Editor's other transforms · none · Power Query editor › Transform (placed) |
 | Power Query | Transform › Date and time column: date, time, duration | 3 | D | Editor's other transforms · none · Power Query editor › Transform (placed) |
 | Power Query | Transform › Scripts: run an R script, run a Python script | 2 | O | Python and R (BIcraft never runs scripts) · none · none |

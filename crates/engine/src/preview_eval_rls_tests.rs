@@ -67,7 +67,7 @@ pub(super) fn cross(
     if down {
         let kept = rows(r.to_t, to.codes.len());
         let (shown, reach) = (blanks.shown(r.to_t), blanks.reach(r.to_t));
-        let blank = if r.one_to_one { shown } else { reach };
+        let blank = if r.one_to_one { shown } else { reach && r.to_one };
         let mut ok = vec![false; to.values.len()];
         for (i, k) in kept.iter().enumerate() {
             if *k && let Some(slot) = ok.get_mut(code(&to, i)) {
@@ -80,11 +80,11 @@ pub(super) fn cross(
                 None => blank,
             })
             .collect();
-        // a one-to-one's blank row follows the other side's; a many side has none
+        // each blank row follows the other side's
         if r.one_to_one {
             Ok((m, shown, reach))
         } else {
-            Ok((m, true, true))
+            Ok((m, blank, blank))
         }
     } else {
         let kept = rows(r.from_t, from.codes.len());

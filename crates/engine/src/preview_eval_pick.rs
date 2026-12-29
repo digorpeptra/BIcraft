@@ -47,10 +47,13 @@ use std::collections::{HashMap, HashSet};
 use bicraft_dax::ast::Expr;
 use bicraft_model::DataType;
 
+use bicraft_scan::pool::Looking as _;
+
 use super::super::Fail;
 use super::tables::{sort_cmp, sort_rows, stored_row_key};
 use super::{
-    ColId, Engine, Scope, TCol, Tab, TabId, V, arg, dax_error, keyword, need, num, subset, truth, unsupported,
+    ColId, Engine, Scope, TCol, Tab, TabId, V, arg, dax_error, keyword, lineage_at, need, num, subset, truth,
+    unsupported,
 };
 
 /// Most rows `ADDMISSINGITEMS` builds.
@@ -65,7 +68,7 @@ pub(super) fn handles_table(up: &str) -> bool {
 }
 
 /// A row count: truncated; blank, negative and NaN are 0.
-fn count(x: Option<f64>) -> usize {
+pub(super) fn count(x: Option<f64>) -> usize {
     match x {
         Some(v) if v >= 1.0 => v as usize,
         _ => 0,
@@ -104,6 +107,48 @@ fn is_rollup(e: &Expr) -> bool {
     ))
 }
 
+/// The rows of `SAMPLE`, `n` of those in the order `order`.
+pub(super) fn sampled(n: usize, order: Vec<usize>) -> Vec<usize> {
+    let len = order.len();
+    match n {
+        0 => Vec::new(),
+        n if n >= len => order,
+        1 => order.into_iter().take(1).collect(),
+        n => sample_positions(n, len)
+            .into_iter()
+            .filter_map(|p| order.get(p).copied())
+            .collect(),
+    }
+}
+
+/// The arguments of `ADDMISSINGITEMS` but its table.
+pub(super) struct Missing {
+    /// The columns whose items are all shown.
+    show: Vec<(ColId, Expr)>,
+    groups: Vec<(ColId, Expr)>,
+    /// The levels of every `ROLLUPISSUBTOTAL`, one after the other, and for each of these
+    /// (its first level, its level count, its grand total filters).
+    levels: Vec<Level>,
+    rollups: Vec<(usize, usize, Vec<Expr>)>,
+    filters: Vec<Option<Expr>>,
+}
+
+/// The combinations that must be there at each level of subtotals.
+pub(super) struct Stages {
+    /// Where the table has the flag of each level.
+    pub(super) at_flag: Vec<usize>,
+    pub(super) of: Vec<Stage>,
+}
+
+pub(super) struct Stage {
+    /// The arguments of the `SUMMARIZECOLUMNS` that lists them.
+    pub(super) domain: Vec<Option<Expr>>,
+    /// The flags of the rows of this level.
+    pub(super) flags: Vec<bool>,
+    /// Where the table has each column of the combinations.
+    pub(super) at: Vec<usize>,
+}
+
 impl Engine<'_, '_> {
     pub(super) fn pick_table(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
         match up {
@@ -117,7 +162,7 @@ impl Engine<'_, '_> {
 
     /// The `(order_by, descending)` keys from argument `from` on; an order argument is `ASC`,
     /// `DESC`, a number or a boolean after its expression.
-    fn order_args<'e>(
+    pub(super) fn order_args<'e>(
         &mut self,
         args: &'e [Option<Expr>],
         from: usize,
@@ -136,7 +181,7 @@ impl Engine<'_, '_> {
                         Some("DESC") => Some(true),
                         _ => None,
                     },
-                    Expr::Number { .. } | Expr::Bool { .. } => Some(!truth(&self.scalar(o, s)?)?),
+                    Expr::Number { .. } | Expr::Bool { .. } => Some(!truth(&self.value_once(o, s)?)?),
                     _ => None,
                 };
                 if let Some(d) = order {
@@ -190,18 +235,7 @@ impl Engine<'_, '_> {
             return Ok(subset(&t, &[]));
         }
         let order = self.sorted_rows(&t, &keys, s)?;
-        let len = order.len();
-        let picked: Vec<usize> = if n >= len {
-            order
-        } else if n == 1 {
-            order.into_iter().take(1).collect()
-        } else {
-            sample_positions(n, len)
-                .into_iter()
-                .filter_map(|p| order.get(p).copied())
-                .collect()
-        };
-        Ok(subset(&t, &picked))
+        Ok(subset(&t, &sampled(n, order)))
     }
 
     fn top_n_skip(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
@@ -244,11 +278,37 @@ impl Engine<'_, '_> {
                 "TOPNSKIP(): rows cannot be skipped when ties are kept (DENSE, or an order key that is not a column)",
             );
         }
-        let t = self.table(source, s)?;
+        let mut skip = skip;
+        let mut first = None;
+        if let Some(page) = self.listed_page(skip, n, source, &keys, s)? {
+            skip = skip.saturating_sub(page.before);
+            first = Some(page.first);
+        } else if n > 0 {
+            // (with the rows that tie with the last)
+            first = self.first_listed(skip.saturating_add(n) as f64, source, &keys, s)?;
+        }
+        let t = match first {
+            Some(t) => t,
+            None => self.table(source, s)?,
+        };
         if n == 0 {
             return Ok(subset(&t, &[]));
         }
-        let (mut order, kvals) = self.sorted_rows_keyed(&t, &keys, s)?;
+        let (order, kvals) = self.sorted_rows_keyed(&t, &keys, s)?;
+        let desc = keys.first().is_some_and(|(_, desc)| *desc);
+        self.page_of(&t, (order, &kvals), desc, tied, (skip, n))
+    }
+
+    /// The rows of `TOPNSKIP`: `n` after the first `skip` of `t` in the order `order`, by the keys `kvals` of each row, the
+    /// first descending or not.
+    pub(super) fn page_of(
+        &mut self,
+        t: &Tab,
+        (mut order, kvals): (Vec<usize>, &[Vec<V>]),
+        desc: bool,
+        tied: bool,
+        (skip, n): (usize, usize),
+    ) -> Result<Tab, Fail> {
         let len = order.len();
         // keys tie as they sort (text without regard to case)
         let lang = self.lang;
@@ -265,7 +325,7 @@ impl Engine<'_, '_> {
             _ => false,
         };
         // the engine orders rows that tie on a descending first key last row first
-        if keys.first().is_some_and(|(_, desc)| *desc) {
+        if desc {
             let mut i = 0usize;
             while i < len {
                 let mut j = i.saturating_add(1);
@@ -284,13 +344,13 @@ impl Engine<'_, '_> {
             while end > 0 && end < len && same(order.get(end.saturating_sub(1)), order.get(end)) {
                 end = end.saturating_add(1);
             }
-            return Ok(subset(&t, order.get(..end).unwrap_or_default()));
+            return Ok(subset(t, order.get(..end).unwrap_or_default()));
         }
         let start = skip.min(len);
         let mut end = start.saturating_add(n).min(len);
         // rows identical to the last one kept tie with it and come along
         if end > start && end < len {
-            let vals = self.tab_values(&t)?;
+            let vals = self.tab_values(t)?;
             let text_keys = self.text_keys();
             let key_at = |p: usize| {
                 order
@@ -304,7 +364,7 @@ impl Engine<'_, '_> {
             }
         }
         let picked = order.get(start..end).unwrap_or_default();
-        Ok(subset(&t, picked))
+        Ok(subset(t, picked))
     }
 
     /// The data type of a column of a table value, when known.
@@ -322,8 +382,23 @@ impl Engine<'_, '_> {
         };
         let right = self.table(need(args, 2, f)?, s)?;
         let keys = self.order_args(args, 3, true, s)?;
-        let lcols = self.tab_cols(&left);
-        let rcols = self.tab_cols(&right);
+        let (lcols, rcols) = (self.tab_cols(&left), self.tab_cols(&right));
+        let common = self.shared_columns(&lcols, &rcols)?;
+        self.tick(left.len().saturating_add(right.len()))?;
+        // the index of each combination of the right table (its first row in the sort order)
+        let order = self.sorted_rows(&right, &keys, s)?;
+        let cols = self.indexed_cols(&lcols, &common, name)?;
+        let (left, right) = (self.tab_values(&left)?, self.tab_values(&right)?);
+        let rows = self.indexed(&left, (&right, &order), &common);
+        Ok(Tab::tuples(cols, rows))
+    }
+
+    /// The columns two tables of `SUBSTITUTEWITHINDEX` share: their places in the first and in the second.
+    pub(super) fn shared_columns(
+        &mut self,
+        lcols: &[TCol],
+        rcols: &[TCol],
+    ) -> Result<Vec<(usize, usize)>, Fail> {
         // (left position, right position) of each common column
         let mut common: Vec<(usize, usize)> = Vec::new();
         for (ri, rc) in rcols.iter().enumerate() {
@@ -343,17 +418,46 @@ impl Engine<'_, '_> {
             }
             common.push((li, ri));
         }
-        let Some(first) = common.iter().map(|(l, _)| *l).min() else {
+        if common.is_empty() {
             return dax_error("SUBSTITUTEWITHINDEX(): the tables have no column in common");
-        };
-        self.tick(left.len().saturating_add(right.len()))?;
-        // the index of each combination of the right table (its first row in the sort order)
-        let order = self.sorted_rows(&right, &keys, s)?;
-        let rvals = self.tab_values(&right)?;
+        }
+        Ok(common)
+    }
+
+    /// The columns of `SUBSTITUTEWITHINDEX`: `name` in the place of the first of those shared.
+    pub(super) fn indexed_cols(
+        &mut self,
+        lcols: &[TCol],
+        common: &[(usize, usize)],
+        name: &str,
+    ) -> Result<Vec<TCol>, Fail> {
+        let first = common.iter().map(|(l, _)| *l).min();
+        let mut cols: Vec<TCol> = Vec::with_capacity(lcols.len());
+        for (i, c) in lcols.iter().enumerate() {
+            if Some(i) == first {
+                cols.push(TCol::named(name.to_string(), Some(DataType::Int64)));
+            }
+            if !common.iter().any(|(l, _)| *l == i) {
+                cols.push(c.clone());
+            }
+        }
+        self.check_names(&cols, "SUBSTITUTEWITHINDEX")?;
+        Ok(cols)
+    }
+
+    /// The rows of `SUBSTITUTEWITHINDEX`: those of `lvals` that `rvals` has in the columns `common`, with their place there
+    /// in the order `order`.
+    pub(super) fn indexed(
+        &mut self,
+        lvals: &[Vec<V>],
+        (rvals, order): (&[Vec<V>], &[usize]),
+        common: &[(usize, usize)],
+    ) -> Vec<Vec<V>> {
+        let first = common.iter().map(|(l, _)| *l).min().unwrap_or(0);
         let text_keys = self.text_keys();
         let key_of = |v: &V| v.stored_key(&text_keys);
         let mut index: HashMap<_, usize> = HashMap::new();
-        for (pos, r) in order.iter().enumerate() {
+        for (pos, r) in order.iter().enumerate().looking() {
             let Some(row) = rvals.get(*r) else { continue };
             let key: Vec<_> = common
                 .iter()
@@ -362,25 +466,14 @@ impl Engine<'_, '_> {
             index.entry(key).or_insert(pos);
         }
         let is_common = |i: usize| common.iter().any(|(l, _)| *l == i);
-        let mut cols: Vec<TCol> = Vec::with_capacity(lcols.len());
-        for (i, c) in lcols.iter().enumerate() {
-            if i == first {
-                cols.push(TCol::named(name.clone(), Some(DataType::Int64)));
-            }
-            if !is_common(i) {
-                cols.push(c.clone());
-            }
-        }
-        self.check_names(&cols, f)?;
-        let lvals = self.tab_values(&left)?;
         let mut rows: Vec<Vec<V>> = Vec::new();
-        for row in lvals.iter() {
+        for row in lvals.iter().looking() {
             let key: Vec<_> = common
                 .iter()
                 .map(|(li, _)| row.get(*li).and_then(key_of))
                 .collect();
             let Some(ix) = index.get(&key) else { continue };
-            let mut out = Vec::with_capacity(cols.len());
+            let mut out = Vec::with_capacity(row.len());
             for (i, v) in row.iter().enumerate() {
                 if i == first {
                     out.push(V::Num(*ix as f64));
@@ -391,10 +484,33 @@ impl Engine<'_, '_> {
             }
             rows.push(out);
         }
-        Ok(Tab::tuples(cols, rows))
+        rows
     }
 
     fn add_missing_items(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
+        let (of, table) = self.missing_of(args, s)?;
+        let t = self.table(table, s)?;
+        let tcols = self.tab_cols(&t);
+        let Some(stages) = self.missing_stages(&of, &tcols)? else {
+            return Ok(t);
+        };
+        let mut domains = Vec::with_capacity(stages.of.len());
+        for stage in &stages.of {
+            let domain = self.summarize_columns(&stage.domain, s)?;
+            domains.push(self.tab_values(&domain)?);
+        }
+        let tvals = self.tab_values(&t)?;
+        let mut rows: Vec<Vec<V>> = tvals.to_vec();
+        self.missing_rows(&stages, tcols.len(), &tvals, &domains, &mut rows)?;
+        Ok(Tab::tuples(tcols, rows))
+    }
+
+    /// The arguments of `ADDMISSINGITEMS`, and the table it completes.
+    pub(super) fn missing_of<'e>(
+        &mut self,
+        args: &'e [Option<Expr>],
+        s: &Scope,
+    ) -> Result<(Missing, &'e Expr), Fail> {
         let f = "ADDMISSINGITEMS";
         // the show-all columns, up to the table
         let mut show: Vec<(ColId, Expr)> = Vec::new();
@@ -456,23 +572,39 @@ impl Engine<'_, '_> {
                 }
             }
         }
-        let t = self.table(table_expr, s)?;
+        let of = Missing {
+            show,
+            groups,
+            levels,
+            rollups,
+            filters,
+        };
+        Ok((of, table_expr))
+    }
+
+    /// The combinations `ADDMISSINGITEMS` asks for beside a table of the columns `tcols`, level by level; `None`: it adds
+    /// nothing.
+    pub(super) fn missing_stages(&mut self, of: &Missing, tcols: &[TCol]) -> Result<Option<Stages>, Fail> {
+        let f = "ADDMISSINGITEMS";
+        let Missing {
+            show,
+            groups,
+            levels,
+            rollups,
+            filters,
+        } = of;
         // every group-by column, the subtotal levels' after the plain ones
         let mut all: Vec<(ColId, Expr)> = groups.clone();
-        for l in &levels {
+        for l in levels {
             all.extend(l.cols.iter().cloned());
         }
-        if all.is_empty() {
-            return Ok(t);
-        }
         // without show-all columns nothing is added (Desktop 2.160)
-        if show.is_empty() {
-            return Ok(t);
+        if all.is_empty() || show.is_empty() {
+            return Ok(None);
         }
-        let tcols = self.tab_cols(&t);
         let mut at_col: HashMap<ColId, usize> = HashMap::new();
         for (c, _) in &all {
-            match tcols.iter().position(|x| x.lin == Some(*c)) {
+            match lineage_at(tcols, *c) {
                 Some(p) => {
                     at_col.insert(*c, p);
                 }
@@ -485,7 +617,7 @@ impl Engine<'_, '_> {
             }
         }
         let mut at_flag: Vec<usize> = Vec::with_capacity(levels.len());
-        for l in &levels {
+        for l in levels {
             match tcols
                 .iter()
                 .position(|x| x.lin.is_none() && self.tcol_name(x).eq_ignore_ascii_case(&l.flag))
@@ -498,20 +630,14 @@ impl Engine<'_, '_> {
         }
         // no show-all column is a group-by column: nothing to add
         if !show.iter().any(|(c, _)| at_col.contains_key(c)) {
-            return Ok(t);
+            return Ok(None);
         }
-        let tvals = self.tab_values(&t)?;
-        self.tick(tvals.len())?;
-        let text_keys = self.text_keys();
-        let key_of = |v: &V| v.stored_key(&text_keys);
-        let width = tcols.len();
-        let mut rows: Vec<Vec<V>> = tvals.to_vec();
         // The levels of each ROLLUPISSUBTOTAL: the detail rows (no subtotal level rolled up),
         // then the rows with its last level rolled up, …, then the rows with every level rolled
         // up (the grand total of the rolled-up columns); its levels from `rolled` on are rolled
         // up, their flags TRUE. Several ROLLUPISSUBTOTAL: every combination of their states.
         let mut states: Vec<Vec<usize>> = vec![Vec::new()];
-        for (_, n, _) in &rollups {
+        for (_, n, _) in rollups {
             let mut next = Vec::new();
             for st in &states {
                 for rolled in (0..=*n).rev() {
@@ -525,6 +651,7 @@ impl Engine<'_, '_> {
             }
             states = next;
         }
+        let mut stages = Vec::with_capacity(states.len());
         for state in states {
             // levels still grouped, flags, and the filter tables of this state's levels
             let mut grouped = vec![false; levels.len()];
@@ -569,8 +696,49 @@ impl Engine<'_, '_> {
                 // missing grand total row (Desktop 2.160)
                 continue;
             }
+            // the combinations of the active show-all columns
+            let mut domain: Vec<Option<Expr>> = pairs
+                .iter()
+                .filter_map(|(si, _)| show.get(*si).map(|(_, e)| Some(e.clone())))
+                .collect();
+            domain.extend(filters.iter().cloned());
+            domain.extend(level_filters.iter().cloned().map(Some));
+            // show-all columns of several tables: the combinations the data has, through
+            // the table that relates them (Desktop 2.160 adds no region without sales for
+            // a region and a product), not the cross join
+            let cols: Vec<ColId> = pairs
+                .iter()
+                .filter_map(|(si, _)| show.get(*si).map(|(c, _)| *c))
+                .collect();
+            if let Some(rows) = self.relating_table(&cols)? {
+                domain.push(bicraft_dax::parse_expression("\"__bicraft_rows\"").0);
+                domain.push(Some(rows));
+            }
+            stages.push(Stage {
+                domain,
+                flags,
+                at: pairs.into_iter().map(|(_, ti)| ti).collect(),
+            });
+        }
+        Ok(Some(Stages { at_flag, of: stages }))
+    }
+
+    /// Adds to `rows` the combinations of `domains`, one of each stage, that no row of `tvals` has.
+    pub(super) fn missing_rows(
+        &mut self,
+        stages: &Stages,
+        width: usize,
+        tvals: &[Vec<V>],
+        domains: &[impl std::ops::Deref<Target = Vec<Vec<V>>>],
+        rows: &mut Vec<Vec<V>>,
+    ) -> Result<(), Fail> {
+        let f = "ADDMISSINGITEMS";
+        self.tick(tvals.len())?;
+        let text_keys = self.text_keys();
+        let key_of = |v: &V| v.stored_key(&text_keys);
+        for (stage, combos) in stages.of.iter().zip(domains) {
             let of_level = |r: &[V]| -> Result<bool, Fail> {
-                for (fi, want) in at_flag.iter().zip(&flags) {
+                for (fi, want) in stages.at_flag.iter().zip(&stage.flags) {
                     let v = r.get(*fi).unwrap_or(&V::Blank);
                     let on = !matches!(v, V::Blank) && truth(v)?;
                     if on != *want {
@@ -582,45 +750,24 @@ impl Engine<'_, '_> {
             let mut seen: HashSet<Vec<Option<super::super::store::Key>>> = HashSet::new();
             for r in tvals.iter() {
                 if of_level(r)? {
-                    seen.insert(pairs.iter().map(|(_, ti)| r.get(*ti).and_then(key_of)).collect());
+                    seen.insert(stage.at.iter().map(|ti| r.get(*ti).and_then(key_of)).collect());
                 }
             }
-            // the combinations of the active show-all columns
-            let combos: Vec<Vec<V>> = {
-                let mut domain_args: Vec<Option<Expr>> = pairs
-                    .iter()
-                    .filter_map(|(si, _)| show.get(*si).map(|(_, e)| Some(e.clone())))
+            self.tick(combos.len())?;
+            for combo in combos.iter() {
+                let key: Vec<_> = (0..stage.at.len())
+                    .map(|k| combo.get(k).and_then(key_of))
                     .collect();
-                domain_args.extend(filters.iter().cloned());
-                domain_args.extend(level_filters.iter().cloned().map(Some));
-                // show-all columns of several tables: the combinations the data has, through
-                // the table that relates them (Desktop 2.160 adds no region without sales for
-                // a region and a product), not the cross join
-                let cols: Vec<ColId> = pairs
-                    .iter()
-                    .filter_map(|(si, _)| show.get(*si).map(|(c, _)| *c))
-                    .collect();
-                if let Some(rows) = self.relating_table(&cols)? {
-                    domain_args.push(bicraft_dax::parse_expression("\"__bicraft_rows\"").0);
-                    domain_args.push(Some(rows));
-                }
-                let domain = self.summarize_columns(&domain_args, s)?;
-                let d = self.tab_values(&domain)?;
-                self.tick(d.len())?;
-                d.to_vec()
-            };
-            for combo in combos {
-                let key: Vec<_> = (0..pairs.len()).map(|k| combo.get(k).and_then(key_of)).collect();
                 if !seen.insert(key) {
                     continue;
                 }
                 let mut row = vec![V::Blank; width];
-                for (k, (_, ti)) in pairs.iter().enumerate() {
+                for (k, ti) in stage.at.iter().enumerate() {
                     if let (Some(slot), Some(v)) = (row.get_mut(*ti), combo.get(k)) {
                         *slot = v.clone();
                     }
                 }
-                for (fi, on) in at_flag.iter().zip(&flags) {
+                for (fi, on) in stages.at_flag.iter().zip(&stage.flags) {
                     if let Some(slot) = row.get_mut(*fi) {
                         *slot = V::Bool(*on);
                     }
@@ -631,7 +778,7 @@ impl Engine<'_, '_> {
                 }
             }
         }
-        Ok(Tab::tuples(tcols, rows))
+        Ok(())
     }
 
     /// `COUNTROWS(T)` for the table `T` whose expanded table holds every column of `cols`, when

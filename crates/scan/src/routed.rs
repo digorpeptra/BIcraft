@@ -6,6 +6,7 @@
 //! Unlike [`super::scan_groups`], the parts share no range of the sink: each worker has a sink of its own for
 //! every group, and they are merged at the end.
 
+use bicraft_env::seams::Seam;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
@@ -14,14 +15,14 @@ use super::{
 };
 
 /// Most parts: each worker writes to all of them at once.
-const MOST_PARTS: usize = 512;
+const MOST_PARTS: Seam = Seam::new("scan::routed::MOST_PARTS", 512);
 
 /// Rows of each part: the group, and the code of its value.
 type Parts = Vec<Vec<(u32, u32)>>;
 
 /// Bytes [`scan_routed`] holds for its rows.
 pub fn scan_routed_bytes(rows: usize) -> usize {
-    rows.saturating_mul(16).min(ROUTED_DEFAULT_BYTES)
+    rows.saturating_mul(16).min(ROUTED_DEFAULT_BYTES.get())
 }
 
 /// [`super::scan`] on `threads` workers, for a sink that reads tables by `group / per`, a part of
@@ -46,7 +47,7 @@ pub(super) fn routed_in<S: Sink>(
     threads: usize,
     make: impl Fn() -> S + Sync,
 ) -> Option<S> {
-    let per = per.max(key.groups().div_ceil(MOST_PARTS)).max(1);
+    let per = per.max(key.groups().div_ceil(MOST_PARTS.get())).max(1);
     let shift = per.checked_next_power_of_two()?.trailing_zeros();
     let parts = (key.groups().saturating_sub(1) >> shift).saturating_add(1);
     let threads = threads.clamp(1, configured_threads().max(1));
@@ -68,6 +69,7 @@ pub(super) fn routed_in<S: Sink>(
             },
             |(out, scr): &mut (Parts, Scratch), start, end| {
                 for at in (start..end).step_by(BLOCK) {
+                    pool::read(BLOCK);
                     let len = BLOCK.min(end.saturating_sub(at));
                     each_selected(&plan, values, from.saturating_add(at), len, scr, |_, g, v| {
                         if let Some(p) = out.get_mut(g >> shift) {

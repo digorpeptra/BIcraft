@@ -1,0 +1,677 @@
+{
+ "name": "asked",
+ "compatibilityLevel": 1567,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Cal",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Day",
+      "dataType": "dateTime",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Day]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Year",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Year]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Month",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Month]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Cal",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(SELECTCOLUMNS(CALENDAR(DATE(2024, 1, 1), DATE(2025, 12, 31)), \"Day\", [Date]), \"Year\", YEAR([Day]), \"Month\", MONTH([Day]))"
+      }
+     }
+    ]
+   },
+   {
+    "name": "DayNote",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Day",
+      "dataType": "dateTime",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Day]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Note",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Note]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "DayNote",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(SELECTCOLUMNS(CALENDAR(DATE(2024, 1, 1), DATE(2025, 12, 31)), \"Day\", [Date]), \"Note\", \"open\")"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Years",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Year",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Year]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Label",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Label]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Years",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Year\", INTEGER, \"Label\", STRING, {{2024, \"Y24\"}, {2025, \"Y25\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Stays",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Id",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Id]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Arrive",
+      "dataType": "dateTime",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Arrive]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Leave",
+      "dataType": "dateTime",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Leave]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Stays",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Id\", INTEGER, \"Arrive\", DATETIME, \"Leave\", DATETIME, {{1, \"2025-01-10\", \"2025-01-12\"}, {2, \"2025-02-10\", \"2025-02-20\"}, {3, \"2025-02-25\", \"2025-03-02\"}, {4, \"2025-12-30\", \"2026-01-02\"}, {5, \"2025-03-05\", BLANK()}})"
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Stay count",
+      "expression": "COUNTROWS(Stays)"
+     },
+     {
+      "name": "Left",
+      "expression": "CALCULATE([Stay count], USERELATIONSHIP(Stays[Leave], Cal[Day]))"
+     }
+    ]
+   },
+   {
+    "name": "Cat",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Name",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Name]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Cat",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Name\", STRING, {{\"Bikes\"}, {\"Hats\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Prod",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Id",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Id]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Name",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Name]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Cat",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Cat]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Prod",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Id\", INTEGER, \"Name\", STRING, \"Cat\", STRING, {{1, \"Road\", \"Bikes\"}, {2, \"Cap\", \"Hats\"}, {3, BLANK(), \"Hats\"}, {4, \"Loose\", \"Lost\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Info",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Id",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Id]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Grade",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Grade]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Info",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Id\", INTEGER, \"Grade\", STRING, {{1, \"A\"}, {2, \"B\"}, {5, \"C\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Sales",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Day",
+      "dataType": "dateTime",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Day]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Prod",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Prod]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Qty",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Qty]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Sales",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Day\", DATETIME, \"Prod\", INTEGER, \"Qty\", INTEGER, {{\"2024-02-05\", 1, 1}, {\"2024-05-06\", 2, 2}, {\"2024-09-07\", 3, 3}, {\"2025-02-08\", 4, 4}, {\"2025-06-09\", 9, 5}, {\"2025-08-10\", 1, 6}, {\"2025-11-11\", 3, 7}})"
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Units",
+      "expression": "SUM(Sales[Qty])"
+     }
+    ]
+   },
+   {
+    "name": "Resp",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Id",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Id]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Resp",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Id\", INTEGER, {{1}, {2}, {3}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Answers",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Resp",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Resp]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Channel",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Channel]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Answers",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Resp\", INTEGER, \"Channel\", STRING, {{1, \"web\"}, {1, \"phone\"}, {2, \"web\"}, {3, \"phone\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Panel",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Id",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Id]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Label",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Label]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Panel",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Id\", INTEGER, \"Label\", STRING, {{10, \"P0\"}, {11, \"P1\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Bridge",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Resp",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Resp]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Panel",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Panel]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Bridge",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Resp\", INTEGER, \"Panel\", INTEGER, {{1, 10}, {1, 11}, {2, 10}, {3, 11}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Nums",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "N",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[N]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Nums",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"N\", INTEGER, {{1}, {1}, {2}, {3}, {4}, {5}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "RInfo",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Id",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Id]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Grade",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Grade]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "RInfo",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Id\", INTEGER, \"Grade\", STRING, {{2, \"B\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "RCat",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Name",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Name]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "RCat",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Name\", STRING, {{\"Bikes\"}, {\"Hats\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "RProd",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Id",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Id]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Name",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Name]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Cat",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Cat]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "RProd",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Id\", INTEGER, \"Name\", STRING, \"Cat\", STRING, {{1, \"Road\", \"Bikes\"}, {2, \"Cap\", \"Hats\"}, {4, \"Loose\", \"Lost\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "RSales",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Prod",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Prod]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Shop",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Shop]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Qty",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Qty]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "RSales",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Prod\", INTEGER, \"Shop\", STRING, \"Qty\", INTEGER, {{4, \"North\", 4}, {1, \"South\", 8}})"
+      }
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Cal.Year Years.Year",
+    "fromTable": "Cal",
+    "fromColumn": "Year",
+    "toTable": "Years",
+    "toColumn": "Year"
+   },
+   {
+    "name": "DayNote.Day Cal.Day",
+    "fromTable": "DayNote",
+    "fromColumn": "Day",
+    "toTable": "Cal",
+    "toColumn": "Day",
+    "fromCardinality": "one",
+    "crossFilteringBehavior": "bothDirections"
+   },
+   {
+    "name": "Stays.Arrive Cal.Day",
+    "fromTable": "Stays",
+    "fromColumn": "Arrive",
+    "toTable": "Cal",
+    "toColumn": "Day"
+   },
+   {
+    "name": "Stays.Leave Cal.Day",
+    "fromTable": "Stays",
+    "fromColumn": "Leave",
+    "toTable": "Cal",
+    "toColumn": "Day",
+    "isActive": false
+   },
+   {
+    "name": "Sales.Day Cal.Day",
+    "fromTable": "Sales",
+    "fromColumn": "Day",
+    "toTable": "Cal",
+    "toColumn": "Day"
+   },
+   {
+    "name": "Sales.Prod Prod.Id",
+    "fromTable": "Sales",
+    "fromColumn": "Prod",
+    "toTable": "Prod",
+    "toColumn": "Id"
+   },
+   {
+    "name": "Prod.Cat Cat.Name",
+    "fromTable": "Prod",
+    "fromColumn": "Cat",
+    "toTable": "Cat",
+    "toColumn": "Name"
+   },
+   {
+    "name": "Info.Id Prod.Id",
+    "fromTable": "Info",
+    "fromColumn": "Id",
+    "toTable": "Prod",
+    "toColumn": "Id",
+    "fromCardinality": "one",
+    "crossFilteringBehavior": "bothDirections"
+   },
+   {
+    "name": "Answers.Resp Resp.Id",
+    "fromTable": "Answers",
+    "fromColumn": "Resp",
+    "toTable": "Resp",
+    "toColumn": "Id"
+   },
+   {
+    "name": "Bridge.Resp Resp.Id",
+    "fromTable": "Bridge",
+    "fromColumn": "Resp",
+    "toTable": "Resp",
+    "toColumn": "Id",
+    "crossFilteringBehavior": "bothDirections"
+   },
+   {
+    "name": "Bridge.Panel Panel.Id",
+    "fromTable": "Bridge",
+    "fromColumn": "Panel",
+    "toTable": "Panel",
+    "toColumn": "Id"
+   },
+   {
+    "name": "RProd.Cat RCat.Name",
+    "fromTable": "RProd",
+    "fromColumn": "Cat",
+    "toTable": "RCat",
+    "toColumn": "Name"
+   },
+   {
+    "name": "RInfo.Id RProd.Id",
+    "fromTable": "RInfo",
+    "fromColumn": "Id",
+    "toTable": "RProd",
+    "toColumn": "Id",
+    "fromCardinality": "one",
+    "crossFilteringBehavior": "bothDirections"
+   },
+   {
+    "name": "RSales.Prod RProd.Id",
+    "fromTable": "RSales",
+    "fromColumn": "Prod",
+    "toTable": "RProd",
+    "toColumn": "Id",
+    "crossFilteringBehavior": "bothDirections",
+    "securityFilteringBehavior": "bothDirections"
+   }
+  ],
+  "roles": [
+   {
+    "name": "Reader",
+    "modelPermission": "read",
+    "tablePermissions": [
+     {
+      "name": "Cal",
+      "filterExpression": "Cal[Month] <= 2"
+     },
+     {
+      "name": "RSales",
+      "filterExpression": "RSales[Shop] = \"North\""
+     }
+    ]
+   }
+  ]
+ }
+}

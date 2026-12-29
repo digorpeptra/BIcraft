@@ -19,10 +19,10 @@ registry, default applications or client configurations. BIcraft's seventeen Pow
 as `.pbiviz` files in each archive.
 
 **Portable mode** (a USB stick, a shared folder): put an empty file named `portable` next to
-`bicraft` and `bicraft-cli` (the Windows `-portable.zip` archive already has it). Both programs
-then keep their settings, recovery journals and cache in a `data` folder beside them (`data/config`,
-`data/state`, `data/cache`) instead of the user's profile, so the copy carries its settings from
-one machine to the next. The start screen says so, and `bicraft-cli folders` prints the folders in
+`bicraft` and `bicraft-cli` (the Windows `-portable.zip` archive already has it). Both programs then keep their settings and recovery journals in a `data` folder beside them (`data/config`,
+`data/state`) instead of the user's profile, so the copy carries its settings from
+one machine to the next. Rows and sums of your data are not kept there from one session to the next, unless a
+variable names a folder for them ([where settings live](desktop.md#where-settings-live)). The start screen says so, and `bicraft-cli folders` prints the folders in
 use. On a read-only medium the programs fall back to the user's folders and say why. Sign-ins
 stay in the user's credential store (Windows) or folder, never on the stick
 ([docs/desktop.md](desktop.md#where-settings-live)).

@@ -16,7 +16,8 @@
 //! source query where it can; what does not fold runs locally over the rows returned. More rows
 //! than the session's cap are refused, never cut. The rows are kept for the session ([`Cache`],
 //! by table and query text, within [`MAX_CACHED_CELLS`]); `view.set_direct_query`,
-//! `model.refresh` and any change to the queries read them again. Nothing is written to the file.
+//! `model.refresh` and any change to the queries or to the settings of the sources
+//! (`crate::direct_query::changes_sources`) read them again. Nothing is written to the file.
 //!
 //! [`compute`] evaluates a visual. Its filters are sent to the source only when that cannot
 //! change the answer ([`pushable`]): conditions on whole-number or logical columns of the
@@ -35,6 +36,7 @@
 #[path = "preview_dq_agg.rs"]
 mod agg;
 pub(super) use agg::formats::DONE as FORMATS_DONE;
+pub(in crate::preview) use agg::having::blank_passes;
 pub(in crate::preview) use agg::others::{distinct_keys, unmatched};
 pub(in crate::preview) use agg::valued_by_rows;
 #[path = "preview_dq_codes.rs"]
@@ -45,7 +47,7 @@ mod runs;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bicraft_data::m::Chunked;
 use bicraft_data::{CellValue, Chunk, Values};
@@ -56,8 +58,8 @@ use serde_json::{Value, json};
 
 use super::filters::{Applied, CmpOp, Cond, Item, Operand, Val};
 use super::fork::Inherited;
-use super::store::{ColData, LiteralTable, Miss, literal_key, model_table};
-use super::{PreviewLimits, State, compute_visual, general, literal_inputs, memory, plan};
+use super::store::{ColData, LiteralTable, Miss, keyed_table, literal_key, model_table};
+use super::{PreviewLimits, State, compute_visual, general, memory, plan, source_inputs};
 use crate::Session;
 
 /// Most cells (rows × columns) of source rows the session keeps.
@@ -85,6 +87,8 @@ pub(super) struct Meta {
     pub filters: Vec<String>,
     /// `rows` (the table's rows) or `aggregate` (one row per group, `preview_dq_agg.rs`).
     pub path: &'static str,
+    /// When the source answered, in milliseconds since 1970.
+    pub read_at: u64,
 }
 
 /// Cache key: lower-cased table name and the hash of the query text with what it reads.
@@ -117,11 +121,47 @@ pub(super) struct Cache {
     upper: HashMap<Key, bool>,
     cells: usize,
     next: u64,
+    /// What the queries read when all this was read (`source_inputs`).
+    inputs: Option<u64>,
+    /// Since when something is kept.
+    since: Option<Instant>,
+    /// When the network last failed a source that was asked.
+    failed: Option<Instant>,
 }
 
 impl Cache {
     pub(super) fn clear(&mut self) {
         *self = Cache::default();
+    }
+
+    /// Whether what is kept is older than `most`.
+    pub(super) fn older_than(&self, most: Duration) -> bool {
+        self.since.is_some_and(|t| t.elapsed() >= most)
+    }
+
+    /// Whether the network failed a source, `most` ago or more.
+    pub(super) fn failed_since(&self, most: Duration) -> bool {
+        self.failed.is_some_and(|t| t.elapsed() >= most)
+    }
+
+    /// What a source did not tell may be asked again; what it told is kept.
+    pub(super) fn forget_failures(&mut self) {
+        self.failed = None;
+        self.folds.retain(|_, told| *told);
+        self.upper.retain(|_, told| *told);
+        self.texts.retain(|_, told| told.is_some());
+        self.unique.retain(|_, told| told.is_some());
+        self.keys.retain(|_, told| told.is_some());
+        self.counts.retain(|_, told| told.is_some());
+    }
+
+    /// Nothing read under other queries or settings than `inputs` is kept: a change of them is a refresh, one that is
+    /// taken back too, and what was read before both is older still.
+    fn under(&mut self, inputs: u64) {
+        if self.inputs != Some(inputs) {
+            self.clear();
+            self.inputs = Some(inputs);
+        }
     }
 
     fn get(&self, key: &Key) -> Option<Arc<Fetched>> {
@@ -147,6 +187,7 @@ impl Cache {
                 self.cells = self.cells.saturating_sub(n);
             }
         }
+        self.since.get_or_insert_with(Instant::now);
         self.next = self.next.wrapping_add(1);
         if let Some((_, n, _)) = self.entries.insert(key, (self.next, cells, f)) {
             self.cells = self.cells.saturating_sub(n);
@@ -228,7 +269,9 @@ fn wrap(expr: &str, columns: Option<&[String]>, filters: &[Pushed], group: Optio
 fn key_of(s: &Session, t: &Table, text: &str) -> Key {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
-    literal_inputs(s).hash(&mut h);
+    let inputs = source_inputs(s);
+    cache(s).under(inputs);
+    inputs.hash(&mut h);
     literal_key(t).hash(&mut h);
     (t.name.to_lowercase(), h.finish())
 }
@@ -294,6 +337,18 @@ pub(super) fn table(
     }
     c.put(key, Arc::clone(&f));
     Ok(f)
+}
+
+/// `ask`, which asks a source; a failure of the network is noted: the source is asked again after a while
+/// (`crate::direct_query::renew`). Credentials that were refused are not: an account may be locked for trying.
+fn asking<T>(s: &Session, ask: impl FnOnce() -> T) -> T {
+    use bicraft_data::connect::{ConnectErrorKind, take_failure};
+    let _ = take_failure();
+    let told = ask();
+    if take_failure() == Some(ConnectErrorKind::Network) && !s.is_cancelled() {
+        cache(s).failed = Some(Instant::now());
+    }
+    told
 }
 
 /// Why a source query failed: a column the selection names is not in the query, or anything
@@ -411,8 +466,10 @@ fn run(
             }
             Ok(())
         };
-        bicraft_data::m::folding::diagnose_chunks(text, &opts, &mut sink)
-            .map_err(|e| Run::Miss(miss_of(t, &e, cap, root)))?
+        asking(s, || {
+            bicraft_data::m::folding::diagnose_chunks(text, &opts, &mut sink)
+        })
+        .map_err(|e| Run::Miss(miss_of(t, &e, cap, root)))?
     };
     let queries: Vec<String> = d
         .requests
@@ -470,14 +527,14 @@ fn run(
             other => ColData::from_stored(stored(other.into_cells())),
         }
         .map_err(Run::Miss)?;
-        columns.insert(lower, Arc::new(col));
+        columns.insert(lower, Arc::new(col.into_loaded()));
     }
     for c in shape.absent {
-        let col = ColData::from_stored(vec![CellValue::Null; rows]).map_err(Run::Miss)?;
+        let col = ColData::from_kept(vec![CellValue::Null; rows]).map_err(Run::Miss)?;
         columns.insert(c.name.to_lowercase(), Arc::new(col));
     }
     Ok(Fetched {
-        data: Arc::new(LiteralTable { rows, columns }),
+        data: Arc::new(LiteralTable::of(rows, columns)),
         meta: Arc::new(Meta {
             connectors: crate::query_folding::needed_connectors(s, expr),
             queries,
@@ -485,6 +542,7 @@ fn run(
             millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             filters: filters.iter().map(|f| f.m.clone()).collect(),
             path: shape.path,
+            read_at: crate::now_ms(),
         }),
     })
 }
@@ -507,7 +565,7 @@ fn schema(s: &Session, model: &SemanticModel, t: &Table) -> Option<Arc<HashMap<S
         return known;
     }
     let opts = options(s, model, t, expr, &text).ok()?;
-    let data = bicraft_data::m::folding::diagnose(&text, &opts)
+    let data = asking(s, || bicraft_data::m::folding::diagnose(&text, &opts))
         .ok()?
         .result
         .ok()?;
@@ -786,13 +844,13 @@ fn texts(s: &Session, model: &SemanticModel, t: &Table, column: &str) -> Option<
     }
     let read = || -> Option<Arc<Vec<String>>> {
         let mut opts = options(s, model, t, expr, &text).ok()?;
-        let folded = bicraft_data::m::folding::probe(&text, &opts)
+        let folded = asking(s, || bicraft_data::m::folding::probe(&text, &opts))
             .is_ok_and(|p| p.folding == bicraft_data::m::folding::Folding::Folded);
         if !folded {
             return None;
         }
         opts.limits.max_rows = opts.limits.max_rows.min(MAX_DISTINCT_TEXTS);
-        let data = bicraft_data::m::folding::diagnose(&text, &opts)
+        let data = asking(s, || bicraft_data::m::folding::diagnose(&text, &opts))
             .ok()?
             .result
             .ok()?;
@@ -903,6 +961,17 @@ fn one_side(model: &SemanticModel, t: &Table) -> bool {
     })
 }
 
+/// Whether `t` stands between two tables: on the one side of one, on the many side of another. Rows of the first whose
+/// row of `t` a condition leaves at the source are read as rows without one, which gives `t` a blank row, and that one
+/// gives the other table its own: a category nobody lacks.
+fn between(model: &SemanticModel, t: &Table) -> bool {
+    one_side(model, t)
+        && model
+            .relationships
+            .iter()
+            .any(|r| r.from_table.eq_ignore_ascii_case(&t.name) && !agg::others::many_side(&r.to_cardinality))
+}
+
 /// What one condition on one column sends: a comparison, a list, or the source's text values
 /// it may keep.
 fn pushed_of(
@@ -957,7 +1026,7 @@ fn runs_whole(s: &Session, model: &SemanticModel, t: &Table, text: &str) -> bool
         let whole = options(s, model, t, expr.as_str(), text)
             .ok()
             .is_some_and(|opts| {
-                bicraft_data::m::folding::probe(text, &opts)
+                asking(s, || bicraft_data::m::folding::probe(text, &opts))
                     .is_ok_and(|p| p.folding == bicraft_data::m::folding::Folding::Folded)
             });
         learn(s, |c| c.folds.insert(key, whole));
@@ -1040,7 +1109,9 @@ fn pushable<'m>(
     for (t, leaves) in by {
         // the rows a filter drops may be those that give a table related to theirs its blank row,
         // which a value that has one everywhere shows, and a column alone
-        if computed_over(model, t) || !(strict || agg::others::no_blank_row(s, model, t)) {
+        if computed_over(model, t)
+            || !(strict || !between(model, t) && agg::others::no_blank_row(s, model, t))
+        {
             continue;
         }
         let Some(types) = schema(s, model, t) else {
@@ -1081,6 +1152,7 @@ pub(super) fn isolated(st: &State) -> State {
         store: st.store.clone(),
         opened: st.opened.clone(),
         view: st.view.clone(),
+        newest: st.newest.clone(),
         own: st.own.clone(),
         literal: st.literal.clone(),
         literal_inputs: st.literal_inputs,
@@ -1098,6 +1170,9 @@ pub(super) fn isolated(st: &State) -> State {
         user: st.user.clone(),
         custom_data: st.custom_data.clone(),
         asked_who: Arc::clone(&st.asked_who),
+        at: st.at,
+        read_clock: Arc::clone(&st.read_clock),
+        defining: st.defining,
         memory: mem,
         dq_model: st.dq_model.clone(),
         ..State::default()
@@ -1107,6 +1182,8 @@ pub(super) fn isolated(st: &State) -> State {
 /// The data of visual `v` under `applied` (`super::compute`): [`compute_under`], its top N filters
 /// answered by the source first where it can tell which values they keep (`agg::having::tops`),
 /// the statements sent for that in its note as `top_n`.
+///
+/// The answer names the tables it may read whose rows are older than the model ([`crate::newest_rows`]).
 pub(super) fn compute(
     s: &Session,
     st: &mut State,
@@ -1114,6 +1191,15 @@ pub(super) fn compute(
     applied: &Applied,
     limits: &PreviewLimits,
 ) -> Value {
+    let mut d = answered(s, st, v, applied, limits);
+    if d.get("status").and_then(Value::as_str) == Some("ok") {
+        let named = || format!("{} {:?}", serde_json::to_string(v).unwrap_or_default(), applied);
+        crate::newest_rows::name(s, &mut d, &named);
+    }
+    d
+}
+
+fn answered(s: &Session, st: &mut State, v: &Visual, applied: &Applied, limits: &PreviewLimits) -> Value {
     // under roles the source is asked nothing about this visual: the rows they keep are places in
     // the table as it was read whole for them (`preview_rls.rs`), which another read of the source
     // may give in another order, and a top N of every row is not the caller's
@@ -1418,11 +1504,13 @@ pub(super) fn note(
     // a server's model roles: the read counts the rows they hide, its statements name what they may
     let told = crate::call_scope::served_now().is_none();
     let mut aggregated = false;
+    let mut oldest = None;
     let tables: Vec<Value> = used
         .iter()
         .map(|lower| {
-            let name = model_table(model, lower).map_or(lower.as_str(), |t| t.name.as_str());
-            let parts = model_table(model, lower).map_or(0, |t| t.partitions.len());
+            let table = keyed_table(model, lower);
+            let name = table.map_or(lower.as_str(), |t| t.name.as_str());
+            let parts = table.map_or(0, |t| t.partitions.len());
             match metas.get(lower).or_else(|| last.get(lower)).filter(|_| told) {
                 Some(m) => {
                     aggregated |= m.path == "aggregate";
@@ -1434,7 +1522,9 @@ pub(super) fn note(
                         "queries": m.queries,
                         "filters_sent": m.filters,
                         "ms": m.millis,
+                        "read_at": crate::vpax::iso_utc(m.read_at / 1_000),
                     });
+                    oldest = Some(oldest.map_or(m.read_at, |o: u64| o.min(m.read_at)));
                     // several partitions: combined by the source (one statement), or here
                     if parts > 1 {
                         entry["partitions"] = json!(parts);
@@ -1459,11 +1549,20 @@ pub(super) fn note(
     } else {
         "values queried from the source live (DirectQuery), not from stored data"
     };
+    // (Power BI: a limited relationship adds no blank member, <https://learn.microsoft.com/power-bi/transform-model/desktop-relationships-understand>)
+    let read = |t: &str| used.contains(&t.to_lowercase());
+    let limited = (model.relationships.iter())
+        .any(|r| (read(&r.from_table) || read(&r.to_table)) && crate::storage_mode::is_limited(model, r));
+    let note = match limited {
+        true => format!("{note}; {}", crate::storage_mode::BLANK_MEMBER),
+        false => note.to_string(),
+    };
     o.insert(
         "direct_query".into(),
         json!({
             "live": true,
             "note": note,
+            "read_at": oldest.map(|o| crate::vpax::iso_utc(o / 1_000)),
             "tables": tables,
         }),
     );

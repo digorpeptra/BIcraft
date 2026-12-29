@@ -415,7 +415,7 @@ pub(super) fn with_fields(v: &Visual, keep: &[bool]) -> Visual {
     d
 }
 
-/// The subtotal levels of matrix `v` (whose grouping fields are `is_group`), evaluated under
+/// The subtotal levels of matrix `v` (whose grouping fields are `is_group`, and whose data has `columns`), evaluated under
 /// the visual's outer `filters`: `[{rows, columns, data}]` where `rows` / `columns` count the
 /// leading row / column fields kept and `data` has one row per member combination, with a cell
 /// per visual field (null under the dropped grouping fields). The leaf level (every field) is
@@ -425,7 +425,7 @@ pub(super) fn with_fields(v: &Visual, keep: &[bool]) -> Visual {
 pub(super) fn levels(
     ctx: &mut Ctx<'_>,
     v: &Visual,
-    is_group: &[bool],
+    (is_group, columns): (&[bool], &[Value]),
     filters: &[Item],
     keep: Keep,
 ) -> Result<(Value, Vec<Option<Part>>), Fail> {
@@ -443,6 +443,7 @@ pub(super) fn levels(
             let made = if kept.is_empty() {
                 // the grand total: Desktop's total row context (as a table's)
                 general::totals(ctx, v, filters)
+                    .inspect(|t| ctx.st.note_past_row(t, columns))
                     .map(|t| (vec![Value::Array(t.iter().map(super::out_json).collect())], None))
             } else {
                 level_rows(ctx, v, is_group, &kept, filters, keep)
@@ -499,9 +500,10 @@ fn level_rows(
         conditions: false,
     };
     let mut grid = grid(ctx, &pv, &q)?;
-    // "Show items with no data": a level lists its members without values too (why they could
-    // not be listed is the visual's own note, from its leaf rows)
-    let _ = super::show::add_items_with_no_data(ctx, &pv, &mut grid, filters);
+    // "Show items with no data": a level lists its members without values too
+    if let Err(why) = super::show::add_items_with_no_data(ctx, &pv, &mut grid, filters) {
+        ctx.st.note_lack(super::said::Lacks::Items, why);
+    }
     let plan = Plan {
         items: filters.to_vec(),
         values: Vec::new(),

@@ -404,9 +404,12 @@ impl Engine<'_, '_> {
         for f in filters.iter().take(MAX_FILTERS) {
             let bits = match &f.kind {
                 FKind::Codes(b) | FKind::Rows(b) => Some(b),
-                FKind::Link(_) | FKind::Fact(..) | FKind::Cond(_) | FKind::Row(_) | FKind::Together(_) => {
-                    None
-                }
+                FKind::Limits(_)
+                | FKind::Link(_)
+                | FKind::Fact(..)
+                | FKind::Cond(_)
+                | FKind::Row(_)
+                | FKind::Together(_) => None,
                 FKind::Code(x) => {
                     let Some(c) = f.cols.first().copied() else {
                         labels.push(clip(self.filter_label(f)));
@@ -612,6 +615,18 @@ impl Engine<'_, '_> {
                 Some(v) => format!("{col} = {v}"),
                 None => format!("{col} = one value"),
             },
+            FKind::Limits(l) => {
+                let text = |x: i64| {
+                    text_of(&V::of_cell(&match l.amounts() {
+                        true => CellValue::Decimal(x),
+                        false => CellValue::Int(x),
+                    }))
+                };
+                match l.told() {
+                    (a, b, _) if a > b => format!("{col} in no value"),
+                    (a, b, _) => format!("{col} from {} to {}", text(a), text(b)),
+                }
+            }
             FKind::Codes(allowed) => {
                 let codes: Vec<u32> = allowed
                     .iter()

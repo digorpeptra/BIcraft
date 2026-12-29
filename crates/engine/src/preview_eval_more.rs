@@ -21,12 +21,13 @@
 use std::collections::HashSet;
 
 use bicraft_dax::ast::Expr;
+use bicraft_scan::pool::Looking as _;
 
 use super::super::{Fail, Nth, number_order};
 use super::ranks::InOrder;
 use super::{
-    ColId, Dir, Engine, FCtx, FKind, RowB, Scope, TCol, Tab, TabId, V, arg, dax_error, need, num, place_of,
-    strictly_equal, unsupported, visible, whole_median,
+    ColId, Dir, Engine, FCtx, FKind, RowB, Scope, TCol, Tab, TabId, V, arg, dax_error, lineage_at, need, num,
+    place_of, strictly_equal, unsupported, visible, whole_median,
 };
 
 /// Scalar functions this module evaluates.
@@ -61,6 +62,41 @@ pub(super) fn handles(up: &str) -> bool {
     )
 }
 
+/// A statistic of the numbers `xs`, added in their order.
+pub(super) fn statistic(up: &str, xs: &[f64]) -> Result<V, Fail> {
+    let n = xs.len() as f64;
+    match up {
+        "PRODUCT" | "PRODUCTX" => Ok(if xs.is_empty() {
+            V::Blank
+        } else {
+            V::Num(xs.iter().product())
+        }),
+        "GEOMEAN" | "GEOMEANX" => {
+            if xs.is_empty() {
+                return Ok(V::Blank);
+            }
+            if xs.iter().any(|x| *x <= 0.0) {
+                return dax_error(format!("{up}() of a number that is not positive"));
+            }
+            Ok(V::Num(
+                (xs.iter().looking().map(|x| x.ln()).sum::<f64>() / n).exp(),
+            ))
+        }
+        "STDEVX.S" | "STDEVX.P" | "VARX.S" | "VARX.P" => {
+            let population = up.ends_with('P');
+            // (a sample of one: zero by zero, which is not a number)
+            if xs.is_empty() {
+                return Ok(V::Blank);
+            }
+            let mean = xs.iter().sum::<f64>() / n;
+            let ss: f64 = xs.iter().map(|x| (x - mean) * (x - mean)).sum();
+            let var = ss / if population { n } else { n - 1.0 };
+            Ok(V::Num(if up.starts_with("STDEV") { var.sqrt() } else { var }))
+        }
+        _ => unsupported(format!("{up}() is not evaluated by the preview")),
+    }
+}
+
 /// The values sorted, blanks aside, when all are whole numbers and a double may not hold one.
 fn big_wholes(vals: &[V]) -> Option<Vec<i64>> {
     if !vals.iter().any(|v| matches!(v, V::Whole(_))) {
@@ -73,6 +109,90 @@ fn big_wholes(vals: &[V]) -> Option<Vec<i64>> {
         .collect::<Option<Vec<i64>>>()?;
     xs.sort_unstable();
     Some(xs)
+}
+
+/// What `ALLEXCEPT` says as a table that sees the row the unmatched ones lead to.
+pub(super) fn blank_of_the_others<R>() -> Result<R, Fail> {
+    unsupported(
+        "ALLEXCEPT() as a table that has a blank row for values without a match: the reference \
+         does not say whether it is one of its rows",
+    )
+}
+
+/// The numbers among the values of [`Engine::values_of`], blanks aside.
+fn numbers_of(up: &str, vals: &[V], iterator: bool) -> Result<Vec<f64>, Fail> {
+    let mut out = Vec::with_capacity(vals.len());
+    for v in vals {
+        match v {
+            V::Blank => {}
+            V::Text(_) if up.ends_with('A') && !iterator => out.push(0.0),
+            V::Bool(b) if up.ends_with('A') && !iterator => out.push(f64::from(u8::from(*b))),
+            V::Text(_) => return dax_error(format!("{up}() of text values")),
+            other => {
+                if let Some(x) = num(other)? {
+                    out.push(x);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `AVERAGEA`, `MAXA` or `MINA` of the values of a column.
+pub(super) fn of_every_value(up: &str, vals: &[V]) -> Result<V, Fail> {
+    if let Some(xs) = big_wholes(vals) {
+        let best = match up {
+            "AVERAGEA" => {
+                let sum: i128 = xs.iter().map(|x| i128::from(*x)).sum();
+                return Ok(V::Num(sum as f64 / xs.len() as f64));
+            }
+            "MAXA" => xs.last(),
+            _ => xs.first(),
+        };
+        return Ok(best.map_or(V::Blank, |n| V::whole(*n)));
+    }
+    let xs = numbers_of(up, vals, false)?;
+    if up == "AVERAGEA" {
+        return Ok(match xs.len() {
+            0 => V::Blank,
+            // (exact, as the sum of `AVERAGE`: the same whatever the order of the rows)
+            n => V::Num(super::real_sum(xs.iter().map(|x| (*x, 1))) / n as f64),
+        });
+    }
+    let best = xs
+        .into_iter()
+        .reduce(|a, x| if up == "MAXA" { a.max(x) } else { a.min(x) });
+    Ok(best.map_or(V::Blank, V::Num))
+}
+
+/// The statistic `up` of the values `vals` of an `iterator`'s expression, or of a column; `nth`: the percentile asked.
+pub(super) fn of_listed(
+    up: &str,
+    vals: &[V],
+    iterator: bool,
+    nth: impl FnOnce() -> Result<f64, Fail>,
+) -> Result<V, Fail> {
+    if up == "MEDIANX"
+        && let Some(xs) = big_wholes(vals)
+    {
+        let xs: Vec<(i64, u64)> = xs.into_iter().map(|x| (x, 1)).collect();
+        return Ok(whole_median(&xs, xs.len() as u64));
+    }
+    let mut xs = numbers_of(up, vals, iterator)?;
+    match up {
+        "MEDIANX" | "PERCENTILE.INC" | "PERCENTILE.EXC" | "PERCENTILEX.INC" | "PERCENTILEX.EXC" => {
+            xs.sort_by(|a, b| number_order(*a, *b));
+            if xs.is_empty() {
+                return Ok(V::Blank);
+            }
+            let k = if up == "MEDIANX" { 0.5 } else { nth()? };
+            match Nth::new(up, k).of_sorted(&xs) {
+                Some(x) => Ok(V::Num(x)),
+                None => dax_error(format!("{up}(): the percentile is out of range")),
+            }
+        }
+        _ => statistic(up, &xs),
+    }
 }
 
 impl Engine<'_, '_> {
@@ -130,25 +250,6 @@ impl Engine<'_, '_> {
         }
     }
 
-    /// The numbers among the values of [`Engine::values_of`], blanks aside.
-    fn numbers_of(up: &str, vals: &[V], iterator: bool) -> Result<Vec<f64>, Fail> {
-        let mut out = Vec::with_capacity(vals.len());
-        for v in vals {
-            match v {
-                V::Blank => {}
-                V::Text(_) if up.ends_with('A') && !iterator => out.push(0.0),
-                V::Bool(b) if up.ends_with('A') && !iterator => out.push(f64::from(u8::from(*b))),
-                V::Text(_) => return dax_error(format!("{up}() of text values")),
-                other => {
-                    if let Some(x) = num(other)? {
-                        out.push(x);
-                    }
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// The filter context with only the filters on column `c`.
     fn direct_filters(fc: &FCtx, c: ColId) -> FCtx {
         FCtx {
@@ -163,8 +264,12 @@ impl Engine<'_, '_> {
     }
 
     /// Whether a filter of `fc` reaches table `t` (on `t` itself or through relationships).
-    fn crossfiltered(&self, fc: &FCtx, t: TabId) -> bool {
-        let mut reached: HashSet<TabId> = fc.filters.iter().map(|f| f.table).collect();
+    pub(super) fn crossfiltered(&self, fc: &FCtx, t: TabId) -> bool {
+        self.reaches(fc, fc.filters.iter().map(|f| f.table).collect(), t)
+    }
+
+    /// Whether a filter on one of the tables `reached` reaches the table `t` by the relationships of `fc`.
+    pub(super) fn reaches(&self, fc: &FCtx, mut reached: HashSet<TabId>, t: TabId) -> bool {
         let mut frontier: Vec<TabId> = reached.iter().copied().collect();
         while let Some(x) = frontier.pop() {
             for r in 0..self.rels.len() {
@@ -306,7 +411,7 @@ impl Engine<'_, '_> {
     pub(super) fn except_cols(
         &mut self,
         args: &[Option<Expr>],
-        s: &Scope,
+        rc: &[RowB],
     ) -> Result<(TabId, HashSet<ColId>), Fail> {
         let Some(Expr::Name { name, .. }) = arg(args, 0) else {
             return unsupported("ALLEXCEPT() of something other than a table");
@@ -323,7 +428,7 @@ impl Engine<'_, '_> {
                     }
                 }
                 other => {
-                    kept.insert(self.col_arg(other, s.rc, "ALLEXCEPT")?);
+                    kept.insert(self.col_arg(other, rc, "ALLEXCEPT")?);
                 }
             }
         }
@@ -334,7 +439,7 @@ impl Engine<'_, '_> {
     /// specified columns" (Learn, ALLEXCEPT). Whether it then holds the blank row of the unmatched
     /// facts, as `ALL` does, the page does not say.
     fn all_except(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
-        let (t, kept) = self.except_cols(args, s)?;
+        let (t, kept) = self.except_cols(args, s.rc)?;
         let mut fc = s.fc.child();
         let gone: HashSet<ColId> = fc
             .filters
@@ -349,10 +454,7 @@ impl Engine<'_, '_> {
         if self.has_blank_row(t)? {
             let n = self.rows(t)?;
             if visible(self.mask(&fc, t)?.as_ref(), n) {
-                return unsupported(
-                    "ALLEXCEPT() as a table that has a blank row for values without a match: the reference \
-                     does not say whether it is one of its rows",
-                );
+                return blank_of_the_others();
             }
         }
         let rows = self.visible_rows(&fc, t)?;
@@ -444,7 +546,7 @@ impl Engine<'_, '_> {
                     let ce = need(args, i, up)?;
                     // a model column of the table, or `[name]` naming a column the table computes
                     let (pos, lin) = match self.col_arg(ce, s.rc, up) {
-                        Ok(c) => match cols.iter().position(|x| x.lin == Some(c)) {
+                        Ok(c) => match lineage_at(&cols, c) {
                             Some(pos) => (pos, Some(c)),
                             None => return unsupported("CONTAINS() of a column that is not in the table"),
                         },
@@ -562,21 +664,9 @@ impl Engine<'_, '_> {
             "FIRSTNONBLANKVALUE" | "LASTNONBLANKVALUE" => {
                 Ok(self.non_blank(up, args, s)?.map_or(V::Blank, |(_, _, r)| r))
             }
-            "MAXA" | "MINA" => {
+            "MAXA" | "MINA" | "AVERAGEA" => {
                 let vals = self.values_of(up, args, s, false)?;
-                if let Some(xs) = big_wholes(&vals) {
-                    let best = if up == "MAXA" { xs.last() } else { xs.first() };
-                    return Ok(best.map_or(V::Blank, |n| V::whole(*n)));
-                }
-                let xs = Self::numbers_of(up, &vals, false)?;
-                let best = xs.iter().copied().fold(None, |acc: Option<f64>, x| {
-                    Some(match acc {
-                        None => x,
-                        Some(a) if up == "MAXA" => a.max(x),
-                        Some(a) => a.min(x),
-                    })
-                });
-                Ok(best.map_or(V::Blank, V::Num))
+                of_every_value(up, &vals)
             }
             "RANK.EQ" => {
                 let v = self.scalar(need(args, 0, up)?, s)?;
@@ -625,69 +715,10 @@ impl Engine<'_, '_> {
                     return Ok(v);
                 }
                 let vals = self.values_of(up, args, s, iterator)?;
-                if up == "MEDIANX"
-                    && let Some(xs) = big_wholes(&vals)
-                {
-                    let xs: Vec<(i64, u64)> = xs.into_iter().map(|x| (x, 1)).collect();
-                    return Ok(whole_median(&xs, xs.len() as u64));
-                }
-                if up == "AVERAGEA"
-                    && let Some(xs) = big_wholes(&vals)
-                {
-                    let sum: i128 = xs.iter().map(|x| i128::from(*x)).sum();
-                    return Ok(V::Num(sum as f64 / xs.len() as f64));
-                }
-                let mut xs = Self::numbers_of(up, &vals, iterator)?;
-                let n = xs.len() as f64;
-                match up {
-                    "PRODUCT" | "PRODUCTX" => Ok(if xs.is_empty() {
-                        V::Blank
-                    } else {
-                        V::Num(xs.iter().product())
-                    }),
-                    "GEOMEAN" | "GEOMEANX" => {
-                        if xs.is_empty() {
-                            return Ok(V::Blank);
-                        }
-                        if xs.iter().any(|x| *x <= 0.0) {
-                            return dax_error(format!("{up}() of a number that is not positive"));
-                        }
-                        Ok(V::Num((xs.iter().map(|x| x.ln()).sum::<f64>() / n).exp()))
-                    }
-                    "AVERAGEA" => Ok(if xs.is_empty() {
-                        V::Blank
-                    } else {
-                        V::Num(xs.iter().sum::<f64>() / n)
-                    }),
-                    "MEDIANX" | "PERCENTILE.INC" | "PERCENTILE.EXC" | "PERCENTILEX.INC"
-                    | "PERCENTILEX.EXC" => {
-                        xs.sort_by(|a, b| number_order(*a, *b));
-                        if xs.is_empty() {
-                            return Ok(V::Blank);
-                        }
-                        let k = if up == "MEDIANX" {
-                            0.5
-                        } else {
-                            let ki = if iterator { 2 } else { 1 };
-                            num(&self.scalar(need(args, ki, up)?, s)?)?.unwrap_or(0.0)
-                        };
-                        match Nth::new(up, k).of_sorted(&xs) {
-                            Some(x) => Ok(V::Num(x)),
-                            None => dax_error(format!("{up}(): the percentile is out of range")),
-                        }
-                    }
-                    "STDEVX.S" | "STDEVX.P" | "VARX.S" | "VARX.P" => {
-                        let population = up.ends_with('P');
-                        if xs.len() < if population { 1 } else { 2 } {
-                            return Ok(V::Blank);
-                        }
-                        let mean = xs.iter().sum::<f64>() / n;
-                        let ss: f64 = xs.iter().map(|x| (x - mean) * (x - mean)).sum();
-                        let var = ss / if population { n } else { n - 1.0 };
-                        Ok(V::Num(if up.starts_with("STDEV") { var.sqrt() } else { var }))
-                    }
-                    _ => unsupported(format!("{up}() is not evaluated by the preview")),
-                }
+                of_listed(up, &vals, iterator, || {
+                    let ki = if iterator { 2 } else { 1 };
+                    Ok(num(&self.scalar(need(args, ki, up)?, s)?)?.unwrap_or(0.0))
+                })
             }
         }
     }
@@ -750,10 +781,18 @@ impl Engine<'_, '_> {
             .then(|| arg(args, args.len().saturating_sub(1)))
             .flatten();
         let result = self.col(rc)?;
-        let rows = match self.looked_up(t, &search)? {
+        let mut rows = match self.looked_up(t, &search)? {
             Some(rows) => rows,
             None => self.rows_that_hold(t, &search)?,
         };
+        let removed = self.lookup_removes(s.fc, t, need(args, 0, f)?.span());
+        if !removed.is_empty() {
+            let removed: Vec<&Expr> = removed.iter().collect();
+            let fc = self.calc_ctx_with(&removed, Vec::new(), s)?;
+            if let Some(shown) = self.mask(&fc, t)? {
+                rows.retain(|r| shown.get(*r as usize).copied().unwrap_or(false));
+            }
+        }
         let mut found: Option<u32> = None;
         let mut several = false;
         for row in rows {

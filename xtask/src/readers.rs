@@ -13,6 +13,7 @@
 //! Timed as the reader sees it: from the click until every visual of the page shown has its data.
 //! Each answer (the data of the page shown, a window of rows, an exported file) is then compared
 //! with what a reader alone on a fresh server gets for the same steps under the same roles.
+//! `mixed` (`readers/mixed.rs`) plays readers of several reports while editors change them.
 //! `--slow DAX` runs a query in a loop beside the readers.
 
 use std::collections::{BTreeMap, HashMap};
@@ -31,8 +32,12 @@ use crate::deploy::client::{self, Endpoint, Response};
 use crate::engine_bench::splitmix;
 use crate::load::{io_class, meta, percentile, proc_cpu, proc_now, status_class};
 
+mod mixed;
+
 const USAGE: &str = "\
 usage: cargo xtask readers gen --rows N --out DIR --bin BICRAFT
+       cargo xtask readers mixed --bin BICRAFT --out DIR [--rows N] [--readers N] [--duration SECS]
+                               [--think-ms MS] [--change-ms MS] [--judge-bin BICRAFT] [--json OUT]
        cargo xtask readers run --bin BICRAFT --data FILE.pbix [--readers 1,10,50]
                                [--duration SECS] [--think-ms MS] [--visits N] [--slow DAX] [--no-roles]
                                [--no-check] [--server-arg ARG]... [--json OUT]
@@ -45,6 +50,11 @@ usage: cargo xtask readers gen --rows N --out DIR --bin BICRAFT
   --no-roles     every reader sees every row
   --no-check     do not compare the answers with a lone reader's
   --server-arg   one more argument for `bicraft-cli serve` (repeatable)
+
+  mixed: five reports under four roles, edited and refreshed meanwhile; an answer is judged by what
+  a reader alone gets, on a fresh server, from the report as it was saved at that time.
+  --change-ms    pause between two changes of a report (default 3000)
+  --judge-bin    the server that answers alone (default: --bin)
 ";
 
 const WORKSPACE: &str = "readers";
@@ -56,7 +66,7 @@ const STOPPED: &str = "stopped";
 
 pub fn cmd(args: &[String]) -> Result<(), String> {
     // the timed client is optimized code, as the engine bench's
-    if cfg!(debug_assertions) && args.first().is_some_and(|a| a == "run") {
+    if cfg!(debug_assertions) && args.first().is_some_and(|a| a != "gen") {
         let mut c = crate::cargo();
         c.args(["run", "--release", "--quiet", "-p", "xtask", "--", "readers"]);
         c.args(args);
@@ -64,6 +74,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     }
     match args.first().map(String::as_str) {
         Some("gen") => generate(args.get(1..).unwrap_or(&[])),
+        Some("mixed") => mixed::cmd(args.get(1..).unwrap_or(&[])),
         Some("run") => run(&parse(args.get(1..).unwrap_or(&[]))?),
         _ => Err(USAGE.into()),
     }
@@ -332,15 +343,19 @@ fn class(o: &Opts, i: usize) -> String {
 }
 
 /// The tokens of the owner and of `n` readers: (name, token), and the tokens file.
-fn tokens(o: &Opts, n: usize, scratch: &Path) -> Result<(Vec<String>, PathBuf), String> {
-    let names = std::iter::once("owner".to_owned()).chain((0..n).map(|i| identity(o, i).0));
+fn tokens(
+    bin: &Path,
+    readers: impl Iterator<Item = String>,
+    scratch: &Path,
+) -> Result<(Vec<String>, PathBuf), String> {
+    let names = std::iter::once("owner".to_owned()).chain(readers);
     let (mut secrets, mut entries) = (Vec::new(), Vec::new());
     for name in names {
-        let out = Command::new(&o.bin)
+        let out = Command::new(bin)
             .args(["serve", "token", "create", "--name", &name])
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("{}: {e}", o.bin.display()))?;
+            .map_err(|e| format!("{}: {e}", bin.display()))?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         let part = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).map(str::to_owned);
         let (Some(token), Some(entry)) = (part("token: "), part("entry: ")) else {
@@ -364,10 +379,7 @@ fn start(o: &Opts, root: &Path, file: &Path, secrets: &[String], n: usize) -> Re
         .arg(root)
         .arg("--api-tokens")
         .arg(file)
-        .args(["--grant", &format!("token:owner={WORKSPACE}")])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .args(["--grant", &format!("token:owner={WORKSPACE}")]);
     for i in 0..n {
         let grant = match identity(o, i) {
             (name, None) => format!("token:{name}={WORKSPACE}"),
@@ -376,12 +388,26 @@ fn start(o: &Opts, root: &Path, file: &Path, secrets: &[String], n: usize) -> Re
         c.args(["--reader-grant", &grant]);
     }
     c.args(&o.server_args);
+    let server = spawn(c, secrets, WORKSPACE)?;
+    let opened = client::call(&server.owner, "open_file", json!({"path": FILE}), false)?;
+    if opened.get("isError") == Some(&Value::Bool(true)) {
+        return Err(format!("open_file: {opened}"));
+    }
+    Ok(server)
+}
+
+/// Starts the server `c` says, without this process' own settings; its owner on `workspace`.
+fn spawn(mut c: Command, secrets: &[String], workspace: &str) -> Result<Server, String> {
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let program = c.get_program().to_string_lossy().into_owned();
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("BICRAFT_") {
             c.env_remove(k);
         }
     }
-    let mut child = c.spawn().map_err(|e| format!("{}: {e}", o.bin.display()))?;
+    let mut child = c.spawn().map_err(|e| format!("{program}: {e}"))?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -401,14 +427,9 @@ fn start(o: &Opts, root: &Path, file: &Path, secrets: &[String], n: usize) -> Re
         addr: host.parse().map_err(|e| format!("{host}: {e}"))?,
         host,
         token: secrets.first().cloned().unwrap_or_default(),
-        workspace: WORKSPACE.into(),
+        workspace: workspace.into(),
     };
-    let server = Server { child, owner };
-    let opened = client::call(&server.owner, "open_file", json!({"path": FILE}), false)?;
-    if opened.get("isError") == Some(&Value::Bool(true)) {
-        return Err(format!("open_file: {opened}"));
-    }
-    Ok(server)
+    Ok(Server { child, owner })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -480,6 +501,12 @@ struct Seen {
     refused: BTreeMap<String, u64>,
     failed: BTreeMap<String, u64>,
     answers: Vec<((String, usize, usize), u64)>,
+    /// When each of `answers` was asked and received.
+    when: Vec<(Instant, Instant)>,
+    /// What the reader had clicked since the opening, that answer's own click the last.
+    clicks: Vec<Vec<Arc<str>>>,
+    /// Names of regions the reader's role hides, with what was asked.
+    leaked: Vec<String>,
     visits: u64,
     vanished: u64,
 }
@@ -493,6 +520,10 @@ struct Reader<'a> {
     think: Duration,
     /// Moves the pauses.
     rng: u64,
+    /// The regions the reader's role keeps; `None`: every one, or not looked at.
+    regions: Option<Vec<String>>,
+    /// The clicks of the visit so far.
+    path: Vec<Arc<str>>,
 }
 
 struct View {
@@ -521,17 +552,39 @@ impl Reader<'_> {
         }
     }
 
+    /// Notes a region that `r` names and the reader's role hides.
+    fn look_for_hidden(&mut self, method: &str, path: &str, r: &Response) {
+        let Some(own) = &self.regions else { return };
+        let text = String::from_utf8_lossy(&r.body);
+        let mut named = text.split("Region").skip(1).filter_map(|rest| {
+            let digit = rest.chars().next().filter(char::is_ascii_digit)?;
+            Some(format!("Region{digit}"))
+        });
+        let hidden = named.find(|x| !own.contains(x));
+        if let Some(region) = hidden {
+            self.seen
+                .leaked
+                .push(format!("{} {method} {path} ({}): {region}", self.class, r.status));
+        }
+    }
+
     /// A request, sent again while the server says to come back later.
     fn send(&mut self, method: &str, path: &str, token: &str, body: &str) -> Result<Response, String> {
         let end = Instant::now() + STEP_DEADLINE;
-        let path = format!("/w/{WORKSPACE}/view/{path}");
+        let path = format!("/w/{}/view/{path}", self.ep.workspace);
         let mut headers = vec![("X-Bicraft-Token", token)];
         if method == "POST" {
             headers.push(("Content-Type", "application/json"));
         }
         loop {
-            let (why, wait) = match client::request(&self.ep, method, &path, &headers, body.as_bytes(), true)
-            {
+            let answered = match client::request(&self.ep, method, &path, &headers, body.as_bytes(), true) {
+                Ok(r) => {
+                    self.look_for_hidden(method, &path, &r);
+                    Ok(r)
+                }
+                Err(e) => Err(e),
+            };
+            let (why, wait) = match answered {
                 Ok(r) if r.status == 200 => return Ok(r),
                 Ok(r) if matches!(r.status, 429 | 503) => {
                     let secs = r.header("retry-after").and_then(|v| v.parse::<u64>().ok());
@@ -627,23 +680,29 @@ impl Reader<'_> {
             }
             Step::Export => json!({"action": "export_data", "page": s.page, "visual": table}),
         };
-        let a = self.act(v, &body)?;
-        match step {
-            Step::Page(_) | Step::Filter(..) => {
-                let s = self.shown(v)?;
-                let h = s.answer;
-                Ok((Some(s), h))
-            }
-            Step::Scroll(_) => {
+        self.path.push(body.to_string().into());
+        self.click(v, &body)
+    }
+
+    /// Sends one click; the page then shown, when it changed, and the answer's hash.
+    fn click(&mut self, v: &View, body: &Value) -> Result<(Option<Shown>, u64), String> {
+        let a = self.act(v, body)?;
+        match body.get("action").and_then(Value::as_str) {
+            Some("rows") => {
                 let rows = a.pointer("/rows/data").ok_or("no rows")?;
                 Ok((None, hash(rows.to_string().as_bytes())))
             }
-            Step::Export => {
+            Some("export_data") => {
                 let url = a.get("download").and_then(Value::as_str).ok_or("no download")?;
                 let id = url.rsplit('/').next().unwrap_or_default();
                 let id = id.split('?').next().unwrap_or_default();
                 let r = self.send("GET", &format!("api/download/{id}?v={}", v.vid), &v.token, "")?;
                 Ok((None, hash(&r.body)))
+            }
+            _ => {
+                let s = self.shown(v)?;
+                let h = s.answer;
+                Ok((Some(s), h))
             }
         }
     }
@@ -651,6 +710,7 @@ impl Reader<'_> {
     /// One visit; `vanish`: the reader is gone in the middle of its first filter.
     fn visit(&mut self, k: usize, vanish: bool) -> Result<(), String> {
         let t = Instant::now();
+        self.path.clear();
         let (v, mut s) = self.open()?;
         self.sample(Kind::Open, t, k, 0, s.answer);
         let stream = Stream::open(&self.ep, &v, self.streams);
@@ -668,7 +728,7 @@ impl Reader<'_> {
                         &json!({"action": "slicer_toggle", "page": s.page, "visual": visual, "value": value}),
                     )?;
                 }
-                let path = format!("/w/{WORKSPACE}/view/api/state?v={}", v.vid);
+                let path = format!("/w/{}/view/api/state?v={}", self.ep.workspace, v.vid);
                 let head = client::head(&self.ep, "GET", &path, &[], 0, true);
                 let mut c = client::connect(self.ep.addr)?;
                 c.write_all(format!("{head}\r\n").as_bytes())
@@ -695,6 +755,8 @@ impl Reader<'_> {
     fn sample(&mut self, kind: Kind, since: Instant, script: usize, step: usize, answer: u64) {
         let micros = u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.seen.samples.push((kind, micros));
+        self.seen.when.push((since, Instant::now()));
+        self.seen.clicks.push(self.path.clone());
         self.seen
             .answers
             .push(((self.class.clone(), script, step), answer));
@@ -753,7 +815,7 @@ struct Stream {
 impl Stream {
     fn open(ep: &Endpoint, v: &View, refused: &AtomicU64) -> Stream {
         let (gone, socket) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
-        let path = format!("/w/{WORKSPACE}/view/api/events?v={}", v.vid);
+        let path = format!("/w/{}/view/api/events?v={}", ep.workspace, v.vid);
         let head = client::head(ep, "GET", &path, &[], 0, true);
         // the first try on this thread, so a refusal is counted at once
         let first = connect_stream(ep, &head);
@@ -818,6 +880,8 @@ fn reader<'a>(
         streams,
         think: o.think,
         rng: splitmix(i as u64),
+        regions: None,
+        path: Vec::new(),
     }
 }
 
@@ -914,7 +978,8 @@ fn tier(o: &Opts, n: usize, root: &Path, secrets: &[String], file: &Path) -> Res
     });
     let secs = t0.elapsed().as_secs_f64();
     let cores = proc_cpu(&pid.to_string()).zip(cpu).map(|(b, a)| (b - a) / secs);
-    std::thread::sleep(Duration::from_secs(1));
+    // (a server gives back what its readers freed once nobody has asked for a second)
+    std::thread::sleep(Duration::from_secs(3));
     let after = proc_now(pid).map_or(0.0, |x| x.0);
     // what the session keeps once they left
     let held = client::call(
@@ -1039,7 +1104,7 @@ fn run_all(o: &Opts, scratch: &Path) -> Result<(), String> {
         std::fs::copy(&o.data, ws.join(FILE)).map_err(|e| format!("{}: {e}", o.data.display()))?;
     }
     let most = o.readers.iter().copied().max().unwrap_or(1);
-    let (secrets, file) = tokens(o, most, scratch)?;
+    let (secrets, file) = tokens(&o.bin, (0..most).map(|i| identity(o, i).0), scratch)?;
     let (mut tiers, mut seen) = (Vec::new(), Vec::new());
     for &n in &o.readers {
         let (r, s) = tier(o, n, &root, &secrets, &file)?;

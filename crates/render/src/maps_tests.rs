@@ -226,6 +226,11 @@ fn shape_maps_colour_by_legend_and_dim_unselected_areas() {
 
 #[test]
 fn shape_maps_without_custom_maps_say_why() {
+    let data = ok(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Value", "kind": "measure"}]),
+        json!([["west", 10]]),
+    );
     for (sm, want, want_fr) in [
         (
             json!({"source": "builtin", "projection": "mercator"}),
@@ -243,10 +248,10 @@ fn shape_maps_without_custom_maps_say_why() {
             "illisible",
         ),
     ] {
-        let img = render(&snap(json!([shape_visual(sm.clone(), Value::Null)]), ""));
+        let img = render(&snap(json!([shape_visual(sm.clone(), data.clone())]), ""));
         assert_eq!(img.visuals[0].status, "placeholder");
         assert!(texts(&img).iter().any(|x| x.contains(want)), "{:?}", texts(&img));
-        let fr = render(&snap(json!([shape_visual(sm, Value::Null)]), "fr"));
+        let fr = render(&snap(json!([shape_visual(sm, data.clone())]), "fr"));
         assert!(texts(&fr).iter().any(|x| x.contains(want_fr)), "{:?}", texts(&fr));
     }
 }

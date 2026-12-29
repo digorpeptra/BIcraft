@@ -1,0 +1,1 @@
+EVALUATE ROW("a", CONCATENATEX(S, S[Tag], ",", IF(S[Qty] > 2, "", IF(S[Qty] > 0, S[Qty])), DESC), "b", MEDIANX(S, S[Weight]))

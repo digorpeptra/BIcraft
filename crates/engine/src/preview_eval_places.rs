@@ -122,10 +122,9 @@ fn numbers<'v>(lang: TextOrder, n: usize, stored: bool, at: &dyn Fn(usize) -> &'
         .map(|i| {
             Some(match (at(i), kind) {
                 (V::Blank, _) => 0,
-                // (compared as doubles; two of one double are told apart for whole numbers only, whose
-                // places depend on the double alone)
                 (V::Num(x), Some(V::Num(_))) | (V::Date(x), Some(V::Date(_))) => double(*x)?,
-                (V::Cur(x), Some(V::Cur(_))) => double(super::currency::to_f64(*x))?,
+                // (an amount by its ten-thousandths; the least there is, which no value has, would be the blank's)
+                (V::Cur(x), Some(V::Cur(_))) => ((*x as u64) ^ 1 << 63).max(1),
                 (V::Bool(b), Some(V::Bool(_))) => 1 + u64::from(*b),
                 _ => return None,
             })

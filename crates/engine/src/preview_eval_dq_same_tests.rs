@@ -924,7 +924,8 @@ impl Asked {
             }
             (Some(a), Some(b)) => {
                 tally.refused += 1;
-                let same = a == b || b.contains("too many rows for DirectQuery") || limit(&a) && limit(&b);
+                // (an error of the rows, a limit of the source's: which comes first is not the same)
+                let same = a == b || b.contains("too many rows for DirectQuery") || limit(&b);
                 *tally.errors.entry(a.chars().take(110).collect()).or_default() += 1;
                 return (!same).then(|| format!("imported {a}\n  source   {b}"));
             }
@@ -1284,6 +1285,90 @@ fn groups_of_a_source_answer_as_its_rows_imported() {
     compared(&servers(), 0x0285_9001, 96, true, &|r, _| grouped(r));
 }
 
+/// The plan by blocks over a source, its tables read whole where a question reads them, against the general evaluator over
+/// the same rows imported.
+#[test]
+fn a_source_is_answered_by_blocks_as_its_rows_imported() {
+    let fake = Server::fake();
+    let cases = var("BICRAFT_FUZZ_CASES", 96);
+    let start = var("BICRAFT_FUZZ_SEED", 0x0925_0001);
+    let (mut taken, mut asked, mut wrong) = (0u64, 0u64, Vec::new());
+    let mut left = std::collections::BTreeMap::<String, usize>::new();
+    for m in 0..cases.div_ceil(PER_MODEL) {
+        let seed = start.wrapping_add(m);
+        let mut r = Rng(seed);
+        let mut d = data(&mut r, true);
+        at_the_limits(&mut r, &mut d, &fake);
+        for v in d
+            .tables
+            .iter_mut()
+            .flat_map(|t| &mut t.columns)
+            .flat_map(|c| &mut c.values)
+        {
+            if let CellValue::DateTime(x) = v {
+                *x = x.floor();
+            }
+        }
+        d.roles.clear();
+        d.secured_both = false;
+        one_spelling(&mut d);
+        let mut typed = Typed::of(&mut r, format!("same_{}_{seed}", std::process::id()));
+        // (a cap on the rows of the source refuses, on either way)
+        typed.most = 1_000_000;
+        let mut p = Pair::new(&fake, typed.clone(), &d);
+        let mut r = Draw::of(r, &d);
+        for k in 0..PER_MODEL {
+            let q = if k % 6 == 5 {
+                own_tables(&mut r)
+            } else {
+                query(&mut r).text()
+            };
+            let q = respelt(&q, false);
+            fresh(&mut p.dq);
+            asked += 1;
+            let (got, why) = super::super::batch::by_plan(|| evaluate(&mut p.dq, &q, true));
+            if let Some(why) = why {
+                *left.entry(why).or_default() += 1;
+                continue;
+            }
+            taken += 1;
+            // (a table of more rows than this source may send is refused, as it should be)
+            let refused = |e: &String| e.contains("too many rows for DirectQuery evaluation");
+            if typed.most < 1_000 && got.as_ref().is_err_and(refused) {
+                continue;
+            }
+            let want = reference(&mut p.imported, &q);
+            let note = |a: &Answer| match a {
+                Ok(v) => {
+                    let mut v = v.clone();
+                    for k in ["direct_query", "data_source", "warnings"] {
+                        v.as_object_mut().map(|o| o.remove(k));
+                    }
+                    Ok(v)
+                }
+                Err(e) => Err(e.clone()),
+            };
+            let (want, got) = (note(&want), note(&got));
+            if !gave_up(&want) && !agree(&want, &got, q.contains("ORDER BY"), EXACT) {
+                wrong.push(format!(
+                    "seed {seed} number {k}: {q}\n  {:?}",
+                    apart(&want, &got, EXACT)
+                ));
+            }
+        }
+        typed.drop(&fake, &d);
+    }
+    println!("{taken} of {asked} taken; left: {left:#?}");
+    assert!(
+        wrong.is_empty(),
+        "{} differ:\n{}",
+        wrong.len(),
+        wrong.join("\n\n")
+    );
+    assert!(!left.keys().any(|w| w.contains("does not read")), "{left:#?}");
+    assert!(taken * 2 > asked, "{taken} of {asked} taken; left: {left:#?}");
+}
+
 /// The same against the fake server, a few seconds of it on every run of the tests.
 #[test]
 fn a_fake_source_answers_as_its_rows_imported() {
@@ -1451,8 +1536,7 @@ fn a_visual_from_groups_is_sorted_by_its_average() {
 }
 
 /// A filter on a value that a blank passes keeps the products without a sale, which no group holds: beside a
-/// measure that has a value there, or when the items with no data are asked for (names alone leave them
-/// out, G355).
+/// measure that has a value there, when the items with no data are asked for, and for names alone (G355).
 #[test]
 fn a_filter_a_blank_passes_keeps_what_the_source_groups_nothing_of() {
     let fake = Server::fake();
@@ -1477,7 +1561,47 @@ fn a_filter_a_blank_passes_keeps_what_the_source_groups_nothing_of() {
     let (rows, _) = table_rows(&mut p, &["Prod[Name]"], &[filter(), every]);
     assert_eq!(rows, json!([["a"], ["never sold"]]));
     let (rows, grouped) = table_rows(&mut p, &["Prod[Name]"], &[filter()]);
-    assert_eq!((rows, grouped), (json!([["a"]]), true));
+    assert_eq!((rows, grouped), (json!([["a"], ["never sold"]]), true));
+}
+
+/// The same filter by a measure of another table than the one that relates the columns lists the combinations of the
+/// latter: the source grouped the stock, which had none of them (G1077).
+#[test]
+fn a_filter_a_blank_passes_lists_the_combinations_of_the_table_that_relates_them() {
+    let fake = Server::fake();
+    let mut d = few_sales();
+    let level = [
+        ("Prod", CellValue::Int(2)),
+        ("Date", CellValue::DateTime(44_562.0)),
+        ("Level", CellValue::Int(5)),
+    ];
+    d.row("Stock", &level);
+    let filter = json!({"field": "[Held]", "op": "<", "value": 1});
+    let mut p = over(&fake, &d.0);
+    let rows = table_rows(&mut p, &["Prod[Name]", "Cal[Year]"], &[("visual.filter", filter)]).0;
+    assert_eq!(rows, json!([["a", 2020]]));
+}
+
+/// The title of a visual takes its colour from an aggregation that nothing else of it reads: over a source that
+/// grouped the rest the colour was not there (G1077).
+#[test]
+fn a_title_coloured_by_an_aggregation_has_its_colour_over_a_source() {
+    let fake = Server::fake();
+    let gradient = json!({"field": "Max(Sales[Weight])", "min": "#FF0000", "max": "#00FF00"});
+    let asked = Asked::Visual(Shown {
+        add: json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+                    "fields": [{"role": "Values", "field": "Sales[Tag]"}, {"role": "Values", "field": "[Units]"}]}),
+        then: vec![(
+            "visual.conditional",
+            json!({"target": "title_color", "rule": {"gradient": gradient}}),
+        )],
+        what: "a coloured title".into(),
+    });
+    let mut p = over(&fake, &few_sales().0);
+    for s in [&mut p.dq, &mut p.imported] {
+        let answer = asked.answer(s).unwrap();
+        assert_eq!(answer["visual_styles"], json!({"title_color": "#FF0000"}));
+    }
 }
 
 /// The latest day of the sales by year: the column of the joined relationship held the calendar's key,
@@ -1581,6 +1705,38 @@ fn a_list_of_two_tables_is_that_of_one_fact_whatever_a_top_n_reads() {
     let top = json!({"field": "Prod[Name]", "top": 1, "by": "[Held]"});
     let (rows, _) = table_rows(&mut p, &["Prod[Name]", "Cal[Year]"], &[("visual.filter", top)]);
     assert_eq!(rows, json!([["b", 2022]]));
+}
+
+/// The first by a measure that the source tells are kept, and no other: a text equal to one of them and of another value (a ligature), or a
+/// sum that has the same double past 2^53.
+#[test]
+fn a_top_n_of_a_source_keeps_no_value_beside_those_it_tells() {
+    let fake = Server::fake();
+    let mut d = few_sales();
+    let far = 1 << 60;
+    for (day, tag, qty) in [(44_180.0, "fi", far), (44_562.0, "\u{fb01}", far + 1)] {
+        d.row(
+            "Sales",
+            &[
+                ("Date", CellValue::DateTime(day)),
+                ("Ship", CellValue::DateTime(day + 400.0)),
+                ("Prod", CellValue::Int(1)),
+                ("Tag", text(tag)),
+                ("Qty", CellValue::Int(qty)),
+            ],
+        );
+    }
+    let mut p = over(&fake, &d.0);
+    for (field, want) in [("Sales[Tag]", "\u{fb01}"), ("Sales[Ship]", "2023-02-05")] {
+        let top = json!({"field": field, "top": 1, "by": "[Units]"});
+        let (rows, _) = table_rows(&mut p, &[field, "[Units]"], &[("visual.filter", top)]);
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{field}: {rows:?}");
+        assert!(
+            rows[0][0].as_str().unwrap().starts_with(want),
+            "{field}: {rows:?}"
+        );
+    }
 }
 
 /// A slicer lists the blank item of the sales, or the stock, of no product: the source tells their distinct
@@ -1752,6 +1908,48 @@ fn a_nan_of_a_joined_dimension_passes_no_condition() {
             }
         }
         typed.drop(v, &d.0);
+    }
+}
+
+/// Neither does a NaN of the rows' own column, on the source that orders it after every number (G482).
+#[test]
+fn a_nan_of_the_rows_passes_no_condition() {
+    let mut d = few_sales();
+    let sales = d.0.tables.iter_mut().find(|t| t.name == "Sales").unwrap();
+    let weights = sales.columns.iter_mut().find(|c| c.name == "Weight").unwrap();
+    let odd = [f64::NAN, 9.0].into_iter().cycle();
+    weights.values = weights
+        .values
+        .iter()
+        .zip(odd)
+        .map(|(_, x)| CellValue::Real(x))
+        .collect();
+    let fake = Server::fake();
+    let mut p = over(&fake, &d.0);
+    let measure = "SUMX(FILTER(Sales, Sales[Weight] > 5), Sales[Qty])";
+    let shown = Shown {
+        add: json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+                    "fields": [{"role": "Values", "field": "Prod[Name]"}, {"role": "Values", "field": "[Own A]"}]}),
+        then: Vec::new(),
+        what: measure.into(),
+    };
+    let asked = Asked::Measured(shown, vec![Part::new(Kind::Number, measure, Vec::new())]);
+    let why = asked.differs(&mut p, (true, false, false), 1.0, &mut Seen::default());
+    assert!(why.is_none(), "{why:?}");
+}
+
+/// A slicer over a table without a row, that the rows of another point to, lists "(Blank)" from a source as from
+/// imported rows.
+#[test]
+fn a_slicer_over_an_empty_table_of_a_source_lists_the_blank_item() {
+    let fake = Server::fake();
+    let mut d = few_sales();
+    let prod = d.0.tables.iter_mut().find(|t| t.name == "Prod").unwrap();
+    prod.columns.iter_mut().for_each(|c| c.values.clear());
+    for fields in [&["Prod[Name]"][..], &["Cat[Key]", "Prod[Name]"]] {
+        let kind = if fields.len() == 1 { "listSlicer" } else { "slicer" };
+        let (rows, _) = shown_rows(&mut over(&fake, &d.0), kind, fields, &[]);
+        assert_eq!(rows, json!([vec![Value::Null; fields.len()]]), "{fields:?}");
     }
 }
 
@@ -2079,3 +2277,6 @@ fn a_table_of_editor_steps_answers_as_its_rows_imported() {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
+
+#[path = "preview_eval_dq_asked_tests.rs"]
+mod asked_tests;

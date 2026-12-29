@@ -15,6 +15,8 @@
 //! once ([`follow`]). The renderer's hit map says where each scroll bar is
 //! (`scroll_view` regions, `bicraft_render::hits::scroll_view`).
 //!
+//! In Reading view and focus mode, where a drag moves no visual, a finger scrolls the items it is on.
+//!
 //! An organization chart's tree larger than its visual has a bar along each side it overflows, and
 //! is also dragged itself where a drag moves no visual (Reading view, focus mode); a button over
 //! the one the renderer draws takes it back to its start (`tree_reset` regions).
@@ -369,22 +371,24 @@ fn tree_reset(app: &mut App, ui: &Ui, bars: &[Area], to_screen: &dyn Fn(Rect) ->
     on
 }
 
-/// Moves a tree under a drag that starts on it, where a drag moves no visual: in Reading view and
-/// focus mode. Returns whether one is moving.
-fn tree_drag(app: &mut App, ui: &Ui, bars: &[Area], zoom: f32, to_screen: &dyn Fn(Rect) -> Rect) -> bool {
+/// Moves a tree under a drag that starts on it, and the items of any visual under a finger, where a
+/// drag moves no visual: in Reading view and focus mode. Returns whether one is moving.
+fn items_drag(app: &mut App, ui: &Ui, bars: &[Area], zoom: f32, to_screen: &dyn Fn(Rect) -> Rect) -> bool {
     if !crate::focus::active(app) && crate::canvas::editable(app) {
         return false;
     }
     let mut on = false;
     let mut last: Option<&str> = None;
-    for a in bars.iter().filter(|a| a.of_tree()) {
+    // (one finger: two zoom)
+    let finger = ui.input(|i| i.any_touches() && i.multi_touch().is_none());
+    for a in bars.iter().filter(|a| !a.of_legend()) {
         // the bars of a visual follow each other
         if last == Some(a.visual.as_str()) {
             continue;
         }
         last = Some(&a.visual);
-        let own = || bars.iter().filter(|b| b.visual == a.visual && b.of_tree());
-        let id = ui.scope_id().with(("bicraft-tree-drag", &a.visual));
+        let own = || bars.iter().filter(|b| b.visual == a.visual && !b.of_legend());
+        let id = ui.scope_id().with(("bicraft-items-drag", &a.visual));
         let (pressed, down, pos) = ui.input(|i| {
             (
                 i.pointer.primary_pressed(),
@@ -394,7 +398,10 @@ fn tree_drag(app: &mut App, ui: &Ui, bars: &[Area], zoom: f32, to_screen: &dyn F
         });
         if pressed
             && let Some(p) = pos
+            && (a.of_tree() || finger)
             && ui.rect_contains_pointer(to_screen(a.area))
+            // (a bar is dragged itself)
+            && !bars.iter().any(|b| ui.rect_contains_pointer(to_screen(b.bar)))
         {
             let from: Vec<usize> = own().map(|b| b.first).collect();
             ui.data_mut(|d| d.insert_temp(id, (from, p)));
@@ -413,7 +420,7 @@ fn tree_drag(app: &mut App, ui: &Ui, bars: &[Area], zoom: f32, to_screen: &dyn F
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         let by = pos.unwrap_or(origin) - origin;
         for (b, from) in own().zip(from) {
-            // the tree follows the pointer: what is ahead comes in as it moves back
+            // the items follow the pointer: what is ahead comes in as it moves back
             let along = if b.across { by.x } else { by.y };
             let back = if b.reversed { along } else { -along };
             let to = b.scrolled(from, (back / (b.step * zoom).max(1e-3)).round() as i64);
@@ -450,7 +457,7 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
         Vec::new()
     };
     let mut on = tree_reset(app, ui, &all, &to_screen);
-    on |= tree_drag(app, ui, &all, zoom, &to_screen);
+    on |= items_drag(app, ui, &all, zoom, &to_screen);
     for (k, a) in all.iter().enumerate() {
         let start = a.first;
         let mut a = a.clone();

@@ -4,22 +4,27 @@
 //! trace of the rows left out remains in the segments.
 //! Role: filter column row (fast-path)
 
+use bicraft_env::seams::Seam;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::packed::{Col, Ids, Packed, Run, SegData, Segment};
 use crate::pool;
+use crate::{Key, MORSEL, Plan};
 
 /// Rows read at a time.
 const BLOCK: usize = 2048;
 
 /// Rows a task reads for the codes of those kept ([`RowSet::codes_of`]).
-const GATHERED: usize = 1 << 17;
+const GATHERED: Seam = Seam::new("scan::keep::GATHERED", 1 << 17).of(2048);
+
+/// Words of rows a task counts the bits of.
+const COUNTED_WORDS: Seam = Seam::new("scan::keep::COUNTED_WORDS", 1 << 16);
 
 /// Rows of one segment made of codes ([`RowSet::segments_of_codes`]).
-const CODE_ROWS: usize = 1 << 20;
+const CODE_ROWS: Seam = Seam::new("scan::keep::CODE_ROWS", 1 << 20).of(2048);
 
 /// Fewest rows a run holds on average for its segment to stay run-length encoded.
-const MIN_RUN: usize = 4;
+const MIN_RUN: Seam = Seam::new("scan::keep::MIN_RUN", 4);
 
 /// The field widths the kernels read a word at a time.
 const WIDTHS: [u8; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 21, 32];
@@ -61,15 +66,15 @@ impl Found {
         self.rows
     }
 
-    /// The rows from `start` on that `ok` keeps.
-    pub(crate) fn note(&self, start: usize, ok: &[bool]) {
+    /// The rows from `start` on that `ok` keeps, some (`any`) or none.
+    pub(crate) fn note(&self, start: usize, ok: &[bool], any: bool) {
         let end = start.saturating_add(ok.len());
         if !start.is_multiple_of(BLOCK) || end > self.rows || (ok.len() != BLOCK && end != self.rows) {
             self.spoiled.store(true, Ordering::Relaxed);
             return;
         }
         // (the words of a block without a row are zeros already: whoever notes it notes the same)
-        if ok.iter().any(|x| *x) {
+        if any {
             for (w, ok) in self.words.iter().skip(start / 64).zip(ok.chunks(64)) {
                 w.store(crate::word_of(ok), Ordering::Relaxed);
             }
@@ -91,13 +96,33 @@ impl Found {
         if self.spoiled.load(Ordering::Relaxed) || noted != self.rows.div_ceil(BLOCK) {
             return None;
         }
-        let words: Vec<u64> = self.words.iter().map(|w| w.load(Ordering::Relaxed)).collect();
-        Some(RowSet {
-            rows: self.rows,
-            kept: words.iter().map(|w| w.count_ones() as usize).sum(),
-            words,
-        })
+        let words = pool::table(self.words.len(), |i| {
+            self.words.get(i).map_or(0, |w| w.load(Ordering::Relaxed))
+        });
+        Some(RowSet::of_words(self.rows, words))
     }
+}
+
+/// Which of `rows` rows are of a group of `key` that `allowed` is true for, with room for `more` entries after
+/// them. `None`: a worker failed.
+pub fn rows_of_groups(rows: usize, key: &Key<'_>, allowed: &[bool], more: usize) -> Option<Vec<bool>> {
+    let plan = Plan::beside(rows, key);
+    let mut out = Vec::with_capacity(rows.saturating_add(more));
+    out.resize(rows, false);
+    let done = pool::each(out.chunks_mut(MORSEL.get()).collect(), |m, out: &mut [bool]| {
+        let (mut keys, mut groups) = (Vec::new(), Vec::new());
+        for (k, out) in out.chunks_mut(BLOCK).enumerate() {
+            pool::read(BLOCK);
+            let from = m
+                .saturating_mul(MORSEL.get())
+                .saturating_add(k.saturating_mul(BLOCK));
+            plan.groups(from, out.len(), &mut keys, &mut groups);
+            for (o, g) in out.iter_mut().zip(&groups) {
+                *o = allowed.get(*g as usize).copied().unwrap_or(false);
+            }
+        }
+    });
+    done.then_some(out)
 }
 
 /// Some of the rows of a table, a bit for each.
@@ -119,11 +144,41 @@ impl RowSet {
                     .fold(0u64, |w, (i, k)| w | (u64::from(*k) << i))
             })
             .collect();
+        RowSet::of_words(mask.len(), words)
+    }
+
+    /// The rows whose bits are set in `words`.
+    fn of_words(rows: usize, words: Vec<u64>) -> RowSet {
+        let ones = |words: &[u64]| words.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+        let parts: Vec<&[u64]> = words.chunks(COUNTED_WORDS.get()).collect();
+        let counted = match parts.len() {
+            0 | 1 => None,
+            n => pool::map(n, |i| parts.get(i).map_or(0, |p| ones(p))),
+        };
         RowSet {
-            rows: mask.len(),
-            kept: words.iter().map(|w| w.count_ones() as usize).sum(),
+            rows,
+            kept: counted.map_or_else(|| ones(&words), |c| c.iter().sum()),
             words,
         }
+    }
+
+    /// Those of its rows that `keep` keeps, told their place among them.
+    pub fn among(&self, mut keep: impl FnMut(usize) -> bool) -> RowSet {
+        let mut at = 0usize;
+        let word = |w: &u64| {
+            let (mut left, mut out) = (*w, 0u64);
+            while left != 0 {
+                let bit = left & left.wrapping_neg();
+                if keep(at) {
+                    out |= bit;
+                }
+                at += 1;
+                left ^= bit;
+            }
+            out
+        };
+        let words: Vec<u64> = self.words.iter().map(word).collect();
+        RowSet::of_words(self.rows, words)
     }
 
     /// Rows of the table.
@@ -201,12 +256,13 @@ impl RowSet {
 
     /// The codes of `col` in the rows kept, in order; `None`: a worker failed.
     pub fn codes_of(&self, col: Col<'_>) -> Option<Vec<u32>> {
-        let parts = pool::map(self.rows.div_ceil(GATHERED), |i| {
-            let from = i.saturating_mul(GATHERED);
-            let to = from.saturating_add(GATHERED).min(self.rows);
+        let parts = pool::map(self.rows.div_ceil(GATHERED.get()), |i| {
+            let from = i.saturating_mul(GATHERED.get());
+            let to = from.saturating_add(GATHERED.get()).min(self.rows);
             let mut out = Vec::with_capacity(self.count(from, to));
             let (mut rows, mut codes) = (Vec::with_capacity(BLOCK), Vec::with_capacity(BLOCK));
             for start in (from..to).step_by(BLOCK) {
+                pool::read(BLOCK);
                 let len = BLOCK.min(to.saturating_sub(start));
                 rows.clear();
                 for (first, at) in (0u32..)
@@ -286,12 +342,12 @@ impl RowSet {
         if codes.len() != self.rows {
             return None;
         }
-        let parts: Vec<&[u32]> = codes.chunks(CODE_ROWS).collect();
+        let parts: Vec<&[u32]> = codes.chunks(CODE_ROWS.get()).collect();
         let done = pool::map(parts.len(), |i| {
             let part = parts.get(i)?;
             let max = part.iter().copied().max().unwrap_or(0).checked_add(shift)?;
             let mut out = Packer::new(shift, max);
-            self.select(i.saturating_mul(CODE_ROWS), part, &mut |c| {
+            self.select(i.saturating_mul(CODE_ROWS.get()), part, &mut |c| {
                 out.push(c.wrapping_add(shift));
             });
             Some(Segment {
@@ -356,7 +412,7 @@ impl RowSet {
             sub: out.finish(),
         };
         match &rle {
-            SegData::Rle { runs, .. } if kept / runs.len().max(1) < MIN_RUN => {
+            SegData::Rle { runs, .. } if kept / runs.len().max(1) < MIN_RUN.get() => {
                 // hardly a run left: an id for each row
                 let mut ids = vec![0u32; kept];
                 rle.fill(0, &mut ids);
@@ -385,6 +441,165 @@ impl RowSet {
             }
             done = done.saturating_add(n);
         }
+    }
+}
+
+/// A column of whole numbers written again with a number a row, each less the smallest one, in the order of
+/// the rows: where a column has nearly as many values as rows, their table is past every cache, and each row
+/// of a sum would wait for its own place in it.
+#[derive(Debug, Clone)]
+pub struct ByValue {
+    packed: Packed,
+    /// What the id 0 would stand for.
+    base: i64,
+    /// What an id adds to it.
+    step: i64,
+    /// The greatest id a number may have.
+    last: u32,
+    /// Some row has no number.
+    blank: bool,
+}
+
+/// The largest number that every difference between two of `values` is a multiple of (1 when there is none): amounts
+/// in cents, held in ten-thousandths, are a hundred apart.
+fn step_of(values: &[Option<i64>]) -> i64 {
+    const SHARE: Seam = Seam::new("scan::keep::SHARE", 1 << 14);
+    fn common(mut a: u64, mut b: u64) -> u64 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    }
+    let Some(first) = values.iter().flatten().next() else {
+        return 1;
+    };
+    let shares = pool::map(values.len().div_ceil(SHARE.get()), |i| {
+        let from = i.saturating_mul(SHARE.get());
+        let own = values.get(from..from.saturating_add(SHARE.get()).min(values.len()));
+        let mut step = 0u64;
+        for v in own.unwrap_or(&[]).iter().flatten() {
+            step = common(step, v.abs_diff(*first));
+            if step == 1 {
+                break;
+            }
+        }
+        step
+    });
+    let step = shares.unwrap_or_default().into_iter().fold(0, common);
+    i64::try_from(step).unwrap_or(1).max(1)
+}
+
+impl ByValue {
+    /// Ids below hold no value, as in a value-encoded column.
+    pub const FIRST: u32 = 3;
+
+    /// Most bytes one of `rows` rows takes.
+    pub fn bytes_for(rows: usize) -> usize {
+        rows.saturating_mul(4)
+    }
+
+    /// The numbers of the rows of `col`, `by_code` giving that of each code (`None`: a blank). `None`: they are too far
+    /// apart for 32 bits, or a worker failed.
+    pub fn new(col: Col<'_>, by_code: &[Option<i64>]) -> Option<ByValue> {
+        let numbers = || by_code.iter().flatten().copied();
+        let (least, most) = (numbers().min()?, numbers().max()?);
+        let step = step_of(by_code);
+        let apart = u64::try_from(step).ok().filter(|s| *s > 0)?;
+        let base = least.checked_sub(step.checked_mul(i64::from(Self::FIRST))?)?;
+        let place = |v: i64| {
+            let id = u32::try_from(v.abs_diff(least) / apart).ok()?;
+            id.checked_add(Self::FIRST).filter(|id| *id < u32::MAX)
+        };
+        let max = place(most)?;
+        // (divided once for each value, not for each row)
+        let of_code = |code: usize| by_code.get(code).copied().flatten().and_then(place).unwrap_or(0);
+        let ids = pool::table(by_code.len(), of_code);
+        let rows = col.len();
+        let id = |code: u32| ids.get(code as usize).copied();
+        let done = pool::map(rows.div_ceil(CODE_ROWS.get()), |i| {
+            let from = i.saturating_mul(CODE_ROWS.get());
+            let to = from.saturating_add(CODE_ROWS.get()).min(rows);
+            let mut out = Packer::new(0, max);
+            let (mut buf, mut low, mut high) = (Vec::new(), u32::MAX, 0u32);
+            for at in (from..to).step_by(BLOCK) {
+                pool::read(BLOCK);
+                for code in col.block(at, BLOCK.min(to.saturating_sub(at)), &mut buf) {
+                    let id = id(*code).unwrap_or(0);
+                    (low, high) = (low.min(id), high.max(id));
+                    out.push(id);
+                }
+            }
+            Segment {
+                rows: out.len,
+                data: SegData::Plain(out.finish()),
+                min_id: low,
+                max_id: high,
+            }
+        })?;
+        Some(ByValue {
+            blank: done.iter().any(|s| s.rows > 0 && s.min_id < Self::FIRST),
+            packed: Packed::new(done, Vec::new()),
+            base,
+            step,
+            last: max,
+        })
+    }
+
+    /// The ids of the rows from `from` on, those below [`ByValue::FIRST`] of the rows without a number.
+    pub fn fill(&self, from: usize, out: &mut [u32]) {
+        self.packed.fill_ids(from, out);
+    }
+
+    /// The id of row `row`.
+    #[inline]
+    pub fn id(&self, row: usize) -> u32 {
+        self.packed.get_id(row)
+    }
+
+    /// The number of row `row`, when it has one.
+    #[inline]
+    pub fn get(&self, row: usize) -> Option<i64> {
+        self.number(self.id(row))
+    }
+
+    /// The number of an id, when it is one's.
+    #[inline(always)]
+    pub fn number(&self, id: u32) -> Option<i64> {
+        (id >= Self::FIRST).then(|| self.base.wrapping_add(self.step.wrapping_mul(i64::from(id))))
+    }
+
+    /// `(a, b)`: the number of an id is `a + b` times it.
+    pub fn line(&self) -> (i64, i64) {
+        (self.base, self.step)
+    }
+
+    /// The greatest id a number may have.
+    pub fn last(&self) -> u32 {
+        self.last
+    }
+
+    /// Rows a group of a sum of them takes before it is emptied ([`crate::SumScan`]).
+    pub fn rows_a_word(&self) -> u64 {
+        crate::sums::part_rows(u64::from(self.last))
+    }
+
+    /// Whether some row has no number.
+    pub fn blank(&self) -> bool {
+        self.blank
+    }
+
+    /// The column, and what its sums read its ids as.
+    pub fn summed(&self) -> (&Packed, crate::IdValues<'_>) {
+        let vals = crate::IdValues::Affine {
+            first: Self::FIRST,
+            base: self.base,
+            step: self.step,
+        };
+        (&self.packed, vals)
+    }
+
+    pub fn bytes(&self) -> usize {
+        Self::bytes_for(self.packed.rows())
     }
 }
 

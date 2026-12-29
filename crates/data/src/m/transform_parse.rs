@@ -17,10 +17,10 @@ use super::catalog::{LibraryName, library_name};
 use super::lexer::{Tok, tokenize};
 use super::parser::parse;
 use super::transform::ColumnType;
-use super::transform_more::{COLUMN_OPS, ColumnOp, OpArgs};
+use super::transform_more::{COLUMN_OPS, ColumnOp, OpArgs, Transition};
 use super::value::Value;
-use crate::Limits;
 use crate::value::MS_PER_DAY;
+use crate::{DateKind, Limits};
 
 /// Longest step text read for settings, in bytes.
 const MAX_TEXT: usize = 64 << 10;
@@ -455,6 +455,40 @@ fn nested_join(rest: &[Expr]) -> Option<Json> {
     )
 }
 
+/// The characters one side of a transition names: `{"a".."z"}`, or every other one (`false`):
+/// `(c) => not List.Contains({"a".."z"}, c)`.
+fn characters(e: &Expr) -> Option<(char, char, bool)> {
+    match e {
+        Expr::List(items) => {
+            let [ListItem::Range(from, to)] = items.as_slice() else {
+                return None;
+            };
+            let one = |e: &Expr| {
+                let t = text(e)?;
+                let mut chars = t.chars();
+                chars.next().filter(|_| chars.next().is_none())
+            };
+            Some((one(from)?, one(to)?, true))
+        }
+        Expr::Func(params, body) => {
+            let [param] = params.as_slice() else { return None };
+            let Expr::Unary(UnOp::Not, x) = &**body else {
+                return None;
+            };
+            let (f, args) = call(x)?;
+            let [items @ Expr::List(_), of] = args else {
+                return None;
+            };
+            if f != "List.Contains" || ident(of)? != &*param.name {
+                return None;
+            }
+            let (from, to, _) = characters(items)?;
+            Some((from, to, false))
+        }
+        _ => None,
+    }
+}
+
 fn split(rest: &[Expr]) -> Option<Json> {
     let [column, splitter, names] = rest else {
         return None;
@@ -467,6 +501,27 @@ fn split(rest: &[Expr]) -> Option<Json> {
             json!({"kind": "split_length", "column": text(column)?, "length": count(length)?,
             "parts": list(names)?.len()}),
         );
+    }
+    if f == "Splitter.SplitTextByPositions" {
+        let [positions] = args else { return None };
+        let positions: Vec<u64> = list(positions)?.into_iter().map(count).collect::<Option<_>>()?;
+        // the form names one column for each position
+        if list(names)?.len() != positions.len() {
+            return None;
+        }
+        return Some(json!({"kind": "split_positions", "column": text(column)?, "positions": positions}));
+    }
+    if f == "Splitter.SplitTextByCharacterTransition" {
+        let [before, after] = args else { return None };
+        let transition = match (characters(before)?, characters(after)?) {
+            (('a', 'z', true), ('A', 'Z', true)) => Transition::LowerToUpper,
+            (('A', 'Z', true), ('a', 'z', true)) => Transition::UpperToLower,
+            (('0', '9', true), ('0', '9', false)) => Transition::DigitToNonDigit,
+            (('0', '9', false), ('0', '9', true)) => Transition::NonDigitToDigit,
+            _ => return None,
+        };
+        return Some(json!({"kind": "split_transition", "column": text(column)?,
+            "transition": transition.name(), "parts": list(names)?.len()}));
     }
     if f != "Splitter.SplitTextByDelimiter" {
         return None;
@@ -544,14 +599,19 @@ fn plain_op(body: &Expr, ty: &str) -> Option<(&'static str, String)> {
     let [a] = args else { return None };
     let column = field(a)?;
     let want = format!("{f}(_)");
-    let (name, op) = COLUMN_OPS
+    let (name, mut op) = COLUMN_OPS
         .iter()
         .filter(|x| x.1.is_empty())
         .find_map(|(name, _)| {
             let op = ColumnOp::from_name(name, &OpArgs::default()).ok()?;
             (op.apply("_") == want).then_some((*name, op))
         })?;
-    (ty.trim() == op.ty()).then_some((name, column))
+    let mut typed = |kind| {
+        op.reads(kind);
+        ty.trim() == op.ty()
+    };
+    let kinds = [DateKind::Date, DateKind::Time, DateKind::DateTimeZone];
+    (typed(None) || kinds.into_iter().any(|k| typed(Some(k)))).then_some((name, column))
 }
 
 /// Custom column: `Table.AddColumn(prev, "Name", each <formula>[, type])`, its formula the M

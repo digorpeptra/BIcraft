@@ -10,6 +10,7 @@
 use std::sync::{Arc, OnceLock};
 
 use bicraft_scan as scan;
+use bicraft_scan::pool::Once as _;
 
 use super::super::store::ColData;
 use super::storage::Lut;
@@ -190,7 +191,7 @@ impl ComboSet {
 
     fn found(&self) -> &Found {
         let all = || self.cards.iter().fold(1u64, |a, c| a.saturating_mul(*c));
-        self.found.get_or_init(|| Found::of(all(), &self.ids))
+        self.found.once(|| Found::of(all(), &self.ids))
     }
 
     /// Whether `combo`, a code for each column, is one of them.
@@ -206,11 +207,49 @@ impl ComboSet {
         self.found().holds(id)
     }
 
+    /// [`ComboSet::rows`] by the loops that group rows, where there are few numbers and every code is read through
+    /// a table at most: a row's number is its group.
+    fn rows_of_groups(&self, n: usize, read: &[Read]) -> Option<Vec<bool>> {
+        let every = self.cards.iter().try_fold(1u64, |a, c| a.checked_mul(*c))?;
+        if every > FEW_BITS {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(read.len());
+        for (r, card) in read.iter().zip(&self.cards) {
+            let Read::Code(d, through) = r else {
+                return None;
+            };
+            parts.push(scan::KeyPart {
+                card: usize::try_from(*card).ok()?,
+                ..match through {
+                    Some(l) => l.part(d),
+                    None => scan::KeyPart {
+                        codes: d.codes.col(),
+                        lut: None,
+                        card: 0,
+                    },
+                }
+            });
+        }
+        let key = scan::Key::new(parts)?;
+        let mut allowed = vec![false; key.groups()];
+        for id in &self.ids {
+            if let Some(a) = allowed.get_mut(usize::try_from(*id).ok()?) {
+                *a = true;
+            }
+        }
+        scan::rows_of_groups(n, &key, &allowed, 1)
+    }
+
     /// Which of `n` rows hold one of them, their codes read by `read`, and whether the blank row does
     /// (one more slot). `None`: a task failed.
     pub(super) fn rows(&self, n: usize, read: &[Read]) -> Option<Vec<bool>> {
         if read.len() != self.cards.len() {
             return None;
+        }
+        if let Some(mut out) = self.rows_of_groups(n, read) {
+            out.push(self.holds(self.cards.iter().map(|_| 0)));
+            return Some(out);
         }
         let found = self.found();
         let mut out = vec![false; n];

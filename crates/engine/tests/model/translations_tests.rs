@@ -465,6 +465,13 @@ fn reads_apply_a_culture() {
 #[test]
 fn the_snapshot_and_render_show_translated_captions() {
     let mut s = translated();
+    // (a visual without data shows no header)
+    run(
+        &mut s,
+        "partition.add",
+        json!({"table": "Sales", "name": "Sales", "expression":
+               "#table(type table [Amount = number, Region = text, City = text], {{5, \"North\", \"Lille\"}})"}),
+    );
     run(&mut s, "report.new", json!({}));
     let page = s.report.as_ref().unwrap().pages[0].name.clone();
     let v = run(
@@ -512,25 +519,31 @@ fn the_snapshot_and_render_show_translated_captions() {
     // (or the model's own) renders the base captions with a warning naming the right options;
     // only a malformed name is refused, with the same pointer.
     let text_of = |r: &Value| r["pages"][0]["texts"].to_string();
+    // (the first warning is that the visual has no data yet, which it says over the names of its fields)
+    let warned = |r: &Value| -> Vec<String> {
+        assert_eq!(r["visuals_not_shown"], 1, "{r}");
+        let all = r["warnings"].as_array().unwrap().iter().skip(1);
+        all.map(|w| w.as_str().unwrap().to_string()).collect()
+    };
     let base = run(
         &mut s,
         "report.render",
         json!({"system_fonts": false, "text_dump": true}),
     );
-    assert!(base.get("warnings").is_none(), "{base}");
+    assert_eq!(warned(&base), [""; 0], "{base}");
     let fr = run(
         &mut s,
         "report.render",
         json!({"culture": "fr-FR", "system_fonts": false, "text_dump": true}),
     );
-    assert!(fr.get("warnings").is_none(), "{fr}");
+    assert_eq!(warned(&fr), [""; 0], "{fr}");
     assert!(text_of(&fr).contains("Ville"), "{fr}");
     let de = run(
         &mut s,
         "report.render",
         json!({"culture": "de-DE", "system_fonts": false, "text_dump": true}),
     );
-    let w = de["warnings"][0].as_str().unwrap_or_default();
+    let w = warned(&de).concat();
     assert!(
         w.contains("`de-DE` is not a translation culture")
             && w.contains("fr-FR")
@@ -548,7 +561,7 @@ fn the_snapshot_and_render_show_translated_captions() {
         "report.render",
         json!({"culture": "en-us", "system_fonts": false, "text_dump": true}),
     );
-    let w = en["warnings"][0].as_str().unwrap_or_default();
+    let w = warned(&en).concat();
     assert!(
         w.contains("model's own culture") && w.contains("format_culture"),
         "{en}"

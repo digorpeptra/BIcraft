@@ -1,0 +1,159 @@
+{
+ "name": "panel",
+ "compatibilityLevel": 1567,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Resp",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "R",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[R]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Resp",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"R\", INTEGER, {{1}, {2}, {3}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Panel",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "P",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[P]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Label",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Label]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Panel",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"P\", INTEGER, \"Label\", STRING, {{1, \"p0\"}, {2, \"p1\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Member",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "R",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[R]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "P",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[P]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Member",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"R\", INTEGER, \"P\", INTEGER, {{1, 1}, {1, 2}, {2, 1}, {3, 2}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Answers",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "R",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[R]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Channel",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Channel]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "N",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[N]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Answers",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"R\", INTEGER, \"Channel\", STRING, \"N\", INTEGER, {{1, \"web\", 1}, {2, \"web\", 2}, {3, \"phone\", 4}, {1, \"phone\", 8}})"
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Lines",
+      "expression": "COUNTROWS(Answers)"
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "a",
+    "fromTable": "Answers",
+    "fromColumn": "R",
+    "toTable": "Resp",
+    "toColumn": "R"
+   },
+   {
+    "name": "b",
+    "fromTable": "Member",
+    "fromColumn": "R",
+    "toTable": "Resp",
+    "toColumn": "R",
+    "crossFilteringBehavior": "bothDirections"
+   },
+   {
+    "name": "c",
+    "fromTable": "Member",
+    "fromColumn": "P",
+    "toTable": "Panel",
+    "toColumn": "P"
+   }
+  ]
+ }
+}

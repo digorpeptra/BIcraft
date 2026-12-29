@@ -143,18 +143,24 @@ fn output_is_deterministic_and_structured() {
     assert!(info.objects >= 6 + 5 * info.fonts.len(), "{}", info.objects);
 }
 
+/// A disabled button, whose body is drawn dimmed.
+fn dimmed() -> Value {
+    json!({"name": "c2", "type": "actionButton", "x": 10, "y": 10, "width": 300, "height": 60,
+        "title": "Way out", "format": {"title": {"show": true, "text": "Way out"}},
+        "button": {"text": "Leave now"}, "interaction": {"button": {"kind": "Back", "enabled": false}}})
+}
+
 #[test]
-fn transparency_images_and_previews() {
+fn transparency_and_images() {
     let mut pm = tiny_skia::Pixmap::new(4, 4).unwrap();
     pm.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 128));
     let id = "0123456789abcdef0123456789abcdef".to_string();
     let mut assets = HashMap::new();
     assets.insert(id.clone(), pm.encode_png().unwrap());
-    let mut no_data = chart("c2", "Preview chart");
-    no_data["data"] = json!({"status": "not_evaluated"});
+    let dimmed = dimmed();
     let mut s = report(
         json!([{"name": "p1", "display_name": "P", "width": 640, "height": 360,
-        "visuals": [no_data, {"name": "im", "type": "image", "x": 450, "y": 10, "width": 100, "height": 100,
+        "visuals": [dimmed, {"name": "im", "type": "image", "x": 450, "y": 10, "width": 100, "height": 100,
                               "image": {"id": id, "mime": "image/png", "width": 4, "height": 4}}]}]),
     );
     s["report"]["pages"][0]["background_image"] =
@@ -163,8 +169,8 @@ fn transparency_images_and_previews() {
     let doc = render_pdf(&s, &[0], &assets, &fonts, &opts(), "T").unwrap();
     let info = pdf_read::inspect(&doc.bytes).unwrap();
     let text = &info.pages[0].text;
-    // the faded preview is a transparency group whose text is still there
-    assert!(text.contains("Preview chart"), "{text:?}");
+    // the dimmed button is a transparency group whose text is still there
+    assert!(text.contains("Leave now"), "{text:?}");
     assert!(String::from_utf8_lossy(&doc.bytes).contains("/S /Transparency"));
     assert!(String::from_utf8_lossy(&doc.bytes).contains("/SMask"));
     assert!(info.pages[0].images >= 1, "{:?}", info.pages[0]);
@@ -494,9 +500,8 @@ fn the_document_is_tagged_with_a_section_per_page_and_visual() {
 
 #[test]
 fn text_inside_a_transparency_group_is_tagged_through_the_group() {
-    // a preview chart (no data) is drawn faded: a form XObject with marked content of its own
-    let mut c = chart("c2", "Preview chart");
-    c["data"] = json!({"status": "not_evaluated"});
+    // a disabled button is drawn dimmed: a form XObject with marked content of its own
+    let c = dimmed();
     let s = report(json!([{"name": "p1", "display_name": "P", "width": 640, "height": 360, "visuals": [c]}]));
     let doc = pdf(&s, &[0]);
     let b = String::from_utf8_lossy(&doc.bytes);
@@ -512,9 +517,7 @@ fn text_inside_a_transparency_group_is_tagged_through_the_group() {
     let info = pdf_read::inspect(&doc.bytes).unwrap();
     assert!(info.structure_issues.is_empty(), "{:?}", info.structure_issues);
     assert!(
-        info.structure
-            .iter()
-            .any(|n| n.role == "H2" && n.text.contains("Preview chart")),
+        info.structure.iter().any(|n| n.text.contains("Leave now")),
         "{:?}",
         info.structure
     );
