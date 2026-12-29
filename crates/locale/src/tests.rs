@@ -392,25 +392,26 @@ fn the_cldr_only_cultures_write_cldrs_formats() {
             "-1,234,567.89",
             "-1,234,567.89\u{a0}ر.س.",
             "25.6%",
-            "29/2/2024",
+            // (this date, and those and the number of the two below, as Power BI Desktop 2.161.851.0 wrote them)
+            "29/02/2024",
             "الخميس، 29 فبراير 2024",
             "1.2\u{a0}مليون",
         ),
         (
             "ar-MA",
-            "-1.234.567,89",
-            "-1.234.567,89\u{a0}د.م.",
-            "25,6%",
-            "29/2/2024",
+            "-1,234,567.89",
+            "-1,234,567.89\u{a0}د.م.",
+            "25.6%",
+            "29-02-2024",
             "الخميس، 29 فبراير 2024",
-            "1,2\u{a0}مليون",
+            "1.2\u{a0}مليون",
         ),
         (
             "he-IL",
             "-1,234,567.89",
             "-1,234,567.89\u{a0}\u{200f}₪",
             "25.6%",
-            "29.2.2024",
+            "29/02/2024",
             "יום חמישי, 29 בפברואר 2024",
             "1.2M",
         ),
@@ -525,4 +526,62 @@ fn a_whole_number_keeps_its_digits() {
             "{n} {s}"
         );
     }
+}
+
+/// What a format is said not to read of a moment changes nothing of what it writes.
+#[test]
+fn a_format_reads_the_day_or_the_time_it_says() {
+    let us = Locale::get("en-US");
+    let read = |f| vb::moment_reads(f);
+    assert_eq!(read("yyyy-mm"), (true, false));
+    assert_eq!(read("hh:mm"), (false, true));
+    assert_eq!(read("h:nn AM/PM"), (false, true));
+    assert_eq!((read("mm:ss"), read("dd hh")), ((false, true), (true, true)));
+    let tokens = [
+        "y", "yy", "yyyy", "yyyyy", "m", "mm", "mmm", "mmmm", "mmmmm", "d", "dd", "ddd", "dddd", "ddddd",
+        "dddddd", "h", "hh", "n", "nn", "s", "ss", "q", "w", "ww", "c", "t", "ttttt", "AM/PM", "a/p", "ampm",
+        "a", " ", ":", "\\h", "\"dh\"", ";", "/", "0",
+    ];
+    let mut formats: Vec<String> = [
+        "Long Date",
+        "short date",
+        "Medium Date",
+        "Long Time",
+        "Medium Time",
+        "Short Time",
+    ]
+    .iter()
+    .chain(&[
+        "General Date",
+        "",
+        "Fixed",
+        "Yes/No",
+        "Standard",
+        "Currency",
+        "Scientific",
+        "On/Off",
+    ])
+    .map(|f| f.to_string())
+    .collect();
+    for a in tokens {
+        for b in tokens {
+            formats.extend(["", ":", " am/pm "].iter().map(|with| format!("{a}{with}{b}")));
+            formats.extend(["h", "s", "m", "d"].iter().map(|c| format!("{a}{b}{c}")));
+        }
+    }
+    let days = [45_291.0, 45_356.0, 1.0, 60.0];
+    let seconds = [0.0, 1.0, 59.0, 3_599.0, 43_200.0, 50_829.0, 86_399.0];
+    let (mut one, mut wrong) = (0, Vec::new());
+    for f in &formats {
+        let write = |day: f64, second: f64| vb::format(vb::Value::Date(day + second / 86_400.0), f, us);
+        let (day, time) = vb::moment_reads(f);
+        one += usize::from(day != time);
+        let same_day = |d: &f64| seconds.iter().all(|s| write(*d, *s) == write(*d, 0.0));
+        let same_time = |s: &f64| days.iter().all(|d| write(*d, *s) == write(1.0, *s));
+        if !time && !days.iter().all(same_day) || !day && !seconds.iter().all(same_time) {
+            wrong.push(f);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    assert!(one > formats.len() / 4, "{one} of {}", formats.len());
 }

@@ -334,8 +334,20 @@ pub(crate) fn pdf_on(
     if !warnings.is_empty() {
         r["warnings"] = json!(warnings);
     }
+    let drawn: Vec<_> = doc
+        .pages
+        .iter()
+        .map(|pg| {
+            let label = if pg.display_name.is_empty() {
+                &pg.page
+            } else {
+                &pg.display_name
+            };
+            (label.as_str(), pg.visuals.as_slice())
+        })
+        .collect();
     Ok(crate::export_data::ViewExport {
-        result: r,
+        result: crate::preview::no_values::say_first(r, &drawn),
         name: format!("{title}.pdf"),
         bytes: doc.bytes,
     })

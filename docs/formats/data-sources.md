@@ -171,7 +171,8 @@ change keeps its rows and says nothing.
 read so, else the Windows code page of the culture's language (1250 in pl-PL, 932 in ja-JP, 1252 in fr-FR;
 [code page identifiers](https://learn.microsoft.com/en-us/windows/win32/intl/code-page-identifiers)). In a culture
 of 1252, bytes this page has no character for are Japanese when they read so throughout. `encoding` gives it. Code
-pages 932, 936, 949, 950, 51932 and 54936 are read by the `encoding_rs` crate, in `Csv.Document` too.
+pages 932, 936, 949, 950, 51932 and 54936 are read by the `encoding_rs` crate, in `Csv.Document` too. In a file read by a page
+from 1250 to 1258 so chosen, a letter the culture's language does not write (`Gdañsk` in fr-FR) is remarked as of another encoding (2026-12-26).
 
 ### Writer
 
@@ -654,7 +655,21 @@ The paths by blocks and for whole files leave these forms of `Csv.Document` to t
   `InsertRange`, `ReplaceRange`, `Combine`, `Select`, `Transform`, `Generate`, `Accumulate`;
   `Record.Field`, `FieldOrDefault`, `FieldValues`, `ToList`, `FromList`, `AddField`, `RemoveFields`,
   `SelectFields`, `RenameFields`, `ReorderFields`, `TransformFields`, `Combine`; `Function.Invoke`.
-  The others, and every step over a table, give items without metadata.
+  Since 2026-12-28 also those that compare or group the items they give: `List.Sort`, `Distinct`, `RemoveNulls`,
+  `RemoveItems`, `RemoveMatchingItems`, `Difference`, `Intersect`, `Union`, `Zip`, `Split`, `TransformMany`, `ReplaceValue`,
+  `ReplaceMatchingItems`, `Min`, `Max`, `MinN`, `MaxN`, `Mode`, `Modes`.
+- **Cells through steps** (2026-12-28). `Table.AddColumn`, `TransformColumns`, `SelectRows`, `Sort`, `FirstN`, `LastN`, `Skip`,
+  `RemoveFirstN`, `RemoveLastN`, `Range`, `ReverseRows`, `RenameColumns`, `SelectColumns`, `RemoveColumns`, `ReorderColumns`,
+  `PrefixColumns`, `AddIndexColumn`, `Buffer` and `StopFolding` keep the metadata of the cells they move, their row functions see
+  it, and a column keeps that of the values made for it; `Table.ToRecords`, `ToRows`, `ToColumns`, `Column`, `First`, `Last` and
+  `TransformRows` give it back. The other steps (`Table.Group`, joins, `Combine`, `Pivot`, …) give cells without metadata, and so
+  does a step read for its first rows only (`Table.FirstN` with a number written in the query).
+- **Types** (2026-12-28). A type written inside another one keeps its metadata (`type table [A = (type text meta [x = 1])]`, a
+  function type's parameters): `Type.TableColumn`, `ListItem`, `RecordFields`, `FunctionParameters` and `FunctionReturn` give it
+  back. `Value.ReplaceType` of a function with a function type gives the same function, whose `Value.Type` is that type, metadata
+  included: where the documentation of a custom function is
+  (<https://learn.microsoft.com/en-us/power-query/handling-documentation>). The parameters of a function type may be any type, in
+  parentheses, as that page writes them (`message as (type text meta [..])`): a syntax error until then.
 - **How it is held** (`crates/data/src/m/described.rs`). A value with metadata is a wrapper around the
   plain value, with the metadata of its items beside it, so a list, record or table never holds a
   wrapped value: functions, blocks of columns and loads read plain values, and a value without
@@ -947,7 +962,7 @@ many, else the most frequent in the first record. The encoding is the file's as 
 row is promoted (`Table.PromoteHeaders(…, [PromoteAllScalars=true])`) when it reads as headers:
 no cell is a number but years in order, at least one is not empty, and a second row follows (CSV). A last
 `#"Changed Type"` step types the columns detected from the first 200 rows, corrected by the first 100,000 of a
-local text file ([Shapes of real files](#shapes-of-real-files-g578-2026-12-24)); `detect_types: false`
+local text file, 20,000 of any source behind a connector, 5,000 of a sheet or of files appended, then by the decimals further down (G905: to the end behind a connector, 10,000,000 rows of a local file) ([Shapes of real files](#shapes-of-real-files-g578-2026-12-24)); `detect_types: false`
 leaves it out. With `culture`, the types are detected in it and the step names it
 (`Table.TransformColumnTypes(…, {…}, "de-DE")`). A workbook is listed from the first two rows of each sheet (enough to tell a
 header row); its type detection reads the first rows of the item only (*First rows only* below),
@@ -993,10 +1008,12 @@ BIcraft's own, not compared with Desktop's Navigator; each has a synthetic file 
 
 **Files of fixed width (G632, 2026-12-24)** (`crates/data/src/linedup.rs`). A text file that no delimiter cuts is looked at line by line, up
 to its first 8 MB: the places where every line has a space separate the columns, two places at least when there are fewer
-than 20 lines, and never under five lines or with a tab. Words that begin and end at other places from line to line go on from the column
+than 20 lines, never with a tab, and under five lines only when the first one names the columns, each line fills them all and one holds numbers. Words that begin and end at other places from line to line go on from the column
 before them (`NORTH PIER`). A column begins where its texts do; one lined up on the right begins just after the column before it, so
 that a longer number is not cut. The query is `Csv.Document(…, [Delimiter={0, 12, 21}, Columns=3, …])`, then `Text.Trim` on each column. The first line is
 headers when it has a name for each column and some column has a number in every other line. The cut is remarked (`cut`).
+A second line of dashes or `=` alone, in runs parted by spaces (`-----  ---`), says where the columns are when no line has a character just
+before one of them, however few the lines; it is skipped, and the first line is headers (2026-12-26).
 
 ### Files
 
@@ -1050,6 +1067,34 @@ being its own contents table.
 Desktop's "Combine files" queries load: the filter on `[Attributes]?[Hidden]?`, a function
 query over `[Content]`, `Table.ExpandTableColumn`.
 
+### The steps of Combine files and of the splits
+
+Sources: Microsoft Learn, [Combine files overview](https://learn.microsoft.com/en-us/power-query/combine-files-overview),
+[Combine CSV files](https://learn.microsoft.com/en-us/power-query/combine-files-csv),
+[Split columns by positions](https://learn.microsoft.com/en-us/power-query/split-columns-positions) and
+[Splitter.SplitTextByCharacterTransition](https://learn.microsoft.com/en-us/powerquery-m/splitter-splittextbycharactertransition);
+the function's tie to its sample as black-box observed for Create function
+([model-objects.md](model-objects.md)). The queries below have not been opened in Desktop (G67).
+
+`query.combine_files` (`crates/engine/src/query_combine.rs`) writes, for a query `Sales` over `Folder.Files`:
+
+| Query | M | Group |
+|---|---|---|
+| `Sample File` | the list, then `Navigation1 = Source{0}[Content]` (the first file), or `Source{[#"Folder Path"=…,Name=…]}[Content]` | `Transform File from Sales\Helper Queries` |
+| `Parameter1` | `#"Sample File" meta [IsParameterQuery=true, BinaryIdentifier=#"Sample File", Type="Binary", IsParameterQueryRequired=true]` | the same |
+| `Transform Sample File` | what the Navigator writes for that file, `Parameter1` in the place of `File.Contents(…)`, without a type step | `Transform File from Sales` |
+| `Transform File` | `let Source = (Parameter1 as binary) => <Transform Sample File> in Source`, tied to it | `Transform File from Sales\Helper Queries` |
+
+and adds to `Sales`: the hidden files filtered out, `Table.AddColumn(…, "Transform File", each #"Transform File"([Content]))`,
+`Name` renamed `Source.Name`, the other columns removed, `Table.RemoveRowsWithErrors` when files with errors are skipped,
+`Table.ExpandTableColumn(…, Table.ColumnNames(#"Transform File"(#"Sample File")))`, and a type step from the first 200
+rows put together. Its columns are the example's. A file left without a row gives one row of blanks, as an expand does in M.
+
+The splits are `Table.SplitColumn` with `Splitter.SplitTextByPositions({0, 6, 14})` (a column for each position) or
+`Splitter.SplitTextByCharacterTransition({"a".."z"}, {"A".."Z"})`; what is no digit is `(c) => not List.Contains({"0".."9"}, c)`.
+A test written as a function is asked once for each character, not for each row: 1,200,000 texts of a file split in 3.6 s
+instead of 26 (4 cores, 2026-12-28); a test written as a list, 0.8 s.
+
 ### Fast CSV loading
 
 CSV files load without building an M value per cell when the query has the common shape:
@@ -1070,6 +1115,9 @@ records). `read_csv` (`table.import {csv}`) uses the same tokenizer
 - **Only the columns kept (G725, 2026-12-24).** `Table.SelectColumns` and `Table.RemoveColumns`, with a plain list of
   names, may stand before or after the type step: a column not kept is not converted, and several in a row are
   passed over together, eight bytes at a time, unless a quote is met.
+- **Steps on whole columns (G829, 2026-12-25).** `Table.RenameColumns` and `Table.ReorderColumns` too, and any number of
+  these steps and of type steps one after the other ([parquet.md](parquet.md#large-files), *Steps on whole columns*),
+  before or after the replacements; in each file of a `Table.Combine` as well.
 - **Files put together (G725, 2026-12-24).** `Table.Combine({A, B, …})`, each a query of this shape or a
   Parquet file's, is read file by file into the same sink (`crates/data/src/m/fastcombine.rs`), the type step
   and the choices of columns after it made in each. The names and types in M of every file's columns are
@@ -1194,9 +1242,9 @@ visual over a table not saved yet all read it so.
 ### Fast loading of database files
 
 A table of a DuckDB or SQLite file ([duckdb.md](duckdb.md#as-a-data-source),
-[sqlite.md](sqlite.md#as-a-data-source)), as the Navigator writes the query, alone or followed by one
-`Table.TransformColumnTypes` step, with `Table.SelectColumns` and `Table.RemoveColumns` steps (plain
-names) before or after it, loads block by block into packed columns
+[sqlite.md](sqlite.md#as-a-data-source)), as the Navigator writes the query, alone or followed by
+steps on whole columns (`Table.TransformColumnTypes`, `SelectColumns`, `RemoveColumns`, `RenameColumns`,
+`ReorderColumns`; [parquet.md](parquet.md#large-files)), loads block by block into packed columns
 (`crates/data/src/m/fastdb.rs`, 2026-12-23), as CSV and Parquet do. The evaluator navigates to the table, so the sandbox, the
 privacy firewall and the refresh stamps are its own; a block is a DuckDB row group
 (`Database::groups`) or 4 MiB of SQLite leaf pages (`Database::blocks`; for a `WITHOUT ROWID` table,
@@ -1325,6 +1373,10 @@ detection) evaluates its table for its first rows only (`crates/data/src/m/eval/
 - **Privacy firewall.** Each `let` binding read for its first rows is a step of the firewall, as
   when it is evaluated whole: the same requests are allowed and refused, with the same message
   (`tests_firewall.rs` compares both). Never used for folding probes and query diagnostics.
+
+Tables that an added column makes, one a row, then expanded (Combine files; 2026-12-28): the first row's table is made and expanded,
+then sixteen rows' and so on until the rows asked for are there. The first 101 rows of 12 files of 100,000 rows
+take 0.14 s instead of 1.6 (4 cores); the whole, at the load, 1.8 s. Not when a connector is allowed.
 
 ### Steps by blocks
 
@@ -1585,7 +1637,8 @@ by a password and a text, XML or web page named as a workbook are refused, each 
     ([Excel connector](https://learn.microsoft.com/en-us/power-query/connectors/excel)).
   - Hidden rows, columns and filtered rows are read. A merged cell's value is in its first cell, the others are blank.
     A formula the file holds no result for (openpyxl writes none) is blank. Phonetic texts are left out.
-    `_x000D_` in a text stays as it is written.
+    `_x000D_` or `_x0041_` in the text of an `.xlsx` cell is the character of that UTF-16 code, `_x005F_` an underscore (`ST_Xstring`,
+    ECMA-376 Part 1, §22.9.2.19), as Excel and LibreOffice read them (2026-12-26); what Power Query gives was not observed.
   - Values: shared and inline strings, numbers, booleans, cached formula results, error cells
     (stored errors).
 - **Dates.**
@@ -1788,6 +1841,7 @@ them as text, types included. None was compared with Desktop. Corrected:
 | Area | Behaviour |
 |---|---|
 | Error messages | The value is in the error's `Detail`, no longer inside its message, for a text that does not convert (`We couldn't convert to Number.`, `We couldn't parse the input provided as a Date value.`); outside M, a load's error still names it. A value of a type that never converts is an `Expression.Error`: `We cannot convert a value of type List to type Number.`, `We cannot convert the value true to type Date.`; dates are shown as M writes them. `The 'count' argument is out of range.` (or `index`, `offset`, `start`), the argument its `Detail`. `The field 'a' already exists in the record.` for a column too. Users quote these messages: <https://community.fabric.microsoft.com/t5/Issues/Power-Query-error-message-is-wrong-on-List-Dates-for-negative/idi-p/3053514>, <https://community.fabric.microsoft.com/t5/Power-Query/Expression-error-the-field-xx-already-exist-in-the-record/td-p/3273283>, <https://community.fabric.microsoft.com/t5/Desktop/DataFormat-Error-We-couldn-t-parse-the-input-provided-as-a/m-p/5155976>, <https://community.fabric.microsoft.com/t5/Power-Query/We-cannot-convert-a-value-of-type-Record-to-type-Number/td-p/3042057> |
+| Error details (2026-12-28) | `[Error][Detail]` holds what the error is about: the name of a missing column (*Dealing with errors*, <https://learn.microsoft.com/en-us/power-query/dealing-with-errors>); the record a field is missing from; the list or table that has not enough items, or too many; `[Key, Table]` for a key that matches no row, or several; `[Operator, Left, Right]` for an operator; `[Value, Type]` for a conversion; `[Value, Key]` for a field read in a value without fields. All but the first follow the details that error messages quoted in public forums show; none was compared with Desktop. The error of `-` or `not` on one value, and of `and` and `or`, has none |
 | Null | Gives null in `Text.At`, `Text.Insert`, `Text.RemoveRange`, `Text.ReplaceRange`, `Character.FromNumber`, `Character.ToNumber`, `Binary.Length` and `Binary.ToText`, whose pages take and return a nullable value; it was an error |
 | Numbers of dates before 1899-12-30 | The days count down and the hours up, as `Date.From`'s page says: -1.25 is 06:00 on 29 December 1899, both ways (left by G330) |
 | Limits | `#datetime` and `#datetimezone` refuse the hour 24, and an offset past 14 hours in all; `Currency.From` and `Single.From` a number past their type's range |
@@ -2003,7 +2057,7 @@ data (`Arg`).
 | `columns(path)` | A table's columns (`RemoteColumn {name, ty, comparable}`) |
 | `fetch(RemoteQuery, max_rows)` | Rows of `{table, columns?, filter: [Pred], sort: [SortKey], limit?}` |
 | `fetch_chunked(RemoteQuery, max_rows, chunk)` | The same rows handed over in chunks as they arrive (at least one chunk, the first with the columns; an error from `chunk` stops the read). The default sends `fetch`'s rows as one chunk; PostgreSQL and MySQL send chunks of 65,536 rows (`connect::CHUNK_ROWS`) |
-| `fetch_columns(RemoteQuery, max_rows, out)` | The same rows written value by value into `out` (`connect::ColumnChunks`), which hands them over by column in chunks of 65,536 rows: a text or decimal as the bytes it arrived in, no per-value `RemoteValue` for them. The default hands `fetch_chunked`'s rows over as they are; PostgreSQL (text and binary formats) and MySQL (text and binary rows) decode each value from the message buffer into its column. Past the first chunk of an answer, PostgreSQL's rows are decoded by several threads while the connection's own reads them (`ColumnChunks::maker`, `hand_made`; batches of 4 MiB or 65,536 rows): same order, same errors (G736) |
+| `fetch_columns(RemoteQuery, max_rows, out)` | The same rows written value by value into `out` (`connect::ColumnChunks`), which hands them over by column in chunks of 65,536 rows: a text or decimal as the bytes it arrived in, no per-value `RemoteValue` for them. The default hands `fetch_chunked`'s rows over as they are; PostgreSQL (text and binary formats) and MySQL (text and binary rows) decode each value from the message buffer into its column. Past the first chunk of an answer, PostgreSQL's rows are decoded by several threads while the connection's own reads them (`ColumnChunks::maker`, `hand_made`; batches of 4 MiB or 65,536 rows): same order, same errors (G736). A large table is read by several connections ([PostgreSQL](#postgresql), G854); a decimal of at most 18 digits and a date go into their column as a number, without a text or a year, month and day (`ValueWriter::scaled`, `moment`) |
 | `folds_sort()` | The source orders rows as M does for the columns it marks comparable (default false) |
 | `root_is_table()` | The call itself is a table that nothing folds into (a native query; default false) |
 
@@ -2307,13 +2361,14 @@ Identifiers are quoted with backticks (doubled inside); every literal is a named
 into the text.
 
 **API flow.** `POST /api/2.0/sql/statements/` with `statement`, `warehouse_id`, `parameters`,
-`format: "JSON_ARRAY"`, `disposition: "INLINE"` (or `"EXTERNAL_LINKS"`), `wait_timeout: "30s"`,
+`format: "JSON_ARRAY"`, `disposition: "INLINE"` (or `"ARROW_STREAM"` and `"EXTERNAL_LINKS"`, when
+external links are allowed: [databricks-results.md](databricks-results.md)), `wait_timeout: "30s"`,
 `on_wait_timeout: "CONTINUE"`:
 
 | State | Then |
 |---|---|
 | `PENDING`, `RUNNING` | `GET /api/2.0/sql/statements/{id}` after 0.5 s, doubling up to 5 s; past 15 min: `POST …/{id}/cancel` and an error |
-| `SUCCEEDED` | rows of the first chunk from the response, then `GET …/{id}/result/chunks/{n}` while there is a `next_chunk_index` (per external link in `EXTERNAL_LINKS`) |
+| `SUCCEEDED` | rows of the first chunk from the response, then `GET …/{id}/result/chunks/{n}` while there is a `next_chunk_index`; Arrow files several at a time, by the manifest's count |
 | `FAILED` | `DataSource.Error` "Databricks: `error_code`: `message`" |
 | `CANCELED`, `CLOSED` | connector error |
 
@@ -2329,18 +2384,16 @@ times (honouring `Retry-After`, at most 60 s), then fail; any other status fails
 | What it is | Documented, versioned REST + JSON over HTTPS | A native driver library loaded by the process | The binary RPC protocol drivers speak (`TCLIService`) |
 | In pure Rust, static musl | Yes: an HTTPS client (ureq + rustls) and JSON | No: a C driver per platform, a driver manager, a licence to accept; nothing to link statically | Possible, but a Thrift client to generate and maintain, Arrow decoding, an undocumented-in-detail session protocol |
 | Auth | Bearer token (PAT, or an OAuth access token) | Driver options | HTTP bearer header |
-| Results | `JSON_ARRAY` inline (≤ 25 MiB per statement) or presigned links (large results); `ARROW_STREAM` also offered | Driver buffers | Arrow batches or row sets |
+| Results | `JSON_ARRAY` inline (≤ 25 MiB per statement), or `ARROW_STREAM` and `JSON_ARRAY` files behind presigned links (large results) | Driver buffers | Arrow batches or row sets |
 | Needs | A SQL warehouse | Cluster or warehouse | Cluster or warehouse |
 
 The API is the only one of the three that is public, stable and implementable with the
-workspace's existing dependencies. `JSON_ARRAY` was chosen over `ARROW_STREAM`: it needs no Arrow
-IPC decoder (no new dependency, no `arrow` crate tree), every value comes as text that is parsed
-exactly (decimals keep all their digits), and for the table sizes of a Power BI import model the
-parsing cost is small next to the network. Arrow is the next step if large tables are slow.
-`INLINE` is the default because it keeps every request on the workspace host; `EXTERNAL_LINKS`
-(opt-in, `external_links: true`) lifts the 25 MiB cap at the price of requests to the cloud
-storage host named by the API, made **without** the `Authorization` header (the links are
-presigned; their `http_headers` are sent, except any authorization).
+workspace's existing dependencies. `INLINE` is the default because it keeps every request on the
+workspace host; `EXTERNAL_LINKS` (opt-in, `external_links: true`) lifts the 25 MiB cap at the price
+of requests to the cloud storage host named by the API, made **without** the token. Results then
+come as Arrow files, read by BIcraft's own reader ([arrow.md](arrow.md)), with the values of the
+JSON answers; what is asked for when, and the ways back to JSON:
+[databricks-results.md](databricks-results.md).
 
 ### Types
 
@@ -2591,6 +2644,23 @@ of stalling it until the command timeout. The command timeout is set back after 
 succeeds; a connection whose check fails or times out is closed and another one opens. Tested
 against the scripted server with a check it never answers
 (`a_silent_pooled_connection_is_replaced_within_the_check_bound`, in each connector).
+
+**Large tables by several connections** (2026-12-26, G854; PostgreSQL documentation, *System Columns*, *TID Scan* in the release
+notes of version 14, *Snapshot Synchronization Functions*, `SET TRANSACTION SNAPSHOT`). A load that reads a table whole, or some of
+its columns, reads it by up to four connections (as many as the machine has processors) when the table has 32 MB or more in its own pages (`pg_class.relpages`, or
+`pg_relation_size` where the catalogue never counted them). The first connection opens a `REPEATABLE READ, READ ONLY` transaction and exports its snapshot; the
+others import it, so **all read the table as it was at one moment**. Each takes the next range of 4,096 pages
+(`WHERE ctid >= '(a,0)'::tid AND ctid < '(b,0)'::tid`, the last one without an end) and decodes its own rows; the rows
+are handed over in the order of the pages. Only ordinary tables and materialized views stored by `heap`, without inheriting tables, on a server of
+version 14 or later (an older one would read the whole table for each range). A folded filter, grouping, sort, limit or join, a native query, Amazon Redshift, Vertica
+and Data Virtuality are read by one connection, as before. When the server refuses the transaction, the snapshot or `ctid` (some poolers and
+servers that only speak the protocol), one connection reads the table; when it refuses more connections, those it gave do. Tables loaded together
+open at most six connections beside the first one of each. The command timeout is that of the whole read. Several connections do
+not change how much is read, only how soon: the server works for up to four sessions at once meanwhile.
+
+**A type step at the end of the query** (2026-12-26, G855; every connector). `Table.TransformColumnTypes(table, …)` as the query's last step, over a table
+navigated to and at most columns chosen or removed and rows selected, is read by chunks as the table alone is, and each value goes through the step's conversion: same values, types, error values and errors as
+the evaluator's. Blanks, and numbers of at most four decimals that become `Currency.Type`, need none. Anything else is evaluated as before.
 
 **Hostile answers.** A message is at most 512 MiB and a value 256 MiB; every length is checked
 before it is used; a result over the evaluator's `max_rows` is an error (the rows are counted as they
@@ -3163,16 +3233,18 @@ own only.
 `model.refresh {tables?, allow_connectors?, external_links?, data_root?}` on an open PBIP project:
 
 1. Every import table in scope (M partitions; DirectQuery and other source types are listed in
-   `skipped`) is loaded with `load_partition_opts`: the model's culture and shared queries, the
+   `skipped`) is loaded as those of a PBIX are, its rows coded as they are read (`refresh_rows.rs`; a table whose
+   columns have no declared type is still evaluated whole): the model's culture and shared queries, the
    allowed connectors, files only under `data_root`, `DateTimeZone.UtcNow()` = the refresh's start
-   time, `max_rows` 50 million, no time cap. Text is stored as Analysis Services stores it
+   time, as many rows as a PBIX's table (50 million before 2026-12-28), no time cap. Text is stored as Analysis Services stores it
    (*Stored text*).
 2. If any of them fails, nothing is written and the error lists every failure (an external source
    without `allow_connectors` says so).
 3. Calculated tables and calculated columns are evaluated by the DAX evaluator over the refreshed
    tables, in passes of at most 16; one that cannot be evaluated is listed in `not_computed` with
    its reason and stays unavailable (the refresh still succeeds).
-4. The snapshot is written atomically (temporary file, then rename).
+4. The snapshot is written atomically (temporary file, then rename). Past 128 MiB the loaded tables wait in a temporary file
+   of their own, and so does the compressed snapshot until all of it is there (G438).
 
 With `tables`, only those are refreshed; the other tables of the previous snapshot that still
 match the model are kept (`kept`) and seen by the calculated objects. The result lists per table
@@ -3280,25 +3352,35 @@ refresh time of each table whose rows are older than the file's: kept by a refre
 read back because nothing they came from changed), then per table its name, a
 **fingerprint**, its origin and its columns (name, data type, one tagged value per row: blank,
 int64, double, fixed decimal ×10 000, date, boolean, text). Integers are little-endian, strings
-`u32` length + UTF-8. Reading is bounded (4 GiB file and body, 50 million rows, the column and
-text caps of `Limits`) and checks every length; truncated or corrupted files are errors (tested
+`u32` length + UTF-8. Reading is bounded (16 GiB file and body, the rows of a PBIX's table, the column and
+text caps of `Limits`; a refresh whose rows take more is refused) and checks every length; truncated or corrupted files are errors (tested
 by truncating and flipping bytes).
 
 The fingerprint is a stable 64-bit FNV-1a hash of what produced the rows: the table name, its
 partitions (type and text), its columns (name, source column, expression, data type), the model's
 culture and source query culture, and the shared queries and parameters its M partitions
-reference (as `shared` gives them). Descriptions and other metadata do not count. A table whose
-fingerprint no longer matches is **stale**: it is not read. A calculated table's data also depends
-on the tables it reads, which the fingerprint does not follow: refresh again after changing them.
+reference (as `shared` gives them). Descriptions and other metadata do not count. A file with the notes
+`rows_of` and `computed` is read by them instead: the first says which query gave each table's rows and which
+source column each of its columns came from, the second has a print of all that each calculated table and column
+is computed from (its expression, those it goes through, the tables, columns and relationships it reads).
 
-**Which data the session reads** (`dax.evaluate`, `report.render`, the viewer, edit-time checks):
+**Which rows are read** (`crates/engine/src/newest_rows.rs`, G706; BIcraft's own rule, no source). One rule, table by
+table, for `dax.evaluate`, `table.rows`, `report.render`, the viewer, edit-time checks, a refresh of some tables and the
+files saved. For an import table, the first of:
 
-1. an explicit `cache_abf` (session or command) when set: the snapshot is not read;
-2. else the snapshot, when it exists and the project's `.pbi/cache.abf` is not newer (a refresh
-   in Desktop afterwards wins): `cache.abf` is then not read at all, so tables never mix the two
-   refreshes; tables missing from it or stale fall back to their partitions (which, with a
-   connector, are unavailable: refresh again);
-3. else `.pbi/cache.abf`, then the partitions, as before.
+1. the newer of the snapshot and the project's `.pbi/cache.abf` (a refresh in Desktop afterwards wins), when it has the
+   rows its present query gives: the same text over the same parameters and shared queries, whatever the table
+   and its columns are called now;
+2. the older one, on the same condition;
+3. its query, when it can run here: a table given other rows (`table.import` with `replace`), an edited step;
+4. `cache.abf`, though its rows are older than the model. The answers then name the table in `older_rows` and say so
+   in `warnings`, `model.data_state` gives it as `older`, and the status bar says **Data out of date**, until a
+   refresh. When the last refresh read the table by a definition it no longer has, it shows no rows instead,
+   and the error says since when.
+
+Calculated tables and columns keep the values of the file they are in while nothing they come from changed or is
+read elsewhere, and are computed when read otherwise. An explicit `cache_abf` (session or command) is the backup read
+in place of the project's, and the snapshot is then not read.
 
 `dax.evaluate` reports `data_source: "bicraft-data"`. An unreadable snapshot is ignored (the
 data falls back as if it were absent).
@@ -3310,10 +3392,15 @@ of its last refresh, with their age, and asks again only when told to (`crates/e
 2026-12-24; BIcraft's own behaviour, no source).
 
 - **`model.data_state`** reads the head of the file, not its rows: the notes `tables` (each table's fingerprint)
-  and `sign_ins`. Each table is `kept`; `query_changed` (its fingerprint is another: its rows are not shown, and
+  and `sign_ins`. Each table is `kept`; `older` (shown from `cache.abf`, see *Which rows are read*); `query_changed`
+  (its rows are of another query: they are not shown, and
   an evaluation's error says when they were read); `other_sign_in`; `not_kept`; or `unknown` in a file
   written before these notes. A role, a warehouse or a time limit is an option of the query, so another
   one is a changed query. Under model roles on a server it gives the time only.
+- **Over local files** (#50, 2026-12-25). Such a query runs by itself once a folder is allowed (`data_root`), so its
+  table is then listed only when a refresh kept it. Before that it cannot run: without kept rows the table is
+  `not_kept`, in `missing`, and `files` is true, which says that a refresh needs a `data_root`. A project saved by 0.14
+  or before is so when it is opened.
 - **Another sign-in.** The user names of `source.credentials`, of an organizational account (`source.sign_in`) and of
   `BICRAFT_<KIND>_USER` are compared with those the rows were read under, source by source. The file holds
   SHA-256 digests of the source and the name under a random salt of its own, no name. A token has no name
@@ -3326,15 +3413,18 @@ of its last refresh, with their age, and asks again only when told to (`crates/e
   (its index names it) is written, with a warning: `git rm --cached` is the user's to run.
 - **For the user only**: mode 0600 on Linux and macOS; on Windows the folder's permissions. No query text,
   parameter, user name or credential is in it.
-- **Saved as another project** (`file.save_as`, `project.new`, `file.convert`), the project takes along the rows the
-  session shows, with their time, their sign-ins and the `.gitignore` line (G644, 2026-12-24): those of a table removed
-  or changed since stay behind, `cache: false` takes none, and the project a viewer's Convert downloads has none.
+- **Saved as another project** (`file.save_as`, `project.new`, `file.convert`), the project takes along the rows of the
+  last refresh the session shows, under the names tables and columns have now, with their time, their sign-ins and
+  the `.gitignore` line (G644, 2026-12-24), and its `.pbi/cache.abf`, the only file Desktop reads, has the newest rows
+  too (G706, 2026-12-28): those of a table removed or whose query changed
+  since stay behind, `cache: false` takes none, and the project a viewer's Convert downloads has them in its `cache.abf` only.
 - **`model.forget_data`** removes the file; `{cache: true}` empties the user's cache of loaded tables
   ([storage-engine.md](../storage-engine.md#tables-kept-between-sessions-cratesenginesrcpreview_keptrs-2026-12-23-g270)),
   refused on a server, which keeps none.
 - **In the window** the status bar says **Data not loaded**, **Data read …** or **Data out of date, read …**; a click,
   or a refresh refused for want of a connector, opens the dialog that names the sources and runs the
-  refresh with their connectors allowed, then without asking while the report is open.
+  refresh with their connectors allowed, then without asking while the report is open. For files it names their folder,
+  and its **Refresh…** goes on in **Allow access to files** ([desktop.md](../desktop.md#files-a-refresh-reads)).
 - **In a PBIX** (G618, G638, G644; `crates/engine/src/kept_rows.rs`). `file.save_as` and `file.convert` to `.pbix` write, for
   each import table, the newest rows its present query gave, and ask no source for rows that are kept:
   - those of the last refresh when they are newer than `.pbi/cache.abf`, or when the cache does not hold the table as it
@@ -3353,8 +3443,8 @@ of its last refresh, with their age, and asks again only when told to (`crates/e
 
 - Databricks only; one SQL warehouse per query; no `Databricks.Query` (`Value.NativeQuery` runs,
   *Native queries* above).
-- No Arrow (`ARROW_STREAM`) results; inline results capped at 25 MiB per statement by the API
-  (use `external_links`).
+- Inline results capped at 25 MiB per statement by the API (use `external_links`: Arrow files,
+  [databricks-results.md](databricks-results.md)).
 - Folding covers selections, simple filters and limits; joins, groupings and renames run locally
   over the fetched rows.
 - The Databricks type mapping and folding were tested against a local fake of the API

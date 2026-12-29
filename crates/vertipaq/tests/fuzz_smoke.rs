@@ -412,5 +412,13 @@ fn vertipaq_column() {
     });
 }
 
+/// Columns that wait to be numbered are those that pushing their rows makes.
+#[test]
+fn waiting_columns() {
+    smoke::run("waiting_columns", &waiting::seeds(), &[], 150, waiting::exercise);
+}
+
 #[path = "../../../testsupport/smoke.rs"]
 mod smoke;
+#[path = "../../../testsupport/waiting_columns.rs"]
+mod waiting;

@@ -20,6 +20,7 @@ import { Card, card, color, dropdown, group, model, number, toggle, withLook } f
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
 import { LegendScroll } from "./runtime/legend";
+import { ItemScroll, ScrollPoint } from "./runtime/scroll";
 import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
 import { Look, lookOf } from "./runtime/style";
 import { TextShown, textOf, withText } from "./runtime/textsettings";
@@ -188,7 +189,8 @@ export class BVisual implements IVisual {
     private readonly locale: string;
     private readonly interactions: Interactions;
     private readonly legend: LegendScroll;
-    /** What the last update brought: a scrolled legend draws it again. */
+    private readonly scroll: ItemScroll;
+    /** What the last update brought: a scroll draws it again. */
     private last: any = null;
     private readonly def: Def;
     private readonly unchanged = new Unchanged();
@@ -203,7 +205,9 @@ export class BVisual implements IVisual {
         this.root.className = "bicraft-bvis";
         options.element.appendChild(this.root);
         this.interactions = new Interactions(this.host, this.root);
-        this.legend = new LegendScroll(this.root, this.locale, () => this.draw(Object.assign({}, this.last, { type: 0 })));
+        const again = () => this.draw(Object.assign({}, this.last, { type: 0 }));
+        this.legend = new LegendScroll(this.root, this.locale, again);
+        this.scroll = new ItemScroll(this.root, this.locale, again);
     }
 
     public update(options: VisualUpdateOptions): void {
@@ -246,7 +250,7 @@ export class BVisual implements IVisual {
         const data = dataOf(dataView, this.locale);
         const out: Out = { units: [], hits: [] };
         const outline: { [p: number]: boolean } = {};
-        const prims = turn(layoutSaid(this.def.layout, data, Object.assign({}, this.options, { $theme: theme, $legendFirst: this.legend.first }), w, h, out), this.options, this.locale, w, out);
+        const prims = turn(layoutSaid(this.def.layout, data, Object.assign({}, this.options, { $theme: theme, $legendFirst: this.legend.first, $first: this.scroll.first }), w, h, out), this.options, this.locale, w, out);
         if (prims.length === 0) {
             showMessage(this.root, word(this.locale, NOTHING));
             return;
@@ -289,6 +293,14 @@ export class BVisual implements IVisual {
             rtl,
         });
         this.legend.show(svg, out.legend, contrast ? contrast.foreground : undefined);
+        const points: ScrollPoint[] = [];
+        for (const t of targets) {
+            // (a unit's first mark is the one the keyboard reaches)
+            if (t.row === points.length) {
+                points.push({ key: String(out.units[t.row].rows[0]), el: t.el, at: (out.scroll ? out.scroll.first : 0) + t.row });
+            }
+        }
+        this.scroll.show(svg, out.scroll, points, rtl);
     }
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {

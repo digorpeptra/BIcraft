@@ -536,6 +536,46 @@ fn a_tampered_journal_runs_no_file_command() {
     assert!(!evil.exists());
 }
 
+/// An edit this version refuses (another version made it) stops the replay: the edits after it are not lost, their
+/// journal is still offered, until it is discarded.
+#[test]
+fn a_replay_that_stops_leaves_the_journal() {
+    let dir = TempDir::new("recovery-stopped");
+    let path = project(dir.path());
+    let cfg = cfg(dir.path());
+    let mut s = open(&cfg, &path);
+    for name in ["One", "Two", "Three"] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": "1"}),
+        );
+    }
+    let j = s.recovery_journal().unwrap();
+    drop(s);
+    let text = std::fs::read_to_string(&j).unwrap();
+    let edit = "\"name\":\"Two\"";
+    assert!(text.contains(edit), "{text}");
+    std::fs::write(
+        &j,
+        text.replace(edit, "\"name\":\"Two\",\"of_a_later_version\":1"),
+    )
+    .unwrap();
+    let mut r = open(&cfg, &path);
+    let id = offers(&r)[0]["id"].clone();
+    let out = run(&mut r, "recovery.apply", json!({}));
+    assert_eq!(
+        (&out["applied"], &out["complete"]),
+        (&json!(1), &json!(false)),
+        "{out}"
+    );
+    assert_eq!(out["kept"], id);
+    assert!(std::fs::read_to_string(&j).unwrap().contains("Three"));
+    assert!(offers(&r).iter().any(|o| o["id"] == id));
+    run(&mut r, "recovery.discard", json!({"id": id}));
+    assert!(!j.exists());
+}
+
 #[test]
 fn off_by_default_and_without_a_file() {
     let dir = TempDir::new("recovery-off");
@@ -752,6 +792,8 @@ fn every_command_declares_how_it_is_journaled() {
         "source.privacy",
         // the rows a refresh keeps, read again from the sources: no edit of the open file
         "model.forget_data",
+        // what this user's windows keep between two openings of a report, never in the file
+        "view.kept",
         // which connectors DirectQuery tables may query: a session setting, never saved
         "view.set_direct_query",
     ];

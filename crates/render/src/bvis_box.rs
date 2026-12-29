@@ -4,16 +4,18 @@
 //! the box, the values beyond as outliers, and the mean. The same layout is in
 //! `crates/engine/src/bvis/box_plot.ts`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
+use super::bullet::{LEFT, SEEN};
 use super::{
     Data, Opts, PAD, Units, axis_domain, density, gutter_extra, label_width, lang_in, names_of, path,
     plot_back, poly, room_for, row_extra, scale, text_at, value_text, x_axis, x_grid, y_grid, y_labels,
 };
+use crate::item_scroll::{Reader, SIDE, View};
 use crate::look::{clip_to, mix};
 use crate::spec::{Prim, dressed, est, inside, line, text, unit_text};
 
-/// Most boxes drawn.
+/// Most boxes in view: the others scroll.
 pub const MAX_BOXES: usize = 100;
 /// Most outliers drawn per box.
 pub const MAX_OUTLIERS: usize = 500;
@@ -76,13 +78,11 @@ pub fn stats(vals: &[f64]) -> Option<Stats> {
 
 /// The boxes: each category's label (by first appearance; dates with the column's format), its
 /// values and their rows. Categories are told apart by their value, not their label.
-/// Past [`MAX_BOXES`], how many categories have none.
-pub fn groups(d: &Data) -> (Vec<(String, Vec<f64>, Vec<usize>)>, usize) {
+pub fn groups(d: &Data) -> Vec<(String, Vec<f64>, Vec<usize>)> {
     let mut out: Vec<(String, Vec<f64>, Vec<usize>)> = Vec::new();
     let mut keys: HashMap<String, usize> = HashMap::new();
-    let mut left: HashSet<String> = HashSet::new();
     let Some(vc) = d.col("value", 0) else {
-        return (out, 0);
+        return out;
     };
     let cat = d.col("category", 0);
     for i in 0..d.rows() {
@@ -95,16 +95,13 @@ pub fn groups(d: &Data) -> (Vec<(String, Vec<f64>, Vec<usize>)>, usize) {
                     x.2.push(i);
                 }
             }
-            None if out.len() < MAX_BOXES => {
+            None => {
                 keys.insert(key, out.len());
                 out.push((cat.map(|c| c.label(i)).unwrap_or_default(), vec![v], vec![i]));
             }
-            None => {
-                left.insert(key);
-            }
         }
     }
-    (out, left.len())
+    out
 }
 
 /// Lays the boxes out; `u` gets one unit per box (stats: count, minimum, quartiles, maximum,
@@ -127,8 +124,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let horizontal = o.flag("box", "horizontal", false);
     let notch = o.flag("box", "notch", false);
     let violin = o.flag("box", "violin", false);
-    let (grouped, left) = groups(d);
-    let mut boxes: Vec<(String, Stats, Vec<usize>, Vec<f64>)> = grouped
+    let boxes: Vec<(String, Stats, Vec<usize>, Vec<f64>)> = groups(d)
         .into_iter()
         .filter_map(|(k, v, r)| stats(&v).map(|s| (k, s, r, v)))
         .collect();
@@ -136,32 +132,33 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         u.cuts.nothing(false);
         return;
     }
-    if show_out {
-        let over = |s: &Stats| s.outliers.len().saturating_sub(MAX_OUTLIERS);
-        u.cuts.add(
-            "Outliers not drawn: {0}",
-            boxes.iter().map(|(_, s, _, _)| over(s)).sum(),
-        );
-    }
     let has_cat = d.col("category", 0).is_some();
     let lang = lang_in(d);
     // the category names are the X axis's text, the values the Y axis's (whatever the orientation)
     let tx = text_at(o.0, "x", k.tick, k.text);
     let ty = text_at(o.0, "y", k.tick, k.text);
     let show_x = has_cat && tx.shown(true);
-    // the boxes that have the room to be read; the others are counted
-    let all = boxes.len() + left;
+    // the boxes that have the room to be read; the others scroll, or are counted
     let (along, least) = if horizontal {
         (h - 2.0 * PAD - 18.0, if show_x { tx.set.size * 0.9 } else { 6.0 })
     } else {
         (w - 2.0 * PAD - 36.0, if show_x { 14.0 } else { 6.0 })
     };
-    boxes.truncate(room_for(along, least));
-    u.cuts
-        .add("Categories not drawn: {0}", all.saturating_sub(boxes.len()));
+    let n = boxes.len().min(MAX_BOXES).min(room_for(along, least));
+    let view = View::new(Reader::of(o.0), boxes.len(), n, 1);
+    if show_out {
+        let over = |s: &Stats| s.outliers.len().saturating_sub(MAX_OUTLIERS);
+        let shown = boxes.get(view.range()).unwrap_or_default();
+        u.cuts.add(
+            "Outliers not drawn: {0}",
+            shown.iter().map(|(_, s, _, _)| over(s)).sum(),
+        );
+    }
+    view.count_in(&mut u.cuts, LEFT, SEEN);
     // the medians' values, beside their boxes
     let tl = text_at(o.0, "labels", k.value, k.label);
     let labels = tl.shown(false);
+    // one scale for every box, in view or not
     let mut vals = Vec::new();
     for (_, s, _, _) in &boxes {
         vals.push(s.low);
@@ -183,8 +180,12 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let most = dom.lo.abs().max(dom.hi.abs());
     // the axis titles: the values' name at the left and the categories' below, or the other way
     // round when horizontal
-    let vt = o.title("yTitle", "y", &k, names_of(d, &["value"]), ax.title);
-    let ct = o.title("xTitle", "x", &k, names_of(d, &["category"]), false);
+    let vt = o
+        .title("yTitle", "y", &k, names_of(d, &["value"]), ax.title)
+        .within(h);
+    let ct = o
+        .title("xTitle", "x", &k, names_of(d, &["category"]), false)
+        .within(h);
     let (side, foot) = if horizontal { (ct, vt) } else { (vt, ct) };
     // horizontal: the category names in a column on the left, the values along the bottom
     let names: Vec<String> = boxes.iter().map(|(n, _, _, _)| clip_to(n, 24)).collect();
@@ -198,7 +199,9 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     } else {
         PAD + side.h + 36.0 + gutter_extra(&k, &ty, &dom, lang, "")
     };
-    let right = w - PAD;
+    // the bar's room, at the right
+    let edge = if horizontal && view.bar { w - SIDE } else { w };
+    let right = edge - PAD;
     let top = if horizontal { PAD } else { PAD + 6.0 };
     let bottom = if horizontal {
         h - PAD - 18.0 - row_extra(&k, &ty) - foot.h
@@ -233,12 +236,13 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     } else if ax.gridlines {
         y_grid(out, &ln, &dom, left, right, top, bottom);
     }
-    let step = if horizontal { bottom - top } else { right - left } / boxes.len() as f64;
+    let step = if horizontal { bottom - top } else { right - left } / n as f64;
     // with violins, each violin as wide as 80 % of its band (at most 96 px), the box a quarter of it
     let vw = (step * 0.8).min(96.0);
     let bw = if violin { vw / 4.0 } else { (step * 0.5).min(48.0) };
     let line_w = if k.minimal() { 1.0 } else { 1.5 };
-    for (g, (_, s, rows, values)) in boxes.iter().enumerate() {
+    let shown = || boxes.iter().skip(view.first).take(n).enumerate();
+    for (g, (_, s, rows, values)) in shown() {
         let c = if horizontal { top } else { left } + step * (g as f64 + 0.5);
         let first = out.len();
         if violin {
@@ -338,7 +342,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             let wide = est(&s2, size);
             let half2 = if violin { vw } else { bw } / 2.0;
             let at = pt(s.median, c + half2 + 4.0);
-            let free = if g + 1 < boxes.len() {
+            let free = if g + 1 < n {
                 step - 2.0 * half2 - 8.0
             } else {
                 step / 2.0 - half2 - 4.0
@@ -369,17 +373,19 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         u.unit(rows.clone(), stats, &marks);
     }
     let size = tx.set.size;
+    let area = [0.0, 0.0, w, h];
     if horizontal {
         x_axis(out, &k, &ln.axis, &dom, left, right, bottom, w, &ty, lang, "");
         foot.below(out, &k, left, right, h - PAD);
         side.beside(out, &k, top, bottom);
         if show_x {
-            for (g, name) in names.iter().enumerate() {
+            for (g, name) in names.iter().skip(view.first).take(n).enumerate() {
                 let y = top + step * (g as f64 + 0.5);
                 let s = super::fit(name, lw - 6.0, size);
                 out.push(dressed(text(left - 6.0, y, s, size, k.text, "end", 0.0), &tx));
             }
         }
+        u.scroll = view.down(out, &k, "categories", step, [w, top, bottom], area);
         return;
     }
     y_labels(out, &k, &dom, left - 4.0, top, bottom, &ty, lang, "");
@@ -387,12 +393,14 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     foot.below(out, &k, left, right, h - PAD);
     out.push(line(left, bottom, right, bottom, &ln.axis, 1.0));
     if show_x {
-        for (g, (name, _, _, _)) in boxes.iter().enumerate() {
-            let cx = left + step * (g as f64 + 0.5);
-            let s = super::fit(name, step - 4.0, size);
+        let mut row = crate::room::Names::new(shown().map(|(_, b)| b.0.as_str()), size, step, w);
+        for (g, (name, _, _, _)) in shown() {
+            let Some((x, s)) = row.at(view.first + g, left + step * (g as f64 + 0.5), name) else {
+                continue;
+            };
             out.push(dressed(
                 text(
-                    inside(cx, &s, size, w),
+                    x,
                     bottom + 9.0 + (size - k.tick) / 2.0,
                     s,
                     size,
@@ -404,4 +412,5 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             ));
         }
     }
+    u.scroll = view.across(out, &k, "categories", step, [left, right, h], area);
 }

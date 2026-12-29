@@ -124,11 +124,12 @@ fn s<'v>(v: &'v Value, k: &str) -> &'v str {
 }
 
 /// The cards of a visual's snapshot entry (`chart_pack.cards`, or `bicraft_visual.cards` for
-/// BIcraft's chart visuals, G146), when it has some.
+/// BIcraft's chart visuals, G146, or `spec_cards` for the Spec visual), when it has some.
 pub fn cards_of(v: &Value) -> Option<Vec<Value>> {
     let mut cards = v
         .pointer("/chart_pack/cards")
         .or_else(|| v.pointer("/bicraft_visual/cards"))
+        .or_else(|| v.get("spec_cards"))
         .and_then(Value::as_array)
         .filter(|c| !c.is_empty())?
         .clone();

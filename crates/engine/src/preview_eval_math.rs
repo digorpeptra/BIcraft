@@ -37,6 +37,7 @@ use bicraft_locale::{Locale, vb};
 
 use super::super::Fail;
 use super::text::MAX_TEXT;
+use super::values::Reads;
 use super::{
     Engine, Scope, V, arg, big_whole, currency, dax_error, days_in_month, keyword, need, num, serial,
     text_of, truth, unsupported, ymd,
@@ -202,6 +203,21 @@ pub(super) fn quotient(up: &str, a: &V, b: &V) -> Result<V, Fail> {
     }
 }
 
+/// [`quotient`] or [`to_multiple`], as `up` says, of whole numbers a double may not hold (`whole`:
+/// [`super::whole_pair`]); `None`: they are not.
+pub(super) fn of_wholes(up: &str, whole: Option<(i64, i64)>) -> Result<Option<V>, Fail> {
+    let Some((x, y)) = whole else {
+        return Ok(None);
+    };
+    if up == "QUOTIENT" {
+        let q = i128::from(x).checked_div(i128::from(y));
+        return Ok(q.map(V::whole_result));
+    }
+    // (their signs)
+    multiple(up, x as f64, y as f64)?;
+    Ok(whole_multiple(up, x.into(), y.into()).map(V::whole_result))
+}
+
 /// `CEILING(x, m)`, `FLOOR(x, m)`, `ISO.CEILING(x, m)` or `MROUND(x, m)`, as `up` says, of numbers a
 /// double holds.
 pub(super) fn to_multiple(up: &str, xv: &V, mv: &V) -> Result<V, Fail> {
@@ -211,9 +227,14 @@ pub(super) fn to_multiple(up: &str, xv: &V, mv: &V) -> Result<V, Fail> {
         return Ok(of_blank(r));
     }
     // A Currency number or significance gives a Currency (Desktop 2.159).
-    if matches!(xv, V::Cur(_)) || matches!(mv, V::Cur(_)) {
-        return match currency::from_f64(r) {
-            Some(n) => Ok(V::Cur(n)),
+    if xv.is_amount() || mv.is_amount() {
+        let units = |v: &V| super::side_of(v).and_then(currency::Side::wide_units);
+        // (amounts no double holds)
+        let large = |v: &V| v.units().is_some_and(|n| !currency::is_exact(n));
+        let exact = units(xv).zip(units(mv)).filter(|_| large(xv) || large(mv));
+        let exact = exact.and_then(|(x, m)| whole_multiple(up, x, m));
+        return match exact.or_else(|| currency::wide_from_f64(r)) {
+            Some(n) => Ok(V::amount(n)),
             None => dax_error(format!("{up}(): the result is too large for a Currency")),
         };
     }
@@ -592,457 +613,489 @@ pub(super) fn log_in(up: &str, v: &V, base: &V) -> Result<V, Fail> {
     log(up, v, num(base)?.unwrap_or(0.0))
 }
 
-impl Engine<'_, '_> {
-    /// A number argument, blank as 0.
-    fn num_arg(&mut self, e: &Expr, s: &Scope) -> Result<f64, Fail> {
-        Ok(num(&self.scalar(e, s)?)?.unwrap_or(0.0))
-    }
+/// A number argument, blank as 0.
+fn num_arg<'c, 'a: 'c>(r: &mut impl Reads<'c, 'a>, e: &Expr, s: &Scope) -> Result<f64, Fail> {
+    Ok(num(&r.scalar(e, s)?)?.unwrap_or(0.0))
+}
 
-    /// An optional number argument.
-    fn num_opt(&mut self, args: &[Option<Expr>], i: usize, default: f64, s: &Scope) -> Result<f64, Fail> {
-        match arg(args, i) {
-            Some(e) => self.num_arg(e, s),
-            None => Ok(default),
+/// An optional number argument.
+fn num_opt<'c, 'a: 'c>(
+    r: &mut impl Reads<'c, 'a>,
+    args: &[Option<Expr>],
+    i: usize,
+    default: f64,
+    s: &Scope,
+) -> Result<f64, Fail> {
+    match arg(args, i) {
+        Some(e) => num_arg(r, e, s),
+        None => Ok(default),
+    }
+}
+
+/// A whole-number argument (rounded half away from zero), in the i64 range.
+fn whole_arg<'c, 'a: 'c>(r: &mut impl Reads<'c, 'a>, e: &Expr, s: &Scope, f: &str) -> Result<i64, Fail> {
+    let v = r.scalar(e, s)?;
+    if let V::Whole(n) = v {
+        return Ok(n);
+    }
+    let x = round_half_away(num(&v)?.unwrap_or(0.0));
+    if !x.is_finite() || x.abs() > 9.0e18 {
+        return dax_error(format!("{f}(): a number is too large"));
+    }
+    Ok(x as i64)
+}
+
+/// Evaluates `e`; an evaluation error (not an unsupported construct) is `None`, and so is what is not a
+/// finite number: `ISERROR(1 / 0)` is TRUE though `1 / 0` alone is infinity (Desktop 2.159).
+fn caught<'c, 'a: 'c>(r: &mut impl Reads<'c, 'a>, e: &Expr, s: &Scope) -> Result<Option<V>, Fail> {
+    match r.scalar(e, s) {
+        Ok(V::Num(x)) if !x.is_finite() => Ok(None),
+        Ok(v) => Ok(Some(v)),
+        Err(Fail::Dax(_)) => Ok(None),
+        Err(other) => Err(other),
+    }
+}
+
+/// `f` of the first argument (see the module notes for blanks and domains).
+fn unary<'c, 'a: 'c>(
+    r: &mut impl Reads<'c, 'a>,
+    up: &str,
+    args: &[Option<Expr>],
+    s: &Scope,
+    f: fn(f64) -> f64,
+) -> Result<V, Fail> {
+    unary_of(up, &r.scalar(need(args, 0, up)?, s)?, f)
+}
+
+pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
+    r: &mut R,
+    up: &str,
+    args: &[Option<Expr>],
+    s: &Scope,
+) -> Result<V, Fail> {
+    let one = |r: &mut R| -> Result<f64, Fail> { num_arg(r, need(args, 0, up)?, s) };
+    let first_blank = |r: &mut R| -> Result<bool, Fail> {
+        Ok(match arg(args, 0) {
+            Some(e) => r.scalar(e, s)?.is_blank(),
+            None => false,
+        })
+    };
+    match up {
+        "PI" => Ok(V::Num(std::f64::consts::PI)),
+        "SIN" => unary(r, up, args, s, f64::sin),
+        "COS" => unary(r, up, args, s, f64::cos),
+        "TAN" => unary(r, up, args, s, f64::tan),
+        "ASIN" => unary(r, up, args, s, f64::asin),
+        "ACOS" => unary(r, up, args, s, f64::acos),
+        "ATAN" => unary(r, up, args, s, f64::atan),
+        "SINH" => unary(r, up, args, s, f64::sinh),
+        "COSH" => unary(r, up, args, s, f64::cosh),
+        "TANH" => unary(r, up, args, s, f64::tanh),
+        "ASINH" => unary(r, up, args, s, f64::asinh),
+        "ACOSH" => unary(r, up, args, s, f64::acosh),
+        "ATANH" => unary(r, up, args, s, f64::atanh),
+        "ACOT" => match num(&r.scalar(need(args, 0, up)?, s)?)? {
+            Some(x) if x < 0.0 => unsupported(
+                "ACOT() of a negative number: the reference does not say whether the angle is negative \
+                 or past a right angle",
+            ),
+            x => Ok(V::Num(1f64.atan2(x.unwrap_or(0.0)))),
+        },
+        "ACOTH" => unary(r, up, args, s, |x| {
+            (if x > 0.0 { 1.0 } else { -1.0 }) * 0.5 * (2.0 / (x.abs() - 1.0)).ln_1p()
+        }),
+        "COT" | "COTH" => {
+            let x = one(r)?;
+            if x == 0.0 {
+                return dax_error(format!("{up}() of 0"));
+            }
+            if up == "COT" && x.abs() >= MAX_ANGLE {
+                return dax_error("COT(): the angle is too large");
+            }
+            finite(up, 1.0 / if up == "COT" { x.tan() } else { x.tanh() })
         }
-    }
-
-    /// A whole-number argument (rounded half away from zero), in the i64 range.
-    fn whole_arg(&mut self, e: &Expr, s: &Scope, f: &str) -> Result<i64, Fail> {
-        let v = self.scalar(e, s)?;
-        if let V::Whole(n) = v {
-            return Ok(n);
+        "DEGREES" => unary(r, up, args, s, f64::to_degrees),
+        "RADIANS" => unary(r, up, args, s, f64::to_radians),
+        "EXP" => exp(&r.scalar(need(args, 0, up)?, s)?),
+        "SQRTPI" => unary(r, up, args, s, |x| (x * std::f64::consts::PI).sqrt()),
+        "LN" | "LOG10" | "LOG" => {
+            let v = r.scalar(need(args, 0, up)?, s)?;
+            let base = if up == "LOG" && !v.is_blank() {
+                num_opt(r, args, 1, 10.0, s)?
+            } else if up == "LOG10" {
+                10.0
+            } else {
+                std::f64::consts::E
+            };
+            log(up, &v, base)
         }
-        let x = round_half_away(num(&v)?.unwrap_or(0.0));
-        if !x.is_finite() || x.abs() > 9.0e18 {
-            return dax_error(format!("{f}(): a number is too large"));
+        "FACT" => {
+            let n = one(r)?.trunc();
+            if !(0.0..=MAX_FACT).contains(&n) {
+                return dax_error("FACT() of a negative or too large number");
+            }
+            Ok(V::Num(factorial(n)))
         }
-        Ok(x as i64)
-    }
-
-    /// Evaluates `e`; an evaluation error (not an unsupported construct) is `None`, and so is what is not a
-    /// finite number: `ISERROR(1 / 0)` is TRUE though `1 / 0` alone is infinity (Desktop 2.159).
-    fn caught(&mut self, e: &Expr, s: &Scope) -> Result<Option<V>, Fail> {
-        match self.scalar(e, s) {
-            Ok(V::Num(x)) if !x.is_finite() => Ok(None),
-            Ok(v) => Ok(Some(v)),
-            Err(Fail::Dax(_)) => Ok(None),
-            Err(other) => Err(other),
+        "COMBIN" | "COMBINA" | "PERMUT" => {
+            let n = round_half_away(one(r)?);
+            let k = round_half_away(num_arg(r, need(args, 1, up)?, s)?);
+            let n = if up == "COMBINA" && k > 0.0 {
+                n + k - 1.0
+            } else {
+                n
+            };
+            // (what is not a number is in no range)
+            if !((0.0..=1.0e9).contains(&n) && (0.0..=n).contains(&k)) {
+                return dax_error(format!("{up}(): the numbers are out of range"));
+            }
+            if up == "PERMUT" {
+                if n == 0.0 {
+                    return dax_error("PERMUT(): the number must be above 0");
+                }
+                return finite(up, permutations(n, k));
+            }
+            finite(up, combinations(n, k))
         }
-    }
-
-    /// `f` of the first argument (see the module notes for blanks and domains).
-    fn unary(&mut self, up: &str, args: &[Option<Expr>], s: &Scope, f: fn(f64) -> f64) -> Result<V, Fail> {
-        unary_of(up, &self.scalar(need(args, 0, up)?, s)?, f)
-    }
-
-    pub(super) fn math_function(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
-        let one = |eng: &mut Self| -> Result<f64, Fail> { eng.num_arg(need(args, 0, up)?, s) };
-        let first_blank = |eng: &mut Self| -> Result<bool, Fail> {
-            Ok(match arg(args, 0) {
-                Some(e) => eng.scalar(e, s)?.is_blank(),
-                None => false,
-            })
-        };
-        match up {
-            "PI" => Ok(V::Num(std::f64::consts::PI)),
-            "SIN" => self.unary(up, args, s, f64::sin),
-            "COS" => self.unary(up, args, s, f64::cos),
-            "TAN" => self.unary(up, args, s, f64::tan),
-            "ASIN" => self.unary(up, args, s, f64::asin),
-            "ACOS" => self.unary(up, args, s, f64::acos),
-            "ATAN" => self.unary(up, args, s, f64::atan),
-            "SINH" => self.unary(up, args, s, f64::sinh),
-            "COSH" => self.unary(up, args, s, f64::cosh),
-            "TANH" => self.unary(up, args, s, f64::tanh),
-            "ASINH" => self.unary(up, args, s, f64::asinh),
-            "ACOSH" => self.unary(up, args, s, f64::acosh),
-            "ATANH" => self.unary(up, args, s, f64::atanh),
-            "ACOT" => match num(&self.scalar(need(args, 0, up)?, s)?)? {
-                Some(x) if x < 0.0 => unsupported(
-                    "ACOT() of a negative number: the reference does not say whether the angle is negative \
-                     or past a right angle",
-                ),
-                x => Ok(V::Num(1f64.atan2(x.unwrap_or(0.0)))),
-            },
-            "ACOTH" => self.unary(up, args, s, |x| {
-                (if x > 0.0 { 1.0 } else { -1.0 }) * 0.5 * (2.0 / (x.abs() - 1.0)).ln_1p()
-            }),
-            "COT" | "COTH" => {
-                let x = one(self)?;
-                if x == 0.0 {
-                    return dax_error(format!("{up}() of 0"));
-                }
-                if up == "COT" && x.abs() >= MAX_ANGLE {
-                    return dax_error("COT(): the angle is too large");
-                }
-                finite(up, 1.0 / if up == "COT" { x.tan() } else { x.tanh() })
+        "GCD" | "LCM" => {
+            let a = whole_arg(r, need(args, 0, up)?, s, up)?;
+            let b = whole_arg(r, need(args, 1, up)?, s, up)?;
+            let (Ok(x), Ok(y)) = (u64::try_from(a), u64::try_from(b)) else {
+                return dax_error(format!("{up}(): the numbers must be positive"));
+            };
+            let g = gcd(x, y);
+            let (r, most) = if up == "GCD" {
+                (i128::from(g), x.max(y).into())
+            } else {
+                // (two numbers below 2^63: within 128 bits)
+                let q = x.checked_div(g).unwrap_or(0);
+                let r = i128::from(q).saturating_mul(i128::from(y));
+                (r, r)
+            };
+            if most >= MAX_DIVISOR {
+                return dax_error(format!("{up}(): a number is too large"));
             }
-            "DEGREES" => self.unary(up, args, s, f64::to_degrees),
-            "RADIANS" => self.unary(up, args, s, f64::to_radians),
-            "EXP" => exp(&self.scalar(need(args, 0, up)?, s)?),
-            "SQRTPI" => self.unary(up, args, s, |x| (x * std::f64::consts::PI).sqrt()),
-            "LN" | "LOG10" | "LOG" => {
-                let v = self.scalar(need(args, 0, up)?, s)?;
-                let base = if up == "LOG" && !v.is_blank() {
-                    self.num_opt(args, 1, 10.0, s)?
-                } else if up == "LOG10" {
-                    10.0
-                } else {
-                    std::f64::consts::E
-                };
-                log(up, &v, base)
+            Ok(V::whole_result(r))
+        }
+        "EVEN" | "ODD" => {
+            let blank = first_blank(r)?;
+            let v = r.scalar(need(args, 0, up)?, s)?;
+            if let V::Whole(n) = v {
+                let odd = n % 2 != 0;
+                let more = i128::from(odd != (up == "ODD")) * i128::from(n.signum());
+                return Ok(V::whole_result(i128::from(n) + more));
             }
-            "FACT" => {
-                let n = one(self)?.trunc();
-                if !(0.0..=MAX_FACT).contains(&n) {
-                    return dax_error("FACT() of a negative or too large number");
-                }
-                Ok(V::Num(factorial(n)))
+            let x = num(&v)?.unwrap_or(0.0);
+            let a = x.abs().ceil();
+            let r = if up == "EVEN" {
+                if a % 2.0 == 0.0 { a } else { a + 1.0 }
+            } else if a % 2.0 == 1.0 {
+                a
+            } else {
+                a + 1.0
+            };
+            let r = if x < 0.0 { -r } else { r };
+            Ok(if blank { of_blank(r) } else { V::Num(r) })
+        }
+        "QUOTIENT" => {
+            let av = r.scalar(need(args, 0, up)?, s)?;
+            let bv = r.scalar(need(args, 1, up)?, s)?;
+            let whole = r.eng().whole_args(&av, &bv, args, s);
+            match of_wholes(up, whole)? {
+                Some(q) => Ok(q),
+                None => quotient(up, &av, &bv),
             }
-            "COMBIN" | "COMBINA" | "PERMUT" => {
-                let n = round_half_away(one(self)?);
-                let k = round_half_away(self.num_arg(need(args, 1, up)?, s)?);
-                let n = if up == "COMBINA" && k > 0.0 {
-                    n + k - 1.0
-                } else {
-                    n
-                };
-                // (what is not a number is in no range)
-                if !((0.0..=1.0e9).contains(&n) && (0.0..=n).contains(&k)) {
-                    return dax_error(format!("{up}(): the numbers are out of range"));
-                }
-                if up == "PERMUT" {
-                    if n == 0.0 {
-                        return dax_error("PERMUT(): the number must be above 0");
-                    }
-                    return finite(up, permutations(n, k));
-                }
-                finite(up, combinations(n, k))
+        }
+        "CEILING" | "FLOOR" | "ISO.CEILING" | "MROUND" => {
+            let xv = r.scalar(need(args, 0, up)?, s)?;
+            let mv = match (up, arg(args, 1)) {
+                ("ISO.CEILING", None) => V::Num(1.0),
+                _ => r.scalar(need(args, 1, up)?, s)?,
+            };
+            let whole = r.eng().whole_args(&xv, &mv, args, s);
+            match of_wholes(up, whole)? {
+                Some(r) => Ok(r),
+                None => to_multiple(up, &xv, &mv),
             }
-            "GCD" | "LCM" => {
-                let a = self.whole_arg(need(args, 0, up)?, s, up)?;
-                let b = self.whole_arg(need(args, 1, up)?, s, up)?;
-                let (Ok(x), Ok(y)) = (u64::try_from(a), u64::try_from(b)) else {
-                    return dax_error(format!("{up}(): the numbers must be positive"));
-                };
-                let g = gcd(x, y);
-                let (r, most) = if up == "GCD" {
-                    (i128::from(g), x.max(y).into())
-                } else {
-                    // (two numbers below 2^63: within 128 bits)
-                    let q = x.checked_div(g).unwrap_or(0);
-                    let r = i128::from(q).saturating_mul(i128::from(y));
-                    (r, r)
-                };
-                if most >= MAX_DIVISOR {
-                    return dax_error(format!("{up}(): a number is too large"));
-                }
-                Ok(V::whole_result(r))
-            }
-            "EVEN" | "ODD" => {
-                let blank = first_blank(self)?;
-                let v = self.scalar(need(args, 0, up)?, s)?;
-                if let V::Whole(n) = v {
-                    let odd = n % 2 != 0;
-                    let more = i128::from(odd != (up == "ODD")) * i128::from(n.signum());
-                    return Ok(V::whole_result(i128::from(n) + more));
-                }
-                let x = num(&v)?.unwrap_or(0.0);
-                let a = x.abs().ceil();
-                let r = if up == "EVEN" {
-                    if a % 2.0 == 0.0 { a } else { a + 1.0 }
-                } else if a % 2.0 == 1.0 {
-                    a
-                } else {
-                    a + 1.0
-                };
-                let r = if x < 0.0 { -r } else { r };
-                Ok(if blank { of_blank(r) } else { V::Num(r) })
-            }
-            "QUOTIENT" => {
-                let av = self.scalar(need(args, 0, up)?, s)?;
-                let bv = self.scalar(need(args, 1, up)?, s)?;
-                if let Some((x, y)) = self.whole_args(&av, &bv, args, s)
-                    && let Some(q) = i128::from(x).checked_div(i128::from(y))
-                {
-                    return Ok(V::whole_result(q));
-                }
-                quotient(up, &av, &bv)
-            }
-            "CEILING" | "FLOOR" | "ISO.CEILING" | "MROUND" => {
-                let xv = self.scalar(need(args, 0, up)?, s)?;
-                let mv = match (up, arg(args, 1)) {
-                    ("ISO.CEILING", None) => V::Num(1.0),
-                    _ => self.scalar(need(args, 1, up)?, s)?,
-                };
-                if let Some((x, m)) = self.whole_args(&xv, &mv, args, s) {
-                    // (their signs)
-                    multiple(up, x as f64, m as f64)?;
-                    if let Some(r) = whole_multiple(up, x.into(), m.into()) {
-                        return Ok(V::whole_result(r));
+        }
+        "BITAND" | "BITOR" | "BITXOR" | "BITLSHIFT" | "BITRSHIFT" => {
+            let a = whole_arg(r, need(args, 0, up)?, s, up)?;
+            let b = whole_arg(r, need(args, 1, up)?, s, up)?;
+            Ok(V::whole(match up {
+                "BITAND" => a & b,
+                "BITOR" => a | b,
+                "BITXOR" => a ^ b,
+                _ => {
+                    let left = (up == "BITLSHIFT") == (b >= 0);
+                    let k = u32::try_from(b.unsigned_abs().min(63)).unwrap_or(63);
+                    if left {
+                        a.checked_shl(k).unwrap_or(0)
+                    } else {
+                        a >> k
                     }
                 }
-                to_multiple(up, &xv, &mv)
-            }
-            "BITAND" | "BITOR" | "BITXOR" | "BITLSHIFT" | "BITRSHIFT" => {
-                let a = self.whole_arg(need(args, 0, up)?, s, up)?;
-                let b = self.whole_arg(need(args, 1, up)?, s, up)?;
-                Ok(V::whole(match up {
-                    "BITAND" => a & b,
-                    "BITOR" => a | b,
-                    "BITXOR" => a ^ b,
-                    _ => {
-                        let left = (up == "BITLSHIFT") == (b >= 0);
-                        let k = u32::try_from(b.unsigned_abs().min(63)).unwrap_or(63);
-                        if left {
-                            a.checked_shl(k).unwrap_or(0)
-                        } else {
-                            a >> k
-                        }
+            }))
+        }
+        "ISEVEN" | "ISODD" => {
+            let v = r.scalar(need(args, 0, up)?, s)?;
+            let even = match v {
+                V::Whole(n) => n % 2 == 0,
+                v => round_half_away(num(&v)?.unwrap_or(0.0)) % 2.0 == 0.0,
+            };
+            Ok(V::Bool(even == (up == "ISEVEN")))
+        }
+        "ISNUMBER" | "ISNUMERIC" | "ISTEXT" | "ISSTRING" | "ISNONTEXT" | "ISLOGICAL" | "ISBOOLEAN"
+        | "ISDATETIME" | "ISCURRENCY" | "ISDECIMAL" => {
+            let v = r.scalar(need(args, 0, up)?, s)?;
+            Ok(V::Bool(match up {
+                "ISNUMBER" | "ISNUMERIC" => {
+                    matches!(v, V::Num(_) | V::Whole(_) | V::Cur(_) | V::Large(_) | V::Date(_))
+                }
+                "ISTEXT" | "ISSTRING" => matches!(v, V::Text(_)),
+                "ISNONTEXT" => !matches!(v, V::Text(_)),
+                "ISDATETIME" => matches!(v, V::Date(_)),
+                "ISCURRENCY" | "ISDECIMAL" => v.is_amount(),
+                _ => matches!(v, V::Bool(_)),
+            }))
+        }
+        "ISINTEGER" | "ISINT64" | "ISDOUBLE" => {
+            let e = need(args, 0, up)?;
+            let whole = match r.scalar(e, s)? {
+                V::Whole(_) => true,
+                V::Num(x) => match r.eng().is_whole(e, (s.rc, Some(s.fc)), s.env) {
+                    Some(whole) => whole,
+                    None if x.fract() != 0.0 || !x.is_finite() => false,
+                    None => {
+                        return unsupported(format!(
+                            "{up}() of a number whose type, whole or decimal, is not known before it is \
+                             evaluated"
+                        ));
                     }
-                }))
+                },
+                _ => return Ok(V::Bool(false)),
+            };
+            Ok(V::Bool(whole == (up != "ISDOUBLE")))
+        }
+        "ISERROR" => Ok(V::Bool(caught(r, need(args, 0, up)?, s)?.is_none())),
+        "IFERROR" => match caught(r, need(args, 0, up)?, s)? {
+            Some(v) => Ok(v),
+            None => r.scalar(need(args, 1, up)?, s),
+        },
+        "CONVERT" => {
+            let v = r.scalar(need(args, 0, up)?, s)?;
+            let Some(ty) = arg(args, 1).and_then(keyword) else {
+                return unsupported("CONVERT() to a type that is not a keyword");
+            };
+            if v.is_blank() {
+                return Ok(V::Blank);
             }
-            "ISEVEN" | "ISODD" => {
-                let v = self.scalar(need(args, 0, up)?, s)?;
-                let even = match v {
-                    V::Whole(n) => n % 2 == 0,
-                    v => round_half_away(num(&v)?.unwrap_or(0.0)) % 2.0 == 0.0,
-                };
-                Ok(V::Bool(even == (up == "ISEVEN")))
-            }
-            "ISNUMBER" | "ISNUMERIC" | "ISTEXT" | "ISSTRING" | "ISNONTEXT" | "ISLOGICAL" | "ISBOOLEAN"
-            | "ISDATETIME" | "ISCURRENCY" | "ISDECIMAL" => {
-                let v = self.scalar(need(args, 0, up)?, s)?;
-                Ok(V::Bool(match up {
-                    "ISNUMBER" | "ISNUMERIC" => {
-                        matches!(v, V::Num(_) | V::Whole(_) | V::Cur(_) | V::Date(_))
+            match ty.as_str() {
+                "INTEGER" => {
+                    if let Some(n) = big_whole(&v) {
+                        return Ok(V::whole(n));
                     }
-                    "ISTEXT" | "ISSTRING" => matches!(v, V::Text(_)),
-                    "ISNONTEXT" => !matches!(v, V::Text(_)),
-                    "ISDATETIME" => matches!(v, V::Date(_)),
-                    "ISCURRENCY" | "ISDECIMAL" => matches!(v, V::Cur(_)),
-                    _ => matches!(v, V::Bool(_)),
-                }))
-            }
-            "ISINTEGER" | "ISINT64" | "ISDOUBLE" => {
-                let e = need(args, 0, up)?;
-                let whole = match self.scalar(e, s)? {
-                    V::Whole(_) => true,
-                    V::Num(x) => match self.is_whole(e, (s.rc, Some(s.fc)), s.env) {
-                        Some(whole) => whole,
-                        None if x.fract() != 0.0 || !x.is_finite() => false,
-                        None => {
-                            return unsupported(format!(
-                                "{up}() of a number whose type, whole or decimal, is not known before it is \
-                                 evaluated"
-                            ));
-                        }
+                    if let Some(n) = v.units() {
+                        let whole = currency::div_wide(n, 10_000).and_then(|n| i64::try_from(n).ok());
+                        return match whole {
+                            Some(n) => Ok(V::whole(n)),
+                            None => dax_error("CONVERT(): the number is too large for an integer"),
+                        };
+                    }
+                    let x = round_half_away(num(&v)?.unwrap_or(0.0));
+                    if !x.is_finite() || x.abs() > 9.2e18 {
+                        return dax_error("CONVERT(): the number is too large for an integer");
+                    }
+                    Ok(V::whole_of(x))
+                }
+                "DOUBLE" => Ok(V::Num(num(&v)?.unwrap_or(0.0))),
+                "CURRENCY" => match v {
+                    V::Cur(_) | V::Large(_) => Ok(v),
+                    other => match currency::from_f64(num(&other)?.unwrap_or(0.0)) {
+                        Some(n) => Ok(V::Cur(n)),
+                        None => dax_error("CONVERT(): the number is too large for a Currency"),
                     },
-                    _ => return Ok(V::Bool(false)),
-                };
-                Ok(V::Bool(whole == (up != "ISDOUBLE")))
+                },
+                "STRING" => Ok(V::Text(text_of(&v))),
+                "BOOLEAN" => Ok(V::Bool(truth(&v)?)),
+                "DATETIME" => match v {
+                    V::Text(t) => match text_date(&t, r.eng().culture(None)?) {
+                        Some(x) => Ok(V::Date(x)),
+                        None => dax_error(format!("cannot convert value '{t}' of type Text to type Date")),
+                    },
+                    other => match num(&other)?.unwrap_or(0.0) {
+                        // the year 100 to 9999
+                        x if (-657_434.0..2_958_466.0).contains(&x) => Ok(V::Date(x)),
+                        _ => dax_error("CONVERT(): the number is out of the range of dates"),
+                    },
+                },
+                other => unsupported(format!("CONVERT() to {other}")),
             }
-            "ISERROR" => Ok(V::Bool(self.caught(need(args, 0, up)?, s)?.is_none())),
-            "IFERROR" => match self.caught(need(args, 0, up)?, s)? {
-                Some(v) => Ok(v),
-                None => self.scalar(need(args, 1, up)?, s),
-            },
-            "CONVERT" => {
-                let v = self.scalar(need(args, 0, up)?, s)?;
-                let Some(ty) = arg(args, 1).and_then(keyword) else {
-                    return unsupported("CONVERT() to a type that is not a keyword");
-                };
-                if v.is_blank() {
-                    return Ok(V::Blank);
+        }
+        "TIME" => {
+            let h = whole_arg(r, need(args, 0, up)?, s, up)?;
+            let m = whole_arg(r, need(args, 1, up)?, s, up)?;
+            let sec = whole_arg(r, need(args, 2, up)?, s, up)?;
+            let total = h
+                .checked_mul(3600)
+                .and_then(|x| x.checked_add(m.checked_mul(60)?))
+                .and_then(|x| x.checked_add(sec));
+            match total {
+                Some(t) if t >= 0 && h <= 32_767 && m <= 32_767 && sec <= 32_767 => {
+                    Ok(V::Date(t.rem_euclid(86_400) as f64 / 86_400.0))
                 }
-                match ty.as_str() {
-                    "INTEGER" => {
-                        if let Some(n) = big_whole(&v) {
+                _ => dax_error("TIME(): an argument is out of range"),
+            }
+        }
+        "TIMEVALUE" | "DATEVALUE" => {
+            let v = r.scalar(need(args, 0, up)?, s)?;
+            let x = match v {
+                V::Blank => return Ok(V::Blank),
+                V::Text(t) => match text_date(&t, r.eng().culture(None)?)
+                    .or_else(|| (up == "DATEVALUE").then(|| r.eng().date_other_way(&t))?)
+                {
+                    Some(x) => x,
+                    None => {
+                        return dax_error(format!("cannot convert value '{t}' of type Text to type Date"));
+                    }
+                },
+                other => num(&other)?.unwrap_or(0.0),
+            };
+            Ok(V::Date(if up == "TIMEVALUE" {
+                x - x.floor()
+            } else {
+                x.floor()
+            }))
+        }
+        "YEARFRAC" => {
+            let a = r.scalar(need(args, 0, up)?, s)?;
+            let a = r.eng().whole_day(&a)?;
+            let b = r.scalar(need(args, 1, up)?, s)?;
+            let b = r.eng().whole_day(&b)?;
+            let basis = num_opt(r, args, 2, 0.0, s)?.trunc() as i64;
+            let (a, b) = if a <= b { (a, b) } else { (b, a) };
+            match year_frac(a, b, basis) {
+                Some(x) => Ok(V::Num(x)),
+                None => dax_error("YEARFRAC(): the basis must be 0 to 4"),
+            }
+        }
+        "NETWORKDAYS" => networkdays(r, args, s),
+        "FIXED" => {
+            let x = one(r)?;
+            let d = num_opt(r, args, 1, 2.0, s)?.trunc().clamp(-15.0, 15.0) as i32;
+            let no_commas = match arg(args, 2) {
+                Some(e) => truth(&r.scalar(e, s)?)?,
+                None => false,
+            };
+            let p = 10f64.powi(d);
+            let rounded = (x * p).round() / p;
+            let places = usize::try_from(d.max(0)).unwrap_or(0);
+            let mut f = if no_commas {
+                "0".to_string()
+            } else {
+                "#,0".to_string()
+            };
+            if places > 0 {
+                f.push('.');
+                f.push_str(&"0".repeat(places));
+            }
+            let loc = r.eng().culture(None)?;
+            match vb::format_number(rounded, &f, loc) {
+                Some(t) => Ok(V::Text(t)),
+                None => unsupported("FIXED() of this number"),
+            }
+        }
+        "PATHLENGTH" | "PATHITEM" | "PATHITEMREVERSE" | "PATHCONTAINS" => {
+            let path = text_of(&r.scalar(need(args, 0, up)?, s)?);
+            r.eng().tick_text(path.len())?;
+            // An empty path has one (empty) item; a blank one has none (Desktop 2.159).
+            if up != "PATHCONTAINS" && r.scalar(need(args, 0, up)?, s)?.is_blank() {
+                return Ok(V::Blank);
+            }
+            let items: Vec<&str> = path.split('|').collect();
+            match up {
+                "PATHLENGTH" => Ok(V::Num(items.len() as f64)),
+                "PATHCONTAINS" => {
+                    let item = text_of(&r.scalar(need(args, 1, up)?, s)?);
+                    Ok(V::Bool(items.iter().any(|i| i.eq_ignore_ascii_case(&item))))
+                }
+                _ => {
+                    let pos = whole_arg(r, need(args, 1, up)?, s, up)?;
+                    let len = i64::try_from(items.len()).unwrap_or(i64::MAX);
+                    let at = if up == "PATHITEM" {
+                        pos.checked_sub(1)
+                    } else {
+                        len.checked_sub(pos)
+                    };
+                    let integer = match arg(args, 2) {
+                        None => false,
+                        Some(e) => match keyword(e).as_deref() {
+                            Some("INTEGER") => true,
+                            Some("TEXT") => false,
+                            _ => match num(&r.scalar(e, s)?)?.unwrap_or(0.0) {
+                                0.0 => false,
+                                1.0 => true,
+                                _ => return dax_error(format!("{up}(): the type must be 0 or 1")),
+                            },
+                        },
+                    };
+                    let found = at
+                        .filter(|_| pos >= 1)
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| items.get(i));
+                    let Some(item) = found else {
+                        return Ok(V::Blank);
+                    };
+                    if integer {
+                        if let Some(n) = big_whole(&V::Text((*item).to_string())) {
                             return Ok(V::whole(n));
                         }
-                        let x = round_half_away(num(&v)?.unwrap_or(0.0));
-                        if !x.is_finite() || x.abs() > 9.2e18 {
-                            return dax_error("CONVERT(): the number is too large for an integer");
+                        match item.trim().parse::<f64>() {
+                            Ok(x) => Ok(V::whole_of(x.trunc())),
+                            Err(_) => dax_error(format!(
+                                "cannot convert value '{item}' of type Text to type Integer"
+                            )),
                         }
-                        Ok(V::whole_of(x))
-                    }
-                    "DOUBLE" => Ok(V::Num(num(&v)?.unwrap_or(0.0))),
-                    "CURRENCY" => match v {
-                        V::Cur(n) => Ok(V::Cur(n)),
-                        other => match currency::from_f64(num(&other)?.unwrap_or(0.0)) {
-                            Some(n) => Ok(V::Cur(n)),
-                            None => dax_error("CONVERT(): the number is too large for a Currency"),
-                        },
-                    },
-                    "STRING" => Ok(V::Text(text_of(&v))),
-                    "BOOLEAN" => Ok(V::Bool(truth(&v)?)),
-                    "DATETIME" => match v {
-                        V::Text(t) => match text_date(&t, self.culture(None)?) {
-                            Some(x) => Ok(V::Date(x)),
-                            None => {
-                                dax_error(format!("cannot convert value '{t}' of type Text to type Date"))
-                            }
-                        },
-                        other => match num(&other)?.unwrap_or(0.0) {
-                            // the year 100 to 9999
-                            x if (-657_434.0..2_958_466.0).contains(&x) => Ok(V::Date(x)),
-                            _ => dax_error("CONVERT(): the number is out of the range of dates"),
-                        },
-                    },
-                    other => unsupported(format!("CONVERT() to {other}")),
-                }
-            }
-            "TIME" => {
-                let h = self.whole_arg(need(args, 0, up)?, s, up)?;
-                let m = self.whole_arg(need(args, 1, up)?, s, up)?;
-                let sec = self.whole_arg(need(args, 2, up)?, s, up)?;
-                let total = h
-                    .checked_mul(3600)
-                    .and_then(|x| x.checked_add(m.checked_mul(60)?))
-                    .and_then(|x| x.checked_add(sec));
-                match total {
-                    Some(t) if t >= 0 && h <= 32_767 && m <= 32_767 && sec <= 32_767 => {
-                        Ok(V::Date(t.rem_euclid(86_400) as f64 / 86_400.0))
-                    }
-                    _ => dax_error("TIME(): an argument is out of range"),
-                }
-            }
-            "TIMEVALUE" | "DATEVALUE" => {
-                let v = self.scalar(need(args, 0, up)?, s)?;
-                let x = match v {
-                    V::Blank => return Ok(V::Blank),
-                    V::Text(t) => match text_date(&t, self.culture(None)?)
-                        .or_else(|| (up == "DATEVALUE").then(|| self.date_other_way(&t))?)
-                    {
-                        Some(x) => x,
-                        None => {
-                            return dax_error(format!(
-                                "cannot convert value '{t}' of type Text to type Date"
-                            ));
-                        }
-                    },
-                    other => num(&other)?.unwrap_or(0.0),
-                };
-                Ok(V::Date(if up == "TIMEVALUE" {
-                    x - x.floor()
-                } else {
-                    x.floor()
-                }))
-            }
-            "YEARFRAC" => {
-                let a = self.whole_day(need(args, 0, up)?, s)?;
-                let b = self.whole_day(need(args, 1, up)?, s)?;
-                let basis = self.num_opt(args, 2, 0.0, s)?.trunc() as i64;
-                let (a, b) = if a <= b { (a, b) } else { (b, a) };
-                match year_frac(a, b, basis) {
-                    Some(x) => Ok(V::Num(x)),
-                    None => dax_error("YEARFRAC(): the basis must be 0 to 4"),
-                }
-            }
-            "NETWORKDAYS" => self.networkdays(args, s),
-            "FIXED" => {
-                let x = one(self)?;
-                let d = self.num_opt(args, 1, 2.0, s)?.trunc().clamp(-15.0, 15.0) as i32;
-                let no_commas = match arg(args, 2) {
-                    Some(e) => truth(&self.scalar(e, s)?)?,
-                    None => false,
-                };
-                let p = 10f64.powi(d);
-                let r = (x * p).round() / p;
-                let places = usize::try_from(d.max(0)).unwrap_or(0);
-                let mut f = if no_commas {
-                    "0".to_string()
-                } else {
-                    "#,0".to_string()
-                };
-                if places > 0 {
-                    f.push('.');
-                    f.push_str(&"0".repeat(places));
-                }
-                let loc = self.culture(None)?;
-                match vb::format_number(r, &f, loc) {
-                    Some(t) => Ok(V::Text(t)),
-                    None => unsupported("FIXED() of this number"),
-                }
-            }
-            "PATHLENGTH" | "PATHITEM" | "PATHITEMREVERSE" | "PATHCONTAINS" => {
-                let path = text_of(&self.scalar(need(args, 0, up)?, s)?);
-                self.tick_text(path.len())?;
-                // An empty path has one (empty) item; a blank one has none (Desktop 2.159).
-                if up != "PATHCONTAINS" && self.scalar(need(args, 0, up)?, s)?.is_blank() {
-                    return Ok(V::Blank);
-                }
-                let items: Vec<&str> = path.split('|').collect();
-                match up {
-                    "PATHLENGTH" => Ok(V::Num(items.len() as f64)),
-                    "PATHCONTAINS" => {
-                        let item = text_of(&self.scalar(need(args, 1, up)?, s)?);
-                        Ok(V::Bool(items.iter().any(|i| i.eq_ignore_ascii_case(&item))))
-                    }
-                    _ => {
-                        let pos = self.whole_arg(need(args, 1, up)?, s, up)?;
-                        let len = i64::try_from(items.len()).unwrap_or(i64::MAX);
-                        let at = if up == "PATHITEM" {
-                            pos.checked_sub(1)
-                        } else {
-                            len.checked_sub(pos)
-                        };
-                        let integer = match arg(args, 2) {
-                            None => false,
-                            Some(e) => match keyword(e).as_deref() {
-                                Some("INTEGER") => true,
-                                Some("TEXT") => false,
-                                _ => match num(&self.scalar(e, s)?)?.unwrap_or(0.0) {
-                                    0.0 => false,
-                                    1.0 => true,
-                                    _ => return dax_error(format!("{up}(): the type must be 0 or 1")),
-                                },
-                            },
-                        };
-                        let found = at
-                            .filter(|_| pos >= 1)
-                            .and_then(|i| usize::try_from(i).ok())
-                            .and_then(|i| items.get(i));
-                        let Some(item) = found else {
-                            return Ok(V::Blank);
-                        };
-                        if integer {
-                            if let Some(n) = big_whole(&V::Text((*item).to_string())) {
-                                return Ok(V::whole(n));
-                            }
-                            match item.trim().parse::<f64>() {
-                                Ok(x) => Ok(V::whole_of(x.trunc())),
-                                Err(_) => dax_error(format!(
-                                    "cannot convert value '{item}' of type Text to type Integer"
-                                )),
-                            }
-                        } else {
-                            Ok(V::Text((*item).to_string()))
-                        }
+                    } else {
+                        Ok(V::Text((*item).to_string()))
                     }
                 }
             }
-            "COMBINEVALUES" => {
-                let delim = text_of(&self.scalar(need(args, 0, up)?, s)?);
-                let mut out = String::new();
-                for (i, a) in args.iter().skip(1).enumerate() {
-                    let Some(a) = a else {
-                        return unsupported("COMBINEVALUES() with a missing argument");
-                    };
-                    if i > 0 {
-                        out.push_str(&delim);
-                    }
-                    out.push_str(&text_of(&self.scalar(a, s)?));
-                    if out.len() > MAX_TEXT {
-                        return dax_error(format!("a text value longer than {MAX_TEXT} bytes"));
-                    }
-                }
-                Ok(V::Text(out))
-            }
-            _ => unsupported(format!("{up}() is not evaluated by the preview")),
         }
+        "COMBINEVALUES" => {
+            let delim = text_of(&r.scalar(need(args, 0, up)?, s)?);
+            let mut out = String::new();
+            for (i, a) in args.iter().skip(1).enumerate() {
+                let Some(a) = a else {
+                    return unsupported("COMBINEVALUES() with a missing argument");
+                };
+                if i > 0 {
+                    out.push_str(&delim);
+                }
+                out.push_str(&text_of(&r.scalar(a, s)?));
+                if out.len() > MAX_TEXT {
+                    return dax_error(format!("a text value longer than {MAX_TEXT} bytes"));
+                }
+            }
+            Ok(V::Text(out))
+        }
+        _ => unsupported(format!("{up}() is not evaluated by the preview")),
     }
+}
 
+fn networkdays<'c, 'a: 'c>(r: &mut impl Reads<'c, 'a>, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
+    let (from, to) = (need(args, 0, "NETWORKDAYS")?, need(args, 1, "NETWORKDAYS")?);
+    let (from, to) = (r.scalar(from, s)?, r.scalar(to, s)?);
+    if from.is_blank() && to.is_blank() {
+        return Ok(V::Blank);
+    }
+    let code = num_opt(r, args, 2, 1.0, s)?;
+    let holidays = match arg(args, 3) {
+        Some(h) => r.listed("NETWORKDAYS", h, s)?,
+        None => Vec::new(),
+    };
+    r.eng().working_days([&from, &to], code, &holidays)
+}
+
+impl Engine<'_, '_> {
     /// A text `DATEVALUE` reads though the model's date format does not: the day and the month the other
     /// way round (`20/4/2018` in a month-first culture), or without a year, the clock's then.
     fn date_other_way(&self, t: &str) -> Option<f64> {
@@ -1054,7 +1107,10 @@ impl Engine<'_, '_> {
             .collect::<Option<_>>()?;
         let (a, b, y) = match parts.as_slice() {
             [a, b, y] => (*a, *b, *y),
-            [a, b] => (*a, *b, ymd(self.ctx.limits.now.floor() as i64).0),
+            [a, b] => {
+                self.ctx.note_clock(false);
+                (*a, *b, ymd(self.ctx.limits.now.floor() as i64).0)
+            }
             _ => return None,
         };
         let real = |m: i64, d: i64| {
@@ -1070,13 +1126,13 @@ impl Engine<'_, '_> {
     }
 
     /// A date argument as a whole day number (blank: day 0, 1899-12-30).
-    fn whole_day(&mut self, e: &Expr, s: &Scope) -> Result<i64, Fail> {
-        let x = match self.scalar(e, s)? {
-            V::Text(t) => match text_date(&t, self.culture(None)?) {
+    fn whole_day(&mut self, v: &V) -> Result<i64, Fail> {
+        let x = match v {
+            V::Text(t) => match text_date(t, self.culture(None)?) {
                 Some(x) => x,
                 None => return dax_error(format!("cannot convert value '{t}' of type Text to type Date")),
             },
-            other => num(&other)?.unwrap_or(0.0),
+            other => num(other)?.unwrap_or(0.0),
         };
         if !x.is_finite() || x.abs() > 3.0e6 {
             return dax_error("date out of range");
@@ -1084,24 +1140,25 @@ impl Engine<'_, '_> {
         Ok(x.floor() as i64)
     }
 
-    fn networkdays(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
-        let (from, to) = (need(args, 0, "NETWORKDAYS")?, need(args, 1, "NETWORKDAYS")?);
-        if self.scalar(from, s)?.is_blank() && self.scalar(to, s)?.is_blank() {
+    /// `NETWORKDAYS` between two days, the week's end being that of `code`, the first column of `closed` the holidays.
+    pub(super) fn working_days(
+        &mut self,
+        [from, to]: [&V; 2],
+        code: f64,
+        closed: &[Vec<V>],
+    ) -> Result<V, Fail> {
+        if from.is_blank() && to.is_blank() {
             return Ok(V::Blank);
         }
-        let a = self.whole_day(from, s)?;
-        let b = self.whole_day(to, s)?;
-        let code = self.num_opt(args, 2, 1.0, s)?.trunc() as i64;
+        let (a, b) = (self.whole_day(from)?, self.whole_day(to)?);
+        let code = code.trunc() as i64;
         let Some(weekend) = weekend_days(code) else {
             return dax_error("NETWORKDAYS(): the weekend code is not valid");
         };
         let mut holidays = Vec::new();
-        if let Some(h) = arg(args, 3) {
-            let t = self.table(h, s)?;
-            for r in self.tab_values(&t)?.iter() {
-                if let Some(x) = r.first().map(num).transpose()?.flatten() {
-                    holidays.push(x.floor() as i64);
-                }
+        for r in closed {
+            if let Some(x) = r.first().map(num).transpose()?.flatten() {
+                holidays.push(x.floor() as i64);
             }
         }
         let (lo, hi, sign) = if a <= b { (a, b, 1.0) } else { (b, a, -1.0) };

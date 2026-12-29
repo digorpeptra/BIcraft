@@ -97,9 +97,7 @@ fn data_hash(app: &App, visual: &str) -> u64 {
     let data = crate::rich::snap_visual(app, &page, visual)
         .and_then(|v| v.get("data").cloned())
         .unwrap_or(Value::Null);
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    data.to_string().hash(&mut h);
-    h.finish()
+    crate::last_state::stamp(&data)
 }
 
 fn seq(app: &App) -> u64 {

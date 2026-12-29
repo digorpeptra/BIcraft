@@ -253,6 +253,56 @@ fn summarized_csv_and_xlsx_equal_the_visual_query() {
     assert_eq!(body, want_sorted);
 }
 
+/// A visual drilled to a level of its hierarchy, or opened to several, exports the levels it shows.
+#[test]
+fn a_drilled_visual_exports_the_levels_it_shows() {
+    let mut s = shop();
+    for (kind, axis, value) in [
+        ("clusteredColumnChart", "Category", "Y"),
+        ("pivotTable", "Rows", "Values"),
+    ] {
+        let v = add_visual(
+            &mut s,
+            kind,
+            json!([{"role": axis, "field": "Product[Category]"}, {"role": axis, "field": "Product[Product]"},
+                   {"role": value, "field": "[Total]"}]),
+        );
+        let point = json!([{"c": 0, "v": "Wheels"}]);
+        let mut levels = std::collections::HashSet::new();
+        for action in [
+            json!({"action": "drill_up"}),
+            json!({"action": "drill_down", "point": point}),
+            json!({"action": "drill_up"}),
+            json!({"action": "drill_next"}),
+            json!({"action": "drill_up"}),
+            json!({"action": "drill_expand"}),
+        ] {
+            let mut p = action.clone();
+            p["page"] = json!("Main");
+            p["visual"] = json!(v);
+            p["role"] = json!(axis);
+            if s.execute("view.interact", &p).is_err() {
+                // (nothing to come up from at the start)
+                assert_eq!(action["action"], "drill_up");
+            }
+            let d = shown(&s, &v);
+            let names: Vec<&Value> = d["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| &c["name"])
+                .collect();
+            let r = run(&mut s, "visual.export_data", json!({"visual": v}));
+            assert_eq!(r["columns"], json!(names), "{kind} {action}");
+            if kind != "pivotTable" {
+                assert_eq!(r["rows"], d["rows"].as_array().unwrap().len(), "{kind} {action}");
+            }
+            levels.insert(r["columns"].to_string());
+        }
+        assert!(levels.len() > 1, "{kind}: {levels:?}");
+    }
+}
+
 #[test]
 fn underlying_groups_aggregated_columns_and_follows_the_setting() {
     let mut s = shop();
@@ -759,7 +809,9 @@ fn cells_are_quoted_dated_and_lettered() {
     // a visual's export: as Desktop 2.160 writes it (docs/formats/export-data.md)
     assert_eq!(visual_csv_text(&json!("@x"), &text, None, en), "'@x");
     assert_eq!(visual_csv_text(&json!(true), &text, None, en), "true");
-    assert_eq!(xml_escape("a<b>&\"\u{1}"), "a&lt;b&gt;&amp;&quot;");
+    assert_eq!(xml_escape("a<b>&\"\u{1}"), "a&lt;b&gt;&amp;&quot;_x0001_");
+    // a reader of XML takes a carriage return for a line feed
+    assert_eq!(xml_escape("a\r\nb\rc\u{ffff}"), "a&#13;\nb&#13;c_xFFFF_");
     // text that reads as an escaped character stays that text
     assert_eq!(xml_escape("_x0041_ a_xyz _x00"), "_x005F_x0041_ a_xyz _x00");
     let mut o = String::new();
@@ -3103,6 +3155,7 @@ fn an_export_sorted_by_a_value_beside_time_intelligence_writes_the_rows_the_visu
 
 #[test]
 fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
+    let _evaluator = crate::preview::by_evaluator();
     let _deadline = SlowMachine::lift_deadline();
     // the general evaluator takes over 1 ms a group: 3,000 rows are written (more than one block
     // of groups, and than the first rows held), not the 30,000 of a CSV file (the other exports
@@ -3315,8 +3368,41 @@ fn an_ascending_export_past_the_grouping_caps_finds_its_blank_values_among_every
     assert!(read_csv(&out)[1..] == want[..], "the first rows differ");
 }
 
+/// The same by the plan by blocks, which makes every group at once: the first rows both ways, and all of them counted.
+#[test]
+fn an_export_sorted_by_a_value_writes_its_first_rows_by_blocks() {
+    super::CSV_LIMIT.with(|c| c.set(Some(200)));
+    let mut s = shop();
+    add_scrambled(&mut s, "Huge", 60_000);
+    add_measure(&mut s, "Huge", "SumK", "SUM(Huge[K])");
+    add_measure(&mut s, "Huge", "OfK1", "CALCULATE(SUM(Huge[K]), Huge[K] = 1)");
+    let fields = ["Huge[K]", "[SumK]", "[OfK1]"].map(|f| json!({"role": "Values", "field": f}));
+    let v = add_visual(&mut s, "tableEx", json!(fields));
+    for (dir, first) in [("desc", 59_999i64), ("asc", 0)] {
+        let sort = json!({"page": "Main", "visual": v, "field": "[SumK]", "direction": dir});
+        run(&mut s, "visual.set_sort", sort);
+        let out = tmp(&format!("huge_by_blocks_{dir}.csv"));
+        let p = json!({"visual": v, "out": out.display().to_string()});
+        crate::preview::by_blocks(|| {
+            let r = run(&mut s, "visual.export_data", p);
+            assert_eq!(
+                (&r["rows"], &r["total_rows"]),
+                (&json!(200), &json!(60_000)),
+                "{dir}: {r}"
+            );
+        });
+        let way = if first == 0 { 1 } else { -1 };
+        for (i, row) in (0i64..).zip(&read_csv(&out)[1..]) {
+            let k = (first + way * i).to_string();
+            assert_eq!(row, &[k.clone(), k, "1".into()], "{dir}: row {i}");
+        }
+    }
+    super::CSV_LIMIT.with(|c| c.set(None));
+}
+
 #[test]
 fn an_export_stops_evaluating_its_groups_at_its_time_budget() {
+    let _evaluator = crate::preview::by_evaluator();
     // a budget of no time: the first row is made, then the export stops and says so, instead of
     // evaluating every group
     let mut s = shop();

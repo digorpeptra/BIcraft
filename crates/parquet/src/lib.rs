@@ -62,7 +62,7 @@ use std::sync::{Arc, Mutex};
 
 pub use encoding::{Phys, PhysType};
 use meta::FileMeta;
-pub use typed::{ColumnValues, GAP, Tag, TextValues, Texts, Validity, plain_at};
+pub use typed::{ColumnValues, GAP, Marks, TextPart, TextValues, Texts, Validity, plain_at};
 
 /// Why a file was not read.
 #[derive(Debug, thiserror::Error)]
@@ -434,7 +434,7 @@ pub struct Reader<S> {
     /// fresh memory costs as much as reading a file the system has cached.
     chunks: Pages,
     pages: Pages,
-    tag: Option<Tag>,
+    marked: Option<(Marks, bool)>,
 }
 
 /// A column of a row group, read and ready to be decoded ([`Reader::open_column`]).
@@ -574,7 +574,7 @@ impl<S: Source> Reader<S> {
             groups,
             chunks: Pages::default(),
             pages: Pages::default(),
-            tag: None,
+            marked: None,
         })
     }
 
@@ -605,9 +605,10 @@ impl<S: Source> Reader<S> {
     }
 
     /// [`Reader::read_piece`] may give the texts of plain pages as they are in them
-    /// ([`TextValues::Pages`]), with what `tag` makes of the bytes of each.
-    pub fn tag_texts(&mut self, tag: Tag) {
-        self.tag = Some(tag);
+    /// ([`TextValues::Pages`]), with what `marked` says of their bytes; `several`: in several buffers, a long page being one
+    /// of its own, so that what it holds is not copied.
+    pub fn mark_texts(&mut self, marked: Marks, several: bool) {
+        self.marked = Some((marked, several));
     }
 
     /// The names of the columns [`Reader::open_some`] leaves unread, in schema order.
@@ -870,7 +871,7 @@ impl<S: Source> Reader<S> {
         let with = (&self.caps, (&self.chunks, &self.pages));
         let values = chunk
             .pieces
-            .read(src, leaf, rows, with, budget, (coded, self.tag));
+            .read(src, leaf, rows, with, budget, (coded, self.marked));
         values.map_err(|e| column::name_error(e, &leaf.name))
     }
 

@@ -9,7 +9,7 @@
 //!
 //! Role: measure query sql (cli)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
@@ -19,12 +19,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{BASE, BICRAFT, label, mb, rows_of, seconds};
+use super::{BASE, BICRAFT, SPREAD, composed, label, mb, rows_of, seconds, spread};
 use crate::engine_bench::{Mcp, eval_params, median, read_json, str_of, write};
 use crate::engine_unseen::sql::{self, Dialect};
 use crate::engine_unseen::{asks, build, models, path_of};
 
 /// What to measure, and with what.
+#[derive(Clone)]
 pub struct Plan {
     pub bin: PathBuf,
     pub python: PathBuf,
@@ -33,6 +34,10 @@ pub struct Plan {
     pub seed: u64,
     pub runs: usize,
     pub threads: usize,
+    /// The numbers of threads to ask with, each with the processors the engines see; none: `threads` alone.
+    pub cores: Vec<(usize, usize)>,
+    /// The processors each engine is kept on, when this process is not kept there itself.
+    pub seen: Option<usize>,
     pub only: Vec<String>,
     /// The engines BIcraft takes turns with; DuckDB is always one (it settles cut answers).
     pub rivals: Vec<Dialect>,
@@ -40,10 +45,15 @@ pub struct Plan {
     pub keep: bool,
     /// The questions of dates ([`asks::dated`]) in the place of the others.
     pub dates: bool,
+    /// The lists of rows alone.
+    pub lists: bool,
     /// An earlier `bicraft-cli`, timed beside.
     pub base: Option<PathBuf>,
     /// Bytes past which a process starts again before the next question.
     pub memory: u64,
+    /// The script that holds the rivals' data, and what the processes of the engines have in their environment.
+    pub helper: &'static str,
+    pub env: Vec<(String, String)>,
 }
 
 /// The folder of the results of the questions of dates, before the number of threads.
@@ -51,6 +61,9 @@ const DATES: &str = "dates-t";
 
 /// Columns loaded and rows warmed up for the first run of a rival.
 const FIRST: Duration = Duration::from_secs(1_800);
+
+/// Times the fastest text's trial within which another text is timed too.
+const CLOSE: f64 = 1.3;
 
 /// Relative difference of two numbers that are the same but for the rounding of doubles.
 const NEAR: f64 = 1e-9;
@@ -73,12 +86,27 @@ pub fn rivals(names: &str) -> Result<Vec<Dialect>, String> {
 }
 
 impl Plan {
+    /// A program that sees the processors of `seen` alone, the last ones.
+    fn kept(&self, program: &Path) -> Command {
+        let Some(seen) = self.seen else {
+            return Command::new(program);
+        };
+        let all = super::threads();
+        let mut c = Command::new("taskset");
+        c.arg("-c")
+            .arg(format!("{}-{}", all.saturating_sub(seen), all.saturating_sub(1)))
+            .arg(program);
+        c
+    }
+
     /// The folder of the results of a size.
-    fn results(&self, rows: u64) -> PathBuf {
-        let part = if self.dates {
-            format!("{DATES}{}", self.threads)
-        } else {
-            "unseen".into()
+    fn results(&self, rows: u64, cores: Option<(usize, usize)>) -> PathBuf {
+        let part = match cores {
+            Some((n, seen)) if n == seen => format!("cores-t{n}"),
+            Some((n, seen)) => format!("cores-t{n}-seen{seen}"),
+            None if self.lists => format!("lists-t{}", self.threads),
+            None if self.dates => format!("{DATES}{}", self.threads),
+            None => "unseen".into(),
         };
         self.work.join(part).join(format!("{rows}-{}", self.seed))
     }
@@ -89,16 +117,27 @@ impl Plan {
     }
 
     fn questions(&self, m: &models::Model) -> Vec<Question> {
-        questions(m, self.seed, self.dates)
+        let mut all = questions(m, self.seed, self.dates);
+        all.retain(|q| !self.lists || LISTS.contains(&q.kind.as_str()));
+        all
     }
 
     pub fn run(&self, rows: u64) -> Result<(), String> {
-        let out = self.results(rows);
-        std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        let mut turns: Vec<Option<(usize, usize)>> = self.cores.iter().copied().map(Some).collect();
+        if turns.is_empty() {
+            turns.push(None);
+        }
+        for cores in &turns {
+            let out = self.results(rows, *cores);
+            std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        }
         for kind in models::KINDS {
-            let file = out.join(format!("{kind}.json"));
+            // who goes first changes from a model to the next
+            turns.rotate_left(1);
+            let file = |cores| self.results(rows, cores).join(format!("{kind}.json"));
             let wanted = self.only.is_empty() || self.only.iter().any(|k| k == kind);
-            if !wanted || file.is_file() {
+            let left: Vec<_> = turns.iter().filter(|c| !file(**c).is_file()).copied().collect();
+            if !wanted || left.is_empty() {
                 continue;
             }
             let named = if self.dates { "dates" } else { "unseen" };
@@ -114,19 +153,27 @@ impl Plan {
                     let asked = self.questions(&m).len();
                     let none = json!({"kind": kind, "traits": m.traits, "error": said, "asked": asked,
                         "queries": []});
-                    write(&file, &none.to_string())?;
+                    for cores in &left {
+                        write(&file(*cores), &none.to_string())?;
+                    }
                     std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
                     continue;
                 }
             };
             let made = start.elapsed().as_secs_f64();
-            let mut measured = self.measure(&m, &dir)?;
-            measured["rows"] = json!(rows);
-            measured["build_s"] = json!(build_s);
-            measured["machine"] = super::machine();
-            measured["version"] = json!(super::command_text(&self.bin, &["--version"]));
-            let text = serde_json::to_string_pretty(&measured).map_err(|e| e.to_string())?;
-            write(&file, &text)?;
+            for cores in left {
+                let mut plan = self.clone();
+                if let Some((threads, seen)) = cores {
+                    (plan.threads, plan.seen) = (threads, Some(seen));
+                }
+                let mut measured = plan.measure(&m, &dir)?;
+                measured["rows"] = json!(rows);
+                measured["build_s"] = json!(build_s);
+                measured["machine"] = super::machine();
+                measured["version"] = json!(super::command_text(&self.bin, &["--version"]));
+                let text = serde_json::to_string_pretty(&measured).map_err(|e| e.to_string())?;
+                write(&file(cores), &text)?;
+            }
             if !self.keep {
                 std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
@@ -154,29 +201,20 @@ impl Plan {
 
     fn measure(&self, m: &models::Model, dir: &Path) -> Result<Value, String> {
         let asked = self.questions(m);
-        // the columns some query reads: the rivals load no other
-        let mut read: Vec<String> = Vec::new();
-        for t in asked.iter().flat_map(|q| q.sql.values().flatten().flatten()) {
-            let words = t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
-            let columns = words.filter(|w| w.starts_with('c') && w.contains('_'));
-            read.extend(columns.map(str::to_string));
-        }
-        read.sort_unstable();
-        read.dedup();
-        write(&dir.join("columns.json"), &json!(read).to_string())?;
+        columns_read(dir, &asked, &BTreeSet::new())?;
 
-        let mut systems = vec![System::own(self, dir, BICRAFT)?];
+        let mut systems = vec![System::own(self, dir, BICRAFT, Form::File)?];
         for d in &self.rivals {
-            systems.push(System::rival(self, dir, *d)?);
+            systems.push(System::rival(self, dir, *d, Form::Memory)?);
         }
         if self.base.is_some() {
-            systems.push(System::own(self, dir, BASE)?);
+            systems.push(System::own(self, dir, BASE, Form::File)?);
         }
         let mut all = Vec::new();
         let mut peaks: BTreeMap<&str, f64> = BTreeMap::new();
         for (i, q) in asked.iter().enumerate() {
             let mut one = json!({
-                "id": q.id, "kind": q.kind.title(), "dax": q.dax,
+                "id": q.id, "kind": q.kind, "dax": q.dax,
                 "rows_read": q.rows_read,
             });
             // a process that holds much memory gives it back between two questions, whoever's it is
@@ -188,12 +226,15 @@ impl Plan {
                 }
             }
             one["systems"] = self.question(q, i, &mut systems)?;
-            if let Some(System::Own { mcp, .. }) = systems.first_mut() {
-                one["path"] = trace(mcp, q, self.timeout)?;
+            // (a question that ended the process once would end it again)
+            let lost = one["systems"][BICRAFT].get("error").is_some();
+            if let Some(System::Own { mcp, .. }) = systems.first_mut().filter(|_| !lost) {
+                one["path"] = trace(mcp, q, self.timeout)?.unwrap_or_default();
             }
             all.push(one);
         }
         let loads: BTreeMap<&str, Option<f64>> = systems.iter().map(|s| (s.name(), s.load_s())).collect();
+        let took: BTreeMap<&str, Value> = systems.iter().map(|s| (s.name(), s.took())).collect();
         for s in &systems {
             let peak = peaks.entry(s.name()).or_default();
             *peak = peak.max(s.peak_mb().unwrap_or(0.0));
@@ -201,20 +242,28 @@ impl Plan {
         systems.into_iter().for_each(System::close);
         Ok(json!({
             "kind": m.kind, "traits": m.traits, "seed": self.seed, "queries": all, "peak_mb": peaks, "load_s": loads,
+            "threads": self.threads, "seen": self.seen, "took": took,
             "bytes": std::fs::metadata(dir.join("bench.pbix")).map_or(0, |f| f.len()),
         }))
     }
 
     /// One question: runs of each system that do not count, the answers compared, then the rounds.
+    ///
+    /// Each text of a rival runs twice first, and each answer is compared. The rounds time every text about
+    /// as fast as its fastest right one ([`CLOSE`]), and the least median counts: one lucky run
+    /// chooses nothing. The fastest of those that join before they group is timed too, whatever it takes, and
+    /// kept apart (`joined`): what the bench said before it had the others.
     fn question(&self, q: &Question, turn: usize, systems: &mut [System]) -> Result<Value, String> {
         let mut out = json!({});
-        let mut answers: Vec<Option<Value>> = Vec::new();
-        let mut chosen: Vec<usize> = Vec::new();
-        for s in systems.iter_mut() {
-            let name = s.name();
-            // two runs that do not count for everyone; where there are two texts, the faster one stays
-            let mut best: Option<(f64, usize, Value)> = None;
-            let mut tried: Vec<Value> = Vec::new();
+        // the texts to time for each system
+        let mut chosen: Vec<Vec<usize>> = Vec::new();
+        let mut own: Option<Value> = None;
+        for i in 0..systems.len() {
+            let Some(s) = systems.get_mut(i) else {
+                continue;
+            };
+            let (name, joined) = (s.name(), q.joined(s));
+            let mut tried: Vec<Tried> = Vec::new();
             for form in 0..q.forms(s) {
                 let first = s.ask(self, q, form, true)?;
                 let failed = first.get("error").or(first.get("over_s")).is_some();
@@ -223,92 +272,247 @@ impl Plan {
                 } else {
                     s.ask(self, q, form, false)?
                 };
-                let t = second["s"].as_f64().unwrap_or(f64::MAX);
-                tried.push(second["s"].clone());
-                if best.as_ref().is_none_or(|(known, ..)| t < *known) {
-                    best = Some((t, form, first));
+                let seconds = second["s"].as_f64().unwrap_or(f64::INFINITY);
+                tried.push(Tried {
+                    form,
+                    seconds,
+                    first,
+                    peak_mb: None,
+                    verdict: None,
+                });
+            }
+            if i == 0 {
+                own = tried.first().and_then(|t| t.first.get("rows").cloned());
+            } else if let Some(own) = &own {
+                for t in &mut tried {
+                    if let Some(rows) = t.first.get("rows") {
+                        t.verdict = Some(self.verdict(q, own, rows, systems.get_mut(1))?);
+                    }
                 }
             }
-            let (_, form, first) = best.ok_or("no text")?;
-            out[name]["tried_s"] = json!(tried);
-            answers.push(first.get("rows").cloned());
-            chosen.push(form);
-            for k in ["error", "over_s"] {
-                if let Some(v) = first.get(k) {
-                    out[name][k] = v.clone();
-                }
-            }
-            if let System::Rival { of, .. } = s
-                && let Some(Ok(texts)) = q.sql.get(of)
-            {
-                out[name]["sql"] = json!(texts.get(form));
-            }
+            let mut forms = best_forms(q, name, tried.iter_mut().collect(), own.as_ref(), &mut out)?;
+            let before = tried.iter().filter(|t| t.form < joined && t.right());
+            let before = before.min_by(|a, b| a.seconds.total_cmp(&b.seconds));
+            forms.extend(before.map(|t| t.form).filter(|f| !forms.contains(f)));
+            chosen.push(forms);
         }
-        let own = answers.first().cloned().flatten();
-        let truncated = |rows: &Value| rows.as_array().is_some_and(|r| r.len() >= 502);
-        for i in 1..systems.len() {
-            let (Some(own), Some(Some(rows))) = (&own, answers.get(i)) else {
-                continue;
-            };
-            let mut verdict = compared(own, rows);
-            let fixed = q.rounded();
-            if verdict == Verdict::Different && fixed && halves(own, rows) {
-                verdict = Verdict::Halves;
+        self.rounds(q, turn, systems, &chosen, &mut out, (self.runs, self.runs))?;
+        Ok(out)
+    }
+
+    /// The runs that count, each system in its turn with each of its `chosen` texts: the least median of
+    /// a system is its time. The first of `rounds` is how many every question has; more, up to the second, when
+    /// they do not settle it ([`settles`]), and every system runs again.
+    pub(super) fn rounds(
+        &self,
+        q: &Question,
+        turn: usize,
+        systems: &mut [System],
+        chosen: &[Vec<usize>],
+        out: &mut Value,
+        rounds: (usize, usize),
+    ) -> Result<(), String> {
+        let mut runs: Vec<BTreeMap<usize, Vec<f64>>> = systems.iter().map(|_| BTreeMap::new()).collect();
+        let mut used = runs.clone();
+        for round in 0..rounds.1 {
+            if round >= rounds.0 && settles(&runs) {
+                break;
             }
-            if verdict == Verdict::Different && truncated(own) && truncated(rows) {
-                // two orders of the same texts may cut the answer at other rows: each of them has to
-                // be a row of the whole one
-                let whole = |s: &mut [System], rows: &Value| match s.get_mut(1) {
-                    Some(d) => d.all_rows_of(self, q, rows, fixed),
-                    None => Ok(false),
-                };
-                if whole(systems, own)? && whole(systems, rows)? && same_values(q, own, rows) {
-                    verdict = Verdict::Cut;
-                }
-            }
-            let name = systems.get(i).map_or("", System::name);
-            out[name]["answer"] = json!(verdict.word());
-            if matches!(verdict, Verdict::Different | Verdict::Rounded | Verdict::Halves) {
-                out[name]["differs"] = difference(own, rows);
-            }
-        }
-        let mut runs: Vec<Vec<f64>> = systems.iter().map(|_| Vec::new()).collect();
-        for round in 0..self.runs {
             for step in 0..systems.len() {
                 let i = (turn + round + step) % systems.len();
                 let (Some(s), Some(times)) = (systems.get_mut(i), runs.get_mut(i)) else {
                     continue;
                 };
                 let name = s.name();
-                if out[name].get("error").is_some() || out[name].get("over_s").is_some() {
-                    continue;
-                }
-                let form = chosen.get(i).copied().unwrap_or(0);
-                let r = s.ask(self, q, form, false)?;
-                for k in ["error", "over_s"] {
-                    if let Some(v) = r.get(k) {
-                        out[name][k] = v.clone();
+                for form in chosen.get(i).into_iter().flatten() {
+                    if out[name].get("error").is_some() || out[name].get("over_s").is_some() {
+                        break;
                     }
+                    let before = s.busy();
+                    let r = s.ask(self, q, *form, false)?;
+                    if let Some(u) = used.get_mut(i) {
+                        u.entry(*form).or_default().push((s.busy() - before).max(0.0));
+                    }
+                    for k in ["error", "over_s"] {
+                        if let Some(v) = r.get(k) {
+                            out[name][k] = v.clone();
+                        }
+                    }
+                    times.entry(*form).or_default().extend(r["s"].as_f64());
                 }
-                times.extend(r["s"].as_f64());
             }
         }
-        for (s, times) in systems.iter().zip(runs) {
-            out[s.name()]["median_s"] = json!(median(&times));
-            out[s.name()]["runs_s"] = json!(times);
+        for ((s, times), used) in systems.iter().zip(runs).zip(used) {
+            let least = |under: usize| {
+                let all = times.iter().filter(|(f, _)| **f < under);
+                let all = all.filter_map(|(f, t)| Some((*f, median(t)?, t)));
+                all.min_by(|a, b| a.1.total_cmp(&b.1))
+            };
+            let best = least(usize::MAX);
+            let name = s.name();
+            out[name]["busy_s"] = json!(best.and_then(|b| used.get(&b.0)).and_then(|u| median(u)));
+            out[name]["median_s"] = json!(best.map(|b| b.1));
+            out[name]["runs_s"] = json!(best.map(|b| b.2));
+            if let System::Rival { of, .. } = s
+                && let Some(Ok(texts)) = q.sql.get(of)
+            {
+                let form = best.map_or(0, |b| b.0);
+                out[name]["sql"] = json!(texts.all.get(form));
+                out[name]["early"] = json!(form >= texts.joined);
+                out[name]["joined"] = json!(least(texts.joined).map(|b| b.1));
+                out[name]["form"] = json!(form);
+            }
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// A rival's answer beside BIcraft's; `duck` settles two answers cut at other rows.
+    pub(super) fn verdict(
+        &self,
+        q: &Question,
+        own: &Value,
+        rows: &Value,
+        duck: Option<&mut System>,
+    ) -> Result<Verdict, String> {
+        let limit = q.shown();
+        let truncated = |rows: &Value| rows.as_array().is_some_and(|r| r.len() >= limit);
+        let verdict = judged(q, own, rows);
+        let fixed = q.rounded();
+        if verdict == Verdict::Different && truncated(own) && truncated(rows) {
+            // two orders of the same texts may cut the answer at other rows: each of them has to
+            // be a row of the whole one
+            if let Some(d) = duck
+                && d.all_rows_of(self, q, own, fixed)?
+                && d.all_rows_of(self, q, rows, fixed)?
+                && same_values(q, own, rows, fixed)
+            {
+                return Ok(Verdict::Cut);
+            }
+        }
+        Ok(verdict)
     }
 }
 
-/// A drawn question in every language.
-struct Question {
-    id: String,
-    kind: asks::Kind,
-    dax: String,
+/// What two answers are to one another, before the rows of one cut elsewhere are looked for.
+fn judged(q: &Question, own: &Value, rows: &Value) -> Verdict {
+    match compared(own, rows) {
+        // (no function of a composed question is worked out to a few digits alone: such a difference is one)
+        Verdict::Rounded if !composed::numbered(&q.id) => Verdict::Rounded,
+        Verdict::Different | Verdict::Rounded if q.rounded() && halves(own, rows) => Verdict::Halves,
+        Verdict::Rounded => Verdict::Different,
+        v => v,
+    }
+}
+
+/// Times one another within which the two fastest systems are asked again.
+pub(super) const NEAR_FIRST: f64 = 1.5;
+
+/// Whether the runs of a question say who is first and by how much: the two fastest systems are far from one
+/// another, and the runs of the text that counts are alike for each system.
+fn settles(runs: &[BTreeMap<usize, Vec<f64>>]) -> bool {
+    let counts = runs.iter().filter_map(|texts| {
+        let all = texts.values().filter_map(|t| Some((median(t)?, t)));
+        all.min_by(|a, b| a.0.total_cmp(&b.0))
+    });
+    let mut counts: Vec<(f64, &Vec<f64>)> = counts.collect();
+    counts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let near = matches!(counts.as_slice(), [first, second, ..] if second.0 < NEAR_FIRST * first.0);
+    let wide = |(_, t): &(f64, &Vec<f64>)| spread(&json!({"runs_s": t})).is_some_and(|s| s > SPREAD);
+    !near && !counts.iter().any(wide)
+}
+
+/// A text a system tried.
+pub(super) struct Tried {
+    pub form: usize,
+    /// Of its second run; without end when it gave no answer.
+    pub seconds: f64,
+    /// What its first run gave.
+    pub first: Value,
+    /// The most memory its process held meanwhile, when that was looked at.
+    pub peak_mb: Option<f64>,
+    pub verdict: Option<Verdict>,
+}
+
+impl Tried {
+    /// It gave an answer, and none that differs from BIcraft's.
+    pub fn right(&self) -> bool {
+        self.seconds.is_finite() && self.verdict.is_none_or(|v| v != Verdict::Different)
+    }
+}
+
+/// The texts of a system worth timing: those about as fast as its fastest right one ([`CLOSE`]), the
+/// fastest first. What it refused, and what its answer is worth, goes into `out`.
+pub(super) fn best_forms(
+    q: &Question,
+    name: &str,
+    mut tried: Vec<&mut Tried>,
+    own: Option<&Value>,
+    out: &mut Value,
+) -> Result<Vec<usize>, String> {
+    out[name]["tried_s"] = tried.iter().map(|t| json!(t.seconds)).collect();
+    out[name]["first_s"] = tried.iter().map(|t| t.first["s"].clone()).collect();
+    tried.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
+    // two texts of one engine that do not agree: one of them is wrong, and it is said
+    if tried.iter().any(|t| t.right()) {
+        let differs = |t: &&&mut Tried| t.verdict == Some(Verdict::Different);
+        let wrong: Vec<usize> = tried.iter().filter(differs).map(|t| t.form).collect();
+        if !wrong.is_empty() {
+            eprintln!("  {}: {name}: texts {wrong:?} give another answer", q.id);
+            out[name]["wrong_texts"] = json!(wrong);
+        }
+        tried.retain(|t| t.verdict != Some(Verdict::Different));
+    }
+    let best = tried.first().ok_or("no text")?;
+    for k in ["error", "over_s"] {
+        if let Some(v) = best.first.get(k) {
+            out[name][k] = v.clone();
+        }
+    }
+    if let Some(verdict) = best.verdict {
+        out[name]["answer"] = json!(verdict.word());
+        if matches!(verdict, Verdict::Different | Verdict::Rounded | Verdict::Halves)
+            && let (Some(own), Some(rows)) = (own, best.first.get("rows"))
+        {
+            out[name]["differs"] = difference(own, rows);
+        }
+    }
+    let close = |t: &&&mut Tried| t.seconds.is_finite() && t.seconds <= CLOSE * best.seconds;
+    Ok(tried.iter().filter(close).map(|t| t.form).collect())
+}
+
+/// The columns some question reads and those of `needed`, by their names in SQL, in `dir/columns.json`: the
+/// engines load no other.
+pub(super) fn columns_read(
+    dir: &Path,
+    asked: &[Question],
+    needed: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    let texts = asked.iter().flat_map(|q| q.sql.values().flatten());
+    let mut words: BTreeSet<&str> = BTreeSet::new();
+    for t in texts.flat_map(|t| &t.all) {
+        words.extend(t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')));
+    }
+    let tables = read_json(&dir.join("tables.json"))?;
+    let columns = tables.as_array().into_iter().flatten();
+    let columns = columns.flat_map(|t| t["columns"].as_array().into_iter().flatten());
+    let read: Vec<String> = columns
+        .map(|c| str_of(c, "name"))
+        .filter(|n| words.contains(n) || needed.contains(*n))
+        .map(str::to_string)
+        .collect();
+    write(&dir.join("columns.json"), &json!(read).to_string())?;
+    Ok(read)
+}
+
+/// A question in every language.
+pub(super) struct Question {
+    pub id: String,
+    /// What it asks, in a few words.
+    pub kind: String,
+    pub dax: String,
     /// The texts to try for each rival, or why there is none.
-    sql: BTreeMap<Dialect, Result<Vec<String>, String>>,
-    rows_read: u64,
+    pub sql: BTreeMap<Dialect, Result<sql::Forms, String>>,
+    pub rows_read: u64,
 }
 
 impl Question {
@@ -318,15 +522,36 @@ impl Question {
             .get(&Dialect::DuckDb)?
             .as_ref()
             .ok()?
+            .all
             .first()
             .map(String::as_str)
     }
 
+    /// The rows its answer is cut at.
+    fn shown(&self) -> usize {
+        let last = self.asked().and_then(|t| t.rsplit(" LIMIT ").next());
+        last.and_then(|n| n.trim().parse().ok()).unwrap_or(usize::MAX)
+    }
+
     /// How many texts a system has to choose from.
-    fn forms(&self, s: &System) -> usize {
+    pub fn forms(&self, s: &System) -> usize {
         match s {
             System::Own { .. } => 1,
-            System::Rival { of, .. } => self.sql.get(of).map_or(1, |t| t.as_ref().map_or(1, Vec::len)),
+            System::Rival { of, .. } => self
+                .sql
+                .get(of)
+                .map_or(1, |t| t.as_ref().map_or(1, |t| t.all.len())),
+        }
+    }
+
+    /// How many of them join before they group.
+    fn joined(&self, s: &System) -> usize {
+        match s {
+            System::Own { .. } => 1,
+            System::Rival { of, .. } => match self.sql.get(of) {
+                Some(Ok(t)) => t.joined,
+                _ => 1,
+            },
         }
     }
 
@@ -336,7 +561,7 @@ impl Question {
     }
 }
 
-fn questions(m: &models::Model, seed: u64, dates: bool) -> Vec<Question> {
+pub(super) fn questions(m: &models::Model, seed: u64, dates: bool) -> Vec<Question> {
     let drawn = if dates {
         asks::dated(m.kind, &m.views, seed)
     } else {
@@ -347,7 +572,7 @@ fn questions(m: &models::Model, seed: u64, dates: bool) -> Vec<Question> {
         let texts = Dialect::ALL.iter().map(|d| (*d, sql::texts(m, *at, a, *d)));
         Some(Question {
             id: format!("{} {:02}", m.kind, i + 1),
-            kind: a.kind,
+            kind: a.kind.title().to_string(),
             dax: asks::text(a, v),
             sql: texts.collect(),
             rows_read: asks::rows_read(a, v),
@@ -360,35 +585,60 @@ fn questions(m: &models::Model, seed: u64, dates: bool) -> Vec<Question> {
 // The systems
 // ---------------------------------------------------------------------------------------------
 
+/// Where a process has its data from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Form {
+    /// The Parquet files, read into its own form, which it keeps from a question to the next.
+    Memory,
+    /// Its own file, opened as it is; the Parquet files, read by each question, when it has none.
+    File,
+    /// The Parquet files, read by each question, whether it has a file of its own or not.
+    Parquet,
+}
+
 /// A process that holds the data.
-enum System {
+pub(super) enum System {
     Own {
         name: &'static str,
         mcp: Mcp,
-        pbix: PathBuf,
+        dir: PathBuf,
+        form: Form,
+        load_s: f64,
     },
     Rival {
         of: Dialect,
         process: Rival,
         dir: PathBuf,
+        form: Form,
     },
 }
 
-struct Rival {
+pub(super) struct Rival {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<String>,
     peak_mb: Option<f64>,
     load_s: Option<f64>,
+    /// The threads the engine says it has, and the processors it sees.
+    took: Value,
 }
 
 impl Rival {
-    fn start(plan: &Plan, dir: &Path, of: Dialect) -> Result<Rival, String> {
-        let mut c = Command::new(&plan.python);
-        c.arg(plan.scripts.join("unseen.py"))
+    fn start(plan: &Plan, dir: &Path, of: Dialect, form: Form) -> Result<Rival, String> {
+        let mut c = plan.kept(&plan.python);
+        c.envs(plan.env.iter().map(|(k, v)| (k, v)));
+        c.arg(plan.scripts.join(plan.helper))
             .args(["serve", of.name()])
             .arg(dir);
+        match form {
+            Form::File => c.arg("again"),
+            Form::Parquet => c.arg("parquet"),
+            Form::Memory => &mut c,
+        };
         c.env("BENCH_THREADS", plan.threads.to_string());
+        // (DuckDB writes what does not fit in the memory beside where it was started, and leaves it there
+        // when it is ended)
+        c.current_dir(dir);
         let c = c.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = c.spawn().map_err(|e| format!("{}: {e}", of.name()))?;
         let stdin = child.stdin.take().ok_or("no input")?;
@@ -407,10 +657,12 @@ impl Rival {
             lines,
             peak_mb: None,
             load_s: None,
+            took: Value::Null,
         };
         let loaded = rival.answer(FIRST)?;
         let loaded = loaded.ok_or_else(|| format!("{}: loading took too long", of.name()))?;
         rival.load_s = loaded["load_s"].as_f64();
+        rival.took = loaded["took"].clone();
         Ok(rival)
     }
 
@@ -441,25 +693,28 @@ impl Rival {
 }
 
 impl System {
-    fn own(plan: &Plan, dir: &Path, name: &'static str) -> Result<System, String> {
-        let pbix = dir.join("bench.pbix");
+    pub fn own(plan: &Plan, dir: &Path, name: &'static str, form: Form) -> Result<System, String> {
+        let (mcp, load_s) = opened(plan, dir, name, form)?;
         Ok(System::Own {
             name,
-            mcp: opened(plan, &pbix, name)?,
-            pbix,
+            mcp,
+            dir: dir.to_path_buf(),
+            form,
+            load_s,
         })
     }
 
-    fn rival(plan: &Plan, dir: &Path, of: Dialect) -> Result<System, String> {
-        let process = Rival::start(plan, dir, of)?;
+    pub fn rival(plan: &Plan, dir: &Path, of: Dialect, form: Form) -> Result<System, String> {
+        let process = Rival::start(plan, dir, of, form)?;
         Ok(System::Rival {
             of,
             process,
             dir: dir.to_path_buf(),
+            form,
         })
     }
 
-    fn name(&self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             System::Own { name, .. } => name,
             System::Rival { of, .. } => of.name(),
@@ -473,22 +728,70 @@ impl System {
         }
     }
 
-    /// Seconds from its file to the data in memory; BIcraft reads each column when a query first
-    /// asks for it.
-    fn load_s(&self) -> Option<f64> {
+    /// Seconds from the files to its data; BIcraft reads each column of its own file when a query first asks
+    /// for it.
+    pub fn load_s(&self) -> Option<f64> {
         match self {
-            System::Own { .. } => None,
+            System::Own { load_s, form, .. } => (*form != Form::File).then_some(*load_s),
             System::Rival { process, .. } => process.load_s,
         }
     }
 
-    /// Bytes it holds now.
-    fn holds(&self) -> Option<u64> {
-        let pid = match self {
+    pub fn pid(&self) -> u32 {
+        match self {
             System::Own { mcp, .. } => mcp.pid(),
             System::Rival { process, .. } => process.child.id(),
-        };
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        }
+    }
+
+    /// A file of each of its threads, of those /proc shows.
+    fn of_threads(&self, file: &str) -> Vec<String> {
+        let tasks = std::fs::read_dir(format!("/proc/{}/task", self.pid()));
+        let tasks = tasks.into_iter().flatten().flatten();
+        tasks
+            .filter_map(|t| std::fs::read_to_string(t.path().join(file)).ok())
+            .collect()
+    }
+
+    /// Seconds of processor its living threads have used.
+    fn busy(&self) -> f64 {
+        let ns = |t: &String| t.split_whitespace().next()?.parse::<f64>().ok();
+        self.of_threads("schedstat").iter().filter_map(ns).sum::<f64>() / 1e9
+    }
+
+    /// Waits until it works no more by itself, so that no other engine is timed beside what it goes on with
+    /// (thirty seconds at most); the seconds of processor that took.
+    pub fn rested(&self) -> f64 {
+        let begun = self.busy();
+        let (mut last, mut still) = (begun, 0);
+        for _ in 0..300 {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = self.busy();
+            still = if now - last < 0.005 { still + 1 } else { 0 };
+            last = now;
+            if still >= 5 {
+                break;
+            }
+        }
+        (last - begun).max(0.0)
+    }
+
+    /// The threads it has: what a rival says, the workers of BIcraft's scans and the thread that starts
+    /// a scan (Linux cuts a name after 15 letters).
+    pub fn took(&self) -> Value {
+        match self {
+            System::Rival { process, .. } => process.took.clone(),
+            System::Own { .. } => {
+                let names = self.of_threads("comm");
+                let workers = names.iter().filter(|n| n.starts_with("bicraft-scan-0")).count();
+                json!({"threads": workers.saturating_add(1), "all": names.len()})
+            }
+        }
+    }
+
+    /// Bytes it holds now.
+    pub fn holds(&self) -> Option<u64> {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.pid())).ok()?;
         let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
         line.split_whitespace()
             .next()?
@@ -497,19 +800,21 @@ impl System {
             .checked_mul(1024)
     }
 
-    fn restart(&mut self, plan: &Plan, dir: &Path) -> Result<(), String> {
+    pub fn restart(&mut self, plan: &Plan, dir: &Path) -> Result<(), String> {
         let new = match self {
-            System::Own { name, .. } => System::own(plan, dir, name)?,
-            System::Rival { of, process, .. } => {
+            System::Own { name, form, .. } => System::own(plan, dir, name, *form)?,
+            System::Rival {
+                of, process, form, ..
+            } => {
                 process.stop();
-                System::rival(plan, dir, *of)?
+                System::rival(plan, dir, *of, *form)?
             }
         };
         std::mem::replace(self, new).close();
         Ok(())
     }
 
-    fn close(self) {
+    pub fn close(self) {
         match self {
             System::Own { mcp, .. } => mcp.close(),
             System::Rival { mut process, .. } => process.stop(),
@@ -517,9 +822,11 @@ impl System {
     }
 
     /// One run: its seconds `s`, with its `rows` when asked; `over_s` when it was stopped, `error`.
-    fn ask(&mut self, plan: &Plan, q: &Question, form: usize, rows: bool) -> Result<Value, String> {
+    pub fn ask(&mut self, plan: &Plan, q: &Question, form: usize, rows: bool) -> Result<Value, String> {
         match self {
-            System::Own { name, mcp, pbix } => {
+            System::Own {
+                name, mcp, dir, form, ..
+            } => {
                 let run = |mcp: &mut Mcp| -> Result<(f64, Result<Value, String>), String> {
                     mcp.command("dax.clear_cache", json!({}))?.1?;
                     let ms = u64::try_from(plan.timeout.as_millis()).unwrap_or(u64::MAX);
@@ -536,14 +843,19 @@ impl System {
                     Ok((s, Err(e))) if e.contains("more than its budget") => json!({"over_s": s}),
                     Ok((_, Err(e))) => json!({"error": e}),
                     Err(e) => {
-                        *mcp = opened(plan, pbix, name)?;
+                        *mcp = opened(plan, dir, name, *form)?.0;
                         json!({"error": format!("the engine stopped: {e}")})
                     }
                 })
             }
-            System::Rival { of, process, dir } => {
+            System::Rival {
+                of,
+                process,
+                dir,
+                form: from,
+            } => {
                 let text = match q.sql.get(of) {
-                    Some(Ok(t)) => t.get(form).ok_or("no such text")?,
+                    Some(Ok(t)) => t.all.get(form).ok_or("no such text")?,
                     Some(Err(e)) => return Ok(json!({"error": format!("no text: {e}")})),
                     None => return Ok(json!({"error": "no text"})),
                 };
@@ -559,7 +871,7 @@ impl System {
                     other => {
                         // no library stops a query in all its forms: the process starts again
                         process.stop();
-                        *process = Rival::start(plan, dir, *of)?;
+                        *process = Rival::start(plan, dir, *of, *from)?;
                         match other {
                             Ok(_) => json!({"over_s": plan.timeout.as_secs_f64()}),
                             Err(e) => json!({"error": e}),
@@ -568,6 +880,26 @@ impl System {
                 })
             }
         }
+    }
+
+    /// Seconds of BIcraft's answer to a question, no cache emptied first.
+    pub fn ask_once(&mut self, plan: &Plan, q: &Question) -> Option<f64> {
+        let System::Own { mcp, .. } = self else {
+            return None;
+        };
+        let ms = u64::try_from(plan.timeout.as_millis()).unwrap_or(u64::MAX);
+        let (s, said) = mcp.command("dax.evaluate", eval_params(&q.dax, ms)).ok()?;
+        said.is_ok().then_some(s)
+    }
+
+    /// BIcraft's answer to a question and its seconds, no cache emptied first: data that are in no file yet stay loaded.
+    pub fn answer_once(&mut self, plan: &Plan, q: &Question) -> Result<Value, String> {
+        let System::Own { mcp, .. } = self else {
+            return Err("only BIcraft is asked so".into());
+        };
+        let ms = u64::try_from(plan.timeout.as_millis()).unwrap_or(u64::MAX);
+        let (s, said) = mcp.command("dax.evaluate", eval_params(&q.dax, ms))?;
+        Ok(json!({"s": s, "rows": folded(rows_of(&said?))}))
     }
 
     /// Whether every one of `rows` is in the answer that shows them all (DuckDB's), a few of them but
@@ -594,26 +926,81 @@ impl System {
     }
 }
 
-fn opened(plan: &Plan, pbix: &Path, name: &str) -> Result<Mcp, String> {
+/// A session with the model of `dir`, and what it took from its files. The start of the process is in
+/// nobody's time.
+fn opened(plan: &Plan, dir: &Path, name: &str, form: Form) -> Result<(Mcp, f64), String> {
     let earlier = plan.base.as_ref().filter(|_| name == BASE);
-    let env = [("BICRAFT_SCAN_THREADS", plan.threads.to_string())];
-    let mut m = Mcp::start_with(earlier.unwrap_or(&plan.bin), false, &env)?;
-    let (_, opened) = m.command("file.open", json!({"path": pbix.display().to_string()}))?;
-    opened.map_err(|e| format!("file.open: {e}"))?;
-    Ok(m)
+    let env = [
+        ("BICRAFT_SCAN_THREADS", plan.threads.to_string()),
+        // (a table another session kept on the disk is not a load of the files)
+        ("BICRAFT_TABLE_CACHE", "off".to_string()),
+    ];
+    let mut program = plan.kept(earlier.unwrap_or(&plan.bin));
+    program.envs(plan.env.iter().map(|(k, v)| (k, v)));
+    let mut m = Mcp::start_as(program, false, &env)?;
+    let t = Instant::now();
+    if form == Form::File {
+        let path = dir.join("bench.pbix").display().to_string();
+        m.command("file.open", json!({"path": path}))?
+            .1
+            .map_err(|e| format!("file.open: {e}"))?;
+    } else {
+        let commands = read_json(&dir.join("load.json"))?;
+        run_commands(&mut m, commands.as_array().map_or(&[], Vec::as_slice))?;
+        let every = every_table(dir)?;
+        m.command("dax.evaluate", eval_params(&every, 600_000))?
+            .1
+            .map_err(|e| format!("reading the tables: {e}"))?;
+    }
+    Ok((m, t.elapsed().as_secs_f64()))
+}
+
+pub(super) fn run_commands(m: &mut Mcp, commands: &[Value]) -> Result<(), String> {
+    for c in commands {
+        let id = str_of(c, "command");
+        let said = m.command(id, c["params"].clone())?.1;
+        said.map_err(|e| format!("{id}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// A query that counts the rows of each table: the first one about a table never saved makes all of its columns
+/// ready, their dictionaries too.
+fn every_table(dir: &Path) -> Result<String, String> {
+    let tables = read_json(&dir.join("tables.json"))?;
+    let read = read_json(&dir.join("columns.json"))?;
+    let read: BTreeSet<&str> = read
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut asked = Vec::new();
+    for t in tables.as_array().into_iter().flatten() {
+        let mut columns = t["columns"].as_array().into_iter().flatten();
+        // (a table none of whose columns is read is not loaded)
+        let Some(c) = columns.find(|c| read.contains(str_of(c, "name"))) else {
+            continue;
+        };
+        let table = match str_of(c, "dax") {
+            "" => str_of(t, "title").to_string(),
+            field => field
+                .rsplit_once('[')
+                .map_or(field, |(table, _)| table)
+                .to_string(),
+        };
+        asked.push(format!("\"{}\", COUNTROWS({table})", str_of(t, "name")));
+    }
+    Ok(format!("EVALUATE ROW({})", asked.join(", ")))
 }
 
 /// How BIcraft's engine answered, from its trace.
-fn trace(mcp: &mut Mcp, q: &Question, timeout: Duration) -> Result<Value, String> {
+pub(super) fn trace(mcp: &mut Mcp, q: &Question, timeout: Duration) -> Result<Option<Value>, String> {
     mcp.command("dax.clear_cache", json!({}))?.1?;
     let mut asked = eval_params(&q.dax, u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
     asked["detail"] = json!(true);
     let said = mcp.command("dax.evaluate", asked)?.1.ok();
-    Ok(said
-        .as_ref()
-        .and_then(|v| v.get("detail"))
-        .map(path_of)
-        .unwrap_or_default())
+    Ok(said.as_ref().and_then(|v| v.get("detail")).map(path_of))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -622,7 +1009,7 @@ fn trace(mcp: &mut Mcp, q: &Question, timeout: Duration) -> Result<Value, String
 
 /// A rival's answer beside BIcraft's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
+pub(super) enum Verdict {
     Same,
     /// The same rows, those of nearly equal values in another order.
     Ties,
@@ -656,7 +1043,7 @@ fn keys_of(text: &str) -> usize {
 }
 
 /// The engine holds texts that differ only by the case of ASCII letters as one value (en-US).
-fn folded(mut rows: Value) -> Value {
+pub(super) fn folded(mut rows: Value) -> Value {
     for cell in rows.as_array_mut().into_iter().flatten() {
         for v in cell.as_array_mut().into_iter().flatten() {
             if let Value::String(s) = v
@@ -695,7 +1082,7 @@ fn cells_agree(a: &Value, b: &Value, near: f64) -> bool {
     }
 }
 
-fn compared(own: &Value, other: &Value) -> Verdict {
+pub(super) fn compared(own: &Value, other: &Value) -> Verdict {
     match within(own, other, NEAR) {
         Verdict::Different if within(own, other, ROUNDED) != Verdict::Different => Verdict::Rounded,
         v => v,
@@ -707,8 +1094,28 @@ fn most(exact: usize, of: usize) -> bool {
     exact.saturating_mul(4) >= of.saturating_mul(3)
 }
 
-/// Whether every row agrees to the last of four decimals, and most of them wholly.
+/// The rows of an answer by their texts and whole numbers: a sum's last digits decide nothing.
+fn by_keys(rows: &mut [Vec<Value>]) {
+    let of = |v: &Value| match v.as_f64() {
+        Some(x) if x.fract() != 0.0 || x.abs() > 1e15 => String::new(),
+        _ => v.to_string().trim_end_matches(".0").to_string(),
+    };
+    rows.sort_by_cached_key(|row| row.iter().map(of).collect::<Vec<String>>());
+}
+
+/// Whether every row agrees to the last of four decimals, and most of them wholly, in the order of either
+/// answer or by their keys (two engines may order the same texts otherwise).
 fn halves(own: &Value, other: &Value) -> bool {
+    let sorted = |v: &Value| {
+        let rows = v.as_array().into_iter().flatten();
+        let mut rows: Vec<Vec<Value>> = rows.map(|r| r.as_array().cloned().unwrap_or_default()).collect();
+        by_keys(&mut rows);
+        json!(rows)
+    };
+    halves_in_order(own, other) || halves_in_order(&sorted(own), &sorted(other))
+}
+
+fn halves_in_order(own: &Value, other: &Value) -> bool {
     let near: Vec<f64> = widest(own).into_iter().map(|w| w * NEAR).collect();
     let (Some(a), Some(b)) = (own.as_array(), other.as_array()) else {
         return false;
@@ -747,16 +1154,8 @@ fn within(own: &Value, other: &Value, near: f64) -> Verdict {
     if agree(&a, &b) {
         return Verdict::Same;
     }
-    // by their texts and whole numbers first: a sum's last digits decide nothing
-    let key = |row: &Vec<Value>| {
-        let of = |v: &Value| match v.as_f64() {
-            Some(x) if x.fract() != 0.0 || x.abs() > 1e15 => String::new(),
-            _ => v.to_string().trim_end_matches(".0").to_string(),
-        };
-        row.iter().map(of).collect::<Vec<String>>()
-    };
-    a.sort_by_cached_key(key);
-    b.sort_by_cached_key(key);
+    by_keys(&mut a);
+    by_keys(&mut b);
     if agree(&a, &b) {
         Verdict::Ties
     } else {
@@ -764,8 +1163,9 @@ fn within(own: &Value, other: &Value, near: f64) -> Verdict {
     }
 }
 
-/// Whether a table in the order of its first value shows the same values in both answers.
-fn same_values(q: &Question, own: &Value, other: &Value) -> bool {
+/// Whether a table in the order of its first value shows the same values in both answers, but for a half where
+/// they are `fixed` decimals.
+fn same_values(q: &Question, own: &Value, other: &Value, fixed: bool) -> bool {
     let Some(text) = q.asked() else {
         return false;
     };
@@ -782,6 +1182,7 @@ fn same_values(q: &Question, own: &Value, other: &Value) -> bool {
     };
     let (a, b) = (values(own), values(other));
     let near = a.iter().fold(0.0, |m: f64, x| m.max(x.abs())) * NEAR;
+    let near = if fixed { near.max(HALF) } else { near };
     a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= near)
 }
 
@@ -803,12 +1204,19 @@ fn difference(own: &Value, other: &Value) -> Value {
 // The report
 // ---------------------------------------------------------------------------------------------
 
+/// The kinds of drawn questions that list rows of the facts.
+pub(super) const LISTS: [&str; 3] = [
+    asks::Kind::TopRows.title(),
+    asks::Kind::TopRowsOf.title(),
+    asks::Kind::RowsOver.title(),
+];
+
 /// The questions an import can prepare: totals of whole columns, from the statistics of their segments,
 /// and how many values a column has, from its dictionary.
 const PREPARED: [&str; 2] = [asks::Kind::Card.title(), asks::Kind::Distinct.title()];
 
 /// Two times this near are level.
-const LEVEL: f64 = 1.1;
+pub(super) const LEVEL: f64 = 1.1;
 
 /// A question's times: BIcraft's, and each rival's that counts.
 struct Line {
@@ -817,6 +1225,8 @@ struct Line {
     own: f64,
     own_runs: String,
     rivals: BTreeMap<String, f64>,
+    /// The same with the best text that joins before it groups.
+    before: BTreeMap<String, f64>,
     /// The shortest and longest runs of a rival, or why it has no time that counts.
     without: BTreeMap<String, String>,
     /// BIcraft read no row: its answer was prepared with the column ([`PREPARED`]).
@@ -836,7 +1246,7 @@ impl Line {
             }
         };
         let own = &q["systems"][BICRAFT];
-        let (mut rivals, mut without) = (BTreeMap::new(), BTreeMap::new());
+        let (mut rivals, mut before, mut without) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         for d in Dialect::ALL {
             let v = &q["systems"][d.name()];
             if v.is_null() {
@@ -850,6 +1260,7 @@ impl Line {
                 e.chars().take(90).collect()
             } else if let Some(t) = time(v) {
                 rivals.insert(d.name().to_string(), t);
+                before.insert(d.name().to_string(), v["joined"].as_f64().unwrap_or(t));
                 if t.is_finite() {
                     let _ = without.insert(d.name().to_string(), range(v));
                 }
@@ -878,6 +1289,7 @@ impl Line {
             own: time(own)?,
             own_runs: range(own),
             rivals,
+            before,
             without,
             kept: PREPARED.contains(&str_of(q, "kind")) && path["rows_scanned"].as_f64() == Some(0.0),
             way,
@@ -909,7 +1321,7 @@ fn range(v: &Value) -> String {
     }
 }
 
-fn time_text(s: f64) -> String {
+pub(super) fn time_text(s: f64) -> String {
     if s.is_infinite() {
         "stopped or refused".into()
     } else if s < 0.01 {
@@ -971,6 +1383,51 @@ fn standing(md: &mut String, what: &str, lines: &[&Line]) {
         median(&factors).unwrap_or(f64::NAN),
         mean,
     );
+}
+
+/// The seconds of all the questions that everyone answered alike, with each rival's best text and with its
+/// best one that joins before it groups: what grouping first is worth to it, and what BIcraft's lead
+/// owes to a bench that would not try it.
+fn totals(md: &mut String, lines: &[&Line]) {
+    let alike: Vec<&&Line> = lines
+        .iter()
+        .filter(|l| l.own.is_finite() && l.without.keys().all(|n| l.rivals.contains_key(n)))
+        .filter(|l| l.rivals.values().all(|t| t.is_finite()))
+        .collect();
+    let _ = writeln!(
+        md,
+        "\nThe {} questions that every engine asked answered alike, medians added up:\n\n\
+         | | Every text tried | Joined before grouped alone | Grouped first is the faster one | \
+         BIcraft ahead | ×2 and more | the same two, joined first alone |\n|---|---:|---:|---:|---:|---:|---:|",
+        alike.len()
+    );
+    let sum = |of: &dyn Fn(&Line) -> f64| time_text(alike.iter().map(|l| of(l)).sum());
+    let _ = writeln!(md, "| BIcraft | {} | – | – | – | – | – |", sum(&|l| l.own));
+    let least = |of: &BTreeMap<String, f64>| of.values().copied().fold(f64::INFINITY, f64::min);
+    let mut line = |name: &str, now: &dyn Fn(&Line) -> f64, then: &dyn Fn(&Line) -> f64| {
+        let ahead =
+            |of: &dyn Fn(&Line) -> f64, times: f64| alike.iter().filter(|l| l.own * times <= of(l)).count();
+        let _ = writeln!(
+            md,
+            "| {name} | {} | {} | {} | {} | {} | {} and {} |",
+            sum(now),
+            sum(then),
+            alike.iter().filter(|l| now(l) < then(l)).count(),
+            ahead(now, 1.0),
+            ahead(now, 2.0),
+            ahead(then, 1.0),
+            ahead(then, 2.0),
+        );
+    };
+    for d in Dialect::ALL {
+        if alike.iter().any(|l| l.rivals.contains_key(d.name())) {
+            let of = |m: &BTreeMap<String, f64>| m.get(d.name()).copied().unwrap_or(0.0);
+            line(label(d.name()), &|l| of(&l.rivals), &|l| of(&l.before));
+        }
+    }
+    line("The fastest of them", &|l| least(&l.rivals), &|l| {
+        least(&l.before)
+    });
 }
 
 fn listed(md: &mut String, lines: &[&Line]) {
@@ -1044,7 +1501,7 @@ fn costs(md: &mut String, models: &[Value]) {
 }
 
 /// The tables of one size and seed.
-fn report_of(title: &str, models: &[Value]) -> String {
+pub(super) fn report_of(title: &str, models: &[Value]) -> String {
     let queries = models
         .iter()
         .flat_map(|m| m["queries"].as_array().into_iter().flatten());
@@ -1086,6 +1543,7 @@ fn report_of(title: &str, models: &[Value]) -> String {
             its.get(..tenth).unwrap_or(&its),
         );
     }
+    totals(&mut md, &every);
     let kept: Vec<&str> = all.iter().filter(|l| l.kept).map(|l| l.id.as_str()).collect();
     if !kept.is_empty() {
         let _ = writeln!(
@@ -1116,7 +1574,10 @@ fn report_of(title: &str, models: &[Value]) -> String {
     );
     let mut kinds: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     for l in &all {
-        kinds.entry(&l.kind).or_default().extend(l.factor());
+        // (a composed question counts under each of its pieces)
+        for kind in l.kind.split("; ") {
+            kinds.entry(kind).or_default().extend(l.factor());
+        }
     }
     for (kind, f) in kinds {
         let first = f.iter().filter(|f| **f <= 1.0).count();
@@ -1128,7 +1589,10 @@ fn report_of(title: &str, models: &[Value]) -> String {
             median(&f).unwrap_or(f64::NAN)
         );
     }
-    costs(&mut md, models);
+    // (a set measured whole has a table of its own for that)
+    if models.iter().any(|m| m.get("loading").is_none()) {
+        costs(&mut md, models);
+    }
     let mut answers: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut notes = String::new();
     for m in models {
@@ -1346,6 +1810,23 @@ mod tests {
     }
 
     #[test]
+    fn a_question_is_asked_again_while_who_is_first_is_not_sure() {
+        let of = |texts: &[&[f64]]| -> BTreeMap<usize, Vec<f64>> {
+            texts.iter().map(|t| t.to_vec()).enumerate().collect()
+        };
+        assert!(settles(&[
+            of(&[&[1.0, 1.05]]),
+            of(&[&[2.0, 2.0]]),
+            of(&[&[2.1, 2.1]])
+        ]));
+        // the second is near the first; or the runs of one differ, first or not
+        assert!(!settles(&[of(&[&[1.0, 1.0]]), of(&[&[1.4, 1.4]])]));
+        assert!(!settles(&[of(&[&[1.0, 1.0]]), of(&[&[3.0, 4.0]])]));
+        // a text that does not count may vary
+        assert!(settles(&[of(&[&[1.0, 1.0]]), of(&[&[3.0, 5.0], &[2.0, 2.0]])]));
+    }
+
+    #[test]
     fn a_half_on_a_few_rows_is_a_rounding_and_on_many_an_error() {
         let rows = |low: usize| {
             let row = |i: usize| json!([i, if i < low { 0.1812 } else { 0.1813 }]);
@@ -1353,6 +1834,47 @@ mod tests {
         };
         assert!(halves(&rows(0), &rows(2)));
         assert!(!halves(&rows(0), &rows(9)));
+        // two engines may order the same texts otherwise
+        let mut turned = rows(2);
+        if let Value::Array(rows) = &mut turned {
+            rows.reverse();
+        }
+        assert!(halves(&rows(0), &turned));
+    }
+
+    /// The sixth digit of a composed question is an error, but for a half of a fixed decimal; that of a percentile
+    /// is an engine's way.
+    #[test]
+    fn a_composed_question_is_not_the_same_to_five_digits() {
+        let asked = |id: &str, sql: &str| Question {
+            id: id.into(),
+            kind: String::new(),
+            dax: String::new(),
+            sql: BTreeMap::from([(
+                Dialect::DuckDb,
+                Ok(sql::Forms {
+                    all: vec![format!(
+                        "SELECT k AS g0, {sql} AS a0 FROM t ORDER BY a0 DESC LIMIT 4"
+                    )],
+                    joined: 1,
+                }),
+            )]),
+            rows_read: 1,
+        };
+        let rows = |x: f64| json!([["a", 90.5], ["b", 80.25], ["c", 70.0], ["d", x]]);
+        let (own, far, half) = (rows(8.187_5), rows(8.188_1), rows(8.187_4));
+        let (sum, mean) = ("SUM(x)", "ROUND(AVG(x), 4)");
+        assert_eq!(judged(&asked("m 07", sum), &own, &far), Verdict::Rounded);
+        assert_eq!(judged(&asked("m C07", sum), &own, &far), Verdict::Different);
+        assert_eq!(judged(&asked("m C07", mean), &own, &far), Verdict::Different);
+        assert_eq!(judged(&asked("m C07", mean), &own, &half), Verdict::Halves);
+        // the values a table is ordered by, where two texts are cut at other rows
+        let q = asked("m C07", mean);
+        let (one, other) = (
+            json!([["a", 0.5], ["b", 0.187_5]]),
+            json!([["a", 0.5], ["c", 0.187_4]]),
+        );
+        assert!(same_values(&q, &one, &other, true) && !same_values(&q, &one, &other, false));
     }
 
     fn question(id: &str, own: f64, others: [Value; 3]) -> Value {
@@ -1381,6 +1903,23 @@ mod tests {
         let md = report_of("t", &[json!({"queries": [q]})]);
         assert!(
             md.contains("not implemented") && md.contains("another answer"),
+            "{md}"
+        );
+    }
+
+    /// What grouping first is worth to a rival: both sums are said, and who is ahead by each.
+    #[test]
+    fn the_totals_say_what_the_better_text_changes() {
+        let same = |t: f64, joined: f64| json!({"median_s": t, "joined": joined, "answer": "same"});
+        let q = question("a", 1.0, [same(0.5, 1.5), same(4.0, 4.0), same(5.0, 9.0)]);
+        let lost = question(
+            "b",
+            1.0,
+            [json!({"answer": "different"}), same(7.0, 7.0), same(7.0, 7.0)],
+        );
+        let md = report_of("t", &[json!({"queries": [q, lost]})]);
+        assert!(
+            md.contains("| DuckDB | 500.0 ms | 1.50 s | 1 | 0 | 0 | 1 and 0 |"),
             "{md}"
         );
     }

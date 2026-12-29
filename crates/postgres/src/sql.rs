@@ -519,7 +519,9 @@ pub const OBJECTS: &str = "SELECT n.nspname, c.relname, c.relkind::text, \
      (SELECT string_agg(a.attnum::text, ',') FROM pg_catalog.pg_attribute AS a \
      WHERE a.attrelid = c.oid AND a.attnum > 0 AND a.attcollation = ANY (ARRAY(\
      SELECT d.oid FROM pg_catalog.pg_collation AS d \
-     WHERE to_jsonb(d) ->> 'collisdeterministic' = 'false'))) END \
+     WHERE to_jsonb(d) ->> 'collisdeterministic' = 'false'))) END, \
+     CASE WHEN c.relkind IN ('r', 'm') AND NOT c.relhassubclass AND current_setting('server_version_num')::int >= 140000 \
+     AND (SELECT a.amname FROM pg_catalog.pg_am AS a WHERE a.oid = c.relam) = 'heap' THEN c.relpages END \
      FROM pg_catalog.pg_class AS c \
      JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace \
      WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT c.relispartition \

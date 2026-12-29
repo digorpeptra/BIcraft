@@ -13,6 +13,7 @@ use crate::{
     BLOCK, Col, Histogram, Key, Plan, Ranged, Scratch, Selection, Sink, Sums, configured_threads, fold, join,
     list_rows, morsels, per_worker, pool, scan_groups_range, scan_groups_within, threads_for, too_small,
 };
+use bicraft_env::seams::Seam;
 
 /// A row without a value: the zero a sum does not see. A value of -0 is held as 0.
 const BLANK: f64 = -0.0;
@@ -33,13 +34,16 @@ enum Held {
 }
 
 impl RealValues {
+    /// What a row without a number holds.
+    pub const NONE: f64 = BLANK;
+
     /// The grid of a column of `rows` rows whose values are `by_code` (`None`: a blank), when the sum of all of
     /// them holds on it.
     pub fn grid(by_code: &[Option<f64>], rows: usize) -> Option<Grid> {
-        const SHARE: usize = 1 << 14;
-        let shares = pool::map(by_code.len().div_ceil(SHARE), |i| {
-            let from = i.saturating_mul(SHARE);
-            let of = by_code.get(from..from.saturating_add(SHARE).min(by_code.len()));
+        const SHARE: Seam = Seam::new("scan::reals::SHARE", 1 << 14).of(2048);
+        let shares = pool::map(by_code.len().div_ceil(SHARE.get()), |i| {
+            let from = i.saturating_mul(SHARE.get());
+            let of = by_code.get(from..from.saturating_add(SHARE.get()).min(by_code.len()));
             Grid::of(of.unwrap_or(&[]).iter().flatten().copied())
         })?;
         let grid = shares.into_iter().try_fold(Grid::NONE, |a, b| Some(a.with(b?)))?;
@@ -62,13 +66,16 @@ impl RealValues {
 
     /// The value of each of the rows of `codes`. `None`: a worker failed.
     pub fn of_rows(grid: Grid, by_code: &[Option<f64>], codes: Col<'_>) -> Option<RealValues> {
-        const SHARE: usize = 1 << 16;
+        const SHARE: Seam = Seam::new("scan::reals::SHARE", 1 << 16).of(2048);
         let same = !by_code.iter().flatten().any(|x| x.to_bits() == BLANK.to_bits());
         let mut rows = vec![BLANK; codes.len()];
-        let done = pool::each(rows.chunks_mut(SHARE).collect(), |i, out: &mut [f64]| {
+        let done = pool::each(rows.chunks_mut(SHARE.get()).collect(), |i, out: &mut [f64]| {
             let mut unpacked = Vec::new();
             for (k, out) in out.chunks_mut(BLOCK).enumerate() {
-                let from = i.saturating_mul(SHARE).saturating_add(k.saturating_mul(BLOCK));
+                pool::read(BLOCK);
+                let from = i
+                    .saturating_mul(SHARE.get())
+                    .saturating_add(k.saturating_mul(BLOCK));
                 let codes = codes.block(from, out.len(), &mut unpacked);
                 for (x, code) in out.iter_mut().zip(codes) {
                     *x = held(by_code, *code as usize);
@@ -93,14 +100,37 @@ impl RealValues {
         }
     }
 
+    /// The numbers by code, when they are held so.
+    pub fn by_codes(&self) -> Option<&[f64]> {
+        match &self.held {
+            Held::Codes(v) => Some(v),
+            Held::Rows(..) => None,
+        }
+    }
+
     /// Whether [`RealValues::by_rows`] has the column's own numbers, the sign of their zeros included.
     pub fn keeps_every_row(&self) -> bool {
         matches!(self.held, Held::Rows(_, true))
     }
 
+    /// Whether a sum of them can be made in words of 64 bits ([`crate::Added::on_grid`]).
+    pub fn adds_in_words(&self) -> bool {
+        self.grid.cut().is_some()
+    }
+
     /// Whether every value is under 2^`bits`.
     pub fn under(&self, bits: i32) -> bool {
         self.grid.under(bits)
+    }
+
+    /// Whether every value is a whole number.
+    pub fn wholes(&self) -> bool {
+        self.grid.unit() >= 0
+    }
+
+    /// A power of two no value's magnitude is past.
+    pub fn most(&self) -> f64 {
+        self.grid.most()
     }
 
     /// The number of a row, when it has one.
@@ -219,10 +249,10 @@ pub fn real_sums(
         if let Held::Codes(of) = &values.held {
             let places = key.groups().saturating_mul(of.len());
             let (threads, rows) = match one {
-                true => (1, ROWS_A_VALUE),
-                false => (configured_threads(), ROWS_A_PLACE),
+                true => (1, ROWS_A_VALUE.get()),
+                false => (configured_threads(), ROWS_A_PLACE.get()),
             };
-            if places <= COUNTED && places.saturating_mul(threads) <= sel.rows / rows {
+            if places <= COUNTED.get() && places.saturating_mul(threads) <= sel.rows / rows {
                 return by_counts(sel, key, codes, of, values.grid);
             }
         }
@@ -337,7 +367,7 @@ impl Block {
 
 /// The part of a block a filter has to leave at most for its rows to be listed and read alone; with more, the
 /// others are read too, as rows without a value.
-const LISTED: usize = 3;
+const LISTED: Seam = Seam::new("scan::reals::LISTED", 3);
 
 /// Runs `each` over the blocks of the selected rows on the pool, with a state of `bytes` bytes for each worker:
 /// the block's values and, when there are several, the group of each.
@@ -360,6 +390,7 @@ fn blocks<S: Send>(
         || (make(), Scratch::default(), Block::default()),
         |(state, scr, block), start, end| {
             for from in (start..end).step_by(BLOCK) {
+                pool::read(BLOCK);
                 let len = BLOCK.min(end - from);
                 let mut some = false;
                 if plan.filtered() {
@@ -369,7 +400,7 @@ fn blocks<S: Send>(
                         continue;
                     }
                     some = kept < len;
-                    if kept.saturating_mul(LISTED) <= len {
+                    if kept.saturating_mul(LISTED.get()) <= len {
                         list_rows(&scr.ok, kept, &mut scr.rows);
                         if grouped {
                             scr.keys.resize_with(scr.keys.len().max(1), Vec::new);
@@ -395,12 +426,12 @@ fn blocks<S: Send>(
 
 /// Places of a table of the rows of each value in every group up to which the rows are counted first: it stays
 /// in a core's second cache, and a row adds one number.
-const COUNTED: usize = 1 << 18;
+const COUNTED: Seam = Seam::new("scan::reals::COUNTED", 1 << 18);
 /// Rows for each of those places on each thread, which are read once more at the end (1 M rows of 9,000 values:
 /// 2.0 ms in 12 groups on a thread, and 2.7 by blocks; on 4 threads 1.7, and 0.9).
-const ROWS_A_PLACE: usize = 6;
+const ROWS_A_PLACE: Seam = Seam::new("scan::reals::ROWS_A_PLACE", 6);
 /// Rows for each value of a column added in one group, whose blocks cost less.
-const ROWS_A_VALUE: usize = 64;
+const ROWS_A_VALUE: Seam = Seam::new("scan::reals::ROWS_A_VALUE", 64);
 
 /// The sums by group from the rows of each value.
 fn by_counts(sel: &Selection<'_>, key: &Key<'_>, codes: Col<'_>, of: &[f64], grid: Grid) -> Option<Sums> {
@@ -451,6 +482,7 @@ fn one_sum(sel: &Selection<'_>, codes: Col<'_>, values: &RealValues) -> Option<S
 /// emptied into those of 128 before they can be full. When the rows of the whole scan do not fill them, none
 /// are held of 128: a group takes 24 bytes and not 56.
 struct Words {
+    /// [`TURNS`] places in turn for each group when these are few.
     words: Vec<[i64; 3]>,
     /// Rows added since they were emptied, at most.
     used: usize,
@@ -469,10 +501,36 @@ impl Words {
 
     fn empty(&mut self, cut: Cut) {
         self.used = 0;
-        for ([high, low, n], (sum, count)) in self.words.iter_mut().zip(&mut self.totals) {
-            *sum = sum.wrapping_add(cut.whole(*high, *low));
-            *count = count.wrapping_add(*n as u64);
-            (*high, *low, *n) = (0, 0, 0);
+        let turns = self
+            .words
+            .len()
+            .checked_div(self.totals.len())
+            .unwrap_or(1)
+            .max(1);
+        for (words, total) in self.words.chunks_mut(turns).zip(&mut self.totals) {
+            for [high, low, n] in words {
+                plus(total, (cut.whole(*high, *low), *n as u64));
+                (*high, *low, *n) = (0, 0, 0);
+            }
+        }
+    }
+}
+
+/// Groups up to which each takes its rows in [`TURNS`] places in turn: rows that follow each other are often of one group, and
+/// a sum waits for the one before.
+const FEW_GROUPS: Seam = Seam::new("scan::reals::FEW_GROUPS", 256);
+const TURNS: usize = 4;
+
+/// Adds the values of a block, cut, to the words of their groups, each of which has `N` places.
+#[inline(always)]
+fn add_cut<const N: usize>(words: &mut [[i64; 3]], cut: Cut, values: &[f64], of: &[u32]) {
+    for (i, (x, g)) in values.iter().zip(of).enumerate() {
+        let [high, low, n] = cut.cut(*x);
+        let at = (*g as usize).wrapping_mul(N).wrapping_add(i % N);
+        if let Some([a, b, c]) = words.get_mut(at) {
+            *a = a.wrapping_add(high);
+            *b = b.wrapping_add(low);
+            *c = c.wrapping_add(n);
         }
     }
 }
@@ -488,13 +546,15 @@ fn by_blocks(
 ) -> Option<Sums> {
     let groups = key.groups();
     let fit = sel.rows <= cut.rows;
+    let turns = if groups <= FEW_GROUPS.get() { TURNS } else { 1 };
+    let bytes = REAL_BYTES.saturating_mul(if fit { turns } else { turns.saturating_add(1) });
     let states = blocks(
         sel,
         key,
         (codes, values),
-        groups.saturating_mul(if fit { REAL_BYTES } else { 2 * REAL_BYTES }),
+        groups.saturating_mul(bytes),
         || Words {
-            words: vec![[0; 3]; groups],
+            words: vec![[0; 3]; groups.saturating_mul(turns)],
             used: 0,
             totals: vec![(0, 0); if fit { 0 } else { groups }],
         },
@@ -506,15 +566,9 @@ fn by_blocks(
             let words = state.words.as_mut_slice();
             wide(
                 #[inline(always)]
-                || {
-                    for (x, g) in values.iter().zip(of) {
-                        let [high, low, n] = cut.cut(*x);
-                        if let Some([a, b, c]) = words.get_mut(*g as usize) {
-                            *a = a.wrapping_add(high);
-                            *b = b.wrapping_add(low);
-                            *c = c.wrapping_add(n);
-                        }
-                    }
+                || match turns {
+                    1 => add_cut::<1>(words, cut, values, of),
+                    _ => add_cut::<TURNS>(words, cut, values, of),
                 },
             );
         },
@@ -523,10 +577,12 @@ fn by_blocks(
         let mut states = states.into_iter();
         let mut all = states.next()?;
         states.for_each(|s| all.merge(&s));
-        let sums = all
-            .words
-            .iter()
-            .map(|[high, low, n]| (cut.whole(*high, *low), *n as u64));
+        let sums = all.words.chunks(turns).map(|words| {
+            words.iter().fold((0i128, 0u64), |mut all, [high, low, n]| {
+                plus(&mut all, (cut.whole(*high, *low), *n as u64));
+                all
+            })
+        });
         let (sums, counts) = sums.unzip();
         return Some(Sums::new(sums, counts));
     }

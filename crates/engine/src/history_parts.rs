@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 use bicraft_model::SemanticModel;
 use bicraft_report::{NamedDocument, Page, Report, Resource};
+use bicraft_scan::pool::Once as _;
 use serde::Serialize;
 
 #[cfg(test)]
@@ -50,7 +51,7 @@ impl<T> Piece<T> {
     /// Its size the first time `seen` meets it, else 0.
     fn weigh(self: &Arc<Self>, seen: &mut HashSet<usize>, size: impl FnOnce(&T) -> usize) -> usize {
         if seen.insert(Arc::as_ptr(self).addr()) {
-            *self.bytes.get_or_init(|| size(&self.value))
+            *self.bytes.once(|| size(&self.value))
         } else {
             0
         }

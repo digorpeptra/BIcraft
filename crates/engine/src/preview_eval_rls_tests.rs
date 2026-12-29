@@ -5,6 +5,7 @@
 use bicraft_dax::ast::Expr;
 use bicraft_model::{Role, TablePermission};
 
+use super::super::batch::by_plan;
 use super::super::same_tests::{Few, random, session, text};
 use super::super::storage_fuzz::Rng;
 use super::*;
@@ -67,7 +68,7 @@ pub(super) fn cross(
     if down {
         let kept = rows(r.to_t, to.codes.len());
         let (shown, reach) = (blanks.shown(r.to_t), blanks.reach(r.to_t));
-        let blank = if r.one_to_one { shown } else { reach };
+        let blank = if r.one_to_one { shown } else { reach && r.to_one };
         let mut ok = vec![false; to.values.len()];
         for (i, k) in kept.iter().enumerate() {
             if *k && let Some(slot) = ok.get_mut(code(&to, i)) {
@@ -80,11 +81,11 @@ pub(super) fn cross(
                 None => blank,
             })
             .collect();
-        // a one-to-one's blank row follows the other side's; a many side has none
+        // each blank row follows the other side's
         if r.one_to_one {
             Ok((m, shown, reach))
         } else {
-            Ok((m, true, true))
+            Ok((m, blank, blank))
         }
     } else {
         let kept = rows(r.from_t, from.codes.len());
@@ -241,11 +242,13 @@ fn the_rows_roles_keep_are_those_of_the_filter_in_each_row() {
             let roles: Vec<Role> = (0..1 + u64::from(k % 4 == 3)).map(|_| one(&mut r)).collect();
             let roles: Vec<&Role> = roles.iter().collect();
             let want = secured(&s, &roles, true);
-            let got = secured(&s, &roles, false);
-            match (&want, &got) {
-                (Ok(a), Ok(b)) if a == b => kept += 1,
-                (Err(_), Err(_)) => failed += 1,
-                _ => panic!("seed {seed}: {roles:?}\n  in each row {want:?}\n  got         {got:?}"),
+            let by_plan = by_plan(|| secured(&s, &roles, false)).0;
+            for got in [secured(&s, &roles, false), by_plan] {
+                match (&want, &got) {
+                    (Ok(a), Ok(b)) if a == b => kept += 1,
+                    (Err(_), Err(_)) => failed += 1,
+                    _ => panic!("seed {seed}: {roles:?}\n  in each row {want:?}\n  got         {got:?}"),
+                }
             }
         }
     }
@@ -298,6 +301,9 @@ fn a_condition_fails_only_for_the_rows_that_reach_it() {
     let kept = ask("Sales[Qty] <> 7 && VALUE(Sales[Tag]) = 1").unwrap();
     assert_eq!(kept.0["sales"].len(), 299);
     let e = ask("VALUE(Sales[Tag]) = 1 && Sales[Qty] <> 7").unwrap_err();
+    assert!(e.contains("row 8"), "{e}");
+    // (by the plan, a filter that reads one column is judged once for each of its values)
+    let e = by_plan(|| ask("VALUE(Sales[Tag]) = 1")).0.unwrap_err();
     assert!(e.contains("row 8"), "{e}");
 }
 

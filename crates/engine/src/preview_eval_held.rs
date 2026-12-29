@@ -21,10 +21,10 @@ use bicraft_dax::ast::Expr;
 
 use super::storage::cells::CellItem;
 use super::storage::numbered::{Keys, Numbered, Work, product};
-use super::storage::{Numbers, RelKey, pure_function};
+use super::storage::{Lut, Numbers, PredSet, RelKey, pure_function};
 use super::{
     Agg, Bind, ColId, Combos, Engine, Env, FCtx, FKind, Fail, ListCodes, MAX_EXPR_DEPTH, MeasureDef,
-    Narrowed, Scope, TabId, V, arg, arith, compares, divide, negate, strictly_equal, truth,
+    Narrowed, TabId, V, arg, arith, compares, divide, negate, strictly_equal, truth,
 };
 use crate::preview::limit;
 
@@ -49,6 +49,9 @@ const KEPT_ROWS: usize = limit(1 << 16, 256);
 /// Bytes a kept list takes besides its combinations, about.
 const LIST_BYTES: usize = 256;
 
+/// Rows of a table looked at to tell that it surely has more combinations than are listed ([`Engine::rows_hold`]).
+const TRIED: usize = limit(1 << 18, 200);
+
 /// How a list of combinations of codes was made.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Of {
@@ -66,6 +69,9 @@ pub(super) enum Of {
 /// relationships.
 pub(super) type ListKey = (Of, Vec<ColId>, Vec<u64>, RelKey);
 
+/// Among the filters of a [`ListKey`]: some table was taken to have a blank row, without knowing ([`Engine::blank_not_told`]).
+const ASSUMED: u64 = 0x5f37_1d29_86c4_b0ea;
+
 /// A list of combinations kept between queries.
 #[derive(Debug)]
 pub(super) struct Listed {
@@ -76,7 +82,12 @@ pub(super) struct Listed {
 }
 
 impl Listed {
-    fn bytes(&self) -> usize {
+    /// The numbers of the groups they are, when they are told.
+    pub(super) fn by(&self) -> Option<&Arc<Numbered>> {
+        self.numbers.as_ref().map(|(by, _)| by)
+    }
+
+    pub(super) fn bytes(&self) -> usize {
         let numbers = self.numbers.as_ref().map_or(0, |(_, g)| g.len());
         self.codes.len().saturating_add(numbers).saturating_mul(4)
     }
@@ -113,7 +124,11 @@ type Names = Vec<(String, Empty)>;
 
 impl Engine<'_, '_> {
     pub(super) fn list_key(&mut self, of: Of, fc: &FCtx, cols: &[ColId]) -> Result<ListKey, Fail> {
-        let (fps, rels) = self.context_fps(fc)?;
+        let (mut fps, rels) = self.context_fps(fc)?;
+        // (a list with a member that may not be is another one)
+        if !self.blank_assumed.is_empty() {
+            fps.push(ASSUMED);
+        }
         Ok((of, cols.to_vec(), fps, rels))
     }
 
@@ -151,7 +166,7 @@ impl Engine<'_, '_> {
         let bytes = l.bytes().saturating_add(LIST_BYTES);
         // (the same bytes, counted once: by what is kept, or by the list again)
         let own = std::mem::take(&mut c.charge);
-        if self.keep_soft(&|| "the combinations of a grouping".into(), bytes) {
+        if self.keep_soft_result(&|| "the combinations of a grouping".into(), bytes) {
             self.store_mut()?.keep_list(key, Arc::new(l), bytes);
         } else {
             c.charge = own;
@@ -457,7 +472,7 @@ impl Engine<'_, '_> {
                 Some(Empty::Any)
             }
             _ if pure_function(up, args.len()) => {
-                let mut own = Env::new();
+                let mut own: Vec<(String, V)> = Vec::new();
                 let mut named = Vec::with_capacity(args.len());
                 for (i, a) in args.iter().enumerate() {
                     named.push(match a {
@@ -474,7 +489,7 @@ impl Engine<'_, '_> {
                                 return Some(Empty::Any);
                             };
                             let name = format!("\u{1}{i}");
-                            own.push((name.clone(), Bind::C(v)));
+                            own.push((name.clone(), v));
                             Some(Expr::Name {
                                 name,
                                 quoted: false,
@@ -490,14 +505,9 @@ impl Engine<'_, '_> {
                     args: named,
                     span,
                 };
-                let s = Scope {
-                    fc: &FCtx::default(),
-                    rc: &[],
-                    env: &own,
-                    depth: d,
-                    mdepth: 0,
-                };
-                self.scalar(&call, &s).ok().map(Empty::Is)
+                let own: Vec<(&str, Result<V, Fail>)> =
+                    own.iter().map(|(n, v)| (n.as_str(), Ok(v.clone()))).collect();
+                super::values::of_given(self, &call, &own).ok().map(Empty::Is)
             }
             _ => None,
         }
@@ -552,9 +562,10 @@ impl Engine<'_, '_> {
         let base = FCtx {
             filters: filters.cloned().collect(),
             rels: fc.rels.clone(),
-            applied: fc.applied,
+            applied: fc.applied.clone(),
             memo: Default::default(),
             untold: Vec::new(),
+            nobody: false,
         };
         Ok(Some((base, keys)))
     }
@@ -601,6 +612,59 @@ impl Engine<'_, '_> {
         Ok(Some(out))
     }
 
+    /// How many combinations of `groups` the rows of `t` visible in `fc` hold, by the numbers that [`Engine::held_combos`] lists them
+    /// from after: these stay for it. Past `most` they are not counted: one more is told. `None`: a column does not reach the table by
+    /// one path, or the numbers do not fit in memory.
+    pub(super) fn rows_hold(
+        &mut self,
+        t: TabId,
+        fc: &FCtx,
+        groups: &[ColId],
+        most: usize,
+    ) -> Result<Option<usize>, Fail> {
+        let n = self.rows(t)?;
+        let Some((base, keys)) = self.read_from(t, fc, groups)? else {
+            return Ok(None);
+        };
+        let p = self.pred(&base, t)?;
+        if self.far_past(n, p.as_ref(), &keys, most)? {
+            return Ok(Some(most.saturating_add(1)));
+        }
+        #[cfg(test)]
+        COUNTED_ALL.with(|n| n.set(n.get().saturating_add(1)));
+        let made = self.numbered((t, n), &base, p.as_ref(), &keys, (0, true))?;
+        Ok(made.map(|(_, by)| by.groups()))
+    }
+
+    /// Whether the rows that `p` selects among `n` surely hold more than `most` combinations of `keys`, told from the first ones: the
+    /// numbers of all, which stay for the list, would take the place of the sums kept for others and list nothing.
+    /// Of `s` rows, `c` have the combination of one before: two rows share theirs once in `s²/2c`, so that `m` rows hold
+    /// some `m - m²·c/s²` combinations at the least, and all of them no fewer than any part.
+    fn far_past(
+        &mut self,
+        n: usize,
+        p: Option<&PredSet>,
+        keys: &[(ColId, Arc<Lut>)],
+        most: usize,
+    ) -> Result<bool, Fail> {
+        let kept = self.selected(n, p)?;
+        if kept <= most {
+            return Ok(false);
+        }
+        let read = n.min(TRIED);
+        let Some(met) = self.combinations_among(read, n, p, keys)? else {
+            return Ok(false);
+        };
+        let all = kept as f64;
+        let some = all * (read as f64 / n as f64);
+        let again = (some - met as f64).max(0.0) / (some * some).max(1.0);
+        let at_least = match again * all * 2.0 > 1.0 {
+            true => 0.25 / again,
+            false => all - again * all * all,
+        };
+        Ok(at_least > most as f64 * 1.1)
+    }
+
     /// The combinations of `lists` (for each table of the grouping, the places of its columns and
     /// their combinations) that some row of the tables `behind` holds, in the order of the
     /// crossing. `None`: crossing them costs less, or a column does not reach one of those tables
@@ -627,6 +691,7 @@ impl Engine<'_, '_> {
             *s = own;
             stride = own.checked_mul(*n as u64);
         }
+        let many = self.many_crossed.unwrap_or(self.max_candidates);
         let mut read = Vec::with_capacity(behind.len());
         // (where a row leads to several codes of a column)
         let mut listed = Vec::new();
@@ -634,9 +699,7 @@ impl Engine<'_, '_> {
         for t in behind {
             let n = self.rows(*t)?;
             let Some((base, keys)) = self.read_from(*t, fc, groups)? else {
-                let Some(l) =
-                    self.fanned_combos(*t, fc, groups, crossed.is_none_or(|n| n > self.max_candidates))?
-                else {
+                let Some(l) = self.fanned_combos(*t, fc, groups, crossed.is_none_or(|n| n > many))? else {
                     return Ok(None);
                 };
                 rows = rows.saturating_add(l.groups.len());
@@ -653,6 +716,7 @@ impl Engine<'_, '_> {
         let most = self.max_candidates;
         for (_, n, _, p, keys) in &read {
             if self.more_than(*n, p.as_ref(), keys, most)? {
+                self.mem.many = rows;
                 return too_many(most);
             }
         }
@@ -667,11 +731,24 @@ impl Engine<'_, '_> {
         let mut found: Vec<(u64, u32)> = Vec::new();
         let mut one = None;
         let alone = behind.len() == 1;
+        // (they are put together from the tasks' own, then sorted)
+        let mut meanwhile = Vec::with_capacity(behind.len());
+        type Found = (u64, u32);
+        let one_each = |n: usize| n.saturating_mul(std::mem::size_of::<Found>());
+        let bytes = |n: usize| {
+            one_each(n).saturating_add(one_each(n).max(bicraft_scan::pool::sort_bytes::<Found>(n)))
+        };
         for (t, n, base, p, keys) in read {
-            let Some((_, by)) = self.numbered((t, n), &base, p.as_ref(), &keys, (0, true))? else {
+            let made = match self.told_alone((t, n), &base, p.as_ref(), &keys)? {
+                None => self.numbered((t, n), &base, p.as_ref(), &keys, (0, true))?,
+                told => told,
+            };
+            let Some((_, by)) = made else {
                 return Ok(None);
             };
             self.tick(by.groups())?;
+            let n = by.groups();
+            meanwhile.push(self.charge_bytes(&|| format!("the places of {n} combinations"), bytes(n))?);
             let part = bicraft_scan::pool::map(by.groups().div_ceil(CHUNK), |i| {
                 let from = i.saturating_mul(CHUNK);
                 let mut codes = vec![0u32; by.columns()];
@@ -689,11 +766,14 @@ impl Engine<'_, '_> {
             let Some(part) = part else {
                 return super::internal();
             };
+            found.reserve_exact(part.iter().map(Vec::len).sum());
             found.extend(part.into_iter().flatten());
             one = alone.then_some(by);
         }
         for l in listed {
-            self.tick(l.groups.len())?;
+            let n = l.groups.len();
+            self.tick(n)?;
+            meanwhile.push(self.charge_bytes(&|| format!("the places of {n} combinations"), bytes(n))?);
             found.extend(l.codes.iter().zip(&l.groups).filter_map(|(codes, g)| {
                 let at = places.iter().zip(&strides).try_fold(0u64, |at, (p, stride)| {
                     Some(at.wrapping_add(u64::from(p.place(codes)?).wrapping_mul(*stride)))
@@ -706,8 +786,11 @@ impl Engine<'_, '_> {
             bicraft_scan::pool::sort(&mut found);
         }
         found.dedup_by_key(|(at, _)| *at);
+        drop(meanwhile);
+        let _found = self.charge_bytes(&|| "the places of the combinations".into(), one_each(found.len()))?;
         let (count, width) = (found.len(), groups.len());
         if count > most {
+            self.mem.many = found.len();
             return too_many(most);
         }
         let charge = self.charge_bytes(
@@ -816,6 +899,8 @@ impl Places {
             for i in 0..at.len() {
                 columns.push((column(i), card(i)?));
             }
+            let columns: Vec<(&[u32], usize)> =
+                columns.iter().map(|(c, card)| (c.as_slice(), *card)).collect();
             let Some((held, ids)) = Numbered::of_list(&columns, list.len())? else {
                 return super::internal();
             };
@@ -843,6 +928,8 @@ impl Places {
 
 #[cfg(test)]
 thread_local! {
+    /// Combinations counted by the numbers of all ([`Engine::rows_hold`]), for the tests.
+    pub(super) static COUNTED_ALL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Groupings listed from the rows, for the tests.
     pub(super) static LISTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

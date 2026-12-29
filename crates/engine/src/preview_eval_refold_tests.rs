@@ -95,6 +95,7 @@ fn a_kept_scan_gives_the_coarser_ones() {
 /// measure without dates does not change the order.
 #[test]
 fn a_sum_beside_its_running_total_is_read_from_it() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut r = Rng(12);
     let mut sp = spec(&mut r);
     (sp.rows, sp.days) = (3000, 800);
@@ -126,6 +127,7 @@ fn a_sum_beside_its_running_total_is_read_from_it() {
 /// The same in a visual.
 #[test]
 fn a_visual_reads_a_sum_from_its_running_total() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut r = Rng(13);
     let mut sp = spec(&mut r);
     (sp.rows, sp.days) = (3000, 800);

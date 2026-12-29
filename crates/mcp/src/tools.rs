@@ -831,7 +831,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "render_page",
             "title": "Render a report page to an image",
-            "description": "Draw a report page as Power BI Desktop would (theme, evaluated data, slicer selections, images, formatting) in pure Rust and return it as a PNG image you can look at; with `out`, write PNG files instead. Returns per-visual status (what was drawn: drawn, preview = made-up values, placeholder = a visual type that is not drawn, blank = no field bound, skipped) and data (what the evaluated dataset holds, language-independent: ok, no_rows, blank_values, partial_blank, not_bound, not_evaluated, with rows, value_cells, blank_cells), plus pages[].visuals_without_data.",
+            "description": "Draw a report page as Power BI Desktop would (theme, evaluated data, slicer selections, images, formatting) in pure Rust and return it as a PNG image you can look at; with `out`, write PNG files instead. Returns per-visual status (what was drawn: drawn, error = it says why it can't show its data, pending = its data is not read yet, no_data = the report has none yet, preview = a format or a bound value could not be computed, placeholder = a visual type that is not drawn, blank = no field bound, skipped) and data (what the evaluated dataset holds, language-independent: ok, no_rows, blank_values, partial_blank, not_bound, not_evaluated, with rows, value_cells, blank_cells), plus pages[].visuals_without_data.",
             "inputSchema": schema(json!({
                 "page": string("Page name, display name or 0-based index (default: every page)"),
                 "out": string("Write PNG files instead of returning images: a .png file for one page, else a folder"),

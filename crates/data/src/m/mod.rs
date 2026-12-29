@@ -294,14 +294,22 @@ fn chunked(
                     return Ok(Chunked::Streamed { columns, rows });
                 }
                 drop(interp);
-                // a connector's folded query streams too
-                let mut interp = eval::Interp::new(&opts, shared);
+                // a connector's folded query streams too, and one a type step ends
+                let mut interp = eval::Interp::new(&opts, shared.clone());
                 let mut errors = Vec::new();
                 let mut counted = |t: crate::Chunk, more: &[usize]| {
                     crate::tally(&mut errors, more);
                     sink(t)
                 };
-                match fastremote::evaluate(&main, &mut interp, !opts.strict_errors, Some(&mut counted))? {
+                let typed = fastremote::typed(&main, &mut interp, &opts, Some(&mut counted));
+                let read = match typed {
+                    Some(r) => r?,
+                    None => {
+                        let mut interp = eval::Interp::new(&opts, shared);
+                        fastremote::evaluate(&main, &mut interp, !opts.strict_errors, Some(&mut counted))?
+                    }
+                };
+                match read {
                     fastremote::Outcome::Streamed(columns, rows) => {
                         told(&columns, &errors);
                         Ok(Chunked::Streamed { columns, rows })
@@ -539,21 +547,25 @@ fn on_eval_thread<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     let until = bicraft_env::deadline::until();
+    let failed = std::sync::Arc::new(crate::connect::FailureRelay::default());
+    let relay = std::sync::Arc::clone(&failed);
     let handle = std::thread::Builder::new()
         .name("bicraft-m".into())
         .stack_size(EVAL_STACK)
         .spawn(move || {
             let _until = bicraft_env::deadline::set(until);
-            f()
+            relay.within(f)
         });
-    match handle {
+    let made = match handle {
         Ok(h) => h
             .join()
             .unwrap_or_else(|_| Err(Error::LimitExceeded("M evaluation aborted".into()))),
         Err(e) => Err(Error::LimitExceeded(format!(
             "could not start the M evaluation thread: {e}"
         ))),
-    }
+    };
+    failed.arrived();
+    made
 }
 
 fn evaluate(expression: &str, opts: &SourceOptions) -> Result<TableData, Error> {
@@ -1118,6 +1130,8 @@ mod tests_desktop;
 mod tests_duckdb;
 #[cfg(test)]
 mod tests_edges;
+#[cfg(test)]
+mod tests_error_details;
 #[cfg(test)]
 mod tests_fastcsv;
 #[cfg(test)]

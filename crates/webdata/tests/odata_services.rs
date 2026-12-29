@@ -384,6 +384,10 @@ fn a_property_at_a_url_has_its_type() {
              <Property Name=\"Steps\" Type=\"Collection(Edm.Int64)\"/>\
              <NavigationProperty Name=\"Desk\" Type=\"P.Room\" ContainsTarget=\"true\"/>\
              <NavigationProperty Name=\"Desks\" Type=\"Collection(P.Room)\" ContainsTarget=\"true\"/>",
+        )
+        .replace(
+            "<Property Name=\"Id\" Type=\"Edm.Int32\"/></EntityType>",
+            "<Property Name=\"Id\" Type=\"Edm.Int32\"/><Property Name=\"Area\" Type=\"Edm.Decimal\"/></EntityType>",
         );
     let srv = service(move |r, _| {
         let context = |of: &str| format!("\"@odata.context\":\"{}$metadata#{of}\"", "/s/");
@@ -415,6 +419,10 @@ fn a_property_at_a_url_has_its_type() {
             "/s/People('a')/Desks(5)" => {
                 Reply::json(format!("{{{},\"Id\":5}}", context("People('a')/Desks/$entity")))
             }
+            "/s/People('a')/Desks" => Reply::json(format!(
+                "{{{},\"value\":[{{\"Id\":5,\"Area\":\"7.50\",\"Note\":\"8\"}},{{\"Id\":6,\"Area\":\"0.50\"}}]}}",
+                context("People('a')/Desks")
+            )),
             "/s/People('a')/P.Boss" => Reply::json(format!(
                 "{{{},\"Id\":\"a\",\"Age\":41}}",
                 context("People/P.Boss/$entity")
@@ -441,6 +449,12 @@ fn a_property_at_a_url_has_its_type() {
         ("Text.From(OData.Feed(\"@/s/Total()\") * 2, \"en-US\")", "39.8"),
         ("Text.From(OData.Feed(\"@/s/People('a')/Desk\")[Id] + 1)", "5"),
         ("Text.From(OData.Feed(\"@/s/People('a')/Desks(5)\")[Id] + 1)", "6"),
+        (
+            "Text.From(List.Sum(List.Transform(OData.Feed(\"@/s/People('a')/Desks\"), each [Area])), \"en-US\")",
+            "8",
+        ),
+        // a field the metadata does not describe is as it was sent
+        ("OData.Feed(\"@/s/People('a')/Desks\"){0}[Note]", "8"),
         ("Text.From(OData.Feed(\"@/s/People('a')/P.Boss\")[Age] + 1)", "42"),
     ] {
         match text(&srv, m) {

@@ -259,6 +259,33 @@ fn the_reading_of_a_text_is_not_part_of_it() {
     );
 }
 
+/// A character written by its code is read as the character, wherever a cell's text is held, and the
+/// underscore of a text that only looks so stays one.
+#[test]
+fn a_character_written_by_its_code_is_read_as_the_character() {
+    let written = "a_x000D_b _x0041_ _x005F_x0041_ _xD83D__xDE00_ _xD83D_ _x41_ _x00é1_";
+    let read = "a\rb A _x0041_ \u{1F600} _xD83D_ _x41_ _x00é1_";
+    let cells = format!(
+        "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"inlineStr\"><is><t>{written}</t></is></c>\
+         <c r=\"C1\" t=\"str\"><v>{written}</v></c><c r=\"D1\" t=\"str\"><f>A1</f><v>{written}</v></c></row>"
+    );
+    let shared = format!("<t>{written}</t>");
+    let f = file(
+        "codes.xlsx",
+        &xlsx(&[sheet("S", &cells)], &[shared.as_str()], false),
+    );
+    let all = [read; 4].join("|");
+    assert_eq!(
+        text(&f.load("{0}[Data]").unwrap()),
+        ["Column1|Column2|Column3|Column4", all.as_str()]
+    );
+    // by the fast path too
+    assert_eq!(
+        text(&f.load("{[Item=\"S\",Kind=\"Sheet\"]}[Data]").unwrap())[1],
+        all
+    );
+}
+
 /// A time of day and a duration under a day are on 1899-12-31, the day before 1900-01-01, so that
 /// they go on from the hour before to the hour after a whole day.
 #[test]

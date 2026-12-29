@@ -246,6 +246,7 @@ impl<'a> P<'a> {
             names,
             values,
             view_error: false,
+            ty: None,
         })))
     }
 

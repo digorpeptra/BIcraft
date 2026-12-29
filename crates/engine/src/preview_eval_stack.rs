@@ -9,6 +9,8 @@
 //!   the rows they iterate never look for more.
 //! - Where [`LOW`] bytes are left ([`Engine::roomy`]), it goes on in another part of [`PART`] bytes,
 //!   given back when that level returns.
+//! - Where the calls have a stack that no program can enlarge (WebAssembly: the browser's own, about 1 MB), the
+//!   levels are counted instead, and past [`MAX_LEVELS`] the measure is refused (G962).
 //! - An evaluation takes at most [`MAX_PARTS`] of them, counted in its memory; past that, or past
 //!   the memory it may use, the measure is refused: no input overflows the stack.
 
@@ -25,6 +27,40 @@ const START: usize = 4 << 20;
 const PART: usize = 16 << 20;
 /// Most parts of one evaluation, besides the one it starts in.
 const MAX_PARTS: usize = 16;
+/// Most levels of one evaluation where its calls have a stack of a fixed size. A nested measure takes one level of the
+/// evaluator, two to four of the plan by blocks. At 600, some shapes still filled the stack of a worker in Chromium.
+const MAX_LEVELS: usize = 300;
+
+/// Whether the calls have a stack of a fixed size, which nothing tells how much is left of.
+#[cfg(not(test))]
+const fn fixed() -> bool {
+    cfg!(target_family = "wasm")
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn fixed() -> bool {
+    FIXED.with(std::cell::Cell::get)
+}
+
+/// `f` as it runs where the calls have a stack of a fixed size.
+#[cfg(test)]
+pub(crate) fn with_fixed_calls<R>(f: impl FnOnce() -> R) -> R {
+    FIXED.with(|x| x.set(true));
+    let r = f();
+    FIXED.with(|x| x.set(false));
+    r
+}
+
+/// Whether one more level goes on where it is: there is room, and nothing to count.
+#[inline]
+fn room() -> bool {
+    !fixed() && stacker::remaining_stack().is_some_and(|left| left >= LOW)
+}
 
 /// Runs `f`, a command or what a page shows, with [`START`] bytes of stack at least.
 pub(crate) fn ample<R>(f: impl FnOnce() -> R) -> R {
@@ -38,25 +74,53 @@ impl Engine<'_, '_> {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<R, E>,
     ) -> Result<R, E> {
-        match stacker::remaining_stack() {
-            Some(left) if left >= LOW => f(self),
-            _ => self.in_another_part(f),
+        if room() {
+            f(self)
+        } else {
+            another_part_in(self, |e| e, f)
         }
     }
+}
 
-    #[cold]
-    #[inline(never)]
-    fn in_another_part<R, E: From<Fail>>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<R, E>,
-    ) -> Result<R, E> {
-        if self.stack_parts >= MAX_PARTS {
-            return Err(Fail::Unsupported("measure references nest too deeply".into()).into());
-        }
-        let _held = self.charge_bytes(&|| "measures nested deep".to_string(), PART)?;
-        self.stack_parts = self.stack_parts.saturating_add(1);
-        let r = stacker::grow(PART, || f(self));
-        self.stack_parts = self.stack_parts.saturating_sub(1);
-        r
+/// [`Engine::roomy`] for `of`, which holds the engine: the plan by blocks, where it is translated and where it runs.
+#[inline]
+pub(super) fn roomy_in<'c, 'a: 'c, S, R, E: From<Fail>>(
+    of: &mut S,
+    engine: impl Fn(&mut S) -> &mut Engine<'c, 'a>,
+    f: impl FnOnce(&mut S) -> Result<R, E>,
+) -> Result<R, E> {
+    if room() {
+        f(of)
+    } else {
+        another_part_in(of, engine, f)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn another_part_in<'c, 'a: 'c, S, R, E: From<Fail>>(
+    of: &mut S,
+    engine: impl Fn(&mut S) -> &mut Engine<'c, 'a>,
+    f: impl FnOnce(&mut S) -> Result<R, E>,
+) -> Result<R, E> {
+    let own = engine(of);
+    if own.stack_parts >= if fixed() { MAX_LEVELS } else { MAX_PARTS } {
+        return Err(Fail::Unsupported("measure references nest too deeply".into()).into());
+    }
+    let low = stacker::remaining_stack().is_none_or(|left| left < LOW);
+    let _held = match low {
+        true => Some(own.charge_bytes(&|| "measures nested deep".to_string(), PART)?),
+        false => None,
+    };
+    own.stack_parts = own.stack_parts.saturating_add(1);
+    let r = if low { stacker::grow(PART, || f(of)) } else { f(of) };
+    let own = engine(of);
+    own.stack_parts = own.stack_parts.saturating_sub(1);
+    r
+}
+
+/// Runs `f`, one more level of a walk over an expression that was translated, where the stack has room for it.
+#[inline]
+pub(super) fn walk<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(LOW, PART, f)
 }

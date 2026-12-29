@@ -262,6 +262,21 @@ pub fn read_message_into<R: Read>(r: &mut R, max: usize, body: &mut Vec<u8>) -> 
     Ok(tag)
 }
 
+/// The bytes of a message before its body: the tag and the length.
+pub const HEAD: usize = 5;
+
+/// The body of the `DataRow` that begins `buffer`, when it is whole there.
+pub fn buffered_row(buffer: &[u8]) -> Option<&[u8]> {
+    let (head, rest) = buffer.split_first_chunk::<HEAD>()?;
+    let [b'D', a, b, c, d] = *head else {
+        return None;
+    };
+    let body = usize::try_from(i32::from_be_bytes([a, b, c, d]))
+        .ok()?
+        .checked_sub(4)?;
+    rest.get(..body)
+}
+
 /// The values of a `DataRow` body in order (`None` for NULL), read in place.
 pub fn data_row<'a>(body: &'a [u8], each: &mut dyn FnMut(Option<&'a [u8]>)) -> Result<(), ConnectError> {
     let mut rd = Rd::new(body);

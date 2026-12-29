@@ -15,6 +15,7 @@
 use super::super::storage::pure_function;
 use super::super::{TabId, tables};
 use super::*;
+use crate::preview::bound;
 
 /// The first values of a key are read alone when it has this many times as many.
 const TIMES: usize = 4;
@@ -213,7 +214,7 @@ impl Engine<'_, '_> {
     }
 
     /// What `f` gives; `None` where the query's memory cap leaves no room for it: there is another way.
-    fn unless_refused<T>(
+    pub(in super::super) fn unless_refused<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<Option<T>, Fail>,
     ) -> Result<Option<T>, Fail> {
@@ -233,7 +234,7 @@ impl Engine<'_, '_> {
         let mut of_tables: Vec<(usize, usize)> = Vec::new();
         for g in groups.iter().filter(|g| **g != c) {
             let (t, mut values) = (self.col_table(*g)?, self.col(*g)?.values.len());
-            if values <= COUNTED {
+            if values <= bound(COUNTED, 1) {
                 values = self.combos(fc, &[*g], super::super::Narrowed::Own, None)?.len();
             }
             match of_tables.iter_mut().find(|(x, _)| *x == t) {
@@ -342,7 +343,8 @@ impl Engine<'_, '_> {
         keys_of: &[(&Expr, bool)],
         s: &Scope,
     ) -> Result<Option<Tab>, Fail> {
-        if self.store.is_none() {
+        // (or its first groups are known already: `preview_eval_leading.rs`)
+        if self.store.is_none() || self.led.is_some() {
             return Ok(None);
         }
         match source {

@@ -408,7 +408,11 @@ impl Parser<'_, '_> {
                 }
                 if self.query
                     && is_query_keyword(&name)
-                    && !matches!(self.peek_at(1), TokenKind::LParen | TokenKind::Bracket(_))
+                    && !matches!(
+                        self.peek_at(1),
+                        // (a comma or the end of a call after it: a keyword argument, `NAMEOF(T[c], TABLE)`)
+                        TokenKind::LParen | TokenKind::Bracket(_) | TokenKind::RParen | TokenKind::Comma
+                    )
                 {
                     return self.fail("an expression");
                 }
@@ -647,7 +651,7 @@ fn describe(kind: &TokenKind) -> String {
 }
 
 /// Words that structure a DAX query. Inside a query they cannot begin an expression (unless
-/// followed by `(` or `[`), so a missing expression is reported where it is missing.
+/// followed by `(`, `[`, `,` or `)`), so a missing expression is reported where it is missing.
 fn is_query_keyword(word: &str) -> bool {
     [
         "DEFINE", "EVALUATE", "MEASURE", "COLUMN", "TABLE", "FUNCTION", "ORDER", "START",

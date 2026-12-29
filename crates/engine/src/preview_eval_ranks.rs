@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use bicraft_locale::collation::TextOrder;
 use bicraft_scan::pool;
+use bicraft_scan::pool::Once as _;
 use bicraft_vertipaq::CellValue;
 
 use super::super::sort::{self, BLOCK};
@@ -343,7 +344,7 @@ impl Engine<'_, '_> {
         let end = if last { &dv.ends.1 } else { &dv.ends.0 };
         let lang = self.lang;
         let find = || end_among(lang, d, last, |_| true);
-        match *end.get_or_init(|| (lang, find())) {
+        match *end.once(|| (lang, find())) {
             (of, code) if of == lang => code,
             _ => {
                 let code = find();
@@ -374,10 +375,12 @@ impl Engine<'_, '_> {
             let read = |v: &CellValue| cell_sort_key_in(lang, v, spare);
             d.values.with(code(i) as usize, read)
         };
-        sort::ordered_reusing(held.len(), key, compare_keys)
-            .into_iter()
-            .map(|i| code(i as usize))
-            .collect()
+        let number = |i: usize| d.values.with(code(i) as usize, super::super::a_number);
+        let order = match sort::numbers(held.len(), number) {
+            Some((order, _)) => order,
+            None => sort::ordered_reusing(held.len(), key, compare_keys),
+        };
+        order.into_iter().map(|i| code(i as usize)).collect()
     }
 
     /// The code of the first value (`last`: the last) in the order of the ranks, blanks aside,

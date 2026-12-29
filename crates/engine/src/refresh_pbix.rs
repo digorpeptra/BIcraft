@@ -215,7 +215,10 @@ fn verify(tmp: &Path, expect: &Expect<'_>) -> Result<SemanticModel, String> {
     // (its blocks were compared as they were compressed; the file is by its CRC-32)
     let stored = crate::preview::store::StoredPart::of(part);
     let limits = bicraft_pbix::DataModelLimits::default();
-    let ranged = stored.source().map(|s| DataModelEditor::open_stored(s, &limits));
+    let by_ranges = crate::write_memory::by_ranges();
+    let ranged = stored
+        .source()
+        .map(|s| DataModelEditor::open_stored(s, &by_ranges));
     let editor = match ranged {
         Some(Ok(editor)) => editor,
         _ => {
@@ -368,6 +371,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
         kept: None,
         ranges: Vec::new(),
         halt: Some(&halt),
+        told: s.writing.clone(),
         ..Load::default()
     };
     // the tables whose refresh policy is applied: the file's model takes the partitions of the day,
@@ -423,10 +427,12 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
         if options_only {
             crate::model_props::mark_options_only(s);
         }
+        // as a project's: when its rows were read, not when that was found out
+        let read_at = crate::refresh_info::load(s).and_then(|i| i.last_read());
         return Ok(json!({
             "path": path.display().to_string(),
             "format": "pbix",
-            "refreshed_at": req.refreshed_at,
+            "refreshed_at": read_at.as_ref().unwrap_or(&req.refreshed_at),
             "tables": [],
             "kept": base.tables.len(),
             "reused": reused,
@@ -500,7 +506,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
         let Some(t) = find(&gathered.model, name).filter(|t| kind_of(t) == Ok(Kind::Import)) else {
             continue;
         };
-        warnings.extend(crate::refresh_cache::unread_remark(&t.name, trace));
+        warnings.extend(crate::refresh_cache::remarks(&t.name, trace));
         if !listed(&all, name) || by_ranges(name) {
             continue;
         }
@@ -517,6 +523,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
 
     // 2. Encode and write the new DataModel.
     let t_write = Instant::now();
+    ld.tell(crate::Writing::File);
     let room = memory
         .encoding(&gathered.data, &gathered.encoded, &gathered.model, &editor, &all)
         .map_err(unrefreshed)?;
@@ -537,6 +544,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
         .map_err(|e| e.to_string())
         .and_then(|bytes| stored.settled().map(|()| bytes))
         .map_err(|e| format!("nothing was refreshed, the file is unchanged: {e}"))?;
+    memory.part_made();
     let stats = gathered.stats;
     let partition_rows = gathered.partitions;
     let by_policy = std::mem::take(&mut ld.ranges);
@@ -873,4 +881,4 @@ fn keep_parallel_option(session: Option<&SemanticModel>, m: &mut SemanticModel) 
 
 #[cfg(test)]
 #[path = "refresh_pbix_tests.rs"]
-mod tests;
+pub(crate) mod tests;

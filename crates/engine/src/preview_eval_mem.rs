@@ -65,7 +65,7 @@ pub(super) fn tab_bytes(t: &Tab) -> usize {
         Tab::Rows { rows, ext, .. } => {
             let mut b = rows.capacity().saturating_mul(4);
             if let Some(e) = ext {
-                b = b.saturating_add(tuples_bytes(&e.vals, e.cols.len()));
+                b = b.saturating_add(held_bytes(&e.vals, e.cols.len()));
             }
             b
         }
@@ -73,15 +73,13 @@ pub(super) fn tab_bytes(t: &Tab) -> usize {
     }
 }
 
-/// Bytes of rows of values: their vectors and values (estimated from the width), plus their text.
-pub(super) fn tuples_bytes(rows: &[Vec<V>], width: usize) -> usize {
-    let text = |i: usize| rows.get(i).map_or(0, |r| r.iter().map(text_bytes).sum());
-    values_bytes(rows.len(), width, text)
-}
-
-/// [`tuples_bytes`] of a table's rows, counted as rows even while they are held by column: what
-/// reads them may build them.
+/// Bytes of a table's rows: their vectors and values (estimated from the width), plus their text. Counted as rows
+/// even while they are held by column, what reads them may build them, unless some column was made to be read as
+/// one ([`Tuples::column_bytes`]).
 fn held_bytes(rows: &Tuples, width: usize) -> usize {
+    if let Some(bytes) = rows.column_bytes() {
+        return bytes;
+    }
     values_bytes(rows.len(), width, |i| rows.text_bytes(i))
 }
 
@@ -174,8 +172,17 @@ pub(super) struct QueryMem {
     held: HashMap<usize, (Alive, Charge)>,
     /// Charges kept until the end of the evaluation (the answer's rows).
     kept: Vec<Charge>,
+    /// Those of the results of scans, which the storage cache holds: they go with it ([`super::Engine::forget_results`]).
+    results: Vec<Charge>,
     /// Refusals of this evaluation.
     pub(super) refused: u64,
+    /// What it did without because it did not fit ([`super::Engine::keep_soft`]).
+    pub(super) left_out: u64,
+    /// What the query would have held with the last reservation refused.
+    pub(super) wanted: usize,
+    /// The rows whose combinations were refused for being more than are listed at once (0: none were): of these there are no
+    /// more, where a crossing of values may have any number.
+    pub(super) many: usize,
 }
 
 /// A size for a message.
@@ -211,8 +218,18 @@ impl QueryMem {
         self.used.get()
     }
 
+    /// What the last thing without room needed beyond what is still held, as far as what was made with it is let go.
+    pub(super) fn needed(&self) -> usize {
+        self.wanted.saturating_sub(self.used.get())
+    }
+
     pub(super) fn peak(&self) -> usize {
         self.peak
+    }
+
+    /// Whether what others hold is on its way back to this query, the one served first: it waits for it.
+    pub(super) fn waits(&self) -> bool {
+        bicraft_mem::is_first() && self.pool.is_some_and(bicraft_mem::Pool::others_run)
     }
 
     /// Bytes still free under the cap and the pool's limit (`usize::MAX` without either).
@@ -226,13 +243,14 @@ impl QueryMem {
             && let Some(limit) = p.limit()
         {
             let s = p.stats();
-            let mut free = limit.saturating_sub(s.used);
-            if s.active_queries > 1 {
+            let mut free = limit.saturating_sub(s.used).saturating_sub(s.beside);
+            if s.active_queries > 1 && !bicraft_mem::is_first() {
                 // within its fair share (what the kept data and the others leave, divided)
                 let others = s
                     .class(bicraft_mem::Class::Kept)
                     .saturating_add(s.class(bicraft_mem::Class::Background))
-                    .saturating_add(s.class(bicraft_mem::Class::Io));
+                    .saturating_add(s.class(bicraft_mem::Class::Io))
+                    .saturating_add(s.beside);
                 let share = limit.saturating_sub(others) / s.active_queries;
                 free = free.min(share.saturating_sub(self.used.get()));
             }
@@ -244,6 +262,16 @@ impl QueryMem {
     /// Keeps a charge until the evaluation ends.
     pub(super) fn keep(&mut self, c: Charge) {
         self.kept.push(c);
+    }
+
+    /// How many charges are kept until the evaluation ends.
+    pub(super) fn kept_so_far(&self) -> usize {
+        self.kept.len()
+    }
+
+    /// Lets go of the charges kept since there were `before`: what they were for is gone.
+    pub(super) fn forget_since(&mut self, before: usize) {
+        self.kept.truncate(before);
     }
 
     /// Forgets the tables nobody holds any more.
@@ -272,7 +300,7 @@ impl QueryMem {
         if let Some(cap) = self.cap
             && total > cap
         {
-            self.refused = self.refused.saturating_add(1);
+            (self.refused, self.wanted) = (self.refused.saturating_add(1), total);
             return Err(Fail::Miss(Miss::Error(format!(
                 "the query needs more memory than its cap: {} needs {}{}, over the query's cap of {} \
                  (dax.memory query_budget, BICRAFT_QUERY_BUDGET, or the memory budget)",
@@ -288,7 +316,7 @@ impl QueryMem {
             let owner = (class == bicraft_mem::Class::Query).then_some(total);
             if let Err(e) = res.grow(bytes, owner, local) {
                 self.prune();
-                self.refused = self.refused.saturating_add(1);
+                (self.refused, self.wanted) = (self.refused.saturating_add(1), total);
                 return Err(Fail::Miss(Miss::Error(format!(
                     "the query needs more memory than the process allows: {} needs {}{}, {e}",
                     what(),
@@ -304,6 +332,25 @@ impl QueryMem {
             bytes,
             _res: res,
         })
+    }
+
+    /// The error of `what`, for which there is no room: `bytes` more than what is held.
+    pub(super) fn no_room(&mut self, what: &str, bytes: usize) -> Fail {
+        let used = self.used.get();
+        self.wanted = used.saturating_add(bytes);
+        let limit = match (self.cap, self.pool.and_then(bicraft_mem::Pool::limit)) {
+            (Some(cap), _) => format!(
+                "the query's cap of {} (dax.memory query_budget, BICRAFT_QUERY_BUDGET, or the memory budget)",
+                mb(cap)
+            ),
+            (None, Some(limit)) => format!("the memory limit of {} (BICRAFT_MEMORY_LIMIT)", mb(limit)),
+            (None, None) => "what it may hold".to_string(),
+        };
+        Fail::Miss(Miss::Error(format!(
+            "the query needs more memory than its cap: {what} needs {}{}, over {limit}",
+            mb(bytes),
+            held_text(used)
+        )))
     }
 
     /// Counts a table value an expression built (`what` names it), while it lives.
@@ -391,6 +438,11 @@ impl QueryMem {
     }
 }
 
+/// Whether the memory of the process, not a cap of the query's own, was refused.
+fn of_the_process(e: &Fail) -> bool {
+    matches!(e, Fail::Miss(Miss::Error(why)) if bicraft_mem::Refused::is_said_in(why))
+}
+
 /// " with N already held by its other tables", or nothing.
 fn held_text(used: usize) -> String {
     if used > 0 {
@@ -420,10 +472,22 @@ impl super::Engine<'_, '_> {
         if !self.mem.on() {
             return Ok(Charge::default());
         }
-        let store = &mut self.store;
-        let st = &mut *self.ctx.st;
-        self.mem
-            .charge(what, bytes, &mut |want| evict_own(store, st, want))
+        loop {
+            // (looked at before: the last of the others may end between the refusal and a look after it)
+            let waits = self.mem.waits();
+            let store = &mut self.store;
+            let st = &mut *self.ctx.st;
+            let made = self
+                .mem
+                .charge(what, bytes, &mut |want| evict_own(store, st, want));
+            match &made {
+                Err(e) if of_the_process(e) && waits => {
+                    self.tick(0)?;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                _ => return made,
+            }
+        }
     }
 
     /// Reserves `bytes` for `what` until the evaluation ends (results kept in the storage cache:
@@ -437,20 +501,72 @@ impl super::Engine<'_, '_> {
         Ok(())
     }
 
+    /// [`Engine::keep_charge`] for the result of a scan that the storage cache holds.
+    pub(super) fn keep_result(&mut self, bytes: usize) -> Result<(), Fail> {
+        let c = self.charge_bytes(&|| "a grouped scan's result".into(), bytes)?;
+        if self.mem.on() {
+            self.mem.results.push(c);
+        }
+        Ok(())
+    }
+
+    /// Lets go of the results of scans, what the storage cache holds of them too: what comes next has other groups.
+    pub(super) fn forget_results(&mut self) {
+        if !self.mem.on() {
+            return;
+        }
+        if let Some(s) = &mut self.store {
+            s.drop_results();
+        }
+        self.mem.results.clear();
+    }
+
+    /// [`Engine::forget_results`] where there is less room than they take.
+    pub(super) fn forget_results_for_room(&mut self) {
+        let held = self
+            .mem
+            .results
+            .iter()
+            .fold(0usize, |b, c| b.saturating_add(c.bytes));
+        if held > 0 && self.mem.room() < held {
+            self.forget_results();
+        }
+    }
+
     /// [`Engine::keep_charge`] that does not fail the query: `false` when the bytes do not fit (the
     /// caller then drops what they are for).
     pub(super) fn keep_soft(&mut self, what: &dyn Fn() -> String, bytes: usize) -> bool {
         if !self.mem.on() {
             return true;
         }
-        let refused = self.mem.refused;
+        let (refused, wanted) = (self.mem.refused, self.mem.wanted);
         match self.charge_bytes(what, bytes) {
             Ok(c) => {
                 self.mem.keep(c);
                 true
             }
             Err(_) => {
-                self.mem.refused = refused;
+                (self.mem.refused, self.mem.wanted) = (refused, wanted);
+                self.mem.left_out = self.mem.left_out.saturating_add(1);
+                false
+            }
+        }
+    }
+
+    /// [`Engine::keep_soft`] for the numbers of a grouping's combinations, which the storage cache holds with the results of scans.
+    pub(super) fn keep_soft_result(&mut self, what: &dyn Fn() -> String, bytes: usize) -> bool {
+        if !self.mem.on() {
+            return true;
+        }
+        let (refused, wanted) = (self.mem.refused, self.mem.wanted);
+        match self.charge_bytes(what, bytes) {
+            Ok(c) => {
+                self.mem.results.push(c);
+                true
+            }
+            Err(_) => {
+                (self.mem.refused, self.mem.wanted) = (refused, wanted);
+                self.mem.left_out = self.mem.left_out.saturating_add(1);
                 false
             }
         }

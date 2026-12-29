@@ -80,38 +80,8 @@ fn read_piece(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> io::Result<u
     Ok(h.finalize())
 }
 
-/// Positional read of exactly `buf.len()` bytes at `offset` (safe `std` positional reads: the
-/// file's cursor is not used, so several threads may read one file at once).
-#[cfg(unix)]
-pub fn fill(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
-}
-
 /// Positional read of exactly `buf.len()` bytes at `offset`.
-#[cfg(windows)]
-pub fn fill(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    let mut done = 0usize;
-    while done < buf.len() {
-        let rest = buf.get_mut(done..).unwrap_or_default();
-        let at = offset.saturating_add(u64::try_from(done).unwrap_or(u64::MAX));
-        match std::os::windows::fs::FileExt::seek_read(file, rest, at) {
-            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-            Ok(n) => done = done.saturating_add(n),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-/// Read of exactly `buf.len()` bytes at `offset`.
-#[cfg(not(any(unix, windows)))]
-pub fn fill(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = file;
-    f.seek(SeekFrom::Start(offset))?;
-    f.read_exact(buf)
-}
+pub use bicraft_env::aside::read_exact_at as fill;
 
 #[cfg(test)]
 mod tests {

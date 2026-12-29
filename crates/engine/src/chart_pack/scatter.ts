@@ -6,12 +6,13 @@
 // The TypeScript twin of crates/render/src/chart_pack/scatter.rs.
 "use strict";
 
-import { Out, PAD, Prim, axisInk, cellLabel, cellNum, cellText, circle, compact, dashes, dressed, est, fit, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendAside, legendExtra, legendPlace, legendTitle, line, localNum, pctLabel, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, placesOf, plotBack, poly, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { Out, PAD, Prim, axisInk, cellLabel, cellNum, cellText, circle, compact, dashes, dressed, est, fit, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendAside, legendExtra, legendPlace, legendTitle, line, localNum, pctLabel, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, placesOf, plotBack, poly, rect, rowsOf, shownOr, text, textIn, unitText } from "./kit";
 import { rowColorIn } from "./runtime/fills";
 import { Domain, domain, inside, tickDecimals } from "./spec";
 import { Look, bar, boxed, color, dim, mix, pushCard, textW, valueWeight } from "./runtime/style";
 import { inked } from "./runtime/contrast";
 import { Cut, cut, nothing, unread } from "./runtime/cuts";
+import { everyTick, meets, nameIn, titled } from "./runtime/room";
 import { word } from "./runtime/strings";
 
 /** Most points drawn (every one of them; the rows after it are left out and the visual says so). */
@@ -26,6 +27,8 @@ export const MAX_CELL_ROWS = 1000;
 const BINS = 20;
 /** The side of a marginal strip. */
 const STRIP = 40;
+/** The least width and height of a visual with marginal strips. */
+const STRIPS = [200, 160];
 
 interface Pt {
     row: number;
@@ -137,7 +140,7 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     const labelCount = Math.floor(optNum(o, "labelCount", 1, MAX_LABELS, 5));
     const tg = textIn(input, "legend", k.name, k.label);
     const showLegend = shownOr(tg, optBool(o, "showLegend", true));
-    const place = legendPlace(input, "Top");
+    const place = legendPlace(input, "Top", w, h);
     const legendTop = place !== "Bottom";
     const lgTitle = legendTitle(input, 1);
     const fontSize = tl.set.size;
@@ -168,7 +171,7 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     // the groups' colours, or the one marker colour set
     const colors = groups.map((g, i) => (other(i) ? otherInk(k) : optColor(o, "markerColor", color(k, i))));
     pushCard(p, k, w, h);
-    const named = showLegend && !(groups.length === 1 && groups[0] === "");
+    const named = showLegend && place !== "" && !(groups.length === 1 && groups[0] === "");
     // the legend at the left or right takes its column from the plot
     const side = named ? legendAside(out, k, place, lgTitle, groups, colors, w, h, tg, "shape") : 0;
     w -= side;
@@ -188,8 +191,8 @@ export function layoutScatter(input: any, w: number, h: number): Out {
         lw = Math.max(lw, est(l, ty.set.size));
     }
     const x0 = PAD + Math.max(lw, 10) + 6;
-    const yTitle = shownOr(tyt, true) ? nameOf(input, 3) : "";
-    const xTitle = shownOr(txt, true) ? nameOf(input, 2) : "";
+    const yTitle = shownOr(tyt, true) && titled(h) ? nameOf(input, 3) : "";
+    const xTitle = shownOr(txt, true) && titled(h) ? nameOf(input, 2) : "";
     if (yTitle !== "") {
         const grow = Math.max(tyt.set.size - k.tick, 0);
         const s = fit(yTitle, tyt.set.size, w - 2 * PAD);
@@ -200,7 +203,8 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     } else {
         top += 6;
     }
-    const strips = marginals !== "none";
+    // the strips leave a small visual to the points
+    const strips = marginals !== "none" && w >= STRIPS[0] && h >= STRIPS[1];
     const y0 = top + (strips ? STRIP : 0);
     const x1 = w - PAD - (strips ? STRIP : 0);
     const xRow = showX ? 18 + Math.max(tx.set.size - k.tick, 0) : 4;
@@ -212,10 +216,11 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     const sx = (v: number) => x0 + ((v - xd.lo) / (xd.hi - xd.lo)) * (x1 - x0);
     const sy = (v: number) => y1 - ((v - yd.lo) / (yd.hi - yd.lo)) * (y1 - y0);
     plotBack(p, o, x0, y0, x1 - x0, y1 - y0);
+    const everyY = everyTick(yd, y1 - y0, ty.set.size);
     for (let i = 0; i < yd.ticks.length; i++) {
         const yy = sy(yd.ticks[i]);
         gridLine(p, o, k, x0, yy, x1, yy);
-        if (showY) {
+        if (showY && i % everyY === 0) {
             p.push(dressed(text(x0 - 4, yy, yLabels[i], ty.set.size, k.text, "end"), ty));
         }
     }
@@ -264,8 +269,18 @@ export function layoutScatter(input: any, w: number, h: number): Out {
             p.push(dressed(text(x1, h - PAD - 5 - bottom - Math.max(txt.set.size - k.tick, 0) / 2, s, txt.set.size, k.text, "end"), txt));
         }
     }
+    // the quadrants' shares keep their place: no label lies over them
+    const held: number[][] = [];
     if (quadrants) {
+        const from = p.length;
         quadrantMarks(p, k, o, pts, qx, qy, xd, yd, sx, sy, x0, x1, y0, y1, lang);
+        for (const q of p.slice(from)) {
+            if (q.t === "text") {
+                const wide = est(q.text, q.size);
+                const a = q.anchor === "end" ? q.x - wide : q.x;
+                held.push([a - 2, q.y - q.size / 2 - 1, a + wide + 2, q.y + q.size / 2 + 1]);
+            }
+        }
     }
     // the marks: points (largest behind) or density cells
     const radius: number[] = [];
@@ -334,6 +349,7 @@ export function layoutScatter(input: any, w: number, h: number): Out {
             }
         }
     }
+    // a label that would lie over one already placed is left out
     const tags: Tag[] = [];
     for (const i of chosen) {
         const q = pts[i];
@@ -343,29 +359,69 @@ export function layoutScatter(input: any, w: number, h: number): Out {
         }
         const cx = sx(q.x);
         const r = radius[i];
-        const ty = Math.min(Math.max(sy(q.y), y0 + fontSize / 2), y1 - fontSize / 2);
+        const at = Math.min(Math.max(sy(q.y), y0 + fontSize / 2), y1 - fontSize / 2);
         let gx = cx + r + 3;
         let anchor = "start";
-        if (gx + est(s, fontSize) > x1) {
+        const half = fontSize / 2;
+        // whether another point is under a text from `a` to `b`
+        const over = (a: number, b: number, ty: number) =>
+            !useDensity &&
+            pts.some((o, j) => {
+                const px = sx(o.x);
+                const py = sy(o.y);
+                return j !== i && px + radius[j] > a && px - radius[j] < b && py + radius[j] > ty - half && py - radius[j] < ty + half;
+            });
+        const wide = est(s, fontSize);
+        const beside = [cx - r - 3 - wide, at - half, cx - r - 3, at + half];
+        const clear = beside[0] >= x0 && !over(beside[0], beside[2], at) && !tags.some((t) => meets(t.box, beside));
+        if (gx + wide > x1 || (over(gx, gx + wide, at) && clear)) {
             gx = cx - r - 3;
             anchor = "end";
-            s = fit(s, fontSize, gx - 1);
+            s = nameIn(s, fontSize, gx - x0 - 3);
             if (s === "") {
                 continue;
             }
         }
         const tw = est(s, fontSize);
         const bx0 = anchor === "start" ? gx : gx - tw;
-        tags.push({ x: gx, y: ty, s, anchor, box: [bx0, ty - fontSize / 2, bx0 + tw, ty + fontSize / 2] });
+        // a label that would lie over a quadrant's share goes a line down, or up
+        const boxAt = (t: number) => [bx0, t - half, bx0 + tw, t + half];
+        const down = fontSize + 4;
+        const ty = [at, at + down, at - down].filter((t) => t - half >= y0 - 0.01 && t + half <= y1 + 0.01 && !held.some((b) => meets(b, boxAt(t))))[0];
+        if (ty === undefined) {
+            continue;
+        }
+        const box = boxAt(ty);
+        if (tags.some((t) => meets(t.box, box))) {
+            continue;
+        }
+        tags.push({ x: gx, y: ty, s, anchor, box, plate: useDensity || over(box[0], box[2], ty) });
     }
     // the trend's R² text keeps clear of the point labels; a label it cannot avoid is left out
     let r2box: number[] | null = null;
     if (trend) {
-        r2box = trendMarks(p, k, o, pts, mx, my, xd, yd, sx, sy, x0, x1, y0, y1, tags.map((t) => t.box), lang);
+        r2box = trendMarks(p, k, o, pts, mx, my, xd, yd, sx, sy, x0, x1, y0, y1, tags.map((t) => t.box).concat(held), lang);
+    }
+    // a plate of the surface's colour behind a text that lies over points
+    const plateOf = (b: number[]): Prim => {
+        const plate = rect(b[0] - 2, b[1] - 1, b[2] - b[0] + 4, b[3] - b[1] + 2, k.surface, 0.9);
+        plate.rx = 3;
+        plate.role = "pill";
+        return plate;
+    };
+    if (r2box !== null) {
+        const b = r2box;
+        const under = pts.some((o, j) => sx(o.x) + radius[j] > b[0] && sx(o.x) - radius[j] < b[2] && sy(o.y) + radius[j] > b[1] && sy(o.y) - radius[j] < b[3]);
+        if (useDensity || under) {
+            p.splice(p.length - 1, 0, plateOf(b));
+        }
     }
     for (const t of tags) {
         if (r2box !== null && meets(t.box, r2box)) {
             continue;
+        }
+        if (t.plate) {
+            p.push(plateOf(t.box));
         }
         p.push(dressed(textW(t.x, t.y, t.s, fontSize, k.label, t.anchor, 0, valueWeight(k)), tl));
     }
@@ -379,11 +435,8 @@ interface Tag {
     s: string;
     anchor: string;
     box: number[];
-}
-
-/** Whether two boxes (`[x0, y0, x1, y1]`) come within 1 px of each other. */
-export function meets(a: number[], b: number[]): boolean {
-    return a[0] < b[2] + 1 && b[0] < a[2] + 1 && a[1] < b[3] + 1 && b[1] < a[3] + 1;
+    /** It lies over other points: a plate of the surface's colour is behind it. */
+    plate: boolean;
 }
 
 function quadrantMarks(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: number, xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number, lang: string): void {
@@ -394,7 +447,7 @@ function quadrantMarks(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: nu
     if (qy >= yd.lo && qy <= yd.hi) {
         dashes(p, [[x0, sy(qy)], [x1, sy(qy)]], ink, 1, 4, 3);
     }
-    if (y1 - y0 < 40) {
+    if (y1 - y0 < 60 || x1 - x0 < 160) {
         return;
     }
     // top right, top left, bottom left, bottom right
@@ -414,7 +467,7 @@ function quadrantMarks(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: nu
     for (let i = 0; i < 4; i++) {
         const label = optText(o, keys[i], 60);
         const share = pctLabel((n[i] / pts.length) * 100, 0, lang);
-        const s = fit(label !== "" ? `${label} · ${share}` : share, k.tick, (x1 - x0) / 2 - 8);
+        const s = nameIn(label !== "" ? `${label} · ${share}` : share, k.tick, (x1 - x0) / 2 - 8);
         if (s !== "") {
             p.push(textW(at[i][0], at[i][1], s, k.tick, k.text, at[i][2], 0, 600));
         }
@@ -589,7 +642,7 @@ function trendMarks(p: Prim[], k: Look, o: any, pts: Pt[], mx: number, my: numbe
     const s = `R² = ${localNum(fmtFixed(r2v, 2), lang)}`;
     const tw = est(s, k.tick);
     // above the line's end, below it, a line further up and down, above and below its start,
-    // then the plot's top left and bottom right corners: the first place clear of every point
+    // then the plot's top left and bottom right corners and its middle: the first place clear of every point
     // label (`avoid`), else the first
     const far = 8 + k.tick + 3;
     const places = [
@@ -601,6 +654,8 @@ function trendMarks(p: Prim[], k: Look, o: any, pts: Pt[], mx: number, my: numbe
         [ax + 4 + tw, ay + 8],
         [x0 + 4 + tw, y0 + 6],
         [x1 - 4, y1 - 6],
+        [(x0 + x1 + tw) / 2, y0 + 6],
+        [(x0 + x1 + tw) / 2, y1 - 6],
     ];
     const boxOf = (q: number[]) => {
         const tx = Math.max(q[0], x0 + tw + 2);

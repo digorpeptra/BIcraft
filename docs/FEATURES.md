@@ -78,7 +78,7 @@ every step the editor's menus write runs over blocks of columns on every core (G
 the privacy firewall, query folding for the database connectors; the Power Query editor (steps,
 transforms, types detected, preview, each step's preview kept once read and renames that evaluate nothing,
 profiling, dependencies, query groups, functions tied to their query, a column from examples or
-from a custom function, diagnostics over a session; its
+from a custom function, the files of a folder combined as one of them is read (`query.combine_files`; its queries accepted by Desktop 2.161.851.0), diagnostics over a session; its
 output opened and saved in Desktop 2.161.851.0), the Navigator, `.pbids` files and
 the Advanced editor with formatting, completion and signature help.
 
@@ -86,7 +86,9 @@ the Advanced editor with formatting, completion and signature help.
 the rows into a PBIP's data cache or a PBIX's `DataModel` (`bicraft-cli refresh`). A connector
 runs only when the caller allows its family. A project's rows stay between sessions, for their owner
 only and out of git; the window says when they were read and why they are out of date
-(`model.data_state`), and a command removes them (`model.forget_data`, G270). DirectQuery tables can be read live from allowed
+(`model.data_state`), and a command removes them (`model.forget_data`, G270). What BIcraft
+keeps on the computer between sessions is listed, limited and removed in one place, File › Options ›
+Kept on this computer (`view.kept`, G976). DirectQuery tables can be read live from allowed
 sources, with filters and simple aggregates sent to the source (not compared with Desktop, G10).
 A refresh, of a project or a PBIX, loads its import tables in parallel (File › Options › Data
 load › Parallel loading of tables; a PBIX writes the bytes a serial refresh writes) and applies
@@ -100,7 +102,8 @@ matching rules Desktop 2.160.1233.0 was seen to follow (G106).
 file or the agent, outlines what they change and opens the saved file in Power BI Desktop (on a
 server, downloads it). Readers cross-filter,
 cross-highlight, drill, follow drillthrough, see report-page tooltips and records, apply
-bookmarks, view as a role, and export a page to PDF (tagged) or a visual's data to CSV or XLSX
+bookmarks, view as a role, and export a page to PDF (tagged) or a visual's data to CSV or XLSX; a report opened again shows
+the page and the values it last showed while its data loads (G936)
 ([render.md](render.md), [view-snapshot.md](view-snapshot.md)). A right-click on a data point
 explains what made it go up or down, or an anomaly, with BIcraft's own method, and can add the
 explanation to the page as a visual ([analyze-point.md](analyze-point.md)).
@@ -202,13 +205,13 @@ Style card says so (since 2026-12-23, G274, not opened in Desktop). The first fo
 | Visual | Notable limits |
 |---|---|
 | BIcraft Spec (a chart from a declarative JSON spec) | Landing page and stacked areas and lines not seen in Desktop (G105) |
-| BIcraft Histogram, Bullet, Box Plot, Dumbbell | High contrast not checked in Desktop (G110); 200 bins, 100 boxes, 100 and 200 rows, what passes them said under the drawing |
+| BIcraft Histogram, Bullet, Box Plot, Dumbbell | High contrast not checked in Desktop (G110), nor the scroll of the bullet, box plot and dumbbell (G1017); 200 bins, 200 lines in a slope chart, what passes them said under the drawing |
 | BIcraft Org Chart, Venn, Marimekko, Calendar Heatmap | Org chart pictures from a `data:` URL only, a large tree moved by drag, wheel or keys but drawn whole in the HTML viewer; not opened in Desktop since (G109) |
 | BIcraft Sankey | Cycles left out with a note (G113) |
-| BIcraft Line / Area+, Waterfall+, Gauge / KPI+, Scatter+ | Text format cards seen in Desktop on nine of the fourteen visuals (G119); every chart-pack visual takes every colour it draws in its format pane, with gridlines, plot area and outlines where it has them, and BIcraft's Format pane has their cards; a Tooltips well on the Scatter+, Line / Area+, Marimekko, Waterfall+ and Gauge / KPI+; a title on the legends, which go at any side; a measure's colour (fx) on some marks, a total and a gauge's value among them; not one colour per series chosen by its name, and none of it checked in Desktop (G151) |
+| BIcraft Line / Area+, Waterfall+, Gauge / KPI+, Scatter+ | Text format cards seen in Desktop on nine of the fourteen visuals (G119); every chart-pack visual takes every colour it draws in its format pane, with gridlines, plot area and outlines where it has them, and BIcraft's Format pane has their cards; a Tooltips well on the Scatter+, Line / Area+, Marimekko, Waterfall+ and Gauge / KPI+; a title on the legends, which go at any side, the Spec visual's included; a measure's colour (fx) on some marks, a total and a gauge's value among them; not one colour per series chosen by its name, and none of it checked in Desktop (G151) |
 | BIcraft Card, List slicer, Matrix (since 2026-12-23) | Not opened in Desktop; stand in for the built-in ones where a report is read from the right; one width for every value column, no colour from a measure, and in the app only the first 30,000 rows (G274) |
 
-The seventeen read 30,000 rows (the Spec visual 1,000) and say on a line what they do not draw
+The seventeen draw their data from 120 x 80 pixels, title and margins not counted, say in a smaller place that they have no room (G1016, G1065), read 30,000 rows (the Spec visual 1,000) and say on a line what they do not draw
 ([drawing-limits.md](drawing-limits.md)); a click on a mark of many rows selects its first 1,000 (G547).
 
 The seventeen speak English, French, German, Spanish, Brazilian Portuguese, Japanese and
@@ -242,7 +245,7 @@ and Db2 servers in containers (2026-12-24, G482, G612).
 | SQL Server | `Sql.Database`, `Sql.Databases` | SQL Server 2022 (2026-12-23, `crates/sqlserver/tests/real_server.rs`, a SQL login) and a fake TDS server (`crates/sqlserver/tests/fake_tds.rs`: Entra ID and NTLM logins); binary columns left out of a load, said (2026-12-23); no real domain, no Kerberos (G68, [formats/tds.md](formats/tds.md)) |
 | PostgreSQL | `PostgreSQL.Database` | A fake server (`crates/postgres/tests/fake_pg.rs`), and one local test server when `BICRAFT_POSTGRESQL_TEST_SERVER` is set; DirectQuery visuals over a real PostgreSQL 16.16 compared with the same tables imported (2026-12-23); no Kerberos or GSSAPI (G21) |
 | Snowflake | `Snowflake.Databases` | A fake account (`crates/snowflake/tests/sql_api.rs`), and one trial account when `BICRAFT_SNOWFLAKE_LIVE_DIR` is set; programmatic access token only (G21). Get data's Snowflake entry (token entered for the host, Navigator) is tested against the fake only (G58) |
-| Databricks | `Databricks.Catalogs`, `Databricks.Query` and the multi-cloud forms | A fake warehouse (`crates/databricks/tests/statement_api.rs`); **untested** against a real workspace (G21). Get data's Databricks entry (token entered for the host, Navigator) is tested against the fake only (G58) |
+| Databricks | `Databricks.Catalogs`, `Databricks.Query` and the multi-cloud forms | A fake warehouse (`crates/databricks/tests/statement_api.rs`); **untested** against a real workspace (G21, G856). Large results as Arrow files, several at a time, when external links are allowed ([formats/databricks-results.md](formats/databricks-results.md)). Get data's Databricks entry (token entered for the host, Navigator) is tested against the fake only (G58) |
 | MySQL | `MySQL.Database` | A fake server (`crates/mysql/tests/`), and real MySQL 8.0 and 8.4 servers (TLS and both sign-in methods on 8.4; folded queries and DirectQuery visuals equal to the rows imported, 2026-12-24); not compared with Desktop's connector (G21, [formats/mysql.md](formats/mysql.md)) |
 | MariaDB | `MariaDB.Contents` (the MySQL connector's client) | The fake MySQL server's MariaDB mode; `MariaDB.Contents` **untested** against a real MariaDB server, whose tables `MySQL.Database` read from MariaDB 10.11.14 (2026-12-23, without TLS), DirectQuery visuals compared with the same tables imported; TLS with a user and password (`mysql_native_password`, or the password inside TLS); navigation by `Name`/`Kind`, every database or one (`server;database` too); MySQL's folded queries and DirectQuery's grouped query; Get data's MariaDB entry; the Navigator's M not compared with Desktop (G21, G58, [formats/mysql.md](formats/mysql.md) *MariaDB*) |
 | Vertica | `Vertica.Database` (the PostgreSQL connector's client in its Vertica mode) | The fake PostgreSQL server's Vertica mode only; **untested** against a real Vertica server; TLS (the PostgreSQL settings) with a user and password (SHA-512, MD5, or the password inside TLS); navigation by schema then table (`Name`/`Kind`), simple queries with text results, folded queries and DirectQuery's grouped query in Vertica's SQL (sorts not folded); no native query or foreign keys; Get data's Vertica entry; the Navigator's M not compared with Desktop (G21, G58, [formats/vertica.md](formats/vertica.md)) |

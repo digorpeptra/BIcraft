@@ -13,8 +13,8 @@ use super::convert::CultureInfo;
 use super::described::Meta;
 use super::lib;
 use super::value::{
-    Flow, Func, Kind, MError, MType, Num, Packing, Record, Res, Table, Value, err, expr_err, fatal,
-    unsupported,
+    Flow, Func, Kind, MError, MType, Num, Packing, Record, Res, Table, Value, err, err_about, expr_err,
+    fatal, missing_column, missing_field, not_enough, unsupported,
 };
 use crate::Error;
 
@@ -104,6 +104,9 @@ pub(crate) struct Interp {
     /// With [`Self::row_hint`], the first rows are only looked at (the Navigator checks whether a
     /// sheet starts with headers): a workbook item may then have fewer columns than a full read.
     pub peek_rows: bool,
+    /// The next added column is wanted for no row past those asked for: each may read a file
+    /// (`prefix`).
+    few_rows: bool,
     /// The data privacy firewall (`super::firewall`), when it runs.
     pub(crate) firewall: Option<Box<super::firewall::Firewall>>,
     /// The step tables read and kept (`reuse`), when the caller asked for it.
@@ -169,6 +172,11 @@ impl Interp {
         if let Some(t) = &self.trace {
             t.source(kind, path);
         }
+    }
+
+    /// Where the type step of the column `name` notes the numbers it rounds, when the caller keeps it.
+    pub(crate) fn losing(&self, name: &str) -> Option<crate::stamp::Losing> {
+        self.trace.as_ref().map(|t| t.losing(name))
     }
 
     /// The UTC clock the caller gave; reading it makes the evaluation volatile.
@@ -242,6 +250,7 @@ impl Interp {
             random_draws: 0,
             row_hint: None,
             peek_rows: false,
+            few_rows: false,
             firewall: super::firewall::Firewall::new(&opts.privacy),
             requests: None,
             request_log: opts.requests.clone(),
@@ -502,6 +511,41 @@ impl Interp {
         Err(false)
     }
 
+    /// The steps counted so far, for [`Interp::set_counted`].
+    pub(crate) fn counted(&self) -> u64 {
+        self.steps
+    }
+
+    /// Counts `steps` in all: for work whose result is thrown away and which is done again another way,
+    /// counted once.
+    pub(crate) fn set_counted(&mut self, steps: u64) {
+        self.steps = steps;
+    }
+
+    /// The value of the name `name` where it is bound, or of the library, when it is evaluated already.
+    pub(crate) fn known(&self, env: &Env, name: &str) -> Option<Value> {
+        let shared = |g: &Rc<Frame>| Some((Rc::clone(g), g.names.iter().position(|n| &**n == name)?));
+        let at = match Self::bound(env, name, true) {
+            Ok(at) => Some(at),
+            Err(_) => self.globals.as_ref().and_then(shared),
+        };
+        match at {
+            Some((f, i)) => match &*f.slots.get(i)?.try_borrow().ok()? {
+                Slot::Done(v, _) => Some(v.clone()),
+                _ => None,
+            },
+            None => self
+                .lib
+                .get(name)
+                .map(|b| Value::Function(Rc::new(Func::Builtin(b)))),
+        }
+    }
+
+    /// Whether the value of the name `name`, evaluated already, has metadata, or an item of it.
+    pub(crate) fn is_described(&self, env: &Env, name: &str) -> bool {
+        matches!(self.known(env, name), Some(Value::Described(_)))
+    }
+
     fn lookup(&mut self, env: &Env, name: &str, inclusive: bool) -> Res<Value> {
         match Self::bound(env, name, inclusive) {
             Ok((f, i)) => return self.force(&f, i),
@@ -666,6 +710,7 @@ impl Interp {
                 Ok(self.gather(Value::Record(Rc::new(Record {
                     names: Rc::new(names),
                     view_error: false,
+                    ty: None,
                     values,
                 }))))
             }
@@ -743,7 +788,7 @@ impl Interp {
                 let m = self.eval_whole(m, env)?;
                 self.describe(v, &m)
             }
-            Expr::Type(t) => Ok(Value::ty(self.eval_type(t, env)?)),
+            Expr::Type(t) => Ok(Value::type_part(self.eval_type(t, env)?).bare()),
             Expr::Error(x) => {
                 let v = self.eval(x, env)?;
                 Err(Flow::Err(Rc::new(self.error_from_value(v)?)))
@@ -940,12 +985,25 @@ impl Interp {
                     _ => return expr_err("A table type needs a record type for its rows."),
                 }
             }
-            TypeExpr::Expr(e) => match self.eval(e, env)? {
-                Value::Type(t) => (*t).clone(),
-                v => {
-                    return lib::conv_err(&v, "Type");
+            TypeExpr::Function(params, returns) => {
+                let params = self.eval_type(params, env)?;
+                let optional = params.ext().optional;
+                let named = params.fields.as_deref().into_iter().flatten();
+                MType::function(super::value::FnSig {
+                    params: named
+                        .map(|(n, t)| (n.clone(), t.clone(), optional.contains(n)))
+                        .collect(),
+                    returns: self.eval_type(returns, env)?,
+                })
+            }
+            // (`type table [A = (type text meta [a = 1])]`)
+            TypeExpr::Expr(e) => {
+                let v = self.eval_whole(e, env)?;
+                match v.as_type_part() {
+                    Some(t) => t,
+                    None => return lib::conv_err(v.plain(), "Type"),
                 }
-            },
+            }
         })
     }
 
@@ -981,7 +1039,11 @@ impl Interp {
                     Meta::Whole => continue,
                     Meta::Items(passed) if passed.contains(&i) => continue,
                     Meta::Items(_) => a.woven(),
-                    Meta::Nested => a.woven_twice(),
+                    Meta::First(passed) if passed.contains(&i) => continue,
+                    Meta::First(_) if i == 0 => a.woven(),
+                    Meta::Given if a.given_type().is_some() => continue,
+                    Meta::Cells if i == 0 => a.own_dropped(),
+                    Meta::Nested if i == 0 => a.woven_twice(),
                     _ => a.plain().clone(),
                 };
                 let whole = std::mem::replace(a, v);
@@ -1076,7 +1138,9 @@ impl Interp {
                     let plain = std::mem::replace(v, Value::Null);
                     *v = match (&described, b.meta) {
                         (Some(rows), _) => Value::describing_cells_of(rows, plain),
-                        (None, Meta::Items(_) | Meta::Nested) => plain.gathered(),
+                        (None, Meta::Items(_) | Meta::First(_) | Meta::Nested | Meta::Cells) => {
+                            plain.gathered()
+                        }
                         _ => plain,
                     };
                 }
@@ -1131,7 +1195,7 @@ impl Interp {
             Value::Record(r) => match r.get(name) {
                 Some(v) => v.clone().check(),
                 None if opt => Ok(Value::Null),
-                None => expr_err(format!("The field '{name}' of the record wasn't found.")),
+                None => missing_field(name, v),
             },
             Value::Table(t) => match t.index(name) {
                 Some(i) => {
@@ -1141,12 +1205,9 @@ impl Interp {
                     ))
                 }
                 None if opt => Ok(Value::Null),
-                None => expr_err(format!("The column '{name}' of the table wasn't found.")),
+                None => missing_column(name),
             },
-            other => expr_err(format!(
-                "We cannot apply field access to the type {}.",
-                lib::kind_title(other.kind())
-            )),
+            other => no_fields(other, Value::text(name)),
         }
     }
 
@@ -1166,7 +1227,7 @@ impl Interp {
                     match r.get(n) {
                         Some(v) => out.push((n.clone(), v.clone())),
                         None if opt => out.push((n.clone(), Value::Null)),
-                        None => return expr_err(format!("The field '{n}' of the record wasn't found.")),
+                        None => return missing_field(n, v),
                     }
                 }
                 Ok(Value::Record(Rc::new(Record::new(out))))
@@ -1176,10 +1237,10 @@ impl Interp {
                 let missing = if opt { 2.0 } else { 0.0 };
                 lib::table::select_columns(self, t, &Value::list(names), &Value::num(missing))
             }
-            other => expr_err(format!(
-                "We cannot apply field access to the type {}.",
-                lib::kind_title(other.kind())
-            )),
+            other => no_fields(
+                other,
+                Value::list(names.iter().map(|n| Value::Text(n.clone())).collect()),
+            ),
         }
     }
 
@@ -1203,9 +1264,7 @@ impl Interp {
                 match idx.and_then(|k| l.get(k)) {
                     Some(v) => v.clone().check(),
                     None if opt => Ok(Value::Null),
-                    None => expr_err(
-                        "There weren't enough elements in the enumeration to complete the operation.",
-                    ),
+                    None => not_enough(v),
                 }
             }
             (Value::Table(t), Value::Number(n)) => {
@@ -1213,15 +1272,17 @@ impl Interp {
                 match idx.filter(|k| *k < t.rows.len()) {
                     Some(k) => Ok(row_record(t, &t.rows.row(k))),
                     None if opt => Ok(Value::Null),
-                    None => expr_err(
-                        "There weren't enough elements in the enumeration to complete the operation.",
-                    ),
+                    None => not_enough(v),
                 }
             }
             (Value::Table(t), Value::Record(key)) => match self.row_of_key(t, key)? {
                 Some(k) => Ok(row_record(t, &t.rows.row(k))),
                 None if opt => Ok(Value::Null),
-                None => expr_err("The key didn't match any rows in the table."),
+                None => {
+                    let detail = Value::record(vec![("Key", i.clone()), ("Table", v.clone())]);
+                    let message = "The key didn't match any rows in the table.";
+                    err_about("Expression.Error", message, detail)
+                }
             },
             (a, b) => expr_err(format!(
                 "We cannot apply operator {{}} to types {} and {}.",
@@ -1238,7 +1299,7 @@ impl Interp {
         for n in key.names.iter() {
             match t.index(n) {
                 Some(c) => cols.push(c),
-                None => return expr_err(format!("The column '{n}' of the table wasn't found.")),
+                None => return missing_column(n),
             }
         }
         let mut hit = None;
@@ -1249,7 +1310,12 @@ impl Interp {
                 .zip(key.values.iter())
                 .all(|(c, kv)| r.get(*c).is_some_and(|cell| values_equal(cell, kv)));
             if matches && hit.replace(i).is_some() {
-                return expr_err("The key matched more than one row in the table.");
+                let detail = Value::record(vec![
+                    ("Key", Value::Record(Rc::new(key.clone()))),
+                    ("Table", Value::Table(Rc::new(t.clone()))),
+                ]);
+                let message = "The key matched more than one row in the table.";
+                return err_about("Expression.Error", message, detail);
             }
         }
         Ok(hit)
@@ -1315,11 +1381,22 @@ impl Interp {
     }
 
     pub(crate) fn op_error<T>(&self, op: &str, a: &Value, b: &Value) -> Res<T> {
-        expr_err(format!(
+        let message = format!(
             "We cannot apply operator {op} to types {} and {}.",
             lib::kind_title(a.kind()),
             lib::kind_title(b.kind())
-        ))
+        );
+        // `and` and `or` are told one operand only
+        let detail = if matches!(op, "and" | "or") {
+            Value::Null
+        } else {
+            Value::record(vec![
+                ("Operator", Value::text(op)),
+                ("Left", a.clone()),
+                ("Right", b.clone()),
+            ])
+        };
+        err_about("Expression.Error", message, detail)
     }
 
     pub fn binary(&mut self, op: BinOp, a: Value, b: Value) -> Res<Value> {
@@ -1449,6 +1526,16 @@ impl Interp {
     }
 }
 
+/// The error of fields read in a value that has none.
+fn no_fields<T>(v: &Value, key: Value) -> Res<T> {
+    let message = format!(
+        "We cannot apply field access to the type {}.",
+        lib::kind_title(v.kind())
+    );
+    let detail = Value::record(vec![("Value", v.clone()), ("Key", key)]);
+    err_about("Expression.Error", message, detail)
+}
+
 /// Drops the metadata of a result ([`Value::bare`]).
 #[cold]
 fn bare_result(r: &mut Res<Value>) {
@@ -1512,6 +1599,7 @@ pub(crate) fn row_record(t: &Table, row: &[Value]) -> Value {
     Value::Record(Rc::new(Record {
         names: t.names(),
         view_error: false,
+        ty: None,
         values: row.to_vec(),
     }))
 }

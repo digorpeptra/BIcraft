@@ -79,7 +79,7 @@ pub(crate) struct Side<'a> {
 }
 
 /// Draws the legend `s` of `items` (name, colour) in a visual `w` by `h`, as many rows as the
-/// height holds; `mark` tells swatch `i` apart in high contrast.
+/// height holds, the last one how many are left out when some are; `mark` tells swatch `i` apart in high contrast.
 pub(crate) fn draw<'a>(
     out: &mut Vec<Prim>,
     k: &Look,
@@ -93,10 +93,14 @@ pub(crate) fn draw<'a>(
     let x = left(s.place, s.wide, w);
     let tall = size.max(10.0);
     let mut y = title(out, k, s.title, x, s.wide, t);
-    for (i, (name, color)) in items.into_iter().enumerate() {
-        if y + tall > h - PAD {
-            break;
-        }
+    let items: Vec<(&str, &str)> = items.into_iter().collect();
+    let rows = ((h - PAD - y + 6.0) / (tall + 6.0)).floor().max(0.0) as usize;
+    let shown = if items.len() > rows {
+        rows.saturating_sub(1)
+    } else {
+        rows
+    };
+    for (i, (name, color)) in items.iter().copied().take(shown).enumerate() {
         out.push(mark(k.swatch(x, y + tall / 2.0 - 5.0, 10.0, color), i));
         let name = fit(name, size, s.wide - PAD - 14.0);
         if !name.is_empty() {
@@ -104,5 +108,10 @@ pub(crate) fn draw<'a>(
             out.push(dressed(p, t));
         }
         y += tall + 6.0;
+    }
+    if items.len() > rows && rows > 0 {
+        let more = format!("+{}", items.len() - shown);
+        let p = text_w(x + 14.0, y + tall / 2.0, more, size, s.ink, "start", 0.0, 400);
+        out.push(dressed(p, t));
     }
 }

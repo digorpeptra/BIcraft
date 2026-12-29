@@ -4,6 +4,7 @@
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
+use bicraft_env::aside::FileBytes;
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::deferred::{ArchiveSource, Deferred, FileSource, MemorySource, ReadSeek};
@@ -63,6 +64,27 @@ impl Part {
             stored,
             deferred: None,
         }
+    }
+
+    /// A stored part ([`Package::put_shared`]).
+    pub fn shared(name: impl Into<String>, data: impl Into<FileBytes>) -> Part {
+        let data = data.into();
+        // (one that cannot be read back says so where it is written)
+        if data.len() < SHARED_MIN
+            && let Ok(bytes) = data.clone().into_vec()
+        {
+            return Part::new(name, bytes, true);
+        }
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let mut part = Part::new(name, Vec::new(), true);
+        part.deferred = Some(Deferred {
+            data_offset: 0,
+            compressed_size: size,
+            size,
+            crc32: data.crc32(),
+            source: Arc::new(MemorySource::new(data)),
+        });
+        part
     }
 
     /// Decompressed size.
@@ -288,6 +310,19 @@ impl Package {
         self.parts.iter().any(Part::is_deferred)
     }
 
+    /// Takes the parts set aside in temporary files ([`Package::put_shared`]) into memory, which gives their room on
+    /// the disk back once no copy of the package is left; whether there was one.
+    pub fn hold_set_aside(&mut self) -> std::io::Result<bool> {
+        let mut any = false;
+        for d in self.parts.iter_mut().filter_map(|p| p.deferred.as_mut()) {
+            if let Some(held) = d.source.held() {
+                d.source = held?;
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
     /// Points the deferred parts at `source`, an archive this package was just written to
     /// (after a save replaced the file they came from). Each deferred part must be in `source`
     /// with the same sizes and CRC.
@@ -373,23 +408,12 @@ impl Package {
     }
 
     /// [`Package::put`] of a stored part of many bytes, held once however many copies of the package
-    /// are made: a deferred part whose source is memory, until [`Package::rebind_deferred`] points
+    /// are made: a deferred part whose source is memory, or where they were set aside, until [`Package::rebind_deferred`] points
     /// it at the file the package was saved to. A small part is [`Package::put`].
-    pub fn put_shared(&mut self, name: &str, data: Vec<u8>) {
-        if data.len() < SHARED_MIN {
-            return self.put(name, data, true);
-        }
-        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        let deferred = Deferred {
-            data_offset: 0,
-            compressed_size: size,
-            size,
-            crc32: crc32fast::hash(&data),
-            source: Arc::new(MemorySource::new(data)),
-        };
-        self.put(name, Vec::new(), true);
-        if let Some(p) = self.parts.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
-            p.deferred = Some(deferred);
+    pub fn put_shared(&mut self, name: &str, data: impl Into<FileBytes>) {
+        match self.parts.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
+            Some(p) => *p = Part::shared(p.name.clone(), data),
+            None => self.parts.push(Part::shared(name, data)),
         }
     }
 }
@@ -892,6 +916,15 @@ mod tests {
             shared.get("DataModel").unwrap().bytes().is_err(),
             "read from the file"
         );
+        // set aside on the disk: the same, also once it is taken into memory
+        let aside = bicraft_env::aside::SetAside::new(dir.to_path_buf(), 0);
+        let mut set = sample();
+        set.put_shared("DataModel", aside.keep(bytes.clone()));
+        assert!(aside.bytes() > 0);
+        assert!(set.to_bytes().unwrap() == written);
+        assert!(set.hold_set_aside().unwrap());
+        assert!(set.to_bytes().unwrap() == written);
+        assert!(!set.hold_set_aside().unwrap());
         // a small part is an ordinary one
         shared.put_shared("DataModel", vec![1, 2, 3]);
         assert_eq!(shared.get("DataModel").unwrap().data, [1, 2, 3]);

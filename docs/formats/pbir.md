@@ -1041,8 +1041,8 @@ as a formatting object of its own (`singleVisual.objects.merge.bicraftDrill`), w
 bookmarks may still hold: it is kept as written and no longer applied.
 
 **A chart without `active` flags.** On a hierarchy axis with no projection marked, Desktop
-showed the top level only (three categories) before drilling, as it does for a matrix; BIcraft's
-evaluator draws every level of such a chart (`preview::drilled_out`; not changed here).
+showed the top level only (three categories) before drilling, as it does for a matrix. So does BIcraft
+since 2026-12-26 (`preview::drilled_out`), for the drill roles of each visual type; it drew every level before.
 
 ### The pages a bookmark holds
 

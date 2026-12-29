@@ -39,14 +39,14 @@ use bicraft_scan as scan;
 use super::super::super::dq::codes::Mix;
 use super::super::super::limit;
 use super::super::super::store::ColData;
-use super::super::iterator;
 use super::blocks::most_combos;
 use super::linear::{column_of, terms_agg};
 use super::numbered::{self, Numbered};
 use super::{
-    Acc, Agg, ColId, Combos, Engine, Env, FCtx, FKind, Fail, Filter, Lut, PredSet, SHORT_LIST, Scope, Tab,
-    TabId, V, internal, rel_key, trace,
+    Acc, Agg, ColId, Combos, Engine, Env, FCtx, FKind, Fail, Filter, Lut, PredSet, Scope, TabId, V, internal,
+    rel_key, trace,
 };
+use crate::preview::bound;
 
 /// Most groups of the fused key of the tally ([`Engine::grouped_weighted`]).
 const MAX_TALLY_GROUPS: usize = 1 << 22;
@@ -62,6 +62,13 @@ const MAX_ADDED: usize = limit(1 << 18, 1 << 10);
 
 /// Bytes an accumulator takes, about.
 const CELL_BYTES: usize = 48;
+
+/// Rows of a table for each value of a condition's column from which the values it keeps are a filter
+/// ([`Engine::kept_column`]): fewer, and finding them costs what the rows do.
+const ROWS_PER_KEPT: usize = limit(8, 2);
+
+/// Most of these values: a bit for each fits in a core's second-level cache.
+const MOST_KEPT: usize = 1 << 22;
 
 /// A grouping part: the column it stands for (the scan cache's key) and the lookup table from a
 /// column of the scanned table to its codes.
@@ -286,9 +293,10 @@ impl Kept {
         FCtx {
             filters: self.filters(),
             rels: fc.rels.clone(),
-            applied: fc.applied,
+            applied: fc.applied.clone(),
             memo: Default::default(),
             untold: Vec::new(),
+            nobody: false,
         }
     }
 }
@@ -398,7 +406,6 @@ impl Engine<'_, '_> {
                 let [Some(src), Some(body)] = args.as_slice() else {
                     return Ok(None);
                 };
-                let f = iterator(&f, body).to_string();
                 self.iterator_cells_shared(&f, (src, body), (s, fc), groups, combos)
             }
             _ => Ok(None),
@@ -415,10 +422,23 @@ impl Engine<'_, '_> {
         groups: &[ColId],
         combos: &Combos,
     ) -> Result<Option<Vec<V>>, Fail> {
+        // (a condition on many values: with the rows, not first once for each)
+        let inner = Scope { fc, rc: &[], ..*s };
+        if self.many_judged(src, body, &inner)? {
+            if let Some(v) = self.kept_column(f, (src, body), (s, fc), groups, combos)? {
+                return Ok(Some(v));
+            }
+            if let Some(v) = self.grouped_blocks(f, (src, body), s, fc, groups, combos)? {
+                return Ok(Some(v));
+            }
+        }
         if let Some(setup) = self.iter_setup(src, body, s, fc, groups)? {
-            return self.grouped_rows(f, (src, body, false), (s, fc, groups), &setup, combos);
+            return self.grouped_rows(f, (src, body), (s, fc, groups), &setup, combos);
         }
         if let Some(v) = self.fanned_terms(f, (src, body), (s, fc, groups), combos)? {
+            return Ok(Some(v));
+        }
+        if let Some(v) = self.fanned_totals(f, (src, body), (s, fc, groups), combos)? {
             return Ok(Some(v));
         }
         // a condition on several columns: the rows it keeps as filters, for a body that reads the row alone
@@ -428,37 +448,85 @@ impl Engine<'_, '_> {
                 == Some(false)
         {
             let inner = Scope { fc: &kept, ..*s };
-            // (few rows a cell are added one by one, as the list of them is: a sum of
-            // doubles has the same last digits)
-            let each = matches!(f, "SUMX" | "AVERAGEX")
-                && self.rows_shown(t, &kept)? < combos.len().saturating_mul(SHORT_LIST);
             let at = (&inner, &kept, groups);
             if let Some(setup) = self.iter_setup(name, body, &inner, &kept, groups)? {
-                return self.grouped_rows(f, (name, body, each), at, &setup, combos);
+                return self.grouped_rows(f, (name, body), at, &setup, combos);
             }
-            return self.grouped_blocks(f, (name, body, each), &inner, &kept, groups, combos);
+            return self.grouped_blocks(f, (name, body), &inner, &kept, groups, combos);
         }
-        self.grouped_blocks(f, (src, body, false), s, fc, groups, combos)
+        self.grouped_blocks(f, (src, body), s, fc, groups, combos)
     }
 
-    /// `f(src, body)` for every cell from the rows `st` finds: sums of exact products, the body by
-    /// blocks where the evaluator would read row after row (`each`: always, when it can be), or once
-    /// per combination of the values it reads.
+    /// `f(FILTER(T, p), T[c])` for every cell, when `p` reads one column of far fewer values than `T` has rows:
+    /// the aggregation of `c` in the rows that hold the values `p` keeps, a filter of its scan. Those are found by
+    /// blocks and looked up in a table of bits that a core's cache holds, where vectors compute `p` in every row.
+    /// `None`: another shape.
+    fn kept_column(
+        &mut self,
+        f: &str,
+        (src, body): (&Expr, &Expr),
+        (s, fc): (&Scope, &FCtx),
+        groups: &[ColId],
+        combos: &Combos,
+    ) -> Result<Option<Vec<V>>, Fail> {
+        let Expr::Call { args, .. } = src else {
+            return Ok(None);
+        };
+        let [Some(Expr::Name { name, .. }), Some(p)] = args.as_slice() else {
+            return Ok(None);
+        };
+        let Some(t) = self.table_id(name) else {
+            return Ok(None);
+        };
+        let Some(agg) = self.column_body(f, body, t)? else {
+            return Ok(None);
+        };
+        let (mut of, mut read) = (Vec::new(), Vec::new());
+        if !self.row_deps(fc, p, t, s.env, &mut of, 0)? || !self.row_deps(fc, body, t, s.env, &mut read, 0)? {
+            return Ok(None);
+        }
+        let ([of], [c]) = (of.as_slice(), read.as_slice()) else {
+            return Ok(None);
+        };
+        if self.col_table(*of)? != t
+            || self.col(*of)?.values.len() > self.rows(t)? / ROWS_PER_KEPT
+            || self.col(*of)?.values.len() > MOST_KEPT
+        {
+            return Ok(None);
+        }
+        let Some((_, _, kept)) = self.kept_in_each_cell(src, s, fc)? else {
+            return Ok(None);
+        };
+        let made = self.vector_agg(agg, *c, &kept, groups, combos)?;
+        #[cfg(test)]
+        if made.is_some() {
+            KEPT_COLUMNS.with(|n| n.set(n.get().saturating_add(1)));
+        }
+        Ok(made)
+    }
+
+    /// `f(src, body)` for every cell from the rows `st` finds: sums of exact products, the body in the rows, or
+    /// once per combination of the values it reads.
     fn grouped_rows(
         &mut self,
         f: &str,
-        (src, body, each): (&Expr, &Expr, bool),
+        (src, body): (&Expr, &Expr),
         (s, fc, groups): (&Scope, &FCtx, &[ColId]),
         st: &Setup,
         combos: &Combos,
     ) -> Result<Option<Vec<V>>, Fail> {
         let agg = terms_agg(f);
-        if let Some(agg) = agg
+        // (exact products by a key of many groups cost more than the rows on vectors)
+        let scope = Scope { fc, rc: &[], ..*s };
+        let rows_first = agg.is_some()
+            && self.many_term_groups(body, st.rows.t, (s, fc), &st.cell_parts)?
+            && self.on_vectors(body, st.rows.t, &scope)?;
+        if let Some(agg) = agg.filter(|_| !rows_first)
             && let Some(v) = self.grouped_terms((agg, true), body, s, fc, st, combos)?
         {
             return Ok(Some(v));
         }
-        if let Some(v) = self.grouped_blocks(f, (src, body, each), s, fc, groups, combos)? {
+        if let Some(v) = self.grouped_blocks(f, (src, body), s, fc, groups, combos)? {
             return Ok(Some(v));
         }
         if let Some(agg) = agg
@@ -558,6 +626,52 @@ impl Engine<'_, '_> {
         Ok(Some(out))
     }
 
+    /// [`Engine::count_combinations`] by the combinations of each cell alone
+    /// ([`Engine::combinations`]); `None`: they are too many to number.
+    fn combinations_in_cells(
+        &mut self,
+        st: &Setup,
+        cols: &[ColId],
+        reach: &[bool],
+        fc: &FCtx,
+        combos: &Combos,
+    ) -> Result<Option<Vec<V>>, Fail> {
+        let t = st.rows.t;
+        if st.cells.by.is_some() || st.cell_parts.iter().any(|(_, l)| l.numbers_rows()) {
+            return Ok(None);
+        }
+        let mut read: Vec<KPart> = Vec::with_capacity(cols.len());
+        for c in cols {
+            // (a related column is read by the relationship its filters come through)
+            if !reach.get(self.col_table(*c)?).copied().unwrap_or(false) {
+                return Ok(None);
+            }
+            match self.group_lut(fc, t, *c)? {
+                Some(l) => read.push((*c, l)),
+                None => return Ok(None),
+            }
+        }
+        let base = st.rows.filters();
+        let Some(entry) = self.combinations(&read, (t, st.rows.n), fc, base, &st.cell_parts)? else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(combos.len());
+        for combo in combos.iter() {
+            let n = match st.cells.of_combo(combo) {
+                Some(g) => super::combined::counted(&entry, g),
+                None => Some(0),
+            };
+            match n {
+                None => return Ok(None),
+                Some(0) => out.push(V::Blank),
+                Some(n) => out.push(V::Num(n as f64)),
+            }
+        }
+        self.tick(combos.len())?;
+        super::combined::hit();
+        Ok(Some(out))
+    }
+
     /// How many combinations of the values of `cols` the rows of `t` visible in each cell hold: one
     /// count of the rows by the cells' codes and those tells every cell.
     fn count_combinations(
@@ -572,6 +686,9 @@ impl Engine<'_, '_> {
             return Ok(None);
         };
         let reach = self.reach(fc, t)?;
+        if let Some(v) = self.combinations_in_cells(&st, cols, &reach, fc, combos)? {
+            return Ok(Some(v));
+        }
         let mut keys: Vec<KPart> = Vec::with_capacity(groups.len().saturating_add(cols.len()));
         for g in st.cells.pos.iter().filter_map(|p| groups.get(*p)).chain(cols) {
             // (a related column is read by the relationship its filters come through)
@@ -748,9 +865,10 @@ impl Engine<'_, '_> {
         let base_fc = FCtx {
             filters: base,
             rels: fc.rels.clone(),
-            applied: fc.applied,
+            applied: fc.applied.clone(),
             memo: Default::default(),
             untold: Vec::new(),
+            nobody: false,
         };
         // (far more cells than rows: those the rows fall in)
         let mut by = None;
@@ -766,7 +884,7 @@ impl Engine<'_, '_> {
         }
         let base = base_fc.filters;
         let cards = cards(&cell_parts);
-        if numbered::product(&cards).is_none_or(|c| c > MAX_CELLS.max(n)) {
+        if numbered::product(&cards).is_none_or(|c| c > bound(MAX_CELLS.max(n), 8)) {
             return Ok(None);
         }
         Ok(Some(Setup {
@@ -803,9 +921,9 @@ impl Engine<'_, '_> {
             .filter_map(|(g, r)| u32::try_from(g).ok().map(|g| (*r, g)))
             .collect();
         reps.sort_unstable();
-        let rep_tab = Tab::rows_of(t, reps.iter().map(|(r, _)| *r).collect());
+        let rows: Vec<u32> = reps.iter().map(|(r, _)| *r).collect();
         let inner = Scope { fc, rc: &[], ..*s };
-        let Ok(vals) = self.each_row(&rep_tab, pe, &inner) else {
+        let Ok(vals) = self.values_there(t, rows, pe, &inner) else {
             return Ok(None);
         };
         let mut keep = vec![false; d.values.len()];
@@ -916,7 +1034,7 @@ impl Engine<'_, '_> {
         let Some(c) = column_of(&terms) else {
             return Ok(None);
         };
-        if few && !self.terms_are_few(&terms, &st.rows, fc, &st.cell_parts)? {
+        if few && !self.terms_are_few(&terms, st.rows.t, fc, &st.cell_parts, st.rows.n)? {
             return Ok(None);
         }
         let Some(e) = self.terms_entry(agg, &terms, &st.rows, fc, &st.cell_parts)? else {
@@ -1077,9 +1195,8 @@ impl Engine<'_, '_> {
         }
         // the body once per combination, on its first row (it reads only the combination's
         // values); an error: the cells one by one, which report it as before
-        let rep_tab = Tab::rows_of(t, combo_first);
         let inner = Scope { fc, rc: &[], ..*s };
-        let Ok(vals) = self.each_row(&rep_tab, body, &inner) else {
+        let Ok(vals) = self.values_there(t, combo_first, body, &inner) else {
             return Ok(None);
         };
         // each cell's combinations in the order of their first rows
@@ -1099,7 +1216,7 @@ impl Engine<'_, '_> {
                 }
             }
             // an error (a text summed): the cells one by one, which report the reference's first
-            let Ok(v) = self.weighted(f, vs, src, body) else {
+            let Ok(v) = self.weighted(f, vs, (src, body), s.env) else {
                 return Ok(None);
             };
             cell_vals.insert(cell, v);
@@ -1121,9 +1238,17 @@ impl Engine<'_, '_> {
 
 #[cfg(test)]
 thread_local! {
+    /// Results of [`Engine::kept_column`], for the tests.
+    static KEPT_COLUMNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Results given by (sums of exact products, weighted combinations, sums of exact products
     /// for one cell), for the tests.
     static HITS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Aggregations of a column in the rows a condition on another keeps, read as a filter, so far on this thread.
+#[cfg(test)]
+pub(in crate::preview::general) fn kept_columns() -> usize {
+    KEPT_COLUMNS.with(std::cell::Cell::get)
 }
 
 /// One more result of the sums of products (`0`), weighted (`1`) or one cell's sums of products
