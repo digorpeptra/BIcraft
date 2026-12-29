@@ -365,6 +365,7 @@ fn many_keys(kind: usize) -> Session {
 /// list with a column's once for all the cells whose filters do not reach the list.
 #[test]
 fn a_list_of_keys_is_looked_up_without_reading_the_table_for_each() {
+    let _evaluator = crate::preview::by_evaluator();
     for kind in [2, 4, 5, 6] {
         let mut s = many_keys(kind);
         for (q, want) in [

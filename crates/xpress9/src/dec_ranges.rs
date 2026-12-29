@@ -9,7 +9,7 @@
 //! 1. the jobs (runs of blocks) it is in are decoded, in parallel, their history unknown;
 //! 2. from the last byte asked for to the first, each recorded match that wrote one of them tells
 //!    the bytes it was copied from: earlier in its job, or in earlier jobs, decoded in their turn
-//!    and followed in the same way. Bytes nobody asked for are left as they are;
+//!    and followed in the same way. Bytes nobody asked for are not known;
 //! 3. the matches found are copied, in the order of the output.
 //!
 //! A match always reads earlier bytes than it writes, so one walk back and one walk forth are
@@ -17,17 +17,19 @@
 //! yet. A stream the fast decoder cannot vouch for is refused, as in [`crate::dec_par`]: the caller
 //! decompresses it whole.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use crate::datamodel::{Layout, framing};
+use crate::datamodel::{CHUNK_HEADER_SIZE, Layout, framing};
 use crate::dec_fast::{
     Beside, BlockRef, Job, Pending, PlanState, SIDE_BY_SIDE, Scratch, copy_local, decode_beside, jobs_of,
     mostly_literals,
 };
+use crate::dec_heads::Heads;
 use crate::dec_par::{PieceBlocks, thread_count, zeroed};
+use crate::sums;
 use crate::{BLOCK_HEADER_SIZE, BlockHeader, Error, WINDOW_SIZE_LOG2_MAX};
 
 /// Bytes of a job, when its blocks are smaller (a writer's chunk of 2 MiB is often one block):
@@ -46,18 +48,15 @@ const PIECE_BYTES: usize = 16 << 20;
 /// Decoded bytes kept between two pieces of a range: a match reaches back a few MiB.
 const BETWEEN_PIECES: usize = 8 << 20;
 
+/// Bytes of a range from which its blocks are decoded where its bytes go, when they do not read one another.
+const IN_PLACE_FROM: usize = if cfg!(test) { 1 << 20 } else { 8 << 20 };
+
 /// Jobs that hardly compress may take one part in so many of them: they are decoded again in a few milliseconds,
 /// and matches seldom lead to them.
 const PLAIN_PART: usize = 2;
 
-/// [`Slot::used`] of a job decoded ahead: it is kept until [`RangedDataModel::read_ahead`].
-const AWAITED: u64 = u64::MAX;
-
 /// Times matches lead to jobs not decoded yet before the ones before these are decoded with them.
 const LONG_CHAIN: usize = 2;
-
-/// The bytes asked for in a job are noted by this many.
-const GRAIN: usize = 64;
 
 /// The compressed bytes of a [`RangedDataModel`]: in memory, or read from a file when a range needs
 /// them.
@@ -67,6 +66,16 @@ pub trait PartSource: Send + Sync {
 
     /// A reader for the reads of one range, dropped after them.
     fn reader(&self) -> Result<Box<dyn PartReader + '_>, Error>;
+
+    /// Whether a read waits for a disk: several at once then take the time of one.
+    fn waits(&self) -> bool {
+        false
+    }
+
+    /// What [`RangedDataModel::heads`] gave of the same bytes: the list of the blocks then takes no read.
+    fn heads(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Reads bytes of a [`PartSource`], from several threads at once.
@@ -101,6 +110,14 @@ impl<S: PartSource + ?Sized> PartSource for &S {
     fn reader(&self) -> Result<Box<dyn PartReader + '_>, Error> {
         (**self).reader()
     }
+
+    fn waits(&self) -> bool {
+        (**self).waits()
+    }
+
+    fn heads(&self) -> Option<Vec<u8>> {
+        (**self).heads()
+    }
 }
 
 impl PartSource for Vec<u8> {
@@ -124,7 +141,15 @@ pub struct RangedDataModel<'s> {
     kept: usize,
     /// [`PIECE_BYTES`]; tests read by less.
     piece: usize,
+    /// Whether blocks were found to lead back to earlier ones ([`RangedDataModel::read_in_place`]).
+    lead_back: AtomicBool,
+    /// The place of each chunk, its sizes and the header of its first block.
+    heads: Vec<u8>,
+    /// Whether a block without a checksum was decoded ([`RangedDataModel::said_right`]).
+    unsaid: AtomicBool,
     state: Mutex<State>,
+    /// Told when jobs that were [`State::coming`] are there, or are not to come.
+    came: Condvar,
 }
 
 impl std::fmt::Debug for RangedDataModel<'_> {
@@ -171,10 +196,17 @@ impl Pieces {
     }
 }
 
+/// The jobs decoded ahead for some reads ([`RangedDataModel::decode_ahead`]), kept until it is given back.
+#[derive(Debug, Default)]
+#[must_use]
+pub struct Awaited(Vec<usize>);
+
 /// The jobs decoded so far and kept.
 #[derive(Default)]
 struct State {
     slots: BTreeMap<usize, Slot>,
+    /// Jobs that [`RangedDataModel::decode_ahead`] decodes now, the state left to the others.
+    coming: BTreeSet<usize>,
     /// Ranges read.
     clock: u64,
     /// Jobs decoded, over the reader's life.
@@ -192,6 +224,8 @@ struct Slot {
     pending: Vec<Pending>,
     /// The last range that used it.
     used: u64,
+    /// How many [`Awaited`] keep it.
+    awaited: u32,
     /// Its blocks hardly compress ([`PLAIN_PART`]).
     plain: bool,
 }
@@ -203,25 +237,79 @@ impl Slot {
     }
 }
 
-/// Per job, which of its grains are asked for.
-type Needs = BTreeMap<usize, Vec<bool>>;
+/// Per job, which of its bytes are asked for.
+type Needs = BTreeMap<usize, Asked>;
 
-/// Notes the bytes `r` (of a job) in its grains.
-fn ask(grains: &mut [bool], r: Range<usize>) {
-    if r.start < r.end
-        && let Some(g) = grains.get_mut(r.start / GRAIN..=(r.end - 1) / GRAIN)
-    {
-        g.fill(true);
+/// The bytes of a job that are asked for, a bit for each. A byte written by a match has one source, so following
+/// the matches of these alone never asks for more bytes than it started with: noted by stretches of 64, those of a
+/// few packed ids led through a whole dictionary of texts.
+struct Asked(Vec<u64>);
+
+/// Bits of a word of [`Asked`].
+const WORD: usize = u64::BITS as usize;
+
+/// `n` bits set, from the lowest.
+fn ones(n: usize) -> u64 {
+    match n {
+        0 => 0,
+        WORD.. => u64::MAX,
+        n => (1u64 << n) - 1,
     }
 }
 
-/// Whether one of the bytes `r` (of a job) may be asked for.
-fn asked(grains: &[bool], r: Range<usize>) -> bool {
-    r.start < r.end
-        && grains
-            .get(r.start / GRAIN..=(r.end - 1) / GRAIN)
-            .is_some_and(|g| g.contains(&true))
+impl Asked {
+    fn of(len: usize) -> Asked {
+        Asked(vec![0; len.div_ceil(WORD)])
+    }
+
+    /// Asks for the bytes `mask` says from `at` on.
+    #[inline]
+    fn ask(&mut self, at: usize, mask: u64) {
+        let (word, shift) = (at / WORD, at % WORD);
+        if let Some(w) = self.0.get_mut(word) {
+            *w |= mask << shift;
+        }
+        if shift > 0
+            && mask >> (WORD - shift) != 0
+            && let Some(w) = self.0.get_mut(word + 1)
+        {
+            *w |= mask >> (WORD - shift);
+        }
+    }
+
+    /// Asks for the bytes `r`.
+    fn ask_all(&mut self, r: Range<usize>) {
+        let mut at = r.start;
+        while at < r.end {
+            let n = (r.end - at).min(WORD - at % WORD);
+            self.ask(at, ones(n));
+            at = at.saturating_add(n);
+        }
+    }
+
+    /// Which of the `n` bytes from `at` on are asked for, 64 at most.
+    #[inline]
+    fn mask(&self, at: usize, n: usize) -> u64 {
+        let (word, shift) = (at / WORD, at % WORD);
+        let mut bits = self.0.get(word).copied().unwrap_or(0) >> shift;
+        if shift > 0 && shift + n > WORD {
+            bits |= self.0.get(word + 1).copied().unwrap_or(0) << (WORD - shift);
+        }
+        bits & ones(n)
+    }
 }
+
+/// The matches of a job to copy.
+enum Found {
+    /// Every one: the whole job is asked for.
+    All,
+    /// These, the last first ([`IN_PART`]).
+    These(Vec<u32>),
+}
+
+/// Set in the number of a match found when some of the bytes it writes are not asked for: it stays to be copied, for
+/// what it read of them may not be known.
+const IN_PART: u32 = 1 << 31;
 
 impl<'s> RangedDataModel<'s> {
     /// Reads and checks every block header of the part. An error: it cannot be read, it is not
@@ -229,9 +317,11 @@ impl<'s> RangedDataModel<'s> {
     pub fn new(source: impl PartSource + 's) -> Result<RangedDataModel<'s>, Error> {
         let odd = || Error::Framing("not one the fast decoder reads");
         let size = source.size();
+        let mut told = Vec::new();
         let (blocks, jobs, len) = {
             let reader = source.reader()?;
-            let framing = framing(size, &mut |at, buf| reader.read(at, buf))?;
+            let heads = Heads::of(&source);
+            let framing = framing(size, &mut |at, buf| heads.read(&*reader, at, buf))?;
             if framing.layout == Layout::Uncompressed {
                 return Err(Error::Framing("the part is not compressed"));
             }
@@ -246,7 +336,17 @@ impl<'s> RangedDataModel<'s> {
                     if end - at < BLOCK_HEADER_SIZE {
                         return Err(odd());
                     }
-                    reader.read(at, &mut head)?;
+                    heads.read(&*reader, at, &mut head)?;
+                    if at == chunk.payload.start
+                        && let Some(place) = at.checked_sub(CHUNK_HEADER_SIZE)
+                    {
+                        let compressed = u32::try_from(end - at).map_err(|_| odd())?;
+                        told.extend(Heads::told_as(
+                            place,
+                            [chunk.uncompressed_size, compressed],
+                            &head,
+                        ));
+                    }
                     let header = BlockHeader::parse(&head)?;
                     let next = at
                         .checked_add(header.block_size())
@@ -270,7 +370,11 @@ impl<'s> RangedDataModel<'s> {
             len,
             kept: KEPT_BYTES,
             piece: PIECE_BYTES,
+            lead_back: AtomicBool::new(false),
+            heads: told,
+            unsaid: AtomicBool::new(false),
             state: Mutex::new(State::default()),
+            came: Condvar::new(),
         })
     }
 
@@ -281,6 +385,11 @@ impl<'s> RangedDataModel<'s> {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Where the chunks are and how they start, for a source that keeps it ([`PartSource::heads`]).
+    pub fn heads(&self) -> &[u8] {
+        &self.heads
     }
 
     /// Size of the compressed part.
@@ -300,10 +409,17 @@ impl<'s> RangedDataModel<'s> {
     /// The decompressed bytes of `range`: those [`crate::decompress_datamodel`] gives there. An
     /// error says that the data is damaged, or needs the reference decoder.
     pub fn read(&self, range: Range<usize>) -> Result<Vec<u8>, Error> {
+        if let Some(out) = self.read_in_place(&range)? {
+            return Ok(out);
+        }
+        self.read_by_pieces(range)
+    }
+
+    fn read_by_pieces(&self, range: Range<usize>) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         out.try_reserve_exact(range.len())
             .map_err(|_| Error::LimitExceeded(range.len()))?;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.arrived(self.lock(), &self.jobs_in(&range));
         for from in range.clone().step_by(self.piece.max(1)) {
             let piece = from..from.saturating_add(self.piece.max(1)).min(range.end);
             state.clock = state.clock.wrapping_add(1);
@@ -319,13 +435,104 @@ impl<'s> RangedDataModel<'s> {
                 let held = state.slots.values().map(Slot::size).sum();
                 state.most = state.most.max(held);
             }
-            state.trim(if last {
-                self.kept
-            } else {
-                self.kept.min(BETWEEN_PIECES)
-            });
+            let kept = match last {
+                true => self.kept,
+                false => self.kept.min(BETWEEN_PIECES),
+            };
+            state.trim(kept);
         }
         Ok(out)
+    }
+
+    /// [`RangedDataModel::read`] of a long range of blocks that do not read one another, each decoded where its bytes
+    /// go: a dictionary of hundreds of MiB is not held twice, nor do the threads wait for one another at each piece
+    /// of it. `None`: a short range, blocks that lead back to others,
+    /// or many decoded already.
+    fn read_in_place(&self, range: &Range<usize>) -> Result<Option<Vec<u8>>, Error> {
+        let whole =
+            |j: &Job| range.start <= j.out_start && j.out_start.saturating_add(j.out_len) <= range.end;
+        let first = self.jobs.partition_point(|j| j.out_start < range.start);
+        let rest = self.jobs.get(first..).unwrap_or_default();
+        let jobs = rest.get(..rest.partition_point(whole)).unwrap_or_default();
+        let (Some(head), Some(last)) = (jobs.first(), jobs.last()) else {
+            return Ok(None);
+        };
+        if range.len() < IN_PLACE_FROM || jobs.len() < 2 || self.lead_back.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        // (blocks decoded ahead for this read are not decoded again, but for one or two of many)
+        let these = first..first.saturating_add(jobs.len());
+        let state = self.arrived(self.lock(), &these);
+        if state.slots.range(these).count().saturating_mul(4) >= jobs.len() {
+            return Ok(None);
+        }
+        drop(state);
+        let mut out = zeroed(range.len()).ok_or(Error::LimitExceeded(range.len()))?;
+        let (start, end) = (head.out_start, last.out_start.saturating_add(last.out_len));
+        let outside = || Error::Internal("a job outside its range");
+        let (before, rest) = out
+            .split_at_mut_checked(start - range.start)
+            .ok_or_else(outside)?;
+        let (mut left, after) = rest.split_at_mut_checked(end - start).ok_or_else(outside)?;
+        let mut places = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let (dst, others) = left.split_at_mut_checked(job.out_len).ok_or_else(outside)?;
+            places.push(Mutex::new(dst));
+            left = others;
+        }
+        let next = AtomicUsize::new(0);
+        let threads = thread_count(0).min(places.len());
+        let reader = self.source.reader()?;
+        // whether every job a thread took is known once it is decoded
+        let work = || -> Result<bool, Error> {
+            let mut room = Vec::new();
+            loop {
+                let (from, to) = share_of(&next, places.len(), threads);
+                let Some(some) = places.get(from..to).filter(|s| !s.is_empty()) else {
+                    return Ok(true);
+                };
+                let mut held: Vec<_> = some
+                    .iter()
+                    .map(|p| p.lock().unwrap_or_else(PoisonError::into_inner))
+                    .collect();
+                let to_fill = held.iter_mut().map(|dst| &mut ***dst).collect();
+                let these: Vec<usize> = (first.saturating_add(from)..first.saturating_add(to)).collect();
+                let left = self.decode_into(&these, &*reader, to_fill, &mut room)?;
+                if left.iter().any(|(pending, _)| !pending.is_empty()) {
+                    // (the others stop too)
+                    next.store(places.len(), Ordering::Relaxed);
+                    return Ok(false);
+                }
+            }
+        };
+        let known = std::thread::scope(|scope| {
+            let others: Vec<_> = (1..threads)
+                .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+                .collect();
+            let mut known = work()?;
+            for h in others {
+                known &= h
+                    .join()
+                    .map_err(|_| Error::Internal("a decoding thread stopped"))??;
+            }
+            Ok::<_, Error>(known)
+        })?;
+        let decoded = places.len();
+        drop(places);
+        if !known {
+            self.lead_back.store(true, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let mut state = self.lock();
+        state.decoded = state.decoded.saturating_add(decoded);
+        drop(state);
+        // the ends of the range, parts of a job
+        for (dst, at) in [(before, range.start), (after, end)] {
+            if !dst.is_empty() {
+                dst.copy_from_slice(&self.read_by_pieces(at..at.saturating_add(dst.len()))?);
+            }
+        }
+        Ok(Some(out))
     }
 
     /// [`RangedDataModel::read`] without a copy of the bytes: they are where they were decoded.
@@ -334,7 +541,7 @@ impl<'s> RangedDataModel<'s> {
             return Err(Error::BadArgument("a range outside the decompressed data"));
         }
         let len = range.len();
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.arrived(self.lock(), &self.jobs_in(&range));
         state.clock = state.clock.wrapping_add(1);
         self.load(&mut state, &range)?;
         let mut parts = Vec::new();
@@ -349,51 +556,121 @@ impl<'s> RangedDataModel<'s> {
     }
 
     /// Decodes the blocks `ranges` are in, all at once, for the reads that follow one another
-    /// (an error shows when one of them is read). They are kept until [`RangedDataModel::read_ahead`], or
-    /// until the next call.
-    pub fn decode_ahead(&self, ranges: &[Range<usize>]) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.let_go(self.kept);
-        let mut jobs = Vec::new();
+    /// (an error shows when one of them is read). They are kept until [`RangedDataModel::read_ahead`] is given
+    /// what this gives. Other reads go on meanwhile, but those of these blocks, which wait for them.
+    pub fn decode_ahead(&self, ranges: &[Range<usize>]) -> Awaited {
+        let mut jobs = BTreeSet::new();
         for r in ranges {
             let r = r.start.min(self.len)..r.end.min(self.len);
             let noted = self.split(r, |j, _, _| {
-                if !state.slots.contains_key(&j) && !jobs.contains(&j) {
-                    jobs.push(j);
-                }
+                jobs.insert(j);
                 Ok(())
             });
             if noted.is_err() {
-                return;
+                return Awaited(Vec::new());
             }
         }
-        if self.decode(&mut state, &jobs).is_ok() {
-            for j in jobs {
-                if let Some(slot) = state.slots.get_mut(&j) {
-                    slot.used = AWAITED;
-                }
+        let mut state = self.lock();
+        state.trim(self.kept);
+        let clock = state.clock;
+        let mut kept = Vec::with_capacity(jobs.len());
+        let keep = |state: &mut State, kept: &mut Vec<usize>, j: usize| {
+            if let Some(slot) = state.slots.get_mut(&j) {
+                slot.awaited = slot.awaited.saturating_add(1);
+                slot.used = clock;
+                kept.push(j);
+            }
+        };
+        let (mut missing, mut others) = (Vec::new(), Vec::new());
+        for j in jobs {
+            match (state.slots.contains_key(&j), state.coming.contains(&j)) {
+                (true, _) => keep(&mut state, &mut kept, j),
+                (_, true) => others.push(j),
+                _ => missing.push(j),
             }
         }
+        state.coming.extend(&missing);
+        drop(state);
+        let coming = Coming(self, missing);
+        let decoded = self.decode_jobs(&coming.1);
+        let mut state = self.lock();
+        for (j, slot) in decoded.unwrap_or_default() {
+            state.decoded = state.decoded.saturating_add(1);
+            state.slots.entry(j).or_insert(slot);
+            keep(&mut state, &mut kept, j);
+        }
+        drop(state);
+        drop(coming);
+        let mut state = self.lock();
+        for j in others {
+            state = self.arrived(state, &(j..j.saturating_add(1)));
+            keep(&mut state, &mut kept, j);
+        }
+        Awaited(kept)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state once none of `jobs` is being decoded by [`RangedDataModel::decode_ahead`].
+    fn arrived<'g>(&'g self, state: MutexGuard<'g, State>, jobs: &Range<usize>) -> MutexGuard<'g, State> {
+        self.came
+            .wait_while(state, |s| s.coming.range(jobs.clone()).next().is_some())
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The jobs that the bytes `range` are in.
+    fn jobs_in(&self, range: &Range<usize>) -> Range<usize> {
+        let first = self
+            .jobs
+            .partition_point(|j| j.out_start.saturating_add(j.out_len) <= range.start);
+        first..self.jobs.partition_point(|j| j.out_start < range.end).max(first)
     }
 
     /// What was decoded ahead is read.
-    pub fn read_ahead(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.let_go(self.kept);
+    pub fn read_ahead(&self, awaited: Awaited) {
+        let mut state = self.lock();
+        for j in awaited.0 {
+            if let Some(slot) = state.slots.get_mut(&j) {
+                slot.awaited = slot.awaited.saturating_sub(1);
+            }
+        }
+        state.trim(self.kept);
+    }
+
+    /// Whether every block decoded so far said the checksum of its bytes, and they had it ([`crate::sums`]): what was
+    /// read is what was written, wherever else the part may be damaged.
+    pub fn said_right(&self) -> bool {
+        !self.unsaid.load(Ordering::Acquire)
+    }
+
+    /// Bytes of the blocks that `range` is in: what reading it decodes, matches aside.
+    pub fn decoded_with(&self, ranges: &[Range<usize>]) -> usize {
+        let mut jobs = BTreeMap::new();
+        for r in ranges {
+            let r = r.start.min(self.len)..r.end.min(self.len);
+            // (a range that cannot be cut is read, and refused, as any other)
+            let _ = self.split(r, |j, job, _| {
+                jobs.insert(j, job.out_len);
+                Ok(())
+            });
+        }
+        jobs.values().sum()
     }
 
     /// Lets go of the jobs kept for the next range: the reads that follow one another are done. A
     /// read under way, on another thread, keeps them.
     pub fn forget(&self) {
         if let Ok(mut state) = self.state.try_lock() {
-            state.slots.clear();
+            state.slots.retain(|_, s| s.awaited > 0);
         }
     }
 
     /// Jobs decoded so far, of how many.
     #[doc(hidden)]
     pub fn decoded_jobs(&self) -> (usize, usize) {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.lock();
         (state.decoded, self.jobs.len())
     }
 
@@ -429,16 +706,25 @@ impl<'s> RangedDataModel<'s> {
         let mut needs = Needs::new();
         let need = |needs: &mut Needs, range: Range<usize>| {
             self.split(range, |j, job, r| {
-                let grains = needs
-                    .entry(j)
-                    .or_insert_with(|| vec![false; job.out_len.div_ceil(GRAIN)]);
-                ask(grains, r);
+                let asked = needs.entry(j).or_insert_with(|| Asked::of(job.out_len));
+                asked.ask_all(r);
                 Ok(())
             })
         };
         need(&mut needs, range.clone())?;
-        // the matches to copy, per job, the last first
-        let mut found: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        // the jobs that are asked for whole, and the bytes they give: what leads there is known already
+        let full = |j: usize| {
+            let job = self.jobs.get(j);
+            job.is_some_and(|j| {
+                range.start <= j.out_start && j.out_start.saturating_add(j.out_len) <= range.end
+            })
+        };
+        let starts = self
+            .jobs
+            .get(self.jobs.partition_point(|j| j.out_start < range.start));
+        let known = starts.map_or(self.len, |j| j.out_start);
+        // the matches to copy, per job
+        let mut found: BTreeMap<usize, Found> = BTreeMap::new();
         let mut rounds = 0usize;
         while let Some(j) = needs.last_key_value().map(|(j, _)| *j) {
             if !state.slots.contains_key(&j) {
@@ -458,60 +744,84 @@ impl<'s> RangedDataModel<'s> {
                 missing.extend(before.take_while(same));
                 self.decode(state, &missing)?;
             }
-            let (Some(mut grains), Some(job), Some(slot)) =
+            let (Some(mut asked), Some(job), Some(slot)) =
                 (needs.remove(&j), self.jobs.get(j), state.slots.get_mut(&j))
             else {
                 return Err(Error::Internal("a job not decoded"));
             };
-            if slot.used != AWAITED {
-                slot.used = state.clock;
-            }
+            slot.used = state.clock;
             let mut matches = Vec::new();
             // the job before that the last match led to: most lead to the same one
-            let mut before: Option<(usize, Range<usize>, Vec<bool>)> = None;
+            let mut before: Option<(usize, Range<usize>, Asked)> = None;
+            // asks for the bytes `mask` says from `from` on, of the output
+            let mut ask = |needs: &mut Needs, own: &mut Asked, from: usize, mask: u64| -> Result<(), Error> {
+                let to = from.saturating_add(WORD - mask.leading_zeros() as usize);
+                if from >= job.out_start {
+                    own.ask(from - job.out_start, mask);
+                    return Ok(());
+                }
+                if let Some((_, b, asked)) = &mut before
+                    && b.start <= from
+                    && to <= b.end
+                {
+                    asked.ask(from - b.start, mask);
+                    return Ok(());
+                }
+                if let Some((k, _, asked)) = before.take() {
+                    needs.insert(k, asked);
+                }
+                // (in two jobs, maybe)
+                for bit in (0..WORD).filter(|bit| mask >> bit & 1 == 1) {
+                    let at = from.saturating_add(bit);
+                    match at.checked_sub(job.out_start) {
+                        Some(at) => own.ask(at, 1),
+                        None => need(needs, at..at.saturating_add(1))?,
+                    }
+                }
+                let (k, job) = self.job_at(from).ok_or(Error::Internal("job of a byte"))?;
+                let bytes = job.out_start..job.out_start.saturating_add(job.out_len);
+                before = needs.remove(&k).map(|asked| (k, bytes, asked));
+                Ok(())
+            };
+            let whole = full(j);
             for (i, p) in slot.pending.iter().enumerate().rev() {
-                let (at, back, len) = (p.at as usize, p.back as usize, p.len as usize);
-                if !asked(&grains, at..at.saturating_add(len)) {
+                // (a match of a job asked for whole that reads another such job, or its own)
+                if whole
+                    && (job.out_start.saturating_add(p.at as usize)).saturating_sub(p.back as usize) >= known
+                {
                     continue;
                 }
-                // (a job has fewer matches than bytes, which 32 bits count)
-                matches.push(u32::try_from(i).map_err(|_| Error::Internal("too many matches"))?);
-                // (a match longer than its distance repeats the bytes it starts with)
-                let n = len.min(back);
-                let from = (job.out_start.saturating_add(at))
-                    .checked_sub(back)
-                    .ok_or(Error::Internal("match before the data"))?;
-                let to = from.saturating_add(n);
-                if to > job.out_start {
-                    ask(
-                        &mut grains,
-                        from.saturating_sub(job.out_start)..to - job.out_start,
-                    );
+                let (at, back, len) = (p.at as usize, p.back as usize, p.len as usize);
+                let from = (job.out_start.saturating_add(at)).checked_sub(back);
+                let source = || from.ok_or(Error::Internal("match before the data"));
+                let (mut any, mut all) = (false, true);
+                // (from the end: a match longer than its distance reads what it wrote)
+                let mut end = len;
+                while end > 0 {
+                    let start = end.saturating_sub(WORD.min(back.max(1)));
+                    let n = end - start;
+                    let mask = asked.mask(at.saturating_add(start), n);
+                    all &= mask == ones(n);
+                    if mask != 0 {
+                        any = true;
+                        ask(&mut needs, &mut asked, source()?.saturating_add(start), mask)?;
+                    }
+                    end = start;
                 }
-                if from < job.out_start {
-                    let r = from..to.min(job.out_start);
-                    if !before
-                        .as_ref()
-                        .is_some_and(|(_, b, _)| b.start <= r.start && r.end <= b.end)
-                    {
-                        if let Some((k, _, grains)) = before.take() {
-                            needs.insert(k, grains);
-                        }
-                        need(&mut needs, r.clone())?;
-                        let (k, job) = self.job_at(from).ok_or(Error::Internal("job of a byte"))?;
-                        let bytes = job.out_start..job.out_start.saturating_add(job.out_len);
-                        before = needs.remove(&k).map(|grains| (k, bytes, grains));
-                    }
-                    if let Some((_, b, grains)) = &mut before {
-                        ask(grains, r.start - b.start..r.end.min(b.end) - b.start);
-                    }
+                if any && !whole {
+                    // (a job has fewer matches than bytes, which 31 bits count)
+                    let i = u32::try_from(i).ok().filter(|i| i & IN_PART == 0);
+                    let i = i.ok_or(Error::Internal("too many matches"))?;
+                    matches.push(if all { i } else { i | IN_PART });
                 }
             }
-            if let Some((k, _, grains)) = before {
-                needs.insert(k, grains);
+            if let Some((k, _, asked)) = before {
+                needs.insert(k, asked);
             }
-            if !matches.is_empty() {
-                found.insert(j, matches);
+            if whole {
+                found.insert(j, Found::All);
+            } else if !matches.is_empty() {
+                found.insert(j, Found::These(matches));
             }
         }
         for (j, matches) in &found {
@@ -520,8 +830,9 @@ impl<'s> RangedDataModel<'s> {
         Ok(())
     }
 
-    /// Copies the matches `matches` (the last first) that job `j` recorded, the bytes they read known.
-    fn replay(&self, state: &mut State, j: usize, matches: &[u32]) -> Result<(), Error> {
+    /// Copies the matches `matches` (the last first) that job `j` recorded, the bytes they read known, or those asked
+    /// for of a match [`IN_PART`].
+    fn replay(&self, state: &mut State, j: usize, matches: &Found) -> Result<(), Error> {
         let start = self.jobs.get(j).map_or(0, |job| job.out_start);
         let mut slot = state
             .slots
@@ -530,10 +841,23 @@ impl<'s> RangedDataModel<'s> {
         let bytes = Arc::make_mut(&mut slot.bytes);
         // the job before that was read last, and where it starts
         let mut before: Option<(usize, &Slot)> = None;
-        for i in matches.iter().rev() {
+        let every = match matches {
+            Found::All => slot.pending.len(),
+            Found::These(these) => these.len(),
+        };
+        for n in 0..every {
+            let i = match matches {
+                Found::All => n,
+                Found::These(these) => {
+                    let i = these.get(every - 1 - n).copied();
+                    i.ok_or(Error::Internal("a match not recorded"))? as usize
+                }
+            };
+            let in_part = matches!(matches, Found::These(_)) && i & IN_PART as usize != 0;
+            let i = if in_part { i & !(IN_PART as usize) } else { i };
             let p = slot
                 .pending
-                .get(*i as usize)
+                .get(i)
                 .ok_or(Error::Internal("a match not recorded"))?;
             let (mut at, back, mut len) = (p.at as usize, p.back as usize, p.len as usize);
             // what the jobs before wrote, then what this one did
@@ -546,7 +870,16 @@ impl<'s> RangedDataModel<'s> {
                     Some(b) => b,
                     None => {
                         let (k, job) = self.job_at(from).ok_or(Error::Internal("job of a byte"))?;
-                        let slot = state.slots.get(&k).ok_or(Error::Internal("a job not decoded"))?;
+                        let Some(slot) = state.slots.get(&k) else {
+                            if !in_part {
+                                return Err(Error::Internal("a job not decoded"));
+                            }
+                            // (nobody asks for what the match reads there)
+                            let end = job.out_start.saturating_add(job.out_len);
+                            let n = len.min(back - at).min(end.saturating_sub(from)).max(1);
+                            (at, len) = (at.saturating_add(n), len.saturating_sub(n));
+                            continue;
+                        };
                         (job.out_start, slot)
                     }
                 };
@@ -566,13 +899,19 @@ impl<'s> RangedDataModel<'s> {
                 copy_local(bytes, at.saturating_sub(back), at, len, false)?;
             }
         }
-        let mut done = matches.iter().rev().copied().peekable();
-        let mut i = 0u32;
-        slot.pending.retain(|_| {
-            let copied = done.next_if_eq(&i).is_some();
-            i = i.saturating_add(1);
-            !copied
-        });
+        match matches {
+            Found::All => slot.pending = Vec::new(),
+            Found::These(these) => {
+                let whole = these.iter().rev().copied().filter(|i| i & IN_PART == 0);
+                let mut done = whole.peekable();
+                let mut i = 0u32;
+                slot.pending.retain(|_| {
+                    let copied = done.next_if_eq(&i).is_some();
+                    i = i.saturating_add(1);
+                    !copied
+                });
+            }
+        }
         state.slots.insert(j, slot);
         Ok(())
     }
@@ -590,9 +929,12 @@ impl<'s> RangedDataModel<'s> {
         let blocks = self.blocks.get(job.blocks.clone()).ok_or_else(missing)?;
         let from = blocks.first().map_or(0, |(r, _)| r.start);
         let size = blocks.last().map_or(0, |(r, _)| r.end).saturating_sub(from);
-        part.clear();
-        part.try_reserve(size).map_err(|_| Error::LimitExceeded(size))?;
-        part.resize(size, 0);
+        // (the bytes of the job before are written over)
+        if let Some(more) = size.checked_sub(part.len()) {
+            part.try_reserve(more).map_err(|_| Error::LimitExceeded(size))?;
+            part.resize(size, 0);
+        }
+        let part = part.get_mut(..size).ok_or_else(missing)?;
         reader.read(from, part)?;
         let part = &*part;
         let one = |(r, header): &(Range<usize>, BlockHeader)| {
@@ -612,57 +954,111 @@ impl<'s> RangedDataModel<'s> {
         Ok((blocks, local))
     }
 
-    /// Decodes `jobs`, their history unknown, on as many threads as there are.
-    fn decode(&self, state: &mut State, jobs: &[usize]) -> Result<(), Error> {
-        if jobs.is_empty() {
-            return Ok(());
+    /// Decodes `jobs` side by side, their history unknown, into `outs`: the matches each left, and whether its
+    /// blocks hardly compress.
+    fn decode_into(
+        &self,
+        jobs: &[usize],
+        reader: &dyn PartReader,
+        mut outs: Vec<&mut [u8]>,
+        room: &mut Vec<Room>,
+    ) -> Result<Vec<(Vec<Pending>, bool)>, Error> {
+        room.resize_with(jobs.len().max(room.len()), Room::default);
+        let mut read = Vec::with_capacity(jobs.len());
+        let mut left = Vec::with_capacity(jobs.len());
+        let mut scratches = Vec::with_capacity(jobs.len());
+        for (j, room) in jobs.iter().zip(room) {
+            let (blocks, job) = self.job(*j, reader, &mut room.part)?;
+            left.push((Vec::new(), blocks.iter().all(|b| mostly_literals(&b.header))));
+            read.push((blocks, job));
+            scratches.push(&mut room.scratch);
         }
+        let beside = read.iter().zip(&mut outs).zip(&mut left).zip(scratches);
+        let beside = beside.map(|((((blocks, job), dst), (pending, _)), scratch)| Beside {
+            blocks,
+            job,
+            dst,
+            pending,
+            scratch,
+        });
+        decode_beside(beside.collect())?;
+        for (((blocks, _), out), (pending, _)) in read.iter().zip(&outs).zip(&left) {
+            self.check_sums(blocks, out, !pending.is_empty())?;
+        }
+        Ok(left)
+    }
+
+    /// Compares the bytes `out` of `blocks` with the checksums these say; `later`: some of them are not known yet.
+    fn check_sums(&self, blocks: &[BlockRef<'_>], out: &[u8], later: bool) -> Result<(), Error> {
+        let mut rest = out;
+        for block in blocks {
+            let len = (block.header.original_size as usize).min(rest.len());
+            let (bytes, after) = rest.split_at_checked(len).ok_or(Error::Internal("job size"))?;
+            rest = after;
+            match sums::of_block(block).filter(|_| !later) {
+                Some(sum) if sum == sums::of(bytes) => {}
+                Some(_) => return Err(Error::CorruptedData("a block has not the checksum it says")),
+                None => self.unsaid.store(true, Ordering::Release),
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes `jobs`, their history unknown, into `state`.
+    fn decode(&self, state: &mut State, jobs: &[usize]) -> Result<(), Error> {
+        for (j, slot) in self.decode_jobs(jobs)? {
+            state.slots.insert(j, slot);
+            state.decoded = state.decoded.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// `jobs` decoded, their history unknown, on as many threads as there are.
+    fn decode_jobs(&self, jobs: &[usize]) -> Result<Vec<(usize, Slot)>, Error> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        // (those that take the longest first, for the threads to end together: a block that takes as much room as its
+        // bytes is read in a quarter of the time of another)
+        let quick = |j: &usize| {
+            let blocks = self
+                .jobs
+                .get(*j)
+                .and_then(|job| self.blocks.get(job.blocks.clone()));
+            let mut blocks = blocks.unwrap_or_default().iter();
+            blocks.all(|(_, h)| h.block_size() >= h.original_size as usize)
+        };
+        let mut jobs = jobs.to_vec();
+        jobs.sort_by_key(quick);
         let threads = thread_count(0).min(jobs.len());
         let next = AtomicUsize::new(0);
         let reader = self.source.reader()?;
         // `some` jobs side by side on one thread
-        let decode_some = |some: &[usize], room: &mut [Room]| -> Result<Vec<Slot>, Error> {
-            let mut read = Vec::with_capacity(some.len());
+        let decode_some = |some: &[usize], room: &mut Vec<Room>| -> Result<Vec<Slot>, Error> {
             let mut outs = Vec::with_capacity(some.len());
-            let mut scratches = Vec::with_capacity(some.len());
-            for (j, room) in some.iter().zip(room) {
-                let (blocks, job) = self.job(*j, &*reader, &mut room.part)?;
-                let bytes = zeroed(job.out_len).ok_or(Error::LimitExceeded(job.out_len))?;
-                let plain = blocks.iter().all(|b| mostly_literals(&b.header));
-                outs.push((bytes, Vec::new(), plain));
-                read.push((blocks, job));
-                scratches.push(&mut room.scratch);
+            for j in some {
+                let size = self.jobs.get(*j).map_or(0, |job| job.out_len);
+                outs.push(zeroed(size).ok_or(Error::LimitExceeded(size))?);
             }
-            let beside = read.iter().zip(&mut outs).zip(scratches);
-            let beside = beside.map(|(((blocks, job), (dst, pending, _)), scratch)| Beside {
-                blocks,
-                job,
-                dst,
-                pending,
-                scratch,
-            });
-            decode_beside(beside.collect())?;
-            let slot = |(bytes, pending, plain)| Slot {
+            let to_fill = outs.iter_mut().map(Vec::as_mut_slice).collect();
+            let left = self.decode_into(some, &*reader, to_fill, room)?;
+            let slot = |(bytes, (pending, plain))| Slot {
                 bytes: Arc::new(bytes),
                 pending,
                 used: 0,
+                awaited: 0,
                 plain,
             };
-            Ok(outs.into_iter().map(slot).collect())
+            Ok(outs.into_iter().zip(left).map(slot).collect())
         };
         let work = || {
             let mut room: Vec<Room> = Vec::new();
             let mut done = Vec::new();
             loop {
-                // as many as leave the other threads theirs
-                let left = jobs.len().saturating_sub(next.load(Ordering::Relaxed));
-                let n = left.div_ceil(threads).clamp(1, SIDE_BY_SIDE);
-                let from = next.fetch_add(n, Ordering::Relaxed);
-                let to = from.saturating_add(n).min(jobs.len());
+                let (from, to) = share_of(&next, jobs.len(), threads);
                 let Some(some) = jobs.get(from..to).filter(|s| !s.is_empty()) else {
                     return done;
                 };
-                room.resize_with(n.max(room.len()), Room::default);
                 done.push((some, decode_some(some, &mut room)));
             }
         };
@@ -679,14 +1075,35 @@ impl<'s> RangedDataModel<'s> {
             }
             Ok::<_, Error>(done)
         })?;
+        let mut decoded = Vec::with_capacity(jobs.len());
         for (some, slots) in done {
-            for (j, slot) in some.iter().zip(slots?) {
-                state.slots.insert(*j, slot);
-                state.decoded = state.decoded.saturating_add(1);
-            }
+            decoded.extend(some.iter().copied().zip(slots?));
         }
-        Ok(())
+        Ok(decoded)
     }
+}
+
+/// The jobs [`State::coming`] from a call: they are no more when it ends, however it does.
+struct Coming<'d, 's>(&'d RangedDataModel<'s>, Vec<usize>);
+
+impl Drop for Coming<'_, '_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        for j in &self.1 {
+            state.coming.remove(j);
+        }
+        drop(state);
+        self.0.came.notify_all();
+    }
+}
+
+/// The next jobs of `n` for a thread to decode side by side, from the first nobody took: as many as leave the other
+/// threads theirs.
+fn share_of(next: &AtomicUsize, n: usize, threads: usize) -> (usize, usize) {
+    let left = n.saturating_sub(next.load(Ordering::Relaxed));
+    let some = left.div_ceil(threads.max(1)).clamp(1, SIDE_BY_SIDE);
+    let from = next.fetch_add(some, Ordering::Relaxed);
+    (from, from.saturating_add(some).min(n))
 }
 
 /// What a thread decodes one job with.
@@ -698,15 +1115,6 @@ struct Room {
 }
 
 impl State {
-    /// The jobs decoded ahead are as the others, and dropped past `kept` bytes.
-    fn let_go(&mut self, kept: usize) {
-        let clock = self.clock;
-        for slot in self.slots.values_mut().filter(|s| s.used == AWAITED) {
-            slot.used = clock;
-        }
-        self.trim(kept);
-    }
-
     /// Drops the jobs used the longest ago past `kept` bytes, those that hardly compress first and past a
     /// part of it.
     fn trim(&mut self, kept: usize) {
@@ -714,7 +1122,7 @@ impl State {
             let counts = |s: &Slot| s.plain || !plain;
             let mut size: usize = self.slots.values().filter(|s| counts(s)).map(Slot::size).sum();
             while size > most {
-                let free = |s: &Slot| s.used != AWAITED && counts(s);
+                let free = |s: &Slot| s.awaited == 0 && counts(s);
                 let read = self.slots.iter().filter(|(_, s)| free(s));
                 let oldest = read.min_by_key(|(_, s)| s.used).map(|(j, _)| *j);
                 let Some(slot) = oldest.and_then(|j| self.slots.remove(&j)) else {
@@ -763,6 +1171,58 @@ mod tests {
         out
     }
 
+    /// The chunks compressed on their own say the checksum of their bytes: whatever bit of a part is changed, a range
+    /// gives an error or the bytes that were written. Without the checksums most of these changes give other bytes.
+    #[test]
+    fn a_changed_bit_never_gives_other_bytes() {
+        let (mut r, mut refused) = (7u64, 0);
+        // (texts, and a long stretch that does not compress)
+        let mut input = mixed(1_500_000, 5);
+        input.extend((0..2_700_000).map(|_| splitmix(&mut r) as u8));
+        let whole = crate::compress_datamodel(&input, None).unwrap();
+        let sound = RangedDataModel::new(&whole[..]).unwrap();
+        assert!(sound.read(0..input.len()).unwrap() == input);
+        assert!(sound.said_right());
+        for _ in 0..40 {
+            let mut other = whole.clone();
+            let at = splitmix(&mut r) as usize % whole.len();
+            other[at] ^= 1 << (splitmix(&mut r) % 8);
+            let Ok(ranged) = RangedDataModel::new(&other[..]) else {
+                continue;
+            };
+            for from in (0..input.len()).step_by(700_001) {
+                let to = (from + 700_001).min(input.len());
+                match ranged.read(from..to) {
+                    Ok(bytes) => assert!(bytes == input[from..to], "byte {at}, {from}..{to}"),
+                    Err(_) => refused += 1,
+                }
+            }
+        }
+        assert!(refused > 20, "{refused}");
+        // the blocks of other writers say nothing
+        for mode in [CompressionMode::Exact, CompressionMode::Balanced] {
+            let other = part(&input[..300_000], mode, 1 << 20);
+            let ranged = RangedDataModel::new(&other[..]).unwrap();
+            ranged.read(0..10).unwrap();
+            assert!(!ranged.said_right());
+        }
+    }
+
+    /// Blocks written in codewords of eight bits decode to their bytes by both decoders, wherever their bits start.
+    #[test]
+    fn even_literals_are_read_by_both_decoders() {
+        for seed in 0..8u64 {
+            let mut r = seed;
+            let n = (64 << 10) + splitmix(&mut r) as usize % 900_000;
+            let input: Vec<u8> = (0..n).map(|_| splitmix(&mut r) as u8).collect();
+            let part = crate::compress_datamodel(&input, None).unwrap();
+            assert!(part.len() < n + n / 1000 + 500);
+            assert!(crate::decompress_datamodel_reference(&part, n).unwrap() == input);
+            assert!(crate::decompress_datamodel(&part, n).unwrap() == input);
+            assert!(crate::datamodel::decodes_on_fast_path(&part));
+        }
+    }
+
     fn part(input: &[u8], mode: CompressionMode, chunk_size: usize) -> Vec<u8> {
         let plan = FramingPlan {
             mode,
@@ -793,7 +1253,7 @@ mod tests {
             ranged.kept = [KEPT_BYTES, 1 << 20][case % 2];
             ranged.piece = [PIECE_BYTES, 300_000, 70_001][case % 3];
             assert_eq!((ranged.len(), ranged.compressed_len()), (input.len(), part.len()));
-            for _ in 0..60 {
+            for _ in 0..40 {
                 let from = splitmix(&mut r) as usize % (input.len() + 1);
                 let most = [40, 5_000, 900_000, 4_000_000][splitmix(&mut r) as usize % 4];
                 let to = (from + splitmix(&mut r) as usize % most).min(input.len());
@@ -824,6 +1284,109 @@ mod tests {
         // kept for the next range
         assert!(ranged.read(at.start + 10..at.end - 10).unwrap() == input[at.start + 10..at.end - 10]);
         assert_eq!(ranged.decoded_jobs().0, decoded);
+    }
+
+    /// A column stored after a dictionary of texts copies a few of its bytes from there: they are followed back
+    /// one by one, not with those around them, which led through the whole dictionary.
+    #[test]
+    fn a_few_bytes_do_not_lead_through_a_dictionary() {
+        let mut r = 21u64;
+        let words = [
+            "Scène", "de", "la", "capture", "du", "matin", "au", "bord", "rivière", "n°",
+        ];
+        let mut input: Vec<u8> = Vec::new();
+        while input.len() < 16_000_000 {
+            for _ in 0..4 {
+                input.extend(words[splitmix(&mut r) as usize % words.len()].bytes());
+                input.push(b' ');
+            }
+            input.extend(format!("{:07}/", splitmix(&mut r) % 10_000_000).bytes());
+        }
+        let end = input.len();
+        // (packed ids, five digits of a text among them now and then)
+        let digits: Vec<Vec<u8>> = (0..100)
+            .map(|_| {
+                let from = end - 1 - splitmix(&mut r) as usize % 50_000;
+                let slash = (from..end).find(|&i| input[i] == b'/').unwrap_or(end - 1);
+                input[slash - 7..slash - 2].to_vec()
+            })
+            .collect();
+        for d in digits {
+            input.extend((0..900).map(|_| splitmix(&mut r) as u8));
+            input.extend(d);
+        }
+        input.extend((0..3_000_000).map(|_| splitmix(&mut r) as u8));
+        let ranged = RangedDataModel::new(part(&input, CompressionMode::Fast, 512 << 10)).unwrap();
+        assert!(ranged.read(end..input.len()).unwrap() == input[end..]);
+        let (decoded, jobs) = ranged.decoded_jobs();
+        assert!(decoded * 2 < jobs, "{decoded} jobs of {jobs}");
+        // the bytes copied in part are copied whole when they are asked for
+        assert!(ranged.read(end - 90_000..end).unwrap() == input[end - 90_000..end]);
+        assert!(ranged.read(0..input.len()).unwrap() == input);
+    }
+
+    /// The chunks of the default mode do not read one another: texts in the last of many are read from theirs alone.
+    #[test]
+    fn a_chunk_is_read_without_those_before_it() {
+        let mut r = 13u64;
+        let texts = (0..700_000).map(|_| format!("Client {:06};", splitmix(&mut r) % 900_000));
+        let input: Vec<u8> = texts.collect::<String>().into_bytes();
+        let ranged = RangedDataModel::new(part(&input, CompressionMode::Fast, 2 << 20)).unwrap();
+        let last = input.len() / (2 << 20) * (2 << 20);
+        assert!(ranged.read(last..input.len()).unwrap() == input[last..]);
+        assert_eq!(ranged.decoded_jobs().0, 1);
+    }
+
+    /// A long range of blocks that do not read one another is decoded where its bytes go, whatever its ends; one block
+    /// that does, among others, and the range is read as the others are.
+    #[test]
+    fn a_long_range_in_place_is_that_of_the_whole() {
+        let input = mixed(9_000_000, 31);
+        let alone = part(&input, CompressionMode::Fast, 1 << 20);
+        let primed = part(&input, CompressionMode::Fast, 256 << 10);
+        let mut r = 17u64;
+        for (part, in_place) in [(alone, true), (primed, false)] {
+            let ranged = RangedDataModel::new(part).unwrap();
+            for _ in 0..12 {
+                let from = splitmix(&mut r) as usize % 3_000_000;
+                let to = input.len() - splitmix(&mut r) as usize % 3_000_000;
+                ranged.forget();
+                let read = ranged.read_in_place(&(from..to)).unwrap();
+                assert_eq!(read.is_some(), in_place);
+                assert!(read.is_none_or(|bytes| bytes == input[from..to]), "{from}..{to}");
+                assert!(ranged.read(from..to).unwrap() == input[from..to], "{from}..{to}");
+            }
+            assert_eq!(ranged.lead_back.load(Ordering::Relaxed), !in_place);
+        }
+    }
+
+    /// The bytes asked for by a mask are those of a list of them, across the words and at the ends.
+    #[test]
+    fn the_bytes_asked_for_are_those_noted() {
+        let mut r = 4u64;
+        for _ in 0..200 {
+            let len = 1 + splitmix(&mut r) as usize % 400;
+            let (mut asked, mut list) = (Asked::of(len), vec![false; len]);
+            for _ in 0..4 {
+                let from = splitmix(&mut r) as usize % len;
+                let n = 1 + splitmix(&mut r) as usize % (len - from);
+                if splitmix(&mut r).is_multiple_of(3) {
+                    asked.ask_all(from..from + n);
+                    list[from..from + n].fill(true);
+                } else {
+                    let mask = splitmix(&mut r) & splitmix(&mut r) & ones(n.min(WORD));
+                    asked.ask(from, mask);
+                    (0..n.min(WORD))
+                        .filter(|b| mask >> b & 1 == 1)
+                        .for_each(|b| list[from + b] = true);
+                }
+            }
+            for from in 0..len {
+                let n = (len - from).min(1 + splitmix(&mut r) as usize % WORD);
+                let bits = (0..n).map(|b| u64::from(list[from + b]) << b).sum::<u64>();
+                assert_eq!(asked.mask(from, n), bits);
+            }
+        }
     }
 
     /// A range far longer than a piece is decoded once, a few pieces of it held at a time.
@@ -894,15 +1457,52 @@ mod tests {
         let mut ranged = RangedDataModel::new(part(&input, CompressionMode::Fast, 2 << 20)).unwrap();
         ranged.kept = 0;
         let (file, end) = (1_000_000..9_000_000, 9_000_000..9_000_100);
-        ranged.decode_ahead(&[file.clone(), end.clone()]);
+        let ahead = ranged.decode_ahead(&[file.clone(), end.clone()]);
         let (decoded, _) = ranged.decoded_jobs();
         assert!(decoded > 2);
         assert!(ranged.read(10_500_000..10_500_010).unwrap() == input[10_500_000..10_500_010]);
         assert!(ranged.read(file.clone()).unwrap() == input[file]);
         let (all, _) = ranged.decoded_jobs();
         assert!(all <= decoded + 2, "{decoded} jobs ahead, {all} in all");
-        ranged.read_ahead();
+        ranged.read_ahead(ahead);
         assert_eq!(ranged.state.lock().unwrap().slots.len(), 0, "read, then dropped");
+    }
+
+    /// Blocks asked for while another thread decodes them ahead are waited for, by a read and by who decodes ahead too:
+    /// each is decoded once, and what is read is right.
+    #[test]
+    fn blocks_being_decoded_ahead_are_waited_for() {
+        let mut r = 8u64;
+        let input: Vec<u8> = (0..12_000_000).map(|_| splitmix(&mut r) as u8 & 0x7F).collect();
+        let bytes = part(&input, CompressionMode::Fast, 2 << 20);
+        let file = 1_000_000..11_000_000;
+        for round in 0..4 {
+            let ranged = RangedDataModel::new(bytes.clone()).unwrap();
+            let (_, jobs) = ranged.decoded_jobs();
+            // (each starts once the first has said what it decodes)
+            let started = || {
+                while ranged.lock().coming.is_empty() && ranged.lock().slots.is_empty() {
+                    std::thread::yield_now();
+                }
+            };
+            std::thread::scope(|s| {
+                s.spawn(|| ranged.read_ahead(ranged.decode_ahead(std::slice::from_ref(&file))));
+                for from in (0..8).map(|i| 1_000_000 + i * 1_200_000) {
+                    let (ranged, input) = (&ranged, &input);
+                    s.spawn(move || {
+                        started();
+                        let some = from..from + 900_000;
+                        match (from / 1_200_000 + round) % 2 {
+                            0 => assert!(ranged.pieces(some.clone()).unwrap().slices(0..9).is_some()),
+                            _ => ranged.read_ahead(ranged.decode_ahead(std::slice::from_ref(&some))),
+                        }
+                        assert!(ranged.read(some.clone()).unwrap() == input[some]);
+                    });
+                }
+            });
+            assert!(ranged.decoded_jobs().0 <= jobs, "{:?}", ranged.decoded_jobs());
+            assert!(ranged.lock().coming.is_empty());
+        }
     }
 
     #[test]

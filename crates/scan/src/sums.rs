@@ -13,6 +13,7 @@
 //!
 //! Role: group column (fast-path)
 
+use bicraft_env::seams::{Seam, is_drawn};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,6 +23,7 @@ use super::{
     TABLE_MIDDLE, TABLE_SMALL, configured_threads, drop_groups, env_rows, list_rows, morsels, pool,
     rows_per_thread, threads_for, too_small, wide::wide,
 };
+use crate::pool::Once as _;
 
 /// The values summed, by data id of a compressed column.
 #[derive(Debug, Clone, Copy)]
@@ -232,28 +234,28 @@ const COPIES_MAX: usize = 64;
 const PAD: usize = 16;
 /// Most data ids of a lone grouping column whose words are numbered by its ids: they stay in the
 /// first cache level.
-const BY_ID_MAX: usize = 1 << 12;
+const BY_ID_MAX: Seam = Seam::new("scan::sums::BY_ID_MAX", 1 << 12);
 /// Most bytes of words a worker holds for every group; above it the rows are sorted by ranges of
 /// groups first.
-const EVERY_GROUP_BYTES: usize = 1 << 19;
+const EVERY_GROUP_BYTES: Seam = Seam::new("scan::sums::EVERY_GROUP_BYTES", 1 << 19);
 /// Groups of a range, as a power of two: its words take 128 KiB.
-const PARTITION_BITS: u32 = 14;
+const PARTITION_BITS: Seam = Seam::new("scan::sums::PARTITION_BITS", 14).among(&[1, 2, 3, 5, 8, 14]);
 /// Fewest groups of a range, as a power of two, where larger ones would be too few for the workers.
-const PARTITION_BITS_LEAST: u32 = 12;
+const PARTITION_BITS_LEAST: Seam = Seam::new("scan::sums::PARTITION_BITS_LEAST", 12).among(&[0, 1, 2, 4, 12]);
 /// Ranges for each worker, at least, for two of them to want the same one seldom.
-const PARTITIONS_EACH: usize = 4;
+const PARTITIONS_EACH: Seam = Seam::new("scan::sums::PARTITIONS_EACH", 4);
 /// Most ranges made for that: the pages the rows are written to stay in the first level of the
 /// processor's address cache.
-const PARTITIONS_NEAR: usize = 64;
+const PARTITIONS_NEAR: Seam = Seam::new("scan::sums::PARTITIONS_NEAR", 64);
 /// Most ranges of groups, while they hold few enough groups: the rows are written to as many places
 /// at a time.
-const PARTITIONS: usize = 128;
+const PARTITIONS: Seam = Seam::new("scan::sums::PARTITIONS", 128);
 /// Rows of a range a worker sorts out before it adds them, at least on average.
-const PARTITION_ROWS: usize = 1 << 12;
+const PARTITION_ROWS: Seam = Seam::new("scan::sums::PARTITION_ROWS", 1 << 12);
 /// Most morsels a worker sorts at once.
-const CHUNK_MAX: usize = 16;
+const CHUNK_MAX: Seam = Seam::new("scan::sums::CHUNK_MAX", 16);
 /// Most bytes of sorted rows the workers hold together, whatever the memory they may use.
-const SORTED_BYTES: usize = 128 << 20;
+const SORTED_BYTES: Seam = Seam::new("scan::sums::SORTED_BYTES", 128 << 20).of(1 << 14);
 
 /// The part of a block a filter has to leave at most for its rows to be listed and read alone (a
 /// numerator and a denominator): a total of value-encoded ids costs less with the others masked, a
@@ -264,11 +266,17 @@ const LISTED_LOOKED: (usize, usize) = (1, 3);
 /// and a sum by group, where a dropped row costs as much as another.
 const LISTED_BY_GROUP: (usize, usize) = (7, 8);
 
+/// Runs of groups in a block of which some rows are dropped, at most, for the others not to be listed.
+const FEW_RUNS: Seam = Seam::new("scan::sums::FEW_RUNS", 8);
+
 /// [`EVERY_GROUP_BYTES`], or `BICRAFT_SCAN_EVERY_GROUP_BYTES` (tuning, and random comparisons through the
 /// ranges of groups on small tables).
 fn every_group_bytes() -> usize {
+    if is_drawn() {
+        return EVERY_GROUP_BYTES.get();
+    }
     static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *T.get_or_init(|| env_rows("BICRAFT_SCAN_EVERY_GROUP_BYTES").unwrap_or(EVERY_GROUP_BYTES))
+    *T.once(|| env_rows("BICRAFT_SCAN_EVERY_GROUP_BYTES").unwrap_or(EVERY_GROUP_BYTES.get()))
 }
 
 /// What a data id adds to its group's word.
@@ -284,7 +292,7 @@ enum Adds {
 }
 
 /// Values whose smallest and largest one task finds.
-const ENDS_PART: usize = 1 << 15;
+const ENDS_PART: Seam = Seam::new("scan::sums::ENDS_PART", 1 << 15);
 
 /// The smallest and the largest of `values`, a part of them to a task (`None`: all are blanks).
 fn ends(values: &[Option<i64>]) -> Option<(i64, i64)> {
@@ -295,9 +303,9 @@ fn ends(values: &[Option<i64>]) -> Option<(i64, i64)> {
         });
         (lo <= hi).then_some((lo, hi))
     };
-    let parts = values.len().div_ceil(ENDS_PART);
+    let parts = values.len().div_ceil(ENDS_PART.get());
     let met = (parts > 1 && configured_threads() > 1).then(|| {
-        let part = |p: usize| values.chunks(ENDS_PART).nth(p).and_then(of);
+        let part = |p: usize| values.chunks(ENDS_PART.get()).nth(p).and_then(of);
         pool::map(parts, part)
     });
     match met.flatten() {
@@ -479,7 +487,7 @@ impl ValueTable {
     fn parts(&self, slots: usize) -> &[Part] {
         match &self.whole {
             Some(whole) if self.rows >= (slots as u64).saturating_mul(4) => std::slice::from_ref(whole),
-            Some(whole) => self.halves.get_or_init(|| {
+            Some(whole) => self.halves.once(|| {
                 let above = |id: usize| match whole.add(u32::try_from(id).unwrap_or(NO_VALUE)) {
                     0 => None,
                     word => Some(whole.split(word).0),
@@ -589,7 +597,7 @@ impl<'a> SumCol<'a> {
 }
 
 /// Rows a word takes when its values are at most `max` ([`Part::new`]).
-fn part_rows(max: u64) -> u64 {
+pub(crate) fn part_rows(max: u64) -> u64 {
     match max.leading_zeros() {
         // (no room for the rows: under 2 bits)
         0..12 => 0,
@@ -797,7 +805,7 @@ fn add_each<const COPIED: bool, const WORDS: usize>(
 }
 
 /// Fewest rows added up in 32 bits at a time for that to be worth it.
-const NARROW_ROWS: usize = 128;
+const NARROW_ROWS: Seam = Seam::new("scan::sums::NARROW_ROWS", 128);
 
 /// What the rows `ok` keeps (every row without it) of value-encoded ids up to `max` add up to, and how
 /// many have a value: the ids as 32-bit lanes, a dropped row or a blank masked to zero, and their sums
@@ -808,7 +816,7 @@ fn add_masked(ids: &[u32], ok: Option<&[bool]>, first: u32, max: u32) -> (u64, u
     let rows = (u32::MAX / max.max(1)) as usize;
     wide(
         #[inline(always)]
-        || match (ok, rows >= NARROW_ROWS) {
+        || match (ok, rows >= NARROW_ROWS.get()) {
             (Some(ok), true) => {
                 let parts = ids.chunks(rows).zip(ok.chunks(rows));
                 parts.fold((0, 0), |sum, (ids, ok)| {
@@ -1204,7 +1212,7 @@ impl<'s, 'a> SumScan<'s, 'a> {
                 .saturating_mul(group)
                 .saturating_add(
                     chunk
-                        .saturating_mul(MORSEL * 8)
+                        .saturating_mul(MORSEL.get() * 8)
                         .saturating_mul(self.cols.len().saturating_add(1))
                         .saturating_mul(self.threads),
                 ),
@@ -1216,7 +1224,7 @@ impl<'s, 'a> SumScan<'s, 'a> {
     /// group ([`BY_ID_MAX`]).
     fn id_groups(&self) -> Option<&'a Packed> {
         let ids = self.lone_ids()?;
-        (ids.places() >= COPIES_MAX && ids.places() <= BY_ID_MAX).then_some(ids)
+        (ids.places() >= COPIES_MAX && ids.places() <= BY_ID_MAX.get()).then_some(ids)
     }
 
     /// The lone grouping column whose data ids can number the words of the ranges: not many more
@@ -1319,10 +1327,9 @@ impl<'s, 'a> SumScan<'s, 'a> {
             copied,
             dropped: u32::try_from(slots.checked_mul(copies)?).ok()?,
             len,
-            listed: match (self.key.parts.is_empty(), self.cols.iter().all(SumCol::reads_ids)) {
-                (true, true) => LISTED_IN_ALL,
-                (true, false) => LISTED_LOOKED,
-                (false, _) => LISTED_BY_GROUP,
+            listed: match self.cols.iter().all(SumCol::reads_ids) {
+                true => LISTED_IN_ALL,
+                false => LISTED_LOOKED,
             },
             room: words_for(len, copied)?,
         };
@@ -1358,7 +1365,7 @@ impl<'s, 'a> SumScan<'s, 'a> {
                     &mut sums,
                     &mut counts,
                     self.threads,
-                    MORSEL >> 2,
+                    MORSEL.get() >> 2,
                     |lo, sums, counts| {
                         for (slot, (s, n)) in (lo..).zip(sums.iter_mut().zip(counts)) {
                             col.add_total(total(slot), s, n);
@@ -1387,7 +1394,7 @@ impl<'s, 'a> SumScan<'s, 'a> {
         let full: Vec<bool> = self.cols.iter().map(|c| c.is_full(0, self.rows)).collect();
         let states: Vec<Mutex<Vec<Vec<Words>>>> = (0..ranges).map(|_| Mutex::new(Vec::new())).collect();
         let next = AtomicUsize::new(0);
-        let morsels = self.rows.div_ceil(MORSEL);
+        let morsels = self.rows.div_ceil(MORSEL.get());
         let done = pool::map(self.threads.min(morsels), |w| {
             let mut sorted = Sorted::new(self.cols.len(), ranges, chunk);
             loop {
@@ -1397,8 +1404,13 @@ impl<'s, 'a> SumScan<'s, 'a> {
                 }
                 let held = first..first.saturating_add(chunk).min(morsels);
                 for (k, m) in held.clone().enumerate() {
-                    let start = m.saturating_mul(MORSEL);
-                    sorter.morsel(start, MORSEL.min(self.rows.saturating_sub(start)), k, &mut sorted);
+                    let start = m.saturating_mul(MORSEL.get());
+                    sorter.morsel(
+                        start,
+                        MORSEL.get().min(self.rows.saturating_sub(start)),
+                        k,
+                        &mut sorted,
+                    );
                 }
                 // each worker begins with another range, and leaves those held by another for later
                 let mut left: Vec<usize> = (0..ranges)
@@ -1511,10 +1523,10 @@ impl<'s, 'a> SumScan<'s, 'a> {
             }
             return Some((sums, counts));
         }
-        let dealt = pool::map(lut.len().div_ceil(MORSEL), |i| {
+        let dealt = pool::map(lut.len().div_ceil(MORSEL.get()), |i| {
             let mut out: Vec<Vec<(u32, u32)>> = vec![Vec::new(); groups.div_ceil(per)];
-            let first = i.saturating_mul(MORSEL);
-            for id in first..first.saturating_add(MORSEL).min(lut.len()) {
+            let first = i.saturating_mul(MORSEL.get());
+            for id in first..first.saturating_add(MORSEL.get()).min(lut.len()) {
                 let g = of(id).unwrap_or(usize::MAX);
                 if let Some(o) = out.get_mut(g / per) {
                     o.push(((g % per) as u32, id as u32));
@@ -1587,10 +1599,12 @@ impl<'s, 'a> SumScan<'s, 'a> {
         for (((col, full), rows), words) in self.cols.iter().zip(full).zip(&sorted.rows).zip(state) {
             for (p, words) in col.parts.iter().zip(words) {
                 let ends = sorted.ends.chunks(sorted.ranges).take(morsels);
-                for (rows, ends) in rows.chunks(MORSEL).zip(ends) {
+                for (rows, ends) in rows.chunks(MORSEL.get()).zip(ends) {
+                    pool::read(MORSEL.get());
                     let from = r.checked_sub(1).and_then(|r| ends.get(r)).copied().unwrap_or(0) as usize;
                     let to = ends.get(r).copied().unwrap_or(0) as usize;
                     for rows in rows.get(from..to).unwrap_or(&[]).chunks(BLOCK) {
+                        pool::read(BLOCK);
                         words.reserve(rows.len(), p);
                         add_sorted(rows, p, *full, &mut words.words);
                     }
@@ -1604,19 +1618,22 @@ impl Share {
     /// Ranges of the words `0..slots`, with the morsels of `cols` columns a worker sorts at a time, and
     /// the words of one.
     fn ranges(slots: usize, cols: usize) -> (Share, usize) {
-        let mut bits = PARTITION_BITS;
-        while slots >> bits > PARTITIONS {
+        let mut bits = PARTITION_BITS.get() as u32;
+        while slots >> bits > PARTITIONS.get() {
             bits += 1;
         }
-        let few = PARTITIONS_EACH.saturating_mul(configured_threads());
-        while bits > PARTITION_BITS_LEAST && slots >> bits < few && slots >> (bits - 1) <= PARTITIONS_NEAR {
+        let few = PARTITIONS_EACH.get().saturating_mul(configured_threads());
+        while bits > (PARTITION_BITS_LEAST.get() as u32)
+            && slots >> bits < few
+            && slots >> (bits - 1) <= PARTITIONS_NEAR.get()
+        {
             bits -= 1;
         }
         let ranges = slots.div_ceil(1 << bits);
-        let morsels = |r: usize| r.saturating_mul(PARTITION_ROWS).div_ceil(MORSEL);
+        let morsels = |r: usize| r.saturating_mul(PARTITION_ROWS.get()).div_ceil(MORSEL.get());
         let held = configured_threads().saturating_mul(cols).max(1);
-        let most = SORTED_BYTES / (MORSEL * 8) / held;
-        let chunk = morsels(ranges).clamp(1, CHUNK_MAX).min(most.max(1));
+        let most = SORTED_BYTES.get() / (MORSEL.get() * 8) / held;
+        let chunk = morsels(ranges).clamp(1, CHUNK_MAX.get()).min(most.max(1));
         (Share::Ranges { bits, chunk }, 1 << bits)
     }
 }
@@ -1695,10 +1712,10 @@ struct Sorted {
 impl Sorted {
     fn new(cols: usize, ranges: usize, chunk: usize) -> Sorted {
         Sorted {
-            rows: vec![vec![0; chunk.saturating_mul(MORSEL)]; cols],
+            rows: vec![vec![0; chunk.saturating_mul(MORSEL.get())]; cols],
             ends: vec![0; chunk.saturating_mul(ranges)],
             ranges,
-            words: Vec::with_capacity(MORSEL),
+            words: Vec::with_capacity(MORSEL.get()),
             ids: vec![Vec::new(); cols],
             scr: Scratch::default(),
             buf: Vec::new(),
@@ -1737,6 +1754,7 @@ impl Sorter<'_, '_> {
             end = start;
         }
         for at in (start..end).step_by(BLOCK) {
+            pool::read(BLOCK);
             let n = BLOCK.min(end.saturating_sub(at));
             let mut some = false;
             if filtered {
@@ -1783,7 +1801,7 @@ impl Sorter<'_, '_> {
         }
         let first: Vec<u32> = ends.to_vec();
         for ((col, ids), rows) in self.cols.iter().zip(ids.iter()).zip(rows.iter_mut()) {
-            let Some(rows) = rows.chunks_mut(MORSEL).nth(k) else {
+            let Some(rows) = rows.chunks_mut(MORSEL.get()).nth(k) else {
                 return;
             };
             ends.copy_from_slice(&first);
@@ -1792,6 +1810,7 @@ impl Sorter<'_, '_> {
                 continue;
             }
             for (at, words) in (start..).step_by(BLOCK).zip(words.chunks(BLOCK)) {
+                pool::read(BLOCK);
                 buf.resize(words.len(), 0);
                 col.packed.fill_ids(at, buf);
                 self.place(words, buf, ends, rows);
@@ -1842,8 +1861,8 @@ struct Every<'p, 'a> {
     dropped: u32,
     /// Words per part: every copy of the groups', and the dropped rows'.
     len: usize,
-    /// The rows a filter leaves of a block are listed and read alone where they are at most this part of
-    /// it, a numerator and a denominator.
+    /// The rows a filter leaves of a block of one group are listed and read alone where they are at most this
+    /// part of it, a numerator and a denominator; those of several groups, [`LISTED_BY_GROUP`].
     listed: (usize, usize),
     /// The words made room for ([`words_for`]).
     room: usize,
@@ -1865,6 +1884,7 @@ impl Every<'_, '_> {
         let filtered = self.plan.filtered();
         let grouped = !self.plan.keys.is_empty();
         for at in (start..end).step_by(BLOCK) {
+            pool::read(BLOCK);
             let len = BLOCK.min(end - at);
             if w.stretch.as_ref().is_some_and(|s| at >= s.end) {
                 self.close(w);
@@ -1879,12 +1899,26 @@ impl Every<'_, '_> {
                 }
             }
             let part = kept < len;
-            let few = part && kept.saturating_mul(self.listed.1) <= len.saturating_mul(self.listed.0);
+            let at_most = |(n, of): (usize, usize)| part && kept.saturating_mul(of) <= len.saturating_mul(n);
+            // the rows of one group, or of a few in turn (the days of sales sorted by date), are added a vector at
+            // a time, those dropped masked: where the filter leaves enough of them
+            let in_runs = grouped && part && self.runs(at, len, &mut scr.runs);
+            let lone = !grouped || in_runs && scr.runs.len() == 1;
+            let few = match lone || in_runs && !at_most(self.listed) {
+                true => lone && at_most(self.listed),
+                false => at_most(LISTED_BY_GROUP),
+            };
             if few {
                 list_rows(&scr.ok, kept, &mut scr.rows);
             }
+            let of_runs = in_runs && (lone || !few);
             let rows = if few && !grouped {
                 Rows::One(0)
+            } else if of_runs {
+                match scr.runs.as_slice() {
+                    [(_, _, g)] => Rows::One(*g as usize),
+                    runs => Rows::Runs(runs),
+                }
             } else if few {
                 // few rows left: their words and values are read alone
                 self.plan
@@ -1948,6 +1982,20 @@ impl Every<'_, '_> {
         if w.stretch.is_some() {
             self.close(w);
         }
+    }
+
+    /// The runs of the rows of a block that are of one group each, into `out`; `false`: they are not in runs, or
+    /// in many.
+    fn runs(&self, at: usize, len: usize, out: &mut Vec<(u32, u32, u32)>) -> bool {
+        if let [_] = self.plan.keys.as_slice() {
+            return self.plan.group_runs(at, len, out) && out.len() <= FEW_RUNS.get();
+        }
+        let Some(group) = self.plan.one_group(at, at + len) else {
+            return false;
+        };
+        out.clear();
+        out.push((0, u32::try_from(len).unwrap_or(u32::MAX), group));
+        true
     }
 
     /// Adds a block's rows to every column's words.

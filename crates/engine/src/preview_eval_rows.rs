@@ -35,6 +35,19 @@ pub(crate) fn calc_rows(
     rows: &[u32],
     budget: Duration,
 ) -> Result<Vec<CellValue>, String> {
+    ctx.st.defining = ctx.st.defining.saturating_add(1);
+    let values = rows_of(ctx, table, expression, rows, budget);
+    ctx.st.defining = ctx.st.defining.saturating_sub(1);
+    values
+}
+
+fn rows_of(
+    ctx: &mut Ctx<'_>,
+    table: &str,
+    expression: &str,
+    rows: &[u32],
+    budget: Duration,
+) -> Result<Vec<CellValue>, String> {
     let expression = crate::udf::expand_calls(ctx.model, expression);
     let (expr, diags) = bicraft_dax::parse_expression(&expression);
     if let Some(d) = diags.iter().find(|d| d.severity == bicraft_dax::Severity::Error) {
@@ -52,6 +65,26 @@ pub(crate) fn calc_rows(
     let env = Env::new();
     let start = Instant::now();
     let mut out = Vec::with_capacity(rows.len());
+    let there: Vec<u32> = rows.iter().copied().filter(|r| (*r as usize) < n).collect();
+    if let Some(made) = eng.rows_by_plan(t, &expr, Some(&there)) {
+        let made = made.map_err(Fail::told)?;
+        let mut made = made.iter();
+        for &row in rows {
+            let own = if (row as usize) < n { made.next() } else { None };
+            out.push(match own {
+                Some(Ok(v)) => v
+                    .stored()
+                    .map_err(|f| format!("row {}: {}", u64::from(row).saturating_add(1), f.told()))?,
+                Some(Err(f)) => {
+                    let why = Fail::clone(&f).told();
+                    return Err(format!("row {}: {why}", u64::from(row).saturating_add(1)));
+                }
+                None => CellValue::Null,
+            });
+        }
+        super::super::whole::one_kind(&mut out);
+        return Ok(out);
+    }
     for &row in rows {
         if usize::try_from(row).map_or(true, |r| r >= n) {
             out.push(CellValue::Null);
@@ -79,8 +112,9 @@ pub(crate) fn calc_rows(
         };
         let v = eng
             .scalar(&expr, &scope)
+            .and_then(|v| v.stored())
             .map_err(|f| format!("row {}: {}", u64::from(row).saturating_add(1), f.told()))?;
-        out.push(v.to_cell());
+        out.push(v);
     }
     super::super::whole::one_kind(&mut out);
     Ok(out)

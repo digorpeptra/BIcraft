@@ -120,15 +120,18 @@ fn things(snap: &Value) -> BTreeMap<(&str, &str), &Value> {
 }
 
 /// What a snapshot says of a visual from its values: it comes with them.
-const OF_DATA: [&str; 4] = ["data", "data_state", "bound_pending", "issues"];
+const OF_DATA: [&str; 5] = ["data", "data_state", "bound_pending", "bound_kept", "issues"];
 
-/// Whether `a` and `b` differ; a visual whose data one of them does not have yet (still computed)
-/// is compared without it and what is told from it.
+/// Whether `a` and `b` differ; a visual whose data one of them does not have yet (still computed, or
+/// kept from an earlier session) is compared without it and what is told from it.
 fn differ(a: &Value, b: &Value) -> bool {
     let (Some(x), Some(y)) = (a.as_object(), b.as_object()) else {
         return a != b;
     };
-    let no_data = |o: &serde_json::Map<String, Value>| o.get("data").is_none_or(Value::is_null);
+    let no_data = |o: &serde_json::Map<String, Value>| {
+        o.get("data")
+            .is_none_or(|d| d.is_null() || d.get("kept").is_some())
+    };
     let skip = no_data(x) || no_data(y);
     let same = |k: &String| (skip && OF_DATA.contains(&k.as_str())) || x.get(k) == y.get(k);
     !(x.keys().all(same) && y.keys().all(same))

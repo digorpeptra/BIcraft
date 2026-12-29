@@ -1,0 +1,213 @@
+{
+ "name": "money",
+ "compatibilityLevel": 1567,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "T",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "k",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[k]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "c",
+      "dataType": "decimal",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[c]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "q",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[q]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "t",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[t]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "d",
+      "dataType": "dateTime",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[d]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "w",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[w]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "T",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"k\", INTEGER, \"c\", CURRENCY, \"q\", INTEGER, \"t\", STRING, \"d\", DATETIME, \"w\", INTEGER, {{1, 3.75, 2, \"a\", \"2024-02-29\", 3000000003}, {2, BLANK(), 1, \"A\", \"2024-03-01\", BLANK()}, {3, 1.5, BLANK(), BLANK(), BLANK(), 1}})"
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "M",
+      "expression": "SUM(T[c])"
+     },
+     {
+      "name": "SQ",
+      "expression": "SUM(T[q])"
+     },
+     {
+      "name": "SW",
+      "expression": "SUM(T[w])"
+     },
+     {
+      "name": "Mixed",
+      "expression": "IF(MAX(T[k]) = 1, \"2024-02-29\", IF(MAX(T[k]) = 2, MAX(T[d])))"
+     }
+    ]
+   },
+   {
+    "name": "Prod",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "P",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[P]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Price",
+      "dataType": "decimal",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Price]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Prod",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"P\", INTEGER, \"Price\", CURRENCY, {{1, BLANK()}, {2, BLANK()}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Sale",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "P",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[P]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Qty",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Qty]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Sale",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"P\", INTEGER, \"Qty\", INTEGER, {{1, 2}, {2, 1}, {1, 1}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "CG",
+    "columns": [
+     {
+      "name": "Item",
+      "dataType": "string",
+      "sourceColumn": "Name"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "CG",
+      "source": {
+       "type": "calculationGroup"
+      }
+     }
+    ],
+    "calculationGroup": {
+     "precedence": 1,
+     "calculationItems": [
+      {
+       "name": "as is",
+       "expression": "SELECTEDMEASURE()"
+      },
+      {
+       "name": "sq",
+       "expression": "VAR x = SELECTEDMEASURE() RETURN x * x"
+      },
+      {
+       "name": "sq0",
+       "expression": "SELECTEDMEASURE() * SELECTEDMEASURE()"
+      },
+      {
+       "name": "p2",
+       "expression": "SELECTEDMEASURE() + 2.0"
+      },
+      {
+       "name": "sum2",
+       "expression": "SUMX(VALUES(T[k]), SELECTEDMEASURE() + 2.0)"
+      },
+      {
+       "name": "other",
+       "expression": "CALCULATE(SELECTEDMEASURE() / 7, CG[Item] = \"as is\")"
+      },
+      {
+       "name": "to num",
+       "expression": "CALCULATE(SELECTEDMEASURE() * 1.0, CG[Item] = \"as is\") / 7"
+      },
+      {
+       "name": "two",
+       "expression": "VAR x = SELECTEDMEASURE() VAR y = x RETURN y * x + 1"
+      }
+     ]
+    }
+   }
+  ],
+  "relationships": [
+   {
+    "name": "a",
+    "fromTable": "Sale",
+    "fromColumn": "P",
+    "toTable": "Prod",
+    "toColumn": "P"
+   }
+  ]
+ }
+}

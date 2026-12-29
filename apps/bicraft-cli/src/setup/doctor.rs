@@ -42,7 +42,7 @@ fn talk(child: &mut Child) -> Result<Value, String> {
     let mut stdin = child.stdin.take().ok_or("no stdin pipe")?;
     let stdout = child.stdout.take().ok_or("no stdout pipe")?;
     let (tx, rx) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
+    bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
         let mut reader = BufReader::new(stdout);
         loop {
             let mut line = String::new();
@@ -55,7 +55,8 @@ fn talk(child: &mut Child) -> Result<Value, String> {
                 }
             }
         }
-    });
+    })
+    .map_err(|e| format!("cannot start a thread to read the server: {e}"))?;
     let mut send = |v: Value| -> Result<(), String> {
         writeln!(stdin, "{v}")
             .and_then(|()| stdin.flush())

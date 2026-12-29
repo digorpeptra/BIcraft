@@ -21,6 +21,7 @@ use crate::data::{Ctx, Dataset};
 use crate::inks::Ink;
 use crate::look::{Look, dim, mix, part};
 use crate::own_hits::{Target, num_text, role_col, tip_line, word};
+use crate::room;
 use crate::spec::{
     Prim, TextOpts, domain, dressed, fmt_auto, fmt_fixed, local_num, r2, tick_decimals, unit_text,
 };
@@ -30,6 +31,8 @@ use crate::visual_words;
 pub use crate::cuts::MAX_ROWS;
 /// Most bars drawn (steps, subtotals and the total); the steps past them are one step, Other.
 pub const MAX_STEPS: usize = 200;
+/// The least width of a bar's place: past those it leaves room for, the steps are one, Other.
+const LEAST: f64 = 2.5;
 /// Most measures in the value role.
 pub const MAX_MEASURES: usize = 8;
 /// Values beyond this size are not read (they would make the scale meaningless).
@@ -56,7 +59,7 @@ struct Item {
     index: usize,
     /// The highlighted part of a step's change (`None`: none).
     hl: Option<f64>,
-    /// The step that adds up those past [`MAX_STEPS`].
+    /// The step that adds up those past the last place.
     other: bool,
 }
 
@@ -180,7 +183,7 @@ fn grouped(items: &mut Vec<Item>, most: usize, lang: &str) -> usize {
 
 /// The steps, subtotals and total of the input. Without every row (the input's `unread`) there is
 /// no total: it would be the total of a part.
-fn items_of(input: &Value, o: &Value, lang: &str, cuts: &mut Cuts) -> Vec<Item> {
+fn items_of(input: &Value, o: &Value, lang: &str, most: usize, cuts: &mut Cuts) -> Vec<Item> {
     let rows = rows_of(input, MAX_ROWS);
     let mut nm = 0usize;
     for r in &rows {
@@ -315,7 +318,7 @@ fn items_of(input: &Value, o: &Value, lang: &str, cuts: &mut Cuts) -> Vec<Item> 
     if total && items.last().is_some_and(|l| l.kind == "sub") {
         items.pop();
     }
-    let most = if total { MAX_STEPS - 1 } else { MAX_STEPS };
+    let most = if total { most - 1 } else { most };
     cuts.add("Steps grouped as Other: {0}", grouped(&mut items, most, lang));
     cuts.add("Values too large to draw: {0}", large);
     if total {
@@ -487,7 +490,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let k = look_of(input);
     let lang = lang_of(input);
     let mut out = Out::default();
-    let items = items_of(input, o, lang, &mut out.cuts);
+    // as many bars as the plot has the room to tell apart
+    let horizontal = o.get("orientation").and_then(Value::as_str) == Some("horizontal");
+    let along = if horizontal { h - 48.0 } else { w - 60.0 };
+    let most = ((along / LEAST).max(8.0) as usize).min(MAX_STEPS);
+    let items = items_of(input, o, lang, most, &mut out.cuts);
     let Some(last) = items.last() else {
         out.cuts.nothing(false);
         return out;
@@ -515,12 +522,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // the measures' names
     let tcat_title = text_in(input, "xTitle", k.tick, k.text);
     let tval_title = text_in(input, "yTitle", k.tick, k.text);
-    let cat_title = if tcat_title.shown(false) {
+    let cat_title = if tcat_title.shown(false) && room::titled(h) {
         title_text(input.get("categoryName"))
     } else {
         String::new()
     };
-    let val_title = if tval_title.shown(false) {
+    let val_title = if tval_title.shown(false) && room::titled(h) {
         measure_title(input)
     } else {
         String::new()
@@ -539,7 +546,6 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     } else {
         mode_set
     };
-    let horizontal = o.get("orientation").and_then(Value::as_str) == Some("horizontal");
     let connectors = opt_bool(o, "showConnectors", true);
     let back = label_back(o);
     let lit = highlighted(input);
@@ -660,8 +666,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         let x0 = PAD + gutter + 6.0;
         let x1 = w - PAD;
-        let y0 = top + if mode == "none" { 4.0 } else { size + 8.0 };
         let y1 = h - PAD - if show_x { tcat.set.size } else { 0.0 } - 6.0 - down_row;
+        // in a low place the bars come before their labels
+        let mode = if y1 - top - size - 8.0 < 24.0 {
+            "none"
+        } else {
+            mode
+        };
+        let y0 = top + if mode == "none" { 4.0 } else { size + 8.0 };
         let pw = x1 - x0;
         let ph = y1 - y0;
         if !(pw >= 20.0 && ph >= 20.0) {
@@ -670,10 +682,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         down_text(&mut out.prims, x0, x1);
         let y_of = |v: f64| y1 - ((v - dom.lo) / span) * ph;
         plot_back(&mut out.prims, o, x0, y0, pw, ph);
-        for (t, s) in dom.ticks.iter().zip(&ticks) {
+        let every = room::ticks(&dom, ph, tval.set.size);
+        for (i, (t, s)) in dom.ticks.iter().zip(&ticks).enumerate() {
             let y = y_of(*t);
             grid_line(&mut out.prims, o, &k, x0, y, x1, y);
-            if show_y {
+            if show_y && i % every == 0 {
                 out.prims.push(dressed(
                     text(x0 - 4.0, y, s.clone(), tval.set.size, k.text, "end"),
                     &tval,
@@ -694,6 +707,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 };
             }
         }
+        let mut names = room::Names::new(items.iter().map(|i| i.label.as_str()), tcat.set.size, slot, w);
+        // the places of the labels drawn: one that would lie over another is left out
+        let mut placed: Vec<[f64; 4]> = Vec::new();
         for (i, (it, s)) in items.iter().zip(&labels).enumerate() {
             let cx = x0 + slot * (i as f64 + 0.5);
             let a = y_of(it.start);
@@ -733,8 +749,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 out.prims
                     .push(line(cx + bw / 2.0, ly, cx + slot - bw / 2.0, ly, &connector, 1.0));
             }
-            if !s.is_empty() && lw(s) <= slot {
-                let at = if it.value >= 0.0 {
+            // a fall's label is under its bar, over it when it would reach the names
+            let up = it.value >= 0.0 || y + bh + 7.0 + size / 2.0 > y1 + 4.0;
+            let (half, ly) = (lw(s) / 2.0, if up { y - 7.0 } else { y + bh + 7.0 });
+            let place = [cx - half - 1.0, ly - size / 2.0, cx + half + 1.0, ly + size / 2.0];
+            let clear = place[0] >= -1.0
+                && place[2] <= w + 1.0
+                && !placed.iter().any(|b| super::scatter::meets(b, &place));
+            if mode != "none" && !s.is_empty() && lw(s) <= slot + 6.0 && clear {
+                placed.push(place);
+                let at = if up {
                     k.value_label(&mut out.prims, cx, y, s.clone(), 'n', 7.0, size)
                 } else {
                     k.value_label(&mut out.prims, cx, y + bh, s.clone(), 's', 7.0, size)
@@ -746,15 +770,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     back_label(&mut out.prims, at, bk);
                 }
             }
-            let name = if show_x {
-                fit(&it.label, tcat.set.size, slot - 2.0)
-            } else {
-                String::new()
-            };
-            if !name.is_empty() {
+            if let Some((x, name)) = names.at(i, cx, &it.label).filter(|_| show_x) {
                 out.prims.push(dressed(
                     text(
-                        cx,
+                        x,
                         y1 + 4.0 + tcat.set.size / 2.0,
                         name,
                         tcat.set.size,
@@ -804,11 +823,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     down_text(&mut out.prims, x0, x1);
     let x_of = |v: f64| x0 + ((v - dom.lo) / span) * pw;
     plot_back(&mut out.prims, o, x0, y0, pw, ph);
-    for (t, s) in dom.ticks.iter().zip(&ticks) {
+    let widest = ticks.iter().map(|s| est(s, tval.set.size)).fold(0.0, f64::max);
+    let every = room::every(ticks.len(), dom.step / span * pw, widest + 6.0);
+    for (i, (t, s)) in dom.ticks.iter().zip(&ticks).enumerate() {
         let x = x_of(*t);
         grid_line(&mut out.prims, o, &k, x, y0, x, y1);
         let half = est(s, tval.set.size) / 2.0;
-        if show_y {
+        if show_y && i % every == 0 {
             out.prims.push(dressed(
                 text(
                     x.max(half).min(w - half),
@@ -1044,7 +1065,7 @@ mod tests {
     use super::*;
 
     fn kinds(input: Value) -> Vec<(String, f64)> {
-        items_of(&input, options_of(&input), "en", &mut Cuts::default())
+        items_of(&input, options_of(&input), "en", MAX_STEPS, &mut Cuts::default())
             .into_iter()
             .map(|i| (format!("{}:{}", i.kind, i.label), i.value))
             .collect()

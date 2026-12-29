@@ -1,7 +1,8 @@
-//! Which rows of a PBIX its unsaved model still stands for. The stored rows are kept under the names
-//! they were saved with; until the next save the session may have renamed a table or a column, given
+//! Which stored rows the session's model still stands for: those of a PBIX until its next save, and those
+//! of a project's `cache.abf`, which no save of BIcraft writes again. They are kept under the names
+//! they were saved with; since then the session may have renamed a table or a column, given
 //! a table another source, or given a name to another object, by edits, undo past a save or redo.
-//! [`view`] matches the session's tables and columns with the saved model's as the save does
+//! [`view`] matches the session's tables and columns with the stored model's as the save does
 //! (`bicraft_pbix::structural::diff`), and [`super::store::VertipaqStore::viewed`] reads the backup that way:
 //!
 //! - a renamed table or column reads its own rows, whatever has its old name now;
@@ -10,6 +11,9 @@
 //! - a calculated column whose expression follows the renames keeps its stored values. One of
 //!   another expression is computed again, and so are the calculated tables and columns that read
 //!   what an edit changed (`crate::recalc`).
+//!
+//! Which tables of a project take their rows elsewhere, and which rows are older than the model, is
+//! `crate::newest_rows`'s to say.
 //!
 //! Role: map table column (import-mode)
 
@@ -40,8 +44,25 @@ pub(crate) struct View {
     pub incomplete: HashSet<String>,
 }
 
+/// What [`View::over`] is told of the tables of the session (their names).
+#[derive(Debug, Default)]
+pub(crate) struct Given {
+    /// Those whose rows are not the backup's: a later refresh gave them.
+    pub elsewhere: Vec<String>,
+    /// Those a query they read (a parameter) changed for, their own text the same.
+    pub asked_otherwise: Vec<String>,
+    /// Import tables of another query are [`View::incomplete`]: what the backup has of them is shown when the
+    /// query cannot run here. Else they are [`View::defined`].
+    pub keep_older: bool,
+    /// Those of [`Given::keep_older`] left out of it: a later refresh read rows of theirs.
+    pub read_since: Vec<String>,
+}
+
 /// The view of the session's backup; `None` when every name reads what is stored under it.
 pub(super) fn view(s: &Session) -> Option<View> {
+    if matches!(s.source, Some(Source::Project { .. })) {
+        return crate::newest_rows::of(s)?.view.clone();
+    }
     if !matches!(s.source, Some(Source::Package { .. })) {
         return None;
     }
@@ -60,14 +81,52 @@ impl View {
             && self.incomplete == o.incomplete
     }
 
+    /// Whether something of the table of that name, lower-cased, is not read as it is stored.
+    pub fn touches(&self, table: &str) -> bool {
+        self.tables
+            .iter()
+            .any(|(stored, new)| stored == table || new == table)
+            || self.columns.iter().any(|(t, ..)| t == table)
+            || self.other_tables.iter().any(|t| t == table)
+            || self.other_columns.iter().any(|(t, _)| t == table)
+            || self.defined.contains(table)
+            || self.incomplete.contains(table)
+    }
+
     fn of(saved: &SemanticModel, now: &SemanticModel) -> View {
+        View::over(saved, now, &Given::default())
+    }
+
+    /// The view of the backup of the model `saved` for the model `now`.
+    pub fn over(saved: &SemanticModel, now: &SemanticModel, given: &Given) -> View {
         let mut v = View::default();
         let lower = |s: &str| s.to_lowercase();
-        let changes = structural::diff(saved, now);
+        let mut changes = structural::diff(saved, now);
+        for t in given.elsewhere.iter().chain(&given.asked_otherwise) {
+            if !changes.tables_needing_data().any(|n| n == t) {
+                changes.replaced_tables.push(t.clone());
+            }
+        }
         let stale = recalc::affected(saved, now, &changes);
         let keeping = recalc::keeping_values(saved, now, &changes);
+        // the import tables of another query whose former rows may be shown
+        let older: HashSet<&String> = changes
+            .replaced_tables
+            .iter()
+            .filter(|n| given.keep_older && !given.elsewhere.contains(n) && !given.read_since.contains(n))
+            .filter(|n| {
+                let table = now.tables.iter().find(|t| t.name == **n);
+                let then = structural::stored_table(saved, now, n);
+                table.is_some_and(imported) && then.is_some_and(imported)
+            })
+            .collect();
+        v.incomplete = older.iter().map(|n| lower(n)).collect();
         // the tables loaded from their definitions, then the calculated tables that read what changed
-        v.defined = changes.tables_needing_data().map(|n| lower(n)).collect();
+        v.defined = changes
+            .tables_needing_data()
+            .filter(|n| !older.contains(n))
+            .map(|n| lower(n))
+            .collect();
         v.defined.extend(stale.tables.iter().map(|n| lower(n)));
         let of = |list: &[(String, String)], t: &Table, c: &Column| {
             list.iter().any(|(x, y)| *x == t.name && *y == c.name)
@@ -86,8 +145,24 @@ impl View {
             if lower(&o.name) != table {
                 v.tables.push((lower(&o.name), table.clone()));
             }
+            let another = older.contains(&t.name);
             for c in t.columns.iter().filter(|c| !c.is_row_number()) {
                 let stored = structural::stored_column(o, t, c);
+                if another {
+                    // its own calculated columns are computed over the rows it shows
+                    let data = |x: &&Column| c.expression.is_none() && x.expression.is_none();
+                    match stored.filter(data) {
+                        Some(x) if lower(&x.name) != lower(&c.name) => {
+                            v.columns.push((table.clone(), lower(&x.name), lower(&c.name)));
+                        }
+                        Some(_) => {}
+                        None if o.columns.iter().any(|x| x.name.eq_ignore_ascii_case(&c.name)) => {
+                            v.other_columns.push((table.clone(), lower(&c.name)));
+                        }
+                        None => {}
+                    }
+                    continue;
+                }
                 let key = (t.name.clone(), c.name.clone());
                 let redefined = of(&changes.redefined_columns, t, c) && !keeping.contains(&key);
                 let stored = if redefined && c.expression.is_none() && !from_expression(o) {
@@ -134,6 +209,14 @@ pub(crate) fn keeps_rows(old: &SemanticModel, new: &SemanticModel) -> bool {
 pub(crate) fn not_held(saved: &SemanticModel, now: &SemanticModel) -> usize {
     let v = View::of(saved, now);
     v.defined.len().saturating_add(v.incomplete.len())
+}
+
+/// Whether every partition of `t` is a Power Query query.
+fn imported(t: &Table) -> bool {
+    !t.partitions.is_empty()
+        && t.partitions.iter().all(|p| {
+            p.source_type.eq_ignore_ascii_case("m") || p.source_type.eq_ignore_ascii_case("policyRange")
+        })
 }
 
 /// Whether `t` is a calculated table.

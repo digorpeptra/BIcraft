@@ -356,7 +356,7 @@ fn main() -> ExitCode {
     // the formatting options of every visual type come from more than 1 MB of schema, read at the
     // first use: before a file's first snapshot or the Format pane has to wait for them
     let formatting = std::thread::Builder::new().name("bicraft-formatting".into());
-    let _ = formatting.spawn(|| {
+    let _ = bicraft_env::threads::let_go(formatting, || {
         bicraft_visuals::visual_types();
         timings::mark("visual types' formatting read");
     });
@@ -394,6 +394,8 @@ fn main() -> ExitCode {
             }))
         }),
     );
+    // (the window is gone: nobody waits for this)
+    bicraft_desktop::local::finish(std::time::Duration::from_secs(1));
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

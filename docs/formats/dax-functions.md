@@ -261,12 +261,14 @@ Currency, Double = real):
 | `-c`, `ABS(c)`, `INT(c)`, `TRUNC(c)`, `MOD(c, 3)`, `ROUND(c, 2)` | Currency | |
 | `c + date` | DateTime | |
 | `MIN(c, real)`, `MAX(c, real)`, `IF(…, c, real)` | Double | value already rounded |
+| `MIN(c, int)`, `MAX(c, int)` | Currency | the wider type of the two (Desktop 2.159); so `AVERAGEX(T, MAX(T[c], 0))` has four decimals (G943) |
+| `IF(…, c, int)`, `SWITCH(…, c, …, int)` | Currency | the average of 2 and 3.0000, divided by 7, is 0.3571 (Desktop 2.161.851.0) |
 | `SUM`, `MIN`, `MAX`, `MEDIAN`, `AVERAGE`, `STDEV.S` of a Currency column | Currency | `AVERAGE` = 982.45 / 16 = 61.403125 → 61.4031 |
 | `VAR.S` of a Currency column | Double | |
 | `SUMX` / `AVERAGEX` / `MAXX` over Currency values | Currency | each row rounded, then the total |
 | `DIVIDE(SUM(c), COUNTROWS(t))`, `SUM(c) / SUM(real)` | Currency | rounded |
 | `CURRENCY(x)` | Currency | the exact double rounded: `CURRENCY(0.00015)` → 0.0001 (the double is below the tie), `CURRENCY(0.00025)` → 0.0003 |
-| `int * c` beyond ±922 337 203 685 477.5807 | Currency, wraps silently; `c * real` overflowing is an error | |
+| `int * c` beyond ±922 337 203 685 477.5807 | Currency, wraps silently; `c * real` overflowing is an error | BIcraft gives the exact amount, [on purpose](#past-the-largest-amount) |
 
 Rounding is half away from zero on the exact scaled result: `CURRENCY(0.0001) / 2` → 0.0001,
 `CURRENCY(0.0003) / 2` → 0.0002, `CURRENCY(0.0005) / 2` → 0.0003, `CURRENCY(-0.0003) / 2` →
@@ -281,14 +283,92 @@ which `[Sales] - [Cost]` passed for a Currency when the sales were a round numbe
 after it lost its digits past the fourth). Where the expression does not tell, such a value counts as a
 whole number ([G526](../gaps-open.md#g526-everyday-measures-against-another-engine-2026-12-24)). A blank Currency plus
 or minus a whole number is a Currency, by the same types.
-`c * int` overflow is an error instead of wrapping.
+`c * int` past the largest amount is the exact amount instead of wrapping ([below](#past-the-largest-amount)).
+
+### Past the largest amount
+
+A Currency holds 922 337 203 685 477.5807 at most
+(<https://learn.microsoft.com/power-bi/connect-data/desktop-data-types>, which also types `int * c` and `real * c` as Currencies; `c * c` is a
+Double and has no limit that matters here). Every row of a sum may fit where the total does not. Power BI Desktop 2.161.851.0 then goes round
+to another number without a word: a total of 1 000 000 000 000 000 was shown as −844 674 407 370 955, in a query and in a table visual (2026-12-28).
+
+**BIcraft departs from Desktop here on purpose** (the maintainers' decision of 2026-12-28, [G820](../history/gaps-done.md#g820-a-product-whose-total-is-past-a-currency-2026-12-25-closed-2026-12-28)):
+a number that has gone round is wrong and nothing tells the reader so, and an error hides a total that is known. BIcraft shows the true total,
+with a note: *Past the largest amount Power BI can hold (922 trillion): Power BI Desktop shows another value here*.
+
+- **What is exact.** `SUM`, `SUMX`, averages, medians, `+` and `-` between amounts and whole numbers, `*` and `/` by a number, running totals and subtotals: to the
+  ten-thousandth in 128 bits, by every way a cell is computed. It stays a Currency by its type, so what comes back below the limit is the plain Currency again.
+- **What comes after.** Two amounts, one of them past the limit, are compared exactly; beside a decimal number an amount is compared as a double, as below the limit. `ABS`, `INT`,
+  `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC`, `MOD`, `MIN` and `MAX` stay exact, and `CURRENCY` and `CONVERT(…, CURRENCY)` of it are itself. `ISERROR` is FALSE. `c / c`, `CONVERT(…, DOUBLE)`, the percentiles and
+  `SQRT` give decimal numbers. `CONVERT(…, INTEGER)` is exact, and an error past 64 bits. A query's answer and a visual's data hold the nearest double (15 to 17 digits), and `FORMAT` and a visual write
+  15 digits of it, as they do of the amounts below the limit; a text does not carry the note.
+- **What is refused.** A result past 128 bits is an error, as is a decimal number past the limit given to `CURRENCY` or `CONVERT`: it is no computed amount. A column holds no such value: a calculated column or table that would is an error
+  that names the column and the row, and nothing written in a file changes.
+- **Where the note is.** Once under a visual, with a warning sign and the names of its measures, in the visual's description for a screen reader, in the tooltip of each point that is one, under a
+  query's result and an export's. In answers: `past_currency` (the names) and `warnings` in a visual's data, `past_currency` in a query's result and `warnings` beside its `results`.
 
 An error is the same from every evaluator (since 2026-12-24,
 [G597](../gaps-open.md#g597-a-visual-shows-a-number-where-dax-gives-an-error-2026-12-24)): a
-result past what a Currency holds, and a Currency divided by 0 or by a blank. An error in one row is the
+result past 128 bits, and a Currency divided by 0 or by a blank. An error in one row is the
 iterator's, whatever it does of the rows (`COUNTX` too); one in a branch not taken, or under an aggregation the
 branch taken does not read, is none. `+`, `-`, and `*` and `/` by a whole number are computed on the scaled integers,
 so they are exact to the last unit: 922 337 203 685 477.5807 + 0 is itself, where a double took it past the range.
+
+**Two amounts are compared by their ten-thousandths** (Desktop 2.161.851.0, 2026-12-28,
+[G914](../history/gaps-done.md#g914-rank-over-amounts-that-a-double-does-not-tell-apart-2026-12-27-closed-2026-12-28)): 90 000 000 000 000.0002, .0001 and
+89 999 999 999 999 have the ranks 1, 2 and 3 by `RANK` and by `RANKX`, though the first two have the same nearest double. The documentation says a
+fixed decimal number is [a whole number of ten-thousandths](https://learn.microsoft.com/power-bi/connect-data/desktop-data-types). BIcraft applies it to `=`, `<` and the
+like, to sorts, `TOPN` and the windows too, which were not asked; beside a number of another type an amount is compared as a double.
+
+**`IF` and `SWITCH` of an amount and a whole number** are an amount by their type in `SUMX` and `AVERAGEX`; a value of one row, and that of `MINX` or
+`MAXX`, is still the whole number it was, which shows only once it is divided ([G656](../gaps-open.md#g656-a-branch-of-another-number-type-than-its-expression-keeps-its-own-2026-12-24)).
+
+## Numbers as Desktop rounds them
+
+Seen on Desktop 2.161.851.0 on 2026-12-28 ([the session](../desktop-session.md#done-on-2026-12-28)), as the general evaluator and the plan by blocks have it since.
+
+### Moments with a fraction of a second
+
+- **`HOUR`, `MINUTE` and `SECOND` cut**: those of 13:59:59.7 are 13, 59 and 59, of a value and of a column. `DATEDIFF` counts whole seconds the same way
+  (from 0.4 s to 1.6 s past midnight, one boundary is crossed).
+- **`FORMAT` rounds** to the nearest second: `FORMAT(13:59:59.7, "hh:nn:ss")` is `14:00:00`.
+- A moment is read to the nearest millisecond before it is cut: a double seldom holds a second exactly, and `SECOND(TIME(14, 7, 9))` is 9. In the last half second of
+  a day `FORMAT` writes the next day's midnight, and `HOUR` is 23: this follows from the two rules, and was not asked.
+- Visuals write a moment that has a format string of its own without rounding, as before: what they do was not asked.
+
+### Averages of decimal numbers
+
+`AVERAGE` and `AVERAGEX` are the sum divided by the count, and the sum is rounded: of 30 products sold 1 to 30 times at 0.1, those of 3, 6, 12 and 24 sales average
+0.10000000000000002, and `TOPN(1, …)` keeps these four with either function
+([G560](../gaps-open.md#g560-averages-of-equal-decimal-numbers-that-do-not-tie-2026-12-24)).
+
+### Sums of doubles
+
+Desktop gives 0 for `SUMX({1E16, 1, -1E16}, [Value])`: each step is rounded. BIcraft gives 1, the exact sum, on purpose: no rule gives Desktop's figure whatever the
+order of the rows ([G772](../gaps-open.md#g772-sums-of-doubles-what-is-left-2026-12-24) says what was looked at).
+
+### `ROUND` by the digits written
+
+`ROUND(1.005, 2)` is 1.01, though the double nearest to 1.005 is below it. A decimal number has
+[15 digits of precision](https://learn.microsoft.com/power-bi/connect-data/desktop-data-types), and BIcraft takes the half by these 15 digits. `ROUNDUP(0.07, 2)` is 0.07,
+`ROUNDDOWN(0.29, 2)` 0.29, `FLOOR(0.3, 0.1)` 0.3 and `QUOTIENT(0.6, 0.2)` 2 there and here.
+
+### Deviations of one row
+
+`STDEV.S` and `VAR.S` of one row are **not a number** (zero divided by zero), neither a blank nor an error; `STDEV.P` and `VAR.P` are 0. Of no row they are blank. `STDEV.S`
+of one fixed decimal number is a blank in BIcraft: such a number cannot be "not a number", and Desktop was not asked.
+
+### `RATE`
+
+[The page](https://learn.microsoft.com/dax/rate-function-dax) gives 20 steps and a precision of 10⁻⁷, not the method. From the default guess of 0.1, `RATE(360, -1000, 100000)`
+is 0.009689 there. BIcraft looks for the rate that the future value agrees with, then, when 20 steps do not find it, for the one that the payment agrees with, which is
+nearly a straight line for rates that are too large; an error only when neither finds one.
+
+### `ALLNOBLANKROW` as a filter
+
+`CALCULATE([Units], ALLNOBLANKROW(Prod))` takes the filters on `Prod` away and leaves out the sales of a product that `Prod` does not have: 23 of 28 there. So it filters as the table it
+[returns](https://learn.microsoft.com/dax/allnoblankrow-function-dax), without the blank row. Of columns it does the same, but where a column has a blank of its own, which cannot be told from
+that of the blank row.
 
 ## Gaps in the type vocabulary
 
@@ -390,7 +470,8 @@ row comes from the outer value of each key column (the innermost row context, el
 one value in the filter context; a column with several values gives the union of the rows, or a
 blank `RANK`/`ROWNUMBER` when they disagree); order ties are broken by the fewest relation
 columns that tell the rows apart (`MATCHBY` columns when given), and rows nothing tells apart are
-an error; `DEFAULT` blanks sort a blank number between the negative numbers and zero and a blank
+an error; `MATCHBY` and `PARTITIONBY` have to tell the rows apart by themselves, else it is an error (the engine's verdict on `INDEX`,
+taken for the five functions since 2026-12-28); `DEFAULT` blanks sort a blank number between the negative numbers and zero and a blank
 text first. `ALL(table)` brings the table's virtual blank row into the relation (the engine
 counts it: `fn-rownumber`, `fn-window`). The 15 entries of `tests/dax_coverage` for these
 functions agree with the engine; the other cases (`crates/engine/tests/model/dax_window_tests.rs`:
@@ -974,8 +1055,10 @@ lists what to try there.
   value, the balances read a whole day.
 - **`DATESINPERIOD` from a month's last day** ends on a month's last day: February 28 a month back starts on
   February 1.
-- **Days that do not follow each other.** The page of `DATEADD` says it is an error. BIcraft moves each run of days
-  by itself and gives a value, also for `SAMEPERIODLASTYEAR`.
+- **Days that do not follow each other.** An error of `DATEADD` and `SAMEPERIODLASTYEAR` since 2026-12-28, as the page of
+  `DATEADD` says and as Desktop 2.161.851.0 does, where the days asked for leave out some that the column has among them
+  (January and March of one year, a month of two years). Days that the column does not have, the Sundays of a table of
+  working days, leave nothing out: that reading is ours ([G986](../gaps-open.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28)).
 - **A date table that stops early.** `ENDOF*` and `CLOSINGBALANCE*` read its last day in the period. `OPENINGBALANCE*`
   reads the day before the period, and is blank when the table lacks that very day (a Sunday, in a table of
   working days).
@@ -1025,7 +1108,7 @@ lists those to try first in Desktop.
 | `DATEVALUE`, `TIMEVALUE` | a blank text; for the first, a time alone | blank; 1899-12-30 |
 | `HOUR`, `MINUTE`, `SECOND` | a time before 1899-12-30 | that of the day it falls in (−0.25 is 18:00) |
 | `TIME` | one negative part, the whole being positive | the time they add up to |
-| `WEEKDAY`, `WEEKNUM`, `NETWORKDAYS` | a return type or a weekend number not listed | an error |
+| `WEEKDAY`, `WEEKNUM`, `NETWORKDAYS` | a return type or a weekend number not listed; holidays of several columns | an error |
 | `ACOSH`, `ACOTH` | a blank, 0 being out of their domain | not a number |
 | `COT`, `COTH` | a blank | an error |
 | `ACOT` | a negative number | refused |
@@ -1033,7 +1116,8 @@ lists those to try first in Desktop.
 | `DIVIDE` | a blank divided by 0 | the alternate result |
 | `GCD`, `LCM` | blanks only; a blank | 0 |
 | `FLOOR`, `ISO.CEILING`, `MROUND` | a multiple of 0 | 0 (as the engine for `CEILING`) |
-| `ROUND`, `MROUND` | 1.005 at two decimals, whose binary value is below | that of the binary value (1) |
+| `ROUND` | 1.005 at two decimals, whose binary value is below | 1.01, by the digits written (Desktop, [above](#round-by-the-digits-written)) |
+| `MROUND` | the same | that of the binary value (1) |
 | `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC`, `FIXED` | a number of digits that is not whole | truncated |
 | `QUOTIENT` | 0.6 by 0.2, whose binary quotient is below 3 | 2 |
 | `FACT` | −0.5 | 1 |
@@ -1056,7 +1140,7 @@ lists those to try first in Desktop.
 | `MIN`, `MAX` (two values) | a date and a number; a text or a logical value | a number; an error for a text, 0 or 1 |
 | `MIN`, `MINX` | a blank among positive values ("blanks are counted") | the smallest value |
 | `MAXA`, `MINA` | no value: "returns 0", which would show every category without a row | blank |
-| `STDEV.*`, `VAR.*` and their `X` | fewer than two values: "an error", which would empty a visual with one such group | blank; 0 for `.P` of one value |
+| `STDEV.*`, `VAR.*` and their `X` | fewer than two values: "an error" | not a number for `.S` of one value, 0 for `.P` (Desktop, [above](#deviations-of-one-row)); blank for none |
 | `AVERAGE`, `AVERAGEX` | rows of blanks only: blank, or the 0 the page speaks of | blank |
 | `AVERAGEA` | whether a blank cell counts; whether fixed decimal numbers give one | no; no |
 | `MEDIANX` | a blank: "does not ignore blanks", and "equivalent" to `MEDIAN`, which does | left out |
@@ -1064,6 +1148,7 @@ lists those to try first in Desktop.
 | `GEOMEAN`, `GEOMEANX` | 0 or a negative number | an error |
 | `PATHITEM`, `PATHCONTAINS` | an empty item; a position that is not whole; a blank item | an empty text; rounded; found in a path with an empty item |
 | `LOOKUPVALUE` | rows found whose value is a blank, with an alternate result | the blank |
+| `LOOKUPVALUE`, `ALLCROSSFILTERED` | whether a relationship that `CROSSFILTER` or `USERELATIONSHIP` changes around them counts | the model's own directions do |
 | `TREATAS` read as a table | whether a value the column lacks is a row; as a filter it changes nothing | it is |
 | `PMT` and the other annuities | a type other than 0 or 1 | refused |
 | securities | a date before 1900 | 1899-12-30 and after |
@@ -1309,11 +1394,69 @@ does not hold, or a blank one. Since 2026-12-24 an inactive relationship counts 
 | A snowflake, a one-to-one relationship | a table's blank member reaches the next table, and either side of a one-to-one gives it to the other | Desktop, for active relationships (G204, `tests/dax_rls`); taken alike for inactive ones |
 | A many-to-many relationship | gives none | Microsoft Learn, "Model relationships in Power BI Desktop" |
 | Roles | a role that filters the table hides the member unless its condition keeps a blank; one that filters the related rows leaves it | Desktop, for active relationships (`tests/dax_rls`); taken alike |
+| A visual of columns alone | does not list the member, whatever a filter on a measure says of it; one that shows a measure does | Desktop 2.161.851.0, 2026-12-28 |
+| Several roles that hide the member while facts of its stay | `VALUES` and `ALL` do not list it, the groups of a value do, and a condition given as a filter (`ISBLANK(Dim[Key])`) keeps its facts | Desktop (`tests/dax_rls`) |
+| The same, a table given as a filter (`VALUES(Dim[Key])`) | it keeps the member's facts too, though it lists no blank; so does a variable that holds it | Desktop, `rls_several_roles_keep_a_blank_row_only_for_a_blank_key`; the variable taken alike ([G934](../gaps-open.md#g934-under-a-role-that-hides-a-blank-member-a-list-held-in-a-variable-filters-otherwise-than-the-same-list-written-in-place-2026-12-28)) |
 
-Not seen in Desktop yet, and listed in [G742](../gaps-open.md#g742-the-blank-member-of-an-inactive-relationship-what-waits-for-desktop-2026-12-24):
-`VALUES` and the visual themselves with an inactive relationship alone, the snowflake and one-to-one steps, and
-roles. `Engine::has_blank_row` (`preview_eval.rs`) decides it for the general evaluator, the storage engine and
+Desktop 2.161.851.0 gave the first rows of this table on 2026-12-28, with an inactive relationship alone
+([the session](../desktop-session.md#done-on-2026-12-28)). `Engine::has_blank_row` (`preview_eval.rs`) decides it for the general evaluator, the storage engine and
 the slicers; `preview_dq_others.rs` for the groups a DirectQuery source computes.
+
+## Calculation items and what is selected (2026-12-29)
+
+What `DIVIDE(SELECTEDMEASURE(), CALCULATE(SELECTEDMEASURE(), …))` and its like give as a calculation item, by the filter in place of the dots. Each row was
+worked out by hand from the page named, then asked: `crates/engine/tests/documented/questions.json`, on `share.bim` there.
+CG: [calculation groups](https://learn.microsoft.com/analysis-services/tabular-models/calculation-groups); AS: [`ALLSELECTED`](https://learn.microsoft.com/dax/allselected-function-dax).
+
+| Case | Rule | From |
+|---|---|---|
+| `ALLSELECTED()`, the item chosen in a slicer, by a filter of the visual, the page or the report | the share of what is selected. `ALLSELECTED` keeps the filters that come from outside, the choice of the item among them, and sets none: the item is not applied within itself | AS: "keeping filters that come from outside"; CG: the item's expression with the measure in place of `SELECTEDMEASURE()` |
+| The same, the item on an axis or in the columns of a matrix, with totals | the same share: the axis is no filter from outside, so no item applies to the total | AS |
+| `ALLSELECTED(Table)`, `ALLSELECTED(Column)` | the share among what is selected of that table or column, the other filters staying | AS |
+| `ALLSELECTED` of the group itself | the filter from outside again: 1 | AS |
+| `ALL()`, `REMOVEFILTERS()` | the share of everything, slicers left out; the group has no filter any more, so no item applies to the total | [`ALL`](https://learn.microsoft.com/dax/all-function-dax), [`REMOVEFILTERS`](https://learn.microsoft.com/dax/removefilters-function-dax) |
+| `ALLEXCEPT(Table, Column)` | the share among the rows of the same value of that column | [`ALLEXCEPT`](https://learn.microsoft.com/dax/allexcept-function-dax) |
+| `ISFILTERED` of the group in an item | true, and true again under `ALLSELECTED()` where the item is chosen in a slicer; false there where it is on an axis | [`ISFILTERED`](https://learn.microsoft.com/dax/isfiltered-function-dax) |
+| `SELECTEDVALUE` of the group in an item | the item's name; under `ALLSELECTED()`, that of the slicer | [`SELECTEDVALUE`](https://learn.microsoft.com/dax/selectedvalue-function-dax) |
+| Another group of lower precedence | it is within: the share of the measure plus 100 is (m + 100) / (total + 100) | CG, "Precedence" |
+| Another group of higher precedence | it is around: the share, plus 100 | CG, "Precedence" |
+| The year before, of lower precedence | last year's value by last year's total | CG, "Precedence" |
+| The year before, of higher precedence | last year's value by the total of *this* year: `ALLSELECTED()` goes back to the days selected. `ALLSELECTED(Town)` gives last year's total | CG, "Precedence", then AS |
+| A measure that is itself a share, under any item | the item of the share: its total is not under the item again | AS, CG |
+| A format string that reads `CALCULATE(SELECTEDMEASURE(), ALLSELECTED())` | told by the total selected | CG, "Dynamic format strings" |
+| An item that selects an item that comes back to it | an error that names it | CG: "Other types of recursion aren't supported" |
+
+Not settled by a page, and to be asked of Desktop ([G1062](../gaps-open.md#g1062-what-allselected-goes-back-to-when-it-is-another-calculation-item-2026-12-29)): `ALLSELECTED()` where the item chosen
+outside is *another* one than that being applied. The other one applies, as it did before; where a second group is kept meanwhile (a share under a "change from last year" of higher precedence), it is an error
+that says to name the tables of the total.
+
+## Filters, windows and roles as Desktop answers (2026-12-28)
+
+Asked of Power BI Desktop 2.161.851.0 on synthetic models ([the session](../desktop-session.md#done-on-2026-12-28)), then made the rule of
+every way of evaluating. The questions and the answers are `crates/engine/tests/documented/desktop.json`, on `asked.bim` and three other models there.
+
+| Case | Rule |
+|---|---|
+| Pairs of values as a filter of `SUMMARIZECOLUMNS`, on columns that no one table leads to (a channel, and a panel reached through a bridge) | a group is one of the pairs. Each table is filtered by its part of the pairs, so `CALCULATE` alone counts a row that meets the parts of two of them ([open](../gaps-open.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28)) |
+| `ALLSELECTED()` where neither an iterator nor a visual is around | it takes nothing away: the filters there are were written, and [the page](https://learn.microsoft.com/dax/allselected-function-dax) keeps "explicit filters" |
+| A window function that names no relation, inside an iterator | `ALLSELECTED` of its columns goes back to the iterator's rows |
+| `KEEP` as the blanks of a window | as `DEFAULT` |
+| `MATCHBY` that does not tell the rows apart | an error, in `RANK` as in `INDEX` |
+| `RANK` and `ROWNUMBER` over a table none of whose columns is one of the model (`{30, 10, 20}`, `GENERATESERIES`) | an error, as `OFFSET`: nothing says which row is the current one |
+| What `ALLEXCEPT` leaves of a row whose kept columns are blank | the filter that would be written on these columns: the blank row, the facts without a match, is kept with the rows that are blank there |
+| A row turned into filters, without a partner across a one-to-one relationship | it leads to the blank row of the other table, and from there to the blank rows further on. A filter on a column of its own (`Info[Grade] = "C"`) does not: the products are then none |
+| `GENERATE` of no row | the columns of both tables |
+| A visual of columns alone under a filter on a measure | it lists what it lists without the filter, and keeps the rows the condition holds for; a blank counts as 0, and "is blank" keeps those without a value |
+
+Under roles, and why no row that a role hides is told:
+
+- **A security filter does not go back the way it came.** Sales that a role leaves show their products where security goes both ways. A product without a partner
+  across a one-to-one relationship was then hidden again by that empty partner. It is shown: the reader sees its sale, and the key of the product in it.
+- **`USERELATIONSHIP` is refused** where a role limits the rows of the one side of the relationship it names, by its own condition or through another table.
+  [The page](https://learn.microsoft.com/dax/userelationship-function-dax) says so of a table that has row-level security. No figure comes out, and the words name no table.
+- **A role two tables away hides the rows without a match** unless its condition keeps a blank: the blank product is of the blank family. Over many to many there is no blank member, and a role shows the rows that match those it keeps
+  ([Learn](https://learn.microsoft.com/power-bi/transform-model/desktop-relationships-understand), "Limited relationships"). Not asked of Desktop ([G1053](../gaps-open.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28)).
+- The blank member keeps what it had: it stands for facts that the reader sees already, by `COUNTROWS` of their table.
 
 ## Sources
 

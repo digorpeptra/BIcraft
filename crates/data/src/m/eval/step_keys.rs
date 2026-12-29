@@ -221,6 +221,11 @@ fn walk_type(t: &TypeExpr, f: Visit<'_>) {
             f(Token::Shape("table type", 1));
             walk_type(t, f);
         }
+        TypeExpr::Function(params, returns) => {
+            f(Token::Shape("function type", 2));
+            walk_type(params, f);
+            walk_type(returns, f);
+        }
         TypeExpr::Expr(x) => {
             f(Token::Shape("type of", 1));
             walk(x, f);

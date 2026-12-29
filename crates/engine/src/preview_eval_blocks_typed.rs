@@ -51,8 +51,9 @@ impl Typed {
             let blank = |at: usize| matches!(p.ops.get(at), Some(Op::Const(P::Blank)));
             let kind = match *op {
                 Op::Leaf(l) => match &*p.leaves.get(l)?.vals {
-                    Table::Nums(_) | Table::Rows(_) => Of::Num,
-                    Table::Curs(_) => Of::Cur,
+                    Table::Flat(f) if f.cur => Of::Cur,
+                    Table::Held(h) if h.cur => Of::Cur,
+                    Table::Flat(_) | Table::Rows(..) | Table::Held(_) => Of::Num,
                     Table::Any(v) => {
                         let truth = |p: &P| matches!(p, P::Bool(_) | P::Blank);
                         (v.len() <= MAX_TRUTHS && v.iter().all(truth)).then_some(Of::Truth)?
@@ -70,7 +71,7 @@ impl Typed {
                     // Currency column without a value are held as numbers, and make amounts)
                     let of = value(a)?;
                     let other = if of == Of::Num { Kind::Currency } else { Kind::Real };
-                    let plain = ![l, r].contains(&Some(other));
+                    let plain = [l, r].iter().all(|k| *k != Some(other) && *k != Some(Kind::Date));
                     (of == is(b)? && plain).then_some(of)?
                 }
                 // (`==` tells a blank from 0)
@@ -150,7 +151,14 @@ fn compared(a: &Reg, b: &Reg, out: &mut Vec<bool>, f: impl Fn(f64, f64) -> bool)
         (Reg::Num(a), Reg::Num(b)) => out.extend(a.iter().zip(b).map(|(x, y)| f(num(x), num(y)))),
         (Reg::Num(a), Reg::Cur(b)) => out.extend(a.iter().zip(b).map(|(x, y)| f(num(x), cur(y)))),
         (Reg::Cur(a), Reg::Num(b)) => out.extend(a.iter().zip(b).map(|(x, y)| f(cur(x), num(y)))),
-        (Reg::Cur(a), Reg::Cur(b)) => out.extend(a.iter().zip(b).map(|(x, y)| f(cur(x), cur(y)))),
+        // (two amounts by their ten-thousandths: a double does not tell the largest apart)
+        (Reg::Cur(a), Reg::Cur(b)) => {
+            let units = |n: &i64| if *n == BLANK_UNITS { 0 } else { *n };
+            out.extend(a.iter().zip(b).map(|(x, y)| {
+                let order = units(x).cmp(&units(y)) as i8;
+                f(f64::from(order), 0.0)
+            }));
+        }
         _ => return false,
     }
     true
@@ -181,11 +189,15 @@ fn step(p: &Program, op: Op, k: usize, codes: &[Vec<u32>], done: &[Reg], out: &m
             let Some(l) = p.leaves.get(l) else { return false };
             let codes = codes.get(l.col).map_or(&[][..], Vec::as_slice);
             match (&*l.vals, out) {
-                (Table::Nums(vals), Reg::Num(out)) => {
-                    let of = |c: &u32| vals.get(*c as usize).copied().unwrap_or(BLANK_BITS);
+                (Table::Flat(f), Reg::Num(out)) => {
+                    let of = |c: &u32| f.bits.get(*c as usize).copied().unwrap_or(BLANK_BITS);
                     out.extend(codes.iter().map(|c| f64::from_bits(of(c))));
                 }
-                (Table::Rows(vals), Reg::Num(out)) => {
+                (Table::Flat(f), Reg::Cur(out)) => {
+                    let of = |c: &u32| f.bits.get(*c as usize).copied().map(u64::cast_signed);
+                    out.extend(codes.iter().map(|c| of(c).unwrap_or(BLANK_UNITS)));
+                }
+                (Table::Rows(vals, _), Reg::Num(out)) => {
                     let vals = vals.by_rows();
                     // (a block's rows ascend, none twice: as many as from the first to the last are all of them)
                     if let [first, .., last] = codes
@@ -203,9 +215,15 @@ fn step(p: &Program, op: Op, k: usize, codes: &[Vec<u32>], done: &[Reg], out: &m
                     };
                     out.extend(codes.iter().map(|r| of(r).unwrap_or(blank)));
                 }
-                (Table::Curs(vals), Reg::Cur(out)) => {
-                    let of = |c: &u32| vals.get(*c as usize).copied().unwrap_or(BLANK_UNITS);
-                    out.extend(codes.iter().map(of));
+                (Table::Held(h), out) => {
+                    let mut ids = Vec::new();
+                    h.ids(codes, &mut ids);
+                    let numbers = ids.iter().map(|id| h.of.number(*id));
+                    match out {
+                        Reg::Num(out) => out.extend(numbers.map(|n| n.map_or(blank, |n| n as f64))),
+                        Reg::Cur(out) => out.extend(numbers.map(|n| n.unwrap_or(BLANK_UNITS))),
+                        Reg::Truth(_) => return false,
+                    }
                 }
                 (Table::Any(vals), Reg::Truth(out)) => {
                     let of = |c: &u32| matches!(vals.get(*c as usize), Some(P::Bool(true)));

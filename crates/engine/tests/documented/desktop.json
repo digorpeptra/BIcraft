@@ -1,0 +1,40 @@
+{"models": {
+"asked": [
+{"id": "days", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G742", "query": "EVALUATE ROW(\"v\", COUNTROWS(VALUES(Cal[Day])))", "rows": [[732]]},
+{"id": "days-all", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G742", "query": "EVALUATE ROW(\"v\", COUNTROWS(ALL(Cal)))", "rows": [[732]]},
+{"id": "years-of-a-snowflake", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G742", "query": "EVALUATE ROW(\"v\", COUNTROWS(VALUES(Years[Year])))", "rows": [[3]]},
+{"id": "notes-one-to-one", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G742", "query": "EVALUATE ROW(\"v\", COUNTROWS(VALUES(DayNote[Note])))", "rows": [[2]]},
+{"id": "departures-by-month", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G742", "query": "EVALUATE SUMMARIZECOLUMNS(Cal[Month], \"v\", CALCULATE([Stay count], USERELATIONSHIP(Stays[Leave], Cal[Day])))", "rows": [[null, 2], [1, 1], [2, 1], [3, 1]]},
+{"id": "departures-until", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G742", "query": "EVALUATE ROW(\"v\", CALCULATE([Stay count], USERELATIONSHIP(Stays[Leave], Cal[Day]), Cal[Day] <= DATE(2025, 6, 30)))", "rows": [[5]]},
+{"id": "pairs-by-a-bridge", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G771", "query": "EVALUATE SUMMARIZECOLUMNS(Answers[Channel], Panel[Label], TREATAS({(\"web\", \"P0\"), (\"phone\", \"P1\")}, Answers[Channel], Panel[Label]), \"n\", COUNTROWS(Answers))", "rows": [["phone", "P1", 2], ["web", "P0", 2]]},
+{"id": "pairs-counted", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G771", "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(Answers), TREATAS({(\"web\", \"P0\"), (\"phone\", \"P1\")}, Answers[Channel], Panel[Label])))", "rows": [[4]]},
+{"id": "rows-one-to-one", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G893", "query": "EVALUATE ROW(\"v\", SUMX(Info, CALCULATE(COUNTROWS(VALUES(Cat[Name])))))", "rows": [[3]]},
+{"id": "least-product-of-a-grade", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G893", "query": "EVALUATE ADDCOLUMNS(VALUES(Info[Grade]), \"v\", CALCULATE(MINX(VALUES(Prod[Id]), CALCULATE(SUM(Info[Id])))))", "rows": [[null, null], ["A", 1], ["B", 2], ["C", null]]},
+{"id": "window-of-an-iterator", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G924", "query": "EVALUATE ROW(\"v\", SUMX(FILTER(VALUES(Nums[N]), Nums[N] < 3), COUNTROWS(WINDOW(1, ABS, -1, ABS, ORDERBY(Nums[N])))))", "rows": [[4]]},
+{"id": "window-of-an-iterator-named", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G924", "query": "EVALUATE ROW(\"v\", SUMX(FILTER(VALUES(Nums[N]), Nums[N] < 3), COUNTROWS(WINDOW(1, ABS, -1, ABS, ALLSELECTED(Nums[N]), ORDERBY(Nums[N])))))", "rows": [[4]]},
+{"id": "allexcept-of-a-blank-name", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G892", "query": "EVALUATE ROW(\"v\", SUMX(Prod, CALCULATE(COUNT(Sales[Qty]), ALLEXCEPT(Prod, Prod[Name]))))", "rows": [[7]]},
+{"id": "grades", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G778", "query": "EVALUATE SUMMARIZECOLUMNS(Info[Grade], \"v\", [Units])", "rows": [[null, 19], ["A", 7], ["B", 2]]},
+{"id": "generate-of-no-row", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G888", "query": "EVALUATE GENERATE(FILTER(VALUES(Cat[Name]), FALSE()), ROW(\"n\", Cat[Name]))", "rows": [], "columns": ["Cat[Name]", "[n]"]},
+{"id": "rownumber-of-a-written-table", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G967", "query": "EVALUATE VAR t = {30, 10, 20} RETURN ADDCOLUMNS(t, \"r\", ROWNUMBER(t, ORDERBY([Value], ASC)))", "error": "ROWNUMBER"},
+{"id": "last-year-over-holes", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G571", "query": "EVALUATE ROW(\"v\", COUNTROWS(CALCULATETABLE(SAMEPERIODLASTYEAR(Cal[Day]), Cal[Year] = 2025, Cal[Month] IN {1, 3})))", "error": "SAMEPERIODLASTYEAR"},
+{"id": "a-month-back", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G571", "query": "EVALUATE ROW(\"v\", COUNTROWS(DATESINPERIOD(Cal[Day], DATE(2025, 2, 28), -1, MONTH)))", "rows": [[28]]},
+{"id": "a-year-that-ends-in-february", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G571", "query": "EVALUATE ROW(\"v\", COUNTROWS(CALCULATETABLE(DATESYTD(Cal[Day], \"2/28\"), Cal[Day] = DATE(2024, 3, 15))))", "rows": [[16]]},
+{"id": "role-sales", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G901", "query": "EVALUATE ROW(\"v\", COUNTROWS(RSales))", "role": "Reader", "rows": [[1]]},
+{"id": "role-categories", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G901", "query": "EVALUATE ROW(\"v\", COUNTROWS(VALUES(RProd[Cat])))", "role": "Reader", "rows": [[1]]},
+{"id": "role-sum", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G901", "query": "EVALUATE ROW(\"v\", SUMX(VALUES(RProd[Cat]), CALCULATE(SUM(RSales[Qty]))))", "role": "Reader", "rows": [[4]]},
+{"id": "role-by-category", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G872", "query": "EVALUATE ADDCOLUMNS(VALUES(RCat[Name]), \"v\", MAXX(VALUES(RProd[Name]), CALCULATE(MAX(RSales[Qty]))))", "role": "Reader", "rows": [[null, 4], ["Bikes", null], ["Hats", null]]},
+{"id": "role-rows", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G872", "query": "EVALUATE ROW(\"v\", MAXX(VALUES(RProd[Name]), CALCULATE(COUNTROWS(RSales))))", "role": "Reader", "rows": [[1]]},
+{"id": "role-other-relationship", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G742", "query": "EVALUATE ROW(\"v\", [Left])", "role": "Reader", "error": "USERELATIONSHIP"},
+{"id": "role-days", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G742", "query": "EVALUATE ADDCOLUMNS(VALUES(Years[Year]), \"v\", CALCULATE(COUNTROWS(VALUES(Cal[Day]))))", "role": "Reader", "rows": [[null, 1], [2024, 60], [2025, 59]]}
+],
+"panel": [
+{"id": "pairs-by-a-bridge", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G942 question 8", "query": "EVALUATE SUMMARIZECOLUMNS(Answers[Channel], Panel[Label], TREATAS({(\"web\", \"p0\"), (\"phone\", \"p1\")}, Answers[Channel], Panel[Label]), \"n\", COUNTROWS(Answers))", "rows": [["web", "p0", 2], ["phone", "p1", 2]]}
+],
+"shop": [
+{"id": "allselected-under-calculatetable", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G942 question 9", "query": "EVALUATE CALCULATETABLE(ROW(\"x\", CALCULATE([Total], ALLSELECTED()), \"y\", CALCULATE([Total], ALLSELECTED(Cal[Year]))), Town[Land] = \"FR\", Sales[Qty] > 1)", "rows": [[136.5, 136.5]]},
+{"id": "window-keep", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G942 question 10", "query": "EVALUATE ROW(\"v\", COUNTROWS(WINDOW(1, ABS, -1, ABS, ALL(Town[Land]), ORDERBY(Town[Land]), KEEP)))", "rows": [[4]]}
+],
+"money": [
+{"id": "matchby-of-a-rank", "says": "Power BI Desktop 2.161.851.0, 2026-12-28 (docs/desktop-session.md), G942 question 11", "query": "EVALUATE ADDCOLUMNS(Sale, \"r\", RANK(DENSE, Sale, ORDERBY(Sale[Qty]), MATCHBY(Sale[P])))", "error": "MATCHBY columns do not identify the rows"}
+]
+}}

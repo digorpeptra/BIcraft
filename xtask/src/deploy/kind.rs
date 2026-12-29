@@ -254,7 +254,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         &["lint", chart_s.as_str(), "--strict", "-f", &auth, "-f", &every],
     )?;
     for (needed, what) in [
-        ("memory: \"2048Mi\"", "pod memory limit 1984 + 64 MiB"),
+        ("memory: \"1984Mi\"", "pod memory limit 1152 + 576 + 256 MiB"),
         ("readOnlyRootFilesystem: true", "read-only root"),
         ("type: Recreate", "Recreate"),
     ] {

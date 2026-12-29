@@ -175,7 +175,11 @@ fn waiting(page: &serde_json::Value) -> usize {
             .get("fields")
             .and_then(|f| f.as_array())
             .is_some_and(|f| !f.is_empty());
-        (bound && v.get("data").is_none_or(serde_json::Value::is_null)) || v.get("bound_pending").is_some()
+        (bound && v.get("data").is_none_or(serde_json::Value::is_null))
+            || v.get("bound_pending").is_some()
+            // (what an earlier session kept stands in for them)
+            || v.pointer("/data/kept").is_some()
+            || v.get("bound_kept").is_some()
     };
     visuals.into_iter().flatten().filter(waits).count()
 }

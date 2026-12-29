@@ -12,6 +12,12 @@
 //! `count` is the number of entries that hash to it; when it exceeds 6, the extra entries go
 //! to the overflow list, bin by bin in bin order (key order within a bin).
 
+use std::sync::Mutex;
+
+use bicraft_env::aside::Growing;
+
+use super::dictionary::{on_threads, threads};
+use super::unwritten;
 use crate::Error;
 use crate::idf::NULL_DATA_ID;
 
@@ -43,14 +49,16 @@ fn bins_for(records: usize) -> Result<usize, Error> {
 
 /// Builds the hash index of a column's distinct ids: `sorted` (ascending, without the blank id), and
 /// the blank's when the column has blanks.
-pub(super) fn write(sorted: &[u32], blank: bool) -> Result<Vec<u8>, Error> {
+pub(super) fn write(sorted: &[u32], blank: bool, file: &mut Growing) -> Result<(), Error> {
     let too_large = || Error::LimitExceeded("hash index too large".into());
     let records = sorted.len().saturating_add(usize::from(blank));
     let bins = bins_for(records)?;
-    // each bin's first entries lie in its place in the file, written as they come
-    let table_at = HEADER_SIZE;
     let table_len = bins.checked_mul(BIN_SIZE as usize).ok_or_else(too_large)?;
-    let mut out = Vec::with_capacity(table_len.saturating_add(HEADER_SIZE + 8));
+    // each bin's first entries lie in its place in the file, written as they come: all the bins at once, or some after
+    // the others when the file does not stay in memory
+    let rounds = if file.holds(table_len) { 1 } else { ROUNDS };
+    let round = bins.div_ceil(rounds).max(1);
+    let mut out = Vec::with_capacity(HEADER_SIZE.saturating_add(round.saturating_mul(BIN_SIZE as usize)));
     out.extend_from_slice(&(-1i32).to_le_bytes());
     out.extend_from_slice(&8u32.to_le_bytes());
     out.extend_from_slice(&BIN_SIZE.to_le_bytes());
@@ -61,53 +69,99 @@ pub(super) fn write(sorted: &[u32], blank: bool) -> Result<Vec<u8>, Error> {
     out.push(1); // statistics present, all zero
     out.extend_from_slice(&[0u8; 7 * 8]);
     out.extend_from_slice(&8u32.to_le_bytes());
-    out.resize(table_at.saturating_add(table_len), 0);
-    let mut counts = vec![0u32; bins];
-    let mut overflow: Vec<(usize, u32, u32)> = Vec::new();
-    let ids = blank
-        .then_some(NULL_DATA_ID)
-        .into_iter()
-        .chain(sorted.iter().copied());
-    for (rank, id) in ids.enumerate() {
-        let rank = u32::try_from(rank).map_err(|_| too_large())?;
-        let bin = bin_of(id, bins);
-        let count = counts.get_mut(bin).ok_or_else(too_large)?;
+    if u32::try_from(records).is_err() {
+        return Err(too_large());
+    }
+    let mut overflow: Vec<(u32, u32)> = Vec::new();
+    for first in (0..bins).step_by(round) {
+        let table_at = out.len();
+        let here = round.min(bins.saturating_sub(first));
+        out.resize(table_at.saturating_add(here.saturating_mul(BIN_SIZE as usize)), 0);
+        // each thread goes through all the ids and fills some bins, side by side
+        let table = out.get_mut(table_at..).unwrap_or_default();
+        let table = table.as_chunks_mut::<{ BIN_SIZE as usize }>().0;
+        let shares = if records < SHARED { 1 } else { threads() };
+        let each = here.div_ceil(shares).max(1);
+        let parts: Vec<_> = table.chunks_mut(each).map(|p| Mutex::new(Some(p))).collect();
+        let spilt = on_threads(parts.len(), |i| {
+            let part = parts.get(i)?.lock().ok()?.take()?;
+            let first = first.saturating_add(i.saturating_mul(each));
+            Some(fill(part, first, bins, sorted, blank))
+        });
+        for part in spilt {
+            let part = part.ok_or_else(too_large)?;
+            overflow.extend(part.into_iter().map(|(_, hash, key)| (hash, key)));
+        }
+        if rounds == 1 {
+            file.put_owned(std::mem::take(&mut out)).map_err(unwritten)?;
+        } else {
+            file.put(&out).map_err(unwritten)?;
+            out.clear();
+        }
+    }
+    out.extend_from_slice(&(overflow.len() as u64).to_le_bytes());
+    for (hash, key) in overflow {
+        out.extend_from_slice(&hash.to_le_bytes());
+        out.extend_from_slice(&key.to_le_bytes());
+    }
+    file.reserve(out.len());
+    file.put(&out).map_err(unwritten)
+}
+
+/// The rounds in which the bins of an index that does not stay in memory are filled: each goes through all the ids.
+const ROUNDS: usize = 4;
+
+/// Entries from which several threads fill the bins (few in tests).
+const SHARED: usize = if cfg!(test) { 64 } else { 1 << 16 };
+
+/// Puts the ids whose bins are those of `part`, the first of them being `first` of `bins`, in their places.
+/// Gives those their bins have no room for (bin, id, rank), bin by bin, in key order.
+fn fill(
+    part: &mut [[u8; BIN_SIZE as usize]],
+    first: usize,
+    bins: usize,
+    sorted: &[u32],
+    blank: bool,
+) -> Vec<(usize, u32, u32)> {
+    let mut counts = vec![0u32; part.len()];
+    let mut overflow = Vec::new();
+    let blank = blank.then_some(NULL_DATA_ID);
+    for (id, rank) in blank.into_iter().chain(sorted.iter().copied()).zip(0u32..) {
+        let bin = bin_of(id, bins).wrapping_sub(first);
+        let Some(count) = counts.get_mut(bin) else {
+            continue;
+        };
         let k = *count as usize;
-        *count = count.checked_add(1).ok_or_else(too_large)?;
+        // (at most one an id)
+        *count = count.saturating_add(1);
         if k >= LOCAL_ENTRIES {
             overflow.push((bin, id, rank));
             continue;
         }
         // a bin: its chain (8 bytes), its count (4), its entries, padding (4)
-        let at = table_at + bin * BIN_SIZE as usize + 12 + k * 8;
-        if let Some(entry) = out.get_mut(at..at + 8) {
+        if let Some(entry) = part.get_mut(bin).and_then(|b| b.get_mut(12 + k * 8..20 + k * 8)) {
             entry.copy_from_slice(&(u64::from(id) | u64::from(rank) << 32).to_le_bytes());
         }
     }
-    let table = out.get_mut(table_at..).unwrap_or_default();
-    for (bin, count) in table
-        .as_chunks_mut::<{ BIN_SIZE as usize }>()
-        .0
-        .iter_mut()
-        .zip(&counts)
-    {
+    for (bin, count) in part.iter_mut().zip(&counts) {
         if let Some(c) = bin.get_mut(8..12) {
             c.copy_from_slice(&count.to_le_bytes());
         }
     }
-    // bin by bin, in key order (a stable sort keeps it)
+    // (a stable sort keeps the key order)
     overflow.sort_by_key(|(bin, ..)| *bin);
-    out.extend_from_slice(&(overflow.len() as u64).to_le_bytes());
-    for (_, hash, key) in overflow {
-        out.extend_from_slice(&hash.to_le_bytes());
-        out.extend_from_slice(&key.to_le_bytes());
-    }
-    Ok(out)
+    overflow
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write(sorted: &[u32], blank: bool) -> Result<Vec<u8>, Error> {
+        let mut file = Growing::in_memory();
+        super::write(sorted, blank, &mut file)?;
+        file.finish().unwrap().into_vec().map_err(unwritten)
+    }
 
     #[test]
     fn bins_follow_the_spec_hash() {
@@ -229,5 +283,17 @@ mod tests {
                 "round {round}, blank"
             );
         }
+    }
+
+    /// An index whose bins are filled some after the others, as the file takes them, is the one filled at once.
+    #[test]
+    fn bins_filled_by_rounds_are_the_same() {
+        let dir = crate::tempdir::TempDir::new("hidx-rounds");
+        let ids: Vec<u32> = (3..60_003).map(|i| i * 7).collect();
+        let mut file = Growing::new(dir.to_path_buf(), 0);
+        super::write(&ids, true, &mut file).unwrap();
+        let file = file.finish().unwrap();
+        assert!(file.is_aside());
+        assert!(*file.read().unwrap() == *write(&ids, true).unwrap());
     }
 }

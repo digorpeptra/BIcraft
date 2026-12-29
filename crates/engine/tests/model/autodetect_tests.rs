@@ -50,6 +50,26 @@ fn shop() -> Session {
     s
 }
 
+/// The names a file without headers gets name nothing: Power BI Desktop left two such columns of the same
+/// unique texts unrelated (G106).
+#[test]
+fn default_column_names_are_no_match() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    let m = "#table(type table [Column1 = text, Column2 = text, Code = text], {{\"a\", \"x\", \"p\"}, {\"b\", \"y\", \"q\"}})";
+    import(&mut s, "One", m);
+    import(&mut s, "Two", &m.replace("Code", "Other"));
+    let v = run(&mut s, "relationship.autodetect", json!({}));
+    assert_eq!(pairs(&v, "candidates"), [], "{v}");
+    import(
+        &mut s,
+        "Three",
+        &m.replace("Column1", "Key1").replace("Column2", "Key2"),
+    );
+    let v = run(&mut s, "relationship.autodetect", json!({}));
+    assert_eq!(pairs(&v, "candidates").len(), 1, "{v}");
+}
+
 fn pairs(v: &Value, key: &str) -> Vec<(String, String)> {
     v[key]
         .as_array()

@@ -1029,6 +1029,35 @@ fn gradient_stops_take_percents() {
     }
 }
 
+/// A gradient's maximum of 100 % is written as the highest value, which Desktop draws; one under it, for
+/// which Desktop drew no colour, is said.
+#[test]
+fn a_percent_maximum_desktop_does_not_draw_is_said() {
+    let mut s = session();
+    let chart = add(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Sales[Region]"}, {"role": "Y", "field": "[Total]"}]),
+    );
+    let pg = page(&s);
+    for (value, said) in [(100, false), (90, true)] {
+        let rule = json!({"gradient": {"field": "[Total]",
+            "min": {"color": "#FF0000", "value": 0, "percent": true},
+            "max": {"color": "#00AA00", "value": value, "percent": true}}});
+        let p = json!({"page": pg, "visual": chart, "target": "data_color", "rule": rule});
+        let out = s.execute("visual.conditional", &p).unwrap();
+        assert_eq!(
+            out["warnings"].to_string().contains("draws no colour"),
+            said,
+            "{out}"
+        );
+        let g = &objects(&s, &chart)["dataPoint"][0]["properties"]["fill"]["solid"]["color"]["expr"]["FillRule"]
+            ["FillRule"]["linearGradient2"];
+        assert!(g["min"]["value"].is_null(), "{g}");
+        assert_eq!(g["max"]["value"].is_null(), !said, "{g}");
+    }
+}
+
 /// Rules' Percent bounds (G54): `percent: true` writes each bound as Desktop 2.160.1151.0 saves
 /// a Percent rule (`RangePercent`; a chart with BIcraft's older `Arithmetic` shape drew nothing
 /// in Desktop), reads back as written, reads the older shape too, and takes 0 to 100 only.

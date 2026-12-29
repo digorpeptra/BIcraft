@@ -88,7 +88,7 @@ pub(super) struct Budget {
     pub(super) latency: Duration,
 }
 
-const GATE: Budget = Budget {
+pub(super) const GATE: Budget = Budget {
     open: Duration::from_secs(30),
     frame: Duration::from_millis(250),
     worst_frame: Duration::from_millis(2000),
@@ -391,7 +391,7 @@ impl Report {
     /// Saves the measures to `BICRAFT_UI_BENCH_OUT` and compares them with
     /// `BICRAFT_UI_BASELINE`, both JSON `{"run": name, "measures": {name: value}}`: a measure over
     /// [`FLAG_RATIO`] times its baseline (and [`FLAG_MS`] more) is printed as slower.
-    fn save_and_compare(&self, run: &str) {
+    pub(super) fn save_and_compare(&self, run: &str) {
         let measures: serde_json::Map<String, Value> = self
             .values
             .iter()

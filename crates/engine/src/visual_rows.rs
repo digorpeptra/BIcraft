@@ -330,7 +330,12 @@ pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Res
     if search.is_some() && (as_table || !by_rows(v)) {
         return Err("`search` reads the rows of a slicer of one field, a table or a multi-row card".into());
     }
-    let mut data = crate::preview::visual_window(s, report, page, v, (offset, limit), search, as_table);
+    // (one that needs what the server's model roles hide says no more than its snapshot, even where the rows asked for
+    // do not read it: a level not opened yet)
+    let mut data = match s.conceals(v) {
+        true => json!({"status": "error", "reason": crate::snapshot::CONCEALED}),
+        false => crate::preview::visual_window(s, report, page, v, (offset, limit), search, as_table),
+    };
     if let Some(mut told) = crate::role_values::Told::of(s) {
         told.data(v, &mut data);
     }
@@ -501,8 +506,20 @@ trait Table {
     fn count(&self) -> usize;
     /// The value of a column on a row, as it is written.
     fn at(&self, row: usize, column: usize) -> Value;
+    /// [`Table::at`] as a number, when it is one.
+    fn number(&self, row: usize, column: usize) -> Option<f64> {
+        self.at(row, column).as_f64()
+    }
     /// The rows numbered by the values of some columns.
     fn numbered(&self, columns: &[usize]) -> Numbered;
+    /// The rows numbered by the values of a column, a continuous axis, and the place there of each number's
+    /// value (none for no number or date).
+    fn axis(&self, column: usize) -> (Numbered, Vec<Option<f64>>) {
+        let of = self.numbered(&[column]);
+        let place = |r: &u32| bicraft_render::place_of(&self.at(*r as usize, column));
+        let places = of.first.iter().map(place).collect();
+        (of, places)
+    }
     /// The rows `at`, in that order.
     fn pick(&self, at: &[usize]) -> Value;
 }
@@ -514,6 +531,14 @@ impl Table for ColumnRows {
 
     fn at(&self, row: usize, column: usize) -> Value {
         self.value(row, column)
+    }
+
+    fn number(&self, row: usize, column: usize) -> Option<f64> {
+        ColumnRows::number(self, row, column)
+    }
+
+    fn axis(&self, column: usize) -> (Numbered, Vec<Option<f64>>) {
+        ColumnRows::axis(self, column)
     }
 
     fn numbered(&self, columns: &[usize]) -> Numbered {
@@ -1548,38 +1573,24 @@ fn kept_points(columns: &[Value], table: &dyn Table) -> Option<(Vec<bool>, Value
     }
     let (ci, li, vals) = bicraft_render::point_columns(columns)?;
     let rows = table.count();
-    // each row's cells as they are written, a value told apart once
-    let told = |c: usize| {
-        let numbered = table.numbered(&[c]);
-        (firsts(table, &numbered, c, usize::MAX), numbered.of)
+    // each row's category and series, told apart by how they are written
+    let (axis, places) = table.axis(ci);
+    let legend = li.map(|li| (li, table.numbered(&[li])));
+    let nth = |of: &[u32], r: usize| of.get(r).map_or(usize::MAX, |n| *n as usize);
+    let of = |r: usize| {
+        let series = legend.as_ref().map_or(0, |(_, l)| nth(&l.of, r));
+        (nth(&axis.of, r), series)
     };
-    let (cat_values, cat_of) = told(ci);
-    let cats: Vec<&Value> = cat_of
-        .iter()
-        .map(|n| cat_values.get(*n as usize).unwrap_or(&Value::Null))
-        .collect();
-    let legend = li.map(told);
-    let series: Option<Vec<Option<&Value>>> = legend
-        .as_ref()
-        .map(|(values, of)| of.iter().map(|n| values.get(*n as usize)).collect());
-    let width = vals.len();
-    let ys: Vec<Option<f64>> = (0..rows)
-        .flat_map(|r| vals.iter().map(move |c| table.at(r, *c).as_f64()))
-        .collect();
-    let kept = bicraft_render::keep_points(&cats, series.as_deref(), width, |r, j| {
-        ys.get(r.checked_mul(width)?.checked_add(j)?).copied().flatten()
-    })?;
+    let series = legend.as_ref().map_or(1, |(_, l)| l.first.len());
+    let y = |r: usize, j: usize| table.number(r, *vals.get(j)?);
+    let (on, kept) = bicraft_render::keep_numbered(&places, (rows, series), of, vals.len(), y)?;
     let mut m = Map::new();
-    m.insert("kept".into(), json!(kept.kept));
-    m.insert("sampled".into(), json!(kept.categories));
-    if let Some(s) = &series {
-        let first = kept.series_rows.iter().take(MAX_WINDOW);
-        let first: Vec<Value> = first
-            .filter_map(|r| s.get(*r).copied().flatten().cloned())
-            .collect();
-        m.insert("series".into(), Value::Array(first));
+    m.insert("kept".into(), json!(kept));
+    m.insert("sampled".into(), json!(places.len()));
+    if let Some((li, l)) = &legend {
+        m.insert("series".into(), Value::Array(firsts(table, l, *li, MAX_WINDOW)));
     }
-    Some((kept.rows, Value::Object(m)))
+    Some((on, Value::Object(m)))
 }
 
 /// Writes cells `cells` of row `r` in `key`, as JSON.

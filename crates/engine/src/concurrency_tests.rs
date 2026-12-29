@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
 
-use super::memory_budget_tests::{QUERIES, answers, build, memory, run};
+use super::memory_budget_tests::{AMOUNTS, QUERIES, answers, build, memory, run};
 use super::test_gate::{Gate, remove};
 use crate::Session;
 use crate::tempdir::TempDir;
@@ -174,6 +174,117 @@ fn a_merge_back_fills_the_main_state() {
     assert!(after > before, "the fork's columns are kept: {before} -> {after}");
 }
 
+/// Runs `beside` while a query that reads nothing new holds the main state: what `beside` asks runs on forks.
+fn beside_the_main_state<T>(s: &Session, gate: &'static str, beside: impl FnOnce() -> T) -> T {
+    let hold = Gate::new(gate, usize::MAX);
+    let got = std::thread::scope(|sc| {
+        let holder = sc.spawn(|| shared(s, &format!("EVALUATE ROW(\"x\", 1) // gate:{gate}")));
+        while hold.arrived() == 0 {
+            std::thread::yield_now();
+        }
+        let got = beside();
+        hold.open();
+        holder.join().unwrap().unwrap();
+        got
+    });
+    remove(&hold);
+    got
+}
+
+/// A relationship's code map, which reads every key of a dimension, is made once for everybody: neither
+/// those who ask beside the main state nor it make again the one that another has made.
+#[test]
+fn a_relationships_codes_are_made_once_for_all() {
+    let dir = TempDir::new("conc-rels");
+    // a table of the query's own: nothing kept answers, as `dax.clear_cache` before each would
+    let q = format!("DEFINE TABLE T = ROW(\"x\", 1) {}", QUERIES[1]);
+    let builds = |s: &Session| s.preview.lock().rel_indexes.builds;
+
+    // made by the main state, read by the forks
+    let mut s = open(&dir);
+    let right = run(&mut s, "dax.evaluate", json!({ "query": q }))["results"].clone();
+    let made = builds(&s);
+    assert!(made > 0, "the query follows a relationship");
+    beside_the_main_state(&s, "rels-a", || {
+        for _ in 0..3 {
+            assert_eq!(shared(&s, &q).unwrap(), right);
+        }
+    });
+    assert!(s.preview.fork_counters().0 >= 3);
+    shared(&s, QUERIES[0]).unwrap();
+    assert_eq!(builds(&s), made, "a fork made them again");
+
+    // made by a fork, read by the main state
+    let mut s = open(&dir);
+    run(&mut s, "dax.evaluate", json!({"query": QUERIES[0]}));
+    assert_eq!(builds(&s), 0);
+    beside_the_main_state(&s, "rels-b", || assert_eq!(shared(&s, &q).unwrap(), right));
+    // (a question that follows no relationship brings back what the fork made)
+    shared(&s, QUERIES[0]).unwrap();
+    assert_eq!(builds(&s), made, "what the fork made did not come back");
+    assert_eq!(shared(&s, &q).unwrap(), right);
+    assert_eq!(builds(&s), made, "the main state made again what a fork had made");
+}
+
+/// What the storage engine keeps serves whoever asks: a question the main state answered reads no row on a
+/// fork, and one a fork answered reads none on the main state.
+#[test]
+fn kept_scans_answer_beside_the_main_state_and_come_back_to_it() {
+    let dir = TempDir::new("conc-kept");
+    let scanned = |s: &Session, q: &str| {
+        let v = s
+            .execute_shared("dax.evaluate", &json!({"query": q, "detail": true}), None)
+            .unwrap();
+        let read = v["detail"]["requests"].as_array().unwrap().iter();
+        let rows: u64 = read.map(|r| r["rows_scanned"].as_u64().unwrap_or(0)).sum();
+        (v["results"].clone(), rows)
+    };
+    let mut s = open(&dir);
+    let warm = QUERIES[2];
+    let right = run(&mut s, "dax.evaluate", json!({ "query": warm }))["results"].clone();
+    // (the first evaluation beside another one is when a session starts lending)
+    beside_the_main_state(&s, "kept-a", || shared(&s, "EVALUATE ROW(\"x\", 1)").unwrap());
+    let other = QUERIES[7];
+    let (kept, new) = beside_the_main_state(&s, "kept-b", || (scanned(&s, warm), scanned(&s, other)));
+    assert_eq!(kept, (right.clone(), 0), "the main state had answered it");
+    assert!(new.1 > 0, "nobody had asked it");
+    let again = scanned(&s, other);
+    assert_eq!(again, (new.0, 0), "a fork had answered it");
+    // what `dax.clear_cache` drops is lent to nobody
+    run(&mut s, "dax.clear_cache", json!({}));
+    let cleared = beside_the_main_state(&s, "kept-c", || scanned(&s, warm));
+    assert_eq!(cleared.0, right);
+    assert!(cleared.1 > 0, "it was dropped");
+}
+
+/// After a panic the state numbers its data from zero again: what was lent under the old numbers, which the
+/// new ones may repeat, is lent no more.
+#[test]
+fn nothing_is_lent_from_a_state_that_panicked() {
+    let dir = TempDir::new("conc-panic");
+    let s = open(&dir);
+    let right = shared(&s, QUERIES[2]).unwrap();
+    beside_the_main_state(&s, "panic-a", || shared(&s, "EVALUATE ROW(\"x\", 1)").unwrap());
+    let lends = || {
+        s.preview
+            .lent
+            .borrow(bicraft_mem::Reservation::default())
+            .is_some()
+    };
+    assert!(lends());
+    let held = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let _held = s.preview.lock();
+            panic!("a test's panic");
+        })
+        .join()
+    });
+    held.unwrap_err();
+    drop(s.preview.lock());
+    assert!(!lends());
+    assert_eq!(shared(&s, QUERIES[2]).unwrap(), right);
+}
+
 /// A short query that finds a long one running starts beside it at once: it does not first wait
 /// the time an evaluation waits for one that has just begun.
 #[test]
@@ -323,7 +434,8 @@ fn budgets_hold_under_parallel_queries() {
     let reference = answers(&mut free);
     let largest = memory(&mut free, json!({}))["largest_column_bytes"]
         .as_u64()
-        .unwrap();
+        .unwrap()
+        + AMOUNTS;
     let mut s = open(&dir);
     let budget = largest + largest / 4;
     memory(&mut s, json!({"budget": budget}));
@@ -436,4 +548,237 @@ fn a_column_missed_at_once_is_read_once() {
     }
     // three columns (Amount, Store, and the rows), each read once: two takes per column at least
     assert!(s.preview.dedup_count() >= 2, "{}", s.preview.dedup_count());
+}
+
+/// Rows read by the scans of `q`, and its answer.
+fn read_by(s: &Session, q: &str, stop: Option<Arc<AtomicBool>>) -> Result<(Value, u64), String> {
+    let v = s.execute_shared("dax.evaluate", &json!({"query": q, "detail": true}), stop)?;
+    let read = v["detail"]["requests"].as_array().unwrap().iter();
+    let rows = read.map(|r| r["rows_scanned"].as_u64().unwrap_or(0)).sum();
+    Ok((v["results"].clone(), rows))
+}
+
+/// Several who ask the same new question at the same moment read the rows once together, and what one of them has
+/// made serves the others before it has come back to the main state.
+#[test]
+fn a_scan_needed_at_once_is_made_once() {
+    let dir = TempDir::new("conc-scan");
+    let q = QUERIES[2];
+    let mut one = open(&dir);
+    run(&mut one, "dax.evaluate", json!({"query": QUERIES[0]}));
+    let (right, alone) = read_by(&one, q, None).unwrap();
+    assert!(alone > 0);
+
+    let mut s = open(&dir);
+    run(&mut s, "dax.evaluate", json!({"query": QUERIES[0]}));
+    let gate = Gate::new("scan", 4);
+    let got: Vec<_> = std::thread::scope(|sc| {
+        let ask = || read_by(&s, &format!("{q} // gate:scan"), None).unwrap();
+        let hs: Vec<_> = (0..4).map(|_| sc.spawn(ask)).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(!gate.timed_out());
+    remove(&gate);
+    assert!(got.iter().all(|(v, _)| *v == right));
+    let read: u64 = got.iter().map(|(_, n)| n).sum();
+    assert!(read < 2 * alone, "{read} rows for four, {alone} for one");
+}
+
+/// Two readers of one role: the second answers beside the first, from the role's rows, and what it read comes back.
+/// One who reads their own name there gives nothing of it to the others.
+#[test]
+fn readers_of_one_role_run_beside_one_another() {
+    use crate::call_scope::{ServedRoles, served_roles};
+    let dir = TempDir::new("conc-role");
+    let mut s = open(&dir);
+    run(&mut s, "role.add", json!({"name": "Red"}));
+    run(
+        &mut s,
+        "role.set_filter",
+        json!({"role": "Red", "table": "Sales", "filter_expression": "Sales[Color] = \"red\""}),
+    );
+    let ask = |user: &str, q: &str, stop: Option<Arc<AtomicBool>>| {
+        let _roles = served_roles(Some(ServedRoles {
+            roles: vec!["Red".into()],
+            user: user.into(),
+            custom_data: None,
+        }));
+        read_by(&s, q, stop)
+    };
+    let every = shared(&s, QUERIES[2]).unwrap();
+    // one who leaves while the role's rows are found is told that, and leaves the others nothing of it
+    let left = ask("eve@test", QUERIES[0], Some(Arc::new(AtomicBool::new(true))));
+    assert!(left.unwrap_err().contains(crate::CANCELLED));
+    let right = ask("ana@test", QUERIES[0], None).unwrap().0;
+    let hold = Gate::new("role", usize::MAX);
+    let me = "EVALUATE ROW(\"me\", USERPRINCIPALNAME())";
+    let own = |user: &str| json!([{"[me]": user}]);
+    std::thread::scope(|sc| {
+        let holder = sc.spawn(|| ask("ana@test", &format!("{} // gate:role", QUERIES[0]), None));
+        while hold.arrived() == 0 {
+            std::thread::yield_now();
+        }
+        let beside = ask("bob@test", QUERIES[2], None).unwrap().0;
+        assert_ne!(beside, every, "the role's rows alone");
+        for user in ["bob@test", "cy@test"] {
+            assert_eq!(ask(user, me, None).unwrap().0[0]["rows"], own(user));
+        }
+        // (told apart since: a state of their own)
+        let built = s.preview.secured_stats().2;
+        assert_eq!(ask("bob@test", me, None).unwrap().0[0]["rows"], own("bob@test"));
+        assert!(
+            s.preview.secured_stats().2 > built,
+            "still on the state of the others"
+        );
+        assert!(!hold.timed_out(), "they waited for the first");
+        hold.open();
+        assert_eq!(holder.join().unwrap().unwrap().0, right);
+        assert_eq!(
+            ask("dan@test", QUERIES[2], None).unwrap(),
+            (beside, 0),
+            "read again"
+        );
+    });
+    remove(&hold);
+    // four at once need the same columns, which nobody has read under the role
+    let gate = Gate::new("columns", 4);
+    let q = format!("{} // gate:columns", QUERIES[7]);
+    let taken = s.preview.secured.columns_taken();
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..4)
+            .map(|_| sc.spawn(|| ask("dan@test", &q, None).unwrap().0))
+            .collect();
+        let got: Vec<Value> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(got.iter().all(|v| *v == got[0]));
+    });
+    assert!(!gate.timed_out());
+    remove(&gate);
+    assert!(s.preview.secured.columns_taken() > taken, "each made its own");
+    assert_eq!(ask("ana@test", me, None).unwrap().0[0]["rows"], own("ana@test"));
+    assert_eq!(shared(&s, QUERIES[2]).unwrap(), every);
+}
+
+/// Two who name different days, beside one another, each read what is computed in the session at their own day. Under a
+/// role both read it at the session's, which its rows go by.
+#[test]
+fn what_is_computed_at_one_day_is_not_lent_to_another() {
+    use crate::call_scope::{ServedRoles, served_roles};
+    let dir = TempDir::new("conc-days");
+    let mut s = open(&dir);
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Sales", "name": "Asked", "data_type": "int64",
+               "expression": "INT(TODAY()) + 0 * Sales[Qty]"}),
+    );
+    run(&mut s, "role.add", json!({"name": "Red"}));
+    run(
+        &mut s,
+        "role.set_filter",
+        json!({"role": "Red", "table": "Sales", "filter_expression": "Sales[Color] = \"red\""}),
+    );
+    let q = "EVALUATE SUMMARIZECOLUMNS(Sales[Color], \"day\", MAX(Sales[Asked])) ORDER BY Sales[Color]";
+    for role in [false, true] {
+        let ask = |day: &str, q: &str| {
+            let _roles = role.then(|| {
+                served_roles(Some(ServedRoles {
+                    roles: vec!["Red".into()],
+                    user: "ana@test".into(),
+                    custom_data: None,
+                }))
+            });
+            let asked = json!({"query": q, "as_of": day});
+            s.execute_shared("dax.evaluate", &asked, None).unwrap()["results"][0]["rows"].clone()
+        };
+        let days = ["2025-03-01", "2026-07-09"];
+        // (the state open, nothing of the day read)
+        ask(days[0], "EVALUATE ROW(\"n\", COUNTROWS(Sales))");
+        let hold = Gate::new("days", usize::MAX);
+        let (first, second) = std::thread::scope(|sc| {
+            let holder = sc.spawn(|| ask(days[0], &format!("{q} // gate:days")));
+            while hold.arrived() == 0 {
+                std::thread::yield_now();
+            }
+            // what it made waits for the state to be free, held there
+            let second = ask(days[1], q);
+            hold.open();
+            (holder.join().unwrap(), second)
+        });
+        assert!(!hold.timed_out(), "role {role}: the second waited for the first");
+        remove(&hold);
+        let day = |rows: &Value| {
+            let all: Vec<_> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["[day]"].clone())
+                .collect();
+            assert!(!all.is_empty() && all.iter().all(|d| *d == all[0]), "{rows}");
+            all[0].as_f64().unwrap()
+        };
+        let apart = day(&second) - day(&first);
+        let right = if role { 0.0 } else { 495.0 };
+        assert_eq!(apart, right, "role {role}: days from the first to the second");
+    }
+}
+
+/// An evaluation that starts beside another at another minute shares nothing that is made meanwhile: a column that
+/// reads the clock would be of the other's.
+#[test]
+fn what_is_made_together_is_of_one_minute() {
+    use super::fork::Entered;
+    use super::moment::At;
+    let dir = TempDir::new("conc-minutes");
+    let s = open(&dir);
+    shared(&s, QUERIES[0]).unwrap();
+    let asked = At::of(&s);
+    let held = s.preview.acquire_raw_at(&s, asked);
+    let beside = |at: At| match s.preview.beside.enter(&s.preview.state.0, &s, at, |_| true) {
+        Entered::Fork(st) => Arc::ptr_eq(&st.together, &held.together),
+        _ => panic!("no evaluation beside the one that holds the state"),
+    };
+    assert!(beside(asked));
+    let later = At {
+        now: asked.now + 2.0 / 1440.0,
+        ..asked
+    };
+    assert!(!beside(later));
+}
+
+/// Whoever leaves while waiting for another evaluation stops waiting: for the main state when nothing can start beside
+/// it, and for a column another one reads.
+#[test]
+fn a_wait_ends_when_its_reader_leaves() {
+    let dir = TempDir::new("conc-left");
+    let s = open(&dir);
+    let left = || Some(Arc::new(AtomicBool::new(true)));
+    std::thread::scope(|sc| {
+        // (nothing was evaluated yet: no evaluation can start beside the one that opens the file)
+        let held = s.preview.lock();
+        let waits = sc.spawn(|| read_by(&s, QUERIES[0], left()));
+        let start = std::time::Instant::now();
+        while !waits.is_finished() && start.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::yield_now();
+        }
+        let ended = waits.is_finished();
+        drop(held);
+        assert!(waits.join().unwrap().unwrap_err().contains(crate::CANCELLED));
+        assert!(ended, "it waited for the state");
+    });
+    shared(&s, "EVALUATE ROW(\"n\", COUNTROWS(VALUES(Product[Category])))").unwrap();
+    let generation = s.preview.lock().generation;
+    let mine = |c: &str| s.preview.loading.unmade(&(generation, "sales".into(), c.into()));
+    std::thread::scope(|sc| {
+        let reading = [mine("amount").unwrap(), mine("store").unwrap()];
+        let waits = sc.spawn(|| read_by(&s, QUERIES[0], left()));
+        let start = std::time::Instant::now();
+        while !waits.is_finished() && start.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::yield_now();
+        }
+        let ended = waits.is_finished();
+        drop(reading);
+        assert!(waits.join().unwrap().unwrap_err().contains(crate::CANCELLED));
+        assert!(ended, "it waited for the column");
+    });
+    shared(&s, QUERIES[0]).unwrap();
 }

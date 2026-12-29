@@ -4,10 +4,13 @@
 //!
 //! - **Gaps.** Each row of the open table of `docs/gaps.md` links to its own entry heading in
 //!   `docs/gaps-open.md`, or to a note; no id twice in the table or among the entries; each entry
-//!   of `gaps-open.md` has a row, unless its heading says it is done (`— done`, `— fixed`); no
-//!   open id has an entry in `docs/history/gaps-done.md` too, unless a heading says `reopened`.
+//!   of `gaps-open.md` has a row, unless its heading says it is done (`— done`, `— fixed`); no id
+//!   twice in `docs/history/gaps-done.md`, unless the second heading says `reopened`; no open id
+//!   has an entry there too, unless a heading says `reopened`.
 //! - **Links.** Every relative link and `#anchor` of the tracked Markdown resolves: to a tracked
-//!   file or folder, and to a heading (GitHub's slugs) or an HTML `id`/`name` of that file.
+//!   file or folder, and to a heading (GitHub's slugs) or an HTML `id`/`name` of that file. A path
+//!   `.gitattributes` leaves out of the public tree (`export-ignore`) is no target: the link would
+//!   be broken there.
 //! - **Counters.** The "Open gaps" row of ROADMAP.md's headline is generated from the table's
 //!   priorities between `<!-- OPEN-GAPS -->` markers (`--write` rewrites it, the default checks
 //!   it); the ranked table of `gaps.md` has as many rows as its "top N" heading says and as many
@@ -78,7 +81,8 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     let mut problems = check_gaps(gaps, open, done);
     problems.extend(check_ranked(gaps));
     problems.extend(check_standing(gaps, doc(STANDING)?));
-    problems.extend(check_links(&docs, &tracked));
+    let attributes = std::fs::read_to_string(root.join(".gitattributes")).unwrap_or_default();
+    problems.extend(check_links(&docs, &tracked, &left_out(&attributes)));
 
     let roadmap = std::fs::read_to_string(root.join(ROADMAP)).map_err(|e| format!("{ROADMAP}: {e}"))?;
     let wanted = splice_inline(&roadmap, ROADMAP, OPEN_GAPS, &open_gaps_text(gaps));
@@ -388,9 +392,33 @@ fn resolve(from: &str, target: &str) -> Option<String> {
 
 // ---- Links ----
 
+/// The paths `.gitattributes` leaves out of `git archive`, which makes the public tree: the
+/// patterns anchored at the root, without their `/`, that are marked `export-ignore`.
+fn left_out(attributes: &str) -> Vec<String> {
+    attributes
+        .lines()
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let path = words.next()?.strip_prefix('/')?;
+            words
+                .any(|w| w == "export-ignore")
+                .then(|| path.trim_end_matches('/').to_owned())
+        })
+        .collect()
+}
+
+/// Whether `path` is one of `folders` or below one.
+fn within(path: &str, folders: &[String]) -> bool {
+    folders.iter().any(|f| {
+        path.strip_prefix(f.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 /// Broken relative links and anchors of `docs` (path → text), as `file:line: …`. `tracked` is
-/// every tracked file of the repository.
-fn check_links(docs: &BTreeMap<String, String>, tracked: &[String]) -> Vec<String> {
+/// every tracked file of the repository, `left_out` the paths that are not in the public tree: a
+/// document that is there cannot link to them.
+fn check_links(docs: &BTreeMap<String, String>, tracked: &[String], left_out: &[String]) -> Vec<String> {
     let files: BTreeSet<&str> = tracked.iter().map(String::as_str).collect();
     let mut dirs: BTreeSet<String> = BTreeSet::from([String::new()]);
     for f in tracked {
@@ -427,6 +455,12 @@ fn check_links(docs: &BTreeMap<String, String>, tracked: &[String]) -> Vec<Strin
                     continue;
                 };
                 let resolved = resolved.trim_end_matches('/').to_owned();
+                if within(&resolved, left_out) && !within(file, left_out) {
+                    out.push(format!(
+                        "{file}:{n}: link `{target}` to a path left out of the public tree (.gitattributes): name it in code instead"
+                    ));
+                    continue;
+                }
                 let Some(key) = files.get(resolved.as_str()).copied() else {
                     if !dirs.contains(&resolved) {
                         out.push(format!(
@@ -678,7 +712,16 @@ fn check_gaps(gaps: &str, open: &str, done: &str) -> Vec<String> {
             ));
         }
     }
+    let mut once: BTreeMap<&str, usize> = BTreeMap::new();
     for (id, n, heading, _) in &closed {
+        // a merge that keeps both sides of a list of entries writes one of them twice
+        if let Some(first) = once.insert(id, *n)
+            && !heading.to_lowercase().contains("reopened")
+        {
+            out.push(format!(
+                "{GAPS_DONE}:{n}: a second entry for {id} (also line {first})"
+            ));
+        }
         let open_heading = open_entries.iter().find(|e| &e.0 == id).map(|e| e.2.as_str());
         let is_open = ids.contains_key(id.as_str()) || open_heading.is_some();
         let reopened = heading.to_lowercase().contains("reopened")
@@ -955,6 +998,9 @@ text
         let g = format!("{GAPS_SAMPLE}| G2 | P2 | b | again | [n](note.md) |\n");
         let p = check_gaps(&g, OPEN_SAMPLE, DONE_SAMPLE);
         assert!(p.iter().any(|p| p.contains("G2 appears twice")), "{p:?}");
+        let twice = "### G7. Closed\n\n### G7. Closed\n";
+        let p = check_gaps(GAPS_SAMPLE, OPEN_SAMPLE, twice);
+        assert!(p.iter().any(|p| p.contains("a second entry for G7")), "{p:?}");
     }
 
     #[test]
@@ -1037,7 +1083,7 @@ text
             ),
             ("src/lib.rs", ""),
         ]);
-        let p = check_links(&d, &t);
+        let p = check_links(&d, &t, &[]);
         assert_eq!(p.len(), 2, "{p:?}");
         assert!(
             p[0].starts_with("README.md:3: broken anchor `docs/a.md#part-three`"),
@@ -1047,6 +1093,23 @@ text
             p[1].starts_with("README.md:4: broken link `docs/missing.md`"),
             "{p:?}"
         );
+    }
+
+    #[test]
+    fn a_link_to_what_the_public_tree_leaves_out_is_reported() {
+        let (d, t) = docs(&[
+            (
+                "docs/a.md",
+                "[x](../oracles/x.md), `oracles/x.md`, [y](../oracles-public/y.md)\n",
+            ),
+            ("oracles/x.md", "[its neighbour](z.md)\n"),
+            ("oracles/z.md", ""),
+            ("oracles-public/y.md", ""),
+        ]);
+        let out = left_out("*.png binary\n# /docs export-ignore\n/oracles export-ignore\n/docs text\n");
+        let p = check_links(&d, &t, &out);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].starts_with("docs/a.md:1: link `../oracles/x.md`"), "{p:?}");
     }
 
     #[test]

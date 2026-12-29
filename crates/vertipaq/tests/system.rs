@@ -407,7 +407,7 @@ fn r_many_to_one_with_missing_keys_and_blank() {
     let r = build_relationship_index(&from, &to, &fr()).unwrap();
     let index = &r.table.columns[0];
     assert_eq!(index.values, [0, 0, 0, 4, 0, 2, 3, 1, 0]);
-    assert_eq!(r.index, [-1, -1, -1, 3, -1, 1, 2, 0, -1]);
+    assert_eq!(r.index(), [-1, -1, -1, 3, -1, 1, 2, 0, -1]);
     assert_eq!((index.width, r.unmatched, r.record_count()), (3, 2, 9));
     let files = r.table.encode(0).unwrap();
     assert_eq!(files.idf.len(), 16);
@@ -475,11 +475,11 @@ fn r_numbers_match_across_storage_types() {
         CellValue::DateTime(45_000.0),
     ];
     let r = build_relationship_index(&from, &to, &fr()).unwrap();
-    assert_eq!(r.index, [-1, -1, -1, 0, 1, 3]);
+    assert_eq!(r.index(), [-1, -1, -1, 0, 1, 3]);
     assert_eq!(r.unmatched, 0);
     // A blank key on the one side never matches a blank on the many side.
     let r = build_relationship_index(&[(2, CellValue::Null)], &[CellValue::Null], &fr()).unwrap();
-    assert_eq!(r.index, [-1, -1, -1]);
+    assert_eq!(r.index(), [-1, -1, -1]);
 }
 
 // ---------------------------------------------------------------------------------------------

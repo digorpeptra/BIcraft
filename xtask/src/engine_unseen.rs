@@ -2,7 +2,7 @@
 //! (docs/benchmarks.md, "Data nobody tuned for").
 //!
 //! The engine bench has one sales star, and most of the engine's fast paths were written while
-//! looking at it. Here a seed draws fourteen other models ([`models`]) and what the visuals of a
+//! looking at it. Here a seed draws seventeen other models ([`models`]) and what the visuals of a
 //! report ask of them ([`asks`]). Every query runs beside its like: the same kind of question,
 //! over about as many groups, on the sales star of the same size. A query that costs several
 //! times its like for each row read shows an edge of a fast path.
@@ -21,6 +21,12 @@
 
 #[path = "engine_unseen/asks.rs"]
 pub mod asks;
+#[path = "engine_unseen/compose.rs"]
+pub mod compose;
+#[path = "engine_unseen/forms.rs"]
+pub mod forms;
+#[path = "engine_unseen/ground.rs"]
+pub mod ground;
 #[path = "engine_unseen/models.rs"]
 pub mod models;
 #[path = "engine_unseen/profile.rs"]
@@ -42,11 +48,13 @@ use models::{KINDS, Model};
 
 const USAGE: &str = "\
 usage: cargo xtask engine-bench unseen <step> ARGS   (docs/benchmarks.md, Data nobody tuned for)
-  models [--seed S] [--rows N]                what the seed draws: tables, traits and queries
+  models [--seed S] [--rows N] [--questions composed]
+                                              what the seed draws: tables, traits and queries, or the
+                                              questions composed at random over them, with a text of SQL
   gen --kind K --out DIR [--seed S] [--rows N]
                                               one model's files, build.json and queries.json
   run --bin EXE --work DIR [--seed S] [--rows 1000000,10000000] [--threads 4,1] [--reps 5]
-      [--only K1,K2] [--timeout-ms 30000] [--keep]
+      [--only K1,K2] [--timeout-ms 30000] [--keep] [--questions composed]
                                               times every model, one JSON file each under
                                               DIR/<rows>; goes on where it stopped, so each build
                                               of the engine needs a DIR of its own
@@ -58,21 +66,27 @@ usage: cargo xtask engine-bench unseen <step> ARGS   (docs/benchmarks.md, Data n
   report --work DIR [--over 3] [--markdown FILE]
                                               each query beside its like on the sales star, the
                                               largest losses first (--over 0: every query)
-  answers [--seed S] [--rows 4000] [--models 14] [--seconds T] [--release]
+  answers [--seed S] [--rows 4000] [--models 17] [--seconds T] [--release] [--questions composed]
                                               every answer against the general evaluator, and the
                                               blank members against the rows (the engine's tests;
                                               T: longest for one reference answer)
+--questions composed: questions put together from pieces (oracles/open-bench/COMPOSED.md), whose like on the
+star is the plain sum by as many groups; without it, the drawn forms.
 Development seeds: DEVELOPMENT_SEEDS of engine_unseen.rs. Without --seed, `run` and `answers` draw a new one and print it.
 ";
 
 /// The seeds to look at while working on the engine (the last one judged it once). Any other one may
 /// judge it.
-pub const DEVELOPMENT_SEEDS: [u64; 49] = [
+pub const DEVELOPMENT_SEEDS: [u64; 102] = [
     1, 2, 3, 151_385, 317_678, 274_684, 330_565, 641_903, 660_947, 811_478, 905_317, 118_246, 701_925,
     113_828, 512_207, 738_451, 240_621, 879_968, 345_927, 633_465, 186_236, 319_122, 548_650, 364_044,
     346_234, 328_104, 338_753, 111_922, 195_618, 225_387, 391_180, 548_402, 911_849, 730_914, 288_467,
     777_123, 630_599, 298_291, 180_629, 797_632, 905_113, 460_277, 112_177, 393_848, 205_735, 4_417, 9_053,
-    180_561, 822_911,
+    180_561, 822_911, 846_372, 296_844, 539_795, 728_249, 433_327, 260_302, 640_381, 989_037, 377_379,
+    118_882, 996_507, 216_775, 866_712, 452_980, 72_275, 530_017, 111_600, 181_249, 173_792, 195_376,
+    609_665, 635_897, 682_947, 109_883, 970_794, 8_643, 760_894, 745_118, 542_212, 352_315, 596_664, 664_147,
+    152_594, 255_044, 709_909, 520_416, 679_332, 220_754, 363_231, 982_731, 473_991, 32_712, 798_987,
+    121_798, 459_516, 602_679, 803_545, 711_820, 35_627, 418_231, 185_183, 143_501, 110_939,
 ];
 
 /// Seconds after which a query is not run again, cold or warm.
@@ -87,7 +101,8 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     match a.first().copied() {
         Some("models") => {
             let seed = seed.unwrap_or_else(new_seed);
-            print!("{}", listing(seed, num(&a, "--rows")?.unwrap_or(ROWS)));
+            let composed = composed(&a)?;
+            print!("{}", listing(seed, num(&a, "--rows")?.unwrap_or(ROWS), composed));
             Ok(())
         }
         Some("gen") => {
@@ -122,6 +137,17 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         }
         Some("answers") => answers(&a, seed.unwrap_or_else(new_seed)),
         _ => Err(USAGE.to_string()),
+    }
+}
+
+/// Whether `--questions composed` asks for the composed questions.
+fn composed(a: &[&str]) -> Result<bool, String> {
+    match opt(a, "--questions") {
+        None => Ok(false),
+        Some("composed") => Ok(true),
+        Some(other) => Err(format!(
+            "--questions {other}: composed, or nothing for the drawn forms"
+        )),
     }
 }
 
@@ -163,6 +189,7 @@ fn star(rows: u64) -> View {
         ordered: piece.is_empty(),
         piece: Some(piece.to_string()).filter(|p| !p.is_empty()),
         blanks: false,
+        unique: false,
     };
     let days = crate::engine_bench::calendar_days() as u64;
     let day = |k: u64| {
@@ -196,10 +223,12 @@ fn star(rows: u64) -> View {
         product.clone(),
         store.clone(),
     ];
-    let measure = |column: &str, name: &str, middle: &str| Num {
+    let measure = |column: &str, name: &str, middle: &str, high: &str| Num {
         column: format!("'Ventes'[{column}]"),
         measure: Some(format!("[{name}]")),
         middle: middle.into(),
+        high: high.into(),
+        real: false,
     };
     View {
         fact: "'Ventes'".into(),
@@ -219,8 +248,13 @@ fn star(rows: u64) -> View {
             member: 0,
         }),
         by,
+        area: Some((customer.clone(), product.clone())),
+        roles: Vec::new(),
         ids: vec![customer, product, store],
-        nums: vec![measure("Montant", "CA", "1000"), measure("Quantite", "Qte", "5")],
+        nums: vec![
+            measure("Montant", "CA", "1000", "1990"),
+            measure("Quantite", "Qte", "5", "10"),
+        ],
         prices: vec!["'Produit'[PrixCatalogue]".into()],
         days: Some(Days {
             week: Field::default(),
@@ -250,7 +284,42 @@ fn listed(name: &str, views: &[View], seed: u64, star: &View) -> Vec<Value> {
     written.collect()
 }
 
-fn listing(seed: u64, rows: u64) -> String {
+/// The composed questions of a model as the bench runs them. Their like on the star is the plain sum by a column of
+/// about as many values as the first key: what the pieces cost beside the scan they cannot do without.
+fn composed_over(m: &Model, seed: u64, star: &View) -> Vec<Value> {
+    let (Ok(g), Some(v)) = (ground::ground(m), m.views.first()) else {
+        return Vec::new();
+    };
+    let drawn = compose::draw(m.kind, &g, seed, compose::QUESTIONS);
+    let written = drawn.iter().enumerate().filter_map(|(i, q)| {
+        let first = q.keys.first().and_then(|k| g.col(k.column()).ok());
+        let by = first.and_then(|c| v.by.iter().position(|f| f.name == c.dax));
+        let plain = asks::Ask {
+            by: by.into_iter().collect(),
+            ..asks::ask(&mut models::Rng::of(0, "like"), v, asks::Kind::By1)
+        };
+        Some(json!({
+            "id": format!("{} C{:02}", m.kind, i + 1),
+            "kind": compose::pieces(q, &g).join("; "),
+            "dax": compose::text(q, &g).ok()?,
+            "rows_read": g.rows,
+            "like": asks::text(&asks::like(&plain, v, star), star),
+            "sql": sql::composed::texts(q, &g, sql::Dialect::DuckDb).ok()?.all,
+        }))
+    });
+    written.collect()
+}
+
+/// The queries of a model: the composed ones, or those of the drawn forms.
+fn asked_of(m: &Model, seed: u64, star: &View, composed: bool) -> Vec<Value> {
+    if composed {
+        composed_over(m, seed, star)
+    } else {
+        listed(m.kind, &m.views, seed, star)
+    }
+}
+
+fn listing(seed: u64, rows: u64, composed: bool) -> String {
     let mut out = format!("seed {seed}, {rows} rows\n");
     let star = star(rows);
     for m in KINDS.iter().filter_map(|k| models::model(k, seed, rows)) {
@@ -258,14 +327,14 @@ fn listing(seed: u64, rows: u64) -> String {
         for t in &m.tables {
             let _ = writeln!(out, "  {} rows, {} columns: {}", t.rows, t.columns.len(), t.name);
         }
-        for q in listed(m.kind, &m.views, seed, &star) {
+        for q in asked_of(&m, seed, &star, composed) {
             let _ = writeln!(
                 out,
                 "  {} ({})\n      {}\n      {}",
                 str_of(&q, "id"),
                 str_of(&q, "kind"),
                 str_of(&q, "dax"),
-                str_of(&q, "like")
+                q["sql"][0].as_str().unwrap_or(str_of(&q, "like"))
             );
         }
     }
@@ -301,6 +370,7 @@ struct Plan {
     only: Vec<String>,
     timeout: u64,
     keep: bool,
+    composed: bool,
 }
 
 impl Plan {
@@ -329,6 +399,7 @@ impl Plan {
             only,
             timeout: num(a, "--timeout-ms")?.unwrap_or(30_000),
             keep: a.contains(&"--keep"),
+            composed: composed(a)?,
         })
     }
 }
@@ -352,12 +423,18 @@ pub(crate) fn build(bin: &Path, dir: &Path) -> Result<f64, String> {
         ));
     }
     let took = start.elapsed().as_secs_f64();
+    drop_csv(dir)?;
+    Ok(took)
+}
+
+/// Removes a model's CSV files: what was made from them stays.
+pub(crate) fn drop_csv(dir: &Path) -> Result<(), String> {
     for f in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
         if f.path().extension().is_some_and(|e| e == "csv") {
             std::fs::remove_file(f.path()).map_err(|e| e.to_string())?;
         }
     }
-    Ok(took)
+    Ok(())
 }
 
 fn run(plan: &Plan) -> Result<(), String> {
@@ -379,7 +456,7 @@ fn run(plan: &Plan) -> Result<(), String> {
                     .and_then(Value::as_array);
                 known.is_some_and(|all| all.iter().any(|k| k.get("dax") == q.get("dax")))
             };
-            let mut asked = listed(kind, &m.views, plan.seed, &star(rows));
+            let mut asked = asked_of(&m, plan.seed, &star(rows), plan.composed);
             asked.retain(|q| !timed(q));
             if asked.is_empty() {
                 continue;
@@ -857,7 +934,10 @@ fn by_question(md: &mut String, all: &[Line]) {
     let most = all.iter().map(threads).max().unwrap_or(0);
     let mut kinds: BTreeMap<(u64, &str), Vec<&Line>> = BTreeMap::new();
     for l in all.iter().filter(|l| threads(l) == most) {
-        kinds.entry((l.rows, &l.kind)).or_default().push(l);
+        // (a composed question counts under each of its pieces)
+        for kind in l.kind.split("; ") {
+            kinds.entry((l.rows, kind)).or_default().push(l);
+        }
     }
     let _ = writeln!(
         md,
@@ -927,6 +1007,7 @@ fn answers(a: &[&str], seed: u64) -> Result<(), String> {
     c.env("BICRAFT_UNSEEN_ROWS", value("--rows", 4_000)?);
     c.env("BICRAFT_UNSEEN_MODELS", value("--models", KINDS.len() as u64)?);
     c.env("BICRAFT_UNSEEN_SECONDS", value("--seconds", 60)?);
+    c.env("BICRAFT_UNSEEN_COMPOSED", u8::from(composed(a)?).to_string());
     crate::run(
         c,
         &format!("cargo test -p bicraft-engine {ANSWERS} (seed {seed})"),
@@ -984,7 +1065,66 @@ mod tests {
             column(&|_, c| matches!(c.words, Words::Real { down, .. } if down >= 1e6));
             column(&|_, c| matches!(c.words, Words::Moment { .. }));
             column(&|_, c| matches!(c.words, Words::Day { weekdays: true, .. }));
+            // what real data has (REAL.md)
+            column(&|t, c| c.grows.is_some_and(|h| h.len > 0) && t.rows == 100_000);
+            column(&|t, c| matches!(c.words, Words::Real { .. }) && c.card * 6 >= t.rows);
+            column(&|_, c| matches!(c.codes, Codes::Within(..)) && c.odd.is_some());
+            column(&|_, c| c.blanks_by.is_some());
+            column(&|_, c| c.blanks == 998);
+            column(&|t, c| {
+                c.usage == Use::Key
+                    && matches!(c.codes, Codes::Sparse(_) | Codes::Sorted)
+                    && t.rows == 100_000
+            });
+            model(&|m| !m.marks.is_empty());
         }
+    }
+
+    /// The rows of a register grow in number with the years and nearly none falls in one of them; the values of
+    /// a reading depend on what it measures, and its blanks on its source.
+    #[test]
+    fn the_rows_have_what_the_real_ones_showed() {
+        let of = |kind: &str, table: &str, column: &str| {
+            let m = models::model(kind, 7, 40_000).unwrap();
+            let t = m.tables.into_iter().find(|t| t.name == table).unwrap();
+            let at = t.columns.iter().position(|c| c.name == column).unwrap();
+            let rows = (0..t.rows).map(|k| {
+                let mut line = String::new();
+                t.write_row(k, &mut line);
+                line.split(',').map(str::to_string).collect::<Vec<String>>()
+            });
+            (rows.collect::<Vec<_>>(), at)
+        };
+        let mut years: BTreeMap<String, usize> = BTreeMap::new();
+        let (rows, day) = of("captures", "Captures", "Taken on");
+        for r in &rows {
+            *years.entry(r[day][..4].to_string()).or_default() += 1;
+        }
+        let n: Vec<usize> = years.values().copied().collect();
+        assert!((29..=51).contains(&n.len()), "{years:?}");
+        let (early, late) = (&n[..5], &n[n.len() - 6..n.len() - 1]);
+        assert!(2 * early.iter().sum::<usize>() < late.iter().sum(), "{years:?}");
+        let (rows, value) = of("gauges", "Observations", "Reading");
+        let mut ranges: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
+        for r in rows.iter().filter(|r| r[value] != "-9999") {
+            let x: i64 = r[value].parse().unwrap();
+            let e = ranges.entry(&r[2]).or_insert((x, x));
+            *e = (e.0.min(x), e.1.max(x));
+        }
+        let mut all: Vec<(i64, i64)> = ranges.into_values().collect();
+        all.sort_unstable();
+        assert!(
+            all.len() > 20 && all.windows(2).all(|w| w[0].1 < w[1].0),
+            "{all:?}"
+        );
+        let (rows, hour) = of("gauges", "Observations", "Hour");
+        let mut blanks: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        for r in &rows {
+            let e = blanks.entry(&r[5]).or_default();
+            *e = (e.0 + usize::from(r[hour].is_empty()), e.1 + 1);
+        }
+        assert!(blanks.values().any(|b| b.0 == b.1), "{blanks:?}");
+        assert!(blanks.values().any(|b| b.0 == 0), "{blanks:?}");
     }
 
     #[test]

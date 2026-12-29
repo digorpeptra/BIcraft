@@ -143,7 +143,7 @@ fn reals_micro() {
     };
     let rows = env("BICRAFT_MICRO_ROWS", 2_000_000);
     let mut x = 77u64;
-    for card in [1_000u64, 1 << 20] {
+    for card in [1_000u64, 9_000, 1 << 20] {
         let nums: Vec<Option<f64>> = (0..card)
             .map(|c| (c > 0).then(|| (random(&mut x) % 100_000_000) as f64 / 100.0))
             .collect();
@@ -154,8 +154,13 @@ fn reals_micro() {
             ("by code", RealValues::of_codes(grid, &nums)),
             ("by row", RealValues::of_rows(grid, &nums, col).unwrap()),
         ];
-        for groups in [1u64, 10, 1_000, 200_000, 1_000_000] {
-            let by: Vec<u32> = (0..rows).map(|_| (random(&mut x) % groups) as u32).collect();
+        for groups in [1u64, 10, 60, 1_000, 200_000, 1_000_000] {
+            // (sixty groups, one of which has nearly all the rows)
+            let mut of = |g: u64| match (g, random(&mut x)) {
+                (60, r) if !r.is_multiple_of(20) => 0,
+                (g, r) => (r / 20 % g) as u32,
+            };
+            let by: Vec<u32> = (0..rows).map(|_| of(groups)).collect();
             let key = match groups {
                 1 => Key::single(),
                 _ => Key::new(vec![KeyPart {
@@ -165,18 +170,29 @@ fn reals_micro() {
                 }])
                 .unwrap(),
             };
-            for (way, values) in &ways {
+            let some: Vec<u32> = (0..rows).map(|_| (random(&mut x) % 23) as u32).collect();
+            let kept: Vec<bool> = (0..23).map(|k| k >= 14).collect();
+            let part = Selection {
+                preds: vec![Pred {
+                    codes: Col::Plain(&some),
+                    allowed: &kept,
+                }],
+                ..Selection::all(rows)
+            };
+            let all = Selection::all(rows);
+            let asked = ways
+                .iter()
+                .flat_map(|w| [(w, (&all, "all")), (w, (&part, "a part"))]);
+            for ((way, values), (sel, of)) in asked {
                 let best = (0..5)
                     .map(|_| {
                         let t = std::time::Instant::now();
-                        std::hint::black_box(
-                            real_sums(&Selection::all(rows), &key, col, values, usize::MAX, None).unwrap(),
-                        );
+                        std::hint::black_box(real_sums(sel, &key, col, values, usize::MAX, None).unwrap());
                         t.elapsed().as_secs_f64()
                     })
                     .fold(f64::MAX, f64::min);
                 println!(
-                    "{card} values, {groups} groups, {way}: {:.2} ms, {:.2} ns a row",
+                    "{card} values, {groups} groups, {way}, {of}: {:.2} ms, {:.2} ns a row",
                     best * 1e3,
                     best * 1e9 / rows as f64
                 );

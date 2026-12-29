@@ -343,6 +343,28 @@ fn the_formula_guard_keeps_texts_exactly() {
     assert_eq!(c["caption"], "=2+2");
 }
 
+/// A workbook's cell does not hold every text: the export says so, and the import keeps the whole one.
+#[test]
+fn a_text_longer_than_a_cell_is_told_and_kept() {
+    let tmp = TempDir::new("engine-translations-io-long");
+    let mut s = session();
+    run(
+        &mut s,
+        "translation.set",
+        json!({"culture": "fr-FR", "object": {"table": "Sales"}, "property": "description", "value": "é".repeat(32_768)}),
+    );
+    let want = list(&mut s);
+    let path = tmp.path().join("t.xlsx");
+    let out = export(&mut s, &path, json!({}));
+    assert!(
+        out["warnings"][0].as_str().is_some_and(|w| w.contains("cut")),
+        "{out}"
+    );
+    let r = run(&mut s, "translations.import", json!({"path": path}));
+    assert_eq!(r["changed"], 0);
+    assert_eq!(list(&mut s), want);
+}
+
 #[test]
 fn quotes_and_line_breaks_round_trip() {
     let tmp = TempDir::new("engine-translations-io-quotes");

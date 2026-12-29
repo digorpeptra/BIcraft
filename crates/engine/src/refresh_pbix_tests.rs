@@ -1177,3 +1177,91 @@ fn tables_that_do_not_fit_together_load_one_after_the_other() {
     assert_eq!(out["tables"].as_array().unwrap().len(), 2, "{out}");
     assert!(stats.peak <= limit * 5 / 4, "{stats:?}");
 }
+
+/// The large files of a save and of a refresh wait in a temporary file, not in memory: the tables are stored as they are
+/// when it cannot be made, in less memory, and nothing stays of it. Who listens is told of each step.
+#[test]
+fn large_files_wait_on_the_disk_and_each_step_is_told() {
+    use crate::Writing;
+    use crate::preview::memory::TEST_SPILL_DIR;
+    use crate::write_memory::SET_ASIDE;
+
+    const ROWS: usize = 150_000;
+    let dir = TempDir::new("pbix-aside");
+    let (data, waits) = (dir.join("data"), dir.join("waits"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&waits).unwrap();
+    let csv = data.join("lines.csv");
+    let write = |k: usize| {
+        let mut s = String::from("Id,Name,Amount\n");
+        for i in 0..ROWS {
+            s.push_str(&format!("{i},name {},{}\n", i * k, i * 7919 % 100_003));
+        }
+        std::fs::write(&csv, s).unwrap();
+    };
+    let m = format!(
+        "let Source = Csv.Document(File.Contents(\"{}\"), [Delimiter=\",\", Encoding=65001]), \
+         Promoted = Table.PromoteHeaders(Source, [PromoteAllScalars=true]), \
+         Typed = Table.TransformColumnTypes(Promoted, {{{{\"Id\", Int64.Type}}, {{\"Name\", type text}}, {{\"Amount\", Int64.Type}}}}) in Typed",
+        escape(&csv)
+    );
+    // the files of the table after a save and after a refresh, and the most memory each reserved
+    let made = |to: &Path, name: &str| {
+        TEST_SPILL_DIR.with(|d| *d.borrow_mut() = Some(to.to_path_buf()));
+        let path = dir.join(name);
+        let steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut out = Vec::new();
+        write(1);
+        for command in ["file.save_as", "model.refresh"] {
+            let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+            pool.set_limit(Some(1 << 30));
+            let mut s = Session::new();
+            let params = if command == "file.save_as" {
+                run(&mut s, "model.new", json!({"name": "Lines"}));
+                let import = json!({"name": "Lines", "m": m, "data_root": data});
+                run(&mut s, "table.import", import);
+                // a file to save into, whose table is then replaced
+                run(&mut s, "file.save_as", json!({"path": path}));
+                write(3);
+                run(
+                    &mut s,
+                    "partition.set",
+                    json!({"table": "Lines", "expression": format!("{m} ")}),
+                );
+                json!({"path": path, "overwrite": true})
+            } else {
+                write(5);
+                run(&mut s, "file.open", json!({"path": path, "data_root": data}));
+                json!({})
+            };
+            s.preview.set_memory_pool(pool);
+            let told = std::sync::Arc::clone(&steps);
+            s.set_writing(move |now| {
+                told.lock().unwrap().push(match now {
+                    Writing::Loading(t) => format!("loading {t}"),
+                    Writing::Table(t, rows) => format!("writing {t} {rows}"),
+                    Writing::File => "file".to_string(),
+                });
+            });
+            SET_ASIDE.with(|b| b.set(0));
+            run(&mut s, command, params);
+            let on_disk = SET_ASIDE.with(std::cell::Cell::get);
+            assert_eq!(on_disk > 0, *to == waits, "{command}: {on_disk} bytes");
+            out.push((table_files(&path, "Lines"), pool.stats().peak));
+            let steps = std::mem::take(&mut *steps.lock().unwrap());
+            assert_eq!(
+                steps,
+                ["loading Lines", &format!("writing Lines {ROWS}"), "file"],
+                "{command}"
+            );
+        }
+        TEST_SPILL_DIR.with(|d| *d.borrow_mut() = None);
+        out
+    };
+    let (aside, held) = (made(&waits, "aside.pbix"), made(&dir.join("none"), "held.pbix"));
+    for ((files, peak), (same, more)) in aside.iter().zip(&held) {
+        assert!(files == same && !files.is_empty());
+        assert!(peak < more, "{peak} beside {more}");
+    }
+    assert_eq!(std::fs::read_dir(&waits).unwrap().count(), 0);
+}

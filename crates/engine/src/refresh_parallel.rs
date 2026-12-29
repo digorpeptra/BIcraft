@@ -116,19 +116,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(20);
 
 /// Runs `f` on each job, at most `width` at once (the calling thread is one of them), and gives
 /// the results in the jobs' order. A job whose `f` panics gives an error.
-pub(crate) fn run<J: Sync, R: Send>(
-    width: usize,
-    jobs: &[J],
-    f: impl Fn(&J) -> Result<R, String> + Sync,
-) -> Vec<Result<R, String>> {
-    let within = Within {
-        room: &|| true,
-        refused: &|_| false,
-    };
-    run_within(width, jobs, f, &within)
-}
-
-/// [`run`] in the memory there is: a job starts beside others only while there is room, and one
+///
+/// In the memory there is: a job starts beside others only while there is room, and one
 /// refused memory that others shared runs again, by itself, once they are done; the jobs left then
 /// run one at a time. A job refused with nothing beside it is refused.
 pub(crate) fn run_within<J: Sync, R: Send>(
@@ -221,6 +210,19 @@ pub(crate) fn run_within<J: Sync, R: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`run_within`] with room for every job.
+    fn run<J: Sync, R: Send>(
+        width: usize,
+        jobs: &[J],
+        f: impl Fn(&J) -> Result<R, String> + Sync,
+    ) -> Vec<Result<R, String>> {
+        let within = Within {
+            room: &|| true,
+            refused: &|_| false,
+        };
+        run_within(width, jobs, f, &within)
+    }
 
     /// Results come back in the jobs' order whatever finishes first, and a panic is that job's
     /// error only.

@@ -4,6 +4,9 @@
 #[path = "../../../testsupport/fake_databricks.rs"]
 mod fake_databricks;
 
+#[path = "statement_api/arrow.rs"]
+mod arrow;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -526,12 +529,13 @@ fn external_links_are_fetched_without_the_token() {
     assert_eq!(t.row_count(), 3);
     let reqs = server.requests();
     let ext: Vec<_> = reqs.iter().filter(|r| r.path.starts_with("/ext/")).collect();
-    assert!(ext.len() >= 3, "{reqs:?}");
+    // the rows' two chunks (the listing comes in its answer)
+    assert_eq!(ext.len(), 2, "{reqs:?}");
     for r in ext {
         assert_eq!(r.header("authorization"), None);
         assert_eq!(r.header("x-ms-blob-type"), Some("BlockBlob"));
     }
-    let post = reqs.iter().find(|r| r.method == "POST").unwrap().json();
+    let post = reqs.iter().rfind(|r| r.method == "POST").unwrap().json();
     assert_eq!(post["disposition"], "EXTERNAL_LINKS");
 }
 

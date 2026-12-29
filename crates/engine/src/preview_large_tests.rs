@@ -386,6 +386,7 @@ fn a_visual_refused_past_the_rows_held_says_so() {
 /// is drawn there wherever the reader scrolled past it.
 #[test]
 fn a_table_past_the_evaluators_is_read_up_to_the_rows_written() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = model(60_000);
     let page = s.report.as_ref().unwrap().pages[0].name.clone();
     run(
@@ -436,6 +437,69 @@ fn a_table_past_the_evaluators_is_read_up_to_the_rows_written() {
     );
 }
 
+/// A table of more groups than are evaluated at once gives each of its windows, and its rows are listed once for
+/// each evaluation, not again for each way tried (G1068: ten million were listed four times, then the time of a visual was over
+/// and the window was empty).
+#[test]
+fn a_window_of_too_many_groups_lists_them_once() {
+    use super::general::storage::LISTINGS;
+    let mut s = model(12_000);
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    run(
+        &mut s,
+        "page.rename",
+        json!({"page": page, "display_name": "Main"}),
+    );
+    const FIELDS: [(&str, &str); 3] = [
+        ("Values", "Sales[Region]"),
+        ("Values", "Sales[Id]"),
+        ("Values", "[Units]"),
+    ];
+    let v = made(&mut s, &case("tableEx", &FIELDS, vec![]));
+    // the second is past the rows held of a table of too many: it is evaluated on its own, after them
+    for (offset, evaluated) in [(0, 1), (5_000, 2)] {
+        let whole = window(&mut s, &v, offset, 100);
+        super::set_export_caps(Some(1_000), None);
+        run(&mut s, "dax.clear_cache", json!({}));
+        let before = LISTINGS.with(std::cell::Cell::get);
+        let capped = window(&mut s, &v, offset, 100);
+        let listed = LISTINGS.with(std::cell::Cell::get) - before;
+        super::set_export_caps(None, None);
+        assert_eq!(whole["rows"].as_array().map(Vec::len), Some(100), "{whole}");
+        assert_eq!(whole["rows"], capped["rows"], "from {offset}");
+        assert!(capped.get("stopped_after_s").is_none(), "{capped}");
+        assert_eq!(listed, evaluated, "from {offset}");
+    }
+}
+
+/// The first rows of a table by several columns of many values are made where a grouping of every row has no room
+/// (G1068: thirty million rows under 2 GB): only their own rows are added up.
+#[test]
+fn the_first_rows_of_many_groups_are_made_where_all_of_them_do_not_fit() {
+    let mut s = model(12_000);
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    run(
+        &mut s,
+        "page.rename",
+        json!({"page": page, "display_name": "Main"}),
+    );
+    const FIELDS: [(&str, &str); 3] = [
+        ("Values", "Sales[Id]"),
+        ("Values", "Sales[Region]"),
+        ("Values", "[Units]"),
+    ];
+    let v = made(&mut s, &case("tableEx", &FIELDS, vec![]));
+    let whole = window(&mut s, &v, 0, 100);
+    super::set_export_caps(Some(1_000), None);
+    for kb in [768, 1_024, 4_096] {
+        run(&mut s, "dax.clear_cache", json!({}));
+        run(&mut s, "dax.memory", json!({"query_budget": format!("{kb}K")}));
+        let d = window(&mut s, &v, 0, 100);
+        assert_eq!(d["rows"], whole["rows"], "{kb} KB: {}", d["reason"]);
+    }
+    super::set_export_caps(None, None);
+}
+
 /// A matrix window's subtotals keep the dynamic formats of their own rows: the first row of a window
 /// is not the first of the result.
 #[test]
@@ -484,5 +548,235 @@ fn a_matrix_windows_subtotals_keep_their_own_formats() {
             want(&leaves),
             "columns {columns}: {leaves:?}"
         );
+    }
+}
+
+/// With questions evaluated by blocks, whatever a visual shows is as without: its values, its formats, what its filters
+/// by a measure and its first N keep, its calculations, the first rows of a long list; and none of it asks the evaluator.
+#[test]
+fn nothing_a_visual_shows_asks_the_evaluator_by_blocks() {
+    let top = |of: &str, n: u32, by: &str| ("visual.filter", json!({"field": of, "top": n, "by": by}));
+    let mut all = cases();
+    let table: &[_] = &[
+        ("Values", "Sales[Key]"),
+        ("Values", "[Units]"),
+        ("Values", "[Marked]"),
+    ];
+    all.push(case("tableEx", table, vec![top("Sales[Key]", 40, "[Total]")]));
+    all.push(case(
+        "tableEx",
+        table,
+        vec![top("Sales[Region]", 2, "Sum(Sales[Qty])")],
+    ));
+    all.push(case(
+        "tableEx",
+        table,
+        vec![(
+            "visual.filter",
+            json!({"field": "[Total]", "op": ">", "value": 60}),
+        )],
+    ));
+    all.push(case(
+        "card",
+        &[("Values", "[Marked]")],
+        vec![top("Product[Category]", 2, "[Units]")],
+    ));
+    all.push(case(
+        "tableEx",
+        table,
+        vec![(
+            "visual.set_sort",
+            json!({"field": "[Marked]", "direction": "desc"}),
+        )],
+    ));
+    all.push(case(
+        "pivotTable",
+        &[
+            ("Rows", "Sales[Region]"),
+            ("Columns", "Product[Category]"),
+            ("Values", "[Coded]"),
+            ("Values", "[Middle]"),
+        ],
+        vec![],
+    ));
+    // (the format of its cells reads their context; an expression no other way answers over many cells)
+    let coded = r##"IF(COUNTROWS(Sales) > 60, "0.0", FORMAT(SELECTEDMEASURE(), "0") & """ of """)"##;
+    let more = |s: &mut Session| {
+        for (id, p) in [
+            (
+                "measure.add",
+                json!({"table": "Sales", "name": "Coded", "expression": "SUM(Sales[Qty])"}),
+            ),
+            (
+                "measure.set",
+                json!({"name": "Coded", "format_string_definition": coded}),
+            ),
+            (
+                "measure.add",
+                json!({"table": "Sales", "name": "Middle",
+                       "expression": "MEDIANX(FILTER(VALUES(Sales[Id]), [Units] > 2), [Total])"}),
+            ),
+        ] {
+            run(s, id, p);
+        }
+    };
+    let read = |c: &Case| -> Vec<Value> {
+        let mut s = sales();
+        more(&mut s);
+        let v = made(&mut s, c);
+        let out = [(0, 40), (990, 60), (2_980, 50)].map(|(offset, limit)| window(&mut s, &v, offset, limit));
+        out.into()
+    };
+    let mut other = Vec::new();
+    for (k, c) in all.iter().enumerate() {
+        let before = read(c);
+        super::general::entered::met();
+        let (now, _) = super::general::batch::by_plan(|| read(c));
+        let asked = super::general::entered::met();
+        if before != now {
+            let at = before.iter().zip(&now).find(|(a, b)| a != b);
+            other.push(format!("{k} {}: {at:?}", c.kind));
+        }
+        if !asked.is_empty() {
+            other.push(format!("{k} {}: asked from {asked:?}", c.kind));
+        }
+    }
+    assert!(other.is_empty(), "{}", other.join("\n"));
+}
+
+/// With questions evaluated by blocks, nothing else that evaluates DAX asks the evaluator either: a query's order by an
+/// expression and where it starts, its own tables and columns, filters of every shape, calculated tables and columns, the
+/// rows of the Data view, the filters of roles, an export past what is evaluated at once. The answers are the same.
+#[test]
+fn nothing_the_product_evaluates_asks_the_evaluator_by_blocks() {
+    let ordered = "EVALUATE SUMMARIZECOLUMNS(Sales[Region], Product[Category], \"u\", [Units]) \
+                   ORDER BY [u] * 2 + LEN(Sales[Region]), Product[Category] & \"x\" DESC";
+    let queries = [
+        ordered.to_string(),
+        format!("{ordered} START AT 700"),
+        "EVALUATE TOPN(5, VALUES(Sales[Id]), Sales[Id]) ORDER BY MOD(Sales[Id], 7), Sales[Id]".into(),
+        "EVALUATE VALUES(Sales[Region]) ORDER BY [Units]".into(),
+        "DEFINE VAR some = TREATAS({\"R1\", \"R2\"}, Sales[Region]) VAR few = FILTER(KEEPFILTERS(VALUES(Sales[Qty])), Sales[Qty] > 3) \
+         TABLE T = SELECTCOLUMNS(Product, \"p\", Product[Product]) COLUMN T[l] = LEN(T[p]) \
+         EVALUATE SUMMARIZECOLUMNS(Product[Category], some, few, \"u\", [Units]) EVALUATE T ORDER BY T[l] + 1, [p]"
+            .into(),
+        "EVALUATE ROW(\"a\", CALCULATE([Units], Sales[Qty] IN {1, 2}, KEEPFILTERS(Sales[Region] <> \"R3\")), \
+         \"b\", CALCULATE([Units], ALL(Sales[Qty]), Sales[Qty] > 2 && Sales[Qty] < 7 || Sales[Qty] = 9), \
+         \"c\", CALCULATE([Units], FILTER(ALL(Sales[Qty], Sales[Region]), Sales[Qty] > 5 || Sales[Region] = \"R1\")), \
+         \"d\", CALCULATE([Units], ALLEXCEPT(Sales, Sales[Qty]), CROSSJOIN({1}, TREATAS({3, 4}, Sales[Qty]))), \
+         \"e\", CALCULATE([Units], SEARCH(\"1\", Sales[Product], 1, 0) > 0, ISBLANK(Sales[Region])), \
+         \"f\", COUNTROWS(ALL(Sales)), \"g\", COUNTROWS(ALLNOBLANKROW(Product[Category])), \
+         \"h\", CONCATENATEX({(2, \"b\"), (1, \"a\")}, [Value2], \"-\", [Value1]))"
+            .into(),
+        // functions without a kernel, of values and of constants
+        "EVALUATE ADDCOLUMNS(VALUES(Sales[Qty]), \"a\", NORM.DIST(Sales[Qty], 4, 2, TRUE()), \"b\", PMT(0.01, Sales[Qty] + 1, 100), \
+         \"c\", COMBIN(10, Sales[Qty]), \"d\", PATHITEM(\"a|b|c\", Sales[Qty]), \"e\", IFERROR(FACT(Sales[Qty] - 5), -1), \
+         \"f\", YEARFRAC(DATE(2024, 1, 1), DATE(2024, Sales[Qty], 1)), \"g\", FIXED(Sales[Qty] / 3, 1), \
+         \"h\", ISAFTER(Sales[Qty], 4, ASC, 1, 2, DESC), \"i\", CONVERT(Sales[Qty], STRING) & GCD(12, 18))"
+            .into(),
+    ];
+    let steps = |s: &mut Session| {
+        let more = [
+            (
+                "table.add",
+                json!({"name": "Made", "partition": {"source_type": "calculated", "expression":
+                "ADDCOLUMNS(FILTER(ALL(Sales[Region], Sales[Qty]), Sales[Qty] > 2), \"u\", [Units], \"n\", RANKX(ALL(Sales[Region]), [Units]))"}}),
+            ),
+            (
+                "column.add",
+                json!({"table": "Sales", "name": "Band", "data_type": "string",
+                "expression": "IF(Sales[Qty] > AVERAGE(Sales[Qty]), \"high\", \"low\") & RELATED(Product[Category])"}),
+            ),
+            ("role.add", json!({"name": "Some"})),
+            (
+                "role.set_filter",
+                json!({"role": "Some", "table": "Sales",
+                "filter_expression": "Sales[Qty] > 2 && LEFT(Sales[Region], 1) = \"R\" && RELATED(Product[Category]) <> \"C1\""}),
+            ),
+        ];
+        for (id, p) in more {
+            run(s, id, p);
+        }
+    };
+    let read = || -> Vec<(String, Value)> {
+        let mut s = sales();
+        steps(&mut s);
+        let mut out = Vec::new();
+        let mut ask = |s: &mut Session, id: &str, p: Value| {
+            let mut v = s.execute(id, &p).unwrap_or_else(|e| json!({"error": e}));
+            if let Some(o) = v.as_object_mut() {
+                o.remove("elapsed_ms");
+            }
+            out.push((format!("{id} {p}"), v));
+        };
+        for table in ["Made", "Sales"] {
+            ask(&mut s, "table.rows", json!({"table": table, "limit": 60}));
+        }
+        for role in [false, true] {
+            if role {
+                run(
+                    &mut s,
+                    "view.interact",
+                    json!({"action": "view_as", "roles": ["Some"]}),
+                );
+            }
+            for q in &queries {
+                ask(&mut s, "dax.evaluate", json!({"query": q}));
+            }
+        }
+        out
+    };
+    let before = read();
+    super::general::entered::met();
+    let (now, _) = super::general::batch::by_plan(read);
+    let asked = super::general::entered::met();
+    for ((q, a), (_, b)) in before.iter().zip(&now) {
+        assert!(a.get("error").is_none(), "{q}: {a}");
+        assert_eq!(a, b, "{q}");
+    }
+    assert!(asked.is_empty(), "{asked:#?}");
+}
+
+/// By blocks, the rows of a list over columns of several tables past the caps are those of the whole result, and are found
+/// among the combinations the facts hold: every crossing of a sale with every product was evaluated in turn, so that a
+/// table of 10 million rows stopped at its 1,736th and its export at two minutes.
+#[test]
+fn a_list_over_several_tables_past_the_caps_reads_the_combinations_its_rows_hold() {
+    let list: &[(&str, &str)] = &[
+        ("Values", "Sales[Id]"),
+        ("Values", "Product[Product]"),
+        ("Values", "Product[Category]"),
+        ("Values", "[Units]"),
+    ];
+    let sorted = |field: &str, direction: &str| {
+        vec![("visual.set_sort", json!({"field": field, "direction": direction}))]
+    };
+    let kept = json!({"field": "Product[Category]", "not_in": ["C1"]});
+    let all = [
+        case("tableEx", list, vec![]),
+        case("tableEx", list, sorted("Product[Product]", "desc")),
+        case("tableEx", list, vec![("visual.filter", kept)]),
+    ];
+    for (i, c) in all.iter().enumerate() {
+        let read = |capped: bool| {
+            let mut s = sales();
+            let v = made(&mut s, c);
+            super::set_export_caps(capped.then_some(1), None);
+            let windows = [(0, 40), (990, 60), (1_500, 50)].map(|(from, n)| window(&mut s, &v, from, n));
+            super::set_export_caps(None, None);
+            windows.map(|w| w["rows"].clone())
+        };
+        let (whole, _) = super::general::batch::by_plan(|| read(false));
+        assert!(
+            whole
+                .iter()
+                .all(|rows| rows.as_array().is_some_and(|r| r.len() >= 40)),
+            "{i}: {whole:?}"
+        );
+        super::general::first::ASKED.with(|n| n.set(0));
+        let (first, _) = super::general::batch::by_plan(|| read(true));
+        assert_eq!(first, whole, "{i}");
+        let asked = super::general::first::ASKED.with(std::cell::Cell::get);
+        assert!((1..=ROWS * 3).contains(&asked), "{i}: {asked} combinations asked");
     }
 }

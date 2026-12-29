@@ -45,7 +45,8 @@ const MAX_TEXT: usize = (1 << 24) - 1;
 
 /// The bits of a text of `len` bytes at `at`; `None` when they do not fit.
 pub(crate) fn span(at: usize, len: usize) -> Option<u64> {
-    (len <= MAX_TEXT && at < (1 << 40)).then_some(((at as u64) << 24) | len as u64)
+    let at = at as u64;
+    (len <= MAX_TEXT && at < (1 << 40)).then_some((at << 24) | len as u64)
 }
 
 /// `bits` of a text whose buffer moved `by` bytes further.

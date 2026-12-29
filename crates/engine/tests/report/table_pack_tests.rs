@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use bicraft_engine::Session;
-use bicraft_engine::chart_pack::{find, install, package_bytes};
+use bicraft_engine::chart_pack::{capabilities, find, install, package_bytes};
 use bicraft_engine::table_pack::layout_script;
 use bicraft_render::chart_pack;
 use serde_json::{Map, Value, json};
@@ -724,9 +724,15 @@ fn the_rust_layouts_match_the_golden_file() {
     same(&Value::Object(got.clone()), &want, "golden").unwrap();
     for (name, v) in &got {
         let n = v["prims"].as_array().unwrap().len() as u64;
+        // (no word has room in 12 x 12 px)
+        assert!(
+            n > 0 || name == "empty_card_tiny",
+            "{name}: an empty box without a word"
+        );
         assert_eq!(
             crate::chart_pack_tests::draws_nothing(&v["prims"]),
-            name.starts_with("empty"),
+            // (one low enough for its headers alone says that it has no room)
+            name.starts_with("empty") || name == "matrix_low",
             "{name}: {n} primitives"
         );
         // every hit names drawn primitives
@@ -1216,6 +1222,10 @@ var hc = matrix({}, "en-US", true); r.contrast = hc.svg().all("text")[0].attrs.f
 var own = make("de-DE"), dv = view(); dv.matrix.rows.root.children[2].values[1].objects = { general: { formatString: "#,0.0 'mixed'" } };
 own.v = V.create({ element: own.el, host: own.host }); own.el.children.shift(); own.update(dv, 480, 240);
 r.own = own.texts().slice(-3); fire(key(own, "cell|1|=total"), "mousemove"); r.own_tip = own.host.items[own.host.items.length - 1].value;
+// no column field: the columns' one level is the measure's own, a node without a value (seen in Desktop, G984)
+var alone = view(); alone.matrix.columns = { levels: [{ sources: [Object.assign({ isMeasure: true }, alone.matrix.valueSources[0])] }], root: { children: [{ level: 0 }] } };
+alone.matrix.rows.root.children = [{ level: 0, value: "South", identity: {}, values: cells([15]) }];
+r.alone = make("en-US").update(alone, 480, 240).texts();
 r.cards = matrix({}, "fr-FR").cards().map(function (c) { return [c.uid, c.displayName]; });
 hostile(make("en-US"), view());
 "##,
@@ -1228,12 +1238,23 @@ hostile(make("en-US"), view());
         "buttons": [["Collapse North", "true"], ["Expand South", "false"]],
         "log": [["toggle", "South"], ["menu", "South", "Rows"], ["toggle", "South"], ["widths", "widths", got["log"][3][2]]],
         "right": "cell|0|North\u{1f}Oslo", "past_blank": "cell|0|South", "foot": "cell|0|=total", "widened": true,
-        "rtl": [true, "cell|0|North\u{1f}Oslo"], "named": 2, "no_totals": -1, "scrolls": ["vertical", true], "scrolled": true,
+        "rtl": [true, "cell|0|North\u{1f}Oslo"], "named": 2, "no_totals": -1, "alone": ["Area", "Sales", "South", "15"], "scrolls": ["vertical", true], "scrolled": true,
         "own": ["1.007", "2.013,0 mixed", "3.020"], "own_tip": "2.013,0 mixed", "contrast": "#FFFF00",
         "cards": [["heading", "Titre"], ["columnHeaders", "En-têtes de colonnes"], ["rowHeaders", "En-têtes de lignes"], ["labels", "Valeurs"],
                   ["subTotals", "Sous-totaux et totaux"], ["widths", "Largeurs des colonnes"], ["grid", "Grille"], ["style", "Style"]]
     });
     check(&got, &want);
+}
+
+/// Power BI refuses a field past what a role's conditions allow: the matrix takes as many levels and values as it draws
+/// (Desktop refused a second measure, G984).
+#[test]
+fn a_matrix_asks_for_every_level_and_value_it_draws() {
+    let caps = capabilities(find("matrix").unwrap());
+    let most = &caps["dataViewMappings"][0]["conditions"][0];
+    for role in ["Rows", "Columns", "Values"] {
+        assert!(most[role]["max"].as_u64().unwrap() > 1, "{role}: {most}");
+    }
 }
 
 /// Compares what a run gives, every difference at once.

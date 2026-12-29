@@ -12,15 +12,18 @@ use super::{Builtin, arg, b, conv_err, count, func, items, list, native, record,
 use crate::m::ast::Param;
 use crate::m::cols::Rows;
 use crate::m::convert;
+use crate::m::described::Meta;
 use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_SECOND};
-use crate::m::value::{Column, Facet, FnSig, Func, Kind, MType, Native, Record, Res, Table, Value, expr_err};
+use crate::m::value::{
+    Column, Facet, FnSig, Func, Kind, MType, Native, Record, Res, Table, Value, expr_err, missing_column,
+};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Type.AddTableKey", 3, 3, add_table_key),
     b("Type.ClosedRecord", 1, 1, closed_record),
     b("Type.ForFunction", 2, 2, for_function),
     b("Type.ForRecord", 2, 2, for_record),
-    b("Type.FunctionParameters", 1, 1, function_parameters),
+    b("Type.FunctionParameters", 1, 1, function_parameters).with(Meta::Items(&[])),
     b(
         "Type.FunctionRequiredParameters",
         1,
@@ -31,7 +34,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Type.IsOpenRecord", 1, 1, is_open_record),
     b("Type.ListItem", 1, 1, list_item),
     b("Type.OpenRecord", 1, 1, open_record),
-    b("Type.RecordFields", 1, 1, record_fields),
+    b("Type.RecordFields", 1, 1, record_fields).with(Meta::Items(&[])),
     b("Type.ReplaceTableKeys", 2, 2, replace_table_keys),
     b("Type.ReplaceTablePartitionKey", 2, 2, replace_partition_key),
     b("Type.TableKeys", 1, 1, table_keys),
@@ -39,7 +42,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Type.TableRow", 1, 1, table_row),
     b("Type.TableSchema", 1, 1, table_schema),
     b("Type.Union", 1, 1, union),
-    b("Function.From", 2, 2, function_from),
+    b("Function.From", 2, 2, function_from).with(Meta::Whole),
     b("Expression.Constant", 1, 1, expression_constant),
     b("Expression.Identifier", 1, 1, expression_identifier),
     b("Value.Optimize", 1, 1, optimize),
@@ -185,8 +188,11 @@ fn record_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
             .into_iter()
             .map(|(n, ty)| {
                 let opt = optional.contains(&n);
-                let v = Value::record(vec![("Type", Value::ty(ty)), ("Optional", Value::Logical(opt))]);
-                (n, v)
+                let v = Value::record(vec![
+                    ("Type", Value::type_part(ty)),
+                    ("Optional", Value::Logical(opt)),
+                ]);
+                (n, v.gathered())
             })
             .collect(),
     ))))
@@ -233,7 +239,7 @@ fn for_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn list_item(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = kind_arg(arg(a, 0), Kind::List, "list type")?;
-    Ok(Value::ty(t.ext().item.unwrap_or_else(MType::any)))
+    Ok(Value::type_part(t.ext().item.unwrap_or_else(MType::any)))
 }
 
 /// The signature of a function type; the primitive `function` type has no parameter and
@@ -254,7 +260,7 @@ fn function_parameters(_: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(Value::Record(Rc::new(Record::new(
         sig.params
             .into_iter()
-            .map(|(n, t, _)| (n, Value::ty(t)))
+            .map(|(n, t, _)| (n, Value::type_part(t)))
             .collect(),
     ))))
 }
@@ -265,7 +271,7 @@ fn function_required_parameters(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn function_return(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    Ok(Value::ty(signature(arg(a, 0))?.returns))
+    Ok(Value::type_part(signature(arg(a, 0))?.returns))
 }
 
 /// `Type.ForFunction([ReturnType = …, Parameters = [name = type, …]], min)`: the first `min`
@@ -295,9 +301,15 @@ fn for_function(_: &mut Interp, a: &[Value]) -> Res<Value> {
 /// `Function.From(type, function)`: a function of the type; its arguments reach `function` as
 /// one list.
 fn function_from(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    let t = kind_arg(arg(a, 0), Kind::Function, "function type")?;
-    let f = func(arg(a, 1))?.clone();
-    Ok(native(Native::Typed(Rc::new(t), f)))
+    let whole = arg(a, 0);
+    let t = kind_arg(whole.plain(), Kind::Function, "function type")?;
+    let f = func(arg(a, 1).plain())?.clone();
+    let made = native(Native::Typed(Rc::new(t), f));
+    Ok(match whole.as_type_part() {
+        // the type's metadata is the function's documentation
+        Some(t) if t.ext().meta.is_some() => made.given(t),
+        _ => made,
+    })
 }
 
 /// Calls a `Function.From` function: the argument count must fit its type.
@@ -377,7 +389,7 @@ fn key_columns(t: &MType, v: &Value) -> Res<Vec<Rc<str>>> {
         if let Some(f) = &t.fields
             && !f.iter().any(|(n, _)| *n == name)
         {
-            return expr_err(format!("The column '{name}' of the table wasn't found."));
+            return missing_column(&name);
         }
         out.push(name);
     }

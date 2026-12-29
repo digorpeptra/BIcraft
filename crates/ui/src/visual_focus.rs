@@ -7,8 +7,8 @@
 //! (`crate::point_keys`), Shift+F10 or the Menu key opens its right-click menu, Delete removes
 //! it, Ctrl+C copies it. Escape gives the focus back to the page. Each visual's node in the
 //! accessibility tree is a figure named after its title (else its automatic title, else its
-//! type), selected or not, its place in the order, and read-only when the session cannot move
-//! it. View state only: the selection is the click's, a move is `visual.move`.
+//! type), described by its alt text and by whether its values are being updated, selected or not, its
+//! place in the order, and read-only when the session cannot move it. View state only: the selection is the click's, a move is `visual.move`.
 
 use std::collections::HashMap;
 
@@ -29,8 +29,11 @@ pub struct Stop {
     pub name: String,
     /// Its accessible name: the title first.
     pub label: String,
-    /// Its alt text, when set.
+    /// Its alt text, when set; and that its values are those of an earlier session, being updated.
     pub alt: Option<String>,
+    /// What is written under it of its amounts past the largest one, or in place of its values when it
+    /// has none.
+    pub note: Option<String>,
     /// Report pixels.
     pub rect: Rect,
 }
@@ -72,6 +75,10 @@ pub fn order(app: &App) -> Option<(String, Vec<Stop>)> {
                 (None, Some(k)) => k,
                 (None, None) => i.name.clone(),
             };
+            let updating = v
+                .filter(|v| crate::last_state::kept(v))
+                .map(|_| l.t("Updating data…", "Mise à jour des données…").to_string());
+            let alt: Vec<String> = text(v, "alt_text").into_iter().chain(updating).collect();
             let tab = v
                 .and_then(|v| v.get("tab_order"))
                 .and_then(Value::as_i64)
@@ -81,7 +88,14 @@ pub fn order(app: &App) -> Option<(String, Vec<Stop>)> {
                 Stop {
                     name: i.name.clone(),
                     label,
-                    alt: text(v, "alt_text"),
+                    alt: (!alt.is_empty()).then(|| alt.join(" ")),
+                    note: v
+                        .and_then(|v| v.get("data"))
+                        .and_then(|d| crate::past_currency::said(d, l))
+                        .or_else(|| {
+                            let words = snap.pointer("/ui/strings").unwrap_or(&Value::Null);
+                            bicraft_render::without::said(v?, words)
+                        }),
                     rect: i.rect,
                 },
             )
@@ -173,8 +187,13 @@ pub fn draw(app: &mut App, ui: &Ui, page: Rect, zoom: f32) {
             if read_only {
                 node.set_read_only();
             }
-            if let Some(alt) = &s.alt {
-                node.set_description(alt.clone());
+            let said: Vec<&str> = [&s.alt, &s.note]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            if !said.is_empty() {
+                node.set_description(said.join(". "));
             }
         });
         crate::keyboard::place(&ctx, ui.unique_id(), wid, k, n);

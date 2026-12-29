@@ -38,6 +38,8 @@ fn session() -> Session {
     }
     s.dirty = false;
     s.report_dirty = false;
+    // (never written: the report has no file)
+    s.set_kept_folder("no-such-folder".into());
     s
 }
 

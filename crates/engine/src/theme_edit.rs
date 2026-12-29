@@ -28,6 +28,7 @@ use std::sync::OnceLock;
 
 use bicraft_pbir::JsonSchema;
 use bicraft_report::{Report, Resource};
+use bicraft_scan::pool::Once as _;
 use bicraft_visuals::{PropType, is_hex_color as is_color};
 use serde_json::{Map, Value, json};
 
@@ -125,7 +126,7 @@ const TEXT_PROPS: [(&str, &str); 4] = [
 fn schema() -> Option<&'static JsonSchema> {
     static SCHEMA: OnceLock<Option<JsonSchema>> = OnceLock::new();
     SCHEMA
-        .get_or_init(|| {
+        .once(|| {
             serde_json::from_str::<Value>(SCHEMA_TEXT)
                 .ok()
                 .map(JsonSchema::new)
