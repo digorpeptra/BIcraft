@@ -492,6 +492,13 @@ fn fmt_val_unsigned(n: f64, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) ->
     {
         return s;
     }
+    // (the culture's own currency, whose sign the name does not hold)
+    if (!abbrev || n.abs() < 1000.0)
+        && let Some(c) = col.filter(|c| c.fmt.trim().eq_ignore_ascii_case("currency"))
+        && let Some(s) = bicraft_locale::vb::format(bicraft_locale::vb::Value::Number(n), &c.fmt, loc.culture)
+    {
+        return s;
+    }
     let p = fmt_parts(col.map_or("", |c| c.fmt.as_str()));
     if p.pct {
         let min = p.min.unwrap_or(0);
@@ -1238,6 +1245,21 @@ mod tests {
             fmt: fmt.into(),
             kind: "measure".into(),
             data_type: "double".into(),
+        }
+    }
+
+    /// A measure whose format is the named `Currency` is drawn with the sign of its culture (G517).
+    #[test]
+    fn the_named_currency_format_draws_its_sign() {
+        for (culture, sign) in [("fr-FR", "€"), ("en-US", "$"), ("ja-JP", "¥")] {
+            let loc = Locale::new(culture);
+            for n in [1234.5, -7.25, 0.0] {
+                let s = fmt_val(n, Some(&col("Currency")), &loc, false);
+                assert!(
+                    s.contains(sign) && s.contains(|c: char| c.is_ascii_digit()),
+                    "{culture} {s}"
+                );
+            }
         }
     }
 

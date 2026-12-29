@@ -138,7 +138,7 @@ fn the_next_session_has_the_rows_and_says_when_they_were_read() {
         "the window is told the same"
     );
 
-    let kept = crate::refresh::open_snapshot(&s).unwrap().unwrap();
+    let kept = crate::refresh::read_own(&f.data()).unwrap();
     let text = format!("{:?}", kept.snapshot);
     for private in [USER, PASSWORD, "PostgreSQL.Database"] {
         assert!(!text.contains(private), "{private} is in the file");
@@ -215,21 +215,22 @@ fn the_rows_are_removed_by_a_command() {
 fn the_cache_of_loaded_tables_is_emptied_of_its_own_files_only() {
     let dir = TempDir::new("engine-kept-cache");
     let name = "0a".repeat(32);
+    std::fs::create_dir_all(dir.join("tables")).unwrap();
     for f in [
         format!("{name}.rows"),
         format!("{name}.tmp1-0"),
         "mine.rows".into(),
     ] {
-        std::fs::write(dir.join(&f), "0123456789").unwrap();
+        std::fs::write(dir.join("tables").join(&f), "0123456789").unwrap();
     }
     let mut s = Session::new();
-    s.kept_tables.place = crate::preview::kept::Place::Folder(dir.path().to_path_buf());
+    s.set_kept_folder(dir.path().to_path_buf());
     let out = run(&mut s, "model.forget_data", json!({"cache": true}));
     assert_eq!(
         (&out["cache"]["files"], &out["cache"]["bytes"]),
         (&json!(2), &json!(20))
     );
-    assert!(dir.join("mine.rows").exists());
+    assert!(dir.join("tables/mine.rows").exists());
     assert!(out.get("project").is_none(), "{out}");
 }
 
@@ -537,4 +538,76 @@ fn a_new_project_takes_a_page_name_and_a_culture() {
         )
         .unwrap_err();
     assert!(e.contains("xx-YY"), "{e}");
+}
+
+/// A project over `orders.csv`, over a shared query that reads it, and over nothing outside, saved
+/// without rows, as 0.14 did (#50).
+fn over_files() -> TempDir {
+    let dir = TempDir::new("engine-kept-files");
+    let csv = dir.join("orders.csv");
+    std::fs::write(&csv, "Product,Amount\nMug,20\nLamp,30\n").unwrap();
+    let text = format!(
+        "Table.PromoteHeaders(Csv.Document(File.Contents(\"{}\")))",
+        csv.display()
+    );
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    run(
+        &mut s,
+        "expression.add",
+        json!({"name": "Rows", "expression": text}),
+    );
+    for (name, m) in [
+        ("Orders", text.as_str()),
+        ("Again", "let Source = Rows in Source"),
+        ("Typed", "#table({\"A\"}, {{1}})"),
+    ] {
+        let load = json!({"tables": [{"name": name, "m": m}], "data_root": dir.path()});
+        run(&mut s, "source.load", load);
+    }
+    run(&mut s, "file.save_as", json!({"path": dir.join("Shop.pbip")}));
+    dir
+}
+
+#[test]
+fn tables_over_files_are_missing_until_a_folder_is_allowed() {
+    let dir = over_files();
+    let pbip = dir.join("Shop.pbip");
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": pbip}));
+    let v = run(&mut s, "model.data_state", json!({}));
+    assert_eq!(v["missing"], json!(["Orders", "Again"]), "{v}");
+    assert_eq!((&v["files"], &v["connectors"]), (&json!(true), &json!([])));
+
+    // a folder allowed: their queries run by themselves, in a session just opened as in this one
+    let allowed = json!({"path": pbip, "data_root": dir.path()});
+    let mut other = Session::new();
+    run(&mut other, "file.open", allowed);
+    let v = run(&mut other, "model.data_state", json!({}));
+    assert_eq!((&v["missing"], &v["files"]), (&json!([]), &json!(false)), "{v}");
+    s.data_root = Some(dir.path().to_path_buf());
+    let v = run(&mut s, "model.data_state", json!({}));
+    assert_eq!(v["missing"], json!([]), "the folder counts at once: {v}");
+}
+
+#[test]
+fn a_table_over_files_beside_kept_ones_is_missing() {
+    let dir = over_files();
+    let pbip = dir.join("Shop.pbip");
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": pbip}));
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["Orders"], "data_root": dir.path()}),
+    );
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": pbip}));
+    let v = run(&mut s, "model.data_state", json!({}));
+    assert_eq!(v["from"], "bicraft-data");
+    assert_eq!(
+        (&v["missing"], &v["stale"]),
+        (&json!(["Again"]), &json!([])),
+        "{v}"
+    );
 }

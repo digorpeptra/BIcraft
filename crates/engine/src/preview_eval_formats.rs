@@ -21,7 +21,7 @@
 //! `data.formats_reason` says why. A visual whose measures have no such format costs a look at
 //! the model's measures.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use bicraft_dax::ast::Expr;
@@ -29,9 +29,10 @@ use bicraft_model::SemanticModel;
 use bicraft_report::{FieldRef, Visual};
 use serde_json::{Map, Value, json};
 
-use super::super::filters::{Applied, Item, Operand};
+use super::super::filters::{self, Applied, Operand};
 use super::super::{Ctx, PreviewLimits, State, cell_json, field_params, matrix, normalized, out_json, plan};
-use super::{ColId, Engine, Env, FCtx, Fail, MeasureDef, Scope, V, currency, storage};
+use super::batch::callers::Item;
+use super::{ColId, Combos, Engine, Env, FCtx, Fail, MeasureDef, Scope, V, currency, storage};
 use crate::Session;
 
 /// Longest format string kept, in characters (what the renderer reads of one).
@@ -91,11 +92,11 @@ fn reads_table(v: &Visual, applied: &Applied, names: &[&str]) -> bool {
         .iter()
         .any(|b| matches!(&b.field, FieldRef::Column { table, .. } if named(table)))
         || applied.items.iter().any(|it| match it {
-            Item::Cond(c) => c
+            filters::Item::Cond(c) => c
                 .operands()
                 .into_iter()
                 .any(|o| matches!(o, Operand::Col { table, .. } if named(table))),
-            Item::TopN(t) => named(&t.table),
+            filters::Item::TopN(t) => named(&t.table),
         })
 }
 
@@ -226,6 +227,167 @@ struct Wanted {
     alone: Option<Expr>,
     /// The formats evaluated on a value, by the value as JSON.
     known: HashMap<String, Option<usize>>,
+    /// The same, as the plan by blocks gave them.
+    of_values: HashMap<String, Result<V, Fail>>,
+    /// Those the plan by blocks gave: of the rows of each part, and in the visual's own filter context.
+    planned: HashMap<(usize, usize), Result<V, Fail>>,
+    whole: Option<Result<V, Fail>>,
+}
+
+/// Whether the value `x` is one that a format writes.
+fn formatted(x: &Value) -> bool {
+    match x {
+        Value::Number(_) | Value::Bool(_) => true,
+        Value::String(t) => super::super::filters::parse_as_of(t).is_ok(),
+        _ => false,
+    }
+}
+
+/// The name of the value a format is evaluated on, in the plan by blocks.
+const SELECTED: &str = "\u{1}selected";
+
+/// `e` with the column [`SELECTED`] in the place of `SELECTEDMEASURE()`, and `name` in that of its name.
+fn on_value(e: &mut Expr, name: &str, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let d = depth.saturating_add(1);
+    if let Expr::Call { name: up, span, .. } = e {
+        let span = *span;
+        if up.eq_ignore_ascii_case("SELECTEDMEASURE") {
+            *e = Expr::Column {
+                table: None,
+                table_span: None,
+                name: SELECTED.to_string(),
+                variation: None,
+                span,
+            };
+            return;
+        }
+        if up.eq_ignore_ascii_case("SELECTEDMEASURENAME") {
+            *e = Expr::Str {
+                value: name.to_string(),
+                span,
+            };
+            return;
+        }
+    }
+    match e {
+        Expr::Unary { operand, .. } => on_value(operand, name, d),
+        Expr::Binary { lhs, rhs, .. } => {
+            on_value(lhs, name, d);
+            on_value(rhs, name, d);
+        }
+        Expr::Chain { operands: es, .. }
+        | Expr::TableCtor { rows: es, .. }
+        | Expr::Tuple { items: es, .. } => {
+            es.iter_mut().for_each(|x| on_value(x, name, d));
+        }
+        Expr::Var { bindings, body, .. } => {
+            bindings.iter_mut().for_each(|b| on_value(&mut b.value, name, d));
+            on_value(body, name, d);
+        }
+        Expr::Call { args, .. } => args.iter_mut().flatten().for_each(|x| on_value(x, name, d)),
+        _ => {}
+    }
+}
+
+/// Asks the plan by blocks for every format at once: for each part, those of its cells; for each measure whose format
+/// is evaluated on its value alone, those of its different values. What it leaves is evaluated one by one.
+fn plan_formats(
+    eng: &mut Engine<'_, '_>,
+    base: &FCtx,
+    parts: &[Part<'_>],
+    wanted: &mut [Wanted],
+    codes: &mut Codes,
+) {
+    if !super::batch::on() {
+        return;
+    }
+    let value = |w: &Wanted, row: &Value| row.get(w.at).filter(|x| formatted(x)).cloned();
+    for w in wanted.iter_mut().filter(|w| w.alone.is_some()) {
+        let mut met: Vec<(String, V)> = Vec::new();
+        let mut there: HashSet<String> = HashSet::new();
+        for x in parts.iter().flat_map(|p| &p.rows).filter_map(|row| value(w, row)) {
+            let v = match &x {
+                Value::Number(n) => n.as_f64().map(V::Num),
+                Value::Bool(b) => Some(V::Bool(*b)),
+                _ => None,
+            };
+            if let Some(v) = v
+                && there.insert(x.to_string())
+            {
+                met.push((x.to_string(), v));
+            }
+        }
+        let Some(mut e) = w.alone.clone().filter(|_| !met.is_empty()) else {
+            continue;
+        };
+        on_value(&mut e, &w.def.name, 0);
+        let (keys, of): (Vec<String>, Vec<V>) = met.into_iter().unzip();
+        if let Some(Ok(made)) = eng.values_by_plan(&e, SELECTED, of) {
+            let made = made.into_iter().map(|v| v.map_err(|e| Fail::clone(&e)));
+            w.of_values = keys.into_iter().zip(made).collect();
+        }
+    }
+    // (a text that writes a date is formatted in its cell)
+    let in_cell = |w: &Wanted, row: &Value| match value(w, row) {
+        Some(Value::String(_)) => true,
+        Some(_) => w.alone.is_none(),
+        None => false,
+    };
+    for (k, p) in parts.iter().enumerate() {
+        let of: Vec<usize> = (0..wanted.len())
+            .filter(|i| {
+                wanted
+                    .get(*i)
+                    .is_some_and(|w| p.rows.iter().any(|r| in_cell(w, r)))
+            })
+            .collect();
+        let items: Vec<Item> = (of.iter())
+            .filter_map(|i| Some(Item::Format(Rc::clone(&wanted.get(*i)?.def))))
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        let (mut cells, mut rows) = (Combos::new(p.kept.len()), Vec::new());
+        for (r, row) in p.rows.iter().enumerate() {
+            if !wanted.iter().any(|w| in_cell(w, row)) {
+                continue;
+            }
+            let own = p
+                .kept
+                .iter()
+                .map(|(i, c)| codes.of(eng, *c, row.get(*i).unwrap_or(&Value::Null)));
+            // (one whose values are not found is told so where its format is asked for)
+            if let Ok(own) = own.collect::<Result<Vec<u32>, Fail>>() {
+                cells.push(&own);
+                rows.push(r);
+            }
+        }
+        let groups: Vec<ColId> = p.kept.iter().map(|(_, c)| *c).collect();
+        let Some(Ok(made)) = eng.cells_by_plan(&items, base, &groups, &cells) else {
+            continue;
+        };
+        for (i, made) in of.into_iter().zip(made) {
+            if let Some(w) = wanted.get_mut(i) {
+                let made = made.into_iter().map(|v| v.map_err(|e| Fail::clone(&e)));
+                w.planned.extend(rows.iter().map(|r| (k, *r)).zip(made));
+            }
+        }
+    }
+    // the format of an axis, where no part is of the visual's own filter context
+    if parts.iter().any(|p| p.kept.is_empty()) {
+        return;
+    }
+    let mut one = Combos::new(0);
+    one.push(&[]);
+    let items: Vec<Item> = wanted.iter().map(|w| Item::Format(Rc::clone(&w.def))).collect();
+    if let Some(Ok(made)) = eng.cells_by_plan(&items, base, &[], &one) {
+        for (w, made) in wanted.iter_mut().zip(made) {
+            w.whole = made.into_iter().next().map(|v| v.map_err(|e| Fail::clone(&e)));
+        }
+    }
 }
 
 /// The rows of one part of the data and the grouping fields that place each: (field, column).
@@ -314,7 +476,7 @@ fn evaluate(
         why.push("the data's columns could not be matched to the visual's fields".into());
         return None;
     }
-    let mut eng = Engine::new(ctx);
+    let mut eng = Engine::of_visual(ctx);
     let mut wanted = Vec::new();
     for (at, (b, c)) in v.fields.iter().zip(columns).enumerate() {
         let FieldRef::Measure { table, measure } = &b.field else {
@@ -349,6 +511,9 @@ fn evaluate(
             def,
             alone,
             known: HashMap::new(),
+            of_values: HashMap::new(),
+            planned: HashMap::new(),
+            whole: None,
         });
     }
     if wanted.is_empty() {
@@ -382,13 +547,14 @@ fn evaluate(
     let mut texts = Texts::default();
     let mut codes = Codes::default();
     let mut out: Vec<Value> = Vec::new();
+    plan_formats(&mut eng, &base, &parts, &mut wanted, &mut codes);
     for w in &mut wanted {
         let mut cells: Vec<Vec<Option<usize>>> = Vec::new();
         let mut failed = None;
-        'parts: for p in &parts {
+        'parts: for (k, p) in parts.iter().enumerate() {
             let mut list = Vec::with_capacity(p.rows.len());
-            for row in &p.rows {
-                match w.format(&mut eng, &base, p, row, &mut codes, &mut texts) {
+            for (r, row) in p.rows.iter().enumerate() {
+                match w.format(&mut eng, &base, (p, k, r), row, &mut codes, &mut texts) {
                     Ok(f) => list.push(f),
                     Err(e) => {
                         failed = Some(e.reason());
@@ -407,7 +573,7 @@ fn evaluate(
         }
         let total = match whole {
             Some(k) => cells.get(k).and_then(|t| t.first().copied().flatten()),
-            None => match w.in_context(&mut eng, &base) {
+            None => match w.in_whole(&mut eng, &base) {
                 Ok(f) => f.map(|t| texts.index(t)),
                 Err(e) => {
                     why.push(format!("the format of [{}]'s axis: {}", w.def.name, e.reason()));
@@ -569,29 +735,32 @@ impl Wanted {
         &mut self,
         eng: &mut Engine<'_, '_>,
         base: &FCtx,
-        p: &Part<'_>,
+        (p, part, at): (&Part<'_>, usize, usize),
         row: &Value,
         codes: &mut Codes,
         texts: &mut Texts,
     ) -> Result<Option<usize>, Fail> {
         let x = row.get(self.at).unwrap_or(&Value::Null);
-        let formatted = match x {
-            Value::Number(_) | Value::Bool(_) => true,
-            Value::String(t) => super::super::filters::parse_as_of(t).is_ok(),
-            _ => false,
-        };
-        if !formatted {
+        if !formatted(x) {
             return Ok(None);
+        }
+        if let Some(f) = self.planned.remove(&(part, at)) {
+            return Ok(self.text(f?)?.map(|t| texts.index(t)));
         }
         if let (Some(e), Some(def)) = (&self.alone, self.standing_for(x)) {
             let key = x.to_string();
             if let Some(f) = self.known.get(&key) {
                 return Ok(*f);
             }
+            if let Some(f) = self.of_values.remove(&key) {
+                let f = self.text(f?)?.map(|t| texts.index(t));
+                self.known.insert(key, f);
+                return Ok(f);
+            }
             // no calculation item applies: SELECTEDMEASURE() is the value
             let env = Env::new();
             let fc = FCtx {
-                applied: u64::MAX,
+                applied: super::calc::Spent::every(eng.groups.len()),
                 ..FCtx::default()
             };
             let scope = Scope {
@@ -613,6 +782,14 @@ impl Wanted {
                 fc.filters.push(eng.codes_filter(*c, &[code])?);
             }
             Ok(self.in_context(eng, &fc)?.map(|t| texts.index(t)))
+        }
+    }
+
+    /// The format of this measure in the visual's own filter context, `base`.
+    fn in_whole(&mut self, eng: &mut Engine<'_, '_>, base: &FCtx) -> Result<Option<String>, Fail> {
+        match self.whole.take() {
+            Some(f) => self.text(f?),
+            None => self.in_context(eng, base),
         }
     }
 

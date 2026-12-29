@@ -389,6 +389,12 @@ fn english_strings_match_desktop_in_english() {
     let fr = UiLanguage::parse("fr-FR").unwrap().snapshot_json();
     for key in [
         "empty_visual",
+        "no_values",
+        "no_values_above_zero",
+        "no_items",
+        "no_room",
+        "badge_preview",
+        "badge_filters",
         "no_filters_applied",
         "open_in_desktop",
         "negatives_not_drawn",
@@ -397,6 +403,22 @@ fn english_strings_match_desktop_in_english() {
         "columns_not_drawn",
     ] {
         assert_ne!(st[key], fr["strings"][key], "{key}");
+    }
+    // why a visual is empty is said in the words of BIcraft's own visuals, in the languages they have
+    for (tag, _) in bicraft_render::visual_words::languages() {
+        let j = UiLanguage::parse(tag).unwrap().snapshot_json();
+        for (key, phrase) in [
+            ("no_values", "No values to draw."),
+            ("no_values_above_zero", "No value above zero to draw."),
+            ("no_items", "No item"),
+            ("no_room", "Not enough room to draw."),
+        ] {
+            assert_eq!(
+                j["strings"][key],
+                bicraft_render::visual_words::word(tag, phrase),
+                "{tag}"
+            );
+        }
     }
     // every language has the two new phrases
     for tag in SUPPORTED_LANGUAGES {

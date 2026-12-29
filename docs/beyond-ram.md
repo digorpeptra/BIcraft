@@ -124,7 +124,7 @@ the dictionaries of the 10 M customers, and (8) the formula engine's tables of Q
   `dax.memory` reports them under `answers {kept, bytes, window_bytes}` (the last: the whole results kept for
   the windows a reader scrolls through, 256 MiB at most for a session, or a larger one alone, up to 1 GiB; the first to go
   under a memory limit).
-- `BICRAFT_SPILL_DIR`: where the backup's temporary file goes (default: the system's temporary
+- `BICRAFT_SPILL_DIR`: where the backup's temporary file goes, and those of a large save or refresh (default: the system's temporary
   folder). On Linux, a `/tmp` mounted as `tmpfs` lives in memory: point this at a disk folder.
 
 ### What it bounds
@@ -592,13 +592,35 @@ against a session without one (`bench_queries_under_budgets_equal_the_unlimited_
 - **Unset, the limit follows the machine (2026-12-24, G506).** `bicraft-cli` and the desktop app take
   three quarters of the memory the process may use (`bicraft_mem::follow_system`): the least of the
   machine's memory and of the limits of its own cgroup and of those above it (v1 and v2, so a systemd
-  slice or a container counts). Linux only: Windows and macOS do not say it without `unsafe` code, and
-  have no limit unless one is set. Under this limit a session has its budget and every reservation
+  slice or a container counts); on Windows and macOS too since 2026-12-29
+  ([the numbers of each system](#the-numbers-of-each-system)). Under this limit a session has its budget and every reservation
   below, but the backup stays compressed where it is (`Memory::spills`): a file opens as fast as
   without a limit and holds as little. A model whose decompressed backup is at most a sixty-fourth of
   the limit is not counted (`Memory::weigh`): its queries stay far under it, and the shortest warm ones
   keep the few tenths of a millisecond that counting takes. Only a project's `cache.abf` over an eighth of the budget, which
   would be decompressed whole, goes to a temporary file.
+- **It follows what the other programs leave (2026-12-29, [G1068](gaps-open.md#g1068-the-new-engine-on-a-small-computer-2026-12-29)).** Three quarters of what the process may hold *now*
+  (`bicraft_mem::holdable_bytes`): what it holds, and what is left for it, the least of the memory the machine has available
+  (`MemAvailable`, its free swap space with it) and of what each cgroup above it has left, the pages of files it would give back
+  counted as left; never more than the memory of the machine, its container or `ulimit -v`, never less than a sixteenth of it. It is
+  looked at again at most ten times a second, as queries start and reservations are made (`Pool::follow`). On a computer where other
+  programs hold half of the memory, a question or a save that would end the process is refused, or keeps less, instead. A limit
+  someone sets does not move, nor a server's.
+- **What grows beside memory that is not counted looks at the real one** (`bicraft_mem::fits_in_fact`): the values of a
+  calculated column as they are made, the rows of a calculated table, a new `DataModel`. A thirty-second is left for the system.
+- <a id="the-numbers-of-each-system"></a>**The numbers of each system (2026-12-29, [G1120](gaps-open.md#g1120-the-limit-that-follows-the-machine-on-a-real-windows-and-a-real-mac-2026-12-29)).** The rules
+  are the same code; only the numbers differ (`crates/mem/src/machine.rs`, `memory_seen` for Linux):
+
+  | Number | Linux | Windows | macOS |
+  |---|---|---|---|
+  | What the process may use at most | the least of `MemTotal`, each cgroup's limit and `ulimit -v` | the least of the physical memory (`ullTotalPhys`) and of what the system, or this process when that is less, may commit (`ullTotalPageFile`) | the physical memory (`hw.memsize`) |
+  | What is left for it | the least of `MemAvailable` with `SwapFree`, and of what each cgroup has left | what is available (`ullAvailPhys`) with the size of the page files, up to what the process may still commit (`ullAvailPageFile`) | the physical memory less what is used (`internal - purgeable + wired + compressor` pages of `host_statistics64`: free pages, those of files and those that can be purged are left, the compressed ones are not), a quarter of what the other programs hold uncompressed (estimated: half of it compressed to half its size), and the free part of the swap files (`vm.swapusage`) |
+  | What the process holds | `RssAnon` | what it committed (`PagefileUsage`) | its resident memory (`task_info`) |
+  | Read by | the files of `/proc` and `/sys/fs/cgroup` | `winsafe` ([`GlobalMemoryStatusEx`](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-memorystatusex)), `memory-stats` | `sysinfo`, `memory-stats` |
+
+  On Windows and macOS nothing asks the allocator to give back what it keeps, so what the process holds as a question begins, its window and
+  graphics driver included, takes no room of that question. `cargo run -p bicraft-mem --example memory_seen -- 1G` prints the numbers of the
+  machine it runs on, and the limit, before, while and after it holds 1 GB.
 - **Under a limit there is always a budget**: the session's (or `BICRAFT_MEMORY_BUDGET`), never
   more than the limit, and half of it by default. Everything lots 1 to 4 do under a budget
   follows (backup in a temporary file, LRU columns, segments on demand, the query cap).
@@ -623,6 +645,12 @@ against a session without one (`bench_queries_under_budgets_equal_the_unlimited_
   leaves after the kept data, the background builds and the buffers, divided by the queries
   running at that moment; alone, all of it. A query over its share is refused (`over this query's
   share of the memory limit (... with 2 queries running)`), after the evictions.
+- **Served first (2026-12-28, G961).** A query, or a visual, refused while others ran is asked again in its turn (`bicraft_mem::Pool::first`,
+  `State::served_first`), one at a time: it lets go of all it held, waits until nobody else is served first, then may hold
+  what the limit leaves, while the others share a quarter of it. What it still lacks it waits for, as the others end or are refused in their turn. It is refused in the end only where it would be alone, or when its time is over or its caller gone. Whoever waits holds nothing, and a query inside of another does not wait: nobody waits for one who waits.
+- **What is really held (2026-12-28, G961).** Where the evaluations are watched (`bicraft-cli serve`, `Watch`), what the process holds beyond what is reserved
+  takes room of the limit too, past a quarter of it, counted once for all: the anonymous memory of the process, without what it held before the first question. It is looked at every 5 ms, and before
+  8 MiB or more are reserved. When it is in the way, every thread first gives back what the allocator keeps of what was freed.
 - **A refused visual is asked again** after ten seconds, when a page is read again: others may have let go of
   what they held (`crates/engine/src/preview_answers.rs`, 2026-12-24).
 - **Background work yields.** Aggregation jobs wait while any query of the pool runs, their
@@ -708,7 +736,7 @@ identical to Desktop in every run):
 - **The fixed base** is 15–25 MB at these sizes (the process, the model, the transport, the
   allocator). At the smallest limit (16 MB at 1 M) the peak is the unlimited one: the first read
   of a column segment by segment holds batches beside what is counted (lot 3 measured the same
-  71 MiB at an 8 MiB budget). **Recommended pod limit: `BICRAFT_MEMORY_LIMIT` + 64 MiB**, and a
+  71 MiB at an 8 MiB budget). The pod limit recommended from this, `BICRAFT_MEMORY_LIMIT` + 64 MiB, was that of one asker; [since 2026-12-28](#what-a-server-holds-beyond-its-limit) it is the limit, half of it and 256 MiB, and a
   limit of at least a few times the largest column.
 - **Default path unchanged**: without a limit, start, cold and warm are within run-to-run noise of
   lot 3 at 1 M and 10 M.
@@ -1232,8 +1260,10 @@ The same page with the static musl build, the container image's, in a container 
 
 ### Left
 
-- A refresh and an import hold the rows of one table at a time since 2026-12-24, but the encoded files of all until the part
-  is written ([G438](gaps-open.md#g438-a-save-and-a-refresh-hold-the-whole-datamodel-2026-12-23)).
+- A refresh and an import hold the rows of one table at a time since 2026-12-24, and no longer the encoded files nor the new part since
+  2026-12-28: large ones wait in a temporary file
+  ([pbix-package.md](formats/pbix-package.md#writes-that-do-not-hold-the-backup-bicraft_pbixmetadata_save-g438-2026-12-24)). The rows of the largest
+  table are still held whole ([G438](gaps-open.md#g438-a-save-and-a-refresh-hold-the-whole-datamodel-2026-12-23)).
 - What the allocator keeps, on Linux since 2026-12-24 with another allocator
   ([below](#what-the-allocator-keeps)).
 - The ranks of a text column (sorting 3 M customers by name) read its whole dictionary and take 8 bytes per
@@ -1271,7 +1301,29 @@ freed memory back about a second later when it is asked for more, and at once fr
 second or more ends by giving back all of it (`bicraft_mem::give_back`), which a shorter one would pay for in time. Giving
 everything back at once whatever its size (`MIMALLOC_PURGE_DELAY=0`) took a further fifth off the highest
 peaks and made queries that ask for much memory 15 to 40 % longer: the system clears each page again. It is not done.
-Windows and macOS keep their own allocators, whose large blocks go back at once; not measured.
+Windows and macOS keep their own allocators, which nothing asks to give back: what stays of the questions that ended takes no room
+  of the limit when the next one begins (`begin_from_what_stays`, `crates/mem`; on a Mac, everything after a large question was refused, 2026-12-29). Not measured.
+
+**A server (2026-12-28, G961).** The allocator keeps what is freed by thread, and each team of workers kept its own as long as it was parked. `bicraft_mem::give_back_everywhere` now asks
+them all, a team at work once its loop has ended: at the end of an evaluation of a quarter of a second or more, of any while the process holds as much as its limit, and before a
+question is refused. `bicraft-cli serve` also has the allocator give memory back a second after it is freed, not four, and by pages of 4 KiB, not of 2 MiB (`keep_little`, `apps/bicraft-cli/src/main.rs`).
+
+### What a server holds beyond its limit
+
+`bicraft-cli serve` with the plan by blocks (`BICRAFT_BATCH=1`), two drawn models of 10 M rows (`claims`, `events`, seed 735291, packages of 309 and 447 MB), thirty questions each, 14 s a run, 4 cores, Linux
+(2026-12-28, G961; `oracles/open-bench/askers.py`). The highest resident memory of the process in MiB, and the questions refused, before and after; two runs of the same differ by up to a third.
+
+| Limit | Askers | `claims` before | after | `events` before | after |
+|---|---:|---|---|---|---|
+| 768 MiB | 4 | 1,210, 46 refused | 958 to 1,072 (two runs), 2 in all | 1,209, 24 refused | 1,024 to 1,402 (six runs), 2 in all |
+| 1,536 MiB | 4 | 2,090, 18 | 1,504 and 1,639, none | 1,848, 17 | 1,642 and 1,743, none |
+| 1,536 MiB | 16 | 2,195, 19 | 1,435, none | 2,018, 16 | 1,550, none |
+| 4 GiB | 4 | 3,490, none | 2,942, none | 4,040, 4 | 3,282, none |
+| 4 GiB | 16 | 3,721, 1 | 3,913, none | 3,804, 4 | 3,236, 1 (its time was over) |
+
+- **What passes it** is what reading a column of ten million different values takes for a moment: it depends on the model, not on the limit. Without room for it, one thread at a time goes on (`bicraft_mem::passing`).
+- **The margin** is therefore half of the limit and 256 MiB: 1,408 MiB for 768, the closest of the runs above. A server that sizes itself takes two thirds of its container but for 256 MiB, which is the same the other way round. A model with larger columns under a limit so small may still pass it.
+- **Answers a second** under 1,536 MiB, four askers, the questions that nobody was refused (three pairs of runs by turns, medians): 41.1 before and 40.6 after, 57.7 and 56.5.
 
 ### What the limit counts
 

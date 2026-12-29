@@ -14,7 +14,9 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use super::value::{Record, Table, Value};
+use super::ast::{BinOp, Expr, Handler, ListItem};
+use super::eval::{Env, Interp};
+use super::value::{Func, MType, Record, Table, TypeExt, Value};
 
 /// What a library function gets of its arguments' metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +28,16 @@ pub(crate) enum Meta {
     /// It moves the items of its lists and records without reading them: they keep their metadata;
     /// so do the arguments at these positions, which it passes along.
     Items(&'static [usize]),
-    /// [`Meta::Items`] of the lists or records in its first argument.
+    /// [`Meta::Items`] of its first argument, whose items it also compares ([`Value::plain`]); the
+    /// others are plain, but those at these positions, which it passes along.
+    First(&'static [usize]),
+    /// [`Meta::First`] of the lists or records in its first argument.
     Nested,
+    /// Nothing but the type given to a function (`Value.Type`).
+    Given,
+    /// It moves the rows or columns of the table in its first argument, or gives its rows to a
+    /// function: it gets that table with the metadata of its cells, the other arguments plain.
+    Cells,
     /// It makes a table's cells from the rows (lists or records) of this argument.
     Rows(usize),
 }
@@ -44,6 +54,9 @@ pub(crate) struct Described {
     /// Its own metadata, a record with a field at least; `None`: none.
     meta: Option<Value>,
     items: Items,
+    /// The type `Value.ReplaceType` gave a function: beside it, so that what calls or reads the
+    /// function meets the one written.
+    given: Option<Rc<MType>>,
 }
 
 /// Metadata may hold a value whose metadata holds another, as deep as an evaluation is long: what is
@@ -106,11 +119,59 @@ impl Value {
     }
 
     fn with(value: Value, meta: Option<Value>, items: Items) -> Value {
-        if meta.is_none() && items.is_empty() {
+        Self::with_given(value, meta, items, None)
+    }
+
+    fn with_given(value: Value, meta: Option<Value>, items: Items, given: Option<Rc<MType>>) -> Value {
+        if meta.is_none() && items.is_empty() && given.is_none() {
             value
         } else {
-            Value::Described(Rc::new(Described { value, meta, items }))
+            Value::Described(Rc::new(Described {
+                value,
+                meta,
+                items,
+                given,
+            }))
         }
+    }
+
+    /// The function with the type `ty`, without its metadata.
+    pub fn given(self, ty: MType) -> Value {
+        Self::with_given(self.bare(), None, Items::new(), Some(Rc::new(ty)))
+    }
+
+    /// The type [`Value::given`] put on a function.
+    pub fn given_type(&self) -> Option<&MType> {
+        match self {
+            Value::Described(d) => d.given.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The type value `t`, with the metadata it had when it was made a part of another type.
+    pub fn type_part(mut t: MType) -> Value {
+        let Some(meta) = t.ext.as_ref().and_then(|e| e.meta.clone()) else {
+            return Value::ty(t);
+        };
+        let ext = TypeExt {
+            meta: None,
+            ..t.ext()
+        };
+        t.ext = (!ext.is_empty()).then(|| Rc::new(ext));
+        Value::ty(t).with_metadata(meta)
+    }
+
+    /// The type of a type value, its metadata kept in it, to be a part of another type or the type of
+    /// a function; `None` for any other value.
+    pub fn as_type_part(&self) -> Option<MType> {
+        let Value::Type(t) = self.plain() else {
+            return None;
+        };
+        let t = (**t).clone();
+        Some(match self {
+            Value::Described(d) if d.meta.is_some() => t.with_ext(|e| e.meta.clone_from(&d.meta)),
+            _ => t,
+        })
     }
 
     /// The metadata record; an empty one when the value has none.
@@ -128,9 +189,9 @@ impl Value {
 
     /// The value with `meta`, a record, in place of its metadata; its items keep theirs.
     pub fn with_metadata(self, meta: Value) -> Value {
-        let (value, items) = match self {
-            Value::Described(d) => (d.value.clone(), d.items.clone()),
-            v => (v, Items::new()),
+        let (value, items, given) = match self {
+            Value::Described(d) => (d.value.clone(), d.items.clone(), d.given.clone()),
+            v => (v, Items::new(), None),
         };
         // a web answer's own metadata is replaced too
         let value = match &value {
@@ -141,7 +202,7 @@ impl Value {
             _ => value,
         };
         let some = matches!(meta.plain(), Value::Record(r) if !r.values.is_empty());
-        Value::with(value, some.then_some(meta), items)
+        Value::with_given(value, some.then_some(meta), items, given)
     }
 
     /// The items of a list or record with their metadata in place, for a function that only moves
@@ -165,9 +226,15 @@ impl Value {
                 names: Rc::clone(&r.names),
                 values: put(&r.values),
                 view_error: r.view_error,
+                ty: r.ty.clone(),
             })),
             v => v.clone(),
         }
+    }
+
+    /// The plain value of a [`Value::woven`] one: what an error about it holds.
+    pub fn unwoven(&self) -> Value {
+        self.clone().gathered().bare()
     }
 
     /// A list of lists or records whose items are [`Value::woven`] each.
@@ -202,6 +269,7 @@ impl Value {
                     names: Rc::clone(&r.names),
                     values,
                     view_error: r.view_error,
+                    ty: r.ty.clone(),
                 };
                 Value::with(Value::Record(Rc::new(r)), None, items)
             }
@@ -227,6 +295,85 @@ impl Value {
         Value::with(got, None, items)
     }
 
+    /// The value with its items' metadata, without its own.
+    pub fn own_dropped(&self) -> Value {
+        match self {
+            Value::Described(d) => Value::with(d.value.clone(), None, d.items.clone()),
+            v => v.clone(),
+        }
+    }
+
+    /// `made`, the values of this table's row `row` in the order of its columns, with the metadata
+    /// of its cells.
+    pub fn described_row(&self, row: usize, made: Value) -> Value {
+        let (Some(items), Value::Table(t)) = (self.items(), self.plain()) else {
+            return made;
+        };
+        let start = cell(t, row, 0);
+        let cells = items.range(start..cell(t, row.saturating_add(1), 0));
+        let cells = cells
+            .map(|(at, v)| (at.saturating_sub(start), v.clone()))
+            .collect();
+        Value::with(made, None, cells)
+    }
+
+    /// `made`, the values of this table's column `column` row by row, with the metadata of its cells.
+    pub fn described_column(&self, column: usize, made: Value) -> Value {
+        let Value::Table(t) = self.plain() else {
+            return made;
+        };
+        let width = t.columns.len().max(1);
+        self.described_items(made, |at| (at % width == column).then_some(at / width))
+    }
+
+    /// `made`, this table's rows `rows` in that order, with the metadata of their cells.
+    pub fn describing_rows(&self, made: Value, rows: impl IntoIterator<Item = usize>) -> Value {
+        let (Some(items), Value::Table(t)) = (self.items(), self.plain()) else {
+            return made;
+        };
+        let mut cells = Items::new();
+        for (to, from) in rows.into_iter().enumerate() {
+            let start = cell(t, from, 0);
+            for (at, v) in items.range(start..cell(t, from.saturating_add(1), 0)) {
+                cells.insert(cell(t, to, at.saturating_sub(start)), v.clone());
+            }
+        }
+        Value::with(made, None, cells)
+    }
+
+    /// `made`, a table of this one's rows, in the same order: `to` gives the place there of the
+    /// column at a place here, `None` when it is not there or its cells are new. `added` are the
+    /// values of its column `at`, of which the described ones count.
+    pub fn describing_columns(
+        &self,
+        made: Value,
+        to: impl Fn(&Table, usize) -> Option<usize>,
+        added: Vec<(usize, usize, Value)>,
+    ) -> Value {
+        let Value::Table(out) = &made else {
+            return made;
+        };
+        let mut cells = Items::new();
+        if let (Some(items), Value::Table(t)) = (self.items(), self.plain()) {
+            let width = t.columns.len().max(1);
+            for (at, v) in items {
+                if let Some(c) = to(out, at % width) {
+                    cells.insert(cell(out, at / width, c), v.clone());
+                }
+            }
+        }
+        cells.extend(added.into_iter().map(|(row, c, v)| (cell(out, row, c), v)));
+        Value::with(made, None, cells)
+    }
+
+    /// [`Value::describing_columns`] by the columns' names, which the step kept.
+    pub fn describing_named(&self, made: Value) -> Value {
+        let Value::Table(t) = self.plain() else {
+            return made;
+        };
+        self.describing_columns(made, |out, c| out.index(&t.columns.get(c)?.name), Vec::new())
+    }
+
     /// `made`, the table whose rows are the lists or records of this value, with the metadata its
     /// cells had in them.
     pub fn describing_cells_of(&self, made: Value) -> Value {
@@ -247,6 +394,127 @@ impl Value {
             }
         }
         Value::with(made, None, cells)
+    }
+}
+
+/// How deep the expressions of a row function are looked at for metadata.
+const LOOKED: usize = 100;
+/// Most expressions looked at: a function may call others twice each, and itself.
+const MOST_LOOKED: usize = 10_000;
+
+/// Whether what the function `f` gives may have metadata, its argument having none: it writes some
+/// (`meta`), or passes along a value that has. Asked of the steps that call `f` on every row, whose
+/// faster ways give plain values. It reads the expression alone, and the names evaluated so far: one that
+/// is not has not been read.
+pub(crate) fn may_describe(interp: &Interp, f: &Value) -> bool {
+    let Value::Function(f) = f.plain() else {
+        return true;
+    };
+    match &**f {
+        Func::Closure { params, body, env } => {
+            let mut bound = params.iter().map(|p| (Rc::clone(&p.name), false)).collect();
+            Look {
+                interp,
+                left: MOST_LOOKED,
+            }
+            .passes(body, env, &mut bound, LOOKED)
+        }
+        Func::Builtin(b) => b.meta == Meta::Whole,
+        _ => false,
+    }
+}
+
+struct Look<'a> {
+    interp: &'a Interp,
+    /// How many more expressions it looks at.
+    left: usize,
+}
+
+impl Look<'_> {
+    /// [`may_describe`] of the expression `e`; `bound`: the names bound inside the function, the innermost
+    /// last, and whether their value may have metadata.
+    fn passes(&mut self, e: &Expr, env: &Env, bound: &mut Vec<(Rc<str>, bool)>, deep: usize) -> bool {
+        let (Some(deep), Some(left)) = (deep.checked_sub(1), self.left.checked_sub(1)) else {
+            return true;
+        };
+        self.left = left;
+        match e {
+            Expr::Meta(..) => true,
+            Expr::Ident(n) | Expr::Inclusive(n) => match bound.iter().rev().find(|(b, _)| b == n) {
+                Some((_, passes)) => *passes,
+                None => self.interp.is_described(env, n),
+            },
+            Expr::HidesOwnName(x) | Expr::Field(x, ..) | Expr::Project(x, ..) | Expr::Item(x, ..) => {
+                self.passes(x, env, bound, deep)
+            }
+            Expr::Let(bindings, body) => {
+                let outer = bound.len();
+                bound.extend(bindings.iter().map(|(n, _)| (Rc::clone(n), false)));
+                if bindings.iter().any(|(_, x)| self.passes(x, env, bound, deep)) {
+                    bound.iter_mut().skip(outer).for_each(|b| b.1 = true);
+                }
+                let r = self.passes(body, env, bound, deep);
+                bound.truncate(outer);
+                r
+            }
+            Expr::If(_, a, b) | Expr::Binary(BinOp::Concat, a, b) => {
+                self.passes(a, env, bound, deep) || self.passes(b, env, bound, deep)
+            }
+            // a function given to another (`List.Transform(l, each k)`)
+            Expr::Func(params, body) => {
+                let outer = bound.len();
+                bound.extend(params.iter().map(|p| (Rc::clone(&p.name), false)));
+                let r = self.passes(body, env, bound, deep);
+                bound.truncate(outer);
+                r
+            }
+            Expr::Call(f, args) => {
+                let given = args.iter().any(|a| self.passes(a, env, bound, deep));
+                let named = match &**f {
+                    Expr::Ident(n) if !bound.iter().any(|(b, _)| b == n) => self.interp.known(env, n),
+                    _ => return true,
+                };
+                match named {
+                    Some(Value::Function(g)) => match &*g {
+                        Func::Builtin(b) => match b.meta {
+                            Meta::Dropped | Meta::Given => false,
+                            Meta::Whole => true,
+                            _ => given,
+                        },
+                        Func::Closure { params, body, env } => {
+                            let mut inner = params.iter().map(|p| (Rc::clone(&p.name), given)).collect();
+                            self.passes(body, env, &mut inner, deep)
+                        }
+                        _ => given,
+                    },
+                    Some(_) => true,
+                    // not read so far
+                    None => false,
+                }
+            }
+            Expr::List(items) => items.iter().any(|i| match i {
+                ListItem::One(x) => self.passes(x, env, bound, deep),
+                ListItem::Range(..) => false,
+            }),
+            Expr::Record(fields) => fields.iter().any(|(_, x)| self.passes(x, env, bound, deep)),
+            Expr::Try(x, handler) => {
+                self.passes(x, env, bound, deep)
+                    || match handler {
+                        Handler::None => false,
+                        Handler::Otherwise(o) => self.passes(o, env, bound, deep),
+                        Handler::Catch(_, body) => self.passes(body, env, bound, deep),
+                    }
+            }
+            Expr::Const(_)
+            | Expr::Unary(..)
+            | Expr::Binary(..)
+            | Expr::Is(..)
+            | Expr::As(..)
+            | Expr::Type(_)
+            | Expr::Error(_)
+            | Expr::NotImplemented
+            | Expr::StepCycle => false,
+        }
     }
 }
 

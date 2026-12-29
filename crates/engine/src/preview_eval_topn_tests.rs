@@ -304,6 +304,7 @@ fn rows_of(v: &Value) -> usize {
 
 #[test]
 fn topn_over_a_grouping_matches_the_generic_evaluator() {
+    let _evaluator = crate::preview::by_evaluator();
     let n0 = super::topn::GROUPING_TOPS.with(std::cell::Cell::get);
     for dirty in [false, true] {
         for packed in [true, false] {
@@ -340,6 +341,7 @@ fn topn_over_a_grouping_matches_the_generic_evaluator() {
 /// rows.
 #[test]
 fn topn_variable_form_and_ties() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = star_with(3_000, true, true);
     let fused = || super::topn::GROUPING_TOPS.with(std::cell::Cell::get);
     let n0 = fused();
@@ -377,6 +379,7 @@ fn topn_variable_form_and_ties() {
 /// filter leaves blank (dropped), blank amounts and customers of dirty data, two grouping columns.
 #[test]
 fn topn_by_customer_read_from_the_scans_matches_the_generic_evaluator() {
+    let _evaluator = crate::preview::by_evaluator();
     let sc = |items: &str| format!("SUMMARIZECOLUMNS(Ventes[ClientKey], {items})");
     let q = "\"Q\", SUM(Ventes[Quantite])";
     let year = "TREATAS({2022}, Calendrier[Annee])";
@@ -454,9 +457,10 @@ fn topn_by_customer_read_from_the_scans_matches_the_generic_evaluator() {
 
 /// `TOPN` over the rows of a model table keeps the same rows, ties and blanks included, whether its
 /// keys are columns (read by their codes) or expressions of the same order (a value per row), and
-/// counts the second under the query's memory cap, not the first.
+/// counts keys it makes a value of for each row (a text) under the query's memory cap, not the others.
 #[test]
 fn topn_over_model_rows_by_columns_is_the_one_by_expressions() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = star_with(3_000, true, true);
     let filtered = "FILTER(Ventes, Ventes[Quantite] > 3)";
     for source in ["Ventes", filtered] {
@@ -484,7 +488,8 @@ fn topn_over_model_rows_by_columns_is_the_one_by_expressions() {
         evaluate(s, &q, true)
     };
     assert!(capped(&mut s, "Ventes[Montant]").is_ok());
-    let e = capped(&mut s, "Ventes[Montant] * 2").unwrap_err();
+    assert!(capped(&mut s, "Ventes[Montant] * 2").is_ok());
+    let e = capped(&mut s, "Ventes[Montant] & \"\"").unwrap_err();
     assert!(e.contains("TOPN keys of"), "{e}");
 }
 

@@ -1193,6 +1193,9 @@ pub fn settings_form(v: &Value, l: Lang) -> Option<(Form, Vec<String>)> {
             },
             vec![s("column")],
         )),
+        "split_positions" | "split_transition" => {
+            Some((crate::pq_columns::settings_form(v, l)?, vec![s("column")]))
+        }
         "conditional_column" => {
             let mut rules = Vec::new();
             for r in v.get("rules")?.as_array()? {

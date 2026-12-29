@@ -280,3 +280,39 @@ fn an_order_by_values_of_two_types_is_an_error() {
         }
     }
 }
+
+/// `IN` takes NaN as `=` does, equal to every number and to no blank, whether the list is written in place or read from a
+/// table, of one column or of two.
+#[test]
+fn a_list_holds_nan_wherever_it_is_read_from() {
+    let mut s = table(&mut Rng(0x249));
+    let nan = (0..ROWS).filter(|id| number(*id).is_some_and(f64::is_nan));
+    let listed: Vec<i64> = nan
+        .chain((0..ROWS).filter(|id| number(*id) == Some(3.0)))
+        .collect();
+    let want = json!(listed.len());
+    assert!(listed.iter().any(|id| number(*id) == Some(3.0)));
+    let all = json!((0..ROWS).filter(|id| number(*id).is_some()).count());
+    for (q, want) in [
+        ("COUNTROWS(FILTER(T, T[X] IN {3}))", &want),
+        ("VAR L = {3} RETURN COUNTROWS(FILTER(T, T[X] IN L))", &want),
+        (
+            "VAR L = {(3, 1)} RETURN COUNTROWS(FILTER(T, (T[X], 1) IN L))",
+            &want,
+        ),
+        (
+            "COUNTROWS(FILTER(T, T[X] IN SELECTCOLUMNS(FILTER(T, T[Id] = 4), \"x\", T[X])))",
+            &all,
+        ),
+    ] {
+        let q = format!("EVALUATE ROW(\"v\", {q})");
+        let by_evaluator = {
+            let _evaluator = super::batch::by_evaluator();
+            evaluate(&mut s, &q, true).unwrap()
+        };
+        assert_eq!(&by_evaluator["results"][0]["rows"][0]["[v]"], want, "{q}");
+        let (plan, left) = super::batch::by_plan(|| evaluate(&mut s, &q, true).unwrap());
+        assert_eq!(&plan["results"][0]["rows"][0]["[v]"], want, "by blocks, {q}");
+        assert_eq!(left, None, "{q}");
+    }
+}

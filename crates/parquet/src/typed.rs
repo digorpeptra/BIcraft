@@ -270,43 +270,55 @@ pub enum TextValues {
         bytes: Vec<u8>,
         valid: Validity,
     },
-    /// The texts of the rows that hold one, as the file's pages have them: each after [`GAP`] bytes that
-    /// are no part of it, `ends` saying where each ends in `bytes`. A text of up to 127 bytes comes after
-    /// ASCII bytes, and so does a longer one: a buffer whose texts are UTF-8 is UTF-8 whole, each text
-    /// starting and ending where a character does. `tags`: what the function given makes of each one's bytes.
-    /// Only a reader given such a function has this form ([`crate::Reader::tag_texts`]);
+    /// The texts of the rows that hold one, as the file's pages have them, in one buffer or, when the reader was told so, in
+    /// several, one after the other. Only a reader given what marks texts has this form ([`crate::Reader::mark_texts`]);
     /// [`TextValues::without_gaps`] puts it in the one above.
-    Pages {
-        ends: Vec<u32>,
-        tags: Vec<u32>,
-        bytes: Vec<u8>,
-        valid: Validity,
-    },
+    Pages { parts: Vec<TextPart>, valid: Validity },
 }
 
-/// What a reader makes of the bytes of each text ([`crate::Reader::tag_texts`]), such as a hash.
-pub type Tag = fn(&[u8]) -> u32;
+/// Some texts of [`TextValues::Pages`]: each after [`GAP`] bytes that are no part of it, the first from `start` on, `ends` saying
+/// where each ends in `bytes`. A text of up to 127 bytes comes after ASCII bytes, and so does a longer one: a buffer whose texts
+/// are UTF-8 is UTF-8 whole, each text starting and ending where a character does. `marks`: what the function given says of the
+/// bytes of all of them, and maybe of texts of the same pages that are no row's here.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TextPart {
+    pub start: u32,
+    pub ends: Vec<u32>,
+    pub marks: u8,
+    pub bytes: Vec<u8>,
+}
+
+/// What a reader says of the bytes of each text ([`crate::Reader::mark_texts`]): marks, of which it keeps those that some
+/// text has.
+pub type Marks = fn(&[u8]) -> u8;
 
 /// The bytes before each text of [`TextValues::Pages`]: where a page has its length.
 pub const GAP: usize = 4;
 
+/// The bytes of a page from which it is worth being a buffer of its own (few in tests).
+const OWN: usize = if cfg!(test) { 64 } else { 1 << 17 };
+
 /// The texts of [`TextValues::Pages`], one after the other: a buffer of them and an offset a row, the end
 /// of a blank row's empty text being that of the one before it.
-fn close_up(ends: &[u32], bytes: &[u8], valid: &Validity) -> Result<(Vec<u32>, Vec<u8>)> {
+fn close_up(parts: &[TextPart], valid: &Validity) -> Result<(Vec<u32>, Vec<u8>)> {
     let outside = || bad("a text value out of its buffer");
     let mut offsets = Vec::with_capacity(valid.rows().saturating_add(1));
     offsets.push(0);
-    let mut out = Vec::with_capacity(bytes.len().saturating_sub(ends.len().saturating_mul(GAP)));
-    let (mut from, mut ends) = (0usize, ends.iter());
+    let bytes = parts
+        .iter()
+        .map(|p| p.bytes.len().saturating_sub(p.ends.len().saturating_mul(GAP)));
+    let mut out = Vec::with_capacity(bytes.fold(0, usize::saturating_add));
+    let mut texts = parts.iter().flat_map(|p| {
+        let starts = std::iter::once(&p.start).chain(&p.ends);
+        let ends = starts.zip(&p.ends);
+        ends.map(|(from, to)| p.bytes.get((*from as usize).saturating_add(GAP)..*to as usize))
+    });
     for held in valid.iter() {
         if held {
-            let to = *ends.next().ok_or_else(outside)? as usize;
-            let text = bytes.get(from.saturating_add(GAP)..to);
-            out.extend_from_slice(text.ok_or_else(outside)?);
-            from = to;
+            out.extend_from_slice(texts.next().flatten().ok_or_else(outside)?);
         }
-        // (no longer than `bytes`, which are counted in 32 bits)
-        offsets.push(u32::try_from(out.len()).map_err(|_| outside())?);
+        let end = u32::try_from(out.len());
+        offsets.push(end.map_err(|_| bad("a column's text is over 4 GiB"))?);
     }
     Ok((offsets, out))
 }
@@ -314,13 +326,10 @@ fn close_up(ends: &[u32], bytes: &[u8], valid: &Validity) -> Result<(Vec<u32>, V
 impl TextValues {
     /// The same texts with none held as the pages have them ([`TextValues::Pages`]).
     pub fn without_gaps(self) -> Result<Self> {
-        let TextValues::Pages {
-            ends, bytes, valid, ..
-        } = self
-        else {
+        let TextValues::Pages { parts, valid } = self else {
             return Ok(self);
         };
-        let (offsets, bytes) = close_up(&ends, &bytes, &valid)?;
+        let (offsets, bytes) = close_up(&parts, &valid)?;
         Ok(TextValues::Plain {
             offsets,
             bytes,
@@ -616,8 +625,9 @@ pub(crate) enum Dict {
 /// holds).
 const RESERVED: usize = 1 << 20;
 
-/// The rows for each entry of a dictionary from which a column is given by its codes.
-const ROWS_PER_ENTRY: usize = 32;
+/// The rows for each entry of a dictionary from which a column is given by its codes: what loads it looks an entry
+/// up once or twice, and a row of a column of values once.
+pub(crate) const ROWS_PER_ENTRY: usize = 4;
 
 /// A text column's buffers while a chunk is decoded.
 struct TextBuffers {
@@ -634,9 +644,18 @@ struct TextBuffers {
     /// Every page so far was plain, and its texts are kept as they are in it ([`TextValues::Pages`]):
     /// `offsets` then has the end of each text, after a 0, and none for a blank row.
     gaps: bool,
-    /// What is made of each text kept so, and with what.
-    tags: Vec<u32>,
-    tag: Option<Tag>,
+    /// What is said of the texts kept so, and by what.
+    marks: u8,
+    marked: Option<Marks>,
+    /// The rows are those of one page.
+    sole: bool,
+    /// The dictionary was given up for some of these rows: its texts are nearly all different, and those of the rows given
+    /// by it are put one after the other as a plain page has them ([`TextBuffers::spread_codes`]).
+    given_up: bool,
+    /// The texts may be in several buffers: those before the one being filled, and whether that is a page's own.
+    several: bool,
+    before: Vec<TextPart>,
+    own: bool,
 }
 
 impl TextBuffers {
@@ -648,17 +667,80 @@ impl TextBuffers {
             bytes: Vec::new(),
             expected: 0,
             gaps: false,
-            tags: Vec::new(),
-            tag: None,
+            marks: 0,
+            marked: None,
+            sole: false,
+            given_up: false,
+            several: false,
+            before: Vec::new(),
+            own: false,
         }
+    }
+
+    /// Puts the texts read so far, kept as the pages have them, with those before them: the next ones have a buffer of their
+    /// own.
+    fn set_aside(&mut self) {
+        self.own = false;
+        if self.offsets.len() < 2 {
+            return;
+        }
+        let mut ends = std::mem::replace(&mut self.offsets, vec![0]);
+        let start = ends.remove(0);
+        self.before.push(TextPart {
+            start,
+            ends,
+            marks: std::mem::take(&mut self.marks),
+            bytes: std::mem::take(&mut self.bytes),
+        });
+    }
+
+    /// The texts kept as the pages have them, in one buffer at least.
+    fn into_parts(mut self) -> Vec<TextPart> {
+        self.set_aside();
+        if self.before.is_empty() {
+            self.before.push(TextPart::default());
+        }
+        self.before
+    }
+
+    /// Puts the texts of `dictionary` that `codes` name, `total` bytes in all, after those kept as the pages have them, as
+    /// a plain page of them would have been kept; `false`, with nothing done, when that is not how the texts are kept.
+    fn spread_codes(&mut self, codes: &[u32], dictionary: &Texts, total: usize) -> Result<bool> {
+        let Some(marked) = self
+            .marked
+            .filter(|_| self.given_up && self.gaps && self.entries.is_none())
+        else {
+            return Ok(false);
+        };
+        let all = codes.len().saturating_mul(GAP).saturating_add(total);
+        if u32::try_from(self.bytes.len().saturating_add(all)).is_err() {
+            return Ok(false);
+        }
+        if self.own {
+            self.set_aside();
+        }
+        let expected = std::mem::take(&mut self.expected);
+        self.bytes.reserve(all.saturating_add(expected));
+        self.offsets.reserve(codes.len());
+        for code in codes {
+            let text = dictionary.get(*code as usize);
+            let text = text
+                .ok_or_else(|| bad("a dictionary index out of range"))?
+                .as_bytes();
+            self.marks |= marked(text);
+            self.bytes.extend_from_slice(&[0; GAP]);
+            self.bytes.extend_from_slice(text);
+            // (it fits: all of them do)
+            self.offsets.push(self.bytes.len() as u32);
+        }
+        Ok(true)
     }
 
     /// Puts the texts kept as the pages have them one after the other, an offset for each row.
     fn close_up(&mut self, valid: &Validity) -> Result<()> {
         if std::mem::take(&mut self.gaps) {
-            let ends = self.offsets.get(1..).unwrap_or_default();
-            (self.offsets, self.bytes) = close_up(ends, &self.bytes, valid)?;
-            self.tags = Vec::new();
+            self.set_aside();
+            (self.offsets, self.bytes) = close_up(&std::mem::take(&mut self.before), valid)?;
         }
         Ok(())
     }
@@ -666,17 +748,42 @@ impl TextBuffers {
     /// Keeps the `n` texts of a plain page as they are in it; `false`, with nothing done, when they are
     /// too many bytes to be kept so.
     fn keep_page(&mut self, cur: &mut Cur, n: usize, budget: &mut Budget) -> Result<bool> {
+        if self.own {
+            self.set_aside();
+        }
         let base = self.bytes.len();
-        let Some(tag) = self.tag else { return Ok(false) };
+        let Some(marked) = self.marked else {
+            return Ok(false);
+        };
         if u32::try_from(base.saturating_add(cur.left())).is_err() {
             return Ok(false);
         }
-        let page = cur.buf.get(cur.pos..).unwrap_or_default();
+        let (at, longest) = self.note_texts(
+            cur.buf.get(cur.pos..).unwrap_or_default(),
+            base,
+            marked,
+            n,
+            budget,
+        )?;
+        self.bytes.extend_from_slice(cur.take(at)?);
+        self.clear_lengths(n, longest);
+        Ok(true)
+    }
+
+    /// Notes where each of the `n` texts at the start of `page` ends, `base` bytes coming before them, and
+    /// what `marked` says of them: gives the bytes they all take, and the longest one's.
+    fn note_texts(
+        &mut self,
+        page: &[u8],
+        base: usize,
+        marked: Marks,
+        n: usize,
+        budget: &mut Budget,
+    ) -> Result<(usize, usize)> {
         let truncated = || bad("a page's values are truncated");
-        let (mut at, mut longest) = (0usize, 0usize);
+        let (mut at, mut longest, mut marks) = (0usize, 0usize, self.marks);
         // (a page that says more texts than it has lengths for is refused below)
         self.offsets.reserve(n.min(page.len() / GAP));
-        self.tags.reserve(n.min(page.len() / GAP));
         for _ in 0..n {
             let (len, rest) = page
                 .get(at..)
@@ -684,7 +791,7 @@ impl TextBuffers {
                 .ok_or_else(truncated)?;
             let len = u32::from_le_bytes(*len) as usize;
             // (while the page is near the processor)
-            self.tags.push(tag(rest.get(..len).ok_or_else(truncated)?));
+            marks |= marked(rest.get(..len).ok_or_else(truncated)?);
             at = at.saturating_add(GAP).saturating_add(len);
             longest = longest.max(len);
             // (it fits: the end of the page does)
@@ -692,7 +799,41 @@ impl TextBuffers {
         }
         budget.check_value(longest)?;
         budget.charge(at.saturating_sub(n.saturating_mul(GAP)))?;
-        self.bytes.extend_from_slice(cur.take(at)?);
+        self.marks = marks;
+        Ok((at, longest))
+    }
+
+    /// Takes the plain page `page`, whose `n` texts start at `at`, as the buffer of these rows, or of them alone when there may
+    /// be several; it is given back when it cannot be.
+    fn take_page(
+        &mut self,
+        mut page: Vec<u8>,
+        at: usize,
+        n: usize,
+        budget: &mut Budget,
+    ) -> Result<Option<Vec<u8>>> {
+        let start = u32::try_from(at)
+            .ok()
+            .filter(|_| u32::try_from(page.len()).is_ok());
+        let (Some(marked), Some(start)) = (self.marked, start) else {
+            return Ok(Some(page));
+        };
+        let texts = page.get(at..).unwrap_or_default();
+        let (len, longest) = self.note_texts(texts, at, marked, n, budget)?;
+        if let Some(first) = self.offsets.first_mut() {
+            *first = start;
+        }
+        // (the levels before them are no text)
+        page.iter_mut().take(at).for_each(|b| *b = 0);
+        page.truncate(at.saturating_add(len));
+        self.bytes = page;
+        self.own = true;
+        self.clear_lengths(n, longest);
+        Ok(None)
+    }
+
+    /// Makes the bytes before each of the last `n` texts ASCII, when the longest is of `longest` bytes.
+    fn clear_lengths(&mut self, n: usize, longest: usize) {
         if longest > 127 {
             // a length whose bytes are not all ASCII
             let ends = self.offsets.iter().rev().skip(1).take(n);
@@ -703,7 +844,6 @@ impl TextBuffers {
                 }
             }
         }
-        Ok(true)
     }
 
     /// Goes on with codes into `dictionary`: the plain values read before it, if any, are entries after
@@ -788,14 +928,36 @@ impl Codes {
         levels: Option<&Validity>,
     ) -> Result<()> {
         let first = self.rows.len();
-        let places = &mut self.places;
-        enc::hybrid_into(cur, w, nn, &mut self.rows, |index| {
-            let place = places.get_mut(index as usize)?;
+        let (places, rows) = (&mut self.places, &mut self.rows);
+        let mut place_of = |places: &mut [u32], index: u32| -> Result<u32> {
+            let outside = || bad("a dictionary index out of range");
+            let place = places.get_mut(index as usize).ok_or_else(outside)?;
             if *place == 0 {
-                used.push(*dict.get(index as usize)?);
-                *place = u32::try_from(used.len()).ok()?;
+                used.push(*dict.get(index as usize).ok_or_else(outside)?);
+                *place = u32::try_from(used.len()).map_err(|_| outside())?;
             }
-            Some(*place)
+            Ok(*place)
+        };
+        enc::hybrid_each(cur, w, nn, |some| {
+            match some {
+                enc::Codes::Same(index, n) => rows.extend(std::iter::repeat_n(place_of(places, index)?, n)),
+                enc::Codes::Each(some) => {
+                    // (most have no entry met for the first time: they are read without a way out for each)
+                    let (from, mut known) = (rows.len(), true);
+                    rows.extend(some.iter().map(|index| {
+                        let place = places.get(*index as usize).copied().unwrap_or(0);
+                        known &= place != 0;
+                        place
+                    }));
+                    if !known {
+                        rows.truncate(from);
+                        for index in some {
+                            rows.push(place_of(places, *index)?);
+                        }
+                    }
+                }
+            }
+            Ok(())
         })?;
         let Some(levels) = levels else {
             return Ok(());
@@ -803,19 +965,40 @@ impl Codes {
         if nn < levels.rows().saturating_sub(levels.nulls()) {
             return Err(bad("fewer values than definition levels"));
         }
-        // the codes to their rows, the last first; which rows are blank follows no pattern a processor can
-        // predict, so the code that may be a row's is read whether it is or not
-        self.rows.resize(first.saturating_add(levels.rows()), 0);
-        let rows = self.rows.get_mut(first..).unwrap_or_default();
-        let mut left = levels.rows().saturating_sub(levels.nulls());
-        for (row, level) in levels.iter().enumerate().rev() {
-            let code = rows.get(left.wrapping_sub(1)).copied().unwrap_or(0);
-            if let Some(slot) = rows.get_mut(row) {
-                *slot = code & u32::from(level).wrapping_neg();
-            }
-            left = left.wrapping_sub(usize::from(level));
-        }
+        to_their_rows(&mut self.rows, first, levels);
         Ok(())
+    }
+}
+
+/// Puts the codes from `first` on, those of the rows that `levels` says hold a value, at their rows, 0 at the others.
+fn to_their_rows(codes: &mut Vec<u32>, first: usize, levels: &Validity) {
+    codes.resize(first.saturating_add(levels.rows()), 0);
+    let rows = codes.get_mut(first..).unwrap_or_default();
+    let mut left = levels.rows().saturating_sub(levels.nulls());
+    // the last first: a code goes to its own row or to one after it
+    for (at, word) in levels.words().iter().enumerate().rev() {
+        let from = at.saturating_mul(64);
+        let to = rows.len().min(from.saturating_add(64));
+        let held = word.count_ones() as usize;
+        let before = left.saturating_sub(held);
+        if held == 0 {
+            rows.get_mut(from..to).unwrap_or_default().fill(0);
+        } else if held == to.saturating_sub(from) && left <= to {
+            rows.copy_within(before..left, from);
+        } else {
+            // which rows are blank follows no pattern a processor can predict, so the code that may be a row's is
+            // read whether it is or not
+            let mut left = left;
+            for row in (from..to).rev() {
+                let level = (word >> (row - from)) as u32 & 1;
+                let code = rows.get(left.wrapping_sub(1)).copied().unwrap_or(0);
+                if let Some(slot) = rows.get_mut(row) {
+                    *slot = code & level.wrapping_neg();
+                }
+                left = left.wrapping_sub(level as usize);
+            }
+        }
+        left = before;
     }
 }
 
@@ -899,6 +1082,33 @@ impl AsTyped {
 impl Target for AsTyped {
     type Dict = Dict;
     const PLAIN: bool = true;
+
+    fn take_page(
+        &mut self,
+        page: Vec<u8>,
+        at: usize,
+        encoding: i32,
+        levels: Option<&Validity>,
+        nn: usize,
+        budget: &mut Budget,
+    ) -> Result<Option<Vec<u8>>> {
+        let texts = self.conv != Conv::Uuid && self.phys == PhysType::ByteArray && encoding == enc::PLAIN;
+        let Buffers::Text(t) = &mut self.buffers else {
+            return Ok(Some(page));
+        };
+        let kept = t.gaps && t.marked.is_some() && t.entries.is_none();
+        // (nothing read yet, or a page worth a buffer)
+        let first = t.sole && t.offsets.len() == 1 || t.several && page.len() >= OWN;
+        if !texts || !kept || !first || nn == 0 {
+            return Ok(Some(page));
+        }
+        t.set_aside();
+        let page = t.take_page(page, at, nn, budget)?;
+        if page.is_none() {
+            self.valid.push_page(levels, nn);
+        }
+        Ok(page)
+    }
 
     fn plain_dictionary(
         &mut self,
@@ -1131,15 +1341,24 @@ impl Target for AsTyped {
                 Ok(())
             }
             Buffers::Bool(ref mut values) => {
-                let p = page_phys(cur, encoding, self.phys, nn, budget)?;
-                let Phys::Bool(v) = p else {
-                    return Err(bad("values of another physical type"));
-                };
-                push_compact(values, &mut self.valid, levels, nn, |k, _| {
-                    v.get(k)
-                        .copied()
-                        .ok_or_else(|| bad("fewer values than definition levels"))
-                })
+                if encoding == enc::RLE && self.phys == PhysType::Boolean {
+                    let len = cur.u32_le()? as usize;
+                    enc::hybrid_each(&mut Cur::new(cur.take(len)?), 1, nn, |some| {
+                        match some {
+                            enc::Codes::Same(b, n) => values.extend(std::iter::repeat_n(b == 1, n)),
+                            enc::Codes::Each(some) => values.extend(some.iter().map(|b| *b == 1)),
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    let Phys::Bool(v) = page_phys(cur, encoding, self.phys, nn, budget)? else {
+                        return Err(bad("values of another physical type"));
+                    };
+                    let v = v.get(..nn);
+                    values.extend_from_slice(v.ok_or_else(|| bad("fewer values than definition levels"))?);
+                }
+                self.valid.push_page(levels, nn);
+                Ok(())
             }
             Buffers::Int(ref mut values) => {
                 let p = page_phys(cur, encoding, self.phys, nn, budget)?;
@@ -1249,7 +1468,6 @@ impl Target for AsTyped {
                     t.codes.truncate(rows);
                 } else if t.gaps {
                     t.offsets.truncate(t.offsets.len().saturating_sub(defined));
-                    t.tags.truncate(t.tags.len().saturating_sub(defined));
                     t.bytes.truncate(t.offsets.last().map_or(0, |end| *end as usize));
                 } else if let Some(end) = t.offsets.get(rows).copied() {
                     t.bytes.truncate(end as usize);
@@ -1273,16 +1491,33 @@ impl AsTyped {
         Ok(Dict::Text(entries))
     }
 
-    /// The texts of plain pages are to be kept as they are, with what `tag` makes of each.
-    pub(crate) fn tag_texts(&mut self, tag: Tag) {
+    /// The texts of plain pages are to be kept as they are, with what `marked` says of them, in one buffer or `several`.
+    pub(crate) fn mark_texts(&mut self, marked: Marks, several: bool) {
         if let Buffers::Text(t) = &mut self.buffers {
-            (t.gaps, t.tag) = (true, Some(tag));
+            (t.gaps, t.marked, t.several) = (true, Some(marked), several);
+        }
+    }
+
+    /// The rows are those of one page, which they may keep ([`Target::take_page`]).
+    pub(crate) fn one_page(&mut self) {
+        if let Buffers::Text(t) = &mut self.buffers {
+            t.sole = true;
+        }
+    }
+
+    /// Some of the rows are given by a dictionary and some are not.
+    pub(crate) fn dictionary_given_up(&mut self) {
+        if let Buffers::Text(t) = &mut self.buffers {
+            t.given_up = true;
         }
     }
 
     /// Makes room for the pages of a column of texts, of `bytes` bytes in all.
     pub(crate) fn expect_bytes(&mut self, bytes: usize) {
-        if let Buffers::Text(t) = &mut self.buffers {
+        // (one of several is as long as what it is given)
+        if let Buffers::Text(t) = &mut self.buffers
+            && !t.several
+        {
             t.expected = bytes;
         }
     }
@@ -1331,15 +1566,19 @@ impl AsTyped {
                         None => {
                             // (one offset more than there are texts, or rows)
                             let gone = if t.gaps { defined } else { rows };
+                            let start = t.offsets.first().copied().unwrap_or(0);
                             let first = t.offsets.get(gone).copied().unwrap_or(0);
                             t.offsets.drain(..gone.min(t.offsets.len()));
-                            for end in &mut t.offsets {
-                                *end = end.saturating_sub(first);
+                            // (a page's own buffer stays when most of it is these rows': the texts start where the
+                            // others end)
+                            if !t.own || first as usize > t.bytes.len() / 8 {
+                                for end in &mut t.offsets {
+                                    *end = end.saturating_sub(first);
+                                }
+                                t.bytes = t.bytes.get(first as usize..).unwrap_or_default().to_vec();
                             }
-                            t.bytes.drain(..t.bytes.len().min(first as usize));
-                            t.tags.drain(..gone.min(t.tags.len()));
                             let gaps = if t.gaps { defined.saturating_mul(GAP) } else { 0 };
-                            (first as usize).saturating_sub(gaps)
+                            (first.saturating_sub(start) as usize).saturating_sub(gaps)
                         }
                     };
                     budget.refund(charged);
@@ -1417,9 +1656,6 @@ impl AsTyped {
             let Dict::Text(dictionary) = dict else {
                 return Err(bad("a dictionary of another type"));
             };
-            if t.entries.is_none() {
-                t.start_entries(dictionary, &self.valid)?;
-            }
             let entries = dictionary;
             // the page's text is charged in one go; with a code out of the dictionary or a text too long, one
             // by one, to stop at the first
@@ -1442,14 +1678,19 @@ impl AsTyped {
                 total = total.checked_add(len).ok_or_else(|| bad("too much text"))?;
             }
             budget.charge(total)?;
+            if t.spread_codes(codes, dictionary, total)? {
+                self.valid.push_page(levels, codes.len());
+                return Ok(());
+            }
+            if t.entries.is_none() {
+                t.start_entries(dictionary, &self.valid)?;
+            }
             match levels {
                 None => t.codes.extend_from_slice(codes),
                 Some(levels) => {
-                    let mut codes = codes.iter().copied();
-                    let rows = levels
-                        .iter()
-                        .map(|l| if l { codes.next().unwrap_or(0) } else { 0 });
-                    t.codes.extend(rows);
+                    let first = t.codes.len();
+                    t.codes.extend_from_slice(codes);
+                    to_their_rows(&mut t.codes, first, levels);
                 }
             }
             self.valid.push_page(levels, codes.len());
@@ -1575,16 +1816,10 @@ impl AsTyped {
                     codes: t.codes,
                     valid,
                 },
-                None if t.gaps => {
-                    let mut ends = t.offsets;
-                    ends.drain(..1.min(ends.len()));
-                    TextValues::Pages {
-                        ends,
-                        tags: t.tags,
-                        bytes: t.bytes,
-                        valid,
-                    }
-                }
+                None if t.gaps => TextValues::Pages {
+                    parts: t.into_parts(),
+                    valid,
+                },
                 None => TextValues::Plain {
                     offsets: t.offsets,
                     bytes: t.bytes,

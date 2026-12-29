@@ -377,9 +377,9 @@ impl SignIns {
             g.absent.remove(&key);
         }
         let me = self.clone();
-        let spawned = std::thread::Builder::new()
-            .name("bicraft-sign-in".into())
-            .spawn(move || {
+        let spawned = bicraft_env::threads::let_go(
+            std::thread::Builder::new().name("bicraft-sign-in".into()),
+            move || {
                 let deadline = Instant::now() + FLOW_TIMEOUT;
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match flow {
                     Flow::Browser(f) => f.finish(&client, deadline, &cancel),
@@ -390,10 +390,9 @@ impl SignIns {
                     Ok(Err(e)) => me.fail(&key, &cancel, e.message),
                     Err(_) => me.fail(&key, &cancel, "the sign-in stopped unexpectedly".into()),
                 }
-            });
-        spawned
-            .map(|_| ())
-            .map_err(|e| format!("cannot start the sign-in ({e})"))
+            },
+        );
+        spawned.map_err(|e| format!("cannot start the sign-in ({e})"))
     }
 
     /// Waits up to `timeout` while the source's sign-in is pending.

@@ -45,18 +45,21 @@ function that cannot unwind) passed every macOS check. Two macOS-only tests now 
 app in a real window; elsewhere each prints a note and passes:
 
 - **`macos_dialog`** (`apps/bicraft-desktop/tests/macos_dialog.rs`, `harness = false`: eframe
-  needs the main thread), run with `BICRAFT_MACOS_GUI_TEST=1`. The app, in the desktop's own
-  shell (no settings file, no recovery journal) with the Retail template open, gets Cmd+O as an
-  egui key event through eframe's `raw_input_hook` (in-process input, never OS-level input),
-  which takes the app's own path to the native Open dialog. While the dialog is up, a second
-  thread asks for a repaint every 5 ms for 10 s, then ends the process with exit 0 and prints
-  how many wake-ups it sent. It does not reproduce the abort: on GitHub's `macos-15-intel`
-  runner (2026-12-16) the 0.8.0 code passed it too (the dialog up, 531 wake-ups in 10 s, no
-  abort); the Apple silicon runner was not available that day. Wake-ups alone do not reach the
-  abort, which likely needs input events delivered to the window while the dialog is up (the
-  report's trackpad). So the test guards that the native Open dialog comes up and the app keeps
-  running, not the abort itself. Reproducing the abort would take a mouse event posted through
-  AppKit, which needs `unsafe` code and the maintainers' decision.
+  needs the main thread), run with `BICRAFT_MACOS_GUI_TEST=1`. What aborts the app is the main run
+  loop running for a moment in its default mode while a dialog blocks inside winit's handler, as
+  AppKit runs it for a trackpad gesture: winit then delivers there the events it held back.
+  Wake-ups, clicks, drags and the wheel do not do it (the test of 2026-12-16 only woke the loop,
+  and 0.8.0's code passed it). The test makes that nested run itself. The AppKit calls need
+  `unsafe` in Rust, which the workspace forbids, so it writes a small Objective-C library, builds it
+  with the runner's `clang` and loads it with `DYLD_INSERT_LIBRARIES` into copies of itself: a timer
+  that, every 100 ms while a file panel is up, runs the main run loop for 20 ms, a hundred times.
+  Six copies, one after the other, each the app in the desktop's own shell (no settings file, no
+  recovery journal) with the Retail template open: `open` (Cmd+O through eframe's `raw_input_hook`,
+  never OS-level input), `save-as` and `folder` (New project) with the app's own dialogs, which must
+  live through the hundred runs; then `open-blocking`, `save-as-blocking` and `folder-blocking`, with
+  a blocking `rfd::FileDialog` called from the frame as in 0.8.0, which must end with SIGABRT and
+  winit's message. A blocking dialog that lives fails the test: it would no longer see the issue. The
+  log has a line for each copy, `ok` or `FAILED` and why; the three aborts in it are expected.
 - **The release smoke test's window check** (`xtask/src/dist/smoke.rs`, `window`), run by
   `cargo xtask dist` on a macOS target with `BICRAFT_SMOKE_WINDOW=1`: the test cannot tell by
   itself whether the session can show a window, so the workflow says so. It saves the synthetic
@@ -70,7 +73,7 @@ app in a real window; elsewhere each prints a note and passes:
 
 Where they run: the `test (macos-latest)` job of `ci.yml` runs `macos_dialog` in a step of its
 own after the gate's tests (`BICRAFT_MACOS_GUI_TEST=1 cargo test -p bicraft-desktop --test
-macos_dialog`; the step fails on an abort or a signal), and `release.yml` sets
+macos_dialog`; the step fails when a copy does not end as it must), and `release.yml` sets
 `BICRAFT_SMOKE_WINDOW=1` on the `cargo xtask dist` step of its two macOS builds. In the gate's own
 test run (nextest, or `cargo test`) `macos_dialog` lists one test and prints its note.
 
@@ -79,8 +82,10 @@ open the window, the app starts again with OpenGL by itself (`--renderer gl`, G1
 test's window check also tries OpenGL with no change of its own; `macos_dialog` builds its own
 window with wgpu and does not. When no renderer starts, the app ends with eframe's
 `WGPU error: …` (and OpenGL's error), and both tests say "no GPU surface on this runner" so it is
-not taken for a BIcraft bug. Neither test has run yet (2026-12-16): the
-first run is a manual workflow run on the public repository, and what it shows goes here.
+not taken for a BIcraft bug. The library was tried by the maintainers on GitHub's Macs on 2026-12-25 with the
+published archives: 0.8.0 aborts at the first nested run, 0.10.0 lives. `macos_dialog` as rewritten that day ran on
+GitHub's Macs, Apple silicon and Intel, the same night: the app's three dialogs lived through a hundred runs of the loop each, and the three blocking ones ended
+with SIGABRT and winit's message.
 
 ## The gate
 
@@ -197,7 +202,7 @@ The gate shares its machines, so a test must not take a busy machine for a fault
   `HttpConfig::idle_clock` when a test gives one, which moves only when told to.
 - **Nothing of the user's**: `cargo xtask ci` turns off the caches kept from one session to the next
   (`BICRAFT_TABLE_CACHE`, `BICRAFT_AGG_CACHE`), which a slow load fills; a test run by hand that counts loads
-  names a folder of its own (`Session::set_table_cache`).
+  names a folder of its own (`Session::set_kept_folder`).
 - **A minute for each visual**: a visual evaluated for more than five seconds shows its refusal instead of its
   data, which a test then compares. `cargo xtask ci` sets `BICRAFT_VISUAL_SECONDS=60`; a run by hand on a busy
   machine does the same.
@@ -207,17 +212,34 @@ The gate shares its machines, so a test must not take a busy machine for a fault
   this one is just then, and the budget is that much longer. The time that follows the square of an
   input's size is over it all the same (30 times the budget was refused on a machine 33 times slower).
 
+## The tables of a second session
+
+A project opened again reads its tables from the folder that keeps them
+([storage-engine.md](storage-engine.md#tables-kept-between-sessions-cratesenginesrcpreview_keptrs-2026-12-23-g270)) instead of loading them. With
+`BICRAFT_TABLE_READ_BACK=1`, every table a session takes in (loaded, computed, queried, given by a test) is written as a file
+of that folder is, read back, and used so; nothing is put on the disk. Any test runs so:
+
+```sh
+BICRAFT_TABLE_READ_BACK=1 cargo test -p bicraft-engine
+```
+
+`cargo xtask heavy` runs all those of `bicraft-engine` and `bicraft-engine-tests` this way each night.
+
 ## The engine's work, counted
 
 A machine that builds and tests other things at the same time says nothing true of a query's time, so no
 time is a gate. What the DAX evaluator does for a query does not depend on the machine: the test `work_counts`
 of `bicraft-engine-tests` (`crates/engine/tests/work_counts/`), a part of the ordinary suite, counts it for
-63 questions and compares it with a reviewed file, `counts.txt`.
+63 questions and compares it with a reviewed file, `counts_by_blocks.txt`. With the old evaluator (`BICRAFT_BATCH=0`) the file is `counts.txt`: the two do not read the same rows as often.
 
 - **The questions**: the 22 of the engine bench and two more on its sales star, and those of three models drawn from
   a seed ([benchmarks.md](benchmarks.md#data-nobody-tuned-for-2026-12-23)): a survey with a many-to-many
-  relationship and many blanks, orders with three tables of facts, timesheets with a parent-child table. 200,000 rows each,
+  relationship and many blanks, orders with three tables of facts, timesheets with a parent-child table, the last two over
+  calendars of 47 and 35 years. 200,000 rows each,
   loaded from CSV files, saved and opened again. Each is asked from cold caches.
+- **When the drawing changes** (`xtask/src/engine_unseen/models.rs`), the questions of the drawn models are written again
+  for the names and values now drawn, one for one, and counted. First count the former questions over the former drawing with
+  the engine of the day: what goes up there is the engine's, the rest is the data's.
 - **The counts**: `scans` started, `passes` over a column, `blocks` of 2,048 rows and `values` read from columns (the
   scan kernels, `crates/scan/src/count.rs`), `rows` scanned for the evaluator, its `steps`, the rows it took
   `one_by_one` (`dax.evaluate {detail: true}`: [mcp.md](mcp.md)) and the `bytes` allocated. `fast` or `general` before
@@ -248,6 +270,26 @@ It was seen red on three commits of 2026-12-24 taken back one at a time: 748d80a
 relationship is one scan: 1 scan became 18, on 4 questions), 7c7b35bc (one row of a large table is a grouping: 17
 scans became 31) and c2775f18 (a blank in an imported column: 1 scan became 104, and a rank took 32 times the
 steps). The last two no longer revert alone: their condition was put back by hand.
+
+## Every page, by both engines
+
+Until the evaluator leaves the product ([batch-evaluation.md](batch-evaluation.md#what-to-do)), what a page shows is compared
+between it (`BICRAFT_BATCH=0`) and the plan by blocks, visual by visual: `pages_both_ways_tests` of `bicraft-engine-tests`, and
+`direct_query::agg_tests::pages_tests` of `bicraft-engine` for tables read from a source (`testsupport/both_engines.rs`).
+
+- **How.** The switch is read once by a process and a visual is evaluated on several threads, so the test runs itself twice, a process for
+  each engine, and compares what they wrote: each visual of the snapshot, whole (values, order, formats, colours, bars, icons, totals,
+  subtotals, sparklines, errors). Two doubles may differ by their last digits (1e-12 of their size), whole numbers may not. The process of
+  the plan also fails when anything in it asks the evaluator (`BICRAFT_OLD_CALLERS`).
+- **What.** The built-in templates, the recipes of the corpus, the reports of the guide and of the examples, the projects and files of the
+  fixtures, the pages that SQL works out, the twelve businesses, and pages drawn from a seed. As opened, for some of them saved as a PBIP
+  folder and as a PBIX, opened again and refreshed, then after each kind of gesture: slicers, clicks, drills, sorts, bookmarks, cards of the
+  Filters pane, a window of rows, records, drill-through, tooltips; filters of a page, roles, and an edited measure.
+- **Not a difference.** What the evaluator gives up (more than 20,000 combinations) and the plan answers: counted apart.
+- **The gate** does each gesture once a page, on three pages of a report: some 41 s on four cores, and 25 for the source.
+- **Other reports**: `BICRAFT_BOTH_FILES=FOLDER` draws the `.pbix` and `.pbip` files of a folder too, `BICRAFT_BOTH_CASE=TEXT` those whose
+  name contains a text, `BICRAFT_FUZZ_SEED` and `BICRAFT_FUZZ_CASES` other drawn pages; `BICRAFT_BOTH_SHOW=N` prints N differences, with
+  the fields, measures and filters of each visual.
 
 ## The nightly path
 
@@ -308,14 +350,25 @@ cargo xtask heavy [--list | --filter-out]
 | `bicraft-web` | `fuzz_smoke` | `BICRAFT_FUZZ_SMOKE_ITERS=200000` (20000) |
 | `bicraft-engine` | `storage_fuzz::storage_fuzz_matches_the_reference_evaluator`, `aggs_tests::aggregations_fuzz_matches_the_fact`, `percentiles_tests` (percentiles, deviations, sums of doubles and running totals, to the bit) | `BICRAFT_FUZZ_CASES=2400` (240, 120 and 240) |
 | `bicraft-engine` | `same_tests` (every fast path, a saved and reopened model, a visual's rows made every way, a continuous axis' points, DirectQuery over the fake server) | `BICRAFT_FUZZ_CASES=2400` (240, 96, 60, 48 and 72) |
+| `bicraft-scan` | `seams_tests` (the comparisons with plain loops, every cut and every way drawn at random) | `BICRAFT_SEAM_DRAWS=40` (2) |
+| `bicraft-engine` | `batch::seams_tests` (random questions answered the same wherever the loops are cut, and stopped in the middle) | `BICRAFT_FUZZ_CASES=3000` (240, 240, 120 and 96) |
+| `bicraft-engine` | `batch::hostile_tests` (questions made of any pieces, functions given anything: an answer or an error in words, [fuzzing.md](fuzzing.md#hostile-questions-the-plan-by-blocks)) | `BICRAFT_HOSTILE_CASES=20000` (600 and 400) |
+| `bicraft-engine` | `batch::seams_tests::the_plan_answers_the_same_wherever_its_loops_are_cut` over tables of 140,000 rows, which cross the program's own sizes, on one thread and on 2, 3 or 7 | `BICRAFT_FUZZ_ROWS=140000` `BICRAFT_FUZZ_CASES=240` (not in the gate) |
+| `bicraft-engine` | the random comparisons of the plan by blocks over their own models, asked under drawn cuts ([how](storage-engine.md#the-cuts-drawn-at-random-2026-12-28-g919)) | `BICRAFT_FUZZ_CUTS=2` (not in the gate) |
+| `bicraft-engine` | the random comparisons of the plan by blocks, and `batch::limits_tests`, with the sizes that ship ([how](storage-engine.md#the-sizes-that-ship-2026-12-29-g1060)) | `BICRAFT_REAL_LIMITS=1` `BICRAFT_FUZZ_SEED=10600001` `BICRAFT_FUZZ_CASES=960` (240, with sizes lowered) |
+| `bicraft-engine` | the same comparisons over sales of 140,000 rows, of up to 20,000 products and tags, a question left out past 20 s | `BICRAFT_REAL_LIMITS=1` `BICRAFT_FUZZ_SEED=10600002` `BICRAFT_FUZZ_ROWS=140000` `BICRAFT_FUZZ_MEMBERS=20000` `BICRAFT_FUZZ_CASES=48` (not in the gate) |
+| `bicraft-scan` | `distinct::tests::rows_past_what_is_held_at_once_are_in_their_groups` past the 33,554,432 rows held at once | `BICRAFT_SCAN_ROWS=34000000` (40000) |
 | `bicraft-engine` | `same_tests::every_fast_path_answers_as_the_general_evaluator` over the seven random models the gate leaves out | `BICRAFT_FUZZ_SEED=1514012673` `BICRAFT_FUZZ_CASES=84` |
+| `bicraft-engine`, `bicraft-engine-tests` | every test, the random comparisons at the gate's size, on tables written as the folder of kept tables has them and read back ([below](#the-tables-of-a-second-session)) | `BICRAFT_TABLE_READ_BACK=1` (unset: tables as loaded) |
 | `bicraft-engine` | `cells_tests::composite_cells_agree_with_the_cells_one_by_one` | `BICRAFT_FUZZ_CASES=800` (160) |
-| `bicraft-engine` | `unseen_tests::unseen_answers_match_the_general_evaluator` and `unseen_blank_members_match_the_rows` (the answers of the [unseen-data bench](benchmarks.md#data-nobody-tuned-for-2026-12-23), never its times) | `BICRAFT_UNSEEN_MODELS=14`, `BICRAFT_UNSEEN_ROWS=2000` (2 models of 300 rows) |
+| `bicraft-engine` | `unseen_tests::unseen_answers_match_the_general_evaluator` and `unseen_blank_members_match_the_rows` (the answers of the [unseen-data bench](benchmarks.md#data-nobody-tuned-for-2026-12-23), never its times) | `BICRAFT_UNSEEN_MODELS=17`, `BICRAFT_UNSEEN_ROWS=2000` (2 models of 300 rows) |
+| `bicraft-engine-tests` | `pages_both_ways_tests` ([every page, by both engines](#every-page-by-both-engines)) | `BICRAFT_BOTH=all` (unset: each gesture once a page), `BICRAFT_FUZZ_CASES=36` (6) |
+| `bicraft-engine` | `pages_tests` (the templates over a source) | `BICRAFT_BOTH=all` (unset: four templates, each gesture once a page) |
 | `bicraft-engine-tests` | `undo::tests` (random sequences of every command, undone and redone) | `BICRAFT_FUZZ_CASES=1095` (56; 219 give each command that changes the session a sequence) |
 | `bicraft-data` | `m::tests_same` (CSV, Parquet, JSON and Excel files read packed and value by value) | `BICRAFT_FUZZ_CASES=6000` (200, and 150 each for the others) |
 | `bicraft-engine-tests` | `merge::pairs` (random pairs of changes to one project, merged both ways round) | `BICRAFT_FUZZ_CASES=1200` (120) |
 | `bicraft-engine` | `rls_large_tests` (readers held to roles on three large models, against the same models without the hidden rows) | `BICRAFT_RLS_ROWS=30000000` (2100000) |
-| `bicraft-engine` | `chains_tests::generated_files_survive_chains_of_conversions` (generated models and reports through every file kind and back, edited in between) | `BICRAFT_GENERATED_CASES=3000` (200) |
+| `bicraft-engine-tests` | `chains_tests::generated_files_survive_chains_of_conversions` (generated models and reports through every file kind and back, edited in between) | `BICRAFT_GENERATED_CASES=3000` (200) |
 | `bicraft-engine` | `storage_tests::storage_engine_matches_the_reference_*`, `mem_tests::topn_over_a_grouping_*`, `export_data::tests::an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows` | `BICRAFT_RANK_PRODUCTS=1000` (300), `BICRAFT_TOPN_ROWS=30000` (10000), `BICRAFT_EXPORT_ROWS=30000` (3000) |
 | `bicraft-engine-tests` | `schemas_tests` (every file the commands, the formatting catalogue and the templates write, against the published JSON schemas) | `BICRAFT_SCHEMA_RUN=all` (unset: a sample) |
 | `bicraft-engine` | `odd_calendars_tests` (every time function over six models, against rows made from the reference) | `BICRAFT_CALENDARS=all` (unset: one question of five, two of the five ways to answer) |
@@ -459,11 +512,12 @@ and the `plan-check` workflow runs it on pull requests and pushes. It checks tha
 
 - each row of the open table of `docs/gaps.md` links to its own entry heading in
   `docs/gaps-open.md` (or to a note), no gap id appears twice, each entry of `gaps-open.md` has a
-  row unless its heading says `— done` or `— fixed`, and no open gap also has an entry in
-  `docs/history/gaps-done.md` unless a heading says `reopened`;
+  row unless its heading says `— done` or `— fixed`, no gap has two entries in
+  `docs/history/gaps-done.md`, and no open gap has one there, unless a heading says `reopened`;
 - every relative link and `#anchor` of the tracked Markdown resolves to a tracked file or folder
   and to a heading of the target (GitHub's slugs: lower case, punctuation dropped, spaces to
-  `-`, `-1`, `-2` for duplicates) or an HTML `id`; each broken one is listed as `file:line`;
+  `-`, `-1`, `-2` for duplicates) or an HTML `id`; each broken one is listed as `file:line`. A link to a
+  folder that `.gitattributes` leaves out of the public tree (`oracles/`) counts as broken, since it is there;
 - the "Open gaps" row of ROADMAP.md's headline, between `<!-- OPEN-GAPS -->` markers, holds the
   table's count by priority (`--write` rewrites it; the default only checks), and the ranked
   table of `gaps.md` has as many rows as its "top N" heading and as many "yes" rows as its text says;

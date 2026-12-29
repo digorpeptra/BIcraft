@@ -5,12 +5,13 @@
 //! queries and native SQL with bound parameters.
 
 use std::collections::BTreeMap;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{
     CHUNK_ROWS, ChunkMaker, ColumnChunks, ConnectError, ConnectErrorKind, MadeChunks, RemoteColumn,
@@ -907,7 +908,7 @@ impl Conn {
                         }
                     };
                     let thread = std::thread::Builder::new().name("bicraft-rows".into());
-                    thread.spawn_scoped(scope, one).ok()
+                    bicraft_env::threads::let_go_in(scope, thread, one).ok()
                 })
                 .count();
             drop(made);
@@ -950,6 +951,107 @@ impl Conn {
                     Reply::Row => {}
                     Reply::Message(m) => {
                         if self.other_message(m, answer)? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// A range of a table's pages, read by [`Conn::range`].
+pub(crate) struct Range<'a> {
+    pub(crate) statement: &'a str,
+    /// The columns of its rows, as the whole statement was described.
+    pub(crate) fields: &'a [Field],
+    /// When the read of the whole table began: the command timeout is the table's.
+    pub(crate) begun: Instant,
+    pub(crate) stop: &'a AtomicBool,
+}
+
+/// Bytes of rows past which a chunk is handed over before it is full: long texts do not pile up.
+const CHUNK_BYTES: usize = 16 << 20;
+
+impl Conn {
+    /// Another handle of the connection's socket.
+    pub(crate) fn socket(&self) -> Option<TcpStream> {
+        self.io.get_ref().tcp().try_clone().ok()
+    }
+
+    /// The columns of the rows of `sql`, and those as the load knows them.
+    pub(crate) fn columns_of(&mut self, sql: &str) -> Result<(Vec<Field>, Vec<RemoteColumn>), ConnectError> {
+        let fields = self.describe(sql, &[])?;
+        let columns = fields
+            .iter()
+            .map(|f| types::column(&f.name, f.type_oid))
+            .collect();
+        Ok((fields, columns))
+    }
+
+    /// Reads the rows of a range, values in binary format, each decoded where the socket left it, and gives
+    /// their chunks. After an error the connection is in the middle of an answer.
+    pub(crate) fn range(
+        &mut self,
+        range: &Range<'_>,
+        maker: &ChunkMaker,
+        give: &mut dyn FnMut(MadeChunks) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        let left = self.command_timeout.saturating_sub(range.begun.elapsed());
+        self.io.get_mut().timed().start(left);
+        let formats: Vec<i16> = range
+            .fields
+            .iter()
+            .map(|f| i16::from(types::binary(f.type_oid)))
+            .collect();
+        let mut msg = proto::parse(range.statement, &[])?;
+        msg.extend_from_slice(&proto::bind(&[], &formats)?);
+        msg.extend_from_slice(&proto::execute(0)?);
+        msg.extend_from_slice(&proto::sync());
+        self.send(&msg)?;
+        let row = Row {
+            max_value: self.max_value,
+            fields: range.fields,
+            formats: &formats,
+        };
+        let mut answer = Answer {
+            row,
+            max_rows: usize::MAX,
+            count: 0,
+            error: None,
+        };
+        let mut scratch = String::new();
+        maker.each(give, |out| {
+            let mut bytes = 0usize;
+            loop {
+                // the rows whole in the buffer, without a copy
+                while let Some(body) = proto::buffered_row(self.io.buffer()) {
+                    let used = body.len();
+                    row.decode(body, out, &mut scratch)??;
+                    out.end_row()?;
+                    self.io.consume(used.saturating_add(proto::HEAD));
+                    bytes = bytes.saturating_add(used);
+                }
+                if range.stop.load(Ordering::Relaxed) {
+                    return Err(stopped());
+                }
+                if bytes > CHUNK_BYTES {
+                    out.hand_over()?;
+                    bytes = 0;
+                }
+                match self.next_reply(true)? {
+                    Reply::Row => {
+                        row.decode(&self.buf, out, &mut scratch)??;
+                        out.end_row()?;
+                        bytes = bytes.saturating_add(self.buf.len());
+                    }
+                    Reply::Message(Backend::ParseComplete) => {}
+                    Reply::Message(m) => {
+                        let done = self.other_message(m, &mut answer)?;
+                        if let Some(e) = answer.error.take() {
+                            return Err(e);
+                        }
+                        if done {
                             return Ok(());
                         }
                     }
@@ -1098,7 +1200,7 @@ impl Decoders<'_> {
     }
 }
 
-fn stopped() -> ConnectError {
+pub(crate) fn stopped() -> ConnectError {
     protocol("a thread that decodes the rows stopped")
 }
 

@@ -173,6 +173,12 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   while they are under 64 MiB in all. Text entries of a dictionary are shared by the ranges, each
   keeping those its rows use; a range whose rows mostly have a text of their own keeps the decoded
   buffer itself, with the hash of each text (`TextRows::of_buffer`).
+- **Kept as the file has them** (2026-12-28, G927; [storage-engine.md](../storage-engine.md)). An import asks for its rows to be kept
+  rather than coded (`SourceOptions::later`). A plain page of texts of 128 KB or more once decompressed is then a buffer of the column
+  (`TextValues::Pages`), nothing copied and nothing hashed; shorter pages, or those cut between two ranges, are copied one after the other. A
+  chunk whose writer gave its dictionary up (dictionary pages first, plain ones after: `dictionary_given_up`, seen in the encodings of its pages)
+  has mostly texts of their own, so the rows before the change of encoding are spread as texts and not looked up. Truth values are read
+  eight at a time, and runs of one index fill their rows at once.
 - **Nearer the pages** (2026-12-24, G774). Texts of `PLAIN` pages whose rows mostly have their own stay as the
   page has them, each after the four bytes of its length (`TextValues::Pages`, `TextRows::of_pages`): a page is
   copied once, and the hash of each text is made while the page is in the processor's cache
@@ -198,9 +204,23 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
 - **Texts met again on plain pages** (2026-12-25, G774). A writer whose dictionary is full writes the texts that follow
   on plain pages, repeated ones too. The thread that decodes a range keeps each text once when half of them or
   more are met again (`TextRows::shared`), told by counting their tags.
+- **Texts with a value for each row** (2026-12-25, G806). DuckDB writes a million texts as one page. When a range is
+  one such page, the page decompressed is the column's buffer itself (`Target::take_page`): it is not copied, and what
+  comes before its first text (the levels) is made zero. The thread that decodes it makes a tag of each text,
+  the same for two texts that differ by the case of ASCII letters alone, and notes whether some text is beyond ASCII or
+  may lose a character when it is stored (`tag_and_marks`, `crates/vertipaq/src/coded.rs`). These texts wait from the
+  first chunk on. At the end their tags are shared out and compared (`all_apart`, `textpool.rs`): when no two texts
+  are the same but for the case of their letters, the codes are the rows' own order and no text is hashed, looked up or copied. Only
+  texts of equal tags are read. Else the rows are numbered together as above, and the texts new to the column are
+  copied out of their buffers, or left there when one in 64 or fewer is left out.
 - **Only the columns kept** (2026-12-24, G724). `Table.SelectColumns` and `Table.RemoveColumns`, before or
   after the type step, take the fast path: the other columns are not read. Files put together by
   `Table.Combine` are read one after the other ([data-sources.md](data-sources.md#fast-csv-loading)).
+- **Steps on whole columns** (2026-12-25, G829). `Table.RenameColumns` and `Table.ReorderColumns` take the fast path
+  too, and any number of the five steps that only choose, order, rename or type columns, in any order
+  (`Shaping`, `crates/data/src/m/fastload.rs`): the names are worked out before the file is read, so none of them
+  costs a row. Left to the evaluator: a column that is not there or named twice, a missing-field argument, two
+  columns of one name, a column given two types, and types read in two languages.
 - **Decoders** (2026-12-24, G724). `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`, `DELTA_LENGTH_BYTE_ARRAY`
   and `DELTA_BYTE_ARRAY` pages go straight into the column, definition levels are kept as one bit a row,
   and a dictionary is read from its page without a buffer per entry. GZIP (RFC 1951, 1952) and ZSTD
@@ -219,7 +239,7 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   distinct values and codes, and whole numbers, doubles, dates, times, timestamps (texts, times,
   timestamps and truth values since 2026-12-24) and a currency's exact ten-thousandths as one machine number
   per row with a blank flag, or, since 2026-12-23, as their distinct values and codes too while
-  every page of the chunk gives indices into a dictionary of at most one entry for 32 rows
+  every page of the chunk gives indices into a dictionary of at most one entry for four rows (32 before 2026-12-27, G927)
   (`Reader::read_piece`; a chunk whose writer goes on with plain pages has one number per
   row). Since 2026-12-24 (G262) texts without a dictionary, or whose dictionary was full halfway, as
   writers leave a column of many texts, come as texts coded by the thread that decodes them

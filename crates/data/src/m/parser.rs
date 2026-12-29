@@ -697,6 +697,51 @@ impl Parser<'_> {
         }
     }
 
+    /// The parameters and return type of a function type, each any type: a primitive one's name, or an
+    /// expression in parentheses (`message as (type text meta [..])`, as *Adding function
+    /// documentation* writes them).
+    fn function_type(&mut self) -> Result<TypeExpr, Error> {
+        let any = || TypeExpr::Prim(MType::any());
+        let mut params = Vec::new();
+        if !self.eat("(") {
+            return Err(self.err_here("bad function type"));
+        }
+        if !self.eat(")") {
+            loop {
+                let optional =
+                    matches!(self.peek_at(1), Tok::Ident(_) | Tok::Quoted(_)) && self.eat_kw("optional");
+                let name = self.name()?;
+                let ty = if self.eat_kw("as") {
+                    self.asserted_type()?
+                } else {
+                    any()
+                };
+                params.push((name, ty, optional));
+                if self.eat(")") {
+                    break;
+                }
+                if !self.eat(",") {
+                    return Err(self.err_here("bad function type"));
+                }
+            }
+        }
+        let returns = if self.eat_kw("as") {
+            self.asserted_type()?
+        } else {
+            any()
+        };
+        let params = TypeExpr::Record(params, false);
+        Ok(TypeExpr::Function(Box::new(params), Box::new(returns)))
+    }
+
+    /// The type after `as` in a function type.
+    fn asserted_type(&mut self) -> Result<TypeExpr, Error> {
+        match &self.peek().tok {
+            Tok::Punct("(") => Ok(TypeExpr::Expr(Box::new(self.primary()?))),
+            _ => self.primary_type(),
+        }
+    }
+
     fn primary_type(&mut self) -> Result<TypeExpr, Error> {
         self.enter()?;
         let r = self.primary_type_inner();
@@ -736,8 +781,13 @@ impl Parser<'_> {
             Tok::Ident(s) if s == "function" && matches!(self.peek_at(1), Tok::Punct("(")) => {
                 self.bump();
                 // Function types keep their parameters and return type (`Type.FunctionParameters`).
-                let Some(params) = self.params() else {
-                    return Err(self.err_here("bad function type"));
+                let start = self.pos;
+                let params = self.params();
+                // (a type of another shape is read by `function_type`)
+                let plain = |t: &Tok| matches!(t, Tok::Ident(s) if s == "nullable" || primitive(s).is_some() && s != "table" && s != "function");
+                let Some(params) = params.filter(|_| !self.is_kw("as") || plain(self.peek_at(1))) else {
+                    self.pos = start;
+                    return self.function_type();
                 };
                 let returns = if self.eat_kw("as") {
                     self.nullable_primitive()?

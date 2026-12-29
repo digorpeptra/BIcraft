@@ -7,7 +7,7 @@ use super::{
     row_extra, scale, text_at, x_axis, y_grid, y_labels,
 };
 use crate::look::mix;
-use crate::spec::{Prim, domain, dressed, fmt_auto, local_num, unit_text};
+use crate::spec::{Prim, domain, dressed, est, fmt_auto, local_num, unit_text};
 
 /// Most bins drawn: a smaller size asked for is widened to it.
 pub const MAX_BINS: usize = 200;
@@ -178,8 +178,12 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let yd = axis_domain(&ax, &ys, true);
     let most = yd.lo.abs().max(yd.hi.abs());
     // the axis titles: the values' name below, what the bars measure at the left
-    let xt = o.title("xTitle", "x", &k, names_of(d, &["values"]), ax.title);
-    let yt = o.title("yTitle", "y", &k, height_name(d, dens, cumulative, lang), false);
+    let xt = o
+        .title("xTitle", "x", &k, names_of(d, &["values"]), ax.title)
+        .within(h);
+    let yt = o
+        .title("yTitle", "y", &k, height_name(d, dens, cumulative, lang), false)
+        .within(h);
     let left = PAD + yt.h + 36.0 + gutter_extra(&k, &ty, &yd, lang, "");
     let right = w - PAD;
     let top = PAD + 6.0;
@@ -192,6 +196,22 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     if ax.gridlines {
         y_grid(out, &ln, &yd, left, right, top, bottom);
     }
+    // the bars' labels, every other one where a bar is narrower than its label
+    let label = |c: f64| unit_text(&tl, c, most, lang, local_num(&fmt_auto(c), lang));
+    let widest = heights.iter().filter(|c| labels && **c > 0.0);
+    let widest = widest.map(|c| est(&label(*c), tl.set.size)).fold(0.0, f64::max);
+    let widest = widest + if k.pills { 12.0 } else { 2.0 };
+    let every = crate::room::every(n, (right - left) / n as f64, widest);
+    let across = |j: usize| {
+        let at = |j: usize| scale(&xd, left, right, b.start + b.size * j as f64);
+        (at(j), at(j + 1))
+    };
+    let mut taken = crate::room::Taken::new(w);
+    for (j, c) in heights.iter().enumerate().filter(|(_, c)| **c > 0.0) {
+        let (x0, x1) = across(j);
+        taken.bar(x0, x1, scale(&yd, bottom, top, *c), bottom);
+    }
+    let pill = if k.pills { (5.0, 3.0) } else { (0.0, 0.0) };
     for (j, (count, c)) in b.counts.iter().zip(&heights).enumerate() {
         let from = if cumulative {
             b.start
@@ -214,8 +234,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         if *c <= 0.0 {
             continue;
         }
-        let x0 = scale(&xd, left, right, b.start + b.size * j as f64);
-        let x1 = scale(&xd, left, right, b.start + b.size * (j + 1) as f64);
+        let (x0, x1) = across(j);
         let bw = x1 - x0;
         // a surface gap between touching bars: 2 px in the modern looks when they are wide
         let gap = if !k.minimal() && bw > 6.0 {
@@ -228,10 +247,13 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         let y = scale(&yd, bottom, top, *c);
         u.hits.push((j, out.len()));
         out.push(o.outlined(k.bar(x0 + gap / 2.0, y, bw - gap, bottom - y, &fill, "b"), &k));
-        if labels {
+        let half = est(&label(*c), tl.set.size) / 2.0 + pill.0;
+        let (mid, tall) = ((x0 + x1) / 2.0, tl.set.size + 2.0 * pill.1);
+        let place = [mid - half, y - 2.0 - tall, mid + half, y - 2.0];
+        let inside = place[0] >= left - 3.0 && place[2] <= w;
+        if labels && j % every == 0 && inside && taken.place(place, false) {
             let first = out.len();
-            let s = unit_text(&tl, *c, most, lang, local_num(&fmt_auto(*c), lang));
-            let at = k.value_label(out, (x0 + x1) / 2.0, y, s, 'n', 7.0, tl.set.size);
+            let at = k.value_label(out, (x0 + x1) / 2.0, y, label(*c), 'n', 7.0, tl.set.size);
             if let Some(q) = out.get_mut(at) {
                 *q = dressed(q.clone(), &tl);
             }

@@ -6,7 +6,7 @@
 //! Role: export csv excel
 //!
 //! - **Summarized data**: the fields of the visual in their order, aggregated as the visual
-//!   aggregates them, under its filters, slicers and cross-filters; every level of a hierarchy.
+//!   aggregates them, under its filters, slicers and cross-filters; of a hierarchy, the levels the visual shows (G646).
 //! - **Underlying data**: each aggregated column grouped instead of aggregated, and the data
 //!   flattened as Microsoft Learn (same page) describes the underlying export, in BIcraft's
 //!   reading: the other visible columns of each table that holds an aggregated column or a
@@ -339,6 +339,12 @@ pub(crate) fn export_data_on(
         .page(&page.name)
         .and_then(|pg| pg.visual(&v.name).map(|v| (pg, v)))
         .unwrap_or((page, v));
+    if s.conceals(v) {
+        return Err(crate::snapshot::CONCEALED.into());
+    }
+    // the levels it shows of a hierarchy drilled or not
+    let drilled = crate::preview::at_drill_level(v);
+    let v = drilled.as_ref().unwrap_or(v);
     let limit = match format {
         Format::Csv => csv_rows(),
         Format::Xlsx => XLSX_ROWS,
@@ -508,6 +514,9 @@ pub(crate) fn export_data_on(
             "the rows are in the order of their own values, not of the visual's axis: {why}"
         ));
     }
+    // (what it says of amounts past the largest one)
+    let said = d.get("warnings").and_then(Value::as_array).into_iter().flatten();
+    more.extend(said.filter_map(Value::as_str).map(str::to_string));
     if exported.fields.len() >= MAX_COLUMNS {
         more.push(format!("the file holds the first {MAX_COLUMNS} columns at most"));
     }
@@ -535,6 +544,9 @@ pub(crate) fn export_data_on(
         if let Some(a) = r.get_mut("warnings").and_then(Value::as_array_mut) {
             a.extend(more.into_iter().map(Value::from));
         }
+    }
+    if let Some(past) = d.get(crate::preview::PAST_CURRENCY) {
+        r[crate::preview::PAST_CURRENCY] = past.clone();
     }
     // Desktop's own default name for a visual's data
     let name = match format {
@@ -1084,33 +1096,6 @@ fn escape_into(o: &mut String, s: &str) {
             c => o.push(c),
         }
     }
-}
-
-/// The text of a workbook's cell whose characters are written `_x0041_` ([`xml_escape`]).
-pub(crate) fn unescape_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(at) = rest.find("_x") {
-        let (before, from) = rest.split_at(at);
-        out.push_str(before);
-        let code = from
-            .get(2..6)
-            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
-        let c = code
-            .filter(|_| from.get(6..7) == Some("_"))
-            .and_then(|h| u32::from_str_radix(h, 16).ok())
-            .and_then(char::from_u32);
-        let used = if let Some(c) = c {
-            out.push(c);
-            7
-        } else {
-            out.push('_');
-            1
-        };
-        rest = from.get(used..).unwrap_or_default();
-    }
-    out.push_str(rest);
-    out
 }
 
 /// The spreadsheet column letters of 0-based column `i` (A, B, …, Z, AA, …).

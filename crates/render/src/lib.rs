@@ -45,14 +45,17 @@ pub mod hover;
 mod icc;
 mod imgs;
 pub mod inks;
+mod item_scroll;
 mod keyinf;
 pub mod legends;
 pub mod limits;
 pub mod lines;
 pub mod look;
 mod maps;
+mod nothing;
 pub mod own_hits;
 mod parts;
+mod past;
 mod pdf;
 pub mod pdf_read;
 pub mod phone;
@@ -60,6 +63,7 @@ mod pie_labels;
 pub mod places;
 pub mod regions;
 mod ribbon;
+mod room;
 mod sampling;
 mod shapes;
 mod side_legend;
@@ -73,6 +77,7 @@ mod told;
 pub mod towns;
 mod ttf_subset;
 pub mod visual_words;
+pub mod without;
 pub mod words;
 
 use std::collections::HashMap;
@@ -93,7 +98,7 @@ use crate::charts::{BarOpts, Bx, LineOpts};
 use crate::data::{Ctx, Fmt, PT, arr, auto_title, clampf, fit_of, get, img_of, key_of, nk, opacity_of, sk};
 /// The date labels of BIcraft's custom visuals (twin of their TypeScript `dateLabel`); a value's
 /// text as a cell or a slicer's item shows it.
-pub use crate::data::{mark_texts, sort_keys_of};
+pub use crate::data::{clip, mark_texts, sort_keys_of};
 pub use crate::fmt::{date_label, number_text_ungrouped, value_text, visual_date_format};
 pub use crate::fonts::{
     BUNDLED_FALLBACKS, CARLITO_BOLD, CARLITO_BOLD_ITALIC, CARLITO_ITALIC, CARLITO_REGULAR, Font, FontBook,
@@ -310,8 +315,9 @@ fn no_format_note(reason: &str, ds: &data::Dataset) -> String {
 pub struct VisualNote {
     pub name: String,
     pub visual_type: String,
-    /// `drawn`, `preview` (made-up values: the snapshot has no data), `placeholder` (a type the
-    /// renderer does not draw), `blank` (a data visual with no field bound: the empty-visual prompt)
+    /// `drawn`, `error` (it says why it can't show its data), `pending` (its data is not read yet),
+    /// `no_data` (the report has none yet), `preview` (drawn without a format or a bound value the
+    /// engine could not compute), `placeholder` (a type the renderer does not draw), `blank` (a data visual with no field bound: the empty-visual prompt)
     /// `estimate` (a key influencers visual drawn from BIcraft's own estimate, never Power BI's result) or `skipped` (outside the page, too large). A visual drawn from an empty dataset is still
     /// `drawn`: see [`VisualNote::data`].
     pub status: &'static str,
@@ -1539,6 +1545,14 @@ fn draw_visual(
         0.0
     };
     let (ly, lh) = (by + drop, b.h - drop);
+    let lacks = (own || kind.is_some_and(takes_data))
+        .then(|| without::why(v))
+        .flatten();
+    // (a body too small to be drawn, too)
+    if let Some(l) = &lacks {
+        note.status = l.status;
+        note.note = Some(l.reason.clone());
+    }
     if b.w >= 4.0
         && b.h >= 4.0
         && lh >= 1.0
@@ -1548,6 +1562,8 @@ fn draw_visual(
         if UNTURNED.contains(&kname) || own {
             body.set_mirrored(false);
         }
+        // the amounts past the largest one
+        let (b, past) = past::line(&mut body, ctx, b, v);
         match kind {
             // a visual whose query fails as a whole (a measure or a visual calculation with an error
             // in a cell, a legend with a second value, a calculation group over whole sparklines): its
@@ -1558,16 +1574,32 @@ fn draw_visual(
                 note.status = "error";
                 note.note = Some(data::clip(sk(get(get(v, "data"), "error"), "reason"), 600));
             }
+            // a visual whose fields the reader may not see (`concealed_visual` of the engine's
+            // snapshot): it holds none, and none can be added
+            _ if hidden_fields(v) => {
+                let lacks = without::why(v).unwrap_or_default();
+                without_state(&mut body, ctx, b, v, &lacks);
+                note.status = "error";
+                note.note = Some(lacks.reason);
+            }
+            // one of BIcraft's own without a field, as the others
+            None if own && no_field(v) && sk(get(v, "data"), "status") != "ok" => {
+                charts::blank_visual(&mut body, ctx, b, charts::ICON_BAR);
+                note.status = "blank";
+                empty_prompt = true;
+            }
+            // no values: why, never one made up
+            _ if lacks.is_some() => {
+                let lacks = lacks.clone().unwrap_or_default();
+                without_state(&mut body, ctx, b, v, &lacks);
+                note.status = lacks.status;
+                note.note = Some(lacks.reason);
+            }
             // the BIcraft Spec visual: its declarative spec drawn as its TypeScript draws it in
             // Power BI (docs/formats/spec-visual.md)
             None if get(v, "spec").is_object() => {
-                let ds = data::dataset(v, "spec", ctx);
+                let ds = data::dataset(v, ctx);
                 match spec::spec_body(&mut body, v, &ds, b, ctx) {
-                    Ok(_) if ds.fake => {
-                        note.status = "preview";
-                        note.note = ds.reason.clone();
-                        body_alpha = 0.5;
-                    }
                     // what it leaves out past its limits, as it says itself
                     Ok(left) => note.note = left,
                     Err(e) => {
@@ -1580,13 +1612,8 @@ fn draw_visual(
             // BIcraft's chart pack (organization chart, Venn, Marimekko, calendar heatmap): drawn
             // as their TypeScript draws them in Power BI (docs/formats/chart-pack.md)
             None if get(v, "chart_pack").is_object() => {
-                let ds = data::dataset(v, "chart_pack", ctx);
+                let ds = data::dataset(v, ctx);
                 match chart_pack::body(&mut body, v, &ds, b, ctx) {
-                    Ok(_) if ds.fake => {
-                        note.status = "preview";
-                        note.note = ds.reason.clone();
-                        body_alpha = 0.5;
-                    }
                     // what it leaves out past its limits, as it says itself
                     Ok(left) => note.note = left,
                     Err(e) => {
@@ -1599,13 +1626,8 @@ fn draw_visual(
             // BIcraft's own chart visuals (histogram, bullet, box plot, dumbbell and slope;
             // docs/formats/bicraft-visuals.md), laid out as their TypeScript lays them out
             None if get(v, "bicraft_visual").is_object() => {
-                let ds = data::dataset(v, "bicraft_visual", ctx);
+                let ds = data::dataset(v, ctx);
                 match bvis::body(&mut body, v, &ds, b, ctx) {
-                    Ok(_) if ds.fake => {
-                        note.status = "preview";
-                        note.note = ds.reason.clone();
-                        body_alpha = 0.5;
-                    }
                     // what it leaves out past its limits, as it says itself
                     Ok(left) => note.note = left,
                     Err(e) => {
@@ -1665,17 +1687,13 @@ fn draw_visual(
             Some("shape") => shapes::shape_body(&mut body, v, b, ctx),
             // the Gantt (docs/formats/gantt.md): the task list and its time line
             Some("gantt") => {
-                let ds = data::dataset(v, "gantt", ctx);
+                let ds = data::dataset(v, ctx);
                 if ds.empty {
                     charts::blank_visual(&mut body, ctx, b, charts::ICON_BAR);
                     note.status = "blank";
                     empty_prompt = true;
                 } else {
-                    if ds.fake {
-                        note.status = "preview";
-                        note.note = ds.reason.clone();
-                        body_alpha = 0.5;
-                    } else if let Some(r) = &ds.unformatted_values {
+                    if let Some(r) = &ds.unformatted_values {
                         // a dynamic format string the engine could not evaluate
                         note.status = "preview";
                         note.note = Some(no_format_note(r, &ds));
@@ -1683,6 +1701,7 @@ fn draw_visual(
                         note.note = ds.note.clone().map(|n| format!("filters ignored: {n}"));
                     }
                     let b = say_unread(&mut body, v, &ds, b, ctx, &mut note.note);
+                    let why = nothing::why("gantt", &ds, false);
                     match gantt::gantt_body(&mut body, v, &ds, b, ctx) {
                         None => {
                             bodies::placeholder(&mut body, v, b, ctx);
@@ -1694,14 +1713,18 @@ fn draw_visual(
                                 "{cut} rows outside the visual are not drawn (the reader scrolls to them)"
                             ));
                         }
-                        Some(_) => {}
+                        Some(_) => {
+                            if let Some(why) = why {
+                                nothing::under(&mut body, ctx, b, UNDER_HEADERS, why);
+                            }
+                        }
                     }
                 }
             }
             // maps, drawn offline (docs/formats/maps.md): bubbles at their latitude and
             // longitude, a shape map's custom areas, else a placeholder saying why
             Some(k) if maps::MAP_KINDS.contains(&k) => {
-                let ds = data::dataset(v, k, ctx);
+                let ds = data::dataset(v, ctx);
                 let mut unread = None;
                 let b = say_unread(&mut body, v, &ds, b, ctx, &mut unread);
                 let out = if k == "mapShape" {
@@ -1709,13 +1732,13 @@ fn draw_visual(
                 } else {
                     maps::bubble_map(&mut body, v, &ds, b, &f, ctx, k)
                 };
+                if let Some(why) = nothing::why(k, &ds, false).filter(|_| out.status == "drawn") {
+                    nothing::over(&mut body, ctx, b, why);
+                }
                 note.status = out.status;
                 note.note = out.note;
                 add_note(&mut note.note, unread);
-                if ds.fake && out.status == "drawn" {
-                    note.status = "preview";
-                    note.note = ds.reason.clone();
-                } else if out.status == "blank" {
+                if out.status == "blank" {
                     empty_prompt = v
                         .get("fields")
                         .and_then(Value::as_array)
@@ -1723,7 +1746,7 @@ fn draw_visual(
                 }
             }
             Some(k) => {
-                let ds = data::dataset(v, k, ctx);
+                let ds = data::dataset(v, ctx);
                 if ds.empty {
                     charts::blank_visual(&mut body, ctx, b, charts::ICON_BAR);
                     note.status = "blank";
@@ -1732,11 +1755,7 @@ fn draw_visual(
                         .and_then(Value::as_array)
                         .is_none_or(Vec::is_empty);
                 } else {
-                    if ds.fake {
-                        note.status = "preview";
-                        note.note = ds.reason.clone();
-                        body_alpha = 0.5;
-                    } else if let Some(u) = &ds.unformatted {
+                    if let Some(u) = &ds.unformatted {
                         // conditional formatting reading a measure the engine could not compute
                         note.status = "preview";
                         note.note = Some(format!("conditional formatting not applied: {u}"));
@@ -1751,7 +1770,7 @@ fn draw_visual(
                     }
                     // a part of a whole is not negative: how many values that leaves out
                     let mut b = b;
-                    if !ds.fake && matches!(k, "pie" | "donut" | "funnel" | "treemap") {
+                    if matches!(k, "pie" | "donut" | "funnel" | "treemap") {
                         let n = parts::negatives(&ds, &f, ctx);
                         b = parts::negatives_line(&mut body, ctx, b, n);
                         if n > 0 && note.note.is_none() {
@@ -1775,12 +1794,12 @@ fn draw_visual(
                         b = say_unread(&mut body, v, &ds, b, ctx, &mut note.note);
                     }
                     // the series and the columns past the limits
-                    if !ds.fake && SERIES_KINDS.contains(&k) {
+                    if SERIES_KINDS.contains(&k) {
                         let n = data::series_left(&ds);
                         b = parts::series_line(&mut body, ctx, b, n);
                         add_note(&mut note.note, (n > 0).then(|| format!("series not drawn: {n}")));
                     }
-                    if !ds.fake && matches!(k, "table" | "matrix") {
+                    if matches!(k, "table" | "matrix") {
                         let members = if k == "matrix" {
                             tables::columns_left(&ds)
                         } else {
@@ -1790,14 +1809,27 @@ fn draw_visual(
                         b = parts::columns_line(&mut body, ctx, b, n);
                         add_note(&mut note.note, (n > 0).then(|| format!("columns not drawn: {n}")));
                     }
+                    let why = nothing::why(k, &ds, shown);
                     match f.sm {
-                        Some(_) if !ds.fake && SM_KINDS.contains(&k) => {
+                        _ if why.is_some() && nothing::instead(k) => {
+                            nothing::draw(&mut body, ctx, b, k, why.unwrap_or(nothing::Why::Values));
+                        }
+                        Some(_) if SM_KINDS.contains(&k) => {
                             small_multiples(&mut body, &ds, b, &f, ctx, k);
                         }
-                        _ => draw_body(&mut body, &ds, b, &f, ctx, v, k),
+                        _ => {
+                            draw_body(&mut body, &ds, b, &f, ctx, v, k);
+                            if let Some(why) = why {
+                                nothing::under(&mut body, ctx, b, UNDER_HEADERS, why);
+                            }
+                        }
                     }
                 }
             }
+        }
+        if past.is_some() {
+            past::tips(&mut body, ctx, v);
+            add_note(&mut note.note, past);
         }
         // a button, image or shape with an action the reader runs (navigation, Back, drill through,
         // web URL, Apply / Clear all slicers…)
@@ -1846,7 +1878,8 @@ fn draw_visual(
         cv.link(to, (pl, ly, bw, bh), |cv| cv.draw(&body, pl, ly, body_alpha));
     }
     if empty_prompt {
-        empty_visual_prompt(&mut cv, ctx, w);
+        // under the title when there is one
+        empty_visual_prompt(&mut cv, ctx, (w, h), top);
     }
     // a measure-bound text, fill or title the engine could not compute: not what Desktop shows
     let unbound = sk(v, "preview_reason");
@@ -1861,12 +1894,18 @@ fn draw_visual(
                 .as_deref()
                 .is_some_and(|n| n.starts_with("filters ignored")))
     {
-        let label = if note.status == "preview" {
-            "no data · preview"
+        let words = if note.status == "preview" {
+            ctx.t("badge_preview", "partly computed")
         } else {
-            "filters ignored"
+            ctx.t("badge_filters", "filters ignored")
         };
         let f = Font::new(&ctx.font, 9.0 * PT * 0.8);
+        // a mark where the words have no room
+        let label = if ctx.fonts.measure(&f, &words) + 13.0 < w {
+            words.as_str()
+        } else {
+            "?"
+        };
         let tw = ctx.fonts.measure(&f, label);
         let (bw, bh) = (tw + 10.0, 14.0);
         let (bx, by) = (w - bw - 3.0, h - bh - 3.0);
@@ -1885,6 +1924,20 @@ fn draw_visual(
     page.draw(&cv, x, y, opacity);
     note.faint_labels = std::mem::take(&mut cv.faint);
     note
+}
+
+/// Where what a grid, a list or a Gantt without a row says begins, under its headers.
+const UNDER_HEADERS: f32 = 38.0;
+
+/// Whether visual `v` holds no field.
+fn no_field(v: &Value) -> bool {
+    get(v, "fields").as_array().is_none_or(Vec::is_empty)
+}
+
+/// Whether the snapshot gives visual `v` without its fields, only with the error of a reader who may
+/// not see one of them.
+fn hidden_fields(v: &Value) -> bool {
+    no_field(v) && sk(get(v, "data"), "status") == "error"
 }
 
 /// The kinds of the charts whose series the renderer caps ([`data::series_left`]).
@@ -1912,9 +1965,6 @@ fn say_unread(
     ctx: &Ctx<'_>,
     note: &mut Option<String>,
 ) -> Bx {
-    if ds.fake {
-        return b;
-    }
     let why = ctx.unread_of().or_else(|| further::first_only(v, ds.truncated));
     let Some(u) = further::Unread::of(get(v, "data"), why) else {
         return b;
@@ -2272,7 +2322,6 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
         &whole,
         ctx,
         Some(&panel_format(f, ci)),
-        false,
         charts::MAX_SCROLLED_CATEGORIES,
     );
     let mut ds = ds.clone();
@@ -2611,6 +2660,11 @@ mod bar_label_tests;
 #[cfg(test)]
 mod cuts_tests;
 #[cfg(test)]
+mod empty_box_tests;
+#[cfg(test)]
+#[path = "../../../testsupport/empty_cases.rs"]
+mod empty_cases;
+#[cfg(test)]
 mod maps_tests;
 #[cfg(test)]
 mod mirror_tests;
@@ -2618,6 +2672,13 @@ mod mirror_tests;
 mod numaxis_tests;
 #[cfg(test)]
 mod own_data_tests;
+#[cfg(test)]
+#[path = "../../../testsupport/own_sizes.rs"]
+mod own_sizes;
+#[cfg(test)]
+mod own_sizes_tests;
+#[cfg(test)]
+mod past_tests;
 #[cfg(test)]
 mod pdf_tests;
 #[cfg(test)]
@@ -2633,6 +2694,8 @@ mod tests;
 mod timeaxis_tests;
 #[cfg(test)]
 mod viewer_tests;
+#[cfg(test)]
+mod without_tests;
 
 /// What a visual whose query fails as a whole says of it (`data.error`; the data the preview kept
 /// beside it is not drawn).
@@ -2662,11 +2725,31 @@ fn visual_error(v: &Value) -> Option<VisualError> {
     })
 }
 
+/// Whether a visual of `kind` shows values: neither a decoration, nor key influencers, which has its
+/// own words.
+fn takes_data(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "text" | "button" | "image" | "nav" | "bmnav" | "shape" | "keyInf"
+    )
+}
+
+/// What visual `v` without values says: that it cannot show them and why, or that they are not read
+/// or not there yet, over the names of its fields.
+fn without_state(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, v: &Value, lacks: &without::Without) {
+    let words = lacks.words(ctx);
+    if lacks.status == "error" {
+        let headline = ctx.t(without::CANNOT_SHOW.0, without::CANNOT_SHOW.1);
+        return state_words(cv, ctx, b, &headline, &words, true);
+    }
+    state_words(cv, ctx, b, &words, &without::fields(v), false);
+}
+
 /// A visual's error state: a crossed circle and the headline over the detail, centred, in the
 /// theme's foreground and muted inks; nothing of the visual's data.
 fn visual_error_state(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, error: &VisualError) {
     let name = error.name.as_str();
-    let headline = ctx.t("visual_error", "This visual can't show its data");
+    let headline = ctx.t(without::CANNOT_SHOW.0, without::CANNOT_SHOW.1);
     let why = || match error.cause.as_str() {
         "too_large" => ctx.t(
             "visual_error_too_large",
@@ -2701,25 +2784,46 @@ fn visual_error_state(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, error: &VisualError
         ),
         _ => String::new(),
     };
-    if b.w < 24.0 || b.h < 24.0 {
+    state_words(cv, ctx, b, &headline, &detail, true);
+}
+
+/// `headline` over `detail` in the middle of `b`, under a crossed circle when `crossed` and there is
+/// room for it.
+fn state_words(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, headline: &str, detail: &str, crossed: bool) {
+    if !without::has_room(b) {
         return;
     }
     let (cx, r) = (b.w / 2.0, 9.0f32);
     let f = Font::new(&ctx.font, 12.0);
     let width = (b.w - 16.0).max(10.0);
-    let mut lines = keyinf::wrap(ctx, &f, &headline, width);
-    let detail_lines = keyinf::wrap(ctx, &f, &detail, width);
-    let room = ((b.h - r * 2.0 - 12.0) / 16.0).floor().max(0.0) as usize;
+    let mut lines = nothing::lines(ctx, &f, headline, width);
+    let detail_lines = if detail.is_empty() {
+        Vec::new()
+    } else {
+        nothing::lines(ctx, &f, detail, width)
+    };
     let heads = lines.len();
     lines.extend(detail_lines);
-    lines.truncate(room);
-    let total = r * 2.0 + 8.0 + lines.len() as f32 * 16.0;
+    // the circle goes where the headline has no room under it
+    let circled = crossed && b.h - r * 2.0 - 12.0 >= heads as f32 * 16.0;
+    let over = if circled { r * 2.0 + 8.0 } else { 0.0 };
+    let room = ((b.h - over - 4.0) / 16.0).floor().max(1.0) as usize;
+    if lines.len() > room {
+        lines.truncate(room);
+        // the rest is not said
+        if let Some(last) = lines.last_mut() {
+            *last = ctx.fonts.fit(&f, &format!("{last} …"), width);
+        }
+    }
+    let total = over + lines.len() as f32 * 16.0;
     let top = ((b.h - total) / 2.0).max(2.0);
-    let cy = top + r;
-    cv.circle(cx, cy, r, None, Some((ctx.fg, 1.5)));
-    let k = r * 0.45;
-    cv.line(cx - k, cy - k, cx + k, cy + k, ctx.fg, 1.5, None);
-    cv.line(cx - k, cy + k, cx + k, cy - k, ctx.fg, 1.5, None);
+    if circled {
+        let cy = top + r;
+        cv.circle(cx, cy, r, None, Some((ctx.fg, 1.5)));
+        let k = r * 0.45;
+        cv.line(cx - k, cy - k, cx + k, cy + k, ctx.fg, 1.5, None);
+        cv.line(cx - k, cy + k, cx + k, cy - k, ctx.fg, 1.5, None);
+    }
     for (i, line) in lines.iter().enumerate() {
         let ink = if i < heads { ctx.fg } else { ctx.muted };
         cv.text(
@@ -2728,31 +2832,42 @@ fn visual_error_state(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, error: &VisualError
                 .anchor(Anchor::Middle)
                 .base(Base::Alphabetic),
             cx,
-            top + r * 2.0 + 8.0 + 12.0 + i as f32 * 16.0,
+            top + over + 12.0 + i as f32 * 16.0,
         );
     }
 }
 
 /// The prompt on a visual that binds no field: an info icon and the `empty_visual` text (UI
 /// language) at the top left, 12 px #252423, where Desktop 2.158 draws its own prompt.
-fn empty_visual_prompt(cv: &mut Canvas, ctx: &Ctx<'_>, w: f32) {
+fn empty_visual_prompt(cv: &mut Canvas, ctx: &Ctx<'_>, (w, h): (f32, f32), top: f32) {
     if w < 60.0 {
         return;
     }
     let ink = Rgb(0x25, 0x24, 0x23);
-    cv.circle(16.0, 17.0, 6.5, None, Some((ink, 1.0)));
+    cv.circle(16.0, top + 17.0, 6.5, None, Some((ink, 1.0)));
     // the "i": a dot over a stem
-    cv.circle(16.0, 14.0, 0.7, Some((ink, 1.0)), None);
-    cv.line(16.0, 16.0, 16.0, 20.5, ink, 1.0, None);
+    cv.circle(16.0, top + 14.0, 0.7, Some((ink, 1.0)), None);
+    cv.line(16.0, top + 16.0, 16.0, top + 20.5, ink, 1.0, None);
     let text = ctx.t("empty_visual", "Add fields to show data in this visual");
     let f = Font::new(&ctx.font, 12.0);
-    let t = ctx.fonts.fit(&f, &text, (w - 40.0).max(10.0));
-    cv.text(
-        ctx.fonts,
-        &Text::new(&t, f, ink).anchor(Anchor::Start).base(Base::Alphabetic),
-        34.0,
-        22.0,
-    );
+    let room = (w - 40.0).max(10.0);
+    // on several lines in a narrow visual, as many as it has room for
+    let mut lines = nothing::lines(ctx, &f, &text, room);
+    let most = ((h - top - 10.0) / 16.0).floor().max(1.0) as usize;
+    if lines.len() > most {
+        let rest = lines.split_off(most - 1).join(" ");
+        lines.push(ctx.fonts.fit(&f, &rest, room));
+    }
+    for (i, t) in lines.iter().enumerate() {
+        cv.text(
+            ctx.fonts,
+            &Text::new(t, f.clone(), ink)
+                .anchor(Anchor::Start)
+                .base(Base::Alphabetic),
+            34.0,
+            top + 22.0 + i as f32 * 16.0,
+        );
+    }
 }
 
 #[cfg(test)]

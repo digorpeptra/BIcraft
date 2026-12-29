@@ -488,3 +488,372 @@ fn a_snapshot_by_the_hour_is_a_minutes() {
     let (first, next) = filter("minutes");
     assert!(first.is_some() && next > first, "{first:?} {next:?}");
 }
+
+/// A measure and a role that read `NOW()` are answered at the time of the question: they kept the day's
+/// first answer. What reads no moment keeps its own, and the page is another one a minute later.
+#[test]
+fn what_reads_now_is_answered_at_the_time_of_the_question() {
+    let clock = Clock::take();
+    clock.set("2026-06-10T08:00:00Z", "UTC0");
+    let mut s = days();
+    for (name, dax) in [
+        ("Clock", "FORMAT(NOW(), \"hh:nn\")"),
+        ("Through", "\"at \" & [Clock]"),
+        ("Date now", "FORMAT(TODAY(), \"yyyy-mm-dd\")"),
+    ] {
+        let p = json!({"table": "Cal", "name": name, "expression": dax});
+        run(&mut s, "measure.add", p);
+    }
+    let [day, now, through] = ["[Date now]", "[Clock]", "[Through]"].map(|m| add_visual(&mut s, "card", m));
+    let view = Interactions::default();
+    let told = |s: &Session, v: &str| shown(s, v)["data"]["rows"][0][0].clone();
+    assert_eq!(told(&s, &now), "08:00");
+    assert_eq!(told(&s, &through), "at 08:00");
+    let minute = s.snapshot_minute(&view);
+    clock.set("2026-06-10T15:30:00Z", "UTC0");
+    assert_eq!(told(&s, &now), "15:30");
+    assert_eq!(told(&s, &through), "at 15:30");
+    assert_eq!(told(&s, &day), "2026-06-10");
+    assert!(minute.is_some() && s.snapshot_minute(&view) > minute);
+    let p = json!({"page": "Main", "visual": now});
+    assert_eq!(run(&mut s, "visual.rows", p)["data"]["rows"][0][0], "15:30");
+
+    // the days a role keeps, by the hour
+    run(&mut s, "role.add", json!({"name": "Early"}));
+    let filter = "HOUR(NOW()) < 12";
+    let p = json!({"role": "Early", "table": "Cal", "filter_expression": filter});
+    run(&mut s, "role.set_filter", p);
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "view_as", "roles": ["Early"]}),
+    );
+    let mut rows = |utc: &str| {
+        clock.set(utc, "UTC0");
+        let q = json!({"query": "EVALUATE ROW(\"n\", COUNTROWS(Cal) + 0)"});
+        run(&mut s, "dax.evaluate", q)["results"][0]["rows"][0]["[n]"].as_i64()
+    };
+    let early = rows("2026-06-11T08:00:00Z");
+    assert!(early > Some(0), "{early:?}");
+    assert_eq!(rows("2026-06-11T15:30:00Z"), Some(0));
+}
+
+/// [`days`] with what is computed in the session and reads the clock: a column of the day, one that reads it, one of the
+/// minute, a table, a measure over each.
+fn days_computed_here() -> Session {
+    let mut s = days();
+    let mut add = |id: &str, table: &str, name: &str, dax: &str| {
+        let p = json!({"table": table, "name": name, "expression": dax});
+        run(&mut s, id, p);
+    };
+    add("column.add", "Cal", "Asked", "FORMAT(TODAY(), \"yyyy-mm-dd\")");
+    add("column.add", "Cal", "After", "\"after \" & Cal[Asked]");
+    add("column.add", "Cal", "Utc", "FORMAT(UTCTODAY(), \"yyyy-mm-dd\")");
+    add("column.add", "Cal", "Past", "Cal[Day] < TODAY()");
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Now", "partition": {"source_type": "calculated",
+               "expression": "ROW(\"Day\", FORMAT(TODAY(), \"yyyy-mm-dd\"))"}}),
+    );
+    for (name, dax) in [
+        ("Told", "MAX(Cal[After])"),
+        ("Told utc", "MAX(Cal[Utc])"),
+        ("Told table", "MAX('Now'[Day])"),
+        ("Days past", "CALCULATE(COUNTROWS(Cal), Cal[Past] = TRUE()) + 0"),
+    ] {
+        let p = json!({"table": "Cal", "name": name, "expression": dax});
+        run(&mut s, "measure.add", p);
+    }
+    s
+}
+
+const TOLD: &str = "EVALUATE ROW(\"a\", [Told], \"u\", [Told utc], \"t\", [Told table], \"p\", [Days past])";
+
+/// What is computed in the session of the day follows the day asked for, and the one it has become: it kept the first.
+#[test]
+fn what_is_computed_here_follows_the_day() {
+    let clock = Clock::take();
+    clock.set("2026-06-10T20:00:00Z", zones::KOLKATA);
+    let mut s = days_computed_here();
+    let at = |day: &str, utc: &str, past: u32| {
+        vec![json!(format!("after {day}")), json!(utc), json!(day), json!(past)]
+    };
+    // 01:30 on the 11th there
+    assert_eq!(row(&mut s, TOLD, json!({})), at("2026-06-11", "2026-06-10", 10));
+    for (day, past) in [("2026-06-05", 4), ("2026-06-20", 19), ("2026-06-05", 4)] {
+        let got = row(&mut s, TOLD, json!({"as_of": format!("{day}T12:00:00")}));
+        assert_eq!(got, at(day, day, past), "as of {day}");
+    }
+    assert_eq!(row(&mut s, TOLD, json!({})), at("2026-06-11", "2026-06-10", 10));
+    // midnight at UTC, then there
+    clock.set("2026-06-11T01:00:00Z", zones::KOLKATA);
+    assert_eq!(row(&mut s, TOLD, json!({})), at("2026-06-11", "2026-06-11", 10));
+    clock.set("2026-06-11T19:00:00Z", zones::KOLKATA);
+    assert_eq!(row(&mut s, TOLD, json!({})), at("2026-06-12", "2026-06-11", 11));
+    run(&mut s, "view.set_as_of", json!({"as_of": "2026-06-03"}));
+    assert_eq!(row(&mut s, TOLD, json!({}))[0], "after 2026-06-03");
+}
+
+/// The same in what a window shows: its visuals, its slicer, the rows of the Data view, in a session left open overnight.
+#[test]
+fn a_window_left_open_shows_the_new_day() {
+    let clock = Clock::take();
+    clock.set("2026-06-10T20:00:00Z", "UTC0");
+    let mut s = days_computed_here();
+    let names = ["[Told]", "[Told table]", "[Days past]"].map(|m| add_visual(&mut s, "card", m));
+    let slicer = add_visual(&mut s, "slicer", "Cal[Asked]");
+    let told = |s: &mut Session| {
+        let mut out: Vec<Value> = names
+            .iter()
+            .map(|v| shown(s, v)["data"]["rows"][0][0].clone())
+            .collect();
+        out.push(shown(s, &slicer)["data"]["rows"][0][0].clone());
+        let p = json!({"table": "Cal", "columns": ["After"], "limit": 1});
+        out.push(run(s, "table.rows", p)["rows"][0][0].clone());
+        let p = json!({"table": "Cal", "columns": ["After"], "limit": 1,
+                       "sort": {"column": "After", "descending": true}});
+        out.push(run(s, "table.rows", p)["rows"][0][0].clone());
+        out
+    };
+    let of = |day: &str, past: u32| {
+        let after = json!(format!("after {day}"));
+        vec![
+            after.clone(),
+            json!(day),
+            json!(past),
+            json!(day),
+            after.clone(),
+            after,
+        ]
+    };
+    assert_eq!(told(&mut s), of("2026-06-10", 9));
+    clock.set("2026-06-11T06:00:00Z", "UTC0");
+    assert_eq!(told(&mut s), of("2026-06-11", 10));
+    assert_eq!(told(&mut s), of("2026-06-11", 10));
+}
+
+/// A column computed here that reads `NOW()` is of the minute, as a measure is, and so is the page that shows it; an
+/// `as_of` is exact.
+#[test]
+fn a_moment_computed_here_is_of_the_minute() {
+    let clock = Clock::take();
+    clock.set("2026-06-10T08:00:00Z", zones::PARIS);
+    let mut s = days();
+    for (name, dax) in [("Here", "NOW()"), ("There", "UTCNOW()")] {
+        let text = format!("FORMAT({dax}, \"hh:nn:ss\")");
+        let p = json!({"table": "Cal", "name": name, "expression": text});
+        run(&mut s, "column.add", p);
+    }
+    let p = json!({"table": "Cal", "name": "Both", "expression": "MAX(Cal[Here]) & \" \" & MAX(Cal[There])"});
+    run(&mut s, "measure.add", p);
+    let card = add_visual(&mut s, "card", "[Both]");
+    let view = Interactions::default();
+    let told = |s: &Session| shown(s, &card)["data"]["rows"][0][0].clone();
+    assert_eq!(told(&s), "10:00:00 08:00:00");
+    let minute = s.snapshot_minute(&view);
+    clock.set("2026-06-10T08:05:00Z", zones::PARIS);
+    assert_eq!(told(&s), "10:05:00 08:05:00");
+    assert!(minute.is_some() && s.snapshot_minute(&view) > minute);
+    let mut asked = |as_of: &str| {
+        let q = "EVALUATE ROW(\"b\", [Both])";
+        row(&mut s, q, json!({"as_of": as_of, "utc_offset_minutes": 60}))[0].clone()
+    };
+    assert_eq!(asked("2026-06-10T07:00:10"), "07:00:10 06:00:10");
+    assert_eq!(asked("2026-06-10T07:00:40"), "07:00:40 06:00:40");
+}
+
+/// The rows a role keeps by such a column are those of the day it is, whatever day a question names.
+#[test]
+fn roles_keep_the_rows_of_the_day_it_is() {
+    let clock = Clock::take();
+    clock.set("2026-06-10T08:00:00Z", "UTC0");
+    let mut s = days_computed_here();
+    run(&mut s, "role.add", json!({"name": "Past"}));
+    let p = json!({"role": "Past", "table": "Cal", "filter_expression": "Cal[Past]"});
+    run(&mut s, "role.set_filter", p);
+    let p = json!({"action": "view_as", "roles": ["Past"]});
+    run(&mut s, "view.interact", p);
+    let q = "EVALUATE ROW(\"n\", COUNTROWS(Cal), \"p\", [Days past])";
+    assert_eq!(row(&mut s, q, json!({})), [9, 9]);
+    for _ in 0..2 {
+        assert_eq!(row(&mut s, q, json!({"as_of": "2026-06-25"})), [9, 9]);
+    }
+    clock.set("2026-06-12T08:00:00Z", "UTC0");
+    assert_eq!(row(&mut s, q, json!({})), [11, 11]);
+}
+
+/// Drawn: models whose columns, tables and measures read the clock one through another, and a session asked at one time after
+/// the other, some given by `as_of`; each answer is that of a session made for the question. `BICRAFT_FUZZ_CASES` and
+/// `BICRAFT_FUZZ_SEED` ask more or others.
+#[test]
+fn a_session_answers_at_any_time_as_one_just_opened() {
+    let var = |name: &str, or: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(or)
+    };
+    let (cases, start) = (var("BICRAFT_FUZZ_CASES", 6), var("BICRAFT_FUZZ_SEED", 1_033_000));
+    const READS: &[&str] = &["TODAY()", "NOW()", "UTCTODAY()", "UTCNOW()", "DATE(2026, 6, 12)"];
+    const TIMES: &[&str] = &[
+        "2026-06-10T17:59:30Z",
+        "2026-06-10T18:00:10Z",
+        "2026-06-10T18:29:59Z",
+        "2026-06-10T18:30:01Z",
+        "2026-06-10T23:59:50Z",
+        "2026-06-11T00:00:20Z",
+        "2026-06-11T18:31:00Z",
+        "2026-06-14T03:00:00Z",
+    ];
+    const GIVEN: &[&str] = &[
+        "2026-06-05",
+        "2026-06-05T00:00:20",
+        "2026-06-05T00:00:40",
+        "2026-06-20T23:30:00",
+    ];
+    let clock = Clock::take();
+    let mut asked = 0;
+    for case in start..start + cases {
+        let mut state = case.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as usize % n
+        };
+        let mut steps: Vec<(&str, Value)> = Vec::new();
+        let mut columns: Vec<String> = Vec::new();
+        for i in 0..4 {
+            let read = READS[below(READS.len())];
+            let own = match below(4) {
+                0 => format!("INT({read}) - INT(Cal[Day])"),
+                1 => format!("Cal[Day] < {read}"),
+                2 => format!("FORMAT({read}, \"yyyy-mm-dd hh:nn\")"),
+                _ => format!("COUNTROWS(FILTER(ALL(Cal[Day]), Cal[Day] <= {read}))"),
+            };
+            let e = match columns.last() {
+                Some(c) if below(3) == 0 => format!("Cal[{c}] & \"/\" & Cal[Day]"),
+                _ => own,
+            };
+            steps.push((
+                "column.add",
+                json!({"table": "Cal", "name": format!("C{i}"), "expression": e}),
+            ));
+            columns.push(format!("C{i}"));
+        }
+        let of = |below: &mut dyn FnMut(usize) -> usize| columns[below(columns.len())].clone();
+        let made = match below(3) {
+            0 => format!("ROW(\"V\", {})", READS[below(READS.len())]),
+            1 => format!(
+                "SELECTCOLUMNS(TOPN(3, Cal, Cal[Day]), \"V\", Cal[{}])",
+                of(&mut below)
+            ),
+            _ => format!(
+                "SELECTCOLUMNS(FILTER(Cal, Cal[Day] < {}), \"V\", Cal[Day])",
+                READS[below(READS.len())]
+            ),
+        };
+        steps.push((
+            "table.add",
+            json!({"name": "Made", "partition": {"source_type": "calculated", "expression": made}}),
+        ));
+        let measures = [
+            format!(
+                "CONCATENATEX(VALUES(Cal[{0}]), Cal[{0}], \",\", Cal[{0}])",
+                of(&mut below)
+            ),
+            "COUNTROWS(Made) & \" \" & MAXX(Made, Made[V] & \"\")".to_string(),
+            format!(
+                "CALCULATE(COUNTROWS(Cal), Cal[{0}] = MAX(Cal[{0}]))",
+                of(&mut below)
+            ),
+        ];
+        for (i, e) in measures.iter().enumerate() {
+            steps.push((
+                "measure.add",
+                json!({"table": "Cal", "name": format!("M{i}"), "expression": e}),
+            ));
+        }
+        let open = || {
+            let mut s = days();
+            for (id, p) in &steps {
+                run(&mut s, id, p.clone());
+            }
+            let cards = ["[M0]", "[M1]", "[M2]"].map(|m| add_visual(&mut s, "card", m));
+            (s, cards)
+        };
+        clock.set(TIMES[0], zones::KOLKATA);
+        let (mut long, cards) = open();
+        let mut done: Vec<String> = Vec::new();
+        for _ in 0..14 {
+            let time = TIMES[below(TIMES.len())];
+            let given = (below(3) == 0).then(|| GIVEN[below(GIVEN.len())]);
+            let (kind, k, c) = (below(4), below(3), of(&mut below));
+            let ask = |s: &mut Session, cards: &[String; 3]| match kind {
+                0 => {
+                    run(s, "view.set_as_of", json!({"as_of": given}));
+                    let v = shown(s, &cards[k])["data"].clone();
+                    run(s, "view.set_as_of", json!({"as_of": null}));
+                    v["rows"].clone()
+                }
+                1 => run(
+                    s,
+                    "table.rows",
+                    json!({"table": "Cal", "columns": [c], "limit": 40}),
+                )["rows"]
+                    .clone(),
+                2 => {
+                    let q = format!(
+                        "EVALUATE SUMMARIZECOLUMNS(Cal[{c}], \"n\", COUNTROWS(Cal)) ORDER BY Cal[{c}]"
+                    );
+                    run(s, "dax.evaluate", json!({"query": q, "as_of": given}))["results"][0]["rows"].clone()
+                }
+                _ => {
+                    let q = "EVALUATE ROW(\"a\", [M0], \"b\", [M1], \"c\", [M2])";
+                    run(s, "dax.evaluate", json!({"query": q, "as_of": given}))["results"][0]["rows"].clone()
+                }
+            };
+            clock.set(time, zones::KOLKATA);
+            done.push(format!("{time} as_of {given:?}: way {kind}, M{k}, {c}"));
+            let got = ask(&mut long, &cards);
+            let (mut fresh, own) = open();
+            let right = ask(&mut fresh, &own);
+            assert_eq!(got, right, "seed {case}, after {done:#?}\n{steps:#?}");
+            assert!(
+                right.as_array().is_some_and(|r| !r.is_empty()),
+                "seed {case}: {done:?}"
+            );
+            asked += 1;
+        }
+    }
+    println!("{asked} questions");
+}
+
+/// Several who ask one session at once, each at a day of its own: what one computes is not what another is told.
+#[test]
+fn questions_of_several_days_at_once_have_each_their_own() {
+    let clock = Clock::take();
+    clock.set("2026-06-10T08:00:00Z", "UTC0");
+    let s = days_computed_here();
+    std::thread::scope(|threads| {
+        for t in 0..6u32 {
+            let s = &s;
+            threads.spawn(move || {
+                for i in 0..40u32 {
+                    let day = (i * 7 + t * 5) % 28 + 2;
+                    let date = format!("2026-06-{day:02}");
+                    let p = json!({"query": TOLD, "as_of": date});
+                    let v = s.execute_shared("dax.evaluate", &p, None).unwrap();
+                    let row = &v["results"][0]["rows"][0];
+                    let told = [&row["[a]"], &row["[t]"], &row["[p]"]];
+                    assert_eq!(
+                        told,
+                        [&json!(format!("after {date}")), &json!(date), &json!(day - 1)],
+                        "{date}: {v}"
+                    );
+                }
+            });
+        }
+    });
+}

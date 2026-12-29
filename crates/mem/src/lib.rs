@@ -14,10 +14,16 @@
 //!   it may use ([`follow_system`]), its container's or the machine's, when none was chosen: what
 //!   does not fit is refused instead of the process being killed. [`Pool::chosen`] tells it from a
 //!   limit someone set, under which a session also leaves its backup in a temporary file.
+//!   It follows what the other programs leave: looked at again as reservations are made
+//!   ([`Pool::follow`]), it is three quarters of what the process holds and could still take.
 //! - **Fair shares.** A query's reservations are admitted while its total stays within its share:
 //!   what the limit leaves after the kept data, the background builds and the decompression
 //!   buffers, divided by the queries running at that moment ([`QueryTicket`]). A query alone may
 //!   use all of it.
+//! - **One at a time first.** A query refused while others ran ([`met_others`]) may be asked again as the first
+//!   ([`Pool::first`]), one after the other: it may hold what the limit leaves, the others share a quarter of it.
+//! - **What is not reserved** ([`Watch`]): a server, and a program whose limit follows the machine, look at what their process really holds. What that is beyond what is
+//!   reserved, a quarter of the limit apart ([`tolerated`]), takes room too, once for all, after the memory that was freed is given back ([`give_back`]).
 //! - **Background work yields.** Background reservations are admitted only while the total stays
 //!   under three quarters of the limit, and are never given memory by eviction.
 //! - What is not counted (the program, the model's metadata, the package's small parts, thread
@@ -27,9 +33,14 @@
 //! A foundation crate: no workspace dependency (`cargo xtask layers`); it reads its one variable
 //! with `std::env` (a name introduced after the rename, without a pre-rename fallback).
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
+
+mod machine;
+
+use machine::Room;
 
 /// What a reservation is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -127,9 +138,11 @@ pub struct Refused {
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let from = if self.fallback {
-            "three quarters of the memory this machine or container has; BICRAFT_MEMORY_LIMIT changes it"
+            format!(
+                "three quarters of the memory {MACHINE} for BIcraft now; closing other programs gives it more, BICRAFT_MEMORY_LIMIT sets another limit"
+            )
         } else {
-            "BICRAFT_MEMORY_LIMIT"
+            "BICRAFT_MEMORY_LIMIT".to_string()
         };
         match self.share {
             Some((share, queries)) => write!(
@@ -153,10 +166,16 @@ impl Refused {
     pub fn is_said_in(reason: &str) -> bool {
         reason.contains(SHARE) || reason.contains(LIMIT)
     }
+
+    /// Whether `reason` says that memory was refused for what the machine has left ([`follow_system`], [`fits_in_fact`]).
+    pub fn is_of_the_machine(reason: &str) -> bool {
+        reason.contains(MACHINE)
+    }
 }
 
 const SHARE: &str = "over this query's share of the memory limit";
 const LIMIT: &str = "over the memory limit of";
+const MACHINE: &str = "this machine or container has";
 
 /// Counters of a [`Pool`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -169,6 +188,8 @@ pub struct Stats {
     pub refused: u64,
     pub evictions: u64,
     pub active_queries: usize,
+    /// What the process holds beyond what is reserved, as last looked at ([`Watch`]).
+    pub beside: usize,
 }
 
 impl Stats {
@@ -206,6 +227,16 @@ impl EnvLimit {
     }
 }
 
+/// How often a limit that follows the machine is looked at again.
+const LOOK_EVERY_MS: u64 = 100;
+
+/// What tells a pool the limit of the machine now ([`Pool::follow`]).
+struct Follows {
+    since: Instant,
+    /// The limit now; `None`: not known, it stays as it is.
+    now: fn() -> Option<usize>,
+}
+
 /// An accounting of reserved bytes against a limit. The process has one ([`global`]); tests
 /// make their own.
 pub struct Pool {
@@ -214,12 +245,23 @@ pub struct Pool {
     env: Option<OnceLock<EnvLimit>>,
     /// The limit when neither the setting nor the environment says one (0: none).
     fallback: AtomicUsize,
+    /// How the fallback is looked at again.
+    follows: OnceLock<Follows>,
+    /// When it is next, in milliseconds since [`Follows::since`].
+    next_look: AtomicU64,
     used: AtomicUsize,
     peak: AtomicUsize,
     by_class: [AtomicUsize; 4],
     refused: AtomicU64,
     evictions: AtomicU64,
     active: AtomicUsize,
+    /// Queries that ever entered: who came while another ran.
+    entered: AtomicUsize,
+    /// What the process holds beyond what is reserved, as last looked at ([`Watch`]).
+    beside: AtomicUsize,
+    /// Whether a query is the first one, and who waits to be.
+    first: Mutex<bool>,
+    next_first: Condvar,
     evictors: Mutex<Vec<Weak<dyn Evictor>>>,
 }
 
@@ -230,6 +272,8 @@ impl Pool {
             setting: AtomicUsize::new(FOLLOW),
             env: None,
             fallback: AtomicUsize::new(0),
+            follows: OnceLock::new(),
+            next_look: AtomicU64::new(0),
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             by_class: [
@@ -241,6 +285,10 @@ impl Pool {
             refused: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             active: AtomicUsize::new(0),
+            entered: AtomicUsize::new(0),
+            beside: AtomicUsize::new(0),
+            first: Mutex::new(false),
+            next_first: Condvar::new(),
             evictors: Mutex::new(Vec::new()),
         }
     }
@@ -250,6 +298,8 @@ impl Pool {
             setting: AtomicUsize::new(FOLLOW),
             env: Some(OnceLock::new()),
             fallback: AtomicUsize::new(0),
+            follows: OnceLock::new(),
+            next_look: AtomicU64::new(0),
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             by_class: [
@@ -261,6 +311,10 @@ impl Pool {
             refused: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             active: AtomicUsize::new(0),
+            entered: AtomicUsize::new(0),
+            beside: AtomicUsize::new(0),
+            first: Mutex::new(false),
+            next_first: Condvar::new(),
             evictors: Mutex::new(Vec::new()),
         }
     }
@@ -301,6 +355,37 @@ impl Pool {
             .store(limit.map_or(0, |b| b.clamp(1, usize::MAX - 1)), Ordering::Relaxed);
     }
 
+    /// From now on the fallback is what `now` says, asked again at most ten times a second, as
+    /// queries start and reservations are made.
+    pub fn follow(&self, now: fn() -> Option<usize>) {
+        let since = Instant::now();
+        let _ = self.follows.set(Follows { since, now });
+        self.look();
+    }
+
+    /// Asks again what the fallback is, when it follows something and it is time.
+    fn look(&self) {
+        let Some(f) = self.follows.get() else {
+            return;
+        };
+        let now = u64::try_from(f.since.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let due = self.next_look.load(Ordering::Relaxed);
+        let next = now.saturating_add(LOOK_EVERY_MS);
+        if now < due
+            || self
+                .next_look
+                .compare_exchange(due, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        if let (_, true) = self.limit_from()
+            && let Some(limit) = (f.now)()
+        {
+            self.set_fallback(Some(limit));
+        }
+    }
+
     /// Sets the limit (`None`: none), overriding the environment. Reservations made before keep
     /// counting as they were made: set it before the work it should bound.
     pub fn set_limit(&self, limit: Option<usize>) {
@@ -329,6 +414,7 @@ impl Pool {
             refused: self.refused.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
             active_queries: self.active.load(Ordering::Relaxed),
+            beside: self.beside.load(Ordering::Relaxed),
         }
     }
 
@@ -346,13 +432,64 @@ impl Pool {
         }
     }
 
+    /// The bytes of the limit not reserved; all there may be without a limit.
+    pub fn left(&self) -> usize {
+        self.limit().map_or(usize::MAX, |limit| {
+            limit
+                .saturating_sub(self.used.load(Ordering::Relaxed))
+                .saturating_sub(self.beside.load(Ordering::Relaxed))
+        })
+    }
+
     /// A query starts: it shares the limit with the others running until the ticket drops.
     pub fn enter_query(&'static self) -> QueryTicket {
+        self.look();
         let counted = self.limit().is_some();
+        let (mut met, mut entry) = (false, 0);
         if counted {
-            self.active.fetch_add(1, Ordering::Relaxed);
+            OWN.with(|n| n.set(n.get().saturating_add(1)));
+            met = self.active.fetch_add(1, Ordering::AcqRel) > 0;
+            entry = self.entered.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         }
-        QueryTicket { pool: self, counted }
+        QueryTicket {
+            pool: self,
+            counted,
+            entry,
+            met,
+        }
+    }
+
+    /// Waits until nobody is served first, then has what this thread asks be it until the turn drops: it may hold what the
+    /// limit leaves, and what the others hold comes back to it, for they are refused in their turn. Whoever waits holds
+    /// nothing. `None`: `gone` said to wait no longer, or this thread is inside of a query, which holds what the first one
+    /// may wait for.
+    pub fn first(&'static self, gone: &mut dyn FnMut() -> bool) -> Option<Turn> {
+        if self.limit().is_none() || is_first() || OWN.with(Cell::get) > 0 {
+            return None;
+        }
+        let mut taken = self.first.lock().unwrap_or_else(PoisonError::into_inner);
+        while *taken {
+            if gone() {
+                return None;
+            }
+            taken = self
+                .next_first
+                .wait_timeout(taken, WAIT)
+                .map_or_else(|e| e.into_inner().0, |(taken, _)| taken);
+        }
+        *taken = true;
+        FIRST.with(|f| f.set(true));
+        Some(Turn { pool: self })
+    }
+
+    /// Whether queries of other threads run.
+    pub fn others_run(&self) -> bool {
+        self.active.load(Ordering::Acquire) > OWN.with(Cell::get)
+    }
+
+    /// Whether a query is served first now ([`Pool::first`]).
+    pub fn has_first(&self) -> bool {
+        *self.first.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// An empty reservation of `class` (counts nothing until it grows).
@@ -380,13 +517,20 @@ impl Pool {
                     .get(c.index())
                     .map_or(0, |a| a.load(Ordering::Relaxed))
             })
-            .fold(0usize, usize::saturating_add);
+            .fold(self.beside.load(Ordering::Relaxed), usize::saturating_add);
         let queries = self.active.load(Ordering::Relaxed).max(1);
-        (limit.saturating_sub(others) / queries, queries)
+        let left = limit.saturating_sub(others);
+        let share = match (is_first(), self.has_first()) {
+            (true, _) => left,
+            (false, true) => left / 4 / queries.saturating_sub(1).max(1),
+            (false, false) => left / queries,
+        };
+        (share, queries)
     }
 
     /// Adds `bytes` of `class` when they fit (`owner_total`: what the query holds with them).
     fn admit(&self, class: Class, bytes: usize, owner_total: Option<usize>) -> Result<(), Refused> {
+        self.look();
         let (Some(limit), fallback) = self.limit_from() else {
             return Ok(());
         };
@@ -410,6 +554,13 @@ impl Pool {
             Class::Background => limit.saturating_sub(limit / 4),
             _ => limit,
         };
+        // (what a write or a load holds is looked at in fact as it grows ([`fits_in_fact`]), and most of what is beside it is
+        // what the allocator keeps of its last table for its next one)
+        let beside = match (class, fallback) {
+            (Class::Io, true) => 0,
+            _ => self.beside.load(Ordering::Relaxed),
+        };
+        let cap = cap.saturating_sub(beside);
         let mut cur = self.used.load(Ordering::Relaxed);
         loop {
             let new = cur.saturating_add(bytes);
@@ -521,7 +672,7 @@ impl Reservation {
         self.pool.is_some()
     }
 
-    /// Grows by `more` bytes. When they do not fit: `local` frees what it can (the caller's own
+    /// Grows by `more` bytes. When they do not fit: what was freed and not given back is ([`give_back`]), `local` frees what it can (the caller's own
     /// kept memory, called with the bytes missing), then the registered evictors (not for
     /// background work), then the reservation is refused (and stays as it was).
     /// `owner_total`: for a query, what it holds with these bytes (its fair share is checked).
@@ -536,6 +687,9 @@ impl Reservation {
         };
         if more == 0 || pool.limit().is_none() {
             return Ok(());
+        }
+        if more >= LARGE {
+            pool.look_beside();
         }
         let mut last = match pool.admit(self.class, more, owner_total) {
             Ok(()) => {
@@ -552,10 +706,11 @@ impl Reservation {
                 }
                 .max(1)
             };
-            let steps: [&mut dyn FnMut(usize) -> usize; 2] = [local, &mut |w| pool.evict_others(w)];
-            for step in steps {
+            let steps: [&mut dyn FnMut(usize) -> usize; 3] =
+                [&mut |w| pool.settle(w), local, &mut |w| pool.evict_others(w)];
+            for (i, step) in steps.into_iter().enumerate() {
                 let freed = step(missing(&last));
-                if freed > 0 {
+                if freed > 0 && i > 0 {
                     pool.evictions.fetch_add(1, Ordering::Relaxed);
                 }
                 match pool.admit(self.class, more, owner_total) {
@@ -626,17 +781,60 @@ impl Drop for Reservation {
     }
 }
 
+thread_local! {
+    /// The queries that run on this thread, one inside of another.
+    static OWN: Cell<usize> = const { Cell::new(0) };
+    /// Whether what this thread asks is served first ([`Pool::first`]).
+    static FIRST: Cell<bool> = const { Cell::new(false) };
+    /// See [`met_others`].
+    static MET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether what this thread asks is served first ([`Pool::first`]).
+pub fn is_first() -> bool {
+    FIRST.with(Cell::get)
+}
+
+/// Whether a query of this thread that ended since this was last asked ran beside another: refused alone, it would be again.
+pub fn met_others() -> bool {
+    MET.with(|m| m.replace(false))
+}
+
 /// A running query, sharing the limit with the others (see [`Pool::enter_query`]).
 pub struct QueryTicket {
     pool: &'static Pool,
     counted: bool,
+    /// Its number among those that entered.
+    entry: usize,
+    /// Another ran when it entered.
+    met: bool,
 }
 
 impl Drop for QueryTicket {
     fn drop(&mut self) {
         if self.counted {
             sub_floor(&self.pool.active, 1);
+            OWN.with(|n| n.set(n.get().saturating_sub(1)));
+            if self.met || self.pool.entered.load(Ordering::Acquire) != self.entry {
+                MET.with(|m| m.set(true));
+            }
         }
+    }
+}
+
+/// How long who waits to be served first does before it looks whether its caller is still there.
+const WAIT: Duration = Duration::from_millis(5);
+
+/// The turn of the query served first (see [`Pool::first`]), on the thread it was given to.
+pub struct Turn {
+    pool: &'static Pool,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        FIRST.with(|f| f.set(false));
+        *self.pool.first.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        self.pool.next_first.notify_one();
     }
 }
 
@@ -664,11 +862,76 @@ pub fn set_give_back(how: fn()) {
 
 /// Gives back to the system what the allocator keeps, when the program said how
 /// ([`set_give_back`]): once a long piece of work has freed what it held, which the allocator would
-/// keep beside what the next one asks for.
+/// keep beside what the next one asks for. The allocator keeps it by thread: the calling one's.
 pub fn give_back() {
     if let Some(how) = GIVE_BACK.get() {
         how();
     }
+}
+
+/// See [`set_workers_give_back`].
+static WORKERS_GIVE_BACK: OnceLock<fn()> = OnceLock::new();
+
+/// Says how the threads that work for others are asked to [`give_back`] what each keeps, without waiting for them.
+pub fn set_workers_give_back(how: fn()) {
+    let _ = WORKERS_GIVE_BACK.set(how);
+}
+
+/// [`give_back`], here and on every thread that works for others.
+pub fn give_back_everywhere() {
+    if let Some(how) = WORKERS_GIVE_BACK.get() {
+        how();
+    }
+    give_back();
+}
+
+/// Memory taken for a moment by what is done whether there is room or not ([`passing`]).
+#[must_use]
+pub struct Passing {
+    _held: Reservation,
+    alone: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Drop for Passing {
+    fn drop(&mut self) {
+        if self.alone.is_some() {
+            PASSING.with(|p| p.set(false));
+        }
+    }
+}
+
+thread_local! {
+    /// Whether this thread is the one that goes on without room.
+    static PASSING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The longest wait for whoever goes on without room.
+const PASSING_WAIT: Duration = Duration::from_secs(5);
+
+/// Reserves `bytes` for a moment. Where they do not fit it waits for them, or for being the only one that goes on without
+/// room: a column has to be read, but four at once take four times that. Not where the caller may not wait (`may_wait`: a task of a
+/// loop, for which others wait).
+pub fn passing(bytes: usize, may_wait: bool) -> Passing {
+    static ONE: Mutex<()> = Mutex::new(());
+    let mut held = GLOBAL.empty(Class::Io);
+    let mut alone = None;
+    let start = Instant::now();
+    while held.grow(bytes, None, &mut |_| 0).is_err() {
+        if !may_wait || PASSING.with(Cell::get) || start.elapsed() > PASSING_WAIT {
+            break;
+        }
+        alone = match ONE.try_lock() {
+            Ok(one) => Some(one),
+            Err(std::sync::TryLockError::Poisoned(one)) => Some(one.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if alone.is_some() {
+            PASSING.with(|p| p.set(true));
+            break;
+        }
+        std::thread::sleep(WAIT);
+    }
+    Passing { _held: held, alone }
 }
 
 /// The process' pool (its limit: `BICRAFT_MEMORY_LIMIT`, or [`set_limit`]).
@@ -690,10 +953,15 @@ pub fn set_limit(limit: Option<usize>) {
 /// Whether the evaluations of this process are watched ([`Watch`]).
 static WATCHED: AtomicBool = AtomicBool::new(false);
 
-/// From now on what an evaluation allocates without a reservation (a list, a text, a table in the
+/// What the process held before the first evaluation it is watched for: the program itself, no part of the limit.
+static IDLE: AtomicU64 = AtomicU64::new(0);
+
+/// From now on what the evaluations allocate without a reservation (a list, a text, a table in the
 /// making) counts against the limit too: a server's start, whose callers are not its own user.
 pub fn watch_evaluations() {
-    WATCHED.store(true, Ordering::Relaxed);
+    if !WATCHED.swap(true, Ordering::Relaxed) {
+        IDLE.store(allocated_bytes().unwrap_or(0), Ordering::Relaxed);
+    }
 }
 
 /// The limit when the evaluations are watched: what a server sizes the files it reads by.
@@ -701,37 +969,134 @@ pub fn watched_limit() -> Option<usize> {
     WATCHED.load(Ordering::Relaxed).then(limit).flatten()
 }
 
-/// How often a [`Watch`] looks at the process' memory.
-const WATCH_EVERY: Duration = Duration::from_millis(5);
+/// What a process may hold beyond `limit` without being refused anything: what the allocator keeps to serve the next
+/// question, which costs time to give back and to ask for again. The margin of a deployment holds it (docs/beyond-ram.md).
+fn tolerated(limit: usize) -> usize {
+    limit / 4
+}
 
-/// What one evaluation makes the process grow by, beyond what is reserved, held as a reservation
-/// of its own. Several evaluations at once each count the growth of all: they are refused early,
-/// never late. Counts nothing without [`watch_evaluations`], without a limit, or where the system
-/// does not tell the process' memory.
+/// Whether the evaluations are watched and the process holds as much as the limit, reserved or not: what is
+/// freed is then given back at once, however short the work was.
+pub fn is_pressed() -> bool {
+    watched_limit().is_some_and(|limit| GLOBAL.look_beside().is_some_and(|held| held >= limit))
+}
+
+/// How often a [`Watch`] looks at the process' memory, and how long the threads asked to give back what they keep are
+/// waited for.
+const WATCH_EVERY: Duration = Duration::from_millis(5);
+const SETTLES: u32 = 4;
+/// Bytes asked for at once before which the process' memory is looked at: some tens of microseconds.
+const LARGE: usize = 8 << 20;
+/// The least time between two such askings.
+const ASKED_EVERY: Duration = Duration::from_millis(20);
+
+impl Pool {
+    /// The limit that what the process really holds counts against, if any: the one that follows the machine, there so that
+    /// the system does not end the process, or the one its evaluations are watched under.
+    fn held_against(&self) -> Option<usize> {
+        match self.limit_from() {
+            (limit, true) => limit,
+            _ => watched_limit(),
+        }
+    }
+
+    /// Looks at what the process holds, the program itself apart, and at what of it is neither reserved nor [`tolerated`]. `None`: neither watched nor under a
+    /// limit that follows the machine, or the system does not tell.
+    fn look_beside(&self) -> Option<usize> {
+        // (the process' memory is the global pool's: those of tests hold none)
+        if !std::ptr::eq(self, &GLOBAL) {
+            return None;
+        }
+        let limit = self.held_against()?;
+        let held = allocated_bytes()?.saturating_sub(IDLE.load(Ordering::Relaxed));
+        let held = usize::try_from(held).unwrap_or(usize::MAX);
+        let beside = held
+            .saturating_sub(self.used.load(Ordering::Relaxed))
+            .saturating_sub(tolerated(limit));
+        self.beside.store(beside, Ordering::Relaxed);
+        Some(held)
+    }
+
+    /// Has what was freed given back to the system until `want` bytes less are held beside what is reserved, as long as that
+    /// brings something: how many less there are.
+    fn settle(&self, want: usize) -> usize {
+        let before = self.beside.load(Ordering::Relaxed);
+        if before == 0 || self.look_beside().is_none() {
+            return 0;
+        }
+        // (asked a moment ago, there is no more to give back: whoever is refused again and again does not have the pages of
+        // everybody cleared again and again)
+        static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+        let now = Instant::now();
+        let asked = ASKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(now)
+            .is_some_and(|last| now.duration_since(last) < ASKED_EVERY);
+        if asked {
+            return before.saturating_sub(self.beside.load(Ordering::Relaxed));
+        }
+        give_back_everywhere();
+        let mut gone = 0;
+        for _ in 0..SETTLES {
+            self.look_beside();
+            gone = before.saturating_sub(self.beside.load(Ordering::Relaxed));
+            if gone >= want {
+                break;
+            }
+            std::thread::sleep(WATCH_EVERY / SETTLES);
+        }
+        gone
+    }
+}
+
+/// What the evaluations of a process hold beyond what is reserved, looked at as they go: it takes room of the limit, once for
+/// all of them. Counts nothing without [`watch_evaluations`], without a limit, or where the system does not tell the process'
+/// memory.
 #[must_use]
 pub struct Watch {
-    /// The process' allocated ([`allocated_bytes`]) and reserved bytes when it started.
-    base: Option<(u64, usize)>,
-    held: Reservation,
+    class: Class,
     next: Instant,
+}
+
+/// The [`Watch`]es there are.
+static WATCHES: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        WATCHES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Where nothing says how the allocator gives back ([`set_give_back`]: Windows, macOS), what it keeps of the evaluations that
+/// ended is no part of the limit for the next one: it cannot be asked for, and everything after a large question would be
+/// refused, with nothing reserved. So it is under the limit of a server and under one that follows the machine, whose window
+/// and graphics driver hold memory too. Called as the first of the evaluations running begins.
+fn begin_from_what_stays() {
+    if GIVE_BACK.get().is_some() || GLOBAL.held_against().is_none() {
+        return;
+    }
+    if let Some(held) = allocated_bytes() {
+        let reserved = GLOBAL.used.load(Ordering::Relaxed) as u64;
+        IDLE.store(held.saturating_sub(reserved), Ordering::Relaxed);
+        GLOBAL.beside.store(0, Ordering::Relaxed);
+    }
 }
 
 impl Watch {
     pub fn start(class: Class) -> Watch {
-        let base = (WATCHED.load(Ordering::Relaxed) && limit().is_some())
-            .then(allocated_bytes)
-            .flatten()
-            .map(|now| (now, stats().used));
+        if WATCHES.fetch_add(1, Ordering::Relaxed) == 0 {
+            begin_from_what_stays();
+        }
         Watch {
-            base,
-            held: GLOBAL.empty(class),
+            class,
             next: Instant::now(),
         }
     }
 
-    /// Counts what the process has grown by; refused when it is over the limit.
+    /// Looks at what the process holds; refused when it is over the limit once what was freed is given back.
     pub fn check(&mut self) -> Result<(), Refused> {
-        let Some((before, used)) = self.base else {
+        let Some(limit) = watched_limit() else {
             return Ok(());
         };
         let now = Instant::now();
@@ -739,38 +1104,41 @@ impl Watch {
             return Ok(());
         }
         self.next = now.checked_add(WATCH_EVERY).unwrap_or(now);
-        let Some(allocated) = allocated_bytes() else {
+        let most = limit.saturating_add(tolerated(limit));
+        let over = |held: usize| held.checked_sub(most).filter(|over| *over > 0);
+        let Some(want) = GLOBAL.look_beside().and_then(over) else {
             return Ok(());
         };
-        let held = self.held.bytes();
-        let reserved = stats().used.saturating_sub(held).saturating_sub(used);
-        let grown = usize::try_from(allocated.saturating_sub(before))
-            .unwrap_or(usize::MAX)
-            .saturating_sub(reserved);
-        if grown <= held {
-            self.held.shrink_to(grown);
+        GLOBAL.settle(want);
+        if GLOBAL.look_beside().and_then(over).is_none() {
             return Ok(());
         }
-        self.held.grow(grown.saturating_sub(held), None, &mut |_| 0)
+        // (what is kept for later gives way to what is asked now)
+        GLOBAL.empty(self.class).grow(want, None, &mut |_| 0)
     }
 
     /// Whether `bytes` about to be allocated at once fit, beside what was allocated so far.
     pub fn room(&mut self, bytes: usize) -> Result<(), Refused> {
-        if !WATCHED.load(Ordering::Relaxed) {
+        if watched_limit().is_none() {
             return Ok(());
         }
         self.next = Instant::now();
         self.check()?;
-        GLOBAL.empty(self.held.class()).grow(bytes, None, &mut |_| 0)
+        GLOBAL.empty(self.class).grow(bytes, None, &mut |_| 0)
     }
 }
 
 /// Gives the process the machine's limit when none is chosen: three quarters of
-/// [`system_memory_bytes`], the rest for what is not counted. No limit where the system does not say
-/// what the process may use (Windows, macOS). Called once by the programs as they start.
+/// [`holdable_bytes`], the rest for what is not counted, looked at again as the process works, so that
+/// what other programs take and give back counts. No limit where the system does not say
+/// what the process may use. Called once by the programs as they start.
 pub fn follow_system() {
-    let share = system_memory_bytes().map(|b| usize::try_from(b / 4 * 3).unwrap_or(usize::MAX));
-    GLOBAL.set_fallback(share);
+    GLOBAL.set_fallback(system_memory_bytes().map(three_quarters));
+    GLOBAL.follow(|| holdable_bytes().map(three_quarters));
+}
+
+fn three_quarters(b: u64) -> usize {
+    usize::try_from(b / 4 * 3).unwrap_or(usize::MAX)
 }
 
 /// The process' counters.
@@ -794,32 +1162,141 @@ pub fn process_resident_bytes() -> Option<u64> {
     bytes
 }
 
-/// What a [`Watch`] compares: the resident memory, on Windows the memory committed, which an allocation
+/// What a [`Watch`] looks at: the resident memory, on Windows the memory committed, which an allocation
 /// takes before it is written and which runs out first.
 fn allocated_bytes() -> Option<u64> {
     #[cfg(windows)]
     let bytes = memory_stats::memory_stats().map(|m| m.virtual_mem as u64);
+    // (the pages of files, the program's own, are the system's to take back)
     #[cfg(not(windows))]
-    let bytes = process_resident_bytes();
+    let bytes = status_kib("RssAnon:")
+        .map(|k| k.saturating_mul(1024))
+        .or_else(process_resident_bytes);
     bytes
 }
 
-/// The memory this process may use, where the system says it without `unsafe` code: the least of the
-/// machine's physical memory (`MemTotal` in `/proc/meminfo`) and of the limits of the process' own
-/// cgroup and of those above it (cgroup v2 `memory.max`, cgroup v1 `memory.limit_in_bytes`); `None`
-/// elsewhere (Windows, macOS).
+/// The memory this process may use, where the system says it: the least of the
+/// machine's physical memory (`MemTotal` in `/proc/meminfo`), of the limits of the process' own
+/// cgroup and of those above it (cgroup v2 `memory.max`, cgroup v1 `memory.limit_in_bytes`), and of the
+/// address space it may have (`ulimit -v`). On Windows the physical memory, or what the process may commit when that is
+/// less; on macOS the physical memory. `None` elsewhere.
 pub fn system_memory_bytes() -> Option<u64> {
-    system_memory(&|p| std::fs::read_to_string(p).ok())
+    memory_now().0
 }
 
-/// [`system_memory_bytes`] from the files `read` gives.
-fn system_memory(read: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
-    let physical = read("/proc/meminfo").and_then(|t| {
-        t.lines()
-            .find_map(|l| l.strip_prefix("MemTotal:"))
-            .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-            .map(|k| k.saturating_mul(1024))
-    });
+/// The memory this process holds, and what it could take now beside the other programs: what the
+/// machine has available, its swap space included (`/proc/meminfo`), and what its cgroup and those
+/// above it have left, the pages of files they would give back included. On Windows the memory available and the page
+/// files, up to what may still be committed; on macOS what is neither used, wired nor compressed, and part of what can be
+/// (`machine.rs`). At most
+/// [`system_memory_bytes`], at least a sixteenth of it, for the questions that need little; `None` where
+/// the system does not say.
+pub fn holdable_bytes() -> Option<u64> {
+    memory_now().1
+}
+
+/// [`system_memory_bytes`] and [`holdable_bytes`], as this system says them.
+fn memory_now() -> (Option<u64>, Option<u64>) {
+    #[cfg(any(windows, target_os = "macos"))]
+    let now = {
+        let held = allocated_bytes();
+        #[cfg(windows)]
+        let room = machine::read().map(machine::Windows::room);
+        #[cfg(target_os = "macos")]
+        let room = machine::read().map(|m| m.room(held.unwrap_or(0)));
+        (room.map(|r| r.all), holdable(room, held))
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let now = memory_seen(&|p| std::fs::read_to_string(p).ok());
+    now
+}
+
+/// What a process that holds `held` may hold in `room`: never so little that a small question is refused.
+fn holdable(room: Option<Room>, held: Option<u64>) -> Option<u64> {
+    room.zip(held)
+        .map(|(r, held)| held.saturating_add(r.left).clamp(r.all / 16, r.all))
+}
+
+/// What the system says of the memory, by the name of each number and where it is read, then what follows from it: for
+/// who looks at them on a machine (`examples/memory_seen.rs`).
+pub fn numbers_seen() -> Vec<(&'static str, Option<u64>)> {
+    let mut seen = Vec::new();
+    #[cfg(windows)]
+    {
+        let m = machine::read();
+        seen.extend([
+            ("physical memory (ullTotalPhys)", m.map(|m| m.physical)),
+            ("available (ullAvailPhys)", m.map(|m| m.physical_left)),
+            ("may be committed (ullTotalPageFile)", m.map(|m| m.commit)),
+            ("left to commit (ullAvailPageFile)", m.map(|m| m.commit_left)),
+        ]);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let m = machine::read();
+        seen.extend([
+            ("physical memory (hw.memsize)", m.map(|m| m.physical)),
+            (
+                "used: internal - purgeable + wired + compressor",
+                m.map(|m| m.used),
+            ),
+            ("pageable: active + inactive + free", m.map(|m| m.pageable)),
+            ("free swap space (vm.swapusage)", m.map(|m| m.swap_left)),
+        ]);
+    }
+    seen.extend([
+        ("resident memory of the process", process_resident_bytes()),
+        ("held by the process, as counted", allocated_bytes()),
+        ("the process may use", system_memory_bytes()),
+        ("the process may hold now", holdable_bytes()),
+    ]);
+    seen
+}
+
+/// Refuses `bytes` more that would take the process past what it may hold now ([`holdable_bytes`]) but for a
+/// thirty-second, whatever is reserved: for what grows beside memory that is not counted. Nothing is refused under no limit,
+/// nor where the system does not say.
+pub fn fits_in_fact(bytes: usize) -> Result<(), String> {
+    if limit().is_none() {
+        return Ok(());
+    }
+    match (holdable_bytes(), allocated_bytes()) {
+        (Some(may), Some(held)) if is_past(may, held, bytes) => {
+            let text = |n: u64| size_text(usize::try_from(n).unwrap_or(usize::MAX));
+            Err(format!(
+                "{MACHINE} {} for BIcraft now, which holds {} of it and needs {} more",
+                text(may),
+                text(held),
+                size_text(bytes)
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether a process that holds `held` bytes of the `may` it could has no room for `bytes` more, a thirty-second left
+/// for the system's own accounts.
+fn is_past(may: u64, held: u64, bytes: usize) -> bool {
+    held.saturating_add(bytes as u64) > may.saturating_sub(may / 32)
+}
+
+/// The number after `name` on a line of `text`.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+fn field(text: &str, name: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name))
+        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+}
+
+/// [`system_memory_bytes`] and [`holdable_bytes`] from the files `read` gives.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+fn memory_seen(read: &dyn Fn(&str) -> Option<String>) -> (Option<u64>, Option<u64>) {
+    let kib = |text: &str, name: &str| field(text, name).map(|k| k.saturating_mul(1024));
+    let machine = read("/proc/meminfo").unwrap_or_default();
+    let mut all = kib(&machine, "MemTotal:");
+    let mut left = kib(&machine, "MemAvailable:")
+        .map(|there| there.saturating_add(kib(&machine, "SwapFree:").unwrap_or(0)));
+    let least = |of: &mut Option<u64>, n: u64| *of = Some(of.map_or(n, |o| o.min(n)));
     // `0::/a/b` (v2), `4:memory:/a/b` (v1). In a container the path may be the host's, absent from
     // the files seen here: the root's, always looked at, are then the container's own.
     let own = read("/proc/self/cgroup").unwrap_or_default();
@@ -838,27 +1315,50 @@ fn system_memory(read: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
             })
             .map_or("", |(_, path)| path)
     };
-    let limits = [
-        ("/sys/fs/cgroup", "memory.max", path_of(true)),
-        ("/sys/fs/cgroup/memory", "memory.limit_in_bytes", path_of(false)),
-    ]
-    .into_iter()
-    .flat_map(|(mount, file, path)| {
+    // the limit, what is used, and the names of the pages of files in it that would be given back
+    let versions = [
+        (
+            "/sys/fs/cgroup",
+            ["memory.max", "memory.current"],
+            ["inactive_file ", "active_file "],
+            path_of(true),
+        ),
+        (
+            "/sys/fs/cgroup/memory",
+            ["memory.limit_in_bytes", "memory.usage_in_bytes"],
+            ["total_inactive_file ", "total_active_file "],
+            path_of(false),
+        ),
+    ];
+    for (mount, [max, current], files, path) in versions {
         let mut at = path.trim_end_matches('/');
-        let mut found = Vec::new();
         loop {
-            found.extend(read(&format!("{mount}{at}/{file}")));
+            let number =
+                |file: &str| -> Option<u64> { read(&format!("{mount}{at}/{file}"))?.trim().parse().ok() };
+            // an "unlimited" v1 limit is a huge number near i64::MAX
+            if let Some(limit) = number(max).filter(|b| *b > 0 && *b < (1u64 << 60)) {
+                least(&mut all, limit);
+                if let Some(used) = number(current) {
+                    let stat = read(&format!("{mount}{at}/memory.stat")).unwrap_or_default();
+                    let given_back = files
+                        .iter()
+                        .filter_map(|n| field(&stat, n))
+                        .fold(0, u64::saturating_add);
+                    least(&mut left, limit.saturating_sub(used.saturating_sub(given_back)));
+                }
+            }
             match at.rfind('/') {
                 Some(i) => at = at.get(..i).unwrap_or_default(),
                 None => break,
             }
         }
-        found
-    })
-    .filter_map(|t| t.trim().parse::<u64>().ok())
-    // an "unlimited" v1 limit is a huge number near i64::MAX
-    .filter(|b| *b > 0 && *b < (1u64 << 60));
-    limits.chain(physical).min()
+    }
+    if let Some(space) = read("/proc/self/limits").and_then(|t| field(&t, "Max address space")) {
+        least(&mut all, space);
+    }
+    let held = read("/proc/self/status").and_then(|t| kib(&t, "RssAnon:"));
+    let room = all.zip(left).map(|(all, left)| Room { all, left });
+    (all, holdable(room, held))
 }
 
 fn status_kib(field: &str) -> Option<u64> {
@@ -877,6 +1377,96 @@ mod tests {
         let p: &'static Pool = Box::leak(Box::new(Pool::new()));
         p.set_limit(limit);
         p
+    }
+
+    #[test]
+    fn a_refused_query_is_served_first_with_what_the_others_leave() {
+        let p = pool(Some(1000));
+        met_others();
+        drop(p.enter_query());
+        assert!(!met_others(), "alone: asked again it would be refused again");
+        // two queries of other threads, which hold nothing yet
+        let elsewhere = || std::thread::spawn(move || p.enter_query()).join().unwrap();
+        let others = [elsewhere(), elsewhere()];
+        let one = p.enter_query();
+        let mut held = p.empty(Class::Query);
+        assert!(held.grow(800, Some(800), &mut |_| 0).is_err());
+        drop(one);
+        assert!(met_others() && !met_others());
+        let turn = p.first(&mut || false).unwrap();
+        let one = p.enter_query();
+        assert!(is_first() && p.has_first() && p.others_run());
+        held.grow(800, Some(800), &mut |_| 0).unwrap();
+        assert!(p.first(&mut || false).is_none(), "it is already");
+        // the others share a quarter, whatever is free: they do not take what it waits for; the next one waits until its
+        // caller leaves, or the first has ended
+        let (gone, caller_gone) = std::sync::mpsc::channel();
+        let waits = std::thread::spawn(move || {
+            let mut other = p.empty(Class::Query);
+            let more = other.grow(150, Some(150), &mut |_| 0).is_err();
+            let less = other.grow(50, Some(50), &mut |_| 0).is_ok();
+            drop(other);
+            let mut looks = 0;
+            let left = p.first(&mut || {
+                looks += 1;
+                looks > 2
+            });
+            gone.send(()).unwrap();
+            (
+                more,
+                less,
+                left.is_none(),
+                looks,
+                p.first(&mut || false).is_some(),
+            )
+        });
+        // (however slow this machine is to give that thread its looks)
+        caller_gone.recv().unwrap();
+        std::thread::sleep(WAIT * 3);
+        assert!(!waits.is_finished());
+        drop((held, one, turn));
+        assert_eq!(waits.join().unwrap(), (true, true, true, 3, true));
+        drop(others);
+        assert_eq!((p.stats().active_queries, p.stats().used), (0, 0));
+        assert!(!p.has_first() && !is_first());
+    }
+
+    #[test]
+    fn a_query_inside_of_another_does_not_wait_to_be_first() {
+        let p = pool(Some(1000));
+        let _outer = p.enter_query();
+        assert!(p.first(&mut || false).is_none());
+        assert!(!p.has_first());
+    }
+
+    /// Without room for it, what has to be done all the same is done by one thread at a time (G961).
+    #[test]
+    fn one_at_a_time_goes_on_without_room() {
+        set_limit(Some(100));
+        let first = passing(1000, true);
+        // (inside of itself, or in a task others wait for, it waits for nobody)
+        drop(passing(1000, true));
+        assert_eq!(
+            std::thread::spawn(|| passing(1000, false).alone.is_none())
+                .join()
+                .ok(),
+            Some(true)
+        );
+        let (tell, told) = std::sync::mpsc::channel();
+        let next = std::thread::spawn(move || {
+            let one = passing(1000, true);
+            let _ = tell.send(());
+            one.alone.is_some()
+        });
+        assert!(told.recv_timeout(WAIT * 20).is_err(), "two at once");
+        drop(first);
+        assert!(next.join().unwrap());
+        // what fits waits for nobody and is counted
+        let fits = passing(60, true);
+        assert_eq!((stats().used, fits.alone.is_none()), (60, true));
+        drop(fits);
+        assert_eq!(stats().used, 0);
+        set_limit(None);
     }
 
     #[test]
@@ -1073,6 +1663,55 @@ mod tests {
         }
     }
 
+    /// What this system says holds together: the numbers a maintainer looks at with `examples/memory_seen.rs`.
+    #[test]
+    fn the_system_says_what_the_process_may_hold() {
+        let known = cfg!(any(target_os = "linux", target_os = "macos", windows));
+        assert_eq!(holdable_bytes().is_some(), known, "{:?}", numbers_seen());
+        if let (Some(all), Some(may)) = memory_now() {
+            assert!(
+                all > (64 << 20) && may <= all && may >= all / 16,
+                "{:?}",
+                numbers_seen()
+            );
+        }
+    }
+
+    /// A computer of 8 GB of which other programs hold 5, whatever its system: BIcraft still has most of the 3 GB there are,
+    /// and never less than a small question needs when they hold everything.
+    #[test]
+    fn a_computer_of_8_gb_with_5_taken_leaves_room_to_work_on_each_system() {
+        const GB: u64 = 1 << 30;
+        let held = GB / 4;
+        let windows = |left: u64| {
+            machine::Windows {
+                physical: 8 * GB,
+                physical_left: left,
+                commit: 9 * GB,
+                commit_left: left + GB / 2,
+            }
+            .room()
+        };
+        let mac = |left: u64| {
+            machine::Mac {
+                physical: 8 * GB,
+                used: 8 * GB - left,
+                pageable: left,
+                swap_left: 0,
+            }
+            .room(held)
+        };
+        let linux = |left: u64| Room { all: 8 * GB, left };
+        let systems: [&dyn Fn(u64) -> Room; 3] = [&windows, &mac, &linux];
+        for (i, room) in systems.iter().enumerate() {
+            let limit = |left: u64| three_quarters(holdable(Some(room(left)), Some(held)).unwrap()) as u64;
+            assert!(limit(3 * GB) > 2 * GB, "{i}: {}", limit(3 * GB));
+            assert!(limit(3 * GB) < 3 * GB + held, "{i}: {}", limit(3 * GB));
+            assert!(limit(0) >= 8 * GB / 16 / 4 * 3, "{i}: {}", limit(0));
+            assert!(limit(GB) < limit(3 * GB), "{i}: what the others take counts");
+        }
+    }
+
     #[test]
     fn the_machines_limit_gives_way_to_a_chosen_one() {
         let p = pool(None);
@@ -1080,11 +1719,11 @@ mod tests {
         p.set_fallback(Some(1000));
         assert_eq!((p.limit(), p.chosen()), (Some(1000), None));
         let e = p.reserve(Class::Io, 1001).unwrap_err();
-        assert!(e.to_string().contains("this machine or container"), "{e}");
+        assert!(Refused::is_of_the_machine(&e.to_string()), "{e}");
         p.set_limit(Some(10));
         assert_eq!((p.limit(), p.chosen()), (Some(10), Some(10)));
         let e = p.reserve(Class::Io, 11).unwrap_err();
-        assert!(!e.to_string().contains("this machine"), "{e}");
+        assert!(!Refused::is_of_the_machine(&e.to_string()), "{e}");
         // no limit asked for: none, whatever the machine
         p.set_limit(None);
         assert_eq!((p.limit(), p.chosen()), (None, None));
@@ -1099,7 +1738,7 @@ mod tests {
     #[test]
     fn the_least_limit_above_the_process_counts() {
         let gives = |files: &[(&str, &str)]| {
-            system_memory(&|p: &str| files.iter().find(|(n, _)| *n == p).map(|(_, t)| (*t).to_string()))
+            memory_seen(&|p: &str| files.iter().find(|(n, _)| *n == p).map(|(_, t)| (*t).to_string())).0
         };
         let machine = ("/proc/meminfo", "MemTotal:       8 kB\nMemFree: 1 kB\n");
         assert_eq!(gives(&[]), None);
@@ -1129,5 +1768,104 @@ mod tests {
         // a container that sees its group at the root, its path being the host's
         let inside = of("/sys/fs/cgroup/memory/memory.limit_in_bytes", "1024");
         assert_eq!(gives(&[machine, v1, inside]), Some(1024));
+    }
+
+    /// What the process could still take: what the other programs leave of the machine, of its container
+    /// and of its address space, the pages of files that would be given back counted as free.
+    #[test]
+    fn what_other_programs_take_is_not_the_process_to_hold() {
+        let gives = |files: &[(&str, &str)]| {
+            memory_seen(&|p: &str| files.iter().find(|(n, _)| *n == p).map(|(_, t)| (*t).to_string()))
+        };
+        let held = ("/proc/self/status", "VmRSS:  300 kB\nRssAnon:  200 kB\n");
+        let free = (
+            "/proc/meminfo",
+            "MemTotal: 8000 kB\nMemAvailable: 7000 kB\nSwapFree: 0 kB\n",
+        );
+        let taken = (
+            "/proc/meminfo",
+            "MemTotal: 8000 kB\nMemAvailable: 1000 kB\nSwapFree: 0 kB\n",
+        );
+        let swap = (
+            "/proc/meminfo",
+            "MemTotal: 8000 kB\nMemAvailable: 1000 kB\nSwapFree: 500 kB\n",
+        );
+        let kb = |n: u64| Some(n * 1024);
+        assert_eq!(gives(&[held, free]), (kb(8000), kb(7200)));
+        assert_eq!(gives(&[held, taken]), (kb(8000), kb(1200)));
+        assert_eq!(gives(&[held, swap]), (kb(8000), kb(1700)));
+        // never so little that a small question is refused
+        let nothing = ("/proc/meminfo", "MemTotal: 8000 kB\nMemAvailable: 0 kB\n");
+        assert_eq!(gives(&[held, nothing]), (kb(8000), kb(500)));
+        // a container of 4 MB where others hold 3 MB, half of it pages of files
+        let groups: [&[(&str, &str)]; 2] = [
+            &[
+                ("/proc/self/cgroup", "0::/app\n"),
+                ("/sys/fs/cgroup/app/memory.max", "4096000\n"),
+                ("/sys/fs/cgroup/app/memory.current", "3072000\n"),
+                (
+                    "/sys/fs/cgroup/app/memory.stat",
+                    "anon 1536000\ninactive_file 1024000\nactive_file 512000\n",
+                ),
+            ],
+            &[
+                ("/proc/self/cgroup", "4:memory:/app\n"),
+                ("/sys/fs/cgroup/memory/app/memory.limit_in_bytes", "4096000\n"),
+                ("/sys/fs/cgroup/memory/app/memory.usage_in_bytes", "3072000\n"),
+                (
+                    "/sys/fs/cgroup/memory/app/memory.stat",
+                    "inactive_file 1\ntotal_inactive_file 1024000\ntotal_active_file 512000\n",
+                ),
+            ],
+        ];
+        for group in groups {
+            let files = [&[held, free], group].concat();
+            assert_eq!(gives(&files), (Some(4_096_000), Some(200 * 1024 + 2_560_000)));
+        }
+        // `ulimit -v`
+        let space = (
+            "/proc/self/limits",
+            "Limit  Soft  Hard\nMax address space  2048000  unlimited  bytes\n",
+        );
+        assert_eq!(gives(&[held, free, space]), (Some(2_048_000), Some(2_048_000)));
+        let none = (
+            "/proc/self/limits",
+            "Max address space  unlimited  unlimited  bytes\n",
+        );
+        assert_eq!(gives(&[held, free, none]), (kb(8000), kb(7200)));
+    }
+
+    /// A limit that follows the machine is looked at again as reservations are made; one that someone sets
+    /// stays.
+    #[test]
+    fn a_limit_that_follows_the_machine_changes_with_it() {
+        static NOW: AtomicUsize = AtomicUsize::new(1000);
+        let p = pool(None);
+        p.follow_environment();
+        p.set_fallback(Some(5000));
+        p.follow(|| Some(NOW.load(Ordering::Relaxed)));
+        assert_eq!(p.limit(), Some(1000));
+        let held = p.reserve(Class::Io, 600).unwrap();
+        NOW.store(500, Ordering::Relaxed);
+        let again = || p.next_look.store(0, Ordering::Relaxed);
+        again();
+        let e = p.reserve(Class::Io, 100).unwrap_err();
+        assert_eq!((e.limit, e.used), (500, 600));
+        NOW.store(2000, Ordering::Relaxed);
+        again();
+        drop(p.reserve(Class::Io, 1000).unwrap());
+        drop(held);
+        p.set_limit(Some(700));
+        NOW.store(100, Ordering::Relaxed);
+        again();
+        drop(p.reserve(Class::Io, 700).unwrap());
+    }
+
+    #[test]
+    fn a_part_past_the_memory_there_is_does_not_fit() {
+        let mib = |n: u64| n << 20;
+        assert!(!is_past(mib(1024), mib(640), 340 << 20));
+        assert!(is_past(mib(1024), mib(700), 340 << 20));
+        assert!(is_past(mib(1024), mib(10), usize::MAX));
     }
 }

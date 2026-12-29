@@ -330,7 +330,12 @@ pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Res
     if search.is_some() && (as_table || !by_rows(v)) {
         return Err("`search` reads the rows of a slicer of one field, a table or a multi-row card".into());
     }
-    let mut data = crate::preview::visual_window(s, report, page, v, (offset, limit), search, as_table);
+    // (one that needs what the server's model roles hide says no more than its snapshot, even where the rows asked for
+    // do not read it: a level not opened yet)
+    let mut data = match s.conceals(v) {
+        true => json!({"status": "error", "reason": crate::snapshot::CONCEALED}),
+        false => crate::preview::visual_window(s, report, page, v, (offset, limit), search, as_table),
+    };
     if let Some(mut told) = crate::role_values::Told::of(s) {
         told.data(v, &mut data);
     }

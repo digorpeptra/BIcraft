@@ -119,6 +119,7 @@ pub(super) fn try_load_into(
         first_promoted,
         k: usize::from(first_promoted) + usize::from(promote.is_some()),
         promote,
+        opts,
     };
     load(interp, opts, w, &item, types.as_ref(), sink)
 }
@@ -161,6 +162,7 @@ struct Item<'b> {
     promote: Option<Value>,
     /// The rows promoted.
     k: usize,
+    opts: &'b SourceOptions,
 }
 
 /// A column's fast form.
@@ -381,7 +383,7 @@ fn header_names(
 }
 
 /// A column named `c`, converted as the type step says.
-fn column(c: &Column, types: Option<&Types>, packed: bool) -> Result<Out, Stop> {
+fn column(c: &Column, types: Option<&Types>, packed: bool, opts: &SourceOptions) -> Result<Out, Stop> {
     let to = Types::of(types, &c.name);
     let fast = match to.as_ref().unwrap_or(&c.ty) {
         MType {
@@ -405,7 +407,7 @@ fn column(c: &Column, types: Option<&Types>, packed: bool) -> Result<Out, Stop> 
         },
         _ => Fast::None,
     };
-    let conv = Conv::new(c.name.to_string(), &c.ty, to).ok_or(None)?;
+    let conv = Conv::new(c.name.to_string(), &c.ty, to).ok_or(None)?.noted(opts);
     Ok(Out {
         values: Filled::new(conv.declared, packed),
         conv,
@@ -467,7 +469,7 @@ fn start(
     let culture = types.map_or_else(|| interp.culture.clone(), |t| t.culture.clone());
     let cols = names
         .iter()
-        .map(|c| column(c, types, packed))
+        .map(|c| column(c, types, packed, item.opts))
         .collect::<Result<Vec<_>, _>>()?;
     let mut b = Body {
         row0: r0 + item.k,
@@ -506,7 +508,7 @@ fn widen(
         return Err(None);
     }
     for c in names.get(b.cols.len()..).unwrap_or_default() {
-        let out = column(c, types, b.packed)?;
+        let out = column(c, types, b.packed, item.opts)?;
         // blank in the rows before
         for part in table.held() {
             let mut blank = Filled::new(out.conv.declared, b.packed);

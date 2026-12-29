@@ -627,6 +627,17 @@ fn windows_read_an_axis_expanded_two_levels_past_the_snapshots() {
         json!([{"role": "Category", "field": "Big[S]"}, {"role": "Category", "field": "Big[K]"},
                {"role": "Y", "field": "Sum(Big[N])"}]),
     );
+    // both levels shown, as Expand all down one level marks them
+    let pages = &mut s.report.as_mut().unwrap().pages;
+    let v = pages.iter_mut().flat_map(|p| &mut p.visuals).next().unwrap();
+    let mut query = bicraft_report::query::effective(v).unwrap();
+    for p in query["queryState"]["Category"]["projections"]
+        .as_array_mut()
+        .unwrap()
+    {
+        p["active"] = json!(true);
+    }
+    v.visual_extra.insert("query".into(), query);
     let snap = snapshot_data_of(&s, "c");
     assert_eq!(snap["truncated"], true, "{}", snap["truncated"]);
     let mut pairs: Vec<String> = Vec::new();
@@ -1784,6 +1795,7 @@ fn by_codes_and_by_rows(s: &mut Session) -> (Value, Value, Value) {
 
 #[test]
 fn a_continuous_axis_reduced_from_its_codes_draws_the_points_of_the_evaluated_rows() {
+    let _evaluator = crate::preview::by_evaluator();
     // G212: the points of a line over a continuous axis chosen straight from the column store's
     // codes are those chosen from the evaluated rows: series of a legend and of several values,
     // blanks, ties, a spike, over number and date axes, the axis on the chart's table or reached

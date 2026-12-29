@@ -12,9 +12,9 @@ use super::store::Miss;
 use super::{Ctx, Fail, Grid, Item, Out, Total, dq, general};
 
 /// Adds to `grid`, the items of slicer `v` under `filters`, the blank member of its table when they
-/// leave it and no row of the table is blank already. Slicers over several tables keep the items their
-/// rows hold. `Err`: why the related keys could not be compared (a DirectQuery source that does not
-/// tell them).
+/// leave it and no row of the table is blank already. That of a slicer over several tables is the one
+/// of the table that leads to the others; without one, they keep the items their rows hold. `Err`: why
+/// the related keys could not be compared (a DirectQuery source that does not tell them).
 pub(super) fn add_blank_member(
     ctx: &mut Ctx<'_>,
     v: &Visual,
@@ -28,10 +28,8 @@ pub(super) fn add_blank_member(
     let descending = super::sort_spec(v, &super::projections(v))
         .first()
         .is_some_and(|(_, d)| *d);
-    if descending && grid.total != Total::All {
-        return Ok(());
-    }
-    let Some(table) = one_table(ctx, v) else {
+    let tables = tables_of(ctx, v);
+    let Some(table) = general::leading_table(ctx, &tables).map(str::to_string) else {
         return Ok(());
     };
     if !matches!(general::blank_member_passes(ctx, filters, &table), Ok(true)) {
@@ -45,8 +43,27 @@ pub(super) fn add_blank_member(
         Err(f @ Fail::Dax(_)) => return Err(f.reason()),
     }
     let blank = vec![Out::Blank; v.fields.len()];
+    // sorted downwards it is the last item: the first rows alone do not tell whether the table has one
+    // of its own, nor hold it
+    let last = match (descending, grid.total) {
+        (true, Total::All) => true,
+        (true, Total::Counted(n)) => {
+            let [_] = tables.as_slice() else {
+                return Ok(());
+            };
+            let columns: Vec<&str> = v.fields.iter().filter_map(|b| column_of(&b.field)).collect();
+            if !matches!(general::has_own_blank(ctx, filters, &table, &columns), Ok(false)) {
+                return Ok(());
+            }
+            grid.rows.len() >= n
+        }
+        // (more than the rows counted, with it as without)
+        (true, _) => return Ok(()),
+        (false, _) => false,
+    };
     match descending {
-        true => grid.rows.push(blank),
+        true if last => grid.rows.push(blank),
+        true => {}
         false => grid.rows.insert(0, blank),
     }
     grid.total = match grid.total {
@@ -76,25 +93,31 @@ fn has_blank_member(ctx: &mut Ctx<'_>, table: &str) -> Result<bool, Fail> {
 
 /// Whether [`add_blank_member`] may add an item to `v`: its rows are then kept as rows.
 pub(super) fn may_add(ctx: &Ctx<'_>, v: &Visual) -> bool {
-    one_table(ctx, v).is_some()
+    !tables_of(ctx, v).is_empty()
 }
 
-/// The table of every field of slicer `v`, when rows of another table may match none of its own.
-fn one_table(ctx: &Ctx<'_>, v: &Visual) -> Option<String> {
-    if !super::filters::is_slicer(v) {
-        return None;
+fn column_of(f: &FieldRef) -> Option<&str> {
+    match f {
+        FieldRef::Column { column, .. } => Some(column),
+        _ => None,
     }
-    let mut table: Option<&str> = None;
+}
+
+/// The tables of the fields of slicer `v`, when rows of another table may match none of theirs; none
+/// otherwise.
+fn tables_of<'v>(ctx: &Ctx<'_>, v: &'v Visual) -> Vec<&'v str> {
+    if !super::filters::is_slicer(v) {
+        return Vec::new();
+    }
+    let mut tables: Vec<&str> = Vec::new();
     for b in &v.fields {
         let FieldRef::Column { table: t, .. } = &b.field else {
-            return None;
+            return Vec::new();
         };
-        if table.is_some_and(|x| !x.eq_ignore_ascii_case(t)) {
-            return None;
+        if !tables.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            tables.push(t);
         }
-        table = Some(t);
     }
-    let table = table?;
     // (the copy a visual is answered over lacks some relationships: [`has_blank_member`])
     let model = match ctx.st.dq_model {
         Some(_) => ctx.s.model.as_ref().unwrap_or(ctx.model),
@@ -104,6 +127,8 @@ fn one_table(ctx: &Ctx<'_>, v: &Visual) -> Option<String> {
         .relationships
         .iter()
         .flat_map(|r| [&r.to_table, &r.from_table]);
-    ends.any(|t| t.eq_ignore_ascii_case(table))
-        .then(|| table.to_string())
+    match ends.any(|e| tables.iter().any(|t| t.eq_ignore_ascii_case(e))) {
+        true => tables,
+        false => Vec::new(),
+    }
 }

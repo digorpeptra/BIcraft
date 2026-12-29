@@ -65,8 +65,10 @@ pub(super) struct Met {
     def: usize,
     in_model: bool,
     hidden_blank: bool,
+    /// Whether `ALLSELECTED` has nothing to go back to.
+    nobody: bool,
     /// The calculation groups already applied.
-    applied: u64,
+    applied: super::calc::Spent,
     /// The filters' fingerprints and the relationships' changes.
     filters: (Vec<u64>, RelKey),
     /// The same for the filters `ALLSELECTED` restores, when it reads them.
@@ -76,14 +78,15 @@ pub(super) struct Met {
 }
 
 /// What a measure's value depends on besides its filter context.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Around {
     /// The filters `ALLSELECTED` restores: where they are, how many, the relationships' too.
-    outer: (usize, usize, usize, usize, u64, usize),
+    outer: (usize, usize, usize, usize, usize),
     /// How many measures are selected (`SELECTEDMEASURE`), and the last one.
     selected: (usize, usize),
     rolled: usize,
     hidden_blank: bool,
+    nobody: bool,
 }
 
 /// The values of the measures read in one filter context.
@@ -103,7 +106,6 @@ impl Engine<'_, '_> {
                 self.outer.filters.len(),
                 self.outer.rels.as_ptr().addr(),
                 self.outer.rels.len(),
-                self.outer.applied,
                 self.outer.untold.len(),
             ),
             selected: (
@@ -112,6 +114,7 @@ impl Engine<'_, '_> {
             ),
             rolled: self.rolled.len(),
             hidden_blank: self.show_hidden_blank,
+            nobody: self.outer.nobody,
         }
     }
 
@@ -150,7 +153,7 @@ impl Engine<'_, '_> {
             None => {
                 self.shared.push(Shared {
                     fc: here,
-                    around,
+                    around: around.clone(),
                     values: HashMap::new(),
                 });
                 let v = body(self);
@@ -198,11 +201,22 @@ impl Engine<'_, '_> {
             def: Rc::as_ptr(def).addr(),
             in_model: self.in_model_measure > 0,
             hidden_blank: self.show_hidden_blank,
-            applied: fc.applied,
+            nobody: told.outer && self.outer.nobody,
+            applied: fc.applied.clone(),
             filters,
             outer,
             groups: self.group_cols.clone(),
         }))
+    }
+
+    /// What the value of `def` under the filters `fc` is known by; `None`: it depends on more than these, or it reads no
+    /// other measure.
+    pub(super) fn known_by(&mut self, def: &Rc<MeasureDef>, fc: &FCtx) -> Result<Option<Met>, Fail> {
+        let told = self.told(def);
+        if told.outer || told.scope {
+            return Ok(None);
+        }
+        self.met_key(def, fc)
     }
 
     /// What `def` reads besides the filter context, each measure looked into once.
@@ -258,8 +272,8 @@ impl Engine<'_, '_> {
     /// being made, the calculation groups already applied. Empty for most.
     pub(super) fn around_text(&mut self, exprs: &[&Expr], fc: &FCtx) -> Result<String, Fail> {
         let mut out = String::new();
-        if fc.applied != 0 {
-            out.push_str(&format!("\u{0}applied {}", fc.applied));
+        if !fc.applied.is_empty() {
+            out.push_str(&format!("\u{0}applied {:?}", fc.applied));
         }
         let mut reads = Vec::new();
         let mut told = Told::default();
@@ -422,6 +436,7 @@ mod tests {
 
     #[test]
     fn a_measure_many_read_is_evaluated_once() {
+        let _evaluator = crate::preview::by_evaluator();
         const DEPTH: usize = 20;
         let mut s = chain(DEPTH);
         // the same recurrence, by hand
@@ -441,6 +456,7 @@ mod tests {
 
     #[test]
     fn a_measure_many_read_in_the_same_filters_is_evaluated_once() {
+        let _evaluator = crate::preview::by_evaluator();
         // every reference makes a filter context of its own, with one of three filters
         let add = |s: &mut Session, name: &str, e: &str| {
             s.execute(
@@ -463,8 +479,13 @@ mod tests {
                 add(&mut s, &format!("F{i}"), &f);
             }
             RUN.with(|n| n.set(0));
-            row(&mut s, &format!("EVALUATE ROW(\"x\", [C{depth}] + [F{depth}])"));
-            RUN.with(std::cell::Cell::get)
+            let q = format!("EVALUATE ROW(\"x\", [C{depth}] + [F{depth}])");
+            let value = row(&mut s, &q);
+            let run = RUN.with(std::cell::Cell::get);
+            // (the plan by blocks keeps them as well: it would not end otherwise)
+            let (planned, left) = super::super::batch::by_plan(|| row(&mut s, &q));
+            assert_eq!((planned, left), (value, None), "{depth}");
+            run
         };
         let (short, long) = (evaluated(60), evaluated(240));
         assert!(

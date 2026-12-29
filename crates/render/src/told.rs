@@ -129,7 +129,7 @@ pub(crate) fn selected(v: &Value, ctx: &Ctx<'_>) -> Option<(String, Option<&'sta
     if sk(get(v, "data"), "status") != "ok" {
         return None;
     }
-    let ds = dataset(v, "slicer", ctx);
+    let ds = dataset(v, ctx);
     let (_, items) = crate::slicers::choices(v, &ds, ctx)?;
     let on: Vec<String> = items
         .into_iter()
@@ -161,8 +161,8 @@ pub(crate) fn tell(v: &Value, kind: &str, title: &str, ctx: &Ctx<'_>, tables: bo
         && sk(get(v, "data"), "status") == "ok"
         && !arr(get(get(v, "data"), "rows")).is_empty()
     {
-        let ds = dataset(v, kind, ctx);
-        if !ds.fake && !ds.cols.is_empty() {
+        let ds = dataset(v, ctx);
+        if !ds.cols.is_empty() {
             let (values, listed) = figures(&ds, kind, l, ctx);
             told.lang = other;
             said.extend(values);

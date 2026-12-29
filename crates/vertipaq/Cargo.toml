@@ -17,6 +17,7 @@ bicraft-collation.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+bicraft-env = { workspace = true, features = ["drawn-seams"] }
 # tests/large.rs reads the JSON manifests of the local-only large-model data
 serde_json.workspace = true
 

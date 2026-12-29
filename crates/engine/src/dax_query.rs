@@ -39,7 +39,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bicraft_dax::ast::{Define, EvaluateStatement, Expr, VisualShape};
+use bicraft_dax::ast::{Define, EvaluateStatement, Expr, OrderKey, VisualShape};
 use bicraft_dax::{Context, Severity};
 use bicraft_locale::collation::TextOrder;
 use bicraft_model::{DataType, Measure, SemanticModel};
@@ -50,11 +50,16 @@ use super::super::store::{ColData, Miss};
 use super::super::user_aggs::Asked;
 use super::super::{Fail, PreviewLimits, State, cache_abf, whole};
 use super::answer::{Answer, Rows};
+use super::batch::Answered;
 use super::tables::sort_cmp;
-use super::{Bind, ColInfo, Engine, Env, FCtx, RowB, Scope, TCol, Tab, V, currency, push_row};
+use super::{
+    Bind, ColInfo, Engine, Env, FCtx, RowB, Scope, TCol, Tab, TabId, V, currency, lineage_at, push_row,
+};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::{Session, Source};
 
+/// How the refusal of a query that is not valid for the model starts.
+pub(crate) const NOT_VALID: &str = "the query is not valid";
 /// Rows returned per `EVALUATE` unless `max_rows` says otherwise.
 const DEFAULT_MAX_ROWS: u64 = 10_000;
 /// Largest `max_rows`.
@@ -252,7 +257,7 @@ fn type_of_values(rows: &[Vec<V>], i: usize) -> &'static str {
             None | Some(V::Blank) => continue,
             Some(V::Num(_)) => "double",
             Some(V::Whole(_)) => "int64",
-            Some(V::Cur(_)) => "decimal",
+            Some(V::Cur(_) | V::Large(_)) => "decimal",
             Some(V::Date(_)) => "dateTime",
             Some(V::Text(_)) => "string",
             Some(V::Bool(_)) => "boolean",
@@ -267,7 +272,7 @@ fn type_of_values(rows: &[Vec<V>], i: usize) -> &'static str {
     ty.unwrap_or("unknown")
 }
 
-/// The model with the query's measures added (replacing model measures of the same name): the
+/// The model with the query's measures added (replacing those of the model for the query's own references): the
 /// session's model itself, not a copy, when the query defines none.
 fn query_model<'m>(
     model: &'m SemanticModel,
@@ -281,88 +286,108 @@ fn query_model<'m>(
         return Ok(Cow::Borrowed(model));
     }
     let mut m = model.clone();
-    for d in defines {
-        match d {
+    // A measure the query defines replaces the model's of that name for what the query says only: the model's own
+    // expressions keep reading the model's (recorded with Desktop 2.158, `tests/dax_queries`).
+    let models = |table: &str, name: &str| {
+        let t = model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table));
+        t.and_then(|t| t.measures.iter().find(|x| x.name.eq_ignore_ascii_case(name)))
+    };
+    let measures: Vec<(&str, &str, &str)> = defines
+        .iter()
+        .filter_map(|d| match d {
             Define::Measure {
                 table,
                 name,
                 expr_span,
                 ..
-            } => {
-                let body = text
-                    .get(expr_span.start..expr_span.end)
-                    .ok_or_else(|| format!("MEASURE {table}[{name}]: bad expression span"))?;
-                // The model's own definition, as a Define quick query writes it: nothing to
-                // replace (model measures that use it see the same expression either way).
-                let same = model
-                    .tables
-                    .iter()
-                    .find(|t| t.name.eq_ignore_ascii_case(table))
-                    .is_some_and(|t| {
-                        t.measures
-                            .iter()
-                            .any(|x| x.name.eq_ignore_ascii_case(name) && x.expression.trim() == body.trim())
+            } => Some((table, name, expr_span)),
+            _ => None,
+        })
+        .map(|(table, name, at)| {
+            let body = text
+                .get(at.start..at.end)
+                .ok_or_else(|| format!("MEASURE {table}[{name}]: bad expression span"))?;
+            Ok((table.as_str(), name.as_str(), body))
+        })
+        .collect::<Result<_, String>>()?;
+    // Where each is the model's own definition, as a Define quick query writes it, there is nothing to replace. Beside one
+    // that is not, the query's reads the query's.
+    let same = |(table, name, body): &(&str, &str, &str)| {
+        models(table, name).is_some_and(|x| x.expression.trim() == body.trim())
+    };
+    if !measures.iter().all(same) {
+        let names: Vec<&str> = measures.iter().map(|(_, name, _)| *name).collect();
+        crate::dax_rename::keep_models_own(&mut m, &names);
+        for given in &measures {
+            let (table, name, body) = *given;
+            let Some(t) = m.tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(table)) else {
+                return Err(format!(
+                    "MEASURE {table}[{name}]: no table '{table}' in the model"
+                ));
+            };
+            let kept = models(table, name).filter(|_| same(given));
+            t.measures.push(Measure {
+                name: name.to_string(),
+                expression: body.to_string(),
+                ..kept.cloned().unwrap_or_default()
+            });
+        }
+    }
+    for d in defines {
+        if let Define::Function {
+            name,
+            name_span,
+            span,
+            ..
+        } = d
+        {
+            // `FUNCTION Name = ( params ) => body`: the text after `=` is the definition, as
+            // a model function stores it; the query's replaces the model's of that name
+            let after = text.get(name_span.end..span.end).unwrap_or_default();
+            let def = after.trim_start().strip_prefix('=').unwrap_or(after).trim();
+            let f = json!({"name": name, "expression": def});
+            match m.extra.get_mut("functions") {
+                Some(Value::Array(a)) => {
+                    a.retain(|x| {
+                        !x.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| n.eq_ignore_ascii_case(name))
                     });
-                if same {
-                    continue;
+                    a.push(f);
                 }
-                // A query measure replaces a model measure for the query's own references only:
-                // model measures keep using the model's (Desktop 2.158). Refused when one does.
-                let needle = format!("[{}]", name.replace(']', "]]")).to_lowercase();
-                let user = model.tables.iter().flat_map(|t| &t.measures).find(|x| {
-                    !x.name.eq_ignore_ascii_case(name) && x.expression.to_lowercase().contains(&needle)
-                });
-                if let Some(user) = user {
-                    return Err(format!(
-                        "not supported by bicraft's DAX evaluator: MEASURE {table}[{name}] redefines a \
-                         model measure that model measure [{}] uses (it would keep the model's \
-                         definition); give the query measure another name",
-                        user.name
-                    ));
-                }
-                for t in &mut m.tables {
-                    t.measures.retain(|x| !x.name.eq_ignore_ascii_case(name));
-                }
-                let Some(t) = m.tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(table)) else {
-                    return Err(format!(
-                        "MEASURE {table}[{name}]: no table '{table}' in the model"
-                    ));
-                };
-                t.measures.push(Measure {
-                    name: name.clone(),
-                    expression: body.to_string(),
-                    ..Default::default()
-                });
-            }
-            Define::Function {
-                name,
-                name_span,
-                span,
-                ..
-            } => {
-                // `FUNCTION Name = ( params ) => body`: the text after `=` is the definition, as
-                // a model function stores it; the query's replaces the model's of that name
-                let after = text.get(name_span.end..span.end).unwrap_or_default();
-                let def = after.trim_start().strip_prefix('=').unwrap_or(after).trim();
-                let f = json!({"name": name, "expression": def});
-                match m.extra.get_mut("functions") {
-                    Some(Value::Array(a)) => {
-                        a.retain(|x| {
-                            !x.get("name")
-                                .and_then(Value::as_str)
-                                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                        });
-                        a.push(f);
-                    }
-                    _ => {
-                        m.extra.insert("functions".into(), Value::Array(vec![f]));
-                    }
+                _ => {
+                    m.extra.insert("functions".into(), Value::Array(vec![f]));
                 }
             }
-            _ => {}
         }
     }
     Ok(Cow::Owned(m))
+}
+
+/// What follows the name of a query's variable that a function's body would read for a table.
+const RENAMED: &str = "__own";
+
+/// The expressions that a query holds.
+fn written(q: &bicraft_dax::ast::Query) -> Vec<Expr> {
+    let defined = q.defines.iter().map(|d| match d {
+        Define::Measure { expr, .. }
+        | Define::Column { expr, .. }
+        | Define::Var { expr, .. }
+        | Define::Table { expr, .. }
+        | Define::Function { body: expr, .. } => expr.clone(),
+    });
+    let asked = q.statements.iter().flat_map(|s| {
+        let keys = s.order_by.iter().map(|k| k.expr.clone());
+        std::iter::once(s.expr.clone()).chain(keys)
+    });
+    defined.chain(asked).collect()
+}
+
+fn var_name(d: &Define) -> Option<&str> {
+    match d {
+        Define::Var { name, .. } => Some(name),
+        _ => None,
+    }
 }
 
 /// The query text with the calls of user-defined functions expanded in every definition, `EVALUATE`
@@ -375,34 +400,56 @@ fn expand_query(
     if bicraft_dax::udf::model_function_names(qm).is_empty() {
         return Ok(None);
     }
-    let mut spans: Vec<bicraft_dax::Span> = Vec::new();
+    let vars: Vec<&str> = q.defines.iter().filter_map(var_name).collect();
+    // a variable that a function would take for the table its body names has another name
+    let hidden = bicraft_dax::udf::hidden_from_functions(&vars, qm);
+    // each expression and the variable it defines: in its own definition that name is the table still
+    let mut spans: Vec<(bicraft_dax::Span, Option<&str>)> = Vec::new();
+    let mut names: Vec<bicraft_dax::Span> = Vec::new();
     for d in &q.defines {
         match d {
             Define::Measure { expr_span, .. }
             | Define::Column { expr_span, .. }
-            | Define::Var { expr_span, .. }
-            | Define::Table { expr_span, .. } => spans.push(*expr_span),
+            | Define::Table { expr_span, .. } => spans.push((*expr_span, None)),
+            Define::Var {
+                name,
+                name_span,
+                expr_span,
+                ..
+            } => {
+                if hidden.contains(&name.as_str()) {
+                    names.push(*name_span);
+                }
+                spans.push((*expr_span, Some(name)));
+            }
             Define::Function { .. } => {}
         }
     }
     for st in &q.statements {
-        spans.push(st.expr_span);
-        spans.extend(st.order_by.iter().map(|k| k.expr.span()));
+        spans.push((st.expr_span, None));
+        spans.extend(st.order_by.iter().map(|k| (k.expr.span(), None)));
     }
-    spans.sort_by_key(|s| s.start);
+    spans.extend(names.iter().map(|s| (*s, None)));
+    spans.sort_by_key(|(s, _)| s.start);
     let mut out = String::with_capacity(text.len());
     let mut at = 0usize;
     let mut changed = false;
-    for s in spans {
+    for (s, own) in spans {
         if s.start < at {
             continue;
         }
         let Some(slice) = text.get(s.start..s.end) else {
             continue;
         };
-        if let Some(x) = bicraft_dax::udf::inline_calls(slice, qm)
-            .map_err(|e| format!("not supported by bicraft's DAX evaluator: {e}"))?
-        {
+        let others: Vec<&str> = hidden.iter().copied().filter(|n| Some(*n) != own).collect();
+        let renamed = match names.contains(&s) {
+            true => Some(format!("{slice}{RENAMED}")),
+            false if others.is_empty() => None,
+            false => bicraft_dax::udf::rename_free(slice, &others, RENAMED),
+        };
+        let inlined = bicraft_dax::udf::inline_calls(renamed.as_deref().unwrap_or(slice), qm)
+            .map_err(|e| format!("not supported by bicraft's DAX evaluator: {e}"))?;
+        if let Some(x) = inlined.or(renamed) {
             out.push_str(text.get(at..s.start).unwrap_or_default());
             out.push_str(&x);
             at = s.end;
@@ -430,7 +477,7 @@ fn checked(text: &str, model: &SemanticModel) -> Result<bicraft_dax::ast::Query,
         .map(|d| format!("{}:{}: {} [{}]", d.line, d.column, d.message, d.code))
         .collect();
     if !v.valid || !errors.is_empty() {
-        return Err(format!("the query is not valid: {}", errors.join("; ")));
+        return Err(format!("{NOT_VALID}: {}", errors.join("; ")));
     }
     parsed.ok_or_else(|| "the query does not parse".to_string())
 }
@@ -447,6 +494,19 @@ pub(crate) fn dax_evaluate_text(s: &Session, p: &Value) -> Result<Answer, String
 }
 
 fn answer(s: &Session, p: &Value, as_text: bool) -> Result<Answer, String> {
+    #[cfg(test)]
+    if std::env::var_os("BICRAFT_SLOWER").is_some() && !super::batch::on() {
+        super::batch::slower(s, p);
+    }
+    #[cfg(test)]
+    if std::env::var_os("BICRAFT_BESIDE").is_some() && !super::batch::on() {
+        let r = evaluated(s, p, false).map(|a| a.into_parts().0);
+        super::batch::beside(s, p, &r);
+    }
+    evaluated(s, p, as_text)
+}
+
+fn evaluated(s: &Session, p: &Value, as_text: bool) -> Result<Answer, String> {
     let mut hit = false;
     match evaluate(s, p, as_text, None, &mut hit) {
         Err(e) if hit && e != crate::CANCELLED && !e.contains(OVER_BUDGET) => {
@@ -569,7 +629,8 @@ fn evaluate(
             (owned.as_str(), Arc::new(q2), qm2)
         }
     };
-    super::query_tables::check_hidden(&q, &qm, text)?;
+    let told = |table: &str| named.as_ref().is_none_or(|m| m.table(table).is_some());
+    super::query_tables::check_hidden(&q, &qm, text, told)?;
 
     let started = Instant::now();
     let timeout = Duration::from_millis(timeout_ms);
@@ -602,10 +663,17 @@ fn evaluate(
             )),
             ..State::default()
         };
+        // (those of the last refresh are read all the same)
+        private.newest = private.newest_of(s);
         &mut private
     } else {
         // the main state, or a fork when another evaluation holds it (`preview_fork.rs`)
-        guard = s.preview.acquire(s);
+        let at = super::super::moment::At {
+            now,
+            utc_offset,
+            set: as_of.is_some() || s.as_of_now().is_some(),
+        };
+        guard = s.preview.acquire_at(s, at);
         &mut guard
     };
     #[cfg(test)]
@@ -657,43 +725,69 @@ fn evaluate(
         model: &qm,
         limits: &limits,
     };
-    let failures = ctx.st.failures();
-    ctx.st.settle_later();
-    let mut eng = Engine::new(&mut ctx);
-    eng.max_time = timeout;
-    eng.max_work = work_budget();
-    eng.max_candidates = MAX_CANDIDATES;
-    // ALLSELECTED restores the shadow filter context of the innermost iterator or
-    // SUMMARIZECOLUMNS; tracking it costs a filter per iteration, so only when it is used.
-    // (what the measures say is kept by the session for its own model)
-    eng.shadow = text.to_ascii_uppercase().contains("ALLSELECTED") || eng.measure_facts().allselected;
-
     let shown = Shown {
         max_rows,
         as_text,
         names: &names,
     };
-    let named = eng.query_with_variables(&q);
-    let q = named.as_ref().unwrap_or(q.as_ref());
-    let run = run_query(&mut eng, q, text, timeout_ms, blocked, &shown);
-    drop(eng);
-    // the detail is taken whatever happened: it never outlives the query
-    let trace = ctx.st.trace.take();
-    let elapsed = started.elapsed();
-    // codes or values that could not be held under the memory limit (lot 5), a part of a column
-    // read on demand that could not be read meanwhile (lot 3): no answer from them
-    let unread = ctx.st.unread(failures);
+    let mut turn: Option<bicraft_mem::Turn> = None;
+    bicraft_mem::met_others();
+    let (run, trace, elapsed, unread, settling) = loop {
+        let failures = ctx.st.failures();
+        ctx.st.settle_later();
+        let settling = super::super::store::Settling::begin();
+        let mut eng = Engine::new(&mut ctx);
+        eng.max_time = if turn.is_some() {
+            timeout.saturating_sub(started.elapsed())
+        } else {
+            timeout
+        };
+        eng.max_work = work_budget();
+        eng.max_candidates = MAX_CANDIDATES;
+        // ALLSELECTED restores the shadow filter context of the innermost iterator or
+        // SUMMARIZECOLUMNS; tracking it costs a filter per iteration, so only when it is used.
+        // (what the measures say is kept by the session for its own model)
+        eng.shadow = super::window::goes_back(text, || written(&q)) || eng.measure_facts().allselected;
+        eng.outer.nobody = true;
+        bicraft_env::timings::mark("query: read");
+        let listed = eng.shown_alone(q.as_ref(), text);
+        eng.ready_together(text, &[], &listed);
+        bicraft_env::timings::mark("query: columns ready");
+        let named = eng.query_with_variables(&q);
+        let q = named.as_ref().unwrap_or(q.as_ref());
+        let run = run_query(&mut eng, q, text, timeout_ms, blocked, &shown);
+        drop(eng);
+        // the detail is taken whatever happened: it never outlives the query
+        let trace = ctx.st.trace.take();
+        let elapsed = started.elapsed();
+        // codes or values that could not be held under the memory limit (lot 5), a part of a column
+        // read on demand that could not be read meanwhile (lot 3): no answer from them
+        let unread = ctx.st.unread(failures);
+        // (refused because others held the memory: asked again in its turn)
+        let refused = unread.as_ref().or(run.as_ref().err());
+        if turn.is_none() && refused.is_some_and(|why| super::super::wants_room(why)) {
+            turn = ctx.st.served_first(s, started.checked_add(timeout));
+            if turn.is_some() {
+                ctx.st.trace = detail.then(super::trace::Trace::new);
+                continue;
+            }
+        }
+        break (run, trace, elapsed, unread, settling);
+    };
+    drop((settling, turn));
     // the file the columns are from was read whole and is right, or nothing is said of them
     ctx.st.settled()?;
     let Results {
         values,
         texts,
         nothing,
-    } = run.map_err(|e| advised(s, e))?;
+        past,
+    } = run.map_err(|e| crate::dax_rename::without_models_mark(&advised(s, e)).into_owned())?;
     let unloaded = nothing && never_loaded(model, ctx.st);
     if let Some(e) = unread {
         return Err(e);
     }
+    ctx.st.note_facts(s);
     // built by hand: `json!` would copy the results (it serializes its values)
     let mut o = Map::with_capacity(3);
     o.insert("results".into(), Value::Array(values));
@@ -707,8 +801,12 @@ fn evaluate(
             json!(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
         );
     }
+    let mut warnings = currency::past_warnings(past.iter().map(String::as_str));
     if unloaded {
-        o.insert("warnings".into(), json!([REFRESH_FIRST]));
+        warnings.push(REFRESH_FIRST.to_string());
+    }
+    if !warnings.is_empty() {
+        o.insert("warnings".into(), json!(warnings));
     }
     if let Some(tr) = &trace {
         let mut detail = tr.to_json(Some(elapsed));
@@ -726,6 +824,7 @@ fn evaluate(
     let used = std::mem::take(&mut ctx.st.dq_used);
     let mut value = Value::Object(o);
     super::super::dq::note(s, model, &mut value, &used, &std::collections::HashMap::new());
+    crate::newest_rows::say(s, &mut value, &|| text.to_string());
     Ok(Answer { value, rows: texts })
 }
 
@@ -745,6 +844,8 @@ struct Results {
     texts: Vec<Vec<u8>>,
     /// They hold no value: no row, or blanks only.
     nothing: bool,
+    /// Their columns that hold an amount past what a Currency holds.
+    past: Vec<String>,
 }
 
 /// The query's definitions (`text`: its text), then each `EVALUATE`.
@@ -758,7 +859,21 @@ fn run_query(
 ) -> Result<Results, String> {
     let fc = FCtx::default();
     let mut env = Env::new();
-    for d in &q.defines {
+    eng.most_rows = Some(shown.max_rows);
+    // the whole query by blocks, where that is asked for and it can be (`preview_eval_batch.rs`)
+    let blocks =
+        eng.by_blocks(q, text)
+            .map_err(|(of, f)| match (of, noted(fail_text(f, timeout_ms), blocked)) {
+                (Some(name), t) => format!("{name}: {t}"),
+                (None, t) => t,
+            })?;
+    let defines = if blocks.is_some() {
+        &[][..]
+    } else {
+        q.defines.as_slice()
+    };
+    let mut blocks = blocks.map(Vec::into_iter);
+    for d in defines {
         let scope = Scope {
             fc: &fc,
             rc: &[],
@@ -766,9 +881,15 @@ fn run_query(
             depth: 0,
             mdepth: 0,
         };
+        // (a table that waits is read again by the filter that asks for it)
+        let mut filled = None;
         let bound = match d {
             Define::Var { name, expr, .. } => {
-                let b = if eng.store.is_some() && super::topn::waits(expr) {
+                let waits = eng.store.is_some() && super::topn::waits(expr);
+                filled = (!waits)
+                    .then(|| eng.listed_in_a_filter(name, expr, &scope))
+                    .flatten();
+                let b = if waits {
                     Ok(Bind::L(std::rc::Rc::new(super::topn::Lazy {
                         expr: expr.clone(),
                         env: env.clone(),
@@ -825,6 +946,7 @@ fn run_query(
                 (Bind::S(_) | Bind::C(_), _) => (None, None),
             };
             eng.define_type(name.to_string(), cols, ty);
+            env.extend(filled);
             env.push((name.to_lowercase(), b));
         }
     }
@@ -833,11 +955,13 @@ fn run_query(
         values: Vec::with_capacity(q.statements.len()),
         texts: Vec::new(),
         nothing: true,
+        past: Vec::new(),
     };
     let mut cells = 0usize;
     let many = q.statements.len() > 1;
     for (k, stmt) in q.statements.iter().enumerate() {
-        evaluate_statement(eng, stmt, &env, shown, &mut cells, &mut out).map_err(|f| {
+        let made = blocks.as_mut().and_then(Iterator::next);
+        evaluate_statement(eng, stmt, made, &env, shown, &mut cells, &mut out).map_err(|f| {
             let t = noted(fail_text(f, timeout_ms), blocked);
             if many {
                 format!("EVALUATE {}: {t}", k.saturating_add(1))
@@ -850,7 +974,7 @@ fn run_query(
 }
 
 /// Whether `table` is a query table with a visual shape.
-fn shaped(defines: &[Define], table: &str) -> bool {
+pub(super) fn shaped(defines: &[Define], table: &str) -> bool {
     defines
         .iter()
         .any(|d| matches!(d, Define::Table { name, shape: Some(_), .. } if name.eq_ignore_ascii_case(table)))
@@ -868,12 +992,24 @@ fn shaped_table(
     text: &str,
     scope: &Scope<'_>,
 ) -> Result<Tab, Fail> {
-    use super::super::viscalc::shape;
     let t = eng.table(expr, scope)?;
-    let rows = eng.tab_values(&t)?;
+    shape_over(eng, table, &t, shape, defines, text)
+}
+
+/// [`shaped_table`] over the rows `t` of its expression.
+pub(super) fn shape_over(
+    eng: &mut Engine<'_, '_>,
+    table: &str,
+    t: &Tab,
+    shape: &VisualShape,
+    defines: &[Define],
+    text: &str,
+) -> Result<Tab, Fail> {
+    use super::super::viscalc::shape;
+    let rows = eng.tab_values(t)?;
     // new columns, without the lineage of those they come from
     let base: Vec<TCol> = eng
-        .tab_cols(&t)
+        .tab_cols(t)
         .iter()
         .enumerate()
         .map(|(i, c)| {
@@ -1008,24 +1144,32 @@ fn typed(v: V, ty: Option<DataType>) -> Result<V, Fail> {
     })
 }
 
-/// Adds the query column `table[name]` to the engine and computes it row by row.
-fn define_column(
+/// The column `table[name]` of a query, added to the engine without its values.
+pub(super) struct Opened {
+    pub(super) table: TabId,
+    col: super::ColId,
+    /// The expression, the table's own columns named.
+    pub(super) expr: Expr,
+}
+
+/// Adds the query column `table[name]` to the engine; its values come with [`close_column`].
+pub(super) fn open_column(
     eng: &mut Engine<'_, '_>,
     table: &str,
     name: &str,
     expr: &Expr,
-    env: &Env,
-) -> Result<(), Fail> {
+) -> Result<Opened, Fail> {
     let Some(t) = eng.table_id(table) else {
         return super::unsupported(format!("unknown table '{table}'"));
     };
-    if eng.col_id(table, name).is_some() {
+    // (a column the roles hide does not exist for who asks: nothing says that it has this name)
+    let hidden = eng.ctx.st.security.as_ref();
+    let hidden = hidden.is_some_and(|s| s.check_column(table, name).is_err());
+    if eng.col_id(table, name).is_some() && !hidden {
         return super::dax_error(format!("the table already has a column named [{name}]"));
     }
     let mut expr = expr.clone();
     bicraft_dax::name_home_table(&mut expr, table);
-    let expr = &expr;
-    let n = eng.rows(t)?;
     if let Some(s) = &mut eng.store {
         s.private = true;
     }
@@ -1035,6 +1179,7 @@ fn define_column(
         name: name.to_string(),
         date: false,
         row_number: false,
+        hidden_key: None,
         data: None,
         index: None,
         nums: None,
@@ -1046,6 +1191,24 @@ fn define_column(
         info.cols.push(ci);
     }
     Arc::make_mut(&mut eng.col_ix).insert((table.to_lowercase(), name.to_lowercase()), ci);
+    Ok(Opened {
+        table: t,
+        col: ci,
+        expr,
+    })
+}
+
+/// Adds the query column `table[name]` to the engine and computes it row by row.
+fn define_column(
+    eng: &mut Engine<'_, '_>,
+    table: &str,
+    name: &str,
+    expr: &Expr,
+    env: &Env,
+) -> Result<(), Fail> {
+    let made = open_column(eng, table, name, expr)?;
+    let t = made.table;
+    let n = eng.rows(t)?;
     let fc = FCtx::default();
     let mut values = Vec::with_capacity(n);
     for row in 0..n {
@@ -1061,9 +1224,21 @@ fn define_column(
             depth: 0,
             mdepth: 0,
         };
-        values.push(eng.scalar(expr, &scope)?.to_cell());
+        values.push(eng.scalar(&made.expr, &scope)?.stored()?);
     }
-    let typed = eng.static_type(expr, 0);
+    close_column(eng, &made, values, None)
+}
+
+/// Gives the column `of` its values, one a row; `rows`: the place of each row's value among them, when they are the
+/// different ones, in the order the rows meet them.
+pub(super) fn close_column(
+    eng: &mut Engine<'_, '_>,
+    of: &Opened,
+    mut values: Vec<CellValue>,
+    rows: Option<&[u32]>,
+) -> Result<(), Fail> {
+    let ci = of.col;
+    let typed = eng.static_type(&of.expr, 0);
     whole::one_kind_as(&mut values, typed);
     let date = values.iter().any(|v| matches!(v, CellValue::DateTime(_)))
         && values
@@ -1095,7 +1270,13 @@ fn define_column(
         eng.measure_types.clear();
         eng.var_types.clear();
     }
-    let data = ColData::from_stored(values).map_err(Fail::Miss)?;
+    // (two spellings of a text are one value, as in a column of the model)
+    let values = crate::datasrc::stored_values(eng.model, false, &values);
+    let data = match rows {
+        None => ColData::from_stored(values),
+        Some(rows) => ColData::from_met(values, rows),
+    };
+    let data = data.map_err(Fail::Miss)?;
     if let Some(info) = eng.cols.get_mut(ci) {
         info.data = Some(Arc::new(data));
         info.date = date;
@@ -1119,14 +1300,17 @@ fn type_name(t: DataType) -> &'static str {
     t.as_tmsl().unwrap_or("unknown")
 }
 
+/// Whether the values of `START AT` are asked for: there are as many as keys at most, and none is a parameter.
+pub(super) fn startable(order: &[OrderKey], start: &[Expr]) -> bool {
+    let parameter = |e: &Expr| matches!(e, Expr::Name { name, quoted: false, .. } if name.starts_with('@'));
+    start.len() <= order.len() && !start.iter().any(parameter)
+}
+
 /// The result column an `ORDER BY` key reads, when evaluating the key in the row context of a
 /// result row would just return that row's value: the same lookups as [`Engine::scalar`] for a
 /// column reference over a row of tuples, in its order (an added column `[name]`; a model column
 /// `T[c]` that no measure shadows, at its first place in the row). `None` evaluates the key.
-fn result_column_key(eng: &mut Engine<'_, '_>, tab: &Tab, key: &Expr) -> Option<usize> {
-    let Tab::Tuples { cols, .. } = tab else {
-        return None;
-    };
+pub(super) fn result_column_key(eng: &mut Engine<'_, '_>, cols: &[TCol], key: &Expr) -> Option<usize> {
     let Expr::Column {
         table,
         name,
@@ -1149,7 +1333,7 @@ fn result_column_key(eng: &mut Engine<'_, '_>, tab: &Tab, key: &Expr) -> Option<
                 return None;
             }
             let c = eng.col_id(t, name)?;
-            cols.iter().position(|x| x.lin == Some(c))
+            lineage_at(cols, c)
         }
     }
 }
@@ -1179,10 +1363,12 @@ fn streamed(
     Ok(declared.then_some((t, n)))
 }
 
-/// Adds the result of one `EVALUATE` to `out`; `cells`: how many the results hold so far.
+/// Adds the result of one `EVALUATE` to `out`; `made`: its table, when it is made already; `cells`: how many
+/// the results hold so far.
 fn evaluate_statement(
     eng: &mut Engine<'_, '_>,
     stmt: &EvaluateStatement,
+    made: Option<Result<Answered, Fail>>,
     env: &Env,
     shown: &Shown<'_>,
     cells: &mut usize,
@@ -1199,9 +1385,12 @@ fn evaluate_statement(
     };
     eng.alone = eng.one_cell([&stmt.expr]);
     // under a memory cap, a grouping cut by `max_rows` is selected without building every row
-    let (tab, total) = match streamed(eng, stmt, &scope, max_rows)? {
-        Some((t, n)) => (t, Some(n)),
-        None => (eng.table(&stmt.expr, &scope)?, None),
+    let (tab, total, by) = match made.transpose()? {
+        Some(a) => (a.tab, a.all, Some((a.keys, a.start))),
+        None => match streamed(eng, stmt, &scope, max_rows)? {
+            Some((t, n)) => (t, Some(n), None),
+            None => (eng.table(&stmt.expr, &scope)?, None, None),
+        },
     };
     let cols = eng.tab_cols(&tab);
     let rows = eng.tab_values(&tab)?;
@@ -1216,11 +1405,14 @@ fn evaluate_statement(
     // column of the result (a grouped column `T[c]`, or an added column `[name]`) is read in
     // place, as the evaluator would read it from the row, instead of copying every row.
     // (rows a streamed selection returns are in order already)
-    if total.is_none() && (!stmt.order_by.is_empty() || !stmt.start_at.is_empty()) {
+    if (total.is_none() || by.is_some()) && (!stmt.order_by.is_empty() || !stmt.start_at.is_empty()) {
         let src: Vec<Option<usize>> = stmt
             .order_by
             .iter()
-            .map(|k| result_column_key(eng, &tab, &k.expr))
+            .map(|k| match &tab {
+                Tab::Tuples { cols, .. } => result_column_key(eng, cols, &k.expr),
+                Tab::Rows { .. } => None,
+            })
             .collect();
         let evaluated = src.iter().filter(|s| s.is_none()).count();
         let mut keys: Vec<Vec<V>> = Vec::new();
@@ -1232,6 +1424,12 @@ fn evaluate_statement(
             )?;
             keys.reserve(rows.len());
             for i in 0..tab.len() {
+                if let Some((by, _)) = &by {
+                    let own = by.iter().filter_map(|k| k.get(i));
+                    let own = own.map(|v| v.clone().map_err(|e| Fail::clone(&e)));
+                    keys.push(own.collect::<Result<_, _>>()?);
+                    continue;
+                }
                 let mut rc = Vec::new();
                 push_row(&tab, i, &mut rc);
                 let inner = Scope { rc: &rc, ..scope };
@@ -1291,7 +1489,7 @@ fn evaluate_statement(
                 return super::dax_error("START AT has more values than ORDER BY has keys");
             }
             let mut start = Vec::with_capacity(stmt.start_at.len());
-            for e in &stmt.start_at {
+            for (i, e) in stmt.start_at.iter().enumerate() {
                 if let Expr::Name {
                     name, quoted: false, ..
                 } = e
@@ -1299,7 +1497,10 @@ fn evaluate_statement(
                 {
                     return super::unsupported(format!("query parameter {name} in START AT"));
                 }
-                start.push(eng.scalar(e, &scope)?);
+                start.push(match by.as_ref().and_then(|(_, start)| start.get(i)) {
+                    Some(v) => v.clone().map_err(|e| Fail::clone(&e))?,
+                    None => eng.scalar(e, &scope)?,
+                });
             }
             let first = order
                 .iter()
@@ -1375,12 +1576,25 @@ fn evaluate_statement(
         .zip(&types)
         .map(|(n, t)| json!({"name": n, "type": t}))
         .collect();
+    // the columns that hold an amount past a Currency
+    let large = |j: usize| taken().any(|r| matches!(r.get(j), Some(V::Large(_))));
+    let past = names.iter().enumerate().filter(|(j, _)| large(*j));
+    let past: Vec<&String> = past.map(|(_, n)| n).collect();
+    out.past.extend(
+        past.iter()
+            .filter(|n| !out.past.contains(n))
+            .map(|n| (*n).clone())
+            .collect::<Vec<_>>(),
+    );
     // built by hand: `json!` would copy the rows (it serializes its values)
-    let mut o = Map::with_capacity(4);
+    let mut o = Map::with_capacity(5);
     o.insert("columns".into(), Value::Array(columns));
     o.insert("rows".into(), written);
     o.insert("row_count".into(), json!(row_count));
     o.insert("truncated".into(), Value::Bool(take < row_count));
+    if !past.is_empty() {
+        o.insert(super::super::PAST_CURRENCY.into(), json!(past));
+    }
     out.values.push(Value::Object(o));
     out.texts.extend(text);
     Ok(())

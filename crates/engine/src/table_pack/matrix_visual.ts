@@ -98,8 +98,9 @@ export class Visual extends TableVisual implements IVisual {
         const levels = m.rows && Array.isArray(m.rows.levels) ? m.rows.levels : [];
         this.values = (Array.isArray(m.valueSources) ? m.valueSources : []).slice(0, MAX_VALUES).map((s: any) => s || {});
         this.rowSources = levels.map((l: any, i: number) => sourcesOf(levels, i)[0] || {});
-        // the values' names are the columns' last level when there are several
-        const deep = at.length - (this.values.length > 1 ? 1 : 0);
+        // the values' names are the columns' last level when there are several, or when no field is in Columns (G984)
+        const named = at.length > 0 && sourcesOf(at, at.length - 1).some((s: any) => !!s && s.isMeasure === true);
+        const deep = at.length - (this.values.length > 1 || named ? 1 : 0);
         this.columnSources = at.slice(0, Math.max(deep, 0)).map((l: any, i: number) => sourcesOf(at, i)[0] || {});
         this.cols = this.columnsOf(m.columns ? m.columns.root : null, at, Math.max(deep, 0));
         this.rows = this.rowsOf(m.rows ? m.rows.root : null, levels);

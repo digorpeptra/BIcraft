@@ -330,6 +330,37 @@ fn aggregations_follow_a_data_refresh() {
     set_test_aggregations(None, None, false);
 }
 
+/// Sums built ahead hold the exact amount past what a Currency does (G820), as the fact gives it.
+#[test]
+fn aggregations_hold_amounts_past_a_currency() {
+    let (sp, mut s) = small();
+    let amount = |k: u64| i64::MAX / 3 - k as i64;
+    let mut rows = fact_rows(&sp, 78);
+    let montant = rows.iter_mut().find(|(n, _)| n == "Montant").unwrap();
+    montant.1 = packed(
+        col((0..sp.rows).map(|k| CellValue::Decimal(amount(k))).collect()),
+        512,
+    );
+    super::super::inject_table(&s, "Ventes", sp.rows as usize, rows);
+    let by_group = assert_same(&mut s, Q, "amounts past a Currency");
+    assert_eq!(
+        by_group["results"][0]["past_currency"],
+        json!(["[c]"]),
+        "{by_group}"
+    );
+    let back = "EVALUATE ROW(\"c\", [CA], \"back\", [CA] - INT([CA] / 1000000000) * 1000000000)";
+    let all = assert_same(&mut s, back, "their total");
+    let total: i128 = (0..sp.rows).map(|k| i128::from(amount(k))).sum();
+    let row = &all["results"][0]["rows"][0];
+    assert_eq!(row["[c]"].as_f64(), Some(total as f64 / 10_000.0));
+    assert_eq!(
+        row["[back]"].as_f64(),
+        Some((total % 10_000_000_000_000) as f64 / 10_000.0)
+    );
+    assert!(hits(&mut s) > 0, "no scan answered by an aggregation");
+    set_test_aggregations(None, None, false);
+}
+
 #[test]
 fn aggregations_follow_a_measure_change() {
     let (_, mut s) = small();
@@ -904,6 +935,7 @@ fn forks_answer_from_the_built_aggregations() {
 /// and answered by the aggregations.
 #[test]
 fn aggregations_count_distinct_values_under_other_filters() {
+    let _evaluator = crate::preview::by_evaluator();
     let sp = Spec {
         rows: 150_000,
         ..big_spec()
@@ -1096,6 +1128,177 @@ fn aggregations_are_kept_between_sessions() {
     set_test_aggregations(None, None, false);
 }
 
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+}
+
+/// `Sales`, 2,000 rows of a CSV file, saved in `dir` as a `.pbix` then as a project, which is the one open.
+fn sales(dir: &std::path::Path) -> Session {
+    let csv = dir.join("sales.csv");
+    let rows: String = (0..2_000).map(|i| format!("{},{}\n", i % 7, i % 50)).collect();
+    std::fs::write(&csv, format!("Shop,Qty\n{rows}")).unwrap();
+    let m = format!(
+        "let S = Csv.Document(File.Contents(\"{}\")), H = Table.PromoteHeaders(S), T = Table.TransformColumnTypes(H, {{{{\"Shop\", Int64.Type}}, {{\"Qty\", Int64.Type}}}}) in T",
+        csv.display().to_string().replace('\\', "\\\\")
+    );
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Computed"}));
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Sales", "m": m, "data_root": dir}),
+    );
+    run(&mut s, "file.save_as", json!({"path": dir.join("a.pbix")}));
+    run(&mut s, "file.save_as", json!({"path": dir.join("p.pbip")}));
+    s
+}
+
+/// Adds to [`sales`] the calculated column `Worth`, its sum `[Total]`, and a visual of it by shop.
+fn add_worth(s: &mut Session, expression: &str) {
+    let measure = |name: &str, x: &str| json!({"table": "Sales", "name": name, "expression": x});
+    run(s, "measure.add", measure("Rate", "2"));
+    run(s, "column.add", measure("Worth", expression));
+    run(s, "measure.add", measure("Total", "SUM(Sales[Worth])"));
+    run(s, "page.add", json!({"display_name": "P"}));
+    run(
+        s,
+        "visual.add",
+        json!({"page": "P", "visual_type": "tableEx", "x": 0, "y": 0, "width": 400, "height": 300,
+            "fields": [{"role": "Values", "field": "Sales[Shop]"}, {"role": "Values", "field": "[Total]"}]}),
+    );
+}
+
+const WORTH: &str = "EVALUATE SUMMARIZECOLUMNS(Sales[Shop], \"t\", [Total]) ORDER BY Sales[Shop]";
+
+/// A column computed in the session that reads the day has the values of today in the aggregations built behind too.
+#[test]
+fn background_jobs_read_the_day_as_the_session_does() {
+    let dir = kept_dir("day");
+    sales(&dir);
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": dir.join("a.pbix")}));
+    add_worth(&mut s, "YEAR(TODAY())");
+    set_aggregation_config(
+        &s,
+        AggConfig {
+            sync: Some(false),
+            ..AggConfig::default()
+        },
+    );
+    set_test_aggregations(Some(true), Some(0), true);
+    let first = evaluate(&mut s, WORTH, true).unwrap();
+    s.background_work();
+    let mut answered = false;
+    for _ in 0..60 {
+        wait_jobs(&s);
+        run(&mut s, "dax.clear_cache", json!({}));
+        assert_eq!(evaluate(&mut s, WORTH, true).unwrap(), first);
+        s.background_work();
+        if hits(&mut s) > 0 {
+            answered = true;
+            break;
+        }
+    }
+    let a = aggs(&mut s);
+    set_test_aggregations(None, None, false);
+    assert!(answered, "the aggregations were never used: {a}");
+}
+
+/// A column computed in the session is of the model, not of the stored data: another measure under the same formula gives
+/// it other values, which nothing kept between sessions may answer for.
+#[test]
+fn aggregations_of_a_column_computed_here_go_with_the_measure_it_reads() {
+    use super::storage::aggs::disk::set_test_dir;
+    let dir = kept_dir("computed");
+    let mut s = sales(&dir);
+    add_worth(&mut s, "Sales[Qty] * [Rate]");
+    run(&mut s, "file.save", json!({}));
+    set_test_aggregations(Some(true), Some(0), true);
+    set_test_dir(Some(dir.join("kept")), None);
+    let opened = || {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": dir.join("p.pbip")}));
+        s
+    };
+    let mut s = opened();
+    build_now(&mut s);
+    let twice = evaluate(&mut s, WORTH, true).unwrap();
+    run(
+        &mut s,
+        "measure.set",
+        json!({"table": "Sales", "name": "Rate", "expression": "3"}),
+    );
+    run(&mut s, "file.save", json!({}));
+    let mut s = opened();
+    build_now(&mut s);
+    let thrice = evaluate(&mut s, WORTH, true).unwrap();
+    set_test_aggregations(Some(false), Some(0), true);
+    set_test_dir(None, None);
+    let want = evaluate(&mut opened(), WORTH, true).unwrap();
+    set_test_aggregations(None, None, false);
+    assert_ne!(want, twice);
+    assert_eq!(thrice, want);
+}
+
+/// A file of aggregations damaged anywhere, its CRC-32 made right as no damage does: each question has an answer, never a
+/// fault, whatever the numbers in it.
+#[test]
+fn damaged_aggregations_with_a_right_crc_never_fault() {
+    use super::storage::aggs::disk::set_test_dir;
+    let dir = kept_dir("right-crc");
+    let sp = Spec {
+        rows: 600,
+        ..big_spec()
+    };
+    let mut s = model(&sp, 31);
+    let facts = || fact_rows_few_reals(&sp, 31);
+    super::super::inject_table(&s, "Ventes", sp.rows as usize, facts());
+    add_report(&mut s);
+    add_spread_report(&mut s);
+    set_test_aggregations(Some(true), Some(0), true);
+    set_test_dir(Some(dir.to_path_buf()), Some(7));
+    build_now(&mut s);
+    let [file] = files_in(&dir).try_into().unwrap();
+    let good = std::fs::read(&file).unwrap();
+    let mut r = Rng(0x0968);
+    let cases = std::env::var("BICRAFT_FUZZ_CASES").ok();
+    let cases: usize = cases.and_then(|n| n.parse().ok()).unwrap_or(150);
+    let mut read = 0;
+    for case in 0..cases {
+        let mut bad = good.clone();
+        for _ in 0..1 + r.below(3) {
+            let at = r.below(good.len() as u64 / 8 - 1) as usize * 8;
+            // (a number of the file, one near it, or one that lies)
+            let n = u64::from_le_bytes(bad[at..at + 8].try_into().unwrap());
+            let n = match r.below(4) {
+                0 => n ^ 1 << r.below(64),
+                1 => n.wrapping_add(1),
+                2 => u64::MAX,
+                _ => r.below(9),
+            };
+            bad[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        }
+        std::fs::write(&file, crate::preview::crc_file::with_its_crc(&bad)).unwrap();
+        // the same data once more: what the session holds of its aggregations goes, the file is read
+        super::super::inject_table(&s, "Ventes", sp.rows as usize, facts());
+        read += usize::from(build_now(&mut s)["reused_tables"].as_u64() > Some(0));
+        for q in [
+            Q,
+            "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"d\", [Nb clients])",
+            "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"m\", [Poids med], \"p\", [Poids total])",
+        ] {
+            s.execute("dax.clear_cache", &json!({})).unwrap();
+            if let Err(e) = evaluate(&mut s, q, true) {
+                assert!(!e.to_string().contains("internal error"), "case {case}, {q}: {e}");
+            }
+        }
+    }
+    println!("{read} files read of {cases}");
+    assert!(read * 20 > cases, "{read}");
+    set_test_dir(None, None);
+    set_test_aggregations(None, None, false);
+}
+
 /// After a refresh the report's aggregations are built without waiting for a query to want
 /// them (a job starts once the answer is sent, and works while the session is idle).
 #[test]
@@ -1142,6 +1345,7 @@ fn aggregations_build_eagerly_after_a_refresh() {
 /// aggregations.
 #[test]
 fn aggregations_count_distinct_values_through_a_measure() {
+    let _evaluator = crate::preview::by_evaluator();
     // (10,000 customers: both bitmaps of the grain fit the size rule, half a byte per fact row)
     let sp = Spec {
         rows: 150_000,

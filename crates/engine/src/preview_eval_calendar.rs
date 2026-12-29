@@ -56,7 +56,9 @@ use bicraft_dax::ast::Expr;
 
 use super::super::Fail;
 use super::tables::sort_cmp;
-use super::{ArgEff, ColId, Engine, Scope, TCol, Tab, TabId, V, arg, dax_error, keyword, need, num};
+use super::{
+    ArgEff, ColId, Engine, Scope, TCol, Tab, TabId, V, arg, dax_error, keyword, need, num, shift_of,
+};
 
 /// Category sets that identify a day, a week, a month, a quarter and a year, in the page's
 /// order (semesters after them), as TMSL time units in lower case.
@@ -164,6 +166,30 @@ pub(super) fn takes_calendar(up: &str) -> bool {
             | "DATESINPERIOD"
             | "DATESBETWEEN"
     )
+}
+
+/// Whether argument `i` of the calendar function `up` is a value; the others are words.
+pub(super) fn cal_value(up: &str, i: usize) -> bool {
+    matches!(up, "DATESBETWEEN" | "DATESINPERIOD") || i == 1 && matches!(up, "DATEADD" | "PARALLELPERIOD")
+}
+
+/// Whether the calendar function `up` starts from the days in context.
+pub(super) fn cal_reads(up: &str) -> bool {
+    !matches!(up, "DATESBETWEEN" | "DATESINPERIOD")
+}
+
+impl Calendar {
+    /// The columns whose filters the function `up` replaces, and those of the table it gives.
+    pub(super) fn replaced(&self, up: &str) -> &HashSet<ColId> {
+        match is_fixed(up) {
+            true => &self.categorized,
+            false => &self.tagged,
+        }
+    }
+
+    pub(super) fn given(&self, up: &str) -> Vec<ColId> {
+        self.result_cols(is_fixed(up))
+    }
 }
 
 /// The functions that only shift laterally and keep the time-related columns' filters (the
@@ -673,36 +699,37 @@ impl Engine<'_, '_> {
         Ok(out)
     }
 
-    /// The positions of the calendar's rows visible in the context of `s` (after context
-    /// transition); `fixed`: read from the tagged categories only.
-    fn cal_selection(
-        &mut self,
-        cal: &Calendar,
-        rows: &CalRows,
-        fixed: bool,
-        s: &Scope,
-    ) -> Result<Vec<u32>, Fail> {
+    /// The columns whose filters a function of dates over `cal` does not read: none but where its rows are read from the
+    /// tagged categories only ([`is_fixed`]).
+    pub(super) fn cal_unread(&self, up: &str, cal: &Calendar) -> HashSet<ColId> {
+        let of = self.table_cols(cal.table).into_iter();
+        of.filter(|c| is_fixed(up) && !cal.categorized.contains(c))
+            .collect()
+    }
+
+    /// The rows of the calendar's table visible in the context of `s` (after context transition).
+    fn cal_visible(&mut self, up: &str, cal: &Calendar, s: &Scope) -> Result<Vec<u32>, Fail> {
         let mut fc = if s.rc.is_empty() {
             s.fc.child()
         } else {
             self.transitioned(s.fc, s.rc)?
         };
-        if fixed {
-            let others: HashSet<ColId> = self
-                .table_cols(cal.table)
-                .into_iter()
-                .filter(|c| !cal.categorized.contains(c))
-                .collect();
+        let others = self.cal_unread(up, cal);
+        if !others.is_empty() {
             self.remove_cols(&mut fc.filters, &others)?;
         }
-        let visible = self.visible_rows(&fc, cal.table)?;
+        self.visible_rows(&fc, cal.table)
+    }
+
+    /// The positions of the rows `visible` of a calendar's table.
+    fn cal_selection(rows: &CalRows, visible: &[u32]) -> Vec<u32> {
         let mut out: Vec<u32> = visible
             .iter()
             .filter_map(|r| rows.ord.get(*r as usize).copied())
             .collect();
         out.sort_unstable();
         out.dedup();
-        Ok(out)
+        out
     }
 
     /// The position of the calendar's day `v` (a value of its Date category's primary column).
@@ -804,7 +831,35 @@ impl Engine<'_, '_> {
         args: &[Option<Expr>],
         s: &Scope,
     ) -> Result<(Tab, bool), Fail> {
+        let mut given = Vec::new();
+        for i in 1..3 {
+            given.push(match arg(args, i) {
+                Some(e) if cal_value(up, i) => self.scalar(e, s)?,
+                _ => V::Blank,
+            });
+        }
+        let visible = match cal_reads(up) {
+            true => self.cal_visible(up, cal, s)?,
+            false => Vec::new(),
+        };
+        self.calendar_rows(up, cal, args, &given, &visible)
+    }
+
+    /// [`Engine::calendar_table`] for the values `given` of the arguments after the calendar ([`cal_value`]), and the rows
+    /// `visible` of its table ([`cal_reads`]).
+    pub(super) fn calendar_rows(
+        &mut self,
+        up: &str,
+        cal: &Calendar,
+        args: &[Option<Expr>],
+        given: &[V],
+        visible: &[u32],
+    ) -> Result<(Tab, bool), Fail> {
         let f = up;
+        let given = |i: usize| -> Result<&V, Fail> {
+            need(args, i, f)?;
+            Ok(given.get(i.saturating_sub(1)).unwrap_or(&V::Blank))
+        };
         let fixed = is_fixed(up);
         let max_args = match up {
             "DATEADD" => 5,
@@ -832,11 +887,10 @@ impl Engine<'_, '_> {
         let rows = self.cal_rows(cal)?;
         let picked: Vec<u32> = match up {
             "DATESBETWEEN" => {
-                let lo = self.scalar(need(args, 1, f)?, s)?;
-                let hi = self.scalar(need(args, 2, f)?, s)?;
+                let (lo, hi) = (given(1)?, given(2)?);
                 let last = u32::try_from(rows.count.saturating_sub(1)).unwrap_or(u32::MAX);
-                let lo = self.cal_day(cal, &rows, &lo, f)?.unwrap_or(0);
-                let hi = self.cal_day(cal, &rows, &hi, f)?.unwrap_or(last);
+                let lo = self.cal_day(cal, &rows, lo, f)?.unwrap_or(0);
+                let hi = self.cal_day(cal, &rows, hi, f)?.unwrap_or(last);
                 if rows.count == 0 {
                     Vec::new()
                 } else {
@@ -844,8 +898,8 @@ impl Engine<'_, '_> {
                 }
             }
             "DATESINPERIOD" => {
-                let start = self.scalar(need(args, 1, f)?, s)?;
-                let k = self.int_arg(need(args, 2, f)?, s)?;
+                let start = given(1)?;
+                let k = shift_of(given(2)?)?;
                 let unit = interval_unit(arg(args, 3), f)?;
                 let ext = match arg(args, 4).and_then(keyword).as_deref() {
                     None | Some("PRECISE") => Extension::Precise,
@@ -861,7 +915,7 @@ impl Engine<'_, '_> {
                 // does not have (also a date with a time) filters nothing, every day is returned
                 let day = match start {
                     V::Blank => (rows.count > 0).then_some(0),
-                    _ => self.cal_day(cal, &rows, &start, f)?,
+                    _ => self.cal_day(cal, &rows, start, f)?,
                 };
                 match day {
                     _ if k == 0 || rows.count == 0 => Vec::new(),
@@ -886,7 +940,7 @@ impl Engine<'_, '_> {
                 }
             }
             _ => {
-                let sel = self.cal_selection(cal, &rows, fixed, s)?;
+                let sel = Self::cal_selection(&rows, visible);
                 let (Some(&first), Some(&last)) = (sel.first(), sel.last()) else {
                     return Ok((self.cal_result(cal, &rows, &[], fixed)?, fixed));
                 };
@@ -895,10 +949,7 @@ impl Engine<'_, '_> {
                     "LASTDATE" => vec![last],
                     "DATEADD" | "SAMEPERIODLASTYEAR" => {
                         let (k, unit) = if up == "DATEADD" {
-                            (
-                                self.int_arg(need(args, 1, f)?, s)?,
-                                interval_unit(arg(args, 2), f)?,
-                            )
+                            (shift_of(given(1)?)?, interval_unit(arg(args, 2), f)?)
                         } else {
                             (-1, "year")
                         };
@@ -945,7 +996,7 @@ impl Engine<'_, '_> {
                         shift(&per, &levels, &sel, k, ext, trunc)
                     }
                     "PARALLELPERIOD" => {
-                        let k = self.int_arg(need(args, 1, f)?, s)?;
+                        let k = shift_of(given(1)?)?;
                         let unit = interval_unit(arg(args, 2), f)?;
                         let keys = self.period_keys(cal, unit, f)?;
                         let per = self.periods(&rows, &keys)?;
@@ -1075,14 +1126,7 @@ impl Engine<'_, '_> {
         if arg(args, 3).is_some() {
             return dax_error(format!("{up}() takes at most 3 arguments with a calendar"));
         }
-        let unit = name_unit(up);
-        let keys = self.period_keys(cal, unit, up)?;
-        let Some(dc) = cal.primary("date") else {
-            return dax_error(format!(
-                "{up}(): the calendar '{}' has no Date category",
-                cal.name
-            ));
-        };
+        let dc = self.cal_date(up, cal)?;
         // the days of the current context (after context transition)
         let codes = if s.rc.is_empty() {
             self.values_codes(s.fc, dc, false)?
@@ -1090,11 +1134,40 @@ impl Engine<'_, '_> {
             let fc = self.transitioned(s.fc, s.rc)?;
             self.values_codes(&fc, dc, false)?
         };
-        let mut days: Vec<i64> = Vec::with_capacity(codes.len());
+        let mut held = Vec::with_capacity(codes.len());
         for code in codes {
-            if let Some(x) =
-                num(&self.value_of_code(dc, code)?)?.filter(|x| x.is_finite() && x.abs() < MAX_DAY)
-            {
+            held.push(self.value_of_code(dc, code)?);
+        }
+        let dates = self.balance_dates(up, cal, &held)?;
+        let filters: Vec<&Expr> = arg(args, 2).into_iter().collect();
+        let fc = self.calc_ctx_removing(&filters, vec![dates], Some(cal.tagged.clone()), s)?;
+        let inner = Scope {
+            fc: &fc,
+            rc: &[],
+            ..*s
+        };
+        self.scalar(body, &inner)
+    }
+
+    /// The column of the days of a calendar a balance is asked over.
+    pub(super) fn cal_date(&self, up: &str, cal: &Calendar) -> Result<ColId, Fail> {
+        self.period_keys(cal, name_unit(up), up)?;
+        match cal.primary("date") {
+            Some(c) => Ok(c),
+            None => dax_error(format!(
+                "{up}(): the calendar '{}' has no Date category",
+                cal.name
+            )),
+        }
+    }
+
+    /// The day an opening or closing balance over `cal` is of, for the days `held` in context, as a table.
+    pub(super) fn balance_dates(&mut self, up: &str, cal: &Calendar, held: &[V]) -> Result<Tab, Fail> {
+        let dc = self.cal_date(up, cal)?;
+        let keys = self.period_keys(cal, name_unit(up), up)?;
+        let mut days: Vec<i64> = Vec::with_capacity(held.len());
+        for v in held {
+            if let Some(x) = num(v)?.filter(|x| x.is_finite() && x.abs() < MAX_DAY) {
                 days.push(x.floor() as i64);
             }
         }
@@ -1130,17 +1203,9 @@ impl Engine<'_, '_> {
                 rows.iter().filter(|(_, rk)| *rk == k).map(|(d, _)| *d).max()
             })
         };
-        let dates = match target {
-            Some(d) => self.dates_in(dc, &[(d, d)])?,
-            None => Tab::empty_of(dc),
-        };
-        let filters: Vec<&Expr> = arg(args, 2).into_iter().collect();
-        let fc = self.calc_ctx_removing(&filters, vec![dates], Some(cal.tagged.clone()), s)?;
-        let inner = Scope {
-            fc: &fc,
-            rc: &[],
-            ..*s
-        };
-        self.scalar(body, &inner)
+        match target {
+            Some(d) => self.dates_in(dc, &[(d, d)]),
+            None => Ok(Tab::empty_of(dc)),
+        }
     }
 }

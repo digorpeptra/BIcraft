@@ -122,8 +122,8 @@ use super::super::{
     PreviewLimits, State, compute_visual, field_params, format, listed_table, plan, sparks, viscalc,
 };
 use super::{
-    Fetched, Meta, Pushed, Shape, cache, computed_over, isolated, key_of, learn, m_text, note, options,
-    pushable, run, runs_whole, wrap,
+    Fetched, Meta, Pushed, Shape, asking, cache, computed_over, isolated, key_of, learn, m_text, note,
+    options, pushable, run, runs_whole, wrap,
 };
 use crate::Session;
 
@@ -1001,13 +1001,13 @@ fn upper_agrees(
     }
     let pairs = || -> Option<Vec<(String, Option<String>)>> {
         let mut opts = options(s, model, from, &left, &text).ok()?;
-        let folded = bicraft_data::m::folding::probe(&text, &opts)
+        let folded = asking(s, || bicraft_data::m::folding::probe(&text, &opts))
             .is_ok_and(|p| p.folding == bicraft_data::m::folding::Folding::Folded);
         if !folded {
             return None;
         }
         opts.limits.max_rows = opts.limits.max_rows.min(super::MAX_DISTINCT_TEXTS);
-        let data = bicraft_data::m::folding::diagnose(&text, &opts)
+        let data = asking(s, || bicraft_data::m::folding::diagnose(&text, &opts))
             .ok()?
             .result
             .ok()?;
@@ -1360,7 +1360,7 @@ const SEVERAL: &str = "measures of several DirectQuery tables, one of which filt
 
 /// Why: the combinations of the columns listed are another table's than the one a filter aggregates.
 const LISTED: &str = "columns of several tables alone, whose combinations are the rows of another table \
-                      than the one a top N filter aggregates: the rows are read";
+                      than the one a filter aggregates: the rows are read";
 
 /// Why: a filter that is not a condition on columns.
 const FILTERS: &str = "a filter the groups cannot test (not a condition on columns): the rows are read";
@@ -1394,8 +1394,8 @@ const ROW: &str = "an iterator whose row expression the source cannot compute as
 const UNIQUE: &str = "a dimension whose key is not unique at the source (the join would repeat the \
                       fact's rows): the rows are read";
 
-/// Why: the blank member an inactive relationship may give is not known ([`others::of`]).
-const UNTOLD: &str = "a value every item has, beside an inactive relationship whose keys the source does \
+/// Why: the blank member a relationship may give is not known ([`others::of`]).
+const UNTOLD: &str = "a value every item has, beside a relationship whose keys the source does \
                       not tell (its rows without a match give the \"(Blank)\" item): the rows are read";
 
 /// Why: the groups would be about as many as the rows ([`spread`]).
@@ -1536,6 +1536,9 @@ fn grouped<'m>(
     }
     // what reads more than the values of the visual's own cells
     *why = Some(FEATURES);
+    let rules = format::Rules::of(v, Some(model));
+    // (an aggregation that only a title or a background reads is of no group: it would be blank)
+    let beside = |f: &FieldRef| matches!(f, FieldRef::Aggregation { .. } | FieldRef::Other { .. });
     if model
         .tables
         .iter()
@@ -1544,7 +1547,8 @@ fn grouped<'m>(
         || v.fields.iter().any(|f| f.show_as.is_some())
         || sparks::split(v).is_some()
         || viscalc::split(v).is_some()
-        || format::Rules::of(v, Some(model)).fields().next().is_some()
+        || rules.fields().next().is_some()
+        || rules.visual_fields().iter().any(beside)
         || !crate::visual_extras::error_bars(v).is_empty()
         || field_params::expand(model, v, applied).is_some()
     {
@@ -2061,7 +2065,7 @@ fn grouped<'m>(
                     let count = of(Func::Count, &b.m, b.kind);
                     format!("DIVIDE(SUM({sum}), SUM({count}))")
                 }
-                // rows mixing a Currency with another kind: the Currency aggregate of the
+                // rows mixing a Currency with whole numbers: a Currency; with another kind: the Currency aggregate of the
                 // Currency values where every value of the group is one, else the double one of
                 // every value (`iterate_agg`); a minimum or maximum keeps the winning row's type
                 // in the evaluator, which no column of the groups follows: the rows
@@ -2070,7 +2074,12 @@ fn grouped<'m>(
                     let curs = of(Func::Count, cur, row::Kind::Currency);
                     let double = of(Func::Sum, &b.m, b.kind);
                     let currency = of(Func::Sum, cur, row::Kind::Currency);
-                    if m.func == "SUM" {
+                    if b.amounts && m.func == "SUM" {
+                        format!("CURRENCY(SUM({double}))")
+                    } else if b.amounts {
+                        // (an amount by a count: rounded from its ten-thousandths, on a half too)
+                        format!("DIVIDE(CURRENCY(SUM({double})), SUM({all}))")
+                    } else if m.func == "SUM" {
                         format!("IF(SUM({all}) > SUM({curs}), SUM({double}), SUM({currency}))")
                     } else {
                         format!(
@@ -2336,14 +2345,8 @@ fn numbered(
         );
     }
     Some((
-        LiteralTable {
-            rows: data.rows,
-            columns: groups,
-        },
-        LiteralTable {
-            rows: kept.len(),
-            columns,
-        },
+        LiteralTable::of(data.rows, groups),
+        LiteralTable::of(kept.len(), columns),
     ))
 }
 
@@ -2450,12 +2453,12 @@ fn joined_query(
 fn first_column(s: &Session, model: &SemanticModel, t: &Table, text: &str) -> Option<Vec<CellValue>> {
     let expr = crate::direct_query::source_query(t)?;
     let opts = options(s, model, t, &expr, text).ok()?;
-    let folded = bicraft_data::m::folding::probe(text, &opts)
+    let folded = asking(s, || bicraft_data::m::folding::probe(text, &opts))
         .is_ok_and(|p| p.folding == bicraft_data::m::folding::Folding::Folded);
     if !folded {
         return None;
     }
-    let data = bicraft_data::m::folding::diagnose(text, &opts)
+    let data = asking(s, || bicraft_data::m::folding::diagnose(text, &opts))
         .ok()?
         .result
         .ok()?;
@@ -2728,10 +2731,7 @@ fn dim_rows(d: &Dim<'_>, j: usize, groups: &LiteralTable) -> Option<LiteralTable
             Arc::new(ColData::from_stored(values).ok()?),
         );
     }
-    Some(LiteralTable {
-        rows: rows.len(),
-        columns,
-    })
+    Some(LiteralTable::of(rows.len(), columns))
 }
 
 /// The value of row `r` of `c` (blank past its rows).
@@ -2764,7 +2764,7 @@ fn stacked(parts: &[&LiteralTable]) -> Option<LiteralTable> {
         }
         columns.insert(n.clone(), Arc::new(ColData::from_stored(values).ok()?));
     }
-    Some(LiteralTable { rows, columns })
+    Some(LiteralTable::of(rows, columns))
 }
 
 /// The rows of `a` and then those of `b` whose value of column `key` (lower-cased) `a` does not
@@ -2781,10 +2781,7 @@ fn union_rows(a: &LiteralTable, b: &LiteralTable, key: &str) -> Option<LiteralTa
         let values = keep.iter().map(|r| cell(c, *r)).collect();
         columns.insert(n.clone(), Arc::new(ColData::from_stored(values).ok()?));
     }
-    Some(LiteralTable {
-        rows: keep.len(),
-        columns,
-    })
+    Some(LiteralTable::of(keep.len(), columns))
 }
 
 /// What the source sent for one pass: the fact's columns its query returns, as the copy names
@@ -3046,7 +3043,7 @@ fn whole(
             e.insert(Arc::new(ColData::from_stored(vec![CellValue::Null; rows]).ok()?));
         }
     }
-    Some((LiteralTable { rows, columns }, Arc::clone(&f.meta)))
+    Some((LiteralTable::of(rows, columns), Arc::clone(&f.meta)))
 }
 
 /// How the source joins each dimension of `g` ([`Dim::upper`], [`Dim::cut`]), or that it is read
@@ -3466,6 +3463,7 @@ fn from_groups(
             millis: of.iter().fold(0u64, |n, (_, m)| n.saturating_add(m.millis)),
             filters,
             path: "aggregate",
+            read_at: of.iter().map(|(_, m)| m.read_at).min().unwrap_or_default(),
         });
         for name in std::iter::once(*t)
             .chain(of.iter().flat_map(|(g, _)| g.dims.iter()).map(|d| d.table))

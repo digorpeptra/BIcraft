@@ -551,13 +551,6 @@ fn grid(bytes: &[u8], format: &str) -> Result<Vec<Vec<String>>, String> {
         out.push(
             cols.iter()
                 .map(|c| c.values.get(i).map(cell_text).unwrap_or_default())
-                .map(|t| {
-                    if format == "xlsx" {
-                        crate::export_data::unescape_cell(&t)
-                    } else {
-                        t
-                    }
-                })
                 .collect(),
         );
     }

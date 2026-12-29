@@ -15,6 +15,9 @@ and v0.4.0 (2026-12-04) followed.
 
 ## Building a release
 
+What only Power BI Desktop can show is seen first, in one sitting on Windows:
+[desktop-session.md](desktop-session.md).
+
 1. Set the version in the workspace `Cargo.toml` (`[workspace.package] version`). Both programs
    take it from there; `bicraft-cli --version` prints it with the git commit the binary was built
    from, `bicraft --version` prints `bicraft <version>`.
@@ -38,7 +41,7 @@ What it does:
 
 | Step | Windows archive | Linux archive |
 |---|---|---|
-| Build | `cargo build --profile dist --locked -p bicraft-cli --bin bicraft-cli -p bicraft-desktop --bin bicraft --target x86_64-pc-windows-msvc`, C runtime linked statically (`-C target-feature=+crt-static` for that target only), icon and version resources required (`BICRAFT_REQUIRE_WINRES=1`) | the same two binaries for `x86_64-unknown-linux-gnu`, on Linux; on Windows with WSL, xtask runs `cargo xtask dist --only linux` there through the `xtask wsl` mechanism, with the Linux-side target dir `~/target/bicraft` (or `$BICRAFT_WSL_TARGET_DIR`, read on the Windows side; `~/` means the WSL home) |
+| Build | `cargo build --profile dist --locked -p bicraft-cli -p bicraft-desktop --bin bicraft-cli --target x86_64-pc-windows-msvc`, then the same with `--bin bicraft` ([one after the other](#memory-of-a-release-build)), C runtime linked statically (`-C target-feature=+crt-static` for that target only), icon and version resources required (`BICRAFT_REQUIRE_WINRES=1`) | the same two binaries for `x86_64-unknown-linux-gnu`, on Linux; on Windows with WSL, xtask runs `cargo xtask dist --only linux` there through the `xtask wsl` mechanism, with the Linux-side target dir `~/target/bicraft` (or `$BICRAFT_WSL_TARGET_DIR`, read on the Windows side; `~/` means the WSL home) |
 | Package | `bicraft-<version>-windows-x64.zip` | `bicraft-<version>-linux-x64.tar.gz` and `bicraft-<version>-x86_64.AppImage` (below) |
 | Smoke test | extracted with Windows' own `tar.exe` | extracted with `tar`; the AppImage run with `--appimage-extract-and-run`, its bundled libraries, and its window when `Xvfb` and Mesa are installed |
 
@@ -61,6 +64,13 @@ The build uses the `dist` profile of the workspace `Cargo.toml`: the `release` p
 codegen unit, symbols stripped) with fat LTO instead of thin. The binaries land in
 `<target-dir>/<triple>/dist/`. `--locked` refuses a `Cargo.lock` that does not match the
 manifests.
+
+### Memory of a release build
+
+The last step of each program, its optimization as a whole, takes one processor and 9 minutes or more, and holds 7.2 GB for
+`bicraft-cli` and 8.8 GB for `bicraft` (measured on 2026-12-29, Linux, Rust 1.100, the largest seen of the compiler's process). On a
+machine of 16 GB, what a runner of the workflow has, both at once were killed; `dist` builds one after the other, with the
+features of both so that the crates they share are compiled once. A machine of 12 GB should do (estimated).
 
 ## What is inside
 
@@ -252,7 +262,8 @@ test-only `fake-server` feature of `bicraft-sqlserver` needs the repository's `t
 Changelog form. Changes land under `[Unreleased]`. A release moves that section into a new
 `[X.Y.Z] - YYYY-MM-DD` section (the tag's version and the day it is published), starts an empty
 `[Unreleased]` above it, updates the compare links at the bottom, and takes the GitHub release
-notes from that section. Figures there are BIcraft's own, never Desktop's.
+notes from that section, after the ten lines and the situations of `docs/releases/X.Y.Z.md` when there is one
+([0.16.0](releases/0.16.0.md), a draft). Figures there are BIcraft's own, never Desktop's.
 
 ## Version and commit
 

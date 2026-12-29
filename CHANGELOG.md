@@ -10,6 +10,277 @@ files.
 
 ## [Unreleased]
 
+The notes of the next version, in ten lines and then by situation, are being written in
+[docs/releases/0.16.0.md](docs/releases/0.16.0.md), with what to know
+[when you come from 0.15.2](docs/releases/0.16.0.md#coming-from-0152). The waits, the memory and the files of both versions side by side,
+with the four gestures that are slower, are in [docs/since-0-15-2.md](docs/since-0-15-2.md). Below, what was wrong comes first: a figure may have been read.
+
+### Fixed: figures that were wrong, or shown without a warning
+
+- A visual whose data could not be had was drawn, half transparent, with values BIcraft made up: when memory or time ran out, a security role could not be applied or hid a field, a source gave no answer, a field was gone, or the report had no data yet.
+  The window, the browser app, the pictures, the PDF and the print all did it, and a PDF sent to someone said so only by a small badge. Published versions up to 0.15.2 do it. No value is made up any more: the visual says that it can't show its data and why, that its data is not read yet, or that there is none yet, in the nine languages (G1092).
+- `report.render`, `report.export_pdf` and `report.print` begin their answer with the number of visuals without values, which ones and why.
+- **Exports to Excel**: a file whose sheet is larger than 1 MiB before compression (some ten thousand rows) could be damaged, seldom, and the larger the likelier: no program could open it. Whether it is depends on its content alone, so that the same export was always whole or always damaged.
+  All versions since 0.5.0 have the fault; files saved by BIcraft (`.pbix`, `.pbip`) do not (G1080).
+
+**Counts, sums and averages**
+
+- New, returning and lost customers by period (`COUNTROWS(FILTER(VALUES(customer), CALCULATE(MIN(date), ALL('Date')) >= MIN('Date'[Date])))`, and the same with a last
+  date or an amount above a limit) were miscounted, without a word, where customers times the cells of the visual pass some 537 million: 300,000 customers by day over five years, 90,000 by month and 100 stores.
+  Slightly wrong where the rows follow the dates, up to several times too many where they do not. Since 0.15.0; smaller visuals were right (G907).
+- Averages and sums of amounts beside whole numbers (`AVERAGEX(Sales, IFERROR([Amount] / [Count], 0))`, an `IF`, a `SWITCH`, a `COALESCE`) are amounts in every group and every visual, added up exactly and rounded once;
+  some groups had more decimals than the others, or a last digit apart. So is a column of such values that a query makes with `ADDCOLUMNS` or `SELECTCOLUMNS` (G656, G868, G1077).
+- Whole numbers of 16 digits and more keep their last digits: past nine million billion where a branch gives a blank, in a calculation item, in a variable or a group, and at a sum of exactly 2^63 (G868, G889, G795).
+  `MIN`, `MAX` and `MOD` of such numbers, and an `IF` that may give a decimal number, give a decimal number, as Power BI does (G526).
+- `TOPN` by amounts that differ past the fifteenth digit keeps every row that ties with the last one (G868). The last digit of `AVERAGEA` no longer depends on the order of the rows (G925).
+- An amount taken from a decimal number beside a `BLANK()` keeps its digits past the fourth (G597). A blank date plus a number is a date (`[Last order] + 30` where there is no order), as on the other rows (G611).
+- Fixed decimal numbers above 900 billion that differ by less than a few cents are no longer taken for one in a refreshed project or a query's own table, and `MINX` and `MAXX` give the least and the greatest of them (G820).
+- A calculated column added and not saved yet, or not refreshed yet in a project, that reads `TODAY()` or `NOW()` keeps right totals in a table of 100,000 rows or more: about a second after the first answer, the totals were computed again as if today were 30 December 1899 (a sum
+  of 154,596 became −600,546) (G1032).
+- The average of the greater or the lesser of an amount and a whole number (`AVERAGEX(Sales, MAX(Sales[Margin], 0))`) is an amount, with four decimals, however the values are read (G943).
+- `HOUR`, `MINUTE` and `SECOND` of a moment with a fraction of a second no longer give the next second (13:59:59.7 is in the hour 13), and `FORMAT` writes the nearest one, `14:00:00` (G871).
+- `RANK`, `RANKX`, sorts, a visual's own order and comparisons tell apart fixed decimal amounts that differ by a ten-thousandth, however large (G914, G1076). `AVERAGEX` of decimal numbers is their sum by their count, to the last digit, as `AVERAGE` is (G560).
+- `ROUND(1.005, 2)` is 1.01, and `STDEV.S` and `VAR.S` of a single row are not a number instead of a blank (G584). `RATE` finds the rate of long loans, as `RATE(360, -1000, 100000)`, where it gave an error (G442).
+- A zero is shown without a minus sign, in a value or in the key of a group (G908).
+- What reads `NOW()` (a measure, a role) is evaluated again a minute later: its first answer of the day was kept all day (G640, G676).
+- A calculation item that is a share of the total, `DIVIDE(SELECTEDMEASURE(), CALCULATE(SELECTEDMEASURE(), ALLSELECTED()))`, chosen in a slicer or a filter shows the share: the visual was an error. A measure that is itself such a share
+  is no longer divided by a total to which the chosen item was applied again: under "plus 100", a half showed 100.33 instead of 100.5 (G1039).
+- A visual filter that keeps the first N by a measure with `ALLSELECTED()` reads the slicers and the page's filters, as the visual does; it read the measure as if there were none (G1039).
+
+**Filters and relationships, as Power BI Desktop answers** (checked beside Desktop 2.161.851.0 on 2026-12-28, as the lines on hours, ranks, `ROUND` and `RATE` above)
+
+- A filter on pairs of values, such as a channel and a panel reached through a bridge table, no longer shows pairs it does not hold (G771).
+- A table of columns alone filtered by a measure shows the rows where the measure is blank when the condition holds for a blank (`at most 4`, `is blank`) (G355), and does not show the blank row of a table related one to one (G778).
+- Over a relationship that filters both ways, a slicer or a visual no longer lists a "(Blank)" member when the sales kept are those without a status (or any other column of theirs left blank) and each has its store (G1006). `ALLNOBLANKROW` as a filter leaves out the rows
+  without a match (G545).
+- `ALLSELECTED()` in a query, with neither a visual nor an iterator around, keeps the filters there are; it took them all away (G942). In an expression of `SUMMARIZE` it gives the total under the filters around, not that of the whole model (G956).
+  Inside `SUMX` and the other iterators it gives in a visual what it gives in a query (G620).
+- `WINDOW`, `OFFSET`, `INDEX`, `RANK` and `ROWNUMBER` that name no relation go over the rows of the iterator they are in; before, over every value unless `ALLSELECTED` was written somewhere in the question or its measures (G924).
+  `KEEP` is taken for the blanks of a window function (G967).
+- A row without a match across a one-to-one relationship is followed to the blank rows of the tables further on (G893). What `ALLEXCEPT` leaves of a product without a name counts the sales without a product too (G892).
+- A table used as a filter of itself keeps all its rows: across a one-to-one relationship, `CALCULATE(COUNTROWS(Info), Info)`, or a sum under `FILTER(Info, …)`, left out the rows of `Info` without a match in the other table, without a word (G894).
+- `LOOKUPVALUE` and `ALLCROSSFILTERED` follow Microsoft's pages where a relationship filters both ways or is many to many: the first finds only what the filters on the other tables leave of the table it searches, the second takes away every filter that
+  reaches the table, those that come through a bridge too (G956).
+- The rows of a variable that a query defines (`DEFINE VAR q = FILTER(Sales, …)`), used as a filter under `USERELATIONSHIP` or `CROSSFILTER`, lead to the other tables by the relationships in use there (G938).
+- A column renamed by `SELECTCOLUMNS` and read by its new name inside the rows of another table that has it too gives its own value; a `GENERATE` of two related lists kept every pair (G869). `GENERATE` of no row gives the columns of both tables (G888).
+- A query's variable with the name of a table is no longer read in place of that table by the model's functions (G97). A query's own column (`DEFINE COLUMN`) holds one spelling of a text, as a model's does: `"a"` and `"A"` made two rows (G404).
+- `SEARCH` and `CONTAINSSTRING` find a half-width voiced kana (`ｶﾞ`) as its full-width one (`ガ`) (G584).
+
+**Under a role**
+
+- A product whose sales the reader sees is listed and counted though it has no row in a table related to it one to one; it was blank (G901, G872). A sum, an average or a count over the values of a column (`SUMX(VALUES(Product[Id]), …)`) no longer counts
+  the members that `VALUES` does not list (G901).
+- With several roles that hide the blank member of a table, a list of values held in a variable keeps, as a filter, the rows without a match, as the same list written in the filter does; its totals left them out (G934).
+- Where the role filters the calendar, a running total by another date (`USERELATIONSHIP`) no longer adds the sales whose day the calendar does not have, and the first or last day with rows of a month is no longer a row without a date (G760).
+
+**Refused in words, where a figure was given**: Power BI refuses them too, or its engine does
+
+- `SAMEPERIODLASTYEAR` and `DATEADD` over days that do not follow each other (January and March, or a month of several years without the year). A matrix of years by months with the totals of its months is refused too: show it without these totals, or as a table. So is last year's value by the name of the month alone, over a calendar of several years: add the year, or filter on one (G571).
+- `USERELATIONSHIP` towards a table whose rows a role limits, and a visual that uses it (G742).
+- `ROWNUMBER`, `RANK`, `INDEX`, `OFFSET` and `WINDOW` whose `MATCHBY` does not tell the rows apart (G442); `ROWNUMBER` and `RANK` over a table written in the query, which gave blanks (G967).
+- `MINX` and `MAXX` of a true or false expression, in every visual (G285); `NETWORKDAYS` with holidays of several columns, of which it read the first (G442).
+
+**What a visual shows**
+
+- A KPI over more than 1,000 steps (three years of days) shows the value of its last step: it showed the 1,000th's (G315). A KPI set to *Low is good* is green under its goal and red over it (G54).
+- A chart whose axis has several fields and no level chosen shows the first one, with its drill buttons: it drew every level at once (G55). A drilled or expanded visual exports the levels it shows, not all of them (G646).
+- A slicer over several tables, and one sorted from Z to A over a long column, offer "(Blank)" when rows match none of their items (G572). A drillthrough that keeps all filters, and a tooltip page, carry the first item that a single-select slicer takes by itself (G146).
+- See records under a filter on a measure lists the rows of the points shown only, when the visual groups by a table whose relationship filters both ways (G49).
+- All the rules of a visual's conditional formats are applied: those past the 50th were left out without a word. A decomposition tree with a level of more than 1,000 members says that it draws the first ones (G546).
+- An average, median, least, greatest or percentile line follows a value shown as a percentage of a total: it was no longer drawn (G309). A Gantt's today line stands on the day set by *As of date* (G676).
+- Titles and buttons bound to a measure follow a format such as `0.0,, "M€"` (G345); a measure formatted as `Currency` has the currency sign of its language (G517); the web viewer writes the names of days and months as `FORMAT` does in every culture (G646).
+- A chart draws the values past 1,000,000,000,000,000 as they are, and says so in its tooltips; it drew that number in their place (G820).
+- A list of calculation items is no longer shown, out of order, while the rows that a role keeps could not be read: the visual says why (G873).
+- Short dates in the Arabic of Saudi Arabia and Morocco and in Hebrew, and the separators of Morocco, are those of Power BI Desktop (G516).
+- Templates: a share with nothing on target (no line on time, no ticket answered in time) shows 0 % instead of nothing (G534).
+- A color scale whose maximum is a percent says that Power BI Desktop draws no color for it; 100 % is written as the highest value (G54).
+
+**Data loaded wrong, or too old**
+
+- In a project with data saved by Power BI Desktop (`.pbi/cache.abf`), a table given other rows (Import data with replace, Enter data, an edited query) went on showing the former ones without a word, in visuals, queries and once reopened. The rows shown are now the
+  newest known of each table, in the open project, its copies and a redacted copy; the tables a refresh leaves out keep theirs, and the calculated tables and columns made from a refreshed one follow. Where only older rows are at hand (a changed query over a
+  database), the answers and the status bar say so until the refresh (G706).
+- In a project, a calculated column not refreshed yet follows a change of the measure it reads at the next opening: the sums kept on the computer from the time before were shown (G1032).
+- A column of whole numbers whose first decimal comes far down a source is typed as a decimal number by Get data: the decimals were rounded without a word. It is past the 20,000th row of a CSV, JSON or HTML address, a Google sheet or a PDF, the 100,000th of a local
+  text file, the 5,000th of files combined, and no longer the first 200 rows for a web address, a remote folder, a Google sheet or a PDF. **A refresh or an import whose query rounds a column now names it, in a file already made too** (G905, G620).
+- Texts of an `.xlsx` workbook that hold characters written by their code (`_x000D_` for a line break) are read as Excel shows them (G532). A text file with a line of dashes under its names has its columns, one of fixed width of two to four lines too, and a word
+  likely read in the wrong encoding (`Gdañsk` in a French model) is remarked (G632, G530).
+- Power Query editor: the first rows after a sort over a CSV file of more than 8 MB in a Western European encoding (1252) could miss rows, show one cut in two, or fail, when the file has accents. A refresh was right (G140).
+- Power Query: `Text.Contains`, `Text.StartsWith`, `Text.EndsWith` and `Text.PositionOf` with a Turkish or Azerbaijani comparer that ignores case take `i` and `İ` for one letter, and a record keeps the type `Value.ReplaceType` gives it (G108); `List.Sum` of long
+  durations is exact (G460); entities of an OData feed read inside another one (`Orders(1)/Lines`) have their declared types (G461); Start and End of Hour over a column of times stay times (G67).
+- DirectQuery: the rows are read again from the database when the credentials, the sign-in, the privacy level or the proxy of a source change, and when a query is put back as it was. Another account went on being shown what the one
+  before had read, until a refresh. What another program changes in the database shows after a refresh, or past the age you choose (G1004).
+- DirectQuery: a table by category with a value everywhere, filtered by product, no longer shows a blank category that nothing has, and a count of the values of a table related one to one to another counts the blank one that rows without a match give it (G873).
+- Two text columns named `Column1` by default are no longer related by autodetect, as in Power BI Desktop (G106).
+- `model.get` and `table.get` give the date of the rows a project shows, and a refresh with nothing to read the date of the data (G518).
+- A Sankey or an organization chart whose two columns spell a name in two ways (`Nord` as a source, `NORD` as a destination or as a manager) draws one node, with all that goes through it, in BIcraft and in Power BI: the
+  flows were split between two nodes, and everyone under such a manager was drawn without one (G420). An organization chart of more than 1,000 people keeps the top of the tree and says how many are not drawn, where it kept the first
+  rows and drew people whose manager was among the others as if they had none (G534).
+- The HTML page: a click on a table's row filters the page by its own identifier, however long; past 2^53 it filtered by a neighbour's, or by none (G646).
+- DAX: `T[Number] == "3"` says that a number cannot be compared with a text whatever was asked before; after a slicer on the same column it could be blank (G1038).
+- DirectQuery: a title, a background or a border coloured by the total of a column that the visual does not show has its colour: it was missing, unsaid, where the source grouped the rows. A table of columns of several tables, filtered by a measure of
+  another one still (products and months, `at most 1` in stock), lists its rows as an imported model does: it was empty (G1077).
+- DirectQuery: a top N filter kept a value too many where two texts are equal but for a ligature or an accented capital (`é`, `É`), or where whole numbers past 9,007,199,254,740,992 are nearly equal (G629).
+- `IN` over a list held in a variable, or over a table, takes NaN as the same list written in place does: rows were left out (G1005).
+- `TOTALYTD`, `TOTALQTD` and `TOTALMTD` of a measure, asked for each row of a table inside a measure, are to date: `RANKX(ALL(Cal[Month]), TOTALYTD([Units], Cal[Date]))` ranked the months by their own units, 16 for a February whose
+  year to date is 52. In a visual by month, or written `CALCULATE([Units], DATESYTD(Cal[Date]))`, they were right (G1003).
+- Roles hide the rows they should in two cases where they stayed visible, in View as and for the readers of a server: with a role on a table two steps away from the facts (sales to products to families), the sales whose product is in no table; with a role over a
+  relationship of many to many whose condition also accepts a blank, the rows without a match. They showed in lists and in totals (G1052).
+- `ALLSELECTED` of a column, in a `SUMX` or another iterator over members kept by a condition on their value, itself in the rows of an iterator, goes back to those members; the new engine went back to those of the iterator further out (G1006).
+- The average of a column that `ADDCOLUMNS` or `SELECTCOLUMNS` makes of amounts and whole numbers (`AVERAGEX(ADDCOLUMNS(Sales, "x", IF([Amount] > 0, [Amount], 2)), [x])`) is an amount, with four decimals, as where the `IF` is written in the iterator (G1060).
+- In a model of more than 64 calculation groups, the items of those past the 64th apply; they were passed over without a word (G1038).
+- A calculated column or table added and not saved yet, or not refreshed yet in a project, that reads `TODAY()` or `NOW()` follows the day: in a window left open overnight, or asked with another `as_of`, it kept the day it was first computed on, with every total,
+  slicer and row made of it. One that reads `NOW()` is computed again each minute, as a measure is (G1033).
+- **Security:** object-level security hides what it says to who holds several roles, and to the readers of a server: a column hidden by one role, in a table another role hides, was shown to who holds both; See records could name a hidden column or table; a query was told that the name of a
+  hidden column or table is taken; and the report's own measures over a hidden object were listed. Relationships by a hidden key filter, and a table is read without its hidden columns, where both gave an error (G1080).
+
+### Fixed: stops, refusals and files
+
+- On Linux, BIcraft could stop at once, very seldom, while it read from an address on the web or a cloud service, a sheet of a workbook, or served a request: a fault of the system's C library before its version 2.43 (Ubuntu 24.04 has 2.39), met when a thread
+  ended at the moment it was let go. BIcraft no longer lets a thread go in that way (G941).
+- A damaged file of aggregations in BIcraft's cache folder could stop the program when a report was opened; it is now ignored and written again (G968).
+- A distinct count by many groups can no longer wait for ever when several threads read it for the first time at once (G863). `RANK` over a million rows, many of them equal, could run for minutes past the time limit: half a second now (G930).
+- A project over local files saved by 0.14 or before, opened again, says **Data not loaded** in the status bar; a click names the folder of its files and leads to **Allow and refresh**. Only the Data view offered it (#50).
+- A new model saved as a `.pbix` keeps its diagram and its settings at the next save, which took them out of the file (G839). A project saved as a `.pbix` or a `.pbit` keeps its data-load options; a `model.bim`, which has no place for them, says so (G106, G479).
+- A calculated table made by `table.import {dax}` follows the renames of the columns it reads, which made its save fail (G479). A table of a `.pbix` whose columns are all removed has no row before the save either (G696).
+- Opening `Nope.pbip` in a folder that holds another project says that there is no such file, instead of opening the other one (G618).
+- A workbook, a Parquet or a PDF file at a web address is listed as the file is, instead of as unreadable text (G740).
+- A table visual of more than 5,000,000 rows is shown when a column has blanks: it said "more than 20000 combinations of grouping values to evaluate" (G850). A question refused for want of memory says so (G960).
+- A total past 922,337,203,685,477.5807, the largest fixed decimal number of Power BI, is shown: the exact amount, with a note under the visual, in its tooltips and beside a query's result that says Power BI Desktop shows another value there (it goes round to a wrong one
+  without a word). The whole visual was refused before. Agents and the command line read it in `past_currency` and `warnings`. A calculated column cannot hold such an amount: the error names the column and the row (G820).
+- A query that redefines a measure of the model (`DEFINE MEASURE`) which other measures read is answered: they keep the model's definition, the query reads its own (G956). `NAMEOF` takes `TABLE`, `COLUMN`, `MEASURE` and `MINIMALLYESCAPED` in a query (G956).
+- Where 0.15.2 had made the folder of the sums kept on this computer writable by the user's group, as many Linux systems do by default, nothing would have been kept there any more, and the Options page said that it was: the folder is
+  closed to others and used (G1050).
+- The sums of your data that 0.15.2 kept beside a portable copy are removed: this version keeps none there, and nothing else reached them (G1050).
+- When the recovery of unsaved edits stops at one that is refused, the edits after it are no longer lost: they are still offered, until you discard them (G1050).
+- A project made and refreshed by BIcraft keeps its rows when a column is renamed: opened again, it asked for a refresh (G706).
+- A table by four to eight columns of many values, filtered down to one, two or three rows (one order, one customer), could show an internal error instead of these rows (G1038).
+- A long question stops within a second of its time, or of the stop button, where it asks whether each row is in a list (`IN`) of millions of values: it went on for up to six seconds on 10 million rows. What it holds meanwhile counts against its memory cap (G1060).
+- A calculated column that counts the rows of its own table (`COUNTROWS(Sales)`) and comes first among the calculated ones is computed, and the file is saved: it was told to depend on itself (G1040).
+- A question stopped by its time limit, or that nobody waits for any more, ends at once where it goes over millions of rows it made itself (a function of two columns of them, the greatest of their texts, `SUBSTITUTEWITHINDEX`): it could go on for
+  seconds, and whoever came next waited behind it (G1011).
+- On `bicraft-cli serve`, somebody's long question no longer stops a report for everybody. An editor's change, save or refresh waited for it to end, up to two minutes, and all who asked after that change waited too: the change now goes through in about a third of a second, readers
+  are answered at once, and the long question goes on beside them, begun again on the saved file (G1066). An agent that goes away while its command waits no longer keeps the others waiting (G1066).
+- A measure under a calculation item that is applied within itself, or that reads measures in a ring, can no longer end the program: the error says what nests too deeply, or that the time is over (G1088).
+- The time limit of a question, and *Cancel*, also hold while BIcraft works out how to answer it: a few dozen `RANKX` one in another ran for 8 to 12 seconds under a limit of 2. A query that defines thousands of
+  measures that read one another is checked several times sooner (G1088). `CONCATENATEX` ordered by a value that is sometimes a text, sometimes a number and sometimes blank joins its values in a settled order (G1088).
+- On Windows and macOS, BIcraft also takes three quarters of the memory that the other programs leave, looked at again as it works: it had no limit there, and a question past the memory made the computer swap until nothing answered.
+  A visual that does not fit says that the other programs leave too little, and that closing some gives it more, in nine languages (G1120). Tested with numbers of such computers, not yet on them.
+- On Linux, BIcraft is no longer ended by the system on a computer where other programs hold much of the memory: it now takes three quarters of what they leave, looked at again as it works, not of the whole. What does not fit is refused in words that say so.
+  On a computer of 4 GB of which 2 were taken, a table of 30 million rows by three columns ended 0.15.2; every step of a session is answered now (G1068).
+- A calculated column or table of tens of millions of different values that does not fit in memory is refused when the file is saved, which stays as it was; it could end the program (G1068).
+
+### Opening a report
+
+- A report opened again shows at once the page, the slicers, the filters and the values it last showed, while its data loads; each visual is then computed and replaced where it differs, and the status bar says when the page is up to date. A table scrolled down or a
+  cell selected stays as it is, and a screen reader is told of each visual being updated. The values are kept on your computer for you only, never in the report (G936, G985).
+- What BIcraft keeps on your computer from one session to the next (rows of loaded tables, sums and counts, what reports last showed, files already checked) is in one place, File › Options and settings › Options › Kept on this computer: the room each takes, whether
+  it is kept, and a button that removes it. Together they take 8 GB at most, or what you choose, instead of up to 12; what was used longest ago goes first. What was made of a file goes once the file is deleted, renamed or closed to you, where it stayed up to 30 days
+  or more. The command line and agents have the same in `view.kept` (G976).
+- A portable copy no longer keeps the sums of your data and the checksums of your files in its own folder, nor a server those of its workspace in its user's, unless `BICRAFT_AGG_CACHE` and `BICRAFT_CHECKED_FILES` name a folder. On Linux and macOS the sums kept can be
+  read by you only (G976).
+- The facts of columns kept on the computer are not read from a folder other users may write in, as the sums already were not (G1032).
+- A large `.pbix` answers its first question sooner, and the first one about other columns too: only the blocks, and for a short list only the rows, that a question names are read, together, and most first answers take less memory. A slicer on a table related by a
+  column of texts takes 0.2 s instead of 1.0 on 10 million rows (G852).
+- A large `.pbix` that this version saved, or that was already checked on this computer, shows its first figures without being read whole first. What a figure is made of is checked before it is shown, and the rest of the file afterwards: a file damaged elsewhere says
+  so a little later. A file seen for the first time that another program saved is still checked whole first. `BICRAFT_CHECK_LATER=0` checks every file whole first, as before; `1` answers first whoever saved it, and a damaged file may then show a wrong figure until
+  the check ends (G951, G852).
+- A total, an average, a median or a count of a whole column is found once and kept until the data are refreshed or edited; a `.pbix` opened again gives such a card without reading the column. Nothing is kept or given under a role. `BICRAFT_FACTS=0` turns this off (G952).
+- A project opened again, whose tables BIcraft kept from the session before, takes about half the memory it took (608 MB instead of 1,082 on 10 million rows), reads them back sooner and answers most questions faster. The tables kept by an earlier version are loaded once
+  more (G904).
+- From 0.15.2, nothing is to be done: files, projects, settings, recent files, unsaved edits, and a server's logins and views are found as they were. What 0.15.2 kept of loaded tables and sums is made again, and its files are
+  removed. A file saved by this version opens in 0.15.2 with the same figures; an unsaved edit that 0.15.2 does not know stops its recovery there, and it says which: save before going back (G1050).
+
+### Saving and refreshing
+
+- Refreshing a large project (`.pbip`) takes much less memory and about half the time: 10 million members in 35 s with 0.8 GB at most, instead of 69 s and 7.7 GB. A project of 60 million rows is refreshed, where a table over 50 million rows, or one with a lot of text, was refused.
+  Opened again, it also takes a quarter of the memory. The data file is the same (G438, G916).
+- Saving and refreshing a very large `.pbix` takes much less memory: a model of 100 million rows with texts is saved on a computer of 16 GB, where it was refused, and one of 60 million rows takes 4.8 GB at most instead of 6.7, in the same time. What is made and not needed
+  yet waits in a temporary file (`BICRAFT_SPILL_DIR` says where), of which nothing stays. The status bar, and `bicraft-cli` on a terminal, say which table is being loaded or written (G438, G830).
+- A `.pbix` whose data takes 4 to 8 GB once decompressed can be saved again and refreshed; it could only be read (G438).
+- A `.pbix` saved by this version is read faster, and its files are 2 to 8 % larger: numbers that hardly compress are stored so that they are read at once, and each block of data says a checksum of its own. A file read cold gives the first answer on other columns a
+  quarter sooner. Power BI Desktop 2.161.851.0 opens, refreshes and saves such files (G950).
+- Large tables are saved in a quarter to a third less time, in no more memory; tables with long texts that never repeat take half of it or less, in one partition or several. Tables just imported from local files are not read again for a save (G838, G806, G821).
+- Saving a `.pbix` whose tables are related by millions of different identifiers takes a third less memory, in the same time (G974).
+- Saving a `.pbix` with nothing to save leaves the file and its backup as they are (`unchanged` in the result of `file.save`) (G839).
+- Saving a `.pbix` to which you add a calculated column is five to seven times faster on large tables: 1.2 s instead of 8.2 for 30 million rows, on two cores and 4 GB. A column of 10 million different values takes 8 s instead of 24, and 0.8 GB instead of 1.5 (G1068).
+
+### Getting data and Power Query
+
+- Power Query editor, Combine files (Home, and the menu of a folder's Content column): pick an example file and what is read in it, see its first rows, and every file of the folder is read the same way and put one after the other; change *Transform Sample File* and the
+  change is made in every file (G67).
+- Power Query editor: Split column by positions and where letters or digits change (`redGreen`, `AB12`), Copy on a column's header (Ctrl+C), and the View tab's Query settings, Formula bar, Monospaced and Show whitespace (G67).
+- Local files load sooner and in less memory: Parquet files in about a fifth less time; tables with long texts that never repeat much sooner (9.6 million rows answer their first question after 3 seconds instead of 9); renaming, reordering, choosing or typing columns
+  costs nothing any more; several large tables are related without reading their files again (G927, G806, G829).
+- The first answer after an import comes a quarter sooner (10 million rows, Parquet files), and as soon as the rows are read when it only counts them: each column is prepared when a question first reads it, the others while BIcraft is idle. The first question that reads a
+  large column takes the time of preparing it; small models may take more memory while they load (G927).
+- A model just imported takes about 40 % less memory from some millions of rows on, and columns of many different numbers a third of what they took (G844, G829, G862, G800). A table of a hundred million rows with texts, imported from a Parquet file, answers questions on a
+  machine of 16 GB; every question was refused (G830). An import too large for the memory limit says so at once, and how much is missing (G845).
+- PostgreSQL: a large table (32 MB or more) is read by up to four connections that see it at one moment; the rows and their order are the same (G854). A *Changed Type* step at the end of a query over a database no longer has the whole table held when a `.pbix` is refreshed:
+  about five times sooner on three million rows (G855).
+- DirectQuery: a filter no longer has tables read that it does not filter: about 8 % fewer statements and rows over random questions on PostgreSQL and MariaDB (G1005).
+- Databricks: with external links allowed (`--external-links`), results come as Arrow files read four at a time instead of JSON read one after the other, and are never held whole in memory. Tested on a server of our own, not on a real workspace (G856).
+- Power Query: a function type written as Microsoft's guide to documenting functions does (`x as (type text meta [Documentation.FieldCaption = "Name"])`) is read, where the whole query was refused, and the documentation given to
+  a function by `Value.ReplaceType` is there for `Value.Type`. `[Error][Detail]` holds what the error is about (the record, the list, the key and the table, the operands, the name of the missing column) where it was null, and the
+  metadata of a value goes through `List.Sort`, `Table.AddColumn` and the other functions and steps that only move it (G586, G331).
+- DirectQuery: a source that the network failed is asked again by itself, 30 seconds later, instead of showing its error until a refresh; what the other tables gave is kept. The status bar and each answer say when the rows shown were read, and `max_age_seconds` of
+  `view.set_direct_query` has them read again past the age you choose (G1004).
+- DirectQuery: a chart of the sales by month no longer reads the keys of every other table with a date, nor a measure the side of an `IF` that no row needs, nor a filter on rows of the sales the products and days they lead to: fewer statements and rows, and no refusal for a table
+  too large that the answer does not need (G1005).
+
+### Measures and visuals that answer sooner
+
+- **Every figure is computed by a new engine**, whatever the question: a table, a visual, a role, a calculated column. The answers and the messages are those of before, but for what is told above. Exports of a visual's underlying data that were refused for their time or their number of combinations are
+  written: of 36 in the built-in templates, 33. A question over tens of millions of rows made by the query itself is answered, where 2 million was the limit, and a rank of each row of a million that never ended takes under half a second. `BICRAFT_BATCH=0` gives the former engine
+  back (G868).
+
+In what follows the figures are the same; each time is BIcraft's own, before and after, on synthetic data, measured for each change as it was made.
+
+- **Running totals and periods written by hand** (`FILTER(ALL('Date'), 'Date'[Date] <= last)`), a value beside last year's or the year to date, a sum beside its average by customer: the data are read once for the whole visual instead of once for each cell (G804, G824).
+- **Ranks and best of each group** (`RANKX`, `RANK`, `ROWNUMBER`, `INDEX`, `OFFSET`, `WINDOW` with `PARTITIONBY`, and those written with `COUNTROWS` over `FILTER`): tens of thousands of rows are ranked in milliseconds, where a query was stopped after 30 seconds (G833, G805).
+- **Lists and tables of many rows**: the first rows by any columns, a page deep in the list, a filter on the whole table, the rows of a few identifiers come in milliseconds on millions of rows, where they took seconds, and a page no longer holds every row in memory
+  (G800, G809, G833, G818, G746, G925). A table that shows an id with its name and its town takes a quarter to a tenth of the time (G952).
+- **Slicers and filters**: one that keeps few values reads only their rows the first time, up to 15 times faster over 10 million rows (G810); a search for a piece of text in a column of millions of texts answers 3 to 12 times sooner (G801); a condition such as
+  `Sales[Amount] > 10` on many different numbers takes 3.3 ms instead of 21 on a million rows (G946); conditions on several columns, or computed from two, take half the time to a fifth (G913, G868).
+- **Averages and counts for each member** (`AVERAGEX(VALUES(Sales[Order]), [Total])`): 10 million values take a hundredth of the time and a tenth of the memory (G801); the average of each member's least value is read on every core, 119 ms instead of 416 (G868); rows above the
+  average of their own group (G833, G946) and members without a row in the facts (G833) are found in one or two readings.
+- **Totals by a column that rows lead to several values of** (the panels of a respondent, through a bridge table): on 100 million rows, a table of four columns shows in 2.2 s instead of 6.9 (G1003).
+- **Expressions row by row**: `SUMX`, `AVERAGEX` and `COUNTX` of an `IF`, a `SWITCH`, a `DIVIDE`, a product or a `FILTER` answer about twice as fast, up to ten times through a many-to-many relationship (G686); `XIRR` over a million cash flows takes 0.2 s instead of 4.9 (G925); products of whole numbers past 2^53 five times (G946). A column made in a
+  query from one or two others (first letters, hour, month, `FORMAT`) is computed once for each value (G848).
+- **Sums, extremes, medians and distinct counts** of columns of many values: sums 3 to 7 times faster, deviations of amounts 6 (G810); least and greatest by group several times (G824), and told without reading when the numbers rise from row to row (G925); medians and percentiles
+  up to 2 times (G813). Facts written in the order of their dates are summed faster by day, month or year (G824).
+- A sum shown beside its running total, its year before or its year to date, and sums side by side under different conditions (online and in shops, their difference, their share), are read from the rows once for the whole visual. Over 100 million rows, the difference of two kinds and its change since the
+  month before takes 63 ms by month (168 in 0.15.2), and a sum of a year beside last year's, its year to date and a share 73 (208) (G1058).
+- A table by several columns of many values (customer, day and product) shows its first rows, and those deep in it, in about a fifth of the time and half of the memory: 4 s instead of 23 for three places of a table of 30 million rows, on two cores (G1068).
+
+### BIcraft's own visuals
+
+- The seventeen can be small, from 120 x 80 pixels for the drawing itself (170 x 160 for a visual with a title and the margins of BIcraft's theme), in BIcraft and in Power BI: a calendar, a dumbbell, a scatter or gauges in a low or narrow place draw their data instead of nothing. Axis titles go first, then the legend, then every other name; no value lies over
+  another, none is cut, and the items without room are counted on the visual. At ordinary sizes too, names and values that ran over each other or were cut to a letter are left out (Spec, Marimekko, box plot), and a waterfall writes the values that have room, where it wrote none if one had not (G1016).
+- The bullet, dumbbell, box plot and Gauge / KPI+ scroll to the items without room, in BIcraft and in Power BI: with the wheel, a finger, a bar or the keys. The line under the drawing says which are in view ("Categories 6–10 of 30"), the axis and the legend stay in place, and the
+  scale is that of all the items; they were counted, not reached, and at most 100 to 200 were drawn. A picture or a PDF counts what it leaves out. The Spec visual's small multiples too small to draw are counted (G1017, G1016).
+- The BIcraft Spec visual takes the format options of BIcraft's other charts: the colour, width and style of the gridlines, the axis line's colour, a plot area, a border on the marks, and a legend with a title and at the left or right. The organization chart, Venn diagram,
+  Sankey and dumbbell take a border on their marks. Reports made before draw as they did (G151).
+- No visual is an empty box without a word any more: a chart, a map, a table or a slicer that a filter or a role leaves without a row, a chart of blanks, a pie of zeros, a KPI without a trend axis, a visual of BIcraft's too small to draw say why, in the app, the exports and the HTML page, in the nine languages.
+  A visual whose fields a role hides said "Add fields to show data in this visual"; it says that it can't show its data. The HTML page drew made-up values for a visual whose measure is in error; it gives the error (G1065, G1086).
+
+### Languages
+
+- German, Spanish, Japanese, Brazilian Portuguese and Simplified Chinese: the 99 phrases added since 0.15 are translated, and 68 older ones are corrected: one name for a redacted copy, one word for a sign-in in Portuguese, the punctuation of Chinese and Japanese.
+  No native speaker has read them yet (G257).
+
+### Server, scripts and agents
+
+- Several people who open or ask the same report on `bicraft-cli serve` slow each other down less: what one question works out serves the others at once. Four people asking at the same time get up to 2.3 times as many answers, 4 times as many of questions asked before, on
+  tables with a large dimension; the others get what they did (G836).
+- Ctrl+C ends `bicraft-cli view` once what the report shows was kept, with the exit code 130, as other programs stopped so (G985).
+- New commands: `view.kept` (what is kept on this computer) (G976) and `query.combine_files` (G67). `model.data_state` lists the tables without rows in `missing`, and `files` says that a refresh needs a `data_root` (#50); `older_rows` in a query's answer names the tables
+  whose rows are older than the model (G706).
+- `bicraft-cli serve` asked by several people at once keeps closer to its memory limit, and no longer refuses a question because the others hold the memory: the question waits for its turn. On two models of 10 million rows, four people under a limit of 1.5 GB: none refused, where up to one in thirteen was (G961).
+  **The pods of the Helm charts now get the memory limit, half of it and 256 MiB**, not 64 MiB more: with a `memoryLimitMiB` of your own, the pod asks for more memory. The defaults change with it (chart 1152 MiB; sizes 320, 1152 and 5280), and a server without a limit takes two thirds of its container but for 256 MiB.
+- On Linux, `bicraft-cli serve` gives the memory that questions used back to the system a second after the last one: 230 to 280 MB held instead of 460 to 640 after heavy questions on 5 million rows, 120 to 140 once the file is open (G1067).
+- On a server whose memory is nearly all taken, a question that waited for its turn is no longer refused for a column while the others are giving their memory back (G1088).
+
 ## [0.15.2] - 2026-12-26
 
 A corrective version: 0.15.1, the redacted copy made another way (`bicraft-cli redact`, `file.redact`, File > Export >
@@ -253,6 +524,9 @@ the first three lines came with 0.15.0.
 - A sum or an average of decimal numbers is the exact one, rounded once: it no longer changes in its last digit with
   the visual or the grouping it is read from. Totals, averages and deviations of columns with nearly as many
   different numbers as rows are computed many times faster, `SUMX` over an `IF`, a `FILTER` or a product of such columns two to five times (G772).
+- Counting distinct values is faster over tables of millions of rows: `COUNTROWS(SUMMARIZE(…))` over several columns by five to
+  twelve times, distinct counts with a condition in the measure by four times and more, with subtotals up to three times, and `COUNTROWS(VALUES(…))` of a table
+  that lacks some keys of the facts, which was read again for each cell (G758).
 - Measures asked for each row of a large table (the value of each lot, the last report of each task, the next call of the same
   caller, a pupil's average of averages) are computed for all the rows and cells at once: visuals that were refused, or took
   seconds, on a million rows now show (G643). The answers are the same.
@@ -2034,7 +2308,6 @@ with `SHA256SUMS` and a CycloneDX bill of materials.
   Properties write its description as `//` lines above the step (`query.edit_step
   {description}`), shown as its tooltip. The Report view's Data pane has a display folder's
   Rename, Delete folder and Unhide all (G166).
-
 
 ### Changed
 

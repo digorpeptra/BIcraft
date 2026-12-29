@@ -23,6 +23,7 @@ use crate::m::eval::Interp;
 use crate::m::eval::blocks::{BLOCK, Input, Stop, Worker, fields_read, row_of};
 use crate::m::eval::{TICKS_PER_DAY, cmp_text};
 use crate::m::value::{Facet, Func, Kind, MType, Res, Table, Value};
+use crate::stamp::Losing;
 use crate::value as cv;
 
 /// The columns `src` names of `t`, in its order; `None` in it is a column of nulls.
@@ -155,6 +156,8 @@ struct To<'a> {
     culture: &'a CultureInfo,
     /// The culture's decimal separator, when it is ASCII.
     sep: Option<u8>,
+    /// Where the numbers it rounds are noted.
+    losing: Option<&'a Losing>,
 }
 
 /// Longest text of digits, a sign and a separator that is always at most 15 digits, so a double.
@@ -194,6 +197,7 @@ impl To<'_> {
             return Ok(c);
         }
         let v = c.value();
+        note_rounded(self.losing, &v, self.culture);
         w.general(|_| convert::convert_to(&v, &self.ty(), self.culture))
     }
 
@@ -202,6 +206,21 @@ impl To<'_> {
             nullable: self.nullable,
             ..MType::facet(self.kind, self.facet)
         }
+    }
+}
+
+/// Where the type step to `ty` of the column `i` of `t` notes the numbers it rounds, when it rounds any.
+pub(super) fn losing(interp: &Interp, t: &Table, i: usize, ty: &MType) -> Option<Losing> {
+    let c = t.columns.get(i).filter(|_| convert::rounds(ty))?;
+    interp.losing(&c.name)
+}
+
+/// Notes `v` when it has decimals, which the type step loses.
+pub(super) fn note_rounded(losing: Option<&Losing>, v: &Value, c: &CultureInfo) {
+    if let Some(l) = losing
+        && let Some(x) = convert::with_decimals(v, c)
+    {
+        l.note(x);
     }
 }
 
@@ -249,12 +268,14 @@ pub(super) fn convert(
             interp.tick(rows as u64)?;
             continue;
         }
+        let losing = losing(interp, t, *i, ty);
         let to = To {
             kind: ty.kind,
             nullable: ty.nullable,
             facet: ty.facet,
             culture,
             sep: u8::try_from(culture.decimal).ok().filter(u8::is_ascii),
+            losing: losing.as_ref(),
         };
         let view = cells.view();
         let kernel = |w: &mut Worker<'_>, row: usize| {
@@ -265,7 +286,10 @@ pub(super) fn convert(
             interp.tick(1)?;
             match cells.value(row) {
                 e @ Value::Error(_) => Ok(e),
-                v => Value::store(convert::convert_to(&v, ty, culture)),
+                v => {
+                    note_rounded(losing.as_ref(), &v, culture);
+                    Value::store(convert::convert_to(&v, ty, culture))
+                }
             }
         };
         match interp.column_by_blocks(rows, &kernel, &mut slow) {

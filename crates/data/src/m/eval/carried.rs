@@ -225,7 +225,7 @@ impl Taker<'_> {
             Value::Number(n) => Plain::Number(*n),
             Value::DateTimeZone(ms, offset) => Plain::Zoned(*ms, *offset),
             Value::List(l) => Plain::List(self.values(l)?),
-            Value::Record(r) if !r.view_error => Plain::Record(
+            Value::Record(r) if !r.view_error && r.ty.is_none() => Plain::Record(
                 r.names.iter().map(|n| boxed(n)).collect(),
                 self.values(&r.values)?,
             ),
@@ -509,6 +509,7 @@ fn record(names: Rc<Vec<Rc<str>>>, values: Vec<Value>) -> Value {
         names,
         values,
         view_error: false,
+        ty: None,
     }))
 }
 

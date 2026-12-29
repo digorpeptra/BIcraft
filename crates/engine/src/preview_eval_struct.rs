@@ -8,6 +8,7 @@
 //! evaluated once per row of its table, with that row as the row context and no filter. Anything
 //! the evaluator does not support is an error with its reason: the save is then refused.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,8 +17,11 @@ use bicraft_model::{DataType, SemanticModel};
 use bicraft_pbix::structural::EncodedTable;
 use bicraft_vertipaq::{CellValue, CodedColumn};
 
-use super::super::store::{ColData, LateColumn, LiteralTable, Miss, VertipaqStore, literal_key, model_table};
+use super::super::store::{
+    ColData, LateColumn, LiteralTable, Miss, VertipaqStore, keyed_table, literal_key, model_table,
+};
 use super::super::{Ctx, Fail, MAX_BACKUP_BYTES, PreviewLimits, State};
+use super::tuples::Held;
 use super::{Engine, Env, FCtx, RowB, Scope, Tab, V};
 
 /// Longest time spent evaluating one calculated table or column.
@@ -113,7 +117,7 @@ impl StructEval {
         // Literal tables are keyed by their definition: re-key what was provided.
         let keys: Vec<String> = self.st.literal.keys().cloned().collect();
         for k in keys {
-            if let (Some(t), Some((key, _))) = (model_table(&self.model, &k), self.st.literal.get_mut(&k)) {
+            if let (Some(t), Some((key, _))) = (keyed_table(&self.model, &k), self.st.literal.get_mut(&k)) {
                 *key = literal_key(t);
             }
         }
@@ -131,7 +135,7 @@ impl StructEval {
     ) -> Result<(), String> {
         let made = columns
             .iter()
-            .map(|(n, v)| (n.as_str(), ColData::from_stored(v.clone())));
+            .map(|(n, v)| (n.as_str(), ColData::from_kept(v.clone())));
         self.provide_made(table, rows, made, stored)
     }
 
@@ -160,6 +164,20 @@ impl StructEval {
         }
         let made = columns.iter().map(|(n, v)| (n.as_str(), ColData::of_coded(v)));
         self.provide_made(table, rows, made, stored)
+    }
+
+    /// Provides the columns of a table of a project's refresh, each read when an expression first asks for it.
+    pub(crate) fn provide_kept(&mut self, table: &str, columns: &[bicraft_data::store::StoredColumn]) {
+        let lower = table.to_lowercase();
+        self.st.late.retain(|(t, _), _| *t != lower);
+        for c in columns {
+            let key = (lower.clone(), c.name.to_lowercase());
+            self.st.late.insert(key, Arc::new(LateColumn::of_kept(c.clone())));
+        }
+        let key = model_table(&self.model, table).map_or(0, literal_key);
+        let rows = columns.first().map_or(0, |c| c.len());
+        let table = Arc::new(LiteralTable::of(rows, HashMap::new()));
+        self.st.literal.insert(lower, (key, Ok(table)));
     }
 
     fn provide_made<'c>(
@@ -194,7 +212,7 @@ impl StructEval {
             let key = model_table(&self.model, table).map_or(0, literal_key);
             self.st
                 .literal
-                .insert(lower, (key, Ok(Arc::new(LiteralTable { rows, columns: map }))));
+                .insert(lower, (key, Ok(Arc::new(LiteralTable::of(rows, map)))));
         }
         Ok(())
     }
@@ -210,10 +228,9 @@ impl StructEval {
         let data = Arc::new(ColData::of_coded(values).map_err(miss_text)?);
         let lower = table.to_lowercase();
         if let Some((_, Ok(lit))) = self.st.literal.get_mut(&lower) {
-            let mut next = LiteralTable {
-                rows: lit.rows,
-                columns: lit.columns.clone(),
-            };
+            let mut next = LiteralTable::of(lit.rows, lit.columns.clone());
+            next.waiting = lit.waiting.clone();
+            next.waiting.remove(&column.to_lowercase());
             next.columns.insert(column.to_lowercase(), data);
             *lit = Arc::new(next);
         } else {
@@ -289,11 +306,24 @@ impl StructEval {
         };
         let (time, work) = (eng.max_time, eng.max_work);
         (eng.max_time, eng.max_work) = (MAX_TOTAL, u64::MAX);
-        let at_once = eng.each_cells(&Tab::rows_of(t, all), &expr, &around);
+        if let Some(made) = eng.rows_by_plan(t, &expr, None) {
+            // (a stored column spells equal texts one way)
+            let pool = eng.ctx.st.memory.process_pool();
+            return made.map_err(Fail::told)?.into_coded(&eng.text_keys(), pool);
+        }
+        let rows = Tab::rows_of(t, all);
+        // an expression of one column: once for each of its values (`preview_eval_made.rs`; an error is said
+        // with its row, below)
+        if let Ok(Some(Held::Made { data, codes })) = eng.held_column(&rows, &expr, &around) {
+            let mut values: Vec<CellValue> = data.values.cells().skip(1).map(Cow::into_owned).collect();
+            super::super::whole::one_kind(&mut values);
+            return CodedColumn::from_codes(values, codes.to_vec()).map_err(|e| e.to_string());
+        }
+        let at_once = eng.each_cells(&rows, &expr, &around);
         (eng.max_time, eng.max_work) = (time, work);
         let known = at_once.map_err(Fail::told)?;
-        for v in known.iter().flatten() {
-            out.push(v.to_cell()).map_err(|e| e.to_string())?;
+        for (row, v) in known.iter().flatten().enumerate() {
+            out.push(held(v, row)?).map_err(|e| e.to_string())?;
         }
         let left = if known.is_some() { 0..0 } else { 0..n };
         for row in left {
@@ -320,7 +350,7 @@ impl StructEval {
             let v = eng
                 .scalar(&expr, &scope)
                 .map_err(|f| format!("row {}: {}", row.saturating_add(1), f.told()))?;
-            out.push(v.to_cell()).map_err(|e| e.to_string())?;
+            out.push(held(&v, row)?).map_err(|e| e.to_string())?;
         }
         out.map_distinct(|d| {
             let mut d = d.to_vec();
@@ -329,6 +359,12 @@ impl StructEval {
         })
         .map_err(|e| e.to_string())
     }
+}
+
+/// The value of row `row` (from 0) as a column holds it.
+fn held(v: &V, row: usize) -> Result<CellValue, String> {
+    v.stored()
+        .map_err(|f| format!("row {}: {}", row.saturating_add(1), f.told()))
 }
 
 fn miss_text(m: Miss) -> String {
@@ -351,10 +387,24 @@ pub(crate) fn calculated_table(ctx: &mut Ctx<'_>, expression: &str) -> Result<Ev
         depth: 0,
         mdepth: 0,
     };
-    let tab = eng.table(&expr, &scope).map_err(Fail::told)?;
+    let tab = match eng.table_by_plan(&expr) {
+        Some(made) => made,
+        None => eng.table(&expr, &scope),
+    };
+    let tab = tab.map_err(Fail::told)?;
     // Rows of a model table: its columns but the hidden row number, then the added ones.
     let cols = eng.tab_cols(&tab);
-    let rows = eng.tab_values(&tab).map_err(Fail::told)?;
+    // read column by column: a list of rows would take twice as much again
+    let bytes = tab
+        .len()
+        .saturating_mul(cols.len())
+        .saturating_mul(size_of::<CellValue>());
+    let n = tab.len();
+    let _held = eng
+        .charge_bytes(&|| format!("the {n} rows of the calculated table"), bytes)
+        .map_err(Fail::told)?;
+    bicraft_mem::fits_in_fact(bytes)
+        .map_err(|e| format!("the {n} rows of the calculated table do not fit in memory: {e}"))?;
     let mut columns: Vec<(String, Option<DataType>, Vec<CellValue>)> = Vec::new();
     let mut sources = Vec::new();
     for (i, c) in cols.iter().enumerate() {
@@ -382,10 +432,15 @@ pub(crate) fn calculated_table(ctx: &mut Ctx<'_>, expression: &str) -> Result<Ev
         if columns.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name)) {
             return Err(format!("the result has two columns named `{name}`"));
         }
-        let values = rows
-            .iter()
-            .map(|r| r.get(i).map_or(CellValue::Null, V::to_cell))
-            .collect();
+        let values = eng
+            .tab_column(&tab, i)
+            .map_err(Fail::told)?
+            // (in the place of the values)
+            .into_iter()
+            .enumerate()
+            .map(|(row, v)| held(&v, row))
+            .collect::<Result<_, String>>()
+            .map_err(|e| format!("column [{name}], {e}"))?;
         columns.push((name, data_type, values));
     }
     Ok(EvalTable { columns, sources })
@@ -457,5 +512,31 @@ mod tests {
         }
         eng.work = 0;
         assert!((0..3).any(|_| eng.tick(5000).is_err()));
+    }
+
+    /// A calculated column whose values are nearly all different is refused as it grows past the memory limit, not once it
+    /// is made: thirty million of them ended the process (G1068).
+    #[test]
+    fn a_growing_column_reserves_what_it_takes() {
+        let model = bicraft_tmsl::read(
+            r#"{"name": "m", "model": {"tables": [{"name": "T", "columns": [
+                {"name": "Id", "dataType": "int64", "sourceColumn": "Id"}]}]}}"#,
+        )
+        .unwrap();
+        let mut ev = StructEval::new(None, model, 10_000);
+        let ids: Vec<CellValue> = (0..5000).map(CellValue::Int).collect();
+        ev.provide("T", ids.len(), &[("Id".to_string(), ids)], false)
+            .unwrap();
+        let e = "1 / (T[Id] + 7) + T[Id] / 3";
+        let made = ev.column("T", e).unwrap();
+        assert_eq!(made.len(), 5000);
+        let pool = bicraft_mem::Pool::new();
+        pool.set_limit(Some(made.heap_bytes()));
+        ev.st.memory.pool = Some(Box::leak(Box::new(pool)));
+        let why = ev.column("T", e).unwrap_err();
+        assert!(
+            why.contains("values need about") && why.contains("over the memory limit"),
+            "{why}"
+        );
     }
 }

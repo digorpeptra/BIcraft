@@ -224,7 +224,7 @@ pub fn call(ep: &Endpoint, tool: &str, args: Value, sse: bool) -> Result<Value, 
         .ok_or_else(|| format!("tools/call {tool}: no result: {m}"))
 }
 
-fn tool_text(result: &Value) -> String {
+pub fn tool_text(result: &Value) -> String {
     result
         .pointer("/content/0/text")
         .and_then(Value::as_str)

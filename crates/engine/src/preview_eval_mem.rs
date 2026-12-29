@@ -65,7 +65,7 @@ pub(super) fn tab_bytes(t: &Tab) -> usize {
         Tab::Rows { rows, ext, .. } => {
             let mut b = rows.capacity().saturating_mul(4);
             if let Some(e) = ext {
-                b = b.saturating_add(tuples_bytes(&e.vals, e.cols.len()));
+                b = b.saturating_add(held_bytes(&e.vals, e.cols.len()));
             }
             b
         }
@@ -73,15 +73,13 @@ pub(super) fn tab_bytes(t: &Tab) -> usize {
     }
 }
 
-/// Bytes of rows of values: their vectors and values (estimated from the width), plus their text.
-pub(super) fn tuples_bytes(rows: &[Vec<V>], width: usize) -> usize {
-    let text = |i: usize| rows.get(i).map_or(0, |r| r.iter().map(text_bytes).sum());
-    values_bytes(rows.len(), width, text)
-}
-
-/// [`tuples_bytes`] of a table's rows, counted as rows even while they are held by column: what
-/// reads them may build them.
+/// Bytes of a table's rows: their vectors and values (estimated from the width), plus their text. Counted as rows
+/// even while they are held by column, what reads them may build them, unless some column was made to be read as
+/// one ([`Tuples::column_bytes`]).
 fn held_bytes(rows: &Tuples, width: usize) -> usize {
+    if let Some(bytes) = rows.column_bytes() {
+        return bytes;
+    }
     values_bytes(rows.len(), width, |i| rows.text_bytes(i))
 }
 
@@ -176,6 +174,8 @@ pub(super) struct QueryMem {
     kept: Vec<Charge>,
     /// Refusals of this evaluation.
     pub(super) refused: u64,
+    /// What it did without because it did not fit ([`super::Engine::keep_soft`]).
+    pub(super) left_out: u64,
 }
 
 /// A size for a message.
@@ -215,6 +215,11 @@ impl QueryMem {
         self.peak
     }
 
+    /// Whether what others hold is on its way back to this query, the one served first: it waits for it.
+    pub(super) fn waits(&self) -> bool {
+        bicraft_mem::is_first() && self.pool.is_some_and(bicraft_mem::Pool::others_run)
+    }
+
     /// Bytes still free under the cap and the pool's limit (`usize::MAX` without either).
     pub(super) fn room(&mut self) -> usize {
         if !self.on() {
@@ -226,13 +231,14 @@ impl QueryMem {
             && let Some(limit) = p.limit()
         {
             let s = p.stats();
-            let mut free = limit.saturating_sub(s.used);
-            if s.active_queries > 1 {
+            let mut free = limit.saturating_sub(s.used).saturating_sub(s.beside);
+            if s.active_queries > 1 && !bicraft_mem::is_first() {
                 // within its fair share (what the kept data and the others leave, divided)
                 let others = s
                     .class(bicraft_mem::Class::Kept)
                     .saturating_add(s.class(bicraft_mem::Class::Background))
-                    .saturating_add(s.class(bicraft_mem::Class::Io));
+                    .saturating_add(s.class(bicraft_mem::Class::Io))
+                    .saturating_add(s.beside);
                 let share = limit.saturating_sub(others) / s.active_queries;
                 free = free.min(share.saturating_sub(self.used.get()));
             }
@@ -244,6 +250,16 @@ impl QueryMem {
     /// Keeps a charge until the evaluation ends.
     pub(super) fn keep(&mut self, c: Charge) {
         self.kept.push(c);
+    }
+
+    /// How many charges are kept until the evaluation ends.
+    pub(super) fn kept_so_far(&self) -> usize {
+        self.kept.len()
+    }
+
+    /// Lets go of the charges kept since there were `before`: what they were for is gone.
+    pub(super) fn forget_since(&mut self, before: usize) {
+        self.kept.truncate(before);
     }
 
     /// Forgets the tables nobody holds any more.
@@ -391,6 +407,11 @@ impl QueryMem {
     }
 }
 
+/// Whether the memory of the process, not a cap of the query's own, was refused.
+fn of_the_process(e: &Fail) -> bool {
+    matches!(e, Fail::Miss(Miss::Error(why)) if bicraft_mem::Refused::is_said_in(why))
+}
+
 /// " with N already held by its other tables", or nothing.
 fn held_text(used: usize) -> String {
     if used > 0 {
@@ -420,10 +441,20 @@ impl super::Engine<'_, '_> {
         if !self.mem.on() {
             return Ok(Charge::default());
         }
-        let store = &mut self.store;
-        let st = &mut *self.ctx.st;
-        self.mem
-            .charge(what, bytes, &mut |want| evict_own(store, st, want))
+        loop {
+            let store = &mut self.store;
+            let st = &mut *self.ctx.st;
+            let made = self
+                .mem
+                .charge(what, bytes, &mut |want| evict_own(store, st, want));
+            match &made {
+                Err(e) if of_the_process(e) && self.mem.waits() => {
+                    self.tick(0)?;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                _ => return made,
+            }
+        }
     }
 
     /// Reserves `bytes` for `what` until the evaluation ends (results kept in the storage cache:
@@ -451,6 +482,7 @@ impl super::Engine<'_, '_> {
             }
             Err(_) => {
                 self.mem.refused = refused;
+                self.mem.left_out = self.mem.left_out.saturating_add(1);
                 false
             }
         }

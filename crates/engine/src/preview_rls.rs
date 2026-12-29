@@ -75,6 +75,11 @@ pub(super) struct Security {
 }
 
 impl Security {
+    /// Why the rows the roles keep are not known, when they could not be computed.
+    pub(super) fn failed(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     /// The rows table `table` keeps (`None`: every row); the error of a failed computation.
     pub(super) fn rows_of(&self, table: &str) -> Result<Option<Arc<RowSet>>, Miss> {
         if let Some(e) = &self.error {
@@ -96,6 +101,18 @@ impl Security {
     /// expression, yet the facts whose key matches none of its rows group under it.
     pub(super) fn hidden_blank_of(&self, table: &str) -> bool {
         self.hidden_blank.contains(table)
+    }
+
+    /// Whether object-level security hides `table` (lower-cased).
+    pub(super) fn hides_table(&self, table: &str) -> bool {
+        self.hidden_tables.contains(table)
+    }
+
+    /// The columns object-level security hides, as lower-cased (table, column), in one order.
+    pub(super) fn unseen_columns(&self) -> Vec<&(String, String)> {
+        let mut out: Vec<_> = self.hidden_columns.iter().collect();
+        out.sort_unstable();
+        out
     }
 
     /// Err when object-level security hides column `column` of `table` (or the table) from the
@@ -139,9 +156,10 @@ impl Security {
 pub(crate) type Hidden = (HashSet<String>, HashSet<(String, String)>);
 
 /// What object-level security hides from the members of `roles`: an object is hidden when every
-/// role hides it (a role that does not secure it grants read). `Err` when row-level and
+/// role hides it (a role that does not secure it grants read); a role that hides a table hides its
+/// columns, so a column another role hides is seen by neither. `Err` when row-level and
 /// object-level security come from different roles, which the engine refuses at query time
-/// (Microsoft Learn, "Object-level security", Restrictions).
+/// (Microsoft Learn, "Object-level security", Restrictions), whatever the order of the roles.
 pub(crate) fn object_security(roles: &[&bicraft_model::Role]) -> Result<Hidden, String> {
     let none = |v: Option<&serde_json::Value>| v.and_then(serde_json::Value::as_str) == Some("none");
     let mut per_role = Vec::with_capacity(roles.len());
@@ -174,27 +192,32 @@ pub(crate) fn object_security(roles: &[&bicraft_model::Role]) -> Result<Hidden, 
         });
         per_role.push((r.name.as_str(), rls, tables, columns));
     }
-    let ols_role = per_role
-        .iter()
-        .find(|x| !x.2.is_empty() || !x.3.is_empty())
-        .map(|x| x.0);
-    if let Some(o) = ols_role
-        && let Some(r) = per_role.iter().find(|x| x.1 && x.0 != o)
-    {
-        return Err(format!(
-            "View as: roles `{}` (row-level security) and `{o}` (object-level security) cannot be \
-             combined: row-level and object-level security from different roles are refused",
-            r.0
-        ));
+    let secures =
+        |x: &&(&str, bool, HashSet<String>, HashSet<(String, String)>)| !x.2.is_empty() || !x.3.is_empty();
+    for o in per_role.iter().filter(secures) {
+        if let Some(r) = per_role.iter().find(|x| x.1 && x.0 != o.0) {
+            return Err(format!(
+                "View as: roles `{}` (row-level security) and `{}` (object-level security) cannot be \
+                 combined: row-level and object-level security from different roles are refused",
+                r.0, o.0
+            ));
+        }
     }
-    let mut it = per_role.into_iter();
-    let Some((_, _, mut tables, mut columns)) = it.next() else {
-        return Ok((HashSet::new(), HashSet::new()));
+    let tables = match per_role.split_first() {
+        Some((first, rest)) => first
+            .2
+            .iter()
+            .filter(|t| rest.iter().all(|r| r.2.contains(*t)))
+            .cloned()
+            .collect(),
+        None => HashSet::new(),
     };
-    for (_, _, t, c) in it {
-        tables.retain(|x| t.contains(x));
-        columns.retain(|x| c.contains(x));
-    }
+    let columns = per_role
+        .iter()
+        .flat_map(|r| &r.3)
+        .filter(|c| per_role.iter().all(|r| r.3.contains(*c) || r.2.contains(&c.0)))
+        .cloned()
+        .collect();
     Ok((tables, columns))
 }
 
@@ -234,9 +257,10 @@ const MAX_TOLD_APART: usize = 4096;
 type DataKey = (u64, u64, u64, u64);
 
 /// The clock as the roles' filters read it (`TODAY()`): like the answers, the rows they keep are those
-/// of the day, or of the moment a caller sets.
+/// of the day, of the minute when one reads `NOW()`, or of the moment a caller sets.
 fn clock(s: &Session) -> u64 {
-    super::clock_key(s, &unlimited(s))
+    let limits = unlimited(s);
+    super::moment::Moments::of(s).shared_clock(s, super::clock_key(s, &limits), &limits)
 }
 
 /// A secured state and what it was built for.
@@ -721,8 +745,18 @@ impl PreviewCache {
     /// The state an evaluation of `s` runs on: under View as or a server's model roles
     /// ([`Session::security_now`]) the secured state, else [`PreviewCache::acquire_raw`].
     pub(in crate::preview) fn acquire<'a>(&'a self, s: &'a Session) -> StateRef<'a> {
+        self.acquire_at(s, super::moment::At::of(s))
+    }
+
+    /// The same for an evaluation asked at `at`. What is computed in the session reads its clock there, but under roles:
+    /// they keep the rows of the session's own.
+    pub(in crate::preview) fn acquire_at<'a>(
+        &'a self,
+        s: &'a Session,
+        at: super::moment::At,
+    ) -> StateRef<'a> {
         match s.security_now() {
-            None => self.acquire_raw(s),
+            None => self.acquire_raw_at(s, at),
             Some(v) => self.secured(s, &v),
         }
     }
@@ -763,7 +797,10 @@ impl PreviewCache {
         // state, which another evaluation may hold)
         let built = slot.key.as_ref();
         let now = clock(s);
-        if built.is_none_or(|((revision, .., at), id)| *revision != s.revision || *at != now || *id != ident)
+        let here = slot.state.read_clock.holds(&super::moment::At::of(s));
+        if !here
+            || built
+                .is_none_or(|((revision, .., at), id)| *revision != s.revision || *at != now || *id != ident)
         {
             let mut main = self.acquire_raw(s);
             let data = (s.revision, main.source_fp.unwrap_or(0), main.generation, now);
@@ -810,6 +847,7 @@ impl PreviewCache {
                 store: main.store.clone(),
                 opened: main.opened.clone(),
                 view: main.view.clone(),
+                newest: main.newest.clone(),
                 own: main.own.clone(),
                 literal: main.literal.clone(),
                 literal_inputs: main.literal_inputs,
@@ -824,6 +862,8 @@ impl PreviewCache {
                 },
                 activity: Arc::clone(&main.activity),
                 security: Some(security),
+                at: main.at,
+                read_clock: Arc::clone(&main.read_clock),
                 results: super::answers::Results {
                     answers: Arc::clone(&self.answers),
                     rows: Some(Arc::new(ident.clone())),
@@ -964,8 +1004,8 @@ impl Session {
         let keys = crate::datasrc::member_keys(Some(model));
         let mut out = SeenValues::default();
         // (the kept rows' columns hold no value that none of them uses, `keep_rows`)
-        for v in data.values.iter() {
-            match v {
+        for v in data.values.cells() {
+            match v.as_ref() {
                 CellValue::Text(t) => {
                     out.texts.insert(keys.equivalence_key(t));
                     out.lower.push(t.to_lowercase());

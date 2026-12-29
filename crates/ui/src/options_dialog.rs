@@ -44,14 +44,14 @@ const BODY_PT: f32 = 13.0;
 const SMALL_PT: f32 = 12.0;
 /// The dialog's largest size; it shrinks with the window.
 const MAX_W: f32 = 980.0;
-const MAX_H: f32 = 828.0;
+const MAX_H: f32 = 832.0;
 const MIN_W: f32 = 560.0;
 const MIN_H: f32 = 320.0;
 /// The page list's width, its rows' height and the header's and footer's heights.
 const NAV_W: f32 = 236.0;
 /// A page narrower than this may not hold its lists.
 const PAGE_NARROW: f32 = 520.0;
-const ROW_H: f32 = 26.0;
+const ROW_H: f32 = 25.0;
 const HEAD_H: f32 = 46.0;
 const FOOT_H: f32 = 52.0;
 /// Helper text starts under a check box's label, not under its box.
@@ -94,6 +94,7 @@ impl Scope {
 pub enum Page {
     #[default]
     GlobalDataLoad,
+    Kept,
     PowerQueryEditor,
     DirectQuery,
     RScripting,
@@ -119,8 +120,9 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 23] = [
+    pub const ALL: [Page; 24] = [
         Page::GlobalDataLoad,
+        Page::Kept,
         Page::PowerQueryEditor,
         Page::DirectQuery,
         Page::RScripting,
@@ -166,6 +168,7 @@ impl Page {
     fn text(self) -> EnFr {
         match self {
             Page::GlobalDataLoad | Page::FileDataLoad => ("Data load", "Chargement des données"),
+            Page::Kept => ("Kept on this computer", "Gardé sur cet ordinateur"),
             Page::PowerQueryEditor => ("Power Query editor", "Éditeur Power Query"),
             Page::DirectQuery => ("DirectQuery", "DirectQuery"),
             Page::RScripting => ("R scripting", "Scripts R"),
@@ -251,6 +254,10 @@ pub enum Target {
     TypeDetection,
     /// The window preference that shows command ids and revision numbers.
     Developer,
+    /// `view.kept {kind, keep}`: this user's setting, for every file.
+    Kept(&'static str),
+    /// `view.kept {limit_mb}`: the same.
+    KeptLimit,
 }
 
 impl Target {
@@ -262,6 +269,8 @@ impl Target {
             Target::QueryReduction(p) => Some((QUERY_REDUCTION, p)),
             Target::Model(p) => Some((MODEL_SET, p)),
             Target::Firewall => Some((FIREWALL, "ignore_privacy_levels")),
+            Target::Kept(_) => Some((KEPT, "keep")),
+            Target::KeptLimit => Some((KEPT, "limit_mb")),
             Target::TypeDetection | Target::Developer => None,
         }
     }
@@ -290,6 +299,12 @@ pub enum Control {
     SourceSettings,
     /// Opens the form of the network's proxy.
     NetworkProxy,
+    /// A check box for a kind of things kept, with the room it takes and its button ([`Target::Kept`]).
+    Kept(&'static str),
+    /// The most they take together ([`Target::KeptLimit`]).
+    KeptLimit,
+    /// Removes all that is kept.
+    ForgetKept,
     /// A paragraph of the section (searched with the section's options).
     Text,
     /// One of Desktop's options BIcraft does not apply; the helper text says why.
@@ -343,11 +358,14 @@ const fn text(page: Page, section: EnFr, words: EnFr) -> Item {
     it(page, section, words, None, Control::Text)
 }
 
+use crate::kept_page::{self, KEPT};
 use crate::widgets::Why;
 use Page as P;
 
 const DEVELOPERS: EnFr = ("Developers", "Développeurs");
 const TYPE_DETECTION: EnFr = ("Type detection", "Détection des types");
+const BETWEEN: EnFr = ("Between two sessions", "D'une session à l'autre");
+const ROOM: EnFr = ("Room on the disk", "Place sur le disque");
 const OTHER_LOAD: EnFr = ("Other data load options", "Autres options de chargement");
 const RELATIONSHIPS: EnFr = ("Relationships", "Relations");
 const TIME_INTEL: EnFr = ("Time intelligence", "Intelligence temporelle");
@@ -413,8 +431,8 @@ pub const ITEMS: &[Item] = &[
             "Évaluations simultanées et mémoire par évaluation",
         ),
         (
-            "each file's parallel loading is set in Current file › Data load; BIcraft sizes its memory itself.",
-            "le chargement parallèle de chaque fichier se règle dans Fichier actuel › Chargement des données ; BIcraft dimensionne lui-même sa mémoire.",
+            "each file's parallel loading is set in Current file › Data load; BIcraft follows the memory that the other programs leave.",
+            "le chargement parallèle de chaque fichier se règle dans Fichier actuel › Chargement des données ; BIcraft suit la mémoire que les autres programmes laissent.",
         ),
     ),
     note(
@@ -446,9 +464,75 @@ pub const ITEMS: &[Item] = &[
         OTHER_LOAD,
         ("Data cache and Q&A cache", "Cache des données et cache de Q&A"),
         (
-            "Power BI Desktop's own caches; BIcraft has none to manage here.",
-            "ce sont les caches de Power BI Desktop ; BIcraft n'en a aucun à gérer ici.",
+            "Power BI Desktop's own caches; BIcraft's are in Kept on this computer.",
+            "ce sont les caches de Power BI Desktop ; ceux de BIcraft sont dans Gardé sur cet ordinateur.",
         ),
+    ),
+    // ---------------------------------------------------------------- Global › Kept on this computer
+    text(
+        P::Kept,
+        BETWEEN,
+        (
+            "In your own cache folder, never in a report. A file goes 30 days after its last use, or once its source is deleted or closed to you.",
+            "Dans votre propre dossier de cache, jamais dans un rapport. Un fichier disparaît 30 jours après sa dernière utilisation, ou dès que sa source est supprimée ou ne vous est plus accessible.",
+        ),
+    ),
+    it(
+        P::Kept,
+        BETWEEN,
+        ("Rows of loaded tables", "Lignes des tables chargées"),
+        Some((
+            "Opens a project again without loading its local files again.",
+            "Rouvre un projet sans recharger ses fichiers locaux.",
+        )),
+        Control::Kept("tables"),
+    ),
+    it(
+        P::Kept,
+        BETWEEN,
+        ("Sums and counts", "Sommes et comptages"),
+        Some((
+            "Shows the visuals of large reports sooner.",
+            "Affiche plus tôt les visuels des grands rapports.",
+        )),
+        Control::Kept("aggregations"),
+    ),
+    it(
+        P::Kept,
+        BETWEEN,
+        ("What reports last showed", "Dernier affichage des rapports"),
+        Some((
+            "Opens a report on its last page, slicers and values while its data loads.",
+            "Ouvre un rapport sur sa dernière page, ses segments et ses valeurs pendant le chargement de ses données.",
+        )),
+        Control::Kept("last_state"),
+    ),
+    it(
+        P::Kept,
+        BETWEEN,
+        ("Files already checked", "Fichiers déjà vérifiés"),
+        Some((
+            "Answers before a large file is read whole again. Checksums only.",
+            "Répond avant de relire un grand fichier en entier. Sommes de contrôle seulement.",
+        )),
+        Control::Kept("checked_files"),
+    ),
+    it(
+        P::Kept,
+        ROOM,
+        ("At most, all together", "Au plus, en tout"),
+        Some((
+            "Beyond it, what was used longest ago is removed first.",
+            "Au-delà, ce qui a servi il y a le plus longtemps est supprimé d'abord.",
+        )),
+        Control::KeptLimit,
+    ),
+    it(
+        P::Kept,
+        ROOM,
+        ("Remove all", "Tout supprimer"),
+        None,
+        Control::ForgetKept,
     ),
     // ---------------------------------------------------------------- Global › other pages
     note(
@@ -1283,6 +1367,7 @@ pub fn open(app: &mut App, page: Page) {
         opened: true,
         ..Dialog::default()
     });
+    kept_page::ask(app);
 }
 
 /// The search box's id (Ctrl+F gives it the focus).
@@ -1314,6 +1399,8 @@ fn read(app: &App, target: Target) -> Option<Value> {
     match target {
         Target::TypeDetection => return Some(json!(!app.prefs.no_type_detection)),
         Target::Developer => return Some(json!(app.prefs.developer)),
+        Target::Kept(kind) => return kept_page::keeps(app, kind),
+        Target::KeptLimit => return kept_page::limit(app),
         _ => {}
     }
     let s = snap(app)?;
@@ -1344,7 +1431,7 @@ fn read(app: &App, target: Target) -> Option<Value> {
                 == Some(true);
             Some(json!(asked && confirmed))
         }
-        Target::TypeDetection | Target::Developer => None,
+        Target::Kept(_) | Target::KeptLimit | Target::TypeDetection | Target::Developer => None,
     }
 }
 
@@ -1372,16 +1459,25 @@ fn radio_on(target: Target, cur: &Value, value: V) -> bool {
     }
 }
 
-/// The commands OK runs: one per command with every parameter changed, in a stable order.
+/// The commands OK runs: one per command (and kind of things kept) with every parameter changed, in a stable
+/// order.
 pub fn calls(d: &Dialog) -> Vec<Call> {
-    let mut by: BTreeMap<&'static str, Map<String, Value>> = BTreeMap::new();
+    let mut by: BTreeMap<(&'static str, Option<&'static str>), Map<String, Value>> = BTreeMap::new();
     for (target, v) in &d.pending {
         if let Some((id, param)) = target.command() {
-            by.entry(id).or_default().insert(param.to_string(), v.clone());
+            let kind = match target {
+                Target::Kept(kind) => Some(*kind),
+                _ => None,
+            };
+            let p = by.entry((id, kind)).or_default();
+            p.insert(param.to_string(), v.clone());
+            if let Some(kind) = kind {
+                p.insert("kind".into(), json!(kind));
+            }
         }
     }
     by.into_iter()
-        .map(|(id, p)| Call {
+        .map(|((id, _), p)| Call {
             id,
             params: Value::Object(p),
         })
@@ -1786,6 +1882,11 @@ fn nav(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, results: &[usize], has_
 
 /// The command `target` runs and whether it can run now.
 fn state(app: &App, target: Target) -> Result<(), String> {
+    match target {
+        Target::Kept(kind) => kept_page::refusal(app, kind)?,
+        Target::KeptLimit => kept_page::limit_refusal(app)?,
+        _ => {}
+    }
     match target.command() {
         Some((id, _)) => crate::ribbon::state(app, id),
         None => Ok(()),
@@ -1799,6 +1900,8 @@ fn item_target(item: &Item) -> Option<Target> {
         }
         Control::ParallelCount => Some(Target::Model("parallel_loading")),
         Control::FirewallAsk => Some(Target::Firewall),
+        Control::Kept(kind) => Some(Target::Kept(kind)),
+        Control::KeptLimit | Control::ForgetKept => Some(Target::KeptLimit),
         _ => None,
     }
 }
@@ -1856,6 +1959,12 @@ fn page(
                     t,
                     l.t("This file has no report.", "Ce fichier n'a pas de rapport."),
                 );
+                return;
+            }
+            if pg == Page::Kept
+                && let Some(why) = kept_page::missing(app)
+            {
+                dim(ui, t, &why);
                 return;
             }
             for e in &why {
@@ -2141,6 +2250,25 @@ fn item_ui(
             }
             Some(r)
         }
+        Control::Kept(_) => {
+            let target = item_target(item)?;
+            let mut on = value(app, d, target)?.as_bool().unwrap_or(false);
+            let r = why(ui.add_enabled(enabled, egui::Checkbox::new(&mut on, label)));
+            if r.changed() {
+                set(app, d, target, json!(on));
+            }
+            Some(r)
+        }
+        Control::KeptLimit => {
+            let target = Target::KeptLimit;
+            let now = value(app, d, target)?.as_u64().unwrap_or(0);
+            let (r, picked) = kept_page::limits(ui, l, t, label, now, enabled);
+            if let Some(mb) = picked {
+                set(app, d, target, json!(mb));
+            }
+            Some(why(r))
+        }
+        Control::ForgetKept => kept_page::all(app, ui, label),
         Control::NetworkProxy => {
             let can = crate::ribbon::state(app, NETWORK_PROXY);
             let r = ui.add_enabled(can.is_ok(), egui::Button::new(label));
@@ -2158,6 +2286,12 @@ fn item_ui(
     };
     if !matches!(item.control, Control::NotApplied) {
         help(ui, t, l, item.help);
+    }
+    if let Control::Kept(kind) = item.control {
+        ui.horizontal(|ui| {
+            ui.add_space(f32::from(HELP_INDENT));
+            kept_page::room(app, ui, kind, label);
+        });
     }
     r
 }

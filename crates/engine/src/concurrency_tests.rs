@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
 
-use super::memory_budget_tests::{QUERIES, answers, build, memory, run};
+use super::memory_budget_tests::{AMOUNTS, QUERIES, answers, build, memory, run};
 use super::test_gate::{Gate, remove};
 use crate::Session;
 use crate::tempdir::TempDir;
@@ -174,6 +174,117 @@ fn a_merge_back_fills_the_main_state() {
     assert!(after > before, "the fork's columns are kept: {before} -> {after}");
 }
 
+/// Runs `beside` while a query that reads nothing new holds the main state: what `beside` asks runs on forks.
+fn beside_the_main_state<T>(s: &Session, gate: &'static str, beside: impl FnOnce() -> T) -> T {
+    let hold = Gate::new(gate, usize::MAX);
+    let got = std::thread::scope(|sc| {
+        let holder = sc.spawn(|| shared(s, &format!("EVALUATE ROW(\"x\", 1) // gate:{gate}")));
+        while hold.arrived() == 0 {
+            std::thread::yield_now();
+        }
+        let got = beside();
+        hold.open();
+        holder.join().unwrap().unwrap();
+        got
+    });
+    remove(&hold);
+    got
+}
+
+/// A relationship's code map, which reads every key of a dimension, is made once for everybody: neither
+/// those who ask beside the main state nor it make again the one that another has made.
+#[test]
+fn a_relationships_codes_are_made_once_for_all() {
+    let dir = TempDir::new("conc-rels");
+    // a table of the query's own: nothing kept answers, as `dax.clear_cache` before each would
+    let q = format!("DEFINE TABLE T = ROW(\"x\", 1) {}", QUERIES[1]);
+    let builds = |s: &Session| s.preview.lock().rel_indexes.builds;
+
+    // made by the main state, read by the forks
+    let mut s = open(&dir);
+    let right = run(&mut s, "dax.evaluate", json!({ "query": q }))["results"].clone();
+    let made = builds(&s);
+    assert!(made > 0, "the query follows a relationship");
+    beside_the_main_state(&s, "rels-a", || {
+        for _ in 0..3 {
+            assert_eq!(shared(&s, &q).unwrap(), right);
+        }
+    });
+    assert!(s.preview.fork_counters().0 >= 3);
+    shared(&s, QUERIES[0]).unwrap();
+    assert_eq!(builds(&s), made, "a fork made them again");
+
+    // made by a fork, read by the main state
+    let mut s = open(&dir);
+    run(&mut s, "dax.evaluate", json!({"query": QUERIES[0]}));
+    assert_eq!(builds(&s), 0);
+    beside_the_main_state(&s, "rels-b", || assert_eq!(shared(&s, &q).unwrap(), right));
+    // (a question that follows no relationship brings back what the fork made)
+    shared(&s, QUERIES[0]).unwrap();
+    assert_eq!(builds(&s), made, "what the fork made did not come back");
+    assert_eq!(shared(&s, &q).unwrap(), right);
+    assert_eq!(builds(&s), made, "the main state made again what a fork had made");
+}
+
+/// What the storage engine keeps serves whoever asks: a question the main state answered reads no row on a
+/// fork, and one a fork answered reads none on the main state.
+#[test]
+fn kept_scans_answer_beside_the_main_state_and_come_back_to_it() {
+    let dir = TempDir::new("conc-kept");
+    let scanned = |s: &Session, q: &str| {
+        let v = s
+            .execute_shared("dax.evaluate", &json!({"query": q, "detail": true}), None)
+            .unwrap();
+        let read = v["detail"]["requests"].as_array().unwrap().iter();
+        let rows: u64 = read.map(|r| r["rows_scanned"].as_u64().unwrap_or(0)).sum();
+        (v["results"].clone(), rows)
+    };
+    let mut s = open(&dir);
+    let warm = QUERIES[2];
+    let right = run(&mut s, "dax.evaluate", json!({ "query": warm }))["results"].clone();
+    // (the first evaluation beside another one is when a session starts lending)
+    beside_the_main_state(&s, "kept-a", || shared(&s, "EVALUATE ROW(\"x\", 1)").unwrap());
+    let other = QUERIES[7];
+    let (kept, new) = beside_the_main_state(&s, "kept-b", || (scanned(&s, warm), scanned(&s, other)));
+    assert_eq!(kept, (right.clone(), 0), "the main state had answered it");
+    assert!(new.1 > 0, "nobody had asked it");
+    let again = scanned(&s, other);
+    assert_eq!(again, (new.0, 0), "a fork had answered it");
+    // what `dax.clear_cache` drops is lent to nobody
+    run(&mut s, "dax.clear_cache", json!({}));
+    let cleared = beside_the_main_state(&s, "kept-c", || scanned(&s, warm));
+    assert_eq!(cleared.0, right);
+    assert!(cleared.1 > 0, "it was dropped");
+}
+
+/// After a panic the state numbers its data from zero again: what was lent under the old numbers, which the
+/// new ones may repeat, is lent no more.
+#[test]
+fn nothing_is_lent_from_a_state_that_panicked() {
+    let dir = TempDir::new("conc-panic");
+    let s = open(&dir);
+    let right = shared(&s, QUERIES[2]).unwrap();
+    beside_the_main_state(&s, "panic-a", || shared(&s, "EVALUATE ROW(\"x\", 1)").unwrap());
+    let lends = || {
+        s.preview
+            .lent
+            .borrow(bicraft_mem::Reservation::default())
+            .is_some()
+    };
+    assert!(lends());
+    let held = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let _held = s.preview.lock();
+            panic!("a test's panic");
+        })
+        .join()
+    });
+    held.unwrap_err();
+    drop(s.preview.lock());
+    assert!(!lends());
+    assert_eq!(shared(&s, QUERIES[2]).unwrap(), right);
+}
+
 /// A short query that finds a long one running starts beside it at once: it does not first wait
 /// the time an evaluation waits for one that has just begun.
 #[test]
@@ -323,7 +434,8 @@ fn budgets_hold_under_parallel_queries() {
     let reference = answers(&mut free);
     let largest = memory(&mut free, json!({}))["largest_column_bytes"]
         .as_u64()
-        .unwrap();
+        .unwrap()
+        + AMOUNTS;
     let mut s = open(&dir);
     let budget = largest + largest / 4;
     memory(&mut s, json!({"budget": budget}));

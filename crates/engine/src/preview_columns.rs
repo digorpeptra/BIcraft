@@ -80,6 +80,8 @@ pub(super) struct Numbers {
     blank: Vec<bool>,
     /// The whole numbers a double may not hold, by row.
     wholes: Vec<(usize, i64)>,
+    /// The units of the amounts a double may not hold, by row; those past a Currency too.
+    amounts: Vec<(usize, i128)>,
     /// Whether a number without a fraction is written with a decimal point.
     float: bool,
 }
@@ -97,15 +99,31 @@ impl Numbers {
         self.push(Some(n as f64));
     }
 
+    fn push_amount(&mut self, units: i128) {
+        self.amounts.push((self.numbers.len(), units));
+        self.push(Some(super::currency::wide_to_f64(units)));
+    }
+
+    /// Whether some value is past what a Currency holds.
+    fn past_currency(&self) -> bool {
+        self.amounts.iter().any(|(_, n)| i64::try_from(*n).is_err())
+    }
+
     /// The whole number of `row`, when a double may not hold it.
     fn whole(&self, row: usize) -> Option<i64> {
         let i = self.wholes.binary_search_by_key(&row, |(r, _)| *r).ok()?;
         self.wholes.get(i).map(|(_, n)| *n)
     }
 
+    /// The units of the amount of `row`, when a double may not hold it.
+    fn amount(&self, row: usize) -> Option<i128> {
+        let i = self.amounts.binary_search_by_key(&row, |(r, _)| *r).ok()?;
+        self.amounts.get(i).map(|(_, n)| *n)
+    }
+
     /// The values of a place ([`Numbers::place`]).
     fn span(&self) -> u128 {
-        if self.wholes.is_empty() {
+        if self.wholes.is_empty() && self.amounts.is_empty() {
             NUMBERS
         } else {
             NUMBERS * NEAR
@@ -113,16 +131,27 @@ impl Numbers {
     }
 
     /// The place of `row`'s value among blanks and numbers, whole numbers that share a double each
-    /// at its own; `None` for a NaN.
+    /// at its own, and amounts; `None` for a NaN, and for what one place does not tell apart.
     fn place(&self, row: usize) -> Option<u128> {
         let x = self.get(row);
         let p = place(x)?;
-        if self.wholes.is_empty() {
-            return Some(p);
-        }
-        let from = match (self.whole(row), x) {
-            (Some(n), Some(x)) => i128::from(n).checked_sub(x as i128)?,
-            _ => 0,
+        let from = match (self.wholes.is_empty(), self.amounts.is_empty()) {
+            (true, true) => return Some(p),
+            // (one is counted in units, the other in ten-thousandths)
+            (false, false) => return None,
+            (false, true) => match (self.whole(row), x) {
+                (Some(n), Some(x)) => i128::from(n).checked_sub(x as i128)?,
+                _ => 0,
+            },
+            (true, false) => {
+                let units = self.amount(row);
+                let from = units.map_or(0, |n| i128::from(super::currency::wide_place(n).1));
+                // (far past the largest amount a double stands for more of them)
+                if from.unsigned_abs() >= NEAR.checked_div(2)? {
+                    return None;
+                }
+                from
+            }
         };
         let from = u128::try_from(from.checked_add(NEAR.checked_div(2)?.try_into().ok()?)?).ok()?;
         p.checked_mul(NEAR)?.checked_add(from)
@@ -137,6 +166,10 @@ impl Numbers {
     fn out(&self, row: usize) -> Out {
         match self.get(row) {
             None => Out::Blank,
+            Some(x) if !self.amounts.is_empty() => match self.amount(row) {
+                Some(n) => super::amount_or_wrong(Some(n)),
+                None => Out::Num(x),
+            },
             Some(x) if whole::is_past(x) => match self.whole(row) {
                 Some(n) => Out::Cell(CellValue::Int(n)),
                 None => Out::Num(x),
@@ -149,6 +182,7 @@ impl Numbers {
         size_of_val(self.numbers.as_slice())
             .saturating_add(self.blank.len())
             .saturating_add(size_of_val(self.wholes.as_slice()))
+            .saturating_add(size_of_val(self.amounts.as_slice()))
     }
 }
 
@@ -208,6 +242,7 @@ impl Ident<'_> {
             Out::Blank | Out::Wrong(_) => Ident::Blank,
             Out::Num(x) => Ident::number(*x),
             Out::Cell(c) => Ident::cell(c),
+            Out::Large(n) => Ident::number(super::currency::wide_to_f64(**n)),
         }
     }
 }
@@ -249,7 +284,8 @@ impl Numbered {
 /// Values of a number's place in an order: a blank, then the numbers.
 const NUMBERS: u128 = 1 << 65;
 
-/// Whole numbers of 64 bits that may share a double: no more than 1,025, 512 on each side.
+/// Whole numbers of 64 bits that may share a double: no more than 1,025, 512 on each side. The
+/// ten-thousandths of an amount are counted so too, where they are as near.
 const NEAR: u128 = 1 << 11;
 
 /// The place of `x` among blanks and numbers, as [`super::compare`] orders them; `None` for a NaN,
@@ -307,6 +343,15 @@ impl ColumnRows {
     pub(super) fn texts_only(&self, f: usize) -> bool {
         match self.fields.get(f) {
             Some(Cells::Values(_, values)) => super::texts_only(values.iter()),
+            _ => false,
+        }
+    }
+
+    /// Whether some value of field `f` is an amount past what a Currency holds.
+    pub(super) fn past_currency(&self, f: usize) -> bool {
+        match self.fields.get(f) {
+            Some(Cells::Numbers(n)) => n.past_currency(),
+            Some(Cells::Values(_, values)) => values.iter().any(|v| matches!(v, Out::Large(_))),
             _ => false,
         }
     }
@@ -492,7 +537,7 @@ impl ColumnRows {
                 Out::Num(x) if n.float && x.is_finite() => Ident::Real(x.to_bits()),
                 Out::Num(x) => Ident::number(x),
                 Out::Cell(CellValue::Int(x)) => Ident::Whole(x),
-                _ => Ident::Blank,
+                o => super::out_num(&o).map_or(Ident::Blank, Ident::number),
             },
             None => Ident::Blank,
         }
@@ -704,6 +749,7 @@ impl ColumnRows {
                     numbers: vec![0.0; met],
                     blank: vec![true; met],
                     wholes: Vec::with_capacity(n.wholes.len()),
+                    amounts: Vec::with_capacity(n.amounts.len()),
                     float,
                 };
                 for (i, r) in self.order.iter().enumerate() {
@@ -718,6 +764,10 @@ impl ColumnRows {
                     out.wholes.extend(self.met(*i).map(|r| (r, *whole)));
                 }
                 out.wholes.sort_unstable();
+                for (i, units) in &n.amounts {
+                    out.amounts.extend(self.met(*i).map(|r| (r, *units)));
+                }
+                out.amounts.sort_unstable();
                 Cells::Numbers(out)
             }
             Cells::Values(of, values) => {
@@ -772,6 +822,7 @@ struct Made {
 enum Exact<'a> {
     Blank,
     Bits(u8, u64),
+    Amount(i128),
     Text(&'a str),
 }
 
@@ -780,6 +831,7 @@ impl Exact<'_> {
         match o {
             None | Some(Out::Blank | Out::Wrong(_) | Out::Cell(CellValue::Null)) => Exact::Blank,
             Some(Out::Num(x)) => Exact::Bits(0, x.to_bits()),
+            Some(Out::Large(n)) => Exact::Amount(**n),
             Some(Out::Cell(c)) => match c {
                 CellValue::Null => Exact::Blank,
                 CellValue::Int(n) => Exact::Bits(1, n.cast_unsigned()),
@@ -803,8 +855,12 @@ impl Made {
                 Out::Num(x) | Out::Cell(CellValue::Real(x)) => return self.numbers.push(Some(*x)),
                 Out::Cell(CellValue::Int(n)) => return self.numbers.push_whole(*n),
                 Out::Cell(CellValue::Decimal(n)) => {
-                    return self.numbers.push(Some(*n as f64 / 10_000.0));
+                    return match super::currency::is_small(*n) {
+                        true => self.numbers.push(Some(*n as f64 / 10_000.0)),
+                        false => self.numbers.push_amount(i128::from(*n)),
+                    };
                 }
+                Out::Large(n) => return self.numbers.push_amount(**n),
                 Out::Cell(_) => {
                     let numbers = std::mem::take(&mut self.numbers);
                     self.values = Some(Default::default());
@@ -851,15 +907,16 @@ impl lines::Rows for ColumnRows {
         };
         let code = || self.code(row, f).map(|c| c as usize);
         match self.fields.get(f) {
-            // (a text is borrowed: the values are then written out)
-            Some(Cells::Group(_, data)) if data.values.texts() => code()
-                .and_then(|c| data.values.get(c))
-                .map_or(lines::Cell::Blank, super::analytics::line_cell),
+            // (a text is borrowed: the values are written out when it is not where it was read)
+            Some(Cells::Group(_, data)) if data.values.texts() => code().map_or(lines::Cell::Blank, |c| {
+                super::analytics::line_text(&data.values, c)
+            }),
             Some(Cells::Group(_, data)) => code().map_or(lines::Cell::Blank, |c| {
                 super::analytics::line_plain(&data.values.cell(c))
             }),
             Some(Cells::Values(_, values)) => match code().and_then(|c| values.get(c)) {
                 Some(Out::Num(x)) if x.is_finite() => lines::Cell::Num(*x),
+                Some(o @ Out::Large(_)) => super::out_num(o).map_or(lines::Cell::Blank, lines::Cell::Num),
                 Some(Out::Cell(c)) => super::analytics::line_cell(c),
                 _ => lines::Cell::Blank,
             },

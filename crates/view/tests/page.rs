@@ -59,7 +59,7 @@ fn storage_is_wrapped() {
 fn has_the_rendering_mode() {
     let js = script();
     // render / wireframe toggle, remembered per viewer
-    for needle in ["Rendu", "Maquette", "store.set('mode'", "aperçu sans données"] {
+    for needle in ["Rendu", "Maquette", "store.set('mode'", "cause_no_data"] {
         assert!(js.contains(needle), "missing {needle}");
     }
     // the visual types the M8.2 rendering covers
@@ -253,7 +253,7 @@ fn slicers_and_buttons_follow_the_renderer() {
     assert!(function(js, "buttonFallback").contains("'#666666', 2"));
     assert!(js.contains("body = isObj(v.button) ? buttonBody(v, box, ctx) : buttonFallback(v, box, ctx);"));
     // the empty-visual prompt sits where the renderer puts it in the visual
-    assert!(function(js, "blankVisual").contains("tx(34 - ox, 22 - oy,"));
+    assert!(function(js, "blankVisual").contains("tx(34 - ox, 22 - oy "));
 }
 
 /// G64: a what-if parameter's slicer (`mode: single`) is drawn as the renderer's single-value
@@ -3537,4 +3537,100 @@ fn a_charts_analysis_is_in_its_description_and_table() {
         said.contains("Too few values to forecast") && !said.contains("estimate"),
         "{said}"
     );
+}
+
+#[path = "../../../testsupport/empty_cases.rs"]
+mod empty_cases;
+
+/// No visual of the page is an empty box without a word, in the cases the renderer's
+/// `empty_box_tests` draw: it shows a value, or says why it does not in the same words.
+#[test]
+fn every_visual_of_the_page_draws_or_says_something_in_every_case() {
+    let kinds = [
+        ("card", "card"),
+        ("cardVisual", "cardNew"),
+        ("multiRowCard", "multiRow"),
+        ("clusteredColumnChart", "col"),
+        ("columnChart", "colS"),
+        ("hundredPercentStackedColumnChart", "colP"),
+        ("clusteredBarChart", "bar"),
+        ("barChart", "barS"),
+        ("hundredPercentStackedBarChart", "barP"),
+        ("lineChart", "line"),
+        ("areaChart", "area"),
+        ("stackedAreaChart", "areaS"),
+        ("hundredPercentStackedAreaChart", "areaP"),
+        ("lineClusteredColumnComboChart", "combo"),
+        ("lineStackedColumnComboChart", "comboS"),
+        ("ribbonChart", "ribbon"),
+        ("waterfallChart", "waterfall"),
+        ("funnel", "funnel"),
+        ("scatterChart", "scatter"),
+        ("pieChart", "pie"),
+        ("donutChart", "donut"),
+        ("treemap", "treemap"),
+        ("gauge", "gauge"),
+        ("kpi", "kpi"),
+        ("tableEx", "table"),
+        ("pivotTable", "matrix"),
+        ("slicer", "slicer"),
+        ("listSlicer", "slicerList"),
+        ("advancedSlicerVisual", "slicerTiles"),
+    ];
+    let mut names = Vec::new();
+    let mut cases = Vec::new();
+    for (ty, kind) in kinds {
+        for case in empty_cases::CASES {
+            for (w, h) in [(240.0, 160.0), (120.0, 80.0)] {
+                let v = empty_cases::visual(ty, false, case, w, h);
+                names.push((ty, case, format!("{ty} {w}x{h}, {case}")));
+                cases.push(serde_json::json!({"kind": kind, "visual": v}));
+            }
+        }
+    }
+    let Some(drawn) = draw_with_node(&serde_json::json!(cases)) else {
+        return;
+    };
+    let fields = "Add fields to show data in this visual";
+    let words = [
+        "No values to draw.",
+        "No value above zero to draw.",
+        "No item",
+        "(Blank)",
+        fields,
+        "This visual can't show its data",
+    ];
+    let mut errors = Vec::new();
+    for ((ty, case, name), d) in names.iter().zip(&drawn) {
+        let all = texts(d).join(" ");
+        // (nothing measures the texts here: a small visual may cut its last words)
+        let said: Vec<&str> = words
+            .into_iter()
+            .filter(|w| all.contains(w) || (all.contains('…') && all.contains(&w[..5])))
+            .collect();
+        let marks = d["tips"].as_array().map_or(0, Vec::len);
+        let valued = ["40", "-40", "-66", "51", "0", "Item"]
+            .iter()
+            .any(|x| all.split(' ').any(|t| t == *x));
+        let good = match *case {
+            "no field" => said == [fields],
+            "field gone" | "refused" | "in error" | "hidden by a role" => {
+                said == ["This visual can't show its data"]
+            }
+            "no row" => said.len() == 1,
+            "only blanks" | "infinite" if ty.ends_with("Chart") || *ty == "treemap" => {
+                said == ["No values to draw."]
+            }
+            // (over the line that counts them)
+            "all negative" if matches!(*ty, "pieChart" | "donutChart" | "treemap") => {
+                said == ["No value above zero to draw."]
+                    && (all.contains("not drawn: 5") || all.contains("< 0: 5"))
+            }
+            _ => !said.is_empty() || marks > 0 || valued,
+        };
+        if !good {
+            errors.push(format!("{name}: {marks} marks, `{all}`"));
+        }
+    }
+    assert!(errors.is_empty(), "{} errors: {errors:#?}", errors.len());
 }

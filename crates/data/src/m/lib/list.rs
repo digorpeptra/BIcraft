@@ -5,12 +5,12 @@ use std::rc::Rc;
 
 use super::criteria::{Comparison, Equation};
 use super::{
-    Builtin, NOT_ENOUGH, TOO_MANY, arg, b, conv_err, count, decimal_precision, func, items, list, number,
-    opt_number, out_of_range, position,
+    Builtin, arg, b, conv_err, count, decimal_precision, func, items, list, number, opt_number, out_of_range,
+    position,
 };
 use crate::m::ast::BinOp;
 use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MINUTE, compare_values, in_range, values_equal};
-use crate::m::value::{Func, Kind, Native, Num, Res, Value, expr_err, fatal};
+use crate::m::value::{Func, Kind, Native, Num, Res, Value, expr_err, fatal, not_enough, too_many};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("List.Count", 1, 1, count_fn),
@@ -19,8 +19,8 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("List.Sum", 1, 2, sum),
     b("List.Product", 1, 2, product),
     b("List.Average", 1, 2, average),
-    b("List.Min", 1, 4, min),
-    b("List.Max", 1, 4, max),
+    b("List.Min", 1, 4, min).with(Meta::First(&[1])),
+    b("List.Max", 1, 4, max).with(Meta::First(&[1])),
     b("List.Median", 1, 2, median),
     b("List.First", 1, 2, first).with(Meta::Items(&[1])),
     b("List.Last", 1, 2, last).with(Meta::Items(&[1])),
@@ -31,28 +31,28 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("List.RemoveLastN", 1, 2, remove_last_n).with(Meta::Items(&[])),
     b("List.Range", 2, 3, range).with(Meta::Items(&[])),
     b("List.Reverse", 1, 1, reverse).with(Meta::Items(&[])),
-    b("List.Distinct", 1, 2, distinct),
-    b("List.Sort", 1, 2, sort),
+    b("List.Distinct", 1, 2, distinct).with(Meta::First(&[])),
+    b("List.Sort", 1, 2, sort).with(Meta::First(&[])),
     b("List.Transform", 2, 2, transform).with(Meta::Items(&[])),
-    b("List.TransformMany", 3, 3, transform_many),
+    b("List.TransformMany", 3, 3, transform_many).with(Meta::First(&[])),
     b("List.Select", 2, 2, select).with(Meta::Items(&[])),
     b("List.Contains", 2, 3, contains),
     b("List.ContainsAny", 2, 3, contains_any),
     b("List.ContainsAll", 2, 3, contains_all),
     b("List.PositionOf", 2, 4, position_of),
     b("List.Combine", 1, 1, combine).with(Meta::Nested),
-    b("List.Zip", 1, 1, zip),
+    b("List.Zip", 1, 1, zip).with(Meta::Nested),
     b("List.Numbers", 2, 3, numbers),
     b("List.Dates", 3, 3, dates),
     b("List.DateTimes", 3, 3, datetimes),
     b("List.Durations", 3, 3, durations),
     b("List.Times", 3, 3, times),
     b("List.Repeat", 2, 2, repeat).with(Meta::Items(&[])),
-    b("List.RemoveNulls", 1, 1, remove_nulls),
-    b("List.RemoveItems", 2, 2, remove_items),
-    b("List.Difference", 2, 3, difference),
-    b("List.Intersect", 1, 2, intersect),
-    b("List.Union", 1, 2, union),
+    b("List.RemoveNulls", 1, 1, remove_nulls).with(Meta::First(&[])),
+    b("List.RemoveItems", 2, 2, remove_items).with(Meta::First(&[])),
+    b("List.Difference", 2, 3, difference).with(Meta::First(&[])),
+    b("List.Intersect", 1, 2, intersect).with(Meta::Nested),
+    b("List.Union", 1, 2, union).with(Meta::Nested),
     b("List.Accumulate", 3, 3, accumulate).with(Meta::Items(&[1])),
     b("List.Generate", 3, 4, generate).with(Meta::Items(&[])),
     b("List.AnyTrue", 1, 1, any_true),
@@ -63,11 +63,11 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("List.SingleOrDefault", 1, 2, single_or_default).with(Meta::Items(&[1])),
     b("List.Buffer", 1, 1, identity).with(Meta::Items(&[])),
     b("List.InsertRange", 3, 3, insert_range).with(Meta::Items(&[])),
-    b("List.ReplaceValue", 4, 4, replace_value),
-    b("List.Split", 2, 2, split),
+    b("List.ReplaceValue", 4, 4, replace_value).with(Meta::First(&[])),
+    b("List.Split", 2, 2, split).with(Meta::First(&[])),
     b("List.Alternate", 2, 4, alternate).with(Meta::Items(&[])),
     b("List.StandardDeviation", 1, 1, std_dev),
-    b("List.Mode", 1, 2, mode),
+    b("List.Mode", 1, 2, mode).with(Meta::First(&[])),
 ];
 
 fn identity(_: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -159,6 +159,16 @@ fn sum(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let (xs, d) = numeric(interp, arg(a, 0))?;
     if xs.is_empty() {
         return Ok(Value::Null);
+    }
+    // (durations hold whole ticks, more of them past 28 years than a double tells apart)
+    if d {
+        let ticks = items(arg(a, 0))?.iter().fold(0i128, |sum, x| match x {
+            Value::Duration(t) => sum.saturating_add(i128::from(*t)),
+            _ => sum,
+        });
+        if let Ok(t) = i64::try_from(ticks) {
+            return Ok(Value::Duration(t));
+        }
     }
     wrap(xs.iter().sum(), d)
 }
@@ -302,7 +312,7 @@ fn extreme(interp: &mut Interp, a: &[Value], max: bool) -> Res<Value> {
     };
     let by = Comparison::parse(arg(a, 2))?;
     let mut best: Option<(&Value, Value)> = None;
-    for x in xs.iter().filter(|x| nulls || !x.is_null()) {
+    for x in xs.iter().filter(|x| nulls || !x.plain().is_null()) {
         let k = by.key(interp, x)?;
         let better = match &best {
             None => true,
@@ -465,7 +475,7 @@ pub(crate) fn sort_values(interp: &mut Interp, mut xs: Vec<Value>, crit: &Value)
             .iter()
             .map(|x| interp.call(f, vec![x.clone()]))
             .collect::<Res<_>>()?,
-        None => xs.clone(),
+        None => xs.iter().map(|x| x.plain().clone()).collect(),
     };
     let mut idx: Vec<usize> = (0..xs.len()).collect();
     idx.sort_by(|&i, &j| {
@@ -551,10 +561,10 @@ fn transform_many(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let res = func(arg(a, 2))?.clone();
     let mut out = Vec::new();
     for x in &l {
-        let inner = interp.call(&coll, vec![x.clone()])?;
-        for y in items(&inner)? {
+        let inner = interp.call_whole(&coll, vec![x.clone()])?;
+        for y in items(&inner.woven())? {
             interp.tick(1)?;
-            out.push(Value::store(interp.call(&res, vec![x.clone(), y]))?);
+            out.push(Value::store(interp.call_whole(&res, vec![x.clone(), y]))?);
             interp.check_rows(out.len())?;
         }
     }
@@ -652,6 +662,7 @@ fn zip(interp: &mut Interp, a: &[Value]) -> Res<Value> {
                         .map(|l| l.get(i).cloned().unwrap_or(Value::Null))
                         .collect(),
                 )
+                .gathered()
             })
             .collect(),
     ))
@@ -754,7 +765,7 @@ fn remove_nulls(_: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(Value::list(
         list(arg(a, 0))?
             .iter()
-            .filter(|v| !v.is_null())
+            .filter(|v| !v.plain().is_null())
             .cloned()
             .collect(),
     ))
@@ -767,7 +778,7 @@ fn remove_items(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let mut out = Vec::new();
     for (i, x) in l.into_iter().enumerate() {
         interp.check_pace(i, r.len())?;
-        if !r.iter().any(|y| values_equal(&x, y)) {
+        if !r.iter().any(|y| values_equal(x.plain(), y)) {
             out.push(x);
         }
     }
@@ -927,9 +938,9 @@ fn matches_all(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 fn single(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let l = list(arg(a, 0))?;
     match l.as_slice() {
-        [] => expr_err(NOT_ENOUGH),
+        [] => not_enough(&arg(a, 0).unwoven()),
         [v] => v.clone().check(),
-        _ => expr_err(TOO_MANY),
+        _ => too_many(&arg(a, 0).unwoven()),
     }
 }
 
@@ -938,7 +949,7 @@ fn single_or_default(_: &mut Interp, a: &[Value]) -> Res<Value> {
     match l.as_slice() {
         [] => Ok(arg(a, 1).clone()),
         [v] => v.clone().check(),
-        _ => expr_err(TOO_MANY),
+        _ => too_many(&arg(a, 0).unwoven()),
     }
 }
 
@@ -962,7 +973,13 @@ fn replace_value(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let mut out = Vec::with_capacity(l.len());
     for x in l {
         interp.tick(1)?;
-        out.push(interp.call(&replacer, vec![x, arg(a, 1).clone(), arg(a, 2).clone()])?);
+        let made = interp.call_whole(&replacer, vec![x.clone(), arg(a, 1).clone(), arg(a, 2).clone()])?;
+        // the library's replacers give the value itself when it is not the one replaced
+        let kept = matches!(&x, Value::Described(_)) && !matches!(&made, Value::Described(_)) && {
+            matches!(&replacer, Value::Function(f) if !matches!(&**f, Func::Closure { .. }))
+                && values_equal(x.plain(), &made)
+        };
+        out.push(if kept { x } else { made });
     }
     Ok(Value::list(out))
 }
@@ -974,7 +991,7 @@ fn split(_: &mut Interp, a: &[Value]) -> Res<Value> {
         return expr_err("The page size must be greater than zero.");
     }
     Ok(Value::list(
-        l.chunks(n).map(|c| Value::list(c.to_vec())).collect(),
+        l.chunks(n).map(|c| Value::list(c.to_vec()).gathered()).collect(),
     ))
 }
 

@@ -605,6 +605,85 @@ pub(crate) fn rename_in_model(
     outcome
 }
 
+/// What ends the name of a measure of the model that a query redefines, where the model's own expressions read it.
+const OF_THE_MODEL: char = '\u{1}';
+
+/// The name a person gave to a measure [`keep_models_own`] renamed, or the text that names some.
+pub(crate) fn without_models_mark(text: &str) -> std::borrow::Cow<'_, str> {
+    match text.contains(OF_THE_MODEL) {
+        true => text.replace(OF_THE_MODEL, "").into(),
+        false => text.into(),
+    }
+}
+
+/// Gives each measure of `names` another name, in it and in every measure, calculation item and function of `m` that reads it: a query is about to
+/// add a measure of the same name, which its own expressions read and the model's do not. One that nothing reads is removed.
+pub(crate) fn keep_models_own(m: &mut SemanticModel, names: &[&str]) {
+    let there = |t: &bicraft_model::Table, name: &str| {
+        t.measures
+            .iter()
+            .find(|x| x.name.eq_ignore_ascii_case(name))
+            .map(|x| ObjectRef::Measure {
+                table: t.name.clone(),
+                name: x.name.clone(),
+            })
+    };
+    let targets: Vec<ObjectRef> = (names.iter())
+        .filter_map(|n| m.tables.iter().find_map(|t| there(t, n)))
+        .collect();
+    let lower: Vec<String> = targets.iter().map(|t| old_name(t).to_lowercase()).collect();
+    let mut read = vec![false; targets.len()];
+    let mut changes: Vec<(Loc, String)> = Vec::new();
+    {
+        let mut renamer = None;
+        // (calculated tables and columns and row filters are evaluated in the model itself, where no query's measure is)
+        let apart = |s: &DaxSite| matches!(s.loc, Loc::Column(..) | Loc::Partition(..) | Loc::RowFilter(..));
+        for s in model_sites(m).into_iter().filter(|s| !apart(s)) {
+            let text = s.text.to_lowercase();
+            let mut edits = Vec::new();
+            for ((target, name), read) in targets.iter().zip(&lower).zip(&mut read) {
+                // (a `]` is doubled in a reference)
+                if !text.contains(name.as_str()) && !name.contains(']') {
+                    continue;
+                }
+                let renamer = renamer.get_or_insert_with(|| Renamer::new(m));
+                let new = format!("{}{OF_THE_MODEL}", old_name(target));
+                if let Some((more, _)) = renamer.edits(&s.text, s.site(), target, &new) {
+                    *read |= !more.is_empty();
+                    edits.extend(more);
+                }
+            }
+            if edits.is_empty() {
+                continue;
+            }
+            edits.sort_by_key(|(at, _)| at.start);
+            let mut out = String::with_capacity(s.text.len());
+            let mut at = 0usize;
+            for (span, new) in edits {
+                out.push_str(s.text.get(at..span.start).unwrap_or_default());
+                out.push_str(&new);
+                at = span.end;
+            }
+            out.push_str(s.text.get(at..).unwrap_or_default());
+            changes.push((s.loc, out));
+        }
+    }
+    for (loc, text) in changes {
+        set_text(m, &loc, text);
+    }
+    for (target, read) in targets.iter().zip(read) {
+        let name = old_name(target);
+        for t in &mut m.tables {
+            if !read {
+                t.measures.retain(|x| x.name != name);
+            }
+            for x in t.measures.iter_mut().filter(|x| x.name == name) {
+                x.name.push(OF_THE_MODEL);
+            }
+        }
+    }
+}
+
 /// Whether reference `r` points at `target` or (for a table) at anything inside it.
 pub(crate) fn refers_to(r: &ObjectRef, target: &ObjectRef) -> bool {
     let eq = |a: &str, b: &str| a.eq_ignore_ascii_case(b);

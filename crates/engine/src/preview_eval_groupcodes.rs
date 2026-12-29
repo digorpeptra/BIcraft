@@ -6,6 +6,7 @@
 //! numbered as they are met.
 //! Role: group table row (fast-path)
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use bicraft_scan::pool;
 use super::super::store::{ColData, Key};
 use super::Mix;
 use super::tables::GroupCol;
+use super::tuples::Held;
 use super::{Engine, Ext, Fail, NONE, Scope, Tab, V};
 
 /// Rows or values read between two checks of the time limit.
@@ -78,13 +80,7 @@ impl GroupCodes {
 
     fn value(&self, i: usize, row: u32) -> V {
         if let Some(a) = &self.added {
-            return a
-                .ext
-                .vals
-                .get(i)
-                .and_then(|v| v.get(a.at))
-                .cloned()
-                .unwrap_or(V::Blank);
+            return a.ext.vals.cell(i, a.at).map_or(V::Blank, Cow::into_owned);
         }
         self.code(row)
             .map_or(V::Blank, |c| V::of_code(&self.data.values, c))
@@ -185,12 +181,20 @@ impl Engine<'_, '_> {
             n.saturating_mul(4),
         )?;
         let texts = self.text_keys();
-        let keys = pool::map(n.div_ceil(BLOCK), |b| {
-            let rows = ext.vals.iter().skip(b.saturating_mul(BLOCK)).take(BLOCK);
-            rows.map(|v| v.get(at).and_then(|v| v.stored_key(&texts)))
-                .collect::<Vec<Option<Key>>>()
-        });
-        let Some((class, classes)) = keys.and_then(|k| numbered(k.into_iter().flatten(), n)) else {
+        let found = match ext.vals.held(at) {
+            // (numbered when it was made)
+            Some(Held::Made { data, codes }) => Some((codes.to_vec(), data.values.len())),
+            _ => {
+                let keys = pool::map(n.div_ceil(BLOCK), |b| {
+                    let from = b.saturating_mul(BLOCK);
+                    let rows = from..from.saturating_add(BLOCK).min(n);
+                    rows.map(|i| ext.vals.cell(i, at).and_then(|v| v.stored_key(&texts)))
+                        .collect::<Vec<Option<Key>>>()
+                });
+                keys.and_then(|k| numbered(k.into_iter().flatten(), n))
+            }
+        };
+        let Some((class, classes)) = found else {
             return Ok(None);
         };
         #[cfg(test)]

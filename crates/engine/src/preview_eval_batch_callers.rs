@@ -1,0 +1,465 @@
+//! What the rest of the product asks of the plan by blocks (`docs/batch-evaluation.md`, "Who asks"): the rows of a
+//! calculated table, the value of an expression in rows of a table (a calculated column, a role's filter), the values of a
+//! visual's fields in its cells. `None`: the evaluator answers, as for a query.
+//!
+//! Role: evaluate dax-expression visual (fast-path)
+
+use std::borrow::Cow;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use bicraft_dax::ast::Expr;
+use bicraft_vertipaq::system::TextStorage;
+use bicraft_vertipaq::{CellValue, CodedColumn};
+
+use super::super::super::whole;
+use super::super::{Agg, ColId, Combos, Engine, Env, FCtx, Fail, MeasureDef, Scope, TCol, Tab, TabId, V};
+use super::cols::{Column, Data, TASK, Wrong};
+use super::plan::{Planner, X};
+use super::{Asked, Out, Stop, on, refuse, run, told};
+
+/// A value of a visual.
+pub(in super::super) enum Item {
+    Measure(Rc<MeasureDef>),
+    Agg(Agg, ColId),
+    /// The format string of a measure.
+    Format(Rc<MeasureDef>),
+}
+
+/// Values, or the error each is.
+pub(in super::super) type Values = Vec<Result<V, Wrong>>;
+
+/// The value of an expression in each row of a table, as the plan made it: once for each different one while
+/// it could be. A list of them would take some twenty times the bytes on a large table.
+pub(in super::super) struct RowValues {
+    column: Column,
+    n: usize,
+}
+
+/// Rows between two looks at what a growing column holds.
+const HOLD_EVERY: usize = crate::preview::limit(1 << 16, 256);
+
+impl RowValues {
+    /// The value of each row, or the error it is.
+    pub(in super::super) fn iter(&self) -> impl Iterator<Item = Result<Cow<'_, V>, Wrong>> + '_ {
+        (0..self.n).map(|i| self.column.read(i))
+    }
+
+    /// The first row whose value is an error.
+    fn first_error(&self) -> Option<(usize, Wrong)> {
+        self.column.err.as_ref()?;
+        self.iter().enumerate().find_map(|(i, v)| v.err().map(|e| (i, e)))
+    }
+
+    /// `f` of each row, asked once for each value that is held once; the first row it fails for, and why.
+    pub(in super::super) fn each<T: Copy>(
+        &self,
+        mut f: impl FnMut(&V) -> Result<T, Fail>,
+    ) -> Result<Vec<T>, (usize, Fail)> {
+        if self.column.err.is_none()
+            && let Data::Coded(dict, codes) = &self.column.data
+        {
+            let mut known: Vec<Option<T>> = vec![None; dict.len()];
+            let rows = codes.iter().enumerate().take(self.n).map(|(i, code)| {
+                if let Some(Some(t)) = known.get(*code as usize) {
+                    return Ok(*t);
+                }
+                let t = f(&dict.get(*code)).map_err(|e| (i, e))?;
+                if let Some(k) = known.get_mut(*code as usize) {
+                    *k = Some(t);
+                }
+                Ok(t)
+            });
+            return rows.collect();
+        }
+        let rows = self.iter().enumerate();
+        rows.map(|(i, v)| {
+            v.map_err(|e| Fail::clone(&e))
+                .and_then(|v| f(&v))
+                .map_err(|e| (i, e))
+        })
+        .collect()
+    }
+
+    /// The values as a stored column holds them, equal texts spelled one way (`keys`); the first row that
+    /// has none, and why. What the column takes as it grows is reserved in `pool`: one nearly all different holds
+    /// some fifty bytes a row.
+    pub(in super::super) fn into_coded(
+        self,
+        keys: &TextStorage,
+        pool: &'static bicraft_mem::Pool,
+    ) -> Result<CodedColumn, String> {
+        let said = |row: usize, f: Fail| format!("row {}: {}", row.saturating_add(1), f.told());
+        if let Some((row, e)) = self.first_error() {
+            return Err(said(row, Fail::clone(&e)));
+        }
+        let mut held = pool.empty(bicraft_mem::Class::Io);
+        let rows = self.n;
+        let mut hold = |bytes: usize| -> Result<(), String> {
+            let more = bytes.saturating_sub(held.bytes());
+            held.grow(more, None, &mut |_| 0).map_err(|e| {
+                let bytes = bicraft_mem::size_text(bytes);
+                format!("its {rows} values need about {bytes} of memory, {e}")
+            })?;
+            // (beside the columns it is made from, which are not counted here)
+            bicraft_mem::fits_in_fact(bytes / 2)
+                .map_err(|e| format!("its {rows} values do not fit in memory: {e}"))
+        };
+        // (whether equal values may be spelled apart, or whole numbers held as decimal ones)
+        let mut mixed = false;
+        let mut made = match self.column.data {
+            Data::Coded(dict, codes) => {
+                hold(
+                    dict.len()
+                        .saturating_mul(size_of::<CellValue>().saturating_mul(2)),
+                )?;
+                mixed = true;
+                // the values in the order the rows meet them
+                let mut places: Vec<u32> = vec![u32::MAX; dict.len()];
+                let mut met: Vec<CellValue> = Vec::new();
+                let mut codes = Arc::try_unwrap(codes).unwrap_or_else(|held| held.to_vec());
+                codes.truncate(self.n);
+                for (row, code) in codes.iter_mut().enumerate() {
+                    let Some(place) = places.get_mut(*code as usize) else {
+                        *code = 0;
+                        continue;
+                    };
+                    if *place == u32::MAX {
+                        *place = match dict.get(*code).stored().map_err(|f| said(row, f))? {
+                            CellValue::Null => 0,
+                            v => {
+                                met.push(v);
+                                u32::try_from(met.len()).map_err(|_| "too many values".to_string())?
+                            }
+                        };
+                    }
+                    *code = *place;
+                }
+                CodedColumn::from_codes(met, codes).map_err(|e| e.to_string())?
+            }
+            data => {
+                let column = Column::of(data);
+                let mut out = CodedColumn::with_capacity(self.n);
+                for row in 0..self.n {
+                    // (its lists double: twice what they are, before they do)
+                    if row % HOLD_EVERY == 0 && pool.limit().is_some() {
+                        hold(out.heap_bytes().saturating_mul(2))?;
+                    }
+                    let v = column.get(row).stored().map_err(|f| said(row, f))?;
+                    mixed |= matches!(v, CellValue::Text(_) | CellValue::Int(_));
+                    out.push(v).map_err(|e| e.to_string())?;
+                }
+                out
+            }
+        };
+        if !mixed {
+            made.shrink_to_fit();
+            return Ok(made);
+        }
+        hold(made.heap_bytes().saturating_mul(3))?;
+        made.map_distinct(|d| {
+            let mut d = d.to_vec();
+            let texts = d.iter_mut().filter_map(|v| match v {
+                CellValue::Text(t) => Some(t),
+                _ => None,
+            });
+            super::super::spell_once(texts, keys);
+            whole::one_kind(&mut d);
+            d
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
+impl Engine<'_, '_> {
+    /// `f`, where questions are evaluated by blocks; what is noted of types is noted again by whoever comes next.
+    fn planned_alone<R>(&mut self, f: impl FnOnce(&mut Self) -> Out<R>) -> Option<Result<R, Fail>> {
+        if !on() || self.store.is_none() {
+            return None;
+        }
+        let from = std::time::Instant::now();
+        let (types, defined) = (self.type_tables.len(), self.type_defined);
+        let outer = self.outer.child();
+        let r = self.in_time(f);
+        self.type_tables.truncate(types);
+        self.type_defined = defined;
+        self.measure_types.clear();
+        self.var_types.clear();
+        self.outer = outer;
+        match r {
+            Ok(r) => {
+                self.entered.left(None);
+                told(None, from);
+                Some(Ok(r))
+            }
+            Err(stop) => Some(Err(self.stopped(stop, from))),
+        }
+    }
+
+    /// The table `e` without a filter.
+    pub(in super::super) fn table_by_plan(&mut self, e: &Expr) -> Option<Result<Tab, Fail>> {
+        let made = self.planned_alone(|eng| match eng.answered(&[], &[Asked::table(e)])? {
+            Ok(mut made) => match made.pop() {
+                Some(made) => Ok(made.map(|m| m.tab)),
+                None => refuse("a table without rows"),
+            },
+            Err((_, f)) => Ok(Err(f)),
+        });
+        made.map(|r| r.and_then(|t| t))
+    }
+
+    /// The value of `e` in each of the rows `rows` of the table `t` (`None`: in every one), nothing filtering.
+    pub(in super::super) fn rows_by_plan(
+        &mut self,
+        t: TabId,
+        e: &Expr,
+        rows: Option<&[u32]>,
+    ) -> Option<Result<RowValues, Fail>> {
+        self.planned_alone(|eng| {
+            let n = match rows {
+                Some(rows) => rows.len(),
+                None => eng.rows(t)?,
+            };
+            let rows = rows.map(|r| Arc::new(r.to_vec()));
+            let made = eng.columns(
+                |p| Ok(vec![p.in_rows_of(t, e)?]),
+                |run, top, xs| match xs.as_slice() {
+                    [(own, x)] => Ok(vec![run.in_rows_of(t, (n, rows), *own, x, top)?]),
+                    _ => refuse("an expression that is not there"),
+                },
+            )?;
+            let column = made.into_iter().next();
+            let column = column.unwrap_or_else(|| Column::constant(V::Blank));
+            Ok(RowValues { column, n })
+        })
+    }
+
+    /// The values of `items` in the cells `combos` of the columns `groups`, under `base`.
+    pub(in super::super) fn cells_by_plan(
+        &mut self,
+        items: &[Item],
+        base: &FCtx,
+        groups: &[ColId],
+        combos: &Combos,
+    ) -> Option<Result<Vec<Values>, Fail>> {
+        self.planned_alone(|eng| {
+            let made = eng.columns(
+                |p| items.iter().map(|i| Ok((0, p.item(i)?))).collect(),
+                |run, top, xs| {
+                    let xs: Vec<&X> = xs.iter().map(|(_, x)| x).collect();
+                    run.in_cells(&xs, base.child(), groups, combos, top)
+                },
+            )?;
+            Ok(made.iter().map(|c| values(c, combos.len())).collect())
+        })
+    }
+
+    /// The value of `e` in the row of `t` that the rows of other tables without a match lead to: blank in every column.
+    pub(in super::super) fn blank_row_by_plan(&mut self, t: TabId, e: &Expr) -> Option<Result<V, Fail>> {
+        let made = self.planned_alone(|eng| {
+            let cols: Vec<TCol> = eng.value_cols(t).into_iter().map(TCol::of).collect();
+            let rel = run::Rel {
+                n: 1,
+                cols: cols.iter().map(|_| Column::constant(V::Blank)).collect(),
+                model: None,
+            };
+            let made = eng.columns(
+                |p| {
+                    let (own, xs) = p.in_rows_with(&cols, &[e])?;
+                    Ok(xs.into_iter().map(|x| (own, x)).collect())
+                },
+                |run, top, xs| {
+                    let own = xs.first().map_or(0, |(own, _)| *own);
+                    let xs: Vec<X> = xs.into_iter().map(|(_, x)| x).collect();
+                    run.in_rows_given(rel, own, &xs, top)
+                },
+            )?;
+            Ok(made.first().map_or_else(Vec::new, |c| values(c, 1)))
+        })?;
+        let first = |v: Values| v.into_iter().next().unwrap_or(Ok(V::Blank));
+        Some(made.and_then(|v| first(v).map_err(|e| Fail::clone(&e))))
+    }
+
+    /// The value of `e` in rows of one column, `name`, whose values are `of`, nothing filtering.
+    pub(in super::super) fn values_by_plan(
+        &mut self,
+        e: &Expr,
+        name: &str,
+        of: Vec<V>,
+    ) -> Option<Result<Values, Fail>> {
+        self.planned_alone(|eng| {
+            let n = of.len();
+            let cols = [TCol::named(name, None)];
+            let rel = run::Rel {
+                n,
+                cols: vec![Column::of(super::cols::Data::Vals(Arc::new(of)))],
+                model: None,
+            };
+            let made = eng.columns(
+                |p| {
+                    let (own, xs) = p.in_rows_with(&cols, &[e])?;
+                    Ok(xs.into_iter().map(|x| (own, x)).collect())
+                },
+                |run, top, xs| {
+                    let own = xs.first().map_or(0, |(own, _)| *own);
+                    let xs: Vec<X> = xs.into_iter().map(|(_, x)| x).collect();
+                    run.in_rows_given(rel, own, &xs, top)
+                },
+            )?;
+            Ok(made.first().map_or_else(Vec::new, |c| values(c, n)))
+        })
+    }
+
+    /// The value of `e`, a part of an expression over rows that reads none of them, once for all: by the plan by blocks
+    /// where it is on.
+    #[track_caller]
+    pub(in super::super) fn value_once(&mut self, e: &Expr, s: &Scope) -> Result<V, Fail> {
+        let made = self.inside_another(s, |eng| {
+            let made = eng.columns_in(
+                s,
+                |p| Ok(vec![(0, p.alone_value(e)?)]),
+                |run, at, xs| xs.iter().map(|(_, x)| run.column_of(x, at)).collect(),
+            )?;
+            let first = |c: &Column| c.read(0).map(std::borrow::Cow::into_owned);
+            Ok(made.first().map_or(Ok(V::Blank), first))
+        });
+        match made {
+            Some(made) => made?.map_err(|e| Fail::clone(&e)),
+            None => self.scalar(e, s),
+        }
+    }
+
+    /// The value of `e` in each of the rows `rows` of `t` under the scope `s`, for a part of an expression over them;
+    /// `None`: the plan by blocks is off, or leaves it.
+    pub(in super::super) fn part_by_plan(
+        &mut self,
+        t: TabId,
+        rows: &[u32],
+        e: &Expr,
+        s: &Scope,
+    ) -> Option<Result<Values, Fail>> {
+        self.inside_another(s, |eng| {
+            let n = rows.len();
+            let rows = Arc::new(rows.to_vec());
+            let made = eng.columns_in(
+                s,
+                |p| Ok(vec![p.in_rows_of(t, e)?]),
+                |run, at, xs| match xs.as_slice() {
+                    [(own, x)] => Ok(vec![run.in_rows_of(t, (n, Some(rows)), *own, x, at)?]),
+                    _ => refuse("an expression that is not there"),
+                },
+            )?;
+            Ok(made.first().map_or_else(Vec::new, |c| values(c, n)))
+        })
+    }
+
+    /// [`Engine::part_by_plan`], or the evaluator where the plan leaves it: the values, or the first error among them.
+    #[track_caller]
+    pub(in super::super) fn values_there(
+        &mut self,
+        t: TabId,
+        rows: Vec<u32>,
+        e: &Expr,
+        s: &Scope,
+    ) -> Result<Vec<V>, Fail> {
+        match self.part_by_plan(t, &rows, e, s) {
+            Some(made) => made?
+                .into_iter()
+                .map(|v| v.map_err(|e| Fail::clone(&e)))
+                .collect(),
+            None => self.each_row(&Tab::rows_of(t, rows), e, s),
+        }
+    }
+
+    /// `f`, a question of its own within another: what is noted for that one stays. `None`: rows are around, the plan by
+    /// blocks is off, or it leaves it.
+    fn inside_another<R>(
+        &mut self,
+        s: &Scope,
+        f: impl FnOnce(&mut Self) -> Out<R>,
+    ) -> Option<Result<R, Fail>> {
+        if !on() || self.store.is_none() || !s.rc.is_empty() {
+            return None;
+        }
+        let noted = (self.type_tables.clone(), self.type_defined);
+        let types = (
+            std::mem::take(&mut self.measure_types),
+            std::mem::take(&mut self.var_types),
+        );
+        let outer = self.outer.child();
+        let r = f(self);
+        (self.type_tables, self.type_defined) = noted;
+        (self.measure_types, self.var_types) = types;
+        self.outer = outer;
+        match r {
+            Ok(r) => Some(Ok(r)),
+            Err(Stop::Failed(f)) => Some(Err(f)),
+            Err(Stop::Refused(why)) => {
+                self.entered.left(Some(why));
+                Some(Err(Fail::Unsupported(why.to_string())))
+            }
+        }
+    }
+
+    /// Expressions translated by `plan`, each with the rows it is over, and computed by `compute`.
+    fn columns(
+        &mut self,
+        plan: impl FnOnce(&mut Planner<'_, '_, '_>) -> Out<Vec<(usize, X)>>,
+        compute: impl FnOnce(&mut run::Run<'_, '_, '_>, &Rc<run::Frame>, Vec<(usize, X)>) -> Out<Vec<Column>>,
+    ) -> Out<Vec<Column>> {
+        let (fc, env) = (FCtx::default(), Env::new());
+        let nothing = Scope {
+            fc: &fc,
+            rc: &[],
+            env: &env,
+            depth: 0,
+            mdepth: 0,
+        };
+        self.columns_in(&nothing, plan, compute)
+    }
+
+    /// [`Engine::columns`] under the filters and the variables of `s`.
+    fn columns_in(
+        &mut self,
+        s: &Scope,
+        plan: impl FnOnce(&mut Planner<'_, '_, '_>) -> Out<Vec<(usize, X)>>,
+        compute: impl FnOnce(&mut run::Run<'_, '_, '_>, &Rc<run::Frame>, Vec<(usize, X)>) -> Out<Vec<Column>>,
+    ) -> Out<Vec<Column>> {
+        let known = self.known();
+        let mut planner = Planner::new(self, known.clone(), s.env.clone());
+        let tables = planner.take_vars(s.env)?;
+        let xs = plan(&mut planner)?;
+        let items = planner.finish()?;
+        let iterated = (std::mem::take(&mut planner.iterated), planner.goes_back);
+        let slots = planner.made_of();
+        let mut run = run::Run::new(self, known, s.env.clone(), slots, Rc::new(items), iterated);
+        xs.iter().try_for_each(|(_, x)| run.foresee_value(x))?;
+        let top = run.top();
+        for (slot, bound) in tables {
+            run.define(slot, bound, false, &top)?;
+        }
+        let at = run.under_filters(s.fc);
+        compute(&mut run, &at, xs)
+    }
+}
+
+/// The `n` values of a column.
+pub(super) fn values(c: &Column, n: usize) -> Values {
+    let part = |t: usize| -> Values {
+        let from = t.saturating_mul(TASK.get());
+        (from..from.saturating_add(TASK.get()).min(n))
+            .map(|i| c.read(i).map(std::borrow::Cow::into_owned))
+            .collect()
+    };
+    let tasks = n.div_ceil(TASK.get());
+    let made = match tasks > 1 {
+        true => bicraft_scan::pool::map(tasks, part),
+        false => None,
+    };
+    let Some(parts) = made else {
+        return (0..tasks).flat_map(part).collect();
+    };
+    let mut all = Vec::with_capacity(n);
+    parts.into_iter().for_each(|p| all.extend(p));
+    all
+}

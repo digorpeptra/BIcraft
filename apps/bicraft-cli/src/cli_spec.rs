@@ -437,7 +437,7 @@ pub(crate) const SUBS: &[Sub] = &[
            [--ui html|egui] [--control] [--control-file FILE] [--font-dir DIR]...",
         ],
         "The desktop app's UI in the browser at /app/, read again when the file changes (docs/webui.md). \
-         --ui html: the HTML page it replaced, for this version only; --control: the UI control channel \
+         --ui html: the HTML page it replaced, removed in a later version; --control: the UI control channel \
          relayed to that page, its token in an owner-only file.",
         "bicraft-cli view sales.pbip --port 8080",
     ),

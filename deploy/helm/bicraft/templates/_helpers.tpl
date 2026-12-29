@@ -73,11 +73,11 @@ bicraft.dev/workspace: {{ .Values.workspace.id | quote }}
 {{- printf "%s-auth" (include "bicraft.fullname" .) -}}
 {{- end -}}
 
-{{/* The pod memory limit in MiB: BICRAFT_MEMORY_LIMIT + 64 MiB (docs/beyond-ram.md, lot 5). */}}
+{{/* The pod memory limit in MiB: BICRAFT_MEMORY_LIMIT, half of it and 256 MiB (docs/beyond-ram.md). */}}
 {{- define "bicraft.podMemoryMiB" -}}
 {{- $limit := int .Values.model.memoryLimitMiB -}}
 {{- if gt $limit 0 -}}
-{{- add $limit 64 -}}
+{{- add $limit (div $limit 2) 256 -}}
 {{- else -}}
 {{- 0 -}}
 {{- end -}}

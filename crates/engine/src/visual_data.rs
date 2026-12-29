@@ -71,6 +71,7 @@ pub(crate) fn check(s: &Session, r: &Report, evaluate: bool) -> Found {
         main: false,
         only: &HashSet::new(),
         shown_page: false,
+        last: None,
     };
     // (a visual without its data was not reached)
     let mut data = preview::report_data(s, r, shown.pages, shown.visuals_per_page, &limits, pause);

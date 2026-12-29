@@ -1049,6 +1049,7 @@ name = "bicraft-env"
 version = "0.15.2"
 dependencies = [
  "base64 0.22.1",
+ "crc32fast",
  "icu_normalizer",
  "icu_properties",
  "rustls",
@@ -1210,6 +1211,8 @@ name = "bicraft-mem"
 version = "0.15.2"
 dependencies = [
  "memory-stats",
+ "sysinfo",
+ "winsafe",
 ]
 
 [[package]]
@@ -1349,6 +1352,7 @@ dependencies = [
  "bicraft-env",
  "bicraft-layout",
  "bicraft-locale",
+ "bicraft-mem",
  "bicraft-metadata",
  "bicraft-model",
  "bicraft-opc",
@@ -1752,6 +1756,7 @@ name = "bicraft-xpress9"
 version = "0.15.2"
 dependencies = [
  "bicraft-env",
+ "crc32fast",
  "thiserror 2.0.21",
 ]
 
@@ -3843,6 +3848,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntapi"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3b335231dfd352ffb0f8017f3b6027a4917f7df785ea2143d8af2adc66980ae"
+dependencies = [
+ "winapi",
+]
+
+[[package]]
 name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4072,6 +4086,16 @@ dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
  "objc2 0.6.5",
+ "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-io-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
+dependencies = [
+ "libc",
  "objc2-core-foundation",
 ]
 
@@ -5808,6 +5832,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sysinfo"
+version = "0.39.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2071df9448915b71c4fe6d25deaf1c22f12bd234f01540b77312bb8e41361e6"
+dependencies = [
+ "libc",
+ "memchr",
+ "ntapi",
+ "objc2-core-foundation",
+ "objc2-io-kit",
+ "windows",
+]
+
+[[package]]
 name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7044,6 +7082,12 @@ dependencies = [
  "toml",
  "version_check",
 ]
+
+[[package]]
+name = "winsafe"
+version = "0.0.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ef0ffc427f045c0cc9ebffd6f4f91153dcd2a1547b5c3c29ee3f541e16e95c6"
 
 [[package]]
 name = "wl-clipboard-rs"

@@ -451,6 +451,7 @@ fn a_visual_over_a_table_larger_than_the_row_cap_draws_its_values() {
 /// the Performance analyzer names the path, scanned once for all the cells of a table.
 #[test]
 fn margins_of_visuals_come_from_grouped_sums_shared_by_their_cells() {
+    let _evaluator = crate::preview::by_evaluator();
     let build = || {
         let mut s = model(500);
         run(
@@ -563,6 +564,7 @@ fn ids_of(n: usize) -> (Session, String) {
 /// gives the values, over it the reason names the cap instead of showing anything else.
 #[test]
 fn the_row_cap_applies_only_to_the_row_by_row_fallback() {
+    let _evaluator = crate::preview::by_evaluator();
     let (s, v) = ids();
     let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
     assert_eq!(d["status"], "ok", "{d}");
@@ -586,6 +588,7 @@ fn the_row_cap_applies_only_to_the_row_by_row_fallback() {
 /// the groups it makes instead: over that cap the reason names it.
 #[test]
 fn the_row_by_row_fallback_caps_its_groups() {
+    let _evaluator = crate::preview::by_evaluator();
     let (s, v) = ids_of(60_000);
     super::set_cells_off(true);
     super::set_first_rows(Some(false));
@@ -632,6 +635,7 @@ fn the_time_cap_does_not_count_loading_the_data() {
 /// visual over the cap draws when the limit admits its groups, and names the limit when not.
 #[test]
 fn under_a_memory_limit_the_fallback_makes_the_groups_it_admits() {
+    let _evaluator = crate::preview::by_evaluator();
     let roomy: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
     roomy.set_limit(Some(4 << 30));
     let (s, v) = ids_of(60_000);
@@ -661,6 +665,8 @@ fn under_a_memory_limit_the_fallback_makes_the_groups_it_admits() {
         "{reason}"
     );
 
+    // (the table that session holds counts against the limit)
+    drop(s);
     // and its values computed over all its rows at once; its first rows alone are admitted
     tight.set_limit(Some(8 << 20));
     for first in [false, true] {
@@ -709,6 +715,7 @@ fn first_of_the_same(whole: &Value, first: &Value) -> bool {
 /// one it says it passes), in the snapshot and in each window.
 #[test]
 fn the_first_rows_of_a_table_are_those_of_its_whole_result() {
+    let _evaluator = crate::preview::by_evaluator();
     let tables: [&[&str]; 9] = [
         &["Sales[Id]"],
         &["Sales[Region]", "Sales[Day]", "Sales[Product]"],
@@ -935,6 +942,7 @@ fn a_whole_result_kept_as_columns_gives_the_same_windows() {
 /// export writes, in its order and with its total row, and scrolls through them.
 #[test]
 fn a_detail_table_past_the_caps_shows_its_first_rows() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = model(60_000);
     let page = s
         .report
@@ -1017,5 +1025,71 @@ fn a_detail_table_past_the_caps_shows_its_first_rows() {
             }
         }
         super::set_cells_off(false);
+    }
+}
+
+/// A table of more rows than the evaluators hold is shown when a column read from a file has blanks, which have
+/// a code of their own beside that of no value: its rows are in order, each once.
+#[test]
+fn a_detail_table_with_blanks_from_a_file_shows_its_first_rows() {
+    let dir = TempDir::new("first-rows-blanks");
+    let n = 60_000u32;
+    let lines = (1..=n).map(|i| match i % 3 {
+        0 => format!("{i},\n"),
+        _ => format!("{i},{}\n", i * 7_919 % 60_013),
+    });
+    let csv = dir.path().join("t.csv");
+    std::fs::write(&csv, format!("Id,Seconds\n{}", lines.collect::<String>())).unwrap();
+    let m = format!(
+        "let Source = Csv.Document(File.Contents(\"{}\"), [Delimiter = \",\"]), \
+         Headers = Table.PromoteHeaders(Source), \
+         Typed = Table.TransformColumnTypes(Headers, {{{{\"Id\", Int64.Type}}, {{\"Seconds\", Int64.Type}}}}) in Typed",
+        csv.to_string_lossy().replace('\\', "/")
+    );
+    let file = dir.path().join("t.pbix");
+    let root = dir.path().to_string_lossy().into_owned();
+    let mut s = crate::Session::new();
+    run(&mut s, "model.new", json!({"name": "Blanks", "culture": "en-US"}));
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Calls", "m": m, "data_root": root.clone()}),
+    );
+    run(&mut s, "report.new", json!({}));
+    run(
+        &mut s,
+        "file.save_as",
+        json!({"path": file.to_string_lossy(), "data_root": root}),
+    );
+    run(&mut s, "file.open", json!({"path": file.to_string_lossy()}));
+    let page = s.report.as_ref().map(|r| r.pages[0].name.clone()).unwrap();
+    run(
+        &mut s,
+        "page.rename",
+        json!({"page": page, "display_name": "Main"}),
+    );
+    let v = add(
+        &mut s,
+        "Main",
+        "tableEx",
+        json!([{"role": "Values", "field": "Calls[Seconds]"}, {"role": "Values", "field": "Calls[Id]"}]),
+    );
+    super::set_cells_off(true);
+    let windows: Vec<Value> = [0, 4_990].map(|from| window(&mut s, &v, from, 20)).into();
+    super::set_cells_off(false);
+    for (w, from) in windows.iter().zip([0u64, 4_990]) {
+        assert_eq!(w["status"], "ok", "from {from}: {}", w["reason"]);
+        let ids: Vec<u64> = w["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                assert!(r[0].is_null(), "{r}");
+                r[1].as_u64().unwrap()
+            })
+            .collect();
+        // (one row in three is blank, and the blanks come first)
+        let want: Vec<u64> = (from + 1..=from + 20).map(|k| k * 3).collect();
+        assert_eq!(ids, want, "from {from}");
     }
 }

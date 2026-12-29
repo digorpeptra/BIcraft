@@ -24,6 +24,7 @@
 //!
 //! The reference evaluator (no column store) keeps neither, and is what the tests compare with.
 
+use bicraft_env::seams::Seam;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
@@ -42,10 +43,10 @@ const MAX_DEPTH: usize = 64;
 
 /// Rows per distinct value of the condition's columns from which the condition is evaluated once
 /// per combination of them instead ([`Engine::filter_by_codes`]).
-const MANY_ROWS: usize = 64;
+const MANY_ROWS: Seam = Seam::new("once::MANY_ROWS", 64);
 
 /// Rows per task of [`select`].
-const CHUNK: usize = 1 << 16;
+const CHUNK: Seam = Seam::new("once::CHUNK", 1 << 16);
 
 /// A part's value.
 #[derive(Debug)]
@@ -394,6 +395,18 @@ impl Engine<'_, '_> {
         r.map(Some)
     }
 
+    /// The value of `e`, which reads no row ([`Engine::reads_no_row`]), evaluated once for all the rows of
+    /// an expression.
+    pub(super) fn once_for_all(&mut self, e: &Expr, s: &Scope) -> Result<V, Fail> {
+        if !matches!(
+            e,
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. }
+        ) {
+            hit(0);
+        }
+        self.value_once(e, s)
+    }
+
     /// Runs `f`, which evaluates `e` once for the rows `tab` of a condition: `ALLSELECTED` in it
     /// restores what they do ([`Engine::each_with`]).
     fn for_rows<R>(
@@ -690,7 +703,7 @@ impl Engine<'_, '_> {
         for c in cols {
             combos = combos.saturating_mul(self.col(c)?.values.len());
         }
-        if combos.saturating_mul(MANY_ROWS) < rows.len() {
+        if combos.saturating_mul(MANY_ROWS.get()) < rows.len() {
             return Ok(None);
         }
         let Some(kept) = self.rows_where(&cond, rows, None, s)? else {
@@ -946,7 +959,7 @@ impl Engine<'_, '_> {
             // with `v`, so do all
             let kind = |v: &V| match v {
                 V::Blank => 0u8,
-                V::Num(_) | V::Whole(_) | V::Cur(_) | V::Date(_) => 1,
+                V::Num(_) | V::Whole(_) | V::Cur(_) | V::Large(_) | V::Date(_) => 1,
                 V::Text(_) => 2,
                 V::Bool(_) => 3,
             };
@@ -979,10 +992,10 @@ impl Engine<'_, '_> {
 
 /// `keep(i)` for each of `0..n`, on the worker pool for many.
 fn select(n: usize, keep: impl Fn(usize) -> bool + Sync) -> Option<Vec<bool>> {
-    let tasks = n.div_ceil(CHUNK);
+    let tasks = n.div_ceil(CHUNK.get());
     let chunk = |k: usize| -> Vec<bool> {
-        let lo = k.saturating_mul(CHUNK);
-        (lo..lo.saturating_add(CHUNK).min(n)).map(&keep).collect()
+        let lo = k.saturating_mul(CHUNK.get());
+        (lo..lo.saturating_add(CHUNK.get()).min(n)).map(&keep).collect()
     };
     if tasks <= 1 {
         return Some(chunk(0));

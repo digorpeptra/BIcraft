@@ -16,6 +16,7 @@
 //! - `OFFSET`, `INDEX`, `WINDOW` and `ROWNUMBER` need a total order: when the order keys do not
 //!   tell the rows of a partition apart, the fewest relation columns that do are appended
 //!   (ascending), else `MATCHBY` columns; rows that nothing tells apart are an error.
+//! - `MATCHBY` with `PARTITIONBY` tells every row of the relation apart, or the call is an error.
 //! - The current row is found from the outer value of each of its key columns: the relation's
 //!   columns (`OFFSET`, `WINDOW` with a relative bound), the `ORDERBY`/`PARTITIONBY`/`MATCHBY`
 //!   columns (`RANK`, `ROWNUMBER`), the `PARTITIONBY` columns only (`INDEX`, `WINDOW` with two
@@ -50,6 +51,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
@@ -58,15 +60,21 @@ use bicraft_vertipaq::system::TextStorage;
 
 use super::super::Fail;
 use super::super::store::Key;
+use super::storage::rowlist::page::BlankPlace;
 use super::tables::sort_cmp;
 use super::tuples::Tuples;
 use super::{
-    Bind, ColId, Engine, Env, Narrowed, RowB, Scope, TCol, Tab, V, arg, dax_error, keyword, need, num,
-    subset, unsupported,
+    Bind, ColId, Engine, Env, Narrowed, RowB, Scope, TCol, Tab, V, arg, dax_error, keyword, lineage_at, need,
+    num, subset, unsupported,
 };
 
+#[path = "preview_eval_among.rs"]
+pub(super) mod among;
+#[path = "preview_eval_arranged.rs"]
+pub(super) mod arranged;
+
 /// The environment name `CURRENTGROUP()` reads (not a name DAX can spell).
-const CURRENT_GROUP: &str = "\u{1}currentgroup";
+pub(super) const CURRENT_GROUP: &str = "\u{1}currentgroup";
 /// Most rows a natural join builds.
 const MAX_JOIN_ROWS: usize = 2_000_000;
 /// Widest relation whose pairs of columns are tried as tie-breakers.
@@ -106,7 +114,7 @@ pub(super) fn handles_scalar(up: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Blanks {
+pub(super) enum Blanks {
     Default,
     First,
     Last,
@@ -149,6 +157,7 @@ fn order_cmp(lang: TextOrder, a: &V, b: &V, desc: bool, blanks: Blanks) -> Order
                     let before = match other {
                         V::Num(x) | V::Date(x) => *x >= 0.0,
                         V::Cur(n) | V::Whole(n) => *n >= 0,
+                        V::Large(n) => **n >= 0,
                         _ => true,
                     };
                     before != desc
@@ -163,20 +172,20 @@ fn order_cmp(lang: TextOrder, a: &V, b: &V, desc: bool, blanks: Blanks) -> Order
 }
 
 /// One `ORDERBY` expression.
-struct OrderKey<'e> {
-    expr: &'e Expr,
-    desc: bool,
-    blanks: Option<Blanks>,
+pub(super) struct OrderKey<'e> {
+    pub(super) expr: &'e Expr,
+    pub(super) desc: bool,
+    pub(super) blanks: Option<Blanks>,
 }
 
 /// The arguments of a window function after its leading scalars, told apart by shape.
-struct Clauses<'e> {
-    relation: Option<&'e Expr>,
-    order: Vec<OrderKey<'e>>,
-    blanks: Blanks,
-    partition: Vec<&'e Expr>,
-    matchby: Vec<&'e Expr>,
-    dense: bool,
+pub(super) struct Clauses<'e> {
+    pub(super) relation: Option<&'e Expr>,
+    pub(super) order: Vec<OrderKey<'e>>,
+    pub(super) blanks: Blanks,
+    pub(super) partition: Vec<&'e Expr>,
+    pub(super) matchby: Vec<&'e Expr>,
+    pub(super) dense: bool,
 }
 
 /// Which columns identify the current row.
@@ -190,7 +199,7 @@ enum KeysOf {
     Partition,
 }
 
-/// A relation sorted into partitions.
+/// A relation sorted into partitions, for one row.
 struct Sorted {
     tab: Tab,
     /// Partitions, each its rows (positions in `tab`) in order.
@@ -204,6 +213,112 @@ struct Sorted {
     lang: TextOrder,
     /// The rows that are current rows.
     current: Vec<usize>,
+    /// The relation's columns that tell apart the rows equal in the order asked for.
+    tie: Vec<usize>,
+}
+
+/// The clauses of a window function, their values in each row of its relation.
+struct Written {
+    part: Vec<ClauseCol>,
+    /// None: the relation's columns, in turn.
+    order: Vec<ClauseCol>,
+    dirs: Vec<(bool, Blanks)>,
+    matchby: Vec<ClauseCol>,
+    blanks: Blanks,
+}
+
+/// Why a window function has no current row: no column of its relation is one of the model, so nothing says which of its rows
+/// that is. Power BI Desktop 2.161.851.0 refuses `ROWNUMBER` there, as `OFFSET`.
+pub(super) fn no_current_row(f: &str) -> String {
+    format!("{f}(): every column of the relation was added by a table function")
+}
+
+/// The rows, of `n`, that have the values `bound` says in each column.
+fn current_of(
+    n: usize,
+    bound: &[(impl std::borrow::Borrow<Vec<V>>, Outer)],
+    text_keys: &TextStorage,
+) -> Vec<usize> {
+    let holds = |r: &usize| {
+        bound.iter().all(|(v, o)| {
+            let k = v.borrow().get(*r).and_then(|v| v.stored_key(text_keys));
+            match o {
+                Ok(x) => k == *x,
+                Err(set) => set.contains(&k),
+            }
+        })
+    };
+    (0..n).filter(holds).collect()
+}
+
+/// The rank (`Some(true)`: dense) or the number of the rows `current` of `w`; blank where they disagree, on a total row.
+fn placed_at(w: &Sorted, current: &[usize], rank: Option<bool>) -> V {
+    let mut found: Option<usize> = None;
+    for r in current {
+        let Some((p, pos)) = w.at.get(*r).copied() else {
+            continue;
+        };
+        let v = match rank {
+            Some(dense) => {
+                let Some(rows) = w.parts.get(p) else { continue };
+                rank_at(w, rows, pos, dense)
+            }
+            None => pos.saturating_add(1),
+        };
+        match found {
+            None => found = Some(v),
+            Some(x) if x != v => return V::Blank,
+            Some(_) => {}
+        }
+    }
+    found.map_or(V::Blank, |x| V::Num(x as f64))
+}
+
+/// A relation sorted into partitions, and its current rows: made for this row by the general evaluator,
+/// or kept for every row that sees the same (`preview_eval_arranged.rs`).
+enum Placed {
+    Each(Sorted),
+    Once(Rc<arranged::Arranged>, Vec<usize>),
+}
+
+impl Placed {
+    fn tab(&self) -> &Tab {
+        match self {
+            Placed::Each(w) => &w.tab,
+            Placed::Once(w, _) => &w.tab,
+        }
+    }
+
+    fn current(&self) -> &[usize] {
+        match self {
+            Placed::Each(w) => &w.current,
+            Placed::Once(_, current) => current,
+        }
+    }
+
+    /// The partition of row `r` and its position there.
+    fn at(&self, r: usize) -> Option<(usize, usize)> {
+        match self {
+            Placed::Each(w) => w.at.get(r).copied(),
+            Placed::Once(w, _) => w.at(r),
+        }
+    }
+
+    /// The rows of partition `p`.
+    fn len(&self, p: usize) -> usize {
+        match self {
+            Placed::Each(w) => w.parts.get(p).map_or(0, Vec::len),
+            Placed::Once(w, _) => w.part(p).len(),
+        }
+    }
+
+    /// The row at position `i` of partition `p`.
+    fn row(&self, p: usize, i: usize) -> Option<usize> {
+        match self {
+            Placed::Each(w) => w.parts.get(p)?.get(i).copied(),
+            Placed::Once(w, _) => w.part(p).get(i).map(|r| *r as usize),
+        }
+    }
 }
 
 /// A column two joined tables have in common.
@@ -228,6 +343,8 @@ impl Common {
 type RowKey = Vec<Option<Key>>;
 /// The outer value of a key column (as a key), or the values it may take when it is free.
 type Outer = Result<Option<Key>, HashSet<Option<Key>>>;
+/// The columns that tell a current row, with their values in each row.
+type Tellers = Vec<(ColId, Vec<V>)>;
 /// A join side: its columns, its rows, and the columns its rows reach (with their values).
 type Side = (Vec<TCol>, Tuples, Vec<(ColId, Vec<V>)>);
 
@@ -235,6 +352,54 @@ type Side = (Vec<TCol>, Tuples, Vec<(ColId, Vec<V>)>);
 struct ClauseCol {
     vals: Vec<V>,
     lin: Option<ColId>,
+}
+
+/// How deep the calls of an expression are followed.
+const MAX_NESTED: usize = 256;
+
+/// Whether `text`, or `e` that it was parsed to, asks for `ALLSELECTED`: by its name, or by a window function without a relation,
+/// which is then `ALLSELECTED` of the columns of its clauses (https://learn.microsoft.com/dax/window-function-dax).
+pub(super) fn goes_back(text: &str, e: impl FnOnce() -> Vec<Expr>) -> bool {
+    let up = text.to_ascii_uppercase();
+    let windows = ["OFFSET", "INDEX", "WINDOW", "RANK", "ROWNUMBER"];
+    up.contains("ALLSELECTED")
+        || windows.iter().any(|w| up.contains(w)) && e().iter().any(|e| relation_left_out(e, 0))
+}
+
+/// Whether `e` calls a window function without its relation.
+fn relation_left_out(e: &Expr, depth: usize) -> bool {
+    let own = match e {
+        Expr::Call { name, args, .. } => no_relation(&name.to_ascii_uppercase(), args),
+        _ => false,
+    };
+    let d = depth.saturating_add(1);
+    own || depth > MAX_NESTED
+        || super::once::inside(e)
+            .into_iter()
+            .any(|x| relation_left_out(x, d))
+}
+
+fn no_relation(up: &str, args: &[Option<Expr>]) -> bool {
+    let bound = |i: usize| match arg(args, i).and_then(keyword).as_deref() {
+        Some("ABS" | "REL") => i.saturating_add(1),
+        _ => i,
+    };
+    let from = match up {
+        "RANK" | "ROWNUMBER" => 0,
+        "OFFSET" | "INDEX" => 1,
+        // (its two bounds, each with its kind or not)
+        "WINDOW" => bound(bound(1).saturating_add(1)),
+        _ => return false,
+    };
+    let words = ["DENSE", "SKIP", "KEEP", "DEFAULT", "FIRST", "LAST"];
+    !args.iter().skip(from).flatten().any(|a| match a {
+        Expr::Call { name, .. } => !["ORDERBY", "PARTITIONBY", "MATCHBY"]
+            .iter()
+            .any(|c| name.eq_ignore_ascii_case(c)),
+        Expr::Name { name, quoted, .. } => *quoted || !words.iter().any(|w| name.eq_ignore_ascii_case(w)),
+        Expr::TableCtor { .. } | Expr::Var { .. } => true,
+        _ => false,
+    })
 }
 
 impl Engine<'_, '_> {
@@ -252,7 +417,7 @@ impl Engine<'_, '_> {
         }
     }
 
-    fn clauses<'e>(
+    pub(super) fn clauses<'e>(
         &self,
         args: &'e [Option<Expr>],
         from: usize,
@@ -436,7 +601,7 @@ impl Engine<'_, '_> {
                 }
                 Some(t) => {
                     if let Some(c) = self.col_id(t, name) {
-                        if let Some(pos) = cols.iter().position(|x| x.lin == Some(c)) {
+                        if let Some(pos) = lineage_at(cols, c) {
                             return Ok(ClauseCol {
                                 vals: self.tab_column(tab, pos)?,
                                 lin: Some(c),
@@ -477,19 +642,10 @@ impl Engine<'_, '_> {
         }
     }
 
-    /// Evaluates the relation and clauses of a window function, sorts its partitions and finds
-    /// the current rows. `total`: tie-break the order (every function but `RANK`).
-    fn sorted(
-        &mut self,
-        f: &str,
-        c: &Clauses,
-        keys_of: KeysOf,
-        total: bool,
-        s: &Scope,
-    ) -> Result<Sorted, Fail> {
-        // the relation
-        let tab = match c.relation {
-            Some(e) => self.table(e, s)?,
+    /// The relation of the window function `f`, `ALLSELECTED` of its columns when it names none ([`goes_back`]).
+    fn relation(&mut self, f: &str, c: &Clauses, s: &Scope) -> Result<Tab, Fail> {
+        match c.relation {
+            Some(e) => self.table(e, s),
             None => {
                 if c.order.is_empty() {
                     return dax_error(format!("{f}() needs a relation or an ORDERBY clause"));
@@ -516,16 +672,53 @@ impl Engine<'_, '_> {
                         ));
                     }
                 }
-                self.allselected_cols(&cols)?
+                self.allselected_cols(&cols)
             }
-        };
+        }
+    }
+
+    /// The relation of a window function in order, with its current rows.
+    fn placed(
+        &mut self,
+        f: &str,
+        c: &Clauses,
+        keys_of: KeysOf,
+        total: bool,
+        s: &Scope,
+    ) -> Result<Placed, Fail> {
+        if self.store.is_none() {
+            return self.sorted(f, c, keys_of, total, s).map(Placed::Each);
+        }
+        let w = self.arranged(f, c, keys_of, total, s)?;
+        let current = self.current_rows(&w, s)?;
+        Ok(Placed::Once(w, current))
+    }
+
+    /// Evaluates the relation and clauses of a window function, sorts its partitions and finds
+    /// the current rows. `total`: tie-break the order (every function but `RANK`).
+    fn sorted(
+        &mut self,
+        f: &str,
+        c: &Clauses,
+        keys_of: KeysOf,
+        total: bool,
+        s: &Scope,
+    ) -> Result<Sorted, Fail> {
+        let tab = self.relation(f, c, s)?;
+        self.sorted_of(f, tab, c, keys_of, total, s)
+    }
+
+    /// [`Engine::sorted`] of the relation `tab`.
+    fn sorted_of(
+        &mut self,
+        f: &str,
+        tab: Tab,
+        c: &Clauses,
+        keys_of: KeysOf,
+        total: bool,
+        s: &Scope,
+    ) -> Result<Sorted, Fail> {
         let cols = self.tab_cols(&tab);
-        let vals = self.tab_values(&tab)?;
-        let n = vals.len();
-        self.tick(n)?;
-        // rows are told apart as the engine identifies stored values, as `DISTINCT` does
-        let text_keys = self.text_keys();
-        let key_of = |v: &V| v.stored_key(&text_keys);
         // clause values
         let mut part = Vec::with_capacity(c.partition.len());
         for e in &c.partition {
@@ -533,7 +726,65 @@ impl Engine<'_, '_> {
         }
         let mut order = Vec::new();
         let mut dirs = Vec::new();
-        if c.order.is_empty() {
+        for k in &c.order {
+            order.push(self.clause_col(k.expr, &tab, &cols, s)?);
+            dirs.push((k.desc, k.blanks.unwrap_or(c.blanks)));
+        }
+        let mut matchby = Vec::with_capacity(c.matchby.len());
+        for e in &c.matchby {
+            let m = self.clause_col(e, &tab, &cols, s)?;
+            if m.lin.is_none() && !matches!(e, Expr::Column { .. }) {
+                return dax_error(format!("{f}() MATCHBY takes columns"));
+            }
+            matchby.push(m);
+        }
+        let given = Written {
+            part,
+            order,
+            dirs,
+            matchby,
+            blanks: c.blanks,
+        };
+        let (mut w, keys) = self.in_partitions(f, tab, given, keys_of, total)?;
+        let text_keys = self.text_keys();
+        let mut bound: Vec<(Vec<V>, Outer)> = Vec::with_capacity(keys.len());
+        for (c, v) in keys {
+            bound.push((v, self.outer_value(c, &text_keys, s)?));
+        }
+        let n = w.at.len();
+        self.tick(n.saturating_mul(bound.len().max(1)))?;
+        w.current = current_of(n, &bound, &text_keys);
+        Ok(w)
+    }
+
+    /// The rows of the relation `tab` sorted into partitions by the clauses `given`, its current rows not told; and the
+    /// columns that tell a current row, with their values.
+    fn in_partitions(
+        &mut self,
+        f: &str,
+        tab: Tab,
+        given: Written,
+        keys_of: KeysOf,
+        total: bool,
+    ) -> Result<(Sorted, Tellers), Fail> {
+        let Written {
+            part,
+            mut order,
+            mut dirs,
+            matchby,
+            blanks,
+        } = given;
+        let cols = self.tab_cols(&tab);
+        if keys_of == KeysOf::Clauses && !cols.iter().any(|c| c.lin.is_some()) {
+            return dax_error(no_current_row(f));
+        }
+        let vals = self.tab_values(&tab)?;
+        let n = vals.len();
+        self.tick(n)?;
+        // rows are told apart as the engine identifies stored values, as `DISTINCT` does
+        let text_keys = self.text_keys();
+        let key_of = |v: &V| v.stored_key(&text_keys);
+        if order.is_empty() {
             let in_part: Vec<Option<ColId>> = part.iter().map(|p| p.lin).collect();
             for (pos, col) in cols.iter().enumerate() {
                 if col.lin.is_some() && in_part.contains(&col.lin) {
@@ -543,21 +794,8 @@ impl Engine<'_, '_> {
                     vals: self.tab_column(&tab, pos)?,
                     lin: col.lin,
                 });
-                dirs.push((false, c.blanks));
+                dirs.push((false, blanks));
             }
-        } else {
-            for k in &c.order {
-                order.push(self.clause_col(k.expr, &tab, &cols, s)?);
-                dirs.push((k.desc, k.blanks.unwrap_or(c.blanks)));
-            }
-        }
-        let mut matchby = Vec::with_capacity(c.matchby.len());
-        for e in &c.matchby {
-            let m = self.clause_col(e, &tab, &cols, s)?;
-            if m.lin.is_none() && !matches!(e, Expr::Column { .. }) {
-                return dax_error(format!("{f}() MATCHBY takes columns"));
-            }
-            matchby.push(m);
         }
         // partitions, in order of first appearance
         let mut part_ix: HashMap<Vec<Option<Key>>, usize> = HashMap::new();
@@ -575,8 +813,24 @@ impl Engine<'_, '_> {
             }
             part_of.push(ix);
         }
+        // (`MATCHBY` and `PARTITIONBY` tell the rows apart, whatever the order does: the engine refuses a relation where
+        // they do not, `MATCHBY/max` of `crates/dax/tests/oracle/signatures.json`)
+        if !matchby.is_empty() {
+            self.tick(n.saturating_mul(matchby.len()))?;
+            let mut seen: HashSet<(usize, RowKey)> = HashSet::new();
+            let alone = (0..n).all(|r| {
+                let of: Vec<Option<Key>> = matchby.iter().map(|m| m.vals.get(r).and_then(key_of)).collect();
+                seen.insert((part_of.get(r).copied().unwrap_or(0), of))
+            });
+            if !alone {
+                return dax_error(format!(
+                    "{f}() MATCHBY columns do not identify the rows of the relation"
+                ));
+            }
+        }
         // tie-breakers: MATCHBY, else the fewest relation columns that tell the rows apart
         let mut tie: Vec<Vec<V>> = Vec::new();
+        let mut tie_cols = Vec::new();
         if total {
             let order_keys = |r: usize| -> Vec<Option<Key>> {
                 order.iter().map(|o| o.vals.get(r).and_then(key_of)).collect()
@@ -590,12 +844,6 @@ impl Engine<'_, '_> {
             };
             self.tick(n.saturating_mul(order.len().saturating_add(1)))?;
             if !matchby.is_empty() {
-                let m: Vec<&Vec<V>> = matchby.iter().map(|m| &m.vals).collect();
-                if !unique(&m) {
-                    return dax_error(format!(
-                        "{f}() MATCHBY columns do not identify the rows of the relation"
-                    ));
-                }
                 if !unique(&[]) {
                     tie = matchby.iter().map(|m| m.vals.clone()).collect();
                 }
@@ -638,6 +886,7 @@ impl Engine<'_, '_> {
                     ));
                 };
                 tie = found.iter().filter_map(|i| columns.get(*i).cloned()).collect();
+                tie_cols = found;
             }
         }
         // sort each partition
@@ -707,9 +956,7 @@ impl Engine<'_, '_> {
                 KeysOf::Relation => {
                     relation_keys(&mut keys);
                     if keys.is_empty() {
-                        return dax_error(format!(
-                            "{f}(): every column of the relation was added by a table function"
-                        ));
+                        return dax_error(no_current_row(f));
                     }
                 }
                 KeysOf::Clauses => {
@@ -749,31 +996,17 @@ impl Engine<'_, '_> {
                 }
             }
         }
-        let mut bound: Vec<(Vec<V>, Outer)> = Vec::with_capacity(keys.len());
-        for (c, v) in keys {
-            bound.push((v, self.outer_value(c, &text_keys, s)?));
-        }
-        self.tick(n.saturating_mul(bound.len().max(1)))?;
-        let current: Vec<usize> = (0..n)
-            .filter(|r| {
-                bound.iter().all(|(v, o)| {
-                    let k = v.get(*r).and_then(key_of);
-                    match o {
-                        Ok(x) => k == *x,
-                        Err(set) => set.contains(&k),
-                    }
-                })
-            })
-            .collect();
-        Ok(Sorted {
+        let made = Sorted {
             lang,
             tab,
             parts,
             at,
             order: order.into_iter().map(|o| o.vals).collect(),
             dirs,
-            current,
-        })
+            current: Vec::new(),
+            tie: tie_cols,
+        };
+        Ok((made, keys))
     }
 
     pub(super) fn window_table(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
@@ -781,32 +1014,31 @@ impl Engine<'_, '_> {
             "OFFSET" => {
                 let delta = shift_arg(&self.scalar(need(args, 0, up)?, s)?)?;
                 let c = self.clauses(args, 1, up, s, false)?;
-                let w = self.sorted(up, &c, KeysOf::Relation, true, s)?;
+                let w = self.placed(up, &c, KeysOf::Relation, true, s)?;
                 let mut picked = Vec::new();
                 if let Some(d) = delta {
-                    for r in &w.current {
-                        let Some((p, pos)) = w.at.get(*r) else { continue };
-                        if let Some(t) = shifted(*pos, d).and_then(|t| w.parts.get(*p)?.get(t)) {
-                            picked.push(*t);
+                    for r in w.current() {
+                        let Some((p, pos)) = w.at(*r) else { continue };
+                        if let Some(t) = shifted(pos, d).and_then(|t| w.row(p, t)) {
+                            picked.push(t);
                         }
                     }
                 }
-                Ok(union_rows(&w.tab, picked))
+                Ok(union_rows(w.tab(), picked))
             }
             "INDEX" => {
                 let position = shift_arg(&self.scalar(need(args, 0, up)?, s)?)?;
                 let c = self.clauses(args, 1, up, s, false)?;
-                let w = self.sorted(up, &c, KeysOf::Partition, true, s)?;
+                let w = self.placed(up, &c, KeysOf::Partition, true, s)?;
                 let mut picked = Vec::new();
                 if let Some(k) = position.filter(|k| *k != 0) {
                     for p in current_parts(&w) {
-                        let Some(rows) = w.parts.get(p) else { continue };
-                        if let Some(t) = absolute(k, rows.len()).and_then(|t| rows.get(t)) {
-                            picked.push(*t);
+                        if let Some(t) = absolute(k, w.len(p)).and_then(|t| w.row(p, t)) {
+                            picked.push(t);
                         }
                     }
                 }
-                Ok(union_rows(&w.tab, picked))
+                Ok(union_rows(w.tab(), picked))
             }
             "WINDOW" => self.window(args, s),
             "CURRENTGROUP" => match s.env.iter().rev().find(|(n, _)| n == CURRENT_GROUP) {
@@ -818,27 +1050,34 @@ impl Engine<'_, '_> {
         }
     }
 
+    /// Whether the bound of `WINDOW` at the place `i` of `args` is counted from the start of the partition (`ABS`); `i` is
+    /// then the place after it and its type.
+    pub(super) fn window_bound(&self, args: &[Option<Expr>], i: &mut usize, s: &Scope) -> bool {
+        *i = i.saturating_add(1);
+        let mut abs = false;
+        if let Some(k) = arg(args, *i).and_then(|e| self.window_keyword(e, s)) {
+            match k.as_str() {
+                "ABS" => {
+                    abs = true;
+                    *i = i.saturating_add(1);
+                }
+                "REL" => *i = i.saturating_add(1),
+                _ => {}
+            }
+        } else if arg(args, *i).is_none() && *i < args.len() {
+            // an empty type: REL
+            *i = i.saturating_add(1);
+        }
+        abs
+    }
+
     /// `WINDOW(from [, ABS|REL], to [, ABS|REL], …)`.
     fn window(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
         let f = "WINDOW";
         let mut i = 0usize;
         let bound = |eng: &mut Self, i: &mut usize| -> Result<(Option<i128>, bool), Fail> {
             let v = eng.scalar(need(args, *i, f)?, s)?;
-            *i = i.saturating_add(1);
-            let mut abs = false;
-            if let Some(k) = arg(args, *i).and_then(|e| eng.window_keyword(e, s)) {
-                match k.as_str() {
-                    "ABS" => {
-                        abs = true;
-                        *i = i.saturating_add(1);
-                    }
-                    "REL" => *i = i.saturating_add(1),
-                    _ => {}
-                }
-            } else if arg(args, *i).is_none() && *i < args.len() {
-                // an empty type: REL
-                *i = i.saturating_add(1);
-            }
+            let abs = eng.window_bound(args, i, s);
             Ok((shift_arg(&v)?, abs))
         };
         let (from, from_abs) = bound(self, &mut i)?;
@@ -849,18 +1088,23 @@ impl Engine<'_, '_> {
         } else {
             KeysOf::Relation
         };
-        let w = self.sorted(f, &c, keys_of, true, s)?;
         let (from, to) = (from.unwrap_or(0), to.unwrap_or(0));
+        if from_abs
+            && to_abs
+            && let Some(t) = self.window_page(&c, from, to, s)?
+        {
+            return Ok(t);
+        }
+        let w = self.placed(f, &c, keys_of, true, s)?;
         // (partition, current position) pairs: one per partition when both bounds are absolute
         let starts: Vec<(usize, usize)> = if from_abs && to_abs {
             current_parts(&w).into_iter().map(|p| (p, 0)).collect()
         } else {
-            w.current.iter().filter_map(|r| w.at.get(*r).copied()).collect()
+            w.current().iter().filter_map(|r| w.at(*r)).collect()
         };
         let mut picked = Vec::new();
         for (p, pos) in starts {
-            let Some(rows) = w.parts.get(p) else { continue };
-            let len = i128::try_from(rows.len()).unwrap_or(i128::MAX);
+            let len = i128::try_from(w.len(p)).unwrap_or(i128::MAX);
             let place = |k: i128, abs: bool| -> i128 {
                 if abs {
                     match k.cmp(&0) {
@@ -880,9 +1124,64 @@ impl Engine<'_, '_> {
             let (Ok(lo), Ok(hi)) = (usize::try_from(lo), usize::try_from(hi)) else {
                 continue;
             };
-            picked.extend(rows.get(lo..=hi).unwrap_or_default().iter().copied());
+            picked.extend((lo..=hi).filter_map(|i| w.row(p, i)));
         }
-        Ok(union_rows(&w.tab, picked))
+        Ok(union_rows(w.tab(), picked))
+    }
+
+    /// `WINDOW(from, ABS, to, ABS, relation, ORDERBY(…))` of rows a page of which is found without the others
+    /// ([`Engine::listed_page`]). `None`: another one, or rows whose order takes the whole relation to tell.
+    fn window_page(&mut self, c: &Clauses, from: i128, to: i128, s: &Scope) -> Result<Option<Tab>, Fail> {
+        let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+            return Ok(None);
+        };
+        let (Some(of), true) = (c.relation, c.partition.is_empty() && c.matchby.is_empty()) else {
+            return Ok(None);
+        };
+        // (0 is the first row)
+        let skip = from.saturating_sub(1);
+        if to <= skip || c.order.is_empty() {
+            return Ok(None);
+        }
+        // where blanks are not first (last, from the greatest on), as a `TOPN` has them
+        let mut keys = Vec::with_capacity(c.order.len());
+        let mut elsewhere = Vec::with_capacity(c.order.len());
+        for k in &c.order {
+            let blanks = k.blanks.unwrap_or(c.blanks);
+            let first = if k.desc { Blanks::Last } else { Blanks::First };
+            elsewhere.push(match blanks {
+                Blanks::Default => BlankPlace::BeforeZero,
+                b if b == first => BlankPlace::First,
+                _ => BlankPlace::Last,
+            });
+            keys.push((k.expr, k.desc));
+        }
+        let Some(page) = self.window_rows(skip, to - skip, of, &keys, elsewhere, s)? else {
+            return Ok(None);
+        };
+        // the same order of the rows found alone
+        let w = self.sorted_of("WINDOW", page.first, c, KeysOf::Partition, true, s)?;
+        // rows equal in the order are told apart by the first column that does so in the whole relation: it is
+        // this one when no two rows of the table have the same value there
+        let mut apart = Vec::new();
+        for c in self.tab_cols(&w.tab) {
+            apart.push(match c.lin {
+                Some(c) => self.once_each(c, page.table)?,
+                None => false,
+            });
+        }
+        let is = |i: &usize| apart.get(*i).copied().unwrap_or(false);
+        // (without such a column, the rows of the relation may not be told apart: an error)
+        if !apart.contains(&true) || w.tie.len() > 1 || !w.tie.iter().all(is) {
+            return Ok(None);
+        }
+        let Some(rows) = w.parts.first() else {
+            return Ok(Some(union_rows(&w.tab, Vec::new())));
+        };
+        let lo = skip.saturating_sub(page.before).min(rows.len());
+        let hi = to.saturating_sub(page.before).min(rows.len());
+        let picked = rows.get(lo..hi).unwrap_or_default().to_vec();
+        Ok(Some(union_rows(&w.tab, picked)))
     }
 
     pub(super) fn window_scalar(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
@@ -890,26 +1189,15 @@ impl Engine<'_, '_> {
             "RANK" | "ROWNUMBER" => {
                 let rank = up == "RANK";
                 let c = self.clauses(args, 0, up, s, rank)?;
-                let w = self.sorted(up, &c, KeysOf::Clauses, !rank, s)?;
-                let mut found: Option<usize> = None;
-                for r in &w.current {
-                    let Some((p, pos)) = w.at.get(*r).copied() else {
-                        continue;
-                    };
-                    let v = if rank {
-                        let Some(rows) = w.parts.get(p) else { continue };
-                        rank_at(&w, rows, pos, c.dense)
-                    } else {
-                        pos.saturating_add(1)
-                    };
-                    match found {
-                        None => found = Some(v),
-                        // several current rows that disagree: a total row
-                        Some(x) if x != v => return Ok(V::Blank),
-                        Some(_) => {}
-                    }
-                }
-                Ok(found.map_or(V::Blank, |x| V::Num(x as f64)))
+                let w = match self.placed(up, &c, KeysOf::Clauses, !rank, s)? {
+                    Placed::Once(w, current) => return Ok(w.rank_of(current.into_iter())),
+                    Placed::Each(w) => w,
+                };
+                // (a rank reads the rows before its own)
+                let before = |r: &usize| w.at.get(*r).map_or(0, |(_, pos)| pos.saturating_add(1));
+                let read = w.current.iter().map(before).fold(0, usize::saturating_add);
+                self.tick(if rank { read } else { w.current.len() })?;
+                Ok(placed_at(&w, &w.current, rank.then_some(c.dense)))
             }
             _ => self.balance(up, args, s),
         }
@@ -980,6 +1268,9 @@ impl Engine<'_, '_> {
         let tab = self.table(need(args, 0, f)?, s)?;
         let cols = self.tab_cols(&tab);
         let n = tab.len();
+        if let Some(t) = self.groupby_columns(args, &tab, &cols, s)? {
+            return Ok(t);
+        }
         let width = args
             .iter()
             .skip(1)
@@ -997,6 +1288,17 @@ impl Engine<'_, '_> {
             }
             let cc = self.clause_col(e, &tab, &cols, s)?;
             let tcol = match (cc.lin, e) {
+                // (two names of one model column are two columns)
+                (
+                    Some(c),
+                    Expr::Column {
+                        table: None, name, ..
+                    },
+                ) => cols
+                    .iter()
+                    .find(|x| self.tcol_name(x).eq_ignore_ascii_case(name))
+                    .cloned()
+                    .unwrap_or_else(|| TCol::of(c)),
                 (Some(c), _) => cols
                     .iter()
                     .find(|x| x.lin == Some(c))
@@ -1060,6 +1362,59 @@ impl Engine<'_, '_> {
         Ok(Tab::tuples(out_cols, rows))
     }
 
+    /// [`Engine::groupby`] of the rows `tab` when they are held by column (`preview_eval_currentgroup.rs`).
+    fn groupby_columns(
+        &mut self,
+        args: &[Option<Expr>],
+        tab: &Tab,
+        cols: &[TCol],
+        s: &Scope,
+    ) -> Result<Option<Tab>, Fail> {
+        let f = "GROUPBY";
+        let mut keys = Vec::new();
+        while let Some(e @ Expr::Column { .. }) = arg(args, keys.len().saturating_add(1)) {
+            keys.push(e);
+        }
+        let named = super::tables::pairs(args, keys.len().saturating_add(1), f)?;
+        let Some(rows) = self.groupby_held(tab, &keys, &named, s)? else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(keys.len().saturating_add(named.len()));
+        for e in &keys {
+            let Expr::Column { table, name, .. } = e else {
+                return Ok(None);
+            };
+            let of = match table {
+                Some(t) => match self.col_id(t, name) {
+                    Some(c) => cols
+                        .iter()
+                        .find(|x| x.lin == Some(c))
+                        .cloned()
+                        .or(Some(TCol::of(c))),
+                    None => None,
+                },
+                None => cols
+                    .iter()
+                    .find(|x| self.tcol_name(x).eq_ignore_ascii_case(name))
+                    .cloned(),
+            };
+            match of {
+                Some(c) => out.push(c),
+                None => return Ok(None),
+            }
+        }
+        for (name, e) in &named {
+            let ty = self.static_type(e, 0);
+            out.push(TCol::named(name.clone(), ty));
+        }
+        self.check_names(&out, f)?;
+        Ok(Some(Tab::Tuples {
+            cols: Arc::new(out),
+            rows,
+            levels: None,
+        }))
+    }
+
     /// The columns of a table value with their values on each row, plus (for a model table) the
     /// columns of the tables its rows reach through many-to-one relationships.
     fn join_side(&mut self, tab: &Tab, s: &Scope) -> Result<Side, Fail> {
@@ -1089,29 +1444,22 @@ impl Engine<'_, '_> {
         let right = self.table(need(args, 1, up)?, s)?;
         let (lcols, lvals, lreach) = self.join_side(&left, s)?;
         let (rcols, rvals, rreach) = self.join_side(&right, s)?;
-        // the lineage of each side's columns, own then reached, with a getter per row
-        let lin_of = |cols: &[TCol], reach: &[(ColId, Vec<V>)]| -> Vec<ColId> {
-            cols.iter()
-                .filter_map(|c| c.lin)
-                .chain(reach.iter().map(|(c, _)| *c))
-                .collect()
-        };
-        let llin = lin_of(&lcols, &lreach);
-        let rlin = lin_of(&rcols, &rreach);
-        let named = |c: &TCol| match (c.lin, &c.name) {
-            (None, Some(n)) => Some(Common::Named(n.to_lowercase())),
-            _ => None,
-        };
-        let made: Vec<Common> = rcols.iter().filter_map(named).collect();
-        let common: Vec<Common> = llin
-            .iter()
-            .filter(|c| rlin.contains(c))
-            .map(|c| Common::Of(*c))
-            .chain(lcols.iter().filter_map(named).filter(|c| made.contains(c)))
-            .collect();
-        if common.is_empty() {
-            return dax_error(format!("{up}() needs at least one common join column"));
-        }
+        let common = Shared::of(up, (&lcols, &reached(&lreach)), (&rcols, &reached(&rreach)))?;
+        let rows = self.joined_rows(up, &common, (&lcols, &lvals, &lreach), (&rcols, &rvals, &rreach))?;
+        Ok(Tab::tuples(common.cols, rows))
+    }
+
+    /// The rows of a natural join of two sides by what they share.
+    pub(super) fn joined_rows(
+        &mut self,
+        up: &str,
+        shared: &Shared,
+        (lcols, lvals, lreach): SideOf,
+        (rcols, rvals, rreach): SideOf,
+    ) -> Result<Vec<Vec<V>>, Fail> {
+        let Shared {
+            common, extra, rkeep, ..
+        } = shared;
         let value = |cols: &[TCol], vals: &[Vec<V>], reach: &[(ColId, Vec<V>)], c: &Common, r: usize| -> V {
             match cols.iter().position(|x| c.is(x)) {
                 Some(p) => vals
@@ -1136,29 +1484,13 @@ impl Engine<'_, '_> {
         };
         let mut index: HashMap<Vec<Option<Key>>, Vec<usize>> = HashMap::new();
         for r in 0..rvals.len() {
-            index.entry(key(&rcols, &rvals, &rreach, r)).or_default().push(r);
+            index.entry(key(rcols, rvals, rreach, r)).or_default().push(r);
         }
         self.tick(lvals.len().saturating_add(rvals.len()))?;
-        // output columns: the left ones, the join columns the left side only reaches, the right
-        // side's other own columns
-        let extra: Vec<ColId> = common
-            .iter()
-            .filter(|c| !lcols.iter().any(|x| c.is(x)))
-            .filter_map(|c| match c {
-                Common::Of(c) => Some(*c),
-                Common::Named(_) => None,
-            })
-            .collect();
-        let rkeep: Vec<usize> = (0..rcols.len())
-            .filter(|p| rcols.get(*p).is_none_or(|c| !common.iter().any(|x| x.is(c))))
-            .collect();
-        let mut out_cols: Vec<TCol> = lcols.clone();
-        out_cols.extend(extra.iter().map(|c| TCol::of(*c)));
-        out_cols.extend(rkeep.iter().filter_map(|p| rcols.get(*p).cloned()));
         let outer = up == "NATURALLEFTOUTERJOIN";
         let mut rows: Vec<Vec<V>> = Vec::new();
         for (l, lrow) in lvals.iter().enumerate() {
-            let k = key(&lcols, &lvals, &lreach, l);
+            let k = key(lcols, lvals, lreach, l);
             let matches = index.get(&k).map(Vec::as_slice).unwrap_or_default();
             if matches.is_empty() && !outer {
                 continue;
@@ -1167,7 +1499,7 @@ impl Engine<'_, '_> {
             base.extend(
                 extra
                     .iter()
-                    .map(|c| value(&lcols, &lvals, &lreach, &Common::Of(*c), l)),
+                    .map(|c| value(lcols, lvals, lreach, &Common::Of(*c), l)),
             );
             if matches.is_empty() {
                 base.extend(rkeep.iter().map(|_| V::Blank));
@@ -1188,7 +1520,88 @@ impl Engine<'_, '_> {
             }
             self.tick(matches.len().max(1))?;
         }
-        Ok(Tab::tuples(out_cols, rows))
+        Ok(rows)
+    }
+}
+
+fn reached(of: &[(ColId, Vec<V>)]) -> Vec<ColId> {
+    of.iter().map(|(c, _)| *c).collect()
+}
+
+/// A side of a join, borrowed.
+pub(super) type SideOf<'s> = (&'s [TCol], &'s [Vec<V>], &'s [(ColId, Vec<V>)]);
+
+/// What a natural join is by: the columns its sides share, and those it gives.
+pub(super) struct Shared {
+    common: Vec<Common>,
+    /// The columns shared that the rows of the first side only lead to.
+    pub(super) extra: Vec<ColId>,
+    /// The columns of the second side that are not shared.
+    pub(super) rkeep: Vec<usize>,
+    pub(super) cols: Vec<TCol>,
+}
+
+impl Shared {
+    /// Of two sides: the columns of each, and those its rows lead to.
+    pub(super) fn of(
+        up: &str,
+        (lcols, lreach): (&[TCol], &[ColId]),
+        (rcols, rreach): (&[TCol], &[ColId]),
+    ) -> Result<Shared, Fail> {
+        let lineage = |cols: &[TCol], reach: &[ColId]| -> Vec<ColId> {
+            cols.iter()
+                .filter_map(|c| c.lin)
+                .chain(reach.iter().copied())
+                .collect()
+        };
+        let (llin, rlin) = (lineage(lcols, lreach), lineage(rcols, rreach));
+        let named = |c: &TCol| match (c.lin, &c.name) {
+            (None, Some(n)) => Some(Common::Named(n.to_lowercase())),
+            _ => None,
+        };
+        let made: Vec<Common> = rcols.iter().filter_map(named).collect();
+        let common: Vec<Common> = llin
+            .iter()
+            .filter(|c| rlin.contains(c))
+            .map(|c| Common::Of(*c))
+            .chain(lcols.iter().filter_map(named).filter(|c| made.contains(c)))
+            .collect();
+        if common.is_empty() {
+            return dax_error(format!("{up}() needs at least one common join column"));
+        }
+        // output columns: the left ones, the join columns the left side only reaches, the right
+        // side's other own columns
+        let extra: Vec<ColId> = common
+            .iter()
+            .filter(|c| !lcols.iter().any(|x| c.is(x)))
+            .filter_map(|c| match c {
+                Common::Of(c) => Some(*c),
+                Common::Named(_) => None,
+            })
+            .collect();
+        let rkeep: Vec<usize> = (0..rcols.len())
+            .filter(|p| rcols.get(*p).is_none_or(|c| !common.iter().any(|x| x.is(c))))
+            .collect();
+        let mut cols: Vec<TCol> = lcols.to_vec();
+        cols.extend(extra.iter().map(|c| TCol::of(*c)));
+        cols.extend(rkeep.iter().filter_map(|p| rcols.get(*p).cloned()));
+        Ok(Shared {
+            common,
+            extra,
+            rkeep,
+            cols,
+        })
+    }
+
+    /// Where each column shared is among those of a side, `cols`, or which column of the model its rows lead to.
+    pub(super) fn places(&self, cols: &[TCol]) -> Vec<Result<usize, ColId>> {
+        let of = |c: &Common| match (cols.iter().position(|x| c.is(x)), c) {
+            (Some(i), _) => Ok(i),
+            (None, Common::Of(c)) => Err(*c),
+            // (one is shared where both sides have it)
+            (None, Common::Named(_)) => Ok(usize::MAX),
+        };
+        self.common.iter().map(of).collect()
     }
 }
 
@@ -1203,10 +1616,7 @@ fn outer_in(eng: &mut Engine<'_, '_>, b: &RowB, c: ColId) -> Option<V> {
             let code = d.codes.get(*row as usize).unwrap_or(0);
             Some(V::of_code(&d.values, code))
         }
-        RowB::Tuple { cols, vals } => cols
-            .iter()
-            .position(|x| x.lin == Some(c))
-            .map(|i| vals.get(i).cloned().unwrap_or(V::Blank)),
+        RowB::Tuple { cols, vals } => lineage_at(cols, c).map(|i| vals.get(i).cloned().unwrap_or(V::Blank)),
     }
 }
 
@@ -1216,7 +1626,7 @@ fn internal_error<T>() -> Result<T, Fail> {
 
 /// A shift or position argument, truncated (and clipped far outside any partition); `None`:
 /// blank or not a number.
-fn shift_arg(v: &V) -> Result<Option<i128>, Fail> {
+pub(super) fn shift_arg(v: &V) -> Result<Option<i128>, Fail> {
     Ok(match num(v)? {
         Some(x) if !x.is_nan() => Some(x.trunc().clamp(-MAX_SHIFT, MAX_SHIFT) as i128),
         _ => None,
@@ -1224,12 +1634,12 @@ fn shift_arg(v: &V) -> Result<Option<i128>, Fail> {
 }
 
 /// `pos + d` when it is a position.
-fn shifted(pos: usize, d: i128) -> Option<usize> {
+pub(super) fn shifted(pos: usize, d: i128) -> Option<usize> {
     usize::try_from(i128::try_from(pos).ok()?.checked_add(d)?).ok()
 }
 
 /// The position of the absolute (1-based, negative from the end) position `k` in `len` rows.
-fn absolute(k: i128, len: usize) -> Option<usize> {
+pub(super) fn absolute(k: i128, len: usize) -> Option<usize> {
     let len = i128::try_from(len).ok()?;
     let p = if k > 0 {
         k.checked_sub(1)?
@@ -1243,11 +1653,11 @@ fn absolute(k: i128, len: usize) -> Option<usize> {
 }
 
 /// The partitions of the current rows, each once.
-fn current_parts(w: &Sorted) -> Vec<usize> {
+fn current_parts(w: &Placed) -> Vec<usize> {
     let mut seen = HashSet::new();
-    w.current
+    w.current()
         .iter()
-        .filter_map(|r| w.at.get(*r).map(|(p, _)| *p))
+        .filter_map(|r| w.at(*r).map(|(p, _)| p))
         .filter(|p| seen.insert(*p))
         .collect()
 }

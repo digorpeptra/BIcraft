@@ -121,6 +121,30 @@ impl MError {
     }
 }
 
+/// The error of a field that `record` does not have, which its `Detail` gives.
+pub(crate) fn missing_field<T>(name: &str, record: &Value) -> Res<T> {
+    let message = format!("The field '{name}' of the record wasn't found.");
+    err_about("Expression.Error", message, record.clone())
+}
+
+/// The error of a column that a table does not have: its name is the `Detail`.
+pub(crate) fn missing_column<T>(name: &str) -> Res<T> {
+    let message = format!("The column '{name}' of the table wasn't found.");
+    err_about("Expression.Error", message, Value::text(name))
+}
+
+/// The error of an item read past the end of `items`, a list or a table, which its `Detail` gives.
+pub(crate) fn not_enough<T>(items: &Value) -> Res<T> {
+    let message = "There weren't enough elements in the enumeration to complete the operation.";
+    err_about("Expression.Error", message, items.clone())
+}
+
+/// The error of one with more items than an operation takes.
+pub(crate) fn too_many<T>(items: &Value) -> Res<T> {
+    let message = "There were too many elements in the enumeration to complete the operation.";
+    err_about("Expression.Error", message, items.clone())
+}
+
 /// Why an evaluation stopped: a catchable M error, or a fatal condition
 /// (unsupported function, cap hit, sandbox violation) that `try` does not catch.
 #[derive(Debug, Clone)]
@@ -235,6 +259,24 @@ pub(crate) struct TypeExt {
     /// A column of a connector's structured values ([`crate::connect::Source::structured`]): a
     /// model load leaves it out. Kept while a step keeps the column's type.
     pub structured: bool,
+    /// The metadata of a type that is a part of another one, or a function's
+    /// ([`Value::type_part`]).
+    pub meta: Option<Value>,
+}
+
+impl TypeExt {
+    /// Whether it says nothing.
+    pub fn is_empty(&self) -> bool {
+        self.item.is_none()
+            && self.optional.is_empty()
+            && !self.open
+            && self.sig.is_none()
+            && self.keys.is_empty()
+            && self.partition.is_none()
+            && self.facets.is_empty()
+            && !self.structured
+            && self.meta.is_none()
+    }
 }
 
 /// A function type's signature.
@@ -342,6 +384,8 @@ pub(crate) struct Record {
     /// Made by `Table.ViewError` (or `Value.ViewError`, `Binary.ViewError`): an error raised from
     /// it does not make a view fall back (`MError::view`). Any change to the record drops it.
     pub view_error: bool,
+    /// The type `Value.ReplaceType` gave it, which any change to the record drops.
+    pub ty: Option<Rc<MType>>,
 }
 
 impl Record {
@@ -351,6 +395,7 @@ impl Record {
             names: Rc::new(names),
             values,
             view_error: false,
+            ty: None,
         }
     }
 

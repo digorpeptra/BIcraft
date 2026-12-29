@@ -342,6 +342,24 @@ fn texts_written_out_take_the_place_of_their_dictionary() {
     assert!(!own.values.written_out());
 }
 
+/// The start of a text that is all ASCII is no reason to write the texts out; one that is not is decoded whole, whatever is
+/// read of it, and counts as such.
+#[test]
+fn texts_decoded_whole_for_their_start_are_written_out() {
+    let dir = TempDir::new("values-starts");
+    for (pad, whole) in [("", false), ("é", true)] {
+        let path = dir.join(format!("orders{}.pbix", pad.len()));
+        build_with(&path, pad);
+        let mut s = open(&path);
+        rows(&mut s, "EVALUATE ROW(\"n\", COUNTROWS(Orders))").unwrap();
+        let d = store(&s).column("Orders", "Order", ORDERS).ok().unwrap();
+        d.values.read().unwrap();
+        let (n, before) = (d.values.len(), d.values.counted());
+        assert!(d.values.decoded(0..n, Some(60)).is_some());
+        assert_eq!(d.values.counted() > before, whole, "{pad}");
+    }
+}
+
 /// A short list of combinations that took a scan of many rows is kept for the next query.
 #[test]
 fn few_combinations_of_many_rows_are_listed_once() {
@@ -603,6 +621,7 @@ fn the_row_by_row_evaluator_keeps_to_the_memory_limit() {
 /// kept before it still answer.
 #[test]
 fn a_large_grouping_leaves_the_small_results_kept() {
+    let _evaluator = crate::preview::by_evaluator();
     let dir = TempDir::new("values-cache");
     let path = dir.join("orders.pbix");
     build(&path);
