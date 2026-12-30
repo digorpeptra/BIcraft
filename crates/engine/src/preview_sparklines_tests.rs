@@ -26,8 +26,9 @@ fn points_are_grouped_sorted_and_capped() {
         rows.push(json!(["C", i, i]));
     }
     let d = json!({"status": "ok", "rows": rows});
-    let (pts, cut) = points_by_group(&d, &flat(1, 1), Default::default()).unwrap();
-    assert!(cut);
+    let Points { of: pts, cut, short } = points_by_group(&d, &flat(1, 1), Default::default()).unwrap();
+    // (cut to the points a sparkline draws: every row was read)
+    assert!(cut && short.is_none());
     assert_eq!(
         pts.get(&key_of([json!("A")].iter())).cloned(),
         Some(vec![json!(["2025-01-01", 1]), json!(["2025-02-01", 2])])
@@ -55,7 +56,7 @@ fn points_are_grouped_sorted_and_capped() {
     .unwrap_err();
     assert_eq!(e, "why");
     // hostile shapes are no rows
-    let (pts, _) = points_by_group(
+    let Points { of: pts, .. } = points_by_group(
         &json!({"status": "ok", "rows": [1, "x", null, [], [[]]]}),
         &flat(3, 2),
         Default::default(),

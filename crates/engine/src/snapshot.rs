@@ -65,6 +65,9 @@ pub struct SnapshotLimits {
     /// Whether the model and the report are checked. Without it a snapshot carries what an
     /// earlier one found on the same state, or `validation.pending`, for a later one to do.
     pub validate: bool,
+    /// The visuals not computed yet show what an earlier session kept of them, where it is still their
+    /// answer (`data.kept`; [`Session::set_last_state`]). A window sets it, nothing that gives values to a program.
+    pub last_state: bool,
 }
 
 impl Default for SnapshotLimits {
@@ -88,6 +91,7 @@ impl Default for SnapshotLimits {
             data_budget_ms: 1000,
             shown_page_only: false,
             validate: true,
+            last_state: false,
         }
     }
 }
@@ -166,11 +170,16 @@ impl Session {
     }
 
     /// The minute of the visuals' clock, when what `view` shows changes within the day (a filter on the
-    /// last 60 minutes): a snapshot kept under [`Session::snapshot_stamp`] is then a minute's.
+    /// last 60 minutes, a measure that reads `NOW()`): a snapshot kept under [`Session::snapshot_stamp`] is then a minute's.
     pub fn snapshot_minute(&self, view: &crate::Interactions) -> Option<i64> {
-        let changes = self.report.as_ref().is_some_and(|r| view.within_the_day(r));
-        // `as` saturates
-        changes.then(|| (preview::filters::clock(self) * 1440.0) as i64)
+        let moments = preview::moment::Moments::of(self);
+        let changes = self.report.as_ref().is_some_and(|r| {
+            let visuals = r.pages.iter().flat_map(|p| &p.visuals);
+            view.within_the_day(r)
+                || self.as_of_now().is_none()
+                    && (moments.any(visuals) || self.preview.computed_of_a_moment(self))
+        });
+        changes.then(|| preview::moment::minute(preview::filters::clock(self)))
     }
 
     /// Work to run after a command's answer is sent, off the command's path: it starts the
@@ -309,6 +318,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         };
         // a refresh of a paused report is for every page, once
         let shown_page = limits.shown_page_only && !refresh;
+        let last = limits.last_state.then_some(preview::last::Use::Give);
         let mut data = preview::report_data(
             s,
             data_r,
@@ -320,6 +330,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                 main: true,
                 only: &only,
                 shown_page,
+                last,
             },
         );
         // highlighted visuals: their values under the selection, joined to their full values
@@ -337,6 +348,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                     main: false,
                     only: &only,
                     shown_page,
+                    last,
                 },
             );
             parts.retain(|k, _| e.highlight_targets.contains(k));
@@ -373,6 +385,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                     main: true,
                     only: &only,
                     shown_page,
+                    last,
                 },
             ),
             theme,
@@ -417,6 +430,14 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         // under a server's model roles nothing names what the roles may hide
         "import": s.import_notes.as_ref().filter(|_| !served),
     });
+    // the day the reader set in the place of today (`view.set_as_of`): a Gantt's today line is there
+    if let (Some(day), Some(o)) = (s.as_of_now(), snap.as_object_mut()) {
+        o.insert("as_of".into(), json!(day.floor()));
+    }
+    // whether this window keeps what the report last showed (`Kind::LastState`)
+    if let (Some(keep), Some(o)) = (s.keeps_last_state(), snap.as_object_mut()) {
+        o.insert("last_state".into(), json!({"keep": keep}));
+    }
     // the Performance analyzer's recording (perf.rs), after the visuals it may have recorded
     if let (Some(perf), Some(o)) = (s.perf.snapshot_json(), snap.as_object_mut()) {
         o.insert("perf".into(), perf);
@@ -643,6 +664,13 @@ fn model_json(
     let culture = culture
         .filter(|l| !l.is_invariant())
         .unwrap_or_else(bicraft_locale::Locale::en_us);
+    // the names of its days and months, as FORMAT writes them: a browser has others in some cultures
+    let written = culture.vb_names();
+    o.insert(
+        "date_names".into(),
+        json!({"months": written.months, "months_genitive": written.months_genitive,
+               "days": written.days, "days_abbr": written.days_abbr}),
+    );
     let currency = bicraft_locale::cellformat::named_number("Currency", culture);
     o.insert("currency_format".into(), json!(currency));
     // File › Options and settings: the model's settings saved with the file
@@ -1358,8 +1386,15 @@ fn report_json(
     o.insert("theme".into(), theme::theme_json(extras.theme.as_ref()));
     o.insert("pages".into(), Value::Array(pages));
     // the forms' pickers: the report's own measures (names only)
+    // (less, under a server's model roles, those over what the roles hide)
+    let shown = |m: &&crate::report_measures::ReportMeasure| match extras.hidden {
+        None => true,
+        Some(Ok(h)) => !h.measure(&m.entity, &m.name),
+        Some(Err(_)) => false,
+    };
     let measures: Vec<Value> = crate::report_measures::report_measures(r)
         .iter()
+        .filter(shown)
         .take(NAMES)
         .map(|m| json!({"table": m.entity, "name": m.name}))
         .collect();
@@ -1457,14 +1492,13 @@ fn page_json(
                 let drilled = preview::at_drill_level(v);
                 let fv = drilled.as_ref().unwrap_or(v);
                 o.insert("format".into(), theme::visual_format(fv, extras.theme.as_ref()));
-                o.insert(
-                    "data".into(),
-                    extras
-                        .data
-                        .borrow_mut()
-                        .remove(&(p.name.clone(), v.name.clone()))
-                        .unwrap_or(Value::Null),
-                );
+                let mut data = extras
+                    .data
+                    .borrow_mut()
+                    .remove(&(p.name.clone(), v.name.clone()))
+                    .unwrap_or(Value::Null);
+                preview::no_values::tell(&mut data);
+                o.insert("data".into(), data);
                 let st = bicraft_render::data_state_of(
                     o.get("fields").unwrap_or(&Value::Null),
                     o.get("data").unwrap_or(&Value::Null),
@@ -1788,12 +1822,13 @@ pub(crate) const CONCEALED: &str = "View as: cannot find a field this visual use
 /// A [`concealed`] visual: its place and type, no field, filter, title or formatting, and the
 /// error (the roles' own reason when they cannot be applied).
 fn concealed_visual(v: &Visual, hidden: &Result<Hidden, String>, data: Option<&Value>) -> Value {
-    let data = match (hidden, data) {
+    let mut data = match (hidden, data) {
         (Err(_), Some(d)) if d.get("status").and_then(Value::as_str) == Some("error") => d.clone(),
         // not evaluated yet (another page is shown): it will say why the roles cannot be applied
-        (Err(why), None) => json!({"status": "error", "reason": why}),
+        (Err(why), None) => json!({"status": "error", "reason": why, "cause": "roles"}),
         _ => json!({"status": "error", "reason": CONCEALED}),
     };
+    preview::no_values::tell(&mut data);
     let st = bicraft_render::data_state_of(&json!([]), &data);
     let mut ds = json!({"state": st.kind.as_str()});
     crate::render::put_counts(&mut ds, &st);

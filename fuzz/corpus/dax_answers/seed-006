@@ -1,0 +1,1 @@
+EVALUATE ROW("y", TOTALYTD([Units], C[Date]), "p", CALCULATE([Units], DATEADD(C[Date], -1, MONTH)), "d", COUNTROWS(DATESINPERIOD(C[Date], MAX(C[Date]), -7, DAY)))

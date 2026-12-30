@@ -269,6 +269,7 @@ fn render_on(
         })
     };
     let mut results = Vec::new();
+    let mut drawn = Vec::new();
     let mut pngs = Vec::new();
     let mut empty: Vec<String> = Vec::new();
     let mut inline_bytes = 0usize;
@@ -323,13 +324,14 @@ fn render_on(
                     return Err("the rendered pages are too large to return inline: pass `out`".into());
                 }
                 if view.is_some() {
-                    pngs.push((label, img.png));
+                    pngs.push((label.clone(), img.png));
                 } else {
                     r["image"] = json!({"mime": "image/png", "base64": base64(&img.png)});
                 }
             }
         }
         results.push(r);
+        drawn.push((label, img.visuals));
     }
     files.apply_each().map_err(|e| format!("cannot write {e}"))?;
     let drawn_by = if fonts.has_family("segoe ui") {
@@ -349,6 +351,8 @@ fn render_on(
         ));
     }
     warnings.extend(no_language);
+    // (whatever the page shows of them: it is the picture's reader who is told)
+    warnings.extend(crate::newest_rows::told(s));
     let mut r = json!({"pages": results, "font": drawn_by});
     // characters no font has: drawn as boxes, listed once per render (docs/render.md, "Text")
     let missing = fonts.missing_glyphs();
@@ -379,7 +383,8 @@ fn render_on(
     if !warnings.is_empty() {
         r["warnings"] = json!(warnings);
     }
-    Ok((r, pngs))
+    let drawn: Vec<_> = drawn.iter().map(|(p, l)| (p.as_str(), l.as_slice())).collect();
+    Ok((crate::preview::no_values::say_first(r, &drawn), pngs))
 }
 
 /// One visual of the result: what was drawn (`status`, `note`) and what its evaluated dataset

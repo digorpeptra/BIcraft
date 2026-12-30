@@ -141,6 +141,45 @@ fn project(dir: &TempDir, server: &FakeServer) -> (Session, String, String) {
     (s, all, big)
 }
 
+/// The rows of a source are held as those of a load: their codes compressed, their many values typed.
+#[test]
+fn the_rows_of_a_source_are_held_as_a_load_holds_them() {
+    use crate::preview::held_tests::{column, held};
+    let dir = TempDir::new("engine-dq-held");
+    let mut account = account();
+    let orders = account.tables.get_mut("SALES.PUBLIC.ORDERS").unwrap();
+    orders.rows = (1..=200)
+        .map(|i| {
+            let (name, amount) = (format!("Region {}", i % 40), format!("{i}.25"));
+            vec![
+                json!(i.to_string()),
+                json!("1"),
+                json!(name),
+                json!(amount),
+                json!("x"),
+            ]
+        })
+        .collect();
+    let server = FakeServer::start(account);
+    let (mut s, _, _) = project(&dir, &server);
+    run(
+        &mut s,
+        "view.set_direct_query",
+        json!({"allow_connectors": ["snowflake"]}),
+    );
+    for (name, values) in [
+        ("ID", "numbers"),
+        ("QTY", "one by one"),
+        ("REGION", "texts"),
+        ("AMOUNT", "numbers"),
+    ] {
+        let c = column(&s, "Orders", name);
+        assert_eq!(c.rows(), 200);
+        let (packed, kind, _) = held(&c);
+        assert_eq!((packed, kind), (true, values), "[{name}]");
+    }
+}
+
 /// The data of visual `visual` once a snapshot evaluated it.
 fn data(s: &Session, visual: &str) -> Value {
     for _ in 0..50 {

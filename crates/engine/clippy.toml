@@ -1,0 +1,7 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+# (this file replaces the one of the workspace)
+disallowed-methods = [
+    { path = "std::sync::OnceLock::get_or_init", reason = "a task of a loop may wait for it for ever: `bicraft_scan::pool::Once::once`" },
+]

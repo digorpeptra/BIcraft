@@ -400,7 +400,12 @@ fn own_refs<'a>(n: roxmltree::Node<'a, '_>, rules: &[Rule<'a>]) -> Vec<(&'a str,
     out
 }
 
-/// Whether an SVG has at most [`MAX_SVG_NODES`] elements once each reference (`use`, a pattern, a
+/// Most elements of an SVG one within another, references followed. The SVG parser and the renderer call themselves for each, with
+/// some kilobytes of the stack every time, and stop at 1024: 200 ended a thread of 512 KB, 1000 one of 4 MB. Drawing programs
+/// nest a few dozen.
+const MAX_SVG_NESTED: usize = 64;
+
+/// Whether an SVG has at most [`MAX_SVG_NODES`] elements, [`MAX_SVG_NESTED`] of them one within another, once each reference (`use`, a pattern, a
 /// marker, a clip, a mask, a filter) is replaced by what it refers to, as the SVG parser does: a
 /// dozen patterns that each use the one before ten times make billions of them. A fill, a stroke
 /// and the markers count for each element inside the one that has them. References that go round
@@ -427,6 +432,17 @@ fn references_fit<'a>(doc: &'a roxmltree::Document<'a>) -> bool {
             }
         }
     }
+    // how many elements each is within
+    let mut levels: HashMap<NodeId, usize> = HashMap::new();
+    for n in elements() {
+        let around = n.parent().and_then(|p| levels.get(&p.id()));
+        let level = around.map_or(0, |l| l.saturating_add(1));
+        if level >= MAX_SVG_NESTED {
+            return false;
+        }
+        levels.insert(n.id(), level);
+    }
+    let level = |n: Node<'_, '_>| levels.get(&n.id()).copied().unwrap_or(0);
     let mut read = 0usize;
     // the references of each element that has some, and those that the elements inside it take
     let mut refs: HashMap<NodeId, Vec<(&str, &str)>> = HashMap::new();
@@ -443,8 +459,9 @@ fn references_fit<'a>(doc: &'a roxmltree::Document<'a>) -> bool {
             refs.insert(n.id(), own);
         }
     }
-    // depth first over the ids: `None` while the ids an id refers to are being counted
-    let mut counted: HashMap<&str, Option<usize>> = HashMap::new();
+    // depth first over the ids, each with its elements and how many are one within another: `None` while the ids an id refers to
+    // are being counted
+    let mut counted: HashMap<&str, Option<(usize, usize)>> = HashMap::new();
     let mut open: Vec<(Option<&str>, Node<'_, '_>)> = vec![(None, doc.root_element())];
     while let Some((id, node)) = open.last().copied() {
         if let Some(id) = id {
@@ -454,7 +471,7 @@ fn references_fit<'a>(doc: &'a roxmltree::Document<'a>) -> bool {
             }
             counted.insert(id, None);
         }
-        let mut total = 0usize;
+        let (mut total, mut nested) = (0usize, 0usize);
         let mut missing = Vec::new();
         for n in node.descendants().filter(Node::is_element) {
             read += 1;
@@ -475,13 +492,17 @@ fn references_fit<'a>(doc: &'a roxmltree::Document<'a>) -> bool {
                 .filter_map(|a| refs.get(&a.id()))
                 .flatten()
                 .filter(|(p, _)| inherited(p));
+            let mut within = 1usize;
             for &(property, to) in own.chain(around) {
+                if let Some(Some((_, deep))) = counted.get(to) {
+                    within = within.max(deep.saturating_add(1));
+                }
                 match counted.get(to) {
-                    Some(Some(c)) if inherited(property) => {
+                    Some(Some((c, _))) if inherited(property) => {
                         let times = if property.starts_with("marker") { points } else { 1 };
                         handed = handed.saturating_add(c.saturating_mul(times));
                     }
-                    Some(Some(c)) => copies = copies.saturating_add(*c),
+                    Some(Some((c, _))) => copies = copies.saturating_add(*c),
                     Some(None) => return false,
                     None => missing.extend(ids.get(to).map(|target| (Some(to), *target))),
                 }
@@ -489,14 +510,15 @@ fn references_fit<'a>(doc: &'a roxmltree::Document<'a>) -> bool {
             // each element a `use` copies takes the fill of the `use`
             let each = handed.saturating_add(1);
             total = total.saturating_add(copies.saturating_add(1).saturating_mul(each));
-            if total > MAX_SVG_NODES || read > 8 * MAX_SVG_NODES {
+            nested = nested.max(level(n).saturating_sub(level(node)).saturating_add(within));
+            if total > MAX_SVG_NODES || nested > MAX_SVG_NESTED || read > 8 * MAX_SVG_NODES {
                 return false;
             }
         }
         if missing.is_empty() {
             open.pop();
             if let Some(id) = id {
-                counted.insert(id, Some(total));
+                counted.insert(id, Some((total, nested)));
             }
         }
         open.extend(missing);
@@ -746,6 +768,54 @@ fn webp(b: &[u8]) -> Option<Pixmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Elements one within another, by themselves or by what they refer to: drawn as far as they are read, on a small stack, and
+    /// left out past that.
+    #[test]
+    fn elements_deep_in_others_do_not_fill_the_stack() {
+        let of = |open: &str, close: &str, n: usize| {
+            format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"><clipPath id=\"c\"><rect width=\"5\" \
+                 height=\"5\"/></clipPath><mask id=\"m\"><rect fill=\"white\" width=\"5\" height=\"5\"/></mask>{}<rect \
+                 width=\"9\" height=\"9\"/>{}</svg>",
+                open.repeat(n),
+                close.repeat(n)
+            )
+        };
+        // each group draws the one after, some levels down
+        let used = |n: usize| {
+            let group = |i: usize| {
+                let next = format!("<use href=\"#g{}\"/>", i + 1);
+                format!("<g id=\"g{i}\">{}{next}{}</g>", "<g>".repeat(8), "</g>".repeat(8))
+            };
+            let groups: String = (0..n).map(group).collect();
+            format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"><defs>{groups}<rect id=\"g{n}\" \
+                 width=\"9\" height=\"9\"/></defs><use href=\"#g0\"/></svg>"
+            )
+        };
+        let mut pictures = vec![(used(5), true), (used(100), false)];
+        for (open, close) in [
+            ("<g>", "</g>"),
+            ("<g opacity=\"0.9\" transform=\"rotate(1)\">", "</g>"),
+            ("<g clip-path=\"url(#c)\">", "</g>"),
+            ("<g mask=\"url(#m)\">", "</g>"),
+            ("<svg x=\"1\" width=\"9\" height=\"9\">", "</svg>"),
+            ("<switch>", "</switch>"),
+        ] {
+            pictures.push((of(open, close, MAX_SVG_NESTED - 4), true));
+            pictures.push((of(open, close, 1000), false));
+        }
+        let drawn = move || {
+            for (svg, fits) in &pictures {
+                let img = decode(svg.as_bytes());
+                let drawn = img.is_some_and(|i| i.pixmap(9, 9).is_some());
+                assert_eq!(drawn, *fits, "{}", svg.get(..300).unwrap_or(svg));
+            }
+        };
+        let thread = std::thread::Builder::new().stack_size(512 << 10);
+        thread.spawn(drawn).unwrap().join().unwrap();
+    }
 
     #[test]
     fn png_and_svg_decode_garbage_does_not() {

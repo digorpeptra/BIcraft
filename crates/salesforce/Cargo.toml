@@ -15,6 +15,8 @@ exclude.workspace = true
 fake-server = []
 
 [dependencies]
+# threads let go (`threads`); in the tests, the variables of the fuzz smoke test (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
 bicraft-data = { workspace = true, features = ["http"] }
 bicraft-locale.workspace = true
 serde_json.workspace = true
@@ -24,8 +26,6 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 bicraft-salesforce = { path = ".", features = ["fake-server"] }
-# the replay and iteration variables of the fuzz smoke test (tests/fuzz_smoke.rs)
-bicraft-env.workspace = true
 
 [lints]
 workspace = true

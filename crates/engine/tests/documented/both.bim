@@ -1,0 +1,324 @@
+{
+ "name": "Docs",
+ "compatibilityLevel": 1567,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Kind",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "KK",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[KK]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Kind",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Kind]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Kind",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"KK\", INTEGER, \"Kind\", STRING, {{1, \"Tools\"}, {2, \"Paint\"}, {3, \"Wood\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Good",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "IK",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[IK]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Item",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Item]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "KK",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[KK]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Cost",
+      "dataType": "decimal",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Cost]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Tint",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Tint]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Good",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"IK\", INTEGER, \"Item\", STRING, \"KK\", INTEGER, \"Cost\", CURRENCY, \"Tint\", STRING, {{1, \"Saw\", 1, 20, \"grey\"}, {2, \"Drill\", 1, 90, \"red\"}, {3, \"White\", 2, 8, \"white\"}, {4, \"Blue\", 2, 9, \"blue\"}, {5, \"Plank\", 3, 4, BLANK()}, {6, \"Beam\", 3, BLANK(), \"grey\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Town",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "TK",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[TK]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Town",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Town]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Land",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Land]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Town",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"TK\", INTEGER, \"Town\", STRING, \"Land\", STRING, {{1, \"Lyon\", \"FR\"}, {2, \"Nice\", \"FR\"}, {3, \"Bonn\", \"DE\"}, {4, \"Oslo\", \"NO\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Cal",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Date",
+      "dataType": "dateTime",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Date]",
+      "isKey": true
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Year",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Year]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Month",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Month]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Cal",
+      "source": {
+       "type": "calculated",
+       "expression": "ADDCOLUMNS(CALENDAR(DATE(2007, 1, 1), DATE(2009, 12, 31)), \"Year\", YEAR([Date]), \"Month\", MONTH([Date]))"
+      }
+     }
+    ],
+    "dataCategory": "Time"
+   },
+   {
+    "name": "Sales",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "SK",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[SK]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "IK",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[IK]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "TK",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[TK]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Day",
+      "dataType": "dateTime",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Day]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Sent",
+      "dataType": "dateTime",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Sent]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Qty",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Qty]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Amt",
+      "dataType": "decimal",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Amt]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Order",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Order]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Sales",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"SK\", INTEGER, \"IK\", INTEGER, \"TK\", INTEGER, \"Day\", DATETIME, \"Sent\", DATETIME, \"Qty\", INTEGER, \"Amt\", CURRENCY, \"Order\", STRING, {{1, 1, 1, \"2007-02-27\", \"2007-03-02\", 2, 40, \"A1\"}, {2, 2, 1, \"2007-02-28\", \"2008-01-05\", 1, 90, \"A1\"}, {3, 3, 2, \"2007-12-31\", \"2008-01-02\", 5, 40.5, \"A2\"}, {4, 1, 3, \"2008-02-28\", \"2008-03-01\", 3, 60, \"A3\"}, {5, 4, 3, \"2008-02-29\", BLANK(), 4, 36, \"A3\"}, {6, 5, 1, \"2008-03-31\", \"2008-04-02\", 10, 40, \"A4\"}, {7, 2, 2, \"2009-02-28\", \"2009-03-01\", 1, 90, \"A5\"}, {8, 3, 2, \"2009-02-28\", \"2009-03-01\", 2, 16, \"A5\"}, {9, 7, 4, \"2009-03-31\", \"2009-04-01\", 1, 7, \"A6\"}, {10, BLANK(), BLANK(), \"2010-01-01\", BLANK(), 1, BLANK(), \"A7\"}})"
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Total",
+      "expression": "SUM(Sales[Amt])"
+     },
+     {
+      "name": "Orders",
+      "expression": "DISTINCTCOUNT(Sales[Order])"
+     },
+     {
+      "name": "Lines",
+      "expression": "COUNTROWS(Sales)"
+     }
+    ]
+   },
+   {
+    "name": "Loose",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Kind",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Kind]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Loose",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Kind\", STRING, {{\"Tools\"}, {\"Wood\"}})"
+      }
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "r1",
+    "fromTable": "Sales",
+    "fromColumn": "IK",
+    "toTable": "Good",
+    "toColumn": "IK",
+    "crossFilteringBehavior": "bothDirections"
+   },
+   {
+    "name": "r2",
+    "fromTable": "Good",
+    "fromColumn": "KK",
+    "toTable": "Kind",
+    "toColumn": "KK"
+   },
+   {
+    "name": "r3",
+    "fromTable": "Sales",
+    "fromColumn": "TK",
+    "toTable": "Town",
+    "toColumn": "TK"
+   },
+   {
+    "name": "r4",
+    "fromTable": "Sales",
+    "fromColumn": "Day",
+    "toTable": "Cal",
+    "toColumn": "Date"
+   },
+   {
+    "name": "r5",
+    "fromTable": "Sales",
+    "fromColumn": "Sent",
+    "toTable": "Cal",
+    "toColumn": "Date",
+    "isActive": false
+   }
+  ]
+ }
+}

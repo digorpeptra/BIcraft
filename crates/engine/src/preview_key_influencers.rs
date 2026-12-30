@@ -199,6 +199,7 @@ pub(crate) fn report_estimates(
     let (generation, model_hash) = (st.generation, st.model_hash(s));
     let now = limits.now;
     let clock = super::clock_key(s, limits);
+    let moments = super::moment::Moments::of(s);
     for page in report.pages.iter().take(pages) {
         for v in page
             .visuals
@@ -207,6 +208,7 @@ pub(crate) fn report_estimates(
             .filter(|v| is_key_influencers(v))
         {
             let applied = filters::collect(report, page, v, now);
+            let clock = moments.clock(s, v, clock, limits);
             let key = hash_of(&[
                 b"key_influencers",
                 &generation.to_le_bytes(),
@@ -607,6 +609,8 @@ fn estimate(
         _ => return Ok(none("unsupported", "this kind of target field is not estimated")),
     };
     let mut notes: Vec<String> = Vec::new();
+    // what the estimate leaves out for want of rows, time or memory
+    let mut short: Option<String> = None;
     if spec.categorical && !details.is_empty() {
         notes.push(
             "for a categorical target, Expand by sets the rows at which Explain by measures are evaluated; columns are counted per row of the target's table"
@@ -689,6 +693,7 @@ fn estimate(
                 "{} more Explain by fields are not analyzed (at most {MAX_FIELDS})",
                 spec.explain_by.len() - MAX_FIELDS
             ));
+            short = short.or(notes.last().cloned());
             break;
         }
         if Instant::now() >= deadline {
@@ -716,8 +721,14 @@ fn estimate(
                     analysed.push((*i, true, stats::analyse_field(*i, &fc, spec.goal), Vec::new()));
                     measures.push(*i);
                 }
-                Ok(None) => notes.push(format!("field {i}: more than {FIELD_ROWS} rows, not analyzed")),
-                Err(e) => notes.push(format!("field {i}: {e}")),
+                Ok(None) => {
+                    notes.push(format!("field {i}: more than {FIELD_ROWS} rows, not analyzed"));
+                    short = short.or(notes.last().cloned());
+                }
+                Err(e) => {
+                    notes.push(format!("field {i}: {e}"));
+                    short = short.or(notes.last().cloned());
+                }
             }
             continue;
         }
@@ -740,11 +751,13 @@ fn estimate(
         ) {
             Ok((_, true)) => {
                 notes.push(format!("field {i}: more than {FIELD_ROWS} rows, not analyzed"));
+                short = short.or(notes.last().cloned());
                 continue;
             }
             Ok((rows, false)) => rows,
             Err(e) => {
                 notes.push(format!("field {i}: {e}"));
+                short = short.or(notes.last().cloned());
                 continue;
             }
         };
@@ -852,6 +865,7 @@ fn estimate(
             }
             Err(e) => {
                 notes.push(format!("top segments: {e}"));
+                short = short.or(notes.last().cloned());
                 break;
             }
         }
@@ -938,6 +952,10 @@ fn estimate(
     if !notes.is_empty() {
         notes.truncate(20);
         o.insert("notes".into(), json!(notes));
+    }
+    super::put_ignored(&mut o, super::plan(&applied).ignored);
+    if let Some(why) = short {
+        super::said::put(&mut o, super::said::Lacks::Calculations, &why);
     }
     Ok(Value::Object(o))
 }

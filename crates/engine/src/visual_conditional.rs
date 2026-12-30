@@ -866,7 +866,17 @@ fn parse_gradient(v: &Value, ctx: &Ctx<'_>, what: &str) -> Result<Rule, String> 
             }
             Some(x) => {
                 let (c, val, percent) = stop(x, &format!("{what}.{name}"))?;
-                stops.push((name, c, val, percent));
+                // 0 % and 100 % are the lowest and the highest value, which Desktop writes without a number
+                let end = match name {
+                    "min" => Some(0.0),
+                    "max" => Some(100.0),
+                    _ => None,
+                };
+                if percent && end.is_some_and(|e| val == Some(e)) {
+                    stops.push((name, c, None, false));
+                } else {
+                    stops.push((name, c, val, percent));
+                }
             }
         }
     }
@@ -2415,5 +2425,18 @@ pub(crate) fn visual_conditional(s: &mut crate::Session, p: &Value) -> Result<Va
     if list.is_empty() {
         return Err("nothing to do: pass rule (with target?, series?) or conditional: [...]".into());
     }
-    crate::visual_props::edit_visual(s, p, |_, _| Ok(json!({ "conditional": list })))
+    let lost = list.iter().any(|item| {
+        let max = item.pointer("/rule/gradient/max");
+        max.is_some_and(|m| m["percent"] == true && m["value"].as_f64().is_some_and(|v| v < 100.0))
+    });
+    let mut out = crate::visual_props::edit_visual(s, p, |_, _| Ok(json!({ "conditional": list })))?;
+    if lost && let Some(o) = out.as_object_mut() {
+        let warning = "Power BI Desktop 2.160 draws no colour for a gradient whose maximum is a percent under 100: \
+                       give its maximum as a number, or as the highest value, for a report opened there";
+        let warnings = o.entry("warnings").or_insert_with(|| json!([]));
+        if let Some(list) = warnings.as_array_mut() {
+            list.push(json!(warning));
+        }
+    }
+    Ok(out)
 }

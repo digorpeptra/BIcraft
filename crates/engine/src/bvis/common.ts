@@ -9,8 +9,10 @@ import { dateLabel, formatNumber, isDateFormat } from "./runtime/format";
 import { inked } from "./runtime/contrast";
 import { LegendView, SWATCH, legendRowOf, mirrorLegend } from "./runtime/legend";
 import { rowFormat } from "./runtime/data";
-import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unread, unreadOf, whyEmpty, withRows } from "./runtime/cuts";
+import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unplaced, unread, unreadOf, whyEmpty, withRows } from "./runtime/cuts";
+import { everyTick, titled } from "./runtime/room";
 import { langOf, word } from "./runtime/strings";
+import { Bar, mirrorBar } from "./runtime/scroll";
 import { Look, clipTo, lookOf, swatch, textW } from "./runtime/style";
 import { Fills, fillsFromJson, fillsOf, rowColorIn } from "./runtime/fills";
 
@@ -76,6 +78,8 @@ export interface Out {
     faded?: number[];
     /** The legend whose entries overflow its row. */
     legend?: LegendView | null;
+    /** The scroll bar of the items without room. */
+    scroll?: Bar | null;
     /** What the layout leaves out past its limits. */
     cuts?: Cut[];
 }
@@ -93,12 +97,20 @@ export function layoutSaid(lay: Layout, d: Data, o: any, w: number, h: number, o
     const l = laidOver(one, h, (x) => withRows(x.u.cuts, d.unread), (x) => x.prims);
     const k = lookOf(o && o.style, o && o.$theme);
     const why = whyEmpty(l.out.u.cuts);
-    if (why !== null) {
+    const items = d.cols.reduce((n, c) => Math.max(n, c.cells.length), 0);
+    const none = unplaced(l.out.u.cuts, l.out.u.hits.length > 0, items, w, h);
+    if (why !== null || none) {
         l.out.prims = [];
+        l.out.u.scroll = null;
+        if (none) {
+            l.out.u.units = [];
+            l.out.u.legend = null;
+            l.out.u.outline = [];
+        }
     } else if (l.cuts.length > 0) {
         sayCuts(l.cuts, l.out.prims, k, langIn(d), w, h);
     }
-    sayEmpty(why, l.out.prims, k, langIn(d), w, h);
+    sayEmpty(why, l.out.prims, k, langIn(d), w, h, items);
     Object.assign(out, l.out.u);
     return l.out.prims;
 }
@@ -390,13 +402,16 @@ export function turnedOptions(o: any, locale: string): boolean {
     return turned(optGet(o, "style", "direction"), locale);
 }
 
-/** A finished layout in the reading direction of its options, `w` pixels wide, with `out`'s legend. */
+/** A finished layout in the reading direction of its options, `w` pixels wide, with `out`'s legend and scroll bar. */
 export function turn(prims: Prim[], o: any, locale: string, w: number, out?: Out): Prim[] {
     if (!turnedOptions(o, locale)) {
         return prims;
     }
     if (out && out.legend) {
         out.legend = mirrorLegend(out.legend, w);
+    }
+    if (out && out.scroll) {
+        out.scroll = mirrorBar(out.scroll, w);
     }
     return mirror(prims, w);
 }
@@ -436,7 +451,7 @@ export function plotBack(out: Prim[], l: Lines, left: number, right: number, top
     }
 }
 
-/** Bar `p` with the border the options set (`outline`). */
+/** Bar or point `p` with the border the options set (`outline`). */
 export function outlined(p: Prim, o: any, k: Look): Prim {
     if (optFlag(o, "outline", "show", false)) {
         p.stroke = optColor(o, "outline", "color", k.label);
@@ -465,6 +480,11 @@ export function titleOf(o: any, part: string, axis: string, k: Look, name: strin
     // a size of its own takes the room it needs, the labels' keeps the row
     const sized = textOpts({ t: own }, "t", 0, k.text).set.size;
     return { s, t, h: s === "" ? 0 : Math.max(TITLE_H, sized + 5) };
+}
+
+/** Title `t` in a visual `h` high: none in a low one (./runtime/room). */
+export function titleWithin(t: Title, h: number): Title {
+    return titled(h) ? t : { s: "", t: t.t, h: 0 };
 }
 
 /** Draws title `t` along the bottom, its row ending at `foot`. */
@@ -615,7 +635,8 @@ export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number,
     if (!shownOr(t, true)) {
         return;
     }
-    for (const v of d.ticks) {
+    const every = everyTick(d, bottom - top, t.set.size);
+    for (const v of d.ticks.filter((_, i) => i % every === 0)) {
         out.push(dressed(text(x, scale(d, bottom, top, v), tickText(t, d, v, lang, sfx), t.set.size, k.text, "end", 0), t));
     }
 }

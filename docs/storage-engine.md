@@ -146,24 +146,72 @@ backup's header and directory, `metadata.sqlitedb`, then each column when a quer
 - **What stays whole.** Smaller parts, a PBIT, a deferred part, and a session under a memory
   budget, which writes the backup to a temporary file ([beyond-ram.md](beyond-ram.md)); a budget
   set later does the same from the compressed part.
-- **Damaged files.** Each block is checked when it is decoded, so damage in a column nobody reads
-  no longer stops the file from opening: the query that reads the column says it. Whatever the
+- **Damaged files.** Nothing in a block says that its bytes are damaged: XPress9 has a checksum of its headers alone, and the package one
+  CRC-32 for the whole part. A block that does not decode is an error of the query that reads it; whatever the
   range decoder does not read is decompressed whole by the reference decoder, whose error is shown.
 - **The part stays in the file** (G263, `preview_store_part.rs`). `file.open` does not read the
   `DataModel` part into memory: the package keeps where it is, and the store reads each block's bytes
   from the file when it decodes it. Smaller parts are read as before.
 - **The CRC-32 is taken beside the first answer, not before it.** Every read takes the CRC-32 of the
-  pieces of 64 KiB it reads; a thread reads the others, and all of them together must give the package's.
-  The thread starts once the blocks are listed and leaves the disk to a query that reads: finding the
-  headers of the blocks while it read took ten times as long. A header is read alone, and compared with its
-  piece at the end. A save compares the CRC-32 as it copies the part.
+  pieces of 64 KiB it reads; a thread reads the others and leaves the disk to a query that reads. All of them together must give the package's. The
+  thread starts once the blocks are listed: finding their headers while it read took ten times as long. A header is read alone, and compared
+  with its piece at the end. A save compares the CRC-32 as it copies the part.
+- **What an answer waits for** (G951, 2026-12-28). By default for the check of what it read, where the file allows it: `known,read`, [below](#only-the-blocks-a-query-reads-2026-12-23); else, and always with `BICRAFT_CHECK_LATER=0`, for that of the whole part.
 - **The wait is at the end of the evaluation** (G776; `State::settle_later`, `State::settled` in `preview.rs`): the
   columns are decoded and scanned meanwhile, by a query or a visual. No answer leaves before the part was found
-  right; when it is not, everything read or computed from it goes and every question gets the error. Any other
-  reader of a column waits before it gets it.
+  right; when it is not, everything read or computed from it goes and every question gets the error. An answer that waits for nothing
+  else reads what is left on four threads (G852).
+- **`BICRAFT_CHECK_LATER=1`: answers first** (G852, 2026-12-26; off by default). The wait makes the first question read the whole file, whatever it asks. With this
+  setting it reads its own blocks alone. The others are read 4 MiB at a time once nobody has asked for anything for two seconds, or after a minute, then half of the time.
+  - **What that gives up.** A file damaged on the disk before it was opened, in bytes that still decode, may give a wrong value in the answers of the
+    first seconds. When the check finds it, every question from there on gets the error, which says that the answers before it may be wrong.
+    A program that asks one question and ends is not told.
+  - **What still waits**: whatever is written to a file (a save, a refresh, a backup moved to a temporary file), and a part decompressed whole.
+- **`read`: answers first where what they read says it is right** (G951, 2026-12-28; on by default). The blocks BIcraft writes say the checksum of their bytes
+  ([xpress9.md](formats/xpress9.md#61-compression-modes-framingplanmode)). When every block decoded so far had it, an answer waits for nothing else; when one said nothing (a file of Power BI Desktop or of an earlier BIcraft), it waits for the
+  whole file.
+  - **What that gives up.** Damage where nobody read is said when the rest was checked, not before the first answer. No value comes from damaged bytes.
+- **`known`: a file checked before answers at once** (G951; on by default; `preview_store_known.rs`). When a check finds a file right, the CRC-32 of each piece of 64 KiB of its `DataModel` is kept, with the file's
+  length, time and system mark, in `checked-files` in this user's cache folder (`BICRAFT_CHECKED_FILES` names another, or `off`; [What is kept on this computer](#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976)). The next opening of the same file, whoever wrote it, compares each piece it reads
+  with the one kept, and checks the whole again behind. Where the chunks start is kept too, which spares a read of the disk for each 2 MiB. A file never seen, or changed in any way the system shows, is checked first.
+  - **What that gives up.** The same as `read`. A program of the same user that writes both the file and the record is not stopped, but it could as well write a file whose own CRC-32 is right.
+  - A record cut, damaged, of another file, or in a folder others may write in says nothing. One whose file gave another piece is removed, and every question gets the error from there on.
+  - `known,read`, the default since 2026-12-28 (the maintainers' choice), answers first in either case.
+- **What the file says of itself without these** is not enough (24 bits drawn in the data of one file written before, one changed at a time): the size of a block told 3, the least and greatest id of a segment 3; 6 changed an index or a
+  hierarchy no question of the trial reads, and 12 gave a row or a few another id of the same segment, which nothing in the file contradicts.
 - **A file changed by another program** gives an error, never other values: by its size and
-  time, and by the pieces' CRC-32 when these are the same. What was decoded before the change is still
-  answered. After BIcraft saves the file, the store reads the part where it now is (`rebind`).
+  time, compared after each read, and by the pieces' CRC-32. With `BICRAFT_CHECK_LATER`, when only the system's own mark of the file changed (its number and the time of its last change
+  on Unix, its creation on Windows), the whole part is checked before the answer. What was decoded before the change is still
+  answered. After BIcraft saves the file, the store reads the part where it now is (`rebind`); a check that meets the save
+  finds nothing and is tried again.
+- **Only what the first answers use** (G852, 2026-12-27). What a first question decoded or made and did not use was most of what it still waited for.
+  - *The columns a question names are read together* (`read_together` in `preview_eval_readied.rs`): their blocks are decompressed at once, on every thread, by lots of 48 MiB of blocks, then the columns are made side by side. One that no branch taken reads is made too. Under
+    a limit on memory it is done for what a quarter of the budget holds, reserved first; the others are made when they are read, as before.
+  - *The report's first page* (`preview_first_page.rs`): the blocks of the columns its visuals name, their measures and the relationships between their tables are decompressed as soon as the layout is read, one lot at most. Nothing is made of them until a question asks, and they are let go after five seconds.
+  - *Numbers whose place is not asked for* (`Values::later`, `Numbering` in `crates/scan/src/firstmet.rs`). The value of a number on a line over its id needs no dictionary and no code: a sum, an average, a count, a list ordered by it read the ids. The distinct values, and the code of
+    each, are found when a question groups, filters or counts by them. Until then the column takes the memory of its packed ids.
+  - *Many ids numbered on every thread* (`first_met`). The rows are dealt by ranges of ids cut from a sample, each range is sorted alone, a bit marks the first row of each id, and the codes are the ranks of these rows: those that reading the rows in order gives, which `firstmet.rs` compares on
+    random columns.
+  - *The texts of a short list* (`some_values` in `crates/vertipaq/src/some.rs`). Up to 1,024 texts of a dictionary of 4 MiB or more are read from their own pages: the handle of each says its page and place, the pages are found by their own headers. When their blocks are more than
+    half of the dictionary, after three such lists, or when a page is not where it should be, the dictionary is read whole. What a list orders its ties by is read whole too.
+  - *A relationship between whole numbers* is indexed on every thread; keys that follow one another need no table.
+  - *The check of the whole file* starts once the model is read, in pieces of 4 MiB on two threads, four when an answer waits for nothing else, and is awaited once, at the end of the evaluation: a dictionary read half-way no longer waits for it.
+- **Only the rows shown, only what is asked** (G852, 2026-12-28).
+  - *A list reads what it shows in its rows alone* (`preview_eval_shownrows.rs`, `preview_store_fewrows.rs`, `row_ids` in
+    `crates/vertipaq/src/rowids.rs`). `TOPN(100, SELECTCOLUMNS(Sales, …), [amount], DESC, …)` needs every row of the column that orders it first, and a hundred
+    of the others: their blocks are decompressed together, the ids of the rows taken out of their words, the values out of the dictionaries, which are not opened.
+    No segment is copied, no id numbered. A later key of the order is read in the rows that tie. What a column gave is kept for the same list; other rows of
+    it read the column whole. For a query of one `TOPN` of 512 rows at most over `SELECTCOLUMNS` of columns of a table, filtered or not; a filter's columns are read whole.
+  - *A relationship between texts is read from the file* (`preview_store_joins.rs`). A backup holds the index of each relationship (its `R$` table): the row of
+    the other table for each data id. It is a few MiB, where matching the keys reads both dictionaries and hashes every text. It holds for the columns of this backup and the language
+    its model had; anything else (a table refreshed, another culture, an index that names a row the table has not) has its keys matched as before. It is read beside the columns.
+  - *The blocks of some columns are decompressed while those before them are made* (`read_together`; `decode_ahead` in `crates/xpress9/src/dec_ranges.rs`): what is
+    being decoded is waited for by who reads it, and nothing else is.
+  - *A column whose ids are far apart from 2^18 on* (2^23 before) is numbered when a code is asked for; one whose dictionary numbers its values as the rows meet them is told so
+    from 2^15 values, where it took a sixteenth of the rows.
+  - *A few texts are looked for among those of the file* (`preview_store_sought.rs`). The values a `TREATAS` lists for a text column of 2^18 values or more are compared with the first
+    sixteen characters of each, in one pass on every thread, and those alike read whole. The table that finds any text hashes every one first. What was found is kept; past sixteen different texts, or in a language whose texts
+    are alike in more than case, the table is made as before. The column's dictionary is decompressed with its ids.
 - **Memory.** 117 MB at the peak of a first answer over 10 M rows, 309 MB when the part was held
   twice (the package's and the store's).
 
@@ -259,6 +307,12 @@ thread). That cost is why a thread was only started per 512 Ki rows, so every sc
   caller waits for the last tasks without parking either.
 - **Nested loops** stay in the team of the loop they are in; a worker between two tasks of the outer loop
   takes theirs.
+- **No loop under a lock that a task may wait for** (2026-12-26, G863). A task that makes a value kept in a `OnceLock` by
+  a loop waits for the workers, which may all wait for that value; and a worker that waits for its loop takes other tasks,
+  which may ask for the same value. The question never ends. `scan` and `engine` therefore fill a `OnceLock` by
+  `pool::Once::once` alone: inside a loop, the loops of what makes the value stay on its thread (`pool::alone`). Their
+  `clippy.toml` refuses `get_or_init`. Where others can do without the value, the first one makes it with every
+  worker, under no lock, and they count for themselves (`Counted::all`, the counts of many groups).
 - **Background job.** The aggregation build's thread (`pool::set_background`) sends its loops to a
   small pool of its own, sized for `BICRAFT_AGG_THREADS` (a quarter of the threads). A query's
   scans never queue behind the job's. `pool_foreground_latency_under_background_load`: a
@@ -269,6 +323,14 @@ thread). That cost is why a thread was only started per 512 Ki rows, so every sc
   `counts_parallel`) redo the whole work on the calling thread rather than answer with a part
   missing. Before, a failed chunk was silently dropped there. The pool's workers survive
   (`pool_task_panic_is_a_failure_not_a_crash`).
+- **Told to stop** (2026-12-28, G960). A question answered by the plan by blocks runs under a `pool::Stop`: the caller's flag, the
+  time it has, `dax.cancel`. Every thread of a loop asks it between two tasks and every 64 Ki rows of a scan
+  (`pool::read`); a loop on one thread asks it every 8,192 steps (`Looks`, `.looking()`). A loop that is stopped gives nothing: the
+  stack unwinds to `pool::stoppable`, by `resume_unwind`, without a message or a hook, so that no part of a table is taken for the table, a
+  value made once (`OnceLock`) stays to be made, and no caller has to tell a stop from an answer. The rule for whoever writes under it:
+  what others will read is put in its place whole, after its last loop, never taken out while a loop runs; `pool::unstopped` is there for what cannot
+  be. A loop started while the stack unwinds (by what is dropped) runs to its end. In the browser, where a panic ends the program, nothing is
+  stopped so: the evaluation looks at its time between operators, as before.
 - **Thresholds**, re-tuned with the kernels' micro-bench at 50 k – 2 M rows, 20 threads, sweeping
   the rows per worker from 512 Ki down to 16 Ki (`BICRAFT_SCAN_ROWS_PER_THREAD`,
   `BICRAFT_SCAN_PARALLEL_MIN_ROWS` override them for such sweeps). One worker per 64 Ki rows (one
@@ -459,6 +521,23 @@ of 64 groups and up), `words_are_emptied_before_they_overflow` (ids near 2^32),
 `a_range_of_ids_is_found_in_the_packed_words`, `a_few_ids_of_a_small_table_keep_their_rows`,
 `rows_are_counted_under_the_codes_of_their_ids`, `a_kept_table_of_wide_values_serves_a_total_then_many_groups`.
 
+### The least and the greatest by group (`crates/scan/src/ends.rs`, 2026-12-25, G824)
+
+`MIN` and `MAX` by group read the rank of each row's value in the order of the column: its data id, the code of that id, then the rank of the code, two
+tables as long as the column has values, met in no order.
+
+- **A value-encoded column** has its ids in the order of its values: the least and the greatest id of each group are the answer, no table is read and
+  the column is not ranked. The codes of the ids met are listed in order at the end (a bit for each, then the bits before each word).
+- **Another column**, of at most a value for four rows: the ranks are written by data id first, one table to look into.
+- A group is 8 bytes side by side. A blank's id is below the others': less the first one, it is larger than any.
+
+### Blocks of one group (2026-12-25, G824)
+
+Facts written day after day have thousands of rows in a row of one date, a run of the segment. Under a filter their rows were listed and
+added one by one. A block (2,048 rows) in one run of each grouping column, or in at most eight runs of the only one, is now added as a total is: a vector at a
+time, the rows dropped masked, or listed alone when they are few. Rows are counted without being listed at all (`Sink::COUNTS_ROWS`).
+Tests: `ends_by_id_are_those_of_the_values`, `sums_and_counts_of_rows_in_order_match_a_naive_loop`.
+
 ### Distinct counts (`crates/scan/src/distinct.rs`, 2026-12-23)
 
 - **By data id.** A compressed column's distinct data ids are its distinct values when no two of them
@@ -479,6 +558,11 @@ of 64 groups and up), `words_are_emptied_before_they_overflow` (ids near 2^32),
   in a bitmap, when it has a row for 256 of them, else by 11 bits at a time (a radix sort). The lists
   hold data ids when each has a value of its own, as the bitmaps do: the code of an id, read from a table of
   as many entries as the column has values, is looked up only for the lists somebody asks the codes of.
+- **Long lists are not merged for a subtotal** (2026-12-25, G758, `long_lists`). Lists that hold more than a value for four rows are
+  left alone: a scan of the rows by the subtotal's own groups costs less than merging them on one thread. Counting the rows' own
+  combinations of group and value instead of listing them (numbers, no lists) was tried beside the lists by place, and took half as long again.
+- **Counted and merged by every worker** (2026-12-24, G758): the bits of each group's bitmap, and the bitmaps of
+  finer groups put together for a subtotal.
 - **Groups that are attributes of the counted values** (the customers of each city, counted on the
   sales' customer key; `distinct_own`): a value is then in one group only. The rows are scanned
   without that column, and the values found are dealt out to their groups.
@@ -533,6 +617,10 @@ vectorize, so it brings ~10–20 % on the scans, mostly from unpacking.
   filter on another table's column, a slicer's, is a grouping from the first query: the next value picked is read from
   what it kept. Tables under 128 Ki rows keep the grouped scan, as does whatever evaluates an expression for each of several
   rows or changes the filters twice.
+- **The condition of a measure** (`Engine::conditions_apart`, 2026-12-24, G758): in
+  `CALCULATE(DISTINCTCOUNT(T[a]), T[b] = 2)` by month, `T[b]` was a grouping column beside the month, whose bitmaps it multiplied by its
+  values. Where they pass 4 MiB, a filter on a column of the scanned table that has been the same in every cell so far stays in the base;
+  the first cell that has another one brings the grouping back, for one scan more.
 - **Whole-column aggregations** (no filter, no grouping): sums, counts, min / max and distinct
   counts by one parallel scan; the aggregations that need every value (`MEDIAN`, `STDEV`, `VAR`,
   real-number sums) from the rows per code of the whole column, counted once (RLE runs one step
@@ -784,9 +872,15 @@ read had more than 4 M combinations of values or the body a `VAR`.
   visual's cells differ by, is computed in one pass and kept with the grouped scans. Values of several kinds are
   dealt out by cell, each cell added by one thread, or, where the order does not matter (counts, extremes), each task
   adds its own rows and the tasks' few cells are added together (G734).
-- **Few combinations.** A body of few combinations of values (for the cells of a grouping one per 128 rows since 2026-12-24, 2,048 at least; for one cell, and for all
-  before, when sums by blocks were added by one thread, one per 32) is evaluated once for each and weighed by its rows; its values come by
+- **Few combinations.** A body of few combinations of values (for the cells of a grouping one per 128 rows since 2026-12-24, 2,048 at least; for one cell
+  one per 32) is evaluated once for each and weighed by its rows; its values come by
   blocks from 4,096 combinations on. Sums are exact either way, so the choice changes no answer.
+- **Which way first** (2026-12-25). An iterator is tried on vectors ([below](#row-expressions-on-vectors-preview_eval_vectorsrs-2026-12-24-g686)),
+  then as arrays of numbers, then with tagged values; each gives the whole up to the next. All read the numbers of a column
+  from one table (`Flat`, kept with the column and counted with it) or by row (`RealValues`), and those of a related column from one
+  for the query. Since sums of doubles are exact on each of them, cost alone chooses.
+- **Amounts beside whole numbers** (`IF(c, amount, 0)`) make a decimal number, added in units and divided once on every way, the
+  general evaluator's too: as doubles, each amount would be rounded before it is added.
 - **Values of one kind** (`preview_eval_blocks_typed.rs`). When every operation gives a decimal number, an amount or a
   truth, whatever the row, a block is an array of machine values: `+`, `-`, `*`, `/`, and since G772 comparisons (but
   `==`), `&&`, `||`, `NOT`, `IF`, `ISBLANK`, `COALESCE` and the conditions of a `FILTER` made of them. A block with a result that is
@@ -800,6 +894,9 @@ read had more than 4 M combinations of values or the body a `VAR`.
   logarithms, `TRUNC`, `ROUNDUP`, `ROUNDDOWN`, `QUOTIENT`, `CEILING`, `FLOOR`, `MROUND`, `DATEDIFF`,
   `EDATE`, `EOMONTH` and the parts of a date or a time. The evaluator and the blocks call the same
   function.
+- **A place among the values** (`preview_eval_blocks_placed.rs`, 2026-12-28, G925; asked by the plan by blocks alone): a median or a percentile of the
+  expression in each cell. The values of some rows say between which two numbers it is; one pass counts those before and keeps those between
+  ([how](batch-evaluation.md#ranks-of-many-values-medians-of-expressions-deep-pages-2026-12-28)).
 - **Texts** (2026-12-23, second step) are chosen (`IF`, `SWITCH`), joined (`&`, `CONCATENATE`) and
   compared, by their place among the program's texts or those a block made. A comparison that reads one column
   is evaluated once per value, by the evaluator: a constant matches a text as its column stores it.
@@ -822,6 +919,63 @@ Tests (`preview_eval_blocks_tests.rs`): random row expressions, sources and cont
 must be the same bits as with the path off, and as the evaluator's without the storage engine for
 the bodies it adds row after row. Measures:
 [benchmarks.md](benchmarks.md#margins-over-doubles-and-divisions-2026-12-23).
+
+### Row expressions on vectors (`preview_eval_vectors.rs`, 2026-12-24, G686)
+
+The programs above hold a tagged value for each row, looked at again by each operation, and one thread added them
+all: about 320 instructions a row for `SUMX(T, IF(T[a] > k, T[b], 0))`. Bodies that read fewer combinations of values were
+evaluated once for each combination, one after the other. Now the usual operations have a type before any row is read
+and run over plain arrays, inside the grouped scan: about 100 to 150 instructions a row.
+
+- **Types first.** A register is doubles, dates, Currency units, amounts beside whole numbers, or flags, with one byte a
+  row for what is blank or failed, and none where nothing can be. Leaves are columns, `RELATED` columns, constants and
+  conditions on one column; operations are `+ - * /`, comparisons, `&&`, `||`, `AND`, `OR`, `NOT`, `IF`, `SWITCH`,
+  `DIVIDE`, `COALESCE`, `ISBLANK`, `ABS`, variables. Any other operation, or mix of types, leaves the whole expression to
+  the blocks.
+- **What an array holds is known.** Each column keeps its values as 8 bytes a code with its least and greatest value
+  (`Flat`, `preview_store.rs`). The largest magnitude of each result follows: an operation that could pass what a double
+  or 64 bits hold exactly is not typed, or looks at its results and gives the expression back. A Currency over
+  0 fails the row, which counts only if the branch is taken.
+- **Reading.** A column of numbers whose stored ids say its values (`a + b` times the id) is computed from them, with no
+  table to look in, once it has more values than the nearest cache holds. Another one with nearly as many values as rows is read
+  as one number a row: decimal numbers as sums of doubles read them, whole numbers and amounts as the sums of `ByValue` do, in 32 bits a row or
+  fewer (`preview_eval_blocks_held.rs`, 2026-12-27, G913): the least number is taken away and what is left divided by the step they all
+  share, so that amounts in cents take a hundredth of the range of their ten-thousandths. They are made by the first question that reads them and kept with the column.
+- **Conditions.** A comparison with a constant is answered for the whole column when its least and greatest value agree,
+  by code when the column has at most a quarter as many values as rows, else row by row. Where numbers go up with their ids (the two cases
+  above but doubles), the constant is looked for among them once, by halves, and each row compares its id with a range of ids: no number is computed (G913). The condition of a
+  `FILTER` over more than one value per 16 rows for each thread runs in the same block as the body; where it keeps under a quarter of a
+  block, only those rows are computed. A condition on fewer values is judged once for each, as before.
+- **Exact sums in any order.** Currency, and whole numbers, are added in 64 bits by the thread that reads the rows, beside
+  their sum as a double, which tells the bits above when there may be some; each cell of a small grouping has four
+  places taken in turn, since a sum waits for the one before it.
+- **Whole numbers past 2^53** (2026-12-28, G946). A product, a sum or a difference of two whole numbers by type, which a double may not hold and 64 bits surely do by the largest value of each column (under 2^62), is computed as whole numbers of 64 bits (`Kd::Long`): what is made of it by `+`, `-`, `*`, `IF` with a blank and
+  the aggregation stay so. Beyond, or with decimal numbers, the expression goes back to the program, a value at a time, as before.
+- **On this processor's vectors** (G913). Each operation over a block is compiled once for each width of vectors, as the scans are (`scan::wide`). Two things
+  kept its loops from being vectors, and are to be watched for: a loop hidden in `extend`, a function of its own that is compiled for the oldest processor; and a value read
+  through a reference while bytes are written, which the compiler must read again for each row.
+- **Amounts beside whole numbers** are added in units and divided once, as on every way. A cell that turns out to hold whole
+  numbers alone is added as such: past 2^53 units a double would round them.
+- **Doubles** (`CellSums`, `crates/scan/src/exact.rs`, 2026-12-25). Each value is cut in two whole numbers of 64 bits as it is
+  added, 81 bits in all under the largest value the thread has met, so that a cell takes three additions a row; what is left of
+  a value far smaller is added alone. A larger value, or 2^21 rows, empties the words in the cells' exact sums. The rows
+  of one cell are added in lanes. Before, one thread added each cell in the order of its rows, or tasks of rows
+  of a fixed size with compensated sums, so that the last digits were the same on any number of threads.
+- **Who adds.** Each thread adds the rows it reads, for every cell, on fewer threads when the sums are large beside the rows.
+  Vectors dealt their values out by cell while an order had to be kept: that was slower in every question timed since (1 M and 10 M
+  rows, a thousand cells to one a row), and is gone. The arrays of numbers still deal theirs past 1,024 cells, and take the groupings
+  of over 2 M cells with under two rows each, where each row waits for a sum no cache holds.
+- **Which way.** Sums of exact products keep their own scans (above) when the key of these has at most one group per 8
+  rows (4,096 at least), or one a row where vectors do not compute the expression. Combinations of values are still
+  evaluated once each where they are few beside the rows, counted in every cell asked. The rules that kept one order of
+  addition (a grouping counted for 32 cells however many it had, a list for few rows a cell) went with it.
+- **Several members for a row** (`Engine::fanned_totals`, `preview_eval_fan.rs`). Through a many-to-many relationship each
+  cell was a pass over the facts. The values are added up once by class of keys that lead to the same members, then each
+  class is given to its members, as sums of exact products already were.
+
+Tests (`preview_eval_vectors_tests.rs`): random conditions, branches, divisions and arithmetic against the general evaluator
+and against the blocks; the same bits on 1, 2, 3 and 7 threads; values the arrays may not hold.
+`preview_eval_fan_tests.rs` asks such iterators through relationships of several kinds.
 
 ### Conditions of a `FILTER` (`preview_eval_once.rs`, 2026-12-22, G235)
 
@@ -955,6 +1109,8 @@ the time went there and not in reading the rows.
 - **Runs of days.** The days each cell sees are read once off the calendar's rows, as runs of places in the order of the days; each
   function gives runs again, by the evaluator's own arithmetic (`moved_dates`, `period_from`, `period_around`).
 - **One context.** The filter context is the evaluator's, made for one cell; the cell's own filters and the days' are taken out of it.
+- **The days a function reads** are the runs less what the other filters of that context hide of the calendar: a condition on the month set beside a period, or within it, stays a filter of its own, which the
+  scan obeys and the next date function has to as well (`shown_days`, G822).
 - **One scan** by day and by the other grouping columns, the columns in the grouping's order, so that it is also the one of the
   plain sum by day. By month, it is made first and the plain sum is folded from it (`read_period_first`), the rows of each value too
   (`refold`). Under a slicer that leaves less than a quarter of the days, only the days needed are read.
@@ -967,8 +1123,30 @@ the time went there and not in reading the rows.
 - **First rows.** Under a `TOPN` ordered by a grouping column first, a `SUMMARIZECOLUMNS` of composed measures computes every
   value and makes the rows of the first groups alone (`first_rows_of`), kept for the next time.
 - **Otherwise** (a calendar of the model, week functions, a period inside `KEEPFILTERS`, a date column reached by another grouping table,
-  dates before 1900) the cells are evaluated as before. So are a function of dates within a period and a condition on another column of the
-  calendar, which the runs of days do not tell (`days_are_told`, G822), and the first or last day with rows where a date is on two rows of the calendar (G858).
+  dates before 1900) the cells are evaluated as before.
+
+### Conditions up to a value of the cell (`preview_eval_upto.rs`, 2026-12-25, G804)
+
+`VAR last = MAX('Date'[Date]) RETURN CALCULATE([Sales], FILTER(ALL('Date'), 'Date'[Date] <= last))` by month kept other days in
+each cell. The [running totals above](#running-totals-in-one-pass-preview_eval_sweeprs-2026-12-24-g490) take the day as a
+grouping column alone, so a filter, its groups and their sum were made for each month, for each measure that names the total.
+
+- **What it takes**: `FILTER` over `ALL` or `ALLSELECTED` of a table or of its columns, or the condition alone, the condition being
+  comparisons (`<`, `<=`, `>`, `>=`, `=`, `==`) of the table's columns joined by `&&`: a running total, the last twelve months, a year
+  to date or a year before written by hand. The table is one whose rows no other table filters (a dimension at the end of its
+  relationships), the values compared are numbers above 0 or dates.
+- **The bounds** are any expression that the row does not change: variables, the first, last or only value of a column, operators and pure
+  functions. The tree of the cells computes them, once for each different context they can see, variables included.
+- **Runs.** In the order of the axis (the one column compared, or the key of the table), a comparison of the axis keeps a run of places,
+  found by bisection. One of another column keeps a list of runs, found once for each value of the bound. A cell keeps what
+  they have in common, and what `ALLSELECTED` leaves.
+- **One context.** The evaluator makes the filter context for one cell, from the same filter with values written out in the place of the
+  bounds; the filter it gives is taken out, and the scan is by the axis. The totals are those of the
+  [periods](#periods-in-one-pass-preview_eval_periodsrs-2026-12-24-g760).
+- **First.** The scan by day is made before the plain sum by month, which is then folded from it, also when the measure divides the
+  sum (`SUM(…) / 1000`).
+- **Otherwise** (`||`, `NOT`, a condition on a function of the column, a measure as a bound inside the `FILTER`, a filter that
+  replaces a column of the same table inside, distinct counts and medians) the cells are evaluated as before.
 
 ### Lists in a condition (`preview_eval_inlist.rs`, 2026-12-24, G643)
 
@@ -1057,7 +1235,7 @@ hash, then a scan of the cell's own.
   read `Sales` in the context that keeps the rows, instead of listing them, when the body reads the
   row alone. A condition with a value of the cell, over a cell that shows less than 1/256 of the
   table, still lists its rows: a filter over the whole table would cost more. Fewer than 64 rows
-  kept are added one by one, as those of a list are, so that a sum of doubles has the same last digits.
+  kept are read one by one, as those of a list are.
 - **A value of each cell in the condition** (`preview_eval_cellrows.rs`, 2026-12-23, third step),
   `FILTER(Sales, Sales[Amount] > AVERAGE(Sales[Amount]))` by month, or beside a variable of the
   measure: each cell kept its own rows, with one pass over the table and one scan each. A grouping
@@ -1199,6 +1377,24 @@ list it ranks among again for every customer.
 Tests: `preview_eval_cells_tests.rs`, and these shapes in the random comparison below.
 Measures: [benchmarks.md](benchmarks.md#tables-iterated-in-the-cells-2026-12-23).
 
+### Members ahead of the cell's (`preview_eval_ahead.rs`, 2026-12-25, G805)
+
+A rank written by hand, `VAR me = [Sales] RETURN COUNTROWS(FILTER(ALL(Product[Name]), [Sales] > me)) + 1`, and the sum of the best,
+`SUMX(FILTER(ALL(Product[Name]), [Sales] >= me), [Sales])`, compared each member with the value of each cell: the square of
+the members.
+
+- **What it takes**: `COUNTROWS` or `SUMX` of `FILTER` over `ALL` or `ALLSELECTED`, one of whose conditions joined by `&&` compares
+  (`<`, `<=`, `>`, `>=`) a value of the member with a variable of the cell. The other conditions choose the members first.
+- **One list.** The members and their values are computed once for each different context they can see
+  ([above](#tables-iterated-in-the-cells-preview_eval_overrs-2026-12-23-g238)), and sorted by the value compared. The cells, sorted by
+  theirs, are gone through beside them.
+- **The sum** goes on from one cell to the next. It is exact and rounded once ([Sums of doubles](#sums-of-doubles-cratesscansrcexactrs-realsrs-2026-12-24-g772)),
+  so it is the one the evaluator gives in the order of the rows.
+- **Otherwise** (numbers past 2^53, texts, a variable used in the value added) every member is compared as before.
+
+`RANKX(FILTER(ALL(…), condition), …)` computes its condition over the members too, where the evaluator asked for it one
+member after the other.
+
 ### The rows of a table as cells (`preview_eval_rowaxes.rs`, `preview_eval_onerow.rs`, 2026-12-24, G643)
 
 `SUMX(Lot, [Stock] * Lot[Unit Cost])` asks a measure for each row of a table that leads to others (a lot has a
@@ -1219,6 +1415,8 @@ each row wrote a flag for every row of the table and of those it leads to: the s
 - **What the rows read**: their own columns, `RELATED` ones, `ISEMPTY`, `COUNTROWS` and iterators over `RELATEDTABLE` or
   `CALCULATETABLE` of a table, the variables of the cell (each listed once for each context it can see), columns that
   `ADDCOLUMNS` or `SUMMARIZE` add, and any `FILTER` between them.
+  A measure in the rows of a `CALCULATETABLE` is not under its filters: such rows are read so only when the row itself filters
+  the columns those filters are on (G794).
 - **A variable that holds a table** (`VAR S = FILTER(ADDCOLUMNS(VALUES(Subject), "@a", [Average]), …) RETURN DIVIDE(SUMX(S, …), SUMX(S, …))`)
   is written where it is iterated, when it is read nowhere else.
 - **Not taken**: a table with no column of different values, or that leads to one; a `USERELATIONSHIP` in the rows of a table with several
@@ -1236,6 +1434,65 @@ of rows up to a bound or from one are known beforehand, anything else folds the 
   aggregation, beside filter arguments that few contexts share.
 - **The last value of each**: `MAXX(TOPN(1, Report, Report[Day], DESC), Report[Done])` (and `MINX`, `SUMX`, `AVERAGEX`, `ASC`) is the
   last group of the same list, ties together, a blank before every number as a sort puts it.
+
+### Rows beside a value of their group (`preview_eval_within.rs`, `crates/scan/src/between.rs`, 2026-12-26, G833)
+
+`SUMX(VALUES(Sales[Customer]), VAR m = CALCULATE(AVERAGE(Sales[Amount])) RETURN CALCULATE(SUM(Sales[Amount]),
+KEEPFILTERS(Sales[Amount] > m)))` is a cell for each customer. The groups in order of the section above are those of every customer and
+amount: about as many as the rows when amounts seldom repeat, too many to be numbered or held on some models. When every cell reads rows of its own, the
+values its conditions compare with are now computed first, for all the cells. One pass over the rows then keeps each one that lies within the
+limits of its own group (`rows_between`), and the aggregation is a grouped scan of the rows kept.
+
+- **Taken**: the conditions of the section above (`>`, `>=`, `<`, `<=`, `=`, joined by `&&`, on one column of numbers or dates), in
+  `KEEPFILTERS` or not; any aggregation of a column the scans have, not sums alone; the value beside which the rows are put is any
+  expression of the cell (`AVERAGE`, `MIN`, `MAX`, `MEDIAN`, `ROUND` of one, a variable given around the members).
+- **The numbers compared** are those the column's sums keep, one a row, where nearly each row has its own decimal number (`scan::Beside::Rows`), else by code; they are not
+  made again for each question (2026-12-27, G913).
+- **Many whole numbers, or amounts**, are not made into a table either (2026-12-28, G946): the ids of `ByValue`, or the column's own where they follow its numbers, are turned into the doubles compared a block at a time (`scan::Beside::Even`).
+- **Judged and added in one reading** (2026-12-28, G946, `scan::sums_between`): where the cell wants the sum over its members of what each keeps, which member a row is of says nothing more once the row is judged. The sums of whole numbers and amounts
+  are then added by cell in the same pass, no mask made and no second scan. The limit of a member that is one aggregation as it is is read out of the scan that made it, no value of the evaluator between them.
+- **Left to the groups in order**: two cells that read the same rows with other limits; a column of few values beside the rows (under one
+  place of a group and a value for 8 rows), whose groups are few, kept, and serve other conditions.
+
+### Limits on a column of many numbers (`preview_eval_limits.rs`, `scan::Span`, 2026-12-28, G946)
+
+`Sales[Amount] > 10` was asked of every value of the column, made a table of truths, checked for being true everywhere, hashed, turned into bits, and looked up once a row. Of two million values that costs more than reading ten million rows. The rows of such a column
+have ids that follow its numbers: its own, or those of `ByValue`. So the condition is asked of some thirty numbers, by halves, until the first id it holds of is known, and the filter is two ends (`FKind::Limits`) with what it says of a blank. The condition itself is asked, not a rule about it: what it rounds or converts is what the ends have.
+
+- **A scan compares the ids** with the ends, a vector at a time (`Selection::spans`), and passes over the segments and zones whose least and greatest id lie outside, as it does for any filter. Two limits on one column are one, and one that every number meets is no filter.
+- **Taken**: `<`, `<=`, `>`, `>=` between a column of whole numbers or amounts and a number that is the same for every row, and several of them joined by `&&`, in `FILTER`, as an argument of `CALCULATE`, or in the rows that a one-pass grouping reads.
+- **From 131,072 different values on**: the table of truths of fewer stays in a core's cache, and a column of few values is worth grouping by when its limit changes from one cell to the next.
+- **Computed from the column** (`Sales[Amount] * 1.2 > 100`): no two ends tell it. A value judged alone costs about what sixteen rows cost by vectors, so a column with more than one value for sixteen rows, from 65,536 rows on, is judged where its rows are, by the program that judges conditions on several columns (`many_for_rows`, `preview_eval_factrows.rs`).
+- **Left as codes**: decimal numbers, dates, `=` and `<>`, numbers more than 2^32 steps apart. Who reads the filter by code has its codes, made once.
+
+### Ranks within groups (`preview_eval_arranged.rs`, `preview_eval_among.rs`, 2026-12-26, G833, G846)
+
+`RANK`, `ROWNUMBER`, `INDEX`, `OFFSET` and `WINDOW` sort a relation, then look for the current row in it. The general evaluator does both for
+every row, so ranking a table took the square of its rows. The relation is now sorted once (`Arranged`): rows by partition then order, on
+the scan pool, each row's place and rank read off in one pass, and an index of the columns that tell the current row.
+
+- **Who shares it** (`Asked`). A variable that holds a table is the same table for every row. `ALL`, `ALLSELECTED` (also when no relation is
+  written), `SUMMARIZE`, `CROSSJOIN`, `FILTER` and `ADDCOLUMNS` over them do not read the row's own filters; a measure in `ORDERBY` or in
+  such a table reads those that are not on the relation's columns, which its context transition replaces. These filters, the outer ones where
+  `ALLSELECTED` reads them, the relationships and the variables' values tell one arrangement from another. A relation this
+  does not follow is told by every filter there is; inside a row context it is sorted for each row, as before.
+- **Orders** are numbers of 64 bits, with a blank between the negative numbers and zero, or first, or last, as the clause says; texts by their
+  place among the different ones. Ties, `SKIP`, `DENSE` and the columns added to tell rows apart are those of the general evaluator.
+- **A whole column of ranks** (`ADDCOLUMNS(t, "r", RANK(t, …))`) is read off without looking for any row, and one inside an
+  expression (`FILTER(t, RANK(…) <= 3)`, `IF`, `VAR`) becomes a column of the rows first.
+- **Ranks written without a window function**, `t` a variable: `RANKX(t, [v])`, `RANKX(FILTER(t, [g] = EARLIER([g])), [v])` and
+  `COUNTROWS(FILTER(t, [g] = EARLIER([g]) && [v] > EARLIER([v])))`, with `EARLIER` or with variables that are columns of the row. The
+  rows are put by group and in order once and each count is found by bisection.
+- **A measure in a visual** (`RANK(DENSE, ALLSELECTED(…), ORDERBY([Sales], DESC), PARTITIONBY(…))`) asks, in each cell, which values
+  the filters leave of its columns. The combinations rows show are listed once for the cells that differ by those values alone.
+
+### Members without a row (`preview_eval_absent.rs`, 2026-12-26, G833)
+
+`COUNTROWS(FILTER(Customer, ISBLANK(CALCULATE(COUNTROWS(Sales), 'Date'[Year] = 2024))))` counted the sales of each customer to know whether there
+are any. One scan of the sales now marks the keys they hold under the filters that stay whatever the customer, and the condition is
+a filter on the key, which the cells of a visual share. The module's notes list the conditions recognised: `ISBLANK`, `= BLANK()`, `ISEMPTY`
+of `CALCULATETABLE` or `RELATEDTABLE`, a count of rows beside 0 or 1, and `NOT` of them, over a table told by the key of its relationship or `VALUES` of that key.
+The filters of the `CALCULATE` must not depend on the member.
 
 ### Values kept together (`preview_eval_together.rs`, 2026-12-24, G491)
 
@@ -1301,6 +1558,9 @@ measures reports use need no list.
   the bitmap (or the list) of its members, that a distinct count of them has anyway. Up to four comparisons joined
   by `&&`, with `<`, `<=`, `>` or `>=`. What a member's side can see of the cell is what the evaluator's own rules say
   (`Engine::touched`), less the filters an `ALL` or a `REMOVEFILTERS` removes.
+  A bitmap and a list both tell the members by data id where the column is compressed (`Distinct::ids`,
+  `SparseDistinct::ids`): the numbers of the members are then put in the order of the ids. Until 0.15.2 that was done for
+  bitmaps alone (G907).
 - **A period that moves with the cell.** `CALCULATE([Sales], DATESINPERIOD('Date'[Date], MAX('Date'[Date]), -28, DAY))`,
   `AVERAGEX` of the same dates, `DATESBETWEEN`: one scan by date, whose sorted dates are added up once, and each cell
   reads two places. Under other columns (by product and day) the dates of the period are added one by one. The filters
@@ -1360,13 +1620,15 @@ in `AVERAGEX`, `SUMX`, `MINX`, `MAXX` and `COUNTX`, and one with a total has row
   parts by a hash of the pair that can be undone, so 8 bytes a row are enough; each part adds its rows in a table that
   stays in a core's cache and gives each pair to its cell. A fixed run of parts has a state for every cell, whatever the threads, and reads
   its rows in their order: sums of doubles have the same bits on 1 thread and on 4.
+- **Members with a row each** (an identifier of the facts, `Alone` in `members.rs`, 2026-12-26): each row is a member, so its value goes to its cell
+  as it is read. Nothing is routed, listed or held but the cells' states.
 - **Taken**: the values of a column (`VALUES`, `DISTINCT` of the facts' own), of several (`SUMMARIZE` of the facts,
   `CROSSJOIN` of `VALUES`), one aggregation of one column, conditions that compare it with a value the same in every cell
   (`COUNTROWS(FILTER(VALUES(…), [Total] > 100))`), up to three such iterators in one another. A subtotal is a coarser cell: its members are
   folded again, since its average is not that of its cells.
 - **Left to the lists**: a condition a blank passes under `COUNTROWS` (only the list tells the members without a total),
   a filter on the member's column together with others, relationships changed by the context, the contexts of a `CALCULATE`, a measure made of several
-  aggregations. Whole numbers whose sum may pass 9 × 10^15 go there too.
+  aggregations. Whole numbers whose sum may pass 9 × 10^15 go there too; decimal ones, whose sum is exact and rounded once, do not.
 - **Kept**: the folds of up to 4,096 cells, 32 of them, with the other results.
 - **The rows of a table as cells** (above) are cells here too, those they lead to left out where the row implies them.
 - **`CONCATENATEX`** of a table in each cell takes the loop of iterated tables, conditions and added columns included, its texts and its
@@ -1380,9 +1642,12 @@ Tests: `preview_eval_percell_tests.rs` (the shapes and their near misses, on ran
 
 The evaluator calls itself for each level of an expression and for each measure it reads.
 
-- **Stack.** A command or a page starts with 4 MiB of stack at least. Where 512 KiB are left, the next level
+- **Stack.** A command or a page starts with 4 MiB of stack at least. Where less than 1 MiB is left (G1194), the next level
   runs in another part of 16 MiB, given back when it returns; an evaluation takes 16 parts at most, counted in its
   memory. 4,096 measures may nest; past either limit the measure is refused.
+- **Let go of.** Frames of the plan by blocks hold one another, by the rows they come from and by each kind of filter: they are let
+  go of where there is room (`Drop for Frame`, G1088, G1136). The parser takes a quarter to half a megabyte for the deepest
+  expression it reads: twice that is left at the end of a part. An expression computed whole looks at each of its levels.
 - **Values kept.** In one filter context a measure is evaluated once. `CALCULATE`, an iterator and a calculation
   item make a context at each reference, so from four measures down a value is also kept by what its context
   holds: the fingerprints of its filters (one there twice counts once), the relationships it changes, the
@@ -1652,6 +1917,33 @@ category from by product.
 Tests (`preview_eval_refold_tests.rs`): random star models with blank and unknown keys, a kept
 grouping then coarser ones under filters, against the evaluator without the storage engine, the
 folds counted.
+
+### One scan for what a visual shows together (2026-12-25, G824)
+
+Each of these read the facts twice, or once by more groups than anything asked for.
+
+- **A period beside its plain sum, under a filter of the measure's own** (`Engine::kept_finer`). The scan by day under
+  `Element = "PRCP"` was made first, then the sum by month asked for a scan by month and by element, which it could serve no better.
+  A kept scan under the same filters, through the same columns, is now looked for before a filter becomes a grouping.
+- **A period under a slicer of dates** (`Engine::slicer_spares`). Two scans under the slicer were preferred to one of every day as soon as the slicer
+  left fewer than a quarter of the days. It is now asked what the slicer spares: the statistics of the segments say how many
+  rows each scan would read (`Selection::rows_read`), and two scans are made when they read less than one. Facts that do not
+  follow the days are read once. A year to date alone still reads the slicer's days, which hold those it adds; beside last year's, both come from the scan of every day.
+- **The same period in every cell** (`Engine::one_period`): last year's rows by orbit, under a slicer of a year. The days are one filter when a scan by
+  day and by the others would make more than 262,144 groups.
+- **A filter made a grouping for the period of a cell** (`Engine::keep_as_filters`), where the scan under that filter is kept already. And the scan by all the
+  values of a filtered column (`preview_eval_families.rs`) waits for a fourth value where its groups are more than 131,072: it sorts the rows by
+  group, which took as long as three scans of one value each.
+- **One filter in the whole visual** (`Reads::one_filter`). Below 64 cells every filter on a column became a grouping, for the measures under other
+  filters. A visual whose measures all read a column under the same filters reads the rows these keep. Rows counted under a filter of a dimension do so only where
+  the facts follow the cells, in runs (`Engine::rows_counted_alone`): elsewhere the grouping costs a fifth less.
+- **Rows counted beside a sum** (`Engine::items_first`): the sum of a column without a blank counts what it adds, and is now made before the count.
+- **An average by member beside the plain sum** (`Engine::items_first`): the measure that goes over the members is computed first, and the sum is added up
+  from its scan. An error is still the one of the first measure that has one.
+- **Columns of one dimension under a filter** (`Engine::groups_as_one`). Whether the rows left are few beside the groups was asked of every pair
+  the columns could make; a station and its name make as many groups as there are stations.
+
+Tests (`preview_eval_one_scan_tests.rs`): each shape against the general evaluator, its scans counted.
 
 ### What is not paid again while nothing changed (`preview_plans.rs`, 2026-12-24, G784)
 
@@ -2171,9 +2463,8 @@ the aggregations.
 ### Kept between sessions (`crates/engine/src/preview_eval_aggs_disk.rs`, 2026-12-01)
 
 The aggregations a session builds for a fact are written to one file of a per-user cache
-folder: `BICRAFT_AGG_CACHE` (`off` or `0`: nothing kept), else `%LOCALAPPDATA%\bicraft\aggregations`
-on Windows, `~/Library/Caches/BIcraft/aggregations` on macOS and `$XDG_CACHE_HOME/bicraft/aggregations`
-(else `~/.cache/bicraft/aggregations`) elsewhere. A later session over the same data reads them back instead of building them: the
+folder, `aggregations` ([What is kept on this computer](#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976) says where, and when none is).
+A later session over the same data reads them back instead of building them: the
 background job (or `dax.aggregations {build}`) plans as usual, then takes from the file every
 aggregation the plan selects (same grain, value and distinct columns, spread columns and
 conditioned distinct columns, as a report change does within a session), and builds only the others; the file is written again when it built any.
@@ -2187,6 +2478,8 @@ conditioned distinct columns, as a report change does within a session), and bui
   New data, another structure or another version of BIcraft find no file and build them again.
   Data without an identity (no source file, tables loaded from their partitions, rows given in
   memory) is never kept.
+  Nor are the aggregations of a model with a table or a calculated column that is computed in the session because the stored data do not hold it
+  (a project's new column before its refresh): it is of the measures it reads and of the day too, which the key does not say (2026-12-28, G1032).
 - **Read as hostile input**: every count is checked against the bytes left before anything is
   allocated, every column must exist in the model with the dictionary size it was built with,
   every class, key and code must be in range, each aggregation's rows must add up to the
@@ -2195,9 +2488,9 @@ conditioned distinct columns, as a report change does within a session), and bui
   format's version, in its first bytes and its name, changed on 2026-12-02 for the rows per
   code and the conditioned bitmaps: older files are not read). A file that does not match is deleted and
   the aggregations are built again.
-- Written whole to a temporary name, then renamed; the folder is kept under 8 GiB
-  (`BICRAFT_AGG_CACHE_MAX_MB`) by deleting the least recently used files (a file read is marked
-  used), with temporary files older than a day.
+- Written whole to a temporary name, then renamed; for their owner only, and not read from a folder others may write in (2026-12-28).
+- The file begins with the paths of the files the data came from (2026-12-28; older files are not read): it goes with them, and those made of what
+  the same files held before go when it is written.
 
 ### Measured
 
@@ -2214,6 +2507,84 @@ changes in the foreground and by the job) and the real-file trial
 (`BICRAFT_AGG_TRIAL=<project.pbip>`, ignored by default). `BICRAFT_AGG_SYNC=1` (with
 `BICRAFT_AGG_MIN_ROWS=0`) builds them in the foreground on first use, to run the oracles and the
 other tests through them.
+
+## Columns of an import made ready when they are read (2026-12-27, G927)
+
+`table.import` reads every row, checks and converts it, and says what is wrong as it always did. What a column needs beyond that to answer (its distinct values, a code for each row,
+the codes packed) is done when a question first reads it.
+
+- **Kept meanwhile** (`crates/vertipaq/src/later.rs`, `GrowingColumn::append_later`). Whole numbers, days, and doubles that are whole numbers of a hundredth, a ten-thousandth or a millionth, as their distance to the least of their chunk, in one, two or four bytes; they come back to the bit.
+  Moments are whole numbers of days, minutes, seconds or thousandths of a second in the same way. A column that a Parquet file gives by a dictionary, as the entries and the codes of the file, from four rows for each entry on. Texts that repeat within their chunk, with the codes of the thread that read them.
+  Numbers that go in none of these, by the codes of those of their chunk when 2,048 of them say that they are few, else as they came. Other rows are coded or wait as those of a refresh do. Chunks under
+  32,768 rows (CSV) are gathered first: a piece of memory for each would keep what lies between them from the system.
+  Texts are hashed when somebody tells them apart, not while they are read; whether half of a chunk's come again, which keeps each once, is told by 4,096 of them.
+- **By the thread that read them** (2026-12-28, `KeptRows`, `SourceOptions::later`). The thread that decodes some rows of a Parquet file puts them in few bytes at once, while they are in its cache, and no row is numbered during an import any more. Truth values, moments and amounts go there from the page without a cell or a double
+  in between. The thread that keeps the column copies each piece: left where four threads made them, among what they take and let go of, the pieces held up to half as much memory again from the system (the copy costs 1 to 2 % of the loading).
+- **Long texts stay in the pages** (`TextValues::Pages`, `TextPart`). A page of 128 KB or more, once decompressed, is a buffer of the column; the pages shorter, or cut between two ranges of rows, are copied one after the other. When a file gave its dictionary up, which says that nearly every text differs, the texts of the rows before that are put one after the
+  other as those of a plain page; they were looked up one by one, and so were all those of the range.
+  Long texts that come again all the same, on other pages of the range, are kept once each (`TextRows::shared_pages`): 4,096 of them, taken from everywhere, say so. They are compared as bytes, and only those kept are checked to be UTF-8.
+  A row whose text is its own has no code until somebody asks for it (`RowCodes`).
+- **Made ready** (`preview_store_waiting.rs`, `LiteralTable::waiting`). `Ctx::column` makes the column, on every thread, and whoever else wants it waits. The column is the one that appending each chunk makes, to the code: `growing_tests.rs` compares them on random rows.
+  - *Numbers near one another* (`firsts.rs`): a table has a place for each number between the least and the greatest; every thread writes there the first row it meets, if it is earlier than the one written. The numbers in the order of these rows are the distinct values. No hash, no order between threads.
+  - *Few numbers far apart*: the same table, the place found by the hash. Many far apart are shared out by hash first (`growing.rs`): one large table takes twice the time, waiting for the memory at each row (tried, left out).
+  - *Texts and codes*: the distinct values of each chunk are looked up in the column, one chunk after the other, then the rows get their codes on every thread. Half a million of them at most in all: past that, or when some chunks have codes and some do not, as in a file whose dictionary was given up, every chunk is put in one form first, on every thread (`later::alike`).
+- **Those of a question together** (`preview_eval_readied.rs`). The columns that a query or a visual names, with the measures it calls and the relationships between its tables, are made side by side before it is evaluated. One too many costs what making it later would; one missed is made when it is read.
+  Those that the words of the question only add up, compare with numbers or search are left as they are. Under a memory limit, which the MCP server always has, those are made side by side, the longest first, for which eight times what they hold is free beside the others; the rest when they are read.
+- **In the background** (`make_ready`), once the answer of the command is sent and no evaluation ran for 200 ms. A task that is due waits while a question runs, unless the question waits for that very column. The work ends with the table. A session that closes after one answer does none of it.
+- **Read as they were kept** (2026-12-27, G927; `crates/vertipaq/src/asread.rs`, `preview_eval_batch_asread.rs`, with the plan by blocks). A sum, an average, a count, a least or a greatest by the columns that rows lead to
+  reads the numbers of a column as the import kept them, whatever their form: distances, the entries of the file's dictionary, rows as they came, rows numbered already. No code is made for them. So does a filter that keeps a range of the numbers of a
+  column, or its blanks, or all but them, or the texts of a column of ids that hold a piece of text: it is judged by row, and is then a filter of rows on that column. The sums are those by code to the bit, since they are exact whatever the order.
+  - *What asks for the codes*: a column that groups or relates tables, a count of different values, a text compared by its case, a column that a role may hide, a cell whose result is a zero where the column has zeros with a sign, a number that is no number in a column a range is asked of, a cell count past one for sixteen rows, a many-to-many relationship on the way to a group. The column is then made ready, on every thread.
+  - *How long*: a question reads a column so as many as eight times. The next one has its codes made when each chunk has its values told apart: the codes then cost little more than one such reading, and a pass over them is several times faster. Else numbering the rows takes what some eight readings do, and four questions read them before that. A column with a number
+    of its own on nearly each row (98 % of 8,192 rows taken from everywhere) is always read so: its codes make no sum faster. The background makes them all sooner when the session is idle.
+  - *The switch*: numbers that go by a place or a small table are read by who numbers them, so a question goes on reading them meanwhile; others are given to who numbers them once nobody reads them, and a question that still does keeps its own.
+- **Numbered chunk by chunk** (`GrowingColumn::by_chunks`, `ColData::of_chunks`). Where each chunk told its own values apart and they are few, the packed codes are written straight from the chunk's: two copies of four bytes a row less.
+- **A count of rows** reads no column; under filters it reads one that is ready, one of a relationship, or the smallest.
+- **What the first of its kind made one by one** (2026-12-28). The order of a column's numbers, for a least value, a rank or a sort, no longer compares them: a number and its code go in eight bytes when the numbers are whole, amounts or seconds not too far apart, and these are sorted on every thread (`sort::numbers`). The codes of a text key
+  in the table it leads to are found from the side that has fewer values (`build_from_few`), the other side's looked up on every thread.
+- **The keys that relate tables** are made ready when a filter or a group goes through them. A question that counts rows, or whose filters are all on the facts, asks for none (`keys_kept` asked for the keys of any table of many members, filtered or not).
+- **A table kept on the disk** is written once its columns are ready, in the same way, or when the session ends.
+
+## Facts of a column (`crates/engine/src/preview_facts.rs`, `preview_eval_facts.rs`, 2026-12-28, G952)
+
+Imported data change only when they are refreshed. What a question found of a whole column (its sum, average, median, percentiles, deviations, least and greatest number, how many values, blanks and different values) is
+kept until then and answers the next one that asks the same over every row.
+
+- **What was known before, and lost when.**
+
+  | Known of a column | Who makes it | When it goes |
+  |---|---|---|
+  | Least and greatest data id of each segment and of each 64 K rows (`Packed::zones`) | the import, or the file | with the column |
+  | Distinct values, whether some row is blank | the import, or the file | with the column |
+  | First and last value, first values in order, ranks | the first question that orders by it | with the column |
+  | Numbers by code and by row, the largest one, whether sums stay exact | the first question that adds it up | with the column, or under a memory limit |
+  | Rows of each value | a median, a percentile, a filter that weighs its rows | `dax.clear_cache`, or with the column |
+  | Sums and averages by group | each question | `dax.clear_cache`, an edit, the end of the session |
+  | Samples: the place of a deep page, whether an expression has few values, whether columns come again together | each question, again each time | the end of the question |
+
+- **Where a fact is.** With the data it is of (`DerivedSet::facts`): a refresh, an edit of the rows or a calculated column computed again are other data, without a fact. A Power Query step changed and applied is a refresh of its table: the facts of the other tables of the file stay (`State::leave_facts_of`). `dax.clear_cache` leaves it, as it leaves the dictionary.
+  A column of the file that a memory limit let go of leaves its facts behind. At most 24 answers a column, some 1.5 KB, counted against the limit.
+- **Exact.** A fact is the very value that the evaluator gave, noted once the whole evaluation ended well, its file found right; or the same made behind by the same functions. An error is no fact, nor a text (the dictionary gives it as fast, and its order is the language's).
+- **Made behind.** 200 ms after the last answer, one pass over the codes of each column of numbers in memory gives its sum, average, median and counts, one column after the other, on a thread that waits while a question runs. Not for more than a million different values, nor for a column read segment by segment.
+  Nothing is made while loading, nor before the first answer.
+- **Of the data alone.** Under a role, nothing is noted, and nothing given, not even over a table that the role leaves whole. A DirectQuery table has none. A filter that reaches the table, by any relationship, has the rows read.
+- **Kept between sessions** in one file beside the [aggregations](#kept-between-sessions-cratesenginesrcpreview_eval_aggs_diskrs-2026-12-01), under the same variables and the same name: the identity of the data, the structure of the model, this version of BIcraft. Only for the columns of the file; not for a table loaded, given rows or
+  renamed in the session. A question that asks for facts alone then reads no column. The file is checked whole before the answer, as for any other. Read as hostile input: a CRC-32, every count bounded, no number that is none, no count above the rows.
+- **One column that tells another** (`crates/scan/src/tells.rs`, `Engine::codes_told`, `told_alone`). A table without dimensions holds an id and its name, its town: every row with one id has the same name. Asked the first time columns of one table are
+  grouped together and have more combinations than a scan holds: one pass over the codes of the two, which ends at the first rows where they have nothing to do with each other. What is found, yes or no, is held with the data of the column that tells, 4 bytes a value, and goes first under a memory limit.
+  The columns told are then read through the one that tells, as a dimension's are through its key: a group for each id. Without a filter each value has a row, so the combinations are listed without reading one. Not where filters leave fewer than two rows for each value, nor for a column of more values than half of the rows.
+- `BICRAFT_FACTS=0` has every question read its column.
+- **What each gains** (2026-12-28; models drawn after the build, plan by blocks, 4 cores; before → after, medians; the first run where said).
+
+  | | 4 threads | 1 thread |
+  |---|---:|---:|
+  | An id and its name with a sum, 5 M rows, three shapes of ids | 131 to 261 → 21 to 25 ms (first run 142 to 286 → 34 to 39) | 402 to 832 → 49 to 69 |
+  | The same with a town | 136 to 271 → 23 to 25 | 425 to 889 → 49 to 71 |
+  | Real flights with their planes, 337,000 rows | 14.8 → 2.8 | 35.8 → 4.1 |
+  | A total, an average or a median of a whole column asked again, 10 M rows | 0.4 to 333 → 0.3 to 1.2 | 0.4 to 396 → 0.3 to 0.5 |
+  | A `.pbix` of 10 M rows opened again, to a first card, in the page cache | 65 to 101 → 32 to 54 | |
+
+  Loading and the other questions are level. The first question that needs the codes of a column whose total was a fact makes them then, if the session had no rest to do it: 0.4 s once on 10 M rows, 1.1 s on one thread.
 
 ## Tables kept between sessions (`crates/engine/src/preview_kept.rs`, 2026-12-23, G270)
 
@@ -2234,22 +2605,126 @@ from has changed.
   without asking it.
 - **Only what is worth it.** The load took at least 0.5 s and three times what checking its sources and reading the
   rows back is estimated to (500 MB/s): below that the query runs again, about as fast.
-- **Where.** `BICRAFT_TABLE_CACHE` (`off` or `0`: nothing kept), else `tables` in the user's own cache folder:
-  `%LOCALAPPDATA%\bicraft\tables` on Windows, `~/Library/Caches/BIcraft/tables` on macOS,
-  `$XDG_CACHE_HOME/bicraft/tables` (else `~/.cache/bicraft/tables`) elsewhere. Never the project's
-  folder. Nothing is kept in a portable copy (a removable or shared drive may not keep owner-only permissions) nor when that
-  folder is inside a Git repository, unless the variable names a folder.
-- **Who may read it.** On Linux and macOS the folder is made for its owner only (0700), the files too (0600),
-  and a folder others may write in is not used. On Windows the files take the permissions of
-  `%LOCALAPPDATA%`, the user's own; a folder named by the variable keeps its own permissions.
+- **Where, how much, how long.** `tables` in the user's own cache folder, never the project's: [What is kept on this computer](#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976).
 - **What it holds.** The rows and the paths of the sources; no query text, parameter or credential.
-- **Size.** 4 GiB (`BICRAFT_TABLE_CACHE_MAX_MB`), the least recently used files going first; a file no session
-  read for 30 days is removed when another is written.
-- **Read as hostile input**: counts checked against the bytes left, codes against their dictionary, a CRC-32 of
-  the whole. A file that does not match is deleted and the query runs.
+- **Held as a load holds it** (2026-12-27, G904, `crates/engine/src/preview_kept_columns.rs`). Each column is in the file as it is in
+  the store: the words of its segments of codes, the numbers of a column of many eight bytes each, its texts by blocks of
+  65,536 with where each ends; a small dictionary, value by value with its kind. Reading back is reading bytes, then one
+  pass over the codes for the zones and the sums a load makes too. The first form of the file (four bytes a row in memory, values of any kind one
+  by one) is refused without an error and written again. Writing reads the compressed segments: the first session's codes
+  are no longer unpacked for it.
+- **Read as hostile input**: counts checked against the bytes left, a CRC-32 of the whole before any column is made, then every
+  id of a segment against its dictionary and its zones, every text against where it ends. A file that does not match is
+  deleted and the query runs.
+
+**Every way into the store ends as a load does** (`ColData::into_loaded`): the rows of a project's last refresh, whole or by its
+ranges, a calculated table, a calculated column, the rows of a DirectQuery source, and a loaded column whose values had to be told apart one by one (two
+zeros, amounts past 3.5 billion) had one code of four bytes a row and values one by one; their codes are compressed
+and their values typed as soon as they are many. A `.pbix` keeps the segments and the dictionaries of its file. `preview_held_tests.rs` compares them all.
+`BICRAFT_TABLE_READ_BACK=1` has every table written and read back at once, for the tests ([ci.md](ci.md#the-tables-of-a-second-session)).
 
 `model.refresh` is unchanged: it writes the project's data snapshot, which is read first. `model.forget_data
-{cache: true}` empties the folder.
+{cache: true}` empties the folder, as `view.kept {kind: "tables", forget: true}` does.
+
+## What is kept on this computer (`crates/engine/src/kept_here.rs`, 2026-12-28, G976)
+
+Four kinds of things stay between two sessions of a user. One command says, limits and removes them, `view.kept {kind, keep, forget, limit_mb}`: on the
+command line, for agents, and behind File › Options › Global › Kept on this computer ([desktop.md](desktop.md)).
+
+| `kind` | Holds | Folder | Variable |
+|---|---|---|---|
+| `tables` | the rows of tables loaded from local files ([above](#tables-kept-between-sessions-cratesenginesrcpreview_keptrs-2026-12-23-g270)) | `tables` | `BICRAFT_TABLE_CACHE` |
+| `aggregations` | the sums and counts made for a report, and the [facts of its columns](#facts-of-a-column-cratesenginesrcpreview_factsrs-preview_eval_factsrs-2026-12-28-g952) ([above](#kept-between-sessions-cratesenginesrcpreview_eval_aggs_diskrs-2026-12-01)) | `aggregations` | `BICRAFT_AGG_CACHE` |
+| `last_state` | what a window on a report last showed ([below](#the-last-state-of-a-report-cratesenginesrcpreview_lastrs-2026-12-27-g936)) | `last-state` | `BICRAFT_LAST_STATE` |
+| `checked_files` | checksums of the files read whole and found right ([above](#only-the-blocks-a-query-reads-2026-12-23)) | `checked-files` | `BICRAFT_CHECKED_FILES` |
+
+- **Where.** In the user's own cache folder: `%LOCALAPPDATA%\bicraft` on Windows, `~/Library/Caches/BIcraft` on macOS, `$XDG_CACHE_HOME/bicraft` (else
+  `~/.cache/bicraft`) elsewhere. A kind's variable names another folder, or keeps nothing (`off`, `0`). On Linux and macOS the folders are made for their owner
+  only (0700), the files too (0600), and a folder others may write in is not used: the user's own is closed to them first (0.15.2 made `aggregations` with the system's rights, open to the group under the mask 002) and
+  what was in it goes, one a variable names stays as it is. On Windows the files take the permissions of the folder.
+- **When nothing is.** Where the user turned a kind off (an empty file in the settings folder, `tables-off` and so on), which removes what there was. In a portable copy, in
+  server mode, and when the folder is inside a Git repository, unless the variable names a folder; the rows of tables and the last states are never kept
+  in server mode. Before 2026-12-28 a portable copy kept aggregations and checksums in its own folder, and a server its aggregations in its user's: the first are removed when a
+  report is opened, the second when the user's own window is.
+- **How much.** 8 GiB for the four together, or what `limit_mb` set (`kept-limit-mb` in the settings folder), or `BICRAFT_KEPT_MAX_MB`, which goes first. After each file written, what was used
+  longest ago goes first, of whatever kind; reading a file is using it. A kind may have a smaller limit of its own: its variable followed by `_MAX_MB`.
+  What was not used for 30 days goes too, and what a writer that stopped left, after a day.
+- **It does not outlive what it came from.** A file begins with the paths of what it was made of, and goes once one of them is not there any more or is closed to this user:
+
+  | What happens | Tables | Aggregations, last state | Checked files |
+  |---|---|---|---|
+  | The report or the project is renamed, moved or deleted | the rows stay while the files they were read from do | removed; made again under the new name | stays unused: checksums, no path, nothing of the content; 30 days |
+  | A source of a table is renamed or deleted | removed | they are of a file's own data, not of its sources | as above |
+  | The user may no longer read the file | removed | removed | as above |
+  | The report is saved with other data, or its project refreshed | not concerned | not given; the sums go when those of now are written, the last state is written over | not used; written over |
+  | A source has another content | not given, removed when the project is opened | not concerned | not concerned |
+  | The rows of a project are removed (`model.forget_data`) | stay (`cache: true` removes them) | removed at once | not concerned |
+  | A sign-in to a database is withdrawn | never kept: only rows of local files are | a file's own data stays as long as the file | not concerned |
+
+  This is looked at once in the life of the program, by a thread nobody waits for, when a window opens a report or something is written; and by
+  `model.forget_data`. A disk or a server that gives another error than "not there" or "not allowed" says nothing: the file stays. So does a drive or a share that is not there: what was
+  made of its files stays, and is used again once it is back.
+
+## The last state of a report (`crates/engine/src/preview_last.rs`, 2026-12-27, G936)
+
+A window on a report (the desktop app, `bicraft-cli view`) opens on what the report last showed, while its data loads. The rows each
+visual was given are kept in this user's cache folder with the reader's page, slicers and filters; the next session gives them to its first
+snapshots, then evaluates every visual as before and replaces what was kept.
+
+- **What is kept.** The answers of the visuals of the pages seen, and their measure-bound texts and colours, as the session has them
+  in memory: nothing is evaluated to be kept. They are those of the state the next opening is in (page, slicers, filter cards:
+  `Session::kept_state`), so without the selections, drills and sorts, which end with the visit.
+- **When.** Two seconds after the last request, after the file was read again, and when the document is closed (Ctrl+C for `bicraft-cli view`); the file is written by a thread of its own, only when something changed since the last
+  one. Nothing is kept while the model or the report has edits not saved.
+- **Where, how much, how long.** One file for each report, `last-state` in the user's own cache folder: [What is kept on this computer](#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976). At most 8 MiB of text for a report,
+  compressed, the page shown first. Never in the report: a file saved is the same byte for byte. The file begins with the paths of the report and of its data (2026-12-28).
+- **What makes an answer the same** (its key, a SHA-256): the size and the CRC-32 of the `DataModel`, or the size, the times and the system's own mark of a project's
+  data files; the model, whole; the report's theme, settings and own measures; the visual, its filters and the slicers that reach it; the languages; the version and the program file of BIcraft; and the day, here and at UTC,
+  when the visual or a filter around it reads it (`TODAY()`, a relative date), by itself or through a measure.
+- **What is never kept nor given.** Answers under View as; those of a model with a DirectQuery or Dual table, of a project whose rows come from its queries, or of rows
+  edited or loaded in the session; a visual that reads `NOW()`, a random number or who the user is; an error; the minute of a relative time. Nothing in server mode. A
+  report whose source must be read again shows nothing of before: how old its values are could be said, not whether they still hold.
+- **Who sees them.** Only a snapshot that asks for them (`SnapshotLimits::last_state`), which a window sets. Commands, renders, exports and the MCP tools
+  compute what they give. A visual that shows a kept answer has `data.kept`, one that shows kept bound values `bound_kept`
+  ([view-snapshot.md](view-snapshot.md)), and both count as still waiting for their data.
+- **A damaged file.** An answer is kept only once the whole file was read and found right, `BICRAFT_CHECK_LATER` or not: the page is written at once, the values known then when the check ends well, without another request (G985). A window that closes
+  takes part in the check; the app and the viewer wait a second at the most, and past it the values of the last visit alone are missing. If the file is damaged since, its kept answers are shown until the check
+  of this opening ends; every visual then gives the error, and the others kept are dropped with the first one.
+- **Hostile input.** The file has a SHA-256 of its content; it is read up to 9 MiB, inflated up to 16, and one that does not match is removed.
+
+### From the opening to the first page (2026-12-27)
+
+Milliseconds from the start of the process to the first page whole, with figures, in the window of the app (`BICRAFT_TIMINGS`). Linux, 4 cores, software OpenGL under a virtual screen, 1,400 points wide, the file out of the page
+cache at each opening, medians of 3; both builds without link-time optimization. Models of `engine-bench unseen`, seed 177514, drawn after the first build; a page of a slicer, a card, two charts and a table of the rows of a column of many
+values. `flights` is a public set (337,000 rows).
+
+| File | First opening, before | After | Second opening, before | After | the same, every visual evaluated |
+|---|---:|---:|---:|---:|---:|
+| ledger, 10,000 rows | 154 | 148 | 111 | 109 | 109 |
+| flights, 337,000 rows | 200 | 191 | 145 | 139 | 139 |
+| ledger, 1 M rows | 265 | 278 | 267 | **128** | 304 |
+| sensors, 1 M | 713 | 677 | 697 | **121** | 679 |
+| claims, 1 M | 799 | 855 | 801 | **123** | 793 |
+| ledger, 10 M | 519 | 486 | 496 | **122** | 521 |
+| sensors, 10 M | 3,136 | 2,988 | 3,110 | **140** | 3,026 |
+| claims, 10 M | 8,322 | 8,703 | 8,548 | **134** | 8,875 |
+
+- **The steps** of a second opening (claims, 10 M rows, a file of 408 MB): the package 1 ms, the metadata and the model 26, the last state read 1, the page described and sent 5 (41 ms after the start of the process); the window and its graphics device, 74; the picture
+  of the page, 111; shown at 134. Behind: the file checked whole at 273 ms with the card, the slicer and a chart evaluated by 413, the table at 8,774 (8.4 s: one text for each row). Before, the page was shown at the same moment without a figure, and whole after the table.
+- **A first opening** costs the same: five runs by turns on claims, 1 M rows, gave 747 to 899 ms before (median 768) and 772 to 863 after (797). The difference is in the time of the table's evaluation, which did not change; that it comes from
+  one more frame, "Loading…", drawn by the processor here, is likely and was not proved.
+- **Memory**: the same peak within a few per cent (claims, 10 M: 1,851 and 1,853 MB). **What is kept**: 9 to 29 KB a report.
+- Under some 300,000 rows nothing is gained: the values are there before the window.
+
+**A report read without another click** (2026-12-28, G985): opened, left alone, the program ended by force some seconds later, then opened again. Same measure, the file in the page cache, a model of one table made for this (a slicer, two cards, a chart
+of distinct counts and a table of 200,003 texts on one page), medians:
+
+| Rows | First opening | Next one, as when no value was kept | Next one, with the values kept |
+|---|---:|---:|---:|
+| 1 M (7 runs) | 924 | 846 | **232** |
+| 5 M (5 runs) | 1,076 | 1,086 | **242** |
+
+The second column is an opening after the file kept was removed: what this case cost before, but for the page. Every visual is computed again behind, whole after about the time of the second column.
 
 ## Column-store techniques (2026-11-19)
 
@@ -2366,7 +2841,7 @@ as in the scans, so any path, order, grouping and number of threads give the sam
 - **A column** (`RealValues`) has a `Grid`: the last bit any of its values has, and the largest one's first. When the sum of all
   its rows holds in 128 bits, the scan adds whole numbers: `Acc::Real` is as exact as the sums of whole numbers, so its
   groups fold into subtotals, running totals and periods as theirs do. By group, a value is cut in one or two whole numbers of 64
-  bits as it is added, and the words are emptied into 128 bits before one can be full (when the rows of the scan cannot fill them, a group takes 24 bytes on each thread and none of 128 bits). A sum and an average of one column
+  bits as it is added (in four places in turn for up to 256 groups, since rows that follow each other are often of one group and a sum waits for the one before), and the words are emptied into 128 bits before one can be full (when the rows of the scan cannot fill them, a group takes 24 bytes on each thread and none of 128 bits). A sum and an average of one column
   under the same filters read one scan.
 - **Values by row.** A column of over 65,536 values, more than one for 32 rows, is read as one number for each row, in
   the order of the rows, not through its codes and a table no cache holds. It is made by the first sum, takes 8 bytes a
@@ -2378,6 +2853,8 @@ as in the scans, so any path, order, grouping and number of threads give the sam
 - **A row expression** (`SUMX(Sales, Sales[Price] * 1.5)`) reads such a column by row too, of whole numbers under 2^52 as of decimal ones (`Source::Rows`, `preview_eval_blocks.rs`): each query
   made the table of its values again. The values of one cell are added in lanes, those of up to 2,048 cells by each task, a block of
   1,024 rows at a time for up to 64 (`cut_by_cell`).
+- **Tried and left out** (2026-12-27): each value of a column of few held as the whole multiple of the grid's unit it is, in one word of 64 bits, so that a row costs one look-up and one addition. In one group and in 4, 10, 40 and
+  1,000, of 1,000 and 9,000 values, with a filter or without, it is level with counting the rows of each value or cutting it in two (0.6 to 4 ns a row, within the noise of the runs).
 - **Many groups** (over 8 MiB of sums) are shared between the threads by their number as other sums are, unless there are
   nearly as many as rows: numbers read by row are then added by one worker.
 - **Deviations and variances** of a column whose values would be listed ([rows per value](#rows-per-value-cratesscansrccountsrs-preview_eval_foundrs-2026-12-24-g490)) take
@@ -2411,6 +2888,10 @@ what replaced the limits that came from one star of sales.
 | Body once per combination of the values it reads (`preview_eval_iterx.rs`) | at most a combination per 128 rows, at least 2,048 | by blocks |
 | Body by blocks of rows (`preview_eval_blocks.rs`) | numbers and dates, the functions listed there; any other function over one column of at most 65,536 values | once per combination up to 4 M, then row by row |
 | Condition of a `FILTER` over a fact (`preview_eval_factrows.rs`) | reads the row alone, or a value of the cell compared with it; no blank row in the table | the rows listed for each cell |
+| Ranks within groups (`preview_eval_arranged.rs`) | a relation that is a variable, or `ALL`, `ALLSELECTED` and tables over them; clauses of its columns, of measures and of constants | the relation sorted for each filter context, or for each row |
+| Ranks without a window function (`preview_eval_among.rs`) | a variable that holds a table, equalities with columns of the row, one comparison of numbers | the table read for each row |
+| Rows beside a value of their group (`preview_eval_within.rs`) | each cell reads rows of its own, a column of many values | the groups of the cells and values in order |
+| Members without a row (`preview_eval_absent.rs`) | a many-to-one relationship by a unique key, filters that read no member | the members one by one from a grouped scan |
 | Members folded by cell (`preview_eval_percell.rs`) | the values of columns, one aggregation, conditions on it with a value the same in every cell | the members listed for each cell (next line) |
 | Tables iterated in the cells (`preview_eval_over.rs`) | values of one or several columns, no variable of the cell, no `ALLSELECTED` in the expression | the cells one by one |
 | Sums by date hold those by month (`preview_eval_refold.rs`) | a kept scan of at most a group per 2 rows | a scan |
@@ -2466,6 +2947,37 @@ or the other at a million rows.
   An evaluation error in a combination that no row holds is not met any more (a constant that
   overflows Currency in a branch, for instance).
 
+#### Tables by several columns of many values, on every thread (2026-12-25, G810)
+
+What each thread did for a row, or one thread did for all, where columns have many values:
+
+- **Combinations past two numbers of 32 bits.** `Combined` read the columns as two such numbers; three columns of 100,000,
+  2.5 million and 30,000 values fit in 64 bits and not in those, and one thread then put a small list for each
+  combination in a map. A third number is read between them. Past 64 bits, the list of a table's combinations is made by steps too
+  (`Numbered::of_rows`). No list is made row by row any more.
+- **Few combinations beside the rows are not sorted** (`Combined::met`). Up to 8 the columns could make for each row kept, and 2^28, a bit
+  for each tells those the rows meet; a combination's number is how many are met before it. The rows are read twice and routed nowhere.
+- **Sums of a column with nearly as many values as rows** (`scan::ByValue`). Each row of a sum looked for its value in a table that no
+  cache holds. The numbers are written once in the order of the rows, each less the smallest one, in as few bits as hold them, and summed as a
+  value-encoded column is. For whole numbers and Currency within 32 bits, columns of over 131,072 values with at most 32 rows for each (any column of a table of 65,536 to 1,048,576 rows, whose codes are not compressed, since 2026-12-28), up to 16,384 groups or,
+  beyond, as many as a group takes rows before its word is emptied, and when the memory has room: at most 4 bytes a row, kept with the column (`dax.clear_cache` keeps it, as decoded columns). A deviation of Currency
+  adds up its squares by row too, from the average of these sums: the same bits, both sums being exact.
+- **A distinct count over rows in the order of its groups** (`marked_apart`). Sales by month, in the order of their dates: each worker takes rows
+  that follow one another and holds the bitmaps of the groups it meets, a few of them. Writing each row's bit to its part first made two threads as slow
+  as one. Blocks spread over each share tell first whether it meets few groups.
+- **Values whose ids lie far apart** have their places looked for once, on every thread, before the first scan that reads most of them; a scan looked for
+  each row's again (`Values::ready`).
+- **Keys of a many-to-many relationship** (`added_by_key`). A respondent's town, age band and panels are all read through one key of the facts: when the filters leave eight rows
+  or more for each of its values, told by the first sixteenth of the table, the rows are added up by that key, and each sum to the cells it leads to, instead of each row.
+  With fewer, the sums of every key cost more than they save (2026-12-26: at four rows of the table a value, whatever the filters, up to 1.2 times the time under a filter).
+- **The next names are tried** (`first_tried`): when the first names of an order have too few rows, the names after them, ordered already, are tried
+  up to three times more before the rows of every name are counted.
+- **Ranges under a slicer of another table** are compared with the column's values a block at a time, as they were without any filter.
+- **A slicer's first choice** (`Engine::first_choice`). In a visual with grouping columns, a measure with a `CALCULATE` had its sums made by every value of the slicer's column, for
+  the next choice to read. The first choice met, of a quarter of the values or fewer, is now a filter of the scan; another one makes those sums, as before. A
+  card keeps its own rule (`preview_eval_onecell.rs`).
+- **The rows a condition keeps** are put together once and by every thread, where each cell that asked whether they were few did it again (`few_rows_known`).
+
 #### Columns of one dimension (`preview_eval_fused.rs`, G580)
 
 A cell evaluated alone reads one group of a scan shared by the cells, grouped by the columns its filters are on.
@@ -2477,11 +2989,23 @@ scan for the group of its codes (`Entry::group`), it does not work the place out
 
 #### Combinations counted (`preview_eval_combined.rs`, G580)
 
-`COUNTROWS(SUMMARIZE(T, T[a], T[b]))` for a cell alone adds up the distinct values of the column of most values for
-each combination of the others: one distinct count grouped by the others and by the cells' filters. A grouping of
-few cells is counted so too, cell after cell, while there are at most 2^18 counts to add
-(`Engine::count_in_each`); past them the rows are counted by the cells and the columns at once
-(`Engine::count_combinations`).
+`COUNTROWS(SUMMARIZE(T, T[a], D[b]))` counts the combinations of values the rows of each cell hold, `D` being `T` or a
+table it is related to (`Engine::combinations`, 2026-12-24, G758). One scan of the rows, grouped by the cells' filters, serves
+every cell; how it counts follows the numbers met:
+
+- **Few places** (groups × combinations the columns could make, 4,096 at most): the rows of each place, which reads runs whole.
+- **Bitmaps** of at most 4 bytes a row: a bit for every combination, per group, marked as a distinct count's are.
+- **The rows' own combinations** otherwise (`combination_counts`, `crates/scan/src/tuples.rs`): each row's group and
+  combination as one number of 64 bits, routed by its hash to one of 16 to 1,024 parts; a task counts the new ones of a part in a table
+  of its own. Its cost follows the rows kept, not the groups nor the values.
+  A column whose data ids each hold a value of their own is read by its ids, without a table of its codes; whole numbers far
+  apart are not even numbered.
+
+`COUNTROWS(VALUES(T[c]))` is the cells' distinct count, and one more where `T` has a virtual blank row that the cell's filters leave
+and no row of the cell is blank there (`Engine::count_values`). `SUMMARIZE(T, …)` never counts that row.
+
+A column that a cell holds one value of, or that another column of the list tells (an attribute beside its key), is left out.
+The other paths remain where the numbers do not fit in 64 bits or in the memory left.
 
 #### One scan for every family (`preview_eval_families.rs`, G722)
 
@@ -2606,18 +3130,44 @@ A table by columns of many values asks for its first 502 rows (`TOPN(502, SUMMAR
 values of the first column come before all the others, whatever their values are. They are grouped alone:
 
 - **When.** The groups there may be are estimated from the values of the columns, a small table's from the
-  combinations it holds (a month and its number make no more groups than the month). With at least six rows of the
-  facts for each, the one scan is most of the work and the grouping is made whole; 24 for measures
-  that are not one aggregation. So is one over fewer than 524,288 rows, or whose measures
-  have a value in fewer than 131,072 of them.
+  combinations it holds under its own filters (a month and its number make no more groups than the month, and ten
+  members chosen no more than ten). With at least six rows of the facts for each, the one scan is most of the work
+  and the grouping is made whole; 24 for measures that are not one aggregation. Where the rows can be read alone
+  (below), it is made whole up to 1,048,576 groups only. Two count for each value of the column that has most, since
+  they are put in order; and where few rows have a value, one for eight members of a dimension read to list its
+  combinations of several columns. So is one over fewer than 131,072 rows, the combinations its dimensions have
+  counted with them (524,288 where the rows cannot be read alone); from there to 524,288, one of no more groups than
+  rows and no column of more than 16,384 values.
 - **How many.** One grouped scan counts, for each value of the first column, the rows where a column the
   measures sum holds a value (every row for other aggregations): a measure blank in most rows has few groups among
   the first values. An exact sum's own scan tells it. The first values that have enough rows are put in order, not
   all of them.
 - **In parts.** The rows of those values are grouped under one more filter. When they give too few groups, the next
   part is as large as the first one shows it has to be, and the last part is all that is left. A value that has very many
-  rows by itself (a year) is cut by the next column of the order, the same way. A part holds every value that ties with
-  its last one, so no tie is cut.
+  rows by itself (a year) is cut by the next column of the order, the same way; how many groups it has says nothing of
+  the next values (the blank of the facts without a member may be one group for a sixth of the rows). A part holds every
+  value that ties with its last one, so no tie is cut.
+- **The rows left are read alone** (`preview_eval_fewrows.rs`, 2026-12-25). When the measures read one table and the order
+  has every column of the grouping, the rows of the values chosen are found by one scan once they are a quarter of the
+  table or fewer, and each column is read there alone from then on: the cut by the next column, the groups, the
+  aggregations. So are the rows that hold a value, when a quarter of them or fewer do. The members of a dimension
+  without a fact are not listed, and the filters of a part are not looked for in every row again. What comes out is
+  the list of the groups and the states of their aggregations, kept under the keys the evaluator looks them up by:
+  the values are made by the same code as those of any grouping. Rows that tie by all the columns of the order are in
+  the order of the whole grouping, which this list does not have: the part is then made the usual way.
+  Every row has to have one member in each column: through a bridge between two tables it has several or none, a value
+  with rows may have no group, and the parts are chosen by their rows as before.
+- **When the next column does not cut.** Under 32,768 rows, or 262,144 where the next column has about a value for each,
+  grouping them all costs less than putting its values in order twice. Nor does it when all the groups below the value
+  are needed for the rows asked.
+- **The first texts of many are tried.** Counting the rows of each of a million names takes a state for each. Where the
+  column has 65,536 texts or more, the rows of twice as many of its first ones as groups are lacking are found
+  at once; the others are counted only when these gave too few.
+- **How large the next part is.** At the last column of the order a value is one group: as many values are taken as rows are
+  lacking, whatever rows they have, one of very many rows apart. Before it, as many as the groups per value of the part
+  before make likely.
+- **Few groups on a plain table of states.** When the values chosen and the columns below them make 65,536 groups at most, and all
+  the values of the columns fewer than the rows chosen, one scan under the filter makes them, without the list of rows.
 - **What it covers.** Every direction; several columns; a grand total beside (`ROLLUPADDISSUBTOTAL` over all the
   columns, whose row is the grouping without columns); a `FILTER` on the values that compares them with
   numbers; a query variable that holds the grouping; measures made of aggregations by `+`, `-`, `*`, `/`, `DIVIDE` and
@@ -2627,6 +3177,17 @@ values of the first column come before all the others, whatever their values are
   pass what Currency or a whole number holds, since the error of a group that is not read would not be told; an answer
   that has to say how many rows there are (`max_rows` under a memory cap, a page's visual).
 - **Nothing is kept for it.** Each question scans the rows; what is kept between queries is what was.
+- **A key's columns are followed, not mapped** (`preview_eval_codemap.rs`). The map from each key of the facts to a column of
+  its dimension is made when a scan reads it whole; a few rows follow their own keys alone. Columns read through one
+  key are combined for the keys the filters leave, not for all of them.
+- **The first texts of many, without a key each** (2026-12-28, G992). Putting a text in order takes a key of all its letters. The last of the first texts met so far, by any thread, tells of most others that they come after it: by the weights of their characters where both are plain ASCII, else by what follows the start they share (long names that
+  differ by their number), cut before a space or a digit (`collation::Bound`). Only the others have a key made.
+- **The plan by blocks has the same rule** (2026-12-28, G992): who makes the groups of a part is a trait (`Maker`), and what it covers is more
+  ([The first rows of many groups](batch-evaluation.md#the-first-rows-of-many-groups)).
+- **Beside `preview_eval_topn_narrow.rs`** ([above](#first-rows-of-many-groups-preview_eval_topn_narrowrs-2026-12-24-g722)). One
+  way does not do for both: this one needs values that a filter on a grouping column leaves as they are in the rows it
+  keeps, and that one takes the others, `CALCULATE` above all, which it evaluates for the first groups under their own
+  contexts.
 
 Two changes serve other queries too. A grouped scan whose filters leave few rows numbers the combinations those rows
 hold, where it had a group for every one its columns could make. The combinations a grouping's rows hold are put
@@ -2685,6 +3246,123 @@ few times whatever the cells (`no_edge_reads_the_facts_once_per_cell`), which no
 
 Measures: [benchmarks.md](benchmarks.md#edges-of-the-fast-paths-2026-12-24).
 
+## Lists of rows (`preview_eval_rowlist.rs`, 2026-12-25, G800, G801)
+
+"The 100 largest orders", "every reading above 60 degrees": lists of the rows of a fact, written as
+`TOPN(100, SELECTCOLUMNS(Sales, "order", Sales[Order], "amount", Sales[Amount]), [amount], DESC)` or
+`FILTER(Sales, Sales[Status] = "late" && Sales[Amount] > 600)`. The evaluator made every row of the source, then
+its columns, then kept a few. The store finds the few first.
+
+- **`FILTER` over the rows of a table** is the filters `COUNTROWS(FILTER(…))` already read (`Engine::kept_context`): the
+  rows are listed by one scan, in the order of the table, those equal to others kept. The same limits hold: a table with
+  a blank row under `ALL`, or a condition no filter tells, goes the general way.
+- **A list in the condition** (`Sales[Day] IN {DATE(2024, 5, 1), …}`) is a filter whatever its length and however its constants are
+  written: what it reads is what its values and its left side read (`Engine::row_deps`).
+- **Under filters, in one pass** (`Engine::first_kept`): each block is filtered, the places of the rows it keeps are compared with the last one
+  wanted, and only those that pass are held. When all of them tie, the next key decides; with no key left, all stay.
+- **`TOPN` and `TOPNSKIP`** over a table, `FILTER`, `CALCULATETABLE` or `ALL` of one, a variable that holds its rows, and
+  `SELECTCOLUMNS` or `ADDCOLUMNS` of these. What is made is **a smaller table that holds every row the selection can
+  keep**, in the order the whole one lists them; the selection then runs on it as before. So the order, the ties (all
+  kept) and the blanks (first) are decided in one place, and a fast path that keeps a row too many is still right.
+  - The order keys are columns of the table or `RELATED` ones; keys by the names `SELECTCOLUMNS` gives are followed to them.
+  - Or expressions of the row alone, evaluated by blocks (`Program`) into the same places.
+  - The columns are made for the rows kept only. An expression that fails on a row left out is still the list's error:
+    columns, constants, sums and products of decimal and whole numbers never do; any other is evaluated for every row by
+    blocks first, and the list goes the general way when one fails, or when it makes a text (which has the spelling
+    of the first row that has it).
+- **`SUMMARIZE` of columns** under a `TOPN`: the groups of the first rows, as many rows as it takes for the groups asked for.
+  **A table visual** (`SUMMARIZECOLUMNS` of columns of one table, no value, ordered by one of many values) is the same, under
+  filters of its own table alone, and unless two of the groups shown tie on every key: their order is then that of the
+  whole grouping, which is made.
+- **An iterator over named columns** (`SUMX(SELECTCOLUMNS(Sales, "a", Sales[Amount]), [a])`) and `COUNTROWS` of them read the
+  table itself, the names replaced by what they stand for, for bodies that are numbers.
+- **The first rows by a column.** Each value has a *place*, a number of 64 bits in the order of the values (the blank
+  first; two values may share one, which only keeps a row more). A task of 65,536 rows compares places with the last one
+  wanted so far, which the threads share; tasks whose zones hold nothing before it are not read.
+  - A compressed column of numbers is read by its data ids: a scale of whole numbers rises with them, so they are the places; in
+    a dictionary they say where the number is. A dictionary larger than the processor's cache, whose values several rows share, is read in its
+    own order for its first values, then their rows are looked for.
+  - A column of few values has its rows counted by value; those before the last value wanted are kept whole, and the
+    rows of that one value are ordered by the next key.
+  - Many texts: the first ones are looked for among the values, by their sort keys, then their rows.
+  - Rows that all have the first place wanted (the blanks of a column of comments, of a measure seldom taken) are
+    told apart by the next key alone, whatever the first one is. Rows blank on every key are ties, and all come.
+- **A page deep in a list** (2026-12-26, G833, `preview_eval_rowpage.rs`): rows 5,000,001 to 5,000,100 are found by their rank, and neither
+  ordered nor listed with those before them.
+  - Written as `TOPN(100, TOPN(5000100, list, [a], DESC, [id], ASC), [a], ASC, [id], DESC)`, the outer keys being the first ones of the inner
+    `TOPN` the other way round; as `TOPNSKIP(100, 5000000, list, …)`; or as `WINDOW(5000001, ABS, 5000100, ABS, list, ORDERBY(…))` without
+    `PARTITIONBY` nor `MATCHBY`. The list is one of those above, in its place or held by variables, of the query (`DEFINE VAR`) or
+    of its `EVALUATE`: a variable that holds a `TOPN`, a `SELECTCOLUMNS` or an `ADDCOLUMNS` there is evaluated on first use.
+  - The places of some 32,000 rows taken all over the table give two places the page is between. One pass counts the rows before the first and lists those
+    between the two; the count tells whether the page is there, and the bounds are drawn wider once when it is not. Many texts are compared with two
+    texts in the same way, whose characters are weighed once (`Bound`, `crates/collation`), and those between the two a second time, so that few are ordered.
+  - Of the rows at the first or the last place of the page, the next key keeps those wanted. Rows equal on every key all stay.
+  - Since 2026-12-28 (G925): a loaded column whose numbers rise with their codes is read by its codes, compressed or not, and stretches of rows whose ids
+    are all before the page or after it are passed over. The plan by blocks, which says how equal rows are ordered, is given those of the page alone and a few after.
+  - What is made is a table of the page's rows and how many are before them (`Page`); the selection then runs on it as on the whole one, its
+    count less by as many.
+  - `WINDOW` puts blanks between the negative numbers and zero, and tells equal rows apart by a column of the list. It takes this way where the blanks
+    are where `TOPN` has them (no blank, no negative number, texts, `FIRST` from the least on), and where a column of the list has a value of its own on
+    each row; otherwise the whole list is made.
+  - Not recognised, so the whole list is made: `PARTITIONBY`, `INDEX`, `EXCEPT` of two `TOPN`s, a filter on `ROWNUMBER` or `RANK`, a grouping
+    (`SUMMARIZECOLUMNS` has ways of its own), a `VAR` inside a measure or under filters, an outer `TOPN` in another order.
+- **`SELECTCOLUMNS` of columns** holds the codes of the rows (`Tuples`), not a row of values each: counting it, or reading one
+  column, makes no row.
+- **A range on a column of many values** (`FILTER(ALL(Scenes[North]), Scenes[North] >= 45.5 && …)`) compares the numbers where
+  the dictionary stores them, a block at a time, with two bounds, and lists neither the values nor their codes. The
+  codes it allows are tested as bits, eight times smaller than a table of booleans, up to eight million values.
+  Two bounds of one column are joined into one filter before the scan makes its bits.
+- **Whole numbers up to two billion apart** (sizes in bytes) keep their compressed ids. The least and the greatest of such a column, over every row, keep
+  the place of each row's value from the first time on (`Packed::number`), as a grouping by it does.
+- **Several filters** of a table of a million rows or more are read in the order of what each keeps of 1,024 rows taken all over the table, not of how many of its
+  values it allows: "above 60 degrees" allows a quarter of the values and keeps no row to speak of.
+- **One value or a few of a column of many** (2026-12-26, G833): `Sales[Order] = "SO-0042"`, a slicer on some identifiers. Up to sixteen codes
+  allowed are looked for in the column's id table (by bisection where the codes rise with the ids), and no table as long as the column is made of the others (`few_ids`, `crates/scan`).
+  A whole number in a column whose ids are a scale is told by the scale; other numbers are compared where the dictionary has them, and no list of allowed codes is made. Segments and zones that cannot
+  hold their ids are not read; in the others up to four ids that are not neighbours are looked for in the packed words, one after the other.
+  A text equal to a constant is looked up in the index of the values when another question made it; else, where only the case of ASCII letters counts, it is
+  compared with the texts as long as it, where they are written out one after the other.
+- **A piece of text** (`CONTAINSSTRING`) in a column whose texts are written out is looked for in 65,536 texts at once,
+  one after the other in memory; which text an occurrence is in is asked only where there is one. Texts that are not all
+  ASCII, and wildcards, are searched one by one.
+
+Tests: `preview_eval_rowlist_tests.rs` draws lists, bounds and searches over random stars and compares them with the
+evaluator without the storage engine, and with this path turned off.
+
+## Columns made of an expression (`preview_eval_ofone.rs`, `preview_eval_made.rs`, `preview_eval_currentgroup.rs`, 2026-12-26, G848)
+
+"By the first letters of the order number", "by the hour", "by the domain of the address": a column made in the query, then grouped, filtered or counted. The
+evaluator made a row of values for each row of the source, evaluated the expression in each, hashed each answer, and made the rows again to sort them.
+
+- **One answer for each different value.** An expression that reads one column, or two (of the table, a `RELATED` one, or a column of a table of the query) is computed once for each value the rows
+  hold, by blocks on the worker pool (`OfOne`). A text is read where it is stored, and a piece of it is a piece of the stored one: no text is made but by `UPPER`, `LOWER`,
+  `SUBSTITUTE`, `TRIM` and `&`, and the last one made is written in a buffer the thread keeps. Where each row has its own value, or the pairs of
+  two columns may be more than a quarter of the rows, the same goes over the rows.
+- **Only what is sure.** Functions of numbers and dates are the evaluator's own (`of_one`, `of_two`), a text is cut and searched as `TextOf` does. Whatever may not be the evaluator's answer
+  (an error, a date joined to a text, a stored text compared as it is, a whole number past what a double holds) is no answer: the evaluator is asked for that value, on the first row
+  that has it. When half of the first thousand are such, it is asked for all, as before.
+- **The answers are numbered as a loaded column is** (`GrowingColumn`: texts stay in the buffers they were made in), then made canonical for the language of the model. The values are taken in the
+  order the rows first have them, so that of two texts the store holds as one, the first row's is kept. Whole numbers under 65,536 (an hour, a length, a year and a month) are numbered through a
+  table.
+- **The table stays by column** (`Held::Made`, `Held::Numbers`, `Held::One` of `preview_eval_tuples.rs`): a code, a number or nothing a row, counted so against the query's memory. The columns `ADDCOLUMNS` gives the
+  rows of a table of the model are held so too. Rows are still made for whatever reads them as rows.
+- **What reads the codes**: `GROUPBY` (below), `DISTINCT` and `VALUES` of a table, `SUMMARIZE` by a column added, `FILTER` on one, and `TOPN`, which narrows the rows by each of its keys in turn before it makes any.
+- **`GROUPBY`** numbers the combinations of the codes in the order of their first rows and adds up each iterator over `CURRENTGROUP()` for all the groups in one pass: `SUMX`, `AVERAGEX`,
+  `COUNTX`, `COUNTAX`, `MINX` and `MAXX` of a column, a constant or any expression of the row, alone or inside another expression (`DIVIDE(SUMX(…), COUNTX(…))`). Up to 4,096 groups each thread adds its rows to
+  sums of its own; past them each thread takes a range of the groups.
+- **Conditions and iterators over the rows of a table** (`FILTER(Sales, LEFT(Sales[Order], 2) = "A1")`, `SUMX(Sales, IF(HOUR(Sales[At]) = 8, …))`) already evaluated such a part once for each value
+  ([above](#row-expressions-by-blocks-preview_eval_blocksrs-2026-12-23-g234)): they use the same computation now, whatever the number of values.
+- **Taken**: `LEFT`, `RIGHT`, `MID`, `LEN`, `UPPER`, `LOWER`, `TRIM`, `SUBSTITUTE` (every instance), `SEARCH`, `FIND`, `CONTAINSSTRING`, `CONTAINSSTRINGEXACT` (a constant looked for, of 64 characters at most), `&`, `CONCATENATE`,
+  `VALUE`, `HOUR`, `MINUTE`, `SECOND`, `YEAR`, `MONTH`, `DAY`, `QUARTER`, `EDATE`, `EOMONTH`, `SQRT`, `EXP`, the logarithms, `POWER`, `TRUNC`, `ROUNDUP`, `ROUNDDOWN`, `QUOTIENT`, `CEILING`, `FLOOR`,
+  `MROUND`, `ROUND`, `INT`, `ABS`, `SIGN`, `DIVIDE`, `WEEKDAY`, `WEEKNUM`, `FORMAT` by a constant, `+`, `-`, `*`, `/` of numbers, comparisons, `&&`, `||`, `NOT`, `ISBLANK`, `IF`, `SWITCH`, and `VAR`.
+- **Row by row still**: `REPT`, `UNICHAR`, `UNICODE`, `DATE`, `TIME`, `MOD`, `REPLACE`, `IFERROR`, `SUBSTITUTE` of one instance, an expression of three columns, and a column held as values (a measure's result).
+- **`TOPN` over such a table** (`first_held`) finds the last place wanted by the first key, keeps what comes before it, and orders what ties with it by the next key alone. A text is compared as it is with the last one
+  kept where both are plain ASCII, and has a sort key only when that does not leave it out.
+- **A calculated column of the model** of one or two columns is made the same way when a file is saved.
+
+Tests: `preview_eval_made_tests.rs` draws such expressions over texts of several scripts, moments and numbers, in the ways above, and compares them with the evaluator without the storage engine, with the path turned
+off, and on one thread.
+
 ## Writing large tables (2026-12-01)
 
 A structural save (`table.import` into a PBIX) and a PBIX refresh used to load each table as one
@@ -2716,6 +3394,50 @@ exactly (reals by their bits, each kind apart), so a column reads back cell for 
   `crates/vertipaq/src/system/collation.rs`): eight bytes at a time where only ASCII case counts, else over the
   bytes of its weights (`Collation::sort_bytes`), no key made. Where two hashes are equal, the repeated
   texts are looked for by shares of the hashes, their keys compared.
+- **Texts where they were read** (2026-12-25, G806). A column of more than 16,384 texts most of which differ keeps them in the
+  buffers its source gave ([`TextPool`](../crates/vertipaq/src/textpool.rs)), not in a string each: the coded column,
+  the evaluator (`Repr::Pooled`, `preview_store_values.rs`, from 262,144 texts on) and the encoder share them.
+  `CodedColumn::value`, `distinct_len` and `pool` read them there; `distinct` writes them all out for a caller that
+  wants cells, and adding a value to the column does too. Tags made while reading tell that they are apart in en-US;
+  another culture's comparison still reads each text. The dictionary's pages are written 64 at a time,
+  compared with the texts where they are (`texts_read_back`, `crates/pbix/src/structural.rs`), and the hierarchy is sorted
+  with 16 bytes a text (`build_text_hierarchy`). Columns whose texts take more than the encoding room (512 MB) are encoded one after the
+  other, the largest first. The files are the same to the byte.
+- **Partitions joined** (2026-12-25, G821, [`JoinedColumn`](../crates/vertipaq/src/joined.rs)). Each partition of a table is loaded by its own
+  query, and their columns are put one after the other. Texts a partition left where they were read stay there when no two of the
+  partitions' are the same but for their case, which the tags of the texts tell (`all_apart`): only the codes move. The parts wait until their
+  texts are as many as those joined, so that the tags are read again a few times and not once for each of a hundred partitions. Where a text comes back in another
+  partition, or a value is no text, the rows are looked up one by one as before. The column is the same, to the code.
+- **Rows an import read** (2026-12-25, G806, `crates/engine/src/read_rows.rs`). `table.import {m}` reads every row to
+  check and count them. The rows of a query over local files alone are kept, up to three quarters of the memory limit in all (they give way to what needs the room), and
+  the first question about the table takes them, if its query, options and columns are the same and each file has
+  the size and the time it had; a file modified less than two seconds before the import is read again. A save takes
+  those of the tables it writes, on the same conditions, and does not read their files again (2026-12-26, G838), but for the large tables written after the
+  largest one, whose rows would be held while it is; rows held
+  give way to what needs the memory. A command that
+  opens or refreshes lets go of them first. Not in server mode. They may take three quarters of the memory limit, or half of the
+  machine's memory without one (4 GB where the system does not say it), since they become the table once it is asked about. A caller
+  that wants fewer rows than there are leaves them where they are (both since 2026-12-25, G829).
+- **The rows of a table never saved stay** (2026-12-25, G829) until its query, its columns or the model's language change:
+  through `dax.clear_cache`, which only drops what was computed from them, and through edits of measures, relationships
+  and the report. What is kept of a table goes by its name in lower case, which was looked for among the model's with the
+  ASCII letters alone taken in both cases: the rows of `Écritures` were read again for each question.
+- **Many numbers** (2026-12-26, G829 and G844, [`NumberPool`](../crates/vertipaq/src/numpool.rs)). Past 65,536 distinct numbers of one kind,
+  a loaded column holds them in eight bytes each, the lowest first as a `.dictionary` file has them, instead of a cell of 24. The rows that waited are
+  numbered by all threads, and the new numbers are written and the codes packed by all of them too. The queries read them where they are, by code or by
+  data id (`Pool::Numbers`, `crates/engine/src/preview_store_values.rs`), as does the encoder: the files are the same, to the byte.
+- **The codes of a loaded column** (2026-12-26, G829 and G844). They are packed as they come (`Codes`, `crates/vertipaq/src/codes.rs`), in no word where they
+  count up, and those of more than 1,048,576 rows are held in packed segments as a stored column's are (`Codes::packed_of`,
+  `crates/engine/src/preview_store.rs`). Up to there the evaluator holds four bytes for each row, and those of 65,536 values or more, numbered together, are kept so
+  from the start.
+- **Columns of many values** (2026-12-26, G838). A column of numbers is written without a cell for each of its values:
+  the ids of a value-encoded one are in the order of the values already, those of a dictionary are sorted by a word made of each value
+  (`number_members`, `build_ordered_hierarchy`), and what the files decode to is compared a part at a time (`numbers_read_back`). The bins
+  of a `.hidx` are shared out between the threads, each going through all the ids. Texts held as cells, over 4,096 of them, are
+  copied into a `TextPool` first and take its way. The segments' ids are packed by a loop made for each width (`bitpack.rs`), and
+  one look at every 32nd row tells that a segment has no run of 64. The rows of a relationship's keys are found by a table when
+  they are whole numbers close together, by a hash when not (`Rows`, `relationship.rs`; by sorting both sides before 2026-12-28).
+  The partitions of a table are encoded side by side. The files are the same to the byte.
 - **Read back from storage.** A refresh that only recomputes a table's calculated columns reads its data
   columns back by distinct value (`DataModelEditor::column_rows`), makes their texts canonical once, as those
   of a load, and gives the evaluator the same coded columns: none is expanded to a value per row
@@ -2727,6 +3449,9 @@ exactly (reals by their bits, each kind apart), so a column reads back cell for 
   ("Tables kept between sessions") are taken instead, and one column read alone is not kept for the next.
 - **The "one" side of a relationship** is checked on the column's distinct values: without a blank
   and with as many values as rows, they are the rows. Rows are read only to name the one at fault.
+  Of a table just imported, the column comes from the rows the import read, which stay for the first question, and
+  its codes tell the first blank or repeated row when its values are known to be as many keys, as numbers of one kind are and
+  texts apart in the model's language: whatever the number of rows, where past 5,000,000 nothing was checked (2026-12-25, G829).
 - **Memory.** Reserved against the memory limit: the stored part and its backup, the coded columns' heap (codes,
   distinct values, their text) as they load, then the encoded columns and the new backup
   ([beyond-ram.md](beyond-ram.md#lot-5-a-guaranteed-ceiling), `write_memory.rs`). The values are freed once
@@ -2741,6 +3466,21 @@ exactly (reals by their bits, each kind apart), so a column reads back cell for 
   table that reads a table already encoded reads its columns decoded from their files, each when it is first read
   (`LateColumn`, `preview_store.rs`). A column that cannot be encoded yet (sorted by a calculated column), and a table
   under 4,096 rows, wait for the write.
+- **No two forms of a column (2026-12-28, G438).** The files of a column, its dictionary and its hash index as they are made, go to a
+  temporary file past the first 128 MiB of a write (`SetAside`, `crates/env/src/aside.rs`), and so does the new part. The dictionary set aside is read back a page at a
+  time (`dictionary_holds`, `crates/vertipaq/src/stored.rs`); the bins of a `.hidx` that does not stay in memory are filled in four rounds; the
+  values of a value-encoded column are read where they are, not listed; the keys of numbers are sorted once their values read back are gone; an
+  attribute hierarchy holds its members once. Encoding a column of 30 M different values takes 19 bytes a value beside its rows for texts (32 before), 21 for
+  identifiers that count up (35), 26 for scattered numbers (43), measured. The rows an import kept, or that waited while a table loaded, are numbered one large column after
+  the other (`turns`, `pbix_struct.rs`). `Session::set_writing` tells which table is loaded or written.
+- **The keys of a relationship** (2026-12-28, G974). They are listed nowhere. Those of the from column are read a part at a time where they are (`Keys`,
+  `crates/pbix/src/structural/keys.rs`): in the `.dictionary` just written, set aside or not; from their data ids alone, a bit each, when the column has no dictionary; in the pool of its
+  texts. Those of the unique end are its rows, held in eight bytes a number or in their pool. Beside them a row takes ten bytes while its key is looked for (a hash, and a place in a table half as
+  large again as the rows), or eight when the keys are whole numbers close together. The hash is another at each run, so that no file can be made to slow it down. The files are the same to the byte.
+- **A project's refresh** (2026-12-28, G438) loads its tables as a `.pbix`'s does (`refresh_rows.rs`), each coded as it is read. Once those loaded take 128 MiB, their columns go to a temporary file as the bytes
+  the project's data file has, but for those of less than a byte a row, and the file is compressed from there, a piece at a time. The rows of the last refresh stay in its file until some are needed: those of
+  the tables not refreshed, or whose query and sources are the same. An expression reads back the columns it names. The evaluator takes each column of that file once, and what the file gave goes then
+  (`OwnRows`, `preview_own_rows.rs`, G916).
 - **Tables read at once.** Under a memory limit another table starts to load only while half of the limit is free, and
   one refused beside others loads again by itself once they are done, the tables left then loading one at a time
   (`run_within`, `refresh_parallel.rs`): a table is refused only when it does not fit alone.
@@ -2794,6 +3534,36 @@ grouping) 5.3 ms off and 12.6 ms on, measured. Warm totals 7.4 ms off and 7.8 ms
 What they found: text-keyed caches that ignored a redefined measure; an expression cloned for
 analysis whose columns resolved by a reused address (the wrong column); iterator results kept
 across a change of the clock.
+
+### The cuts drawn at random (2026-12-28, G919)
+
+The engine cuts its loops into tasks, blocks, segments and groups, and takes one way or another by size. A fault at such a seam gives a wrong figure on large data alone, where nobody compares it with anything. So each of these sizes is a `Seam`
+(`crates/env/src/seams.rs`): a constant in every program, and in the tests alone a number that may be drawn from a seed, the same for all the threads of a question. [seams.md](seams.md) lists them all.
+
+- **A constant in a program**: the feature `drawn-seams` is asked for by `[dev-dependencies]` only. The release build of `bicraft-vertipaq` has the same instructions with and without the change in all its 1,356 functions, that of `bicraft-scan` in 1,823 of 1,827; the four others are
+  the start of a parallel loop, two instructions longer.
+- **`batch::seams_tests`** asks the random questions of the other comparisons twice: the plainest way (one thread, the narrowest vectors, the program's own sizes, which so few rows never reach), then with every cut drawn, on 1, 2, 3 or 7 threads, over columns made ready or as an import leaves them. The answers
+  are the same to the bit, errors and blanks among them. The rows are 0, 1, one below, at and one above the cuts, or 2,047 to 7,050. The plain answer is itself held to the general evaluator by the other comparisons.
+- **A failure names its cuts**: every other one is given its own size again as long as the answers still differ, so that one to three are left. `asked_under_cuts` asks one question under cuts given by name.
+- **`seams_tests` of `crates/scan`** runs the kernels' comparisons with plain loops under drawn cuts; **`widths_tests`** has each loop compiled for wider vectors at 128, 256 and 512 bits, at every length from 0 to 131, with the extremes, blanks, NaN and infinities at any place.
+- **Stops** (`a_question_stopped_anywhere_says_so_and_leaves_nothing_behind`): a question is stopped at any of the moments it looks at the clock, by its time or by its caller, at any look inside a loop, or held to a cap of memory of 64 bytes to 128 KB. It says so in the words of that stop, no byte stays reserved, and the same session then answers it
+  as if it had never been stopped.
+- `BICRAFT_FUZZ_CUTS=2` has every comparison of the plan ask its own questions over its own models so; `BICRAFT_DRAWN_SEAMS=seed` runs any test of the three crates under one draw. `BICRAFT_FUZZ_ROWS=140000` asks the same questions of tables that cross the program's own sizes, on one thread and on several. All of them, and more questions, run at night ([ci.md](ci.md)).
+
+**Faults put on purpose**, one at a time, in a build that was thrown away: the first row of each morsel, the first bit of each part of the bitmaps of a distinct count, the first row of each range of groups, the last lane of a vector of 512 bits, the first row of each task of an expression, the first text of each step of a pool of texts.
+The comparison under drawn cuts finds all six and names the cut of each. The 67 random comparisons there were before, run whole on the same builds, find the first, the fourth (on a processor with such vectors) and the fifth, and miss the three others.
+
+**Faults it found** in the plan by blocks, off by default: a wrong number for an error over 4,096 rows, and a refusal over 2^24 pairs. Both are corrected ([G919](gaps-open.md#g919-bounds-of-the-parallel-loops-and-of-the-scans-that-no-random-comparison-of-the-engine-crosses-2026-12-27)).
+
+### The sizes that ship (2026-12-29, G1060)
+
+The tests of the engine lower most of its sizes, so that a few rows reach each way. What large data alone does, or what a lowered size spares, is asked by other runs:
+
+- **`BICRAFT_REAL_LIMITS=1`**, read when the tests are built, gives them the sizes of the program. The comparisons then ask what is answered, not which way.
+- **`BICRAFT_FUZZ_ROWS=140000`** gives every model of every comparison of the plan by blocks so many sales, and **`BICRAFT_FUZZ_MEMBERS=20000`** up to so many products, and one time of two as many tags. A question left unanswered after 20 seconds is counted and passed over; where the general evaluator
+  gives up, the engine that leaves is compared, and what differs is printed. Both runs are at night ([ci.md](ci.md)).
+- **`limits_tests::at_full_size`**, a tool, asks 22 questions of 10 million rows, stops each at several moments of its time, and prints how late it ended and what the process took beside what the question says it held:
+  `BICRAFT_REAL_LIMITS=1 cargo test --release -p bicraft-engine at_full_size -- --ignored --nocapture`.
 
 ## Micro-bench
 
@@ -2902,4 +3672,4 @@ in `docs/benchmarks.md`.
 | Decompressed backup in memory | 8 GiB |
 | Table rows | 2 × 10^9 (32-bit codes and row numbers) |
 | One query's formula-engine memory | `query_budget` (default: the memory budget; none without one) |
-| Process memory (reserved allocations) | `BICRAFT_MEMORY_LIMIT` (default: three quarters of the memory of the machine or its container on Linux, none elsewhere) |
+| Process memory (reserved allocations) | `BICRAFT_MEMORY_LIMIT` (default: three quarters of the memory that the machine or its container has for the process now on Linux, none elsewhere) |

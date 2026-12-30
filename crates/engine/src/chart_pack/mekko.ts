@@ -3,11 +3,12 @@
 // TypeScript twin of crates/render/src/chart_pack/mekko.rs.
 "use strict";
 
-import { Out, PAD, axisInk, cellLabel, cellNum, cellText, dressed, est, fit, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendAside, legendExtra, legendPlace, legendTitle, line, lookOfInput, namesOf, pctLabel, optBool, optColor, optEnum, optNum, optionsOf, otherInk, outlined, placesOf, plotBack, rowsOf, shownOr, text, textIn, titleAbove, titleBelow, titleRow } from "./kit";
+import { Out, PAD, axisInk, cellLabel, cellNum, cellText, dressed, est, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendAside, legendExtra, legendPlace, legendTitle, line, lookOfInput, namesOf, pctLabel, optBool, optColor, optEnum, optNum, optionsOf, otherInk, outlined, placesOf, plotBack, rowsOf, shownOr, text, textIn, titleAbove, titleBelow, titleRow } from "./kit";
 import { color, dim, minimal, onColor, part, pushCard, textW, tile, valueWeight } from "./runtime/style";
 import { inked } from "./runtime/contrast";
 import { rowColorIn } from "./runtime/fills";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
+import { every, nameIn, titled } from "./runtime/room";
 import { word } from "./runtime/strings";
 
 /** Most columns, and most series; past them the last one, Other, adds up the rest, so that every share is of all the data. */
@@ -27,14 +28,14 @@ export function layoutMekko(input: any, w: number, h: number): Out {
     const ty = textIn(input, "y", k.tick, k.text);
     const showLabels = shownOr(tl, optBool(o, "showLabels", true));
     const showLegend = shownOr(tg, optBool(o, "showLegend", true));
-    const place = legendPlace(input, "Top");
+    const place = legendPlace(input, "Top", w, h);
     const legendTop = place !== "Bottom";
     const lgTitle = legendTitle(input, 1);
     // the axis titles, drawn when their card's Title switch is on: the fields' names
     const txt = textIn(input, "xTitle", k.tick, k.text);
     const tyt = textIn(input, "yTitle", k.tick, k.text);
-    const xTitle = shownOr(txt, false) ? namesOf(input, [0]) : "";
-    const yTitle = shownOr(tyt, false) ? namesOf(input, [2]) : "";
+    const xTitle = shownOr(txt, false) && titled(h) ? namesOf(input, [0]) : "";
+    const yTitle = shownOr(tyt, false) && titled(h) ? namesOf(input, [2]) : "";
     const showX = shownOr(tx, true);
     const showY = shownOr(ty, true);
     const size = tl.set.size;
@@ -112,7 +113,7 @@ export function layoutMekko(input: any, w: number, h: number): Out {
     pushCard(p, k, w, h);
     // Modern and Bold part the columns and the segments with a surface gap
     const gap = minimal(k) ? 0 : 2;
-    const named = showLegend && !(series.length === 1 && series[0] === "");
+    const named = showLegend && place !== "" && !(series.length === 1 && series[0] === "");
     // the legend at the left or right takes its column from the plot
     const side = named ? legendAside(out, k, place, lgTitle, series, colors, w, h, tg, "hatch") : 0;
     w -= side;
@@ -138,18 +139,23 @@ export function layoutMekko(input: any, w: number, h: number): Out {
     }
     plotBack(p, o, x0, y0, pw, ph);
     const axis = axisInk(o, k);
+    const step = every(5, ph / 4, ty.set.size + 1);
     for (const t of [0, 25, 50, 75, 100]) {
         const y = y1 - (ph * t) / 100;
         gridLine(p, o, k, x0, y, x1, y);
-        if (showY) {
+        if (showY && (t / 25) % step === 0) {
             p.push(dressed(text(x0 - 4, y, pctLabel(t, 0, lang), ty.set.size, k.text, "end"), ty));
         }
     }
     if (widthAxis) {
         // the columns' widths: shares of the grand total along the top
+        const apart = every(5, pw / 4, est(pctLabel(100, 0, lang), k.tick) + 6);
         for (const t of [0, 25, 50, 75, 100]) {
             const x = x0 + (pw * t) / 100;
             p.push(line(x, y0 - 3, x, y0, axis, 1));
+            if ((t / 25) % apart !== 0) {
+                continue;
+            }
             p.push(text(x, y0 - 9, pctLabel(t, 0, lang), k.tick - 1, k.text, t === 0 ? "start" : t === 100 ? "end" : "middle"));
         }
     }
@@ -217,7 +223,7 @@ export function layoutMekko(input: any, w: number, h: number): Out {
                 base -= sh;
                 lowest = false;
             }
-            const name = showX ? fit(cats[ci], tx.set.size, cw - 2) : "";
+            const name = showX ? nameIn(cats[ci], tx.set.size, cw - 2) : "";
             if (name !== "") {
                 p.push(dressed(text(x + cw / 2, y1 + 9 + (tx.set.size - k.tick) / 2, name, tx.set.size, k.text, "middle"), tx));
             }

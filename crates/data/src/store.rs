@@ -17,14 +17,186 @@
 //! and one tagged value per row (0 blank, 1 `i64`, 2 double, 3 fixed decimal ×10 000, 4 date
 //! (double), 5 boolean, 6 text). Strings are a `u32` byte length and UTF-8. See
 //! `docs/formats/data-sources.md`, *bicraft data snapshot*.
+//!
+//! The file is written and read a piece at a time, and a column's rows are never one value for each cell: they are
+//! coded, or wait in a temporary file as the bytes the file has ([`StoredColumn::set_aside`]).
 
-use crate::{CellValue, ColumnData, DataType, Error, Limits, TableData};
+use std::io::{self, Read, Write};
+use std::sync::Arc;
+
+use bicraft_env::aside::{FileBytes, Growing, SetAside};
+use bicraft_vertipaq::{CellRef, CodedColumn, GrowingColumn, Rows, TextRows};
+
+use crate::{ColumnData, DataType, Error, Limits, TableData, value};
 
 const MAGIC: &[u8; 16] = b"BICRAFT-DATA\0\0\0\0";
 const VERSION: u32 = 1;
 
+/// Rows whose bytes are made, or read back, at once.
+const PIECE: usize = if cfg!(test) { 7 } else { 1 << 16 };
+
+/// Bytes of the body given to the compressor, or taken from the file, at once.
+const BLOCK: usize = if cfg!(test) { 50 } else { 256 << 10 };
+
+/// A column of a refreshed table.
+#[derive(Debug, Clone)]
+pub struct StoredColumn {
+    pub name: String,
+    pub data_type: DataType,
+    held: Held,
+}
+
+/// Where the rows of a [`StoredColumn`] are.
+#[derive(Debug, Clone)]
+enum Held {
+    Coded(Arc<CodedColumn>),
+    /// So many rows as the file has them, [`PIECE`] of them in each piece but the last.
+    Aside(usize, Arc<Vec<FileBytes>>),
+    /// So many rows that were left in the file ([`read_some`]).
+    Left(usize),
+}
+
+impl StoredColumn {
+    pub fn new(name: String, data_type: DataType, rows: CodedColumn) -> StoredColumn {
+        StoredColumn {
+            name,
+            data_type,
+            held: Held::Coded(Arc::new(rows)),
+        }
+    }
+
+    /// How many rows it has.
+    pub fn len(&self) -> usize {
+        match &self.held {
+            Held::Coded(c) => c.len(),
+            Held::Aside(rows, _) | Held::Left(rows) => *rows,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The rows, read back when they were set aside.
+    pub fn rows(&self) -> Result<Arc<CodedColumn>, Error> {
+        match &self.held {
+            Held::Coded(c) => Ok(Arc::clone(c)),
+            Held::Aside(rows, pieces) => {
+                let mut left = *rows;
+                let mut column = GrowingColumn::default();
+                for piece in pieces.iter() {
+                    let bytes = piece.read().map_err(|e| bad(&e.to_string()))?;
+                    let n = left.min(PIECE);
+                    read_cells(&mut Reader::of(&bytes), n, usize::MAX, &mut column)?;
+                    left = left.saturating_sub(n);
+                }
+                column.finish(&on_pool).map(Arc::new).map_err(refused)
+            }
+            Held::Left(_) => Err(left_there(&self.name)),
+        }
+    }
+
+    /// Bytes of memory the rows take, about.
+    pub fn heap_bytes(&self) -> usize {
+        match &self.held {
+            Held::Coded(c) => c.heap_bytes(),
+            Held::Aside(_, pieces) => pieces.iter().fold(0, |n, p| n.saturating_add(p.held())),
+            Held::Left(_) => 0,
+        }
+    }
+
+    /// Puts the rows in `aside`, as the bytes the file has. They stay as they are when the disk does not take them, and
+    /// when they take less than a byte each: those of few values are ten times as large in the file.
+    pub fn set_aside(&mut self, aside: &SetAside) -> Result<(), Error> {
+        let Held::Coded(rows) = &self.held else {
+            return Ok(());
+        };
+        let held = rows.heap_bytes();
+        if held < rows.len().max(LEAST_ASIDE) {
+            return Ok(());
+        }
+        let mut pieces = Vec::with_capacity(rows.len().div_ceil(PIECE));
+        // (several pieces made at once, then written: what the threads made does not pile up)
+        let mut from = 0usize;
+        while from < rows.len() {
+            if !aside.works() {
+                return Ok(());
+            }
+            let made = bicraft_scan::pool::map(TOGETHER, |i| {
+                let from = from.saturating_add(i.saturating_mul(PIECE));
+                let mut out = Vec::new();
+                put_cells(&mut out, rows, from, PIECE).map(|()| aside.keep(out))
+            });
+            let made = made.ok_or_else(|| bad("the rows could not be set aside"))?;
+            for piece in made {
+                let piece = piece?;
+                pieces.extend((!piece.is_empty()).then_some(piece));
+            }
+            from = from.saturating_add(TOGETHER.saturating_mul(PIECE));
+        }
+        let left = pieces.iter().fold(0usize, |n, p| n.saturating_add(p.held()));
+        // (in tests the pieces are too small for the file)
+        if aside.works() && (left < held || cfg!(test)) {
+            self.held = Held::Aside(rows.len(), Arc::new(pieces));
+        }
+        Ok(())
+    }
+
+    fn write(&self, out: &mut impl Write) -> Result<(), WriteError> {
+        match &self.held {
+            Held::Coded(rows) => {
+                let mut bytes = Vec::new();
+                for from in (0..rows.len()).step_by(PIECE) {
+                    bytes.clear();
+                    put_cells(&mut bytes, rows, from, PIECE)?;
+                    out.write_all(&bytes)?;
+                }
+                Ok(())
+            }
+            Held::Aside(_, pieces) => pieces.iter().try_for_each(|piece| {
+                let bytes = piece.read()?;
+                Ok(out.write_all(&bytes)?)
+            }),
+            Held::Left(_) => Err(left_there(&self.name).into()),
+        }
+    }
+}
+
+/// The smallest column worth a place in a temporary file.
+const LEAST_ASIDE: usize = if cfg!(test) { 1 } else { 1 << 20 };
+
+/// Pieces of a column made side by side.
+const TOGETHER: usize = 16;
+
+/// Runs tasks on the scan pool.
+fn on_pool(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+    bicraft_scan::pool::run(n, task)
+}
+
+fn refused(e: bicraft_vertipaq::Error) -> Error {
+    Error::LimitExceeded(e.to_string())
+}
+
+/// Why the file of a snapshot was not written.
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    /// The disk refused it, or did not give back what was set aside.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// Its rows cannot be in one.
+    #[error(transparent)]
+    Rows(#[from] Error),
+    /// The caller did not want it any more.
+    #[error("stopped")]
+    Stopped,
+}
+
+fn left_there(column: &str) -> Error {
+    bad(&format!("the rows of column `{column}` were not read"))
+}
+
 /// One refreshed table.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct StoredTable {
     pub name: String,
     /// What the rows were loaded from ([`fingerprint`] of the partition and what it reads):
@@ -33,11 +205,75 @@ pub struct StoredTable {
     /// `m` (a Power Query partition), `dax` (a calculated table) or `columns` (calculated
     /// columns added to an imported table, which is then also stored).
     pub origin: String,
-    pub data: TableData,
+    /// All of as many rows, each of its own name ([`checked`]).
+    pub columns: Vec<StoredColumn>,
+}
+
+impl StoredTable {
+    /// Its rows; none without a column.
+    pub fn row_count(&self) -> usize {
+        self.columns.first().map_or(0, StoredColumn::len)
+    }
+
+    /// The column of that very name.
+    pub fn column(&self, name: &str) -> Option<&StoredColumn> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+}
+
+/// `columns` as those of one table: what [`TableData::new`] asks of cells, asked of coded rows.
+pub fn checked(columns: Vec<StoredColumn>) -> Result<Vec<StoredColumn>, Error> {
+    let of = |c: &StoredColumn| ColumnData {
+        name: c.name.clone(),
+        data_type: c.data_type,
+        values: Vec::new(),
+    };
+    TableData::new(columns.iter().map(of).collect())?;
+    let rows = columns.first().map_or(0, StoredColumn::len);
+    for c in &columns {
+        if c.len() != rows {
+            return Err(Error::InvalidTable(format!(
+                "column `{}` has {} values, expected {rows}",
+                c.name,
+                c.len()
+            )));
+        }
+        let Held::Coded(held) = &c.held else { continue };
+        let misfit = (0u32..).zip(held.values()).find(|(_, v)| !fits(*v, c.data_type));
+        if let Some((code, v)) = misfit {
+            return Err(Error::Value {
+                row: held.first_row(code).unwrap_or(0).saturating_add(1),
+                column: c.name.clone(),
+                message: value::misfit(&v.into(), c.data_type),
+            });
+        }
+    }
+    Ok(columns)
+}
+
+/// [`value::fits`] of a value where it is.
+fn fits(v: CellRef<'_>, t: DataType) -> bool {
+    match v {
+        // (not copied to be told a text)
+        CellRef::Text(_) => value::fits(&crate::CellValue::Text(String::new()), t),
+        v => value::fits(&v.into(), t),
+    }
+}
+
+impl TryFrom<TableData> for Vec<StoredColumn> {
+    type Error = Error;
+
+    fn try_from(data: TableData) -> Result<Self, Error> {
+        let coded = |c: ColumnData| {
+            let rows = CodedColumn::from_values(c.values).map_err(refused)?;
+            Ok(StoredColumn::new(c.name, c.data_type, rows))
+        };
+        data.into_columns().into_iter().map(coded).collect()
+    }
 }
 
 /// A refresh's tables.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     /// ISO 8601 UTC time the refresh started (`2026-10-23T08:15:00Z`).
     pub refreshed_at: String,
@@ -110,63 +346,193 @@ fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// The file bytes of `snap`.
-pub fn write_snapshot(snap: &Snapshot) -> Result<Vec<u8>, Error> {
-    let mut body = Vec::new();
-    put_str(&mut body, &snap.refreshed_at)?;
-    put_str(&mut body, &snap.producer)?;
-    body.extend_from_slice(&(snap.notes.len() as u32).to_le_bytes());
-    for (k, v) in &snap.notes {
-        put_str(&mut body, k)?;
-        put_str(&mut body, v)?;
-    }
-    body.extend_from_slice(&(snap.tables.len() as u32).to_le_bytes());
-    for t in &snap.tables {
-        put_str(&mut body, &t.name)?;
-        body.extend_from_slice(&t.fingerprint.to_le_bytes());
-        put_str(&mut body, &t.origin)?;
-        body.extend_from_slice(&(t.data.row_count() as u64).to_le_bytes());
-        body.extend_from_slice(&(t.data.columns().len() as u32).to_le_bytes());
-        for c in t.data.columns() {
-            put_str(&mut body, &c.name)?;
-            body.push(type_code(c.data_type));
-            for v in &c.values {
-                match v {
-                    CellValue::Null => body.push(0),
-                    CellValue::Int(n) => {
-                        body.push(1);
-                        body.extend_from_slice(&n.to_le_bytes());
-                    }
-                    CellValue::Real(x) => {
-                        body.push(2);
-                        body.extend_from_slice(&x.to_bits().to_le_bytes());
-                    }
-                    CellValue::Decimal(n) => {
-                        body.push(3);
-                        body.extend_from_slice(&n.to_le_bytes());
-                    }
-                    CellValue::DateTime(x) => {
-                        body.push(4);
-                        body.extend_from_slice(&x.to_bits().to_le_bytes());
-                    }
-                    CellValue::Bool(b) => {
-                        body.push(5);
-                        body.push(u8::from(*b));
-                    }
-                    CellValue::Text(s) => {
-                        body.push(6);
-                        put_str(&mut body, s)?;
-                    }
-                }
+/// The bytes of `n` rows of `rows` from `from` on.
+fn put_cells(out: &mut Vec<u8>, rows: &CodedColumn, from: usize, n: usize) -> Result<(), Error> {
+    let n = n.min(rows.len().saturating_sub(from));
+    out.reserve(n.saturating_mul(9));
+    let mut codes = vec![0u32; n];
+    rows.codes().copy_to(from, &mut codes);
+    let number = |tag: u8, bits: [u8; 8]| {
+        let mut cell = [tag; 9];
+        if let Some((_, to)) = cell.split_first_mut() {
+            to.copy_from_slice(&bits);
+        }
+        cell
+    };
+    for code in codes {
+        match rows.value(code).unwrap_or(CellRef::Null) {
+            CellRef::Null => out.push(0),
+            CellRef::Int(n) => out.extend_from_slice(&number(1, n.to_le_bytes())),
+            CellRef::Real(x) => out.extend_from_slice(&number(2, x.to_bits().to_le_bytes())),
+            CellRef::Decimal(n) => out.extend_from_slice(&number(3, n.to_le_bytes())),
+            CellRef::DateTime(x) => out.extend_from_slice(&number(4, x.to_bits().to_le_bytes())),
+            CellRef::Bool(b) => out.extend_from_slice(&[5, u8::from(b)]),
+            CellRef::Text(s) => {
+                out.push(6);
+                put_str(out, s)?;
             }
         }
     }
-    let packed = miniz_oxide::deflate::compress_to_vec(&body, 6);
-    let mut out = Vec::with_capacity(packed.len().saturating_add(28));
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(&(packed.len() as u64).to_le_bytes());
-    out.extend_from_slice(&packed);
+    Ok(())
+}
+
+/// Compresses what is written to it, a block at a time: the bytes [`miniz_oxide::deflate::compress_to_vec`] gives of
+/// all of it.
+struct Packer {
+    out: Growing,
+    state: Box<miniz_oxide::deflate::core::CompressorOxide>,
+    waiting: Vec<u8>,
+    /// Bytes given to it.
+    taken: usize,
+}
+
+impl Packer {
+    fn new(out: Growing) -> Self {
+        use miniz_oxide::deflate::core::{CompressorOxide, create_comp_flags_from_zip_params};
+        Packer {
+            out,
+            state: Box::new(CompressorOxide::new(create_comp_flags_from_zip_params(6, 0, 0))),
+            waiting: Vec::with_capacity(BLOCK),
+            taken: 0,
+        }
+    }
+
+    fn pack(&mut self, last: bool) -> io::Result<()> {
+        use miniz_oxide::deflate::core::{TDEFLFlush, TDEFLStatus, compress_to_output};
+        let (out, mut failed) = (&mut self.out, None);
+        let flush = if last {
+            TDEFLFlush::Finish
+        } else {
+            TDEFLFlush::None
+        };
+        let (status, taken) = compress_to_output(&mut self.state, &self.waiting, flush, |bytes| {
+            match out.put(bytes) {
+                Ok(()) => true,
+                Err(e) => {
+                    failed = Some(e);
+                    false
+                }
+            }
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let ended = if last {
+            TDEFLStatus::Done
+        } else {
+            TDEFLStatus::Okay
+        };
+        if status != ended || taken != self.waiting.len() {
+            return Err(io::Error::other("the rows could not be compressed"));
+        }
+        self.waiting.clear();
+        Ok(())
+    }
+}
+
+impl Write for Packer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let taken = bytes.len().min(BLOCK.saturating_sub(self.waiting.len()));
+        self.waiting
+            .extend_from_slice(bytes.get(..taken).unwrap_or_default());
+        self.taken = self.taken.saturating_add(taken);
+        if self.waiting.len() >= BLOCK {
+            self.pack(false)?;
+        }
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The file of a snapshot, made and not written yet.
+#[derive(Debug)]
+pub struct Packed {
+    head: Vec<u8>,
+    body: FileBytes,
+}
+
+impl Packed {
+    /// Its bytes.
+    pub fn len(&self) -> u64 {
+        (self.head.len() as u64).saturating_add(self.body.len() as u64)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+        const SOME: usize = 8 << 20;
+        out.write_all(&self.head)?;
+        for from in (0..self.body.len()).step_by(SOME) {
+            let to = from.saturating_add(SOME).min(self.body.len());
+            out.write_all(&self.body.read_range(from..to)?)?;
+        }
+        Ok(())
+    }
+}
+
+/// Makes the file of `snap`, its body where `body` puts it. `goes_on` is asked before each column: `false` stops it
+/// with [`WriteError::Stopped`]. A body of more than `most` bytes, which would not be read again, is refused.
+pub fn pack(
+    snap: &Snapshot,
+    body: Growing,
+    most: usize,
+    goes_on: &dyn Fn() -> bool,
+) -> Result<Packed, WriteError> {
+    let mut body = Packer::new(body);
+    let mut some = Vec::new();
+    put_str(&mut some, &snap.refreshed_at)?;
+    put_str(&mut some, &snap.producer)?;
+    some.extend_from_slice(&(snap.notes.len() as u32).to_le_bytes());
+    for (k, v) in &snap.notes {
+        put_str(&mut some, k)?;
+        put_str(&mut some, v)?;
+    }
+    some.extend_from_slice(&(snap.tables.len() as u32).to_le_bytes());
+    for t in &snap.tables {
+        put_str(&mut some, &t.name)?;
+        some.extend_from_slice(&t.fingerprint.to_le_bytes());
+        put_str(&mut some, &t.origin)?;
+        some.extend_from_slice(&(t.row_count() as u64).to_le_bytes());
+        some.extend_from_slice(&(t.columns.len() as u32).to_le_bytes());
+        for c in &t.columns {
+            if !goes_on() {
+                return Err(WriteError::Stopped);
+            }
+            put_str(&mut some, &c.name)?;
+            some.push(type_code(c.data_type));
+            body.write_all(&some)?;
+            some.clear();
+            c.write(&mut body)?;
+            if body.taken > most {
+                let what = format!("the rows take more than {} GiB", most >> 30);
+                return Err(Error::LimitExceeded(what).into());
+            }
+        }
+    }
+    body.write_all(&some)?;
+    body.pack(true)?;
+    let body = body.out.finish()?;
+    let mut head = MAGIC.to_vec();
+    head.extend_from_slice(&VERSION.to_le_bytes());
+    head.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    Ok(Packed { head, body })
+}
+
+/// The file bytes of `snap`.
+pub fn write_snapshot(snap: &Snapshot) -> Result<Vec<u8>, Error> {
+    let other = |e: io::Error| bad(&e.to_string());
+    let packed = pack(snap, Growing::in_memory(), usize::MAX, &|| true).map_err(|e| match e {
+        WriteError::Rows(e) => e,
+        WriteError::Io(e) => other(e),
+        WriteError::Stopped => bad("stopped"),
+    })?;
+    let mut out = Vec::new();
+    packed.write_to(&mut out).map_err(other)?;
     Ok(out)
 }
 
@@ -188,12 +554,11 @@ const MAX_HEAD: usize = 64 << 20;
 
 /// The head of the snapshot file `r`, without reading its rows; `None` when it is not one, is
 /// damaged there, or its notes are longer than [`MAX_HEAD`].
-pub fn read_head(mut r: impl std::io::Read) -> Option<Head> {
+pub fn read_head(mut r: impl Read) -> Option<Head> {
     use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_with_limit};
-    use std::io::Read as _;
     let mut start = [0u8; 28];
     r.read_exact(&mut start).ok()?;
-    let mut h = Reader { b: &start, at: 0 };
+    let mut h = Reader::of(&start);
     if h.take(MAGIC.len()).ok()? != MAGIC || h.u32().ok()? != VERSION {
         return None;
     }
@@ -208,7 +573,7 @@ pub fn read_head(mut r: impl std::io::Read) -> Option<Head> {
             Err(e) if e.status == TINFLStatus::HasMoreOutput => (e.output, false),
             Err(_) => return None,
         };
-        match head_of(&mut Reader { b: &body, at: 0 }, MAX_HEAD) {
+        match head_of(&mut Reader::of(&body), MAX_HEAD) {
             Ok(head) => return Some(head),
             Err(_) if whole => return None,
             Err(_) => limit = limit.saturating_mul(4),
@@ -236,58 +601,305 @@ fn head_of(r: &mut Reader<'_>, cell: usize) -> Result<Head, Error> {
     })
 }
 
-struct Reader<'a> {
-    b: &'a [u8],
-    at: usize,
-}
-
 fn bad(what: &str) -> Error {
     Error::InvalidTable(format!("bicraft data file: {what}"))
 }
 
+/// Bytes read one after the other, from memory or as a file is decompressed.
+struct Reader<'a> {
+    held: std::borrow::Cow<'a, [u8]>,
+    at: usize,
+    more: Option<Inflating<'a>>,
+}
+
+/// The rest of a body, compressed.
+struct Inflating<'a> {
+    from: &'a mut dyn Read,
+    /// Compressed bytes not read from the file yet, those read, and where they are used from.
+    left: u64,
+    packed: Vec<u8>,
+    at: usize,
+    state: Box<miniz_oxide::inflate::stream::InflateState>,
+    /// Bytes the body may still have, of the `most` it may.
+    room: usize,
+    most: usize,
+    done: bool,
+}
+
+impl Inflating<'_> {
+    /// Adds the next bytes of the body to `out`; none once it is done.
+    fn read(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
+        use miniz_oxide::{MZError, MZFlush, MZStatus, inflate::stream::inflate};
+        if self.at >= self.packed.len() && self.left > 0 {
+            let n = usize::try_from(self.left).unwrap_or(BLOCK).min(BLOCK);
+            self.packed.resize(n, 0);
+            self.at = 0;
+            self.from
+                .read_exact(&mut self.packed)
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::UnexpectedEof => bad("truncated"),
+                    _ => bad(&e.to_string()),
+                })?;
+            self.left = self.left.saturating_sub(n as u64);
+        }
+        let held = out.len();
+        out.resize(held.saturating_add(BLOCK), 0);
+        let input = self.packed.get(self.at..).unwrap_or_default();
+        let to = out.get_mut(held..).unwrap_or_default();
+        let r = inflate(&mut self.state, input, to, MZFlush::None);
+        self.at = self.at.saturating_add(r.bytes_consumed);
+        out.truncate(held.saturating_add(r.bytes_written));
+        let corrupt = || {
+            let most = self.most;
+            Error::LimitExceeded(format!("bicraft data file: body over {most} bytes or corrupt"))
+        };
+        self.room = self.room.checked_sub(r.bytes_written).ok_or_else(corrupt)?;
+        match r.status {
+            Ok(MZStatus::StreamEnd) => self.done = true,
+            Ok(_) | Err(MZError::Buf) if r.bytes_consumed > 0 || r.bytes_written > 0 => {}
+            _ => return Err(corrupt()),
+        }
+        Ok(())
+    }
+}
+
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+    fn of(bytes: &'a [u8]) -> Self {
+        Reader {
+            held: bytes.into(),
+            at: 0,
+            more: None,
+        }
+    }
+
+    /// The body of a file, `packed` bytes of `from`, of at most `most` bytes once decompressed.
+    fn inflating(from: &'a mut dyn Read, packed: u64, most: usize) -> Self {
+        let raw = miniz_oxide::DataFormat::Raw;
+        Reader {
+            held: Vec::new().into(),
+            at: 0,
+            more: Some(Inflating {
+                from,
+                left: packed,
+                packed: Vec::new(),
+                at: 0,
+                state: miniz_oxide::inflate::stream::InflateState::new_boxed(raw),
+                room: most,
+                most,
+                done: false,
+            }),
+        }
+    }
+
+    /// Has the next `n` bytes held, or all that are left.
+    fn fill(&mut self, n: usize) -> Result<(), Error> {
+        while let Some(more) = self.more.as_mut().filter(|m| !m.done)
+            && self.held.len().saturating_sub(self.at) < n
+        {
+            let held = self.held.to_mut();
+            if self.at > 0 {
+                held.drain(..self.at);
+                self.at = 0;
+            }
+            more.read(held)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn take(&mut self, n: usize) -> Result<&[u8], Error> {
+        if self.held.len().saturating_sub(self.at) < n {
+            self.fill(n)?;
+        }
         let end = self.at.checked_add(n).ok_or_else(|| bad("truncated"))?;
-        let s = self.b.get(self.at..end).ok_or_else(|| bad("truncated"))?;
+        let s = self.held.get(self.at..end).ok_or_else(|| bad("truncated"))?;
         self.at = end;
         Ok(s)
     }
 
+    #[inline]
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        self.take(N)?
+            .first_chunk()
+            .copied()
+            .ok_or_else(|| bad("truncated"))
+    }
+
     fn u8(&mut self) -> Result<u8, Error> {
-        Ok(*self.take(1)?.first().ok_or_else(|| bad("truncated"))?)
+        self.array().map(|[b]| b)
     }
 
     fn u32(&mut self) -> Result<u32, Error> {
-        let s = self.take(4)?;
-        let mut a = [0u8; 4];
-        a.copy_from_slice(s);
-        Ok(u32::from_le_bytes(a))
+        self.array().map(u32::from_le_bytes)
     }
 
     fn u64(&mut self) -> Result<u64, Error> {
-        let s = self.take(8)?;
-        let mut a = [0u8; 8];
-        a.copy_from_slice(s);
-        Ok(u64::from_le_bytes(a))
+        self.array().map(u64::from_le_bytes)
     }
 
-    fn string(&mut self, max: usize) -> Result<String, Error> {
+    /// The bytes of a text, of at most `max`.
+    fn text(&mut self, max: usize) -> Result<&[u8], Error> {
         let n = self.u32()? as usize;
         if n > max {
             return Err(Error::LimitExceeded(format!(
                 "bicraft data file: a text of {n} bytes"
             )));
         }
-        let s = self.take(n)?;
+        self.take(n)
+    }
+
+    fn string(&mut self, max: usize) -> Result<String, Error> {
+        let s = self.text(max)?;
         String::from_utf8(s.to_vec()).map_err(|_| bad("text is not UTF-8"))
     }
+
+    /// Whether nothing is left.
+    fn ended(&mut self) -> Result<bool, Error> {
+        self.fill(1)?;
+        Ok(self.at >= self.held.len())
+    }
+}
+
+/// Goes past the bytes of `rows` cells.
+fn skip_cells(r: &mut Reader<'_>, rows: usize, cell: usize) -> Result<(), Error> {
+    for _ in 0..rows {
+        match r.u8()? {
+            0 => {}
+            1..=4 => {
+                r.take(8)?;
+            }
+            5 => {
+                r.take(1)?;
+            }
+            6 => {
+                r.text(cell)?;
+            }
+            _ => return Err(bad("value tag")),
+        }
+    }
+    Ok(())
+}
+
+/// Consecutive cells of one kind and blanks, or of no kind yet.
+#[derive(Default)]
+struct Run {
+    tag: u8,
+    numbers: Vec<u64>,
+    blank: Vec<bool>,
+    texts: TextRows,
+}
+
+impl Run {
+    /// The cells, as a column takes them.
+    fn append(&mut self, column: &mut GrowingColumn) -> Result<(), Error> {
+        let Run {
+            tag,
+            numbers,
+            mut blank,
+            texts,
+        } = std::mem::take(self);
+        if !blank.iter().any(|b| *b) {
+            blank = Vec::new();
+        }
+        let whole = |n: Vec<u64>| n.into_iter().map(|n| n as i64).collect();
+        let real = |n: Vec<u64>| n.into_iter().map(f64::from_bits).collect();
+        let rows = match tag {
+            2 => Rows::Real(real(numbers), blank),
+            3 => Rows::Decimal(whole(numbers), blank),
+            4 => Rows::DateTime(real(numbers), blank),
+            5 => {
+                let cell = |(at, n): (usize, u64)| match blank.get(at) {
+                    Some(true) => crate::CellValue::Null,
+                    _ => crate::CellValue::Bool(n != 0),
+                };
+                let cells = numbers.into_iter().enumerate().map(cell);
+                return column
+                    .append_with(&on_pool, |c| c.extend(cells))
+                    .and_then(|r| r)
+                    .map_err(refused);
+            }
+            6 => Rows::Texts(texts),
+            // (blanks alone too)
+            _ => Rows::Int(whole(numbers), blank),
+        };
+        column.append(rows, &on_pool).map_err(refused)
+    }
+}
+
+/// Appends the next `rows` cells to `column`, their texts of at most `cell` bytes.
+fn read_cells(r: &mut Reader<'_>, rows: usize, cell: usize, column: &mut GrowingColumn) -> Result<(), Error> {
+    let mut left = rows;
+    while left > 0 {
+        let piece = left.min(PIECE);
+        let mut run = Run::default();
+        for _ in 0..piece {
+            let tag = r.u8()?;
+            if tag != run.tag && tag != 0 {
+                if run.tag != 0 {
+                    run.append(column)?;
+                } else if tag == 6 {
+                    // the blanks met so far
+                    run.blank.iter().for_each(|_| run.texts.push_blank());
+                    (run.numbers, run.blank) = Default::default();
+                }
+                run.tag = tag;
+            }
+            match tag {
+                0 if run.tag == 6 => run.texts.push_blank(),
+                0 => {
+                    run.numbers.push(0);
+                    run.blank.push(true);
+                }
+                1..=4 => {
+                    run.numbers.push(r.u64()?);
+                    run.blank.push(false);
+                }
+                5 => {
+                    run.numbers.push(u64::from(r.u8()?));
+                    run.blank.push(false);
+                }
+                6 => {
+                    let t = std::str::from_utf8(r.text(cell)?).map_err(|_| bad("text is not UTF-8"))?;
+                    if !run.texts.push(t) {
+                        run.append(column)?;
+                        run.tag = 6;
+                        if !run.texts.push(t) {
+                            return Err(Error::LimitExceeded("a text over 4 GiB".into()));
+                        }
+                    }
+                }
+                _ => return Err(bad("value tag")),
+            }
+        }
+        run.append(column)?;
+        left = left.saturating_sub(piece);
+    }
+    Ok(())
 }
 
 /// Reads a snapshot file, within `limits` (`max_bytes` caps the file and its body, `max_rows`
 /// the rows of a table, `max_columns` its columns, `max_cell_bytes` a text).
 pub fn read_snapshot(bytes: &[u8], limits: &Limits) -> Result<Snapshot, Error> {
     limits.check_bytes(bytes.len(), "bicraft data file")?;
-    let mut head = Reader { b: bytes, at: 0 };
+    read_some(bytes, limits, &|_| true, &mut |_| Ok(()))
+}
+
+/// [`read_snapshot`] of the file that `from` starts, a piece at a time, with the rows of the tables whose names are
+/// `wanted`: those of the others are left there, their columns and their number told. `read` gets each table
+/// wanted once its rows are there, before the next one's are read.
+pub fn read_some(
+    mut from: impl Read,
+    limits: &Limits,
+    wanted: &dyn Fn(&str) -> bool,
+    read: &mut dyn FnMut(&mut StoredTable) -> Result<(), Error>,
+) -> Result<Snapshot, Error> {
+    let mut start = [0u8; 28];
+    let short = |e: io::Error| match e.kind() {
+        io::ErrorKind::UnexpectedEof => bad("truncated"),
+        _ => bad(&e.to_string()),
+    };
+    from.read_exact(&mut start).map_err(short)?;
+    let mut head = Reader::of(&start);
     if head.take(MAGIC.len())? != MAGIC {
         return Err(bad("not a bicraft data file (refresh again)"));
     }
@@ -297,16 +909,7 @@ pub fn read_snapshot(bytes: &[u8], limits: &Limits) -> Result<Snapshot, Error> {
             "format version {version} (this bicraft reads version {VERSION}): refresh again"
         )));
     }
-    let len = usize::try_from(head.u64()?).map_err(|_| bad("body too large"))?;
-    let packed = head.take(len)?;
-    let body =
-        miniz_oxide::inflate::decompress_to_vec_with_limit(packed, limits.max_bytes).map_err(|_| {
-            Error::LimitExceeded(format!(
-                "bicraft data file: body over {} bytes or corrupt",
-                limits.max_bytes
-            ))
-        })?;
-    let mut r = Reader { b: &body, at: 0 };
+    let mut r = Reader::inflating(&mut from, head.u64()?, limits.max_bytes);
     let cell = limits.max_cell_bytes;
     let Head {
         refreshed_at,
@@ -328,46 +931,37 @@ pub fn read_snapshot(bytes: &[u8], limits: &Limits) -> Result<Snapshot, Error> {
         })?;
         let cols_n = r.u32()? as usize;
         limits.check_columns(cols_n)?;
-        let mut columns = Vec::with_capacity(cols_n);
+        let wanted = wanted(&name);
+        let mut columns = Vec::new();
         for _ in 0..cols_n {
             let cname = r.string(cell)?;
             let data_type = type_of(r.u8()?).ok_or_else(|| bad("data type"))?;
-            // Every value takes at least one byte: a row count beyond the body is corrupt.
-            if rows > body.len().saturating_sub(r.at) {
-                return Err(bad("truncated"));
-            }
-            let mut values = Vec::with_capacity(rows);
-            for _ in 0..rows {
-                let f64_of = |r: &mut Reader<'_>| r.u64().map(f64::from_bits);
-                values.push(match r.u8()? {
-                    0 => CellValue::Null,
-                    1 => CellValue::Int(r.u64()? as i64),
-                    2 => CellValue::Real(f64_of(&mut r)?),
-                    3 => CellValue::Decimal(r.u64()? as i64),
-                    4 => CellValue::DateTime(f64_of(&mut r)?),
-                    5 => CellValue::Bool(r.u8()? != 0),
-                    6 => CellValue::Text(r.string(cell)?),
-                    _ => return Err(bad("value tag")),
-                });
-            }
-            columns.push(ColumnData {
+            let held = if wanted {
+                let mut column = GrowingColumn::default();
+                read_cells(&mut r, rows, cell, &mut column)?;
+                Held::Coded(Arc::new(column.finish(&on_pool).map_err(refused)?))
+            } else {
+                skip_cells(&mut r, rows, cell)?;
+                Held::Left(rows)
+            };
+            columns.push(StoredColumn {
                 name: cname,
                 data_type,
-                values,
+                held,
             });
         }
-        let data = TableData::new(columns)?;
-        if data.row_count() != rows && !data.columns().is_empty() {
-            return Err(bad("row count"));
-        }
-        tables.push(StoredTable {
+        let mut table = StoredTable {
             name,
             fingerprint,
             origin,
-            data,
-        });
+            columns: checked(columns)?,
+        };
+        if wanted {
+            read(&mut table)?;
+        }
+        tables.push(table);
     }
-    if r.at != body.len() {
+    if !r.ended()? {
         return Err(bad("trailing bytes"));
     }
     Ok(Snapshot {
@@ -381,6 +975,7 @@ pub fn read_snapshot(bytes: &[u8], limits: &Limits) -> Result<Snapshot, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CellValue;
 
     fn sample() -> Snapshot {
         let data = TableData::new(vec![
@@ -445,13 +1040,13 @@ mod tests {
                     name: "Transactions".into(),
                     fingerprint: fingerprint(&["a", "b"]),
                     origin: "m".into(),
-                    data,
+                    columns: data.try_into().unwrap(),
                 },
                 StoredTable {
                     name: "Vide".into(),
                     fingerprint: 7,
                     origin: "dax".into(),
-                    data: TableData::new(vec![]).unwrap(),
+                    columns: Vec::new(),
                 },
             ],
         }
@@ -466,12 +1061,13 @@ mod tests {
         assert_eq!(back.refreshed_at, s.refreshed_at);
         assert_eq!(back.notes, s.notes);
         assert_eq!(back.tables.len(), 2);
-        let (a, b) = (&back.tables[0].data, &s.tables[0].data);
+        let (a, b) = (&back.tables[0], &s.tables[0]);
         assert_eq!(a.row_count(), 3);
-        for (x, y) in a.columns().iter().zip(b.columns()) {
+        assert_eq!(a.columns.len(), b.columns.len());
+        for (x, y) in a.columns.iter().zip(&b.columns) {
             assert_eq!(x.name, y.name);
             assert_eq!(x.data_type, y.data_type);
-            for (p, q) in x.values.iter().zip(&y.values) {
+            for (p, q) in x.rows().unwrap().iter().zip(y.rows().unwrap().iter()) {
                 match (p, q) {
                     (CellValue::Real(p), CellValue::Real(q)) => assert_eq!(p.to_bits(), q.to_bits()),
                     _ => assert_eq!(p, q),
@@ -479,6 +1075,174 @@ mod tests {
             }
         }
         assert_eq!(back.table("transactions").map(|t| t.origin.as_str()), Some("m"));
+    }
+
+    /// Columns of every kind, alone and mixed, of more rows than are read or written at once.
+    fn long() -> Snapshot {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut tables = Vec::new();
+        for t in 0..6 {
+            let rows = [0, 1, 7, 50, 400, 3_000][t];
+            let columns = (0..9usize).map(|kind| {
+                let mut value = || match (kind, next(10)) {
+                    (_, 0) | (7, _) => CellValue::Null,
+                    (0, n) => CellValue::Int(n as i64 - 5),
+                    (1, n) => CellValue::Decimal((n << 40) as i64 + next(1 << 30) as i64),
+                    (2, _) => CellValue::Real(f64::from_bits(next(u64::MAX))),
+                    (3, n) => CellValue::DateTime(46_000.5 + n as f64),
+                    (4, n) => CellValue::Bool(n % 2 == 0),
+                    (5, n) => CellValue::Text(["é", "É", "", "a "][n as usize % 4].into()),
+                    (6, _) => CellValue::Text(format!("{:x}", next(1 << 40)).repeat(next(9) as usize)),
+                    (_, n @ 1..4) => CellValue::Text(format!("t{n}")),
+                    (_, n @ 4..6) => CellValue::Bool(n == 4),
+                    (_, n) => CellValue::Int(n as i64),
+                };
+                let values: Vec<CellValue> = (0..rows).map(|_| value()).collect();
+                let types = [
+                    DataType::Int64,
+                    DataType::Decimal,
+                    DataType::Double,
+                    DataType::DateTime,
+                ];
+                let more = [
+                    DataType::Boolean,
+                    DataType::String,
+                    DataType::String,
+                    DataType::Binary,
+                ];
+                let data_type = types.iter().chain(&more).nth(kind).copied();
+                let rows = CodedColumn::from_values(values).unwrap();
+                StoredColumn::new(format!("c{kind}"), data_type.unwrap_or(DataType::Variant), rows)
+            });
+            tables.push(StoredTable {
+                name: format!("T{t}"),
+                fingerprint: t as u64,
+                origin: "m".into(),
+                columns: columns.collect(),
+            });
+        }
+        Snapshot { tables, ..sample() }
+    }
+
+    /// The file as it was made before it was written a piece at a time: its body whole, then compressed.
+    fn made_whole(snap: &Snapshot) -> Vec<u8> {
+        let mut body = Vec::new();
+        let count = |body: &mut Vec<u8>, n: usize| body.extend_from_slice(&(n as u32).to_le_bytes());
+        for t in [&snap.refreshed_at, &snap.producer] {
+            put_str(&mut body, t).unwrap();
+        }
+        count(&mut body, snap.notes.len());
+        for (k, v) in &snap.notes {
+            put_str(&mut body, k).unwrap();
+            put_str(&mut body, v).unwrap();
+        }
+        count(&mut body, snap.tables.len());
+        for t in &snap.tables {
+            put_str(&mut body, &t.name).unwrap();
+            body.extend_from_slice(&t.fingerprint.to_le_bytes());
+            put_str(&mut body, &t.origin).unwrap();
+            body.extend_from_slice(&(t.row_count() as u64).to_le_bytes());
+            count(&mut body, t.columns.len());
+            for c in &t.columns {
+                put_str(&mut body, &c.name).unwrap();
+                body.push(type_code(c.data_type));
+                for v in c.rows().unwrap().iter() {
+                    let (tag, bits) = match v {
+                        CellValue::Null => (0, None),
+                        CellValue::Int(n) => (1, Some(*n as u64)),
+                        CellValue::Real(x) => (2, Some(x.to_bits())),
+                        CellValue::Decimal(n) => (3, Some(*n as u64)),
+                        CellValue::DateTime(x) => (4, Some(x.to_bits())),
+                        CellValue::Bool(b) => {
+                            body.extend_from_slice(&[5, u8::from(*b)]);
+                            continue;
+                        }
+                        CellValue::Text(s) => {
+                            body.push(6);
+                            put_str(&mut body, s).unwrap();
+                            continue;
+                        }
+                    };
+                    body.push(tag);
+                    body.extend(bits.into_iter().flat_map(u64::to_le_bytes));
+                }
+            }
+        }
+        let packed = miniz_oxide::deflate::compress_to_vec(&body, 6);
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+        out.extend_from_slice(&packed);
+        out
+    }
+
+    fn cells(t: &StoredTable) -> String {
+        let of = |c: &StoredColumn| (c.name.clone(), c.data_type, c.rows().unwrap().to_vec());
+        format!("{:?}", t.columns.iter().map(of).collect::<Vec<_>>())
+    }
+
+    /// G438: the bytes are those of the file made whole, whether the rows are held or were set aside, and
+    /// a disk that takes nothing loses nothing.
+    #[test]
+    fn a_file_written_a_piece_at_a_time_is_the_same_to_the_byte() {
+        let dir = crate::tempdir::TempDir::new("snapshot-aside");
+        for snap in [sample(), long()] {
+            let want = made_whole(&snap);
+            assert!(write_snapshot(&snap).unwrap() == want);
+            for (dir, taken) in [(dir.to_path_buf(), true), (dir.join("not there"), false)] {
+                // (pieces so small stay in memory: a column is set aside all the same)
+                let aside = SetAside::new(dir, 0);
+                let mut other = snap.clone();
+                let mut any = false;
+                for (t, was) in other.tables.iter_mut().zip(&snap.tables) {
+                    for c in &mut t.columns {
+                        c.set_aside(&aside).unwrap();
+                        any |= matches!(c.held, Held::Aside(..));
+                    }
+                    assert_eq!(cells(t), cells(was));
+                }
+                assert_eq!(any, taken);
+                assert!(write_snapshot(&other).unwrap() == want);
+            }
+            let small = pack(&snap, Growing::in_memory(), 100, &|| true);
+            assert!(matches!(small, Err(WriteError::Rows(Error::LimitExceeded(_)))));
+            let stopped = pack(&snap, Growing::in_memory(), usize::MAX, &|| false);
+            assert!(matches!(stopped, Err(WriteError::Stopped)));
+        }
+    }
+
+    /// G916: a table left in the file is told, its rows are not there, and the others are as if it had been read.
+    #[test]
+    fn the_tables_not_wanted_are_left_in_the_file() {
+        let snap = long();
+        let bytes = write_snapshot(&snap).unwrap();
+        let mut met = Vec::new();
+        let odd = |name: &str| name.as_bytes().last().is_some_and(|b| b % 2 == 1);
+        let some = read_some(&bytes[..], &Limits::default(), &odd, &mut |t| {
+            met.push(t.name.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(met, ["T1", "T3", "T5"]);
+        for (t, was) in some.tables.iter().zip(&snap.tables) {
+            assert_eq!(t.row_count(), was.row_count());
+            if odd(&t.name) {
+                assert_eq!(cells(t), cells(was));
+            } else {
+                assert_eq!(t.columns.len(), was.columns.len());
+                assert!(t.columns.iter().all(|c| c.rows().is_err()));
+            }
+        }
+        assert!(
+            write_snapshot(&some).is_err(),
+            "a file without rows is not written"
+        );
     }
 
     #[test]

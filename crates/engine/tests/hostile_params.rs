@@ -550,7 +550,7 @@ fn uses_files(c: &Command) -> bool {
     c.form.iter().any(|p| takes_path(p.kind))
         || !c.server.paths.is_empty()
         || c.enabled.iter().any(works_on_file)
-        || ["file.", "project.", "recovery."]
+        || ["file.", "project.", "recovery.", "view.kept"]
             .iter()
             .any(|p| c.id.starts_with(p))
 }
@@ -600,8 +600,9 @@ fn session(k: Kind3, tmp: &Path) -> Session {
 fn harmless(s: &mut Session, dir: &Path) {
     s.print_dir = Some(dir.join("printed"));
     s.external_opener = Some(ExternalOpener(Arc::new(|_| Ok(()))));
-    // `model.forget_data {cache: true}` empties this folder, never the user's
-    s.set_table_cache(dir.join("tables"));
+    // `view.kept {forget: true}` and `model.forget_data {cache: true}` empty this folder, never the user's
+    s.set_kept_folder(dir.join("kept"));
+    s.set_last_state();
     // sign-ins are remembered in memory, never in the user's credential store
     s.sign_ins = bicraft_engine::signin::SignIns::with_store(Arc::new(
         bicraft_auth::signin_store::MemoryStore::default(),

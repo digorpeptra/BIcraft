@@ -562,7 +562,7 @@ fn render_fail_on_empty_exit_code() {
     let card = &v["pages"][0]["visuals"][0];
     assert_eq!(
         (card["status"].as_str(), card["data"].as_str()),
-        (Some("preview"), Some("not_evaluated")),
+        (Some("no_data"), Some("not_evaluated")),
         "{v}"
     );
     assert_eq!(v["pages"][0]["visuals_without_data"], 1, "{v}");

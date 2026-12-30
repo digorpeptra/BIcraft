@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use super::super::store::ColData;
 use super::{ColId, V};
+use bicraft_scan::pool::Once as _;
 
 /// One column of such a table.
 #[derive(Debug, Clone)]
@@ -22,23 +23,84 @@ pub(super) enum Held {
         data: Arc<ColData>,
         codes: Arc<Vec<u32>>,
     },
+    /// Those of a column made of an expression, each value once (`preview_eval_made.rs`).
+    Made {
+        data: Arc<ColData>,
+        codes: Arc<Vec<u32>>,
+    },
     Vals(Arc<Vec<V>>),
+    Numbers(Arc<Numbers>),
+    /// One value on that many rows.
+    One(V, usize),
+}
+
+/// What the bits of [`Numbers`] are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NumbersOf {
+    Num,
+    Date,
+    Cur,
+}
+
+/// Numbers of one kind, 8 bytes each: the bits of a double, or the units of a Currency.
+#[derive(Debug, Clone)]
+pub(super) struct Numbers {
+    pub of: NumbersOf,
+    pub bits: Vec<u64>,
+}
+
+impl Numbers {
+    /// What stands for a blank among doubles: a NaN no computation gives.
+    pub const BLANK: u64 = 0x7FF4_B1A2_0000_0001;
+    /// The same among units: an amount no column holds.
+    pub const BLANK_UNITS: u64 = i64::MIN as u64;
+
+    pub fn blank(of: NumbersOf) -> u64 {
+        match of {
+            NumbersOf::Cur => Numbers::BLANK_UNITS,
+            _ => Numbers::BLANK,
+        }
+    }
+
+    /// The value of `bits`.
+    pub fn value(of: NumbersOf, bits: u64) -> V {
+        match of {
+            _ if bits == Numbers::blank(of) => V::Blank,
+            NumbersOf::Num => V::Num(f64::from_bits(bits)),
+            NumbersOf::Date => V::Date(f64::from_bits(bits)),
+            NumbersOf::Cur => V::Cur(bits as i64),
+        }
+    }
 }
 
 impl Held {
     fn len(&self) -> usize {
         match self {
-            Held::Codes { codes, .. } => codes.len(),
+            Held::Codes { codes, .. } | Held::Made { codes, .. } => codes.len(),
             Held::Vals(v) => v.len(),
+            Held::Numbers(v) => v.bits.len(),
+            Held::One(_, n) => *n,
         }
     }
 
     fn value(&self, row: usize) -> V {
         match self {
-            Held::Codes { data, codes, .. } => {
+            Held::Codes { data, codes, .. } | Held::Made { data, codes } => {
                 codes.get(row).map_or(V::Blank, |c| V::of_code(&data.values, *c))
             }
             Held::Vals(v) => v.get(row).cloned().unwrap_or(V::Blank),
+            Held::Numbers(v) => v.bits.get(row).map_or(V::Blank, |b| Numbers::value(v.of, *b)),
+            Held::One(v, _) => v.clone(),
+        }
+    }
+
+    /// Bytes it holds; `None`: values one by one, whose texts are not counted here.
+    fn bytes(&self) -> Option<usize> {
+        match self {
+            Held::Codes { codes, .. } | Held::Made { codes, .. } => Some(codes.len().saturating_mul(4)),
+            Held::Numbers(v) => Some(v.bits.len().saturating_mul(8)),
+            Held::One(..) => Some(0),
+            Held::Vals(_) => None,
         }
     }
 
@@ -49,9 +111,18 @@ impl Held {
                 data: Arc::clone(data),
                 codes: Arc::new(picked.iter().filter_map(|i| codes.get(*i).copied()).collect()),
             },
+            Held::Made { data, codes } => Held::Made {
+                data: Arc::clone(data),
+                codes: Arc::new(picked.iter().filter_map(|i| codes.get(*i).copied()).collect()),
+            },
             Held::Vals(v) => Held::Vals(Arc::new(
                 picked.iter().filter_map(|i| v.get(*i).cloned()).collect(),
             )),
+            Held::Numbers(v) => Held::Numbers(Arc::new(Numbers {
+                of: v.of,
+                bits: picked.iter().filter_map(|i| v.bits.get(*i).copied()).collect(),
+            })),
+            Held::One(v, n) => Held::One(v.clone(), picked.iter().filter(|i| *i < n).count()),
         }
     }
 }
@@ -66,6 +137,22 @@ pub(super) struct Inner {
     cols: Vec<Held>,
     /// Its rows, built from `cols` when first read.
     rows: OnceLock<Vec<Vec<V>>>,
+    /// The values of its codes are read from their file.
+    read: OnceLock<()>,
+}
+
+impl Inner {
+    /// Reads the values of its codes together before the first of them: those of a short table without the rest of
+    /// their dictionary.
+    fn ready(&self) {
+        self.read.once(|| {
+            for c in &self.cols {
+                if let Held::Codes { data, codes, .. } = c {
+                    data.values.ready_for(codes.iter().map(|c| *c as usize));
+                }
+            }
+        });
+    }
 }
 
 impl From<Vec<Vec<V>>> for Tuples {
@@ -73,6 +160,7 @@ impl From<Vec<Vec<V>>> for Tuples {
         Tuples(Arc::new(Inner {
             cols: Vec::new(),
             rows: OnceLock::from(rows),
+            read: OnceLock::new(),
         }))
     }
 }
@@ -81,7 +169,8 @@ impl Deref for Tuples {
     type Target = Vec<Vec<V>>;
 
     fn deref(&self) -> &Vec<Vec<V>> {
-        self.0.rows.get_or_init(|| {
+        self.0.rows.once(|| {
+            self.0.ready();
             (0..self.len())
                 .map(|i| self.0.cols.iter().map(|c| c.value(i)).collect())
                 .collect()
@@ -101,6 +190,7 @@ impl Tuples {
         Tuples(Arc::new(Inner {
             cols,
             rows: OnceLock::new(),
+            read: OnceLock::new(),
         }))
     }
 
@@ -129,7 +219,10 @@ impl Tuples {
     pub(super) fn row(&self, i: usize) -> Option<Vec<V>> {
         match self.0.rows.get() {
             Some(rows) => rows.get(i).cloned(),
-            None => (i < self.len()).then(|| self.0.cols.iter().map(|c| c.value(i)).collect()),
+            None => (i < self.len()).then(|| {
+                self.0.ready();
+                self.0.cols.iter().map(|c| c.value(i)).collect()
+            }),
         }
     }
 
@@ -167,6 +260,46 @@ impl Tuples {
             Some(Held::Codes { data, codes, .. }) => Some((data, codes)),
             _ => None,
         }
+    }
+
+    /// Column `at`, when the rows are held by column.
+    pub(super) fn held(&self, at: usize) -> Option<&Held> {
+        match self.0.rows.get() {
+            Some(_) if self.0.cols.is_empty() => None,
+            _ => self.0.cols.get(at),
+        }
+    }
+
+    /// Whether nothing read them as rows yet.
+    pub(super) fn by_column(&self) -> bool {
+        !self.0.cols.is_empty() && self.0.rows.get().is_none()
+    }
+
+    /// Bytes of its columns when some hold a number a row or less, made to be read by column; `None`: they are
+    /// counted as the rows they may become.
+    pub(super) fn column_bytes(&self) -> Option<usize> {
+        let made = |c: &Held| matches!(c, Held::Made { .. } | Held::Numbers(_) | Held::One(..));
+        if !self.by_column() || !self.0.cols.iter().any(made) {
+            return None;
+        }
+        self.0
+            .cols
+            .iter()
+            .map(Held::bytes)
+            .try_fold(0usize, |n, b| Some(n.saturating_add(b?)))
+    }
+
+    /// These rows with the columns `added` at their end.
+    pub(super) fn with_held(&self, added: Vec<Held>) -> Tuples {
+        let mut cols = match self.0.cols.is_empty() {
+            true => {
+                let width = self.first().map_or(0, Vec::len);
+                (0..width).map(|at| Held::Vals(self.vals(at))).collect()
+            }
+            false => self.0.cols.clone(),
+        };
+        cols.extend(added);
+        Tuples::of_cols(cols)
     }
 
     /// The values of column `at`.

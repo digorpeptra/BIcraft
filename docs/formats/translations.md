@@ -50,7 +50,9 @@ row-number column is not.
   does not run it as a formula; the import takes exactly one `'` off such a cell, so every text
   comes back as it was. Other texts, `'s-Hertogenbosch` included, are written as they are.
 - **XLSX**: one sheet of inline strings (no formulas), the header row bold, written with the same
-  minimal SpreadsheetML writer as Export data; the import reads the workbook's first sheet.
+  minimal SpreadsheetML writer as Export data; the import reads the workbook's first sheet. A text
+  longer than a cell holds (32,767 UTF-16 units) is cut there: the export says so in `warnings`, and
+  the import leaves the whole text where the cell still holds what the export cut.
 
 Import rules:
 

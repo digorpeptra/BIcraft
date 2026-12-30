@@ -277,6 +277,7 @@ pub(crate) fn table_data(mut data: Value) -> Value {
             "totals",
             "subtotals",
             "highlights",
+            "line_highlights",
             "categories",
             "multiples",
             "body",

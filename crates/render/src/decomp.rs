@@ -14,6 +14,7 @@ use crate::charts::Bx;
 use crate::data::{Ctx, Dataset, arr, clampf, fin, get, sk};
 use crate::fonts::Font;
 use crate::hits::{self, HitAction, HitShape, Point};
+use crate::nothing::{self, Why};
 
 /// Bar width (report px; Desktop's 134 CSS px at its 103 % zoom).
 const BAR_W: f32 = 130.0;
@@ -425,12 +426,11 @@ fn bulb(cv: &mut Canvas, x: f32, y: f32, c: Rgb) {
     cv.line(x - 1.5, y + 5.8, x + 1.5, y + 5.8, c, 1.1, None);
 }
 
-/// Draws the tree (without `data.decomp`, a made-up preview: the root alone).
+/// Draws the tree (without `data.decomp`, the root alone).
 pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
     let fallback;
     let mut d = get(get(v, "data"), "decomp");
     if !d.is_object() {
-        // no evaluated tree (made-up preview): the root alone
         let analyze = arr(get(v, "fields"))
             .iter()
             .position(|f| sk(f, "role").eq_ignore_ascii_case("Analyze"));
@@ -438,6 +438,15 @@ pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
         d = &fallback;
     }
     let lay = layout(d, b.w, b.h);
+    // the tree has a least height: a body too low for its bars would show none of them
+    if lay
+        .levels
+        .iter()
+        .flat_map(|l| &l.nodes)
+        .all(|n| n.y + BAR_H > b.h)
+    {
+        return nothing::draw(cv, ctx, b, "decomp", Why::Room);
+    }
     // a region scrolled out of the body is not clickable
     let shown = |x: f32, w: f32| x + w > 0.0 && x < b.w;
     // `tree.defaultClickAction: toggle` ("Collapse" in the public theme schema): a click on an

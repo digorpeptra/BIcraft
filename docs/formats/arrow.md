@@ -1,9 +1,12 @@
 # Arrow IPC files (`Arrow.Document`, `Arrow.FromBinary`, `Arrow.ToBinary`, `crates/data/src/arrow.rs`)
 
 Status (G108, 2026-12-11): the flat columns of Arrow IPC files and streams are read, and a table
-is written as a stream. Nothing here was compared with Desktop or read by another Arrow
-implementation: the reader is tested on files BIcraft's tests assemble message by message and
-on its own writer's streams.
+is written as a stream. Nothing here was compared with Desktop. The reader is tested on files
+BIcraft's tests assemble message by message, on its own writer's streams, and since 2026-12-26 on
+streams pyarrow 27.0.0 wrote (`crates/databricks/testdata/SOURCE.txt`); what BIcraft writes was not
+read by another implementation. Since that day a record batch can be read in place, its values left in the
+file's bytes (`read_batches`), as the Databricks connector does with its results
+([databricks-results.md](databricks-results.md)).
 
 **Sources.** The Apache Arrow columnar format specification (arrow.apache.org, *Arrow Columnar
 Format*: *Physical Memory Layout*, *Serialization and Interprocess Communication (IPC)*, *IPC

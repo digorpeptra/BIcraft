@@ -23,15 +23,20 @@
 use std::rc::Rc;
 
 use super::ast::Expr;
+use super::convert::{self, CultureInfo, convert_to};
 use super::eval::Interp;
-use super::fastcsv::CountSink;
+use super::fastcsv::{CountSink, Steps};
+use super::fastload::types_step;
 use super::packed::Filled;
 use super::remote::{self, Remote};
 use super::value::{Flow, Kind, MType, Table, Value};
-use super::wire::{Built, ColumnChunk, Pending};
+use super::wire::{Built, ColumnChunk, Pending, Stepped};
 use crate::connect::{Handed, RemoteColumn, RemoteType, RemoteValue};
+use crate::stamp::Losing;
 use crate::value::{self as cv, Coercion};
-use crate::{CellValue, Chunk, ChunkColumn, ColumnData, DataType, DateKind, Error, TableData, Values};
+use crate::{
+    CellValue, Chunk, ChunkColumn, ColumnData, DataType, DateKind, Error, SourceOptions, TableData, Values,
+};
 
 /// What [`evaluate`] did.
 pub(super) enum Outcome {
@@ -56,6 +61,96 @@ pub(super) fn evaluate(
     value(interp, v, errors_as_null, sink)
 }
 
+/// The type step of a streamed query: each column's new type and the culture of the conversions.
+struct Typing {
+    ops: Vec<(String, MType)>,
+    culture: CultureInfo,
+}
+
+impl Typing {
+    fn of(t: Option<&Self>, name: &str) -> Option<MType> {
+        t.and_then(|t| t.ops.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone()))
+    }
+
+    /// The types a load gives the columns.
+    fn stepped(t: Option<&Self>) -> Stepped {
+        let ops = t.map_or(&[][..], |t| &t.ops);
+        let types = ops
+            .iter()
+            .filter_map(|(n, t)| Some((n.clone(), super::column_type(t).ok()??)));
+        Stepped(std::sync::Arc::new(types.collect()))
+    }
+}
+
+/// Whether evaluating `e` reads no row: a table a connector's function navigates to, with steps that fold.
+fn navigates<'e>(steps: &Steps<'e>, e: &'e Expr, opts: &SourceOptions) -> bool {
+    const FOLDED: [&str; 3] = ["Table.SelectColumns", "Table.RemoveColumns", "Table.SelectRows"];
+    let mut e = steps.resolve(e);
+    for _ in 0..64 {
+        e = match e {
+            Expr::Field(x, ..) | Expr::Item(x, ..) => steps.resolve(x),
+            Expr::Call(f, args) => {
+                let Expr::Ident(name) = &**f else { return false };
+                if steps.bound(name) {
+                    return false;
+                }
+                if opts.connectors.find(name).is_some() {
+                    return true;
+                }
+                match args.first() {
+                    Some(x) if FOLDED.contains(&&**name) => steps.resolve(x),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+    }
+    false
+}
+
+/// `main` when it is `Table.TransformColumnTypes` over a table of a connector ([`remote::plain_columns`]),
+/// streamed: each chunk's values are converted as the step converts them, so the table is never held. `None`
+/// for any other query, which [`evaluate`] runs.
+pub(super) fn typed(
+    main: &Expr,
+    interp: &mut Interp,
+    opts: &SourceOptions,
+    sink: Option<CountSink<'_>>,
+) -> Option<Result<Outcome, Error>> {
+    if opts.connectors.is_empty() {
+        return None;
+    }
+    let (steps, body) = Steps::of(main, interp, opts);
+    let (types, table) = types_step(&steps, interp, steps.resolve(body))?;
+    let mut types = types?;
+    if !navigates(&steps, table, opts) {
+        return None;
+    }
+    let v = steps.value(interp, Some(table))?;
+    let columns = remote::plain_columns(&remote::streamable(&v)?)?;
+    let mut ops = Vec::with_capacity(types.ops.len());
+    for (name, to) in std::mem::take(&mut types.ops) {
+        let from = columns.iter().find(|c| c.name == name)?;
+        // (the load leaves a binary column out, a structured one too, but not once it is of another type)
+        if matches!(from.ty, RemoteType::Binary | RemoteType::Any) || super::column_type(&to).ok()?.is_none()
+        {
+            return None;
+        }
+        let was = remote::column_of(from).ty;
+        // a step to the type the column has converts nothing, nor one from a double or a decimal to any number
+        let any = to.facet == was.facet || to.facet == MType::prim(Kind::Number).facet;
+        let same = was.kind == to.kind && any && super::column_type(&was) == super::column_type(&to);
+        if !(same && to.fields.is_none() && to.ext.is_none()) {
+            ops.push((name, to));
+        }
+    }
+    let typing = Typing {
+        ops,
+        culture: types.culture,
+    };
+    Some(value_typed(interp, v, Some(&typing), !opts.strict_errors, sink))
+}
+
 /// [`evaluate`] with `sink` taking each chunk on this thread, before the next one is read: on
 /// a machine whose cores differ in speed, a second busy thread can slow the read down more
 /// than the sink's work costs (G141).
@@ -74,7 +169,7 @@ pub(super) fn evaluate_here(
         return super::finish_table(forced).map(Outcome::Whole);
     };
     drop(v);
-    stream(interp, &r, errors_as_null, Some(sink))
+    stream(interp, &r, None, errors_as_null, Some(sink))
 }
 
 /// [`evaluate`] of a value already evaluated.
@@ -84,13 +179,23 @@ pub(super) fn value(
     errors_as_null: bool,
     sink: Option<CountSink<'_>>,
 ) -> Result<Outcome, Error> {
+    value_typed(interp, v, None, errors_as_null, sink)
+}
+
+fn value_typed(
+    interp: &mut Interp,
+    v: Value,
+    typing: Option<&Typing>,
+    errors_as_null: bool,
+    sink: Option<CountSink<'_>>,
+) -> Result<Outcome, Error> {
     let Some(r) = remote::streamable(&v) else {
         let forced = remote::force_value(interp, v);
         return super::finish_table(forced).map(Outcome::Whole);
     };
     drop(v);
     let Some(sink) = sink else {
-        return stream(interp, &r, errors_as_null, None);
+        return stream(interp, &r, typing, errors_as_null, None);
     };
     // the sink takes each chunk on a thread of its own while the next one is read; its error
     // stops the read and is the load's (it comes before anything read after its chunk)
@@ -109,7 +214,7 @@ pub(super) fn value(
             tx.send((chunk, errors.to_vec()))
                 .map_err(|_| Error::LimitExceeded("the load stopped".into()))
         };
-        let read = stream(interp, &r, errors_as_null, Some(&mut ahead));
+        let read = stream(interp, &r, typing, errors_as_null, Some(&mut ahead));
         drop(ahead);
         match worker.join() {
             Ok(Ok(())) => read,
@@ -123,6 +228,7 @@ pub(super) fn value(
 fn stream(
     interp: &mut Interp,
     r: &Rc<Remote>,
+    typing: Option<&Typing>,
     errors_as_null: bool,
     mut sink: Option<CountSink<'_>>,
 ) -> Result<Outcome, Error> {
@@ -133,11 +239,13 @@ fn stream(
     };
     let mut b = Builder::new(errors_as_null);
     b.left_out = left_out;
+    b.typing = typing;
+    let steps = Typing::stepped(typing);
     // asked before the read: the source is busy while it hands the rows over
     b.durations = remote::durations(&r).map_err(|e| Error::Connector(e.message))?;
     b.given = remote::given(&r);
-    let read = remote::stream(interp, &r, &mut |interp, got| {
-        b.chunk(interp, &r, got, &mut sink).map_err(Flow::Fatal)
+    let read = remote::stream(interp, &r, &steps, &mut |interp, got| {
+        b.chunk(interp, &r, &steps, got, &mut sink).map_err(Flow::Fatal)
     });
     if let Err(f) = read {
         return super::finish_table(Err(f)).map(Outcome::Whole);
@@ -171,8 +279,13 @@ struct Held {
 }
 
 /// The loaded columns being built.
-struct Builder {
+struct Builder<'t> {
     errors_as_null: bool,
+    /// The type step of the query, and the type it gives each column.
+    typing: Option<&'t Typing>,
+    to: Vec<Option<MType>>,
+    /// Where the numbers each column's type step rounds are noted.
+    losing: Vec<Option<Losing>>,
     names: Vec<String>,
     /// Each column's declared type (`None`: inferred from every value).
     declared: Vec<Option<DataType>>,
@@ -206,10 +319,13 @@ struct Builder {
     left_out: Vec<String>,
 }
 
-impl Builder {
+impl Builder<'_> {
     fn new(errors_as_null: bool) -> Self {
         Self {
             errors_as_null,
+            typing: None,
+            to: Vec::new(),
+            losing: Vec::new(),
             names: Vec::new(),
             declared: Vec::new(),
             kinds: Vec::new(),
@@ -230,7 +346,12 @@ impl Builder {
     }
 
     /// The columns' types, `durations` (columns of no type of their own) typed `duration`.
-    fn start(&mut self, columns: &[RemoteColumn], durations: &[String]) -> Result<(), Error> {
+    fn start(
+        &mut self,
+        interp: &Interp,
+        columns: &[RemoteColumn],
+        durations: &[String],
+    ) -> Result<(), Error> {
         for (i, rc) in columns.iter().enumerate() {
             let mut c = remote::column_of(rc);
             if let Some(Some(t)) = self.given.get(i) {
@@ -238,6 +359,13 @@ impl Builder {
             } else if rc.ty == RemoteType::Any && durations.contains(&rc.name) {
                 c.ty = MType::prim(Kind::Duration).nullable();
             }
+            let to = Typing::of(self.typing, &rc.name);
+            if let Some(t) = &to {
+                c.ty = t.clone();
+            }
+            let noted = to.as_ref().filter(|t| convert::rounds(t));
+            self.losing.push(noted.and_then(|_| interp.losing(&rc.name)));
+            self.to.push(to);
             self.declared
                 .push(super::column_type(&c.ty).map_err(Error::UnsupportedSource)?);
             self.kinds.push(c.ty.date_kind());
@@ -278,6 +406,7 @@ impl Builder {
         &mut self,
         interp: &mut Interp,
         r: &Remote,
+        steps: &Stepped,
         got: Handed,
         sink: &mut Option<CountSink<'_>>,
     ) -> Result<(), Error> {
@@ -288,10 +417,12 @@ impl Builder {
                 Handed::Columns(c) => c.columns(),
             };
             let durations = std::mem::take(&mut self.durations);
-            self.start(columns, &durations)?;
+            self.start(interp, columns, &durations)?;
         }
         let columns = match got {
-            Handed::Rows(rows) => ColumnChunk::of_rows(rows, &self.declared, interp.limits.max_cell_bytes),
+            Handed::Rows(rows) => {
+                ColumnChunk::of_rows(rows, &self.declared, steps, interp.limits.max_cell_bytes)
+            }
             Handed::Columns(c) => c,
         };
         self.columns_of(interp, r, columns)?;
@@ -389,13 +520,24 @@ impl Builder {
         v: RemoteValue,
     ) -> Result<(), Error> {
         let declared = self.declared.get(ci).copied().flatten();
-        let v = remote::value_of(interp, r, v).map_err(|f| match f {
+        let stopped = |f: Flow| match f {
             Flow::Fatal(e) => e,
             Flow::Err(e) => Error::Evaluation {
                 reason: e.reason.clone(),
                 message: e.message.clone(),
             },
-        })?;
+        };
+        let mut v = remote::value_of(interp, r, v).map_err(stopped)?;
+        if let (Some(Some(to)), Some(typing)) = (self.to.get(ci), self.typing)
+            && !matches!(v, Value::Error(_))
+        {
+            if let Some(Some(l)) = self.losing.get(ci)
+                && let Some(x) = convert::with_decimals(&v, &typing.culture)
+            {
+                l.note(x);
+            }
+            v = Value::store(convert_to(&v, to, &typing.culture)).map_err(stopped)?;
+        }
         if matches!(v, Value::Error(_))
             && let Some(n) = self.errors.get_mut(ci)
         {

@@ -286,9 +286,11 @@ impl Engine<'_, '_> {
         let money = matches!(p.plan.entry.acc, Acc::Cur(_));
         Ok(match (p.read, money) {
             (Read::Count, _) => V::Num(some as f64),
-            (Read::Sum, true) => V::Cur(i64::try_from(sum).map_err(|_| Halt::Leave)?),
+            (Read::Sum, true) => V::amount_of(Some(sum)).map_err(|_| Halt::Leave)?,
             (Read::Sum, false) => V::whole_result(sum),
-            (Read::Average, true) => V::Cur(currency::div_round(sum, i128::from(some)).ok_or(Halt::Leave)?),
+            (Read::Average, true) => {
+                V::amount_of(currency::div_wide(sum, i128::from(some))).map_err(|_| Halt::Leave)?
+            }
             (Read::Average, false) => V::Num(sum as f64 / some as f64),
         })
     }

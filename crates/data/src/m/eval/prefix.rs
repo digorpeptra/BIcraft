@@ -44,6 +44,8 @@ enum Shape {
 const FILTER_FACTOR: usize = 8;
 const FILTER_MIN: usize = 8_192;
 const FILTER_GROWTH: usize = 16;
+/// Most steps looked at to find the column an expand reads.
+const MAX_STEPS_BACK: usize = 16;
 
 impl Interp {
     /// Whether `Table.FirstN` may evaluate only the first rows of its table.
@@ -423,6 +425,43 @@ impl Interp {
         Some((f, input, args.get(1..).unwrap_or_default()))
     }
 
+    /// Whether the table `e` is an added column's, some of its columns renamed or taken away since.
+    /// Read from the text alone: it only says which rows to try first.
+    fn added(&self, e: &Expr, env: &super::Env) -> bool {
+        let mut next = None;
+        for _ in 0..MAX_STEPS_BACK {
+            let e = next.as_deref().unwrap_or(e);
+            let input = match e {
+                Expr::Ident(name) => self
+                    .pending(env, name)
+                    .and_then(|(frame, i)| Self::pending_expr(&frame, i)),
+                Expr::Call(f, args) => match (&**f, args.first()) {
+                    (Expr::Ident(f), _) if &**f == "Table.AddColumn" => return true,
+                    (Expr::Ident(f), Some(Expr::Ident(input)))
+                        if matches!(
+                            &**f,
+                            "Table.SelectColumns"
+                                | "Table.RemoveColumns"
+                                | "Table.RenameColumns"
+                                | "Table.ReorderColumns"
+                                | "Table.RemoveRowsWithErrors"
+                        ) =>
+                    {
+                        self.pending(env, input)
+                            .and_then(|(frame, i)| Self::pending_expr(&frame, i))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            match input {
+                Some(e) => next = Some(e),
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// A call whose value is a table: its first `n` rows.
     fn table_call(
         &mut self,
@@ -454,6 +493,12 @@ impl Interp {
                     name,
                     "Table.PromoteHeaders" | "Table.Skip" | "Table.RemoveFirstN" | "Table.FirstN"
                 ) =>
+            {
+                None
+            }
+            // (tables an added column makes, below)
+            "Table.ExpandTableColumn"
+                if !self.exact_only() && args.first().is_some_and(|t| self.added(t, env)) =>
             {
                 None
             }
@@ -496,7 +541,12 @@ impl Interp {
             _ => None,
         };
         if let (Some(need), [t, rest @ ..]) = (need, args) {
-            let (t, all) = self.eval_prefix(t, env, need, Shape::Table)?;
+            // (taken before the input: it is for this column only)
+            let few = name == "Table.AddColumn" && std::mem::take(&mut self.few_rows);
+            let (mut t, mut all) = self.eval_prefix(t, env, need, Shape::Table)?;
+            if few && rows(&t).is_some_and(|r| r > need) {
+                (t, all) = (self.cut(t, need, Shape::Table)?.0, false);
+            }
             let mut vals = vec![t];
             vals.extend(self.args(rest, env)?);
             return Ok((self.call(f, vals)?, all));
@@ -517,7 +567,31 @@ impl Interp {
                 [t, rest @ ..],
             ) if !self.exact_only() => {
                 let rest = self.args(rest, env)?;
-                self.enough_rows(f, t, &rest, env, n, e)
+                // (rows an added column makes one by one are not computed ahead)
+                let first = match name == "Table.RemoveRowsWithErrors" && self.added(t, env) {
+                    true => n,
+                    false => first_tried(n),
+                };
+                self.enough_rows(f, t, &rest, (env, first), n, e)
+            }
+            // the files of a folder, each read by the function called for it (Combine files): the
+            // first ones are enough when they have the rows wanted; each gives one row at least
+            ("Table.ExpandTableColumn", [t, rest @ ..]) => {
+                let rest = self.args(rest, env)?;
+                let mut tried = 1;
+                loop {
+                    self.few_rows = true;
+                    let r = self.eval_prefix(t, env, tried.min(n), Shape::Table);
+                    self.few_rows = false;
+                    let (input, all) = r?;
+                    let mut vals = vec![input];
+                    vals.extend(rest.iter().cloned());
+                    let out = self.call(f, vals)?;
+                    if all || tried >= n || rows(&out).is_some_and(|r| r >= n) {
+                        return Ok((out, all));
+                    }
+                    tried = tried.saturating_mul(FILTER_GROWTH);
+                }
             }
             ("Table.NestedJoin" | "Table.Join", [t, rest @ ..]) if !self.exact_only() => {
                 let rest = self.args(rest, env)?;
@@ -526,7 +600,7 @@ impl Interp {
                 match lib::table::join_kind(kind.unwrap_or(&Value::Null)) {
                     // the left rows in order, each with its matches: every one, or those the kind keeps
                     Ok(0 | 1 | 3 | 4 | 6) if matches!(rest.get(1), Some(Value::Table(_))) => {
-                        self.enough_rows(f, t, &rest, env, n, e)
+                        self.enough_rows(f, t, &rest, (env, first_tried(n)), n, e)
                     }
                     _ => self.whole(e, env, n, Shape::Table),
                 }
@@ -580,18 +654,20 @@ impl Interp {
 
 impl Interp {
     /// The first `n` rows of `f` called with the table `t` and `rest`, whose rows out follow the rows in:
-    /// tried on a few rows, then on more, then on every row.
+    /// tried on the `first` ones, then on more, then on every row.
     fn enough_rows(
         &mut self,
         f: &Value,
         t: &Expr,
         rest: &[Value],
-        env: &super::Env,
+        (env, first): (&super::Env, usize),
         n: usize,
         e: &Expr,
     ) -> Res<(Value, bool)> {
-        let mut tried = n.saturating_mul(FILTER_FACTOR).max(FILTER_MIN);
+        let few = self.few_rows;
+        let mut tried = first;
         for round in 0..3 {
+            self.few_rows = few;
             let (input, all) = self.eval_prefix(t, env, tried, Shape::Table)?;
             let mut vals = vec![input];
             vals.extend(rest.iter().cloned());
@@ -620,6 +696,11 @@ impl Interp {
         }
         self.whole(e, env, n, Shape::Table)
     }
+}
+
+/// The rows a filter is tried on first.
+fn first_tried(n: usize) -> usize {
+    n.saturating_mul(FILTER_FACTOR).max(FILTER_MIN)
 }
 
 /// The count a literal gives.

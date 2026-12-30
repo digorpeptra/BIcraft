@@ -19,6 +19,8 @@
 //! selection cross-highlights the visual, its filters come from the highlight report (the
 //! selection added): the rows of the highlighted part, `cross_highlight` naming the source.
 
+use std::collections::HashSet;
+
 use bicraft_daxlang::{column_ref, quote_table};
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_report::FieldRef;
@@ -378,6 +380,13 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
         crate::preview::filters::clock(s),
         &scope,
     );
+    // (the query is BIcraft's own: where a reader held to a server's model roles may not know of a name in it, a
+    // filter of the author reads what they hide, and the name is not told)
+    let served = crate::call_scope::served_now().is_some();
+    let told = |e: String| match served && e.starts_with(crate::preview::NOT_VALID) {
+        true => crate::snapshot::CONCEALED.to_string(),
+        false => e,
+    };
     // a card's measure filters: its one value meets them, or the card is blank and has no rows
     let mut failed = false;
     for check in std::mem::take(&mut ctx.checks) {
@@ -392,7 +401,8 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
                 failed |= !keep;
             }
             Err(e) => ctx.not_applied.push(format!(
-                "a filter on the measure of a visual without grouping columns: {e}"
+                "a filter on the measure of a visual without grouping columns: {}",
+                told(e)
             )),
         }
     }
@@ -438,7 +448,8 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
                 detail_rows = true;
             }
             Err(e) => ctx.not_applied.push(format!(
-                "the measure's detail rows expression, which could not be evaluated: {e}"
+                "the measure's detail rows expression, which could not be evaluated: {}",
+                told(e)
             )),
         }
     }
@@ -452,8 +463,15 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
         .iter()
         .any(|c| c.expression.is_some());
     if r.is_err() && has_calc && !detail_rows {
+        // (a column the roles hide is not named)
+        let secured = s.secured_model();
+        let seen: Option<HashSet<String>> = secured.as_ref().map(|m| {
+            let of = model_table_columns(m, &table);
+            of.iter().map(|c| c.name.to_lowercase()).collect()
+        });
         let cols: Vec<String> = model_table_columns(model, &table)
             .iter()
+            .filter(|c| seen.as_ref().is_none_or(|s| s.contains(&c.name.to_lowercase())))
             .map(|c| {
                 let value = match &c.expression {
                     Some(e) => format!("({e})"),
@@ -472,7 +490,7 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
             r = Ok(v);
         }
     }
-    let mut r = r?;
+    let mut r = r.map_err(told)?;
     // sorted over all the records before the row limit: the query again, ORDER BY that column
     if let Some((column, desc)) = &sort {
         let names: Vec<String> = r
@@ -491,7 +509,7 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
             })
             .ok_or_else(|| format!("the records have no column `{column}` to sort on"))?;
         let q = format!("{query} ORDER BY {key} {}", if *desc { "DESC" } else { "ASC" });
-        r = crate::preview::dax_evaluate(s, &json!({"query": q, "max_rows": limit}))?;
+        r = crate::preview::dax_evaluate(s, &json!({"query": q, "max_rows": limit})).map_err(told)?;
         query = q;
     }
     let res = r.pointer("/results/0").ok_or("the evaluator returned no table")?;
