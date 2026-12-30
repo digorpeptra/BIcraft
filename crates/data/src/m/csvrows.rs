@@ -17,8 +17,10 @@ use std::borrow::Cow;
 
 use super::convert::{self, CultureInfo};
 use super::fastcsv::{CellErr, Fast, Spec, general, plain};
+use super::value::Value;
 use super::written;
 use crate::csvscan::{self, Dialect, Quoting, Rec, Scan, Stop};
+use crate::stamp::Losing;
 use crate::value as cv;
 use crate::{CellValue, DataType, Values};
 use bicraft_vertipaq::{CodedColumn, TextRows};
@@ -42,6 +44,8 @@ pub(super) struct Shape<'p> {
     /// The replacements made in each column before its texts are converted, or after for a column of
     /// texts; empty: none at all.
     pub(super) edits: Vec<Vec<Edit>>,
+    /// Where the numbers each column's type step rounds are noted; empty: nowhere.
+    pub(super) losing: Vec<Option<Losing>>,
 }
 
 /// A `Table.ReplaceValue` step on a column of texts, or on a column that is then converted. There, its
@@ -612,7 +616,9 @@ impl Column {
         let (rows, blank) = match &mut self.values {
             Values::Int { values, blank } | Values::Decimal { values, blank } => (values.len(), blank),
             Values::Real { values, blank } | Values::DateTime { values, blank } => (values.len(), blank),
-            Values::Cells(_) | Values::Coded(_) | Values::Texts(_) => return,
+            Values::Cells(_) | Values::Coded(_) | Values::Indexed(_) | Values::Texts(_) | Values::Kept(_) => {
+                return;
+            }
         };
         if !blank.is_empty() {
             blank.resize(rows, false);
@@ -625,7 +631,7 @@ impl Column {
             Values::Real { values, .. } | Values::DateTime { values, .. } => values.reserve_exact(rows),
             Values::Cells(cells) => cells.reserve_exact(rows),
             Values::Texts(texts) => texts.reserve(rows),
-            Values::Coded(_) => {}
+            Values::Coded(_) | Values::Indexed(_) | Values::Kept(_) => {}
         }
     }
 
@@ -670,22 +676,36 @@ impl Shape<'_> {
     ) -> Result<CellValue, CellErr> {
         if let Some(edits) = self.edits.get(i).filter(|e| !e.is_empty()) {
             return match edited(s, edits) {
-                Some(s) => self.converted(&s, spec, memo, erred),
+                Some(s) => self.converted(&s, (i, spec), memo, erred),
                 None => Ok(CellValue::Null),
             };
         }
-        self.converted(s, spec, memo, erred)
+        self.converted(s, (i, spec), memo, erred)
+    }
+
+    /// Notes the number `s` of the column `i` when its type step drops its decimals.
+    #[inline]
+    fn note_rounded(&self, s: &str, i: usize) {
+        if let Some(Some(losing)) = self.losing.get(i)
+            && !s.bytes().all(|b| b.is_ascii_digit())
+            && let Some(x) = convert::with_decimals(&Value::text(s), self.culture)
+        {
+            losing.note(x);
+        }
     }
 
     #[inline]
     fn converted(
         &self,
         s: &str,
-        spec: &Spec,
+        (i, spec): (usize, &Spec),
         memo: &mut Memo,
         erred: &mut bool,
     ) -> Result<CellValue, CellErr> {
         if let Some(v) = plain(s, spec, self.culture) {
+            if spec.fast == Fast::Int {
+                self.note_rounded(s, i);
+            }
             return Ok(v);
         }
         let key = if memo.is_given_up() { None } else { Memo::key(s) };
@@ -694,6 +714,7 @@ impl Shape<'_> {
             return Ok(v);
         }
         let v = general(s, spec, self.culture, self.nulls, erred)?;
+        self.note_rounded(s, i);
         if let Some(key) = key {
             memo.keep(key, &v, *erred);
         }

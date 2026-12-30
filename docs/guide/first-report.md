@@ -48,7 +48,7 @@ To send the report in one file, or to open it in Power BI Desktop, click **File 
 
 ## Next time
 
-Open the report again and click **Home › Refresh** to read `orders.csv` again. BIcraft reads no file of
+Open the report again: it shows the page and the figures you left. Click **Home › Refresh** to read `orders.csv` again. BIcraft reads no file of
 your computer without your agreement, so it shows the folder it needs: click **Allow and refresh**. It
 asks once each time you open the report.
 

@@ -114,6 +114,16 @@ fn accepts_simple_queries() {
     ok("EVALUATE CALCULATETABLE(Product, Product[Color] = \"Red\")");
 }
 
+/// Words of the query language that a function takes as an argument (`nameof-*` of
+/// `crates/engine/tests/table_functions`).
+#[test]
+fn a_word_of_the_query_language_is_an_argument_of_nameof() {
+    ok(
+        "EVALUATE ROW(\"a\", NAMEOF('Sales'[Quantity], TABLE), \"b\", NAMEOF('Sales'[Quantity], COLUMN, UNESCAPED))",
+    );
+    ok("EVALUATE { NAMEOF([Total Sales], MEASURE), NAMEOF('Sales'[Quantity], FULL, MINIMALLYESCAPED) }");
+}
+
 #[test]
 fn accepts_dax_studio_style_queries() {
     ok("// Clothing orders by month

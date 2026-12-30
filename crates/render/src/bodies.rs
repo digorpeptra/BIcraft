@@ -438,7 +438,7 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         let x1 = cw + 1.0;
         let gap = 9.4;
         let tw = ((b.w - x1) - gap * (vi.len() - 1) as f32) / vi.len() as f32;
-        let ix = !ds.fake && ctx.ix.on();
+        let ix = ctx.ix.on();
         for (k, (r, name)) in rows.iter().zip(&names).enumerate() {
             let y = top + k as f32 * rh;
             // the category's row is a data point; its value tiles name their measure
@@ -621,7 +621,7 @@ impl<'a> Cards<'a> {
     fn of(ds: &'a Dataset, ctx: &Ctx<'_>) -> Cards<'a> {
         let rows = ds.rows.get(..ds.rows.len().min(MAX_CARDS)).unwrap_or_default();
         let held = ds.offset.saturating_add(rows.len());
-        let all = if ctx.reads_further() && !ds.fake {
+        let all = if ctx.reads_further() {
             ds.total_rows.unwrap_or(0).max(held)
         } else {
             held
@@ -751,7 +751,7 @@ pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
         let top = if ti.is_some() { c0 - 11.6 } else { c0 - 9.3 };
         cv.rect(1.0, top, 2.0, (last + 7.0 - top).max(1.0), bar_c, 1.0);
         // a card is a data point: its grouping columns (the selection fades the others)
-        if !ds.fake && ctx.ix.on() {
+        if ctx.ix.on() {
             let pt: crate::hits::Point = cols
                 .iter()
                 .enumerate()
@@ -901,7 +901,7 @@ fn multi_row_fluent2(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
             line_text(cv, ctx, &l, f, name_c, x, y + LINE * 1.5, Anchor::Start);
         }
         // a card is a data point: its grouping columns (the selection fades the others)
-        if !ds.fake && ctx.ix.on() {
+        if ctx.ix.on() {
             let pt: crate::hits::Point = cols
                 .iter()
                 .enumerate()

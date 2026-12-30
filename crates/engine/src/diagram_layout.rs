@@ -95,6 +95,8 @@ impl Beside {
     pub(crate) fn of(session: Option<&str>, file: Option<&str>) -> Beside {
         match (session, file) {
             (Some(t), f) if f != Some(t) => Beside::Write(t.to_string()),
+            // (what a new file is written with, which no session holds: G839)
+            (None, Some(f)) if bicraft_pbixwriter::is_default_text(f) => Beside::Keep,
             (None, Some(_)) => Beside::Remove,
             _ => Beside::Keep,
         }

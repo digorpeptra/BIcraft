@@ -143,7 +143,8 @@ impl<'a> Cell<'a> {
 
     fn number(self) -> Option<f64> {
         match self {
-            Cell::Num(x) => Some(x).filter(|x| x.is_finite()),
+            // (a line through an infinite value has no place, and is not that of the others)
+            Cell::Num(x) => Some(x).filter(|x| !x.is_nan()),
             _ => None,
         }
     }

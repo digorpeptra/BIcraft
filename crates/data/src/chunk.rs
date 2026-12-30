@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use bicraft_model::Column;
-use bicraft_vertipaq::{CodedColumn, GrowingColumn, Numbers, Rows, Runner, TextRows};
+use bicraft_vertipaq::{CodedColumn, GrowingColumn, KeptRows, Numbers, Rows, Runner, TextRows};
 
 use crate::value::{self, Coercion};
 use crate::{CellValue, ColumnData, DataType, DateKind, Error, TableData};
@@ -20,6 +20,8 @@ pub enum Values {
     Cells(Vec<CellValue>),
     /// The distinct values and one code per row.
     Coded(CodedColumn),
+    /// Numbers of one kind and the code of each row among them, as a file's own dictionary gives them.
+    Indexed(Box<Indexed>),
     /// Texts and blanks, coded by the thread that read them.
     Texts(TextRows),
     /// A `CellValue::Int` per row. `blank` is empty when no row is blank, else one flag per row
@@ -31,6 +33,58 @@ pub enum Values {
     Real { values: Vec<f64>, blank: Vec<bool> },
     /// A `CellValue::DateTime` per row.
     DateTime { values: Vec<f64>, blank: Vec<bool> },
+    /// Any packed form in few bytes, of a load whose columns may never be read ([`crate::SourceOptions::later`]).
+    Kept(Box<Kept>),
+}
+
+/// See [`Values::Kept`].
+#[derive(Debug, Clone)]
+pub struct Kept {
+    rows: KeptRows,
+    /// That of their values, not all blank.
+    data_type: DataType,
+}
+
+impl From<Rows> for Values {
+    fn from(rows: Rows) -> Self {
+        match rows {
+            Rows::Int(values, blank) => Values::Int { values, blank },
+            Rows::Decimal(values, blank) => Values::Decimal { values, blank },
+            Rows::Real(values, blank) => Values::Real { values, blank },
+            Rows::DateTime(values, blank) => Values::DateTime { values, blank },
+            Rows::Texts(texts) => Values::Texts(texts),
+        }
+    }
+}
+
+/// The rows of a column of numbers by their codes ([`Values::Indexed`]).
+#[derive(Debug, Clone)]
+pub struct Indexed {
+    /// Numbers of a variant of [`Values`], none blank, in the order the rows first have them, then any that no row
+    /// has; one may be there twice.
+    entries: Values,
+    /// Per row: 0 for a blank, else one more than its number's place.
+    codes: Vec<u32>,
+}
+
+impl Indexed {
+    pub(crate) fn new(entries: Values, codes: Vec<u32>) -> Self {
+        Indexed { entries, codes }
+    }
+
+    fn get(&self, row: usize) -> Option<CellValue> {
+        let code = *self.codes.get(row)? as usize;
+        match code.checked_sub(1) {
+            Some(place) => self.entries.get(place),
+            None => Some(CellValue::Null),
+        }
+    }
+
+    /// The rows with their distinct values told apart.
+    pub fn coded(self) -> Result<CodedColumn, Error> {
+        let coded = CodedColumn::from_codes(self.entries.into_cells(), self.codes);
+        coded.map_err(|e| Error::LimitExceeded(e.to_string()))
+    }
 }
 
 /// One cell of a number variant: a blank where `blank` says so.
@@ -61,9 +115,11 @@ impl Values {
         match self {
             Values::Cells(v) => v.len(),
             Values::Coded(c) => c.len(),
+            Values::Indexed(i) => i.codes.len(),
             Values::Texts(t) => t.len(),
             Values::Int { values, .. } | Values::Decimal { values, .. } => values.len(),
             Values::Real { values, .. } | Values::DateTime { values, .. } => values.len(),
+            Values::Kept(k) => k.rows.len(),
         }
     }
 
@@ -76,11 +132,13 @@ impl Values {
         match self {
             Values::Cells(v) => v.get(row).cloned(),
             Values::Coded(c) => c.get(row).cloned(),
+            Values::Indexed(i) => i.get(row),
             Values::Texts(t) => t.get(row),
             Values::Int { values, blank } => number(values, blank, row, CellValue::Int),
             Values::Decimal { values, blank } => number(values, blank, row, CellValue::Decimal),
             Values::Real { values, blank } => number(values, blank, row, CellValue::Real),
             Values::DateTime { values, blank } => number(values, blank, row, CellValue::DateTime),
+            Values::Kept(k) => k.rows.get(row),
         }
     }
 
@@ -89,12 +147,57 @@ impl Values {
         match self {
             Values::Cells(v) => v,
             Values::Coded(c) => c.to_vec(),
+            Values::Indexed(i) => {
+                let rows = 0..i.codes.len();
+                rows.map(|row| i.get(row).unwrap_or(CellValue::Null)).collect()
+            }
             Values::Texts(t) => t.to_vec(),
             Values::Int { values, blank } => numbers(values, &blank, CellValue::Int),
             Values::Decimal { values, blank } => numbers(values, &blank, CellValue::Decimal),
             Values::Real { values, blank } => numbers(values, &blank, CellValue::Real),
             Values::DateTime { values, blank } => numbers(values, &blank, CellValue::DateTime),
+            Values::Kept(k) => {
+                let rows = 0..k.rows.len();
+                rows.map(|row| k.rows.get(row).unwrap_or(CellValue::Null))
+                    .collect()
+            }
         }
+    }
+
+    /// The rows of a column of `data_type` in few bytes, when nobody may ever read it; as they are when they would take
+    /// as many, are few or have cells.
+    pub(crate) fn kept(self, data_type: DataType) -> Values {
+        // (blanks alone fit every type: they stay what says so)
+        let blanks = self.fits(DataType::Int64) && self.fits(DataType::String);
+        if blanks || !self.fits(data_type) {
+            return self;
+        }
+        let rows = match self {
+            Values::Indexed(i) => {
+                let Indexed { entries, codes } = *i;
+                match entries.into_rows() {
+                    Ok(entries) => match KeptRows::of_indexed(entries, codes) {
+                        Ok(rows) => rows,
+                        Err(back) => {
+                            let (entries, codes) = *back;
+                            return Values::Indexed(Box::new(Indexed::new(entries.into(), codes)));
+                        }
+                    },
+                    Err(entries) => return Values::Indexed(Box::new(Indexed::new(*entries, codes))),
+                }
+            }
+            other => match other.into_rows().map(KeptRows::of) {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(rows)) => return (*rows).into(),
+                Err(other) => return *other,
+            },
+        };
+        Values::Kept(Box::new(Kept { rows, data_type }))
+    }
+
+    /// [`Values::Kept`] of values of `data_type`, one of which is no blank.
+    pub(crate) fn of_kept(rows: KeptRows, data_type: DataType) -> Values {
+        Values::Kept(Box::new(Kept { rows, data_type }))
     }
 
     /// Appends the rows to `column` (a coded column is appended code by code, its distinct
@@ -103,31 +206,68 @@ impl Values {
         let pushed = match self {
             Values::Cells(v) => column.extend(v),
             Values::Coded(c) => column.append_owned(c),
+            Values::Indexed(i) => column.append_owned(i.coded()?),
             Values::Texts(t) => column.append_texts(&t),
             Values::Int { values, blank } => column.extend_numbers(Numbers::Int(&values), &blank),
             Values::Decimal { values, blank } => column.extend_numbers(Numbers::Decimal(&values), &blank),
             Values::Real { values, blank } => column.extend_numbers(Numbers::Real(&values), &blank),
             Values::DateTime { values, blank } => column.extend_numbers(Numbers::DateTime(&values), &blank),
+            Values::Kept(k) => k.rows.append_to(column),
         };
         pushed.map_err(|e| Error::LimitExceeded(e.to_string()))
     }
 
     /// Appends the rows to a column being read, where they may wait to be numbered with those that follow
-    /// ([`GrowingColumn`]), on the threads of `run`.
-    pub fn grow(self, column: &mut GrowingColumn, run: Runner<'_>) -> Result<(), Error> {
+    /// ([`GrowingColumn`]), on the threads of `run`; `later`: until the column is read, which it may never be.
+    pub fn grow(self, column: &mut GrowingColumn, later: bool, run: Runner<'_>) -> Result<(), Error> {
         let refused = |e: bicraft_vertipaq::Error| Error::LimitExceeded(e.to_string());
         let rows = match self {
+            Values::Indexed(i) if later => {
+                let Indexed { entries, codes } = *i;
+                return match entries.into_rows() {
+                    Ok(entries) => column.append_indexed_later(entries, codes, run).map_err(refused),
+                    // (its entries are numbers)
+                    Err(entries) => {
+                        let coded = Indexed::new(*entries, codes).coded()?;
+                        Values::Coded(coded).grow(column, later, run)
+                    }
+                };
+            }
+            Values::Indexed(i) => return Values::Coded(i.coded()?).grow(column, later, run),
+            Values::Kept(k) if later => return column.append_kept(k.rows, run).map_err(refused),
+            Values::Kept(k) => {
+                let mut coded = CodedColumn::default();
+                k.rows.append_to(&mut coded).map_err(refused)?;
+                return Values::Coded(coded).grow(column, later, run);
+            }
+            Values::Coded(coded) if later => return column.append_coded_later(coded, run).map_err(refused),
+            other => match other.into_rows() {
+                Ok(rows) => rows,
+                Err(other) => {
+                    let appended = column.append_with(run, |column| (*other).append_to(column));
+                    return appended.map_err(refused)?;
+                }
+            },
+        };
+        match later {
+            true => column.append_later(rows, run),
+            false => column.append(rows, run),
+        }
+        .map_err(refused)
+    }
+
+    /// The rows as a column being read takes them; back when they are cells or have codes.
+    fn into_rows(self) -> Result<Rows, Box<Values>> {
+        Ok(match self {
             Values::Texts(t) => Rows::Texts(t),
             Values::Int { values, blank } => Rows::Int(values, blank),
             Values::Decimal { values, blank } => Rows::Decimal(values, blank),
             Values::Real { values, blank } => Rows::Real(values, blank),
             Values::DateTime { values, blank } => Rows::DateTime(values, blank),
-            other @ (Values::Cells(_) | Values::Coded(_)) => {
-                let appended = column.append_with(run, |column| other.append_to(column));
-                return appended.map_err(refused)?;
+            other @ (Values::Cells(_) | Values::Coded(_) | Values::Indexed(_) | Values::Kept(_)) => {
+                return Err(Box::new(other));
             }
-        };
-        column.append(rows, run).map_err(refused)
+        })
     }
 
     /// Keeps the first `rows` rows.
@@ -139,6 +279,7 @@ impl Values {
                     *c = c.range(0, rows).unwrap_or_default();
                 }
             }
+            Values::Indexed(i) => i.codes.truncate(rows),
             Values::Texts(t) => t.truncate(rows),
             Values::Int { values, blank } | Values::Decimal { values, blank } => {
                 values.truncate(rows);
@@ -148,6 +289,12 @@ impl Values {
                 values.truncate(rows);
                 blank.truncate(rows);
             }
+            Values::Kept(k) => {
+                if rows < k.rows.len() {
+                    let cells = (0..rows).map(|row| k.rows.get(row).unwrap_or(CellValue::Null));
+                    *self = Values::Cells(cells.collect());
+                }
+            }
         }
     }
 
@@ -156,7 +303,14 @@ impl Values {
         match (self, t) {
             (_, DataType::Unknown | DataType::Variant) => true,
             (Values::Cells(v), t) => v.iter().all(|v| value::fits(v, t)),
-            (Values::Coded(c), t) => c.distinct().iter().all(|v| value::fits(v, t)),
+            (Values::Coded(c), t) => match (c.pool(), c.numbers()) {
+                (Some(_), _) => t == DataType::String,
+                // (they are all of one kind)
+                (_, Some(_)) => c.value(1).is_none_or(|v| value::fits(&v.into(), t)),
+                _ => c.distinct().iter().all(|v| value::fits(v, t)),
+            },
+            (Values::Indexed(i), t) => i.entries.fits(t),
+            (Values::Kept(k), t) => k.data_type == t,
             (Values::Texts(rows), t) => t == DataType::String || rows.texts().len() == 0,
             (Values::Int { .. }, DataType::Int64)
             | (Values::Decimal { .. }, DataType::Decimal)
@@ -400,6 +554,13 @@ fn conform_values(values: Values, target: DataType, column: &str) -> Result<Valu
         Values::Texts(t) => {
             let mut coded = CodedColumn::default();
             let done = coded.append_texts(&t);
+            done.map_err(|e| Error::LimitExceeded(e.to_string()))?;
+            conform_values(Values::Coded(coded), target, column)
+        }
+        Values::Indexed(i) => conform_values(Values::Coded(i.coded()?), target, column),
+        Values::Kept(k) => {
+            let mut coded = CodedColumn::default();
+            let done = k.rows.append_to(&mut coded);
             done.map_err(|e| Error::LimitExceeded(e.to_string()))?;
             conform_values(Values::Coded(coded), target, column)
         }

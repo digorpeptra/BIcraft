@@ -193,6 +193,55 @@ pub(super) fn series_visual(
     )
 }
 
+/// Most points read for the sparklines of a visual: those of 1,000 rows by day over a quarter, or by month over eight
+/// years.
+const MAX_POINTS: usize = 100_000;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: fewer points read.
+    pub(super) static FEWER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`MAX_POINTS`], fewer in some tests.
+pub(super) fn most_points() -> usize {
+    #[cfg(test)]
+    if let Some(n) = FEWER.with(std::cell::Cell::get) {
+        return n;
+    }
+    MAX_POINTS
+}
+
+/// The cell of a sparkline whose points were not all read (`crates/render/src/tables.rs` and the page say so there).
+fn not_read() -> Value {
+    json!({"missing": true})
+}
+
+/// Why a sparkline along one of the visual's own rows has no point.
+const ONE_POINT: &str = "the X axis is one of the visual's own rows: each row would have one point";
+
+/// The points of a sparkline.
+#[derive(Debug)]
+pub(super) struct Points {
+    /// Those of each group, by [`key_of`] its cells.
+    of: HashMap<String, Vec<Value>>,
+    /// Whether some were left out, by the points a sparkline draws or for want of rows.
+    cut: bool,
+    /// How many were read, when there are more that were not.
+    short: Option<usize>,
+}
+
+/// Why sparklines of these points are not those of all the data; `None` when they are, or when none is
+/// asked of them ([`ONE_POINT`]).
+fn lacks(points: &Result<Points, String>) -> Option<String> {
+    match points {
+        Ok(p) => p
+            .short
+            .map(|n| format!("only the first {n} points of the whole visual are read")),
+        Err(why) => (why != ONE_POINT).then(|| why.clone()),
+    }
+}
+
 /// The points of `spark` per group of the fields of `base` at `groups` (keyed by [`key_of`]
 /// their cells), and whether some were cut; `Err` when the X axis is one of those fields (each
 /// group would have one point) or the values could not be evaluated.
@@ -203,7 +252,7 @@ fn points_for(
     eval: &mut dyn FnMut(&Visual) -> Value,
     sort_by: &dyn Fn(&FieldRef) -> Option<FieldRef>,
     lang: TextOrder,
-) -> Result<(HashMap<String, Vec<Value>>, bool), String> {
+) -> Result<Points, String> {
     let n_x = spark
         .groupings
         .iter()
@@ -214,17 +263,23 @@ fn points_for(
         })
         .count();
     if n_x == 0 {
-        return Err("the X axis is one of the visual's own rows: each row would have one point".into());
+        return Err(ONE_POINT.into());
     }
     let (sv, layout) = series_visual(base, spark, groups, sort_by);
     points_by_group(&eval(&sv), &layout, lang)
 }
 
-/// The sparkline cell of `row` (its group's cells at `groups`).
-fn cell_of(row: &[Value], groups: &[usize], pts: &HashMap<String, Vec<Value>>) -> Value {
+/// The sparkline cell of `row` (its group's cells at `groups`), from `points`.
+fn cell_of(row: &[Value], groups: &[usize], points: &Result<Points, String>) -> Value {
+    let points = match points {
+        Ok(p) => p,
+        Err(why) if why == ONE_POINT => return Value::Null,
+        Err(_) => return not_read(),
+    };
     let key = key_of(groups.iter().map(|i| row.get(*i).unwrap_or(&Value::Null)));
-    match pts.get(&key) {
+    match points.of.get(&key) {
         Some(p) => json!({"sparkline": p}),
+        None if points.short.is_some() => not_read(),
         None => Value::Null,
     }
 }
@@ -287,11 +342,7 @@ fn cmp_x(lang: TextOrder, a: &Value, b: &Value) -> Ordering {
 /// The points of each group of the flat table `d` (its cells where `layout` says), keyed by
 /// [`key_of`] the group cells, in the order of their X's sort keys; `Err` when it could not be
 /// evaluated.
-fn points_by_group(
-    d: &Value,
-    layout: &Layout,
-    lang: TextOrder,
-) -> Result<(HashMap<String, Vec<Value>>, bool), String> {
+fn points_by_group(d: &Value, layout: &Layout, lang: TextOrder) -> Result<Points, String> {
     let Layout { n_groups, n_x, .. } = *layout;
     if d.get("status").and_then(Value::as_str) != Some("ok") {
         let why = d
@@ -301,6 +352,9 @@ fn points_by_group(
         return Err(why.to_string());
     }
     let mut series: HashMap<String, Vec<(Vec<Value>, Value, Value)>> = HashMap::new();
+    let mut read = 0usize;
+    // the groups begun, in the order of the rows, and whether one is begun again
+    let (mut last, mut apart): (Option<String>, bool) = (None, false);
     for row in d
         .get("rows")
         .and_then(Value::as_array)
@@ -308,6 +362,7 @@ fn points_by_group(
         .flatten()
         .filter_map(Value::as_array)
     {
+        read = read.saturating_add(1);
         let key = key_of(row.iter().take(n_groups));
         let x: Vec<Value> = row.iter().skip(n_groups).take(n_x).cloned().collect();
         let x = if x.len() == 1 {
@@ -321,9 +376,21 @@ fn points_by_group(
             .iter()
             .map(|k| row.get(*k).cloned().unwrap_or(Value::Null))
             .collect();
+        if last.as_ref() != Some(&key) {
+            apart |= series.contains_key(&key);
+            last = Some(key.clone());
+        }
         series.entry(key).or_default().push((sort, x, y));
     }
-    let mut cut = d.get("truncated") == Some(&Value::Bool(true));
+    let short = (d.get("truncated") == Some(&Value::Bool(true))).then_some(read);
+    // a line of some of its points is another line: the last group read may have more of them
+    if short.is_some() {
+        match last.filter(|_| !apart) {
+            Some(last) => drop(series.remove(&last)),
+            None => series.clear(),
+        }
+    }
+    let mut cut = short.is_some();
     let order = |a: &Vec<Value>, b: &Vec<Value>| {
         a.iter()
             .zip(b)
@@ -353,7 +420,7 @@ fn points_by_group(
             (k, pts)
         })
         .collect();
-    Ok((out, cut))
+    Ok(Points { of: out, cut, short })
 }
 
 /// Which of `n` X values (in order) a sparkline keeps: `None` (all of them) up to 53; past that,
@@ -403,14 +470,13 @@ pub(super) fn apply(
     for s in order {
         let result = points_for(&sp.base, &s.spark, &groups, eval, sort_by, lang);
         let at = s.at;
-        let (pts, mut cut) = match &result {
-            Ok((p, c)) => (Some(p), *c),
-            Err(_) => (None, false),
-        };
+        let mut cut = result.as_ref().is_ok_and(|p| p.cut);
+        // the points that are not there, for want of rows or because they could not be evaluated
+        let mut lack = lacks(&result);
         if let Some(rows) = o.get_mut("rows").and_then(Value::as_array_mut) {
             for r in rows {
                 let Some(r) = r.as_array_mut() else { continue };
-                let cell = pts.map_or(Value::Null, |p| cell_of(r, &groups, p));
+                let cell = cell_of(r, &groups, &result);
                 let pos = at.min(r.len());
                 r.insert(pos, cell);
             }
@@ -418,13 +484,10 @@ pub(super) fn apply(
         // the total row: the points in the total's filter context (Desktop 2.159.1231.0 draws
         // a sparkline there), a blank when they cannot be evaluated
         if let Some(t) = o.get_mut("totals").and_then(Value::as_array_mut) {
-            let cell = match points_for(&sp.base, &s.spark, &[], eval, sort_by, lang) {
-                Ok((p, c)) => {
-                    cut |= c;
-                    cell_of(&[], &[], &p)
-                }
-                Err(_) => Value::Null,
-            };
+            let total = points_for(&sp.base, &s.spark, &[], eval, sort_by, lang);
+            lack = lack.or(lacks(&total));
+            cut |= total.as_ref().is_ok_and(|p| p.cut);
+            let cell = cell_of(&[], &[], &total);
             let pos = at.min(t.len());
             t.insert(pos, cell);
         }
@@ -443,13 +506,9 @@ pub(super) fn apply(
                     .chain(col_fields.iter().take(depth("columns")))
                     .copied()
                     .collect();
-                let level_pts = match points_for(&sp.base, &s.spark, &kept, eval, sort_by, lang) {
-                    Ok((p, c)) => {
-                        cut |= c;
-                        Some(p)
-                    }
-                    Err(_) => None,
-                };
+                let level = points_for(&sp.base, &s.spark, &kept, eval, sort_by, lang);
+                lack = lack.or(lacks(&level));
+                cut |= level.as_ref().is_ok_and(|p| p.cut);
                 for row in l
                     .get_mut("data")
                     .and_then(Value::as_array_mut)
@@ -457,7 +516,7 @@ pub(super) fn apply(
                     .flatten()
                     .filter_map(Value::as_array_mut)
                 {
-                    let cell = level_pts.as_ref().map_or(Value::Null, |p| cell_of(row, &kept, p));
+                    let cell = cell_of(row, &kept, &level);
                     let pos = at.min(row.len());
                     row.insert(pos, cell);
                 }
@@ -506,6 +565,9 @@ pub(super) fn apply(
             }
             let pos = at.min(cols.len());
             cols.insert(pos, Value::Object(col));
+        }
+        if let Some(why) = lack {
+            super::said::put(o, super::said::Lacks::Sparklines, &why);
         }
         let mut entry = json!({"name": s.name, "truncated": cut});
         if let Err(r) = &result {

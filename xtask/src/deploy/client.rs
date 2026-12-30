@@ -224,7 +224,7 @@ pub fn call(ep: &Endpoint, tool: &str, args: Value, sse: bool) -> Result<Value, 
         .ok_or_else(|| format!("tools/call {tool}: no result: {m}"))
 }
 
-fn tool_text(result: &Value) -> String {
+pub fn tool_text(result: &Value) -> String {
     result
         .pointer("/content/0/text")
         .and_then(Value::as_str)
@@ -636,7 +636,7 @@ pub fn viewer_checks(ep: &Endpoint, reader_token: &str, login: bool) -> Result<L
 
 /// A query that runs for minutes on any model (1e10 row visits): only a cancel ends it.
 const LONG_QUERY: &str =
-    "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), SUMX(GENERATESERIES(1, 100000), 1)))";
+    "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), SUMX(GENERATESERIES(1, 100000), [Value] * RAND())))";
 
 /// Concurrency on one workspace (`docs/web-deployment.md`, "Concurrency on one workspace"),
 /// after [`checks`] opened the fixture: a read answers while a minutes-long read runs on the same

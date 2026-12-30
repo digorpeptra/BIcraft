@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::packed::{Ids, SegData};
+use crate::pool::Once as _;
 
 /// Where the data of a column's segments comes from.
 pub trait SegSource: Send + Sync + std::fmt::Debug {
@@ -574,7 +575,7 @@ impl Lazy {
         // the same segment meanwhile wait for this read
         let mut here = false;
         let got = slot
-            .get_or_init(|| {
+            .once(|| {
                 here = true;
                 self.source.load(seg).map(Arc::new)
             })

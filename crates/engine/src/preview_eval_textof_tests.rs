@@ -15,6 +15,9 @@ const LETTERS: &[&str] = &[
     "Ａ",
     "ａ",
     "ｱ",
+    "ｶ",
+    "\u{ff9e}",
+    "ガ",
     "ア",
     "あ",
     "ß",
@@ -75,4 +78,66 @@ fn a_text_is_found_where_the_evaluator_finds_it() {
         }
     }
     assert!(found > 5_000 && ascii > 2_000, "{found} {ascii}");
+}
+
+/// Texts searched together, one after the other in memory, are marked as each on its own is: an occurrence
+/// over the end of a text is none of its, and one text may hold several.
+#[test]
+fn texts_searched_together_are_those_that_hold_it() {
+    let mut x = 5u64;
+    let mut next = |n: usize| {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (x >> 33) as usize % n
+    };
+    let (mut marked, mut together) = (0, 0);
+    for round in 0..4_000 {
+        let letters: &[&str] = [&["a", "A", "_"][..], &["1", "_", "2"], &["b", "B", "é", "1"]][next(3)];
+        let mut text =
+            |most: usize| -> String { (0..next(most)).map(|_| letters[next(letters.len())]).collect() };
+        let find = text(5);
+        let texts: Vec<String> = (0..12).map(|_| text(9)).collect();
+        let (mut all, mut ends) = (String::new(), Vec::new());
+        for t in &texts {
+            all.push_str(t);
+            ends.push(all.len() as u32);
+        }
+        let finder = Finder::new(&find, round % 2 == 0).unwrap();
+        let mut held = vec![false; texts.len()];
+        if !all.is_ascii() || !finder.in_texts(all.as_bytes(), &ends, |i| held[i] = true) {
+            assert!(find.is_empty() || !all.is_ascii() || !find.is_ascii());
+            continue;
+        }
+        together += 1;
+        for (t, held) in texts.iter().zip(&held) {
+            marked += usize::from(*held);
+            assert_eq!(
+                *held,
+                finder.position(t, 0).is_some(),
+                "{find:?} in {t:?} of {texts:?}"
+            );
+        }
+    }
+    assert!(
+        together > 1_000 && marked > 1_000,
+        "{together} together, {marked} marked"
+    );
+}
+
+/// A letter that a text cut at its marks may have beside ASCII is found as no mark.
+#[test]
+fn letters_that_stand_apart_are_found_as_no_mark() {
+    use crate::preview::store::stands_apart;
+    let table = FOLDED.as_slice();
+    let mut kept = 0;
+    for c in ('\u{80}'..='\u{FFFF}').filter(|c| stands_apart(*c)) {
+        let as_found = char::from_u32(folded_char(table, c));
+        assert!(
+            as_found.is_none_or(|f| !f.is_ascii_punctuation()),
+            "{c:?} is found as {as_found:?}"
+        );
+        kept += 1;
+    }
+    assert!(kept > 10_000 && !stands_apart('－') && !stands_apart('\u{301}'));
 }

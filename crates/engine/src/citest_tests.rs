@@ -789,6 +789,20 @@ report:
     - kind: fields_exist
 "#;
 
+/// A reader of XML takes an end of line or a tab in an attribute for a space.
+#[test]
+fn a_junit_name_of_several_lines_is_read_back_whole() {
+    let (_dir, pbip) = fixture("junit-lines", true);
+    let tests =
+        "version: 1\nname: \"a\\tb\"\ndax: [{name: \"one\\ntwo\\rthree\", expression: \"1\", expect: 1}]\n";
+    let v = test_yaml(&pbip, tests, json!({"format": "junit"}));
+    let doc = roxmltree::Document::parse(v["output"].as_str().unwrap()).unwrap();
+    assert_eq!(doc.root_element().attribute("name"), Some("a\tb"));
+    let mut cases = doc.descendants().filter(|n| n.has_tag_name("testcase"));
+    let name = cases.next().unwrap().attribute("name").unwrap();
+    assert!(name.ends_with("one\ntwo\rthree"), "{name:?}");
+}
+
 #[test]
 fn junit_output_has_the_junit_structure() {
     let (_dir, pbip) = fixture("junit", true);

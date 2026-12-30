@@ -655,3 +655,106 @@ fn a_refresh_says_which_values_no_longer_read_as_their_type() {
         assert_eq!(r["tables"][0]["rows"], 4);
     }
 }
+
+/// G438, G916: a project's tables, loaded, wait in a temporary file once they are large, and those a refresh keeps
+/// too. The rows are those of the query to the cell, on a disk that takes them or not, no file is left, and what a
+/// question reads of them is held once.
+#[test]
+fn large_tables_of_a_project_wait_on_the_disk() {
+    use crate::preview::memory::TEST_SPILL_DIR;
+    use crate::refresh_rows::SHELVED;
+
+    const ROWS: usize = 90_000;
+    let dir = TempDir::new("project-aside");
+    let (data, waits) = (dir.join("data"), dir.join("waits"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&waits).unwrap();
+    let query = |file: &str| {
+        format!(
+            "let Source = Csv.Document(File.Contents(\"{file}\"), [Delimiter=\",\", Encoding=65001]), \
+             Promoted = Table.PromoteHeaders(Source, [PromoteAllScalars=true]), \
+             Typed = Table.TransformColumnTypes(Promoted, {{{{\"Id\", Int64.Type}}, {{\"Name\", type text}}, \
+             {{\"Paid\", Currency.Type}}, {{\"Rate\", type number}}, {{\"Day\", type date}}}}, \"en-US\") in Typed"
+        )
+    };
+    let types = [
+        ("Id", "int64"),
+        ("Name", "string"),
+        ("Paid", "decimal"),
+        ("Rate", "double"),
+        ("Day", "dateTime"),
+    ];
+    for (file, k) in [("a.csv", 1), ("b.csv", 7)] {
+        let mut s = String::from("Id,Name,Paid,Rate,Day\n");
+        for i in 0..ROWS {
+            // (blanks, texts the model holds as one, trailing blanks it drops)
+            let name = match i % 9 {
+                0 => String::new(),
+                1 => "Same".into(),
+                2 => "SAME ".into(),
+                _ => format!("name {}", i * k),
+            };
+            let (paid, day) = (i * 7919 % 100_003, 1 + i % 28);
+            s.push_str(&format!(
+                "{},{name},{paid}.25,{}.5,2024-02-{day:02}\n",
+                i * k * 10_007,
+                i % 77
+            ));
+        }
+        std::fs::write(data.join(file), s).unwrap();
+    }
+    let made = |to: &std::path::Path, name: &str| {
+        TEST_SPILL_DIR.with(|d| *d.borrow_mut() = Some(to.to_path_buf()));
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": name}));
+        for (table, file) in [("A", "a.csv"), ("B", "b.csv")] {
+            let part = json!({"source_type": "m", "expression": query(file)});
+            run(&mut s, "table.add", json!({"name": table, "partition": part}));
+            for (column, data_type) in types {
+                let column = json!({"table": table, "name": column, "data_type": data_type});
+                run(&mut s, "column.add", column);
+            }
+        }
+        let twice = json!({"table": "A", "name": "Twice", "data_type": "int64", "expression": "A[Id] * 2"});
+        run(&mut s, "column.add", twice);
+        run(
+            &mut s,
+            "project.new",
+            json!({"dir": dir.join(name), "name": name}),
+        );
+        let mut on_disk = Vec::new();
+        for tables in [json!(["A", "B"]), json!(["B"])] {
+            SHELVED.with(|b| b.set(0));
+            let params = json!({"tables": tables, "data_root": data, "full": true});
+            run(&mut s, "model.refresh", params);
+            on_disk.push(SHELVED.with(std::cell::Cell::get) > 0);
+        }
+        let file = snapshot_file(&s);
+        let own = read_own(&file).unwrap().snapshot;
+        for (table, file) in [("A", "a.csv"), ("B", "b.csv")] {
+            // the cells as the M evaluator gives them, one by one
+            let opts = bicraft_data::SourceOptions {
+                file_roots: vec![data.clone()],
+                ..bicraft_data::SourceOptions::default()
+            };
+            let want = bicraft_data::m::load_m_with(&query(file), &opts).unwrap();
+            let got = own.table(table).unwrap();
+            for c in want.columns() {
+                let there = got.column(&c.name).unwrap();
+                assert_eq!(there.data_type, c.data_type, "{table}[{}]", c.name);
+                let want = crate::datasrc::stored_values(s.model.as_ref().unwrap(), true, &c.values);
+                assert!(there.rows().unwrap().to_vec() == want, "{table}[{}]", c.name);
+            }
+        }
+        let asked = "EVALUATE ROW(\"a\", SUM(A[Twice]), \"b\", SUM(B[Id]), \"c\", DISTINCTCOUNT(B[Name]))";
+        let answer = eval(&mut s, asked)["results"][0]["rows"][0].clone();
+        TEST_SPILL_DIR.with(|d| *d.borrow_mut() = None);
+        (on_disk, answer)
+    };
+    let ((aside, a), (held, b)) = (made(&waits, "Aside"), made(&dir.join("none"), "Held"));
+    assert_eq!((aside, held), (vec![true, true], vec![false, false]));
+    assert_eq!(a, b);
+    let ids = (0..ROWS).sum::<usize>() * 10_007;
+    assert_eq!((&a["[a]"], &a["[b]"]), (&json!(2 * ids), &json!(7 * ids)), "{a}");
+    assert_eq!(std::fs::read_dir(&waits).unwrap().count(), 0);
+}

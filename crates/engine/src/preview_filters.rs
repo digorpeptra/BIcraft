@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 use bicraft_report::{Page, Report, Visual};
 use serde_json::Value;
@@ -153,8 +154,33 @@ pub(super) struct Applied {
     pub items: Vec<Item>,
     /// Why some filters are not applied (empty: all are).
     pub ignored: Vec<String>,
+    /// Which of `items` are what a click in another visual lights up ([`LIT`]).
+    pub lit: Range<usize>,
     /// Hash of everything the filters depend on (for the result cache).
     pub hash: u64,
+    /// Why what filters the visual is not known, when it is not: it then has no values ([`NO_FIRST_ITEM`]).
+    pub unknown: Option<String>,
+}
+
+/// The entry of a single-select slicer of the report as the reader sees it (never of the session's report or its
+/// files) whose first item, the one it selects, could not be found in the time or the memory there is: why.
+pub(crate) const NO_FIRST_ITEM: &str = "bicraft_no_first_item";
+
+/// The key of the filter that a click in another visual adds to one whose part it lights up. A filter on the first N is told
+/// without it: which N they are stays as it was (Power BI Desktop 2.161.851.0, G1183).
+pub(crate) const LIT: &str = "bicraft_lit";
+
+impl Applied {
+    /// The filters under which the first N of a filter are told: those on columns, without what a click lights up.
+    pub(super) fn under_first(&self) -> Vec<Item> {
+        let items = self.items.iter().enumerate();
+        let on_columns = |it: &Item| match it {
+            Item::Cond(c) => c.operands().iter().all(|o| matches!(o, Operand::Col { .. })),
+            Item::TopN(_) => false,
+        };
+        let of = items.filter(|(i, it)| !self.lit.contains(i) && on_columns(it));
+        of.map(|(_, it)| it.clone()).collect()
+    }
 }
 
 /// A slicer visual (classic, list, tile, text…).
@@ -344,6 +370,18 @@ fn config_filters(config: Option<&Value>) -> Vec<&Value> {
         .unwrap_or_default()
 }
 
+/// Whether one of the own filters of `v` is on a measure or an aggregation.
+pub(super) fn on_values(v: &Visual) -> bool {
+    let mut p = Parser {
+        now: 0.0,
+        relative: false,
+        fine: false,
+    };
+    let own = config_filters(v.filter_config.as_ref());
+    let mut items = own.into_iter().filter_map(|f| p.filter(f).ok()).flatten();
+    items.any(|it| super::is_value_filter(&it))
+}
+
 /// Now as days since 1899-12-30 (UTC; the fraction is the time of day).
 pub(crate) fn now_utc() -> f64 {
     crate::clock::utc_now_ms().div_euclid(1000) as f64 / 86_400.0 + 25_569.0
@@ -439,6 +477,7 @@ pub(crate) fn parse_as_of(text: &str) -> Result<f64, String> {
 /// 1899-12-30, for relative dates.
 pub(super) fn collect(report: &Report, page: &Page, v: &Visual, now: f64) -> Applied {
     let mut sources: Vec<(String, &Value)> = Vec::new();
+    let mut unknown: Option<&str> = None;
     for f in config_filters(report.filter_config.as_ref()) {
         sources.push(("report filter".into(), f));
     }
@@ -460,9 +499,14 @@ pub(super) fn collect(report: &Report, page: &Page, v: &Visual, now: f64) -> App
         }
         if let Some(f) = slicer_filter(s) {
             sources.push(("slicer selection".into(), f));
+        } else if let Some(why) = s.visual_extra.get(NO_FIRST_ITEM).and_then(Value::as_str) {
+            unknown = unknown.or(Some(why));
         }
     }
-    let mut out = Applied::default();
+    let mut out = Applied {
+        unknown: unknown.map(str::to_string),
+        ..Applied::default()
+    };
     let mut relative = false;
     let mut fine = false;
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -475,6 +519,7 @@ pub(super) fn collect(report: &Report, page: &Page, v: &Visual, now: f64) -> App
         };
         match p.filter(f) {
             Ok(items) => {
+                let from = out.items.len();
                 for it in items {
                     if out.items.len() >= MAX_ITEMS {
                         out.ignored
@@ -482,6 +527,9 @@ pub(super) fn collect(report: &Report, page: &Page, v: &Visual, now: f64) -> App
                         break;
                     }
                     out.items.push(it);
+                }
+                if f.get(LIT).is_some() {
+                    out.lit = from..out.items.len();
                 }
             }
             Err(e) => out.ignored.push(format!("{what}: {e}")),
@@ -496,6 +544,9 @@ pub(super) fn collect(report: &Report, page: &Page, v: &Visual, now: f64) -> App
             // relative time: recomputed every minute
             ((now * 1440.0) as i64).hash(&mut h);
         }
+    }
+    if let Some(why) = &out.unknown {
+        why.hash(&mut h);
     }
     out.ignored.dedup();
     out.hash = h.finish();

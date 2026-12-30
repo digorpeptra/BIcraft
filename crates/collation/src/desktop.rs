@@ -97,6 +97,10 @@ fn push_code_units(s: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(s.as_bytes().get(from..).unwrap_or_default());
 }
 
+/// Bytes of the first start of a text [`TextOrder::compare_start`] looks at, and of the last.
+const START: usize = 3;
+const START_MOST: usize = 48;
+
 /// The order of texts in a model's language: every order this module gives is asked of it, so that
 /// no caller orders texts without saying in which language. DAX's `=` does not depend on it ([`equal`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +173,37 @@ impl TextOrder {
         out
     }
 
+    /// How `s` compares with a text whose [`TextOrder::sort_key_without_case`] is `key`, when its first characters tell;
+    /// `None`: they do not. `room`: a buffer used again.
+    ///
+    /// The letters' own weights come first in a key, each after those of the letters before it. Those of a start of `s`
+    /// are the start of those of `s` when no letters are taken together across the cut, as a language may take `c` and
+    /// `h`: it is made before a space or a digit, which no language joins to what comes before.
+    pub fn compare_start(self, s: &str, key: &[u8], room: &mut Vec<u8>) -> Option<Ordering> {
+        if !matches!(self.collation, Collation::Linguistic { .. }) {
+            return None;
+        }
+        let mut from = START;
+        while from < s.len().min(START_MOST) {
+            let next = s
+                .as_bytes()
+                .iter()
+                .skip(from)
+                .position(|c| matches!(c, b' ' | b'0'..=b'9'));
+            let cut = from + next?;
+            room.clear();
+            self.collation.sort_bytes_without_expansions(s.get(..cut)?, room);
+            // (no weight is written as a zero, which ends them)
+            let own = room.split(|b| *b == 0).next().unwrap_or(&[]);
+            let differ = own.iter().zip(key).find(|(a, b)| a != b);
+            if let Some((a, b)) = differ {
+                return Some(a.cmp(b));
+            }
+            from = (cut + 1).saturating_mul(2);
+        }
+        None
+    }
+
     /// Orders two texts as a stored column sorts them in Desktop ([`TextOrder::sort_key`]).
     pub fn compare(self, a: &str, b: &str) -> Ordering {
         // (the rows of a grouping hold one text again and again)
@@ -199,7 +234,7 @@ impl TextOrder {
     /// [`TextOrder::compare_without_case`] of two plain ASCII texts ([`is_plain_ascii`]) without
     /// building their keys: they have no accent and nothing passed over, so their characters'
     /// weights decide alone. `None`: other texts, or a language that moves such letters.
-    fn compare_ascii(self, a: &str, b: &str) -> Option<Ordering> {
+    pub fn compare_ascii(self, a: &str, b: &str) -> Option<Ordering> {
         if !(self.ascii && is_plain_ascii(a) && is_plain_ascii(b)) {
             return None;
         }
@@ -209,6 +244,80 @@ impl TextOrder {
         let (x, y) = (x.get(p..).unwrap_or_default(), y.get(p..).unwrap_or_default());
         let w = |c: &u8| ascii_weight(*c);
         Some(x.iter().map(w).cmp(y.iter().map(w)))
+    }
+}
+
+/// A text millions of others are compared with ([`TextOrder::compare_without_case`]): what its characters weigh is told
+/// once.
+#[derive(Debug, Clone)]
+pub struct Bound {
+    order: TextOrder,
+    text: String,
+    /// One more than the weight of each of its characters, and of each ASCII one (0: one that does not decide
+    /// alone); `None`: it is no plain ASCII text, or the language moves such letters.
+    weights: Option<(Vec<u32>, Box<[u32; 256]>)>,
+}
+
+impl Bound {
+    pub fn new(order: TextOrder, text: &str) -> Bound {
+        let weights = (order.ascii && is_plain_ascii(text)).then(|| {
+            let mut all = Box::new([0u32; 256]);
+            for (c, w) in (0u8..=u8::MAX).zip(all.iter_mut()) {
+                if c.is_ascii() && is_plain_ascii(char::from(c).encode_utf8(&mut [0; 4])) {
+                    *w = ascii_weight(c).saturating_add(1);
+                }
+            }
+            let of = |c: u8| all.get(usize::from(c)).copied().unwrap_or(0);
+            (text.bytes().map(of).collect(), all)
+        });
+        Bound {
+            order,
+            text: text.to_string(),
+            weights,
+        }
+    }
+
+    /// The place of `text` beside this one.
+    pub fn place_of(&self, text: &str) -> Ordering {
+        if let Some((own, all)) = &self.weights {
+            let (mut told, mut plain) = (Ordering::Equal, true);
+            let mut own = own.iter();
+            for c in text.bytes() {
+                let w = all.get(usize::from(c)).copied().unwrap_or(0);
+                plain &= w != 0;
+                if told.is_eq() {
+                    // (a text is after its beginning)
+                    told = own.next().map_or(Ordering::Greater, |o| w.cmp(o));
+                }
+            }
+            if plain {
+                return told.then_with(|| own.next().map_or(Ordering::Equal, |_| Ordering::Less));
+            }
+        }
+        let told = self.after_the_same_start(text);
+        told.unwrap_or_else(|| self.order.compare_without_case(text, &self.text))
+    }
+
+    /// [`Bound::place_of`] by what comes after the start that both texts have, whatever its letters: long names that differ by
+    /// their number. `None`: it does not tell.
+    ///
+    /// The start is cut before a space or a digit, which no language joins to what comes before
+    /// ([`TextOrder::compare_start`]). What is the same weighs the same at every level of the order; the plain ASCII after it weighs
+    /// at the first one alone.
+    fn after_the_same_start(&self, text: &str) -> Option<Ordering> {
+        if !self.order.ascii || !matches!(self.order.collation, Collation::Linguistic { .. }) {
+            return None;
+        }
+        let (x, y) = (text.as_bytes(), self.text.as_bytes());
+        let eights = x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0);
+        let same = eights.take_while(|(a, b)| a == b).count().saturating_mul(8);
+        let rest = x.iter().skip(same).zip(y.iter().skip(same));
+        let same = same + rest.take_while(|(a, b)| a == b).count();
+        // (where a text ends there is nothing to join)
+        let parts = |t: &[u8], at: usize| t.get(at).is_none_or(|c| matches!(c, b' ' | b'0'..=b'9'));
+        let cut = (0..=same).rev().find(|at| parts(x, *at) && parts(y, *at))?;
+        let (a, b) = (text.get(cut..)?, self.text.get(cut..)?);
+        self.order.compare_ascii(a, b)
     }
 }
 
@@ -227,6 +336,91 @@ pub fn equal(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A text compared with a bound is where the comparison of the two puts it, in every language.
+    #[test]
+    fn a_bound_places_texts_as_their_comparison() {
+        let texts = [
+            "",
+            "a",
+            "A",
+            "ab",
+            "aB1",
+            "abc",
+            "a b",
+            "a-b",
+            "a'b",
+            "b",
+            "SIN12",
+            "sin12",
+            "SIN 12",
+            "z",
+            "Z9",
+            "0",
+            "10",
+            "9",
+            "+",
+            "_",
+            "~",
+            "\t",
+            "\u{1}a",
+            "é",
+            "e",
+            "eé",
+            "aa",
+            "å",
+            "æ",
+            "ae",
+            "ß",
+            "ss",
+            "ch",
+            "cz",
+            "i",
+            "I",
+            "ı",
+            "жук",
+            "é 1",
+            "é 2",
+            "é 10",
+            "É 1",
+            "é 1a",
+            "é 1é",
+            "éb 1",
+            "é",
+            "é ",
+            "e 1",
+            "é-1",
+            "é 1-2",
+            "é 12-",
+            "n° 007/1",
+            "n° 007/2",
+            "n° 007",
+            "c 1",
+            "c h",
+            "ch 1",
+            "ch 2",
+            "ß 1",
+            "ß 2",
+            "ss 1",
+            "e\u{301}1",
+            "e\u{301}2",
+            "é12",
+            "é1",
+            "x 1",
+            "x 1\u{301}",
+            "x 1\u{301}2",
+        ];
+        for culture in [None, Some("fr-FR"), Some("da-DK"), Some("tr-TR"), Some("cs-CZ")] {
+            let order = TextOrder::for_culture(culture);
+            for b in texts {
+                let bound = Bound::new(order, b);
+                for t in texts {
+                    let want = order.compare_without_case(t, b);
+                    assert_eq!(bound.place_of(t), want, "{culture:?}: {t:?} beside {b:?}");
+                }
+            }
+        }
+    }
 
     /// The order of two texts compared at once, by their keys and by the collation the PBIX
     /// writer stores, in every language: plain ASCII texts, which take a path of their own, too.
@@ -323,5 +517,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What the first characters of a text tell of its place beside a key is what the whole text does, in languages
+    /// that take letters together, pass some over or give others a place of their own.
+    #[test]
+    fn the_start_of_a_text_tells_its_place_or_nothing() {
+        let pieces = [
+            "a", "aa", "A", "c", "ch", "cs", "d", "dz", "dzs", "e", "é", "e\u{301}", "h", "i", "ı", "l",
+            "lj", "n", "ß", "s", "sz", "ü", "z", "å", "ö", "-", "'", " ", " ", " ", "0", "1", "42",
+            "\u{301}", "\u{ad}", "œ", "Ω",
+        ];
+        let mut x = 7u64;
+        let mut next = |n: usize| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) as usize % n
+        };
+        let mut told = 0;
+        for culture in [
+            "en-US", "fr-FR", "es-ES", "sv-SE", "da-DK", "cs-CZ", "hu-HU", "hr-HR", "tr-TR", "de-DE",
+        ] {
+            let order = TextOrder::for_culture(Some(culture));
+            let mut room = Vec::new();
+            for _ in 0..3_000 {
+                let mut text = |same: &str| -> String {
+                    let more: String = (0..next(12)).map(|_| pieces[next(pieces.len())]).collect();
+                    same.to_string() + &more
+                };
+                let start = text("");
+                let (a, b) = (text(&start), text(&start));
+                let key = order.sort_key_without_case(&b);
+                if let Some(o) = order.compare_start(&a, &key, &mut room) {
+                    told += 1;
+                    assert_eq!(o, order.compare_without_case(&a, &b), "{culture}: {a:?} {b:?}");
+                }
+            }
+        }
+        assert!(told > 2_000, "{told}");
     }
 }

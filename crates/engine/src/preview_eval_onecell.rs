@@ -23,6 +23,9 @@ use crate::preview::limit;
 /// less time than the rest of a query takes.
 const FEWEST_ROWS: usize = limit(1 << 17, 64);
 
+/// Bytes of bitmaps a worker marks without waiting for memory.
+const CACHED_BYTES: usize = limit(4 << 20, 64);
+
 /// Expressions read to tell whether a query has one value: a longer one is not worth the time (measures
 /// that each read two others hold twice as many at each level).
 const MOST_READ: usize = 512;
@@ -144,25 +147,82 @@ impl Engine<'_, '_> {
                 keys.push(key);
                 continue;
             }
-            let mut now = 0u64;
-            for f in filters {
-                now = now.rotate_left(7) ^ self.filter_fp(f)?;
-            }
-            let codes = filters
-                .iter()
-                .all(|f| matches!(f.kind, FKind::Code(_) | FKind::Codes(_)));
-            let store: &mut Store = self.store_mut()?;
-            let known = store.alone.entry(*column).or_insert(Some(now));
-            if *known != Some(now) {
-                *known = None;
-            }
-            match codes && known.is_some() {
+            match self.filter_as_before(*column, filters)? {
                 true => base.extend(key.3),
                 false => keys.push(key),
             }
         }
         Ok(())
     }
+
+    /// Whether `filters` keep values of `column` they kept each time they were asked about.
+    fn filter_as_before(&mut self, column: ColId, filters: &[Filter]) -> Result<bool, Fail> {
+        let mut now = 0u64;
+        for f in filters {
+            now = now.rotate_left(7) ^ self.filter_fp(f)?;
+        }
+        let codes = filters
+            .iter()
+            .all(|f| matches!(f.kind, FKind::Code(_) | FKind::Codes(_) | FKind::Limits(_)));
+        let store: &mut Store = self.store_mut()?;
+        let known = store.alone.entry(column).or_insert(Some(now));
+        if *known != Some(now) {
+            *known = None;
+        }
+        Ok(codes && known.is_some())
+    }
+
+    /// For the distinct values of a column of `card` codes by the columns of `keys` in each of `cells`
+    /// groups of others: moves to `base` the filters on a column of `t` that are the same in every cell
+    /// so far (the condition of a measure), while the bitmaps of the groups are more than a worker's
+    /// cache holds. Each value of such a column multiplies them, for one the cells read.
+    pub(super) fn conditions_apart(
+        &mut self,
+        t: TabId,
+        (rows, card, cells): (usize, usize, usize),
+        keys: &mut Vec<AggKey>,
+        base: &mut Vec<Filter>,
+    ) -> Result<(), Fail> {
+        if rows < FEWEST_ROWS {
+            return Ok(());
+        }
+        let mut own: Vec<(usize, ColId)> = Vec::new();
+        for (c, _, l, _) in keys.iter() {
+            if self.col_table(*c)? == t {
+                own.push((l.card, *c));
+            }
+        }
+        own.sort_unstable();
+        while let Some((_, column)) = own.pop() {
+            let groups = keys
+                .iter()
+                .fold(cells, |n, (_, _, l, _)| n.saturating_mul(l.card.max(1)));
+            if groups.saturating_mul(card.div_ceil(8)) <= CACHED_BYTES {
+                break;
+            }
+            let Some(i) = keys.iter().position(|(c, ..)| *c == column) else {
+                break;
+            };
+            let filters = keys.get(i).map(|k| k.3.clone()).unwrap_or_default();
+            if self.filter_as_before(column, &filters)? {
+                base.extend(keys.remove(i).3);
+                #[cfg(test)]
+                APART.with(|c| c.set(c.get().saturating_add(1)));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Conditions [`Engine::conditions_apart`] left to the scan in this thread.
+    static APART: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::preview::general) fn conditions_left() -> usize {
+    APART.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]

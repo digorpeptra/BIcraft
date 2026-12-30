@@ -22,7 +22,7 @@ pub const MAX_SERVERS: usize = 10;
 
 /// The keys of the UI preferences: the only ones a browser keeps (`recent` there holds
 /// workspace-relative names only, see [`ui_only`]).
-pub const UI_KEYS: [&str; 15] = [
+pub const UI_KEYS: [&str; 16] = [
     "theme",
     "ribbon",
     "tab",
@@ -38,6 +38,7 @@ pub const UI_KEYS: [&str; 15] = [
     "detect_types",
     "language",
     "developer",
+    "query_editor",
 ];
 
 /// Privacy levels kept (as many as a session keeps).
@@ -270,6 +271,8 @@ pub struct Prefs {
     /// Command ids and the revision number show in the title row, the status bar and the
     /// tooltips (File › Options and settings › Options, Diagnostics; off by default).
     pub developer: bool,
+    /// The Power Query editor's View switches: its panes, its font, its marks.
+    pub pq_look: crate::pq_columns::Look,
     /// The user's privacy levels of data sources, in the order set (desktop only).
     pub privacy: Vec<PrivacyLevel>,
 }
@@ -415,6 +418,7 @@ pub fn ui_only(v: &Value) -> Value {
         "detect_types": !p.no_type_detection,
         "language": p.language,
         "developer": p.developer,
+        "query_editor": p.pq_look.to_json(),
     })
 }
 
@@ -478,6 +482,7 @@ impl Prefs {
                 .to_string(),
             no_type_detection: v.get("detect_types").and_then(Value::as_bool) == Some(false),
             developer: v.get("developer").and_then(Value::as_bool) == Some(true),
+            pq_look: crate::pq_columns::Look::from_json(v.get("query_editor")),
             privacy: v
                 .get("privacy")
                 .and_then(Value::as_array)
@@ -508,6 +513,7 @@ impl Prefs {
             "detect_types": !self.no_type_detection,
             "language": self.language,
             "developer": self.developer,
+            "query_editor": self.pq_look.to_json(),
             "privacy": self.privacy.iter().map(PrivacyLevel::to_json).collect::<Vec<_>>(),
         })
     }
@@ -678,6 +684,8 @@ mod tests {
         p.hide_guides = true;
         p.mobile_narrow = true;
         p.developer = true;
+        p.pq_look.whitespace = true;
+        p.pq_look.formula_bar = false;
         assert_eq!(Prefs::from_json(&p.to_json()), p);
         assert!(!p.to_json().to_string().contains("token"));
         assert_eq!(

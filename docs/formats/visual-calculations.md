@@ -80,8 +80,8 @@ with `ORDERBY` or `PARTITIONBY`) fails the whole calculation the same way, with 
 reason, and since 2026-12-13 puts the whole visual in error, as Desktop shows it ("What Desktop
 shows" below): the data also gets `error: {kind: "visual_calculation", name, reason}` (the first
 such calculation), and the renderer draws the visual's error state instead of its data. The
-other columns stay in the data for agents and the edit window. Division by zero shows blank and fails
-nothing. The rows past the visual's row limit are in the matrix too ("Sort and
+other columns stay in the data for agents and the edit window. Division by zero is infinite, written
+as a measure's is, and fails nothing. The rows past the visual's row limit are in the matrix too ("Sort and
 row limit" below). Since 2026-12-13 a window function's partitions are found and ordered once
 per level of the matrix and call, ranks read from the order, and sums kept running along each
 partition, so `RUNNINGSUM`, `MOVINGAVERAGE`, `PREVIOUS`, `NEXT`, `FIRST`, `LAST`, `OFFSET`,
@@ -301,7 +301,7 @@ the engine ([dax-functions.md](dax-functions.md)), and two tests compare each of
 
 - A blank: 0 for `ROUND`, `MOD` and `SQRT`, and beside a number in two-argument `MIN` and `MAX`; 1 for `EXP`; blank for
   `ABS`, `INT`, `SIGN`; a case of its own in `SWITCH`, not 0. Two blanks joined by `&` are blank.
-- A division by zero is infinite (`[a] / 0 > 1` is true), and shown blank; `DIVIDE` gives its alternate result.
+- A division by zero is infinite (`[a] / 0 > 1` is true), and written so since 2026-12-29, as Desktop writes that of a measure (G1086); `DIVIDE` gives its alternate result.
 - `COUNT` and `COUNTX` count every value that is not blank, texts included; `SUMX`, `AVERAGEX`, `MINX`, `MAXX` and
   `COUNTX` refuse truth values.
 - Errors, which put the visual in error: `SQRT` of a negative number, `LN` of what is not positive, a `POWER` that

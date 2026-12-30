@@ -13,9 +13,8 @@ keywords = ["xpress9", "compression", "pbix", "power-bi"]
 categories = ["compression"]
 
 [dependencies]
+crc32fast.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
 bicraft-env.workspace = true
 
 [lints]

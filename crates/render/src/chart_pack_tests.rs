@@ -1222,3 +1222,40 @@ fn a_value_an_option_names_is_spelled_as_the_rows() {
     };
     assert_eq!(on(&input), 0, "two values in Turkish");
 }
+
+/// G420: a value that a Sankey's or an organization chart's two columns spell in two ways is one node, by
+/// the model's language.
+#[test]
+fn a_value_two_columns_spell_apart_is_one_node() {
+    for (culture, one, two, other) in [
+        ("en-US", "Nord", "NORD", "Nörd"),
+        ("fr-FR", "École", "ÉCOLE", "Ecole"),
+        ("tr-TR", "ILIK", "ılık", "ilik"),
+    ] {
+        let same = TextIdentity::for_culture(Some(culture));
+        let mut input = json!({"rows": [["A", one, 5], [two, "Z", 3], [other, "Z", 2], ["A", "Z", 1, two]]});
+        join_spellings(&mut input, "sankey", same);
+        let out = layout("sankey", &input, 500.0, 300.0);
+        let mut names: Vec<String> = sankey_nodes(&out).into_iter().map(|(n, _)| n).collect();
+        names.sort();
+        let mut want = vec!["A", one, other, "Z"];
+        want.sort_unstable();
+        assert_eq!(names, want, "{culture}");
+        // all the weight that goes through it: 5 and 1 in, 3 and 1 out
+        let through = out
+            .hits
+            .iter()
+            .find(|h| h.get("node").is_some() && h["name"] == one)
+            .unwrap();
+        assert_eq!(
+            (through["inflow"].as_f64(), through["outflow"].as_f64()),
+            (Some(6.0), Some(4.0)),
+            "{through}"
+        );
+
+        let mut input = json!({"rows": [[one, "", "Boss"], ["b", two, "B"], ["c", other, "C"]]});
+        join_spellings(&mut input, "org", same);
+        assert_eq!(input["rows"][1][1], json!(one), "{culture}");
+        assert_eq!(input["rows"][2][1], json!(other), "{culture}");
+    }
+}

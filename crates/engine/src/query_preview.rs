@@ -434,6 +434,19 @@ fn prepare<'a>(s: &'a Session, p: &Value) -> Result<Prepared<'a>, String> {
     })
 }
 
+/// The items of the file `file` that the query of `p` gives as a binary (Combine files' example), as
+/// the Navigator lists a file of its kind.
+pub(crate) fn binary_items(
+    s: &Session,
+    p: &Value,
+    file: &str,
+    nav: &bicraft_data::m::navigate::NavOptions,
+) -> Result<bicraft_data::m::navigate::Listed, String> {
+    let pr = prepare(s, p)?;
+    bicraft_data::m::navigate::binary_items(&pr.text, file, &pr.opts(&pr.text), nav)
+        .map_err(|e| pr.describe(&e))
+}
+
 /// What [`stream`] read: the query's columns (without rows) and its rows.
 pub(crate) struct Streamed {
     pub kind: &'static str,

@@ -71,6 +71,7 @@ pub(crate) fn check(s: &Session, r: &Report, evaluate: bool) -> Found {
         main: false,
         only: &HashSet::new(),
         shown_page: false,
+        last: None,
     };
     // (a visual without its data was not reached)
     let mut data = preview::report_data(s, r, shown.pages, shown.visuals_per_page, &limits, pause);
@@ -370,10 +371,10 @@ mod tests {
         assert_eq!(v["values_not_checked"], 1, "{v}");
         // nor is that page one to keep: the memory comes back
         let refused = s.snapshot();
-        assert!(crate::watch::short_of_memory(&refused), "{refused}");
+        assert!(crate::watch::short_for_now(&refused), "{refused}");
         pool.set_limit(None);
         s.execute("dax.clear_cache", &json!({})).unwrap();
         let snap = s.snapshot();
-        assert!(!crate::watch::short_of_memory(&snap), "{snap}");
+        assert!(!crate::watch::short_for_now(&snap), "{snap}");
     }
 }

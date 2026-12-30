@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use super::table::{BAR, Scroll, scroll_bar};
 use super::{
     Out, PAD, cell_label, cell_num, cell_text, circle, est, fit, highlighted, hl_num, line, look_of,
-    opt_bool, opt_color, opt_num, opt_texts, options_of, rect, respelled_in, rows_of, text, text_in,
+    opt_bool, opt_color, opt_num, opt_texts, options_of, outlined, rect, respelled_in, rows_of, text,
+    text_in,
 };
 use crate::hits::ScrollView;
 use crate::inks::Ink;
@@ -25,6 +26,8 @@ pub const MAX_TOGGLED: usize = 500;
 /// The smallest box a tree is shrunk to so that all of it fits (a box is also high enough for its
 /// label): a larger tree is moved instead.
 const MIN_BOX: (f64, f64) = (32.0, 16.0);
+/// The part of a box under its button.
+const BUTTON: f64 = 7.0;
 /// The smallest box of a tree that is moved: it has the room to be read (its value too).
 const ROOMY_BOX: (f64, f64) = (72.0, 30.0);
 /// The pixels one step of a tree's scroll bars moves it.
@@ -78,6 +81,53 @@ struct Node {
     /// That text is a picture the visual draws ([`is_picture`]).
     picture: bool,
     x: f64,
+}
+
+/// The rows of the nodes drawn when there are more than [`MAX_NODES`]: level by level from the roots, in
+/// the order of the rows, so that no node is drawn without the parent it has; then those of a cycle.
+/// `None`: all of them.
+fn top_of(rows: &[&[Value]]) -> Option<HashSet<usize>> {
+    let mut place: HashMap<String, usize> = HashMap::new();
+    let mut nodes: Vec<(usize, String)> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let id = cell_text(r.first());
+        if !id.is_empty() && !place.contains_key(&id) {
+            place.insert(id, nodes.len());
+            nodes.push((i, cell_text(r.get(1))));
+        }
+    }
+    if nodes.len() <= MAX_NODES {
+        return None;
+    }
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut order: Vec<usize> = Vec::with_capacity(nodes.len());
+    for (n, (_, parent)) in nodes.iter().enumerate() {
+        match place
+            .get(parent)
+            .filter(|p| **p != n)
+            .and_then(|p| kids.get_mut(*p))
+        {
+            Some(k) => k.push(n),
+            None => order.push(n),
+        }
+    }
+    let mut at = 0;
+    while let Some(n) = order.get(at).copied().filter(|_| order.len() < MAX_NODES) {
+        order.extend(kids.get(n).into_iter().flatten());
+        at += 1;
+    }
+    let mut out: HashSet<usize> = order
+        .iter()
+        .take(MAX_NODES)
+        .filter_map(|n| Some(nodes.get(*n)?.0))
+        .collect();
+    for (row, _) in &nodes {
+        if out.len() >= MAX_NODES {
+            break;
+        }
+        out.insert(*row);
+    }
+    Some(out)
 }
 
 /// The avatar of a node with an image in a box `bw` × `bh` whose left edge is `left`: its
@@ -311,12 +361,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut parents: Vec<String> = Vec::new();
     let mut left: HashSet<String> = HashSet::new();
-    for (i, r) in rows_of(input, MAX_ROWS).into_iter().enumerate() {
+    let rows = rows_of(input, MAX_ROWS);
+    let kept = top_of(&rows);
+    for (i, r) in rows.into_iter().enumerate() {
         let id = cell_text(r.first());
         if id.is_empty() || index.contains_key(&id) {
             continue;
         }
-        if nodes.len() >= MAX_NODES {
+        if kept.as_ref().is_some_and(|k| !k.contains(&i)) {
             left.insert(id);
             continue;
         }
@@ -473,7 +525,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             (slot, lh, slot * units, lh * levels)
         }
     };
-    let mut min = (MIN_BOX.0, f64::max(MIN_BOX.1, size + 4.0));
+    // top-down, a node's button takes the foot of its box
+    let foot = if ltr { 0.0 } else { BUTTON };
+    let mut min = (
+        MIN_BOX.0,
+        f64::max(MIN_BOX.1, size + if ltr { 4.0 } else { foot }),
+    );
     // the room left by the scroll bars: one along each side the tree is larger than
     let (mut down, mut sideways) = (false, false);
     let (mut vw, mut vh) = (aw, ah);
@@ -484,7 +541,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             break;
         }
         (down, sideways) = (d, s);
-        min = (ROOMY_BOX.0, f64::clamp(2.0 * size + 6.0, ROOMY_BOX.1, 44.0));
+        let texts = if show_values && !ltr {
+            2.15 * size + foot + 1.0
+        } else {
+            2.0 * size + 6.0
+        };
+        min = (ROOMY_BOX.0, f64::clamp(texts, ROOMY_BOX.1, 44.0));
         vw = if down { aw - BAR } else { aw };
         vh = if sideways { ah - BAR } else { ah };
         (slot, lh, tw, th) = sized(vw, vh, min);
@@ -666,14 +728,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let hit_at = out.hits.len() - 1;
         if lk.minimal() && !lk.rounded && !lk.shadow {
             // high contrast: an outline, which its texts read on
-            out.prims
-                .push(rect(l, t, seen_w, seen_h, &pc.color, 1.0).inked(Ink::Empty));
+            let node = rect(l, t, seen_w, seen_h, &pc.color, 1.0);
+            out.prims.push(outlined(node, o, &lk).inked(Ink::Empty));
         } else {
             let mut card = lk.card(l, t, seen_w, seen_h, &pc.fill, &pc.edge);
             if let Prim::Rect { deco, .. } = &mut card {
                 deco.grad = pc.grad.clone();
             }
-            out.prims.push(card.inked(Ink::Empty));
+            out.prims.push(outlined(card, o, &lk).inked(Ink::Empty));
             if modern && bw >= 16.0 && (whole || (l == x - bw / 2.0 && seen_w > 4.0)) {
                 out.prims.push(lk.accent(l, t, 4.0, seen_h, &pc.color));
             }
@@ -710,8 +772,24 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             tw = bw - 8.0 - used;
         }
         if whole && bh >= size + 2.0 {
+            let foot = if toggles && !node.tree.is_empty() {
+                foot
+            } else {
+                0.0
+            };
+            // the texts' middle, raised for texts `up` over it and `down` under it to end over the button
+            let mid = |up: f64, down: f64| {
+                let over = if foot > 0.0 {
+                    bh / 2.0 + down - (bh - foot)
+                } else {
+                    0.0
+                };
+                y + bh / 2.0 - over.max(0.0).min((bh / 2.0 - up).max(0.0))
+            };
             let value = match node.value {
-                Some(v) if show_values && bh >= 2.0 * size + 6.0 => {
+                Some(v)
+                    if show_values && bh >= 2.0 * size + 6.0 && (foot == 0.0 || bh >= 2.15 * size + foot) =>
+                {
                     let s = super::own_text(input, 3, node.row, v)
                         .unwrap_or_else(|| local_num(&fmt_auto(v), lang));
                     unit_text(&tl, v, most, lang, s)
@@ -724,7 +802,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     out.prims.push(styled(
                         text_w(
                             tx0,
-                            y + bh / 2.0 - size * 0.55,
+                            mid(size * 1.05, size * 1.1) - size * 0.55,
                             label,
                             size,
                             &pc.ink,
@@ -740,7 +818,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     out.prims.push(dressed(
                         text(
                             tx0,
-                            y + bh / 2.0 + size * 0.6,
+                            mid(size * 1.05, size * 1.1) + size * 0.6,
                             vt,
                             size - 1.0,
                             &pc.value_ink,
@@ -753,7 +831,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 out.prims.push(styled(
                     text_w(
                         tx0,
-                        y + bh / 2.0,
+                        mid(size * 0.5, size * 0.5),
                         label,
                         size,
                         &pc.ink,

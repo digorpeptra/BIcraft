@@ -3,14 +3,13 @@
 use std::collections::HashSet;
 
 use super::criteria::Equation;
-use super::list::ignore_case;
 use super::{
-    Builtin, NOT_ENOUGH, arg, b, conv_err, count, culture_arg, int, items, opt_number, opt_text,
-    out_of_range, position, text,
+    Builtin, arg, b, conv_err, count, culture_arg, int, items, opt_number, opt_text, out_of_range, position,
+    text,
 };
 use crate::m::convert;
 use crate::m::eval::Interp;
-use crate::m::value::{Res, Value, expr_err};
+use crate::m::value::{Func, Native, Res, Value, expr_err, not_enough};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Text.From", 1, 2, from),
@@ -123,9 +122,12 @@ fn upper(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 /// Whether the culture (the evaluation's when null) has the letters `ı`/`I` and `i`/`İ`, as Turkish
 /// and Azerbaijani do.
 fn dotted_i(interp: &Interp, culture: &Value) -> Res<bool> {
-    let name = culture_arg(interp, culture)?.name;
-    let language = name.split('-').next().unwrap_or_default();
-    Ok(["tr", "az"].iter().any(|l| language.eq_ignore_ascii_case(l)))
+    Ok(has_dotted_i(&culture_arg(interp, culture)?.name))
+}
+
+fn has_dotted_i(culture: &str) -> bool {
+    let language = culture.split(['-', '_']).next().unwrap_or_default();
+    ["tr", "az"].iter().any(|l| language.eq_ignore_ascii_case(l))
 }
 
 fn lower(interp: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -274,8 +276,40 @@ fn at(_: &mut Interp, a: &[Value]) -> Res<Value> {
     }
 }
 
-fn fold(s: &str, ci: bool) -> String {
-    if ci { s.to_uppercase() } else { s.to_string() }
+/// What a comparer of the library makes of the letters it does not tell apart.
+#[derive(Clone, Copy)]
+enum Fold {
+    /// Upper and lower case are two letters.
+    Case,
+    Upper,
+    /// In capitals, where `i` is `İ` and `ı` is `I`.
+    Dotted,
+}
+
+impl Fold {
+    fn of(comparer: &Value) -> Fold {
+        let Value::Function(f) = comparer else {
+            return Fold::Case;
+        };
+        match &**f {
+            Func::Native(Native::Comparer {
+                ignore_case: true,
+                culture,
+            }) => match culture {
+                Some(c) if has_dotted_i(c) => Fold::Dotted,
+                _ => Fold::Upper,
+            },
+            _ => Fold::Case,
+        }
+    }
+
+    fn text(self, s: &str) -> String {
+        match self {
+            Fold::Case => s.to_string(),
+            Fold::Upper => s.to_uppercase(),
+            Fold::Dotted => s.replace('i', "İ").to_uppercase(),
+        }
+    }
 }
 
 /// The comparer given, when it is not one of the library's.
@@ -318,19 +352,19 @@ fn contains(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(t) = opt_text(arg(a, 0))? else {
         return Ok(Value::Null);
     };
-    let ci = ignore_case(arg(a, 2));
+    let by_case = Fold::of(arg(a, 2));
     let s = text(arg(a, 1))?;
     if let Some(by) = own_comparer(arg(a, 2))? {
         return Ok(Value::Logical(!places(interp, &by, t, s, true)?.is_empty()));
     }
-    Ok(Value::Logical(fold(t, ci).contains(&fold(s, ci))))
+    Ok(Value::Logical(by_case.text(t).contains(&by_case.text(s))))
 }
 
 fn starts_with(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(t) = opt_text(arg(a, 0))? else {
         return Ok(Value::Null);
     };
-    let ci = ignore_case(arg(a, 2));
+    let by_case = Fold::of(arg(a, 2));
     let s = text(arg(a, 1))?;
     if let Some(by) = own_comparer(arg(a, 2))? {
         let n = s.chars().count();
@@ -340,14 +374,14 @@ fn starts_with(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             None => false,
         }));
     }
-    Ok(Value::Logical(fold(t, ci).starts_with(&fold(s, ci))))
+    Ok(Value::Logical(by_case.text(t).starts_with(&by_case.text(s))))
 }
 
 fn ends_with(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let Some(t) = opt_text(arg(a, 0))? else {
         return Ok(Value::Null);
     };
-    let ci = ignore_case(arg(a, 2));
+    let by_case = Fold::of(arg(a, 2));
     let s = text(arg(a, 1))?;
     if let Some(by) = own_comparer(arg(a, 2))? {
         let n = s.chars().count();
@@ -358,7 +392,7 @@ fn ends_with(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             None => false,
         }));
     }
-    Ok(Value::Logical(fold(t, ci).ends_with(&fold(s, ci))))
+    Ok(Value::Logical(by_case.text(t).ends_with(&by_case.text(s))))
 }
 
 /// Char positions of every occurrence of `needle` in `hay` (non-overlapping).
@@ -374,11 +408,11 @@ fn occurrences(hay: &str, needle: &str) -> Vec<usize> {
 fn position_of(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = text(arg(a, 0))?;
     let s = text(arg(a, 1))?;
-    let ci = ignore_case(arg(a, 3));
+    let by_case = Fold::of(arg(a, 3));
     let occ = opt_number(arg(a, 2))?.unwrap_or(0.0);
     let hits = match own_comparer(arg(a, 3))? {
         Some(by) => places(interp, &by, t, s, !matches!(occ as i64, 1 | 2))?,
-        None => occurrences(&fold(t, ci), &fold(s, ci)),
+        None => occurrences(&by_case.text(t), &by_case.text(s)),
     };
     Ok(match occ as i64 {
         2 => Value::list(hits.into_iter().map(|i| Value::num(i as f64)).collect()),
@@ -683,7 +717,7 @@ fn format(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             match &args {
                 Value::List(l) => match l.get(i) {
                     Some(v) => v.clone().check()?,
-                    None => return expr_err(NOT_ENOUGH),
+                    None => return not_enough(&args),
                 },
                 other => return conv_err(other, "List"),
             }

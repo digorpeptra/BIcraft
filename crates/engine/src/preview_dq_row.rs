@@ -143,8 +143,8 @@ impl Kind {
     }
 
     /// The values of `IF` / `SWITCH` branches of kinds `a` and `b`: one kind, or whole numbers
-    /// with doubles. A Currency beside another kind is none: each row keeps its branch's type in
-    /// DAX, and `AVERAGEX` of Currency and whole values is a double, of Currency values only a
+    /// with doubles. A Currency beside another kind is none: `AVERAGEX` of Currency and
+    /// double values is a double, of Currency values only a
     /// Currency rounded to 4 places, so no one column of the source gives it ([`Binder::join`]).
     fn either(a: Kind, b: Kind) -> Option<Kind> {
         match (a, b) {
@@ -173,6 +173,9 @@ pub(super) struct Bound<'m> {
     /// values are all Currency (as many values of `cur` as of `m`) gets the Currency aggregate
     /// of `cur`, any other the double one of `m`, as the evaluator's iterators.
     pub cur: Option<String>,
+    /// With `cur`: the other rows' values are whole numbers, so that the expression is a Currency by its type and so is the
+    /// aggregate of every group (`is_amount` in `preview_eval_tables.rs`).
+    pub amounts: bool,
 }
 
 /// An `IF` / `SWITCH` branch or a `DIVIDE`'s alternate or quotient: its M, kind, and the
@@ -234,6 +237,8 @@ struct Binder<'a, 'm> {
     currency: bool,
     /// Whether branches mixing a Currency with another kind were bound as doubles.
     mixed: bool,
+    /// In the second binding, whether a branch mixed with a Currency is a double.
+    real: bool,
 }
 
 /// What one binding of a row expression gives (see [`bind`]).
@@ -244,6 +249,7 @@ struct Pass<'m> {
     guards: Vec<String>,
     resolved: Vec<[String; 3]>,
     mixed: bool,
+    real: bool,
 }
 
 /// `value` (kept by `filter`) bound once: as every row's value, or with `currency` as the
@@ -272,6 +278,7 @@ fn pass<'m>(
         resolved: Vec::new(),
         currency,
         mixed: false,
+        real: false,
     };
     let (m, kind) = b.value_at(value, Some(false))?;
     let mut guards = std::mem::take(&mut b.guards);
@@ -295,7 +302,29 @@ fn pass<'m>(
         guards,
         resolved,
         mixed: b.mixed,
+        real: b.real,
     })
+}
+
+fn is_divide(e: &Expr) -> bool {
+    matches!(e, Expr::Call { name, .. } if name.eq_ignore_ascii_case("DIVIDE"))
+}
+
+/// Whether what `e` holds leaves open here if a mix of a Currency and whole numbers is a Currency by its type: a `DIVIDE`, a
+/// number written with decimals, which is whole by its value.
+fn type_is_open(e: &Expr, depth: usize) -> bool {
+    let d = depth.saturating_add(1);
+    if d > MAX_NODES {
+        return true;
+    }
+    match e {
+        Expr::Number { text, .. } => text.contains(['.', 'e', 'E']),
+        Expr::Unary { operand, .. } => type_is_open(operand, d),
+        Expr::Binary { lhs, rhs, .. } => type_is_open(lhs, d) || type_is_open(rhs, d),
+        Expr::Chain { operands, .. } => operands.iter().any(|x| type_is_open(x, d)),
+        Expr::Call { args, .. } => is_divide(e) || args.iter().flatten().any(|x| type_is_open(x, d)),
+        _ => false,
+    }
 }
 
 /// The value `value` of the fact `fact`'s rows, kept by `filter` (a `FILTER` condition), as the
@@ -314,14 +343,19 @@ pub(super) fn bind<'m>(
     let first = pass(model, fact, value, filter, &mut *related, &mut *texts, false)?;
     // a mixed value: its Currency rows' value too (its guards are among the first binding's,
     // which converts the Currency branches to doubles)
-    let cur = if first.mixed {
+    let (cur, amounts) = if first.mixed {
         let second = pass(model, fact, value, filter, related, texts, true)?;
         if second.kind != Kind::Currency {
             return None;
         }
-        Some(second.m)
+        // (the value of `DIVIDE` is a double by its type, whatever its alternate)
+        let whole = !second.real && !is_divide(value);
+        if whole && type_is_open(value, 0) {
+            return None;
+        }
+        (Some(second.m), whole)
     } else {
-        None
+        (None, false)
     };
     let counted = |g: &String| format!("if {g} then 1 else null");
     let guards = first.guards.iter().map(counted).collect();
@@ -341,6 +375,7 @@ pub(super) fn bind<'m>(
         guards,
         resolved,
         cur,
+        amounts,
     })
 }
 
@@ -665,6 +700,7 @@ impl<'m> Binder<'_, 'm> {
             return None;
         }
         if self.currency {
+            self.real |= branches.iter().any(|b| b.kind == Kind::Double);
             let ms = branches
                 .iter()
                 .map(|b| (b.kind == Kind::Currency).then(|| b.m.clone()))

@@ -94,6 +94,14 @@
     {"en": "warning", "note": "a proposal: not read on a page", "to": "警告", "source": ""},
     {"en": "bug report", "note": "a proposal: not read on a page", "to": "错误报告", "source": ""},
     {"en": "data bar", "note": "a proposal: not read on a page", "to": "数据条", "source": ""},
-    {"en": "trend line", "note": "a proposal: not read on a page", "to": "趋势线", "source": ""}
+    {"en": "trend line", "note": "a proposal: not read on a page", "to": "趋势线", "source": ""},
+    {"en": "annotation", "note": "a proposal: not read on a page", "to": "注释", "source": ""},
+    {"en": "cache", "note": "a proposal: not read on a page", "to": "缓存", "source": ""},
+    {"en": "custom visual", "note": "a proposal: not read on a page", "to": "自定义视觉对象", "source": ""},
+    {"en": "environment variable", "note": "a proposal: not read on a page", "to": "环境变量", "source": ""},
+    {"en": "identifier", "note": "a proposal: not read on a page", "to": "标识符", "source": ""},
+    {"en": "lineage", "note": "a proposal: not read on a page", "to": "世系", "source": ""},
+    {"en": "placeholder", "note": "a proposal: not read on a page", "to": "占位符", "source": ""},
+    {"en": "synonym", "note": "a proposal: not read on a page", "to": "同义词", "source": ""}
   ]
 }

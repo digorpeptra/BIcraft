@@ -220,9 +220,7 @@ fn table_reads(v: &Value) -> Option<bicraft_render::further::Further> {
 
 /// What identifies visual data `d`: the window read for it is dropped when it changes.
 fn stamp(d: &Value) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    d.to_string().hash(&mut h);
-    h.finish()
+    crate::last_state::stamp(d)
 }
 
 /// The visuals of page `page` of `snap` whose results have more rows than the snapshot gives.

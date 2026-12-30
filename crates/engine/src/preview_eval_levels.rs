@@ -25,7 +25,7 @@ use bicraft_dax::ast::Expr;
 
 use super::super::Fail;
 use super::tables::stored_row_key;
-use super::{Engine, Levels, TCol, Tab, V, dax_error};
+use super::{Engine, Levels, TCol, Tab, V, dax_error, lineage_at};
 
 /// Measures followed when deciding what an expression reads.
 const MAX_DEPTH: usize = 8;
@@ -133,9 +133,7 @@ impl Engine<'_, '_> {
                 ..
             } => {
                 let at = match table {
-                    Some(t) => self
-                        .col_id(t, name)
-                        .and_then(|c| cols.iter().position(|x| x.lin == Some(c))),
+                    Some(t) => self.col_id(t, name).and_then(|c| lineage_at(cols, c)),
                     None => cols
                         .iter()
                         .position(|x| self.tcol_name(x).eq_ignore_ascii_case(name)),
@@ -325,7 +323,7 @@ impl Engine<'_, '_> {
 
     /// The engine refuses a context transition on the rows of a table with subtotals (Desktop
     /// 2.160: a measure or `CALCULATE` evaluated for each row): an error.
-    fn no_transition(&mut self, exprs: &[&Expr], cols: &[TCol]) -> Result<(), Fail> {
+    pub(super) fn no_transition(&mut self, exprs: &[&Expr], cols: &[TCol]) -> Result<(), Fail> {
         if exprs.iter().any(|e| self.transitions(e, cols)) {
             return dax_error(
                 "a table with subtotals cannot be used as a filter (a measure or CALCULATE on its rows)",

@@ -34,6 +34,22 @@ pub(super) fn of_f64(x: f64) -> Option<i64> {
     (x.fract() == 0.0 && !is_past(x)).then_some(x as i64)
 }
 
+/// The number `units` ten thousandths are: the sum of Currency amounts and whole numbers, which is a
+/// decimal number. Added up in units, it is the same in any order.
+pub(super) fn units_sum(units: i128) -> f64 {
+    units as f64 / super::currency::SCALE
+}
+
+/// The sum of amounts, in units, and of whole numbers.
+pub(super) fn units_among(units: i128, wholes: i128) -> f64 {
+    units_sum(units.saturating_add(wholes.saturating_mul(10_000)))
+}
+
+/// The whole number `n` in ten thousandths.
+pub(super) fn units_of(n: i64) -> i128 {
+    i128::from(n).saturating_mul(10_000)
+}
+
 /// A number's place among numbers: its nearest double, then what tells apart those that share it
 /// (the whole number itself; 0 for a small one, which shares its double with none).
 pub(super) type Place = (f64, i64);
@@ -98,10 +114,23 @@ pub(super) enum Round {
 
 /// `n` rounded to `places` decimals: itself, or to a multiple of a power of ten when negative.
 pub(super) fn round(n: i64, places: i32, how: Round) -> i128 {
-    let n = i128::from(n);
     // (past 10^20 every whole number of 64 bits rounds alike)
+    round_wide(i128::from(n), places.max(-20), how)
+}
+
+/// [`round`] of a number of up to 128 bits; the largest one, which is none, where they do not hold the result.
+pub(super) fn round_wide(n: i128, places: i32, how: Round) -> i128 {
     let unit = match u32::try_from(places.saturating_neg()) {
-        Ok(k) if k > 0 => 10i128.pow(k.min(20)),
+        // (twice 10^37 fits)
+        Ok(k) if k > 37 => {
+            let none = match how {
+                Round::Half => n.unsigned_abs() < 5 * 10u128.pow(36),
+                Round::Up => n == 0,
+                Round::Down => true,
+            };
+            return if none { 0 } else { i128::MAX };
+        }
+        Ok(k) if k > 0 => 10i128.pow(k),
         _ => return n,
     };
     let rest = n % unit;
@@ -111,7 +140,11 @@ pub(super) fn round(n: i64, places: i32, how: Round) -> i128 {
         Round::Up => rest != 0,
         Round::Down => false,
     };
-    if away { down + unit * n.signum() } else { down }
+    if away {
+        down.saturating_add(unit * n.signum())
+    } else {
+        down
+    }
 }
 
 #[cfg(test)]

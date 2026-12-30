@@ -367,13 +367,11 @@ pub(crate) fn convert_on(s: &Session, p: &Value) -> Result<crate::export_data::V
             "file.save_as",
             &json!({"path": to.display().to_string(), "format": format}),
         )?;
-        // a download holds the rows kept beside a project no more than before (G644)
-        let mut newer = false;
+        // a download holds the newest rows in its cache.abf, not the file of BIcraft's refresh beside it (G644)
         if let Some(Source::Project { project, .. }) = &private.source
             && let Some(rows) = crate::refresh::readable_snapshot_path(project)
         {
             std::fs::remove_file(&rows).map_err(|e| e.to_string())?;
-            newer = done.get("cache") == Some(&json!(true));
         }
         let (name, bytes) = if ext == "pbip" {
             (format!("{stem}.zip"), zip_folder(&dir)?)
@@ -387,15 +385,6 @@ pub(crate) fn convert_on(s: &Session, p: &Value) -> Result<crate::export_data::V
                 .map(|x| json!(hide(x.as_str().map_or_else(|| x.to_string(), str::to_string))))
                 .collect();
             result["warnings"] = json!(w);
-        }
-        if newer && let Some(o) = result.as_object_mut() {
-            let list = o.entry("warnings").or_insert_with(|| json!([]));
-            if let Some(list) = list.as_array_mut() {
-                list.push(json!(
-                    "the download holds the rows of .pbi/cache.abf, older than those the last refresh read: \
-                     convert to pbix for the newest"
-                ));
-            }
         }
         Ok(crate::export_data::ViewExport { result, name, bytes })
     };
@@ -501,10 +490,35 @@ struct Written {
     report: Result<Report, String>,
 }
 
+/// `model` with the data source version its Power Query partitions need, when it has some and says none
+/// (or the default, `powerBI_V1`, which a file does not hold either): Power BI Desktop 2.161.851.0 opened
+/// such a PBIX with its values, and every one of these tables went at its first refresh (2026-12-29).
+pub(crate) fn with_source_version(model: &SemanticModel) -> Option<SemanticModel> {
+    const KEY: &str = "defaultPowerBIDataSourceVersion";
+    let said = model.extra.get(KEY).and_then(Value::as_str);
+    let mut partitions = model.tables.iter().flat_map(|t| &t.partitions);
+    let needed = said.is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("powerBI_V1"))
+        && partitions.any(|p| p.source_type.eq_ignore_ascii_case("m"));
+    needed.then(|| {
+        let mut m = model.clone();
+        m.extra.insert(KEY.into(), json!("powerBI_V3"));
+        m
+    })
+}
+
+/// Says what [`with_source_version`] added.
+pub(crate) const VERSION_ADDED: &str = "`defaultPowerBIDataSourceVersion: powerBI_V3` was added to the model: without it, \
+    Power BI Desktop drops the tables that Power Query loads at the first refresh";
+
 fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
-    let model = crate::commands::model(s)?;
-    let export = model;
     let mut warnings = Vec::new();
+    let model = crate::commands::model(s)?;
+    let versioned = with_source_version(model);
+    if versioned.is_some() {
+        warnings.push(VERSION_ADDED.into());
+    }
+    let model = versioned.as_ref().unwrap_or(model);
+    let export = model;
     let report = report_out(s, plan.mode, &mut warnings)?;
     let diagram = diagram_layout(s, &mut warnings);
     // the editor settings in a project's form (a PBIX's `Settings` turned into it), for a project
@@ -539,7 +553,7 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
                     bicraft_pbixwriter::ReportParts::Legacy { layout, resources }
                 }
             };
-            let package = if plan.target == Target::Pbit {
+            let mut package = if plan.target == Target::Pbit {
                 warnings.push(
                     "a PBIT holds the model without its data: Power BI Desktop loads the data when the \
                      template is opened"
@@ -566,6 +580,8 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
                             shaped.as_ref().unwrap_or(model),
                             s.data_root.as_deref(),
                             kept.clone(),
+                            Some((&s.read_rows, &s.privacy)),
+                            s.writing.clone(),
                             plan.empty_tables,
                         )
                         .map_err(|e| from_scratch_error(plan.origin, &e))?;
@@ -587,6 +603,11 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
             if let Some(Source::Package { package: src, .. }) = &s.source {
                 dropped_parts(src, &mut warnings);
             }
+            if let Some(text) = &s.editor_settings
+                && let Err(e) = crate::editor_settings::carry_into(text, &mut package)
+            {
+                warnings.push(format!("the editor settings were not carried over: {e}"));
+            }
             write_package(&plan.path, package)?
         }
         Target::Pbip(format) => {
@@ -596,9 +617,19 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
             }
             let data = match plan.cache {
                 Some(false) => None,
-                _ => match source_data(s, model, false, &mut warnings) {
+                // the newest rows, as the project shows them: Desktop reads no other file
+                _ => match source_data(s, model, true, &mut warnings).or_else(|e| {
+                    let older = source_data(s, model, false, &mut Vec::new()).map_err(|_| e.clone())?;
+                    if older.is_some() {
+                        warnings.push(format!(
+                            "the new .pbi/cache.abf has the rows of the project's own, not those of the last \
+                             refresh, which Power BI Desktop will not show: {e}"
+                        ));
+                    }
+                    Ok(older)
+                }) {
                     Ok(d) => d,
-                    Err(e) if plan.cache.is_none() => {
+                    Err::<_, String>(e) if plan.cache.is_none() => {
                         warnings.push(format!("no .pbi/cache.abf was written: {e}"));
                         None
                     }
@@ -641,6 +672,8 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
                 crate::cache_abf::refuse_overwrite(s, &target)?;
             }
             cache_written = data.is_some();
+            let cache = data.as_ref().map(|d| d.bytes.read()).transpose();
+            let cache = cache.map_err(|e| format!("the DataModel cannot be read back: {e}"))?;
             write_project(
                 &dir,
                 &name,
@@ -648,7 +681,7 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
                 format,
                 &report,
                 &ProjectExtras {
-                    cache: data.as_ref().map(|d| d.bytes.as_slice()),
+                    cache: cache.as_deref(),
                     diagram: diagram.as_deref(),
                     editor: editor.as_deref(),
                     copilot: &copilot,
@@ -703,10 +736,16 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
             o.insert("long_paths".into(), details);
         }
     }
-    if editor.is_some() {
-        s.editor_settings = editor;
-    }
     s.source = Some(written.source);
+    match plan.target {
+        // (what a new file is written with is no setting of the session's: G839)
+        Target::Pbix | Target::Pbit => {
+            s.editor_settings =
+                crate::editor_settings::at_open(s).filter(|t| !bicraft_pbixwriter::is_default_text(t));
+        }
+        _ if editor.is_some() => s.editor_settings = editor,
+        _ => {}
+    }
     s.model = Some(written.model);
     s.model_error = None;
     s.dirty = false;
@@ -1094,10 +1133,10 @@ fn diagram_layout(s: &Session, warnings: &mut Vec<String>) -> Option<String> {
 
 /// The table data of the open file, in the `DataModel` framing, with the session's metadata
 /// edits written in.
-struct Data {
-    bytes: Vec<u8>,
+pub(crate) struct Data {
+    pub bytes: bicraft_opc::FileBytes,
     /// What the edits make stale and could not be computed again, one sentence each.
-    left: Vec<String>,
+    pub left: Vec<String>,
 }
 
 /// The rows the open project keeps ([`crate::kept_rows::Kept::of`]). A file of them that cannot be read
@@ -1119,7 +1158,7 @@ fn kept_rows(
 
 /// `newest`: the rows a project keeps from a refresh newer than its `cache.abf` replace the cache's
 /// (G638); else they stand only for what the cache does not hold.
-fn source_data(
+pub(crate) fn source_data(
     s: &Session,
     model: &SemanticModel,
     newest: bool,
@@ -1142,14 +1181,14 @@ fn source_data(
             let bytes = part.bytes().map_err(|e| e.to_string())?;
             if !s.dirty {
                 return Ok(Some(Data {
-                    bytes: bytes.into_owned(),
+                    bytes: bytes.into_owned().into(),
                     left: Vec::new(),
                 }));
             }
             // the write counts its own memory
             drop(memory);
             drop(bytes);
-            with_edits(s, part, model, None, warnings)
+            with_edits(s, part, model, None, &[], warnings)
                 .map(Some)
                 .map_err(|e| format!("the model edits cannot be written into the data: {e}"))
         }
@@ -1172,22 +1211,39 @@ fn source_data(
                 }
                 Err(e) => return Err(format!(".pbi/cache.abf cannot be read: {e}")),
             };
-            let same = align_with_cache(model, &cached) == cached;
+            let same = crate::newest_rows::aligned(model, &cached) == cached;
             if same && !newer {
                 return Ok(Some(Data {
-                    bytes: cache,
+                    bytes: cache.into(),
                     left: Vec::new(),
                 }));
             }
             let kept = kept_rows(s, model, newest, warnings);
             let shaped = kept.as_ref().map(|k| k.shaped(model));
-            let model = align_with_cache(shaped.as_ref().unwrap_or(model), &cached);
+            let model = crate::newest_rows::aligned(shaped.as_ref().unwrap_or(model), &cached);
             let mut package = bicraft_opc::Package::default();
             package.put(bicraft_pbix::DATA_MODEL, cache, true);
             let part = package
                 .get(bicraft_pbix::DATA_MODEL)
                 .ok_or("internal error: the package has no DataModel")?;
-            with_edits(s, part, &model, kept, warnings).map(Some).map_err(|e| {
+            let asked = crate::newest_rows::asked_otherwise(&cached, &model);
+            let mut said = Vec::new();
+            let mut written = with_edits(s, part, &model, kept.clone(), &asked, &mut said);
+            if written.is_err() && !asked.is_empty() {
+                // their queries do not run here: the rows shown are written, and said to be older
+                said.clear();
+                written = with_edits(s, part, &model, kept, &[], &mut said);
+                let names: Vec<&str> = asked.iter().map(String::as_str).collect();
+                said.push(format!(
+                    "the rows written for {} are older than a parameter or a shared query they are read with: \
+                     refresh the report, then save again",
+                    crate::kept_rows::named(&names)
+                ));
+            }
+            if written.is_ok() {
+                warnings.extend(said);
+            }
+            written.map(Some).map_err(|e| {
                 if e.contains(EXTERNAL) {
                     return format!("{REFRESH_FIRST}neither the last refresh's rows nor .pbi/cache.abf hold a table as it is defined now, and {e}");
                 }
@@ -1215,6 +1271,7 @@ fn with_edits(
     part: &bicraft_opc::Part,
     model: &SemanticModel,
     kept: Option<std::sync::Arc<crate::kept_rows::Kept>>,
+    asked: &[String],
     warnings: &mut Vec<String>,
 ) -> Result<Data, String> {
     let left = std::sync::Mutex::new(Vec::new());
@@ -1222,6 +1279,8 @@ fn with_edits(
         pool: Some(s.preview.memory_pool()),
         kept: kept.clone(),
         left: Some(&left),
+        asked: asked.to_vec(),
+        told: s.writing.clone(),
         ..crate::pbix_struct::Load::files(s.data_root.as_deref())
     };
     let bytes = crate::pbix_struct::written_part(part, model, &ld).map_err(|e| {
@@ -1386,7 +1445,7 @@ fn check_file_target(path: &Path, overwrite: bool) -> Result<(), String> {
 /// Writes the package to a temporary sibling, reads that file back as `file.open` does, then gives it its
 /// name: the package is let go of once it is written, and a large `DataModel` stays in the file, so that it
 /// is held once, until it is written.
-fn write_package(path: &Path, package: bicraft_opc::Package) -> Result<Written, String> {
+fn write_package(path: &Path, mut package: bicraft_opc::Package) -> Result<Written, String> {
     let unsaved = |e: &std::io::Error| {
         format!(
             "{}: {}; nothing was saved",
@@ -1405,15 +1464,10 @@ fn write_package(path: &Path, package: bicraft_opc::Package) -> Result<Written, 
         bicraft_env::files::replace(path, &bytes).map_err(|e| unsaved(&e))?;
         return Ok(written);
     }
-    let r = bicraft_env::files::Replacement::begin(path).map_err(|e| unsaved(&e))?;
-    let file = r.file().map_err(|e| unsaved(&e))?;
-    package
-        .write(std::io::BufWriter::new(file))
-        .map_err(|e| match e {
-            bicraft_opc::Error::Io(e) => unsaved(&e),
-            e => e.to_string(),
-        })
-        .and_then(|out| out.into_inner().map(drop).map_err(|e| unsaved(&e.into_error())))?;
+    let r = crate::save::written_beside(path, &mut package).map_err(|e| match e {
+        bicraft_opc::Error::Io(e) => unsaved(&e),
+        e => e.to_string(),
+    })?;
     drop(package);
     let mut written = read_written(path, open_written(r.temp_path()))?;
     r.commit(None).map_err(|e| unsaved(&e))?;

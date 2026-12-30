@@ -577,6 +577,11 @@ fn chain(seed: u64) -> Result<(), String> {
         if done["warnings"].to_string().contains("memberId") {
             without_member_ids(&mut before.model);
         }
+        // (said too: without it, Power BI Desktop drops the tables of Power Query at the first refresh)
+        let version = "defaultPowerBIDataSourceVersion";
+        if done["warnings"].to_string().contains(version) {
+            before.model.extra.insert(version.into(), json!("powerBI_V3"));
+        }
         if !again {
             path = PathBuf::from(p["path"].as_str().unwrap_or_default());
         }
