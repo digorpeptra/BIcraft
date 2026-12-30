@@ -157,6 +157,22 @@ impl Dict {
             .map(Cow::into_owned)
     }
 
+    /// The text of `code`, where it is when it can be; `None`: another value.
+    pub(super) fn text(&self, code: u32) -> Option<Cow<'_, str>> {
+        let place = match self {
+            Dict::Own(v, ..) => return v.text(code as usize),
+            Dict::Model(_, d, _) => d.values.text_in_place(code as usize),
+        };
+        match place {
+            Some(t) => Some(Cow::Borrowed(t)),
+            None => match self.get(code) {
+                Cow::Borrowed(V::Text(t)) => Some(Cow::Borrowed(t)),
+                Cow::Owned(V::Text(t)) => Some(Cow::Owned(t)),
+                _ => None,
+            },
+        }
+    }
+
     pub(super) fn get(&self, code: u32) -> Cow<'_, V> {
         match self {
             Dict::Own(v, ..) => v.get(code as usize),
@@ -1279,6 +1295,22 @@ fn numbered_by(n: usize, parts: &[(Arc<Vec<u32>>, u64)], card: u64) -> Groups {
             .iter()
             .fold(0u64, |k, (v, c)| k.wrapping_mul(*c).wrapping_add(digit(v, i))),
     };
+    // (numbers that rise from row to row: each is a group of its own, as a column of a value a row has them)
+    let rising = |t: usize| {
+        let from = t.saturating_mul(TASK.get());
+        let to = from.saturating_add(TASK.get()).min(n);
+        (from.max(1)..to).all(|i| key(i.saturating_sub(1)) < key(i))
+    };
+    if n > 1
+        && rising(0)
+        && pool::map(n.div_ceil(TASK.get()), rising).is_some_and(|all| all.into_iter().all(|one| one))
+    {
+        let each = || pool::table(n, |i| u32::try_from(i).unwrap_or(u32::MAX));
+        return Groups {
+            of: each(),
+            first: each(),
+        };
+    }
     let room = u64::try_from(room_for(n)).unwrap_or(u64::MAX);
     match usize::try_from(card) {
         Ok(size) if card <= room => counted_out(n, size, key),

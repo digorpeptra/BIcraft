@@ -928,7 +928,7 @@ impl Pieces {
         rows: Range<usize>,
         (caps, (reads, buffers)): (&Caps, Buffers<'_>),
         budget: &mut Budget,
-        (coded, marked): (bool, Option<(crate::typed::Marks, bool)>),
+        (coded, marked, few): (bool, Option<(crate::typed::Marks, bool)>, Option<crate::Few>),
     ) -> Result<crate::typed::ColumnValues> {
         let first = self.pages.partition_point(|p| p.rows.end <= rows.start);
         let after = self.pages.partition_point(|p| p.rows.start < rows.end);
@@ -955,6 +955,9 @@ impl Pieces {
         let mut target = crate::typed::AsTyped::new(leaf, rows.len(), coded);
         if let Some((marked, several)) = marked {
             target.mark_texts(marked, several);
+        }
+        if let Some(few) = few {
+            target.keep_few(few, rows.len());
         }
         if let Some(dict) = self
             .dict
@@ -996,6 +999,8 @@ impl Pieces {
             let wanted = rows.end.saturating_sub(page.rows.start).min(n);
             let (page_of, of) = ((&page.header, body.unwrap_or_default()), (self.codec, leaf));
             let ready = ready.take();
+            // (only the first page may start before the rows)
+            target.pass(rows.start.saturating_sub(page.rows.start));
             spare = data_page(
                 page_of,
                 ready,
@@ -1016,8 +1021,7 @@ impl Pieces {
             {
                 *page = Some(std::mem::replace(&mut spare, buffers.take()));
             }
-            // (only the first page may start before the rows)
-            let before = rows.start.saturating_sub(page.rows.start);
+            let before = target.still_ahead();
             if before > 0 {
                 target.skip(before, budget);
             }

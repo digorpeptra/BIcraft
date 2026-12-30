@@ -13,7 +13,7 @@ use super::table::{
     value_text_as, whole, widest,
 };
 use super::{
-    Out, PAD, fit, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, outlined, own_format,
+    Out, PAD, fit, line, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, outlined, own_format,
     rows_of, text, text_in,
 };
 use crate::data::{Ctx, Dataset};
@@ -92,7 +92,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // the texts: the value's card (its size -1 when not set), the labels, the cards' names
     let tl = text_in(input, "labels", -1.0, k.label);
     let values = tl.shown(true);
-    let lt = opts_of(o, "label", k.name, k.text);
+    let lt = opts_of(o, "label", if k.staged() { k.tick } else { k.name }, k.text);
     let mut labels = opt_bool(o, "labelShow", true);
     let above = opt_enum(o, "labelPosition", &["below", "above"], "below") == "above";
     let ct = opts_of(o, "cardTitle", k.name + 1.0, k.label);
@@ -101,13 +101,34 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let fill = if tint.is_empty() { &k.surface } else { &tint };
     let gap = opt_num(o, "cardGap", 0.0, 40.0, GAP);
     let margin = opt_num(o, "cardPadding", 0.0, 60.0, PAD);
-    let strip = opt_bool(o, "accentShow", false).then(|| opt_color(o, "accentColor", &k.color(0)));
+    // for a presentation: a card's name on a band of the colour, a bar of it beside one without a name
+    let banded = k.staged() && cats && !opt_bool(o, "accentShow", false);
+    let strip =
+        opt_bool(o, "accentShow", k.staged() && !cats).then(|| opt_color(o, "accentColor", &k.color(0)));
     let back = if n <= 1 { k.card_of(w, h) } else { None };
     let backed = back.is_some();
     if let Some(p) = back {
         out.prims.push(outlined(filled(p, fill, 1.0), o, &k));
     }
     let top = heading(&mut out, &k, o, align, w);
+    // the cards as a ranking: a row each, from the first to the last
+    let ranked = opt_bool(o, "rankShow", false);
+    if ranked && cats {
+        let texts = super::ranking::Texts {
+            values: &tl,
+            names: &ct,
+            labels: &lt,
+            labelled: labels,
+        };
+        let field = names.first().map_or("", String::as_str);
+        super::ranking::layout(&mut out, &k, input, o, &rows, field, &texts, (w, h, top));
+        return out;
+    }
+    let h = if ranked {
+        h - super::ranking::no_category(&mut out, &k, input, w, h)
+    } else {
+        h
+    };
     // the cards' shadow stays inside the visual
     let room = h - top - if n > 1 && k.card && k.shadow { 4.0 } else { 0.0 };
     if n == 0 || room < 12.0 {
@@ -115,7 +136,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     let ls = lt.set.size;
     let own = tl.set.size.max(0.0);
-    let title_h = if cats { ct.set.size + 6.0 } else { 0.0 };
+    let title_h = if cats {
+        ct.set.size + if banded { 8.0 } else { 6.0 }
+    } else {
+        0.0
+    };
     let per_line = |cw: f64| count(((cw - 2.0 * margin + GAP) / (FIELD_W + GAP)).floor(), nf);
     // the least height of a card `cw` wide
     let need = |cw: f64| {
@@ -196,14 +221,20 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         pad
     };
     let fw = (cw - side - pad - GAP * (per as f64 - 1.0)) / per as f64;
-    let line_h = (ch - 2.0 * pad - title_h - GAP * (lines - 1.0)) / lines;
+    // (a name's band stands at the card's edge)
+    let line_h = (ch - pad * if banded { 1.5 } else { 2.0 } - title_h - GAP * (lines - 1.0)) / lines;
     labels = labels && (!values || line_h >= (if own > 0.0 { own } else { 10.0 }) + ls + 4.0);
     let mut vs = own;
     if own <= 0.0 {
         let long = widest(drawn.iter().flat_map(|d| d.texts.iter())) as f64;
-        vs = ((line_h - if labels { ls + 4.0 } else { 0.0 }) * 0.8)
-            .min(fw * 0.3)
-            .min(if n == 1 { 60.0 } else { 32.0 });
+        vs = ((line_h - if labels { ls + 4.0 } else { 0.0 }) * if k.staged() { 0.95 } else { 0.8 })
+            .min(fw * if k.staged() { 0.36 } else { 0.3 })
+            .min(match (n == 1, k.staged()) {
+                (true, false) => 60.0,
+                (true, true) => 84.0,
+                (false, false) => 32.0,
+                (false, true) => 44.0,
+            });
         vs = vs.min((fw / (long * 0.55) - 0.01).max(9.0)).max(8.0);
     }
     let one = if values { vs } else { 0.0 }
@@ -216,8 +247,30 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let edge = if k.night {
         mix(&k.surface, "#FFFFFF", 0.08)
     } else {
-        "#E9E8E3".to_string()
+        k.since(crate::look::CARD_EDGE, crate::look::EARLIER_EDGE)
+            .to_string()
     };
+    // cards without a card behind them: a light line between two of them
+    let parted = !k.earlier
+        && !k.minimal()
+        && !k.card
+        && !banded
+        && tint.is_empty()
+        && !opt_bool(o, "outlineShow", false);
+    for i in 0..if parted { drawn.len() } else { 0 } {
+        let (col, row) = ((i % c) as f64, (i / c) as f64);
+        let (ox, oy) = (col * (cw + gap), top + row * (ch + gap));
+        if row > 0.0 {
+            let y = oy - gap / 2.0;
+            let x0 = if col > 0.0 { ox - gap } else { pad };
+            let x1 = if i % c + 1 == c { ox + cw - pad } else { ox + cw };
+            out.prims.push(line(x0, y, x1, y, k.grid, 1.0));
+        }
+        if col > 0.0 {
+            let x = ox - gap / 2.0;
+            out.prims.push(line(x, oy + pad, x, oy + ch - pad, k.grid, 1.0));
+        }
+    }
     for (i, d) in drawn.iter().enumerate() {
         let ox = (i % c) as f64 * (cw + gap);
         let oy = top + (i / c) as f64 * (ch + gap);
@@ -238,18 +291,42 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             more.push(out.prims.len());
             out.prims.push(k.accent(ox + 1.0, oy + 1.0, BAR_W, ch - 2.0, c));
         }
-        let mut y = oy + ((ch - block) / 2.0).max(pad);
+        let mut y = if banded {
+            oy
+        } else {
+            oy + ((ch - block) / 2.0).max(pad)
+        };
+        let title_ink = if banded {
+            let ink = opt_color(o, "accentColor", &k.color(0));
+            more.push(out.prims.len());
+            out.prims.push(carded_band(ox, oy, cw, title_h - 2.0, &ink));
+            k.on(&ink, &ink)
+        } else {
+            k.label.to_string()
+        };
         let name = fit(&d.title, ct.set.size, cw - side - pad);
         if !name.is_empty() && inside(y, ct.set.size) {
             let (x, a) = anchored(align, ox + side, ox + cw - pad);
             let size = ct.set.size;
             more.push(out.prims.len());
             out.prims.push(dressed(
-                text_w(x, y + size / 2.0, name, size, k.label, a, 0.0, 600),
+                text_w(
+                    x,
+                    y + if banded { (title_h - 2.0) / 2.0 } else { size / 2.0 },
+                    name,
+                    size,
+                    &title_ink,
+                    a,
+                    0.0,
+                    600,
+                ),
                 &ct,
             ));
         }
         y += title_h;
+        if banded {
+            y += ((oy + ch - y - (block - title_h)) / 2.0).max(0.0);
+        }
         for (f, (j, s)) in d.fields.iter().zip(&d.texts).enumerate() {
             let x0 = ox + side + (f % per) as f64 * (fw + GAP);
             let y0 = y + (f / per) as f64 * (one + GAP);
@@ -304,6 +381,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     out
 }
 
+/// The band behind a card's name (`role: band`).
+fn carded_band(x: f64, y: f64, w: f64, h: f64, fill: &str) -> Prim {
+    let mut p = super::rect(x, y, w, h, fill, 1.0);
+    if let Prim::Rect { deco, .. } = &mut p {
+        deco.role = "band";
+    }
+    p
+}
+
 /// What each card selects and shows (`card_visual.ts` `point`): its row; the category's value,
 /// its fields' and the Tooltips well's.
 pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
@@ -318,12 +404,20 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
         .filter_map(|h| {
             let (prim, row) = (at(h, "prim")?, at(h, "row")?);
             let mut tip = tip_line(ds, role_col(ds, "category"), row, ctx);
+            // a ranking's row: its rank and the one before
+            if let Some(rank) = h.get("rank").and_then(Value::as_str) {
+                tip.push((crate::own_hits::word(ctx, "Rank"), rank.to_string()));
+                if let Some(was) = h.get("was").and_then(Value::as_u64) {
+                    tip.push((crate::own_hits::word(ctx, "Previous rank"), was.to_string()));
+                }
+            }
             let one = at(h, "field");
             for (j, c) in values.iter().enumerate() {
                 if one.is_none_or(|f| f == j) {
                     tip.extend(tip_line(ds, Some(*c), row, ctx));
                 }
             }
+            tip.extend(tip_line(ds, role_col(ds, "previous"), row, ctx));
             tip.extend(super::tooltip_lines(ds, row, ctx));
             let mut prims = vec![prim];
             prims.extend(

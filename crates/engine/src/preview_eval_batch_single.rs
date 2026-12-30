@@ -609,7 +609,8 @@ impl Run<'_, '_, '_> {
         }
         self.eng.remove_cols(&mut base.filters, &gone)?;
         let mut after = super::back::Applied::of(f, gone);
-        for cols in &c.selected {
+        let selected = self.taken_back(&c.selected, f);
+        for cols in selected {
             self.eng.groups_back(&mut base, cols.as_ref());
             match cols {
                 None => base.filters.clear(),
@@ -622,7 +623,7 @@ impl Run<'_, '_, '_> {
                 failing.push((c.places.same, Errors::everywhere(e, 1)));
             }
         }
-        for cols in &c.selected {
+        for cols in selected {
             let back = self.back_alone(f)?;
             base.filters.extend(self.eng.kept_on(back, cols.as_ref())?);
         }

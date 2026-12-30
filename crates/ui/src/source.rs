@@ -196,6 +196,8 @@ pub enum Update {
     /// A save or a refresh writes the rows of this table, so many of them; `None`: it puts the file together (a
     /// status-bar message).
     Writing(Option<(String, usize)>),
+    /// An export has drawn so many pages of so many (a status-bar message).
+    Drawing(usize, usize),
     Snapshot(Loaded),
     /// An error to show; the last snapshot stays.
     Error(String),
@@ -262,21 +264,27 @@ pub const SNAPSHOT_VERSION: u64 = 1;
 /// Wakes the window up (egui's `request_repaint`).
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
-/// The commands one may stop while they run: each gets its own cancel flag when sent.
-const STOPPABLE: &[&str] = &["query.preview"];
+/// The command a newer one replaces: it stops when nobody waits for its answer.
+const REPLACED: &str = "query.preview";
+
+/// Whether one may stop command `id` while it runs: it gets its own cancel flag when sent.
+fn stoppable(id: &str) -> bool {
+    id == REPLACED || crate::stop_ui::LONG.contains(&id)
+}
 /// Flags kept at most (a source that never runs its commands, the oldest dropped).
 const MAX_CALL_FLAGS: usize = 64;
 
-/// The cancel flags of the [`STOPPABLE`] commands sent, by tag (G221): the window raises one to
-/// stop that command only ([`Worker::cancel_call`]), a preview a newer one replaces; a worker that
+/// The cancel flags of the commands sent that may be stopped, by tag (G221): the window raises one to
+/// stop that command only ([`Worker::cancel_call`]), a preview a newer one replaces, a refresh; a worker that
 /// runs the engine on its thread hands it to the session for that command
 /// (`Session::execute_with_cancel`), one that asks a server closes that command's connection, which
 /// stops it there (docs/web-deployment.md); both forget it after ([`CallFlags::done`]).
 #[derive(Clone, Default)]
 pub struct CallFlags(Arc<std::sync::Mutex<Vec<CallFlag>>>);
 
-/// A sent command's tag and its cancel flag.
-type CallFlag = (u64, Arc<AtomicBool>);
+/// A sent command's tag, its cancel flag, and whether it is for nobody once its window has gone: a save
+/// goes on.
+type CallFlag = (u64, Arc<AtomicBool>, bool);
 
 impl CallFlags {
     fn with<R>(&self, f: impl FnOnce(&mut Vec<CallFlag>) -> R) -> R {
@@ -287,18 +295,18 @@ impl CallFlags {
         f(&mut g)
     }
 
-    fn open(&self, tag: u64) {
+    fn open(&self, tag: u64, shown: bool) {
         self.with(|v| {
             if v.len() >= MAX_CALL_FLAGS {
                 v.remove(0);
             }
-            v.push((tag, Arc::new(AtomicBool::new(false))));
+            v.push((tag, Arc::new(AtomicBool::new(false)), shown));
         });
     }
 
     fn raise(&self, tag: u64) {
         self.with(|v| {
-            if let Some((_, f)) = v.iter().find(|(t, _)| *t == tag) {
+            if let Some((_, f, _)) = v.iter().find(|(t, ..)| *t == tag) {
                 f.store(true, Ordering::SeqCst);
             }
         });
@@ -306,17 +314,17 @@ impl CallFlags {
 
     /// Command `tag`'s own cancel flag, when it has one.
     pub fn flag(&self, tag: u64) -> Option<Arc<AtomicBool>> {
-        self.with(|v| v.iter().find(|(t, _)| *t == tag).map(|(_, f)| Arc::clone(f)))
+        self.with(|v| v.iter().find(|(t, ..)| *t == tag).map(|(_, f, _)| Arc::clone(f)))
     }
 
-    /// The commands that may still be stopped.
+    /// The commands not answered yet that are for the window alone.
     fn tags(&self) -> Vec<u64> {
-        self.with(|v| v.iter().map(|(t, _)| *t).collect())
+        self.with(|v| v.iter().filter(|(.., shown)| *shown).map(|(t, ..)| *t).collect())
     }
 
     /// Command `tag` has answered: its flag is forgotten.
     pub fn done(&self, tag: u64) {
-        self.with(|v| v.retain(|(t, _)| *t != tag));
+        self.with(|v| v.retain(|(t, ..)| *t != tag));
     }
 }
 
@@ -457,9 +465,12 @@ impl Worker {
             if id == CANCEL {
                 self.cancel.store(true, Ordering::SeqCst);
             }
-            if STOPPABLE.contains(&id.as_str()) {
-                self.calls.open(*tag);
+            if stoppable(id) {
+                self.calls.open(*tag, id == REPLACED);
             }
+        }
+        if let Request::Export { tag, .. } = &r {
+            self.calls.open(*tag, true);
         }
         match &self.running {
             Running::Driven(d) => d.request(r),
@@ -473,7 +484,7 @@ impl Worker {
         }
     }
 
-    /// Stops command `tag` (one of [`STOPPABLE`]) if it is still waiting or running: it answers
+    /// Stops command `tag` ([`stoppable`]) if it is still waiting or running: it answers
     /// that it was cancelled. A source that cannot stop it runs it to its end.
     pub fn cancel_call(&self, tag: u64) {
         self.calls.raise(tag);
@@ -518,7 +529,7 @@ mod tests {
     }
 
     /// The browser's source has no thread to see a flag raised: it is told, for the command
-    /// stopped only, and for those still running when the tab closes.
+    /// stopped only, and for the previews still running when the tab closes, not for a save.
     #[test]
     fn a_driven_source_is_told_which_command_to_stop() {
         let stopped = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -529,7 +540,13 @@ mod tests {
             file: "f".into(),
         };
         let w = Worker::start(origin, Arc::new(|| {}), &start);
-        for (tag, id) in [(1, "query.preview"), (2, "query.preview"), (3, "model.summary")] {
+        let sent = [
+            (1, "query.preview"),
+            (2, "query.preview"),
+            (3, "model.summary"),
+            (4, "file.save"),
+        ];
+        for (tag, id) in sent {
             w.send(Request::Command {
                 tag,
                 id: id.into(),

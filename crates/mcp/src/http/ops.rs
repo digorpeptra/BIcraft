@@ -236,7 +236,8 @@ pub(super) struct Reopen {
     path: String,
     data_root: Option<String>,
     cache_abf: Option<String>,
-    ui_language: UiLanguage,
+    /// `None`: the session's own (the server's).
+    ui_language: Option<UiLanguage>,
     display_culture: Option<String>,
     as_of: Option<f64>,
 }
@@ -260,7 +261,7 @@ impl Reopen {
             path: relative(root, path)?,
             data_root: session.data_root.as_deref().and_then(|p| relative(root, p)),
             cache_abf: session.cache_abf.as_deref().and_then(|p| relative(root, p)),
-            ui_language: session.ui_language.clone(),
+            ui_language: Some(session.ui_language.clone()),
             display_culture: session.display_culture.clone(),
             as_of: session.as_of,
         })
@@ -310,7 +311,7 @@ impl Reopen {
             path,
             data_root: rel("data_root")?,
             cache_abf: rel("cache_abf")?,
-            ui_language: UiLanguage::default(),
+            ui_language: None,
             display_culture: None,
             as_of: None,
         })
@@ -326,7 +327,9 @@ impl Reopen {
             params["cache_abf"] = Value::String(c.clone());
         }
         let v = session.execute("file.open", &params)?;
-        session.ui_language = self.ui_language;
+        if let Some(language) = self.ui_language {
+            session.ui_language = language;
+        }
         session.display_culture = self.display_culture;
         session.as_of = self.as_of;
         Ok(v)

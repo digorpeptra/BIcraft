@@ -12,6 +12,7 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -27,6 +28,7 @@ use ureq::unversioned::transport::{
 };
 
 use super::{client_config, hint, in_time, narrow_config};
+use crate::deadline;
 use crate::proxy::{self, PASSWORD, Proxy, USER};
 
 /// Longest answer to a `CONNECT` and longest first line of a request (bytes).
@@ -70,10 +72,18 @@ impl Resolver for Lookup {
             // (nobody listens any more once the time is over)
             let _ = tx.send(DefaultResolver::default().resolve(&uri, &config, unlimited));
         })?;
-        match found.recv_timeout(*timeout.after) {
-            Ok(found) => found,
-            Err(RecvTimeoutError::Timeout) => Err(ureq::Error::Timeout(timeout.reason)),
-            Err(RecvTimeoutError::Disconnected) => Err(other("the lookup of the server's name stopped")),
+        let begun = Instant::now();
+        loop {
+            deadline::check()?;
+            let left = timeout.after.saturating_sub(begun.elapsed());
+            match found.recv_timeout(deadline::wait().map_or(left, |w| w.min(left))) {
+                Ok(found) => return found,
+                Err(RecvTimeoutError::Timeout) if begun.elapsed() < *timeout.after => {}
+                Err(RecvTimeoutError::Timeout) => return Err(ureq::Error::Timeout(timeout.reason)),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(other("the lookup of the server's name stopped"));
+                }
+            }
         }
     }
 }
@@ -202,12 +212,79 @@ fn with<'a>(
     }
 }
 
-/// A socket to one of the addresses of `details`.
+/// A socket to one of the addresses of `details`, whose waits end when the command does.
 fn socket(details: &ConnectionDetails) -> Result<Box<dyn Transport>, ureq::Error> {
-    let made: Option<Either<(), _>> = TcpConnector::default().connect(details, None)?;
+    let (uri, config, addrs) = (details.uri.clone(), details.config.clone(), details.addrs.clone());
+    let (request_level, now, timeout) = (details.request_level, details.now, details.timeout);
+    let current_time = Arc::clone(&details.current_time);
+    let run_connector = Arc::clone(&details.run_connector);
+    let register_shutdown = Arc::clone(&details.register_shutdown);
+    let made: Option<Either<(), _>> = deadline::leaving(move || {
+        let details = ConnectionDetails {
+            uri: &uri,
+            addrs,
+            config: &config,
+            request_level,
+            resolver: &DefaultResolver::default(),
+            now,
+            timeout,
+            current_time,
+            run_connector,
+            register_shutdown,
+        };
+        TcpConnector::default().connect(&details, None)
+    })??;
     match made {
-        Some(Either::B(t)) => Ok(Box::new(t)),
+        Some(Either::B(t)) => Ok(Box::new(Looking(Box::new(t)))),
         _ => Err(ureq::Error::ConnectionFailed),
+    }
+}
+
+/// A socket that waits for its server a moment at a time, and looks between them whether the command was
+/// cancelled ([`deadline::wait`]): whatever TLS or proxy is above it waits so too.
+#[derive(Debug)]
+struct Looking(Box<dyn Transport>);
+
+impl Transport for Looking {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        deadline::check()?;
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let begun = Instant::now();
+        loop {
+            deadline::check()?;
+            let mut moment = timeout;
+            let left = match timeout.after.is_not_happening() {
+                true => None,
+                false => Some(timeout.after.saturating_sub(begun.elapsed())),
+            };
+            let Some(wait) = deadline::wait().filter(|w| left.is_none_or(|left| left > *w)) else {
+                // (no more than is left of it)
+                if let Some(left) = left {
+                    moment.after = left.max(Duration::from_millis(1)).into();
+                }
+                return self.0.await_input(moment);
+            };
+            moment.after = wait.into();
+            match self.0.await_input(moment) {
+                Err(ureq::Error::Timeout(_)) => {}
+                r => return r,
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.0.is_tls()
     }
 }
 

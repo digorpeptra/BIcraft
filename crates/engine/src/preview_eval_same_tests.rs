@@ -1059,7 +1059,7 @@ fn numbers_as_rows(ty: &str, values: &[CellValue]) -> Option<Rows> {
                 marks |= bicraft_vertipaq::text_marks(t.as_bytes());
             }
             let held = |row: usize| !matches!(values[row], CellValue::Null);
-            Rows::Texts(TextRows::of_pages(bytes, (ends, marks), (0, 4), values.len(), held).unwrap())
+            Rows::Texts(TextRows::of_pages(bytes.into(), (ends, marks), (0, 4), values.len(), held).unwrap())
         }
         _ => return None,
     })

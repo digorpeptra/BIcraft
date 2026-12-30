@@ -159,7 +159,7 @@ struct Source {
     lang: Lang,
     ended: bool,
     reading: bool,
-    error: Option<String>,
+    message: Option<String>,
     /// The drawing its data points and slicers are read from: its snapshot, its page and the
     /// windows of rows in it.
     drawn: Option<(u64, usize, u64)>,
@@ -176,7 +176,7 @@ impl Source {
             lang: app.lang,
             ended: app.ended,
             reading: app.chrome.reading(),
-            error: app.error.clone(),
+            message: message(app),
             drawn: app.shown.as_ref().map(|(k, _)| (k.seq, k.page, k.rows)),
             refused: app.rows.refusals(),
             places: app.words.clone(),
@@ -193,11 +193,17 @@ impl Source {
             && self.lang == o.lang
             && self.ended == o.ended
             && self.reading == o.reading
-            && self.error == o.error
+            && self.message == o.message
             && self.drawn == o.drawn
             && self.refused == o.refused
             && self.places == o.places
     }
+}
+
+/// The window's message: what went wrong, else what became of a frame's last export.
+fn message(app: &App) -> Option<String> {
+    let said = || crate::reading::frame_said(app).map(str::to_string);
+    app.error.clone().or_else(said)
 }
 
 /// Follows the window: gives its outline each time it changes.
@@ -240,7 +246,7 @@ pub fn outline(app: &App, fonts: &FontBook) -> Outline {
     if !app.chrome.reading() {
         return out;
     }
-    out.message = app.error.clone().unwrap_or_default();
+    out.message = message(app).unwrap_or_default();
     let Some(loaded) = &app.loaded else {
         return out;
     };

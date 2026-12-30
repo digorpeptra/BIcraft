@@ -17,7 +17,12 @@
 //! now stays 1 px inside the edge (R49, [`EDGE_TICKS`]); and the empty visuals, which say why, with
 //! the blank category, which has a name (G534, [`SAID`]); and the cases whose texts lay over one
 //! another or over a mark, which now give way (G1016, [`ROOM`]); and the visuals too small to draw,
-//! which count the rows they leave out (G1065, [`TOO_SMALL`]).
+//! which count the rows they leave out (G1065, [`TOO_SMALL`]); and the calendars, whose scale stands
+//! under their days, and the Venn diagrams, whose circles are larger and their counts clear of the
+//! edges (G1219, [`FAULTS`]); and the cases with a legend, or with a
+//! text on a fill that the dark ink reads better on (G1212, [`LEGENDS`]); and the organization charts
+//! whose long names are whole (G1214, [`NAMES`]). A report that holds an earlier version keeps what it had
+//! (`look_earlier_tests.rs`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -119,6 +124,59 @@ const ROOM: &[&str] = &[
     "spec/time_legend",
 ];
 
+/// Organization charts with a name too long for its box: it is on two lines, or its box is wider,
+/// where it was cut, under every preset (G1214, 2026-12-30).
+const NAMES: &[&str] = &[
+    "chart_pack/org_basic",
+    "chart_pack/org_dates",
+    "chart_pack/org_wide",
+];
+
+/// Calendars whose scale stands just under their days, and Venn diagrams with larger circles beside
+/// their legend and counts clear of the edges, under every preset (G1219, 2026-12-30).
+const FAULTS: &[&str] = &[
+    "chart_pack/calendar_months",
+    "chart_pack/calendar_months_span",
+    "chart_pack/calendar_sunday_fr",
+    "chart_pack/calendar_two_years_fr",
+    "chart_pack/calendar_year",
+    "chart_pack/look_calendar_bold",
+    "chart_pack/look_venn_bold",
+    "chart_pack/venn_proportional",
+    "chart_pack/venn_proportional_apart",
+    "chart_pack/venn_proportional_inside",
+    "chart_pack/venn_three",
+    "chart_pack/venn_two",
+];
+
+/// Cases whose legend stands 11 px from what follows it, its swatches in the shape of their marks, and
+/// cases whose dark text on a fill is black, under every preset (version 2.0.0.0, G1212, 2026-12-30).
+const LEGENDS: &[&str] = &[
+    "bvis/dumbbell_dates",
+    "bvis/dumbbell_plain",
+    "chart_pack/calendar_months",
+    "chart_pack/calendar_months_span",
+    "chart_pack/calendar_two_years_fr",
+    "chart_pack/look_calendar_bold",
+    "chart_pack/look_mekko_theme",
+    "chart_pack/look_venn_bold",
+    "chart_pack/mekko_basic",
+    "chart_pack/mekko_no_legend",
+    "chart_pack/mekko_sorted_axis",
+    "chart_pack/venn_dates",
+    "chart_pack/venn_no_counts",
+    "chart_pack/venn_one",
+    "chart_pack/venn_proportional",
+    "chart_pack/venn_proportional_apart",
+    "chart_pack/venn_proportional_inside",
+    "chart_pack/venn_three",
+    "chart_pack/venn_two",
+    "spec/combo",
+    "spec/legend_dates_fr",
+    "spec/line_gap",
+    "spec/time_dates_fr",
+];
+
 /// FNV-1a, 64 bits, of the layout's JSON text.
 fn fnv(s: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -149,6 +207,11 @@ fn minimal_hashes() -> BTreeMap<String, String> {
             // since 1.4.9.0 a tree too large to be read is moved under every preset (G109,
             // 2026-12-23); drawn whole, it is what it was
             put(&mut o, "whole", json!(true));
+            // since G1214 a tree left to itself grows across where more names are whole that way;
+            // growing down, it is what it was
+            if o.get("leftToRight").is_none() {
+                put(&mut o, "treeDirection", json!("down"));
+            }
         }
         put(&mut input, "options", o);
         let got = chart_pack::layout(kind, &input, w, h).json();
@@ -213,8 +276,11 @@ fn minimal_draws_what_it_drew_before() {
                     || BULLET_BANDS.contains(&name.as_str())
                     || SAID.contains(&name.as_str())
                     || ROOM.contains(&name.as_str())
+                    || NAMES.contains(&name.as_str())
+                    || FAULTS.contains(&name.as_str())
                     || TOO_SMALL.contains(&name.as_str())
-                    || EDGE_TICKS.contains(&name.as_str()) =>
+                    || EDGE_TICKS.contains(&name.as_str())
+                    || LEGENDS.contains(&name.as_str()) =>
             {
                 assert_ne!(
                     w, hash,

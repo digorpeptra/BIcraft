@@ -382,6 +382,22 @@ fn the_options_of_the_card_the_slicer_and_the_matrix_reach_their_drawing() {
     assert!(errors.is_empty(), "{}", errors.join("; "));
 }
 
+/// A list closes up, and buttons take more columns, rather than scroll when everything can fit;
+/// with too many items, or a padding set, they scroll.
+#[test]
+fn a_slicer_scrolls_only_when_its_items_cannot_fit() {
+    let scrolls = |n: usize, options: Value| {
+        let rows: Vec<Value> = (0..n).map(|i| json!([format!("Item {i}")])).collect();
+        let out = chart_pack::layout("slicer", &json!({"rows": rows, "options": options}), 300.0, 200.0);
+        let shown = out.hits.iter().filter(|h| h["part"] == "item").count();
+        (!out.scroll.is_empty(), shown)
+    };
+    assert_eq!(scrolls(9, json!({})), (false, 9));
+    assert!(scrolls(9, json!({"itemPadding": 14})).0);
+    assert!(scrolls(30, json!({})).0);
+    assert_eq!(scrolls(16, json!({"slicerMode": "buttons"})), (false, 16));
+}
+
 fn slicer_cases() -> Vec<Case> {
     let items = |n: usize| -> Value { (0..n).map(|i| json!([format!("Item {i}")])).collect() };
     let hebrew = || json!([["الرياض"], ["جدة"], [null], ["תל אביב (12)"], ["جدة"], [LONG]]);
@@ -511,6 +527,89 @@ fn matrix(areas: &[(&str, usize)], years: usize, names: &[&str]) -> Value {
     json!({"body": body, "cols": cols, "names": names, "formats": ["#,0", "0.0"], "rowName": "Area"})
 }
 
+/// `rows` regions over `n` months and their total: some months blank, some regions under zero.
+fn months(rows: usize, n: usize) -> Value {
+    let mut cols: Vec<Value> = (0..n)
+        .map(|m| {
+            let day = format!("2025-{:02}-01T00:00:00", m + 1);
+            json!({"path": [format!("{:02}/2025", m + 1)], "ids": [m], "v": 0, "at": day})
+        })
+        .collect();
+    cols.push(json!({"path": ["Total"], "ids": [1_000_000_000], "v": 0}));
+    let line = |r: usize, total: bool| {
+        let mut cells: Vec<Value> = (0..n)
+            .map(|m| match (r * 5 + m) % 7 {
+                3 if r == 1 => Value::Null,
+                k => json!(k * 10 + r),
+            })
+            .collect();
+        cells.push(json!(if r == 2 { -140 } else { 1200 - 90 * r as i64 }));
+        let label = if total {
+            "Total".to_string()
+        } else {
+            format!("Region {}", r + 1)
+        };
+        json!({"depth": 0, "label": label, "state": "", "total": total, "cells": cells})
+    };
+    let mut body: Vec<Value> = (0..rows).map(|r| line(r, false)).collect();
+    body.push(line(rows, true));
+    json!({"body": body, "cols": cols, "names": ["Sales"], "formats": ["#,0"], "rowName": "Region"})
+}
+
+/// The columns share the width there is, from edge to edge; a bar is as long as its value, on one
+/// scale down the column, and stops before the figures; the months are one line for each row, broken
+/// at a blank; the total stands under a stroke.
+#[test]
+fn a_matrix_uses_its_width_and_draws_bars_and_lines() {
+    let w = 480.0;
+    let out = chart_pack::layout(
+        "matrix",
+        &with(
+            months(4, 12),
+            json!({"options": {"barsShow": true, "lineShow": true}}),
+        ),
+        w,
+        260.0,
+    )
+    .json();
+    let prims = out["prims"].as_array().unwrap();
+    let hits = out["hits"].as_array().unwrap();
+    let num = |p: &Value, k: &str| p[k].as_f64().unwrap();
+    let of = |r: u64, part: &str| {
+        let h = hits.iter().find(|h| h["r"] == r && h["part"] == part).unwrap();
+        let with: Vec<&Value> = h["with"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| &prims[i.as_u64().unwrap() as usize])
+            .collect();
+        (&prims[h["prim"].as_u64().unwrap() as usize], with)
+    };
+    let (zone, _) = of(0, "cell");
+    assert!(num(zone, "x") + num(zone, "w") > w - 10.0, "{zone}");
+    let bar = |r: u64| {
+        let (_, with) = of(r, "cell");
+        let (bar, text) = (with[0], with[1]);
+        let figures = text["text"].as_str().unwrap().len() as f64 * num(text, "size") * 0.55;
+        assert!(
+            num(bar, "x") + num(bar, "w") <= num(text, "x") - figures,
+            "{bar} {text}"
+        );
+        (num(bar, "x"), num(bar, "w"))
+    };
+    let (a, b, under) = (bar(0), bar(1), bar(2));
+    assert!((a.1 / b.1 - 1200.0 / 1110.0).abs() < 0.01, "{a:?} {b:?}");
+    assert!(
+        (under.0 + under.1 - a.0).abs() < 0.05,
+        "one under zero ends where the others start"
+    );
+    let paths = |r: u64| of(r, "line").1.iter().filter(|p| p["t"] == "path").count();
+    assert_eq!(paths(0), 1);
+    assert!(paths(1) > 1, "broken at the blank months");
+    let grey = prims.iter().filter(|p| p["role"] == "band").count();
+    assert_eq!(grey, 1, "the headers alone have a ground");
+}
+
 fn matrix_cases() -> Vec<Case> {
     let few = [("North", 2), ("South", 0), ("West", 1)];
     let many = [("North", 12), ("South", 0), ("West", 25), ("East", 4)];
@@ -638,6 +737,66 @@ fn matrix_cases() -> Vec<Case> {
             300.0,
             320.0,
         ),
+        // bars in the cells of a value, some under zero, and a line for each row over its months
+        (
+            "matrix_bars_line",
+            "matrix",
+            with(
+                months(4, 12),
+                json!({"options": {"barsShow": true, "lineShow": true}}),
+            ),
+            480.0,
+            260.0,
+        ),
+        (
+            "matrix_bars_line_rtl_dark",
+            "matrix",
+            with(
+                months(4, 12),
+                json!({"theme": {"colors": ["#8BBAFF"], "background": "#1F1F1F"}, "options": {
+                    "barsShow": true, "barsValue": " sales ", "lineShow": true, "styleDirection": "rtl",
+                    "barsColor": "#5588CC", "barsNegative": "#CC5555", "lineColor": "#55CC88"}}),
+            ),
+            480.0,
+            260.0,
+        ),
+        (
+            "matrix_bars_columns",
+            "matrix",
+            with(
+                matrix(&few, 3, &["Sales", "Margin"]),
+                json!({"options": {"barsShow": true, "barsValue": "Margin", "valueAlign": "start"}}),
+            ),
+            900.0,
+            260.0,
+        ),
+        (
+            "matrix_line_no_date",
+            "matrix",
+            with(
+                matrix(&few, 3, &["Sales"]),
+                json!({"options": {"lineShow": true, "barsShow": true, "barsValue": "Profit"}}),
+            ),
+            620.0,
+            260.0,
+        ),
+        (
+            "matrix_line_one_month",
+            "matrix",
+            with(months(2, 1), json!({"options": {"lineShow": true}})),
+            300.0,
+            200.0,
+        ),
+        (
+            "matrix_line_scrolled",
+            "matrix",
+            with(
+                months(900, 12),
+                json!({"first": 400, "firstAcross": 1, "options": {"lineShow": true, "barsShow": true}}),
+            ),
+            200.0,
+            200.0,
+        ),
         (
             "empty_matrix",
             "matrix",
@@ -660,6 +819,7 @@ pub(crate) fn cases() -> Vec<Case> {
     l.extend(slicer_cases());
     l.extend(matrix_cases());
     l.extend(option_cases());
+    l.extend(crate::story_tests::card_cases());
     l
 }
 
@@ -1082,9 +1242,9 @@ hostile(make("en-US"), dataView(cats, vals));
         "before": "Region 1", "wheeled": "Region 9", "arrow": 1, "end": "Region 40", "home": "Region 1",
         "bar": ["0", "Scroll", true], "own": ["A", "1.5k€", "Sales", "B", "20", "Sales"], "one": ["1,234.5", "Sales"], "none": 0,
         "rtl": [true, "rtl", true], "contrast": "#FFFF00",
-        "cards": [["layout", "Layout"], ["cards", "Cards"], ["outline", "Outline"], ["heading", "Title"], ["cardTitle", "Card titles"], ["labels", "Value"],
+        "cards": [["layout", "Layout"], ["cards", "Cards"], ["ranking", "Ranking"], ["outline", "Outline"], ["heading", "Title"], ["cardTitle", "Card titles"], ["labels", "Value"],
                   ["categoryLabels", "Labels"], ["style", "Style"]],
-        "fr": ["Disposition", "Cartes", "Contour", "Titre", "Titres des cartes", "Valeur", "Étiquettes", "Style"]
+        "fr": ["Disposition", "Cartes", "Classement", "Contour", "Titre", "Titres des cartes", "Valeur", "Étiquettes", "Style"]
     });
     check(&got, &want);
 }
@@ -1241,7 +1401,8 @@ hostile(make("en-US"), view());
         "rtl": [true, "cell|0|North\u{1f}Oslo"], "named": 2, "no_totals": -1, "alone": ["Area", "Sales", "South", "15"], "scrolls": ["vertical", true], "scrolled": true,
         "own": ["1.007", "2.013,0 mixed", "3.020"], "own_tip": "2.013,0 mixed", "contrast": "#FFFF00",
         "cards": [["heading", "Titre"], ["columnHeaders", "En-têtes de colonnes"], ["rowHeaders", "En-têtes de lignes"], ["labels", "Valeurs"],
-                  ["subTotals", "Sous-totaux et totaux"], ["widths", "Largeurs des colonnes"], ["grid", "Grille"], ["style", "Style"]]
+                  ["subTotals", "Sous-totaux et totaux"], ["widths", "Largeurs des colonnes"],
+                  ["bars", "Barres dans les cellules"], ["rowLine", "Une courbe par ligne"], ["grid", "Grille"], ["style", "Style"]]
     });
     check(&got, &want);
 }

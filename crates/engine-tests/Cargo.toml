@@ -55,7 +55,8 @@ bicraft-db2 = { workspace = true, features = ["fake-server"] }
 bicraft-deltasharing = { workspace = true, features = ["fake-server"] }
 bicraft-diff.workspace = true
 bicraft-engine.workspace = true
-bicraft-env.workspace = true
+# a save does not wait for the disk where BICRAFT_TEST_UNSYNCED is set
+bicraft-env = { workspace = true, features = ["unsynced-tests"] }
 bicraft-exasol = { workspace = true, features = ["fake-server"] }
 bicraft-fhir = { workspace = true, features = ["fake-server"] }
 bicraft-hana = { workspace = true, features = ["fake-server"] }
