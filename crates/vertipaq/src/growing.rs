@@ -161,7 +161,7 @@ impl Rows {
     }
 
     /// Keeps the first `rows` rows.
-    fn truncate(&mut self, rows: usize) {
+    pub(crate) fn truncate(&mut self, rows: usize) {
         match self {
             Rows::Int(v, blank) | Rows::Decimal(v, blank) => {
                 v.truncate(rows);
@@ -274,6 +274,11 @@ impl ByChunks<'_> {
         self.rows == 0
     }
 
+    /// How many distinct values there are, the blank one of them, until [`ByChunks::values`] takes them.
+    pub fn distinct_len(&self) -> usize {
+        self.values.distinct_len()
+    }
+
     /// A column that has each distinct value on one row, the blank's first, in the order of the codes.
     pub fn values(&mut self) -> CodedColumn {
         let mut values = std::mem::take(&mut self.values);
@@ -353,6 +358,17 @@ impl GrowingColumn {
         self.later
             .iter()
             .all(|rows| matches!(rows, Later::Texts(..) | Later::Coded(..)))
+    }
+
+    /// Whether some rows wait to be numbered.
+    pub fn has_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// Whether most of its rows have their codes, packed as they came: they are read back in several times longer than those
+    /// left take to be numbered.
+    pub fn is_mostly_numbered(&self) -> bool {
+        self.column.len() > self.len() / 2
     }
 
     /// Rows, those that wait among them.

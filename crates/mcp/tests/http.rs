@@ -552,6 +552,71 @@ fn closing_the_stream_cancels_a_long_query() {
     }
 }
 
+/// It stops what loads rows for hours too, and nothing of it is left; while it runs, its stream says what it does.
+#[test]
+fn closing_the_stream_cancels_a_long_load() {
+    let f = fixture("mcphttp-cancel-load", HttpConfig::default());
+    f.open("a");
+    let m = "let Counts = List.Transform({1..60000}, each List.Count(List.Select({1..60000}, each _ > 0))) in \
+             #table(type table [N = Int64.Type], {{List.Max(Counts)}})";
+    let tables = || {
+        let r = call(
+            f.addr(),
+            "a",
+            "run_command",
+            json!({"command": "model.summary", "params": {}}),
+            false,
+        );
+        assert_eq!(r.status, 200, "{r:?}");
+        r.body
+    };
+    let before = tables();
+    let mut s = TcpStream::connect(f.addr()).unwrap();
+    let args = json!({"command": "table.import", "params": {"name": "Long", "m": m}});
+    s.write_all(&call_bytes("a", "run_command", args, true)).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let begun = std::time::Instant::now();
+    drop(s);
+    // (an edit waits for its turn: it has one once the load has stopped)
+    let add = json!({"command": "table.add", "params": {"name": "Next"}});
+    let r = call(f.addr(), "a", "run_command", add, false);
+    assert_eq!(r.json()["result"]["isError"], false, "{}", r.body);
+    assert!(begun.elapsed() < Duration::from_secs(20), "{:?}", begun.elapsed());
+    let after = tables();
+    assert!(!before.contains("Next") && after.contains("Next"), "{after}");
+    assert!(!after.contains("Long"), "{after}");
+}
+
+/// A stream whose request gave a `progressToken` tells how long the call has run, then its answer.
+#[test]
+fn a_stream_tells_the_progress_of_a_long_call_to_who_asked() {
+    let f = fixture("mcphttp-progress", HttpConfig::default());
+    f.open("a");
+    let ask = |token: Value, query: &str, ms: u64| {
+        let mut meta = meta();
+        meta["progressToken"] = token;
+        let args = json!({"query": query, "timeout_ms": ms});
+        let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "evaluate_dax_query", "arguments": args, "_meta": meta}});
+        let headers = headers("tools/call", Some("evaluate_dax_query"), true);
+        let r = raw(f.addr(), &request_bytes("a", &headers, &body.to_string()));
+        let events = r.body.lines().filter_map(|l| l.strip_prefix("data: "));
+        events
+            .map(|e| serde_json::from_str(e).unwrap())
+            .collect::<Vec<Value>>()
+    };
+    // (its own time limit ends it)
+    let told = ask(json!("tok"), LONG, 2_500);
+    let (last, progress) = told.split_last().unwrap();
+    assert_eq!(last["id"], 7, "{told:?}");
+    assert!(!progress.is_empty(), "{told:?}");
+    for m in progress {
+        assert_eq!(m["method"], "notifications/progress", "{told:?}");
+        assert_eq!(m["params"]["progressToken"], "tok", "{told:?}");
+    }
+    assert_eq!(ask(json!({"a": 1}), LONG, 2_500).len(), 1, "no token");
+}
+
 #[test]
 fn a_full_queue_answers_503() {
     let config = HttpConfig {

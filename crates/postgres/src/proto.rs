@@ -14,6 +14,8 @@ use bicraft_data::connect::{ConnectError, ConnectErrorKind};
 
 /// Protocol version 3.0 (`196608`) of the startup message.
 pub const PROTOCOL_3_0: i32 = 3 << 16;
+/// The request code of `CancelRequest` (Vertica's too).
+pub const CANCEL_REQUEST: i32 = 80_877_102;
 /// The request code of `SSLRequest` (Vertica's too).
 pub const SSL_REQUEST: i32 = 80_877_103;
 
@@ -115,6 +117,15 @@ pub fn vertica_startup(params: &[(&str, &str)]) -> Result<Vec<u8>, ConnectError>
     Ok(out)
 }
 
+/// `CancelRequest` of the connection whose `BackendKeyData` was `key`.
+pub fn cancel_request(key: [u8; 8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..4].copy_from_slice(&16i32.to_be_bytes());
+    out[4..8].copy_from_slice(&CANCEL_REQUEST.to_be_bytes());
+    out[8..].copy_from_slice(&key);
+    out
+}
+
 /// `SSLRequest`.
 pub fn ssl_request() -> [u8; 8] {
     let mut out = [0u8; 8];
@@ -154,7 +165,7 @@ pub fn query(sql: &str) -> Result<Vec<u8>, ConnectError> {
 
 /// A parameter bound to a statement: its type (0: left for the server to infer from where the
 /// parameter stands, as for a quoted constant) and its value in text format (`None`: NULL).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Param {
     pub type_oid: u32,
     pub value: Option<Vec<u8>>,
@@ -410,7 +421,8 @@ pub enum Backend {
         name: String,
         value: String,
     },
-    BackendKeyData,
+    /// The process and the secret key a `CancelRequest` names; `None`: not of this protocol's length.
+    BackendKeyData(Option<[u8; 8]>),
     ReadyForQuery(u8),
     RowDescription(Vec<Field>),
     /// The values of a row (`None`: SQL NULL), in the formats the row description says.
@@ -583,7 +595,7 @@ impl Backend {
                 name: rd.cstr()?,
                 value: rd.cstr()?,
             },
-            b'K' => Backend::BackendKeyData,
+            b'K' => Backend::BackendKeyData(rd.rest().try_into().ok()),
             b'Z' => Backend::ReadyForQuery(rd.u8()?),
             b'T' => {
                 let n = usize::try_from(rd.i16()?).map_err(|_| protocol("a negative column count"))?;

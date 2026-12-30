@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::{App, Tab as View};
 use crate::backstage::{self, Backstage};
+use crate::logo::Logo;
 use crate::model_view::Sel;
 use crate::registry::{self, Kind, Tab as RTab};
 use crate::ribbon::{self, VisualSel};
@@ -810,17 +811,20 @@ fn data_pending(snap: &Value) -> bool {
         return true;
     }
     let pages = snap.pointer("/report/pages").and_then(Value::as_array);
-    pages.into_iter().flatten().any(|p| {
-        let visuals = p.get("visuals").and_then(Value::as_array);
-        visuals.into_iter().flatten().any(|v| {
-            let bound = v
-                .get("fields")
-                .and_then(Value::as_array)
-                .is_some_and(|f| !f.is_empty());
-            (bound && v.get("data").is_none_or(Value::is_null))
-                || v.get("bound_pending").is_some()
-                || crate::last_state::kept(v)
-        })
+    pages.into_iter().flatten().any(page_waits)
+}
+
+/// The same, of a page of a snapshot.
+pub(crate) fn page_waits(page: &Value) -> bool {
+    let visuals = page.get("visuals").and_then(Value::as_array);
+    visuals.into_iter().flatten().any(|v| {
+        let bound = v
+            .get("fields")
+            .and_then(Value::as_array)
+            .is_some_and(|f| !f.is_empty());
+        (bound && v.get("data").is_none_or(Value::is_null))
+            || v.get("bound_pending").is_some()
+            || crate::last_state::kept(v)
     })
 }
 
@@ -837,9 +841,10 @@ fn page_shown(app: &App, name: &str) -> bool {
 
 // --- ui.set ---------------------------------------------------------------------------------
 
-const SET_KEYS: [&str; 9] = [
+const SET_KEYS: [&str; 11] = [
     "doc",
     "theme",
+    "logo",
     "view",
     "backstage",
     "page",
@@ -847,11 +852,12 @@ const SET_KEYS: [&str; 9] = [
     "model",
     "ribbonTab",
     "buildTab",
+    "play",
 ];
 
 /// `ui.set`: applies each key as its click does, in a fixed order. Returns the page asked for
 /// (the reply waits until it is shown).
-fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, String> {
+pub(crate) fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, String> {
     let Some(o) = p.as_object() else {
         return Err("params must be an object".into());
     };
@@ -879,6 +885,13 @@ fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, String> {
             _ => return Err("`theme` is light, dark or high-contrast".into()),
         };
         app.set_theme(b);
+    }
+    if let Some(v) = o.get("logo") {
+        let logo = v.as_str().and_then(Logo::find).ok_or_else(|| {
+            let names = Logo::ALL.map(Logo::name);
+            format!("`logo` is one of {}", names.join(", "))
+        })?;
+        app.set_logo(logo);
     }
     if let Some(v) = o.get("view") {
         let tab = match v.as_str() {
@@ -943,7 +956,7 @@ fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, String> {
             // the selection belongs to the page shown: the rest waits for the new one
             let rest: Map<String, Value> = o
                 .iter()
-                .filter(|(k, _)| ["visual", "model", "ribbonTab", "buildTab"].contains(&k.as_str()))
+                .filter(|(k, _)| ["visual", "model", "ribbonTab", "buildTab", "play"].contains(&k.as_str()))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             return Ok(Some((name, Value::Object(rest))));
@@ -1032,6 +1045,9 @@ fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, String> {
                 );
             }
         }
+    }
+    if let Some(p) = o.get("play") {
+        crate::play::set(app, p)?;
     }
     Ok(wait_page.map(|p| (p, json!({}))))
 }
@@ -1265,6 +1281,7 @@ pub fn inspect(app: &App, ctx: &egui::Context) -> Value {
         "shell": if app.caps().open_files { "desktop" } else { "browser" },
         "lang": app.lang.tag(),
         "theme": app.prefs.theme.name(),
+        "logo": app.prefs.logo.name(),
         "window": {"width": rect.width(), "height": rect.height(), "pixelsPerPoint": ctx.pixels_per_point()},
         "view": app.tab.name(),
         "ribbonTab": tab_name(app.ribbon_tab),
@@ -1278,6 +1295,7 @@ pub fn inspect(app: &App, ctx: &egui::Context) -> Value {
         "dirty": snap.and_then(|s| s.get("dirty")).cloned(),
         "pages": pages.iter().map(|(n, l, h)| json!({"name": n, "label": l, "hidden": h})).collect::<Vec<_>>(),
         "page": pages.get(app.active_page()).map(|p| p.0.clone()),
+        "pageAt": app.placed.map(|p| json!({"x": p.rect.min.x, "y": p.rect.min.y, "zoom": p.zoom})),
         "visual": app.cmd.visual.as_ref().map(|v| json!({"page": v.page, "visual": v.visual})),
         "model": model_sel,
         "palette": app.palette.as_ref().map(|p| json!({
@@ -1292,6 +1310,7 @@ pub fn inspect(app: &App, ctx: &egui::Context) -> Value {
         })),
         "confirm": app.confirm.is_some(),
         "popup": app.popup.is_some(),
+        "play": crate::play::inspect(app),
         "access": app.access,
         "error": app.error,
         "status": app.status,

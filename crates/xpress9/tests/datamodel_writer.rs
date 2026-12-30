@@ -6,14 +6,15 @@
 mod blocks;
 mod common;
 
+use bicraft_env::deadline::Ends;
 use bicraft_xpress9::datamodel::{
-    BANNER_SIZE, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, MultiThreadedHeader, SINGLE_THREADED_BANNER_TEXT,
-    compress_with_plan, single_threaded_banner,
+    BANNER_SIZE, DEFAULT_CHUNK_SIZE, FINE_CHUNK_SIZE, MAX_CHUNK_SIZE, MultiThreadedHeader,
+    SINGLE_THREADED_BANNER_TEXT, compress_with_plan, single_threaded_banner,
 };
 use bicraft_xpress9::{
-    CompressionMode, Encoder, EncoderParams, Error, FramingPlan, Layout, NewBackup, RangedDataModel,
-    compress_datamodel, decompress_datamodel, decompress_datamodel_reference, inspect_datamodel,
-    recompress_datamodel,
+    CompressionMode, Encoder, EncoderParams, Error, FramingPlan, Layout, NewBackup, PartReader, PartSource,
+    RangedDataModel, compress_datamodel, decompress_datamodel, decompress_datamodel_reference,
+    inspect_datamodel, recompress_datamodel,
 };
 use common::{generate, manifest, read_vector, synthetic_banner};
 
@@ -264,6 +265,7 @@ fn exact_mode_matches_the_c_oracle() {
         chunk_size: v.chunk,
         mode: CompressionMode::Exact,
         threads: 0,
+        fine: None,
     };
     let ours = compress_with_plan(&input, &plan).unwrap();
     let expected = read_vector(&v);
@@ -463,11 +465,12 @@ fn same_ranges(old: &[u8], new: &[u8]) -> Vec<std::ops::Range<usize>> {
 fn recompressed(part: &[u8], old: &[u8], new: &[u8]) -> (Vec<u8>, (usize, usize)) {
     let info = inspect_datamodel(part).unwrap();
     let same = same_ranges(old, new);
-    let whole = recompress_datamodel(&part, &info, NewBackup::Whole(new), &same, None).unwrap();
+    let whole =
+        recompress_datamodel(&part, &info, NewBackup::Whole(new), &same, None, &Ends::default()).unwrap();
     let read = |r: std::ops::Range<usize>| Ok(new[r].to_vec());
     let ranged = NewBackup::Ranges(new.len(), &read);
     assert_eq!(
-        recompress_datamodel(&part, &info, ranged, &same, None).unwrap(),
+        recompress_datamodel(&part, &info, ranged, &same, None, &Ends::default()).unwrap(),
         whole
     );
     // what is said to be read no more is not
@@ -485,7 +488,7 @@ fn recompressed(part: &[u8], old: &[u8], new: &[u8]) -> (Vec<u8>, (usize, usize)
         done: &done,
     };
     assert_eq!(
-        recompress_datamodel(&part, &info, once, &same, None).unwrap(),
+        recompress_datamodel(&part, &info, once, &same, None, &Ends::default()).unwrap(),
         whole
     );
     // (the last chunk is said to be written too, but for the window before what would follow)
@@ -539,6 +542,213 @@ fn a_new_version_copies_what_did_not_change() {
                 "{what}: {copied} of {chunks}"
             ),
         }
+    }
+}
+
+/// The chunks that hold bytes of the fine ranges are cut, and no others; a new version copies those that did not change. A
+/// part written without them keeps its own chunks where nothing changed, and has the fine ones of the new bytes.
+#[test]
+fn fine_ranges_are_cut_so_again_and_copied() {
+    let old = generate("mixed", 15_000_000, 46);
+    let fine = vec![6_000_000..9_000_000, 2_100_000..2_100_001];
+    let sizes = |part: &[u8]| -> Vec<usize> {
+        let chunks = inspect_datamodel(part).unwrap().chunks;
+        chunks.iter().map(|c| c.uncompressed_size as usize).collect()
+    };
+    let plan = FramingPlan::new(None);
+    let part = compress_with_plan(&old, &plan.clone().with_fine(Some(fine.clone()))).unwrap();
+    check_round_trip(&part, &old);
+    assert_eq!(decompress_datamodel_reference(&part, old.len()).unwrap(), old);
+    let (big, cut) = (DEFAULT_CHUNK_SIZE, vec![FINE_CHUNK_SIZE; 8]);
+    let as_cut = [vec![big], cut.clone(), cut.repeat(3), vec![big, big]].concat();
+    assert_eq!(sizes(&part)[..as_cut.len()], as_cut);
+    let info = inspect_datamodel(&part).unwrap();
+    assert_eq!(FramingPlan::new(Some(&info)).chunk_size, DEFAULT_CHUNK_SIZE);
+
+    let mut new = old.clone();
+    new[14_900_000] ^= 1;
+    let same = same_ranges(&old, &new);
+    let again = |part: &[u8], fine: &[std::ops::Range<usize>]| {
+        let info = inspect_datamodel(part).unwrap();
+        recompress_datamodel(
+            &part,
+            &info,
+            NewBackup::Whole(&new),
+            &same,
+            Some(fine.to_vec()),
+            &Ends::default(),
+        )
+        .unwrap()
+    };
+    let (next, (copied, chunks)) = again(&part, &fine);
+    assert!(next == compress_with_plan(&new, &plan.clone().with_fine(Some(fine.clone()))).unwrap());
+    assert_eq!(copied, chunks - 1);
+
+    let whole = compress_with_plan(&old, &plan).unwrap();
+    let (next, (copied, _)) = again(
+        &whole,
+        &[fine[0].clone(), fine[1].clone(), 14_800_000..14_950_000],
+    );
+    assert_eq!(copied, 7);
+    assert_eq!(sizes(&next)[..8], [vec![big; 7], vec![FINE_CHUNK_SIZE]].concat());
+    check_round_trip(&next, &new);
+}
+
+/// Counts the reads of a part.
+struct Counted<'a>(&'a [u8], &'a std::sync::atomic::AtomicUsize);
+struct CountedReader<'a>(&'a [u8], &'a std::sync::atomic::AtomicUsize);
+
+impl PartSource for Counted<'_> {
+    fn size(&self) -> usize {
+        self.0.len()
+    }
+
+    fn reader(&self) -> Result<Box<dyn PartReader + '_>, Error> {
+        Ok(Box::new(CountedReader(self.0, self.1)))
+    }
+}
+
+impl PartReader for CountedReader<'_> {
+    fn read(&self, at: usize, buf: &mut [u8]) -> Result<(), Error> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.read(at, buf)
+    }
+}
+
+/// A part of several groups is opened by a few reads whatever its chunks, gives every range right, and so does a new version
+/// whose chunks were copied from it. One whose lengths are damaged gives no other bytes.
+#[test]
+fn a_part_that_says_its_lengths_is_listed_where_it_is_read() {
+    let n = 70_000_000;
+    let piece = generate("random", 1_048_576 + 12_345, 47);
+    let old: Vec<u8> = piece.iter().copied().cycle().take(n).collect();
+    let fine = vec![0..3_000_000, 33_000_000..45_000_000, n - 2_000_000..n];
+    let plan = FramingPlan::new(None).with_fine(Some(fine.clone()));
+    let part = compress_with_plan(&old, &plan).unwrap();
+    let mut new = old.clone();
+    new[40_000_000] ^= 1;
+    let same = same_ranges(&old, &new);
+    let info = inspect_datamodel(&part).unwrap();
+    let next = recompress_datamodel(
+        &part.as_slice(),
+        &info,
+        NewBackup::Whole(&new),
+        &same,
+        Some(fine),
+        &Ends::default(),
+    );
+    let next = next.unwrap().0;
+    assert!(next == compress_with_plan(&new, &plan).unwrap());
+    assert_eq!(decompress_datamodel_reference(&next, n).unwrap(), new);
+
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let read = || reads.load(std::sync::atomic::Ordering::Relaxed);
+    let ranged = RangedDataModel::new(Counted(&next, &reads)).unwrap();
+    assert_eq!(ranged.len(), n);
+    assert!(
+        read() * 2 < info.chunks.len(),
+        "{} reads of {} chunks",
+        read(),
+        info.chunks.len()
+    );
+    let mut from = 1usize;
+    for round in 0..60 {
+        from = from
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695);
+        let at = from % n;
+        let r = at..(at + [3, 70_000, 5_000_000][round % 3]).min(n);
+        assert!(ranged.read(r.clone()).unwrap() == new[r.clone()], "{r:?}");
+    }
+    assert!(ranged.read(0..n).unwrap() == new && ranged.said_right());
+
+    let info = inspect_datamodel(&next).unwrap();
+    for (i, c) in info.chunks.iter().enumerate().step_by(7) {
+        for bit in (i % 9..101).step_by(9) {
+            let mut bad = next.clone();
+            bad[c.offset + 8 + 32 + bit / 8] ^= 1 << (bit % 8);
+            let at = 39_900_000..40_100_000;
+            if let Ok(ranged) = RangedDataModel::new(bad.as_slice())
+                && ranged.len() == n
+                && let Ok(read) = ranged.read(at.clone())
+            {
+                assert!(read == new[at], "bit {bit} of the chunk at {}", c.offset);
+            }
+        }
+    }
+}
+
+/// Bytes alike 2^20 further: the distance a chunk starts with that a length then changes. The encoder may take a match there,
+/// and the chunk says no length then.
+#[test]
+fn a_chunk_whose_matches_are_at_its_first_distances_reads_back() {
+    let plan = FramingPlan::new(None).with_fine(Some(Vec::new()));
+    let piece = generate("random", 1 << 20, 48);
+    let input: Vec<u8> = piece.iter().copied().cycle().take(5_000_000).collect();
+    let part = compress_with_plan(&input, &plan).unwrap();
+    check_round_trip(&part, &input);
+    assert_eq!(decompress_datamodel_reference(&part, input.len()).unwrap(), input);
+    let ranged = RangedDataModel::new(part.as_slice()).unwrap();
+    assert!(ranged.read(0..input.len()).unwrap() == input && ranged.said_right());
+
+    // over 32 MiB, every length is said all the same: the part is not listed whole
+    let input: Vec<u8> = piece.iter().copied().cycle().take(70_000_000).collect();
+    let part = compress_with_plan(&input, &plan).unwrap();
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let ranged = RangedDataModel::new(Counted(&part, &reads)).unwrap();
+    let chunks = inspect_datamodel(&part).unwrap().chunks.len();
+    assert!(reads.load(std::sync::atomic::Ordering::Relaxed) * 2 < chunks);
+    assert!(ranged.read(0..input.len()).unwrap() == input && ranged.said_right());
+}
+
+/// A part whose blocks say a checksum and no length, as versions up to 0.16 wrote them, saved again by one that says
+/// lengths: what is copied decodes to the same bytes and still says its checksum. Bytes that come again 2^20 further have
+/// matches at the very distances whose bits change.
+#[test]
+fn a_part_of_before_takes_lengths_or_stays_as_it_was() {
+    let piece = generate("random", 1 << 20, 49);
+    let alike: Vec<u8> = piece.iter().copied().cycle().take(5_000_000).collect();
+    let zeros = vec![0u8; 5_000_000];
+    for old in [alike, zeros, generate("mixed", 40_000_000, 50)] {
+        let part = compress_datamodel(&old, None).unwrap();
+        let mut new = old.clone();
+        *new.last_mut().unwrap() ^= 1;
+        let same = same_ranges(&old, &new);
+        let info = inspect_datamodel(&part).unwrap();
+        let small = Some(Vec::new());
+        let (next, (copied, _)) = recompress_datamodel(
+            &part,
+            &info,
+            NewBackup::Whole(&new),
+            &same,
+            small,
+            &Ends::default(),
+        )
+        .unwrap();
+        assert!(copied > 0);
+        assert!(decompress_datamodel(&next, new.len()).unwrap() == new);
+        assert!(decompress_datamodel_reference(&next, new.len()).unwrap() == new);
+        let ranged = RangedDataModel::new(next.as_slice()).unwrap();
+        assert!(ranged.read(0..new.len()).unwrap() == new && ranged.said_right());
+    }
+}
+
+/// By default a part is written as Power BI Desktop was seen to open it, whatever the one stored: a new version of a part
+/// that has small chunks and lengths is the one written from the whole, and nothing of these is left in it.
+#[test]
+fn a_part_with_small_chunks_saved_by_default_is_as_before() {
+    for len in [5_000_000, 40_000_000] {
+        let old = generate("mixed", len, 51);
+        let small = FramingPlan::new(None).with_fine(Some(vec![2_500_000..2_600_000, 0..0]));
+        let part = compress_with_plan(&old, &small).unwrap();
+        let mut new = old.clone();
+        *new.last_mut().unwrap() ^= 1;
+        let (next, _) = recompressed(&part, &old, &new);
+        assert!(next == compress_datamodel(&new, None).unwrap());
+        let chunks = inspect_datamodel(&next).unwrap().chunks;
+        let whole =
+            |c: &bicraft_xpress9::datamodel::ChunkInfo| c.uncompressed_size as usize == DEFAULT_CHUNK_SIZE;
+        assert!(chunks.iter().rev().skip(1).all(whole));
     }
 }
 
@@ -613,7 +823,9 @@ fn a_stored_part_that_changed_is_an_error() {
     let part = compress_with_plan(&old, &plan).unwrap();
     let info = inspect_datamodel(&part).unwrap();
     let all = same_ranges(&old, &old);
-    let again = |part: &[u8]| recompress_datamodel(&part, &info, NewBackup::Whole(&old), &all, None);
+    let again = |part: &[u8]| {
+        recompress_datamodel(&part, &info, NewBackup::Whole(&old), &all, None, &Ends::default())
+    };
     assert_eq!(again(&part).unwrap().0, part);
     let at = info.chunks[4].offset;
     for place in [at, at + 5, at + 8 + 20] {

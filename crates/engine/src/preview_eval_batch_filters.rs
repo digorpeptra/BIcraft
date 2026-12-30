@@ -58,7 +58,7 @@ pub(in super::super) fn way_hits() -> [usize; 6] {
 }
 
 /// The conditions on rows that `x` is made of: those of an `&&` one by one.
-fn each_of<'x>(x: &'x X, out: &mut Vec<&'x X>, depth: usize) {
+pub(super) fn each_of<'x>(x: &'x X, out: &mut Vec<&'x X>, depth: usize) {
     match (x, depth < MAX_DEPTH) {
         (X::Both(true, xs), true) => xs.iter().for_each(|x| each_of(x, out, depth.saturating_add(1))),
         _ => out.push(x),
@@ -417,7 +417,7 @@ impl Run<'_, '_, '_> {
     }
 
     /// Whether `x` reads, of what is around the rows `own`, nothing that tells the rows of `f` apart.
-    fn of_member_alone(&mut self, x: &X, own: Rows, f: &Rc<Frame>) -> Out<bool> {
+    pub(super) fn of_member_alone(&mut self, x: &X, own: Rows, f: &Rc<Frame>) -> Out<bool> {
         let needs = self.needs(|r, n| r.needs_x(x, &HashSet::new(), n));
         let others = needs.rows.iter().any(|(r, _)| *r != own)
             || needs.whole.iter().any(|r| *r != own)

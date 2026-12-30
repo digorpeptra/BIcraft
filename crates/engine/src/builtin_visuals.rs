@@ -90,6 +90,7 @@ pub(crate) const VISUALS: &[BuiltinVisual] = &[
     pack(&crate::chart_pack::VISUALS[9]),
     pack(&crate::chart_pack::VISUALS[10]),
     pack(&crate::chart_pack::VISUALS[11]),
+    pack(&crate::chart_pack::VISUALS[12]),
 ];
 
 /// The registry entry of a chart visual of the first pack's part A.
@@ -182,6 +183,29 @@ impl BuiltinVisual {
         }
     }
 
+    /// Whether `object.property` holds a color, as its capabilities declare it; one of the visual's
+    /// container (title, background…) is asked of the catalog.
+    pub(crate) fn takes_color(&self, container: bool, object: &str, property: &str) -> bool {
+        if container {
+            return crate::visual_catalog::container_color(object, property);
+        }
+        let caps = if let Some(d) = crate::bvis::def_of_type(self.guid) {
+            crate::bvis::capabilities(d)
+        } else if let Some(d) = crate::chart_pack::def_of_type(self.guid) {
+            crate::chart_pack::capabilities(d)
+        } else {
+            crate::spec_visual::capabilities()
+        };
+        caps.get("objects")
+            .and_then(|o| {
+                o.get(object)?
+                    .get("properties")?
+                    .get(property)?
+                    .pointer("/type/fill")
+            })
+            .is_some()
+    }
+
     /// Path of its `.pbiviz.json` in the report.
     fn metadata_path(&self) -> String {
         format!("CustomVisuals/{0}/resources/{0}.pbiviz.json", self.guid)
@@ -248,6 +272,18 @@ fn embedded_version(r: &Report, b: &BuiltinVisual) -> Option<String> {
         .map(|v| v.chars().take(40).collect())
 }
 
+/// The first version of the visuals that draws the plainer look (docs/formats/visual-look.md).
+const PLAIN: &str = "2.0.0.0";
+
+/// Whether the report holds a version of `b` before [`PLAIN`]: Power BI draws the visual with that
+/// older package, so BIcraft's renderer keeps the look it had. A report without the package, or
+/// whose version does not read, gets this build's.
+pub(crate) fn draws_earlier(r: &Report, b: &BuiltinVisual) -> bool {
+    embedded_version(r, b)
+        .and_then(|v| compare(&v, PLAIN))
+        .is_some_and(|o| o == Ordering::Less)
+}
+
 /// `a.b.c.d` versions compared part by part; `None` when one does not read.
 fn compare(a: &str, b: &str) -> Option<Ordering> {
     let parts = |v: &str| {
@@ -289,16 +325,26 @@ pub(crate) fn ensure(s: &mut Session, b: &BuiltinVisual) -> Result<bool, String>
 }
 
 /// Drops the package of every BIcraft visual the session's edited report carries but no visual
-/// uses (before a save writes it); returns their guids. A report without unsaved edits, or a
-/// legacy one, is left as it is.
-pub(crate) fn drop_unused(s: &mut Session) -> Vec<String> {
+/// uses (before a save writes it). A report without unsaved edits, or a legacy one, is left as it is.
+/// The report as it was, when any was dropped: a save that fails puts it back.
+pub(crate) fn drop_unused(s: &mut Session) -> Option<bicraft_report::Report> {
+    let unused = unused(s);
+    let before = s.report.clone().filter(|_| !unused.is_empty());
+    for guid in unused {
+        let _ = crate::custom_visuals::visual_remove_custom(s, &json!({"name": guid}));
+    }
+    before
+}
+
+/// The BIcraft visuals [`drop_unused`] drops, by their guids.
+fn unused(s: &Session) -> Vec<&'static str> {
     if !s.report_dirty || crate::convert::source_is_legacy(s) {
         return Vec::new();
     }
     let Some(r) = s.report.as_ref() else {
         return Vec::new();
     };
-    let unused: Vec<&'static str> = VISUALS
+    VISUALS
         .iter()
         .filter(|b| {
             let carried = r
@@ -312,11 +358,6 @@ pub(crate) fn drop_unused(s: &mut Session) -> Vec<String> {
             carried && crate::custom_visuals::used_by(r, b.guid).is_empty()
         })
         .map(|b| b.guid)
-        .collect();
-    unused
-        .into_iter()
-        .filter(|guid| crate::custom_visuals::visual_remove_custom(s, &json!({"name": guid})).is_ok())
-        .map(str::to_string)
         .collect()
 }
 
@@ -371,6 +412,7 @@ pub(crate) const EXPORT_NAMES: &[&str] = &[
     "bicraftCard",
     "bicraftListSlicer",
     "bicraftMatrix",
+    "bicraftMap",
 ];
 
 /// Most names `visual.export_bicraft_visual` takes in one list.
@@ -453,6 +495,7 @@ pub(crate) fn visual_export_bicraft_visual(_s: &mut Session, p: &Value) -> Resul
     for b in &picks {
         built.push((*b, &(b.package)(b.guid)?.0));
     }
+    let _ends = crate::server_limits::all_of_it()?;
     let mut files = Vec::with_capacity(built.len());
     for (b, bytes) in built {
         let path = target(b);
@@ -522,7 +565,7 @@ mod tests {
             assert_eq!(b.role_names(), names, "{}", d.name);
             assert!((b.icon)(b.guid).is_ok());
         }
-        assert_eq!(VISUALS.len(), 17);
+        assert_eq!(VISUALS.len(), 18);
     }
 
     /// Every visual has its own icon (ROADMAP M12.4): a 20×20 PNG drawn from its drawing in

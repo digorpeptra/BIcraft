@@ -285,7 +285,7 @@ fn a_parquet_file_streams_by_row_group() {
         chunks.push(t);
         Ok(())
     };
-    match load_m_chunked(&doc, &opts, &mut sink).unwrap() {
+    match fast_chunked(&doc, &opts, &mut sink).unwrap() {
         Chunked::Streamed { columns, rows } => {
             assert_eq!(rows, ROWS);
             assert_eq!(columns.columns().len(), 5);
@@ -408,7 +408,7 @@ fn a_parquet_file_with_a_type_step_streams_with_the_evaluator_values() {
         chunks.push(t);
         Ok(())
     };
-    let streamed = load_m_chunked(&q, &opts, &mut sink).unwrap();
+    let streamed = fast_chunked(&q, &opts, &mut sink).unwrap();
     assert!(
         matches!(streamed, Chunked::Streamed { rows: ROWS, .. }),
         "loaded whole"
@@ -477,7 +477,7 @@ fn a_parallel_parquet_load_keeps_the_rows_in_order() {
         chunks.push(t);
         Ok(())
     };
-    match load_m_chunked(&q, &opts, &mut sink).unwrap() {
+    match fast_chunked(&q, &opts, &mut sink).unwrap() {
         Chunked::Streamed { rows, .. } => assert_eq!(rows, BIG_ROWS),
         Chunked::Whole(_) => panic!("loaded whole"),
     }
@@ -553,7 +553,7 @@ fn a_failing_row_group_stops_a_parallel_parquet_load() {
     };
     let q = format!("Parquet.Document(File.Contents(\"{path}\"))");
     let mut sink = |_: TableData| -> Result<(), Error> { Ok(()) };
-    let err = load_m_chunked(&q, &opts, &mut sink).map(|_| ()).unwrap_err();
+    let err = fast_chunked(&q, &opts, &mut sink).map(|_| ()).unwrap_err();
     assert!(matches!(err, Error::LimitExceeded(_)), "{err:?}");
 }
 
@@ -599,7 +599,7 @@ fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
             Ok(())
         };
         assert!(matches!(
-            load_m_chunked(q, &opts, &mut sink).unwrap(),
+            fast_chunked(q, &opts, &mut sink).unwrap(),
             Chunked::Streamed { .. }
         ));
         let mut packed: Vec<crate::Chunk> = Vec::new();
@@ -608,7 +608,7 @@ fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
             Ok(())
         };
         assert!(matches!(
-            load_m_chunks(q, &opts, &mut sink).unwrap(),
+            fast_chunks(q, &opts, &mut sink).unwrap(),
             Chunked::Streamed { .. }
         ));
         assert_eq!(packed.len(), cells.len(), "{q}");
@@ -791,7 +791,7 @@ fn a_parquet_load_for_later_gives_the_same_rows_in_few_bytes() {
             all.push(chunk.into_table()?);
             Ok(())
         };
-        let read = load_m_chunks(&q, &opts, &mut sink).unwrap();
+        let read = fast_chunks(&q, &opts, &mut sink).unwrap();
         assert!(matches!(read, Chunked::Streamed { rows, .. } if rows == count));
         (all, kept.into_iter().collect::<Vec<_>>())
     };
@@ -816,6 +816,59 @@ fn a_parquet_load_for_later_gives_the_same_rows_in_few_bytes() {
             "At", "Cents", "Day", "Id", "Note", "Path", "Price", "Shop", "Third", "Word", "Yes"
         ]
     );
+}
+
+/// Texts of plain pages kept as the pages have them, some of which are not UTF-8: what is not is replaced, and nothing joins
+/// a text cut short to the one after it, wherever in a page the bad bytes are.
+#[test]
+fn texts_that_are_not_utf8_are_replaced_when_the_rows_are_kept() {
+    let dir = TempDir::new("large-parquet-broken");
+    let broken: [&[u8]; 6] = [
+        b"a\xff",
+        b"\xc3",
+        b"\xa9 after",
+        b"\xed\xa0\x80",
+        "–".as_bytes().split_last().unwrap().1,
+        b"\xf4\x90\x80\x80",
+    ];
+    let text = |i: usize| match i % 37 {
+        k @ 11..17 => broken[k - 11].to_vec(),
+        _ => format!("{i} – règlement n° {}", i * 7919).into_bytes(),
+    };
+    for bad in [0..ROWS, ROWS - 40..ROWS, 0..0] {
+        let texts: Vec<Vec<u8>> = (0..ROWS)
+            .map(|i| if bad.contains(&i) { text(i) } else { text(37 * i) })
+            .collect();
+        let values = texts.iter().map(|t| Some(t.clone())).collect();
+        let bytes = PqFile::new()
+            .group_rows(1000)
+            .page_rows(170)
+            .column(PqColumn::bytes("T", values).logical(Logical::String))
+            .to_bytes();
+        let path = dir.join("broken.parquet");
+        std::fs::write(&path, bytes).unwrap();
+        let path = path.to_string_lossy().replace('\\', "/");
+        let q = format!("let Source = Parquet.Document(File.Contents(\"{path}\")) in Source");
+        for later in [false, true] {
+            let opts = SourceOptions {
+                file_roots: vec![dir.to_path_buf()],
+                limits: untimed(),
+                later,
+                ..SourceOptions::default()
+            };
+            let mut got = Vec::new();
+            let mut sink = |chunk: crate::Chunk| -> Result<(), Error> {
+                got.extend(chunk.into_columns().remove(0).values.into_cells());
+                Ok(())
+            };
+            load_m_chunks(&q, &opts, &mut sink).unwrap();
+            let want: Vec<CellValue> = texts
+                .iter()
+                .map(|t| CellValue::Text(String::from_utf8_lossy(t).into_owned()))
+                .collect();
+            assert!(got == want, "{bad:?}, later {later}");
+        }
+    }
 }
 
 /// Type steps over a Parquet file whose conversions are made without the evaluator, or once for each
@@ -918,7 +971,7 @@ fn type_steps_over_a_parquet_file_give_the_evaluators_values() {
         fast.extend(c.into_table()?.column("Whole").unwrap().values.clone());
         Ok(())
     };
-    load_m_chunks(&q, &opts, &mut keep).unwrap();
+    fast_chunks(&q, &opts, &mut keep).unwrap();
     let slow = load_m_with(&format!("Table.Buffer({q})"), &opts).unwrap();
     let slow = &slow.column("Whole").unwrap().values;
     assert!(&fast == slow);

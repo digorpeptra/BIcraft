@@ -1,6 +1,6 @@
 # BIcraft's visuals for Power BI
 
-Seventeen free visuals you can add to your Power BI reports. You do not need BIcraft to use them:
+Eighteen free visuals you can add to your Power BI reports. You do not need BIcraft to use them:
 download a file, import it, and the visual joins the others in the Visualizations pane.
 
 [Download all of them (zip)](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-visuals.zip), or choose:
@@ -23,7 +23,26 @@ download a file, import it, and the visual joins the others in the Visualization
 | [BIcraft Gauge / KPI+](#bicraft-gauge--kpi) | Shows one key figure against its target, as a dial, a bar or a card with its trend. |
 | [BIcraft Card](#bicraft-card) | Shows figures in large type, one card per figure or per item. Reads from the left or from the right. |
 | [BIcraft List slicer](#bicraft-list-slicer) | Filters the page by the values of a column, as a list or as buttons, with a search box. Reads from the left or from the right. |
+| [BIcraft Map](#bicraft-map) | Shows places in one of four styles: bubbles, flows between places, coloured areas or density. It needs no internet access and no key. |
 | [BIcraft Matrix](#bicraft-matrix) | Crosses rows and columns with their totals, with rows that expand and headers that stay in place. Reads from the left or from the right. |
+
+## A heat grid needs none of them
+
+To cross two columns and colour each cell by a value (visits by day and hour, sales by product and month),
+use the matrix Power BI already has. In BIcraft, select **Heat grid** in the Visualizations pane, or
+right-click a table, a matrix or a chart of two columns and a value and select **Turn into a heat grid**.
+An agent or a script calls [`visual.heat_grid`](mcp.md#a-heat-grid).
+
+![Heat grid: the hours of the day down, the days of the week across, from pale blue to strong blue where there are more visits](images/visuals/heat-grid.png)
+
+- **Colours:** from pale to strong, or from orange to blue around 0 when the values have both signs. A cell
+  without a value stays empty. The two colours stay apart for the usual forms of colour blindness.
+- **Figures:** shown when they fit, always readable on their cell.
+- **Totals:** off. When they are on, they are not coloured and do not weaken the other colours.
+- **Order:** days, months and hours written as texts follow the calendar. If the model does not know
+  that order, BIcraft adds two hidden columns for it and says so.
+
+The result is an ordinary matrix with its own conditional format, with nothing to install.
 
 ## Add one to a report
 
@@ -43,6 +62,11 @@ newer version, import the new file the same way.
 Power BI without downloading anything. If your organization blocks visuals that come from a file,
 this is also the way to allow these.
 
+## See them in their variants
+
+The [Inspiration report](inspiration.md) has a page for each of these visuals, with three to five variants of clearly different characters: copy one into your
+report and choose your own fields.
+
 ## Good to know
 
 - **Not certified.** Microsoft tests and certifies some visuals; these are not certified. Power BI can
@@ -53,7 +77,8 @@ this is also the way to allow these.
   ask Power BI for no special permission, and their source code
   ([Spec](../crates/engine/src/spec_visual), [first four charts](../crates/engine/src/bvis),
   [the charts after them](../crates/engine/src/chart_pack), [the card, the slicer and the matrix](../crates/engine/src/table_pack), [what they share](../crates/engine/src/visual_runtime))
-  makes no web request. A test checks both.
+  makes no web request. A test checks both. The Line / Area+ can carry links on its events: a link opens
+  only when its reader clicks the event, in the browser and through Power BI, which asks first.
 - **Free and open source.** The licence is [MIT](../LICENSE-MIT) or [Apache 2.0](../LICENSE-APACHE), as you
   prefer. You can use the visuals at work and share them.
 - **Checked files.** `SHA256SUMS`, on the [release page](https://github.com/digorpeptra/BIcraft/releases/latest),
@@ -130,6 +155,16 @@ Compares how values are spread between groups: the middle half as a box, the usu
 
 **Main options:** vertical or horizontal boxes, mean, outliers, notches, a violin shape behind each box, axis start and end.
 
+**Two other shapes**, under **Boxes**, **Shape** in the format pane:
+
+- **Lowest and highest**: a bar from the lowest to the highest value of each group on one scale, coloured by value, with a dot at the
+  median and both ends in figures. Easier to read than a box for someone who has never seen one.
+- **Each value**: the shape of the values, and under it a point for each, with a stroke at the median. Past 3,000 points it draws a
+  sample and says so.
+
+**Value marked in the middle** chooses the median or the mean, and **Explain the marks** shows or hides the key.
+[`examples/visuals-shapes.json`](../examples/visuals-shapes.json) makes a report with both, and the calendar's stripes.
+
 [Download BIcraft-BoxPlot.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-BoxPlot.pbiviz)
 
 ## BIcraft Dumbbell
@@ -163,7 +198,10 @@ Draws a hierarchy, such as teams and their managers, as a tree whose branches op
 | Value | measure | a number under the text (optional) |
 | Image URL | column | a picture stored in the data as a `data:` address; a web address is not loaded (optional) |
 
-**Main options:** top to bottom or left to right, levels open at the start, show the values, colours of the boxes, lines and buttons.
+**Main options:** the direction of the tree, levels open at the start, show the values, colours of the boxes, lines and buttons.
+
+By itself the tree grows down, or from left to right when its names are whole that way and would be cut the other way;
+**Tree direction** (**Tree** card) chooses one. A long name is written on two lines before it is shortened.
 
 A tree too large for its visual is moved by dragging it, with the wheel, the bars or the keyboard; "Back to the
 start" takes it back. The report is not changed.
@@ -215,6 +253,9 @@ Colours each day of the year by its value, so busy days, quiet weeks and seasons
 
 **Main options:** only the months or weeks with data, weeks that start on Sunday, first month of the year, colours, legend.
 
+**The year as stripes:** turn on **One stripe per day**, under **Dates**: a thin stripe per day over the whole height, one band per year, so the
+seasons stand out. A day without data is a dash, unlike a low value. Point at a stripe for its day and value.
+
 [Download BIcraft-CalendarHeatmap.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-CalendarHeatmap.pbiviz)
 
 ## BIcraft Sankey
@@ -249,7 +290,7 @@ Compares two measures for many items, up to 10,000 points, and shows density whe
 | Size | measure | the size of the points (optional) |
 | Tooltips | measure | more values in the tooltip (optional) |
 
-**Main options:** density view, histograms or boxes along the axes, trend line, four named quadrants, labels on the top points.
+**Main options:** density view with the scale of its colours, histograms or boxes along the axes, trend line, four named quadrants, labels on the top points.
 
 [Download BIcraft-ScatterPlus.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-ScatterPlus.pbiviz)
 
@@ -265,9 +306,25 @@ Draws values over time as lines or areas, with limits, a forecast part and the n
 | Series | column | one line per item (optional) |
 | Value | measure | the number to draw |
 | Second value | measure | a second number, to shade the gap between the two (optional) |
+| Note | measure | a text to write on the line at its date (optional) |
+| Events | measure | what happened that day, over the lines (optional, see below) |
 | Tooltips | measure | more values in the tooltip (optional) |
 
 **Main options:** lines, areas, stacked or stacked to 100 %, up to three limits with shading, a dashed forecast, labels on the last or extreme points, colours by rule.
+
+**Lines that tell one story:** in the **Lines** card, *One series in color, the others in gray* keeps one line in colour. Name it in
+*Emphasized series*; left empty, it is the one that changed most from its first value to its last, and the visual says so over the
+lines. **Notes on the curve** takes up to three notes, each a date and a text; a measure in **Note** writes others, for example
+`SELECTEDVALUE(Events[Title])`. A note stands where no line crosses it.
+
+![Four lines, one in blue and three in grey, with a note at a date](images/visuals/BIcraft-LineAreaPlus-story.png)
+
+**What happened that day:** a price rise, a campaign, an outage. Right-click the curve at a date and choose *Add an event*: BIcraft
+keeps it in a small table of the model, "Events", made the first time. To show a table you already have, choose *Events from a
+table* in the same menu, or run `visual.set_events` with its columns of dates and titles, and if you like those of ends, kinds,
+details and links. Each event is a thin line under a mark; one that lasts is a shaded band; events close together are one mark with
+their number. The pointer or the keyboard on a mark tells the rest. The report's filters and the model's roles apply to them, once
+the table is related to what they filter (a table of countries, of products).
 
 [Download BIcraft-LineAreaPlus.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-LineAreaPlus.pbiviz)
 
@@ -286,7 +343,16 @@ Explains how a total is reached, step by step, with subtotals and a target.
 | Values | measure | the amounts; several measures become the steps |
 | Tooltips | measure | more values in the tooltip (optional) |
 
-**Main options:** vertical or horizontal, subtotals every few steps, colours by rise and fall, by step or by rule, labels as values or percentages.
+**Main options:** how it stands, subtotals every few steps, colours by rise and fall, by step or by rule, labels as values or percentages.
+
+**Orientation** (**Waterfall** card):
+
+- **Automatic**: upright, or lying when a name would be cut under its bar;
+- **Vertical** or **Horizontal**: always so;
+- **Income statement**: lying, with every name whole, totals in grey and bold, and only what goes up or down in colour, with its sign. Show
+  the value and the percentage in the **Labels** card, and the percentages stand in a column of their own.
+
+A report saved with an earlier version of the visual stays upright until the visual is updated.
 
 [Download BIcraft-WaterfallPlus.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-WaterfallPlus.pbiviz)
 
@@ -310,7 +376,15 @@ Shows one key figure against its target, as a dial, a bar or a card with its tre
 | Small multiples | column | one gauge per item (optional) |
 | Tooltips | measure | more values in the tooltip (optional) |
 
-**Main options:** dial, bar or card, compare with the target or the previous value, lower is better, needle, colours of the bands.
+**Main options:** dial, bar, card or trend, compare with the target or the previous value, lower is better, needle, colours of the bands.
+
+**Is this figure normal for us?** With a field in Trend, the style **Trend over its usual range** (**Gauge** card) draws the
+figures over the band where they usually are, and says in a sentence whether the latest is in it, and since when it is not. Points out of the band
+are rings, not only another colour.
+
+- Give the band in the **Range** card (**Usual range from** and **to**; one of them alone is enough).
+- Or give nothing: the band is then the average of the figures before the latest, two standard deviations on each side. The visual says that it comes from the
+  past, and the band's tooltip gives the rule. It takes at least five earlier figures. It tells what is unusual, not what is good.
 
 [Download BIcraft-GaugeKpi.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-GaugeKpi.pbiviz)
 
@@ -325,15 +399,24 @@ With a category, each of its items has a card with all its figures; when the car
 |---|---|---|
 | Category | column | the items, one card each (optional) |
 | Values | measure | the figures, up to 12 |
+| Previous value | measure | what a ranking compares with: last year, last month, the budget (optional) |
 | Tooltips | measure | more values in the tooltip (optional) |
 
 **Main options:** cards per row, alignment, a title, the place of the labels, display units and decimals, fonts and colours, reading direction (**Style** card).
+
+**Cards as a ranking:** switch on the **Ranking** card. Each item has a row with its rank, the places won or lost since the previous
+value, its figure and its gap to the first; the highest is first, or the lowest. Equal figures share a rank (`4=`), an item without a
+figure comes last without one. For the places, give **Previous value** a measure such as
+`CALCULATE([Revenue], SAMEPERIODLASTYEAR('Date'[Date]))`; without it, the visual says what is missing.
+
+![Six branches ranked by revenue, with arrows and the number of places won or lost](images/visuals/BIcraft-Card-ranking.png)
 
 [Download BIcraft-Card.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Card.pbiviz)
 
 ## BIcraft List slicer
 
 Filters the page by the values of a column, as a list or as buttons, with a search box. Reads from the left or from the right.
+When all the items can fit, they close up rather than scroll.
 Click an item to choose it, Ctrl+click to add others; clicking the only chosen item clears the choice.
 
 ![BIcraft List slicer: a search box over a list of branches with check boxes](images/visuals/BIcraft-ListSlicer.png)
@@ -359,9 +442,45 @@ Drag the edge of a header to change the widths. The picture shows it read from t
 | Columns | column | what the columns stand for (optional) |
 | Values | measure | the numbers, one or several |
 
-**Main options:** totals of rows and columns, widths, gridlines, shaded rows, fonts and colours of the headers and values, display units and decimals, reading direction (**Style** card).
+The columns share the whole width (**Fill the width**, **Column widths** card).
+
+- **Bars in the cells**: a bar beside the figures of one value, chosen by its name (the first value when none is given). Values under zero go the other way,
+  in another colour.
+- **Line for each row**: put a date last in **Columns** and turn it on; the dates become one small line for each row, beside its total. Each line has its own
+  scale: compare their shapes, not their heights. The tooltip gives the first and the last figure.
+
+**Main options:** totals of rows and columns, widths, bars, lines, gridlines, shaded rows, fonts and colours of the headers and values, display units and decimals, reading direction (**Style** card).
 
 [Download BIcraft-Matrix.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Matrix.pbiviz)
+
+## BIcraft Map
+
+Shows places in one of four styles, chosen under **Map › Map style**. The map is inside the visual: it asks for no internet access, no key and no
+map service, and the places in your data are sent nowhere.
+
+![BIcraft Map: sales by country as bubbles, flows from Paris, countries in five shades and the density of 3,000 deliveries](images/visuals/BIcraft-Map.png)
+
+| Field | Takes | What to put in it |
+|---|---|---|
+| Location | column | countries, regions or towns, by name (in seven languages) or code (`FR`, `US-TX`) |
+| Latitude, Longitude | columns | the exact position, instead of a location |
+| Destination | column | where each flow goes (the Flows style) |
+| Legend | column | the groups that take a colour each (bubbles and flows) |
+| Value | measure | the size of the bubbles, the width of the flows, the shade of the areas (optional) |
+| Tooltips | measures | more figures shown over a place |
+
+- **Light**: a bubble per place, its area as the value, with the name and the value of the largest.
+- **Flows**: a curve from each origin to each destination, as wide as its value. The names are at both ends. It goes the short way round the world.
+- **Colored areas**: countries or regions in five shades, as many of them in each shade; the legend gives the bounds.
+- **Density**: hexagons that group thousands of points, coloured by the sum of their values or by their number.
+
+Zoom with the wheel, two fingers, the buttons or `+` and `-`; drag to move, or hold Shift and press an arrow. The last button, or `0`, goes back to the whole map.
+A place that is not found is counted and named under the map. The outlines and the places are those of
+[Natural Earth](https://www.naturalearthdata.com/), in the public domain. They make this visual larger than the others: about 0.8 MB in each report that uses it.
+
+**Main options:** style, colours of the marks, the land, the borders and the sea, size and transparency of the bubbles, width of the flows, size of the hexagons, number of labels, legend, zoom buttons.
+
+[Download BIcraft-Map.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Map.pbiviz)
 
 [import]: https://learn.microsoft.com/power-bi/developer/visuals/import-visual
 [org]: https://learn.microsoft.com/fabric/admin/organizational-visuals

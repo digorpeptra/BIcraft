@@ -561,7 +561,7 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
                 );
                 bicraft_pbixwriter::write_pbit_with(export, parts, &extras)
             } else {
-                let bytes = match source_data(s, model, true, &mut warnings)? {
+                let bytes = match stored_data(s, model, true, &mut warnings)? {
                     Some(data) => {
                         if plan.empty_tables {
                             return Err(
@@ -576,14 +576,16 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
                     None => {
                         let kept = kept_rows(s, model, true, &mut warnings);
                         let shaped = kept.as_ref().map(|k| k.shaped(model));
-                        let (bytes, emptied) = crate::pbix_new::data_model(
-                            shaped.as_ref().unwrap_or(model),
-                            s.data_root.as_deref(),
-                            kept.clone(),
-                            Some((&s.read_rows, &s.privacy)),
-                            s.writing.clone(),
-                            plan.empty_tables,
-                        )
+                        let (bytes, emptied) = crate::server_limits::stoppable(|| {
+                            crate::pbix_new::data_model(
+                                shaped.as_ref().unwrap_or(model),
+                                s.data_root.as_deref(),
+                                kept.clone(),
+                                Some((&s.read_rows, &s.privacy)),
+                                s.writing.clone(),
+                                plan.empty_tables,
+                            )
+                        })
                         .map_err(|e| from_scratch_error(plan.origin, &e))?;
                         warnings.extend(kept.iter().flat_map(|k| k.said()));
                         if !emptied.is_empty() {
@@ -618,8 +620,8 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
             let data = match plan.cache {
                 Some(false) => None,
                 // the newest rows, as the project shows them: Desktop reads no other file
-                _ => match source_data(s, model, true, &mut warnings).or_else(|e| {
-                    let older = source_data(s, model, false, &mut Vec::new()).map_err(|_| e.clone())?;
+                _ => match stored_data(s, model, true, &mut warnings).or_else(|e| {
+                    let older = stored_data(s, model, false, &mut Vec::new()).map_err(|_| e.clone())?;
                     if older.is_some() {
                         warnings.push(format!(
                             "the new .pbi/cache.abf has the rows of the project's own, not those of the last \
@@ -1156,6 +1158,16 @@ fn kept_rows(
     })
 }
 
+/// [`source_data`], stopped when the command is.
+fn stored_data(
+    s: &Session,
+    model: &SemanticModel,
+    newest: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Option<Data>, String> {
+    crate::server_limits::stoppable(|| source_data(s, model, newest, warnings))
+}
+
 /// `newest`: the rows a project keeps from a refresh newer than its `cache.abf` replace the cache's
 /// (G638); else they stand only for what the cache does not hold.
 pub(crate) fn source_data(
@@ -1453,9 +1465,12 @@ fn write_package(path: &Path, mut package: bicraft_opc::Package) -> Result<Writt
             bicraft_env::files::explain(e)
         )
     };
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    // (gone again when nothing comes to be in it)
+    let made = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|dir| bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display())));
+    let _made = made.transpose()?;
     if std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
         // (a device or a pipe is written to, not replaced)
         let bytes = package.to_bytes().map_err(|e| e.to_string())?;
@@ -1471,6 +1486,7 @@ fn write_package(path: &Path, mut package: bicraft_opc::Package) -> Result<Writt
     drop(package);
     let mut written = read_written(path, open_written(r.temp_path()))?;
     r.commit(None).map_err(|e| unsaved(&e))?;
+    bicraft_env::deadline::placed();
     if let Source::Package { package, .. } = &mut written.source
         && package.has_deferred()
     {
@@ -1612,6 +1628,7 @@ fn write_project(
         Ok(())
     })
     .map_err(|e| format!("the project could not be written (nothing was kept): {e}"))?;
+    bicraft_env::deadline::placed();
     let report = crate::turn::read_project(&project).map_err(|e| e.to_string());
     Ok(Written {
         source: Source::Project {

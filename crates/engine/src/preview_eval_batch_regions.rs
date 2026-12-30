@@ -553,9 +553,12 @@ impl Run<'_, '_, '_> {
                 let t = self.range_of(src, region, f)?;
                 // (a variable of its own, for the conditions to be judged as those on any table)
                 let slot = self.slots.len();
-                self.slots.push(Some(Held::Tables(Rc::clone(f), t)));
+                self.slots.push(None);
+                self.since.push((0, 0));
+                self.hold(slot, Held::Tables(Rc::clone(f), t));
                 let made = self.filtered(&T::Slot(slot), *own, tests, f);
                 self.slots.truncate(slot);
+                self.since.truncate(slot);
                 made
             }
             T::Calc(c, src) => {

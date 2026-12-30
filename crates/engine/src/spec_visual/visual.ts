@@ -19,14 +19,14 @@ import { Contrast, contrastOf, contrastPrim } from "./runtime/contrast";
 import { Table, boundRoles, rowFormat, tableOf } from "./runtime/data";
 import { turnRoot, turned } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
-import { card, color, dropdown, group, model, number, textArea, textInput, toggle, withLook } from "./runtime/formatting";
+import { alignment, card, color, dropdown, group, model, number, textArea, textInput, toggle, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
 import { LegendScroll } from "./runtime/legend";
 import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
 import { categoryIds } from "./runtime/selection";
 import { PLACES, aside } from "./runtime/side_legend";
-import { lookOf, valueWeight } from "./runtime/style";
+import { ALIGNS, along, lookOf, valueWeight } from "./runtime/style";
 import { TextShown, mergeText, textOf, withText } from "./runtime/textsettings";
 import { langOf, word } from "./runtime/strings";
 import { tooltipItems, tooltipText } from "./runtime/tooltips";
@@ -105,6 +105,8 @@ function overSpec(spec: Spec, objects: any): void {
         spec.legendBelow = place === "Bottom";
         spec.legendSide = aside(place) ? place : "";
     }
+    const align = along(at("legend", "align"));
+    spec.legendAlign = align !== null ? align : spec.legendAlign;
     const title = at("legend", "titleText");
     spec.legendTitle = {
         show: flag("legend", "showTitle", spec.legendTitle.show),
@@ -277,6 +279,7 @@ export class Visual implements IVisual {
         const legend = card("legend", L("Legend"), [
             group("legend_place", L("Position"), [
                 dropdown("legend", "position", L("Position"), place, items([["Top", "Top"], ["Bottom", "Bottom"], ["Left", "Left"], ["Right", "Right"]])),
+                alignment(this.locale, ALIGNS[2 * (d && d.legendAlign !== null ? d.legendAlign : 0)], "start"),
                 toggle("legend", "showTitle", L("Title"), d ? d.legendTitle.show : false),
                 textInput("legend", "titleText", L("Title text"), d ? d.legendTitle.text : ""),
             ]),

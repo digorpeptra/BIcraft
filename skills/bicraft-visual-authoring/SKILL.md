@@ -48,6 +48,7 @@ embeds its package in the report on first use. `report.custom_visuals` lists the
 | `bicraftCard` | a figure, or a card per figure or per item | `category`, **`values`** |
 | `bicraftListSlicer` | a list or buttons to filter by | **`field`** |
 | `bicraftMatrix` | rows that expand, subtotals and totals | `Rows`, `Columns`, **`Values`** |
+| `bicraftMap` | a map; `map.style`: `light` (bubbles), `flows`, `areas`, `density` | **`location`** (country, region or town, by name or code) or **`latitude`** and **`longitude`**, `destination` (flows), `legend`, `value`, `tooltips` |
 
 ```json
 {"command": "visual.add", "params": {"page": "Overview", "visual_type": "bicraftBullet",

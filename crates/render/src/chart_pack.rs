@@ -21,22 +21,27 @@ use crate::charts::Bx;
 use crate::cuts::{self, Cuts};
 use crate::data::{Ctx, Dataset, arr, get, sk};
 use crate::inks::Ink;
-use crate::legends::{Place, SWATCH};
+use crate::legends::{Key, Place};
 use crate::look::{Look, clip_to, width_units};
 use crate::side_legend;
 use crate::spec::{Prim, TextOpts, dressed, fmt_auto, r2, text_opts};
 
 pub mod calendar;
 pub mod card;
+pub mod events;
 pub mod gauge;
 pub mod linearea;
+pub mod map;
+pub mod map_data;
 pub mod matrix;
 pub mod mekko;
 pub mod org;
 mod pivot;
+mod ranking;
 pub mod sankey;
 pub mod scatter;
 pub mod slicer;
+mod story;
 pub mod table;
 pub mod venn;
 pub mod waterfall;
@@ -58,6 +63,7 @@ pub const KINDS: &[&str] = &[
     "card",
     "slicer",
     "matrix",
+    "map",
 ];
 
 /// The data roles each kind reads, in the order of its input's cells.
@@ -69,7 +75,7 @@ pub fn roles(kind: &str) -> &'static [&'static str] {
         "calendar" => &["date", "value"],
         "sankey" => &["source", "destination", "weight", "steps"],
         "scatter" => &["details", "legend", "x", "y", "size"],
-        "linearea" => &["axis", "series", "value", "value2"],
+        "linearea" => &["axis", "series", "value", "value2", "note", "events"],
         "waterfall" => &["category", "group", "subtotal", "target", "values"],
         "gauge" => &[
             "trend",
@@ -86,6 +92,14 @@ pub fn roles(kind: &str) -> &'static [&'static str] {
         "card" => &["category", "values"],
         "slicer" => &["field"],
         "matrix" => &["Rows", "Columns", "Values"],
+        "map" => &[
+            "location",
+            "latitude",
+            "longitude",
+            "destination",
+            "legend",
+            "value",
+        ],
         _ => &[],
     }
 }
@@ -138,6 +152,8 @@ pub struct Out {
     pub(crate) moved: Option<(usize, f64)>,
     /// What the layout leaves out past its limits.
     pub cuts: Cuts,
+    /// What part of the world a map shows, which its reader moves.
+    pub view: Option<map::View>,
 }
 
 impl Out {
@@ -149,6 +165,9 @@ impl Out {
         });
         if let Some(l) = &self.legend {
             o["legend"] = l.json();
+        }
+        if let Some(v) = &self.view {
+            o["view"] = v.json();
         }
         o
     }
@@ -208,7 +227,12 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
     let mut said = room < h;
     if said {
         let lower = laid_out(kind, input, w, room);
-        said = !lower.prims.is_empty() || out.prims.is_empty();
+        // (the line is not worth the data it would take the room of)
+        said = if look_of(input).earlier {
+            !lower.prims.is_empty() || out.prims.is_empty()
+        } else {
+            !lower.hits.is_empty() || out.hits.is_empty()
+        };
         if said {
             out = lower;
         }
@@ -222,6 +246,7 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         }
     }
     let (k, lang) = (look_of(input), lang_of(input));
+    crate::readable::settle(&mut out.prims, &k, h);
     let given = input.get("rows").or_else(|| input.get("body"));
     let items = given.and_then(Value::as_array).map_or(0, Vec::len);
     // (a matrix's headers are not its data)
@@ -236,6 +261,7 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         out.scroll.clear();
         out.legend = None;
         out.plot = None;
+        out.view = None;
     } else if said {
         out.cuts.say(&mut out.prims, &k, lang, w, h);
     }
@@ -253,6 +279,9 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         }
         if let Some(l) = &mut out.legend {
             l.mirror(w);
+        }
+        if let Some(v) = &mut out.view {
+            v.area[0] = r2(w - v.area[0] - v.area[2]);
         }
     }
     out
@@ -296,6 +325,7 @@ fn layout_of(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         "card" => card::layout(input, w, h),
         "slicer" => slicer::layout(input, w, h),
         "matrix" => matrix::layout(input, w, h),
+        "map" => map::layout(input, w, h),
         _ => Out::default(),
     }
 }
@@ -335,6 +365,27 @@ pub(crate) fn fit(s: &str, size: f64, width: f64) -> String {
     clip_to(s, n.min(1e6) as usize)
 }
 
+/// `s` whole in `width` pixels, on two lines cut at a space when one is too short and `high`
+/// pixels hold them, the last shortened when they are too short too (kit.ts `twoLines`).
+pub(crate) fn two_lines(s: &str, size: f64, width: f64, high: f64) -> Vec<String> {
+    if est(s, size) > width && high >= 2.0 * size + 1.0 {
+        // the last space the first line holds
+        let cut = s
+            .match_indices(' ')
+            .map(|(i, _)| s.split_at(i))
+            .take_while(|(a, _)| est(a, size) <= width)
+            .last();
+        if let Some((a, b)) = cut.filter(|(a, _)| !a.trim().is_empty()) {
+            let b = fit(b.trim_start(), size, width);
+            if !b.is_empty() {
+                return vec![a.to_string(), b];
+            }
+        }
+    }
+    let one = fit(s, size, width);
+    if one.is_empty() { Vec::new() } else { vec![one] }
+}
+
 /// Each text's place among `most`, in the order seen: when there are more, those past the first
 /// `most - 1` share the last place, Other; how many they are (0: every text has its own) (kit.ts
 /// `placesOf`).
@@ -353,6 +404,16 @@ pub(crate) fn places_of(texts: impl Iterator<Item = String>, most: usize) -> (Ha
         *i = (*i).min(last);
     }
     (at, more)
+}
+
+/// The ink of a line between two marks that belong together (a waterfall's steps, a parent and its
+/// children): grey, and read at 3:1 at least (kit.ts `linkInk`).
+pub(crate) fn link_ink(k: &Look) -> String {
+    if k.minimal() || k.earlier {
+        k.axis.to_string()
+    } else {
+        crate::look::mix(k.text, &k.surface, 0.25)
+    }
 }
 
 /// The colour of what is grouped as Other: a grey of the look (kit.ts `otherInk`).
@@ -445,7 +506,7 @@ pub(crate) fn hl_num(input: &Value, i: usize) -> Option<f64> {
 /// diagram, which has no measure).
 pub fn measure_role(kind: &str) -> Option<&'static str> {
     match kind {
-        "org" | "mekko" | "calendar" | "linearea" | "gauge" => Some("value"),
+        "org" | "mekko" | "calendar" | "linearea" | "gauge" | "map" => Some("value"),
         "scatter" => Some("y"),
         "sankey" => Some("weight"),
         "waterfall" => Some("values"),
@@ -773,7 +834,17 @@ pub(crate) fn legend_extra(k: &Look, t: &TextOpts) -> f64 {
     (t.set.size - k.name).max(0.0)
 }
 
-/// A legend row at `y` (swatch 10×10 and name in the legend's text `t`) from `x0`, after the
+/// The height of a legend's row of text `t`, what follows it 11 px away.
+pub(crate) fn legend_row(k: &Look, t: &TextOpts) -> f64 {
+    20.0 + k.legend_gap() + legend_extra(k, t)
+}
+
+/// Where the legend's row at the foot of a visual `h` tall starts ([`legend`]'s `y`).
+pub(crate) fn legend_foot(k: &Look, t: &TextOpts, h: f64) -> f64 {
+    h - PAD - 16.0 - legend_extra(k, t)
+}
+
+/// A legend row at `y` (swatch in the shape `key` and name in the legend's text `t`) from `x0`, after the
 /// legend's `title` (""), from the entry the reader scrolled to (the input's `legendFirst`) with
 /// how many are out of view when they do not all fit; `ink` tells item `i` from the others in high
 /// contrast.
@@ -789,8 +860,10 @@ pub(crate) fn legend(
     y: f64,
     right: f64,
     t: &TextOpts,
+    key: Key,
     ink: &dyn Fn(usize) -> Ink,
 ) {
+    let from = out.prims.len();
     let size = t.set.size;
     let extra = legend_extra(k, t);
     let cy = y + 5.0 + extra / 2.0;
@@ -802,18 +875,20 @@ pub(crate) fn legend(
         bar: y + 12.0 + extra,
         gap: 14.0,
         size,
+        key: key.reach(k),
     };
     let want = table::whole(input.get("legendFirst"), 1_000_000, 0);
     let row = crate::legends::row(names, &|s| fit(s, size, 140.0), at, want, k.text);
     for (i, x, name) in row.entries {
         let color = colors.get(i).map_or("", String::as_str);
-        out.prims.push(k.swatch(x, cy - 5.0, 10.0, color).inked(ink(i)));
+        key.push(&mut out.prims, k, x, cy, color, ink(i));
         out.prims
-            .push(dressed(text(x + SWATCH, cy, name, size, k.label, "start"), t));
+            .push(dressed(text(x + at.key, cy, name, size, k.label, "start"), t));
     }
     if let Some((x, s)) = row.mark {
         out.prims.push(dressed(text(x, cy, s, size, k.label, "start"), t));
     }
+    crate::legends::settle(&mut out.prims, from, row.end, right, k);
     out.legend = row.view;
 }
 
@@ -871,26 +946,26 @@ pub(crate) fn legend_aside(
     colors: &[String],
     (w, h): (f64, f64),
     t: &TextOpts,
+    key: Key,
     ink: &dyn Fn(usize) -> Ink,
 ) -> f64 {
     if !side_legend::aside(place) {
         return 0.0;
     }
-    let wide = side_legend::width(title, names.iter().map(String::as_str), t.set.size, w);
+    let wide = side_legend::width(k, title, names.iter().map(String::as_str), key, t.set.size, w);
     if wide > 0.0 {
         let side = side_legend::Side {
             place,
             wide,
             title,
             ink: k.label,
+            key,
         };
         let items = names
             .iter()
             .map(String::as_str)
             .zip(colors.iter().map(String::as_str));
-        side_legend::draw(&mut out.prims, k, &side, items, t, (w, h), &|p, i| {
-            p.inked(ink(i))
-        });
+        side_legend::draw(&mut out.prims, k, &side, items, t, (w, h), ink);
         out.beside(place, wide);
     }
     wide
@@ -1198,6 +1273,21 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
     if let Some(t) = cp.get("today").and_then(Value::as_f64).filter(|t| t.is_finite()) {
         input["today"] = json!(t);
     }
+    // the value a ranking of cards compares with
+    let previous = ds
+        .cols
+        .iter()
+        .position(|c| kind == "card" && c.role.eq_ignore_ascii_case("previous"));
+    if let Some(p) = previous {
+        input["previous"] = if ds.empty {
+            json!([])
+        } else {
+            ds.rows
+                .iter()
+                .map(|r| r.get(p).cloned().unwrap_or(Value::Null))
+                .collect()
+        };
+    }
     if multi.is_some() {
         // the first role's field name (the Waterfall+'s category axis title)
         input["categoryName"] = json!(names.first().cloned().unwrap_or_default());
@@ -1247,8 +1337,8 @@ pub(crate) fn body(
     if !KINDS.contains(&kind) {
         return Err(format!("unknown chart pack kind `{}`", clip(kind, 40)));
     }
-    let mut input = input_of(v, ds, &ctx.ui_lang);
-    input["theme"] = crate::spec::theme_value(ctx);
+    let mut input = input_of(v, ds, &ctx.own_lang);
+    input["theme"] = crate::spec::theme_value(v, ctx);
     input["locale"] = json!(ctx.locale);
     input["first"] = json!(ctx.scrolled_to());
     input["legendFirst"] = json!(ctx.scrolled_legend());
@@ -1295,6 +1385,9 @@ pub(crate) fn body(
     if kind == "gauge" {
         crate::item_scroll::Reader::add(&mut input, ctx);
     }
+    if kind == "map" {
+        map::add_input(&mut input, ds, ctx);
+    }
     let mut out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
     crate::legends::push_bar(&mut out.prims, out.legend.as_ref(), ctx);
     let mut targets = targets(kind, &input, &out, ds, ctx);
@@ -1312,6 +1405,7 @@ pub(crate) fn body(
         "waterfall" => &["category", "group", "subtotal"],
         "gauge" => &["trend", "multiples"],
         "card" => &["category"],
+        "map" => &["location", "latitude", "longitude", "destination", "legend"],
         _ => &["source", "destination", "steps"],
     };
     let ids = crate::own_hits::id_cols(ds, id_roles);
@@ -1319,6 +1413,9 @@ pub(crate) fn body(
     if kind == "org" {
         pictures(cv, &input, &out);
         reset_region(cv, &out, ctx);
+    }
+    if kind == "map" {
+        map::region(cv, &out, ctx);
     }
     crate::legends::regions(cv, out.legend.as_ref(), ctx);
     table::scroll_regions(cv, ctx, &out.scroll, 0);
@@ -1408,6 +1505,7 @@ fn targets(
         "waterfall" => return waterfall::targets(input, out, ds, ctx),
         "gauge" => return gauge::targets(out, ds, ctx),
         "card" => return card::targets(out, ds, ctx),
+        "map" => return map::targets(out, ds, ctx),
         _ => {}
     }
     let rows = rows_of(input, 100_000);
@@ -1588,6 +1686,19 @@ fn targets(
                 }
             },
             "linearea" => {
+                if let Some(tip) = h.get("tip").and_then(Value::as_array) {
+                    // a mark of events: nothing to select, its own words
+                    let part = |l: &Value, i: usize| {
+                        l.get(i).and_then(Value::as_str).unwrap_or_default().to_string()
+                    };
+                    list.push(Target {
+                        prims: vec![prim],
+                        tip: tip.iter().map(|l| (part(l, 0), part(l, 1))).collect(),
+                        event: Some(s(h, "link")),
+                        ..Target::default()
+                    });
+                    continue;
+                }
                 if h.get("line").is_some() {
                     // a whole line (too many points for one target each): its series' rows
                     let name = row.map(|r| text_at(r, 1)).unwrap_or_default();
@@ -1646,6 +1757,7 @@ fn targets(
             faded: h.get("fade").and_then(Value::as_bool) == Some(true),
             send: None,
             stop: None,
+            event: None,
         });
     }
     list

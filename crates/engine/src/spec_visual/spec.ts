@@ -11,10 +11,12 @@ import { dateLabel, formatNumber, isDateFormat } from "./runtime/format";
 import { cultureOf, langOf, word } from "./runtime/strings";
 import { Ink, inked } from "./runtime/contrast";
 import { nothing, roomOver, sayCuts, sayEmpty, unplaced, unread, whyEmpty, withRows } from "./runtime/cuts";
-import { LegendView, SWATCH, legendFirst, legendRowOf, legendTitleBefore, mirrorLegend } from "./runtime/legend";
+import { Key, LegendView, keyOf, legendFirst, legendRowOf, legendTitleBefore, mirrorLegend, pushKey, reach, settleRow } from "./runtime/legend";
+import { Clear } from "./runtime/clear";
 import { Taken, everyTick, legendIn, nameIn, titled } from "./runtime/room";
+import { settle } from "./runtime/readable";
 import { aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
-import { Look, PALETTES, PRESETS, bar, clipTo, dim, dot, estW, lookOf, minimal, onColor, part, pushCard, radius, swatch, tile, valueLabel, widthUnits } from "./runtime/style";
+import { ALIGNS, LEGEND_GAP, Look, PALETTES, PRESETS, along, bar, bold, clipTo, dim, dot, estW, ledBy, lineWidth, lookOf, minimal, onColor, part, pushCard, radius, tile, valueLabel, widthUnits } from "./runtime/style";
 
 export const SPEC_VERSION = 1;
 export const MAX_SPEC_BYTES = 32 * 1024;
@@ -115,6 +117,8 @@ export interface Spec {
     legendBelow: boolean;
     /** The side the legend stands at (`Left` or `Right`; "": at the top or under the plot). */
     legendSide: string;
+    /** Where the legend stands along its side (`legendAlign`; null: at its start). */
+    legendAlign: number | null;
     /** The legend's title (`legendTitle`): drawn when `show`; without a text the category field's name, where the legend names categories. */
     legendTitle: { show: boolean; text: string };
     grid: GridLook;
@@ -519,7 +523,7 @@ export function parse(v: any): Spec {
     if (!isObj(v)) {
         throw fault("the spec must be a JSON object", "");
     }
-    keys(v, ["$schema", "version", "padding", "palette", "style", "text", "x", "y", "y2", "legend", "legendPosition", "legendTitle", "grid", "axisColor", "plotArea", "outline", "marks", "facet"], "spec");
+    keys(v, ["$schema", "version", "padding", "palette", "style", "text", "x", "y", "y2", "legend", "legendPosition", "legendAlign", "legendTitle", "grid", "axisColor", "plotArea", "outline", "marks", "facet"], "spec");
     if (v.version !== undefined && v.version !== SPEC_VERSION) {
         throw fault("{0} is the version BIcraft reads", "spec.version", SPEC_VERSION);
     }
@@ -549,6 +553,10 @@ export function parse(v: any): Spec {
     if (v.legendPosition !== undefined && LEGEND_PLACES.indexOf(v.legendPosition) < 0) {
         throw fault("one of {0}", "spec.legendPosition", LEGEND_PLACES.join(", "));
     }
+    if (v.legendAlign !== undefined && ALIGNS.indexOf(v.legendAlign) < 0) {
+        throw fault("one of {0}", "spec.legendAlign", ALIGNS.join(", "));
+    }
+    const legendAlign = along(v.legendAlign);
     const legendBelow = v.legendPosition === "bottom";
     const legendSide = v.legendPosition === "left" ? "Left" : v.legendPosition === "right" ? "Right" : "";
     const lt = partOf(v.legendTitle, ["show", "text"], "spec.legendTitle");
@@ -635,7 +643,7 @@ export function parse(v: any): Spec {
     if (x.sort !== null && x.sort.by === null && !marks.some((m) => m.stack)) {
         throw fault("`stack` sorts by the stacked bars' total, and no mark has `stack`", "spec.x.sort.field");
     }
-    return { padding, palette, ownPalette, style, text, x, y, y2, legend, legendBelow, legendSide, legendTitle, grid, axisColor, plotArea, outline, marks, facet };
+    return { padding, palette, ownPalette, style, text, x, y, y2, legend, legendBelow, legendSide, legendAlign, legendTitle, grid, axisColor, plotArea, outline, marks, facet };
 }
 
 /** The spec's `text` (font and number settings of its text elements), checked; colours upper case, decimals whole. */
@@ -721,7 +729,7 @@ function styleOf(v: any): any {
     if (!isObj(v)) {
         throw fault("an object is needed", "spec.style");
     }
-    keys(v, ["preset", "palette", "rounded", "gradient", "shadow", "animation", "card", "pills", "direction"], "spec.style");
+    keys(v, ["preset", "palette", "rounded", "gradient", "shadow", "animation", "card", "pills", "direction", "focus"], "spec.style");
     const lists: [string, string[]][] = [["preset", PRESETS], ["palette", PALETTES], ["direction", DIRECTIONS]];
     for (const [k, list] of lists) {
         if (v[k] !== undefined && !(typeof v[k] === "string" && list.indexOf(v[k]) >= 0)) {
@@ -732,6 +740,9 @@ function styleOf(v: any): any {
         if (v[k] !== undefined) {
             boolOf(v[k], `spec.style.${k}`);
         }
+    }
+    if (v.focus !== undefined) {
+        textOf(v.focus, "spec.style.focus");
     }
     return v;
 }
@@ -1722,7 +1733,8 @@ export function layout(given: Spec, data: SpecData, w: number, h: number, hits?:
     }
     const room = roomOver(cuts, h);
     const out = laidOut(given, data, w, room, points, theme, more);
-    const k = lookOf(given.style, theme);
+    const k = lookFor(given, data, theme);
+    settle(out, k, h);
     if (room < h) {
         sayCuts(cuts, out, k, data.lang, w, h);
     }
@@ -2065,7 +2077,8 @@ function withSide(spec: Spec, data: SpecData, look: Look, items: Item[], w: numb
     const t = textOpts(spec.text, "legend", look.name, look.text);
     const title = legendTitleOf(spec, data);
     const names = items.map((i) => i[0]);
-    const wide = sideWidth(title, names, t.set.size, w);
+    const key = keyFor(items);
+    const wide = sideWidth(title, names, key, t.set.size, w);
     const mine: Hit[] = [];
     const inner = wide > 0 ? plot(w - wide, hits ? mine : undefined) : [];
     if (inner.length === 0) {
@@ -2075,7 +2088,7 @@ function withSide(spec: Spec, data: SpecData, look: Look, items: Item[], w: numb
     if (card) {
         pushCard(out, look, w, h);
     }
-    sideLegend(out, look, place, wide, title, names, items.map((i) => i[1]), t.set.size, look.text, w, h, (p) => dressed(p, t), (p, i) => inked(p, items[i][2].kind, items[i][2].n));
+    sideLegend(out, look, place, wide, title, names, items.map((i) => i[1]), key, t.set.size, look.text, w, h, (p) => dressed(p, t), (i) => items[i][2]);
     const dx = place === "Left" ? wide : 0;
     const base = out.length;
     for (const hit of mine) {
@@ -2093,13 +2106,18 @@ function withSide(spec: Spec, data: SpecData, look: Look, items: Item[], w: numb
     return out;
 }
 
+/** The room each of the legend's `items` gives its swatch: a line's when one is a line. */
+function keyFor(items: Item[]): Key {
+    return items.some((i) => i[2].kind === "dash") ? "dotted" : "bar";
+}
+
 /** The legend row at `head`, after its `title` ("": none): a swatch and a name per item, from item `first` with how many are out of view when they do not all fit. Returns the view of a row that overflows. */
 function pushLegend(out: Prim[], look: Look, title: string, items: Item[], pad: number, head: number, w: number, TL: TextSet, name: number, first: number): LegendView | null {
     const ly = head + (TL.size - name) / 2;
     const height = 18 + (TL.size - name);
     const before = out.length;
     const x0 = legendTitleBefore(out, look, title, pad, ly + 9, w - pad, TL.size, (p) => styled(TL.color === look.text ? p : Object.assign(p, { fill: TL.color }), TL));
-    const at = { x0, right: w - pad, top: head, height, bar: head + height - 4, gap: 12, size: TL.size };
+    const at = { x0, right: w - pad, top: head, height, bar: head + height - 4, gap: 12, size: TL.size, key: reach(keyFor(items)) };
     const row = legendRowOf(items.map((i) => i[0]), (s) => clipTo(s, 30), at, first, look.text);
     if (row.entries.length === 0 && title !== "") {
         // the title left no room for an entry: the entries alone
@@ -2109,12 +2127,13 @@ function pushLegend(out: Prim[], look: Look, title: string, items: Item[], pad: 
     const written = (x: number, s: string) => styled(text(x, ly + 9, s, TL.size, TL.color, "start", 0), TL);
     for (const e of row.entries) {
         const it = items[e.i];
-        out.push(inked(swatch(look, e.x, ly + 4, 10, it[1]), it[2].kind, it[2].n));
-        out.push(written(e.x + SWATCH, e.name));
+        pushKey(out, look, keyOf(it[2].kind), e.x, ly + 9, it[1], it[2].kind, it[2].n);
+        out.push(written(e.x + at.key, e.name));
     }
     if (row.mark) {
         out.push(written(row.mark.x, row.mark.name));
     }
+    settleRow(out, before, row.end, w - pad, look);
     return row.view;
 }
 
@@ -2147,12 +2166,20 @@ function pushGrid(out: Prim[], g: GridLook, look: Look, lines: number[][], count
 }
 
 /** `layout` over the rows in the data's order. */
+/** The look a spec asks for over `data` in a report whose theme is `theme` (its colours alone, or `{colors, background}`). */
+function lookFor(given: Spec, data: SpecData, theme: any): Look {
+    const k = lookOf(given.style, Array.isArray(theme) ? { colors: theme } : theme && typeof theme === "object" ? theme : { colors: [] });
+    k.align = given.legendAlign;
+    // under Bold one of the series the legend names is in colour
+    return k.focus === "" || !bold(k) ? k : ledBy(k, legendItems(resolve(given, data, k.palette).spec, data, k.palette).map((i) => i[0]));
+}
+
 function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit[] | undefined, theme: any, panel: Panel, extra: Extra): Prim[] {
     const out: Prim[] = [];
     if (!isFinite(w) || !isFinite(h)) {
         return out;
     }
-    const look = lookOf(given.style, Array.isArray(theme) ? { colors: theme } : theme && typeof theme === "object" ? theme : { colors: [] });
+    const look = lookFor(given, data, theme);
     const tick = look.tick;
     const name = look.name;
     const palette = given.ownPalette ? given.palette : look.palette;
@@ -2178,7 +2205,7 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
     const rtitle = rightMarks ? spec.y2.title : null;
     const percent = spec.marks.some((m) => m.stack && m.percent);
     const below = spec.legendBelow;
-    const legendH = 18 + (TL.size - name);
+    const legendH = 18 + LEGEND_GAP + (TL.size - name);
     // a line saying which measures are not drawn (a small multiple: its title), then the legend
     // row, then half the top y tick label (10 px text centred on its tick) and 1 px; larger text
     // takes more room
@@ -2269,6 +2296,8 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
     });
     const labels: Label[] = [];
     const taken = new Taken(w);
+    // the lines of the marks
+    const lines = new Clear();
     const stackedAreas = spec.marks.map((m, i) => (m.stack && m.kind === "area" ? i : -1)).filter((i) => i >= 0);
     spec.marks.forEach((m, mi) => {
         // the stacked areas are drawn together where the first one comes, so that none covers a
@@ -2285,15 +2314,27 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
             // a mark on the right axis is drawn on its scale
             const left = f.y;
             f.y = y2dom;
-            mark(f, m, mi, [Math.max(nb, 1), slots[mi]], out, hits, labels, taken);
+            mark(f, m, mi, [Math.max(nb, 1), slots[mi]], out, hits, labels, taken, lines);
             f.y = left;
         } else {
-            mark(f, m, mi, [Math.max(nb, 1), slots[mi]], out, hits, labels, taken);
+            mark(f, m, mi, [Math.max(nb, 1), slots[mi]], out, hits, labels, taken, lines);
         }
     });
     // the values over the marks, those that have a place of their own
     const foot = spec.x.axis ? bottom + 3 : h;
     for (const l of labels) {
+        // over the line that would cross it, where there is room
+        if (l.over >= 0) {
+            const at = l.at;
+            let up = 0;
+            while (up <= RISE && (up === 0 || at[1] - up >= 0) && !lines.uncrossed([at[0], at[1] - up - 3, at[2], at[3] - up + 3], l.over)) {
+                up += RISE_STEP;
+            }
+            if (up > 0 && up <= RISE && at[1] - up >= 0) {
+                l.at = [at[0], at[1] - up, at[2], at[3] - up];
+                l.prims = l.prims.map((p) => Object.assign({}, p, { y: r2(p.y - up) }));
+            }
+        }
         if (l.at[3] > foot || (spec.y.axis && l.at[0] < left - 3.01) || !taken.place(l.at, l.within)) {
             continue;
         }
@@ -2392,7 +2433,7 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
         pushNotice(out, look, notice, pad, w);
     }
     if (legend) {
-        extra.legend = pushLegend(out, look, legendTitleOf(spec, data), items, pad, below ? footOf() - pad : head, w, TL, name, legendFirst(data.legendFirst));
+        extra.legend = pushLegend(out, look, legendTitleOf(spec, data), items, pad, below ? footOf() - pad + LEGEND_GAP : head, w, TL, name, legendFirst(data.legendFirst));
     }
     return out;
 }
@@ -2486,7 +2527,7 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
     const shown = Math.min(keys.length, MAX_PANELS);
     const drawn = (i: number) => panelOf[i] < shown;
     const independent = given.facet.independent;
-    const look = lookOf(given.style, Array.isArray(theme) ? { colors: theme } : theme && typeof theme === "object" ? theme : { colors: [] });
+    const look = lookFor(given, data, theme);
     const name = look.name;
     const palette = given.ownPalette ? given.palette : look.palette;
     const { spec, hidden } = resolve(given, data, palette);
@@ -2584,7 +2625,7 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
     }
     const headOf = (n: boolean) => pad + (n ? 14 : 0);
     const below = spec.legendBelow;
-    const legendH = 18 + (TL.size - name);
+    const legendH = 18 + LEGEND_GAP + (TL.size - name);
     const topOf = (n: boolean, lg: boolean) => headOf(n) + (lg ? legendH : 0);
     // the grid of `count` panels under a notice and a legend: about square unless the spec gives its
     // columns, panels inset by half the padding: its top, columns and a panel's sides
@@ -2662,7 +2703,7 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
         pushNotice(out, look, notice, pad, w);
     }
     if (legend) {
-        extra.legend = pushLegend(out, look, legendTitleOf(spec, data), items, pad, below ? foot - pad : head, w, TL, name, legendFirst(data.legendFirst));
+        extra.legend = pushLegend(out, look, legendTitleOf(spec, data), items, pad, below ? foot - pad + LEGEND_GAP : head, w, TL, name, legendFirst(data.legendFirst));
     }
     return out;
 }
@@ -2748,9 +2789,15 @@ interface Label {
     row: number;
     at: number[];
     within: boolean;
+    /** The mark it is over, and may go higher (-1: it stays). */
+    over: number;
 }
 
-function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits: Hit[] | undefined, labels: Label[], taken: Taken): void {
+/** How far over its place a value goes to keep clear of another mark's line, and by which step. */
+const RISE = 36;
+const RISE_STEP = 2;
+
+function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits: Hit[] | undefined, labels: Label[], taken: Taken, lines: Clear): void {
     const n = f.n;
     // the data labels' text settings (their colour by default: the look's ink, on a chip when it has one)
     const tl = textSet(f.spec, "labels", f.look.value, "");
@@ -2785,7 +2832,7 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits: 
             }
             styled(ps[t], tl);
             const q = ps[t];
-            labels.push({ prims: ps, text: t, row: i, at: [q.x - wide / 2, q.y - high / 2, q.x + wide / 2, q.y + high / 2], within: side === "c" });
+            labels.push({ prims: ps, text: t, row: i, at: [q.x - wide / 2, q.y - high / 2, q.x + wide / 2, q.y + high / 2], within: side === "c", over: side === "n" ? mi : -1 });
         }
     };
     // row i's primitive with what tells its series, category or value in high contrast
@@ -2894,9 +2941,10 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits: 
         const c = f.markColor(m, mi);
         for (const r of runs) {
             if (m.kind === "line") {
+                lines.line(mi, r);
                 const modern = !minimal(f.look);
                 if (r.length >= 2) {
-                    out.push(inked({ t: "path", points: r.map((q) => [q[0], q[1]]), stroke: c, width: r2(f.sizeAt(m, 0, modern ? 2.5 : 2)) }, "dash", mi));
+                    out.push(inked({ t: "path", points: r.map((q) => [q[0], q[1]]), stroke: c, width: r2(f.sizeAt(m, 0, lineWidth(f.look))) }, "dash", mi));
                 }
                 // Modern and Bold: a marker on each point of a short line, ringed in the surface;
                 // a stacked line's lone point has one in every look

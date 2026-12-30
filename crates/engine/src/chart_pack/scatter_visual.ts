@@ -10,7 +10,7 @@ import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructor
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, lineOptions, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, optNum } from "./kit";
-import { Look, color as colorOf, mix } from "./runtime/style";
+import { Look, bold, color as colorOf, mix } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
 import { MAX_LABELS, MAX_POINTS, layoutScatter } from "./scatter";
 import { objectValue } from "./runtime/data";
@@ -117,7 +117,7 @@ export class Visual extends PackVisual implements IVisual {
             names: this.cols.map((c) => (c ? c.name : "")),
             selected,
             options: Object.assign(lineOptions(dv), {
-                markerSize: objectValue(dv, "markers", "size", 5),
+                markerSize: objectValue(dv, "markers", "size", NaN),
                 markerFill: objectValue(dv, "markers", "fill", true),
                 markerBorder: objectValue(dv, "markers", "border", true),
                 fillOpacity: objectValue(dv, "markers", "opacity", 70),
@@ -140,6 +140,7 @@ export class Visual extends PackVisual implements IVisual {
                 fontSize: numberOrNull(dv, "labels", "fontSize"),
                 showLegend: objectValue(dv, "legend", "show", true),
                 legendPosition: objectValue(dv, "legend", "position", "Top"),
+                legendAlign: objectValue(dv, "legend", "align", ""),
                 legendTitleShow: objectValue(dv, "legend", "showTitle", false),
                 legendTitle: objectValue(dv, "legend", "titleText", ""),
                 xStart: objectValue(dv, "categoryAxis", "start", NaN),
@@ -204,7 +205,7 @@ export class Visual extends PackVisual implements IVisual {
         const k = this.look();
         const markers = card("markers", L("Markers"), [
             group("markers_group", L("Markers"), [
-                number("markers", "size", L("Size"), objectValue(dv, "markers", "size", 5), 2, 20),
+                number("markers", "size", L("Size"), objectValue(dv, "markers", "size", bold(this.look()) ? 7 : 5), 2, 20),
                 toggle("markers", "fill", L("Fill"), objectValue(dv, "markers", "fill", true)),
                 toggle("markers", "border", L("Border"), objectValue(dv, "markers", "border", true)),
                 number("markers", "opacity", L("Fill opacity (%)"), objectValue(dv, "markers", "opacity", 70), 10, 100),

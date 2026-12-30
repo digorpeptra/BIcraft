@@ -1047,7 +1047,7 @@ fn kpis_follow_the_renderer() {
         "box.w / 2 - vpx * 0.097",
         "pRect(P, bx - bw / 2, iy + gh * 0.32, bw, bw, color);",
         ": vc + vpx * 0.57",
-        "pText(P, x0 + tw(head + ' ', px, gwt), y, dist, px, ctx.fg, { wt: gwt });",
+        "pText(P, x0 + tw(head + ' ', px, gwt), y, dist, px, own('distance_color', ctx.fg), { wt: gwt });",
         "fmtKpi(value, vcol, ctx, finite(ind.display_units) ? ind.display_units : null, prec)",
     ] {
         assert!(k.contains(needle), "kpiChart lacks {needle}");

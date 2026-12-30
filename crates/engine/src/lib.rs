@@ -34,10 +34,12 @@ mod builtin_visuals;
 pub mod bvis;
 mod cache_abf;
 mod calc_group;
+mod calendar_order;
 mod call_scope;
 mod canvas_edit;
 mod cdm;
 mod cdm_manifest;
+mod chart_events;
 pub mod chart_pack;
 mod citest;
 mod citest_dax;
@@ -84,6 +86,7 @@ mod export_pdf;
 mod export_windows;
 mod fhir;
 mod field_param_queries;
+mod field_swap;
 mod file_advice;
 mod filter_edit;
 mod filter_pane_format;
@@ -94,6 +97,7 @@ mod google_analytics;
 mod google_sheets;
 mod groups;
 mod hana;
+mod heat_grid;
 mod hierarchy;
 mod hierarchy_set;
 mod history;
@@ -114,6 +118,10 @@ mod lineage;
 mod m_assist;
 mod m_error_context;
 mod m_export;
+mod macro_file;
+mod macro_record;
+mod macro_run;
+mod macros;
 mod measure_template;
 mod merge;
 mod merge_check;
@@ -152,6 +160,7 @@ mod postgres;
 mod preview;
 #[doc(hidden)]
 pub use preview::fuzz;
+mod fetched;
 mod query_by_example;
 mod query_check;
 mod query_combine;
@@ -360,8 +369,8 @@ pub fn give_back_memory() {
 }
 
 pub use call_scope::{
-    AuthorScope, CancelScope, ServedRoles, ServedScope, author, cancel_with, served_now, served_roles,
-    stop_with,
+    AuthorScope, CancelScope, LanguageScope, ServedRoles, ServedScope, author, cancel_with, reader_language,
+    served_now, served_roles, stop_with,
 };
 pub use clickhouse::ClickHouseCredentials;
 pub use clock::{
@@ -816,6 +825,8 @@ pub struct Session {
     pub(crate) dax_queries: dax_queries::State,
     /// The TMDL view's script tabs of the open file (`dax_queries.rs`).
     pub(crate) tmdl_scripts: dax_queries::State,
+    /// The macros being recorded (`macro_record.rs`).
+    pub(crate) recordings: macro_record::Recordings,
     /// What `dax.cancel` moves on to stop the running `dax.evaluate` runs (`dax_queries.rs`).
     dax_cancel: dax_queries::Cancel,
     /// The order of [`Session::last_command`] among the session's runs (shared runs included).
@@ -999,6 +1010,15 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "visual.refresh",
     // this user's settings and caches: nothing of the open file
     "view.kept",
+    // this user's macros (their files, the recording): only `macro.run` edits the open file
+    "macro.record",
+    "macro.stop",
+    "macro.list",
+    "macro.get",
+    "macro.check",
+    "macro.save",
+    "macro.edit",
+    "macro.remove",
 ];
 
 /// Whether `id` may change the session (every command but [`READ_ONLY_COMMANDS`]).
@@ -1138,7 +1158,7 @@ impl std::fmt::Debug for Loading {
     }
 }
 
-/// What a save of a `.pbix` or its refresh does now, table after table ([`Session::set_writing`]). Several
+/// What a save, a refresh or an export of pages does now, table after table ([`Session::set_writing`]). Several
 /// tables may be loaded at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Writing<'a> {
@@ -1148,9 +1168,22 @@ pub enum Writing<'a> {
     Table(&'a str, usize),
     /// Every table is: the file is put together.
     File,
+    /// So many pages are drawn, of so many.
+    Drawing(usize, usize),
 }
 
-/// Who is told what a save or a refresh does ([`Session::set_writing`]).
+impl std::fmt::Display for Writing<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Writing::Loading(table) => write!(f, "loading `{table}`"),
+            Writing::Table(table, rows) => write!(f, "writing `{table}`, rows: {rows}"),
+            Writing::File => f.write_str("putting the file together"),
+            Writing::Drawing(done, of) => write!(f, "drawing the pages, {done} of {of}"),
+        }
+    }
+}
+
+/// Who is told what a long command does ([`Session::set_writing`]).
 #[derive(Clone)]
 pub(crate) struct Teller(Arc<dyn Fn(Writing<'_>) + Send + Sync>);
 
@@ -1167,20 +1200,22 @@ impl std::fmt::Debug for Teller {
 }
 
 /// The error text of a DAX evaluation stopped by [`Session::set_cancel`]'s flag.
-pub const CANCELLED: &str = "cancelled by the client";
+pub const CANCELLED: &str = bicraft_env::deadline::CANCELLED;
 
 impl Session {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Sets (or clears) the flag another thread raises to stop the running command. The DAX
-    /// evaluator checks it where it checks its time budget (`dax.evaluate` then fails with
-    /// [`CANCELLED`]), and so does the M evaluator of `query.preview` and `query.profile`;
-    /// other commands run to completion. The MCP HTTP transport raises it when
+    /// Sets (or clears) the flag another thread raises to stop the running command, which then fails with
+    /// [`CANCELLED`] in its text and leaves the files and the session as they were. Every command looks at
+    /// it where it looks at the time a server gives it (`bicraft_env::deadline`); one whose file is in its place, or
+    /// that ends before it looks again, is done and says so. The MCP HTTP transport raises it when
     /// the client closes the request's response stream.
-    pub fn set_cancel(&mut self, flag: Option<Arc<AtomicBool>>) {
-        self.cancel = flag;
+    /// The MCP stdio transport raises it for `notifications/cancelled`. A batch also stops between two of
+    /// its steps. Gives the flag there was.
+    pub fn set_cancel(&mut self, flag: Option<Arc<AtomicBool>>) -> Option<Arc<AtomicBool>> {
+        std::mem::replace(&mut self.cancel, flag)
     }
 
     /// `told` gets a table's name just before a visual's query loads its rows from their source
@@ -1190,10 +1225,17 @@ impl Session {
         self.loading = Some(Loading(Box::new(told)));
     }
 
-    /// `told` gets what a save of a `.pbix` or its refresh does, as it begins it, so that a front end says how far a
+    /// `told` gets what a save, a refresh or an export of pages does, as it begins it, so that a front end says how far a
     /// long one is. Called from the threads that load the tables.
     pub fn set_writing(&mut self, told: impl Fn(Writing<'_>) + Send + Sync + 'static) {
         self.writing = Some(Teller(Arc::new(told)));
+    }
+
+    /// Tells what a long command does ([`Session::set_writing`]).
+    pub(crate) fn tell_writing(&self, now: Writing<'_>) {
+        if let Some(told) = &self.writing {
+            told.tell(now);
+        }
     }
 
     /// The rows of `table` are about to be loaded ([`Session::set_loading`]).
@@ -1224,13 +1266,16 @@ impl Session {
             .collect()
     }
 
-    /// Whether the cancel flag ([`Session::set_cancel`]) is raised.
+    /// Whether the cancel flag ([`Session::set_cancel`]) is raised, the call's own, or its time is over;
+    /// never once the command is past what can be cancelled ([`bicraft_env::deadline::placed`]).
     pub fn is_cancelled(&self) -> bool {
-        self.cancel
-            .as_ref()
-            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-            || call_scope::cancelled()
-            || self.dax_cancelled()
+        !bicraft_env::deadline::is_placed()
+            && (self
+                .cancel
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                || call_scope::cancelled()
+                || self.dax_cancelled())
     }
 
     /// The last command run on this session, shared runs ([`Session::execute_shared`])
@@ -1297,8 +1342,11 @@ impl Session {
         // `recovery.apply` replays commands through this function: each is its own history step
         // and journal line, so the apply itself is neither
         // and so does `template.new`, whose steps run as one batch (one undo step, one journal
-        // batch)
-        let replaying = id == "recovery.apply" || id == "template.new";
+        // batch), and `macro.run`
+        let replaying = matches!(id, "recovery.apply" | "template.new" | "macro.run");
+        // what another document is made of is no part of the macro being recorded
+        let aside =
+            matches!(id, "recovery.apply" | "template.new").then(|| std::mem::take(&mut self.recordings));
         // the relationship dialogs' review (`check: true`) changes nothing: no undo step, no
         // journal line, no new revision (the preview's caches stay)
         // and so does `m.format` without `apply` (it only returns the formatted text), and the
@@ -1325,6 +1373,11 @@ impl Session {
             recovery::before(self, id, params)
         };
         let queries = mquery::before(self, id);
+        let recorded = if probe || is_dry(params) {
+            None
+        } else {
+            macro_record::before(self, id)
+        };
         // (what is shown from another reading of the sources follows, as after a refresh)
         if direct_query::renew(self) {
             self.revision = self.revision.saturating_add(1);
@@ -1332,6 +1385,8 @@ impl Session {
         }
         let kept = history::keeps_others(self, id);
         let within = self.within_limits([id]);
+        let _scripts = call_scope::scripts_kept();
+        let _question = call_scope::question();
         // (what opens or refreshes loads the tables itself, and needs the memory; a save takes the rows as they
         // were read)
         let forgets = ["file.", "project."].iter().any(|p| id.starts_with(p))
@@ -1414,6 +1469,11 @@ impl Session {
         {
             field_param_queries::adopt_legacy(self.model.as_ref(), self.report.as_mut());
         }
+        if let Ok(answer) = &result
+            && !probe
+        {
+            fetched::follow(self, id, answer);
+        }
         history::after(self, id, before, result.is_ok());
         if result.is_ok() && is_mutating(id) && !probe {
             self.revision = self.revision.saturating_add(1);
@@ -1425,6 +1485,12 @@ impl Session {
             disk::note_rows(self);
         }
         recovery::after(self, id, params, journal, result.is_ok());
+        if result.is_ok() {
+            macro_record::after(self, id, params, recorded);
+        }
+        if let Some(recordings) = aside {
+            self.recordings = recordings;
+        }
         server_limits::tell_storage(&mut result);
         drop(unhurried);
         drop(within);

@@ -966,6 +966,62 @@ fn one_series_data_colours_colour_the_measure_on_a_numeric_axis() {
     );
 }
 
+/// What is evaluated for one reader answers those of every language, but where a value reads the
+/// language: then each has their own, the last shown of a paused report too.
+#[test]
+fn readers_of_every_language_share_the_answers_that_do_not_read_it() {
+    use crate::{UiLanguage, reader_language};
+    let clock = |s: &Session, tag: &str| {
+        let _reader = reader_language(Some(UiLanguage::parse(tag).unwrap()));
+        let limits = super::rls::unlimited(s);
+        super::clock_key(
+            s,
+            &super::PreviewLimits {
+                now: 45_000.5,
+                ..limits
+            },
+        )
+    };
+    let mut s = shop();
+    let plain = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Total]"}]));
+    assert_eq!(clock(&s, "fr-FR"), clock(&s, "ja-JP"));
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Hello",
+               "expression": "SWITCH(LEFT(USERCULTURE(), 2), \"fr\", \"Bonjour\", \"Hello\")"}),
+    );
+    let v = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Hello]"}]));
+    assert_ne!(clock(&s, "fr-FR"), clock(&s, "ja-JP"));
+    let shown = |s: &Session, tag: &str, v: &str| {
+        let _reader = reader_language(Some(UiLanguage::parse(tag).unwrap()));
+        assert_eq!(s.snapshot()["ui"]["language"], tag);
+        data(s, v)
+    };
+    for (tag, word) in [("fr-FR", "Bonjour"), ("ja-JP", "Hello"), ("fr-FR", "Bonjour")] {
+        assert_eq!(rows(&shown(&s, tag, &v)), vec![json!([word])], "{tag}");
+        assert_eq!(rows(&shown(&s, tag, &plain)), vec![json!([1162.5])], "{tag}");
+    }
+    // the session's language is its own again, and a render's goes before the reader's
+    assert_eq!(s.snapshot()["ui"]["language"], "en-US");
+    {
+        let _reader = reader_language(Some(UiLanguage::parse("fr-FR").unwrap()));
+        let _render = crate::call_scope::view(Some(UiLanguage::parse("de-DE").unwrap()), None, None);
+        assert_eq!(s.snapshot()["ui"]["language"], "de-DE");
+    }
+    // paused, on another state: what one reader was shown is not given to one of another language
+    assert_eq!(rows(&shown(&s, "fr-FR", &v)), vec![json!(["Bonjour"])]);
+    run(&mut s, "report.pause_visuals", json!({}));
+    run(
+        &mut s,
+        "measure.set",
+        json!({"table": "Sales", "name": "Hello",
+               "expression": "SWITCH(LEFT(USERCULTURE(), 2), \"fr\", \"Salut\", \"Hi\")"}),
+    );
+    let late = shown(&s, "ja-JP", &v).to_string();
+    assert!(!late.contains("Bonjour") && !late.contains("Salut"), "{late}");
+}
+
 /// `USERCULTURE()` is the language the reader chose, in a visual whose answer is kept too; what is
 /// computed for every reader, a role's rows or a calculated table, has none (G442).
 #[test]

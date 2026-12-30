@@ -13,14 +13,14 @@ import { Point, cellOf } from "./base";
 import { TableVisual } from "./host";
 import { Hit } from "./kit";
 import { MAX_ROWS } from "./runtime/cuts";
-import { MAX_COLS, MAX_LEVELS, MAX_VALUES, TOTAL, layoutMatrix } from "./matrix";
+import { MAX_COLS, MAX_LEVELS, MAX_VALUES, NEGATIVE, TOTAL, layoutMatrix } from "./matrix";
 import { Drawn, lineOf, valueText } from "./parts";
 import { Contrast } from "./runtime/contrast";
 import { Card, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
 import { ownFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { langOf } from "./runtime/strings";
-import { Look, mix } from "./runtime/style";
+import { Look, bold, color as colorOf, mix } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
 import { TooltipItem } from "./runtime/tooltips";
 
@@ -136,8 +136,11 @@ export class Visual extends TableVisual implements IVisual {
                 this.colsLeft += 1;
                 continue;
             }
+            // a date: a line for each row goes over them
+            const date = ids.length + (measure || totalled ? 0 : 1) === deep && d.indexOf(TOTAL) < 0 ? here[deep - 1] : null;
+            const at = date && date.value instanceof Date ? cellOf(date.value) : undefined;
             const v = this.values.length > 1 && typeof node.levelSourceIndex === "number" ? node.levelSourceIndex : 0;
-            out.push({ nodes: here, texts: t, drawn: { path: t, ids: d, v } });
+            out.push({ nodes: here, texts: t, drawn: { path: t, ids: d, v, at } });
         }
         if (out.length === 0 && this.values.length > 0) {
             out.push({ nodes: [], texts: [], drawn: { path: [], ids: [], v: 0 } });
@@ -200,6 +203,13 @@ export class Visual extends TableVisual implements IVisual {
             options: {
                 rowHeadWidth: this.widths.rowHead || this.value("widths", "rowHead", 0),
                 columnWidth: this.widths.column || this.value("widths", "column", 0),
+                fillWidth: this.value("widths", "fill", true),
+                barsShow: this.value("bars", "show", false),
+                barsValue: this.value("bars", "value", ""),
+                barsColor: this.value("bars", "color", ""),
+                barsNegative: this.value("bars", "negative", ""),
+                lineShow: this.value("rowLine", "show", false),
+                lineColor: this.value("rowLine", "color", ""),
                 rowPadding: this.value("grid", "rowPadding", NaN),
                 bands: this.value("grid", "bands", false),
                 bandColor: this.value("grid", "bandColor", ""),
@@ -239,7 +249,7 @@ export class Visual extends TableVisual implements IVisual {
             const at = nodes.findIndex((n) => n && n.isSubtotal);
             return at < 0 ? nodes : nodes.slice(0, at);
         };
-        return { rows: r ? whole(r.nodes) : [], cols: c ? whole(hit.part === "col" ? c.nodes.slice(0, hit.level + 1) : c.nodes.slice(0, this.columnSources.length)) : [] };
+        return { rows: r ? whole(r.nodes) : [], cols: c ? whole(c.nodes.slice(0, hit.part === "col" ? hit.level + 1 : hit.part === "line" ? this.columnSources.length - 1 : this.columnSources.length)) : [] };
     }
 
     private id(hit: Hit): any {
@@ -279,10 +289,19 @@ export class Visual extends TableVisual implements IVisual {
             }
         }
         if (c) {
-            const n = hit.part === "col" ? hit.level + 1 : c.texts.length;
+            const n = hit.part === "col" ? hit.level + 1 : hit.part === "line" ? c.texts.length - 1 : c.texts.length;
             c.texts.slice(0, n).forEach((t, i) => line(c.drawn.ids[i] === TOTAL ? "" : (this.columnSources[i] || {}).displayName, t));
         }
-        if (hit.part === "cell" && r && c) {
+        if (hit.part === "line" && r && c) {
+            // a line's cell: its first and its last value, each under its date
+            const s = this.values[c.drawn.v] || {};
+            const f = typeof s.format === "string" ? s.format : "";
+            tip.push({ displayName: "", value: typeof s.displayName === "string" ? s.displayName : "" });
+            for (const at of hit.from === hit.to ? [hit.to] : [hit.from, hit.to]) {
+                const texts = this.cols[at] ? this.cols[at].texts : [];
+                line(texts[texts.length - 1], formatValue(r.drawn.cells[at], r.drawn.formats[at] || f, this.locale));
+            }
+        } else if (hit.part === "cell" && r && c) {
             const s = this.values[c.drawn.v] || {};
             line(s.displayName, formatValue(r.drawn.cells[hit.c], r.drawn.formats[hit.c] || (typeof s.format === "string" ? s.format : ""), this.locale));
         } else if (hit.part === "col" && c && tip.length === 0) {
@@ -329,16 +348,35 @@ export class Visual extends TableVisual implements IVisual {
         return true;
     }
 
+    /** The columns drawn: the first of the dates of a line stands for them all. */
+    private places(): number[] {
+        const lines = this.value("rowLine", "show", false);
+        const seen = new Set<string>();
+        const out: number[] = [];
+        this.cols.forEach((c, i) => {
+            const key = lines && c.drawn.at !== undefined ? c.drawn.ids.slice(0, -1).concat([c.drawn.v]).join() : "";
+            if (key === "" || !seen.has(key)) {
+                seen.add(key);
+                out.push(i);
+            }
+        });
+        return out;
+    }
+
     /** Focuses the next cell with a value from row `r`, column `c` (−1: the row's name) that way, scrolling to it. */
     private go(r: number, c: number, dr: number, dc: number): void {
+        const places = this.places();
+        let p = c < 0 ? -1 : places.indexOf(c);
         for (let i = 0; i < 200; i++) {
             r += dr;
-            c += dc;
+            p += dc;
             const row = this.rows[r];
-            if (!row || c < -1 || c >= this.cols.length) {
+            if (!row || p < -1 || p >= places.length) {
                 return;
             }
-            const key = this.keyOf({ part: c < 0 ? "row" : "cell", r, c });
+            const at = p < 0 ? -1 : places[p];
+            const line = p >= 0 && this.cols[at].drawn.at !== undefined && this.value("rowLine", "show", false);
+            const key = this.keyOf({ part: p < 0 ? "row" : line ? "line" : "cell", r, c: at });
             const seen = this.focusOn(key);
             if (seen) {
                 return;
@@ -347,7 +385,7 @@ export class Visual extends TableVisual implements IVisual {
             if (down && !row.drawn.total && (r < down.first || r >= down.first + down.shown)) {
                 this.scrollTo(down, r < down.first ? r : r - down.shown + 1);
             }
-            for (let a = this.barOf(true); a && c >= 0 && !this.inView(c) && this.scrollTo(a, c < a.first ? c : a.first + 1); a = this.barOf(true)) {
+            for (let a = this.barOf(true); a && p >= 0 && !this.inView(at) && this.scrollTo(a, p < a.first ? p : a.first + 1); a = this.barOf(true)) {
                 // one column at a time: their widths differ
             }
             if (this.focusOn(key)) {
@@ -376,7 +414,7 @@ export class Visual extends TableVisual implements IVisual {
                 p.el.setAttribute("aria-label", this.say(state === "open" ? "Collapse" : "Expand") + " " + label);
                 p.el.setAttribute("aria-expanded", state === "open" ? "true" : "false");
             }
-            if (part === "cell" || part === "col") {
+            if (part === "cell" || part === "line" || part === "col") {
                 this.heads.push(c);
             }
             const [x, y, w, h] = [num(p.el, "x"), num(p.el, "y"), num(p.el, "width"), num(p.el, "height")];
@@ -442,7 +480,7 @@ export class Visual extends TableVisual implements IVisual {
     }
 
     protected textShown(text: any, k: Look): { [part: string]: TextShown } {
-        return { labels: this.shownText(text, "labels", k.name, k.label, false) };
+        return { labels: this.shownText(text, "labels", k.name + (bold(k) ? 2 : 0), k.label, false) };
     }
 
     protected cards(k: Look): Card[] {
@@ -450,7 +488,7 @@ export class Visual extends TableVisual implements IVisual {
         const g = (p: string) => this.value("grid", p, true);
         return [
             this.textCard("heading", this.say("Title"), true, true, k.name + 2, k.label, [textInput("heading", "text", this.say("Text"), this.value("heading", "text", ""))]),
-            this.textCard("columnHeaders", this.say("Column headers"), null, true, k.name, k.label, [color("columnHeaders", "background", this.say("Background color"), this.value("columnHeaders", "background", soft)), dropdown("columnHeaders", "align", this.say("Alignment"), this.value("columnHeaders", "align", "auto"), this.items(ALIGN))]),
+            this.textCard("columnHeaders", this.say("Column headers"), null, true, k.name, k.label, [color("columnHeaders", "background", this.say("Background color"), this.value("columnHeaders", "background", bold(k) ? colorOf(k, 0) : soft)), dropdown("columnHeaders", "align", this.say("Alignment"), this.value("columnHeaders", "align", "auto"), this.items(ALIGN))]),
             this.textCard("rowHeaders", this.say("Row headers"), null, false, k.name, k.label, [
                 color("rowHeaders", "background", this.say("Background color"), this.value("rowHeaders", "background", k.surface)),
                 number("rowHeaders", "indent", this.say("Indent of each level"), this.value("rowHeaders", "indent", 14), 0, 60),
@@ -467,14 +505,29 @@ export class Visual extends TableVisual implements IVisual {
                     toggle("subTotals", "rowSubtotals", this.say("Row totals"), this.value("subTotals", "rowSubtotals", true)),
                     toggle("subTotals", "columnSubtotals", this.say("Column totals"), this.value("subTotals", "columnSubtotals", true)),
                     textInput("subTotals", "label", this.say("Name of the totals"), this.value("subTotals", "label", ""), this.say("Total")),
-                    color("subTotals", "background", this.say("Background color"), this.value("subTotals", "background", soft)),
+                    color("subTotals", "background", this.say("Background color"), this.value("subTotals", "background", k.surface)),
                     color("subTotals", "color", this.say("Text color"), this.value("subTotals", "color", k.label)),
                 ]),
             ]),
             card("widths", this.say("Column widths"), [
                 group("widths_group", this.say("Column widths"), [
+                    toggle("widths", "fill", this.say("Fill the width"), this.value("widths", "fill", true)),
                     number("widths", "rowHead", this.say("Row headers (0: automatic)"), this.value("widths", "rowHead", 0), 0, 2000),
                     number("widths", "column", this.say("Value columns (0: automatic)"), this.value("widths", "column", 0), 0, 2000),
+                ]),
+            ]),
+            card("bars", this.say("Bars in the cells"), [
+                group("bars_group", this.say("Bars in the cells"), [
+                    toggle("bars", "show", this.say("Show"), this.value("bars", "show", false)),
+                    textInput("bars", "value", this.say("Value (its name)"), this.value("bars", "value", ""), String((this.values[0] || {}).displayName || "")),
+                    color("bars", "color", this.say("Color"), this.value("bars", "color", colorOf(k, 0))),
+                    color("bars", "negative", this.say("Color under zero"), this.value("bars", "negative", NEGATIVE)),
+                ]),
+            ]),
+            card("rowLine", this.say("Line for each row"), [
+                group("rowLine_group", this.say("Line for each row"), [
+                    toggle("rowLine", "show", this.say("In place of the dates in Columns"), this.value("rowLine", "show", false)),
+                    color("rowLine", "color", this.say("Color"), this.value("rowLine", "color", colorOf(k, 0))),
                 ]),
             ]),
             card("grid", this.say("Grid"), [
@@ -487,7 +540,7 @@ export class Visual extends TableVisual implements IVisual {
                     toggle("grid", "bands", this.say("Shade every other row"), this.value("grid", "bands", false)),
                     color("grid", "bandColor", this.say("Color of the shaded rows"), this.value("grid", "bandColor", soft)),
                     toggle("grid", "verticalShow", this.say("Vertical gridlines"), this.value("grid", "verticalShow", false)),
-                    number("grid", "rowPadding", this.say("Row padding"), this.value("grid", "rowPadding", 10), 0, 40),
+                    number("grid", "rowPadding", this.say("Row padding"), this.value("grid", "rowPadding", bold(k) ? 14 : 10), 0, 40),
                 ]),
             ]),
         ];
