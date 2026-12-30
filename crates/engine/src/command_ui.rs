@@ -251,7 +251,7 @@ pub enum Need {
     /// An open PBIP project.
     Project,
     /// Data `model.refresh` can refresh: an open PBIP project or PBIX file (not a PBIT, a thin
-    /// report or a model.bim).
+    /// report or a model.bim), or a model in no file that reads a database.
     Refreshable,
     /// A semantic model (an open file's, or one started with `model.new`).
     Model,
@@ -322,7 +322,7 @@ impl Need {
                     package.get(bicraft_pbix::DATA_MODEL_SCHEMA).is_none()
                         && (package.get(bicraft_pbix::DATA_MODEL).is_some() || package.has_deferred())
                 }
-                _ => false,
+                _ => crate::fetched::reads_a_source(s),
             },
             Need::Model => s.model.is_some(),
             Need::Report => s.report.is_some(),

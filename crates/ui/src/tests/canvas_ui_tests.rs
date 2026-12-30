@@ -1221,6 +1221,38 @@ fn a_resize_lays_the_visual_out_at_its_outline_while_it_runs() {
     assert_eq!(rect_of(h.state(), &card).max, r0.max + d);
 }
 
+/// What a resize copies many times a second draws the page as the whole snapshot does, a page
+/// navigator's names included, and holds no other page's visuals.
+#[test]
+fn a_page_is_drawn_the_same_from_what_a_resize_copies() {
+    let mut s = session(true);
+    let first = s.report.as_ref().unwrap().pages[0].name.clone();
+    s.execute(
+        "visual.add",
+        &json!({"page": "P2", "visual_type": "pageNavigator", "x": 10, "y": 10, "width": 500, "height": 60}),
+    )
+    .unwrap();
+    let field = json!([{"role": "Values", "field": "[Total]"}]);
+    s.execute(
+        "visual.add",
+        &json!({"page": "P2", "visual_type": "card", "x": 10, "y": 90, "width": 200, "height": 90, "fields": field}),
+    )
+    .unwrap();
+    let whole = s.snapshot();
+    let assets = crate::source::Assets::default();
+    let fonts = bicraft_render::FontBook::bundled_only();
+    for page in [0, 1] {
+        let part = canvas::of_page(&whole, page).unwrap();
+        let [a, b] = [&whole, &part].map(|snap| {
+            let key = crate::pages::Key::new(1, page, 1.0);
+            crate::pages::render(snap, &assets, &fonts, key).unwrap()
+        });
+        assert!(a.rgba == b.rgba && a.hits == b.hits, "page {page}");
+        assert!(part["report"]["pages"][1 - page].get("visuals").is_none());
+        assert_eq!(part["report"]["pages"][0]["name"], first.as_str());
+    }
+}
+
 /// The Format pane follows the click (G222): a click on a chart's empty corner formats that
 /// chart; a click on a grouped visual selects its group, whose pane offers Select its visuals,
 /// which selects them to be formatted at once; a second click formats the visual alone.

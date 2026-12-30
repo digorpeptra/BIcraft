@@ -12,11 +12,13 @@ use serde_json::{Value, json};
 
 use super::{
     Out, PAD, axis_ink, cell_label, cell_num, cell_text, compact, dashes, est, fit, grid_line, highlighted,
-    hl_num, lang_of, legend, legend_aside, legend_extra, legend_place, legend_title, line, look_of, opt_bool,
-    opt_color, opt_enum, opt_num, opt_num_or_none, opt_text, options_of, other_ink, pct_label, places_of,
-    plot_back, poly, rows_of, text, text_in,
+    hl_num, lang_of, legend, legend_aside, legend_foot, legend_place, legend_row, legend_title, line,
+    look_of, opt_bool, opt_color, opt_enum, opt_num, opt_num_or_none, opt_text, options_of, other_ink,
+    pct_label, places_of, plot_back, poly, rows_of, text, text_in,
 };
+use crate::clear::Clear;
 use crate::inks::Ink;
+use crate::legends::Key;
 use crate::look::{Look, dim, mix, text_w};
 use crate::room;
 use crate::spec::{
@@ -140,6 +142,19 @@ fn odd(j: f64) -> f64 {
 /// Lays out `{rows: [[details, legend, x, y, size]], names, options, selected?}` in a `w`×`h`
 /// visual.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
+    let mut full = false;
+    let out = laid(input, w, h, false, &mut full);
+    // no room for a name among its quadrant's points: a row of its own over the plot
+    if full {
+        laid(input, w, h, true, &mut full)
+    } else {
+        out
+    }
+}
+
+/// [`layout`]; `row`: the upper quadrants' names have a row over the plot. `full`: one of them found no
+/// place among the points.
+fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
     let o = options_of(input);
     let k = look_of(input);
     let lang = lang_of(input);
@@ -179,7 +194,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         out.cuts.nothing(false);
         return out;
     }
-    let size = opt_num(o, "markerSize", 2.0, 20.0, 5.0);
+    let size = opt_num(o, "markerSize", 2.0, 20.0, if k.staged() { 7.0 } else { 5.0 });
     let mut fill = opt_bool(o, "markerFill", true);
     let border = opt_bool(o, "markerBorder", true);
     if !fill && !border {
@@ -255,6 +270,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         opt_num_or_none(o, "yEnd"),
         5.0,
     );
+    let k = k.led_by(groups.iter().map(String::as_str));
     // the groups' colours, or the one marker colour set
     let colors: Vec<String> = (0..groups.len())
         .map(|i| {
@@ -265,12 +281,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
         })
         .collect();
+    let use_density = density == "on" || (density == "auto" && pts.len() as f64 > threshold);
     k.push_card(&mut out.prims, w, h);
     let named = show_legend
         && !place.is_empty()
         && !(groups.len() == 1 && groups.first().is_some_and(String::is_empty));
     // the legend at the left or right takes its column from the plot
-    let side = if named {
+    // (cells of a density view have no group: a scale of their colours takes the legend's row)
+    let scaled = use_density && !k.earlier;
+    let side = if named && !scaled {
         let size = (w, h);
         legend_aside(
             &mut out,
@@ -281,6 +300,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &colors,
             size,
             &tg,
+            Key::Disc,
             &Ink::Shape,
         )
     } else {
@@ -290,12 +310,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let with_legend = named && side == 0.0;
     let mut top = PAD;
     // the legend's row: at the top, or at the bottom under the x title
-    let legend_row = if with_legend {
-        20.0 + legend_extra(&k, &tg)
-    } else {
-        0.0
-    };
-    if with_legend && legend_top {
+    let legend_row = if with_legend { legend_row(&k, &tg) } else { 0.0 };
+    if with_legend && legend_top && !scaled {
         legend(
             &mut out,
             input,
@@ -307,8 +323,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             PAD + 4.0,
             w - PAD,
             &tg,
+            Key::Disc,
             &Ink::Shape,
         );
+    }
+    if legend_top {
         top = PAD + legend_row;
     }
     let bottom = if legend_top { 0.0 } else { legend_row };
@@ -346,16 +365,31 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     } else {
         top += 6.0;
     }
+    let names_at = top + 5.0;
+    if row {
+        top += k.tick + 5.0;
+    }
     // the strips leave a small visual to the points
     let strips = marginals != "none" && w >= STRIPS.0 && h >= STRIPS.1;
     let y0 = top + if strips { STRIP } else { 0.0 };
-    let x1 = w - PAD - if strips { STRIP } else { 0.0 };
+    // (half a point stands past the plot's right edge)
+    let past = if side > 0.0 && place == "Right" {
+        k.since(5.0, 0.0)
+    } else {
+        0.0
+    };
+    let x1 = w - PAD - if strips { STRIP } else { past };
     let x_row = if show_x {
         18.0 + (tx.set.size - k.tick).max(0.0)
     } else {
         4.0
     };
-    let title_row = if x_title.is_empty() {
+    // (without a title, the notes have its row to themselves)
+    let of_all = crate::cuts::unread(input, MAX_POINTS).and_then(|(read, all)| Some((read, all?)));
+    let density_said = use_density && (k.earlier || room::titled(h));
+    let title_row = if !k.earlier && x_title.is_empty() && (of_all.is_some() || density_said) {
+        14.0
+    } else if x_title.is_empty() {
         0.0
     } else {
         14.0 + (txt.set.size - k.tick).max(0.0)
@@ -417,7 +451,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let axis = axis_ink(o, &k);
     out.prims.push(line(x0, y1, x1, y1, &axis, 1.0));
     out.prims.push(line(x0, y0, x0, y1, &axis, 1.0));
-    if with_legend && !legend_top {
+    if with_legend && !legend_top && !scaled {
         legend(
             &mut out,
             input,
@@ -426,15 +460,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &groups,
             &colors,
             PAD,
-            h - PAD - legend_row + 4.0,
+            legend_foot(&k, &tg, h),
             w - PAD,
             &tg,
+            Key::Disc,
             &Ink::Shape,
         );
     }
     // the notes: the points left out past the cap, the density view
     let mut notes: Vec<String> = Vec::new();
-    if let Some((read, Some(total))) = crate::cuts::unread(input, MAX_POINTS) {
+    if let Some((read, total)) = of_all {
         let (a, b) = (
             local_num(&fmt_fixed(read as f64, 0), lang),
             local_num(&fmt_fixed(total as f64, 0), lang),
@@ -442,8 +477,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         notes.push(visual_words::fill(lang, "First {0} of {1} points", &[&a, &b]));
         out.cuts.drawn("First {0} of {1} points", &[read, total]);
     }
-    let use_density = density == "on" || (density == "auto" && pts.len() as f64 > threshold);
-    if use_density {
+    if density_said {
         let n = local_num(&fmt_fixed(pts.len() as f64, 0), lang);
         notes.push(visual_words::fill(lang, "{0} points, density view", &[&n]));
     }
@@ -472,36 +506,47 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 .push(dressed(text(x1, y, s, txt.set.size, k.text, "end"), &txt));
         }
     }
-    // the quadrants' shares keep their place: no label lies over them
-    let mut held: Vec<[f64; 4]> = Vec::new();
     if quadrants {
-        let from = out.prims.len();
-        quadrant_marks(&mut out.prims, &k, o, &pts, qx, qy, &f);
-        for p in out.prims.iter().skip(from) {
-            if let Prim::Text {
-                x,
-                y,
-                text,
-                size,
-                anchor,
-                ..
-            } = p
-            {
-                let wide = est(text, *size);
-                let a = if *anchor == "end" { x - wide } else { *x };
-                held.push([
-                    a - 2.0,
-                    y - size / 2.0 - 1.0,
-                    a + wide + 2.0,
-                    y + size / 2.0 + 1.0,
-                ]);
-            }
-        }
+        quadrant_lines(&mut out.prims, &k, o, qx, qy, &f);
     }
+    // an earlier version wrote the names in the corners, under the points
+    let nothing = Clear::default();
+    let under = if quadrants && k.earlier {
+        quadrant_names(
+            &mut out.prims,
+            &k,
+            o,
+            &pts,
+            (qx, qy),
+            &f,
+            &nothing,
+            None,
+            &mut *full,
+        )
+    } else {
+        Vec::new()
+    };
     // the marks: points (largest behind) or density cells
     let mut radius: Vec<f64> = Vec::new();
     if use_density {
-        density_cells(&mut out, &k, o, &pts, hex_size, &f);
+        let most = density_cells(&mut out, &k, o, &pts, hex_size, &f);
+        if with_legend && scaled {
+            let y = if legend_top {
+                PAD + 4.0
+            } else {
+                legend_foot(&k, &tg, h)
+            };
+            density_scale(
+                &mut out.prims,
+                &k,
+                o,
+                most,
+                y + 5.0 + (tg.set.size - k.name).max(0.0) / 2.0,
+                w,
+                lang,
+                &tg,
+            );
+        }
         radius.resize(pts.len(), 0.0);
     } else {
         let (mut smin, mut smax) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -558,6 +603,29 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     if strips {
         strip_marks(&mut out.prims, &k, o, marginals, &pts, &f);
     }
+    // what a word keeps clear of: the points (or the cells) and the trend's line
+    let mut clear = Clear::default();
+    if (quadrants || trend) && !k.earlier {
+        for (q, r) in pts.iter().zip(&radius) {
+            let (x, y) = (f.sx(q.x), f.sy(q.y));
+            // (a cell's middle may be as far as its radius from a point in it)
+            let r = if use_density { 2.0 * hex_size } else { r + 1.0 };
+            clear.mark([x - r, y - r, x + r, y + r]);
+        }
+        if let Some((a, b)) = trend_of(&pts, mx, my).filter(|_| trend) {
+            let at = |x: f64| (f.sx(x), f.sy(a + b * x));
+            clear.line(0, &[at(f.xd.lo), at(f.xd.hi)]);
+        }
+    }
+    // the quadrants' names keep their place: no label lies over them
+    let held = if k.earlier {
+        under
+    } else if quadrants {
+        let (over, found) = (row.then_some(names_at), &mut *full);
+        quadrant_names(&mut out.prims, &k, o, &pts, (qx, qy), &f, &clear, over, found)
+    } else {
+        Vec::new()
+    };
     // the point labels: the top N by y, or the selected rows
     let mut chosen: Vec<usize> = Vec::new();
     if label_mode == "top" {
@@ -634,9 +702,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         // a label that would lie over a quadrant's share goes a line down, or up
         let box_at = |ty: f64| [bx0, ty - half, bx0 + tw, ty + half];
         let line = font_size + 4.0;
-        let Some(ty) = [ty, ty + line, ty - line].into_iter().find(|t| {
+        // (nor over a point, where one of the three is free)
+        let open = |t: &f64| {
             t - half >= y0 - 0.01 && t + half <= y1 + 0.01 && !held.iter().any(|b| meets(b, &box_at(*t)))
-        }) else {
+        };
+        let lines = [ty, ty + line, ty - line];
+        let bare = lines
+            .iter()
+            .find(|t| !k.earlier && open(t) && !over(bx0, bx0 + tw, **t));
+        let Some(&ty) = bare.or_else(|| lines.iter().find(|t| open(t))) else {
             continue;
         };
         let boxed = box_at(ty);
@@ -655,19 +729,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // the trend's R² text keeps clear of the point labels; a label it cannot avoid is left out
     let boxes: Vec<[f64; 4]> = tags.iter().map(|t| t.boxed).chain(held).collect();
     let r2box = if trend {
-        trend_marks(&mut out.prims, &k, o, &pts, mx, my, &f, &boxes)
+        trend_marks(&mut out.prims, &k, o, &pts, mx, my, &f, &boxes, &clear)
     } else {
         None
     };
-    // a plate of the surface's colour behind a text that lies over points
-    let plate = |[a, b, c, d]: [f64; 4]| {
-        let mut plate = super::rect(a - 2.0, b - 1.0, c - a + 4.0, d - b + 2.0, &k.surface, 0.9);
-        if let Prim::Rect { deco, .. } = &mut plate {
-            deco.rx = 3.0;
-            deco.role = "pill";
-        }
-        plate
-    };
+    let plate = |b: [f64; 4]| plate_of(&k, b);
     if let Some(b) = r2box {
         let under = use_density
             || pts.iter().zip(&radius).any(|(p, r)| {
@@ -710,7 +776,60 @@ pub(crate) fn meets(a: &[f64; 4], b: &[f64; 4]) -> bool {
     a[0] < b[2] + 1.0 && b[0] < a[2] + 1.0 && a[1] < b[3] + 1.0 && b[1] < a[3] + 1.0
 }
 
-fn quadrant_marks(p: &mut Vec<Prim>, k: &Look, o: &Value, pts: &[Pt], qx: f64, qy: f64, f: &Frame) {
+/// A plate of the surface's colour behind a text that lies over points.
+fn plate_of(k: &Look, [a, b, c, d]: [f64; 4]) -> Prim {
+    let mut plate = super::rect(a - 2.0, b - 1.0, c - a + 4.0, d - b + 2.0, &k.surface, 0.9);
+    if let Prim::Rect { deco, .. } = &mut plate {
+        deco.rx = 3.0;
+        deco.role = "pill";
+    }
+    plate
+}
+
+/// The five tones of the density cells, from one point to `most`, in the legend's place.
+#[allow(clippy::too_many_arguments)]
+fn density_scale(
+    p: &mut Vec<Prim>,
+    k: &Look,
+    o: &Value,
+    most: usize,
+    cy: f64,
+    w: f64,
+    lang: &str,
+    t: &crate::spec::TextOpts,
+) {
+    let size = t.set.size;
+    let whole = |n: usize| local_num(&fmt_fixed(n as f64, 0), lang);
+    let (title, one, last) = (
+        visual_words::word(lang, "Points").to_string(),
+        whole(1),
+        whole(most),
+    );
+    let tile = 20.0;
+    let (a, b) = (PAD + est(&title, size) + 10.0, est(&one, size) + 5.0);
+    if a + b + 5.0 * tile + 5.0 + est(&last, size) > w - PAD {
+        return;
+    }
+    let word =
+        |x: f64, s: String, weight: u16| dressed(text_w(x, cy, s, size, k.label, "start", 0.0, weight), t);
+    p.push(word(PAD, title, 600));
+    p.push(word(a, one, 400));
+    let low = (1.0 / most.max(1) as f64).sqrt();
+    for i in 0..5 {
+        let share = low + (1.0 - low) * i as f64 / 4.0;
+        let x = a + b + i as f64 * tile;
+        p.push(super::rect(x, cy - 5.0, tile, 10.0, &density_tone(k, o, share), 1.0).inked(Ink::Size(share)));
+    }
+    p.push(word(a + b + 5.0 * tile + 5.0, last, 400));
+}
+
+/// The colour of a cell that holds the share `t` (its root) of the fullest one's points.
+fn density_tone(k: &Look, o: &Value, t: f64) -> String {
+    let base = opt_color(o, "densityColor", &k.color(0));
+    mix(&mix(&base, &k.surface, 0.82), &mix(&base, "#000000", 0.15), t)
+}
+
+fn quadrant_lines(p: &mut Vec<Prim>, k: &Look, o: &Value, qx: f64, qy: f64, f: &Frame) {
     let ink = opt_color(o, "quadrantColor", k.axis);
     if qx >= f.xd.lo && qx <= f.xd.hi {
         dashes(p, &[(f.sx(qx), f.y0), (f.sx(qx), f.y1)], &ink, 1.0, 4.0, 3.0);
@@ -718,8 +837,25 @@ fn quadrant_marks(p: &mut Vec<Prim>, k: &Look, o: &Value, pts: &[Pt], qx: f64, q
     if qy >= f.yd.lo && qy <= f.yd.hi {
         dashes(p, &[(f.x0, f.sy(qy)), (f.x1, f.sy(qy))], &ink, 1.0, 4.0, 3.0);
     }
+}
+
+/// The quadrants' names and shares: each in its corner, or at the nearest place of its quadrant that no
+/// point (`clear`) is under, else on a plate. Returns their boxes.
+#[allow(clippy::too_many_arguments)]
+fn quadrant_names(
+    p: &mut Vec<Prim>,
+    k: &Look,
+    o: &Value,
+    pts: &[Pt],
+    (qx, qy): (f64, f64),
+    f: &Frame,
+    clear: &Clear,
+    over: Option<f64>,
+    crowded: &mut bool,
+) -> Vec<[f64; 4]> {
+    let mut held: Vec<[f64; 4]> = Vec::new();
     if f.y1 - f.y0 < 60.0 || f.x1 - f.x0 < 160.0 {
-        return;
+        return held;
     }
     // top right, top left, bottom left, bottom right
     let mut n = [0usize; 4];
@@ -756,10 +892,55 @@ fn quadrant_marks(p: &mut Vec<Prim>, k: &Look, o: &Value, pts: &[Pt], qx: f64, q
             format!("{label} · {share}")
         };
         let s = room::name(&full, k.tick, (f.x1 - f.x0) / 2.0 - 8.0);
-        if !s.is_empty() {
-            p.push(text_w(x, y, s, k.tick, k.text, anchor, 0.0, 600));
+        if s.is_empty() {
+            continue;
         }
+        // from the corner along the edge, then line by line towards the middle
+        let wide = est(&s, k.tick);
+        let box_at = |x: f64, y: f64| {
+            let a = if anchor == "end" { x - wide } else { x };
+            [
+                a - 2.0,
+                y - k.tick / 2.0 - 1.0,
+                a + wide + 2.0,
+                y + k.tick / 2.0 + 1.0,
+            ]
+        };
+        let (across, down) = (
+            if anchor == "end" { -12.0 } else { 12.0 },
+            if y < f.y0 + 9.0 { 7.0 } else { -7.0 },
+        );
+        let (mx, my) = (f.sx(qx).max(f.x0).min(f.x1), f.sy(qy).max(f.y0).min(f.y1));
+        let upper = y < f.y0 + 9.0;
+        let mut found = over.filter(|_| upper).map(|y| (x, y));
+        'look: for row in 0..12 {
+            for step in 0..40 {
+                if found.is_some() {
+                    break 'look;
+                }
+                let (x, y) = (x + across * step as f64, y + down * row as f64);
+                let b = box_at(x, y);
+                let within = if across > 0.0 { b[2] <= mx } else { b[0] >= mx };
+                let level = if down > 0.0 { b[3] <= my } else { b[1] >= my };
+                if (row > 0 && !level) || (step > 0 && !within) {
+                    break;
+                }
+                if clear.free(&b) {
+                    found = Some((x, y));
+                    break 'look;
+                }
+            }
+        }
+        let (tx, ty) = found.unwrap_or((x, y));
+        let b = box_at(tx, ty);
+        if found.is_none() {
+            *crowded = *crowded || (upper && over.is_none() && f.y1 - f.y0 >= 100.0);
+            p.push(plate_of(k, b));
+        }
+        p.push(text_w(tx, ty, s, k.tick, k.text, anchor, 0.0, 600));
+        held.push(b);
     }
+    held
 }
 
 struct Cell {
@@ -770,7 +951,8 @@ struct Cell {
     lit: bool,
 }
 
-fn density_cells(out: &mut Out, k: &Look, o: &Value, pts: &[Pt], r: f64, f: &Frame) {
+/// Draws the cells; returns the points of the fullest.
+fn density_cells(out: &mut Out, k: &Look, o: &Value, pts: &[Pt], r: f64, f: &Frame) -> usize {
     let dx = r * 3f64.sqrt();
     let dy = r * 1.5;
     let mut ix: HashMap<String, usize> = HashMap::new();
@@ -817,9 +999,6 @@ fn density_cells(out: &mut Out, k: &Look, o: &Value, pts: &[Pt], r: f64, f: &Fra
         cell.lit = cell.lit || q.lit;
     }
     let most = cells.iter().map(|c| c.n).max().unwrap_or(1).max(1);
-    let base = opt_color(o, "densityColor", &k.color(0));
-    let light = mix(&base, &k.surface, 0.82);
-    let dark = mix(&base, "#000000", 0.15);
     let rr = r * 0.95;
     let s = 3f64.sqrt() / 2.0;
     for (b, c) in cells.iter().enumerate() {
@@ -835,7 +1014,7 @@ fn density_cells(out: &mut Out, k: &Look, o: &Value, pts: &[Pt], r: f64, f: &Fra
         ];
         let m = poly(
             &shape,
-            &mix(&light, &dark, (c.n as f64 / most as f64).sqrt()),
+            &density_tone(k, o, (c.n as f64 / most as f64).sqrt()),
             1.0,
         )
         .inked(Ink::Size((c.n as f64 / most as f64).sqrt()));
@@ -847,6 +1026,7 @@ fn density_cells(out: &mut Out, k: &Look, o: &Value, pts: &[Pt], r: f64, f: &Fra
         out.hit(first, extra);
         out.prims.push(if c.lit { m } else { dim(m) });
     }
+    most
 }
 
 fn strip_marks(p: &mut Vec<Prim>, k: &Look, o: &Value, mode: &str, pts: &[Pt], f: &Frame) {
@@ -921,8 +1101,18 @@ fn strip_marks(p: &mut Vec<Prim>, k: &Look, o: &Value, mode: &str, pts: &[Pt], f
     p.push(line(cx - 7.0, f.sy(fy[2]), cx + 7.0, f.sy(fy[2]), &ink, 2.0));
 }
 
-/// The least-squares line and its R² text, placed clear of the boxes `avoid` where it can;
-/// returns the text's box (`None`: no line).
+/// The least-squares line of `pts`, their means `mx` and `my`: its height at 0 and its slope.
+fn trend_of(pts: &[Pt], mx: f64, my: f64) -> Option<(f64, f64)> {
+    let (mut sxx, mut sxy) = (0.0, 0.0);
+    for q in pts {
+        sxx += (q.x - mx) * (q.x - mx);
+        sxy += (q.x - mx) * (q.y - my);
+    }
+    (pts.len() >= 2 && sxx > 0.0).then(|| (my - sxy / sxx * mx, sxy / sxx))
+}
+
+/// The least-squares line and its R² text, placed clear of the boxes `avoid`, and of the points and the
+/// line (`clear`), where it can; returns the text's box (`None`: no line).
 #[allow(clippy::too_many_arguments)]
 fn trend_marks(
     p: &mut Vec<Prim>,
@@ -933,6 +1123,7 @@ fn trend_marks(
     my: f64,
     f: &Frame,
     avoid: &[[f64; 4]],
+    clear: &Clear,
 ) -> Option<[f64; 4]> {
     let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
     for q in pts {
@@ -988,10 +1179,11 @@ fn trend_marks(
         let ty = py.max(f.y0 + 6.0).min(f.y1 - 6.0);
         (tx, ty, [tx - tw, ty - k.tick / 2.0, tx, ty + k.tick / 2.0])
     };
-    let (tx, ty, boxed) = places
-        .iter()
-        .map(|q| place(*q))
-        .find(|(_, _, b)| !avoid.iter().any(|a| meets(a, b)))
+    let (tx, ty, boxed) = [true, false]
+        .into_iter()
+        .flat_map(|alone| places.iter().map(move |q| (alone, place(*q))))
+        .find(|(alone, (_, _, b))| !avoid.iter().any(|a| meets(a, b)) && (!alone || clear.free(b)))
+        .map(|(_, at)| at)
         .unwrap_or_else(|| place((bx - 4.0, by - 8.0)));
     p.push(text_w(tx, ty, s, k.tick, &ink, "end", 0.0, 600));
     Some(boxed)

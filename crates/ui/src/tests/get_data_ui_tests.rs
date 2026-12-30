@@ -860,6 +860,17 @@ fn get_data_postgresql_signs_in_lists_and_previews() {
             .iter()
             .all(|(u, d, tls)| u == "reader" && d == "shop" && *tls)
     );
+    // the rows of a new table are shown from memory, a save writes them (G854)
+    click(&mut h, "Load public.orders");
+    click(&mut h, "Load");
+    until(&mut h, "the rows", |a| a.status.contains("2 rows loaded"));
+    let p = last_sent(&h, "model.refresh").unwrap();
+    assert_eq!(
+        (&p["hold"], &p["allow_connectors"]),
+        (&json!(true), &json!(["postgresql"])),
+        "{p}"
+    );
+    assert!(h.state().cmd.result.is_none(), "no window to close");
 }
 
 /// The answers of the fake `shop` database of the MySQL test.

@@ -486,6 +486,9 @@ pub struct Ctx<'a> {
     strings: Value,
     /// The language of those phrases (`ui.strings_language`, e.g. `fr`), empty when absent.
     pub ui_lang: String,
+    /// That of BIcraft's own visuals, with the culture of the report's numbers when they keep it
+    /// (`ui.numbers`, [`crate::visual_words::reader_lang`]).
+    pub own_lang: String,
     /// The reader's own language tag (`ui.language`, e.g. `ar-SA`), whose phrases may fall back to
     /// English: a visual that reads as its reader's language is written follows it.
     pub locale: String,
@@ -734,6 +737,14 @@ impl<'a> Ctx<'a> {
             })
             .collect();
         let bookmark = clip(sk(get(snap, "interaction"), "bookmark"), 200);
+        let formats = culture
+            .or_else(|| get(model, "culture").as_str())
+            .unwrap_or("en-US");
+        let ui = get(snap, "ui");
+        let own_lang = match sk(ui, "numbers") {
+            "report" => crate::visual_words::reader_lang(sk(ui, "strings_language"), formats),
+            _ => sk(ui, "strings_language").chars().take(20).collect(),
+        };
         let classes = Classes::new(get(t, "color_classes"));
         let accent = Rgb::from_value(get(t, "table_accent"))
             .unwrap_or(colors.first().copied().unwrap_or(DEFAULT_COLORS[0]));
@@ -758,6 +769,7 @@ impl<'a> Ctx<'a> {
             classes,
             strings: get(get(snap, "ui"), "strings").clone(),
             ui_lang: sk(get(snap, "ui"), "strings_language").chars().take(20).collect(),
+            own_lang,
             locale: sk(get(snap, "ui"), "language").chars().take(40).collect(),
             fg2: if default {
                 Rgb(0x60, 0x5e, 0x5c)
@@ -799,11 +811,7 @@ impl<'a> Ctx<'a> {
                     "" => "Infinity".into(),
                     t => clip(t, 40),
                 },
-                ..Locale::new(
-                    culture
-                        .or_else(|| get(model, "culture").as_str())
-                        .unwrap_or("en-US"),
-                )
+                ..Locale::new(formats)
             },
             order: TextOrder::for_culture(get(model, "culture").as_str()),
             identity: TextIdentity::for_culture(get(model, "culture").as_str()),

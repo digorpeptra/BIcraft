@@ -141,6 +141,10 @@ impl Tab {
     }
 
     fn take(&mut self, m: &Value) {
+        // a command whose answer nobody waited for
+        if let Some(e) = m.get("error") {
+            panic!("the browser refused a command: {e}");
+        }
         let p = &m["params"];
         let line = match m["method"].as_str().unwrap_or_default() {
             "Target.attachedToTarget" => {
@@ -256,6 +260,50 @@ impl Tab {
         }
         self.post(session, "Input.dispatchKeyEvent", p);
     }
+
+    /// Shows the page in a window of this size.
+    pub fn sized(&mut self, (width, height): (f64, f64)) {
+        let s = self.main.clone();
+        let size = json!({"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false});
+        self.send(&s, "Emulation.setDeviceMetricsOverride", size);
+    }
+
+    /// Works the page with a finger instead of a mouse from now on, or no longer.
+    pub fn takes_a_finger(&mut self, on: bool) {
+        let s = self.main.clone();
+        self.send(&s, "Emulation.setTouchEmulationEnabled", json!({"enabled": on}));
+    }
+
+    /// Makes the page's own thread `times` slower than the machine.
+    pub fn slowed(&mut self, times: u32) {
+        let s = self.main.clone();
+        self.send(&s, "Emulation.setCPUThrottlingRate", json!({"rate": times}));
+    }
+
+    /// Moves, presses or releases the mouse (`mouseMoved`, `mousePressed`, `mouseReleased`), without
+    /// waiting for the page: a hand does not.
+    pub fn mouse(&mut self, kind: &str, (x, y): (f64, f64)) {
+        let s = self.main.clone();
+        let mut p = json!({"type": kind, "x": x, "y": y});
+        if kind != "mouseMoved" {
+            p["button"] = json!("left");
+            p["buttons"] = json!(i32::from(kind == "mousePressed"));
+            p["clickCount"] = json!(1);
+        }
+        self.post(&s, "Input.dispatchMouseEvent", p);
+    }
+
+    /// Puts a finger down, moves it (`touchStart`, `touchMove`), or lifts it (`touchEnd`), as
+    /// [`Tab::mouse`].
+    pub fn finger(&mut self, kind: &str, (x, y): (f64, f64)) {
+        let s = self.main.clone();
+        let points = match kind {
+            "touchEnd" => json!([]),
+            _ => json!([{"x": x, "y": y}]),
+        };
+        let p = json!({"type": kind, "touchPoints": points});
+        self.post(&s, "Input.dispatchTouchEvent", p);
+    }
 }
 
 impl Page for Tab {
@@ -295,6 +343,20 @@ impl Page for Tab {
         self.answer(self.next, "Input.dispatchKeyEvent").unwrap();
     }
 
+    fn click_in_frame(&mut self, x: f64, y: f64) {
+        // the page's own target gives the mouse to the frame that is under it
+        let at = self.eval(
+            "(() => { const r = document.querySelector('iframe').getBoundingClientRect(); return [r.x, r.y] })()",
+        );
+        let (x, y) = (x + at[0].as_f64().unwrap(), y + at[1].as_f64().unwrap());
+        let s = self.main.clone();
+        for (kind, held) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
+            let button = if kind == "mouseMoved" { "none" } else { "left" };
+            let p = json!({"type": kind, "x": x, "y": y, "button": button, "buttons": held, "clickCount": 1});
+            self.send(&s, "Input.dispatchMouseEvent", p);
+        }
+    }
+
     fn accessibility(&mut self) -> Vec<String> {
         let s = self.frame().expect("a frame");
         let t = self.send(&s, "Accessibility.getFullAXTree", json!({}));
@@ -317,6 +379,10 @@ impl Page for Tab {
         let s = self.main.clone();
         let r = self.send(&s, "Page.captureScreenshot", json!({"format": "png"}));
         std::fs::write(to, base64(r["data"].as_str().unwrap())).unwrap();
+    }
+
+    fn hand(&mut self) -> Option<&mut Tab> {
+        Some(self)
     }
 
     fn listen(&mut self, time: Duration) {

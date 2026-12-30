@@ -30,7 +30,8 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
-use std::time::Instant;
+
+use bicraft_env::deadline::Ends;
 
 use crate::dec_fast::Unit;
 use crate::dec_lz77::{BlockHeader, Decoder};
@@ -771,26 +772,21 @@ pub fn compress_datamodel(abf: &[u8], like: Option<&DataModelInfo>) -> Result<Ve
     compress_with_plan(abf, &FramingPlan::new(like))
 }
 
-/// [`compress_datamodel`] that gives up at `until` ([`Error::OutOfTime`]).
+/// [`compress_datamodel`] that gives up when `ends` say so ([`Error::OutOfTime`]).
 pub fn compress_datamodel_until(
     abf: &[u8],
     like: Option<&DataModelInfo>,
-    until: Option<Instant>,
+    ends: &Ends,
 ) -> Result<Vec<u8>, Error> {
-    compress_until(abf, &FramingPlan::new(like), until)
+    compress_until(abf, &FramingPlan::new(like), ends)
 }
 
 /// [`compress_datamodel`] with explicit settings.
 pub fn compress_with_plan(abf: &[u8], plan: &FramingPlan) -> Result<Vec<u8>, Error> {
-    compress_until(abf, plan, None)
+    compress_until(abf, plan, &Ends::default())
 }
 
-/// Whether `until` has come.
-pub(crate) fn over(until: Option<Instant>) -> bool {
-    until.is_some_and(|at| Instant::now() >= at)
-}
-
-fn compress_until(abf: &[u8], plan: &FramingPlan, until: Option<Instant>) -> Result<Vec<u8>, Error> {
+fn compress_until(abf: &[u8], plan: &FramingPlan, ends: &Ends) -> Result<Vec<u8>, Error> {
     plan.check()?;
     let mut out = Vec::new();
     out.extend_from_slice(&plan.banner);
@@ -804,7 +800,7 @@ fn compress_until(abf: &[u8], plan: &FramingPlan, until: Option<Instant>) -> Res
             let mut encoder = Encoder::with_flags(plan.params.window_size_log2, plan.encoder_flags)?;
             encoder.start_session(&plan.params, seed)?;
             for chunk in abf.chunks(plan.chunk_size) {
-                if over(until) {
+                if ends.passed() {
                     return Err(Error::OutOfTime);
                 }
                 let payload = encoder.compress(chunk, true)?;
@@ -817,7 +813,7 @@ fn compress_until(abf: &[u8], plan: &FramingPlan, until: Option<Instant>) -> Res
                 input,
                 plan: plan.parallel(),
                 seed,
-                until,
+                ends,
                 verified: false,
             };
             let mut blocks = 0;
@@ -904,7 +900,7 @@ pub(crate) struct ChunkWork<'a> {
     /// [`FramingPlan::parallel`].
     pub plan: FramingPlan,
     pub seed: u64,
-    pub until: Option<Instant>,
+    pub ends: &'a Ends,
     /// Each chunk is decoded again and compared before it is kept.
     pub verified: bool,
 }
@@ -1016,7 +1012,7 @@ impl ChunkWork<'_> {
                 if i >= run.end {
                     break;
                 }
-                if over(self.until) {
+                if self.ends.passed() {
                     return put(i, Err(Error::OutOfTime));
                 }
                 put(i, self.compress(&mut encoder, i));

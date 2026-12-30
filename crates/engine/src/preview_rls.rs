@@ -273,7 +273,8 @@ pub(super) type DataKey = (u64, u64, u64, u64);
 /// of the day, of the minute when one reads `NOW()`, or of the moment a caller sets.
 fn clock(s: &Session) -> u64 {
     let limits = unlimited(s);
-    super::moment::Moments::of(s).shared_clock(s, super::clock_key(s, &limits), &limits)
+    // (no filter of a role reads the reader's language)
+    super::moment::Moments::of(s).shared_clock(s, super::every_readers_clock(s, &limits), &limits)
 }
 
 /// A secured state and what it was built for.

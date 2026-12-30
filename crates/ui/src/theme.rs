@@ -7,7 +7,7 @@
 //! amber), the text selection colours, the caret, the fonts (Selawik, see `fonts.rs`), and the
 //! status colours BIcraft adds.
 
-use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Visuals, pos2, vec2};
+use egui::{Color32, CornerRadius, FontId, Rect, Stroke, Visuals, vec2};
 
 /// Light (the default), dark, or high contrast (white on black, 7:1 text).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,7 +46,7 @@ impl Brightness {
     }
 }
 
-/// The brand colours (the logo, `assets/logo/bicraft-icon.svg`).
+/// The accent colours, after BIcraft's first logo (`assets/logo/styles/classic-icon.svg`).
 pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xa5, 0x16);
 pub const DARK_AMBER: Color32 = Color32::from_rgb(0xd9, 0x82, 0x0b);
 pub const TEAL: Color32 = Color32::from_rgb(0x1f, 0x9e, 0x8f);
@@ -272,6 +272,12 @@ impl Tokens {
         }
     }
 
+    /// The fill of a band across the window (who the report is seen as): `accent_soft` on the
+    /// chrome. Alone it is see-through, and nothing is drawn behind a panel at the window's edge.
+    pub fn band(&self) -> Color32 {
+        self.chrome.blend(self.accent_soft)
+    }
+
     /// The tokens of the theme `ctx` uses (high contrast is the dark style on a black chrome).
     pub fn get(ctx: &egui::Context) -> Self {
         let v = &ctx.global_style().visuals;
@@ -398,35 +404,15 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// The BIcraft mark, painted from the proportions of `assets/logo/bicraft-icon.svg`: a slate
-/// square, an amber frame, three bars in teal, amber and dark amber.
+/// The BIcraft mark in the largest square of `r`, in the style chosen ([`crate::logo`]).
 pub fn paint_logo(p: &egui::Painter, r: Rect) {
-    let s = r.width().min(r.height());
-    if !s.is_finite() || s < 1.0 {
-        return;
-    }
-    let sq = Rect::from_center_size(r.center(), vec2(s, s));
-    let u = s / 100.0;
-    let at = |x: f32, y: f32| -> Pos2 { pos2(sq.min.x + (x + 50.0) * u, sq.min.y + (y + 50.0) * u) };
-    let cr = |v: f32| CornerRadius::same((v * u).round().clamp(0.0, 255.0) as u8);
-    p.rect_filled(sq, cr(18.0), SLATE);
-    p.rect_stroke(
-        Rect::from_min_max(at(-40.0, -40.0), at(40.0, 40.0)),
-        cr(11.0),
-        Stroke::new((3.0 * u).max(0.75), AMBER),
-        egui::StrokeKind::Middle,
-    );
-    for (x, y, h, c) in [
-        (-24.5, 3.0, 22.0, TEAL),
-        (-8.5, -11.0, 36.0, AMBER),
-        (7.5, -25.0, 50.0, DARK_AMBER),
-    ] {
-        p.rect_filled(Rect::from_min_max(at(x, y), at(x + 11.0, y + h)), cr(2.0), c);
-    }
+    crate::logo::current(p.ctx()).paint(p, r);
 }
 
 #[cfg(test)]
 mod tests {
+    use egui::pos2;
+
     use super::*;
 
     /// The keyboard focus ring reads at 4.5:1 on every surface it is drawn over, in every theme

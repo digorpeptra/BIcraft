@@ -818,6 +818,59 @@ fn a_parquet_load_for_later_gives_the_same_rows_in_few_bytes() {
     );
 }
 
+/// Texts of plain pages kept as the pages have them, some of which are not UTF-8: what is not is replaced, and nothing joins
+/// a text cut short to the one after it, wherever in a page the bad bytes are.
+#[test]
+fn texts_that_are_not_utf8_are_replaced_when_the_rows_are_kept() {
+    let dir = TempDir::new("large-parquet-broken");
+    let broken: [&[u8]; 6] = [
+        b"a\xff",
+        b"\xc3",
+        b"\xa9 after",
+        b"\xed\xa0\x80",
+        "–".as_bytes().split_last().unwrap().1,
+        b"\xf4\x90\x80\x80",
+    ];
+    let text = |i: usize| match i % 37 {
+        k @ 11..17 => broken[k - 11].to_vec(),
+        _ => format!("{i} – règlement n° {}", i * 7919).into_bytes(),
+    };
+    for bad in [0..ROWS, ROWS - 40..ROWS, 0..0] {
+        let texts: Vec<Vec<u8>> = (0..ROWS)
+            .map(|i| if bad.contains(&i) { text(i) } else { text(37 * i) })
+            .collect();
+        let values = texts.iter().map(|t| Some(t.clone())).collect();
+        let bytes = PqFile::new()
+            .group_rows(1000)
+            .page_rows(170)
+            .column(PqColumn::bytes("T", values).logical(Logical::String))
+            .to_bytes();
+        let path = dir.join("broken.parquet");
+        std::fs::write(&path, bytes).unwrap();
+        let path = path.to_string_lossy().replace('\\', "/");
+        let q = format!("let Source = Parquet.Document(File.Contents(\"{path}\")) in Source");
+        for later in [false, true] {
+            let opts = SourceOptions {
+                file_roots: vec![dir.to_path_buf()],
+                limits: untimed(),
+                later,
+                ..SourceOptions::default()
+            };
+            let mut got = Vec::new();
+            let mut sink = |chunk: crate::Chunk| -> Result<(), Error> {
+                got.extend(chunk.into_columns().remove(0).values.into_cells());
+                Ok(())
+            };
+            load_m_chunks(&q, &opts, &mut sink).unwrap();
+            let want: Vec<CellValue> = texts
+                .iter()
+                .map(|t| CellValue::Text(String::from_utf8_lossy(t).into_owned()))
+                .collect();
+            assert!(got == want, "{bad:?}, later {later}");
+        }
+    }
+}
+
 /// Type steps over a Parquet file whose conversions are made without the evaluator, or once for each
 /// entry of a dictionary: its values, whatever the caller's time zone, amounts of more digits than a
 /// currency's rounding keeps, whole numbers past its range; an error counted for each row it is in.

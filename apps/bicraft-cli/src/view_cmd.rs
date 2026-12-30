@@ -285,7 +285,7 @@ fn publish_with(handle: &ViewHandle, session: &Session, limits: &SnapshotLimits)
 }
 
 /// `--lang TAG`: the UI language of the generated visual text (M10.2).
-fn parse_lang(text: &str) -> Result<UiLanguage, Failure> {
+pub(crate) fn parse_lang(text: &str) -> Result<UiLanguage, Failure> {
     let lang = UiLanguage::parse(text).map_err(|e| usage(format!("--lang: {e}")))?;
     if let Some(note) = lang.not_translated() {
         errln!("bicraft: --lang: {note}");

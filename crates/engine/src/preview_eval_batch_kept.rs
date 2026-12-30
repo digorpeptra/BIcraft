@@ -636,7 +636,9 @@ impl Run<'_, '_, '_> {
         groups: &[ColId],
     ) -> Out<()> {
         // (one read as the import kept it is asked alone: a scan of several would wait for its codes)
-        found.retain(|(agg, c)| !(super::asread::by_values(*agg) && self.eng.adds_as_read(*c)));
+        found.retain(|(agg, c)| {
+            !(super::asread::by_values(*agg) && self.eng.adds_as_read(*c) || self.eng.ends_by_value(*agg, *c))
+        });
         let summed = |agg: &Agg| matches!(agg, Agg::Sum | Agg::Avg);
         let mut cols: Vec<ColId> = found.iter().filter(|(a, _)| summed(a)).map(|(_, c)| *c).collect();
         cols.sort_unstable();

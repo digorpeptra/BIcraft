@@ -10,6 +10,97 @@ files.
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-31
+
+### Fixed: figures that were wrong, or shown without a warning
+
+- **Over a database read live (DirectQuery), two texts that differ by an accented letter's case, or by `ß` and `ss`** (`É` and `é`, `straße` and `strasse`), were taken for one wherever a list of a column's values becomes a filter, although each has its own row.
+  In 0.16.0, the total of a table filtered by a measure ("Sales is at most 100") counted a row that the filter leaves out, "Show value as" divided by that total, a matrix with columns showed the row itself, and a click could light up more than the whole of a column in a chart filtered by its first items. In 0.15.2 too, picking one of the two in a slicer, or clicking it in a chart, filtered by both, and See records listed the rows of both.
+  Imported tables were right. A filter written as a comparison ("is `é`") still keeps both over such a database (G1204).
+
+### BIcraft's own visuals, plainer, and new ways to draw
+
+Reports already made keep the drawing they have: a visual takes the new look when it is added, or set again, with this version (G1212).
+
+- The seventeen visuals draw no card, gradient, shadow or value chip unless you switch it on, on light and dark pages.
+- **Bold** is now a style for a presentation: one series in colour, which you can name, the others in greys, larger figures and thicker lines. The gauge,
+  the matrix, the slicer, the cards and the calendar have their own.
+- A legend stands on any of the four sides, at its start, its middle or its end. The waterfall has one: increase, decrease, total.
+- Texts over a colour are white or black, whichever reads, at 4.5:1 or more; value chips no longer hide a line or a point.
+- The built-in light theme starts with a blue, and its eight colours are easier to tell apart. Reports that hold the earlier one keep it.
+- `visual.format` takes a colour written alone (`"#D9820B"`) on BIcraft's visuals, where it did nothing without a word; a text that is no colour is refused.
+- **BIcraft Matrix: a table to look at.** A bar beside the figures of the value you choose, and one small line for each row when a date is last in Columns (cards Bars in the cells and Line for each row, both off by default). The columns take the whole width of
+  the visual, and the total stands under a stroke rather than on grey. In a saved report the matrix keeps its look until the visual is updated (G1214).
+- **BIcraft Waterfall+: an income statement.** A new orientation that lies down, with every name whole, totals in grey, rises and falls in colour with their sign, and the value and the percentage each in its place (G1214).
+- **BIcraft Gauge / KPI+: is this figure normal for us?** A new style draws the trend over its usual range, given or found from the earlier values, and says in a sentence whether the latest is in it and since when it is not (G1214).
+- **Lines that tell one story** (BIcraft Line / Area+): one series in colour and the others in grey, the one you name or the one that changed most, said over the lines; up to three notes written on the curve at a date, and others from a field. Off by default (G1216).
+- **Cards as a ranking** (BIcraft Card): each item with its rank, the places won or lost against a previous measure, its figure and its gap to the first; ties and missing figures are said. Off by default (G1217).
+- **BIcraft Box Plot has two other shapes**: "Lowest and highest", a bar per group on one scale, coloured by value, with its median and both ends in figures; and "Each value", the shape of the values over a point for each (past 3,000 points a sample, and it says so).
+  Off until chosen, in the format pane, by `visual.format` and for an agent (G1218).
+- **BIcraft Calendar Heatmap draws a year as stripes**: a stripe per day over the whole height, a band per year; a day without data is a dash. "One stripe per day", off until chosen (G1218).
+
+### Added
+
+- **A new logo, and the choice of its style**: Options › Appearance (or the theme's menu › Logo…) shows nine, the former one among them ("Classic"). The style picked shows at once in the app, on the window's icon and on the browser tab, and is kept.
+  Shortcuts, menus and pinned buttons have the new main logo ([where it changes](docs/desktop.md#the-logos-style)).
+
+### Changed
+
+- **Names are read whole.** A waterfall lies down by itself when names would be cut under its bars, and an organization chart grows from left to right when its names are whole that way; a long name takes two lines before it is shortened. An orientation or a direction you
+  set is kept, and so is the drawing of a saved report until the visual is updated (G1214).
+- A waterfall that shows the value and the percentage writes both: upright, on two lines where one is too narrow. The percentages were left out (G1214).
+- A list slicer has no scroll bar when all its items can fit: its lines close up, and its buttons take more columns (G1214).
+- A gauge writes its target's number, and the difference between two percentages in points ("-8 pts") instead of two percentages side by side (G1214).
+- **BIcraft's calendar uses the height it has**: a year alone goes on two to four rows of months where its days get much larger (1.8 times as large in area in a visual of 450 x 255 pixels). Under Minimal it takes the colours of the theme, and its scale stands just under the days. Like the changes below, it comes with version 2.0.0.0 of the visuals: a report that holds an earlier one keeps its drawing until the visual is updated (G1219).
+- BIcraft's bullet chart writes its values in one column, past the bands. The circles of the Venn diagram take the whole height beside the legend, and its figures stand clear of their edges (G1219).
+- Adding a calculated column to a table of a `.pbix`, and saves that keep many of its columns, read the file's metadata once instead of once for each column (G1162).
+- `bicraft-cli mcp`: an agent that cancels a question (`notifications/cancelled`) no longer waits for its end; the next one is answered within a second, `ping` at once, and a call with a `progressToken` tells each second how long it has run. When the client closes its input, the question it asked stops;
+  edits, refreshes and saves already sent are finished. Over HTTP, the progress is told on the stream (G1085).
+- **A refresh, a save, a conversion, a render or an export can be stopped**: by the new **Stop** of the status bar, in the window and in the browser, by an agent that cancels its call, or by closing the request on a server. It ends within a second or two, where it went on to its end, and the
+  file, the rows, the unsaved edits and the undo steps are those of before. A database that runs a query for it is told to stop it (PostgreSQL, MySQL, SQL Server, Databricks, Snowflake, BigQuery, Athena, Trino). The progress says which table is loaded or written, and how many pages are drawn.
+  A client of the server that closes its connection before the answer now stops its refresh or save (G1103).
+- A save under a new name that fails no longer leaves the new, empty folder it had made (G1103).
+
+### Sooner
+
+- **Searching for a piece of text**, in a slicer's search box or by `SEARCH`, `FIND`, `CONTAINSSTRING` and their contrary, is 4 to 7 times faster in columns of 10 million texts, with or without accents, from the third search on: about 25 ms instead of 145 in identifiers, 60 instead of 320 in names. On a million rows, 2 to 3 times.
+  The first search, which makes the column ready, takes about as long as before. Grouping by a text in capitals or small letters (`UPPER`, `LOWER`) that is nearly always different takes 70 to 150 ms instead of 620 to 870 on a million rows; on ten million, 0.5 s instead of 1.6 where every text is different, and little less than before where some come twice (G1126).
+- The first question about an imported column answers sooner, whether you ask it at once or later: one order number among ten million, looked for by a slicer or a filter, in some 50 milliseconds instead of 500; blanks counted, ranges of coordinates, `SUMX` of a product or of an `IF` two to four times sooner.
+  In a table of very many columns, a first answer that took several seconds can take a few tenths of one. The first visual that crosses a relationship between texts comes sooner too (G1128).
+- The browser app follows the hand: a large table under the wheel, a visual being resized and a page being zoomed no longer wait for the whole page to be drawn at
+  every frame (a frame of the wheel over 100,000 rows takes less than half the time). While the page is zoomed it is stretched, and it is sharp as soon as the
+  zoom rests. After a zoom to large sizes the page holds less than half the memory (G1140).
+- `ui.inspect` says where the report page is in the window and its zoom (`pageAt`), for an agent that points at a visual (G1140).
+
+### Fixed
+
+- **Windows: the Start menu entry starts BIcraft.** The shortcut written by `bicraft --register` started nothing
+  ("no application is associated"). Run `bicraft --register` once more to replace it.
+- **A report served by `bicraft-cli serve`, or embedded in another site, speaks its reader's language**: the titles, "(Blank)", "Total" and the slicers' words inside the visuals, the exports and the report in words stayed in English
+  while the page's menus followed the browser. Two readers of one report each read theirs at the same time, and the numbers stay as the report's culture writes them. The site gives it (`lang` in the embed token, `?lang=` in the address), else the reader in
+  the page, else their browser, else the new `serve --lang TAG`. A renewed token can turn an open frame to another language ([docs/server-mode.md](docs/server-mode.md#the-readers-language-2026-12-30), G1227).
+- **An embedded report handed the token of another reader** (other model roles, another user) kept the first reader's figures on the screen, and refused every click. They leave at once now,
+  and the report opens for the new reader on the same page (G162).
+- The band "Model roles applied by the server" over an embedded report can be read in the light theme: it was dark on dark brown. In a narrow frame its words go to a second line instead of being cut (G502).
+- An embedded report says what became of an Export to PDF or a Print: the file downloaded, or the browser's print dialog, on the screen and to a screen reader. It said nothing (G502).
+- **The first click or tap on a report counts**, in an embedded report, the browser and the window, however slow the page is to draw. A click
+  made while the look of a button under the pointer was being drawn was lost when that took most of a second, and a second click was needed.
+- A click goes to what was under the pointer when it went down, even when the page changes before the button is let go (G1224).
+- BIcraft's dumbbell: two dots no longer hide each other when their values are near or equal. The histogram's curve and the box plot's median are seen on a dark page, and the mean no longer covers a notch (G1219).
+- **Words no longer cut or crossed in five visuals** (G1216). Line / Area+: the last value stands after the series' name, "Forecast" is whole, the names at the lines' ends never overlap. Scatter+: the quadrants' names keep off the points, and a density view has a scale of its colours. Sankey and Marimekko: a long name takes two lines. Spec: a value stands over the line that crossed it. A report keeps the drawing of the version it holds until the visual is updated in it.
+
+### Getting data and Power Query
+
+- **A table loaded from a database answers as soon as its rows are there.** The rows are held in memory, no file is written before the first answer: from PostgreSQL, 10 million rows in 1.1 to 4.7 s where a `.pbix`
+  took 2.1 to 12.7, a million in 0.2 to 0.6 s where it took 0.4 to 1.5 (four tables, 4 processors, medians). The save writes them, the same file, without asking the database again. In the app, *Get data* does it
+  for the new tables of a project; scripts and agents ask with `table.import {load: true}` or `model.refresh {hold: true}`, and a report never saved can now be refreshed. What does not fit in the memory is refused, with the way through a file. Such a load can be stopped, and so can the writing of its rows (G854).
+- **PostgreSQL**: tables with a filter, partitioned tables, views and queries written by hand are read by up to four connections too, in one snapshot, when the server would read them whole: a quarter to a third less time for 10 million rows (G854).
+- **SQL Server**: the rows of a table reach the load as the server sends them; the whole answer was held first (G854).
+- The first questions about a table just imported wait less: a list of its first rows (100 of 9.6 million, by size) comes in 0.09 s instead of 0.33, and a sum of two columns multiplied for each row no longer waits for them to be prepared (0.04 s instead of 0.26 for 10 million rows).
+  Such a sum by a column across a many-to-many relationship, of decimal numbers that are large and whole, takes 0.03 s instead of 1.5, each time. Counting the rows that a filter leaves no longer prepares a column that the question does not name (G927).
+- Parquet files load in a sixth to a fifth less time, and their first answer comes as much sooner (six models of 10 million rows: 1.6 s in all for 1.9): numbers, dates, amounts and codes go from the file straight to the compact form they are kept in, and texts are checked by blocks. The first questions
+  that look for a name, relate tables by a text or a long number, or go through a many-to-many relationship no longer wait for whole columns to be prepared. The first question that needs every different value of a long text column prepares it, and may take 0.1 s more than before for 10 million rows (G927).
+
 ## [0.16.0] - 2026-12-30
 
 A major update: a new engine computes every figure, and BIcraft's checks were reviewed and strengthened.
@@ -3198,7 +3289,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.16.1...HEAD
+[0.16.1]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.16.1
 [0.16.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.16.0
 [0.15.2]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.15.2
 [0.15.1]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.15.1

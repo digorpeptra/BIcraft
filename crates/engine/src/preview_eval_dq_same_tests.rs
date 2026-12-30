@@ -602,7 +602,7 @@ fn at_the_limits(r: &mut Rng, d: &mut Data, v: &Server) {
 /// Texts equal to a constant by DAX's `=` and stored apart by the model, each with what takes its place.
 const APART: &[(&str, &str)] = &[("É", "é"), ("straße", "strasse"), ("ﬁ", "fi")];
 
-/// A constant is compared with an imported column by how the model stores texts, with a DirectQuery one
+/// A constant of a DAX expression, or of a filter's comparison, is compared with an imported column by how the model stores texts, with a DirectQuery one
 /// by DAX's `=` (docs/formats/model-objects.md, "DirectQuery and imported texts"): either the data has one
 /// spelling of such texts, or (`constants`) the questions have none.
 fn one_spelling(d: &mut Data) {
@@ -756,7 +756,8 @@ impl Asked {
                 other => other,
             },
             Asked::Visual(mut v) => {
-                for (_, p) in &mut v.then {
+                // (a list's items are members of the column on either way: they stay as they are)
+                for (_, p) in v.then.iter_mut().filter(|(_, p)| p["in"].is_null()) {
                     *p = serde_json::from_str(&respelt(&p.to_string(), constants)).unwrap();
                 }
                 v.what = respelt(&v.what, constants);
@@ -2406,3 +2407,6 @@ fn a_table_of_editor_steps_answers_as_its_rows_imported() {
 
 #[path = "preview_eval_dq_asked_tests.rs"]
 mod asked_tests;
+
+#[path = "preview_eval_dq_apart_tests.rs"]
+mod apart_tests;
