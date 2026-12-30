@@ -775,3 +775,146 @@ fn a_matrix_drills_by_the_fields_it_has_now() {
     save(&mut s);
     assert_eq!(drill(&open(&path)), moved);
 }
+
+/// The names of every list of the model that holds no stored rows, in its order.
+fn lists(s: &Session) -> Vec<(&'static str, Vec<String>)> {
+    let m = s.model.as_ref().unwrap();
+    let names = |key: &str, name: &str| -> Vec<String> {
+        let list = m.extra.get(key).and_then(Value::as_array).into_iter().flatten();
+        list.map(|x| x[name].as_str().unwrap().to_string()).collect()
+    };
+    let sales = m.tables.iter().find(|t| t.name == "Sales").unwrap();
+    vec![
+        (
+            "expression",
+            m.expressions.iter().map(|e| e.name.clone()).collect(),
+        ),
+        ("measure", sales.measures.iter().map(|x| x.name.clone()).collect()),
+        ("role", m.roles.iter().map(|r| r.name.clone()).collect()),
+        ("query_group", names("queryGroups", "folder")),
+        ("function", names("functions", "name")),
+        ("culture", names("cultures", "name")),
+        ("perspective", names("perspectives", "name")),
+    ]
+}
+
+/// A PBIX lists its objects by the numbers they have: one taken away by a save and given back by an
+/// undo was numbered after all the others, and the redo of an earlier step found it elsewhere.
+#[test]
+fn a_pbix_gives_back_an_object_in_its_place() {
+    let dir = TempDir::new("engine-undo-pbix-order");
+    let (mut s, path) = shop(dir.path(), "shop.pbix");
+    for n in ["A", "B", "C"] {
+        for (id, p) in [
+            (
+                "expression.add",
+                json!({"name": format!("Query {n}"), "expression": "1"}),
+            ),
+            (
+                "measure.add",
+                json!({"table": "Sales", "name": format!("Measure {n}"), "expression": "1"}),
+            ),
+            ("role.add", json!({"name": format!("Role {n}")})),
+            ("query_group.add", json!({"folder": format!("Group {n}")})),
+            (
+                "function.add",
+                json!({"name": format!("Lib.{n}"), "expression": "(x) => x"}),
+            ),
+            (
+                "perspective.add",
+                json!({"name": format!("View {n}"), "tables": ["Sales"]}),
+            ),
+        ] {
+            run(&mut s, id, p);
+        }
+    }
+    for n in ["fr-FR", "de-DE", "es-ES"] {
+        run(&mut s, "culture.add", json!({"name": n}));
+    }
+    save(&mut s);
+    let start = lists(&s);
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let mut moved = Vec::new();
+    // two side by side, each removed by a save of its own
+    let measures = ["Measure A", "Measure B"];
+    for n in measures {
+        run(&mut s, "measure.remove", json!({"name": n}));
+        save(&mut s);
+    }
+    for _ in measures {
+        undo(&mut s);
+        save(&mut s);
+    }
+    if lists(&open(&path)) != start {
+        moved.push(format!("two measures: {:?}", lists(&open(&path))));
+    }
+    for (list, id, p) in [
+        ("expression", "expression.remove", json!({"name": "Query A"})),
+        ("measure", "measure.remove", json!({"name": "Measure B"})),
+        ("role", "role.remove", json!({"name": "Role A"})),
+        ("query_group", "query_group.remove", json!({"folder": "Group B"})),
+        ("function", "function.remove", json!({"name": "Lib.A"})),
+        ("culture", "culture.remove", json!({"name": "de-DE"})),
+        ("perspective", "perspective.remove", json!({"name": "View B"})),
+    ] {
+        // a step of the report alone, then the removal, each saved
+        run(&mut s, "page.rename", json!({"page": page, "display_name": id}));
+        save(&mut s);
+        run(&mut s, id, p);
+        save(&mut s);
+        for _ in 0..2 {
+            undo(&mut s);
+            save(&mut s);
+        }
+        run(&mut s, "edit.redo", json!({}));
+        let (session, file) = (lists(&s), lists(&open(&path)));
+        if session != start || file != start {
+            moved.push(format!("{list}: {session:?}, in the file {file:?}"));
+        }
+        // back to the start, whatever this one did
+        undo(&mut s);
+        save(&mut s);
+    }
+    assert!(moved.is_empty(), "{start:?}\n{}", moved.join("\n"));
+}
+
+/// A parameter taken away makes the rows of a PBIX older than its model until the save. Undone or redone past
+/// it, the model is one the file was saved with, and the warning does not come up; an edit brings it.
+#[test]
+fn undo_past_a_save_does_not_call_the_rows_older() {
+    let dir = TempDir::new("engine-undo-older-rows");
+    let (mut s, _) = shop(dir.path(), "shop.pbix");
+    let least =
+        |n: i64| format!("{n} meta [IsParameterQuery=true, Type=\"Number\", IsParameterQueryRequired=true]");
+    let rows = "Table.SelectRows(#table(type table [N = Int64.Type], {{1}, {2}}), each [N] >= Least)";
+    run(
+        &mut s,
+        "expression.add",
+        json!({"name": "Least", "expression": least(1)}),
+    );
+    run(&mut s, "table.import", json!({"name": "Log", "m": rows}));
+    save(&mut s);
+    let older = |s: &mut Session| {
+        let v = run(s, "dax.evaluate", json!({"query": "EVALUATE Log"}));
+        v["older_rows"].is_array()
+    };
+    assert!(!older(&mut s));
+    run(
+        &mut s,
+        "expression.remove",
+        json!({"name": "Least", "force": true}),
+    );
+    assert!(older(&mut s), "the rows are those the parameter gave");
+    save(&mut s);
+    undo(&mut s);
+    assert!(!older(&mut s), "undone");
+    save(&mut s);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(!older(&mut s), "redone");
+    run(
+        &mut s,
+        "expression.add",
+        json!({"name": "Least", "expression": least(3)}),
+    );
+    assert!(older(&mut s), "another value");
+}

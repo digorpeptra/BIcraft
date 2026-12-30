@@ -955,7 +955,10 @@ impl Whole {
     /// When the machine is short of memory, the process that grew the most since it was loaded starts
     /// again. One that holds its data and little else would hold as much again: it is left alone.
     fn relieve(&self, systems: &mut [System], held: &[u64], dir: &Path) -> Result<(), String> {
-        let short = memory_of("MemAvailable:").is_some_and(|mb| mb < (1.0 - SHARE) / 2.0 * memory_mb());
+        // (what a container may not use is not there for the engines)
+        let kept = memory_of("MemTotal:").unwrap_or(0.0) - memory_mb();
+        let short =
+            memory_of("MemAvailable:").is_some_and(|mb| mb - kept < (1.0 - SHARE) / 2.0 * memory_mb());
         if !short {
             return Ok(());
         }
@@ -1078,8 +1081,38 @@ fn memory_of(key: &str) -> Option<f64> {
     Some(kb / 1024.0)
 }
 
+/// The memory the engines may fill together: the machine's, or less where a container limits it.
 pub fn memory_mb() -> f64 {
-    memory_of("MemTotal:").unwrap_or(0.0)
+    let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    // (no limit is `max`, or a number past any machine)
+    let limits = limit_files(&groups).into_iter().filter_map(|f| {
+        let bytes: f64 = std::fs::read_to_string(f).ok()?.trim().parse().ok()?;
+        Some(bytes / f64::from(1u32 << 20))
+    });
+    limits.fold(memory_of("MemTotal:").unwrap_or(0.0), f64::min)
+}
+
+/// The files that may hold a limit of memory of this process, from what `/proc/self/cgroup` says: its
+/// group's and those of the groups around it, for the two versions of Linux's control groups.
+fn limit_files(groups: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for line in groups.lines() {
+        let mut parts = line.splitn(3, ':').skip(1);
+        let (Some(of), Some(path)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (root, file) = match of {
+            "" => ("/sys/fs/cgroup", "memory.max"),
+            _ if of.split(',').any(|c| c == "memory") => ("/sys/fs/cgroup/memory", "memory.limit_in_bytes"),
+            _ => continue,
+        };
+        let own = Path::new(path.trim_start_matches('/'));
+        files.extend(
+            own.ancestors()
+                .map(|group| Path::new(root).join(group).join(file)),
+        );
+    }
+    files
 }
 
 #[cfg(test)]
@@ -1102,6 +1135,22 @@ mod tests {
         assert!(fits(&engines, 20_000.0));
         assert!(!fits(&engines, 16_000.0));
         assert!(!fits(&engines[..1], 5_000.0));
+    }
+
+    /// Four engines were run together on the machine's memory where a container gave them less, and the system ended one.
+    #[test]
+    fn the_limit_of_a_container_is_looked_for_in_every_group_around() {
+        let old = limit_files("9:name=systemd:/\n4:cpu,memory:/a/b\n3:cpuset:/c\n");
+        let of = |g: &str| PathBuf::from(format!("/sys/fs/cgroup/memory/{g}memory.limit_in_bytes"));
+        assert_eq!(old, [of("a/b/"), of("a/"), of("")]);
+        let new = limit_files("0::/a\n");
+        assert_eq!(
+            new,
+            [
+                PathBuf::from("/sys/fs/cgroup/a/memory.max"),
+                PathBuf::from("/sys/fs/cgroup/memory.max")
+            ]
+        );
     }
 
     #[test]

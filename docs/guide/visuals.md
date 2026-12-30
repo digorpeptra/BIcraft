@@ -1,6 +1,6 @@
 # Use BIcraft's visuals in Power BI
 
-BIcraft has seventeen visuals of its own: a Sankey, an org chart, a box plot and others.
+BIcraft has eighteen visuals of its own: a Sankey, an org chart, a box plot and others.
 [The visuals page](../visuals.md) shows each one. They also work in Power BI, for people who do not have
 BIcraft.
 

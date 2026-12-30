@@ -12,6 +12,7 @@ use bicraft_render::face_server;
 use bicraft_render::fallback::Ask;
 use bicraft_ui::App;
 use bicraft_ui::control::{Job, Ticket};
+use bicraft_ui::logo::Logo;
 use bicraft_ui::outline::{self, Entry, FieldKind, Follower, Operable, Outline};
 use bicraft_ui::reading::Chrome;
 use bicraft_ui::remote::{Failure, asset_ids};
@@ -71,7 +72,26 @@ pub fn start() {
             }
             EMBED.with(|e| *e.borrow_mut() = token);
         }
-        let mut app = App::new(&lang, shell());
+        // the reader's language: the embed token's, else the server's answer (the address's, the
+        // browser's or the server's own), which a choice kept in the page goes before unless the
+        // address gave it
+        let token_lang = token_language();
+        let page_lang = meta("bicraft-language")
+            .as_deref()
+            .and_then(protocol::language_tag);
+        let mut shell = shell();
+        shell.lang_given =
+            token_lang.is_some() || meta("bicraft-language-given").is_some_and(|given| given == "1");
+        let lang = page_lang.unwrap_or(lang);
+        OWN_LANGUAGE.with(|l| l.borrow_mut().clone_from(&lang));
+        let served = protocol::workspace_of(&pathname).is_some();
+        if served {
+            shell.tell_language = Some(Box::new(say_language));
+        }
+        let mut app = App::new(token_lang.as_deref().unwrap_or(&lang), shell);
+        if served {
+            say_language(&app.ui_tag);
+        }
         // `?embed=1` (and every embed page): the report alone (`tabs`, `page`)
         let query = if embed {
             format!("embed=1&{}", search.trim_start_matches('?'))
@@ -86,6 +106,8 @@ pub fn start() {
             // page (`--control`) keeps the whole app, whose views and forms it may ask for
             app.chrome = Chrome::Viewer;
         }
+        // `?play=20s`: the pages turn by themselves once the report is there
+        app.play.asked = bicraft_ui::play::from_query(&search);
         // the UI control channel, when the server relays one (`bicraft-cli view --control`)
         let control = Relay::start(&mut app, &pathname);
         app.open_server(Server {
@@ -199,6 +221,10 @@ impl eframe::App for Runner {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if LEFT.with(|l| l.replace(false)) {
             bicraft_ui::keyboard::left(&mut self.0, ctx);
+        }
+        // a renewed embed token gave another language
+        if let Some(tag) = NEW_LANGUAGE.with(RefCell::take) {
+            self.0.speak(&tag);
         }
         self.0.logic(ctx);
         for action in self.3.used.take() {
@@ -816,6 +842,9 @@ struct State {
     /// The view was opened in place of one the server lost ([`Browser::reopen`]), and nothing of it
     /// has been read yet.
     reopened: bool,
+    /// How many times the frame was given another reader's token ([`Browser::change_reader`]): what
+    /// was asked for the reader before is dropped when it comes.
+    reader_changes: u32,
 }
 
 struct BrowserDriver(Rc<Browser>);
@@ -876,6 +905,23 @@ impl PrefsStore for LocalStore {
     }
 }
 
+/// Gives the page's icons (`<link rel="icon">`, each with its size) the pictures of `logo`.
+fn tab_icon(logo: Logo) -> Option<()> {
+    let links = web_sys::window()?
+        .document()?
+        .query_selector_all(r#"link[rel="icon"]"#)
+        .ok()?;
+    for i in 0..links.length() {
+        let link: web_sys::Element = links.item(i)?.dyn_into().ok()?;
+        let sizes = link.get_attribute("sizes").unwrap_or_default();
+        let px = sizes.split('x').next().and_then(|n| n.parse().ok()).unwrap_or(32);
+        let (url, side) = logo.data_url(px)?;
+        link.set_attribute("href", &url).ok()?;
+        link.set_attribute("sizes", &format!("{side}x{side}")).ok()?;
+    }
+    Some(())
+}
+
 /// The browser's shell: driven sources, the UI preferences in `localStorage`, `document.title`
 /// as the title.
 fn shell() -> Shell {
@@ -887,7 +933,25 @@ fn shell() -> Shell {
             d.set_title(title);
         }
     }));
+    // (the page comes with the main logo)
+    let on_tab = Cell::new(Logo::default());
+    s.set_icon = Some(Box::new(move |logo| {
+        if on_tab.replace(logo) != logo {
+            let _ = tab_icon(logo);
+        }
+    }));
     s.prefs = Some(Box::new(LocalStore));
+    s.full_screen = Some(bicraft_ui::play::FullScreen {
+        set: Box::new(|on| {
+            let _ = set_full_screen(on);
+        }),
+        on: Box::new(is_full_screen),
+    });
+    s.keep_awake = Some(Awake::service());
+    // a finger is what the screen is pointed at with first (a phone, a tablet)
+    s.touch = web_sys::window()
+        .and_then(|w| w.match_media("(pointer: coarse)").ok().flatten())
+        .is_some_and(|q| q.matches());
     // the system's high contrast (Windows contrast themes force colours; others ask for more)
     let queries: Vec<web_sys::MediaQueryList> = web_sys::window()
         .map(|w| {
@@ -984,6 +1048,115 @@ fn shell() -> Shell {
         });
     }));
     s
+}
+
+/// `object[key]`, when it is there.
+fn member(object: &JsValue, key: &str) -> Option<JsValue> {
+    js_sys::Reflect::get(object, &JsValue::from_str(key))
+        .ok()
+        .filter(|v| !v.is_null() && !v.is_undefined())
+}
+
+/// Calls the method `name` of `object`: the promise it gives, its refusal taken in.
+fn call(object: &JsValue, name: &str, arg: Option<&str>) -> Option<js_sys::Promise> {
+    let f: js_sys::Function = member(object, name)?.dyn_into().ok()?;
+    let r = match arg {
+        Some(a) => f.call1(object, &JsValue::from_str(a)),
+        None => f.call0(object),
+    };
+    r.ok()?.dyn_into().ok()
+}
+
+fn is_full_screen() -> bool {
+    let document = web_sys::window().and_then(|w| w.document());
+    document.is_some_and(|d| member(&d, "fullscreenElement").is_some())
+}
+
+/// The page full screen, or no longer (the Fullscreen API). A browser grants it just after a click or a key
+/// only: a loop asked by the address stays in the window it was opened in.
+fn set_full_screen(on: bool) -> Option<()> {
+    let window = web_sys::window()?;
+    let document = window.document()?;
+    let asked = if on {
+        let activation = member(&window.navigator(), "userActivation");
+        if activation.is_some_and(|a| member(&a, "isActive") == Some(JsValue::FALSE)) {
+            return None;
+        }
+        call(&document.document_element()?.into(), "requestFullscreen", None)?
+    } else if is_full_screen() {
+        call(&document, "exitFullscreen", None)?
+    } else {
+        return None;
+    };
+    spawn_local(async move {
+        let _ = JsFuture::from(asked).await;
+    });
+    Some(())
+}
+
+/// The screen kept on (the Screen Wake Lock API, <https://www.w3.org/TR/screen-wake-lock/>), where the browser
+/// has it: on an address in https or of this computer. The browser takes the lock back when the page is hidden:
+/// it is asked again as the page shows.
+#[derive(Default)]
+struct Awake {
+    wanted: Cell<bool>,
+    lock: RefCell<Option<JsValue>>,
+}
+
+impl Awake {
+    fn service() -> bicraft_ui::play::KeepAwake {
+        let awake = Rc::new(Awake::default());
+        if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+            let a = Rc::clone(&awake);
+            let shown = Closure::<dyn FnMut()>::new(move || a.ask());
+            let _ =
+                document.add_event_listener_with_callback("visibilitychange", shown.as_ref().unchecked_ref());
+            shown.forget();
+        }
+        Box::new(move |on| {
+            awake.wanted.set(on);
+            if on {
+                awake.ask();
+            } else if let Some(lock) = awake.lock.take() {
+                Awake::release(&lock);
+            }
+        })
+    }
+
+    fn release(lock: &JsValue) {
+        if let Some(p) = call(lock, "release", None) {
+            spawn_local(async move {
+                let _ = JsFuture::from(p).await;
+            });
+        }
+    }
+
+    fn ask(self: &Rc<Self>) {
+        let held = |l: &JsValue| member(l, "released") == Some(JsValue::FALSE);
+        if !self.wanted.get() || self.lock.borrow().as_ref().is_some_and(held) {
+            return;
+        }
+        let Some(window) = web_sys::window() else { return };
+        let Some(asked) =
+            member(&window.navigator(), "wakeLock").and_then(|w| call(&w, "request", Some("screen")))
+        else {
+            return;
+        };
+        let a = Rc::clone(self);
+        spawn_local(async move {
+            // (refused while the page is hidden, or by a computer short of battery)
+            let Ok(lock) = JsFuture::from(asked).await else {
+                return;
+            };
+            if a.wanted.get() {
+                if let Some(before) = a.lock.replace(Some(lock)) {
+                    Awake::release(&before);
+                }
+            } else {
+                Awake::release(&lock);
+            }
+        });
+    }
 }
 
 /// Asks the page's viewer to open the session's saved file with the default application of its
@@ -1238,6 +1411,7 @@ impl Browser {
     /// the message in the tab strip.
     async fn open_doc(self: Rc<Self>, file: String) {
         let asked_with = EMBED.with(|e| e.borrow().clone());
+        let reader = self.st.borrow().reader_changes;
         // the page's own view names the page that holds this document view (the control channel)
         let url = protocol::session_url(&self.root, Config::from_meta(meta).view.as_deref());
         let answer = if file.is_empty() {
@@ -1279,6 +1453,10 @@ impl Browser {
             }
             return;
         }
+        // the report opens for another reader meanwhile
+        if self.st.borrow().reader_changes != reader {
+            return;
+        }
         match r {
             Ok(d) => {
                 HELD.with(|h| h.borrow_mut().hold(&self.root, &d.cfg));
@@ -1293,7 +1471,9 @@ impl Browser {
                 let wait = self.waits();
                 let b = Rc::clone(&self);
                 after(wait, move || {
-                    spawn_local(async move { b.open_doc(file).await });
+                    if b.st.borrow().reader_changes == reader {
+                        spawn_local(async move { b.open_doc(file).await });
+                    }
                 });
             }
             Err(protocol::Refusal::Limit(why)) => self.link.send(Update::Refused(why)),
@@ -1417,7 +1597,28 @@ impl Browser {
         self.open_doc(file).await;
     }
 
+    /// The frame has the token of another reader (other roles, another user): what the first one
+    /// read leaves the window at once, and the report opens again for the new one, on the page
+    /// shown. `EMBED` holds the new token already.
+    async fn change_reader(self: Rc<Self>) {
+        if self.st.borrow().stopped {
+            return;
+        }
+        self.end();
+        {
+            let mut st = self.st.borrow_mut();
+            st.ended = false;
+            st.failures = 0;
+            st.reader_changes = st.reader_changes.wrapping_add(1);
+        }
+        // in the same frame as the end: the window waits for the report, and says nothing ended
+        let access = "reader".to_string();
+        self.link.send(Update::Connected { access });
+        self.reopen().await;
+    }
+
     async fn refresh_loop(self: Rc<Self>) {
+        let reader = self.st.borrow().reader_changes;
         loop {
             let token = EMBED.with(|e| e.borrow().clone());
             let inline = self.st.borrow_mut().inline.take();
@@ -1431,6 +1632,9 @@ impl Browser {
                     }
                 }
             };
+            if self.st.borrow().reader_changes != reader {
+                return;
+            }
             match r {
                 Ok(snap) => self.publish(snap).await,
                 // refused with a token the embedding page renewed meanwhile: asked again
@@ -1456,7 +1660,7 @@ impl Browser {
             }
             let again = {
                 let mut st = self.st.borrow_mut();
-                !st.stopped && st.refetch.done()
+                st.reader_changes == reader && !st.stopped && st.refetch.done()
             };
             if !again {
                 return;
@@ -1466,6 +1670,7 @@ impl Browser {
 
     /// Fetches the images the snapshot needs (keeping the ones already here) and hands it over.
     async fn publish(&self, snap: Value) {
+        let reader = self.st.borrow().reader_changes;
         let old = Arc::clone(&self.st.borrow().assets);
         let mut assets: Assets = HashMap::new();
         for id in asset_ids(&snap) {
@@ -1478,6 +1683,9 @@ impl Browser {
             if let Ok((200, bytes)) = fetch(&self.url(&route), None, protocol::limit(&route)).await {
                 assets.insert(id.clone(), Arc::from(bytes));
             }
+        }
+        if self.st.borrow().reader_changes != reader {
+            return;
         }
         let assets = Arc::new(assets);
         let (seq, first) = {
@@ -1518,6 +1726,7 @@ impl Browser {
             )));
             return;
         };
+        let reader = self.st.borrow().reader_changes;
         let route = Route::Interact;
         let body = action.to_string();
         let (r, refused) =
@@ -1525,6 +1734,9 @@ impl Browser {
                 Ok((status, bytes)) => (protocol::read_interaction(status, &bytes), status == 401),
                 Err(e) => (Err(protocol::wording(&e)), false),
             };
+        if self.st.borrow().reader_changes != reader {
+            return;
+        }
         // refused credentials too: the snapshot asked again says whether the access ended
         if r.is_ok() || refused {
             self.changed(None);
@@ -1537,24 +1749,50 @@ impl Browser {
     /// the file, which is fetched with the view's token and saved by the browser (a Print's
     /// PDF is printed from a hidden frame); nothing is written in the workspace.
     async fn export(self: Rc<Self>, tag: u64, action: Value) {
-        let result = self.export_file(&action).await;
+        // (the status bar's Stop aborts it, which stops the server: [`Driver::cancel`])
+        let abort = web_sys::AbortController::new().ok();
+        let signal = abort.as_ref().map(web_sys::AbortController::signal);
+        if let Some(a) = abort {
+            self.st.borrow_mut().running.push((tag, a));
+        }
+        let result = self.export_file(&action, signal.as_ref()).await;
+        self.st.borrow_mut().running.retain(|(t, _)| *t != tag);
+        let raised = self
+            .link
+            .calls
+            .flag(tag)
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+        self.link.calls.done(tag);
+        let result = result.map_err(|e| match raised {
+            true => bicraft_ui::dax_query::CANCELLED.to_string(),
+            false => e,
+        });
         self.link.send(Update::Ran { tag, result });
     }
 
-    async fn export_file(&self, action: &Value) -> Result<Value, String> {
+    async fn export_file(
+        &self,
+        action: &Value,
+        signal: Option<&web_sys::AbortSignal>,
+    ) -> Result<Value, String> {
         let token = self.cfg.borrow().interact_token.clone();
         let token = token.ok_or("this viewer is read-only (started with --read-only)")?;
         let route = Route::Interact;
         let body = action.to_string();
-        let result = match fetch(&self.url(&route), Some((&token, &body)), protocol::limit(&route)).await {
+        let headers = [
+            ("Content-Type", "application/json"),
+            (TOKEN_HEADER, token.as_str()),
+        ];
+        let (url, limit) = (self.url(&route), protocol::limit(&route));
+        let result = match fetch_until(&url, "POST", &headers, Some(&body), limit, signal).await {
             Ok((status, bytes)) => protocol::read_interaction(status, &bytes)?,
             Err(e) => return Err(protocol::wording(&e)),
         };
         let (id, name) = protocol::offered(&result).ok_or("the server offered no file for this export")?;
         let route = Route::Download(&id);
         let headers = [(TOKEN_HEADER, token.as_str())];
-        let bytes = match fetch_with(&self.url(&route), "GET", &headers, None, protocol::limit(&route)).await
-        {
+        let (url, limit) = (self.url(&route), protocol::limit(&route));
+        let bytes = match fetch_until(&url, "GET", &headers, None, limit, signal).await {
             Ok((200, bytes)) => bytes,
             Ok((status, bytes)) => {
                 return Err(Failure::Status(status, bicraft_ui::remote::message(&bytes)).to_string());
@@ -1668,6 +1906,12 @@ impl Browser {
             }
         };
         if result.is_ok() {
+            // Visual text language: the reader's choice for this page, whose words the server writes
+            if id == "view.set_language"
+                && let Some(tag) = params.get("ui_language").and_then(Value::as_str)
+            {
+                say_language(tag);
+            }
             self.changed(None);
         }
         self.link.send(Update::Ran { tag, result });
@@ -1948,10 +2192,15 @@ impl Browser {
         }
         // a closed tab's document view goes on the server (its session with it)
         if self.doc {
-            let held = HELD.with(|h| h.borrow_mut().release(&self.root, &self.cfg.borrow()));
-            if let Some((url, token)) = held {
-                close_now(&url, &token);
-            }
+            self.leave_view();
+        }
+    }
+
+    /// Closes the view on the server, with the credentials the page still has.
+    fn leave_view(&self) {
+        let held = HELD.with(|h| h.borrow_mut().release(&self.root, &self.cfg.borrow()));
+        if let Some((url, token)) = held {
+            close_now(&url, &token);
         }
     }
 }
@@ -1979,8 +2228,42 @@ fn embedded() -> bool {
     EMBED.with(|e| e.borrow().is_some())
 }
 
-/// Adds the embed token, when the page has one, to a request's headers.
+thread_local! {
+    /// The language said to the server on every request (none: `bicraft-cli view`, whose session has
+    /// its own).
+    static LANGUAGE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The language of a frame whose embed token gives none.
+    static OWN_LANGUAGE: RefCell<String> = const { RefCell::new(String::new()) };
+    /// The language the window is to take ([`Runner`]).
+    static NEW_LANGUAGE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The next requests are made in the language of `tag`.
+fn say_language(tag: &str) {
+    LANGUAGE.with(|l| *l.borrow_mut() = protocol::language_tag(tag));
+}
+
+/// The language the frame's embed token gives.
+fn token_language() -> Option<String> {
+    EMBED.with(|e| e.borrow().as_deref().and_then(protocol::embed_language))
+}
+
+/// After a renewed embed token: the frame in its language when it is another. Whether it is.
+fn renew_language() -> bool {
+    let tag = token_language().unwrap_or_else(|| OWN_LANGUAGE.with(|l| l.borrow().clone()));
+    let other = LANGUAGE.with(|l| l.borrow().as_deref() != Some(tag.as_str()));
+    if other {
+        say_language(&tag);
+        NEW_LANGUAGE.with(|l| *l.borrow_mut() = Some(tag));
+    }
+    other
+}
+
+/// Adds the embed token and the reader's language, when the page has them, to a request's headers.
 fn with_bearer(h: &web_sys::Headers) -> Result<(), JsValue> {
+    if let Some(tag) = LANGUAGE.with(|l| l.borrow().clone()) {
+        h.set(protocol::LANGUAGE_HEADER, &tag)?;
+    }
     EMBED.with(|e| match e.borrow().as_deref() {
         Some(t) => h.set("Authorization", &format!("Bearer {t}")),
         None => Ok(()),
@@ -2010,9 +2293,25 @@ fn listen_for_renewals(window: &web_sys::Window) {
         let answer = match protocol::renewal(&origin, &data, &allowed, current.as_deref()) {
             Ok(None) => return,
             Ok(Some(token)) => {
+                let same = current
+                    .as_deref()
+                    .is_some_and(|c| protocol::same_reader(c, &token));
+                let frame = FRAME.with(|f| f.borrow().upgrade());
+                if !same && let Some(b) = &frame {
+                    // with the first reader's token still: the new one cannot close their view
+                    b.leave_view();
+                }
                 EMBED.with(|x| *x.borrow_mut() = Some(token));
-                if let Some(b) = FRAME.with(|f| f.borrow().upgrade()) {
-                    spawn_local(b.resume());
+                let other_words = renew_language();
+                match frame {
+                    Some(b) if same => {
+                        if other_words {
+                            b.changed(None);
+                        }
+                        spawn_local(b.resume());
+                    }
+                    Some(b) => spawn_local(b.change_reader()),
+                    None => {}
                 }
                 serde_json::json!({"type": protocol::RENEW_RESULT, "accepted": true})
             }

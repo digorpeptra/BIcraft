@@ -72,7 +72,7 @@ use std::time::{Duration, Instant};
 use bicraft_auth::embed::Exports;
 use bicraft_auth::{Access, Authenticator, Denial, Identity, ProviderSession};
 use bicraft_engine::watch::{data_pending, short_for_now};
-use bicraft_engine::{Interactions, ServedRoles, Session, SnapshotLimits, SnapshotStamp, Source};
+use bicraft_engine::{Interactions, ServedRoles, Session, SnapshotLimits, SnapshotStamp, Source, UiLanguage};
 use bicraft_http::{Conn, Head, Status};
 use serde_json::{Value, json};
 
@@ -158,6 +158,8 @@ struct SnapKey {
     /// The caller's model roles, user and custom data, whole: no two callers share a snapshot by
     /// a hash.
     roles: Option<ServedRoles>,
+    /// The language of its words ([`super::readerlang`]), which the stamp does not hold.
+    language: Option<UiLanguage>,
 }
 
 /// A kept snapshot found for a view.
@@ -457,6 +459,8 @@ pub(super) struct Caller {
     /// What an embed token's reader may export (`None`: not an embed token's caller, whose
     /// exports follow their role and the report).
     pub(super) embed_exports: Option<Exports>,
+    /// The language an embed token gives its reader.
+    pub(super) embed_lang: Option<String>,
     /// The key names one person or credential: neither a server without authentication, whose
     /// callers are all the same, nor an embed token's frame.
     pub(super) signed_in: bool,
@@ -619,6 +623,7 @@ pub(super) fn authenticate(
             embed_scope: None,
             embed_expires: None,
             embed_exports: None,
+            embed_lang: None,
             signed_in: false,
             held: None,
         });
@@ -714,6 +719,7 @@ pub(super) fn authenticate(
         embed_scope: None,
         embed_expires: None,
         embed_exports: None,
+        embed_lang: None,
         signed_in: true,
         held: Some(held),
     })
@@ -813,6 +819,7 @@ fn embed_caller(
             embed_scope: Some(scope),
             embed_expires: Some(grant.expires),
             embed_exports: Some(grant.exports),
+            embed_lang: grant.lang,
             signed_in: false,
             // its expiry and its revocation end its views
             held: None,
@@ -1025,7 +1032,7 @@ fn embed_page(stream: &mut Conn, state: &State, head: &Head, id: &str, rest: &st
     super::reqlog::view("embed");
     match rest {
         "/embed" => {
-            let location = format!("/w/{id}/view/embed/");
+            let location = super::readerlang::kept_in(&format!("/w/{id}/view/embed/"), head);
             bicraft_http::respond_status(
                 stream,
                 Status::PermanentRedirect,
@@ -1044,7 +1051,8 @@ fn embed_page(stream: &mut Conn, state: &State, head: &Head, id: &str, rest: &st
                 &bicraft_view::webui::app_page(None, None, None),
                 &origins,
             );
-            let _ = bicraft_view::webui::write_page_with_policy(stream, &html, &csp);
+            let _ =
+                bicraft_view::webui::write_page_with_policy(stream, &in_language(state, head, html), &csp);
         }
         r => {
             let name = r.trim_start_matches("/embed/");
@@ -1071,7 +1079,7 @@ const EMBED_TOKEN_ROUTE: &str = "/embed-token";
 
 /// `POST /w/<id>/view/embed-token` (docs/embedding.md): an owner of the workspace, with a bearer
 /// credential or the proxy's headers (never the browser cookie), asks an embed token for one of
-/// its files: `{"file", "ttl_secs"?, "model_roles"?, "user"?, "custom_data"?}` answers `{"token",
+/// its files: `{"file", "ttl_secs"?, "model_roles"?, "user"?, "custom_data"?, "export"?, "lang"?}` answers `{"token",
 /// "expires_at", "expires_in", "id", "page"}` (`page`: the frame's address). 404 when the
 /// server has no embed secret, 403 for anyone but an owner.
 fn embed_token(
@@ -1116,12 +1124,12 @@ fn embed_token(
     if o.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "file" | "ttl_secs" | "model_roles" | "user" | "custom_data" | "export"
+            "file" | "ttl_secs" | "model_roles" | "user" | "custom_data" | "export" | "lang"
         )
     }) {
         return Err(err(
             Status::BadRequest,
-            "unknown field: the body takes `file`, `ttl_secs`, `model_roles`, `user`, `custom_data` and `export`",
+            "unknown field: the body takes `file`, `ttl_secs`, `model_roles`, `user`, `custom_data`, `export` and `lang`",
         ));
     }
     let Some(file) = o.get("file").and_then(Value::as_str) else {
@@ -1162,6 +1170,14 @@ fn embed_token(
         Some(_) => None,
     }
     .ok_or_else(|| err(Status::BadRequest, "`export` is a list of \"pdf\" and \"data\""))?;
+    // (a language BIcraft has no phrases of says so in the answer, as `--lang` does)
+    let language = match o.get("lang") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(l)) => {
+            Some(UiLanguage::parse(l).map_err(|e| err(Status::BadRequest, &format!("`lang`: {e}")))?)
+        }
+        Some(_) => return Err(err(Status::BadRequest, "`lang` is a language tag (e.g. fr-FR)")),
+    };
     let Some(dir) = state.workspace_dir(id) else {
         return Err(err(Status::NotFound, "no such workspace"));
     };
@@ -1179,6 +1195,7 @@ fn embed_token(
         user,
         custom_data,
         exports,
+        lang: language.as_ref().map(|l| l.tag().to_string()),
         ttl_secs,
     };
     let issued = bicraft_auth::embed::issue(key, &request).map_err(|e| err(Status::BadRequest, &e))?;
@@ -1198,8 +1215,11 @@ fn embed_token(
         expires: issued.expires_at,
     };
     lists_kept(state, state.embed_lists.add(id, listed));
-    let answer = json!({"token": issued.token, "expires_at": issued.expires_at, "expires_in": ttl_secs,
-                        "id": issued.id, "page": embed_page_url(state, host, id)});
+    let mut answer = json!({"token": issued.token, "expires_at": issued.expires_at, "expires_in": ttl_secs,
+                            "id": issued.id, "page": embed_page_url(state, host, id)});
+    if let Some(note) = language.as_ref().and_then(UiLanguage::not_translated) {
+        answer["note"] = json!(note);
+    }
     let _ = bicraft_http::write_response(
         stream,
         Status::Ok,
@@ -1304,7 +1324,7 @@ pub(super) fn serve(
             bicraft_http::respond_status(stream, Status::MethodNotAllowed, &[("Allow", "GET")]);
             return Ok(Done::Answered);
         }
-        let location = format!("/w/{id}/view/");
+        let location = super::readerlang::kept_in(&format!("/w/{id}/view/"), head);
         bicraft_http::respond_status(
             stream,
             Status::PermanentRedirect,
@@ -1342,6 +1362,10 @@ pub(super) fn serve(
     };
     // a reader's model roles hold for every snapshot, interaction and export of this request
     let _served = bicraft_engine::served_roles(caller.roles.clone());
+    // and so does their language
+    let server = state.config.ui_language.as_ref();
+    let language = super::readerlang::of_request(head, caller.embed_lang.as_deref(), server);
+    let _language = bicraft_engine::reader_language(language.clone());
     super::rwgate::set_caller(super::rwgate::Caller::named(&caller.key, None));
     let Some(dir) = state.workspace_dir(id) else {
         return Err(Reject::plain(
@@ -1370,15 +1394,16 @@ pub(super) fn serve(
             }
             // the app is the viewer; its own page makes the private view
             if bicraft_view::webui::opens_app(state.config.viewer_html, head.query_param("ui")) {
-                bicraft_view::webui::write_to_app(stream, &format!("/w/{id}/view/app/"));
+                let app = super::readerlang::kept_in(&format!("/w/{id}/view/app/"), head);
+                bicraft_view::webui::write_to_app(stream, &app);
                 return Ok(Done::Answered);
             }
             opened_as_a_page(head)?;
-            page(stream, state, &views, &caller)
+            page(stream, state, &views, &caller, head)
         }
         "/app" => {
             super::reqlog::view("app");
-            let location = format!("/w/{id}/view/app/");
+            let location = super::readerlang::kept_in(&format!("/w/{id}/view/app/"), head);
             bicraft_http::respond_status(
                 stream,
                 Status::PermanentRedirect,
@@ -1404,7 +1429,7 @@ pub(super) fn serve(
             if state.config.viewer_control.is_some() {
                 html = bicraft_view::webui::with_control(&html, &token);
             }
-            let _ = bicraft_view::webui::write_page(stream, &html);
+            let _ = bicraft_view::webui::write_page(stream, &in_language(state, head, html));
             Ok(Done::Answered)
         }
         r if r.starts_with("/app/") => {
@@ -1521,7 +1546,7 @@ pub(super) fn serve(
             if let Some(r) = only(stream, "GET") {
                 return r;
             }
-            state_route(stream, state, &views, &caller, head, id, &dir)
+            state_route(stream, state, &views, &caller, head, id, &dir, language)
         }
         "/api/events" => {
             super::reqlog::view("events");
@@ -1613,6 +1638,15 @@ fn opened_as_a_page(head: &Head) -> Result<(), Reject> {
     }
 }
 
+/// Page `html` told the language it opens in, and whether its address gives it.
+fn in_language(state: &State, head: &Head, html: String) -> String {
+    let server = state.config.ui_language.as_ref();
+    match super::readerlang::of_address(head, server) {
+        (Some(language), given) => bicraft_view::with_language(&html, language.tag(), given),
+        (None, _) => html,
+    }
+}
+
 /// Creates a private view for `caller`; returns its id and interaction token.
 fn new_view(state: &State, views: &Views, caller: &Caller) -> Result<(String, String), Reject> {
     let (Ok(token), Ok(vid)) = (
@@ -1658,7 +1692,13 @@ fn new_view(state: &State, views: &Views, caller: &Caller) -> Result<(String, St
     Ok((vid, token))
 }
 
-fn page(stream: &mut Conn, state: &State, views: &Views, caller: &Caller) -> Result<Done, Reject> {
+fn page(
+    stream: &mut Conn,
+    state: &State,
+    views: &Views,
+    caller: &Caller,
+    head: &Head,
+) -> Result<Done, Reject> {
     let (vid, token) = new_view(state, views, caller)?;
     // this page has no way back to the report's own state
     if let Some(v) = views
@@ -1669,7 +1709,7 @@ fn page(stream: &mut Conn, state: &State, views: &Views, caller: &Caller) -> Res
     {
         v.kept = None;
     }
-    let html = bicraft_view::server_page(Some(&token), &vid);
+    let html = in_language(state, head, bicraft_view::server_page(Some(&token), &vid));
     let _ = bicraft_http::write_response(
         stream,
         Status::Ok,
@@ -2139,6 +2179,7 @@ fn on_view<R>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn state_route(
     stream: &mut Conn,
     state: &State,
@@ -2147,6 +2188,7 @@ fn state_route(
     head: &Head,
     id: &str,
     dir: &Path,
+    language: Option<UiLanguage>,
 ) -> Result<Done, Reject> {
     let Found {
         vid,
@@ -2197,6 +2239,7 @@ fn state_route(
             embed_exports: caller.embed_exports,
             doc: doc.is_some(),
             roles: caller.roles.clone(),
+            language: language.clone(),
         });
         let hit = key
             .as_ref()
@@ -4213,6 +4256,7 @@ mod tests {
             embed_scope: None,
             embed_expires: None,
             embed_exports: None,
+            embed_lang: None,
             signed_in: true,
             held: None,
         }
@@ -4242,6 +4286,7 @@ mod tests {
                     embed_exports: None,
                     doc: false,
                     roles: None,
+                    language: None,
                 },
                 head: Arc::from(&b"{"[..]),
                 tail: Arc::from(&b"}"[..]),

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="BIcraft">
+<defs><linearGradient id="body" x2="1" y2="1"><stop offset="0.000" stop-color="#344057"/><stop offset="1.000" stop-color="#141e30"/></linearGradient></defs>
+<rect x="0" y="0" width="100" height="100" rx="19" fill="url(#body)" />
+<defs><linearGradient id="edge" x2="1" y2="1"><stop offset="0.000" stop-color="#ffda7e"/><stop offset="1.000" stop-color="#d58220"/></linearGradient></defs>
+<rect x="10" y="10" width="80" height="80" rx="11" fill="none" stroke="#17202f" stroke-width="5"/>
+<rect x="9" y="9" width="82" height="82" rx="11" fill="none" stroke="url(#edge)" stroke-width="3"/>
+<defs><linearGradient id="face0" x2="1" y2="1"><stop offset="0.000" stop-color="#5aead3"/><stop offset="1.000" stop-color="#26b5a6"/></linearGradient></defs>
+<rect x="23" y="54" width="17" height="27" rx="3" fill="#151c2a" />
+<path d="M32 52l6 -4v25l-6 4Z" fill="#219e92" />
+<path d="M19 54l5 -6h14l-4 6Z" fill="#a1fbee" />
+<rect x="19" y="52" width="15" height="25" rx="2" fill="url(#face0)" />
+<defs><linearGradient id="face1" x2="1" y2="1"><stop offset="0.000" stop-color="#ffdb77"/><stop offset="1.000" stop-color="#ffaf25"/></linearGradient></defs>
+<rect x="44" y="39" width="17" height="42" rx="3" fill="#151c2a" />
+<path d="M53 37l6 -4v40l-6 4Z" fill="#d18d28" />
+<path d="M40 39l5 -6h14l-4 6Z" fill="#fff2c0" />
+<rect x="40" y="37" width="15" height="40" rx="2" fill="url(#face1)" />
+<defs><linearGradient id="face2" x2="1" y2="1"><stop offset="0.000" stop-color="#ffb96a"/><stop offset="1.000" stop-color="#f78b38"/></linearGradient></defs>
+<rect x="65" y="24" width="17" height="57" rx="3" fill="#151c2a" />
+<path d="M74 22l6 -4v55l-6 4Z" fill="#e47836" />
+<path d="M61 24l5 -6h14l-4 6Z" fill="#ffdbab" />
+<rect x="61" y="22" width="15" height="55" rx="2" fill="url(#face2)" />
+</svg>

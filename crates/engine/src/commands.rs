@@ -1241,7 +1241,9 @@ pub static COMMANDS: &[Command] = &[
                  (refused to readers, and in server mode unless the server allows network access). Returns \
                  {name, source: query|table|expression, columns: [{name, data_type, date_kind? (date|\
                  datetime|time|datetimezone|duration: the M type the load kept; a duration \
-                 column stays data_type double and filters as #duration)}], rows: [[values]], \
+                 column stays data_type double and filters as #duration)}], rows: [[values]] (a time \
+                 without a date, 08:30:00; a datetimezone with its offset, 2024-01-31T08:30:00+02:00; a \
+                 loaded table keeps no offset), \
                  row_count, truncated, scalar, sort, connectors, kept_steps: [the query's steps read \
                  from kept tables], evaluated_steps: [the steps evaluated, in full or for their first \
                  rows], elapsed_ms}",
@@ -3743,14 +3745,15 @@ pub static COMMANDS: &[Command] = &[
                  string (a DAX table expression: literals, or SUMMARIZECOLUMNS/ADDCOLUMNS/FILTER/... over the \
                  model's data), culture?: string (CSV numbers and dates, e.g. fr-FR; default invariant), delimiter?: string, types?: {column: string|int64|double|decimal|\
                  dateTime|boolean} (CSV; others inferred), replace?: bool, hidden?: bool, description?, \
-                 data_root?: string}: exactly one of csv/m/dax. CSV data is stored as an M #table literal \
+                 data_root?: string, load?: bool}: exactly one of csv/m/dax. CSV data is stored as an M #table literal \
                  partition (self-contained, refreshes in Desktop). `m` runs in bicraft's Power Query \
                  evaluator with the model's culture and the queries/parameters it names (literals, Enter \
                  data, common transforms; Csv.Document/Json.Document/Excel.Workbook over File.Contents and \
                  Folder.Files/Folder.Contents only under `data_root`, which is then kept for the session; \
                  database and web connectors are not run unless `allow_connectors` names them, e.g. \
                  [\"sqlserver\"], [\"web\"] or [\"odata\"]: then only the query's columns are read, Table.FirstN(query, 0) folded \
-                 into the source, and model.refresh loads the rows) and becomes the partition as written; \
+                 into the source, and model.refresh loads the rows, or with load: true this command does: they are \
+                 held in memory, questions read them there, and a save as .pbix writes them) and becomes the partition as written; \
                  dax makes a calculated table. `replace` gives an existing table the new data \
                  (columns matched by name keep their properties; calculated columns and measures stay). On a \
                  PBIX, file.save writes the data into the DataModel",
@@ -3773,6 +3776,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("description", K::Text),
             P::opt("data_root", K::Path),
             P::opt("allow_connectors", K::List),
+            P::flag("load", false),
         ],
     },
     Command {
@@ -5820,7 +5824,9 @@ pub static COMMANDS: &[Command] = &[
                  kept for the session until this command or model.refresh runs again, a query changes or max_age_seconds \
                  is over; a source the network failed is asked again 30 s later. A \
                  visual or query that read one has a `direct_query` entry {live: true, note, read_at (ISO-8601 UTC, the \
-                 oldest), tables: [{table, connectors, rows, queries (the native queries sent), filters_sent, ms, read_at}]}. \
+                 oldest), tables: [{table, connectors, path (rows; counted: the rows that are alike once each, with their number; \
+                 aggregate: a row for each group), rows, queries (the native queries sent), filters_sent, ms, read_at, \
+                 role_filters_kept_here? (under View as: the parts of the roles' filters the source was not sent)}]}. \
                  Without its \
                  connector allowed a DirectQuery table stays \"not evaluated: DirectQuery\" with the reason. \
                  Credentials and tokens come from where model.refresh reads them. Naming a connector is refused in \
@@ -5965,6 +5971,65 @@ pub static COMMANDS: &[Command] = &[
             P::req("page", K::Name(Obj::Page)),
             P::req("visual", K::Name(Obj::Visual)),
             P::req("id", K::Text),
+        ],
+    },
+    Command {
+        id: "visual.set_events",
+        label: "Show the events of a table over the curve of a BIcraft Line / Area+",
+        params: "{page, visual, table, date?, title?, end?, kind?, detail?, link?: columns of the table \
+                 (default: those named Date, Title, End, Kind, Detail and Link), calendar?: \
+                 \"Table[Column]\", the days of an axis that holds no dates (default: the date column of \
+                 its table)}: writes a hidden text measure in the table, which gives the visual the events \
+                 of the dates shown, and puts it in the visual's `events` role; the filters of the report \
+                 and the roles of the model apply to them. The same columns on the same axis reuse the \
+                 measure. visual.unbind {role: \"events\"} takes the events away. Returns {page, visual, \
+                 table, measure, created_measure, updated_visual}",
+        run: crate::chart_events::visual_set_events,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Exact,
+        place: Place::menu(Menu::Visual, "Events from a table", "calendar"),
+        shortcut: None,
+        enabled: &[Need::Report, Need::Model],
+        form: &[
+            P::req("page", K::Name(Obj::Page)),
+            P::req("visual", K::Name(Obj::Visual)),
+            P::req("table", K::Name(Obj::Table)),
+            P::opt("date", K::Text),
+            P::opt("title", K::Text),
+            P::opt("end", K::Text),
+            P::opt("kind", K::Text),
+            P::opt("detail", K::Text),
+            P::opt("link", K::Text),
+            P::opt("calendar", K::Field),
+        ],
+    },
+    Command {
+        id: "visual.add_event",
+        label: "Add an event to the curve of a BIcraft Line / Area+",
+        params: "{page, visual, date: \"2025-03-10\" or \"2025-03-10T14:30\", title, end?: a date (the \
+                 event lasts), kind?, detail?, link? (http or https: a click opens it), calendar? (as \
+                 visual.set_events), table?: the name of the table made on the first use (default \
+                 Events)}: a row of the table entered as data that the visual's events come from, else of \
+                 the one another visual's come from, else of a new one, which the visual then shows. One \
+                 undo step. Refused when the events come from a table loaded from a source. Returns \
+                 {page, visual, table, created_table, events, measure?}",
+        run: crate::chart_events::visual_add_event,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Exact,
+        place: Place::menu(Menu::Visual, "Add an event", "calendar"),
+        shortcut: None,
+        enabled: &[Need::Report, Need::Model],
+        form: &[
+            P::req("page", K::Name(Obj::Page)),
+            P::req("visual", K::Name(Obj::Visual)),
+            P::req("date", K::Text),
+            P::req("title", K::Text),
+            P::opt("end", K::Text),
+            P::opt("kind", K::Text),
+            P::opt("detail", K::Text),
+            P::opt("link", K::Text),
+            P::opt("calendar", K::Field),
+            P::opt("table", K::Text),
         ],
     },
     Command {
@@ -6216,7 +6281,7 @@ pub static COMMANDS: &[Command] = &[
         label: "Export one of BIcraft's visuals as a .pbiviz file, for Desktop's Import a visual from a file and for organizational visuals",
         params: "{name: a BIcraft visual's name or guid (bicraftSpec, bicraftHistogram, bicraftBullet, \
                  bicraftBoxPlot, bicraftDumbbell, bicraftOrgChart, bicraftVenn, bicraftMarimekko, \
-                 bicraftCalendarHeatmap, bicraftSankey, bicraftScatterPlus, bicraftLineAreaPlus, bicraftWaterfallPlus, bicraftGaugeKpi, bicraftCard, bicraftListSlicer, bicraftMatrix; report.custom_visuals `bicraft` lists them) | [names] | \
+                 bicraftCalendarHeatmap, bicraftSankey, bicraftScatterPlus, bicraftLineAreaPlus, bicraftWaterfallPlus, bicraftGaugeKpi, bicraftCard, bicraftListSlicer, bicraftMatrix, bicraftMap; report.custom_visuals `bicraft` lists them) | [names] | \
                  \"all\", out: a .pbiviz file (one visual) or a folder (created when missing; each \
                  visual written as <guid>.<version>.pbiviz)}: writes the package BIcraft embeds in a \
                  report (the same bytes), which visual.import_custom reads back; existing files are \
@@ -6290,8 +6355,10 @@ pub static COMMANDS: &[Command] = &[
                  (% of the bands' thickness), colors.value (a colour, or {measure: \"[Colour]\"}: a measure \
                  whose text sets each row's colour, the format pane's fx), colors.target, labels.show (the \
                  Style card's style.card switches the card off; a hidden value axis, valueAxis.show false, \
-                 takes no room; targets that are all 1 make a percent scale); box_plot: box.mean, box.outliers, box.horizontal, box.notch, box.violin, colors.fill, colors.median, colors.mean, \
-                 colors.outliers, colors.grid, axis.start, axis.end, axis.gridlines, axis.title; dumbbell: \
+                 takes no room; targets that are all 1 make a percent scale); box_plot: box.mean, box.outliers, box.horizontal, box.notch, box.violin, \
+                 box.shape boxes | ranges (lowest to highest on one scale) | values (each value under the density), \
+                 box.center median | mean and box.key (the last two shapes), colors.fill, colors.median, colors.mean, \
+                 colors.outliers, colors.low/middle/high (the ranges' scale), colors.grid, axis.start, axis.end, axis.gridlines, axis.title; dumbbell: \
                  style.slope, colors.start, colors.end (each also a {measure}), colors.line, colors.grid, labels.show, \
                  axis.start, axis.end, axis.gridlines; null removes one; the app's Format pane has a card row for \
                  each). Roles: histogram values (column), frequency; bullet category, value, target, bands (up to \
@@ -8769,7 +8836,7 @@ pub static COMMANDS: &[Command] = &[
         params: "{page, visual? | visuals?: [names]}: a group is copied with its members. Returns {page, \
                  count, images, clip, warnings}, where `clip` is {bicraft: \"visuals\", version: 1, page: \
                  {name, display_name, width, height}, visuals: [the visuals' records: position, type, fields, \
-                 formatting, filters], images?: [{name, data: base64}] (the report images the visuals show, \
+                 formatting, filters], fields?: [{field, kind, type?, roles}], images?: [{name, data: base64}] (the report images the visuals show, \
                  at most 4 MB; those left out are named in `warnings`)}; the app puts it on the clipboard as \
                  JSON text; the clip also holds `mobile`, the copied visuals' phone layout documents by \
                  name, when some are on it",
@@ -8817,7 +8884,10 @@ pub static COMMANDS: &[Command] = &[
                  canvas) also places them on the page's mobile layout, on top: at the copied phone place \
                  (moved one 18 × 20 grid cell while taken) with the copied mobile formatting, else under \
                  the layout, as wide as the phone at most; groups stay off it. The answer adds \
-                 `mobile: [{visual, mobile}]`",
+                 `mobile: [{visual, mobile}]`. fields?: [{from, to}]: the model's own fields in place of \
+                 the copied ones, as visual.replace_fields takes them. BIcraft's own visuals bring their \
+                 package (`installed`). The answer's `missing`: [{field, kind, type?, roles, suggestion}] \
+                 lists the fields shown that the model lacks",
         run: crate::canvas_edit::visual_paste,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -8830,6 +8900,30 @@ pub static COMMANDS: &[Command] = &[
             P::opt("x", K::Number),
             P::opt("y", K::Number),
             P::opt("mobile", K::Bool),
+            P::opt("fields", K::List),
+        ],
+    },
+    Command {
+        id: "visual.replace_fields",
+        label: "Show other fields in visuals, their look kept",
+        params: "{page, visual? | visuals?: [names], fields: [{from, to}]}: each field `from` the visuals \
+                 show (Sales[Region], [Total sales]) is replaced by `to`, a field of the model, or taken \
+                 out (`to`: null). It keeps its place, and the formatting, sorts and lines that name it \
+                 follow; the filters on it and its name in the visual go. A column that groups is replaced \
+                 by a column; a value by a measure, an aggregation (Sum(Sales[Amount])) or a column alone, \
+                 added up when it holds numbers, else counted. Two fields can be exchanged. Returns {page, \
+                 visuals, replaced: [{from, to, filters_removed?}], missing}",
+        run: crate::field_swap::visual_replace_fields,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Exact,
+        place: Place::menu(Menu::Visual, "Replace fields", "column"),
+        shortcut: None,
+        enabled: &[Need::Report, Need::Model],
+        form: &[
+            P::req("page", K::Name(Obj::Page)),
+            P::opt("visual", K::Name(Obj::Visual)),
+            P::opt("visuals", K::List),
+            P::req("fields", K::List),
         ],
     },
     Command {
@@ -9103,6 +9197,49 @@ pub static COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        id: "visual.heat_grid",
+        label: "Make a heat grid: two columns and a measure as a matrix coloured by its values",
+        params: "{page, rows, columns, measure} adds one, {page, visual} turns a visual of two columns and one \
+                 value (a table, a matrix, a chart) into one; x?, y?, width?, height?, title?. rows and \
+                 columns are \"Table[Column]\", measure \"[Measure]\" or \"Sum(Table[Column])\". \
+                 scale?: auto|one|two (auto: two directions around 0 when the cells have both signs, else \
+                 one), low?, middle?, high?: #hex, middle_value?: number, figures?: auto|shown|hidden \
+                 (auto: shown when they fit in the cells), totals?: bool (false). order?: auto|keep: auto \
+                 puts days of the week, months and hours written as texts in calendar order, by a \
+                 number column of their table or two hidden calculated columns it adds; week_start?: \
+                 auto|monday|sunday|saturday (auto: the culture's). The result is a plain matrix with its own \
+                 conditional format, which Power BI Desktop edits as any other. Returns {page, visual, scale, \
+                 scale_reason, colors, figures, contrast, cells, sizes, model_changes: [{message, …}] \
+                 (each change made to the model: tell the person), notes}",
+        run: crate::heat_grid::visual_heat_grid,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Exact,
+        place: Place::menu(Menu::Visual, "Turn into a heat grid", "table"),
+        shortcut: None,
+        enabled: &[Need::Report],
+        form: &[
+            P::req("page", K::Name(Obj::Page)),
+            P::opt("visual", K::Name(Obj::Visual)),
+            P::opt("rows", K::Field),
+            P::opt("columns", K::Field),
+            P::opt("measure", K::Field),
+            P::opt("x", K::Number),
+            P::opt("y", K::Number),
+            P::opt("width", K::Number),
+            P::opt("height", K::Number),
+            P::opt("title", K::Text),
+            P::opt("scale", K::Enum(crate::heat_grid::SCALES)),
+            P::opt("low", K::Color),
+            P::opt("middle", K::Color),
+            P::opt("high", K::Color),
+            P::opt("middle_value", K::Number),
+            P::opt("figures", K::Enum(crate::heat_grid::FIGURES)),
+            P::flag("totals", false),
+            P::opt("order", K::Enum(crate::calendar_order::ORDERS)),
+            P::opt("week_start", K::Enum(crate::calendar_order::WEEK_STARTS)),
+        ],
+    },
+    Command {
         id: "visual.options",
         label: "List the formatting options of built-in visual types: objects, properties, types, allowed values, ranges",
         params: "{visual_type?, object?}: without visual_type, the visual types (with data roles) and \
@@ -9192,6 +9329,103 @@ pub static COMMANDS: &[Command] = &[
         shortcut: None,
         enabled: &[Need::Report],
         form: &[],
+    },
+    Command {
+        id: "identity.list",
+        label: "List the visual identities: the ready ones, those the report keeps, the one it is drawn in",
+        params: "{}: returns {current: the report's identity | null, identities: [{name, from: \"report\" | \
+                 \"BIcraft\", settings}], settings: [{setting: \"section.key\", name, value: what it takes}]}",
+        run: |s, p| crate::identity::identity_list(s, p),
+        server: ServerPolicy::ALLOWED.read_only(),
+        replay: Replay::Skip,
+        place: Place::palette("Visual identities", "palette"),
+        shortcut: None,
+        enabled: &[Need::Report],
+        form: &[],
+    },
+    Command {
+        id: "identity.apply",
+        label: "Draw every BIcraft visual of the report in a visual identity, the next ones too",
+        params: "{name?: an identity of identity.list (Press, Poster, Soft, Comic, Night, Plain, or one the \
+                 report keeps) | settings?: {section: {key: value}} under an optional name, page?, visual?: \
+                 that visual alone, others?: bool (default true: the other visuals take what a report theme \
+                 has, colours, fonts and ground)}: written in the report's theme (visualStyles of each \
+                 BIcraft visual), the visuals' own settings of an identity cleared, their packages brought \
+                 to the version that draws it; Plain takes it all back. One undo step. Returns {identity, \
+                 visuals, updated, fonts_missing: [{font, drawn_with}], warnings}",
+        run: crate::identity::identity_apply,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Exact,
+        place: Place::ribbon(Tab::Design, "Identity", "Visual identity", "palette"),
+        shortcut: None,
+        enabled: &[Need::Report],
+        form: &[
+            P::opt("name", K::Text),
+            P::opt("settings", K::Json),
+            P::opt("page", K::Name(Obj::Page)),
+            P::opt("visual", K::Name(Obj::Visual)),
+            P::flag("others", true),
+        ],
+    },
+    Command {
+        id: "identity.save",
+        label: "Keep a visual identity in the report under a name",
+        params: "{name: string, settings?: {section: {key: value}} | page?, visual?: the identity that \
+                 visual is drawn in; without them the report's current one}: replaces the one of that \
+                 name. Returns {identity, settings, replaced, ignored}",
+        run: crate::identity::identity_save,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Exact,
+        place: Place::ribbon(Tab::Design, "Identity", "Save the identity", "save"),
+        shortcut: None,
+        enabled: &[Need::Report],
+        form: &[
+            P::req("name", K::Text),
+            P::opt("settings", K::Json),
+            P::opt("page", K::Name(Obj::Page)),
+            P::opt("visual", K::Name(Obj::Visual)),
+        ],
+    },
+    Command {
+        id: "identity.delete",
+        label: "Delete a visual identity the report keeps",
+        params: "{name: string}: a ready identity stays; visuals drawn in it keep their look",
+        run: crate::identity::identity_delete,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Exact,
+        place: Place::palette("Delete an identity", "delete"),
+        shortcut: None,
+        enabled: &[Need::Report],
+        form: &[P::req("name", K::Text)],
+    },
+    Command {
+        id: "identity.import",
+        label: "Keep in the report the visual identity of a file",
+        params: "{path: string, name?: string}: a JSON file of identity.export, at most 64 KB; what is no \
+                 setting of an identity is listed in `ignored`. identity.apply then draws in it",
+        run: crate::identity::identity_import,
+        server: ServerPolicy::paths(&[PathParam::one("path")]),
+        replay: Replay::Copy,
+        place: Place::ribbon(Tab::Design, "Identity", "Import an identity", "folder"),
+        shortcut: None,
+        enabled: &[Need::Report],
+        form: &[P::req("path", K::Path), P::opt("name", K::Text)],
+    },
+    Command {
+        id: "identity.export",
+        label: "Write a visual identity to a JSON file",
+        params: "{name: string, path: string, overwrite?: bool}: an existing file is replaced only with overwrite",
+        run: crate::identity::identity_export,
+        server: ServerPolicy::paths(&[PathParam::one("path")]),
+        replay: Replay::Skip,
+        place: Place::ribbon(Tab::Design, "Identity", "Export an identity", "export"),
+        shortcut: None,
+        enabled: &[Need::Report],
+        form: &[
+            P::req("name", K::Text),
+            P::req("path", K::Path),
+            P::flag("overwrite", false),
+        ],
     },
     Command {
         id: "theme.set_colors",
@@ -9715,7 +9949,9 @@ pub static COMMANDS: &[Command] = &[
                  detect-changes value moved, the archive is read once and kept, periods out of it go; false: \
                  no partition changes, all are read), effective_date?: yyyy-MM-dd (the policy's current date, \
                  default the refresh's local date), partitions?: [names] (with one table in `tables`: \
-                 these ranges of its policy are read again whole, the others kept)}. A table read by a policy \
+                 these ranges of its policy are read again whole, the others kept), hold?: bool (default false; a project: \
+                 the rows of tables it has none of are held in memory, where questions read them at once, and file.save writes them)}. \
+                 A model in no file always holds the rows of its databases so (`held: true`), and a save writes them. A table read by a policy \
                  has `policy: {effective_date, partitions: [{name, start, end, granularity, rows, \
                  refreshed_at, read: [[start, end]]}], removed}` in its `tables` entry. On a PBIX the new rows are \
                  written into its DataModel as Power BI Desktop's Refresh writes them (VertiPaq storage, \
@@ -9807,6 +10043,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("apply_refresh_policy", K::Bool),
             P::opt("effective_date", K::Text),
             P::opt("partitions", K::List),
+            P::flag("hold", false),
         ],
     },
     Command {
@@ -9923,6 +10160,174 @@ pub static COMMANDS: &[Command] = &[
         shortcut: None,
         enabled: &[],
         form: &[P::opt("anyone", K::Bool)],
+    },
+    Command {
+        id: "macro.record",
+        label: "Record a macro: note every edit made from now on, to play them again on another report",
+        params: "{}: until macro.stop, the commands the caller runs (by a button, the CLI or an agent) that a \
+                 macro may hold are noted with their parameters: edits of the report, and of the model's \
+                 measures, columns, hierarchies and calculation groups. What edit.undo takes back leaves the \
+                 recording. Nothing of the open file changes (docs/macros.md)",
+        run: crate::macros::record,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::ribbon(Tab::View, "Macros", "Record macro", "record"),
+        shortcut: None,
+        enabled: &[],
+        form: &[],
+    },
+    Command {
+        id: "macro.stop",
+        label: "Stop recording and give the macro, kept under a name when one is given",
+        params: "{name?: string (keep it under this name), replace?: bool (over the user's macro of that name)}: \
+                 the recording made fit for other reports: a visual becomes the selected one, the same change of \
+                 several visuals of a type becomes each of them on the page shown, several tables become each \
+                 table whose name matches, a table, a column or a measure becomes a question answered by default \
+                 with what was recorded. Returns {name, macro (the file), steps: [{step, command, sentence, \
+                 details, target, targets (those it can take)}], ask: [{id, kind, default, fits, problem?}], \
+                 left_out: [{command, why}], saved, file}. Without a name nothing is kept: pass `macro` to \
+                 macro.save, macro.edit, macro.check or macro.run",
+        run: crate::macros::stop,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::ribbon(Tab::View, "Macros", "Stop recording", "stop"),
+        shortcut: None,
+        enabled: &[],
+        form: &[P::opt("name", K::Text), P::flag("replace", false)],
+    },
+    Command {
+        id: "macro.list",
+        label: "List the user's macros and those given with BIcraft",
+        params: "{}: returns {macros: [{name, description, steps, asks, given (comes with BIcraft), file}], \
+                 unread: [{file, error}], folder (one JSON file each; on a server the workspace's `macros` \
+                 folder), recording: null | {steps, left_out}}",
+        run: crate::macros::list,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::ribbon(Tab::View, "Macros", "Macros", "play"),
+        shortcut: None,
+        enabled: &[],
+        form: &[],
+    },
+    Command {
+        id: "macro.get",
+        label: "Read a macro: its steps in sentences, what each is run on, its questions",
+        params: "{name: string | macro: object}: returns what macro.stop returns; `fits` says whether the open \
+                 model has what a question recorded",
+        run: crate::macros::get,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::pane("Macros window", "Show macro", "list"),
+        shortcut: None,
+        enabled: &[],
+        form: &[P::opt("name", K::Text), P::opt("macro", K::Json)],
+    },
+    Command {
+        id: "macro.check",
+        label: "Say what a macro would change in the open report, and which steps do not apply",
+        params: "{name | macro, page?, visuals?, values?, without?}: as macro.run, played on a copy. Returns \
+                 {applies, problem, questions: [{id, problem}], steps: [{step, sentence, on: [what it was run on], \
+                 count, ok, error?, note?}], changes: [{change, object, id, label}] (the first 200), \
+                 change_count, summary}; the open file is not touched",
+        run: crate::macros::check,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::pane("Macros window", "Preview macro", "search"),
+        shortcut: None,
+        enabled: &[],
+        form: &[
+            P::opt("name", K::Text),
+            P::opt("macro", K::Json),
+            P::opt("page", K::Name(Obj::Page)),
+            P::opt("visuals", K::List),
+            P::opt("values", K::Json),
+            P::opt("without", K::List),
+        ],
+    },
+    Command {
+        id: "macro.run",
+        label: "Play a macro on the open report, in one undo step, all or nothing",
+        params: "{name: string | macro: object, page?: string (the page shown; default the active one), \
+                 visuals?: [string] (the visuals selected on it), values?: {question: answer} (a table's name, \
+                 `Table[Column]`, `[Measure]`, a text, a number, a colour; default what was recorded), without?: \
+                 [integer] (steps to leave out, from 1)}: when a step does not apply, the error says which and \
+                 why, and nothing is changed; macro.check says it of every step. A macro holds only commands of \
+                 a closed list (docs/macros.md): it reads and writes no file, opens no connection, refreshes \
+                 nothing and changes no role. Returns {name, ran, steps: [{step, sentence, on, count}]}",
+        run: crate::macros::run,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Exact,
+        place: Place::pane("Macros window", "Run macro", "play"),
+        shortcut: None,
+        enabled: &[],
+        form: &[
+            P::opt("name", K::Text),
+            P::opt("macro", K::Json),
+            P::opt("page", K::Name(Obj::Page)),
+            P::opt("visuals", K::List),
+            P::opt("values", K::Json),
+            P::opt("without", K::List),
+        ],
+    },
+    Command {
+        id: "macro.save",
+        label: "Keep a macro: one just recorded, or a macro file somebody sent",
+        params: "{macro: object | path: string (a macro's JSON file), name?: string (another name), replace?: \
+                 bool}: the macro is checked whole before it is kept in the user's folder (macro.list gives it). \
+                 Returns what macro.get returns, and `file`",
+        run: crate::macros::save,
+        server: ServerPolicy::paths(&[PathParam::clearable("path")]),
+        replay: Replay::Skip,
+        place: Place::pane("Macros window", "Add a macro file", "import"),
+        shortcut: None,
+        enabled: &[],
+        form: &[
+            P::opt("macro", K::Json),
+            P::opt("path", K::Path),
+            P::opt("name", K::Text),
+            P::flag("replace", false),
+        ],
+    },
+    Command {
+        id: "macro.edit",
+        label: "Change a macro: what a step is run on, its place, a question, the name",
+        params: "{name: string | macro: object (changed and returned, not kept), step?: integer (from 1) with \
+                 target?: object|null (one of its `targets`, a table's or a column's `name` may be a pattern \
+                 with * and ?; null: what was recorded), move_to?: integer or remove?: bool; question?: string \
+                 (its id) with label?, default? or fixed?: bool (ask it no more: what was recorded); new_name?, \
+                 description?}: the macro is checked whole before it is kept. Returns what macro.get returns",
+        run: crate::macros::edit,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::pane("Macros window", "Edit macro", "edit"),
+        shortcut: None,
+        enabled: &[],
+        form: &[
+            P::opt("name", K::Text),
+            P::opt("macro", K::Json),
+            P::opt("step", K::Integer),
+            P::opt("target", K::Json),
+            P::opt("move_to", K::Integer),
+            P::opt("remove", K::Bool),
+            P::opt("question", K::Text),
+            P::opt("label", K::Text),
+            P::opt("default", K::Json),
+            P::opt("fixed", K::Bool),
+            P::opt("new_name", K::Text),
+            P::opt("description", K::Text),
+        ],
+    },
+    Command {
+        id: "macro.remove",
+        label: "Delete one of the user's macros",
+        params: "{name: string}: deletes its file; those given with BIcraft stay",
+        run: crate::macros::remove,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::pane("Macros window", "Delete macro", "delete"),
+        shortcut: None,
+        enabled: &[],
+        form: &[P::req("name", K::Text)],
     },
     Command {
         id: "project.test",

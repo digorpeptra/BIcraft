@@ -1,6 +1,6 @@
 # Built-in report templates
 
-BIcraft ships 14 report templates, each in English and French: a model with synthetic data for a
+BIcraft ships 14 report templates and a report to take ideas from ([Inspiration](#inspiration)), each in English and French: a model with synthetic data for a
 fictional organisation, its measures, a theme and a finished report. File › New shows them as a
 gallery; `template.new` creates one from the CLI, MCP or a batch (gap G153).
 
@@ -20,6 +20,7 @@ gallery; `template.new` creates one from the CLI, MCP or a batch (gap G153).
 | [`people-analytics`](#people-analytics) | People | People analytics |
 | [`care`](#care) | Public and non-profit | Hospital operations (with phone layouts) |
 | [`charity`](#charity) | Public and non-profit | Donations and grants |
+| [`inspiration`](#inspiration) | Ideas | Inspiration (every visual in its variants) |
 
 `template.list {lang}` gives the current names, descriptions, categories and page names.
 
@@ -298,6 +299,19 @@ thumbnails, from 14.5 MB of files; 2,502,229 on 2026-12-03, with thirteen templa
 thumbnails only). The browser app gets the metadata and thumbnails from its server when File › New
 shows them.
 
+<a id="inspiration"></a>
+
+### Inspiration
+
+Ideas · `inspiration` · Every visual in its variants, by the question it answers: copy the one you like into your report.
+
+One page for each visual, BIcraft's own and Power BI's, with four to six variants side by side, and a contents page by question.
+Its pages, and how to take a variant into your report with your own fields: [inspiration.md](inspiration.md).
+
+```sh
+bicraft-cli run --cmd 'template.new={"id": "inspiration", "lang": "en"}' --cmd 'file.save_as={"path": "Inspiration.pbip"}'
+```
+
 ## Opened in Power BI Desktop
 
 Power BI Desktop 2.161.851.0 (Store edition, French UI), 2026-12-22: a PBIX of each of the
@@ -312,7 +326,7 @@ icon instead of the data ([render.md](render.md#the-smallest-chart-desktop-draws
 or more; the engine test `every_template_chart_is_large_enough_for_desktop_to_draw` keeps
 every template's charts above the limit.
 
-Cash and receivables, and the pages as they are since 2026-12-23 without the Fluent 2 base theme
+Inspiration (2026-12-30), Cash and receivables, and the pages as they are since 2026-12-23 without the Fluent 2 base theme
 ([The look](#the-look)), have not been opened in Desktop yet.
 
 ## Creating one
@@ -341,6 +355,7 @@ which steps it moves, so that what the pages compare stays comparable:
 | absent | whole months | the last twelve months, a schedule, a pipeline | SaaS metrics, Sales pipeline, People analytics, Project portfolio, Marketing campaigns |
 | `"weeks"` | whole weeks, up to six days short of the month's end | the last weeks: a Monday stays a Monday, a plant that stops at the weekend still does | Hospital operations, Plant performance, Customer support, Supply chain, Cash and receivables |
 | `{"until", "cut", "months"}` | whole years, then the rows of the tables in `cut` after the last complete month are left out | a year to date: January stays January, with its season, its budget and the same months of the year before | Retail executive, Finance P&L, Energy and utilities, Donations and grants |
+| `"fixed"` | nothing: the examples' texts name dates of their data | a report of examples | Inspiration |
 
 - With `dates: {…}` the data is written past `as_of`, to `until`, where two whole years end; the
   tables in `months` (grants still to be decided) move by whole months all the same.
@@ -391,7 +406,8 @@ their edge, and two navigators had a tab nobody could read.
 
 ## Refreshing the templates
 
-A template's files are its source: change `en.json`, `fr.json` and `meta.json` in its folder, both
+Inspiration is written from `examples/inspiration.json` ([inspiration.md](inspiration.md#change-it)). Any other
+template's files are its source: change `en.json`, `fr.json` and `meta.json` in its folder, both
 languages together, then run steps 3 and 4 below. The first thirteen were made outside the
 repository by a design step that drives BIcraft's CLI and writes each template's command batches
 (`<Key>.commands.json`, then `<Key>.post.json`; French keys end in `-fr`, phone layouts in

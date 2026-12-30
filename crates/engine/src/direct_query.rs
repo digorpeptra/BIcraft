@@ -52,6 +52,10 @@ pub(crate) struct Settings {
     /// Visuals read every column of the tables' rows, not only those they may need
     /// (`preview_dq.rs`, G141): tests compare both with it.
     pub every_column: bool,
+    /// Rows are read one by one, never grouped and counted (`preview_dq_counted.rs`): tests compare both with it.
+    pub every_row: bool,
+    /// Rows are grouped and counted however few they are, or however few are alike: tests check them with it.
+    pub counted: bool,
 }
 
 impl Settings {

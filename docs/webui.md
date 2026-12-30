@@ -91,7 +91,7 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
   as with the HTML page. `POST …/api/session` (bearer only) is for native clients and is not used
   here: the page load mints the view, with the same checks as the HTML page.
 - **Browser storage** (decision of 2026-11-04): the app keeps **UI preferences only** in
-  `localStorage`, as page.html keeps its tab and display mode: the theme, the ribbon collapsed or not, the remembered tab, the palette's recent commands (ids
+  `localStorage`, as page.html keeps its tab and display mode: the theme, the logo's style, the ribbon collapsed or not, the remembered tab, the palette's recent commands (ids
   only), the Report view's panes open or collapsed and their widths, the language chosen. Never a token, a disk path, a server URL,
   report data or anything from the snapshot; nothing in `sessionStorage` or IndexedDB. The store
   is the web shell's `PrefsStore`; every access is wrapped, so storage that is blocked, absent or
@@ -131,7 +131,7 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
   same-origin`, `nosniff`.
 - **Reading views** (G162, docs/embedding.md). The app's query picks the report-only view:
   `?embed=1` (implied on the embed page), `page=<name or display name>`, `tabs=0` to hide the page
-  tabs. Readers, and every caller of a `--read-only` server, get the viewer (the report, its page
+  tabs; `play=20s` turns the pages by themselves ([server-mode.md](server-mode.md#a-report-on-a-wall-screen-2026-12-30)). Readers, and every caller of a `--read-only` server, get the viewer (the report, its page
   tabs and a toolbar of the reader's tools); an editor switches with View › Reading view and
   View › Report only. Both are view state of the window (`crates/ui/src/reading.rs`), not engine
   commands.
@@ -1003,8 +1003,8 @@ difference is the shell's.
 | Empty states (waiting, no report, no pages, no model, snapshot error) | 🟡 | 🟡 | no report (a `.bim`) and no pages ✅ as page.html, without an error bar; snapshot error still the red bar |
 | Remembered tab and display mode (`localStorage`) | ✅ settings file (tab, theme, ribbon) | ✅ `localStorage` (UI preferences only, see "Browser storage") | |
 | Hostile-input caps (500 visuals, 300 tables, 1500 relationships, virtualized lists) | ✅ renderer caps | ✅ | |
-| Narrow / mobile layout (≤ 860 px stacks the panels) | ✅ | ✅ | the panes open over the page, one at a time |
-| Touch | ➖ | 🟡 egui touch events | untested |
+| Narrow / mobile layout (≤ 860 px stacks the panels) | ✅ | ✅ | the panes open over the page, one at a time; under 600 px, and on a phone on its side, [the phone's frames](desktop.md#on-a-phone-2026-12-30) |
+| Touch | ➖ | 🟡 a tap, two fingers, a drag, two taps and a swipe on a reader's page | tried in Chromium with emulated fingers, on no real phone (G1281) |
 | Accessibility: roles, `aria-*`, keyboard focus on visuals (Enter/Space) | 🟡 AccessKit tree, every control named (EN, FR); Ctrl+F6 sections, Tab inside a section, modal dialogs that give the focus back, the focus ring (docs/desktop.md "Keyboard navigation") | 🟡 the same code; eframe drops the accessibility tree, so the page holds the window in words (Screen readers) | each visual is a Tab stop |
 | Keyboard: Escape; Ctrl+O; the command palette (Ctrl+Shift+P, or the title row's search); the registry's shortcuts (Ctrl+M, Ctrl+Z, Ctrl+Y, Ctrl+N, Ctrl+Shift+S, Delete, F5 Refresh or Reload) | ✅ | ✅ F5 kept from the browser; New is Alt+N (browsers keep Ctrl+N) | M11, "Keyboard in the browser" |
 | Errors never crash the page | ✅ | ✅ | |

@@ -282,6 +282,51 @@ fn filters(model: &SemanticModel, from: &str, to: &str) -> bool {
     false
 }
 
+/// A list of members holding texts, or all but them, as the filter table `TREATAS` makes of them, where `=` and `IN` would take
+/// `é` for `É`: beside a constant, a column of a DirectQuery table and one read through `RELATED` compare by DAX's `=`, and
+/// a filter's list as the column keeps its texts apart. `None`: another condition, or one those say as well.
+fn members_arg(c: &Cond, cols: &[(&str, &str)], model: &SemanticModel) -> Option<String> {
+    let (list, but) = match c {
+        Cond::Not(x) => (x.as_ref(), true),
+        x => (x, false),
+    };
+    let Cond::In { exprs, rows } = list else {
+        return None;
+    };
+    let texts = rows.iter().flatten().any(|v| matches!(v, Val::Text(_)));
+    let (first, _) = cols.first()?;
+    let several = cols.iter().any(|(t, _)| !t.eq_ignore_ascii_case(first));
+    let live = cols.iter().any(|(t, _)| is_live(model, t));
+    if !texts || rows.len() > MAX_VALUES || !(several || live) || (several && but) {
+        return None;
+    }
+    let columns: Vec<String> = exprs.iter().map(plain).collect::<Result<_, _>>().ok()?;
+    let value = |v: &Val| match v {
+        Val::Null => Some("BLANK()".to_string()),
+        v => literal(v),
+    };
+    let row = |r: &Vec<Val>| {
+        let r: Vec<String> = r.iter().map(value).collect::<Option<_>>()?;
+        Some(match r.as_slice() {
+            [one] => one.clone(),
+            many => format!("({})", many.join(", ")),
+        })
+    };
+    let rows: Vec<String> = rows.iter().map(row).collect::<Option<_>>()?;
+    let columns = columns.join(", ");
+    let kept = format!("TREATAS({{{}}}, {columns})", rows.join(", "));
+    Some(match but {
+        true => format!("EXCEPT(ALL({columns}), {kept})"),
+        false => kept,
+    })
+}
+
+/// Whether table `t` is read live from its source.
+pub(crate) fn is_live(model: &SemanticModel, t: &str) -> bool {
+    let table = model.tables.iter().find(|x| x.name.eq_ignore_ascii_case(t));
+    table.is_some_and(|x| crate::storage_mode::is_direct_query(model, x))
+}
+
 /// A column condition as a filter argument (`scope`: the records, for a condition over several
 /// tables).
 fn cond_arg(c: &Cond, scope: Option<&RecordScope<'_>>) -> Result<String, String> {
@@ -309,6 +354,9 @@ fn cond_arg(c: &Cond, scope: Option<&RecordScope<'_>>) -> Result<String, String>
         {
             return projection_args(c, &cols, sc);
         }
+        if let Some(members) = members_arg(c, &cols, sc.model) {
+            return Ok(members);
+        }
         let map = |o: &Operand| -> Result<String, String> {
             let (t, c) = col(o).ok_or("a condition on a measure or an aggregation")?;
             Ok(if t.eq_ignore_ascii_case(sc.fact) {
@@ -322,6 +370,9 @@ fn cond_arg(c: &Cond, scope: Option<&RecordScope<'_>>) -> Result<String, String>
             quote_table(sc.fact),
             expr_with(c, 0, &map)?
         ));
+    }
+    if let Some(members) = scope.and_then(|sc| members_arg(c, &cols, sc.model)) {
+        return Ok(members);
     }
     let all: Vec<String> = cols.iter().map(|(t, c)| column_ref(t, c)).collect();
     Ok(format!(

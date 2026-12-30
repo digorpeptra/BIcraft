@@ -40,28 +40,43 @@ pub(super) struct Others<'m> {
 
 /// A key as the model compares it.
 #[derive(PartialEq, Eq, Hash)]
-enum Id {
+pub(super) enum Id {
     Text(EquivalenceKey),
     /// A whole number, whichever type holds it: past 2^53 a double has none of its neighbours.
     Whole(i64),
     Number(u64),
 }
 
+/// How the model tells values apart.
+pub(super) struct Ids(TextStorage);
+
+impl Ids {
+    pub(super) fn of(model: &SemanticModel) -> Ids {
+        let culture = model.culture.as_deref().unwrap_or("en-US");
+        Ids(TextStorage::for_culture(culture, true))
+    }
+
+    /// `v` as a key; `None`: a blank.
+    pub(super) fn id(&self, v: &CellValue) -> Option<Id> {
+        let number = |x: f64| match x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0 {
+            true => Id::Whole(x as i64),
+            false => Id::Number((x + 0.0).to_bits()),
+        };
+        Some(match v {
+            CellValue::Null => return None,
+            CellValue::Text(t) => Id::Text(self.0.equivalence_key(t)),
+            CellValue::Int(n) => Id::Whole(*n),
+            CellValue::Real(x) | CellValue::DateTime(x) => number(*x),
+            CellValue::Decimal(n) => number(*n as f64 / 10_000.0),
+            CellValue::Bool(b) => Id::Whole(i64::from(*b)),
+        })
+    }
+}
+
 /// Whether some key of `many` is blank or none of `one`, the keys compared as the model relates them.
 pub(in crate::preview) fn unmatched(model: &SemanticModel, many: &[CellValue], one: &[CellValue]) -> bool {
-    let storage = TextStorage::for_culture(model.culture.as_deref().unwrap_or("en-US"), true);
-    let number = |x: f64| match x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0 {
-        true => Id::Whole(x as i64),
-        false => Id::Number((x + 0.0).to_bits()),
-    };
-    let id = |v: &CellValue| match v {
-        CellValue::Null => None,
-        CellValue::Text(t) => Some(Id::Text(storage.equivalence_key(t))),
-        CellValue::Int(n) => Some(Id::Whole(*n)),
-        CellValue::Real(x) | CellValue::DateTime(x) => Some(number(*x)),
-        CellValue::Decimal(n) => Some(number(*n as f64 / 10_000.0)),
-        CellValue::Bool(b) => Some(Id::Whole(i64::from(*b))),
-    };
+    let ids = Ids::of(model);
+    let id = |v: &CellValue| ids.id(v);
     let one: HashSet<Id> = one.iter().filter_map(id).collect();
     many.iter().any(|v| id(v).is_none_or(|v| !one.contains(&v)))
 }
@@ -77,8 +92,11 @@ pub(super) fn of<'m>(
     pushed: &[(&Table, Vec<Pushed>)],
 ) -> Option<Others<'m>> {
     let within = |gs: &[Grouped<'m>], x: &Table| {
-        gs.iter()
-            .any(|g| std::ptr::eq(g.table, x) || g.dims.iter().any(|d| d.keyed && std::ptr::eq(d.table, x)))
+        gs.iter().any(|g| {
+            std::ptr::eq(g.table, x)
+                || g.dims.iter().any(|d| d.keyed && std::ptr::eq(d.table, x))
+                || g.held.iter().any(|(t, _)| std::ptr::eq(*t, x))
+        })
     };
     let strict = gs.iter().all(|g| g.strict);
     let activated: Vec<&Relationship> = gs
@@ -119,7 +137,7 @@ pub(super) fn of<'m>(
         // a value nowhere but in the groups, or a filter sent to the dimension (which keeps no
         // blank: `super::super::text_condition`), hides the blank row
         let filtered = pushed.iter().any(|(x, c)| std::ptr::eq(*x, to) && !c.is_empty());
-        let blank = if strict || filtered || !r.is_active && many_side(&r.to_cardinality) {
+        let blank = if strict || filtered || many_side(&r.to_cardinality) {
             Some(false)
         } else {
             gives_blank(s, model, r, 0)
@@ -175,7 +193,12 @@ pub(in super::super) fn no_blank_row(s: &Session, model: &SemanticModel, t: &Tab
 /// Whether relationship `r` gives its one side a blank row: a key of its many side is blank or no
 /// key of the one side, or the many side has a blank row itself, `depth` tables away at most
 /// [`MAX_HOPS`]. `None` when the sources do not tell.
-fn gives_blank(s: &Session, model: &SemanticModel, r: &Relationship, depth: usize) -> Option<bool> {
+pub(in super::super) fn gives_blank(
+    s: &Session,
+    model: &SemanticModel,
+    r: &Relationship,
+    depth: usize,
+) -> Option<bool> {
     let is = |c: &Option<String>, v: &str| c.as_deref().is_none_or(|c| c.eq_ignore_ascii_case(v));
     let (from, to) = (
         model_table(model, &r.from_table)?,
@@ -205,7 +228,12 @@ fn gives_blank(s: &Session, model: &SemanticModel, r: &Relationship, depth: usiz
 }
 
 /// The distinct values of column `c` of `t` (a blank among them), grouped by the source.
-pub(super) fn keys(s: &Session, model: &SemanticModel, t: &Table, c: &Column) -> Option<Arc<Vec<CellValue>>> {
+pub(in super::super) fn keys(
+    s: &Session,
+    model: &SemanticModel,
+    t: &Table,
+    c: &Column,
+) -> Option<Arc<Vec<CellValue>>> {
     let expr = crate::direct_query::source_query(t)?;
     let column = c.source_column.clone().unwrap_or_else(|| c.name.clone());
     let group = format!("{{{}}}, {{}}", m_text(&column));

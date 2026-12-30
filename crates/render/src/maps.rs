@@ -829,7 +829,7 @@ impl Location {
 
 /// Why the detailed maps are not here: the browser app is still waiting for them, or its server
 /// could not give them.
-fn details_missing(fr: bool) -> Option<&'static str> {
+pub(crate) fn details_missing(fr: bool) -> Option<&'static str> {
     #[cfg(target_arch = "wasm32")]
     {
         let states = [

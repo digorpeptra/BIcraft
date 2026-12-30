@@ -59,6 +59,12 @@ pub(crate) fn check_entry_at(
     Ok(None)
 }
 
+/// Whether a visual's container (its title, background, border…) has the color
+/// `object.property`: every visual type has the same container, so one that is always there is read.
+pub(crate) fn container_color(object: &str, property: &str) -> bool {
+    find_property("columnChart", Some(true), object, property).is_ok_and(|p| p.ty == PropType::Color)
+}
+
 fn where_of(container: Option<bool>) -> &'static str {
     match container {
         Some(true) => "container object",

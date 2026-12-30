@@ -5,6 +5,7 @@
 import { Out, said, turn } from "./kit";
 import { layoutCalendar } from "./calendar";
 import { layoutLineArea } from "./linearea";
+import { layoutMap } from "./map";
 import { layoutMekko } from "./mekko";
 import { layoutOrg } from "./org";
 import { turnTable } from "./parts";
@@ -15,7 +16,7 @@ import { layoutWaterfall } from "./waterfall";
 import { MAX_ROWS } from "./runtime/cuts";
 import { layoutGauge, turnGauge } from "./gauge";
 
-export { layoutCalendar, layoutGauge, layoutLineArea, layoutMekko, layoutOrg, layoutSankey, layoutScatter, layoutVenn, layoutWaterfall };
+export { layoutCalendar, layoutGauge, layoutLineArea, layoutMap, layoutMekko, layoutOrg, layoutSankey, layoutScatter, layoutVenn, layoutWaterfall };
 
 export { inkOf } from "./runtime/contrast";
 
@@ -53,6 +54,8 @@ function laidOut(kind: string, input: any, w: number, h: number): Out {
             return layoutWaterfall(input, w, h);
         case "gauge":
             return layoutGauge(input, w, h);
+        case "map":
+            return layoutMap(input, w, h);
         default:
             return { prims: [], hits: [] };
     }

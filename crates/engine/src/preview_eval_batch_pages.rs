@@ -13,12 +13,20 @@ use super::cells::First;
 use super::*;
 use crate::preview::seam;
 use crate::preview::sort;
+use bicraft_collation::desktop::Bound;
 use bicraft_env::seams::Seam;
+use bicraft_model::DataType;
 
 /// Rows of a table for each one whose columns are read alone, fewest: past that, a column is read whole.
 const ROWS_PER_FEW: Seam = seam("batch::pages::ROWS_PER_FEW", 16, 2);
 /// Different texts whose order is made whole, rather than looked through for the first ones.
 const FEW_TEXTS: Seam = seam("batch::pages::FEW_TEXTS", 1 << 12, 4);
+
+/// The text of a row, `None` for a blank.
+type TextAt<'t> = dyn Fn(usize) -> Option<std::borrow::Cow<'t, str>> + Sync + 't;
+
+/// Rows for each one looked at first, fewest, for the others to be left out by where these are.
+const LOOKED: Seam = Seam::new("batch::pages::LOOKED", 8).among(&[1, 2, 8]);
 
 /// A number that an amount holds, and so do the sums and products under it.
 const SMALL: f64 = 9.0e14;
@@ -594,6 +602,55 @@ impl Run<'_, '_, '_> {
         }))
     }
 
+    /// The type of a column of the model.
+    pub(in super::super) fn type_of(&self, c: ColId) -> Option<DataType> {
+        self.eng.col_type(c)
+    }
+
+    /// The rows of `rel` among which are the first `take` by the columns `keys` (`true`: from the largest), in the order they have in it: what puts them
+    /// in the order of the answer leaves out those that tie past the last. `typed`: the columns whose type is known, not told by their values.
+    /// `None`: the type of another, or the order of these, may be told by the rows left out.
+    pub(in super::super) fn shown_of(
+        &mut self,
+        rel: &Rel,
+        keys: &[(usize, bool)],
+        take: usize,
+        typed: &[bool],
+    ) -> Out<Option<Rel>> {
+        if rel.model.is_some() || rel.cols.iter().any(Column::fails) {
+            return Ok(None);
+        }
+        let mut order = Vec::with_capacity(keys.len());
+        for (i, desc) in keys {
+            let Some(c) = rel.cols.get(*i) else {
+                return Ok(None);
+            };
+            let ordered = match &c.data {
+                Data::Coded(Dict::Model(..), _) | Data::Units(..) | Data::Wholes(..) => true,
+                Data::Nums(..) => !holds_nan(c),
+                _ => false,
+            };
+            if !ordered {
+                return Ok(None);
+            }
+            order.push((c.clone(), *desc));
+        }
+        let rows = match order.is_empty() {
+            true => (0..take.min(rel.n)).map(row_number).collect(),
+            false => self.first_of_all(&order, rel.n, take)?,
+        };
+        let few = self.rel_at(rel, &Some(Arc::new(rows)))?;
+        for (i, c) in few.cols.iter().enumerate() {
+            // (values of one type, of which one at least is shown, or none is anywhere)
+            let one = matches!(c.data, Data::Nums(..) | Data::Units(..) | Data::Flags(_));
+            let known = typed.get(i) == Some(&true) || matches!(c.data, Data::Const(_));
+            if !(known || one && (0..few.n).any(|r| !c.get(r).is_blank())) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(few))
+    }
+
     /// The rows of `n` that are among the first `take` by `keys`, with those that tie with the last one: a key is read
     /// for the rows alone that tie on those before it.
     pub(super) fn first_of_all(&mut self, keys: &[(Column, bool)], n: usize, take: usize) -> Out<Vec<u32>> {
@@ -709,11 +766,8 @@ impl Run<'_, '_, '_> {
         }
         let lang = self.known.lang;
         let key = |i: usize| {
-            let v = d.get(codes.get(row(i)).copied().unwrap_or(0));
-            match v.as_ref() {
-                V::Text(t) => Some(lang.sort_key_without_case(t)),
-                _ => None,
-            }
+            let t = d.text(codes.get(row(i)).copied().unwrap_or(0))?;
+            Some(lang.sort_key_without_case(&t))
         };
         let by = |a: &Option<Vec<u8>>, b: &Option<Vec<u8>>| if desc { b.cmp(a) } else { a.cmp(b) };
         // (the cells of a member are many rows of one text)
@@ -722,10 +776,7 @@ impl Run<'_, '_, '_> {
         met.sort_unstable();
         met.dedup();
         if len <= REPEATED && met.len().saturating_mul(2) <= len {
-            let key = |code: &u32| match d.get(*code).as_ref() {
-                V::Text(t) => Some(lang.sort_key_without_case(t)),
-                _ => None,
-            };
+            let key = |code: &u32| d.text(*code).map(|t| lang.sort_key_without_case(&t));
             let mut keyed: Vec<(Option<Vec<u8>>, usize)> = met.iter().map(key).zip(0..).collect();
             keyed.sort_unstable_by(|a, b| by(&a.0, &b.0));
             // (the place of each text, one for those that tie, and the rows of each place)
@@ -754,7 +805,28 @@ impl Run<'_, '_, '_> {
             }
             return Some((before, Vec::new()));
         }
-        let found = sort::first(len, take, key, by)?;
+        let text = |i: usize| d.text(codes.get(row(i)).copied().unwrap_or(0));
+        let some = self.not_past(len, take, (&key, &text), desc);
+        let found = match &some {
+            Some(some) => {
+                let at = |k: usize| some.get(k).map_or(usize::MAX, |i| *i as usize);
+                match sort::first(some.len(), take, |k| key(at(k)), by) {
+                    Some(found) => found.into_iter().map(at).collect(),
+                    // (few are left: those that tie with the last one wanted are among them)
+                    None => {
+                        let mut all: Vec<(Option<Vec<u8>>, usize)> =
+                            some.iter().map(|i| (key(*i as usize), *i as usize)).collect();
+                        all.sort_by(|a, b| by(&a.0, &b.0));
+                        let last = all.get(take.checked_sub(1)?)?.0.clone();
+                        all.truncate(all.partition_point(|(k, _)| by(k, &last).is_le()));
+                        let mut found: Vec<usize> = all.into_iter().map(|(_, i)| i).collect();
+                        found.sort_unstable();
+                        found
+                    }
+                }
+            }
+            None => sort::first(len, take, key, by)?,
+        };
         let keys: Vec<Option<Vec<u8>>> = found.iter().map(|i| key(*i)).collect();
         // (more than one of the last place: the greatest key of those found is the last row's wanted)
         let last = keys.iter().max_by(|a, b| by(a, b))?.clone();
@@ -764,6 +836,47 @@ impl Run<'_, '_, '_> {
             side.push(row_number(row(*i)));
         }
         Some((before, ties))
+    }
+
+    /// The rows of `len` whose text is not after the `take`-th of some of them: the first `take` are there, and those that tie
+    /// with the last one. A text is left out by its first letters, without a key. `None`: they are few, or too many are left.
+    fn not_past(
+        &self,
+        len: usize,
+        take: usize,
+        (key, text): (&dyn Fn(usize) -> Option<Vec<u8>>, &TextAt<'_>),
+        desc: bool,
+    ) -> Option<Vec<u32>> {
+        // (of `n` rows, about `take * n / some` are left when `some` were looked at: as many as these)
+        let some = take.checked_mul(len)?.isqrt();
+        if take == 0 || some.checked_mul(LOOKED.get())? > len {
+            return None;
+        }
+        let step = len / some.max(1);
+        let mut met: Vec<(Option<Vec<u8>>, usize)> = (0..some)
+            .map(|k| k.saturating_mul(step))
+            .map(|i| (key(i), i))
+            .collect();
+        let by = |a: &(Option<Vec<u8>>, usize), b: &(Option<Vec<u8>>, usize)| match desc {
+            true => b.0.cmp(&a.0),
+            false => a.0.cmp(&b.0),
+        };
+        let at = take.checked_sub(1).filter(|at| *at < met.len())?;
+        let last = met.select_nth_unstable_by(at, by).1.1;
+        // (a blank is before every text)
+        let bound = Bound::new(self.known.lang, &text(last)?);
+        let part = |p: usize| {
+            let from = p.saturating_mul(TASK.get());
+            let stays = |i: &usize| match (text(*i), desc) {
+                (Some(t), false) => bound.place_of(&t).is_le(),
+                (Some(t), true) => bound.place_of(&t).is_ge(),
+                (None, _) => !desc,
+            };
+            let rows = from..from.saturating_add(TASK.get()).min(len);
+            rows.filter(stays).map(row_number).collect::<Vec<u32>>()
+        };
+        let left = pool::joined(pool::map(len.div_ceil(TASK.get()), part)?);
+        (left.len() <= len / 2).then_some(left)
     }
 
     // --- a few rows --------------------------------------------------------------------------

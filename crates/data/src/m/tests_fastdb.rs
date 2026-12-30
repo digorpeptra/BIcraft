@@ -71,7 +71,7 @@ fn kinds(q: &str, opts: &SourceOptions) -> Vec<&'static str> {
             .collect();
         Ok(())
     };
-    let r = load_m_chunks(q, opts, &mut sink).unwrap();
+    let r = fast_chunks(q, opts, &mut sink).unwrap();
     assert!(matches!(r, Chunked::Streamed { .. }), "{q}");
     seen
 }
@@ -240,7 +240,7 @@ fn sqlite_tables_load_as_the_evaluator_loads_them() {
             query(&path, "", "photo", None).replace(" in T", ", R = Table.RemoveColumns(T, {\"b\"}) in R");
         compare(db_fast, &q, &opts, false);
         // text among numbers in the last row only: the error names it, whatever was streamed
-        let e = load_m_chunks(&query(&path, "", "late", None), &opts, &mut |_| Ok(()));
+        let e = fast_chunks(&query(&path, "", "late", None), &opts, &mut |_| Ok(()));
         assert!(e.is_err_and(|e| e.to_string().contains("row 4001")));
         assert_eq!(
             kinds(&query(&path, "", "typed", None), &opts),

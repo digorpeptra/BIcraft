@@ -36,6 +36,8 @@ pub(super) struct GoneThrough {
 #[derive(Clone)]
 pub(super) struct Applied {
     pub(super) at: Rc<Frame>,
+    /// Rows became filters with what the arguments do.
+    pub(super) turned: bool,
     /// The columns whose filters go.
     gone: HashSet<ColId>,
     /// What the arguments do that are the same for every row.
@@ -51,6 +53,7 @@ impl Applied {
     pub(super) fn of(at: &Rc<Frame>, gone: HashSet<ColId>) -> Applied {
         Applied {
             at: Rc::clone(at),
+            turned: false,
             gone,
             effects: Vec::new(),
             filters: Vec::new(),
@@ -87,6 +90,38 @@ fn up_to_root(f: &Rc<Frame>) -> Vec<Rc<Frame>> {
     out
 }
 
+/// Whether each filter of `f` is told to be one that a `CALCULATE` was written with, none that a row became: also where one row
+/// stands for those of an iterator, which no frame shows.
+fn as_written(f: &Rc<Frame>) -> bool {
+    let kept = |at: &Rc<Frame>| match (&at.after, &at.up) {
+        (Some(a), _) => !a.turned,
+        (None, Some((up, _))) => same_filters(&at.ctx, &up.ctx),
+        (None, None) => true,
+    };
+    up_to_root(f).iter().all(|at| at.root || kept(at))
+}
+
+/// Whether the filters of `a` are those of `b`, the very same ones.
+fn same_filters(a: &Rc<Ctx>, b: &Rc<Ctx>) -> bool {
+    let base = |f: &Filter, g: &Filter| Arc::ptr_eq(&f.cols, &g.cols);
+    let by = |f: &By, g: &By| f.col == g.col && Arc::ptr_eq(&f.codes, &g.codes);
+    let when =
+        |f: &When, g: &When| f.col == g.col && Rc::ptr_eq(&f.at, &g.at) && Arc::ptr_eq(&f.test, &g.test);
+    let among = |f: &Among, g: &Among| Rc::ptr_eq(&f.lists, &g.lists) && Arc::ptr_eq(&f.of, &g.of);
+    let rowed = |f: &Rowed, g: &Rowed| Rc::ptr_eq(&f.lists, &g.lists) && Arc::ptr_eq(&f.of, &g.of);
+    Rc::ptr_eq(a, b)
+        || alike(&a.base.filters, &b.base.filters, base)
+            && alike(&a.links, &b.links, base)
+            && alike(&a.by, &b.by, by)
+            && alike(&a.when, &b.when, when)
+            && alike(&a.among, &b.among, among)
+            && alike(&a.rowed, &b.rowed, rowed)
+}
+
+fn alike<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y))
+}
+
 impl Run<'_, '_, '_> {
     /// The filters that `a` sets, added to those being made.
     pub(super) fn put(&mut self, a: Applied, (base, by, tests, among, rowed): Filters<'_>) -> Out<()> {
@@ -105,6 +140,15 @@ impl Run<'_, '_, '_> {
     /// Whether no filter around `f` is of a group or of a row iterated: `ALLSELECTED` takes none away.
     pub(super) fn is_all_written(&self, f: &Rc<Frame>) -> bool {
         !self.eng.outer.visual && up_to_root(f).iter().all(|at| at.shown.is_none())
+    }
+
+    /// The `ALLSELECTED` of `c` in `f` that take something away: none where every filter was written. Those on columns of several
+    /// tables stay whole there, where taking them away and putting them back would cut them in two (G1257).
+    pub(super) fn taken_back<'c>(&self, c: &'c Calc, f: &Rc<Frame>) -> &'c [Option<HashSet<ColId>>] {
+        match self.eng.shadow && c.rows.is_empty() && self.is_all_written(f) && as_written(f) {
+            true => &[],
+            false => &c.selected,
+        }
     }
 
     /// Whether what `ALLSELECTED` goes back to is told to be the same for all the rows of `f`, without making it.

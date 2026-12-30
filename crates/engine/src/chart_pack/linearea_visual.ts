@@ -74,7 +74,7 @@ export class Visual extends PackVisual implements IVisual {
     }
 
     protected input(dv: any): any {
-        this.cols = ["axis", "series", "value", "value2"].map((r) => roleColumn(dv, r));
+        this.cols = ["axis", "series", "value", "value2", "note", "events"].map((r) => roleColumn(dv, r));
         this.tips = tooltipColumns(dv);
         this.rows = rowsOf(this.cols);
         const options: any = Object.assign(lineOptions(dv), {
@@ -82,6 +82,8 @@ export class Visual extends PackVisual implements IVisual {
             lineWidth: numberOrNull(dv, "lines", "width"),
             markers: objectValue(dv, "lines", "markers", false),
             emphasize: objectValue(dv, "lines", "emphasize", ""),
+            story: objectValue(dv, "lines", "story", false),
+            eventTitles: objectValue(dv, "events", "titles", true),
             area: objectValue(dv, "area", "show", false),
             areaFill: objectValue(dv, "area", "fill", ""),
             areaOpacity: objectValue(dv, "area", "opacity", 25),
@@ -106,6 +108,7 @@ export class Visual extends PackVisual implements IVisual {
             yZero: objectValue(dv, "axes", "zero", zeroByDefault(dv)),
             showLegend: objectValue(dv, "legend", "show", true),
             legendPosition: objectValue(dv, "legend", "position", "Top"),
+            legendAlign: objectValue(dv, "legend", "align", ""),
             legendTitleShow: objectValue(dv, "legend", "showTitle", false),
             legendTitle: objectValue(dv, "legend", "titleText", ""),
             yStart: objectValue(dv, "valueAxis", "start", NaN),
@@ -124,6 +127,10 @@ export class Visual extends PackVisual implements IVisual {
         }
         for (let i = 1; i <= MAX_SERIES; i++) {
             options["seriesColor" + i] = objectValue(dv, "seriesColors", "series" + i, "");
+        }
+        for (const i of [1, 2, 3]) {
+            options["note" + i + "At"] = objectValue(dv, "notes", "at" + i, "");
+            options["note" + i + "Text"] = objectValue(dv, "notes", "text" + i, "");
         }
         const now = new Date();
         return {
@@ -158,6 +165,10 @@ export class Visual extends PackVisual implements IVisual {
         const [axis, series] = this.cols;
         let rows: number[];
         let tip: TooltipItem[] = [];
+        if (Array.isArray(hit.tip)) {
+            // a mark of events: nothing to select, its own words
+            return { id: undefined, tip: hit.tip.map((l: string[]) => ({ displayName: l[0], value: l[1] })) };
+        }
         if (hit.line === true) {
             // the whole series: every row of it
             const row = this.rows[hit.row];
@@ -180,7 +191,8 @@ export class Visual extends PackVisual implements IVisual {
             ]);
         } else {
             rows = [hit.row];
-            for (const c of this.cols) {
+            // (what happened has its own mark and tooltip)
+            for (const c of this.cols.slice(0, 5)) {
                 tip = tip.concat(tipLine(c, hit.row, this.locale));
             }
             tip = tip.concat(tooltipLines(this.tips, hit.row, this.locale));
@@ -188,6 +200,23 @@ export class Visual extends PackVisual implements IVisual {
         const ids = rows.map((r) => idOf(this.host, [axis, series], r)).filter((id) => id !== undefined);
         const id = ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids;
         return { id, tip };
+    }
+
+    /** A mark of an event with a link opens it: a click, or Enter on it (the host asks first). */
+    protected wired(svg: Element, out: Out, drawn: (Element | null)[]): void {
+        for (const hit of out.hits) {
+            const el = typeof hit.link === "string" ? drawn[hit.prim] : null;
+            if (!el || typeof this.host.launchUrl !== "function") {
+                continue;
+            }
+            const open = () => this.host.launchUrl(hit.link);
+            el.addEventListener("click", open);
+            el.addEventListener("keydown", (e: Event) => {
+                if ((e as KeyboardEvent).key === "Enter") {
+                    open();
+                }
+            });
+        }
     }
 
     protected textShown(text: any, k: Look): { [part: string]: TextShown } {
@@ -213,7 +242,21 @@ export class Visual extends PackVisual implements IVisual {
                 number("lines", "width", L("Width"), objectValue(dv, "lines", "width", 2.5), 0.5, 8),
                 toggle("lines", "markers", L("Markers"), objectValue(dv, "lines", "markers", false)),
                 textInput("lines", "emphasize", L("Emphasized series"), objectValue(dv, "lines", "emphasize", "")),
+                toggle("lines", "story", L("One series in color, the others in gray"), objectValue(dv, "lines", "story", false)),
             ]),
+        ]);
+        const notes = card("notes", L("Notes on the curve"), [
+            group("notes_group", L("Notes on the curve"), [
+                textInput("notes", "at1", L("First note: date or axis value"), objectValue(dv, "notes", "at1", ""), "2025-01-01"),
+                textInput("notes", "text1", L("First note: text"), objectValue(dv, "notes", "text1", "")),
+                textInput("notes", "at2", L("Second note: date or axis value"), objectValue(dv, "notes", "at2", ""), "2025-01-01"),
+                textInput("notes", "text2", L("Second note: text"), objectValue(dv, "notes", "text2", "")),
+                textInput("notes", "at3", L("Third note: date or axis value"), objectValue(dv, "notes", "at3", ""), "2025-01-01"),
+                textInput("notes", "text3", L("Third note: text"), objectValue(dv, "notes", "text3", "")),
+            ]),
+        ]);
+        const events = card("events", L("Events"), [
+            group("events_group", L("Events"), [toggle("events", "titles", L("Titles beside the marks"), objectValue(dv, "events", "titles", true))]),
         ]);
         const area = card("area", L("Area"), [
             group("area_group", L("Area"), [
@@ -291,6 +334,6 @@ export class Visual extends PackVisual implements IVisual {
             group("valueAxis_range", L("Range|axis"), this.rangeRows("valueAxis")),
             group("valueAxis_grid", L("Gridlines"), this.gridRows()),
         ]);
-        return this.pane([lines, seriesColors, area, band].concat(thresholds, rules, [forecast, labels, axes, legend, valueAxis]), [this.plotAreaCard()]) as any;
+        return this.pane([lines, seriesColors, notes, events, area, band].concat(thresholds, rules, [forecast, labels, axes, legend, valueAxis]), [this.plotAreaCard()]) as any;
     }
 }

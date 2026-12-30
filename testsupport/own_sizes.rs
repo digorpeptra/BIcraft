@@ -1,4 +1,4 @@
-//! BIcraft's seventeen own visuals at twelve sizes, from 120 x 80 to a whole page, over the data
+//! BIcraft's eighteen own visuals at twelve sizes, from 120 x 80 to a whole page, over the data
 //! that makes room scarce: 1, 3, 30 and 300 items, short names and very long ones, negative values
 //! and blanks. The renderer's tests check what is drawn; the engine's, that the packaged TypeScript
 //! draws the same.
@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 
 /// Every kind: the chart pack's, the table pack's, the statistical ones and the Spec visual.
-pub const KINDS: [&str; 17] = [
+pub const KINDS: [&str; 18] = [
     "org",
     "venn",
     "mekko",
@@ -19,6 +19,7 @@ pub const KINDS: [&str; 17] = [
     "card",
     "slicer",
     "matrix",
+    "map",
     "histogram",
     "bullet",
     "dumbbell",
@@ -70,25 +71,63 @@ pub fn modes(kind: &str) -> Vec<(&'static str, Value)> {
             ),
         ],
         "sankey" => vec![("bold", json!({"stylePreset": "bold"}))],
+        "map" => vec![
+            ("flows", json!({"mapStyle": "flows"})),
+            ("areas", json!({"mapStyle": "areas"})),
+            ("density", json!({"mapStyle": "density"})),
+        ],
         "scatter" => vec![
             (
                 "marginals",
                 json!({"marginals": "histogram", "trendLine": true, "quadrants": true}),
             ),
             ("legend below", json!({"legendPosition": "Bottom"})),
+            (
+                "named quadrants",
+                json!({"quadrants": true, "trendLine": true, "labelTopRight": "Dear and profitable", "labelBottomLeft": "To look at again"}),
+            ),
+            (
+                "density",
+                json!({"density": "on", "quadrants": true, "trendLine": true}),
+            ),
         ],
         "linearea" => vec![
             ("stacked", json!({"area": true, "stacked": true, "text": titles})),
             ("legend", json!({"endLabels": false, "labelMode": "all"})),
+            (
+                "one in colour",
+                json!({"story": true, "note1At": "Item 0", "note1Text": "The new catalogue was sent to every customer"}),
+            ),
+            (
+                "threshold",
+                json!({"threshold": true, "thresholdValue": 60, "labelMode": "minmax", "markers": true}),
+            ),
+        ],
+        "card" => vec![
+            ("ranking", json!({"rankShow": true})),
+            (
+                "bold ranking",
+                json!({"rankShow": true, "rankOrder": "lowest", "stylePreset": "bold"}),
+            ),
         ],
         "waterfall" => vec![
             ("lying", json!({"orientation": "horizontal", "text": titles})),
             ("titles", json!({"text": titles})),
+            (
+                "statement",
+                json!({"orientation": "statement", "labelMode": "both"}),
+            ),
+            (
+                "two figures",
+                json!({"orientation": "vertical", "labelMode": "both"}),
+            ),
         ],
         "gauge" => vec![
+            ("usual range", json!({"gaugeStyle": "zone"})),
             ("kpi", json!({"gaugeStyle": "kpi"})),
             ("bar", json!({"gaugeStyle": "bullet"})),
         ],
+        "matrix" => vec![("bars", json!({"barsShow": true, "lineShow": true}))],
         "histogram" => vec![(
             "titles",
             json!({"text": titles, "bins": {"density": true, "curve": true}}),
@@ -272,6 +311,25 @@ pub fn input(kind: &str, d: Data, night: bool, rtl: bool) -> Value {
                           "names": ["Item", "Region", "Amount"]}),
         "sankey" => json!({"rows": rows(&|i| json!([d.name(i), d.series(i), d.value(i)])),
                            "names": ["Item", "Region", "Amount"]}),
+        "map" => {
+            let places = [
+                "France",
+                "Japan",
+                "United States",
+                "Chile",
+                "Kenya",
+                "Fiji",
+                "Norway",
+                "Texas",
+                "Bretagne",
+                "Lyon",
+                "Sydney",
+            ];
+            json!({"rows": rows(&|i| {
+                let from = if d.long && i % 3 == 1 { d.name(i) } else { json!(places[i % places.len()]) };
+                json!([from, null, null, places[(i * 7 + 3) % places.len()], d.series(i), d.value(i)])
+            }), "names": ["Item", "", "", "To", "Region", "Amount"]})
+        }
         "calendar" => json!({"rows": rows(&|i| json!([day(i), d.value(i)])), "names": ["Day", "Amount"]}),
         "scatter" => json!({"rows": rows(&|i| json!([d.name(i), d.series(i), i, d.value(i), null])),
                             "names": ["Item", "Region", "Rank", "Amount", ""], "options": {"labelMode": "top"}}),
@@ -284,7 +342,8 @@ pub fn input(kind: &str, d: Data, night: bool, rtl: bool) -> Value {
                           "names": ["", "Amount", "Goal", "", "", "", "", "", "Last year", "Item"]})
         }
         "card" => json!({"rows": rows(&|i| json!([d.name(i), d.value(i)])), "categoryName": "Item",
-                         "names": ["Amount"], "formats": ["", "#,0"]}),
+                         "names": ["Amount"], "formats": ["", "#,0"],
+                         "previous": list(&|i| d.value(i * 3 + 2))}),
         "slicer" => json!({"rows": rows(&|i| json!([d.name(i)])), "names": ["Item"]}),
         _ => json!({"body": rows(&|i| json!({"depth": 0, "label": d.name(i), "state": "", "total": false,
                                              "cells": [d.value(i), d.value(i + 1)]})),

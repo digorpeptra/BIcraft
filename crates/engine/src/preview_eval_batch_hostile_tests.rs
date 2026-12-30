@@ -792,7 +792,7 @@ fn called(r: &mut Rng, all: &[(&'static str, &'static str)]) -> String {
 // the count
 // ---------------------------------------------------------------------------------------------
 
-/// What the plan refuses in words of its own: the pairs of rows past its limit, a function of dates over what is no date.
+/// What the plan refuses in words of its own: the pairs of rows and the rows a query makes past its limit, a function of dates over what is no date.
 const TOLD: &[&str] = &[
     "million",
     "rows made by the query itself",

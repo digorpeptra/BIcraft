@@ -6,16 +6,18 @@
 //! The raster is drawn too, so a canvas whose recording is too large can still be placed as an
 //! image (the raster fallback, one visual at a time).
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
 use tiny_skia::{
-    FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, StrokeDash, Transform,
+    FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8, Rect, Stroke,
+    StrokeDash, Transform,
 };
 
 use crate::bidi;
 use crate::fonts::{Font, FontBook, VecGlyph};
 use crate::inks;
+use crate::runs::Run;
 
 thread_local! {
     /// The vector operations a canvas created on this thread records at most (0: none).
@@ -150,15 +152,15 @@ pub(crate) enum Op {
         dash: Dash,
         round: bool,
     },
-    /// A path filled after `tf` with a vertical gradient: `top` at `y0`, `bottom` at `y1` (the
+    /// A path filled after `tf` with a gradient: `top` at the point `from`, `bottom` at `to` (in the
     /// path's space), padded beyond.
     Gradient {
         path: tiny_skia::Path,
         tf: Transform,
         top: Rgb,
         bottom: Rgb,
-        y0: f32,
-        y1: f32,
+        from: (f32, f32),
+        to: (f32, f32),
         alpha: f32,
     },
     /// A shaped run of text.
@@ -438,6 +440,9 @@ pub enum Base {
     Central,
 }
 
+/// The width of the edge around the letters of a text over a map (paint.ts).
+const HALO: f32 = 3.0;
+
 /// A text drawing request.
 #[derive(Debug, Clone)]
 pub struct Text<'a> {
@@ -449,6 +454,8 @@ pub struct Text<'a> {
     /// Rotation in degrees around the anchor point.
     pub rotate: f32,
     pub underline: bool,
+    /// The colour drawn around the letters, on a map (none in high contrast).
+    pub halo: Option<Rgb>,
     pub text: &'a str,
     /// The text before it was cut to fit ([`Text::cut_from`]).
     pub whole: Option<&'a str>,
@@ -464,9 +471,14 @@ impl<'a> Text<'a> {
             base: Base::Central,
             rotate: 0.0,
             underline: false,
+            halo: None,
             text,
             whole: None,
         }
+    }
+    pub fn halo(mut self, color: Option<Rgb>) -> Self {
+        self.halo = color;
+        self
     }
     /// What is drawn was cut from `whole` to fit: a PDF says it whole.
     pub fn cut_from(mut self, whole: &'a str) -> Self {
@@ -561,6 +573,8 @@ pub struct Canvas {
     /// The LCD filter (tests compare it with others).
     lcd_taps: [u32; 5],
     place: Place,
+    /// The contrast curve of the text colour drawn last ([`Canvas::lift`]).
+    lifted: Option<(Rgb, [u8; 256])>,
     /// The boxes (device pixels) of the marks high contrast hatched, which a text keeps clear of.
     hatched: Vec<Rect>,
 }
@@ -624,6 +638,7 @@ impl Canvas {
             backdrop: None,
             lcd_taps: LCD_FILTER,
             place: Place::default(),
+            lifted: None,
             hatched: Vec::new(),
         })
     }
@@ -718,48 +733,34 @@ impl Canvas {
         // the offset `draw` uses
         let px = self.layer_px(x, w);
         let py = (finite(y) * self.scale).round() as i64;
-        let (pw, ph) = (i64::from(self.pm.width()), i64::from(self.pm.height()));
-        let src = self.pm.pixels();
         let under = self.backdrop.as_ref().map(|b| b.pixels());
+        let src = self.pm.pixels();
+        let size = (self.pm.width(), self.pm.height());
         let dst = bd.pixels_mut();
-        for j in 0..i64::from(ch) {
-            let sy = py + j;
-            if !(0..ph).contains(&sy) {
+        for (at, to, n) in shared_rows(size, (cw, ch), (px, py)) {
+            let (Some(d), Some(out)) = (src.get(at..at + n), dst.get_mut(to..to + n)) else {
                 continue;
-            }
-            for i in 0..i64::from(cw) {
-                let sx = px + i;
-                if !(0..pw).contains(&sx) {
-                    continue;
-                }
-                let (Ok(si), Ok(di)) = (
-                    usize::try_from(sy * pw + sx),
-                    usize::try_from(j * i64::from(cw) + i),
-                ) else {
-                    continue;
-                };
-                let (Some(d), Some(out)) = (src.get(si).copied(), dst.get_mut(di)) else {
-                    continue;
-                };
-                *out = match d.alpha() {
-                    255 => d,
-                    da => match under.and_then(|u| u.get(si)).copied() {
-                        Some(b) if b.alpha() == 255 => {
-                            let k = |dc: u8, bc: u8| {
-                                (f32::from(dc) + f32::from(bc) * (1.0 - f32::from(da) / 255.0))
-                                    .round()
-                                    .clamp(0.0, 255.0) as u8
-                            };
-                            tiny_skia::PremultipliedColorU8::from_rgba(
-                                k(d.red(), b.red()),
-                                k(d.green(), b.green()),
-                                k(d.blue(), b.blue()),
-                                255,
-                            )
-                            .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT)
-                        }
-                        _ => tiny_skia::PremultipliedColorU8::TRANSPARENT,
-                    },
+            };
+            let below = under.and_then(|u| u.get(at..at + n));
+            for (i, (d, out)) in d.iter().zip(out).enumerate() {
+                *out = match (d.alpha(), below.and_then(|b| b.get(i))) {
+                    (255, _) => *d,
+                    (0, Some(b)) if b.alpha() == 255 => *b,
+                    (da, Some(b)) if b.alpha() == 255 => {
+                        let k = |dc: u8, bc: u8| {
+                            (f32::from(dc) + f32::from(bc) * (1.0 - f32::from(da) / 255.0))
+                                .round()
+                                .clamp(0.0, 255.0) as u8
+                        };
+                        PremultipliedColorU8::from_rgba(
+                            k(d.red(), b.red()),
+                            k(d.green(), b.green()),
+                            k(d.blue(), b.blue()),
+                            255,
+                        )
+                        .unwrap_or(PremultipliedColorU8::TRANSPARENT)
+                    }
+                    _ => PremultipliedColorU8::TRANSPARENT,
                 };
             }
         }
@@ -1086,11 +1087,23 @@ impl Canvas {
         y1: f32,
         alpha: f32,
     ) {
-        let (y0, y1) = (finite(y0), finite(y1));
+        self.fill_gradient_between(p, (top, bottom), (0.0, y0), (0.0, y1), alpha);
+    }
+
+    /// Fills `p` with a gradient of two colours between two points ([`Canvas::fill_gradient`]).
+    pub(crate) fn fill_gradient_between(
+        &mut self,
+        p: &tiny_skia::Path,
+        (top, bottom): (Rgb, Rgb),
+        from: (f32, f32),
+        to: (f32, f32),
+        alpha: f32,
+    ) {
+        let ((x0, y0), (x1, y1)) = ((finite(from.0), finite(from.1)), (finite(to.0), finite(to.1)));
         if alpha <= 0.0 {
             return;
         }
-        if high_contrast_on() || top == bottom || (y1 - y0).abs() < 0.01 {
+        if high_contrast_on() || top == bottom || (y1 - y0).abs().max((x1 - x0).abs()) < 0.01 {
             self.fill_path(p, bottom, alpha);
             return;
         }
@@ -1101,8 +1114,8 @@ impl Canvas {
                     tf: self.placing(),
                     top,
                     bottom,
-                    y0,
-                    y1,
+                    from: (x0, y0),
+                    to: (x1, y1),
                     alpha: alpha.clamp(0.0, 1.0),
                 },
                 1,
@@ -1116,8 +1129,8 @@ impl Canvas {
             tiny_skia::GradientStop::new(at, tiny_skia::Color::from_rgba8(c.0, c.1, c.2, a))
         };
         let shader = tiny_skia::LinearGradient::new(
-            tiny_skia::Point::from_xy(0.0, y0),
-            tiny_skia::Point::from_xy(0.0, y1),
+            tiny_skia::Point::from_xy(x0, y0),
+            tiny_skia::Point::from_xy(x1, y1),
             vec![stop(top, 0.0), stop(bottom, 1.0)],
             tiny_skia::SpreadMode::Pad,
             Transform::identity(),
@@ -1252,7 +1265,7 @@ impl Canvas {
         // outlines), so recording never changes the pixels
         let upright = finite(t.rotate) == 0.0;
         let device = (upright && self.scale.is_finite() && self.scale > 0.0).then_some(self.scale);
-        let (glyphs, width) = fonts.layout_at(&t.font, t.text, device);
+        let width = fonts.measure(&t.font, t.text);
         let (asc, desc) = fonts.metrics(&t.font);
         let dx = match t.anchor {
             Anchor::Start => 0.0,
@@ -1283,6 +1296,12 @@ impl Canvas {
         let paint = color.paint_raw(t.alpha);
         // synthetic oblique (x' = x + 0.2·y in font units, y up)
         let italic = if fonts.needs_oblique(&t.font) { 0.2 } else { 0.0 };
+        if let Some(c) = t.halo.filter(|_| !high_contrast_on()) {
+            let placed = Transform::from_translate(finite(x), finite(y))
+                .pre_concat(Transform::from_rotate(finite(t.rotate)))
+                .pre_translate(dx, dy);
+            self.halo(fonts, t, c, base, placed, italic);
+        }
         if self.recording() {
             let lbase = Transform::from_translate(finite(x), finite(y))
                 .pre_concat(Transform::from_rotate(finite(t.rotate)))
@@ -1319,23 +1338,9 @@ impl Canvas {
             self.record_text(t, color, x, y, dx, dy, width, asc, desc);
             return width;
         }
-        let placed: Vec<(&tiny_skia::Path, Transform)> = glyphs
-            .iter()
-            .map(|g| {
-                let gt = base.pre_translate(g.x, -g.y).pre_concat(Transform::from_row(
-                    g.scale,
-                    0.0,
-                    italic * g.scale,
-                    -g.scale,
-                    0.0,
-                    0.0,
-                ));
-                (&g.path, gt)
-            })
-            .collect();
         // subpixel antialiasing needs horizontal text: the stripes run along x
         let horizontal = upright && base.kx == 0.0 && base.ky == 0.0;
-        self.glyphs(&placed, color, t.alpha, horizontal);
+        self.glyphs(fonts, t, color, base, italic, device, horizontal);
         self.record_text(t, color, x, y, dx, dy, width, asc, desc);
         if t.underline
             && let Some(r) = Rect::from_xywh(
@@ -1348,6 +1353,50 @@ impl Canvas {
             self.pm.fill_rect(r, &paint, base, None);
         }
         width
+    }
+
+    /// Draws the edge around the letters of `t` in colour `c`, before they are: `base` where they are
+    /// painted, `placed` where they are recorded.
+    fn halo(
+        &mut self,
+        fonts: &FontBook,
+        t: &Text<'_>,
+        c: Rgb,
+        base: Transform,
+        placed: Transform,
+        italic: f32,
+    ) {
+        for g in fonts.layout_at(&t.font, t.text, None).0 {
+            if g.scale <= 0.0 {
+                continue;
+            }
+            let slant = Transform::from_row(g.scale, 0.0, italic * g.scale, -g.scale, 0.0, 0.0);
+            let at = |tf: Transform| tf.pre_translate(g.x, -g.y).pre_concat(slant);
+            let st = Stroke {
+                width: HALO / g.scale,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            if self.recording() {
+                self.push(
+                    Op::Stroke {
+                        path: g.path.clone(),
+                        tf: at(placed),
+                        color: c.shown(),
+                        alpha: t.alpha.clamp(0.0, 1.0),
+                        width: st.width,
+                        dash: None,
+                        round: true,
+                    },
+                    1,
+                );
+            }
+            if self.painted {
+                self.pm
+                    .stroke_path(&g.path, &c.paint(t.alpha), &st, at(base), None);
+            }
+        }
     }
 
     /// Clears the page under a run of text (laid out as for [`Canvas::contrast_text`]) that lands on
@@ -1469,45 +1518,163 @@ impl Canvas {
         });
     }
 
-    /// Fills glyph outlines (device transforms) the way Chromium's text rasterizer does: the
-    /// coverage of the whole run is computed first, then lifted by the text contrast curve (see
-    /// [`text_coverage`]), then composited in one pass.
+    /// Fills the glyphs of `t`, laid out at device transform `base`, the way Chromium's text
+    /// rasterizer does: the coverage of the whole run is computed first, then lifted by the text
+    /// contrast curve (see [`text_coverage`]), then composited in one pass.
     ///
     /// With subpixel text on ([`Canvas::set_lcd_text`]), a `horizontal` opaque run over opaque
-    /// pixels is drawn by [`Canvas::lcd_glyphs`] instead.
-    fn glyphs(&mut self, placed: &[(&tiny_skia::Path, Transform)], color: Rgb, alpha: f32, horizontal: bool) {
-        let Some((x0, y0, x1, y1)) = run_bounds(placed) else {
-            return;
+    /// pixels is drawn by [`Canvas::paint_subpixel`] instead.
+    #[allow(clippy::too_many_arguments)]
+    fn glyphs(
+        &mut self,
+        fonts: &FontBook,
+        t: &Text<'_>,
+        color: Rgb,
+        base: Transform,
+        italic: f32,
+        device: Option<f32>,
+        horizontal: bool,
+    ) {
+        let placed: OnceCell<Vec<(tiny_skia::Path, Transform)>> = OnceCell::new();
+        let place = || {
+            let glyphs = fonts.layout_at(&t.font, t.text, device).0;
+            let at = |g: crate::fonts::Glyph| {
+                let slant = Transform::from_row(g.scale, 0.0, italic * g.scale, -g.scale, 0.0, 0.0);
+                (g.path, base.pre_translate(g.x, -g.y).pre_concat(slant))
+            };
+            glyphs.into_iter().map(at).collect()
         };
-        if self.lcd && horizontal && alpha >= 1.0 && self.lcd_glyphs(placed, color, (x0, y0, x1, y1)) {
+        // a whole number: the run lands on a row of pixels, and its coverage is the same on another
+        let row = (horizontal && base.ty == base.ty.round()).then_some(base.ty as i64);
+        for subpixel in [true, false] {
+            if subpixel && !(self.lcd && horizontal && t.alpha >= 1.0) {
+                continue;
+            }
+            let key = device
+                .filter(|_| row.is_some())
+                .map(|d| fonts.run_key(&t.font, t.text, d, base.tx, subpixel).0);
+            let row = row.unwrap_or(0);
+            let kept = key.as_ref().and_then(|k| fonts.runs().borrow_mut().get(k));
+            let run = match kept.filter(|r| self.holds(r, row)) {
+                Some(run) => {
+                    if subpixel && !self.opaque_under(&run, row) {
+                        continue;
+                    }
+                    run
+                }
+                None => {
+                    let placed = placed.get_or_init(place);
+                    let Some((mut run, whole)) = self.run_box(placed, subpixel) else {
+                        continue;
+                    };
+                    if subpixel && !self.opaque_under(&run, 0) {
+                        continue;
+                    }
+                    let Some(coverage) = covered(placed, &run, subpixel, &self.lcd_taps) else {
+                        continue;
+                    };
+                    run.coverage = coverage;
+                    run.y -= row;
+                    let run = Arc::new(run);
+                    // a mark above or below its letter does not land on a row of its own
+                    let level = placed.iter().all(|(_, at)| at.ty == base.ty);
+                    if let Some(key) = key.filter(|_| whole && level && self.lcd_taps == LCD_FILTER) {
+                        fonts.runs().borrow_mut().keep(key, Arc::clone(&run));
+                    }
+                    run
+                }
+            };
+            if subpixel {
+                self.paint_subpixel(&run, row, color);
+            } else {
+                self.paint_run(&run, row, color, t.alpha);
+            }
             return;
         }
+    }
+
+    /// Whether the whole box of `run`, its baseline on row `row`, is on this canvas.
+    fn holds(&self, run: &Run, row: i64) -> bool {
+        let (y, w, h) = (run.y + row, run.w as i64, run.h as i64);
+        run.x >= 0
+            && y >= 0
+            && run.x + w <= i64::from(self.pm.width())
+            && y + h <= i64::from(self.pm.height())
+    }
+
+    /// The box of a run of placed glyphs, cut to this canvas (`y` from its top), and whether it is
+    /// whole; `None` when there is nothing to draw, or for a subpixel run too large.
+    fn run_box(&self, placed: &[(tiny_skia::Path, Transform)], subpixel: bool) -> Option<(Run, bool)> {
+        let (x0, y0, x1, y1) = run_bounds(placed)?;
         let (pw, ph) = (self.pm.width() as f32, self.pm.height() as f32);
-        let ox = x0.floor().clamp(0.0, pw);
-        let oy = y0.floor().clamp(0.0, ph);
-        let ex = (x1.ceil() + 1.0).clamp(0.0, pw);
-        let ey = (y1.ceil() + 1.0).clamp(0.0, ph);
-        if ex <= ox || ey <= oy {
-            return;
+        // subpixel: a pixel more on each side for the filter's spread
+        let more = if subpixel { 1.0 } else { 0.0 };
+        let (ox, oy) = (x0.floor() - more, y0.floor());
+        let (ex, ey) = (x1.ceil() + 1.0 + more, y1.ceil() + 1.0);
+        let whole = ox >= 0.0 && oy >= 0.0 && ex <= pw && ey <= ph;
+        let (ox, ex) = (ox.clamp(0.0, pw), ex.clamp(0.0, pw));
+        let (oy, ey) = (oy.clamp(0.0, ph), ey.clamp(0.0, ph));
+        if !(ex > ox && ey > oy) {
+            return None;
         }
-        let (w, h) = ((ex - ox) as u32, (ey - oy) as u32);
-        let (Some(mut mask), Some(mut run)) = (tiny_skia::Mask::new(w, h), Pixmap::new(w, h)) else {
+        let (w, h) = ((ex - ox) as usize, (ey - oy) as usize);
+        if subpixel && (w as u64).saturating_mul(3).saturating_mul(h as u64) > LCD_MAX_MASK {
+            return None;
+        }
+        let run = Run {
+            x: ox as i64,
+            y: oy as i64,
+            w,
+            h,
+            coverage: Vec::new(),
+        };
+        Some((run, whole))
+    }
+
+    /// Where the rows of `run`, its baseline on row `row`, start among this canvas's pixels.
+    fn run_rows(&self, run: &Run, row: i64) -> impl Iterator<Item = usize> + use<> {
+        let width = i64::from(self.pm.width());
+        let first = (run.y + row).saturating_mul(width).saturating_add(run.x);
+        (0..run.h as i64)
+            .filter_map(move |j| usize::try_from(first.saturating_add(j.saturating_mul(width))).ok())
+    }
+
+    /// Whether every pixel under `run` is opaque, here or on the backdrop.
+    fn opaque_under(&self, run: &Run, row: i64) -> bool {
+        let below = self.backdrop.as_ref().map(|b| b.pixels());
+        self.run_rows(run, row).all(|at| {
+            let of = |p: &[PremultipliedColorU8]| {
+                p.get(at..at + run.w)
+                    .is_some_and(|p| p.iter().all(|p| p.alpha() == 255))
+            };
+            // most often a layer's own pixels are all clear, over a backdrop all opaque
+            below.is_some_and(of)
+                || of(self.pm.pixels())
+                || (at..at + run.w).all(|i| {
+                    let opaque = |p: &[PremultipliedColorU8]| p.get(i).is_some_and(|p| p.alpha() == 255);
+                    opaque(self.pm.pixels()) || below.is_some_and(opaque)
+                })
+        })
+    }
+
+    /// Composites a run in one colour.
+    fn paint_run(&mut self, run: &Run, row: i64, color: Rgb, alpha: f32) {
+        let (Ok(w), Ok(h)) = (u32::try_from(run.w), u32::try_from(run.h)) else {
             return;
         };
-        let shift = Transform::from_translate(-ox, -oy);
-        for (p, t) in placed {
-            mask.fill_path(p, FillRule::Winding, true, t.post_concat(shift));
-        }
-        let lut = text_coverage(color);
+        let Some(mut ink) = Pixmap::new(w, h) else {
+            return;
+        };
+        let lut = self.lift(color);
         let a = alpha.clamp(0.0, 1.0);
-        for (px, m) in run.pixels_mut().iter_mut().zip(mask.data()) {
+        for (px, m) in ink.pixels_mut().iter_mut().zip(&run.coverage) {
             let cov = f32::from(lut.get(usize::from(*m)).copied().unwrap_or(0)) / 255.0 * a;
             if cov <= 0.0 {
                 continue;
             }
             let k = |c: u8| (f32::from(c) * cov).round() as u8;
             let al = (cov * 255.0).round() as u8;
-            if let Some(c) = tiny_skia::PremultipliedColorU8::from_rgba(
+            if let Some(c) = PremultipliedColorU8::from_rgba(
                 k(color.0).min(al),
                 k(color.1).min(al),
                 k(color.2).min(al),
@@ -1516,95 +1683,45 @@ impl Canvas {
                 *px = c;
             }
         }
-        self.pm.draw_pixmap(
-            ox as i32,
-            oy as i32,
-            run.as_ref(),
-            &PixmapPaint::default(),
-            Transform::identity(),
-            None,
-        );
+        let at = (run.x as i32, (run.y + row) as i32);
+        lay_over(&mut self.pm, &ink, at);
     }
 
-    /// Subpixel (LCD) text, as Chromium draws it on Windows: the run's coverage is rasterized
-    /// at 3× the horizontal resolution, spread by the 5-tap LCD filter, lifted by the text
-    /// contrast curve, and each device pixel takes its red, green and blue coverage from its
-    /// three subpixels (RGB stripes, left to right). It needs opaque pixels under the whole run
-    /// (this canvas's, or its backdrop's); `false` when the run is not drawn (then it is drawn
-    /// in grayscale): pixels not opaque, run too large, nothing to draw.
-    fn lcd_glyphs(
-        &mut self,
-        placed: &[(&tiny_skia::Path, Transform)],
-        color: Rgb,
-        (x0, y0, x1, y1): (f32, f32, f32, f32),
-    ) -> bool {
-        let (pw, ph) = (self.pm.width() as f32, self.pm.height() as f32);
-        // a pixel more on each side for the filter's spread
-        let ox = (x0.floor() - 1.0).clamp(0.0, pw);
-        let oy = y0.floor().clamp(0.0, ph);
-        let ex = (x1.ceil() + 2.0).clamp(0.0, pw);
-        let ey = (y1.ceil() + 1.0).clamp(0.0, ph);
-        if !(ex > ox && ey > oy) {
-            return false;
-        }
-        let (w, h) = ((ex - ox) as usize, (ey - oy) as usize);
-        let (ox, oy, cw) = (ox as usize, oy as usize, self.pm.width() as usize);
-        if (w as u64).saturating_mul(3).saturating_mul(h as u64) > LCD_MAX_MASK {
-            return false;
-        }
-        // every pixel under the run is opaque, here or on the backdrop
-        let opaque = |i: usize| {
-            self.pm.pixels().get(i).is_some_and(|p| p.alpha() == 255)
-                || self
-                    .backdrop
-                    .as_ref()
-                    .and_then(|b| b.pixels().get(i))
-                    .is_some_and(|p| p.alpha() == 255)
-        };
-        for j in oy..oy + h {
-            if !(ox..ox + w).all(|i| opaque(j * cw + i)) {
-                return false;
+    /// The contrast curve of `color` ([`text_coverage`]), kept for the next text of that colour.
+    fn lift(&mut self, color: Rgb) -> [u8; 256] {
+        match &self.lifted {
+            Some((c, lut)) if *c == color => *lut,
+            _ => {
+                let lut = text_coverage(color);
+                self.lifted = Some((color, lut));
+                lut
             }
         }
-        let Ok(w3) = u32::try_from(w * 3) else {
-            return false;
-        };
-        let Ok(hu) = u32::try_from(h) else { return false };
-        let Some(mut mask) = tiny_skia::Mask::new(w3, hu) else {
-            return false;
-        };
-        let shift = Transform::from_translate(-(ox as f32), -(oy as f32)).post_scale(3.0, 1.0);
-        for (p, t) in placed {
-            mask.fill_path(p, FillRule::Winding, true, t.post_concat(shift));
-        }
-        let lut = text_coverage(color);
-        let m = mask.data();
-        let taps = self.lcd_taps;
+    }
+
+    /// Subpixel (LCD) text, as Chromium draws it on Windows: the run's coverage, rasterized at 3×
+    /// the horizontal resolution and spread by the 5-tap LCD filter ([`covered`]), is lifted by the
+    /// text contrast curve, and each device pixel takes its red, green and blue coverage from its
+    /// three subpixels (RGB stripes, left to right). It needs opaque pixels under the whole run
+    /// (this canvas's, or its backdrop's: [`Canvas::opaque_under`]).
+    fn paint_subpixel(&mut self, run: &Run, row: i64, color: Rgb) {
+        let lut = self.lift(color);
         let tc = [color.0, color.1, color.2].map(|c| f32::from(c) / 255.0);
+        let rows = self.run_rows(run, row);
         let backdrop = self.backdrop.as_ref().map(|b| b.pixels());
         let pixels = self.pm.pixels_mut();
-        let w3 = w * 3;
-        for j in 0..h {
-            let row = m.get(j * w3..(j + 1) * w3).unwrap_or(&[]);
-            for x in 0..w {
-                // the filtered, contrast-lifted coverage of the pixel's red, green, blue
-                let mut cov = [0f32; 3];
-                for (c, v) in cov.iter_mut().enumerate() {
-                    let s = 3 * x + c;
-                    let mut acc = 0u32;
-                    for (k, wk) in taps.iter().enumerate() {
-                        if let Some(q) = (s + k).checked_sub(2).and_then(|i| row.get(i)) {
-                            acc += u32::from(*q) * wk;
-                        }
-                    }
-                    let f = ((acc + 128) >> 8).min(255) as usize;
-                    *v = f32::from(lut.get(f).copied().unwrap_or(0)) / 255.0;
+        for (at, line) in rows.zip(run.coverage.chunks_exact((run.w * 3).max(1))) {
+            for (x, f) in line.as_chunks::<3>().0.iter().enumerate() {
+                if *f == [0; 3] {
+                    continue;
                 }
+                // the filtered, contrast-lifted coverage of the pixel's red, green, blue
+                let cov = f.map(|f| f32::from(lut.get(usize::from(f)).copied().unwrap_or(0)) / 255.0);
                 let cmax = cov[0].max(cov[1]).max(cov[2]);
                 if cmax <= 0.0 {
                     continue;
                 }
-                let i = (oy + j) * cw + ox + x;
+                let i = at + x;
                 let b = backdrop.and_then(|b| b.get(i)).copied();
                 let Some(px) = pixels.get_mut(i) else { continue };
                 let d = [px.red(), px.green(), px.blue()].map(|c| f32::from(c) / 255.0);
@@ -1628,14 +1745,12 @@ impl Canvas {
                     (v.min(a) * 255.0).round().clamp(0.0, 255.0) as u8
                 };
                 let al = (a * 255.0).round().clamp(0.0, 255.0) as u8;
-                if let Some(c) =
-                    tiny_skia::PremultipliedColorU8::from_rgba(s(0).min(al), s(1).min(al), s(2).min(al), al)
+                if let Some(c) = PremultipliedColorU8::from_rgba(s(0).min(al), s(1).min(al), s(2).min(al), al)
                 {
                     *px = c;
                 }
             }
         }
-        true
     }
 
     /// Records a hit region (`None`: nothing, e.g. hits are off).
@@ -1679,11 +1794,13 @@ impl Canvas {
                 n,
             );
         }
-        let paint = PixmapPaint {
-            opacity: opacity.clamp(0.0, 1.0),
-            ..PixmapPaint::default()
-        };
-        if self.painted {
+        if self.painted && opacity >= 1.0 {
+            lay_over(&mut self.pm, &other.pm, (px, py));
+        } else if self.painted {
+            let paint = PixmapPaint {
+                opacity: opacity.clamp(0.0, 1.0),
+                ..PixmapPaint::default()
+            };
             self.pm
                 .draw_pixmap(px, py, other.pm.as_ref(), &paint, Transform::identity(), None);
         }
@@ -1775,11 +1892,61 @@ impl Canvas {
     }
 }
 
+/// The rows a pixmap of `size` shares with one of `top` whose corner is at (`x`, `y`) on it: where
+/// each starts in the first and in the second, and how many pixels they share.
+fn shared_rows(
+    size: (u32, u32),
+    top: (u32, u32),
+    (x, y): (i64, i64),
+) -> impl Iterator<Item = (usize, usize, usize)> {
+    let [w, h, tw, th] = [size.0, size.1, top.0, top.1].map(i64::from);
+    let (x0, x1) = (x.clamp(0, w), x.saturating_add(tw).clamp(0, w));
+    let (y0, y1) = (y.clamp(0, h), y.saturating_add(th).clamp(0, h));
+    (y0..y1).filter(move |_| x1 > x0).filter_map(move |j| {
+        Some((
+            usize::try_from(j * w + x0).ok()?,
+            usize::try_from((j - y) * tw + (x0 - x)).ok()?,
+            usize::try_from(x1 - x0).ok()?,
+        ))
+    })
+}
+
+/// Draws `top` over `pm` with its corner at `at`: the pixels `Pixmap::draw_pixmap` gives, which sends
+/// each of them through its floating-point pipeline. Nearly all of a layer is transparent, which
+/// changes nothing, or opaque, which replaces what it covers.
+fn lay_over(pm: &mut Pixmap, top: &Pixmap, at: (i32, i32)) {
+    let (size, top_size) = ((pm.width(), pm.height()), (top.width(), top.height()));
+    let (src, dst) = (top.pixels(), pm.pixels_mut());
+    for (to, from, n) in shared_rows(size, top_size, (at.0.into(), at.1.into())) {
+        let (Some(src), Some(dst)) = (src.get(from..from + n), dst.get_mut(to..to + n)) else {
+            continue;
+        };
+        for (s, d) in src.iter().zip(dst) {
+            match s.alpha() {
+                0 => {}
+                255 => *d = *s,
+                a => {
+                    const UNIT: f32 = 1.0 / 255.0;
+                    let left = 1.0 - f32::from(a) * UNIT;
+                    let over = |s: u8, d: u8| {
+                        let v = f32::from(d) * UNIT * left + f32::from(s) * UNIT;
+                        (v.min(1.0) * 255.0).round_ties_even() as u8
+                    };
+                    let a = over(a, d.alpha());
+                    let [r, g, b] = [(s.red(), d.red()), (s.green(), d.green()), (s.blue(), d.blue())]
+                        .map(|(s, d)| over(s, d).min(a));
+                    *d = PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(*d);
+                }
+            }
+        }
+    }
+}
+
 /// The device bounds of a run of placed glyphs (`None`: nothing to draw).
-fn run_bounds(placed: &[(&tiny_skia::Path, Transform)]) -> Option<(f32, f32, f32, f32)> {
+fn run_bounds(placed: &[(tiny_skia::Path, Transform)]) -> Option<(f32, f32, f32, f32)> {
     let mut bb: Option<(f32, f32, f32, f32)> = None;
     for (p, t) in placed {
-        let Some(r) = (*p).clone().transform(*t).map(|q| q.bounds()) else {
+        let Some(r) = p.clone().transform(*t).map(|q| q.bounds()) else {
             continue;
         };
         let (l, tp, rt, bt) = (r.left(), r.top(), r.right(), r.bottom());
@@ -1789,6 +1956,41 @@ fn run_bounds(placed: &[(&tiny_skia::Path, Transform)]) -> Option<(f32, f32, f32
         });
     }
     bb
+}
+
+/// How much of each pixel of `run`'s box its glyphs cover; for subpixel text, of each third of a
+/// pixel, spread over its neighbours by `taps`.
+fn covered(
+    placed: &[(tiny_skia::Path, Transform)],
+    run: &Run,
+    subpixel: bool,
+    taps: &[u32; 5],
+) -> Option<Vec<u8>> {
+    let across = if subpixel { run.w.checked_mul(3)? } else { run.w };
+    let mut mask = tiny_skia::Mask::new(u32::try_from(across).ok()?, u32::try_from(run.h).ok()?)?;
+    let mut shift = Transform::from_translate(-(run.x as f32), -(run.y as f32));
+    if subpixel {
+        shift = shift.post_scale(3.0, 1.0);
+    }
+    for (p, t) in placed {
+        mask.fill_path(p, FillRule::Winding, true, t.post_concat(shift));
+    }
+    if !subpixel {
+        return Some(mask.take());
+    }
+    let mut out = Vec::with_capacity(mask.data().len());
+    for line in mask.data().chunks_exact(across.max(1)) {
+        out.extend((0..across).map(|s| {
+            let mut acc = 0u32;
+            for (k, wk) in taps.iter().enumerate() {
+                if let Some(q) = (s + k).checked_sub(2).and_then(|i| line.get(i)) {
+                    acc += u32::from(*q) * wk;
+                }
+            }
+            ((acc + 128) >> 8).min(255) as u8
+        }));
+    }
+    Some(out)
 }
 
 /// The coverage curve of text: Chromium (Skia) rasterizes glyphs with a contrast and gamma
@@ -2338,9 +2540,7 @@ mod tests {
     fn lcd_metrics(cv: &Canvas) -> (f64, f64, f64, f64, f64) {
         let (w, h) = (cv.pm.width() as usize, cv.pm.height() as usize);
         let px = cv.pm.pixels();
-        let ch = |p: &tiny_skia::PremultipliedColorU8| {
-            [p.red(), p.green(), p.blue()].map(|c| f64::from(c) / 255.0)
-        };
+        let ch = |p: &PremultipliedColorU8| [p.red(), p.green(), p.blue()].map(|c| f64::from(c) / 255.0);
         let lum = |x: usize, y: usize| {
             px.get(y * w + x).map_or(1.0, |p| {
                 ch(p)
@@ -2638,5 +2838,123 @@ mod tests {
     fn huge_canvas_is_refused() {
         assert!(Canvas::new(1e9, 10.0, 1.0).is_none());
         assert!(Canvas::new(f32::NAN, 10.0, 1.0).is_some());
+    }
+
+    /// Pixels of every kind a layer has, most of them clear or opaque.
+    fn speckled(w: u32, h: u32, seed: u64) -> Pixmap {
+        let mut r = seed;
+        let mut next = || {
+            r = r
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (r >> 33) as u32
+        };
+        let mut pm = Pixmap::new(w, h).unwrap();
+        for px in pm.pixels_mut() {
+            let a = match next() % 4 {
+                0 => 0,
+                1 => 255,
+                _ => next() % 256,
+            };
+            let [r, g, b] = [(); 3].map(|()| (next() % (a + 1)) as u8);
+            *px = PremultipliedColorU8::from_rgba(r, g, b, a as u8).unwrap();
+        }
+        pm
+    }
+
+    /// A layer is drawn as tiny-skia draws it, to the bit, wherever it is on the page.
+    #[test]
+    fn a_layer_is_laid_over_as_a_pixmap_is_drawn() {
+        for (k, at) in [(0, 0), (7, 3), (-20, -11), (600, 150), (-900, 0), (0, 400)]
+            .into_iter()
+            .enumerate()
+        {
+            let (page, layer) = (speckled(701, 211, k as u64), speckled(640, 190, 100 + k as u64));
+            let (mut ours, mut theirs) = (page.clone(), page);
+            lay_over(&mut ours, &layer, at);
+            let paint = PixmapPaint::default();
+            theirs.draw_pixmap(at.0, at.1, layer.as_ref(), &paint, Transform::identity(), None);
+            assert!(ours.data() == theirs.data(), "at {at:?}");
+        }
+    }
+
+    /// A text drawn again, higher or lower, takes its coverage from the first time and is the same
+    /// picture as from a book that has drawn nothing; so it is cut by an edge, in another colour, on
+    /// pixels that are not opaque, or with marks above its letters.
+    #[test]
+    fn a_text_drawn_again_is_the_same_picture() {
+        let kept = FontBook::bundled_only();
+        let draw = |fonts: &FontBook, step: i32, clear: bool, scale: f32| {
+            let mut cv = Canvas::new(300.0, 120.0, scale).unwrap();
+            cv.set_lcd_text(true);
+            if !clear {
+                cv.fill(Rgb::WHITE, 1.0);
+            }
+            for (k, text) in [
+                "Total 1,234.50",
+                "Cafe\u{301} v\u{323}\u{302}n",
+                "\u{627}\u{644}\u{642}\u{627}\u{647}\u{631}\u{629}",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ink = [Rgb(0x25, 0x24, 0x23), Rgb::WHITE, Rgb(200, 30, 90)][(k + step as usize) % 3];
+                let t = Text::new(text, Font::new("Segoe UI", 12.0), ink);
+                cv.text(
+                    fonts,
+                    &t,
+                    4.3 + 95.0 * k as f32 + 0.4 * (step % 2) as f32,
+                    17.0 * step as f32,
+                );
+            }
+            cv.pm
+        };
+        for scale in [1.0, 0.83, 2.0] {
+            for step in 0..8 {
+                for clear in [false, true] {
+                    let fresh = draw(&FontBook::bundled_only(), step, clear, scale);
+                    let again = draw(&kept, step, clear, scale);
+                    assert!(
+                        again.data() == fresh.data(),
+                        "step {step}, clear {clear}, {scale}"
+                    );
+                }
+            }
+        }
+        let (_, runs) = kept.runs().borrow().size();
+        assert!(
+            runs > 0 && runs <= 2 * 2 * 3 * 3,
+            "{runs} runs kept: they were not found again"
+        );
+    }
+
+    /// The runs kept take a bounded room, and those drawn at every page stay.
+    #[test]
+    fn the_runs_kept_are_bounded() {
+        let fonts = FontBook::bundled_only();
+        let mut cv = Canvas::new(400.0, 40.0, 1.0).unwrap();
+        cv.set_lcd_text(true);
+        cv.fill(Rgb::WHITE, 1.0);
+        let mut say = |text: &str| {
+            let t = Text::new(text, Font::new("Segoe UI", 14.0), Rgb(0, 0, 0));
+            cv.text(&fonts, &t, 5.0, 20.0);
+        };
+        let mut most = 0;
+        for k in 0..3_000 {
+            say("a header that every page has");
+            say(&format!("a long line of its own, which nothing draws again: {k}"));
+            most = most.max(fonts.runs().borrow().size().0);
+        }
+        assert!((1 << 20..7 << 20).contains(&most), "{most} bytes");
+        let key = fonts
+            .run_key(
+                &Font::new("Segoe UI", 14.0),
+                "a header that every page has",
+                1.0,
+                5.0,
+                true,
+            )
+            .0;
+        assert!(fonts.runs().borrow_mut().get(&key).is_some());
     }
 }

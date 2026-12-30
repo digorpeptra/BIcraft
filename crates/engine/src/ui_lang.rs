@@ -37,6 +37,220 @@ enum Lang {
     Zh,
 }
 
+/// The words of a table's buttons and of the slicers that show a period or take a text, in the order of
+/// [`Lang`] (BIcraft's own wording; the English and the French are those the renderer falls back to):
+/// `period_…` after "Last" and "Next", `this_…` after "This".
+const CONTROL_WORDS: &[(&str, [&str; 9])] = &[
+    (
+        "filter",
+        [
+            "Filter",
+            "Filtrer",
+            "Filtern",
+            "Filtrar",
+            "Filtra",
+            "Filteren",
+            "Filtrar",
+            "フィルター",
+            "筛选",
+        ],
+    ),
+    (
+        "sort",
+        [
+            "Sort",
+            "Trier",
+            "Sortieren",
+            "Ordenar",
+            "Ordina",
+            "Sorteren",
+            "Classificar",
+            "並べ替え",
+            "排序",
+        ],
+    ),
+    (
+        "relative_last",
+        [
+            "Last", "Dernier", "Letzte", "Últimos", "Ultimi", "Laatste", "Últimos", "過去", "过去",
+        ],
+    ),
+    (
+        "relative_next",
+        [
+            "Next",
+            "Suivant",
+            "Nächste",
+            "Próximos",
+            "Prossimi",
+            "Volgende",
+            "Próximos",
+            "今後",
+            "未来",
+        ],
+    ),
+    (
+        "relative_this",
+        [
+            "This",
+            "Ce",
+            "Diese",
+            "Este",
+            "Questo",
+            "Deze",
+            "Este",
+            "現在の",
+            "本",
+        ],
+    ),
+    (
+        "relative_select",
+        [
+            "Select",
+            "Sélectionner",
+            "Auswählen",
+            "Seleccionar",
+            "Seleziona",
+            "Selecteren",
+            "Selecionar",
+            "選択",
+            "选择",
+        ],
+    ),
+    (
+        "text_slicer_enter",
+        [
+            "Enter", "Entrée", "Eingabe", "Enter", "Invio", "Enter", "Enter", "Enter", "Enter",
+        ],
+    ),
+    (
+        "period_minutes",
+        [
+            "Minutes", "Minutes", "Minuten", "Minutos", "Minuti", "Minuten", "Minutos", "分", "分钟",
+        ],
+    ),
+    (
+        "period_hours",
+        [
+            "Hours", "Heures", "Stunden", "Horas", "Ore", "Uren", "Horas", "時間", "小时",
+        ],
+    ),
+    (
+        "period_days",
+        [
+            "Days", "Jours", "Tage", "Días", "Giorni", "Dagen", "Dias", "日", "天",
+        ],
+    ),
+    (
+        "period_weeks",
+        [
+            "Weeks",
+            "Semaines",
+            "Wochen",
+            "Semanas",
+            "Settimane",
+            "Weken",
+            "Semanas",
+            "週間",
+            "周",
+        ],
+    ),
+    (
+        "period_calendarweeks",
+        [
+            "Weeks (Calendar)",
+            "Semaines (calendaires)",
+            "Wochen (Kalender)",
+            "Semanas (naturales)",
+            "Settimane (di calendario)",
+            "Weken (kalender)",
+            "Semanas (do calendário)",
+            "週（暦）",
+            "周（日历）",
+        ],
+    ),
+    (
+        "period_months",
+        [
+            "Months", "Mois", "Monate", "Meses", "Mesi", "Maanden", "Meses", "か月", "个月",
+        ],
+    ),
+    (
+        "period_calendarmonths",
+        [
+            "Months (Calendar)",
+            "Mois (calendaires)",
+            "Monate (Kalender)",
+            "Meses (naturales)",
+            "Mesi (di calendario)",
+            "Maanden (kalender)",
+            "Meses (do calendário)",
+            "か月（暦）",
+            "月（日历）",
+        ],
+    ),
+    (
+        "period_years",
+        [
+            "Years", "Années", "Jahre", "Años", "Anni", "Jaren", "Anos", "年", "年",
+        ],
+    ),
+    (
+        "period_calendaryears",
+        [
+            "Years (Calendar)",
+            "Années (calendaires)",
+            "Jahre (Kalender)",
+            "Años (naturales)",
+            "Anni (di calendario)",
+            "Jaren (kalender)",
+            "Anos (do calendário)",
+            "年（暦）",
+            "年（日历）",
+        ],
+    ),
+    (
+        "this_minutes",
+        [
+            "Minute", "Minute", "Minute", "Minuto", "Minuto", "Minuut", "Minuto", "分", "分钟",
+        ],
+    ),
+    (
+        "this_hours",
+        [
+            "Hour", "Heure", "Stunde", "Hora", "Ora", "Uur", "Hora", "時間", "小时",
+        ],
+    ),
+    (
+        "this_days",
+        ["Day", "Jour", "Tag", "Día", "Giorno", "Dag", "Dia", "日", "天"],
+    ),
+    (
+        "this_weeks",
+        [
+            "Week",
+            "Semaine",
+            "Woche",
+            "Semana",
+            "Settimana",
+            "Week",
+            "Semana",
+            "週",
+            "周",
+        ],
+    ),
+    (
+        "this_months",
+        [
+            "Month", "Mois", "Monat", "Mes", "Mese", "Maand", "Mês", "月", "月",
+        ],
+    ),
+    (
+        "this_years",
+        ["Year", "Année", "Jahr", "Año", "Anno", "Jaar", "Ano", "年", "年"],
+    ),
+];
+
 /// The phrases of one language. `{v}`, `{c}` and `{0}` are placeholders.
 struct Phrases {
     /// Auto title with values and categories: `{v}` values, `{c}` categories.
@@ -975,6 +1189,9 @@ impl UiLanguage {
             all.extend(whys);
             let causes = bicraft_render::without::strings(self.lang.code());
             all.extend(causes.map(|(k, words)| (k.to_string(), json!(words))));
+            let at = self.lang as usize;
+            let controls = CONTROL_WORDS.iter();
+            all.extend(controls.filter_map(|(k, words)| Some((k.to_string(), json!(words.get(at)?)))));
         }
         o.insert("strings".into(), strings);
         Value::Object(o)

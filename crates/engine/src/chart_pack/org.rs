@@ -9,7 +9,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftOrgChart3C8E1A6F2D4B9E7A5C1F0D2B",
     name: "bicraftOrgChart",
     display_name: "BIcraft Org Chart",
-    version: "1.4.14.0",
+    version: "2.1.0.0",
     description: "An organization or hierarchy chart from id and parent id columns, drawn as a tidy tree with collapsible nodes (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -98,6 +98,17 @@ pub(crate) const DEF: Def = Def {
                     display: "Compact tree",
                     kind: PropKind::Bool,
                     key: "compact",
+                },
+                // `leftToRight`, the switch before it (kept: a report may have it), when it is not set
+                Prop {
+                    name: "direction",
+                    display: "Tree direction",
+                    kind: PropKind::Enum(&[
+                        ("auto", "Automatic"),
+                        ("down", "Top to bottom"),
+                        ("across", "Left to right"),
+                    ]),
+                    key: "treeDirection",
                 },
                 Prop {
                     name: "leftToRight",
