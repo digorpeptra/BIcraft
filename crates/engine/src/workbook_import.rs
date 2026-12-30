@@ -62,6 +62,9 @@ pub(crate) fn open(path: &Path) -> Result<Imported, String> {
     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
         model.name = stem.to_string();
     }
+    if let Some(m) = crate::convert::with_source_version(&model) {
+        model = m;
+    }
     let rows: u64 = wb.tables.iter().map(|t| t.rows() as u64).sum();
     let mut tables = Vec::with_capacity(wb.tables.len());
     for t in wb.tables {

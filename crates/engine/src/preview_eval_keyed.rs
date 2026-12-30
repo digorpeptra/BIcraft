@@ -19,6 +19,7 @@
 //! Whatever tells one filter from another of the same rows (`ISFILTERED`), reads the clock or
 //! `ALLSELECTED`, or changes the relationships is left to the general path.
 
+use bicraft_env::seams::Seam;
 use std::collections::HashSet;
 use std::hash::{Hash as _, Hasher as _};
 use std::rc::Rc;
@@ -33,12 +34,13 @@ use super::super::{Bind, FKind, MAX_EXPR_DEPTH, V, factrows::cond_text};
 use super::blocks::stops;
 use super::cells::CellItem;
 use super::{ColData, ColId, Combos, Engine, Env, FCtx, Fail, Filter, Lut, NONE, Scope, TabId, internal};
+use crate::preview::bound;
 
 /// Combinations evaluated one by one when they cannot be together.
 const ONE_BY_ONE: usize = 1 << 12;
 
 /// Rows of a task and of a block.
-const CHUNK: usize = 1 << 16;
+const CHUNK: Seam = Seam::new("keyed::CHUNK", 1 << 16);
 const BLOCK: usize = 1024;
 
 /// What the name of a [`ByKey`] starts with, which no name of an expression does.
@@ -407,7 +409,7 @@ impl Engine<'_, '_> {
         if let Some((v, _held)) = self.cell_form(CellItem::Expr(e), &sc, base, keys, combos)? {
             return Ok(Some(v.into_iter().map(Some).collect()));
         }
-        if combos.len() > ONE_BY_ONE {
+        if combos.len() > bound(ONE_BY_ONE, 2) {
             return Ok(None);
         }
         let mut out = Vec::with_capacity(combos.len());
@@ -435,11 +437,13 @@ impl Engine<'_, '_> {
 /// The place `place` gives the key of each of `n` rows, a key numbered as [`scan::Key`] numbers it.
 fn places_of_rows(n: usize, parts: &[Part], place: &[u32]) -> Option<Vec<u32>> {
     let mut out = vec![0u32; n];
-    let done = scan::pool::each(out.chunks_mut(CHUNK).collect(), |i, out: &mut [u32]| {
+    let done = scan::pool::each(out.chunks_mut(CHUNK.get()).collect(), |i, out: &mut [u32]| {
         let mut unpacked = Vec::new();
         let mut groups = Vec::with_capacity(BLOCK);
         for (j, out) in out.chunks_mut(BLOCK).enumerate() {
-            let from = i.saturating_mul(CHUNK).saturating_add(j.saturating_mul(BLOCK));
+            let from = i
+                .saturating_mul(CHUNK.get())
+                .saturating_add(j.saturating_mul(BLOCK));
             groups.clear();
             groups.resize(out.len(), 0usize);
             for (d, l) in parts {

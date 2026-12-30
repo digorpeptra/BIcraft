@@ -227,6 +227,19 @@ const KPI_GOALS: &Spec = &[
     ("distance_color", "distanceFontColor", K::Plain),
 ];
 
+/// Whether KPI `v` is good under its goal: its `direction` is `Negative` (the published theme schema's
+/// word), or the title BIcraft's Format pane wrote in its place. The schema gives the property without
+/// its object: each that may hold it is read.
+fn low_is_good(v: &Visual, theme: Option<&Theme>) -> bool {
+    ["status", "goals", "trendline", "indicator"]
+        .iter()
+        .any(|object| {
+            collect(v, theme, object, &[("direction", "direction", K::Plain)])
+                .and_then(|o| o.get("direction")?.as_str().map(str::to_string))
+                .is_some_and(|d| ["Negative", "Low is good"].contains(&d.trim_matches('\'')))
+        })
+}
+
 const TABLE_GRID: &Spec = &[("row_padding", "rowPadding", K::Num)];
 
 const TABLE_FONT: &Spec = &[("font_size", "fontSize", K::Num)];
@@ -746,6 +759,9 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
             if let Some(x) = collect(v, theme, object, spec) {
                 k.extend(x);
             }
+        }
+        if low_is_good(v, theme) {
+            k.insert("low_is_good".into(), json!(true));
         }
         if !k.is_empty() {
             o.insert("kpi".into(), Value::Object(k));

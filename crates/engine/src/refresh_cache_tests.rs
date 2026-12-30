@@ -208,8 +208,12 @@ fn a_pbix_keeps_the_storage_of_an_unchanged_query_and_is_not_written_when_nothin
     let first = run(&mut s, "model.refresh", json!({}));
     assert_eq!(first["reused"], json!([]), "{first}");
     let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    // (the clock of a refresh is whole seconds)
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     let out = run(&mut s, "model.refresh", json!({}));
     assert_eq!(reused(&out), ["A"], "{out}");
+    let second = |v: &Value| v["refreshed_at"].as_str().unwrap()[..19].to_string();
+    assert_eq!(second(&out), second(&first), "when the rows were read");
     assert_eq!(out["tables"], json!([]), "{out}");
     assert_eq!(out["written"], false, "{out}");
     assert_eq!(
@@ -262,4 +266,59 @@ fn a_cancelled_refresh_leaves_the_last_data() {
         s.set_cancel(None);
         run(&mut s, "model.refresh", json!({"full": true}));
     }
+}
+
+/// A column typed as whole numbers from its first rows: the refresh that meets a decimal says which column it
+/// rounds, and so does the load of a new table.
+#[test]
+fn a_load_says_which_columns_lose_their_decimals() {
+    let dir = TempDir::new("refresh-cache-decimals");
+    let (mut s, data) = fixture(&dir);
+    std::fs::write(data.join("a.csv"), "Id,Name\n1,x\n2.5,y\n3,z\n").unwrap();
+    let said = |out: &Value| {
+        let all = out["warnings"].as_array().cloned().unwrap_or_default();
+        let one = |w: &Value| {
+            w.as_str()
+                .is_some_and(|w| w.contains("`Id`") && w.contains("2.5"))
+        };
+        all.iter().filter(|w| one(w)).count()
+    };
+    let out = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(said(&out), 1, "{out}");
+    let m = "Table.TransformColumnTypes(#table({\"Id\"}, {{1}, {2.5}}), {{\"Id\", Int64.Type}})";
+    let out = run(&mut s, "table.import", json!({"name": "B", "m": m}));
+    assert_eq!(said(&out), 1, "{out}");
+    std::fs::write(data.join("a.csv"), "Id,Name\n1,x\n2.0,y\n").unwrap();
+    let out = run(&mut s, "model.refresh", json!({"tables": ["A"]}));
+    assert!(!out.to_string().contains("rounded"), "{out}");
+}
+
+/// A table without a column has no row, before the save that takes them out of the file as after it.
+#[test]
+fn a_table_whose_columns_are_removed_has_no_row() {
+    let dir = TempDir::new("refresh-cache-no-column");
+    let path = dir.join("Shop.pbix");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    for name in ["A", "B"] {
+        let m = "#table(type table [x = text], {{\"p\"}, {\"q\"}})";
+        run(&mut s, "table.import", json!({"name": name, "m": m}));
+    }
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path}));
+    run(&mut s, "column.remove", json!({"table": "A", "name": "x"}));
+    let asked = |s: &mut Session| {
+        let rows = |s: &mut Session, q: &str| {
+            run(s, "dax.evaluate", json!({"query": q}))["results"][0]["rows"].clone()
+        };
+        let q = "EVALUATE ROW(\"n\", COUNTROWS('A'), \"m\", COUNTROWS('B'))";
+        (rows(s, "EVALUATE 'A'"), rows(s, q))
+    };
+    let before = asked(&mut s);
+    assert_eq!(before, (json!([]), json!([{"[n]": null, "[m]": 2}])));
+    run(&mut s, "file.save", json!({}));
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path}));
+    assert_eq!(asked(&mut s), before);
 }

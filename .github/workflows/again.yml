@@ -1,0 +1,57 @@
+name: again
+on:
+  push:
+    branches: ["ci/again*"]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: "1"
+jobs:
+  again:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: rustup toolchain install 1.99.1 --profile minimal --no-self-update && rustup default 1.99.1
+      - name: Build the engine's unit tests
+        shell: bash
+        run: |
+          cargo test -p bicraft-engine --lib --no-run 2>&1 | tee build.txt | tail -5
+          grep -oE '[^( ]*bicraft_engine-[0-9a-f]+[.]exe' build.txt | tail -1 > exe.txt; cat exe.txt
+      - name: The program is kept
+        shell: bash
+        run: |
+          mkdir -p kept; e=$(cat exe.txt); cp "${e//\\//}" kept/engine_tests.exe
+          p="${e//\\//}"; cp "${p%.exe}.pdb" kept/ || ls "$(dirname "$p")" | head
+          ls -la kept
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-tests
+          path: kept
+          retention-days: 3
+      - name: Run it under a debugger
+        shell: pwsh
+        env:
+          _NO_DEBUG_HEAP: "1"
+        run: |
+          $exe = (Resolve-Path kept/engine_tests.exe).Path; $kept = (Resolve-Path kept).Path
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          Set-Content $kept/cmds.txt '.lines -e', 'sxd eh', 'sxn ld', 'sxe -c ".echo ==AV==;.exr -1;r;!teb;!address @rsp;kn 100;.echo ==END==;q" av', 'sxe -c ".echo ==SO==;r;!teb;kn 100;.echo ==END==;q" sov', 'g', 'q'
+          Set-Location crates/engine
+          $t = 'preview::general::batch::hostile_tests::an_item_within_itself_ends_in_words'
+          $r = 1..500 | ForEach-Object -ThrottleLimit 5 -Parallel {
+            $w = Get-Date
+            $o = if ($_ % 2) { & $using:cdb -y $using:kept -cf "$using:kept/cmds.txt" $using:exe --exact $using:t --nocapture 2>&1 | Out-String }
+                 else { & $using:exe --exact $using:t --nocapture 2>&1 | Out-String }
+            [pscustomobject]@{ n = $_; under = [bool]($_ % 2); bad = ($LASTEXITCODE -ne 0 -and -not ($_ % 2)) -or $o -match '==AV==|==SO=='; s = ((Get-Date) - $w).TotalSeconds; o = $o }
+          }
+          $r | Group-Object under, bad | ForEach-Object { "under a debugger, bad: $($_.Name): $($_.Count) runs" }
+          "seconds: $(($r.s | Measure-Object -Average).Average); bad runs: $(($r | Where-Object bad).n -join ' ')"
+          ($r | Where-Object { $_.under -and -not $_.bad } | Select-Object -First 1).o | Select-Object -Last 1 | ForEach-Object { $_.Substring([Math]::Max(0, $_.Length - 1500)) }
+          $r | Where-Object { $_.under -and $_.bad } | Select-Object -First 4 | ForEach-Object { "######## run $($_.n) $($_.s) s"; $_.o }
+          exit 0

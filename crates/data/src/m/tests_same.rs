@@ -486,11 +486,60 @@ fn choice(r: &mut Rng, names: &[String], source: String) -> (Vec<String>, String
     }
 }
 
-/// A type step over `source`, columns chosen before and after it now and then.
+/// Up to six steps over `source` that choose, type, rename or reorder its columns.
 fn types_step(r: &mut Rng, names: &[String], source: &str) -> String {
-    let (names, source) = choice(r, names, source.to_string());
-    let typed = typed(r, &names, &source);
-    choice(r, &names, typed).1
+    let (mut names, mut source) = choice(r, names, source.to_string());
+    source = typed(r, &names, &source);
+    for _ in 0..r.pick(&[0, 0, 1, 2, 4]) {
+        match r.below(4) {
+            0 => (names, source) = renamed(r, &names, &source),
+            1 => (names, source) = reordered(r, &names, &source),
+            2 => source = typed(r, &names, &source),
+            _ => (names, source) = choice(r, &names, source),
+        }
+    }
+    choice(r, &names, source).1
+}
+
+/// `source` with some columns renamed, two of them exchanging their names now and then, or one taking the
+/// name of another.
+fn renamed(r: &mut Rng, names: &[String], source: &str) -> (Vec<String>, String) {
+    let mut now = names.to_vec();
+    if now.len() > 1 && r.chance(30) {
+        now.swap(0, 1);
+    } else {
+        for n in &mut now {
+            if r.chance(40) {
+                *n = format!("{n} é");
+            }
+        }
+    }
+    if now.len() > 1 && r.chance(5) {
+        now[0] = now[1].clone();
+    }
+    let pairs = names.iter().zip(&now).filter(|(a, b)| a != b);
+    let mut pairs: Vec<String> = pairs.map(|(a, b)| format!("{{\"{a}\", \"{b}\"}}")).collect();
+    if r.chance(3) {
+        pairs.push("{\"C9\", \"C8\"}".into());
+    }
+    let made = format!("Table.RenameColumns({source}, {{{}}})", pairs.join(", "));
+    (now, made)
+}
+
+/// `source` with some columns in another order.
+fn reordered(r: &mut Rng, names: &[String], source: &str) -> (Vec<String>, String) {
+    let places: Vec<usize> = (0..names.len()).filter(|_| r.chance(70)).collect();
+    let mut some: Vec<String> = places.iter().map(|at| names[*at].clone()).collect();
+    if r.chance(70) {
+        some.reverse();
+    }
+    let mut now = names.to_vec();
+    for (at, n) in places.iter().zip(&some) {
+        now[*at].clone_from(n);
+    }
+    let list: Vec<String> = some.iter().map(|n| format!("\"{n}\"")).collect();
+    let made = format!("Table.ReorderColumns({source}, {{{}}})", list.join(", "));
+    (now, made)
 }
 
 fn typed(r: &mut Rng, names: &[String], source: &str) -> String {
@@ -561,6 +610,10 @@ fn a_parquet_file_packed_is_the_one_read_value_by_value() {
         );
         if let Some(d) = compare(&mut r, &expr, &opts, &mut taken)
             && !damage_unread(&path, &d)
+            // (the damage is of a column by its name in the file, which another one may have since)
+            && !(expr.contains("Table.RenameColumns(")
+                && d.contains("not a valid Parquet file")
+                && d.ends_with("packed   loads"))
         {
             failures.push(format!("seed {seed}: {expr}\n  {d}"));
         }
@@ -702,6 +755,77 @@ fn a_csv_file_packed_is_the_one_read_value_by_value() {
     settle(&failures, taken, cases);
 }
 
+/// Steps that only choose, order, rename or type columns leave the file read by columns, whatever their
+/// number and their order.
+#[test]
+fn steps_on_whole_columns_leave_a_file_read_by_columns() {
+    let dir = TempDir::new("whole-columns");
+    let mut text = String::from("C0,C1,C2\n");
+    let whole = |n: &str, by: i64| Pq::int64(n, (0..100).map(|i| (i % 9 != 4).then_some(i * by)).collect());
+    let f = File::new().group_rows(40);
+    let f = f
+        .column(whole("C0", 1))
+        .column(whole("C1", -7))
+        .column(whole("C2", 3));
+    for i in 0..100 {
+        text.push_str(&format!("{i},x{},{}.5\n", i % 7, i * 3));
+    }
+    std::fs::write(dir.join("f.parquet"), f.to_bytes()).unwrap();
+    std::fs::write(dir.join("f.csv"), text).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().replace('\\', "/");
+    let sources = [
+        format!("Parquet.Document(File.Contents(\"{}\"))", path("f.parquet")),
+        format!(
+            "Table.PromoteHeaders(Csv.Document(File.Contents(\"{}\"), [Delimiter = \",\", Encoding = 65001]))",
+            path("f.csv")
+        ),
+    ];
+    let opts = SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    };
+    let of = |steps: &[&str], source: &str| {
+        let over = |made: String, step: &&str| step.replace('@', &made);
+        steps.iter().fold(source.to_string(), over)
+    };
+    let rename = "Table.RenameColumns(@, {{\"C0\", \"C1\"}, {\"C1\", \"C0\"}, {\"C2\", \"Amount\"}})";
+    let order = "Table.ReorderColumns(@, {\"C1\", \"C0\"})";
+    let types = "Table.TransformColumnTypes(@, {{\"C1\", type text}})";
+    let again = "Table.TransformColumnTypes(@, {{\"Amount\", type text}, {\"C1\", type text}})";
+    let keep = "Table.SelectColumns(@, {\"Amount\", \"C1\"})";
+    let drop = "Table.RemoveColumns(@, {\"C1\"})";
+    for steps in [
+        &[rename][..],
+        &[order],
+        &[types, order, rename],
+        &[rename, types, order, again],
+        &[order, rename, again, keep],
+        &[drop, "Table.RenameColumns(@, {\"C2\", \"C1\"})", types],
+    ] {
+        for source in &sources {
+            let expr = of(steps, source);
+            let mut taken = 0;
+            let fast = packed(&expr, &opts, None, &mut taken);
+            assert!(fast.is_ok() && taken == 1, "{expr}: {:?}", fast.err());
+            assert_eq!(difference(&by_value(&expr, &opts, None), &fast), None, "{expr}");
+        }
+    }
+    // what a step says of a column that is not there, or typed twice, is the evaluator's to say
+    for steps in [
+        &["Table.RenameColumns(@, {\"C9\", \"C8\"})"][..],
+        &["Table.RenameColumns(@, {\"C0\", \"C1\"})"],
+        &[types, "Table.TransformColumnTypes(@, {{\"C1\", type any}})"],
+    ] {
+        for source in &sources {
+            let expr = of(steps, source);
+            let mut taken = 0;
+            let fast = packed(&expr, &opts, None, &mut taken);
+            assert_eq!(taken, 0, "{expr}");
+            assert_eq!(difference(&by_value(&expr, &opts, None), &fast), None, "{expr}");
+        }
+    }
+}
+
 /// Files put one after the other by `Table.Combine`, of columns that are the same more often than not, typed
 /// in each table or after them all.
 #[test]
@@ -766,6 +890,13 @@ fn files_combined_and_packed_are_those_read_value_by_value() {
         let mut last = format!("Table.Combine({{{}}})", all.join(", "));
         if !inside && r.chance(95) {
             last = typed(&last, &types);
+        }
+        let mut names = names.clone();
+        if r.chance(20) {
+            (names, last) = renamed(&mut r, &names, &last);
+        }
+        if r.chance(20) {
+            (names, last) = reordered(&mut r, &names, &last);
         }
         let last = choice(&mut r, &names, last).1;
         let expr = format!("let\n{},\n    Source = {last}\nin\n    Source", steps.join(",\n"));

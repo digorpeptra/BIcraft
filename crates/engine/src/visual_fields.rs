@@ -405,6 +405,9 @@ pub(crate) fn visual_set_type(s: &mut Session, p: &Value) -> Result<Value, Strin
             }
         }
     }
+    // role by role, as the saved query lists them and gives them back
+    let firsts: Vec<String> = fields.iter().map(|b| b.role.clone()).collect();
+    fields.sort_by_key(|b| firsts.iter().position(|r| *r == b.role));
     // what the new type still needs is a warning, never a refusal: the person changes it on
     let typed = Typed {
         name: Some(visual_type),

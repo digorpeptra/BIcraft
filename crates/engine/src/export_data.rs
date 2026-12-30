@@ -6,7 +6,7 @@
 //! Role: export csv excel
 //!
 //! - **Summarized data**: the fields of the visual in their order, aggregated as the visual
-//!   aggregates them, under its filters, slicers and cross-filters; every level of a hierarchy.
+//!   aggregates them, under its filters, slicers and cross-filters; of a hierarchy, the levels the visual shows (G646).
 //! - **Underlying data**: each aggregated column grouped instead of aggregated, and the data
 //!   flattened as Microsoft Learn (same page) describes the underlying export, in BIcraft's
 //!   reading: the other visible columns of each table that holds an aggregated column or a
@@ -68,6 +68,7 @@ use serde_json::{Value, json};
 
 use crate::Session;
 use crate::params::{allow, opt_str, str_param};
+use crate::preview::said::{self, Lacks};
 
 /// Most rows written to a CSV file (Power BI's limit).
 pub(crate) const CSV_ROWS: usize = 30_000;
@@ -339,6 +340,12 @@ pub(crate) fn export_data_on(
         .page(&page.name)
         .and_then(|pg| pg.visual(&v.name).map(|v| (pg, v)))
         .unwrap_or((page, v));
+    if s.conceals(v) {
+        return Err(crate::snapshot::CONCEALED.into());
+    }
+    // the levels it shows of a hierarchy drilled or not
+    let drilled = crate::preview::at_drill_level(v);
+    let v = drilled.as_ref().unwrap_or(v);
     let limit = match format {
         Format::Csv => csv_rows(),
         Format::Xlsx => XLSX_ROWS,
@@ -417,14 +424,16 @@ pub(crate) fn export_data_on(
     let own = |r: usize, c: usize| crate::preview::own_format(&d, r, c);
     // the columns of a cross table left out, and the texts cut to what a cell holds
     let (mut left_out, mut cut) = (0, 0);
+    // why the rows or the columns of a cross table are not in the matrix's order
+    let mut unordered = None;
     // the rows of a cross table left out: written and in all
     let mut cells_past = None;
     let bytes = match format {
         Format::Csv => csv(&cols, rows, loc, &own).into_bytes(),
         Format::Xlsx if crossed => {
             let order = AxisOrder {
-                rows: axis_order(s, data_report, page, v, "Rows"),
-                columns: axis_order(s, data_report, page, v, "Columns"),
+                rows: axis_order(s, data_report, page, v, "Rows", &mut unordered),
+                columns: axis_order(s, data_report, page, v, "Columns", &mut unordered),
             };
             let grid = cross_table(&cols, &roles, rows, &order, loc, &own);
             if grid.truncated {
@@ -508,6 +517,15 @@ pub(crate) fn export_data_on(
             "the rows are in the order of their own values, not of the visual's axis: {why}"
         ));
     }
+    more.extend(said::told(&d, &NOT_EXPORTED));
+    if let Some(why) = unordered {
+        more.push(format!(
+            "the rows or the columns are not in the order of the matrix: {why}"
+        ));
+    }
+    // (what it says of amounts past the largest one)
+    let said = d.get("warnings").and_then(Value::as_array).into_iter().flatten();
+    more.extend(said.filter_map(Value::as_str).map(str::to_string));
     if exported.fields.len() >= MAX_COLUMNS {
         more.push(format!("the file holds the first {MAX_COLUMNS} columns at most"));
     }
@@ -517,9 +535,7 @@ pub(crate) fn export_data_on(
         ));
     }
     if cut > 0 {
-        more.push(format!(
-            "{cut} text(s) were cut: a cell holds at most {CELL_TEXT} characters (a CSV file holds them whole)"
-        ));
+        more.push(cut_note(cut));
     }
     if d.get("filters_ignored").and_then(Value::as_bool) == Some(true) {
         let why = d
@@ -535,6 +551,9 @@ pub(crate) fn export_data_on(
         if let Some(a) = r.get_mut("warnings").and_then(Value::as_array_mut) {
             a.extend(more.into_iter().map(Value::from));
         }
+    }
+    if let Some(past) = d.get(crate::preview::PAST_CURRENCY) {
+        r[crate::preview::PAST_CURRENCY] = past.clone();
     }
     // Desktop's own default name for a visual's data
     let name = match format {
@@ -588,6 +607,9 @@ fn shown_only(mut d: Value) -> (Value, Vec<bool>) {
     (d, hidden)
 }
 
+/// What a visual can lack that an export does not write.
+const NOT_EXPORTED: [Lacks; 3] = [Lacks::Totals, Lacks::Highlight, Lacks::Formatting];
+
 /// Most data intersections (cells of values) a current-layout export writes (Microsoft Learn).
 const LAYOUT_CELLS: usize = 150_000;
 
@@ -624,6 +646,7 @@ fn axis_order(
     page: &bicraft_report::Page,
     v: &bicraft_report::Visual,
     axis: &str,
+    unordered: &mut Option<String>,
 ) -> HashMap<String, usize> {
     let mut one = v.clone();
     let columns = axis == "Columns";
@@ -637,6 +660,19 @@ fn axis_order(
         return HashMap::new();
     }
     let d = crate::preview::export_rows(s, report, page, &one, false, XLSX_ROWS);
+    let mut why = match d.get("status").and_then(Value::as_str) {
+        Some("ok") => said::told(&d, &NOT_EXPORTED).into_iter().next(),
+        _ => Some(
+            d.get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("not evaluated")
+                .to_string(),
+        ),
+    };
+    if why.is_none() && d.get("truncated").and_then(Value::as_bool) == Some(true) {
+        why = Some("not every member was read".into());
+    }
+    *unordered = unordered.take().or(why);
     let rows = d
         .get("rows")
         .and_then(Value::as_array)
@@ -1078,39 +1114,43 @@ fn escape_into(o: &mut String, s: &str) {
             '<' => o.push_str("&lt;"),
             '>' => o.push_str("&gt;"),
             '"' => o.push_str("&quot;"),
-            // characters XML 1.0 cannot carry
-            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
-            '\u{fffe}' | '\u{ffff}' => {}
+            // as it is, a reader of XML takes it for a line feed (XML 1.0 §2.11)
+            '\r' => o.push_str("&#13;"),
+            // a character XML 1.0 cannot carry is spelled `_x0001_`
+            c if (c < ' ' && !matches!(c, '\t' | '\n')) || matches!(c, '\u{fffe}' | '\u{ffff}') => {
+                let _ = write!(o, "_x{:04X}_", u32::from(c));
+            }
             c => o.push(c),
         }
     }
 }
 
-/// The text of a workbook's cell whose characters are written `_x0041_` ([`xml_escape`]).
-pub(crate) fn unescape_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(at) = rest.find("_x") {
-        let (before, from) = rest.split_at(at);
-        out.push_str(before);
-        let code = from
-            .get(2..6)
-            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
-        let c = code
-            .filter(|_| from.get(6..7) == Some("_"))
-            .and_then(|h| u32::from_str_radix(h, 16).ok())
-            .and_then(char::from_u32);
-        let used = if let Some(c) = c {
-            out.push(c);
-            7
-        } else {
-            out.push('_');
-            1
-        };
-        rest = from.get(used..).unwrap_or_default();
+/// What a cell keeps of `s`, ended by `…`; `None` when it holds it whole.
+pub(crate) fn cell_cut(s: &str) -> Option<String> {
+    // a UTF-8 text has no more UTF-16 units than bytes
+    if s.len() <= CELL_TEXT || s.encode_utf16().count() <= CELL_TEXT {
+        return None;
     }
-    out.push_str(rest);
-    out
+    let mut left = CELL_TEXT.saturating_sub(1);
+    let mut kept: String = s
+        .chars()
+        .take_while(|c| match left.checked_sub(c.len_utf16()) {
+            Some(n) => {
+                left = n;
+                true
+            }
+            None => false,
+        })
+        .collect();
+    kept.push('…');
+    Some(kept)
+}
+
+/// What an export says of `cut` texts that a cell does not hold.
+pub(crate) fn cut_note(cut: usize) -> String {
+    format!(
+        "{cut} text(s) were cut: a cell holds at most {CELL_TEXT} characters (a CSV file holds them whole)"
+    )
 }
 
 /// The spreadsheet column letters of 0-based column `i` (A, B, …, Z, AA, …).
@@ -1163,6 +1203,9 @@ fn serial(s: &str) -> Option<(f64, bool)> {
 const FIRST_FORMAT: usize = 4;
 /// Most formats of a workbook's own; past them a cell keeps the default one.
 const MAX_FORMATS: usize = 200;
+/// Most characters of text in a cell format, between quotes or after a backslash: Excel does not open a workbook where a
+/// format has some 120 (seen with 100, G1106).
+const FORMAT_TEXT: usize = 100;
 /// The serial number of 1900-03-01: spreadsheets have no day before 1900, and count a 29 February
 /// 1900 that never was, so those that follow Excel show the days before one off.
 const FIRST_DATE: f64 = 61.0;
@@ -1214,6 +1257,7 @@ impl<'a> Styles<'a> {
         let read = if date { f.to_string() } else { scale_commas(f) };
         let style = cellformat::cell_format(&read, date, loc)
             .filter(|c| !time || cellformat::is_time_only(c))
+            .filter(|c| text_in(c) <= FORMAT_TEXT)
             .and_then(|c| self.add(c));
         self.known.insert((f, date), style);
         style
@@ -1231,6 +1275,20 @@ impl<'a> Styles<'a> {
         };
         at.checked_add(FIRST_FORMAT)
     }
+}
+
+/// The characters of text that cell format `code` writes.
+fn text_in(code: &str) -> usize {
+    let (mut quoted, mut n) = (false, 0usize);
+    let mut chars = code.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' if !quoted => n = n.saturating_add(usize::from(chars.next().is_some())),
+            _ => n = n.saturating_add(usize::from(quoted)),
+        }
+    }
+    n
 }
 
 /// What the dates of a column are.
@@ -1378,24 +1436,12 @@ pub(crate) fn xlsx(data: &Sheet<'_>) -> Result<Book, String> {
     let mut inline = |out: &mut String, letters: &str, n: usize, s: &str, style: usize| {
         open(out, letters, n, style);
         out.push_str(" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
-        // a UTF-8 text has no more UTF-16 units than bytes
-        if s.len() > CELL_TEXT && s.encode_utf16().count() > CELL_TEXT {
-            cut = cut.saturating_add(1);
-            let mut left = CELL_TEXT.saturating_sub(1);
-            let kept: String = s
-                .chars()
-                .take_while(|c| match left.checked_sub(c.len_utf16()) {
-                    Some(n) => {
-                        left = n;
-                        true
-                    }
-                    None => false,
-                })
-                .collect();
-            escape_into(out, &kept);
-            out.push('…');
-        } else {
-            escape_into(out, s);
+        match cell_cut(s) {
+            Some(kept) => {
+                cut = cut.saturating_add(1);
+                escape_into(out, &kept);
+            }
+            None => escape_into(out, s),
         }
         out.push_str("</t></is></c>");
     };
@@ -1561,7 +1607,8 @@ pub(crate) fn workbook(sheets: Vec<(&str, String)>, formats: &[String]) -> Resul
             let _ = write!(
                 codes,
                 "<numFmt numFmtId=\"{n}\" formatCode=\"{}\"/>",
-                xml_escape(f)
+                // (in an attribute an end of line would be read as a space)
+                xml_escape(f).replace('\n', "&#10;")
             );
             let _ = write!(
                 styles,

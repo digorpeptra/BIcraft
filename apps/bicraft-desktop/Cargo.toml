@@ -16,7 +16,7 @@ path = "src/main.rs"
 name = "bicraft_desktop"
 path = "src/lib.rs"
 
-# Public issue #29 on a Mac: the real window with the native Open dialog up (macOS with
+# Public issue #29 on a Mac: the real window with a native file dialog up (macOS with
 # BICRAFT_MACOS_GUI_TEST=1 only; a note and exit 0 elsewhere). Its own main: eframe needs the
 # main thread.
 [[test]]

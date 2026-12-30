@@ -117,22 +117,22 @@ network:
 # What workspaces may be: the admin's parameters (docs/web-deployment.md, decision 5).
 workspaces:
   defaultClass: small
-  # Size classes. memoryLimitMiB is BICRAFT_MEMORY_LIMIT; the pod limit is that + 64 MiB.
+  # Size classes. memoryLimitMiB is BICRAFT_MEMORY_LIMIT; the pod limit is that, half of it and 256 MiB.
   classes:
     small:
-      memoryLimitMiB: 448
+      memoryLimitMiB: 320
       cpu: 1
       spillSize: 2Gi
       volumeSize: 2Gi
       maxVolumeSize: 10Gi
     medium:
-      memoryLimitMiB: 1984
+      memoryLimitMiB: 1152
       cpu: 2
       spillSize: 10Gi
       volumeSize: 10Gi
       maxVolumeSize: 50Gi
     large:
-      memoryLimitMiB: 8128
+      memoryLimitMiB: 5280
       cpu: 8
       spillSize: 40Gi
       volumeSize: 50Gi

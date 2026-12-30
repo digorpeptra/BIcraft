@@ -172,6 +172,16 @@ pub(crate) fn hierarchy(model: Option<&SemanticModel>, v: &Visual, role: Option<
     let vt = bicraft_visuals::visual(if matrix { "pivotTable" } else { ty })?;
     let normal = model.and_then(|m| crate::preview::normalized(m, v));
     let fv = normal.as_ref().unwrap_or(v);
+    // (a visual just made has no query yet)
+    let written = match fv.visual_extra.contains_key("query") {
+        true => None,
+        false => bicraft_report::query::regenerate(None, &fv.fields).map(|q| {
+            let mut own = fv.clone();
+            own.visual_extra.insert("query".into(), q);
+            own
+        }),
+    };
+    let fv = written.as_ref().unwrap_or(fv);
     for r in vt.data_roles.iter().filter(|r| r.drill) {
         if role.is_some_and(|w| !w.eq_ignore_ascii_case(&r.name)) {
             continue;
@@ -259,9 +269,8 @@ pub(crate) fn stored(v: &Visual, hier: &Hier) -> Drill {
         .collect();
     let (top, bottom) = match (active.first(), active.last()) {
         (Some(a), Some(b)) => (*a, *b),
-        // no flag: a chart shows every level (bicraft's reading of such files), a matrix its top
-        _ if hier.matrix || flags.iter().any(Option::is_some) => (0, 0),
-        _ => (0, n.saturating_sub(1)),
+        // none: the top one, as Desktop shows such a file
+        _ => (0, 0),
     };
     let mut path = Vec::new();
     for f in v

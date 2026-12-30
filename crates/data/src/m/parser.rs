@@ -37,6 +37,10 @@ pub(crate) struct Parser<'a> {
     pos: usize,
     max_depth: usize,
     depth: usize,
+    /// The height of the last expression read, or more.
+    height: usize,
+    /// The greatest height of those read so far inside the expression being read.
+    below: usize,
     /// Where each identifier reference of the tree was written (`m.validate`), keyed by the
     /// `Rc` of its [`Expr::Ident`] name.
     idents: Vec<IdentAt>,
@@ -63,7 +67,12 @@ const EOF: Token = Token {
     end: 0,
 };
 
-/// Parses a whole M expression (a partition or shared-expression body).
+/// The greatest height of a tree: a kilobyte for each level of the large stack its readers have (`m::EVAL_STACK`,
+/// [`super::with_room`]).
+const TALL: usize = 250_000;
+
+/// Parses a whole M expression (a partition or shared-expression body). Its tree may be as high as the text is long: called on
+/// an evaluation's thread, or within [`super::with_room`].
 pub(crate) fn parse(src: &str, limits: &Limits) -> Result<Expr, Error> {
     parse_with_idents(src, limits).map(|(e, _)| e)
 }
@@ -77,6 +86,8 @@ pub(crate) fn parse_with_idents(src: &str, limits: &Limits) -> Result<(Expr, Vec
         pos: 0,
         max_depth: limits.max_depth,
         depth: 0,
+        height: 0,
+        below: 0,
         idents: Vec::new(),
     };
     let e = p.expr()?;
@@ -230,6 +241,19 @@ impl Parser<'_> {
         self.depth = self.depth.saturating_sub(1);
     }
 
+    /// Records that the expression just read stands on one `below` levels high. Nesting alone does not bound a tree: `1 + 1 + …`
+    /// and `x[a][a]…` make it as high as they are long, and whatever walks it, or drops it, calls itself that far.
+    fn stands_on(&mut self, below: usize) -> Result<(), Error> {
+        self.height = below.saturating_add(1);
+        if self.height > TALL {
+            return Err(Error::LimitExceeded(format!(
+                "M expression with more than {} operators or steps one on another",
+                TALL
+            )));
+        }
+        Ok(())
+    }
+
     /// A variable name: regular or `#"quoted"` identifier.
     fn name(&mut self) -> Result<Rc<str>, Error> {
         match self.peek().tok.clone() {
@@ -272,9 +296,12 @@ impl Parser<'_> {
 
     pub(crate) fn expr(&mut self) -> Result<Expr, Error> {
         self.enter()?;
-        let r = self.expr_inner();
+        let around = std::mem::take(&mut self.below);
+        let e = self.expr_inner()?;
         self.leave();
-        r
+        self.stands_on(self.height.max(self.below))?;
+        self.below = around.max(self.height);
+        Ok(e)
     }
 
     fn expr_inner(&mut self) -> Result<Expr, Error> {
@@ -427,20 +454,24 @@ impl Parser<'_> {
             let Some((_, op)) = op else { return Ok(lhs) };
             let op = *op;
             self.bump();
+            let height = self.height;
             self.enter()?;
-            let rhs = next(self);
+            let rhs = next(self)?;
             self.leave();
-            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs?));
+            self.stands_on(height.max(self.height))?;
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
     }
 
     fn coalesce(&mut self) -> Result<Expr, Error> {
         let lhs = self.logical_or()?;
         if self.eat("??") {
+            let height = self.height;
             self.enter()?;
-            let rhs = self.coalesce();
+            let rhs = self.coalesce()?;
             self.leave();
-            return Ok(Expr::Binary(BinOp::Coalesce, Box::new(lhs), Box::new(rhs?)));
+            self.stands_on(height.max(self.height))?;
+            return Ok(Expr::Binary(BinOp::Coalesce, Box::new(lhs), Box::new(rhs)));
         }
         Ok(lhs)
     }
@@ -457,6 +488,7 @@ impl Parser<'_> {
         let mut e = self.as_expr()?;
         while self.eat_kw("is") {
             let t = self.nullable_primitive()?;
+            self.stands_on(self.height)?;
             e = Expr::Is(Box::new(e), Box::new(TypeExpr::Prim(t)));
         }
         Ok(e)
@@ -466,6 +498,7 @@ impl Parser<'_> {
         let mut e = self.equality()?;
         while self.eat_kw("as") {
             let t = self.nullable_primitive()?;
+            self.stands_on(self.height)?;
             e = Expr::As(Box::new(e), Box::new(TypeExpr::Prim(t)));
         }
         Ok(e)
@@ -503,7 +536,9 @@ impl Parser<'_> {
     fn metadata(&mut self) -> Result<Expr, Error> {
         let mut e = self.unary()?;
         while self.eat_kw("meta") {
+            let height = self.height;
             let m = self.unary()?;
+            self.stands_on(height.max(self.height))?;
             e = Expr::Meta(Box::new(e), Box::new(m));
         }
         Ok(e)
@@ -511,9 +546,12 @@ impl Parser<'_> {
 
     fn unary(&mut self) -> Result<Expr, Error> {
         self.enter()?;
-        let r = self.unary_inner();
+        let e = self.unary_inner()?;
         self.leave();
-        r
+        if matches!(e, Expr::Unary(..) | Expr::Type(_)) {
+            self.stands_on(self.height)?;
+        }
+        Ok(e)
     }
 
     fn unary_inner(&mut self) -> Result<Expr, Error> {
@@ -534,7 +572,10 @@ impl Parser<'_> {
 
     fn primary(&mut self) -> Result<Expr, Error> {
         let mut e = self.base()?;
+        // (what is read inside it stands no higher)
+        self.height = self.below;
         loop {
+            let height = self.height;
             if self.is_punct("(") {
                 self.bump();
                 let mut args = Vec::new();
@@ -560,6 +601,7 @@ impl Parser<'_> {
             } else {
                 return Ok(e);
             }
+            self.stands_on(height.max(self.below))?;
         }
     }
 
@@ -697,11 +739,59 @@ impl Parser<'_> {
         }
     }
 
+    /// The parameters and return type of a function type, each any type: a primitive one's name, or an
+    /// expression in parentheses (`message as (type text meta [..])`, as *Adding function
+    /// documentation* writes them).
+    fn function_type(&mut self) -> Result<TypeExpr, Error> {
+        let any = || TypeExpr::Prim(MType::any());
+        let mut params = Vec::new();
+        if !self.eat("(") {
+            return Err(self.err_here("bad function type"));
+        }
+        if !self.eat(")") {
+            loop {
+                let optional =
+                    matches!(self.peek_at(1), Tok::Ident(_) | Tok::Quoted(_)) && self.eat_kw("optional");
+                let name = self.name()?;
+                let ty = if self.eat_kw("as") {
+                    self.asserted_type()?
+                } else {
+                    any()
+                };
+                params.push((name, ty, optional));
+                if self.eat(")") {
+                    break;
+                }
+                if !self.eat(",") {
+                    return Err(self.err_here("bad function type"));
+                }
+            }
+        }
+        let returns = if self.eat_kw("as") {
+            self.asserted_type()?
+        } else {
+            any()
+        };
+        let params = TypeExpr::Record(params, false);
+        Ok(TypeExpr::Function(Box::new(params), Box::new(returns)))
+    }
+
+    /// The type after `as` in a function type.
+    fn asserted_type(&mut self) -> Result<TypeExpr, Error> {
+        match &self.peek().tok {
+            Tok::Punct("(") => Ok(TypeExpr::Expr(Box::new(self.primary()?))),
+            _ => self.primary_type(),
+        }
+    }
+
     fn primary_type(&mut self) -> Result<TypeExpr, Error> {
         self.enter()?;
-        let r = self.primary_type_inner();
+        self.height = self.below;
+        let t = self.primary_type_inner()?;
         self.leave();
-        r
+        self.stands_on(self.height.max(self.below))?;
+        self.below = self.below.max(self.height);
+        Ok(t)
     }
 
     fn primary_type_inner(&mut self) -> Result<TypeExpr, Error> {
@@ -736,8 +826,13 @@ impl Parser<'_> {
             Tok::Ident(s) if s == "function" && matches!(self.peek_at(1), Tok::Punct("(")) => {
                 self.bump();
                 // Function types keep their parameters and return type (`Type.FunctionParameters`).
-                let Some(params) = self.params() else {
-                    return Err(self.err_here("bad function type"));
+                let start = self.pos;
+                let params = self.params();
+                // (a type of another shape is read by `function_type`)
+                let plain = |t: &Tok| matches!(t, Tok::Ident(s) if s == "nullable" || primitive(s).is_some() && s != "table" && s != "function");
+                let Some(params) = params.filter(|_| !self.is_kw("as") || plain(self.peek_at(1))) else {
+                    self.pos = start;
+                    return self.function_type();
                 };
                 let returns = if self.eat_kw("as") {
                     self.nullable_primitive()?

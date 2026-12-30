@@ -203,6 +203,7 @@ the visual imports it with relative imports and `bicraft_tsbuild` bundles it in 
 | `unchanged.ts` | telling an update that draws the same picture ("Updates that change only the selection" below) |
 | `landing.ts` | the landing page shown while no field is bound, and one-line messages |
 | `legend.ts` | a one-row legend: the entries shown from the one the reader scrolled to, "+7" for those out of view (`legendRowOf`, the twin of `crates/render/src/legends.rs`), and its scroll bar (`LegendScroll`: the wheel over the legend, a drag, the arrows, Page Up / Page Down, Home, End) |
+| `scroll.ts` | in the bullet, dumbbell, box plot and gauge alone: the items without room (`View`, the twin of `crates/render/src/item_scroll.rs`) and their scroll (`ItemScroll`: the wheel, a finger, the bar, the keys; [drawing-limits.md](drawing-limits.md#the-scroll-of-the-bullet-the-dumbbell-the-box-plot-and-the-gauge)) |
 | `strings.ts`, `catalog.ts` | the phrases and the culture of the host's language (`host.locale`), [seven of them](#languages); `catalog.ts` is written by BIcraft for each visual |
 | `formatting.ts` | the format pane's model: cards (with or without a reset), groups and slices (`ToggleSwitch`, `ColorPicker`, `NumUpDown` with bounds, `TextInput`, `TextArea`) |
 
@@ -297,7 +298,7 @@ pages, exports, the app), so all of them turn alike.
   its order. A Gauge / KPI+'s dial, with its needle, ticks, minimum and maximum, is read clockwise in
   every language, as a clock is; its trend turns, and so do its linear bullet and its place among small
   multiples. A picture in an Org Chart's node moves with its node and is not flipped. No visual draws a
-  geographic shape. The scroll bar of a card, a slicer or a matrix ([formats/table-pack.md](formats/table-pack.md))
+  geographic shape. The scroll bar of a card, a slicer, a matrix ([formats/table-pack.md](formats/table-pack.md)), a bullet, a dumbbell, a box plot or a gauge
   goes to the left. The Org Chart's `Left to right` option (a tree that grows sideways)
   grows to the left once the visual is turned.
 - **Interaction.** Tooltips, selection and hit zones belong to the drawn elements, so they follow. The

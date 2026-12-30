@@ -1,0 +1,668 @@
+//! What a question over DirectQuery tables asks of their source, by the plan by blocks and by the evaluator:
+//! the plan sends no more statements, and brings back no more rows, for the same answer.
+//!
+//! The fake server counts them itself; PostgreSQL through its extension `pg_stat_statements`, MySQL and MariaDB through
+//! their status (`BICRAFT_…_TEST_SERVER`, as `preview_eval_dq_same_tests.rs`), which must serve nobody else meanwhile.
+
+use super::super::super::batch::{by_evaluator, by_plan};
+use super::*;
+
+/// Statements and rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Load {
+    statements: u64,
+    rows: u64,
+}
+
+/// A question asked, what it asked of the source, and the statements where the server tells them.
+struct Told {
+    answer: Answer,
+    load: Load,
+    statements: Vec<String>,
+}
+
+impl Server {
+    /// What a real server answered since it started.
+    fn total(&self) -> Load {
+        let told = match self.connector {
+            "postgresql" => self.send(
+                "SELECT 'load', sum(calls), sum(rows) FROM pg_stat_statements WHERE query NOT LIKE '%pg_stat_statements%';",
+            ),
+            _ => self.send("SHOW GLOBAL STATUS WHERE Variable_name IN ('Questions', 'Rows_sent');"),
+        };
+        let numbers: Vec<u64> = told
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        let at = |i: usize| numbers.get(i).copied().unwrap_or_default();
+        Load {
+            statements: at(0),
+            rows: at(1),
+        }
+    }
+
+    /// `f`, and what it asked of the server.
+    fn counted(&self, f: impl FnOnce() -> Answer) -> Told {
+        if let Some(fake) = &self.fake {
+            fake.asked();
+            let answer = f();
+            let mut asked = fake.asked();
+            // (a statement is described, then run)
+            asked.dedup();
+            return Told {
+                answer,
+                load: Load {
+                    statements: asked.len() as u64,
+                    rows: asked.iter().map(|(_, n)| *n as u64).sum(),
+                },
+                statements: asked.into_iter().map(|(q, n)| format!("{n} rows: {q}")).collect(),
+            };
+        }
+        let before = self.total();
+        let answer = f();
+        let after = self.total();
+        Told {
+            answer,
+            load: Load {
+                statements: after.statements.saturating_sub(before.statements),
+                rows: after.rows.saturating_sub(before.rows),
+            },
+            statements: Vec::new(),
+        }
+    }
+}
+
+/// `q` asked of the source with nothing kept, by the plan or by the evaluator.
+fn told(p: &mut Pair<'_>, q: &Asked, plan: bool) -> Told {
+    let allow = json!({"allow_connectors": [p.v.connector], "max_rows": p.typed.most});
+    run(&mut p.dq, "view.set_direct_query", allow);
+    fresh(&mut p.dq);
+    let (v, s) = (p.v, &mut p.dq);
+    v.counted(|| {
+        if plan {
+            by_plan(|| q.answer(s)).0
+        } else {
+            let _evaluator = by_evaluator();
+            q.answer(s)
+        }
+    })
+}
+
+/// What two answers to `q` over the same rows differ in; `None`: nothing, or a limit that one of them met.
+fn apart_of(q: &Asked, a: &Answer, b: &Answer, size: f64) -> Option<String> {
+    let plain = |a: &Answer| {
+        a.as_ref().map_err(Clone::clone).map(|v| {
+            let mut v = v.clone();
+            for note in ["direct_query", "data_source", "warnings", "aggregations"] {
+                v.as_object_mut().map(|o| o.remove(note));
+            }
+            v
+        })
+    };
+    let limit = |a: &Answer| match a {
+        Ok(v) => {
+            stopped(v) || v["status"].as_str().is_some_and(|s| s != "ok") || v["totals_reason"].is_string()
+        }
+        Err(_) => gave_up(a),
+    };
+    if limit(a) || limit(b) {
+        return None;
+    }
+    let (a, b) = (plain(a), plain(b));
+    let same = match (q, &a, &b) {
+        (Asked::Visual(_) | Asked::Measured(..), Ok(a), Ok(b)) => close(&spelt(a), &spelt(b), size),
+        _ => {
+            let text = q.what();
+            let ordered = text.contains("ORDER BY") || text.contains("EVALUATE ROW");
+            agree(&a, &b, ordered, size)
+        }
+    };
+    (!same).then(|| format!("{:.900}\n  and {:.900}", format!("{a:?}"), format!("{b:?}")))
+}
+
+/// Which way of reading the source the answer says it took.
+fn way(a: &Answer) -> &'static str {
+    let Ok(v) = a else { return "error" };
+    let note = &v["direct_query"];
+    let grouped = |t: &Value| t["path"] == "aggregate";
+    match note["tables"].as_array() {
+        Some(t) if t.iter().any(grouped) => "groups",
+        Some(_) => "rows",
+        None => "nothing",
+    }
+}
+
+/// Models of `next`'s questions over each server.
+///
+/// `aggregated`: imported tables summarize the sales, which stay at the source.
+fn asks_no_more(
+    servers: &[Server],
+    (start, cases): (u64, u64),
+    aggregated: bool,
+    next: &dyn Fn(&mut Draw, u64) -> Asked,
+) {
+    let cases = var("BICRAFT_FUZZ_CASES", cases);
+    let start = var("BICRAFT_FUZZ_SEED", start);
+    for v in servers {
+        let (mut asked, mut by) = (
+            [Load::default(); 2],
+            std::collections::BTreeMap::<_, [Load; 2]>::new(),
+        );
+        let (mut fewer, mut more, mut wrong, mut hits) = (0u64, Vec::new(), Vec::new(), 0u64);
+        for m in 0..cases.div_ceil(PER_MODEL) {
+            let seed = start.wrapping_add(m);
+            let mut r = Rng(seed);
+            let mut d = data(&mut r, true);
+            at_the_limits(&mut r, &mut d, v);
+            for x in d
+                .tables
+                .iter_mut()
+                .flat_map(|t| &mut t.columns)
+                .flat_map(|c| &mut c.values)
+            {
+                if let CellValue::DateTime(x) = x {
+                    *x = x.floor();
+                }
+            }
+            if m % 2 == 0 {
+                // (what keeps every visual on the rows)
+                d.calc = false;
+                d.roles.clear();
+                d.secured_both = false;
+            }
+            one_spelling(&mut d);
+            let mut typed = Typed::of(&mut r, format!("same_{}_{seed}", std::process::id()));
+            typed.most = 1_000_000;
+            let mut p = Pair::new(v, typed.clone(), &d);
+            if aggregated && !summarize(&mut p, &d) {
+                typed.drop(v, &d);
+                continue;
+            }
+            let size = size(&d);
+            let mut r = Draw::of(r, &d);
+            for k in 0..PER_MODEL {
+                let q = next(&mut r, k).respelt(false);
+                let secured = !d.roles.is_empty() && k % 3 != 0;
+                p.view(&d, secured);
+                (p.dq.direct_query.joined, p.dq.direct_query.sent) = (k % 2 == 1, k % 4 > 1);
+                // (the first question of a connection sets it up, and reads the list of the tables)
+                if k == 0 {
+                    told(&mut p, &q, true);
+                }
+                let old = told(&mut p, &q, false);
+                let new = told(&mut p, &q, true);
+                let hit = |t: &Told| {
+                    let answer = t.answer.as_ref();
+                    answer.is_ok_and(|v| v["aggregations"]["hit"] == true)
+                };
+                hits += u64::from(hit(&new));
+                if let Some(why) = apart_of(&q, &old.answer, &new.answer, size) {
+                    wrong.push(format!("seed {seed} number {k}: {}\n  {why}", q.what()));
+                }
+                if aggregated {
+                    let want = q.answer(&mut p.imported);
+                    if let Some(why) = apart_of(&q, &want, &new.answer, size) {
+                        wrong.push(format!("seed {seed} number {k}, imported: {}\n  {why}", q.what()));
+                    }
+                }
+                let of = by
+                    .entry(format!("{} then {}", way(&old.answer), way(&new.answer)))
+                    .or_default();
+                for (i, x) in [&old, &new].into_iter().enumerate() {
+                    for sum in [&mut asked[i], &mut of[i]] {
+                        sum.statements += x.load.statements;
+                        sum.rows += x.load.rows;
+                    }
+                }
+                let (a, b) = (old.load, new.load);
+                if b.statements > a.statements || b.rows > a.rows {
+                    more.push(format!(
+                        "seed {seed} number {k}: {}\n  evaluator {a:?} {}\n    {}\n  plan {b:?} {}\n    {}",
+                        q.what(),
+                        way(&old.answer),
+                        old.statements.join("\n    "),
+                        way(&new.answer),
+                        new.statements.join("\n    "),
+                    ));
+                } else if a != b {
+                    fewer += 1;
+                }
+            }
+            typed.drop(v, &d);
+        }
+        println!(
+            "{}: evaluator {:?}, plan {:?}, less for {fewer} questions, more for {}, {hits} from aggregations; {by:#?}",
+            v.connector,
+            asked[0],
+            asked[1],
+            more.len()
+        );
+        let most = var("BICRAFT_FUZZ_FAILURES", 3) as usize;
+        let shown = |of: &[String]| of.iter().take(most).cloned().collect::<Vec<_>>().join("\n\n");
+        if std::env::var("BICRAFT_FUZZ_FAILURES").is_ok() {
+            println!("asks more:\n{}", shown(&more));
+        }
+        assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), shown(&wrong));
+        // (what is left, G1005: rows of a table as a filter read the tables they lead to)
+        // (the real servers take fewer questions, and some of what they answer is their own)
+        let share = if v.fake.is_some() { 24 } else { 15 };
+        let few =
+            more.len() * share <= cases as usize && asked[1].statements * 100 <= asked[0].statements * 104;
+        assert!(few, "{} ask more:\n{}", more.len(), shown(&more));
+        assert!(!aggregated || hits > 0);
+    }
+}
+
+/// Adds to the session over the source the tables that summarize its sales, imported from there.
+fn summarize(p: &mut Pair<'_>, d: &Data) -> bool {
+    let these: Vec<_> = AGGREGATIONS.iter().filter(|a| MOST.contains(&a.0)).collect();
+    let mut all = d.clone();
+    for (name, _, keys, ..) in &these {
+        let Some(t) = summary(d, name, keys) else {
+            return false;
+        };
+        all.tables.push(t);
+    }
+    p.v.write(&p.typed, &all);
+    for (t, (name, _, keys, _, related)) in all.tables.iter().skip(d.tables.len()).zip(&these) {
+        let query = p.v.query("public", name);
+        run(
+            &mut p.dq,
+            "table.add",
+            json!({"name": name, "partition": {"source_type": "m", "expression": query}}),
+        );
+        for c in &t.columns {
+            run(
+                &mut p.dq,
+                "column.add",
+                json!({"table": name, "name": c.name, "data_type": c.ty, "source_column": c.name}),
+            );
+        }
+        let ends = [("Date", "Cal[Date]"), ("Prod", "Prod[Id]")];
+        for (c, to) in ends.into_iter().filter(|(c, _)| *related && keys.contains(c)) {
+            let ends = json!({"from": format!("{name}[{c}]"), "to": to});
+            run(&mut p.dq, "relationship.add", ends);
+        }
+    }
+    map_aggregations(&mut p.dq, MOST);
+    run(
+        &mut p.dq,
+        "model.refresh",
+        json!({"allow_connectors": [p.v.connector]}),
+    );
+    true
+}
+
+fn any(r: &mut Draw, k: u64) -> Asked {
+    match k % 6 {
+        0 => Asked::Query(query(r)),
+        1 => Asked::Text(own_tables(r)),
+        2 => Asked::Visual(list(r)),
+        3 => Asked::Visual(visual(r)),
+        _ => grouped(r),
+    }
+}
+
+#[test]
+fn the_plan_asks_no_more_of_a_source() {
+    asks_no_more(&servers(), (0x1004_0001, 96), false, &any);
+}
+
+#[test]
+fn the_plan_asks_no_more_of_a_fake_source() {
+    asks_no_more(&[Server::fake()], (0x1004_A001, 96), false, &any);
+}
+
+/// The sales at the source, tables imported beside them that summarize them.
+#[test]
+fn the_plan_asks_no_more_beside_aggregation_tables() {
+    asks_no_more(&[Server::fake()], (0x1004_B001, 60), true, &|r, k| match k % 3 {
+        0 => Asked::Query(covered_query(r)),
+        1 => Asked::Visual(summarized(r)),
+        _ => any(r, k / 3),
+    });
+}
+
+/// `few_sales`, one of them of `qty` more.
+fn sold(qty: i64) -> Few {
+    let mut d = few_sales();
+    d.row(
+        "Sales",
+        &[
+            ("Date", CellValue::DateTime(44_180.0)),
+            ("Prod", CellValue::Int(1)),
+            ("Tag", text("w")),
+            ("Qty", CellValue::Int(qty)),
+        ],
+    );
+    d
+}
+
+/// Somebody else changes the database: what the session read of it stands, whichever engine answers, until the user asks
+/// for fresh rows or changes the query or the settings of the source, each of which counts as a refresh.
+#[test]
+fn a_changed_source_is_read_again_when_asked_or_when_its_settings_change() {
+    let fake = Server::fake();
+    for plan in [false, true] {
+        let mut p = over(&fake, &sold(100).0);
+        let sales =
+            p.dq.model
+                .as_ref()
+                .unwrap()
+                .tables
+                .iter()
+                .find(|t| t.name == "Sales")
+                .unwrap();
+        let (part, query) = (
+            sales.partitions[0].name.clone(),
+            sales.partitions[0].expression.clone().unwrap(),
+        );
+        let shown = Asked::Visual(Shown {
+            add: json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+                "fields": [{"role": "Values", "field": "Prod[Name]"}, {"role": "Values", "field": "Sum(Sales[Qty])"}]}),
+            then: Vec::new(),
+            what: "Qty by Name".into(),
+        });
+        let asked = Asked::Text("EVALUATE ROW(\"q\", SUM(Sales[Qty]))".into());
+        // the total of the query, and the first product of the visual
+        let read = |s: &mut Session| {
+            let one = |q: &Asked, s: &mut Session| match plan {
+                true => by_plan(|| q.answer(s)).0.unwrap(),
+                false => {
+                    let _evaluator = by_evaluator();
+                    q.answer(s).unwrap()
+                }
+            };
+            (
+                one(&asked, s)["results"][0]["rows"][0]["[q]"].clone(),
+                one(&shown, s)["rows"][0][1].clone(),
+            )
+        };
+        let set = |e: String| {
+            (
+                "partition.set",
+                json!({"table": "Sales", "partition": part, "expression": e}),
+            )
+        };
+        let acts = [
+            ("model.refresh", json!({"allow_connectors": ["postgresql"]})),
+            (
+                "view.set_direct_query",
+                json!({"allow_connectors": ["postgresql"]}),
+            ),
+            (
+                "source.credentials",
+                json!({"kind": "postgresql", "server": fake.at, "user": "reader", "password": "fold-pg-s3cret"}),
+            ),
+            (
+                "source.privacy",
+                json!({"kind": "postgresql", "source": fake.at, "level": "organizational"}),
+            ),
+            ("source.firewall", json!({"ignore_privacy_levels": true})),
+            set(query.replace("Source = ", "Source =  ")),
+            // (the query as it was: what it brought back before is older still)
+            set(query.clone()),
+        ];
+        assert_eq!(read(&mut p.dq), (json!(112), json!(104)), "plan {plan}");
+        let mut old = 100;
+        for (id, params) in acts {
+            let new = old + 1;
+            let now = sold(new);
+            fake.write(&p.typed, &now.0);
+            assert_eq!(
+                read(&mut p.dq),
+                (json!(12 + old), json!(4 + old)),
+                "kept before {id}, plan {plan}"
+            );
+            run(&mut p.dq, id, params.clone());
+            assert_eq!(
+                read(&mut p.dq),
+                (json!(12 + new), json!(4 + new)),
+                "after {id} {params}, plan {plan}"
+            );
+            old = new;
+        }
+    }
+}
+
+/// The rows of the sales over the source, and the note of when they were read.
+fn sales_of(s: &mut Session, plan: bool) -> Result<(Value, Value), String> {
+    let q = json!({"query": "EVALUATE ROW(\"q\", SUM(Sales[Qty]))"});
+    let mut ask = || s.execute("dax.evaluate", &q);
+    let v = match plan {
+        true => by_plan(ask).0,
+        false => {
+            let _evaluator = by_evaluator();
+            ask()
+        }
+    }?;
+    Ok((
+        v["results"][0]["rows"][0]["[q]"].clone(),
+        v["direct_query"]["read_at"].clone(),
+    ))
+}
+
+/// A source that the network fails, before it answers or half way, gives an error and none of its rows; that error is told for a
+/// while, then the source is asked again, and nothing else is read again.
+#[test]
+fn a_source_the_network_failed_is_asked_again() {
+    let fake = Server::fake();
+    let network = &fake.fake.as_ref().unwrap().network;
+    for plan in [false, true] {
+        for half_way in [false, true] {
+            let mut p = over(&fake, &sold(100).0);
+            let shown = |s: &mut Session| {
+                let q = json!({"query": "EVALUATE ROW(\"n\", COUNTROWS(Prod))"});
+                s.execute("dax.evaluate", &q).unwrap()["results"][0]["rows"][0]["[n]"].clone()
+            };
+            let products = shown(&mut p.dq);
+            match half_way {
+                true => network.cut(),
+                false => network.stop(),
+            }
+            let failed = sales_of(&mut p.dq, plan).unwrap_err();
+            network.mend();
+            let asked = fake.fake.as_ref().unwrap();
+            asked.asked();
+            // (told again without waiting for the network at each visual of a page)
+            assert_eq!(
+                sales_of(&mut p.dq, plan).unwrap_err(),
+                failed,
+                "half way {half_way}"
+            );
+            assert!(asked.asked().is_empty());
+            std::thread::sleep(std::time::Duration::from_millis(1_100));
+            assert_eq!(
+                sales_of(&mut p.dq, plan).unwrap().0,
+                json!(112),
+                "half way {half_way}"
+            );
+            assert_eq!(shown(&mut p.dq), products);
+            let again = asked.asked();
+            let own = |(q, _): &(String, usize)| q.contains("\"Sales\"");
+            assert!(!again.is_empty() && again.iter().all(own), "{again:#?}");
+        }
+    }
+}
+
+/// Rows kept longer than the session lets them be are read again by the next question, and each answer says when its rows were read.
+#[test]
+fn rows_older_than_the_session_allows_are_read_again() {
+    let fake = Server::fake();
+    let day = |v: &Value| v.as_str().unwrap_or_default().len() == "2026-12-28T00:00:00Z".len();
+    for plan in [false, true] {
+        let mut p = over(&fake, &sold(100).0);
+        let (sum, read) = sales_of(&mut p.dq, plan).unwrap();
+        assert_eq!(sum, json!(112));
+        assert!(day(&read), "{read}");
+        fake.write(&p.typed, &sold(200).0);
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        // (no age is asked for: until a refresh)
+        assert_eq!(sales_of(&mut p.dq, plan).unwrap(), (sum, read));
+        let settings = json!({"allow_connectors": ["postgresql"], "max_age_seconds": 1});
+        assert_eq!(
+            run(&mut p.dq, "view.set_direct_query", settings)["max_age_seconds"],
+            1
+        );
+        assert_eq!(sales_of(&mut p.dq, plan).unwrap().0, json!(212));
+        fake.write(&p.typed, &sold(300).0);
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        assert_eq!(sales_of(&mut p.dq, plan).unwrap().0, json!(312), "plan {plan}");
+    }
+}
+
+/// The stock is of a product that the filter leaves at the source: read as a stock of no product, it gave the
+/// categories a blank one, which a value that has one everywhere shows.
+#[test]
+fn a_product_left_at_the_source_makes_no_blank_category() {
+    let fake = Server::fake();
+    let mut d = Few::new();
+    for (key, name) in [("k", "ab"), ("l", "x")] {
+        d.row("Cat", &[("Key", text(key)), ("Name", text(name))]);
+    }
+    for (id, cat, name) in [(1, "k", "b"), (2, "k", "a")] {
+        d.row(
+            "Prod",
+            &[
+                ("Id", CellValue::Int(id)),
+                ("Cat", text(cat)),
+                ("Name", text(name)),
+            ],
+        );
+    }
+    d.row(
+        "Stock",
+        &[("Prod", CellValue::Int(2)), ("Level", CellValue::Int(4))],
+    );
+    let mut p = over(&fake, &d.0);
+    let shown = Shown {
+        add: json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+            "fields": [{"role": "Values", "field": "Cat[Name]"}, {"role": "Values", "field": "[Own A]"}]}),
+        then: vec![(
+            "visual.filter",
+            json!({"field": "Prod[Name]", "op": ">", "value": "a"}),
+        )],
+        what: "1 by category".into(),
+    };
+    let one = Part::new(Kind::Number, "1", Vec::new());
+    let q = Asked::Measured(shown, vec![one]);
+    let differs = q.differs(&mut p, (false, false, false), 1.0, &mut Seen::default());
+    assert_eq!(differs, None);
+    let rows = q.answer(&mut p.dq).unwrap()["rows"].clone();
+    assert_eq!(rows, json!([["ab", 1], ["x", 1]]));
+}
+
+/// The roles' own filters read more rows than the session lets a source send: which rows they keep is not known, and a
+/// list of calculation items, which reads no table, was shown all the same, out of its order.
+#[test]
+fn a_visual_is_refused_while_the_rows_the_roles_keep_are_not_known() {
+    let fake = Server::fake();
+    let mut d = few_sales();
+    d.0.calc = true;
+    d.secure(&["Sales[Qty] > 1"]);
+    let mut p = over(&fake, &d.0);
+    p.view(&d.0, true);
+    let list = Asked::Visual(Shown {
+        add: json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+            "fields": [{"role": "Values", "field": "Calc[Name]"}]}),
+        then: Vec::new(),
+        what: "the items".into(),
+    });
+    let differs = list.differs(&mut p, (false, false, false), 1.0, &mut Seen::default());
+    assert_eq!(differs, None);
+    p.typed.most = 2;
+    let few = json!({"allow_connectors": ["postgresql"], "max_rows": 2});
+    run(&mut p.dq, "view.set_direct_query", few);
+    let shown = list.answer(&mut p.dq).unwrap();
+    assert_eq!(shown["status"], "error", "{shown}");
+    assert!(
+        shown["reason"].as_str().unwrap().contains("too many rows"),
+        "{shown}"
+    );
+}
+
+/// A question reads the tables its answer needs: neither those that a filter could only have reached through, nor those of
+/// a later part of a `COALESCE` that no cell takes.
+#[test]
+fn a_question_reads_its_own_tables_alone() {
+    let fake = Server::fake();
+    let mut p = over(&fake, &few_sales().0);
+    for q in [
+        "EVALUATE ADDCOLUMNS(VALUES(Sales[Tag]), \"v\", COALESCE(SUM(Sales[Qty]), SUM(Stock[Level])))",
+        "EVALUATE ADDCOLUMNS(VALUES(Sales[Tag]), \"v\", IF(SUM(Sales[Qty]) > 0, 1, SUM(Stock[Level])))",
+        // the second condition settles nothing
+        "EVALUATE ADDCOLUMNS(VALUES(Sales[Tag]), \"v\", IF(SUM(Sales[Qty]) > 0 || SUM(Stock[Level]) > 0, 1))",
+        // rows of the sales as a filter of what reads the sales alone, not the products and days they lead to
+        "EVALUATE ADDCOLUMNS(VALUES(Sales[Tag]), \"v\", CALCULATE([Units], FILTER(Sales, Sales[Qty] = MAX(Sales[Qty]))))",
+        "DEFINE TABLE T = SELECTCOLUMNS(FILTER(Sales, NORM.S.DIST(Sales[Qty], TRUE()) > 0.5), \"q\", Sales[Qty]) EVALUATE T",
+    ] {
+        let told = told(&mut p, &Asked::Text(q.into()), true);
+        assert!(told.answer.is_ok(), "{q}: {:?}", told.answer);
+        let own = |s: &String| s.contains("\"Sales\"");
+        assert!(told.statements.iter().all(own), "{q}: {:#?}", told.statements);
+    }
+}
+
+/// Whether the months have a blank one, for a stock of a day that is not in the calendar, matters where a value shows it: the source
+/// is asked for the stock then, and not for the sales by month.
+#[test]
+fn a_blank_member_is_asked_for_where_a_value_shows_it() {
+    let fake = Server::fake();
+    for lost in [false, true] {
+        let mut d = few_sales();
+        d.row(
+            "Stock",
+            &[
+                ("Prod", CellValue::Int(1)),
+                ("Date", CellValue::DateTime(if lost { 1.0 } else { 44_180.0 })),
+                ("Level", CellValue::Int(3)),
+            ],
+        );
+        let mut p = over(&fake, &d.0);
+        for (value, asks) in [("SUM(Sales[Qty])", false), ("1", true)] {
+            let q = Asked::Text(format!("EVALUATE SUMMARIZECOLUMNS(Cal[Month], \"v\", {value})"));
+            let old = told(&mut p, &q, false).answer.unwrap();
+            let new = told(&mut p, &q, true);
+            let stock = |s: &String| s.contains("\"Stock\"");
+            assert_eq!(
+                new.statements.iter().any(stock),
+                asks,
+                "{value}: {:#?}",
+                new.statements
+            );
+            let rows = |v: &Value| v["results"][0]["rows"].as_array().unwrap().clone();
+            let new = rows(&new.answer.unwrap());
+            assert_eq!(new, rows(&old), "{value}");
+            let blank = new.iter().any(|r| r["Cal[Month]"].is_null());
+            assert_eq!(blank, asks && lost, "{value}: {new:?}");
+        }
+    }
+}
+
+/// Two products have no information: across a relationship one to one, they give it a blank row, which its values count.
+/// The groups of the information alone do not tell.
+#[test]
+fn a_blank_row_across_a_one_to_one_relationship_is_counted() {
+    let fake = Server::fake();
+    let mut d = few_sales();
+    d.row("Info", &[("Id", CellValue::Int(1)), ("Grade", CellValue::Int(5))]);
+    let typed = Typed {
+        apart: false,
+        ..over(&fake, &d.0).typed
+    };
+    let mut p = Pair::new(&fake, typed, &d.0);
+    let shown = Shown {
+        add: json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+            "fields": [{"role": "Values", "field": "[Own A]"}]}),
+        then: Vec::new(),
+        what: "grades".into(),
+    };
+    let grades = Part::new(Kind::Number, "COUNTROWS(VALUES(Info[Grade]))", Vec::new());
+    let q = Asked::Measured(shown, vec![grades]);
+    assert_eq!(
+        q.differs(&mut p, (false, false, false), 1.0, &mut Seen::default()),
+        None
+    );
+    let rows = q.answer(&mut p.dq).unwrap()["rows"].clone();
+    assert_eq!(rows, json!([[2]]));
+}

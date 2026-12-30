@@ -3,7 +3,7 @@
 // each node a box with its label (and value), collapsible; a tree larger than the visual is moved. The TypeScript twin of crates/render/src/chart_pack/org.rs.
 "use strict";
 
-import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, fit, fmtAuto, highlighted, hlNum, line, localNum, langOf, lookOfInput, optBool, optColor, optNum, optTexts, optionsOf, rect, respelled, rowsOf, shownOr, text, textIn, unitText, ownText, est } from "./kit";
+import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, fit, fmtAuto, highlighted, hlNum, line, localNum, langOf, lookOfInput, optBool, optColor, optNum, optTexts, optionsOf, outlined, rect, respelled, rowsOf, shownOr, text, textIn, unitText, ownText, est } from "./kit";
 import { styled } from "./spec";
 import { accent, bold, card, color as colorOf, dot, gradTop, minimal, mix, onColor, pushCard, textW, valueWeight } from "./runtime/style";
 import { inked } from "./runtime/contrast";
@@ -18,6 +18,8 @@ export const MAX_TOGGLED = 500;
 
 /** The smallest box a tree is shrunk to so that all of it fits (a box is also high enough for its label): a larger tree is moved instead. */
 const MIN_BOX = [32, 16];
+/** The part of a box under its button. */
+const BUTTON = 7;
 /** The smallest box of a tree that is moved: it has the room to be read (its value too). */
 const ROOMY_BOX = [72, 30];
 /** The pixels one step of a tree's scroll bars moves it. */
@@ -189,6 +191,49 @@ function tidy(nodes: OrgNode[], vis: number[], roots: number[]): number {
     return hi - lo + 1;
 }
 
+/**
+ * The rows of the nodes drawn when there are more than MAX_NODES: level by level from the roots, in the
+ * order of the rows, so that no node is drawn without the parent it has; then those of a cycle. null: all
+ * of them.
+ */
+function topOf(rows: any[][]): Set<number> | null {
+    const place = new Map<string, number>();
+    const nodes: { row: number; parent: string }[] = [];
+    for (let i = 0; i < rows.length; i++) {
+        const id = cellText(rows[i][0]);
+        if (id !== "" && !place.has(id)) {
+            place.set(id, nodes.length);
+            nodes.push({ row: i, parent: cellText(rows[i][1]) });
+        }
+    }
+    if (nodes.length <= MAX_NODES) {
+        return null;
+    }
+    const kids: number[][] = nodes.map(() => []);
+    const order: number[] = [];
+    for (let n = 0; n < nodes.length; n++) {
+        const p = place.get(nodes[n].parent);
+        if (p !== undefined && p !== n) {
+            kids[p].push(n);
+        } else {
+            order.push(n);
+        }
+    }
+    for (let at = 0; at < order.length && order.length < MAX_NODES; at++) {
+        for (const k of kids[order[at]]) {
+            order.push(k);
+        }
+    }
+    const out = new Set<number>();
+    for (let i = 0; i < order.length && i < MAX_NODES; i++) {
+        out.add(nodes[order[i]].row);
+    }
+    for (let i = 0; i < nodes.length && out.size < MAX_NODES; i++) {
+        out.add(nodes[i].row);
+    }
+    return out;
+}
+
 /** Lays out `{rows: [[id, parent, label, value]], options}` in a `w`×`h` visual. */
 export function layoutOrg(input: any, w: number, h: number): Drawn {
     const o = optionsOf(input);
@@ -232,13 +277,14 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
     const parents: string[] = [];
     const rows = rowsOf(input, MAX_ROWS);
     const left = new Set<string>();
+    const kept = topOf(rows);
     for (let i = 0; i < rows.length; i++) {
         const r = rows[i];
         const id = cellText(r[0]);
         if (id === "" || index.has(id)) {
             continue;
         }
-        if (nodes.length >= MAX_NODES) {
+        if (kept !== null && !kept.has(i)) {
             left.add(id);
             continue;
         }
@@ -341,7 +387,9 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
         const l = ltr ? Math.max(rw / depths, min[0] / 0.75) : Math.max(rh / depths, min[1] / 0.6);
         return { slot: s, lh: l, tw: ltr ? l * depths : s * units, th: ltr ? s * units : l * depths };
     };
-    let min = [MIN_BOX[0], Math.max(MIN_BOX[1], size + 4)];
+    // top-down, a node's button takes the foot of its box
+    const foot = ltr ? 0 : BUTTON;
+    let min = [MIN_BOX[0], Math.max(MIN_BOX[1], size + (ltr ? 4 : foot))];
     // the room left by the scroll bars: one along each side the tree is larger than
     let down = false;
     let sideways = false;
@@ -356,7 +404,7 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
         }
         down = d;
         sideways = s;
-        min = [ROOMY_BOX[0], Math.min(Math.max(2 * size + 6, ROOMY_BOX[1]), 44)];
+        min = [ROOMY_BOX[0], Math.min(Math.max(showValues && !ltr ? 2.15 * size + foot + 1 : 2 * size + 6, ROOMY_BOX[1]), 44)];
         vw = down ? aw - BAR : aw;
         vh = sideways ? ah - BAR : ah;
         z = sized(vw, vh, min);
@@ -491,9 +539,9 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
         out.hits.push(hit);
         if (minimal(lk) && !lk.rounded && !lk.shadow) {
             // high contrast: an outline, which its texts read on
-            p.push(inked(rect(l, t, seenW, seenH, pc.color, 1), "empty"));
+            p.push(inked(outlined(rect(l, t, seenW, seenH, pc.color, 1), o, lk), "empty"));
         } else {
-            const box = inked(card(lk, l, t, seenW, seenH, pc.fill, pc.edge), "empty");
+            const box = inked(outlined(card(lk, l, t, seenW, seenH, pc.fill, pc.edge), o, lk), "empty");
             if (pc.grad !== "") {
                 box.grad = pc.grad;
             }
@@ -521,18 +569,24 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
         }
         if (whole && bh >= size + 2) {
             const own = node.value !== null ? ownText(input, 3, node.row, node.value) : null;
-            const value = showValues && node.value !== null && bh >= 2 * size + 6 ? unitText(tl, node.value, most, lang, own !== null ? own : localNum(fmtAuto(node.value), lang)) : "";
+            const under = toggles && node.tree.length > 0 ? foot : 0;
+            // the texts' middle, raised for texts `up` over it and `down` under it to end over the button
+            const mid = (up: number, down: number) => {
+                const over = under > 0 ? bh / 2 + down - (bh - under) : 0;
+                return y + bh / 2 - Math.min(Math.max(over, 0), Math.max(bh / 2 - up, 0));
+            };
+            const value = showValues && node.value !== null && bh >= 2 * size + 6 && (under === 0 || bh >= 2.15 * size + under) ? unitText(tl, node.value, most, lang, own !== null ? own : localNum(fmtAuto(node.value), lang)) : "";
             const label = fit(node.label, size, tw);
             if (value !== "") {
                 if (label !== "") {
-                    p.push(styled(textW(tx0, y + bh / 2 - size * 0.55, label, size, pc.ink, "middle", 0, labelWeight), tl.set));
+                    p.push(styled(textW(tx0, mid(size * 1.05, size * 1.1) - size * 0.55, label, size, pc.ink, "middle", 0, labelWeight), tl.set));
                 }
                 const vt = fit(value, size - 1, tw);
                 if (vt !== "") {
-                    p.push(dressed(text(tx0, y + bh / 2 + size * 0.6, vt, size - 1, pc.valueInk, "middle"), tl));
+                    p.push(dressed(text(tx0, mid(size * 1.05, size * 1.1) + size * 0.6, vt, size - 1, pc.valueInk, "middle"), tl));
                 }
             } else if (label !== "") {
-                p.push(styled(textW(tx0, y + bh / 2, label, size, pc.ink, "middle", 0, labelWeight), tl.set));
+                p.push(styled(textW(tx0, mid(size * 0.5, size * 0.5), label, size, pc.ink, "middle", 0, labelWeight), tl.set));
             }
         }
         // on the box's bottom edge (left to right: its right edge)

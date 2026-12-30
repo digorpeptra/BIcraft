@@ -782,8 +782,8 @@ const MAP_THEMES: &[(&str, &str, &str)] = &[
     ("road", "Road", "Routes"),
 ];
 const GOAL_DIRECTIONS: &[(&str, &str, &str)] = &[
-    ("High is good", "High is good", "Une valeur haute est favorable"),
-    ("Low is good", "Low is good", "Une valeur basse est favorable"),
+    ("Positive", "High is good", "Une valeur haute est favorable"),
+    ("Negative", "Low is good", "Une valeur basse est favorable"),
 ];
 const GOOD_BAD: &[(&str, &str, &str)] = &[
     ("Positive", "Positive", "Positive"),

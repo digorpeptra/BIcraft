@@ -465,6 +465,13 @@ fn reads_apply_a_culture() {
 #[test]
 fn the_snapshot_and_render_show_translated_captions() {
     let mut s = translated();
+    // (a visual without data shows no header)
+    run(
+        &mut s,
+        "partition.add",
+        json!({"table": "Sales", "name": "Sales", "expression":
+               "#table(type table [Amount = number, Region = text, City = text], {{5, \"North\", \"Lille\"}})"}),
+    );
     run(&mut s, "report.new", json!({}));
     let page = s.report.as_ref().unwrap().pages[0].name.clone();
     let v = run(

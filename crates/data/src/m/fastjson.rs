@@ -46,7 +46,7 @@
 use std::borrow::Cow;
 
 use super::ast::{Expr, ListItem};
-use super::convert::CultureInfo;
+use super::convert::{self, CultureInfo};
 use super::eval::Interp;
 use super::fastcsv::{CountSink, Steps};
 use super::fastload::{Conv, Step, Types, fail, types_step};
@@ -57,6 +57,7 @@ use super::lib::table::{MISSING_NULL, missing_mode};
 use super::packed::{Filled, Part, Parts};
 use super::value::{Facet, Func, Kind, MType, Native, Num, Value, plain_real};
 use super::written::Forms;
+use crate::stamp::Losing;
 use crate::value as cv;
 use crate::{CellValue, Error, SourceOptions, TableData};
 use bicraft_scan::pool;
@@ -243,6 +244,8 @@ struct Plan {
     field: String,
     step: Option<Step>,
     fast: Fast,
+    /// [`Conv::losing`].
+    losing: Option<Losing>,
 }
 
 /// The text of a file, how it holds its records, and the evaluator's limits.
@@ -379,8 +382,13 @@ fn load(
                 None => None,
             },
             fast: Fast::of(to.as_ref()),
+            losing: None,
         });
-        convs.push(Conv::new(name.clone(), &MType::any(), to)?);
+        let conv = Conv::new(name.clone(), &MType::any(), to)?.noted(opts);
+        if let Some(p) = plans.last_mut() {
+            p.losing.clone_from(&conv.losing);
+        }
+        convs.push(conv);
     }
     // a field read into two columns: each value goes to one place here
     let place = |k: &str| plans.iter().position(|p| p.field == *k);
@@ -458,7 +466,8 @@ impl Shape<'_> {
     fn read(&self, start: usize, end: usize) -> Option<Block> {
         let mut cols = Vec::with_capacity(self.plans.len());
         for p in &self.plans {
-            let conv = Conv::new(String::new(), &MType::any(), p.step.map(Step::mtype))?;
+            let mut conv = Conv::new(String::new(), &MType::any(), p.step.map(Step::mtype))?;
+            conv.losing.clone_from(&p.losing);
             cols.push((Filled::new(conv.declared, self.packed), conv, 0usize));
         }
         let mut vals: Vec<Option<Scalar<'_>>> = self.plans.iter().map(|_| None).collect();
@@ -519,7 +528,16 @@ impl Shape<'_> {
         let real = |t: &str| plain_real(t).or_else(|| written(t)?.real());
         let cell = match (&v, fast) {
             (Scalar::Null, _) => Some(CellValue::Null),
-            (Scalar::Num(t), Fast::Int) => cv::fast_int(t).or_else(|| written(t)?.int()).map(CellValue::Int),
+            (Scalar::Num(t), Fast::Int) => cv::fast_int(t)
+                .or_else(|| {
+                    if let Some(l) = &conv.losing
+                        && let Some(x) = convert::with_decimals(&Value::Number(Num::parse(t)?), &self.culture)
+                    {
+                        l.note(x);
+                    }
+                    written(t)?.int()
+                })
+                .map(CellValue::Int),
             (Scalar::Num(t), Fast::Real) => real(t).map(CellValue::Real),
             (Scalar::Num(t), Fast::Any) => real(t).map(|x| number(x, None)),
             (Scalar::Num(t), Fast::Currency) => cv::fast_fixed(t, b'.')

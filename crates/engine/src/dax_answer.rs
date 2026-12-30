@@ -155,9 +155,11 @@ impl Cell<'_> {
     fn of<'v>(v: &'v V, ty: &str) -> Cell<'v> {
         match v {
             V::Blank => Cell::Null,
-            V::Num(x) => Cell::number(*x, ty == "int64"),
+            // (a zero is one value, whichever row of its group had a minus)
+            V::Num(x) => Cell::number(*x + 0.0, ty == "int64"),
             V::Whole(n) => Cell::Int(*n),
             V::Cur(n) => Cell::number(currency::to_f64(*n), false),
+            V::Large(n) => Cell::number(currency::wide_to_f64(**n), false),
             V::Date(x) => iso_date(*x).map_or(Cell::Num(*x), |t| Cell::Text(Cow::Owned(t))),
             V::Text(t) => Cell::Text(Cow::Borrowed(t)),
             V::Bool(b) => Cell::Bool(*b),

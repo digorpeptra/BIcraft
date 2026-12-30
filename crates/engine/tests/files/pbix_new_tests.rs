@@ -471,3 +471,91 @@ fn empty_tables_writes_every_source_that_cannot_run() {
             .contains("Odbc.Query")
     );
 }
+
+/// A model file of one Power Query table and what a model file may spell out as empty.
+fn bim_with_empty_lists() -> Value {
+    let m =
+        "let Source = #table(type table [Key = Int64.Type, Name = text], {{1, \"a\"}, {2, \"b\"}}) in Source";
+    let column = |name: &str, ty: &str| {
+        json!({"name": name, "dataType": ty, "sourceColumn": name,
+            "annotations": [], "extendedProperties": [], "changedProperties": []})
+    };
+    json!({"name": "Lists", "compatibilityLevel": 1567, "model": {
+        "culture": "en-US", "relationships": [], "roles": [], "perspectives": [], "cultures": [],
+        "expressions": [], "dataSources": [], "queryGroups": [], "annotations": [],
+        "extendedProperties": [], "functions": [], "excludedArtifacts": [], "bindingInfoCollection": [],
+        "analyticsAIMetadata": [],
+        "tables": [{"name": "T", "columns": [column("Key", "int64"), column("Name", "string")],
+            "measures": [{"name": "Rows", "expression": "COUNTROWS(T)", "annotations": [],
+                "extendedProperties": [], "changedProperties": []}],
+            "hierarchies": [{"name": "H", "annotations": [], "changedProperties": [],
+                "levels": [{"name": "Name", "ordinal": 0, "column": "Name", "annotations": []}]}],
+            "sets": [], "calendars": [], "annotations": [], "extendedProperties": [], "changedProperties": [],
+            "partitions": [{"name": "T", "mode": "import", "annotations": [],
+                "source": {"type": "m", "expression": m}}]}]}})
+}
+
+#[test]
+fn an_empty_list_of_a_model_file_is_no_list() {
+    let dir = TempDir::new("fresh-empty-lists");
+    let bim = dir.join("lists.bim");
+    std::fs::write(&bim, bim_with_empty_lists().to_string()).unwrap();
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": bim}));
+    run(&mut s, "file.save_as", json!({"path": dir.join("lists.pbix")}));
+    assert_eq!(
+        values(&editor(&dir.join("lists.pbix")), "T", "Name"),
+        texts(&["a", "b"])
+    );
+    let t = &s.model.as_ref().unwrap().tables[0];
+    assert_eq!(
+        (t.measures.len(), t.extra["hierarchies"].as_array().unwrap().len()),
+        (1, 1)
+    );
+}
+
+/// Without its data source version, every table that Power Query loads goes at the first refresh in
+/// Power BI Desktop 2.161.851.0 (2026-12-29).
+#[test]
+fn a_model_file_made_into_a_pbix_or_a_project_says_its_data_source_version() {
+    let key = "defaultPowerBIDataSourceVersion";
+    let dir = TempDir::new("fresh-version");
+    let bim = dir.join("version.bim");
+    let mut model = bim_with_empty_lists();
+    for (said, wanted) in [
+        (None, "powerBI_V3"),
+        (Some("powerBI_V1"), "powerBI_V3"),
+        (Some("powerBI_V2"), "powerBI_V2"),
+    ] {
+        if let Some(v) = said {
+            model["model"][key] = json!(v);
+        }
+        std::fs::write(&bim, model.to_string()).unwrap();
+        for (to, format) in [
+            ("v.pbix", "pbix"),
+            ("v.pbit", "pbit"),
+            ("tmdl/v.pbip", "pbip-tmdl"),
+            ("tmsl/v.pbip", "pbip-tmsl"),
+        ] {
+            let to = dir.join(to);
+            let mut s = Session::new();
+            run(&mut s, "file.open", json!({"path": bim}));
+            let out = run(
+                &mut s,
+                "file.save_as",
+                json!({"path": to, "format": format, "overwrite": true}),
+            );
+            let warned = out["warnings"].to_string().contains(key);
+            assert_eq!(warned, wanted == "powerBI_V3", "{said:?} {format}: {out}");
+            let mut again = Session::new();
+            run(&mut again, "file.open", json!({"path": to}));
+            assert_eq!(
+                again.model.as_ref().unwrap().extra[key],
+                wanted,
+                "{said:?} {format}"
+            );
+        }
+        std::fs::remove_dir_all(dir.join("tmdl")).unwrap();
+        std::fs::remove_dir_all(dir.join("tmsl")).unwrap();
+    }
+}

@@ -10,7 +10,7 @@ use super::same_tests::{
 };
 use super::storage::cells::members::members_hits;
 use super::storage::cells::over::over_hits;
-use super::storage::cells::percell::per_cell_hits;
+use super::storage::cells::percell::{alone_hits, per_cell_hits};
 use super::storage_fuzz::Rng;
 
 /// Sales of 40 products under 6 categories over 90 days, some without a product or a quantity.
@@ -57,6 +57,7 @@ fn shop() -> Few {
 /// Each shape by few and by many cells, with a total, and alone: the members are never listed.
 #[test]
 fn the_members_of_each_cell_are_folded_from_one_scan() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = session(&shop().0);
     let before = per_cell_hits();
     for m in [
@@ -106,6 +107,102 @@ fn the_members_of_each_cell_are_folded_from_one_scan() {
     assert!(after.1 > before.1 && after.0 - before.0 > after.1 - before.1);
 }
 
+/// Members with a row each are the rows, whatever the iterator asks of them, under a filter or not; a
+/// value that comes back, or a row without one, makes them members again.
+#[test]
+fn members_with_a_row_each_are_read_as_rows() {
+    let _evaluator = crate::preview::by_evaluator();
+    let mut rows = 0;
+    for (each, twice) in [
+        (true, None),
+        (false, Some(text("t0"))),
+        (false, Some(CellValue::Null)),
+    ] {
+        let mut shop = shop();
+        let tags = shop.cells("Sales", "Tag");
+        for (i, v) in tags.iter_mut().enumerate() {
+            *v = text(format!("t{i}"));
+        }
+        if let (Some(v), Some(last)) = (twice, tags.last_mut()) {
+            *last = v;
+        }
+        let mut s = session(&shop.0);
+        for m in [
+            "AVERAGEX(VALUES(Sales[Tag]), [Amt])",
+            "AVERAGEX(VALUES(Sales[Tag]), [Units])",
+            "AVERAGEX(VALUES(Sales[Tag]), [Mass])",
+            "MINX(DISTINCT(Sales[Tag]), [Units])",
+            "SUMX(VALUES(Sales[Tag]), CALCULATE(AVERAGE(Sales[Qty])))",
+            "COUNTX(VALUES(Sales[Tag]), [Lines])",
+            "COUNTROWS(FILTER(VALUES(Sales[Tag]), [Units] > 20))",
+            "SUMX(FILTER(VALUES(Sales[Tag]), 5 < [Amt] && [Amt] <= 60), [Amt])",
+            "MAXX(CROSSJOIN(VALUES(Prod[Name]), VALUES(Sales[Tag])), [Amt])",
+            "MAXX(VALUES(Prod[Name]), AVERAGEX(VALUES(Sales[Tag]), [Amt]))",
+        ] {
+            for by in [
+                "SUMMARIZECOLUMNS(Cal[Month], \"v\", #)",
+                "SUMMARIZECOLUMNS(Cal[Month], TREATAS({\"C1\", \"C2\"}, Cat[Name]), \"v\", #)",
+                "ROW(\"v\", #)",
+            ] {
+                let q = format!("EVALUATE {}", by.replace('#', m));
+                let before = (alone_hits(), members_hits());
+                let all = all_answers(&mut s, &q);
+                let (_, want) = &all[0];
+                assert!(want.is_ok(), "{q}: {want:?}");
+                for (way, got) in &all {
+                    assert!(
+                        agree(want, got, false, 1e3),
+                        "{way} {q}\n{:?}",
+                        apart(want, got, 1e3)
+                    );
+                }
+                // (an average of a sum may be told from two totals of the cell instead)
+                let (alone, told) = (alone_hits() > before.0, members_hits() > before.1);
+                assert!(if each { alone || told } else { !alone }, "{q}");
+                rows += usize::from(alone);
+            }
+        }
+    }
+    assert!(rows >= 20, "{rows}");
+}
+
+/// Decimal values that add up past the whole numbers a double holds are added in the folds all the same, whether
+/// a member has a row or several; whole numbers as large are left to the evaluator, which adds them as such.
+#[test]
+fn large_decimal_values_of_members_are_folded() {
+    let _evaluator = crate::preview::by_evaluator();
+    for own in [true, false] {
+        let mut shop = shop();
+        for (i, v) in shop.cells("Sales", "Weight").iter_mut().enumerate() {
+            *v = CellValue::Real((i % 11) as f64 * 1.1e15 + 0.5);
+        }
+        if own {
+            for (i, v) in shop.cells("Sales", "Tag").iter_mut().enumerate() {
+                *v = text(format!("t{i}"));
+            }
+        }
+        let mut s = session(&shop.0);
+        for f in ["AVERAGEX", "SUMX"] {
+            for by in [
+                "SUMMARIZECOLUMNS(Cal[Month], \"v\", #)",
+                "SUMMARIZECOLUMNS(Cat[Name], \"v\", #)",
+            ] {
+                let q = format!(
+                    "EVALUATE {}",
+                    by.replace('#', &format!("{f}(VALUES(Sales[Tag]), [Mass])"))
+                );
+                let before = per_cell_hits().0;
+                let all = all_answers(&mut s, &q);
+                assert!(all[0].1.is_ok(), "{q}: {:?}", all[0].1);
+                for (way, got) in &all {
+                    assert!(agree(&all[0].1, got, false, 1e18), "{way} {q}");
+                }
+                assert!(per_cell_hits().0 > before, "{q}");
+            }
+        }
+    }
+}
+
 /// What a member without a value, or one the row's own filter reaches, would add.
 #[test]
 fn members_that_only_their_list_tells_are_left_to_it() {
@@ -137,6 +234,7 @@ fn members_that_only_their_list_tells_are_left_to_it() {
 /// The members' names beside their values, in their order and in that of a measure.
 #[test]
 fn the_members_of_each_cell_are_joined_at_once() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = session(&shop().0);
     for m in [
         "CONCATENATEX(VALUES(Prod[Name]), Prod[Name] & \": \" & [Units], \", \", [Units], DESC, Prod[Name], ASC)",
@@ -206,6 +304,7 @@ fn nested(e: &str) -> bool {
 
 #[test]
 fn folded_members_answer_as_the_general_evaluator() {
+    let _evaluator = crate::preview::by_evaluator();
     let cases = var("BICRAFT_FUZZ_CASES", 240);
     let start = var("BICRAFT_FUZZ_SEED", 0x7E11_0001);
     let before = per_cell_hits();

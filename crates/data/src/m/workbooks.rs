@@ -35,6 +35,47 @@ pub(crate) enum Wrong {
 const LAST_ROW: u32 = 1_048_575;
 const LAST_COL: u32 = 16_383;
 
+/// The text of an `.xlsx` part whose characters may be written `_x0041_` by their UTF-16 code (`ST_Xstring`,
+/// ECMA-376 Part 1, §22.9.2.19): carriage returns above all, and `_x005F_` for an underscore that
+/// would start such a form.
+pub(crate) fn characters(s: &str) -> Cow<'_, str> {
+    // the code of the form that `s` starts with
+    let code = |s: &str| {
+        let hex = s.strip_prefix("_x")?.get(..5)?.strip_suffix('_')?;
+        let digits = hex.bytes().all(|b| b.is_ascii_hexdigit());
+        digits.then(|| u16::from_str_radix(hex, 16).ok())?
+    };
+    let Some(first) = s
+        .match_indices("_x")
+        .map(|(i, _)| i)
+        .find(|i| s.get(*i..).and_then(code).is_some())
+    else {
+        return Cow::Borrowed(s);
+    };
+    let (start, mut rest) = s.split_at(first);
+    let mut out = start.to_string();
+    while let Some(at) = rest.find("_x") {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        // two codes in a row make one character past U+FFFF
+        let one = code(from);
+        let two = from.get(7..).and_then(code);
+        let read = |units: &[u16]| char::decode_utf16(units.iter().copied()).next()?.ok();
+        let (c, used) = match (one, two) {
+            (Some(a), Some(b)) if a & 0xFC00 == 0xD800 => (read(&[a, b]), 14),
+            (Some(a), _) => (read(&[a]), 7),
+            (None, _) => (None, 1),
+        };
+        match c {
+            Some(c) => out.push(c),
+            None => out.push('_'),
+        }
+        rest = from.get(if c.is_some() { used } else { 1 }..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 /// What every item of a workbook reads.
 #[derive(Default)]
 pub(crate) struct Globals {

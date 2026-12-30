@@ -162,6 +162,8 @@ fn first_last_and_top_values_are_those_of_a_sort_by_comparisons() {
         let stored = |mut codes: Vec<u32>| {
             codes.retain(|c| !matches!(cell(*c), CellValue::Null));
             codes.sort_by(|a, b| compare(lang, &Out::Cell(cell(*a)), &Out::Cell(cell(*b))));
+            // (NaN is the greatest for `MIN` and `MAX`: Power BI Desktop 2.161.851.0, 2026-12-29)
+            codes.sort_by_key(|c| matches!(cell(*c), CellValue::Real(x) if x.is_nan()));
             codes
         };
         let dax = |mut codes: Vec<u32>| {
@@ -280,6 +282,7 @@ fn values_given_by_turns_are_those_of_a_whole_sort() {
 
 #[test]
 fn the_first_keys_are_those_of_a_whole_sort_with_their_ties() {
+    let (mut left, mut all) = (0usize, 0usize);
     let mut cut = 0;
     for case in 0..400u64 {
         let seed = splitmix(case);
@@ -317,7 +320,19 @@ fn the_first_keys_are_those_of_a_whole_sort_with_their_ties() {
         let end = key(order[take - 1]);
         let want: Vec<usize> = (0..n).filter(|i| key(*i) <= end).collect();
         assert_eq!(got, want, "case {case}: the first {take} of {n}");
+        // (most positions told to come after another without their key)
+        let made = std::sync::atomic::AtomicUsize::new(0);
+        let counted = |i: usize| {
+            made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            key(i)
+        };
+        let after = |i: usize, last: &u64| key(i) > *last;
+        let got = sort::first_by(n, take, take * 4, (counted, u64::cmp), (key, after));
+        assert_eq!(got, Some(want), "case {case}: the first {take} of {n}");
+        left += n.saturating_sub(made.into_inner());
+        all += n;
     }
+    assert!(left > all / 4, "{left} keys of {all} not made");
     assert!(cut > 50, "{cut} cases cut short");
 }
 

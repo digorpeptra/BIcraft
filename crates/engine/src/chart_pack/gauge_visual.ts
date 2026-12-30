@@ -7,17 +7,18 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, ownFormatsOf, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
-import { Hit, Out } from "./kit";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, ownFormatsOf, roleColumn, rowsOf, styleOptions, tipLine, tooltipColumns, tooltipLines } from "./base";
+import { Hit, Out, turnedInput } from "./kit";
 import { Look, minimal } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
-import { fmtNum, layoutGauge, pctText, signed } from "./gauge";
+import { GaugeOut, fmtNum, layoutGauge, turnGauge, pctText, signed } from "./gauge";
 import { objectValue, rowFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Slice, card, color, colorMeasure, colorRule, group, number, toggle } from "./runtime/formatting";
 import { fillsOfView } from "./runtime/fills";
 import { MAX_ROWS } from "./runtime/cuts";
 import { langOf, word } from "./runtime/strings";
+import { ItemScroll, ScrollPoint } from "./runtime/scroll";
 import { TooltipItem } from "./runtime/tooltips";
 
 const ROLES = ["trend", "value", "target", "min", "max", "threshold1", "threshold2", "threshold3", "previous", "multiples"];
@@ -85,9 +86,11 @@ function choice(dv: any, object: string, property: string, items: { value: strin
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
     private tips: RoleColumn[] = [];
+    private readonly scroll: ItemScroll;
 
     constructor(options: VisualConstructorOptions) {
         super(options, "bicraft-gauge");
+        this.scroll = new ItemScroll(this.root, this.locale, () => this.draw());
     }
 
     protected measureRole(): string | null {
@@ -107,6 +110,8 @@ export class Visual extends PackVisual implements IVisual {
         this.tips = tooltipColumns(dv);
         return {
             rows: rowsOf(this.cols),
+            // the first small multiple in view, as the reader scrolled
+            $first: this.scroll.first,
             formats: formatsOf(this.cols),
             own: ownFormatsOf(this.cols),
             // the colours a measure sets row by row (the format pane's fx), with a trend or multiples
@@ -152,6 +157,25 @@ export class Visual extends PackVisual implements IVisual {
 
     protected layout(input: any, w: number, h: number): Out {
         return layoutGauge(input, w, h);
+    }
+
+    protected turn(input: any, out: Out): Out {
+        return turnGauge(input, out, this.w);
+    }
+
+    protected wired(svg: Element, out: Out, drawn: (Element | null)[]): void {
+        const points: ScrollPoint[] = [];
+        // (a gauge's value is a point twice: its mark and its number)
+        const times: { [key: string]: number } = {};
+        for (const hit of out.hits) {
+            const el = drawn[hit.prim];
+            if (el) {
+                const key = `${hit.part} ${hit.row}`;
+                times[key] = (times[key] || 0) + 1;
+                points.push({ key: `${key} ${times[key]}`, el });
+            }
+        }
+        this.scroll.show(svg, (out as GaugeOut).scroll, points, turnedInput({ options: styleOptions(this.dataView), locale: this.locale }));
     }
 
     protected point(hit: Hit): Point | null {

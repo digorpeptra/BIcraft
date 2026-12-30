@@ -22,15 +22,21 @@
 //! - **Background pool**: a thread marked by [`set_background`] (the aggregation build's) runs
 //!   its tasks on a small pool of its own, so a background job never queues work in front of a
 //!   query's.
+//! - **No waiting under a lock**: a value made once ([`Once`]) by a task of a loop is made without the
+//!   workers ([`alone`]). They may all wait for it, and the loop that makes it would wait for them.
 //! - A task that panics is caught: the loop reports a failure (`false` / `None`) and the panic
 //!   goes no further. The pool's threads never die of it.
+//! - **Stopped from outside**: the loops started under a [`Stop`] end when it says so, after the task each
+//!   thread is in ([`stoppable`], [`look`]). A loop that is not whole gives nothing to its caller: the stack
+//!   unwinds to [`stoppable`], so that no part of a table is taken for the table, nor kept by anybody.
 //! - When a pool cannot be started (the system refuses threads), the tasks run on scoped threads
 //!   started for the call, as before the pool.
 
-use std::cell::Cell;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use bicraft_env::seams::{Around, Seam, is_drawn};
+use std::cell::{Cell, RefCell};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -42,6 +48,101 @@ thread_local! {
     static LINGERING: Cell<bool> = const { Cell::new(false) };
     /// The loops this worker is inside of.
     static LOOPS: Cell<u32> = const { Cell::new(0) };
+    /// Whether the loops this thread starts stay on it ([`alone`]).
+    static ALONE: Cell<bool> = const { Cell::new(false) };
+    /// What may stop this thread's loops ([`stoppable`]).
+    static STOP: RefCell<Option<Stop>> = const { RefCell::new(None) };
+}
+
+/// Says when the work done under it is to end: its caller left, its time is over.
+#[derive(Clone)]
+pub struct Stop(Arc<Told>);
+
+struct Told {
+    /// It was: whoever looks next need not ask.
+    told: AtomicBool,
+    ask: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Stop {
+    /// Stops once `ask` says so, whichever thread asks; it is asked between any two tasks, so it answers in some
+    /// tens of nanoseconds.
+    pub fn when(ask: impl Fn() -> bool + Send + Sync + 'static) -> Stop {
+        Stop(Arc::new(Told {
+            told: AtomicBool::new(false),
+            ask: Box::new(ask),
+        }))
+    }
+
+    fn is_told(&self) -> bool {
+        if self.0.told.load(Ordering::Relaxed) {
+            return true;
+        }
+        let told = (self.0.ask)();
+        if told {
+            self.0.told.store(true, Ordering::Relaxed);
+        }
+        told
+    }
+}
+
+/// The work was stopped before its end ([`stoppable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stopped;
+
+/// Puts back the [`Stop`] it replaced when dropped.
+struct Under(Option<Stop>);
+
+impl Under {
+    fn enter(stop: Option<Stop>) -> Under {
+        Under(STOP.with(|s| s.replace(stop)))
+    }
+}
+
+impl Drop for Under {
+    fn drop(&mut self) {
+        STOP.with(|s| s.replace(self.0.take()));
+    }
+}
+
+/// `f`, whose loops, and whatever else asks [`look`], end when `stop` says so. What `f` holds then is dropped as
+/// it is: what it leaves to others is to be whole at each loop. Any other panic goes on.
+///
+/// Where a panic ends the process (the browser), nothing stops before its end.
+pub fn stoppable<R>(stop: Stop, f: impl FnOnce() -> R) -> Result<R, Stopped> {
+    if cfg!(not(panic = "unwind")) {
+        return Ok(f());
+    }
+    let made = {
+        let _under = Under::enter(Some(stop));
+        catch_unwind(AssertUnwindSafe(f))
+    };
+    made.or_else(|why| match why.downcast::<Stopped>() {
+        Ok(stopped) => Err(*stopped),
+        Err(other) => resume_unwind(other),
+    })
+}
+
+/// `f` whole, whatever would stop it: for what leaves something half done if it does not end.
+pub fn unstopped<R>(f: impl FnOnce() -> R) -> R {
+    let _under = Under::enter(None);
+    f()
+}
+
+/// What may stop this thread now. (Nothing while it unwinds: what is dropped then ends its own loops.)
+fn stop_now() -> Option<Stop> {
+    STOP.with(|s| s.borrow().clone())
+        .filter(|_| !std::thread::panicking())
+}
+
+/// Ends the work here if it is to stop ([`stoppable`]): for a loop on one thread that takes long, every some
+/// thousands of its steps.
+pub fn look() {
+    let told = STOP.with(|s| s.borrow().as_ref().is_some_and(Stop::is_told));
+    if told && !std::thread::panicking() {
+        // (no message and no hook, as a panic would have)
+        resume_unwind(Box::new(Stopped));
+    }
 }
 
 /// Teams of workers for the loops of queries running at once. Past them a loop runs on its own
@@ -73,7 +174,7 @@ pub fn is_background() -> bool {
 /// parallelism), at most 256.
 pub(crate) fn process_threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
+    *N.once(|| {
         bicraft_env::var("BICRAFT_SCAN_THREADS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -89,6 +190,7 @@ fn build(
     background: Option<usize>,
     team: Option<usize>,
 ) -> Option<rayon_core::ThreadPool> {
+    bicraft_mem::set_workers_give_back(workers_give_back);
     rayon_core::ThreadPoolBuilder::new()
         .num_threads(workers.max(1))
         .thread_name(move |i| format!("bicraft-{name}-{i}"))
@@ -99,6 +201,33 @@ fn build(
         })
         .build()
         .ok()
+}
+
+/// The teams whose workers are to give back what they keep once their loop ends ([`workers_give_back`]).
+static OWING: [AtomicBool; TEAMS] = [const { AtomicBool::new(false) }; TEAMS];
+
+/// Asks every worker to give back to the system what the allocator keeps of what it freed ([`bicraft_mem::give_back`]):
+/// each thread keeps its own, a parked one as long as nothing wakes it (G961). A team at work does it once its loop has
+/// ended. Nobody waits for them.
+fn workers_give_back() {
+    for team in 0..TEAMS {
+        let (Some(held), Some(owing)) = (HELD.get(team), OWING.get(team)) else {
+            continue;
+        };
+        owing.store(true, Ordering::Release);
+        if !held.load(Ordering::Acquire) {
+            pay_back(team);
+        }
+    }
+}
+
+/// Has the workers of `team` give back what they keep, when they were asked to.
+fn pay_back(team: usize) {
+    let owed = OWING.get(team).is_some_and(|o| o.swap(false, Ordering::AcqRel));
+    // (a team that never ran keeps nothing)
+    if let Some(Some(Some(pool))) = POOLS.get(team).filter(|_| owed).map(OnceLock::get) {
+        pool.spawn_broadcast(|_| bicraft_mem::give_back());
+    }
 }
 
 /// A team held by a loop, given back when it ends.
@@ -119,6 +248,9 @@ impl Drop for Hold {
         if let Some(h) = HELD.get(self.0) {
             h.store(false, Ordering::Release);
         }
+        if OWING.get(self.0).is_some_and(|o| o.load(Ordering::Relaxed)) {
+            pay_back(self.0);
+        }
     }
 }
 
@@ -131,9 +263,61 @@ fn helpers(threads: usize, loops: usize) -> usize {
     threads.saturating_sub(1).div_ceil(loops.max(1))
 }
 
+/// Rows read by a loop on one thread: it [`look`]s every some tens of thousands of them.
+#[inline]
+pub fn read(rows: usize) {
+    const EVERY: usize = 1 << 16;
+    thread_local! {
+        static READ: Cell<usize> = const { Cell::new(0) };
+    }
+    let n = READ.with(Cell::get).saturating_add(rows);
+    READ.with(|r| r.set(if n < EVERY { n } else { 0 }));
+    if n >= EVERY {
+        look();
+    }
+}
+
+/// The steps of a loop or of a sort on one thread, some of which [`look`].
+#[derive(Default)]
+pub struct Looks(Cell<u32>);
+
+impl Looks {
+    /// Steps between two looks: some tens of microseconds of the shortest.
+    const EVERY: u32 = 1 << 13;
+
+    /// One more step.
+    #[inline]
+    pub fn step(&self) {
+        let n = self.0.get().wrapping_add(1);
+        self.0.set(n);
+        if n.is_multiple_of(Looks::EVERY) {
+            look();
+        }
+    }
+}
+
+/// A loop on one thread over the rows of a table, or as many things, that [`look`]s as it goes ([`Looks`]).
+pub trait Looking: Iterator + Sized {
+    fn looking(self) -> impl Iterator<Item = Self::Item> {
+        let looks = Looks::default();
+        self.inspect(move |_| looks.step())
+    }
+}
+
+impl<I: Iterator> Looking for I {}
+
+/// Asks every worker there is for `f`, once it has nothing else to do: what each thread keeps for itself
+/// (its allocator's freed memory) it alone can give back. Returns at once.
+pub fn on_each_worker(f: fn()) {
+    let made = POOLS.iter().chain([&BACKGROUND_POOL]).filter_map(OnceLock::get);
+    for pool in made.flatten() {
+        pool.spawn_broadcast(move |_| f());
+    }
+}
+
 /// Runs `task(i)` for every `i` in `0..n`, in parallel: the calling thread runs `task(0)`, then takes
 /// the others by turns with the workers. Returns when all are done; `false` when one of them
-/// panicked.
+/// panicked. Told to stop ([`stoppable`]), it does not return.
 pub fn run(n: usize, task: impl Fn(usize) + Sync) -> bool {
     run_dyn(n, &task)
 }
@@ -142,21 +326,39 @@ pub fn run(n: usize, task: impl Fn(usize) + Sync) -> bool {
 /// again in every crate for each closure given to [`run`], [`map`] and [`each`]. The price is one
 /// indirect call per task, against the microseconds it takes to hand a task to a worker.
 fn run_dyn(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+    let Some(stop) = stop_now() else {
+        return run_whole(n, task);
+    };
+    let made = run_whole(n, &|i| {
+        if !stop.is_told() {
+            // (a worker's own loops stop as well)
+            let _under = Under::enter(Some(stop.clone()));
+            task(i);
+        }
+    });
+    // (some of the tasks may not have run)
+    look();
+    made
+}
+
+fn run_whole(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
     let failed = AtomicBool::new(false);
+    let around = Around::here();
     let one = |i: usize| {
-        if catch_unwind(AssertUnwindSafe(|| task(i))).is_err() {
+        if catch_unwind(AssertUnwindSafe(|| around.run(|| task(i)))).is_err() {
             failed.store(true, Ordering::Relaxed);
         }
     };
     // (counted work is the calling thread's: one thread is then that one alone, `count.rs`)
-    let alone = cfg!(feature = "count-work") && super::configured_threads() <= 1;
+    let counted = cfg!(feature = "count-work") && super::configured_threads() <= 1;
+    let alone = counted || is_alone();
     if n <= 1 || alone {
         (0..n).for_each(one);
         return !failed.load(Ordering::Relaxed);
     }
     if let Some(threads) = BACKGROUND.with(Cell::get) {
         let pool = BACKGROUND_POOL
-            .get_or_init(|| build("bg".into(), threads.saturating_sub(1), Some(threads), None))
+            .once(|| build("bg".into(), threads.saturating_sub(1), Some(threads), None))
             .as_ref();
         by_turns(pool, threads.saturating_sub(1).max(1), n, &one);
     } else {
@@ -170,7 +372,7 @@ fn run_dyn(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
                 let start = || build(format!("scan-{team}"), workers, None, Some(team));
                 let few = helpers(threads, loops);
                 let pool = POOLS.get(team).filter(|_| few > 0);
-                by_turns(pool.and_then(|p| p.get_or_init(start).as_ref()), few, n, &one);
+                by_turns(pool.and_then(|p| p.once(start).as_ref()), few, n, &one);
             }
             None => (0..n).for_each(one),
         }
@@ -233,7 +435,7 @@ fn by_turns(pool: Option<&rayon_core::ThreadPool>, helpers: usize, n: usize, one
         std::thread::scope(|sc| {
             for _ in 0..helpers {
                 // (the threads that start do all the tasks)
-                if std::thread::Builder::new().spawn_scoped(sc, turns).is_err() {
+                if bicraft_env::threads::let_go_in(sc, std::thread::Builder::new(), turns).is_err() {
                     break;
                 }
             }
@@ -290,14 +492,57 @@ fn worth(steps: usize) -> bool {
     if super::configured_threads() <= 1 {
         return false;
     }
+    if is_drawn() {
+        return true;
+    }
     let team = TEAM.with(Cell::get).unwrap_or(0);
     let awake = || AWAKE.get(team).is_some_and(|a| a.load(Ordering::Relaxed) > 0);
     steps >= super::rows_per_thread().saturating_mul(2) || awake()
 }
 
 /// Whether this thread runs a task of a loop, or the background's.
-pub(crate) fn is_inside() -> bool {
+pub fn is_inside() -> bool {
     TEAM.with(Cell::get).is_some() || is_background()
+}
+
+/// Whether the loops this thread starts stay on it ([`alone`]).
+pub(crate) fn is_alone() -> bool {
+    ALONE.with(Cell::get)
+}
+
+/// A cell filled the first time it is read. The one way to fill a [`OnceLock`] by a closure in this crate and the
+/// engine: the `clippy.toml` of each refuses `get_or_init`.
+pub trait Once<T> {
+    /// The value of the cell, made by `make` when there is none. Whoever comes meanwhile waits.
+    ///
+    /// When a task of a loop makes it, those who wait may be all the workers a loop of `make` would wait for, and
+    /// a worker that waits for its loop takes other tasks, which may ask for the same value: the question would
+    /// never end (G863). `make` then runs its loops on this thread ([`alone`]). A thread outside every loop makes
+    /// it with a team of its own, whose workers wait for nothing else.
+    fn once(&self, make: impl FnOnce() -> T) -> &T;
+}
+
+impl<T> Once<T> for OnceLock<T> {
+    fn once(&self, make: impl FnOnce() -> T) -> &T {
+        if let Some(made) = self.get() {
+            return made;
+        }
+        #[allow(clippy::disallowed_methods)]
+        self.get_or_init(|| if is_inside() { alone(make) } else { make() })
+    }
+}
+
+/// `f`, whose loops run on this thread alone: for what is done while other tasks may wait for this one, such as
+/// under a lock they take.
+pub fn alone<R>(f: impl FnOnce() -> R) -> R {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            ALONE.with(|a| a.set(self.0));
+        }
+    }
+    let _before = Before(ALONE.with(|a| a.replace(true)));
+    f()
 }
 
 /// The shortest of a few loops of two empty tasks, in nanoseconds, measured each time: what
@@ -332,7 +577,8 @@ pub fn map<T: Send>(n: usize, task: impl Fn(usize) -> T + Sync) -> Option<Vec<T>
 }
 
 /// Entries of a [`table`] one task makes: some tens of microseconds of work.
-const TABLE_PART: usize = 1 << 14;
+/// Whole words of bits: [`super::Distinct::groups_of_codes`] reads them so.
+const TABLE_PART: Seam = Seam::new("scan::pool::TABLE_PART", 1 << 14).of(64);
 
 /// `f(i)` for every `i` in `0..n`: in parallel when they are many, such as a table over the values
 /// of a column of millions, which takes one thread as long as the scan it is made for takes them
@@ -358,11 +604,11 @@ pub fn filled_and<T: Copy + Default + Send>(
 ) -> Vec<T> {
     let mut out = vec![T::default(); n.saturating_add(more)];
     out.truncate(n);
-    if n >= 2 * TABLE_PART && worth(n) {
-        let parts: Vec<Mutex<&mut [T]>> = out.chunks_mut(TABLE_PART).map(Mutex::new).collect();
+    if n >= 2 * TABLE_PART.get() && worth(n) {
+        let parts: Vec<Mutex<&mut [T]>> = out.chunks_mut(TABLE_PART.get()).map(Mutex::new).collect();
         let done = map(parts.len(), |p| {
             let mut part = parts.get(p)?.lock().ok()?;
-            fill(p.saturating_mul(TABLE_PART), &mut part);
+            fill(p.saturating_mul(TABLE_PART.get()), &mut part);
             Some(())
         });
         drop(parts);
@@ -370,29 +616,31 @@ pub fn filled_and<T: Copy + Default + Send>(
             return out;
         }
     }
-    for (p, part) in out.chunks_mut(TABLE_PART).enumerate() {
-        fill(p.saturating_mul(TABLE_PART), part);
+    for (p, part) in out.chunks_mut(TABLE_PART.get()).enumerate() {
+        look();
+        fill(p.saturating_mul(TABLE_PART.get()), part);
     }
     out
 }
 
 /// Slots folded one after the other below which it takes less than waking a worker.
-const FOLDED: usize = 1 << 15;
+const FOLDED: Seam = Seam::new("scan::pool::FOLDED", 1 << 15);
 /// Slots of a part of [`parts`].
-const PART: usize = 1 << 12;
+const PART: Seam = Seam::new("scan::pool::PART", 1 << 12);
 
 /// `f(from, part)` over the parts of `v`, each of the slots `from..`: in parallel when `times`
 /// passes over them make it long enough. `None`: a task failed.
 pub fn parts<T: Send>(v: &mut [T], times: usize, f: impl Fn(usize, &mut [T]) + Sync) -> Option<()> {
     let steps = v.len().saturating_mul(times);
-    if steps < FOLDED || v.len() <= PART || !worth(steps) {
-        for (i, part) in v.chunks_mut(PART).enumerate() {
-            f(i.saturating_mul(PART), part);
+    if steps < FOLDED.get() || v.len() <= PART.get() || !worth(steps) {
+        for (i, part) in v.chunks_mut(PART.get()).enumerate() {
+            look();
+            f(i.saturating_mul(PART.get()), part);
         }
         return Some(());
     }
-    each(v.chunks_mut(PART).collect(), |i, part| {
-        f(i.saturating_mul(PART), part)
+    each(v.chunks_mut(PART.get()).collect(), |i, part| {
+        f(i.saturating_mul(PART.get()), part)
     })
     .then_some(())
 }
@@ -404,19 +652,20 @@ pub(crate) fn parts_of_two<A: Send, B: Send>(
     times: usize,
     f: impl Fn(usize, (&mut [A], &mut [B])) + Sync,
 ) -> Option<()> {
-    let mut both: Vec<_> = a.chunks_mut(PART).zip(b.chunks_mut(PART)).collect();
-    let steps = both.len().saturating_mul(PART).saturating_mul(times);
-    if steps < FOLDED || both.len() <= 1 || !worth(steps) {
+    let mut both: Vec<_> = a.chunks_mut(PART.get()).zip(b.chunks_mut(PART.get())).collect();
+    let steps = both.len().saturating_mul(PART.get()).saturating_mul(times);
+    if steps < FOLDED.get() || both.len() <= 1 || !worth(steps) {
         for (i, two) in both.drain(..).enumerate() {
-            f(i.saturating_mul(PART), two);
+            look();
+            f(i.saturating_mul(PART.get()), two);
         }
         return Some(());
     }
-    each(both, |i, two| f(i.saturating_mul(PART), two)).then_some(())
+    each(both, |i, two| f(i.saturating_mul(PART.get()), two)).then_some(())
 }
 
 /// Elements joined below which one thread does it.
-const JOINED: usize = 1 << 15;
+const JOINED: Seam = Seam::new("scan::pool::JOINED", 1 << 15).of(2);
 
 /// The elements of `parts` one part after the other, copied on the pool when they are many: the pages
 /// of the new vector, touched for the first time, cost more than the copy.
@@ -427,14 +676,14 @@ pub fn concat<T: Copy + Default + Send + Sync>(parts: &[impl AsRef<[T]> + Sync])
         parts.iter().for_each(|p| out.extend_from_slice(p.as_ref()));
         out
     };
-    if n < JOINED || !worth(n) {
+    if n < JOINED.get() || !worth(n) {
         return serial();
     }
     let mut out = vec![T::default(); n];
     let mut rest = out.as_mut_slice();
     let mut pieces = Vec::new();
     for p in parts {
-        for from in p.as_ref().chunks(JOINED / 2) {
+        for from in p.as_ref().chunks(JOINED.get() / 2) {
             let (to, after) = std::mem::take(&mut rest).split_at_mut(from.len());
             pieces.push((to, from));
             rest = after;
@@ -456,18 +705,21 @@ pub fn joined<T: Copy + Default + Send + Sync>(mut parts: Vec<Vec<T>>) -> Vec<T>
 }
 
 /// Rows of a part of [`fill_rows`].
-const ROWS: usize = 1 << 12;
+const ROWS: Seam = Seam::new("scan::pool::ROWS", 1 << 12);
 
 /// Fills the rows of `width` elements that make `out`, `f(i, row)` the `i`-th: in parallel when they
 /// are many.
 pub fn fill_rows<T: Send>(out: &mut [T], width: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let width = width.max(1);
     let rows = |part: usize, out: &mut [T]| {
-        for (i, row) in (part.saturating_mul(ROWS)..).zip(out.chunks_mut(width)) {
+        for (i, row) in (part.saturating_mul(ROWS.get())..).zip(out.chunks_mut(width)) {
+            if i.is_multiple_of(ROWS.get()) {
+                look();
+            }
             f(i, row);
         }
     };
-    let part = width.saturating_mul(ROWS);
+    let part = width.saturating_mul(ROWS.get());
     if out.len() < part.saturating_mul(2) || !worth(out.len()) {
         rows(0, out);
         return;
@@ -479,18 +731,32 @@ pub fn fill_rows<T: Send>(out: &mut [T], width: usize, f: impl Fn(usize, &mut [T
 }
 
 /// Elements sorted by one task.
-const SORTED: usize = 1 << 14;
+const SORTED: Seam = Seam::new("scan::pool::SORTED", 1 << 14);
+
+/// Bytes [`sort`] takes beside a list of `n` elements while it sorts it.
+pub fn sort_bytes<T>(n: usize) -> usize {
+    if n < 2 * SORTED.get() {
+        return 0;
+    }
+    // (the ranges hold it once more, with some room each)
+    n.saturating_add(n / 4).saturating_mul(std::mem::size_of::<T>())
+}
 
 /// `v` in ascending order, as `sort_unstable` gives it: on the pool when it is long. The elements
 /// are cut by sampled ones into ranges that follow one another, each sorted by one task (a sample
 /// sort).
 pub fn sort<T: Copy + Ord + Send + Sync>(v: &mut Vec<T>) {
     let threads = super::configured_threads();
-    if v.len() < 2 * SORTED || threads <= 1 {
+    // (on one thread too it goes by ranges where something may stop it: between two of them)
+    if v.len() < 2 * SORTED.get() || (threads <= 1 && stop_now().is_none()) {
         v.sort_unstable();
         return;
     }
-    let ranges = v.len().div_ceil(SORTED).min(threads.saturating_mul(8)).min(256);
+    let ranges = v
+        .len()
+        .div_ceil(SORTED.get())
+        .min(threads.saturating_mul(8))
+        .min(256);
     let mut sample: Vec<T> = v
         .iter()
         .step_by((v.len() / (ranges * 16)).max(1))
@@ -502,36 +768,45 @@ pub fn sort<T: Copy + Ord + Send + Sync>(v: &mut Vec<T>) {
     let share = v.len().div_ceil(threads.saturating_mul(4)).max(1);
     let shares: Vec<&[T]> = v.chunks(share).collect();
     let dealt = map(shares.len(), |i| {
-        let mut out: Vec<Vec<T>> = vec![Vec::new(); cuts.len().saturating_add(1)];
-        for x in shares.get(i).copied().unwrap_or(&[]) {
+        let own = shares.get(i).copied().unwrap_or(&[]);
+        let each = own.len() / cuts.len().saturating_add(1);
+        let mut out: Vec<Vec<T>> = Vec::new();
+        out.resize_with(cuts.len().saturating_add(1), || {
+            Vec::with_capacity(each + each / 8)
+        });
+        for x in own {
             if let Some(o) = out.get_mut(cuts.partition_point(|c| c <= x)) {
                 o.push(*x);
             }
         }
         out
     });
-    let done = dealt.and_then(|dealt| {
-        let of = |r: usize| dealt.iter().filter_map(move |d| d.get(r));
-        let mut out = v.clone();
-        let mut rest = out.as_mut_slice();
-        let mut places = Vec::with_capacity(cuts.len().saturating_add(1));
-        for r in 0..=cuts.len() {
-            let n = of(r).map(Vec::len).sum();
-            let (place, after) = std::mem::take(&mut rest).split_at_mut_checked(n)?;
-            places.push(place);
-            rest = after;
+    let Some(dealt) = dealt else {
+        v.sort_unstable();
+        return;
+    };
+    // (back where they were: the ranges hold them all)
+    let of = |r: usize| dealt.iter().filter_map(move |d| d.get(r));
+    let mut rest = v.as_mut_slice();
+    let mut places = Vec::with_capacity(cuts.len().saturating_add(1));
+    for r in 0..=cuts.len() {
+        let n = of(r).map(Vec::len).sum::<usize>().min(rest.len());
+        let (place, after) = std::mem::take(&mut rest).split_at_mut(n);
+        places.push(place);
+        rest = after;
+    }
+    let done = each(places, |r, place| {
+        for (o, x) in place.iter_mut().zip(of(r).flatten()) {
+            *o = *x;
         }
-        each(places, |r, place| {
-            for (o, x) in place.iter_mut().zip(of(r).flatten()) {
-                *o = *x;
-            }
-            place.sort_unstable();
-        })
-        .then_some(out)
+        place.sort_unstable();
     });
-    match done {
-        Some(out) => *v = out,
-        None => v.sort_unstable(),
+    if !done {
+        // a failed worker: all of them again on this thread (never a part)
+        for (o, x) in v.iter_mut().zip(dealt.iter().flatten().flatten()) {
+            *o = *x;
+        }
+        v.sort_unstable();
     }
 }
 

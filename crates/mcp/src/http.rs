@@ -48,6 +48,7 @@ mod paths;
 mod ratelimit;
 mod readview;
 mod reqlog;
+mod rest;
 mod rwgate;
 mod viewer;
 
@@ -571,6 +572,8 @@ pub struct HttpServer {
     /// The thread that writes what readers left in their reports ([`HttpConfig::logins_dir`]).
     kept_watch: Option<JoinHandle<()>>,
     lists_watch: Option<JoinHandle<()>>,
+    /// Gives back the memory that nobody uses any more ([`rest`]).
+    rest_watch: Option<JoinHandle<()>>,
     /// The thread that looks for readers who left.
     departures_watch: Option<JoinHandle<()>>,
     /// The thread that reads the TLS certificate files again when they change
@@ -742,6 +745,13 @@ impl HttpServer {
         } else {
             None
         };
+        let rest_state = Arc::clone(&state);
+        let rest_watch = thread::Builder::new()
+            .name("bicraft-rest".into())
+            .spawn(move || {
+                let mut rest = rest::Rest::default();
+                every_until_stop(&rest_state, rest::EVERY, || rest.look(&rest_state));
+            })?;
         let departures_watch = if state.config.viewer {
             let watch_state = Arc::clone(&state);
             Some(
@@ -843,6 +853,7 @@ impl HttpServer {
             tokens_watch,
             kept_watch,
             lists_watch,
+            rest_watch: Some(rest_watch),
             departures_watch,
             tls_watch,
         })
@@ -934,6 +945,7 @@ impl Drop for HttpServer {
             &self.tokens_watch,
             &self.kept_watch,
             &self.lists_watch,
+            &self.rest_watch,
             &self.departures_watch,
             &self.tls_watch,
         ];
@@ -954,6 +966,9 @@ impl Drop for HttpServer {
             let _ = t.join();
         }
         if let Some(t) = self.kept_watch.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.rest_watch.take() {
             let _ = t.join();
         }
         if let Some(t) = self.lists_watch.take() {
@@ -2256,18 +2271,28 @@ fn call(
     let _author = bicraft_engine::author(Some(if who.is_empty() { "local" } else { who }));
     thread::scope(|_| {
         let watcher = Watcher::start(watch_stream, &cancel, keepalive);
+        // (whoever left waits for nothing, and nobody waits behind them)
+        let left = || cancel.load(Ordering::SeqCst);
+        let waiting = Some(&state.metrics.waiting);
         let session = if shared {
-            SessionGuard::Read(workspace.session.read(Some(&state.metrics.waiting)))
+            workspace
+                .session
+                .read_until(waiting, &left)
+                .map(SessionGuard::Read)
         } else {
             let t = Instant::now();
-            let g = workspace.session.write(Some(&state.metrics.waiting));
+            let g = workspace.session.write_until(waiting, &left);
             state.metrics.write_wait.observe(t.elapsed());
-            SessionGuard::Write(g)
+            g.map(SessionGuard::Write)
+        };
+        let Some(session) = session else {
+            watcher.finish();
+            return;
         };
         let session = guard.insert(session);
         state.metrics.queue_wait.observe(queued_at.elapsed());
-        let _running = ops::Active::enter(&state.metrics.running);
-        let _reading = shared.then(|| ops::Active::enter(&state.metrics.reads));
+        let _running = state.metrics.calling();
+        let _reading = shared.then(|| state.metrics.reading());
         workspace.last_used.store(state.now_ms(), Ordering::SeqCst);
         workspace.warned.store(false, Ordering::SeqCst);
         if !cancel.load(Ordering::SeqCst) {
@@ -2516,7 +2541,7 @@ fn reader_call(
     let mut ran = Duration::ZERO;
     thread::scope(|_| {
         let watcher = Watcher::start(watch_stream, &cancel, keepalive);
-        let _running = ops::Active::enter(&state.metrics.running);
+        let _running = state.metrics.calling();
         let t = Instant::now();
         outcome = Some(reader_exec(state, id, dir, name, args, who, &cancel, view));
         ran = t.elapsed();
@@ -2632,9 +2657,10 @@ fn reader_exec(
                 Err(e) => return Ok((tools::ToolResult::error(e), false)),
             };
             let target = readview::Target::File(spec.clone());
-            let (summary, served) = state.with_read_view(id, dir, &target, false, |s, _| {
-                s.get().execute_shared("model.summary", &json!({}), None)
-            })?;
+            let (summary, served) =
+                state.with_read_view(id, dir, &target, readview::Way::Shared, |s, _| {
+                    s.get().execute_shared("model.summary", &json!({}), None)
+                })?;
             let path = spec.path().to_string();
             match view {
                 // the document view reads this file from now on
@@ -2666,17 +2692,39 @@ fn reader_exec(
             // a read-only call shares the session it reads; one that must run alone (a read with an
             // explicit `cache_abf`) takes it alone
             let exclusive = !tools::runs_shared(name, args);
-            let (r, _) = state.with_read_view(id, dir, &target, exclusive, |s, _| match s {
-                readview::ViewSession::Shared(s) => {
-                    tools::call_tool_shared(s, name, args, tools::Role::Reader, Some(Arc::clone(cancel)))
+            let run = |way: readview::Way<'_>| {
+                state.with_read_view(id, dir, &target, way, |s, _| match s {
+                    readview::ViewSession::Shared(s) => {
+                        tools::call_tool_shared(s, name, args, tools::Role::Reader, Some(Arc::clone(cancel)))
+                    }
+                    readview::ViewSession::Alone(s) => {
+                        s.set_cancel(Some(Arc::clone(cancel)));
+                        let r = tools::call_tool_role(s, name, args, tools::Role::Reader);
+                        s.set_cancel(None);
+                        r
+                    }
+                })
+            };
+            let (r, _) = if exclusive {
+                run(readview::Way::Alone)?
+            } else {
+                // an editor's command never waits for a reader's long question: it is asked again on
+                // the saved copy, once
+                let wanted = rwgate::GiveWay::default();
+                let first = {
+                    let _stop = bicraft_engine::stop_with(Arc::clone(&wanted));
+                    run(readview::Way::Yielding(&wanted))?
+                };
+                if wanted.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+                    // (no copy to be had: beside the others again, however long it takes)
+                    match run(readview::Way::Aside) {
+                        Err(readview::ViewError::Busy(_)) => run(readview::Way::Shared)?,
+                        asked_again => asked_again?,
+                    }
+                } else {
+                    first
                 }
-                readview::ViewSession::Alone(s) => {
-                    s.set_cancel(Some(Arc::clone(cancel)));
-                    let r = tools::call_tool_role(s, name, args, tools::Role::Reader);
-                    s.set_cancel(None);
-                    r
-                }
-            })?;
+            };
             // the roles hide the model's formulas and the report's hidden filters: so does this
             let (mut result, refused) = r;
             if restricted && tools::reads_records(name, args) {
@@ -2702,9 +2750,10 @@ impl Watcher {
         let finished = Arc::new(Mutex::new(false));
         let (f, c) = (Arc::clone(&finished), Arc::clone(cancel));
         // without a thread (none left), the call still runs; it cannot be cancelled
-        let _ = thread::Builder::new()
-            .name("bicraft-watch".into())
-            .spawn(move || watch(stream, &c, &f, keepalive));
+        let _ =
+            bicraft_env::threads::let_go(thread::Builder::new().name("bicraft-watch".into()), move || {
+                watch(stream, &c, &f, keepalive)
+            });
         Watcher { finished }
     }
 

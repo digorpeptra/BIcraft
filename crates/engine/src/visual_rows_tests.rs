@@ -627,6 +627,17 @@ fn windows_read_an_axis_expanded_two_levels_past_the_snapshots() {
         json!([{"role": "Category", "field": "Big[S]"}, {"role": "Category", "field": "Big[K]"},
                {"role": "Y", "field": "Sum(Big[N])"}]),
     );
+    // both levels shown, as Expand all down one level marks them
+    let pages = &mut s.report.as_mut().unwrap().pages;
+    let v = pages.iter_mut().flat_map(|p| &mut p.visuals).next().unwrap();
+    let mut query = bicraft_report::query::effective(v).unwrap();
+    for p in query["queryState"]["Category"]["projections"]
+        .as_array_mut()
+        .unwrap()
+    {
+        p["active"] = json!(true);
+    }
+    v.visual_extra.insert("query".into(), query);
     let snap = snapshot_data_of(&s, "c");
     assert_eq!(snap["truncated"], true, "{}", snap["truncated"]);
     let mut pairs: Vec<String> = Vec::new();
@@ -1742,6 +1753,21 @@ fn related_session(n: usize, fields: Value, filter: Option<Value>) -> Session {
     s
 }
 
+#[test]
+fn the_values_of_a_sorted_continuous_axis_are_not_looked_up() {
+    // G1090: a million values of an axis were each hashed to be told apart, though they come sorted
+    use crate::preview::columns::LOOKED_UP;
+    for cat in ["Series[D]", "Series[C]"] {
+        let mut s = series_session(5_000, cat);
+        LOOKED_UP.with(|n| n.set(0));
+        let w = chart_window(&mut s, 0)["categories"].clone();
+        assert_eq!(w["sampled"], 5_000, "{cat}: {w}");
+        // (the legend's three values are)
+        let looked_up = LOOKED_UP.with(std::cell::Cell::get);
+        assert!(looked_up < 100, "{cat}: {looked_up} values looked up");
+    }
+}
+
 /// Sorts chart `c` by its field of role `role`, descending or not (its `sortDefinition`).
 fn sort_chart_by(s: &mut Session, role: &str, desc: bool) {
     let Some(v) = s
@@ -1784,6 +1810,7 @@ fn by_codes_and_by_rows(s: &mut Session) -> (Value, Value, Value) {
 
 #[test]
 fn a_continuous_axis_reduced_from_its_codes_draws_the_points_of_the_evaluated_rows() {
+    let _evaluator = crate::preview::by_evaluator();
     // G212: the points of a line over a continuous axis chosen straight from the column store's
     // codes are those chosen from the evaluated rows: series of a legend and of several values,
     // blanks, ties, a spike, over number and date axes, the axis on the chart's table or reached

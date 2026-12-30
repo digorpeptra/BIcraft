@@ -435,3 +435,87 @@ fn serve_survives_a_closed_stderr() {
     };
     assert_eq!(status.code(), Some(0), "{status:?}");
 }
+
+/// Runs a tool on workspace ws1; the raw response.
+#[cfg(target_os = "linux")]
+fn tool(addr: &str, name: &str, args: &Value) -> String {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": name, "arguments": args, "_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}}}})
+    .to_string();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    write!(
+        s,
+        "POST /w/ws1/mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\n\
+         Mcp-Method: tools/call\r\nMcp-Name: {name}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw);
+    raw
+}
+
+/// What several questions at once took goes back to the system once nobody asks any more (G1067), not
+/// only to the allocator: a container is counted for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_nobody_asks_gives_its_memory_back() {
+    let dir = TempDir::new("cli-serve-memory");
+    std::fs::create_dir_all(dir.path().join("ws1")).unwrap();
+    let (child, addr, _) = spawn_serve(&["--listen", "127.0.0.1:0"], dir.path());
+    let status = format!("/proc/{}/status", child.0.id());
+    let held = || -> u64 {
+        let text = std::fs::read_to_string(&status).unwrap();
+        let line = text.lines().find_map(|l| l.strip_prefix("VmRSS:")).unwrap();
+        line.trim().trim_end_matches("kB").trim().parse().unwrap()
+    };
+    let new = json!({"command": "model.new", "params": {"name": "m"}});
+    assert!(tool(&addr, "run_command", &new).contains("200 OK"));
+    let ask = |i: usize| {
+        let q = format!(
+            "EVALUATE TOPN(1, ADDCOLUMNS(GENERATESERIES(1, 400000), \"t\", \"a text of {i} \" & [Value]), [t])"
+        );
+        let r = tool(&addr, "evaluate_dax_query", &json!({"query": q}));
+        assert!(r.contains("a text of"), "{r}");
+    };
+    ask(9);
+    std::thread::sleep(Duration::from_secs(3));
+    let before = held();
+    let asking = std::sync::atomic::AtomicBool::new(true);
+    let most = std::thread::scope(|sc| {
+        let watch = sc.spawn(|| {
+            let mut most = 0;
+            while asking.load(std::sync::atomic::Ordering::Relaxed) {
+                most = most.max(held());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            most
+        });
+        let askers: Vec<_> = (0..4)
+            .map(|i| sc.spawn(move || (0..3).for_each(|_| ask(i))))
+            .collect();
+        for a in askers {
+            a.join().unwrap();
+        }
+        asking.store(false, std::sync::atomic::Ordering::Relaxed);
+        watch.join().unwrap()
+    });
+    let taken = most.saturating_sub(before);
+    assert!(
+        taken > 50_000,
+        "the questions took {taken} kB: too little to tell"
+    );
+    let since = std::time::Instant::now();
+    while held().saturating_sub(before) > taken / 4 {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "{before} kB before, {most} at most, {} left",
+            held()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

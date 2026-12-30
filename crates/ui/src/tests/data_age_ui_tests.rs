@@ -28,6 +28,11 @@ fn opened(dir: &TempDir, feed: &str) -> Harness<'static, App> {
     s.execute("source.load", &load).unwrap();
     let pbip = dir.join("Shop.pbip");
     s.execute("file.save_as", &json!({"path": pbip})).unwrap();
+    opened_at(&pbip)
+}
+
+/// The project `pbip` open in a window.
+fn opened_at(pbip: &Path) -> Harness<'static, App> {
     let shell = engine_shell_for(Caps::DESKTOP, |o| {
         let mut s = Session::new();
         if let Origin::Local { path, .. } = o {
@@ -36,7 +41,7 @@ fn opened(dir: &TempDir, feed: &str) -> Harness<'static, App> {
         s
     });
     let mut app = App::new("en-US", shell).with_sync_render();
-    app.open_path(Path::new(&pbip));
+    app.open_path(pbip);
     let mut h = harness(app, (1400.0, 1000.0));
     steps(&mut h, 10);
     h
@@ -105,4 +110,44 @@ fn a_refused_refresh_asks_and_cancel_leaves_everything_as_it_was() {
     steps(&mut h, 4);
     assert!(!h.state().cmd.data_age.open && h.state().cmd.result.is_none());
     assert_eq!(srv.seen().len(), asked);
+}
+
+/// Desktop's rows of a table whose query is another now, over a source nobody allowed: they are shown, and the
+/// status bar says that they are out of date until the refresh (gap G706).
+#[test]
+fn rows_older_than_the_model_are_said_until_the_refresh() {
+    let srv = bicraft_webdata::fake::start_shop().unwrap();
+    let dir = TempDir::new("ui-data-age-older");
+    drop(opened(&dir, &srv.url("/odata/")));
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap();
+    // a project with a `cache.abf`, as Desktop saves one
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": dir.join("Shop.pbip")}));
+    run(&mut s, "model.refresh", json!({"allow_connectors": ["odata"]}));
+    let pbix = dir.join("Shop.pbix");
+    run(&mut s, "file.save_as", json!({"path": pbix}));
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": pbix}));
+    let project = dir.join("older/Shop.pbip");
+    run(&mut s, "file.save_as", json!({"path": project}));
+    let mut h = opened_at(&project);
+    assert_eq!(said(&h), "", "Desktop's rows are the model's");
+    // the step a colleague added, without its rows
+    let table = dir.join("older/Shop.SemanticModel/definition/tables/Products.tmdl");
+    let text = std::fs::read_to_string(&table).unwrap();
+    let edited = text.replace("in Kept", ", Same = Kept in Same");
+    assert_ne!(text, edited);
+    std::fs::write(&table, edited).unwrap();
+    drop(h);
+    h = opened_at(&project);
+    assert_eq!(said(&h), "Data out of date");
+    h.get_by_label("Data out of date").click();
+    steps(&mut h, 4);
+    assert!(
+        h.query_by_label_contains("Products: its query changed since")
+            .is_some()
+    );
+    h.get_by_label("Allow and refresh").click();
+    steps(&mut h, 8);
+    assert!(said(&h).starts_with("Data read 20"), "{}", said(&h));
 }

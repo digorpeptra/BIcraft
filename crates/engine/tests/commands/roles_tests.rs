@@ -116,6 +116,7 @@ const READ_UNLESS: &[(&str, &[&str])] = &[
     ("query.diagnose", &["allow_connectors"]),
     ("query.profile", &["allow_connectors"]),
     ("query.column_from_examples", &["allow_connectors"]),
+    ("query.combine_files", &["allow_connectors"]),
     ("query.check", &["allow_connectors"]),
     ("query.step_diff", &["allow_connectors"]),
     ("query.expand_columns", &["allow_connectors"]),
@@ -182,6 +183,8 @@ const MUTATING: &[&str] = &[
     "dax.set_queries",
     // opens connections to the sources for the session (DirectQuery): editors only
     "view.set_direct_query",
+    // this user's own setting and files, which a server refuses to all
+    "view.kept",
 ];
 
 fn expected(id: &str) -> Option<Effect> {

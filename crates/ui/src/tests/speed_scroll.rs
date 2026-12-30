@@ -71,7 +71,7 @@ fn large_pages() -> Vec<(&'static str, &'static str, Value)> {
 
 /// The report: a page per [`large_pages`] visual (named after its page, `S1`…), then `S6` with
 /// 20 visuals, two of each of [`page_visuals`].
-fn session(rows: usize) -> Session {
+pub(super) fn session(rows: usize) -> Session {
     let mut s = model(rows, true);
     let first = s.report.as_ref().unwrap().pages[0].name.clone();
     s.execute("page.rename", &json!({"page": first, "display_name": "S1"}))
@@ -119,7 +119,7 @@ fn session(rows: usize) -> Session {
 
 /// The `scroll_view` region of `visual` on the page image shown, and where its bar is (report
 /// pixels).
-fn scroll_view(a: &App, visual: &str) -> Option<(Value, egui::Rect)> {
+pub(super) fn scroll_view(a: &App, visual: &str) -> Option<(Value, egui::Rect)> {
     let (_, Ok(img)) = a.shown.as_ref()? else {
         return None;
     };
@@ -158,7 +158,7 @@ fn items(a: &App, visual: &str) -> Vec<Value> {
 }
 
 /// Whether the image shows the scroll position the app holds, its items on screen.
-fn caught_up(a: &App, visual: &str) -> bool {
+pub(super) fn caught_up(a: &App, visual: &str) -> bool {
     scroll_view(a, visual)
         .is_some_and(|(m, _)| number(&m, "first") == a.scroll.get(visual).copied().unwrap_or(0))
         && a.calls_pending() == 0

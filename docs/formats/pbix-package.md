@@ -391,6 +391,12 @@ was read from; the engine's `file.save` / `file.save_as` use it. Recipe:
 - The new files are let go of as they are written: `recompress_datamodel` says the place before which it will read nothing
   again (`NewBackup::Once`), a window before the first chunk not appended yet, and `Backup::written_before` frees what
   ends there. A `.pbix` made from scratch is written to its temporary file and read back from it, its part left there.
+- Large files wait on the disk (2026-12-28, G438, `bicraft_env::aside`): past the first 128 MiB of a write, the files of a column go to a
+  temporary file in `BICRAFT_SPILL_DIR` (else the system's temporary folder) once they are read back and compared, those of its dictionary and
+  its hash index as they are made; the new part does past an eighth of the memory limit, as it is compressed, and the package is written from there. The file has
+  no name on Unix as soon as it is made, and Windows deletes it when it closes: nothing stays of it when the process is killed. Every 64 KiB read
+  from it are compared with their CRC-32. A disk that takes no more leaves the rest in memory, as before; one too full for the package beside
+  the part takes the part back into memory, if there is room, and writes again. The bytes written are the same.
 - A part left in its file is read there; its CRC-32 is checked before anything made of it is written.
 - A bare ABF, or a part the fast decoder does not read, is decompressed whole as before, and the new one compressed whole.
 

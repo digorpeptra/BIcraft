@@ -73,11 +73,17 @@ fn every_pair_gives_its_sum_to_its_cell_once() {
         for filtered in [false, true] {
             let mut sums: BTreeMap<(u32, u32), (i64, u64)> = BTreeMap::new();
             let mut counts = sums.clone();
+            let mut ends = [sums.clone(), sums.clone()];
             for i in (0..n).filter(|i| !filtered || keep[*i]) {
                 counts.entry((a[i], b[i])).or_default().1 += 1;
                 if v[i] != 0 {
                     let s = sums.entry((a[i], b[i])).or_default();
                     *s = (s.0 + values[v[i] as usize], s.1 + 1);
+                    for (of, greatest) in ends.iter_mut().zip([false, true]) {
+                        let x = values[v[i] as usize];
+                        let e = of.entry((a[i], b[i])).or_insert((x, 0));
+                        *e = (if greatest { e.0.max(x) } else { e.0.min(x) }, e.1 + 1);
+                    }
                 }
             }
             let folded = |of: &BTreeMap<(u32, u32), (i64, u64)>| {
@@ -127,7 +133,67 @@ fn every_pair_gives_its_sum_to_its_cell_once() {
                     )
                     .unwrap();
                 assert_eq!(joined(got), folded(&sums), "seed {seed}, doubles");
+                for (want, greatest) in ends.iter().zip([false, true]) {
+                    let got = by.ends(whole, greatest, Cells::new, meet).unwrap();
+                    assert_eq!(joined(got), folded(want), "seed {seed}, greatest {greatest}");
+                    let got = by.real_ends(col, &reals, greatest, Cells::new, real).unwrap();
+                    assert_eq!(
+                        joined(got),
+                        folded(want),
+                        "seed {seed}, greatest double {greatest}"
+                    );
+                }
             }
+        }
+    }
+}
+
+/// With a member of its own for each row, [`Alone`] gives the cells what [`Members`] does.
+#[test]
+fn rows_with_a_member_each_are_met_as_the_pairs_are() {
+    for (seed, n, cells) in [(1, 0, 3), (2, 1, 1), (3, 5_000, 7), (4, 300_000, 400)] {
+        let (a, v) = (codes(seed, n, cells, false), codes(seed + 900, n, 50, false));
+        let own: Vec<u32> = (0..n as u32).rev().collect();
+        let keep: Vec<bool> = (0..n as u64).map(|i| splitmix(i ^ seed) % 5 > 1).collect();
+        let values: Vec<i64> = (0..50).map(|k| if k == 0 { NONE } else { k * k - 400 }).collect();
+        let reals: Vec<f64> = (0..50)
+            .map(|k| if k == 0 { f64::NAN } else { f64::from(k) - 9.0 })
+            .collect();
+        let grid = Grid::of(reals.iter().copied().filter(|x| !x.is_nan())).unwrap();
+        let pv = pack_rle(&v, 7_000);
+        let of: Vec<i64> = pv.lut().iter().map(|c| values[*c as usize]).collect();
+        for filtered in [false, true] {
+            let sel = Selection {
+                rows: n,
+                masks: if filtered { vec![&keep] } else { Vec::new() },
+                ..Selection::default()
+            };
+            let key = || vec![part(&a, cells as usize)];
+            let pairs = Members::new(&sel, key(), vec![part(&own, n.max(1))], n).unwrap();
+            let alone = Alone::new(&sel, key()).unwrap();
+            for how in [
+                MemberValues::Rows,
+                MemberValues::Affine {
+                    col: &pv,
+                    first: 3,
+                    base: -7,
+                    step: 5,
+                },
+                MemberValues::Whole {
+                    col: Col::Packed(&pv),
+                    values: &of,
+                },
+            ] {
+                let want = joined(pairs.whole(how, Cells::new, meet).unwrap());
+                let got = joined(alone.whole(how, Cells::new, meet).unwrap());
+                assert_eq!(got, want, "seed {seed}, filtered {filtered}, {how:?}");
+                assert!(n < 2 || !want.is_empty());
+            }
+            let real = |all: &mut Cells, c: usize, x: f64, k: u64| meet(all, c, x as i64, k);
+            let col = Col::Plain(&v);
+            let want = joined(pairs.real(col, &reals, grid, Cells::new, real).unwrap());
+            let got = joined(alone.real(col, &reals, Cells::new, real).unwrap());
+            assert_eq!(got, want, "seed {seed}, doubles");
         }
     }
 }
