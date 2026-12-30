@@ -14,7 +14,7 @@ use super::super::filters::{CmpOp, Cond, Operand, Val};
 use super::super::store::ColData;
 use super::once_tests::{Rng, check, env};
 use super::storage_tests::evaluate;
-use super::{CCond, V};
+use super::{CCond, Matched, V};
 use crate::Session;
 
 const CULTURES: &[&str] = &[
@@ -894,9 +894,17 @@ fn a_list_keeps_the_texts_stored_as_one_with_a_listed_one() {
                 right: Val::Text(listed[0].clone()),
             };
             let holds = |c: &Cond| {
-                CCond::compile(c, &|_| Some(0), &|_| Some(keys), Default::default())
-                    .unwrap()
-                    .holds(&[V::Text(value.clone())])
+                CCond::compile(
+                    c,
+                    &|_| Some(0),
+                    &|_| Matched {
+                        listed: Some(keys),
+                        compared: Some(keys),
+                    },
+                    Default::default(),
+                )
+                .unwrap()
+                .holds(&[V::Text(value.clone())])
             };
             assert_eq!(
                 holds(&list),

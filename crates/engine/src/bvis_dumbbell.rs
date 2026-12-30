@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftDumbbell6F1A8C3E9D2B7F4A0C5E",
     name: "bicraftDumbbell",
     display_name: "BIcraft Dumbbell",
-    version: "1.15.0.0",
+    version: "2.0.0.0",
     description: "Two values per category as dumbbells or a slope chart (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -117,6 +117,7 @@ pub(super) const DEF: Def = Def {
             kind: PropKind::Enum(&["Top", "Bottom", "Left", "Right"]),
             display: "Position",
         },
+        super::LEGEND_ALIGN,
         Prop {
             object: "legend",
             property: "showTitle",
@@ -133,6 +134,7 @@ pub(super) const DEF: Def = Def {
     mappings,
     layout_ts: include_str!("bvis/dumbbell.ts"),
     visual_ts: include_str!("bvis/dumbbell_visual.ts"),
+    parts_ts: &[],
     text: &["labels", "x", "xTitle", "y", "yTitle", "legend"],
 };
 

@@ -157,7 +157,8 @@ fn range(a: (usize, usize), b: (usize, usize)) -> (BTreeSet<(usize, usize)>, usi
 /// from the first one to it), anything else clears the selection. True when the click only
 /// extended the selection (Shift), so it sends no `view.interact` action.
 pub fn click(app: &mut App, pos: Pos2, ctrl: bool, shift: bool) -> bool {
-    let hit = app.hit_at_screen(pos);
+    // (a cell of a page left since the press is nowhere to select)
+    let hit = crate::press::clicked_hit(app, pos).filter(|_| !crate::press::page_left(app));
     let Some((row, cell)) = hit.as_ref().and_then(body_cell) else {
         app.cells = None;
         return false;

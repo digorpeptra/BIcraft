@@ -194,22 +194,27 @@ fn unpack(data: &[u8], w: usize, out: &mut [u32; RUN]) {
 
 /// The RLE / bit-packing hybrid: `n` values of `w` bits (w ≤ 32).
 pub fn hybrid(cur: &mut Cur, w: u32, n: usize) -> Result<Vec<u32>> {
+    hybrid_past(cur, w, (0, n))
+}
+
+/// [`hybrid`] of the `n` values after the first `past`.
+pub fn hybrid_past(cur: &mut Cur, w: u32, (past, n): (usize, usize)) -> Result<Vec<u32>> {
     let mut out = Vec::with_capacity(n.min(cur.left().saturating_mul(8).saturating_add(64)));
-    hybrid_into(cur, w, n, &mut out, Some)?;
+    hybrid_into(cur, w, (past, n), &mut out, Some)?;
     Ok(out)
 }
 
-/// [`hybrid`]'s values, each appended to `out` as what `value` makes of it: a dictionary's entry,
+/// [`hybrid_past`]'s values, each appended to `out` as what `value` makes of it: a dictionary's entry,
 /// `None` for an index the dictionary does not have (what is in `out` is then of no use).
 pub fn hybrid_into<T: Copy + Default>(
     cur: &mut Cur,
     w: u32,
-    n: usize,
+    (past, n): (usize, usize),
     out: &mut Vec<T>,
     mut value: impl FnMut(u32) -> Option<T>,
 ) -> Result<()> {
     let outside = || bad("a dictionary index out of range");
-    hybrid_each(cur, w, n, |some| {
+    hybrid_each_past(cur, w, (past, n), |some| {
         match some {
             Codes::Same(code, rows) => {
                 out.extend(std::iter::repeat_n(value(code).ok_or_else(outside)?, rows))
@@ -236,6 +241,37 @@ pub enum Codes<'a> {
     /// One, as many times.
     Same(u32, usize),
     Each(&'a [u32]),
+}
+
+/// [`hybrid_each`] of the `n` values after the first `past`.
+pub fn hybrid_each_past(
+    cur: &mut Cur,
+    w: u32,
+    (past, n): (usize, usize),
+    mut take: impl FnMut(Codes<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut past = past;
+    hybrid_each(cur, w, past.saturating_add(n), |some| {
+        if past == 0 {
+            return take(some);
+        }
+        let left = match some {
+            Codes::Same(code, n) => {
+                let out = past.min(n);
+                past -= out;
+                Codes::Same(code, n - out)
+            }
+            Codes::Each(some) => {
+                let out = past.min(some.len());
+                past -= out;
+                Codes::Each(some.get(out..).unwrap_or_default())
+            }
+        };
+        match left {
+            Codes::Same(_, 0) | Codes::Each([]) => Ok(()),
+            left => take(left),
+        }
+    })
 }
 
 /// The values of [`hybrid`], some at a time, in their order.
@@ -806,7 +842,7 @@ mod tests {
                 let most = values.iter().copied().max().unwrap_or(0);
                 let below = |most: u32| {
                     let entry = |code: u32| (code < most).then_some(code);
-                    hybrid_into(&mut Cur::new(&packed), w, n, &mut Vec::new(), entry)
+                    hybrid_into(&mut Cur::new(&packed), w, (0, n), &mut Vec::new(), entry)
                 };
                 assert!(below(most).is_err(), "{w} bits, {n} values");
                 assert!(

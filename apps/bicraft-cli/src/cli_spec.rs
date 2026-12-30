@@ -319,7 +319,7 @@ pub(crate) const SUBS: &[Sub] = &[
                  [--ready-memory-percent P] [--memory-limit SIZE] [--max-dax-timeout SECS] [--max-batch N] \
                  [--max-command-time SECS] [--max-refresh-time SECS] [--workspace-quota SIZE] \
                  [--rate-limit PER-MINUTE[:BURST]] [--auth-failure-limit PER-MINUTE[:BURST]] \
-                 [--drain-on-stdin-close] [--no-viewer | --ui html|egui] [--viewer-copies N] \
+                 [--drain-on-stdin-close] [--no-viewer | --ui html|egui] [--lang TAG] [--viewer-copies N] \
                  [--max-viewers N] [--viewer-logins-dir DIR] [--font-dir DIR]... [--max-concurrent-reads N] \
                  [--max-waiting-reads N] [--max-views-per-user N] [--max-views N] [--view-idle SECS] [--recovery-dir DIR] \
                  [--allow-autosave] [--read-only] [--viewer-control] [--viewer-control-file FILE] \
@@ -329,7 +329,8 @@ pub(crate) const SUBS: &[Sub] = &[
              of DIR, tool paths confined to it; loopback only unless an authentication mode is configured \
              (docs/auth.md). Files at /w/<WORKSPACE>/files/, the live viewer at /w/<WORKSPACE>/view/ (private \
              views; readers see saved files; --ui html: the HTML page the app replaced, for this version \
-             only). --connect-near, with --allow-network: an address of this machine or its link the \
+             only). --lang: the language of the words in a report's visuals for a reader whose browser, page or \
+             embed token gives none. --connect-near, with --allow-network: an address of this machine or its link the \
              connectors may reach. --proxy: the network's proxy for web requests (else HTTPS_PROXY, HTTP_PROXY, \
              ALL_PROXY and NO_PROXY; its sign-in in BICRAFT_PROXY_USER and BICRAFT_PROXY_PASSWORD; docs/proxy.md). \
              --viewer-control: the UI control channel relayed to editors' app pages; --read-only: every \
@@ -355,7 +356,7 @@ pub(crate) const SUBS: &[Sub] = &[
         "serve token embed",
         &[
             "--secret-file FILE --workspace ID --file PATH [--ttl SECS] [--role ROLE]... [--user NAME] \
-           [--custom-data TEXT] [--allow-export pdf|data]...",
+           [--custom-data TEXT] [--allow-export pdf|data]... [--lang TAG]",
         ],
         "A short-lived embed token for one report, reader access (docs/embedding.md).",
         "bicraft-cli serve token embed --secret-file embed.key --workspace sales --file sales.pbip",
