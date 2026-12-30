@@ -1,0 +1,23 @@
+name: shortcut trial
+on: push
+jobs:
+  t:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - shell: pwsh
+        run: |
+          $r = "C:\trial"; python gen.py $r
+          $w = New-Object -ComObject WScript.Shell
+          New-Item -ItemType Directory "$r\ref" | Out-Null
+          Copy-Item "$r\now\mark.cmd" "$r\ref\mark.cmd"
+          $l = $w.CreateShortcut("$r\ref\x.lnk"); $l.TargetPath = "$r\ref\mark.cmd"; $l.Save()
+          foreach ($d in Get-ChildItem $r -Directory) {
+            $t = $w.CreateShortcut("$($d.FullName)\x.lnk").TargetPath
+            $e = ""
+            try { Start-Process "$($d.FullName)\x.lnk" -ErrorAction Stop } catch { $e = $_.Exception.Message }
+            Start-Sleep 5
+            "RESULT $($d.Name) | target read: '$t' | started: $(Test-Path "$($d.FullName)\started.txt") | $e"
+          }
+          exit 0
