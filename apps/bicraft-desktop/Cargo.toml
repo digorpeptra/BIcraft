@@ -52,6 +52,10 @@ rfd = "0.18"
 # The Paste button reads the OS clipboard (MIT OR Apache-2.0; already egui-winit's clipboard).
 arboard = { version = "3.6", default-features = false }
 
+# The screen kept on while the pages of a report turn by themselves (src/awake.rs; MIT): the system's own
+# requests, through `windows`, `objc2` and `zbus`, already in the build.
+keepawake = { version = "0.6", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 # `--register` / `--unregister`: per-user (HKCU) entries (MIT OR Apache-2.0, safe API).
 windows-registry = "0.101"
@@ -86,8 +90,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "pn
 
 [build-dependencies]
 bicraft-env.workspace = true
-# The app icon, drawn from assets/logo/bicraft-icon.svg at build time (PNG for the window, ICO
-# for the executable on Windows).
+# The app icon, drawn from assets/logo/ at build time as the ICO of the Windows executable.
 resvg = { version = "0.48", default-features = false }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
 # Embeds the icon and version information in bicraft.exe (Windows targets only).

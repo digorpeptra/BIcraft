@@ -39,8 +39,8 @@ pub(super) type Rows = usize;
 /// A variable.
 pub(super) type Slot = usize;
 /// How many of both there are; the iterators whose values are whole numbers by their expression; those that the store may
-/// be asked for whole.
-pub(super) type Numbered = (usize, HashSet<Rows>, HashMap<Rows, Rc<Expr>>);
+/// be asked for whole; whether a relationship is turned on or off.
+pub(super) type Numbered = (usize, HashSet<Rows>, HashMap<Rows, Rc<Expr>>, bool);
 
 /// How deep the walks over one expression go: past what the parser takes.
 const MAX_DEPTH: usize = 2 * bicraft_dax::MAX_DEPTH + 8;
@@ -567,6 +567,8 @@ pub(super) struct Planner<'p, 'c, 'a> {
     /// The iterators over the rows of a table whose expression, or whose condition, reads the row alone: the call, or the
     /// condition, as it is written.
     asked: HashMap<Rows, Rc<Expr>>,
+    /// A `CALCULATE` turns a relationship on or off.
+    turns: bool,
     /// The measures read, in a model that has calculation groups, and the one an item is translated for.
     items: Vec<Referred>,
     selected: Option<Rc<MeasureDef>>,
@@ -607,6 +609,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
             shown: true,
             whole: HashSet::new(),
             asked: HashMap::new(),
+            turns: false,
             items: Vec::new(),
             selected: None,
             measuring: Vec::new(),
@@ -623,7 +626,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
 
     /// What was numbered.
     pub(super) fn made_of(self) -> Numbered {
-        (self.next, self.whole, self.asked)
+        (self.next, self.whole, self.asked, self.turns)
     }
 
     /// Whether a variable has this name.
@@ -2058,6 +2061,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
     fn filters(&mut self, args: &[Option<Expr>]) -> Out<Calc> {
         let mut calc = Calc::default();
         for (at, a) in args.iter().flatten().enumerate() {
+            self.turns |= super::run::changes_relationships(a);
             if self.alone(a, 0) {
                 // (a column taken for the filter's own may be that of a row around: read below, among them)
                 if let Some(same) = self.same_or_rowful(a, true)? {

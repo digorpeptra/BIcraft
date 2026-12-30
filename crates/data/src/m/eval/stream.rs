@@ -1,168 +1,34 @@
-//! The first rows of a step after a sort, read from a CSV file region by region (G140;
-//! docs/formats/data-sources.md, *First rows only*).
+//! A CSV file read region by region, each made a table by `Csv.Document` itself (G140, G1074;
+//! docs/formats/data-sources.md, *Tables read in pieces*).
 //!
 //! Role: load csv (streaming)
 //!
-//! `Table.FirstN(Table.Sort(<step>, …), n)` needs the keys of every row, and the evaluator reads
-//! a CSV file whole under [`Limits::max_bytes`](crate::Limits): a file over that cap is refused.
-//! When the step under the sort is a chain of the row-wise steps over
-//! `Csv.Document(File.Contents(…))` — `Table.PromoteHeaders`, `Table.TransformColumnTypes`,
-//! `Table.SelectRows`, `Table.AddColumn`, `Table.RenameColumns`, `Table.RemoveColumns`,
-//! `Table.ReorderColumns` — the file
-//! is read in regions instead, and each region's rows go through those steps into the bounded
-//! heap of [`TopRows`](super::lib::table::TopRows), so neither the file nor its table is ever
-//! held whole: the memory is the heap's and one region's.
-//!
-//! The region's rows are the evaluator's, exactly: the region is parsed by `Csv.Document` itself
-//! (through `lib::source`, so text values and error values are the ones the general path makes,
-//! not the CSV fast path's typed cells) and the steps are the evaluator's own functions, called
-//! on the region's table. A region starts where the previous one ended, at a record boundary of
-//! the file's dialect ([`crate::csvscan`]); `Table.PromoteHeaders` needs the file's first record,
-//! so that record is put before each region's own rows and promoted again. Anything else keeps
-//! the current path.
+//! The evaluator reads a CSV file whole under [`Limits::max_bytes`](crate::Limits): a file over that cap is
+//! refused. Here the file is cut where records end ([`crate::csvscan`]), so neither it nor its table is ever held
+//! whole. A region's rows are the evaluator's, exactly: the region is parsed by `Csv.Document` itself (through
+//! `lib::source`, so text values and error values are the ones the general path makes, not the CSV fast path's
+//! typed cells). What the first record says of the whole file, its width, is given to the other regions. A form of
+//! the call, or a text, that a region cannot tell as the whole file would is left to the evaluator.
 
 use std::io::Read;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Instant;
 
+use bicraft_env::deadline;
+
+use super::reuse::Cancel;
 use super::{Env, Interp, lib};
-use crate::csvscan::{self, Dialect, Quoting, Rec, Scan, Stop};
+use crate::csvscan::{self, Dialect, Quoting, Stop};
 use crate::m::ast::Expr;
-use crate::m::value::{Func, Record, Res, Table, Value};
+use crate::m::value::{Func, Record, Res, Value};
 
-/// Bytes read per region (tiny in tests, so small files exercise the streaming).
-#[cfg(not(test))]
-const REGION: usize = 8 << 20;
-#[cfg(test)]
-const REGION: usize = 3001;
-
-/// Most steps walked from the sort down to the file.
-const MAX_STEPS: usize = 64;
-
-/// The steps of one region: the values they are called with, once, beside the table.
-type Step = (Value, Vec<Value>);
-
-/// The first `n` rows of `Table.Sort(<t>, crit)` when `t`'s rows are a CSV file's through the
-/// row-wise steps: the table of the best rows, and whether they are all of its rows. `None` for
-/// any other shape, which the evaluator then evaluates as before.
-pub(super) fn first_rows(
-    interp: &mut Interp,
-    t: &Expr,
-    env: &Env,
-    crit: &Value,
-    n: usize,
-) -> Res<Option<(Value, bool)>> {
-    // `Csv.Document` under a row hint reads only its first records (another preview)
-    if interp.row_hint.is_some() {
-        return Ok(None);
-    }
-    let Some(plan) = Plan::of(interp, t, env)? else {
-        return Ok(None);
-    };
-    plan.first_rows(interp, crit, n)
-}
-
-/// The recognised query: a chain of row-wise steps over a CSV file.
-struct Plan {
-    /// The file, resolved by `File.Contents` under the allow-list.
-    full: PathBuf,
-    /// `Csv.Document` and its arguments, evaluated once (the first one is the file, replaced by
-    /// each region's text).
-    csv: Value,
-    args: Vec<Value>,
-    delim: String,
-    quoting: Quoting,
-    /// `Columns` was not given: the file's first record names the columns, so the first region's
-    /// width is given to the others.
-    width_from_first: bool,
-    /// The steps above `Csv.Document`, bottom-up: the function and its arguments after the table.
-    steps: Vec<Step>,
-    /// `Table.PromoteHeaders` is the first step: each region needs the file's header record.
-    promote: bool,
-    /// The `Encoding` of the call (`decode`'s code page), which decides how a region is read.
-    encoding: Option<f64>,
-    /// The file's size, for the work ticks (`File.Contents` counts them).
-    size: u64,
-}
-
-impl Plan {
-    /// The plan of `e`, when it is the shape; the arguments it reads are evaluated as the
-    /// evaluator reads them.
-    fn of(interp: &mut Interp, e: &Expr, env: &Env) -> Res<Option<Self>> {
-        let mut steps = Vec::new();
-        let Some(base) = Self::walk(interp, e, env.clone(), &mut steps)? else {
-            return Ok(None);
-        };
-        steps.reverse();
-        // the header promotion, when the chain has one, is the step on the file
-        let promote = match steps.first() {
-            Some((f, _)) => builtin(f) == Some("Table.PromoteHeaders"),
-            None => false,
-        };
-        if !promote
-            && steps
-                .iter()
-                .any(|(f, _)| builtin(f) == Some("Table.PromoteHeaders"))
-        {
-            return Ok(None);
-        }
-        Ok(Some(Plan {
-            full: base.full,
-            csv: base.csv,
-            args: base.args,
-            delim: base.delim,
-            quoting: base.quoting,
-            width_from_first: base.width_from_first,
-            steps,
-            promote,
-            encoding: base.encoding,
-            size: base.size,
-        }))
-    }
-
-    fn walk(interp: &mut Interp, e: &Expr, env: Env, steps: &mut Vec<Step>) -> Res<Option<Base>> {
-        if steps.len() >= MAX_STEPS {
-            return Ok(None);
-        }
-        match e {
-            // a step of the query, not evaluated yet: its expression, in its own scope
-            Expr::Ident(name) => {
-                let Some((frame, i)) = interp.pending(&env, name) else {
-                    return Ok(None);
-                };
-                let Some(expr) = Interp::pending_expr(&frame, i) else {
-                    return Ok(None);
-                };
-                Self::walk(interp, &expr, Some(frame), steps)
-            }
-            Expr::Call(fe, args) => {
-                let f = interp.eval(fe, &env)?;
-                let name = builtin(&f).unwrap_or("");
-                if name == "Csv.Document" {
-                    let Some(base) = Self::base(interp, &f, args, &env)? else {
-                        return Ok(None);
-                    };
-                    return Ok(Some(base));
-                }
-                if !ROW_WISE.contains(&name) {
-                    return Ok(None);
-                }
-                let mut vals = Vec::with_capacity(args.len().saturating_sub(1));
-                for a in args.iter().skip(1) {
-                    vals.push(interp.eval(a, &env)?);
-                }
-                steps.push((f, vals));
-                match args.first() {
-                    Some(input) => Self::walk(interp, input, env, steps),
-                    None => Ok(None),
-                }
-            }
-            _ => Ok(None),
-        }
-    }
-
+impl Base {
     /// `Csv.Document(<file>, <options>)`, when its source is a file `File.Contents` gave.
-    fn base(interp: &mut Interp, f: &Value, args: &[Expr], env: &Env) -> Res<Option<Base>> {
+    pub(super) fn of(interp: &mut Interp, f: &Value, args: &[Expr], env: &Env) -> Res<Option<Self>> {
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
             vals.push(interp.eval(a, env)?);
@@ -237,188 +103,330 @@ impl Plan {
                 Quoting::MNone
             },
             width_from_first,
+            extra_error: extra == Some(1.0),
             encoding,
             size: meta.len(),
         }))
     }
+}
 
-    /// Reads the file region by region into the best `n` rows by `crit`.
-    fn first_rows(&self, interp: &mut Interp, crit: &Value, n: usize) -> Res<Option<(Value, bool)>> {
-        let mut mode = match self.encoding.map(|c| c as i64) {
+/// What [`Regions::next`] read.
+pub(super) enum Region {
+    /// `Csv.Document` of the next records.
+    Table(Value),
+    End,
+    /// What only the evaluator reads, or says is wrong.
+    Other,
+}
+
+/// The text of a CSV file cut where a record ends, region after region.
+struct Cutter {
+    file: std::fs::File,
+    mode: Mode,
+    encoding: Option<f64>,
+    quoting: Quoting,
+    delim: String,
+    max_cell: usize,
+    /// Bytes read at a time, and the most held.
+    limit: usize,
+    cap: usize,
+    /// The bytes read and not given yet.
+    buf: Vec<u8>,
+    eof: bool,
+    ended: bool,
+    halted: Halted,
+}
+
+/// What stops a file being read: the end of the evaluation, or nobody wanting its regions any more.
+struct Halted {
+    cancel: Option<Cancel>,
+    deadline: Option<Instant>,
+    left: Arc<AtomicBool>,
+}
+
+impl Halted {
+    fn now(&self) -> bool {
+        self.left.load(Ordering::Relaxed)
+            || self.cancel.as_ref().is_some_and(Cancel::is_raised)
+            || self.deadline.is_some_and(|d| Instant::now() > d)
+    }
+}
+
+/// What [`Cutter::next`] gives.
+enum Cut {
+    Text(String),
+    End,
+    /// What only the evaluator reads, or says is wrong.
+    Other,
+}
+
+impl Cutter {
+    fn next(&mut self) -> Cut {
+        while !self.ended {
+            let Some(eof) = read(&mut self.file, &mut self.buf, self.limit, self.cap, &self.halted) else {
+                return Cut::Other;
+            };
+            self.eof = eof;
+            let d = Dialect {
+                quoting: self.quoting,
+                delim: self.delim.as_bytes(),
+                max_cell: self.max_cell,
+                max_fields: usize::MAX,
+            };
+            // the text of the bytes, and those of a character that is not whole yet
+            let bytes = std::mem::take(&mut self.buf);
+            let (mut text, tail, single) = match self.mode {
+                Mode::Utf8 => match String::from_utf8(bytes) {
+                    Ok(text) => (text, Vec::new(), None),
+                    Err(e) => {
+                        let at = e.utf8_error();
+                        let (whole, valid) = (at.error_len().is_none() && !eof, at.valid_up_to());
+                        let mut bytes = e.into_bytes();
+                        let tail = bytes.split_off(valid.min(bytes.len()));
+                        match String::from_utf8(bytes) {
+                            Ok(text) if whole => (text, tail, None),
+                            _ => return Cut::Other,
+                        }
+                    }
+                },
+                // a byte order mark inside the text would be read as one by `decode`: not worth a guess
+                Mode::Single
+                    if [&[0xEF, 0xBB, 0xBF][..], &[0xFF, 0xFE], &[0xFE, 0xFF]]
+                        .iter()
+                        .any(|m| bytes.starts_with(m)) =>
+                {
+                    return Cut::Other;
+                }
+                Mode::Single => match lib::misc::decode(&bytes, self.encoding) {
+                    Ok(text) => (text, Vec::new(), Some(bytes)),
+                    Err(_) => return Cut::Other,
+                },
+            };
+            let Some((at, end)) = records_end(&text, eof, &d) else {
+                return Cut::Other;
+            };
+            let left = text.get(at..).unwrap_or_default();
+            self.buf = match single {
+                None => [left.as_bytes(), &tail].concat(),
+                // a byte a character
+                Some(mut bytes) => {
+                    let left = left.chars().count();
+                    bytes.drain(..bytes.len().saturating_sub(left));
+                    bytes
+                }
+            };
+            self.ended = end;
+            // a record that never ends is the evaluator's to refuse
+            if eof && !end {
+                return Cut::Other;
+            }
+            if at > 0 {
+                text.truncate(at);
+                return Cut::Text(text);
+            }
+        }
+        Cut::End
+    }
+}
+
+/// A CSV file read region by region, each made a table by `Csv.Document` itself.
+pub(super) struct Regions {
+    /// Where the regions come from: read here, or by a thread one ahead.
+    from: Source,
+    first: bool,
+    width: usize,
+}
+
+enum Source {
+    Here(Box<Cutter>),
+    Ahead(Ahead),
+}
+
+/// A thread that reads the region after the one being evaluated. It has ended, and closed the file, once this is
+/// dropped.
+struct Ahead {
+    from: Option<std::sync::mpsc::Receiver<Cut>>,
+    left: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Ahead {
+    /// The next region, unless the evaluation is stopped meanwhile.
+    fn next(&self, interp: &Interp) -> Res<Cut> {
+        loop {
+            match self.from.as_ref().map(|f| f.recv_timeout(deadline::LOOK_EVERY)) {
+                Some(Ok(cut)) => return Ok(cut),
+                Some(Err(RecvTimeoutError::Timeout)) => interp.check_stop()?,
+                // (a thread that stopped without a word)
+                Some(Err(RecvTimeoutError::Disconnected)) | None => return Ok(Cut::Other),
+            }
+        }
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.left.store(true, Ordering::Relaxed);
+        // (a region it holds out is taken by nobody: it ends)
+        self.from = None;
+        if let Some(thread) = self.thread.take() {
+            // (what a panic there left unread was the evaluator's)
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Regions {
+    /// The file of `base` read `size` bytes at a time; `None` when only the evaluator reads it.
+    pub(super) fn of(interp: &mut Interp, base: &Base, size: usize) -> Res<Option<Self>> {
+        let mode = match base.encoding.map(|c| c as i64) {
             None | Some(65001) => Mode::Utf8,
             Some(1252 | 28591 | 20127) => Mode::Single,
             _ => return Ok(None),
         };
-        let Ok(mut file) = std::fs::File::open(&self.full) else {
+        let Ok(mut file) = std::fs::File::open(&base.full) else {
             return Ok(None);
         };
-        let limit = REGION.min(interp.limits.max_bytes.max(1)).max(1);
         let mut buf: Vec<u8> = Vec::new();
-        let Some(mut eof) = read(&mut file, &mut buf, limit, interp.limits.max_bytes) else {
-            return Ok(None);
+        let left = Arc::new(AtomicBool::new(false));
+        let halted = Halted {
+            cancel: interp.cancel.clone(),
+            deadline: interp.deadline,
+            left: Arc::clone(&left),
         };
+        if read(&mut file, &mut buf, 3, usize::MAX, &halted).is_none() {
+            interp.check_stop()?;
+            return Ok(None);
+        }
         // `decode`'s rules: a UTF-8 byte order mark goes, a UTF-16 one is read whole by the
-        // evaluator
+        // evaluator; a file with the first is read as UTF-8, whatever its code page
         if buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]) {
             return Ok(None);
         }
-        if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            // `decode` reads a file with a UTF-8 byte order mark as UTF-8, whatever its code page
-            buf.drain(..3);
-            mode = Mode::Utf8;
+        let marked = buf == [0xEF, 0xBB, 0xBF];
+        if marked {
+            buf.clear();
         }
-        interp.tick(self.size / 64)?;
-        let d = Dialect {
-            quoting: self.quoting,
-            delim: self.delim.as_bytes(),
+        interp.tick(base.size / 64)?;
+        // (the regions of tests are tiny, but not thousands)
+        let few = if cfg!(test) { base.size as usize / 50 } else { 0 };
+        let limit = size.max(few).min(interp.limits.max_bytes).max(1);
+        let mut cutter = Cutter {
+            file,
+            mode: if marked { Mode::Utf8 } else { mode },
+            encoding: base.encoding,
+            quoting: base.quoting,
+            delim: base.delim.clone(),
             max_cell: interp.limits.max_cell_bytes,
-            max_fields: usize::MAX,
+            limit,
+            cap: interp.limits.max_bytes,
+            buf,
+            eof: false,
+            ended: false,
+            halted,
         };
-        let mut heap: Option<lib::table::TopRows> = None;
-        let mut template: Option<Table> = None;
-        let mut header = String::new();
-        let mut first = true;
-        let mut width = 0usize;
-        let mut total = 0usize;
-        loop {
-            let Some(text) = decode_region(&buf, mode, self.encoding, eof) else {
-                return Ok(None);
-            };
-            let Some((consumed, end)) = records_end(&text, eof, &d, interp)? else {
-                return Ok(None);
-            };
-            // where the records end among the bytes: a character of a single-byte code page may take two or three as text
-            let read_to = match mode {
-                Mode::Utf8 => consumed,
-                Mode::Single => text.get(..consumed).unwrap_or("").chars().count(),
-            };
-            if first && self.promote && header.is_empty() {
-                let mut rec = Rec::new();
-                match csvscan::scan(&text, 0, eof, &d, 0, &mut rec) {
-                    Scan::Record(next) => header = text.get(..next).unwrap_or("").to_string(),
-                    Scan::Incomplete => {}
-                    Scan::Bad(_) => {
-                        interp.check_text(interp.limits.max_cell_bytes.saturating_add(1))?;
-                        return Ok(None);
-                    }
-                    Scan::End => return Ok(None),
-                }
-                // the header record is not whole yet: read more of it
-                if header.is_empty() {
-                    if eof {
-                        return Ok(None);
-                    }
-                    buf.drain(..read_to.min(buf.len()));
-                    eof = match read(&mut file, &mut buf, limit, interp.limits.max_bytes) {
-                        Some(e) => e,
-                        None => return Ok(None),
-                    };
-                    continue;
-                }
-            }
-            let body = text.get(..consumed).unwrap_or("");
-            if !body.is_empty() {
-                let region = match (first, self.promote) {
-                    (false, true) => format!("{header}{body}"),
-                    _ => body.to_string(),
-                };
-                if region.len() > interp.limits.max_bytes {
-                    return Ok(None);
-                }
-                let mut vals = self.args.clone();
-                if let Some(v) = vals.first_mut() {
-                    *v = Value::text(region);
-                }
-                if !first && self.width_from_first {
-                    give_width(&mut vals, width);
-                }
-                let v = interp.call(&self.csv, vals)?;
-                let t = match &v {
-                    Value::Table(t) => t,
-                    _ => return Ok(None),
-                };
-                if first {
-                    width = t.columns.len();
-                }
-                let mut v = v;
-                for (f, args) in &self.steps {
-                    let mut vals = Vec::with_capacity(args.len().saturating_add(1));
-                    vals.push(v);
-                    vals.extend(args.iter().cloned());
-                    v = interp.call(f, vals)?;
-                }
-                let Value::Table(t) = v else {
-                    return Ok(None);
-                };
-                total = total.saturating_add(t.rows.len());
-                interp.check_rows(total)?;
-                match heap.as_mut() {
-                    Some(h) => h.push(interp, &t.rows)?,
-                    None => {
-                        let Some(mut h) = lib::table::TopRows::new(&t, crit, n, true)? else {
-                            return Ok(None);
-                        };
-                        h.push(interp, &t.rows)?;
-                        heap = Some(h);
-                        template = Some(Table {
-                            columns: t.columns.clone(),
-                            rows: Vec::new().into(),
-                            keys: t.keys.clone(),
-                            partition: t.partition.clone(),
-                            cube: None,
-                        });
+        // one region ahead, when there are several and a thread for it
+        let ahead = base.size > limit as u64 && bicraft_scan::configured_threads() > 1;
+        let from = if ahead {
+            let (to, from) = std::sync::mpsc::sync_channel(0);
+            let read = move || {
+                loop {
+                    let cut = cutter.next();
+                    let last = !matches!(cut, Cut::Text(_));
+                    if to.send(cut).is_err() || last {
+                        return;
                     }
                 }
-                first = false;
-                if end {
-                    break;
-                }
-            } else if eof {
-                return Ok(None);
-            }
-            buf.drain(..read_to.min(buf.len()));
-            if eof {
-                return Ok(None);
-            }
-            eof = match read(&mut file, &mut buf, limit, interp.limits.max_bytes) {
-                Some(e) => e,
-                None => return Ok(None),
             };
+            let thread = std::thread::Builder::new().name("bicraft-m-read".into());
+            match thread.spawn(read) {
+                Ok(thread) => Source::Ahead(Ahead {
+                    from: Some(from),
+                    left,
+                    thread: Some(thread),
+                }),
+                Err(_) => return Ok(None),
+            }
+        } else {
+            Source::Here(Box::new(cutter))
+        };
+        Ok(Some(Self {
+            from,
+            first: true,
+            width: 0,
+        }))
+    }
+
+    /// The next region.
+    pub(super) fn next(&mut self, interp: &mut Interp, base: &Base) -> Res<Region> {
+        interp.check_stop()?;
+        let cut = match &mut self.from {
+            Source::Here(c) => c.next(),
+            Source::Ahead(from) => from.next(interp)?,
+        };
+        // (a file no longer read is not another kind of file)
+        interp.check_stop()?;
+        let text = match cut {
+            Cut::Text(text) => text,
+            // (a file without a record has a table too)
+            Cut::End if !self.first => return Ok(Region::End),
+            Cut::End | Cut::Other => return Ok(Region::Other),
+        };
+        if text.len() > interp.limits.max_bytes {
+            return Ok(Region::Other);
         }
-        let (Some(heap), Some(template)) = (heap, template) else {
-            return Ok(None);
+        // (the file itself is not read: its place in the arguments is the text's)
+        let mut vals = base.args.clone();
+        vals.resize(vals.len().max(5), Value::Null);
+        if !self.first && base.width_from_first {
+            give_width(&mut vals, self.width);
+        }
+        let v = lib::source::csv_of(interp, &vals, Some(text))?;
+        let Value::Table(t) = &v else {
+            return Ok(Region::Other);
         };
-        let all = heap.seen() <= n;
-        Ok(Some((Value::table(heap.finish(&template)), all)))
+        // (such an error names its row in the file)
+        if base.extra_error && lib::table::has_error(t) {
+            return Ok(Region::Other);
+        }
+        if self.first {
+            self.width = t.columns.len();
+        }
+        self.first = false;
+        Ok(Region::Table(v))
     }
 }
 
-/// The file and `Csv.Document` of [`Plan::of`], before the steps above it are read.
-struct Base {
+/// A file and the `Csv.Document` call that reads it.
+pub(super) struct Base {
+    /// The file, resolved by `File.Contents` under the allow-list.
     full: PathBuf,
-    csv: Value,
-    args: Vec<Value>,
+    /// `Csv.Document` and its arguments, evaluated once (the first one is the file, replaced by
+    /// each region's text).
+    pub(super) csv: Value,
+    pub(super) args: Vec<Value>,
     delim: String,
     quoting: Quoting,
+    /// `Columns` was not given: the file's first record names the columns, so the first region's
+    /// width is given to the others.
     width_from_first: bool,
+    /// `ExtraValues.Error`: a record wider than the table has an error.
+    extra_error: bool,
+    /// The `Encoding` of the call (`decode`'s code page), which decides how a region is read.
     encoding: Option<f64>,
+    /// The file's size, for the work ticks (`File.Contents` counts them).
     size: u64,
 }
 
-/// The steps of the editor's row transforms, which a region's table can take as the whole table
-/// would (the table is not otherwise read: no index, fill or skip depends on the rows before).
-const ROW_WISE: [&str; 7] = [
-    "Table.PromoteHeaders",
-    "Table.TransformColumnTypes",
-    "Table.SelectRows",
-    "Table.AddColumn",
-    "Table.RenameColumns",
-    "Table.RemoveColumns",
-    "Table.ReorderColumns",
-];
+impl Base {
+    /// The bytes of the file.
+    pub(super) fn size(&self) -> u64 {
+        self.size
+    }
+}
 
 /// The library function `f` is, when it is one.
-fn builtin(f: &Value) -> Option<&'static str> {
+pub(super) fn builtin(f: &Value) -> Option<&'static str> {
     match f {
         Value::Function(func) => match &**func {
             Func::Builtin(b) => Some(b.name),
@@ -467,55 +475,80 @@ fn give_width(args: &mut Vec<Value>, width: usize) {
     }
 }
 
-/// Reads up to `n` more bytes into `buf`; whether the file ended (its I/O error, or a region
-/// held past the byte cap `cap`: `None`).
-fn read(file: &mut std::fs::File, buf: &mut Vec<u8>, n: usize, cap: usize) -> Option<bool> {
+/// Bytes of a file read between two looks at what stops it.
+const LOOK: usize = 1 << 20;
+
+/// Reads up to `n` more bytes into `buf`; whether the file ended (its I/O error, a region
+/// held past the byte cap `cap`, or a reading that is stopped: `None`).
+fn read(file: &mut std::fs::File, buf: &mut Vec<u8>, n: usize, cap: usize, halted: &Halted) -> Option<bool> {
     // a record that never ends within the byte cap: the evaluator refuses the file itself
     if buf.len() > cap {
         return None;
     }
     buf.try_reserve(n).ok()?;
-    let got = file.by_ref().take(n as u64).read_to_end(buf).ok()?;
-    Some(got < n)
+    let mut left = n;
+    while left > 0 {
+        if halted.now() {
+            return None;
+        }
+        let some = left.min(LOOK);
+        if file.by_ref().take(some as u64).read_to_end(buf).ok()? < some {
+            return Some(true);
+        }
+        left = left.saturating_sub(some);
+    }
+    Some(false)
 }
 
-/// The text of a region, or `None` when the bytes are not text this path reads (the evaluator's
-/// own decoding then answers).
-fn decode_region(buf: &[u8], mode: Mode, encoding: Option<f64>, eof: bool) -> Option<String> {
-    match mode {
-        // a byte order mark inside the text would be read as one by `decode`: not worth a guess
-        Mode::Single
-            if [&[0xEF, 0xBB, 0xBF][..], &[0xFF, 0xFE], &[0xFE, 0xFF]]
-                .iter()
-                .any(|m| buf.starts_with(m)) =>
-        {
-            None
-        }
-        Mode::Single => lib::misc::decode(buf, encoding).ok(),
-        Mode::Utf8 => match std::str::from_utf8(buf) {
-            Ok(s) => Some(s.to_string()),
-            // an incomplete character at the end waits for the next region
-            Err(e) if e.error_len().is_none() && !eof => {
-                std::str::from_utf8(buf.get(..e.valid_up_to()).unwrap_or_default())
-                    .ok()
-                    .map(str::to_string)
-            }
-            Err(_) => None,
-        },
+/// Where the last whole record of `text` ends, and whether the file ends there; `None` for a text value too long,
+/// as the evaluator says.
+fn records_end(text: &str, eof: bool, d: &Dialect<'_>) -> Option<(usize, bool)> {
+    // without a quote, each line break ends a record
+    if !eof && !text.as_bytes().contains(&b'"') && !d.delim.contains(&b'\n') {
+        let last = text.bytes().rposition(|b| b == b'\n');
+        return Some((last.map_or(0, |at| at.saturating_add(1)), false));
+    }
+    let out = csvscan::parse_chunk::<()>(text, 0, usize::MAX, eof, d, 0, || (), |_, _| true);
+    match out.stop {
+        Stop::End => Some((out.end, true)),
+        Stop::Incomplete | Stop::Nominal => Some((out.end, false)),
+        Stop::Halt | Stop::Bad(_) => None,
     }
 }
 
-/// Where the last whole record of `text` ends, and whether the file ends there.
-fn records_end(text: &str, eof: bool, d: &Dialect<'_>, interp: &Interp) -> Res<Option<(usize, bool)>> {
-    let out = csvscan::parse_chunk::<()>(text, 0, usize::MAX, eof, d, 0, || (), |_, _| true);
-    Ok(match out.stop {
-        Stop::End => Some((out.end, true)),
-        Stop::Incomplete | Stop::Nominal => Some((out.end, false)),
-        Stop::Halt => None,
-        // a text value too long, as the evaluator reads it
-        Stop::Bad(_) => {
-            interp.check_text(interp.limits.max_cell_bytes.saturating_add(1))?;
-            None
-        }
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file nobody wants the regions of any more is not read on, even within a record that never ends.
+    #[test]
+    fn a_file_let_go_of_is_not_read_on() {
+        let dir = crate::tempdir::TempDir::new("regions-left");
+        let path = dir.join("t.csv");
+        std::fs::write(&path, format!("a,b\n1,\"{}", "x\n".repeat(5_000))).unwrap();
+        let left = Arc::new(AtomicBool::new(false));
+        let mut cutter = Cutter {
+            file: std::fs::File::open(&path).unwrap(),
+            mode: Mode::Utf8,
+            encoding: None,
+            quoting: Quoting::MCsv,
+            delim: ",".into(),
+            max_cell: 1 << 20,
+            limit: 100,
+            cap: 1 << 20,
+            buf: Vec::new(),
+            eof: false,
+            ended: false,
+            halted: Halted {
+                cancel: None,
+                deadline: None,
+                left: Arc::clone(&left),
+            },
+        };
+        assert!(matches!(cutter.next(), Cut::Text(t) if t == "a,b\n"));
+        let held = cutter.buf.len();
+        left.store(true, Ordering::Relaxed);
+        assert!(matches!(cutter.next(), Cut::Other));
+        assert_eq!(cutter.buf.len(), held);
+    }
 }

@@ -1175,6 +1175,37 @@ impl CodedColumn {
         (values, self.codes)
     }
 
+    /// The column of these distinct values and the code of each of its rows: what [`CodedColumn::into_parts`] gave. A
+    /// code without a value is an error.
+    pub fn of_parts(values: Parts, codes: Vec<u32>) -> Result<Self, crate::Error> {
+        let mut column = match values {
+            Parts::Cells(cells) => {
+                let mut cells = cells.into_iter();
+                if !matches!(cells.next(), None | Some(CellValue::Null)) {
+                    return Err(crate::Error::LimitExceeded(
+                        "a first value that is no blank".into(),
+                    ));
+                }
+                return Self::from_codes(cells.collect(), codes);
+            }
+            Parts::Texts(texts) => {
+                let mut column = CodedColumn::default();
+                column.set_pool(Arc::unwrap_or_clone(texts));
+                column
+            }
+            Parts::Numbers(numbers) => CodedColumn {
+                values: Distinct::from(numbers),
+                ..CodedColumn::default()
+            },
+        };
+        let most = codes.iter().fold(0, |most, code| most.max(*code));
+        if most as usize >= column.distinct_len() {
+            return Err(crate::Error::LimitExceeded("a code out of range".into()));
+        }
+        column.codes = Codes::of_flat(codes);
+        Ok(column)
+    }
+
     /// The code of each row (an index into [`CodedColumn::distinct`]).
     pub fn codes(&self) -> &Codes {
         &self.codes
@@ -1574,7 +1605,7 @@ fn hash_ref(v: CellRef<'_>) -> u64 {
 
 /// The bytes of `w` from A to Z made small letters, the others as they are.
 #[inline]
-pub(crate) fn lowered(w: u64) -> u64 {
+pub fn ascii_lowered(w: u64) -> u64 {
     const LOW: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = 0x80 * LOW;
     // (without a carry from one byte into the next)
@@ -1596,31 +1627,12 @@ pub(crate) const BEYOND_ASCII: u8 = 1;
 /// stored.
 pub(crate) const MAY_LOSE: u8 = 2;
 
-/// What the bytes of a text say of it, for [`TextRows::of_pages`]: these two, or neither.
+/// Bytes that are not UTF-8.
+pub(crate) const NOT_UTF8: u8 = 4;
+
+/// What the bytes of a text say of it, for [`TextRows::of_pages`]: some of these three, or none.
 pub fn text_marks(text: &[u8]) -> u8 {
-    let (mut beyond, mut low) = (0u64, 0u64);
-    if let Some(last) = text.last_chunk::<8>() {
-        let mut word = |b: &[u8; 8]| {
-            let w = u64::from_le_bytes(*b);
-            beyond |= w;
-            // a byte with none of the three high bits is below the space
-            low |= !(w | w << 1 | w >> 1) & (0x40 * EACH);
-            // and one that is 0xef starts U+FFFE and U+FFFF, as others (a byte that is 0 here gives its high bit)
-            let other = w ^ (0xef * EACH);
-            low |= other.wrapping_sub(EACH) & !other & (0x80 * EACH);
-        };
-        text.as_chunks::<8>().0.iter().for_each(&mut word);
-        // (the end, some of its bytes twice)
-        word(last);
-    } else {
-        for b in text {
-            beyond |= u64::from(*b);
-            low |= u64::from((*b < b' ') | (*b == 0xef));
-        }
-    }
-    let lost = low != 0 || text.last() == Some(&b' ');
-    let beyond = beyond & (0x80 * EACH) != 0;
-    (u8::from(beyond) * BEYOND_ASCII) | (u8::from(lost) * MAY_LOSE)
+    crate::utf8::page_marks(text, text.last() == Some(&b' '))
 }
 
 /// [`hash_of`] of a text value: [`hash_text`] of its bytes but for the case of ASCII letters.

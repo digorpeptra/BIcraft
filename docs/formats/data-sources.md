@@ -1091,6 +1091,7 @@ and adds to `Sales`: the hidden files filtered out, `Table.AddColumn(…, "Trans
 `Name` renamed `Source.Name`, the other columns removed, `Table.RemoveRowsWithErrors` when files with errors are skipped,
 `Table.ExpandTableColumn(…, Table.ColumnNames(#"Transform File"(#"Sample File")))`, and a type step from the first 200
 rows put together. Its columns are the example's. A file left without a row gives one row of blanks, as an expand does in M.
+A refresh reads the files several at a time and holds none longer than its rows take to go through the steps (*Tables read in pieces*).
 
 The splits are `Table.SplitColumn` with `Splitter.SplitTextByPositions({0, 6, 14})` (a column for each position) or
 `Splitter.SplitTextByCharacterTransition({"a".."z"}, {"A".."Z"})`; what is no digit is `(c) => not List.Contains({"0".."9"}, c)`.
@@ -1346,22 +1347,12 @@ detection) evaluates its table for its first rows only (`crates/data/src/m/eval/
   comparer of two rows sorts every row). A `Table.AddColumn` under the sort whose column the
   sort does not name (by column names only, no key function) runs after it, on those n rows
   only (2026-12-03, G140).
-- **A sort over a CSV file** (since 2026-12-06, G140) whose step under it is
-  `Csv.Document(File.Contents(…))` and then the row-wise steps `PromoteHeaders`,
-  `TransformColumnTypes`, `SelectRows`, `AddColumn`, `RenameColumns`, `RemoveColumns` and
-  `ReorderColumns` reads the file in regions of 8 MiB (`crates/data/src/m/eval/stream.rs`) and
-  runs each region's rows through those steps into the same heap: a CSV file larger than
-  `max_bytes` previews after a sort, and the memory is the heap's and one region's (a UTF-16
-  file, and a file whose text does not read as UTF-8 or a single-byte code page, keeps the whole
-  read). Each region
-  is parsed by `Csv.Document` itself (so the values are the evaluator's, not the fast CSV path's
-  typed cells, and error values stay error values), starts at a record boundary of the file's
-  dialect (`QuoteStyle` included, so a quoted line break is not cut), and takes the file's first
-  record before its own rows when the first step promotes the headers, so the columns keep the
-  file's names. The rows are the whole evaluation's (a differential test in
-  `crates/data/src/m/tests_prefix.rs`). Any other step under the sort keeps the whole read,
-  capped at `max_bytes`.
-- **Anything else** (a grouping, a join, a step this list does not name, a step a `let`
+- **Steps that need every row of large files** (since 2026-12-29, G1074; for a sort over a CSV file since 2026-12-06, G140): a
+  sort, a group by, a removal of duplicates, a merge or files put together are read a piece at a time (*Tables read in pieces*
+  below). A sort keeps the best n rows of each piece; the others stop as soon as n rows are there, which a group by, whose totals need every row, never does.
+  So a CSV file larger than `max_bytes` previews after a sort, whatever row-wise steps are under it. Files of less than 32 MiB together,
+  or small enough for the editor to keep their steps' tables (*Step tables kept between previews*), are read whole. When an error stops a step, the evaluator starts again and says it.
+- **Anything else** (a grouping of small files, a step this list does not name, a step a `let`
   shadows) is evaluated whole and cut. A step read for its first rows is not kept: a step
   that needs it whole (a function reading `Table.RowCount(Source)`) evaluates it then.
 - **Same rows.** The rows given are the first rows of the whole evaluation (differential tests
@@ -1430,7 +1421,10 @@ values, the error that stops a step and its row, the row order, and the steps co
   `List.Contains` of a list of literals or of a name whose list is already evaluated, and the
   library functions of a list that only read their arguments and the culture (text, number, date
   and duration functions, `blocks::PURE`; on a list written there, `List.Sum`, `Text.Combine`,
-  `Text.Split(…){0}` and the others of `blocks::OF_LIST` and `TO_LIST`). A name of a `let` is
+  `Text.Split(…){0}` and the others of `blocks::OF_LIST` and `TO_LIST`). A list may be the value of a name of a `let`, or what a
+  splitter of literals gives (`Splitter.SplitTextByDelimiter("-")([A]){0}`, a column from examples); an argument may be a list or a record of
+  literals (`{"0".."9"}`, `[Format = "yyyy"]`), a library function, or a function that reads nothing of the row
+  (`List.Transform(Text.Split([A], "-"), each Text.Trim(_))`): each worker makes these once. A name of a `let` is
   evaluated where a row first reads it, once; `try` catches what the row evaluator would raise; what
   reads the error a `catch` is given is the row evaluator's.
 - **Functions carried to the workers** (`m/eval/carried.rs`, since 2026-12-23). A function without a
@@ -1439,11 +1433,40 @@ values, the error that stops a step and its row, the row order, and the steps co
   thread may take (its expression and the values it reads, at most 20,000 parts, 40 deep). Each
   worker makes it again and calls it with a row evaluator of its own, 1,024 rows at a time, from
   1,024 rows on; a list or a record it gives is made again on the evaluator's thread. A worker has no
-  clock, connector, file or query, goes at most 40 expressions deeper than the step, and counts
+  clock, connector or file, nor a query not evaluated yet, goes at most 40 expressions deeper than the step, and counts
   against the steps left: a row that raises an error, meets one of these or gives another kind of
-  value is the row evaluator's, in row order. Anything else (`#shared`, a file, a connector, a table
-  of the query, a function that calls itself by its query's name) takes the row evaluator for every
-  row: a step with a side effect or an unknown function is never split.
+  value is the row evaluator's, in row order. Anything else (`#shared`, a file, a connector,
+  a function that calls itself by its query's name) takes the row evaluator for every
+  row: a step with a side effect or an unknown function is never split. A name some rows only read (`if [I] = 0 then null else
+  Previous{[I] - 1}`) is looked at again after a few rows, then after more: the rows after the first that reads it are the workers'.
+- **Tables of the query in a row function** (since 2026-12-28, G1044). `Rates{[Code = [Code]]}[Rate]` or
+  `Table.SelectRows(Rates, each [Code] = r[Code])` is carried too: a table already evaluated, without keys and whose columns'
+  types have no fields of their own, is shared with the threads, its columns not copied; so are the tables a join put in the
+  row (Merge Queries), each made of the rows it matches, and a table of a database file once it was read. The step's table of a source that is asked by queries (a connector's) stays
+  with the evaluator: nothing more is asked of a source, nor more often. A table the function gives comes back when it is some
+  rows of columns; one made row by row is the evaluator's. A step table kept from one evaluation to the next (the editor) is taken as one just evaluated.
+- **Rows found by a value** (`m/lib/lookup.rs`, since 2026-12-28, G1044). Inside a row function, the rows of `T{[K = v]}` and of
+  `Table.SelectRows(T, each [K] = v and …)` are looked for by the value: the column is gone through the first two times, then has an
+  index of its values (a hash a distinct value, drawn from a secret of the process, and the rows by value), made once and shared by the threads, freed with the column. The
+  equality must come first in the condition, `v` must read nothing of `T`'s row, and the column hold no error nor a value without a cell. The rows
+  found are only where to look: the evaluator compares them, so that equality, duplicates (*The key matched more than one
+  row*) and the errors of the rest of the condition are its own. This is the one place where fewer evaluation steps are counted than row by
+  row: the rows found, not those of the table. Another condition over 48 rows or more is compiled on the worker, with the fields of the outer row as literals.
+- **A list or a table gone through for each row** (`m/eval/blocks/loops.rs`, since 2026-12-29, G1044) runs on the cells, when it is written in one of these ways:
+  - keywords: `List.AnyTrue` or `List.AllTrue` of a `List.Transform`, `List.MatchesAny`, `List.MatchesAll`, and `List.First`, `List.Last`, `List.Count` or `List.IsEmpty` of a `List.Select`,
+    over a list of the query of at most 1,000 scalars, by a function whose body has a compiled form (it may read the outer row: `each Text.Contains(r[Note], _)`, with or without `Comparer.OrdinalIgnoreCase`);
+  - the pieces of a text: `Text.Combine(List.Transform(Text.Split([A], "-"), Text.Proper), " ")`, by a function of one argument or one written there;
+  - rows of a table of the query by comparisons with the row: `Table.SelectRows(Rates, each [From] <= r[Day] and [To] >= r[Day])`, then an item, a column or `List.Sum` of one. Each comparison has a column of the
+    table on one side and, on the other, an expression that does not read the table's row, evaluated once a row. A null comparison, an error or a cell of another kind gives the row back to the evaluator. An equality first, over 500 rows or more, takes the index above.
+- **Lists of the query.** `List.Contains(T[K], v)`, `List.PositionOf(L, v)` and `L{i}` of a list or a column already evaluated read a
+  table of its values, or the item, without the list being made again for each row. `List.Count`, `List.First`, `List.Last`, `List.IsEmpty` and `List.Range` do not
+  go through the list looking for tables to read: a running total by `List.Generate` was quadratic for it.
+- **Records and lists held by field** (`m/fields.rs`, since 2026-12-28, G1045). A row function that ends in a record, a list of a given
+  length or a `try` written there, or whose first row gives a record, writes a column for each field; the record of a row is made when
+  something reads it, and `ExpandRecordColumn` or `ExpandListColumn` takes the columns. A record of other fields (the `Error` of a `try`) has columns of its own.
+- **Replace and split by a function** (since 2026-12-28, G1044). `ReplaceValue` whose value to find or to put is a function of the row, by a library
+  replacer; `SplitColumn` by a function, and a library splitter with `ExtraValues.List` or `ExtraValues.Error` when the names or the number of the columns
+  are given and the default is null.
 - **Aggregations of `Group`** (`m/lib/grouped.rs`). `Table.RowCount`, `each Table.RowCount(_)`,
   and `each F([c])` where `F` is `List.Sum`, `List.Average`, `List.Min`, `List.Max`, `List.Count`,
   `List.NonNullCount` or `List.Count(List.Distinct(…))` are read off the groups' cells by the
@@ -1483,6 +1506,33 @@ values, the error that stops a step and its row, the row order, and the steps co
   steps in seven cultures, evaluated both ways (`SourceOptions::by_rows`) and compared by value,
   kind of number, error text and steps counted; every operator on every pair of values; every type,
   list and aggregation on every kind of value; keys of every kind; files of every encoding and quoting.
+
+### Tables read in pieces
+
+Since 2026-12-29 (G1074, G725, G248) a query of large files is evaluated holding no more of its tables than its steps need: a refresh, and the previews that need every row
+(`crates/data/src/m/eval/pieces.rs`; the tree of steps, `pieces/plan.rs`). The steps are the evaluator's own functions, called on a piece of
+their table; the values, types, order and error are those of the whole evaluation. The fast paths (*Fast CSV loading*) come first when a query has their shape.
+
+- **What is read in pieces.** `Csv.Document(File.Contents(…))` in regions of 16 MiB cut at a record, the next one read while the steps run; `Parquet.Document` by row groups of up to 1,048,576 rows, the columns
+  no step reads left out; the files of a folder (`Folder.Files` or a list, then *Combine files*), several at a time on the threads, given in the table's order; the tables of `Table.Combine` one after the other. At most 192 MiB of files are
+  read ahead. Files of less than 32 MiB together are left to the evaluator, which holds them and is as fast.
+- **Steps on a piece**: those that give each row what they give it alone (add, type, transform, rename, remove, choose, reorder, duplicate, replace, filter, split, merge columns, unpivot, expand…), `AddIndexColumn`, `Skip` and `FillDown`, which carry a
+  number or a row from one piece to the next.
+- **Steps that hold less than their table.**
+  - `Table.Group` by columns with sums, averages, counts, distinct counts, least and greatest values holds a total a group. With another aggregation (a median, a function) it holds the columns read, nothing else.
+  - `Table.Distinct` holds the keys met, and the rows given leave as they come.
+  - `Table.NestedJoin` and its expand, `Table.Join`: the right table is held, with the columns read of it, and the left one goes by. When the left files are at least four times smaller than the right ones, the left table is held
+    instead and the right one goes by, keeping only the rows that match. Keys are hashed and compared by the functions of the whole merge, so what matches is the same.
+  - `Table.Sort`, `Pivot`, `FillUp`, `LastN`, `RemoveLastN`, `ReverseRows`, `AddRankColumn` hold their rows, those the steps below left.
+- **Left to the evaluator.** A step two others read (evaluated once, held), a function that draws at random, a connector, a query whose files the privacy firewall does not hold for one place or that have a level of their own, a
+  folder's file larger than `max_bytes`.
+- **Errors.** The evaluator makes a whole step before the next, so its error is the innermost step's, whatever the row. The steps are numbered in that order; after an error the rows still go through the steps before
+  it, whose error comes first. An error met while reading one of several files says which: `… (file: sales-07.csv)`.
+- **Caps.** `max_rows` counts the rows given, not those read; `max_bytes` each file of a folder, and no longer a single CSV or Parquet file read in regions.
+- **Stopped** (a cancellation, a time limit, since 2026-12-30): looked at before each step on a piece, each region, each MiB read and each piece handed over. The thread that reads the next region has ended, and its file is closed,
+  before the query answers, also when the first rows are enough; so have those that read the files of a folder.
+- **Checked by** `crates/data/src/m/tests_columns/pieces.rs`: drawn files (CSV in UTF-8 with its mark or without, Windows-1252 and UTF-16, of several quoting and line ends, some cut within a record, Parquet, folders, some with values that do not convert), drawn steps over them, the
+  result, its types and its error compared with the row by row evaluation.
 
 ### From the columns to the file
 
@@ -1580,6 +1630,21 @@ answers "cancelled by the client", with no rows, and keeps nothing. Each `query.
 own flag: the Power Query editor raises it when another step is shown while that preview is read,
 in the desktop app on a local file and, since 2026-12-22, on a BIcraft server and in the browser
 (docs/desktop.md).
+
+A command that is cancelled, or whose time on a server is over, waits for no source either (`bicraft_env::deadline`):
+a read of a socket looks every 100 ms, a connection being made and a name being looked up are left to a thread of
+their own. A server that would go on with the query is told, within a second (G1103):
+
+| Source | What it is told |
+|---|---|
+| PostgreSQL, Amazon Redshift, Vertica | `CancelRequest` with the key given at sign-in, on a connection of its own, encrypted when the query's is ([PostgreSQL, "Canceling Requests in Progress"](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-CANCELING-REQUESTS)) |
+| MySQL, MariaDB | `KILL CONNECTION <connection>` on another connection (`KILL QUERY` passes over a statement not begun yet) ([MySQL, `KILL`](https://dev.mysql.com/doc/refman/8.4/en/kill.html)) |
+| SQL Server, Azure SQL, Fabric | an attention packet on the same connection ([MS-TDS] 2.2.1.7) |
+| Databricks, Snowflake | `POST …/cancel` of the statement, once the API gave its handle |
+| BigQuery, Amazon Athena | `jobs.cancel`, `StopQueryExecution` |
+| Starburst (Trino) | `DELETE` of the next page |
+| Spark, Impala, Hive over HTTP | `CancelOperation` |
+| the others | the connection closes |
 
 ### External sources
 
@@ -2647,6 +2712,14 @@ succeeds; a connection whose check fails or times out is closed and another one 
 against the scripted server with a check it never answers
 (`a_silent_pooled_connection_is_replaced_within_the_check_bound`, in each connector).
 
+**A table described once for a question** (2026-12-30, G1261; BIcraft's own design, `bicraft_data::told`). Each evaluation of a
+DirectQuery question opens a source of its own, which listed the database's tables and asked for the columns of the table it reads
+(`SELECT * FROM … LIMIT 0`, described). The sources of one question now share what the server said: one command, one page's
+snapshot. The next question asks again, so a table that another program changed is seen as before. The answers are kept by server,
+database, account, settings and native query; an error is not kept, and two sources that ask at once send one statement. For
+PostgreSQL's protocol (Amazon Redshift, Vertica and Data Virtuality with it), MySQL, MariaDB and SQL Server; a refresh, the query
+editor, the other connectors and the SQL endpoints of Fabric and Synapse ask as they did.
+
 **Large tables by several connections** (2026-12-26, G854; PostgreSQL documentation, *System Columns*, *TID Scan* in the release
 notes of version 14, *Snapshot Synchronization Functions*, `SET TRANSACTION SNAPSHOT`). A load that reads a table whole, or some of
 its columns, reads it by up to four connections (as many as the machine has processors) when the table has 32 MB or more in its own pages (`pg_class.relpages`, or
@@ -2654,11 +2727,29 @@ its columns, reads it by up to four connections (as many as the machine has proc
 others import it, so **all read the table as it was at one moment**. Each takes the next range of 4,096 pages
 (`WHERE ctid >= '(a,0)'::tid AND ctid < '(b,0)'::tid`, the last one without an end) and decodes its own rows; the rows
 are handed over in the order of the pages. Only ordinary tables and materialized views stored by `heap`, without inheriting tables, on a server of
-version 14 or later (an older one would read the whole table for each range). A folded filter, grouping, sort, limit or join, a native query, Amazon Redshift, Vertica
-and Data Virtuality are read by one connection, as before. When the server refuses the transaction, the snapshot or `ctid` (some poolers and
+version 14 or later (an older one would read the whole table for each range). A grouping, sort, limit or join, Amazon Redshift, Vertica
+and Data Virtuality are read by one connection, as before; filters, partitioned tables, views and native queries: next paragraph. When the server refuses the transaction, the snapshot or `ctid` (some poolers and
 servers that only speak the protocol), one connection reads the table; when it refuses more connections, those it gave do. Tables loaded together
 open at most six connections beside the first one of each. The command timeout is that of the whole read. Several connections do
 not change how much is read, only how soon: the server works for up to four sessions at once meanwhile.
+
+**Filtered and partitioned tables, views and native queries by several connections** (2026-12-29, G854; PostgreSQL documentation, *Table
+Partitioning*, `pg_inherits`, *System Information Functions* (`pg_get_viewdef`), *EXPLAIN*, *Function Volatility Categories*). A statement that gives the rows of one
+table one by one, `SELECT … FROM table [alias] [WHERE …]`, whoever wrote it, is asked of one range of pages at a time by the same connections and in the same
+snapshot (`crates/postgres/src/{simple,parts}.rs`). In the transaction, BIcraft asks what the name is, a view being followed to the table under it by its definition;
+then how the server would read the rows. They are shared out when every table the filter leaves is read whole (`Seq Scan`), these tables have 32 MB together, and nothing
+else is done (`Append`, `Gather`). The rows come table after table in the order of the partitions' bounds.
+**One connection reads the rest, as before**: a filter that an index answers; a join, a grouping, `DISTINCT`, a limit, a query in the query, `WITH`; a statement that
+names the time, the user or a function that is volatile, not the server's own and only stable, or unknown; a parameter; a text with escapes or between
+dollars; a table with row security, which a view's owner may pass and its reader not; a partition that is a foreign table or not a `heap`. Nothing was read by then, and
+the same connection goes on.
+
+**The other databases: one connection** (2026-12-29, G854, G1138). MySQL has no way to give two connections one snapshot: `START TRANSACTION WITH CONSISTENT SNAPSHOT` makes
+one for its own connection (MySQL reference manual, *START TRANSACTION*), and two are the same only behind a lock on the table, which a report does not take from those who
+write. MariaDB says the place in the binary log each was made at (`binlog_snapshot_position`), but not whether the log leaves some changes out. SQL Server's snapshot isolation is each session's own, and off unless a database
+allows it. Two connections could each have half of a change there, so one reads. Decoding on several threads was tried and left out: a server's one connection gives its rows no faster than BIcraft
+takes them (MySQL 8.0, MariaDB 10.11), and handing SQL Server's values from thread to thread costs more than it saves. The answer of SQL Server was held whole before the load had its first row: it is handed over
+as it comes.
 
 **A type step at the end of the query** (2026-12-26, G855; every connector). `Table.TransformColumnTypes(table, …)` as the query's last step, over a table
 navigated to and at most columns chosen or removed and rows selected, is read by chunks as the table alone is, and each value goes through the step's conversion: same values, types, error values and errors as
@@ -2715,6 +2806,10 @@ keeps a user name and password per server in the session's memory only; without 
 logged, returned, shown in `Debug` or put in an error. `source.settings` lists the server with
 the credential kind `database`; `source.privacy {kind: "postgresql"}` sets its level, and the
 firewall treats it as a source of kind `postgresql` named by its server text as written.
+
+**A statement given up** (2026-12-29, G1096). When whoever asked leaves (a cancelled visual, a command whose time is over), the server is sent a `CancelRequest` with the
+process and the secret of its `BackendKeyData`, on a connection of its own (PostgreSQL's documentation, "Canceling Requests in Progress"), and the connection is closed. A request
+that arrives before the statement has begun is passed over, so it is sent again, four times at most, until the server says something. The secret is never shown.
 
 **Tested.** Unit tests (messages, SCRAM with RFC 7677's vector, md5, numerics, dates, SQL), 8
 tests against the fake server (Desktop's navigation shape loaded with binary values, one folded

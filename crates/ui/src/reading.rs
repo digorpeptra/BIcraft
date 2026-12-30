@@ -74,7 +74,7 @@ pub fn from_query(query: &str) -> Option<(Chrome, Option<String>)> {
 }
 
 /// `%XX` and `+` decoded; `None` for a broken escape or text that is not UTF-8.
-fn percent_decode(s: &str) -> Option<String> {
+pub(crate) fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -197,6 +197,10 @@ pub fn view_group(app: &mut App, ui: &mut Ui) {
                 fixed: false,
             });
         }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            crate::play::controls(app, ui, false);
+        });
     });
     if let Some(c) = go {
         set(app, c);
@@ -349,6 +353,7 @@ pub fn toolbar(app: &mut App, ui: &mut Ui) {
                         fixed: false,
                     }));
                 }
+                crate::play::controls(app, ui, small);
                 if let Some(k) = kept(app) {
                     ui.separator();
                     if reset_view(l, ui, small, ask, k, &t) {
@@ -616,6 +621,11 @@ pub fn frame_toolbar(app: &mut App, ui: &mut Ui) {
                 if names.len() > 1 {
                     page_choice(l, ui, &mut choice, names.len());
                 }
+                if let Some(said) = frame_said(app) {
+                    ui.add_space(6.0);
+                    let words = egui::RichText::new(said).font(theme::font(12.0)).color(t.ok);
+                    ui.add(egui::Label::new(words).truncate());
+                }
             });
         });
     app.cmd.frame_pages = choice;
@@ -625,6 +635,7 @@ pub fn frame_toolbar(app: &mut App, ui: &mut Ui) {
     }
     if let Some(mut action) = action {
         crate::actions::put_scroll(&mut action, &app.scroll);
+        app.cmd.frame_said = None;
         app.cmd.frame_export = app.send_then(
             "report.export_pdf",
             |tag| crate::source::Request::Export { tag, action },
@@ -633,11 +644,23 @@ pub fn frame_toolbar(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// What the last Export to PDF or Print of a frame gave, while the page it was asked on is shown; a
+/// screen reader hears it from the words of the page ([`crate::outline`]), where the name of another page
+/// takes its place.
+pub fn frame_said(app: &App) -> Option<&str> {
+    let (page, said) = app.cmd.frame_said.as_ref()?;
+    (*page == app.active_page()).then_some(said.as_str())
+}
+
 /// The server answered a frame's Export to PDF or Print (the browser saved or printed the file).
 pub fn frame_exported(app: &mut App, result: Result<Value, String>) {
     app.cmd.frame_export = false;
     match result {
-        Ok(_) => app.error = None,
+        Ok(v) => {
+            app.error = None;
+            let said = crate::backstage::view_exported(app.lang, &v);
+            app.cmd.frame_said = said.map(|s| (app.active_page(), s));
+        }
         Err(e) => app.error = Some(format!("✕ {}", crate::export_dialog::reason(app.lang, &e))),
     }
 }
@@ -681,10 +704,11 @@ pub fn page_tabs(app: &mut App, ui: &mut Ui) {
                                     .size()
                                     .x
                             });
-                            let (rect, resp) = ui.allocate_exact_size(
-                                vec2(w + 24.0, crate::page_tabs::TABS_H - 6.0),
-                                egui::Sense::click(),
-                            );
+                            let size = vec2(w + 24.0, crate::page_tabs::TABS_H - 6.0);
+                            // known by its page: a tab gone since the press moves no click to the next
+                            let (_, rect) = ui.allocate_space(size);
+                            let id = ui.scope_id().with(("bicraft-reading-tab", &p.name));
+                            let resp = ui.interact(rect, id, egui::Sense::click());
                             resp.widget_info(|| {
                                 egui::WidgetInfo::selected(egui::Role::Button, true, on, &p.label)
                             });

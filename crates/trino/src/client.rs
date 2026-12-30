@@ -241,7 +241,10 @@ impl Client {
             Ok(()) => Ok((answer.columns(), set_role)),
             Err(e) => {
                 if let Some(u) = pending {
-                    self.cancel(&req, &u);
+                    match bicraft_env::deadline::passed() {
+                        true => bicraft_env::deadline::tell_stopped(|| self.cancel(&req, &u)),
+                        false => self.cancel(&req, &u),
+                    }
                 }
                 Err(e)
             }
@@ -332,7 +335,9 @@ impl Client {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .map_or(RETRY_WAIT, |s| Duration::from_secs(s).min(Duration::from_secs(1)));
-                std::thread::sleep(wait.min(req.deadline.saturating_duration_since(Instant::now())));
+                bicraft_env::deadline::sleep(
+                    wait.min(req.deadline.saturating_duration_since(Instant::now())),
+                );
                 continue;
             }
             if let Some(v) = resp

@@ -847,6 +847,19 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
             360.0,
             220.0,
         ),
+        // dots that would touch, or lie on each other (G1219)
+        (
+            "dumbbell_near",
+            "dumbbell",
+            json!({"columns": [
+                col("category", "K", json!(["far", "near", "nearer", "same"])),
+                col("start", "Before", json!([55, 64, 60, 70])),
+                col("end", "After", json!([81, 66, 60.2, 70]))
+            ]}),
+            json!({"outline": {"show": true}}),
+            450.0,
+            255.0,
+        ),
         (
             "dumbbell_axis",
             "dumbbell",
@@ -887,6 +900,49 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
             json!({"box": {"violin": true, "notch": true, "horizontal": true}, "style": {"preset": "minimal"}}),
             360.0,
             220.0,
+        ),
+        // the two other shapes (G1218)
+        (
+            "box_ranges",
+            "box_plot",
+            boxes.clone(),
+            json!({"box": {"shape": "ranges"}, "$theme": {"colors": ["#315DB5", "#B45309"]}}),
+            360.0,
+            240.0,
+        ),
+        (
+            "box_ranges_options_fr",
+            "box_plot",
+            fr(&boxes),
+            json!({"box": {"shape": "ranges", "center": "mean"}, "style": {"preset": "minimal", "direction": "rtl"},
+                   "axis": {"gridlines": true, "title": true}, "colors": {"low": "#4E9AC7", "middle": "#E8B339", "high": "#D9583B"},
+                   "$text": {"y": {"show": true}, "xTitle": {"show": true}}}),
+            360.0,
+            240.0,
+        ),
+        (
+            "box_ranges_scrolled",
+            "box_plot",
+            boxes.clone(),
+            json!({"box": {"shape": "ranges"}, "style": {"preset": "bold"}, "$first": 1}),
+            260.0,
+            44.0,
+        ),
+        (
+            "box_values",
+            "box_plot",
+            boxes.clone(),
+            json!({"box": {"shape": "values"}, "$theme": {"colors": ["#8BBAFF", "#FFBD59"], "background": "#1F2430"}}),
+            360.0,
+            280.0,
+        ),
+        (
+            "box_values_mean_fr",
+            "box_plot",
+            fr(&boxes),
+            json!({"box": {"shape": "values", "center": "mean", "key": false}, "style": {"preset": "minimal"}}),
+            360.0,
+            240.0,
         ),
         (
             "box_horizontal",
@@ -1400,11 +1456,11 @@ fn every_chart_takes_its_lines_plot_area_border_and_titles() {
             errors.push(format!("{name}: no text {s:?}"));
         }
     }
-    // a legend below: its swatches under every dot
+    // a legend below: its names under every dot (its swatches are discs too, of 5 px)
     let dots = prims("frame_dumbbell_legend_below");
     let low = |t: &str, k: &str| {
         dots.iter()
-            .filter(|p| p["t"] == t)
+            .filter(|p| p["t"] == t && p["r"] != 5.0)
             .filter_map(|p| p[k].as_f64())
             .fold(f64::MIN, f64::max)
     };
@@ -1419,7 +1475,11 @@ fn every_chart_takes_its_lines_plot_area_border_and_titles() {
     for (name, left) in [("legend_dumbbell_left", true), ("legend_dumbbell_right", false)] {
         let l = prims(name);
         let x = |s: &str| l.iter().find(|p| p["text"] == s).and_then(|p| p["x"].as_f64());
-        let dots: Vec<f64> = l.iter().filter_map(|p| p["cx"].as_f64()).collect();
+        let dots: Vec<f64> = l
+            .iter()
+            .filter(|p| p["r"] != 5.0)
+            .filter_map(|p| p["cx"].as_f64())
+            .collect();
         let beside =
             |x: Option<f64>| x.is_some_and(|x| !dots.is_empty() && dots.iter().all(|d| (x < *d) == left));
         if !beside(x("Years")) || !beside(x("2025")) {
@@ -1640,7 +1700,12 @@ fn the_layouts_draw_what_the_data_says() {
     assert!((area - 1.0).abs() < 1e-9, "density area {area}");
     let last = units("hist_cumulative_density");
     assert!((last.last().unwrap().stats[4] - 1.0).abs() < 1e-9);
-    let curves = |name: &str| count(name, "path", &|p| p["points"].as_array().unwrap().len() >= 32);
+    // (the wider path under it is its edge, in the page's colour)
+    let curves = |name: &str| {
+        count(name, "path", &|p| {
+            p["points"].as_array().unwrap().len() >= 32 && p["width"].as_f64().unwrap() <= 2.0
+        })
+    };
     assert_eq!(curves("hist_density_curve"), 1);
     assert_eq!(curves("hist_count_curve"), 1);
     assert_eq!(curves("hist_density"), 0);
@@ -1740,13 +1805,14 @@ fn the_layouts_draw_what_the_data_says() {
     };
     let (starts, ends) = (pick("end"), pick("start"));
     // the category names are anchored at their end too, at the rows' heights (12 px names)
-    assert_eq!(ends.len(), 13);
+    // (11 rows of 13, and the line that counts the others, since the legend is 11 px from the plot)
+    assert_eq!(ends.len(), 12);
     assert!(starts.windows(2).all(|w| w[1] - w[0] >= 11.99), "{starts:?}");
     // the end labels 60 … 95 are narrow enough to clear each other and stay on their rows; from
     // 100 on, three digits wide, each meets the next and they move 12 px apart
-    let rh = (200.0 - 16.0 - 36.0) / 13.0;
+    let rh = 125.0 / 11.0;
     for (i, y) in ends.iter().take(8).enumerate() {
-        assert!((y - (26.0 + rh * (i as f64 + 0.5))).abs() < 0.011, "{ends:?}");
+        assert!((y - (35.0 + rh * (i as f64 + 0.5))).abs() < 0.011, "{ends:?}");
     }
     assert!(ends[8..].windows(2).all(|w| w[1] - w[0] >= 11.99), "{ends:?}");
     assert!(

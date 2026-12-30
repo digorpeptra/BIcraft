@@ -45,6 +45,8 @@ pub struct VisualSel {
 /// One document's command UI state (swapped with the document, as its other fields).
 #[derive(Debug, Default)]
 pub struct DocUi {
+    /// The status bar's Stop ([`crate::stop_ui`]).
+    pub stop: crate::stop_ui::StopUi,
     /// The visual selected on the canvas (the Visual tab, the visual's menu, Delete).
     pub visual: Option<VisualSel>,
     /// The other visuals selected with it, on its page (Ctrl+click, a rubber band, Ctrl+A;
@@ -100,6 +102,9 @@ pub struct DocUi {
     pub icons: Option<crate::icon_gallery::Gallery>,
     /// The Groups dialog (New group, Edit groups), while it is open (`crate::group_dialog`).
     pub group: Option<crate::group_dialog::GroupDialog>,
+    /// The fields a visual shows and what to show instead, while the dialog is open
+    /// (`crate::fields_dialog`).
+    pub fields: Option<crate::fields_dialog::FieldsDialog>,
     /// The Quick measures dialog, while it is open (`crate::quick_dialog`).
     pub quick: Option<crate::quick_dialog::QuickDialog>,
     /// The measure it just made (table, name), for the formula bar.
@@ -112,6 +117,9 @@ pub struct DocUi {
     pub translations_export: Option<crate::translations_dialog::Export>,
     /// The Import translations dialog, while it is open (`crate::translations_dialog`).
     pub translations_import: Option<crate::translations_dialog::Import>,
+    /// The Macros window, while it is open (`crate::macros_dialog`), and whether a macro is recorded.
+    pub macros: Option<crate::macros_dialog::Dialog>,
+    pub recording: bool,
     /// The Value styles dialog, while it is open (`crate::value_styles_dialog`).
     pub value_styles: Option<crate::value_styles_dialog::Dialog>,
     /// The View as dialog, while it is open ([`crate::view_as`]).
@@ -120,6 +128,8 @@ pub struct DocUi {
     pub embed: Option<crate::embed_tokens::Dialog>,
     /// A frame's Export to PDF or Print is waiting for the server.
     pub frame_export: bool,
+    /// What the last one gave, in words, and the page it was asked on ([`crate::reading::frame_said`]).
+    pub frame_said: Option<(usize, String)>,
     /// The pages a frame's Export to PDF and Print take.
     pub frame_pages: crate::reading::FramePages,
     /// The Autodetect relationships dialog, while it is open ([`crate::autodetect`]).
@@ -393,6 +403,7 @@ fn own(app: &mut App, ui: &mut Ui, own: Own) {
         Own::ShowAsTable => crate::focus::table_button(app, ui),
         Own::Drill => crate::drill::ribbon(app, ui),
         Own::DataGroups => data_groups(app, ui),
+        Own::RecordMacro => crate::macros_dialog::record_button(app, ui),
         Own::MeasureName => crate::measure_tools::name_and_table(app, ui),
         Own::MeasureFormat => crate::measure_tools::format(app, ui),
     }
@@ -757,6 +768,10 @@ pub fn opens_form(c: &Cmd, params: &Value) -> bool {
     if c.needs_values(params) || (c.id == "sources.rebase" && no_values(params)) {
         return true;
     }
+    // the visual gives the heat grid its fields; without one, the form asks for them
+    if c.id == crate::heat_grid_ui::COMMAND && params.get("visual").is_some() {
+        return false;
+    }
     let has_required = c.form.iter().any(|p| p.required);
     let left = c.form.iter().any(|p| params.get(p.name).is_none());
     // Group names its group itself (Group 1, Group 2…), as Desktop's button; Group data names
@@ -1002,10 +1017,12 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
         || crate::perspective_dialog::intercept(app, c.id, &params)
         || crate::theme_dialog::intercept(app, c.id, &params)
         || crate::group_dialog::intercept(app, c.id, &params)
+        || crate::fields_dialog::intercept(app, c.id, &params)
         || crate::quick_dialog::intercept(app, c.id, &params)
         || crate::bulk_dialog::intercept(app, c.id, &params)
         || crate::translations_dialog::intercept(app, c.id, &params)
         || crate::value_styles_dialog::intercept(app, c.id, &params)
+        || crate::macros_dialog::intercept(app, c.id, &params)
         || crate::custom_visuals::intercept(app, c.id, &params)
         || crate::refresh_policy_dialog::intercept(app, c.id, &params)
         || crate::aggs_dialog::intercept(app, c.id, &params)

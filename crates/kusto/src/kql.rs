@@ -133,6 +133,7 @@ fn pred(p: &Pred, columns: &[RemoteColumn]) -> Result<String, String> {
             }
         }
         Pred::Collated { .. } => return Err("Kusto compares text without a collation".into()),
+        Pred::AnyCase { .. } | Pred::Not(_) => return Err("Kusto: this condition is not written".into()),
     })
 }
 

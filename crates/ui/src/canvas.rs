@@ -227,6 +227,19 @@ struct Live {
 /// another: [`crate::pages::Pages`] keeps only the latest request).
 const LIVE_EVERY: f64 = 0.05;
 
+/// [`LIVE_EVERY`]; where the page is drawn between two frames (the browser), long enough for it to
+/// take a fifth of the time at most: the outline keeps up with the pointer.
+fn live_every(app: &App) -> f64 {
+    let Some((_, Ok(img))) = app.shown.as_ref() else {
+        return LIVE_EVERY;
+    };
+    if !app.pages.as_ref().is_some_and(crate::pages::Pages::draws_here) {
+        return LIVE_EVERY;
+    }
+    let ms: f64 = img.visuals.iter().filter_map(|v| v.render_ms).sum();
+    (ms * 5.0 / 1000.0).clamp(LIVE_EVERY, 1.0)
+}
+
 /// The view key of live drawings (its high bit; the rest a hash of the rectangles).
 const LIVE_VIEW: u64 = 1 << 62;
 
@@ -554,6 +567,7 @@ pub fn pointer(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
     if app.canvas.painter.is_some() {
         painter_cursor(app, ui, resp);
         if resp.clicked()
+            && !crate::press::page_left(app)
             && let Some(pos) = resp.interact_pointer_pos()
         {
             match hit(&items, to_report(pos)).map(|i| i.name.clone()) {
@@ -566,8 +580,9 @@ pub fn pointer(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
         app.canvas.gesture = None;
         return;
     }
-    // clicks
+    // clicks (on another page than the one pressed: nothing of it was clicked)
     if (resp.clicked() || resp.secondary_clicked())
+        && !crate::press::page_left(app)
         && let Some(pos) = resp.interact_pointer_pos()
     {
         let at = hit(&items, to_report(pos)).map(|i| i.name.clone());
@@ -1223,7 +1238,7 @@ pub(crate) fn moving(app: &App) -> bool {
 }
 
 /// The page to draw while a visual is resized: the snapshot with the resized visuals at their
-/// outline, made again (at most every [`LIVE_EVERY`] s and while no page render is in flight)
+/// outline, made again (at most every [`live_every`] s and while no page render is in flight)
 /// as the outline changes, so their text, axes and shapes are laid out at the new size during
 /// the drag. Kept after the release until the move's snapshot arrives (or the command ends
 /// without one). `None`: the page itself (also in focus mode and on the phone canvas).
@@ -1251,7 +1266,7 @@ pub(crate) fn live(app: &mut App, now: f64) -> Option<(crate::source::Loaded, u6
         Some(rects) => {
             let busy = app.pages.as_ref().is_some_and(|p| p.busy());
             let fresh = match &app.canvas.live {
-                Some(lv) => lv.seq != l.seq || (lv.rects != rects && !busy && now - lv.at >= LIVE_EVERY),
+                Some(lv) => lv.seq != l.seq || (lv.rects != rects && !busy && now - lv.at >= live_every(app)),
                 None => true,
             };
             if fresh && let Some(snap) = moved_snapshot(&l.snap, page, &rects) {
@@ -1308,7 +1323,8 @@ pub(crate) fn live_behind(app: &App, now: f64) -> Option<f64> {
     let there = |((n, r), (drawn, at)): (&(String, Rect), &(String, Rect))| n == drawn && round(*r) == *at;
     let behind = matches!(g.kind, Kind::Resize(_))
         && !(g.now.len() == lv.rects.len() && g.now.iter().zip(&lv.rects).all(there));
-    behind.then(|| (lv.at + LIVE_EVERY - now).clamp(0.01, LIVE_EVERY))
+    let every = live_every(app);
+    behind.then(|| (lv.at + every - now).clamp(0.01, every))
 }
 
 /// Whether `view` is one of the latest live drawings of a resize.
@@ -1327,9 +1343,31 @@ pub(crate) fn live_rects(app: &App) -> Option<Vec<(String, Rect)>> {
         .map(|(_, r)| r.clone())
 }
 
-/// `snap` with the visuals `rects` of page `page` at those rectangles.
+/// `snap` as page `page` is drawn from it: the other pages without their visuals, whose data a copy
+/// made many times a second need not hold.
+pub(crate) fn of_page(snap: &Value, page: usize) -> Option<Value> {
+    let copy = |o: &Value, but: &str| -> Option<serde_json::Map<String, Value>> {
+        let rest = o.as_object()?.iter().filter(|(k, _)| k.as_str() != but);
+        Some(rest.map(|(k, v)| (k.clone(), v.clone())).collect())
+    };
+    let report = snap.get("report")?;
+    let pages = report.get("pages")?.as_array()?.iter().enumerate();
+    let pages: Option<Vec<Value>> = pages
+        .map(|(i, p)| match i == page {
+            true => Some(p.clone()),
+            false => copy(p, "visuals").map(Value::Object),
+        })
+        .collect();
+    let mut out = copy(snap, "report")?;
+    let mut shown = copy(report, "pages")?;
+    shown.insert("pages".into(), Value::Array(pages?));
+    out.insert("report".into(), Value::Object(shown));
+    Some(Value::Object(out))
+}
+
+/// `snap` with the visuals `rects` of page `page` at those rectangles, to draw that page ([`of_page`]).
 fn moved_snapshot(snap: &Value, page: usize, rects: &[(String, Rect)]) -> Option<Value> {
-    let mut out = snap.clone();
+    let mut out = of_page(snap, page)?;
     let list = out
         .pointer_mut(&format!("/report/pages/{page}/visuals"))?
         .as_array_mut()?;
@@ -1989,6 +2027,7 @@ pub fn pasted(app: &mut App, v: &Value) {
             w = warnings
         )
     };
+    crate::fields_dialog::after_paste(app, v);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -24,7 +24,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use bicraft_env::changes::CommitError;
-use bicraft_env::files::Replacement;
+use bicraft_env::files::{MadeDirs, Replacement};
 use bicraft_model::SemanticModel;
 use bicraft_pbip::{ModelFormat, ReportFormat};
 use bicraft_report::Report;
@@ -71,7 +71,9 @@ fn write_bim(path: &Path, model: &SemanticModel, check: Check<'_>) -> Result<(),
         .and_then(|mut f| f.write_all(text.as_bytes()))
         .map_err(fail)?;
     check(r.temp_path())?;
-    r.commit(None).map_err(fail)
+    r.commit(None).map_err(fail)?;
+    bicraft_env::deadline::placed();
+    Ok(())
 }
 
 /// A file that could not be written, and what became of it.
@@ -165,6 +167,7 @@ pub(crate) fn replace_file_checked(
         check(r.temp_path())?;
     }
     r.commit(backup).map_err(fail)?;
+    bicraft_env::deadline::placed();
     if package.has_deferred() {
         let source = bicraft_opc::FileSource::new(path).map_err(|e| format!("{}: {e}", path.display()))?;
         package
@@ -405,7 +408,11 @@ fn save_package(
     }
     let now = parts_of_the_file_now(package, path)?;
     let (m, r) = pending(s, now.is_some());
-    let mut built = build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))?;
+    let mut built = crate::server_limits::stoppable(|| {
+        crate::history::numbered(s, || {
+            build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        })
+    })?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
     crate::editor_settings::put_in_package(s, &mut built.package)?;
     let seen = s.disk.as_ref().filter(|_| !overwrite);
@@ -490,10 +497,14 @@ fn save_package_as(s: &mut Session, path: PathBuf, ext: &str, overwrite: bool) -
     };
     let now = parts_of_the_file_now(package, from)?;
     let (m, r) = pending(s, now.is_some());
-    let mut built = build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))?;
+    let mut built = crate::server_limits::stoppable(|| {
+        crate::history::numbered(s, || {
+            build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        })
+    })?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
     crate::editor_settings::put_in_package(s, &mut built.package)?;
-    create_dir(path.parent().unwrap_or(Path::new("")))?;
+    let _made = create_dir(path.parent().unwrap_or(Path::new("")))?;
     replace_file(&path, &mut built.package, None)?;
     let mut warnings = save_warnings(&built);
     warnings.extend(now.map(|_| rows_of_the_file_now(from)));
@@ -553,9 +564,10 @@ pub(crate) fn check_project_free(dir: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn create_dir(dir: &Path) -> Result<(), String> {
+/// Makes the folder of a new file, gone again when dropped before the file is there.
+fn create_dir(dir: &Path) -> Result<MadeDirs, String> {
     if dir.as_os_str().is_empty() {
-        return Ok(());
+        return Ok(MadeDirs::default());
     }
     bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
@@ -591,6 +603,7 @@ fn create_project(
         bicraft_pbip::save(&project, &rest, &mut |_| Ok(())).map_err(|e| e.to_string())
     })
     .map_err(|e| format!("the project was not created: {e}"))?;
+    bicraft_env::deadline::placed();
     let new_report = match report {
         Some(_) if !converted => NewReport::Written,
         _ => NewReport::Read(
@@ -655,8 +668,12 @@ fn with_data_root(
 
 pub(crate) fn file_save(s: &mut Session, p: &Value) -> Result<Value, String> {
     // a BIcraft visual the edited report no longer uses leaves with its package (ROADMAP M12.4)
-    crate::builtin_visuals::drop_unused(s);
-    let mut out = with_data_root(s, p, file_save_inner)?;
+    let ends = bicraft_env::deadline::here();
+    let before = crate::builtin_visuals::drop_unused(s);
+    let mut out = kept_unless_saved(s, before, |s| with_data_root(s, p, file_save_inner))?;
+    for w in crate::fetched::write_down(s, ends) {
+        push_warning(&mut out, w);
+    }
     disk::wrote(s);
     warn_direction(s, &mut out);
     Ok(out)
@@ -685,14 +702,58 @@ fn warn_direction(s: &Session, out: &mut Value) {
     }
 }
 
+/// `save`, after which the report is `before` again when it failed or was cancelled.
+fn kept_unless_saved(
+    s: &mut Session,
+    before: Option<Report>,
+    save: impl FnOnce(&mut Session) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let saved = save(s);
+    if saved.is_err() && before.is_some() {
+        s.report = before;
+    }
+    saved
+}
+
+/// Whether `file.save_as` with `p` makes a new project whose model is in TMDL; `None`: it makes no project, or
+/// one that cannot be made there.
+fn new_project_in_tmdl(p: &Value) -> Option<bool> {
+    let path = PathBuf::from(p.get("path")?.as_str()?);
+    let tmdl = match p
+        .get("format")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+    {
+        Some(f) if f == "pbip-tmsl" => false,
+        Some(f) if f == "pbip-tmdl" || f == "pbip" => true,
+        Some(_) => return None,
+        None if matches!(extension(&path).as_deref(), None | Some("pbip")) => true,
+        None => return None,
+    };
+    let (dir, name) = crate::convert::project_target(&path).ok()?;
+    check_project_free(&dir, &name).ok()?;
+    Some(tmdl)
+}
+
 pub(crate) fn file_save_as(s: &mut Session, p: &Value) -> Result<Value, String> {
-    crate::builtin_visuals::drop_unused(s);
-    let rows = crate::kept_data::to_carry(s);
-    let mut out = with_data_root(s, p, file_save_as_inner)?;
-    disk::wrote(s);
+    let ends = bicraft_env::deadline::here();
     // `cache: false` asks for a project without data
-    if let Some(from) = rows.filter(|_| p.get("cache") != Some(&Value::Bool(false))) {
-        for w in crate::kept_data::carry(s, &from) {
+    let rows = crate::kept_data::to_carry(s).filter(|_| p.get("cache") != Some(&Value::Bool(false)));
+    // (made before the project is: a save that is cancelled meanwhile has done nothing)
+    let ready = match (&rows, new_project_in_tmdl(p)) {
+        (Some(rows), Some(tmdl)) => crate::kept_data::make_ready(s, rows, tmdl)?,
+        _ => None,
+    };
+    let before = crate::builtin_visuals::drop_unused(s);
+    let mut out = kept_unless_saved(s, before, |s| with_data_root(s, p, file_save_as_inner))?;
+    disk::wrote(s);
+    if let Some(from) = rows {
+        for w in crate::kept_data::carry(s, &from, ready) {
+            push_warning(&mut out, w);
+        }
+    }
+    if p.get("cache") != Some(&Value::Bool(false)) {
+        for w in crate::fetched::write_down(s, ends) {
             push_warning(&mut out, w);
         }
     }
@@ -778,6 +839,7 @@ fn file_save_noted(s: &mut Session, p: &Value, journal: &RefCell<Recovery>) -> R
                 bicraft_pbip::Error::Write(CommitError::Io(..)) => format!("{e}; nothing was saved"),
                 e => e.to_string(),
             })?;
+            bicraft_env::deadline::placed();
             match project.model_format {
                 ModelFormat::Tmsl => "pbip-tmsl",
                 _ => "pbip-tmdl",
@@ -896,7 +958,7 @@ fn file_save_as_inner(s: &mut Session, p: &Value) -> Result<Value, String> {
                     path.display()
                 ));
             }
-            create_dir(path.parent().unwrap_or(Path::new("")))?;
+            let _made = create_dir(path.parent().unwrap_or(Path::new("")))?;
             write_bim(&path, model, &|_| Ok(()))?;
             if matches!(crate::diagram_layout::to_write(s), Beside::Write(_)) {
                 warnings
@@ -1060,7 +1122,7 @@ pub(crate) fn project_new(s: &mut Session, p: &Value) -> Result<Value, String> {
     s.model_error = None;
     s.dirty = false;
     adopt_report(s, report);
-    let mut kept = rows.map_or_else(Vec::new, |from| crate::kept_data::carry(s, &from));
+    let mut kept = rows.map_or_else(Vec::new, |from| crate::kept_data::carry(s, &from, None));
     kept.extend(crate::dax_queries::into_new_project(s));
     disk::wrote(s);
     let mut out = file_inspect(s, &Value::Null)?;

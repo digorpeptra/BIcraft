@@ -20,6 +20,9 @@ pub fn done(id: &str, l: Lang) -> Option<&'static str> {
 pub const SILENT: &[&str] = &[
     "source.privacy",
     "view.kept",
+    "macro.list",
+    "macro.get",
+    "macro.check",
     "view.set_language",
     "view.set_culture",
     "view.set_as_of",
@@ -47,6 +50,12 @@ pub const SILENT: &[&str] = &[
 /// (command id, English, French).
 #[rustfmt::skip]
 const DONE: &[(&str, &str, &str)] = &[
+    ("macro.record", "Recording a macro", "Enregistrement d'une macro"),
+    ("macro.stop", "Recording stopped", "Enregistrement arrêté"),
+    ("macro.run", "Macro played", "Macro jouée"),
+    ("macro.save", "Macro kept", "Macro gardée"),
+    ("macro.edit", "Macro changed", "Macro modifiée"),
+    ("macro.remove", "Macro deleted", "Macro supprimée"),
     ("file.open", "File opened", "Fichier ouvert"),
     ("file.save", "Saved", "Enregistré"),
     ("file.save_as", "Saved", "Enregistré"),
@@ -219,6 +228,7 @@ const DONE: &[(&str, &str, &str)] = &[
     ("visual.unbind", "Visual changed", "Visuel modifié"),
     ("visual.move_field", "Visual changed", "Visuel modifié"),
     ("visual.set_aggregation", "Visual changed", "Visuel modifié"),
+    ("visual.heat_grid", "Heat grid ready", "Grille de chaleur prête"),
     ("visual.set_type", "Visual changed", "Visuel modifié"),
     ("visual.rename_field", "Visual changed", "Visuel modifié"),
     ("visual.show_value_as", "Visual changed", "Visuel modifié"),
@@ -231,6 +241,8 @@ const DONE: &[(&str, &str, &str)] = &[
     ("visual.calculation.remove", "Visual changed", "Visuel modifié"),
     ("visual.bind_hierarchy", "Visual changed", "Visuel modifié"),
     ("visual.set_action", "Visual changed", "Visuel modifié"),
+    ("visual.set_events", "Visual changed", "Visuel modifié"),
+    ("visual.add_event", "Event added", "Événement ajouté"),
     ("visual.set_title", "Visual changed", "Visuel modifié"),
     ("visual.set_sort", "Visual changed", "Visuel modifié"),
     ("visual.format", "Visual changed", "Visuel modifié"),
@@ -261,6 +273,7 @@ const DONE: &[(&str, &str, &str)] = &[
     ("visual.remove", "Visual deleted", "Visuel supprimé"),
     ("visual.cut", "Visual cut", "Visuel coupé"),
     ("visual.paste", "Visual pasted", "Visuel collé"),
+    ("visual.replace_fields", "Fields replaced", "Champs remplacés"),
     ("visual.duplicate", "Visual duplicated", "Visuel dupliqué"),
     ("visual.copy_format", "Formatting copied", "Mise en forme copiée"),
     ("visual.filter", "Filter applied", "Filtre appliqué"),

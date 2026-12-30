@@ -843,8 +843,71 @@ channel's own time included.
 - **Its size:** 7.49 MB in gzip in 0.15.2 and 7.55 MB in 0.16.0, for a budget of 8.
 - **An hour of these gestures**, once each, the two side by side: the module held 53.6 and 53.1 MiB after 30 minutes and as much after 60; the scripts 4 to 7.
   When they stop the page draws nothing.
-- A frame of the wheel over the table takes 33 ms of the page's thread in both versions
-  ([G1091](gaps-open.md#g1091-the-window-by-gesture-what-is-left-2026-12-29)).
+- A frame of the wheel over the table took 33 ms of the page's thread in both versions; it takes less than half since, below.
+
+### The browser app at the screen's rate (2026-12-29)
+
+**Where those milliseconds went.** A browser has no thread that draws the page: the window's own thread draws it between two frames. A
+profile of 60 frames of the wheel over a table of 100,000 rows (Chromium's sampler, names kept in the module, before the change):
+
+| Part of a frame | Share |
+|---|---:|
+| Layers laid over one another, a page, a visual, its body, its grid | 56 % |
+| What lies under each layer, copied for its text | 14 % |
+| Texts: their glyphs filled and coloured | 6 % |
+| Cells formatted | 5 % |
+| Rules, backgrounds and the rest of the drawing | 10 % |
+| The interface around the page, laid out | 4 % |
+| Triangles and WebGL, the page's texture included | 3 % |
+
+The rows came with the page or before they were needed: no frame waited for the server.
+
+**Measured** on Linux (4 cores, 16 GB, no graphics card), headless Chromium drawn on the processor, the version before and this one by turns,
+five runs each of `the_page_by_gesture`; medians of the runs in milliseconds, the range in brackets. The machine was slower that hour
+than for the table above. "The slowest of twenty" is the frame that one in twenty passes.
+
+| | Before | After |
+|---|---:|---:|
+| A table of 100,000 rows under the wheel, a frame | 41.1 (39.8–43.5) | 15.8 (15.2–16.3) |
+| the slowest of twenty | 56.6 (50.8–58.3) | 21.7 (17.0–22.6) |
+| A slicer of 500 members under the wheel, a frame | 12.2 (11.0–12.4) | 6.8 (6.7–7.1) |
+| the slowest of twenty | 17.4 (15.2–17.9) | 9.0 (9.0–10.7) |
+| One of 20 visuals resized, a frame | 52.2 (51.2–52.2) | 6.7 (6.1–6.8) |
+| the slowest of twenty | 68.3 (62.7–76.7) | 30.6 (27.1–35.0) |
+| The page zoomed by its slider, a frame | 5.0 (4.4–5.4) | 4.5 (4.3–5.2) |
+| the slowest of twenty | 1,325 (1,260–1,497) | 6.7 (6.5–99.9) |
+| 20 visuals under the pointer, a frame | 5.0 (4.7–5.8) | 4.8 (4.6–5.2) |
+| 100 visuals under the pointer, a frame | 6.4 (5.4–7.5) | 6.4 (5.7–6.9) |
+| 20 visuals: turned to again | 432 (406–474) | 412 (378–418) |
+| The module's memory at the end (MiB) | 535 (534–535) | 224 (205–303) |
+
+- A layer's clear pixels are passed over and its opaque ones copied; the others are computed as before (`lay_over`,
+  `crates/render/src/canvas.rs`). The coverage of the texts drawn last is kept, 6 MiB at most (`crates/render/src/runs.rs`): under the
+  wheel nearly every text was on the frame before. A table makes the tooltips of the rows it draws. The window gains by these too.
+- The page's texture is sent what changed, and is not made again (`show_in`, `crates/ui/src/pages.rs`).
+- While the page is zoomed its last picture is stretched, as in the window while its thread draws, and the page is drawn when the zoom
+  has rested for 0.12 s. A resize lays the page out again a fifth of the time at most; between two, the visual is stretched to its outline.
+- The pictures of the renderer are the same to the bit: 1,590 of them, light, dark and in high contrast, at five scales, from right to
+  left, with their hits and texts.
+
+**The window**, `cargo xtask ui-speed --base 53bd5baa --runs 3 --same-suite`: 40 measures are marked faster, 9 slower. Milliseconds, 100,000 rows:
+
+| | Before | After |
+|---|---:|---:|
+| A turn of the wheel over a table, to the rows drawn | 50.1 (48.1–53.8) | 38.1 (34.9–41.5) |
+| A table's thumb dragged far, to the rows drawn | 69.5 (66.7–81.9) | 45.6 (44.0–47.9) |
+| A page tab, the median | 54.9 (52.2–61.4) | 42.8 (42.7–51.4) |
+| A page of 20 visuals | 67.5 (64.1–73.5) | 50.4 (49.2–52.4) |
+| A visual resized, released to drawn | 52.5 (51.9–57.6) | 40.5 (36.3–41.9) |
+| The same, the slowest frame of the drag | 6.3 (5.4–7.6) | 2.8 (2.3–4.1) |
+
+What is slower is frames, none of them over 4 ms: the slowest one while a visual is scrolled (1.8 to 2.3 ms before, 3.2 to 4.0 now), probably the one that compares the
+new picture with the last to send what changed; and the Data view in Japanese, 1.6 (1.6–3.2) to 3.9 (3.3–5.5), whose cause was not looked for.
+
+**What the 36 MiB at the end of a report of 1,000,000 rows are** (`a_million_row_report_stays_responsive`, every allocation counted, two runs of each,
+test profile): nothing the app holds. What is allocated then is 87 to 88 MiB in 0.15.2 and 76 to 79 now. The rest is memory freed that the C library
+keeps, from 15 to 570 MiB from one run to the next of one build, and the program itself, of which 10 to 12 MiB more are read.
+The desktop app has another allocator, and was the same in both versions (230 and 239 MiB, above).
 
 ## Not covered
 

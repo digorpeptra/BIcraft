@@ -303,6 +303,59 @@ fn a_relationship_is_checked_on_the_rows_an_import_read() {
     }
 }
 
+/// The whole numbers of a Parquet file are seen to be keys as they were read: the check gives them no code, and names the row of
+/// one that is there twice, or is blank, as it does of others.
+#[test]
+fn a_relationship_gives_no_code_to_the_keys_of_a_parquet_file() {
+    use bicraft_parquet::write::{Column, File};
+    const ROWS: i64 = 100_000;
+    let ids = || (0..ROWS).map(|i| Some(i * 7919 % 100_003)).collect::<Vec<_>>();
+    let odd = |at: usize, with: Option<i64>| {
+        let mut all = ids();
+        all[at] = with;
+        all
+    };
+    let cases = [
+        (ids(), None),
+        (odd(99_999, Some(7919)), Some("duplicate values (row 100000)")),
+        (odd(70_000, None), Some("blank value (row 70001)")),
+    ];
+    for (ids, problem) in cases {
+        let dir = TempDir::new("one-side-parquet");
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "m", "culture": "en-US"}));
+        for (name, ids) in [("many", vec![Some(0)]), ("one", ids)] {
+            let file = dir.path().join(format!("{name}.parquet"));
+            let more = ids.iter().map(|_| Some(1)).collect();
+            let columns = File::new().group_rows(40_000);
+            let columns = columns
+                .column(Column::int64("Id", ids))
+                .column(Column::int64("N", more));
+            std::fs::write(&file, columns.to_bytes()).unwrap();
+            let before = SystemTime::now() - Duration::from_secs(60);
+            let written = std::fs::File::options().write(true).open(&file).unwrap();
+            written.set_modified(before).unwrap();
+            let path = file.display().to_string().replace('\\', "/");
+            let m = format!("let S = Parquet.Document(File.Contents(\"{path}\")) in S");
+            let import = json!({"name": name, "m": m, "data_root": dir.path()});
+            run(&mut s, "table.import", import);
+        }
+        let said = s.execute("relationship.add", &json!({"from": "many[Id]", "to": "one[Id]"}));
+        let said = said.map_or_else(|e| e, |v| v.to_string());
+        match problem {
+            Some(why) => assert!(said.contains(why), "{said}"),
+            None => {
+                assert!(!said.contains("values (row"), "{said}");
+                let codes = |kept: &mut Vec<super::Read>| {
+                    let one = kept.iter().find(|r| r.table == "one").unwrap();
+                    one.columns[0].1.numbered().len()
+                };
+                assert_eq!(s.read_rows.with(codes), 0, "nobody asked for their codes");
+            }
+        }
+    }
+}
+
 /// Rows read before something they depend on changed are not given: the file, its time alone, the query's
 /// options, the columns.
 #[test]

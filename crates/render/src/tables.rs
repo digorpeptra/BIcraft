@@ -573,9 +573,6 @@ pub struct Layout {
     /// sideways scroll position, `RenderOptions::scroll` under `hits::across_key`); clamped so
     /// that the last column ends the grid.
     pub first_col: usize,
-    /// A table's rows as data points (the viewer's `rowHit`): each row's grouping columns and
-    /// its tooltip; empty: rows are not clickable.
-    pub row_hits: Vec<(crate::hits::Point, Vec<(String, String)>)>,
     /// Per grid column, the data column of the measure (or aggregated column) its cells show:
     /// a click on such a cell selects the row and names that value, which See records follows.
     pub value_cols: Vec<Option<usize>>,
@@ -746,7 +743,6 @@ impl Layout {
             further: false,
             over: false,
             first_col: 0,
-            row_hits: Vec::new(),
             value_cols: Vec::new(),
             row_menu: Vec::new(),
             row_heads: Vec::new(),
@@ -949,6 +945,10 @@ fn thumb_len(len: f32, view: f32, content: f32) -> f32 {
     (track * (view / content.max(1.0))).clamp(THUMB_W.min(track), track)
 }
 
+/// A table's rows as data points (the viewer's `rowHit`), asked for those drawn: a body row's grouping
+/// columns and its tooltip; `None`: the row is not clickable.
+pub type RowHits<'a> = dyn Fn(usize) -> Option<(crate::hits::Point, Vec<(String, String)>)> + 'a;
+
 /// Draws the grid: column widths from the content (like the viewer) or the visual's
 /// `columnWidth`, header row(s), the rows that fit and the total row. Rows that overflow are
 /// Desktop's: the row cut by the bottom is drawn clipped, the total row stays at the bottom and
@@ -966,6 +966,7 @@ pub fn grid_table(
     top: &[Vec<(String, usize, bool)>],
     row_header: bool,
     lay: &Layout,
+    row_hit: &RowHits<'_>,
 ) {
     // Desktop 2.158: a report without a theme gets compact tables (columns sized to their
     // content, accent rules); themed reports get taller rows, a shaded header and banded rows
@@ -1667,7 +1668,8 @@ pub fn grid_table(
                 untag(target);
             }
             tag_row(target, false);
-            if let Some((pt, tip)) = lay.row_hits.get(k) {
+            let own_hit = row_hit(k);
+            if let Some((pt, tip)) = &own_hit {
                 // a row the selection leaves out fades under a white veil
                 if ctx.ix.selected(pt) == Some(false) {
                     target.rect(0.0, ry, table_w, row_h, Rgb::WHITE, 1.0 - crate::hits::DIM);
@@ -1706,9 +1708,8 @@ pub fn grid_table(
                 }
             }
             // a sparkline's points: each one's X and value, over the row's own hit
-            let action = lay
-                .row_hits
-                .get(k)
+            let action = own_hit
+                .as_ref()
                 .map_or(crate::hits::HitAction::None, |(pt, _)| ctx.ix.select(pt));
             for (c, i) in r.iter().zip(drawn.iter().copied()) {
                 let (x, w) = (
@@ -2040,39 +2041,31 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
     lay.first_col = ctx.scrolled_across();
     // a row is a point: its grouping columns (the selected rows stay, the others fade)
     if ctx.ix.on() {
-        lay.row_hits = rows
-            .iter()
-            .take(MAX_GRID_ROWS)
-            .map(|r| {
-                let pt: crate::hits::Point = cols
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.kind == "column")
-                    .map(|(i, _)| (i, r.get(i).cloned().unwrap_or(Value::Null)))
-                    .collect();
-                let tip = cols
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| {
-                        (
-                            c.name.clone(),
-                            crate::hits::cell_as(
-                                r.get(i).unwrap_or(&Value::Null),
-                                &ds.cf_in(r, i).unwrap_or_default(),
-                                ctx,
-                            ),
-                        )
-                    })
-                    .collect();
-                (pt, tip)
-            })
-            .collect();
         lay.value_cols = cols
             .iter()
             .enumerate()
             .map(|(i, c)| (c.kind == "measure" || c.kind == "aggregation").then_some(i))
             .collect();
     }
+    let row_hit = |k: usize| {
+        let r = rows.get(k).filter(|_| ctx.ix.on())?;
+        let pt: crate::hits::Point = cols
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.kind == "column")
+            .map(|(i, _)| (i, r.get(i).cloned().unwrap_or(Value::Null)))
+            .collect();
+        let tip = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let x = r.get(i).unwrap_or(&Value::Null);
+                let format = ds.cf_in(r, i).unwrap_or_default();
+                (c.name.clone(), crate::hits::cell_as(x, &format, ctx))
+            })
+            .collect();
+        Some((pt, tip))
+    };
     // Fluent 2: the grid under the visual's action buttons
     if ctx.fluent2 && !ctx.classic && !lay.head_hits {
         let top = action_band(cv, ctx, b, f, true);
@@ -2091,12 +2084,24 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                 &[],
                 false,
                 &lay,
+                &row_hit,
             );
             cv.draw(&g, 0.0, top, 1.0);
         }
         return;
     }
-    grid_table(cv, ctx, b, &heads, &body, total.as_deref(), &[], false, &lay);
+    grid_table(
+        cv,
+        ctx,
+        b,
+        &heads,
+        &body,
+        total.as_deref(),
+        &[],
+        false,
+        &lay,
+        &row_hit,
+    );
 }
 
 /// The action buttons Power BI Desktop drew over a table or matrix visual in the Fluent 2 base
@@ -3038,9 +3043,19 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     // the row headers are grid column 0; a value field's width goes to each of its columns
     let first_row = r_i.first().copied();
     let mut lay = Layout::of(f, &|c| (Some(c) == first_row).then_some(0));
-    let by_data = Layout::of(f, &|c| (c < cols.len()).then_some(c)).widths;
+    let by_data = Layout::of(f, &|c| (c < cols.len()).then_some(c));
+    // (its alignment too)
+    for (dc, al) in by_data.align {
+        let columns = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, sj))| v_i.get(*sj) == Some(&dc));
+        for (g, _) in columns {
+            lay.align.insert(g.saturating_add(1), al);
+        }
+    }
     lay.widths.clear();
-    for (dc, w) in by_data {
+    for (dc, w) in by_data.widths {
         if Some(dc) == first_row {
             lay.widths.insert(0, w);
         } else if let Some(j) = v_i.iter().position(|x| *x == dc) {
@@ -3131,12 +3146,24 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                 &tops,
                 true,
                 &lay,
+                &|_| None,
             );
             cv.draw(&g, 0.0, top, 1.0);
         }
         return;
     }
-    grid_table(cv, ctx, b, &heads, &body, total.as_deref(), &tops, true, &lay);
+    grid_table(
+        cv,
+        ctx,
+        b,
+        &heads,
+        &body,
+        total.as_deref(),
+        &tops,
+        true,
+        &lay,
+        &|_| None,
+    );
 }
 
 /// A matrix column: a column member shown with its values (a leaf, or collapsed), or the

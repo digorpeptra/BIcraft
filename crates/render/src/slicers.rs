@@ -1189,6 +1189,15 @@ fn range_word(ctx: &Ctx<'_>, r: &str, fr: bool) -> Option<String> {
     Some(ctx.t(key, if fr { frs } else { en }))
 }
 
+/// [`period_word`] in the UI language (`ui.strings` first).
+fn period_text(ctx: &Ctx<'_>, p: &str, fr: bool, this: bool) -> Option<String> {
+    let word = period_word(p, fr, this)?;
+    let single = this && period_word(p, fr, false) != Some(word);
+    let kind = if single { "this" } else { "period" };
+    let name: String = p.chars().filter(|c| !c.is_whitespace()).take(40).collect();
+    Some(ctx.t(&format!("{kind}_{}", name.to_ascii_lowercase()), word))
+}
+
 /// The period list's entry for a snapshot `period` / `time_period` ("calendar months" or
 /// "calendarmonths" both read).
 fn period_word(p: &str, fr: bool, this: bool) -> Option<&'static str> {
@@ -1252,8 +1261,8 @@ fn relative(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, fmt: &d
     };
     let period = match (sk(rel, "period"), sk(rel, "time_period")) {
         ("", "") => w.select.clone(),
-        ("", t) | (t, _) => period_word(t, w.fr, sk(rel, "range") == "this")
-            .map_or_else(|| cap(&t.chars().take(40).collect::<String>()), str::to_string),
+        ("", t) | (t, _) => period_text(ctx, t, w.fr, sk(rel, "range") == "this")
+            .unwrap_or_else(|| cap(&t.chars().take(40).collect::<String>())),
     };
     let set = rel.is_object();
     let boxes = [
@@ -2082,6 +2091,18 @@ mod tests {
         assert_eq!(period_word("months", false, false), Some("Months"));
         assert_eq!(period_word("weeks", true, true), Some("Semaine"));
         assert_eq!(period_word("fortnights", false, false), None);
+        // the snapshot's words first, of the period or of the one after "This"
+        let strings =
+            json!({"period_calendarmonths": "か月（暦）", "period_weeks": "週間", "this_weeks": "週"});
+        let snap = json!({"ui": {"strings_language": "ja", "strings": strings}});
+        let fonts = FontBook::bundled_only();
+        let ctx = Ctx::new(&snap, &fonts, None);
+        let said = |p: &str, this: bool| period_text(&ctx, p, false, this).unwrap();
+        assert_eq!(said("calendar months", true), "か月（暦）");
+        assert_eq!(
+            (said("weeks", false), said("weeks", true)),
+            ("週間".into(), "週".into())
+        );
         // a range held by the filter only shows the whole domain: both handles at the ends
         let rg = json!({"mode": "between", "range": {"from": "2025-01-15", "filter_only": true},
                         "domain": {"min": "2025-01-01", "max": "2025-02-01"}});

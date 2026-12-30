@@ -101,8 +101,13 @@ pub fn register(exe: &Path) -> Result<Vec<String>, String> {
     let dir = start_menu().ok_or("no APPDATA folder")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let lnk = dir.join(SHORTCUT);
-    std::fs::write(&lnk, crate::lnk::shortcut_bytes(&shortcut(exe)))
-        .map_err(|e| format!("{}: {e}", lnk.display()))?;
+    let bytes = crate::lnk::shortcut_bytes(&shortcut(exe)).ok_or_else(|| {
+        format!(
+            "no Start menu entry: the path of the program is longer than a shortcut holds (259 characters): {}",
+            exe.display()
+        )
+    })?;
+    std::fs::write(&lnk, bytes).map_err(|e| format!("{}: {e}", lnk.display()))?;
     done.push(format!("{} (AppUserModelID {APP_ID})", lnk.display()));
     Ok(done)
 }

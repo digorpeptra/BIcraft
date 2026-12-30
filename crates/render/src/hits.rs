@@ -273,7 +273,8 @@ pub enum HitAction {
     /// `slRelativePopup`, `slTextPopup`).
     Popup(Value),
     /// No click action of its own; a right click opens a menu about it: `{"kind": "matrix_row",
-    /// "page", "visual", "path": [values], "open": bool|null}` (a matrix row header).
+    /// "page", "visual", "path": [values], "open": bool|null}` (a matrix row header); `"kind":
+    /// "event", "link": string}`: a mark of events over a line chart and the web address it opens.
     Menu(Value),
 }
 
@@ -445,6 +446,9 @@ impl Hit {
             HitAction::Send { action, ctrl } => (action.clone(), *ctrl),
             HitAction::None if !self.tip.is_empty() => (Value::Null, false),
             HitAction::Popup(_) => (Value::Null, false),
+            HitAction::Menu(m) if m.get("kind").and_then(Value::as_str) == Some("event") => {
+                (Value::Null, false)
+            }
             HitAction::Menu(m) if m.get("kind").and_then(Value::as_str) == Some("scroll_view") => {
                 return Some(json!({"shape": self.shape_json(), "scroll": m}));
             }

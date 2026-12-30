@@ -917,7 +917,7 @@ fn a_type_step_says_which_columns_lose_decimals() {
             trace: Some(trace.clone()),
             ..r.opts.clone()
         };
-        super::load_m_chunks(&m, &opts, &mut |_| Ok(())).unwrap();
+        super::fast_chunks(&m, &opts, &mut |_| Ok(())).unwrap();
         assert_eq!(trace.rounded_columns(), [("n".to_string(), -0.25)], "{m}");
     }
 }
