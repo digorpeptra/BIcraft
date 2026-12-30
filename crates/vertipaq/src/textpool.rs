@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use crate::coded::{same_folded, text_tag};
 use crate::encode::{Runner, on_threads};
 use crate::growing::{gather, unfinished};
-use crate::texts::{TextRows, is_kept_whole};
+use crate::texts::{TextBlock, TextRows, is_kept_whole};
 use crate::{CellValue, CodedColumn, Error};
 
 /// The places a step of [`TextPool::near`] stands for (few in tests).
@@ -133,6 +133,118 @@ impl TextPool {
         let part = parts.get(after.checked_sub(1)?)?;
         part.buffer
             .text(place.checked_sub(part.first)?.checked_add(part.from)?)
+    }
+
+    /// The texts at `places`, where they are: those of each buffer together.
+    pub fn blocks(&self, places: std::ops::Range<usize>) -> impl Iterator<Item = TextBlock<'_>> + '_ {
+        let to = places.end.min(self.len);
+        let from = places.start.min(to);
+        let first = self.parts.partition_point(|p| p.first <= from).saturating_sub(1);
+        let mut parts = self.parts.get(first..).unwrap_or(&[]).iter().peekable();
+        std::iter::from_fn(move || {
+            loop {
+                let part = parts.next().filter(|p| p.first < to)?;
+                let end = parts.peek().map_or(self.len, |next| next.first).min(to);
+                let (Some(low), Some(high)) = (
+                    from.max(part.first).checked_sub(part.first),
+                    end.checked_sub(part.first),
+                ) else {
+                    continue;
+                };
+                let (low, high) = (low.checked_add(part.from)?, high.checked_add(part.from)?);
+                // (a part of no text)
+                if low >= high {
+                    continue;
+                }
+                let buffer = part.buffer.as_ref();
+                let start = match low.checked_sub(1) {
+                    Some(before) => *buffer.ends.get(before)?,
+                    None => buffer.start,
+                };
+                return Some(TextBlock {
+                    all: buffer.bytes.as_bytes(),
+                    ends: buffer.ends.get(low..high)?,
+                    start,
+                    gap: buffer.gap,
+                });
+            }
+        })
+    }
+
+    /// Each text in capital letters, or in small ones, at its place: `ascii` of those of a block that are all ASCII, whose
+    /// lengths it leaves, `other` of each of the others. `None`: they are too long for one buffer a block.
+    pub fn recased(
+        &self,
+        ascii: impl Fn(&mut [u8]) + Sync,
+        other: impl Fn(&str, &mut String) + Sync,
+    ) -> Option<TextPool> {
+        let made = on_threads(self.len.div_ceil(BLOCK.get()), |b| {
+            let from = b.saturating_mul(BLOCK.get());
+            let to = from.saturating_add(BLOCK.get()).min(self.len);
+            let texts = || (from..to).filter_map(|place| self.get(place));
+            let bytes = self
+                .blocks(from..to)
+                .map(|b| b.ends.last().map_or(0, |e| e.saturating_sub(b.start) as usize));
+            let mut out = Vec::with_capacity(bytes.fold(0, usize::saturating_add));
+            let mut ends: Vec<u32> = Vec::with_capacity(to.saturating_sub(from));
+            for block in self.blocks(from..to) {
+                let last = *block.ends.last()?;
+                if block.gap == 0 {
+                    // (side by side: all at once)
+                    let moved = u32::try_from(out.len()).ok()?;
+                    out.extend_from_slice(block.all.get(block.start as usize..last as usize)?);
+                    u32::try_from(out.len()).ok()?;
+                    ends.extend(
+                        block
+                            .ends
+                            .iter()
+                            .map(|e| e.wrapping_sub(block.start).wrapping_add(moved)),
+                    );
+                    continue;
+                }
+                let mut start = block.start;
+                for end in block.ends {
+                    let first = start.saturating_add(block.gap);
+                    out.extend_from_slice(block.all.get(first as usize..*end as usize)?);
+                    ends.push(u32::try_from(out.len()).ok()?);
+                    start = *end;
+                }
+            }
+            let plain = out.is_ascii();
+            if plain {
+                ascii(&mut out);
+                return Some((String::from_utf8(out).ok()?, ends, plain));
+            }
+            let mut out = String::with_capacity(out.len());
+            ends.clear();
+            for text in texts() {
+                other(text, &mut out);
+                ends.push(u32::try_from(out.len()).ok()?);
+            }
+            Some((out, ends, plain))
+        });
+        let (mut pool, mut plain) = (TextPool::default(), true);
+        for block in made {
+            let (bytes, ends, ascii) = block?;
+            plain &= ascii;
+            let runs = vec![(0, ends.len())];
+            // (no letter in another case is lost, nor one that is lost kept)
+            let whole = !self.odd;
+            pool.push(Taken {
+                buffer: Arc::new(Buffer {
+                    bytes,
+                    ends,
+                    start: 0,
+                    gap: 0,
+                }),
+                runs,
+                whole,
+                tags: Vec::new(),
+            });
+        }
+        // (what differs by more than case still does)
+        pool.apart = self.apart && plain;
+        Some(pool)
     }
 
     /// The texts in the order of their places.

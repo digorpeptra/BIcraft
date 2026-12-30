@@ -338,6 +338,14 @@ fn own_visuals_count_the_items_without_room() {
             "calendar" => of("day") + left("Days not drawn"),
             "mekko" => of("category") + left("Categories grouped as Other"),
             "org" => of("id"),
+            // a density cell holds several rows
+            "scatter" if c.name.contains("density") => {
+                let rows = c.out.hits.iter().filter_map(|(h, _)| h["rows"].as_array());
+                rows.flatten()
+                    .map(Value::to_string)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+            }
             "scatter" | "linearea" | "card" | "slicer" | "matrix" | "spec" => of("row"),
             // a node a link's end; a set, a bin: each sums its rows
             _ => continue,
@@ -558,6 +566,10 @@ fn the_line_follows_the_scroll() {
     let mut errors = Vec::new();
     for kind in SCROLLED {
         for (way, mut v) in ways(kind) {
+            if way == "usual range" {
+                // (these gauges have no trend, which the line says beside)
+                continue;
+            }
             scroll_to(kind, &mut v, 120);
             for [w, h] in SIZES {
                 let o = draw(kind, &v, w, h);

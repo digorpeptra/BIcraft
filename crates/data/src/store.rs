@@ -399,6 +399,8 @@ impl Packer {
 
     fn pack(&mut self, last: bool) -> io::Result<()> {
         use miniz_oxide::deflate::core::{TDEFLFlush, TDEFLStatus, compress_to_output};
+        // (a column of many rows takes seconds)
+        bicraft_env::deadline::check()?;
         let (out, mut failed) = (&mut self.out, None);
         let flush = if last {
             TDEFLFlush::Finish
@@ -469,6 +471,7 @@ impl Packed {
         out.write_all(&self.head)?;
         for from in (0..self.body.len()).step_by(SOME) {
             let to = from.saturating_add(SOME).min(self.body.len());
+            bicraft_env::deadline::check()?;
             out.write_all(&self.body.read_range(from..to)?)?;
         }
         Ok(())

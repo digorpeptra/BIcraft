@@ -37,6 +37,7 @@ use bicraft_pbix::structural::{
     self, ColumnValues, DataModelEditor, EncodedTable, NewColumnValues, PartitionRows, StructuralData,
     TableValues,
 };
+use bicraft_scan::pool::Looking as _;
 use bicraft_vertipaq::{CellValue, CodedColumn, GrowingColumn, JoinedColumn};
 use serde_json::{Map, Value, json};
 
@@ -55,12 +56,12 @@ use crate::write_memory::{Loading, WriteMemory};
 /// which streams the file (`docs/formats/data-sources.md`, *Fast CSV loading*).
 const MAX_CSV_BYTES: u64 = 256 << 20;
 /// Most rows of one table written or evaluated by a structural save.
-const MAX_ROWS: usize = bicraft_pbix::structural::MAX_ROWS;
+pub(crate) const MAX_ROWS: usize = bicraft_pbix::structural::MAX_ROWS;
 
 /// The M limits of a structural save's loads: [`MAX_ROWS`] rows, and the evaluator's default
 /// work per row (its step budget over its row cap) for each of them, so that the step budget
 /// does not cap the rows below [`MAX_ROWS`]; the time limit still bounds a runaway query.
-fn load_limits() -> bicraft_data::Limits {
+pub(crate) fn load_limits() -> bicraft_data::Limits {
     let d = bicraft_data::Limits::default();
     let per_row = d.max_steps / u64::try_from(d.max_rows.max(1)).unwrap_or(u64::MAX);
     bicraft_data::Limits {
@@ -244,7 +245,11 @@ fn coded(cols: RawCols) -> Result<Cols, String> {
 }
 
 fn coded_column(values: Vec<CellValue>) -> Result<CodedColumn, String> {
-    CodedColumn::from_values(values).map_err(|e| e.to_string())
+    let mut column = CodedColumn::with_capacity(values.len());
+    column
+        .extend(values.into_iter().looking())
+        .map_err(|e| e.to_string())?;
+    Ok(column)
 }
 
 /// Appends `more` (the next rows, the same columns) to `all` (empty: takes `more`).
@@ -1662,6 +1667,12 @@ fn literal_data(
     ld: &Load<'_>,
 ) -> Result<Option<(usize, Cols, Vec<u64>)>, String> {
     let root = ld.root;
+    if let Some((read, _)) = ld.read
+        && let Some(held) = read.fetched.stored(m, t)
+    {
+        let held = held?;
+        return Ok(Some((held.rows, stored_cols(m, true, held.columns)?, held.parts)));
+    }
     if t.partitions.len() > 1 {
         return partitioned_data(t, m, ld).map(Some);
     }
@@ -1815,8 +1826,25 @@ fn load_m_coded(
     m: &mut SemanticModel,
     expr: &str,
     opts: &bicraft_data::SourceOptions,
-    mut loading: Loading,
+    loading: Loading,
 ) -> Result<(usize, Cols), LoadError> {
+    let (rows, all) = load_m_growing(t, m, expr, opts, loading, false)?;
+    let mut all = finished(all).map_err(LoadError::Rows)?;
+    for (_, c) in &mut all {
+        c.shrink_to_fit();
+    }
+    Ok((rows, all))
+}
+
+/// [`load_m_coded`], the rows as they were read; `later`: of columns a question may never read ([`append_rows`]).
+pub(crate) fn load_m_growing(
+    t: &Table,
+    m: &mut SemanticModel,
+    expr: &str,
+    opts: &bicraft_data::SourceOptions,
+    mut loading: Loading,
+    later: bool,
+) -> Result<(usize, GrowingCols), LoadError> {
     let name = t.name.clone();
     let mut chunk_of = |m: &mut SemanticModel, data: Chunk, all: &mut GrowingCols, rows: &mut usize| {
         let read = data.read();
@@ -1825,7 +1853,7 @@ fn load_m_coded(
         if total > MAX_ROWS {
             return Err(format!("more than {MAX_ROWS} rows"));
         }
-        append_values(all, cols)?;
+        append_rows(all, cols, later)?;
         *rows = total;
         loading.grown(total, all, read)
     };
@@ -1861,10 +1889,6 @@ fn load_m_coded(
             rows = 0;
             chunk_of(m, data, &mut all, &mut rows).map_err(LoadError::Rows)?;
         }
-    }
-    let mut all = finished(all).map_err(LoadError::Rows)?;
-    for (_, c) in &mut all {
-        c.shrink_to_fit();
     }
     Ok((rows, all))
 }
@@ -2779,10 +2803,20 @@ pub(crate) fn table_import(s: &mut Session, p: &Value) -> Result<Value, String> 
             "description",
             "data_root",
             "allow_connectors",
+            "load",
         ],
     )?;
     let replace = opt_bool(p, "replace")?.unwrap_or(false);
-    import(s, p, replace, false)
+    if !opt_bool(p, "load")?.unwrap_or(false) {
+        return import(s, p, replace, false);
+    }
+    if s.server.is_some() {
+        return Err("`load`: a server's workspace holds no rows in memory; model.refresh loads them".into());
+    }
+    // (a command that fails leaves the model as it was: `history.rs`)
+    let mut out = import(s, p, replace, false)?;
+    crate::fetched::load(s, p, &mut out)?;
+    Ok(out)
 }
 
 /// `table.set_data`: new data for an existing table.

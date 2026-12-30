@@ -5,12 +5,17 @@
 // engine's golden tests.
 "use strict";
 
-import { Look, clipTo, estW, swatch, textW } from "./style";
+import { Ink } from "./contrast";
+import { lower } from "./direction";
+import { Key, keyOf, pushKey, reach } from "./legend";
+import { Look, clipTo, estW, textW } from "./style";
 
 /** The legend's places (`legend.position`). */
 export const PLACES = ["Top", "Bottom", "Left", "Right"];
 /** The visual's edge, and the gap between the column and the plot. */
 const PAD = 8;
+/** The room between the column and the plot beyond the plot's own margin: 11 px in all. */
+const GAP = 3;
 /** The widest item, its swatch included, and the most of the visual the column takes. */
 const WIDEST = 154;
 const SHARE = 0.4;
@@ -34,13 +39,13 @@ function fitted(s: string, size: number, width: number): string {
     return n < 2 ? "" : clipTo(s, n);
 }
 
-/** The width a legend of `names` under `title` takes from a visual `w` wide, its gap to the plot included (0: no room for one). */
-export function sideWidth(title: string, names: string[], size: number, w: number): number {
+/** The width a legend of `names` under `title`, their swatches `key`, takes from a visual `w` wide, its gap to the plot included (0: no room for one). */
+export function sideWidth(title: string, names: string[], key: Key, size: number, w: number): number {
     let inner = estW(title, size);
     for (const n of names) {
-        inner = Math.max(inner, 14 + estW(n, size));
+        inner = Math.max(inner, reach(key) + estW(n, size));
     }
-    const wide = Math.min(Math.min(inner + 1, WIDEST) + PAD, Math.floor(w * SHARE));
+    const wide = Math.min(Math.min(inner + 1, WIDEST) + PAD + GAP, Math.floor(w * SHARE));
     return wide >= PAD + 10 ? wide : 0;
 }
 
@@ -51,12 +56,25 @@ export function sideHolds(title: string, size: number, below: number, h: number)
 
 /** The column's left edge in a visual `w` wide, `wide` as `sideWidth` gives it. */
 export function sideLeft(place: string, wide: number, w: number): number {
-    return place === "Left" ? PAD : w - wide;
+    return place === "Left" ? PAD : w - wide + GAP;
+}
+
+/** The widest text in a column `wide` pixels wide, `from` pixels after its left edge. */
+export function sideRoom(wide: number, from: number): number {
+    return wide - PAD - GAP - from;
+}
+
+/** Moves a column drawn from primitive `from` on and ending at `end` along its side: where the look says, down to the foot of a visual `h` tall. */
+export function settleSide(out: any[], from: number, end: number, h: number, k: Look): void {
+    const dy = (h - PAD - end) * (k.align || 0);
+    if (dy > 0) {
+        lower(out, from, dy);
+    }
 }
 
 /** The column's title at the top (none when empty); the top of what is under it. `dress` gives a text its settings. */
 export function sideTitle(out: any[], k: Look, title: string, x: number, wide: number, size: number, dress: (p: any) => any): number {
-    const s = fitted(title, size, wide - PAD);
+    const s = fitted(title, size, sideRoom(wide, 0));
     if (s === "") {
         return PAD + 4;
     }
@@ -64,23 +82,30 @@ export function sideTitle(out: any[], k: Look, title: string, x: number, wide: n
     return PAD + 4 + Math.max(size, 10) + 6;
 }
 
-/** Draws the legend in its column, as many rows as the height `h` holds; `mark` what tells swatch `i` apart in high contrast. */
-export function sideLegend(out: any[], k: Look, place: string, wide: number, title: string, names: string[], colors: string[], size: number, ink: string, w: number, h: number, dress: (p: any) => any, mark: (p: any, i: number) => any): void {
+/** Draws the legend in its column, as many rows as the height `h` holds; `inkAt` what tells swatch `i` apart in high contrast. */
+export function sideLegend(out: any[], k: Look, place: string, wide: number, title: string, names: string[], colors: string[], key: Key, size: number, ink: string, w: number, h: number, dress: (p: any) => any, inkAt: (i: number) => { kind: Ink["kind"] | ""; n: number }): void {
     const x = sideLeft(place, wide, w);
+    const from = out.length;
+    const after = reach(key);
     const tall = Math.max(size, 10);
     let y = sideTitle(out, k, title, x, wide, size, dress);
     // as many rows as the height holds, the last one how many are left out when some are
     const rows = Math.max(Math.floor((h - PAD - y + 6) / (tall + 6)), 0);
     const shown = names.length > rows ? Math.max(rows - 1, 0) : names.length;
     for (let i = 0; i < shown; i++) {
-        out.push(mark(swatch(k, x, y + tall / 2 - 5, 10, colors[i]), i));
-        const s = fitted(names[i], size, wide - PAD - 14);
+        const mark = inkAt(i);
+        // each its mark's shape, in the room of the widest
+        const shape = key === "disc" || (key !== "bar" && mark.kind === "dash") || mark.kind === "" ? key : keyOf(mark.kind);
+        pushKey(out, k, shape, x, y + tall / 2, colors[i], mark.kind, mark.n);
+        const s = fitted(names[i], size, sideRoom(wide, after));
         if (s !== "") {
-            out.push(dress(textW(x + 14, y + tall / 2, s, size, ink, "start", 0, 400)));
+            out.push(dress(textW(x + after, y + tall / 2, s, size, ink, "start", 0, 400)));
         }
         y += tall + 6;
     }
     if (names.length > rows && rows > 0) {
-        out.push(dress(textW(x + 14, y + tall / 2, "+" + (names.length - shown), size, ink, "start", 0, 400)));
+        out.push(dress(textW(x + after, y + tall / 2, "+" + (names.length - shown), size, ink, "start", 0, 400)));
+        return;
     }
+    settleSide(out, from, y - 6, h, k);
 }

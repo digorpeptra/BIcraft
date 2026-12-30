@@ -713,6 +713,7 @@ fn embedded(a: SocketAddr, file: &str, role: Role) -> (String, Page) {
             user: (role == Role::User).then(|| "u-user".into()),
             custom_data: None,
             exports: embed::Exports::from_names(["data", "pdf"]).unwrap(),
+            lang: None,
             ttl_secs: 3600,
         },
     )

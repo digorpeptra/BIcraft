@@ -197,11 +197,12 @@ fn find<'a>(run: &'a Value, key: &str) -> Result<&'a Value, String> {
         let named = find(run, text)?;
         let y = num(named, "y");
         els.iter().find(|e| {
-            e["t"] == "rect"
+            let square = e["t"] == "rect"
                 && num(e, "width") == 10.0
                 && num(e, "height") == 10.0
-                && (num(e, "y") + 5.0 - y).abs() < 1.0
-                && (span(e).0 - span(named).0).abs() < 60.0
+                && (num(e, "y") + 5.0 - y).abs() < 1.0;
+            let disc = e["t"] == "circle" && num(e, "r") == 5.0 && (num(e, "cy") - y).abs() < 1.0;
+            (square || disc) && (span(e).0 - span(named).0).abs() < 60.0
         })
     } else {
         els.iter().find(|e| e["t"] == "text" && e["s"] == key)

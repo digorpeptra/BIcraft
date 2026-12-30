@@ -3,12 +3,50 @@
 //! without the empty ones and the
 //! translators' notes. A new file in the folder is a new language, with no code to change.
 //!
+//! Draws the logo's styles (`assets/logo/`) as the pictures `src/logo.rs` holds.
+//!
 //! Role: convert language
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::Value;
+
+/// Each style's drawings, as `logo-<style>-icon.png` and `logo-<style>-small.png`: the main logo's,
+/// then those of `styles/`. A style without a plainer drawing for small sizes is drawn whole.
+fn logos(to: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let from = Path::new(&std::env::var("CARGO_MANIFEST_DIR")?).join("../../assets/logo");
+    println!("cargo::rerun-if-changed={}", from.display());
+    // the browser app, downloaded, shows none larger than 48 points
+    let web = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
+    let icon_px = if web { 128 } else { 256 };
+    let mut styles = vec![(
+        "modern".to_string(),
+        from.join("bicraft-icon.svg"),
+        from.join("bicraft-icon-small.svg"),
+    )];
+    for e in std::fs::read_dir(from.join("styles"))? {
+        let p = e?.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if let Some(style) = name.strip_suffix("-icon.svg") {
+            let small = p.with_file_name(format!("{style}-small.svg"));
+            styles.push((style.to_string(), p.clone(), small));
+        }
+    }
+    for (style, icon, small) in styles {
+        let small = if small.is_file() { &small } else { &icon };
+        for (svg, kind, px) in [(&icon, "icon", icon_px), (small, "small", 48)] {
+            let tree = resvg::usvg::Tree::from_data(&std::fs::read(svg)?, &resvg::usvg::Options::default())
+                .map_err(|e| format!("{}: {e}", svg.display()))?;
+            let mut pm = tiny_skia::Pixmap::new(px, px).ok_or("no picture")?;
+            let size = tree.size();
+            let fit = tiny_skia::Transform::from_scale(px as f32 / size.width(), px as f32 / size.height());
+            resvg::render(&tree, fit, &mut pm.as_mut());
+            std::fs::write(to.join(format!("logo-{style}-{kind}.png")), pm.encode_png()?)?;
+        }
+    }
+    Ok(())
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = Path::new(&std::env::var("CARGO_MANIFEST_DIR")?).join("lang");
@@ -26,6 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     files.sort();
     let to = std::env::var("OUT_DIR")?;
     let to = Path::new(&to);
+    logos(to)?;
     let mut out = String::from("static FILES: &[File] = &[\n");
     for p in files {
         let bad = |what: &str| format!("{}: {what}; run `cargo xtask lang --check`", p.display());

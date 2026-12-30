@@ -21,7 +21,7 @@ use crate::canvas::Canvas;
 use crate::charts::Bx;
 use crate::data::{Ctx, Dataset};
 use crate::inks::Ink;
-use crate::legends::{Place, SWATCH};
+use crate::legends::{Key, Place};
 use crate::look::Look;
 use crate::own_hits;
 use crate::spec::{
@@ -37,6 +37,8 @@ pub mod bullet;
 pub mod dumbbell;
 #[path = "bvis_histogram.rs"]
 pub mod histogram;
+#[path = "bvis_spread.rs"]
+mod spread;
 
 /// The visuals, by the kind the snapshot's `bicraft_visual.kind` names.
 pub const KINDS: &[&str] = &["histogram", "bullet", "box_plot", "dumbbell"];
@@ -312,7 +314,7 @@ pub(crate) fn number_text(v: f64, f: &str, lang: &str) -> Option<String> {
     if bicraft_locale::vb::is_date_format(f) {
         return None;
     }
-    let loc = crate::fmt::Locale::new(lang);
+    let loc = crate::fmt::Locale::new(crate::visual_words::culture_of(lang).name);
     let f = crate::scale_commas(f);
     bicraft_locale::vb::format(bicraft_locale::vb::Value::Number(v), &f, loc.culture)
         .filter(|s| !s.is_empty())
@@ -411,6 +413,13 @@ impl Opts<'_> {
         self.num(obj, prop, def, lo, hi).floor()
     }
 
+    /// One of the texts `items`, else the first.
+    pub fn choice(&self, obj: &str, prop: &str, items: &[&'static str]) -> &'static str {
+        let v = self.get(obj, prop).and_then(Value::as_str);
+        let known = items.iter().copied().find(|i| Some(*i) == v);
+        known.or(items.first().copied()).unwrap_or_default()
+    }
+
     pub fn flag(&self, obj: &str, prop: &str, def: bool) -> bool {
         self.get(obj, prop).and_then(Value::as_bool).unwrap_or(def)
     }
@@ -418,7 +427,9 @@ impl Opts<'_> {
     /// The look (`crate::look`): the `style` object's options and the theme the renderer adds
     /// as `$theme` (`{colors}`).
     pub fn look(&self) -> Look {
-        Look::of(self.0.get("style"), self.0.get("$theme"))
+        let mut k = Look::of(self.0.get("style"), self.0.get("$theme"));
+        k.align = crate::look::along(self.get("legend", "align"));
+        k
     }
 
     /// A `#RRGGBB` colour (upper case), else `def`.
@@ -889,12 +900,12 @@ pub(crate) fn row_extra(k: &Look, t: &TextOpts) -> f64 {
     }
 }
 
-/// The height of a legend row of text `t`.
+/// The height of a legend row of text `t`, what follows it 11 px away.
 pub(crate) fn legend_row(k: &Look, t: &TextOpts) -> f64 {
-    18.0 + (t.set.size - k.name).max(0.0)
+    18.0 + k.legend_gap() + (t.set.size - k.name).max(0.0)
 }
 
-/// A legend row from `top`: a 10 px swatch and the name of each item in the text of `t`, as the
+/// A legend row from `top`: a disc and the name of each item in the text of `t`, as the
 /// Spec visual draws it, after its `title` ("": none), from item `first` with how many are out of
 /// view when they do not all fit; item `hollow` is a ring in high contrast. Returns the view of a
 /// row that overflows.
@@ -910,6 +921,7 @@ pub(crate) fn legend(
     hollow: Option<usize>,
     first: usize,
 ) -> Option<crate::legends::LegendView> {
+    let from = out.len();
     let size = t.set.size;
     let cy = top + 9.0 + (size - k.name).max(0.0) / 2.0;
     let mut x0 = PAD;
@@ -923,7 +935,7 @@ pub(crate) fn legend(
         }
     }
     let names: Vec<String> = items.iter().map(|(n, _)| n.clone()).collect();
-    let height = legend_row(k, t);
+    let height = legend_row(k, t) - k.legend_gap();
     let at = Place {
         x0,
         right: w - PAD,
@@ -932,21 +944,23 @@ pub(crate) fn legend(
         bar: top + height - 4.0,
         gap: 12.0,
         size,
+        key: Key::Disc.reach(k),
     };
     let row = crate::legends::row(&names, &|s| crate::look::clip_to(s, 30), at, first, k.text);
     for (j, x, name) in row.entries {
         let c = items.get(j).map_or("", |(_, c)| c.as_str());
-        let s = k.swatch(x, cy - 5.0, 10.0, c);
-        out.push(if hollow == Some(j) {
-            s.inked(Ink::Hollow)
+        let ink = if hollow == Some(j) {
+            Ink::Hollow
         } else {
-            s
-        });
-        out.push(dressed(text(x + SWATCH, cy, name, size, k.text, "start", 0.0), t));
+            Ink::Plain
+        };
+        Key::Disc.push(out, k, x, cy, c, ink);
+        out.push(dressed(text(x + at.key, cy, name, size, k.text, "start", 0.0), t));
     }
     if let Some((x, s)) = row.mark {
         out.push(dressed(text(x, cy, s, size, k.text, "start", 0.0), t));
     }
+    crate::legends::settle(out, from, row.end, w - PAD, k);
     row.view
 }
 
@@ -1027,12 +1041,18 @@ pub fn layout_units(
     let (mut out, mut u) = laid_out(kind, data, o, w, h)?;
     // what it leaves out is said on a line under it: laid out again a line lower
     let room = u.cuts.room(h);
-    if room < h {
+    let mut said = room < h;
+    if said {
         let lower = laid_out(kind, data, o, w, room)?;
-        if !lower.0.is_empty() || out.is_empty() {
+        said = !lower.0.is_empty() || out.is_empty();
+        if said {
             (out, u) = lower;
-            u.cuts.say(&mut out, &o.look(), lang_in(data), w, h);
         }
+    }
+    let k = o.look();
+    crate::readable::settle(&mut out, &k, h);
+    if said {
+        u.cuts.say(&mut out, &k, lang_in(data), w, h);
     }
     let items = data.cols.iter().map(|c| c.cells.len()).max().unwrap_or(0);
     let unplaced = u.cuts.unplaced(!u.hits.is_empty(), items, w, h);
@@ -1114,7 +1134,7 @@ pub(crate) fn body(
     let mut data = if ds.empty {
         Data::default()
     } else {
-        data_of(ds, &ctx.ui_lang)
+        data_of(ds, &ctx.own_lang)
     };
     data.locale.clone_from(&ctx.locale);
     let mut opts = bv.get("options").cloned().unwrap_or(Value::Null);
@@ -1122,7 +1142,7 @@ pub(crate) fn body(
         opts = json!({});
     }
     if let Some(o) = opts.as_object_mut() {
-        o.insert("$theme".into(), crate::spec::theme_value(ctx));
+        o.insert("$theme".into(), crate::spec::theme_value(v, ctx));
         o.insert("$legendFirst".into(), json!(ctx.scrolled_legend()));
         if let Some(t) = bv.get("text").filter(|t| t.is_object()) {
             o.insert("$text".into(), t.clone());

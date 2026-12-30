@@ -107,6 +107,19 @@ impl Run<'_, '_, '_> {
         !self.eng.outer.visual && up_to_root(f).iter().all(|at| at.shown.is_none())
     }
 
+    /// The `ALLSELECTED` of a `CALCULATE` in `f` that take something away: none where every filter was written. Those on columns
+    /// of several tables stay whole there, where taking them away and putting them back would cut them in two (G1257).
+    pub(super) fn taken_back<'c>(
+        &self,
+        selected: &'c [Option<HashSet<ColId>>],
+        f: &Rc<Frame>,
+    ) -> &'c [Option<HashSet<ColId>>] {
+        match self.eng.shadow && self.is_all_written(f) {
+            true => &[],
+            false => selected,
+        }
+    }
+
     /// Whether what `ALLSELECTED` goes back to is told to be the same for all the rows of `f`, without making it.
     pub(super) fn back_is_one(&self, f: &Rc<Frame>) -> bool {
         let mut frames = up_to_root(f);

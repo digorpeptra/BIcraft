@@ -6,10 +6,11 @@
 // The TypeScript twin of crates/render/src/chart_pack/scatter.rs.
 "use strict";
 
-import { Out, PAD, Prim, axisInk, cellLabel, cellNum, cellText, circle, compact, dashes, dressed, est, fit, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendAside, legendExtra, legendPlace, legendTitle, line, localNum, pctLabel, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, placesOf, plotBack, poly, rect, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { Out, PAD, Prim, axisInk, cellLabel, cellNum, cellText, circle, compact, dashes, dressed, est, fit, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendAside, legendPlace, legendTitle, line, localNum, pctLabel, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, placesOf, plotBack, poly, rect, rowsOf, shownOr, text, textIn, unitText, legendFoot, legendRow } from "./kit";
+import { Clear } from "./runtime/clear";
 import { rowColorIn } from "./runtime/fills";
-import { Domain, domain, inside, tickDecimals } from "./spec";
-import { Look, bar, boxed, color, dim, mix, pushCard, textW, valueWeight } from "./runtime/style";
+import { Domain, TextOpts, domain, inside, tickDecimals } from "./spec";
+import { Look, bar, boxed, color, dim, mix, pushCard, textW, valueWeight, bold, ledBy } from "./runtime/style";
 import { inked } from "./runtime/contrast";
 import { Cut, cut, nothing, unread } from "./runtime/cuts";
 import { everyTick, meets, nameIn, titled } from "./runtime/room";
@@ -89,8 +90,16 @@ function odd(j: number): number {
 
 /** Lays out `{rows: [[details, legend, x, y, size]], names, options, selected?}` in a `w`×`h` visual. */
 export function layoutScatter(input: any, w: number, h: number): Out {
+    const asked = { full: false };
+    const out = laid(input, w, h, false, asked);
+    // no room for a name among its quadrant's points: a row of its own over the plot
+    return asked.full ? laid(input, w, h, true, asked) : out;
+}
+
+/** `layoutScatter`; `row`: the upper quadrants' names have a row over the plot. `asked.full`: one of them found no place among the points. */
+function laid(input: any, w: number, h: number, row: boolean, asked: { full: boolean }): Out {
     const o = optionsOf(input);
-    const k = lookOfInput(input);
+    let k = lookOfInput(input);
     const lang = langOf(input);
     const cuts: Cut[] = [];
     const out: Out = { prims: [], hits: [], cuts };
@@ -119,7 +128,7 @@ export function layoutScatter(input: any, w: number, h: number): Out {
         nothing(cuts, false);
         return out;
     }
-    const size = optNum(o, "markerSize", 2, 20, 5);
+    const size = optNum(o, "markerSize", 2, 20, bold(k) ? 7 : 5);
     let fill = optBool(o, "markerFill", true);
     const border = optBool(o, "markerBorder", true);
     if (!fill && !border) {
@@ -168,22 +177,27 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     }
     const xd = domain(xs, false, optNumOrNull(o, "xStart"), optNumOrNull(o, "xEnd"), 5);
     const yd = domain(ys, false, optNumOrNull(o, "yStart"), optNumOrNull(o, "yEnd"), 5);
+    k = ledBy(k, groups);
     // the groups' colours, or the one marker colour set
     const colors = groups.map((g, i) => (other(i) ? otherInk(k) : optColor(o, "markerColor", color(k, i))));
+    const useDensity = density === "on" || (density === "auto" && pts.length > threshold);
     pushCard(p, k, w, h);
     const named = showLegend && place !== "" && !(groups.length === 1 && groups[0] === "");
     // the legend at the left or right takes its column from the plot
-    const side = named ? legendAside(out, k, place, lgTitle, groups, colors, w, h, tg, "shape") : 0;
+    // (cells of a density view have no group: a scale of their colours takes the legend's row)
+    const side = named && !useDensity ? legendAside(out, k, place, lgTitle, groups, colors, w, h, tg, "shape") : 0;
     w -= side;
     const withLegend = named && side === 0;
     let top = PAD;
     // the legend's row: at the top, or at the bottom under the x title
-    const legendRow = withLegend ? 20 + legendExtra(k, tg) : 0;
-    if (withLegend && legendTop) {
+    const rowH = withLegend ? legendRow(k, tg) : 0;
+    if (withLegend && legendTop && !useDensity) {
         legend(out, input, k, lgTitle, groups, colors, PAD, PAD + 4, w - PAD, tg, "shape");
-        top = PAD + legendRow;
     }
-    const bottom = legendTop ? 0 : legendRow;
+    if (legendTop) {
+        top = PAD + rowH;
+    }
+    const bottom = legendTop ? 0 : rowH;
     const yMax = Math.max(Math.abs(yd.lo), Math.abs(yd.hi));
     const yLabels = yd.ticks.map((t) => unitText(ty, t, yMax, lang, tickText(t, yd, lang)));
     let lw = 0;
@@ -203,12 +217,19 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     } else {
         top += 6;
     }
+    const namesAt = top + 5;
+    top += row ? k.tick + 5 : 0;
     // the strips leave a small visual to the points
     const strips = marginals !== "none" && w >= STRIPS[0] && h >= STRIPS[1];
     const y0 = top + (strips ? STRIP : 0);
-    const x1 = w - PAD - (strips ? STRIP : 0);
+    // (half a point stands past the plot's right edge)
+    const past = side > 0 && place === "Right" ? 5 : 0;
+    const x1 = w - PAD - (strips ? STRIP : past);
     const xRow = showX ? 18 + Math.max(tx.set.size - k.tick, 0) : 4;
-    const titleRow = xTitle !== "" ? 14 + Math.max(txt.set.size - k.tick, 0) : 0;
+    // (without a title, the notes have its row to themselves)
+    const read = unread(input, MAX_POINTS);
+    const densitySaid = useDensity && titled(h);
+    const titleRow = xTitle === "" && (densitySaid || (read !== null && read.length > 1)) ? 14 : xTitle !== "" ? 14 + Math.max(txt.set.size - k.tick, 0) : 0;
     const y1 = h - PAD - xRow - titleRow - bottom;
     if (x1 - x0 < 20 || y1 - y0 < 20) {
         return out;
@@ -241,19 +262,17 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     const axis = axisInk(o, k);
     p.push(line(x0, y1, x1, y1, axis, 1));
     p.push(line(x0, y0, x0, y1, axis, 1));
-    if (withLegend && !legendTop) {
-        legend(out, input, k, lgTitle, groups, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg, "shape");
+    if (withLegend && !legendTop && !useDensity) {
+        legend(out, input, k, lgTitle, groups, colors, PAD, legendFoot(k, tg, h), w - PAD, tg, "shape");
     }
     // the notes: the points left out past the cap, the density view
     const notes: string[] = [];
-    const read = unread(input, MAX_POINTS);
     if (read !== null && read.length > 1) {
         const a = localNum(fmtFixed(read[0], 0), lang);
         const b = localNum(fmtFixed(read[1], 0), lang);
         notes.push(word(lang, "First {0} of {1} points", a, b));
     }
-    const useDensity = density === "on" || (density === "auto" && pts.length > threshold);
-    if (useDensity) {
+    if (densitySaid) {
         const n = localNum(fmtFixed(pts.length, 0), lang);
         notes.push(word(lang, "{0} points, density view", n));
     }
@@ -269,23 +288,16 @@ export function layoutScatter(input: any, w: number, h: number): Out {
             p.push(dressed(text(x1, h - PAD - 5 - bottom - Math.max(txt.set.size - k.tick, 0) / 2, s, txt.set.size, k.text, "end"), txt));
         }
     }
-    // the quadrants' shares keep their place: no label lies over them
-    const held: number[][] = [];
     if (quadrants) {
-        const from = p.length;
-        quadrantMarks(p, k, o, pts, qx, qy, xd, yd, sx, sy, x0, x1, y0, y1, lang);
-        for (const q of p.slice(from)) {
-            if (q.t === "text") {
-                const wide = est(q.text, q.size);
-                const a = q.anchor === "end" ? q.x - wide : q.x;
-                held.push([a - 2, q.y - q.size / 2 - 1, a + wide + 2, q.y + q.size / 2 + 1]);
-            }
-        }
+        quadrantLines(p, k, o, qx, qy, xd, yd, sx, sy, x0, x1, y0, y1);
     }
     // the marks: points (largest behind) or density cells
     const radius: number[] = [];
     if (useDensity) {
-        densityCells(out, k, o, pts, hexSize, sx, sy, x0, y0);
+        const most = densityCells(out, k, o, pts, hexSize, sx, sy, x0, y0);
+        if (withLegend) {
+            densityScale(p, k, o, most, (legendTop ? PAD + 4 : legendFoot(k, tg, h)) + 5 + Math.max(tg.set.size - k.name, 0) / 2, w, lang, tg);
+        }
         for (let i = 0; i < pts.length; i++) {
             radius.push(0);
         }
@@ -329,6 +341,21 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     if (strips) {
         stripMarks(p, k, o, marginals, pts, xd, yd, sx, sy, x0, x1, y0, y1);
     }
+    // what a word keeps clear of: the points (or the cells) and the trend's line
+    const clear = new Clear();
+    if (quadrants || trend) {
+        pts.forEach((q, i) => {
+            // (a cell's middle may be as far as its radius from a point in it)
+            const r = useDensity ? 2 * hexSize : radius[i] + 1;
+            clear.mark([sx(q.x) - r, sy(q.y) - r, sx(q.x) + r, sy(q.y) + r]);
+        });
+        const fitted = trend ? trendOf(pts, mx, my) : null;
+        if (fitted !== null) {
+            clear.line(0, [xd.lo, xd.hi].map((x) => [sx(x), sy(fitted[0] + fitted[1] * x)]));
+        }
+    }
+    // the quadrants' names keep their place: no label lies over them
+    const held = quadrants ? quadrantNames(p, k, o, pts, qx, qy, sx, sy, x0, x1, y0, y1, lang, clear, row ? namesAt : null, asked) : [];
     // the point labels: the top N by y, or the selected rows
     let chosen: number[] = [];
     if (labelMode === "top") {
@@ -387,7 +414,9 @@ export function layoutScatter(input: any, w: number, h: number): Out {
         // a label that would lie over a quadrant's share goes a line down, or up
         const boxAt = (t: number) => [bx0, t - half, bx0 + tw, t + half];
         const down = fontSize + 4;
-        const ty = [at, at + down, at - down].filter((t) => t - half >= y0 - 0.01 && t + half <= y1 + 0.01 && !held.some((b) => meets(b, boxAt(t))))[0];
+        // (nor over a point, where one of the three is free)
+        const open = [at, at + down, at - down].filter((t) => t - half >= y0 - 0.01 && t + half <= y1 + 0.01 && !held.some((b) => meets(b, boxAt(t))));
+        const ty = open.filter((t) => !over(bx0, bx0 + tw, t)).concat(open)[0];
         if (ty === undefined) {
             continue;
         }
@@ -400,20 +429,13 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     // the trend's R² text keeps clear of the point labels; a label it cannot avoid is left out
     let r2box: number[] | null = null;
     if (trend) {
-        r2box = trendMarks(p, k, o, pts, mx, my, xd, yd, sx, sy, x0, x1, y0, y1, tags.map((t) => t.box).concat(held), lang);
+        r2box = trendMarks(p, k, o, pts, mx, my, xd, yd, sx, sy, x0, x1, y0, y1, tags.map((t) => t.box).concat(held), clear, lang);
     }
-    // a plate of the surface's colour behind a text that lies over points
-    const plateOf = (b: number[]): Prim => {
-        const plate = rect(b[0] - 2, b[1] - 1, b[2] - b[0] + 4, b[3] - b[1] + 2, k.surface, 0.9);
-        plate.rx = 3;
-        plate.role = "pill";
-        return plate;
-    };
     if (r2box !== null) {
         const b = r2box;
         const under = pts.some((o, j) => sx(o.x) + radius[j] > b[0] && sx(o.x) - radius[j] < b[2] && sy(o.y) + radius[j] > b[1] && sy(o.y) - radius[j] < b[3]);
         if (useDensity || under) {
-            p.splice(p.length - 1, 0, plateOf(b));
+            p.splice(p.length - 1, 0, plateOf(k, b));
         }
     }
     for (const t of tags) {
@@ -421,7 +443,7 @@ export function layoutScatter(input: any, w: number, h: number): Out {
             continue;
         }
         if (t.plate) {
-            p.push(plateOf(t.box));
+            p.push(plateOf(k, t.box));
         }
         p.push(dressed(textW(t.x, t.y, t.s, fontSize, k.label, t.anchor, 0, valueWeight(k)), tl));
     }
@@ -439,7 +461,44 @@ interface Tag {
     plate: boolean;
 }
 
-function quadrantMarks(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: number, xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number, lang: string): void {
+/** A plate of the surface's colour behind a text that lies over points. */
+function plateOf(k: Look, b: number[]): Prim {
+    const plate = rect(b[0] - 2, b[1] - 1, b[2] - b[0] + 4, b[3] - b[1] + 2, k.surface, 0.9);
+    plate.rx = 3;
+    plate.role = "pill";
+    return plate;
+}
+
+/** The five tones of the density cells, from one point to `most`, in the legend's place. */
+function densityScale(p: Prim[], k: Look, o: any, most: number, cy: number, w: number, lang: string, t: TextOpts): void {
+    const size = t.set.size;
+    const title = word(lang, "Points");
+    const one = localNum(fmtFixed(1, 0), lang);
+    const last = localNum(fmtFixed(most, 0), lang);
+    const tile = 20;
+    const a = PAD + est(title, size) + 10;
+    const b = est(one, size) + 5;
+    if (a + b + 5 * tile + 5 + est(last, size) > w - PAD) {
+        return;
+    }
+    const say = (x: number, s: string, weight: number) => p.push(dressed(textW(x, cy, s, size, k.label, "start", 0, weight), t));
+    say(PAD, title, 600);
+    say(a, one, 400);
+    const low = Math.sqrt(1 / Math.max(most, 1));
+    for (let i = 0; i < 5; i++) {
+        const share = low + ((1 - low) * i) / 4;
+        p.push(inked(rect(a + b + i * tile, cy - 5, tile, 10, densityTone(k, o, share), 1), "size", share));
+    }
+    say(a + b + 5 * tile + 5, last, 400);
+}
+
+/** The colour of a cell that holds the share `t` (its root) of the fullest one's points. */
+function densityTone(k: Look, o: any, t: number): string {
+    const base = optColor(o, "densityColor", color(k, 0));
+    return mix(mix(base, k.surface, 0.82), mix(base, "#000000", 0.15), t);
+}
+
+function quadrantLines(p: Prim[], k: Look, o: any, qx: number, qy: number, xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number): void {
     const ink = optColor(o, "quadrantColor", k.axis);
     if (qx >= xd.lo && qx <= xd.hi) {
         dashes(p, [[sx(qx), y0], [sx(qx), y1]], ink, 1, 4, 3);
@@ -447,8 +506,13 @@ function quadrantMarks(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: nu
     if (qy >= yd.lo && qy <= yd.hi) {
         dashes(p, [[x0, sy(qy)], [x1, sy(qy)]], ink, 1, 4, 3);
     }
+}
+
+/** The quadrants' names and shares: each in its corner, or at the nearest place of its quadrant that no point (`clear`) is under, else on a plate. Returns their boxes. */
+function quadrantNames(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: number, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number, lang: string, clear: Clear, over: number | null, asked: { full: boolean }): number[][] {
+    const held: number[][] = [];
     if (y1 - y0 < 60 || x1 - x0 < 160) {
-        return;
+        return held;
     }
     // top right, top left, bottom left, bottom right
     const n = [0, 0, 0, 0];
@@ -468,13 +532,51 @@ function quadrantMarks(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: nu
         const label = optText(o, keys[i], 60);
         const share = pctLabel((n[i] / pts.length) * 100, 0, lang);
         const s = nameIn(label !== "" ? `${label} · ${share}` : share, k.tick, (x1 - x0) / 2 - 8);
-        if (s !== "") {
-            p.push(textW(at[i][0], at[i][1], s, k.tick, k.text, at[i][2], 0, 600));
+        if (s === "") {
+            continue;
         }
+        // from the corner along the edge, then line by line towards the middle
+        const [cx, cy, anchor] = at[i];
+        const wide = est(s, k.tick);
+        const boxAt = (x: number, y: number) => {
+            const a = anchor === "end" ? x - wide : x;
+            return [a - 2, y - k.tick / 2 - 1, a + wide + 2, y + k.tick / 2 + 1];
+        };
+        const across = anchor === "end" ? -12 : 12;
+        const down = cy < y0 + 9 ? 7 : -7;
+        const mx = Math.min(Math.max(sx(qx), x0), x1);
+        const my = Math.min(Math.max(sy(qy), y0), y1);
+        const upper = cy < y0 + 9;
+        let found: number[] | null = upper && over !== null ? [cx, over] : null;
+        for (let row = 0; row < 12 && found === null; row++) {
+            for (let step = 0; step < 40 && found === null; step++) {
+                const x = cx + across * step;
+                const y = cy + down * row;
+                const b = boxAt(x, y);
+                const within = across > 0 ? b[2] <= mx : b[0] >= mx;
+                const level = down > 0 ? b[3] <= my : b[1] >= my;
+                if ((row > 0 && !level) || (step > 0 && !within)) {
+                    break;
+                }
+                if (clear.free(b)) {
+                    found = [x, y];
+                }
+            }
+        }
+        const [tx, ty] = found !== null ? found : [cx, cy];
+        const b = boxAt(tx, ty);
+        if (found === null) {
+            asked.full = asked.full || (upper && over === null && y1 - y0 >= 100);
+            p.push(plateOf(k, b));
+        }
+        p.push(textW(tx, ty, s, k.tick, k.text, anchor, 0, 600));
+        held.push(b);
     }
+    return held;
 }
 
-function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: number) => number, sy: (v: number) => number, x0: number, y0: number): void {
+/** Draws the cells; returns the points of the fullest. */
+function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: number) => number, sy: (v: number) => number, x0: number, y0: number): number {
     const p = out.prims;
     const dx = r * Math.sqrt(3);
     const dy = r * 1.5;
@@ -519,9 +621,6 @@ function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: n
     for (const c of cells) {
         most = Math.max(most, c.n);
     }
-    const base = optColor(o, "densityColor", color(k, 0));
-    const light = mix(base, k.surface, 0.82);
-    const dark = mix(base, "#000000", 0.15);
     const rr = r * 0.95;
     const s = Math.sqrt(3) / 2;
     for (let b = 0; b < cells.length; b++) {
@@ -536,7 +635,7 @@ function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: n
             [cx - rr * s, cy + rr / 2],
             [cx - rr * s, cy - rr / 2],
         ];
-        const m = inked(poly(shape, mix(light, dark, Math.sqrt(c.n / most)), 1), "size", Math.sqrt(c.n / most));
+        const m = inked(poly(shape, densityTone(k, o, Math.sqrt(c.n / most)), 1), "size", Math.sqrt(c.n / most));
         const hit: any = { row: c.rows[0], prim: p.length, cell: b, n: c.n, rows: c.rows };
         if (!c.lit) {
             hit.fade = true;
@@ -544,6 +643,7 @@ function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: n
         out.hits.push(hit);
         p.push(c.lit ? m : dim(m));
     }
+    return most;
 }
 
 function stripMarks(p: Prim[], k: Look, o: any, mode: string, pts: Pt[], xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number): void {
@@ -602,8 +702,19 @@ function stripMarks(p: Prim[], k: Look, o: any, mode: string, pts: Pt[], xd: Dom
     p.push(line(cx - 7, sy(fy[2]), cx + 7, sy(fy[2]), ink, 2));
 }
 
-/** The least-squares line and its R² text, placed clear of the boxes `avoid` where it can; returns the text's box (null: no line). */
-function trendMarks(p: Prim[], k: Look, o: any, pts: Pt[], mx: number, my: number, xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number, avoid: number[][], lang: string): number[] | null {
+/** The least-squares line of `pts`, their means `mx` and `my`: its height at 0 and its slope (null: none). */
+function trendOf(pts: Pt[], mx: number, my: number): number[] | null {
+    let sxx = 0;
+    let sxy = 0;
+    for (const q of pts) {
+        sxx += (q.x - mx) * (q.x - mx);
+        sxy += (q.x - mx) * (q.y - my);
+    }
+    return pts.length >= 2 && sxx > 0 ? [my - (sxy / sxx) * mx, sxy / sxx] : null;
+}
+
+/** The least-squares line and its R² text, placed clear of the boxes `avoid`, and of the points and the line (`clear`), where it can; returns the text's box (null: no line). */
+function trendMarks(p: Prim[], k: Look, o: any, pts: Pt[], mx: number, my: number, xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number, avoid: number[][], clear: Clear, lang: string): number[] | null {
     let sxx = 0;
     let sxy = 0;
     let syy = 0;
@@ -662,14 +773,8 @@ function trendMarks(p: Prim[], k: Look, o: any, pts: Pt[], mx: number, my: numbe
         const ty = Math.min(Math.max(q[1], y0 + 6), y1 - 6);
         return [tx, ty, tx - tw, ty - k.tick / 2, tx, ty + k.tick / 2];
     };
-    let at = boxOf(places[0]);
-    for (const q of places) {
-        const c = boxOf(q);
-        if (!avoid.some((b) => meets(b, c.slice(2)))) {
-            at = c;
-            break;
-        }
-    }
+    const open = places.map(boxOf).filter((c) => !avoid.some((b) => meets(b, c.slice(2))));
+    const at = open.filter((c) => clear.free(c.slice(2))).concat(open, [boxOf(places[0])])[0];
     p.push(textW(at[0], at[1], s, k.tick, ink, "end", 0, 600));
     return at.slice(2);
 }

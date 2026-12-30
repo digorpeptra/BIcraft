@@ -275,8 +275,10 @@ fn render_on(
     let mut inline_bytes = 0usize;
     // written once every page is drawn: a render stopped on the way leaves no page behind
     let mut files = Changes::new();
-    for i in pages {
+    let of = pages.len();
+    for (done, i) in pages.into_iter().enumerate() {
         crate::server_limits::still_time()?;
+        s.tell_writing(crate::Writing::Drawing(done, of));
         let img = bicraft_render::render_page(&snap, i, &assets, &fonts, &opts).map_err(|e| e.to_string())?;
         let label = if img.display_name.is_empty() {
             img.page.clone()

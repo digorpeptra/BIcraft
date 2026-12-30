@@ -1079,6 +1079,8 @@ fn remove_copies(dir: &Path, id: &str, keep: Option<&str>) {
 /// Puts `head` and `mark` in the journal's place, at once: until then the lines it held stay.
 /// Where an open file cannot be replaced, the mark goes after them (the last copy counts).
 fn restart(w: &mut Writer, head: &[u8], mark: &[u8]) -> Result<(), String> {
+    // (the unsaved edits are kept whatever becomes of the command)
+    let _ends = crate::server_limits::unhurried();
     let fresh = || -> std::io::Result<File> {
         let r = Replacement::begin(&w.path)?;
         let mut f = r.file()?;
@@ -1162,6 +1164,8 @@ fn saved(path: &Path, files: &Value) -> bool {
 
 /// Writes the copy (through a temporary file) and restarts the journal after it.
 fn write_copy(s: &mut Session) {
+    // (the unsaved edits are kept whatever becomes of the command)
+    let _ends = crate::server_limits::unhurried();
     let result = (|| -> Result<(), String> {
         let (Some(cfg), Some(name)) = (s.recovery.cfg.clone(), s.recovery.name()) else {
             return Err("no journal base".into());

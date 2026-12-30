@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use bicraft_env::{deadline, quota};
+use bicraft_scan::pool::{self, Stop};
 use serde_json::{Value, json};
 
 use crate::{Effect, Session, Source};
@@ -35,6 +36,8 @@ thread_local! {
 pub(crate) struct Within {
     /// `Some`: this is the outermost command of the call, and what was there before it.
     outer: Option<(deadline::Guard, Option<(Duration, bool)>)>,
+    /// What cancels the call stops all its work (dropped after the time, which was set within it).
+    _stops: deadline::Guard,
     _room: quota::Guard,
 }
 
@@ -46,8 +49,15 @@ impl Drop for Within {
     }
 }
 
-/// What a call stopped by its time says; `None` while it has some left.
+/// What a call stopped by its time, or cancelled, says; `None` while it has some left.
 pub(crate) fn out_of_time(id: &str) -> Option<String> {
+    if deadline::cancelled() {
+        // (the text every front end knows)
+        return Some(match REFRESHES.contains(&id) {
+            true => format!("nothing was refreshed: {}", crate::CANCELLED),
+            false => crate::CANCELLED.into(),
+        });
+    }
     let (limit, refresh) = GIVEN.with(Cell::get).filter(|_| deadline::passed())?;
     let flag = if refresh {
         "--max-refresh-time"
@@ -69,6 +79,21 @@ pub(crate) fn still_time() -> Result<(), String> {
     deadline::check().map_err(|e| e.to_string())
 }
 
+/// Before the first of several files is written, each in its place at once: they are all written from here, or
+/// none when the command is to stop.
+pub(crate) fn all_of_it() -> Result<deadline::Guard, String> {
+    still_time()?;
+    Ok(deadline::unhurried())
+}
+
+/// `make`, whose loops end once the command's time is over or it is cancelled: what it made so far is dropped.
+/// It is to change nothing but what it gives.
+pub(crate) fn stoppable<T>(make: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let ends = deadline::here();
+    pool::stoppable(Stop::when(move || ends.passed()), make)
+        .unwrap_or_else(|pool::Stopped| Err(still_time().err().unwrap_or_else(|| crate::CANCELLED.into())))
+}
+
 /// Whether `result` stands once the time is over. What a command had finished does; what a reading
 /// command answers may lack what there was no time for.
 pub(crate) fn in_time(id: &str, params: &Value, result: Result<Value, String>) -> Result<Value, String> {
@@ -78,7 +103,11 @@ pub(crate) fn in_time(id: &str, params: &Value, result: Result<Value, String>) -
             _ => false,
         });
     match out_of_time(id).filter(|_| partial) {
-        Some(why) => Err(why),
+        // (what the command says of it, where it does)
+        Some(why) => Err(result
+            .err()
+            .filter(|e| deadline::cancelled() && e.contains(crate::CANCELLED))
+            .unwrap_or(why)),
         None => result,
     }
 }
@@ -99,7 +128,7 @@ pub(crate) fn tell_storage(result: &mut Result<Value, String>) {
 /// The time of the commands on this thread does not count for the guard's lifetime: what follows
 /// one that is done.
 pub(crate) fn unhurried() -> deadline::Guard {
-    deadline::set(None)
+    deadline::unhurried()
 }
 
 impl Session {
@@ -112,12 +141,19 @@ impl Session {
             refresh |= REFRESHES.contains(&id);
             save |= id == "file.save";
         }
+        // (what is past being cancelled stays so)
+        let stops = match deadline::is_placed() {
+            true => deadline::unhurried(),
+            false => deadline::stop_with(self.cancel_flags()),
+        };
         let limits = config.and_then(crate::ServerConfig::time_limits);
-        let outer = limits.filter(|_| deadline::until().is_none()).map(|l| {
-            let limit = if refresh { l.refresh } else { l.command };
-            let before = GIVEN.with(|g| g.replace(Some((limit, refresh))));
-            (deadline::set(Instant::now().checked_add(limit)), before)
-        });
+        let outer = limits
+            .filter(|_| deadline::until().is_none() && !deadline::is_placed())
+            .map(|l| {
+                let limit = if refresh { l.refresh } else { l.command };
+                let before = GIVEN.with(|g| g.replace(Some((limit, refresh))));
+                (deadline::set(Instant::now().checked_add(limit)), before)
+            });
         let quota = config.and_then(crate::ServerConfig::quota);
         // only a save: any other command could go on writing beside the open file's own
         let own = if save && quota.is_some() {
@@ -127,6 +163,7 @@ impl Session {
         };
         Within {
             outer,
+            _stops: stops,
             _room: quota::enter(quota.cloned(), own),
         }
     }

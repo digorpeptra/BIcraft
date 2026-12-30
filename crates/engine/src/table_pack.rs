@@ -29,6 +29,7 @@ const SHARED: &[(&str, &str)] = &[
 const LAYOUTS: &[(&str, &str)] = &[
     ("layouts.ts", include_str!("table_pack/layouts.ts")),
     card::LAYOUT,
+    card::RANKING,
     slicer::LAYOUT,
     matrix::LAYOUT,
 ];
