@@ -1787,9 +1787,12 @@ fn rename_project(rel: &str, text: &str, old: &str, new: &str) -> String {
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    // (gone again when nothing comes to be in it)
+    let made = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|dir| bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display())));
+    let _made = made.transpose()?;
     bicraft_env::files::replace(path, bytes)
         .map_err(|e| format!("{}: {}", path.display(), bicraft_env::files::explain(&e)))
 }
@@ -2292,9 +2295,12 @@ fn redact_package(
     if dry_run {
         return Ok(Vec::new());
     }
-    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
-        bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    // (gone again when nothing comes to be in it)
+    let made = out
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|dir| bicraft_env::files::create_dirs(dir).map_err(|e| format!("{}: {e}", dir.display())));
+    let _made = made.transpose()?;
     crate::save::replace_file_checked(out, package, None, None)?;
     Ok(vec![out.to_path_buf()])
 }
@@ -2485,9 +2491,11 @@ fn redact_project(
                     write_file(&to, &bicraft_opc::encode_text(&text, *enc))?;
                 }
                 (None, _) => {
-                    if let Some(d) = to.parent() {
-                        bicraft_env::files::create_dirs(d).map_err(|e| format!("{}: {e}", d.display()))?;
-                    }
+                    // (gone again when nothing comes to be in it)
+                    let made = to.parent().filter(|d| !d.as_os_str().is_empty()).map(|d| {
+                        bicraft_env::files::create_dirs(d).map_err(|e| format!("{}: {e}", d.display()))
+                    });
+                    let _made = made.transpose()?;
                     bicraft_env::files::copy(&f.from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
                 }
             }

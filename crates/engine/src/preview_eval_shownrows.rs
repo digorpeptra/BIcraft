@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bicraft_dax::ast::{Expr, Query};
 use bicraft_dax::{Span, TokenKind};
@@ -18,7 +19,7 @@ use super::super::super::super::store::{ColData, FEW_ROWS, Few};
 use super::super::super::tuples::Held;
 use super::super::super::{ColId, Engine, Fail, Scope, TabId, V, arg};
 use super::super::Lut;
-use super::{OrderBy, OrderKey, Wrapper, codes_at};
+use super::{BLOCK, OrderBy, OrderKey, Wrapper, codes_at, first_places, place_of_double};
 use crate::preview::general::FCtx;
 
 /// Columns, and the value of each in some rows.
@@ -47,6 +48,7 @@ fn read_in(text: &str, span: Span) -> Option<BTreeSet<String>> {
 impl Engine<'_, '_> {
     /// The columns that the query `q`, of text `text`, lists in its first rows and reads nowhere else.
     pub(in crate::preview::general) fn shown_alone(&mut self, q: &Query, text: &str) -> BTreeSet<ColId> {
+        self.listed_by = None;
         self.listed = self.listed_columns(q, text).unwrap_or_default();
         self.listed.clone()
     }
@@ -90,7 +92,9 @@ impl Engine<'_, '_> {
                 key = Some(c);
             }
         }
-        shown.remove(&key?);
+        let key = key?;
+        shown.remove(&key);
+        self.listed_by = Some(key);
         // (what is filtered by is read whole)
         match w.of {
             Expr::Name { .. } => {}
@@ -149,6 +153,12 @@ impl Engine<'_, '_> {
         if rows.is_empty() || rows.len() > FEW_ROWS.get() || self.listed.is_empty() {
             return Ok(None);
         }
+        if self.listed_by == Some(c)
+            && self.orders_as_read(c)
+            && let Some(shown) = self.shown_as_read(c, rows)?
+        {
+            return Ok(Some(vec![(c, shown.iter().map(V::of_cell).collect())]));
+        }
         if !self.listed.contains(&c) {
             // (what orders the list was read whole, and is told by its ids: no value is numbered for these rows)
             let d = self.col(c)?;
@@ -163,7 +173,9 @@ impl Engine<'_, '_> {
             return Ok(told.map(|told| vec![(c, told)]));
         }
         if !self.unread_column(c) {
-            return Ok(None);
+            // (nor is one of a table just imported, whose rows wait)
+            let shown = self.shown_as_read(c, rows)?;
+            return Ok(shown.map(|shown| vec![(c, shown.iter().map(V::of_cell).collect())]));
         }
         let t = self.col_table(c)?;
         let others: Vec<ColId> = self.listed.iter().copied().filter(|o| *o != c).collect();
@@ -181,6 +193,69 @@ impl Engine<'_, '_> {
         Ok(few.map(|few| cols.into_iter().zip(few.iter().map(of)).collect()))
     }
 
+    /// Whether the rows of the column `c`, which a list is ordered by first, are put in order as an import kept them.
+    pub(in crate::preview::general) fn orders_as_read(&mut self, c: ColId) -> bool {
+        let texts = self.col_type(c) == Some(bicraft_model::DataType::String);
+        self.listed_by == Some(c) && !texts && self.has_rows_to_order(c) && self.may_be_shown_as_read(c)
+    }
+
+    /// The rows of the table of `c` that are among the first `take` by its numbers (`desc`: from the last), and every one that ties
+    /// with the last of them, in the order of the table: as an import kept them, no code being made of ten million numbers for a
+    /// hundred rows. `None`: its codes are there or needed, or too many rows tie.
+    pub(super) fn first_as_read(
+        &mut self,
+        (c, desc): (ColId, bool),
+        take: usize,
+    ) -> Result<Option<Vec<u32>>, Fail> {
+        if self.listed_by != Some(c) || take > FEW_ROWS.get() {
+            return Ok(None);
+        }
+        let Some(kept) = self.numbers_waiting(c) else {
+            return Ok(None);
+        };
+        let Some(read) = kept.as_read(&crate::pbix_struct::on_pool) else {
+            return Ok(None);
+        };
+        let n = read.len();
+        self.tick_scan(n)?;
+        let (nothing, odd) = (f64::from_bits(0x7ff8_0000_5bad_0001), AtomicBool::new(false));
+        let end = |place: u64| if desc { !place } else { place };
+        let fill = |from: usize, out: &mut [u64]| {
+            let (mut wholes, mut reals) = ([0i64; BLOCK], [0f64; BLOCK]);
+            for (from, out) in (from..).step_by(BLOCK).zip(out.chunks_mut(BLOCK)) {
+                if read.is_whole() {
+                    let own = wholes.get_mut(..out.len()).unwrap_or_default();
+                    read.wholes(from, i64::MIN, own);
+                    for (o, x) in out.iter_mut().zip(own) {
+                        // (two numbers may share a place: more rows than those wanted are then kept, never fewer)
+                        *o = end(if *x == i64::MIN {
+                            0
+                        } else {
+                            place_of_double(*x as f64)
+                        });
+                    }
+                    continue;
+                }
+                let own = reals.get_mut(..out.len()).unwrap_or_default();
+                read.reals(from, nothing, own);
+                for (o, x) in out.iter_mut().zip(own) {
+                    let blank = x.to_bits() == nothing.to_bits();
+                    if x.is_nan() && !blank {
+                        odd.store(true, Ordering::Relaxed);
+                    }
+                    *o = end(if blank { 0 } else { place_of_double(*x) });
+                }
+            }
+        };
+        let found = first_places(n, take, bicraft_scan::threads_for(n, 0), fill, |_, _| 0);
+        let Some(found) = found.filter(|f| f.len() <= FEW_ROWS.get() && !odd.load(Ordering::Relaxed)) else {
+            return Ok(None);
+        };
+        let mut rows: Vec<u32> = found.into_iter().map(|(_, r)| r).collect();
+        rows.sort_unstable();
+        Ok(Some(rows))
+    }
+
     /// The order key that a column of the table, not read yet, is among its rows `rows`: those of its data are these,
     /// in this order (`true`), or the column was read whole.
     pub(super) fn key_among(
@@ -188,23 +263,24 @@ impl Engine<'_, '_> {
         (c, desc): (ColId, bool),
         rows: &[u32],
     ) -> Result<Option<(OrderKey, bool)>, Fail> {
-        let few = match self.unread_column(c) {
+        let few: Option<Vec<CellValue>> = match self.unread_column(c) {
             // (with what the list shows of these rows: the blocks of all of them are decompressed at once)
             true => {
                 let others: Vec<ColId> = self.listed.iter().copied().filter(|o| *o != c).collect();
                 let mut cols = vec![c];
                 cols.extend(others.into_iter().filter(|o| self.unread_column(*o)));
-                self.few(&cols, rows).and_then(|f| f.into_iter().next())
+                let few = self.few(&cols, rows).and_then(|f| f.into_iter().next());
+                let value = |few: &Few, r: &u32| few.value(*r).cloned().unwrap_or(CellValue::Null);
+                few.map(|few| rows.iter().map(|r| value(&few, r)).collect())
             }
-            false => None,
+            false => self.shown_as_read(c, rows)?,
         };
         let Some(few) = few else {
             let t = self.col_table(c)?;
             let key = self.column_key(c, false, desc, t, &FCtx::default())?;
             return Ok(key.map(|k| (k, false)));
         };
-        let value = |r: &u32| few.value(*r).cloned().unwrap_or(CellValue::Null);
-        let data = Arc::new(ColData::from_stored(rows.iter().map(value).collect()).map_err(Fail::Miss)?);
+        let data = Arc::new(ColData::from_stored(few).map_err(Fail::Miss)?);
         let key = OrderKey {
             column: c,
             lut: Arc::new(Lut::own(c, data.values.len())),

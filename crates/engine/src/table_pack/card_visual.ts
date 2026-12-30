@@ -12,16 +12,18 @@ import { TableVisual, roleColumns } from "./host";
 import { Hit } from "./kit";
 import { Drawn } from "./parts";
 import { Card, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
-import { Look, color as ink } from "./runtime/style";
+import { Look, bold, color as ink } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
 import { TooltipItem } from "./runtime/tooltips";
 
 const ALIGN = [["start", "Start"], ["center", "Center"], ["end", "End"]];
+const FIRST = [["highest", "Highest value"], ["lowest", "Lowest value"]];
 const POSITION = [["below", "Below"], ["above", "Above"]];
 
 export class Visual extends TableVisual implements IVisual {
     private category: RoleColumn | null = null;
     private fields: RoleColumn[] = [];
+    private previous: RoleColumn | null = null;
     private tips: RoleColumn[] = [];
 
     constructor(options: VisualConstructorOptions) {
@@ -39,6 +41,7 @@ export class Visual extends TableVisual implements IVisual {
     protected input(dv: any): any {
         this.category = roleColumn(dv, "category");
         this.fields = roleColumns(dv, "values", MAX_FIELDS);
+        this.previous = roleColumn(dv, "previous");
         this.tips = tooltipColumns(dv);
         const cols = [this.category as RoleColumn | null].concat(this.fields);
         return {
@@ -46,15 +49,21 @@ export class Visual extends TableVisual implements IVisual {
             formats: formatsOf(cols),
             own: ownFormatsOf(cols),
             names: this.fields.map((c) => c.name),
+            // the value a ranking compares with, row by row
+            previous: this.previous ? rowsOf([this.category, this.previous]).map((r) => r[1]) : undefined,
             categoryName: this.category ? this.category.name || " " : "",
             options: {
                 cardColumns: this.value("layout", "columns", 0),
                 cardAlign: this.value("layout", "align", ""),
                 cardFill: this.value("cards", "background", ""),
-                accentShow: this.value("cards", "accentShow", false),
+                accentShow: this.value("cards", "accentShow", null),
                 accentColor: this.value("cards", "accentColor", ""),
                 cardGap: this.value("cards", "spacing", NaN),
                 cardPadding: this.value("cards", "padding", NaN),
+                rankShow: this.value("ranking", "show", false),
+                rankOrder: this.value("ranking", "first", "highest"),
+                rankUp: this.value("ranking", "wonColor", ""),
+                rankDown: this.value("ranking", "lostColor", ""),
                 outlineShow: this.value("outline", "show", false),
                 outlineColor: this.value("outline", "color", ""),
                 outlineWidth: this.value("outline", "width", NaN),
@@ -79,11 +88,19 @@ export class Visual extends TableVisual implements IVisual {
 
     protected point(hit: Hit): Point {
         let tip: TooltipItem[] = tipLine(this.category, hit.row, this.locale);
+        if (typeof hit.rank === "string") {
+            // a ranking's row: its rank and the one before
+            tip.push({ displayName: this.say("Rank"), value: hit.rank });
+            if (typeof hit.was === "number") {
+                tip.push({ displayName: this.say("Previous rank"), value: String(hit.was) });
+            }
+        }
         this.fields.forEach((c, j) => {
             if (hit.field < 0 || hit.field === j) {
                 tip = tip.concat(tipLine(c, hit.row, this.locale));
             }
         });
+        tip = tip.concat(tipLine(this.previous, hit.row, this.locale));
         return { id: this.category ? idOf(this.host, [this.category], hit.row) : undefined, tip: tip.concat(tooltipLines(this.tips, hit.row, this.locale)) };
     }
 
@@ -109,6 +126,14 @@ export class Visual extends TableVisual implements IVisual {
                     number("cards", "padding", this.say("Inner margin"), this.value("cards", "padding", 8), 0, 60),
                 ]),
             ]),
+            card("ranking", this.say("Ranking"), [
+                group("ranking_group", this.say("Ranking"), [
+                    toggle("ranking", "show", this.say("Show"), this.value("ranking", "show", false)),
+                    dropdown("ranking", "first", this.say("First place"), this.value("ranking", "first", "highest"), this.items(FIRST)),
+                    color("ranking", "wonColor", this.say("Color of places won"), this.value("ranking", "wonColor", k.night ? "#6FDCC4" : "#0B6B58")),
+                    color("ranking", "lostColor", this.say("Color of places lost"), this.value("ranking", "lostColor", k.night ? "#FFA79B" : "#B0261C")),
+                ]),
+            ]),
             card("outline", this.say("Outline"), [
                 group("outline_group", this.say("Outline"), [
                     toggle("outline", "show", this.say("Show"), this.value("outline", "show", false)),
@@ -120,7 +145,7 @@ export class Visual extends TableVisual implements IVisual {
             this.textCard("cardTitle", this.say("Card titles"), null, true, k.name + 1, k.label, []),
             // the text cards' Value joins this one
             card("labels", this.say("Value"), []),
-            this.textCard("categoryLabels", this.say("Labels"), true, false, k.name, k.text, [
+            this.textCard("categoryLabels", this.say("Labels"), true, false, bold(k) ? k.tick : k.name, k.text, [
                 dropdown("categoryLabels", "position", this.say("Position"), this.value("categoryLabels", "position", "below"), this.items(POSITION)),
             ]),
         ];

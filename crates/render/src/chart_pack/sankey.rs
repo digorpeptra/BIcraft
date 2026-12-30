@@ -16,9 +16,10 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, cell_label, cell_num, cell_text, est, fit, highlighted, hl_num, lang_of, look_of, opt_bool,
+    Out, PAD, cell_label, cell_num, cell_text, fit, highlighted, hl_num, lang_of, look_of, opt_bool,
     opt_color, opt_num, options_of, outlined, poly, rect, rows_of, text, text_in,
 };
+use crate::clear::{snug, whole_or_cut, wide, wrapped};
 use crate::look::text_w;
 use crate::visual_words;
 
@@ -332,7 +333,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let tl = text_in(
         input,
         "labels",
-        opt_num(o, "fontSize", 8.0, 20.0, 11.0 + k.value - 10.0),
+        opt_num(
+            o,
+            "fontSize",
+            8.0,
+            20.0,
+            if k.staged() { k.name } else { 1.0 + k.value },
+        ),
         k.label,
     );
     let show_labels = tl.shown(opt_bool(o, "showLabels", true));
@@ -580,18 +587,67 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // letters that still name one)
     let inner = w - 2.0 * PAD;
     let room = (inner * 0.3).max((5.0 * 0.55 * size + 7.0).min(inner * 0.4));
-    let (mut ml, mut mr) = (0.0f64, 0.0f64);
-    if show_labels {
-        for x in drawn.iter().filter_map(|&i| nodes.get(i)) {
-            let wd = (est(&x.label, size) + 6.0).min(room);
-            if ncols > 1 && x.col == 0 {
-                ml = ml.max(wd);
-            }
-            if x.col + 1 == ncols {
-                mr = mr.max(wd);
+    // the margins that the outer names take of at most `room` each, a name wider than it on two lines
+    let margins = |room: f64| {
+        let (mut ml, mut mr) = (0.0f64, 0.0f64);
+        if show_labels {
+            for x in drawn.iter().filter_map(|&i| nodes.get(i)) {
+                let wd = if k.earlier {
+                    super::est(&x.label, size)
+                } else {
+                    wide(&wrapped(&x.label, size, room - 6.0, 2), size)
+                };
+                let wd = (wd + 6.0).min(room);
+                if ncols > 1 && x.col == 0 {
+                    ml = ml.max(wd);
+                }
+                if x.col + 1 == ncols {
+                    mr = mr.max(wd);
+                }
             }
         }
+        (ml, mr)
+    };
+    // the room of the names of column `col` within these margins
+    let avail_of = |col: usize, (ml, mr): (f64, f64)| {
+        if ncols > 1 && col == 0 {
+            ml - 6.0
+        } else if col + 1 == ncols {
+            mr - 6.0
+        } else {
+            (inner - ml - mr - node_w) / (ncols - 1) as f64 - node_w - 8.0
+        }
+    };
+    // (at the visual's edges only the safe widths keep a name inside)
+    let earlier = k.earlier;
+    let lines_of = |x: &Node, avail: f64| {
+        if earlier {
+            wrapped(&x.label, size, avail, 1)
+        } else if (ncols > 1 && x.col == 0) || x.col + 1 == ncols {
+            wrapped(&x.label, size, avail, 2)
+        } else {
+            whole_or_cut(&x.label, size, avail, 2)
+        }
+    };
+    // narrower margins, their names on two lines, where fewer names are cut so
+    let mut best: Option<(usize, (f64, f64))> = None;
+    // (a visual of an earlier version draws its names as it did: one line, one margin)
+    let parts: &[f64] = if k.earlier { &[1.0] } else { &[1.0, 0.8, 0.65, 0.5] };
+    for part in parts {
+        let m = margins(room * part);
+        let cut = drawn
+            .iter()
+            .filter_map(|&i| nodes.get(i))
+            .filter(|x| {
+                let l = lines_of(x, avail_of(x.col, m));
+                l.is_empty() || (l.iter().any(|t| t.ends_with('…')) && !x.label.ends_with('…'))
+            })
+            .count();
+        if show_labels && best.is_none_or(|(least, _)| cut < least) {
+            best = Some((cut, m));
+        }
     }
+    let (ml, mr) = best.map_or((0.0, 0.0), |b| b.1);
     let x0 = PAD + ml;
     let x1 = w - PAD - mr;
     let y0 = PAD;
@@ -714,6 +770,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // a node takes its colour by value when one is set, else its colour option by place (the first
     // twelve), else the look's palette colour by its order seen; its links coloured by it follow
     let named = named_colors(o);
+    let k = k.led_by(nodes.iter().map(|n| n.label.as_str()));
     let color = |i: usize| {
         if let Some(c) = nodes.get(i).and_then(|n| named.get(&n.name)) {
             c.clone()
@@ -820,39 +877,36 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             hit["fade"] = json!(true);
         }
         out.hit(x.first as i64, hit);
-        let bar = k.bar(x_of(x.col), x.y, node_w, x.h.max(1.0), &color(i), "");
+        let bar = k.block(x_of(x.col), x.y, node_w, x.h.max(1.0), &color(i));
         out.prims.push(outlined(bar, o, &k));
     }
     let weight = if k.bold() { 600 } else { 400 };
     if show_labels {
-        // (node, y, text) of each label that fits
-        let mut labs: Vec<(usize, f64, String)> = Vec::new();
-        let y_of = |x: &Node| x.centre().max(size / 2.0).min(h - size / 2.0);
+        // (node, room, lines) of each label that fits: a name too long for its room on two lines
+        let row = size + 2.0;
+        let mut labs: Vec<(usize, f64, Vec<String>)> = Vec::new();
+        let half_of = |lines: &[String]| (lines.len().max(1) as f64 - 1.0) * row / 2.0 + size / 2.0;
+        let y_of = |i: usize, lines: &[String]| {
+            let half = half_of(lines);
+            nodes.get(i).map_or(0.0, |x| x.centre().max(half).min(h - half))
+        };
         for &i in &drawn {
             let Some(x) = nodes.get(i) else { continue };
-            let y = y_of(x);
             // the outer columns' labels in the room beside the plot, a middle column's in the gap
             // to the next column
-            let outer = if ncols > 1 && x.col == 0 {
-                ml
-            } else if x.col + 1 == ncols {
-                mr
-            } else {
-                0.0
-            };
-            let avail = if outer > 0.0 {
-                outer - 6.0
-            } else {
-                step - node_w - 8.0
-            };
-            let label = crate::room::name(&x.label, size, avail);
-            if !label.is_empty() {
-                labs.push((i, y, label));
+            let avail = avail_of(x.col, (ml, mr));
+            let lines = lines_of(x, avail);
+            if !lines.is_empty() {
+                labs.push((i, avail, lines));
             }
         }
-        // in each column, the larger nodes' labels first: one closer than its size to a label
-        // kept is left out
-        let value_of = |j: usize| labs.get(j).and_then(|l| nodes.get(l.0)).map_or(0.0, Node::value);
+        // in each column, the larger nodes' labels first: one that would run into a label kept is cut
+        // to one line, else left out
+        let values: Vec<f64> = labs
+            .iter()
+            .map(|l| nodes.get(l.0).map_or(0.0, Node::value))
+            .collect();
+        let value_of = |j: usize| values.get(j).copied().unwrap_or(0.0);
         let mut order: Vec<usize> = (0..labs.len()).collect();
         order.sort_by(|&a, &b| {
             value_of(b)
@@ -860,17 +914,31 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.cmp(&b))
         });
-        let mut kept_y: Vec<Vec<f64>> = vec![Vec::new(); ncols];
+        let mut kept_y: Vec<Vec<(f64, f64)>> = vec![Vec::new(); ncols];
         let mut keep = vec![false; labs.len()];
         for j in order {
-            let Some((i, y, _)) = labs.get(j) else { continue };
-            let Some(ys) = nodes.get(*i).and_then(|x| kept_y.get_mut(x.col)) else {
+            let Some((i, avail, lines)) = labs.get(j) else {
                 continue;
             };
-            if ys.iter().all(|k| (k - y).abs() >= size) {
-                ys.push(*y);
-                if let Some(f) = keep.get_mut(j) {
-                    *f = true;
+            let Some((x, ys)) = nodes.get(*i).and_then(|x| Some((x, kept_y.get_mut(x.col)?))) else {
+                continue;
+            };
+            let one = vec![crate::room::name(&x.label, size, *avail)];
+            let fits = |l: &[String]| {
+                let (y, half) = (y_of(*i, l), half_of(l));
+                (!l.iter().any(String::is_empty)
+                    && ys.iter().all(|(k, high)| (k - y).abs() >= high + half - 0.001))
+                .then_some((y, half))
+            };
+            let (at, cut) = match fits(lines) {
+                Some(at) => (Some(at), false),
+                None => (fits(&one), true),
+            };
+            if let (Some(at), Some(f)) = (at, keep.get_mut(j)) {
+                ys.push(at);
+                *f = true;
+                if let Some(lab) = labs.get_mut(j).filter(|_| cut) {
+                    lab.2 = one;
                 }
             }
         }
@@ -884,19 +952,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 .iter()
                 .any(|(c, pts)| c.0 < r.2 && r.0 < c.2 && c.1 < r.3 && r.1 < c.3 && polygon_meets_box(pts, r))
         };
-        for ((i, y, label), kept) in labs.into_iter().zip(keep) {
+        for ((i, avail, lines), kept) in labs.into_iter().zip(keep) {
             let Some(x) = nodes.get(i).filter(|_| kept) else {
                 continue;
             };
             let nx = x_of(x.col);
-            let wd = est(&label, size);
-            let right = (
-                nx + node_w + 4.0,
-                y - size / 2.0,
-                nx + node_w + 4.0 + wd,
-                y + size / 2.0,
-            );
-            let left = (nx - 4.0 - wd, y - size / 2.0, nx - 4.0, y + size / 2.0);
+            let (y, half) = (y_of(i, &lines), half_of(&lines));
+            let wd = wide(&lines, size).min(avail.max(0.0));
+            let right = (nx + node_w + 4.0, y - half, nx + node_w + 4.0 + wd, y + half);
+            let left = (nx - 4.0 - wd, y - half, nx - 4.0, y + half);
             let sides: Vec<(Bx4, bool)> = if ncols > 1 && x.col == 0 {
                 vec![(left, true)]
             } else if x.col + 1 == ncols {
@@ -919,18 +983,31 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             };
             boxes.push(r);
             if halo {
-                out.prims
-                    .push(rect(r.0 - 2.0, r.1 - 1.0, wd + 4.0, size + 2.0, &k.surface, 0.85));
+                // the ground of the words alone
+                let thick = if weight > 400 { 1.1 } else { 1.0 };
+                let wide = snug(&lines, size) * thick + 6.0;
+                let wide = k.since(wide, wd + 4.0);
+                let edge = k.since(3.0, 2.0);
+                let at = if on_left { r.2 + edge - wide } else { r.0 - edge };
+                let mut ground = rect(at, r.1 - 1.0, wide, r.3 - r.1 + 2.0, &k.surface, 0.85);
+                if let crate::spec::Prim::Rect { deco, .. } = &mut ground {
+                    deco.rx = k.since(2.0, 0.0);
+                }
+                out.prims.push(ground);
             }
             let (lx, anchor) = if on_left {
                 (nx - 4.0, "end")
             } else {
                 (nx + node_w + 4.0, "start")
             };
-            out.prims.push(crate::spec::dressed(
-                text_w(lx, y, label, size, k.label, anchor, 0.0, weight),
-                &tl,
-            ));
+            let first = y - (lines.len() as f64 - 1.0) * row / 2.0;
+            for (n, line) in lines.into_iter().enumerate() {
+                let y = first + n as f64 * row;
+                out.prims.push(crate::spec::dressed(
+                    text_w(lx, y, line, size, k.label, anchor, 0.0, weight),
+                    &tl,
+                ));
+            }
         }
     }
     if with_note {

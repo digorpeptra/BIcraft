@@ -2515,6 +2515,22 @@ fn data_setting(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// What a view's export gave (the browser on a server), in words: the file downloaded, or handed to the
+/// browser's print dialog; `None` when `v` names no file.
+pub(crate) fn view_exported(l: Lang, v: &Value) -> Option<String> {
+    let n = clip(v.get("download").and(v.get("name"))?.as_str()?, 300);
+    Some(if v.get("printed").and_then(Value::as_bool) == Some(true) {
+        crate::tr!(
+            l,
+            "✓ Sent to your browser's print dialog: {n}",
+            "✓ Envoyé à la boîte de dialogue d'impression de votre navigateur : {n}",
+            n
+        )
+    } else {
+        crate::tr!(l, "✓ Downloaded: {n}", "✓ Téléchargé : {n}", n)
+    })
+}
+
 /// The last output of an Export task: what was written, the warnings, the diff's text.
 fn output(app: &App, ui: &mut Ui, task: Task) {
     let l = app.lang;
@@ -2587,21 +2603,10 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                     redacted_places(ui, v, l);
                 } else {
                     // a view's export (the browser on a server) names the file downloaded
-                    let downloaded = v.get("download").and(v.get("name")).and_then(Value::as_str);
+                    let exported = view_exported(l, v);
                     ui.label(
-                        RichText::new(match (downloaded, &written) {
-                            // a view's Print: the browser opened its print dialog on the file
-                            (Some(n), _) if v.get("printed").and_then(Value::as_bool) == Some(true) => {
-                                crate::tr!(
-                                    l,
-                                    "✓ Sent to your browser's print dialog: {n}",
-                                    "✓ Envoyé à la boîte de dialogue d'impression de votre navigateur : {n}",
-                                    n = clip(n, 300)
-                                )
-                            }
-                            (Some(n), _) => {
-                                crate::tr!(l, "✓ Downloaded: {n}", "✓ Téléchargé : {n}", n = clip(n, 300))
-                            }
+                        RichText::new(match (exported, &written) {
+                            (Some(said), _) => said,
                             (None, Some(p)) => {
                                 crate::tr!(l, "✓ Written: {p}", "✓ Écrit : {p}", p = clip(p, 300))
                             }

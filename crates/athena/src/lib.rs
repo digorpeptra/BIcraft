@@ -409,6 +409,10 @@ impl AthenaSource {
     fn wait(&self, key: &AccessKey, id: &str) -> Result<(), ConnectError> {
         let start = Instant::now();
         let mut interval = self.settings.poll_interval;
+        let stop = || {
+            let _ = self.call(key, "StopQueryExecution", &json!({"QueryExecutionId": id}));
+        };
+        let _stopped = bicraft_env::deadline::TellStopped::new(stop);
         for _ in 0..self.settings.max_polls {
             let bytes = self.call(key, "GetQueryExecution", &json!({"QueryExecutionId": id}))?;
             let s = answer::read_status(&bytes).map_err(|m| bad_answer("GetQueryExecution", m))?;
@@ -439,11 +443,11 @@ impl AthenaSource {
             if left.is_zero() {
                 break;
             }
-            std::thread::sleep(interval.min(left));
+            bicraft_env::deadline::sleep(interval.min(left));
             interval = interval.saturating_mul(2).min(self.settings.max_poll_interval);
         }
         // best effort: the query keeps no warehouse busy once stopped
-        let _ = self.call(key, "StopQueryExecution", &json!({"QueryExecutionId": id}));
+        stop();
         Err(net(format!(
             "{PRODUCT}: the query did not finish within {} s or {} polls; it was stopped",
             self.settings.query_timeout.as_secs(),

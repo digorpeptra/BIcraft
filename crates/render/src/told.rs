@@ -2,13 +2,13 @@
 //! author wrote none for (its title, its type, and the highest and lowest of its values, or its
 //! only values), its values as a table, and what is selected in a slicer. The PDF's structure tree
 //! says them (`pdf.rs`, docs/render.md "PDF"). They are written in the document's language, or in
-//! English where the catalogue (`visual_words.rs`) lacks it.
+//! English where the catalogue (`visual_words.rs`) lacks it; for a server's reader, in theirs.
 //! Role: describe visual text accessibility
 
 use serde_json::Value;
 
 use crate::data::{Ctx, Dataset, Rc, arr, clip, dataset, get, sk};
-use crate::visual_words::{fill, lang_of, word};
+use crate::visual_words::{fill, lang_of, reader_words, word};
 use crate::words::cells;
 
 /// Most rows and columns of a chart's values given as a table.
@@ -49,6 +49,16 @@ pub(crate) fn language(tag: &str) -> (&'static str, Option<&'static str>) {
     let own = tag.trim().to_ascii_lowercase();
     let same = own.is_empty() || own.split(['-', '_']).next() == Some(l);
     (l, (!same).then_some(l))
+}
+
+/// [`language`] of the document drawn from `ctx`: a server's reader is told in their own, whatever
+/// culture writes the numbers.
+fn spoken(ctx: &Ctx<'_>) -> (&'static str, Option<&'static str>) {
+    let (document, other) = language(&ctx.loc.tag);
+    match reader_words(&ctx.own_lang) {
+        Some(l) if l != document || other.is_some() => (l, Some(l)),
+        _ => (document, other),
+    }
 }
 
 /// The name of a chart type (`crate::render_kind`).
@@ -111,7 +121,7 @@ pub(crate) fn cut(ctx: &Ctx<'_>, from: usize, shown: usize, total: usize, over: 
     if shown == 0 || (from == 0 && shown >= total) {
         return None;
     }
-    let (l, _) = language(&ctx.loc.tag);
+    let (l, _) = spoken(ctx);
     let (first, last) = (
         count(from.saturating_add(1), ctx),
         count(from.saturating_add(shown), ctx),
@@ -137,14 +147,14 @@ pub(crate) fn selected(v: &Value, ctx: &Ctx<'_>) -> Option<(String, Option<&'sta
         .take(MAX_ROWS)
         .map(|(_, label, _)| clip(&label, MAX_NAME))
         .collect();
-    let (l, other) = language(&ctx.loc.tag);
+    let (l, other) = spoken(ctx);
     (!on.is_empty()).then(|| (fill(l, "Selected: {0}", &[&on.join(", ")]), other))
 }
 
 /// What visual `v` of kind `kind` titled `title` shows; `None` when nothing can be said. `tables`:
 /// its values may be given as a table.
 pub(crate) fn tell(v: &Value, kind: &str, title: &str, ctx: &Ctx<'_>, tables: bool) -> Option<Told> {
-    let (l, other) = language(&ctx.loc.tag);
+    let (l, other) = spoken(ctx);
     let own = kind == "other"
         && ["spec", "chart_pack", "bicraft_visual"]
             .iter()

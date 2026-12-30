@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="BIcraft">
+<rect x="0" y="0" width="100" height="100" rx="14" fill="#2b3547" />
+<rect x="10" y="10" width="80" height="80" rx="6" fill="none" stroke="#192230" stroke-width="5"/>
+<rect x="9" y="9" width="82" height="82" rx="6" fill="none" stroke="#ffda8b" stroke-width="4"/>
+<rect x="24" y="56" width="15" height="25" rx="0" fill="#1c2432" />
+<path d="M21 77V52h9l6 6V77Z" fill="#38c8b4" />
+<path d="M30 52v6h6Z" fill="#a2f6df" />
+<path d="M21 77l15 -8v8Z" fill="#000" opacity=".12"/>
+<rect x="45" y="41" width="15" height="40" rx="0" fill="#1c2432" />
+<path d="M42 77V37h9l6 6V77Z" fill="#ffc24c" />
+<path d="M51 37v6h6Z" fill="#fff1bc" />
+<path d="M42 77l15 -8v8Z" fill="#000" opacity=".12"/>
+<rect x="66" y="26" width="15" height="55" rx="0" fill="#1c2432" />
+<path d="M63 77V22h9l6 6V77Z" fill="#fa9039" />
+<path d="M72 22v6h6Z" fill="#ffd09b" />
+<path d="M63 77l15 -8v8Z" fill="#000" opacity=".12"/>
+</svg>

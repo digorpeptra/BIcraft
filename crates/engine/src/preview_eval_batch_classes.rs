@@ -904,7 +904,15 @@ impl Run<'_, '_, '_> {
         Ok(match inner {
             // (it is read through nothing)
             true => None,
-            false => Some(self.classes_made(node, parts, leaves, (n, usize::MAX))?),
+            false => {
+                // (many values, each of half a task or more its own: they are no small numbers, and one thread puts together
+                // those of the tasks)
+                let most = match n > MOST.get() {
+                    true => (n / WAVE).clamp(LEAST.get(), TASK) / 2,
+                    false => usize::MAX,
+                };
+                Some(self.classes_made(node, parts, leaves, (n, most))?)
+            }
         })
     }
 

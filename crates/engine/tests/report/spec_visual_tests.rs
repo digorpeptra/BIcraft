@@ -1138,15 +1138,21 @@ fn lines_plot_area_border_and_the_legends_side_are_drawn() {
         ("side_right_facets", "Measures", "Sales", false),
     ] {
         let l = prims(name);
-        // the marks: bars, lines and areas (the swatches are 10 px squares, the card has its role)
+        // the marks: bars, lines and areas (the swatches are 10 px squares or 16 px strokes, the card has its role)
         let mut xs: Vec<f64> = Vec::new();
         for p in &l {
             if p["t"] == "rect" && p["w"] != 10.0 && p["role"].is_null() {
                 let v = p["x"].as_f64().unwrap();
                 xs.extend([v, v + p["w"].as_f64().unwrap()]);
             }
-            for q in p["points"].as_array().into_iter().flatten() {
-                xs.push(q[0].as_f64().unwrap());
+            let line: Vec<f64> = p["points"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|q| q[0].as_f64().unwrap())
+                .collect();
+            if !matches!(line[..], [a, b] if ((b - a).abs() - 16.0).abs() < 0.02) {
+                xs.extend(line);
             }
         }
         for s in [title, item] {
@@ -1804,6 +1810,7 @@ fn the_spec_template_scaffolds_a_project_that_packs() {
         packed["modules"],
         json!([
             "src/runtime/catalog.ts",
+            "src/runtime/clear.ts",
             "src/runtime/contrast.ts",
             "src/runtime/cuts.ts",
             "src/runtime/data.ts",
@@ -1815,6 +1822,7 @@ fn the_spec_template_scaffolds_a_project_that_packs() {
             "src/runtime/landing.ts",
             "src/runtime/legend.ts",
             "src/runtime/paint.ts",
+            "src/runtime/readable.ts",
             "src/runtime/room.ts",
             "src/runtime/selection.ts",
             "src/runtime/side_legend.ts",

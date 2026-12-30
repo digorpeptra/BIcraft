@@ -27,7 +27,7 @@ use bicraft_vertipaq::CellValue;
 
 use super::super::making::{Making, Taken};
 use super::super::store::{CodeIndex, ColData, Kinds};
-use super::{ColId, Engine, Fail, Key, NONE, V};
+use super::{ColId, Engine, Fail, Key, NONE, V, rel_texts};
 
 /// Most entries kept (an entry is a few small vectors; the bound only stops pathological growth,
 /// such as data rebuilt by every query).
@@ -366,6 +366,13 @@ impl RelIndexes {
 fn build(src: &ColData, dst: &ColData, keys: &bicraft_vertipaq::system::TextStorage) -> RelMap {
     if let Some(m) = build_ints(src, dst) {
         return m;
+    }
+    if let Some(map) = rel_texts::map(src, dst, keys) {
+        let unmatched = map.iter().skip(1).any(|m| *m == NONE);
+        return RelMap {
+            map: Arc::new(map),
+            unmatched,
+        };
     }
     let key = |v: &CellValue| Key::related(v, keys);
     if src.values.len() < dst.values.len() / 2
@@ -997,6 +1004,8 @@ mod int_keys {
 
 #[cfg(test)]
 mod tests {
+    use bicraft_vertipaq::system::TextStorage;
+
     use super::*;
 
     /// The map from few values to many is the one that looking each up gives: values of `dst` that share a key, of `src` that
@@ -1023,6 +1032,150 @@ mod tests {
             assert_eq!(got.unmatched, want.unmatched, "step {step}");
             assert!(got.map.iter().any(|code| *code != NONE));
             assert_eq!(build(&few, &many, &keys).map, want.map);
+        }
+    }
+
+    /// Texts matched by their bytes on every thread give the map that looking each key up does, whichever column is longer: texts
+    /// spelled two ways on either side, blanks, texts that the other side has not, languages that tell a case apart or not.
+    #[test]
+    fn texts_matched_by_their_bytes_give_the_map_of_their_keys() {
+        use bicraft_vertipaq::{GrowingColumn, Rows, TextRows};
+        let column = |texts: Vec<Option<String>>| {
+            let mut rows = TextRows::with_capacity(texts.len());
+            for t in &texts {
+                match t {
+                    Some(t) => assert!(rows.push(t)),
+                    None => rows.push_blank(),
+                }
+            }
+            let mut column = GrowingColumn::default();
+            let run = &crate::pbix_struct::on_pool;
+            column.append_later(Rows::Texts(rows), run).unwrap();
+            ColData::of_loaded(column.finish(run).unwrap()).unwrap()
+        };
+        let text = |i: usize| match i % 11 {
+            0 => None,
+            1 => Some(format!("KEY of some length {}", i / 3)),
+            2 => Some(format!("é{}", i / 3)),
+            3 => Some(format!("É{}", i / 3)),
+            4 => Some(String::new()),
+            5 => Some(format!("{i}")),
+            _ => Some(format!("key of some length {}", i / 3)),
+        };
+        let many = column((0..60_000).map(text).collect());
+        let few = column((0..9_000).map(|i| text(50_000 + i * 3)).collect());
+        let mut matched = 0;
+        for keys in [
+            bicraft_vertipaq::system::TextStorage::for_culture("en-US", false),
+            bicraft_vertipaq::system::TextStorage::exact(),
+        ] {
+            let key = |v: &CellValue| Key::related(v, &keys);
+            for (src, dst) in [(&few, &many), (&many, &few)] {
+                let got = rel_texts::map(src, dst, &keys).expect("texts in memory");
+                let want = build_by_index(src, dst, key);
+                assert_eq!(got, *want.map);
+                matched += got.iter().filter(|code| **code != NONE).count();
+            }
+        }
+        assert!(matched > 1_000, "{matched}");
+        let french = bicraft_vertipaq::system::TextStorage::for_culture("tr-TR", false);
+        assert_eq!(
+            rel_texts::map(&few, &many, &french).is_some(),
+            french.by_bytes().is_some()
+        );
+    }
+
+    /// Whole numbers and amounts far from one another are related as their keys relate them, but those of which two have the same double.
+    #[test]
+    fn numbers_far_from_one_another_are_related_as_their_keys_are() {
+        let column = |cells: Vec<CellValue>| {
+            ColData::of_loaded(bicraft_vertipaq::CodedColumn::from_values(cells).unwrap()).unwrap()
+        };
+        let keys = TextStorage::for_culture("en-US", false);
+        let key = |v: &CellValue| Key::related(v, &keys);
+        let far = |i: usize| (i as i64 - 9_000) * 9_999_999_967;
+        let of = |kind: fn(i64) -> CellValue, by: usize, n: usize| {
+            let cell = |i: usize| {
+                if i % 50 == 3 {
+                    CellValue::Null
+                } else {
+                    kind(far(i * by))
+                }
+            };
+            column((0..n).map(cell).collect())
+        };
+        for kind in [CellValue::Int as fn(i64) -> CellValue, CellValue::Decimal] {
+            let (many, few) = (of(kind, 1, 20_000), of(kind, 7, 4_000));
+            for (src, dst) in [(&few, &many), (&many, &few)] {
+                assert!(build_ints(src, dst).is_none());
+                let want = build_by_index(src, dst, key);
+                assert!(want.unmatched && want.map.iter().any(|to| *to != NONE));
+                assert_eq!(rel_texts::map(src, dst, &keys).unwrap(), *want.map);
+            }
+        }
+        let (whole, amount) = (of(CellValue::Int, 1, 3_000), of(CellValue::Decimal, 1, 3_000));
+        assert!(rel_texts::map(&whole, &amount, &keys).is_none());
+        let past = column((0..3_000).map(|i| CellValue::Int((1 << 53) + i)).collect());
+        assert!(rel_texts::map(&whole, &past, &keys).is_none());
+    }
+
+    /// Numbers made to share a hash are left to their keys, and are related all the same.
+    #[test]
+    fn numbers_made_to_share_a_hash_are_left_to_their_keys() {
+        // (the inverse of the constant that the hash multiplies by, found by Newton's steps)
+        let by = 0x9e37_79b9_7f4a_7c15u64;
+        let back = (0..6).fold(by, |x, _| x.wrapping_mul(2u64.wrapping_sub(by.wrapping_mul(x))));
+        let alike = (0u64..1 << 24).map(|low| (0x1234_5678 << 32 | low).wrapping_mul(back));
+        let alike = alike.map(|n| n ^ n >> 32).filter(|n| *n < 1 << 53);
+        let cells: Vec<CellValue> = alike.take(3_000).map(|n| CellValue::Int(n as i64)).collect();
+        assert_eq!(cells.len(), 3_000);
+        let column = |cells: Vec<CellValue>| {
+            ColData::of_loaded(bicraft_vertipaq::CodedColumn::from_values(cells).unwrap()).unwrap()
+        };
+        let (many, few) = (
+            column(cells.clone()),
+            column(cells.into_iter().step_by(2).collect()),
+        );
+        let keys = TextStorage::for_culture("en-US", false);
+        for (src, dst) in [(&few, &many), (&many, &few)] {
+            assert!(rel_texts::map(src, dst, &keys).is_none());
+            let want = build_by_index(src, dst, |v: &CellValue| Key::related(v, &keys));
+            assert_eq!(build(src, dst, &keys).map, want.map);
+        }
+    }
+
+    /// Texts in memory are related by their bytes as their keys relate them, whichever column has more: texts that differ by their
+    /// case, or by a letter beyond ASCII, blanks, texts the other side does not have.
+    #[test]
+    fn texts_in_memory_are_related_as_their_keys_are() {
+        let column = |cells: Vec<CellValue>| {
+            ColData::of_loaded(bicraft_vertipaq::CodedColumn::from_values(cells).unwrap()).unwrap()
+        };
+        let text = |i: usize| match i % 9 {
+            0 => CellValue::Text(format!("KEY {}", i / 3)),
+            1 => CellValue::Text(format!("É{}", i / 5)),
+            2 => CellValue::Text(format!("é{}", i / 5)),
+            3 if i.is_multiple_of(7) => CellValue::Null,
+            _ => CellValue::Text(format!("key {}", i / 3)),
+        };
+        for culture in ["en-US", "fr-FR"] {
+            let keys = TextStorage::for_culture(culture, false);
+            let key = |v: &CellValue| Key::related(v, &keys);
+            let many = column((0..50_000).map(text).collect());
+            // (in the other case, where they are of letters that have one)
+            let other = |cell: CellValue| match cell {
+                CellValue::Text(text) => CellValue::Text(text.to_ascii_lowercase()),
+                cell => cell,
+            };
+            let few = column((0..3_000).map(|i| other(text(48_000 + i * 3))).collect());
+            for (src, dst) in [(&few, &many), (&many, &few), (&few, &few)] {
+                let want = build_by_index(src, dst, key);
+                let got = rel_texts::map(src, dst, &keys);
+                assert_eq!(got.is_some(), culture == "en-US");
+                assert!(got.is_none_or(|got| got == *want.map));
+                let made = build(src, dst, &keys);
+                assert_eq!((made.map, made.unmatched), (want.map, want.unmatched));
+            }
         }
     }
 }
