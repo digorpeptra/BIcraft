@@ -30,7 +30,8 @@ pub enum Ink {
     Veil(usize),
     /// A ring instead of a dot: the start of a pair.
     Hollow,
-    /// The full mark behind its highlighted part: an outline.
+    /// The full mark behind its highlighted part: an outline; a path: the edge under a line, in the
+    /// page's colour.
     Empty,
     /// A line by series.
     Dash(usize),
@@ -38,6 +39,8 @@ pub enum Ink {
     Shape(usize),
     /// A value from 0 to 1 as the size of its mark in its cell.
     Size(f64),
+    /// A value from 0 to 1 as the height of its stripe, from its foot.
+    Rise(f64),
 }
 
 impl Ink {
@@ -53,6 +56,7 @@ impl Ink {
             Ink::Dash(n) => json!({"kind": "dash", "n": n}),
             Ink::Shape(n) => json!({"kind": "shape", "n": n}),
             Ink::Size(t) => json!({"kind": "size", "n": t}),
+            Ink::Rise(t) => json!({"kind": "rise", "n": t}),
         }
     }
 }
@@ -68,6 +72,8 @@ const DASHES: [&[f32]; 6] = [
 ];
 /// The least share of its cell a sized mark takes.
 const LEAST: f64 = 0.3;
+/// The least share of its height a stripe takes.
+const STRIPE: f64 = 0.12;
 /// Most lines of one hatching, and most dashes of one line.
 const MAX_LINES: usize = 2_000;
 /// Most dots of one hatching: a mark over a whole page keeps its dots.
@@ -383,6 +389,16 @@ pub(crate) fn draw(cv: &mut Canvas, p: &Prim, alpha: f32) -> bool {
             stroke_line(cv, &[(*x1, *y1), (*x2, *y2)], *n, c, *width, alpha);
             return true;
         }
+        // the edge under a line, in the page's colour
+        Prim::Path {
+            points,
+            width,
+            ink: Ink::Empty,
+            ..
+        } => {
+            stroke_line(cv, points, 0, PAGE, *width, alpha);
+            return true;
+        }
         _ => return false,
     };
     let c = bright(Rgb::parse(color).unwrap_or(Rgb(0, 0, 0)));
@@ -425,6 +441,15 @@ pub(crate) fn draw(cv: &mut Canvas, p: &Prim, alpha: f32) -> bool {
                 ]
             };
             // one ink: the size tells the value
+            if let Some(p) = closed(&ring) {
+                cv.fill_path(&p, Rgb(0, 0, 0), alpha);
+            }
+        }
+        Ink::Rise(v) => {
+            // the stripe from its foot, as high as its value
+            let t = STRIPE + (1.0 - STRIPE) * v.clamp(0.0, 1.0);
+            let foot = ring.iter().map(|q| q.1).fold(f64::NEG_INFINITY, f64::max);
+            let ring: Vec<Pt> = ring.iter().map(|q| (q.0, foot + (q.1 - foot) * t)).collect();
             if let Some(p) = closed(&ring) {
                 cv.fill_path(&p, Rgb(0, 0, 0), alpha);
             }

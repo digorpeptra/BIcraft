@@ -6,14 +6,15 @@
 import { Domain, GRID_STYLES, Prim, TextOpts, dateText, domain, dressed, est, fmtAuto, fmtFixed, localNum, parseIso, r2, rect, shownOr, styledLine, text, textOpts, tickDecimals, line, unitText } from "./spec";
 import { mirror, turned } from "./runtime/direction";
 import { dateLabel, formatNumber, isDateFormat } from "./runtime/format";
-import { inked } from "./runtime/contrast";
-import { LegendView, SWATCH, legendRowOf, mirrorLegend } from "./runtime/legend";
+import { } from "./runtime/contrast";
+import { LegendView, legendRowOf, mirrorLegend, pushKey, reach, settleRow } from "./runtime/legend";
 import { rowFormat } from "./runtime/data";
 import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unplaced, unread, unreadOf, whyEmpty, withRows } from "./runtime/cuts";
 import { everyTick, titled } from "./runtime/room";
 import { langOf, word } from "./runtime/strings";
 import { Bar, mirrorBar } from "./runtime/scroll";
-import { Look, clipTo, lookOf, swatch, textW } from "./runtime/style";
+import { settle } from "./runtime/readable";
+import { LEGEND_GAP, Look, clipTo, lookOf, textW } from "./runtime/style";
 import { Fills, fillsFromJson, fillsOf, rowColorIn } from "./runtime/fills";
 
 export const MAX_COLUMNS = 16;
@@ -96,6 +97,7 @@ export function layoutSaid(lay: Layout, d: Data, o: any, w: number, h: number, o
     };
     const l = laidOver(one, h, (x) => withRows(x.u.cuts, d.unread), (x) => x.prims);
     const k = lookOf(o && o.style, o && o.$theme);
+    settle(l.out.prims, k, h);
     const why = whyEmpty(l.out.u.cuts);
     const items = d.cols.reduce((n, c) => Math.max(n, c.cells.length), 0);
     const none = unplaced(l.out.u.cuts, l.out.u.hits.length > 0, items, w, h);
@@ -357,6 +359,12 @@ export function optNum(o: any, obj: string, prop: string, def: number, lo: numbe
 /** A whole number within lo..hi (rounded down), else `def`. */
 export function optInt(o: any, obj: string, prop: string, def: number, lo: number, hi: number): number {
     return Math.floor(optNum(o, obj, prop, def, lo, hi));
+}
+
+/** One of the texts `items`, else the first. */
+export function optChoice(o: any, obj: string, prop: string, items: string[]): string {
+    const v = optGet(o, obj, prop);
+    return items.indexOf(v) >= 0 ? v : items[0];
 }
 
 export function optFlag(o: any, obj: string, prop: string, def: boolean): boolean {
@@ -691,13 +699,14 @@ export function rowExtra(k: Look, t: TextOpts): number {
     return shownOr(t, true) ? Math.max(t.set.size - k.tick, 0) : 0;
 }
 
-/** The height of a legend row of text `t`. */
+/** The height of a legend row of text `t`, what follows it 11 px away. */
 export function legendRow(k: Look, t: TextOpts): number {
-    return 18 + Math.max(t.set.size - k.name, 0);
+    return 18 + LEGEND_GAP + Math.max(t.set.size - k.name, 0);
 }
 
 /** A legend row from `top`: its `title` ("": none), then the `items` (name, colour) from `first` with how many are out of view when they do not all fit; item `hollow` is a ring in high contrast. Returns the view of a row that overflows. */
 export function legend(out: Prim[], k: Look, title: string, items: string[][], top: number, w: number, t: TextOpts, hollow: number, first: number): LegendView | null {
+    const from = out.length;
     const size = t.set.size;
     const cy = top + 9 + Math.max(size - k.name, 0) / 2;
     let x = PAD;
@@ -706,17 +715,17 @@ export function legend(out: Prim[], k: Look, title: string, items: string[][], t
         out.push(dressed(textW(PAD, cy, s, size, k.label, "start", 0, 600), t));
         x += est(s, size) + 14;
     }
-    const height = legendRow(k, t);
-    const at = { x0: x, right: w - PAD, top, height, bar: top + height - 4, gap: 12, size };
+    const height = legendRow(k, t) - LEGEND_GAP;
+    const at = { x0: x, right: w - PAD, top, height, bar: top + height - 4, gap: 12, size, key: reach("disc") };
     const row = legendRowOf(items.map((i) => i[0]), (s) => clipTo(s, 30), at, first, k.text);
     for (const e of row.entries) {
-        const s = swatch(k, e.x, cy - 5, 10, items[e.i][1]);
-        out.push(e.i === hollow ? inked(s, "hollow") : s);
-        out.push(dressed(text(e.x + SWATCH, cy, e.name, size, k.text, "start", 0), t));
+        pushKey(out, k, "disc", e.x, cy, items[e.i][1], e.i === hollow ? "hollow" : "", 0);
+        out.push(dressed(text(e.x + at.key, cy, e.name, size, k.text, "start", 0), t));
     }
     if (row.mark) {
         out.push(dressed(text(row.mark.x, cy, row.mark.name, size, k.text, "start", 0), t));
     }
+    settleRow(out, from, row.end, w - PAD, k);
     return row.view;
 }
 

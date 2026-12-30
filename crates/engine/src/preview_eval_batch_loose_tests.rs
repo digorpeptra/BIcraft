@@ -417,6 +417,48 @@ fn days_that_are_the_same_for_every_cell_are_no_list_of_pairs() {
     }
 }
 
+/// G1257: `ALLSELECTED` of a table, where nothing is iterated, leaves a filter on pairs of columns of two tables as it is: it was
+/// cut in two, and every pair of a value kept and another was counted.
+#[test]
+fn what_is_selected_keeps_a_filter_on_pairs_where_nothing_is_iterated() {
+    let mut s = Session::new();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap();
+    run("model.new", json!({"name": "Shop"}));
+    let kinds = "SELECTCOLUMNS(GENERATESERIES(1, 6), \"k\", [Value])";
+    let sold = "SELECTCOLUMNS(GENERATESERIES(1, 60), \"k\", 1 + MOD([Value], 6), \"p\", MOD([Value], 5), \"n\", [Value])";
+    for (name, expression) in [("Kind", kinds), ("Sale", sold)] {
+        let made = json!({"source_type": "calculated", "expression": expression});
+        run("table.add", json!({"name": name, "partition": made}));
+    }
+    run("relationship.add", json!({"from": "Sale[k]", "to": "Kind[k]"}));
+    let pairs = "FILTER(CROSSJOIN(VALUES(Kind[k]), VALUES(Sale[p])), MOD(Kind[k] + Sale[p], 2) = 0)";
+    let right: i64 = (1..=60).filter(|v| (1 + v % 6 + v % 5) % 2 == 0).sum();
+    for back in [
+        "ALLSELECTED(Kind)",
+        "ALLSELECTED(Kind[k])",
+        "ALLSELECTED(Sale[p])",
+        "ALLSELECTED()",
+    ] {
+        let q = format!("EVALUATE ROW(\"x\", CALCULATE(CALCULATE(SUM(Sale[n]), {back}), {pairs}))");
+        let (got, why) = by_blocks(&mut s, &q);
+        assert_eq!(why, None, "{q}");
+        assert_eq!(got.unwrap()["results"][0]["rows"][0]["[x]"], json!(right), "{q}");
+    }
+    // (in a row, its own filter is taken away, whichever way the rows are added up)
+    let of_a_row = "CALCULATE(CALCULATE(SUM(Sale[n]), ALLSELECTED()), Sale[p] > 1)";
+    let above: i64 = (1..=60).filter(|v| v % 5 > 1).sum();
+    for x in [of_a_row.to_string(), format!("CALCULATE({of_a_row})")] {
+        let q = format!("EVALUATE ROW(\"x\", SUMX(ADDCOLUMNS(VALUES(Kind[k]), \"w\", {x}), [w]))");
+        let (got, why) = by_blocks(&mut s, &q);
+        assert_eq!(why, None, "{q}");
+        assert_eq!(
+            got.unwrap()["results"][0]["rows"][0]["[x]"],
+            json!(6 * above),
+            "{q}"
+        );
+    }
+}
+
 /// The total of what is selected is one for all the rows of a table, asked once: it was asked for each combination of columns
 /// of several tables, each time under all of them as a filter (G1028).
 #[test]

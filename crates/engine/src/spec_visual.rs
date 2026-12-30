@@ -30,7 +30,7 @@ pub const SPEC_GUID: &str = "bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D";
 /// Its name in the Visualizations pane.
 pub const SPEC_DISPLAY_NAME: &str = "BIcraft Spec";
 /// Its version; raised with every change of its TypeScript.
-pub const SPEC_PACKAGE_VERSION: &str = "1.16.0.0";
+pub const SPEC_PACKAGE_VERSION: &str = "2.0.0.0";
 /// The data roles and their capabilities.json names.
 pub const CATEGORY_ROLE: &str = "category";
 pub const VALUES_ROLE: &str = "values";
@@ -253,6 +253,11 @@ fn over_spec(spec: &mut Value, own: &Value) {
     {
         spec.insert("legendPosition".into(), json!(place.to_ascii_lowercase()));
     }
+    if let Some(align) = at("legend", "align").and_then(Value::as_str)
+        && bicraft_render::look::ALIGNS.contains(&align)
+    {
+        spec.insert("legendAlign".into(), json!(align));
+    }
 }
 
 /// The cards BIcraft's own Format pane draws for the Spec visual, as the chart pack's
@@ -296,6 +301,9 @@ pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
                                     x.as_str().is_some_and(|s| list.contains(&s))
                                 }
                                 crate::bvis::PropKind::Bool => x.is_boolean(),
+                                crate::bvis::PropKind::Text => {
+                                    x.as_str().is_some_and(|s| !s.chars().any(char::is_control))
+                                }
                                 _ => false,
                             });
                         if ok {

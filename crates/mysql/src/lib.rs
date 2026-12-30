@@ -61,6 +61,7 @@ use bicraft_data::connect::{
 };
 use bicraft_data::sql_params::{Lexis, placeholders};
 use bicraft_data::sql_text;
+use bicraft_env::deadline;
 use rustls::ClientConfig;
 
 use crate::conn::{Conn, ResultSet};
@@ -645,6 +646,35 @@ impl MySqlSource {
             .ok_or_else(|| ConnectError::new(ConnectErrorKind::Network, "MySQL: no connection"))
     }
 
+    /// Lets go of the connection, in the middle of an answer. Where nobody waits for the statement any more, the
+    /// server is told so, on a connection of its own: else it goes on until it has rows to send.
+    fn leave(&mut self) {
+        let Some(left) = self.conn.take() else { return };
+        deadline::tell_stopped(|| {
+            let Ok(credential) = (self.credentials)(&self.server_text) else {
+                return;
+            };
+            let target = conn::Target {
+                host: &self.server.host,
+                port: self.server.port,
+                user: &credential.user,
+                password: credential.password.text(),
+                database: &self.database,
+                tls: self.tls.clone(),
+                connect_timeout: deadline::TELL_FOR,
+                command_timeout: deadline::TELL_FOR,
+                max_packet: self.settings.max_packet_bytes,
+                max_value: self.settings.max_value_bytes,
+            };
+            let read = conn::Reading {
+                options: self.read,
+                logical: &[],
+            };
+            let kill = format!("KILL QUERY {}", left.id());
+            let _ = conn::open(&target).and_then(|mut c| c.query(&kill, &[], 1, read));
+        });
+    }
+
     /// The `TINYINT(1)` columns read as `logical` that the answer of `q` does not say are
     /// ([`conn::Reading::logical`]): those of the tables a union reads, or of the rows of another
     /// query.
@@ -685,7 +715,7 @@ impl MySqlSource {
         if let Err(e) = &r
             && e.kind != ConnectErrorKind::DataSource
         {
-            self.conn = None;
+            self.leave();
         }
         r
     }
@@ -963,7 +993,7 @@ impl Source for MySqlSource {
         if chunks.failed() || r.as_ref().is_err_and(|e| e.kind != ConnectErrorKind::DataSource) {
             // a failure other than a server error, or stopped in the middle of an answer: the
             // connection is not reused
-            self.conn = None;
+            self.leave();
         }
         chunks.finish(r?)
     }
@@ -986,7 +1016,7 @@ impl Source for MySqlSource {
         if out.failed() || r.as_ref().is_err_and(|e| e.kind != ConnectErrorKind::DataSource) {
             // a failure other than a server error, or stopped in the middle of an answer: the
             // connection is not reused
-            self.conn = None;
+            self.leave();
         }
         out.finish(r?)
     }

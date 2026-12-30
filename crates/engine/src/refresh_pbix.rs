@@ -471,13 +471,15 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
     let source_rels = source_relationships(s, &req, &mut base, &new_tables, &all);
     let changes = editor.changes_refreshing(&base, &all);
     let t_load = Instant::now();
-    let gathered = crate::pbix_struct::gather(
-        &changes,
-        &base,
-        &editor,
-        crate::pbix_struct::Stored::Part(part),
-        &ld,
-    );
+    let gathered = crate::server_limits::stoppable(|| {
+        crate::pbix_struct::gather(
+            &changes,
+            &base,
+            &editor,
+            crate::pbix_struct::Stored::Part(part),
+            &ld,
+        )
+    });
     let stopped = || {
         format!(
             "nothing was refreshed, the file is unchanged: {}",
@@ -530,18 +532,25 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
     let count = |table: &str, column: &str, values: &bicraft_vertipaq::CodedColumn| {
         memory.written_again(table, column, values)
     };
-    let bytes = editor
+    let editor = editor
         .with_encoding_room(room)
         .with_count(&count)
-        .with_encoded(gathered.encoded)
-        .into_refreshed(
-            &gathered.model,
-            gathered.data,
-            &gathered.partitions,
-            &all,
-            Some(filetime(req.clock)),
-        )
-        .map_err(|e| e.to_string())
+        .with_encoded(gathered.encoded);
+    let made = crate::server_limits::stoppable(|| {
+        editor
+            .into_refreshed(
+                &gathered.model,
+                gathered.data,
+                &gathered.partitions,
+                &all,
+                Some(filetime(req.clock)),
+            )
+            .map_err(|e| e.to_string())
+    });
+    if s.is_cancelled() {
+        return Err(stopped());
+    }
+    let bytes = made
         .and_then(|bytes| stored.settled().map(|()| bytes))
         .map_err(|e| format!("nothing was refreshed, the file is unchanged: {e}"))?;
     memory.part_made();

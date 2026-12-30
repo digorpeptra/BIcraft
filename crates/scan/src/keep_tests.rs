@@ -192,6 +192,23 @@ fn numbers_held_by_row_add_up_to_the_same_sums() {
         }
         assert_eq!(held.blank(), codes.iter().any(|c| value(*c).is_none()));
         assert_eq!(held.line().1, step);
+        // (read from the rows, whatever the first of them say of the others, and between ends that no row has)
+        let ends = |by: i64| {
+            let all = || numbers.iter().flatten();
+            (all().min().unwrap() - by, all().max().unwrap() + by)
+        };
+        for by in [0, 1] {
+            let read = |from: usize, out: &mut [i64]| {
+                for (o, c) in out.iter_mut().zip(&codes[from..]) {
+                    *o = value(*c).unwrap_or(Added::NO_WHOLE);
+                }
+            };
+            let read = ByValue::of_read(n, ends(by), read).expect("within 32 bits");
+            for (i, code) in codes.iter().enumerate() {
+                assert_eq!(read.get(i), value(*code), "row {i} of {n}, read");
+            }
+            assert_eq!(read.blank(), held.blank());
+        }
         let mut far = numbers.clone();
         far.push(numbers.iter().flatten().min().map(|x| x + (step << 32)));
         assert!(ByValue::new(Col::Plain(&codes), &far).is_none());
@@ -228,4 +245,21 @@ fn rows_kept_are_counted_the_same_few_or_many() {
             assert!(got.0 == want, "{groups} groups, {kept} rows kept of {of}");
         }
     }
+}
+
+/// Numbers a hundred apart but for a late one are held all the same, to the unit.
+#[test]
+fn a_number_between_the_others_is_held_too() {
+    let rows = 200_000usize;
+    let of = |i: usize| if i == 150_001 { 12_345 } else { i as i64 * 100 };
+    let read = |from: usize, out: &mut [i64]| (from..).zip(out).for_each(|(i, o)| *o = of(i));
+    let held = ByValue::of_read(rows, (0, (rows as i64 - 1) * 100), read).expect("within 32 bits");
+    assert!((0..rows).all(|i| held.get(i) == Some(of(i))));
+    // (one of them past 32 bits from another, no step between them)
+    let far = |from: usize, out: &mut [i64]| {
+        (from..)
+            .zip(out)
+            .for_each(|(i, o)| *o = if i == 9 { 1 << 40 } else { i as i64 })
+    };
+    assert!(ByValue::of_read(10, (0, 1 << 40), far).is_none());
 }

@@ -1,6 +1,6 @@
 # BIcraft roadmap: milestones and what's next
 
-> **Last updated:** 2026-12-30 · **BIcraft:** v0.16.0 released · **Target:**
+> **Last updated:** 2026-12-31 · **BIcraft:** v0.16.1 released · **Target:**
 > Power BI Desktop 2.160 (its UI, read once) and 2.161 (files and results), under the "Interoperability first" rule of
 > [gaps.md](gaps.md)
 
@@ -83,5 +83,5 @@ the open P2 gaps not in the plan, P3 items counted at their low end).
 | M0–M10 | Foundations, PBIP models, PBIR reports, PBIT and PBIX writing, the `DataModel` reader, DAX validation v2, distribution, the live viewer, agent authoring, languages | ✅ ([history/roadmap-done.md](history/roadmap-done.md)) |
 | M11 | One UI: every command has its button | ✅ ([history/roadmap-done.md](history/roadmap-done.md#m11-one-ui-every-command-has-its-button-)) |
 | M12 | Community visuals: seventeen BIcraft visuals built in | ✅ ([history/roadmap-done.md](history/roadmap-done.md#m12-community-visuals-)) |
-| v0.1.0 to v0.16.0 | Releases of 2026-11-28 to 2026-12-30 | ✅ ([CHANGELOG.md](../CHANGELOG.md)) |
+| v0.1.0 to v0.16.1 | Releases of 2026-11-28 to 2026-12-31 | ✅ ([CHANGELOG.md](../CHANGELOG.md)) |
 | next | Every open P1 gap closed, the plan above | ⏳ |

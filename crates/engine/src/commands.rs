@@ -3743,14 +3743,15 @@ pub static COMMANDS: &[Command] = &[
                  string (a DAX table expression: literals, or SUMMARIZECOLUMNS/ADDCOLUMNS/FILTER/... over the \
                  model's data), culture?: string (CSV numbers and dates, e.g. fr-FR; default invariant), delimiter?: string, types?: {column: string|int64|double|decimal|\
                  dateTime|boolean} (CSV; others inferred), replace?: bool, hidden?: bool, description?, \
-                 data_root?: string}: exactly one of csv/m/dax. CSV data is stored as an M #table literal \
+                 data_root?: string, load?: bool}: exactly one of csv/m/dax. CSV data is stored as an M #table literal \
                  partition (self-contained, refreshes in Desktop). `m` runs in bicraft's Power Query \
                  evaluator with the model's culture and the queries/parameters it names (literals, Enter \
                  data, common transforms; Csv.Document/Json.Document/Excel.Workbook over File.Contents and \
                  Folder.Files/Folder.Contents only under `data_root`, which is then kept for the session; \
                  database and web connectors are not run unless `allow_connectors` names them, e.g. \
                  [\"sqlserver\"], [\"web\"] or [\"odata\"]: then only the query's columns are read, Table.FirstN(query, 0) folded \
-                 into the source, and model.refresh loads the rows) and becomes the partition as written; \
+                 into the source, and model.refresh loads the rows, or with load: true this command does: they are \
+                 held in memory, questions read them there, and a save as .pbix writes them) and becomes the partition as written; \
                  dax makes a calculated table. `replace` gives an existing table the new data \
                  (columns matched by name keep their properties; calculated columns and measures stay). On a \
                  PBIX, file.save writes the data into the DataModel",
@@ -3773,6 +3774,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("description", K::Text),
             P::opt("data_root", K::Path),
             P::opt("allow_connectors", K::List),
+            P::flag("load", false),
         ],
     },
     Command {
@@ -6290,8 +6292,10 @@ pub static COMMANDS: &[Command] = &[
                  (% of the bands' thickness), colors.value (a colour, or {measure: \"[Colour]\"}: a measure \
                  whose text sets each row's colour, the format pane's fx), colors.target, labels.show (the \
                  Style card's style.card switches the card off; a hidden value axis, valueAxis.show false, \
-                 takes no room; targets that are all 1 make a percent scale); box_plot: box.mean, box.outliers, box.horizontal, box.notch, box.violin, colors.fill, colors.median, colors.mean, \
-                 colors.outliers, colors.grid, axis.start, axis.end, axis.gridlines, axis.title; dumbbell: \
+                 takes no room; targets that are all 1 make a percent scale); box_plot: box.mean, box.outliers, box.horizontal, box.notch, box.violin, \
+                 box.shape boxes | ranges (lowest to highest on one scale) | values (each value under the density), \
+                 box.center median | mean and box.key (the last two shapes), colors.fill, colors.median, colors.mean, \
+                 colors.outliers, colors.low/middle/high (the ranges' scale), colors.grid, axis.start, axis.end, axis.gridlines, axis.title; dumbbell: \
                  style.slope, colors.start, colors.end (each also a {measure}), colors.line, colors.grid, labels.show, \
                  axis.start, axis.end, axis.gridlines; null removes one; the app's Format pane has a card row for \
                  each). Roles: histogram values (column), frequency; bullet category, value, target, bands (up to \
@@ -9715,7 +9719,9 @@ pub static COMMANDS: &[Command] = &[
                  detect-changes value moved, the archive is read once and kept, periods out of it go; false: \
                  no partition changes, all are read), effective_date?: yyyy-MM-dd (the policy's current date, \
                  default the refresh's local date), partitions?: [names] (with one table in `tables`: \
-                 these ranges of its policy are read again whole, the others kept)}. A table read by a policy \
+                 these ranges of its policy are read again whole, the others kept), hold?: bool (default false; a project: \
+                 the rows of tables it has none of are held in memory, where questions read them at once, and file.save writes them)}. \
+                 A model in no file always holds the rows of its databases so (`held: true`), and a save writes them. A table read by a policy \
                  has `policy: {effective_date, partitions: [{name, start, end, granularity, rows, \
                  refreshed_at, read: [[start, end]]}], removed}` in its `tables` entry. On a PBIX the new rows are \
                  written into its DataModel as Power BI Desktop's Refresh writes them (VertiPaq storage, \
@@ -9807,6 +9813,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("apply_refresh_policy", K::Bool),
             P::opt("effective_date", K::Text),
             P::opt("partitions", K::List),
+            P::flag("hold", false),
         ],
     },
     Command {

@@ -22,8 +22,8 @@ use crate::engine_unseen::sql::Dialect;
 /// The folder of a model's commands and lists, beside its files; that of a set's results, beside its other ones.
 pub const FOLDER: &str = "database";
 
-/// Where BIcraft puts the rows it reads from a database: it has them in a file, and in no other way.
-const OWN: [&str; 2] = ["pbix", "project"];
+/// Where BIcraft puts the rows it reads from a database: in its memory, a save writing them, or in a file.
+const OWN: [&str; 3] = ["memory", "pbix", "project"];
 
 /// How a rival reads: its library, and the connections it opens.
 const WAYS: [&str; 4] = ["connectorx-1", "connectorx-4", "adbc-1", "adbc-4"];
