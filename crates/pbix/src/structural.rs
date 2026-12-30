@@ -26,7 +26,7 @@ mod settle;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bicraft_env::aside::{FileBytes, Growing, SetAside};
 use bicraft_metadata as md;
@@ -229,6 +229,14 @@ pub struct DataModelEditor<'s> {
     aside: Option<Arc<SetAside>>,
     /// The bytes of the new part that stay in memory all the same.
     part_held: usize,
+    /// The metadata as stored, read when first asked for: what follows asks once for each column.
+    tables: OnceLock<MetadataTables>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The times the stored metadata was read for a question about the rows.
+    static METADATA_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Told of each column of a table the editor writes again without being given its rows (table, column,
@@ -577,6 +585,7 @@ impl<'s> DataModelEditor<'s> {
             encoded: Vec::new(),
             aside: None,
             part_held: 0,
+            tables: OnceLock::new(),
         }
     }
 
@@ -681,8 +690,8 @@ impl<'s> DataModelEditor<'s> {
     pub fn partition_rows(&self, table: &str) -> Result<Option<Vec<u64>>, Error> {
         let abf = self.stored.original()?;
         let sqlitedb = abf.sqlitedb()?;
-        let t = md::tables_from_sqlitedb_all(sqlitedb)?;
-        Ok(Store::new(&t, &abf, &HashMap::new()).partition_rows(table))
+        let t = self.tables(sqlitedb)?;
+        Ok(Store::new(t, &abf, &HashMap::new()).partition_rows(table))
     }
 
     /// The name and rows of each stored partition of `table`, in storage order: the order of the
@@ -690,8 +699,8 @@ impl<'s> DataModelEditor<'s> {
     pub fn stored_partitions(&self, table: &str) -> Result<Vec<(String, u64)>, Error> {
         let abf = self.stored.original()?;
         let sqlitedb = abf.sqlitedb()?;
-        let t = md::tables_from_sqlitedb_all(sqlitedb)?;
-        Ok(Store::new(&t, &abf, &HashMap::new())
+        let t = self.tables(sqlitedb)?;
+        Ok(Store::new(t, &abf, &HashMap::new())
             .partitions(table)
             .unwrap_or_default())
     }
@@ -724,21 +733,32 @@ impl<'s> DataModelEditor<'s> {
         self.backup_len().saturating_sub(gone)
     }
 
+    /// The tables of `sqlitedb`, the stored metadata.
+    fn tables(&self, sqlitedb: &[u8]) -> Result<&MetadataTables, Error> {
+        if let Some(t) = self.tables.get() {
+            return Ok(t);
+        }
+        #[cfg(test)]
+        METADATA_READS.with(|n| n.set(n.get() + 1));
+        let read = md::tables_from_sqlitedb_all(sqlitedb)?;
+        Ok(self.tables.get_or_init(|| read))
+    }
+
     /// Rows stored for `table` (sum of its partitions), `None` when it has no stored data.
     pub fn row_count(&self, table: &str) -> Result<Option<u64>, Error> {
         let abf = self.stored.original()?;
         let sqlitedb = abf.sqlitedb()?;
-        let t = md::tables_from_sqlitedb_all(sqlitedb)?;
-        Ok(Store::new(&t, &abf, &HashMap::new()).table_rows(table))
+        let t = self.tables(sqlitedb)?;
+        Ok(Store::new(t, &abf, &HashMap::new()).table_rows(table))
     }
 
     /// The stored values of a column, one per row (partitions in storage order).
     pub fn column_values(&self, table: &str, column: &str) -> Result<Vec<CellValue>, Error> {
         let abf = self.stored.original()?;
         let sqlitedb = abf.sqlitedb()?;
-        let t = md::tables_from_sqlitedb_all(sqlitedb)?;
+        let t = self.tables(sqlitedb)?;
         let overlay = HashMap::new();
-        let s = Store::new(&t, &abf, &overlay)
+        let s = Store::new(t, &abf, &overlay)
             .column(table, column)
             .map_err(structural)?;
         ids_to_values(&s.ids, s.dictionary.as_ref(), s.encoding)
@@ -750,17 +770,17 @@ impl<'s> DataModelEditor<'s> {
     pub fn column_coded(&self, table: &str, column: &str) -> Result<CodedColumn, Error> {
         let abf = self.stored.original()?;
         let sqlitedb = abf.sqlitedb()?;
-        let t = md::tables_from_sqlitedb_all(sqlitedb)?;
-        Store::new(&t, &abf, &HashMap::new()).coded(table, column)
+        let t = self.tables(sqlitedb)?;
+        Store::new(t, &abf, &HashMap::new()).coded(table, column)
     }
 
     /// Whether the order of a stored column's members is stored, which a level of a user hierarchy needs.
     pub fn has_hierarchy(&self, table: &str, column: &str) -> Result<bool, Error> {
         let abf = self.stored.original()?;
         let sqlitedb = abf.sqlitedb()?;
-        let t = md::tables_from_sqlitedb_all(sqlitedb)?;
+        let t = self.tables(sqlitedb)?;
         let overlay = HashMap::new();
-        Ok(Store::new(&t, &abf, &overlay)
+        Ok(Store::new(t, &abf, &overlay)
             .hierarchy_members(table, column)
             .is_ok())
     }
@@ -772,9 +792,9 @@ impl<'s> DataModelEditor<'s> {
     pub fn column_sort_order(&self, table: &str, column: &str) -> Result<Vec<CellValue>, Error> {
         let abf = self.stored.original()?;
         let sqlitedb = abf.sqlitedb()?;
-        let t = md::tables_from_sqlitedb_all(sqlitedb)?;
+        let t = self.tables(sqlitedb)?;
         let overlay = HashMap::new();
-        let store = Store::new(&t, &abf, &overlay);
+        let store = Store::new(t, &abf, &overlay);
         let s = store.column(table, column).map_err(structural)?;
         let members = store.hierarchy_members(table, column).map_err(structural)?;
         ids_to_values(&members, s.dictionary.as_ref(), s.encoding)
@@ -3410,6 +3430,21 @@ mod tests {
         assert_eq!(value_text(&CellValue::DateTime(45_658.0)), "1/1/2025");
         assert_eq!(value_text(&CellValue::DateTime(45_658.5)), "1/1/2025 12:00:00 PM");
         assert_eq!(value_text(&CellValue::DateTime(2.0)), "1/1/1900");
+    }
+
+    /// A file of many columns read one by one costs its metadata once, not once a column.
+    #[test]
+    fn the_columns_of_a_file_are_read_with_its_metadata_read_once() {
+        let pkg = crate::synthetic::pbix(&crate::synthetic::storage_database().unwrap()).unwrap();
+        let part = pkg.get(crate::DATA_MODEL).unwrap();
+        let editor = DataModelEditor::open(&part.data, &DataModelLimits::default()).unwrap();
+        let before = METADATA_READS.with(std::cell::Cell::get);
+        // (this file stores no table: each question reads the metadata to say so)
+        for c in ["A", "B", "C"] {
+            assert!(editor.column_values("T", c).is_err());
+            assert!(editor.row_count("T").is_ok());
+        }
+        assert_eq!(METADATA_READS.with(std::cell::Cell::get) - before, 1);
     }
 
     /// The values given for a column are freed once it is encoded, but for those asked for again, and

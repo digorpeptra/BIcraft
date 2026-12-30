@@ -124,6 +124,7 @@ fn signed(key: &EmbedKey, file: &str, roles: &[&str], user: Option<&str>) -> Str
         user: user.map(str::to_string),
         custom_data: None,
         exports: Default::default(),
+        lang: None,
         ttl_secs: 600,
     };
     embed::issue(key, &r).unwrap().token

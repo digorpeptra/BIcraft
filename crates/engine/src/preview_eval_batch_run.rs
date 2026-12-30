@@ -2239,7 +2239,8 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             self.eng.remove_cols(&mut base.filters, &gone)?;
             self.without(&gone, (&mut by, &mut tests, &mut among, &mut rowed))?;
         }
-        for cols in &c.selected {
+        let selected = self.taken_back(c, f);
+        for cols in selected {
             self.eng.groups_back(&mut base, cols.as_ref());
             match cols {
                 None => {
@@ -2256,6 +2257,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             }
         }
         let mut after = back::Applied::of(f, gone);
+        after.turned = !c.rows.is_empty();
         if !c.same.is_empty()
             && let Some(e) = self.common(
                 &c.same,
@@ -2267,7 +2269,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         {
             failing.push((c.places.same, Errors::everywhere(e, f.n)));
         }
-        for cols in &c.selected {
+        for cols in selected {
             self.back_to_shown(
                 cols.as_ref(),
                 f,

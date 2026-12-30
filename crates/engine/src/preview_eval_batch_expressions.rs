@@ -194,6 +194,11 @@ impl Run<'_, '_, '_> {
         combos.iter().for_each(|c| c.hash(&mut h));
         let key = format!("cells {cols:?} {:x}", h.finish());
         let made = self.kept_expression(&e, &ctx.base, (&key, cells), |run, scope| {
+            // (two columns of a table just imported are multiplied before anybody numbers them)
+            let product = run.product_as_read(&e, *home, &ctx.base, &cols, &combos)?;
+            if let Some(made) = product.filter(|made| !made.fails()) {
+                return Ok(Some((0..cells).map(|i| made.get(i).into_owned()).collect()));
+            }
             Ok(run.eng.vector_iter(&e, scope, &ctx.base, &cols, &combos, 0)?)
         })?;
         let Some(made) = made else {

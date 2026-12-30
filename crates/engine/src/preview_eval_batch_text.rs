@@ -15,11 +15,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bicraft_scan::pool;
-use bicraft_vertipaq::{GrowingColumn, Rows as Grown, TextRows};
+use bicraft_vertipaq::system::TextStorage;
+use bicraft_vertipaq::{GrowingColumn, Rows as Grown, TextPool, TextRows};
 
 use super::super::super::store::{Codes as Held, ColData, Decoded, Key};
 use super::super::V;
-use super::super::pieces::Moment;
+use super::super::pieces::{Moment, push_cased};
 use super::super::stack::{fixed, roomy_in, walk};
 use super::super::tuples::Numbers;
 use super::blocks::{BLOCK, Block, Cell, Leaf, Node, Source, characters_read, shared};
@@ -27,7 +28,7 @@ use super::cols::{
     Codes, Column, Data, Dict, Errors, Failing, Listing, Made, Mixed, gathered, grouped, joined,
     joined_errors, numbers, spelling,
 };
-use super::func::{Known, blank, converting};
+use super::func::{Known, converting};
 use super::numbers::{Program, Values};
 use super::plan::{Bound, Rows, Slot, X};
 use super::run::kept::{aggregated_in, counted_beside_zero};
@@ -244,9 +245,10 @@ impl Part {
             };
             let made = block.cells(&whole.node, None, &mut Vec::new());
             let first = at.saturating_sub(from);
-            match made.numbers() {
-                Some((date, v)) => out.numbers(date, v),
-                None => {
+            match (made.numbers(), made.truths()) {
+                (Some((date, v)), _) => out.numbers(date, v),
+                (None, Some(v)) => out.truths(v),
+                (None, None) => {
                     let (mut k, stays) = (first, made.stays());
                     made.each(block.n, &block.wrongs, |v| {
                         match v {
@@ -778,7 +780,7 @@ impl Run<'_, '_, '_> {
             X::Caught(a, b) => Node::Caught(Box::new(at!(a)), Box::new(at!(b))),
             X::Fails(a) => Node::Fails(Box::new(at!(a))),
             X::Named(name, a) => Node::Named(Arc::from(name.as_ref()), Box::new(at!(a))),
-            X::Blank(a) if aggregated_in(a).is_none() => Node::Fun(blank(), vec![at!(a)]),
+            X::Blank(a) if aggregated_in(a).is_none() => Node::Blank(Box::new(at!(a))),
             X::Let(bs, x) if self.names_fit(bs, x, &mut found.names.clone(), d) => {
                 let around = found.names.len();
                 let mut bound = Vec::with_capacity(bs.len());
@@ -917,6 +919,13 @@ impl Run<'_, '_, '_> {
             && *len <= n.saturating_add(n / 8).saturating_add(1)
         {
             let (codes, len) = (Arc::clone(codes), *len);
+            if let Some((values, bytes)) = recased(&node, &leaves, &keys) {
+                self.step_rows(len, bytes.saturating_add(len.saturating_mul(8)))?;
+                #[cfg(test)]
+                RECASED.with(|k| k.set(k.get().saturating_add(1)));
+                let values = Dict::Own(Arc::new(Column::of(Data::Texts(Arc::new(values)))), len, true);
+                return Ok(Column::of(Data::Coded(values, codes)));
+            }
             let leaves = leaves.into_iter().map(|c| self.leaf(c, None, len));
             let leaves = leaves.collect::<Out<_>>()?;
             let made = self.made_whole(node, leaves, len)?;
@@ -1065,6 +1074,46 @@ impl Run<'_, '_, '_> {
             None => refuse("texts that cannot be numbered"),
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many columns [`recased`] made on this thread.
+    pub(super) static RECASED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times the rows of a grouping were each its own cell.
+    pub(super) static ONE_EACH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The different texts of the one column `node` puts in capital letters, or in small ones, each at the place of the one it is made
+/// of, and their bytes, when they are many and no two become one: the rows then keep their codes, and no text is looked up. Those
+/// of a column that differ by more than the case of ASCII letters still do.
+fn recased(node: &Node, leaves: &[Column], keys: &TextStorage) -> Option<(TextPool, usize)> {
+    let Node::Op(Op::Case(upper), args) = node else {
+        return None;
+    };
+    let [Node::Leaf(at)] = args.as_slice() else {
+        return None;
+    };
+    let Data::Coded(d, _) = &leaves.get(*at)?.data else {
+        return None;
+    };
+    if d.len() <= FEW.get() {
+        return None;
+    }
+    let texts = match d {
+        Dict::Model(_, d, _) => d.values.as_pool()?,
+        Dict::Own(v, ..) => match &v.data {
+            Data::Texts(texts) if v.err.is_none() => Arc::clone(texts),
+            _ => return None,
+        },
+    };
+    let ascii = |t: &mut [u8]| match upper {
+        true => t.make_ascii_uppercase(),
+        false => t.make_ascii_lowercase(),
+    };
+    let made = texts.recased(ascii, |t, out| push_cased(*upper, t, out))?;
+    let bytes = made.heap_bytes();
+    keys.tells_apart(&made).then_some((made, bytes))
 }
 
 /// Whether the values the leaves have together come again, four times or more: a sample of the rows says it by those

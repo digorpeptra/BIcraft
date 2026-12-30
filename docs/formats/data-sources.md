@@ -1581,6 +1581,21 @@ own flag: the Power Query editor raises it when another step is shown while that
 in the desktop app on a local file and, since 2026-12-22, on a BIcraft server and in the browser
 (docs/desktop.md).
 
+A command that is cancelled, or whose time on a server is over, waits for no source either (`bicraft_env::deadline`):
+a read of a socket looks every 100 ms, a connection being made and a name being looked up are left to a thread of
+their own. A server that would go on with the query is told, within a second (G1103):
+
+| Source | What it is told |
+|---|---|
+| PostgreSQL, Amazon Redshift, Vertica | `CancelRequest` with the key given at sign-in, on a connection of its own, encrypted when the query's is ([PostgreSQL, "Canceling Requests in Progress"](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-CANCELING-REQUESTS)) |
+| MySQL, MariaDB | `KILL QUERY <connection>` on another connection ([MySQL, `KILL`](https://dev.mysql.com/doc/refman/8.4/en/kill.html)) |
+| SQL Server, Azure SQL, Fabric | an attention packet on the same connection ([MS-TDS] 2.2.1.7) |
+| Databricks, Snowflake | `POST …/cancel` of the statement, once the API gave its handle |
+| BigQuery, Amazon Athena | `jobs.cancel`, `StopQueryExecution` |
+| Starburst (Trino) | `DELETE` of the next page |
+| Spark, Impala, Hive over HTTP | `CancelOperation` |
+| the others | the connection closes |
+
 ### External sources
 
 Connectors that reach a database or analytical server (`Sql.Database`, `Oracle.Database`,
@@ -2654,11 +2669,29 @@ its columns, reads it by up to four connections (as many as the machine has proc
 others import it, so **all read the table as it was at one moment**. Each takes the next range of 4,096 pages
 (`WHERE ctid >= '(a,0)'::tid AND ctid < '(b,0)'::tid`, the last one without an end) and decodes its own rows; the rows
 are handed over in the order of the pages. Only ordinary tables and materialized views stored by `heap`, without inheriting tables, on a server of
-version 14 or later (an older one would read the whole table for each range). A folded filter, grouping, sort, limit or join, a native query, Amazon Redshift, Vertica
-and Data Virtuality are read by one connection, as before. When the server refuses the transaction, the snapshot or `ctid` (some poolers and
+version 14 or later (an older one would read the whole table for each range). A grouping, sort, limit or join, Amazon Redshift, Vertica
+and Data Virtuality are read by one connection, as before; filters, partitioned tables, views and native queries: next paragraph. When the server refuses the transaction, the snapshot or `ctid` (some poolers and
 servers that only speak the protocol), one connection reads the table; when it refuses more connections, those it gave do. Tables loaded together
 open at most six connections beside the first one of each. The command timeout is that of the whole read. Several connections do
 not change how much is read, only how soon: the server works for up to four sessions at once meanwhile.
+
+**Filtered and partitioned tables, views and native queries by several connections** (2026-12-29, G854; PostgreSQL documentation, *Table
+Partitioning*, `pg_inherits`, *System Information Functions* (`pg_get_viewdef`), *EXPLAIN*, *Function Volatility Categories*). A statement that gives the rows of one
+table one by one, `SELECT … FROM table [alias] [WHERE …]`, whoever wrote it, is asked of one range of pages at a time by the same connections and in the same
+snapshot (`crates/postgres/src/{simple,parts}.rs`). In the transaction, BIcraft asks what the name is, a view being followed to the table under it by its definition;
+then how the server would read the rows. They are shared out when every table the filter leaves is read whole (`Seq Scan`), these tables have 32 MB together, and nothing
+else is done (`Append`, `Gather`). The rows come table after table in the order of the partitions' bounds.
+**One connection reads the rest, as before**: a filter that an index answers; a join, a grouping, `DISTINCT`, a limit, a query in the query, `WITH`; a statement that
+names the time, the user or a function that is volatile, not the server's own and only stable, or unknown; a parameter; a text with escapes or between
+dollars; a table with row security, which a view's owner may pass and its reader not; a partition that is a foreign table or not a `heap`. Nothing was read by then, and
+the same connection goes on.
+
+**The other databases: one connection** (2026-12-29, G854, G1138). MySQL has no way to give two connections one snapshot: `START TRANSACTION WITH CONSISTENT SNAPSHOT` makes
+one for its own connection (MySQL reference manual, *START TRANSACTION*), and two are the same only behind a lock on the table, which a report does not take from those who
+write. MariaDB says the place in the binary log each was made at (`binlog_snapshot_position`), but not whether the log leaves some changes out. SQL Server's snapshot isolation is each session's own, and off unless a database
+allows it. Two connections could each have half of a change there, so one reads. Decoding on several threads was tried and left out: a server's one connection gives its rows no faster than BIcraft
+takes them (MySQL 8.0, MariaDB 10.11), and handing SQL Server's values from thread to thread costs more than it saves. The answer of SQL Server was held whole before the load had its first row: it is handed over
+as it comes.
 
 **A type step at the end of the query** (2026-12-26, G855; every connector). `Table.TransformColumnTypes(table, …)` as the query's last step, over a table
 navigated to and at most columns chosen or removed and rows selected, is read by chunks as the table alone is, and each value goes through the step's conversion: same values, types, error values and errors as

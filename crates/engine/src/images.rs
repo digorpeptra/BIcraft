@@ -134,6 +134,8 @@ struct BicraftVisual {
     display_name: &'static str,
     version: &'static str,
     embedded: bool,
+    /// The report holds a version that drew the earlier look (`builtin_visuals::draws_earlier`).
+    earlier: bool,
     icon: Option<Arc<ImageInfo>>,
 }
 
@@ -333,6 +335,15 @@ pub(crate) fn visual_fields(
     crate::chart_pack::snapshot_fields(o, own, today);
     // BIcraft's own chart visuals: their kind and options (docs/formats/bicraft-visuals.md)
     crate::bvis::snapshot_fields(o, own);
+    // the report's own copy of the visual, when it draws the look of before 2.0.0.0
+    // (docs/formats/visual-look.md "Reports saved with an earlier version")
+    if let (Some(ty), Some(i)) = (v.visual_type.as_deref().filter(|_| own_visual), images)
+        && i.bicraft
+            .iter()
+            .any(|b| b.earlier && b.guid.eq_ignore_ascii_case(ty))
+    {
+        o.insert("earlier_look".into(), json!(true));
+    }
     // a custom visual: drawn as a labelled placeholder with its own icon and name
     if let (Some(ty), Some(i)) = (v.visual_type.as_deref(), images)
         && let Some(c) = i.custom.iter().find(|c| c.name.eq_ignore_ascii_case(ty))
@@ -697,6 +708,7 @@ fn collect(r: &Report, theme: Option<&Theme>) -> ReportImages {
             display_name: b.display_name,
             version: b.version,
             embedded,
+            earlier: embedded && crate::builtin_visuals::draws_earlier(r, b),
             icon,
         });
     }

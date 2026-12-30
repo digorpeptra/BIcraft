@@ -2,8 +2,10 @@
 //! `model.refresh` of those tables follows at once, so that the report shows them and the project
 //! keeps them, whether they come from a file or a database. The status bar says how many came. What
 //! the refresh needs is asked as for any other ([`crate::data_age`], [`crate::file_access`],
-//! [`crate::source_settings`]). A PBIX, a server's workspace and a model never saved are left to
-//! Refresh: there a refresh writes the file, or its policy decides.
+//! [`crate::source_settings`]). The rows of a new table of a database are held in memory, for the visuals to show them
+//! at once, until a save writes them into the project (`crates/engine/src/fetched.rs`); so are those of a model never
+//! saved, whose files are read when a visual needs them. A PBIX and a server's workspace are left to Refresh: there a
+//! refresh writes the file, or its policy decides.
 //!
 //! Role: load table (ui)
 
@@ -18,6 +20,8 @@ const REFRESH: &str = "model.refresh";
 /// What a refresh says of a report changed since it was saved (`crates/engine/src/refresh.rs`):
 /// true of any table just loaded, and the title bar shows it.
 const UNSAVED: &str = "the model has unsaved edits";
+/// What it says of a report never saved (`crates/engine/src/fetched.rs`).
+const HELD: &str = "the rows are held in memory";
 
 /// Reads the rows of `tables`; `said` is what the load has to say, kept before their count.
 /// False: the open report is one that Refresh reads.
@@ -27,7 +31,15 @@ pub fn read(app: &mut App, tables: Vec<String>, from: &Value, said: String) -> b
         .as_ref()
         .and_then(|l| l.snap.pointer("/model/data_state"))
         .is_some_and(Value::is_object);
-    if tables.is_empty() || !project || !app.local_session() || crate::ribbon::state(app, REFRESH).is_err() {
+    let snap = app.loaded.as_ref().map(|l| &l.snap);
+    let unsaved = snap.is_some_and(|s| s.pointer("/source/kind").and_then(Value::as_str) == Some("none"));
+    let connectors = from.get("allow_connectors").and_then(Value::as_array);
+    let asked = connectors.is_some_and(|c| !c.is_empty());
+    if tables.is_empty()
+        || !(project || (unsaved && asked))
+        || !app.local_session()
+        || crate::ribbon::state(app, REFRESH).is_err()
+    {
         return false;
     }
     let mut params = json!({"tables": tables});
@@ -35,6 +47,10 @@ pub fn read(app: &mut App, tables: Vec<String>, from: &Value, said: String) -> b
         if let Some(v) = from.get(k) {
             params[k] = v.clone();
         }
+    }
+    // the visuals have the rows of a new table before a file does; a save writes them
+    if asked {
+        params["hold"] = json!(true);
     }
     app.cmd.refreshed = params.clone();
     app.status = app
@@ -50,7 +66,10 @@ pub fn read(app: &mut App, tables: Vec<String>, from: &Value, said: String) -> b
 pub fn answer(app: &mut App, said: String, r: Result<Value, String>) {
     let quiet = |v: &Value| {
         let mut said = v.get("warnings").and_then(Value::as_array).into_iter().flatten();
-        said.all(|w| w.as_str().is_some_and(|w| w.starts_with(UNSAVED)))
+        said.all(|w| {
+            w.as_str()
+                .is_some_and(|w| w.starts_with(UNSAVED) || w.starts_with(HELD))
+        })
     };
     match r {
         Ok(v) if quiet(&v) => {

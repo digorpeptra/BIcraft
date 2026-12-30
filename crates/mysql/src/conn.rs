@@ -98,6 +98,8 @@ pub struct Conn {
     /// nothing was sent since: the connection waits for a statement and may be reused
     /// (`bicraft_data::pool`).
     idle: bool,
+    /// The server's number of this connection, which `KILL QUERY` names.
+    id: u32,
 }
 
 /// The first result set of a statement.
@@ -221,6 +223,7 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         command_timeout: t.command_timeout,
         buf: Vec::new(),
         idle: false,
+        id: hs.connection_id,
     };
     let plugin = if hs.plugin.is_empty() {
         auth::NATIVE.to_string()
@@ -353,6 +356,11 @@ impl Conn {
     /// Starts a statement's clock: its answer must be read within the command timeout.
     fn begin(&mut self) {
         self.io.get_mut().timed().start(self.command_timeout);
+    }
+
+    /// The server's number of this connection.
+    pub fn id(&self) -> u32 {
+        self.id
     }
 
     /// Whether the connection waits for a statement outside a transaction, its last answer

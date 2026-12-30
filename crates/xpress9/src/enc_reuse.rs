@@ -11,11 +11,12 @@
 //! of a part this crate wrote is, byte for byte, the one it would write whole.
 
 use std::ops::Range;
-use std::time::Instant;
+
+use bicraft_env::deadline::Ends;
 
 use crate::datamodel::{
     Appended, BANNER_SIZE, CHUNK_HEADER_SIZE, ChunkInfo, ChunkWork, CompressionMode, DataModelInfo,
-    FramingPlan, Input, Layout, PartSink, ReadRange, over, renumber_blocks, session_seed,
+    FramingPlan, Input, Layout, PartSink, ReadRange, renumber_blocks, session_seed,
 };
 use crate::dec_ranges::{PartReader, PartSource};
 use crate::{BLOCK_HEADER_SIZE, BlockHeader, Error, xpress9_crc32};
@@ -42,17 +43,17 @@ pub enum NewBackup<'a> {
 /// holds `new`. `same`: ranges of the backup, in order, whose bytes are the stored ones at the same
 /// place. Also returns how many chunks were copied, of how many.
 ///
-/// What is copied is not decoded: it reads back as well as it did. Gives up at `until`
-/// ([`Error::OutOfTime`]).
+/// What is copied is not decoded: it reads back as well as it did. Gives up when `ends`
+/// say so ([`Error::OutOfTime`]).
 pub fn recompress_datamodel(
     old: &dyn PartSource,
     info: &DataModelInfo,
     new: NewBackup<'_>,
     same: &[Range<usize>],
-    until: Option<Instant>,
+    ends: &Ends,
 ) -> Result<(Vec<u8>, (usize, usize)), Error> {
     let mut out = Vec::new();
-    let copied = recompress_datamodel_to(old, info, new, same, until, &mut out)?;
+    let copied = recompress_datamodel_to(old, info, new, same, ends, &mut out)?;
     // (what was reserved for the chunks compressed again)
     out.shrink_to_fit();
     Ok((out, copied))
@@ -64,7 +65,7 @@ pub fn recompress_datamodel_to(
     info: &DataModelInfo,
     new: NewBackup<'_>,
     same: &[Range<usize>],
-    until: Option<Instant>,
+    ends: &Ends,
     out: &mut dyn PartSink,
 ) -> Result<(usize, usize), Error> {
     if info.layout == Layout::Uncompressed {
@@ -92,7 +93,7 @@ pub fn recompress_datamodel_to(
         input,
         plan: plan.parallel(),
         seed,
-        until,
+        ends,
         verified: true,
     };
     let kept = kept_chunks(info, &work, chunks, same);
@@ -118,7 +119,7 @@ pub fn recompress_datamodel_to(
         let end = at.saturating_add(run.len());
         if run.first().is_some_and(Option::is_some) {
             for chunk in run.iter().flatten() {
-                if over(until) {
+                if ends.passed() {
                     return Err(Error::OutOfTime);
                 }
                 copy_chunk(&*reader, chunk, signature, &mut held, &mut to)?;
