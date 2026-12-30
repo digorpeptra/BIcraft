@@ -117,6 +117,59 @@ impl Narrow {
         });
     }
 
+    /// Says in `out` of the rows from `from` on whether `number` of each is from `low` to `high`; `number` never goes down where
+    /// its argument goes up.
+    pub(crate) fn within(
+        &self,
+        from: usize,
+        out: &mut [bool],
+        ends: (f64, f64),
+        number: impl Fn(i64) -> f64,
+    ) {
+        let span = self.most.abs_diff(self.least);
+        // (the first of all there may be that is not `below`)
+        let first = |below: &dyn Fn(f64) -> bool| {
+            let (mut from, mut to) = (0u64, span.saturating_add(1));
+            while from < to {
+                let mid = from.midpoint(to);
+                match below(number(self.least.wrapping_add_unsigned(mid))) {
+                    true => from = mid.saturating_add(1),
+                    false => to = mid,
+                }
+            }
+            from
+        };
+        let (start, end) = (first(&|x| x < ends.0), first(&|x| x <= ends.1));
+        let Some(last) = end.checked_sub(1).filter(|last| *last >= start) else {
+            return out.fill(false);
+        };
+        let len = last.saturating_sub(start);
+        // (each in its own few bytes: the processor compares many at once)
+        fn all<T: Copy>(v: &[T], out: &mut [bool], is: impl Fn(T) -> bool) {
+            out.iter_mut().zip(v).for_each(|(o, v)| *o = is(*v));
+        }
+        match &self.over {
+            Over::One(v) => {
+                let (start, len) = (start as u8, len as u8);
+                all(v.get(from..).unwrap_or_default(), out, |v| {
+                    v.wrapping_sub(start) <= len
+                });
+            }
+            Over::Two(v) => {
+                let (start, len) = (start as u16, len as u16);
+                all(v.get(from..).unwrap_or_default(), out, |v| {
+                    v.wrapping_sub(start) <= len
+                });
+            }
+            Over::Four(v) => {
+                let (start, len) = (start as u32, len as u32);
+                all(v.get(from..).unwrap_or_default(), out, |v| {
+                    v.wrapping_sub(start) <= len
+                });
+            }
+        }
+    }
+
     /// Whether some code is 0.
     fn has_none(&self) -> bool {
         self.least == 0 && each_width!(&self.over, o => o.contains(&0))

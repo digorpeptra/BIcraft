@@ -34,6 +34,18 @@ pub(crate) fn is_kept_whole(text: &[u8]) -> bool {
             .fold(true, |kept, c| kept & (*c >= b' ') & (*c != 0xef))
 }
 
+/// Texts one after the other in a buffer, to be searched together.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TextBlock<'a> {
+    pub all: &'a str,
+    /// Where each ends in `all`.
+    pub ends: &'a [u32],
+    /// Where the first starts, with the bytes before it.
+    pub start: u32,
+    /// The bytes of `all` before each that are no part of it.
+    pub gap: u32,
+}
+
 /// Texts by row. A text met twice is kept once while that saves enough: once more than three
 /// quarters of the rows had a text of their own, the texts that follow are kept as they come.
 #[derive(Debug, Clone, Default)]
@@ -511,9 +523,14 @@ impl TextRows {
         self.bytes.len().saturating_sub(gaps)
     }
 
-    /// The buffer of the texts, and where each ends in it.
-    pub(crate) fn bytes_and_ends(&self) -> (&[u8], &[u32]) {
-        (self.bytes.as_bytes(), &self.ends)
+    /// The texts kept, where they are.
+    pub(crate) fn block(&self) -> TextBlock<'_> {
+        TextBlock {
+            all: &self.bytes,
+            ends: &self.ends,
+            start: self.start,
+            gap: self.gap,
+        }
     }
 
     /// The code of each row: 0 for a blank, else 1 + the place of its text among
@@ -596,6 +613,22 @@ impl TextRows {
         };
         self.bytes
             .get(from.saturating_add(self.gap) as usize..to as usize)
+    }
+
+    /// Whether each row has the text of its place, and none is blank.
+    pub(crate) fn has_one_each(&self) -> bool {
+        self.codes.each > 0
+    }
+
+    /// The places of the texts whose bytes `is` says so of, in their order.
+    pub(crate) fn places_where(&self, is: impl Fn(&[u8]) -> bool) -> impl Iterator<Item = u32> {
+        let all = self.bytes.as_bytes();
+        let mut before = self.start;
+        (0u32..).zip(&self.ends).filter_map(move |(place, &to)| {
+            let from = before.saturating_add(self.gap) as usize;
+            before = to;
+            all.get(from..to as usize).filter(|text| is(text)).map(|_| place)
+        })
     }
 
     /// The bytes of the text at `place`, not checked to be whole characters.

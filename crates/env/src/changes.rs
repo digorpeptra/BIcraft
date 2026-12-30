@@ -738,7 +738,7 @@ fn write_new(to: &Path, bytes: &[u8], like: Option<&Path>) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     let _ = like;
-    f.sync_all()
+    crate::files::sync(&f)
 }
 
 /// A copy with the same time, so a file put back is the file it was.
@@ -750,13 +750,13 @@ fn copy_exact(from: &Path, to: &Path) -> io::Result<()> {
         if let Ok(t) = time {
             f.set_modified(t)?;
         }
-        f.sync_all()?;
+        crate::files::sync(&f)?;
     }
     Ok(())
 }
 
 fn sync_file(p: &Path) -> io::Result<()> {
-    File::options().write(true).open(p)?.sync_all()
+    crate::files::sync(&File::options().write(true).open(p)?)
 }
 
 /// Every file under `dir`.

@@ -900,6 +900,7 @@ dependencies = [
 name = "bicraft-engine"
 version = "0.16.0"
 dependencies = [
+ "aho-corasick",
  "aws-lc-rs",
  "bicraft-abf",
  "bicraft-amazons3",

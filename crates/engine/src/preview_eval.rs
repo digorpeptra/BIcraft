@@ -3995,6 +3995,10 @@ impl<'c, 'a> Engine<'c, 'a> {
                     }
                 }
                 if lineage.len() == 1 {
+                    // (a few values looked for in a column that nobody numbered yet)
+                    if let Some(f) = self.among_as_read(first, rows.iter().filter_map(|r| r.first()))? {
+                        return Ok(vec![f]);
+                    }
                     let mut codes = Vec::with_capacity(rows.len());
                     let texts = rows.iter().filter_map(|r| match r.first() {
                         Some(V::Text(text)) => Some(text),

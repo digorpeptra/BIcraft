@@ -1,4 +1,4 @@
-use crate::CellRef;
+use crate::{CellRef, TextWanted};
 
 use super::*;
 
@@ -198,6 +198,48 @@ fn rows_numbered_together_make_the_pushed_column() {
     assert!(cases < 400 || read > 200, "{read}");
 }
 
+/// The blank rows of `column`, some at a time, and the rows that have a text, in any case or in its own, are those of `pushed`.
+fn blanks_and_texts_as_pushed(column: &GrowingColumn, pushed: &CodedColumn, seed: &mut u64, what: &str) {
+    let of = |row: usize| pushed.value(pushed.codes().get(row).unwrap()).unwrap();
+    let mut start = 0;
+    for rows in column.blanks_as_read() {
+        let from = next(seed, rows.len());
+        let mut blank = vec![true; rows.len() - from];
+        rows.fill(from, &mut blank);
+        assert!(!rows.has_none() || !blank.contains(&true), "{what}");
+        for (i, blank) in blank.into_iter().enumerate() {
+            let row = start + from + i;
+            assert_eq!(blank, matches!(of(row), CellRef::Null), "{what}, row {row}");
+        }
+        start += rows.len();
+    }
+    assert_eq!(start, pushed.len(), "{what}");
+    let Some(texts) = column.texts_as_stored().filter(|_| start > 0) else {
+        return;
+    };
+    let some: Vec<String> = (0..3)
+        .filter_map(|_| match of(next(seed, start)) {
+            CellRef::Text(t) => Some(t.to_uppercase()),
+            _ => None,
+        })
+        .collect();
+    for cased in [false, true] {
+        let wanted: Vec<TextWanted<'_>> = some.iter().map(|t| TextWanted::new(t, cased)).collect();
+        let (mut got, mut from) = (Vec::new(), 0);
+        for rows in &texts {
+            got.extend(rows.rows_of(&wanted).into_iter().map(|row| from + row));
+            from += rows.len();
+        }
+        let is = |row: &usize| {
+            matches!(of(*row), CellRef::Text(t) if some.iter().any(|w| match cased {
+                true => w == t,
+                false => w.eq_ignore_ascii_case(t),
+            }))
+        };
+        assert_eq!(got, (0..start).filter(is).collect::<Vec<_>>(), "{what}, {some:?}");
+    }
+}
+
 /// The rows of `column` read by their values, some at a time, are those of `pushed`, to the bit.
 fn read_as_pushed(
     column: &GrowingColumn,
@@ -206,12 +248,34 @@ fn read_as_pushed(
     read: &mut usize,
     what: &str,
 ) {
+    blanks_and_texts_as_pushed(column, pushed, seed, what);
     let Some(rows) = column.as_read(&threads) else {
         return;
     };
     *read += 1;
     assert_eq!(rows.len(), pushed.len(), "{what}");
     let (least, most) = rows.ends();
+    // (between two of its numbers, the ends among them, and none)
+    let number = |row: usize| match pushed.value(pushed.codes().get(row).unwrap()).unwrap() {
+        CellRef::Int(x) => Some(x as f64),
+        CellRef::Decimal(x) => Some(x as f64 / 10_000.0),
+        CellRef::Real(x) | CellRef::DateTime(x) => Some(x),
+        _ => None,
+    };
+    if !rows.is_empty() {
+        let mut end = || number(next(seed, rows.len())).unwrap_or(0.5);
+        let (low, high) = (end(), end());
+        let at = next(seed, rows.len());
+        for blank in [false, true] {
+            let mut out = vec![false; rows.len() - at];
+            let (blanks, odd) = rows.within(at, (low, high), blank, &mut out);
+            let numbers = || (at..rows.len()).map(number);
+            assert_eq!(blanks, numbers().any(|x| x.is_none()), "{what}");
+            assert!(odd || !numbers().flatten().any(f64::is_nan), "{what}");
+            let want = numbers().map(|x| x.map_or(blank, |x| x >= low && x <= high));
+            assert_eq!(out, want.collect::<Vec<_>>(), "{what}, from {low} to {high}");
+        }
+    }
     let (mut from, mut wholes, mut reals) = (0, vec![0i64; 700], vec![0f64; 700]);
     while from < rows.len() {
         let n = (1 + next(seed, 700)).min(rows.len() - from);

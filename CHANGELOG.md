@@ -10,6 +10,21 @@ files.
 
 ## [Unreleased]
 
+### Sooner
+
+- **Searching for a piece of text**, in a slicer's search box or by `SEARCH`, `FIND`, `CONTAINSSTRING` and their contrary, is 4 to 7 times faster in columns of 10 million texts, with or without accents, from the third search on: about 25 ms instead of 145 in identifiers, 60 instead of 320 in names. On a million rows, 2 to 3 times.
+  The first search, which makes the column ready, takes about as long as before. Grouping by a text in capitals or small letters (`UPPER`, `LOWER`) that is nearly always different takes 70 to 150 ms instead of 620 to 870 on a million rows; on ten million, 0.5 s instead of 1.6 where every text is different, and little less than before where some come twice (G1126).
+- The first question about an imported column answers sooner, whether you ask it at once or later: one order number among ten million, looked for by a slicer or a filter, in some 50 milliseconds instead of 500; blanks counted, ranges of coordinates, `SUMX` of a product or of an `IF` two to four times sooner.
+  In a table of very many columns, a first answer that took several seconds can take a few tenths of one. The first visual that crosses a relationship between texts comes sooner too (G1128).
+- The browser app follows the hand: a large table under the wheel, a visual being resized and a page being zoomed no longer wait for the whole page to be drawn at
+  every frame (a frame of the wheel over 100,000 rows takes less than half the time). While the page is zoomed it is stretched, and it is sharp as soon as the
+  zoom rests. After a zoom to large sizes the page holds less than half the memory (G1140).
+- `ui.inspect` says where the report page is in the window and its zoom (`pageAt`), for an agent that points at a visual (G1140).
+
+### Changed
+
+- Adding a calculated column to a table of a `.pbix`, and saves that keep many of its columns, read the file's metadata once instead of once for each column (G1162).
+
 ## [0.16.0] - 2026-12-30
 
 A major update: a new engine computes every figure, and BIcraft's checks were reviewed and strengthened.

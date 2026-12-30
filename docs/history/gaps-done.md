@@ -5646,6 +5646,17 @@ Found by [G285](../gaps-open.md#g285-every-fast-path-gives-the-general-evaluator
 - **Tests**, each seen failing: `a_filter_a_blank_passes_lists_the_combinations_of_the_table_that_relates_them`, `a_title_coloured_by_an_aggregation_has_its_colour_over_a_source`, `the_cuts_that_answered_otherwise_answer_as_the_general_evaluator`, `a_branch_beside_an_amount_is_one`, `a_question_refused_among_others_is_answered_in_its_turn`.
 - **Not asked of Power BI Desktop**: the first follows from what a table is as a filter, the second from what Desktop 2.161.851.0 answered of the same `IF` in the iterator itself.
 
+### G1140. The browser app drew the whole page at every frame of the wheel (2026-12-29, closed 2026-12-29)
+
+- **What.** In the browser app a frame of the wheel over a table of 100,000 rows took 33 ms of the page's thread, twice what a screen of 60 Hz gives, in 0.15.2 as in 0.16.0; a frame of a resize on a page of 20 visuals 40; one frame in twenty of a zoom more than a second. The window has a thread that draws the page, a browser has not.
+- **Why.** Seven tenths of the time went to the layers a visual is drawn on: each pixel of each layer, clear or not, went through the floating-point pipeline of `draw_pixmap`, and what lies beneath was copied a pixel at a time. A resize also copied the whole report's data twenty times a second, and the page's texture was made again at each picture.
+- **Closed on 2026-12-29 (branch `claude/browser-as-smooth-as-the-window`).** 15.8 ms for the wheel where the version before took 41.1 on the same machine by turns, 6.7 for 52.2 in a resize ([figures and parts](../ui-perf.md#the-browser-app-at-the-screens-rate-2026-12-29)). The window and the browser draw with the same code. Pictures, hits and texts are the same to the bit.
+- **Seen otherwise.** In the browser a page being zoomed is stretched, as in the window while its thread draws, and is sharp 0.12 s after the zoom rests.
+- **Memory.** The eight pages kept could each hold a page at 400 % (59 MB): they hold 30 million pixels together now, the last two always. The 36 MiB more at the end of a report of a million rows are held by nothing in the app.
+- **For an agent.** `ui.inspect` says where the page is in the window (`pageAt`).
+- **Tests**, each seen failing without its change: `a_layer_is_laid_over_as_a_pixmap_is_drawn`, `a_text_drawn_again_is_the_same_picture`, `the_runs_kept_are_bounded` (`crates/render/src/canvas.rs`), `a_texture_is_sent_what_changed_of_the_page`, `a_page_is_drawn_once_its_zoom_rests`, `the_pages_kept_hold_a_bounded_number_of_pixels` (`crates/ui/src/pages.rs`), `a_page_is_drawn_the_same_from_what_a_resize_copies`. The gestures: `the_page_by_gesture`.
+- **What is left** is [G1091](../gaps-open.md#g1091-the-window-by-gesture-what-is-left-2026-12-29).
+
 ### G1090. A line over a million rows was three times slower in the tree of 0.16.0 (2026-12-29, closed 2026-12-29)
 
 - **What.** The window and the browser app of 0.16.0 beside those of 0.15.2, gesture by gesture ([figures](../ui-perf.md#the-window-by-gesture-0152-and-0160-2026-12-29)). One gesture was slower: a line over 1,000,000 rows, 280 ms to 769 ms. No release had it.

@@ -73,7 +73,7 @@ app in a real window; elsewhere each prints a note and passes:
 
 Where they run: the `test (macos-latest)` job of `ci.yml` runs `macos_dialog` in a step of its
 own after the gate's tests (`BICRAFT_MACOS_GUI_TEST=1 cargo test -p bicraft-desktop --test
-macos_dialog`; the step fails when a copy does not end as it must), and `release.yml` sets
+macos_dialog`; since 2026-12-29 `cargo xtask ci test --part apps --only …`, with the build of the tests; the step fails when a copy does not end as it must), and `release.yml` sets
 `BICRAFT_SMOKE_WINDOW=1` on the `cargo xtask dist` step of its two macOS builds. In the gate's own
 test run (nextest, or `cargo test`) `macos_dialog` lists one test and prints its note.
 
@@ -90,7 +90,7 @@ with SIGABRT and winit's message.
 ## The gate
 
 ```text
-cargo xtask ci [lint] [test] [webui] [--no-nextest]
+cargo xtask ci [lint] [test] [webui] [--part NAME] [--only FILTER] [--since BRANCH] [--no-nextest]
 ```
 
 | Group | Steps |
@@ -139,6 +139,40 @@ cargo install cargo-nextest --version 0.9.150 --locked
 failures repeated at the end, a JUnit report in `target/nextest/ci/junit.xml`, a test killed
 after five minutes, the five engine differential tests below after ten) and `heavy` (the
 nightly path, twenty minutes).
+
+### What changed first
+
+On a computer, `cargo xtask ci` starts with the tests of the crates that changed, then those of the crates above them, then
+the others (`xtask/src/first.rs`): a mistake shows in the first minutes. It is one run and an order: no test is left out.
+
+- **What changed**: the files that differ from the nearest of `origin/main`, `main`, `origin/next` and `next`, those not committed
+  among them. A file of no crate (`Cargo.lock`, `testsupport/`) names none; without git or these branches the order is nextest's own.
+- `--since BRANCH` for work that comes from another branch, an integration one say: from `main`, all that it holds would count as changed.
+- **How**: a copy of `.config/nextest.toml` with two `priority` settings before its own, in the target folder.
+- `--only 'package(bicraft-scan)'` runs the tests of a nextest filter alone, with the gate's settings and build, and no doctest.
+- `cargo test`, without nextest, has no such order.
+
+### The tests in parts
+
+GitHub's machines share the tests of each system out (`.github/workflows/tests.yml`, called by `ci.yml`), five parts side by side:
+`cargo xtask ci test --part NAME`, the parts being in `xtask/src/parts.rs`.
+
+| Part | Packages |
+|---|---|
+| `engine-1`, `engine-2` | the tests inside `bicraft-engine`, every other one each |
+| `engine-tests` | `bicraft-engine-tests` |
+| `apps` | the crates above the engine, `bicraft-scan`, `xtask`; the doctests; on macOS the window test |
+| `rest` | every crate no other part names, so a new one too |
+
+- **Each part compiles its own crates** and those below them. One build archived for all would have every machine wait for the whole build
+  first, which is the longer half on Windows and macOS. No part compiles the engine twice at once, which took more than 15 GB here.
+- **The same tests.** `cargo` turns on the features that the packages it builds ask for, so a part alone would compile its crates with fewer
+  and lose the tests behind them unseen. The step asks `cargo tree` what the whole workspace turns on and names what is missing; it fails when it cannot.
+  Tests of `xtask` hold the rest: no package in two parts, one part of everything else, all the slices, the workflow's list equal to `PARTS`.
+- **The checks keep their names.** `test (ubuntu-latest)`, `test (windows-latest)`, `test (macos-latest)` and `MSRV (ubuntu-latest)` protect `main`.
+  Each is now a job of a few seconds that is green only when all its parts passed: failed, cancelled or skipped, it is red. It always runs, since a
+  skipped check counts as passed.
+- **By hand**, the whole: `cargo xtask ci test`, as before.
 
 ### From Windows with WSL (optional)
 
@@ -200,6 +234,9 @@ The gate shares its machines, so a test must not take a busy machine for a fault
   `.bicraft-tmp` that an upload has arrived. The limit on such a wait only catches a hang: give it a minute.
 - **Move the clock**: what a server closes after a while without use is measured by
   `HttpConfig::idle_clock` when a test gives one, which moves only when told to.
+- **Not for the disk**: a save waits until the disk has what it wrote, which no test can see and which macOS and Windows make slow.
+  `cargo xtask ci` sets `BICRAFT_TEST_UNSYNCED`, with which `bicraft_env::files::sync` returns at once in a build that has the feature
+  `unsynced-tests`; only tests ask for it (a test of `xtask` holds that), and no published program has it.
 - **Nothing of the user's**: `cargo xtask ci` turns off the caches kept from one session to the next
   (`BICRAFT_TABLE_CACHE`, `BICRAFT_AGG_CACHE`), which a slow load fills; a test run by hand that counts loads
   names a folder of its own (`Session::set_kept_folder`).
@@ -475,9 +512,9 @@ and deletes its cluster; nothing is published. The gate keeps only the static ch
 | Job | Runs |
 |---|---|
 | lint | `cargo xtask ci lint`, then a check that `Cargo.lock` did not change |
-| test (ubuntu-latest, windows-latest) | `cargo xtask ci test` (nextest), JUnit report uploaded |
+| test (ubuntu-latest, windows-latest, macos-latest) | [five parts](#the-tests-in-parts) each (`tests.yml`, nextest, a JUnit report for each part), then the check of that name |
 | webui | `cargo xtask ci webui` with the wasm32 target |
-| msrv | the gate's tests and the doctests on the `rust-version` of the root `Cargo.toml` (1.95), whole workspace |
+| MSRV (ubuntu-latest) | the same five parts on the `rust-version` of the root `Cargo.toml` (1.95), and a check of the examples |
 | deny | `cargo deny --all-features --locked check` over `deny.toml` (prebuilt cargo-deny from `taiki-e/install-action`, no Rust build) |
 
 `.github/workflows/plan-check.yml`, on the same events, runs `cargo xtask plan-check` in a job of
@@ -489,7 +526,7 @@ its own (below), so a planning-docs failure shows as its own check, apart from t
 - **Caches** (`Swatinem/rust-cache`, compiled dependencies). One entry per job and OS, keyed on
   the toolchain, `Cargo.lock`, the member manifests, the `CARGO_*` environment and a hash of the
   root `Cargo.toml`'s `[profile.*]` sections, those of BIcraft's own crates left out (the cache
-  holds none of them). Only pushes to main save; pull requests restore
+  holds none of them). The tests have three entries a system: the engine's three parts share one, `apps` and `rest` have theirs. Only pushes to main save; pull requests restore
   main's entries and never write, so the cache budget keeps main's. `CACHE_VERSION` starts
   every entry afresh.
 - **Concurrency.** A new push to a pull request cancels its running checks; runs on main always
@@ -923,6 +960,57 @@ in both trees.
   of each day of the archive instead of each period; the numbers of an answer were looked for at each of its
   characters; hit zones were read from a page also compressed as a PNG; three sources that never answer are asked side by
   side; a connection that fails by waiting has two seconds instead of fifteen.
+
+### Half the time (2026-12-29)
+
+Gap G1162. The whole suite and its parts on one cloud machine (4 cores, 16 GB, Linux, Rust 1.100.1, `CARGO_INCREMENTAL=0`, no debug info), one run each.
+
+| | Build | Tests | In all |
+|---|---|---|---|
+| Before: everything on one machine, 10,389 tests | 23:28, from nothing | 26:54 | **50:22** |
+| `engine-1` | 5:14 | 5:59 | 11:34 |
+| `engine-2` (its build is that of `engine-1`) | 5:14 | 4:57 | 10:14 |
+| `engine-tests` | 7:11 | 5:52 | **13:06** |
+| `apps`, doctests included | 4:24 | 6:43 | 11:49 |
+| `rest` | 6:11 | 2:38 | 8:52 |
+
+The parts were built one after the other over what the first build had left of the dependencies, as a machine that restores its cache does; the build before was
+made in two goes, its two copies of the engine having passed the machine's memory. The two builds are thus not alike; the tests' times are.
+Together the parts ran the 10,389 tests of before by name, none twice, and the eight new ones; so did one run of everything after.
+
+**Not taken away: the cost that guarded nothing.** Same cases, same seeds, same checks, all tests at once around them:
+
+| Test | Before | After | What it cost |
+|---|---|---|---|
+| `a_rename_an_expression_and_new_data_in_one_save` | 138 s | 64 s | the file's metadata read again for each column (also in the program: a column added to a stored table) |
+| `saved_edits_hold_the_values_of_a_whole_refresh` | 66 s | 30 s | the same |
+| `automatic_date_tables_follow_the_dates`, `columns_follow_what_they_read_without_naming_it` | 35, 38 s | 17, 25 s | the same |
+| `no_way_out_shows_a_figure_nobody_computed` | 67 s | 11 s | a visual made to run out of time had the minute the gate gives, on every core; it has the five seconds of users |
+| the three `merge::pairs` | 26, 28, 25 s | 8, 12, 13 s | 9,192 waits for the disk in the first |
+| `fuzz_smoke` `redact_files`, `hostile_names_answer_as_plain_ones` | 23, 12 s | 12, 5 s | the same waits |
+
+The 27 tests touched took 532 s added up before and 271 after, in one run of everything. **On one machine the whole is no shorter for it**: 28:01 of tests
+instead of 26:54, one run each, because the 10,362 others took 5,674 s instead of 5,260 (5,280 in the parts). Nothing in them changed but which start first; whether
+that order or the machine that hour made the difference was not looked into. What GitHub gains comes from the parts, not from the shorter tests.
+
+- **The longest first.** The tests of more than 35 s start before the others (`.config/nextest.toml`).
+- **Not shorter.** `edges_of_groupings_*` (90 to 100 s), `ranks_under_each_member_*`, `topn_over_a_grouping_under_small_caps_*` and the seams spend their time in the
+  reference evaluator or in scans under small caps, which is what they compare. `undo_gives_back_*`, `generated_files_survive_*` and the hostile parameters have no
+  single cost that stands out. None was given fewer cases, and none cut in two: with every other test of the engine on another machine, none sets the end of a part.
+- **Estimated, not measured, for GitHub's machines**: its Windows took 2.1 times as long for the tests as this machine and some 1.5 to 2 for the build. The longest
+  part would answer in 25 to 35 minutes there. Windows and macOS gain more than Linux from the disk not waited for, by how much is not known.
+
+**What the maintainer has to try**, since no session can start the public machines:
+
+1. Push the branch as `ci/shorter-tests` to the repository where the workflows run, and start CI on it by hand (Actions > CI > Run workflow, that branch). The first run has no cache: `Swatinem/rust-cache` saves on `main` only.
+2. See twenty parts (five for each of the three systems and MSRV), then the four checks `test (ubuntu-latest)`, `test (windows-latest)`, `test (macos-latest)` and `MSRV (ubuntu-latest)`, spelled as in the protection of `main`.
+3. Add up the "tests run" of the five parts of a system: 10,397 on Linux; on Windows and macOS, the number of the last whole run and eight more.
+4. Cancel one part of a second run: its system's check must be red, not grey. Break a test in a third, on a branch to throw away: red too, the other systems green.
+5. On macOS, read the log of "macOS window test" in the part `apps`: six copies, `ok` each, and no build before them.
+6. Merge, let `main` run once to save the caches, and look at their size (Actions > Caches): twelve entries for the tests instead of four, and GitHub keeps 10 GB for a repository. If they push
+   one another out, take the entry of MSRV away first (`save-if`).
+7. Run again: the times of each part with its cache are the ones to write here. A part that stands out by ten minutes is to be cut in `xtask/src/parts.rs` (`slice`), and in the list of `tests.yml`.
+   macOS has five machines at a time for a free account: other pull requests wait.
 
 ### The engine's critical path
 
