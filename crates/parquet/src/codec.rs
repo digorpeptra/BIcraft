@@ -265,6 +265,11 @@ fn near_copy(buf: &mut [u8], to: usize, offset: usize, len: usize) -> Option<()>
         return Some(());
     }
     if offset >= 8 {
+        // (most: what stays of a number after the bytes that changed)
+        put(buf, to, word::<8>(buf, from)?)?;
+        if len <= 8 {
+            return Some(());
+        }
         let mut done = 0;
         loop {
             // (the second word may be what the first one wrote)
@@ -325,19 +330,121 @@ fn snappy_short(input: &[u8], pos: &mut usize, out: &mut Out) {
             break;
         };
         let element = u32::from_le_bytes(element);
-        // zero for a copy of four offset bytes, whose offset is then zero too
+        // zero for a copy of four offset bytes, whose offset is then zero too: it is none
         let copy = SNAPPY_COPIES.get(usize::from(tag)).copied().unwrap_or(0);
-        let (len, bytes) = ((copy & 0xff) as usize, (copy >> 8) & 0xff);
-        let low = (element >> 8) & ((1 << (8 * bytes)) - 1);
+        let len = (copy & 0xff) as usize;
+        let low = (element >> 8) & ((1 << (8 * ((copy >> 8) & 3))) - 1);
         let offset = (low | ((copy >> 24) << 8)) as usize;
         if near_copy(buf, to, offset, len).is_none() {
             break;
         }
+        // (one offset byte or two, as the tag says: the next element waits for that alone, not for the table)
+        let bytes = u32::from(tag & 3);
         tag = (element >> (8 * (1 + bytes))) as u8;
         at += 1 + bytes as usize;
         to += len;
     }
     (*pos, out.at) = (at, to);
+}
+
+/// The bytes of a page read, and written, in one go by [`snappy_elements`], and those past them that its words may touch. A copy
+/// reaches 64 KB back at most: the longer window of written bytes has as many before the ones to come (few in tests).
+const READ: usize = if cfg!(test) { 1 << 5 } else { 1 << 12 };
+const READ_ALL: usize = READ + 32;
+const LONG: usize = SHORT * 2;
+const LONG_ALL: usize = LONG + ROOM + 8;
+const SHORT: usize = if cfg!(test) { 1 << 7 } else { 1 << 16 };
+const SHORT_ALL: usize = SHORT + ROOM + 8;
+
+/// Appends the elements at `pos` as [`snappy_short`] does, through windows of both buffers whose length the compiler knows: no word read
+/// or written there is checked to be inside one by one, which takes a third of the steps. It stops where no window is left before
+/// the ends, or at an element of a rarer form.
+fn snappy_windows(input: &[u8], pos: &mut usize, out: &mut Out) {
+    while let Some(from) = input.get(*pos..).and_then(<[u8]>::first_chunk::<READ_ALL>) {
+        let long = out.buf.len().checked_sub(LONG_ALL);
+        // (the last window ends where the buffer does)
+        let base = long.map_or(0, |last| out.at.saturating_sub(SHORT).min(last));
+        let to = out.at.saturating_sub(base);
+        let window = out.buf.get_mut(base..).unwrap_or_default();
+        let (read, to) = match long {
+            Some(_) => match window.first_chunk_mut::<LONG_ALL>() {
+                Some(window) => snappy_elements::<LONG, LONG_ALL>(from, window, to),
+                None => return,
+            },
+            None => match window.first_chunk_mut::<SHORT_ALL>() {
+                Some(window) => snappy_elements::<SHORT, SHORT_ALL>(from, window, to),
+                None => return,
+            },
+        };
+        *pos = pos.saturating_add(read);
+        out.at = base.saturating_add(to);
+        if read < READ && (read == 0 || long.is_none() || to < LONG) {
+            return;
+        }
+    }
+}
+
+/// The `N` bytes at `at`; zeros when they are not all there.
+#[inline(always)]
+fn load<const N: usize, const A: usize>(bytes: &[u8; A], at: usize) -> [u8; N] {
+    let some = bytes.get(at..at.wrapping_add(N));
+    some.and_then(<[u8]>::first_chunk::<N>).copied().unwrap_or([0; N])
+}
+
+#[inline(always)]
+fn store<const N: usize, const A: usize>(bytes: &mut [u8; A], at: usize, some: [u8; N]) {
+    let to = bytes.get_mut(at..at.wrapping_add(N));
+    if let Some(to) = to.and_then(<[u8]>::first_chunk_mut::<N>) {
+        *to = some;
+    }
+}
+
+/// Writes the elements at the start of `input` from `to` on in `buf`, as long as they start in the first [`READ`] bytes of the one and `W`
+/// of the other and are of no rarer form: the bytes read, and where the next one goes.
+#[inline(never)]
+fn snappy_elements<const W: usize, const A: usize>(
+    input: &[u8; READ_ALL],
+    buf: &mut [u8; A],
+    to: usize,
+) -> (usize, usize) {
+    let (mut at, mut to) = (0usize, to);
+    while at < READ && to < W {
+        let [tag] = load::<1, READ_ALL>(input, at);
+        if tag & 3 == 0 {
+            let len = usize::from(tag >> 2) + 1;
+            if len > 16 {
+                break;
+            }
+            store(buf, to, load::<16, READ_ALL>(input, at + 1));
+            at += 1 + len;
+            to += len;
+            continue;
+        }
+        let element = u32::from_le_bytes(load(input, at));
+        // (as in [`snappy_short`])
+        let copy = SNAPPY_COPIES.get(usize::from(tag)).copied().unwrap_or(0);
+        let len = (copy & 0xff) as usize;
+        let low = (element >> 8) & ((1 << (8 * ((copy >> 8) & 3))) - 1);
+        let offset = (low | ((copy >> 24) << 8)) as usize;
+        let Some(from) = to.checked_sub(offset) else {
+            break;
+        };
+        if offset >= 16 {
+            store(buf, to, load::<16, A>(buf, from));
+            if len > 16 {
+                store(buf, to + 16, load::<16, A>(buf, from + 16));
+                store(buf, to + 32, load::<16, A>(buf, from + 32));
+                store(buf, to + 48, load::<16, A>(buf, from + 48));
+            }
+        } else if offset >= 8 && len <= 8 {
+            store(buf, to, load::<8, A>(buf, from));
+        } else if near_copy(buf, to, offset, len).is_none() {
+            break;
+        }
+        at += 1 + usize::from(tag & 3);
+        to += len;
+    }
+    (at, to)
 }
 
 /// A raw Snappy block; `spare`: a buffer to write it in.
@@ -360,6 +467,7 @@ pub fn snappy(input: &[u8], max: usize, spare: Vec<u8>) -> Result<Vec<u8>> {
         Ok(v)
     };
     loop {
+        snappy_windows(input, &mut pos, &mut out);
         snappy_short(input, &mut pos, &mut out);
         let Some(&tag) = input.get(pos) else { break };
         let tag = usize::from(tag);
@@ -572,6 +680,10 @@ mod tests {
                     // one offset byte, the high bits in the tag
                     elements.push((offset >> 8 << 5 | (len - 4) << 2 | 1) as u8);
                     elements.push(offset as u8);
+                } else if below(8) == 0 {
+                    // four offset bytes, which few writers use
+                    elements.push((((len - 1) << 2) | 3) as u8);
+                    elements.extend((offset as u32).to_le_bytes());
                 } else {
                     elements.push((((len - 1) << 2) | 2) as u8);
                     elements.extend((offset as u16).to_le_bytes());
@@ -600,6 +712,102 @@ mod tests {
             assert_eq!(lz4_block(&lz4, want.len()).unwrap(), want);
             assert!(lz4_block(&lz4, want.len() - 1).is_err());
         }
+    }
+
+    /// The bytes a Snappy block says, one at a time as the format describes them; `None` for a damaged one.
+    fn by_definition(block: &[u8]) -> Option<Vec<u8>> {
+        let mut at = 0;
+        let mut take = |n: usize| {
+            let some = block.get(at..at + n)?;
+            at += n;
+            Some(some)
+        };
+        let number = |b: &[u8]| b.iter().rev().fold(0usize, |n, b| n << 8 | usize::from(*b));
+        let (mut size, mut shift) = (0usize, 0);
+        loop {
+            let b = take(1)?[0];
+            size |= usize::from(b & 127) << shift;
+            shift += 7;
+            if b < 128 {
+                break;
+            }
+            if shift > 28 {
+                return None;
+            }
+        }
+        let mut out: Vec<u8> = Vec::new();
+        while let Some(tag) = take(1) {
+            let tag = usize::from(tag[0]);
+            let (len, offset) = match tag & 3 {
+                0 => {
+                    let len = match tag >> 2 {
+                        short @ 0..60 => short,
+                        long => number(take(long - 59)?),
+                    };
+                    out.extend(take(len + 1)?);
+                    continue;
+                }
+                1 => (4 + (tag >> 2 & 7), tag >> 5 << 8 | number(take(1)?)),
+                kind => ((tag >> 2) + 1, number(take(if kind == 2 { 2 } else { 4 })?)),
+            };
+            if offset == 0 || offset > out.len() || out.len() + len > size {
+                return None;
+            }
+            for _ in 0..len {
+                out.push(out[out.len() - offset]);
+            }
+        }
+        (out.len() == size).then_some(out)
+    }
+
+    /// Blocks with bytes changed, long enough for the elements read without every check: the bytes the format
+    /// says, or an error, never others.
+    #[test]
+    fn damaged_snappy_blocks_give_an_error_or_what_they_say() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut read, mut refused) = (0, 0);
+        for _ in 0..3_000 {
+            let mut elements = vec![8 << 2, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+            let mut size = 9;
+            while elements.len() < 200 {
+                let (len, tag) = (1 + below(12), below(40));
+                match tag {
+                    0 => {
+                        elements.push(((len - 1) << 2 | 3) as u8);
+                        elements.extend((1 + below(size) as u32).to_le_bytes());
+                    }
+                    1..20 => {
+                        elements.push(((len - 1) << 2 | 2) as u8);
+                        elements.extend((1 + below(size) as u16).to_le_bytes());
+                    }
+                    _ => {
+                        elements.push(((len - 1) << 2) as u8);
+                        elements.extend((0..len).map(|_| below(256) as u8));
+                    }
+                }
+                size += len;
+            }
+            let mut block = vec![(size & 0x7f) as u8 | 0x80, (size >> 7) as u8];
+            block.append(&mut elements);
+            assert_eq!(snappy(&block, size).ok(), by_definition(&block));
+            for _ in 0..1 + below(3) {
+                let at = 2 + below(block.len() - 2);
+                block[at] = below(256) as u8;
+            }
+            let got = snappy(&block, size).ok();
+            assert_eq!(got, by_definition(&block), "{block:?}");
+            match got {
+                Some(_) => read += 1,
+                None => refused += 1,
+            }
+        }
+        assert!(read > 300 && refused > 300, "{read} {refused}");
     }
 
     #[test]

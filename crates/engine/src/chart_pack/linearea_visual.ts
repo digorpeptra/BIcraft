@@ -74,7 +74,7 @@ export class Visual extends PackVisual implements IVisual {
     }
 
     protected input(dv: any): any {
-        this.cols = ["axis", "series", "value", "value2"].map((r) => roleColumn(dv, r));
+        this.cols = ["axis", "series", "value", "value2", "note"].map((r) => roleColumn(dv, r));
         this.tips = tooltipColumns(dv);
         this.rows = rowsOf(this.cols);
         const options: any = Object.assign(lineOptions(dv), {
@@ -82,6 +82,7 @@ export class Visual extends PackVisual implements IVisual {
             lineWidth: numberOrNull(dv, "lines", "width"),
             markers: objectValue(dv, "lines", "markers", false),
             emphasize: objectValue(dv, "lines", "emphasize", ""),
+            story: objectValue(dv, "lines", "story", false),
             area: objectValue(dv, "area", "show", false),
             areaFill: objectValue(dv, "area", "fill", ""),
             areaOpacity: objectValue(dv, "area", "opacity", 25),
@@ -106,6 +107,7 @@ export class Visual extends PackVisual implements IVisual {
             yZero: objectValue(dv, "axes", "zero", zeroByDefault(dv)),
             showLegend: objectValue(dv, "legend", "show", true),
             legendPosition: objectValue(dv, "legend", "position", "Top"),
+            legendAlign: objectValue(dv, "legend", "align", ""),
             legendTitleShow: objectValue(dv, "legend", "showTitle", false),
             legendTitle: objectValue(dv, "legend", "titleText", ""),
             yStart: objectValue(dv, "valueAxis", "start", NaN),
@@ -124,6 +126,10 @@ export class Visual extends PackVisual implements IVisual {
         }
         for (let i = 1; i <= MAX_SERIES; i++) {
             options["seriesColor" + i] = objectValue(dv, "seriesColors", "series" + i, "");
+        }
+        for (const i of [1, 2, 3]) {
+            options["note" + i + "At"] = objectValue(dv, "notes", "at" + i, "");
+            options["note" + i + "Text"] = objectValue(dv, "notes", "text" + i, "");
         }
         const now = new Date();
         return {
@@ -213,6 +219,17 @@ export class Visual extends PackVisual implements IVisual {
                 number("lines", "width", L("Width"), objectValue(dv, "lines", "width", 2.5), 0.5, 8),
                 toggle("lines", "markers", L("Markers"), objectValue(dv, "lines", "markers", false)),
                 textInput("lines", "emphasize", L("Emphasized series"), objectValue(dv, "lines", "emphasize", "")),
+                toggle("lines", "story", L("One series in color, the others in gray"), objectValue(dv, "lines", "story", false)),
+            ]),
+        ]);
+        const notes = card("notes", L("Notes on the curve"), [
+            group("notes_group", L("Notes on the curve"), [
+                textInput("notes", "at1", L("First note: date or axis value"), objectValue(dv, "notes", "at1", ""), "2025-01-01"),
+                textInput("notes", "text1", L("First note: text"), objectValue(dv, "notes", "text1", "")),
+                textInput("notes", "at2", L("Second note: date or axis value"), objectValue(dv, "notes", "at2", ""), "2025-01-01"),
+                textInput("notes", "text2", L("Second note: text"), objectValue(dv, "notes", "text2", "")),
+                textInput("notes", "at3", L("Third note: date or axis value"), objectValue(dv, "notes", "at3", ""), "2025-01-01"),
+                textInput("notes", "text3", L("Third note: text"), objectValue(dv, "notes", "text3", "")),
             ]),
         ]);
         const area = card("area", L("Area"), [
@@ -291,6 +308,6 @@ export class Visual extends PackVisual implements IVisual {
             group("valueAxis_range", L("Range|axis"), this.rangeRows("valueAxis")),
             group("valueAxis_grid", L("Gridlines"), this.gridRows()),
         ]);
-        return this.pane([lines, seriesColors, area, band].concat(thresholds, rules, [forecast, labels, axes, legend, valueAxis]), [this.plotAreaCard()]) as any;
+        return this.pane([lines, seriesColors, notes, area, band].concat(thresholds, rules, [forecast, labels, axes, legend, valueAxis]), [this.plotAreaCard()]) as any;
     }
 }

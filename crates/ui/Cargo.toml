@@ -47,6 +47,9 @@ epaint_default_fonts = { version = "0.38", features = ["monochrome_emoji_fonts"]
 epaint_default_fonts = "0.38"
 
 [build-dependencies]
+# The logo's styles (assets/logo/*.svg), drawn as the pictures src/logo.rs holds.
+resvg = { version = "0.48", default-features = false }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
 # The interface's catalogue files (`lang/*.json`), compiled in by build.rs.
 serde_json.workspace = true
 

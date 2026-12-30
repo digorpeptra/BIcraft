@@ -1331,6 +1331,11 @@ keyboard on the BIcraft bullet filtering a table) and
 `crates/engine/tests/report/own_visual_interactions_tests.rs` (each of the ten as the source and
 the target, the bookmark round trip, the viewer's drawing).
 
+**A press belongs to what was under the pointer when it went down** (`crates/ui/src/press.rs`, G1224), in the window, the browser and the
+embed page. What the window draws before the release (the look of a button under the pointer, an answer of the server) neither loses the
+click nor gives it to what took the place; and a press is as long as the hand made it: what frames took over 0.1 s does not count in the
+0.8 s past which egui sees no click. A press held, dragged or let go elsewhere still clicks nothing.
+
 ### Edit interactions (M11.15)
 
 Desktop's mode for setting how a selection in one visual reaches the others. **Edit
@@ -1540,6 +1545,17 @@ with its data. A PBIX and a server's workspace are left to **Refresh**: there it
 policy decides. A refresh that lacks a user name and password opens **Data source settings** on that source and
 goes on once they are given.
 
+## Stopping a long command (2026-12-29, G1103)
+
+While a save, a refresh, a conversion, a render or an export runs, the status bar says what is being done (the
+table that loads or is written, its rows, the file being put together, the pages drawn), and after half a second
+a **Stop** button stands beside it. It stops that command only, not those behind it; the bar says "Stopping…"
+until the engine has let go of it, a second or two at most, then "Stopped. Nothing was changed.": the file on the
+disk, the rows, the unsaved edits and the undo steps are those of before, and no temporary file is left. A command
+whose file is in its place already is done, and says so as usual. The browser app has the same button: the request
+is given up, which stops the command on the server. Closing the document's tab stops its previews, never a save.
+The code is `crates/ui/src/stop_ui.rs`; the query view's own Cancel stops queries only.
+
 ## The last state of a report (2026-12-27, G936)
 
 A report opened again shows at once the page, the slicers and the filters it was left with, and the values its visuals had, while the file is
@@ -1602,7 +1618,7 @@ Current file › Query reduction). With a file, Options and the title row's Sett
 on Current file › Data load, the page with the most settings. With no file the File view has the
 page too and the Settings button works: the dialog shows over the File view with the GLOBAL pages
 only (the search too), on Global › Regional settings, and Data source settings says why it cannot
-run. The Options dialog, at most 980 × 828 and smaller in a smaller
+run. The Options dialog, at most 980 × 832 and smaller in a smaller
 window (the whole page list shows without scrolling once the window is about 900 points high),
 follows Desktop's arrangement: the title and a close button, the page list under GLOBAL and CURRENT
 FILE (a row of the shown page filled in `selected` with a 3 px `accent` bar and its name in
@@ -1613,7 +1629,7 @@ right, and at the bottom left how many changes OK will apply. Every page is
 drawn from one table (`options_dialog::ITEMS`): each row has its page, section, label, helper
 text and control. Changes are pending until OK, which runs one command per target with every
 value changed (`model.set`, `report.settings`, `report.query_reduction`, `source.firewall`) and
-saves the window preferences (type detection for Get data, Save automatically); a change taken
+saves the window preferences (type detection for Get data, Save automatically, the language, the logo); a change taken
 back is no change. Cancel, the close button and Escape drop everything. Each page reads its values
 back from the snapshot (`model.*`, `report.settings`, `report.export_data_mode`), so it always
 shows the file's state. Desktop's options BIcraft does not apply stay on their page, under one
@@ -1625,7 +1641,7 @@ Show command ids and revision numbers. Page by
 page: Global › Data load has type detection (a window preference Get data sends as
 `source.navigate {detect_types}`); Global › Kept on this computer lists, once a file is open, what BIcraft keeps between two sessions, each kind with what it is
 for, the room it takes, whether it is kept and a button that removes it at once, then the most they take together (`view.kept`,
-[storage-engine.md](storage-engine.md#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976)); Global › Save and recover has Save automatically; Global › Network opens the form of the network's
+[storage-engine.md](storage-engine.md#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976)); Global › Appearance has [the logo's style](#the-logos-style); Global › Save and recover has Save automatically; Global › Network opens the form of the network's
 proxy (`source.proxy`, [proxy.md](proxy.md)), once a file is open; Current file
 › Data load has the three relationship options, auto date/time and parallel loading of tables
 (Default, One table at a time, Custom with the most tables loaded at once); Current file ›
@@ -1657,7 +1673,30 @@ Tests: `crates/ui/src/tests/options_dialog_ui_tests.rs` (pages, OK, Cancel and E
 search in English and French, every row found by its own label and drawn on its page),
 `report_settings_ui_tests.rs`, `privacy_options_ui_tests.rs`, `optimize_ui_tests.rs`.
 
-**What still differs from Desktop.** BIcraft adds the page title, the search box and the count
+### The logo's style
+
+BIcraft's own (2026-12-30). Options › Appearance, which the theme's menu in the title row opens too
+(**Logo…**), shows the nine styles as pictures over their names: Modern (the main logo), Retro, Glass,
+Paper, Pixel, Blueprint, Relief, Bevel and Classic. They are one group of radio buttons, reached by Tab
+and the arrow keys and taken with Space. A style shows on the window as soon as it is picked; OK keeps
+it with the other preferences (`logo`), Cancel and Escape bring back the one before. A name this version
+does not know gives the main logo. Agents: `ui.set {"logo": "paper"}`; `ui.inspect` says it.
+
+| Where | What follows the choice |
+|---|---|
+| Title row, start screen, File › Home | at once |
+| Browser tab | at once |
+| Window icon on Windows | the title bar at once, the taskbar and Alt-Tab at the next start |
+| Window icon on Linux, X11 | at once |
+| Window icon on Linux, Wayland | never: the bar shows the icon of the menu entry |
+| Dock on macOS | at the next start |
+| The program's file, shortcuts, menu entries, pinned buttons | never: the main logo |
+
+Seen on X11 (the icon the window has at the start) and in Chromium (the tab, also after a reload). The
+others are what winit 0.30 and eframe 0.38 do by their code; not looked at yet on a real desktop ([G1208](gaps-open.md#g1208-the-logos-style-on-real-desktops-2026-12-30)). Tests:
+`crates/ui/src/logo.rs`, `crates/ui/src/tests/logo_ui_tests.rs`.
+
+**What still differs from Desktop.** BIcraft adds the page title, the Appearance page, the search box and the count
 of pending changes; it has no information icons with tooltips nor "Learn more" links (the helper
 text is shown under the control instead); Desktop's Global › Data load and Privacy offer choices
 BIcraft does not keep (notes); Data source settings keeps its own layout (a list with each source's
@@ -1872,7 +1911,7 @@ every edit is an engine command, one undo step.
 
 ## Performance analyzer (review lot 14)
 
-**Analyze › Performance › Performance analyzer** (`perf.results`) opens or closes a pane left of
+**Optimize › Performance › Performance analyzer** (`perf.results`) opens or closes a pane left of
 the other panes, as Desktop's: *Start recording* (`perf.start`), *Refresh visuals*
 (`perf.refresh`, the page shown), *Stop* (`perf.stop`), *Clear* (`perf.clear`), *Export*
 (`perf.export`, a JSON file through the Save dialog). One row per visual evaluated, the latest
@@ -2042,11 +2081,11 @@ bicraft-cli ui ui.screenshot --out window.png
 | Method | Params | What it does |
 |---|---|---|
 | `methods` | | the list |
-| `ui.inspect` | | the window's state: view, ribbon tab and the tabs shown, File view page, documents, pages and the page shown, the selected visual and model object, palette (query, first rows), form (fields, required, running, result), answer window, title, error, status, revision, unsaved state, pending commands, `idle` |
+| `ui.inspect` | | the window's state: view, ribbon tab and the tabs shown, File view page, documents, pages, the page shown and where it is (`pageAt`: its corner in the window, in points, and its zoom), the selected visual and model object, palette (query, first rows), form (fields, required, running, result), answer window, title, error, status, revision, unsaved state, pending commands, `idle` |
 | `ui.commands` | `{query?}` | the palette's rows: id, label, place, shortcut, enabled or the reason |
 | `command` | `{command, params?}` | with every required value in `params`, runs the command as the form's Run does; without `params`, clicks its button (`ribbon::invoke`: the selection's values, the File view's flow, the form when values are missing; `measure.add` without an expression opens the formula bar: `{command, opened: "formula_bar", text}`); waits for the engine's answer: `{command, result}` or its error. `file.open` takes a `path` and never opens a dialog |
 | `app.open` | `{path}` | opens a file or project in a document tab, as Open does; waits for its first snapshot, its data and its page drawn |
-| `ui.set` | `{doc?, theme?, view?, backstage?, page?, visual?, model?, ribbonTab?, buildTab?}` | what a click would switch: a document tab, `light`, `dark` or `high-contrast`, a view (`report`, `data`, `model`, `query`, `tmdl`; `validation` opens the Problems pane), a File view page (`home`, `open`, `info`, `export`, null), a page (name, display name or index: the page tab's `view.interact`), a visual (`name` or `{page, visual}`, null), a model object (`{table}`, `{table, column}`, `{table, measure}`, `{relationship}`), a ribbon tab (`file` … `measure`, as the tab row), the Build pane's sub-tab (`build`, `format`, `analytics`, `theme`; `build` only for a reader); waits until the page is shown; returns `ui.inspect` |
+| `ui.set` | `{doc?, theme?, logo?, view?, backstage?, page?, visual?, model?, ribbonTab?, buildTab?}` | what a click would switch: a document tab, `light`, `dark` or `high-contrast`, the logo's style (`modern`, `retro`, `glass`, `paper`, `pixel`, `blueprint`, `relief`, `bevel`, `classic`), a view (`report`, `data`, `model`, `query`, `tmdl`; `validation` opens the Problems pane), a File view page (`home`, `open`, `info`, `export`, null), a page (name, display name or index: the page tab's `view.interact`), a visual (`name` or `{page, visual}`, null), a model object (`{table}`, `{table, column}`, `{table, measure}`, `{relationship}`), a ribbon tab (`file` … `measure`, as the tab row), the Build pane's sub-tab (`build`, `format`, `analytics`, `theme`; `build` only for a reader); waits until the page is shown; returns `ui.inspect` |
 | `ui.palette` | `{open?, query?}` | opens (or closes) the palette with a query |
 | `ui.palette.choose` | `{command, form?}` | Enter (Shift+Enter with `form`) on a palette row |
 | `ui.form.open` | `{command, prefill?}` | the command's parameters form (prefill: the selection's) |

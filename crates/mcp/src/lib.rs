@@ -24,10 +24,12 @@
 )]
 
 pub mod http;
+mod stdio;
 mod tools;
 
 use std::io::{BufRead, Write};
-use std::sync::mpsc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use bicraft_engine::Session;
@@ -91,6 +93,8 @@ pub struct Server {
     idle: Option<IdleHook>,
     /// The idle hook asked to run again (set after every `tools/call`).
     idle_armed: bool,
+    /// The calls read and not ended, when the messages are read while one runs ([`stdio`]).
+    calls: Option<Arc<stdio::Calls>>,
 }
 
 impl std::fmt::Debug for Server {
@@ -205,6 +209,14 @@ impl Server {
         &mut self.session
     }
 
+    /// Whose calls may be cancelled while they run; the session tells them which table is loading.
+    fn hears(&mut self, calls: Option<Arc<stdio::Calls>>) {
+        if let Some(calls) = &calls {
+            calls.doing().of(&mut self.session);
+        }
+        self.calls = calls;
+    }
+
     /// Whether the client has sent `notifications/initialized`.
     pub fn is_initialized(&self) -> bool {
         self.initialized
@@ -291,30 +303,54 @@ impl Server {
             )));
         }
         let params = o.get("params").cloned().unwrap_or(Value::Null);
+        let Some(calls) = self.calls.clone() else {
+            return Some(self.answer(id, method, &params, as_text, None));
+        };
+        let asks = method == "tools/call" && tools::only_asks(&params);
+        let reply = calls
+            .begin(&id, asks, &params)
+            .map(|stop| self.answer(id.clone(), method, &params, as_text, Some(stop)));
+        // (a call that was cancelled is not answered, as the protocol asks)
+        let told = calls.end(&id);
+        reply.filter(|_| told)
+    }
+
+    /// The reply to request `id`; `stop`: the flag that stops it.
+    fn answer(
+        &mut self,
+        id: Value,
+        method: &str,
+        params: &Value,
+        as_text: bool,
+        stop: Option<Arc<AtomicBool>>,
+    ) -> Reply {
         if !(params.is_object() || params.is_null()) {
-            return Some(Reply::Value(error(
-                id,
-                INVALID_PARAMS,
-                "`params` must be an object",
-            )));
+            return Reply::Value(error(id, INVALID_PARAMS, "`params` must be an object"));
         }
-        Some(match self.request(method, &params, as_text) {
+        match self.request(method, params, as_text, stop) {
             Ok(Answer::Value(r)) => Reply::Value(response(id, r)),
             Ok(Answer::Tool(r)) => Reply::Tool(id, r),
             Ok(Answer::Text(json)) => Reply::Text(id, json),
             Err((code, m)) => Reply::Value(error(id, code, m)),
-        })
+        }
     }
 
     fn notification(&mut self, method: &str) {
         match method {
             "notifications/initialized" => self.initialized = true,
+            // (heard as it is read, where there is something to cancel: `stdio`)
             "notifications/cancelled" | "notifications/progress" | "notifications/roots/list_changed" => {}
             other => eprintln!("bicraft-mcp: ignoring notification `{other}`"),
         }
     }
 
-    fn request(&mut self, method: &str, params: &Value, as_text: bool) -> Result<Answer, (i64, String)> {
+    fn request(
+        &mut self,
+        method: &str,
+        params: &Value,
+        as_text: bool,
+        stop: Option<Arc<AtomicBool>>,
+    ) -> Result<Answer, (i64, String)> {
         match method {
             "initialize" => {
                 let asked = params.get("protocolVersion").and_then(Value::as_str);
@@ -344,12 +380,17 @@ impl Server {
                 if !tools::is_tool(name) {
                     return Err((INVALID_PARAMS, format!("unknown tool `{name}` (see tools/list)")));
                 }
+                let stoppable = stop.is_some();
+                let before = stoppable.then(|| self.session.set_cancel(stop));
                 let text = as_text.then(|| tools::query_text(&mut self.session, name, &args));
                 let result = match text.flatten() {
                     Some(Ok(json)) => Answer::Text(json),
                     Some(Err(e)) => Answer::Tool(ToolResult::error(e)),
                     None => Answer::Tool(call_tool(&mut self.session, name, &args)),
                 };
+                if let Some(before) = before {
+                    self.session.set_cancel(before);
+                }
                 self.notify();
                 self.idle_armed = self.idle.is_some();
                 Ok(result)
@@ -368,13 +409,14 @@ pub fn handle(server: &mut Server, line: &str) -> Option<String> {
     server.handle_line(line)
 }
 
-/// Serves newline-delimited JSON-RPC on a fresh session until `input` closes.
-pub fn serve<R: BufRead, W: Write>(input: R, output: W) -> std::io::Result<()> {
+/// Serves newline-delimited JSON-RPC on a fresh session until `input` closes. The messages are read while a
+/// call runs ([`stdio`]).
+pub fn serve<R: BufRead + Send + 'static, W: Write>(input: R, output: W) -> std::io::Result<()> {
     serve_with_limit(&mut Server::new(), input, output, MAX_LINE_BYTES)
 }
 
 /// [`serve`] with an [`Observer`] called after every `tools/call`.
-pub fn serve_with_observer<R: BufRead, W: Write>(
+pub fn serve_with_observer<R: BufRead + Send + 'static, W: Write>(
     input: R,
     output: W,
     observer: impl FnMut(&Session) + Send + 'static,
@@ -388,104 +430,25 @@ pub fn serve_with_observer<R: BufRead, W: Write>(
 }
 
 /// [`serve`] with an explicit server (which may carry an observer) and line-length cap.
-pub fn serve_with_limit<R: BufRead, W: Write>(
+pub fn serve_with_limit<R: BufRead + Send + 'static, W: Write>(
     server: &mut Server,
-    mut input: R,
-    mut output: W,
+    input: R,
+    output: W,
     max_line: usize,
 ) -> std::io::Result<()> {
-    let mut buf = Vec::new();
-    loop {
-        let reply = match read_line_capped(&mut input, &mut buf, max_line)? {
-            Line::Eof => return Ok(()),
-            Line::TooLong => Some(to_line(&error(
-                Value::Null,
-                PARSE_ERROR,
-                format!("message longer than {max_line} bytes"),
-            ))),
-            Line::Complete => match std::str::from_utf8(&buf) {
-                Ok(line) => server.handle_line(line),
-                Err(_) => Some(to_line(&error(
-                    Value::Null,
-                    PARSE_ERROR,
-                    "message is not valid UTF-8",
-                ))),
-            },
-        };
-        if let Some(reply) = reply {
-            output.write_all(reply.as_bytes())?;
-            output.write_all(b"\n")?;
-            output.flush()?;
-            // after the answer: background work (aggregation jobs) the command asked for
-            server.session().background_work();
-        }
-    }
+    serve_with_idle(server, input, output, max_line, Duration::from_millis(250))
 }
 
 /// [`serve_with_limit`] that runs the server's idle hook ([`Server::with_idle`]) every `poll`
-/// while it is armed and no message waits. Input is read on its own thread, so a message is
-/// handled as soon as the running hook returns.
+/// while it is armed and no message waits: a message is handled as soon as the running hook returns.
 pub fn serve_with_idle<R: BufRead + Send + 'static, W: Write>(
     server: &mut Server,
-    mut input: R,
-    mut output: W,
+    input: R,
+    output: W,
     max_line: usize,
     poll: Duration,
 ) -> std::io::Result<()> {
-    // at most a few lines read ahead of the server
-    let (tx, rx) = mpsc::sync_channel::<std::io::Result<(Line, Vec<u8>)>>(4);
-    bicraft_env::threads::let_go(std::thread::Builder::new().name("mcp-stdin".into()), move || {
-        let mut buf = Vec::new();
-        loop {
-            let item =
-                read_line_capped(&mut input, &mut buf, max_line).map(|l| (l, std::mem::take(&mut buf)));
-            let stop = !matches!(item, Ok((Line::Complete | Line::TooLong, _)));
-            if tx.send(item).is_err() || stop {
-                return;
-            }
-        }
-    })?;
-    loop {
-        let item = if server.idle_pending() {
-            match rx.recv_timeout(poll) {
-                Ok(item) => item,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    server.run_idle();
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-            }
-        } else {
-            match rx.recv() {
-                Ok(item) => item,
-                Err(_) => return Ok(()),
-            }
-        };
-        let (line, buf) = item?;
-        let reply = match line {
-            Line::Eof => return Ok(()),
-            Line::TooLong => Some(to_line(&error(
-                Value::Null,
-                PARSE_ERROR,
-                format!("message longer than {max_line} bytes"),
-            ))),
-            Line::Complete => match std::str::from_utf8(&buf) {
-                Ok(line) => server.handle_line(line),
-                Err(_) => Some(to_line(&error(
-                    Value::Null,
-                    PARSE_ERROR,
-                    "message is not valid UTF-8",
-                ))),
-            },
-        };
-        if let Some(reply) = reply {
-            output.write_all(reply.as_bytes())?;
-            output.write_all(b"\n")?;
-            output.flush()?;
-            // after the answer: background work (aggregation jobs) the command asked for
-            server.session().background_work();
-        }
-    }
+    stdio::serve(server, input, output, max_line, poll)
 }
 
 enum Line {

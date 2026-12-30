@@ -6,6 +6,7 @@
 mod blocks;
 mod common;
 
+use bicraft_env::deadline::Ends;
 use bicraft_xpress9::datamodel::{
     BANNER_SIZE, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, MultiThreadedHeader, SINGLE_THREADED_BANNER_TEXT,
     compress_with_plan, single_threaded_banner,
@@ -463,11 +464,11 @@ fn same_ranges(old: &[u8], new: &[u8]) -> Vec<std::ops::Range<usize>> {
 fn recompressed(part: &[u8], old: &[u8], new: &[u8]) -> (Vec<u8>, (usize, usize)) {
     let info = inspect_datamodel(part).unwrap();
     let same = same_ranges(old, new);
-    let whole = recompress_datamodel(&part, &info, NewBackup::Whole(new), &same, None).unwrap();
+    let whole = recompress_datamodel(&part, &info, NewBackup::Whole(new), &same, &Ends::default()).unwrap();
     let read = |r: std::ops::Range<usize>| Ok(new[r].to_vec());
     let ranged = NewBackup::Ranges(new.len(), &read);
     assert_eq!(
-        recompress_datamodel(&part, &info, ranged, &same, None).unwrap(),
+        recompress_datamodel(&part, &info, ranged, &same, &Ends::default()).unwrap(),
         whole
     );
     // what is said to be read no more is not
@@ -485,7 +486,7 @@ fn recompressed(part: &[u8], old: &[u8], new: &[u8]) -> (Vec<u8>, (usize, usize)
         done: &done,
     };
     assert_eq!(
-        recompress_datamodel(&part, &info, once, &same, None).unwrap(),
+        recompress_datamodel(&part, &info, once, &same, &Ends::default()).unwrap(),
         whole
     );
     // (the last chunk is said to be written too, but for the window before what would follow)
@@ -613,7 +614,8 @@ fn a_stored_part_that_changed_is_an_error() {
     let part = compress_with_plan(&old, &plan).unwrap();
     let info = inspect_datamodel(&part).unwrap();
     let all = same_ranges(&old, &old);
-    let again = |part: &[u8]| recompress_datamodel(&part, &info, NewBackup::Whole(&old), &all, None);
+    let again =
+        |part: &[u8]| recompress_datamodel(&part, &info, NewBackup::Whole(&old), &all, &Ends::default());
     assert_eq!(again(&part).unwrap().0, part);
     let at = info.chunks[4].offset;
     for place in [at, at + 5, at + 8 + 20] {

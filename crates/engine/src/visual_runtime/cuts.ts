@@ -60,10 +60,10 @@ function linesOf(s: string, size: number, room: number): string[] | null {
     return out;
 }
 
-/** `n` things are left out, in the words of phrase `key`. */
+/** `n` things are left out, in the words of phrase `key` (without a `{0}` it says what an option set lacks). */
 export function cut(cuts: Cut[], key: string, n: number): void {
     if (n > 0) {
-        cuts.push({ key, counts: [n] });
+        cuts.push({ key, counts: key.indexOf("{0}") < 0 ? [] : [n] });
     }
 }
 
@@ -146,8 +146,8 @@ export function sayCuts(cuts: Cut[], prims: Prim[], k: Look, lang: string, w: nu
     const room = w - 2 * PAD;
     let s = cuts.map((c) => word(lang, c.key, counts(c))).join(" · ");
     if (estW(s, k.tick) > room) {
-        // too narrow for the words, which would lose the numbers
-        s = cuts.map((c) => (c.key === FIRST_ROWS ? "" : "+") + counts(c)).join(" · ");
+        // too narrow for the words, which would lose the numbers (what an option lacks has none)
+        s = cuts.map((c) => (c.counts.length === 0 ? word(lang, c.key) : (c.key === FIRST_ROWS ? "" : "+") + counts(c))).join(" · ");
     }
     if (estW(s, k.tick) > room) {
         const n = Math.max(Math.floor(room / (k.tick * 0.55)), 0);

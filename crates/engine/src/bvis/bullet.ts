@@ -7,28 +7,16 @@ import { Data, Out, PAD, axisDomain, axisOf, col, count, fit, gutterExtra, highl
 import { nothing } from "./runtime/cuts";
 import { SCALE, bandNames } from "./runtime/room";
 import { LEFT, SEEN, SIDE, View } from "./runtime/scroll";
-import { Look, band, bar, clipTo, color, dim, lookOf, minimal, part, pushCard, valueLabel } from "./runtime/style";
+import { band, bar, bold, clipTo, color, dim, lookOf, part, pushCard, targetWidth, valueLabel } from "./runtime/style";
 
 /** Most bullets in view, and the least pixels each one takes: the others scroll. */
 export const MAX_ROWS = 100;
 const LEAST = 3;
 export const MAX_BANDS = 4;
 
-/** Which side of band `j` of `n` stays square, from the low end (the outer ends of the track are rounded). */
-function bandSide(j: number, n: number, first: string, last: string): string {
-    if (j === 0) {
-        return j + 1 === n ? "" : first;
-    }
-    return j + 1 === n ? last : "x";
-}
-
 /** Band `j` of `n` in colour `c`: the lowest band the most opaque (`a`), each next one lighter. */
 function shaded(p: Prim, a: number, j: number, n: number): Prim {
     return Object.assign({}, p, { opacity: r2((a * (n - j)) / n) });
-}
-
-function targetWidth(k: Look): number {
-    return minimal(k) ? 2 : 3;
 }
 
 /** Whether every target is 1 (at least one): the values are ratios to their target, read as percentages. */
@@ -92,7 +80,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     const vcolor = optColor(o, "colors", "value", color(lk, 0));
     const tcolor = optColor(o, "colors", "target", lk.label);
     // the bands: one colour (the value's by default), translucent, lighter band by band
-    const bcolor = optColor(o, "bands", "color", vcolor);
+    const bcolor = optColor(o, "bands", "color", bold(lk) ? color(lk, 1) : vcolor);
     const bopacity = optNum(o, "bands", "opacity", 30, 0, 100) / 100;
     // the value bar's and the target tick's share of the track's thickness
     const thick = optNum(o, "bar", "thickness", 100 / 3, 5, 100) / 100;
@@ -202,7 +190,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
                 const b = ys(Math.max(edges[j], from));
                 if (a > b) {
                     bands.push(prims.length);
-                    prims.push(shaded(band(lk, x0, b, bw, a - b, bcolor, bandSide(j, k, "t", "b")), bopacity, j, k));
+                    prims.push(shaded(band(x0, b, bw, a - b, bcolor), bopacity, j, k));
                 }
                 from = Math.max(edges[j], from);
             }
@@ -256,19 +244,12 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
         return prims;
     }
     const lw = showX ? labelWidth(names, xsz, (w - 2 * PAD) * 0.4) : 0;
-    // the labels keep their room past the longest bars (at most a quarter of the width)
-    const pill = lk.pills ? 10 : 0;
-    let before = 0;
+    // the values in a column of their own, past the bands
     let after = 0;
     for (let i = 0; i < all && labels; i++) {
         const v = val(i);
         if (v !== null) {
-            const wd = Math.min(est(valText(i, v), tl.set.size) + pill + 8, w * 0.25);
-            if (v >= 0) {
-                after = Math.max(after, wd);
-            } else {
-                before = Math.max(before, wd);
-            }
+            after = Math.max(after, est(valText(i, v), tl.set.size) + (lk.pills ? 10 : 0) + 8);
         }
     }
     const top = PAD;
@@ -279,12 +260,11 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     const edge = view.bar ? w - SIDE : w;
     const nameX = PAD + ct.h + lw;
     // the bars come before their labels where there is no room for both
-    if (labels && edge - PAD - after - nameX - before < SCALE) {
+    if (labels && edge - PAD - after - nameX < SCALE) {
         labels = false;
-        before = 0;
         after = 0;
     }
-    const left = nameX + before;
+    const left = nameX;
     const right = edge - PAD - after;
     if (right - left < 8 || bottom - top < 8) {
         return prims;
@@ -314,7 +294,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
             const b = xs(Math.max(edges[j], from));
             if (b > a) {
                 bands.push(prims.length);
-                prims.push(shaded(band(lk, a, y0, b - a, bh, bcolor, bandSide(j, k, "r", "l")), bopacity, j, k));
+                prims.push(shaded(band(a, y0, b - a, bh, bcolor), bopacity, j, k));
             }
             from = Math.max(edges[j], from);
         }
@@ -326,17 +306,11 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
             const vc = vcolorOf(i);
             valueBar(d, i, v, (q) => outlined(bar(lk, Math.min(xs(q), zero), y0 + (bh * (1 - thick)) / 2, Math.abs(xs(q) - zero), bh * thick, vc, sq), o, lk), prims, marks);
             if (labels) {
-                const s = valText(i, v);
-                const wd = est(s, tl.set.size) + pill;
-                // past the target's tick when it would cross the label
-                const g = tgt(i);
-                const gx = g === null ? x : xs(clamp(g, dom.lo, dom.hi));
-                const crossed = v >= 0 ? gx > x && gx < x + wd + 5 : gx < x && gx > x - wd - 5;
-                const at = crossed ? gx : x;
-                if (v >= 0 ? at + 4 + wd <= (view.bar ? edge - PAD : w) : at - 4 - wd >= nameX - 4) {
-                    const vi = valueLabel(prims, lk, at, mid, s, v >= 0 ? "e" : "w", 4, tl.set.size);
-                    prims[vi] = dressed(prims[vi], tl);
-                    marks.push(vi);
+                const from = prims.length;
+                const vi = valueLabel(prims, lk, edge - PAD, mid, valText(i, v), "w", 0, tl.set.size);
+                prims[vi] = dressed(prims[vi], tl);
+                for (let q = from; q < prims.length; q++) {
+                    marks.push(q);
                 }
             }
         }
