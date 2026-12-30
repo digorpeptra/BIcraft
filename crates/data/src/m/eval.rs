@@ -262,7 +262,11 @@ impl Interp {
             requests: None,
             request_log: opts.requests.clone(),
             reusing: None,
-            cancel: opts.cancel.clone(),
+            cancel: Some(
+                opts.cancel
+                    .clone()
+                    .unwrap_or_else(|| reuse::Cancel::new(Vec::new())),
+            ),
             whole_of: None,
             by_rows: opts.by_rows,
             steps: 0,

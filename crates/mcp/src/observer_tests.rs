@@ -100,7 +100,7 @@ fn serve_with_observer_notifies_per_call() {
     ]
     .join("\n");
     let mut out = Vec::new();
-    serve_with_observer(input.as_bytes(), &mut out, move |s| {
+    serve_with_observer(std::io::Cursor::new(input), &mut out, move |s| {
         log.lock().unwrap().push(s.revision);
     })
     .unwrap();

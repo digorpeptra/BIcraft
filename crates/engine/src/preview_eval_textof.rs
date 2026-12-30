@@ -12,6 +12,8 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::LazyLock;
 
+use bicraft_vertipaq::TextBlock;
+
 use super::super::Fail;
 use super::text::{Pat, fold_unit, has_voicing, pattern, units, wild_position};
 use super::{V, num, pieces, text_of};
@@ -19,8 +21,9 @@ use super::{V, num, pieces, text_of};
 /// Longest text looked for: a search takes its length times the text's.
 const MAX_FIND: usize = 64;
 
-/// Characters of the texts searched together that tell which one is rare.
-const SAMPLED: usize = 1 << 12;
+/// The first byte of the characters beyond ASCII that may be found as an ASCII one (`K` the unit, the ideographic space,
+/// the full-width forms), and of all those after U+1FFF.
+const FOUND_AS_ASCII: u8 = 0xE2;
 
 /// Largest text whose memory a thread keeps for the next one.
 const KEPT_UNITS: usize = 1 << 12;
@@ -67,7 +70,34 @@ pub(super) struct Finder {
     /// What is looked for, as written: a half-width kana and its voicing mark are looked for as one
     /// character.
     find: Vec<u16>,
+    /// The longest run of its characters without a wildcard, folded: a text that has it not does not hold it. Empty: there is
+    /// none, or a text may write it otherwise.
+    piece: Vec<char>,
+    sought: Box<Sought>,
 }
+
+/// The first of the longest runs of characters of `parts` without a wildcard, all of them characters.
+fn longest_piece(parts: &[Vec<Pat>]) -> Vec<char> {
+    let mut best: Vec<char> = Vec::new();
+    for run in parts.iter().flat_map(|p| p.split(|p| *p == Pat::One)) {
+        let units = run.iter().filter_map(|p| match p {
+            Pat::Unit(c) => Some(*c),
+            _ => None,
+        });
+        // (a wildcard may take half a pair)
+        let chars: Result<Vec<char>, _> = char::decode_utf16(units).collect();
+        if let Ok(chars) = chars
+            && chars.len() > best.len()
+        {
+            best = chars;
+        }
+    }
+    best
+}
+
+#[path = "preview_eval_sought.rs"]
+mod sought;
+use sought::Sought;
 
 impl Finder {
     /// `None`: a text too long to be looked for without counting the work.
@@ -96,11 +126,18 @@ impl Finder {
         };
         let plain: Option<Vec<u16>> = all.iter().map(unit).collect();
         let chars = char::decode_utf16(plain.unwrap_or_default()).map(|c| c.ok().map(u32::from));
+        let parts: Vec<Vec<Pat>> = all.split(|p| *p == Pat::Any).map(<[Pat]>::to_vec).collect();
+        let piece = match fold && has_voicing(&written) {
+            true => Vec::new(),
+            false => longest_piece(&parts),
+        };
         Some(Finder {
+            piece,
+            sought: Box::default(),
             chars: chars.collect::<Option<_>>().unwrap_or_default(),
             bytes: all.iter().map(byte).collect(),
             beyond_ascii: all.iter().any(|p| matches!(p, Pat::Unit(c) if *c > 0x7f)),
-            parts: all.split(|p| *p == Pat::Any).map(<[Pat]>::to_vec).collect(),
+            parts,
             fold,
             find: written,
         })
@@ -120,6 +157,22 @@ impl Finder {
         if self.fold && (has_voicing(&self.find) || within.contains(['\u{FF9E}', '\u{FF9F}'])) {
             let at = wild_position(&units(within), &self.find, start, true, &mut |_| Ok(()));
             return at.ok().flatten();
+        }
+        if let Some(find) = &self.bytes
+            && within.bytes().fold(true, |plain, b| plain & (b < FOUND_AS_ASCII))
+        {
+            // (each character but ASCII ones is two bytes and one unit)
+            let units = |bytes: &[u8]| bytes.iter().filter(|b| **b & 0xC0 != 0x80).count();
+            let from = match start {
+                0 => 0,
+                _ => match within.char_indices().nth(start) {
+                    Some((from, _)) => from,
+                    None if units(within.as_bytes()) == start => within.len(),
+                    None => return None,
+                },
+            };
+            let at = self.byte_position(within.as_bytes(), find, from)?;
+            return within.as_bytes().get(..at).map(units);
         }
         if let Some((first, rest)) = self.chars.split_first() {
             return match self.fold {
@@ -154,66 +207,25 @@ impl Finder {
     }
 
     /// Whether [`Finder::in_texts`] looks for it.
-    pub(super) fn plain(&self) -> bool {
-        self.bytes.as_ref().is_some_and(|f| !f.is_empty())
+    pub(super) fn is_sought(&self) -> bool {
+        !self.piece.is_empty()
     }
 
     /// Whether it is in a text or not whichever way the letters of the text are written, small or capital.
     pub(super) fn in_any_case(&self) -> bool {
-        let letters = |f: &Vec<u8>| f.iter().any(u8::is_ascii_alphabetic);
-        self.fold || self.bytes.as_ref().is_some_and(|f| !letters(f))
+        self.fold || !self.piece.iter().any(char::is_ascii_alphabetic)
     }
 
-    /// `mark` of each text of `all`, ASCII texts one after the other that end at `ends`, that holds it, by its
-    /// place. The whole of `all` is searched at once: which text an occurrence is in matters where there is
-    /// one. `false`: it is no plain ASCII text itself, and they are to be searched one by one.
-    pub(super) fn in_texts(&self, all: &[u8], ends: &[u32], mut mark: impl FnMut(usize)) -> bool {
-        let Some(find) = self.bytes.as_ref().filter(|f| !f.is_empty()) else {
-            return false;
+    /// `mark` of each text of `block` that holds it, by its place. They are searched at once by their bytes: which text an
+    /// occurrence is in matters where there is one. `false`, and nothing is marked: they are to be searched one by one.
+    pub(super) fn in_texts(&self, block: TextBlock<'_>, mark: impl FnMut(usize)) -> bool {
+        let whole = |t: &str| self.position(t, 0).is_some();
+        let whole: Option<&dyn Fn(&str) -> bool> = match self.chars.is_empty() {
+            // (a part of what has wildcards)
+            true => Some(&whole),
+            false => None,
         };
-        let cased = self.fold && find.iter().any(u8::is_ascii_alphabetic);
-        // the character of it that is met least often, by the first texts
-        let some = all.get(..all.len().min(SAMPLED)).unwrap_or(all);
-        let often = |c: u8| match cased {
-            true => memchr::memchr2_iter(c, c.to_ascii_uppercase(), some).count(),
-            false => 0,
-        };
-        let Some((rare, c)) = find.iter().copied().enumerate().min_by_key(|(_, c)| often(*c)) else {
-            return false;
-        };
-        let plain = memchr::memmem::Finder::new(find);
-        let next = |from: usize| -> Option<usize> {
-            let rest = all.get(from..)?;
-            if !cased {
-                return plain.find(rest).map(|at| at + from);
-            }
-            memchr::memchr2_iter(c, c.to_ascii_uppercase(), rest)
-                .filter_map(|at| at.checked_sub(rare))
-                .find(|at| {
-                    let here = rest.get(*at..at.saturating_add(find.len()));
-                    here.is_some_and(|w| w.eq_ignore_ascii_case(find))
-                })
-                .map(|at| at + from)
-        };
-        let (mut from, mut text) = (0usize, 0usize);
-        while let Some(at) = next(from) {
-            // the text it starts in: the first one that ends after it
-            text += ends
-                .get(text..)
-                .unwrap_or(&[])
-                .partition_point(|e| *e as usize <= at);
-            let Some(end) = ends.get(text).map(|e| *e as usize) else {
-                break;
-            };
-            if at.saturating_add(find.len()) <= end {
-                mark(text);
-                from = end;
-            } else {
-                // (over the end of its text)
-                from = at.saturating_add(1);
-            }
-        }
-        true
+        self.is_sought() && self.sought.in_texts(&self.piece, self.fold, block, whole, mark)
     }
 
     fn byte_position(&self, within: &[u8], find: &[u8], start: usize) -> Option<usize> {

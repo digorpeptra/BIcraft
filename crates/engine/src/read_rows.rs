@@ -24,7 +24,7 @@ use bicraft_data::Chunk;
 use bicraft_data::stamp::{Trace, stamp};
 use bicraft_mem::{Class, Evictor, Pool, Reservation};
 use bicraft_model::{DataType, SemanticModel, Table};
-use bicraft_vertipaq::CodedColumn;
+use bicraft_vertipaq::{CodedColumn, GrowingColumn};
 
 use crate::pbix_struct::{GrowingCols, append_rows};
 use crate::preview::store::literal_key;
@@ -114,6 +114,8 @@ pub(crate) struct ReadRows {
     /// They are asked to give way when the memory limit is reached.
     registered: AtomicBool,
     refused: Mutex<Refusals>,
+    /// Those no file nor query gives again without asking their source.
+    pub fetched: crate::fetched::Fetched,
 }
 
 /// The tables that cannot be held, by name, with what each depended on ([`key`]) and what it read.
@@ -412,18 +414,43 @@ impl ReadRows {
         root: Option<&Path>,
         column: &str,
     ) -> Option<CodedColumn> {
+        self.with_column((model, t), privacy, root, column, |held| {
+            // (numbered where it is: the first question about the table finds that done)
+            held.settle_all(&crate::pbix_struct::on_pool).ok()?;
+            Some(held.numbered().clone())
+        })?
+    }
+
+    /// Whether the column `column` of the rows kept for the table `t` of `model`, as [`Self::column`] finds it, is seen
+    /// to have a value of its own on each row without numbering them ([`GrowingColumn::has_keys_as_read`]).
+    pub fn has_keys(
+        &self,
+        of: (&SemanticModel, &Table),
+        privacy: &crate::source_settings::UserPrivacy,
+        root: Option<&Path>,
+        column: &str,
+    ) -> bool {
+        let seen = |held: &mut GrowingColumn| held.has_keys_as_read(&crate::pbix_struct::on_pool);
+        self.with_column(of, privacy, root, column, seen) == Some(true)
+    }
+
+    /// `f` of the column `column` of the rows kept for the table `t` of `model`, when they still are what loading it gives.
+    fn with_column<R>(
+        &self,
+        (model, t): (&SemanticModel, &Table),
+        privacy: &crate::source_settings::UserPrivacy,
+        root: Option<&Path>,
+        column: &str,
+        f: impl FnOnce(&mut GrowingColumn) -> R,
+    ) -> Option<R> {
         let mut kept = self.kept.0.lock().unwrap_or_else(PoisonError::into_inner);
         let read = kept.iter_mut().find(|r| r.table == t.name)?;
         if key(model, t, privacy, root) != Some(read.key) || !unchanged(&read.trace, None) {
             return None;
         }
-        let (_, held) = read
-            .columns
-            .iter_mut()
-            .find(|(n, _)| n.eq_ignore_ascii_case(column))?;
-        // (numbered where it is: the first question about the table finds that done)
-        held.settle_all(&crate::pbix_struct::on_pool).ok()?;
-        Some(held.numbered().clone())
+        let mut columns = read.columns.iter_mut();
+        let (_, held) = columns.find(|(n, _)| n.eq_ignore_ascii_case(column))?;
+        Some(f(held))
     }
 }
 

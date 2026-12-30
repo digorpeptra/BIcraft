@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bicraft_parquet::nested::Nested;
 use bicraft_parquet::write::{Codec, Column, Encoding, File, Logical, Unit};
 use bicraft_parquet::write_nested::{self, Field, Kind, Pages};
-use bicraft_parquet::{Budget, Caps, ColumnValues, Reader, TextValues, Value};
+use bicraft_parquet::{Budget, Caps, ColumnValues, Few, Reader, TextValues, Value};
 
 fn xorshift(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -168,7 +168,7 @@ fn mutated_files_never_panic() {
         ..Default::default()
     };
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    let (mut read, mut coded, mut paged) = (0, 0, 0);
+    let (mut read, mut coded, mut paged, mut narrow) = (0, 0, 0, 0);
     for good in seeds() {
         assert!(bicraft_parquet::read(&good, &caps).is_ok());
         for _ in 0..1500 {
@@ -186,8 +186,17 @@ fn mutated_files_never_panic() {
                 bicraft_parquet::fuzz(input);
                 let values = groups(input, &caps, |r, i, n, b| r.read_group(i, n, b));
                 let typed = groups(input, &caps, |r, i, n, b| r.read_group_typed(i, n, b));
+                let few = |r: &mut Reader<&[u8]>, scale: Option<u32>| {
+                    let few = Few {
+                        scale,
+                        most_scale: 4,
+                        parts: &[1.0, 100.0],
+                    };
+                    r.keep_few(vec![Some(few); r.width()]);
+                };
                 let whole = |r: &mut Reader<&[u8]>, i, n, b: &mut Budget| {
-                    r.mark_texts(|text| u8::from(text.is_empty()), cut.is_multiple_of(2));
+                    few(r, cut.is_multiple_of(3).then_some(4));
+                    r.mark_texts(|texts, _| u8::from(texts.is_empty()), cut.is_multiple_of(2));
                     pieces(r, input, (i, &[0, n]), true, b)
                 };
                 let codes = groups(input, &caps, whole).map(|groups| {
@@ -206,7 +215,10 @@ fn mutated_files_never_panic() {
                     cuts.sort_unstable();
                     let coded = xorshift(&mut state).is_multiple_of(2);
                     if xorshift(&mut state).is_multiple_of(2) {
-                        r.mark_texts(|text| u8::from(text.is_empty()), cut.is_multiple_of(2));
+                        few(r, None);
+                    }
+                    if xorshift(&mut state).is_multiple_of(2) {
+                        r.mark_texts(|texts, _| u8::from(texts.is_empty()), cut.is_multiple_of(2));
                     }
                     pieces(r, input, (i, &cuts), coded, b)
                 });
@@ -231,15 +243,19 @@ fn mutated_files_never_panic() {
                     assert_eq!(format!("{v:?}"), format!("{:?}", t.to_values()));
                     assert_eq!(format!("{v:?}"), format!("{:?}", c.to_values()));
                     read += 1;
-                    coded += usize::from(matches!(c, ColumnValues::Coded { .. }));
+                    coded += usize::from(matches!(
+                        c,
+                        ColumnValues::Coded { .. } | ColumnValues::Text(TextValues::Few { .. })
+                    ));
+                    narrow += usize::from(matches!(c, ColumnValues::Few { .. }));
                     paged += usize::from(matches!(c, ColumnValues::Text(TextValues::Pages { .. })));
                 }
             }
         }
     }
     assert!(
-        read > 1000 && coded > 100 && paged > 100,
-        "{read} columns read, {coded} coded, {paged} texts as in their pages"
+        read > 1000 && coded > 100 && paged > 100 && narrow > 100,
+        "{read} columns read, {coded} coded, {narrow} in few bytes, {paged} texts as in their pages"
     );
 }
 

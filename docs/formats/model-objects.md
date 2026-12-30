@@ -430,9 +430,12 @@ source may apply it. Where the conditions of a table do not all fold (a `TINYINT
 beside a text), only those that do are sent, and DAX applies every one to the rows that come back
 (2026-12-24, G482; before, the list was applied here and lost `East `).
 
-*DirectQuery and imported texts.* A DirectQuery column is compared with a constant by DAX's `=` (`é`
-equal to `É`), an imported one by how the model stores texts (`é` apart from `É`), so the two can
-differ on such values; and a value spelt several ways shows the first spelling the source sends.
+*DirectQuery and imported texts.* A constant of a DAX expression, or of a filter's comparison ("is", "is after"), is
+compared with a DirectQuery column by DAX's `=` (`é` equal to `É`), with an imported one by how the model stores texts (`é`
+apart from `É`), so the two can differ on such values; and a value spelt several ways shows the first spelling the source
+sends. The *list* of a filter is of members (the items picked in a slicer, a mark clicked, the first N, the groups that
+a filter on a measure keeps) and is matched as the model stores texts on either way, here and in what is sent to the
+source: the column shows `É` and `é` as two (2026-12-30, G1204; before, by `=`, so that a total counted a group left out).
 
 Tests: `<source>_measures_made_of_several_aggregates_are_answered_from_groups` over the fake
 PostgreSQL, MySQL, Snowflake, SQL Server and Databricks servers (the rows' values by group, by a

@@ -298,8 +298,26 @@ fn joined<'a>(l: impl Iterator<Item = &'a str>) -> String {
     l.collect::<Vec<_>>().join(" ")
 }
 
+/// The gate gives each visual a minute (docs/ci.md): the one whose time runs out here has the five seconds that users have, so
+/// the test runs in a process of its own, which reads that limit once.
 #[test]
 fn no_way_out_shows_a_figure_nobody_computed() {
+    const LIMIT: &str = "BICRAFT_VISUAL_SECONDS";
+    if bicraft_env::var(LIMIT).is_ok_and(|v| v == "5") {
+        return no_way_out();
+    }
+    let path = concat!(module_path!(), "::no_way_out_shows_a_figure_nobody_computed");
+    let name = path.split_once("::").map_or(path, |(_, n)| n);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(LIMIT, "5")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+}
+
+fn no_way_out() {
     let mut errors: Vec<String> = Vec::new();
     let mut tops: Vec<String> = Vec::new();
     let mut table = String::new();

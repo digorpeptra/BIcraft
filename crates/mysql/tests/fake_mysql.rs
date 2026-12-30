@@ -11,6 +11,7 @@ use bicraft_data::connect::{
     Arg, ColumnChunks, ConnectErrorKind, Connector, Handed, NativeQuery, RemoteQuery, RemoteValue,
 };
 use bicraft_data::m::load_m_with;
+use bicraft_data::wire::fake::cancelled_after;
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
 use bicraft_mysql::fake::{self, Bound, Col, FakeServer, Method, Reply, Script};
 use bicraft_mysql::types::{field, flag};
@@ -1211,6 +1212,35 @@ fn a_slow_drip_answer_stops_at_the_command_timeout() {
         .fetch(&RemoteQuery::default(), 10)
         .unwrap_err();
     assert!(e.message.contains("the statement did not finish within"), "{e:?}");
+}
+
+/// A statement whose command is cancelled is ended on its server by its connection's number; one that ends
+/// by itself is not.
+#[test]
+fn a_cancelled_statement_is_killed_on_its_server() {
+    let srv = fake::start(Script {
+        endless: Some("SLEEP".into()),
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let kills = || {
+        let sent = srv.seen().queries;
+        sent.into_iter()
+            .filter(|q| q.starts_with("KILL"))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        source(&srv, Some(NATIVE))
+            .fetch(&RemoteQuery::default(), 10)
+            .is_ok()
+    );
+    assert!(kills().is_empty());
+    let (r, on) = cancelled_after(Duration::from_millis(300), || {
+        source(&srv, Some("SELECT SLEEP(3600)")).fetch(&RemoteQuery::default(), 10)
+    });
+    assert!(r.unwrap_err().message.contains("cancelled by the client"));
+    assert!(on < Duration::from_secs(2), "{on:?}");
+    assert_eq!(kills(), [format!("KILL QUERY {}", fake::CONNECTION_ID)]);
 }
 
 fn source(srv: &FakeServer, query: Option<&str>) -> Box<dyn bicraft_data::connect::Source> {

@@ -128,6 +128,28 @@ pub fn server_page(interact_token: Option<&str>, view_id: &str) -> String {
     page.replacen(DOWNLOAD_SLOT, r#"<meta name="bicraft-download" content="1">"#, 1)
 }
 
+/// Page `html` ([`server_page`], [`webui::app_page`]) of a server, told the language tag it opens in, and
+/// whether its address asks for it (`given`: before what the reader chose on an earlier visit). A tag with
+/// anything but letters, digits and hyphens leaves the page as it is.
+pub fn with_language(html: &str, tag: &str, given: bool) -> String {
+    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return html.to_string();
+    }
+    html.replacen(
+        r#"<meta name="bicraft-language" content="">"#,
+        &format!(r#"<meta name="bicraft-language" content="{tag}">"#),
+        1,
+    )
+    .replacen(
+        r#"<meta name="bicraft-language-given" content="">"#,
+        &format!(
+            r#"<meta name="bicraft-language-given" content="{}">"#,
+            u8::from(given)
+        ),
+        1,
+    )
+}
+
 /// The route of a page drawn in high contrast, relative to the viewer (`bicraft-cli serve` answers
 /// it under `/w/<id>/view/` too); the page index follows.
 pub const CONTRAST_ROUTE: &str = contrast::ROUTE;

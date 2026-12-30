@@ -11,10 +11,11 @@
  * What tells a mark from another without colour: `hatch` a fill by series (0 is plain), `veil` the
  * same drawn see-through (areas that overlap), `hollow` a ring instead of a dot (the start of a
  * pair), `empty` the full mark behind its highlighted part, `dash` a line by series, `shape` a
- * point by series, `size` a value from 0 to 1 as the size of its mark in its cell.
+ * point by series, `size` a value from 0 to 1 as the size of its mark in its cell, `rise` as the
+ * height of its stripe from its foot.
  */
 export interface Ink {
-    kind: "hatch" | "veil" | "hollow" | "empty" | "dash" | "shape" | "size";
+    kind: "hatch" | "veil" | "hollow" | "empty" | "dash" | "shape" | "size" | "rise";
     n: number;
 }
 
@@ -37,6 +38,8 @@ const SHAPES = 8;
 const DASHES = ["", "7 3", "2 2", "8 2 2 2", "3 6", "1.5 5"];
 /** The least share of its cell a sized mark takes. */
 const LEAST = 0.3;
+/** The least share of its height a stripe takes. */
+const STRIPE = 0.12;
 
 /** The colours to draw with in high contrast. */
 export interface Contrast {
@@ -76,6 +79,11 @@ export function contrastPrim(p: { [k: string]: any }, c: Contrast, as?: "hollow"
         q[k] = p[k];
     }
     const ink = inkOf(p);
+    if (ink && ink.kind === "empty" && p.t === "path") {
+        // the edge under a line
+        q.stroke = c.background;
+        return q;
+    }
     if (ink && ink.kind === "hollow" && p.t !== "circle") {
         as = "hollow";
     } else if (ink && ink.kind !== "hollow" && (p.t !== "circle" || p.opacity !== 0 || p.stroke)) {
@@ -180,6 +188,10 @@ function inkPrim(q: { [k: string]: any }, ink: Ink, c: Contrast): { [k: string]:
               ? [[0, -1.2], [1.15, 0.85], [-1.15, 0.85]]
               : [[0, -1.35], [1.1, 0], [0, 1.35], [-1.1, 0]];
         return shapeOf(pts.map((p) => [cx + p[0] * r, cy + p[1] * r]), fill, stroke, sw);
+    }
+    if (ink.kind === "rise") {
+        const high = q.h * (STRIPE + (1 - STRIPE) * Math.min(Math.max(ink.n, 0), 1));
+        return Object.assign(q, { y: q.y + q.h - high, h: high, fill: c.foreground, opacity: 1 });
     }
     if (ink.kind === "size") {
         const t = LEAST + (1 - LEAST) * Math.min(Math.max(ink.n, 0), 1);

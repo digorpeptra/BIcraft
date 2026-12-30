@@ -8,11 +8,13 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteValue};
+use bicraft_data::connect::{
+    ColumnChunks, ConnectError, ConnectErrorKind, RemoteColumn, RemoteValue, ValueWriter,
+};
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::login::{self, ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON, ENCRYPT_REQ, Login, LoginAuth};
-use crate::packet::{self, LOGIN7, PRELOGIN, REPLY, SQL_BATCH, SSPI_MESSAGE};
+use crate::packet::{self, ATTENTION, LOGIN7, PRELOGIN, REPLY, SQL_BATCH, SSPI_MESSAGE};
 use crate::sspi::Context;
 use crate::token::{Column, ServerMessage, Token, Tokens};
 use bicraft_data::wire::{self, Timed, network};
@@ -254,6 +256,71 @@ fn host_name() -> String {
         .unwrap_or_default()
 }
 
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if !self.idle {
+            // the server is told that nobody waits for the batch that runs
+            bicraft_env::deadline::tell_stopped(|| {
+                let _ = packet::write_message(&mut self.stream, ATTENTION, &[], self.packet_size);
+            });
+        }
+    }
+}
+
+/// The columns of the first result set of an answer, or its next row.
+enum Next {
+    Columns(Vec<Column>),
+    Row(Vec<RemoteValue>),
+}
+
+/// An answer being read.
+struct Answer<R: std::io::Read> {
+    tokens: Tokens<R>,
+    sets: usize,
+    /// Of the first set, so far.
+    rows: usize,
+    max_rows: usize,
+    in_transaction: bool,
+    error: Option<ServerMessage>,
+}
+
+impl<R: std::io::Read> Answer<R> {
+    /// What the first result set has next; `None`: the answer was read to its end.
+    fn next(&mut self) -> Result<Option<Next>, ConnectError> {
+        while let Some(token) = self.tokens.next_token()? {
+            match token {
+                Token::Columns(c) => {
+                    self.sets = self.sets.saturating_add(1);
+                    if self.sets == 1 {
+                        return Ok(Some(Next::Columns(named(c))));
+                    }
+                }
+                Token::Row(row) if self.sets == 1 => {
+                    if self.rows >= self.max_rows {
+                        return Err(ConnectError::new(
+                            ConnectErrorKind::Limit,
+                            format!("SQL Server: the query returns more than {} rows", self.max_rows),
+                        ));
+                    }
+                    self.rows = self.rows.saturating_add(1);
+                    return Ok(Some(Next::Row(row)));
+                }
+                Token::Error(m) if m.class > 10 => {
+                    self.error.get_or_insert(m);
+                }
+                Token::Transaction(open) => self.in_transaction = open,
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// The error the server said, of an answer read to its end.
+    fn ended(self) -> Result<(), ConnectError> {
+        self.error.map_or(Ok(()), |e| Err(server_error(&e)))
+    }
+}
+
 impl Conn {
     /// Runs `sql` and reads its first result set: at most `max_rows` rows (more is
     /// [`ConnectErrorKind::Limit`], and the connection must be dropped).
@@ -263,41 +330,66 @@ impl Conn {
         packet::write_message(&mut self.stream, SQL_BATCH, &login::batch(sql), self.packet_size)
             .map_err(|e| io_error(&e))?;
         let msg = packet::Message::new(&mut self.stream, &[REPLY], u64::MAX);
-        let mut tokens = Tokens::new(msg, self.max_value);
+        let mut answer = Answer {
+            tokens: Tokens::new(msg, self.max_value),
+            sets: 0,
+            rows: 0,
+            max_rows,
+            in_transaction: self.in_transaction,
+            error: None,
+        };
         let mut out = ResultSet::default();
-        let mut sets = 0usize;
-        let mut error: Option<ServerMessage> = None;
-        while let Some(tok) = tokens.next_token()? {
-            match tok {
-                Token::Columns(c) => {
-                    sets += 1;
-                    if sets == 1 {
-                        out.columns = named(c);
-                    }
-                }
-                Token::Row(r) if sets == 1 => {
-                    if out.rows.len() >= max_rows {
-                        return Err(ConnectError::new(
-                            ConnectErrorKind::Limit,
-                            format!("SQL Server: the query returns more than {max_rows} rows"),
-                        ));
-                    }
-                    out.rows.push(r);
-                }
-                Token::Error(m) if m.class > 10 => {
-                    error.get_or_insert(m);
-                }
-                Token::Transaction(open) => self.in_transaction = open,
-                _ => {}
+        while let Some(next) = answer.next()? {
+            match next {
+                Next::Columns(c) => out.columns = c,
+                Next::Row(r) => out.rows.push(r),
             }
         }
-        match error {
-            Some(e) => Err(server_error(&e)),
-            None => {
-                self.idle = !self.in_transaction;
-                Ok(out)
+        self.in_transaction = answer.in_transaction;
+        answer.ended()?;
+        self.idle = !self.in_transaction;
+        Ok(out)
+    }
+
+    /// [`Conn::query`] whose rows go to `out` as they arrive, none held. After an error the connection must be dropped.
+    pub fn query_columns(
+        &mut self,
+        sql: &str,
+        max_rows: usize,
+        out: &mut ColumnChunks<'_>,
+    ) -> Result<Vec<RemoteColumn>, ConnectError> {
+        self.idle = false;
+        self.stream.sock.start(self.command_timeout);
+        packet::write_message(&mut self.stream, SQL_BATCH, &login::batch(sql), self.packet_size)
+            .map_err(|e| io_error(&e))?;
+        let msg = packet::Message::new(&mut self.stream, &[REPLY], u64::MAX);
+        let mut answer = Answer {
+            tokens: Tokens::new(msg, self.max_value),
+            sets: 0,
+            rows: 0,
+            max_rows,
+            in_transaction: self.in_transaction,
+            error: None,
+        };
+        let Some(Next::Columns(columns)) = answer.next()? else {
+            // (no result set, what was said of it included)
+            self.in_transaction = answer.in_transaction;
+            answer.ended()?;
+            self.idle = !self.in_transaction;
+            return Ok(Vec::new());
+        };
+        let columns = crate::remote_columns(&columns)?;
+        out.begin(&columns)?;
+        while let Some(next) = answer.next()? {
+            if let Next::Row(row) = next {
+                row.into_iter().for_each(|v| out.value(v));
+                out.end_row()?;
             }
         }
+        self.in_transaction = answer.in_transaction;
+        answer.ended()?;
+        self.idle = !self.in_transaction;
+        Ok(columns)
     }
 
     /// Whether the connection waits for a batch outside a transaction, its last answer read to
