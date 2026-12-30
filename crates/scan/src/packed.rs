@@ -3,19 +3,22 @@
 //! the column's code. Scans unpack a block of rows at a time ([`Col::block`]); nothing holds one
 //! code per row.
 
+use bicraft_env::seams::Seam;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use crate::firstmet::Numbering;
 use crate::idtable::IdTable;
 use crate::lazy::Lazy;
+use crate::pool::Once as _;
 use crate::wide::{wide, wide_or, wide_within};
 
 /// Rows of a block are read alone, each out of its word, where they are at most one in this many;
 /// where they are more, unpacking them all costs less.
-pub(crate) const ALONE: usize = 12;
+pub(crate) const ALONE: Seam = Seam::new("scan::packed::ALONE", 12);
 
 /// Rows of one zone of a segment's zone map ([`Packed::zones`]): one morsel.
-pub const ZONE_ROWS: usize = super::MORSEL;
+pub const ZONE_ROWS: usize = super::MORSEL_ROWS;
 
 /// Data ids of a run of values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -376,6 +379,102 @@ pub struct Segment {
     pub max_id: u32,
 }
 
+/// The bytes a run takes.
+const RUN: usize = size_of::<Run>();
+/// The rows a run has at least, on average, where runs are kept: a scan goes from run to run, and through short ones
+/// more slowly than through fields.
+const LONG: usize = 64;
+
+impl Segment {
+    /// The segment of the rows that have `ids`, in the smallest of three forms: ids that follow one another, long runs,
+    /// or fields of as many bits as they need.
+    pub fn of_ids(ids: &[u32]) -> Segment {
+        let (mut lo, mut hi) = (u32::MAX, 0u32);
+        for id in ids {
+            (lo, hi) = (lo.min(*id), hi.max(*id));
+        }
+        lo = lo.min(hi);
+        let pairs = || ids.iter().zip(ids.get(1..).unwrap_or_default());
+        let whole = |data: SegData| Segment {
+            rows: ids.len(),
+            data,
+            min_id: lo,
+            max_id: hi,
+        };
+        let first = ids.first().copied().unwrap_or(0);
+        if ids.len() > 1 && pairs().all(|(a, b)| a.checked_add(1) == Some(*b)) {
+            return whole(SegData::Plain(Ids::Seq { first }));
+        }
+        let width = width_of(hi - lo);
+        let per = Ids::per(width).max(1);
+        let words = ids.len().div_ceil(per);
+        // (a segment has far fewer rows than 32 bits count)
+        let changes: u32 = pairs().map(|(a, b)| u32::from(a != b)).sum();
+        let runs = changes as usize + 1;
+        if runs.saturating_mul(LONG) <= ids.len() && runs.saturating_mul(RUN) < words.saturating_mul(8) {
+            let mut start = 0u32;
+            let of_run = |run: &[u32]| {
+                // (a segment has far fewer rows than 32 bits count)
+                let len = run.len() as u32;
+                let from = start;
+                start = start.saturating_add(len);
+                Run {
+                    start: from,
+                    len,
+                    id: run.first().copied().unwrap_or(0),
+                    packed: false,
+                }
+            };
+            return whole(SegData::Rle {
+                runs: ids.chunk_by(|a, b| a == b).map(of_run).collect(),
+                sub: Ids::Seq { first: 0 },
+            });
+        }
+        whole(SegData::Plain(Ids::Bits {
+            width,
+            base: lo,
+            words: fields_of(ids, lo, width),
+        }))
+    }
+}
+
+/// The words of `ids`, each what it is above `lo` in `width` bits, as [`Ids::Bits`] has them.
+fn fields_of(ids: &[u32], lo: u32, width: u8) -> Vec<u64> {
+    fn pack<const W: usize, const PER: usize>(ids: &[u32], lo: u32) -> Vec<u64> {
+        let word = |fields: &[u32]| {
+            let fields = (0u32..).step_by(W).zip(fields);
+            fields.fold(0u64, |word, (bit, id)| {
+                word | u64::from(id.wrapping_sub(lo)).wrapping_shl(bit)
+            })
+        };
+        let (whole, rest) = ids.as_chunks::<PER>();
+        let mut words = Vec::with_capacity(whole.len().saturating_add(1));
+        // (a loop of a length known beforehand: the shifts of a word are made at once)
+        words.extend(whole.iter().map(|fields| word(fields)));
+        if !rest.is_empty() {
+            words.push(word(rest));
+        }
+        words
+    }
+    match width {
+        1 => pack::<1, 64>(ids, lo),
+        2 => pack::<2, 32>(ids, lo),
+        3 => pack::<3, 21>(ids, lo),
+        4 => pack::<4, 16>(ids, lo),
+        5 => pack::<5, 12>(ids, lo),
+        6 => pack::<6, 10>(ids, lo),
+        7 => pack::<7, 9>(ids, lo),
+        8 => pack::<8, 8>(ids, lo),
+        9 => pack::<9, 7>(ids, lo),
+        10 => pack::<10, 6>(ids, lo),
+        12 => pack::<12, 5>(ids, lo),
+        16 => pack::<16, 4>(ids, lo),
+        21 => pack::<21, 3>(ids, lo),
+        // (`width_of` gives no other)
+        _ => pack::<32, 2>(ids, lo),
+    }
+}
+
 /// The widths [`Ids::fill`] has a loop for.
 const WIDTHS: [u8; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 21, 32];
 
@@ -524,20 +623,20 @@ impl SegData {
 /// ([`Packed::segment_stats`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegStats {
-    sum: u64,
-    low: [u64; 3],
-    max: u32,
+    pub(crate) sum: u64,
+    pub(crate) low: [u64; 3],
+    pub(crate) max: u32,
 }
 
 /// A column kept as its compressed segments, with the code of each data id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packed {
     rows: usize,
-    segs: Vec<Segment>,
+    segs: Arc<Vec<Segment>>,
     /// First row of each segment.
     starts: Vec<usize>,
     /// Data id → code (0: blank, or an id the column does not use).
-    lut: Box<IdTable>,
+    lut: Lut,
     /// Per segment, statistics read with the column (small materialized aggregates, Moerkotte,
     /// VLDB 1998), exact since computed from the data: the sum of its data ids, its rows of ids
     /// 0, 1 and 2 (the blank ids), and its largest id.
@@ -551,7 +650,45 @@ pub struct Packed {
     lazy: Option<Arc<Lazy>>,
     value_ids: ValueIds,
     placed: Placed,
+    in_order: InOrder,
 }
+
+/// The id table of a column: made with it, or when a code is first asked for.
+#[derive(Debug, Clone)]
+enum Lut {
+    Made(Box<IdTable>),
+    Later(Arc<Numbering>),
+}
+
+impl std::ops::Deref for Lut {
+    type Target = IdTable;
+    fn deref(&self) -> &IdTable {
+        match self {
+            Lut::Made(table) => table,
+            Lut::Later(numbering) => numbering.table(),
+        }
+    }
+}
+
+impl PartialEq for Lut {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for Lut {}
+
+/// [`Packed::in_order`], told on first use from the id table: no part of what tells two columns apart.
+#[derive(Debug, Clone, Default)]
+struct InOrder(OnceLock<Option<usize>>, OnceLock<bool>);
+
+impl PartialEq for InOrder {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for InOrder {}
 
 /// [`Packed::value_ids`], made on first use from the id table: two equal columns are equal whether
 /// it is made or not.
@@ -612,9 +749,26 @@ impl Packed {
 
     /// [`Packed::new`] with the codes of data ids that may lie far apart.
     pub fn with_ids(segs: Vec<Segment>, lut: IdTable) -> Packed {
+        Self::of(Arc::new(segs), Lut::Made(Box::new(lut)))
+    }
+
+    /// The column of the segments of `numbering`, whose codes are found when one is first asked for.
+    pub fn numbered_later(numbering: Arc<Numbering>) -> Packed {
+        Self::of(numbering.segs(), Lut::Later(numbering))
+    }
+
+    /// The codes found later, or since ([`Packed::numbered_later`]).
+    pub fn numbering(&self) -> Option<&Arc<Numbering>> {
+        match &self.lut {
+            Lut::Made(_) => None,
+            Lut::Later(numbering) => Some(numbering),
+        }
+    }
+
+    fn of(segs: Arc<Vec<Segment>>, lut: Lut) -> Packed {
         let mut starts = Vec::with_capacity(segs.len());
         let mut rows = 0usize;
-        for s in &segs {
+        for s in segs.iter() {
             starts.push(rows);
             rows = rows.saturating_add(s.rows);
         }
@@ -640,12 +794,13 @@ impl Packed {
             rows,
             segs,
             starts,
-            lut: Box::new(lut),
+            lut,
             id_sums,
             zones,
             lazy: None,
             value_ids: ValueIds::default(),
             placed: Placed::default(),
+            in_order: InOrder::default(),
         }
     }
 
@@ -670,15 +825,21 @@ impl Packed {
         }
         Some(Packed {
             rows,
-            segs,
+            segs: Arc::new(segs),
             starts,
-            lut: Box::new(lut),
+            lut: Lut::Made(Box::new(lut)),
             id_sums: stats,
             zones: Vec::new(),
             lazy: Some(lazy),
             value_ids: ValueIds::default(),
             placed: Placed::default(),
+            in_order: InOrder::default(),
         })
+    }
+
+    /// Each data id the column may hold, ascending, with its code.
+    pub fn codes_by_id(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.lut.iter()
     }
 
     /// Whether the segments are read on demand.
@@ -726,6 +887,26 @@ impl Packed {
                     *l += n;
                 }
             }
+            /// [`Acc::add`] of each of `ids`, by loops the processor runs on several at once; the lowest and
+            /// the highest of them.
+            fn add_all(&mut self, ids: &[u32]) -> (u32, u32) {
+                let (mut sum, mut lo, mut hi) = (0u64, u32::MAX, 0u32);
+                for id in ids {
+                    sum = sum.wrapping_add(u64::from(*id));
+                    lo = lo.min(*id);
+                    hi = hi.max(*id);
+                }
+                self.sum = self.sum.wrapping_add(sum);
+                self.max = self.max.max(hi);
+                for (id, rows) in (0u32..)
+                    .zip(&mut self.low)
+                    .filter(|(id, _)| lo <= *id && *id <= hi)
+                {
+                    let met: u32 = ids.iter().map(|i| u32::from(*i == id)).sum();
+                    *rows += u64::from(met);
+                }
+                (lo, hi)
+            }
             /// Ids `lo..=hi` met on rows `first..=last` of the segment.
             fn zone(&mut self, lo: u32, hi: u32, first: usize, last: usize) {
                 let end = (last / ZONE_ROWS).min(self.zones.len().saturating_sub(1));
@@ -757,13 +938,8 @@ impl Packed {
                         (b.get(split..).unwrap_or(&[]), at.saturating_add(split)),
                     ];
                     for (part, start) in parts {
-                        let (mut lo, mut hi) = (u32::MAX, 0u32);
-                        for id in part {
-                            a.add(*id, 1);
-                            lo = lo.min(*id);
-                            hi = hi.max(*id);
-                        }
                         if !part.is_empty() {
+                            let (lo, hi) = a.add_all(part);
                             a.zone(lo, hi, start, start.saturating_add(part.len() - 1));
                         }
                     }
@@ -881,29 +1057,35 @@ impl Packed {
 
     /// Whether the data ids lie far apart, so that their places are not the ids themselves.
     pub fn is_far(&self) -> bool {
-        self.lut.is_far()
+        match &self.lut {
+            Lut::Made(table) => table.is_far(),
+            Lut::Later(numbering) => numbering.is_far(),
+        }
     }
 
     /// Keeps the place of each row's data id beside the ids, as they are kept, when they lie far apart: a
     /// scan then unpacks the places, where it would look for each id among those held. For the thread
     /// that starts a scan, before its workers read. Segments read on demand stay as they are.
-    pub(crate) fn number(&self) {
+    pub fn number(&self) {
         if self.is_far() && self.lazy.is_none() {
-            self.placed.0.get_or_init(|| {
-                self.segs
-                    .iter()
-                    .map(|s| {
-                        s.data
-                            .placed(s.rows, &self.lut, self.places_within(s.min_id, s.max_id))
-                    })
-                    .collect()
+            self.placed.0.once(|| {
+                let of = |s: &Segment| {
+                    s.data
+                        .placed(s.rows, &self.lut, self.places_within(s.min_id, s.max_id))
+                };
+                // (a search for each row: worth every thread)
+                let made = super::pool::map(self.segs.len(), |i| self.segs.get(i).and_then(of));
+                match made {
+                    Some(made) => made.into_iter().collect(),
+                    None => self.segs.iter().map(of).collect(),
+                }
             });
         }
     }
 
     /// Whether the scans read the places as they are kept ([`Packed::number`]), or the ids are their
     /// own places.
-    pub(crate) fn is_numbered(&self) -> bool {
+    pub fn is_numbered(&self) -> bool {
         !self.is_far() || self.placed().is_some()
     }
 
@@ -918,22 +1100,84 @@ impl Packed {
 
     /// The places of the ids `lo..=hi`: the first and the last (after it: none is held).
     pub(crate) fn places_within(&self, lo: u32, hi: u32) -> (u32, u32) {
+        if !self.is_far() {
+            return (lo, hi);
+        }
         self.lut.places_within(lo, hi)
     }
 
     /// Places of the data ids: one more than the largest the id table knows.
-    pub(crate) fn places(&self) -> usize {
-        self.lut().len()
+    pub fn places(&self) -> usize {
+        // (known before a code is asked for: it is not what numbers them)
+        match &self.lut {
+            Lut::Later(numbering) if !numbering.is_made() && !numbering.is_far() => {
+                (numbering.max_id() as usize).saturating_add(1)
+            }
+            _ => self.lut().len(),
+        }
+    }
+
+    /// The largest of the data ids below every one that holds a value: those ids are the blank.
+    pub(crate) fn last_blank_id(&self) -> u32 {
+        let blanks = self.lut.iter().take_while(|(_, code)| *code == 0);
+        blanks.last().map_or(0, |(id, _)| id)
     }
 
     /// Whether the id table has a place for every row's data id.
     pub(crate) fn knows_ids(&self) -> bool {
-        self.is_far() || (self.max_id() as usize) < self.places()
+        self.is_far() || self.numbering().is_some() || (self.max_id() as usize) < self.places()
     }
 
     /// The largest data id of a row, from the segments' statistics (0 without rows).
-    pub(crate) fn max_id(&self) -> u32 {
+    pub fn max_id(&self) -> u32 {
         self.id_sums.iter().map(|s| s.max).max().unwrap_or(0)
+    }
+
+    /// The place whose code is 1, when the places from there on have the codes 1, 2, 3… and those before it
+    /// the blank's: the ids of a column whose dictionary lists the values as the rows meet them.
+    pub(crate) fn in_order(&self) -> Option<usize> {
+        *self.in_order.0.once(|| {
+            let first = self.lut().iter().position(|c| *c != 0)?;
+            let codes = self.lut().get(first..).unwrap_or(&[]);
+            let follow = codes.iter().zip(1u32..).all(|(c, want)| *c == want);
+            follow.then_some(first)
+        })
+    }
+
+    /// The place whose code is `code`, when the codes rise with the places, those that hold none (0) passed over: the
+    /// ids of numbers far from one another, in the order the rows meet them. `None`: they do not;
+    /// `Some(None)`: no place has it.
+    pub(crate) fn place_among_rising(&self, code: u32) -> Option<Option<u32>> {
+        let codes = self.lut();
+        let rise = || {
+            let mut last = 0u32;
+            codes.iter().filter(|c| **c != 0).all(|c| {
+                let more = *c > last;
+                last = *c;
+                more
+            })
+        };
+        if !*self.in_order.1.once(rise) {
+            return None;
+        }
+        let (mut from, mut to) = (0usize, codes.len());
+        while from < to {
+            let mid = from.midpoint(to);
+            // (the first place from there on that has a code)
+            let held = codes
+                .get(mid..to)
+                .and_then(|some| some.iter().position(|c| *c != 0));
+            let Some(at) = held.map(|at| mid.saturating_add(at)) else {
+                to = mid;
+                continue;
+            };
+            match codes.get(at).copied().unwrap_or(0).cmp(&code) {
+                std::cmp::Ordering::Equal => return Some(u32::try_from(at).ok()),
+                std::cmp::Ordering::Less => from = at.saturating_add(1),
+                std::cmp::Ordering::Greater => to = mid,
+            }
+        }
+        Some(None)
     }
 
     /// The places of data ids that hold a value, one bit each, when no two of them hold the same one
@@ -964,7 +1208,7 @@ impl Packed {
             }
             Some(held)
         };
-        self.value_ids.0.get_or_init(make).as_deref()
+        self.value_ids.0.once(make).as_deref()
     }
 
     /// Bytes held (segments and id table; for segments read on demand, their statistics only:
@@ -992,14 +1236,18 @@ impl Packed {
             })
             .sum();
         // (counted before they are made: what holds a column asks once)
+        let (places, table) = match &self.lut {
+            Lut::Later(n) if !n.is_made() => (self.rows, n.bytes()),
+            lut => (lut.codes().len(), lut.bytes()),
+        };
         let placed = match self.is_far() {
             true => self
                 .rows
-                .div_ceil(Ids::per(width_of(self.places() as u32)).max(1))
+                .div_ceil(Ids::per(width_of(places as u32)).max(1))
                 .saturating_mul(8),
             false => 0,
         };
-        segs.saturating_add(placed).saturating_add(self.lut.bytes())
+        segs.saturating_add(placed).saturating_add(table)
     }
 
     /// The segment holding `row`: (index, first row, rows).
@@ -1209,7 +1457,7 @@ impl Packed {
             #[inline(always)]
             || marks.iter().map(|m| u64::from(m.count_ones())).sum::<u64>() as usize,
         );
-        if kept.saturating_mul(ALONE) > len {
+        if kept.saturating_mul(ALONE.get()) > len {
             return None;
         }
         if kept == 0 {
@@ -1249,7 +1497,7 @@ impl Packed {
         data: impl Fn(usize) -> Option<SegRef<'a>>,
     ) {
         let si = self.seg_of(from);
-        if rows.len().saturating_mul(ALONE) <= len
+        if rows.len().saturating_mul(ALONE.get()) <= len
             && let (Some(s), Some(start)) = (self.segs.get(si), self.starts.get(si))
             && start.saturating_add(s.rows) >= from.saturating_add(len)
             && let Some(d) = data(si)
@@ -1357,8 +1605,8 @@ impl Packed {
         for (i, s) in self.segs.iter().enumerate() {
             // (runs read on demand are cut by the rows they may be)
             let (n, step) = match &s.data {
-                SegData::Rle { runs, .. } if self.lazy.is_none() => (runs.len(), RUNS),
-                _ => (s.rows, super::MORSEL),
+                SegData::Rle { runs, .. } if self.lazy.is_none() => (runs.len(), RUNS.get()),
+                _ => (s.rows, super::MORSEL.get()),
             };
             out.extend(
                 (0..n)
@@ -1424,10 +1672,10 @@ impl Packed {
 }
 
 /// Runs of a piece of a segment ([`Packed::pieces`]).
-const RUNS: usize = 1 << 12;
+const RUNS: Seam = Seam::new("scan::packed::RUNS", 1 << 12);
 
 /// Most places whose rows are counted in four copies ([`Counted`]).
-const COUNT_COPIES: usize = 1 << 10;
+const COUNT_COPIES: Seam = Seam::new("scan::packed::COUNT_COPIES", 1 << 10);
 
 /// The rows of each code a worker has counted. Rows of one value often follow each other: each of four
 /// adds to its own copy of the counts, so that none waits for the one before through memory (where they
@@ -1440,7 +1688,7 @@ struct Counted {
 
 impl Counted {
     fn new(card: usize, places: usize) -> Counted {
-        let copied = if places <= COUNT_COPIES {
+        let copied = if places <= COUNT_COPIES.get() {
             places.saturating_add(1)
         } else {
             0

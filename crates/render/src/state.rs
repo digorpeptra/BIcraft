@@ -24,7 +24,8 @@ pub enum DataKind {
     /// The visual has no data fields (text box, shape, image, button, an empty visual).
     NotBound,
     /// Fields are bound but the engine returned no dataset (`data.status` ≠ `ok`: no table
-    /// data, an expression it cannot evaluate, an error); the renderer draws made-up values.
+    /// data, an expression it cannot evaluate, an error); the renderer says why
+    /// (`crate::without`).
     NotEvaluated,
 }
 

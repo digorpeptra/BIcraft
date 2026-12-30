@@ -47,6 +47,7 @@ use std::time::{Duration, Instant};
 use bicraft_env::files::{Replacement, TMP_SUFFIX};
 use bicraft_model::SemanticModel;
 use bicraft_report::Report;
+use bicraft_scan::pool::Once as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -427,7 +428,7 @@ fn data_json(s: &Session) -> Value {
 /// id it names the instance holding a journal.
 fn instance_started_ms() -> u64 {
     static STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *STARTED.get_or_init(now_ms)
+    *STARTED.once(now_ms)
 }
 
 /// A new session id (unique per process run and per base change).
@@ -1890,7 +1891,7 @@ pub(crate) fn recovery_apply(s: &mut Session, p: &Value) -> Result<Value, String
     }
     let mut out = replay(s, &parsed, copy_path.as_deref())?;
     drop(f);
-    remove_journal(&cfg, &id);
+    applied(&cfg, &id, &mut out);
     refresh_offers(s);
     if let Some(o) = out.as_object_mut() {
         o.insert("id".into(), json!(id));
@@ -1942,13 +1943,23 @@ fn apply_untitled(s: &mut Session, cfg: &RecoveryConfig, id: &str) -> Result<Val
         .or_else(|_| s.execute("model.new", &json!({"name": "Model"})))?;
     let mut out = replay_from(s, &parsed, Some(state))?;
     drop(f);
-    remove_journal(cfg, id);
+    applied(cfg, id, &mut out);
     refresh_offers(s);
     if let Some(o) = out.as_object_mut() {
         o.insert("id".into(), json!(id));
         o.insert("base".into(), json!(UNTITLED));
     }
     Ok(out)
+}
+
+/// After a replay: the journal goes once all of it applied. One that stopped on the way stays, `kept` in the answer: the
+/// edits after the one refused are nowhere else, and the version that wrote them may still replay them.
+fn applied(cfg: &RecoveryConfig, id: &str, out: &mut Value) {
+    if out.get("complete").and_then(Value::as_bool) == Some(true) {
+        remove_journal(cfg, id);
+    } else if let Some(o) = out.as_object_mut() {
+        o.insert("kept".into(), json!(id));
+    }
 }
 
 /// Replays a parsed journal: its recovery copy (`copy`), its lines, then its view settings.

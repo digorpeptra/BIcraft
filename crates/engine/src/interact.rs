@@ -55,6 +55,7 @@ use serde_json::{Map, Value, json};
 use crate::Session;
 use crate::datasrc::member_keys;
 use crate::preview::filters;
+use crate::preview::said::{self, Lacks};
 
 /// Most values one slicer selection or one data-point selection holds.
 const MAX_VALUES: usize = 10_000;
@@ -925,7 +926,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
             let shown = displayed(s.model.as_ref(), &shown_full);
             if p.get("report").is_some_and(|x| !x.is_null()) {
                 // another report's page: a handoff the caller opens there (interact_cross.rs)
-                let context = || next.context_of(report, &page.name, &v.name);
+                let context = || next.context_of(s, report, &page.name, &v.name);
                 let h = cross::handoff_for(s, page, &v.name, &shown, &point, p, context)?;
                 result.insert("cross_report".into(), h);
             } else {
@@ -942,7 +943,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                         target.display_name
                     ));
                 }
-                next.drill_through(report, page, &v.name, &shown, &point, target)?;
+                next.drill_through(s, report, page, &v.name, &shown, &point, target)?;
                 result.insert("page".into(), json!(target.name));
             }
         }
@@ -1001,10 +1002,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                 };
                 let mut base = next.clone();
                 base.tip = None;
-                filters.extend(match base.effective(report) {
-                    Some(e) => drill::context(&e.data, &page.name, &v.name),
-                    None => drill::context(report, &page.name, &v.name),
-                });
+                filters.extend(base.context_of(s, report, &page.name, &v.name));
                 next.tip = Some(drill::Tip {
                     page: page.name.clone(),
                     visual: v.name.clone(),
@@ -1270,7 +1268,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                         .find(|x| x.name == sel.visual)
                         .ok_or("the selected visual is gone")?;
                     let shown = displayed(s.model.as_ref(), &next.shown_visual(page, source));
-                    next.drill_through(report, page, &sel.visual, &shown, &point, target)?;
+                    next.drill_through(s, report, page, &sel.visual, &shown, &point, target)?;
                     result.insert("page".into(), json!(target.name));
                 }
                 "WebUrl" => {
@@ -1626,9 +1624,10 @@ impl Interactions {
         }
     }
 
-    /// The filters acting on `visual` of `page` as the reader sees them ("Keep all filters").
-    fn context_of(&self, report: &Report, page: &str, visual: &str) -> Vec<Value> {
-        match self.effective(report) {
+    /// The filters acting on `visual` of `page` as the reader sees them ("Keep all filters"), the first
+    /// item a single-select slicer takes by itself included.
+    fn context_of(&self, s: &Session, report: &Report, page: &str, visual: &str) -> Vec<Value> {
+        match effective_shown(s, self, report) {
             Some(e) => drill::context(&e.data, page, visual),
             None => drill::context(report, page, visual),
         }
@@ -1638,8 +1637,10 @@ impl Interactions {
     /// drillthrough page `target`: its drillthrough fields used as categories take the point's
     /// values, a summarized one carries the point's grouping values, "Keep all filters" carries
     /// the visual's filters, and the reader moves there (Back returns).
+    #[allow(clippy::too_many_arguments)]
     fn drill_through(
         &mut self,
+        s: &Session,
         report: &Report,
         page: &Page,
         visual: &str,
@@ -1655,7 +1656,7 @@ impl Interactions {
                 )
             })?;
         let context = if drill::keep_all(target) {
-            self.context_of(report, &page.name, visual)
+            self.context_of(s, report, &page.name, visual)
         } else {
             Vec::new()
         };
@@ -2284,8 +2285,9 @@ pub(crate) fn effective_shown(s: &Session, view: &Interactions, r: &Report) -> O
         highlight: None,
         highlight_targets: Vec::new(),
     });
-    let firsts = put_first_items(s, &mut e.data);
-    if firsts.is_empty() && !derived {
+    let mut unknown = false;
+    let firsts = put_first_items(s, &mut e.data, &mut unknown);
+    if firsts.is_empty() && !derived && !unknown {
         return None;
     }
     // the display report draws the slicer with its item; the highlight report filters by it
@@ -2319,8 +2321,8 @@ fn wants_first_item(v: &Visual) -> bool {
 
 /// Selects the first item of every slicer of `r` that [`wants_first_item`], page by page in
 /// visual order (a later slicer's items are filtered by an earlier one's item); returns each
-/// (page, visual, selection) written.
-fn put_first_items(s: &Session, r: &mut Report) -> Vec<(String, String, SlicerState)> {
+/// (page, visual, selection) written, and sets `unknown` where one could not be found for want of time or memory.
+fn put_first_items(s: &Session, r: &mut Report, unknown: &mut bool) -> Vec<(String, String, SlicerState)> {
     let model = s.model.as_ref();
     let mut out = Vec::new();
     let mut tried = 0usize;
@@ -2340,8 +2342,20 @@ fn put_first_items(s: &Session, r: &mut Report) -> Vec<(String, String, SlicerSt
                 return out;
             }
             tried += 1;
-            let Some(item) = crate::preview::slicer_first_item(s, r, page, v) else {
-                continue;
+            let item = match crate::preview::slicer_first_item(s, r, page, v) {
+                Ok(Some(item)) => item,
+                Ok(None) => continue,
+                // the visuals it filters have no values then, rather than those of every item
+                Err(why) => {
+                    let why =
+                        format!("the first item of the slicer on {table}[{column}] is not known: {why}");
+                    if let Some(v) = r.pages.get_mut(pi).and_then(|p| p.visuals.get_mut(vi)) {
+                        let key = crate::preview::filters::NO_FIRST_ITEM.to_string();
+                        v.visual_extra.insert(key, json!(why));
+                        *unknown = true;
+                    }
+                    continue;
+                }
             };
             let ty = data_type(model, &table, &column);
             let Ok(filter) = in_filter(
@@ -2743,15 +2757,25 @@ pub(crate) fn resolve_point(
         if out.iter().any(|x: &Pv| x.c == c) {
             continue;
         }
+        let ty = data_type(model, table, column);
         out.push(Pv {
             c,
             table: table.clone(),
             column: column.clone(),
-            ty: data_type(model, table, column),
-            value,
+            ty,
+            value: whole_value(value, ty),
         });
     }
     Ok(out)
+}
+
+/// The value of a whole-number column given as its digits, which a page of JavaScript cannot hold
+/// past 2^53, as the number; any other value as it is.
+fn whole_value(v: Value, ty: DataType) -> Value {
+    match &v {
+        Value::String(s) if matches!(ty, DataType::Int64) => s.parse::<i64>().map_or(v, Value::from),
+        _ => v,
+    }
 }
 
 /// The fields of the visual of `p` as its data points' entries index them (`c`): at its
@@ -2990,9 +3014,14 @@ fn add_selection_filters(
     cf: bool,
     off: bool,
 ) {
-    let Some(filter) = selection_filter(sel) else {
+    let Some(mut filter) = selection_filter(sel) else {
         return;
     };
+    if mode == Some(Mode::Highlight)
+        && let Some(o) = filter.as_object_mut()
+    {
+        o.insert(filters::LIT.into(), json!(true));
+    }
     let targets: Vec<String> = all
         .iter()
         .filter(|t| reaches(page, &sel.visual, t, off))
@@ -3323,10 +3352,13 @@ pub(crate) fn merge_highlights(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let line = ok.then(|| crate::preview::wider::lit(d, h, keys)).flatten();
+        let mut missed = false;
         let highlights: Vec<Value> = rows
             .iter()
             .map(|r| {
                 let hit = by_key.get(&group_key(r));
+                missed |= hit.is_none();
                 Value::Array(
                     kinds
                         .iter()
@@ -3344,13 +3376,23 @@ pub(crate) fn merge_highlights(
             .collect();
         if let Some(o) = d.as_object_mut() {
             o.insert("highlights".into(), Value::Array(highlights));
+            // a visual whose selection leaves no row is highlighted nowhere, and says nothing
             if !ok {
-                o.insert(
-                    "highlights_reason".into(),
-                    h.get("reason")
-                        .cloned()
-                        .unwrap_or(json!("the highlight could not be evaluated")),
-                );
+                let why = h.get("reason").and_then(Value::as_str);
+                let why = why.unwrap_or("the highlight could not be evaluated").to_string();
+                said::put(o, Lacks::Highlight, &why);
+                o.insert("highlights_reason".into(), json!(why));
+            } else if missed && h.get("truncated").and_then(Value::as_bool) == Some(true) {
+                let read = by_key.len();
+                let why = format!("only the first {read} rows under the selection are read");
+                said::put(o, Lacks::Highlight, &why);
+            }
+            match line {
+                Some(Ok(rows)) => {
+                    o.insert(crate::preview::wider::LIT.into(), rows);
+                }
+                Some(Err(why)) => said::put(o, Lacks::Highlight, &why),
+                None => {}
             }
         }
     }

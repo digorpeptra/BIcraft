@@ -7,8 +7,9 @@ use super::{
     Axis, Data, Lines, Opts, PAD, Title, Units, axis_domain, fit, gutter_extra, label_width, lang_in,
     names_of, plot_back, room_for, row_extra, scale, text_at, x_axis, x_grid, y_grid, y_labels,
 };
+use crate::item_scroll::{Reader, SIDE, View};
 use crate::look::Look;
-use crate::spec::{Prim, TextOpts, dressed, est, fmt_auto, inside, line, local_num, r2, text, unit_text};
+use crate::spec::{Prim, TextOpts, dressed, est, fmt_auto, line, local_num, r2, text, unit_text};
 
 /// The text settings: the value labels, the category names (`x`), the value scale (`y`), and
 /// what the labels' numbers need (the language, the scale's largest magnitude).
@@ -72,11 +73,15 @@ impl Style {
     }
 }
 
-/// Most bullets drawn, and the least pixels each one takes: those without room are left out.
+/// Most bullets in view, and the least pixels each one takes: the others scroll.
 pub const MAX_ROWS: usize = 100;
 pub const LEAST: f64 = 3.0;
 /// Most band fields.
 pub const MAX_BANDS: usize = 4;
+/// What is said of the bullets out of view, and of those in view where the reader scrolls (as the
+/// dumbbell and the box plot do).
+pub(crate) const LEFT: &str = "Categories not drawn: {0}";
+pub(crate) const SEEN: &str = "Categories {0}–{1} of {2}";
 /// Which side of band `j` of `n` stays square, from the low end to the high end (`first` and
 /// `last`: the sides facing the next band): the outer ends of the track are rounded.
 fn band_side(j: usize, n: usize, first: &'static str, last: &'static str) -> &'static str {
@@ -161,6 +166,7 @@ fn columns(
     pct: &[f64; 3],
     dom: &crate::spec::Domain,
     names: &[String],
+    n: usize,
     has_cat: bool,
     st: &Style,
     labels: bool,
@@ -192,9 +198,10 @@ fn columns(
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
     }
-    let n = names.len().min(((right - left) / LEAST).floor() as usize);
+    let n = n.min(((right - left) / LEAST).floor() as usize);
     let cw = (right - left) / n as f64;
-    u.cuts.add("Categories not drawn: {0}", d.rows() - n);
+    let view = View::new(Reader::of(o.0), names.len(), n, 1);
+    view.count_in(&mut u.cuts, LEFT, SEEN);
     let bw = (cw * 0.7).min(32.0);
     lk.push_card(out, w, h);
     plot_back(out, &st.lines, left, right, top, bottom);
@@ -203,8 +210,10 @@ fn columns(
     }
     let ys = |v: f64| scale(dom, bottom, top, v);
     let zero = ys(0.0_f64.clamp(dom.lo, dom.hi));
-    for (i, name) in names.iter().take(n).enumerate() {
-        let x0 = left + cw * i as f64 + (cw - bw) / 2.0;
+    let shown = || names.iter().enumerate().skip(view.first).take(n);
+    let mut row = crate::room::Names::new(shown().map(|(_, s)| s.as_str()), xsz, cw, w);
+    for (i, name) in shown() {
+        let x0 = left + cw * (i - view.first) as f64 + (cw - bw) / 2.0;
         let mid = x0 + bw / 2.0;
         let th: Vec<f64> = thresholds(d, i, pct, st.m)
             .into_iter()
@@ -261,7 +270,8 @@ fn columns(
                         *t > y && *t < y + high
                     }
                 });
-                if est(&s, tt.l.set.size) <= cw {
+                let foot = at.unwrap_or(y) + 7.0 + tt.l.set.size / 2.0;
+                if est(&s, tt.l.set.size) <= cw && (side == 'n' || foot <= bottom + 3.0) {
                     let vi = lk.value_label(out, mid, at.unwrap_or(y), s, side, 7.0, tt.l.set.size);
                     if let Some(q) = out.get_mut(vi) {
                         *q = dressed(q.clone(), &tt.l);
@@ -283,11 +293,10 @@ fn columns(
                 st.twidth,
             ));
         }
-        if has_cat {
-            let s = fit(name, cw - 4.0, xsz);
+        if let Some((x, s)) = row.at(i, mid, name).filter(|_| has_cat) {
             out.push(dressed(
                 text(
-                    inside(mid, &s, xsz, w),
+                    x,
                     bottom + 9.0 + (xsz - lk.tick) / 2.0,
                     s,
                     xsz,
@@ -309,6 +318,8 @@ fn columns(
     out.push(line(left, bottom, right, bottom, &st.lines.axis, 1.0));
     st.vt.beside(out, lk, top, bottom);
     st.ct.below(out, lk, left, right, h - PAD);
+    let area = [0.0, 0.0, w, h];
+    u.scroll = view.across(out, lk, "categories", cw, [left, right, h], area);
 }
 
 /// Lays the bullets out; `u` gets one unit per row (stats: value, target, as the data has them).
@@ -331,14 +342,13 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let tx = text_at(o.0, "x", if vertical { lk.tick } else { lk.name }, lk.label);
     let ty = text_at(o.0, "y", lk.tick, lk.text);
     let all = d.rows();
-    let mut n = all.min(MAX_ROWS);
-    let has = |r: &str| (0..n).any(|i| d.col(r, 0).is_some_and(|c| c.num(i).is_some()));
+    let has = |r: &str| (0..all).any(|i| d.col(r, 0).is_some_and(|c| c.num(i).is_some()));
     if !has("value") && !has("target") {
         u.cuts.nothing(false);
         return;
     }
     // ratios to a target of 1 are drawn and read as percentages
-    let m = if normalised(d, n) { 100.0 } else { 1.0 };
+    let m = if normalised(d, all) { 100.0 } else { 1.0 };
     let st = Style {
         vcolor,
         tcolor,
@@ -354,13 +364,17 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         // no gridlines unless the axis card turns them on: the bands carry the scale
         axis: o.axis(false),
         lines: o.lines(&lk),
-        ct: o.title("xTitle", "x", &lk, names_of(d, &["category"]), false),
-        vt: o.title("yTitle", "y", &lk, names_of(d, &["value"]), false),
+        ct: o
+            .title("xTitle", "x", &lk, names_of(d, &["category"]), false)
+            .within(h),
+        vt: o
+            .title("yTitle", "y", &lk, names_of(d, &["value"]), false)
+            .within(h),
     };
     let cat = d.col("category", 0);
     let show_x = cat.is_some() && tx.shown(true);
     let xsz = tx.set.size;
-    // the rows that have the room to be read; the others are counted
+    // the rows that have the room to be read; the others scroll, or are counted
     let (along, least) = if vertical {
         let side = if st.show_y { 36.0 } else { 0.0 };
         (w - 2.0 * PAD - st.vt.h - side, if show_x { 14.0 } else { LEAST })
@@ -375,12 +389,13 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             if show_x { xsz * 0.9 } else { LEAST },
         )
     };
-    n = n.min(room_for(along, least));
+    let n = all.min(MAX_ROWS).min(room_for(along, least));
     let val = |i: usize| st.num(d, "value", i);
     let tgt = |i: usize| st.num(d, "target", i);
     let max = |i: usize| st.num(d, "maximum", i);
+    // one scale, one column of names and one room for the labels for every row, in view or not
     let mut vals = Vec::new();
-    for i in 0..n {
+    for i in 0..all {
         vals.extend(val(i));
         vals.extend(tgt(i));
         vals.extend(max(i));
@@ -399,7 +414,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             ""
         },
     };
-    let names: Vec<String> = (0..n)
+    let names: Vec<String> = (0..all)
         .map(|i| {
             cat.map(|c| crate::look::clip_to(&c.label(i), 24))
                 .unwrap_or_default()
@@ -407,7 +422,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         .collect();
     if vertical {
         columns(
-            d, o, &pct, &dom, &names, show_x, &st, labels, &tt, &lk, w, h, out, u,
+            d, o, &pct, &dom, &names, n, show_x, &st, labels, &tt, &lk, w, h, out, u,
         );
         return;
     }
@@ -419,15 +434,12 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     // the labels keep their room past the longest bars (at most a quarter of the width)
     let (mut before, mut after) = (0.0f64, 0.0f64);
     if labels {
-        for v in (0..n).filter_map(|i| val(i).map(|v| (i, v))) {
+        for v in (0..all).filter_map(|i| val(i).map(|v| (i, v))) {
             let wd = est(&tt.value(d, v.0, v.1), tt.l.set.size) + if lk.pills { 10.0 } else { 0.0 };
             let side = if v.1 >= 0.0 { &mut after } else { &mut before };
             *side = side.max((wd + 8.0).min(w * 0.25));
         }
     }
-    let name_x = PAD + st.ct.h + lw;
-    let left = name_x + before;
-    let right = w - PAD - after;
     let top = PAD;
     let bottom = h
         - PAD
@@ -437,12 +449,23 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             0.0
         }
         - st.vt.h;
+    let n = n.min(((bottom - top) / LEAST).floor() as usize);
+    let view = View::new(Reader::of(o.0), all, n, 1);
+    // the bar's room, at the right
+    let edge = if view.bar { w - SIDE } else { w };
+    let name_x = PAD + st.ct.h + lw;
+    // the bars come before their labels where there is no room for both
+    let labels = labels && edge - PAD - after - name_x - before >= crate::room::SCALE;
+    if !labels {
+        (before, after) = (0.0, 0.0);
+    }
+    let left = name_x + before;
+    let right = edge - PAD - after;
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
     }
-    let n = n.min(((bottom - top) / LEAST).floor() as usize);
     let rh = (bottom - top) / n as f64;
-    u.cuts.add("Categories not drawn: {0}", d.rows() - n);
+    view.count_in(&mut u.cuts, LEFT, SEEN);
     let bh = (rh * 0.7).min(32.0);
     lk.push_card(out, w, h);
     plot_back(out, &st.lines, left, right, top, bottom);
@@ -451,8 +474,8 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     }
     let xs = |v: f64| scale(&dom, left, right, v);
     let zero = xs(0.0_f64.clamp(dom.lo, dom.hi));
-    for i in 0..n {
-        let y0 = top + rh * i as f64 + (rh - bh) / 2.0;
+    for i in view.range() {
+        let y0 = top + rh * (i - view.first) as f64 + (rh - bh) / 2.0;
         let mid = y0 + bh / 2.0;
         let th: Vec<f64> = thresholds(d, i, &pct, m)
             .into_iter()
@@ -508,7 +531,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                 let at = at.unwrap_or(x);
                 let first = out.len();
                 let fits = if side == 'e' {
-                    at + 4.0 + wd <= w
+                    at + 4.0 + wd <= if view.bar { edge - PAD } else { w }
                 } else {
                     at - 4.0 - wd >= name_x - 4.0
                 };
@@ -565,4 +588,6 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     }
     st.vt.below(out, &lk, left, right, h - PAD);
     st.ct.beside(out, &lk, top, bottom);
+    let area = [0.0, 0.0, w, h];
+    u.scroll = view.down(out, &lk, "categories", rh, [w, top, bottom], area);
 }

@@ -4,17 +4,19 @@
 
 use bicraft_data::m::transform::{FilterOp, Literal};
 use bicraft_data::m::transform_more::{
-    Argument, Arithmetic, ColumnOp, MAX_ARGUMENTS, MAX_ROWS, MAX_RULES, More, OpArgs, Rule, Stat,
+    Argument, Arithmetic, ColumnOp, MAX_ARGUMENTS, MAX_ROWS, MAX_RULES, More, OpArgs, Rule, Stat, Transition,
 };
 use serde_json::Value;
 
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
 /// The kinds read here.
-pub(crate) const KINDS: [&str; 28] = [
+pub(crate) const KINDS: [&str; 30] = [
     "count_rows",
     "to_list",
     "split_length",
+    "split_positions",
+    "split_transition",
     "calculate",
     "remove_top_rows",
     "remove_bottom_rows",
@@ -180,6 +182,8 @@ fn read(v: &Value, kind: &str) -> Result<More, String> {
     let keys: &[&str] = match kind {
         "to_list" => &["kind", "column"],
         "split_length" => &["kind", "column", "length", "parts"],
+        "split_positions" => &["kind", "column", "positions"],
+        "split_transition" => &["kind", "column", "transition", "parts"],
         "remove_top_rows" | "remove_bottom_rows" | "keep_top_rows" | "keep_bottom_rows" => &["kind", "count"],
         "keep_range" => &["kind", "first", "count"],
         "remove_alternate_rows" => &["kind", "first", "remove", "keep"],
@@ -207,6 +211,27 @@ fn read(v: &Value, kind: &str) -> Result<More, String> {
             length: count(v, "length", None, 1)?,
             parts: usize::try_from(count(v, "parts", Some(2), 1)?).unwrap_or(usize::MAX),
         },
+        "split_positions" => More::SplitPositions {
+            column: str_param(v, "column")?.to_string(),
+            positions: v
+                .get("positions")
+                .and_then(Value::as_array)
+                .and_then(|all| all.iter().map(Value::as_u64).collect::<Option<_>>())
+                .ok_or("`positions` must be a list of whole numbers, such as [0, 6, 14]")?,
+        },
+        "split_transition" => {
+            let named = str_param(v, "transition")?;
+            More::SplitTransition {
+                column: str_param(v, "column")?.to_string(),
+                transition: Transition::from_name(named).ok_or_else(|| {
+                    format!(
+                        "unknown `transition` `{named}` (expected {})",
+                        Transition::ALL.map(Transition::name).join(", ")
+                    )
+                })?,
+                parts: usize::try_from(count(v, "parts", Some(2), 1)?).unwrap_or(usize::MAX),
+            }
+        }
         "remove_top_rows" => More::RemoveTopRows(count(v, "count", None, 1)?),
         "remove_bottom_rows" => More::RemoveBottomRows(count(v, "count", None, 1)?),
         "keep_top_rows" => More::KeepTopRows(count(v, "count", None, 1)?),

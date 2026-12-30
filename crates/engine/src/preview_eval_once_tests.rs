@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use super::super::store::ColData;
 use super::once::once_hits;
+use super::storage::cells::periods::upto::upto_hits;
 use super::storage::running::{running_hits, set_running_off};
 use super::storage::{set_dense_distinct_limit, set_histogram_limit};
 use super::storage_tests::{evaluate, same};
@@ -149,7 +150,10 @@ fn star(seed: u64, days: u64, culture: &str, odd: bool) -> Session {
         names
             .iter()
             .zip(cols)
-            .map(|((n, _), v)| (n.to_string(), ColData::from_stored(v).unwrap()))
+            .map(|((n, _), v)| {
+                let c = ColData::from_stored(v).unwrap();
+                (n.to_string(), super::super::as_loaded(c, culture))
+            })
             .collect()
     };
     let [dims, fact] = tables;
@@ -274,6 +278,9 @@ fn condition(r: &mut Rng, depth: u64) -> String {
 /// The reference's answer, then the storage engine's cold and warm: all the same, errors too.
 pub(super) fn check(s: &mut Session, q: &str) -> Result<Value, String> {
     let want = evaluate(s, q, false);
+    if let Some(why) = super::batch::plan_differs(s, q, &want, 1e3) {
+        panic!("{why}");
+    }
     s.execute("dax.clear_cache", &json!({})).unwrap();
     for what in ["cold", "warm"] {
         let got = evaluate(s, q, true);
@@ -297,6 +304,7 @@ const LAST: &str = "DEFINE MEASURE F[Last] = MAX(F[DKey]) ";
 
 #[test]
 fn conditions_against_values_that_read_no_row_match_the_reference() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut r = Rng(env("BICRAFT_FUZZ_SEED", 0x3));
     let before = once_hits();
     let mut answered = 0u64;
@@ -499,6 +507,7 @@ fn a_part_is_evaluated_when_reached_and_only_when_no_row_changes_it() {
 /// order of the columns.
 #[test]
 fn running_totals_take_the_paths() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = star(12, 300, "en-US", false);
     let by_order = [
         "FILTER(ALL(D), D[Day] <= MAX(D[Day]))",
@@ -519,7 +528,7 @@ fn running_totals_take_the_paths() {
     let once = [
         "FILTER(ALL(D[Day]), D[Day] <= MAX(D[Day]))",
         "FILTER(ALL(D), YEAR(D[Day]) = YEAR(MAX(D[Day])) && D[Day] <= MAX(D[Day]))",
-        "FILTER(ALL(D[Day], D[Month]), D[Day] <= MAX(D[Day]))",
+        "FILTER(ALL(D[Day], D[Month]), YEAR(D[Day]) <= YEAR(MAX(D[Day])) && D[Day] <= MAX(D[Day]))",
     ];
     for t in once {
         let q = format!(
@@ -532,6 +541,12 @@ fn running_totals_take_the_paths() {
         // (cold and warm; a value per part and cell, not per row)
         assert!(cells > 0 && cells < 200, "{cells} evaluations: {q}");
     }
+    // comparisons of the columns alone are read for all the cells at once (`preview_eval_upto.rs`)
+    let q = "DEFINE MEASURE F[M] = CALCULATE(COUNTROWS(F), FILTER(ALL(D[Day], D[Month]), D[Day] <= MAX(D[Day]))) \
+             EVALUATE SUMMARIZECOLUMNS(D[Month], \"m\", [M])";
+    let before = upto_hits();
+    check(&mut s, q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    assert!(upto_hits() > before, "cell by cell: {q}");
 }
 
 /// `CALCULATE` under `ALLSELECTED` of every column the rows filter has one value, whatever the row,
@@ -539,6 +554,7 @@ fn running_totals_take_the_paths() {
 /// change with the row.
 #[test]
 fn allselected_and_a_column_variable_are_read_once() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = star(12, 300, "en-US", false);
     let run = |s: &mut Session, t: &str| {
         let q = format!(
@@ -627,8 +643,10 @@ fn places_in_a_sort_order_and_earlier_rows_match_the_reference() {
     }
     let after = once_hits();
     assert!(answered * 3 > cases, "most conditions have an answer: {answered}");
+    // (what follows is how the evaluator finds the places)
+    let _evaluator = crate::preview::by_evaluator();
     assert!(
-        after.1 > before.1,
+        super::batch::on_by_default() || after.1 > before.1,
         "the columns' order is read: {before:?} -> {after:?}"
     );
     // with an order given or not, a place is found once for each value of a column

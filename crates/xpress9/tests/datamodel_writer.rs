@@ -1,6 +1,9 @@
 //! `compress_datamodel`: the single-threaded `DataModel` framing writer.
 #![allow(clippy::indexing_slicing)]
 
+#[path = "../../../testsupport/xpress9_blocks.rs"]
+#[allow(dead_code)]
+mod blocks;
 mod common;
 
 use bicraft_xpress9::datamodel::{
@@ -8,8 +11,9 @@ use bicraft_xpress9::datamodel::{
     compress_with_plan, single_threaded_banner,
 };
 use bicraft_xpress9::{
-    CompressionMode, Encoder, EncoderParams, Error, FramingPlan, Layout, NewBackup, compress_datamodel,
-    decompress_datamodel, decompress_datamodel_reference, inspect_datamodel, recompress_datamodel,
+    CompressionMode, Encoder, EncoderParams, Error, FramingPlan, Layout, NewBackup, RangedDataModel,
+    compress_datamodel, decompress_datamodel, decompress_datamodel_reference, inspect_datamodel,
+    recompress_datamodel,
 };
 use common::{generate, manifest, read_vector, synthetic_banner};
 
@@ -319,8 +323,10 @@ fn fast_mode_finds_matches_after_noise() {
         let part = compress_datamodel(&input, None).unwrap();
         check_round_trip(&part, &input);
         let rest = noise.len() * 5 / 2 + 50_000;
+        // (the short text again, in a block that is noise but for it, is written as the noise is)
+        let short = 50_000;
         assert!(
-            part.len() < alone + alone / 5 + rest + rest / 50 + 5_000,
+            part.len() < alone + alone / 5 + rest + rest / 50 + 5_000 + short,
             "{} bytes, {alone} for the texts alone and {rest} beside them",
             part.len()
         );
@@ -616,4 +622,52 @@ fn a_stored_part_that_changed_is_an_error() {
         assert!(again(&other).is_err(), "{place}");
     }
     assert!(again(&part[..part.len() - 1]).is_err());
+}
+
+/// What is written is read back by every reader, for bytes drawn at each size around a limit of the writer: a chunk
+/// that is compressed on its own, a block of literals of eight bits each, a full chunk, and data that compresses more
+/// or less than where these literals begin.
+#[test]
+fn drawn_parts_read_back_around_every_limit() {
+    let mut round = 0u64;
+    let mut check = |len: usize, noise: u64, chunk_size: usize, says: bool| {
+        round += 1;
+        let what = format!("{len} bytes, noise {noise}, chunks of {chunk_size}");
+        let input = blocks::drawn(len, noise, 1_000 + round);
+        let plan = FramingPlan {
+            chunk_size,
+            ..FramingPlan::new(None)
+        };
+        let part = compress_with_plan(&input, &plan).unwrap();
+        assert!(
+            decompress_datamodel_reference(&part, len).unwrap() == input,
+            "ported: {what}"
+        );
+        assert!(decompress_datamodel(&part, len).unwrap() == input, "fast: {what}");
+        let ranged = RangedDataModel::new(part.as_slice()).unwrap();
+        assert!(
+            ranged.read(len / 3..len).unwrap() == input[len / 3..],
+            "ranges: {what}"
+        );
+        assert!(ranged.read(0..len).unwrap() == input, "the whole range: {what}");
+        assert_eq!(ranged.said_right(), says, "checksums: {what}");
+    };
+    // literals of eight bits each: from 64 KiB on, by how much the bytes compress
+    for len in [0, 1, 255, 65_535, 65_536, 65_537, 65_791, 65_792, 65_793] {
+        for noise in [0, 150, 185, 200, 215, 256] {
+            check(len, noise, DEFAULT_CHUNK_SIZE, true);
+        }
+    }
+    // a chunk compressed on its own, or after the one before it; the chunks around their size
+    let alone = 1 << 20;
+    for (chunk, says) in [
+        (alone - 1, false),
+        (alone, true),
+        (alone + 1, true),
+        (MAX_CHUNK_SIZE, true),
+    ] {
+        for len in [chunk - 1, chunk, chunk + 1, chunk + 65_536] {
+            check(len, 120 + 130 * (len as u64 % 2), chunk, says);
+        }
+    }
 }

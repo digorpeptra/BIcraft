@@ -25,7 +25,8 @@
 //! read as a query or named in a text literal, a hidden column as a field, a step, a parameter or
 //! in a text literal of the queries linked to its table), and the
 //! annotations whose value names one ([`names_word`]: annotation values are not DAX, so a
-//! hidden name as a whole word counts); and any role definition, row filters included. When the
+//! hidden name as a whole word counts); and any role definition, row filters included. The report's own measures
+//! over a hidden object are hidden as the model's are. When the
 //! roles cannot be applied (a role the model lacks, row-level and object-level security from
 //! different roles), the copy has no table and no relationship: the metadata fails closed, as the data do.
 //!
@@ -93,7 +94,7 @@ impl Hidden {
         self.tables.contains(&t) || self.columns.contains(&(t, lower(column)))
     }
 
-    fn measure(&self, table: &str, measure: &str) -> bool {
+    pub(crate) fn measure(&self, table: &str, measure: &str) -> bool {
         let t = lower(table);
         self.tables.contains(&t) || self.measures.contains(&(t, lower(measure)))
     }
@@ -663,7 +664,12 @@ impl Session {
     fn served_hidden(&self) -> Option<Result<Hidden, String>> {
         crate::call_scope::served_now()?;
         let m = self.model.as_ref()?;
-        Some(hidden_for(m, &self.security_now()?))
+        // (with the report's own measures: one that reads a hidden object is hidden as a model's is)
+        let own = self.report.as_ref().map(crate::report_measures::report_measures);
+        let whole = own
+            .filter(|own| !own.is_empty())
+            .map(|own| crate::report_measures::extended_model(m, &own));
+        Some(hidden_for(whole.as_ref().unwrap_or(m), &self.security_now()?))
     }
 
     /// Whether the current call's caller, under a server's model roles, sees `v` only as an

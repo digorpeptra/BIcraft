@@ -360,6 +360,26 @@ fn a_file_is_read_in_its_encoding() {
         let d = remark(&l.doubts, "Ville").unwrap();
         assert_eq!(d.kind, DoubtKind::Characters);
     }
+    // letters another language writes, in a file whose bytes do not tell its page: Gdańsk, Dvořák
+    for (word, model, told) in [
+        (&b"Gda\xf1sk"[..], "fr-FR", true),
+        (b"Dvo\xf8\xe1k", "de-DE", true),
+        (b"Orl\xe9ans", "fr-FR", false),
+        (b"M\xfcnchen", "de-DE", false),
+        (b"Espa\xf1a", "es-ES", false),
+        (b"Espa\xf1a", "en-US", false),
+    ] {
+        let file = [b"Ville;N\r\n", word, b";1\r\n"].concat();
+        let (l, _) = listed(&file, model, None);
+        let d = remark(&l.doubts, "Ville");
+        assert_eq!(
+            d.is_some_and(|d| d.kind == DoubtKind::Characters),
+            told,
+            "{model}: {word:?}"
+        );
+    }
+    let (l, _) = listed("Ville;N\r\nGdańsk;1\r\n".as_bytes(), "fr-FR", None);
+    assert!(l.doubts.is_empty(), "{:?}", l.doubts);
     // signs that belong there
     let (l, _) = listed(
         "Prix\n5 £k\n12 m³ d’eau\n«Œuvre»\n¿Qué?\n".as_bytes(),

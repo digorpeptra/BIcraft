@@ -32,6 +32,7 @@ pub(crate) const FILES: &[(&str, &str)] = &[
     ("legend.ts", include_str!("visual_runtime/legend.ts")),
     ("paint.ts", include_str!("visual_runtime/paint.ts")),
     ("selection.ts", include_str!("visual_runtime/selection.ts")),
+    ("room.ts", include_str!("visual_runtime/room.ts")),
     ("side_legend.ts", include_str!("visual_runtime/side_legend.ts")),
     ("strings.ts", include_str!("visual_runtime/strings.ts")),
     ("style.ts", include_str!("visual_runtime/style.ts")),
@@ -39,6 +40,14 @@ pub(crate) const FILES: &[(&str, &str)] = &[
     ("tooltips.ts", include_str!("visual_runtime/tooltips.ts")),
     ("unchanged.ts", include_str!("visual_runtime/unchanged.ts")),
 ];
+
+/// The scroll of the items without room, a module only the visuals that have it take.
+const SCROLL_TS: &str = include_str!("visual_runtime/scroll.ts");
+
+/// Adds the scroll's module to a visual's sources; before [`add_sources`], which reads its phrases.
+pub(crate) fn add_scroll(sources: &mut BTreeMap<String, String>) {
+    sources.insert(format!("{FOLDER}/scroll.ts"), SCROLL_TS.to_string());
+}
 
 /// The runtime's CSS (landing page, messages, focus ring), appended to a visual's own.
 pub(crate) const CSS: &str = include_str!("visual_runtime/runtime.css");

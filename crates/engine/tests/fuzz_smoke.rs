@@ -6,6 +6,8 @@
 //! uploaded archive as `bicraft-cli serve` extracts it (the extractor under small caps, every
 //! name through the workspace sandbox), and `redact_files` (`file.redact` on damaged files).
 
+#[path = "../../../testsupport/asked_model.rs"]
+mod asked_model;
 #[path = "../../../testsupport/redact_files.rs"]
 mod redact_files;
 #[path = "../../../testsupport/tempdir.rs"]
@@ -337,6 +339,24 @@ fn model_files() {
         .map(|(i, f)| smoke::frame(&[&(i as u16).to_be_bytes(), abf.data(f).unwrap()]))
         .collect();
     smoke::run("model_files", &seeds, &[], 600, |d| model_files_exercise(&dir, d));
+}
+
+/// DAX of any kind asked of a small model with what breaks assumptions. Mirrors the `dax_answers` cargo-fuzz target.
+#[test]
+fn dax_answers() {
+    let seeds: Vec<Vec<u8>> = asked_model::QUESTIONS
+        .iter()
+        .map(|q| q.as_bytes().to_vec())
+        .collect();
+    let s = std::cell::RefCell::new(asked_model::model());
+    for q in asked_model::QUESTIONS {
+        let r = s.borrow_mut().execute("dax.evaluate", &json!({"query": q}));
+        // (the item applied within itself, and the function given the least whole number, may say so)
+        assert!(!r.as_ref().is_err_and(|e| e.contains("not valid")), "{q}: {r:?}");
+    }
+    smoke::run("dax_answers", &seeds, asked_model::DICT, 3_000, |d| {
+        asked_model::ask(&mut s.borrow_mut(), d)
+    });
 }
 
 /// The texts and files a person brings to an open report, by the first frame's kind: each given

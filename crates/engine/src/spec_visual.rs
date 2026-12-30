@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 
 use bicraft_render::spec;
 use bicraft_report::{FieldBinding, Visual};
+use bicraft_scan::pool::Once as _;
 use bicraft_visuals::RoleKind;
 use serde_json::{Map, Value, json};
 
@@ -29,7 +30,7 @@ pub const SPEC_GUID: &str = "bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D";
 /// Its name in the Visualizations pane.
 pub const SPEC_DISPLAY_NAME: &str = "BIcraft Spec";
 /// Its version; raised with every change of its TypeScript.
-pub const SPEC_PACKAGE_VERSION: &str = "1.13.0.0";
+pub const SPEC_PACKAGE_VERSION: &str = "1.16.0.0";
 /// The data roles and their capabilities.json names.
 pub const CATEGORY_ROLE: &str = "category";
 pub const VALUES_ROLE: &str = "values";
@@ -183,8 +184,10 @@ pub(crate) fn spec_text(v: &Visual) -> Option<String> {
     Some(inner.replace("''", "'"))
 }
 
-/// The Y axis card's range and gridlines and the Legend card's position (`own`) over the spec's
-/// `y` and `legendPosition` (visual.ts `overSpec`): only what the spec takes, so it still parses.
+/// The format pane's cards (`own`) over the spec's own keys (visual.ts `overSpec`): the Y axis's
+/// range and gridlines, the axis line, the legend's place and title, the plot area and the marks'
+/// border. Only what the spec takes, so it still parses; a number out of range is brought into
+/// it, as the chart pack reads its own.
 fn over_spec(spec: &mut Value, own: &Value) {
     let at = |object: &str, property: &str| own.get(object).and_then(|o| o.get(property));
     let Some(spec) = spec.as_object_mut() else {
@@ -195,24 +198,76 @@ fn over_spec(spec: &mut Value, own: &Value) {
             .filter(|v| v.as_f64().is_some_and(|n| n.abs() <= 1e15))
             .cloned()
     };
-    let grid = at("valueAxis", "gridlineShow")
-        .filter(|v| v.is_boolean())
+    let flag = |o: &str, p: &str| at(o, p).filter(|v| v.is_boolean()).cloned();
+    let color = |o: &str, p: &str| {
+        at(o, p)
+            .and_then(Value::as_str)
+            .filter(|c| bicraft_render::bvis::is_color(c))
+            .map(|c| json!(c.to_ascii_uppercase()))
+    };
+    let number = |o: &str, p: &str, lo: f64, hi: f64| {
+        let n = at(o, p).and_then(Value::as_f64).filter(|n| n.is_finite())?;
+        Some(json!(n.clamp(lo, hi)))
+    };
+    let style = at("valueAxis", "gridlineStyle")
+        .filter(|v| matches!(v.as_str(), Some("solid" | "dashed" | "dotted")))
         .cloned();
-    for (key, value) in [("min", bound("start")), ("max", bound("end")), ("grid", grid)] {
+    let title = at("legend", "titleText")
+        .and_then(Value::as_str)
+        .filter(|t| !t.chars().any(char::is_control))
+        .map(|t| json!(t.chars().take(200).collect::<String>()));
+    for (object, key, value) in [
+        ("y", "min", bound("start")),
+        ("y", "max", bound("end")),
+        ("y", "grid", flag("valueAxis", "gridlineShow")),
+        ("grid", "color", color("valueAxis", "gridlineColor")),
+        (
+            "grid",
+            "width",
+            number("valueAxis", "gridlineThickness", 0.5, 10.0),
+        ),
+        ("grid", "style", style),
+        ("legendTitle", "show", flag("legend", "showTitle")),
+        ("legendTitle", "text", title),
+        ("plotArea", "color", color("plotArea", "color")),
+        (
+            "plotArea",
+            "transparency",
+            number("plotArea", "transparency", 0.0, 100.0),
+        ),
+        ("outline", "show", flag("outline", "show")),
+        ("outline", "color", color("outline", "color")),
+        ("outline", "width", number("outline", "width", 0.5, 10.0)),
+    ] {
         if let Some(value) = value
-            && let Some(y) = spec.entry("y").or_insert_with(|| json!({})).as_object_mut()
+            && let Some(o) = spec.entry(object).or_insert_with(|| json!({})).as_object_mut()
         {
-            y.insert(key.into(), value);
+            o.insert(key.into(), value);
         }
     }
-    match at("legend", "position").and_then(Value::as_str) {
-        Some("Bottom") => spec.insert("legendPosition".into(), json!("bottom")),
-        Some("Top") => spec.insert("legendPosition".into(), json!("top")),
-        _ => None,
-    };
+    if let Some(c) = color("valueAxis", "axisColor") {
+        spec.insert("axisColor".into(), c);
+    }
+    if let Some(place @ ("Top" | "Bottom" | "Left" | "Right")) =
+        at("legend", "position").and_then(Value::as_str)
+    {
+        spec.insert("legendPosition".into(), json!(place.to_ascii_lowercase()));
+    }
 }
 
-/// Adds `spec` (the parsed spec) or `spec_error` to a Spec visual's snapshot object.
+/// The cards BIcraft's own Format pane draws for the Spec visual, as the chart pack's
+/// ([`crate::chart_pack::pane_cards`]); the spec's text has its own command (`visual.set_spec`).
+/// Built once.
+pub fn pane_cards() -> Value {
+    static CARDS: OnceLock<Value> = OnceLock::new();
+    CARDS
+        .once(|| {
+            crate::chart_pack::cards_of_capabilities("spec", capabilities(), |object, _| object == "spec")
+        })
+        .clone()
+}
+
+/// Adds `spec` (the parsed spec) or `spec_error`, and `spec_cards` (its Format pane), to a Spec visual's snapshot object.
 pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
     if !v
         .visual_type
@@ -221,6 +276,7 @@ pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
     {
         return;
     }
+    o.insert("spec_cards".into(), pane_cards());
     match spec_text(v).as_deref().map(spec::parse_text) {
         Some(Ok((mut value, _))) => {
             // the Style card's settings over the spec's own `style`

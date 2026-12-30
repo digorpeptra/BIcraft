@@ -1,6 +1,7 @@
 //! The age of the rows a project keeps, in the window (gap G270): the status bar says when the data
-//! was read, or that a table over a database or the web has none, and opens the dialog that says
-//! why the rows are out of date, reads them again or removes them. A refresh refused because its
+//! was read, or that a table has none (over a database or the web, or over files no folder was allowed
+//! for), and opens the dialog that says why the rows are out of date, reads them again or removes them.
+//! A refresh of files goes on in [`crate::file_access`]. A refresh refused because its
 //! queries reach a source nobody allowed opens the same dialog, once per open report.
 //!
 //! The engine tells it all in the snapshot's `model.data_state` (`crates/engine/src/kept_data.rs`).
@@ -11,6 +12,8 @@ use egui::{RichText, Ui};
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::actions::Call;
+use crate::app::Then;
 use crate::i18n::Lang;
 use crate::theme::Tokens;
 use crate::widgets;
@@ -30,6 +33,8 @@ pub struct DataAge {
     params: Value,
     /// The report (its path) whose connectors were allowed, and those.
     allowed: Option<(Value, Vec<Value>)>,
+    /// The folder that holds the files a refresh reads, once known.
+    folder: Option<String>,
 }
 
 fn state(app: &App) -> Option<&Value> {
@@ -56,8 +61,33 @@ pub(crate) fn report(app: &App) -> Value {
     path.cloned().unwrap_or(Value::Null)
 }
 
+/// Whether a refresh reads local files, and no folder was allowed.
+fn files(s: &Value) -> bool {
+    s.get("files").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Opens the dialog on the refresh `params`.
+fn open(app: &mut App, params: Value) {
+    let d = &mut app.cmd.data_age;
+    (d.open, d.params, d.folder) = (true, params, None);
+    if state(app).is_some_and(files) && crate::file_access::can_allow(app) {
+        app.run(
+            Call {
+                id: "sources.list",
+                params: json!({}),
+            },
+            Then::DataFolder,
+        );
+    }
+}
+
+/// The answer of `sources.list`: the folder to name.
+pub fn answer(app: &mut App, r: Result<Value, String>) {
+    app.cmd.data_age.folder = r.ok().and_then(|v| crate::file_access::folder_of(&v));
+}
+
 /// `2026-12-24T01:23:45Z` as `2026-12-24 01:23 UTC`.
-fn when(iso: &str) -> String {
+pub(crate) fn when(iso: &str) -> String {
     match (iso.get(..10), iso.get(11..16)) {
         (Some(day), Some(time)) => format!("{day} {time} UTC"),
         _ => iso.to_string(),
@@ -72,8 +102,10 @@ pub fn label(app: &App) -> Option<String> {
     if !list(s, "missing").is_empty() {
         return Some(l.t("Data not loaded", "Données non chargées").to_string());
     }
+    // Desktop's rows, some older than the model
     if text(s, "from") != "bicraft-data" {
-        return None;
+        let stale = !list(s, "stale").is_empty();
+        return stale.then(|| l.t("Data out of date", "Données périmées").to_string());
     }
     let at = when(text(s, "read_at"));
     Some(if list(s, "stale").is_empty() {
@@ -93,8 +125,11 @@ pub fn button(app: &mut App, ui: &mut Ui) {
         "Quand les données de ce projet ont été lues dans leurs sources ; les actualiser ou les supprimer",
     ));
     if r.clicked() {
-        app.cmd.data_age.open = !on;
-        app.cmd.data_age.params = json!({});
+        if on {
+            app.cmd.data_age.open = false;
+        } else {
+            open(app, json!({}));
+        }
     }
 }
 
@@ -119,8 +154,7 @@ pub fn refused(app: &mut App, id: &str, answer: &Result<Value, String>) -> bool 
     if known.is_some_and(|(r, c)| *r == here && needs.iter().all(|n| c.contains(n))) {
         run(app, params, needs);
     } else {
-        app.cmd.data_age.open = true;
-        app.cmd.data_age.params = params;
+        open(app, params);
     }
     true
 }
@@ -146,6 +180,10 @@ fn why(state: &str, l: Lang) -> Option<&'static str> {
             "its query changed since: its rows are not shown",
             "sa requête a changé depuis : ses lignes ne sont pas affichées",
         ),
+        "older" => l.t(
+            "its query changed since: the rows shown are older",
+            "sa requête a changé depuis : les lignes affichées sont plus anciennes",
+        ),
         "other_sign_in" => l.t(
             "read under another sign-in than yours",
             "lue sous une autre connexion que la vôtre",
@@ -168,6 +206,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let read = text(&s, "from") == "bicraft-data";
     let sources = list(&s, "sources");
+    let files = files(&s);
+    let can_allow = crate::file_access::can_allow(app);
+    let folder = app.cmd.data_age.folder.clone();
     let (mut open, mut refresh, mut forget, mut close) = (true, false, false, false);
     egui::Window::new(l.t("Data of this project", "Données de ce projet"))
         .id(egui::Id::unique("bicraft-data-age"))
@@ -181,6 +222,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if read {
                     let at = when(text(&s, "read_at"));
                     ui.label(format!("{} {at}.", l.t("Data read from its sources", "Données lues dans leurs sources")));
+                } else if text(&s, "from") == "cache.abf" {
+                    ui.label(l.t(
+                        "This project shows the data Power BI Desktop saved with it.",
+                        "Ce projet affiche les données que Power BI Desktop a enregistrées avec lui.",
+                    ));
                 } else {
                     ui.label(l.t(
                         "This project's data was not read from its sources yet.",
@@ -218,14 +264,37 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         .color(t.text_dim),
                     );
                 }
+                if files {
+                    ui.add_space(4.0);
+                    match &folder {
+                        Some(f) => {
+                            ui.label(l.t(
+                                "A refresh reads files in this folder:",
+                                "Une actualisation lit des fichiers de ce dossier :",
+                            ));
+                            ui.label(RichText::new(crate::app::clip(f, 400)).strong().color(t.text));
+                        }
+                        None => {
+                            ui.label(l.t(
+                                "A refresh reads local files.",
+                                "Une actualisation lit des fichiers locaux.",
+                            ));
+                        }
+                    }
+                }
             });
             let primary = widgets::Primary {
                 label: match sources.is_empty() {
                     false => l.t("Allow and refresh", "Autoriser et actualiser"),
+                    // its folder is asked for next
+                    true if files => l.t("Refresh…", "Actualiser…"),
                     true => l.t("Refresh", "Actualiser"),
                 },
-                enabled: true,
-                why: "",
+                enabled: !files || can_allow,
+                why: l.t(
+                    "A folder of files is allowed in the desktop app only",
+                    "Un dossier de fichiers ne s'autorise que dans l'application de bureau",
+                ),
             };
             let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |ui| {
                 forget = read

@@ -16,10 +16,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bicraft_model::{Column, DataType, SemanticModel, Table};
-use bicraft_opc::Part;
+use bicraft_opc::{FileBytes, Part};
 
 /// The `DataModel` part of `model`, built from scratch. `root`: the folder Power Query sources
-/// may read. `kept`: the rows a project keeps from its last refresh, written as they are.
+/// may read. `kept`: the rows a project keeps from its last refresh, written as they are; `read`: those imports
+/// read ([`crate::pbix_struct::Load::read`]); `told`: who is told how far it is.
 /// `empty_tables`: write the tables whose source bicraft cannot run without rows
 /// instead of refusing them; their names are returned (with the DirectQuery tables), in model
 /// order.
@@ -27,8 +28,10 @@ pub(crate) fn data_model(
     model: &SemanticModel,
     root: Option<&Path>,
     kept: Option<Arc<crate::kept_rows::Kept>>,
+    read: Option<(&crate::read_rows::ReadRows, &crate::source_settings::UserPrivacy)>,
+    told: Option<crate::Teller>,
     empty_tables: bool,
-) -> Result<(Vec<u8>, Vec<String>), String> {
+) -> Result<(FileBytes, Vec<String>), String> {
     let model = bicraft_pbix::fresh::with_model_name(model);
     // a DirectQuery table holds no imported rows: it is always written without them
     let (write, direct) = without_rows(&model);
@@ -44,11 +47,16 @@ pub(crate) fn data_model(
     let ld = crate::pbix_struct::Load {
         emptied: empty_tables.then_some(&unrun),
         kept,
+        read,
+        told,
         ..crate::pbix_struct::Load::files(root)
     };
     let mut part = crate::pbix_struct::written_part(&empty, &write, &ld)?;
     if !direct.is_empty() {
-        part = restore_queries(&part, &model, &direct)?;
+        let bytes = part
+            .into_vec()
+            .map_err(|e| format!("the new DataModel cannot be read back: {e}"))?;
+        part = restore_queries(&bytes, &model, &direct)?.into();
     }
     let unrun = unrun
         .into_inner()

@@ -123,7 +123,7 @@ for (const c of JSON.parse(fs.readFileSync(process.argv[3], 'utf8'))) {
     continue;
   }
   if (c.formats) {
-    out.push(c.formats.map(f => { P.S.snap = { model: { culture: f.culture } }; return P.fmtCell(f.value, { fmt: f.format, kind: f.kind, type: f.type }, P.renderCtx(), false); }));
+    out.push(c.formats.map(f => { P.S.snap = { model: { culture: f.culture, date_names: f.date_names } }; return P.fmtCell(f.value, { fmt: f.format, kind: f.kind, type: f.type }, P.renderCtx(), false); }));
     continue;
   }
   // what a chart says of itself, and its values as a table: each cell's tag, scope and text

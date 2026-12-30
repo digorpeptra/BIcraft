@@ -201,33 +201,37 @@ pub fn diagnose_chunks(
     checked(expression, opts)?;
     let opts = opts.clone();
     let until = bicraft_env::deadline::until();
-    std::thread::scope(|scope| {
+    let failed = crate::connect::FailureRelay::default();
+    let relay = &failed;
+    let made = std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name("bicraft-m".into())
             .stack_size(super::EVAL_STACK)
             .spawn_scoped(scope, move || {
                 let _until = bicraft_env::deadline::set(until);
-                let (main, shared) = parsed(expression, &opts)?;
-                let mut interp = Interp::new(&opts, shared);
-                interp.requests = Some(Vec::new());
-                let mut counted = |t: crate::Chunk, _: &[usize]| sink(t);
-                let result = match super::fastremote::evaluate_here(
-                    &main,
-                    &mut interp,
-                    !opts.strict_errors,
-                    &mut counted,
-                ) {
-                    Ok(super::fastremote::Outcome::Streamed(columns, rows)) => {
-                        Ok(super::Chunked::Streamed { columns, rows })
-                    }
-                    Ok(super::fastremote::Outcome::Whole(t)) => {
-                        super::to_chunk(&t, !opts.strict_errors, !opts.by_rows).map(super::Chunked::Whole)
-                    }
-                    Err(e) => Err(e),
-                };
-                Ok(ChunkedDiagnosis {
-                    result,
-                    requests: interp.requests.take().unwrap_or_default(),
+                relay.within(move || {
+                    let (main, shared) = parsed(expression, &opts)?;
+                    let mut interp = Interp::new(&opts, shared);
+                    interp.requests = Some(Vec::new());
+                    let mut counted = |t: crate::Chunk, _: &[usize]| sink(t);
+                    let result = match super::fastremote::evaluate_here(
+                        &main,
+                        &mut interp,
+                        !opts.strict_errors,
+                        &mut counted,
+                    ) {
+                        Ok(super::fastremote::Outcome::Streamed(columns, rows)) => {
+                            Ok(super::Chunked::Streamed { columns, rows })
+                        }
+                        Ok(super::fastremote::Outcome::Whole(t)) => {
+                            super::to_chunk(&t, !opts.strict_errors, !opts.by_rows).map(super::Chunked::Whole)
+                        }
+                        Err(e) => Err(e),
+                    };
+                    Ok(ChunkedDiagnosis {
+                        result,
+                        requests: interp.requests.take().unwrap_or_default(),
+                    })
                 })
             });
         match handle {
@@ -238,7 +242,9 @@ pub fn diagnose_chunks(
                 "could not start the M evaluation thread: {e}"
             ))),
         }
-    })
+    });
+    failed.arrived();
+    made
 }
 
 /// Evaluates `expression` to table data as [`super::load_m_with`] does, keeping its source

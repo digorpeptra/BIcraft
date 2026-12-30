@@ -15,8 +15,10 @@
 //! - **Bounded.** The answers hold [`MAX_BYTES`] at most (a quarter of the memory budget when there
 //!   is one), counted in the process' memory pool under a limit; the least recently used go first.
 //!   A server's session never changes, so nothing else would ever empty them.
-//! - **A refusal for memory is not for ever.** Others let go of what they held: it is given for
-//!   [`REFUSED_FOR`], then the question is evaluated again.
+//! - **A refusal for memory or time is not for ever.** Others let go of what they held, and what the
+//!   refused evaluation prepared (its columns, its scans) is there for the next: it is given for
+//!   [`REFUSED_FOR`], then the question is evaluated again. One that ran out of time again is given twice as
+//!   long each time, since each try takes all the time there is.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -26,15 +28,17 @@ use serde_json::{Value, json};
 
 use super::fork::StateRef;
 use super::rls::{Ident, Share};
-use super::{PreviewCache, State};
+use super::{PreviewCache, Short, State};
 use crate::Session;
 use crate::visual_rows::{Held, Wholes};
 
 /// Most bytes the answers hold together (estimated, [`weight`]) without a memory budget.
 const MAX_BYTES: usize = 256 << 20;
-/// How long a refusal for want of memory is given: a page read again and again does not try each
+/// How long a refusal for want of memory or time is given: a page read again and again does not try each
 /// time.
 const REFUSED_FOR: Duration = Duration::from_secs(10);
+/// Most times [`REFUSED_FOR`] is doubled.
+const MOST_DOUBLED: u32 = 6;
 /// Longest wait between two looks at the caller's cancel flag.
 const LOOK: Duration = Duration::from_millis(50);
 
@@ -57,8 +61,8 @@ pub(super) struct Answers {
 struct Kept {
     /// Each answer, its weight and when it was last given.
     answers: HashMap<Key, (Arc<Value>, usize, u64)>,
-    /// The refusals for want of memory among them, with when each was made.
-    refused: HashMap<Key, Instant>,
+    /// The refusals for want of memory or time among them, and those whose time is over.
+    refused: HashMap<Key, Refused>,
     bytes: usize,
     tick: u64,
     /// The questions being evaluated now.
@@ -69,6 +73,14 @@ struct Kept {
     /// The memory budget's share, when there is one.
     cap: Option<usize>,
     res: bicraft_mem::Reservation,
+}
+
+/// A refusal that another evaluation may not give.
+struct Refused {
+    at: Instant,
+    given_for: Duration,
+    /// How many times in a row there was no time.
+    late: u32,
 }
 
 /// What [`Answers::ask`] says of a question.
@@ -194,6 +206,14 @@ impl Answers {
         json!({"kept": kept, "bytes": bytes, "window_bytes": self.wholes().bytes()})
     }
 
+    /// Has the refusals made `ago` earlier than they were (tests).
+    #[cfg(test)]
+    pub(super) fn let_pass(&self, ago: Duration) {
+        for r in self.lock().refused.values_mut() {
+            r.at = r.at.checked_sub(ago).unwrap();
+        }
+    }
+
     /// The bytes held (tests).
     #[cfg(test)]
     pub(super) fn bytes(&self) -> usize {
@@ -226,9 +246,10 @@ impl Kept {
         if self
             .refused
             .get(key)
-            .is_some_and(|at| at.elapsed() >= REFUSED_FOR)
+            .is_some_and(|r| r.at.elapsed() >= r.given_for)
         {
-            self.remove(key);
+            // (that it was refused stays known until it is answered)
+            self.forget(key);
         }
         self.tick = self.tick.saturating_add(1);
         let (answer, _, used) = self.answers.get_mut(key)?;
@@ -237,6 +258,7 @@ impl Kept {
     }
 
     fn insert(&mut self, key: Key, answer: Arc<Value>, size: usize) {
+        let late = self.refused.get(&key).map_or(0, |r| r.late);
         self.remove(&key);
         let cap = self.cap();
         if size > cap / 4 {
@@ -251,15 +273,29 @@ impl Kept {
         }
         self.tick = self.tick.saturating_add(1);
         self.bytes = self.bytes.saturating_add(size);
-        let reason = answer.get("reason").and_then(Value::as_str);
-        if reason.is_some_and(bicraft_mem::Refused::is_said_in) {
-            self.refused.insert(key.clone(), Instant::now());
+        if let Some(short) = super::short_for_now(&answer) {
+            let late = match short {
+                Short::Time => late.saturating_add(1),
+                Short::Memory => 0,
+            };
+            let doubled = 1u32 << late.saturating_sub(1).min(MOST_DOUBLED);
+            let refused = Refused {
+                at: Instant::now(),
+                given_for: REFUSED_FOR.saturating_mul(doubled),
+                late,
+            };
+            self.refused.insert(key.clone(), refused);
         }
         self.answers.insert(key, (answer, size, self.tick));
     }
 
     fn remove(&mut self, key: &Key) {
         self.refused.remove(key);
+        self.forget(key);
+    }
+
+    /// Drops the answer kept under `key`.
+    fn forget(&mut self, key: &Key) {
         if let Some((_, size, _)) = self.answers.remove(key) {
             self.bytes = self.bytes.saturating_sub(size);
             self.res.shrink_to(self.bytes);
@@ -535,12 +571,36 @@ mod tests {
         );
         assert!(a.get(&None, 1).is_some(), "not at each read");
         // as if both were made a while ago
-        let ago = Instant::now().checked_sub(REFUSED_FOR);
-        for at in a.lock().refused.values_mut() {
-            *at = ago.unwrap();
-        }
+        a.let_pass(REFUSED_FOR);
         assert!(matches!(a.ask(&None, 1), Ask::Mine(_)));
         assert!(a.get(&None, 2).is_some(), "the memory changes nothing to it");
+    }
+
+    #[test]
+    fn a_refusal_for_time_is_asked_again_later_each_time() {
+        let late = json!({"status": "unsupported", "reason": super::super::general::TIME_CAP});
+        // (a table shown without the total that there was no time for is not one to keep either)
+        let cut = json!({"status": "ok", "cut_short": [{"what": "totals", "why": super::super::general::TIME_CAP}]});
+        for refused in [late, cut] {
+            let a = Answers::default();
+            let again = |a: &Answers| matches!(a.ask(&None, 1), Ask::Mine(_));
+            a.insert(&None, 1, Arc::new(refused.clone()));
+            assert!(!again(&a), "not at each read");
+            a.let_pass(REFUSED_FOR);
+            assert!(again(&a), "{refused}");
+            a.insert(&None, 1, Arc::new(refused.clone()));
+            a.let_pass(REFUSED_FOR);
+            assert!(!again(&a), "each try takes all the time there is");
+            a.let_pass(REFUSED_FOR);
+            assert!(again(&a));
+            // an answer is kept, and the refusals before it are forgotten
+            a.insert(&None, 1, Arc::new(json!({"status": "ok"})));
+            a.let_pass(REFUSED_FOR * 100);
+            assert!(!again(&a));
+            a.insert(&None, 1, Arc::new(refused));
+            a.let_pass(REFUSED_FOR);
+            assert!(again(&a));
+        }
     }
 
     #[test]

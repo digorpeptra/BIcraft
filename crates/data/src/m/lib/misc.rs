@@ -18,7 +18,7 @@ use crate::m::eval::{Interp, conforms, values_equal};
 use crate::m::lib::table::make;
 use crate::m::value::{
     Bin, Column, Kind, MError, MType, Native, Num, Packing, Record, Res, Value, err, expr_err, fatal,
-    unsupported,
+    missing_field, unsupported,
 };
 
 pub(crate) static FUNCS: &[Builtin] = &[
@@ -40,7 +40,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Record.FromTable", 1, 1, record_from_table),
     b("Value.Is", 2, 2, value_is),
     b("Value.As", 2, 2, value_as),
-    b("Value.ReplaceType", 2, 2, replace_type),
+    b("Value.ReplaceType", 2, 2, replace_type).with(Meta::First(&[1])),
     b("Value.Metadata", 1, 1, metadata).with(Meta::Whole),
     b("Value.RemoveMetadata", 1, 2, remove_metadata).with(Meta::Whole),
     b("Value.FromText", 1, 2, value_from_text),
@@ -86,7 +86,11 @@ fn first_arg(_: &mut Interp, a: &[Value]) -> Res<Value> {
 
 fn field(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let r = arg(a, 0).clone();
-    interp.field(&r, text(arg(a, 1))?, false)
+    let name = text(arg(a, 1))?;
+    match &r {
+        Value::Record(fields) if fields.index(name).is_none() => missing_field(name, &r.unwoven()),
+        _ => interp.field(&r, name, false),
+    }
 }
 
 fn field_or_default(_: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -108,7 +112,7 @@ fn field_names(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn field_values(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    Ok(Value::list(record(arg(a, 0))?.values.clone()))
+    Ok(Value::list(record(arg(a, 0))?.values.to_vec()))
 }
 
 fn field_count(_: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -152,7 +156,7 @@ fn remove_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
     if missing(arg(a, 2))? == 0.0
         && let Some(n) = drop.iter().find(|n| r.index(n).is_none())
     {
-        return expr_err(format!("The field '{n}' of the record wasn't found."));
+        return missing_field(n, &arg(a, 0).unwoven());
     }
     let f = fields_of(r)
         .into_iter()
@@ -172,7 +176,7 @@ fn rename_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
         match r.index(old).and_then(|i| f.get_mut(i)) {
             Some(slot) => slot.0 = new.into(),
             None if mode == 0.0 => {
-                return expr_err(format!("The field '{old}' of the record wasn't found."));
+                return missing_field(old, &arg(a, 0).unwoven());
             }
             None if mode == 2.0 => f.push((new.into(), Value::Null)),
             None => {}
@@ -190,7 +194,7 @@ fn select_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
             Some(v) => out.push((n, v.clone())),
             None if mode == 2.0 => out.push((n, Value::Null)),
             None if mode == 1.0 => {}
-            None => return expr_err(format!("The field '{n}' of the record wasn't found.")),
+            None => return missing_field(&n, &arg(a, 0).unwoven()),
         }
     }
     Ok(Value::Record(Rc::new(Record::new(out))))
@@ -209,7 +213,7 @@ fn transform_fields(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             Some(slot) => slot.1 = Value::store(interp.call_whole(&fun, vec![slot.1.clone()]))?,
             None if mode == 2.0 => f.push((n.into(), Value::Null)),
             None if mode == 1.0 => {}
-            None => return expr_err(format!("The field '{n}' of the record wasn't found.")),
+            None => return missing_field(n, &arg(a, 0).unwoven()),
         }
     }
     Ok(Value::Record(Rc::new(Record::new(f))))
@@ -289,10 +293,17 @@ fn value_as(_: &mut Interp, a: &[Value]) -> Res<Value> {
     }
 }
 
-/// `Value.ReplaceType`: for tables, the new type's columns rename and retype by position.
+/// `Value.ReplaceType`: for tables, the new type's columns rename and retype by position; a record keeps its
+/// type with it.
 pub(crate) fn replace_type(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let t = mtype(arg(a, 1))?;
+    let t = mtype(arg(a, 1).plain())?;
     match (arg(a, 0), &t.fields) {
+        // the type a function is given, with the documentation in its metadata, is what `Value.Type`
+        // answers; calling it is as before
+        (f @ Value::Function(_), _) if t.kind == Kind::Function => {
+            interp.describes = true;
+            Ok(f.clone().given(arg(a, 1).as_type_part().unwrap_or(t)))
+        }
         (Value::Table(tb), Some(f)) if t.kind == Kind::Table => {
             if f.len() != tb.columns.len() {
                 return expr_err("The number of columns in the type doesn't match the table.");
@@ -314,6 +325,15 @@ pub(crate) fn replace_type(interp: &mut Interp, a: &[Value]) -> Res<Value> {
                 }
                 v => Ok(v),
             }
+        }
+        // (a type of other fields than the record's is not given)
+        (Value::Record(r), Some(f)) if t.kind == Kind::Record => {
+            let same = f.len() == r.names.len() && f.iter().all(|(n, _)| r.index(n).is_some());
+            let mut r = Rc::clone(r);
+            if same {
+                Rc::make_mut(&mut r).ty = Some(Rc::new(t.clone()));
+            }
+            Ok(Value::Record(r))
         }
         (v, _) => Ok(v.clone()),
     }

@@ -21,9 +21,11 @@ use crate::{
     BLOCK, Col, Key, KeyPart, MORSEL, Packed, Plan, Scratch, Selection, configured_threads, exact::Grid,
     pool, too_small,
 };
+use bicraft_env::seams::Seam;
 
 /// Rows of a part, about: its table then takes half of a second-level cache.
-const PART_ROWS: usize = 1 << 13;
+const PART_ROWS: Seam =
+    Seam::new("scan::members::PART_ROWS", 1 << 13).among(&[1, 2, 4, 16, 64, 256, 1 << 13]);
 /// Most parts: the rows are written to as many places at a time.
 const MAX_PART_BITS: u32 = 10;
 /// Lanes, as a power of two.
@@ -157,6 +159,61 @@ impl Total for i128 {
     }
 }
 
+/// Numbers of which one is the least.
+trait Ordered: Copy + Send {
+    const LEAST: Self;
+    const MOST: Self;
+    fn below(self, other: Self) -> bool;
+}
+
+impl Ordered for i64 {
+    const LEAST: i64 = i64::MIN;
+    const MOST: i64 = i64::MAX;
+    #[inline(always)]
+    fn below(self, other: i64) -> bool {
+        self < other
+    }
+}
+
+/// (no NaN among them)
+impl Ordered for f64 {
+    const LEAST: f64 = f64::NEG_INFINITY;
+    const MOST: f64 = f64::INFINITY;
+    #[inline(always)]
+    fn below(self, other: f64) -> bool {
+        self < other
+    }
+}
+
+/// The least value of a pair, or the greatest where `GREATEST`.
+#[derive(Clone, Copy)]
+struct End<T, const GREATEST: bool>(T);
+
+impl<T: Ordered, const GREATEST: bool> Default for End<T, GREATEST> {
+    fn default() -> Self {
+        End(if GREATEST { T::LEAST } else { T::MOST })
+    }
+}
+
+impl<T: Ordered, const GREATEST: bool> Total for End<T, GREATEST> {
+    type Value = T;
+    #[inline(always)]
+    fn add(&mut self, x: T) {
+        let further = if GREATEST {
+            self.0.below(x)
+        } else {
+            x.below(self.0)
+        };
+        if further {
+            self.0 = x;
+        }
+    }
+    #[inline(always)]
+    fn value(self) -> T {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Slot<T> {
     total: T,
@@ -174,7 +231,7 @@ struct Table<T> {
 impl<T: Total> Table<T> {
     fn new() -> Table<T> {
         Table {
-            slots: vec![Slot::default(); 2 * PART_ROWS],
+            slots: vec![Slot::default(); 2 * PART_ROWS.get()],
             held: 0,
         }
     }
@@ -233,7 +290,7 @@ impl<T: Total> Table<T> {
 }
 
 /// Rows added between two looks at the room of a table.
-const STEP: usize = 1 << 12;
+const STEP: Seam = Seam::new("scan::members::STEP", 1 << 12);
 
 /// A task's rows, by part.
 type Routed = Vec<Vec<(u32, u32)>>;
@@ -251,7 +308,7 @@ impl<'s, 'a> Members<'s, 'a> {
         let members = Key::within(members, CODES_32)?;
         let cell = bits_for(cells.groups());
         let bits = cell.saturating_add(bits_for(members.groups())).max(LANE_BITS + 1);
-        let part = bits_for(kept / PART_ROWS)
+        let part = bits_for(kept / PART_ROWS.get())
             .clamp(LANE_BITS, MAX_PART_BITS)
             .min(bits - 1);
         (bits - part <= 32).then_some(Members {
@@ -280,10 +337,50 @@ impl<'s, 'a> Members<'s, 'a> {
         make: impl Fn() -> L + Sync,
         f: impl Fn(&mut L, usize, i64, u64) + Sync,
     ) -> Option<Vec<L>> {
+        self.of_whole::<i64, L>(values, make, f)
+    }
+
+    /// As [`Members::whole`], with the least value of each pair, or the greatest, in the place of its sum.
+    pub fn ends<L: Send>(
+        &self,
+        values: MemberValues<'_>,
+        greatest: bool,
+        make: impl Fn() -> L + Sync,
+        f: impl Fn(&mut L, usize, i64, u64) + Sync,
+    ) -> Option<Vec<L>> {
+        match greatest {
+            true => self.of_whole::<End<i64, true>, L>(values, make, f),
+            false => self.of_whole::<End<i64, false>, L>(values, make, f),
+        }
+    }
+
+    /// [`Members::ends`] of doubles, by the place of the row's data id or its code, a NaN where there is none.
+    pub fn real_ends<L: Send>(
+        &self,
+        col: Col<'_>,
+        values: &[f64],
+        greatest: bool,
+        make: impl Fn() -> L + Sync,
+        f: impl Fn(&mut L, usize, f64, u64) + Sync,
+    ) -> Option<Vec<L>> {
+        let routed = self.route(places_of(col), |_| true)?;
+        let of = |p: u32| values.get(p as usize).copied().filter(|x| !x.is_nan());
+        match greatest {
+            true => self.lanes_of::<End<f64, true>, L>(&routed, of, make, f),
+            false => self.lanes_of::<End<f64, false>, L>(&routed, of, make, f),
+        }
+    }
+
+    fn of_whole<T: Total<Value = i64>, L: Send>(
+        &self,
+        values: MemberValues<'_>,
+        make: impl Fn() -> L + Sync,
+        f: impl Fn(&mut L, usize, i64, u64) + Sync,
+    ) -> Option<Vec<L>> {
         match values {
             MemberValues::Rows => {
                 let routed = self.route(|_, _, _| None, |_| true)?;
-                self.lanes_of::<i64, L>(&routed, |_| Some(0), make, f)
+                self.lanes_of::<T, L>(&routed, |_| Some(0), make, f)
             }
             MemberValues::Affine {
                 col,
@@ -293,12 +390,12 @@ impl<'s, 'a> Members<'s, 'a> {
             } => {
                 let routed = self.route(ids_of(col), |id| id >= first)?;
                 let of = |id: u32| Some(base.wrapping_add(step.wrapping_mul(i64::from(id))));
-                self.lanes_of::<i64, L>(&routed, of, make, f)
+                self.lanes_of::<T, L>(&routed, of, make, f)
             }
             MemberValues::Whole { col, values } => {
                 let routed = self.route(places_of(col), |_| true)?;
                 let of = |p: u32| values.get(p as usize).copied().filter(|x| *x != NONE);
-                self.lanes_of::<i64, L>(&routed, of, make, f)
+                self.lanes_of::<T, L>(&routed, of, make, f)
             }
         }
     }
@@ -336,7 +433,7 @@ impl<'s, 'a> Members<'s, 'a> {
             return Some(Vec::new());
         }
         let by_member = Plan::new(&Selection::all(rows), &self.members);
-        let morsels = rows.div_ceil(MORSEL);
+        let morsels = rows.div_ceil(MORSEL.get());
         let tasks = match too_small(rows) {
             true => 1,
             false => configured_threads().saturating_mul(4).clamp(1, morsels.max(1)),
@@ -345,8 +442,8 @@ impl<'s, 'a> Members<'s, 'a> {
         let mix = self.mix;
         pool::map(tasks, |task| {
             let parts = 1usize << mix.part;
-            let first = task.saturating_mul(share).saturating_mul(MORSEL).min(rows);
-            let end = first.saturating_add(share.saturating_mul(MORSEL)).min(rows);
+            let first = task.saturating_mul(share).saturating_mul(MORSEL.get()).min(rows);
+            let end = first.saturating_add(share.saturating_mul(MORSEL.get())).min(rows);
             let room = match self.sel.filtered() {
                 true => 0,
                 false => (end - first) / parts + (end - first) / parts / 4,
@@ -354,6 +451,7 @@ impl<'s, 'a> Members<'s, 'a> {
             let mut out: Routed = (0..parts).map(|_| Vec::with_capacity(room)).collect();
             let (mut scr, mut other, mut values) = (Scratch::default(), Scratch::default(), Vec::new());
             for at in (first..end).step_by(BLOCK) {
+                pool::read(BLOCK);
                 let len = BLOCK.min(end - at);
                 scr.ok.clear();
                 scr.ok.resize(len, false);
@@ -398,7 +496,8 @@ impl<'s, 'a> Members<'s, 'a> {
             let mut table = Table::<T>::new();
             for part in l * each..(l + 1) * each {
                 for rows in routed.iter().filter_map(|t| t.get(part)) {
-                    for some in rows.chunks(STEP) {
+                    for some in rows.chunks(STEP.get()) {
+                        pool::read(STEP.get());
                         table.reserve(some.len());
                         for (key, v) in some {
                             if let Some(x) = of(*v) {
@@ -418,6 +517,111 @@ impl<'s, 'a> Members<'s, 'a> {
             true => Some((0..lanes).map(lane).collect()),
             false => pool::map(lanes, lane),
         }
+    }
+}
+
+/// The rows of `sel` by cell where no two of them have the same member (its column has a value for each row):
+/// a member is its row, met without being looked for.
+pub struct Alone<'s, 'a> {
+    sel: &'s Selection<'a>,
+    cells: Key<'a>,
+}
+
+impl<'s, 'a> Alone<'s, 'a> {
+    /// `None`: too many cells.
+    pub fn new(sel: &'s Selection<'a>, cells: Vec<KeyPart<'a>>) -> Option<Alone<'s, 'a>> {
+        Key::within(cells, CODES_32).map(|cells| Alone { sel, cells })
+    }
+
+    /// As [`Members::whole`], for shares of consecutive rows in place of the lanes and as many of them at most.
+    pub fn whole<L: Send>(
+        &self,
+        values: MemberValues<'_>,
+        make: impl Fn() -> L + Sync,
+        f: impl Fn(&mut L, usize, i64, u64) + Sync,
+    ) -> Option<Vec<L>> {
+        match values {
+            MemberValues::Rows => self.each(|_, _, _| None, make, |l, cell, _| f(l, cell, 0, 1)),
+            MemberValues::Affine {
+                col,
+                first,
+                base,
+                step,
+            } => self.each(ids_of(col), make, |l, cell, id| {
+                if id >= first {
+                    f(l, cell, base.wrapping_add(step.wrapping_mul(i64::from(id))), 1);
+                }
+            }),
+            MemberValues::Whole { col, values } => self.each(places_of(col), make, |l, cell, p| {
+                if let Some(x) = values.get(p as usize).filter(|x| **x != NONE) {
+                    f(l, cell, *x, 1);
+                }
+            }),
+        }
+    }
+
+    /// As [`Members::real`]: a member's value is its row's, nothing is added up.
+    pub fn real<L: Send>(
+        &self,
+        col: Col<'_>,
+        values: &[f64],
+        make: impl Fn() -> L + Sync,
+        f: impl Fn(&mut L, usize, f64, u64) + Sync,
+    ) -> Option<Vec<L>> {
+        self.each(places_of(col), make, |l, cell, p| {
+            if let Some(x) = values.get(p as usize).filter(|x| !x.is_nan()) {
+                f(l, cell, *x, 1);
+            }
+        })
+    }
+
+    /// `f(state, cell, what read gives)` of each selected row.
+    fn each<L: Send>(
+        &self,
+        read: impl Fn(usize, usize, &mut Vec<u32>) -> Option<()> + Sync,
+        make: impl Fn() -> L + Sync,
+        f: impl Fn(&mut L, usize, u32) + Sync,
+    ) -> Option<Vec<L>> {
+        let rows = self.sel.rows;
+        let by_cell = Plan::new(self.sel, &self.cells);
+        if by_cell.none {
+            return Some(Vec::new());
+        }
+        let tasks = match too_small(rows) {
+            true => 1,
+            false => Members::lanes(),
+        };
+        let share = rows
+            .div_ceil(MORSEL.get())
+            .div_ceil(tasks)
+            .max(1)
+            .saturating_mul(MORSEL.get());
+        pool::map(tasks, |task| {
+            let mut state = make();
+            let first = task.saturating_mul(share).min(rows);
+            let end = first.saturating_add(share).min(rows);
+            let (mut scr, mut values) = (Scratch::default(), Vec::new());
+            for at in (first..end).step_by(BLOCK) {
+                pool::read(BLOCK);
+                let len = BLOCK.min(end - at);
+                scr.ok.clear();
+                scr.ok.resize(len, false);
+                if by_cell.block(at, &mut scr.ok, &mut scr.preds) == 0 {
+                    continue;
+                }
+                by_cell.groups(at, len, &mut scr.keys, &mut scr.groups);
+                if read(at, len, &mut values).is_none() {
+                    values.clear();
+                    values.resize(len, 0);
+                }
+                for ((c, v), ok) in scr.groups.iter().zip(&values).zip(&scr.ok) {
+                    if *ok {
+                        f(&mut state, *c as usize, *v);
+                    }
+                }
+            }
+            state
+        })
     }
 }
 

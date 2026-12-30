@@ -1,0 +1,1 @@
+EVALUATE SELECTCOLUMNS(S, "t", SUBSTITUTE(S[Tag] & FORMAT(S[Weight], "0.0#"), "a", REPT("b", S[Qty])), "d", EDATE(S[Date], S[Qty]), "l", RELATED(P[Name]), "k", LOOKUPVALUE(P[Name], P[Id], S[Prod], "?"))

@@ -660,7 +660,7 @@ fn a_wide_window_holds_its_own_values_alone() {
     };
     // half the sum of 1100 numbers up to the row's
     let half = |k: i64| json!((k * 1_100 - 1_099 * 1_100 / 2) as f64 / 2.0);
-    assert_eq!(at("sum", 1_050), Value::Null, "holds the infinite value");
+    assert_eq!(at("sum", 1_050), json!("Infinity"), "holds the infinite value");
     for k in [1_101, 2_000, 2_599] {
         assert!(same(&at("sum", k), &half(k)), "{k}: {}", at("sum", k));
     }

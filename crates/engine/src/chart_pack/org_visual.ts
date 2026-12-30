@@ -8,8 +8,9 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine, ownFormatsOf, styleOptions } from "./base";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, outlineOptions, roleColumn, rowsOf, tipLine, ownFormatsOf, styleOptions } from "./base";
 import { Hit, Out, optNum, respelled, turnedInput } from "./kit";
+import { joinSpellings } from "./spellings";
 import { TextShown } from "./runtime/textsettings";
 import { MAX_TOGGLED, layoutOrg } from "./org";
 import { Pan } from "./pan";
@@ -76,7 +77,7 @@ export class Visual extends PackVisual implements IVisual {
     protected input(dv: any): any {
         this.cols = ["id", "parent", "label", "value", "image"].map((r) => roleColumn(dv, r));
         return {
-            rows: rowsOf(this.cols),
+            rows: joinSpellings(rowsOf(this.cols), [0], [1]),
             formats: formatsOf(this.cols),
             own: ownFormatsOf(this.cols),
             first: this.pan.at.first,
@@ -96,6 +97,7 @@ export class Visual extends PackVisual implements IVisual {
                 linkColor: objectValue(dv, "links", "color", ""),
                 linkWidth: objectValue(dv, "links", "width", NaN),
                 toggled: this.toggled(),
+                ...outlineOptions(dv),
             },
         };
     }
@@ -239,6 +241,6 @@ export class Visual extends PackVisual implements IVisual {
                 number("links", "width", L("Width"), objectValue(dv, "links", "width", minimal(k) ? 1 : 1.5), 0.5, 10),
             ]),
         ]);
-        return this.pane([nodes, tree, links]) as any;
+        return this.pane([nodes, tree, links], [this.outlineCard()]) as any;
     }
 }

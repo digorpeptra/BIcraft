@@ -15,11 +15,13 @@
 //!   cell whatever its members ([`Passing`]). The first is computed once for each member, the second
 //!   once for each cell, and each cell compares numbers over its bitmap of members.
 
+use bicraft_env::seams::Seam;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
+use bicraft_scan::pool::Once as _;
 
 use super::super::super::once::Bound;
 use super::super::super::{arg, compares, currency, need};
@@ -34,7 +36,7 @@ use super::{
 const WHOLE: u128 = 1 << 53;
 
 /// Members compared in a task.
-const TASK: usize = 1 << 16;
+const TASK: Seam = Seam::new("members::TASK", 1 << 16).of(64);
 
 /// `AVERAGEX`, over the members of a cell, of a sum of the rows of each.
 pub(super) struct Members {
@@ -244,7 +246,7 @@ impl Engine<'_, '_> {
         let counted = if self.col_table(c)? == t {
             // (a filter of several columns, or of rows, is not replaced whole)
             let alone = |f: &Filter| match &f.kind {
-                FKind::Code(_) | FKind::Codes(_) => true,
+                FKind::Code(_) | FKind::Codes(_) | FKind::Limits(_) => true,
                 _ => f.table != t,
             };
             if !level.fc.filters.iter().all(alone) {
@@ -297,7 +299,7 @@ impl Engine<'_, '_> {
 
     /// The column of `t` that tells the values of `c`, a column of another table: the key that reaches
     /// it, when each of its codes leads to a value of its own.
-    fn key_of_members(&mut self, c: ColId, t: TabId, fc: &FCtx) -> Done<Option<ColId>> {
+    pub(super) fn key_of_members(&mut self, c: ColId, t: TabId, fc: &FCtx) -> Done<Option<ColId>> {
         let l: Arc<Lut> = match self.group_lut(fc, t, c)? {
             Some(l) if !l.numbers_rows() && l.col != c => l,
             _ => return Ok(None),
@@ -315,7 +317,7 @@ impl Engine<'_, '_> {
         }
         self.tick(map.len())?;
         let mut met = vec![0u64; l.card.div_ceil(64).max(1)];
-        for to in map {
+        for to in map.iter() {
             let Some(w) = met.get_mut(*to as usize / 64) else {
                 return Ok(None);
             };
@@ -339,8 +341,10 @@ impl Engine<'_, '_> {
             return Ok(false);
         };
         self.tick(values.len())?;
-        let largest = values.iter().flatten().map(|v| v.unsigned_abs()).max();
-        Ok(u128::from(largest.unwrap_or(0)).saturating_mul(n as u128) < most)
+        // (kept with the column: it is asked for each question that adds it)
+        let of = || values.iter().flatten().map(|v| v.unsigned_abs()).max();
+        let largest = *d.derived.get().largest.once(|| of().unwrap_or(0));
+        Ok(u128::from(largest).saturating_mul(n as u128) < most)
     }
 
     /// The value of `m` in cell `i`.
@@ -351,7 +355,10 @@ impl Engine<'_, '_> {
         };
         Ok(match total {
             V::Blank => V::Blank,
-            V::Cur(x) => V::Cur(currency::div_round(i128::from(x), n as i128).ok_or(Halt::Leave)?),
+            v @ (V::Cur(_) | V::Large(_)) => {
+                V::amount_of(v.units().and_then(|x| currency::div_wide(x, n as i128)))
+                    .map_err(|_| Halt::Leave)?
+            }
             V::Num(x) => V::Num(x / n),
             _ => return Err(Halt::Leave),
         })
@@ -407,13 +414,16 @@ impl Engine<'_, '_> {
             *p = at.level.axes.get(*p).map(|(_, p)| *p).ok_or(Halt::Leave)?;
         }
         self.hold(&met.entry, cells)?;
-        if !matches!(&met.entry.acc, Acc::Distinct(_) | Acc::Sparse(_)) {
-            return Err(Halt::Leave);
-        }
-        let ids = match (&met.entry.acc, met.d.codes.col_packed()) {
-            (Acc::Distinct(s), Some(packed)) if s.ids => Some(packed.lut()),
-            (Acc::Distinct(s), None) if s.ids => return Err(Halt::Leave),
-            _ => None,
+        // (bitmaps and lists alike may tell the members by data id)
+        let by_id = match &met.entry.acc {
+            Acc::Distinct(s) => s.ids,
+            Acc::Sparse(s) => s.ids,
+            _ => return Err(Halt::Leave),
+        };
+        let ids = match by_id {
+            // (unpacked since or not)
+            true => Some(met.d.codes.as_packed().ok_or(Halt::Leave)?.lut()),
+            false => None,
         };
         let mut tests = Vec::with_capacity(sides.len());
         for (op, own, cell) in sides {
@@ -625,13 +635,13 @@ impl Engine<'_, '_> {
                     }
                     n
                 };
-                tasks(bits.len(), TASK / 64, |r| {
+                tasks(bits.len(), TASK.get() / 64, |r| {
                     of_words(r.start, bits.get(r).unwrap_or(&[]))
                 })
             }
             Acc::Sparse(s) => {
                 let codes = s.group(g);
-                tasks(codes.len(), TASK, |r| {
+                tasks(codes.len(), TASK.get(), |r| {
                     let codes = codes.get(r).unwrap_or(&[]);
                     codes.iter().filter(|c| passes(**c as usize)).count()
                 })

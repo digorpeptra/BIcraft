@@ -624,13 +624,14 @@ fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
                     held.append_texts(rows).unwrap();
                     assert_eq!(held.distinct().len(), distinct, "{}", col.name);
                 }
-                if matches!(col.values, crate::Values::Coded(_)) {
+                if matches!(col.values, crate::Values::Coded(_) | crate::Values::Indexed(_)) {
                     coded.insert(col.name.clone());
                 }
                 kinds.insert(match &col.values {
                     crate::Values::Cells(_) => "cells",
-                    crate::Values::Coded(_) => "coded",
+                    crate::Values::Coded(_) | crate::Values::Indexed(_) => "coded",
                     crate::Values::Texts(_) => "texts",
+                    crate::Values::Kept(_) => "kept",
                     crate::Values::Int { .. } => "int",
                     crate::Values::Decimal { .. } => "decimal",
                     crate::Values::Real { .. } => "real",
@@ -660,6 +661,160 @@ fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
     assert_eq!(
         coded.into_iter().collect::<Vec<_>>(),
         ["Day", "No", "Price", "Rate", "Shop", "Yes"]
+    );
+}
+
+/// Columns that may never be read come in few bytes from the threads that read them, and hold the rows they hold without
+/// that; numbers that no whole number of parts of one gives stay as they came.
+#[test]
+fn a_parquet_load_for_later_gives_the_same_rows_in_few_bytes() {
+    // (two ranges for each thread, each worth a piece of memory of its own unless they are very many)
+    let threads = crate::csvscan::threads();
+    let long = threads <= 8;
+    let count = threads.min(8) * 2 * 34_000;
+    let dir = TempDir::new("large-parquet-later");
+    let some = |i: usize, every: usize| !i.is_multiple_of(every);
+    let of = |i: usize, n: usize| (i.wrapping_mul(7_919)) % n;
+    let words =
+        std::array::from_fn::<String, 40, _>(|i| format!("w\u{f6}rd {}", i / 2 * 2)).map(|w| &*w.leak());
+    let note = |i: usize| match i % 1_000 {
+        7 => None,
+        8 => Some(String::new()),
+        _ => Some(format!("{i} not\u{e9} {}", "x".repeat(i % 150))),
+    };
+    let notes: Vec<Option<String>> = (0..count).map(note).collect();
+    // (as long, and met again on other pages)
+    let paths = std::array::from_fn::<String, 2_000, _>(|i| format!("/pag\u{e9}/{i}{}", "y".repeat(110)));
+    let doubles = |f: &dyn Fn(usize) -> f64| (0..count).map(|i| some(i, 13).then(|| f(i))).collect();
+    let bytes = PqFile::new()
+        .group_rows(count)
+        .page_rows(3_000)
+        .column(PqColumn::int64("Id", (0..count as i64).map(|i| Some(i * 31 - 9)).collect()).required())
+        .column(PqColumn::double(
+            "Cents",
+            doubles(&|i| of(i, 90_001) as f64 / 100.0 - 3.0),
+        ))
+        .column(PqColumn::double("Third", doubles(&|i| i as f64 / 3.0)))
+        .column(
+            PqColumn::int64(
+                "Price",
+                (0..count)
+                    .map(|i| some(i, 7).then_some(of(i, 70_000) as i64))
+                    .collect(),
+            )
+            .logical(Logical::Decimal {
+                scale: 2,
+                precision: 12,
+            }),
+        )
+        .column(
+            PqColumn::int32(
+                "Day",
+                (0..count)
+                    .map(|i| some(i, 11).then_some(of(i, 2_000) as i32))
+                    .collect(),
+            )
+            .logical(Logical::Date),
+        )
+        .column(
+            PqColumn::int64(
+                "Shop",
+                (0..count)
+                    .map(|i| some(i, 9).then_some(of(i, 20) as i64))
+                    .collect(),
+            )
+            .encoding(PqEncoding::Dictionary),
+        )
+        .column(PqColumn::int64("None", vec![None; count]))
+        .column(
+            PqColumn::text(
+                "Word",
+                (0..count)
+                    .map(|i| some(i, 5).then_some(words[of(i, 40)]))
+                    .collect(),
+            )
+            .encoding(PqEncoding::Dictionary),
+        )
+        // (a dictionary given up after a few rows, then pages longer than a buffer of its own needs)
+        .column(
+            PqColumn::text("Note", notes.iter().map(Option::as_deref).collect())
+                .encoding(PqEncoding::DictionaryFirst),
+        )
+        .column(
+            PqColumn::text(
+                "Path",
+                (0..count)
+                    .map(|i| some(i, 17).then_some(&*paths[of(i, 2_000)]))
+                    .collect(),
+            )
+            .encoding(PqEncoding::DictionaryFirst),
+        )
+        .column(PqColumn::boolean(
+            "Yes",
+            (0..count).map(|i| some(i, 3).then_some(of(i, 5) > 1)).collect(),
+        ))
+        .column(
+            PqColumn::int64(
+                "At",
+                (0..count)
+                    .map(|i| Some(1_600_000_000_000 + of(i, 9_999_991) as i64 * 1_000))
+                    .collect(),
+            )
+            .logical(Logical::Timestamp {
+                utc: false,
+                unit: Unit::Millis,
+            }),
+        )
+        .to_bytes();
+    let path = dir.join("later.parquet");
+    std::fs::write(&path, bytes).unwrap();
+    let path = path.to_string_lossy().replace('\\', "/");
+    let q = format!("let Source = Parquet.Document(File.Contents(\"{path}\")) in Source");
+    let load = |later: bool| {
+        let opts = SourceOptions {
+            file_roots: vec![dir.to_path_buf()],
+            limits: untimed(),
+            later,
+            ..SourceOptions::default()
+        };
+        let (mut all, mut kept) = (Vec::new(), std::collections::BTreeSet::new());
+        let mut sink = |chunk: crate::Chunk| -> Result<(), Error> {
+            for c in chunk.columns() {
+                if matches!(c.values, crate::Values::Kept(_)) {
+                    kept.insert(c.name.clone());
+                    // (a cell alone is the one of the rows)
+                    let all = c.values.clone().into_cells();
+                    let each: Vec<_> = (0..all.len()).map(|i| c.values.get(i).unwrap()).collect();
+                    assert_eq!(each, all, "{}", c.name);
+                }
+            }
+            all.push(chunk.into_table()?);
+            Ok(())
+        };
+        let read = load_m_chunks(&q, &opts, &mut sink).unwrap();
+        assert!(matches!(read, Chunked::Streamed { rows, .. } if rows == count));
+        (all, kept.into_iter().collect::<Vec<_>>())
+    };
+    let ((rows, none), (later, kept)) = (load(false), load(true));
+    assert_eq!(later.len(), rows.len());
+    for (later, rows) in later.iter().zip(&rows) {
+        for (got, want) in later.columns().iter().zip(rows.columns()) {
+            let unlike = (0..want.values.len()).find(|i| got.values.get(*i) != want.values.get(*i));
+            let at = unlike.map(|i| (i, &got.values[i], &want.values[i]));
+            assert_eq!(at, None, "{}, {} rows", want.name, want.values.len());
+        }
+    }
+    assert_eq!(later, rows);
+    assert!(none.is_empty());
+    // ("Third" as it came, by the thread that read it too)
+    if !long {
+        return;
+    }
+    assert_eq!(
+        kept,
+        [
+            "At", "Cents", "Day", "Id", "Note", "Path", "Price", "Shop", "Third", "Word", "Yes"
+        ]
     );
 }
 

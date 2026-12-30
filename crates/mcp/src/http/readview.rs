@@ -21,7 +21,10 @@
 //!   preview cache, so a result computed on the editor's unsaved state can never reach a reader.
 //!
 //! While `model.refresh` runs on the editor session, readers do not wait for its sources: they read
-//! the copy, the last good data, until the refresh is over.
+//! the copy, the last good data, until the refresh is over. Nor does a long question hold an editor's
+//! command and all who come after it: once the command has waited for a moment ([`super::rwgate::PATIENCE`]),
+//! the readers' questions that run give it the session and begin again on the copy
+//! ([`Way::Yielding`]), and those that come read the copy at once.
 //!
 //! Which file a reader reads: the one its own `file.open` named (private, per identity), else the
 //! file the workspace has open (its saved state). The view state of a browser page (slicers,
@@ -38,7 +41,7 @@ use bicraft_engine::Session;
 use serde_json::Value;
 
 use super::ops::Reopen;
-use super::rwgate::{ReadGuard, Refused, SessionLock, WriteGuard};
+use super::rwgate::{GiveWay, ReadGuard, Refused, SessionLock, WriteGuard};
 use super::{Queued, SERVER_FAULT, State, WorkspaceError};
 
 /// A copy unused for this long is dropped.
@@ -65,7 +68,7 @@ pub(super) struct Revision {
 }
 
 /// The file a session has open and the revision it read.
-pub(super) type Seen = Mutex<Option<(String, Revision)>>;
+pub(super) type Seen = Mutex<Option<(Reopen, Revision)>>;
 
 /// The key of a file a session reads ([`Reopen::key`]).
 type Key = (String, Option<String>, Option<String>);
@@ -178,32 +181,28 @@ impl Views {
     /// Records the file `session` has open as read now (`refresh`: just opened or reopened; else
     /// only when it is another file than the one recorded).
     pub(super) fn note(&self, seen: &Seen, session: &Session, refresh: bool) {
-        let path = Reopen::of(session).map(|r| r.path().to_string());
+        let open = Reopen::of(session);
         let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-        match path {
-            None => *seen = None,
-            Some(p) => {
-                if refresh || seen.as_ref().is_none_or(|(q, _)| *q != p) {
-                    let rev = self.file_rev(&p);
-                    *seen = Some((p, rev));
-                }
-            }
-        }
+        *seen = open.map(|o| {
+            let known = seen.as_ref().filter(|(q, _)| !refresh && q.path() == o.path());
+            let rev = known.map_or_else(|| self.file_rev(o.path()), |(_, rev)| *rev);
+            (o, rev)
+        });
     }
 
     /// `session` saved its file: a new revision of it, which `session` has read.
     pub(super) fn saved(&self, seen: &Seen, session: &Session) {
-        let Some(p) = Reopen::of(session).map(|r| r.path().to_string()) else {
+        let Some(open) = Reopen::of(session) else {
             *seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         };
-        let mut rev = self.wrote(&p, |r| r.file = r.file.saturating_add(1));
+        let mut rev = self.wrote(open.path(), |r| r.file = r.file.saturating_add(1));
         let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
         // (it wrote none of the rows another session refreshed)
-        if let Some((_, read)) = seen.as_ref().filter(|(q, _)| *q == p) {
+        if let Some((_, read)) = seen.as_ref().filter(|(q, _)| q.path() == open.path()) {
             rev.rows = read.rows;
         }
-        *seen = Some((p, rev));
+        *seen = Some((open, rev));
     }
 
     /// `session` refreshed or removed the rows its project keeps: those it has read.
@@ -213,7 +212,7 @@ impl Views {
         };
         let rev = self.wrote(&p, |r| r.rows = r.rows.saturating_add(1));
         let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, read)) = seen.as_mut().filter(|(q, _)| *q == p) {
+        if let Some((_, read)) = seen.as_mut().filter(|(q, _)| q.path() == p) {
             read.rows = rev.rows;
         }
     }
@@ -225,7 +224,7 @@ impl Views {
         };
         let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
         seen.as_ref()
-            .is_some_and(|(p, read)| *p == open.path() && *read != self.file_rev(p))
+            .is_some_and(|(p, read)| p.path() == open.path() && *read != self.file_rev(p.path()))
     }
 
     /// A save by `session` over its file would overwrite a revision it never read (another
@@ -234,7 +233,7 @@ impl Views {
         let p = Reopen::of(session)?.path().to_string();
         let (q, read) = seen.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
         let (current, read) = (self.file_rev(&p).file, read.file);
-        (q == p && read != current).then(|| {
+        (q.path() == p && read != current).then(|| {
             crate::tools::ToolResult::error_with(serde_json::json!({
                 "error": format!(
                     "file conflict: {p} was saved by another session (file revision {current}) since \
@@ -358,6 +357,20 @@ pub(super) enum Target {
     File(Reopen),
 }
 
+/// How a read takes the session it reads.
+#[derive(Clone, Copy)]
+pub(super) enum Way<'a> {
+    /// Beside the others.
+    Shared,
+    /// Beside the others, and it can begin again: the flag is raised when a command waits for it. It is
+    /// then to stop, and be asked again [`Way::Aside`].
+    Yielding(&'a GiveWay),
+    /// On the copy of the saved file, whatever the editor session does.
+    Aside,
+    /// Alone (a read with an explicit `cache_abf`).
+    Alone,
+}
+
 /// Which session served a read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Served {
@@ -425,7 +438,7 @@ impl State {
             .session
             .read_within(Some(READ_WAIT), Some(&self.metrics.readers_waiting))
             .map_err(|why| refused(why, "the workspace is busy with a tool call; try again"))?;
-        let _reading = super::ops::Active::enter(&self.metrics.reads);
+        let _reading = self.metrics.reading();
         workspace.last_used.store(self.now_ms(), Ordering::SeqCst);
         let r = f(&session);
         workspace.last_used.store(self.now_ms(), Ordering::SeqCst);
@@ -448,7 +461,7 @@ impl State {
             .session
             .read_within(Some(READ_WAIT), Some(&self.metrics.readers_waiting))
             .map_err(|why| refused(why, "this view is busy with a command; try again"))?;
-        let _reading = super::ops::Active::enter(&self.metrics.reads);
+        let _reading = self.metrics.reading();
         doc.last_used.store(self.now_ms(), Ordering::SeqCst);
         let r = f(&session);
         doc.last_used.store(self.now_ms(), Ordering::SeqCst);
@@ -477,16 +490,16 @@ impl State {
 
     /// Runs `f` on the session that shows `target`'s saved state to a reader (see the module
     /// docs), and says which one it was. `f` gets the session shared (its read side: other reads
-    /// run beside it), or alone when `exclusive` (a call that must run alone, e.g. a read with an
-    /// explicit `cache_abf`).
+    /// run beside it), or alone when `way` says so.
     pub(super) fn with_read_view<R>(
         &self,
         id: &str,
         dir: &Path,
         target: &Target,
-        exclusive: bool,
+        way: Way<'_>,
         f: impl FnOnce(ViewSession<'_>, &Served) -> R,
     ) -> Result<(R, Served), ViewError> {
+        let exclusive = matches!(way, Way::Alone);
         let views = self.views(id);
         let now = self.now_ms();
         views.drop_idle_copies(now);
@@ -497,10 +510,10 @@ impl State {
             let workspace = self.checkout(id, dir).map_err(workspace_error)?;
             let _queued = Queued(&workspace.pending);
             self.reopen_first(id, &workspace)?;
-            let entered = hold(&workspace, exclusive, &self.metrics.readers_waiting)?;
+            let entered = hold(&workspace, way, &self.metrics.readers_waiting)?;
             let mut guard = match entered {
                 Entered::Session(g) => g,
-                Entered::Refreshing(open) => {
+                Entered::Taken(open) => {
                     let spec = match target {
                         Target::Follow => open,
                         Target::File(spec) => spec.clone(),
@@ -528,7 +541,7 @@ impl State {
                 }
                 workspace.last_used.store(self.now_ms(), Ordering::SeqCst);
                 let served = Served::Editor;
-                let _reading = (!exclusive).then(|| super::ops::Active::enter(&self.metrics.reads));
+                let _reading = (!exclusive).then(|| self.metrics.reading());
                 let r = f.take().map(|f| f(guard.view(), &served));
                 return r
                     .map(|r| (r, served))
@@ -590,7 +603,7 @@ impl State {
         };
         copy.last_used.store(self.now_ms(), Ordering::SeqCst);
         let served = Served::Copy;
-        let _reading = (!exclusive).then(|| super::ops::Active::enter(&self.metrics.reads));
+        let _reading = (!exclusive).then(|| self.metrics.reading());
         let unloaded = || ViewError::Failed("the saved file could not be loaded".into());
         let r = match &mut guard {
             HeldCopy::Read(g) => f(ViewSession::Shared(g.as_ref().ok_or_else(unloaded)?), &served),
@@ -780,39 +793,56 @@ impl State {
 /// What a read of the editor session got.
 enum Entered<'a> {
     Session(Held<'a>),
-    /// A refresh runs on it, over this file.
-    Refreshing(Reopen),
+    /// A command has it or wants it, over this file, and the read had better not wait.
+    Taken(Reopen),
 }
 
-/// The editor session of `workspace` for a read, within [`READ_WAIT`]; at once the file it
-/// refreshes while a refresh runs, one that starts during the wait included. A read keeps its
-/// place in line all along, counted in `waiting`.
+/// The editor session of `workspace` for a read, within [`READ_WAIT`]; at once the file it has open
+/// while a refresh runs, or while a command waits behind a long read, those that start during the wait
+/// included. A read keeps its place in line all along, counted in `waiting`.
 fn hold<'a>(
     workspace: &'a super::Workspace,
-    exclusive: bool,
+    way: Way<'_>,
     waiting: &AtomicUsize,
 ) -> Result<Entered<'a>, ViewError> {
     const BUSY: &str = "the workspace is busy with a tool call; try again";
     let since = Instant::now();
-    let refreshing = || {
-        let open = workspace.refreshing.lock().unwrap_or_else(|e| e.into_inner());
-        open.clone()
+    let gives_way = match way {
+        Way::Yielding(flag) => Some(flag),
+        _ => None,
+    };
+    let taken = || {
+        let refreshed = workspace.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(open) = refreshed.as_ref() {
+            return Some(open.clone());
+        }
+        drop(refreshed);
+        if !matches!(way, Way::Aside) && !workspace.session.held_back() {
+            return None;
+        }
+        // (`None`: nothing saved to read instead)
+        let seen = workspace.file_seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.as_ref().map(|(open, _)| open.clone())
     };
     loop {
-        if let Some(open) = refreshing() {
-            return Ok(Entered::Refreshing(open));
+        if let Some(open) = taken() {
+            return Ok(Entered::Taken(open));
         }
         let left = READ_WAIT.saturating_sub(since.elapsed());
-        if exclusive {
+        if matches!(way, Way::Alone) {
             let wait = left.min(REFRESH_POLL);
             if let Some(g) = workspace.session.write_within(Some(wait)) {
                 return Ok(Entered::Session(Held::Write(g)));
             }
         } else {
-            let stop = || refreshing().is_some();
-            match workspace.session.read_unless(Some(left), Some(waiting), &stop) {
+            let stop = || taken().is_some();
+            let gives_way = gives_way.cloned();
+            match workspace
+                .session
+                .read_unless(Some(left), Some(waiting), &stop, gives_way)
+            {
                 Ok(g) => return Ok(Entered::Session(Held::Read(g))),
-                // the refresh may be over already: looked at again
+                // the command may be over already: looked at again
                 Err(Refused::Stopped) => {}
                 Err(why) => return Err(refused(why, BUSY)),
             }

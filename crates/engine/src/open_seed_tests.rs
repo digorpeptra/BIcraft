@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use bicraft_scan::pool::Once as _;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -16,18 +17,34 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
 const QUERY: &str =
     "EVALUATE ROW(\"s\", SUM(Sales[Amount]), \"n\", COUNTROWS(Sales), \"c\", DISTINCTCOUNT(Sales[Color]))";
 
-/// A PBIX with one 300-row table, saved at `path`.
+/// A PBIX with one table of `rows` rows, saved at `path`.
 fn build(path: &Path, rows: usize) {
+    build_with(path, rows, 0);
+}
+
+/// [`build`], with a text of its own of `letters` letters on each row, which hardly compresses.
+fn build_with(path: &Path, rows: usize, letters: usize) {
     let mut s = Session::new();
     run(&mut s, "model.new", json!({"name": "Seed"}));
     let data: Vec<String> = (0..rows)
-        .map(|i| format!("{{{i}, \"{}\", {}}}", ["red", "green", "blue"][i % 3], i * 2))
+        .map(|i| {
+            let color = ["red", "green", "blue"][i % 3];
+            let mut x = i as u64 + 1;
+            let mut letter = || {
+                x = x
+                    .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                    .wrapping_add(0x1405_7B7E_F767_814F);
+                char::from(b'a' + (x >> 33) as u8 % 26)
+            };
+            let note: String = (0..letters).map(|_| letter()).collect();
+            format!("{{{i}, \"{color}\", {}, \"{note}\"}}", i * 2)
+        })
         .collect();
     run(
         &mut s,
         "table.import",
         json!({"name": "Sales", "m": format!(
-            "let Source = #table(type table [Id = Int64.Type, Color = text, Amount = Int64.Type], {{{}}}) in Source",
+            "let Source = #table(type table [Id = Int64.Type, Color = text, Amount = Int64.Type, Note = text], {{{}}}) in Source",
             data.join(", ")
         )}),
     );
@@ -157,17 +174,22 @@ fn many_blocks() -> Vec<u8> {
         let dir = TempDir::new("open-ranged-file");
         let path = dir.join("first.pbix");
         build(&path, 60_000);
-        let mut package = bicraft_opc::Package::open(&path).unwrap();
-        let part = package.get("DataModel").unwrap().data.clone();
-        let abf = bicraft_xpress9::decompress_datamodel(&part, super::MAX_BACKUP_BYTES).unwrap();
-        let mut like = bicraft_xpress9::inspect_datamodel(&part).unwrap();
-        like.chunks[0].uncompressed_size = 64 << 10;
-        like.chunks.push(like.chunks[0].clone());
-        let part = bicraft_xpress9::compress_datamodel(&abf, Some(&like)).unwrap();
-        package.put("DataModel", part, true);
-        package.to_bytes().unwrap()
+        in_small_chunks(&path)
     };
-    FILE.get_or_init(make).clone()
+    FILE.once(make).clone()
+}
+
+/// The PBIX at `path`, its `DataModel` in chunks of 64 KiB.
+pub(super) fn in_small_chunks(path: &Path) -> Vec<u8> {
+    let mut package = bicraft_opc::Package::open(path).unwrap();
+    let part = package.get("DataModel").unwrap().data.clone();
+    let abf = bicraft_xpress9::decompress_datamodel(&part, super::MAX_BACKUP_BYTES).unwrap();
+    let mut like = bicraft_xpress9::inspect_datamodel(&part).unwrap();
+    like.chunks[0].uncompressed_size = 64 << 10;
+    like.chunks.push(like.chunks[0].clone());
+    let part = bicraft_xpress9::compress_datamodel(&abf, Some(&like)).unwrap();
+    package.put("DataModel", part, true);
+    package.to_bytes().unwrap()
 }
 
 /// Damage in what opening reads is said in the same words whichever way the part is read; damage
@@ -219,7 +241,7 @@ fn a_damaged_part_is_an_error_read_by_ranges() {
     );
 }
 
-/// Damage anywhere in a part left in its file is an error of every question, those that do not read the
+/// Damage anywhere in a part left in its file, whose blocks do not say that they are right, is an error of every question, those that do not read the
 /// damaged bytes too, the first and the next ones: their columns are scanned while the part is
 /// checked, and nothing made of them is given or kept.
 #[test]
@@ -259,6 +281,53 @@ fn no_answer_leaves_a_file_damaged_elsewhere() {
         }
     }
     assert!(opened > 3, "{opened} files opened");
+}
+
+/// A file as BIcraft saves it answers before the whole of it was checked: damaged anywhere, it gives the sound file's
+/// value or an error, the first time and the next ones.
+#[test]
+fn a_damaged_file_that_answers_first_gives_no_other_value() {
+    let dir = TempDir::new("open-first-bad");
+    let path = dir.join("sound.pbix");
+    // (several blocks of 2 MiB: opening the file reads the first and the last, a question others)
+    build_with(&path, 60_000, 160);
+    let sound = bicraft_opc::Package::open(&path).unwrap();
+    let part = sound.get("DataModel").unwrap().data.clone();
+    let ask = |path: &Path| {
+        super::set_ranged_min(0);
+        let mut s = Session::new();
+        let open = s.execute("file.open", &json!({"path": path}));
+        super::set_ranged_min(super::RANGED_FROM);
+        // (the texts are in the blocks between, which the other question does not read)
+        let texts = "EVALUATE ROW(\"n\", MAX(Sales[Note]))";
+        let mut one = |q: &str| s.execute("dax.evaluate", &json!({"query": q})).map(|v| row(&v));
+        open.map(|_| [QUERY, texts, QUERY, texts].map(&mut one))
+    };
+    let right = ask(&path).unwrap().map(Result::unwrap);
+    let (mut refused, mut answered) = (0, 0);
+    for i in 1..24 {
+        let mut package = sound.clone();
+        let mut data = part.clone();
+        // (one byte: the package's own CRC-32 is that of the sound part)
+        data[part.len() * i / 24] ^= 0x04;
+        package.put("DataModel", part.clone(), true);
+        let mut file = package.to_bytes().unwrap();
+        let at = file.windows(200).position(|w| w == &part[..200]).unwrap();
+        file[at..at + part.len()].copy_from_slice(&data);
+        let bad = dir.join(format!("bad-{i}.pbix"));
+        std::fs::write(&bad, file).unwrap();
+        // (or the file is not opened)
+        for (said, right) in ask(&bad).into_iter().flatten().zip(&right) {
+            match said {
+                Ok(value) => {
+                    assert_eq!(value, *right, "damage {i}");
+                    answered += 1;
+                }
+                Err(_) => refused += 1,
+            }
+        }
+    }
+    assert!(refused > 0 && answered > 0, "{refused} {answered}");
 }
 
 /// A large `DataModel` left in its file: saved to the same file, it is read where it now is; the

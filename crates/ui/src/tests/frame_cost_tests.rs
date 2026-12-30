@@ -36,6 +36,9 @@ use crate::app::{Tab, Then};
 use crate::formula::Kind;
 use crate::offscreen::Raster;
 
+#[path = "gesture_speed.rs"]
+mod gesture_speed_ui_tests;
+
 /// The window, in points (one pixel a point).
 const SIZE: Vec2 = vec2(1600.0, 960.0);
 /// Rows of the reports.
@@ -90,7 +93,14 @@ impl Window {
         let mut app = App::new("en-US", shell_of(make));
         app.tab = Tab::Report;
         app.open_path(Path::new("frames.pbip"));
-        let mut w = Window {
+        let mut w = Window::of(app);
+        w.until("the page with its data", |a| drawn(a, a.active_page()));
+        w
+    }
+
+    /// `app` before its first frame.
+    fn of(app: App) -> Window {
+        Window {
             app,
             ctx: egui::Context::default(),
             raster: Raster::default(),
@@ -98,9 +108,7 @@ impl Window {
             skip: 0.0,
             events: Vec::new(),
             out: egui::FullOutput::default(),
-        };
-        w.until("the page with its data", |a| drawn(a, a.active_page()));
-        w
+        }
     }
 
     fn frame(&mut self) -> Cost {
@@ -433,8 +441,13 @@ fn over_the_page(w: &mut Window, k: usize) {
 }
 
 /// `s` with an empty report given `n` visuals on its first page, side by side.
-fn page_of(n: usize, mut s: Session) -> Session {
-    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+fn page_of(n: usize, s: Session) -> Session {
+    visuals_on(s, 0, n)
+}
+
+/// `s` given `n` visuals on its page `page`, side by side.
+fn visuals_on(mut s: Session, page: usize, n: usize) -> Session {
+    let page = s.report.as_ref().unwrap().pages[page].name.clone();
     let has_data = s.execute("measure.get", &json!({"name": "Total"})).is_ok();
     let columns = (n as f64).sqrt().ceil() as i64;
     let rows = (n as i64 + columns - 1) / columns;

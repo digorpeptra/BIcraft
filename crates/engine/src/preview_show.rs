@@ -97,7 +97,7 @@ pub(super) fn add_items_with_no_data(
         }
     }
     let names: Vec<String> = tables.iter().map(|(t, _)| t.clone()).collect();
-    let (masks, _) = general::masks(ctx, filters, &names).map_err(Fail::reason)?;
+    let masks = general::masks(ctx, filters, &names).map_err(Fail::reason)?;
     // each table's combinations, then every combination across the tables
     let mut combos: Vec<Vec<(usize, Out)>> = vec![Vec::new()];
     for (t, cols) in &tables {
@@ -389,6 +389,7 @@ pub(super) fn apply_show_value_as(
     let (rows_g, cols_g) = (role_groups("Rows"), role_groups("Columns"));
     // the totals of each part, every one evaluated before a value is divided
     let mut cache: HashMap<Vec<usize>, Rc<HashMap<String, Vec<Out>>>> = HashMap::new();
+    let wider = super::wider::kept(ctx, v, is_group);
     let mut scoped = |kept: &[usize]| -> Result<Vec<Scoped>, Fail> {
         let mut out = Vec::with_capacity(targets.len());
         for t in &targets {
@@ -428,6 +429,9 @@ pub(super) fn apply_show_value_as(
     let on_levels = subtotal_levels
         .iter()
         .map(|(r, c)| {
+            if let Some(kept) = &wider {
+                return scoped(kept);
+            }
             let kept: Vec<usize> = rows_g
                 .iter()
                 .take(*r)

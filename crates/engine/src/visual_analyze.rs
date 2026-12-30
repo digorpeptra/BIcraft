@@ -907,6 +907,7 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         "pairs": pairs,
         "estimate": "BIcraft's own ranking of the model's fields (docs/analyze-point.md), not Power BI's result",
     });
+    say_unread_filters(&mut out, s, report, page, v);
     if let (Some((prev, before)), Some(o)) = (ctx.previous.clone(), out.as_object_mut()) {
         let delta = current - before;
         o.insert(
@@ -1432,7 +1433,7 @@ pub(crate) fn visual_explain_anomaly(s: &Session, p: &Value) -> Result<Value, St
         .take(usize::try_from(top).unwrap_or(usize::MAX))
         .map(|x| x.row)
         .collect();
-    Ok(json!({
+    let mut out = json!({
         "page": page.name,
         "visual": v.name,
         "compare": "expected",
@@ -1444,7 +1445,16 @@ pub(crate) fn visual_explain_anomaly(s: &Session, p: &Value) -> Result<Value, St
         "considered": considered,
         "skipped": skipped,
         "estimate": ESTIMATE,
-    }))
+    });
+    say_unread_filters(&mut out, s, report, page, v);
+    Ok(out)
+}
+
+/// Says in `out`, the answer about visual `v`, that its figures leave out a filter that could not be read.
+fn say_unread_filters(out: &mut Value, s: &Session, report: &Report, page: &Page, v: &Visual) {
+    if let Some(why) = crate::preview::unread_filters(s, report, page, v) {
+        out["warnings"] = json!([format!("some filters were not applied: {why}")]);
+    }
 }
 
 /// How the explanations are labelled wherever they are shown.

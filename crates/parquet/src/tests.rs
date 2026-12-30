@@ -543,14 +543,17 @@ fn ranges_of_rows_decode_to_the_rows_of_the_column() {
         .column(all.encoding(E::Dictionary))
         .to_bytes();
     files.push(("few".into(), few));
-    let tag: crate::Tag = |t| t.iter().fold(7, |h, b| h * 31 % 65_521 + u32::from(*b));
-    let (mut coded, mut paged) = (0, 0);
+    let mark: crate::Marks = |t| {
+        let of = t.iter().fold(7, |h, b| h * 31 % 65_521 + u32::from(*b));
+        1 << (of % 8)
+    };
+    let (mut coded, mut paged, mut kept, mut apart) = (0, 0, 0, 0);
     for (name, f) in &files {
         let caps = Caps::default();
         let mut r = crate::Reader::open(&f[..], &caps).unwrap();
-        let tagged = below(4) > 0;
-        if tagged {
-            r.tag_texts(tag);
+        let (marked, several) = (below(4) > 0, below(2) > 0);
+        if marked {
+            r.mark_texts(mark, several);
         }
         for (i, rows) in r.groups().to_vec().into_iter().enumerate() {
             let mut budget = crate::Budget::new(caps.max_value_bytes, caps.max_value_total);
@@ -571,14 +574,32 @@ fn ranges_of_rows_decode_to_the_rows_of_the_column() {
                         .read_piece(&mut &f[..], c, w[0]..w[1], may, &mut budget)
                         .unwrap();
                     assert_eq!(got.to_values(), want[w[0]..w[1]], "{name} rows {w:?}");
-                    if let crate::ColumnValues::Text(crate::TextValues::Pages { ends, tags, .. }) = &got {
+                    if let crate::ColumnValues::Text(crate::TextValues::Pages { parts, .. }) = &got {
                         let texts = want[w[0]..w[1]].iter().filter_map(|v| match v {
-                            crate::Value::Text(t) => Some(tag(t.as_bytes())),
+                            crate::Value::Text(t) => Some(mark(t.as_bytes())),
                             _ => None,
                         });
-                        assert!(tagged && ends.len() == tags.len());
-                        assert_eq!(*tags, texts.collect::<Vec<_>>(), "{name} rows {w:?}");
+                        let some: Vec<u8> = texts.collect();
+                        let held = parts.iter().map(|p| p.ends.len()).sum::<usize>();
+                        assert!(marked && held == some.len(), "{name} rows {w:?}");
+                        assert!(several || parts.len() == 1, "{name} rows {w:?}");
+                        let mut some = some.iter();
+                        for p in parts {
+                            // (and those of rows left out, maybe)
+                            let own = some.by_ref().take(p.ends.len());
+                            assert!(
+                                own.fold(true, |all, m| all & (p.marks & m == *m)),
+                                "{name} rows {w:?}"
+                            );
+                            assert!(
+                                std::str::from_utf8(&p.bytes).is_ok(),
+                                "{name}: bytes that are no text's"
+                            );
+                            // (a page that is the rows' buffer, its levels before them)
+                            kept += usize::from(p.start > 0);
+                        }
                         paged += 1;
+                        apart += usize::from(parts.len() > 1);
                     }
                     if let crate::ColumnValues::Coded { codes, .. } = &got {
                         // in the order the rows first have them
@@ -594,7 +615,10 @@ fn ranges_of_rows_decode_to_the_rows_of_the_column() {
             }
         }
     }
-    assert!(coded > 5 && paged > 5, "{coded} {paged}");
+    assert!(
+        coded > 5 && paged > 5 && kept > 1 && apart > 5,
+        "{coded} {paged} {kept} {apart}"
+    );
 }
 
 /// Texts in pages with blanks, without, and of blanks alone, given by a dictionary, by one that is
@@ -856,7 +880,8 @@ fn a_column_given_by_its_codes_holds_the_same_rows() {
             ty,
             conv,
         };
-        let len = 1 + next(12);
+        let most = [12, 200][next(2)];
+        let len = 1 + next(most);
         let value = |i: usize| (i as i64 * 7919) % 1000 - 300;
         let entries = match phys {
             PhysType::Int32 => Phys::I32((0..len).map(|i| value(i) as i32).collect()),
@@ -876,7 +901,7 @@ fn a_column_given_by_its_codes_holds_the_same_rows() {
             let nn = levels
                 .as_ref()
                 .map_or(n, |l| l.iter().filter(|x| **x == 1).count());
-            let w = 4;
+            let w = 8;
             let page = if next(12) == 0 {
                 let values = (0..nn).map(|_| value(next(40)));
                 let bytes = match phys {
@@ -929,7 +954,7 @@ fn a_column_given_by_its_codes_holds_the_same_rows() {
                 most = most.max(*code);
             }
             assert!(entries.rows() >= most as usize && entries.nulls() == 0);
-            assert!(len * 32 <= rows);
+            assert!(len * crate::typed::ROWS_PER_ENTRY <= rows);
             coded += 1;
         } else {
             plain += 1;

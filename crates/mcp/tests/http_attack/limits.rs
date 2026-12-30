@@ -242,7 +242,7 @@ fn a_full_workspace_still_saves() {
 fn endless(a: SocketAddr) {
     let slow = |n: usize| {
         format!(
-            "SUMX(GENERATESERIES(1, 3000), VAR a = [Value] RETURN SUMX(GENERATESERIES(1, 3000), a + [Value] + {n}))"
+            "SUMX(GENERATESERIES(1, 100000), VAR a = [Value] RETURN SUMX(GENERATESERIES(1, 100000), MOD(a * [Value], 7) + {n}))"
         )
     };
     run(a, "", "project.new", json!({"dir": "p", "name": "Slow"}));

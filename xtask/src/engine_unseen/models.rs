@@ -1,4 +1,4 @@
-//! The models of the unseen-data bench (docs/benchmarks.md, "Data nobody tuned for"): fourteen
+//! The models of the unseen-data bench (docs/benchmarks.md, "Data nobody tuned for"): seventeen
 //! kinds of business data, each drawn from a seed. The seed draws the names, the order of the
 //! rows, how many distinct values a column has, its blanks, its numbers, texts and dates, the
 //! sizes of the tables and what their keys look like; the kind says how the tables are related.
@@ -11,6 +11,7 @@
 //!
 //! Role: create table (test)
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bicraft_locale::calendar;
 use serde_json::{Value, json};
 
-use super::asks::{Crossed, Days, Field, Num, Other, Reach, Tree, View};
+use super::asks::{Crossed, Days, Field, Num, Other, Reach, Role, Tree, View};
 
 /// The mixing step of splitmix64.
 pub fn mix(x: u64) -> u64 {
@@ -100,6 +101,18 @@ pub enum Codes {
     Over(usize, u64),
     /// A value that goes with another column's.
     With(usize),
+    /// One value in so many, any of these: a dimension most of whose members have no facts.
+    Sparse(u64),
+    /// Any value of the range another column's code has among so many: a reading beside what it measures.
+    Within(usize, u64),
+}
+
+/// A stretch of a column's codes that nearly no row has, in rows that grow in number with the codes:
+/// the first of them, and how many.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hole {
+    pub from: u64,
+    pub len: u64,
 }
 
 /// How a text is made from its number.
@@ -113,6 +126,12 @@ pub enum Style {
     Twins,
     /// 32 hexadecimal digits.
     Hex,
+    /// Some forty characters, unlike in the middle alone: the name of a file.
+    Middle,
+    /// An address of mail, at one of [`DOMAINS`] domains.
+    Mail,
+    /// A reference in three parts between marks, the second one of [`LANES`]: `BK/017/00001234`.
+    Marked,
 }
 
 /// The value of a code.
@@ -189,6 +208,12 @@ pub struct Column {
     pub words: Words,
     /// Blank rows, in thousandths.
     pub blanks: u64,
+    /// The blanks go with this column's value: all the rows of one, some of another, none of a third.
+    pub blanks_by: Option<usize>,
+    /// The rows grow in number with the codes, but for a hole.
+    pub grows: Option<Hole>,
+    /// One row in so many has this number, far from all the others: a mark for what is not known.
+    pub odd: Option<(u64, &'static str)>,
     salt: u64,
 }
 
@@ -222,6 +247,9 @@ pub struct Model {
     pub calendar: Option<usize>,
     /// (table, name, expression).
     pub measures: Vec<(usize, String, String)>,
+    /// The columns whose rare marks say a row of facts is not to be counted: the measures leave out
+    /// the rows that have one.
+    pub marks: Vec<(usize, usize)>,
     /// What the queries read, a view for each table of facts.
     pub views: Vec<View>,
 }
@@ -233,6 +261,13 @@ const SYLLABLES: [&str; 16] = [
 
 const LONG: &str =
     "Règlement des prestations de maintenance préventive et corrective des installations du site";
+
+/// The domains of the addresses, and the second parts of the references.
+const DOMAINS: u64 = 130;
+const LANES: u64 = 700;
+
+/// What a source writes for a number it does not know.
+const ODD: &str = "-9999";
 
 /// Unix day of a Monday (1970-01-05).
 const MONDAY: i64 = 4;
@@ -341,7 +376,14 @@ impl Words {
                 }
                 Style::Twins if code % 2 == 1 => write!(out, "{} {:05}", stem.to_uppercase(), code / 2),
                 Style::Twins => write!(out, "{stem} {:05}", code / 2),
+                Style::Middle => write!(out, "{stem}{code:09}_T1_L1TP_archive.tar"),
                 Style::Hex => write!(out, "{:016x}{:016x}", mix(code), mix(code ^ 0xA5A5)),
+                // (a few domains have most of the addresses)
+                Style::Mail => {
+                    let domain = skewed(mix(code), 2, DOMAINS);
+                    write!(out, "{stem}{code}@maison{domain}.example")
+                }
+                Style::Marked => write!(out, "{stem}/{:03}/{code:08}", mix(code) % LANES),
             },
             Words::Flag => write!(out, "{}", code % 2 == 1),
             Words::Year(first) => {
@@ -427,6 +469,18 @@ fn skewed(word: u64, power: u32, card: u64) -> u64 {
     u64::try_from((y * u128::from(card)) >> 32).unwrap_or(0)
 }
 
+/// `x` of 2^32 brought to `0..card`, the last codes much more often, those of the hole never. It
+/// grows with `x`.
+fn grown(x: u64, card: u64, hole: Hole) -> u64 {
+    let top = u64::from(u32::MAX);
+    let left = top - x.min(top);
+    let y = top - ((left * left) >> 32);
+    let some = card.saturating_sub(hole.len).max(1);
+    let code = u64::try_from((u128::from(y) * u128::from(some)) >> 32).unwrap_or(0);
+    let code = if code >= hole.from { code + hole.len } else { code };
+    code.min(card.saturating_sub(1))
+}
+
 /// The first row of the run that holds row `k`: runs of 1 to 16 rows, some three on average.
 fn run_start(k: u64, salt: u64) -> u64 {
     let (block, at) = (k / 16, k % 16);
@@ -446,28 +500,72 @@ impl Table {
     fn code(&self, c: &Column, k: u64) -> u64 {
         let card = c.card.max(1);
         let w = mix(k ^ c.salt);
+        if let Some(hole) = c.grows {
+            let share = |at: u64| scaled(at, self.rows, 1 << 32);
+            match c.codes {
+                // (a few rows fall in the hole all the same)
+                Codes::Any if w.is_multiple_of(2_000) => {
+                    return (hole.from + (w >> 32) % hole.len.max(1)).min(card - 1);
+                }
+                Codes::Any => return grown(w >> 32, card, hole),
+                Codes::Sorted => return grown(share(k), card, hole),
+                Codes::Nearly(thousandths) => {
+                    return grown(share(self.moved(k, w, thousandths)), card, hole);
+                }
+                _ => {}
+            }
+        }
         match c.codes {
             Codes::Row => k,
             Codes::Any => w % card,
             Codes::Skewed(p) => skewed(w, p, card),
             Codes::Sorted => scaled(k, self.rows, card),
-            Codes::Nearly(share) => {
-                let reach = (self.rows / 1000).saturating_mul(share).max(2);
-                let at = (k + w % reach).saturating_sub(reach / 2);
-                scaled(at.min(self.rows.saturating_sub(1)), self.rows, card)
-            }
+            Codes::Nearly(share) => scaled(self.moved(k, w, share), self.rows, card),
             Codes::Round => k % card,
             Codes::Run => run_start(k, c.salt),
             Codes::Burst(p) => skewed(mix(run_start(k, c.salt) ^ c.salt), p, card),
             Codes::Over(of, n) => self.earlier(of, k) / n.max(1),
             Codes::With(of) => mix(self.earlier(of, k) ^ c.salt) % card,
+            Codes::Sparse(n) => (w % (card / n.max(1)).max(1))
+                .saturating_mul(n.max(1))
+                .min(card - 1),
+            Codes::Within(of, parts) => {
+                let part = self.earlier(of, k) % parts.max(1);
+                let width = (card / parts.max(1)).max(1);
+                // (some measures vary less than others)
+                let own = (width >> (mix(part ^ c.salt) % 4)).max(1);
+                (part * width + w % own).min(card - 1)
+            }
         }
+    }
+
+    /// The place of row `k` in a table nearly sorted, up to so many thousandths of it away.
+    fn moved(&self, k: u64, w: u64, thousandths: u64) -> u64 {
+        let reach = (self.rows / 1000).saturating_mul(thousandths).max(2);
+        let at = (k + w % reach).saturating_sub(reach / 2);
+        at.min(self.rows.saturating_sub(1))
+    }
+
+    /// Whether row `k` has no value in `c`.
+    fn is_blank(&self, c: &Column, k: u64) -> bool {
+        let share = match c.blanks_by {
+            None => c.blanks,
+            Some(of) => match mix(self.earlier(of, k) ^ c.salt) % 6 {
+                0 | 1 => 1000,
+                2 => 650,
+                3 => 20,
+                _ => 0,
+            },
+        };
+        mix(k ^ c.salt.rotate_left(17)) % 1000 < share
     }
 
     /// The code of column `of`, one that follows no other.
     fn earlier(&self, of: usize, k: u64) -> u64 {
         match self.columns.get(of) {
-            Some(c) if !matches!(c.codes, Codes::Over(..) | Codes::With(_)) => self.code(c, k),
+            Some(c) if !matches!(c.codes, Codes::Over(..) | Codes::With(_) | Codes::Within(..)) => {
+                self.code(c, k)
+            }
             _ => k,
         }
     }
@@ -478,8 +576,14 @@ impl Table {
             if i > 0 {
                 out.push(',');
             }
-            if mix(k ^ c.salt.rotate_left(17)) % 1000 >= c.blanks {
-                c.words.write(self.code(c, k), out);
+            if self.is_blank(c, k) {
+                continue;
+            }
+            match c.odd {
+                Some((every, text)) if mix(k ^ c.salt.rotate_left(31)).is_multiple_of(every.max(1)) => {
+                    out.push_str(text);
+                }
+                _ => c.words.write(self.code(c, k), out),
             }
         }
     }
@@ -588,7 +692,7 @@ pub fn deal(seed: u64) -> Vec<Deal> {
         .zip(sizes.iter().cycle())
         .zip(keys.iter().cycle());
     let mut deals: Vec<Deal> = every
-        .take(KINDS.len())
+        .take(OLDER)
         .map(|((((order, blanks), style), size), keys)| Deal {
             order: *order,
             blanks: *blanks,
@@ -598,14 +702,32 @@ pub fn deal(seed: u64) -> Vec<Deal> {
         })
         .collect();
     r.shuffle(&mut deals);
+    // the models added since have words of their own: those before them stay what they were
+    let mut r = Rng::of(seed, "deal of the added");
+    for _ in OLDER..KINDS.len() {
+        deals.push(Deal {
+            order: r.pick(&orders),
+            blanks: r.pick(&[0, 20, 300]),
+            style: r.pick(&styles),
+            size: r.pick(&sizes),
+            keys: r.pick(&keys),
+        });
+    }
     deals
 }
 
-/// The kinds of models.
-pub const KINDS: [&str; 14] = [
+/// Below so many rows a model is only checked against the general evaluator, never timed: its calendar
+/// is short, and few cells are asked of it ([`super::asks::dated`]).
+pub const FEW_ROWS: u64 = 1_000;
+
+/// The kinds of models, those the bench had before the added forms ([`super::forms`]) first.
+pub const KINDS: [&str; 17] = [
     "ledger", "sensors", "events", "stock", "survey", "wide", "orders", "tasks", "members", "staff", "zones",
-    "claims", "calls", "meters",
+    "claims", "calls", "meters", "captures", "gauges", "freight",
 ];
+
+/// How many of them: what a seed draws for these is what it drew then.
+pub const OLDER: usize = 16;
 
 /// The model of a kind that `seed` draws, its largest table of about `rows` rows.
 pub fn model(kind: &str, seed: u64, rows: u64) -> Option<Model> {
@@ -625,8 +747,10 @@ pub fn model(kind: &str, seed: u64, rows: u64) -> Option<Model> {
             links: Vec::new(),
             calendar: None,
             measures: Vec::new(),
+            marks: Vec::new(),
             views: Vec::new(),
         },
+        grows: None,
     };
     match kind {
         "ledger" => d.ledger(),
@@ -642,6 +766,9 @@ pub fn model(kind: &str, seed: u64, rows: u64) -> Option<Model> {
         "zones" => d.zones(),
         "claims" => d.claims(),
         "calls" => d.calls(),
+        "captures" => d.captures(),
+        "gauges" => d.gauges(),
+        "freight" => d.freight(),
         _ => d.meters(),
     }
     Some(d.model)
@@ -669,6 +796,9 @@ pub fn with_weeks(mut m: Model) -> Model {
         codes: Codes::Row,
         words: Words::Monday(first),
         blanks: 0,
+        blanks_by: None,
+        grows: None,
+        odd: None,
         salt: 0,
     });
     let place = t.columns.len() - 1;
@@ -685,6 +815,8 @@ struct Draft {
     rows: u64,
     deal: Deal,
     model: Model,
+    /// The hole of a calendar of thirty to fifty years, whose facts grow in number, and its days.
+    grows: Option<(Hole, u64)>,
 }
 
 fn text(style: Style, stem: &'static str) -> Words {
@@ -701,6 +833,9 @@ impl Draft {
             codes,
             words,
             blanks: 0,
+            blanks_by: None,
+            grows: None,
+            odd: None,
             salt: self.r.word(),
         }
     }
@@ -819,6 +954,10 @@ impl Draft {
         let mut c = self.col(name, Use::Number, card, codes, words);
         // (a column of numbers that is almost only blank says little about sums: half of them)
         c.blanks = if self.r.chance(50) { self.deal.blanks } else { 0 };
+        // (beside numbers it does not drown)
+        if matches!(size, Size::Small | Size::Signed | Size::Exact) && self.r.chance(20) {
+            c.odd = Some((self.r.pick(&[10, 100, 1_000]), ODD));
+        }
         c
     }
 
@@ -862,8 +1001,23 @@ impl Draft {
 
     /// A calendar of whole years and what the facts' days are drawn from: (table, first day, days).
     fn calendar(&mut self) -> (usize, i64, u64) {
-        let year = 2009 + i64::try_from(self.r.below(12)).unwrap_or(0);
-        let years = 2 + i64::try_from(self.r.below(7)).unwrap_or(0);
+        let long = self.r.chance(25);
+        self.calendar_of(long)
+    }
+
+    /// The same, of two to eight years or, a `long` one, of thirty to fifty: its facts then grow in number
+    /// and miss most of a year ([`Draft::day`]).
+    fn calendar_of(&mut self, long: bool) -> (usize, i64, u64) {
+        let (year, years) = if long {
+            (1972 + self.r.below(5), 30 + self.r.below(21))
+        } else {
+            (2009 + self.r.below(12), 2 + self.r.below(7))
+        };
+        // (the general evaluator visits every day for each day it compares with each day: a running total
+        // over eight years takes it minutes, however few the facts)
+        let years = if self.rows < FEW_ROWS { years.min(3) } else { years };
+        let year = i64::try_from(year).unwrap_or(2009);
+        let years = i64::try_from(years).unwrap_or(2);
         let first = calendar::days_from_civil(year, 1, 1);
         let days = u64::try_from(calendar::days_from_civil(year + years, 1, 1) - first).unwrap_or(365);
         let names = self.r.pick(&[
@@ -889,6 +1043,10 @@ impl Draft {
             .collect();
         let t = self.table(names.first().copied().unwrap_or("Calendar"), days, columns);
         self.model.calendar = Some(t);
+        self.grows = long.then(|| {
+            let from = days * (30 + self.r.below(40)) / 100;
+            (Hole { from, len: 365 }, days)
+        });
         (t, first, days)
     }
 
@@ -902,7 +1060,12 @@ impl Draft {
             days
         };
         let codes = self.day_codes();
-        self.col(name, Use::Day, card, codes, Words::Day { first, weekdays })
+        let mut c = self.col(name, Use::Day, card, codes, Words::Day { first, weekdays });
+        c.grows = self.grows.map(|(hole, of)| Hole {
+            from: hole.from * card / of.max(1),
+            len: hole.len * card / of.max(1),
+        });
+        c
     }
 
     /// A column of the facts that holds keys of table `to`, `orphans` thousandths of which it lacks.
@@ -1734,6 +1897,223 @@ impl Draft {
         self.finish(&[f, weather]);
     }
 
+    /// The register of what a few satellites took: thirty to fifty years that grow, two coordinates with nearly
+    /// a value for each row, names made from one another, a mark for what nobody measured.
+    fn captures(&mut self) {
+        let n = self.rows;
+        let (cal, first, days) = self.calendar_of(true);
+        let key = self.key();
+        let count = self.count(2_000, 40_000);
+        let places = self.members_of("Place", count, &key, "Lieu", &[("Orbit", "o", 230)]);
+        let crafts = self.members_of("Craft", 7, &key, "Engin", &[]);
+        let day = self.day("Taken on", first, days);
+        let other = self.other_codes(Codes::Skewed(2));
+        let stem = self.r.pick(&["LC08_", "s2a/", "Obj-"]);
+        // degrees over the whole range, whatever the number of values
+        let degrees = |card: u64, most: i64| Words::Real {
+            first: -most * 1_000_000,
+            step: (2 * most * 1_000_000 / i64::try_from(card.max(1)).unwrap_or(1)).max(1),
+            up: 1.0,
+            down: 1e6,
+        };
+        let (many, more) = ((n / 6).max(3), (n / 2).max(3));
+        let mut cloud = self.col(
+            "Cloud",
+            Use::Number,
+            101,
+            Codes::Skewed(2),
+            Words::Real {
+                first: 0,
+                step: 1,
+                up: 1.0,
+                down: 1.0,
+            },
+        );
+        cloud.odd = Some((12, "-1"));
+        let columns = vec![
+            day,
+            self.foreign("Place id", places, other, 0),
+            self.foreign("Craft id", crafts, Codes::Skewed(2), 0),
+            self.col("Scene", Use::Id, n, Codes::Row, text(Style::Short, stem)),
+            self.col(
+                "Product",
+                Use::Id,
+                n,
+                Codes::Over(3, 1),
+                text(Style::Middle, stem),
+            ),
+            self.col(
+                "Address",
+                Use::Id,
+                n,
+                Codes::Over(3, 1),
+                text(Style::Middle, "store://archive/collection-01/scenes/of-the-day/"),
+            ),
+            self.col("North", Use::Other, many, Codes::Any, degrees(many, 80)),
+            self.col("West", Use::Other, more, Codes::Any, degrees(more, 180)),
+            cloud,
+            self.col(
+                "Bytes",
+                Use::Number,
+                4_000_000,
+                Codes::Skewed(2),
+                Words::Whole {
+                    first: 1_000_000,
+                    step: 977,
+                },
+            ),
+            self.col("Level", Use::Group, 3, Codes::Skewed(3), text(Style::Short, "L")),
+        ];
+        let f = self.table("Captures", n, columns);
+        self.link((f, 0), (cal, 0));
+        self.link((f, 1), (places, 0));
+        self.link((f, 2), (crafts, 0));
+        self.finish(&[f]);
+        let field = |c: usize| self.model.field(f, c, Reach::Fact);
+        let area = field(6).zip(field(7));
+        if let Some(v) = self.model.views.first_mut() {
+            v.area = area;
+        }
+    }
+
+    /// Readings of all kinds in one column of values, most stations silent, no hour from some sources, and a
+    /// rare mark on the readings that failed, which every measure leaves out.
+    fn gauges(&mut self) {
+        let n = self.rows;
+        let (cal, first, days) = self.calendar();
+        let key = self.key();
+        let count = self.count(2_000, 130_000);
+        let stations = self.members_of(
+            "Gauge",
+            count,
+            &key,
+            "Poste",
+            &[("Country", "pays ", 200), ("State", "e", 70)],
+        );
+        const ELEMENTS: u64 = 44;
+        let elements = self.members_of("Element", ELEMENTS, &key, "Mesure", &[("Family", "fam", 5)]);
+        let day = self.day("Day", first, days);
+        let other = self.other_codes(Codes::Sparse(5));
+        let mut value = self.col(
+            "Reading",
+            Use::Number,
+            ELEMENTS * 1_000,
+            Codes::Within(2, ELEMENTS),
+            Words::Whole {
+                first: -5_000,
+                step: 1,
+            },
+        );
+        value.odd = Some((1_000, ODD));
+        let mut hour = self
+            .col(
+                "Hour",
+                Use::Group,
+                24,
+                Codes::Any,
+                Words::Whole { first: 0, step: 1 },
+            )
+            .blank(500);
+        hour.blanks_by = Some(5);
+        let columns = vec![
+            day,
+            self.foreign("Gauge id", stations, other, 0),
+            self.foreign("Element id", elements, Codes::Skewed(2), 0),
+            value,
+            self.col("Mark", Use::Group, 14, Codes::Any, text(Style::Short, "q"))
+                .blank(998),
+            self.col(
+                "Source",
+                Use::Group,
+                13,
+                Codes::Skewed(2),
+                text(Style::Short, "src"),
+            ),
+            hour,
+            self.number("Charge", None),
+        ];
+        let f = self.table("Observations", n, columns);
+        self.link((f, 0), (cal, 0));
+        self.link((f, 1), (stations, 0));
+        self.link((f, 2), (elements, 0));
+        self.model.marks.push((f, 4));
+        self.finish(&[f]);
+    }
+
+    /// Bookings of freight: nine tables, three of them behind others, and ports reached by where a booking
+    /// leaves from and, inactive, by where it goes.
+    fn freight(&mut self) {
+        let n = self.rows;
+        let (cal, first, days) = self.calendar();
+        let key = self.key();
+        let count = self.count(40, 180);
+        let countries = self.members_of("Country", count, &key, "Pays", &[("Continent", "cont", 6)]);
+        let count = self.count(300, 3_000);
+        let ports = self.members_of("Port", count, &key, "Port", &[("Class", "cl", 5)]);
+        let up = self.foreign("Country id", countries, Codes::Skewed(2), 0);
+        self.add_column(ports, up, Some(countries));
+        let count = self.count(30, 200);
+        let owners = self.members_of("Owner", count, &key, "Armateur", &[("Alliance", "al", 5)]);
+        let count = self.count(300, 5_000);
+        let ships = self.members_of("Ship", count, &key, "Navire", &[("Type", "ty", 8)]);
+        let up = self.foreign("Owner id", owners, Codes::Skewed(2), 0);
+        self.add_column(ships, up, Some(owners));
+        let count = self.count(20, 97);
+        let chapters = self.members_of("Chapter", count, &key, "Chapitre", &[("Section", "sec", 12)]);
+        let count = self.count(1_000, 8_000);
+        let goods = self.members_of("Goods", count, &key, "Marchandise", &[("Hazard", "h", 4)]);
+        let up = self.foreign("Chapter id", chapters, Codes::Any, 0);
+        self.add_column(goods, up, Some(chapters));
+        let count = self.count(n / 50, 300_000);
+        let shippers = self.members_of("Shipper", count, &key, "Chargeur", &[("Sector", "sect", 25)]);
+        let mail = self.col(
+            "Contact",
+            Use::Group,
+            count,
+            Codes::Row,
+            text(Style::Mail, "contact"),
+        );
+        self.add_column(shippers, mail, None);
+        let day = self.day("Booked on", first, days);
+        let other = self.other_codes(Codes::Skewed(2));
+        let columns = vec![
+            day,
+            self.foreign("Ship id", ships, Codes::Burst(2), 0),
+            self.foreign("Goods id", goods, other, 0),
+            self.foreign("Shipper id", shippers, Codes::Skewed(2), 0),
+            self.foreign("From port", ports, Codes::Skewed(2), 0),
+            self.foreign("To port", ports, Codes::Any, 0),
+            self.col("Booking", Use::Id, n, Codes::Row, text(Style::Marked, "BK")),
+            self.number("Weight", Some(Size::Small)),
+            self.number("Charge", None),
+            self.col("Terms", Use::Group, 11, Codes::Skewed(2), text(Style::Short, "T")),
+        ];
+        let name = self.r.pick(&["Bookings", "Expéditions", "Frachten"]);
+        let f = self.table(name, n, columns);
+        for (c, to) in [
+            (0, cal),
+            (1, ships),
+            (2, goods),
+            (3, shippers),
+            (4, ports),
+            (5, ports),
+        ] {
+            self.link((f, c), (to, 0));
+        }
+        self.last_link(|l| l.active = false);
+        self.finish(&[f]);
+        let named = |t: usize, c: usize| {
+            let t = self.model.tables.get(t)?;
+            Some(t.field_name(t.columns.get(c)?))
+        };
+        let by = self.model.field(countries, 1, Reach::Far);
+        if let (Some(by), Some(from), Some(to)) = (by, named(f, 5), named(ports, 0))
+            && let Some(v) = self.model.views.first_mut()
+        {
+            v.roles.push(Role { by, from, to });
+        }
+    }
+
     // --- the views ---------------------------------------------------------------------------
 
     /// Adds a column to a table, and its relationship when it is a key of `to`.
@@ -1754,18 +2134,21 @@ impl Draft {
             let Some(t) = self.model.tables.get(f) else {
                 continue;
             };
+            let marks = self.model.marks.iter().filter(|m| m.0 == f);
+            let mark = marks.filter_map(|m| t.columns.get(m.1)).next();
+            let sum = |c: &Column| {
+                let sum = format!("SUM({})", t.field_name(c));
+                match mark {
+                    Some(m) => format!("CALCULATE({sum}, KEEPFILTERS(ISBLANK({})))", t.field_name(m)),
+                    None => sum,
+                }
+            };
             let sums: Vec<_> = t
                 .columns
                 .iter()
                 .filter(|c| c.usage == Use::Number)
                 .take(3)
-                .map(|c| {
-                    (
-                        f,
-                        format!("Total {} {f}", c.name),
-                        format!("SUM({})", t.field_name(c)),
-                    )
-                })
+                .map(|c| (f, format!("Total {} {f}", c.name), sum(c)))
                 .collect();
             self.model.measures.extend(sums);
         }
@@ -1857,6 +2240,10 @@ impl Model {
             } else {
                 code
             };
+            let code = match c.codes {
+                Codes::Sparse(n) => code - code % n.max(1),
+                _ => code,
+            };
             let l = c.words.literal(code);
             if !samples.iter().any(|(_, known)| *known == l) {
                 samples.push((code, l));
@@ -1865,10 +2252,26 @@ impl Model {
         samples
     }
 
-    fn field(&self, table: usize, column: usize, reach: Reach) -> Option<Field> {
+    /// A value one row in some two thousand reaches, or fewer: its code, and how DAX writes it.
+    pub fn high(t: &Table, c: &Column) -> (u64, String) {
+        let last = Self::codes_of(t, c).saturating_sub(1);
+        let code = last - last / 2_000;
+        (code, c.words.literal(code))
+    }
+
+    /// How many values the rows of `t` give column `c`.
+    pub fn distinct_of(t: &Table, c: &Column) -> u64 {
+        let codes = Self::codes_of(t, c);
+        let codes = match c.codes {
+            Codes::Sparse(n) => codes / n.max(1),
+            _ => codes,
+        };
+        c.words.distinct(codes.max(1)).min(t.rows)
+    }
+
+    pub fn field(&self, table: usize, column: usize, reach: Reach) -> Option<Field> {
         let t = self.tables.get(table)?;
         let c = t.columns.get(column)?;
-        let codes = Self::codes_of(t, c);
         let samples = Self::samples(t, c)
             .into_iter()
             .map(|(_, l)| l)
@@ -1878,11 +2281,15 @@ impl Model {
                 style: Style::Accented,
                 ..
             } => Some("ñu".to_string()),
+            // (a few rows in ten thousand: what somebody types to find one)
+            Words::Text { style, .. } if c.usage == Use::Id => {
+                Some(if style == Style::Hex { "a7c" } else { "4217" }.to_string())
+            }
             Words::Text { .. } | Words::Ancestor { .. } => Some("3".to_string()),
             _ => None,
         };
         // no more values than rows
-        let distinct = c.words.distinct(codes).min(t.rows);
+        let distinct = Self::distinct_of(t, c);
         Some(Field {
             name: t.field_name(c),
             distinct,
@@ -1891,6 +2298,8 @@ impl Model {
             samples,
             piece,
             blanks: c.blanks > 0,
+            // (a run gives a document's lines one value, though there are as many codes as rows)
+            unique: c.blanks == 0 && c.codes == Codes::Row,
         })
     }
 
@@ -1941,6 +2350,8 @@ impl Model {
                             .get(field.samples.len() / 2)
                             .cloned()
                             .unwrap_or_default(),
+                        high: Self::high(t, c).1,
+                        real: c.words.m_type() == "type number",
                     }),
                     (Use::Number, _) => v.prices.push(field.name),
                     (Use::Day, _) if calendar => {
@@ -2009,7 +2420,8 @@ pub fn write_csv(m: &Model, dir: &Path, threads: usize) -> Result<(), String> {
     })
 }
 
-fn write_part(t: &Table, part: u64, path: &Path) -> std::io::Result<()> {
+/// Writes part `part` of a table as a CSV file.
+pub fn write_part(t: &Table, part: u64, path: &Path) -> std::io::Result<()> {
     let per = t.rows.div_ceil(t.parts());
     let from = part.saturating_mul(per);
     let mut w = BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
@@ -2023,6 +2435,35 @@ fn write_part(t: &Table, part: u64, path: &Path) -> std::io::Result<()> {
         w.write_all(line.as_bytes())?;
     }
     w.flush()
+}
+
+/// The Power Query expression that reads the columns `kept` of a table's Parquet file, whose columns have the
+/// model's names and types: a fixed decimal alone is a plain number to Power Query until its type is set.
+fn parquet_text(t: &Table, kept: &[usize], path: &Path) -> String {
+    let columns: Vec<&Column> = kept.iter().filter_map(|c| t.columns.get(*c)).collect();
+    let file = path.display().to_string().replace('"', "\"\"");
+    let mut steps = vec![format!("Source = Parquet.Document(File.Contents(\"{file}\"))")];
+    let mut last = "Source";
+    if columns.len() < t.columns.len() {
+        let names: Vec<String> = columns.iter().map(|c| format!("\"{}\"", c.name)).collect();
+        steps.push(format!(
+            "Kept = Table.SelectColumns({last}, {{{}}})",
+            names.join(", ")
+        ));
+        last = "Kept";
+    }
+    let fixed = columns.iter().filter(|c| c.words.m_type() == "Currency.Type");
+    let fixed: Vec<String> = fixed
+        .map(|c| format!("{{\"{}\", Currency.Type}}", c.name))
+        .collect();
+    if !fixed.is_empty() {
+        steps.push(format!(
+            "Typed = Table.TransformColumnTypes({last}, {{{}}}, \"en-US\")",
+            fixed.join(", ")
+        ));
+        last = "Typed";
+    }
+    format!("let\n    {}\nin\n    {last}", steps.join(",\n    "))
 }
 
 /// The Power Query expression that reads part `part`.
@@ -2059,7 +2500,7 @@ fn m_text(t: &Table, path: &Path) -> String {
 /// The commands that make `m` from its files in `dir` and save it as `pbix`.
 pub fn build_commands(m: &Model, dir: &Path, pbix: &Path) -> Vec<Value> {
     let root = dir.display().to_string();
-    let mut c = vec![json!({"command": "model.new", "params": {"name": m.kind, "culture": "en-US"}})];
+    let mut c = Vec::new();
     for (i, t) in m.tables.iter().enumerate() {
         for part in 0..t.parts() {
             let text = m_text(t, &part_file(dir, i, part));
@@ -2070,6 +2511,59 @@ pub fn build_commands(m: &Model, dir: &Path, pbix: &Path) -> Vec<Value> {
             });
         }
     }
+    let mut c = around(m, c);
+    c.extend(save_commands(dir, pbix));
+    c
+}
+
+/// The commands that make `m` from the typed Parquet files the other engines read, not saved: every column of
+/// it, or those of `only` (a table's place and a column's).
+pub fn load_commands(m: &Model, dir: &Path, only: Option<&BTreeSet<(usize, usize)>>) -> Vec<Value> {
+    let root = dir.display().to_string();
+    let tables = m.tables.iter().enumerate().filter_map(|(i, t)| {
+        let kept = |c: &usize| only.is_none_or(|o| o.contains(&(i, *c)));
+        let kept: Vec<usize> = (0..t.columns.len()).filter(kept).collect();
+        if kept.is_empty() {
+            return None;
+        }
+        let text = parquet_text(t, &kept, &dir.join(format!("t{i}.parquet")));
+        Some(json!({"command": "table.import", "params": {"name": t.name, "m": text, "data_root": root}}))
+    });
+    around(m, tables.collect())
+}
+
+/// The columns `m` cannot do without when it is asked `questions` (texts of DAX): those they name, those
+/// its measures name, the keys of its relationships and its calendar's.
+pub fn needed(m: &Model, questions: &[&str]) -> BTreeSet<(usize, usize)> {
+    let mut all: BTreeSet<(usize, usize)> = m.links.iter().flat_map(|l| [l.from, l.to]).collect();
+    all.extend(m.marks.iter().copied());
+    all.extend(m.calendar.map(|t| (t, 0)));
+    let measures = m.measures.iter().map(|(_, _, dax)| dax.as_str());
+    let texts: Vec<&str> = measures.chain(questions.iter().copied()).collect();
+    for (i, t) in m.tables.iter().enumerate() {
+        for (j, c) in t.columns.iter().enumerate() {
+            let named = t.field_name(c);
+            if texts.iter().any(|x| x.contains(&named)) {
+                all.insert((i, j));
+            }
+        }
+    }
+    all
+}
+
+/// The commands that save the open model as `pbix`.
+pub fn save_commands(dir: &Path, pbix: &Path) -> [Value; 2] {
+    [
+        json!({"command": "report.new", "params": {}}),
+        json!({"command": "file.save_as", "params": {"path": pbix.display().to_string(), "overwrite": true,
+            "data_root": dir.display().to_string()}}),
+    ]
+}
+
+/// The new model, the commands that import its tables, then its calendar, relationships and measures.
+fn around(m: &Model, tables: Vec<Value>) -> Vec<Value> {
+    let mut c = vec![json!({"command": "model.new", "params": {"name": m.kind, "culture": "en-US"}})];
+    c.extend(tables);
     if let Some(t) = m.calendar.and_then(|t| m.tables.get(t)) {
         let key = t.columns.first().map(|c| c.name.as_str());
         c.push(json!({"command": "table.set", "params": {"name": t.name, "data_category": "Time", "key_column": key}}));
@@ -2092,8 +2586,5 @@ pub fn build_commands(m: &Model, dir: &Path, pbix: &Path) -> Vec<Value> {
             json!({"command": "measure.add", "params": {"table": table, "name": name, "expression": dax}}),
         );
     }
-    c.push(json!({"command": "report.new", "params": {}}));
-    c.push(json!({"command": "file.save_as",
-        "params": {"path": pbix.display().to_string(), "overwrite": true, "data_root": root}}));
     c
 }

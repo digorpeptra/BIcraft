@@ -1,11 +1,11 @@
 //! Fuzz smoke test (M7.3): mutated XPress9 streams and `DataModel` parts must give `Err` or bytes,
 //! never a panic, a hang or an unbounded allocation. Mirrors the `xpress9_decompress` and
-//! `xpress9_datamodel` cargo-fuzz targets (docs/fuzzing.md).
+//! `xpress9_datamodel` cargo-fuzz targets (docs/fuzzing.md), and runs the body of `xpress9_blocks`.
 
 use std::path::PathBuf;
 
 use bicraft_xpress9::{
-    EncoderParams, compress, compress_datamodel, decompress, decompress_datamodel,
+    EncoderParams, RangedDataModel, compress, compress_datamodel, decompress, decompress_datamodel,
     decompress_datamodel_reference, decompress_reference, verify_datamodel,
 };
 
@@ -96,6 +96,19 @@ fn run_datamodel(data: &[u8]) {
             "verify rejects the decoded bytes"
         );
     }
+    // read by ranges, as a file is opened: the same bytes, or an error
+    if let Ok(ranged) = RangedDataModel::new(data)
+        && ranged.len() <= MAX_DATAMODEL
+    {
+        let third = ranged.len() / 3;
+        let _ = ranged.read(third..third * 2);
+        if let Ok(all) = ranged.read(0..ranged.len()) {
+            assert!(
+                fast.as_ref() == Ok(&all),
+                "a range is not the bytes decoded whole"
+            );
+        }
+    }
     assert!(
         fast == decompress_datamodel_reference(data, MAX_DATAMODEL),
         "fast and reference decoders differ"
@@ -118,5 +131,13 @@ fn xpress9_datamodel() {
     smoke::run("xpress9_datamodel", &seeds, &[], 8000, run_datamodel);
 }
 
+/// The same with every header's CRC-32 made right, on the blocks this version writes.
+#[test]
+fn xpress9_blocks() {
+    smoke::run("xpress9_blocks", &blocks::seeds(), &[], 1500, blocks::exercise);
+}
+
+#[path = "../../../testsupport/xpress9_blocks.rs"]
+mod blocks;
 #[path = "../../../testsupport/smoke.rs"]
 mod smoke;

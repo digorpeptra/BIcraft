@@ -5,17 +5,21 @@
 //! [`IdDecoder::value`] what [`crate::ids_to_values`] gives.
 //! Role: read vertipaq value (incremental)
 
+use std::collections::HashMap;
 use std::ops::Range;
+
+use bicraft_env::aside::FileBytes;
 
 use crate::column::{CellValue, ColumnEncoding, EncodingKind, LogicalType, Scale, StorageType, convert};
 use crate::cursor::Cursor;
 use crate::dictionary::{
-    PageInfo, PageStore, RecordHandle, XM_TYPE_LONG, XM_TYPE_REAL, XM_TYPE_STRING, bad_string, check_end,
-    decode_string, read_header, read_raw_strings, record_handle,
+    PAGE_END_MARK, PageInfo, PageStore, RecordHandle, XM_TYPE_LONG, XM_TYPE_REAL, XM_TYPE_STRING, bad_string,
+    check_end, decode_string, read_header, read_page_head, read_raw_strings, record_handle,
 };
-use crate::huffman::HuffmanCode;
+use crate::encode::{on_threads, unwritten};
+use crate::huffman::{FEW, HuffmanCode, Starts};
 use crate::idf::{FIRST_DATA_ID, NULL_DATA_ID};
-use crate::{Error, FileKind};
+use crate::{Error, FileKind, TextPool};
 
 /// Bytes of a `.dictionary` that [`dictionary_head`] reads.
 pub const DICTIONARY_HEAD_BYTES: usize = 36;
@@ -127,6 +131,11 @@ impl StoredDictionary {
         Ok(Some(StoredDictionary { bytes, len, kind }))
     }
 
+    /// The file it was opened on.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
     /// Number of values.
     pub fn len(&self) -> usize {
         self.len
@@ -134,6 +143,27 @@ impl StoredDictionary {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// The numbers of its values as they are stored, each in eight bytes, and whether they are doubles
+    /// (else whole numbers); `None`: texts, or numbers of four bytes.
+    pub fn numbers(&self) -> Option<(&[[u8; 8]], bool)> {
+        let (at, real) = match self.kind {
+            Kind::Real { at } => (at, true),
+            Kind::Long { at, wide: true } => (at, false),
+            Kind::Long { wide: false, .. } | Kind::Text { .. } => return None,
+        };
+        let end = self.len.checked_mul(8)?.checked_add(at)?;
+        Some((self.bytes.get(at..end)?.as_chunks().0, real))
+    }
+
+    /// The whole numbers of its values when it stores each in four bytes.
+    pub fn short_numbers(&self) -> Option<&[[u8; 4]]> {
+        let Kind::Long { at, wide: false } = self.kind else {
+            return None;
+        };
+        let end = self.len.checked_mul(4)?.checked_add(at)?;
+        Some(self.bytes.get(at..end)?.as_chunks().0)
     }
 
     /// Bytes it holds in memory.
@@ -170,30 +200,381 @@ impl StoredDictionary {
         })
     }
 
+    /// Whether the values are texts.
+    pub fn is_text(&self) -> bool {
+        matches!(self.kind, Kind::Text { .. })
+    }
+
+    /// Adds text `i` to `out`, a byte for each character, when all of them are ASCII; `false`: they are not, or
+    /// there is no such text, and `out` is as it was.
+    pub fn push_ascii(&self, i: usize, out: &mut Vec<u8>) -> Result<bool, Error> {
+        self.push_ascii_start(i, usize::MAX, out)
+    }
+
+    /// [`StoredDictionary::push_ascii`] of the first `most` characters of the text: the others are not read, whatever
+    /// they are.
+    pub fn push_ascii_start(&self, i: usize, most: usize, out: &mut Vec<u8>) -> Result<bool, Error> {
+        let Some((page, buffer, (offset, next), h)) = self.place(i)? else {
+            return Ok(false);
+        };
+        let from = out.len();
+        match (&page.info.store, &page.code) {
+            (
+                PageStore::Compressed {
+                    total_bits, charset, ..
+                },
+                Some(code),
+            ) => {
+                let bits = (u64::from(offset), u64::from(next.unwrap_or(*total_bits)));
+                // (two symbols for each character of a page of several sets)
+                let most = if charset.is_some() {
+                    most
+                } else {
+                    most.saturating_mul(2)
+                };
+                if let Err(m) = code.decode_onto(buffer, bits, most, out) {
+                    out.truncate(from);
+                    return Err(bad_string(h, m));
+                }
+                let read = out.get_mut(from..).unwrap_or(&mut []);
+                match charset {
+                    Some(0) => {}
+                    Some(_) => read.fill(u8::MAX),
+                    // (two bytes for each character)
+                    None => {
+                        let units = read.len() / 2;
+                        for i in 0..units {
+                            let unit = match read.get(2 * i..2 * i + 2) {
+                                Some([low, 0]) => *low,
+                                _ => u8::MAX,
+                            };
+                            if let Some(o) = read.get_mut(i) {
+                                *o = unit;
+                            }
+                        }
+                        out.truncate(from + units);
+                    }
+                }
+            }
+            (PageStore::Uncompressed { .. }, _) => {
+                let rest = (offset as usize).checked_mul(2).and_then(|at| buffer.get(at..));
+                let rest = rest.ok_or_else(|| bad_string(h, "character offset past the used characters"))?;
+                let units = rest
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .take_while(|u| **u != [0, 0])
+                    .take(most);
+                // (a character past 255 reads as one that is no ASCII either)
+                out.extend(units.map(|[low, high]| if *high == 0 { *low } else { u8::MAX }));
+            }
+            _ => return Ok(false),
+        }
+        let ascii = out.get(from..).is_some_and(<[u8]>::is_ascii);
+        if !ascii {
+            out.truncate(from);
+        }
+        Ok(ascii)
+    }
+
+    /// [`StoredDictionary::push_ascii_start`] of the texts from `from` on, `n` at most, with where each ends: how many
+    /// were added before one that is not all ASCII there, or is told in another way.
+    pub fn push_ascii_starts(
+        &self,
+        (from, n): (usize, usize),
+        most: usize,
+        out: &mut Vec<u8>,
+        ends: &mut Vec<u32>,
+    ) -> Result<usize, Error> {
+        let Kind::Text { pages, handles } = &self.kind else {
+            return Ok(0);
+        };
+        let n = n.min(self.len.saturating_sub(from));
+        let at = |i: usize| word::<8>(&self.bytes, *handles, i).map(|b| record_handle(&b));
+        if most > FEW {
+            for k in 0..n {
+                if !self.push_ascii_start(from.saturating_add(k), most, out)? {
+                    return Ok(k);
+                }
+                ends.push(u32::try_from(out.len()).unwrap_or(u32::MAX));
+            }
+            return Ok(n);
+        }
+        let mut next = at(from);
+        // (the page of the text before, with its code)
+        let mut held: Option<(u32, &[u8], &HuffmanCode, u32)> = None;
+        for k in 0..n {
+            let i = from.saturating_add(k);
+            let Some(h) = next else { return Ok(k) };
+            next = match i.checked_add(1) {
+                Some(i) if i < self.len => at(i),
+                _ => None,
+            };
+            if held.is_none_or(|p| p.0 != h.page) {
+                held = pages.get(h.page as usize).and_then(|page| {
+                    let PageStore::Compressed {
+                        total_bits,
+                        charset: Some(0),
+                        ..
+                    } = &page.info.store
+                    else {
+                        return None;
+                    };
+                    let buffer = self.bytes.get(page.buffer.clone())?;
+                    Some((h.page, buffer, page.code.as_ref()?, *total_bits))
+                });
+            }
+            let few = held.and_then(|(page, buffer, code, total)| {
+                let end = next.filter(|n| n.page == page).map_or(total, |n| n.offset);
+                let mut some = [0u8; FEW + 1];
+                let bits = (h.offset.into(), end.into());
+                let (len, _) = code.decode_few(buffer, bits, most, &mut some)?;
+                if !some.get(..len)?.is_ascii() {
+                    return None;
+                }
+                // (as many bytes each time: a copy of so few is no call)
+                let end = out.len() + len;
+                out.extend_from_slice(&some);
+                out.truncate(end);
+                Some(())
+            });
+            if few.is_none() && !self.push_ascii_start(i, most, out)? {
+                return Ok(k);
+            }
+            ends.push(u32::try_from(out.len()).unwrap_or(u32::MAX));
+        }
+        Ok(n)
+    }
+
+    /// The number that `seen` gives the first [`Beginnings::most`] characters of each of the texts from `from` on, `n`
+    /// at most: how many were told before one that is not all ASCII there, or is told in another way.
+    pub fn beginnings(
+        &self,
+        (from, n): (usize, usize),
+        seen: &mut Beginnings,
+        out: &mut Vec<u16>,
+    ) -> Result<usize, Error> {
+        let Kind::Text { pages, handles } = &self.kind else {
+            return Ok(0);
+        };
+        let n = n.min(self.len.saturating_sub(from));
+        let at = |i: usize| word::<8>(&self.bytes, *handles, i).map(|b| record_handle(&b));
+        let mut next = at(from);
+        let mut held: Option<(&[u8], &HuffmanCode, u32)> = None;
+        let mut page = None;
+        for k in 0..n {
+            let i = from.saturating_add(k);
+            let Some(h) = next else { return Ok(k) };
+            next = match i.checked_add(1) {
+                Some(i) if i < self.len => at(i),
+                _ => None,
+            };
+            if page != Some(h.page) {
+                page = Some(h.page);
+                held = pages.get(h.page as usize).and_then(|page| {
+                    let PageStore::Compressed {
+                        total_bits,
+                        charset: Some(0),
+                        ..
+                    } = &page.info.store
+                    else {
+                        return None;
+                    };
+                    let buffer = self.bytes.get(page.buffer.clone())?;
+                    Some((buffer, page.code.as_ref()?, *total_bits))
+                });
+                // (a page read on from the texts before keeps its beginnings)
+                if seen.page != page {
+                    seen.page = page;
+                    seen.starts.clear();
+                }
+            }
+            let Some((buffer, code, total)) = held else {
+                return Ok(k);
+            };
+            let end = next.filter(|n| n.page == h.page).map_or(total, |n| n.offset);
+            let bits = (u64::from(h.offset), u64::from(end));
+            if let Some(number) = seen.starts.met(buffer, bits) {
+                out.push(number);
+                continue;
+            }
+            let mut some = [0u8; FEW + 1];
+            let Some((len, took)) = code.decode_few(buffer, bits, seen.most, &mut some) else {
+                return Ok(k);
+            };
+            let Some(text) = some.get(..len).filter(|t| t.is_ascii()) else {
+                return Ok(k);
+            };
+            let Some(number) = seen.number(text) else {
+                return Ok(k);
+            };
+            if len == seen.most {
+                seen.starts.note(buffer, bits, took, number);
+            }
+            out.push(number);
+        }
+        Ok(n)
+    }
+
     /// Puts text `i` in place of what `out` holds, `symbols` a scratch: many texts are read without an
     /// allocation each. `false`: past the last, or not a dictionary of texts.
     pub fn text(&self, i: usize, symbols: &mut Vec<u8>, out: &mut String) -> Result<bool, Error> {
-        let Kind::Text { pages, handles } = &self.kind else {
+        let Some((page, buffer, at, h)) = self.place(i)? else {
             return Ok(false);
+        };
+        decode_string(&page.info, buffer, page.code.as_ref(), at, symbols, out)
+            .map(|_| true)
+            .map_err(|m| bad_string(h, m))
+    }
+
+    /// Whether [`StoredDictionary::text`] `i` is `text`; `symbols` and `held`: scratches.
+    pub fn holds(
+        &self,
+        i: usize,
+        text: &str,
+        symbols: &mut Vec<u8>,
+        held: &mut String,
+    ) -> Result<bool, Error> {
+        // (an ASCII text on a page of one character set has a symbol a byte: nothing to put together)
+        if let Some((page, buffer, (offset, Some(next)), h)) = self.place(i)?
+            && let (PageStore::Compressed { charset: Some(0), .. }, Some(code)) =
+                (&page.info.store, &page.code)
+            && text.is_ascii()
+        {
+            code.decode_into(buffer, u64::from(offset), u64::from(next), symbols)
+                .map_err(|m| bad_string(h, m))?;
+            return Ok(symbols == text.as_bytes());
+        }
+        Ok(self.text(i, symbols, held)? && held == text)
+    }
+
+    /// The page of text `i`, its store, where the text and the next one start in it, and its handle; `None`:
+    /// past the last, or not a dictionary of texts.
+    #[allow(clippy::type_complexity)]
+    fn place(
+        &self,
+        i: usize,
+    ) -> Result<Option<(&StoredPage, &[u8], (u32, Option<u32>), RecordHandle)>, Error> {
+        let Kind::Text { pages, handles } = &self.kind else {
+            return Ok(None);
         };
         let handle = |i: usize| {
             let i = Some(i).filter(|i| *i < self.len)?;
             word::<8>(&self.bytes, *handles, i).map(|b| record_handle(&b))
         };
         let Some(h) = handle(i) else {
-            return Ok(false);
+            return Ok(None);
         };
         let next = i.checked_add(1).and_then(handle).filter(|n| n.page == h.page);
         let page = pages
             .get(h.page as usize)
             .ok_or_else(|| bad_string(h, "missing page"))?;
         let buffer = self.bytes.get(page.buffer.clone()).unwrap_or_default();
-        let at = (h.offset, next.map(|n| n.offset));
-        decode_string(&page.info, buffer, page.code.as_ref(), at, symbols, out)
-            .map(|_| true)
-            .map_err(|m| bad_string(h, m))
+        Ok(Some((page, buffer, (h.offset, next.map(|n| n.offset)), h)))
     }
 }
+
+/// Whether `file`, a `.dictionary` written here, holds `texts` in their order. It is read a page at a time from where it
+/// is ([`FileBytes`]), a page a thread: a file set aside is never whole in memory.
+pub fn dictionary_holds(file: &FileBytes, texts: &TextPool) -> Result<bool, Error> {
+    let read = |range: Range<usize>| file.read_range(range).map_err(unwritten);
+    let upto = |at: usize, n: usize| at..at.saturating_add(n).min(file.len());
+    let head = read(upto(0, TEXTS_HEAD))?;
+    let mut c = Cursor::new(&head, FileKind::Dictionary);
+    let (type_tag, _) = read_header(&mut c)?;
+    let (count, _, _) = (
+        c.u64("string count")?,
+        c.u8("store compressed flag")?,
+        c.u64("longest string")?,
+    );
+    let pages = c.u64("page count")?;
+    if type_tag != XM_TYPE_STRING || count != texts.len() as u64 {
+        return Ok(false);
+    }
+    // where each page is, one after the other: its texts, its store and what says how it is read
+    let (mut at, mut first, mut found) = (c.pos(), 0usize, Vec::new());
+    for _ in 0..pages {
+        let head = read(upto(at, PAGE_HEAD))?;
+        let mut c = Cursor::new(&head, FileKind::Dictionary);
+        let (info, code, bytes) = read_page_head(&mut c)?;
+        let from = at.saturating_add(c.pos());
+        let end = usize::try_from(bytes).ok().and_then(|n| from.checked_add(n));
+        let end = end.ok_or_else(|| c.malformed("page size"))?;
+        at = end.saturating_add(PAGE_END_MARK.len());
+        let here = usize::try_from(info.string_count).unwrap_or(usize::MAX);
+        if info.start_index != first as u64 || *read(end..at)? != PAGE_END_MARK {
+            return Ok(false);
+        }
+        found.push((first, here, from..end, info, code));
+        first = first.saturating_add(here);
+    }
+    // the record handles: as many as texts, and nothing after them
+    let head = read(upto(at, HANDLES_HEAD))?;
+    let mut c = Cursor::new(&head, FileKind::Dictionary);
+    let handles = (c.u64("record handle count")?, c.u32("record handle size")?);
+    let handles_at = at.saturating_add(HANDLES_HEAD);
+    let end = texts.len().checked_mul(8).and_then(|n| n.checked_add(handles_at));
+    if handles != (count, 8) || first != texts.len() || end != Some(file.len()) {
+        return Ok(false);
+    }
+    let same = on_threads(found.len(), |p| {
+        let Some((first, count, store, info, code)) = found.get(p) else {
+            return Ok(false);
+        };
+        let from = handles_at.saturating_add(first.saturating_mul(8));
+        let handles = read(from..from.saturating_add(count.saturating_mul(8)))?;
+        let mut bytes = read(store.clone())?.into_owned();
+        let buffer = match info.store {
+            PageStore::Uncompressed { used_chars, .. } => {
+                let used = usize::try_from(used_chars).ok().and_then(|n| n.checked_mul(2));
+                0..used.unwrap_or(usize::MAX).min(bytes.len())
+            }
+            PageStore::Compressed { .. } => 0..bytes.len(),
+        };
+        // the page by itself, the only one of its dictionary
+        let handles_at = bytes.len();
+        for h in handles.as_chunks::<8>().0 {
+            let h = record_handle(h);
+            if h.page as usize != p {
+                return Ok(false);
+            }
+            bytes.extend_from_slice(&h.offset.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let pages = vec![StoredPage {
+            info: info.clone(),
+            buffer,
+            code: code.clone(),
+        }];
+        if !in_order(&bytes, &pages, bytes.get(handles_at..).unwrap_or_default()) {
+            return Ok(false);
+        }
+        let page = StoredDictionary {
+            bytes,
+            len: *count,
+            kind: Kind::Text {
+                pages,
+                handles: handles_at,
+            },
+        };
+        let (mut symbols, mut text) = (Vec::new(), String::new());
+        for i in 0..*count {
+            let given = texts.get(first.saturating_add(i)).unwrap_or_default();
+            if !page.holds(i, given, &mut symbols, &mut text)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    });
+    same.into_iter().try_fold(true, |all, one| Ok(all && one?))
+}
+
+/// Bytes read for what precedes the first page of a dictionary of texts.
+const TEXTS_HEAD: usize = 64;
+/// Bytes read for what precedes the store of a page, its code included.
+const PAGE_HEAD: usize = 512;
+/// The count and the size of the record handles.
+const HANDLES_HEAD: usize = 12;
 
 /// The `N` bytes of element `i` of the array that starts at `at`.
 fn word<const N: usize>(bytes: &[u8], at: usize, i: usize) -> Option<[u8; N]> {
@@ -235,6 +616,50 @@ fn in_order(bytes: &[u8], pages: &[StoredPage], handles: &[u8]) -> bool {
         last = Some(h);
     }
     true
+}
+
+/// The different beginnings of some texts, numbered from 1 as they are met.
+pub struct Beginnings {
+    most: usize,
+    texts: Vec<Box<[u8]>>,
+    numbers: HashMap<Box<[u8]>, u16>,
+    /// More of them are not numbered.
+    room: usize,
+    page: Option<u32>,
+    starts: Starts,
+}
+
+impl Beginnings {
+    /// Those of `most` characters, [`FEW`] at most, no more than `room` different ones.
+    pub fn new(most: usize, room: usize) -> Beginnings {
+        Beginnings {
+            most: most.min(FEW),
+            texts: Vec::new(),
+            numbers: HashMap::new(),
+            room: room.min(usize::from(u16::MAX) - 1),
+            page: None,
+            starts: Starts::new(),
+        }
+    }
+
+    /// The characters of each: one shorter than asked for is a whole text.
+    pub fn texts(&self) -> &[Box<[u8]>] {
+        &self.texts
+    }
+
+    /// The number of `text`; `None`: there are too many.
+    pub fn number(&mut self, text: &[u8]) -> Option<u16> {
+        if let Some(k) = self.numbers.get(text) {
+            return Some(*k);
+        }
+        if self.texts.len() >= self.room {
+            return None;
+        }
+        self.texts.push(text.into());
+        let k = u16::try_from(self.texts.len()).ok()?;
+        self.numbers.insert(text.into(), k);
+        Some(k)
+    }
 }
 
 /// The values of a column's data ids, decoded one at a time as [`crate::ids_to_values`] decodes
@@ -441,9 +866,85 @@ mod tests {
                     if read {
                         assert_eq!(CellValue::Text(text.clone()), got.unwrap(), "id {id}");
                     }
+                    // (added to what is there, and nothing when some character is not ASCII)
+                    let mut all = b"before".to_vec();
+                    let i = id.wrapping_sub(FIRST_DATA_ID) as usize;
+                    let pushed = stored.push_ascii(i, &mut all).unwrap();
+                    assert_eq!(pushed, read && text.is_ascii(), "id {id}: {text:?}");
+                    let want = if pushed { text.as_str() } else { "" };
+                    assert_eq!(all, format!("before{want}").into_bytes(), "id {id}");
+                    // (its first characters alone, whatever comes after them)
+                    for most in [0, 1, 3, 9] {
+                        let mut some = b"before".to_vec();
+                        let start: String = text.chars().take(most).collect();
+                        let pushed = stored.push_ascii_start(i, most, &mut some).unwrap();
+                        assert_eq!(pushed, read && start.is_ascii(), "id {id}: {text:?} {most}");
+                        let want = if pushed { start.as_str() } else { "" };
+                        assert_eq!(some, format!("before{want}").into_bytes(), "id {id} {most}");
+                    }
                 }
             }
         }
+    }
+
+    /// The starts of many texts read together are those read one by one, up to a text that is not ASCII there.
+    #[test]
+    fn starts_read_together_are_those_read_one_by_one() {
+        let (mut met, mut told) = (0, 0);
+        for bytes in samples() {
+            let Some(stored) = StoredDictionary::open(bytes)
+                .unwrap()
+                .filter(StoredDictionary::is_text)
+            else {
+                continue;
+            };
+            for most in [0, 1, 3, 4, 9, 16, 17, usize::MAX] {
+                let (mut all, mut ends, mut at) = (Vec::new(), Vec::new(), 0);
+                while at < stored.len() {
+                    let n = stored
+                        .push_ascii_starts((at, stored.len()), most, &mut all, &mut ends)
+                        .unwrap();
+                    at += n;
+                    met += n;
+                    if at < stored.len() {
+                        assert!(
+                            !stored.push_ascii_start(at, most, &mut Vec::new()).unwrap(),
+                            "{at}"
+                        );
+                        ends.push(all.len() as u32);
+                        at += 1;
+                    }
+                }
+                assert_eq!(ends.len(), stored.len());
+                // (and numbered by their beginnings, a few or many at once)
+                if most <= FEW {
+                    let mut seen = Beginnings::new(most, 1 << 12);
+                    let (mut numbers, mut at) = (Vec::new(), 0);
+                    while at < stored.len() {
+                        let n = stored.beginnings((at, 7 + at), &mut seen, &mut numbers).unwrap();
+                        at += n;
+                        if n == 0 {
+                            numbers.push(0);
+                            at += 1;
+                        }
+                    }
+                    for (i, k) in numbers.iter().enumerate().filter(|(_, k)| **k != 0) {
+                        let mut own = Vec::new();
+                        assert!(stored.push_ascii_start(i, most, &mut own).unwrap());
+                        assert_eq!(&*seen.texts()[usize::from(*k) - 1], own.as_slice(), "{i} {most}");
+                        told += 1;
+                    }
+                }
+                let mut from = 0;
+                for (i, end) in ends.iter().enumerate() {
+                    let mut own = Vec::new();
+                    stored.push_ascii_start(i, most, &mut own).unwrap();
+                    assert_eq!(all.get(from..*end as usize), Some(own.as_slice()), "{i} {most}");
+                    from = *end as usize;
+                }
+            }
+        }
+        assert!(met > 100 && told > 100, "{met} {told}");
     }
 
     /// Ids without a dictionary: value-encoded and raw columns.
@@ -580,5 +1081,57 @@ mod tests {
         none(StorageType::Long, Double, 0, 1.0);
         none(StorageType::Long, DateTime, 0, 1.0);
         none(StorageType::Real, Int64, 0, 1.0);
+    }
+
+    /// A dictionary read a page at a time is that of its texts, in memory and set aside, and of no others; a
+    /// damaged one is another one or an error.
+    #[test]
+    fn a_dictionary_read_by_pages_holds_its_texts() {
+        let dir = crate::tempdir::TempDir::new("dictionary-pages");
+        let aside = bicraft_env::aside::SetAside::new(dir.to_path_buf(), 0);
+        let mut next = draws(17);
+        for (count, wide) in [(70_000usize, false), (9_000, true), (3, false)] {
+            let texts: Vec<String> = (0..count)
+                .map(|i| match wide && i % 5 == 0 {
+                    true => format!("é{i} \u{4e00}{}", next(1000)),
+                    false => format!("text {i} {}", next(1 << 40)),
+                })
+                .collect();
+            let cells = texts.iter().map(|t| CellValue::Text(t.clone())).collect();
+            let column = crate::CodedColumn::from_values(cells).unwrap();
+            let pool = TextPool::of_column(&column).unwrap();
+            for string_compression in [StringCompression::WhenSmaller, StringCompression::Never] {
+                let options = EncodeOptions {
+                    string_compression,
+                    max_page_chars: 40_000,
+                    ..EncodeOptions::default()
+                };
+                let file_of =
+                    |texts: &[String]| dictionary_file(&DictionaryValues::Text(texts.to_vec()), &options);
+                let file = file_of(&texts);
+                assert!(dictionary_holds(&file.clone().into(), &pool).unwrap());
+                let there = aside.keep(file.clone());
+                assert_eq!(there.is_aside(), file.len() > 256 << 10);
+                assert!(dictionary_holds(&there, &pool).unwrap());
+                let mut others = texts.clone();
+                others[count / 2].push('x');
+                assert!(!dictionary_holds(&file_of(&others).into(), &pool).unwrap());
+                assert!(!dictionary_holds(&file_of(&texts[1..]).into(), &pool).unwrap());
+                for _ in 0..40 {
+                    let mut bad = file.clone();
+                    let at = next(bad.len() as u64) as usize;
+                    bad[at] ^= 1 << next(8);
+                    // (what says nothing of the texts may change: they are then the same)
+                    if let Ok(true) = dictionary_holds(&bad.clone().into(), &pool) {
+                        let read = StoredDictionary::open(bad).unwrap().unwrap();
+                        let of = |i: usize| read.value(i).unwrap();
+                        assert!((0..count).all(|i| of(i) == Some(CellValue::Text(texts[i].clone()))));
+                    }
+                    let mut cut = file.clone();
+                    cut.truncate(next(file.len() as u64) as usize);
+                    assert!(!matches!(dictionary_holds(&cut.into(), &pool), Ok(true)));
+                }
+            }
+        }
     }
 }

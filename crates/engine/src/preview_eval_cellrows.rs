@@ -27,6 +27,7 @@ use super::super::super::{Bind, MAX_EXPR_DEPTH, MAX_MEASURE_DEPTH, reads_data};
 use super::super::keyed::{Part, own_function};
 use super::super::{pure_function, word_argument};
 use super::{At, Cells, Done, Engine, Env, FCtx, Halt, Level, NONE, Node, PerKey, STEP, Scope, TabId};
+use crate::preview::bound;
 
 /// Fewest rows of a table whose conditions are evaluated this way.
 #[cfg(not(test))]
@@ -417,7 +418,7 @@ impl Engine<'_, '_> {
     pub(super) fn one_by_one(&mut self, e: &Expr, at: &At, cells: &mut Cells<'_>) -> Done<Node> {
         let seen = self.touched(e, false, at)?;
         let keys = self.keys(&seen, cells)?;
-        if at.row.is_some() || keys.count.saturating_mul(at.level.parts) > ONE_BY_ONE {
+        if at.row.is_some() || keys.count.saturating_mul(at.level.parts) > bound(ONE_BY_ONE, 2) {
             return Err(Halt::Leave);
         }
         Ok(Node::PerKey(Box::new(PerKey {
@@ -454,7 +455,7 @@ impl Engine<'_, '_> {
             size = size.checked_mul(l.card.max(1)).ok_or(Halt::Leave)?;
             parts.push((self.col(l.col)?, l));
         }
-        if size > MAX_KEYS {
+        if size > bound(MAX_KEYS, 8) {
             return Err(Halt::Leave);
         }
         let keys = self.keys(&seen, cells)?;

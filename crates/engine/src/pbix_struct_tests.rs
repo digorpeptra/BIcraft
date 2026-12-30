@@ -105,6 +105,33 @@ fn coerce_and_infer() {
     assert_eq!(v, vec![CellValue::Decimal(25_000)]);
 }
 
+/// A column that is of its type already is given as it is, whatever its type is called; one that is not is converted.
+#[test]
+fn a_column_of_its_type_is_not_copied() {
+    use DataType::{Boolean, DateTime, Decimal, Double, Int64, Unknown};
+    let of = |v: &[CellValue]| CodedColumn::from_slice(v).unwrap();
+    let (real, whole) = (
+        of(&[CellValue::Real(0.5), CellValue::Null]),
+        of(&[CellValue::Real(2.0)]),
+    );
+    let int = of(&[CellValue::Null, CellValue::Int(2)]);
+    for (values, t, own) in [
+        (&real, Double, true),
+        (&real, Unknown, true),
+        (&real, Decimal, false),
+        (&real, DateTime, false),
+        (&whole, Double, true),
+        (&whole, Unknown, false),
+        (&int, Int64, true),
+        (&int, Double, false),
+        (&int, Boolean, false),
+    ] {
+        assert_eq!(is_of(values, t), own, "{t:?}");
+        let rows = coerce(values.to_vec(), t).map(|r| r.0);
+        assert_eq!(coerce_coded(values.clone(), t).map(|c| c.to_vec()), rows, "{t:?}");
+    }
+}
+
 /// A computed column's distinct values are converted as its rows are, the first row that does not fit
 /// named.
 #[test]
@@ -120,11 +147,11 @@ fn coded_values_are_coerced_as_their_rows() {
     let coded = CodedColumn::from_slice(&rows).unwrap();
     for t in [DataType::Double, DataType::Decimal, DataType::Unknown] {
         let want = coerce(rows.clone(), t).unwrap().0;
-        assert_eq!(coerce_coded(&coded, t).unwrap().to_vec(), want, "{t:?}");
+        assert_eq!(coerce_coded(coded.clone(), t).unwrap().to_vec(), want, "{t:?}");
     }
     for t in [DataType::Int64, DataType::String] {
         let want = coerce(rows.clone(), t).unwrap_err();
-        assert_eq!(coerce_coded(&coded, t).unwrap_err(), want, "{t:?}");
+        assert_eq!(coerce_coded(coded.clone(), t).unwrap_err(), want, "{t:?}");
     }
 }
 
@@ -148,7 +175,7 @@ fn a_save_over_the_memory_limit_is_refused() {
         };
         let out = written_part(part, model, &ld);
         assert_eq!(pool.stats().used, 0, "every reservation is given back");
-        out.map(|bytes| (bytes, pool.stats().peak))
+        out.map(|bytes| (bytes.into_vec().unwrap(), pool.stats().peak))
     };
     let read = |b: &[u8]| bicraft_pbix::read_data_model(b).unwrap();
     let edited = model.clone();
@@ -247,7 +274,7 @@ fn rows_written_again_for_a_relationship_are_counted() {
         };
         let out = written_part(part, model, &ld);
         assert_eq!(pool.stats().used, 0, "every reservation is given back");
-        out.map(|bytes| (bytes, pool.stats().peak))
+        out.map(|bytes| (bytes.into_vec().unwrap(), pool.stats().peak))
     };
     let mut stored = part.clone();
     stored.data = write(part, &model, None).unwrap().0;
@@ -1312,7 +1339,7 @@ fn packed_chunks_map_onto_the_columns_as_their_cells() {
     ];
     // through the cells, as before
     let by_cells = |m: &mut SemanticModel, chunks: &[Chunk]| -> Result<Cols, String> {
-        let mut all: Cols = Vec::new();
+        let mut all: JoinedCols = Vec::new();
         let mut rows = 0;
         for c in chunks {
             let result = c
@@ -1327,7 +1354,7 @@ fn packed_chunks_map_onto_the_columns_as_their_cells() {
             append_cols(&mut all, coded(cols)?)?;
             rows += n;
         }
-        Ok(all)
+        joined_cols(all)
     };
     let by_chunks = |m: &mut SemanticModel, chunks: &[Chunk]| -> Result<Cols, String> {
         let mut all: GrowingCols = Vec::new();
@@ -1435,4 +1462,19 @@ fn rows_numbered_together_are_those_read() {
         assert_eq!(name, expected);
         assert!(made == pushed && made.codes() == pushed.codes(), "{name}");
     }
+}
+
+/// Large columns are numbered one after the other, small ones together, each once.
+#[test]
+fn columns_are_numbered_by_turns_that_fit() {
+    assert_eq!(
+        super::turns(&[10, 500, 20, 400, 30], 100),
+        [vec![1], vec![3, 4, 2, 0]]
+    );
+    assert_eq!(
+        super::turns(&[10, 60, 20, 80, 50], 100),
+        [vec![3], vec![1], vec![4, 2, 0]]
+    );
+    assert_eq!(super::turns(&[1, 2, 3], 100), [vec![2, 1, 0]]);
+    assert!(super::turns(&[], 100).is_empty());
 }

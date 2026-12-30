@@ -15,6 +15,11 @@
 //! at once when the line is full ([`Refused::Full`]), and leaves it when its caller is gone
 //! ([`Caller`]).
 //!
+//! A command that waits behind long reads would hold everybody up: the reads that came before it run
+//! on, those that come after wait for it. Once it has waited for [`PATIENCE`], the reads that may
+//! run elsewhere are told so ([`SessionLock::held_back`]), and those running that said they would give
+//! way ([`SessionLock::read_unless`]) are asked to.
+//!
 //! A blocking [`SessionLock::read`] or [`SessionLock::write`] counts itself in a caller's gauge
 //! while it waits at the gate (`bicraft_tool_calls_queued`): under the gate's mutex, after a writer
 //! has announced itself, so a count seen means the call is in the queue the policy orders.
@@ -84,12 +89,26 @@ pub(super) enum Refused {
 /// Longest wait between two looks at whether the caller is gone, or its wait is to stop.
 const LOOK: Duration = Duration::from_millis(100);
 
+/// How long a command waits for the reads running before those that can are asked to give way.
+pub(super) const PATIENCE: Duration = Duration::from_millis(250);
+
+/// Raised when a command waits for the read that carries it.
+pub(super) type GiveWay = Arc<AtomicBool>;
+
+/// A read running.
+struct Reading {
+    ticket: u64,
+    who: u64,
+    gives_way: Option<GiveWay>,
+}
+
 #[derive(Default)]
 struct Gate {
-    /// The caller of each read running.
-    reading: Vec<u64>,
+    reading: Vec<Reading>,
     writer: bool,
     writers_waiting: usize,
+    /// When each command that waits came ([`SessionLock::write_until`]).
+    commands: Vec<Instant>,
     /// The reads waiting, as they came: (ticket, caller).
     line: Vec<(u64, u64)>,
     ticket: u64,
@@ -100,9 +119,23 @@ impl Gate {
         !self.writer && self.reading.is_empty()
     }
 
+    /// Whether a command has waited for the reads running longer than [`PATIENCE`].
+    fn held_back(&self) -> bool {
+        !self.writer && self.commands.iter().any(|since| since.elapsed() >= PATIENCE)
+    }
+
+    /// Asks the reads that said they would to give way to the command that waits.
+    fn ask_to_give_way(&self) {
+        if self.held_back() {
+            for flag in self.reading.iter().filter_map(|r| r.gives_way.as_ref()) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     /// Whether a read may enter now, and the one of `ticket` is the next.
     fn next_is(&self, ticket: u64, max: usize) -> bool {
-        let running = |who: u64| self.reading.iter().filter(|r| **r == who).count();
+        let running = |who: u64| self.reading.iter().filter(|r| r.who == who).count();
         // one place is left to the others
         let share = max.saturating_sub(1).max(1);
         !self.writer
@@ -124,6 +157,8 @@ impl Gate {
 pub(super) struct SessionLock<T> {
     gate: Mutex<Gate>,
     changed: Condvar,
+    /// [`Gate::held_back`] as last seen by whoever waits, at most [`LOOK`] ago.
+    held_back: AtomicBool,
     data: RwLock<T>,
     max_readers: usize,
     max_waiting: usize,
@@ -142,7 +177,7 @@ pub(super) struct WriteGuard<'a, T> {
     _slot: Slot<'a, T>,
 }
 
-/// A place taken in the gate: a read's, by its caller, or the writer's (`None`).
+/// A place taken in the gate: a read's, by its ticket, or the writer's (`None`).
 struct Slot<'a, T> {
     lock: &'a SessionLock<T>,
     read: Option<u64>,
@@ -155,6 +190,7 @@ impl<T> SessionLock<T> {
         Self {
             gate: Mutex::new(Gate::default()),
             changed: Condvar::new(),
+            held_back: AtomicBool::new(false),
             data: RwLock::new(value),
             max_readers: max_readers.max(1),
             max_waiting,
@@ -187,6 +223,8 @@ impl<T> SessionLock<T> {
             q.fetch_add(1, Ordering::SeqCst);
         }
         while !ready(&g) {
+            self.held_back.store(g.held_back(), Ordering::SeqCst);
+            g.ask_to_give_way();
             let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
             let refused = if watched.is_some_and(Caller::is_gone) {
                 Some(Refused::Gone)
@@ -199,6 +237,7 @@ impl<T> SessionLock<T> {
             };
             if let Some(why) = refused {
                 give_up(&mut g);
+                self.held_back.store(g.held_back(), Ordering::SeqCst);
                 if let Some(q) = queued {
                     q.fetch_sub(1, Ordering::SeqCst);
                 }
@@ -218,6 +257,7 @@ impl<T> SessionLock<T> {
             };
         }
         enter(&mut g);
+        self.held_back.store(g.held_back(), Ordering::SeqCst);
         if let Some(q) = queued {
             q.fetch_sub(1, Ordering::SeqCst);
         }
@@ -231,11 +271,29 @@ impl<T> SessionLock<T> {
     pub(super) fn read(&self, queued: Option<&AtomicUsize>) -> ReadGuard<'_, T> {
         // neither a time limit nor a caller to watch: never refused
         let who = caller().who;
-        let _ = self.line_up(who, None, queued, None, None);
-        self.reading(who)
+        let ticket = self.line_up(who, None, queued, None, None, None);
+        self.reading(ticket.unwrap_or_default())
     }
 
-    /// Waits in line until the read of `who` may run, and counts it as running.
+    /// [`SessionLock::read`], given up (`None`) once `stop` says so.
+    pub(super) fn read_until(
+        &self,
+        queued: Option<&AtomicUsize>,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<ReadGuard<'_, T>> {
+        let who = caller().who;
+        let ticket = self.line_up(who, None, queued, None, Some(stop), None).ok()?;
+        Some(self.reading(ticket))
+    }
+
+    /// Whether a command waits for the reads running, and has for long: a read that can do without
+    /// this session had better not wait behind it. (Takes no lock: a read in line asks.)
+    pub(super) fn held_back(&self) -> bool {
+        self.held_back.load(Ordering::SeqCst)
+    }
+
+    /// Waits in line until the read of `who` may run, and counts it as running, under the ticket given
+    /// back.
     fn line_up(
         &self,
         who: u64,
@@ -243,7 +301,8 @@ impl<T> SessionLock<T> {
         queued: Option<&AtomicUsize>,
         caller: Option<&Caller>,
         stop: Option<&dyn Fn() -> bool>,
-    ) -> Result<(), Refused> {
+        gives_way: Option<GiveWay>,
+    ) -> Result<u64, Refused> {
         let max = self.max_readers;
         let mut g = self.gate();
         let ticket = g.ticket;
@@ -258,24 +317,69 @@ impl<T> SessionLock<T> {
             |g| g.next_is(ticket, max),
             |g| {
                 g.leave_line(ticket);
-                g.reading.push(who);
+                g.reading.push(Reading {
+                    ticket,
+                    who,
+                    gives_way,
+                });
             },
             |g| g.leave_line(ticket),
         )
+        .map(|()| ticket)
     }
 
-    /// The access of a read counted as running.
-    fn reading(&self, who: u64) -> ReadGuard<'_, T> {
+    /// The access of the read counted as running under `ticket`.
+    fn reading(&self, ticket: u64) -> ReadGuard<'_, T> {
         ReadGuard {
             guard: self.data.read().unwrap_or_else(PoisonError::into_inner),
             _slot: Slot {
                 lock: self,
-                read: Some(who),
+                read: Some(ticket),
             },
         }
     }
 
+    /// Exclusive access for a command, waiting as long as it takes, given up (`None`) once `stop` says
+    /// so; counted in `queued` while it waits. It does not wait long for the reads that can give way.
+    pub(super) fn write_until(
+        &self,
+        queued: Option<&AtomicUsize>,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<WriteGuard<'_, T>> {
+        let since = Instant::now();
+        let mut g = self.gate();
+        g.writers_waiting = g.writers_waiting.saturating_add(1);
+        g.commands.push(since);
+        let leaves = |g: &mut Gate| {
+            g.writers_waiting = g.writers_waiting.saturating_sub(1);
+            if let Some(i) = g.commands.iter().position(|c| *c == since) {
+                g.commands.swap_remove(i);
+            }
+        };
+        let entered = self.wait_for(
+            g,
+            None,
+            queued,
+            None,
+            Some(stop),
+            Gate::idle,
+            |g| {
+                leaves(g);
+                g.writer = true;
+            },
+            leaves,
+        );
+        entered.ok().map(|()| WriteGuard {
+            guard: self.data.write().unwrap_or_else(PoisonError::into_inner),
+            _slot: Slot {
+                lock: self,
+                read: None,
+            },
+        })
+    }
+
     /// Exclusive access, waiting as long as it takes; counted in `queued` while it waits.
+    #[cfg(test)]
     pub(super) fn write(&self, queued: Option<&AtomicUsize>) -> WriteGuard<'_, T> {
         let mut g = self.gate();
         g.writers_waiting = g.writers_waiting.saturating_add(1);
@@ -309,18 +413,19 @@ impl<T> SessionLock<T> {
         wait: Option<Duration>,
         queued: Option<&AtomicUsize>,
     ) -> Result<ReadGuard<'_, T>, Refused> {
-        self.read_while(wait, queued, None)
+        self.read_while(wait, queued, None, None)
     }
 
     /// [`SessionLock::read_within`], leaving the line ([`Refused::Stopped`]) once `stop` says so,
-    /// looked at while the read waits.
+    /// looked at while the read waits. `gives_way` is raised while it runs when a command waits for it.
     pub(super) fn read_unless(
         &self,
         wait: Option<Duration>,
         queued: Option<&AtomicUsize>,
         stop: &dyn Fn() -> bool,
+        gives_way: Option<GiveWay>,
     ) -> Result<ReadGuard<'_, T>, Refused> {
-        self.read_while(wait, queued, Some(stop))
+        self.read_while(wait, queued, Some(stop), gives_way)
     }
 
     fn read_while(
@@ -328,6 +433,7 @@ impl<T> SessionLock<T> {
         wait: Option<Duration>,
         queued: Option<&AtomicUsize>,
         stop: Option<&dyn Fn() -> bool>,
+        gives_way: Option<GiveWay>,
     ) -> Result<ReadGuard<'_, T>, Refused> {
         let c = caller();
         let full = {
@@ -341,8 +447,8 @@ impl<T> SessionLock<T> {
         if full {
             return Err(Refused::Full);
         }
-        self.line_up(c.who, wait, queued, Some(&c), stop)?;
-        Ok(self.reading(c.who))
+        let ticket = self.line_up(c.who, wait, queued, Some(&c), stop, gives_way)?;
+        Ok(self.reading(ticket))
     }
 
     /// Exclusive access: announces itself (new readers wait), then waits for the running ones.
@@ -406,8 +512,8 @@ impl<T> Drop for Slot<'_, T> {
         let mut g = self.lock.gate();
         match self.read {
             None => g.writer = false,
-            Some(who) => {
-                if let Some(i) = g.reading.iter().position(|r| *r == who) {
+            Some(ticket) => {
+                if let Some(i) = g.reading.iter().position(|r| r.ticket == ticket) {
                     g.reading.swap_remove(i);
                 }
             }
@@ -518,6 +624,44 @@ mod tests {
         assert_eq!(queued.load(Ordering::SeqCst), 0, "nobody waits any more");
     }
 
+    /// A command that waits asks the reads that can to give way, and them alone; whoever comes is told
+    /// not to wait behind it, until it has run or its caller has left.
+    #[test]
+    fn a_command_does_not_wait_for_the_reads_that_can_give_way() {
+        let l = SessionLock::new((), 4, 64);
+        let flag = GiveWay::default();
+        let left = AtomicBool::new(false);
+        let gives = l.read_unless(None, None, &|| false, Some(Arc::clone(&flag)));
+        std::thread::scope(|sc| {
+            let command = sc.spawn(|| l.write_until(None, &|| false).is_some());
+            while !flag.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            assert!(l.held_back() && !command.is_finished());
+            // one in line leaves it as soon as it is told
+            assert_eq!(
+                l.read_unless(None, None, &|| l.held_back(), None).err(),
+                Some(Refused::Stopped)
+            );
+            drop(gives);
+            assert!(command.join().unwrap());
+        });
+        assert!(!l.held_back() && l.is_free());
+        // behind a read that cannot, a command waits until its caller leaves
+        let stays = l.read(None);
+        std::thread::scope(|sc| {
+            let command = sc.spawn(|| l.write_until(None, &|| left.load(Ordering::SeqCst)).is_none());
+            while !l.held_back() {
+                std::thread::yield_now();
+            }
+            left.store(true, Ordering::SeqCst);
+            assert!(command.join().unwrap());
+        });
+        assert!(!l.held_back());
+        drop(stays);
+        assert!(l.is_free());
+    }
+
     #[test]
     fn a_timed_out_writer_lets_readers_in_again() {
         let l = SessionLock::new((), 1, 64);
@@ -599,7 +743,10 @@ mod tests {
         let stop = AtomicBool::new(false);
         let held = l.write(None);
         std::thread::scope(|sc| {
-            let waits = sc.spawn(|| l.read_unless(None, None, &|| stop.load(Ordering::SeqCst)).err());
+            let waits = sc.spawn(|| {
+                l.read_unless(None, None, &|| stop.load(Ordering::SeqCst), None)
+                    .err()
+            });
             while l.gate().line.is_empty() {
                 std::thread::yield_now();
             }
@@ -611,7 +758,7 @@ mod tests {
         });
         drop(held);
         assert!(l.is_free());
-        assert!(l.read_unless(None, None, &|| false).is_ok());
+        assert!(l.read_unless(None, None, &|| false, None).is_ok());
     }
 
     #[test]

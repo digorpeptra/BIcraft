@@ -34,6 +34,7 @@ impl Rng {
     pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n.max(1)
     }
+    /// One of `v`. Where a `&str` is expected of a list of texts, name it (`pick::<&str>`): the oldest compiler accepted takes `str`.
     pub(super) fn pick<'a, T>(&mut self, v: &'a [T]) -> &'a T {
         &v[self.below(v.len() as u64) as usize]
     }
@@ -85,8 +86,23 @@ pub(super) fn packed(c: ColData, seg: usize) -> ColData {
 
 /// The model of `sp`, its data made from `seed`.
 pub(super) fn model(sp: &Spec, seed: u64) -> Session {
+    model_in(sp, seed, "en-US")
+}
+
+/// [`model`] in another language.
+pub(super) fn model_in(sp: &Spec, seed: u64, culture: &str) -> Session {
+    model_with(sp, seed, culture, 0)
+}
+
+/// [`model`], the numbers of the sales by the codes of their values, as a table loaded from a source has them: not by ids
+/// that say the values.
+pub(super) fn model_coded(sp: &Spec, seed: u64) -> Session {
+    model_with(sp, seed, "en-US", usize::MAX)
+}
+
+fn model_with(sp: &Spec, seed: u64, culture: &str, value_card: usize) -> Session {
     let mut s = Session::new();
-    let mut steps: Vec<(&str, Value)> = vec![("model.new", json!({"name": "Fuzz", "culture": "en-US"}))];
+    let mut steps: Vec<(&str, Value)> = vec![("model.new", json!({"name": "Fuzz", "culture": culture}))];
     let tables: [(&str, &[(&str, &str)]); 4] = [
         (
             "Produit",
@@ -278,7 +294,11 @@ pub(super) fn model(sp: &Spec, seed: u64) -> Session {
     let cols = names
         .iter()
         .zip(v)
-        .map(|(n, vals)| (n.to_string(), packed(col(vals), sp.seg)))
+        .map(|(n, vals)| {
+            let c = col(vals);
+            let codes = Codes::pack_with(&c, sp.seg, value_card);
+            (n.to_string(), ColData { codes, ..c })
+        })
         .collect();
     super::super::inject_table(&s, "Ventes", sp.rows as usize, cols);
     s

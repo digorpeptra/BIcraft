@@ -13,8 +13,9 @@
 //!   with named parameters ([`sql`]);
 //! - Databricks types mapped to M types ([`types`]).
 //!
-//! Network access is limited to `https://<host>` of the query (no proxy, no redirect); large
-//! results through presigned `EXTERNAL_LINKS` only when [`Settings::external_links`] allows it.
+//! Network access is limited to `https://<host>` of the query (no redirect); large results come as
+//! Arrow files through presigned `EXTERNAL_LINKS` only when [`Settings::external_links`] allows it
+//! (`docs/formats/databricks-results.md`).
 //! Authentication is a personal access token (or any bearer token) the caller supplies through a
 //! [`TokenProvider`], read once, at the first request; it is never logged, displayed or written.
 //! See `docs/formats/data-sources.md`, *Databricks connector*.
@@ -29,6 +30,8 @@
 )]
 
 mod api;
+mod arrow;
+mod links;
 pub mod sql;
 mod types;
 
@@ -38,8 +41,8 @@ use std::time::Duration;
 
 pub use api::{Executed, read_answer};
 use bicraft_data::connect::{
-    Arg, ConnectError, ConnectErrorKind, Connector, NativeQuery, NavEntry, RemoteColumn, RemoteQuery,
-    RemoteRows, Source,
+    Arg, ColumnChunks, ConnectError, ConnectErrorKind, Connector, NativeQuery, NavEntry, RemoteColumn,
+    RemoteQuery, RemoteRows, Source,
 };
 use bicraft_data::remote_sql::{self, TestEndpoint};
 
@@ -83,10 +86,14 @@ pub(crate) type TokenCell = bicraft_data::remote_sql::TokenCell<Token>;
 /// How the connector talks to the API.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// Fetch large results through presigned cloud-storage links (`EXTERNAL_LINKS`): requests
-    /// then also go to the cloud storage host the API names (without the token). Off: results
-    /// are inline, which the API caps at 25 MiB per statement.
+    /// Fetch large results as Arrow files through presigned cloud-storage links
+    /// (`EXTERNAL_LINKS`): requests then also go to the cloud storage host the API names (without
+    /// the token). Off: results are inline JSON, which the API caps at 25 MiB per statement.
     pub external_links: bool,
+    /// Result files read at the same time.
+    pub parallel_files: usize,
+    /// Longest time the files of one result may take (the API keeps them one hour).
+    pub files_wait: Duration,
     /// `wait_timeout` of a statement, in seconds (the API accepts 5–50).
     pub wait_timeout_s: u32,
     /// Longest time one statement may take before it is cancelled.
@@ -106,6 +113,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             external_links: false,
+            parallel_files: 4,
+            files_wait: Duration::from_secs(60 * 60),
             wait_timeout_s: 30,
             max_wait: Duration::from_secs(15 * 60),
             poll_initial: Duration::from_millis(500),
@@ -304,7 +313,30 @@ fn texts(a: &api::Answer, i: usize) -> Vec<String> {
 
 const MAX_LISTING: usize = 1_000_000;
 
+/// The most rows a query is limited to for its answer to be asked inline first.
+const FEW_ROWS: u64 = 1_000;
+
 impl DbxSource {
+    /// Runs `q` and writes its rows to `out`.
+    fn rows(
+        &mut self,
+        q: &RemoteQuery,
+        max_rows: usize,
+        out: &mut api::Rows<'_, '_>,
+    ) -> Result<(), ConnectError> {
+        if let (Some(st), []) = (&self.native, q.table.as_slice()) {
+            return self.client.fetch(st, false, max_rows, out);
+        }
+        if q.table.len() != 3 {
+            return Err(unsupported("a Databricks table is catalog.schema.table"));
+        }
+        // a limit, or a grouping without keys (one row)
+        let few =
+            q.limit.is_some_and(|n| n <= FEW_ROWS) || q.group.as_ref().is_some_and(|g| g.keys.is_empty());
+        let st = self.statement(q)?;
+        self.client.fetch(&st, few, max_rows, out)
+    }
+
     /// The statement of `q`, with the columns its row expressions read
     /// ([`RemoteQuery::row_columns`]).
     fn statement(&mut self, q: &RemoteQuery) -> Result<sql::Statement, ConnectError> {
@@ -398,14 +430,33 @@ impl Source for DbxSource {
     }
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
-        if let (Some(st), []) = (&self.native, q.table.as_slice()) {
-            return api::typed_rows(self.client.run(st, max_rows)?);
-        }
-        if q.table.len() != 3 {
-            return Err(unsupported("a Databricks table is catalog.schema.table"));
-        }
-        let st = self.statement(q)?;
-        api::typed_rows(self.client.run(&st, max_rows)?)
+        let mut all: Option<RemoteRows> = None;
+        self.fetch_chunked(q, max_rows, &mut |mut rows| {
+            match &mut all {
+                Some(a) => a.rows.append(&mut rows.rows),
+                None => all = Some(rows),
+            }
+            Ok(())
+        })?;
+        Ok(all.unwrap_or_default())
+    }
+
+    fn fetch_chunked(
+        &mut self,
+        q: &RemoteQuery,
+        max_rows: usize,
+        chunk: &mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        self.rows(q, max_rows, &mut api::Rows::values(chunk))
+    }
+
+    fn fetch_columns(
+        &mut self,
+        q: &RemoteQuery,
+        max_rows: usize,
+        out: &mut ColumnChunks<'_>,
+    ) -> Result<(), ConnectError> {
+        self.rows(q, max_rows, &mut api::Rows::columns(out))
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
