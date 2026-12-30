@@ -1,0 +1,1 @@
+DEFINE FUNCTION f = (x : NUMERIC, y) => x + COUNTROWS(FILTER(S, S[Qty] > y)) EVALUATE {f(1, 2), f([Units], -9223372036854775808)}

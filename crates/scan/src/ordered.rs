@@ -10,6 +10,7 @@
 //! row of the group adds zero in the other form, which changes nothing, so both give the same
 //! bits, on any number of threads.
 
+use bicraft_env::seams::Seam;
 use std::sync::Mutex;
 
 use crate::{
@@ -20,9 +21,9 @@ use crate::{
 /// Bytes a group's state takes while its rows are read.
 pub const STATE_BYTES: usize = 48;
 /// Fewest groups of a range: its states fit in a core's cache.
-const RANGE_GROUPS: usize = 1 << 12;
+const RANGE_GROUPS: Seam = Seam::new("scan::ordered::RANGE_GROUPS", 1 << 12);
 /// Most ranges the rows are routed to.
-const MAX_RANGES: usize = 1 << 10;
+const MAX_RANGES: Seam = Seam::new("scan::ordered::MAX_RANGES", 1 << 10);
 
 /// The sums of doubles by group, and the rows with a value.
 #[derive(Debug, Clone, Default)]
@@ -97,7 +98,7 @@ const ROUTED_BYTES: usize = 9;
 /// Rows routed at once: whole morsels; all of them when they take less than the states of every
 /// group, which would be held from one window to the next.
 fn window(rows: usize, groups: usize) -> usize {
-    let w = (ROUTED_DEFAULT_BYTES / ROUTED_BYTES).next_multiple_of(MORSEL);
+    let w = (ROUTED_DEFAULT_BYTES.get() / ROUTED_BYTES).next_multiple_of(MORSEL.get());
     if rows.saturating_mul(ROUTED_BYTES) <= groups.saturating_mul(STATE_BYTES) {
         return rows.max(1);
     }
@@ -106,7 +107,10 @@ fn window(rows: usize, groups: usize) -> usize {
 
 /// Groups of a range.
 fn range_groups(groups: usize) -> usize {
-    groups.div_ceil(MAX_RANGES).max(RANGE_GROUPS).next_power_of_two()
+    groups
+        .div_ceil(MAX_RANGES.get())
+        .max(RANGE_GROUPS.get())
+        .next_power_of_two()
 }
 
 /// The selected rows of a morsel by range of groups, in their order: one list as long as they are, not
@@ -191,20 +195,21 @@ pub(crate) fn by_windows(
     };
     for from in (0..sel.rows).step_by(step.max(1)) {
         let rows = step.min(sel.rows - from);
-        let morsels = rows.div_ceil(MORSEL);
+        let morsels = rows.div_ceil(MORSEL.get());
         // consecutive morsels per task, so that a range reads its rows in their order
         let tasks = configured_threads().saturating_mul(4).clamp(1, morsels);
         let share = morsels.div_ceil(tasks);
         let routed = pool::map(tasks, |task| {
-            let mut met: Vec<(u32, u32, u32)> = Vec::with_capacity(MORSEL);
+            let mut met: Vec<(u32, u32, u32)> = Vec::with_capacity(MORSEL.get());
             let mut scr = Scratch::default();
             let first = task.saturating_mul(share);
             let own = first..first.saturating_add(share).min(morsels);
             own.map(|m| {
-                let start = from.saturating_add(m.saturating_mul(MORSEL));
-                let end = start.saturating_add(MORSEL).min(sel.rows);
+                let start = from.saturating_add(m.saturating_mul(MORSEL.get()));
+                let end = start.saturating_add(MORSEL.get()).min(sel.rows);
                 met.clear();
                 for at in (start..end).step_by(BLOCK) {
+                    pool::read(BLOCK);
                     let len = BLOCK.min(end - at);
                     each_selected(&plan, Some(values), at, len, &mut scr, |_, g, v| {
                         // (at most `MAX_RANGES`, and below `per`)
@@ -216,7 +221,7 @@ pub(crate) fn by_windows(
             .collect::<Vec<Routed>>()
         })?;
         // (a morsel's number is its place among all: the windows are of whole ones)
-        let first = u32::try_from(from / MORSEL).ok()?;
+        let first = u32::try_from(from / MORSEL.get()).ok()?;
         let last = from.saturating_add(rows) >= sel.rows;
         let totals = out.sums.chunks_mut(per).zip(out.counts.chunks_mut(per));
         let parts: Vec<Mutex<Option<Part<'_>>>> = states

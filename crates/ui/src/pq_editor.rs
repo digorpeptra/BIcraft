@@ -123,6 +123,7 @@ pub const COMMANDS: &[&str] = &[
     DETECT_TYPES,
     crate::pq_deps::DEPENDENCIES,
     pq_forms::EXAMPLES,
+    crate::pq_combine::COMBINE,
     pq_forms::FUNCTIONS,
     pq_forms::DIAGNOSTICS,
     pq_forms::DIAGNOSTICS_START,
@@ -565,6 +566,8 @@ pub enum Form {
     Examples(pq_forms::Examples),
     /// Add column › Invoke custom function.
     Invoke(pq_forms::Invoke),
+    /// Home › Combine files.
+    Combine(crate::pq_combine::Combine),
 }
 
 /// One new column of Group by (`op` indexes [`AGGS`]).
@@ -621,6 +624,8 @@ pub enum FieldKind {
     /// A whole number.
     Int,
     Number,
+    /// Whole numbers going up, separated by commas ([`crate::pq_columns::positions`]).
+    Positions,
     /// A value of the first picked column's type ([`typed_value`]).
     Value,
 }
@@ -672,6 +677,10 @@ pub struct Editor {
     pub asked_files: bool,
     pub busy: bool,
     pub problem: Option<String>,
+    /// What was copied last, said until another preview is shown.
+    pub said: Option<String>,
+    /// The View tab's switches of how the window looks (the preferences').
+    pub look: crate::pq_columns::Look,
     /// Someone else changed a query while it was edited here, and the window said so: the next Close
     /// & Apply replaces theirs.
     pub clash: bool,
@@ -864,6 +873,10 @@ pub enum Step {
     ExpandNames(u64, usize, String),
     /// Column from examples' formula for query `n` and what was typed.
     Examples(u64, usize, Vec<String>),
+    /// Combine files' example and queries, for query `n`.
+    Combined(u64, usize),
+    /// Function query `n` written anew from the sample it is tied to, which changed.
+    Follow(u64, usize),
     /// Invoke custom function's function queries.
     Functions(u64),
     /// The session's query diagnostics; `true`: stopped, to be shown.
@@ -971,6 +984,8 @@ pub fn open(app: &mut App, new: Vec<(String, String)>, data_root: Option<String>
         asked_files: false,
         busy: true,
         problem: None,
+        said: None,
+        look: app.prefs.pq_look,
         clash: false,
         generation: 1,
         pending: new,
@@ -1055,7 +1070,7 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
         .all(|k| params.get(*k).is_none()),
         NEW => params.get("names").is_none() && params.get("of").is_none(),
         RENAME => params.get("queries").is_none(),
-        FOLDING | NATIVE | DIAGNOSE | PROFILE | STEP_DIFF | DETECT_TYPES => {
+        FOLDING | NATIVE | DIAGNOSE | PROFILE | STEP_DIFF | DETECT_TYPES | crate::pq_combine::COMBINE => {
             params.get("name").is_none() && params.get("expression").is_none()
         }
         crate::pq_deps::DEPENDENCIES => params.get("queries").is_none(),
@@ -1274,6 +1289,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         .or_else(|| v.get("result_step").and_then(Value::as_str))
                         .map(str::to_string);
                     took_steps(app, qi, &v, step, !carried);
+                    follow_sample(app, qi);
                 }
                 Err(err) => e.problem = Some(clip(&err, 600)),
             }
@@ -1337,6 +1353,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     e.filter = None;
                     e.columns.clear();
                     took_steps(app, qi, &v, None, true);
+                    follow_sample(app, qi);
                 }
                 // the text stays in the Advanced editor, the draft as it was
                 Err(err) => e.problem = Some(clip(&err, 800)),
@@ -1451,6 +1468,23 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 f.answer(r);
             }
         }
+        Step::Combined(g, qi) if g == e.generation && e.selected == Some(qi) => {
+            if let Some(Form::Combine(f)) = e.form.as_mut() {
+                f.answer(r);
+            }
+        }
+        Step::Follow(g, fi) if g == e.generation => {
+            e.busy = false;
+            match r {
+                Ok(v) => {
+                    if let Some(q) = e.queries.get_mut(fi) {
+                        q.draft = s(&v, "expression");
+                        q.steps = None;
+                    }
+                }
+                Err(err) => e.problem = Some(clip(&err, 600)),
+            }
+        }
         Step::Functions(g) if g == e.generation => {
             if let Some(Form::Invoke(f)) = e.form.as_mut() {
                 f.answer(r);
@@ -1517,7 +1551,12 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                     // a rename changes no evaluation: the previews read follow the new names
                     let before = all_preview_keys(e);
                     if let Some(q) = e.queries.get_mut(qi) {
-                        q.name.clone_from(&new_name);
+                        let old = std::mem::replace(&mut q.name, new_name.clone());
+                        for f in &mut e.queries {
+                            if f.function_of.as_ref() == Some(&old) {
+                                f.function_of = Some(new_name.clone());
+                            }
+                        }
                     }
                     let mut reread = false;
                     for x in v.get("queries").and_then(Value::as_array).into_iter().flatten() {
@@ -2338,6 +2377,71 @@ fn with_drafts(e: &Editor, qi: usize, mut p: Value) -> Value {
     p
 }
 
+/// `p` evaluated as query `qi` is in the window: its folder, its connectors, the other drafts.
+pub(crate) fn evaluated(e: &Editor, qi: usize, p: Value) -> Value {
+    match e.queries.get(qi) {
+        Some(q) => with_drafts(e, qi, eval_params(e, q, p)),
+        None => p,
+    }
+}
+
+/// Query `qi` changed: a function tied to it is written anew from it, so the queries that call it
+/// show what they will load; a function changed itself follows its sample no more (as Close & Apply
+/// does in the model).
+fn follow_sample(app: &mut App, qi: usize) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let Some(q) = e.queries.get_mut(qi) else { return };
+    q.function_of = None;
+    let (name, m) = (q.name.clone(), q.draft.clone());
+    let Some(fi) = e
+        .queries
+        .iter()
+        .position(|f| f.function_of.as_ref() == Some(&name))
+    else {
+        return;
+    };
+    let drafts: Vec<Value> = e
+        .queries
+        .iter()
+        .map(|q| json!({"name": q.name, "expression": q.draft}))
+        .collect();
+    let p = json!({"expression": m, "of": name, "names": names(e), "queries": drafts});
+    e.busy = true;
+    let g = e.generation;
+    app.run(
+        Call {
+            id: CREATE_FUNCTION,
+            params: p,
+        },
+        Then::Pq(Step::Follow(g, fi)),
+    );
+}
+
+/// Combine files' OK: the queries it wrote come beside the one shown, which reads them.
+fn take_combined(app: &mut App, v: &Value) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let Some(qi) = e.selected else { return };
+    for x in v.get("queries").and_then(Value::as_array).into_iter().flatten() {
+        let mut q = new_query(s(x, "name"), s(x, "expression"));
+        q.load = false;
+        q.function_of = x.get("function_of").and_then(Value::as_str).map(str::to_string);
+        q.function = q.function_of.is_some();
+        if let Some(group) = x.get("group").and_then(Value::as_str) {
+            ensure_group(e, group);
+            q.group = Some(group.to_string());
+        }
+        e.queries.push(q);
+    }
+    if let Some(q) = e.queries.get_mut(qi) {
+        q.draft = s(v, "expression");
+    }
+    e.form = None;
+    e.problem = None;
+    e.columns.clear();
+    let step = v.get("step").and_then(Value::as_str).map(str::to_string);
+    took_steps(app, qi, v, step, true);
+}
+
 /// Reads query `qi`'s folding indicators.
 fn read_folding(app: &mut App, qi: usize) {
     let Some(e) = app.cmd.pq.as_mut() else { return };
@@ -2949,6 +3053,7 @@ fn carry_previews(e: &mut Editor, before: &[Vec<u64>]) {
 
 /// Shows a `query.preview` answer of the step shown.
 fn show_preview(e: &mut Editor, r: Result<Value, String>, l: Lang) {
+    e.said = None;
     e.date_kinds = r.as_ref().map(date_kinds).unwrap_or_default();
     let (preview, context, counts) = explained_preview(r, l);
     e.preview = Some(preview);
@@ -3229,6 +3334,10 @@ pub fn apply_call(app: &App) -> Option<Call> {
         .map(|q| match (&q.function_of, &q.original) {
             // a new function made by Create function is tied to its sample
             (Some(of), None) => json!({"name": q.name, "expression": q.draft, "function_of": of}),
+            // it followed its sample here: it stays tied to it
+            (Some(of), Some(read)) if !e.clash => json!({"name": q.name, "expression": q.draft,
+                "function_of": of, "expected_expression": read}),
+            (Some(of), _) => json!({"name": q.name, "expression": q.draft, "function_of": of}),
             (_, Some(read)) if !e.clash => {
                 json!({"name": q.name, "expression": q.draft, "expected_expression": read})
             }
@@ -3395,6 +3504,8 @@ enum Act {
     AllowFiles,
     /// View › Go to column: the column picked and scrolled to.
     GoTo(String),
+    /// Copy these columns of the rows shown, with their names.
+    Copy(Vec<String>),
     /// Detect data type of these columns (none: every column).
     Detect(Vec<String>),
     /// Add as new query: the column's values.
@@ -3405,6 +3516,8 @@ enum Act {
     Form(Form),
     SubmitForm,
     CancelForm,
+    /// Combine files: the example read with what is picked.
+    ReadCombine,
     Formula,
     Rename(String),
     Remove(String),
@@ -3510,11 +3623,30 @@ pub enum Toggle {
     Profile,
     Full,
     StepDiff,
+    /// The window's look: the steps' pane, the formula bar, the preview's font and its marks.
+    Settings,
+    FormulaBar,
+    Monospaced,
+    Whitespace,
 }
 
 /// Turns one of the View tab's profiling switches on or off, and reads the profile again.
 pub fn toggle(app: &mut App, which: Toggle) {
     let Some(e) = app.cmd.pq.as_mut() else { return };
+    let look = &mut e.look;
+    let on = match which {
+        Toggle::Settings => Some(&mut look.settings),
+        Toggle::FormulaBar => Some(&mut look.formula_bar),
+        Toggle::Monospaced => Some(&mut look.monospaced),
+        Toggle::Whitespace => Some(&mut look.whitespace),
+        _ => None,
+    };
+    if let Some(on) = on {
+        *on = !*on;
+        app.prefs.pq_look = e.look;
+        app.save_prefs();
+        return;
+    }
     match which {
         Toggle::Quality => e.quality = !e.quality,
         Toggle::Distribution => e.distribution = !e.distribution,
@@ -3525,6 +3657,8 @@ pub fn toggle(app: &mut App, which: Toggle) {
             refresh_step_diff(app);
             return;
         }
+        // (the window's look, above)
+        Toggle::Settings | Toggle::FormulaBar | Toggle::Monospaced | Toggle::Whitespace => return,
     }
     refresh_profile(app);
 }
@@ -3637,6 +3771,9 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
                         Ok(n) if n.is_finite() => json!(n),
                         _ => return Err(f.en.to_string()),
                     },
+                    FieldKind::Positions => {
+                        json!(crate::pq_columns::positions(t).ok_or_else(|| f.en.to_string())?)
+                    }
                     FieldKind::Value => typed_value(&f.value, &ty),
                 };
                 step[f.key] = v;
@@ -3645,6 +3782,8 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
         }
         Form::Examples(f) => f.add_step()?,
         Form::Invoke(f) => f.step()?,
+        // (its queries are taken as they were written)
+        Form::Combine(f) => return Err(f.column.clone()),
         Form::Conditional {
             name,
             rules,
@@ -3715,7 +3854,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         EditorTab::Tools => tools_ribbon(ui, &e, l, &mut acts),
                     });
                 });
-            if e.advanced.is_none() {
+            if e.advanced.is_none() && e.look.formula_bar {
                 formula_bar(ui, &mut e, l, &t, &mut acts);
             }
             // the questions, forms and messages scroll rather than push the panes out of the window
@@ -3746,14 +3885,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.horizontal_top(|ui| {
                         queries_pane(ui, &mut e, l, &t, h, &mut acts);
                         rule(ui, &t, h);
-                        let w = (ui.available_width() - 250.0).max(200.0);
+                        let steps = if e.look.settings { 250.0 } else { 0.0 };
+                        let w = (ui.available_width() - steps).max(200.0);
                         ui.vertical(|ui| {
                             ui.set_width(w);
                             ui.set_height(h);
                             preview_ui(ui, &mut e, can_allow, l, &t, &mut acts);
                         });
-                        rule(ui, &t, h);
-                        steps_pane(ui, &mut e, l, &t, h, &mut acts);
+                        if e.look.settings {
+                            rule(ui, &t, h);
+                            steps_pane(ui, &mut e, l, &t, h, &mut acts);
+                        }
                     });
                 });
         });
@@ -3782,6 +3924,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     refresh_profile(app);
                 }
             }
+            Act::Copy(columns) => {
+                if let Some(e) = app.cmd.pq.as_mut()
+                    && let Some(Ok(p)) = &e.preview
+                    && let Some(text) = crate::pq_columns::copied(p, &columns)
+                {
+                    ctx.copy_text(text);
+                    e.said = Some(crate::pq_columns::copied_text(p, l));
+                }
+            }
             Act::Detect(columns) => detect_types(app, &columns),
             Act::ColumnQuery(column) => column_query(app, &column),
             Act::Form(f) => {
@@ -3790,6 +3941,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     _ => None,
                 };
                 let invoke = matches!(f, Form::Invoke(_));
+                let combine = matches!(f, Form::Combine(_));
                 if let Some(e) = app.cmd.pq.as_mut() {
                     e.form = Some(f);
                     e.editing = None;
@@ -3802,8 +3954,20 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if invoke {
                     read_functions(app);
                 }
+                if combine {
+                    crate::pq_combine::read(app);
+                }
             }
+            Act::ReadCombine => crate::pq_combine::read(app),
             Act::SubmitForm => {
+                let combined = match app.cmd.pq.as_ref().and_then(|e| e.form.as_ref()) {
+                    Some(Form::Combine(f)) => f.ready().cloned(),
+                    _ => None,
+                };
+                if let Some(v) = combined {
+                    take_combined(app, &v);
+                    continue;
+                }
                 let r = app
                     .cmd
                     .pq
@@ -4021,6 +4185,10 @@ fn cards_ui(
     }
     if let Some(p) = &e.problem {
         ui.label(RichText::new(format!("⚠ {p}")).color(t.warn));
+    }
+    if let Some(said) = &e.said {
+        let r = ui.label(RichText::new(said).color(t.text_dim));
+        crate::keyboard::live_region(ui.ctx(), r.id, said);
     }
     match export {
         Some(None) => {
@@ -4817,6 +4985,24 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                     }));
                 }
             });
+            // (a second column: three buttons are the group's height)
+            widgets::rows(ui, |ui| {
+                let files = crate::pq_combine::column(e).filter(|_| ready);
+                if tbutton(
+                    ui,
+                    (Icon::Folder, SMALL),
+                    l.t("Combine files", "Combiner les fichiers"),
+                    l.t(
+                        "The files of a folder read as one of them is, one after the other",
+                        "Les fichiers d'un dossier lus comme l'un d'eux, les uns à la suite des autres",
+                    ),
+                    files.is_some(),
+                    if ready { crate::pq_combine::why(l) } else { not_ready(e, l) },
+                ) && let Some(c) = files
+                {
+                    acts.push(Act::Form(crate::pq_combine::form(c)));
+                }
+            });
         });
         // Transform
         widgets::group(ui, l, crate::registry::group_text("Transform", l), |ui| {
@@ -4843,6 +5029,9 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                         {
                             acts.push(Act::of(crate::pq_tabs::split_length(&first, l)));
                         }
+                        let mut more = Vec::new();
+                        crate::pq_columns::split_items(ui, e, &first, l, &mut more);
+                        acts.extend(more.into_iter().map(Act::of));
                     });
                 }
                 if tbutton(
@@ -4916,9 +5105,57 @@ fn editor_tabs(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
 fn view_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
     let ready = !e.busy && e.step.is_some() && e.advanced.is_none();
     let why = l.t("Pick a query.", "Choisissez une requête.");
+    let look = |ui: &mut Ui, (which, on): (Toggle, bool), label: &str, tip: &str, acts: &mut Vec<Act>| {
+        let mut v = on;
+        if ui.checkbox(&mut v, label).on_hover_text(tip).clicked() {
+            acts.push(Act::Toggle(which));
+        }
+    };
     ui.horizontal(|ui| {
+        // Layout
+        widgets::group(ui, l, crate::registry::group_text("Layout", l), |ui| {
+            widgets::rows(ui, |ui| {
+                look(
+                    ui,
+                    (Toggle::Settings, e.look.settings),
+                    l.t("Query settings", "Paramètres de requête"),
+                    l.t("The pane of the applied steps", "Le volet des étapes appliquées"),
+                    acts,
+                );
+                look(
+                    ui,
+                    (Toggle::FormulaBar, e.look.formula_bar),
+                    l.t("Formula bar", "Barre de formule"),
+                    l.t("The M formula of the step shown", "La formule M de l'étape affichée"),
+                    acts,
+                );
+            });
+        });
         // Data preview
         widgets::group(ui, l, crate::registry::group_text("Data preview", l), |ui| {
+            widgets::rows(ui, |ui| {
+                look(
+                    ui,
+                    (Toggle::Monospaced, e.look.monospaced),
+                    l.t("Monospaced", "Largeur fixe"),
+                    l.t(
+                        "The values in a font whose characters all have the same width",
+                        "Les valeurs dans une police dont tous les caractères ont la même largeur",
+                    ),
+                    acts,
+                );
+                look(
+                    ui,
+                    (Toggle::Whitespace, e.look.whitespace),
+                    l.t("Show whitespace", "Afficher les espaces"),
+                    l.t(
+                        "Marks for spaces at the ends of a text or side by side (·), no-break spaces (°), tabs (→) and line breaks (↵)",
+                        "Des marques pour les espaces au bord d'un texte ou côte à côte (·), insécables (°), les tabulations (→) et les sauts de ligne (↵)",
+                    ),
+                    acts,
+                );
+            });
+            ui.add_space(8.0);
             widgets::rows(ui, |ui| {
                 for (which, on, label, tip) in [
                     (
@@ -5674,7 +5911,10 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                             ui.label(picked.clone());
                         }
                         for x in fields.iter_mut() {
-                            let w = if x.kind == FieldKind::Text { 140.0 } else { 70.0 };
+                            let w = match x.kind {
+                                FieldKind::Text | FieldKind::Positions => 140.0,
+                                _ => 70.0,
+                            };
                             field(ui, l.t(x.en, x.fr), &mut x.value, w);
                         }
                     }
@@ -5684,6 +5924,11 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                         }
                     }
                     Form::Invoke(f) => pq_forms::invoke_ui(ui, e, f, l, t),
+                    Form::Combine(f) => {
+                        if crate::pq_combine::show(ui, f, l, t) {
+                            acts.push(Act::ReadCombine);
+                        }
+                    }
                     Form::Conditional {
                         name,
                         rules,
@@ -5756,6 +6001,10 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                     Form::Invoke(f) if !f.ready() => Some(l.t(
                         "Pick a function query first.",
                         "Choisissez d'abord une requête de fonction.",
+                    )),
+                    Form::Combine(f) if f.ready().is_none() => Some(l.t(
+                        "Read the example file first.",
+                        "Lisez d'abord le fichier d'exemple.",
                     )),
                     _ => None,
                 };
@@ -7266,6 +7515,10 @@ fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec
     } else {
         busy
     };
+    if menu_item(ui, l.t("Copy", "Copier"), !cols.is_empty(), busy) {
+        acts.push(Act::Copy(cols.to_vec()));
+    }
+    ui.separator();
     if menu_item(ui, l.t("Remove columns", "Supprimer les colonnes"), ready, busy) {
         acts.push(Act::Run(json!({"kind": "remove_columns", "columns": cols})));
     }
@@ -7290,6 +7543,15 @@ fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec
         busy,
     ) {
         acts.push(Act::Form(Form::Examples(pq_forms::Examples::new(cols.to_vec()))));
+    }
+    let files = one && binary(e, &first);
+    if menu_item(
+        ui,
+        l.t("Combine files…", "Combiner les fichiers…"),
+        files,
+        if one { crate::pq_combine::why(l) } else { why_one },
+    ) {
+        acts.push(Act::Form(crate::pq_combine::form(first.clone())));
     }
     ui.separator();
     if menu_item(
@@ -7350,6 +7612,16 @@ fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec
         why_one,
     ) {
         acts.push(Act::of(crate::pq_tabs::split_length(&first, l)));
+    }
+    let r = ui.add_enabled_ui(one, |ui| {
+        ui.menu_button(l.t("Split where", "Fractionner où"), |ui| {
+            let mut more = Vec::new();
+            crate::pq_columns::split_items(ui, e, &first, l, &mut more);
+            acts.extend(more.into_iter().map(Act::of));
+        })
+    });
+    if !one {
+        r.inner.response.why_disabled(why_one);
     }
     if menu_item(ui, l.t("Replace errors…", "Remplacer les erreurs…"), ready, busy) {
         acts.push(Act::of(crate::pq_tabs::replace_errors(cols, l)));
@@ -7415,8 +7687,16 @@ fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec
     }
 }
 
+/// Whether the rows shown hold files in `column`.
+fn binary(e: &Editor, column: &str) -> bool {
+    let Some(Ok(p)) = &e.preview else { return false };
+    let at = p.columns.iter().position(|(n, _)| n == column);
+    let first = at.and_then(|i| p.rows.first().and_then(|r| r.get(i)));
+    first.and_then(Value::as_str) == Some("[Binary]")
+}
+
 /// A preview value as text, as a form takes it typed (null is empty).
-fn value_text(v: &Value) -> String {
+pub(crate) fn value_text(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
@@ -7715,7 +7995,17 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, can_allow: bool, l: Lang, t: &Tokens,
                                     }
                                     for row in &p.rows {
                                         for (v, (n, ty)) in row.iter().zip(&p.columns) {
-                                            let text = RichText::new(cell(v, l)).font(theme::font(12.0));
+                                            let text = match v {
+                                                Value::String(s) if e.look.whitespace => {
+                                                    clip(&crate::pq_columns::marked(s), MAX_CELL)
+                                                }
+                                                v => cell(v, l),
+                                            };
+                                            let font = match e.look.monospaced {
+                                                true => egui::FontId::monospace(12.0),
+                                                false => theme::font(12.0),
+                                            };
+                                            let text = RichText::new(text).font(font);
                                             let text = if v.is_null() {
                                                 text.color(t.text_faint)
                                             } else {
@@ -7756,6 +8046,22 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, can_allow: bool, l: Lang, t: &Tokens,
                         ui.painter().vline(x, rect.y_range(), line);
                     }
                 });
+            // Ctrl+C with columns picked, and no text being typed or selected
+            let copy = ui.input(|i| i.events.iter().any(|x| matches!(x, egui::Event::Copy)));
+            if copy
+                && !e.columns.is_empty()
+                && e.advanced.is_none()
+                && !ui
+                    .ctx()
+                    .plugin::<egui::text_selection::LabelSelectionState>()
+                    .lock()
+                    .has_selection()
+                && !ui
+                    .memory(|m| m.focused())
+                    .is_some_and(|id| egui::text_edit::TextEditState::load(ui.ctx(), id).is_some())
+            {
+                acts.push(Act::Copy(e.columns.clone()));
+            }
             if p.truncated {
                 ui.label(
                     RichText::new(crate::tr!(

@@ -33,6 +33,7 @@
 )]
 
 mod dec_fast;
+mod dec_heads;
 mod dec_huffman;
 mod dec_lz77;
 mod dec_par;
@@ -41,21 +42,22 @@ mod enc_huffman;
 mod enc_lz77;
 mod enc_reuse;
 mod misc;
+mod sums;
 mod zobrist;
 
 pub mod datamodel;
 pub mod stream;
 
 pub use datamodel::{
-    CompressionMode, DataModelInfo, FramingPlan, Layout, compress_datamodel, compress_datamodel_until,
-    decompress_datamodel, decompress_datamodel_reference, decompress_datamodel_with, inspect_datamodel,
-    inspect_source, verify_datamodel, verify_datamodel_with,
+    CompressionMode, DataModelInfo, FramingPlan, Layout, PartSink, compress_datamodel,
+    compress_datamodel_until, decompress_datamodel, decompress_datamodel_reference,
+    decompress_datamodel_with, inspect_datamodel, inspect_source, verify_datamodel, verify_datamodel_with,
 };
 pub use dec_lz77::{BLOCK_HEADER_SIZE, BlockHeader, Decoder};
 pub use dec_par::MAX_DECODE_THREADS;
-pub use dec_ranges::{PartReader, PartSource, Pieces, RangedDataModel};
+pub use dec_ranges::{Awaited, PartReader, PartSource, Pieces, RangedDataModel};
 pub use enc_lz77::{Encoder, EncoderParams, FLAG_USE_SSE2};
-pub use enc_reuse::{NewBackup, recompress_datamodel};
+pub use enc_reuse::{NewBackup, recompress_datamodel, recompress_datamodel_to};
 pub use misc::{XPRESS9_MAGIC, xpress9_crc32};
 pub use stream::{
     BackupSink, LEAN_BUFFER_BYTES, MAX_STREAM_CHUNK, STREAM_PIECE, StreamEnd, decompress_datamodel_into,

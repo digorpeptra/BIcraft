@@ -128,7 +128,8 @@ pub struct Out {
     pub kept: Vec<crate::direction::Kept>,
     /// A line chart's plot area (x, y, w, h), its points among the hits (`series`, `point`).
     pub plot: Option<(f64, f64, f64, f64)>,
-    /// The scroll bars (the table pack's visuals, an organization chart larger than its visual).
+    /// The scroll bars (the table pack's visuals, an organization chart larger than its visual, a
+    /// gauge's small multiples).
     pub scroll: Vec<table::Scroll>,
     /// The legend whose entries overflow its row.
     pub legend: Option<crate::legends::LegendView>,
@@ -221,16 +222,26 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         }
     }
     let (k, lang) = (look_of(input), lang_of(input));
-    if out.cuts.empty() {
+    let given = input.get("rows").or_else(|| input.get("body"));
+    let items = given.and_then(Value::as_array).map_or(0, Vec::len);
+    // (a matrix's headers are not its data)
+    let drawn = out
+        .hits
+        .iter()
+        .any(|h| h.get("part").and_then(Value::as_str) != Some("col"));
+    let unplaced = KINDS.contains(&kind) && out.cuts.unplaced(drawn, items, w, h);
+    if out.cuts.empty() || unplaced {
         out.prims.clear();
         out.hits.clear();
         out.scroll.clear();
+        out.legend = None;
+        out.plot = None;
     } else if said {
         out.cuts.say(&mut out.prims, &k, lang, w, h);
     }
     // (a slicer without an item is a slicer)
-    if kind != "slicer" && KINDS.contains(&kind) {
-        out.cuts.say_empty(&mut out.prims, &k, lang, w, h);
+    if unplaced || (kind != "slicer" && KINDS.contains(&kind)) {
+        out.cuts.say_empty(&mut out.prims, &k, lang, (w, h), items);
     }
     if turned_input(input) {
         crate::direction::mirror(&mut out.prims, w, &out.kept);
@@ -529,6 +540,48 @@ pub(crate) fn respelled<'a>(named: &[String], texts: impl Iterator<Item = &'a st
         .collect()
 }
 
+/// Writes a value that two columns of a visual share in one spelling: `NORD` among a Sankey's
+/// destinations is the node `Nord` of its sources, and a parent `NORD` the box `Nord` of an
+/// organization chart. Two texts are one value when the model stores them as one (`same`), as a
+/// relationship between the two columns takes them; each column keeps its own spelling, which only
+/// the drawing gives up, for the first one read (a parent for its box's).
+fn join_spellings(input: &mut Value, kind: &str, same: TextIdentity) {
+    // the cells that say the spelling, in the order they are read, and those written so
+    let (from, to): (&[usize], &[usize]) = match kind {
+        "org" => (&[0], &[1]),
+        "sankey" => (&[0, 3, 4, 5, 6, 1], &[0, 3, 4, 5, 6, 1]),
+        _ => return,
+    };
+    let Some(rows) = input.get_mut("rows").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut first: HashMap<EquivalenceKey, String> = HashMap::new();
+    let mut known: HashSet<String> = HashSet::new();
+    for r in rows.iter() {
+        for t in from.iter().filter_map(|c| r.get(*c)?.as_str()) {
+            if !known.contains(t) {
+                known.insert(t.to_string());
+                first.entry(same.key(t)).or_insert_with(|| t.to_string());
+            }
+        }
+    }
+    let mut spelled: HashMap<String, Option<String>> = HashMap::new();
+    for r in rows.iter_mut() {
+        for c in to {
+            let Some(Value::String(t)) = r.get_mut(*c) else {
+                continue;
+            };
+            if !spelled.contains_key(t.as_str()) {
+                let other = first.get(&same.key(t)).filter(|o| *o != t).cloned();
+                spelled.insert(t.clone(), other);
+            }
+            if let Some(Some(other)) = spelled.get(t.as_str()) {
+                t.clone_from(other);
+            }
+        }
+    }
+}
+
 /// Writes the values the options of `input` name (a Sankey's node colours, an organization
 /// chart's toggled nodes, a line's emphasized series, a slicer's choice) as its rows spell them:
 /// two texts are one value when the model stores them as one (`same`, docs/text-order.md).
@@ -786,10 +839,10 @@ pub(crate) fn title_before(
 }
 
 /// The legend's place in the input's options (`legendPosition`, else `def`), before the layout is
-/// turned.
-pub(crate) fn legend_place(input: &Value, def: &'static str) -> &'static str {
+/// turned, in a `w`×`h` visual ("": it has no room, [`crate::room::legend`]).
+pub(crate) fn legend_place(input: &Value, def: &'static str, w: f64, h: f64) -> &'static str {
     let place = opt_enum(options_of(input), "legendPosition", side_legend::PLACES, def);
-    side_legend::placed(place, turned_input(input))
+    crate::room::legend(side_legend::placed(place, turned_input(input)), w, h)
 }
 
 /// The legend's title: the text set (`legendTitle`), else field `field`'s name; "" while its
@@ -1205,13 +1258,14 @@ pub(crate) fn body(
     if kind == "slicer" {
         slicer::add_input(&mut input, v);
     }
+    join_spellings(&mut input, kind, ctx.identity);
     spell(&mut input, kind, ctx.identity);
     if kind == "matrix" {
         input["firstAcross"] = json!(ctx.scrolled_across());
         let pivot = pivot::Pivot::read(&mut input, ds, ctx);
         let out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
         pivot.draw(cv, &input, &out, v, ds, ctx);
-        table::scroll_regions(cv, ctx, &out, 0);
+        table::scroll_regions(cv, ctx, &out.scroll, 0);
         return Ok(out.cuts.note());
     }
     if kind == "slicer" {
@@ -1219,7 +1273,7 @@ pub(crate) fn body(
         let out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
         crate::own_hits::draw(cv, &out.prims, &[], v, ds, &[], ctx);
         slicer::hits(cv, &input, &out, ds, ctx);
-        table::scroll_regions(cv, ctx, &out, 0);
+        table::scroll_regions(cv, ctx, &out.scroll, 0);
         return Ok(out.cuts.note());
     }
     if kind == "org" {
@@ -1237,6 +1291,9 @@ pub(crate) fn body(
         input["options"]["whole"] = json!(ctx.whole_trees);
         // a file has no button to press
         input["options"]["still"] = json!(!ctx.ix.on());
+    }
+    if kind == "gauge" {
+        crate::item_scroll::Reader::add(&mut input, ctx);
     }
     let mut out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
     crate::legends::push_bar(&mut out.prims, out.legend.as_ref(), ctx);
@@ -1264,7 +1321,7 @@ pub(crate) fn body(
         reset_region(cv, &out, ctx);
     }
     crate::legends::regions(cv, out.legend.as_ref(), ctx);
-    table::scroll_regions(cv, ctx, &out, 0);
+    table::scroll_regions(cv, ctx, &out.scroll, 0);
     Ok(out.cuts.note())
 }
 

@@ -31,6 +31,24 @@ pub struct Locale {
     pub h12: bool,
     /// The culture's full data (month names, AM/PM designators…).
     pub culture: &'static bicraft_locale::Locale,
+    /// The word for an infinite value, in the language of the page's words ([`crate::data::Ctx`]).
+    pub infinity: String,
+}
+
+/// How an infinite value is named among the values of a visual, as JSON has no number for it: the
+/// names the answers of queries have.
+pub fn infinite_name(x: f64) -> Option<&'static str> {
+    x.is_infinite()
+        .then_some(if x > 0.0 { "Infinity" } else { "-Infinity" })
+}
+
+/// The infinite value `v` names ([`infinite_name`]).
+pub fn infinite(v: &Value) -> Option<f64> {
+    match v.as_str()? {
+        "Infinity" => Some(f64::INFINITY),
+        "-Infinity" => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
 }
 
 impl Locale {
@@ -65,7 +83,16 @@ impl Locale {
             date_sep: c.date_separator.chars().next().unwrap_or('/'),
             h12: c.hour12(),
             culture: c,
+            infinity: "Infinity".into(),
         }
+    }
+
+    /// An infinite value in words, a minus before a negative one; `None` for another value.
+    /// Power BI Desktop 2.161.851.0 writes one in a card, a cell and a total (2026-12-29), whatever
+    /// the format string.
+    pub fn infinite(&self, n: f64) -> Option<String> {
+        n.is_infinite()
+            .then(|| format!("{}{}", if n < 0.0 { "-" } else { "" }, self.infinity))
     }
 
     /// `n` with between `min` and `max` fraction digits (round half away from zero).
@@ -353,6 +380,9 @@ fn written_out(n: f64, col: Option<&ColFmt>, loc: &Locale) -> Option<String> {
 
 /// A number, Power BI style (`abbrev`: display units for |n| ≥ 1000).
 pub fn fmt_val(n: f64, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) -> String {
+    if let Some(t) = loc.infinite(n) {
+        return t;
+    }
     let s = fmt_val_whole(n, col, loc, abbrev);
     match col.filter(|c| c.fmt.contains(".#")) {
         Some(c) => bicraft_locale::cellformat::without_bare_point(s, &c.fmt, loc.decimal),
@@ -492,6 +522,13 @@ fn fmt_val_unsigned(n: f64, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) ->
     {
         return s;
     }
+    // (the culture's own currency, whose sign the name does not hold)
+    if (!abbrev || n.abs() < 1000.0)
+        && let Some(c) = col.filter(|c| c.fmt.trim().eq_ignore_ascii_case("currency"))
+        && let Some(s) = bicraft_locale::vb::format(bicraft_locale::vb::Value::Number(n), &c.fmt, loc.culture)
+    {
+        return s;
+    }
     let p = fmt_parts(col.map_or("", |c| c.fmt.as_str()));
     if p.pct {
         let min = p.min.unwrap_or(0);
@@ -538,7 +575,7 @@ pub fn fmt_label(
     units: Option<f64>,
     precision: Option<usize>,
 ) -> String {
-    if let Some(s) = written_out(n, col, loc) {
+    if let Some(s) = loc.infinite(n).or_else(|| written_out(n, col, loc)) {
         return s;
     }
     let p = fmt_parts(col.map_or("", |c| c.fmt.as_str()));
@@ -712,7 +749,7 @@ pub fn fmt_kpi(
     precision: Option<usize>,
 ) -> String {
     if !n.is_finite() {
-        return String::new();
+        return loc.infinite(n).unwrap_or_default();
     }
     let fs = col.map_or("", |c| c.fmt.as_str());
     let p = fmt_parts(fs);
@@ -1072,6 +1109,9 @@ pub fn fmt_cell(x: &Value, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) -> 
             if (typ == "string" || typ == "text") && s.len() <= 10 {
                 return s.chars().take(CELL_CHARS).collect();
             }
+            if let Some(t) = infinite(x).and_then(|x| loc.infinite(x)) {
+                return t;
+            }
             // a named date format (`Long Date`, `General Date`…), as the report's visuals write it
             if let Some(f) = col.map(|c| c.fmt.as_str())
                 && let Some(x) = iso_serial(s)
@@ -1238,6 +1278,21 @@ mod tests {
             fmt: fmt.into(),
             kind: "measure".into(),
             data_type: "double".into(),
+        }
+    }
+
+    /// A measure whose format is the named `Currency` is drawn with the sign of its culture (G517).
+    #[test]
+    fn the_named_currency_format_draws_its_sign() {
+        for (culture, sign) in [("fr-FR", "€"), ("en-US", "$"), ("ja-JP", "¥")] {
+            let loc = Locale::new(culture);
+            for n in [1234.5, -7.25, 0.0] {
+                let s = fmt_val(n, Some(&col("Currency")), &loc, false);
+                assert!(
+                    s.contains(sign) && s.contains(|c: char| c.is_ascii_digit()),
+                    "{culture} {s}"
+                );
+            }
         }
     }
 

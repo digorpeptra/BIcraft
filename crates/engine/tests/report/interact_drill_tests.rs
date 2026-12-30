@@ -613,6 +613,41 @@ fn keep_all_filters_carries_the_source_visuals_filters() {
     }
 }
 
+/// The first item a single-select slicer takes by itself filters the page as a click does: a drillthrough
+/// that keeps every filter carries it.
+#[test]
+fn keep_all_filters_carries_the_item_a_single_select_takes_by_itself() {
+    let mut s = shop();
+    let (main, v) = chart(&mut s);
+    let detail = page_name(&s, "Detail");
+    run(
+        &mut s,
+        "page.set_type",
+        json!({"page": detail, "type": "drillthrough", "fields": ["Sales[Category]"], "keep_all_filters": true}),
+    );
+    let fields = json!([{"role": "Values", "field": "[Total]"}]);
+    let card = add_visual(&mut s, "Detail", "card", fields);
+    let fields = json!([{"role": "Values", "field": "Sales[Amount]"}]);
+    let slicer = add_visual(&mut s, "Main", "slicer", fields);
+    let strict = json!({"selection": [{"properties": {"strictSingleSelect": {"expr": {"Literal": {"Value": "true"}}}}}]});
+    let pages = &mut s.report.as_mut().unwrap().pages;
+    let found = pages
+        .iter_mut()
+        .flat_map(|p| &mut p.visuals)
+        .find(|x| x.name == slicer);
+    found.unwrap().visual_extra.insert("objects".into(), strict);
+    s.revision += 1;
+    // the least amount, the ball's
+    let shown = rows(&s, &v);
+    assert!(shown.contains(&json!(["Toys", 5.0])), "{shown:?}");
+    act(
+        &mut s,
+        json!({"action": "drillthrough", "page": main, "visual": v, "point": [{"c": 0, "v": "Toys"}],
+               "target": detail}),
+    );
+    assert_eq!(rows(&s, &card), vec![json!([5.0])]);
+}
+
 #[test]
 fn cross_report_drillthrough_is_refused() {
     let mut s = shop();

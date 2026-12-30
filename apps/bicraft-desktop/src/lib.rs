@@ -136,9 +136,7 @@ fn find_faces(ask: bicraft_render::fallback::Ask, found: bicraft_ui::shell::Face
         found(answer.unwrap_or_default());
     };
     // without a thread the characters stay boxes
-    let _ = std::thread::Builder::new()
-        .name("bicraft-fonts".into())
-        .spawn(search);
+    let _ = bicraft_env::threads::let_go(std::thread::Builder::new().name("bicraft-fonts".into()), search);
 }
 
 /// The language tag of the operating system's user interface (`fr-FR`), when it says.

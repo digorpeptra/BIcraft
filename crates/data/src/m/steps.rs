@@ -18,6 +18,8 @@ use std::ops::Range;
 use super::lexer::{Tok, Token, tokenize};
 use super::parser::{parse, parse_with_idents};
 use super::transform::ident;
+use super::with_room;
+use crate::Error;
 use crate::Limits;
 
 /// The step a query that is not a `let` reads as.
@@ -123,7 +125,7 @@ impl Steps {
     }
 }
 
-fn syntax(e: crate::Error) -> String {
+fn syntax(e: Error) -> String {
     e.to_string()
 }
 
@@ -136,11 +138,27 @@ fn tok(toks: &[Token], i: usize) -> Result<&Token, String> {
         .ok_or_else(|| "internal: token index out of range".to_string())
 }
 
+/// Whether `src` is M.
+fn parses(src: &str, limits: &Limits) -> Result<(), Error> {
+    with_room(src, || parse(src, limits).map(drop))
+}
+
+/// The identifiers `src` refers to, each with where it is written.
+fn identifiers(src: &str, limits: &Limits) -> Result<Vec<(String, Range<usize>)>, Error> {
+    with_room(src, || {
+        let (_, idents) = parse_with_idents(src, limits)?;
+        Ok(idents
+            .into_iter()
+            .map(|i| (i.name.to_string(), i.start..i.end))
+            .collect())
+    })
+}
+
 /// The steps of query `src`.
 pub fn steps(src: &str, limits: &Limits) -> Result<Steps, String> {
     limits.check_bytes(src.len(), "M expression").map_err(syntax)?;
     // the whole text must be M
-    parse(src, limits).map_err(syntax)?;
+    parses(src, limits).map_err(syntax)?;
     let toks = tokenize(src, limits).map_err(syntax)?;
     let first = tok(&toks, 0)?;
     if !is_kw(&first.tok, "let") {
@@ -360,11 +378,11 @@ fn references(
     within: &Range<usize>,
     limits: &Limits,
 ) -> Result<Vec<Range<usize>>, String> {
-    let (_, idents) = parse_with_idents(src, limits).map_err(syntax)?;
+    let idents = identifiers(src, limits).map_err(syntax)?;
     Ok(idents
         .into_iter()
-        .filter(|r| &*r.name == name && r.start >= within.start && r.end <= within.end)
-        .map(|r| r.start..r.end)
+        .filter(|(n, at)| n == name && at.start >= within.start && at.end <= within.end)
+        .map(|(_, at)| at)
         .collect())
 }
 
@@ -388,7 +406,7 @@ fn tail(src: &str, st: &Step) -> usize {
 }
 
 fn checked(out: String, limits: &Limits) -> Result<String, String> {
-    parse(&out, limits).map_err(|e| format!("the edited query does not parse: {e}"))?;
+    parses(&out, limits).map_err(|e| format!("the edited query does not parse: {e}"))?;
     Ok(out)
 }
 
@@ -580,12 +598,13 @@ fn reads(src: &str, s: &Steps, limits: &Limits) -> Result<Vec<Vec<usize>>, Strin
         .enumerate()
         .map(|(i, st)| (st.name.as_str(), i))
         .collect();
-    let (_, idents) = parse_with_idents(src, limits).map_err(syntax)?;
-    for r in idents {
+    for (name, r) in identifiers(src, limits).map_err(syntax)? {
         // the steps' spans are in order: the first one ending at or after the reference
         let k = s.steps.partition_point(|st| st.expr_span.end < r.end);
         let inside = s.steps.get(k).is_some_and(|st| st.expr_span.start <= r.start);
-        let Some(&j) = by_name.get(&*r.name) else { continue };
+        let Some(&j) = by_name.get(name.as_str()) else {
+            continue;
+        };
         if let Some(v) = out.get_mut(k).filter(|_| inside)
             && !v.contains(&j)
         {

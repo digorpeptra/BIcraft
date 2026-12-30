@@ -15,7 +15,9 @@
 //! now take French marks ([`FRENCH_MARKS`]); and the bullets, whose bands are one translucent
 //! colour instead of grey shades (G146, [`BULLET_BANDS`]); and the cases whose last x tick label
 //! now stays 1 px inside the edge (R49, [`EDGE_TICKS`]); and the empty visuals, which say why, with
-//! the blank category, which has a name (G534, [`SAID`]).
+//! the blank category, which has a name (G534, [`SAID`]); and the cases whose texts lay over one
+//! another or over a mark, which now give way (G1016, [`ROOM`]); and the visuals too small to draw,
+//! which count the rows they leave out (G1065, [`TOO_SMALL`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -106,6 +108,17 @@ const SAID: &[&str] = &[
     "spec/empty_data",
 ];
 
+/// Cases where a text lay over another or over the organization chart's button, or was cut to one
+/// letter: every other one is now drawn, or it stands clear, under every preset (G1016, 2026-12-28).
+const ROOM: &[&str] = &[
+    "chart_pack/calendar_small_options",
+    "chart_pack/mekko_many",
+    "chart_pack/org_compact",
+    "chart_pack/org_slots",
+    "spec/color_by_value",
+    "spec/time_legend",
+];
+
 /// FNV-1a, 64 bits, of the layout's JSON text.
 fn fnv(s: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -164,6 +177,9 @@ fn minimal_hashes() -> BTreeMap<String, String> {
     out
 }
 
+/// Visuals too small to draw their data, empty before: since 2026-12-29 they say so (G1065).
+const TOO_SMALL: &[&str] = &["bvis/hist_too_small", "chart_pack/org_tiny", "spec/too_small"];
+
 fn hashes_path() -> PathBuf {
     Path::new(crate::ENGINE).join("tests/report/look_minimal.json")
 }
@@ -196,6 +212,8 @@ fn minimal_draws_what_it_drew_before() {
                     || FRENCH_MARKS.contains(&name.as_str())
                     || BULLET_BANDS.contains(&name.as_str())
                     || SAID.contains(&name.as_str())
+                    || ROOM.contains(&name.as_str())
+                    || TOO_SMALL.contains(&name.as_str())
                     || EDGE_TICKS.contains(&name.as_str()) =>
             {
                 assert_ne!(

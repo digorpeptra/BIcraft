@@ -226,6 +226,89 @@ pub fn is_date_format(f: &str) -> bool {
     }
 }
 
+/// Whether [`format`] writes a number with the format string `f` as a moment, by its name or its tokens.
+pub fn writes_moment(f: &str) -> bool {
+    match f.trim().to_ascii_lowercase().as_str() {
+        "general date" | "long date" | "medium date" | "short date" | "long time" | "medium time"
+        | "short time" => true,
+        // (names that are no tokens, though their letters are)
+        "" | "general number" | "currency" | "fixed" | "standard" | "percent" | "scientific" | "yes/no"
+        | "true/false" | "on/off" => false,
+        _ => is_date_format(f),
+    }
+}
+
+/// Whether [`format`] of a moment with the format string `f` reads its day, and whether it reads its time, to the
+/// second: what it does not read changes nothing of what it gives of a moment after the day 0 (a time alone, whose `c`
+/// and `am/pm` are written otherwise).
+pub fn moment_reads(f: &str) -> (bool, bool) {
+    const BOTH: (bool, bool) = (true, true);
+    match f.trim().to_ascii_lowercase().as_str() {
+        "long date" | "medium date" | "short date" => return (true, false),
+        "long time" | "medium time" | "short time" => return (false, true),
+        // (names that are no tokens, though their letters are)
+        "" | "general number" | "general date" | "currency" | "fixed" | "standard" | "percent"
+        | "scientific" | "yes/no" | "true/false" | "on/off" => return BOTH,
+        _ if !is_date_format(f) => return BOTH,
+        _ => {}
+    }
+    let sections = split_sections(f);
+    let f: Vec<char> = sections
+        .first()
+        .map_or(f, String::as_str)
+        .to_ascii_lowercase()
+        .chars()
+        .collect();
+    let (mut day, mut time, mut after_hour) = (false, false, false);
+    let mut i = 0usize;
+    while let Some(&c) = f.get(i) {
+        let rest = f.get(i..).unwrap_or_default();
+        let used = rest.iter().take_while(|x| **x == c).count();
+        match c {
+            '"' => match rest.iter().skip(1).position(|x| *x == '"') {
+                Some(end) => {
+                    i = i.saturating_add(end).saturating_add(2);
+                    continue;
+                }
+                None => return BOTH,
+            },
+            '\\' => {
+                i = i.saturating_add(2);
+                continue;
+            }
+            'c' | 't' => return BOTH,
+            // (what is after the hour is still after it)
+            'a' => {
+                let half = ["am/pm", "ampm", "a/p"];
+                let half = half
+                    .iter()
+                    .find(|h| h.chars().eq(rest.iter().take(h.len()).copied()));
+                time |= half.is_some();
+                i = i.saturating_add(half.map_or(1, |h| h.len()));
+                continue;
+            }
+            'y' | 'd' | 'q' | 'w' => day = true,
+            'h' | 'n' | 's' => time = true,
+            // (minutes after an hour or before seconds, months otherwise: one token has four at most)
+            'm' => {
+                let next = rest.iter().skip(used).find(|c| c.is_ascii_alphabetic());
+                match (used, after_hour || next == Some(&'s')) {
+                    (_, false) => day = true,
+                    (1 | 2, true) => time = true,
+                    _ => return BOTH,
+                }
+            }
+            _ => {
+                i = i.saturating_add(1);
+                continue;
+            }
+        }
+        after_hour = c == 'h';
+        i = i.saturating_add(used);
+    }
+    (day, time)
+}
+
 /// Week of the year with weeks starting on `first` (0 = Sunday). Week 1 is the week of
 /// 1 January (`rule` 0), the first full week (1) or the first week with four days in the year
 /// (2); days before week 1 belong to the last week of the year before, and with rule 2 the

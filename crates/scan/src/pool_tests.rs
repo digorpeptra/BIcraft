@@ -3,6 +3,7 @@
 //! `cargo test --release -p bicraft-scan pool_ -- --ignored --nocapture`.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -150,7 +151,14 @@ fn pool_sort_is_the_sort() {
             .wrapping_add(0x1405_7B7E_F767_814F);
         (r >> 33) % n
     };
-    for n in [0usize, 1, 2 * SORTED - 1, 2 * SORTED, 100_003, 300_000] {
+    for n in [
+        0usize,
+        1,
+        2 * SORTED.get() - 1,
+        2 * SORTED.get(),
+        100_003,
+        300_000,
+    ] {
         for values in [1u64, 3, 1000, u64::from(u32::MAX)] {
             let mut v: Vec<(u32, u32)> = (0..n).map(|i| (next(values) as u32, i as u32)).collect();
             for order in 0..3 {
@@ -346,4 +354,161 @@ fn pool_rows_per_thread_asked_first_inside_a_loop_do_not_wait() {
         ended.recv_timeout(Duration::from_secs(60)).is_ok(),
         "the loops wait for one another"
     );
+}
+
+/// `f`, stopped when it does not end: a loop that waits for itself would hold the tests up for ever.
+fn ends(f: impl FnOnce() + Send + 'static) {
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = done.send(());
+    });
+    let ended = ended.recv_timeout(Duration::from_secs(60));
+    assert!(ended.is_ok(), "the loops wait for one another, or a task failed");
+}
+
+/// G863: a value whose making is a loop, first asked for by every task of another loop at once, is made, once.
+#[test]
+fn pool_a_value_made_by_a_loop_is_made_inside_another() {
+    ends(|| {
+        for _ in 0..50 {
+            let (cell, made) = (OnceLock::new(), AtomicUsize::new(0));
+            let make = || {
+                made.fetch_add(1, Ordering::Relaxed);
+                map(64, |i| {
+                    std::thread::sleep(Duration::from_micros(20));
+                    i
+                })
+            };
+            let read = map(16, |_| cell.once(make).as_ref().map(Vec::len));
+            assert!(read.is_some_and(|all| all.iter().all(|n| *n == Some(64))));
+            assert_eq!(made.load(Ordering::Relaxed), 1);
+        }
+    });
+}
+
+/// The loops of [`alone`] stay on the thread that starts them, and those after it do not.
+#[test]
+fn pool_alone_keeps_the_loops_on_their_thread() {
+    let here = std::thread::current().id();
+    let ids = || {
+        map(32, |_| {
+            std::thread::sleep(Duration::from_millis(1));
+            std::thread::current().id()
+        })
+    };
+    assert!(alone(ids).unwrap().iter().all(|id| *id == here));
+    assert!(catch_unwind(|| alone(|| panic!("on purpose"))).is_err());
+    assert!(!is_alone());
+    if process_threads() > 1 {
+        assert!(ids().unwrap().iter().any(|id| *id != here));
+    }
+}
+
+/// Under a [`Stop`] a loop ends early and gives nothing: neither its caller nor a value made once gets a part of it, also
+/// when a task of another loop starts it.
+#[test]
+fn pool_loops_told_to_stop_give_nothing_of_what_they_made() {
+    ends(|| {
+        for nested in [false, true] {
+            let (done, cell) = (Arc::new(AtomicUsize::new(0)), OnceLock::new());
+            let seen = Arc::clone(&done);
+            let stop = Stop::when(move || seen.load(Ordering::Relaxed) >= 40);
+            let make = || {
+                table(2_000 * TABLE_PART.get(), |i| {
+                    if i % TABLE_PART.get() == 0 {
+                        done.fetch_add(1, Ordering::Relaxed);
+                    }
+                    1u8
+                })
+            };
+            let r = stoppable(stop, || match nested {
+                true => map(3, |_| cell.once(make).len()).map_or(0, |v| v.len()),
+                false => cell.once(make).len(),
+            });
+            assert_eq!(r, Err(Stopped));
+            assert!(done.load(Ordering::Relaxed) < 1_000, "it ran to its end");
+            assert!(cell.get().is_none(), "a part was kept");
+            // (nobody stops the next one, and the teams are free)
+            assert!(cell.once(make).iter().all(|v| *v == 1));
+        }
+    });
+}
+
+/// What is to be whole ends whatever the stop says, and what looks by itself does not wait for a loop; another panic is no
+/// stop.
+#[test]
+fn pool_a_stop_reaches_what_looks_for_it_alone() {
+    let told = || Stop::when(|| true);
+    let whole = |n: usize| map(n, |i| i).map(|v| v.len());
+    assert_eq!(stoppable(told(), || unstopped(|| whole(64))), Ok(Some(64)));
+    assert_eq!(
+        stoppable(told(), || [1, 2].iter().for_each(|_| look())),
+        Err(Stopped)
+    );
+    assert_eq!(stoppable(Stop::when(|| false), || whole(64)), Ok(Some(64)));
+    look();
+    let other = catch_unwind(|| stoppable(told(), || resume_unwind(Box::new("another"))));
+    assert!(other.is_err_and(|why| why.is::<&str>()));
+}
+
+/// A loop started by what is dropped while the stack unwinds runs whole: a second panic there would end the process.
+#[test]
+fn pool_what_is_dropped_by_a_stop_may_run_loops() {
+    struct Loops<'a>(&'a AtomicUsize);
+    impl Drop for Loops<'_> {
+        fn drop(&mut self) {
+            self.0
+                .store(map(64, |i| i).map_or(0, |v| v.len()), Ordering::Relaxed);
+        }
+    }
+    let ran = AtomicUsize::new(0);
+    let r = stoppable(Stop::when(|| true), || {
+        let _loops = Loops(&ran);
+        look();
+    });
+    assert_eq!((r, ran.load(Ordering::Relaxed)), (Err(Stopped), 64));
+}
+
+/// Each worker is asked for what it keeps, parked or at work: one asked inside of a loop does it after it (G961).
+#[test]
+fn pool_every_worker_gives_back_what_it_keeps() {
+    static ASKED: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
+    bicraft_mem::set_give_back(|| {
+        if let Ok(mut asked) = ASKED.lock() {
+            asked.push(std::thread::current().id());
+        }
+    });
+    let ends = |ids: &HashSet<std::thread::ThreadId>| {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let asked = ASKED.lock().unwrap().clone();
+            if ids.iter().all(|id| asked.contains(id)) {
+                return;
+            }
+            assert!(Instant::now() < until, "a worker kept what it had");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let workers = || -> HashSet<std::thread::ThreadId> {
+        let slow = |_| {
+            std::thread::sleep(Duration::from_millis(2));
+            std::thread::current().id()
+        };
+        map(32, slow).unwrap().into_iter().collect()
+    };
+    let parked = workers();
+    ASKED.lock().unwrap().clear();
+    bicraft_mem::give_back_everywhere();
+    ends(&parked);
+    let met = Mutex::new(HashSet::new());
+    run(32, |i| {
+        std::thread::sleep(Duration::from_millis(2));
+        met.lock().unwrap().insert(std::thread::current().id());
+        if i == 0 {
+            ASKED.lock().unwrap().clear();
+            bicraft_mem::give_back_everywhere();
+        }
+    });
+    ends(&met.into_inner().unwrap());
 }

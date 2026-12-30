@@ -57,6 +57,45 @@ pub(crate) fn column(name: &str, type_name: &str, type_text: &str) -> RemoteColu
     }
 }
 
+/// The first column of a result's `manifest` whose type has no Arrow form known to hold what the
+/// JSON text does: nested values, intervals, `VARIANT` and any type not listed here.
+pub(crate) fn not_arrow(manifest: &Value) -> Option<String> {
+    let columns = manifest.pointer("/schema/columns")?.as_array()?;
+    columns.iter().find_map(|c| {
+        let ty = c.get("type_name").and_then(Value::as_str).unwrap_or("STRING");
+        let known = matches!(
+            ty.trim().to_ascii_uppercase().as_str(),
+            "STRING"
+                | "CHAR"
+                | "VARCHAR"
+                | "BOOLEAN"
+                | "BYTE"
+                | "TINYINT"
+                | "SHORT"
+                | "SMALLINT"
+                | "INT"
+                | "INTEGER"
+                | "LONG"
+                | "BIGINT"
+                | "FLOAT"
+                | "REAL"
+                | "DOUBLE"
+                | "DECIMAL"
+                | "DEC"
+                | "NUMERIC"
+                | "DATE"
+                | "TIMESTAMP"
+                | "TIMESTAMP_NTZ"
+                | "TIMESTAMP_LTZ"
+                | "BINARY"
+                | "NULL"
+                | "VOID"
+        );
+        let name = c.get("name").and_then(Value::as_str).unwrap_or_default();
+        (!known).then(|| name.to_string())
+    })
+}
+
 /// A cell of the API's `data_array`.
 pub(crate) fn value(cell: &Value, ty: RemoteType) -> Result<RemoteValue, String> {
     let text: std::borrow::Cow<'_, str> = match cell {

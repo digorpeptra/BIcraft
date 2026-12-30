@@ -88,7 +88,7 @@ pub(super) struct Budget {
     pub(super) latency: Duration,
 }
 
-const GATE: Budget = Budget {
+pub(super) const GATE: Budget = Budget {
     open: Duration::from_secs(30),
     frame: Duration::from_millis(250),
     worst_frame: Duration::from_millis(2000),
@@ -376,7 +376,7 @@ pub(super) struct Report {
 
 impl Report {
     /// The process's memory now: its working set and the working set's peak.
-    fn memory(&mut self, what: &str) {
+    pub(super) fn memory(&mut self, what: &str) {
         let Some((now, peak)) = memory_mib() else {
             println!("{what:<34} memory not available on this system");
             return;
@@ -391,7 +391,7 @@ impl Report {
     /// Saves the measures to `BICRAFT_UI_BENCH_OUT` and compares them with
     /// `BICRAFT_UI_BASELINE`, both JSON `{"run": name, "measures": {name: value}}`: a measure over
     /// [`FLAG_RATIO`] times its baseline (and [`FLAG_MS`] more) is printed as slower.
-    fn save_and_compare(&self, run: &str) {
+    pub(super) fn save_and_compare(&self, run: &str) {
         let measures: serde_json::Map<String, Value> = self
             .values
             .iter()
@@ -448,6 +448,13 @@ impl Report {
         self.lines.push(line.clone());
         self.values.push((what.to_string(), ms(d)));
         assert!(d < budget, "{line}: over {budget:?}");
+    }
+    /// How many times something was done.
+    pub(super) fn count(&mut self, what: &str, n: usize) {
+        let line = format!("{what:<34} {n:>4} times");
+        println!("{line}");
+        self.lines.push(line);
+        self.values.push((format!("{what} (times)"), n as f64));
     }
 }
 
@@ -552,7 +559,7 @@ pub(super) fn press(h: &mut Harness<'_, App>, pos: Pos2, pressed: bool) {
 }
 
 /// A visual of type `ty` on the page shown: its name and its centre on screen.
-fn visual_at(a: &App, ty: &str) -> (String, f64, Pos2) {
+pub(super) fn visual_at(a: &App, ty: &str) -> (String, f64, Pos2) {
     let page = a.active_page();
     let snap = &a.loaded.as_ref().unwrap().snap;
     let v = snap["report"]["pages"][page]["visuals"]
@@ -571,7 +578,7 @@ fn visual_at(a: &App, ty: &str) -> (String, f64, Pos2) {
     (v["name"].as_str().unwrap().to_string(), n("x"), centre)
 }
 
-fn visual_x(a: &App, name: &str) -> Option<f64> {
+pub(super) fn visual_x(a: &App, name: &str) -> Option<f64> {
     let page = a.active_page();
     a.loaded.as_ref()?.snap["report"]["pages"][page]["visuals"]
         .as_array()?

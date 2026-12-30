@@ -13,7 +13,7 @@ import { MAX_POINTS, layoutScatter } from "./scatter";
 import { layoutVenn } from "./venn";
 import { layoutWaterfall } from "./waterfall";
 import { MAX_ROWS } from "./runtime/cuts";
-import { layoutGauge } from "./gauge";
+import { layoutGauge, turnGauge } from "./gauge";
 
 export { layoutCalendar, layoutGauge, layoutLineArea, layoutMekko, layoutOrg, layoutSankey, layoutScatter, layoutVenn, layoutWaterfall };
 
@@ -24,6 +24,10 @@ export function layout(kind: string, input: any, w: number, h: number): Out {
     // a tree larger than the visual has scroll bars, which turn with it
     if (kind === "org") {
         return turnTable(input, said(input, h, MAX_ROWS, (room) => layoutOrg(input, w, room)), w);
+    }
+    // a gauge's small multiples too
+    if (kind === "gauge") {
+        return turnGauge(input, said(input, h, MAX_ROWS, (room) => layoutGauge(input, w, room)), w);
     }
     const max = kind === "scatter" ? MAX_POINTS : MAX_ROWS;
     return turn(input, said(input, h, max, (room) => laidOut(kind, input, w, room)), w);

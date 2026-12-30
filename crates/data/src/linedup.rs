@@ -6,6 +6,8 @@
 /// Fewest lines that tell columns from words that happen to be under each other, and fewest that do it
 /// with one space only between two columns.
 const LINES: usize = 5;
+/// Fewest lines when the first one names the columns, each of the others fills them all, and one holds numbers.
+const LINES_NAMED: usize = 2;
 const LINES_FOR_ONE: usize = 20;
 /// Longest line and most columns looked at.
 const MAX_WIDTH: usize = 4_096;
@@ -18,6 +20,8 @@ pub(crate) struct LinedUp {
     pub starts: Vec<usize>,
     /// The texts of the first line, when they are names: some column has a number in every other line.
     pub names: Option<Vec<String>>,
+    /// The second line only underlines the names: it is no row.
+    pub ruled: bool,
 }
 
 /// What the lines hold between two positions.
@@ -62,6 +66,44 @@ impl Field {
     }
 }
 
+/// The columns the second line draws under the names of the first one (`-----  ---`), as the listings of
+/// database tools do: no line may have a character just before one of them.
+fn ruled(text: &str, lines: &[Vec<char>]) -> Option<LinedUp> {
+    let rule: Vec<char> = text.lines().nth(1)?.trim_end().chars().collect();
+    let drawn = |c: &char| matches!(c, '-' | '=');
+    if lines.get(1) != Some(&rule) || !rule.iter().all(|c| drawn(c) || *c == ' ') {
+        return None;
+    }
+    let from = |i: usize| i.checked_sub(1).is_none_or(|b| rule.get(b) == Some(&' '));
+    let mut starts: Vec<usize> = (0..rule.len())
+        .filter(|i| rule.get(*i).is_some_and(drawn) && from(*i))
+        .collect();
+    let free = |l: &Vec<char>, at: usize| {
+        let before = at.checked_sub(1).and_then(|b| l.get(b));
+        before.is_none_or(|c| c.is_whitespace())
+    };
+    if !(2..=MAX_COLUMNS).contains(&starts.len()) || !lines.iter().all(|l| starts.iter().all(|s| free(l, *s)))
+    {
+        return None;
+    }
+    if let Some(first) = starts.first_mut() {
+        *first = 0;
+    }
+    let head = lines.first()?;
+    let ends = starts.iter().skip(1).copied().chain([usize::MAX]);
+    let names: Vec<String> = starts
+        .iter()
+        .zip(ends)
+        .map(|(a, b)| trimmed(head, *a, b))
+        .collect();
+    let told = names.iter().all(|n| !n.is_empty());
+    told.then_some(LinedUp {
+        starts,
+        names: Some(names),
+        ruled: true,
+    })
+}
+
 /// The columns of `text`, whose last line may be cut (`whole`: it is not); `None` when it has a tab, a
 /// line that is too long, or no two columns.
 pub(crate) fn find(text: &str, whole: bool) -> Option<LinedUp> {
@@ -80,7 +122,13 @@ pub(crate) fn find(text: &str, whole: bool) -> Option<LinedUp> {
         .filter(|l| !l.is_empty())
         .collect();
     let width = lines.iter().map(Vec::len).max()?;
-    if lines.len() < LINES || width > MAX_WIDTH {
+    if width > MAX_WIDTH {
+        return None;
+    }
+    if let Some(found) = ruled(text, &lines) {
+        return Some(found);
+    }
+    if lines.len() < LINES_NAMED {
         return None;
     }
     let mut used = vec![false; width];
@@ -119,7 +167,21 @@ pub(crate) fn find(text: &str, whole: bool) -> Option<LinedUp> {
         }
     }
     let names = names(&lines, &starts, width);
-    Some(LinedUp { starts, names })
+    let ends = || starts.iter().skip(1).copied().chain([width]);
+    let full = |l: &Vec<char>| {
+        starts
+            .iter()
+            .zip(ends())
+            .all(|(a, b)| !trimmed(l, *a, b).is_empty())
+    };
+    if lines.len() < LINES && (names.is_none() || !lines.iter().all(full)) {
+        return None;
+    }
+    Some(LinedUp {
+        starts,
+        names,
+        ruled: false,
+    })
 }
 
 fn names(lines: &[Vec<char>], starts: &[usize], width: usize) -> Option<Vec<String>> {
@@ -156,6 +218,10 @@ mod tests {
         assert_eq!(starts(&lines), Some(vec![0, 4, 16]));
         // too few lines to tell
         assert_eq!(starts(&lines[..4]), None);
+        // but with names over them, and a number in each line
+        let few = ["CODE  PLACE  DEPTH", "A1    NORTH   12.5", "A2    BAY      3.0"];
+        assert_eq!(starts(&few), Some(vec![0, 6, 12]));
+        assert_eq!(starts(&["It rained  all day", "and in the  2 bays"]), None);
         // sentences have no column
         let text = [
             "It rained all day",

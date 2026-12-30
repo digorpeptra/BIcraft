@@ -1,0 +1,1118 @@
+//! The first rows of a table made without the others, and how many there are, against the whole table (G1078).
+//! `BICRAFT_FUZZ_CASES` and `BICRAFT_FUZZ_SEED` run more or others.
+
+use bicraft_data::CellValue;
+use serde_json::{Value, json};
+
+use super::super::some_ranks::{LOOKED, ORDERED};
+use super::batch::by_plan;
+use super::first::{BY_VALUES, COUNTED, FURTHER, NARROWED, WALKED};
+use super::same_tests::{Draw, Few, fresh, hiding, inject, plain, run, several, steps, var, view, wider};
+use super::storage_fuzz::Rng;
+use crate::{Session, SnapshotLimits};
+
+/// Tables on each model.
+const TABLES: u64 = 8;
+
+/// The data of each visual of the page, `rows` rows of each, by the plan by blocks; `first`: the first rows alone where these
+/// can be told.
+fn shown(s: &mut Session, rows: usize, first: bool) -> Vec<Value> {
+    let limits = SnapshotLimits {
+        data_rows_per_visual: rows,
+        data_budget_ms: 600_000,
+        ..SnapshotLimits::default()
+    };
+    super::super::set_first_rows((!first).then_some(false));
+    // (nothing kept of what was shown before)
+    fresh(s);
+    let snap = by_plan(|| s.snapshot_with(&limits)).0;
+    super::super::set_first_rows(None);
+    let visuals = snap["report"]["pages"][0]["visuals"].as_array().cloned();
+    let data = visuals.unwrap_or_default().into_iter();
+    data.map(|v| json!([v["name"], v["data"]])).collect()
+}
+
+/// A table of columns of one table or several, and of values that are blank without a row, or not, or read other rows.
+fn table(r: &mut Draw) -> Vec<String> {
+    let mut fields: Vec<String> = Vec::new();
+    for _ in 0..2 + r.below(2) {
+        let f = match r.chance(60) {
+            true => r.group(),
+            false => r.pick::<&str>(&[
+                "Sales[Date]",
+                "Sales[Qty]",
+                "Sales[Tag]",
+                "Prod[Id]",
+                "Prod[Name]",
+                "Cal[Date]",
+            ]),
+        };
+        fields.push(f.to_string());
+    }
+    for _ in 0..1 + r.below(2) {
+        fields.push(
+            r.pick::<&str>(&[
+                "Sum(Sales[Qty])",
+                "Sum(Sales[Amount])",
+                "Avg(Sales[Weight])",
+                "Count(Sales[Tag])",
+                "Max(Sales[Qty])",
+                "[Units]",
+                "[Amt]",
+                "[Lines]",
+                "[Lines]",
+                "[Buyers]",
+                "[Always]",
+                "[Or none]",
+                "[One]",
+                "[Nobody]",
+                "[By row]",
+                "[Mean by row]",
+                "[Kept]",
+                "[Ratio]",
+                "[Of all]",
+                "[Word]",
+            ])
+            .to_string(),
+        );
+    }
+    let mut seen: Vec<String> = Vec::new();
+    fields.retain(|f| {
+        !seen.contains(f) && {
+            seen.push(f.clone());
+            true
+        }
+    });
+    fields
+}
+
+/// Values that are there without a row, besides `[Always]`, and values made row by row, under a condition, of others.
+const THERE: [(&str, &str); 9] = [
+    ("By row", "SUMX(Sales, Sales[Qty] * 1.5)"),
+    ("Mean by row", "AVERAGEX(Sales, Sales[Qty] * 2 - 1)"),
+    ("Kept", "IF([Units] > 3, [Units])"),
+    ("Ratio", "DIVIDE(SUMX(Sales, Sales[Qty] * 2), [Lines])"),
+    ("Of all", "DIVIDE([Units], CALCULATE([Units], ALL(Prod)))"),
+    ("Word", "IF([Units] > 3, \"high\", \"low\")"),
+    ("Or none", "SUM(Sales[Qty]) + 0"),
+    ("One", "1"),
+    ("Nobody", "ISBLANK([Units])"),
+];
+
+/// Columns sorted by another that has the same value for several of theirs: these tie.
+const TIED: [(&str, &str, &str); 5] = [
+    ("Sales", "Tag", "Paid"),
+    ("Sales", "Amount", "Qty"),
+    ("Prod", "Name", "Cat"),
+    ("Prod", "Id", "Name"),
+    ("Cal", "Date", "Month"),
+];
+
+/// The rows `offset..` of the visual `v` of `page`, and the file its export writes, by the plan by blocks.
+fn read(s: &mut Session, page: &Value, v: &Value, offset: u64) -> [Value; 2] {
+    let window = json!({"page": page, "visual": v, "offset": offset, "limit": 7});
+    let file = json!({"page": page, "visual": v, "format": "csv"});
+    [("visual.rows", window), ("visual.export_data", file)].map(|(id, p)| {
+        fresh(s);
+        let read = || super::query::without_time_budget(|| s.execute(id, &p));
+        match by_plan(read).0 {
+            // (refused past the cap, and shown without its filters)
+            Ok(a) if a["data"]["filters_ignored"] == true => json!(["unfiltered"]),
+            Ok(a) if id == "visual.rows" => json!([a["data"]["status"], a["data"]["rows"]]),
+            Ok(a) => json!(["ok", a["data"], a["truncated"]]),
+            Err(_) => json!(["refused"]),
+        }
+    })
+}
+
+/// The first rows of a table, and how many it has, are those of the whole table, whatever its order, its filters, the members
+/// that a role hides and the rows that lead to several members.
+#[test]
+fn the_first_rows_of_a_visual_are_those_of_the_whole() {
+    the_same(var("BICRAFT_FUZZ_SEED", 0x1078_0001), false);
+}
+
+/// The same where columns are sorted by others whose values repeat: rows of equal places come in one order, whichever way
+/// they are made.
+#[test]
+fn rows_of_equal_places_come_in_one_order() {
+    the_same(var("BICRAFT_FUZZ_SEED", 0x1148_0001), true);
+}
+
+/// Compares the tables of models drawn from `start` on, their first rows made alone, their pages and their exports past what is
+/// evaluated at once, with the whole tables; `tied`: columns are sorted by [`TIED`].
+fn the_same(start: u64, tied: bool) {
+    let models = var("BICRAFT_FUZZ_CASES", 240).div_ceil(TABLES);
+    let (counted, further) = (
+        COUNTED.with(std::cell::Cell::get),
+        FURTHER.with(std::cell::Cell::get),
+    );
+    let (mut compared, mut capped, mut files, mut wrong) = (0usize, 0usize, 0usize, Vec::new());
+    for m in 0..models {
+        let seed = start.wrapping_add(m);
+        let mut r = Rng(seed);
+        let d = match seed % 5 {
+            0 | 1 => plain(&mut r),
+            2 => wider(&mut r),
+            3 => hiding(&mut r),
+            _ => several(&mut r, seed % 2 == 0),
+        };
+        let mut s = Session::new();
+        for (id, p) in steps(&d, false) {
+            run(&mut s, id, p);
+        }
+        for (name, dax) in THERE {
+            run(
+                &mut s,
+                "measure.add",
+                json!({"table": "Sales", "name": name, "expression": dax}),
+            );
+        }
+        for (table, name, by) in TIED.iter().filter(|_| tied) {
+            run(
+                &mut s,
+                "column.set",
+                json!({"table": table, "name": name, "sort_by_column": by}),
+            );
+        }
+        run(&mut s, "report.new", json!({}));
+        let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+        let mut r = Draw::of(r, &d);
+        let mut asked = Vec::new();
+        for k in 0..TABLES {
+            // (a filter on the days reaches the plans, whose months it must not hide)
+            let days = k == 0 && seed % 5 == 4;
+            let fields = match days {
+                true => ["Plans[Month]", "Cal[Date]", "Count(Sales[Tag])", "[Amt]"]
+                    .map(String::from)
+                    .to_vec(),
+                false => table(&mut r),
+            };
+            let list: Vec<Value> = fields
+                .iter()
+                .map(|f| json!({"role": "Values", "field": f}))
+                .collect();
+            let v = run(
+                &mut s,
+                "visual.add",
+                json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list}),
+            )["visual"]
+                .clone();
+            let mut then = Vec::new();
+            if days || r.chance(60) {
+                let field = match days {
+                    true => "Cal[Date]".to_string(),
+                    false => r.pick(&fields).clone(),
+                };
+                then.push((
+                    "visual.set_sort",
+                    json!({"field": field, "direction": r.pick::<&str>(&["asc", "desc"])}),
+                ));
+            }
+            if r.chance(30) {
+                let n = r.below(4);
+                then.push((
+                    "visual.filter",
+                    json!({"field": "Sales[Qty]", "op": ">", "value": n}),
+                ));
+            }
+            for (id, p) in &mut then {
+                p["page"] = json!(page);
+                p["visual"] = v.clone();
+                run(&mut s, id, p.clone());
+            }
+            asked.push((v, format!("{fields:?} {then:?}")));
+        }
+        inject(&s, &d);
+        for secured in [false, true] {
+            view(&mut s, &d, secured);
+            let rows = 1 + r.below(9) as usize;
+            let (whole, first) = (shown(&mut s, rows, false), shown(&mut s, rows, true));
+            assert_eq!(whole.len(), first.len());
+            // (fewer combinations than some tables have are evaluated at once: these have the same first rows, and more than those)
+            let cap = 5 + r.below(60) as usize;
+            super::set_candidates_cap(Some(cap));
+            let past = shown(&mut s, rows, true);
+            super::set_candidates_cap(None);
+            for (whole, past) in whole.iter().zip(&past) {
+                let (all, some) = (&whole[1], &past[1]);
+                let what = asked
+                    .iter()
+                    .find(|(v, _)| *v == whole[0])
+                    .map_or("", |(_, w)| w.as_str());
+                // (a question refused past the cap is shown without its filters, and says so: G1109)
+                let unfiltered = some["filters_ignored"] == true;
+                if all["status"] != "ok" || some["status"] != "ok" || unfiltered {
+                    continue;
+                }
+                capped += usize::from(some["total_rows"].is_null());
+                let total = all["total_rows"].as_u64();
+                let told = match some["total_rows"].is_null() {
+                    true => some["total_rows_over"].as_u64() < total,
+                    false => some["total_rows"].as_u64() == total,
+                };
+                if all["rows"] != some["rows"] || all["truncated"] != some["truncated"] || !told {
+                    wrong.push(format!(
+                        "seed {seed}, {rows} rows, {cap} at once: {what:?}\n  whole {all}\n  first {some}"
+                    ));
+                }
+            }
+            // (a page further down and the file of an export, of one of the tables)
+            if let Some((v, what)) = asked.get(r.below(TABLES) as usize) {
+                let offset = r.below(30);
+                let whole = read(&mut s, &json!(page), v, offset);
+                super::set_candidates_cap(Some(cap));
+                let past = read(&mut s, &json!(page), v, offset);
+                super::set_candidates_cap(None);
+                for (whole, past) in whole.iter().zip(&past) {
+                    if whole[0] != "ok" || past[0] != "ok" {
+                        continue;
+                    }
+                    files += 1;
+                    if whole != past {
+                        let cut = |v: &Value| v.to_string().chars().take(600).collect::<String>();
+                        wrong.push(format!(
+                            "seed {seed}, from {offset}, {cap} at once, secured {secured}: {what:?}\n  whole {}\n  past  {}",
+                            cut(whole),
+                            cut(past)
+                        ));
+                    }
+                }
+            }
+            for (whole, first) in whole.iter().zip(&first) {
+                compared += usize::from(whole[1]["status"] == "ok");
+                if whole != first {
+                    let what = asked
+                        .iter()
+                        .find(|(v, _)| *v == whole[0])
+                        .map(|(_, w)| w.as_str());
+                    let cut = |v: &Value| v[1].to_string().chars().take(900).collect::<String>();
+                    wrong.push(format!(
+                        "seed {seed}, model {}, {rows} rows, secured {secured}: {what:?}\n  whole {}\n  first {}",
+                        seed % 5,
+                        cut(whole),
+                        cut(first)
+                    ));
+                }
+            }
+        }
+    }
+    let counted = COUNTED.with(std::cell::Cell::get) - counted;
+    let further = FURTHER.with(std::cell::Cell::get) - further;
+    println!(
+        "{compared} compared, {counted} by their first rows, {further} times by further values, {capped} past the cap, {files} pages and files"
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(var("BICRAFT_FUZZ_FAILURES", 5) as usize)].join("\n")
+    );
+    assert!(
+        counted > 0 && further > 0 && capped > 0 && files > 0,
+        "{counted} by their first rows, {further} times by further values"
+    );
+}
+
+/// A value that is there without a row shows the products that the sales a filter leaves have none of, and the blank one: past what
+/// is evaluated at once, where relationships filter both ways, the table had the products of these sales alone (G1079).
+#[test]
+fn a_value_there_without_a_row_keeps_every_member_past_the_cap() {
+    let mut d = Few::new();
+    for (id, name) in [(1, "a"), (2, "b"), (3, "never sold")] {
+        d.row(
+            "Prod",
+            &[("Id", CellValue::Int(id)), ("Name", CellValue::Text(name.into()))],
+        );
+    }
+    for (prod, tag, qty) in [(1, "x", 4), (2, "y", 1), (9, "z", 1)] {
+        let cells = [
+            ("Prod", CellValue::Int(prod)),
+            ("Tag", CellValue::Text(tag.into())),
+            ("Qty", CellValue::Int(qty)),
+        ];
+        d.row("Sales", &cells);
+    }
+    // (the products are filtered by their sales; nobody reads by the role)
+    d.secure(&["TRUE()"]);
+    let d = d.0;
+    let mut s = Session::new();
+    for (id, p) in steps(&d, false) {
+        run(&mut s, id, p);
+    }
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+    let list = ["Prod[Name]", "Cal[Year]", "Sales[Tag]", "[Always]"];
+    let list: Vec<Value> = list
+        .iter()
+        .map(|f| json!({"role": "Values", "field": f}))
+        .collect();
+    let v = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list}),
+    )["visual"]
+        .clone();
+    run(
+        &mut s,
+        "visual.filter",
+        json!({"page": page, "visual": v, "field": "Sales[Qty]", "op": ">", "value": 2}),
+    );
+    inject(&s, &d);
+    let whole = shown(&mut s, 9, false).remove(0)[1]["rows"].clone();
+    assert_eq!(
+        whole,
+        json!([
+            [null, null, "x", 0],
+            ["a", null, "x", 1],
+            ["b", null, "x", 0],
+            ["never sold", null, "x", 0]
+        ])
+    );
+    super::set_candidates_cap(Some(2));
+    let past = shown(&mut s, 9, true).remove(0)[1]["rows"].clone();
+    super::set_candidates_cap(None);
+    assert_eq!(past, whole);
+}
+
+/// A table of more rows than are evaluated at once is told from others without the numbers of all its combinations, which took the
+/// place of the sums kept for the other visuals: twice the time after each edit, at 10 M rows.
+#[test]
+fn a_table_past_what_is_evaluated_at_once_is_not_counted_whole() {
+    let d = super::same_tests::wider_of_rows(&mut Rng(1_078), 2_000);
+    let mut s = Session::new();
+    for (id, p) in steps(&d, false) {
+        run(&mut s, id, p);
+    }
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+    let list = [
+        "Cal[Date]",
+        "Prod[Name]",
+        "Sales[Amount]",
+        "Sales[Weight]",
+        "Sales[Qty]",
+        "[Lines]",
+    ];
+    let list: Vec<Value> = list
+        .iter()
+        .map(|f| json!({"role": "Values", "field": f}))
+        .collect();
+    run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list}),
+    );
+    inject(&s, &d);
+    let counted = || super::held::COUNTED_ALL.with(std::cell::Cell::get);
+    let whole = shown(&mut s, 5, false).remove(0)[1].clone();
+    let total = whole["total_rows"].as_u64().unwrap_or(0) as usize;
+    assert!(
+        total > 1_800,
+        "nearly each row has a combination of its own: {whole}"
+    );
+    for (cap, all) in [(total * 2, true), (total / 2, false), (total / 8, false)] {
+        super::set_candidates_cap(Some(cap));
+        let before = counted();
+        let first = shown(&mut s, 5, true).remove(0)[1].clone();
+        super::set_candidates_cap(None);
+        assert_eq!(first["rows"], whole["rows"], "{cap} at once");
+        assert_eq!(
+            first["total_rows"].as_u64(),
+            all.then_some(total as u64),
+            "{cap} at once"
+        );
+        assert_eq!(counted() > before, all, "{cap} at once");
+    }
+}
+
+/// A table by a column of a dimension, then columns of the facts themselves, is listed by the first values of the dimension's, though
+/// these filter the facts: each of its rows is one of theirs. It was listed whole, 10 M rows for the first ones.
+#[test]
+fn a_table_of_the_facts_own_columns_is_listed_by_its_first_values() {
+    let d = super::same_tests::wider_of_rows(&mut Rng(1_078), 2_000);
+    let mut s = Session::new();
+    for (id, p) in steps(&d, false) {
+        run(&mut s, id, p);
+    }
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+    let list = ["Cal[Date]", "Sales[Amount]", "Sales[Weight]", "[Lines]"];
+    let list: Vec<Value> = list
+        .iter()
+        .map(|f| json!({"role": "Values", "field": f}))
+        .collect();
+    run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list}),
+    );
+    inject(&s, &d);
+    let by_values = || BY_VALUES.with(std::cell::Cell::get);
+    let whole = shown(&mut s, 40, false);
+    let before = by_values();
+    assert_eq!(shown(&mut s, 40, true), whole);
+    assert!(by_values() > before, "listed whole");
+}
+
+/// Values of the shop ([`shop`]): the last two are not made of the rows of their cell alone, or not known to be.
+const SHOWN: [(&str, &str); 7] = [
+    ("Units", "SUM(Sales[Qty])"),
+    ("By row", "SUMX(Sales, Sales[Qty] * 1.5)"),
+    ("Mean", "AVERAGEX(Sales, Sales[Weight] * 2)"),
+    ("Kept", "IF([Units] > 3, [Units])"),
+    ("Ratio", "DIVIDE([By row], COUNTROWS(Sales))"),
+    ("Buys", "DISTINCTCOUNT(Sales[Qty])"),
+    ("Of all", "DIVIDE([Units], CALCULATE([Units], ALL(Prod)))"),
+];
+
+/// The sales of days and products, which filter each other through them where `both`, and tables of each of [`SHOWN`] by a day, by a
+/// product: their columns and value.
+fn shop(both: bool) -> (Session, Vec<String>) {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(", ");
+    // (days and products without a sale, sales of a day and of products that are not there, products of one name)
+    for (name, of, rows) in [
+        (
+            "Sales",
+            "Day = Int64.Type, Product = Int64.Type, Weight = number, Qty = Int64.Type",
+            list(2_000, &|i| {
+                format!(
+                    "{{{}, {}, {}.5, {}}}",
+                    i * 31 % 97,
+                    i * 7 % 53,
+                    i * 13 % 1_009,
+                    i % 6
+                )
+            }),
+        ),
+        (
+            "Cal",
+            "Day = Int64.Type, Week = Int64.Type",
+            list(100, &|i| format!("{{{}, {}}}", i + 1, i / 7)),
+        ),
+        (
+            "Prod",
+            "Id = Int64.Type, Name = text",
+            list(60, &|i| format!("{{{}, \"p{}\"}}", 60 - i, i * 11 % 41)),
+        ),
+    ] {
+        let m = format!("#table(type table [{of}], {{{rows}}})");
+        run(&mut s, "table.import", json!({"name": name, "m": m}));
+    }
+    for (from, to) in [("Sales[Day]", "Cal[Day]"), ("Sales[Product]", "Prod[Id]")] {
+        run(
+            &mut s,
+            "relationship.add",
+            json!({"from": from, "to": to, "cross_filter": if both { "both" } else { "single" }}),
+        );
+    }
+    for (name, dax) in SHOWN {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": dax}),
+        );
+    }
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+    let mut asked = Vec::new();
+    for (value, _) in SHOWN {
+        let value = format!("[{value}]");
+        for columns in [
+            ["Cal[Day]", "Prod[Name]", "Sales[Weight]"],
+            ["Prod[Name]", "Cal[Week]", "Cal[Day]"],
+        ] {
+            let list: Vec<Value> = columns
+                .iter()
+                .chain([&value.as_str()])
+                .map(|f| json!({"role": "Values", "field": f}))
+                .collect();
+            let p = json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list});
+            run(&mut s, "visual.add", p);
+            asked.push(format!("{columns:?} {value}"));
+        }
+    }
+    (s, asked)
+}
+
+/// Where the days and the products filter each other through the facts, a table by both is listed by its first days too: the members
+/// of the others are those of the whole table. All its combinations were listed at once, and there was no time for ten million.
+#[test]
+fn a_table_whose_dimensions_filter_each_other_is_listed_by_its_first_values() {
+    let (mut s, asked) = shop(true);
+    let by_values = || BY_VALUES.with(std::cell::Cell::get);
+    for rows in [5, 90] {
+        let whole = shown(&mut s, rows, false);
+        let before = by_values();
+        super::set_candidates_cap(Some(100));
+        let first = shown(&mut s, rows, true);
+        super::set_candidates_cap(None);
+        assert_eq!(whole.len(), asked.len());
+        for ((whole, first), what) in whole.iter().zip(&first).zip(&asked) {
+            assert_eq!(whole[1]["status"], "ok", "{what}: {whole}");
+            assert_eq!(first[1]["rows"], whole[1]["rows"], "{what}: {first}");
+        }
+        assert!(by_values() >= before + asked.len(), "listed whole");
+    }
+}
+
+/// A sum or an average made row by row, or under a condition, reads the rows of the first values alone, as a plain sum does: it read
+/// every row of the facts.
+#[test]
+fn what_the_rows_of_a_cell_make_reads_those_of_the_first_values_alone() {
+    let (mut s, asked) = shop(false);
+    let whole = shown(&mut s, 5, false);
+    let before = NARROWED.with(std::cell::Cell::get);
+    super::set_candidates_cap(Some(100));
+    let first = shown(&mut s, 5, true);
+    super::set_candidates_cap(None);
+    let narrowed = NARROWED.with(std::cell::Cell::get) - before;
+    for ((whole, first), what) in whole.iter().zip(&first).zip(&asked) {
+        assert_eq!(first[1]["rows"], whole[1]["rows"], "{what}: {first}");
+    }
+    assert!(narrowed >= 2 * (SHOWN.len() - 2), "{narrowed} tables");
+}
+
+/// Notes in the notes' own table, nothing of whose columns was read yet: each text has its own place, and one of every ten rows shares
+/// its number with the one before.
+fn notes(rows: usize) -> Session {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Notes"}));
+    let list: Vec<String> = (0..rows)
+        .map(|i| {
+            let text = i * 7_919 % rows;
+            let number = i - usize::from(i % 10 == 9);
+            format!("{{{number}, {}, \"note {text:05}\", {}}}", i % 400, i % 7)
+        })
+        .collect();
+    let m = format!(
+        "#table(type table [Number = Int64.Type, Day = Int64.Type, Note = text, Qty = Int64.Type], {{{}}})",
+        list.join(", ")
+    );
+    run(&mut s, "table.import", json!({"name": "Notes", "m": m}));
+    for (name, dax) in [
+        ("Total", "SUM(Notes[Qty])"),
+        ("Mean", "AVERAGEX(Notes, Notes[Qty] * 2)"),
+    ] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Notes", "name": name, "expression": dax}),
+        );
+    }
+    run(&mut s, "report.new", json!({}));
+    s
+}
+
+/// The first rows of a table of the rows themselves put in order the texts these rows hold, and those that come first where the text
+/// is the first column, once: not every text of the table, which took longer than a visual may.
+#[test]
+fn the_first_rows_put_few_texts_in_order() {
+    const ROWS: usize = 3_000;
+    for value in ["[Total]", "[Mean]"] {
+        for (sort, direction) in [
+            ("Notes[Number]", "asc"),
+            ("Notes[Number]", "desc"),
+            ("Notes[Note]", "asc"),
+            ("Notes[Note]", "desc"),
+        ] {
+            let mut s = notes(ROWS);
+            let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+            let list: Vec<Value> = ["Notes[Number]", "Notes[Day]", "Notes[Note]", value]
+                .iter()
+                .map(|f| json!({"role": "Values", "field": f}))
+                .collect();
+            let p = json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list});
+            let v = run(&mut s, "visual.add", p)["visual"].clone();
+            let p = json!({"page": page, "visual": v, "field": sort, "direction": direction});
+            run(&mut s, "visual.set_sort", p);
+            let what = format!("{value} by {sort} {direction}");
+            let counts = || {
+                (
+                    ORDERED.with(std::cell::Cell::get),
+                    LOOKED.with(std::cell::Cell::get),
+                )
+            };
+            super::set_candidates_cap(Some(500));
+            let before = counts();
+            let first = shown(&mut s, 5, true).remove(0)[1].clone();
+            let after = counts();
+            // (one row more is another question: a table refused for the time the first texts took finds them)
+            let limits = SnapshotLimits {
+                data_rows_per_visual: 6,
+                data_budget_ms: 600_000,
+                ..SnapshotLimits::default()
+            };
+            by_plan(|| s.snapshot_with(&limits));
+            let again = counts();
+            super::set_candidates_cap(None);
+            let whole = shown(&mut s, 5, false).remove(0)[1].clone();
+            assert_eq!(whole["status"], "ok", "{what}: {whole}");
+            assert_eq!(first["rows"], whole["rows"], "{what}");
+            // (every number is put in order, at little cost, and no column of texts)
+            let by_text = sort == "Notes[Note]";
+            let most = if by_text { ROWS / 2 } else { ROWS + ROWS / 2 };
+            let ordered = after.0 - before.0;
+            assert!(ordered < most, "{what}: {ordered} values put in order");
+            let looked = (after.1 - before.1, again.1 - after.1);
+            assert_eq!(looked, (usize::from(by_text), 0), "{what}: every text read");
+        }
+    }
+}
+
+/// The first rows that an export or an opened page asks for are made alone too, and it is told how many there are: the way to the
+/// count stands before the evaluation of the whole, which another lot changed beside it (G1154).
+#[test]
+fn the_first_rows_asked_alone_are_counted_before_the_whole_is_made() {
+    let d = super::same_tests::wider_of_rows(&mut Rng(1_078), 2_000);
+    let mut s = Session::new();
+    for (id, p) in steps(&d, false) {
+        run(&mut s, id, p);
+    }
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+    let list = ["Cal[Date]", "Prod[Name]", "Sales[Qty]", "[Lines]"];
+    let list: Vec<Value> = list
+        .iter()
+        .map(|f| json!({"role": "Values", "field": f}))
+        .collect();
+    let p = json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list});
+    run(&mut s, "visual.add", p);
+    inject(&s, &d);
+    let report = s.report.clone().unwrap();
+    let v = report.pages[0].visuals[0].clone();
+    let limits = super::super::PreviewLimits {
+        rows_per_visual: 5,
+        top_rows: true,
+        ..super::super::rls::unlimited(&s)
+    };
+    let asked = |first: bool| {
+        let model = s.model.as_ref().unwrap();
+        let mut st = s.preview.acquire(&s);
+        let mut ctx = super::super::Ctx {
+            s: &s,
+            st: &mut st,
+            model,
+            limits: &limits,
+        };
+        let q = super::super::Query {
+            filters: &[],
+            extra: &[],
+            conditions: false,
+        };
+        let before = COUNTED.with(std::cell::Cell::get);
+        let made = match first {
+            true => by_plan(|| super::super::grid_of(&mut ctx, &v, &q)).0,
+            false => by_plan(|| super::evaluate(&mut ctx, &v, &q, true)).0,
+        };
+        let Ok(made) = made else { panic!("no rows") };
+        (made, COUNTED.with(std::cell::Cell::get) - before)
+    };
+    let ((whole, _), (first, counted)) = (asked(false), asked(true));
+    assert_eq!(counted, 1, "made whole");
+    assert!(
+        matches!(first.total, super::super::Total::Counted(n) if n == whole.rows.len()),
+        "{:?} of {}",
+        first.total,
+        whole.rows.len()
+    );
+}
+
+/// A visual with little memory for its query: what is answered whole is answered by its first rows too, the same, for counting them
+/// is only a way to do less (G1154).
+#[test]
+fn first_rows_that_have_no_room_to_be_counted_are_made_as_the_whole() {
+    let d = super::same_tests::wider_of_rows(&mut Rng(1_078), 2_000);
+    let mut s = Session::new();
+    for (id, p) in steps(&d, false) {
+        run(&mut s, id, p);
+    }
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+    for list in [
+        &["Cal[Date]", "Prod[Name]", "Sales[Qty]", "[Lines]"][..],
+        &["Sales[Qty]", "[Lines]"],
+        &["Prod[Name]", "Sum(Sales[Amount])", "[Lines]"],
+        &["Cal[Date]", "Sales[Amount]", "Sales[Weight]", "[Lines]"],
+    ] {
+        let list: Vec<Value> = list
+            .iter()
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        let p = json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list});
+        run(&mut s, "visual.add", p);
+    }
+    inject(&s, &d);
+    let (mut both, mut neither, mut wrong) = (0, 0, Vec::new());
+    for kilobytes in (1u64..=40).chain([60, 80, 120, 200, 400, 1_000]) {
+        run(&mut s, "dax.memory", json!({"query_budget": kilobytes << 10}));
+        let whole = shown(&mut s, 5, false);
+        // (past what is evaluated at once, the number of rows is told from some of them)
+        for cap in [None, Some(400), Some(100)] {
+            super::set_candidates_cap(cap);
+            let first = shown(&mut s, 5, true);
+            super::set_candidates_cap(None);
+            for (i, (whole, first)) in whole.iter().zip(&first).enumerate() {
+                let same = whole == first || cap.is_some() && whole[1]["rows"] == first[1]["rows"];
+                match (whole[1]["status"] == "ok", first[1]["status"] == "ok") {
+                    (true, false) => wrong.push(format!("{kilobytes} K, {cap:?}, visual {i}: {}", first[1])),
+                    (true, true) if !same => {
+                        wrong.push(format!("{kilobytes} K, visual {i}: {whole}\n{first}"))
+                    }
+                    (true, true) => both += 1,
+                    _ => neither += 1,
+                }
+            }
+        }
+    }
+    println!("{both} answered both ways, {neither} not as a whole");
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(both > 20 && neither > 5, "{both}, {neither}");
+}
+
+/// The first rows by a table that the facts reach through another, whose blank row several roles hide: they are, and are counted, as
+/// the whole has them (G1154).
+#[test]
+fn first_rows_through_a_table_with_a_hidden_blank_row_are_those_of_the_whole() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Kinds"}));
+    let sales: Vec<String> = (0..400)
+        .map(|i| format!("{{{}, {}, {}}}", i * 7 % 13, i % 23, i % 5))
+        .collect();
+    // (products 10 to 12 are not there; kinds 3 and none are not either)
+    let products: Vec<String> = (0..10)
+        .map(|i| {
+            format!(
+                "{{{i}, {}, \"p{i}\"}}",
+                if i % 5 == 4 {
+                    "null".into()
+                } else {
+                    (i % 4).to_string()
+                }
+            )
+        })
+        .collect();
+    let kinds = "{0, \"a\"}, {1, \"b\"}, {2, \"c\"}";
+    for (name, of, rows) in [
+        (
+            "Sales",
+            "Product = Int64.Type, Day = Int64.Type, Qty = Int64.Type",
+            sales.join(", "),
+        ),
+        (
+            "Product",
+            "Key = Int64.Type, Kind = Int64.Type, Name = text",
+            products.join(", "),
+        ),
+        ("Kind", "Key = Int64.Type, Name = text", kinds.to_string()),
+    ] {
+        let m = format!("#table(type table [{of}], {{{rows}}})");
+        run(&mut s, "table.import", json!({"name": name, "m": m}));
+    }
+    for (from, to) in [("Sales[Product]", "Product[Key]"), ("Product[Kind]", "Kind[Key]")] {
+        run(&mut s, "relationship.add", json!({"from": from, "to": to}));
+    }
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Lines", "expression": "COUNTROWS(Sales)"}),
+    );
+    for (role, table, filter) in [
+        ("P", "Product", "Product[Key] <> 3"),
+        ("N", "Product", "Product[Name] <> BLANK()"),
+        ("K", "Kind", "Kind[Name] <> \"b\""),
+        ("S", "Sales", "Sales[Qty] > 0"),
+        ("D", "Sales", "Sales[Day] <> 4"),
+    ] {
+        run(&mut s, "role.add", json!({"name": role}));
+        run(
+            &mut s,
+            "role.set_filter",
+            json!({"role": role, "table": table, "filter_expression": filter}),
+        );
+    }
+    run(&mut s, "report.new", json!({}));
+    for fields in [
+        &["Kind[Name]", "Sales[Day]", "[Lines]"][..],
+        &["Sales[Day]", "Kind[Name]", "Sum(Sales[Qty])", "[Lines]"],
+        &["Product[Name]", "Sales[Day]", "[Lines]"],
+        &["Kind[Name]", "Product[Name]", "Sales[Day]", "[Lines]"],
+        &["Product[Kind]", "Sales[Qty]", "[Lines]"],
+    ] {
+        let fields: Vec<Value> = fields
+            .iter()
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        run(
+            &mut s,
+            "visual.add",
+            json!({"page": "Page 1", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": fields}),
+        );
+    }
+    let counted = COUNTED.with(std::cell::Cell::get);
+    let mut wrong = Vec::new();
+    let names = ["P", "N", "K", "S", "D"];
+    for set in 0..1u32 << names.len() {
+        let roles: Vec<&str> = (0..names.len())
+            .filter(|i| set >> i & 1 == 1)
+            .map(|i| names[i])
+            .collect();
+        let held = if roles.is_empty() {
+            Value::Null
+        } else {
+            json!(roles)
+        };
+        run(
+            &mut s,
+            "view.interact",
+            json!({"action": "view_as", "roles": held}),
+        );
+        for rows in [1, 4, 9] {
+            let (whole, first) = (shown(&mut s, rows, false), shown(&mut s, rows, true));
+            for (i, (whole, first)) in whole.iter().zip(&first).enumerate() {
+                if whole != first {
+                    wrong.push(format!(
+                        "{roles:?}, {rows} rows, visual {i}\n  {}\n  {}",
+                        whole[1], first[1]
+                    ));
+                }
+            }
+        }
+    }
+    let counted = COUNTED.with(std::cell::Cell::get) - counted;
+    println!("{counted} by their first rows");
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(6)].join("\n")
+    );
+    assert!(counted > 0);
+}
+
+/// Readings of sensors, each at its own moment, and a table of `columns` and a value that is there without a reading; `nothing`: with a
+/// table that has no row.
+fn readings(columns: &[&str], dax: &str, nothing: bool) -> Session {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Readings"}));
+    let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(", ");
+    for (name, of, rows) in [
+        (
+            "Readings",
+            "Moment = Int64.Type, Sensor = Int64.Type, Pressure = number",
+            list(400, &|i| {
+                // (a few of one moment, the last: they are none of the first rows)
+                let moment = if i < 390 { i * 7 % 401 } else { 900 };
+                format!("{{{}, {}, {}.5}}", moment, i * 31 % 40, i * 13 % 397)
+            }),
+        ),
+        (
+            "Sensor",
+            "Id = Int64.Type, Name = text",
+            list(50, &|i| format!("{{{i}, \"s{}\"}}", i * 11 % 50)),
+        ),
+    ] {
+        let m = format!("#table(type table [{of}], {{{rows}}})");
+        run(&mut s, "table.import", json!({"name": name, "m": m}));
+    }
+    if nothing {
+        let m = "#table(type table [A = Int64.Type], {})";
+        run(&mut s, "table.import", json!({"name": "Nothing", "m": m}));
+    }
+    run(
+        &mut s,
+        "relationship.add",
+        json!({"from": "Readings[Sensor]", "to": "Sensor[Id]"}),
+    );
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Readings", "name": "V", "expression": dax}),
+    );
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+    let list: Vec<Value> = (columns.iter().chain(&["[V]"]))
+        .map(|f| json!({"role": "Values", "field": f}))
+        .collect();
+    let p = json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list});
+    run(&mut s, "visual.add", p);
+    s
+}
+
+/// A table whose value is there for every sensor at every moment is refused by the numbers of values of its columns: none of its
+/// combinations is listed, nor its rows read for each sensor and moment, which took 5 s for a million rows (G1184). It is shown where
+/// its first rows are found at once, and where all its combinations are few.
+#[test]
+fn a_crossing_too_large_is_refused_before_its_rows_are_read() {
+    let apart = ["Readings[Moment]", "Sensor[Name]", "Readings[Pressure]"].as_slice();
+    // (the columns of both tables)
+    let both = [
+        "Readings[Moment]",
+        "Sensor[Name]",
+        "Readings[Pressure]",
+        "Sensor[Id]",
+    ]
+    .as_slice();
+    let beside = ["Readings[Moment]", "Readings[Pressure]", "Sensor[Name]"].as_slice();
+    let read = || {
+        [
+            super::storage::LISTINGS.with(std::cell::Cell::get),
+            WALKED.with(std::cell::Cell::get),
+        ]
+    };
+    for dax in [
+        "AVERAGE(Readings[Pressure]) + 1",
+        "COALESCE(SUM(Readings[Pressure]), 0)",
+        "IF(ISBLANK(SUM(Readings[Pressure])), 0, 1)",
+        "\"a\"",
+    ] {
+        for columns in [apart, both, beside] {
+            let mut s = readings(columns, dax, false);
+            let whole = shown(&mut s, 5, false).remove(0)[1].clone();
+            assert_eq!(whole["status"], "ok", "{dax}: {whole}");
+            // (two readings of the rows are more than the work of a visual)
+            super::set_candidates_cap(Some(1_000));
+            super::set_work_cap(Some(700));
+            let before = read();
+            let past = shown(&mut s, 5, true).remove(0)[1].clone();
+            let after = read();
+            super::set_work_cap(None);
+            let free = shown(&mut s, 5, true).remove(0)[1].clone();
+            super::set_candidates_cap(None);
+            assert_eq!(free["rows"], whole["rows"], "{dax} by {columns:?}: {free}");
+            if columns != beside {
+                let why = past["reason"].as_str().unwrap_or("");
+                assert!(why.ends_with(super::CANDIDATES_CAP), "{dax}: {past}");
+                assert_eq!(before, after, "{dax}: rows were read");
+            }
+        }
+    }
+}
+
+/// The crossing with a table that has no row is empty, and that is found at once, however many readings the columns of another that
+/// come apart would take: the visual is shown, without a row.
+#[test]
+fn a_crossing_with_a_table_without_rows_is_not_refused() {
+    let columns = ["Readings[Moment]", "Nothing[A]", "Readings[Pressure]"];
+    let mut s = readings(&columns, "1", true);
+    super::set_candidates_cap(Some(100));
+    super::set_work_cap(Some(700));
+    let past = shown(&mut s, 5, true).remove(0)[1].clone();
+    super::set_work_cap(None);
+    super::set_candidates_cap(None);
+    assert_eq!(past["status"], "ok", "{past}");
+    assert_eq!(past["rows"], json!([]), "{past}");
+}
+
+/// Every table that is shown when nothing is told before its rows are read is shown when it is: under filters, roles and any order,
+/// whatever the combinations and the work that a visual may have.
+#[test]
+fn no_table_is_refused_that_its_rows_would_show() {
+    let start = var("BICRAFT_FUZZ_SEED", 0x1184_0001);
+    let (mut both, mut refused, mut changed, mut wrong) = (0usize, 0usize, 0usize, Vec::new());
+    for m in 0..var("BICRAFT_FUZZ_CASES", 240).div_ceil(TABLES) {
+        let seed = start.wrapping_add(m);
+        let mut r = Rng(seed);
+        let d = match seed % 4 {
+            0 => plain(&mut r),
+            1 => wider(&mut r),
+            2 => hiding(&mut r),
+            _ => several(&mut r, seed % 8 == 3),
+        };
+        let mut s = Session::new();
+        for (id, p) in steps(&d, false) {
+            run(&mut s, id, p);
+        }
+        for (name, dax) in THERE {
+            run(
+                &mut s,
+                "measure.add",
+                json!({"table": "Sales", "name": name, "expression": dax}),
+            );
+        }
+        run(&mut s, "report.new", json!({}));
+        let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+        let mut r = Draw::of(r, &d);
+        for _ in 0..TABLES {
+            let mut fields = table(&mut r);
+            if r.chance(50) {
+                // (the columns of the facts come apart)
+                let first = r.pick::<&str>(&["Sales[Tag]", "Sales[Date]"]).to_string();
+                fields.retain(|f| *f != first && f != "Sales[Qty]" && f != "Prod[Name]");
+                let front = [first, "Prod[Name]".to_string(), "Sales[Qty]".to_string()];
+                fields.splice(0..0, front);
+                fields.retain(|f| f != "[Or none]");
+                if r.chance(40) {
+                    // (and those of another table)
+                    fields.retain(|f| f != "Prod[Id]");
+                    fields.push("Prod[Id]".to_string());
+                }
+                fields.push("[Or none]".to_string());
+            }
+            let list: Vec<Value> = fields
+                .iter()
+                .map(|f| json!({"role": "Values", "field": f}))
+                .collect();
+            let p = json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list});
+            let v = run(&mut s, "visual.add", p)["visual"].clone();
+            if r.chance(40) {
+                let by = json!({"page": page, "visual": v, "field": r.pick(&fields).clone(), "direction": r.pick::<&str>(&["asc", "desc"])});
+                run(&mut s, "visual.set_sort", by);
+            }
+            if r.chance(30) {
+                let few =
+                    json!({"page": page, "visual": v, "field": "Sales[Qty]", "op": ">", "value": r.below(4)});
+                run(&mut s, "visual.filter", few);
+            }
+        }
+        inject(&s, &d);
+        for secured in [false, true] {
+            view(&mut s, &d, secured);
+            let rows = 1 + r.below(9) as usize;
+            let cap = 3 + r.below(60) as usize;
+            let work = r.chance(70).then(|| 20 + r.below(3_000));
+            super::set_candidates_cap(Some(cap));
+            super::set_work_cap(work);
+            super::leading::shown::TOLD_FIRST.with(|t| t.set(false));
+            let late = shown(&mut s, rows, true);
+            super::leading::shown::TOLD_FIRST.with(|t| t.set(true));
+            let told = shown(&mut s, rows, true);
+            super::leading::shown::TOLD_FIRST.with(|t| t.set(false));
+            let again = shown(&mut s, rows, true);
+            super::leading::shown::TOLD_FIRST.with(|t| t.set(true));
+            super::set_work_cap(None);
+            super::set_candidates_cap(None);
+            for ((late, told), again) in late.iter().zip(&told).zip(&again) {
+                // (what was kept of the question before changes the work of the next, whoever tells it)
+                if late[1]["status"] != again[1]["status"] {
+                    changed += 1;
+                    continue;
+                }
+                match (late[1]["status"] == "ok", told[1]["status"] == "ok") {
+                    (true, true) if late[1]["rows"] == told[1]["rows"] => both += 1,
+                    // (what is spared leaves work for others)
+                    (false, shown) => refused += usize::from(!shown),
+                    _ => {
+                        let cut = |v: &Value| v[1].to_string().chars().take(700).collect::<String>();
+                        wrong.push(format!(
+                            "seed {seed}, {rows} rows, {cap} at once, work {work:?}, secured {secured}\n  late {}\n  told {}",
+                            cut(late),
+                            cut(told)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    println!("{both} shown by both, {refused} refused by both, {changed} by what was kept");
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(5)].join("\n")
+    );
+    assert!(both > 0 && refused > 0, "{both} shown, {refused} refused");
+    assert!(changed * 50 <= both, "{changed} compared nothing");
+}

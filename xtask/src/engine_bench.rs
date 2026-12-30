@@ -817,7 +817,13 @@ impl Mcp {
 
     /// [`Mcp::start`] with these environment variables.
     pub(crate) fn start_with(bin: &Path, aggs: bool, env: &[(&str, String)]) -> Result<Self, String> {
-        let mut child = Command::new(bin)
+        Self::start_as(Command::new(bin), aggs, env)
+    }
+
+    /// [`Mcp::start_with`], the program given as the command that starts it (`taskset … bicraft-cli`).
+    pub(crate) fn start_as(mut program: Command, aggs: bool, env: &[(&str, String)]) -> Result<Self, String> {
+        let name = format!("{program:?}");
+        let mut child = program
             .arg("mcp")
             .env("BICRAFT_AGGREGATIONS", if aggs { "1" } else { "0" })
             .envs(env.iter().map(|(k, v)| (k, v)))
@@ -825,7 +831,7 @@ impl Mcp {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("spawn {} mcp: {e}", bin.display()))?;
+            .map_err(|e| format!("spawn {name} mcp: {e}"))?;
         let stdin = child.stdin.take().ok_or("mcp: no stdin")?;
         let stdout = BufReader::new(child.stdout.take().ok_or("mcp: no stdout")?);
         let mut m = Mcp {

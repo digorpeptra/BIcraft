@@ -53,6 +53,74 @@ fn part_names(path: &Path) -> Vec<String> {
     pkg.parts.into_iter().map(|p| p.name).collect()
 }
 
+/// G839: a save with nothing to save leaves the file as it is, and the backup of the version before; one with an
+/// edit, or over a file that is gone, writes it.
+#[test]
+fn a_save_without_a_change_writes_nothing() {
+    let dir = temp("unchanged");
+    let path = synthetic_pbir_pbix(&dir, "Shop.pbix");
+    let bak = dir.join("Shop.pbix.bak");
+    let first = std::fs::read(&path).unwrap();
+    let mut s = reopen(&path);
+    let modified = || std::fs::metadata(&path).unwrap().modified().unwrap();
+    let opened = modified();
+    let out = run(&mut s, "file.save", json!({}));
+    assert_eq!((&out["unchanged"], &out["backup"]), (&json!(true), &Value::Null));
+    assert_eq!(modified(), opened);
+    assert!(!bak.exists());
+
+    let measure = json!({"table": "Sales", "name": "More", "expression": "1"});
+    run(&mut s, "measure.add", measure);
+    let out = run(&mut s, "file.save", json!({}));
+    assert_eq!(out["unchanged"], false, "{out}");
+    let (saved, at) = (std::fs::read(&path).unwrap(), modified());
+    assert!(saved != first);
+    assert!(std::fs::read(&bak).unwrap() == first);
+    let out = run(&mut s, "file.save", json!({}));
+    assert_eq!(out["unchanged"], true, "{out}");
+    assert_eq!(modified(), at);
+    assert!(
+        std::fs::read(&bak).unwrap() == first,
+        "the version before is still there"
+    );
+
+    // the edits of the report alone, and the file written again where it had gone
+    run(&mut s, "page.add", json!({"display_name": "Tip"}));
+    assert_eq!(run(&mut s, "file.save", json!({}))["unchanged"], false);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(run(&mut s, "file.save", json!({}))["unchanged"], false);
+    assert_eq!(reopen(&path).report, s.report);
+}
+
+/// The model diagram and the settings that a new file is written with stay in it: its next save took them out (G839).
+#[test]
+fn a_new_files_diagram_and_settings_stay_at_its_next_save() {
+    let dir = temp("beside");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    let rows = "#table(type table [Id = Int64.Type], {{1}})";
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "T", "partition": {"source_type": "m", "expression": rows}}),
+    );
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "T", "name": "Id", "data_type": "int64"}),
+    );
+    let path = dir.join("Shop.pbix");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let beside = |of: &Path| (part(of, "DiagramLayout"), part(of, "Settings"));
+    let written = beside(&path);
+    assert!(written.0.is_some() && written.1.is_some());
+    assert_eq!(run(&mut s, "file.save", json!({}))["unchanged"], true);
+    let measure = json!({"table": "T", "name": "M", "expression": "1"});
+    run(&mut s, "measure.add", measure);
+    run(&mut s, "file.save", json!({}));
+    assert!(beside(&path) == written);
+}
+
 /// Every M2.5 edit survives a save into a PBIX holding PBIR parts: series and conditional
 /// selectors, analytics, axes, phone layouts, interactions, tooltip and drillthrough pages, the
 /// report-page tooltip, the custom theme.

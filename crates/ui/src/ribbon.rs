@@ -88,6 +88,10 @@ pub struct DocUi {
     /// The folder allowed from the Power Query editor, and the report it was allowed for.
     pub folder_allowed: Option<(Value, String)>,
     pub refreshed: Value,
+    /// What a page opened shows before its data is there ([`crate::last_state`]).
+    pub last_state: crate::last_state::LastState,
+    /// What is kept on this computer, as Options shows it ([`crate::kept_page`]).
+    pub kept: crate::kept_page::Kept,
     /// The age of the rows the project keeps ([`crate::data_age`]).
     pub data_age: crate::data_age::DataAge,
     /// The Mark as date table dialog, while it is open (`crate::mark_date_dialog`).

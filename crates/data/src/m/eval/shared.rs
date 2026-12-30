@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use super::{Frame, Interp, Slot};
-use crate::m::value::{Func, Record, Res, Value, expr_err, fatal};
+use crate::m::value::{Func, Record, Res, Value, Values, expr_err, fatal};
 
 /// The library names `#shared` lists, in ordinal order, without the `#` intrinsics (which
 /// Desktop's `#shared` does not list either).
@@ -162,7 +162,7 @@ impl Interp {
         };
         let (names, values) = match environment {
             Some(r) => (r.names.to_vec(), r.values.clone()),
-            None => (Vec::new(), Vec::new()),
+            None => (Vec::new(), Values::default()),
         };
         // the text's names are all checked before it runs: the first one the environment does
         // not give is the error, even in a branch never taken (Power BI Desktop 2.160.1233.0)
@@ -184,8 +184,8 @@ impl Interp {
         let frame = Rc::new(Frame {
             names,
             slots: values
-                .into_iter()
-                .map(|v| RefCell::new(Slot::Done(v, 0)))
+                .iter()
+                .map(|v| RefCell::new(Slot::Done(v.clone(), 0)))
                 .collect(),
             parent: None,
             sealed: true,

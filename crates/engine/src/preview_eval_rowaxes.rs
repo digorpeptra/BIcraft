@@ -51,6 +51,7 @@ pub(super) enum Same {
     Num(u64),
     Whole(i64),
     Cur(i64),
+    Large(i128),
     Date(u64),
     Text(String),
     Bool(bool),
@@ -63,6 +64,7 @@ impl Same {
             V::Num(x) => Same::Num(x.to_bits()),
             V::Whole(n) => Same::Whole(*n),
             V::Cur(n) => Same::Cur(*n),
+            V::Large(n) => Same::Large(**n),
             V::Date(x) => Same::Date(x.to_bits()),
             V::Text(t) => Same::Text(t.clone()),
             V::Bool(b) => Same::Bool(*b),
@@ -923,7 +925,7 @@ fn reads_context(e: &Expr, depth: usize) -> bool {
 }
 
 /// `e` with what `of` gives in the place of the expressions it gives something for.
-pub(super) fn mapped(e: &Expr, of: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+pub(in crate::preview::general) fn mapped(e: &Expr, of: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
     if let Some(x) = of(e) {
         return x;
     }
@@ -999,6 +1001,7 @@ pub(super) fn tables_written(
                     | "COUNTROWS"
                     | "FILTER"
                     | "ADDCOLUMNS"
+                    | "RANKX"
             );
             let (first, rest) = args.split_first_mut()?;
             if iterates {

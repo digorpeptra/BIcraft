@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftDumbbell6F1A8C3E9D2B7F4A0C5E",
     name: "bicraftDumbbell",
     display_name: "BIcraft Dumbbell",
-    version: "1.12.0.0",
+    version: "1.15.0.0",
     description: "Two values per category as dumbbells or a slope chart (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -108,6 +108,9 @@ pub(super) const DEF: Def = Def {
         super::AXIS_COLOR,
         super::PLOT_COLOR,
         super::PLOT_TRANSPARENCY,
+        super::OUTLINE[0],
+        super::OUTLINE[1],
+        super::OUTLINE[2],
         Prop {
             object: "legend",
             property: "position",

@@ -19,6 +19,11 @@ bytemuck.workspace = true
 # What scans read is counted (src/count.rs), for the engine's test of its work
 # (crates/engine/tests/work_counts/). Off in every program: the hooks are then empty.
 count-work = []
+# The cuts of the loops may be drawn at random (`bicraft_env::seams`): the engine's tests and this crate's turn it on.
+drawn-seams = ["bicraft-env/drawn-seams"]
+
+[dev-dependencies]
+bicraft-env = { workspace = true, features = ["drawn-seams"] }
 
 # the wider vectors of x86 processors (`src/wide.rs`)
 [target.'cfg(target_arch = "x86_64")'.dependencies]

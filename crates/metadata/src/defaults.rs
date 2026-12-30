@@ -1,5 +1,5 @@
 //! Values a TMSL or TMDL file may spell out and a `metadata.sqlitedb` reads back as absent: the
-//! TOM default of a property, and an empty text. [`normalize_spellings`] clears them before a model
+//! TOM default of a property, an empty text, and an empty list. [`normalize_spellings`] clears them before a model
 //! is compared with the stored one, so that writing a default is no change (and never a refused
 //! one). The lists hold the defaults `build` leaves out; a property missing here is compared as it
 //! is written.
@@ -135,11 +135,52 @@ struct Strip {
     changed: bool,
 }
 
+/// Properties whose value is a document of its own, kept as it is written: a list left empty there is part
+/// of it.
+const DOCUMENTS: [&str; 8] = [
+    "automaticAggregationOptions",
+    "connectionDetails",
+    "content",
+    "credential",
+    "dataAccessOptions",
+    "linguisticMetadata",
+    "options",
+    "value",
+];
+
+/// Most levels of nested objects looked into (TOM nests three: a hierarchy, its levels, their annotations).
+const MAX_NESTED: usize = 16;
+
+/// Takes the empty lists out of `list`, and out of the objects its properties hold: a collection without
+/// an object is stored as no row. Returns whether there was one.
+fn without_empty_lists(list: &mut Properties, depth: usize) -> bool {
+    let before = list.len();
+    list.retain(|k, v| DOCUMENTS.contains(&k.as_str()) || !v.as_array().is_some_and(Vec::is_empty));
+    let mut changed = list.len() != before;
+    if depth >= MAX_NESTED {
+        return changed;
+    }
+    for (k, v) in list.iter_mut() {
+        if DOCUMENTS.contains(&k.as_str()) {
+            continue;
+        }
+        let objects = match v {
+            Value::Array(l) => l.as_mut_slice(),
+            v => std::slice::from_mut(v),
+        };
+        for o in objects.iter_mut().filter_map(Value::as_object_mut) {
+            changed |= without_empty_lists(o, depth.saturating_add(1));
+        }
+    }
+    changed
+}
+
 impl Strip {
     fn extra(&mut self, extra: &mut Properties, defaults: Defaults) {
         let before = extra.len();
         extra.retain(|k, v| !defaults.iter().any(|(key, d)| key == k && d.is(v)));
         self.changed |= extra.len() != before;
+        self.changed |= without_empty_lists(extra, 0);
     }
 
     fn texts<const N: usize>(&mut self, texts: [&mut Option<String>; N]) {

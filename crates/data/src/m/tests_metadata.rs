@@ -207,9 +207,9 @@ fn items_moved_keep_their_metadata() {
     meta(&format!("Function.Invoke((x) => x, {{1 {M}}})"), "[a = 1]");
 }
 
-/// The cells of a table made of described values, read back; a step over it drops them.
+/// The cells of a table made of described values, read back.
 #[test]
-fn a_tables_cells_keep_their_metadata_until_a_step() {
+fn a_tables_cells_keep_their_metadata() {
     for t in [
         format!("#table({{\"K\", \"V\"}}, {{{{1, 2}}, {{3, 4 {M}}}}})"),
         format!("Table.FromRows({{{{1, 2}}, {{3, 4 {M}}}}}, {{\"K\", \"V\"}})"),
@@ -223,8 +223,204 @@ fn a_tables_cells_keep_their_metadata_until_a_step() {
             meta(&format!("{t}{other}"), "[]");
         }
         eq(&format!("List.Sum({t}[V])"), "6");
-        meta(&format!("Table.Skip({t}, 1){{0}}[V]"), "[]");
+        // a step that makes a new table of other cells
+        meta(&format!("Table.Transpose({t}){{1}}[Column2]"), "[]");
     }
+}
+
+/// The list functions that compare or group the items give those of the list, metadata included.
+#[test]
+fn items_compared_keep_their_metadata() {
+    let l = format!("{{3, 1 {M}, 2, null meta [n = 1]}}");
+    for (made, at) in [
+        (format!("List.Sort({l})"), 1),
+        (format!("List.Sort({l}, Order.Descending)"), 2),
+        (format!("List.Sort({l}, each if _ = null then 9 else _)"), 0),
+        (
+            format!("List.Sort(List.RemoveNulls({l}), (x, y) => Value.Compare(x, y))"),
+            0,
+        ),
+        (format!("List.Distinct({l} & {{1, 1}})"), 1),
+        (format!("List.RemoveNulls({l})"), 1),
+        (format!("List.RemoveItems({l}, {{3}})"), 0),
+        (format!("List.RemoveMatchingItems({l}, {{3}})"), 0),
+        (format!("List.Difference({l}, {{3}})"), 0),
+        (format!("List.Intersect({{{l}, {{1, 2}}}})"), 0),
+        (format!("List.Union({{{{9}}, {l}}})"), 2),
+        (format!("List.MinN({l}, 2)"), 0),
+        (format!("List.MaxN({l}, 3)"), 2),
+        (format!("List.Modes({l})"), 1),
+        (format!("List.ReplaceValue({l}, 3, 4, Replacer.ReplaceValue)"), 1),
+        (format!("List.ReplaceMatchingItems({l}, {{{{3, 4}}}})"), 1),
+        (format!("List.ReplaceMatchingItems({{5}}, {{{{5, 1 {M}}}}})"), 0),
+        (format!("List.Zip({{{{7, 8}}, {l}}}){{1}}"), 1),
+        (format!("List.Split({l}, 2){{0}}"), 1),
+        (format!("List.TransformMany({l}, each {{_}}, (x, y) => y)"), 1),
+    ] {
+        meta(&format!("({made}){{{at}}}"), "[a = 1]");
+    }
+    meta(&format!("List.Min({l})"), "[a = 1]");
+    meta(&format!("List.Max({{0, 1 {M}}})"), "[a = 1]");
+    meta(&format!("List.Mode({{0, 1 {M}, 1}})"), "[a = 1]");
+    // a value replaced is the new one
+    meta(
+        &format!("List.ReplaceValue({l}, 1, 4, Replacer.ReplaceValue){{1}}"),
+        "[]",
+    );
+    eq(&format!("List.Sort({l})"), "{null, 1, 2, 3}");
+}
+
+/// The steps that move rows and columns keep the metadata of the cells, which a row function sees.
+#[test]
+fn a_steps_cells_keep_their_metadata() {
+    // K 1 to 4, V twice K, the V of the third row described
+    let t = format!(
+        "Table.AddColumn(#table({{\"K\"}}, {{{{1}}, {{2}}, {{3}}, {{4}}}}), \"V\", each if [K] = 3 then ([K] * 2) {M} else [K] * 2)"
+    );
+    let cells = |made: &str| format!("List.Transform({made}, each Record.FieldCount(Value.Metadata(_)))");
+    eq(&cells(&format!("{t}[V]")), "{0, 0, 1, 0}");
+    for (made, column, row, rows) in [
+        (t.clone(), "V", 2, 4),
+        (format!("Table.SelectRows({t}, each [K] > 1)"), "V", 1, 3),
+        (
+            format!("Table.SelectRows({t}, each Value.Metadata([V]) <> [])"),
+            "V",
+            0,
+            1,
+        ),
+        (format!("Table.Skip({t}, 1)"), "V", 1, 3),
+        (format!("Table.LastN({t}, 2)"), "V", 0, 2),
+        (format!("Table.RemoveLastN({t}, 1)"), "V", 2, 3),
+        (format!("Table.Range({t}, 2, 1)"), "V", 0, 1),
+        (format!("Table.ReverseRows({t})"), "V", 1, 4),
+        (
+            format!("Table.Sort({t}, {{{{\"K\", Order.Descending}}}})"),
+            "V",
+            1,
+            4,
+        ),
+        (
+            format!("Table.Sort({t}, (x, y) => Value.Compare(y[K], x[K]))"),
+            "V",
+            1,
+            4,
+        ),
+        (format!("Table.Buffer({t})"), "V", 2, 4),
+        (format!("Table.RenameColumns({t}, {{\"V\", \"W\"}})"), "W", 2, 4),
+        (format!("Table.RemoveColumns({t}, {{\"K\"}})"), "V", 2, 4),
+        (format!("Table.SelectColumns({t}, {{\"V\", \"K\"}})"), "V", 2, 4),
+        (format!("Table.ReorderColumns({t}, {{\"V\", \"K\"}})"), "V", 2, 4),
+        (format!("Table.AddIndexColumn({t}, \"I\")"), "V", 2, 4),
+        (format!("Table.AddColumn({t}, \"W\", each [V])"), "W", 2, 4),
+        (format!("Table.AddColumn({t}, \"W\", each 1)"), "V", 2, 4),
+        (
+            format!("Table.TransformColumns({t}, {{\"K\", each _ + 1}})"),
+            "V",
+            2,
+            4,
+        ),
+        (
+            format!("Table.TransformColumns({t}, {{\"V\", each _}})"),
+            "V",
+            2,
+            4,
+        ),
+        (format!("Table.FromRecords(Table.ToRecords({t}))"), "V", 2, 4),
+        (
+            format!("Table.FromRows(Table.ToRows({t}), {{\"K\", \"V\"}})"),
+            "V",
+            2,
+            4,
+        ),
+    ] {
+        let want: Vec<&str> = (0..rows).map(|r| if r == row { "1" } else { "0" }).collect();
+        eq(
+            &cells(&format!("{made}[{column}]")),
+            &format!("{{{}}}", want.join(", ")),
+        );
+    }
+    eq(&cells(&format!("Table.Column({t}, \"V\")")), "{0, 0, 1, 0}");
+    eq(&cells(&format!("Table.ToColumns({t}){{1}}")), "{0, 0, 1, 0}");
+    meta(&format!("Table.First(Table.Skip({t}, 2))[V]"), "[a = 1]");
+    meta(&format!("Table.Last(Table.RemoveLastN({t}, 1))[V]"), "[a = 1]");
+    // rows compared or put together (Power BI Desktop 2.161.851.0, 2026-12-29, G1042)
+    let twice = format!("Table.Combine({{{t}, {t}}})");
+    eq(&cells(&format!("{twice}[V]")), "{0, 0, 1, 0, 0, 0, 1, 0}");
+    eq(
+        &cells(&format!(
+            "Table.Combine({{Table.Skip({t}, 2), {t}}}, {{\"V\", \"K\"}})[V]"
+        )),
+        "{1, 0, 0, 0, 1, 0}",
+    );
+    eq(&cells(&format!("Table.Distinct({twice})[V]")), "{0, 0, 1, 0}");
+    eq(
+        &cells(&format!("Table.Distinct({twice}, {{\"K\"}})[V]")),
+        "{0, 0, 1, 0}",
+    );
+    let groups = format!(
+        "Table.Group({twice}, {{\"V\"}}, {{{{\"Rows\", each _}}, {{\"First\", each List.First([V])}}, {{\"Sum\", each List.Sum([V])}}}})"
+    );
+    eq(&cells(&format!("{groups}[V]")), "{0, 0, 1, 0}");
+    eq(&cells(&format!("{groups}[First]")), "{0, 0, 1, 0}");
+    eq(&cells(&format!("{groups}[Sum]")), "{0, 0, 0, 0}");
+    eq(&cells(&format!("{groups}{{2}}[Rows][V]")), "{1, 1}");
+    // a cell computed again is a new value
+    eq(
+        &cells(&format!("Table.TransformColumns({t}, {{\"V\", each _ + 1}})[V]")),
+        "{0, 0, 0, 0}",
+    );
+}
+
+/// The documentation of a custom function, written and read as *Adding function documentation*
+/// (learn.microsoft.com/power-query/handling-documentation) says: in the metadata of its type and of
+/// its parameters' types.
+#[test]
+fn a_functions_type_keeps_its_documentation() {
+    let of = |rest: &str| {
+        format!(
+            "let F = (x as text, optional n as number) as text => x & \"!\",
+                 T = type function (
+                     x as (type text meta [Documentation.FieldCaption = \"Name\", Documentation.AllowedValues = {{\"a\", \"b\"}}]),
+                     optional n as number) as text meta [Documentation.Name = \"Greet\"],
+                 G = Value.ReplaceType(F, T)
+             in {rest}"
+        )
+    };
+    eq(
+        &of("Value.Metadata(Value.Type(G))[Documentation.Name]"),
+        "\"Greet\"",
+    );
+    eq(
+        &of("Value.Metadata(Type.FunctionParameters(Value.Type(G))[x])[Documentation.FieldCaption]"),
+        "\"Name\"",
+    );
+    eq(&of("Value.Metadata(Value.Type(F))"), "[]");
+    // Microsoft's page writes the parameters so; a return type may be any type too
+    let full =
+        "type function (a as {number}, optional b as [x = text], c) as table [Z = (type text meta [z = 1])]";
+    eq(
+        &format!("Type.Is(Type.FunctionParameters({full})[a], type list)"),
+        "true",
+    );
+    eq(&format!("Type.FunctionRequiredParameters({full})"), "2");
+    meta(
+        &format!("Type.TableColumn(Type.FunctionReturn({full}), \"Z\")"),
+        "[z = 1]",
+    );
+    // it is called, and is a function, as before
+    eq(&of("G(\"a\")"), "\"a!\"");
+    eq(&of("G is function"), "true");
+    eq(&of("List.Transform({\"a\", \"b\"}, G)"), "{\"a!\", \"b!\"}");
+    eq(&of("Type.FunctionRequiredParameters(Value.Type(G))"), "1");
+    // a type inside another
+    let x = "(type text meta [x = 1])";
+    meta(
+        &format!("Type.TableColumn(type table [A = {x}], \"A\")"),
+        "[x = 1]",
+    );
+    meta(&format!("Type.ListItem(type {{{x}}})"), "[x = 1]");
+    meta(&format!("Type.RecordFields(type [A = {x}])[A][Type]"), "[x = 1]");
+    eq(&format!("Type.ListItem(type {{{x}}}) = type text"), "true");
 }
 
 /// Values with metadata reach the functions, the row functions and the load as plain ones.

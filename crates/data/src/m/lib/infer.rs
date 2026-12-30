@@ -7,7 +7,7 @@
 
 use super::{Builtin, arg, b, culture_arg, text};
 use crate::m::eval::Interp;
-use crate::m::value::{Column, Facet, Kind, MType, Res, Value, err};
+use crate::m::value::{Column, Facet, Kind, MType, Res, Value, err_about};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Text.InferNumberType", 1, 2, infer_number_type),
@@ -22,7 +22,11 @@ fn infer_number_type(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = text(arg(a, 0))?;
     let c = culture_arg(interp, arg(a, 1))?;
     let Some(n) = crate::m::convert::number_from_text(t, &c) else {
-        return err("DataFormat.Error", "We couldn't convert to Number.");
+        return err_about(
+            "DataFormat.Error",
+            "We couldn't convert to Number.",
+            arg(a, 0).clone(),
+        );
     };
     let trimmed = t.trim();
     let facet = if trimmed.ends_with('%') {

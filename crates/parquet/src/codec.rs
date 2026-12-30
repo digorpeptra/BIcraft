@@ -137,7 +137,13 @@ impl Out {
         spare
             .try_reserve_exact(more)
             .map_err(|_| Error::Limit(format!("cannot hold a Parquet page of {max} bytes")))?;
-        spare.resize(max, 0);
+        if spare.is_empty() {
+            // memory never used is zero already: it is touched once, by what is written there
+            drop(spare);
+            spare = vec![0; max];
+        } else {
+            spare.resize(max, 0);
+        }
         Ok(Self {
             buf: spare,
             at: 0,

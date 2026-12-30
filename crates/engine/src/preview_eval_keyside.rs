@@ -61,20 +61,35 @@ impl Engine<'_, '_> {
         r: usize,
         visited: &mut [bool],
     ) -> Result<Option<(ColId, Vec<bool>, bool)>, Fail> {
-        let rows = self.rows(one)?;
+        // (nothing filters them: neither their number nor their keys, which may wait to be numbered, are asked for. A
+        // DirectQuery table would be read from its source for it)
+        if !fc.filters.iter().any(|f| f.table == one) {
+            let reach = self.reach(fc, one)?;
+            if !(fc.filters.iter()).any(|f| reach.get(f.table).copied().unwrap_or(true)) {
+                return Ok(None);
+            }
+        }
         let Some(rel) = self.rels.get(r) else {
             return internal();
         };
-        if rows < MANY_MEMBERS || rel.from_one || !rel.to_one || rel.to_t != one {
+        if rel.from_one || !rel.to_one || rel.to_t != one {
             return Ok(None);
         }
         let (many_c, one_c) = (rel.from, rel.to);
+        // (a table whose data is not there stops only who needs it: the usual way tells)
+        let Ok(rows) = self.rows(one) else {
+            return Ok(None);
+        };
+        if rows < MANY_MEMBERS {
+            return Ok(None);
+        }
         // (the filters that are codes of one column)
         let mut own = Vec::new();
         for f in fc.filters.iter().filter(|f| f.table == one) {
             let codes = match &f.kind {
                 FKind::Code(x) => Allowed::One(*x),
                 FKind::Codes(a) => Allowed::Set(Arc::clone(a)),
+                FKind::Limits(l) => Allowed::Set(Arc::clone(l.codes())),
                 _ => return Ok(None),
             };
             let Some(c) = f.cols.first().copied() else {

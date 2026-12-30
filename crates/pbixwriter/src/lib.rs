@@ -96,6 +96,11 @@ const METADATA_JSON: &str = r#"{"Version":5,"AutoCreatedRelationships":[]}"#;
 /// `DiagramLayout`: one empty model diagram (Desktop lays the tables out itself).
 const DIAGRAM_LAYOUT_JSON: &str = r#"{"version":"1.1.0","diagrams":[{"ordinal":0,"scrollPosition":{"x":0,"y":0},"nodes":[],"name":"All tables","zoomValue":100,"pinKeyFieldsToTop":false,"showExtraHeaderInfo":false,"hideKeyFieldsWhenCollapsed":false,"tablesLocked":false}],"selectedDiagram":"All tables","defaultDiagram":"All tables"}"#;
 
+/// Whether `text` is the `DiagramLayout` or the `Settings` of a file written without one of its own.
+pub fn is_default_text(text: &str) -> bool {
+    text == DIAGRAM_LAYOUT_JSON || text == SETTINGS_JSON
+}
+
 /// The report of a package being built, already serialized. Paths are relative to the report
 /// root (`definition/â€¦`, `StaticResources/â€¦`, `CustomVisuals/â€¦`), as they sit in a PBIP
 /// `<Name>.Report/` folder.
@@ -153,16 +158,17 @@ pub fn write_pbit_with(
 /// e.g. a PBIP `.pbi/cache.abf`, which has the same framing), stored uncompressed as Desktop
 /// writes it, plus the report and the parts Desktop requires. The backup is not inspected here.
 pub fn write_pbix(
-    data_model: Vec<u8>,
+    data_model: impl Into<bicraft_opc::FileBytes>,
     report: ReportParts<'_>,
     extras: &Extras<'_>,
 ) -> Result<Package, Error> {
+    let data_model = data_model.into();
     if data_model.is_empty() {
         return Err(Error::Unsupported("the DataModel part is empty".into()));
     }
     let (report, pbir) = package_report(report)?;
     let mut parts = vec![
-        Part::new(part::DATA_MODEL, data_model, true),
+        Part::shared(part::DATA_MODEL, data_model),
         text_part(part::DIAGRAM_LAYOUT, diagram_layout(extras)?),
         text_part(part::SETTINGS, SETTINGS_JSON),
         text_part(part::METADATA, METADATA_JSON),

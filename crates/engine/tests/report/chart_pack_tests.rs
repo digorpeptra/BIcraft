@@ -580,6 +580,7 @@ fn ink_cases(
 ) -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     let lines = json!({"gridColor": "#AB0001", "gridWidth": 2, "gridStyle": "dashed", "axisColor": "#AB0002",
                        "plotColor": "#AB0003", "plotTransparency": 40});
+    let border = |c: &str| json!({"outlineShow": true, "outlineColor": c, "outlineWidth": 2.5});
     let mut out = Vec::new();
     for (name, from, options) in [
         (
@@ -619,6 +620,15 @@ fn ink_cases(
             "venn_matrix",
             json!({"comboColor": "#AB000F", "emptyDotColor": "#AB0010"}),
         ),
+        ("outline_org", "org_toggled", border("#AB0011")),
+        (
+            "outline_org_minimal",
+            "org_left_to_right_slots_minimal",
+            border("#AB0012"),
+        ),
+        ("outline_venn", "venn_three", border("#AB0015")),
+        ("outline_venn_matrix", "venn_matrix", border("#AB0016")),
+        ("outline_sankey", "sankey_basic", border("#AB0017")),
     ] {
         if let Some((_, kind, input, w, h)) = base.iter().find(|c| c.0 == from) {
             let mut input = input.clone();
@@ -2121,13 +2131,14 @@ pub(crate) fn same(a: &Value, b: &Value, at: &str) -> Result<(), String> {
     }
 }
 
-/// Whether a drawing holds no mark: nothing, or only its card and the words that say so.
+/// Whether a drawing holds no mark: only its card and the words that say so, or the count of the
+/// rows it has no room for ("+10").
 pub(crate) fn draws_nothing(prims: &Value) -> bool {
     let bare = |p: &Value| {
         p["role"] == "card"
             || p["text"]
                 .as_str()
-                .is_some_and(|t| t.starts_with("No") && t.ends_with("to draw."))
+                .is_some_and(|t| t.starts_with('+') || (t.starts_with("No") && t.ends_with("to draw.")))
     };
     prims.as_array().unwrap().iter().all(bare)
 }
@@ -2147,6 +2158,7 @@ fn the_rust_layouts_match_the_golden_file() {
     same(&Value::Object(got.clone()), &want, "golden").unwrap();
     for (name, v) in &got {
         let n = v["prims"].as_array().unwrap().len();
+        assert!(n > 0, "{name}: an empty box without a word");
         assert_eq!(
             draws_nothing(&v["prims"]),
             name.starts_with("empty") || name == "org_tiny" || name == "mekko_zero",
@@ -3311,7 +3323,7 @@ fn the_packaged_visuals_run_under_node() {
             "rects": 5, "targets": 4, "role": "listbox", "label": "Label: B, Id: b, Parent: a, Value: 2",
             "tip": ["show", 4], "selected": ["b|a|B"], "dimmed": 3, "menu": "b|a|B",
             "toggle": ["button", "true", "Collapse A"], "persisted": "[\"a\"]", "after_toggle": 2,
-            "contrast": "#FFFF00", "cards": ["nodes", "tree", "links", "labels", "style"],
+            "contrast": "#FFFF00", "cards": ["nodes", "tree", "links", "labels", "outline", "style"],
             "images": [["data:image/png;base64,iVBORw0KGgo=", "circle(50%)", "true"]], "avatars": 3,
             // a tree larger than the visual: two labelled bars, no button at the start
             "bars": [["vertical", "Move the tree up or down"], ["horizontal", "Move the tree sideways"]],
@@ -3320,6 +3332,7 @@ fn the_packaged_visuals_run_under_node() {
             // from a node, the button; the report is never written
             "wheel": [2, 0], "wheel_shift": [2, 3], "drag": [0, 7], "drag_selects": 0, "click_selects": 1,
             "keys": [[1, 7], [0, 7]], "paged": true, "focus_kept": true, "node_focus": true,
+            "one_node": true,
             "button": ["button", "Back to the start"], "back": [[0, 0], false], "moved_persists": null,
             "rtl_drag": 4
         },
@@ -3329,7 +3342,7 @@ fn the_packaged_visuals_run_under_node() {
             "rects": 3, "targets": 5, "role": "listbox", "label": "Set: Q, Items: 2",
             "tip": ["show", 2], "selected": ["2|Q", "3|Q"], "dimmed": 4, "menu": "2|Q",
             "region": "Region: P ∩ Q, Items: 1",
-            "contrast": "#FFFF00", "cards": ["sets", "labels", "legend", "style"]
+            "contrast": "#FFFF00", "cards": ["sets", "labels", "legend", "outline", "style"]
         },
         "mekko": {
             "landing": "BIcraft Marimekko|Add fields to Category and Value to draw this visual.",
@@ -3353,7 +3366,8 @@ fn the_packaged_visuals_run_under_node() {
             "tip": ["show", 3], "selected": ["a|b", "b|c"], "dimmed": 3, "menu": "a|b",
             "link": ["From: a, To: b, Flow: 1", 34], "link_selected": ["a|b"],
             "swatches": [["a", "sourceFill", "a|b"], ["b", "destinationFill", "a|b"], ["c", "destinationFill", "a|c"]],
-            "contrast": "#FFFF00", "cards": ["nodes", "colors", "links", "labels", "style"]
+            "one_node": ["Node: A, Outgoing: 5", "Node: Nord, Incoming: 5, Outgoing: 3", "Node: Z, Incoming: 3"], "one_selected": 2,
+            "contrast": "#FFFF00", "cards": ["nodes", "colors", "links", "labels", "outline", "style"]
         },
         "scatter": {
             "landing": "BIcraft Scatter+|Add fields to Details, X axis and Y axis to draw this visual.",
@@ -3555,6 +3569,17 @@ Object.keys(CASES).forEach(function (kind) {
     nv.update({ dataViews: [dataView(ncats, c.vals, { style: { preset: "minimal" } })], viewport: { width: 600, height: 300 } });
     r.node_fills = nEl.all("svg")[0].all("rect").filter(function (e) { return e.attrs.tabindex === "0"; }).map(function (e) { return [e.attrs["aria-label"].split(",")[0], e.attrs.fill]; });
     r.pane_after = nv.getFormattingModel().cards.filter(function (k) { return k.uid === "colors"; })[0].groups[0].slices.map(function (x) { return x.control.properties.value.value; });
+  }
+  if (kind === "sankey" || kind === "org") {
+    // a value the two columns spell in two ways is one node (G420)
+    var two = kind === "sankey"
+      ? { cats: [col("From", "source", ["A", "NORD"]), col("To", "destination", ["Nord", "Z"])], vals: [col("Flow", "weight", [5, 3], "0")] }
+      : { cats: [col("Id", "id", ["Nord", "b"]), col("Parent", "parent", [null, "NORD"])], vals: [] };
+    var oEl = new El("div"); var oh = makeHost("en-US"); oh.cats = two.cats;
+    PLUGINS[kind].create({ element: oEl, host: oh }).update({ dataViews: [dataView(two.cats, two.vals)], viewport: { width: 600, height: 300 } });
+    var one = oEl.all("svg")[0].all("rect").filter(function (e) { return e.attrs.tabindex === "0"; });
+    r.one_node = kind === "sankey" ? one.map(function (e) { return e.attrs["aria-label"]; }) : oEl.all("svg")[0].all("line").length + oEl.all("svg")[0].all("path").length + oEl.all("svg")[0].all("polyline").length > 0;
+    if (kind === "sankey") { fire(one[1], "click"); r.one_selected = oh.sel.length; }
   }
   if (kind === "scatter") {
     // labels on the selected points: a click redraws the visual with the point's label
@@ -4208,6 +4233,11 @@ fn each_pack_ink_changes_the_drawing() {
         ("org_inks_minimal", "org_left_to_right_slots_minimal"),
         ("calendar_inks", "calendar_year"),
         ("venn_inks", "venn_matrix"),
+        ("outline_org", "org_toggled"),
+        ("outline_org_minimal", "org_left_to_right_slots_minimal"),
+        ("outline_venn", "venn_three"),
+        ("outline_venn_matrix", "venn_matrix"),
+        ("outline_sankey", "sankey_basic"),
     ] {
         let (after, before) = (find_case(ink), find_case(from));
         let (drawn, plain) = (draw(&after), draw(&before));

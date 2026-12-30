@@ -18,6 +18,10 @@
 //!   not transformed again, until a `CALCULATE` filter (or a context transition) sets or removes a
 //!   filter on the group's table, which makes the group apply again
 //!   (`CALCULATE(SELECTEDMEASURE(), 'Time Calc'[Period] = "Double")` inside an item);
+//! - `ALLSELECTED` sets no filter of its own, it keeps those from outside (its page,
+//!   learn.microsoft.com/dax/allselected-function-dax): where it goes back to the item that is being applied, that item
+//!   is not applied within itself (`DIVIDE(SELECTEDMEASURE(), CALCULATE(SELECTEDMEASURE(), ALLSELECTED()))` chosen in a
+//!   slicer is the share). Where it goes back to another item, that one applies. Not seen on the engine (G1062);
 //! - `SELECTEDMEASURE()` is a reference to the measure: over the rows of an iterator, each row
 //!   filters it (the page on calculation groups, below, replaces it with the measure);
 //! - `SELECTEDMEASURE()` outside an item (or a format string expression) is an error;
@@ -41,6 +45,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
 use bicraft_model::{DataType, SemanticModel};
@@ -49,10 +54,79 @@ use serde_json::Value;
 
 use super::super::store::ColData;
 use super::super::{Fail, Miss};
-use super::{ColId, Engine, Env, FCtx, MeasureDef, RowB, Scope, TabId, V, arg, dax_error, unsupported};
+use super::{ColId, Engine, Env, FCtx, MeasureDef, RowB, Scope, TabId, V, arg, unsupported};
 
-/// Most calculation groups of a model the evaluator follows (one bit each in [`FCtx`]).
-const MAX_GROUPS: usize = 64;
+/// The calculation groups already applied in a filter context, by their place in `Engine::groups`: a bit each, the first 64
+/// at hand, the others of a model that has more in as many words as the last of them needs (none empty at the end, so that
+/// two equal sets are equal).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct AppliedGroups {
+    first: u64,
+    more: Option<Arc<Vec<u64>>>,
+}
+
+impl AppliedGroups {
+    /// The word of the group `gi` among `more` (`None`: it is in `first`), and its bit.
+    fn at(gi: usize) -> (Option<usize>, u64) {
+        ((gi / 64).checked_sub(1), 1u64 << (gi % 64))
+    }
+
+    /// All of the `n` groups of a model.
+    pub(super) fn every(n: usize) -> AppliedGroups {
+        let mut all = AppliedGroups::default();
+        (0..n).for_each(|gi| all.add(gi));
+        all
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.first == 0 && self.more.is_none()
+    }
+
+    pub(super) fn has(&self, gi: usize) -> bool {
+        let (word, bit) = Self::at(gi);
+        let word = match word {
+            None => Some(self.first),
+            Some(w) => self.more.as_ref().and_then(|m| m.get(w).copied()),
+        };
+        word.is_some_and(|w| w & bit != 0)
+    }
+
+    pub(super) fn add(&mut self, gi: usize) {
+        let (word, bit) = Self::at(gi);
+        let Some(w) = word else {
+            self.first |= bit;
+            return;
+        };
+        let more = Arc::make_mut(self.more.get_or_insert_default());
+        if more.len() <= w {
+            more.resize(w.saturating_add(1), 0);
+        }
+        if let Some(x) = more.get_mut(w) {
+            *x |= bit;
+        }
+    }
+
+    fn remove(&mut self, gi: usize) {
+        if !self.has(gi) {
+            return;
+        }
+        let (word, bit) = Self::at(gi);
+        let (Some(w), Some(more)) = (word, &mut self.more) else {
+            self.first &= !bit;
+            return;
+        };
+        let more = Arc::make_mut(more);
+        if let Some(x) = more.get_mut(w) {
+            *x &= !bit;
+        }
+        while more.last() == Some(&0) {
+            more.pop();
+        }
+        if more.is_empty() {
+            self.more = None;
+        }
+    }
+}
 
 /// A calculation item.
 pub(super) struct CalcItem {
@@ -78,11 +152,76 @@ pub(super) struct CalcGroup {
 }
 
 /// What a calculation group applies to a measure reference.
-#[derive(Clone, Copy)]
-enum Applies {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Applies {
     Item(usize),
     Multiple,
     Unfiltered,
+}
+
+/// The calculation groups that a filter context has applied, each with what it applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(super) struct Spent {
+    /// Those that apply nothing more.
+    now: AppliedGroups,
+    /// What each applied last. It stays when `ALLSELECTED` goes back to the selection, so that the item chosen there is not
+    /// applied within itself.
+    of: Vec<(usize, Applies)>,
+}
+
+impl Spent {
+    /// All of the `n` groups of a model.
+    pub(super) fn every(n: usize) -> Spent {
+        Spent {
+            now: AppliedGroups::every(n),
+            of: Vec::new(),
+        }
+    }
+
+    /// Whether no group has applied anything.
+    pub(super) fn is_empty(&self) -> bool {
+        self.now.is_empty() && self.of.is_empty()
+    }
+
+    /// Whether the group `gi` applies nothing more.
+    pub(super) fn holds(&self, gi: usize) -> bool {
+        self.now.has(gi)
+    }
+
+    /// What is left to apply of `found`, what the filters select: not what `ALLSELECTED` gave back of what is being applied.
+    /// Where it gave back another item of another group besides, no page says what the total is (G1062).
+    pub(super) fn left_of(&self, found: Vec<(usize, Applies)>) -> Result<Vec<(usize, Applies)>, Fail> {
+        let (again, left): (Vec<_>, Vec<_>) = found.into_iter().partition(|a| self.of.contains(a));
+        if !again.is_empty() && left.iter().any(|(gi, _)| self.of.iter().any(|(g, _)| g == gi)) {
+            return unsupported(
+                "ALLSELECTED() in a calculation item, under an item of another calculation group that selects others: name in \
+                 ALLSELECTED(…) the tables or columns of the total",
+            );
+        }
+        Ok(left)
+    }
+
+    pub(super) fn take(&mut self, gi: usize, what: Applies) {
+        self.free(gi);
+        self.now.add(gi);
+        self.of.push((gi, what));
+    }
+
+    /// A filter is set on the group `gi`, or taken from it.
+    fn free(&mut self, gi: usize) {
+        self.give_back(gi);
+        self.of.retain(|(g, _)| *g != gi);
+    }
+
+    /// The group `gi` is filtered as it is around the visual or the iterator.
+    fn give_back(&mut self, gi: usize) {
+        self.now.remove(gi);
+    }
+}
+
+/// The error of `SELECTEDMEASURE` where no calculation item applies.
+pub(super) fn no_selected() -> Fail {
+    Fail::dax("there is no measure reference in the current context to be applied as SELECTEDMEASURE")
 }
 
 impl CalcGroup {
@@ -106,6 +245,35 @@ fn blank_when_several(model: &SemanticModel) -> bool {
 }
 
 impl CalcGroup {
+    pub(super) fn precedence(&self) -> i64 {
+        self.precedence
+    }
+
+    /// The item of this name.
+    pub(super) fn item_named(&self, name: &str) -> Option<Applies> {
+        let at = self.items.iter().position(|i| i.name.eq_ignore_ascii_case(name));
+        at.map(Applies::Item)
+    }
+
+    /// The name of the item that `a` is; empty for what applies without one.
+    pub(super) fn name_of(&self, a: Applies) -> &str {
+        self.applied(a).map_or("", |i| i.name.as_str())
+    }
+
+    /// The expression and the format string of `a`; `None`: the group has none such.
+    pub(super) fn written(&self, a: Applies) -> Option<[Option<Rc<Expr>>; 2]> {
+        self.applied(a).map(|i| [i.expr.clone(), i.format.clone()])
+    }
+
+    /// All that the group may apply.
+    pub(super) fn every(&self) -> Vec<Applies> {
+        let items = (0..self.items.len()).map(Applies::Item);
+        items
+            .chain([Applies::Multiple, Applies::Unfiltered])
+            .filter(|a| self.applied(*a).is_some())
+            .collect()
+    }
+
     /// The expressions and format strings of the items, and of what applies without one.
     pub(super) fn expressions(&self) -> impl Iterator<Item = Rc<Expr>> + '_ {
         let items = self.items.iter().chain(&self.multiple).chain(&self.unfiltered);
@@ -278,6 +446,12 @@ pub(in super::super) fn item_column(t: &bicraft_model::Table, column: &str) -> O
     Some(ColData::from_stored(values))
 }
 
+/// Whether `written` is the name of the measure `def`, whichever of the model's and of a query's it is.
+pub(super) fn one_name(written: &str, def: &str) -> bool {
+    crate::dax_rename::without_models_mark(def)
+        .eq_ignore_ascii_case(&crate::dax_rename::without_models_mark(written))
+}
+
 impl Engine<'_, '_> {
     pub(super) fn group_of_table(&self, t: TabId) -> Option<&CalcGroup> {
         self.groups.iter().find(|g| g.table == t)
@@ -305,17 +479,29 @@ impl Engine<'_, '_> {
     /// The groups whose tables have one of `cols`: a filter set or removed on them makes them
     /// apply again.
     pub(super) fn reset_groups(&self, fc: &mut FCtx, cols: &mut dyn Iterator<Item = ColId>) {
-        if fc.applied == 0 {
+        if fc.applied.is_empty() {
             return;
         }
         for c in cols {
             let Some(t) = self.cols.get(c).map(|i| i.table) else {
                 continue;
             };
-            if let Some(i) = self.groups.iter().position(|g| g.table == t)
-                && i < MAX_GROUPS
-            {
-                fc.applied &= !(1u64 << i);
+            if let Some(i) = self.groups.iter().position(|g| g.table == t) {
+                fc.applied.free(i);
+            }
+        }
+    }
+
+    /// The filters on `cols` (all when `None`) go back to those around the visual or the iterator (`ALLSELECTED`): a group
+    /// among them applies again, unless it is by what it has applied already.
+    pub(super) fn groups_back(&self, fc: &mut FCtx, cols: Option<&HashSet<ColId>>) {
+        if fc.applied.is_empty() {
+            return;
+        }
+        for (i, g) in self.groups.iter().enumerate() {
+            let own = [g.name_col, g.ord_col];
+            if cols.is_none_or(|l| own.iter().flatten().any(|c| l.contains(c))) {
+                fc.applied.give_back(i);
             }
         }
     }
@@ -323,7 +509,7 @@ impl Engine<'_, '_> {
     /// [`reset_groups`](Self::reset_groups) of the groups a removal of the filters on `cols` (all
     /// when `None`) takes one from.
     pub(super) fn reset_unfiltered(&self, fc: &mut FCtx, cols: Option<&HashSet<ColId>>) {
-        if fc.applied == 0 {
+        if fc.applied.is_empty() {
             return;
         }
         let taken: Vec<ColId> = fc
@@ -338,8 +524,8 @@ impl Engine<'_, '_> {
     /// What applies to a measure reference in `fc`, highest precedence first.
     fn applicable(&mut self, fc: &FCtx) -> Result<Vec<(usize, Applies)>, Fail> {
         let mut out = Vec::new();
-        for gi in 0..self.groups.len().min(MAX_GROUPS) {
-            if fc.applied & (1u64 << gi) != 0 {
+        for gi in 0..self.groups.len() {
+            if fc.applied.holds(gi) {
                 continue;
             }
             let Some(nc) = self.groups.get(gi).and_then(|g| g.name_col) else {
@@ -380,6 +566,7 @@ impl Engine<'_, '_> {
                 out.push((gi, Applies::Item(ii)));
             }
         }
+        let mut out = fc.applied.left_of(out)?;
         out.sort_by_key(|(gi, _)| std::cmp::Reverse(self.groups.get(*gi).map_or(0, |g| g.precedence)));
         Ok(out)
     }
@@ -396,7 +583,7 @@ impl Engine<'_, '_> {
     }
 
     /// The expressions of `applied`, highest precedence first.
-    fn type_items_of(&self, applied: Vec<(usize, Applies)>) -> TypeItems {
+    pub(super) fn type_items_of(&self, applied: Vec<(usize, Applies)>) -> TypeItems {
         let items: Vec<Rc<Expr>> = applied
             .into_iter()
             .rev()
@@ -415,7 +602,7 @@ impl Engine<'_, '_> {
     /// group on an axis; `None` when they give several types, or are too many to tell.
     pub(super) fn shown_type(&mut self, m: &Rc<MeasureDef>, fc: &FCtx, by: &[ColId]) -> Option<DataType> {
         let mut all = vec![self.applicable(fc).unwrap_or_default()];
-        for (gi, g) in self.groups.iter().enumerate().take(MAX_GROUPS) {
+        for (gi, g) in self.groups.iter().enumerate() {
             if ![g.name_col, g.ord_col].iter().flatten().any(|c| by.contains(c)) {
                 continue;
             }
@@ -458,15 +645,29 @@ impl Engine<'_, '_> {
         told.flatten()
     }
 
-    /// `fc` with group `gi` consumed.
-    fn consumed(fc: &FCtx, gi: usize) -> FCtx {
+    /// `fc` with group `gi` consumed, `what` applied.
+    fn consumed(fc: &FCtx, gi: usize, what: Applies) -> FCtx {
         let mut out = fc.child();
-        out.applied |= 1u64 << gi;
+        out.applied.take(gi, what);
         out
     }
 
     /// Evaluates `e` with `def` as the selected measure.
+    #[track_caller]
     pub(super) fn with_selected(
+        &mut self,
+        def: &Rc<MeasureDef>,
+        e: &Expr,
+        fc: &FCtx,
+        s: &Scope,
+    ) -> Result<V, Fail> {
+        let door = self.enter();
+        let r = self.with_selected_inside(def, e, fc, s);
+        self.leave(door);
+        r
+    }
+
+    fn with_selected_inside(
         &mut self,
         def: &Rc<MeasureDef>,
         e: &Expr,
@@ -482,8 +683,10 @@ impl Engine<'_, '_> {
             mdepth: s.mdepth.saturating_add(1),
         };
         self.selected.push(Rc::clone(def));
+        self.selected_in.push(fc.child());
         let r = self.scalar(e, &inner);
         self.selected.pop();
+        self.selected_in.pop();
         r
     }
 
@@ -512,12 +715,20 @@ impl Engine<'_, '_> {
         let Some(expr) = expr else {
             return unsupported("a calculation item, or a group's selection expression, that does not parse");
         };
-        let fc2 = Self::consumed(fc, gi);
+        let fc2 = Self::consumed(fc, gi, what);
         self.with_selected(def, &expr, &fc2, s).map(Some)
     }
 
     /// The format string of measure `def` in `fc` (see the module notes).
+    #[track_caller]
     pub(super) fn format_of(&mut self, def: &Rc<MeasureDef>, fc: &FCtx, s: &Scope) -> Result<V, Fail> {
+        let door = self.enter();
+        let r = self.format_of_inside(def, fc, s);
+        self.leave(door);
+        r
+    }
+
+    fn format_of_inside(&mut self, def: &Rc<MeasureDef>, fc: &FCtx, s: &Scope) -> Result<V, Fail> {
         let mut cur = fc.child();
         for (gi, what) in self.applicable(fc)? {
             let f = self
@@ -527,10 +738,10 @@ impl Engine<'_, '_> {
                 .and_then(|i| i.format.clone());
             match f {
                 Some(f) => {
-                    let fc2 = Self::consumed(&cur, gi);
+                    let fc2 = Self::consumed(&cur, gi, what);
                     return self.with_selected(def, &f, &fc2, s);
                 }
-                None => cur.applied |= 1u64 << gi,
+                None => cur.applied.take(gi, what),
             }
         }
         match def.format_expr.clone() {
@@ -544,14 +755,12 @@ impl Engine<'_, '_> {
     /// `SELECTEDMEASUREFORMATSTRING`.
     pub(super) fn selected_measure(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
         let Some(def) = self.selected.last().cloned() else {
-            return dax_error(
-                "there is no measure reference in the current context to be applied as SELECTEDMEASURE",
-            );
+            return Err(no_selected());
         };
         match up {
             // a reference to the measure: a row context becomes filters, as for any other
             "SELECTEDMEASURE" => self.eval_measure(&def, s),
-            "SELECTEDMEASURENAME" => Ok(V::Text(def.name.clone())),
+            "SELECTEDMEASURENAME" => Ok(V::Text(crate::dax_rename::without_models_mark(&def.name).into())),
             "SELECTEDMEASUREFORMATSTRING" => {
                 let transitioned;
                 let fc = if s.rc.is_empty() {
@@ -566,7 +775,7 @@ impl Engine<'_, '_> {
                 let mut hit = false;
                 for i in 0..args.len() {
                     match arg(args, i) {
-                        Some(Expr::Column { name, .. }) => hit |= name.eq_ignore_ascii_case(&def.name),
+                        Some(Expr::Column { name, .. }) => hit |= one_name(name, &def.name),
                         _ => return unsupported("ISSELECTEDMEASURE() of something other than a measure"),
                     }
                 }

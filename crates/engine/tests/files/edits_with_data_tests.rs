@@ -1400,6 +1400,40 @@ fn a_renamed_table_that_cannot_be_computed_again_keeps_its_rows() {
     assert_eq!(before["Rates[R]"], stored(&path)["Rates[Rate]"]);
 }
 
+/// The columns of a table made from an expression name the columns they come from, as the engine writes
+/// them, whether it is new or given again: a renamed one takes them along, and the file is saved.
+#[test]
+fn the_columns_of_an_imported_calculated_table_follow_a_rename() {
+    let dir = TempDir::new("edits-inferred-names");
+    let (mut s, path) = session(&dir);
+    let dax = "SELECTCOLUMNS(Product, Product[Code], \"Twice\", Product[Code] & Product[Code])";
+    for id in ["table.import", "table.set_data"] {
+        run(&mut s, id, json!({"name": "Keys", "dax": dax}));
+        let t = s.model.as_ref().unwrap().table("Keys").unwrap();
+        let sources: Vec<_> = t.columns.iter().map(|c| c.source_column.as_deref()).collect();
+        assert_eq!(sources, [Some("Product[Code]"), Some("[Twice]")], "{id}");
+    }
+    run(&mut s, "file.save", json!({"backup": false}));
+    let of = |path: &Path| {
+        stored(path)
+            .into_iter()
+            .filter(|(k, _)| k.starts_with("Keys["))
+            .collect::<Vec<_>>()
+    };
+    let before = of(&path);
+    run(
+        &mut s,
+        "column.rename",
+        json!({"table": "Product", "name": "Code", "new_name": "Key"}),
+    );
+    run(&mut s, "file.save", json!({"backup": false}));
+    let after = of(&path);
+    let names: Vec<&str> = after.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(names.iter().any(|n| n.ends_with("Key]")), "{names:?}");
+    let values = |rows: &[(String, Vec<String>)]| rows.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>();
+    assert_eq!(values(&before), values(&after));
+}
+
 /// A calculated table with a calendar, that holds the default measure, is given its new rows.
 #[test]
 fn a_table_with_a_calendar_and_the_default_measure_takes_new_rows() {

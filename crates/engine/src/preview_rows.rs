@@ -1026,6 +1026,7 @@ pub(crate) fn table_rows(s: &Session, p: &Value) -> Result<Value, String> {
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         o.insert("elapsed_ms".into(), json!(elapsed));
     }
+    crate::newest_rows::say(s, &mut page, &|| t.name.clone());
     Ok(page)
 }
 
