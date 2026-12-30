@@ -14,6 +14,26 @@ another one is opened. Logs go to stderr; stdout carries only the protocol. For 
 }
 ```
 
+### Cancelling, ping and progress
+
+The messages are read while a call runs (2026-12-29); the calls run one at a time, in the order they came.
+
+- `notifications/cancelled {requestId}` stops the call that runs, or takes one that waits out of the line: it is never answered, as the
+  protocol asks. A question (`evaluate_dax_query`, a visual's rows, a page), a refresh, a save, a render and an export stop within a second or
+  two ([G1103](gaps-open.md#g1103-what-a-cancellation-does-not-stop-2026-12-29)), and leave the files, the model, its rows and the undo steps as they were. One whose file is in its place already is done.
+  A batch stops too, and is rolled back when it is atomic.
+  An id that is not known, has ended, or was cancelled already changes nothing; `1` and `"1"` are two ids.
+- `ping` is answered at once.
+- A call with a `_meta.progressToken` (a text or a whole number) gets `notifications/progress` each second while it runs: `progress` is the
+  seconds it has run, `message` says so and what is being done: the table that loads or is written, the file being put together, the pages drawn. No `total` is given: it is not known.
+- **The end of the input** means that the client left. What it had sent is still run, but one second later the questions, whose answer nobody
+  reads, stop; what may write (an edit, a refresh, a save) is finished, so that a script that writes its messages and closes its end
+  loses no file. A script that asks a long question keeps its end open until the answer.
+- Messages that wait take 64 MiB at most; past that the input is read as the calls end.
+
+Over HTTP, closing the response stream cancels its call, and a stream whose request has a `progressToken` tells the progress the same way
+([web-deployment.md](web-deployment.md)).
+
 Use the full path to the binary if `bicraft-cli` is not on `PATH`
 (`target/release/bicraft-cli` after `cargo build --release -p bicraft-cli`). `bicraft-cli setup`
 writes this entry for you.
@@ -1412,7 +1432,8 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   others from when it reads several, following the measures it calls when it reads none; else
   its home table; else its first aggregated or grouping column's table) under the point's
   values, through the model's relationships, computed by the DAX evaluator
-  (`EVALUATE CALCULATETABLE('Sales', 'Product'[Category] = "Toys")`, in `query`). When that
+  (`EVALUATE CALCULATETABLE('Sales', 'Product'[Category] = "Toys")`, in `query`; a text of a table read live from its
+  source, and a list of texts over several tables, by `TREATAS`: `=` would take `É` for `é`). When that
   measure has a detail rows expression, its rows are those of the expression instead
   (`CALCULATETABLE(<the expression>, …)`, `detail_rows: true`; one that fails falls back to the
   table, named in `not_applied`).

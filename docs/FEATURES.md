@@ -355,7 +355,7 @@ readers do not take is evaluated whole in memory (G50).
   mixed values, one undo step, a Size and position card with X, Y, width, height and a
   lock-aspect toggle; the Data pane's search stays a pass per keystroke on a model of
   10,000 fields, G222), the command palette (Ctrl+Shift+P). Every engine command has its button
-  (`every_command_has_a_button`). Light, dark and high-contrast themes; seven languages, all but English
+  (`every_command_has_a_button`). Light, dark and high-contrast themes; nine styles of the logo; seven languages, all but English
   automatic translations waiting for reviewers, with one checked table of terms each
   ([translating.md](translating.md)), the engine's most met messages included (the others show in English, G678); an
   AccessKit tree with every control named, keyboard navigation to every control and visual

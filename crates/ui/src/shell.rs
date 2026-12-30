@@ -49,6 +49,9 @@ pub trait PrefsStore {
     fn save(&self, v: &Value) -> Result<(), String>;
 }
 
+/// Puts the logo chosen on the browser tab.
+pub type SetIcon = Box<dyn Fn(crate::logo::Logo)>;
+
 /// Sets the window's title (the browser: `document.title`).
 pub type SetTitle = Box<dyn Fn(&egui::Context, &str)>;
 
@@ -194,6 +197,8 @@ pub struct Shell {
     pub prefs: Option<Box<dyn PrefsStore>>,
     /// Sets the title; none: egui's viewport title.
     pub set_title: Option<SetTitle>,
+    /// Shows the logo's style outside the window's own drawing; none: egui's viewport icon.
+    pub set_icon: Option<SetIcon>,
     /// The token Connect to server starts with (the desktop: `BICRAFT_SERVER_TOKEN`).
     pub server_token: String,
     /// Lists the recoverable journals without an open document (the desktop's start screen);
@@ -277,6 +282,7 @@ impl Shell {
             ws_tabs: false,
             prefs: None,
             set_title: None,
+            set_icon: None,
             server_token: String::new(),
             recovery_list: None,
             read_clipboard: None,

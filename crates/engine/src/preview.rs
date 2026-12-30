@@ -8723,8 +8723,15 @@ impl Eval<'_, '_> {
                 continue;
             };
             let texts = |o: &Operand| match o {
-                Operand::Col { table, .. } => general::column_texts(self.ctx.model, table),
-                _ => None,
+                // (a list of DAX: constants, not members)
+                Operand::Col { table, .. } => {
+                    let of = general::column_texts(self.ctx.model, table);
+                    general::Matched {
+                        listed: of,
+                        compared: of,
+                    }
+                }
+                _ => general::Matched::default(),
             };
             let Some(cc) = general::CCond::compile(&cond, &|_o: &Operand| Some(0), &texts, lang) else {
                 return unsupported("a filter bicraft does not compile");
@@ -10980,7 +10987,7 @@ fn keep_rows(
     let all: Vec<&FieldRef> = v.fields.iter().map(|b| &b.field).chain(extra).collect();
     for c in conditions {
         let at = |o: &Operand| all.iter().position(|x| same_field(x, &operand_field(o)));
-        match general::CCond::compile(c, &at, &|_| None, ctx.text_order()) {
+        match general::CCond::compile(c, &at, &|_| general::Matched::default(), ctx.text_order()) {
             Some(cc) => grid
                 .rows
                 .retain(|r| cc.holds(&r.iter().map(general::out_v).collect::<Vec<_>>())),
@@ -11030,7 +11037,13 @@ fn finish_data(
     if made.is_none() {
         let whole = axis_order::sort(ctx, v, &mut grid, &plan.items);
         if !matches!(whole, Ok(true)) {
-            Sorter::new(ctx, v, &grid.is_group, &grid.groups).sort(&mut grid.rows);
+            let stop = ctx.s.stop_at(None);
+            let sorter = Sorter::new(ctx, v, &grid.is_group, &grid.groups);
+            if bicraft_scan::pool::stoppable(stop, || sorter.sort(&mut grid.rows)).is_err() {
+                // (its reader left: nobody is shown them, nor are they kept)
+                grid.rows.clear();
+                ctx.st.note_lack(Lacks::Order, crate::CANCELLED);
+            }
         }
         if let Err(f) = whole {
             ctx.st.note_lack(Lacks::Order, f.reason());

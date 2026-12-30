@@ -21,7 +21,7 @@ use std::thread::JoinHandle;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use crate::auth::{md5_password, server as scram, sha512_password};
-use crate::proto::{SSL_REQUEST, VERTICA_HASH_MD5, VERTICA_HASH_SHA512, VERTICA_PROTOCOL};
+use crate::proto::{CANCEL_REQUEST, SSL_REQUEST, VERTICA_HASH_MD5, VERTICA_HASH_SHA512, VERTICA_PROTOCOL};
 use crate::types::oid;
 
 pub mod netezza;
@@ -90,6 +90,8 @@ pub struct Script {
     pub vertica: bool,
     /// Whether the network carries what the server says; it may change while the server runs.
     pub network: Network,
+    /// A statement that has this text in it is never answered, as one that takes hours.
+    pub endless: Option<String>,
     pub answer: Answer,
 }
 
@@ -131,6 +133,7 @@ impl Script {
             silent_checks: false,
             vertica: false,
             network: Network::default(),
+            endless: None,
             answer,
         }
     }
@@ -163,6 +166,8 @@ pub struct Seen {
     pub vertica_startups: Vec<VerticaStartup>,
     /// The parameters (name, value) of each startup, in order.
     pub startup_params: Vec<Vec<(String, String)>>,
+    /// The keys of the `CancelRequest`s, with whether they came encrypted.
+    pub cancels: Vec<(Vec<u8>, bool)>,
 }
 
 /// A Vertica startup the fake server read.
@@ -408,6 +413,10 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
         b.extend(read_exact_vec(&mut *io, len as usize - 8)?);
         b
     };
+    if startup[..4] == CANCEL_REQUEST.to_be_bytes() {
+        note(seen, |s| s.cancels.push((startup[4..].to_vec(), encrypted)));
+        return Ok(());
+    }
     let mut rest = &startup[4..];
     let mut asked_version = 0;
     if script.vertica {
@@ -580,6 +589,9 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
             b'Q' => {
                 let sql = text();
                 note(seen, |s| s.queries.push(sql.clone()));
+                if script.endless.as_ref().is_some_and(|e| sql.contains(e)) {
+                    continue;
+                }
                 let mut out = match (script.answer)(&sql) {
                     Reply::Raw(bytes) => {
                         io.write_all(&bytes)?;
@@ -628,6 +640,7 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
                 });
                 io.write_all(&msg(b'1', &[]))?;
             }
+            b'D' if script.endless.as_ref().is_some_and(|e| p.sql.contains(e)) => {}
             b'D' => match (script.answer)(&p.sql) {
                 Reply::Raw(bytes) => io.write_all(&bytes)?,
                 Reply::Error(code, m) => {

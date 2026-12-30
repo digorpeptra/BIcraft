@@ -46,6 +46,8 @@ mod day;
 mod editors;
 #[path = "browser_control/embedding.rs"]
 mod embedding;
+#[path = "browser_control/figures.rs"]
+mod figures;
 #[path = "browser_control/gestures.rs"]
 mod gestures;
 #[path = "browser_control/webdriver.rs"]
@@ -83,7 +85,8 @@ in_each_browser!(chromium Chromium, firefox Firefox, webkit WebKit; {
     text_goes_through_the_clipboard_both_ways,
     two_editors_for_a_day,
     a_page_open_for_days,
-    the_page_by_gesture;
+    the_page_by_gesture,
+    a_frames_figures_are_the_engines_under_each_role;
     the_guides_page_embeds_a_report,
     a_site_that_is_not_allowed_shows_nothing,
     two_replicas_show_each_reader_its_rows,
@@ -109,6 +112,9 @@ trait Page {
     /// Presses a key where the keyboard's focus is, as the browser takes it from a keyboard. `code`:
     /// its `keyCode`; `modifiers`: [`ALT`], [`CTRL`], [`SHIFT`].
     fn press(&mut self, key: &str, code: u32, modifiers: u8);
+
+    /// Clicks the left button of the mouse at a point of the page's frame, in the frame's pixels.
+    fn click_in_frame(&mut self, x: f64, y: f64);
 
     /// What the frame gives a screen reader, as `role "name"` lines.
     fn accessibility(&mut self) -> Vec<String>;
@@ -919,6 +925,11 @@ fn a_page_open_for_days(which: Which) {
 /// What the hand waits for in the page ([`gestures`]).
 fn the_page_by_gesture(which: Which) {
     gestures::the_page_by_gesture(which);
+}
+
+/// An embedded report's figures beside the engine's, and what its roles hide ([`figures`]).
+fn a_frames_figures_are_the_engines_under_each_role(which: Which) {
+    figures::a_frames_figures_are_the_engines_under_each_role(which);
 }
 
 /// Two people edit one report at once for a day while five read it ([`editors`]).

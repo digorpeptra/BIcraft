@@ -82,7 +82,7 @@ impl Stop {
         let mut left = time;
         while !left.is_zero() {
             self.check()?;
-            std::thread::sleep(left.min(STEP));
+            bicraft_env::deadline::sleep(left.min(STEP));
             left = left.saturating_sub(STEP);
         }
         self.check()

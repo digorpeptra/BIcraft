@@ -11,6 +11,7 @@ use bicraft_data::connect::{
 };
 use bicraft_data::m::folding::{Folding, probe};
 use bicraft_data::m::load_m_with;
+use bicraft_data::wire::fake::cancelled_after;
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
 use bicraft_postgres::fake::{self, FakeServer, Method, Reply, Script};
 use bicraft_postgres::types::oid;
@@ -838,6 +839,40 @@ fn a_slow_drip_answer_stops_at_the_command_timeout() {
         .fetch(&RemoteQuery::default(), 10)
         .unwrap_err();
     assert!(e.message.contains("the statement did not finish within"), "{e:?}");
+}
+
+/// A statement whose command is cancelled is cancelled on its server, by the key it gave at sign-in and as
+/// encrypted as the statement was; one that ends by itself is not.
+#[test]
+fn a_cancelled_statement_is_cancelled_on_its_server() {
+    for tls in [true, false] {
+        let srv = fake::start(Script {
+            tls,
+            endless: Some("pg_sleep".into()),
+            ..Script::new(USER, PASSWORD, Arc::new(answer))
+        })
+        .unwrap();
+        let settings = Settings {
+            encrypt: tls,
+            ..trusted()
+        };
+        let c = connector_with(USER, PASSWORD, settings);
+        let fetch = |sql: &str| {
+            let args = [
+                Arg::Text(srv.server()),
+                Arg::Text("sales".into()),
+                Arg::Record(vec![("Query".into(), Arg::Text(sql.into()))]),
+            ];
+            let mut s = c.open("PostgreSQL.Database", &args)?;
+            s.fetch(&RemoteQuery::default(), 10)
+        };
+        assert!(fetch("SELECT 42 AS n, 'é' AS t, now() AS ts").is_ok());
+        assert!(srv.seen().cancels.is_empty());
+        let (r, on) = cancelled_after(Duration::from_millis(300), || fetch("SELECT pg_sleep(3600)"));
+        assert!(r.unwrap_err().message.contains("cancelled by the client"));
+        assert!(on < Duration::from_secs(2), "{on:?}");
+        assert_eq!(srv.seen().cancels, [(vec![0, 0, 0, 1, 0, 0, 0, 2], tls)]);
+    }
 }
 
 #[test]

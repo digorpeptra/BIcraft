@@ -17,6 +17,7 @@ use crate::backstage::{self, Backstage};
 use crate::i18n::Lang;
 use crate::icons::Icon;
 use crate::keyboard::Section;
+use crate::logo::{self, Logo};
 use crate::model_view::ModelView;
 use crate::page_tabs::{self, PageTabs};
 use crate::pages::{Key, Pages, Rendered};
@@ -657,6 +658,8 @@ pub struct App {
     pub answers: u64,
     /// The theme applied to egui's style.
     pub(crate) applied: Option<Brightness>,
+    /// The logo shown on the window, and the size its icon was given at.
+    pub(crate) applied_logo: Option<(Logo, u32)>,
     /// The UI control channel's requests and waits (opt-in, [`crate::control`]).
     pub control: crate::control::Control,
     /// The last command answers (tag, result), newest last (the control channel's replies).
@@ -795,6 +798,7 @@ impl App {
             last_action: None,
             answers: 0,
             applied: None,
+            applied_logo: None,
             control: crate::control::Control::default(),
             answered: Vec::new(),
             recovery: crate::recovery::RecoveryUi::default(),
@@ -1157,6 +1161,11 @@ impl App {
         self.tag
     }
 
+    /// The first of the commands sent and not answered yet whose id is one of `among`.
+    pub(crate) fn oldest_call(&self, among: &[&str]) -> Option<u64> {
+        self.calls.iter().find(|c| among.contains(&c.1)).map(|c| c.0)
+    }
+
     /// Stops the command `tag` sent, when it can be stopped (`source::CallFlags`): it answers
     /// that it was cancelled.
     pub(crate) fn cancel_call(&self, tag: u64) {
@@ -1376,6 +1385,8 @@ impl App {
         use crate::discard::own;
         use crate::engine_words::said;
         match u {
+            // (its last words: the status bar says that it stops)
+            Update::Loading(_) | Update::Writing(_) | Update::Drawing(..) if crate::stop_ui::asked(self) => {}
             Update::Status(s) => self.status = own(s),
             Update::Loading(table) => {
                 self.status = crate::tr!(
@@ -1393,6 +1404,16 @@ impl App {
                     "Écriture de {table}, lignes : {rows}…",
                     table,
                     rows,
+                );
+            }
+            Update::Drawing(done, of) => {
+                let (done, of) = (done.to_string(), of.to_string());
+                self.status = crate::tr!(
+                    self.lang,
+                    "Drawing the pages, {done} of {of}…",
+                    "Dessin des pages, {done} sur {of}…",
+                    done,
+                    of,
                 );
             }
             Update::Writing(None) => {
@@ -1503,7 +1524,9 @@ impl App {
                     _ => own(result),
                 };
                 self.answers = self.answers.saturating_add(1);
-                if result.is_err() {
+                let stopped = crate::stop_ui::answered(self, tag, id, result.as_ref().err());
+                let error = self.error.clone().filter(|_| stopped);
+                if result.is_err() && !stopped {
                     self.cmd.flash.refused();
                 }
                 // the message of a command that failed goes once the command succeeds
@@ -1700,6 +1723,12 @@ impl App {
                             self.interact(json!({"action": "page", "page": name}));
                         }
                     }
+                }
+                if stopped {
+                    // (what the user asked for is no failure)
+                    self.error = error;
+                    self.failed = None;
+                    self.status = crate::stop_ui::stopped_text(self);
                 }
             }
         }
@@ -2084,6 +2113,7 @@ impl App {
         if let Some(on) = self.shell.system_contrast.as_mut().and_then(|next| next()) {
             self.system_contrast_changed(on);
         }
+        self.show_logo(ui.ctx());
         if self.applied != Some(self.prefs.theme) {
             theme::apply(ui.ctx(), &Tokens::of(self.prefs.theme));
             self.applied = Some(self.prefs.theme);
@@ -2599,6 +2629,30 @@ impl App {
         }
     }
 
+    /// The logo's style, kept in the preferences.
+    pub fn set_logo(&mut self, logo: Logo) {
+        if self.prefs.logo != logo {
+            self.prefs.logo = logo;
+            self.save_prefs();
+        }
+    }
+
+    /// Puts the logo on the window and its icon (or the browser's tab) when it changed: the one
+    /// being tried in Options, else the one kept.
+    fn show_logo(&mut self, ctx: &egui::Context) {
+        let tried = self.cmd.options.as_ref().and_then(|d| d.logo);
+        let now = (tried.unwrap_or(self.prefs.logo), logo::window_px(ctx));
+        if self.applied_logo == Some(now) {
+            return;
+        }
+        self.applied_logo = Some(now);
+        logo::choose(ctx, now.0);
+        match &self.shell.set_icon {
+            Some(set) => set(now.0),
+            None => logo::set_window_icon(ctx, now.0, now.1),
+        }
+    }
+
     /// The title row: the mark and quick access, the document and its pills, the actions.
     fn title_row(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
@@ -3067,6 +3121,7 @@ impl App {
                             crate::keyboard::unsaid(ui.ctx(), r.id);
                         }
                     });
+                    crate::stop_ui::button(self, ui);
                     crate::last_state::status(self, ui);
                     if self.pages.as_ref().is_some_and(Pages::busy) || self.faces.pending() {
                         ui.spinner();
@@ -4001,12 +4056,18 @@ impl App {
             ));
         let gantt = self.gantt.clone();
         let scroll = self.scroll.clone();
-        let got = self
-            .pages
-            .as_mut()
-            .and_then(|p| p.get_at(loaded, key, pointer.as_ref(), &gantt, &scroll, &further));
+        let now = ui.input(|i| i.time);
+        let got = self.pages.as_mut().and_then(|p| {
+            p.now = now;
+            p.get_at(loaded, key, pointer.as_ref(), &gantt, &scroll, &further)
+        });
         if let Some(r) = got {
             self.shown = Some(r);
+        }
+        // a page being zoomed is drawn once it rests
+        if let Some(wait) = self.pages.as_ref().and_then(Pages::easing) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
         // a map asked for its details while it was drawn: the next frame fetches them
         if bicraft_parts::wanted() {
@@ -4022,16 +4083,18 @@ impl App {
         match r {
             Ok(img) => {
                 if self.texture.as_ref().map(|t| t.0) != Some(k) {
-                    let ci = egui::ColorImage::from_rgba_premultiplied(
-                        [img.width as usize, img.height as usize],
-                        &img.rgba,
-                    );
                     match &mut self.texture {
                         Some((tk, t)) => {
-                            t.set(ci, TextureOptions::LINEAR);
+                            let before = self.pages.as_ref().and_then(|p| p.picture(*tk));
+                            crate::pages::show_in(t, before.as_deref(), &img);
                             *tk = k;
                         }
                         None => {
+                            let ci = crate::pages::pixels_of(
+                                &img,
+                                [0, 0],
+                                [img.width as usize, img.height as usize],
+                            );
                             let t = ui.ctx().load_texture("bicraft-page", ci, TextureOptions::LINEAR);
                             self.texture = Some((k, t));
                         }

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::digest::{SHA256, digest};
-use bicraft_data::store::{Head, read_head};
+use bicraft_data::store::{Head, Packed, read_head};
 use bicraft_model::{SemanticModel, Table};
 use serde_json::{Map, Value, json};
 
@@ -246,17 +246,50 @@ pub(crate) fn to_carry(s: &Session) -> Option<Carried> {
     Some(Carried { from, kept })
 }
 
+/// The file [`carry`] writes, made before the project is saved as another one: a save that is cancelled meanwhile
+/// has done nothing. `None`: it is made after.
+pub(crate) struct Ready {
+    model: SemanticModel,
+    file: Result<Option<Packed>, String>,
+}
+
+impl Ready {
+    /// Whether it is made of `model`, the one that was saved.
+    pub(crate) fn is_of(&self, model: &SemanticModel) -> bool {
+        self.model == *model
+    }
+}
+
+/// Makes ready what [`carry`] writes into a project whose model is in TMDL (`tmdl`) or in TMSL.
+pub(crate) fn make_ready(s: &Session, rows: &Carried, tmdl: bool) -> Result<Option<Ready>, String> {
+    let Some(model) = s.model.as_ref() else {
+        return Ok(None);
+    };
+    // (as the session has it once it is saved)
+    let mut model = crate::convert::with_source_version(model).unwrap_or_else(|| model.clone());
+    if tmdl {
+        crate::convert::tmdl_form(&mut model);
+    }
+    let file = crate::server_limits::stoppable(|| packed_rows(s, &model, rows));
+    crate::server_limits::still_time()?;
+    Ok(Some(Ready { model, file }))
+}
+
 /// After the session's project was saved as another one: writes the rows of the last refresh it showed into
 /// the new project, under the names they have now. A removed table's stay behind, with what the notes say of
 /// it. What to tell the user, if anything.
-pub(crate) fn carry(s: &Session, rows: &Carried) -> Vec<String> {
+pub(crate) fn carry(s: &Session, rows: &Carried, ready: Option<Ready>) -> Vec<String> {
     let (Some(Source::Project { project, .. }), Some(model)) = (&s.source, &s.model) else {
         return Vec::new();
     };
     let Some(to) = snapshot_path(project).filter(|to| *to != rows.from) else {
         return Vec::new();
     };
-    match carried(s, model, rows, &to) {
+    let file = match ready.filter(|r| r.is_of(model)) {
+        Some(ready) => ready.file,
+        None => packed_rows(s, model, rows),
+    };
+    match file.and_then(|f| f.map_or(Ok(None), |f| carried(s, &f, &to))) {
         Ok(git) => git.into_iter().collect(),
         Err(e) => vec![format!(
             "the rows of the last refresh were not copied into the new project ({e}): refresh it to load them"
@@ -264,7 +297,8 @@ pub(crate) fn carry(s: &Session, rows: &Carried) -> Vec<String> {
     }
 }
 
-fn carried(s: &Session, model: &SemanticModel, rows: &Carried, to: &Path) -> Result<Option<String>, String> {
+/// The file of the rows `rows` for `model`; `None`: none are its own.
+fn packed_rows(s: &Session, model: &SemanticModel, rows: &Carried) -> Result<Option<Packed>, String> {
     let shelf = crate::refresh_rows::Shelf::new();
     let stored: Vec<&str> = rows.kept.values().map(|k| k.stored.as_str()).collect();
     let own = read_told(&rows.from)?.with_rows(&stored, &shelf)?;
@@ -327,7 +361,10 @@ fn carried(s: &Session, model: &SemanticModel, rows: &Carried, to: &Path) -> Res
         })
         .collect();
     snap.tables = taken.into_iter().map(|t| t.table).collect();
-    let packed = crate::refresh_rows::packed(s, &snap)?;
+    crate::refresh_rows::packed(s, &snap).map(Some)
+}
+
+fn carried(s: &Session, packed: &Packed, to: &Path) -> Result<Option<String>, String> {
     let failed = |e: &std::io::Error| format!("{}: {}", to.display(), bicraft_env::files::explain(e));
     if let Some(dir) = to.parent() {
         std::fs::create_dir_all(dir).map_err(|e| failed(&e))?;

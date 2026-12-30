@@ -20,11 +20,11 @@ use super::{Browser, CTRL, Kill, Page, SHIFT, TempDir, Which, driven, free_port,
 const GUIDE: &str = include_str!("../../../../docs/embedding.md");
 /// The server the guide's examples name.
 const GUIDE_SERVER: &str = "https://bi.example.com";
-const FILE: &str = "reports/sales.pbip";
+pub const FILE: &str = "reports/sales.pbip";
 const SECRET: &str = "the embedding tests' secret, long enough to sign tokens";
 /// The app starting on a CPU that also draws its WebGL.
-const START: Duration = Duration::from_secs(120);
-const SOON: Duration = Duration::from_secs(30);
+pub const START: Duration = Duration::from_secs(120);
+pub const SOON: Duration = Duration::from_secs(30);
 
 /// One request over a socket: the status, the head and the body.
 pub fn http(at: &str, method: &str, path: &str, headers: &str, body: &str) -> (u16, String, String) {
@@ -127,13 +127,13 @@ fn write_report(root: &Path) {
 }
 
 /// The files the servers of a test share.
-struct Setup {
-    tmp: TempDir,
-    owner: String,
+pub struct Setup {
+    pub tmp: TempDir,
+    pub owner: String,
 }
 
 impl Setup {
-    fn new(name: &str) -> Setup {
+    pub fn new(name: &str) -> Setup {
         let tmp = TempDir::new(name);
         write_report(&tmp.join("root"));
         std::fs::write(tmp.join("embed.secret"), SECRET).unwrap();
@@ -148,7 +148,7 @@ impl Setup {
     }
 
     /// `bicraft-cli serve` as the guide starts it, framed by `site`; its address.
-    fn serve(&self, site: &str, more: &[&str]) -> Option<(Kill, String)> {
+    pub fn serve(&self, site: &str, more: &[&str]) -> Option<(Kill, String)> {
         let listen = format!("127.0.0.1:{}", free_port());
         let (root, tokens, secret) = (
             self.path("root"),
@@ -192,8 +192,8 @@ fn ask_token(at: &str, bearer: &str, body: &Value) -> (u16, Value) {
 
 /// The other site: `/` is its page, `/embed-token` what its back end answers. Its address is
 /// `localhost`, the server's `127.0.0.1`: two sites to a browser, not two ports of one.
-struct Site {
-    origin: String,
+pub struct Site {
+    pub origin: String,
     page: Arc<Mutex<String>>,
     /// Asked for a token, as many times.
     asked: Arc<Mutex<Vec<Value>>>,
@@ -201,7 +201,7 @@ struct Site {
 }
 
 impl Site {
-    fn start() -> Site {
+    pub fn start() -> Site {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let site = Site {
             origin: format!("http://localhost:{}", l.local_addr().unwrap().port()),
@@ -242,7 +242,7 @@ impl Site {
 
     /// The guide's complete page ("Renewal in the frame"), word for word but for the server's
     /// address, and `query` in place of its `tabs=0`.
-    fn guide_page(&self, server: &str, query: &str) {
+    pub fn guide_page(&self, server: &str, query: &str) {
         let start = GUIDE
             .find("<!doctype html>")
             .expect("the guide has a complete page");
@@ -254,7 +254,7 @@ impl Site {
     }
 
     /// The back end asks the server at `at` for tokens as its owner, with `body`.
-    fn asks(&self, at: &str, owner: &str, body: Value) {
+    pub fn asks(&self, at: &str, owner: &str, body: Value) {
         let (at, owner) = (at.to_string(), owner.to_string());
         *self.back.lock().unwrap() = Box::new(move || {
             let (status, answer) = ask_token(&at, &owner, &body);
@@ -263,20 +263,25 @@ impl Site {
         });
     }
 
-    fn token(&self, n: usize) -> Value {
+    pub fn token(&self, n: usize) -> Value {
         self.asked.lock().unwrap()[n].clone()
+    }
+
+    /// How many tokens the page asked for.
+    pub fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
     }
 }
 
 /// The browser on the site's page.
-fn look(browser: &Browser, tmp: &TempDir, name: &str, site: &Site) -> Box<dyn Page> {
+pub fn look(browser: &Browser, tmp: &TempDir, name: &str, site: &Site) -> Box<dyn Page> {
     browser.open(&tmp.join(name), &site.origin)
 }
 
 /// What the frame's report says in words.
 const WORDS: &str = "document.getElementById('bicraft_words').textContent";
 /// Whether the frame's words hold `text`.
-fn says(text: &str) -> String {
+pub fn says(text: &str) -> String {
     format!("{WORDS}.includes({})", json!(text))
 }
 
@@ -291,7 +296,7 @@ fn total(p: &mut dyn Page, value: &str) {
 }
 
 /// Uses the control of the words named `name`, as a screen reader does.
-fn using(p: &mut dyn Page, name: &str) {
+pub fn using(p: &mut dyn Page, name: &str) {
     let click = format!(
         "(() => {{ const b = [...document.querySelectorAll('#bicraft_words button')].find(b => b.textContent.startsWith({})); \
          if (!b) return false; b.focus(); b.click(); return true; }})()",
@@ -507,6 +512,7 @@ pub fn a_frame_exports_what_its_token_allows(which: Which) {
     };
     let pdf = saved(&mut *p);
     assert!(pdf.starts_with(b"%PDF-"), "{} bytes", pdf.len());
+    p.wait_in_frame("what became of the PDF", &says("Downloaded: "), SOON);
     // Firefox shows a PDF it saved in a tab of its own
     p.listen(Duration::from_secs(1));
     p.close_others();
@@ -526,6 +532,15 @@ pub fn a_frame_exports_what_its_token_allows(which: Which) {
     if which == Which::WebKit && cfg!(target_os = "linux") {
         // WebKit refuses the page's own PDF its frame: it is saved for the reader to print
         assert!(saved(&mut *p).starts_with(b"%PDF-"));
+    }
+    // (a headless Chromium that prints answers nothing more in the frame)
+    let printed = if which == Which::WebKit && cfg!(target_os = "linux") {
+        "Downloaded: "
+    } else {
+        "print dialog: "
+    };
+    if which != Which::Chromium {
+        p.wait_in_frame("what became of the print", &says(printed), SOON);
     }
     p.listen(Duration::from_secs(2));
     let refused = p.log().unwrap_or_default().iter();
@@ -572,19 +587,19 @@ pub fn a_frame_waits_for_room_on_the_server(which: Which) {
 }
 
 /// Presses a key and leaves the frame the time to take it, as a hand does.
-fn press(p: &mut dyn Page, key: &str, code: u32, modifiers: u8) {
+pub fn press(p: &mut dyn Page, key: &str, code: u32, modifiers: u8) {
     p.press(key, code, modifiers);
     p.listen(Duration::from_millis(250));
 }
 
 /// The value of an expression in the site's own page, which sees what that page's script declares (a
 /// driver's script does not in every browser).
-fn site_eval(p: &mut dyn Page, script: &str) -> Value {
+pub fn site_eval(p: &mut dyn Page, script: &str) -> Value {
     p.eval(&format!("window.eval({})", json!(script)))
 }
 
 /// What the keyboard's focus is said to be on, in the frame.
-fn on(p: &mut dyn Page) -> String {
+pub fn on(p: &mut dyn Page) -> String {
     p.in_frame("document.getElementById('bicraft_words_focus').textContent")
         .as_str()
         .unwrap_or_default()
@@ -601,12 +616,23 @@ fn tabs(p: &mut dyn Page, n: usize) -> Vec<String> {
         .collect()
 }
 
+/// Presses a key that moves the focus, and gives what it is said to be on then. A machine under load
+/// says it later than the press takes; two stops may say the same.
+pub fn moved(p: &mut dyn Page, key: &str, code: u32, modifiers: u8) -> String {
+    let before = on(p);
+    press(p, key, code, modifiers);
+    let start = Instant::now();
+    while on(p) == before && start.elapsed() < Duration::from_millis(1500) {
+        p.listen(Duration::from_millis(100));
+    }
+    on(p)
+}
+
 /// Tab until the focus is on `name`.
-fn reach(p: &mut dyn Page, name: &str) {
+pub fn reach(p: &mut dyn Page, name: &str) {
     let mut heard = Vec::new();
     for _ in 0..40 {
-        press(p, "Tab", 9, 0);
-        heard.push(on(p));
+        heard.push(moved(p, "Tab", 9, 0));
         if heard.last().is_some_and(|h| h.contains(name)) {
             return;
         }

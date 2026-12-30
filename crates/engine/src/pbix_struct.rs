@@ -37,6 +37,7 @@ use bicraft_pbix::structural::{
     self, ColumnValues, DataModelEditor, EncodedTable, NewColumnValues, PartitionRows, StructuralData,
     TableValues,
 };
+use bicraft_scan::pool::Looking as _;
 use bicraft_vertipaq::{CellValue, CodedColumn, GrowingColumn, JoinedColumn};
 use serde_json::{Map, Value, json};
 
@@ -244,7 +245,11 @@ fn coded(cols: RawCols) -> Result<Cols, String> {
 }
 
 fn coded_column(values: Vec<CellValue>) -> Result<CodedColumn, String> {
-    CodedColumn::from_values(values).map_err(|e| e.to_string())
+    let mut column = CodedColumn::with_capacity(values.len());
+    column
+        .extend(values.into_iter().looking())
+        .map_err(|e| e.to_string())?;
+    Ok(column)
 }
 
 /// Appends `more` (the next rows, the same columns) to `all` (empty: takes `more`).

@@ -1574,7 +1574,7 @@ fn hash_ref(v: CellRef<'_>) -> u64 {
 
 /// The bytes of `w` from A to Z made small letters, the others as they are.
 #[inline]
-pub(crate) fn lowered(w: u64) -> u64 {
+pub fn ascii_lowered(w: u64) -> u64 {
     const LOW: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = 0x80 * LOW;
     // (without a carry from one byte into the next)

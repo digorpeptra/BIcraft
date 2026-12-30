@@ -59,7 +59,9 @@ pub(crate) use sought::MOST as MOST_SOUGHT;
 #[cfg(test)]
 pub(crate) use values::SIZED;
 pub(crate) use values::{ById, Decoded, Held, Kinds, Values};
-pub(crate) use waiting::{WaitingColumn, make_ready};
+#[cfg(test)]
+pub(crate) use waiting::ALWAYS_BY_ROW;
+pub(crate) use waiting::{ByRow, WaitingColumn, make_ready};
 
 /// Why a column has no data.
 #[derive(Debug, Clone, PartialEq, Eq)]

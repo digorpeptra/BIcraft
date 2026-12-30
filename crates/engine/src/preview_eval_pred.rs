@@ -333,6 +333,15 @@ impl P {
         }
     }
 
+    /// What is looked for in the texts of the column, and whether it holds for those that have it, or for the others.
+    fn holding(&self) -> Option<(&super::textof::Finder, bool)> {
+        match self {
+            P::Text(TextOf::Contains(find), of) if matches!(**of, P::Col) => Some((find, true)),
+            P::Not(of) => of.holding().map(|(find, holds)| (find, !holds)),
+            _ => None,
+        }
+    }
+
     /// The value of a text function of the text `x` of the column.
     fn of_text(&self, x: &str) -> Option<V> {
         match self {
@@ -640,39 +649,41 @@ fn allowed(p: &P, d: &ColData) -> Option<Vec<bool>> {
         return Some(bicraft_scan::pool::table(card, |code| !d.values.is_blank(code)));
     }
     let mut out = vec![false; card];
-    if let P::Text(TextOf::Contains(find), of) = p
-        && matches!(**of, P::Col)
+    if let Some((find, holds)) = p.holding()
+        && find.is_sought()
         && d.values.by_parts()
     {
         let part = |part: usize, out: &mut [bool]| {
             let from = part.saturating_mul(Values::PART);
-            let told = find.plain().then(|| {
-                d.values.ascii_part(part, |all, ends| {
-                    find.in_texts(all, ends, |i| {
-                        if let Some(o) = out.get_mut(i) {
-                            *o = true;
-                        }
-                    })
-                })
-            });
-            match told.flatten() {
-                Some((true, others)) => {
-                    for code in others {
-                        if let Some(o) = code.checked_sub(from).and_then(|i| out.get_mut(i)) {
-                            *o = one(code);
-                        }
+            out.fill(!holds);
+            let mut alone = Vec::new();
+            let told = d.values.text_part(part, |texts, at| {
+                let searched = find.in_texts(texts, |i| {
+                    if let Some(o) = out.get_mut(at.saturating_add(i)) {
+                        *o = holds;
                     }
+                });
+                if !searched {
+                    alone.push(at..at.saturating_add(texts.ends.len()));
                 }
-                _ => {
-                    for (o, code) in out.iter_mut().zip(from..) {
-                        *o = one(code);
-                    }
+            });
+            if !told {
+                alone.push(0..out.len());
+            }
+            for i in alone.into_iter().flatten() {
+                if let Some(o) = out.get_mut(i) {
+                    *o = one(from.saturating_add(i));
                 }
             }
         };
         #[cfg(test)]
         SEARCHED_TOGETHER.with(|n| n.set(n.get().saturating_add(1)));
         let all = bicraft_scan::pool::each(out.chunks_mut(Values::PART).collect(), part);
+        for code in d.values.blank_codes() {
+            if let Some(o) = out.get_mut(code) {
+                *o = false;
+            }
+        }
         return (all && !failed.load(Atomic::Relaxed)).then_some(out);
     }
     if let Some((finds, cased)) = p.one_of_texts()
@@ -1273,13 +1284,14 @@ impl Engine<'_, '_> {
             && let Some(p) = self.compile(pred, &on, s, 0)?
             && let Ok(blank) = p.holds(0, &BLANK)
         {
-            let made = match (&p, p.between().or_else(|| p.of_blanks())) {
+            let blanks_alone = p.of_blanks().is_some();
+            let wanted = p.texts_wanted().map(|(texts, _)| texts);
+            let made = match (&p, p.between()) {
+                _ if blanks_alone => self.blanks_as_read(c, blank, blank_row)?,
                 (_, Some(between)) => self.between_as_read(c, between, (blank, blank_row))?,
-                (P::Text(TextOf::Contains(find), of), _)
-                    if matches!(**of, P::Col) && find.plain() && find.in_any_case() =>
-                {
-                    let holds = |all: &[u8], ends: &[u32], out: &mut [bool]| {
-                        find.in_texts(all, ends, |i| {
+                (P::Text(TextOf::Contains(find), of), _) if matches!(**of, P::Col) && find.in_any_case() => {
+                    let holds = |texts: bicraft_vertipaq::TextBlock<'_>, out: &mut [bool]| {
+                        find.in_texts(texts, |i| {
                             if let Some(o) = out.get_mut(i) {
                                 *o = true;
                             }
@@ -1291,7 +1303,13 @@ impl Engine<'_, '_> {
                         (blank, blank_row),
                     )?
                 }
-                _ => None,
+                _ => match wanted {
+                    Some(texts) if texts.len() <= FEW_WANTED.get() => {
+                        let texts: Vec<V> = texts.into_iter().map(|t| V::Text(t.to_string())).collect();
+                        self.among_as_read(c, texts.iter())?
+                    }
+                    _ => None,
+                },
             };
             if made.is_some() {
                 return Ok(made);
@@ -1415,11 +1433,23 @@ impl Engine<'_, '_> {
         if !d.values.ready() {
             return Ok(None);
         }
-        let holds = |i: usize| {
-            let code = domain.get(i).copied().unwrap_or(0);
-            p.holds_code(&d.values, code as usize)
-        };
-        let Some(kept) = self.look(&on, s, || held(domain.len(), holds)) else {
+        // (texts searched together, when most of them are asked for)
+        let together = p.holding().is_some_and(|(find, _)| find.is_sought())
+            && d.values.by_parts()
+            && domain.len() >= d.values.len() / 4;
+        let Some(kept) = self.look(&on, s, || {
+            let all = match together {
+                true => Some(allowed(&p, &d)?),
+                false => None,
+            };
+            held(domain.len(), |i| {
+                let code = domain.get(i).copied().unwrap_or(0) as usize;
+                match &all {
+                    Some(all) if !d.values.is_blank(code) => all.get(code).copied(),
+                    _ => p.holds_code(&d.values, code),
+                }
+            })
+        }) else {
             return Ok(None);
         };
         let mut codes = domain
@@ -1564,6 +1594,10 @@ impl Engine<'_, '_> {
         let dv = d.derived.get();
         if let Some(n) = dv.index.get().map(|i| i.len()).or(dv.keys.get().copied()) {
             return Ok(n);
+        }
+        // (numbers told apart when they were read, or texts that surely are, have a key each)
+        if d.values.are_keys(&self.text_keys()) {
+            return Ok(*dv.keys.once(|| d.values.present()));
         }
         let _hashes = self.charge_bytes(
             &|| "the keys of a column's values".into(),
