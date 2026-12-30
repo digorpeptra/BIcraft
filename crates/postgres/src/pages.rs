@@ -80,7 +80,7 @@ pub(crate) fn connections(pages: u64) -> usize {
 
 /// The snapshot the first connection exported and the pages of the table it saw.
 pub(crate) struct Shared {
-    snapshot: String,
+    pub(crate) snapshot: String,
     pub(crate) pages: u64,
 }
 
@@ -101,6 +101,18 @@ pub(crate) fn share(c: &mut Conn, table: &str) -> Result<Shared, ConnectError> {
             snapshot: snapshot.clone(),
             pages: u64::try_from(*pages).unwrap_or(0),
         }),
+        _ => Err(ConnectError::new(
+            ConnectErrorKind::DataSource,
+            "PostgreSQL: the server exported no snapshot",
+        )),
+    }
+}
+
+/// [`share`] when no table is named: the snapshot.
+pub(crate) fn share_snapshot(c: &mut Conn) -> Result<String, ConnectError> {
+    let said = c.simple_query(&format!("{BEGIN}; SELECT pg_catalog.pg_export_snapshot()"), 1)?;
+    match said.rows.first().map(Vec::as_slice) {
+        Some([RemoteValue::Text(snapshot)]) => Ok(snapshot.clone()),
         _ => Err(ConnectError::new(
             ConnectErrorKind::DataSource,
             "PostgreSQL: the server exported no snapshot",
@@ -143,20 +155,20 @@ pub(crate) fn ranges(pages: u64) -> u64 {
 /// What a thread says of a range: the rows of its next chunk, or why there are no more.
 type Said = Result<MadeChunks, ConnectError>;
 
-/// Reads the rows of `text` by `conns`, all in the shared transaction, and hands them to `out` in the order of
-/// the pages: `fields` are its columns, `max_rows` the most rows it may have.
+/// Reads the rows of the `ranges` statements `range` gives by `conns`, all in the shared transaction, and hands them to
+/// `out` in their order: `fields` are their columns, `max_rows` the most rows they may have.
 pub(crate) fn read(
     conns: &mut [Conn],
-    text: &str,
-    pages: u64,
+    range: &(dyn Fn(u64) -> String + Sync),
+    ranges: u64,
     fields: &[Field],
     max_rows: usize,
     out: &mut ColumnChunks<'_>,
 ) -> Result<(), ConnectError> {
-    let count = usize::try_from(ranges(pages)).unwrap_or(usize::MAX);
+    let count = usize::try_from(ranges).unwrap_or(usize::MAX);
     let maker = out.maker();
     let begun = Instant::now();
-    let until = bicraft_env::deadline::until();
+    let ends = bicraft_env::deadline::here();
     let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
     let sockets: Vec<TcpStream> = conns.iter().filter_map(Conn::socket).collect();
     std::thread::scope(|scope| {
@@ -165,9 +177,9 @@ pub(crate) fn read(
         let claim = Arc::new(Mutex::new(starts));
         let mut working = false;
         for c in conns.iter_mut() {
-            let (next, stop, maker, claim) = (&next, &stop, &maker, Arc::clone(&claim));
+            let (next, stop, maker, claim, ends) = (&next, &stop, &maker, Arc::clone(&claim), &ends);
             let work = move || {
-                let _guard = bicraft_env::deadline::set(until);
+                let _ends = bicraft_env::deadline::enter(ends.clone());
                 loop {
                     // (claimed and announced together: the receivers come in the order of the ranges, near enough)
                     let (at, say) = {
@@ -182,7 +194,7 @@ pub(crate) fn read(
                         }
                         (at, say)
                     };
-                    let statement = range_of(text, at as u64, at.saturating_add(1) == count);
+                    let statement = range(at as u64);
                     let range = Range {
                         statement: &statement,
                         fields,

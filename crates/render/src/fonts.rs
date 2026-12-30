@@ -23,6 +23,7 @@ use tiny_skia::{Path as SkPath, PathBuilder};
 
 use crate::bidi;
 use crate::fallback::Fallback;
+use crate::runs::Runs;
 
 /// The bundled Selawik faces (SIL OFL 1.1, `crates/render/fonts/OFL-Selawik.txt`), shared with the
 /// app's own text (`crates/ui/src/fonts.rs`) so both use one copy.
@@ -606,6 +607,8 @@ pub struct FontBook {
     /// The answers there were for the app's parts when text was last shaped (`None`: no face of
     /// the book is one, [`FaceSource::Part`]).
     parts_at: std::cell::Cell<Option<usize>>,
+    /// The coverage of the runs drawn last ([`crate::runs`]).
+    runs: RefCell<Runs>,
     /// Characters drawn as a box because no face has them (see [`FontBook::missing_glyphs`]).
     missing: RefCell<std::collections::BTreeSet<char>>,
     /// Whether a real DIN face is present (else Segoe UI stands in, see [`DIN_STAND_IN`]).
@@ -652,6 +655,39 @@ pub(crate) fn stands_for(text: &str, clusters: &[usize], at: usize) -> [char; 2]
 struct Shaped {
     glyphs: Vec<ShapedGlyph>,
     width: f32,
+}
+
+/// A shaped line told apart from others by its place in memory, which it keeps while it is held: a
+/// line shaped again, with other faces, is another one.
+#[derive(Clone)]
+struct Line(Arc<Shaped>);
+
+impl PartialEq for Line {
+    fn eq(&self, other: &Line) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Line {}
+
+impl std::hash::Hash for Line {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        Arc::as_ptr(&self.0).hash(h);
+    }
+}
+
+/// What the coverage of a run depends on ([`FontBook::run_key`]): its line, and the size, scale and
+/// place across it is drawn at, to the bit.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RunKey {
+    shaped: Line,
+    size: u32,
+    device: u32,
+    x: u32,
+    oblique: bool,
+    hinted: bool,
+    /// Three values a pixel, for subpixel text.
+    pub subpixel: bool,
 }
 
 /// How far a face of weight `have` is from the `want`ed weight, in CSS Fonts' matching order:
@@ -1147,6 +1183,7 @@ impl FontBook {
             fallback: None,
             found: RefCell::new(Vec::new()),
             found_at: std::cell::Cell::new(0),
+            runs: RefCell::new(Runs::default()),
             missing: RefCell::new(std::collections::BTreeSet::new()),
             hinting: std::cell::Cell::new(true),
         }
@@ -1390,6 +1427,36 @@ impl FontBook {
             m.insert(key, Arc::clone(&s));
         }
         s
+    }
+
+    /// What the coverage of `text` drawn at `device` pixels per logical pixel from `x` (device
+    /// pixels) depends on, and the run's advance width (pixels).
+    pub(crate) fn run_key(
+        &self,
+        font: &Font,
+        text: &str,
+        device: f32,
+        x: f32,
+        subpixel: bool,
+    ) -> (RunKey, f32) {
+        let size = self.size_px(font);
+        let shaped = self.shaped(font, text);
+        let width = shaped.width * size;
+        let key = RunKey {
+            size: size.to_bits(),
+            device: device.to_bits(),
+            x: x.to_bits(),
+            oblique: self.needs_oblique(font),
+            hinted: self.hinting.get(),
+            subpixel,
+            shaped: Line(shaped),
+        };
+        (key, width)
+    }
+
+    /// The runs whose coverage is kept.
+    pub(crate) fn runs(&self) -> &RefCell<Runs> {
+        &self.runs
     }
 
     /// Splits `text` into runs of one face each (per-character fallback along the font's chain:

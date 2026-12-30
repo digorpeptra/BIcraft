@@ -25,6 +25,7 @@ pub mod bvis;
 mod canvas;
 pub mod chart_pack;
 mod charts;
+mod clear;
 pub mod continents;
 pub mod cuts;
 mod data;
@@ -62,9 +63,11 @@ pub mod pdf_read;
 pub mod phone;
 mod pie_labels;
 pub mod places;
+mod readable;
 pub mod regions;
 mod ribbon;
 mod room;
+mod runs;
 mod sampling;
 mod shapes;
 mod side_legend;
@@ -2742,6 +2745,8 @@ mod pdf_tests;
 mod plot_room_tests;
 #[cfg(test)]
 mod short_tests;
+#[cfg(test)]
+mod spread_tests;
 #[cfg(test)]
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;

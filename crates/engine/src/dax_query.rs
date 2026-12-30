@@ -837,7 +837,15 @@ fn evaluate(
     }
     let used = std::mem::take(&mut ctx.st.dq_used);
     let mut value = Value::Object(o);
-    super::super::dq::note(s, model, &mut value, &used, &std::collections::HashMap::new());
+    let roles = ctx.st.security.as_deref();
+    super::super::dq::note(
+        s,
+        model,
+        &mut value,
+        &used,
+        &std::collections::HashMap::new(),
+        roles,
+    );
     crate::newest_rows::say(s, &mut value, &|| text.to_string());
     Ok(Answer { value, rows: texts })
 }

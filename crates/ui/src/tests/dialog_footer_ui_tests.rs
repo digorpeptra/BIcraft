@@ -185,6 +185,30 @@ pub(super) fn dialogs() -> Vec<Dlg> {
             Some(ok),
             cancel,
         ),
+        d(
+            "Macros",
+            |a| {
+                use crate::macros_dialog::{Step, answer, open};
+                open(a);
+                let each = json!({"object": "table", "which": "each", "name": "Dim*"});
+                let line = json!({"name": "Notes", "description": "Says what a table is", "steps": 2, "given": false});
+                let step = json!({"command": "table.set", "label": "Table", "target": each, "targets": [{"target": each}],
+                                  "details": [{"name": "description", "value": "A list"}]});
+                let ask = json!({"id": "t", "kind": "table", "default": "Sales", "fits": true});
+                answer(
+                    a,
+                    Step::List,
+                    Ok(json!({"macros": [line], "unread": [], "folder": "macros"})),
+                );
+                answer(
+                    a,
+                    Step::Show,
+                    Ok(json!({"name": "Notes", "steps": [step, step], "ask": [ask]})),
+                );
+            },
+            Some(|l| l.t("Run", "Exécuter").into()),
+            close,
+        ),
         d("View as roles", crate::view_as::open, Some(ok), cancel),
         d(
             "Embed tokens",

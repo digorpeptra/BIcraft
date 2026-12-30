@@ -6,6 +6,8 @@
 //! - the **view overrides** of `report.render {ui_language, culture, as_of}`: the render draws
 //!   under them without writing them into the session (it used to swap the session's fields and
 //!   put them back, which needs `&mut Session`);
+//! - the **reader's language**: the language a server's reader sees the report's words in
+//!   ([`reader_language`], `docs/server-mode.md` "The reader's language"), under a render's own;
 //! - the **served roles**: the model roles a server gives the caller ([`ServedRoles`],
 //!   `docs/auth.md` "Model roles"), which every evaluation of the call applies and View as can
 //!   only narrow ([`Session::security_now`]);
@@ -33,6 +35,8 @@ struct Scope {
     /// A second one, of whoever runs the call ([`stop_with`]).
     stop: Option<Arc<AtomicBool>>,
     ui_language: Option<UiLanguage>,
+    /// The language of the reader a server answers ([`reader_language`]).
+    reader_language: Option<UiLanguage>,
     /// `Some(x)`: the display culture is `x` for this call (`Some(None)`: the stored names).
     display_culture: Option<Option<String>>,
     as_of: Option<f64>,
@@ -71,6 +75,20 @@ pub struct ServedScope {
 
 thread_local! {
     static SCOPE: RefCell<Scope> = RefCell::new(Scope::default());
+}
+
+/// The scope of a call, for the threads that work for it.
+#[derive(Clone)]
+pub(crate) struct Carried(Scope);
+
+/// The scope of this thread's call.
+pub(crate) fn here() -> Carried {
+    Carried(SCOPE.with(|s| s.borrow().clone()))
+}
+
+/// Until the guard is dropped, this thread works for the call of `of`.
+pub(crate) fn within(of: &Carried) -> Guard {
+    Guard(Some(SCOPE.with(|s| s.replace(of.0.clone()))))
 }
 
 /// Restores the scope it replaced when dropped.
@@ -157,7 +175,7 @@ pub(crate) fn cancel_flags() -> Vec<Arc<AtomicBool>> {
     })
 }
 
-/// The call's cancel flag is raised, or the time a server gives it is over.
+/// The call's cancel flag is raised, or its work is to end ([`bicraft_env::deadline`]).
 pub(crate) fn cancelled() -> bool {
     bicraft_env::deadline::passed()
         || SCOPE.with(|s| {
@@ -186,10 +204,14 @@ impl Session {
         })
     }
 
-    /// The UI language the current call draws in: a render's override, else the session's.
+    /// The UI language the current call draws in: a render's override, else the reader's
+    /// ([`reader_language`]), else the session's.
     pub(crate) fn ui_language_now(&self) -> UiLanguage {
         SCOPE
-            .with(|s| s.borrow().ui_language.clone())
+            .with(|s| {
+                let s = s.borrow();
+                s.ui_language.as_ref().or(s.reader_language.as_ref()).cloned()
+            })
             .unwrap_or_else(|| self.ui_language.clone())
     }
 
@@ -287,6 +309,26 @@ pub fn served_roles(roles: Option<ServedRoles>) -> ServedScope {
 /// The served roles of the current call ([`served_roles`]).
 pub fn served_now() -> Option<ServedRoles> {
     SCOPE.with(|s| s.borrow().served.clone())
+}
+
+/// Restores the reader's language it replaced when dropped ([`reader_language`]).
+pub struct LanguageScope {
+    _guard: Guard,
+}
+
+/// The language of the words BIcraft writes in the snapshots, interactions, commands and exports run
+/// on this thread for the guard's lifetime (`None`: the session's): that of the reader a server
+/// answers. The session keeps its own. Whoever keeps an answer made under it keeps the language with
+/// it: [`Session::snapshot_stamp`] does not hold it.
+pub fn reader_language(language: Option<UiLanguage>) -> LanguageScope {
+    LanguageScope {
+        _guard: change(|s| s.reader_language = language),
+    }
+}
+
+/// The current call answers a server's reader in their own language.
+pub(crate) fn has_reader_language() -> bool {
+    SCOPE.with(|s| s.borrow().reader_language.is_some())
 }
 
 /// Restores the author it replaced when dropped ([`author`]).

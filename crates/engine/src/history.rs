@@ -269,6 +269,10 @@ struct Tx {
     commands: Vec<String>,
     command_count: usize,
     revision: u64,
+    /// What to call the step, when it is not told by its commands.
+    label: Option<String>,
+    /// How far the macro recordings were ([`crate::macro_record`]).
+    recorded: crate::macro_record::Mark,
 }
 
 /// The session's undo/redo history.
@@ -1390,6 +1394,8 @@ impl Session {
         let mut out = Vec::with_capacity(steps.len());
         for (i, (id, mut params)) in steps.into_iter().enumerate() {
             let ran = match fix(&mut params, &out) {
+                // (nothing is left of the steps before it: the batch is rolled back)
+                Ok(()) if self.is_cancelled() => Err(crate::CANCELLED.to_string()),
                 Ok(()) if nested => self.execute(&id, &params),
                 Ok(()) => self.execute_step(&id, &params),
                 Err(e) => Err(e),
@@ -1411,6 +1417,52 @@ impl Session {
         }
         Ok(out)
     }
+
+    /// Runs `f` as one undo step called `label`: when it fails, the session goes back to its state
+    /// before. `f` runs its commands with the function it is given. Inside a batch already running
+    /// atomically, the batch is the step, and its caller puts the session back.
+    pub(crate) fn as_one_step<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Session, Exec) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.history.tx.is_some() {
+            return f(self, Session::execute);
+        }
+        begin(self);
+        crate::recovery::tx_begin(self);
+        if let Some(tx) = self.history.tx.as_mut() {
+            tx.label = Some(label.to_string());
+        }
+        // (a fault in `f` must not leave the batch open)
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, Session::execute_step)))
+            .unwrap_or_else(|_| Err(crate::refusal::fault("", "")));
+        if done.is_ok() {
+            commit(self);
+            crate::recovery::tx_commit(self);
+        } else {
+            rollback(self);
+            crate::recovery::tx_rollback(self);
+        }
+        done
+    }
+}
+
+/// How a step's commands are run ([`Session::execute`] or its batched form).
+pub(crate) type Exec = fn(&mut Session, &str, &Value) -> Result<Value, String>;
+
+/// The undo and the redo steps by their numbers, which only grow ([`Entry::seq`]).
+pub(crate) fn step_numbers(s: &Session) -> (Vec<u64>, Vec<u64>) {
+    let of = |e: &Entry| e.seq;
+    (
+        s.history.undo.iter().map(of).collect(),
+        s.history.redo.iter().map(of).collect(),
+    )
+}
+
+/// Whether a batch is running.
+pub(crate) fn in_batch(s: &Session) -> bool {
+    s.history.tx.is_some()
 }
 
 fn begin(s: &mut Session) {
@@ -1432,14 +1484,18 @@ fn begin(s: &mut Session) {
         commands: Vec::new(),
         command_count: 0,
         revision: s.revision,
+        label: None,
+        recorded: s.recordings.mark(),
     }));
 }
 
 fn rollback(s: &mut Session) {
+    let _ends = crate::server_limits::unhurried();
     let Some(tx) = s.history.tx.take() else {
         return;
     };
     let tx = *tx;
+    s.recordings.back_to(&tx.recorded);
     let source_restored = tx.old_source.is_some();
     if let Some((source, rows)) = tx.old_source {
         s.source = source;
@@ -1470,7 +1526,14 @@ fn rollback(s: &mut Session) {
     }
 }
 
+/// Ends the batch, one undo step of what it changed.
 fn commit(s: &mut Session) {
+    let _ends = crate::server_limits::unhurried();
+    keep_step(s);
+    crate::macro_record::settle(s);
+}
+
+fn keep_step(s: &mut Session) {
     let Some(tx) = s.history.tx.take() else {
         return;
     };
@@ -1487,6 +1550,7 @@ fn commit(s: &mut Session) {
         return;
     }
     let label = match tx.commands.as_slice() {
+        _ if tx.label.is_some() => tx.label.unwrap_or_default(),
         [one] if tx.command_count == 1 => label_of(one),
         _ => format!("Batch of {} commands", tx.command_count),
     };

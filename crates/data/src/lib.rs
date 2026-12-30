@@ -265,6 +265,11 @@ pub struct SourceOptions {
     /// one value where M does not. Off (the default) for every query but DirectQuery
     /// evaluation's.
     pub stored_text: bool,
+    /// The caller filters the rows again, and a source may send it more than its text conditions keep:
+    /// `List.Contains({…}, Text.TrimEnd([c], " "), Comparer.OrdinalIgnoreCase)` then folds, every text
+    /// beyond ASCII coming with it ([`connect::Pred::AnyCase`]). Off (the default) but for the rows a role keeps
+    /// over DirectQuery.
+    pub wider_text: bool,
     /// The data privacy firewall ([`privacy`]): off by default (levels ignored).
     pub privacy: privacy::Privacy,
     /// Where the evaluation records the local files and folders it read and whether it read
@@ -415,6 +420,15 @@ impl TableData {
 
     pub(crate) fn set_date_kinds(&mut self, kinds: Vec<Option<DateKind>>) {
         self.date_kinds = kinds;
+    }
+
+    /// Gives these columns, which have no row, other types.
+    pub(crate) fn retype(&mut self, types: &[(usize, DataType)]) {
+        for (i, t) in types {
+            if let Some(c) = self.columns.get_mut(*i).filter(|c| c.values.is_empty()) {
+                c.data_type = *t;
+            }
+        }
     }
 
     /// The columns of the query an M load left out without reading them: a connector's

@@ -13,7 +13,8 @@ const words = {
   ja: ["このブラウザーではBIcraftアプリを表示できません。WebAssemblyと、WebGL 2またはWebGPUが必要です。", "シンプルなページでレポートを開く"],
   zh: ["此浏览器无法显示 BIcraft 应用：它需要 WebAssembly，以及 WebGL 2 或 WebGPU。", "在简易页面中打开报表"],
 };
-const tag = (navigator.language || "").toLowerCase();
+const said = document.querySelector('meta[name="bicraft-language"]');
+const tag = ((said && said.getAttribute("content")) || navigator.language || "").toLowerCase();
 const [needs, simple] = words[/^zh.*(hant|tw|hk|mo)/.test(tag) ? "en" : tag.split("-")[0]] || words.en;
 
 // Says that the app cannot run here and why (`detail`: the browser's own words), and leads to the

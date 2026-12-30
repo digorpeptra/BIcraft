@@ -3743,14 +3743,15 @@ pub static COMMANDS: &[Command] = &[
                  string (a DAX table expression: literals, or SUMMARIZECOLUMNS/ADDCOLUMNS/FILTER/... over the \
                  model's data), culture?: string (CSV numbers and dates, e.g. fr-FR; default invariant), delimiter?: string, types?: {column: string|int64|double|decimal|\
                  dateTime|boolean} (CSV; others inferred), replace?: bool, hidden?: bool, description?, \
-                 data_root?: string}: exactly one of csv/m/dax. CSV data is stored as an M #table literal \
+                 data_root?: string, load?: bool}: exactly one of csv/m/dax. CSV data is stored as an M #table literal \
                  partition (self-contained, refreshes in Desktop). `m` runs in bicraft's Power Query \
                  evaluator with the model's culture and the queries/parameters it names (literals, Enter \
                  data, common transforms; Csv.Document/Json.Document/Excel.Workbook over File.Contents and \
                  Folder.Files/Folder.Contents only under `data_root`, which is then kept for the session; \
                  database and web connectors are not run unless `allow_connectors` names them, e.g. \
                  [\"sqlserver\"], [\"web\"] or [\"odata\"]: then only the query's columns are read, Table.FirstN(query, 0) folded \
-                 into the source, and model.refresh loads the rows) and becomes the partition as written; \
+                 into the source, and model.refresh loads the rows, or with load: true this command does: they are \
+                 held in memory, questions read them there, and a save as .pbix writes them) and becomes the partition as written; \
                  dax makes a calculated table. `replace` gives an existing table the new data \
                  (columns matched by name keep their properties; calculated columns and measures stay). On a \
                  PBIX, file.save writes the data into the DataModel",
@@ -3773,6 +3774,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("description", K::Text),
             P::opt("data_root", K::Path),
             P::opt("allow_connectors", K::List),
+            P::flag("load", false),
         ],
     },
     Command {
@@ -5820,7 +5822,9 @@ pub static COMMANDS: &[Command] = &[
                  kept for the session until this command or model.refresh runs again, a query changes or max_age_seconds \
                  is over; a source the network failed is asked again 30 s later. A \
                  visual or query that read one has a `direct_query` entry {live: true, note, read_at (ISO-8601 UTC, the \
-                 oldest), tables: [{table, connectors, rows, queries (the native queries sent), filters_sent, ms, read_at}]}. \
+                 oldest), tables: [{table, connectors, path (rows; counted: the rows that are alike once each, with their number; \
+                 aggregate: a row for each group), rows, queries (the native queries sent), filters_sent, ms, read_at, \
+                 role_filters_kept_here? (under View as: the parts of the roles' filters the source was not sent)}]}. \
                  Without its \
                  connector allowed a DirectQuery table stays \"not evaluated: DirectQuery\" with the reason. \
                  Credentials and tokens come from where model.refresh reads them. Naming a connector is refused in \
@@ -6290,8 +6294,10 @@ pub static COMMANDS: &[Command] = &[
                  (% of the bands' thickness), colors.value (a colour, or {measure: \"[Colour]\"}: a measure \
                  whose text sets each row's colour, the format pane's fx), colors.target, labels.show (the \
                  Style card's style.card switches the card off; a hidden value axis, valueAxis.show false, \
-                 takes no room; targets that are all 1 make a percent scale); box_plot: box.mean, box.outliers, box.horizontal, box.notch, box.violin, colors.fill, colors.median, colors.mean, \
-                 colors.outliers, colors.grid, axis.start, axis.end, axis.gridlines, axis.title; dumbbell: \
+                 takes no room; targets that are all 1 make a percent scale); box_plot: box.mean, box.outliers, box.horizontal, box.notch, box.violin, \
+                 box.shape boxes | ranges (lowest to highest on one scale) | values (each value under the density), \
+                 box.center median | mean and box.key (the last two shapes), colors.fill, colors.median, colors.mean, \
+                 colors.outliers, colors.low/middle/high (the ranges' scale), colors.grid, axis.start, axis.end, axis.gridlines, axis.title; dumbbell: \
                  style.slope, colors.start, colors.end (each also a {measure}), colors.line, colors.grid, labels.show, \
                  axis.start, axis.end, axis.gridlines; null removes one; the app's Format pane has a card row for \
                  each). Roles: histogram values (column), frequency; bullet category, value, target, bands (up to \
@@ -9715,7 +9721,9 @@ pub static COMMANDS: &[Command] = &[
                  detect-changes value moved, the archive is read once and kept, periods out of it go; false: \
                  no partition changes, all are read), effective_date?: yyyy-MM-dd (the policy's current date, \
                  default the refresh's local date), partitions?: [names] (with one table in `tables`: \
-                 these ranges of its policy are read again whole, the others kept)}. A table read by a policy \
+                 these ranges of its policy are read again whole, the others kept), hold?: bool (default false; a project: \
+                 the rows of tables it has none of are held in memory, where questions read them at once, and file.save writes them)}. \
+                 A model in no file always holds the rows of its databases so (`held: true`), and a save writes them. A table read by a policy \
                  has `policy: {effective_date, partitions: [{name, start, end, granularity, rows, \
                  refreshed_at, read: [[start, end]]}], removed}` in its `tables` entry. On a PBIX the new rows are \
                  written into its DataModel as Power BI Desktop's Refresh writes them (VertiPaq storage, \
@@ -9807,6 +9815,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("apply_refresh_policy", K::Bool),
             P::opt("effective_date", K::Text),
             P::opt("partitions", K::List),
+            P::flag("hold", false),
         ],
     },
     Command {
@@ -9923,6 +9932,174 @@ pub static COMMANDS: &[Command] = &[
         shortcut: None,
         enabled: &[],
         form: &[P::opt("anyone", K::Bool)],
+    },
+    Command {
+        id: "macro.record",
+        label: "Record a macro: note every edit made from now on, to play them again on another report",
+        params: "{}: until macro.stop, the commands the caller runs (by a button, the CLI or an agent) that a \
+                 macro may hold are noted with their parameters: edits of the report, and of the model's \
+                 measures, columns, hierarchies and calculation groups. What edit.undo takes back leaves the \
+                 recording. Nothing of the open file changes (docs/macros.md)",
+        run: crate::macros::record,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::ribbon(Tab::View, "Macros", "Record macro", "record"),
+        shortcut: None,
+        enabled: &[],
+        form: &[],
+    },
+    Command {
+        id: "macro.stop",
+        label: "Stop recording and give the macro, kept under a name when one is given",
+        params: "{name?: string (keep it under this name), replace?: bool (over the user's macro of that name)}: \
+                 the recording made fit for other reports: a visual becomes the selected one, the same change of \
+                 several visuals of a type becomes each of them on the page shown, several tables become each \
+                 table whose name matches, a table, a column or a measure becomes a question answered by default \
+                 with what was recorded. Returns {name, macro (the file), steps: [{step, command, sentence, \
+                 details, target, targets (those it can take)}], ask: [{id, kind, default, fits, problem?}], \
+                 left_out: [{command, why}], saved, file}. Without a name nothing is kept: pass `macro` to \
+                 macro.save, macro.edit, macro.check or macro.run",
+        run: crate::macros::stop,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::ribbon(Tab::View, "Macros", "Stop recording", "stop"),
+        shortcut: None,
+        enabled: &[],
+        form: &[P::opt("name", K::Text), P::flag("replace", false)],
+    },
+    Command {
+        id: "macro.list",
+        label: "List the user's macros and those given with BIcraft",
+        params: "{}: returns {macros: [{name, description, steps, asks, given (comes with BIcraft), file}], \
+                 unread: [{file, error}], folder (one JSON file each; on a server the workspace's `macros` \
+                 folder), recording: null | {steps, left_out}}",
+        run: crate::macros::list,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::ribbon(Tab::View, "Macros", "Macros", "play"),
+        shortcut: None,
+        enabled: &[],
+        form: &[],
+    },
+    Command {
+        id: "macro.get",
+        label: "Read a macro: its steps in sentences, what each is run on, its questions",
+        params: "{name: string | macro: object}: returns what macro.stop returns; `fits` says whether the open \
+                 model has what a question recorded",
+        run: crate::macros::get,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::pane("Macros window", "Show macro", "list"),
+        shortcut: None,
+        enabled: &[],
+        form: &[P::opt("name", K::Text), P::opt("macro", K::Json)],
+    },
+    Command {
+        id: "macro.check",
+        label: "Say what a macro would change in the open report, and which steps do not apply",
+        params: "{name | macro, page?, visuals?, values?, without?}: as macro.run, played on a copy. Returns \
+                 {applies, problem, questions: [{id, problem}], steps: [{step, sentence, on: [what it was run on], \
+                 count, ok, error?, note?}], changes: [{change, object, id, label}] (the first 200), \
+                 change_count, summary}; the open file is not touched",
+        run: crate::macros::check,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::pane("Macros window", "Preview macro", "search"),
+        shortcut: None,
+        enabled: &[],
+        form: &[
+            P::opt("name", K::Text),
+            P::opt("macro", K::Json),
+            P::opt("page", K::Name(Obj::Page)),
+            P::opt("visuals", K::List),
+            P::opt("values", K::Json),
+            P::opt("without", K::List),
+        ],
+    },
+    Command {
+        id: "macro.run",
+        label: "Play a macro on the open report, in one undo step, all or nothing",
+        params: "{name: string | macro: object, page?: string (the page shown; default the active one), \
+                 visuals?: [string] (the visuals selected on it), values?: {question: answer} (a table's name, \
+                 `Table[Column]`, `[Measure]`, a text, a number, a colour; default what was recorded), without?: \
+                 [integer] (steps to leave out, from 1)}: when a step does not apply, the error says which and \
+                 why, and nothing is changed; macro.check says it of every step. A macro holds only commands of \
+                 a closed list (docs/macros.md): it reads and writes no file, opens no connection, refreshes \
+                 nothing and changes no role. Returns {name, ran, steps: [{step, sentence, on, count}]}",
+        run: crate::macros::run,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Exact,
+        place: Place::pane("Macros window", "Run macro", "play"),
+        shortcut: None,
+        enabled: &[],
+        form: &[
+            P::opt("name", K::Text),
+            P::opt("macro", K::Json),
+            P::opt("page", K::Name(Obj::Page)),
+            P::opt("visuals", K::List),
+            P::opt("values", K::Json),
+            P::opt("without", K::List),
+        ],
+    },
+    Command {
+        id: "macro.save",
+        label: "Keep a macro: one just recorded, or a macro file somebody sent",
+        params: "{macro: object | path: string (a macro's JSON file), name?: string (another name), replace?: \
+                 bool}: the macro is checked whole before it is kept in the user's folder (macro.list gives it). \
+                 Returns what macro.get returns, and `file`",
+        run: crate::macros::save,
+        server: ServerPolicy::paths(&[PathParam::clearable("path")]),
+        replay: Replay::Skip,
+        place: Place::pane("Macros window", "Add a macro file", "import"),
+        shortcut: None,
+        enabled: &[],
+        form: &[
+            P::opt("macro", K::Json),
+            P::opt("path", K::Path),
+            P::opt("name", K::Text),
+            P::flag("replace", false),
+        ],
+    },
+    Command {
+        id: "macro.edit",
+        label: "Change a macro: what a step is run on, its place, a question, the name",
+        params: "{name: string | macro: object (changed and returned, not kept), step?: integer (from 1) with \
+                 target?: object|null (one of its `targets`, a table's or a column's `name` may be a pattern \
+                 with * and ?; null: what was recorded), move_to?: integer or remove?: bool; question?: string \
+                 (its id) with label?, default? or fixed?: bool (ask it no more: what was recorded); new_name?, \
+                 description?}: the macro is checked whole before it is kept. Returns what macro.get returns",
+        run: crate::macros::edit,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::pane("Macros window", "Edit macro", "edit"),
+        shortcut: None,
+        enabled: &[],
+        form: &[
+            P::opt("name", K::Text),
+            P::opt("macro", K::Json),
+            P::opt("step", K::Integer),
+            P::opt("target", K::Json),
+            P::opt("move_to", K::Integer),
+            P::opt("remove", K::Bool),
+            P::opt("question", K::Text),
+            P::opt("label", K::Text),
+            P::opt("default", K::Json),
+            P::opt("fixed", K::Bool),
+            P::opt("new_name", K::Text),
+            P::opt("description", K::Text),
+        ],
+    },
+    Command {
+        id: "macro.remove",
+        label: "Delete one of the user's macros",
+        params: "{name: string}: deletes its file; those given with BIcraft stay",
+        run: crate::macros::remove,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Skip,
+        place: Place::pane("Macros window", "Delete macro", "delete"),
+        shortcut: None,
+        enabled: &[],
+        form: &[P::req("name", K::Text)],
     },
     Command {
         id: "project.test",

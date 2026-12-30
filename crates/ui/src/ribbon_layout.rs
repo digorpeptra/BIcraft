@@ -58,6 +58,8 @@ pub enum Own {
     ShowAsTable,
     Drill,
     DataGroups,
+    /// Record macro, Stop recording while one is recorded.
+    RecordMacro,
     MeasureName,
     MeasureFormat,
 }
@@ -346,6 +348,14 @@ const VIEW: &[Group] = &[
             ids: &["view.set_as_of", "view.set_direct_query"],
         })],
     ),
+    g(
+        "Macros",
+        &[
+            Item::Own(Own::RecordMacro, &["macro.record", "macro.stop"]),
+            Item::Big("macro.list"),
+        ],
+    )
+    .folds(Icon::Play),
 ];
 
 const OPTIMIZE: &[Group] = &[

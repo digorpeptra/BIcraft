@@ -19,8 +19,8 @@ use bicraft_scan::pool::Once as _;
 use bicraft_vertipaq::dictionary::{XM_TYPE_LONG, XM_TYPE_REAL, XM_TYPE_STRING};
 use bicraft_vertipaq::{
     Beginnings, CellValue, ColumnEncoding, DictionaryHead, EncodingKind, FIRST_DATA_ID, IdDecoder,
-    LogicalType, NULL_DATA_ID, NumberKind, NumberPool, StoredDictionary, TextPool, convert, ids_to_values,
-    parse_dictionary,
+    LogicalType, NULL_DATA_ID, NumberKind, NumberPool, StoredDictionary, TextBlock, TextPool, convert,
+    ids_to_values, parse_dictionary,
 };
 
 use super::super::{limit, seam};
@@ -803,6 +803,14 @@ impl Values {
         }
     }
 
+    /// The numbers of the codes from 1 on and what they are, when they are held together.
+    pub fn numbers_held(&self) -> Option<(&[[u8; 8]], bicraft_vertipaq::NumberKind)> {
+        match &self.0 {
+            Repr::Pooled(p) => p.numbers().map(|all| (all.numbers(), all.kind())),
+            _ => None,
+        }
+    }
+
     /// Where the number of each data id is, for loops over the rows that read no code. The ids below
     /// [`FIRST_DATA_ID`] are blanks. `None`: other values, or a file not read yet.
     pub fn numbers_by_id(&self) -> Option<ById<'_>> {
@@ -867,6 +875,56 @@ impl Values {
         }
         let (all, ends, others) = s.decoded_part(part)?;
         Some((read(&all, &ends), others))
+    }
+
+    /// Gives `read` the texts of the codes from `part` times [`Values::PART`] on, some that follow one another at a time, and
+    /// the place in the part of the first of them, a blank's being a text of nothing; `false`: they are read one by one.
+    pub fn text_part(&self, part: usize, mut read: impl FnMut(TextBlock<'_>, usize)) -> bool {
+        let Some(from) = part.checked_mul(PART) else {
+            return false;
+        };
+        let last = from.saturating_add(PART);
+        let s = match &self.0 {
+            Repr::Cells(_) => return false,
+            Repr::Pooled(p) => {
+                let Pool::Texts(texts) = &p.pool else {
+                    return false;
+                };
+                // (that of code `c` is at place `c - 1`)
+                let mut at = usize::from(from == 0);
+                for block in texts.blocks(from.saturating_sub(1)..last.saturating_sub(1)) {
+                    let n = block.ends.len();
+                    read(block, at);
+                    at = at.saturating_add(n);
+                }
+                return true;
+            }
+            Repr::Stored(s) => s,
+        };
+        let whole = |all: &str, ends: &[u32], read: &mut dyn FnMut(TextBlock<'_>, usize)| {
+            let (start, gap) = (0, 0);
+            read(
+                TextBlock {
+                    all: all.as_bytes(),
+                    ends,
+                    start,
+                    gap,
+                },
+                0,
+            );
+        };
+        if let Some(texts) = s.texts.get() {
+            let Some((all, ends, _)) = texts.parts.get(part) else {
+                return false;
+            };
+            whole(all, ends, &mut read);
+            return true;
+        }
+        match s.texts_of_part(part) {
+            Some((all, ends)) => whole(&all, &ends, &mut read),
+            None => return false,
+        }
+        true
     }
 
     /// The texts of the codes `codes`, decoded from their file into one buffer; of `most`, their first characters are
@@ -963,9 +1021,39 @@ impl Values {
         Some(())
     }
 
-    /// Whether [`Values::ascii_part`] may give the texts.
+    /// The texts of every code but the first, the only blank, in turn; `None`: other values, another blank among them, or a
+    /// file not read yet.
+    pub fn as_pool(&self) -> Option<Arc<TextPool>> {
+        if let Repr::Pooled(p) = &self.0 {
+            return match &p.pool {
+                Pool::Texts(texts) => Some(Arc::clone(texts)),
+                Pool::Numbers(_) => None,
+            };
+        }
+        if self.unread() > 0 || !self.texts() || self.blank_codes() != [0] {
+            return None;
+        }
+        if let Repr::Cells(cells) = &self.0 {
+            return TextPool::of_distinct(cells).map(Arc::new);
+        }
+        let blocks = bicraft_scan::pool::map(self.len().div_ceil(PART), |part| {
+            let mut made = None;
+            self.text_part(part, |texts, _| {
+                // (the blank is a text of nothing before the others)
+                let ends = texts.ends.get(usize::from(part == 0)..).unwrap_or(&[]);
+                made = String::from_utf8(texts.all.to_vec())
+                    .ok()
+                    .map(|all| (all, ends.to_vec()));
+            });
+            made
+        })?;
+        TextPool::of_blocks(blocks.into_iter().collect::<Option<_>>()?).map(Arc::new)
+    }
+
+    /// Whether [`Values::text_part`] may give the texts.
     pub fn by_parts(&self) -> bool {
         self.texts_kept()
+            || matches!(&self.0, Repr::Pooled(p) if matches!(p.pool, Pool::Texts(_)))
             || matches!(&self.0, Repr::Stored(s) if s.cells.get().is_none()
                 && s.dictionary.as_ref().and_then(|d| d.open.get()).is_some_and(StoredDictionary::is_text))
     }
@@ -1470,6 +1558,29 @@ impl Stored {
             ends.push(u32::try_from(all.len()).ok()?);
         }
         Some((all, ends, others))
+    }
+
+    /// [`StoredValues::decoded_part`] of every text, whatever its letters.
+    fn texts_of_part(&self, part: usize) -> Option<(String, Vec<u32>)> {
+        let file = self.dictionary.as_ref()?.open.get().filter(|f| f.is_text())?;
+        let from = part.checked_mul(PART)?;
+        let to = from.saturating_add(PART).min(self.len());
+        let (mut all, mut ends) = (Vec::new(), Vec::with_capacity(to.saturating_sub(from)));
+        let (mut symbols, mut text) = (Vec::new(), String::new());
+        for code in from..to {
+            if let Some(id) = self.id(code).filter(|id| *id != NULL_DATA_ID) {
+                let at = id.checked_sub(FIRST_DATA_ID)? as usize;
+                if !file.push_ascii(at, &mut all).ok()? {
+                    if !self.decoder.text(id, file, &mut symbols, &mut text).ok()? {
+                        return None;
+                    }
+                    all.extend_from_slice(text.as_bytes());
+                }
+                self.count(code);
+            }
+            ends.push(u32::try_from(all.len()).ok()?);
+        }
+        Some((String::from_utf8(all).ok()?, ends))
     }
 
     /// Counts the text of `code`, decoded once more ([`COUNTED`]).

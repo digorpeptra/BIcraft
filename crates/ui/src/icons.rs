@@ -127,6 +127,9 @@ icons! {
     Mobile => "mobile",
     Palette => "palette",
     Play => "play",
+    // BIcraft, View › Macros
+    Record => "record",
+    Stop => "stop",
     Redo => "redo",
     Rename => "rename",
     SaveAs => "save-as",
@@ -1225,6 +1228,11 @@ fn draw(p: &Pen, icon: Icon) {
                 p.dot((x, y), 1.8, c);
             }
         }
+        I::Record => {
+            p.circle((12.0, 12.0), 8.5, N, K);
+            p.dot((12.0, 12.0), 5.0, C::Acc(RED, 1.0));
+        }
+        I::Stop => p.rect(5.5, 5.5, 18.5, 18.5, 2.0, C::Acc(RED, 1.0), N),
         I::Play => p.rshape(&[(7.0, 4.0), (19.5, 12.0), (7.0, 20.0)], 1.5, G, N),
         I::Undo | I::Redo => {
             let redo = icon == I::Redo;

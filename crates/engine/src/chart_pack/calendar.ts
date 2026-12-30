@@ -7,14 +7,24 @@
 
 import { MS_PER_DAY, Out, PAD, Prim, beside, cellNum, civilFromDays, daysFromCivil, dressed, est, fit, fmtAuto, highlighted, localNum, hlNum, langOf, legendPlace, legendTitle, ownText, lerpColor, lookOfInput, optBool, optColor, optNum, optionsOf, parseIso, r2, rowsOf, shownOr, text, textOpts, titleBefore, unitText } from "./kit";
 import { TextOpts } from "./spec";
-import { Look, color, dim, minimal, mix, onColor, part, pushCard, textW, tile } from "./runtime/style";
+import { LEGACY_PALETTE, Look, bold, color, dim, minimal, mix, onColor, part, pushCard, textW, tile } from "./runtime/style";
 import { inked } from "./runtime/contrast";
-import { aside, sideHolds, sideLeft, sideTitle, sideWidth } from "./runtime/side_legend";
+import { shift } from "./runtime/direction";
+import { aside, sideHolds, sideLeft, sideTitle, sideWidth, settleSide, sideRoom } from "./runtime/side_legend";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { cultureOf, word } from "./runtime/strings";
 
-/** Most years drawn (the latest ones). */
+/** Most years drawn (the latest ones), as cells and as stripes. */
 export const MAX_YEARS = 4;
+const STRIPED_YEARS = 10;
+/** Stripes: the least height of a year's band, its gap included, when the years are counted; the gap between two; the least width of a visual that names its years. */
+const LEAST_BAND = 24;
+const BAND_GAP = 8;
+const NAMED = 140;
+/** The stripes' scale of colours: its pieces, their width and its height. */
+const STEPS = 24;
+const STEP = 4;
+const SCALE_HIGH = 10;
 /** A week's width when a visual has no room for every week with a value. */
 const LEGIBLE = 6;
 /** The least height of a visual whose scale has a row of its own. */
@@ -76,10 +86,53 @@ function dayOf(v: any): number | null {
     return Math.floor(ms / MS_PER_DAY);
 }
 
+/** A row of weeks: its year, its first and last day, and whether it is headed by the year. */
+interface Block {
+    year: number;
+    z0: number;
+    z1: number;
+    headed: boolean;
+}
+
+/** The most rows a year alone is drawn in, each of whole months. */
+const MOST_PARTS = 4;
+/** How much larger a day must get for a year to go on several rows. */
+const LARGER = 1.5;
+/** Between two rows of weeks in the modern drawing. */
+const YEAR_GAP = 12;
+
+/** Year `y` whole in `n` rows of whole months. */
+function partsOf(y: number, fiscal: number, n: number): Block[] {
+    const months = monthsOf(y, fiscal);
+    const each = Math.ceil(months.length / n);
+    const out: Block[] = [];
+    for (let i = 0; i < months.length; i += each) {
+        out.push({ year: y, z0: months[i][0], z1: months[Math.min(i + each, months.length) - 1][1], headed: i === 0 });
+    }
+    return out;
+}
+
+/** The most weeks one of `blocks` spans. */
+function mostWeeks(blocks: Block[], row: (z: number) => number): number {
+    return blocks.reduce((m, b) => Math.max(m, Math.floor((b.z1 - (b.z0 - row(b.z0))) / 7) + 1), 1);
+}
+
+/** A day's width and height in the modern drawing: `weeks` weeks and `rows` rows of them, each headed by `hdr` pixels, in `aw`×`ah`. */
+function modernCell(aw: number, ah: number, weeks: number, rows: number, hdr: number): number[] {
+    const ch = Math.min((ah / rows - hdr) / 7, 48);
+    const cw = Math.min(aw / weeks, 48, ch * 2);
+    return [cw, Math.min(ch, cw * 1.6)];
+}
+
+/** A day's side in the minimal drawing, as `modernCell`. */
+function minimalCell(aw: number, ah: number, weeks: number, rows: number): number {
+    return Math.min(24, aw / weeks, (ah / rows - 22) / 7);
+}
+
 /** What the modern drawing of the days needs. */
 interface Grid {
-    firstYear: number;
-    lastYear: number;
+    /** The rows of weeks, one over the other: a year each, or the parts of one year. */
+    blocks: Block[];
     weeks: number;
     sundayFirst: boolean;
     /** The first month of the year (1: calendar years). */
@@ -162,9 +215,9 @@ function pathP(points: number[][], stroke: string, width: number): Prim {
  * each year headed by its number and its months, the months parted by a line along their first
  * days, three weekdays named, and a legend of five steps under the grid.
  */
-function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (z: number) => number, span: (y: number) => number[], lang: string, w: number, h: number): void {
+function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (z: number) => number, lang: string, w: number, h: number): void {
     const p = out.prims;
-    const years = g.lastYear - g.firstYear + 1;
+    const years = g.blocks.length;
     const tick = lk.tick;
     const tx = textOpts(g.text, "x", tick, lk.text);
     const tg = textOpts(g.text, "legend", tick, lk.text);
@@ -172,7 +225,7 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     const { months, wds } = namesIn(lang);
     const gutter = g.gutter;
     const hdr = tick + 10;
-    const yearGap = 12;
+    const yearGap = YEAR_GAP;
     // the scale at the left or right takes its column from the days
     const full = w;
     const lo = localNum(fmtAuto(g.vmin), lang);
@@ -182,19 +235,16 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     w -= side;
     const rowed = g.showLegend && side === 0 && h >= SCALED;
     const legendTop = g.place !== "Bottom";
-    const legendH = rowed ? 30 : 0;
+    const legendH = rowed ? 36 : 0;
     const aw = w - 2 * PAD - gutter;
     const ah = h - 2 * PAD - legendH - (years - 1) * yearGap;
-    let cw = Math.min(aw / g.weeks, 48);
-    let ch = Math.min((ah / years - hdr) / 7, 48);
-    cw = Math.min(cw, ch * 2);
-    ch = Math.min(ch, cw * 1.6);
+    const [cw, ch] = modernCell(aw, ah, g.weeks, years, hdr);
     if (!(cw >= 3 && ch >= 3)) {
         return;
     }
     const m = Math.min(cw, ch);
     const gap = m >= 12 ? 3 : m >= 6 ? 2 : 1;
-    const corner = Math.min((m - gap) * 0.3, 6);
+    const corner = Math.min((m - gap) * 0.3, 2);
     const gw = g.weeks * cw;
     const blockH = hdr + 7 * ch;
     const total = years * blockH + (years - 1) * yearGap;
@@ -204,17 +254,19 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     const y0 = head + (legendTop ? legendH : 0);
     pushCard(p, lk, full, h);
     if (side > 0) {
-        scaleAside(out, lk, g.place, side, g.title, lo, hi, g.low, g.high, tg, 12, 3, full, flat);
+        scaleAside(out, lk, g.place, side, g.title, lo, hi, g.low, g.high, tg, 12, 3, full, h, flat);
     }
-    for (let y = g.firstYear; y <= g.lastYear; y++) {
-        const top = y0 + (y - g.firstYear) * (blockH + yearGap);
+    for (let i = 0; i < years; i++) {
+        const { year: y, z0, z1, headed } = g.blocks[i];
+        const top = y0 + i * (blockH + yearGap);
         const ty = top + hdr;
-        const [z0, z1] = span(y);
         const start = z0 - row(z0);
         const title = yearLabel(y, g.fiscal, lang);
         // without room at the left the year heads its row, over the first months
-        let end = gutter > 0 ? -Infinity : x0 + est(title, lk.name) + 6;
-        p.push(textW(gutter > 0 ? x0 - 8 : x0, top + hdr / 2, title, lk.name, lk.label, gutter > 0 ? "end" : "start", 0, 600));
+        let end = gutter > 0 || !headed ? -Infinity : x0 + est(title, lk.name) + 6;
+        if (headed) {
+            p.push(textW(gutter > 0 ? x0 - 8 : x0, top + hdr / 2, title, lk.name, lk.label, gutter > 0 ? "end" : "start", 0, 600));
+        }
         for (const mon of monthsOf(y, g.fiscal)) {
             const label = months[mon[2]];
             const m0 = mon[0];
@@ -235,10 +287,10 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
                 const xb = x0 + col * cw - gap / 2;
                 const yb = ty + 7 * ch - gap / 2;
                 if (r === 0) {
-                    p.push(pathP([[xb, ty - gap / 2], [xb, yb]], g.edge, 1.5));
+                    p.push(pathP([[xb, ty - gap / 2], [xb, yb]], g.edge, bold(lk) ? 3 : 1.5));
                 } else {
                     const yr = ty + r * ch - gap / 2;
-                    p.push(pathP([[xb + cw, ty - gap / 2], [xb + cw, yr], [xb, yr], [xb, yb]], g.edge, 1.5));
+                    p.push(pathP([[xb + cw, ty - gap / 2], [xb + cw, yr], [xb, yr], [xb, yb]], g.edge, bold(lk) ? 3 : 1.5));
                 }
             }
         }
@@ -254,7 +306,7 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
             const d = days.get(z);
             if (d) {
                 const t = g.vmax > g.vmin ? (d[0] - g.vmin) / (g.vmax - g.vmin) : 1;
-                dayCell(out, lk, [x, yy, cw - gap, ch - gap], lerpColor(g.low, g.high, t), t, corner, z, d[1], d[0], g.parts, g.values);
+                dayCell(out, lk, [x, yy, cw - gap, ch - gap], shade(lk, g.low, g.high, t), t, corner, z, d[1], d[0], g.parts, g.values);
             } else {
                 (out.hollow = out.hollow || []).push(p.length);
                 p.push(tile(lk, x, yy, cw - gap, ch - gap, g.empty, corner, false));
@@ -267,42 +319,265 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
         const maxText = hi;
         const s = 12;
         const ly = (legendTop ? head : y0 + total) + (legendH - s) / 2;
-        const right = Math.min(x0 + gw - gap, w - PAD);
+        const wide = est(minText, tg.set.size) + est(maxText, tg.set.size) + 84;
+        const right = Math.min(Math.max(x0 + gw - gap, PAD + wide), w - PAD);
         const xs = right - est(maxText, tg.set.size) - 6 - 5 * (s + 3) + 3;
-        if (xs - 6 - est(minText, tg.set.size) >= PAD) {
-            titleBefore(p, lk, g.title, PAD, ly + s / 2, xs - 6 - est(minText, tg.set.size) - 14, tg);
+        const from = xs - 6 - est(minText, tg.set.size);
+        const start = p.length;
+        if (from >= PAD) {
+            const head = titleBefore(p, lk, g.title, PAD, ly + s / 2, from - 14, tg);
             // every day with the same value: one step of the scale, and its value
             if (!flat) {
                 p.push(dressed(text(xs - 6, ly + s / 2, minText, tg.set.size, lk.text, "end"), tg));
             }
             for (let k = flat ? 4 : 0; k < 5; k++) {
-                p.push(inked(tile(lk, xs + k * (s + 3), ly, s, s, lerpColor(g.low, g.high, k / 4), 3, false), "size", k / 4));
+                p.push(inked(tile(lk, xs + k * (s + 3), ly, s, s, shade(lk, g.low, g.high, k / 4), 2, false), "size", k / 4));
             }
             p.push(dressed(text(xs + 5 * (s + 3) - 3 + 6, ly + s / 2, maxText, tg.set.size, lk.text, "start"), tg));
+            rowAlong(p, start, lk, x0, head, from);
         }
     }
 }
 
+/** The stripes' colours: the strongest value is the darkest on a light page and the brightest on a dark one; `empty` the dash of a day without data. */
+export function stripeEnds(lk: Look): { low: string; high: string; empty: string } {
+    const hue = color(lk, 0);
+    return { low: bold(lk) ? faint(lk) : mix(hue, lk.night ? lk.surface : "#FFFFFF", 0.76), high: mix(hue, lk.night ? "#FFFFFF" : "#000000", 0.35), empty: lk.text };
+}
+
+/** What the stripes are drawn from. */
+interface Stripes {
+    o: any;
+    lk: Look;
+    /** The text cards' settings. */
+    text: any;
+    firstYear: number;
+    lastYear: number;
+    /** The first month of the year (1: calendar years). */
+    fiscal: number;
+    /** The first and the last day drawn. */
+    span: number[];
+    showLegend: boolean;
+    place: string;
+    title: string;
+    vmin: number;
+    vmax: number;
+    lang: string;
+    /** The highlighted part of each day (null: nothing is highlighted). */
+    parts: Map<number, number> | null;
+}
+
+/**
+ * The years as stripes (docs/formats/chart-pack.md "The year as stripes"): a band per year, a
+ * stroke per day over its whole height, coloured by the day's value, the months under the bands and
+ * the scale of the colours under them. A day without data leaves the band empty but for a dash at
+ * half its height, which no low value looks like. The same as calendar_stripes.rs.
+ */
+function stripes(out: Out, s: Stripes, days: Map<number, number[]>, w: number, h: number): void {
+    const lk = s.lk;
+    const p = out.prims;
+    const ends = stripeEnds(lk);
+    const high = optColor(s.o, "high", ends.high);
+    const low = optColor(s.o, "low", ends.low);
+    const missing = optColor(s.o, "empty", ends.empty);
+    const tx = textOpts(s.text, "x", lk.tick, lk.text);
+    const tg = textOpts(s.text, "legend", lk.tick, lk.text);
+    const lo = localNum(fmtAuto(s.vmin), s.lang);
+    const hi = localNum(fmtAuto(s.vmax), s.lang);
+    const flat = s.vmax <= s.vmin;
+    const full = w;
+    const side = s.showLegend ? scaleWidth(s.place, s.title, lo, hi, tg.set.size, 15, w, h) : 0;
+    w -= side;
+    const years: number[][] = [];
+    // the days of a year from its first one, the same stretch for every year
+    let from = Infinity;
+    let to = -Infinity;
+    let gaps = false;
+    for (let y = s.firstYear; y <= s.lastYear; y++) {
+        const a = yearStart(y, s.fiscal);
+        const z0 = Math.max(a, s.span[0]);
+        const z1 = Math.min(yearStart(y + 1, s.fiscal) - 1, s.span[1]);
+        years.push([y, a, z0, z1]);
+        from = Math.min(from, z0 - a);
+        to = Math.max(to, z1 - a + 1);
+        for (let z = z0; z <= z1; z++) {
+            gaps = gaps || !days.has(z);
+        }
+    }
+    const rowed = s.showLegend && h >= SCALED && (side === 0 || gaps);
+    const row = rowed ? tg.set.size + 13 : 0;
+    const above = rowed && side === 0 && s.place !== "Bottom";
+    const named = shownOr(tx, true) && h >= 60;
+    const foot = named ? tx.set.size + 6 : 0;
+    const left = PAD + (w >= NAMED ? est(yearLabel(s.lastYear, s.fiscal, s.lang), lk.name) + 12 : 0);
+    const right = w - PAD;
+    const top = PAD + (above ? row : 0);
+    const n = years.length;
+    const highBand = (h - 2 * PAD - row - foot - (n - 1) * BAND_GAP) / n;
+    if (right - left < 24 || highBand < 4 || to <= from) {
+        return;
+    }
+    pushCard(p, lk, full, h);
+    if (side > 0) {
+        scaleAside(out, lk, s.place, side, s.title, lo, hi, low, high, tg, 12, 3, full, h, flat);
+    }
+    const one = (right - left) / (to - from);
+    years.forEach(([y, start, z0, z1], k) => {
+        const t = top + k * (highBand + BAND_GAP);
+        if (left > PAD) {
+            p.push(textW(left - 8, t + highBand / 2, yearLabel(y, s.fiscal, s.lang), lk.name, lk.label, "end", 0, 600));
+        }
+        const x = (z: number) => left + (z - start - from) * one;
+        // the days without data: a dash over each run of them
+        for (let z = z0; z <= z1; z++) {
+            const a = z;
+            while (z <= z1 && !days.has(z)) {
+                z++;
+            }
+            if (z > a) {
+                p.push(tile(lk, x(a), t + highBand / 2 - 1, one * (z - a), 2, missing, 0, false));
+            }
+        }
+        for (let z = z0; z <= z1; z++) {
+            const d = days.get(z);
+            if (!d) {
+                continue;
+            }
+            const v = d[0];
+            const at = s.vmax > s.vmin ? (v - s.vmin) / (s.vmax - s.vmin) : 1;
+            const c = shade(lk, low, high, at);
+            // a little over the next day's stroke, so that no light shows between the two
+            const wide = one + (days.has(z + 1) && z < z1 ? 0.4 : 0);
+            const stroke = (y: number, high: number) => tile(lk, x(z), y, wide, high, c, 0, false);
+            out.hits.push({ row: d[1], prim: p.length, day: z, value: v });
+            if (!s.parts) {
+                p.push(inked(stroke(t, highBand), "rise", at));
+                continue;
+            }
+            p.push(inked(dim(stroke(t, highBand)), "empty"));
+            const hv = s.parts.get(z);
+            const q = part(v, hv === undefined ? null : hv);
+            if (q !== null) {
+                const ph = (highBand * q) / v;
+                out.hits.push({ row: d[1], prim: p.length, day: z, value: v });
+                p.push(stroke(t + highBand - ph, ph));
+            }
+        }
+    });
+    if (named) {
+        const y = h - PAD - (above ? 0 : row) - tx.set.size / 2;
+        const months = namesIn(s.lang).months;
+        const start = yearStart(s.lastYear, s.fiscal);
+        let end = -Infinity;
+        for (const [m0, m1, mi] of monthsOf(s.lastYear, s.fiscal)) {
+            const a = Math.max(m0 - start, from);
+            const x = left + (a - from) * one;
+            const wide = est(months[mi], tx.set.size);
+            if (m1 - start + 1 > from && a < to && x >= end && x + wide <= w - 2) {
+                end = x + wide + 6;
+                p.push(dressed(text(x, y, months[mi], tx.set.size, lk.text, "start"), tx));
+            }
+        }
+    }
+    if (rowed) {
+        const y = above ? PAD + tg.set.size / 2 + 1 : h - PAD - tg.set.size / 2 - 1;
+        stripesKey(p, s, tg, [lo, hi], [low, high], flat, gaps ? missing : "", side, left, right, y);
+    }
+}
+
+/** The scale of the colours at the right of a row, the lowest and the highest value at its ends, and at its left what the dash of a day without data (`missing`: its colour) stands for. */
+function stripesKey(p: Prim[], s: Stripes, tg: TextOpts, values: string[], colors: string[], flat: boolean, missing: string, side: number, left: number, right: number, y: number): void {
+    const lk = s.lk;
+    const size = tg.set.size;
+    const put = (x: number, t: string, anchor: string) => p.push(dressed(text(x, y, t, size, lk.text, anchor), tg));
+    // where the dash's words may stand: before the scale, or past it where the look puts it elsewhere than at the end
+    let x = left;
+    let end = right;
+    if (side === 0) {
+        const steps = flat ? 1 : STEPS;
+        const xs = right - est(values[1], size) - 6 - STEP * STEPS;
+        const from = xs - (flat ? 0 : 6 + est(values[0], size));
+        const drawn = from >= PAD;
+        end = drawn ? from - 14 : right;
+        x = titleBefore(p, lk, s.title, left, y, end, tg);
+        if (drawn) {
+            const row: Prim[] = [];
+            if (!flat) {
+                row.push(dressed(text(xs - 6, y, values[0], size, lk.text, "end"), tg));
+            }
+            for (let k = 0; k < steps; k++) {
+                const t = flat ? 1 : k / (STEPS - 1);
+                const wide = (STEP * STEPS) / steps;
+                row.push(inked(tile(lk, xs + wide * k, y - SCALE_HIGH / 2, wide, SCALE_HIGH, shade(lk, colors[0], colors[1], t), 0, false), "rise", t));
+            }
+            row.push(dressed(text(right, y, values[1], size, lk.text, "end"), tg));
+            if (lk.align !== null && lk.align < 1) {
+                const by = Math.max(from - x, 0) * (1 - lk.align);
+                shift(row, 0, -by);
+                x = right - by + 14;
+                end = right;
+            }
+            p.push(...row);
+        }
+    }
+    const words = word(s.lang, "Day without data");
+    if (missing !== "" && x + 20 + est(words, size) <= end) {
+        p.push(tile(lk, x, y - 1, 14, 2, missing, 0, false));
+        put(x + 20, words, "start");
+    }
+}
+
+/** Moves the scale's row, drawn from primitive `start` on against the days' end with its first text at `from`, to the place along the days the look gives: its title (it ends at `head`, from PAD) goes with it from their start `x0`. */
+function rowAlong(p: Prim[], start: number, lk: Look, x0: number, head: number, from: number): void {
+    if (lk.align === null || lk.align >= 1) {
+        return;
+    }
+    const wide = head - PAD;
+    const dx = Math.max(from - wide - x0, 0) * (1 - lk.align);
+    const row = p.splice(start);
+    const title = wide > 0 ? row.splice(0, 1) : [];
+    shift(title, 0, from - wide - dx - PAD);
+    shift(row, 0, -dx);
+    p.push(...title, ...row);
+}
+
+/** The grey Bold's scale starts from. */
+export function faint(lk: Look): string {
+    return mix(lk.label, lk.surface, 0.9);
+}
+
+/** The colour at `t` (0 to 1) of the scale from `low` to `high`: under Bold greys up to its middle, so that only the highest days are in colour, unless `low` was chosen. */
+function shade(lk: Look, low: string, high: string, t: number): string {
+    if (!bold(lk) || low !== faint(lk)) {
+        return lerpColor(low, high, t);
+    }
+    const mid = mix(lk.label, lk.surface, 0.62);
+    return t <= 0.5 ? lerpColor(low, mid, t * 2) : lerpColor(mid, high, t * 2 - 1);
+}
+
 /** The width the scale takes at a side, its steps `pitch` pixels apart (0: in a row, above the days when the side has no room for it). */
 function scaleWidth(place: string, title: string, lo: string, hi: string, size: number, pitch: number, w: number, h: number): number {
-    return aside(place) && sideHolds(title, size, 2 * (size + 4) + 5 * pitch, h) ? sideWidth(title, [lo, hi], size, w) : 0;
+    return aside(place) && sideHolds(title, size, 2 * (size + 4) + 5 * pitch, h) ? sideWidth(title, [lo, hi], "bar", size, w) : 0;
 }
 
 /** The scale in its column at the side, from the highest value down: its title, `hi`, five steps of `s` pixels parted by `gap`, `lo`; the days drawn after it stand beside it. */
-function scaleAside(out: Out, lk: Look, place: string, wide: number, title: string, lo: string, hi: string, low: string, high: string, t: TextOpts, s: number, gap: number, w: number, flat: boolean): void {
+function scaleAside(out: Out, lk: Look, place: string, wide: number, title: string, lo: string, hi: string, low: string, high: string, t: TextOpts, s: number, gap: number, w: number, h: number, flat: boolean): void {
     const p = out.prims;
     const size = t.set.size;
     const x = sideLeft(place, wide, w);
+    const from = p.length;
     let y = sideTitle(p, lk, title, x, wide, size, (q) => dressed(q, t));
-    p.push(dressed(text(x, y + size / 2, fit(hi, size, wide - PAD), size, lk.text, "start"), t));
+    p.push(dressed(text(x, y + size / 2, fit(hi, size, sideRoom(wide, 0)), size, lk.text, "start"), t));
     y += size + 4;
     for (let k = 4; k >= (flat ? 4 : 0); k--) {
-        p.push(inked(tile(lk, x, y, s, s, lerpColor(low, high, k / 4), 3, false), "size", k / 4));
+        p.push(inked(tile(lk, x, y, s, s, shade(lk, low, high, k / 4), 2, false), "size", k / 4));
         y += s + gap;
     }
     if (!flat) {
-        p.push(dressed(text(x, y + size / 2, fit(lo, size, wide - PAD), size, lk.text, "start"), t));
+        p.push(dressed(text(x, y + size / 2, fit(lo, size, sideRoom(wide, 0)), size, lk.text, "start"), t));
+        y += size;
     }
+    settleSide(p, from, y, h, lk);
     beside(out, place, wide);
 }
 
@@ -349,14 +624,28 @@ function fitWeeks(g: Weeks, lastYear: number, fiscal: number, days: Map<number, 
     return { firstYear: lastYear, firstDay: Math.max(b + 1 - 7 * most, from), lastDay: b, gutter: 0, cut: true };
 }
 
+/** The colour of the highest value. */
+export function deepOf(lk: Look): string {
+    return bold(lk) && !lk.night ? mix(color(lk, 0), "#000000", 0.25) : color(lk, 0);
+}
+
+/** The colour of the lowest value, from that of the highest. */
+export function tintOf(lk: Look, high: string): string {
+    if (bold(lk)) {
+        return faint(lk);
+    }
+    return minimal(lk) && !lk.night && color(lk, 0) === LEGACY_PALETTE[0] ? "#D6E6EE" : mix(high, lk.night ? lk.surface : "#FFFFFF", 0.86);
+}
+
 /** Lays out `{rows: [[date, value]], options, lang}` in a `w`×`h` visual. */
 export function layoutCalendar(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
     const lk = lookOfInput(input);
-    // Modern and Bold: one hue, light to dark, from the palette's first colour and its tint
-    const high = optColor(o, "high", minimal(lk) ? "#1F6F8B" : color(lk, 0));
-    const low = optColor(o, "low", minimal(lk) ? "#D6E6EE" : mix(high, lk.night ? lk.surface : "#FFFFFF", 0.86));
-    const empty = optColor(o, "empty", minimal(lk) ? "#EFEFEF" : lk.empty);
+    // one hue, light to dark: the palette's first colour and its tint (Minimal without a theme keeps
+    // its own, Bold goes from a grey to its deep shade)
+    const high = optColor(o, "high", deepOf(lk));
+    const low = optColor(o, "low", tintOf(lk, high));
+    const empty = optColor(o, "empty", lk.empty);
     const text9 = input ? input.text : undefined;
     const showLegend = shownOr(textOpts(text9, "legend", 9, lk.text), optBool(o, "showLegend", true));
     const tx9 = textOpts(text9, "x", 9, lk.text);
@@ -416,9 +705,10 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
         firstYear = Math.min(firstYear, yearOf(z, fiscal));
     });
     // the last years, as many as the height gives a day three pixels in
-    const tall = minimal(lk) ? 36 : 50;
+    const striped = optBool(o, "stripes", false);
+    const tall = striped ? LEAST_BAND : minimal(lk) ? 36 : 50;
     const fits = Math.min(Math.max(Math.floor((h - 2 * PAD - (showLegend && h >= SCALED ? 30 : 0)) / tall), 1), 100);
-    firstYear = Math.max(firstYear, lastYear - (Math.min(MAX_YEARS, fits) - 1));
+    firstYear = Math.max(firstYear, lastYear - (Math.min(striped ? STRIPED_YEARS : MAX_YEARS, fits) - 1));
     const from = yearStart(firstYear, fiscal);
     let vmin = Infinity;
     let vmax = -Infinity;
@@ -447,6 +737,15 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
         firstDay = daysFromCivil(a[0], a[1], 1);
         lastDay = b[1] === 12 ? daysFromCivil(b[0], 12, 31) : daysFromCivil(b[0], b[1] + 1, 1) - 1;
     }
+    if (striped) {
+        let older = 0;
+        seen.forEach((y) => {
+            older += y < firstYear ? 1 : 0;
+        });
+        cut(cuts, "Years not drawn: {0}", older);
+        stripes(out, { o, lk, text: text9, firstYear, lastYear, fiscal, span: [firstDay, lastDay], showLegend, place, title, vmin, vmax, lang, parts }, days, w, h);
+        return out;
+    }
     // a fiscal year's longer heading widens the gutter when it needs to
     const { months, wds } = namesIn(lang);
     let gutter = fiscal > 1 ? Math.max(30, est(yearLabel(lastYear, fiscal, lang), 11) + 4) : 30;
@@ -463,41 +762,62 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const flat = vmax <= vmin;
     const scaled = minimal(lk) ? tg9 : textOpts(text9, "legend", lk.tick, lk.text);
     const side = showLegend ? scaleWidth(place, title, lo, hi, scaled.set.size, minimal(lk) ? 12 : 15, w, h) : 0;
-    const kept = fitWeeks({ firstYear, firstDay, lastDay, gutter, cut: false }, lastYear, fiscal, days, row, w - side - 2 * PAD, minimal(lk) ? 2 : 3);
-    firstYear = kept.firstYear;
-    firstDay = kept.firstDay;
-    lastDay = kept.lastDay;
-    gutter = kept.gutter;
+    const least = minimal(lk) ? 2 : 3;
+    // a year alone goes on several rows of whole months where that makes its days much larger
+    const rowed = showLegend && side === 0 && h >= SCALED;
+    const ah = h - 2 * PAD;
+    const area = (l: Block[]) => {
+        const weeks = mostWeeks(l, row);
+        const aw = w - side - 2 * PAD - gutter;
+        const c = minimalCell(aw, ah - (rowed ? 22 : 0), weeks, l.length);
+        const [cw, ch] = minimal(lk) ? [c, c] : modernCell(aw, ah - (rowed ? 36 : 0) - (l.length - 1) * YEAR_GAP, weeks, l.length, lk.tick + 10);
+        return cw >= least && ch >= least ? cw * ch : 0;
+    };
+    let blocks = partsOf(lastYear, fiscal, 1);
+    if (firstYear === lastYear && firstDay === yearStart(lastYear, fiscal) && lastDay === yearStart(lastYear + 1, fiscal) - 1) {
+        let most = area(blocks) * LARGER;
+        for (let n = 2; n <= MOST_PARTS; n++) {
+            const l = partsOf(lastYear, fiscal, n);
+            const a = area(l);
+            if (a > most) {
+                blocks = l;
+                most = a * LARGER;
+            }
+        }
+    }
     let left = 0;
-    if (kept.cut) {
-        days.forEach((d, z) => {
-            left += z < firstDay && z >= from ? 1 : 0;
-        });
-        cut(cuts, "Days not drawn: {0}", left);
+    if (blocks.length === 1) {
+        const kept = fitWeeks({ firstYear, firstDay, lastDay, gutter, cut: false }, lastYear, fiscal, days, row, w - side - 2 * PAD, least);
+        firstYear = kept.firstYear;
+        firstDay = kept.firstDay;
+        lastDay = kept.lastDay;
+        gutter = kept.gutter;
+        if (kept.cut) {
+            days.forEach((d, z) => {
+                left += z < firstDay && z >= from ? 1 : 0;
+            });
+            cut(cuts, "Days not drawn: {0}", left);
+        }
+        blocks = [];
+        for (let y = firstYear; y <= lastYear; y++) {
+            blocks.push({ year: y, z0: Math.max(yearStart(y, fiscal), firstDay), z1: Math.min(yearStart(y + 1, fiscal) - 1, lastDay), headed: true });
+        }
     }
     left = 0;
     seen.forEach((y) => {
         left += y < firstYear ? 1 : 0;
     });
     cut(cuts, "Years not drawn: {0}", left);
-    const span = (y: number) => [Math.max(yearStart(y, fiscal), firstDay), Math.min(yearStart(y + 1, fiscal) - 1, lastDay)];
-    const years = lastYear - firstYear + 1;
-    let weeks = 0;
-    for (let y = firstYear; y <= lastYear; y++) {
-        const [z0, z1] = span(y);
-        const start = z0 - row(z0);
-        weeks = Math.max(weeks, Math.floor((z1 - start) / 7) + 1);
-    }
+    const years = blocks.length;
+    const weeks = mostWeeks(blocks, row);
     if (!minimal(lk)) {
         // Modern and Bold: the cells fill the visual (calendar.rs `modern`)
-        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, fiscal, gutter, showLegend, place, title, vmin, vmax, low, high, empty, edge: optColor(o, "monthEdge", lk.axis), parts, values, text: text9 };
-        modern(out, lk, g, days, row, span, lang, w, h);
+        const g: Grid = { blocks, weeks, sundayFirst, fiscal, gutter, showLegend, place, title, vmin, vmax, low, high, empty, edge: optColor(o, "monthEdge", bold(lk) ? lk.label : lk.axis), parts, values, text: text9 };
+        modern(out, lk, g, days, row, lang, w, h);
         return out;
     }
-    const rowed = showLegend && side === 0 && h >= SCALED;
-    const legendH = rowed ? 18 : 0;
-    const block = (h - 2 * PAD - legendH) / years;
-    const c = Math.min(24, (w - side - 2 * PAD - gutter) / weeks, (block - 22) / 7);
+    const legendH = rowed ? 22 : 0;
+    const c = minimalCell(w - side - 2 * PAD - gutter, ah - legendH, weeks, years);
     if (!(c >= 2)) {
         return out;
     }
@@ -507,15 +827,17 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const x0 = PAD + gutter;
     const p = out.prims;
     if (side > 0) {
-        scaleAside(out, lk, place, side, title, lo, hi, low, high, tg9, 10, 2, w, flat);
+        scaleAside(out, lk, place, side, title, lo, hi, low, high, tg9, 10, 2, w, h, flat);
     }
-    for (let y = firstYear; y <= lastYear; y++) {
-        const top = PAD + (legendTop ? legendH : 0) + (y - firstYear) * (14 + 7 * c + 8);
-        const [z0, z1] = span(y);
+    for (let i = 0; i < years; i++) {
+        const { year: y, z0, z1, headed } = blocks[i];
+        const top = PAD + (legendTop ? legendH : 0) + i * (14 + 7 * c + 8);
         const start = z0 - row(z0);
         const head = yearLabel(y, fiscal, lang);
-        let end = PAD + est(head, 11) + 4;
-        p.push(text(PAD, top + 6, head, 11, lk.label, "start"));
+        let end = headed ? PAD + est(head, 11) + 4 : -Infinity;
+        if (headed) {
+            p.push(text(PAD, top + 6, head, 11, lk.label, "start"));
+        }
         for (const mon of monthsOf(y, fiscal)) {
             const label = months[mon[2]];
             const m0 = mon[0];
@@ -539,7 +861,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
             const d = days.get(z);
             if (d) {
                 const t = vmax > vmin ? (d[0] - vmin) / (vmax - vmin) : 1;
-                dayCell(out, lk, [x, yy, cs, cs], lerpColor(low, high, t), t, corner, z, d[1], d[0], parts, values);
+                dayCell(out, lk, [x, yy, cs, cs], shade(lk, low, high, t), t, corner, z, d[1], d[0], parts, values);
             } else {
                 (out.hollow = out.hollow || []).push(p.length);
                 p.push(tile(lk, x, yy, cs, cs, empty, corner, false));
@@ -547,19 +869,25 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
         }
     }
     if (rowed) {
-        const ly = legendTop ? PAD : h - PAD - 12;
+        // under the last days, not at the foot of the visual
+        const ly = legendTop ? PAD : Math.min(PAD + years * (22 + 7 * c) - 8 - gap + 12, h - PAD - 12);
         const minText = lo;
         const maxText = hi;
-        const xs = w - PAD - est(maxText, tg9.set.size) - 4 - 5 * 12;
-        if (xs - 4 - est(minText, tg9.set.size) >= PAD) {
-            titleBefore(p, lk, title, PAD, ly + 5, xs - 4 - est(minText, tg9.set.size) - 14, tg9);
+        const wide = est(minText, tg9.set.size) + est(maxText, tg9.set.size) + 68;
+        const right = Math.min(Math.max(x0 + weeks * c - gap, PAD + wide), w - PAD);
+        const xs = right - est(maxText, tg9.set.size) - 4 - 5 * 12;
+        const from = xs - 4 - est(minText, tg9.set.size);
+        const start = p.length;
+        if (from >= PAD) {
+            const head = titleBefore(p, lk, title, PAD, ly + 5, from - 14, tg9);
             if (!flat) {
                 p.push(dressed(text(xs - 4, ly + 5, minText, tg9.set.size, lk.text, "end"), tg9));
             }
             for (let k = flat ? 4 : 0; k < 5; k++) {
-                p.push(inked(tile(lk, xs + k * 12, ly, 10, 10, lerpColor(low, high, k / 4), 2, false), "size", k / 4));
+                p.push(inked(tile(lk, xs + k * 12, ly, 10, 10, shade(lk, low, high, k / 4), 2, false), "size", k / 4));
             }
             p.push(dressed(text(xs + 5 * 12 + 2, ly + 5, maxText, tg9.set.size, lk.text, "start"), tg9));
+            rowAlong(p, start, lk, x0, head, from);
         }
     }
     return out;

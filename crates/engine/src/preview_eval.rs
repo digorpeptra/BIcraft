@@ -1968,8 +1968,12 @@ struct Engine<'c, 'a> {
     group_a_cell: bool,
     /// The columns that the list asked for shows and reads nowhere else (`preview_eval_shownrows.rs`).
     listed: BTreeSet<ColId>,
+    /// What orders that list first, a column of the same table.
+    listed_by: Option<ColId>,
     /// Those it read so, and how many times (`preview_eval_batch_asread.rs`).
     served: Vec<(ColId, usize)>,
+    /// The keys of relationships with tables that the question does not name.
+    unled: HashSet<ColId>,
     /// The different filters met on the rows of each small table, and on each column of many codes
     /// (content hashes, at most [`storage::ROW_FILTERS`]): once they are more, a grouped scan by the
     /// table's key or the column serves them all ([`Engine::many_filters`]).
@@ -2454,7 +2458,9 @@ impl<'c, 'a> Engine<'c, 'a> {
             alone: false,
             group_a_cell: false,
             listed: BTreeSet::new(),
+            listed_by: None,
             served: Vec::new(),
+            unled: HashSet::new(),
             row_filters: HashMap::new(),
             tuple_rows: Vec::new(),
             searched: HashMap::new(),
@@ -2770,7 +2776,11 @@ impl<'c, 'a> Engine<'c, 'a> {
     fn waiting(&mut self, t: TabId) -> Option<&super::store::LiteralTable> {
         // (the rows an import read are the table's from the first question on)
         let name = &self.tabs.get(t)?.name;
-        if self.ctx.s.read_rows.hold_more_than(0, name) {
+        let fetched = &self.ctx.s.read_rows.fetched;
+        let held = |name| {
+            super::store::model_table(self.ctx.model, name).is_some_and(|t| fetched.has(self.ctx.model, t))
+        };
+        if self.ctx.s.read_rows.hold_more_than(0, name) || (!fetched.is_empty() && held(name)) {
             self.rows(t).ok()?;
         }
         let (_, table) = self.ctx.st.literal.get(&self.tabs.get(t)?.lower)?;
@@ -3995,6 +4005,10 @@ impl<'c, 'a> Engine<'c, 'a> {
                     }
                 }
                 if lineage.len() == 1 {
+                    // (a few values looked for in a column that nobody numbered yet)
+                    if let Some(f) = self.among_as_read(first, rows.iter().filter_map(|r| r.first()))? {
+                        return Ok(vec![f]);
+                    }
                     let mut codes = Vec::with_capacity(rows.len());
                     let texts = rows.iter().filter_map(|r| match r.first() {
                         Some(V::Text(text)) => Some(text),
@@ -7652,10 +7666,19 @@ fn val_v(v: &Val) -> V {
     }
 }
 
-/// How the texts of a filter's operand match the ones the filter lists: as its column stores
-/// texts (an imported column against a constant, [`same_value`]), or by `=` for `None` (a
-/// measure's value, a DirectQuery column).
+/// How the texts of a filter's operand match the filter's: as its column stores texts (an imported
+/// column against a constant, [`same_value`]), or by `=` for `None` (a measure's value).
 pub(super) type Texts = Option<bicraft_vertipaq::system::TextStorage>;
+
+/// [`Texts`] by the form of the condition.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Matched {
+    /// Those a list holds. A filter's are members of the column (groups a visual has, items picked): two that the column
+    /// keeps apart are two in the list, whichever way its table is read.
+    pub(super) listed: Texts,
+    /// The one a comparison has.
+    pub(super) compared: Texts,
+}
 
 /// What tells most texts apart from the ones a filter lists without their keys: a culture's keys
 /// cost more than the rest of a filter over a column of millions of texts.
@@ -7744,7 +7767,7 @@ impl CCond {
     pub(super) fn compile(
         c: &Cond,
         pos: &dyn Fn(&Operand) -> Option<usize>,
-        texts: &dyn Fn(&Operand) -> Texts,
+        texts: &dyn Fn(&Operand) -> Matched,
         lang: TextOrder,
     ) -> Option<CCond> {
         let both = |a: &Cond, b: &Cond| {
@@ -7756,7 +7779,11 @@ impl CCond {
         Some(match c {
             Cond::In { exprs, rows } => {
                 let at = exprs.iter().map(pos).collect::<Option<Vec<_>>>()?;
-                let texts = exprs.iter().map(texts).reduce(Option::and).flatten();
+                let texts = exprs
+                    .iter()
+                    .map(|o| texts(o).listed)
+                    .reduce(Option::and)
+                    .flatten();
                 let rows: Vec<Vec<V>> = rows.iter().map(|r| r.iter().map(val_v).collect()).collect();
                 let near = match texts {
                     Some(_) => (0..at.len())
@@ -7777,7 +7804,7 @@ impl CCond {
                     op: *op,
                     near: Near::to(std::iter::once(&right)),
                     right,
-                    texts: texts(left),
+                    texts: texts(left).compared,
                     lang,
                 }
             }
@@ -7865,7 +7892,7 @@ fn text_key(v: &V, texts: &Texts) -> Option<Key> {
     }
 }
 
-/// How the texts of the model column `c` of table `t` match a filter's ([`Texts`]).
+/// How the texts of a column of table `t` match a constant ([`Texts`]): by `=` where the table is DirectQuery.
 pub(super) fn column_texts(model: &SemanticModel, t: &str) -> Texts {
     let direct = model
         .tables
@@ -8167,8 +8194,11 @@ impl Engine<'_, '_> {
         let t = self.col_table(first)?;
         let model = self.model;
         let texts = |o: &Operand| match o {
-            Operand::Col { table, .. } => column_texts(model, table),
-            _ => None,
+            Operand::Col { table, .. } => Matched {
+                listed: Some(crate::datasrc::relationship_keys(model)),
+                compared: column_texts(model, table),
+            },
+            _ => Matched::default(),
         };
         let Some(cc) = CCond::compile(c, &|o| ops.iter().position(|x| *x == o), &texts, self.lang) else {
             return internal();
@@ -9684,6 +9714,8 @@ mod sets;
 #[path = "preview_eval_manyrows.rs"]
 mod manyrows;
 
+#[path = "preview_eval_rel_texts.rs"]
+mod rel_texts;
 #[path = "preview_eval_rels.rs"]
 pub(super) mod rels;
 

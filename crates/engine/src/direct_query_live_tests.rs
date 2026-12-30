@@ -174,7 +174,7 @@ impl Server {
 }
 
 fn servers() -> Vec<Server> {
-    let var = |name: &str| std::env::var(name).ok();
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let schema = var("BICRAFT_DQ_TEST_SCHEMA").unwrap_or_else(|| "star".into());
     let item = format!("Source{{[Schema=\"{schema}\", Item=\"{{t}}\"]}}[Data]");
     let mut out = Vec::new();
@@ -1417,3 +1417,6 @@ fn live_filters_on_values_and_two_facts_are_those_of_the_data_imported() {
         }
     }
 }
+
+#[path = "direct_query_visuals_tests.rs"]
+mod visuals_tests;

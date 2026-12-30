@@ -185,6 +185,8 @@ const MUTATING: &[&str] = &[
     "view.set_direct_query",
     // this user's own setting and files, which a server refuses to all
     "view.kept",
+    // macros: an editor's edits, and files the workspace's editors share
+    "macro.record", "macro.stop", "macro.list", "macro.get", "macro.check", "macro.run", "macro.save", "macro.edit", "macro.remove",
 ];
 
 fn expected(id: &str) -> Option<Effect> {
