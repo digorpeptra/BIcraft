@@ -150,7 +150,7 @@ pub(super) fn each<B: Send>(work: &Work<'_, B>, mut take: impl FnMut(Rows<B>) ->
             let started = FileSource::open(work.path)
                 .map_err(|_| Stop::Evaluator)
                 .and_then(|src| {
-                    let started = thread.spawn_scoped(scope, move || shared.run(src));
+                    let started = bicraft_env::threads::let_go_in(scope, thread, move || shared.run(src));
                     started.map_err(|_| {
                         Stop::Failed(Error::LimitExceeded(
                             "a thread to read the Parquet file could not be started".into(),

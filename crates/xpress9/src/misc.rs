@@ -239,6 +239,24 @@ impl BitWriter {
         self.write(u64::from(packed >> HUFFMAN_CODEWORD_LENGTH_BITS), len);
     }
 
+    /// [`BitWriter::write_symbol`] of two symbols; `false`, and nothing written, when they are over 32 bits.
+    #[inline]
+    pub(crate) fn write_two(&mut self, first: u32, second: u32) -> bool {
+        let len = |packed: u32| packed & ((1 << HUFFMAN_CODEWORD_LENGTH_BITS) - 1);
+        let word = |packed: u32| u64::from(packed >> HUFFMAN_CODEWORD_LENGTH_BITS);
+        let both = len(first) + len(second);
+        if both > 32 {
+            return false;
+        }
+        self.write(word(first) | word(second) << len(first), both);
+        true
+    }
+
+    /// Makes room for `bytes` more.
+    pub(crate) fn reserve(&mut self, bytes: usize) {
+        self.out.reserve(bytes);
+    }
+
     /// Total number of bits written so far.
     #[inline]
     pub(crate) fn bit_position(&self) -> u64 {

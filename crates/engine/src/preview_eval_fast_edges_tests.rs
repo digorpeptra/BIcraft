@@ -983,6 +983,7 @@ fn no_edge_reads_the_facts_once_per_cell() {
 /// member and blanks.
 #[test]
 fn ranks_under_each_member_of_another_column_are_read_off_one_scan() {
+    let _evaluator = crate::preview::by_evaluator();
     let read = || super::storage::families::FAMILIES.with(std::cell::Cell::get);
     for name in ["base", "blanks", "missing", "doubles"] {
         let mut sh = shape(name, 1_000);
@@ -1139,10 +1140,12 @@ fn a_grouping_past_any_crossing_lists_what_the_facts_hold() {
 /// its columns: its rows are never built, and those kept are the general evaluator's, ties too.
 #[test]
 fn details_of_the_facts_are_listed_from_their_codes() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut sh = shape("missing", 2_000);
     (sh.products, sh.customers, sh.stores) = (60, 90, 7);
     let mut s = retail(&sh);
-    let tops = || GROUPING_TOPS.with(std::cell::Cell::get);
+    // (by the groups' codes, or by the first rows of the facts alone)
+    let tops = || GROUPING_TOPS.with(std::cell::Cell::get) + super::storage::rowlist::rowlist_hits();
     let of = |n: usize, by: &str, keys: &str| format!("EVALUATE TOPN({n}, SUMMARIZE(Sales, {by}), {keys})");
     let with = |rows: &str, keys: &str| {
         format!(

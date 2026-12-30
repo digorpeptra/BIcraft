@@ -1,0 +1,24 @@
+Synthetic models and questions, ours (2026-12-28). The models and the questions are ours. Of Power BI Desktop, desktop.json
+alone has something: the values it answered to questions we wrote, asked as a black box.
+
+shop.bim: a shop as DATATABLE calculated tables (Kind, Good, Town, Cal, Sales, Loose): a sale without a good or a town, one
+whose good is not listed, one after the calendar, days sent (an inactive relationship), a good without a price.
+both.bim: the same, Sales and Good filtering each other both ways.
+panel.bim: respondents in several panels through a bridge.
+money.bim: amounts beside whole numbers past 2^53, blanks, texts that differ by case, a calculation group.
+share.bim: sales of four towns in three countries over two years, and three calculation groups: shares of a total written in
+several ways, and what goes before (Early) and after (Late) them, a year back or plus 100.
+
+questions.json: for each model, questions in our own words and on our own data. `says` is the public page of Microsoft's DAX
+reference whose rule or example settles the answer, or the stored verdict that does (`crates/dax/tests/oracle/signatures.json`),
+or the gap that holds the question. `rows` are worked out from the data by a small program apart from BIcraft, `error` is a part
+of our own message. `only_by_blocks`: the evaluator that leaves in 0.16.0 answers otherwise, told in the gap named.
+No text or data of the pages is copied. Asked by `what_is_documented_is_answered_so_in_every_way`
+(crates/engine/src/preview_eval_batch_documented_tests.rs).
+
+asked.bim: small tables, each made for one doubt about what Power BI answers, as the maintainers' session asked them
+(xtask/src/desktop_session/model.rs, without the tables of the questions on numbers); a role, `Reader`.
+desktop.json: questions of docs/desktop-session.md on filters, windows, blank members and roles, with what Power BI Desktop
+2.161.851.0 answered on 2026-12-28 (`rows`), or `error` where it refused, then a part of our own message; `columns`: the names
+of the columns, where the answer has no row; `role`: read as that role. Asked by
+`what_desktop_answered_is_answered_so_in_every_way`, same file.

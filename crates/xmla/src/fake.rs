@@ -184,7 +184,7 @@ pub fn start(script: Script) -> std::io::Result<FakeServer> {
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let (script, seen) = (script.clone(), Arc::clone(&s2));
-            std::thread::spawn(move || {
+            let _ = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
                 let _ = serve(conn, &script, &seen);
             });
         }

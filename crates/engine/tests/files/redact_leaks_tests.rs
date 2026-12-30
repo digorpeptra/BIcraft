@@ -380,6 +380,49 @@ fn a_row_deleted_since_the_cache_does_not_come_back() {
     assert!(people(&out).contains("Cleo New"));
 }
 
+/// The copy has the rows the project keeps and reads no source for the others: a table whose file is
+/// there but that no refresh read is written without rows, and named.
+#[test]
+fn no_source_is_read_for_the_copy() {
+    let dir = TempDir::new("redact-leaks-source");
+    let (csv, src, mut s) = project(&dir);
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"data_root": *dir, "tables": ["People"]}),
+    );
+    run(&mut s, "file.save", json!({}));
+    let late = dir.join("late.csv");
+    std::fs::write(&late, "Name,Born\nDora Unread,1904\n").unwrap();
+    let model = src.with_file_name("Shop.SemanticModel");
+    let tables = model.join("definition/tables");
+    let text = std::fs::read_to_string(tables.join("People.tmdl")).unwrap();
+    let text: Vec<String> = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("lineageTag"))
+        .map(|l| {
+            l.replace("People", "Late")
+                .replace(&*csv.to_string_lossy(), &late.to_string_lossy())
+        })
+        .collect();
+    std::fs::write(tables.join("Late.tmdl"), text.join("\n")).unwrap();
+    std::fs::remove_file(model.join(".pbi/cache.abf")).unwrap();
+    // it does have a row when it is read
+    let mut own = Session::new();
+    run(&mut own, "file.open", json!({"path": src, "data_root": *dir}));
+    let count = |s: &mut Session| run(s, "table.rows", json!({"table": "Late"}))["total_rows"].clone();
+    assert_eq!(count(&mut own), 1);
+
+    let out = dir.join("red/Red.pbip");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    // asked from the session that has just read it
+    let r = run(&mut own, "file.redact", json!({"path": src, "out": out}));
+    assert_clean(out.parent().unwrap(), &["Dora Unread"]);
+    let notes = r["notes"].to_string();
+    assert!(notes.contains("without rows") && notes.contains("Late"), "{r}");
+    assert!(people(&out).contains("Anna Gone"));
+}
+
 /// What is no file of the project stays behind, and is named; so does a script beside the model.
 #[test]
 fn older_versions_beside_the_files_are_left_out() {

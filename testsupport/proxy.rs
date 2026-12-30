@@ -23,7 +23,9 @@ impl Proxy {
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
                 let (log, sign_in) = (Arc::clone(&log), sign_in.clone());
-                std::thread::spawn(move || serve(client, sign_in.as_deref(), &log));
+                let _ = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
+                    serve(client, sign_in.as_deref(), &log)
+                });
             }
         });
         Proxy { addr, seen }

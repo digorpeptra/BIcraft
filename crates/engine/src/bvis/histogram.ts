@@ -2,9 +2,10 @@
 // crates/render/src/bvis_histogram.rs.
 "use strict";
 
-import { Prim, domain, dressed, fmtAuto, localNum, shownOr, unitText } from "./spec";
-import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, gutterExtra, langIn, linesOf, namesOf, num, optColor, optFlag, optInt, optNum, outlined, path, plotBack, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, xAxis, yGrid, yLabels } from "./common";
+import { Prim, domain, dressed, est, fmtAuto, localNum, shownOr, unitText } from "./spec";
+import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, gutterExtra, langIn, linesOf, namesOf, num, optColor, optFlag, optInt, optNum, outlined, path, plotBack, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, xAxis, yGrid, yLabels } from "./common";
 import { cut, nothing } from "./runtime/cuts";
+import { Taken, every } from "./runtime/room";
 import { bar, color, lookOf, minimal, mix, pushCard, valueLabel } from "./runtime/style";
 import { word } from "./runtime/strings";
 
@@ -170,8 +171,8 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const yd = axisDomain(ax, heights.concat(curve), true);
     const most = Math.max(Math.abs(yd.lo), Math.abs(yd.hi));
     // the axis titles: the values' name below, what the bars measure at the left
-    const xt = titleOf(o, "xTitle", "x", k, namesOf(d, ["values"]), ax.title);
-    const yt = titleOf(o, "yTitle", "y", k, heightName(d, dens, cumulative, lang), false);
+    const xt = titleWithin(titleOf(o, "xTitle", "x", k, namesOf(d, ["values"]), ax.title), h);
+    const yt = titleWithin(titleOf(o, "yTitle", "y", k, heightName(d, dens, cumulative, lang), false), h);
     const left = PAD + yt.h + 36 + gutterExtra(k, ty, yd, lang);
     const right = w - PAD;
     const top = PAD + 6;
@@ -184,6 +185,17 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     if (ax.gridlines) {
         yGrid(prims, ln, yd, left, right, top, bottom);
     }
+    // the bars' labels, every other one where a bar is narrower than its label
+    const label = (c: number) => unitText(tl, c, most, lang, localNum(fmtAuto(c), lang));
+    const widest = heights.reduce((a, c) => (labels && c > 0 ? Math.max(a, est(label(c), tl.set.size)) : a), 0);
+    const step = every(n, (right - left) / n, widest + (k.pills ? 12 : 2));
+    const across = (j: number) => [scale(xd, left, right, b.start + b.size * j), scale(xd, left, right, b.start + b.size * (j + 1))];
+    const taken = new Taken(w);
+    heights.forEach((c, j) => {
+        if (c > 0) {
+            taken.bar(across(j)[0], across(j)[1], scale(yd, bottom, top, c), bottom);
+        }
+    });
     for (let j = 0; j < n; j++) {
         const c = heights[j];
         if (out) {
@@ -196,8 +208,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         if (c <= 0) {
             continue;
         }
-        const x0 = scale(xd, left, right, b.start + b.size * j);
-        const x1 = scale(xd, left, right, b.start + b.size * (j + 1));
+        const [x0, x1] = across(j);
         const bw = x1 - x0;
         // a surface gap between touching bars: 2 px in the modern looks when they are wide
         const gap = !minimal(k) && bw > 6 ? 2 : bw > 3 ? 1 : 0;
@@ -206,8 +217,11 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
             out.hits.push({ unit: j, prim: prims.length });
         }
         prims.push(outlined(bar(k, x0 + gap / 2, y, bw - gap, bottom - y, fill, "b"), o, k));
-        if (labels) {
-            const t = valueLabel(prims, k, (x0 + x1) / 2, y, unitText(tl, c, most, lang, localNum(fmtAuto(c), lang)), "n", 7, tl.set.size);
+        const half = est(label(c), tl.set.size) / 2 + (k.pills ? 5 : 0);
+        const mid = (x0 + x1) / 2;
+        const place = [mid - half, y - 2 - (tl.set.size + (k.pills ? 6 : 0)), mid + half, y - 2];
+        if (labels && j % step === 0 && place[0] >= left - 3 && place[2] <= w && taken.place(place, false)) {
+            const t = valueLabel(prims, k, (x0 + x1) / 2, y, label(c), "n", 7, tl.set.size);
             prims[t] = dressed(prims[t], tl);
             if (out) {
                 out.hits.push({ unit: j, prim: t });

@@ -15,6 +15,10 @@ import { cultureOf, word } from "./runtime/strings";
 
 /** Most years drawn (the latest ones). */
 export const MAX_YEARS = 4;
+/** A week's width when a visual has no room for every week with a value. */
+const LEGIBLE = 6;
+/** The least height of a visual whose scale has a row of its own. */
+const SCALED = 96;
 
 /** The months' short names, and Monday's, Wednesday's and Friday's. */
 function namesIn(lang: string): { months: string[]; wds: string[] } {
@@ -80,6 +84,8 @@ interface Grid {
     sundayFirst: boolean;
     /** The first month of the year (1: calendar years). */
     fiscal: number;
+    /** The room left of the days (0: the years head their row). */
+    gutter: number;
     showLegend: boolean;
     /** The legend's place: above the days (`Top`), under them, or at a side, and its title. */
     place: string;
@@ -164,10 +170,7 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     const tg = textOpts(g.text, "legend", tick, lk.text);
     const showX = shownOr(tx, true);
     const { months, wds } = namesIn(lang);
-    let gutter = est(yearLabel(g.lastYear, g.fiscal, lang), lk.name) + 10;
-    for (const s of showX ? wds : []) {
-        gutter = Math.max(gutter, est(s, tx.set.size - 1) + 10);
-    }
+    const gutter = g.gutter;
     const hdr = tick + 10;
     const yearGap = 12;
     // the scale at the left or right takes its column from the days
@@ -177,7 +180,7 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     const flat = g.vmax <= g.vmin;
     const side = g.showLegend ? scaleWidth(g.place, g.title, lo, hi, tg.set.size, 12 + 3, w, h) : 0;
     w -= side;
-    const rowed = g.showLegend && side === 0;
+    const rowed = g.showLegend && side === 0 && h >= SCALED;
     const legendTop = g.place !== "Bottom";
     const legendH = rowed ? 30 : 0;
     const aw = w - 2 * PAD - gutter;
@@ -208,7 +211,10 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
         const ty = top + hdr;
         const [z0, z1] = span(y);
         const start = z0 - row(z0);
-        p.push(textW(x0 - 8, top + hdr / 2, yearLabel(y, g.fiscal, lang), lk.name, lk.label, "end", 0, 600));
+        const title = yearLabel(y, g.fiscal, lang);
+        // without room at the left the year heads its row, over the first months
+        let end = gutter > 0 ? -Infinity : x0 + est(title, lk.name) + 6;
+        p.push(textW(gutter > 0 ? x0 - 8 : x0, top + hdr / 2, title, lk.name, lk.label, gutter > 0 ? "end" : "start", 0, 600));
         for (const mon of monthsOf(y, g.fiscal)) {
             const label = months[mon[2]];
             const m0 = mon[0];
@@ -217,8 +223,11 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
                 continue;
             }
             const col = Math.floor((Math.max(m0, z0) - start) / 7);
-            if (showX && cw * 4 >= est(label, tx.set.size)) {
-                p.push(dressed(text(x0 + col * cw, top + hdr / 2, label, tx.set.size, lk.text, "start"), tx));
+            const mx = x0 + col * cw;
+            const wide = est(label, tx.set.size);
+            if (showX && mx >= end && mx + wide <= full - 2) {
+                end = mx + wide + 4;
+                p.push(dressed(text(mx, top + hdr / 2, label, tx.set.size, lk.text, "start"), tx));
             }
             if (m0 > z0 && m >= 8) {
                 // the line between the month before and this one, along the gaps (cells of 8 px or more)
@@ -233,7 +242,7 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
                 }
             }
         }
-        if (ch >= 9 && showX) {
+        if (ch >= 9 && showX && gutter > 0) {
             for (let k = 0; k < 3; k++) {
                 const r = 2 * k + (g.sundayFirst ? 1 : 0);
                 p.push(dressed(text(x0 - 8, ty + r * ch + (ch - gap) / 2, wds[k], tx.set.size - 1, lk.text, "end"), tx));
@@ -297,6 +306,49 @@ function scaleAside(out: Out, lk: Look, place: string, wide: number, title: stri
     beside(out, place, wide);
 }
 
+/** The weeks a calendar draws: its first year and first day, its last day, and the room at the left for the years and the weekdays (0: the years head their row); `cut`: whether days with a value are left out before `firstDay`. */
+interface Weeks {
+    firstYear: number;
+    firstDay: number;
+    lastDay: number;
+    gutter: number;
+    cut: boolean;
+}
+
+/** `g`, or fewer weeks when `room` pixels do not hold them, each at least `least` wide: the room at the left goes first, then the years but the last, then its weeks without a value, then the earliest ones. */
+function fitWeeks(g: Weeks, lastYear: number, fiscal: number, days: Map<number, number[]>, row: (z: number) => number, room: number, least: number): Weeks {
+    const weeks = (a: number, b: number) => Math.floor((b - (a - row(a))) / 7) + 1;
+    let n = 1;
+    for (let y = g.firstYear; y <= lastYear; y++) {
+        n = Math.max(n, weeks(Math.max(yearStart(y, fiscal), g.firstDay), Math.min(yearStart(y + 1, fiscal) - 1, g.lastDay)));
+    }
+    const holds = (n: number, gutter: number) => (room - gutter) / n >= least;
+    if (holds(n, g.gutter)) {
+        return g;
+    }
+    if (holds(n, 0)) {
+        return Object.assign({}, g, { gutter: 0 });
+    }
+    const from = yearStart(lastYear, fiscal);
+    let a = Infinity;
+    let b = -Infinity;
+    days.forEach((d, z) => {
+        if (z >= from) {
+            a = Math.min(a, z);
+            b = Math.max(b, z);
+        }
+    });
+    a -= row(a);
+    b += 6 - row(b);
+    const gutter = holds(weeks(a, b), g.gutter) ? g.gutter : 0;
+    if (holds(weeks(a, b), gutter)) {
+        return { firstYear: lastYear, firstDay: Math.max(a, from), lastDay: b, gutter, cut: false };
+    }
+    // the last weeks, wide enough to be read
+    const most = Math.min(Math.max(Math.floor(room / LEGIBLE), 1), 60);
+    return { firstYear: lastYear, firstDay: Math.max(b + 1 - 7 * most, from), lastDay: b, gutter: 0, cut: true };
+}
+
 /** Lays out `{rows: [[date, value]], options, lang}` in a `w`×`h` visual. */
 export function layoutCalendar(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
@@ -310,7 +362,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const tx9 = textOpts(text9, "x", 9, lk.text);
     const tg9 = textOpts(text9, "legend", 9, lk.text);
     const showX9 = shownOr(tx9, true);
-    const place = legendPlace(input, "Bottom");
+    const place = legendPlace(input, "Bottom", w, Infinity);
     const title = legendTitle(input, 1);
     const legendTop = place !== "Bottom";
     const monthsOnly = optBool(o, "monthsOnly", false);
@@ -365,13 +417,8 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     });
     // the last years, as many as the height gives a day three pixels in
     const tall = minimal(lk) ? 36 : 50;
-    const fits = Math.min(Math.max(Math.floor((h - 2 * PAD - (showLegend ? 30 : 0)) / tall), 1), 100);
+    const fits = Math.min(Math.max(Math.floor((h - 2 * PAD - (showLegend && h >= SCALED ? 30 : 0)) / tall), 1), 100);
     firstYear = Math.max(firstYear, lastYear - (Math.min(MAX_YEARS, fits) - 1));
-    let left = 0;
-    seen.forEach((y) => {
-        left += y < firstYear ? 1 : 0;
-    });
-    cut(cuts, "Years not drawn: {0}", left);
     const from = yearStart(firstYear, fiscal);
     let vmin = Infinity;
     let vmax = -Infinity;
@@ -400,10 +447,41 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
         firstDay = daysFromCivil(a[0], a[1], 1);
         lastDay = b[1] === 12 ? daysFromCivil(b[0], 12, 31) : daysFromCivil(b[0], b[1] + 1, 1) - 1;
     }
+    // a fiscal year's longer heading widens the gutter when it needs to
+    const { months, wds } = namesIn(lang);
+    let gutter = fiscal > 1 ? Math.max(30, est(yearLabel(lastYear, fiscal, lang), 11) + 4) : 30;
+    if (!minimal(lk)) {
+        const tx = textOpts(text9, "x", lk.tick, lk.text);
+        gutter = est(yearLabel(lastYear, fiscal, lang), lk.name) + 10;
+        for (const s of shownOr(tx, true) ? wds : []) {
+            gutter = Math.max(gutter, est(s, tx.set.size - 1) + 10);
+        }
+    }
+    // the scale at the left or right takes its column from the days
+    const lo = localNum(fmtAuto(vmin), lang);
+    const hi = localNum(fmtAuto(vmax), lang);
+    const flat = vmax <= vmin;
+    const scaled = minimal(lk) ? tg9 : textOpts(text9, "legend", lk.tick, lk.text);
+    const side = showLegend ? scaleWidth(place, title, lo, hi, scaled.set.size, minimal(lk) ? 12 : 15, w, h) : 0;
+    const kept = fitWeeks({ firstYear, firstDay, lastDay, gutter, cut: false }, lastYear, fiscal, days, row, w - side - 2 * PAD, minimal(lk) ? 2 : 3);
+    firstYear = kept.firstYear;
+    firstDay = kept.firstDay;
+    lastDay = kept.lastDay;
+    gutter = kept.gutter;
+    let left = 0;
+    if (kept.cut) {
+        days.forEach((d, z) => {
+            left += z < firstDay && z >= from ? 1 : 0;
+        });
+        cut(cuts, "Days not drawn: {0}", left);
+    }
+    left = 0;
+    seen.forEach((y) => {
+        left += y < firstYear ? 1 : 0;
+    });
+    cut(cuts, "Years not drawn: {0}", left);
     const span = (y: number) => [Math.max(yearStart(y, fiscal), firstDay), Math.min(yearStart(y + 1, fiscal) - 1, lastDay)];
     const years = lastYear - firstYear + 1;
-    // a fiscal year's longer heading widens the gutter when it needs to
-    const gutter = fiscal > 1 ? Math.max(30, est(yearLabel(lastYear, fiscal, lang), 11) + 4) : 30;
     let weeks = 0;
     for (let y = firstYear; y <= lastYear; y++) {
         const [z0, z1] = span(y);
@@ -412,16 +490,11 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     }
     if (!minimal(lk)) {
         // Modern and Bold: the cells fill the visual (calendar.rs `modern`)
-        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, fiscal, showLegend, place, title, vmin, vmax, low, high, empty, edge: optColor(o, "monthEdge", lk.axis), parts, values, text: text9 };
+        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, fiscal, gutter, showLegend, place, title, vmin, vmax, low, high, empty, edge: optColor(o, "monthEdge", lk.axis), parts, values, text: text9 };
         modern(out, lk, g, days, row, span, lang, w, h);
         return out;
     }
-    // the scale at the left or right takes its column from the days
-    const lo = localNum(fmtAuto(vmin), lang);
-    const hi = localNum(fmtAuto(vmax), lang);
-    const flat = vmax <= vmin;
-    const side = showLegend ? scaleWidth(place, title, lo, hi, tg9.set.size, 10 + 2, w, h) : 0;
-    const rowed = showLegend && side === 0;
+    const rowed = showLegend && side === 0 && h >= SCALED;
     const legendH = rowed ? 18 : 0;
     const block = (h - 2 * PAD - legendH) / years;
     const c = Math.min(24, (w - side - 2 * PAD - gutter) / weeks, (block - 22) / 7);
@@ -436,22 +509,25 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     if (side > 0) {
         scaleAside(out, lk, place, side, title, lo, hi, low, high, tg9, 10, 2, w, flat);
     }
-    const { months, wds } = namesIn(lang);
     for (let y = firstYear; y <= lastYear; y++) {
         const top = PAD + (legendTop ? legendH : 0) + (y - firstYear) * (14 + 7 * c + 8);
         const [z0, z1] = span(y);
         const start = z0 - row(z0);
-        p.push(text(PAD, top + 6, yearLabel(y, fiscal, lang), 11, lk.label, "start"));
+        const head = yearLabel(y, fiscal, lang);
+        let end = PAD + est(head, 11) + 4;
+        p.push(text(PAD, top + 6, head, 11, lk.label, "start"));
         for (const mon of monthsOf(y, fiscal)) {
             const label = months[mon[2]];
             const m0 = mon[0];
             const m1 = mon[1];
-            if (showX9 && c * 4 >= est(label, tx9.set.size) && m1 >= z0 && m0 <= z1) {
-                const col = Math.floor((Math.max(m0, z0) - start) / 7);
-                p.push(dressed(text(x0 + col * c, top + 6, label, tx9.set.size, lk.text, "start"), tx9));
+            const mx = x0 + Math.floor((Math.max(m0, z0) - start) / 7) * c;
+            const wide = est(label, tx9.set.size);
+            if (showX9 && m1 >= z0 && m0 <= z1 && mx >= end && mx + wide <= w - 2) {
+                end = mx + wide + 4;
+                p.push(dressed(text(mx, top + 6, label, tx9.set.size, lk.text, "start"), tx9));
             }
         }
-        if (c >= 7 && showX9) {
+        if (c >= 7 && showX9 && gutter > 0) {
             for (let k = 0; k < 3; k++) {
                 p.push(dressed(text(x0 - 4, top + 14 + (2 * k + (sundayFirst ? 1 : 0)) * c + cs / 2, wds[k], tx9.set.size, lk.text, "end"), tx9));
             }

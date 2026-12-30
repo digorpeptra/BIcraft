@@ -14,9 +14,11 @@
 //! functions ([`super::math`]).
 
 use bicraft_dax::ast::Expr;
+use bicraft_scan::pool;
 
 use super::super::Fail;
 use super::math::{round_half_away, year_frac};
+use super::values::Reads;
 use super::{Engine, Scope, V, arg, bonds, dax_error, need, num, truth, unsupported};
 
 /// Most periods `VDB` goes through one by one.
@@ -164,9 +166,19 @@ fn interest_paid(rate: f64, n: f64, pv: f64, from: f64, to: f64, due: f64) -> f6
     owed * rate / (1.0 + rate * due)
 }
 
-/// `RATE`: Newton's method on the annuity equation, from `guess`; `None` past 20 steps.
+/// `RATE`: Newton's method on the annuity equation, from `guess`, then on the payment that solves it, as Desktop finds the
+/// rate of a usual loan from the default guess (2.161.851.0: `RATE(360, -1000, 100000)` is 0.009689); `None` past 20 steps of
+/// each.
 fn rate(n: f64, pmt: f64, pv: f64, fv_: f64, due: f64, guess: f64) -> Option<f64> {
-    let f = |r: f64| fv(r, n, pmt, pv, due) - fv_;
+    let later = |r: f64| fv(r, n, pmt, pv, due) - fv_;
+    // over many periods and from a rate that is too large, that grows so fast that a step hardly comes nearer; the payment
+    // that the rate asks for grows nearly as the rate does
+    let each = |r: f64| self::pmt(r, n, pv, fv_, due) - pmt;
+    root(later, guess).or_else(|| root(each, guess))
+}
+
+/// Where `f` is zero, from `guess`, in the 20 steps the page gives.
+fn root(f: impl Fn(f64) -> f64, guess: f64) -> Option<f64> {
     let mut r = guess;
     for _ in 0..20 {
         let h = 1e-6 * (1.0 + r.abs());
@@ -439,7 +451,7 @@ fn numbers(a: &Args<'_>, flag: bool) -> Result<f64, Fail> {
 }
 
 /// A cash flow: its day and its amount.
-type Flow = (f64, f64);
+pub(super) type Flow = (f64, f64);
 
 fn present_value(flows: &[Flow], first: f64, rate: f64) -> f64 {
     let year = rate.ln_1p() / 365.0;
@@ -450,8 +462,8 @@ fn present_value(flows: &[Flow], first: f64, rate: f64) -> f64 {
 }
 
 /// The rate at which `flows` are worth nothing: Newton's method from `guess`, then between two
-/// rates on each side of it; `None`: there is none.
-fn internal_rate(flows: &[Flow], first: f64, guess: f64) -> Option<f64> {
+/// rates on each side of it; `None`: there is none. `size`: the amounts added up without their signs.
+fn internal_rate(flows: &[Flow], first: f64, guess: f64, size: f64) -> Option<f64> {
     let f = |r: f64| present_value(flows, first, r);
     let slope = |r: f64| -> f64 {
         flows
@@ -462,7 +474,6 @@ fn internal_rate(flows: &[Flow], first: f64, guess: f64) -> Option<f64> {
             })
             .sum()
     };
-    let size: f64 = flows.iter().map(|(_, paid)| paid.abs()).sum();
     let mut r = guess;
     for _ in 0..100 {
         let next = r - f(r) / slope(r);
@@ -498,95 +509,187 @@ fn internal_rate(flows: &[Flow], first: f64, guess: f64) -> Option<f64> {
     None
 }
 
-impl Engine<'_, '_> {
-    /// A function of [`handles`].
-    pub(super) fn finance(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
-        // (the last argument of VDB and of ACCRINT is a logical value)
-        let logical = match up {
-            "VDB" => Some(6),
-            "ACCRINT" => Some(7),
-            _ => None,
-        };
-        // (the yield of a security of many coupons takes milliseconds)
-        self.tick(0)?;
-        let mut flag = up == "ACCRINT";
-        let mut values = Vec::with_capacity(args.len());
-        for (i, a) in args.iter().enumerate() {
-            values.push(match a {
-                None => None,
-                Some(e) if logical == Some(i) => {
-                    flag = truth(&self.scalar(e, s)?)?;
-                    None
-                }
-                Some(e) => Some(num(&self.scalar(e, s)?)?.unwrap_or(0.0)),
-            });
-        }
-        let a = Args { up, values };
-        if up == "VDB" {
-            self.tick(a.num(4).clamp(0.0, MAX_PERIODS) as usize)?;
-        }
-        let x = if bonds::handles(up) {
-            bonds::security(&a, flag)?
-        } else {
-            numbers(&a, flag)?
-        };
-        if !x.is_finite() {
-            return dax_error(format!("{up}(): the result is not a number"));
-        }
-        Ok(if bonds::gives_a_date(up) {
-            V::Date(x)
-        } else {
-            V::Num(x)
-        })
+/// A function of [`handles`].
+pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
+    r: &mut R,
+    up: &str,
+    args: &[Option<Expr>],
+    s: &Scope,
+) -> Result<V, Fail> {
+    // (the last argument of VDB and of ACCRINT is a logical value)
+    let logical = match up {
+        "VDB" => Some(6),
+        "ACCRINT" => Some(7),
+        _ => None,
+    };
+    // (the yield of a security of many coupons takes milliseconds)
+    r.eng().tick(0)?;
+    let mut flag = up == "ACCRINT";
+    let mut values = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        values.push(match a {
+            None => None,
+            Some(e) if logical == Some(i) => {
+                flag = truth(&r.scalar(e, s)?)?;
+                None
+            }
+            Some(e) => Some(num(&r.scalar(e, s)?)?.unwrap_or(0.0)),
+        });
     }
+    let a = Args { up, values };
+    if up == "VDB" {
+        r.eng().tick(a.num(4).clamp(0.0, MAX_PERIODS) as usize)?;
+    }
+    let x = if bonds::handles(up) {
+        bonds::security(&a, flag)?
+    } else {
+        numbers(&a, flag)?
+    };
+    if !x.is_finite() {
+        return dax_error(format!("{up}(): the result is not a number"));
+    }
+    Ok(if bonds::gives_a_date(up) {
+        V::Date(x)
+    } else {
+        V::Num(x)
+    })
+}
 
+impl Engine<'_, '_> {
     /// `XNPV(table, values, dates, rate)` and `XIRR(table, values, dates [, guess [, alternate]])`.
     pub(super) fn cash_flows(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
         let t = self.table(need(args, 0, up)?, s)?;
         let paid = self.each(&t, need(args, 1, up)?, s)?;
         let days = self.each(&t, need(args, 2, up)?, s)?;
-        let mut flows: Vec<Flow> = Vec::with_capacity(paid.len());
-        for (p, d) in paid.iter().zip(&days) {
-            let Some(day) = num(d)? else {
-                return unsupported(format!("{up}() of a cash flow without a date"));
-            };
-            flows.push((day, num(p)?.unwrap_or(0.0)));
-        }
         let guess = match arg(args, 3) {
-            Some(e) => num(&self.scalar(e, s)?)?.unwrap_or(0.0),
-            None => 0.1,
+            Some(e) => Some(self.scalar(e, s)?),
+            None => None,
         };
-        let mut first = flows.first().copied().unwrap_or((0.0, 0.0));
-        let earliest = flows.iter().map(|(d, _)| *d).fold(first.0, f64::min);
-        if up == "XNPV" {
-            // (the page asks for a positive and a negative cash flow; the engine gave a value without)
-            if earliest < first.0 {
-                return unsupported(
-                    "XNPV() of cash flows whose first row is not the first date: the reference does not \
-                     say from which day they are worth less; sort the table by date",
-                );
-            }
-            let x = present_value(&flows, first.0, guess);
-            return if x.is_finite() {
-                Ok(V::Num(x))
-            } else {
-                dax_error("XNPV(): the result is not a number")
-            };
-        }
-        // (a first payment of 0 has no solution, as the page says; the rate is the same from any day)
-        first.0 = earliest;
-        let signs = flows.iter().any(|(_, p)| *p > 0.0) && flows.iter().any(|(_, p)| *p < 0.0);
-        let found = if signs && first.1 != 0.0 && guess > -1.0 {
-            internal_rate(&flows, first.0, guess)
-        } else {
-            None
-        };
-        match (found, arg(args, 4)) {
-            (Some(r), _) => Ok(V::Num(r)),
+        match (flows_worth(up, &paid, &days, guess.as_ref())?, arg(args, 4)) {
+            (Some(v), _) => Ok(v),
             (None, Some(e)) => self.scalar(e, s),
-            (None, None) => dax_error("XIRR(): no rate makes these cash flows worth 0"),
+            (None, None) => no_rate(),
         }
     }
+}
+
+/// The error of `XIRR` where nothing is given for cash flows that no rate makes worth 0.
+pub(super) fn no_rate<R>() -> Result<R, Fail> {
+    dax_error("XIRR(): no rate makes these cash flows worth 0")
+}
+
+/// `XNPV` (`guess`: the rate) or `XIRR` of the amounts `paid` on the days `days`; `None`: `XIRR` finds no rate.
+pub(super) fn flows_worth(up: &str, paid: &[V], days: &[V], guess: Option<&V>) -> Result<Option<V>, Fail> {
+    let mut flows: Vec<Flow> = Vec::with_capacity(paid.len());
+    for (p, d) in paid.iter().zip(days) {
+        let Some(day) = num(d)? else { return no_day(up) };
+        flows.push((day, num(p)?.unwrap_or(0.0)));
+    }
+    worth(up, &flows, guess)
+}
+
+/// What the two functions say of an amount without a day.
+pub(super) fn no_day<R>(up: &str) -> Result<R, Fail> {
+    unsupported(format!("{up}() of a cash flow without a date"))
+}
+
+/// Flows past which those of one day are added up first, and flows of a task.
+const MANY: usize = crate::preview::limit(1 << 12, 8);
+const FLOWS: usize = 1 << 16;
+/// Most days between the first and the last where they are added up by day.
+const DAYS: usize = 1 << 17;
+
+/// `flows` with those of one day added up, in the order of the days, when they are many over few whole days. The sums do not
+/// depend on the threads.
+fn by_day(flows: &[Flow]) -> Option<Vec<Flow>> {
+    if flows.len() < MANY {
+        return None;
+    }
+    let tasks = flows.len().div_ceil(FLOWS);
+    let all = |t: usize| {
+        let from = t.saturating_mul(FLOWS);
+        flows
+            .get(from..from.saturating_add(FLOWS).min(flows.len()))
+            .unwrap_or(&[])
+    };
+    let ends = |t: usize| {
+        let days = all(t).iter().map(|(d, _)| *d);
+        days.fold((f64::INFINITY, f64::NEG_INFINITY, true), |(a, b, whole), d| {
+            (a.min(d), b.max(d), whole && d.fract() == 0.0)
+        })
+    };
+    let read = pool::map(tasks, ends).unwrap_or_else(|| (0..tasks).map(ends).collect());
+    let both = |a: (f64, f64, bool), b: (f64, f64, bool)| (a.0.min(b.0), a.1.max(b.1), a.2 && b.2);
+    let (least, most, whole) = read.into_iter().reduce(both)?;
+    let span = most - least;
+    if !whole || !(0.0..DAYS as f64).contains(&span) || span as usize >= flows.len() {
+        return None;
+    }
+    let count = (span as usize).saturating_add(1);
+    let added = |t: usize| {
+        let mut sums = vec![(0.0f64, 0.0f64, false); count];
+        for (d, paid) in all(t) {
+            if let Some((sum, lost, met)) = sums.get_mut((d - least) as usize) {
+                bicraft_scan::neumaier(sum, lost, *paid);
+                *met = true;
+            }
+        }
+        sums
+    };
+    // (a few tasks at a time: each has a sum for every day)
+    let mut sums = vec![(0.0f64, 0.0f64, false); count];
+    for first in (0..tasks).step_by(16) {
+        let n = tasks.saturating_sub(first).min(16);
+        let part = |i: usize| added(first.saturating_add(i));
+        for own in pool::map(n, part).unwrap_or_else(|| (0..n).map(part).collect()) {
+            for ((sum, lost, met), (s, l, m)) in sums.iter_mut().zip(own).filter(|(_, (_, _, m))| *m) {
+                bicraft_scan::neumaier(sum, lost, s);
+                *lost += l;
+                *met |= m;
+            }
+        }
+    }
+    let days = sums.into_iter().enumerate().filter(|(_, (_, _, met))| *met);
+    Some(
+        days.map(|(i, (sum, lost, _))| (least + i as f64, sum + lost))
+            .collect(),
+    )
+}
+
+/// [`flows_worth`] of numbers, the rows in their order.
+pub(super) fn worth(up: &str, flows: &[Flow], guess: Option<&V>) -> Result<Option<V>, Fail> {
+    let guess = match guess {
+        Some(v) => num(v)?.unwrap_or(0.0),
+        None => 0.1,
+    };
+    let mut first = flows.first().copied().unwrap_or((0.0, 0.0));
+    let earliest = flows.iter().map(|(d, _)| *d).fold(first.0, f64::min);
+    if up == "XNPV" {
+        // (the page asks for a positive and a negative cash flow; the engine gave a value without)
+        if earliest < first.0 {
+            return unsupported(
+                "XNPV() of cash flows whose first row is not the first date: the reference does not \
+                     say from which day they are worth less; sort the table by date",
+            );
+        }
+        let added = by_day(flows);
+        let x = present_value(added.as_deref().unwrap_or(flows), first.0, guess);
+        return if x.is_finite() {
+            Ok(Some(V::Num(x)))
+        } else {
+            dax_error("XNPV(): the result is not a number")
+        };
+    }
+    // (a first payment of 0 has no solution, as the page says; the rate is the same from any day)
+    first.0 = earliest;
+    let signs = flows.iter().any(|(_, p)| *p > 0.0) && flows.iter().any(|(_, p)| *p < 0.0);
+    if !(signs && first.1 != 0.0 && guess > -1.0) {
+        return Ok(None);
+    }
+    let size: f64 = flows.iter().map(|(_, paid)| paid.abs()).sum();
+    let added = by_day(flows);
+    let rate = internal_rate(added.as_deref().unwrap_or(flows), first.0, guess, size);
+    Ok(rate.map(V::Num))
 }
 
 #[cfg(test)]

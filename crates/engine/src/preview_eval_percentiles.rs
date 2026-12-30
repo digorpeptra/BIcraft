@@ -64,6 +64,15 @@ impl Nth {
         Some(Nth::between(a, b, part))
     }
 
+    /// The percentile of `xs`, in any order, found without sorting them; `None`: out of range.
+    pub(super) fn among(self, xs: &mut [f64]) -> Option<f64> {
+        let (row, part) = self.place(xs.len() as u64)?;
+        let i = usize::try_from(row).ok().filter(|i| *i < xs.len())?;
+        let (_, a, after) = xs.select_nth_unstable_by(i, |a, b| super::number_order(*a, *b));
+        let next = after.iter().copied().min_by(|a, b| super::number_order(*a, *b));
+        Some(Nth::between(*a, next.unwrap_or(*a), part))
+    }
+
     pub(super) fn out_of_range<T>(self) -> Result<T, Fail> {
         dax_error(format!("{}(): the percentile is out of range", self.function()))
     }

@@ -526,7 +526,7 @@ fn expressions_without_end_end() {
         r#"SUMX(GENERATESERIES(1, 100000), PATHCONTAINS(REPT("a|", 400000), "b") * 1)"#,
         r#"COUNTROWS(FILTER(SELECTCOLUMNS(GENERATESERIES(1, 100000), "t", REPT("a", 1000000) & [Value]), LEN([t]) > 1))"#,
         r#"VAR a = REPT("a", 1000000) VAR b = a & a & a & a VAR c = b & b & b & b VAR d = c & c & c & c VAR e = d & d & d & d VAR g = e & e & e & e VAR h = g & g & g & g RETURN LEN(h & h & h & h)"#,
-        "SUMX(GENERATESERIES(1, 100000), SUMX(GENERATESERIES(1, 100000), [Value]))",
+        "SUMX(GENERATESERIES(1, 100000), SUMX(GENERATESERIES(1, 100000), [Value] * RAND()))",
     ] {
         within(dax, 20, &|| {
             call(

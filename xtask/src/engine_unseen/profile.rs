@@ -101,6 +101,7 @@ fn columns(s: &mut Mcp) -> Result<Vec<Column>, String> {
                 samples,
                 piece,
                 blanks: blanks > 0,
+                unique: false,
             },
             kind: kind.into(),
         });
@@ -187,11 +188,14 @@ fn view(fact: &str, columns: &[Column], links: &[Value], rows: &BTreeMap<&str, u
                 (true, true) => v.nums.push(Num {
                     column: field.name.clone(),
                     measure: None,
+                    // (not looked at: the added forms are not asked of a file somebody made)
+                    real: false,
                     middle: field
                         .samples
                         .get(field.samples.len() / 2)
                         .cloned()
                         .unwrap_or_default(),
+                    high: field.samples.last().cloned().unwrap_or_default(),
                 }),
                 (true, false) => v.prices.push(field.name),
                 // more than half the rows have a value of their own

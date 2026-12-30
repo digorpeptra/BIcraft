@@ -69,12 +69,18 @@ export function sideLegend(out: any[], k: Look, place: string, wide: number, tit
     const x = sideLeft(place, wide, w);
     const tall = Math.max(size, 10);
     let y = sideTitle(out, k, title, x, wide, size, dress);
-    for (let i = 0; i < names.length && y + tall <= h - PAD; i++) {
+    // as many rows as the height holds, the last one how many are left out when some are
+    const rows = Math.max(Math.floor((h - PAD - y + 6) / (tall + 6)), 0);
+    const shown = names.length > rows ? Math.max(rows - 1, 0) : names.length;
+    for (let i = 0; i < shown; i++) {
         out.push(mark(swatch(k, x, y + tall / 2 - 5, 10, colors[i]), i));
         const s = fitted(names[i], size, wide - PAD - 14);
         if (s !== "") {
             out.push(dress(textW(x + 14, y + tall / 2, s, size, ink, "start", 0, 400)));
         }
         y += tall + 6;
+    }
+    if (names.length > rows && rows > 0) {
+        out.push(dress(textW(x + 14, y + tall / 2, "+" + (names.length - shown), size, ink, "start", 0, 400)));
     }
 }

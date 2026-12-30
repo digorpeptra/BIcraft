@@ -18,6 +18,7 @@ use super::{
 };
 use crate::inks::Ink;
 use crate::look::{Look, dim, mix, text_w};
+use crate::room;
 use crate::spec::{
     Deco, Domain, Prim, domain, dressed, fmt_fixed, inside, local_num, r2, tick_decimals, unit_text,
 };
@@ -37,6 +38,8 @@ pub const MAX_CELL_ROWS: usize = 1000;
 const BINS: usize = 20;
 /// The side of a marginal strip.
 const STRIP: f64 = 40.0;
+/// The least width and height of a visual with marginal strips.
+const STRIPS: (f64, f64) = (200.0, 160.0);
 
 struct Pt {
     row: usize,
@@ -208,7 +211,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let label_count = opt_num(o, "labelCount", 1.0, MAX_LABELS as f64, 5.0).floor() as usize;
     let tg = text_in(input, "legend", k.name, k.label);
     let show_legend = tg.shown(opt_bool(o, "showLegend", true));
-    let place = legend_place(input, "Top");
+    let place = legend_place(input, "Top", w, h);
     let legend_top = place != "Bottom";
     let lg_title = legend_title(input, 1);
     let font_size = tl.set.size;
@@ -263,7 +266,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         })
         .collect();
     k.push_card(&mut out.prims, w, h);
-    let named = show_legend && !(groups.len() == 1 && groups.first().is_some_and(String::is_empty));
+    let named = show_legend
+        && !place.is_empty()
+        && !(groups.len() == 1 && groups.first().is_some_and(String::is_empty));
     // the legend at the left or right takes its column from the plot
     let side = if named {
         let size = (w, h);
@@ -318,12 +323,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         lw = lw.max(est(l, ty.set.size));
     }
     let x0 = PAD + lw.max(10.0) + 6.0;
-    let y_title = if tyt.shown(true) {
+    let y_title = if tyt.shown(true) && room::titled(h) {
         name_of(input, 3)
     } else {
         String::new()
     };
-    let x_title = if txt.shown(true) {
+    let x_title = if txt.shown(true) && room::titled(h) {
         name_of(input, 2)
     } else {
         String::new()
@@ -341,7 +346,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     } else {
         top += 6.0;
     }
-    let strips = marginals != "none";
+    // the strips leave a small visual to the points
+    let strips = marginals != "none" && w >= STRIPS.0 && h >= STRIPS.1;
     let y0 = top + if strips { STRIP } else { 0.0 };
     let x1 = w - PAD - if strips { STRIP } else { 0.0 };
     let x_row = if show_x {
@@ -368,10 +374,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         lang,
     };
     plot_back(&mut out.prims, o, x0, y0, x1 - x0, y1 - y0);
-    for (t, l) in f.yd.ticks.iter().zip(&y_labels) {
+    let every_y = room::ticks(&f.yd, y1 - y0, ty.set.size);
+    for (i, (t, l)) in f.yd.ticks.iter().zip(&y_labels).enumerate() {
         let yy = f.sy(*t);
         grid_line(&mut out.prims, o, &k, x0, yy, x1, yy);
-        if show_y {
+        if show_y && i % every_y == 0 {
             out.prims.push(dressed(
                 text(x0 - 4.0, yy, l.clone(), ty.set.size, k.text, "end"),
                 &ty,
@@ -465,8 +472,31 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 .push(dressed(text(x1, y, s, txt.set.size, k.text, "end"), &txt));
         }
     }
+    // the quadrants' shares keep their place: no label lies over them
+    let mut held: Vec<[f64; 4]> = Vec::new();
     if quadrants {
+        let from = out.prims.len();
         quadrant_marks(&mut out.prims, &k, o, &pts, qx, qy, &f);
+        for p in out.prims.iter().skip(from) {
+            if let Prim::Text {
+                x,
+                y,
+                text,
+                size,
+                anchor,
+                ..
+            } = p
+            {
+                let wide = est(text, *size);
+                let a = if *anchor == "end" { x - wide } else { *x };
+                held.push([
+                    a - 2.0,
+                    y - size / 2.0 - 1.0,
+                    a + wide + 2.0,
+                    y + size / 2.0 + 1.0,
+                ]);
+            }
+        }
     }
     // the marks: points (largest behind) or density cells
     let mut radius: Vec<f64> = Vec::new();
@@ -554,6 +584,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
         }
     }
+    // a label that would lie over one already placed is left out
     let mut tags: Vec<Tag> = Vec::new();
     for i in chosen {
         let (Some(q), Some(r)) = (pts.get(i), radius.get(i).copied()) else {
@@ -568,35 +599,92 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let ty = f.sy(q.y).max(y0 + font_size / 2.0).min(y1 - font_size / 2.0);
         let mut gx = cx + r + 3.0;
         let mut anchor = "start";
-        if gx + est(&s, font_size) > x1 {
+        let half = font_size / 2.0;
+        // whether another point is under a text from `a` to `b`
+        let over = |a: f64, b: f64, ty: f64| {
+            !use_density
+                && pts.iter().zip(&radius).enumerate().any(|(j, (p, r))| {
+                    j != i && {
+                        let (px, py) = (f.sx(p.x), f.sy(p.y));
+                        px + r > a && px - r < b && py + r > ty - half && py - r < ty + half
+                    }
+                })
+        };
+        let wide = est(&s, font_size);
+        if gx + wide > x1
+            || (over(gx, gx + wide, ty)
+                && cx - r - 3.0 - wide >= x0
+                && !over(cx - r - 3.0 - wide, cx - r - 3.0, ty)
+                && !tags.iter().any(|t| {
+                    meets(
+                        &t.boxed,
+                        &[cx - r - 3.0 - wide, ty - half, cx - r - 3.0, ty + half],
+                    )
+                }))
+        {
             gx = cx - r - 3.0;
             anchor = "end";
-            s = fit(&s, font_size, gx - 1.0);
+            s = room::name(&s, font_size, gx - x0 - 3.0);
             if s.is_empty() {
                 continue;
             }
         }
         let tw = est(&s, font_size);
         let bx0 = if anchor == "start" { gx } else { gx - tw };
-        let half = font_size / 2.0;
+        // a label that would lie over a quadrant's share goes a line down, or up
+        let box_at = |ty: f64| [bx0, ty - half, bx0 + tw, ty + half];
+        let line = font_size + 4.0;
+        let Some(ty) = [ty, ty + line, ty - line].into_iter().find(|t| {
+            t - half >= y0 - 0.01 && t + half <= y1 + 0.01 && !held.iter().any(|b| meets(b, &box_at(*t)))
+        }) else {
+            continue;
+        };
+        let boxed = box_at(ty);
+        if tags.iter().any(|t| meets(&t.boxed, &boxed)) {
+            continue;
+        }
         tags.push(Tag {
             x: gx,
             y: ty,
             s,
             anchor,
-            boxed: [bx0, ty - half, bx0 + tw, ty + half],
+            boxed,
+            plate: use_density || over(boxed[0], boxed[2], ty),
         });
     }
     // the trend's R² text keeps clear of the point labels; a label it cannot avoid is left out
-    let boxes: Vec<[f64; 4]> = tags.iter().map(|t| t.boxed).collect();
+    let boxes: Vec<[f64; 4]> = tags.iter().map(|t| t.boxed).chain(held).collect();
     let r2box = if trend {
         trend_marks(&mut out.prims, &k, o, &pts, mx, my, &f, &boxes)
     } else {
         None
     };
+    // a plate of the surface's colour behind a text that lies over points
+    let plate = |[a, b, c, d]: [f64; 4]| {
+        let mut plate = super::rect(a - 2.0, b - 1.0, c - a + 4.0, d - b + 2.0, &k.surface, 0.9);
+        if let Prim::Rect { deco, .. } = &mut plate {
+            deco.rx = 3.0;
+            deco.role = "pill";
+        }
+        plate
+    };
+    if let Some(b) = r2box {
+        let under = use_density
+            || pts.iter().zip(&radius).any(|(p, r)| {
+                let (px, py) = (f.sx(p.x), f.sy(p.y));
+                px + r > b[0] && px - r < b[2] && py + r > b[1] && py - r < b[3]
+            });
+        if under {
+            let at = out.prims.len().saturating_sub(1);
+            out.prims.insert(at, plate(b));
+        }
+    }
     for t in tags {
         if r2box.is_some_and(|b| meets(&t.boxed, &b)) {
             continue;
+        }
+        if t.plate {
+            out.prims.push(plate(t.boxed));
         }
         out.prims.push(dressed(
             text_w(t.x, t.y, t.s, font_size, k.label, t.anchor, 0.0, k.value_weight()),
@@ -613,6 +701,8 @@ struct Tag {
     s: String,
     anchor: &'static str,
     boxed: [f64; 4],
+    /// It lies over other points: a plate of the surface's colour is behind it.
+    plate: bool,
 }
 
 /// Whether two boxes (`[x0, y0, x1, y1]`) come within 1 px of each other.
@@ -628,7 +718,7 @@ fn quadrant_marks(p: &mut Vec<Prim>, k: &Look, o: &Value, pts: &[Pt], qx: f64, q
     if qy >= f.yd.lo && qy <= f.yd.hi {
         dashes(p, &[(f.x0, f.sy(qy)), (f.x1, f.sy(qy))], &ink, 1.0, 4.0, 3.0);
     }
-    if f.y1 - f.y0 < 40.0 {
+    if f.y1 - f.y0 < 60.0 || f.x1 - f.x0 < 160.0 {
         return;
     }
     // top right, top left, bottom left, bottom right
@@ -665,7 +755,7 @@ fn quadrant_marks(p: &mut Vec<Prim>, k: &Look, o: &Value, pts: &[Pt], qx: f64, q
         } else {
             format!("{label} · {share}")
         };
-        let s = fit(&full, k.tick, (f.x1 - f.x0) / 2.0 - 8.0);
+        let s = room::name(&full, k.tick, (f.x1 - f.x0) / 2.0 - 8.0);
         if !s.is_empty() {
             p.push(text_w(x, y, s, k.tick, k.text, anchor, 0.0, 600));
         }
@@ -878,7 +968,7 @@ fn trend_marks(
     let s = format!("R² = {}", local_num(&fmt_fixed(r2v, 2), f.lang));
     let tw = est(&s, k.tick);
     // above the line's end, below it, a line further up and down, above and below its start,
-    // then the plot's top left and bottom right corners: the first place clear of every point
+    // then the plot's top left and bottom right corners and its middle: the first place clear of every point
     // label (`avoid`), else the first
     let far = 8.0 + k.tick + 3.0;
     let places = [
@@ -890,6 +980,8 @@ fn trend_marks(
         (ax + 4.0 + tw, ay + 8.0),
         (f.x0 + 4.0 + tw, f.y0 + 6.0),
         (f.x1 - 4.0, f.y1 - 6.0),
+        ((f.x0 + f.x1 + tw) / 2.0, f.y0 + 6.0),
+        ((f.x0 + f.x1 + tw) / 2.0, f.y1 - 6.0),
     ];
     let place = |(px, py): (f64, f64)| {
         let tx = px.max(f.x0 + tw + 2.0);

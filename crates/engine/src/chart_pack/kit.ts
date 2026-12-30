@@ -7,14 +7,15 @@
 "use strict";
 
 import { compact, GRID_STYLES, TextOpts, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText } from "./spec";
-import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unread, whyEmpty, withRows } from "./runtime/cuts";
-import { Look, clipTo, lookFlat, mix, swatch, textW, widthUnits } from "./runtime/style";
+import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unplaced, unread, whyEmpty, withRows } from "./runtime/cuts";
+import { Look, clipTo, lookFlat, mix, swatch, widthUnits } from "./runtime/style";
 import { Kept, mirror, shift, turned } from "./runtime/direction";
 import { dateLabel, formatNumber } from "./runtime/format";
 import { Ink, inked } from "./runtime/contrast";
 import { PLACES, aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
+import { legendIn } from "./runtime/room";
 import { langOf as langOfTag, word } from "./runtime/strings";
-import { LegendView, SWATCH, legendFirst, legendRowOf, mirrorLegend } from "./runtime/legend";
+import { LegendView, SWATCH, legendFirst, legendRowOf, legendTitleBefore, mirrorLegend } from "./runtime/legend";
 
 export { GRID_STYLES, compact, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText };
 
@@ -75,15 +76,22 @@ export function drawSaid(input: any, out: Out, w: number): void {
     const { cuts, h, bare } = out.said;
     const k = lookOfInput(input);
     const why = whyEmpty(out.cuts);
-    if (why !== null) {
+    const given = input ? input.rows || input.body : null;
+    const items = Array.isArray(given) ? given.length : 0;
+    // (a matrix's headers are not its data)
+    const none = unplaced(out.cuts, out.hits.some((x) => x.part !== "col"), items, w, h);
+    if (why !== null || none) {
         out.prims.length = 0;
         out.hits.length = 0;
-        ((out as any).scroll || []).length = 0;
+        // (a table's scroll bars are a list, a gauge has one)
+        const bars = (out as any).scroll;
+        (out as any).scroll = Array.isArray(bars) ? [] : null;
+        out.hollow = out.solid = out.legend = undefined;
     } else if (cuts.length > 0) {
         sayCuts(cuts, out.prims, k, langOf(input), w, h);
     }
-    if (!bare) {
-        sayEmpty(why, out.prims, k, langOf(input), w, h);
+    if (!bare || none) {
+        sayEmpty(why, out.prims, k, langOf(input), w, h, items);
     }
 }
 
@@ -386,18 +394,12 @@ export function legend(out: Out, input: any, k: Look, title: string, names: stri
 
 /** A legend's title before its items, its middle at `cy`, when it fits; where the items start. */
 export function titleBefore(out: Prim[], k: Look, title: string, x0: number, cy: number, right: number, t: TextOpts): number {
-    const s = title === "" ? "" : fit(title, t.set.size, 140);
-    const wd = est(s, t.set.size);
-    if (s === "" || x0 + wd > right) {
-        return x0;
-    }
-    out.push(dressed(textW(x0, cy, s, t.set.size, k.label, "start", 0, 600), t));
-    return x0 + wd + 14;
+    return legendTitleBefore(out, k, title, x0, cy, right, t.set.size, (p) => dressed(p, t));
 }
 
-/** The legend's place in the input's options (`legendPosition`, else `def`), before the layout is turned. */
-export function legendPlace(input: any, def: string): string {
-    return placed(optEnum(optionsOf(input), "legendPosition", PLACES, def), turnedInput(input));
+/** The legend's place in the input's options (`legendPosition`, else `def`), before the layout is turned, in a `w`×`h` visual ("": it has no room, `legendIn`). */
+export function legendPlace(input: any, def: string, w: number, h: number): string {
+    return legendIn(placed(optEnum(optionsOf(input), "legendPosition", PLACES, def), turnedInput(input)), w, h);
 }
 
 /** The legend's title: the text set (`legendTitle`), else field `field`'s name; "" while its switch (`legendTitleShow`) is off. */

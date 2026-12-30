@@ -22,7 +22,7 @@ texts in the seven languages of the visuals' one catalogue
 | display name | BIcraft Card | BIcraft List slicer | BIcraft Matrix |
 | guid (visual type) | `bicraftCard6B1E9D3A7C5F2084E1D6A9B3C7F` | `bicraftListSlicer3D8C1F6A9E2B7054C6A1F8E3` | `bicraftMatrix7F2A5C9D1E8B4036A7D2C5E9` |
 | name (`visual.add`, `bicraft-cli visual export`) | `bicraftCard` | `bicraftListSlicer` | `bicraftMatrix` |
-| version | 1.0.3.0 | 1.0.3.0 | 1.0.3.0 |
+| version | 1.0.5.0 (only the shared code it bundles, 2026-12-28) | 1.0.5.0 (the same) | 1.0.6.0 (only the shared code it bundles; 1.0.5.0, the fields its roles take, the name over a lone measure, 2026-12-28) |
 | data roles | `category` (Grouping), `values` (Measure, required, up to 12 fields), `tooltips` (Measure, up to 10) | `field` (Grouping, required, one field) | `Rows`, `Columns` (Grouping, up to 8 fields each), `Values` (Measure, required, up to 32) |
 | data view | categorical: `category` (top 30,000; 1,000 before 1.0.3.0), `values`, `tooltips` | categorical: `field` (top 30,000) | matrix: `Rows` (top 30,000), `Columns` (top 1,000), `Values` |
 | format objects | `layout`: `columns`, `align`; `heading`: `show`, `text`, font, `color`; `cardTitle`: font, `color`; `labels` (Value: the text card with units and decimals); `categoryLabels` (Labels): `show`, `position`, font, `color`; `style` | `selection`: `strictSingleSelect`, `singleSelect`, `selectAllCheckboxEnabled`; `items`: `mode` (`list`, `buttons`), `columns`, `chosen`, font, `color`; `search`: `show`; `heading`; `style`; `general.filter`, not shown | `columnHeaders`: font, `color`, `background`; `rowHeaders`: font, `color`; `labels` (Values: the text card); `subTotals`: `rowSubtotals`, `columnSubtotals`, `label`, `background`; `widths`: `rowHead`, `column`; `grid`: `gridlineShow`, `gridlineColor`, `gridlineThickness`, `gridlineStyle`, `axisColor`, `bands`, `rowPadding`; `heading`; `style`; `subtotalLevels` and `general.formatString`, not shown |
@@ -145,5 +145,7 @@ under Node with a stand-in host, and the visual in a report. `direction_tests.rs
 drawings were looked at as PNG, from left to right and from right to left with Arabic and Hebrew texts, from the
 renderer and from the TypeScript in Chromium.
 
-**Not opened in Power BI Desktop.** What only it can settle is in
+**In Power BI Desktop** 2.161.851.0 (2026-12-28) the three draw, on small samples; the matrix had two faults there
+([G984](../history/gaps-done.md#g984-the-matrix-in-power-bi-desktop-one-field-a-role-and-no-name-over-a-lone-measure-2026-12-28-closed-2026-12-28)).
+With no field in Columns, Power BI gives the measure as the columns' only level. What else only it can settle is in
 [G274](../gaps-open.md#g274-bicrafts-visuals-read-from-right-to-left-2026-12-23).

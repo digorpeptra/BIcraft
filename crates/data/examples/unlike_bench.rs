@@ -153,8 +153,9 @@ fn coded(chunks: &[Chunk]) -> Result<f64, String> {
 fn kind(v: &Values) -> &'static str {
     match v {
         Values::Cells(_) => "cells",
-        Values::Coded(_) => "coded",
+        Values::Coded(_) | Values::Indexed(_) => "coded",
         Values::Texts(_) => "texts",
+        Values::Kept(_) => "kept",
         Values::Int { .. } => "int",
         Values::Decimal { .. } => "decimal",
         Values::Real { .. } => "real",

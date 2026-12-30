@@ -228,6 +228,47 @@ fn the_app_holds_one_window_of_rows_however_far_the_reader_scrolls() {
     assert!(most > 0 && most <= WINDOW, "{most}");
 }
 
+/// A table scrolled and a cell selected while it shows the values of an earlier session: when the same values come from
+/// this one, the rows stay, are not read again, and the cell is still selected. Other values are read.
+#[test]
+fn a_table_scrolled_stays_where_it_is_when_the_same_values_come() {
+    let mut h = app(5000);
+    let given = |h: &mut Harness<'_, App>, change: &dyn Fn(&mut Value)| {
+        let app = h.state_mut();
+        let l = app.loaded.take().unwrap();
+        let mut snap = Value::clone(&l.snap);
+        change(&mut snap["report"]["pages"][0]["visuals"][0]["data"]);
+        app.loaded = Some(crate::source::Loaded {
+            snap: std::sync::Arc::new(snap),
+            seq: l.seq + 1,
+            ..l
+        });
+        settle(h);
+    };
+    h.state_mut().scroll.insert("rows".into(), 3000);
+    settle(&mut h);
+    click_cell(&mut h, 3001, Modifiers::NONE);
+    let (rows, read) = (drawn(&h), windows_read(&h));
+    assert!(rows.contains(&3000) && read > 0);
+
+    // (the click brought a snapshot: marked, then as this session gives it)
+    for earlier in [true, false] {
+        given(&mut h, &|d| {
+            let d = d.as_object_mut().unwrap();
+            match earlier {
+                true => d.insert("kept".into(), json!(true)),
+                false => d.shift_remove("kept"),
+            };
+        });
+        assert_eq!(drawn(&h), rows);
+        assert_eq!(windows_read(&h), read, "the same rows are not read again");
+        assert_eq!(h.state().cells.as_ref().map(|s| s.cells.len()), Some(1));
+    }
+
+    given(&mut h, &|d| d["rows"][0][0] = json!(-1));
+    assert!(windows_read(&h) > read);
+}
+
 #[test]
 fn the_end_of_100000_rows_reads_one_window_not_the_table() {
     let mut h = app(100_000);
