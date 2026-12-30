@@ -12,9 +12,10 @@
 // bars, labels bolder in Bold. The TypeScript twin of crates/render/src/chart_pack/sankey.rs.
 "use strict";
 
-import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, highlighted, hlNum, langOf, lookOfInput, optBool, optColor, optNum, optionsOf, outlined, poly, rect, rowsOf, shownOr, text, textIn } from "./kit";
-import { bar, bold, color as colorOf, dim, part, pushCard, textW } from "./runtime/style";
+import { Out, PAD, cellLabel, cellNum, cellText, dressed, fit, highlighted, hlNum, langOf, lookOfInput, optBool, optColor, optNum, optionsOf, outlined, poly, rect, rowsOf, shownOr, text, textIn, est } from "./kit";
+import { block, bold, color as colorOf, dim, part, pushCard, textW, ledBy } from "./runtime/style";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
+import { snug, wholeOrCut, wide, wrapped } from "./runtime/clear";
 import { nameIn } from "./runtime/room";
 import { word } from "./runtime/strings";
 
@@ -253,9 +254,9 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     const mode = o.linkColor === "destination" ? "destination" : o.linkColor === "fixed" ? "fixed" : "source";
     const fixed = optColor(o, "linkFill", FIXED_LINK);
     const lang = langOf(input);
-    const k = lookOfInput(input);
+    let k = lookOfInput(input);
     // the nodes' names: 11 in Minimal, a step larger with the modern look's value labels
-    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 20, 11 + k.value - 10), k.label);
+    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 20, bold(k) ? k.name : 1 + k.value), k.label);
     const showLabels = shownOr(tl, optBool(o, "showLabels", true));
     const size = tl.set.size;
     const cuts: Cut[] = [];
@@ -463,19 +464,36 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     // letters that still name one)
     const inner = w - 2 * PAD;
     const room = Math.max(inner * 0.3, Math.min(5 * 0.55 * size + 7, inner * 0.4));
-    let ml = 0;
-    let mr = 0;
-    if (showLabels) {
-        for (const i of drawn) {
-            const wd = Math.min(est(nodes[i].label, size) + 6, room);
-            if (ncols > 1 && nodes[i].col === 0) {
-                ml = Math.max(ml, wd);
-            }
-            if (nodes[i].col === ncols - 1) {
-                mr = Math.max(mr, wd);
-            }
+    // the margins that the outer names take of at most `most` each, a name wider than it on two lines
+    const margins = (most: number): number[] => {
+        let l = 0;
+        let r = 0;
+        for (const i of showLabels ? drawn : []) {
+            const wd = Math.min(wide(wrapped(nodes[i].label, size, most - 6, 2), size) + 6, most);
+            l = ncols > 1 && nodes[i].col === 0 ? Math.max(l, wd) : l;
+            r = nodes[i].col === ncols - 1 ? Math.max(r, wd) : r;
+        }
+        return [l, r];
+    };
+    // the room of the names of column `col` within these margins
+    const availOf = (col: number, m: number[]): number => (ncols > 1 && col === 0 ? m[0] - 6 : col === ncols - 1 ? m[1] - 6 : (inner - m[0] - m[1] - nodeW) / (ncols - 1) - nodeW - 8);
+    // (at the visual's edges only the safe widths keep a name inside)
+    const linesOf = (x: SNode, avail: number): string[] => ((ncols > 1 && x.col === 0) || x.col === ncols - 1 ? wrapped(x.label, size, avail, 2) : wholeOrCut(x.label, size, avail, 2));
+    // narrower margins, their names on two lines, where fewer names are cut so
+    let edges = [0, 0];
+    let least = Infinity;
+    for (const part of showLabels ? [1, 0.8, 0.65, 0.5] : []) {
+        const m = margins(room * part);
+        const cuts = drawn.filter((i) => {
+            const l = linesOf(nodes[i], availOf(nodes[i].col, m));
+            return l.length === 0 || (l.some((t) => t.charAt(t.length - 1) === "…") && nodes[i].label.charAt(nodes[i].label.length - 1) !== "…");
+        }).length;
+        if (cuts < least) {
+            least = cuts;
+            edges = m;
         }
     }
+    const [ml, mr] = edges;
     const x0 = PAD + ml;
     const x1 = w - PAD - mr;
     const y0 = PAD;
@@ -563,6 +581,7 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     // a node takes its colour by value when one is set, else its colour option by place (the first
     // twelve), else the look's palette colour by its order seen; its links coloured by it follow
     const named = namedColors(o);
+    k = ledBy(k, nodes.map((n) => n.label));
     const color = (i: number) => {
         const n = nodes[i];
         if (n && n.name in named) {
@@ -653,39 +672,45 @@ export function layoutSankey(input: any, w: number, h: number): Out {
             hit.fade = true;
         }
         out.hits.push(hit);
-        p.push(outlined(bar(k, xOf(x.col), x.y, nodeW, Math.max(x.h, 1), color(i), ""), o, k));
+        p.push(outlined(block(k, xOf(x.col), x.y, nodeW, Math.max(x.h, 1), color(i)), o, k));
     }
     const weight = bold(k) ? 600 : 400;
     if (showLabels) {
-        const labs: { i: number; y: number; label: string; keep: boolean }[] = [];
-        const yOf = (x: SNode) => Math.min(Math.max(centreOf(x), size / 2), h - size / 2);
+        // a name too long for its room is written on two lines
+        const row = size + 2;
+        const labs: { i: number; avail: number; lines: string[]; keep: boolean }[] = [];
+        const halfOf = (lines: string[]) => ((Math.max(lines.length, 1) - 1) * row) / 2 + size / 2;
+        const yOf = (i: number, lines: string[]) => Math.min(Math.max(centreOf(nodes[i]), halfOf(lines)), h - halfOf(lines));
         for (const i of drawn) {
             const x = nodes[i];
-            const y = yOf(x);
             // the outer columns' labels in the room beside the plot, a middle column's in the gap
             // to the next column
-            const outer = ncols > 1 && x.col === 0 ? ml : x.col === ncols - 1 ? mr : 0;
-            const avail = outer > 0 ? outer - 6 : step - nodeW - 8;
-            const label = nameIn(x.label, size, avail);
-            if (label !== "") {
-                labs.push({ i, y, label, keep: false });
+            const avail = availOf(x.col, edges);
+            const lines = linesOf(x, avail);
+            if (lines.length > 0) {
+                labs.push({ i, avail, lines, keep: false });
             }
         }
-        // in each column, the larger nodes' labels first: one closer than its size to a label
-        // kept is left out
+        // in each column, the larger nodes' labels first: one that would run into a label kept is cut
+        // to one line, else left out
         const order = labs.map((_, j) => j);
         order.sort((a, b) => {
             const va = valueOf(nodes[labs[a].i]);
             const vb = valueOf(nodes[labs[b].i]);
             return va > vb ? -1 : va < vb ? 1 : a - b;
         });
-        const keptY: number[][] = cols.map(() => []);
+        const keptY: number[][][] = cols.map(() => []);
         for (const j of order) {
             const lb = labs[j];
             const ys = keptY[nodes[lb.i].col];
-            if (ys.every((y) => Math.abs(y - lb.y) >= size)) {
-                lb.keep = true;
-                ys.push(lb.y);
+            for (const l of [lb.lines, [nameIn(nodes[lb.i].label, size, lb.avail)]]) {
+                const y = yOf(lb.i, l);
+                const half = halfOf(l);
+                if (!lb.keep && l[0] !== "" && ys.every((q) => Math.abs(q[0] - y) >= q[1] + half - 0.001)) {
+                    lb.keep = true;
+                    lb.lines = l;
+                    ys.push([y, half]);
+                }
             }
         }
         // each label beside its node: the first column's on the left, the last one's on the
@@ -702,9 +727,11 @@ export function layoutSankey(input: any, w: number, h: number): Out {
             }
             const x = nodes[lb.i];
             const nx = xOf(x.col);
-            const wd = est(lb.label, size);
-            const right = [nx + nodeW + 4, lb.y - size / 2, nx + nodeW + 4 + wd, lb.y + size / 2];
-            const left = [nx - 4 - wd, lb.y - size / 2, nx - 4, lb.y + size / 2];
+            const y = yOf(lb.i, lb.lines);
+            const half = halfOf(lb.lines);
+            const wd = Math.min(wide(lb.lines, size), Math.max(lb.avail, 0));
+            const right = [nx + nodeW + 4, y - half, nx + nodeW + 4 + wd, y + half];
+            const left = [nx - 4 - wd, y - half, nx - 4, y + half];
             const sides = ncols > 1 && x.col === 0 ? [left] : x.col === ncols - 1 ? [right] : [right, left];
             let pick = sides.find((r) => !meets(r) && !onRibbon(r));
             let halo = false;
@@ -717,13 +744,15 @@ export function layoutSankey(input: any, w: number, h: number): Out {
             }
             boxes.push(pick);
             if (halo) {
-                p.push(rect(pick[0] - 2, pick[1] - 1, wd + 4, size + 2, k.surface, 0.85));
+                // the ground of the words alone
+                const wideG = snug(lb.lines, size) * (weight > 400 ? 1.1 : 1) + 6;
+                const ground = rect(pick === left ? pick[2] + 3 - wideG : pick[0] - 3, pick[1] - 1, wideG, pick[3] - pick[1] + 2, k.surface, 0.85);
+                ground.rx = 2;
+                p.push(ground);
             }
-            if (pick === left) {
-                p.push(dressed(textW(nx - 4, lb.y, lb.label, size, k.label, "end", 0, weight), tl));
-            } else {
-                p.push(dressed(textW(nx + nodeW + 4, lb.y, lb.label, size, k.label, "start", 0, weight), tl));
-            }
+            const lx = pick === left ? nx - 4 : nx + nodeW + 4;
+            const first = y - ((lb.lines.length - 1) * row) / 2;
+            lb.lines.forEach((l, n) => p.push(dressed(textW(lx, first + n * row, l, size, k.label, pick === left ? "end" : "start", 0, weight), tl)));
         }
     }
     if (withNote) {

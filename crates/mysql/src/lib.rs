@@ -61,6 +61,7 @@ use bicraft_data::connect::{
 };
 use bicraft_data::sql_params::{Lexis, placeholders};
 use bicraft_data::sql_text;
+use bicraft_env::deadline;
 use rustls::ClientConfig;
 
 use crate::conn::{Conn, ResultSet};
@@ -602,42 +603,77 @@ impl MySqlSource {
         self.mariadb && self.database.is_empty()
     }
 
+    /// `f` of what a connection to the server is opened with.
+    fn target<T>(
+        &self,
+        f: impl FnOnce(&conn::Target<'_>) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        let credential = (self.credentials)(&self.server_text)
+            .map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?;
+        f(&conn::Target {
+            host: &self.server.host,
+            port: self.server.port,
+            user: &credential.user,
+            password: credential.password.text(),
+            database: &self.database,
+            tls: self.tls.clone(),
+            connect_timeout: self.settings.connect_timeout,
+            command_timeout: self.settings.command_timeout,
+            max_packet: self.settings.max_packet_bytes,
+            max_value: self.settings.max_value_bytes,
+        })
+    }
+
+    /// Lets go of the connection, in the middle of an answer. Where nobody waits for the statement any more, the
+    /// server is told so, on a connection of its own: else it goes on until it has rows to send. (`KILL QUERY`
+    /// passes over a statement not begun yet.)
+    fn leave(&mut self) {
+        let Some(running) = self.conn.take().and_then(|mut c| c.given_up()) else {
+            return;
+        };
+        let read = conn::Reading {
+            options: self.read,
+            logical: &[],
+        };
+        deadline::tell(|| {
+            let _ = self.target(|t| {
+                let t = conn::Target {
+                    connect_timeout: deadline::TELL_FOR,
+                    command_timeout: deadline::TELL_FOR,
+                    tls: t.tls.clone(),
+                    ..*t
+                };
+                conn::open(&t)?.query(&format!("KILL CONNECTION {running}"), &[], 1, read)
+            });
+        });
+    }
+
     fn connect(&mut self) -> Result<&mut Conn, ConnectError> {
         if self.conn.is_none() {
-            let credential = (self.credentials)(&self.server_text)
-                .map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?;
-            let target = conn::Target {
-                host: &self.server.host,
-                port: self.server.port,
-                user: &credential.user,
-                password: credential.password.text(),
-                database: &self.database,
-                tls: self.tls.clone(),
-                connect_timeout: self.settings.connect_timeout,
-                command_timeout: self.settings.command_timeout,
-                max_packet: self.settings.max_packet_bytes,
-                max_value: self.settings.max_value_bytes,
-            };
-            // a native query may change the session: its connection is its own
-            let key = self.query.is_none().then(|| {
-                let s = &self.settings;
-                self.pool.0.key(&(
-                    (
-                        target.host,
-                        target.port,
-                        target.database,
-                        target.user,
-                        target.password,
-                    ),
-                    (target.tls.is_some(), s.trust_server_certificate, &s.extra_roots),
-                    (target.command_timeout, target.max_packet, target.max_value),
-                ))
-            });
-            let reused = key.and_then(|k| self.pool.0.take(k));
-            self.conn = Some(match reused {
-                Some(c) => c,
-                None => conn::open(&target)?,
-            });
+            let (conn, key) = self.target(|target| {
+                // a native query may change the session: its connection is its own
+                let key = self.query.is_none().then(|| {
+                    let s = &self.settings;
+                    self.pool.0.key(&(
+                        (
+                            target.host,
+                            target.port,
+                            target.database,
+                            target.user,
+                            target.password,
+                        ),
+                        (target.tls.is_some(), s.trust_server_certificate, &s.extra_roots),
+                        (target.command_timeout, target.max_packet, target.max_value),
+                    ))
+                });
+                let reused = key.and_then(|k| self.pool.0.take(k));
+                let conn = match reused {
+                    Some(c) => c,
+                    None => conn::open(target)?,
+                };
+                Ok((conn, key))
+            })?;
+            self.conn = Some(conn);
             self.key = key;
         }
         self.conn
@@ -685,7 +721,7 @@ impl MySqlSource {
         if let Err(e) = &r
             && e.kind != ConnectErrorKind::DataSource
         {
-            self.conn = None;
+            self.leave();
         }
         r
     }
@@ -963,7 +999,7 @@ impl Source for MySqlSource {
         if chunks.failed() || r.as_ref().is_err_and(|e| e.kind != ConnectErrorKind::DataSource) {
             // a failure other than a server error, or stopped in the middle of an answer: the
             // connection is not reused
-            self.conn = None;
+            self.leave();
         }
         chunks.finish(r?)
     }
@@ -986,7 +1022,7 @@ impl Source for MySqlSource {
         if out.failed() || r.as_ref().is_err_and(|e| e.kind != ConnectErrorKind::DataSource) {
             // a failure other than a server error, or stopped in the middle of an answer: the
             // connection is not reused
-            self.conn = None;
+            self.leave();
         }
         out.finish(r?)
     }
@@ -1004,6 +1040,14 @@ impl Source for MySqlSource {
 
     fn folds_group(&self) -> bool {
         true
+    }
+
+    fn folds_not(&self) -> bool {
+        self.folds_group()
+    }
+
+    fn folds_any_case(&self) -> bool {
+        self.folds_upper_key()
     }
 
     fn folds_products(&self) -> bool {

@@ -265,6 +265,11 @@ pub struct SourceOptions {
     /// one value where M does not. Off (the default) for every query but DirectQuery
     /// evaluation's.
     pub stored_text: bool,
+    /// The caller filters the rows again, and a source may send it more than its text conditions keep:
+    /// `List.Contains({…}, Text.TrimEnd([c], " "), Comparer.OrdinalIgnoreCase)` then folds, every text
+    /// beyond ASCII coming with it ([`connect::Pred::AnyCase`]). Off (the default) but for the rows a role keeps
+    /// over DirectQuery.
+    pub wider_text: bool,
     /// The data privacy firewall ([`privacy`]): off by default (levels ignored).
     pub privacy: privacy::Privacy,
     /// Where the evaluation records the local files and folders it read and whether it read
@@ -286,6 +291,10 @@ pub struct SourceOptions {
     /// The columns may never be read: a chunked load gives them in as few bytes as their values need
     /// ([`Values::Kept`]) where the thread that read them can. Off (the default) for what reads every column.
     pub later: bool,
+    /// The caller shows the values: the table says which moments had an offset, and which were times
+    /// of the day in a column of no type ([`TableData::moment`]). Off (the default): a load drops both, as
+    /// Desktop does.
+    pub moments: bool,
 }
 
 /// One typed column.
@@ -320,6 +329,21 @@ pub struct TableData {
     /// The error values each column of an M load held, loaded as blanks; empty: none. Not part
     /// of equality either.
     errors: Vec<usize>,
+    /// What [`TableData::moment`] says, when asked. Not part of equality either.
+    moments: Option<Box<Moments>>,
+}
+
+/// What [`TableData::moment`] says, by column then row; an empty column: nothing.
+#[derive(Debug, Clone)]
+struct Moments(Vec<Vec<Option<Moment>>>);
+
+/// What a moment was in the query, when its number in the table does not say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    /// A `datetimezone`, this many minutes from UTC.
+    Offset(i32),
+    /// A `time`.
+    Time,
 }
 
 /// Adds the error values `more` of each column to those counted.
@@ -405,6 +429,7 @@ impl TableData {
             date_kinds: Vec::new(),
             left_out: Vec::new(),
             errors: Vec::new(),
+            moments: None,
         })
     }
 
@@ -413,8 +438,31 @@ impl TableData {
         self.date_kinds.get(i).copied().flatten()
     }
 
+    /// What the moment at `row` of column `i` was in the query: its offset, when the load was
+    /// asked for it ([`SourceOptions::moments`]), or a time of the day.
+    pub fn moment(&self, i: usize, row: usize) -> Option<Moment> {
+        let said = self.moments.as_ref().and_then(|m| m.0.get(i));
+        match said.and_then(|c| c.get(row)) {
+            Some(Some(m)) => Some(*m),
+            _ => (self.date_kind(i) == Some(DateKind::Time)).then_some(Moment::Time),
+        }
+    }
+
+    pub(crate) fn set_moments(&mut self, moments: Vec<Vec<Option<Moment>>>) {
+        self.moments = Some(Box::new(Moments(moments)));
+    }
+
     pub(crate) fn set_date_kinds(&mut self, kinds: Vec<Option<DateKind>>) {
         self.date_kinds = kinds;
+    }
+
+    /// Gives these columns, which have no row, other types.
+    pub(crate) fn retype(&mut self, types: &[(usize, DataType)]) {
+        for (i, t) in types {
+            if let Some(c) = self.columns.get_mut(*i).filter(|c| c.values.is_empty()) {
+                c.data_type = *t;
+            }
+        }
     }
 
     /// The columns of the query an M load left out without reading them: a connector's

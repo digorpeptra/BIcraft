@@ -1110,6 +1110,16 @@ impl Draw<'_> {
                 }
                 p
             }
+            "macro.run" => {
+                let on = self.r.one(&["current", "each"]);
+                json!({"macro": {"bicraft_macro": 1, "name": "Some edits", "steps": [
+                    {"command": "page.add", "params": {"display_name": "Macro"}, "makes": ["made"]},
+                    {"command": "page.rename", "params": {"page": "{{made}}", "display_name": "Made"}},
+                    {"command": "page.format", "params": {"background_color": self.r.one(COLORS)},
+                     "target": {"object": "page", "which": on}},
+                    {"command": "table.set", "params": {"description": "{{target}}"},
+                     "target": {"object": "table", "which": "each", "name": "*a*"}}]}})
+            }
             "measure.quick" => {
                 let base = dax_measure(&self.measure()?.1);
                 let c = self.column_field()?;
@@ -1682,6 +1692,22 @@ impl Draw<'_> {
                     }
                 }
             }
+            "visual.set_events" | "visual.add_event" => {
+                let mut p = self.at_where(|v| {
+                    v.visual_type
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with("bicraftLineAreaPlus"))
+                })?;
+                if id == "visual.set_events" {
+                    let m = self.s.model.as_ref()?;
+                    let made = m.tables.iter().find(|t| t.name.starts_with("Events"))?;
+                    p["table"] = json!(made.name);
+                } else {
+                    p["date"] = json!(format!("2025-01-{:02}", 1 + self.r.below(28)));
+                    p["title"] = json!(self.text());
+                }
+                p
+            }
             "visual.toggle_node" => {
                 let mut p = self.at_where(|v| {
                     v.visual_type
@@ -2116,6 +2142,22 @@ impl Draw<'_> {
                 let clip = self.read("visual.copy", at)?;
                 json!({"page": self.page()?, "clip": clip})
             }
+            "visual.replace_fields" => {
+                let mut p = self.at_where(|v| !v.fields.is_empty())?;
+                let clip = self.read("visual.copy", p.clone())?;
+                let fields: Vec<&Value> = clip["fields"].as_array()?.iter().collect();
+                if fields.is_empty() {
+                    return None;
+                }
+                let from = self.r.one(&fields);
+                let to = match from["kind"].as_str() {
+                    _ if self.r.chance(20) => None,
+                    Some("measure") => Some(self.value_field()?),
+                    _ => Some(self.column_field()?),
+                };
+                p["fields"] = json!([{"from": from["field"], "to": to}]);
+                p
+            }
             "visual.copy_format" => {
                 let (p, v) = self.several(2)?;
                 json!({"page": p, "from": v[0], "to": [v[1]]})
@@ -2185,6 +2227,14 @@ impl Draw<'_> {
                     _ => None,
                 })?;
                 json!({"page": p, "visual": v.name, "target": dax_measure(&m), "color": self.color()})
+            }
+            "visual.heat_grid" => {
+                let (rows, columns) = (self.column_field()?, self.column_field()?);
+                if rows == columns {
+                    return None;
+                }
+                json!({"page": self.page()?, "rows": rows, "columns": columns, "measure": self.value_field()?,
+                       "totals": self.r.chance(50)})
             }
             "visual.conditional" => {
                 let mut p = self.at_type(&["tableEx", "pivotTable", "card", "clusteredColumnChart"])?;

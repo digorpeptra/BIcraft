@@ -253,22 +253,43 @@ impl TextOrder {
 pub struct Bound {
     order: TextOrder,
     text: String,
-    /// One more than the weight of each of its characters, and of each ASCII one (0: one that does not decide
-    /// alone); `None`: it is no plain ASCII text, or the language moves such letters.
-    weights: Option<(Vec<u32>, Box<[u32; 256]>)>,
+    /// `None`: it is no ASCII text of characters that decide, or the language moves such letters.
+    weights: Option<Weights>,
 }
+
+/// See [`Bound`].
+#[derive(Debug, Clone)]
+struct Weights {
+    /// Those of its characters, the ones passed over left out.
+    own: Vec<u32>,
+    /// None is passed over.
+    plain: bool,
+    /// More than the weight of each ASCII character, [`PASSED`] for one that is passed over, 0 for the others.
+    all: Box<[u32; 256]>,
+}
+
+/// Stands for the weight of `-` and `'`, which only tell apart texts of the same letters.
+const PASSED: u32 = 1;
 
 impl Bound {
     pub fn new(order: TextOrder, text: &str) -> Bound {
-        let weights = (order.ascii && is_plain_ascii(text)).then(|| {
-            let mut all = Box::new([0u32; 256]);
-            for (c, w) in (0u8..=u8::MAX).zip(all.iter_mut()) {
-                if c.is_ascii() && is_plain_ascii(char::from(c).encode_utf8(&mut [0; 4])) {
-                    *w = ascii_weight(c).saturating_add(1);
-                }
+        let mut all = Box::new([0u32; 256]);
+        for (c, w) in (0u8..=u8::MAX).zip(all.iter_mut()) {
+            if matches!(c, b'-' | b'\'') {
+                *w = PASSED;
+            } else if c.is_ascii() && is_plain_ascii(char::from(c).encode_utf8(&mut [0; 4])) {
+                *w = ascii_weight(c).saturating_add(PASSED).saturating_add(1);
             }
-            let of = |c: u8| all.get(usize::from(c)).copied().unwrap_or(0);
-            (text.bytes().map(of).collect(), all)
+        }
+        let of: Vec<u32> = text
+            .bytes()
+            .map(|c| all.get(usize::from(c)).copied().unwrap_or(0))
+            .collect();
+        let tells = order.ascii && of.iter().all(|w| *w != 0) && of.iter().any(|w| *w != PASSED);
+        let weights = tells.then(|| Weights {
+            plain: !of.contains(&PASSED),
+            own: of.into_iter().filter(|w| *w != PASSED).collect(),
+            all,
         });
         Bound {
             order,
@@ -279,23 +300,11 @@ impl Bound {
 
     /// The place of `text` beside this one.
     pub fn place_of(&self, text: &str) -> Ordering {
-        if let Some((own, all)) = &self.weights {
-            let (mut told, mut plain) = (Ordering::Equal, true);
-            let mut own = own.iter();
-            for c in text.bytes() {
-                let w = all.get(usize::from(c)).copied().unwrap_or(0);
-                plain &= w != 0;
-                if told.is_eq() {
-                    // (a text is after its beginning)
-                    told = own.next().map_or(Ordering::Greater, |o| w.cmp(o));
-                }
-            }
-            if plain {
-                return told.then_with(|| own.next().map_or(Ordering::Equal, |_| Ordering::Less));
-            }
-        }
-        let told = self.after_the_same_start(text);
-        told.unwrap_or_else(|| self.order.compare_without_case(text, &self.text))
+        self.weights
+            .as_ref()
+            .and_then(|w| w.place_of(text.as_bytes()))
+            .or_else(|| self.after_the_same_start(text))
+            .unwrap_or_else(|| self.order.compare_without_case(text, &self.text))
     }
 
     /// [`Bound::place_of`] by what comes after the start that both texts have, whatever its letters: long names that differ by
@@ -318,6 +327,38 @@ impl Bound {
         let cut = (0..=same).rev().find(|at| parts(x, *at) && parts(y, *at))?;
         let (a, b) = (text.get(cut..)?, self.text.get(cut..)?);
         self.order.compare_ascii(a, b)
+    }
+}
+
+impl Weights {
+    /// The place of the text `text`, as soon as a letter tells it: the letters come before all else in the order, each after
+    /// those before it. `None`: they do not tell.
+    #[inline]
+    fn place_of(&self, text: &[u8]) -> Option<Ordering> {
+        let (mut own, mut plain, mut some) = (self.own.iter(), self.plain, false);
+        for (i, c) in text.iter().enumerate() {
+            let w = match self.all.get(usize::from(*c)).copied().unwrap_or(0) {
+                0 => return None,
+                PASSED => {
+                    plain = false;
+                    continue;
+                }
+                w => w,
+            };
+            some = true;
+            // (a text is after its beginning)
+            let told = own.next().map_or(Ordering::Greater, |o| w.cmp(o));
+            if told.is_ne() {
+                // (no language here makes another letter of one and the mark after it: left to the keys all the same)
+                let alone = text.get(i.saturating_add(1)).is_none_or(u8::is_ascii);
+                return alone.then_some(told);
+            }
+        }
+        match own.next() {
+            Some(_) if some || plain => Some(Ordering::Less),
+            None if plain => Some(Ordering::Equal),
+            _ => None,
+        }
     }
 }
 
@@ -350,6 +391,22 @@ mod tests {
             "a b",
             "a-b",
             "a'b",
+            "-ab",
+            "ab-",
+            "a--b",
+            "-",
+            "'",
+            "--",
+            "b-",
+            "b-c",
+            "a-c",
+            "ac",
+            "a\u{30a}",
+            "ab\u{301}",
+            "b\u{301}",
+            "a-\u{301}",
+            "a\u{1}b",
+            "a-é",
             "b",
             "SIN12",
             "sin12",
@@ -409,8 +466,28 @@ mod tests {
             "x 1",
             "x 1\u{301}",
             "x 1\u{301}2",
+            "n\u{303}",
+            "nz",
+            "o",
+            "s\u{30c}",
+            "sz",
+            "t",
+            "o\u{308}",
+            "a\u{328}",
         ];
-        for culture in [None, Some("fr-FR"), Some("da-DK"), Some("tr-TR"), Some("cs-CZ")] {
+        for culture in [
+            None,
+            Some("nb-NO"),
+            Some("es-ES"),
+            Some("pl-PL"),
+            Some("lv-LV"),
+            Some("ro-RO"),
+            Some("is-IS"),
+            Some("fr-FR"),
+            Some("da-DK"),
+            Some("tr-TR"),
+            Some("cs-CZ"),
+        ] {
             let order = TextOrder::for_culture(culture);
             for b in texts {
                 let bound = Bound::new(order, b);

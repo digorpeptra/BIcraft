@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{ColumnChunks, ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows};
+use bicraft_env::deadline::TellStopped;
 use serde_json::{Value, json};
 
 use crate::arrow::{self, Kept};
@@ -243,7 +244,7 @@ impl Client {
                 Ok(r) => r,
                 Err(e) if !last => {
                     let _ = e;
-                    std::thread::sleep(delay);
+                    bicraft_env::deadline::sleep(delay);
                     delay = delay.saturating_mul(2);
                     continue;
                 }
@@ -325,7 +326,7 @@ impl Client {
                         .map(|s| Duration::from_secs(s.min(60)))
                         .unwrap_or(delay)
                         .max(self.settings.retry_delay);
-                    std::thread::sleep(wait);
+                    bicraft_env::deadline::sleep(wait);
                     delay = delay.saturating_mul(2);
                 }
                 _ => {
@@ -491,6 +492,11 @@ impl Client {
             return Err(net(format!("Databricks {}: unexpected statement id", self.host)).into());
         }
         let deadline = started + self.settings.max_wait;
+        let cancel = format!("/api/2.0/sql/statements/{id}/cancel");
+        // (its warehouse does not go on for nobody)
+        let _stopped = TellStopped::new(|| {
+            let _ = self.call(Method::Post, &cancel, None);
+        });
         let mut poll = self.settings.poll_initial;
         loop {
             let state = resp
@@ -502,11 +508,7 @@ impl Client {
                 "SUCCEEDED" => break,
                 "PENDING" | "RUNNING" => {
                     if Instant::now() >= deadline {
-                        let _ = self.call(
-                            Method::Post,
-                            &format!("/api/2.0/sql/statements/{id}/cancel"),
-                            None,
-                        );
+                        let _ = self.call(Method::Post, &cancel, None);
                         return Err(net(format!(
                             "Databricks {}: the statement did not finish within {} s (cancelled)",
                             self.host,
@@ -514,7 +516,7 @@ impl Client {
                         ))
                         .into());
                     }
-                    std::thread::sleep(poll);
+                    bicraft_env::deadline::sleep(poll);
                     poll = poll.saturating_mul(2).min(self.settings.poll_max);
                     resp = self.call(Method::Get, &format!("/api/2.0/sql/statements/{id}"), None)?;
                 }

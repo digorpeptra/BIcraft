@@ -83,7 +83,12 @@ impl State {
     /// Says that the answer of the visual being evaluated lacks `what`: the first reason is kept.
     pub(super) fn note_lack(&mut self, what: Lacks, why: impl Into<String>) {
         if !self.lacks.iter().any(|(w, _)| *w == what) {
-            self.lacks.push((what, why.into()));
+            let mut why = why.into();
+            // (what a role hides has no name in an answer, for the author who views as the role either)
+            if why.ends_with(crate::snapshot::BY_OLS) {
+                why = crate::snapshot::CONCEALED.into();
+            }
+            self.lacks.push((what, why));
         }
     }
 }

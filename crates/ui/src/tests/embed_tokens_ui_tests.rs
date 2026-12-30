@@ -179,15 +179,27 @@ fn the_screen_speaks_french() {
 /// A frame on a server: the snapshot's `view.embed_export` as its token says, in the report-only
 /// view; the actions it asked the source to export.
 fn frame(pdf: bool, data: bool) -> (Harness<'static, App>, Rc<RefCell<Vec<Value>>>) {
+    frame_answered(pdf, data, |_| {
+        Err("this embed token does not allow this export".into())
+    })
+}
+
+/// [`frame`], its server answering an export with `answer`.
+fn frame_answered(
+    pdf: bool,
+    data: bool,
+    answer: fn(&Value) -> Result<Value, String>,
+) -> (Harness<'static, App>, Rc<RefCell<Vec<Value>>>) {
     let link: Rc<RefCell<Option<Link>>> = Default::default();
     let asked: Rc<RefCell<Vec<Value>>> = Default::default();
-    struct Source(Rc<RefCell<Option<Link>>>, Rc<RefCell<Vec<Value>>>);
+    type Answer = fn(&Value) -> Result<Value, String>;
+    struct Source(Rc<RefCell<Option<Link>>>, Rc<RefCell<Vec<Value>>>, Answer);
     impl Driver for Source {
         fn request(&self, r: Request) {
             if let Request::Export { tag, action } = r {
+                let result = (self.2)(&action);
                 self.1.borrow_mut().push(action);
                 if let Some(l) = self.0.borrow().as_ref() {
-                    let result = Err("this embed token does not allow this export".into());
                     l.send(Update::Ran { tag, result });
                 }
             }
@@ -197,7 +209,7 @@ fn frame(pdf: bool, data: bool) -> (Harness<'static, App>, Rc<RefCell<Vec<Value>
     let (kept, log) = (Rc::clone(&link), Rc::clone(&asked));
     shell.start_source = Box::new(move |_, l| {
         *kept.borrow_mut() = Some(l);
-        Running::Driven(Box::new(Source(Rc::clone(&kept), Rc::clone(&log))))
+        Running::Driven(Box::new(Source(Rc::clone(&kept), Rc::clone(&log), answer)))
     });
     let mut app = App::new("en-US", shell).with_sync_render();
     app.open_path(Path::new("sales.pbip"));
@@ -302,4 +314,51 @@ fn a_frames_reader_picks_the_pages_to_export() {
             None => assert_eq!(asked.borrow().len(), before),
         }
     }
+}
+
+/// A frame says what became of an export, on the screen and to a screen reader: the file saved, or
+/// the print dialog; until the next export or another page (G502).
+#[test]
+fn a_frame_says_what_its_export_saved() {
+    let (mut h, _) = frame_answered(true, false, |action| {
+        let mut v = json!({"download": "api/download/0", "name": "sales.pdf"});
+        // a browser that cannot print saves the file, and the answer has no `printed`
+        if action["action"] == "print" && action["pages"] == "current" {
+            v["printed"] = json!(true);
+        }
+        Ok(v)
+    });
+    // as the browser takes them: when they change
+    let (mut words, mut last) = (crate::outline::Follower::default(), String::new());
+    let mut said = |h: &Harness<'static, App>| {
+        if let Some(o) = words.changed(h.state()) {
+            last = o.message;
+        }
+        last.clone()
+    };
+    assert_eq!(said(&h), "");
+    for (button, words) in [
+        ("Export to PDF", "Downloaded: sales.pdf"),
+        ("Print", "print dialog: sales.pdf"),
+        ("Export to PDF", "Downloaded: sales.pdf"),
+    ] {
+        h.get_by_label(button).click();
+        steps(&mut h, 4);
+        assert!(
+            h.query_all_by_label_contains(words).count() > 0,
+            "{button}: {words}"
+        );
+        let heard = said(&h);
+        assert!(heard.contains(words), "{button}: {heard:?}");
+    }
+    let other = crate::page_tabs::tab_pages(&h.state().loaded.as_ref().unwrap().snap)[1]
+        .name
+        .clone();
+    h.state_mut().interact(json!({"action": "page", "page": other}));
+    let mut snap = (*h.state().loaded.as_ref().unwrap().snap).clone();
+    snap["report"]["active_page"] = json!(other);
+    h.state_mut().loaded.as_mut().unwrap().snap = std::sync::Arc::new(snap);
+    steps(&mut h, 4);
+    assert_eq!(said(&h), "", "the page shown is said, not the file of another");
+    assert!(h.query_by_label_contains("Downloaded").is_none());
 }

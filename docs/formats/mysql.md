@@ -24,6 +24,9 @@ and connectors (GPL) were not read; no GPL code or crate is used. The tests run 
 scripted server of our own (`crates/mysql/src/fake.rs`) and once against a real MySQL server
 (below).
 
+**A statement given up** (2026-12-29, G1096). When whoever asked leaves (a cancelled visual, a command whose time is over), the connection is closed and the server is asked on another one, signed in the same way, to end it: `KILL CONNECTION <id>`, the
+identifier being the one of the handshake (MySQL Reference Manual, *KILL Statement*: a user may end its own threads). `KILL QUERY` passes over a statement the server has not begun. Tried on MariaDB 10.11.14.
+
 ## The function
 
 `MySQL.Database(server, database [, options])`:

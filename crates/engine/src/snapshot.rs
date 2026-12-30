@@ -229,6 +229,18 @@ impl Session {
     }
 }
 
+/// The snapshot's `ui`; a server's reader is told that the report's own culture writes its numbers in
+/// every visual (`numbers`), where a window's language writes those of BIcraft's visuals.
+fn ui_json(s: &Session) -> Value {
+    let mut ui = s.ui_language_now().snapshot_json();
+    if let Some(o) = ui.as_object_mut()
+        && crate::call_scope::has_reader_language()
+    {
+        o.insert("numbers".into(), json!("report"));
+    }
+    ui
+}
+
 fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Value {
     // this view's View as (a viewer's own state on a server), for every evaluation below
     let _view_as = crate::call_scope::view_as(view.view_as().cloned());
@@ -414,7 +426,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         "dax_queries": crate::dax_queries::snapshot(s),
         "tmdl_scripts": crate::dax_queries::snapshot_of(s, crate::dax_queries::View::Tmdl),
         "last_command": s.last_command_now(),
-        "ui": s.ui_language_now().snapshot_json(),
+        "ui": ui_json(s),
         "display_culture": null,
         "model": model,
         "model_error": s.model_error,
@@ -1818,6 +1830,8 @@ fn filter_cards(cfg: Option<&Value>, hidden: Option<&Result<Hidden, String>>) ->
 /// What object-level security shows of a visual that needs a hidden object (Microsoft Learn:
 /// the message of a field that cannot be found).
 pub(crate) const CONCEALED: &str = "View as: cannot find a field this visual uses (object-level security)";
+/// How the evaluator ends the error of an object that a role hides (`preview_rls.rs`).
+pub(crate) const BY_OLS: &str = "(object-level security)";
 
 /// A [`concealed`] visual: its place and type, no field, filter, title or formatting, and the
 /// error (the roles' own reason when they cannot be applied).
