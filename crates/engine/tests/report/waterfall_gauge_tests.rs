@@ -1258,14 +1258,34 @@ fn the_multiples_split_into_a_grid_of_gauges() {
     places.sort_unstable();
     places.dedup();
     assert_eq!(places.len(), 5, "{arc:?}");
-    // forty stores: 36 gauges, the four last left out
-    let many = titles("gauge_multiples_bullet_many");
-    assert_eq!(
-        many.iter().filter(|t| t.0.starts_with("Store")).count(),
-        36,
-        "{many:?}"
-    );
-    assert!(!many.iter().any(|t| t.0 == "Store 36"));
+    // forty stores: 36 gauges where they have room, the four last left out; fewer in less room;
+    // the first ones are drawn and the others counted, either way
+    let (_, _, input, w, h) = cases()
+        .into_iter()
+        .find(|c| c.0 == "gauge_multiples_bullet_many")
+        .unwrap();
+    let drawn = |w: f64, h: f64| {
+        let out = chart_pack::layout("gauge", &input, w, h).json();
+        let texts: Vec<&str> = out["prims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect();
+        let n = texts.iter().filter(|t| t.starts_with("Store ")).count();
+        for i in 0..40 {
+            let name = format!("Store {i}");
+            assert_eq!(texts.contains(&name.as_str()), i < n, "{name}: {texts:?}");
+        }
+        let left = format!("{}", 40 - n);
+        assert!(
+            texts.iter().any(|t| t.contains("not drawn") && t.contains(&left)),
+            "{left}: {texts:?}"
+        );
+        n
+    };
+    assert_eq!(drawn(1200.0, 1000.0), 36);
+    assert!((1..36).contains(&drawn(w, h)));
 }
 
 #[test]
@@ -1951,7 +1971,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "1.0.19.0"), ("gauge", "1.0.19.0")] {
+    for (kind, version) in [("waterfall", "1.0.21.0"), ("gauge", "1.0.22.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));

@@ -68,8 +68,8 @@ pub(in crate::preview) fn unmatched(model: &SemanticModel, many: &[CellValue], o
 
 /// The tables related to those of `gs` that no group is of. One whose keys the source does not
 /// tell is read as it is, so the dimensions it is related to keep their keys
-/// (`super::Dim::keyless`). `None`: an inactive relationship between two tables of the groups may give a
-/// blank row the visual shows, and the source does not tell.
+/// (`super::Dim::keyless`). `None`: a relationship of a table of the groups may give it a blank row the visual
+/// shows, and the source does not tell.
 pub(super) fn of<'m>(
     s: &Session,
     model: &'m SemanticModel,
@@ -104,6 +104,15 @@ pub(super) fn of<'m>(
         }
         // a dimension nothing reads nor filters
         if inside && !within(gs, to) {
+            // (but where `from` is a one side too, the rows of `to` without a match give it a blank row, which a value
+            // that is not of the groups alone shows)
+            let one = |c: &Option<String>| c.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("one"));
+            let filtered = pushed
+                .iter()
+                .any(|(x, c)| std::ptr::eq(*x, from) && !c.is_empty());
+            if one(&r.from_cardinality) && !strict && !filtered {
+                return None;
+            }
             out.left_out.push(i);
             continue;
         }
@@ -129,6 +138,11 @@ pub(super) fn of<'m>(
     }
     for (x, links) in tables {
         if links.iter().any(|(.., b)| b.is_none()) {
+            // (the groups of the table itself hold no key of it)
+            let of_groups = |to: &Table| gs.iter().any(|g| std::ptr::eq(g.table, to));
+            if links.iter().any(|(_, to, b)| b.is_none() && of_groups(to)) {
+                return None;
+            }
             for d in gs.iter_mut().flat_map(|g| g.dims.iter_mut()) {
                 d.keyless &= !links.iter().any(|(_, to, _)| std::ptr::eq(*to, d.table));
             }
@@ -144,7 +158,7 @@ pub(super) fn of<'m>(
 }
 
 /// Whether the cardinality `c` of a relationship's to end is many: such a relationship gives no blank row.
-fn many_side(c: &Option<String>) -> bool {
+pub(in super::super) fn many_side(c: &Option<String>) -> bool {
     c.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("many"))
 }
 
@@ -233,5 +247,5 @@ pub(super) fn blank_row(t: &Table) -> Option<LiteralTable> {
         let blank = ColData::from_stored(vec![CellValue::Null]).ok()?;
         columns.insert(c.name.to_lowercase(), Arc::new(blank));
     }
-    Some(LiteralTable { rows: 1, columns })
+    Some(LiteralTable::of(1, columns))
 }

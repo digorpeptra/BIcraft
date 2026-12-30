@@ -6,8 +6,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::config::{
-    AccessMode, Config, EDITOR_GROUP, EMAIL_HEADER, GROUPS_HEADER, KIND, MANAGER, OWNER_GROUP,
-    POD_MARGIN_MIB, READER_GROUP, Reclaim, SCOPE_HEADER, USER_HEADER, VERSION,
+    AccessMode, Config, EDITOR_GROUP, EMAIL_HEADER, GROUPS_HEADER, KIND, MANAGER, OWNER_GROUP, READER_GROUP,
+    Reclaim, SCOPE_HEADER, USER_HEADER, VERSION, pod_memory_mib,
 };
 use crate::spec::{Workspace, claim_name, object_name, read_name, recovery_claim_name};
 
@@ -139,7 +139,7 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
     let recovery = main && cfg.recovery.enabled;
     let c = &w.class;
     let pod_mem = if c.memory_limit_mib > 0 {
-        c.memory_limit_mib.saturating_add(POD_MARGIN_MIB)
+        pod_memory_mib(c.memory_limit_mib)
     } else {
         0
     };
@@ -545,7 +545,7 @@ mod tests {
         let c = &d["spec"]["template"]["spec"]["containers"][0];
         assert_eq!(d["spec"]["replicas"], 1);
         assert_eq!(d["spec"]["strategy"]["type"], "Recreate");
-        assert_eq!(c["resources"]["limits"]["memory"], "512Mi");
+        assert_eq!(c["resources"]["limits"]["memory"], "928Mi");
         assert_eq!(c["securityContext"]["readOnlyRootFilesystem"], true);
         assert_eq!(c["securityContext"]["capabilities"]["drop"][0], "ALL");
         assert_eq!(

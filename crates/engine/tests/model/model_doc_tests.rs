@@ -523,3 +523,51 @@ fn a_model_without_a_name_takes_the_files() {
     let md = text(&mut s, "markdown");
     assert!(md.starts_with("# Model documentation: Quarterly sales\n"), "{md}");
 }
+
+/// A text means the same in every format: an end of line that is a carriage return alone, an entity
+/// that is only text, and characters that count twice in a cell.
+#[test]
+fn a_text_is_the_same_in_every_format() {
+    let dir = TempDir::new("model-doc-texts");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    run(&mut s, "table.add", json!({"name": "T"}));
+    for (name, description) in [
+        ("Lines", "one\rtwo\r\nR&amp;D".to_string()),
+        ("Code", "\t1. first".to_string()),
+        ("Faces", "\u{1f600}".repeat(20_000)),
+    ] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "T", "name": name, "expression": "1", "description": description}),
+        );
+    }
+    let mut made = |ext: &str| {
+        let out = dir.path().join(format!("doc.{ext}"));
+        run(
+            &mut s,
+            "model.document",
+            json!({"out": out.display().to_string()}),
+        );
+        out
+    };
+    let html = read(&made("html"));
+    assert!(html.contains("<p>one\ntwo\nR&amp;amp;D</p>"));
+    let markdown = read(&made("md"));
+    assert!(markdown.contains("\none two R\\&amp;D\n"));
+    // neither code nor a list
+    assert!(markdown.contains("\n1\\. first\n"));
+    // a cell holds 32,767 UTF-16 units; a program that finds more calls the workbook damaged
+    let book = bicraft_opc::Package::open(&made("xlsx")).unwrap();
+    let sheets = book.parts.iter().filter(|p| p.name.starts_with("xl/worksheets/"));
+    let xml: String = sheets
+        .map(|p| String::from_utf8(p.data.clone()).unwrap())
+        .collect();
+    let longest = xml
+        .split("<t xml:space=\"preserve\">")
+        .filter_map(|t| t.split("</t>").next())
+        .map(|t| t.encode_utf16().count())
+        .max();
+    assert!(longest.is_some_and(|n| n > 20_000 && n <= 32_767), "{longest:?}");
+}

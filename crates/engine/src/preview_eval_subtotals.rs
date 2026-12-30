@@ -17,7 +17,7 @@ use bicraft_model::DataType;
 
 use super::super::Fail;
 use super::tables::pairs;
-use super::{Bind, ColId, Engine, FCtx, Scope, TCol, Tab, V, arg};
+use super::{Bind, ColId, Engine, FCtx, Scope, TCol, Tab, V, arg, lineage_at};
 use crate::preview::limit;
 
 /// Most levels read one by one.
@@ -322,7 +322,7 @@ impl Engine<'_, '_> {
                         return None;
                     }
                     let c = self.col_id(t, name)?;
-                    cols.iter().position(|x| x.lin == Some(c))?
+                    lineage_at(cols, c)?
                 }
                 None => {
                     let mut named = cols.iter();

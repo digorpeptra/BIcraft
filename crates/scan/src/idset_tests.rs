@@ -43,6 +43,9 @@ fn an_id_is_new_once_wherever_the_others_lie() {
         }
         assert!(want.iter().all(|id| set.has(*id)));
         assert!(!set.has(u32::MAX));
-        assert!(set.bytes() <= (NEAR_BITS / 8).max(rows * 32), "{max} {rows}");
+        assert!(
+            set.bytes() <= (NEAR_BITS.get() / 8).max(rows * 32),
+            "{max} {rows}"
+        );
     }
 }

@@ -94,6 +94,14 @@
     {"en": "warning", "note": "a proposal: not read on a page", "to": "aviso", "source": ""},
     {"en": "bug report", "note": "a proposal: not read on a page", "to": "relato de erro", "said": ["relato"], "source": ""},
     {"en": "data bar", "note": "a proposal: not read on a page", "to": "barra de dados", "said": ["barras de dados", "barra de dados"], "source": ""},
-    {"en": "trend line", "note": "a proposal: not read on a page", "to": "linha de tendência", "said": ["linhas de tendência", "linha de tendência"], "source": ""}
+    {"en": "trend line", "note": "a proposal: not read on a page", "to": "linha de tendência", "said": ["linhas de tendência", "linha de tendência"], "source": ""},
+    {"en": "annotation", "note": "a proposal: not read on a page", "to": "anotação", "said": ["anotaç"], "source": ""},
+    {"en": "cache", "note": "a proposal: not read on a page", "to": "cache", "source": ""},
+    {"en": "custom visual", "note": "a proposal: not read on a page", "to": "visual personalizado", "said": ["visual personalizado", "visuais personalizados"], "source": ""},
+    {"en": "environment variable", "note": "a proposal: not read on a page", "to": "variável de ambiente", "said": ["variável de ambiente", "variáveis de ambiente"], "source": ""},
+    {"en": "identifier", "note": "a proposal: not read on a page", "to": "identificador", "source": ""},
+    {"en": "lineage", "note": "a proposal: not read on a page", "to": "linhagem", "source": ""},
+    {"en": "placeholder", "note": "a proposal: not read on a page", "to": "espaço reservado", "said": ["espaço reservado", "espaços reservados"], "source": ""},
+    {"en": "synonym", "note": "a proposal: not read on a page", "to": "sinônimo", "source": ""}
   ]
 }

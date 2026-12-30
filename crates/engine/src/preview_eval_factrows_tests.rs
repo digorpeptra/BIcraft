@@ -222,6 +222,9 @@ fn query(r: &mut Rng) -> String {
 /// reference answers and the path runs.
 fn differs(s: &mut crate::Session, q: &str, counts: &mut (u64, u64)) -> Option<String> {
     let reference = evaluate(s, q, false);
+    if let Some(why) = super::batch::plan_differs(s, q, &reference, 1e3) {
+        return Some(why);
+    }
     set_facts_off(true);
     s.execute("dax.clear_cache", &json!({})).unwrap();
     let lists = evaluate(s, q, true);
@@ -246,6 +249,7 @@ fn differs(s: &mut crate::Session, q: &str, counts: &mut (u64, u64)) -> Option<S
 
 #[test]
 fn a_filter_over_a_fact_tables_rows_gives_what_its_list_of_rows_gives() {
+    let _evaluator = crate::preview::by_evaluator();
     let cases: u64 = bicraft_env::var("BICRAFT_FUZZ_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -344,6 +348,7 @@ fn repeat_rows(s: &crate::Session, sp: &Spec, r: &mut Rng) {
 
 #[test]
 fn a_condition_sees_the_equal_rows_and_the_blank_row() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut counts = (0u64, 0u64);
     let mut failures = Vec::new();
     for seed in 0xE0A1_0001..0xE0A1_0001 + 6u64 {
@@ -393,6 +398,7 @@ fn a_condition_sees_the_equal_rows_and_the_blank_row() {
 /// `CALCULATE` that leaves the row some of its filters, or none.
 #[test]
 fn conditions_made_of_measures_take_the_path() {
+    let _evaluator = crate::preview::by_evaluator();
     let sp = Spec {
         rows: 240,
         products: 9,
@@ -447,6 +453,7 @@ fn conditions_made_of_measures_take_the_path() {
 /// evaluated over them reads these rows alone; the others are the evaluator's, cell by cell.
 #[test]
 fn a_condition_with_a_value_of_each_cell_is_one_pass() {
+    let _evaluator = crate::preview::by_evaluator();
     let sp = Spec {
         rows: 400,
         products: 9,

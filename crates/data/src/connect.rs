@@ -1982,6 +1982,42 @@ pub enum ConnectErrorKind {
     Unsupported,
 }
 
+thread_local! {
+    /// How the last connector call of this thread failed, until [`take_failure`].
+    static FAILED: std::cell::Cell<Option<ConnectErrorKind>> = const { std::cell::Cell::new(None) };
+}
+
+/// Notes that a connector call failed so: the error of an evaluation does not tell a network that was down from
+/// credentials that were refused.
+pub(crate) fn note_failure(kind: ConnectErrorKind) {
+    FAILED.with(|f| f.set(Some(kind)));
+}
+
+/// Takes to the thread that waits for an evaluation how the last connector call of the evaluation's own thread failed.
+#[derive(Default)]
+pub(crate) struct FailureRelay(std::sync::Mutex<Option<ConnectErrorKind>>);
+
+impl FailureRelay {
+    /// `f`, on the thread of the evaluation.
+    pub(crate) fn within<T>(&self, f: impl FnOnce() -> T) -> T {
+        let made = f();
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = take_failure();
+        made
+    }
+
+    /// Notes it on the thread that waited.
+    pub(crate) fn arrived(&self) {
+        if let Some(kind) = *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            note_failure(kind);
+        }
+    }
+}
+
+/// How the last connector call of this thread failed since this was last asked; `None`: none did.
+pub fn take_failure() -> Option<ConnectErrorKind> {
+    FAILED.with(std::cell::Cell::take)
+}
+
 /// A connector error. The message never carries a credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectError {

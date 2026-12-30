@@ -625,7 +625,8 @@ without roles.
   An editor's or owner's view has none; the editor's own View as banner is unchanged.
 - **What they see of the model.** The snapshot's model part and the DAX `INFO` functions list
   only what the roles may see (`crates/engine/src/role_metadata.rs`): no table or column hidden by
-  their object-level security (hidden when every role of the reader hides it), and nothing
+  their object-level security (hidden when every role of the reader hides it, a role that hides a table hiding
+  its columns), and nothing
   computed from one, directly or through another such object. Microsoft Learn ("Object-level
   security", Restrictions) restricts the measures, KPIs and detail rows expressions that
   reference a secured object; it is silent on calculated columns, calculated tables, calculation
@@ -694,7 +695,8 @@ without roles.
 - **Errors (2026-12-24, G566).** When a role's row filter fails, the reader reads that the filters of its
   roles cannot be applied, never why: the reason quoted the row the filter failed on. The author sees it
   with View as. A query or `table.rows` that names a hidden table, column or measure gets the answer of a
-  name the model does not have, and so does nothing to say that it exists.
+  name the model does not have, and so does nothing to say that it exists. A query may define a column, a measure
+  or a table under such a name, as if it were free (2026-12-29, G1080), and See records names no hidden column.
 - **Aggregation tables (2026-12-24, G566).** A user-defined aggregation table holds sums over every row of its
   detail table, which a role's filter does not reach. The server's roles hide it as object security does: no
   query or visual of the reader reads it, and what is computed from it goes too (Microsoft Learn,
@@ -706,6 +708,10 @@ without roles.
 - **What the roles do not filter.** As in Power BI, a calculated table or column holds what its formula gave over
   every row when the data was refreshed: a total per region stored in a column shows to who sees the
   region, whatever sales the roles hide. Secure the calculated table, or use a measure.
+- **The report's own measures (2026-12-29, G1080).** One over a hidden object, directly or through another, is left
+  out of the list the page is sent, and a visual of it is shown as one that needs a hidden object.
+- **A hidden key (2026-12-29, G1080).** A relationship by a hidden column of a table that is not hidden filters as
+  without the roles, as Microsoft Learn says ("Object-level security", Restrictions); no name reads the key.
 - **How it is checked.** `crates/mcp/tests/http_viewer/unseen.rs` serves one report to a reader of six roles
   and asks everything a client can send: the page and its views, windows, searches, See records, tooltips,
   drillthrough, bookmarks, filters, exports, some 130 DAX queries, `table.rows`, and an embed frame. An evaluator

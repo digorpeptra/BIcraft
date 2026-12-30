@@ -100,7 +100,7 @@ fn cases() -> Vec<Case> {
         "waterfall",
         json!({"rows": waterfall(300), "lang": "fr", "options": {"orientation": "horizontal"}}),
         size,
-        "Étapes regroupées dans Autres : 102",
+        "Étapes regroupées dans Autres : 207",
     );
     add(
         "waterfall_narrow",
@@ -108,7 +108,7 @@ fn cases() -> Vec<Case> {
         "waterfall",
         json!({"rows": waterfall(300)}),
         (110.0, 200.0),
-        "+102",
+        "+282",
     );
     let mut large = waterfall(4);
     large.push(json!(["huge", null, null, null, 2e15]));

@@ -19,7 +19,7 @@ use crate::{Session, Source};
 /// Most rows of a column read to be searched.
 const MAX_SEARCHED_ROWS: usize = 2_000_000_000;
 /// Largest backup decompressed to be searched, as a query's.
-const MAX_BACKUP: usize = 8 << 30;
+const MAX_BACKUP: usize = if usize::BITS > 32 { 8 << 30 } else { usize::MAX };
 
 /// A project's rows as a `DataModel`, before anything is replaced.
 pub(crate) struct Rows {
@@ -46,15 +46,35 @@ pub(crate) fn newest(s: &Session, model: &SemanticModel) -> Result<Option<Rows>,
         }
         Err(_) => None,
     };
-    let Some(kept) = kept else {
+    // the tables given another query since the cache: its rows of them are none of theirs
+    let view = crate::newest_rows::of(s).and_then(|n| n.view.clone());
+    let other = |t: &bicraft_model::Table| {
+        let lower = t.name.to_lowercase();
+        let query = t.partitions.iter().all(|p| crate::mquery::is_m(&p.source_type));
+        query
+            && !kept.as_ref().is_some_and(|k| k.has(t))
+            && view
+                .as_ref()
+                .is_some_and(|v| v.defined.contains(&lower) || v.incomplete.contains(&lower))
+    };
+    if cache.is_none() && kept.is_none() {
+        return Ok(None);
+    }
+    if kept.is_none() && view.is_none() {
         return Ok(cache.map(|bytes| Rows {
             bytes,
             model: model.clone(),
             without: Vec::new(),
         }));
-    };
-    let shaped = kept.shaped(model);
-    let without = kept.outdated(model);
+    }
+    let shaped = kept.as_ref().map_or_else(|| model.clone(), |k| k.shaped(model));
+    let mut without = kept.as_ref().map_or_else(Vec::new, |k| k.outdated(model));
+    // (a query over files or a source is not run for a copy)
+    for t in shaped.tables.iter().filter(|t| other(t)) {
+        if !without.contains(&t.name) && !crate::kept_data::runs_by_itself(s, t) {
+            without.push(t.name.clone());
+        }
+    }
     // no rows, whatever the cache has
     let mut read = shaped.clone();
     for t in read.tables.iter_mut().filter(|t| without.contains(&t.name)) {
@@ -70,19 +90,20 @@ pub(crate) fn newest(s: &Session, model: &SemanticModel) -> Result<Option<Rows>,
     let left = Mutex::new(Vec::new());
     let (bytes, without) = match (cache, cached) {
         (Some(cache), Some(cached)) => {
-            let read = crate::convert::align_with_cache(&read, &cached);
+            let read = crate::newest_rows::aligned(&read, &cached);
             // a table the last refresh did not read has the cache's rows
             let held = |n: &str| cached.tables.iter().any(|t| t.name == n);
             let stored = read
                 .tables
                 .iter()
                 .filter(|t| t.partitions.iter().all(|p| crate::mquery::is_m(&p.source_type)))
-                .filter(|t| held(&t.name) && !without.contains(&t.name) && !kept.has(t))
+                .filter(|t| held(&t.name) && !without.contains(&t.name) && !other(t))
+                .filter(|t| !kept.as_ref().is_some_and(|k| k.has(t)))
                 .map(|t| t.name.clone());
             let ld = crate::pbix_struct::Load {
                 pool: Some(s.preview.memory_pool()),
                 stored: stored.collect(),
-                kept: Some(kept),
+                kept,
                 left: Some(&left),
                 ..crate::pbix_struct::Load::files(None)
             };
@@ -91,7 +112,7 @@ pub(crate) fn newest(s: &Session, model: &SemanticModel) -> Result<Option<Rows>,
         }
         // no cache, or one that does not read
         _ => {
-            let (bytes, emptied) = crate::pbix_new::data_model(&read, None, Some(kept), true)?;
+            let (bytes, emptied) = crate::pbix_new::data_model(&read, None, kept, None, None, true)?;
             let mut all = without;
             all.extend(emptied);
             (bytes, all)
@@ -106,6 +127,9 @@ pub(crate) fn newest(s: &Session, model: &SemanticModel) -> Result<Option<Rows>,
             crate::kept_rows::named(&names)
         ));
     }
+    let bytes = bytes
+        .into_vec()
+        .map_err(|e| format!("the rows cannot be read back: {e}"))?;
     Ok(Some(Rows {
         bytes,
         model: shaped,

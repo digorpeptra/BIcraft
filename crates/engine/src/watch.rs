@@ -143,17 +143,17 @@ pub fn unchecked(snap: &serde_json::Value) -> bool {
     pending.and_then(serde_json::Value::as_bool) == Some(true)
 }
 
-/// Whether a visual of the snapshot has no values for want of memory: others let go of theirs, so the
-/// snapshot is not one to keep.
-pub fn short_of_memory(snap: &serde_json::Value) -> bool {
+/// Whether a visual of the snapshot lacks values for want of memory or time: others let go of theirs, and what was
+/// prepared stays, so the snapshot is not one to keep.
+pub fn short_for_now(snap: &serde_json::Value) -> bool {
     let pages = snap.pointer("/report/pages").and_then(|p| p.as_array());
     let visuals = pages
         .into_iter()
         .flatten()
         .filter_map(|p| p.get("visuals")?.as_array());
     visuals.flatten().any(|v| {
-        let reason = v.pointer("/data/reason").and_then(|r| r.as_str());
-        reason.is_some_and(bicraft_mem::Refused::is_said_in)
+        v.get("data")
+            .is_some_and(|d| crate::preview::short_for_now(d).is_some())
     })
 }
 
@@ -175,7 +175,11 @@ fn waiting(page: &serde_json::Value) -> usize {
             .get("fields")
             .and_then(|f| f.as_array())
             .is_some_and(|f| !f.is_empty());
-        (bound && v.get("data").is_none_or(serde_json::Value::is_null)) || v.get("bound_pending").is_some()
+        (bound && v.get("data").is_none_or(serde_json::Value::is_null))
+            || v.get("bound_pending").is_some()
+            // (what an earlier session kept stands in for them)
+            || v.pointer("/data/kept").is_some()
+            || v.get("bound_kept").is_some()
     };
     visuals.into_iter().flatten().filter(waits).count()
 }

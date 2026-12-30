@@ -27,6 +27,7 @@ fn card(filter: &str) -> String {
 /// column has the sums by the column made, which answer the next.
 #[test]
 fn the_filter_of_a_card_is_not_a_grouping_until_it_changes() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = star_with(4_000, false, true);
     let by_product = |g: &[Vec<String>]| g.iter().flatten().any(|c| c.contains("ProduitKey"));
     for (filter, grouped) in [

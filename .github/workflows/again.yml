@@ -1,0 +1,78 @@
+name: again
+on:
+  push:
+    branches: ["ci/again*"]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+jobs:
+  again:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        debug: ["0", line-tables-only]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.debug }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: rustup toolchain install 1.99.1 --profile minimal --no-self-update && rustup default 1.99.1
+      - name: Build the engine's unit tests
+        shell: bash
+        run: |
+          cargo test -p bicraft-engine --lib --no-run 2>&1 | tee build.txt | tail -5
+          grep -oE '[^( ]*bicraft_engine-[0-9a-f]+[.]exe' build.txt | tail -1 > exe.txt; cat exe.txt
+      - name: Run it again and again, on a busy machine
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path (Get-Content exe.txt)).Path
+          $k = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item $k -Force | Out-Null; New-Item dumps -ItemType Directory -Force | Out-Null
+          Set-ItemProperty $k DumpFolder (Resolve-Path dumps).Path -Type ExpandString
+          Set-ItemProperty $k DumpType 1 -Type DWord; Set-ItemProperty $k DumpCount 8 -Type DWord
+          Set-Location crates/engine
+          $h = 'preview::general::batch::hostile_tests::'
+          $one = @($h + 'an_item_within_itself_ends_in_words')
+          $all = (& $exe --list 2>$null) -match '^preview::general::batch::(hostile|functions|fold|iterated|hidden_members)_tests::.*: test$' -replace ': test$', ''
+          function Rounds($name, $tests, $n, $at) {
+            $r = 1..$n | ForEach-Object -ThrottleLimit $at -Parallel {
+              $ts = $using:tests; $t = $ts[$_ % $ts.Count]
+              $w = Get-Date; $o = & $using:exe --exact $t --nocapture 2>&1 | Out-String
+              [pscustomobject]@{ n = $_; t = $t; code = $LASTEXITCODE; s = ((Get-Date) - $w).TotalSeconds; o = $o }
+            }
+            "==== $name"
+            $r | Group-Object code | ForEach-Object { "code $($_.Name): $($_.Count) runs" }
+            $m = $r.s | Measure-Object -Average -Maximum -Minimum
+            "seconds: $($m.Minimum) to $($m.Maximum), $($m.Average)"
+            $r | Where-Object code -ne 0 | Select-Object -First 6 | ForEach-Object { "---- $($_.t) code $($_.code) $($_.s) s"; $_.o }
+          }
+          Get-CimInstance Win32_OperatingSystem | Format-List TotalVisibleMemorySize, FreePhysicalMemory, TotalVirtualMemorySize, FreeVirtualMemory
+          Rounds 'sixteen at once' $one 1200 16
+          $mix = foreach ($t in $all) { $t; $one[0] }
+          Rounds 'beside its neighbours' $mix 600 5
+          # little memory left: what is taken is counted by Windows, not used
+          $held = [Collections.Generic.List[IntPtr]]::new()
+          try { while ($held.Count -lt 400) { $held.Add([Runtime.InteropServices.Marshal]::AllocHGlobal([IntPtr]256MB)) } } catch { "memory taken: $($held.Count) x 256 MB" }
+          foreach ($left in 6, 2) {
+            for ($i = 0; $i -lt $left -and $held.Count; $i++) { [Runtime.InteropServices.Marshal]::FreeHGlobal($held[$held.Count - 1]); $held.RemoveAt($held.Count - 1) }
+            Rounds "with $left x 256 MB more" $one 200 4
+          }
+          $held | ForEach-Object { [Runtime.InteropServices.Marshal]::FreeHGlobal($_) }
+          exit 0
+      - name: The calls of each dump
+        if: always()
+        shell: pwsh
+        run: |
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          "debugger there: $(Test-Path $cdb)"; Get-ChildItem dumps
+          $dir = Split-Path (Get-Content exe.txt)
+          Get-ChildItem dumps -Filter *.dmp | Select-Object -First 3 | ForEach-Object {
+            & $cdb -z $_.FullName -y $dir -c '.lines -e; .ecxr; r; kn 60; ~*kn 30; !address @rsp; q' | Select-Object -Last 260
+          }
+          exit 0

@@ -131,9 +131,9 @@ fn watch_with<R: FnMut() -> bool>(
     make: impl FnOnce() -> R + Send + 'static,
 ) -> Box<dyn FnMut() -> Option<bool>> {
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
-    let spawned = std::thread::Builder::new()
-        .name("bicraft-contrast".into())
-        .spawn(move || {
+    let spawned = bicraft_env::threads::let_go(
+        std::thread::Builder::new().name("bicraft-contrast".into()),
+        move || {
             let mut read = make();
             let mut last = start;
             loop {
@@ -148,7 +148,8 @@ fn watch_with<R: FnMut() -> bool>(
                     notify();
                 }
             }
-        });
+        },
+    );
     if spawned.is_err() {
         return Box::new(|| None);
     }

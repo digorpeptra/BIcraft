@@ -48,12 +48,12 @@
   Waterfall+, box plot…) that also work in Power BI: [see and download them](docs/visuals.md).
 - **Models**: tables, measures, relationships, roles, calculation groups and translations, with DAX
   checked as you type and [bulk edits](docs/bulk-editing.md) in one undo step.
-- **Data**: its own Power Query engine loads and refreshes files, databases and cloud services,
-  without Power BI installed ([sources](docs/formats/data-sources.md)).
+- **Data**: its own Power Query engine loads and refreshes files, folders of files, databases and cloud
+  services, without Power BI installed ([sources](docs/formats/data-sources.md)).
 - **Files**: reads PBIX, PBIT, PBIP, TMDL, TMSL and PBIR, and converts between them; writes full PBIX
   files; semantic diff and merge for Git.
 - **Large volumes**: a columnar engine measured up to 100 million rows
-  ([benchmarks](docs/benchmarks.md)).
+  ([benchmarks](docs/benchmarks.md)); a report opened again shows at once what it last showed.
 - **Agents and CI**: every operation is one command, the same in the app, the CLI and the
   [MCP server](docs/mcp.md); [tests](docs/ci-tests.md) gate a project in a pipeline.
 - **Teams (preview)**: a [server](docs/server-mode.md) with sign-in and access control,
@@ -66,14 +66,14 @@ The full list is in [FEATURES.md](docs/FEATURES.md).
 ## Install
 
 Download the archive of your system from the
-[releases page](https://github.com/digorpeptra/BIcraft/releases) (current: **v0.15.2**), extract it
+[releases page](https://github.com/digorpeptra/BIcraft/releases) (current: **v0.16.0**), extract it
 and run `bicraft`. No installation is needed.
 
 | System | File |
 |---|---|
-| Windows 10 or later, x64 | `bicraft-0.15.2-windows-x64.zip`, or `-portable.zip` to keep the settings beside the app |
-| Linux x64 | `bicraft-0.15.2-x86_64.AppImage`, or `bicraft-0.15.2-linux-x64.tar.gz` |
-| macOS 11 or later | `bicraft-0.15.2-macos-arm64.tar.gz` (Apple silicon) or `-macos-x64.tar.gz` (Intel); they can come a few days after the others |
+| Windows 10 or later, x64 | `bicraft-0.16.0-windows-x64.zip`, or `-portable.zip` to keep the settings beside the app |
+| Linux x64 | `bicraft-0.16.0-x86_64.AppImage`, or `bicraft-0.16.0-linux-x64.tar.gz` |
+| macOS 11 or later | `bicraft-0.16.0-macos-arm64.tar.gz` (Apple silicon) or `-macos-x64.tar.gz` (Intel); they can come a few days after the others |
 
 The programs are not signed yet: Windows may warn on the first run, and macOS asks you to
 [allow them once](docs/install.md). [Installing](docs/install.md) has the details for each system.

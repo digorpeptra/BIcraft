@@ -2,25 +2,28 @@
 //! publicly by Databricks ("Statement Execution API", API reference *Statement Execution*).
 //!
 //! One statement: `POST /api/2.0/sql/statements/` with the SQL, the warehouse id, named
-//! parameters, `format: JSON_ARRAY`, `disposition: INLINE` (or `EXTERNAL_LINKS` when allowed),
-//! `wait_timeout` and `on_wait_timeout: CONTINUE`; while the state is `PENDING` or `RUNNING`,
-//! `GET /api/2.0/sql/statements/{id}` with a growing interval (then `POST …/cancel` when the
-//! overall wait is exceeded); on `SUCCEEDED`, the first chunk is in the response and the next
-//! ones come from `GET /api/2.0/sql/statements/{id}/result/chunks/{n}` until there is no
-//! `next_chunk_index`. `FAILED` carries `status.error {error_code, message}`.
+//! parameters, a `format` and a `disposition` ([`Way`]), `wait_timeout` and `on_wait_timeout:
+//! CONTINUE`; while the state is `PENDING` or `RUNNING`, `GET /api/2.0/sql/statements/{id}` with
+//! a growing interval (then `POST …/cancel` when the overall wait is exceeded); on `SUCCEEDED`,
+//! the first chunk is in the response and the others come from `GET
+//! /api/2.0/sql/statements/{id}/result/chunks/{n}`, in any order. `FAILED` carries `status.error
+//! {error_code, message}`.
 //!
-//! Requests go to the workspace host the query names and nowhere else: no proxy, no redirect.
-//! The only exception is `EXTERNAL_LINKS`, off by default: its presigned cloud-storage URLs are
-//! fetched without the `Authorization` header. The token is read once, only when the first
-//! request is made, and appears in no message, log or error.
+//! Requests go to the workspace host the query names and nowhere else: no redirect. The only
+//! exception is `EXTERNAL_LINKS`, off by default: its presigned cloud-storage URLs are fetched by
+//! [`crate::links`], without the token. The token is read once, only when the first request is
+//! made, and appears in no message, log or error.
 
-use std::io::Read as _;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows};
+use bicraft_data::connect::{ColumnChunks, ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows};
 use serde_json::{Value, json};
 
+use crate::arrow::{self, Kept};
+use crate::links::{self, Fail, Links, Stop};
 use crate::sql::Statement;
 use crate::{Settings, Token, TokenCell, types};
 
@@ -29,6 +32,92 @@ const MAX_CHUNKS: usize = 1_000_000;
 
 fn net(message: impl Into<String>) -> ConnectError {
     ConnectError::new(ConnectErrorKind::Network, message)
+}
+
+/// How a statement's rows are asked for. `ARROW_STREAM` comes with `EXTERNAL_LINKS` only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Way {
+    /// Files of Arrow in the workspace's storage.
+    Arrow = 0,
+    /// Files of JSON there.
+    JsonFiles = 1,
+    /// JSON in the workspace's own answers (at most 25 MiB a statement).
+    Inline = 2,
+}
+
+impl Way {
+    fn asked(self) -> (&'static str, &'static str) {
+        match self {
+            Way::Arrow => ("ARROW_STREAM", "EXTERNAL_LINKS"),
+            Way::JsonFiles => ("JSON_ARRAY", "EXTERNAL_LINKS"),
+            Way::Inline => ("JSON_ARRAY", "INLINE"),
+        }
+    }
+
+    fn next(self) -> Way {
+        match self {
+            Way::Arrow => Way::JsonFiles,
+            _ => Way::Inline,
+        }
+    }
+}
+
+/// Where the rows of a statement go.
+pub(crate) struct Rows<'a, 'c> {
+    to: To<'a, 'c>,
+    /// Whether some were handed over (the statement cannot run again then).
+    begun: bool,
+}
+
+enum To<'a, 'c> {
+    /// As values, a chunk at a time.
+    Values(&'a mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>),
+    /// Each value into its column.
+    Columns(&'a mut ColumnChunks<'c>),
+}
+
+impl<'a, 'c> Rows<'a, 'c> {
+    pub(crate) fn values(to: &'a mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>) -> Self {
+        Rows {
+            to: To::Values(to),
+            begun: false,
+        }
+    }
+
+    pub(crate) fn columns(to: &'a mut ColumnChunks<'c>) -> Self {
+        Rows {
+            to: To::Columns(to),
+            begun: false,
+        }
+    }
+
+    fn give(&mut self, rows: RemoteRows) -> Result<(), ConnectError> {
+        self.begun = true;
+        match &mut self.to {
+            To::Values(f) => f(rows),
+            To::Columns(c) => c.rows(rows),
+        }
+    }
+}
+
+/// A refused API call: its HTTP status, when it had an answer.
+struct Refusal {
+    status: Option<u16>,
+    error: ConnectError,
+}
+
+impl From<ConnectError> for Refusal {
+    fn from(error: ConnectError) -> Self {
+        Refusal { status: None, error }
+    }
+}
+
+/// A statement that succeeded.
+struct Done {
+    id: String,
+    resp: Value,
+    /// When its result is no longer read.
+    deadline: Instant,
 }
 
 /// The rows of one statement, as the API returns them (values still JSON).
@@ -52,9 +141,9 @@ pub(crate) struct Client {
     base: String,
     warehouse_id: String,
     agent: ureq::Agent,
-    links: ureq::Agent,
-    /// Plain HTTP to a loopback address is accepted (test endpoints only).
-    loopback_http: bool,
+    links: Links,
+    /// The first [`Way`] the workspace did not refuse yet.
+    way: AtomicU8,
     token: TokenCell,
     settings: Settings,
     log: Arc<Mutex<Vec<Executed>>>,
@@ -91,11 +180,14 @@ impl Client {
     ) -> Self {
         Self {
             agent: agent(!loopback_http, &settings),
-            links: agent(!loopback_http, &settings),
+            links: Links {
+                agent: agent(!loopback_http, &settings),
+                loopback_http,
+            },
+            way: AtomicU8::new(0),
             host,
             base,
             warehouse_id,
-            loopback_http,
             token,
             settings,
             log,
@@ -114,6 +206,10 @@ impl Client {
 
     /// One API call with retries (HTTP 429/5xx, transport errors), as JSON.
     fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ConnectError> {
+        self.request(method, path, body).map_err(|r| r.error)
+    }
+
+    fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, Refusal> {
         let url = format!("{}{path}", self.base);
         let token = self.token()?;
         let bearer = format!("Bearer {}", token.0);
@@ -152,10 +248,8 @@ impl Client {
                     continue;
                 }
                 Err(e) => {
-                    return Err(net(self.redact(format!(
-                        "Databricks {}: request to {url} failed: {e}",
-                        self.host
-                    ))));
+                    let why = format!("Databricks {}: request to {url} failed: {e}", self.host);
+                    return Err(net(self.redact(why)).into());
                 }
             };
             let status = resp.status().as_u16();
@@ -193,13 +287,20 @@ impl Client {
                     (false, false) => format!(": {code}: {msg}"),
                 })
             };
+            let refused = |error: ConnectError| {
+                Err(Refusal {
+                    status: Some(status),
+                    error,
+                })
+            };
             match status {
                 200..=299 => {
-                    return parsed
-                        .ok_or_else(|| net(format!("Databricks {}: {url} did not return JSON", self.host)));
+                    return parsed.ok_or_else(|| {
+                        net(format!("Databricks {}: {url} did not return JSON", self.host)).into()
+                    });
                 }
                 401 => {
-                    return Err(ConnectError::new(
+                    return refused(ConnectError::new(
                         ConnectErrorKind::Credentials,
                         format!(
                             "Databricks {} refused the credentials (HTTP 401{}); check the token entered for \
@@ -210,7 +311,7 @@ impl Client {
                     ));
                 }
                 403 => {
-                    return Err(ConnectError::new(
+                    return refused(ConnectError::new(
                         ConnectErrorKind::Credentials,
                         format!(
                             "Databricks {}: permission denied (HTTP 403{})",
@@ -228,7 +329,7 @@ impl Client {
                     delay = delay.saturating_mul(2);
                 }
                 _ => {
-                    return Err(net(format!(
+                    return refused(net(format!(
                         "Databricks {}: HTTP {status} from {path}{}",
                         self.host,
                         api_message()
@@ -238,19 +339,130 @@ impl Client {
         }
     }
 
-    /// Runs `st`; at most `max_rows` rows.
+    /// The rows of `st` as the workspace's own answers give them; at most `max_rows` (listings,
+    /// a table's columns).
     pub(crate) fn run(&self, st: &Statement, max_rows: usize) -> Result<Answer, ConnectError> {
         let started = Instant::now();
-        let disposition = if self.settings.external_links {
-            "EXTERNAL_LINKS"
-        } else {
-            "INLINE"
+        let done = self.execute(st, Way::Inline).map_err(|r| r.error)?;
+        let columns = result_columns(&self.host, &done.resp)?;
+        let rows = self.json_rows(&done, max_rows).map_err(|f| self.told(f))?;
+        self.log(st, rows.len(), started);
+        Ok(Answer { columns, rows })
+    }
+
+    /// Runs `st` and writes its rows to `out`, at most `max_rows`. When external links are
+    /// allowed they are Arrow files, unless `few` says the result is small: then in the
+    /// workspace's answer, and as files when that fails. A workspace, a storage or a type that
+    /// does not go with a [`Way`] makes the statement run again in the next one, which can only
+    /// happen before the first row is handed over.
+    pub(crate) fn fetch(
+        &self,
+        st: &Statement,
+        few: bool,
+        max_rows: usize,
+        out: &mut Rows<'_, '_>,
+    ) -> Result<(), ConnectError> {
+        let first = match self.way.load(Ordering::Relaxed) {
+            _ if !self.settings.external_links => Way::Inline,
+            0 => Way::Arrow,
+            1 => Way::JsonFiles,
+            _ => Way::Inline,
         };
+        if few && first != Way::Inline {
+            // over the 25 MiB of an answer the statement fails, or is told cut short
+            match self.attempt(st, Way::Inline, max_rows, out) {
+                Err(Fail::Error(e))
+                    if !out.begun
+                        && matches!(e.kind, ConnectErrorKind::DataSource | ConnectErrorKind::Limit) => {}
+                r => return r.map_err(|f| self.told(f)),
+            }
+        }
+        let mut way = first;
+        let mut refused: Option<Way> = None;
+        let mut why = String::new();
+        loop {
+            let (next, told) = match self.attempt(st, way, max_rows, out) {
+                Ok(()) => {
+                    if let Some(w) = refused {
+                        self.way.fetch_max(w as u8, Ordering::Relaxed);
+                    }
+                    return Ok(());
+                }
+                Err(Fail::Refused(told)) if way != Way::Inline && !out.begun => {
+                    if told.starts_with(NOT_THIS_WAY) {
+                        refused = Some(way.next());
+                        (way.next(), told)
+                    } else {
+                        // a storage that refuses its links refuses every format's; not
+                        // remembered, it may only be away for now
+                        (Way::Inline, told)
+                    }
+                }
+                Err(Fail::Shape(told)) if way == Way::Arrow && !out.begun => (Way::JsonFiles, told),
+                Err(f) => {
+                    let mut e = self.told(f);
+                    if !why.is_empty() {
+                        e.message = format!("{} (first asked as result files: {why})", e.message);
+                    }
+                    return Err(e);
+                }
+            };
+            way = next;
+            if !why.is_empty() {
+                why.push_str("; ");
+            }
+            why.push_str(&told);
+        }
+    }
+
+    fn told(&self, f: Fail) -> ConnectError {
+        match f {
+            Fail::Error(e) => e,
+            Fail::Refused(m) | Fail::Shape(m) => net(format!("Databricks {}: {m}", self.host)),
+        }
+    }
+
+    /// Runs `st` in one way and hands its rows over.
+    fn attempt(&self, st: &Statement, way: Way, max_rows: usize, out: &mut Rows<'_, '_>) -> Result<(), Fail> {
+        let started = Instant::now();
+        let done = self.execute(st, way).map_err(|r| {
+            let of_the_way = match r.status {
+                Some(s) => matches!(s, 400 | 403 | 422 | 501),
+                None => {
+                    r.error.kind == ConnectErrorKind::DataSource
+                        && ["EXTERNAL_LINKS", "ARROW_STREAM"]
+                            .iter()
+                            .any(|w| r.error.message.contains(w) && !st.sql.contains(w))
+                }
+            };
+            if way != Way::Inline && of_the_way {
+                Fail::Refused(format!("{NOT_THIS_WAY}{}", r.error.message))
+            } else {
+                Fail::Error(r.error)
+            }
+        })?;
+        let columns = result_columns(&self.host, &done.resp)?;
+        let rows = if is_arrow(&done.resp) {
+            self.arrow_rows(&done, columns, max_rows, out)?
+        } else {
+            let rows = self.json_rows(&done, max_rows)?;
+            let count = rows.len();
+            out.give(typed_rows(Answer { columns, rows })?)?;
+            count
+        };
+        self.log(st, rows, started);
+        Ok(())
+    }
+
+    /// Runs `st` until it succeeds.
+    fn execute(&self, st: &Statement, way: Way) -> Result<Done, Refusal> {
+        let started = Instant::now();
+        let (format, disposition) = way.asked();
         let mut body = json!({
             "statement": st.sql,
             "warehouse_id": self.warehouse_id,
             "parameters": st.parameters,
-            "format": "JSON_ARRAY",
+            "format": format,
             "disposition": disposition,
             "wait_timeout": format!("{}s", self.settings.wait_timeout_s),
             "on_wait_timeout": "CONTINUE",
@@ -261,7 +473,7 @@ impl Client {
         if let Some(s) = &st.schema {
             body["schema"] = json!(s);
         }
-        let mut resp = self.call(Method::Post, "/api/2.0/sql/statements/", Some(&body))?;
+        let mut resp = self.request(Method::Post, "/api/2.0/sql/statements/", Some(&body))?;
         let id = resp
             .get("statement_id")
             .and_then(Value::as_str)
@@ -276,7 +488,7 @@ impl Client {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            return Err(net(format!("Databricks {}: unexpected statement id", self.host)));
+            return Err(net(format!("Databricks {}: unexpected statement id", self.host)).into());
         }
         let deadline = started + self.settings.max_wait;
         let mut poll = self.settings.poll_initial;
@@ -299,7 +511,8 @@ impl Client {
                             "Databricks {}: the statement did not finish within {} s (cancelled)",
                             self.host,
                             self.settings.max_wait.as_secs()
-                        )));
+                        ))
+                        .into());
                     }
                     std::thread::sleep(poll);
                     poll = poll.saturating_mul(2).min(self.settings.poll_max);
@@ -321,129 +534,328 @@ impl Client {
                             "Databricks: {code}{}{msg}",
                             if code.is_empty() { "" } else { ": " }
                         )),
-                    ));
+                    )
+                    .into());
                 }
                 other => {
                     return Err(net(format!(
                         "Databricks {}: the statement ended in state `{other}`",
                         self.host
-                    )));
+                    ))
+                    .into());
                 }
             }
         }
-        let columns = result_columns(&self.host, &resp)?;
-        let first = resp.get("result").cloned().unwrap_or(Value::Null);
-        // the statement's deadline bounds the reading of its chunks too
-        let in_time = || {
-            if Instant::now() >= deadline {
-                return Err(net(format!(
-                    "Databricks {}: the result was not read within {} s",
-                    self.host,
-                    self.settings.max_wait.as_secs()
-                )));
-            }
-            Ok(())
+        Ok(Done {
+            id,
+            resp,
+            // the files of a large result outlast the statement; the API keeps them an hour
+            deadline: match way {
+                Way::Inline => deadline,
+                _ => Instant::now() + self.settings.files_wait,
+            },
+        })
+    }
+
+    fn in_time(&self, done: &Done) -> Result<(), ConnectError> {
+        if Instant::now() >= done.deadline {
+            return Err(net(format!(
+                "Databricks {}: the result was not read within its time",
+                self.host
+            )));
+        }
+        Ok(())
+    }
+
+    fn chunk(&self, done: &Done, n: u64) -> Result<Value, ConnectError> {
+        self.in_time(done)?;
+        let path = format!("/api/2.0/sql/statements/{}/result/chunks/{n}", done.id);
+        self.call(Method::Get, &path, None)
+    }
+
+    /// The bytes of chunk `n`'s file, from the link already given for it, if any.
+    fn file(&self, done: &Done, n: u64, link: Option<Value>, stop: &Stop) -> Result<Vec<u8>, Fail> {
+        let again = || {
+            let chunk = self.chunk(done, n)?;
+            link_of(&chunk, n)
+                .cloned()
+                .ok_or_else(|| net(format!("Databricks {}: chunk {n} has no link", self.host)))
         };
-        let rows = collect_chunks(
+        self.in_time(done)?;
+        let link = match link {
+            Some(l) => l,
+            None => again()?,
+        };
+        let token = self.token.peek(&self.host);
+        self.links
+            .file(link, &self.settings, token.as_ref(), stop, &again)
+    }
+
+    fn json_rows(&self, done: &Done, max_rows: usize) -> Result<Vec<Vec<Value>>, Fail> {
+        let first = done.resp.get("result").cloned().unwrap_or(Value::Null);
+        collect_chunks(
             &self.host,
             first,
             max_rows,
-            |next| {
-                in_time()?;
-                self.call(
-                    Method::Get,
-                    &format!("/api/2.0/sql/statements/{id}/result/chunks/{next}"),
-                    None,
-                )
-            },
+            |n| Ok(self.chunk(done, n)?),
             |link| {
-                in_time()?;
-                self.external(link)
-            },
-        )?;
-        if let Ok(mut log) = self.log.lock() {
-            let params: Vec<String> = st
-                .parameters
-                .iter()
-                .filter_map(|p| {
-                    Some(format!(
-                        "{} = {}",
-                        p.get("name")?.as_str()?,
-                        serde_json::to_string(p.get("value")?).ok()?
+                if !self.settings.external_links {
+                    return Err(net(format!(
+                        "Databricks {}: the API returned external links, which are not allowed",
+                        self.host
                     ))
-                })
-                .collect();
-            let sql = if params.is_empty() {
-                st.sql.clone()
-            } else {
-                format!("{} -- {}", st.sql, params.join(", "))
-            };
-            log.push(Executed {
-                host: self.host.clone(),
-                sql,
-                rows: rows.len(),
-                millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            });
-        }
-        Ok(Answer { columns, rows })
+                    .into());
+                }
+                // a link without its place has no other one to ask for: no chunk is the last number
+                let n = link
+                    .get("chunk_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::MAX);
+                let bytes = self.file(done, n, Some(link.clone()), &Stop::default())?;
+                Ok(link_rows(&self.host, &bytes)?)
+            },
+        )
     }
 
-    /// A presigned result file: HTTPS only, never with the token.
-    fn external(&self, link: &Value) -> Result<Vec<Value>, ConnectError> {
-        if !self.settings.external_links {
-            return Err(net(format!(
-                "Databricks {}: the API returned external links, which are not allowed",
-                self.host
-            )));
-        }
-        let url = link
-            .get("external_link")
-            .and_then(Value::as_str)
-            .ok_or_else(|| net(format!("Databricks {}: an external link has no URL", self.host)))?;
-        let lower = url.to_ascii_lowercase();
-        let loopback = lower.starts_with("http://127.0.0.1:") || lower.starts_with("http://localhost:");
-        if !(lower.starts_with("https://") || (self.loopback_http && loopback)) {
-            return Err(net(format!(
-                "Databricks {}: an external link is not HTTPS",
-                self.host
-            )));
-        }
-        let mut req = self.links.get(url);
-        if let Some(Value::Object(h)) = link.get("http_headers") {
-            for (k, v) in h {
-                if k.eq_ignore_ascii_case("authorization") {
-                    continue;
-                }
-                if let Some(v) = v.as_str() {
-                    req = req.header(k.as_str(), v);
+    /// Reads the Arrow files of a result, several at a time, and hands their rows over in order;
+    /// how many.
+    fn arrow_rows(
+        &self,
+        done: &Done,
+        columns: Vec<RemoteColumn>,
+        max_rows: usize,
+        out: &mut Rows<'_, '_>,
+    ) -> Result<usize, Fail> {
+        let files = Files::of(&self.host, &done.resp, max_rows)?;
+        let first = done.resp.get("result").and_then(|r| link_of(r, 0));
+        let most = self.settings.parallel_files;
+        let max_bytes = usize::try_from(self.settings.max_response_bytes).unwrap_or(usize::MAX);
+        let bytes_of = |i: usize, stop: &Stop| {
+            let link = if i == 0 { first.cloned() } else { None };
+            self.file(done, i as u64, link, stop)
+        };
+        let sizes = |i: usize| files.chunk(i).bytes;
+        let mut total = 0usize;
+        let Rows { to, begun } = out;
+        match to {
+            To::Values(give) => {
+                let read = |i: usize, stop: &Stop| {
+                    let bytes = bytes_of(i, stop)?;
+                    let mut kept = Kept::default();
+                    let offset = files.chunk(i).offset;
+                    let n = arrow::write_rows(&bytes, &columns, offset, max_rows, max_bytes, &mut kept)?;
+                    files.check(&self.host, i, n)?;
+                    Ok(kept.rows)
+                };
+                links::in_order(files.count, &sizes, most, &read, &mut |i, rows| {
+                    total = files.add(&self.host, total, rows.len(), max_rows)?;
+                    if rows.is_empty() && i > 0 {
+                        return Ok(());
+                    }
+                    *begun = true;
+                    Ok(give(RemoteRows {
+                        columns: columns.clone(),
+                        rows,
+                    })?)
+                })?;
+                if files.count == 0 {
+                    give(RemoteRows {
+                        columns: columns.clone(),
+                        rows: Vec::new(),
+                    })?;
                 }
             }
+            To::Columns(cols) => {
+                cols.begin(&columns)?;
+                let maker = cols.maker();
+                let read = |i: usize, stop: &Stop| {
+                    let bytes = bytes_of(i, stop)?;
+                    let chunk = files.chunk(i);
+                    let mut count = 0usize;
+                    let mut shape: Option<Fail> = None;
+                    let room = chunk
+                        .rows
+                        .and_then(|r| usize::try_from(r).ok())
+                        .unwrap_or(usize::MAX);
+                    let made = maker.make(room, |rows| {
+                        match arrow::write_rows(&bytes, &columns, chunk.offset, max_rows, max_bytes, rows) {
+                            Ok(n) => {
+                                count = n;
+                                Ok(())
+                            }
+                            Err(e) => {
+                                shape = Some(e.into());
+                                Err(net("Databricks: a result file was not read"))
+                            }
+                        }
+                    });
+                    if let Some(f) = shape {
+                        return Err(f);
+                    }
+                    files.check(&self.host, i, count)?;
+                    Ok((count, made?))
+                };
+                links::in_order(files.count, &sizes, most, &read, &mut |_, (n, made)| {
+                    total = files.add(&self.host, total, n, max_rows)?;
+                    *begun = true;
+                    Ok(cols.hand_made(made)?)
+                })?;
+                cols.finish(columns.clone())?;
+            }
         }
-        // The URL carries a signature: errors name the host only.
-        let shown = url.split('?').next().unwrap_or("");
-        let resp = req
-            .call()
-            .map_err(|e| net(format!("Databricks external link {shown}: {e}")))?;
-        let status = resp.status().as_u16();
-        let mut bytes = Vec::new();
-        resp.into_body()
-            .into_reader()
-            .take(self.settings.max_response_bytes)
-            .read_to_end(&mut bytes)
-            .map_err(|e| net(format!("Databricks external link {shown}: {e}")))?;
-        if !(200..300).contains(&status) {
-            return Err(net(format!("Databricks external link {shown}: HTTP {status}")));
-        }
-        link_rows(shown, &bytes)
+        files.all(&self.host, total)?;
+        Ok(total)
+    }
+
+    fn log(&self, st: &Statement, rows: usize, started: Instant) {
+        let Ok(mut log) = self.log.lock() else { return };
+        let params: Vec<String> = st
+            .parameters
+            .iter()
+            .filter_map(|p| {
+                Some(format!(
+                    "{} = {}",
+                    p.get("name")?.as_str()?,
+                    serde_json::to_string(p.get("value")?).ok()?
+                ))
+            })
+            .collect();
+        let sql = if params.is_empty() {
+            st.sql.clone()
+        } else {
+            format!("{} -- {}", st.sql, params.join(", "))
+        };
+        log.push(Executed {
+            host: self.host.clone(),
+            sql,
+            rows,
+            millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
     }
 }
 
-/// The rows of a presigned result file (a JSON array of rows); `shown` names it in errors.
-fn link_rows(shown: &str, bytes: &[u8]) -> Result<Vec<Value>, ConnectError> {
+/// How a refusal of a [`Way`] by the workspace, not by its storage, begins.
+const NOT_THIS_WAY: &str = "not given so: ";
+
+fn is_arrow(resp: &Value) -> bool {
+    resp.pointer("/manifest/format").and_then(Value::as_str) == Some("ARROW_STREAM")
+}
+
+/// The link of chunk `n` in a chunk's answer (today it holds one link).
+fn link_of(chunk: &Value, n: u64) -> Option<&Value> {
+    let links = chunk.get("external_links")?.as_array()?;
+    let at = |l: &&Value| l.get("chunk_index").and_then(Value::as_u64) == Some(n);
+    links
+        .iter()
+        .find(at)
+        .or_else(|| links.first().filter(|l| l.get("chunk_index").is_none()))
+}
+
+/// What the manifest says of one chunk.
+#[derive(Debug, Clone, Copy, Default)]
+struct Chunk {
+    rows: Option<u64>,
+    bytes: Option<u64>,
+    offset: u64,
+}
+
+/// The files of a result, as its manifest lists them.
+struct Files {
+    count: usize,
+    rows: Option<u64>,
+    chunks: HashMap<u64, Chunk>,
+}
+
+impl Files {
+    fn of(host: &str, resp: &Value, max_rows: usize) -> Result<Self, Fail> {
+        let manifest = resp.get("manifest").unwrap_or(&Value::Null);
+        if let Some(name) = types::not_arrow(manifest) {
+            return Err(Fail::Shape(format!("column `{name}` is asked for as JSON text")));
+        }
+        let number = |v: &Value, name: &str| v.get(name).and_then(Value::as_u64);
+        let rows = number(manifest, "total_row_count");
+        if rows.is_some_and(|r| r > u64::try_from(max_rows).unwrap_or(u64::MAX)) {
+            return Err(Fail::Error(too_many(host, max_rows)));
+        }
+        let listed = manifest.get("chunks").and_then(Value::as_array);
+        let chunks: HashMap<u64, Chunk> = listed
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let chunk = Chunk {
+                    rows: number(c, "row_count"),
+                    bytes: number(c, "byte_count"),
+                    offset: number(c, "row_offset").unwrap_or(0),
+                };
+                Some((number(c, "chunk_index")?, chunk))
+            })
+            .collect();
+        let first = resp.get("result").and_then(|r| link_of(r, 0));
+        let count = match (number(manifest, "total_chunk_count"), listed) {
+            (Some(n), _) => usize::try_from(n).unwrap_or(usize::MAX),
+            (None, Some(l)) => l.len(),
+            (None, None) if first.is_some_and(|l| l.get("next_chunk_index").is_some()) => {
+                return Err(Fail::Shape("the manifest does not count the files".into()));
+            }
+            (None, None) => usize::from(first.is_some()),
+        };
+        if count > MAX_CHUNKS {
+            return Err(net(format!("Databricks {host}: too many result chunks")).into());
+        }
+        // an empty result may count a chunk that has no file
+        let count = if rows == Some(0) && first.is_none() {
+            0
+        } else {
+            count
+        };
+        Ok(Files { count, rows, chunks })
+    }
+
+    fn chunk(&self, i: usize) -> Chunk {
+        self.chunks.get(&(i as u64)).copied().unwrap_or_default()
+    }
+
+    /// No row may be missing: chunk `i` has the rows the manifest says.
+    fn check(&self, host: &str, i: usize, rows: usize) -> Result<(), ConnectError> {
+        match self.chunk(i).rows {
+            Some(said) if said != rows as u64 => Err(net(format!(
+                "Databricks {host}: the file of chunk {i} has {rows} rows, not {said}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn add(&self, host: &str, total: usize, rows: usize, max_rows: usize) -> Result<usize, ConnectError> {
+        let total = total.saturating_add(rows);
+        if total > max_rows {
+            return Err(too_many(host, max_rows));
+        }
+        Ok(total)
+    }
+
+    fn all(&self, host: &str, total: usize) -> Result<(), ConnectError> {
+        match self.rows {
+            Some(said) if said != total as u64 => Err(net(format!(
+                "Databricks {host}: {total} rows were read, not {said}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn too_many(host: &str, max_rows: usize) -> ConnectError {
+    ConnectError::new(
+        ConnectErrorKind::Limit,
+        format!("Databricks {host}: more than {max_rows} rows"),
+    )
+}
+
+/// The rows of a result file of JSON (an array of rows).
+fn link_rows(host: &str, bytes: &[u8]) -> Result<Vec<Value>, ConnectError> {
     match serde_json::from_slice(bytes) {
         Ok(Value::Array(rows)) => Ok(rows),
         _ => Err(net(format!(
-            "Databricks external link {shown}: not a JSON array of rows"
+            "Databricks {host}: a result file is not a JSON array of rows"
         ))),
     }
 }
@@ -470,19 +882,16 @@ fn collect_chunks(
     host: &str,
     first: Value,
     max_rows: usize,
-    mut next_chunk: impl FnMut(u64) -> Result<Value, ConnectError>,
-    mut external: impl FnMut(&Value) -> Result<Vec<Value>, ConnectError>,
-) -> Result<Vec<Vec<Value>>, ConnectError> {
+    mut next_chunk: impl FnMut(u64) -> Result<Value, Fail>,
+    mut external: impl FnMut(&Value) -> Result<Vec<Value>, Fail>,
+) -> Result<Vec<Vec<Value>>, Fail> {
     let push = |arr: &[Value], rows: &mut Vec<Vec<Value>>| -> Result<(), ConnectError> {
         for r in arr {
             let Value::Array(cells) = r else {
                 return Err(net(format!("Databricks {host}: a result row is not an array")));
             };
             if rows.len() >= max_rows {
-                return Err(ConnectError::new(
-                    ConnectErrorKind::Limit,
-                    format!("Databricks {host}: more than {max_rows} rows"),
-                ));
+                return Err(too_many(host, max_rows));
             }
             rows.push(cells.clone());
         }
@@ -494,7 +903,7 @@ fn collect_chunks(
     loop {
         chunks = chunks.saturating_add(1);
         if chunks > MAX_CHUNKS {
-            return Err(net(format!("Databricks {host}: too many result chunks")));
+            return Err(net(format!("Databricks {host}: too many result chunks")).into());
         }
         if let Some(Value::Array(data)) = chunk.get("data_array") {
             push(data, &mut rows)?;
@@ -558,16 +967,43 @@ pub fn read_answer(bodies: &[&[u8]], max_rows: usize) -> Result<RemoteRows, Conn
         )));
     }
     let columns = result_columns("test", &resp)?;
+    let told = |f: Fail| match f {
+        Fail::Error(e) => e,
+        Fail::Refused(m) | Fail::Shape(m) => net(m),
+    };
+    if is_arrow(&resp) {
+        let files = Files::of("test", &resp, max_rows).map_err(told)?;
+        let mut kept = Kept::default();
+        let mut total = 0usize;
+        for i in 0..files.count {
+            if i > 0 {
+                link_of(&json(body()?)?, i as u64).ok_or_else(|| net("Databricks: no link"))?;
+            }
+            let n = arrow::write_rows(body()?, &columns, 0, max_rows, READ_MOST, &mut kept)
+                .map_err(|e| told(e.into()))?;
+            files.check("test", i, n)?;
+            total = files.add("test", total, n, max_rows)?;
+        }
+        files.all("test", total)?;
+        return Ok(RemoteRows {
+            columns,
+            rows: kept.rows,
+        });
+    }
     let first = resp.get("result").cloned().unwrap_or(Value::Null);
     let rows = collect_chunks(
         "test",
         first,
         max_rows,
-        |_| json(body()?),
-        |_| link_rows("test", body()?),
-    )?;
+        |_| Ok(json(body()?)?),
+        |_| Ok(link_rows("test", body()?)?),
+    )
+    .map_err(told)?;
     typed_rows(Answer { columns, rows })
 }
+
+/// Bytes of texts a file read by [`read_answer`] may give.
+const READ_MOST: usize = 16 << 20;
 
 /// The columns of a result manifest, in position order.
 fn manifest_columns(manifest: &Value) -> Result<Vec<RemoteColumn>, ConnectError> {

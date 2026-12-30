@@ -819,7 +819,9 @@
     "scroll": []
   },
   "empty_slicer_tiny": {
-    "prims": [],
+    "prims": [
+      {"t":"text","x":10.0,"y":10.0,"text":"+3","size":11.0,"fill":"#5F5E5A","anchor":"middle","rotate":0.0}
+    ],
     "hits": [],
     "scroll": []
   },
@@ -2416,21 +2418,9 @@
   "matrix_low": {
     "prims": [
       {"t":"rect","x":1.0,"y":1.0,"w":298.0,"h":42.0,"fill":"#F7F6F3","opacity":1.0,"rx":12.0,"stroke":"#E9E8E3","sw":1.0,"role":"card"},
-      {"t":"rect","x":8.0,"y":8.0,"w":261.6,"h":22.0,"fill":"#EAE9E6","opacity":1.0,"role":"band"},
-      {"t":"text","x":12.0,"y":19.0,"text":"Area","size":12.0,"fill":"#1F1E1C","anchor":"start","rotate":0.0,"weight":600},
-      {"t":"rect","x":102.8,"y":8.0,"w":55.6,"h":22.0,"fill":"#FFFFFF","opacity":0.0,"role":"hit"},
-      {"t":"text","x":150.4,"y":19.0,"text":"2020","size":12.0,"fill":"#1F1E1C","anchor":"end","rotate":0.0,"weight":600},
-      {"t":"rect","x":158.4,"y":8.0,"w":55.6,"h":22.0,"fill":"#FFFFFF","opacity":0.0,"role":"hit"},
-      {"t":"text","x":206.0,"y":19.0,"text":"2021","size":12.0,"fill":"#1F1E1C","anchor":"end","rotate":0.0,"weight":600},
-      {"t":"rect","x":214.0,"y":8.0,"w":55.6,"h":22.0,"fill":"#FFFFFF","opacity":0.0,"role":"hit"},
-      {"t":"text","x":261.6,"y":19.0,"text":"Total","size":12.0,"fill":"#1F1E1C","anchor":"end","rotate":0.0,"weight":600},
-      {"t":"line","x1":8.0,"y1":30.0,"x2":269.6,"y2":30.0,"stroke":"#C8C7C0","width":1.0}
+      {"t":"text","x":150.0,"y":22.0,"text":"Not enough room to draw.","size":12.0,"fill":"#5F5E5A","anchor":"middle","rotate":0.0}
     ],
-    "hits": [
-      {"row":-1,"prim":3,"with":[4],"part":"col","r":-1,"c":0,"level":0,"label":"2020"},
-      {"row":-1,"prim":5,"with":[6],"part":"col","r":-1,"c":1,"level":0,"label":"2021"},
-      {"row":-1,"prim":7,"with":[8],"part":"col","r":-1,"c":2,"level":0,"label":"Total"}
-    ],
+    "hits": [],
     "scroll": []
   },
   "text_matrix": {
@@ -2644,7 +2634,9 @@
     "scroll": []
   },
   "empty_matrix_tiny": {
-    "prims": [],
+    "prims": [
+      {"t":"text","x":10.0,"y":10.0,"text":"+7","size":11.0,"fill":"#5F5E5A","anchor":"middle","rotate":0.0}
+    ],
     "hits": [],
     "scroll": []
   },

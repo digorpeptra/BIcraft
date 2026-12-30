@@ -46,6 +46,8 @@ mod day;
 mod editors;
 #[path = "browser_control/embedding.rs"]
 mod embedding;
+#[path = "browser_control/gestures.rs"]
+mod gestures;
 #[path = "browser_control/webdriver.rs"]
 mod webdriver;
 
@@ -80,7 +82,8 @@ in_each_browser!(chromium Chromium, firefox Firefox, webkit WebKit; {
     the_app_has_its_keys_before_the_browser,
     text_goes_through_the_clipboard_both_ways,
     two_editors_for_a_day,
-    a_page_open_for_days;
+    a_page_open_for_days,
+    the_page_by_gesture;
     the_guides_page_embeds_a_report,
     a_site_that_is_not_allowed_shows_nothing,
     two_replicas_show_each_reader_its_rows,
@@ -151,6 +154,13 @@ trait Page {
             self.listen(Duration::from_millis(50));
         }
     }
+}
+
+/// The `bicraft-cli` under test: the one built with it, or `BICRAFT_BROWSER_CLI` (an earlier release,
+/// measured by the same gestures).
+fn cli() -> PathBuf {
+    std::env::var_os("BICRAFT_BROWSER_CLI")
+        .map_or_else(|| env!("CARGO_BIN_EXE_bicraft-cli").into(), PathBuf::from)
 }
 
 /// Kills the child when the test ends, even on failure.
@@ -274,7 +284,7 @@ fn free_port() -> u16 {
 /// Starts `bicraft ARGS` and waits for a stderr line containing `ready`; `None` (with a note)
 /// when the binary has no browser app.
 fn spawn(args: &[&str], ready: &str) -> Option<Kill> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_bicraft-cli"))
+    let mut child = Command::new(cli())
         .args(args)
         .env_remove("BICRAFT_VIEWER_CONTROL_TOKEN")
         .stdin(Stdio::piped())
@@ -379,7 +389,7 @@ fn chromium(exe: &Path, profile: &Path, url: &str, more: &[&str]) -> Kill {
 
 /// `bicraft-cli ui ARGS`: the exit code and the reply.
 fn ui(args: &[&str]) -> (i32, Value) {
-    let out = Command::new(env!("CARGO_BIN_EXE_bicraft-cli"))
+    let out = Command::new(cli())
         .arg("ui")
         .args(args)
         .env_remove("BICRAFT_CONTROL_TOKEN")
@@ -906,6 +916,11 @@ fn a_page_open_for_days(which: Which) {
     day::a_page_open_for_days(which);
 }
 
+/// What the hand waits for in the page ([`gestures`]).
+fn the_page_by_gesture(which: Which) {
+    gestures::the_page_by_gesture(which);
+}
+
 /// Two people edit one report at once for a day while five read it ([`editors`]).
 fn two_editors_for_a_day(which: Which) {
     editors::two_editors_for_a_day(which);
@@ -949,7 +964,7 @@ fn read_request(c: &mut std::net::TcpStream) -> Option<(String, String)> {
 
 /// `bicraft-cli serve token embed` for `file` of workspace `ws1`.
 fn embed_token(secret: &Path, file: &str) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_bicraft-cli"))
+    let out = Command::new(cli())
         .args(["serve", "token", "embed", "--workspace", "ws1", "--file", file])
         .arg("--secret-file")
         .arg(secret)

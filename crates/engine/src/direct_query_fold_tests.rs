@@ -28,6 +28,7 @@
 //! `COLLATE`. Sales[REGION] is also a text key (`text_keyed`).
 
 use super::*;
+use bicraft_scan::pool::Once as _;
 
 /// Sales: ID, GRP, QTY, PRICE (a double), AMOUNT (a decimal in ten-thousandths) and PK (the
 /// product): blanks, negatives, fractions, a product the dimension does not hold (30), one whose
@@ -90,7 +91,7 @@ struct Interned {
 
 fn interned() -> std::sync::MutexGuard<'static, Interned> {
     static ALL: std::sync::OnceLock<std::sync::Mutex<Interned>> = std::sync::OnceLock::new();
-    let all = ALL.get_or_init(|| {
+    let all = ALL.once(|| {
         let mut all = Interned::default();
         for t in TEXTS {
             all.id(t);
@@ -2061,8 +2062,8 @@ fn sent_divs(queries: &[String], units: &str) {
 /// alternates of a Currency (a column, a Currency by a double rounded, a Currency quotient)
 /// beside a double, a whole number or a constant, nested and under a `FILTER`. The evaluator's
 /// `SUMX` and `AVERAGEX` are a Currency over a group whose values are all Currency (an average
-/// rounded to 4 places: groups 2 and 3 of `CurAvg`, group 1 of `AltCur`, category 2 of `Ones`)
-/// and a double of every value otherwise.
+/// rounded to 4 places: groups 2 and 3 of `CurAvg`, group 1 of `AltCur`), or where the `IF` or the `SWITCH` is
+/// of a Currency and whole numbers (every group of `Ones` and `FiltMix`), and a double of every value otherwise.
 const MIXES: &[(&str, &str)] = &[
     (
         "Either",
@@ -5166,12 +5167,17 @@ pub(crate) mod postgres {
     pub(crate) struct Source {
         server: fake::FakeServer,
         tables: Arc<std::sync::Mutex<Arc<Served>>>,
+        asked: Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+        /// The network to it.
+        pub(crate) network: fake::Network,
     }
 
     impl Source {
         pub(crate) fn start() -> Source {
             let tables: Arc<std::sync::Mutex<Arc<Served>>> = Arc::default();
             let held = Arc::clone(&tables);
+            let asked: Arc<std::sync::Mutex<Vec<(String, usize)>>> = Arc::default();
+            let told = Arc::clone(&asked);
             let answer = move |q: &str| {
                 let now = Arc::clone(&held.lock().unwrap());
                 if q == bicraft_postgres::sql::OBJECTS {
@@ -5191,10 +5197,26 @@ pub(crate) mod postgres {
                 SERVED.with(|s| *s.borrow_mut() = Some(now));
                 let r = reply_in(&PG, q);
                 SERVED.with(|s| *s.borrow_mut() = None);
+                let rows = match &r {
+                    Reply::Rows { rows, .. } => rows.len(),
+                    _ => 0,
+                };
+                told.lock().unwrap().push((q.to_string(), rows));
                 r
             };
-            let server = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
-            Source { server, tables }
+            let script = Script::new(USER, PASSWORD, Arc::new(answer));
+            let network = script.network.clone();
+            Source {
+                server: fake::start(script).unwrap(),
+                tables,
+                asked,
+                network,
+            }
+        }
+
+        /// The statements it answered since this was last asked, each with its number of rows.
+        pub(crate) fn asked(&self) -> Vec<(String, usize)> {
+            std::mem::take(&mut *self.asked.lock().unwrap())
         }
 
         /// `host:port`.

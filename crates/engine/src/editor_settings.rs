@@ -119,6 +119,15 @@ fn too_large() -> String {
     format!("the editor settings are larger than {} KiB", MAX_BYTES / 1024)
 }
 
+/// What a save as `model.bim` leaves behind: the settings the user set since the file was opened, or `None`.
+pub(crate) fn lost_in_bim(s: &Session) -> Option<String> {
+    matches!(to_write(s), Beside::Write(_)).then(|| {
+        "a model.bim holds no data-load options (relationships imported from the sources, updated on refresh, \
+         detected after load; parallel loading): those set are not saved"
+            .to_string()
+    })
+}
+
 /// The settings `file.open` puts in the session: the file's, when it can be read.
 pub(crate) fn at_open(s: &Session) -> Option<String> {
     source_text(s).ok().flatten()
@@ -132,8 +141,7 @@ pub(crate) fn to_write(s: &Session) -> Beside {
 
 /// Writes the settings a save writes (`to_write`) into `package`, built from the open PBIX, as
 /// its `Settings` part (its name's case, encoding and compression kept; new: UTF-16LE, as
-/// Desktop writes it). A project-form text (a package without the part) is turned into the
-/// package's form first.
+/// Desktop writes it). Of a project-form text (undone past a conversion) only the options go there.
 pub(crate) fn put_in_package(s: &Session, package: &mut bicraft_opc::Package) -> Result<(), String> {
     let text = match to_write(s) {
         Beside::Write(t) => t,
@@ -143,18 +151,37 @@ pub(crate) fn put_in_package(s: &Session, package: &mut bicraft_opc::Package) ->
         }
         Beside::Keep => return Ok(()),
     };
-    let o = parse(&text)?;
-    let text = if is_package_form(&o) {
-        text
-    } else {
-        let mut p = Map::new();
-        for (property, ..) in PACKAGE {
-            if let Some(v) = o.get(property).and_then(Value::as_bool) {
-                set(&mut p, true, property, v)?;
-            }
+    if is_package_form(&parse(&text)?) {
+        put_part(&text, package);
+        return Ok(());
+    }
+    carry_into(&text, package)
+}
+
+/// Sets the options of the settings `text`, in either form, in the `Settings` part of `package`, which keeps
+/// what else it holds. One that `text` does not hold is what Desktop reads then: off in a project's file, its
+/// default in a PBIX's part.
+pub(crate) fn carry_into(text: &str, package: &mut bicraft_opc::Package) -> Result<(), String> {
+    let from = parse(text)?;
+    let held = package
+        .get(PART)
+        .and_then(|p| parse(&bicraft_opc::decode_text(&p.name, &p.data).ok()?.0).ok());
+    let mut to = held.unwrap_or_default();
+    let mut changed = false;
+    for (property, _, _, absent) in PACKAGE {
+        let read = lookup(&from, property).unwrap_or(is_package_form(&from) && absent);
+        if lookup_part(&to, property).unwrap_or(absent) != read {
+            changed |= set(&mut to, true, property, read)?;
         }
-        serde_json::to_string(&Value::Object(p)).map_err(|e| e.to_string())?
-    };
+    }
+    if changed {
+        let text = serde_json::to_string(&Value::Object(to)).map_err(|e| e.to_string())?;
+        put_part(&text, package);
+    }
+    Ok(())
+}
+
+fn put_part(text: &str, package: &mut bicraft_opc::Package) {
     let (name, encoding, stored) = match package.get(PART) {
         Some(p) => (
             p.name.clone(),
@@ -163,8 +190,7 @@ pub(crate) fn put_in_package(s: &Session, package: &mut bicraft_opc::Package) ->
         ),
         None => (PART.to_string(), bicraft_opc::Encoding::Utf16Le, false),
     };
-    package.put(&name, bicraft_opc::encode_text(&text, encoding), stored);
-    Ok(())
+    package.put(&name, bicraft_opc::encode_text(text, encoding), stored);
 }
 
 /// The session's settings in a project's form, for a save as a new project: a PBIX's `Settings`
@@ -205,11 +231,16 @@ fn is_package_form(o: &Map<String, Value>) -> bool {
 /// One property's value in either form (`None`: not set).
 fn lookup(o: &Map<String, Value>, property: &str) -> Option<bool> {
     if is_package_form(o) {
-        let (_, section, key, _) = PACKAGE.iter().find(|p| p.0 == property)?;
-        o.get(*section)?.get(*key)?.as_bool()
+        lookup_part(o, property)
     } else {
         o.get(property)?.as_bool()
     }
+}
+
+/// The same in a PBIX's `Settings`.
+fn lookup_part(o: &Map<String, Value>, property: &str) -> Option<bool> {
+    let (_, section, key, _) = PACKAGE.iter().find(|p| p.0 == property)?;
+    o.get(*section)?.get(*key)?.as_bool()
 }
 
 /// Sets one property in the given form; returns whether it changed.

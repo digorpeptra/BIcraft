@@ -232,6 +232,7 @@ fn type_mentions(t: &TypeExpr, param: &str, depth: usize) -> bool {
         TypeExpr::Prim(_) => false,
         TypeExpr::Nullable(x) | TypeExpr::List(x) | TypeExpr::Table(x) => type_mentions(x, param, depth + 1),
         TypeExpr::Record(fields, _) => fields.iter().any(|(_, x, _)| type_mentions(x, param, depth + 1)),
+        TypeExpr::Function(p, r) => type_mentions(p, param, depth + 1) || type_mentions(r, param, depth + 1),
         TypeExpr::Expr(x) => mentions(x, param, depth + 1),
     }
 }

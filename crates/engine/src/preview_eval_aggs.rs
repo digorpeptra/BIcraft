@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bicraft_locale::collation::TextOrder;
+use bicraft_scan::pool::Once as _;
 use serde_json::{Value, json};
 
 use super::super::super::store::{ColData, Kinds};
@@ -94,7 +95,7 @@ struct EnvDefaults {
 
 fn env_defaults() -> &'static EnvDefaults {
     static DEFAULTS: std::sync::OnceLock<EnvDefaults> = std::sync::OnceLock::new();
-    DEFAULTS.get_or_init(|| EnvDefaults {
+    DEFAULTS.once(|| EnvDefaults {
         // on unless `0` / `off` / `false`
         enabled: !bicraft_env::var("BICRAFT_AGGREGATIONS")
             .ok()
@@ -853,8 +854,8 @@ impl Engine<'_, '_> {
             };
             // what an earlier session kept on disk fills the slots not built yet
             let kept_file = self.kept_file(&key);
-            if let Some(path) = &kept_file {
-                let pool = self.load_kept(path, n, &key);
+            if let Some(place) = &kept_file {
+                let pool = self.load_kept(&place.path, n, &key);
                 if let Some(fact) = self.ctx.st.aggs.as_mut().and_then(|a| a.facts.get_mut(&key)) {
                     adopt(fact, &key, pool);
                 }
@@ -871,10 +872,10 @@ impl Engine<'_, '_> {
             for i in (0..count).rev() {
                 self.slot_table(&key, i, t, n, true)?;
             }
-            if let Some(path) = &kept_file
-                && (self.built_count(&key) > built_before || !path.exists())
+            if let Some(place) = &kept_file
+                && (self.built_count(&key) > built_before || !place.path.exists())
             {
-                self.save_kept(path, &key, n);
+                self.save_kept(place, &key, n);
             }
         }
         Ok(())
@@ -900,11 +901,15 @@ impl Engine<'_, '_> {
     /// The file that keeps the aggregations of fact `lower` between sessions; `None` when they
     /// are not kept (no cache folder, or the data has no identity: see
     /// [`super::super::super::data_identity`]).
-    fn kept_file(&mut self, lower: &str) -> Option<std::path::PathBuf> {
-        let dir = disk::dir()?;
+    fn kept_file(&mut self, lower: &str) -> Option<disk::Place> {
+        let dir = disk::dir(self.ctx.s)?;
         let data = super::super::super::data_identity(self.ctx.s, &mut *self.ctx.st)?;
-        let shape = structure_hash(self.ctx.s.model.as_ref()?);
-        Some(disk::file(&dir, data, shape, lower))
+        let model = self.ctx.s.model.as_ref()?;
+        if !super::super::super::all_stored(self.ctx.st, model) {
+            return None;
+        }
+        let shape = structure_hash(model);
+        Some(disk::Place::of(self.ctx.s, &dir, data, shape, lower))
     }
 
     /// The aggregations kept at `path` for fact `lower` (`n` rows), as a reuse pool.
@@ -932,9 +937,9 @@ impl Engine<'_, '_> {
             .collect()
     }
 
-    /// Writes the built aggregations of fact `key` (`n` rows) to `path`; a failure only means
+    /// Writes the built aggregations of fact `key` (`n` rows) to `place`; a failure only means
     /// they are built again by the next session.
-    fn save_kept(&self, path: &std::path::Path, key: &str, n: usize) {
+    fn save_kept(&self, place: &disk::Place, key: &str, n: usize) {
         let Some(fact) = self.ctx.st.aggs.as_ref().and_then(|a| a.facts.get(key)) else {
             return;
         };
@@ -958,7 +963,7 @@ impl Engine<'_, '_> {
             return;
         }
         let tables: Vec<(&ReuseKey, &AggTable)> = keys.iter().map(|(k, t)| (k, &**t)).collect();
-        let _ = disk::save(path, n, &tables, &|c| self.names_of(c));
+        let _ = disk::save(place, n, &tables, &|c| self.names_of(c));
     }
 
     /// The class map of fact column `f` by grain columns `xs` (reached through `f`).
@@ -966,7 +971,7 @@ impl Engine<'_, '_> {
         let fd = self.col(f)?;
         let card = fd.values.len();
         let fc = FCtx::default();
-        let mut maps: Vec<Option<Vec<u32>>> = Vec::new();
+        let mut maps: Vec<Option<Arc<Lut>>> = Vec::new();
         for x in xs {
             if *x == f {
                 maps.push(None);
@@ -978,7 +983,7 @@ impl Engine<'_, '_> {
             if l.col != f {
                 return Ok(None);
             }
-            maps.push(l.map.clone());
+            maps.push(Some(l));
         }
         let mut ids: HashMap<Vec<u32>, u32> = HashMap::new();
         let mut class = Vec::with_capacity(card);
@@ -988,7 +993,7 @@ impl Engine<'_, '_> {
             for (slot, m) in tuple.iter_mut().zip(&maps) {
                 *slot = match m {
                     None => c,
-                    Some(m) => m.get(code).copied().unwrap_or(0),
+                    Some(l) => l.map.as_ref().map_or(c, |m| m.at(c)),
                 };
             }
             let next = u32::try_from(ids.len()).unwrap_or(u32::MAX);
@@ -1459,7 +1464,7 @@ impl Engine<'_, '_> {
                     g.col,
                     Arc::new(Lut {
                         col: g.col,
-                        map: Some(g.class.as_ref().clone()),
+                        map: Some(g.class.as_ref().clone().into()),
                         card: g.classes,
                         ids: None,
                         fp: 0,
@@ -1765,7 +1770,7 @@ impl Engine<'_, '_> {
                 }
                 _ => None,
             };
-            let ranks = Arc::clone(&self.rank_table(&sv.data));
+            let ranks = self.end_table(&sv.data);
             let ranks = &ranks.0;
             let rank = |code: u32| ranks.get(code as usize).copied().unwrap_or(0);
             let mut nonblank = vec![0u64; rows];
@@ -1878,7 +1883,9 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         // (an aggregation knows neither the rows of a mask nor the numbers made for rows)
-        if p.is_some_and(|p| !p.masks.is_empty()) || keys.iter().any(|(_, l)| l.numbers_rows()) {
+        if p.is_some_and(|p| !(p.masks.is_empty() && p.limits.is_empty()))
+            || keys.iter().any(|(_, l)| l.numbers_rows())
+        {
             return Ok(None);
         }
         let t = self.col_table(c)?;
@@ -2028,7 +2035,7 @@ impl Engine<'_, '_> {
             Agg::CountRows => None,
             Agg::Sum | Agg::Avg if from_hist => {
                 // the scan's own rule: a histogram for a column without exact sums
-                if d.kinds().0 || self.int_codes(c, d)?.is_some() {
+                if self.adds_up(c, d)? {
                     return Ok(None);
                 }
                 None
@@ -2225,7 +2232,7 @@ impl Engine<'_, '_> {
             }
             Agg::Min | Agg::Max => {
                 let Some(val) = val else { return Ok(None) };
-                let ranks = Arc::clone(&self.rank_table(&val.data));
+                let ranks = self.end_table(&val.data);
                 let ranks = &ranks.0;
                 let rank = |code: u32| ranks.get(code as usize).copied().unwrap_or(0);
                 let mut min = vec![u32::MAX; groups];
@@ -2353,8 +2360,13 @@ struct JobIn {
     model: bicraft_model::SemanticModel,
     derivation: Arc<Derivation>,
     store: Option<Result<Arc<Store>, String>>,
-    own: Option<Option<Arc<crate::refresh::OwnData>>>,
+    own: Option<Option<Arc<super::super::super::own_rows::OwnRows>>>,
+    newest: Option<Arc<crate::newest_rows::Newest>>,
     columns: HashMap<(String, String), Result<Arc<ColData>, Miss>>,
+    /// The calculated columns the session computed, its clock for those it did not yet, and what they read of it.
+    computed: HashMap<(String, String), super::super::super::Computed>,
+    clock: super::super::super::moment::At,
+    read_clock: Arc<super::super::super::moment::ReadClock>,
     literal: HashMap<String, (u64, Result<Arc<Literal>, Miss>)>,
     literal_inputs: Option<u64>,
     model_hash: u64,
@@ -2369,7 +2381,7 @@ struct JobIn {
     /// The aggregations of this fact built for an earlier report ([`adopt`]).
     reuse: BTreeMap<ReuseKey, Arc<AggTable>>,
     /// The file that keeps them between sessions (read before building, written after).
-    kept: Option<std::path::PathBuf>,
+    kept: Option<disk::Place>,
     cancel: Arc<AtomicBool>,
     activity: Arc<Activity>,
     /// The session's memory budget setting (`docs/beyond-ram.md`): the job's own columns and its
@@ -2401,10 +2413,14 @@ fn run_job(i: JobIn) -> Option<JobOut> {
         generation: i.generation,
         store: i.store,
         own: i.own,
+        newest: i.newest,
         columns: i.columns,
+        computed: i.computed,
         literal: i.literal,
         literal_inputs: i.literal_inputs,
         model_hash: Some(i.model_hash),
+        at: i.clock,
+        read_clock: i.read_clock,
         aggs_config: i.config,
         memory: super::super::super::memory::Memory::background(i.memory, i.pool),
         ..super::super::super::State::default()
@@ -2417,8 +2433,8 @@ fn run_job(i: JobIn) -> Option<JobOut> {
         table_rows: usize::MAX,
         fallback_rows: usize::MAX,
         budget: std::time::Duration::from_secs(3600),
-        now: 0.0,
-        utc_offset: 0.0,
+        now: i.clock.now,
+        utc_offset: i.clock.utc_offset,
     };
     let model = s.model.as_ref()?;
     let lower = i.table.to_lowercase();
@@ -2453,8 +2469,8 @@ fn run_job(i: JobIn) -> Option<JobOut> {
             .kept
             .as_ref()
             .filter(|_| eng.ctx.st.literal.is_empty() || cfg!(test));
-        if let Some(path) = kept {
-            for (k, v) in eng.load_kept(path, rows, &lower) {
+        if let Some(place) = kept {
+            for (k, v) in eng.load_kept(&place.path, rows, &lower) {
                 pool.entry(k).or_insert(v);
             }
         }
@@ -2495,11 +2511,11 @@ fn run_job(i: JobIn) -> Option<JobOut> {
         if eng.ctx.st.failures() != failures {
             return None;
         }
-        if let Some(path) = kept
+        if let Some(place) = kept
             && !i.cancel.load(Ordering::Relaxed)
-            && (eng.built_count(&lower) > 0 || !path.exists())
+            && (eng.built_count(&lower) > 0 || !place.path.exists())
         {
-            eng.save_kept(path, &lower, rows);
+            eng.save_kept(place, &lower, rows);
         }
     }
     if i.cancel.load(Ordering::Relaxed) || st.memory.unpack_refused.is_some() {
@@ -2692,17 +2708,21 @@ impl Activity {
         self.last_end.store(self.now_ms(), Ordering::SeqCst);
     }
 
-    /// Waits until no evaluation runs and none ended in the last [`IDLE_MS`] (and, under a memory
-    /// limit, no query of any session runs in its pool: background work yields, lot 5); `false`
-    /// when the job is cancelled meanwhile.
+    /// Whether no evaluation runs and none ended in the last [`IDLE_MS`] (and, under a memory
+    /// limit, no query of any session runs in its pool: background work yields, lot 5).
+    pub(in crate::preview) fn is_idle(&self, pool: &bicraft_mem::Pool) -> bool {
+        let quiet = self.now_ms().saturating_sub(self.last_end.load(Ordering::SeqCst));
+        let others = pool.limit().is_some() && pool.stats().active_queries > 0;
+        self.busy.load(Ordering::SeqCst) == 0 && quiet >= IDLE_MS && !others
+    }
+
+    /// Waits until [`Activity::is_idle`]; `false` when the job is cancelled meanwhile.
     fn wait_idle(&self, cancel: &AtomicBool, pool: &bicraft_mem::Pool) -> bool {
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return false;
             }
-            let quiet = self.now_ms().saturating_sub(self.last_end.load(Ordering::SeqCst));
-            let others = pool.limit().is_some() && pool.stats().active_queries > 0;
-            if self.busy.load(Ordering::SeqCst) == 0 && quiet >= IDLE_MS && !others {
+            if self.is_idle(pool) {
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2804,7 +2824,7 @@ pub(in crate::preview) fn jobs_due(s: &crate::Session, st: &State) -> bool {
 /// idle, as every job does.
 fn eager_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    *ON.once(|| {
         !bicraft_env::var("BICRAFT_AGG_EAGER")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "OFF" | "FALSE"))
@@ -2834,14 +2854,21 @@ pub(in crate::preview) fn start_jobs(s: &crate::Session, st: &mut State) {
     let Some(model) = s.model.as_ref() else {
         return;
     };
+    // (a job reads the backup, which such a table is not read from while its source can run)
+    if st.view.as_ref().is_some_and(|v| !v.incomplete.is_empty()) {
+        return;
+    }
     let model_hash = st.model_hash(s);
-    let kept_dir = disk::dir();
+    let kept_dir = disk::dir(s);
     let identity = if kept_dir.is_some() {
-        super::super::super::data_identity(s, st)
+        super::super::super::data_identity(s, st).filter(|_| super::super::super::all_stored(st, model))
     } else {
         None
     };
     let shape = structure_hash(model);
+    // (what the session computed at another time, that of its last question, goes with what the job makes of it)
+    let now = super::super::super::moment::At::of(s);
+    let clock = if st.read_clock.holds(&now) { now } else { st.at };
     for (lower, rows) in wanted {
         let Some(state) = st.aggs.as_ref() else { return };
         if state.facts.contains_key(&lower) || state.jobs.contains_key(&lower) {
@@ -2868,8 +2895,12 @@ pub(in crate::preview) fn start_jobs(s: &crate::Session, st: &mut State) {
             model: model.clone(),
             derivation: Arc::clone(&state.derivation),
             store: st.store.clone(),
+            newest: st.newest.clone(),
             own: st.own.clone(),
             columns: st.columns.clone(),
+            computed: st.computed.clone(),
+            clock,
+            read_clock: Arc::clone(&st.read_clock),
             literal: st.literal.clone(),
             literal_inputs: st.literal_inputs,
             model_hash,
@@ -2889,16 +2920,16 @@ pub(in crate::preview) fn start_jobs(s: &crate::Session, st: &mut State) {
             kept: kept_dir
                 .as_deref()
                 .zip(identity)
-                .map(|(d, id)| disk::file(d, id, shape, &lower)),
+                .map(|(d, id)| disk::Place::of(s, d, id, shape, &lower)),
             cancel: Arc::clone(&cancel),
             activity: Arc::clone(&st.activity),
             memory: st.memory.setting,
             pool: st.memory.pool(),
         };
         let out = Arc::clone(&result);
-        let spawned = std::thread::Builder::new()
-            .name("bicraft-aggregations".into())
-            .spawn(move || {
+        let spawned = bicraft_env::threads::let_go(
+            std::thread::Builder::new().name("bicraft-aggregations".into()),
+            move || {
                 let mut gauge = crate::obs::AggBuild::start();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(input)))
                     .ok()
@@ -2910,7 +2941,8 @@ pub(in crate::preview) fn start_jobs(s: &crate::Session, st: &mut State) {
                 if let Ok(mut g) = out.lock() {
                     *g = Some(r);
                 }
-            });
+            },
+        );
         if spawned.is_ok()
             && let Some(state) = st.aggs.as_mut()
         {

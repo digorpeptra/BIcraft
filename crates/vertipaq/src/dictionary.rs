@@ -232,6 +232,73 @@ pub(crate) fn record_handle(h: &[u8; 8]) -> RecordHandle {
     }
 }
 
+/// Reads the header of a string page: what it says, its code, and the bytes of the store that follows.
+pub(crate) fn read_page_head(c: &mut Cursor<'_>) -> Result<(PageInfo, Option<HuffmanCode>, u64), Error> {
+    let mask = c.u64("page mask")?;
+    let contains_nulls = c.u8("page contains nulls")?;
+    let start_index = c.u64("page start index")?;
+    let string_count = c.u64("page string count")?;
+    let compressed = c.u8("page compressed flag")?;
+    c.expect(&PAGE_BEGIN_MARK, "page begin mark")?;
+    let (store, code, bytes) = match compressed {
+        0 => {
+            let remaining_chars = c.u64("remaining characters")?;
+            let used_chars = c.u64("used characters")?;
+            let allocation_bytes = c.u64("allocation size")?;
+            if used_chars.checked_mul(2).is_none_or(|n| n > allocation_bytes) {
+                return Err(c.malformed("used characters exceed the page allocation"));
+            }
+            let store = PageStore::Uncompressed {
+                remaining_chars,
+                used_chars,
+                allocation_bytes,
+            };
+            (store, None, allocation_bytes)
+        }
+        1 => {
+            let total_bits = c.u32("store total bits")?;
+            let charset_mode = c.u32("character set mode")?;
+            let allocation_bytes = c.u64("allocation size")?;
+            let charset = match charset_mode {
+                CHARSET_SINGLE => Some(c.u8("character set")?),
+                CHARSET_MULTIPLE => None,
+                other => {
+                    return Err(Error::Unsupported {
+                        kind: FileKind::Dictionary,
+                        message: format!("character set mode {other}"),
+                    });
+                }
+            };
+            let decode_bits = c.u32("decode bits")?;
+            let encode_array = c.take(128, "encode array")?;
+            let code = HuffmanCode::from_encode_array(encode_array).map_err(|m| c.malformed(m))?;
+            let buffer_bytes = c.u64("buffer size")?;
+            if u64::from(total_bits) > buffer_bytes.saturating_mul(8) {
+                return Err(c.malformed("store total bits exceed the buffer"));
+            }
+            let store = PageStore::Compressed {
+                total_bits,
+                charset_mode,
+                charset,
+                decode_bits,
+                encode_array: encode_array.to_vec(),
+                allocation_bytes,
+                buffer_bytes,
+            };
+            (store, Some(code), buffer_bytes)
+        }
+        other => return Err(c.malformed(format!("page compressed flag {other}"))),
+    };
+    let info = PageInfo {
+        mask,
+        contains_nulls,
+        start_index,
+        string_count,
+        store,
+    };
+    Ok((info, code, bytes))
+}
+
 /// Reads the pages and the record handles of a string dictionary (after its header).
 pub(crate) fn read_raw_strings<'a>(c: &mut Cursor<'a>) -> Result<RawStrings<'a>, Error> {
     let string_count = c.u64("string count")?;
@@ -244,75 +311,17 @@ pub(crate) fn read_raw_strings<'a>(c: &mut Cursor<'a>) -> Result<RawStrings<'a>,
     let mut pages = Vec::new();
     let mut data = Vec::new();
     for _ in 0..page_count {
-        let mask = c.u64("page mask")?;
-        let contains_nulls = c.u8("page contains nulls")?;
-        let start_index = c.u64("page start index")?;
-        let page_strings = c.u64("page string count")?;
-        let compressed = c.u8("page compressed flag")?;
-        c.expect(&PAGE_BEGIN_MARK, "page begin mark")?;
-        let (store, buffer, code) = match compressed {
-            0 => {
-                let remaining_chars = c.u64("remaining characters")?;
-                let used_chars = c.u64("used characters")?;
-                let allocation_bytes = c.u64("allocation size")?;
-                if used_chars.checked_mul(2).is_none_or(|n| n > allocation_bytes) {
-                    return Err(c.malformed("used characters exceed the page allocation"));
-                }
-                let at = c.pos();
-                let buffer = c.take_array(allocation_bytes, 1, "character buffer")?;
-                let used = buffer.get(..(used_chars as usize) * 2).unwrap_or(buffer);
-                let store = PageStore::Uncompressed {
-                    remaining_chars,
-                    used_chars,
-                    allocation_bytes,
-                };
-                (store, (used, at), None)
+        let (info, code, bytes) = read_page_head(c)?;
+        let at = c.pos();
+        let buffer = match info.store {
+            PageStore::Uncompressed { used_chars, .. } => {
+                let buffer = c.take_array(bytes, 1, "character buffer")?;
+                buffer.get(..(used_chars as usize) * 2).unwrap_or(buffer)
             }
-            1 => {
-                let total_bits = c.u32("store total bits")?;
-                let charset_mode = c.u32("character set mode")?;
-                let allocation_bytes = c.u64("allocation size")?;
-                let charset = match charset_mode {
-                    CHARSET_SINGLE => Some(c.u8("character set")?),
-                    CHARSET_MULTIPLE => None,
-                    other => {
-                        return Err(Error::Unsupported {
-                            kind: FileKind::Dictionary,
-                            message: format!("character set mode {other}"),
-                        });
-                    }
-                };
-                let decode_bits = c.u32("decode bits")?;
-                let encode_array = c.take(128, "encode array")?;
-                let code = HuffmanCode::from_encode_array(encode_array).map_err(|m| c.malformed(m))?;
-                let buffer_bytes = c.u64("buffer size")?;
-                let at = c.pos();
-                let buffer = c.take_array(buffer_bytes, 1, "compressed strings")?;
-                if u64::from(total_bits) > buffer_bytes.saturating_mul(8) {
-                    return Err(c.malformed("store total bits exceed the buffer"));
-                }
-                let store = PageStore::Compressed {
-                    total_bits,
-                    charset_mode,
-                    charset,
-                    decode_bits,
-                    encode_array: encode_array.to_vec(),
-                    allocation_bytes,
-                    buffer_bytes,
-                };
-                (store, (buffer, at), Some(code))
-            }
-            other => return Err(c.malformed(format!("page compressed flag {other}"))),
+            PageStore::Compressed { .. } => c.take_array(bytes, 1, "compressed strings")?,
         };
         c.expect(&PAGE_END_MARK, "page end mark")?;
-        pages.push(PageInfo {
-            mask,
-            contains_nulls,
-            start_index,
-            string_count: page_strings,
-            store,
-        });
-        let (buffer, at) = buffer;
+        pages.push(info);
         data.push(PageData { buffer, at, code });
     }
     let handle_count = c.u64("record handle count")?;

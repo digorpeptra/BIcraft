@@ -294,5 +294,50 @@ fn long_expressions() {
     }
 }
 
+/// Queries of thousands of definitions, each reading the one before: the names are looked for at once.
+#[test]
+fn long_queries() {
+    let many = |n: usize, f: &dyn Fn(usize) -> String| -> String { (0..n).map(f).collect() };
+    let model = model();
+    let ctx = Context {
+        model: Some(&model),
+        ..Context::default()
+    };
+    let inputs = [
+        (
+            "measures",
+            format!(
+                "DEFINE {} EVALUATE ROW(\"a\", [m0])",
+                many(12_000, &|i| format!("MEASURE Customer[m{i}] = [m{}] + 1 ", i + 1))
+            ),
+        ),
+        (
+            "functions",
+            format!(
+                "DEFINE {} EVALUATE {{f0(1)}}",
+                many(6_000, &|i| format!("FUNCTION f{i} = (x) => f{}(x) + 1 ", i + 1))
+            ),
+        ),
+        (
+            "variables",
+            format!(
+                "DEFINE {} EVALUATE {{v0}}",
+                many(12_000, &|i| format!("VAR v{i} = v{} + 1 ", i + 1))
+            ),
+        ),
+        (
+            "columns",
+            format!(
+                "EVALUATE SELECTCOLUMNS(Customer, {}\"z\", 1) ORDER BY [c1]",
+                many(20_000, &|i| format!("\"c{i}\", Customer[Name] & {i}, "))
+            ),
+        ),
+    ];
+    for (name, text) in inputs {
+        let what = format!("{name}: {} bytes", text.len());
+        smoke::in_time(&what, || validate_query(&text, &ctx));
+    }
+}
+
 #[path = "../../../testsupport/smoke.rs"]
 mod smoke;
