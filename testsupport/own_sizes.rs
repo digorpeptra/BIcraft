@@ -76,19 +76,52 @@ pub fn modes(kind: &str) -> Vec<(&'static str, Value)> {
                 json!({"marginals": "histogram", "trendLine": true, "quadrants": true}),
             ),
             ("legend below", json!({"legendPosition": "Bottom"})),
+            (
+                "named quadrants",
+                json!({"quadrants": true, "trendLine": true, "labelTopRight": "Dear and profitable", "labelBottomLeft": "To look at again"}),
+            ),
+            (
+                "density",
+                json!({"density": "on", "quadrants": true, "trendLine": true}),
+            ),
         ],
         "linearea" => vec![
             ("stacked", json!({"area": true, "stacked": true, "text": titles})),
             ("legend", json!({"endLabels": false, "labelMode": "all"})),
+            (
+                "one in colour",
+                json!({"story": true, "note1At": "Item 0", "note1Text": "The new catalogue was sent to every customer"}),
+            ),
+            (
+                "threshold",
+                json!({"threshold": true, "thresholdValue": 60, "labelMode": "minmax", "markers": true}),
+            ),
+        ],
+        "card" => vec![
+            ("ranking", json!({"rankShow": true})),
+            (
+                "bold ranking",
+                json!({"rankShow": true, "rankOrder": "lowest", "stylePreset": "bold"}),
+            ),
         ],
         "waterfall" => vec![
             ("lying", json!({"orientation": "horizontal", "text": titles})),
             ("titles", json!({"text": titles})),
+            (
+                "statement",
+                json!({"orientation": "statement", "labelMode": "both"}),
+            ),
+            (
+                "two figures",
+                json!({"orientation": "vertical", "labelMode": "both"}),
+            ),
         ],
         "gauge" => vec![
+            ("usual range", json!({"gaugeStyle": "zone"})),
             ("kpi", json!({"gaugeStyle": "kpi"})),
             ("bar", json!({"gaugeStyle": "bullet"})),
         ],
+        "matrix" => vec![("bars", json!({"barsShow": true, "lineShow": true}))],
         "histogram" => vec![(
             "titles",
             json!({"text": titles, "bins": {"density": true, "curve": true}}),
@@ -284,7 +317,8 @@ pub fn input(kind: &str, d: Data, night: bool, rtl: bool) -> Value {
                           "names": ["", "Amount", "Goal", "", "", "", "", "", "Last year", "Item"]})
         }
         "card" => json!({"rows": rows(&|i| json!([d.name(i), d.value(i)])), "categoryName": "Item",
-                         "names": ["Amount"], "formats": ["", "#,0"]}),
+                         "names": ["Amount"], "formats": ["", "#,0"],
+                         "previous": list(&|i| d.value(i * 3 + 2))}),
         "slicer" => json!({"rows": rows(&|i| json!([d.name(i)])), "names": ["Item"]}),
         _ => json!({"body": rows(&|i| json!({"depth": 0, "label": d.name(i), "state": "", "total": false,
                                              "cells": [d.value(i), d.value(i + 1)]})),

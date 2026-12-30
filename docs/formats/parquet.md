@@ -179,11 +179,26 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   chunk whose writer gave its dictionary up (dictionary pages first, plain ones after: `dictionary_given_up`, seen in the encodings of its pages)
   has mostly texts of their own, so the rows before the change of encoding are spread as texts and not looked up. Truth values are read
   eight at a time, and runs of one index fill their rows at once.
+- **One pass over a page's texts** (2026-12-28, G927; `page_marks`, `crates/vertipaq/src/utf8.rs`). Once a page kept as it is has its lengths read, each is made four spaces, and the page is
+  looked at once, while it is in the processor's cache, by blocks of 64 bytes: whether some character is beyond ASCII, whether one may be lost when it is stored, whether the bytes are UTF-8 (table 3-7 of the Unicode Standard: where a
+  first byte asks for others and nowhere else, then the few second bytes that are refused). These are the same steps for every byte, which the compiler turns into vectors; the standard library goes a byte at a time around each accent. The
+  bytes stay bytes (`Utf8`) and are made a `String` when the column is made ready. A page that is not UTF-8 goes to the path that replaces what is not. The entries of a dictionary of texts are hashed when somebody tells them apart.
+- **Snappy** (2026-12-28, G927). Where the next element starts is told by the tag alone and no longer by the table of lengths, which it waited for, and a copy of at most eight bytes from nearby, what most copies in pages of
+  numbers are, is one word. An element takes some 6.7 cycles instead of 8.2 on pages of numbers.
+- **Numbers from the page to the few bytes they are kept in** (2026-12-28, G927; `crates/parquet/src/few.rs`, `Reader::keep_few`). A load whose columns may never be read is given whole numbers, days, exact decimals of at most four decimals,
+  moments of whole seconds and doubles that are a whole number of a hundredth, a ten-thousandth, a millionth or a power of two of one, each as what it is over the least, in one, two or four bytes. A page goes there by blocks of 1,024 values that stay in the
+  nearest cache; no vector of eight bytes a row, or sixteen for a decimal, is written between. The bytes a number takes are those the ones before it needed: with a farther one, those before are moved or widened, a few times at most. A value that does not
+  go so gives every one back as it was, to the bit, and the column goes on as before. Entries of a dictionary too large for codes are made so once, and each row reads one.
+- **Codes in few bytes** (2026-12-28, G927). Rows given by a small dictionary, texts too (`TextValues::Few`), have codes of one, two or four bytes from the page on. Most writers put the entries in the order the rows first have them: the code is
+  then the index plus one, by blocks, and no table is looked at; another order is noticed and looked up.
+- **Rows before those wanted are passed over by place** in plain pages and in pages of indices, where the page was decoded from its start. While enough columns of other row groups are left for the threads, a row group is not cut into ranges at all, unless one
+  of its columns is so long that the thread reading it would end after the others, or that the table that tells
+  its texts apart would leave the processor's cache (texts of over 2 MB).
+- **Snappy through windows** (2026-12-28, G927). Elements are read through 4 KB of the page and written through its last 64 KB and the next 64, arrays of a length the compiler knows: no word is checked to be inside by itself. On thirteen pages of numbers, ids and texts, 1.3 times as
+  fast. Tried and left out: a literal and the copy after it read as one (slower), two pages decompressed by turns on one thread (level).
 - **Nearer the pages** (2026-12-24, G774). Texts of `PLAIN` pages whose rows mostly have their own stay as the
   page has them, each after the four bytes of its length (`TextValues::Pages`, `TextRows::of_pages`): a page is
-  copied once, and the hash of each text is made while the page is in the processor's cache
-  (`Reader::tag_texts`). Those four bytes are ASCII, or made zero when a text is longer than 127 bytes, so that
-  one check says whether the whole buffer is UTF-8. A page two ranges share is decompressed once: the range
+  copied once. Those four bytes are made ASCII, so that one check says whether the whole buffer is UTF-8. A page two ranges share is decompressed once: the range
   that ends in it leaves its bytes to the next one (a page of version 1; the levels of version 2 are outside
   the compressed part). Packed codes are read 256 at a time by a loop for each width, a dictionary's codes looked
   up, spread over the blank rows and checked by blocks. Row groups under 8 MiB are each read whole by a thread

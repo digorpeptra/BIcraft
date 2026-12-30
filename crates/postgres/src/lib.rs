@@ -67,8 +67,10 @@ pub mod netezza;
 mod nz_conn;
 pub mod nz_proto;
 mod pages;
+mod parts;
 pub mod proto;
 pub mod server;
+mod simple;
 pub mod sql;
 pub mod tls;
 pub mod types;
@@ -77,6 +79,7 @@ pub mod types;
 pub mod fake;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -604,6 +607,8 @@ struct Object {
     /// The pages the catalogue last counted, of a table several connections may read ([`pages`]):
     /// under zero when it never did.
     pages: Option<i64>,
+    /// The catalogue says so of the tables that have pages.
+    sized: bool,
 }
 
 /// The navigation tree and queries of one connector call.
@@ -648,6 +653,15 @@ fn text_at(row: &[RemoteValue], i: usize) -> Option<String> {
         Some(RemoteValue::Text(t)) => Some(t.clone()),
         _ => None,
     }
+}
+
+/// Statements read by several connections as parts of a table's pages ([`parts`]).
+static PARTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Tests: how many statements were read by several connections, but for tables read whole.
+#[cfg(feature = "fake-server")]
+pub fn reads_by_parts() -> usize {
+    PARTED.load(Ordering::Relaxed)
 }
 
 impl PgSource {
@@ -730,6 +744,18 @@ impl PgSource {
         Ok(object.filter(many).map(|o| sql::path(&[&o.schema, &o.item])))
     }
 
+    /// Whether the rows of `q` may be worth several connections: not those of a table the catalogue says to be small, nor of
+    /// a server whose catalogue does not say.
+    fn may_have_parts(&self, q: &RemoteQuery) -> bool {
+        let [path] = q.table.as_slice() else {
+            return self.query.is_some();
+        };
+        let listed = self.listing.iter().flatten();
+        let mut own = listed.filter(|o| format!("{}.{}", o.schema, o.item) == *path);
+        let small = |n: i64| u64::try_from(n).is_ok_and(|n| n < pages::MANY);
+        own.any(|o| o.sized && !o.pages.is_some_and(small))
+    }
+
     /// Reads `table`, all its rows by several connections ([`pages`]); `false` when nothing was read, so one is to.
     fn fetch_pages(
         &mut self,
@@ -757,12 +783,90 @@ impl PgSource {
             }
             return Ok(false);
         };
+        let count = pages::ranges(shared.pages);
+        let range = |at: u64| pages::range_of(&text, at, at.saturating_add(1) == count);
+        self.read_ranges(
+            (first, key),
+            &shared,
+            (&fields, columns),
+            (&range, count),
+            max_rows,
+            out,
+        )?;
+        Ok(true)
+    }
+
+    /// Reads the rows of the statement `text` by several connections when they are those of one table's pages
+    /// ([`parts`]); `false` when nothing was read, so one is to.
+    fn fetch_parts(
+        &mut self,
+        text: &str,
+        max_rows: usize,
+        out: &mut ColumnChunks<'_>,
+    ) -> Result<bool, ConnectError> {
+        if self.by_schema() || !self.params.is_empty() || pages::connections(u64::MAX) < 2 {
+            return Ok(false);
+        }
+        let Some(statement) = simple::Simple::of(text) else {
+            return Ok(false);
+        };
+        let (mut first, key) = match self.conn.take() {
+            Some(c) => (c, self.key),
+            None => self.connection()?,
+        };
+        let begun = pages::share_snapshot(&mut first).and_then(|snapshot| {
+            let parts = parts::of(&mut first, statement)?;
+            // (described as the statement itself: that is what the rows are)
+            let described = first.columns_of(text)?;
+            let of_range = first.columns_of(&parts.range(0))?;
+            let same = described
+                .0
+                .iter()
+                .map(|f| (&f.name, f.type_oid))
+                .eq(of_range.0.iter().map(|f| (&f.name, f.type_oid)));
+            let pages = parts.pages;
+            same.then_some((parts, described, pages::Shared { snapshot, pages }))
+                .ok_or_else(|| ConnectError::new(ConnectErrorKind::DataSource, "other columns"))
+        });
+        let (parts, (fields, columns), shared) = match begun {
+            Ok(b) => b,
+            Err(e) => {
+                // whatever the server refused, it is asked for the rows as if nothing had been tried
+                if e.kind != ConnectErrorKind::Network && pages::end(&mut first).is_ok() {
+                    (self.conn, self.key) = (Some(first), key);
+                }
+                return Ok(false);
+            }
+        };
+        PARTED.fetch_add(1, Ordering::Relaxed);
+        let range = |at: u64| parts.range(at);
+        self.read_ranges(
+            (first, key),
+            &shared,
+            (&fields, columns),
+            (&range, parts.ranges),
+            max_rows,
+            out,
+        )?;
+        Ok(true)
+    }
+
+    /// Reads the rows of the statements of each range on `first` and the connections the server gives beside it, each back
+    /// in the pool once its transaction is over.
+    fn read_ranges(
+        &mut self,
+        (first, key): (Conn, Option<u64>),
+        shared: &pages::Shared,
+        (fields, columns): (&[proto::Field], Vec<RemoteColumn>),
+        (range, ranges): (&(dyn Fn(u64) -> String + Sync), u64),
+        max_rows: usize,
+        out: &mut ColumnChunks<'_>,
+    ) -> Result<(), ConnectError> {
         let leave = pages::Leave::of(pages::connections(shared.pages).saturating_sub(1));
         let mut conns = vec![first];
-        conns.extend(self.others(leave.count, &shared));
+        conns.extend(self.others(leave.count, shared));
         out.begin(&columns)?;
-        pages::read(&mut conns, &text, shared.pages, &fields, max_rows, out)?;
-        // each goes back to the pool once its transaction is over
+        pages::read(&mut conns, range, ranges, fields, max_rows, out)?;
         for (i, mut c) in conns.into_iter().enumerate() {
             if pages::end(&mut c).is_ok() {
                 if i == 0 {
@@ -772,15 +876,14 @@ impl PgSource {
                 }
             }
         }
-        out.finish(columns)?;
-        Ok(true)
+        out.finish(columns)
     }
 
     /// At most `count` other connections in the shared transaction, opened at once: those the server gives.
     fn others(&self, count: usize, shared: &pages::Shared) -> Vec<Conn> {
-        let until = bicraft_env::deadline::until();
+        let ends = bicraft_env::deadline::here();
         let open = || {
-            let _guard = bicraft_env::deadline::set(until);
+            let _ends = bicraft_env::deadline::enter(ends.clone());
             let (mut c, _) = self.connection().ok()?;
             pages::join(&mut c, shared).ok()?;
             Some(c)
@@ -855,6 +958,7 @@ impl PgSource {
                         Some(RemoteValue::Int(n)) => Some(*n),
                         _ => None,
                     },
+                    sized: row.len() > 4,
                 })
             })
             .collect();
@@ -1144,6 +1248,9 @@ impl Source for PgSource {
             return Ok(());
         }
         let (text, simple) = self.statement(q)?;
+        if self.may_have_parts(q) && self.fetch_parts(&text, max_rows, out)? {
+            return Ok(());
+        }
         let params = self.params.clone();
         let read = self.with(|c| {
             if simple {

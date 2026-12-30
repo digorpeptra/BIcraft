@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="BIcraft">
+<rect x="0" y="0" width="100" height="100" rx="12" fill="#192f47" />
+<path d="M20 11V89M11 20H89M30 11V89M11 30H89M40 11V89M11 40H89M50 11V89M11 50H89M60 11V89M11 60H89M70 11V89M11 70H89M80 11V89M11 80H89" fill="none" stroke="#2a4057" stroke-width="0.6"/>
+<rect x="10" y="10" width="80" height="80" rx="2" fill="none" stroke="#ffc25e" stroke-width="1.6"/>
+<path d="M5 10H16M10 5V16M84 10H95M90 5V16M5 90H16M10 84V95M84 90H95M90 84V95M16 77H84M16 52H27M16 37H48M16 22H69" fill="none" stroke="#3a5066" stroke-width="1"/>
+<path d="M17 49L59 19" fill="none" stroke="#3a5066" stroke-width="1" stroke-dasharray="3 3"/>
+<rect x="21" y="52" width="15" height="25" rx="0" fill="#38c8b4" fill-opacity=".08" stroke="#38c8b4" stroke-width="2.5"/>
+<path d="M23 74l11 -8M23 68l11 -8M23 62l11 -8" fill="none" stroke="#38c8b4" stroke-width="1"/>
+<rect x="42" y="37" width="15" height="40" rx="0" fill="#ffc24c" fill-opacity=".08" stroke="#ffc24c" stroke-width="2.5"/>
+<path d="M44 74l11 -8M44 68l11 -8M44 62l11 -8M44 56l11 -8M44 50l11 -8" fill="none" stroke="#ffc24c" stroke-width="1"/>
+<rect x="63" y="22" width="15" height="55" rx="0" fill="#fa9039" fill-opacity=".08" stroke="#fa9039" stroke-width="2.5"/>
+<path d="M65 74l11 -8M65 68l11 -8M65 62l11 -8M65 56l11 -8M65 50l11 -8M65 44l11 -8M65 38l11 -8M65 32l11 -8" fill="none" stroke="#fa9039" stroke-width="1"/>
+</svg>

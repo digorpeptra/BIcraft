@@ -715,3 +715,43 @@ fn odbc_get_data_lists_the_snowflake_tree() {
     let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(names, ["RAW"]);
 }
+
+/// A statement whose command is cancelled is cancelled on its server, long before it would give it up.
+#[test]
+fn a_statement_of_a_cancelled_command_is_cancelled() {
+    let server = FakeServer::start(Account {
+        never_finish: true,
+        ..account()
+    });
+    let settings = Settings {
+        max_wait: Duration::from_secs(600),
+        ..settings()
+    };
+    let c = connector(&server, Some(TOKEN), settings);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raised = std::sync::Arc::clone(&flag);
+    let (r, on) = std::thread::scope(|scope| {
+        let raises = scope.spawn(|| {
+            // once the server is asked how the statement goes: it has one to cancel
+            let asked = |r: &fake_snowflake::Req| r.method == "GET" && r.path.contains("/statements/");
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while !server.requests().iter().any(asked) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            raised.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::time::Instant::now()
+        });
+        let r = {
+            let _ends = bicraft_env::deadline::stop_with(vec![flag]);
+            load_m_with(&query("ORDERS", ",\n    R = T"), &options(&c))
+        };
+        (r, raises.join().unwrap().elapsed())
+    });
+    assert!(r.is_err(), "{r:?}");
+    assert!(on < Duration::from_secs(2), "{on:?}");
+    let sent = server.requests();
+    let cancels = sent
+        .iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/cancel"));
+    assert_eq!(cancels.count(), 1);
+}

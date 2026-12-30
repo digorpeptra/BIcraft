@@ -114,9 +114,9 @@ pub fn create_files<'f>(
     root: &Path,
     files: impl IntoIterator<Item = (&'f str, &'f [u8])>,
 ) -> Result<(), Error> {
-    let made = !root.exists();
-    bicraft_env::files::create_dirs(root).map_err(|e| Error::Io(root.into(), e))?;
-    let done = (|| {
+    // (refused, a folder made for it goes again)
+    let _made = bicraft_env::files::create_dirs(root).map_err(|e| Error::Io(root.into(), e))?;
+    let write = || {
         let commit = Commit::begin(root, &allowed)?;
         let dir = match commit.new_items() {
             Ok(dir) => dir,
@@ -144,12 +144,8 @@ pub fn create_files<'f>(
             return Err(e);
         }
         commit.finish(Changes::new(), &items, &mut |_| Ok(()))
-    })();
-    if done.is_err() && made {
-        // refused, and left, when something is in it
-        let _ = std::fs::remove_dir(root);
-    }
-    done.map_err(Error::Write)
+    };
+    write().map_err(Error::Write)
 }
 
 /// [`write()`] with nothing to check.
@@ -191,7 +187,7 @@ pub fn create_whole(
     build: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<Project, Error> {
     crate::validate_project_name(name)?;
-    bicraft_env::files::create_dirs(parent).map_err(|e| Error::Io(parent.into(), e))?;
+    let _made = bicraft_env::files::create_dirs(parent).map_err(|e| Error::Io(parent.into(), e))?;
     let commit = Commit::begin(parent, &allowed).map_err(Error::Write)?;
     let made = (|| {
         crate::create::ensure_free(parent, name)?;

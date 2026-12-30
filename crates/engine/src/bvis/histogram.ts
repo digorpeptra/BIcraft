@@ -6,7 +6,8 @@ import { Prim, domain, dressed, est, fmtAuto, localNum, shownOr, unitText } from
 import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, gutterExtra, langIn, linesOf, namesOf, num, optColor, optFlag, optInt, optNum, outlined, path, plotBack, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, xAxis, yGrid, yLabels } from "./common";
 import { cut, nothing } from "./runtime/cuts";
 import { Taken, every } from "./runtime/room";
-import { bar, color, lookOf, minimal, mix, pushCard, valueLabel } from "./runtime/style";
+import { inked } from "./runtime/contrast";
+import { Look, bar, bold, color, lookOf, minimal, mix, pushCard, valueLabel } from "./runtime/style";
 import { word } from "./runtime/strings";
 
 export const MAX_BINS = 200;
@@ -105,6 +106,11 @@ function heightName(d: Data, dens: boolean, cumulative: boolean, lang: string): 
     return namesOf(d, ["frequency"]) || word(lang, "Count");
 }
 
+/** The curve's colour: darker than the bars, on a dark page much lighter. */
+export function curveInk(k: Look, fill: string): string {
+    return k.night ? mix(fill, "#FFFFFF", 0.75) : mix(fill, "#000000", minimal(k) ? 0.35 : 0.5);
+}
+
 /** Lays the histogram out (`draw`). Another visual's selection dims the bins none of whose rows it highlights (`fade`; docs/formats/bicraft-visuals.md "Highlights"). */
 export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const prims = draw(d, o, w, h, out);
@@ -121,7 +127,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const size = optNum(o, "bins", "size", 0, 0, 1e15);
     const k = lookOf(o && o.style, o && o.$theme);
     const fill = optColor(o, "colors", "fill", color(k, 0));
-    const curveC = optColor(o, "colors", "curve", mix(fill, "#000000", 0.35));
+    const curveC = optColor(o, "colors", "curve", curveInk(k, fill));
     const ln = linesOf(o, k);
     const lang = langIn(d);
     const tl = textAt(o, "labels", k.value, k.label);
@@ -166,7 +172,8 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         const f = dens ? 1 : total * b.size;
         curve = (density(vals, b.start, end, CURVE_POINTS) || []).map((y) => y * f);
     }
-    const xd = domain([], false, b.start, end, 5);
+    // a wide axis has more marks, so that the bins' bounds are read
+    const xd = domain([], false, b.start, end, Math.min(Math.max(Math.floor((w - 2 * PAD - 36) / 40), 5), 10));
     const ax = axisOf(o);
     const yd = axisDomain(ax, heights.concat(curve), true);
     const most = Math.max(Math.abs(yd.lo), Math.abs(yd.hi));
@@ -234,7 +241,12 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
             const x = b.start + ((end - b.start) * i) / (curve.length - 1);
             pts.push([scale(xd, left, right, x), scale(yd, bottom, top, curve[i])]);
         }
-        prims.push(path(pts, curveC, minimal(k) ? 1.5 : 2));
+        const width = minimal(k) ? 1.5 : bold(k) ? 4 : 2;
+        // over the bars and the page alike: an edge of the page's colour parts it from both
+        if (!minimal(k) || k.night) {
+            prims.push(inked(path(pts, k.surface, width + 2.5), "empty"));
+        }
+        prims.push(path(pts, curveC, width));
     }
     yLabels(prims, k, yd, left - 4, top, bottom, ty, lang);
     xAxis(prims, k, ln.axis, xd, left, right, bottom, w, tx, lang);

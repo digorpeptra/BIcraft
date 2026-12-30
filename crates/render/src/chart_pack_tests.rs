@@ -472,7 +472,8 @@ fn venn_proportional_areas_follow_the_counts() {
         300.0,
     )
     .into_iter()
-    .filter(|p| p["t"] == "circle")
+    // (a legend's swatch is a small disc)
+    .filter(|p| p["t"] == "circle" && num(p, "r") > 6.0)
     .collect();
     assert_eq!(c.len(), 2);
     let (ra, rb) = (num(&c[0], "r"), num(&c[1], "r"));

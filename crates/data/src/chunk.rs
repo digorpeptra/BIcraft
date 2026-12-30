@@ -257,7 +257,7 @@ impl Values {
     }
 
     /// The rows as a column being read takes them; back when they are cells or have codes.
-    fn into_rows(self) -> Result<Rows, Box<Values>> {
+    pub(crate) fn into_rows(self) -> Result<Rows, Box<Values>> {
         Ok(match self {
             Values::Texts(t) => Rows::Texts(t),
             Values::Int { values, blank } => Rows::Int(values, blank),

@@ -20,6 +20,11 @@ pub const MAX_BOXES: usize = 100;
 /// Most outliers drawn per box.
 pub const MAX_OUTLIERS: usize = 500;
 
+/// The shapes a category takes: its box, its range, each of its values.
+pub const SHAPES: [&str; 3] = ["boxes", "ranges", "values"];
+/// What the dot of a range and the stroke of a shape mark.
+pub const CENTERS: [&str; 2] = ["median", "mean"];
+
 /// Points along each side of a violin.
 const VIOLIN_POINTS: usize = 32;
 
@@ -112,8 +117,23 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let plain = k.minimal() && !k.rounded && !k.gradient;
     let (whisker, median_w, median_c) = if k.minimal() {
         (1.0, 2.0, fill.clone())
+    } else if k.staged() {
+        let shade = if k.night {
+            ("#FFFFFF", 0.6)
+        } else {
+            ("#000000", 0.25)
+        };
+        (3.0, 5.0, mix(&fill, shade.0, shade.1))
     } else {
-        (1.5, 2.5, mix(&fill, "#000000", 0.25))
+        (
+            1.5,
+            2.5,
+            if k.night && !k.earlier {
+                mix(&fill, "#FFFFFF", 0.6)
+            } else {
+                mix(&fill, "#000000", 0.25)
+            },
+        )
     };
     let median_c = o.color("colors", "median", &median_c);
     let mean_c = o.color("colors", "mean", k.label);
@@ -124,13 +144,19 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let horizontal = o.flag("box", "horizontal", false);
     let notch = o.flag("box", "notch", false);
     let violin = o.flag("box", "violin", false);
-    let boxes: Vec<(String, Stats, Vec<usize>, Vec<f64>)> = groups(d)
+    let boxes: Vec<super::spread::Group> = groups(d)
         .into_iter()
         .filter_map(|(k, v, r)| stats(&v).map(|s| (k, s, r, v)))
         .collect();
     if boxes.is_empty() {
         u.cuts.nothing(false);
         return;
+    }
+    // (an earlier version of the visual knows its boxes alone)
+    match k.since(o.choice("box", "shape", &SHAPES), "boxes") {
+        "ranges" => return super::spread::ranges(d, o, &k, &boxes, &fill, w, h, out, u),
+        "values" => return super::spread::values(d, o, &k, &boxes, &fill, &median_c, w, h, out, u),
+        _ => {}
     }
     let has_cat = d.col("category", 0).is_some();
     let lang = lang_in(d);
@@ -319,7 +345,15 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         let (a, b) = (pt(s.median, c - half), pt(s.median, c + half));
         out.push(line(a.0, a.1, b.0, b.1, &median_c, median_w));
         if show_mean {
-            let m = pt(s.mean, c);
+            // beside a notch, whose waist it would hide
+            let m = pt(
+                s.mean,
+                if notch && !k.earlier {
+                    c + bw / 4.0 + 5.0
+                } else {
+                    c
+                },
+            );
             out.push(k.dot(m.0, m.1, if k.minimal() { 3.0 } else { 3.5 }, &mean_c, 1.0));
         }
         if show_out {
@@ -360,17 +394,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         let marks: Vec<usize> = std::iter::once(bx)
             .chain((first..out.len()).filter(|p| *p != bx))
             .collect();
-        let stats = vec![
-            s.n as f64,
-            s.min,
-            s.q1,
-            s.median,
-            s.q3,
-            s.max,
-            s.mean,
-            s.outliers.len() as f64,
-        ];
-        u.unit(rows.clone(), stats, &marks);
+        u.unit(rows.clone(), super::spread::stats_of(s), &marks);
     }
     let size = tx.set.size;
     let area = [0.0, 0.0, w, h];

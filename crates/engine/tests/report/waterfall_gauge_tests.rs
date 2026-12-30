@@ -99,6 +99,34 @@ fn one(value: Value, target: Value, min: Value, max: Value, t: [Value; 3]) -> Va
     json!([[null, value, target, min, max, t1, t2, t3, null]])
 }
 
+/// An income statement of ten lines, the names of some of them long: [category, group, subtotal flag,
+/// target, value].
+fn accounts() -> Value {
+    json!([
+        ["Sales of goods", null, null, null, 420],
+        ["Purchases and changes in stock", null, 1, null, -185],
+        ["Salaries", null, null, null, -96],
+        ["Rent", null, null, null, -34],
+        ["Operating subsidies", null, 1, null, 18],
+        ["Interest", null, null, null, -12],
+        ["Tax", null, null, null, -29]
+    ])
+}
+
+/// A service level by month: ten months between 90 and 96 %, the last two under.
+fn service(values: &[f64], target: Value) -> Value {
+    let rows = values.iter().enumerate();
+    rows.map(|(i, v)| {
+        let day = format!("2025-{:02}-01T00:00:00", i + 1);
+        json!([day, v, target, null, null, null, null, null, null])
+    })
+    .collect()
+}
+
+const SERVICE: [f64; 12] = [
+    0.92, 0.94, 0.93, 0.95, 0.94, 0.96, 0.93, 0.94, 0.92, 0.91, 0.90, 0.87,
+];
+
 pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     let hl: Vec<Value> = steps()
         .as_array()
@@ -364,6 +392,111 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             json!({"rows": one(json!(72), json!(80), json!(0), json!(100), three()), "text": set()}),
             360.0,
             240.0,
+        ),
+        // left to itself the waterfall lies down for the names it would cut; as an income statement
+        // it has its percentages in a column of their own
+        (
+            "wf_auto_lies",
+            "waterfall",
+            json!({"rows": accounts()}),
+            480.0,
+            320.0,
+        ),
+        (
+            "wf_auto_too_low",
+            "waterfall",
+            json!({"rows": accounts()}),
+            480.0,
+            110.0,
+        ),
+        (
+            "wf_statement",
+            "waterfall",
+            json!({"rows": accounts(), "options": {"orientation": "statement"}, "formats": ["", "", "", "", "#,0"]}),
+            480.0,
+            320.0,
+        ),
+        (
+            "wf_statement_both_rtl_dark",
+            "waterfall",
+            json!({"rows": accounts(), "lang": "fr", "theme": {"colors": ["#8BBAFF"], "background": "#1F1F1F"},
+                   "options": {"orientation": "statement", "labelMode": "both", "styleDirection": "rtl"}}),
+            420.0,
+            300.0,
+        ),
+        (
+            "wf_statement_low",
+            "waterfall",
+            json!({"rows": accounts(), "text": {"y": {"show": true}}, "options": {"orientation": "statement", "gridShow": true}}),
+            300.0,
+            130.0,
+        ),
+        (
+            "wf_vertical_both",
+            "waterfall",
+            json!({"rows": steps(), "options": {"orientation": "vertical", "labelMode": "both", "labelBackground": true}}),
+            420.0,
+            280.0,
+        ),
+        // the trend over its usual range: found from the past, given, open on a side
+        (
+            "gauge_zone",
+            "gauge",
+            json!({"rows": service(&SERVICE, json!(0.95)), "formats": ["mmm", "0%", "0%"], "options": {"gaugeStyle": "zone"}}),
+            480.0,
+            300.0,
+        ),
+        (
+            "gauge_zone_given_fr_rtl",
+            "gauge",
+            json!({"rows": service(&SERVICE, Value::Null), "formats": ["mmm", "0%"], "lang": "fr", "options": {
+                "gaugeStyle": "zone", "zoneLow": 0.96, "zoneHigh": 0.9, "zoneColor": "#2244AA", "styleDirection": "rtl"}}),
+            360.0,
+            220.0,
+        ),
+        (
+            "gauge_zone_open_lower",
+            "gauge",
+            json!({"rows": service(&SERVICE, Value::Null), "formats": ["mmm", "0%"], "options": {
+                "gaugeStyle": "zone", "zoneHigh": 0.93, "lowerIsBetter": true, "stylePreset": "bold"}}),
+            300.0,
+            160.0,
+        ),
+        (
+            "gauge_zone_few",
+            "gauge",
+            json!({"rows": service(&[3.0, -4.0, 5.0], Value::Null), "options": {"gaugeStyle": "zone"}}),
+            300.0,
+            200.0,
+        ),
+        (
+            "gauge_zone_no_trend",
+            "gauge",
+            json!({"rows": one(json!(72), json!(80), json!(0), json!(100), three()), "options": {"gaugeStyle": "zone"}}),
+            300.0,
+            200.0,
+        ),
+        (
+            "gauge_zone_flat_highlighted",
+            "gauge",
+            json!({"rows": service(&[5.0; 8], Value::Null), "highlights": [null, 5, null, null, null, null, null, 5],
+                   "options": {"gaugeStyle": "zone", "stylePreset": "minimal"}}),
+            300.0,
+            200.0,
+        ),
+        (
+            "gauge_zone_many",
+            "gauge",
+            json!({"rows": (0..1000).map(|i| json!([i, (i * 37) % 11 + i / 500])).collect::<Vec<_>>(), "options": {"gaugeStyle": "zone"}}),
+            480.0,
+            240.0,
+        ),
+        (
+            "gauge_zone_multiples",
+            "gauge",
+            json!({"rows": multiples(), "options": {"gaugeStyle": "zone", "zoneLow": 50}}),
+            640.0,
+            420.0,
         ),
         // Waterfall+
         (
@@ -1346,7 +1479,7 @@ var CASES = {
   waterfall_breakdown: { plugin: "waterfall", cats: [col("Month", "category", ["Jan", "Feb", "Mar"])],
     vals: [col("Profit", "values", [10, -4, 6], "#,0"), col("Cost", "values", [-3, -2, -1], "#,0")],
     objects: { waterfall: { breakdown: true } },
-    missing: [col("Month", "category", ["Jan"])], target: 4 },
+    missing: [col("Month", "category", ["Jan"])], target: 5 },
   // a date trend Power BI hands as ISO text (seen with small multiples in Desktop 2.160.1151.0,
   // 2026-12-02): the tooltip writes it as a date with its format (G118)
   gauge_iso_dates: { plugin: "gauge", cats: [dated(col("Day", "trend", [iso(1), iso(2), iso(3)], "yyyy-MM-dd"))],
@@ -1377,7 +1510,7 @@ Object.keys(CASES).forEach(function (kind) {
   host.cats = c.cats;
   v.update({ dataViews: [dataView(c.cats, c.vals, c.objects)], viewport: { width: 600, height: 300 } });
   var svg = element.all("svg")[0];
-  var points = svg.all("rect").concat(svg.all("circle"), svg.all("text"), svg.all("polygon"), svg.all("line")).filter(function (e) { return e.attrs.tabindex === "0"; });
+  var points = svg.all("rect").concat(svg.all("path"), svg.all("circle"), svg.all("text"), svg.all("polygon"), svg.all("line")).filter(function (e) { return e.attrs.tabindex === "0"; });
   r.targets = points.length;
   r.role = svg.attrs.role;
   var t = points[c.target];
@@ -1442,8 +1575,8 @@ fn the_packaged_visuals_run_under_node() {
             "role": "listbox",
             "label": "Month: Feb, Profit: -4, Running total: 6, Change: -40.0%",
             "tip": ["show", 4], "selected": ["Feb"], "menu": "Feb",
-            "contrast": "#FFFF00", "cards": ["waterfall", "colors", "labels", "target", "valueAxis", "categoryAxis", "plotArea", "outline", "style"],
-            "fr_cards": ["Cascade", "Couleurs", "Étiquettes", "Cible", "Axe Y", "Axe X", "Zone de traçage", "Contour", "Style"]
+            "contrast": "#FFFF00", "cards": ["waterfall", "colors", "labels", "target", "valueAxis", "legend", "categoryAxis", "plotArea", "outline", "style"],
+            "fr_cards": ["Cascade", "Couleurs", "Étiquettes", "Cible", "Axe Y", "Légende", "Axe X", "Zone de traçage", "Contour", "Style"]
         },
         "gauge": {
             "landing": "BIcraft Gauge / KPI+|Add fields to Value to draw this visual.",
@@ -1971,7 +2104,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "1.0.21.0"), ("gauge", "1.0.22.0")] {
+    for (kind, version) in [("waterfall", "2.0.0.0"), ("gauge", "2.0.0.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));
@@ -2292,4 +2425,150 @@ fn pack_colours_bound_to_a_measure_are_evaluated_row_by_row() {
         sv["data"]
     );
     drawn(&mut s, &[&gauge]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The income statement, the waterfall that lies down, the usual range
+// ---------------------------------------------------------------------------------------------
+
+fn texts(out: &Value) -> Vec<String> {
+    let prims = out["prims"].as_array().unwrap().iter();
+    prims
+        .filter(|p| p["t"] == "text")
+        .map(|p| p["text"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn laid(kind: &str, input: &Value, w: f64, h: f64) -> Value {
+    chart_pack::layout(kind, input, w, h).json()
+}
+
+/// Left to itself, a waterfall lies down when a name would be cut under its bar; it stands when all
+/// are whole, when it is too low for a row each, and whenever the report says so.
+#[test]
+fn a_waterfall_lies_down_rather_than_lose_a_name() {
+    let whole = |input: &Value, w: f64, h: f64| {
+        let t = texts(&laid("waterfall", input, w, h));
+        let rows = input["rows"].as_array().unwrap();
+        let named = |r: &&Value| {
+            let name = r[0].as_str().unwrap();
+            t.iter().any(|t| t == name) || name.split(' ').all(|part| t.iter().any(|t| t.contains(part)))
+        };
+        rows.iter().filter(named).count() == rows.len()
+    };
+    // lying bars are all as high as one another, upright ones as their values
+    let lies = |input: &Value, w: f64, h: f64| {
+        let out = laid("waterfall", input, w, h);
+        let high = |i: usize| {
+            let at = out["hits"][i]["prim"].as_u64().unwrap() as usize;
+            out["prims"][at]["h"].as_f64()
+        };
+        high(0) == high(1)
+    };
+    let long = json!({"rows": accounts()});
+    assert!(lies(&long, 480.0, 320.0) && whole(&long, 480.0, 320.0));
+    assert!(!lies(&long, 480.0, 110.0), "no room for a row each");
+    assert!(!lies(&json!({"rows": steps()}), 640.0, 320.0), "every name fits");
+    let upright = json!({"rows": accounts(), "options": {"orientation": "vertical"}});
+    assert!(!lies(&upright, 480.0, 320.0) && !whole(&upright, 480.0, 320.0));
+}
+
+/// The value and its percentage are both read, upright on two lines, and in a statement each in its
+/// own place; a statement's totals leave the colours to what goes up and down.
+#[test]
+fn a_waterfall_shows_both_figures_of_a_step() {
+    for (orientation, w) in [("vertical", 420.0), ("horizontal", 480.0), ("statement", 480.0)] {
+        let input = json!({"rows": accounts(), "options": {"orientation": orientation, "labelMode": "both"}});
+        let t = texts(&laid("waterfall", &input, w, 320.0)).join(" ");
+        for part in ["-185", "-44.0%", "-96", "+18", "-29"] {
+            assert!(t.contains(part), "{orientation}: {part} in {t}");
+        }
+    }
+    let input = json!({"rows": accounts(), "options": {"orientation": "statement"}, "theme": {"colors": ["#7030A0"]}});
+    let out = laid("waterfall", &input, 480.0, 320.0);
+    let fill = |kind: &str| -> String {
+        let hits = out["hits"].as_array().unwrap();
+        let h = hits.iter().find(|h| h["kind"] == kind).unwrap();
+        out["prims"][h["prim"].as_u64().unwrap() as usize]["fill"].to_string()
+    };
+    assert_eq!(fill("sub"), fill("total"));
+    assert_ne!(fill("total"), json!("#7030A0").to_string());
+}
+
+/// The usual range: found from the values before the latest, or as given; the sentence says on which
+/// side the value is and since when; a point out of it is a ring, whatever the colours.
+#[test]
+fn a_trend_is_read_against_its_usual_range() {
+    let of = |options: Value| {
+        let input =
+            json!({"rows": service(&SERVICE, Value::Null), "formats": ["mmm", "0%"], "options": options});
+        laid("gauge", &input, 480.0, 300.0)
+    };
+    let zone = |out: &Value| -> Value {
+        let hits = out["hits"].as_array().unwrap();
+        hits.iter().find(|h| h["part"] == "zone").cloned().unwrap()
+    };
+    let rings = |out: &Value| {
+        let l = out["prims"].as_array().unwrap().iter();
+        l.filter(|p| p["t"] == "circle" && p["sw"] == 2.0).count()
+    };
+    let found = of(json!({"gaugeStyle": "zone"}));
+    let (lo, hi) = (
+        zone(&found)["lo"].as_f64().unwrap(),
+        zone(&found)["hi"].as_f64().unwrap(),
+    );
+    let earlier = &SERVICE[..11];
+    let mean = earlier.iter().sum::<f64>() / 11.0;
+    let spread = (earlier.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 11.0).sqrt();
+    assert!((lo - (mean - 2.0 * spread)).abs() < 1e-9 && (hi - (mean + 2.0 * spread)).abs() < 1e-9);
+    assert_eq!(zone(&found)["found"], true);
+    assert!(
+        texts(&found)
+            .iter()
+            .any(|t| t == "Below the usual range since Dec"),
+        "{:?}",
+        texts(&found)
+    );
+    assert_eq!(rings(&found), 1);
+    // given: two points under it, the sentence dates the first of them
+    let given = of(json!({"gaugeStyle": "zone", "zoneLow": 0.905, "zoneHigh": 0.96}));
+    assert!(
+        texts(&given)
+            .iter()
+            .any(|t| t == "Below the usual range since Nov"),
+        "{:?}",
+        texts(&given)
+    );
+    assert_eq!((rings(&given), zone(&given)["found"].clone()), (2, json!(false)));
+    let within = of(json!({"gaugeStyle": "zone", "zoneLow": 0.5}));
+    assert!(texts(&within).iter().any(|t| t == "In the usual range"));
+    assert_eq!(rings(&within), 0);
+}
+
+/// What the usual range lacks is said in words.
+#[test]
+fn a_usual_range_says_what_it_lacks() {
+    let said = |rows: Value| {
+        let input = json!({"rows": rows, "options": {"gaugeStyle": "zone"}});
+        texts(&laid("gauge", &input, 480.0, 240.0)).join("|")
+    };
+    let few = said(service(&[1.0, 2.0, 3.0], Value::Null));
+    assert!(few.contains("Too few earlier values"), "{few}");
+    let none = said(json!([[null, 72, null, null, null, null, null, null, null]]));
+    assert!(
+        none.contains("needs a field in Trend") && none.contains("72"),
+        "{none}"
+    );
+}
+
+/// The difference of two percentages is in points, once; the arc writes its target.
+#[test]
+fn a_difference_of_percentages_is_in_points() {
+    let input =
+        json!({"rows": [[null, 0.87, 0.95, 0.7, 1, null, null, null, null]], "formats": ["", "0%", "0%"]});
+    let t = texts(&laid("gauge", &input, 480.0, 300.0));
+    assert!(
+        t.iter().any(|t| t == "-8 pts vs target") && t.iter().any(|t| t == "Target: 95%"),
+        "{t:?}"
+    );
 }

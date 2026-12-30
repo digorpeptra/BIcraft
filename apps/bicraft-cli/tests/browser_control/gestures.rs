@@ -1,6 +1,7 @@
 //! What the hand waits for in the browser app (docs/ui-perf.md, "The browser app by gesture"): its start,
-//! pages of 5, 30 and 100 visuals, a table of 100,000 rows under the wheel, the pointer over a page, the
-//! views and the theme; and, when nobody touches it, that nothing is drawn. Then the same gestures for
+//! pages of 5, 20, 30 and 100 visuals, a table of 100,000 rows and a slicer under the wheel, the pointer over
+//! a page, a visual resized, the page zoomed, the views and the theme; and, when nobody touches it, that
+//! nothing is drawn. A gesture of many frames tells its median frame and the slowest of twenty. Then the same gestures for
 //! `BICRAFT_GESTURE_MINUTES` (none by default), the module's memory told every minute.
 //!
 //! `BICRAFT_GESTURE_OUT=FILE` saves the measures as `cargo xtask ui-speed` reads them. `BICRAFT_BROWSER_CLI=PATH`
@@ -20,7 +21,8 @@ const ROWS: usize = 100_000;
 const TIMES: usize = 5;
 
 /// Counts the page's frames that draw and the time of the app's own code in each, finds the module's
-/// memory, and gives `sweep`, which hands the canvas an event a frame.
+/// memory, and gives `sweep`, which hands the canvas an event a frame: the pointer over it, the wheel
+/// turned (`wheel`) at a point (`at`), or a drag from there and back (`drag`, how far).
 const WATCH: &str = "(() => {
   window.drawn = 0; window.costs = []; window.held = null; window.swept = true;
   for (const of of [window.WebGL2RenderingContext, window.GPUQueue]) {
@@ -35,21 +37,27 @@ const WATCH: &str = "(() => {
     f(t);
     if (window.drawn > before) window.costs.push(performance.now() - start);
   });
-  window.sweep = (n, wheel) => {
+  window.sweep = (n, { wheel = 0, at = null, drag = null }) => {
     const canvas = document.getElementById('bicraft_canvas');
     const r = canvas.getBoundingClientRect();
-    const at = (k, of) => Math.min(k % of, of - k % of) / (of / 2);
+    const swing = (k, of) => Math.min(k % of, of - k % of) / (of / 2);
     let k = 0;
     window.swept = false;
+    const send = (kind, e) => {
+      canvas.dispatchEvent(new MouseEvent('mouse' + kind, e));
+      canvas.dispatchEvent(new PointerEvent('pointer' + kind, e));
+    };
     const step = () => {
-      const x = r.left + r.width * (wheel ? 0.35 : 0.2 + 0.4 * at(k, 90));
-      const y = r.top + r.height * (wheel ? 0.5 : 0.3 + 0.4 * at(k, 37));
-      const e = { clientX: x, clientY: y, bubbles: true, cancelable: true, pointerType: 'mouse' };
-      canvas.dispatchEvent(new MouseEvent('mousemove', e));
-      canvas.dispatchEvent(new PointerEvent('pointermove', e));
+      const go = drag ? swing(Math.max(k - 3, 0), 60) : 0;
+      const x = at ? at[0] + (drag ? drag[0] * go : 0) : r.left + r.width * (0.2 + 0.4 * swing(k, 90));
+      const y = at ? at[1] + (drag ? drag[1] * go : 0) : r.top + r.height * (0.3 + 0.4 * swing(k, 37));
+      const e = { clientX: x, clientY: y, bubbles: true, cancelable: true, pointerType: 'mouse',
+                  pointerId: 1, isPrimary: true, button: 0, buttons: drag && k > 2 ? 1 : 0 };
+      send('move', e);
+      if (drag && k === 2) send('down', { ...e, buttons: 1 });
       if (wheel) canvas.dispatchEvent(new WheelEvent('wheel', { ...e, deltaY: wheel }));
       k++;
-      if (k < n) next(step); else window.swept = true;
+      if (k < n) next(step); else { if (drag) send('up', e); window.swept = true; }
     };
     next(step);
     return true;
@@ -59,8 +67,9 @@ const WATCH: &str = "(() => {
   return Boolean(js);
 })()";
 
-/// A report of four pages: 5, 30 and 100 visuals, then a table of every row.
-fn write_report(path: &std::path::Path) {
+/// A report of six pages: 5, 20, 30 and 100 visuals, then a table of every row and a slicer of 500
+/// members. The name of the first of the 20 visuals.
+fn write_report(path: &std::path::Path) -> String {
     let rows = format!(
         "let n = List.Numbers(1, {ROWS}) in Table.FromColumns({{n, List.Transform(n, each \"Product \" & \
          Text.From(Number.Mod(_ * 7, 500))), List.Transform(n, each \"Region \" & Text.From(Number.Mod(_, 12))), \
@@ -109,7 +118,7 @@ fn write_report(path: &std::path::Path) {
             vec![("Rows", "Sales[Region]"), ("Values", "[Total]")],
         ),
     ];
-    for n in [5i64, 30, 100] {
+    for n in [5i64, 20, 30, 100] {
         let page = format!("{n} visuals");
         run("page.add", json!({"display_name": page}));
         let columns = (n as f64).sqrt().ceil() as i64;
@@ -134,7 +143,16 @@ fn write_report(path: &std::path::Path) {
                "fields": [{"role": "Values", "field": "Sales[Id]"}, {"role": "Values", "field": "Sales[Product]"},
                           {"role": "Values", "field": "[Total]"}]}),
     );
+    run("page.add", json!({"display_name": "Slicer"}));
+    run(
+        "visual.add",
+        json!({"page": "Slicer", "visual_type": "slicer", "x": 10, "y": 10, "width": 400, "height": 700,
+               "fields": [{"role": "Values", "field": "Sales[Product]"}]}),
+    );
     run("file.save_as", json!({"path": path}));
+    let report = s.report.as_ref().expect("the report just written");
+    let twenty = report.pages.iter().find(|p| p.display_name == "20 visuals");
+    twenty.expect("its page").visuals[0].name.clone()
 }
 
 /// Asks the page's window through the server.
@@ -149,9 +167,14 @@ fn ask(at: &str, token: &str, method: &str, params: &Value) -> Result<Value, Str
     }
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
+fn median(v: Vec<f64>) -> f64 {
+    slower_than(v, 0.5)
+}
+
+/// The value that a share `of` of `v` does not pass.
+fn slower_than(mut v: Vec<f64>, of: f64) -> f64 {
     v.sort_by(f64::total_cmp);
-    v.get(v.len() / 2).copied().unwrap_or(0.0)
+    v.get((v.len() as f64 * of) as usize).copied().unwrap_or(0.0)
 }
 
 struct Hand {
@@ -170,10 +193,18 @@ impl Hand {
         t.elapsed().as_secs_f64() * 1000.0
     }
 
-    /// An event a frame for `n` frames, the pointer's or the wheel's; what each frame cost the app.
-    fn sweep(&mut self, n: usize, wheel: i32) -> Vec<f64> {
+    /// Where the point (`x`, `y`) of the page shown is in the browser's window, and the page's zoom.
+    fn at(&self, x: f64, y: f64) -> (f64, f64, f64) {
+        let s = ask(&self.at, &self.token, "ui.inspect", &json!({})).unwrap();
+        let of = |k: &str| s["pageAt"][k].as_f64().expect("the page is placed");
+        let zoom = of("zoom");
+        (of("x") + x * zoom, of("y") + y * zoom, zoom)
+    }
+
+    /// An event a frame for `n` frames, as `sweep` of [`WATCH`] takes them; what each frame cost the app.
+    fn sweep(&mut self, n: usize, how: &Value) -> Vec<f64> {
         self.page.eval("window.costs = []");
-        self.page.eval(&format!("window.sweep({n}, {wheel})"));
+        self.page.eval(&format!("window.sweep({n}, {how})"));
         self.page.until("window.swept");
         let costs = self.page.eval("window.costs");
         let costs = costs.as_array().cloned().unwrap_or_default();
@@ -211,7 +242,7 @@ pub fn the_page_by_gesture(which: Which) {
     let Some(exe) = driven(which) else { return };
     let tmp = TempDir::new("browser-gestures");
     let root = tmp.path().join("root");
-    write_report(&root.join("ws1").join("gestures.pbip"));
+    let first = write_report(&root.join("ws1").join("gestures.pbip"));
     let listen = format!("127.0.0.1:{}", free_port());
     let line = Line::new(&listen, "ada");
     let url = format!("http://{}", line.at);
@@ -253,11 +284,11 @@ pub fn the_page_by_gesture(which: Which) {
         "a report opened, its page of 5 visuals",
         t.elapsed().as_secs_f64() * 1000.0,
     );
-    for page in ["30 visuals", "100 visuals", "Rows"] {
+    for page in ["20 visuals", "30 visuals", "100 visuals", "Rows", "Slicer"] {
         let first = hand.set(&json!({"page": page}));
         tell(&format!("{page}: the first time"), first);
     }
-    for page in ["5 visuals", "30 visuals", "100 visuals", "Rows"] {
+    for page in ["5 visuals", "20 visuals", "30 visuals", "100 visuals", "Rows"] {
         let again = (0..TIMES).map(|_| {
             hand.set(&json!({"page": if page == "5 visuals" { "Rows" } else { "5 visuals" }}));
             hand.set(&json!({"page": page}))
@@ -276,18 +307,52 @@ pub fn the_page_by_gesture(which: Which) {
         });
         tell(what, median(times.collect()));
     }
-    hand.set(&json!({"view": "report", "theme": "light", "page": "Rows"}));
-    let turned = hand.sweep(120, 100);
-    assert!(!turned.is_empty(), "the wheel drew nothing");
-    tell("a table of 100,000 rows: a frame of the wheel", median(turned));
-    hand.rests("the wheel");
-    for page in ["30 visuals", "100 visuals"] {
+    hand.set(&json!({"view": "report", "theme": "light"}));
+    let mut frames = |hand: &mut Hand, what: &str, how: &Value| {
+        let costs = hand.sweep(120, how);
+        assert!(!costs.is_empty(), "{what}: nothing was drawn");
+        tell(&format!("{what}: a frame"), median(costs.clone()));
+        tell(
+            &format!("{what}: the slowest of twenty"),
+            slower_than(costs, 0.95),
+        );
+        hand.rests(what);
+    };
+    for (page, what) in [
+        ("Rows", "a table of 100,000 rows under the wheel"),
+        ("Slicer", "a slicer of 500 members under the wheel"),
+    ] {
         hand.set(&json!({"page": page}));
-        let over = hand.sweep(120, 0);
-        assert!(!over.is_empty(), "the pointer drew nothing");
-        tell(&format!("{page}: a frame of the pointer"), median(over));
-        hand.rests("the pointer");
+        let (x, y, _) = hand.at(200.0, 400.0);
+        frames(&mut hand, what, &json!({"wheel": 100, "at": [x, y]}));
     }
+    for page in ["20 visuals", "30 visuals", "100 visuals"] {
+        hand.set(&json!({"page": page}));
+        frames(&mut hand, &format!("{page} under the pointer"), &json!({}));
+    }
+    // the first visual of twenty, by its corner: 252 by 176 at (2, 2)
+    hand.set(&json!({"page": "20 visuals"}));
+    hand.set(&json!({"visual": first}));
+    let (x, y, _) = hand.at(254.0, 178.0);
+    frames(
+        &mut hand,
+        "one of 20 visuals resized",
+        &json!({"at": [x, y], "drag": [150, 100]}),
+    );
+    hand.set(&json!({"page": "Rows"}));
+    let zoom = hand.at(0.0, 0.0).2;
+    // the slider of the status bar, on the right of the window's last line
+    let end = hand.page.eval("[window.innerWidth, window.innerHeight]");
+    let (x, y) = (end[0].as_f64().unwrap() - 110.0, end[1].as_f64().unwrap() - 12.0);
+    frames(
+        &mut hand,
+        "the page zoomed by its slider",
+        &json!({"at": [x, y], "drag": [14, 0]}),
+    );
+    assert!(
+        (hand.at(0.0, 0.0).2 - zoom).abs() > 0.01,
+        "the zoom stayed {zoom}"
+    );
     let [module, scripts] = hand.memory();
     tell("the module's memory (MiB)", module);
     tell("the scripts' memory (MiB)", scripts);
@@ -299,7 +364,8 @@ pub fn the_page_by_gesture(which: Which) {
         while start.elapsed() < Duration::from_secs(60 * minute) {
             for page in ["5 visuals", "30 visuals", "Rows", "100 visuals"] {
                 hand.set(&json!({"page": page}));
-                hand.sweep(60, if page == "Rows" { 100 } else { 0 });
+                let (turned, still) = (json!({"wheel": 100, "at": [600, 450]}), json!({}));
+                hand.sweep(60, if page == "Rows" { &turned } else { &still });
             }
             for (_, set) in &views {
                 hand.set(set);
