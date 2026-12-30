@@ -121,7 +121,7 @@ plan:
 
 | Part | Code | Network posture today |
 |---|---|---|
-| MCP server | `crates/mcp` (L6), `bicraft-cli mcp` | stdio only: newline-delimited JSON-RPC, hand-written, no async runtime. Revisions `2025-06-18`, `2025-03-26`, `2024-11-05` (`PROTOCOL_VERSION`, `SUPPORTED_VERSIONS`). One `Server` owns one `Session`; messages are handled strictly in order. `notifications/cancelled` is accepted and ignored. Lines capped at 64 MiB (`MAX_LINE_BYTES`). |
+| MCP server | `crates/mcp` (L6), `bicraft-cli mcp` | stdio only: newline-delimited JSON-RPC, hand-written, no async runtime. Revisions `2025-06-18`, `2025-03-26`, `2024-11-05` (`PROTOCOL_VERSION`, `SUPPORTED_VERSIONS`). One `Server` owns one `Session`; calls run strictly in order; `notifications/cancelled`, `ping` and the end of the input are heard while one runs ([mcp.md](mcp.md#cancelling-ping-and-progress)). Lines capped at 64 MiB (`MAX_LINE_BYTES`). |
 | Live viewer | `crates/view` (L6), `bicraft-cli view PATH`, `bicraft-cli mcp --view` | plain `std` HTTP/1.1, `TcpListener`, one capped thread per connection. `start_with` **refuses non-loopback addresses**; every request needs a localhost `Host` (`host_allowed`, DNS-rebinding guard). POST routes need a per-run random token (`X-Bicraft-Token`) plus same-origin `Origin`/`Sec-Fetch-Site`. Bodies ≤ 64 KiB, read deadlines, write timeouts, connection caps, SSE keepalive every 15 s. No user authentication. |
 | Engine session | `crates/engine` `Session` | one source, one model, one report, undo history, `data_root`, `cache_abf`, display settings. Commands run through `Session::execute`, inside `catch_unwind`. Nothing global stops several `Session`s per process; the memory budget is **per session** (`preview_memory.rs`), the scan thread pool is per process. |
 | Settings | `crates/env` | every `BICRAFT_*` variable read through one place. Server-relevant: `BICRAFT_MEMORY_BUDGET`, `BICRAFT_SPILL_DIR`, `BICRAFT_SCAN_THREADS`, `BICRAFT_AGG_THREADS`, `BICRAFT_AGGREGATIONS`, `BICRAFT_AGG_SYNC`, `BICRAFT_DATABRICKS_TOKEN`. |
@@ -243,7 +243,7 @@ and aggregations. With no protocol session, the workspace must be named outside 
 - **Cancellation.** Add a per-request cancel flag (`Arc<AtomicBool>`) passed into `Session` and
   checked where the evaluator already checks `max_time`, in the render loop and in long saves. A
   closed response stream (2026-07-28) or `notifications/cancelled` (legacy, stdio) sets it.
-  Lot 2 wires the evaluator only (render and save loops: later).
+  Lot 2 wired the evaluator only; everything a command does stops since 2026-12-29 (G1103).
 - **Progress.** Long commands (open of a large PBIX, structural save, render) can stream
   `notifications/progress` on the SSE response; optional, stage 2.
 - **Never crash.** The HTTP layer inherits the viewer's limits: request line and header caps,
@@ -290,11 +290,11 @@ Stage 1, lot 2 (2026-10-26, branch `feat/mcphttp`):
   never wait. Application codes are outside the JSON-RPC reserved range, as the spec asks.
 - **Cancellation**: while a call waits or runs, a watcher polls the socket (`peer_closed` every
   50 ms; SSE keepalive write failures too) and raises the request's `Arc<AtomicBool>`, which the
-  engine holds during the call (`Session::set_cancel`); the evaluator checks it in its work
-  counter next to the deadline and fails with `cancelled by the client`. Nothing more is written
+  engine holds during the call (`Session::set_cancel`); the work checks it wherever it checks the time a
+  server gives it (`bicraft_env::deadline`) and fails with `cancelled by the client`. Nothing more is written
   for a cancelled request. Limits: a client that half-closes its sending side after the request
-  is treated as gone; only DAX evaluation and Power Query previews (`query.preview`,
-  `query.profile`) stop early (render, save and open run to completion). BIcraft's own clients
+  is treated as gone, and its refresh or save is stopped like its question: the files and the session stay as they were
+  (until 2026-12-29 only DAX and Power Query previews stopped early). BIcraft's own clients
   close a preview's connection when a newer one replaces it (G221, since 2026-12-22): the desktop
   app gives such a command a connection of its own, the browser app aborts its `fetch`.
 - **`bicraft-cli serve --root DIR [--listen 127.0.0.1:7878] [--allow-network] [--allow-origin O]...
@@ -336,7 +336,7 @@ Stage 1, lot 2 (2026-10-26, branch `feat/mcphttp`):
   /oidc/backchannel-logout` takes a provider's signed logout token, when an issuer's entry asks for it
   ([auth.md](auth.md#the-viewer-in-a-browser)).
 
-Left for the next lots: `notifications/progress` on the SSE stream; cancellation of render and save.
+`notifications/progress` is told each second on the SSE stream of a request with a `progressToken` since 2026-12-29, with what is being done.
 Upload/download, the probes, the SIGTERM drain and the idle close: "Operating `bicraft-cli serve`" below.
 
 ## Operating `bicraft-cli serve`
@@ -438,8 +438,8 @@ The drain, in order:
    during the grace period so late requests get a clear 503 rather than a refused connection.
 2. Running requests (tool calls, uploads, downloads) get `--shutdown-grace` seconds (default 30;
    set `terminationGracePeriodSeconds` a few seconds above it).
-3. Past the grace period, every running tool call's cancel flag is raised (the engine stops a DAX
-   evaluation at its next work check; render, save and open run to completion) and uploads and
+3. Past the grace period, every running tool call's cancel flag is raised (the engine stops what it does at its next work check; a refresh or a save leaves the file as it was)
+   and uploads and
    downloads stop between chunks; the drain waits up to 5 s more.
 4. The listener closes; every workspace session is dropped **without saving**: a session holding
    unsaved changes is reported by name (workspace ids are the operator's folder names), never
@@ -1459,7 +1459,7 @@ behind a real ingress or identity provider, or on Windows and macOS: what that l
 |---|---|---|
 | Workspace root + path resolution helper, applied to every path parameter | `engine` `Session`, `sandbox.rs`, the commands listed above | 1, done (`docs/server-mode.md`) |
 | Server-mode command policy (deny OS launch, optional deny refresh) | `engine` `Command` table | 1, done |
-| Cancel flag checked with the evaluator deadline (done), render and save loops | `engine` `preview_eval.rs`, `render.rs`, `save.rs` | 1 |
+| Cancel flag checked with the evaluator deadline , render and save loops (done, G1103) | `engine` `preview_eval.rs`, `render.rs`, `save.rs` | 1 |
 | Streamable HTTP transport, `2026-07-28` only (decision 7) (done) | `mcp` `http.rs` + `bicraft-http` (L0) | 1 |
 | Viewer server mode: host allow-list, public origin, identity header and login cookie, no open route, private views, readers on saved files (done) | `mcp` `http/viewer.rs`, `http/readview.rs`, `engine` `snapshot_view`, `view` page | 2 |
 | `bicraft-cli serve` subcommand: MCP + upload/download + probes + signal handling (done); viewer | `apps/bicraft-cli` | 1 |

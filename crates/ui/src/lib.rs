@@ -159,6 +159,7 @@ pub mod slicer_items;
 pub mod source;
 pub mod source_settings;
 pub mod spoken;
+pub mod stop_ui;
 pub mod storage_ui;
 pub mod style_presets;
 pub mod sync_pane;

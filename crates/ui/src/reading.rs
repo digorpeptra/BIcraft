@@ -616,6 +616,11 @@ pub fn frame_toolbar(app: &mut App, ui: &mut Ui) {
                 if names.len() > 1 {
                     page_choice(l, ui, &mut choice, names.len());
                 }
+                if let Some(said) = frame_said(app) {
+                    ui.add_space(6.0);
+                    let words = egui::RichText::new(said).font(theme::font(12.0)).color(t.ok);
+                    ui.add(egui::Label::new(words).truncate());
+                }
             });
         });
     app.cmd.frame_pages = choice;
@@ -625,6 +630,7 @@ pub fn frame_toolbar(app: &mut App, ui: &mut Ui) {
     }
     if let Some(mut action) = action {
         crate::actions::put_scroll(&mut action, &app.scroll);
+        app.cmd.frame_said = None;
         app.cmd.frame_export = app.send_then(
             "report.export_pdf",
             |tag| crate::source::Request::Export { tag, action },
@@ -633,11 +639,23 @@ pub fn frame_toolbar(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// What the last Export to PDF or Print of a frame gave, while the page it was asked on is shown; a
+/// screen reader hears it from the words of the page ([`crate::outline`]), where the name of another page
+/// takes its place.
+pub fn frame_said(app: &App) -> Option<&str> {
+    let (page, said) = app.cmd.frame_said.as_ref()?;
+    (*page == app.active_page()).then_some(said.as_str())
+}
+
 /// The server answered a frame's Export to PDF or Print (the browser saved or printed the file).
 pub fn frame_exported(app: &mut App, result: Result<Value, String>) {
     app.cmd.frame_export = false;
     match result {
-        Ok(_) => app.error = None,
+        Ok(v) => {
+            app.error = None;
+            let said = crate::backstage::view_exported(app.lang, &v);
+            app.cmd.frame_said = said.map(|s| (app.active_page(), s));
+        }
         Err(e) => app.error = Some(format!("✕ {}", crate::export_dialog::reason(app.lang, &e))),
     }
 }

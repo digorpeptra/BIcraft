@@ -122,10 +122,9 @@ pub fn embed_origins(meta: &str) -> Vec<String> {
         .collect()
 }
 
-/// The workspace (`ws`) and the file an embed token names, read from its payload without its
-/// signature (the server checks the signature on every request; the frame only makes sure a new
-/// token opens the same report). `None` when it is not shaped like a token.
-pub fn embed_scope(token: &str) -> Option<(String, String)> {
+/// An embed token's payload, read without its signature (the server checks the signature on every
+/// request). `None` when it is not shaped like a token.
+fn embed_payload(token: &str) -> Option<Value> {
     let t = embed_token(&format!("token={token}"))?;
     let (payload, _) = t.strip_prefix("bce_")?.split_once('.')?;
     let standard: String = payload
@@ -137,10 +136,31 @@ pub fn embed_scope(token: &str) -> Option<(String, String)> {
         })
         .collect();
     let bytes = bicraft_ui::control::unbase64(&standard)?;
-    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The workspace (`ws`) and the file an embed token names: the frame only makes sure a new token
+/// opens the same report. `None` when it is not shaped like a token.
+pub fn embed_scope(token: &str) -> Option<(String, String)> {
+    let doc = embed_payload(token)?;
     let ws = doc.get("ws")?.as_str()?;
     let file = doc.get("file")?.as_str()?;
     Some((ws.to_string(), file.to_string()))
+}
+
+/// Whether two embed tokens let the same reader in: everything but their ids and their times (the
+/// roles, the user, the custom data, the exports). The server gives a token of another reader a view
+/// of its own, never that of the first.
+pub fn same_reader(a: &str, b: &str) -> bool {
+    let of = |token: &str| {
+        let mut doc = embed_payload(token)?;
+        let o = doc.as_object_mut()?;
+        for own in ["jti", "iat", "exp"] {
+            o.remove(own);
+        }
+        Some(doc)
+    };
+    of(a).is_some_and(|a| of(b) == Some(a))
 }
 
 /// Reads a message posted to the embed page (`data` is its JSON text) from `origin`, the frame
@@ -893,7 +913,10 @@ mod tests {
 
     /// A token shaped like the server's for `ws` and `file` (its signature is not checked here).
     fn token_for(ws: &str, file: &str) -> String {
-        let payload = serde_json::json!({"v": 1, "ws": ws, "file": file, "access": "reader", "jti": "1"});
+        token_of(&serde_json::json!({"v": 1, "ws": ws, "file": file, "access": "reader", "jti": "1"}))
+    }
+
+    fn token_of(payload: &Value) -> String {
         let b64: String = bicraft_ui::control::base64(payload.to_string().as_bytes())
             .trim_end_matches('=')
             .chars()
@@ -963,6 +986,30 @@ mod tests {
         }
         // a frame without a token renews nothing
         assert!(renewal(origin, &msg(&renewed), &allowed, None).is_err());
+    }
+
+    #[test]
+    fn a_renewed_token_is_the_same_readers_but_for_its_id_and_its_times() {
+        let of = |id: u64, more: Value| {
+            let mut p = serde_json::json!({"v": 1, "ws": "sales", "file": "a.pbip", "access": "reader",
+                "iat": id, "exp": id + 900, "jti": id.to_string(), "roles": ["East"], "user": null});
+            for (k, v) in more.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            token_of(&p)
+        };
+        let first = of(1, serde_json::json!({}));
+        assert!(same_reader(&first, &of(2, serde_json::json!({}))));
+        for other in [
+            serde_json::json!({"roles": ["West"]}),
+            serde_json::json!({"roles": []}),
+            serde_json::json!({"user": "ana@example.com"}),
+            serde_json::json!({"custom_data": "42"}),
+            serde_json::json!({"export": ["pdf"]}),
+        ] {
+            assert!(!same_reader(&first, &of(2, other.clone())), "{other}");
+        }
+        assert!(!same_reader("abc", "abc"), "not tokens");
     }
 
     #[test]

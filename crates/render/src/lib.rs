@@ -65,6 +65,7 @@ pub mod places;
 pub mod regions;
 mod ribbon;
 mod room;
+mod runs;
 mod sampling;
 mod shapes;
 mod side_legend;

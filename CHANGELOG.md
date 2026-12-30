@@ -10,6 +10,34 @@ files.
 
 ## [Unreleased]
 
+### Sooner
+
+- **Searching for a piece of text**, in a slicer's search box or by `SEARCH`, `FIND`, `CONTAINSSTRING` and their contrary, is 4 to 7 times faster in columns of 10 million texts, with or without accents, from the third search on: about 25 ms instead of 145 in identifiers, 60 instead of 320 in names. On a million rows, 2 to 3 times.
+  The first search, which makes the column ready, takes about as long as before. Grouping by a text in capitals or small letters (`UPPER`, `LOWER`) that is nearly always different takes 70 to 150 ms instead of 620 to 870 on a million rows; on ten million, 0.5 s instead of 1.6 where every text is different, and little less than before where some come twice (G1126).
+- The first question about an imported column answers sooner, whether you ask it at once or later: one order number among ten million, looked for by a slicer or a filter, in some 50 milliseconds instead of 500; blanks counted, ranges of coordinates, `SUMX` of a product or of an `IF` two to four times sooner.
+  In a table of very many columns, a first answer that took several seconds can take a few tenths of one. The first visual that crosses a relationship between texts comes sooner too (G1128).
+- The browser app follows the hand: a large table under the wheel, a visual being resized and a page being zoomed no longer wait for the whole page to be drawn at
+  every frame (a frame of the wheel over 100,000 rows takes less than half the time). While the page is zoomed it is stretched, and it is sharp as soon as the
+  zoom rests. After a zoom to large sizes the page holds less than half the memory (G1140).
+- `ui.inspect` says where the report page is in the window and its zoom (`pageAt`), for an agent that points at a visual (G1140).
+
+### Changed
+
+- Adding a calculated column to a table of a `.pbix`, and saves that keep many of its columns, read the file's metadata once instead of once for each column (G1162).
+- `bicraft-cli mcp`: an agent that cancels a question (`notifications/cancelled`) no longer waits for its end; the next one is answered within a second, `ping` at once, and a call with a `progressToken` tells each second how long it has run. When the client leaves, the question it asked stops;
+  edits, refreshes and saves already sent are finished. Over HTTP, the progress is told on the stream (G1085).
+- **A refresh, a save, a conversion, a render or an export can be stopped**: by the new **Stop** of the status bar, in the window and in the browser, by an agent that cancels its call, or by closing the request on a server. It ends within a second or two, where it went on to its end, and the
+  file, the rows, the unsaved edits and the undo steps are those of before. A database that runs a query for it is told to stop it (PostgreSQL, MySQL, SQL Server, Databricks, Snowflake, BigQuery, Athena, Trino). The progress says which table is loaded or written, and how many pages are drawn.
+  A client of the server that closes its connection before the answer now stops its refresh or save (G1103).
+- A save under a new name that fails no longer leaves the new, empty folder it had made (G1103).
+
+### Fixed
+
+- **An embedded report handed the token of another reader** (other model roles, another user) kept the first reader's figures on the screen, and refused every click. They leave at once now,
+  and the report opens for the new reader on the same page (G162).
+- The band "Model roles applied by the server" over an embedded report can be read in the light theme: it was dark on dark brown. In a narrow frame its words go to a second line instead of being cut (G502).
+- An embedded report says what became of an Export to PDF or a Print: the file downloaded, or the browser's print dialog, on the screen and to a screen reader. It said nothing (G502).
+
 ## [0.16.0] - 2026-12-30
 
 A major update: a new engine computes every figure, and BIcraft's checks were reviewed and strengthened.

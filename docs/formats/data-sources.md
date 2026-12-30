@@ -1581,6 +1581,21 @@ own flag: the Power Query editor raises it when another step is shown while that
 in the desktop app on a local file and, since 2026-12-22, on a BIcraft server and in the browser
 (docs/desktop.md).
 
+A command that is cancelled, or whose time on a server is over, waits for no source either (`bicraft_env::deadline`):
+a read of a socket looks every 100 ms, a connection being made and a name being looked up are left to a thread of
+their own. A server that would go on with the query is told, within a second (G1103):
+
+| Source | What it is told |
+|---|---|
+| PostgreSQL, Amazon Redshift, Vertica | `CancelRequest` with the key given at sign-in, on a connection of its own, encrypted when the query's is ([PostgreSQL, "Canceling Requests in Progress"](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-CANCELING-REQUESTS)) |
+| MySQL, MariaDB | `KILL QUERY <connection>` on another connection ([MySQL, `KILL`](https://dev.mysql.com/doc/refman/8.4/en/kill.html)) |
+| SQL Server, Azure SQL, Fabric | an attention packet on the same connection ([MS-TDS] 2.2.1.7) |
+| Databricks, Snowflake | `POST …/cancel` of the statement, once the API gave its handle |
+| BigQuery, Amazon Athena | `jobs.cancel`, `StopQueryExecution` |
+| Starburst (Trino) | `DELETE` of the next page |
+| Spark, Impala, Hive over HTTP | `CancelOperation` |
+| the others | the connection closes |
+
 ### External sources
 
 Connectors that reach a database or analytical server (`Sql.Database`, `Oracle.Database`,

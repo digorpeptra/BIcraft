@@ -7,7 +7,8 @@
 //! - a notification is answered `202 Accepted` with no body;
 //! - a request is answered with one JSON object (`application/json`), or, for `tools/call` when
 //!   the client accepts `text/event-stream`, with an SSE stream scoped to that request (comment
-//!   keepalives, then the response as the one event, then the stream closes).
+//!   keepalives, or `notifications/progress` each second for a request with a `progressToken`, then
+//!   the response, then the stream closes).
 //!
 //! The revision is stateless: there is no `initialize` handshake. Every request carries its
 //! protocol version and client capabilities in `params._meta`
@@ -75,7 +76,7 @@ use bicraft_http::{Conn, Connections, Handler, Head, Limits, ReadError, Status, 
 pub use bicraft_opc::ZipLimits;
 use serde_json::{Map, Value, json};
 
-use crate::{INSTRUCTIONS, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, tools};
+use crate::{INSTRUCTIONS, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, stdio, tools};
 
 /// The only MCP revision served over HTTP (the latest; stdio keeps [`crate::SUPPORTED_VERSIONS`]).
 pub const HTTP_PROTOCOL_VERSION: &str = "2026-07-28";
@@ -2197,6 +2198,7 @@ fn call(
                     who,
                     command,
                     Some(vid),
+                    stdio::progress_token(params),
                 );
             }
             Ok(viewer::DocView::Edit(_)) if reader => {
@@ -2216,7 +2218,10 @@ fn call(
     } else {
         // a reader reads the saved state, never the editor session's unsaved edits (readview.rs)
         if reader {
-            return reader_call(stream, state, id, dir, rid, name, &args, sse, who, command, None);
+            let token = stdio::progress_token(params);
+            return reader_call(
+                stream, state, id, dir, rid, name, &args, sse, who, command, None, token,
+            );
         }
         state.checkout(id, dir).map_err(|e| match e {
             WorkspaceError::TooMany => busy("too many open workspaces; try again later"),
@@ -2251,6 +2256,8 @@ fn call(
     // the drain raises every running call's flag when the grace period ends
     let _registered = ops::Running::register(state, Arc::clone(&cancel));
     let keepalive = sse.then_some(state.config.keepalive);
+    let token = stdio::progress_token(params).filter(|_| sse);
+    let doing = stdio::Doing::default();
     // read-only calls share the session (`rwgate.rs`); a call that may change it, or a pending
     // reopen to apply first, runs alone
     let reopen_pending = workspace
@@ -2270,7 +2277,12 @@ fn call(
     // whose edit it is: the editors of a workspace share its session, each undoes their own
     let _author = bicraft_engine::author(Some(if who.is_empty() { "local" } else { who }));
     thread::scope(|_| {
-        let watcher = Watcher::start(watch_stream, &cancel, keepalive);
+        let watcher = Watcher::start(
+            watch_stream,
+            &cancel,
+            keepalive,
+            token.map(|t| (t, doing.clone())),
+        );
         // (whoever left waits for nothing, and nobody waits behind them)
         let left = || cancel.load(Ordering::SeqCst);
         let waiting = Some(&state.metrics.waiting);
@@ -2351,6 +2363,7 @@ fn call(
                         None => {
                             let before = session.revision;
                             session.set_cancel(Some(Arc::clone(&cancel)));
+                            doing.of(session);
                             let refreshing =
                                 tools::refreshes(name, &args).then(|| workspace.refresh_starts(session));
                             let r = tools::call_tool_role(session, name, &args, role);
@@ -2518,6 +2531,7 @@ fn reader_call(
     who: &str,
     command: usize,
     view: Option<&str>,
+    token: Option<Value>,
 ) -> Result<Done, Reject> {
     let Ok(watch_stream) = stream.try_clone() else {
         return Err(Reject::new(
@@ -2537,10 +2551,17 @@ fn reader_call(
         ops::Running::register(state, Arc::clone(&cancel))
     };
     let keepalive = sse.then_some(state.config.keepalive);
+    let token = token.filter(|_| sse);
+    let doing = stdio::Doing::default();
     let mut outcome: Option<Result<(tools::ToolResult, bool), readview::ViewError>> = None;
     let mut ran = Duration::ZERO;
     thread::scope(|_| {
-        let watcher = Watcher::start(watch_stream, &cancel, keepalive);
+        let watcher = Watcher::start(
+            watch_stream,
+            &cancel,
+            keepalive,
+            token.map(|t| (t, doing.clone())),
+        );
         let _running = state.metrics.calling();
         let t = Instant::now();
         outcome = Some(reader_exec(state, id, dir, name, args, who, &cancel, view));
@@ -2736,7 +2757,7 @@ fn reader_exec(
 }
 /// Watches a request's connection on a thread of its own while the call runs: raises `cancel`
 /// when the client closes it, and writes an SSE comment every `keepalive` (when the reply is a
-/// stream). [`Watcher::finish`] returns at once: the call never waits for the watcher's poll
+/// stream), or the call's progress each second when the client gave a `progressToken`. [`Watcher::finish`] returns at once: the call never waits for the watcher's poll
 /// (it used to join it, which added up to [`WATCH_POLL`] to every tool call); the watcher sees
 /// it is finished at its next poll and ends.
 struct Watcher {
@@ -2746,13 +2767,18 @@ struct Watcher {
 }
 
 impl Watcher {
-    fn start(stream: Conn, cancel: &Arc<AtomicBool>, keepalive: Option<Duration>) -> Watcher {
+    fn start(
+        stream: Conn,
+        cancel: &Arc<AtomicBool>,
+        keepalive: Option<Duration>,
+        told: Option<(Value, stdio::Doing)>,
+    ) -> Watcher {
         let finished = Arc::new(Mutex::new(false));
         let (f, c) = (Arc::clone(&finished), Arc::clone(cancel));
         // without a thread (none left), the call still runs; it cannot be cancelled
         let _ =
             bicraft_env::threads::let_go(thread::Builder::new().name("bicraft-watch".into()), move || {
-                watch(stream, &c, &f, keepalive)
+                watch(stream, &c, &f, keepalive, told.as_ref())
             });
         Watcher { finished }
     }
@@ -2764,9 +2790,18 @@ impl Watcher {
     }
 }
 
-fn watch(stream: Conn, cancel: &AtomicBool, finished: &Mutex<bool>, keepalive: Option<Duration>) {
+fn watch(
+    stream: Conn,
+    cancel: &AtomicBool,
+    finished: &Mutex<bool>,
+    keepalive: Option<Duration>,
+    told: Option<&(Value, stdio::Doing)>,
+) {
     let mut stream = stream;
-    let mut last = Instant::now();
+    let begun = Instant::now();
+    let mut last = begun;
+    // (what tells the progress keeps the stream alive too)
+    let every = keepalive.map(|k| told.map_or(k, |_| k.min(stdio::TELL_EVERY)));
     let over = || *finished.lock().unwrap_or_else(|e| e.into_inner());
     while !over() {
         if stream.peer_closed(WATCH_POLL) {
@@ -2775,14 +2810,25 @@ fn watch(stream: Conn, cancel: &AtomicBool, finished: &Mutex<bool>, keepalive: O
             }
             return;
         }
-        if let Some(every) = keepalive
+        if let Some(every) = every
             && last.elapsed() >= every
         {
             let f = finished.lock().unwrap_or_else(|e| e.into_inner());
             if *f {
                 return;
             }
-            if stream.write_all(b":\n\n").and_then(|()| stream.flush()).is_err() {
+            let told = match told {
+                Some((t, doing)) => {
+                    let said = stdio::progress(t, begun.elapsed().as_secs(), &doing.said());
+                    format!("data: {said}\n\n")
+                }
+                None => ":\n\n".to_string(),
+            };
+            if stream
+                .write_all(told.as_bytes())
+                .and_then(|()| stream.flush())
+                .is_err()
+            {
                 cancel.store(true, Ordering::SeqCst);
                 return;
             }

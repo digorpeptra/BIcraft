@@ -272,6 +272,12 @@ impl Tokens {
         }
     }
 
+    /// The fill of a band across the window (who the report is seen as): `accent_soft` on the
+    /// chrome. Alone it is see-through, and nothing is drawn behind a panel at the window's edge.
+    pub fn band(&self) -> Color32 {
+        self.chrome.blend(self.accent_soft)
+    }
+
     /// The tokens of the theme `ctx` uses (high contrast is the dark style on a black chrome).
     pub fn get(ctx: &egui::Context) -> Self {
         let v = &ctx.global_style().visuals;

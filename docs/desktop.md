@@ -1540,6 +1540,17 @@ with its data. A PBIX and a server's workspace are left to **Refresh**: there it
 policy decides. A refresh that lacks a user name and password opens **Data source settings** on that source and
 goes on once they are given.
 
+## Stopping a long command (2026-12-29, G1103)
+
+While a save, a refresh, a conversion, a render or an export runs, the status bar says what is being done (the
+table that loads or is written, its rows, the file being put together, the pages drawn), and after half a second
+a **Stop** button stands beside it. It stops that command only, not those behind it; the bar says "Stopping…"
+until the engine has let go of it, a second or two at most, then "Stopped. Nothing was changed.": the file on the
+disk, the rows, the unsaved edits and the undo steps are those of before, and no temporary file is left. A command
+whose file is in its place already is done, and says so as usual. The browser app has the same button: the request
+is given up, which stops the command on the server. Closing the document's tab stops its previews, never a save.
+The code is `crates/ui/src/stop_ui.rs`; the query view's own Cancel stops queries only.
+
 ## The last state of a report (2026-12-27, G936)
 
 A report opened again shows at once the page, the slicers and the filters it was left with, and the values its visuals had, while the file is
@@ -1872,7 +1883,7 @@ every edit is an engine command, one undo step.
 
 ## Performance analyzer (review lot 14)
 
-**Analyze › Performance › Performance analyzer** (`perf.results`) opens or closes a pane left of
+**Optimize › Performance › Performance analyzer** (`perf.results`) opens or closes a pane left of
 the other panes, as Desktop's: *Start recording* (`perf.start`), *Refresh visuals*
 (`perf.refresh`, the page shown), *Stop* (`perf.stop`), *Clear* (`perf.clear`), *Export*
 (`perf.export`, a JSON file through the Save dialog). One row per visual evaluated, the latest
@@ -2042,7 +2053,7 @@ bicraft-cli ui ui.screenshot --out window.png
 | Method | Params | What it does |
 |---|---|---|
 | `methods` | | the list |
-| `ui.inspect` | | the window's state: view, ribbon tab and the tabs shown, File view page, documents, pages and the page shown, the selected visual and model object, palette (query, first rows), form (fields, required, running, result), answer window, title, error, status, revision, unsaved state, pending commands, `idle` |
+| `ui.inspect` | | the window's state: view, ribbon tab and the tabs shown, File view page, documents, pages, the page shown and where it is (`pageAt`: its corner in the window, in points, and its zoom), the selected visual and model object, palette (query, first rows), form (fields, required, running, result), answer window, title, error, status, revision, unsaved state, pending commands, `idle` |
 | `ui.commands` | `{query?}` | the palette's rows: id, label, place, shortcut, enabled or the reason |
 | `command` | `{command, params?}` | with every required value in `params`, runs the command as the form's Run does; without `params`, clicks its button (`ribbon::invoke`: the selection's values, the File view's flow, the form when values are missing; `measure.add` without an expression opens the formula bar: `{command, opened: "formula_bar", text}`); waits for the engine's answer: `{command, result}` or its error. `file.open` takes a `path` and never opens a dialog |
 | `app.open` | `{path}` | opens a file or project in a document tab, as Open does; waits for its first snapshot, its data and its page drawn |

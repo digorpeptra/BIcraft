@@ -11030,7 +11030,13 @@ fn finish_data(
     if made.is_none() {
         let whole = axis_order::sort(ctx, v, &mut grid, &plan.items);
         if !matches!(whole, Ok(true)) {
-            Sorter::new(ctx, v, &grid.is_group, &grid.groups).sort(&mut grid.rows);
+            let stop = ctx.s.stop_at(None);
+            let sorter = Sorter::new(ctx, v, &grid.is_group, &grid.groups);
+            if bicraft_scan::pool::stoppable(stop, || sorter.sort(&mut grid.rows)).is_err() {
+                // (its reader left: nobody is shown them, nor are they kept)
+                grid.rows.clear();
+                ctx.st.note_lack(Lacks::Order, crate::CANCELLED);
+            }
         }
         if let Err(f) = whole {
             ctx.st.note_lack(Lacks::Order, f.reason());

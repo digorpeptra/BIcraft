@@ -1044,6 +1044,7 @@ mod slicer_scroll_ui_tests;
 mod speed_scroll;
 mod speed_ui_tests;
 mod spoken_ui_tests;
+mod stop_ui_tests;
 mod storage_ui_tests;
 mod sync_ui_tests;
 mod table_labels_ui_tests;

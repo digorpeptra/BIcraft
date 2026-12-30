@@ -258,7 +258,7 @@ pub fn banner(app: &mut App, ui: &mut Ui) {
     egui::Panel::top("bicraft-view-as-banner")
         .frame(
             egui::Frame::NONE
-                .fill(t.accent_soft)
+                .fill(t.band())
                 .inner_margin(egui::Margin::symmetric(12, 6)),
         )
         .show(ui, |ui| {
@@ -347,7 +347,7 @@ pub fn served_banner(app: &mut App, ui: &mut Ui) {
     egui::Panel::top("bicraft-served-roles-banner")
         .frame(
             egui::Frame::NONE
-                .fill(t.accent_soft)
+                .fill(t.band())
                 .inner_margin(egui::Margin::symmetric(12, 6)),
         )
         .show(ui, |ui| {
@@ -356,6 +356,7 @@ pub fn served_banner(app: &mut App, ui: &mut Ui) {
                 icons::paint(ui.painter(), r, Icon::Lock, t.text, false);
                 let r = ui.add(
                     egui::Label::new(RichText::new(&text).font(theme::bold(13.0)).color(t.text))
+                        .wrap()
                         .sense(egui::Sense::focusable_noninteractive()),
                 );
                 if r.has_focus() {

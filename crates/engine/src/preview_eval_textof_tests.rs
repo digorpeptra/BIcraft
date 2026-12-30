@@ -80,8 +80,8 @@ fn a_text_is_found_where_the_evaluator_finds_it() {
     assert!(found > 5_000 && ascii > 2_000, "{found} {ascii}");
 }
 
-/// Texts searched together, one after the other in memory, are marked as each on its own is: an occurrence
-/// over the end of a text is none of its, and one text may hold several.
+/// Texts searched together, one after the other in memory with bytes of none between them, are marked as each on its own is,
+/// whatever its letters: an occurrence over the end of a text is none of its, and one text may hold several.
 #[test]
 fn texts_searched_together_are_those_that_hold_it() {
     let mut x = 5u64;
@@ -91,38 +91,109 @@ fn texts_searched_together_are_those_that_hold_it() {
             .wrapping_add(1_442_695_040_888_963_407);
         (x >> 33) as usize % n
     };
-    let (mut marked, mut together) = (0, 0);
-    for round in 0..4_000 {
-        let letters: &[&str] = [&["a", "A", "_"][..], &["1", "_", "2"], &["b", "B", "é", "1"]][next(3)];
+    let some: [&[&str]; 9] = [
+        &["a", "A", "_"],
+        &["1", "_", "2"],
+        &["b", "B", "é", "1"],
+        &["１", "1", "é", "ｅ"],
+        &["k", "K", "\u{212a}", "Ｋ"],
+        &["ア", "あ", "ｱ", "カ"],
+        &["σ", "Σ", "ς", "😀"],
+        &["a", "é", "?", "*", "~"],
+        &["ガ", "ｶ", "\u{ff9e}", "x", " ", "\u{3000}"],
+    ];
+    let (mut marked, mut together, mut beyond, mut wild) = (0, 0, 0, 0);
+    for round in 0..20_000 {
+        let letters: &[&str] = some[next(some.len())];
         let mut text =
             |most: usize| -> String { (0..next(most)).map(|_| letters[next(letters.len())]).collect() };
-        let find = text(5);
+        let find = text(7);
         let texts: Vec<String> = (0..12).map(|_| text(9)).collect();
-        let (mut all, mut ends) = (String::new(), Vec::new());
+        // (what stands between two texts is looked for too)
+        let (between, lead) = (text(3), text(4));
+        let (mut all, mut ends) = (lead.clone(), Vec::new());
         for t in &texts {
+            all.push_str(&between);
             all.push_str(t);
             ends.push(all.len() as u32);
         }
+        // (texts after the last one)
+        all.push_str(&find);
+        let block = TextBlock {
+            all: &all,
+            ends: &ends,
+            start: lead.len() as u32,
+            gap: between.len() as u32,
+        };
         let finder = Finder::new(&find, round % 2 == 0).unwrap();
-        let mut held = vec![false; texts.len()];
-        if !all.is_ascii() || !finder.in_texts(all.as_bytes(), &ends, |i| held[i] = true) {
-            assert!(find.is_empty() || !all.is_ascii() || !find.is_ascii());
+        let mut held = vec![0; texts.len()];
+        if !finder.in_texts(block, |i| held[i] += 1) {
+            assert!(held.iter().all(|h| *h == 0));
+            assert!(
+                !finder.is_sought() || all.contains(['\u{ff9e}', '\u{ff9f}']),
+                "{find:?}"
+            );
             continue;
         }
         together += 1;
+        beyond += usize::from(!all.is_ascii());
+        wild += usize::from(find.contains(['?', '*']) && held.contains(&1));
         for (t, held) in texts.iter().zip(&held) {
-            marked += usize::from(*held);
+            marked += held;
             assert_eq!(
                 *held,
-                finder.position(t, 0).is_some(),
+                usize::from(finder.position(t, 0).is_some()),
                 "{find:?} in {t:?} of {texts:?}"
             );
         }
     }
     assert!(
-        together > 1_000 && marked > 1_000,
-        "{together} together, {marked} marked"
+        together > 10_000 && marked > 10_000 && beyond > 5_000 && wild > 200,
+        "{together} together, {marked} marked, {beyond} beyond ASCII, {wild} wild"
     );
+}
+
+/// Every character that a search takes for another one is looked for as such in the bytes of many texts.
+#[test]
+fn every_spelling_of_a_character_is_looked_for() {
+    let all: Vec<char> = ('\u{1}'..='\u{FFFF}')
+        .filter(|c| !('\u{FF9E}'..='\u{FF9F}').contains(c))
+        .collect();
+    let table = FOLDED.as_slice();
+    let mut by: std::collections::BTreeMap<u32, String> = Default::default();
+    for c in &all {
+        by.entry(folded_char(table, *c)).or_default().push(*c);
+    }
+    let mut several = 0;
+    for alike in by.values().filter(|s| s.chars().count() > 1) {
+        several += 1;
+        let texts: Vec<String> = alike.chars().map(|c| format!("é{c}y")).collect();
+        let ends: Vec<u32> = texts
+            .iter()
+            .scan(0, |at, t| {
+                *at += t.len() as u32;
+                Some(*at)
+            })
+            .collect();
+        let joined = texts.concat();
+        let block = TextBlock {
+            all: &joined,
+            ends: &ends,
+            start: 0,
+            gap: 0,
+        };
+        for find in alike.chars().filter(|c| !matches!(c, '?' | '*' | '~')) {
+            let finder = Finder::new(&format!("{find}Y"), true).unwrap();
+            let mut met = Vec::new();
+            assert!(finder.in_texts(block, |i| met.push(i)));
+            let want: Vec<usize> = (0..texts.len())
+                .filter(|i| finder.position(&texts[*i], 0).is_some())
+                .collect();
+            assert_eq!(met, want, "{find:?} among {texts:?}");
+            assert!(!met.is_empty());
+        }
+    }
+    assert!(several > 1_000, "{several}");
 }
 
 /// A letter that a text cut at its marks may have beside ASCII is found as no mark.

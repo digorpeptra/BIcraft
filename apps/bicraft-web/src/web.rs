@@ -816,6 +816,9 @@ struct State {
     /// The view was opened in place of one the server lost ([`Browser::reopen`]), and nothing of it
     /// has been read yet.
     reopened: bool,
+    /// How many times the frame was given another reader's token ([`Browser::change_reader`]): what
+    /// was asked for the reader before is dropped when it comes.
+    reader_changes: u32,
 }
 
 struct BrowserDriver(Rc<Browser>);
@@ -1238,6 +1241,7 @@ impl Browser {
     /// the message in the tab strip.
     async fn open_doc(self: Rc<Self>, file: String) {
         let asked_with = EMBED.with(|e| e.borrow().clone());
+        let reader = self.st.borrow().reader_changes;
         // the page's own view names the page that holds this document view (the control channel)
         let url = protocol::session_url(&self.root, Config::from_meta(meta).view.as_deref());
         let answer = if file.is_empty() {
@@ -1279,6 +1283,10 @@ impl Browser {
             }
             return;
         }
+        // the report opens for another reader meanwhile
+        if self.st.borrow().reader_changes != reader {
+            return;
+        }
         match r {
             Ok(d) => {
                 HELD.with(|h| h.borrow_mut().hold(&self.root, &d.cfg));
@@ -1293,7 +1301,9 @@ impl Browser {
                 let wait = self.waits();
                 let b = Rc::clone(&self);
                 after(wait, move || {
-                    spawn_local(async move { b.open_doc(file).await });
+                    if b.st.borrow().reader_changes == reader {
+                        spawn_local(async move { b.open_doc(file).await });
+                    }
                 });
             }
             Err(protocol::Refusal::Limit(why)) => self.link.send(Update::Refused(why)),
@@ -1417,7 +1427,28 @@ impl Browser {
         self.open_doc(file).await;
     }
 
+    /// The frame has the token of another reader (other roles, another user): what the first one
+    /// read leaves the window at once, and the report opens again for the new one, on the page
+    /// shown. `EMBED` holds the new token already.
+    async fn change_reader(self: Rc<Self>) {
+        if self.st.borrow().stopped {
+            return;
+        }
+        self.end();
+        {
+            let mut st = self.st.borrow_mut();
+            st.ended = false;
+            st.failures = 0;
+            st.reader_changes = st.reader_changes.wrapping_add(1);
+        }
+        // in the same frame as the end: the window waits for the report, and says nothing ended
+        let access = "reader".to_string();
+        self.link.send(Update::Connected { access });
+        self.reopen().await;
+    }
+
     async fn refresh_loop(self: Rc<Self>) {
+        let reader = self.st.borrow().reader_changes;
         loop {
             let token = EMBED.with(|e| e.borrow().clone());
             let inline = self.st.borrow_mut().inline.take();
@@ -1431,6 +1462,9 @@ impl Browser {
                     }
                 }
             };
+            if self.st.borrow().reader_changes != reader {
+                return;
+            }
             match r {
                 Ok(snap) => self.publish(snap).await,
                 // refused with a token the embedding page renewed meanwhile: asked again
@@ -1456,7 +1490,7 @@ impl Browser {
             }
             let again = {
                 let mut st = self.st.borrow_mut();
-                !st.stopped && st.refetch.done()
+                st.reader_changes == reader && !st.stopped && st.refetch.done()
             };
             if !again {
                 return;
@@ -1466,6 +1500,7 @@ impl Browser {
 
     /// Fetches the images the snapshot needs (keeping the ones already here) and hands it over.
     async fn publish(&self, snap: Value) {
+        let reader = self.st.borrow().reader_changes;
         let old = Arc::clone(&self.st.borrow().assets);
         let mut assets: Assets = HashMap::new();
         for id in asset_ids(&snap) {
@@ -1478,6 +1513,9 @@ impl Browser {
             if let Ok((200, bytes)) = fetch(&self.url(&route), None, protocol::limit(&route)).await {
                 assets.insert(id.clone(), Arc::from(bytes));
             }
+        }
+        if self.st.borrow().reader_changes != reader {
+            return;
         }
         let assets = Arc::new(assets);
         let (seq, first) = {
@@ -1518,6 +1556,7 @@ impl Browser {
             )));
             return;
         };
+        let reader = self.st.borrow().reader_changes;
         let route = Route::Interact;
         let body = action.to_string();
         let (r, refused) =
@@ -1525,6 +1564,9 @@ impl Browser {
                 Ok((status, bytes)) => (protocol::read_interaction(status, &bytes), status == 401),
                 Err(e) => (Err(protocol::wording(&e)), false),
             };
+        if self.st.borrow().reader_changes != reader {
+            return;
+        }
         // refused credentials too: the snapshot asked again says whether the access ended
         if r.is_ok() || refused {
             self.changed(None);
@@ -1537,24 +1579,50 @@ impl Browser {
     /// the file, which is fetched with the view's token and saved by the browser (a Print's
     /// PDF is printed from a hidden frame); nothing is written in the workspace.
     async fn export(self: Rc<Self>, tag: u64, action: Value) {
-        let result = self.export_file(&action).await;
+        // (the status bar's Stop aborts it, which stops the server: [`Driver::cancel`])
+        let abort = web_sys::AbortController::new().ok();
+        let signal = abort.as_ref().map(web_sys::AbortController::signal);
+        if let Some(a) = abort {
+            self.st.borrow_mut().running.push((tag, a));
+        }
+        let result = self.export_file(&action, signal.as_ref()).await;
+        self.st.borrow_mut().running.retain(|(t, _)| *t != tag);
+        let raised = self
+            .link
+            .calls
+            .flag(tag)
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+        self.link.calls.done(tag);
+        let result = result.map_err(|e| match raised {
+            true => bicraft_ui::dax_query::CANCELLED.to_string(),
+            false => e,
+        });
         self.link.send(Update::Ran { tag, result });
     }
 
-    async fn export_file(&self, action: &Value) -> Result<Value, String> {
+    async fn export_file(
+        &self,
+        action: &Value,
+        signal: Option<&web_sys::AbortSignal>,
+    ) -> Result<Value, String> {
         let token = self.cfg.borrow().interact_token.clone();
         let token = token.ok_or("this viewer is read-only (started with --read-only)")?;
         let route = Route::Interact;
         let body = action.to_string();
-        let result = match fetch(&self.url(&route), Some((&token, &body)), protocol::limit(&route)).await {
+        let headers = [
+            ("Content-Type", "application/json"),
+            (TOKEN_HEADER, token.as_str()),
+        ];
+        let (url, limit) = (self.url(&route), protocol::limit(&route));
+        let result = match fetch_until(&url, "POST", &headers, Some(&body), limit, signal).await {
             Ok((status, bytes)) => protocol::read_interaction(status, &bytes)?,
             Err(e) => return Err(protocol::wording(&e)),
         };
         let (id, name) = protocol::offered(&result).ok_or("the server offered no file for this export")?;
         let route = Route::Download(&id);
         let headers = [(TOKEN_HEADER, token.as_str())];
-        let bytes = match fetch_with(&self.url(&route), "GET", &headers, None, protocol::limit(&route)).await
-        {
+        let (url, limit) = (self.url(&route), protocol::limit(&route));
+        let bytes = match fetch_until(&url, "GET", &headers, None, limit, signal).await {
             Ok((200, bytes)) => bytes,
             Ok((status, bytes)) => {
                 return Err(Failure::Status(status, bicraft_ui::remote::message(&bytes)).to_string());
@@ -1948,10 +2016,15 @@ impl Browser {
         }
         // a closed tab's document view goes on the server (its session with it)
         if self.doc {
-            let held = HELD.with(|h| h.borrow_mut().release(&self.root, &self.cfg.borrow()));
-            if let Some((url, token)) = held {
-                close_now(&url, &token);
-            }
+            self.leave_view();
+        }
+    }
+
+    /// Closes the view on the server, with the credentials the page still has.
+    fn leave_view(&self) {
+        let held = HELD.with(|h| h.borrow_mut().release(&self.root, &self.cfg.borrow()));
+        if let Some((url, token)) = held {
+            close_now(&url, &token);
         }
     }
 }
@@ -2010,9 +2083,19 @@ fn listen_for_renewals(window: &web_sys::Window) {
         let answer = match protocol::renewal(&origin, &data, &allowed, current.as_deref()) {
             Ok(None) => return,
             Ok(Some(token)) => {
+                let same = current
+                    .as_deref()
+                    .is_some_and(|c| protocol::same_reader(c, &token));
+                let frame = FRAME.with(|f| f.borrow().upgrade());
+                if !same && let Some(b) = &frame {
+                    // with the first reader's token still: the new one cannot close their view
+                    b.leave_view();
+                }
                 EMBED.with(|x| *x.borrow_mut() = Some(token));
-                if let Some(b) = FRAME.with(|f| f.borrow().upgrade()) {
-                    spawn_local(b.resume());
+                match frame {
+                    Some(b) if same => spawn_local(b.resume()),
+                    Some(b) => spawn_local(b.change_reader()),
+                    None => {}
                 }
                 serde_json::json!({"type": protocol::RENEW_RESULT, "accepted": true})
             }
