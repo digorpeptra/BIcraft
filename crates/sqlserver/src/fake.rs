@@ -14,7 +14,7 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use crate::login::unscramble;
 /// The `PRELOGIN` encryption values of [`Script::encryption`].
 pub use crate::login::{ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON, ENCRYPT_REQ};
-use crate::packet::{self, LOGIN7, PRELOGIN, REPLY, SQL_BATCH};
+use crate::packet::{self, ATTENTION, LOGIN7, PRELOGIN, REPLY, SQL_BATCH};
 use crate::wire::utf16;
 
 /// The test CA that signed the fake server's certificate.
@@ -62,6 +62,8 @@ pub struct Script {
     pub encryption: u8,
     /// Show a self-signed X.509 version 1 certificate, as a SQL Server given none.
     pub self_signed: bool,
+    /// A statement that has this text in it is never answered, as one that takes hours.
+    pub endless: Option<String>,
     pub answer: Answer,
 }
 
@@ -76,6 +78,7 @@ impl Script {
             silent_checks: false,
             encryption: ENCRYPT_ON,
             self_signed: false,
+            endless: None,
             answer,
         }
     }
@@ -94,6 +97,8 @@ pub struct Seen {
     pub fedauth_echo: Vec<bool>,
     /// Liveness checks (`SELECT 1` batches) of a client about to reuse its idle connection.
     pub pings: usize,
+    /// The batches cancelled by an attention.
+    pub attentions: usize,
 }
 
 /// A running fake server; it stops with the test process.
@@ -417,7 +422,13 @@ fn session<S: io::Read + io::Write>(
             // the server ends the idle connection: the client sees it closed
             return Ok(());
         }
-        let batch = read_message(s, &[SQL_BATCH])?;
+        let batch = read_message(s, &[SQL_BATCH, ATTENTION])?;
+        if batch.is_empty() {
+            if let Ok(mut g) = seen.lock() {
+                g.attentions += 1;
+            }
+            return Ok(());
+        }
         let headers = batch
             .get(..4)
             .and_then(|h| <[u8; 4]>::try_from(h).ok())
@@ -440,6 +451,9 @@ fn session<S: io::Read + io::Write>(
         }
         if let Ok(mut g) = seen.lock() {
             g.batches.push(sql.clone());
+        }
+        if script.endless.as_ref().is_some_and(|e| sql.contains(e)) {
+            continue;
         }
         answered += 1;
         let reply = match (script.answer)(&sql) {

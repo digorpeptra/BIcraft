@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="BIcraft">
+<g transform="scale(3.125)"><path d="M4 0H28V1H30V2H31V4H32V28H31V30H30V31H28V32H4V31H2V30H1V28H0V4H1V2H2V1H4Z" fill="#202941" />
+<rect x="4" y="16" width="6" height="10" rx="0" fill="#38c8b4" />
+<rect x="12" y="10" width="6" height="16" rx="0" fill="#ffc24c" />
+<rect x="20" y="4" width="6" height="22" rx="0" fill="#fa9039" />
+</g></svg>

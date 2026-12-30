@@ -23,13 +23,13 @@
 //! dropped first. A [`Cancel`] stops an evaluation where its time budget is checked: it fails
 //! with [`CANCELLED`], and keeps nothing.
 
+use bicraft_env::deadline::Ends;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hasher as _;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use bicraft_scan::pool;
 
@@ -58,29 +58,28 @@ const LARGE_QUARTERS: usize = 3;
 #[derive(Clone, Default)]
 pub struct Cancel {
     flags: Vec<Arc<AtomicBool>>,
-    /// When the time a server gives the command is over.
-    until: Option<Instant>,
+    /// What ends the command the evaluation is for.
+    ends: Ends,
 }
 
 impl Cancel {
-    /// Stopped when any of `flags` is raised, or when the time of this thread's work is over.
+    /// Stopped when any of `flags` is raised, or when what ends this thread's work comes.
     pub fn new(flags: Vec<Arc<AtomicBool>>) -> Self {
         Self {
             flags,
-            until: bicraft_env::deadline::until(),
+            ends: bicraft_env::deadline::here(),
         }
     }
 
-    /// Whether a flag is raised or the time is over.
+    /// Whether a flag is raised or the work is to end.
     pub fn is_raised(&self) -> bool {
-        self.flags.iter().any(|f| f.load(Ordering::Relaxed))
-            || self.until.is_some_and(|at| Instant::now() >= at)
+        self.flags.iter().any(|f| f.load(Ordering::Relaxed)) || self.ends.passed()
     }
 }
 
 impl PartialEq for Cancel {
     fn eq(&self, other: &Self) -> bool {
-        self.until == other.until
+        self.ends == other.ends
             && self.flags.len() == other.flags.len()
             && self
                 .flags
@@ -476,13 +475,13 @@ fn context(opts: &crate::SourceOptions) -> String {
     // the time budget changes no value
     limits.max_millis = 0;
     format!(
-        "bicraft-steps/2 {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        "bicraft-steps/3 {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         opts.culture,
         opts.file_roots,
         opts.shared,
         opts.connectors,
         opts.privacy,
-        opts.stored_text,
+        (opts.stored_text, opts.wider_text),
         opts.clock_local_offset_minutes,
         opts.local_zone,
         limits,
@@ -734,6 +733,12 @@ impl Interp {
                 *slot = Slot::Kept(kept);
             }
         }
+    }
+
+    /// The bytes the tables of the query's steps may take, kept for the next evaluations; `None`: none is.
+    pub(crate) fn kept_bytes(&self) -> Option<u64> {
+        let r = self.reusing.as_ref()?;
+        u64::try_from(r.reuse.store.budget).ok()
     }
 
     /// Binding `i` of `frame` is being evaluated (in full or for its first rows): noted when it

@@ -506,6 +506,8 @@ fn a_visual_that_needs_more_than_groups_reads_the_rows() {
     let st = server.statements();
     assert!(
         st.iter()
+            // (but how many rows the table has: too few to count those that are alike)
+            .filter(|q| !q.starts_with("SELECT COUNT(*) AS \"n\" FROM "))
             .all(|q| !q.contains("GROUP BY") && !q.contains("HAVING")),
         "{st:?}"
     );
@@ -1275,7 +1277,8 @@ mod postgres {
             .seen()
             .prepared
             .into_iter()
-            .filter(|q| !q.ends_with(" LIMIT 0"))
+            // (nor how many rows the table has)
+            .filter(|q| !q.ends_with(" LIMIT 0") && !q.starts_with("SELECT COUNT(*) AS \"n\" FROM "))
             .collect();
         sent.sort();
         let mut want = [narrow, "SELECT \"GRP\" FROM \"public\".\"orders\"", every];

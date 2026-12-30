@@ -546,7 +546,7 @@ fn a_product_left_at_the_source_makes_no_blank_category() {
     };
     let one = Part::new(Kind::Number, "1", Vec::new());
     let q = Asked::Measured(shown, vec![one]);
-    let differs = q.differs(&mut p, (false, false, false), 1.0, &mut Seen::default());
+    let differs = q.differs(&mut p, (false, false, false, false), 1.0, &mut Seen::default());
     assert_eq!(differs, None);
     let rows = q.answer(&mut p.dq).unwrap()["rows"].clone();
     assert_eq!(rows, json!([["ab", 1], ["x", 1]]));
@@ -568,7 +568,7 @@ fn a_visual_is_refused_while_the_rows_the_roles_keep_are_not_known() {
         then: Vec::new(),
         what: "the items".into(),
     });
-    let differs = list.differs(&mut p, (false, false, false), 1.0, &mut Seen::default());
+    let differs = list.differs(&mut p, (false, false, false, false), 1.0, &mut Seen::default());
     assert_eq!(differs, None);
     p.typed.most = 2;
     let few = json!({"allow_connectors": ["postgresql"], "max_rows": 2});
@@ -660,7 +660,7 @@ fn a_blank_row_across_a_one_to_one_relationship_is_counted() {
     let grades = Part::new(Kind::Number, "COUNTROWS(VALUES(Info[Grade]))", Vec::new());
     let q = Asked::Measured(shown, vec![grades]);
     assert_eq!(
-        q.differs(&mut p, (false, false, false), 1.0, &mut Seen::default()),
+        q.differs(&mut p, (false, false, false, false), 1.0, &mut Seen::default()),
         None
     );
     let rows = q.answer(&mut p.dq).unwrap()["rows"].clone();

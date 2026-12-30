@@ -123,6 +123,13 @@ impl Engine<'_, '_> {
         if !waits {
             return;
         }
+        // (nor do those that a list shows in a few rows, where these are read as they came)
+        if super::batch::on() {
+            put_off.extend(shown.iter().copied().filter(|c| self.may_be_shown_as_read(*c)));
+            // (nor what orders it, when it is of numbers)
+            put_off
+                .extend((self.listed_by.filter(|_| !shown.is_empty())).filter(|c| self.orders_as_read(*c)));
+        }
         let mut waiting = self.waiting_among(&tables, |c| cols.contains(&c) && !put_off.contains(&c));
         self.made_together(&mut waiting);
     }

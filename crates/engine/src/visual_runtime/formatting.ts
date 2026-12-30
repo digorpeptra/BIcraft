@@ -6,7 +6,7 @@
 
 import { DIRECTIONS } from "./direction";
 import { word } from "./strings";
-import { Look, PALETTES, PRESETS } from "./style";
+import { ALIGNS, Look, PALETTES, PRESETS } from "./style";
 
 export type Slice = { [k: string]: any };
 export type Group = { uid: string; displayName: string; slices: Slice[] };
@@ -107,6 +107,12 @@ const DIRECTION_NAMES: { [k: string]: string } = {
     auto: "Follow the language",
 };
 
+/** Where a legend stands along its side (`legend.align`), `value` when it is one of ALIGNS, else `unset`. */
+export function alignment(locale: string, value: any, unset: string): Slice {
+    const names = ["Start", "Center", "End"];
+    return dropdown("legend", "align", word(locale, "Alignment"), ALIGNS.indexOf(value) >= 0 ? value : unset, ALIGNS.map((v, i) => ({ value: v, displayName: word(locale, names[i]) })));
+}
+
 /**
  * The Style card's look settings (docs/formats/visual-look.md), in the format object `style`:
  * the preset, the palette, the switches and the reading direction, showing the look `k` drawn
@@ -124,6 +130,7 @@ export function lookGroup(locale: string, k: Look, palette: string, direction: a
         toggle("style", "card", L("Card background"), k.card),
         toggle("style", "pills", L("Value chips"), k.pills),
         dropdown("style", "direction", L("Reading direction"), direction, DIRECTIONS.map((v) => ({ value: v, displayName: word(locale, DIRECTION_NAMES[v]) }))),
+        textInput("style", "focus", L("Series in color (Bold)"), k.focus),
     ]);
 }
 

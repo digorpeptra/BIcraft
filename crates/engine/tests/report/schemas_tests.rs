@@ -371,6 +371,12 @@ fn sample_on(legacy: Option<&Path>, older: bool) -> (Session, String) {
         declare_older(&mut s);
     }
     let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let date = |n: &str| json!({"name": n, "type": "date"});
+    run(
+        &mut s,
+        "table.enter_data",
+        json!({"name": "Fairs", "columns": [date("Date"), date("End"), "Title", "Kind"], "rows": [["2025-01-01", "2025-01-02", "Fair", "Shop"]]}),
+    );
     let region = json!({"role": "Category", "field": "Sales[Region]"});
     let total = json!({"role": "Y", "field": "[Total]"});
     let amount = json!({"role": "Y", "field": "Sum(Sales[Amount])"});
@@ -393,9 +399,14 @@ fn sample_on(legacy: Option<&Path>, older: bool) -> (Session, String) {
         ("member-2", "card", json!([value("[Total]")])),
         ("bullet", bicraft_engine::bvis::def("bullet").unwrap().guid, json!([])),
         ("org", bicraft_engine::chart_pack::find("org").unwrap().guid, json!([])),
+        (
+            "curve",
+            bicraft_engine::chart_pack::find("linearea").unwrap().guid,
+            json!([{"role": "axis", "field": "Sales[Date]"}, {"role": "value", "field": "[Total]"}]),
+        ),
     ]
     .into_iter()
-    .filter(|(key, ..)| legacy.is_none() || !matches!(*key, "bullet" | "org"))
+    .filter(|(key, ..)| legacy.is_none() || !matches!(*key, "bullet" | "org" | "curve"))
     .enumerate()
     {
         let (x, y) = ((i % 4) * 310, (i / 4) * 230);
@@ -635,6 +646,10 @@ fn names(s: &mut Session, page: &str, dir: &Path) -> Names {
         ("$tree", json!(of("decompositionTreeVisual"))),
         ("$influencers", json!(of("keyDriversVisual"))),
         ("$gantt", json!(of("ganttChart"))),
+        (
+            "$curve",
+            json!(of(bicraft_engine::chart_pack::find("linearea").unwrap().guid)),
+        ),
         (
             "$org",
             json!(of(bicraft_engine::chart_pack::find("org").unwrap().guid)),

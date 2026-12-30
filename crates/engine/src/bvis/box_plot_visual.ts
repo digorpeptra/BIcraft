@@ -4,13 +4,14 @@
 
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
-import { layout } from "./box_plot";
-import { Data, Unit, col, labelOf, optColor, optFlag, textAt } from "./common";
+import { SHAPES, layout, medianInk } from "./box_plot";
+import { rampAt, rampOf } from "./box_spread";
+import { Data, Unit, col, labelOf, optChoice, optColor, optFlag, textAt } from "./common";
 import { paneText } from "./spec";
-import { Look, color as colorOf, lookOf, minimal, mix } from "./runtime/style";
+import { Look, color as colorOf, lookOf } from "./runtime/style";
 import { BVisual, Def, axisCard, plotCard, titlePane } from "./host";
 import { formatValue } from "./runtime/format";
-import { card, color, group, toggle } from "./runtime/formatting";
+import { card, color, dropdown, group, toggle } from "./runtime/formatting";
 import { word } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
@@ -45,10 +46,13 @@ const DEF: Def = {
     // selected one sample)
     idRows: (u: Unit) => u.rows,
     shown(o: any, k: Look) {
+        // the figures and the scale the ranges and the values draw when no option says so
+        const shape = optChoice(o, "box", "shape", SHAPES);
+        const names = shape === "boxes" ? textAt(o, "x", k.tick, k.text) : textAt(o, "x", k.name, k.label);
         return {
-            labels: paneText(textAt(o, "labels", k.value, k.label), false, false),
-            x: paneText(textAt(o, "x", k.tick, k.text), true, false),
-            y: paneText(textAt(o, "y", k.tick, k.text), true, false),
+            labels: paneText(textAt(o, "labels", k.value, k.label), shape !== "boxes", false),
+            x: paneText(names, true, false),
+            y: paneText(textAt(o, "y", k.tick, k.text), shape !== "ranges", false),
             xTitle: titlePane(o, "xTitle", "x", k, false),
             yTitle: titlePane(o, "yTitle", "y", k, optFlag(o, "axis", "title", false)),
         };
@@ -56,26 +60,43 @@ const DEF: Def = {
     cards(o: any, locale: string) {
         const k = lookOf(o.style, o.$theme);
         const fill = optColor(o, "colors", "fill", colorOf(k, 0));
+        const ramp = rampOf(o, k, fill);
+        const shape = optChoice(o, "box", "shape", SHAPES);
+        const shapes = [
+            { value: "boxes", displayName: word(locale, "Boxes") },
+            { value: "ranges", displayName: word(locale, "Lowest and highest") },
+            { value: "values", displayName: word(locale, "Each value") },
+        ];
+        const centers = [
+            { value: "median", displayName: word(locale, "Median") },
+            { value: "mean", displayName: word(locale, "Mean") },
+        ];
         return [
             card("box", word(locale, "Boxes"), [
                 group("box_group", word(locale, "Boxes"), [
+                    dropdown("box", "shape", word(locale, "Shape"), shape, shapes),
                     toggle("box", "mean", word(locale, "Show the mean"), optFlag(o, "box", "mean", true)),
                     toggle("box", "outliers", word(locale, "Show outliers"), optFlag(o, "box", "outliers", true)),
                     toggle("box", "horizontal", word(locale, "Horizontal"), optFlag(o, "box", "horizontal", false)),
                     toggle("box", "notch", word(locale, "Notches"), optFlag(o, "box", "notch", false)),
                     toggle("box", "violin", word(locale, "Violins"), optFlag(o, "box", "violin", false)),
+                    dropdown("box", "center", word(locale, "Value marked in the middle"), optChoice(o, "box", "center", ["median", "mean"]), centers),
+                    toggle("box", "key", word(locale, "Explain the marks"), optFlag(o, "box", "key", true)),
                 ]),
             ]),
             card("colors", word(locale, "Colors"), [
                 group("colors_group", word(locale, "Colors"), [
                     color("colors", "fill", word(locale, "Boxes"), fill),
-                    color("colors", "median", word(locale, "Median"), optColor(o, "colors", "median", minimal(k) ? fill : mix(fill, "#000000", 0.25))),
+                    color("colors", "median", word(locale, "Median"), optColor(o, "colors", "median", medianInk(k, fill))),
                     color("colors", "mean", word(locale, "Mean"), optColor(o, "colors", "mean", k.label)),
                     color("colors", "outliers", word(locale, "Outliers"), optColor(o, "colors", "outliers", fill)),
+                    color("colors", "low", word(locale, "Lowest value"), ramp.low),
+                    color("colors", "middle", word(locale, "Middle of the scale"), rampAt(ramp, 0.5)),
+                    color("colors", "high", word(locale, "Highest value"), ramp.high),
                     color("colors", "grid", word(locale, "Gridlines"), optColor(o, "colors", "grid", k.grid)),
                 ]),
             ]),
-            axisCard(o, locale),
+            axisCard(o, locale, shape !== "ranges"),
             plotCard(o, locale),
         ];
     },

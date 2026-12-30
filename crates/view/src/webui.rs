@@ -332,7 +332,7 @@ mod tests {
                 .collect()
         };
         let ours = icons(&app_page(None, None, None));
-        assert_eq!(ours.len(), 2);
+        assert_eq!(ours.len(), 3);
         assert_eq!(ours, icons(include_str!("page.html")));
     }
 

@@ -225,6 +225,8 @@ impl<'a> Rd<'a> {
 /// The initial handshake packet (`Protocol::HandshakeV10`).
 #[derive(Debug, Clone)]
 pub struct Handshake {
+    /// The server's number of the connection.
+    pub connection_id: u32,
     pub server_version: String,
     pub capabilities: u32,
     /// The scramble (20 bytes from a current server), without its trailing NUL.
@@ -271,7 +273,7 @@ pub fn parse_handshake(p: &[u8]) -> Result<Handshake, ConnectError> {
         }
     }
     let server_version: String = String::from_utf8_lossy(r.nul_bytes()).chars().take(200).collect();
-    let _thread = r.u32()?;
+    let connection_id = r.u32()?;
     let mut nonce = r.bytes(8)?.to_vec();
     let _filler = r.u8()?;
     let mut capabilities = u32::from(r.u16()?);
@@ -295,6 +297,7 @@ pub fn parse_handshake(p: &[u8]) -> Result<Handshake, ConnectError> {
         }
     }
     Ok(Handshake {
+        connection_id,
         server_version,
         capabilities,
         nonce,

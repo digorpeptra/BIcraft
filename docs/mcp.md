@@ -14,6 +14,26 @@ another one is opened. Logs go to stderr; stdout carries only the protocol. For 
 }
 ```
 
+### Cancelling, ping and progress
+
+The messages are read while a call runs (2026-12-29); the calls run one at a time, in the order they came.
+
+- `notifications/cancelled {requestId}` stops the call that runs, or takes one that waits out of the line: it is never answered, as the
+  protocol asks. A question (`evaluate_dax_query`, a visual's rows, a page), a refresh, a save, a render and an export stop within a second or
+  two ([G1103](gaps-open.md#g1103-what-a-cancellation-does-not-stop-2026-12-29)), and leave the files, the model, its rows and the undo steps as they were. One whose file is in its place already is done.
+  A batch stops too, and is rolled back when it is atomic.
+  An id that is not known, has ended, or was cancelled already changes nothing; `1` and `"1"` are two ids.
+- `ping` is answered at once.
+- A call with a `_meta.progressToken` (a text or a whole number) gets `notifications/progress` each second while it runs: `progress` is the
+  seconds it has run, `message` says so and what is being done: the table that loads or is written, the file being put together, the pages drawn. No `total` is given: it is not known.
+- **The end of the input** means that the client left. What it had sent is still run, but one second later the questions, whose answer nobody
+  reads, stop; what may write (an edit, a refresh, a save) is finished, so that a script that writes its messages and closes its end
+  loses no file. A script that asks a long question keeps its end open until the answer.
+- Messages that wait take 64 MiB at most; past that the input is read as the calls end.
+
+Over HTTP, closing the response stream cancels its call, and a stream whose request has a `progressToken` tells the progress the same way
+([web-deployment.md](web-deployment.md)).
+
 Use the full path to the binary if `bicraft-cli` is not on `PATH`
 (`target/release/bicraft-cli` after `cargo build --release -p bicraft-cli`). `bicraft-cli setup`
 writes this entry for you.
@@ -198,7 +218,7 @@ Other editing commands, through `run_command` or `batch`:
 
 | Command | Params |
 |---|---|
-| `table.import` | `{name, csv? (file path or text), m? (a Power Query query), dax? (a DAX table expression: literals, or `SUMMARIZECOLUMNS`, `ADDCOLUMNS`, `FILTER`… over the model's data), culture?, delimiter?, types?: {column: type}, replace?, hidden?, description?, data_root?, allow_connectors?}`: a table with data (CSV is stored as an M `#table` literal partition, `m` is kept as written, `dax` makes a calculated table); `replace` gives an existing table new data. On a PBIX, `file.save` writes the data into the `DataModel`. See *Power Query sources* below |
+| `table.import` | `{name, csv? (file path or text), m? (a Power Query query), dax? (a DAX table expression: literals, or `SUMMARIZECOLUMNS`, `ADDCOLUMNS`, `FILTER`… over the model's data), culture?, delimiter?, types?: {column: type}, replace?, hidden?, description?, data_root?, allow_connectors?, load?}`: a table with data (CSV is stored as an M `#table` literal partition, `m` is kept as written, `dax` makes a calculated table); `replace` gives an existing table new data. On a PBIX, `file.save` writes the data into the `DataModel`. With `allow_connectors`, `load: true` reads the rows too and holds them in memory (*Rows held in memory* below); without it only the columns are read. See *Power Query sources* below |
 | `table.set_data` | `{name, csv?\|m?\|dax?, culture?, delimiter?, types?, data_root?}`: new data for an existing table (its relationships are rebuilt on a PBIX save) |
 | `table.remove` | `{name, force?}`: also removes the table's relationships and row filters; refused while other DAX uses the table (see *Editing rules*) |
 | `table.rename` | `{name, new_name, update_dax?}`: relationships, roles and every DAX reference follow |
@@ -300,6 +320,7 @@ Other editing commands, through `run_command` or `batch`:
 | `visual.props` | `{page, visual, layout?: "desktop"\|"mobile"}`: read-only; the visual's `props` (title, sort, filters, format, series, conditional), as the phone layout draws them with `"mobile"` |
 | `visual.copy_format` | `{page, from, to: name \| [names], to_page?}`: the format painter, in one undo step: each target gets the source's formatting objects its type has, but the title and subtitle text, data label display units and decimals, axis start and end, the legend's title text, its fields, filters, size, position, alt text and action; colours and labels set for one field's values only when the target binds that field ([formats/format-painter.md](formats/format-painter.md)). Returns `{page, from, changed, changes: [{visual, objects}]}` |
 | `visual.series` | `{page, visual, target, color?, labels?, line?, objects?, clear?}` or `{page, visual, series?, colors?}`: per-series / per-category formatting (see "Series and conditional formatting") |
+| `visual.heat_grid` | `{page, rows, columns, measure, x?, y?, width?, height?, title?, scale?: auto\|one\|two, low?, middle?, high?, middle_value?, figures?: auto\|shown\|hidden, totals?: false, order?: auto\|keep, week_start?: auto\|monday\|sunday\|saturday}`, or `{page, visual, …}` on a visual of two columns and one value: a matrix coloured by its values (see "A heat grid") |
 | `visual.conditional` | `{page, visual, target?, series?, occurrence?, apply_to?, rule}` (`rule: null` removes) or `{page, visual, conditional: [...]}` |
 | `visual.set_data_format` | `{page, visual, role, field? \| index?, type?: auto\|general\|whole\|decimal\|percentage\|currency\|scientific\|date\|custom, format?, decimals?, thousands?, currency_symbol?, date_format?}`: Format pane › General › Data format, a format string for this visual only, written as the projection's `format` (the model is not changed; `auto` or `format: null` removes it); the preview's data column takes it as `format_string` ([formats/sparklines.md](formats/sparklines.md)) |
 | `visual.add_sparkline` | `{page, visual, y, summarization?, x, chart_type?: line\|column, color?, width?, markers?: [highest, lowest, first, last, negative, isolated, all], marker_color?, marker_shape?, marker_size?, apply_calculation_group_to?: point\|sparkline}`: a sparkline in a table or matrix (at most 5), a `SparklineData` projection in Values and an `objects.sparklines` entry selected by its queryRef; the preview gives each row `{"sparkline": [[x, y], …]}` (at most 52 points) ([formats/sparklines.md](formats/sparklines.md)) |
@@ -381,6 +402,8 @@ take `update_report: true` (see below).
 | `visual.cut` | `{page, visual? \| visuals?}`: `visual.copy`, then the visuals are removed |
 | `shape.add` | `{page, shape, x?, y?, width?, height?}`: a shape (`rectangle`, `oval`, `line`, `arrow`…), its fill and outline through `visual.format` |
 | `visual.mobile_format` | `{page, visual, …}`: the settings of `visual.format` for the phone layout only; `clear: true` removes them |
+| `visual.set_events` | `{page, visual, table, date?, title?, end?, kind?, detail?, link?, calendar?}`: the events of a table over the curve of a BIcraft Line / Area+, through a hidden text measure it writes in the table; columns named Date, Title, End, Kind, Detail and Link are found by themselves; `visual.unbind {role: "events"}` takes them away |
+| `visual.add_event` | `{page, visual, date, title, end?, kind?, detail?, link?, calendar?, table?}`: one event more, a row of the visual's table entered as data, made on the first use; one undo step |
 | `visual.toggle_node` | `{page, visual, id}`: folds or unfolds a node of a BIcraft Org Chart, saved in the report |
 
 **Fields of a visual.** `field` or `index` (its place in the role) says which one.
@@ -482,7 +505,7 @@ it, name the file explicitly:
 
 ## Refreshing data with BIcraft (`model.refresh`)
 
-`model.refresh {tables?, schema?, allow_connectors?, external_links?, data_root?, force?, backup?, full?, apply_refresh_policy?, effective_date?, partitions?}` (MCP
+`model.refresh {tables?, schema?, allow_connectors?, external_links?, data_root?, force?, backup?, full?, apply_refresh_policy?, effective_date?, partitions?, hold?}` (MCP
 `refresh_model`, CLI `bicraft-cli refresh PATH [--allow-connector databricks]... [--table T]...
 [--external-links] [--data-root DIR] [--backup] [--full] [--apply-refresh-policy]
 [--effective-date YYYY-MM-DD] [--partition NAME]...`; the ribbon's Home › Refresh and F5, a table's
@@ -500,6 +523,13 @@ way for both; where the rows go differs (*On a PBIX* below):
   not change since the last refresh keeps its rows and is listed in `reused`; a query that reads
   a connector or the clock always runs. `full: true` (CLI `--full`; the `full` box of Refresh's form,
   command palette, Shift+Enter on Refresh) runs every query again.
+- **Rows held in memory** (2026-12-29, G854). A model in no file has no place for the rows of a database: `model.refresh` reads them
+  and the session holds them (`held: true`, `written: false`), as `table.import` with `load: true` does. Questions read them where they are, no
+  file is written before the first answer. A save writes them as a refresh of the file would, without asking the database again. In a PBIP project, `hold: true` with `tables` does the same for tables it has no rows of
+  yet (Get data's Load asks for it): `file.save` writes them into `.pbi/bicraft-data.bin`, and `model.data_state` says `held` until then. A project that keeps values computed from its rows, or takes
+  its relationships from the sources, is refreshed in its file whatever `hold` says. The rows follow a new name of the table or of a column; another query or
+  type leaves them out. They count against `BICRAFT_MEMORY_LIMIT` and never give way: a table that needs more than three quarters of it is refused, with the way through a file
+  (`file.save_as` with `empty_tables: true`, then `model.refresh`). A session that ends without a save loses them. Not in server mode.
 - **Incremental refresh policies** ([formats/model-objects.md](formats/model-objects.md#the-policy-applied)).
   `apply_refresh_policy: true`, once, gives a table with a policy its partitions by period; from then on
   each refresh reads its refresh period only (all of it, or what detect changes finds), merges the periods that closed
@@ -538,7 +568,8 @@ way for both; where the rows go differs (*On a PBIX* below):
   the PATH; [formats/scripts.md](formats/scripts.md)), for `model.refresh` and every command that
   takes `allow_connectors`. It is never inferred from the query (`query.folding`'s and
   `query.steps`' `connectors` never list it, so the editor never allows it unasked) and always
-  refused in server mode.
+  refused in server mode. A command starts a script once; at its limit, or cancelled, it stops the
+  script with the programs it started.
 - **Snowflake.** `allow_connectors: ["snowflake"]` runs `Snowflake.Databases(server, warehouse
   [, [Role = …]])` through Snowflake's SQL API on `https://<account>.snowflakecomputing.com` only,
   with a programmatic access token `source.credentials {kind: "snowflake", server, token}` keeps
@@ -1412,7 +1443,8 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   others from when it reads several, following the measures it calls when it reads none; else
   its home table; else its first aggregated or grouping column's table) under the point's
   values, through the model's relationships, computed by the DAX evaluator
-  (`EVALUATE CALCULATETABLE('Sales', 'Product'[Category] = "Toys")`, in `query`). When that
+  (`EVALUATE CALCULATETABLE('Sales', 'Product'[Category] = "Toys")`, in `query`; a text of a table read live from its
+  source, and a list of texts over several tables, by `TREATAS`: `=` would take `É` for `é`). When that
   measure has a detail rows expression, its rows are those of the expression instead
   (`CALCULATETABLE(<the expression>, …)`, `detail_rows: true`; one that fails falls back to the
   table, named in `not_applied`).
@@ -2300,6 +2332,8 @@ are refused with the reason unless the command takes `allow_connectors` and the 
   refuses a load cleanly ([formats/data-sources.md](formats/data-sources.md), *Fast CSV
   loading*). `table.import {csv}` keeps its 256 MiB cap, because its data is written into the
   model as an M `#table` literal; load a larger file with `m`.
+  Any other steps over large CSV or Parquet files, folders of files, queries put together, merges and groups are read a piece at a time, their tables not held
+  (*Tables read in pieces* there); an error in one file of several names it.
 - **Text as Analysis Services stores it.** Imported text loses the control characters XML does
   not allow and its trailing spaces, tabs and line breaks; values equal for the engine are stored
   once, spelled as the first one (en-US: ASCII case variants; other cultures: case variants per
@@ -2489,7 +2523,10 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   `queries: [{name, expression}]` passes the editor's drafts of the other queries, read in place
   of the model's (a merge or a reference sees them as the editor has them; `query.profile` takes
   them too). A date/time or duration column says its M type (`date_kind`: `date`, `datetime`,
-  `duration`…); the filter menu's value list writes `#date` or `#datetime` literals, and a
+  `duration`…), and its values are written as the query has them: a `time` without a date
+  (`08:30:00`), a `datetimezone` with its offset (`2024-01-31T08:30:00+02:00`), in a column of no type
+  too; `query.export` and `query.step_diff` write them so, `query.check` accepts them with or without. A
+  loaded table keeps no offset, as in Desktop. The filter menu's value list writes `#date` or `#datetime` literals, and a
   duration (loaded as a number of days) is compared with `#duration` literals.
 - **`query.expand_columns {name? | expression?, partition?, step?, column, limit?, queries?}`**
   (read): the columns Expand can offer for a column of nested values, read from the data as the
@@ -2991,6 +3028,12 @@ refuses them all. One edit; the tables load the new values at their next refresh
   `"atomic": false` to keep the steps before a failure applied (each its own undo step).
   `bicraft-cli run` behaves the same (also with `--file commands.json`); `--no-atomic` turns it off.
 
+### Macros
+
+`macro.record` / `macro.stop {name}` note the commands a session runs, from a button or from an agent, as a macro to play on
+another report: `macro.check {name, visuals, values}` says what it would change, `macro.run` plays it as one undo step, all or
+nothing. The commands a macro may hold, its targets and its questions: [macros.md](macros.md).
+
 ### Steps that use earlier results
 
 A step of `batch` (or of a `bicraft-cli run --file` commands file) can use a value an earlier step
@@ -3315,6 +3358,22 @@ without selector (a card's `overFlow`, a shape's `shape` and `rotation`, …) fo
 `default` state entry. The list of stateful objects per visual type is
 in `docs/formats/visual-options.md`, "State selectors".
 
+### A heat grid
+
+For days across, hours down and the colour by the value, call `visual.heat_grid` once: do not add a
+matrix, then its conditional format, its totals and its widths.
+
+```json
+{"page": "Overview", "rows": "Visits[Hour]", "columns": "Visits[Day]", "measure": "[Visits]", "width": 900, "height": 520}
+```
+
+What it writes is a `pivotTable` like any other: `visual.format`, `visual.conditional` and Power BI
+Desktop's own dialogs edit it. Read the answer: `scale_reason` says why it took one colour direction or two,
+`notes` why figures were hidden or columns scroll, and **`model_changes` what it changed in the model** (a text
+column of days, months or hours given its calendar order, by a column that says it or two hidden ones it adds):
+tell the person, or pass `order: "keep"` to leave the model alone. Sizes follow the visual when the
+command runs: after a resize, call it again on the visual. Called again it also sets again the options it is not given.
+
 ### Series and conditional formatting
 
 `series`, `colors` and `conditional` format one series (a measure of a chart, a column of a
@@ -3501,6 +3560,9 @@ the catalog when the visual type is built in:
 Values a visual already has are not re-checked, so re-applying a visual's own `props` always
 works, and `null` (removal) is always allowed. Custom visual types are not checked: the edit is
 applied and `warnings` says so.
+
+On BIcraft's own visuals a colour may be written alone, `"value": "#D9820B"`, as well as `{"color": "#D9820B"}` (since 2026-12-30);
+another text for a colour is refused.
 
 ### Chart specifics
 

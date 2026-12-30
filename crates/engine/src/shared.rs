@@ -259,6 +259,7 @@ impl Session {
         };
         let _cancel = crate::call_scope::cancel(cancel);
         let _within = self.within_limits([id]);
+        let _scripts = crate::call_scope::scripts_kept();
         let result = match crate::sandbox::prepare(self.server.as_ref(), cmd, params) {
             Err(e) => Err(e),
             Ok(params) => {

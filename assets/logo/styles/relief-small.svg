@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="BIcraft">
+<defs><linearGradient id="body" x2="1" y2="1"><stop offset="0.000" stop-color="#344057"/><stop offset="1.000" stop-color="#141e30"/></linearGradient></defs>
+<rect x="0" y="0" width="100" height="100" rx="19" fill="url(#body)" />
+<defs><linearGradient id="face0" x2="1" y2="1"><stop offset="0.000" stop-color="#5aead3"/><stop offset="1.000" stop-color="#26b5a6"/></linearGradient></defs>
+<rect x="18" y="55" width="20" height="30" rx="3" fill="#151c2a" />
+<path d="M30 53l6 -4v28l-6 4Z" fill="#219e92" />
+<path d="M14 55l5 -6h17l-4 6Z" fill="#a1fbee" />
+<rect x="14" y="53" width="18" height="28" rx="2" fill="url(#face0)" />
+<defs><linearGradient id="face1" x2="1" y2="1"><stop offset="0.000" stop-color="#ffdb77"/><stop offset="1.000" stop-color="#ffaf25"/></linearGradient></defs>
+<rect x="43" y="36" width="20" height="49" rx="3" fill="#151c2a" />
+<path d="M55 34l6 -4v47l-6 4Z" fill="#d18d28" />
+<path d="M39 36l5 -6h17l-4 6Z" fill="#fff2c0" />
+<rect x="39" y="34" width="18" height="47" rx="2" fill="url(#face1)" />
+<defs><linearGradient id="face2" x2="1" y2="1"><stop offset="0.000" stop-color="#ffb96a"/><stop offset="1.000" stop-color="#f78b38"/></linearGradient></defs>
+<rect x="68" y="17" width="20" height="68" rx="3" fill="#151c2a" />
+<path d="M80 15l6 -4v66l-6 4Z" fill="#e47836" />
+<path d="M64 17l5 -6h17l-4 6Z" fill="#ffdbab" />
+<rect x="64" y="15" width="18" height="66" rx="2" fill="url(#face2)" />
+</svg>

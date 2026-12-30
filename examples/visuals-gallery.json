@@ -333,6 +333,22 @@
   {"command": "visual.expand", "params": {"page": "Matrix", "visual": "bdeeeb97f4c757eb996c", "role": "Rows", "all": true}},
   {"command": "visual.format", "params": {"page": "Matrix", "visual": "chart", "objects": [{"object": "style", "property": "direction", "value": "rtl"}, {"object": "subTotals", "property": "label", "value": "المجموع"}, {"object": "widths", "property": "column", "value": 96}, {"object": "labels", "property": "fontSize", "value": 14}, {"object": "rowHeaders", "property": "fontSize", "value": 14}, {"object": "columnHeaders", "property": "fontSize", "value": 14}]}},
   {"command": "visual.set_title", "params": {"page": "Matrix", "visual": "chart", "title": "المبيعات حسب المنطقة والربع"}},
+  {"command": "table.enter_data", "params": {"name": "Openings", "columns": [{"name": "Day", "type": "text"}, {"name": "Hour", "type": "whole"}, {"name": "Count", "type": "number"}], "rows": [
+    ["Monday", 7, 24], ["Monday", 8, 38], ["Monday", 9, 61], ["Monday", 10, 68], ["Monday", 11, 60], ["Monday", 12, 40], ["Monday", 13, 22], ["Monday", 14, 30], ["Monday", 15, 46],
+    ["Monday", 16, 72], ["Monday", 17, 85], ["Monday", 18, 66], ["Monday", 19, 51], ["Monday", 20, 32], ["Monday", 21, 7], ["Tuesday", 7, 23], ["Tuesday", 8, 43], ["Tuesday", 9, 66],
+    ["Tuesday", 10, 78], ["Tuesday", 11, 57], ["Tuesday", 12, 47], ["Tuesday", 13, 22], ["Tuesday", 14, 32], ["Tuesday", 15, 49], ["Tuesday", 16, 67], ["Tuesday", 17, 86], ["Tuesday", 18, 70],
+    ["Tuesday", 19, 56], ["Tuesday", 20, 27], ["Tuesday", 21, 8], ["Wednesday", 7, 26], ["Wednesday", 8, 41], ["Wednesday", 9, 60], ["Wednesday", 10, 68], ["Wednesday", 11, 52], ["Wednesday", 12, 39],
+    ["Wednesday", 13, 26], ["Wednesday", 14, 29], ["Wednesday", 15, 49], ["Wednesday", 16, 75], ["Wednesday", 17, 94], ["Wednesday", 18, 70], ["Wednesday", 19, 56], ["Wednesday", 20, 31], ["Wednesday", 21, 7],
+    ["Thursday", 7, 25], ["Thursday", 8, 42], ["Thursday", 9, 65], ["Thursday", 10, 81], ["Thursday", 11, 56], ["Thursday", 12, 47], ["Thursday", 13, 22], ["Thursday", 14, 29], ["Thursday", 15, 55],
+    ["Thursday", 16, 67], ["Thursday", 17, 95], ["Thursday", 18, 65], ["Thursday", 19, 54], ["Thursday", 20, 32], ["Thursday", 21, 8], ["Friday", 7, 27], ["Friday", 8, 40], ["Friday", 9, 62],
+    ["Friday", 10, 78], ["Friday", 11, 60], ["Friday", 12, 41], ["Friday", 13, 27], ["Friday", 14, 33], ["Friday", 15, 51], ["Friday", 16, 77], ["Friday", 17, 85], ["Friday", 18, 77],
+    ["Friday", 19, 54], ["Friday", 20, 33], ["Friday", 21, 8], ["Saturday", 7, 5], ["Saturday", 8, 5], ["Saturday", 9, 24], ["Saturday", 10, 36], ["Saturday", 11, 58], ["Saturday", 12, 70],
+    ["Saturday", 13, 85], ["Saturday", 14, 99], ["Saturday", 15, 101], ["Saturday", 16, 69], ["Saturday", 17, 55], ["Saturday", 18, 39], ["Saturday", 19, 25], ["Saturday", 20, 4], ["Saturday", 21, 5],
+    ["Sunday", 7, 5], ["Sunday", 8, 5], ["Sunday", 9, 25], ["Sunday", 10, 44], ["Sunday", 11, 55], ["Sunday", 12, 75], ["Sunday", 13, 91], ["Sunday", 14, 123], ["Sunday", 15, 105],
+    ["Sunday", 16, 70], ["Sunday", 17, 54], ["Sunday", 18, 38], ["Sunday", 19, 21], ["Sunday", 20, 5], ["Sunday", 21, 5]]}},
+  {"command": "measure.add", "params": {"table": "Openings", "name": "Visits an hour", "expression": "SUM(Openings[Count])", "format_string": "0"}},
+  {"command": "page.add", "params": {"display_name": "Heat grid", "width": 720, "height": 460}},
+  {"command": "visual.heat_grid", "params": {"page": "Heat grid", "rows": "Openings[Hour]", "columns": "Openings[Day]", "measure": "[Visits an hour]", "title": "Visits by day and hour", "x": 0, "y": 0, "width": 720, "height": 460}},
   {"command": "page.remove", "params": {"page": "Page 1"}},
   {"command": "file.save_as", "params": {"path": "visuals-gallery.pbip"}}
 ]

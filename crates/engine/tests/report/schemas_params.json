@@ -205,6 +205,8 @@
   ["visual.format", {"visuals": "$visuals", "border": true}],
   ["visual.group_points", {"points": [[{"c": 0, "v": "North"}]], "name": "Areas", "group": "N"}],
   ["visual.group_points", {"point": [{"c": 0, "v": "North"}]}],
+  ["visual.heat_grid", {"rows": "Sales[Region]", "columns": "Sales[Product]", "measure": "[Total]", "x": 10, "y": 10, "width": 500, "height": 300, "title": "Grid", "scale": "two", "low": "#E0802B", "middle": "#E6E6E6", "high": "#3585D4", "middle_value": 2, "figures": "shown", "totals": true, "order": "auto", "week_start": "monday"}],
+  ["visual.heat_grid", {"visual": "$matrix", "rows": "Sales[Region]", "columns": "Sales[Product]", "measure": "[Total]", "figures": "hidden", "order": "keep"}],
   ["visual.import_custom", {"data": "$pbiviz"}],
   ["visual.import_custom", {"path": "$pbiviz_path"}],
   ["visual.include", {"points": [[{"c": 0, "v": "North"}], [{"c": 0, "v": null}]]}],
@@ -261,6 +263,8 @@
   ["visual.show_value_as", {"visual": "$matrix", "role": "Values", "field": "[Total]", "as": "percent_of_column_total"}],
   ["visual.small_multiples", {"field": "Sales[Product]", "rows": 2, "columns": 2, "title": {"show": true, "font_size": 12, "color": "#222222", "alignment": "center", "position": "top"}}],
   ["visual.tab_order", {"visuals": "$visuals"}],
+  ["visual.set_events", {"visual": "$curve", "table": "Fairs", "date": "Date", "title": "Title", "end": "End", "kind": "Kind", "detail": "Kind", "link": "Title", "calendar": "Sales[Date]"}],
+  ["visual.add_event", {"visual": "$curve", "date": "2025-01-02", "title": "Launch", "end": "2025-01-03", "kind": "Shop", "detail": "By night", "link": "https://example.com", "calendar": "Sales[Date]", "table": "Notes"}],
   ["visual.toggle_node", {"id": "North"}],
   ["visual.tooltip_page", {"tooltip_page": "default", "visuals": "$visuals"}]
 ]

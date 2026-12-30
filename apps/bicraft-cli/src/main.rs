@@ -1259,9 +1259,9 @@ fn mcp(args: &[String]) -> Result<u8, Failure> {
         return view_cmd::mcp(args);
     }
     errln!("bicraft {}: MCP server on stdio", env!("CARGO_PKG_VERSION"));
-    let stdin = std::io::stdin();
+    let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
-    bicraft_mcp::serve(stdin.lock(), stdout.lock()).map_err(|e| (USAGE_ERROR, format!("mcp: {e}")))?;
+    bicraft_mcp::serve(stdin, stdout.lock()).map_err(|e| (USAGE_ERROR, format!("mcp: {e}")))?;
     Ok(OK)
 }
 

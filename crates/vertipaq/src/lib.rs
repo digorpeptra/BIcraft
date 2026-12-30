@@ -59,9 +59,12 @@ mod stored;
 pub mod system;
 mod textpool;
 mod texts;
+mod utf8;
 
-pub use asread::{AsRead, TextsRead};
-pub use coded::{CellRef, CodedBlock, CodedColumn, MAX_CODED_DISTINCT, Numbers, Parts, text_marks, text_tag};
+pub use asread::{AsRead, BlanksRead, TextWanted, TextsRead};
+pub use coded::{
+    CellRef, CodedBlock, CodedColumn, MAX_CODED_DISTINCT, Numbers, Parts, ascii_lowered, text_marks, text_tag,
+};
 pub use codes::Codes;
 pub use column::{
     CellValue, ColumnEncoding, EncodingKind, LogicalType, StorageType, convert, decode_column,
@@ -80,7 +83,7 @@ pub use huffman::FEW as FEW_CHARACTERS;
 pub use idf::{FIRST_DATA_ID, NULL_DATA_ID, decode_data_ids, split_idf};
 pub use idfmeta::{ColumnMeta, SegmentMeta, parse_idfmeta};
 pub use joined::JoinedColumn;
-pub use later::KeptRows;
+pub use later::{KeptRows, OverLeast, PARTS};
 pub use numpool::{NumberKind, NumberPool};
 pub use rowids::{row_ids, wanted as wanted_of_rows};
 pub use some::{NumberPlaces, ReadSome, some_values};
@@ -93,7 +96,8 @@ pub use system::{
     UserHierarchy, build_attribute_hierarchy, build_index_of, build_relationship_index, build_user_hierarchy,
 };
 pub use textpool::TextPool;
-pub use texts::TextRows;
+pub use texts::{TextBlock, TextRows};
+pub use utf8::{Utf8, page_marks};
 
 /// Default cap on the rows of one decoded column: 2^24, sixteen Power BI Desktop segments
 /// (2^20 rows each) or two Analysis Services ones (2^23). Callers that know the table's row

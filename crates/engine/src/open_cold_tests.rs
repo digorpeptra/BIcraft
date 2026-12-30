@@ -371,30 +371,38 @@ fn a_text_looked_for_has_the_code_of_the_table() {
     let c = column(&s, "name").unwrap();
     let keys = TextStorage::for_culture("en-US", false);
     let table = CodeIndex::new(&c.values, |v| Key::related(v, &keys));
-    let (mut found, mut none) = (0, 0);
-    for i in 0..600 {
-        let own = match c.values.cell(1 + i * 7).into_owned() {
-            CellValue::Text(t) => t,
-            v => panic!("{v:?}"),
-        };
-        let text = match i % 6 {
-            0 | 1 => own,
-            2 => own.to_ascii_uppercase(),
-            3 => own.to_uppercase(),
-            4 => own.chars().take(17).collect(),
-            _ => format!("{own}x"),
-        };
-        let wanted = Key::related(&CellValue::Text(text.clone()), &keys).unwrap();
-        let want = table.code(&c.values, &wanted, |v| Key::related(v, &keys));
-        // (as a column nobody looked in)
-        c.forget_sought();
-        let got = c.code_of_text(&text, &keys);
-        assert_eq!(got, Some(want), "{text}");
-        assert_eq!(c.code_of_text(&text, &keys), Some(want), "{text}, again");
-        found += usize::from(want.is_some());
-        none += usize::from(want.is_none());
+    // (its file's, then the same in memory, as an import has them)
+    let held = c.values.cells().map(|v| v.into_owned()).skip(1).collect();
+    let held = bicraft_vertipaq::CodedColumn::from_values(held).unwrap();
+    let held = std::sync::Arc::new(super::store::ColData::of_loaded(held).unwrap());
+    assert!(held.values.in_place() && !c.values.in_place());
+    for c in [&c, &held] {
+        let (mut found, mut none) = (0, 0);
+        for i in 0..600 {
+            let own = match c.values.cell(1 + i * 7).into_owned() {
+                CellValue::Text(t) => t,
+                v => panic!("{v:?}"),
+            };
+            let text = match i % 6 {
+                0 | 1 => own,
+                2 => own.to_ascii_uppercase(),
+                3 => own.to_uppercase(),
+                4 => own.chars().take(17).collect(),
+                _ => format!("{own}x"),
+            };
+            let wanted = Key::related(&CellValue::Text(text.clone()), &keys).unwrap();
+            let want = table.code(&c.values, &wanted, |v| Key::related(v, &keys));
+            // (as a column nobody looked in)
+            c.forget_sought();
+            let got = c.code_of_text(&text, &keys);
+            assert_eq!(got, Some(want), "{text}");
+            assert_eq!(c.code_of_text(&text, &keys), Some(want), "{text}, again");
+            found += usize::from(want.is_some());
+            none += usize::from(want.is_none());
+        }
+        assert!(found > 200 && none > 100, "{found} {none}");
     }
-    assert!(found > 200 && none > 100, "{found} {none}");
+    assert!(held.code_of_text("é", &keys).is_some());
     assert_eq!(c.code_of_text("é", &keys), None, "no letter to compare");
     let other = TextStorage::for_culture("fr-FR", false);
     assert_eq!(

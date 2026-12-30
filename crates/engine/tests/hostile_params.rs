@@ -550,7 +550,7 @@ fn uses_files(c: &Command) -> bool {
     c.form.iter().any(|p| takes_path(p.kind))
         || !c.server.paths.is_empty()
         || c.enabled.iter().any(works_on_file)
-        || ["file.", "project.", "recovery.", "view.kept"]
+        || ["file.", "project.", "recovery.", "view.kept", "macro."]
             .iter()
             .any(|p| c.id.starts_with(p))
 }

@@ -519,8 +519,10 @@ impl Engine<'_, '_> {
         let agg = terms_agg(f);
         // (exact products by a key of many groups cost more than the rows on vectors)
         let scope = Scope { fc, rc: &[], ..*s };
+        // (and need codes, that a column just imported may do without)
         let rows_first = agg.is_some()
-            && self.many_term_groups(body, st.rows.t, (s, fc), &st.cell_parts)?
+            && (self.reads_rows_as_kept(body, st.rows.t, &scope)?
+                || self.many_term_groups(body, st.rows.t, (s, fc), &st.cell_parts)?)
             && self.on_vectors(body, st.rows.t, &scope)?;
         if let Some(agg) = agg.filter(|_| !rows_first)
             && let Some(v) = self.grouped_terms((agg, true), body, s, fc, st, combos)?

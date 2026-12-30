@@ -1,11 +1,11 @@
 // BIcraft Org Chart (docs/formats/chart-pack.md "Organization chart"): a hierarchy from id and
-// parent id columns drawn as a compact tidy tree, top-down or left to right (or with the leaves in equal slots),
-// each node a box with its label (and value), collapsible; a tree larger than the visual is moved. The TypeScript twin of crates/render/src/chart_pack/org.rs.
+// parent id columns drawn as a compact tidy tree, top-down or left to right, by itself where more
+// names stand whole (or with the leaves in equal slots), each node a box with its label (and value), collapsible; a tree larger than the visual is moved. The TypeScript twin of crates/render/src/chart_pack/org.rs.
 "use strict";
 
-import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, fit, fmtAuto, highlighted, hlNum, line, localNum, langOf, lookOfInput, optBool, optColor, optNum, optTexts, optionsOf, outlined, rect, respelled, rowsOf, shownOr, text, textIn, unitText, ownText, est } from "./kit";
+import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, fit, fmtAuto, highlighted, hlNum, line, linkInk, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optTexts, optionsOf, outlined, rect, respelled, rowsOf, shownOr, text, textIn, twoLines, unitText, ownText, est } from "./kit";
 import { styled } from "./spec";
-import { accent, bold, card, color as colorOf, dot, gradTop, minimal, mix, onColor, pushCard, textW, valueWeight } from "./runtime/style";
+import { accent, bold, card, color as colorOf, dot, gradTop, minimal, mix, onColor, pushCard, textW, valueWeight, ledBy } from "./runtime/style";
 import { inked } from "./runtime/contrast";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { word } from "./runtime/strings";
@@ -22,6 +22,11 @@ const MIN_BOX = [32, 16];
 const BUTTON = 7;
 /** The smallest box of a tree that is moved: it has the room to be read (its value too). */
 const ROOMY_BOX = [72, 30];
+/** The widest box, wider for a name that needs it, and the highest, higher for one on two lines. */
+const WIDE = [160, 220];
+const HIGH = 44;
+/** Which way the tree grows (`auto`: down, unless more names are whole from left to right). */
+const DIRECTIONS = ["auto", "down", "across"];
 /** The pixels one step of a tree's scroll bars moves it. */
 export const STEP = 8;
 /** Longest image URL drawn (about 370 KB of picture). */
@@ -248,7 +253,7 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
     const tint = lk.night ? lk.surface : "#FFFFFF";
     const paint = (color: string) => {
         const grad = bold(lk) ? gradTop(lk, color) : "";
-        const autoInk = minimal(lk) ? "#FFFFFF" : modern ? lk.label : onColor(lk, grad === "" ? color : grad, color);
+        const autoInk = modern ? lk.label : onColor(lk, grad === "" ? color : grad, color);
         const ink = optColor(o, "textColor", autoInk);
         return {
             color,
@@ -260,16 +265,15 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
         };
     };
     const labelWeight = minimal(lk) ? 400 : valueWeight(lk);
-    const link = optNum(o, "linkWidth", 0.5, 10, minimal(lk) ? 1 : 1.5);
-    const linkInk = optColor(o, "linkColor", lk.axis);
+    const link = optNum(o, "linkWidth", 0.5, 10, minimal(lk) ? 1 : bold(lk) ? 3 : 1.5);
+    const wireInk = optColor(o, "linkColor", linkInk(lk));
     // the Data labels card: the values (show, colour, units, decimals) and the font of names and values
-    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 24, lk.name), lk.text);
+    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 24, Math.min(lk.name, 12)), lk.text);
     const size = tl.set.size;
     const showValues = shownOr(tl, optBool(o, "showValues", true));
     const levels = Math.floor(optNum(o, "levels", 0, 20, 0));
     const toggled = optTexts(o, "toggled", MAX_TOGGLED);
     const compact = optBool(o, "compact", true);
-    const ltr = optBool(o, "leftToRight", false);
     const cuts: Cut[] = [];
     const out: Drawn = { prims: [], hits: [], scroll: [], cuts };
     const nodes: OrgNode[] = [];
@@ -382,20 +386,62 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
     // the slots and levels of a tree in a room `rw` × `rh`, at least `min` boxes large: a slot's
     // and a level's length, and the tree's width and height. Top-down: the leaves' slots across,
     // the levels down; left to right: the slots down, the levels across
-    const sized = (rw: number, rh: number, min: number[]) => {
+    const sized = (ltr: boolean, rw: number, rh: number, min: number[]) => {
         const s = ltr ? Math.max(rh / units, min[1] / 0.85) : Math.max(rw / units, min[0] / 0.85);
         const l = ltr ? Math.max(rw / depths, min[0] / 0.75) : Math.max(rh / depths, min[1] / 0.6);
         return { slot: s, lh: l, tw: ltr ? l * depths : s * units, th: ltr ? s * units : l * depths };
     };
     // top-down, a node's button takes the foot of its box
-    const foot = ltr ? 0 : BUTTON;
-    let min = [MIN_BOX[0], Math.max(MIN_BOX[1], size + (ltr ? 4 : foot))];
+    const footOf = (ltr: boolean) => (ltr ? 0 : BUTTON);
+    const minOf = (ltr: boolean) => [MIN_BOX[0], Math.max(MIN_BOX[1], size + (ltr ? 4 : footOf(ltr)))];
+    // what a box has besides its name: its margins, its strip and its avatar
+    const stripOf = (bw: number) => (modern && bw >= 16 ? 4 : 0);
+    const beside = (n: OrgNode, bw: number, bh: number) => {
+        const av = n.image ? avatarOf(0, 0, bw, bh, stripOf(bw)) : null;
+        return 8 + (av === null ? 0 : av.cx + av.r + 2);
+    };
+    const longest = vis.reduce((a, n) => Math.max(a, est(nodes[n].label, size) + (nodes[n].image ? 48 : 8)), 0);
+    const valued = showValues && vis.some((n) => nodes[n].value !== null);
+    // a box of a tree's slots and levels
+    const boxOf = (ltr: boolean, slot: number, lh: number) => {
+        const bw = Math.min(ltr ? lh * 0.75 : slot * 0.85, Math.min(Math.max(longest, WIDE[0]), WIDE[1]));
+        const texts = size * (valued ? 3.3 : 2.2) + footOf(ltr) + 4;
+        return [bw, Math.min(ltr ? slot * 0.85 : lh * 0.6, longest > bw ? Math.max(texts, HIGH) : HIGH)];
+    };
+    // the height a node's name may take, over its value (`valued`) and its button (`foot`)
+    const nameHigh = (bh: number, foot: number, valued: boolean) => bh - foot - (valued ? size * 1.1 : 0);
+    const valuedIn = (n: OrgNode, bh: number, foot: number) => showValues && n.value !== null && bh >= 2 * size + 6 && (foot === 0 || bh >= 2.15 * size + foot);
+    // whether the tree is larger than the visual, and how many of its names are not whole
+    const judged = (ltr: boolean) => {
+        const j = sized(ltr, aw, ah, minOf(ltr));
+        const [bw, bh] = boxOf(ltr, j.slot, j.lh);
+        let cut = 0;
+        for (const i of vis) {
+            const n = nodes[i];
+            const foot = n.tree.length > 0 ? footOf(ltr) : 0;
+            const high = nameHigh(bh, foot, valuedIn(n, bh, foot));
+            cut += bh < size + 2 || twoLines(n.label, size, bw - beside(n, bw, bh), high).join(" ") !== n.label ? 1 : 0;
+        }
+        return { moves: j.tw > aw + 0.01 || j.th > ah + 0.01, cut };
+    };
+    const growsAcross = () => {
+        const d = judged(false);
+        if (!d.moves && d.cut === 0) {
+            return false;
+        }
+        const a = judged(true);
+        return !a.moves && (d.moves || a.cut < d.cut);
+    };
+    const direction = optEnum(o, "treeDirection", DIRECTIONS, "auto");
+    const ltr = direction !== "auto" ? direction === "across" : typeof o.leftToRight === "boolean" ? o.leftToRight : growsAcross();
+    const foot = footOf(ltr);
+    let min = minOf(ltr);
     // the room left by the scroll bars: one along each side the tree is larger than
     let down = false;
     let sideways = false;
     let vw = aw;
     let vh = ah;
-    let z = sized(aw, ah, min);
+    let z = sized(ltr, aw, ah, min);
     for (let pass = 0; pass < 4; pass++) {
         const d: boolean = down || z.th > vh + 0.01;
         const s: boolean = sideways || z.tw > vw + 0.01;
@@ -407,7 +453,7 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
         min = [ROOMY_BOX[0], Math.min(Math.max(showValues && !ltr ? 2.15 * size + foot + 1 : 2 * size + 6, ROOMY_BOX[1]), 44)];
         vw = down ? aw - BAR : aw;
         vh = sideways ? ah - BAR : ah;
-        z = sized(vw, vh, min);
+        z = sized(ltr, vw, vh, min);
     }
     // a front end that cannot move the tree, or a room smaller than a box: the whole tree
     if (optBool(o, "whole", false) || vw < min[0] || vh < min[1]) {
@@ -415,12 +461,11 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
         sideways = false;
         vw = aw;
         vh = ah;
-        z = sized(aw, ah, [0, 0]);
+        z = sized(ltr, aw, ah, [0, 0]);
     }
     const moves = down || sideways;
     const { slot, lh, tw: treeW, th: treeH } = z;
-    const bw = ltr ? Math.min(160, lh * 0.75) : Math.min(160, slot * 0.85);
-    const bh = ltr ? Math.min(44, slot * 0.85) : Math.min(44, lh * 0.6);
+    const [bw, bh] = boxOf(ltr, slot, lh);
     if (bw < 2 || bh < 2) {
         return out;
     }
@@ -448,7 +493,7 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
     // a connector (level or upright), cut to that part
     const wire = (xa: number, ya: number, xb: number, yb: number) => {
         if (!moves) {
-            out.prims.push(line(xa, ya, xb, yb, linkInk, link));
+            out.prims.push(line(xa, ya, xb, yb, wireInk, link));
             return;
         }
         const l = Math.max(Math.min(xa, xb), x0);
@@ -456,7 +501,7 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
         const t = Math.max(Math.min(ya, yb), y0);
         const b = Math.min(Math.max(ya, yb), y1);
         if (l <= r && t <= b && (r > l || b > t)) {
-            out.prims.push(line(l, t, r, b, linkInk, link));
+            out.prims.push(line(l, t, r, b, wireInk, link));
         }
     };
     const p: Prim[] = out.prims;
@@ -474,6 +519,8 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
         }
         branch.set(n, cur);
     }
+    // under Bold the root or the branch named is the one in colour
+    const hued = ledBy(lk, vis.filter((n) => nodes[n].depth <= 1).map((n) => nodes[n].label));
     // connectors: the parent's stem, the bar over its children, each child's stem (left to
     // right: from the parent's right edge, the bar left of the children)
     for (const n of vis) {
@@ -526,10 +573,10 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
             continue;
         }
         const b = branch.get(n);
-        const pc = paint(byBranch && b !== undefined ? colorOf(lk, b + 1) : color0);
+        const pc = paint(byBranch && b !== undefined ? colorOf(hued, b + 1) : color0);
         // a node with an image: a round avatar at the box's left (the picture drawn over it by the
         // visual in Power BI), the texts centred in the rest of the box
-        const strip = modern && bw >= 16 ? 4 : 0;
+        const strip = stripOf(bw);
         const av = node.image && whole ? avatarOf(x - bw / 2, y, bw, bh, strip) : null;
         // highlighted: a node whose row is not is dimmed (docs/formats/bicraft-visuals.md "Highlights")
         const hit: Hit = { row: node.row, prim: p.length, id: node.id };
@@ -575,18 +622,16 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
                 const over = under > 0 ? bh / 2 + down - (bh - under) : 0;
                 return y + bh / 2 - Math.min(Math.max(over, 0), Math.max(bh / 2 - up, 0));
             };
-            const value = showValues && node.value !== null && bh >= 2 * size + 6 && (under === 0 || bh >= 2.15 * size + under) ? unitText(tl, node.value, most, lang, own !== null ? own : localNum(fmtAuto(node.value), lang)) : "";
-            const label = fit(node.label, size, tw);
-            if (value !== "") {
-                if (label !== "") {
-                    p.push(styled(textW(tx0, mid(size * 1.05, size * 1.1) - size * 0.55, label, size, pc.ink, "middle", 0, labelWeight), tl.set));
-                }
-                const vt = fit(value, size - 1, tw);
-                if (vt !== "") {
-                    p.push(dressed(text(tx0, mid(size * 1.05, size * 1.1) + size * 0.6, vt, size - 1, pc.valueInk, "middle"), tl));
-                }
-            } else if (label !== "") {
-                p.push(styled(textW(tx0, mid(size * 0.5, size * 0.5), label, size, pc.ink, "middle", 0, labelWeight), tl.set));
+            const value = node.value !== null && valuedIn(node, bh, under) ? unitText(tl, node.value, most, lang, own !== null ? own : localNum(fmtAuto(node.value), lang)) : "";
+            const names = twoLines(node.label, size, tw, nameHigh(bh, under, value !== ""));
+            // the rows' middles, in heights of the text, and how far they reach over and under theirs
+            const two = names.length > 1;
+            const [rows, vy, up, down]: [number[], number, number, number] = two ? (value === "" ? [[-0.55, 0.55], 0, 1.05, 1.05] : [[-1.1, 0], 1.1, 1.6, 1.6]) : value === "" ? [[0], 0, 0.5, 0.5] : [[-0.55], 0.6, 1.05, 1.1];
+            const middle = mid(size * up, size * down);
+            names.forEach((label, j) => p.push(styled(textW(tx0, middle + size * rows[j], label, size, pc.ink, "middle", 0, labelWeight), tl.set)));
+            const vt = fit(value, size - 1, tw);
+            if (vt !== "") {
+                p.push(dressed(text(tx0, middle + size * vy, vt, size - 1, pc.valueInk, "middle"), tl));
             }
         }
         // on the box's bottom edge (left to right: its right edge)

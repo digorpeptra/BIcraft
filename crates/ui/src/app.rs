@@ -17,6 +17,7 @@ use crate::backstage::{self, Backstage};
 use crate::i18n::Lang;
 use crate::icons::Icon;
 use crate::keyboard::Section;
+use crate::logo::{self, Logo};
 use crate::model_view::ModelView;
 use crate::page_tabs::{self, PageTabs};
 use crate::pages::{Key, Pages, Rendered};
@@ -366,6 +367,8 @@ pub enum Then {
     Bulk(crate::bulk_dialog::Step),
     /// The answer of Import translations' Preview or Apply ([`crate::translations_dialog::answer`]).
     Translations(crate::translations_dialog::Step),
+    /// The answers of the Macros window ([`crate::macros_dialog::answer`]).
+    Macros(crate::macros_dialog::Step),
     /// The answers of the Value styles dialog ([`crate::value_styles_dialog::answer`]).
     ValueStyles(crate::value_styles_dialog::Step),
 }
@@ -596,6 +599,8 @@ pub struct App {
     /// The page the app URL named (`page=`), shown once the report is there
     /// ([`crate::reading::apply_start_page`]).
     pub start_page: Option<String>,
+    /// The pages that turn by themselves ([`crate::play`]).
+    pub play: crate::play::Play,
     /// A confirmation being asked.
     pub confirm: Option<Confirm>,
     pub tab: Tab,
@@ -631,6 +636,8 @@ pub struct App {
     /// Where the report in words was read on to ([`crate::outline`]).
     pub words: crate::outline::Places,
     pub placed: Option<Placed>,
+    /// What the pointer went down on, until the frame after its release ([`crate::press`]).
+    pub(crate) press: Option<crate::press::Press>,
     /// Where the reader's pointer is over a button, shape or navigator button (hovered or
     /// pressed): the page is drawn with it in that state (`bicraft_render::states`).
     pub pointer: Option<bicraft_render::states::Pointer>,
@@ -657,6 +664,8 @@ pub struct App {
     pub answers: u64,
     /// The theme applied to egui's style.
     pub(crate) applied: Option<Brightness>,
+    /// The logo shown on the window, and the size its icon was given at.
+    pub(crate) applied_logo: Option<(Logo, u32)>,
     /// The UI control channel's requests and waits (opt-in, [`crate::control`]).
     pub control: crate::control::Control,
     /// The last command answers (tag, result), newest last (the control channel's replies).
@@ -762,6 +771,7 @@ impl App {
             page_tabs: PageTabs::default(),
             chrome: crate::reading::Chrome::Full,
             start_page: None,
+            play: Default::default(),
             confirm: None,
             tab: Tab::from_name(&prefs.tab),
             ribbon_tab: crate::ribbon::tab_of(Tab::from_name(&prefs.tab)),
@@ -783,6 +793,7 @@ impl App {
             shown: None,
             words: Default::default(),
             placed: None,
+            press: None,
             pointer: None,
             gantt: crate::pages::GanttViews::new(),
             scroll: crate::pages::Scrolls::new(),
@@ -795,6 +806,7 @@ impl App {
             last_action: None,
             answers: 0,
             applied: None,
+            applied_logo: None,
             control: crate::control::Control::default(),
             answered: Vec::new(),
             recovery: crate::recovery::RecoveryUi::default(),
@@ -1157,6 +1169,11 @@ impl App {
         self.tag
     }
 
+    /// The first of the commands sent and not answered yet whose id is one of `among`.
+    pub(crate) fn oldest_call(&self, among: &[&str]) -> Option<u64> {
+        self.calls.iter().find(|c| among.contains(&c.1)).map(|c| c.0)
+    }
+
     /// Stops the command `tag` sent, when it can be stopped (`source::CallFlags`): it answers
     /// that it was cancelled.
     pub(crate) fn cancel_call(&self, tag: u64) {
@@ -1376,6 +1393,8 @@ impl App {
         use crate::discard::own;
         use crate::engine_words::said;
         match u {
+            // (its last words: the status bar says that it stops)
+            Update::Loading(_) | Update::Writing(_) | Update::Drawing(..) if crate::stop_ui::asked(self) => {}
             Update::Status(s) => self.status = own(s),
             Update::Loading(table) => {
                 self.status = crate::tr!(
@@ -1395,6 +1414,16 @@ impl App {
                     rows,
                 );
             }
+            Update::Drawing(done, of) => {
+                let (done, of) = (done.to_string(), of.to_string());
+                self.status = crate::tr!(
+                    self.lang,
+                    "Drawing the pages, {done} of {of}…",
+                    "Dessin des pages, {done} sur {of}…",
+                    done,
+                    of,
+                );
+            }
             Update::Writing(None) => {
                 self.status = self
                     .lang
@@ -1406,15 +1435,18 @@ impl App {
                 self.seq = self.seq.saturating_add(1);
                 l.seq = self.seq;
                 crate::follow::keep(self, &mut l);
+                crate::play::keep(self, &mut l);
                 let first = self.loaded.is_none() && l.snap.get("model").is_some_and(Value::is_object);
                 crate::visual_scroll::searched(self, &l.snap);
                 crate::flash::note(self, &l.snap);
-                // (a viewer that turns the pages in the window edits its snapshot: `follow`)
-                if !self.shell.view_only {
+                // (a window that turns the pages itself edits its snapshot: `follow`, `play`)
+                if !self.shell.view_only && !self.playing() {
                     self.kept.keep(&l.snap);
                     self.kept.keep(&l.assets);
                 }
-                self.loaded = Some(l);
+                if let Some(l) = crate::play::hold(self, l) {
+                    self.loaded = Some(l);
+                }
                 // the server answers again: its failure is over (a refused command's `✕` stays, and
                 // a file that does not open, whose empty session follows)
                 let was = std::mem::take(&mut self.offline);
@@ -1503,7 +1535,9 @@ impl App {
                     _ => own(result),
                 };
                 self.answers = self.answers.saturating_add(1);
-                if result.is_err() {
+                let stopped = crate::stop_ui::answered(self, tag, id, result.as_ref().err());
+                let error = self.error.clone().filter(|_| stopped);
+                if result.is_err() && !stopped {
                     self.cmd.flash.refused();
                 }
                 // the message of a command that failed goes once the command succeeds
@@ -1522,6 +1556,12 @@ impl App {
                     && let Ok(v) = &result
                 {
                     crate::import_notes::imported(self, v);
+                }
+                // what a heat grid changed in the model is said, wherever it was asked
+                if id == crate::heat_grid_ui::COMMAND
+                    && let Ok(v) = &result
+                {
+                    crate::heat_grid_ui::answered(self, v);
                 }
                 // a privacy level the user set in a local session is kept in the settings
                 if id == crate::source_settings::PRIVACY
@@ -1613,6 +1653,7 @@ impl App {
                     (Then::Tmdl(step), r) => crate::tmdl_view::answer(self, step, r),
                     (Then::Bulk(step), r) => crate::bulk_dialog::answer(self, step, r),
                     (Then::Translations(step), r) => crate::translations_dialog::answer(self, step, r),
+                    (Then::Macros(step), r) => crate::macros_dialog::answer(self, step, r),
                     (Then::ValueStyles(step), r) => crate::value_styles_dialog::answer(self, step, r),
                     (Then::GroupValues, r) => crate::group_dialog::values_answer(self, r),
                     (Then::QuickValues(column), r) => crate::quick_dialog::values_answer(self, column, r),
@@ -1701,6 +1742,12 @@ impl App {
                         }
                     }
                 }
+                if stopped {
+                    // (what the user asked for is no failure)
+                    self.error = error;
+                    self.failed = None;
+                    self.status = crate::stop_ui::stopped_text(self);
+                }
             }
         }
     }
@@ -1747,9 +1794,14 @@ impl App {
             crate::follow::act(self, &action);
             return;
         }
+        if action.get("action").and_then(Value::as_str) == Some(crate::point_keys::OPEN_LINK) {
+            crate::rich::interacted(self, &action);
+            return;
+        }
         if crate::drill::route(self, &action) {
             return;
         }
+        crate::play::sent(self, &action);
         if let Some(w) = &self.worker {
             self.last_action = Some(action.clone());
             w.send(Request::Interact(action));
@@ -1825,9 +1877,11 @@ impl App {
             timings::mark(&format!("frame {} starts", self.frames));
         }
         self.os = ctx.os();
+        crate::press::note(self, ctx);
         if !self.fonts {
             crate::fonts::install(ctx);
             ctx.add_plugin(crate::egui_names::Names);
+            ctx.add_plugin(crate::press::Held::default());
             #[cfg(test)]
             {
                 ctx.add_plugin(crate::tests::greyed::Greyed::default());
@@ -2084,6 +2138,7 @@ impl App {
         if let Some(on) = self.shell.system_contrast.as_mut().and_then(|next| next()) {
             self.system_contrast_changed(on);
         }
+        self.show_logo(ui.ctx());
         if self.applied != Some(self.prefs.theme) {
             theme::apply(ui.ctx(), &Tokens::of(self.prefs.theme));
             self.applied = Some(self.prefs.theme);
@@ -2095,6 +2150,7 @@ impl App {
             ui.ctx().request_repaint();
             return;
         }
+        let playing = crate::play::frame(self, ui.ctx());
         if self.ended {
             crate::reading::ended_view(self, ui);
             return;
@@ -2117,13 +2173,19 @@ impl App {
         if let Chrome::Report { tabs, .. } = chrome {
             crate::view_as::served_banner(self, ui);
             crate::view_as::banner(self, ui);
-            crate::reading::frame_toolbar(self, ui);
+            if !playing {
+                crate::reading::frame_toolbar(self, ui);
+            }
             if tabs && self.report_loaded() {
                 crate::reading::page_tabs(self, ui);
             }
             self.main_view(ui);
             crate::reading::said(self, ui);
-            crate::reading::exit_control(self, ui);
+            if playing {
+                crate::play::bar(self, ui);
+            } else {
+                crate::reading::exit_control(self, ui);
+            }
             self.dialogs(ui);
             return;
         }
@@ -2209,7 +2271,9 @@ impl App {
         let main = egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(t.canvas))
             .show(ui, |ui| {
-                if let Some(e) = self.error.clone() {
+                // (pages that turn by themselves say that the server is out of reach in their own bar)
+                let told = self.playing() && self.out_of_reach();
+                if let Some(e) = self.error.clone().filter(|_| !told) {
                     let l = self.lang;
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(10, 8))
@@ -2253,6 +2317,7 @@ impl App {
         crate::bulk_dialog::show(self, ui.ctx());
         crate::translations_dialog::show(self, ui.ctx());
         crate::value_styles_dialog::show(self, ui.ctx());
+        crate::macros_dialog::show(self, ui.ctx());
         crate::view_as::show(self, ui.ctx());
         crate::embed_tokens::show(self, ui.ctx());
         crate::relationships_dialog::show(self, ui.ctx());
@@ -2550,16 +2615,24 @@ impl App {
     }
 
     /// The interface in the language of `tag`, or in the system's when it is empty, kept in the
-    /// preferences. The text of the visuals follows in the window's own sessions; a server's
-    /// session keeps its language.
+    /// preferences. The text of the visuals follows in the window's own sessions, and in the page of a
+    /// server's reader ([`Shell::tell_language`]); a server's session keeps its language.
     pub fn set_language(&mut self, tag: &str) {
         self.prefs.language = tag.to_string();
         self.save_prefs();
-        self.ui_tag = if tag.is_empty() {
+        let tag = if tag.is_empty() {
             self.system_tag.clone()
         } else {
             tag.to_string()
         };
+        self.speak(&tag);
+    }
+
+    /// The interface and the text of the visuals in the language of `tag`, as [`App::set_language`]
+    /// without keeping it: an embedded report whose site gives it another.
+    pub fn speak(&mut self, tag: &str) {
+        self.ui_tag = tag.to_string();
+        let told = self.shell.tell_language.as_ref().map(|tell| tell(tag));
         self.lang = Lang::from_tag(&self.ui_tag);
         crate::parts::choose(self);
         self.tag = self.tag.saturating_add(1);
@@ -2578,10 +2651,12 @@ impl App {
             if let Some(o) = pending {
                 o.set_lang(&self.ui_tag);
             }
-            if origin.as_mut().is_some_and(|o| o.set_lang(&self.ui_tag))
-                && let Some(w) = worker
-            {
-                w.send(request(self.tag));
+            let own = origin.as_mut().is_some_and(|o| o.set_lang(&self.ui_tag));
+            match worker {
+                Some(w) if own => w.send(request(self.tag)),
+                // the server writes the words: the snapshot is asked again
+                Some(w) if told.is_some() => w.send(Request::Reload),
+                _ => {}
             }
         }
     }
@@ -2596,6 +2671,30 @@ impl App {
             self.prefs.theme = b;
             self.prefs.report_contrast = b == Brightness::HighContrast;
             self.save_prefs();
+        }
+    }
+
+    /// The logo's style, kept in the preferences.
+    pub fn set_logo(&mut self, logo: Logo) {
+        if self.prefs.logo != logo {
+            self.prefs.logo = logo;
+            self.save_prefs();
+        }
+    }
+
+    /// Puts the logo on the window and its icon (or the browser's tab) when it changed: the one
+    /// being tried in Options, else the one kept.
+    fn show_logo(&mut self, ctx: &egui::Context) {
+        let tried = self.cmd.options.as_ref().and_then(|d| d.logo);
+        let now = (tried.unwrap_or(self.prefs.logo), logo::window_px(ctx));
+        if self.applied_logo == Some(now) {
+            return;
+        }
+        self.applied_logo = Some(now);
+        logo::choose(ctx, now.0);
+        match &self.shell.set_icon {
+            Some(set) => set(now.0),
+            None => logo::set_window_icon(ctx, now.0, now.1),
         }
     }
 
@@ -3026,6 +3125,7 @@ impl App {
                             .color(t.text_dim),
                         );
                     }
+                    crate::macros_dialog::status(self, ui);
                     if let Some(s) = crate::canvas::status(self) {
                         ui.label(RichText::new(s).font(theme::font(12.0)).color(t.text));
                     }
@@ -3067,6 +3167,7 @@ impl App {
                             crate::keyboard::unsaid(ui.ctx(), r.id);
                         }
                     });
+                    crate::stop_ui::button(self, ui);
                     crate::last_state::status(self, ui);
                     if self.pages.as_ref().is_some_and(Pages::busy) || self.faces.pending() {
                         ui.spinner();
@@ -3178,6 +3279,16 @@ impl App {
             self.signing_out = Some(slot);
             self.status = l.t("Signing out…", "Déconnexion…").to_string();
         }
+    }
+
+    /// Whether the document's server is out of reach and asked again from time to time.
+    pub(crate) fn out_of_reach(&self) -> bool {
+        self.offline.on && self.offline.counts()
+    }
+
+    /// The seconds before it is asked again; `None` while it is.
+    pub(crate) fn asks_again_in(&mut self, now: f64) -> Option<u64> {
+        self.offline.left(now)
     }
 
     /// The connection pill of a server's document: live, offline (its source failed), with the
@@ -3865,14 +3976,16 @@ impl App {
                 });
             });
         } else {
-            let zoom = ((avail.x - 32.0).max(50.0) / pw)
-                .min((avail.y - 32.0).max(50.0) / ph)
+            // a page that turns by itself has the whole window
+            let edge = if self.playing() { 0.0 } else { 32.0 };
+            let zoom = ((avail.x - edge).max(50.0) / pw)
+                .min((avail.y - edge).max(50.0) / ph)
                 .clamp(0.05, 8.0);
             ui.vertical_centered(|ui| {
                 // Format › Canvas settings › Vertical alignment: Top puts the page at the top
                 let top = pv.get("vertical_alignment").and_then(Value::as_str) == Some("top");
                 let pad = if top {
-                    16.0
+                    edge / 2.0
                 } else {
                     ((avail.y - ph * zoom) / 2.0).max(0.0)
                 };
@@ -4001,12 +4114,33 @@ impl App {
             ));
         let gantt = self.gantt.clone();
         let scroll = self.scroll.clone();
-        let got = self
-            .pages
-            .as_mut()
-            .and_then(|p| p.get_at(loaded, key, pointer.as_ref(), &gantt, &scroll, &further));
+        let now = ui.input(|i| i.time);
+        let got = self.pages.as_mut().and_then(|p| {
+            p.now = now;
+            p.get_at(loaded, key, pointer.as_ref(), &gantt, &scroll, &further)
+        });
+        let whole = got.as_ref().is_some_and(|r| r.0 == key);
         if let Some(r) = got {
             self.shown = Some(r);
+        }
+        // a page being zoomed is drawn once it rests
+        if let Some(wait) = self.pages.as_ref().and_then(Pages::easing) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
+        if whole && self.playing() {
+            let next = crate::play::next_page(self).filter(|_| view == 0);
+            let now = (key.seq, page, key.scale_milli);
+            if crate::play::drawn(self, ui.ctx(), now, next)
+                && let Some(next) = next
+            {
+                let further = crate::visual_rows::ahead(self, next);
+                let then = Key { page: next, ..key }.with_pointer(None).with_rows(&further);
+                let asked = self.pages.as_mut();
+                if asked.is_some_and(|p| p.prepare(loaded, then, &gantt, &scroll, further)) {
+                    crate::play::asked_ahead(self, key.seq, next, key.scale_milli);
+                }
+            }
         }
         // a map asked for its details while it was drawn: the next frame fetches them
         if bicraft_parts::wanted() {
@@ -4022,16 +4156,18 @@ impl App {
         match r {
             Ok(img) => {
                 if self.texture.as_ref().map(|t| t.0) != Some(k) {
-                    let ci = egui::ColorImage::from_rgba_premultiplied(
-                        [img.width as usize, img.height as usize],
-                        &img.rgba,
-                    );
                     match &mut self.texture {
                         Some((tk, t)) => {
-                            t.set(ci, TextureOptions::LINEAR);
+                            let before = self.pages.as_ref().and_then(|p| p.picture(*tk));
+                            crate::pages::show_in(t, before.as_deref(), &img);
                             *tk = k;
                         }
                         None => {
+                            let ci = crate::pages::pixels_of(
+                                &img,
+                                [0, 0],
+                                [img.width as usize, img.height as usize],
+                            );
                             let t = ui.ctx().load_texture("bicraft-page", ci, TextureOptions::LINEAR);
                             self.texture = Some((k, t));
                         }
@@ -4119,6 +4255,11 @@ impl App {
             .hit_at(x, y)
             .filter(|h| h.visual != crate::focus::TABLE_VISUAL)
             .cloned()?;
+        self.click_hit(&hit, ctrl, screen)
+    }
+
+    /// [`App::click_report`] on the region `hit`, at screen point `screen`.
+    fn click_hit(&mut self, hit: &bicraft_render::hits::Hit, ctrl: bool, screen: Pos2) -> Option<Value> {
         match &hit.action {
             HitAction::Send { .. } => {
                 let a = hit.action_for(ctrl)?;
@@ -4132,6 +4273,8 @@ impl App {
                 self.interact(a.clone());
                 Some(a)
             }
+            // (the list of a visual of a page left since the press has nowhere to open)
+            HitAction::Popup(_) if crate::press::page_left(self) => None,
             HitAction::Popup(spec) => {
                 self.popup = Some(Popup::new(spec.clone(), screen));
                 None
@@ -4146,6 +4289,16 @@ impl App {
             }
             HitAction::None | HitAction::Menu(_) => {
                 self.popup = None;
+                // a mark of an event with a link opens it, as a button does
+                if let HitAction::Menu(m) = &hit.action
+                    && let Some(url) = crate::point_keys::event_link(m).filter(|u| !u.is_empty())
+                {
+                    let a = json!({"action": crate::point_keys::OPEN_LINK, "url": url});
+                    if !crate::rich::click_needs_ctrl(self, &a, ctrl) {
+                        self.interact(a.clone());
+                        return Some(a);
+                    }
+                }
                 None
             }
         }
@@ -4172,6 +4325,14 @@ impl App {
     }
 
     fn page_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, zoom: f32) {
+        if crate::play::unattended(self, ui.ctx()) {
+            self.pointer = None;
+            crate::keyboard::canvas_page(self, resp);
+            if !crate::mobile::drawn(self) {
+                crate::visual_focus::draw(self, ui, rect, zoom);
+            }
+            return;
+        }
         if self.shell.view_only {
             self.page_shown(ui, resp, rect, zoom);
             return;
@@ -4248,7 +4409,7 @@ impl App {
         {
             // a click outside the visual in spotlight ends it (and does nothing else)
             if let Some((_, lit)) = crate::focus::spotlight(self)
-                && self.hit_at_screen(pos).is_none_or(|h| h.visual != lit)
+                && crate::press::clicked_hit(self, pos).is_none_or(|h| h.visual != lit)
             {
                 crate::focus::end_spotlight(self);
                 return;
@@ -4259,8 +4420,9 @@ impl App {
             if crate::cell_select::click(self, pos, ctrl, shift) {
                 return;
             }
-            let (x, y) = ((pos.x - rect.min.x) / zoom, (pos.y - rect.min.y) / zoom);
-            self.click_report(x, y, ctrl, pos);
+            if let Some(hit) = crate::press::clicked_hit(self, pos) {
+                self.click_hit(&hit, ctrl, pos);
+            }
         }
     }
 

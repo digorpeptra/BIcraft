@@ -819,3 +819,37 @@ fn older_rows_are_said_until_the_refresh() {
     assert_eq!(state(&mut s), json!([]));
     assert_eq!(one(&mut open(&project)), (json!(4), "null".into()));
 }
+
+/// The rows a project takes along are made before it is saved as another one, where a cancellation still stops the
+/// save: they are those of the model as it is saved, with the data source version that a save adds. Made of another
+/// model, they would be made again once the save is done and nothing stops it.
+#[test]
+fn the_rows_made_before_a_save_as_are_those_it_takes_along() {
+    for format in ["pbip-tmdl", "pbip-tmsl"] {
+        let dir = TempDir::new("engine-kept-rows-ready");
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Shop"}));
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "A", "m": "#table(type table [N = Int64.Type], {{1}, {2}})"}),
+        );
+        run(&mut s, "file.save_as", json!({"path": dir.join("Shop.pbip")}));
+        run(&mut s, "model.refresh", json!({}));
+        // (as in a project of an earlier version, or of another program)
+        let model = s.model.as_mut().unwrap();
+        assert!(
+            model
+                .extra
+                .shift_remove("defaultPowerBIDataSourceVersion")
+                .is_some()
+        );
+        let rows = crate::kept_data::to_carry(&s).unwrap();
+        let ready = crate::kept_data::make_ready(&s, &rows, format == "pbip-tmdl");
+        let ready = ready.unwrap().unwrap();
+        let to = dir.join("other").join("Shop.pbip");
+        run(&mut s, "file.save_as", json!({"path": to, "format": format}));
+        assert!(ready.is_of(s.model.as_ref().unwrap()), "{format}");
+        assert_eq!(value(&mut open(&to), "SUM(A[N])"), json!(3), "{format}");
+    }
+}
