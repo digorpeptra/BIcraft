@@ -24,6 +24,7 @@
 //!
 //! The reference evaluator (no column store) keeps neither, and is what the tests compare with.
 
+use bicraft_env::seams::Seam;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
@@ -42,10 +43,10 @@ const MAX_DEPTH: usize = 64;
 
 /// Rows per distinct value of the condition's columns from which the condition is evaluated once
 /// per combination of them instead ([`Engine::filter_by_codes`]).
-const MANY_ROWS: usize = 64;
+const MANY_ROWS: Seam = Seam::new("once::MANY_ROWS", 64);
 
 /// Rows per task of [`select`].
-const CHUNK: usize = 1 << 16;
+const CHUNK: Seam = Seam::new("once::CHUNK", 1 << 16);
 
 /// A part's value.
 #[derive(Debug)]
@@ -324,8 +325,8 @@ impl Engine<'_, '_> {
                 }
                 let inner = Scope { env: &env, ..*s };
                 let v = self
-                    .for_rows(rows.tab.as_ref(), &b.value, &inner, |eng| {
-                        eng.scalar_bind(&b.value, &inner)
+                    .for_rows(rows.tab.as_ref(), &b.value, &inner, |eng, inner| {
+                        eng.scalar_bind(&b.value, inner)
                     })
                     .ok()?;
                 env.push((b.name.to_lowercase(), v));
@@ -383,8 +384,10 @@ impl Engine<'_, '_> {
             Some(Once::Running) | None => return Ok(None),
         }
         hit(0);
+        // (asked in the rows, which `ALLSELECTED` goes back to: [`Engine::each_with`])
         let tab = self.once.get(level).and_then(|p| p.tab.clone());
-        let r = self.for_rows(tab.as_ref(), e, s, |eng| eng.scalar(e, s));
+        let tab = tab.filter(|_| s.rc.is_empty());
+        let r = self.for_rows(tab.as_ref(), e, s, |eng, s| eng.scalar(e, s));
         if let Some(slot) = self.part_slot(level, i) {
             *slot = match &r {
                 Ok(v) => Once::Known(v.clone()),
@@ -394,6 +397,18 @@ impl Engine<'_, '_> {
         r.map(Some)
     }
 
+    /// The value of `e`, which reads no row ([`Engine::reads_no_row`]), evaluated once for all the rows of
+    /// an expression.
+    pub(super) fn once_for_all(&mut self, e: &Expr, s: &Scope) -> Result<V, Fail> {
+        if !matches!(
+            e,
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. }
+        ) {
+            hit(0);
+        }
+        self.value_once(e, s)
+    }
+
     /// Runs `f`, which evaluates `e` once for the rows `tab` of a condition: `ALLSELECTED` in it
     /// restores what they do ([`Engine::each_with`]).
     fn for_rows<R>(
@@ -401,16 +416,19 @@ impl Engine<'_, '_> {
         tab: Option<&Tab>,
         e: &Expr,
         s: &Scope,
-        f: impl FnOnce(&mut Self) -> Result<R, Fail>,
+        f: impl FnOnce(&mut Self, &Scope) -> Result<R, Fail>,
     ) -> Result<R, Fail> {
         let Some(tab) = tab.filter(|_| self.shadow && names_allselected(e, 0)) else {
-            return f(self);
+            return f(self, s);
         };
-        let shown = self.shadow_of(s.fc, tab)?;
-        let outer = std::mem::replace(&mut self.outer, shown);
-        let r = f(self);
-        self.outer = outer;
-        r
+        let fc = s.fc.going_back_to(self.shadow_of(s.fc, tab)?);
+        f(self, &Scope { fc: &fc, ..*s })
+    }
+
+    /// The parts of the running condition, told in `from`, are those met in `to`, the same filters; whether there are some.
+    pub(super) fn parts_under(&mut self, from: &FCtx, to: &FCtx) -> bool {
+        let running = self.once.last_mut().filter(|p| std::ptr::eq(p.fc, from));
+        running.map(|p| p.fc = std::ptr::from_ref(to)).is_some()
     }
 
     /// Whether `CALCULATE(given…)` has one value for the rows of the condition: its filter
@@ -690,7 +708,7 @@ impl Engine<'_, '_> {
         for c in cols {
             combos = combos.saturating_mul(self.col(c)?.values.len());
         }
-        if combos.saturating_mul(MANY_ROWS) < rows.len() {
+        if combos.saturating_mul(MANY_ROWS.get()) < rows.len() {
             return Ok(None);
         }
         let Some(kept) = self.rows_where(&cond, rows, None, s)? else {
@@ -916,7 +934,7 @@ impl Engine<'_, '_> {
                 .map(|x| cmp(self.lang, op, &V::of_cell(&x), v).ok())
                 .collect());
         }
-        // NaN equals every number: it has no place in the order
+        // NaN is in no order
         if not_a_number(v)
             || d.values
                 .cells()
@@ -946,7 +964,7 @@ impl Engine<'_, '_> {
             // with `v`, so do all
             let kind = |v: &V| match v {
                 V::Blank => 0u8,
-                V::Num(_) | V::Whole(_) | V::Cur(_) | V::Date(_) => 1,
+                V::Num(_) | V::Whole(_) | V::Cur(_) | V::Large(_) | V::Date(_) => 1,
                 V::Text(_) => 2,
                 V::Bool(_) => 3,
             };
@@ -954,7 +972,12 @@ impl Engine<'_, '_> {
                 return Ok(None);
             }
             let lang = self.lang;
-            let order = |code: &u32| compare_vals(lang, &of(code), v).unwrap_or(Ordering::Equal);
+            let order = |code: &u32| {
+                compare_vals(lang, &of(code), v)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(Ordering::Equal)
+            };
             let from = rest.partition_point(|code| order(code) == Ordering::Less);
             let to = rest.partition_point(|code| order(code) != Ordering::Greater);
             let part = |a: usize, b: usize| rest.get(a..b).unwrap_or_default();
@@ -979,10 +1002,10 @@ impl Engine<'_, '_> {
 
 /// `keep(i)` for each of `0..n`, on the worker pool for many.
 fn select(n: usize, keep: impl Fn(usize) -> bool + Sync) -> Option<Vec<bool>> {
-    let tasks = n.div_ceil(CHUNK);
+    let tasks = n.div_ceil(CHUNK.get());
     let chunk = |k: usize| -> Vec<bool> {
-        let lo = k.saturating_mul(CHUNK);
-        (lo..lo.saturating_add(CHUNK).min(n)).map(&keep).collect()
+        let lo = k.saturating_mul(CHUNK.get());
+        (lo..lo.saturating_add(CHUNK.get()).min(n)).map(&keep).collect()
     };
     if tasks <= 1 {
         return Some(chunk(0));

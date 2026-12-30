@@ -13,6 +13,8 @@
 //! adapted to `data::m` values.
 
 use crate::m::described::Meta;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
@@ -24,7 +26,9 @@ use crate::m::eval::{
     Interp, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_SECOND, values_equal,
 };
 use crate::m::lib::table::missing_mode;
-use crate::m::value::{Kind, MType, Native, Record, Res, Value, expr_err, fatal};
+use crate::m::value::{
+    Kind, MType, Native, Record, Res, Value, expr_err, fatal, missing_column, missing_field,
+};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Number.BitwiseAnd", 2, 2, bitwise_and),
@@ -39,7 +43,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Binary.Split", 2, 2, binary_split),
     b("Binary.ApproximateLength", 1, 1, approximate_length),
     b("Json.FromValue", 1, 2, json_from_value),
-    b("Value.Type", 1, 1, value_type),
+    b("Value.Type", 1, 1, value_type).with(Meta::Given),
     b("Value.ReplaceMetadata", 2, 2, replace_metadata).with(Meta::Whole),
     b("Value.NullableEquals", 2, 3, nullable_equals),
     b("Type.Is", 2, 2, type_is),
@@ -393,12 +397,18 @@ fn xml_duration(t: i64) -> String {
 
 /// `Value.Type`: a table's own type (its columns), else the primitive type of the value.
 fn value_type(_: &mut Interp, a: &[Value]) -> Res<Value> {
+    if let Some(t) = arg(a, 0).given_type() {
+        return Ok(Value::type_part(t.clone()));
+    }
     let v = arg(a, 0).clone().check()?;
     Ok(Value::ty(match &v {
         Value::Table(t) => t.ty(),
         Value::Type(_) => MType::prim(Kind::Type),
         Value::Function(f) => super::types::function_type(f),
-        Value::Record(r) => super::types::record_type(r),
+        Value::Record(r) => match &r.ty {
+            Some(t) => (**t).clone(),
+            None => super::types::record_type(r),
+        },
         other => MType::prim(other.kind()),
     }))
 }
@@ -450,10 +460,10 @@ fn type_table_column(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let name = text(arg(a, 1))?;
     match (&t.kind, &t.fields) {
         (Kind::Table, Some(cols)) => match cols.iter().find(|(n, _)| &**n == name) {
-            Some((_, ty)) => Ok(Value::ty(ty.clone())),
-            None => expr_err(format!("The column '{name}' of the table wasn't found.")),
+            Some((_, ty)) => Ok(Value::type_part(ty.clone())),
+            None => missing_column(name),
         },
-        (Kind::Table, None) => expr_err(format!("The column '{name}' of the table wasn't found.")),
+        (Kind::Table, None) => missing_column(name),
         _ => conv_err(arg(a, 0), "table type"),
     }
 }
@@ -472,7 +482,7 @@ fn reorder_fields(_: &mut Interp, a: &[Value]) -> Res<Value> {
                 continue;
             }
             if mode != 2.0 {
-                return expr_err(format!("The field '{n}' of the record wasn't found."));
+                return missing_field(&n, &arg(a, 0).unwoven());
             }
             if !pairs.iter().any(|(p, _)| *p == n) {
                 pairs.push((n.clone(), Value::Null));
@@ -518,13 +528,17 @@ pub(crate) fn opt_bool(v: &Value) -> Res<bool> {
 #[derive(Debug, Clone)]
 pub(crate) enum CharTest {
     Chars(Vec<char>),
-    Func(Value),
+    /// The function, and what it said of the characters it was asked.
+    Func(Value, Rc<RefCell<HashMap<char, bool>>>),
 }
+
+/// Most characters whose test is kept.
+const MAX_TESTED: usize = 4_096;
 
 impl CharTest {
     fn from_arg(v: &Value) -> Res<CharTest> {
         match v {
-            Value::Function(_) => Ok(CharTest::Func(v.clone())),
+            Value::Function(_) => Ok(CharTest::Func(v.clone(), Rc::default())),
             Value::List(_) => {
                 let mut chars = Vec::new();
                 for item in items(v)? {
@@ -546,10 +560,22 @@ impl CharTest {
     fn test(&self, interp: &mut Interp, c: char) -> Res<bool> {
         match self {
             CharTest::Chars(chars) => Ok(chars.contains(&c)),
-            CharTest::Func(f) => match interp.call(f, vec![Value::text(c.to_string())])? {
-                Value::Logical(b) => Ok(b),
-                other => conv_err(&other, "Logical"),
-            },
+            CharTest::Func(f, tested) => {
+                let known = tested.borrow().get(&c).copied();
+                if let Some(b) = known {
+                    return Ok(b);
+                }
+                match interp.call(f, vec![Value::text(c.to_string())])? {
+                    Value::Logical(b) => {
+                        let mut tested = tested.borrow_mut();
+                        if tested.len() < MAX_TESTED {
+                            tested.insert(c, b);
+                        }
+                        Ok(b)
+                    }
+                    other => conv_err(&other, "Logical"),
+                }
+            }
         }
     }
 }

@@ -1,10 +1,13 @@
 //! Values → data ids: hash dictionaries and value-encoding parameters.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
+use super::dictionary::on_threads;
 use super::{EncodeOptions, EncodingRequest, ValueParams};
-use crate::coded::CodedColumn;
-use crate::column::{CellValue, EncodingKind, LogicalType, StorageType};
+use crate::TextPool;
+use crate::coded::{CellRef, CodedColumn};
+use crate::column::{EncodingKind, LogicalType, StorageType};
 use crate::idf::{FIRST_DATA_ID, NULL_DATA_ID};
 use crate::{Error, FileKind};
 
@@ -13,6 +16,8 @@ pub(super) enum Entries<'a> {
     Long(Vec<i64>),
     Real(Vec<f64>),
     Text(Vec<&'a str>),
+    /// Texts left where the column has them.
+    Pool(&'a TextPool),
 }
 
 /// A column after id assignment.
@@ -39,6 +44,9 @@ enum Physical<'a> {
     Text(&'a str),
 }
 
+/// Values a thread goes through at once.
+const BLOCK: usize = if cfg!(test) { 1 << 8 } else { 1 << 16 };
+
 /// Largest dictionary: ids must stay below `u32::MAX`.
 const MAX_DICTIONARY: usize = (u32::MAX - FIRST_DATA_ID) as usize;
 
@@ -58,23 +66,23 @@ fn unsupported(message: String) -> Error {
     }
 }
 
-fn physical(v: &CellValue, logical: LogicalType, row: usize) -> Result<Physical<'_>, Error> {
+fn physical(v: CellRef<'_>, logical: LogicalType, row: usize) -> Result<Physical<'_>, Error> {
     Ok(match (logical, v) {
-        (_, CellValue::Null) => Physical::Null,
-        (LogicalType::String, CellValue::Text(s)) if s.contains('\0') => {
+        (_, CellRef::Null) => Physical::Null,
+        (LogicalType::String, CellRef::Text(s)) if s.contains('\0') => {
             // Uncompressed pages terminate strings with U+0000, so it cannot be stored.
             return Err(unsupported(format!("U+0000 inside the string at row {row}")));
         }
-        (LogicalType::String, CellValue::Text(s)) => Physical::Text(s),
-        (LogicalType::Int64, CellValue::Int(n)) => Physical::Long(*n),
-        (LogicalType::Decimal, CellValue::Decimal(n)) => Physical::Long(*n),
-        (LogicalType::Boolean, CellValue::Bool(b)) => Physical::Long(i64::from(*b)),
-        (LogicalType::Boolean, CellValue::Int(n @ (0 | 1))) => Physical::Long(*n),
-        (LogicalType::Double, CellValue::Real(r)) | (LogicalType::DateTime, CellValue::DateTime(r)) => {
-            Physical::Real(*r)
+        (LogicalType::String, CellRef::Text(s)) => Physical::Text(s),
+        (LogicalType::Int64, CellRef::Int(n)) => Physical::Long(n),
+        (LogicalType::Decimal, CellRef::Decimal(n)) => Physical::Long(n),
+        (LogicalType::Boolean, CellRef::Bool(b)) => Physical::Long(i64::from(b)),
+        (LogicalType::Boolean, CellRef::Int(n @ (0 | 1))) => Physical::Long(n),
+        (LogicalType::Double, CellRef::Real(r)) | (LogicalType::DateTime, CellRef::DateTime(r)) => {
+            Physical::Real(r)
         }
-        (LogicalType::Double, CellValue::Int(n)) => Physical::Real(*n as f64),
-        (LogicalType::DateTime, CellValue::Real(r)) => Physical::Real(*r),
+        (LogicalType::Double, CellRef::Int(n)) => Physical::Real(n as f64),
+        (LogicalType::DateTime, CellRef::Real(r)) => Physical::Real(r),
         (l, v) => {
             return Err(unsupported(format!(
                 "value {} at row {row} in a {l:?} column",
@@ -88,7 +96,7 @@ fn physical(v: &CellValue, logical: LogicalType, row: usize) -> Result<Physical<
 fn physical_of<'a>(
     col: &CodedColumn,
     code: usize,
-    v: &'a CellValue,
+    v: CellRef<'a>,
     logical: LogicalType,
 ) -> Result<Physical<'a>, Error> {
     physical(v, logical, 0).or_else(|_| {
@@ -102,34 +110,39 @@ fn physical_of<'a>(
 
 /// The distinct non-blank ids among `ids`, ascending.
 fn sorted_distinct(ids: &[u32]) -> Vec<u32> {
-    let mut sorted: Vec<u32> = ids.iter().copied().filter(|&i| i != NULL_DATA_ID).collect();
-    crate::system::sorting::sort_on_threads(&mut sorted);
+    // (room for all at once: grown as it fills, it would be held twice)
+    let mut sorted: Vec<u32> = Vec::with_capacity(ids.len());
+    sorted.extend(ids.iter().copied().filter(|&i| i != NULL_DATA_ID));
+    if !sorted.is_sorted() {
+        crate::system::sorting::sort_on_threads(&mut sorted);
+    }
     sorted.dedup();
     sorted
 }
 
-fn variant_name(v: &CellValue) -> &'static str {
+fn variant_name(v: CellRef<'_>) -> &'static str {
     match v {
-        CellValue::Null => "Null",
-        CellValue::Int(_) => "Int",
-        CellValue::Real(_) => "Real",
-        CellValue::Text(_) => "Text",
-        CellValue::Bool(_) => "Bool",
-        CellValue::DateTime(_) => "DateTime",
-        CellValue::Decimal(_) => "Decimal",
+        CellRef::Null => "Null",
+        CellRef::Int(_) => "Int",
+        CellRef::Real(_) => "Real",
+        CellRef::Text(_) => "Text",
+        CellRef::Bool(_) => "Bool",
+        CellRef::DateTime(_) => "DateTime",
+        CellRef::Decimal(_) => "Decimal",
     }
 }
 
 /// Assigns data ids according to the options.
 pub(super) fn assign<'a>(
     values: &'a CodedColumn,
+    texts: Option<&'a TextPool>,
     logical: LogicalType,
     options: &'a EncodeOptions,
 ) -> Result<Assigned<'a>, Error> {
     let storage = storage_of(logical)?;
     let numeric_long = matches!(logical, LogicalType::Int64 | LogicalType::Decimal);
     match options.encoding {
-        EncodingRequest::Hash => hash(values, logical, storage, options),
+        EncodingRequest::Hash => hash(values, texts, logical, storage, options),
         EncodingRequest::Value { params } => {
             let assigned = if logical == LogicalType::Double {
                 value_real(values, logical, params)?
@@ -165,7 +178,7 @@ pub(super) fn assign<'a>(
             {
                 return Ok(a);
             }
-            hash(values, logical, storage, options)
+            hash(values, texts, logical, storage, options)
         }
     }
 }
@@ -230,12 +243,13 @@ impl<'a> HashBuilder<'a> {
 
 fn hash<'a>(
     values: &'a CodedColumn,
+    texts: Option<&'a TextPool>,
     logical: LogicalType,
     storage: StorageType,
     options: &'a EncodeOptions,
 ) -> Result<Assigned<'a>, Error> {
     if options.dictionary_seed.is_empty()
-        && let Some(assigned) = hash_as_coded(values, logical, storage)?
+        && let Some(assigned) = hash_as_coded(values, texts, logical, storage)?
     {
         return Ok(assigned);
     }
@@ -246,11 +260,11 @@ fn hash<'a>(
         texts: Vec::new(),
     };
     for (row, v) in options.dictionary_seed.iter().enumerate() {
-        b.add(physical(v, logical, row)?)?;
+        b.add(physical(v.into(), logical, row)?)?;
     }
     // Distinct values in first-occurrence order get the ids the rows would give them in order.
-    let mut by_code: Vec<u32> = Vec::with_capacity(values.distinct().len());
-    for (code, v) in values.distinct().iter().enumerate() {
+    let mut by_code: Vec<u32> = Vec::with_capacity(values.distinct_len());
+    for (code, v) in values.values().enumerate() {
         by_code.push(b.add(physical_of(values, code, v, logical)?)?);
     }
     // ids used by the rows (every distinct value but the blank occurs in a row)
@@ -279,26 +293,48 @@ fn hashed(by_code: Vec<u32>, storage: StorageType, distinct: u64, dictionary: En
 /// [`hash`] of a column whose distinct values are stored as distinct ones: the ids follow the codes,
 /// no value is looked up. `None` for values of two kinds (a truth value and the number it is stored
 /// as), a −0 or a NaN, which another value may be stored as, and more values than a dictionary holds.
-fn hash_as_coded(
-    values: &CodedColumn,
+fn hash_as_coded<'a>(
+    values: &'a CodedColumn,
+    texts: Option<&'a TextPool>,
     logical: LogicalType,
     storage: StorageType,
-) -> Result<Option<Assigned<'_>>, Error> {
-    let Some((_, distinct)) = values.distinct().split_first() else {
+) -> Result<Option<Assigned<'a>>, Error> {
+    if let Some(pool) = texts
+        && logical == LogicalType::String
+        && pool.len() <= MAX_DICTIONARY
+    {
+        // (one that is stored as it is has no such character)
+        let ended = |text: &str| text.contains('\0');
+        if pool.is_odd()
+            && let Some(place) = pool.iter().position(ended)
+        {
+            physical_of(values, place.saturating_add(1), CellRef::Text("\0"), logical)?;
+        }
+        let count = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+        return Ok(Some(hashed(
+            following_ids(count),
+            storage,
+            u64::from(count),
+            Entries::Pool(pool),
+        )));
+    }
+    let Some(distinct) = values.distinct_len().checked_sub(1) else {
         return Ok(None);
     };
-    let kind = distinct.first().map(std::mem::discriminant);
-    if distinct.len() > MAX_DICTIONARY || distinct.iter().any(|v| Some(std::mem::discriminant(v)) != kind) {
+    let first = values.value(1);
+    let alike = |v| first.is_some_and(|first| std::mem::discriminant(&first) == std::mem::discriminant(&v));
+    let of_one = || values.numbers().is_some() || values.values().skip(1).all(alike);
+    if distinct > MAX_DICTIONARY || !of_one() {
         return Ok(None);
     }
     let (mut longs, mut reals, mut texts) = (Vec::new(), Vec::new(), Vec::new());
     match storage {
-        StorageType::String => texts.reserve_exact(distinct.len()),
-        StorageType::Real => reals.reserve_exact(distinct.len()),
-        _ => longs.reserve_exact(distinct.len()),
+        StorageType::String => texts.reserve_exact(distinct),
+        StorageType::Real => reals.reserve_exact(distinct),
+        _ => longs.reserve_exact(distinct),
     }
-    for (i, v) in distinct.iter().enumerate() {
-        match physical_of(values, i.saturating_add(1), v, logical)? {
+    for (code, v) in values.values().enumerate().skip(1) {
+        match physical_of(values, code, v, logical)? {
             Physical::Long(n) => longs.push(n),
             Physical::Real(r) if r.is_nan() || (r == 0.0 && r.is_sign_negative()) => return Ok(None),
             Physical::Real(r) => reals.push(r),
@@ -306,15 +342,24 @@ fn hash_as_coded(
             Physical::Null => return Ok(None),
         }
     }
-    let count = u32::try_from(distinct.len()).unwrap_or(u32::MAX);
-    let ids = (FIRST_DATA_ID..=u32::MAX).take(count as usize);
-    let by_code = std::iter::once(NULL_DATA_ID).chain(ids).collect();
+    let count = u32::try_from(distinct).unwrap_or(u32::MAX);
     let dictionary = match storage {
         StorageType::String => Entries::Text(texts),
         StorageType::Real => Entries::Real(reals),
         _ => Entries::Long(longs),
     };
-    Ok(Some(hashed(by_code, storage, u64::from(count), dictionary)))
+    Ok(Some(hashed(
+        following_ids(count),
+        storage,
+        u64::from(count),
+        dictionary,
+    )))
+}
+
+/// The data id of each code of a column of `count` values whose ids follow the codes.
+fn following_ids(count: u32) -> Vec<u32> {
+    let ids = (FIRST_DATA_ID..=u32::MAX).take(count as usize);
+    std::iter::once(NULL_DATA_ID).chain(ids).collect()
 }
 
 /// Value encoding; `Ok(None)` when the ids would not fit in 32 bits.
@@ -323,19 +368,31 @@ fn value(
     logical: LogicalType,
     params: Option<ValueParams>,
 ) -> Result<Option<Assigned<'static>>, Error> {
-    let col = values;
-    let mut longs: Vec<Option<i64>> = Vec::with_capacity(col.distinct().len());
-    for (code, v) in col.distinct().iter().enumerate() {
-        longs.push(match physical_of(col, code, v, logical)? {
-            Physical::Long(n) => Some(n),
-            _ => None,
-        });
-    }
+    let count = values.distinct_len();
+    let blocks = count.div_ceil(BLOCK);
+    // (each value is read where it is, by blocks on several threads, not held beside: `None` for the blank)
+    let longs = |b: usize| {
+        let from = b.saturating_mul(BLOCK);
+        (from..from.saturating_add(BLOCK).min(count)).map(|code| {
+            let v = u32::try_from(code).ok().and_then(|c| values.value(c));
+            Ok::<_, Error>(
+                match physical_of(values, code, v.unwrap_or(CellRef::Null), logical)? {
+                    Physical::Long(n) => Some(n),
+                    _ => None,
+                },
+            )
+        })
+    };
     let (divisor, base_id, magnitude) = match params {
         Some(p) => {
             let divisor = divisor_of(p.magnitude)?;
-            for n in longs.iter().flatten() {
-                if n % divisor != 0 {
+            let whole = on_threads(blocks, |b| {
+                longs(b).try_fold(true, |all, n| {
+                    Ok::<_, Error>(all && n?.is_none_or(|n| n % divisor == 0))
+                })
+            });
+            for whole in whole {
+                if !whole? {
                     return Err(unsupported(format!(
                         "a value is not a multiple of 1/Magnitude ({divisor})"
                     )));
@@ -344,34 +401,58 @@ fn value(
             (divisor, p.base_id, p.magnitude)
         }
         None => {
-            let divisor = common_power_of_ten(longs.iter().flatten().copied());
-            let min = longs.iter().flatten().map(|n| n / divisor).min().unwrap_or(0);
+            let met = on_threads(blocks, |b| {
+                let (mut least, mut power) = (None, None);
+                for n in longs(b) {
+                    let Some(n) = n? else { continue };
+                    least = Some(least.map_or(n, |l: i64| l.min(n)));
+                    power = power_of_ten(n, power);
+                }
+                Ok::<_, Error>((least, power))
+            });
+            let (mut least, mut power) = (None::<i64>, None::<u32>);
+            for met in met {
+                let (n, p) = met?;
+                least = least.into_iter().chain(n).min();
+                power = power.into_iter().chain(p).min();
+            }
+            let divisor = power.map_or(1, |k| 10i64.pow(k));
+            // (a division that drops the rest keeps the order)
+            let min = least.map_or(0, |n| n / divisor);
             let Some(base) = min.checked_sub(i64::from(FIRST_DATA_ID)) else {
                 return Ok(None);
             };
             (divisor, base, 1.0 / divisor as f64)
         }
     };
-    let mut ids = Vec::with_capacity(longs.len());
-    for n in &longs {
-        let id = match n {
-            None => NULL_DATA_ID,
-            Some(n) => {
-                let id = (n / divisor)
-                    .checked_sub(base_id)
-                    .and_then(|i| u32::try_from(i).ok());
-                match id {
-                    Some(id) if (FIRST_DATA_ID..u32::MAX).contains(&id) => id,
-                    _ if params.is_none() => return Ok(None),
-                    _ => {
-                        return Err(Error::LimitExceeded(
-                            "a value maps outside the data-id range with the given BaseId".into(),
-                        ));
-                    }
-                }
+    let mut ids = vec![NULL_DATA_ID; count];
+    let places: Vec<_> = ids.chunks_mut(BLOCK).map(|i| Mutex::new(Some(i))).collect();
+    let fit = on_threads(places.len(), |b| {
+        let here = places.get(b).and_then(|p| p.lock().ok()?.take());
+        let here = here.ok_or_else(|| Error::LimitExceeded("a value was not given its id".into()))?;
+        for (n, place) in longs(b).zip(here) {
+            let Some(n) = n? else { continue };
+            let id = (n / divisor)
+                .checked_sub(base_id)
+                .and_then(|i| u32::try_from(i).ok());
+            match id {
+                Some(id) if (FIRST_DATA_ID..u32::MAX).contains(&id) => *place = id,
+                _ => return Ok(false),
             }
-        };
-        ids.push(id);
+        }
+        Ok::<_, Error>(true)
+    });
+    drop(places);
+    for fit in fit {
+        match (fit?, params) {
+            (true, _) => {}
+            (false, None) => return Ok(None),
+            (false, Some(_)) => {
+                return Err(Error::LimitExceeded(
+                    "a value maps outside the data-id range with the given BaseId".into(),
+                ));
+            }
+        }
     }
     let sorted = sorted_distinct(ids.get(1..).unwrap_or_default());
     Ok(Some(Assigned {
@@ -404,8 +485,8 @@ fn value_real(
     params: Option<ValueParams>,
 ) -> Result<Option<Assigned<'static>>, Error> {
     let col = values;
-    let mut reals: Vec<Option<f64>> = Vec::with_capacity(col.distinct().len());
-    for (code, v) in col.distinct().iter().enumerate() {
+    let mut reals: Vec<Option<f64>> = Vec::with_capacity(col.distinct_len());
+    for (code, v) in col.values().enumerate() {
         reals.push(match physical_of(col, code, v, logical)? {
             Physical::Real(r) => Some(r),
             _ => None,
@@ -511,28 +592,23 @@ fn divisor_of(magnitude: f64) -> Result<i64, Error> {
     Ok(m as i64)
 }
 
-/// Largest `10^k` dividing every value (1 when all are zero or there are none).
-fn common_power_of_ten(values: impl Iterator<Item = i64>) -> i64 {
-    let mut k = 18u32;
-    let mut any_nonzero = false;
-    for n in values {
-        if n == 0 {
-            continue;
-        }
-        any_nonzero = true;
-        while k > 0 && n % 10i64.pow(k) != 0 {
-            k -= 1;
-        }
-        if k == 0 {
-            break;
-        }
+/// The largest `k`, no more than that `of` the values before, for which `10^k` divides `n`; zero, which all of them divide,
+/// changes nothing.
+fn power_of_ten(n: i64, of: Option<u32>) -> Option<u32> {
+    if n == 0 {
+        return of;
     }
-    if any_nonzero { 10i64.pow(k) } else { 1 }
+    let mut k = of.unwrap_or(18);
+    while k > 0 && n % 10i64.pow(k) != 0 {
+        k -= 1;
+    }
+    Some(k)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CellValue;
 
     fn coded(v: &[CellValue]) -> CodedColumn {
         CodedColumn::from_slice(v).unwrap()
@@ -590,6 +666,40 @@ mod tests {
             let encode = |seed| super::super::encode_coded(&column, logical, &options(seed));
             assert_eq!(encode(Vec::new()), encode(vec![Null]), "{values:?}");
         }
+    }
+
+    fn common_power_of_ten(values: impl Iterator<Item = i64>) -> i64 {
+        let power = values.fold(None, |of, n| power_of_ten(n, of));
+        power.map_or(1, |k| 10i64.pow(k))
+    }
+
+    /// Values read by blocks, on several threads, have the ids and the base of the same ones read in turn.
+    #[test]
+    fn blocks_of_values_have_the_ids_of_all() {
+        let mut values: Vec<CellValue> = (0..3 * BLOCK as i64 + 11)
+            .map(|i| CellValue::Int((i * 7919 % 1_000_003) * 1000 - 40_000))
+            .collect();
+        values.insert(5, CellValue::Null);
+        // (what divides those of the last block does not divide all)
+        values.insert(20, CellValue::Int(-90_100));
+        let column = coded(&values);
+        let a = value(&column, LogicalType::Int64, None).unwrap().unwrap();
+        assert_eq!((a.base_id, a.magnitude), (-901 - 3, 0.01));
+        for (code, id) in a.by_code.iter().enumerate() {
+            match column.value(code as u32).map(CellValue::from) {
+                Some(CellValue::Int(n)) => assert_eq!((i64::from(*id) + a.base_id) * 100, n),
+                _ => assert_eq!(*id, NULL_DATA_ID),
+            }
+        }
+        // one that fits no id, whatever its block; one that is no whole number
+        values.push(CellValue::Int(i64::MAX));
+        assert!(
+            value(&coded(&values), LogicalType::Int64, None)
+                .unwrap()
+                .is_none()
+        );
+        values.push(CellValue::Real(0.5));
+        assert!(value(&coded(&values), LogicalType::Int64, None).is_err());
     }
 
     #[test]

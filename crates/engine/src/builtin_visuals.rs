@@ -11,6 +11,7 @@ use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use bicraft_report::{Report, Visual};
+use bicraft_scan::pool::Once as _;
 use bicraft_visuals::{DataRole, RoleKind, VisualType};
 use serde_json::{Value, json};
 
@@ -63,7 +64,7 @@ pub(crate) fn icon_png(guid: &str) -> Result<Vec<u8>, String> {
         crate::visual_project::marks_png(&marks, ICON_SIDE)
     };
     match ICONS.get(i) {
-        Some(cell) => cell.get_or_init(draw).clone(),
+        Some(cell) => cell.once(draw).clone(),
         None => draw(),
     }
 }
@@ -194,7 +195,7 @@ pub(crate) fn build_once(
     display_name: &str,
     project: fn() -> Result<Project, String>,
 ) -> Result<&'static Built, String> {
-    cell.get_or_init(|| {
+    cell.once(|| {
         let p = project()?;
         let out = crate::visual_project::build(&p)?;
         let files = crate::visual_project::package_files(&p, &out.js)?;

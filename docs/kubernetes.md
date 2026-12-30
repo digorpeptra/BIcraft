@@ -77,7 +77,7 @@ helm install sales deploy/helm/bicraft -n bi \
   --set workspace.id=sales \
   --set auth.apiTokens.existingSecret=bicraft-tokens \
   --set 'auth.grants={token:agent=sales}' \
-  --set model.memoryLimitMiB=6080 --set model.cpu=4 \
+  --set model.memoryLimitMiB=5280 --set model.cpu=4 \
   --set persistence.size=50Gi --set spill.sizeLimit=20Gi
 
 # 3. a model into the workspace, then MCP
@@ -105,7 +105,7 @@ server. Through `kubectl port-forward`, send one of those names as `Host`, or ad
 | `workspace.root` | `/srv/bicraft` | `--root`; the volume is mounted at `<root>/<id>` |
 | `persistence.existingClaim`, `storageClass`, `accessModes`, `size`, `annotations` | none, default class, `[ReadWriteOnce]`, `20Gi` | the workspace volume |
 | `persistence.keep` | `true` | `helm.sh/resource-policy: keep`: the volume outlives the release |
-| `model.memoryLimitMiB` | `1984` | `BICRAFT_MEMORY_LIMIT`; **pod memory limit = this + 64 MiB**; 0 = the server takes three quarters of the pod's memory (a server always has a limit, docs/server-mode.md "Caps") |
+| `model.memoryLimitMiB` | `1152` | `BICRAFT_MEMORY_LIMIT`; **pod memory limit = this, half of it and 256 MiB**; 0 = the server takes two thirds of the pod's memory but for 256 MiB (a server always has a limit, docs/server-mode.md "Caps") |
 | `model.memoryBudgetMiB` | `0` | `BICRAFT_MEMORY_BUDGET`; 0 = half of the limit |
 | `model.memoryRequestMiB` | `0` | 0 = the pod limit (Guaranteed QoS with a matching CPU request) |
 | `model.cpu` | `2` | CPU limit in whole cores |
@@ -194,11 +194,11 @@ schema, "Milestone 2") and `docs/beyond-ram.md`:
 
 | Fact rows | `file.open` | Peak working set | Suggested `memoryLimitMiB` | Pod limit | `cpu` |
 |---|---|---|---|---|---|
-| 1 M | 28 ms | 0.11 GB | 448 | 512 Mi | 1 |
-| 10 M | 68 ms | 0.84 GB | 1984 | 2 Gi | 2 |
-| 100 M | 0.44 s | 5.40 GB (6.90 GB with aggregations) | 6080 (aggregations off) or 8128 | 6 Gi or 8 Gi | 4–8 |
+| 1 M | 28 ms | 0.11 GB | 320 | 736 Mi | 1 |
+| 10 M | 68 ms | 0.84 GB | 1152 | 1984 Mi | 2 |
+| 100 M | 0.44 s | 5.40 GB (6.90 GB with aggregations) | 5280 (aggregations off) or 8128 | 8176 Mi or 12448 Mi | 4–8 |
 
-- **Pod memory limit = `BICRAFT_MEMORY_LIMIT` + 64 MiB** (lot 5's measured base margin); the chart
+- **Pod memory limit = `BICRAFT_MEMORY_LIMIT`, half of it and 256 MiB** ([measured with 1 to 16 askers](beyond-ram.md#what-a-server-holds-beyond-its-limit)); the chart
   computes it. Under a limit there is always a budget (half of the limit unless
   `memoryBudgetMiB`); beyond it decoded columns are evicted and the decompressed backup goes to
   `/tmp`, so a smaller limit trades speed for memory rather than failing (`docs/beyond-ram.md`).
@@ -266,7 +266,7 @@ client requests.
 ## Plain manifests
 
 For clusters without Helm, `deploy/manifests/` holds the same objects for workspace `main` in
-namespace `bicraft` (2 GiB pod: `BICRAFT_MEMORY_LIMIT=1984M`, 2 CPUs):
+namespace `bicraft` (1984 MiB pod: `BICRAFT_MEMORY_LIMIT=1152M`, 2 CPUs):
 
 ```sh
 kubectl create namespace bicraft
@@ -275,7 +275,7 @@ kubectl apply -k deploy/manifests          # namespace, PVC, Deployment, Service
 # optional: edit and apply deploy/manifests/ingress.yaml; with the Prometheus Operator, servicemonitor.yaml
 ```
 
-To change the size, keep the rules together: memory limit = `BICRAFT_MEMORY_LIMIT` + 64 MiB,
+To change the size, keep the rules together: memory limit = `BICRAFT_MEMORY_LIMIT`, half of it and 256 MiB,
 `BICRAFT_SCAN_THREADS` = the CPU limit, `terminationGracePeriodSeconds` > `--shutdown-grace`.
 `cargo xtask deploy check` enforces them.
 
@@ -490,7 +490,7 @@ controller applies (server-side apply, field manager `bicraft-controller`):
 
 | Object | Name | Notes |
 |---|---|---|
-| `Deployment` | `bws-<id>` | 1 replica when awake, 0 when idle or suspended; Recreate; the stage-1 pod (UID 65532, read-only root, no capabilities, seccomp, disk-backed `/tmp`, probes, memory limit = class `memoryLimitMiB` + 64 MiB, `BICRAFT_SCAN_THREADS` = class CPU) |
+| `Deployment` | `bws-<id>` | 1 replica when awake, 0 when idle or suspended; Recreate; the stage-1 pod (UID 65532, read-only root, no capabilities, seccomp, disk-backed `/tmp`, probes, memory limit = class `memoryLimitMiB`, half of it and 256 MiB, `BICRAFT_SCAN_THREADS` = class CPU) |
 | `Service` | `bws-<id>` | ClusterIP, port 7878 |
 | `NetworkPolicy` | `bws-<id>` | ingress from the controller's pods only; egress DNS plus the workspace's egress profiles |
 | `PersistentVolumeClaim` | `bws-<id>-data` | `ReadWriteOnce`, mounted at `/srv/bicraft/<id>` |
@@ -663,7 +663,7 @@ with the first and set `crd.install=false` on the others, all with the same `crd
 | `network.proxy.*` | | as in the `bicraft` chart, without `resolves` (`workspaces.pod.extraArgs` takes `--proxy-resolves`); the controller and the workspace pods go through it, the Kubernetes API is reached directly |
 | `network.ca.configMapName` or `secretName`, `key` | `""`, `ca.crt` | `BICRAFT_CA_FILE`: the organization's own authorities (PEM), for the controller's own requests; not given to the workspace pods |
 | `auth.*` | | as in the `bicraft` chart: tokens, OIDC, trusted proxy (with `certHeader`), `requireBoundTokens` (needs `oidc.issuers` and `trustedProxy.cidrs`: the gateway has no TLS of its own), configuration file, public URL, allowed hosts, controller-wide grants (`grants`, `readerGrants`; a grant's model roles go to the pods with each request, "The gateway" above) |
-| `workspaces.classes`, `defaultClass` | small (448 MiB, 1 CPU), medium (1984 MiB, 2), large (8128 MiB, 8) | the size classes: `memoryLimitMiB`, `memoryBudgetMiB`, `memoryRequestMiB`, `cpu`, `cpuRequest`, `aggregations`, `spillSize`, `volumeSize`, `maxVolumeSize` |
+| `workspaces.classes`, `defaultClass` | small (320 MiB, 1 CPU), medium (1152 MiB, 2), large (5280 MiB, 8) | the size classes: `memoryLimitMiB`, `memoryBudgetMiB`, `memoryRequestMiB`, `cpu`, `cpuRequest`, `aggregations`, `spillSize`, `volumeSize`, `maxVolumeSize` |
 | `workspaces.defaultIdleTimeoutSeconds` | 900 | 0 = never stop |
 | `workspaces.defaultReclaimPolicy`, `storageClass` | `Retain`, cluster default | |
 | `workspaces.egressProfiles` | `{}` | `{name: {cidrs, ports, allowNetwork, databricksSecret: {name, key}}}` |
@@ -725,7 +725,7 @@ agent (`auth.readerGrants` for read-only people).
 | Route | Answer |
 |---|---|
 | `GET /w/<id>/view` | 308 to `/w/<id>/view/` |
-| `GET /w/<id>/view/` | 303 to the app, `/w/<id>/view/app/`; the HTML page with `?ui=html`, with `serve --ui html` (this version only) and in a build without the app. Each load of either page gets a **private view** (id and interaction token in the page) |
+| `GET /w/<id>/view/` | 303 to the app, `/w/<id>/view/app/`; the HTML page with `?ui=html`, with `serve --ui html` (removed in a later version) and in a build without the app. Each load of either page gets a **private view** (id and interaction token in the page) |
 | `GET /w/<id>/view/app/` | the viewer: the browser build of the egui app (docs/webui.md), with its own private view; its files `app/boot.js`, `app/bicraft_web.js`, `app/bicraft_web_bg.wasm` (gzip, ETag); 404 in a build without it |
 | `GET …/api/state?v=` | the view's snapshot (`docs/view-snapshot.md`), with `source.path` relative to the workspace, `source.download` (the saved file's path for the download link) and `view: {role, session}` (`editor`, `copy` or `empty`) |
 | `GET …/api/events?v=` | SSE: an `event: snapshot` each time the view should refetch (an editor's change, a save, an upload, its own interaction; every 250 ms while visuals still compute); keepalives every 15 s; ends at the drain |

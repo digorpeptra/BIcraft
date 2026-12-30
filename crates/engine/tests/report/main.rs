@@ -32,16 +32,23 @@ mod filter_pane_format_tests;
 mod format_painter_tests;
 mod gantt_tests;
 mod icons_tests;
+mod item_scroll_tests;
 mod legend_scroll_tests;
 mod look_minimal_tests;
 mod matrix_tests;
+mod measure_filter_tests;
+mod no_made_up_tests;
 mod ols_tests;
 mod optimize_tests;
 mod overflow_g165_tests;
+#[path = "../../../../testsupport/own_sizes.rs"]
+mod own_sizes;
+mod own_sizes_tests;
 mod own_stress_tests;
 mod own_visual_interactions_tests;
 mod page_sql_tests;
 mod page_view_tests;
+mod pages_both_ways_tests;
 mod report_lint_tests;
 mod report_look_checks_tests;
 mod report_settings_tests;
@@ -60,6 +67,8 @@ mod visual_languages_tests;
 mod visual_project_tests;
 mod visual_runtime_tests;
 mod waterfall_gauge_tests;
+mod wider_as_desktop_tests;
+mod wider_tests;
 
 #[path = "."]
 mod interact {

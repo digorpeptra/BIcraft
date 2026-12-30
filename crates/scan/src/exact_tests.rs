@@ -126,27 +126,12 @@ fn every_way_of_adding_gives_the_nearest_double() {
             all.merge(&part);
         }
         same(all.value(), "in parts");
-        // cut by cell, then the cells together (a cell out of the place its number says would be missed)
+        // by cell, then the cells together
+        let of: Vec<u32> = (0..n as u32).map(|i| i % 5).collect();
+        let mut by_cell = CellSums::new(5);
+        by_cell.add(&of, &values);
         let mut cells = RealSum::NEW;
-        for block in values.chunks(LANED) {
-            let mut words = [[0i64; 3]; 5];
-            let of: Vec<u32> = (0..block.len() as u32).map(|i| 8 + i % 5).collect();
-            match cut_by_cell(&mut words, (&of, 7), block) {
-                Some((by, unit)) => {
-                    assert_eq!(words.iter().map(|w| w[2]).sum::<i64>(), block.len() as i64);
-                    for [high, low, _] in words {
-                        cells.add_whole((i128::from(high) << by) + i128::from(low), unit);
-                    }
-                }
-                None => {
-                    assert!(
-                        seed % 2 == 1 || ![0, 1, 2].contains(&kind),
-                        "seed {seed}: not cut"
-                    );
-                    block.iter().for_each(|x| cells.add(*x));
-                }
-            }
-        }
+        (0..5).for_each(|c| cells.merge(&by_cell.sum(c).0));
         same(cells.value(), "by cell");
         let grid = Grid::of(values.iter().copied()).unwrap();
         if grid.holds(n) {
@@ -182,6 +167,54 @@ fn many_rows_of_a_value_are_that_many_times_it() {
         s.add_times(x, n);
         s.add_times(1e-300, 0);
         assert_eq!(s.value().to_bits(), big_value(&big).to_bits(), "{x} {n}");
+    }
+}
+
+/// The sums of cells given blocks of rows, by one or by three that are then added, are those of their values one by
+/// one: of every kind of values, some growing from block to block, some infinite.
+#[test]
+fn sums_by_cell_are_those_of_their_values() {
+    for seed in 0..120u64 {
+        let mut d = Draw(seed);
+        let cells = [1, 2, 7, 300, 2_000][seed as usize % 5];
+        let mut want = vec![(RealSum::NEW, 0u64); cells];
+        let mut parts: Vec<CellSums> = (0..3).map(|_| CellSums::new(cells)).collect();
+        for block in 0..24u64 {
+            // (one kind for all the blocks, or another in each)
+            let kind = if seed % 2 == 0 {
+                seed / 10 % 9
+            } else {
+                d.next() % 9
+            };
+            let n = 1 + d.next() as usize % 1_500;
+            let scale = if seed % 3 == 0 { power(block as i32) } else { 1.0 };
+            let mut values: Vec<f64> = (0..n).map(|_| d.value(kind) * scale).collect();
+            if seed % 40 == 39 && block == 20 {
+                values[0] = f64::INFINITY;
+            }
+            // (some rows are of no cell)
+            let of: Vec<u32> = (0..n)
+                .map(|_| match d.next() {
+                    r if r % 9 == 0 => u32::MAX,
+                    r => (r >> 20) as u32 % (cells as u32 + 1),
+                })
+                .collect();
+            for (c, x) in of.iter().zip(&values) {
+                if let Some((sum, rows)) = want.get_mut(*c as usize) {
+                    sum.add(*x);
+                    *rows += 1;
+                }
+            }
+            parts[d.next() as usize % 3].add(&of, &values);
+        }
+        let mut all = parts.remove(0);
+        parts.iter_mut().for_each(|p| all.merge(p));
+        for (i, want) in want.iter().enumerate() {
+            let (got, rows) = all.sum(i);
+            let what = format!("seed {seed}, cell {i} of {cells}");
+            assert_eq!(rows, want.1, "{what}");
+            assert_eq!(got.value().to_bits(), want.0.value().to_bits(), "{what}");
+        }
     }
 }
 

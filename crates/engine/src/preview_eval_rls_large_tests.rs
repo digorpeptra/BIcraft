@@ -417,7 +417,9 @@ fn a_logs_roles_answer_as_if_their_rows_were_alone() {
                 "Hour",
                 "int64",
                 whole(0, 1, hours as u32),
-                (0..n).map(|i| 1 + (i * hours / n) as u32).collect(),
+                (0..n)
+                    .map(|i| 1 + (i as u64 * hours as u64 / n as u64) as u32)
+                    .collect(),
             ),
             Col("Level", "string", texts("L", 4), level.clone()),
             Col("Host", "string", texts("h", 200), host.clone()),

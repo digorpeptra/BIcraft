@@ -15,6 +15,7 @@
 //! options and every stamp are the same.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A local source an evaluation read.
@@ -58,6 +59,47 @@ struct Inner {
     volatile: bool,
     /// The columns with values that did not read as their type, and how many.
     unread: Vec<(String, usize)>,
+    /// The columns a type step makes whole numbers, each with what it rounded.
+    losing: Vec<(String, Losing)>,
+}
+
+/// The number that a column's type step rounded, as one that came with decimals: the first of them in their
+/// order, so that the threads of a load say the same whichever is ahead.
+#[derive(Debug, Clone)]
+pub(crate) struct Losing(Arc<AtomicU64>);
+
+impl Losing {
+    /// Of no number yet: above every one.
+    const NONE: u64 = u64::MAX;
+    const SIGN: u64 = 1 << 63;
+
+    fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(Self::NONE)))
+    }
+
+    /// Notes that `x` was rounded.
+    pub(crate) fn note(&self, x: f64) {
+        let bits = x.to_bits();
+        // in the order of the numbers
+        let key = if bits & Self::SIGN == 0 {
+            bits | Self::SIGN
+        } else {
+            !bits
+        };
+        if key < self.0.load(Ordering::Relaxed) {
+            self.0.fetch_min(key, Ordering::Relaxed);
+        }
+    }
+
+    fn noted(&self) -> Option<f64> {
+        let key = self.0.load(Ordering::Relaxed);
+        let bits = if key & Self::SIGN == 0 {
+            !key
+        } else {
+            key & !Self::SIGN
+        };
+        (key != Self::NONE).then(|| f64::from_bits(bits))
+    }
 }
 
 /// What an evaluation read; clones share the same record.
@@ -131,6 +173,27 @@ impl Trace {
     /// many of them.
     pub fn unread_columns(&self) -> Vec<(String, usize)> {
         self.with(|i| i.unread.clone())
+    }
+
+    /// Where the type step of the column `name` notes the numbers it rounds.
+    pub(crate) fn losing(&self, name: &str) -> Losing {
+        self.with(|i| {
+            if let Some((_, l)) = i.losing.iter().find(|(c, _)| c == name) {
+                return l.clone();
+            }
+            let made = Losing::new();
+            i.losing.push((name.to_string(), made.clone()));
+            made
+        })
+    }
+
+    /// The columns whose type step made whole numbers of numbers with decimals, in the order of the steps,
+    /// each with the smallest number so rounded. (`Int64.Type` does so without an error.)
+    pub fn rounded_columns(&self) -> Vec<(String, f64)> {
+        self.with(|i| {
+            let noted = i.losing.iter();
+            noted.filter_map(|(c, l)| Some((c.clone(), l.noted()?))).collect()
+        })
     }
 
     /// The local sources read, in the order first read, with their stamps when first read

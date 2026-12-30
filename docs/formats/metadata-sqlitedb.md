@@ -206,6 +206,17 @@ TMDL scan because the TMDL reader skips them):
 - One divergence: six hidden calculated-table columns have `IsAvailableInMDX = 0` in the database
   but the TMDL does not show `isAvailableInMdx: false`. We keep the database value (see below).
 
+**What a model file may spell out and a database does not hold** (2026-12-29, G1157; `crates/metadata/src/defaults.rs`). A property
+at its default, an empty text and an empty list (`"roles": []`, `"relationships": []`, the `annotations`, `changedProperties` or
+`extendedProperties` of any object) are read as absent: a collection of the public TMSL schema without an object is no row. A list
+left empty inside a value that is a document of its own (`content` of a linguistic schema, an extended property's `value`,
+`connectionDetails`, `options`) is part of it, and kept.
+
+**The data source version** (2026-12-29, G1156). A model with Power Query partitions that says none, or `powerBI_V1`, the default,
+is given `defaultPowerBIDataSourceVersion: powerBI_V3` when it is made into a PBIX, a PBIT or a project, and the answer says so.
+Power BI Desktop 2.161.851.0 opened a PBIX without it with its values, then dropped every such table at its first refresh. Saving
+the `.bim` itself changes nothing in it.
+
 ## Nested objects (G16)
 
 Every object the model keeps as JSON in `extra` is described once, declaratively, in

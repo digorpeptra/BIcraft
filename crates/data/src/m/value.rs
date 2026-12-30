@@ -7,6 +7,7 @@ use super::ast::{Expr, Param};
 use super::cols::Rows;
 use super::decimal::Dec;
 use super::eval::Env;
+use super::held::{Held, let_go};
 
 /// An M number: a double, or an exact decimal (literals, parsed text and the functions that
 /// keep them; see `docs/formats/data-sources.md`, *Numbers*). Arithmetic operators,
@@ -104,6 +105,17 @@ pub(crate) struct MError {
     pub view: bool,
 }
 
+impl Drop for MError {
+    fn drop(&mut self) {
+        let take = |v: &mut Value| std::mem::replace(v, Value::Null);
+        let_go([
+            take(&mut self.detail),
+            take(&mut self.parameters),
+            take(&mut self.code),
+        ]);
+    }
+}
+
 impl MError {
     /// The message for a person reading it outside M: a value that is not of its format is named
     /// after it, as M keeps it in the error's `Detail` only.
@@ -119,6 +131,30 @@ impl MError {
             None => self.message.clone(),
         }
     }
+}
+
+/// The error of a field that `record` does not have, which its `Detail` gives.
+pub(crate) fn missing_field<T>(name: &str, record: &Value) -> Res<T> {
+    let message = format!("The field '{name}' of the record wasn't found.");
+    err_about("Expression.Error", message, record.clone())
+}
+
+/// The error of a column that a table does not have: its name is the `Detail`.
+pub(crate) fn missing_column<T>(name: &str) -> Res<T> {
+    let message = format!("The column '{name}' of the table wasn't found.");
+    err_about("Expression.Error", message, Value::text(name))
+}
+
+/// The error of an item read past the end of `items`, a list or a table, which its `Detail` gives.
+pub(crate) fn not_enough<T>(items: &Value) -> Res<T> {
+    let message = "There weren't enough elements in the enumeration to complete the operation.";
+    err_about("Expression.Error", message, items.clone())
+}
+
+/// The error of one with more items than an operation takes.
+pub(crate) fn too_many<T>(items: &Value) -> Res<T> {
+    let message = "There were too many elements in the enumeration to complete the operation.";
+    err_about("Expression.Error", message, items.clone())
 }
 
 /// Why an evaluation stopped: a catchable M error, or a fatal condition
@@ -200,7 +236,10 @@ pub(crate) enum Facet {
 }
 
 /// Record fields or table columns of a type: names and types, in order.
-pub(crate) type Fields = Rc<Vec<(Rc<str>, MType)>>;
+pub(crate) type Fields = Rc<Held<Vec<(Rc<str>, MType)>>>;
+
+/// The values of a list or a record, however deep they nest.
+pub(crate) type Values = Held<Vec<Value>>;
 
 /// An M type value.
 #[derive(Debug, Clone)]
@@ -212,7 +251,7 @@ pub(crate) struct MType {
     pub fields: Option<Fields>,
     /// What only some types carry: a list's item type, a record's optional fields and openness,
     /// a function's signature, a table's keys (G108).
-    pub ext: Option<Rc<TypeExt>>,
+    pub ext: Option<Rc<Held<TypeExt>>>,
 }
 
 /// The parts of a type beyond its kind and fields (`MType::ext`).
@@ -235,6 +274,24 @@ pub(crate) struct TypeExt {
     /// A column of a connector's structured values ([`crate::connect::Source::structured`]): a
     /// model load leaves it out. Kept while a step keeps the column's type.
     pub structured: bool,
+    /// The metadata of a type that is a part of another one, or a function's
+    /// ([`Value::type_part`]).
+    pub meta: Option<Value>,
+}
+
+impl TypeExt {
+    /// Whether it says nothing.
+    pub fn is_empty(&self) -> bool {
+        self.item.is_none()
+            && self.optional.is_empty()
+            && !self.open
+            && self.sig.is_none()
+            && self.keys.is_empty()
+            && self.partition.is_none()
+            && self.facets.is_empty()
+            && !self.structured
+            && self.meta.is_none()
+    }
 }
 
 /// A function type's signature.
@@ -271,14 +328,14 @@ impl MType {
 
     /// The type's extra parts (all empty when it has none).
     pub fn ext(&self) -> TypeExt {
-        self.ext.as_deref().cloned().unwrap_or_default()
+        self.ext.as_ref().map(|e| TypeExt::clone(e)).unwrap_or_default()
     }
 
     /// The type with its extra parts changed by `f`.
     pub fn with_ext(mut self, f: impl FnOnce(&mut TypeExt)) -> Self {
         let mut e = self.ext();
         f(&mut e);
-        self.ext = Some(Rc::new(e));
+        self.ext = Some(Rc::new(e.into()));
         self
     }
 
@@ -305,7 +362,7 @@ impl MType {
 
     pub fn table(cols: Vec<(Rc<str>, MType)>) -> Self {
         Self {
-            fields: Some(Rc::new(cols)),
+            fields: Some(Rc::new(cols.into())),
             ..Self::prim(Kind::Table)
         }
     }
@@ -338,10 +395,12 @@ impl MType {
 #[derive(Debug, Clone)]
 pub(crate) struct Record {
     pub names: Rc<Vec<Rc<str>>>,
-    pub values: Vec<Value>,
+    pub values: Values,
     /// Made by `Table.ViewError` (or `Value.ViewError`, `Binary.ViewError`): an error raised from
     /// it does not make a view fall back (`MError::view`). Any change to the record drops it.
     pub view_error: bool,
+    /// The type `Value.ReplaceType` gave it, which any change to the record drops.
+    pub ty: Option<Rc<MType>>,
 }
 
 impl Record {
@@ -349,8 +408,9 @@ impl Record {
         let (names, values): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
         Self {
             names: Rc::new(names),
-            values,
+            values: values.into(),
             view_error: false,
+            ty: None,
         }
     }
 
@@ -504,6 +564,16 @@ pub(crate) enum Func {
     /// calling it resolves the name as a reference written in a query does (an allowed connector
     /// runs; otherwise that reference's error).
     Library(Rc<str>),
+}
+
+impl Drop for Func {
+    fn drop(&mut self) {
+        match self {
+            Func::Closure { env, .. } => let_go(env.take()),
+            Func::Native(n) => let_go(std::mem::replace(n, Native::SplitByNothing)),
+            Func::Builtin(_) | Func::Connector(_) | Func::Library(_) => {}
+        }
+    }
 }
 
 /// How the bytes of a [`LazyFile`] are packed.
@@ -943,7 +1013,7 @@ pub(crate) enum Value {
     /// Ticks.
     Duration(i64),
     Binary(Rc<Bin>),
-    List(Rc<Vec<Value>>),
+    List(Rc<Values>),
     Record(Rc<Record>),
     Table(Rc<Table>),
     Function(Rc<Func>),
@@ -1037,7 +1107,7 @@ impl Value {
     }
 
     pub fn list(v: Vec<Value>) -> Self {
-        Self::List(Rc::new(v))
+        Self::List(Rc::new(v.into()))
     }
 
     pub fn record(fields: Vec<(&str, Value)>) -> Self {

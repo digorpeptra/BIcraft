@@ -11,7 +11,7 @@
 //!   replica with the Recreate strategy unless `--read-only` (read replicas: several replicas, a
 //!   RollingUpdate, the workspace mounted read-only), probes on /healthz and /readyz (over HTTPS with
 //!   `--tls-cert`), TLS and certificate-bound tokens off by default in the charts' values;
-//! - the sizing rules: pod memory limit = BICRAFT_MEMORY_LIMIT + 64 MiB, BICRAFT_SCAN_THREADS =
+//! - the sizing rules: pod memory limit = BICRAFT_MEMORY_LIMIT, half of it and 256 MiB, BICRAFT_SCAN_THREADS =
 //!   CPU limit, terminationGracePeriodSeconds above --shutdown-grace, TMPDIR and
 //!   BICRAFT_SPILL_DIR on a disk-backed emptyDir with a size limit;
 //! - the image: pinned bases (tag and digest), an empty final base, a numeric non-root USER, the
@@ -24,8 +24,11 @@ use std::path::{Path, PathBuf};
 
 use yaml_rust2::{Yaml, YamlLoader};
 
-/// The base margin of a pod above `BICRAFT_MEMORY_LIMIT` (docs/beyond-ram.md, lot 5).
-pub const POD_MARGIN_MIB: u64 = 64;
+/// The memory of a pod in MiB for `limit`, its `BICRAFT_MEMORY_LIMIT`: half as much again, and 256 MiB. Measured with 1 to 16
+/// askers at once (docs/beyond-ram.md, "What a server holds beyond its limit").
+pub fn pod_memory_mib(limit: u64) -> u64 {
+    limit.saturating_add(limit / 2).saturating_add(256)
+}
 
 /// What a successful check covered.
 #[derive(Debug, Default)]
@@ -705,10 +708,10 @@ fn check_chart_templates(deployment: &str, helpers: &str, errors: &mut Vec<Strin
     }
     check_required_client_cert(deployment, helpers, errors);
     check_read_replicas(deployment, helpers, errors);
-    if !helpers.contains(&format!("add $limit {POD_MARGIN_MIB}")) {
-        errors.push(format!(
-            "deploy/helm/bicraft/templates/_helpers.tpl: the pod memory limit must be BICRAFT_MEMORY_LIMIT + {POD_MARGIN_MIB} MiB"
-        ));
+    if !helpers.contains("add $limit (div $limit 2) 256") {
+        errors.push(
+            "deploy/helm/bicraft/templates/_helpers.tpl: the pod memory limit must be BICRAFT_MEMORY_LIMIT, half of it and 256 MiB".into(),
+        );
     }
 }
 
@@ -1189,18 +1192,18 @@ pub fn check_manifest(
             "terminationGracePeriodSeconds {t:?} must be above --shutdown-grace {grace}"
         )),
     }
-    // Memory: pod limit = BICRAFT_MEMORY_LIMIT + 64 MiB.
+    // Memory: pod limit = BICRAFT_MEMORY_LIMIT, half of it and 256 MiB.
     let first = containers.first().unwrap_or(&Yaml::Null);
     let mem_limit = str_of(lookup(first, "resources.limits.memory")).and_then(|q| quantity_mib(&q));
     match (
         env_value(&c, "BICRAFT_MEMORY_LIMIT").map(bicraft_size_mib),
         mem_limit,
     ) {
-        (Some(Some(limit)), Some(pod_mib)) if limit + POD_MARGIN_MIB == pod_mib => {}
+        (Some(Some(limit)), Some(pod_mib)) if pod_memory_mib(limit) == pod_mib => {}
         (Some(l), p) => err(format!(
-            "memory: the pod limit ({p:?} MiB) must be BICRAFT_MEMORY_LIMIT ({l:?} MiB) + {POD_MARGIN_MIB} MiB"
+            "memory: the pod limit ({p:?} MiB) must be BICRAFT_MEMORY_LIMIT ({l:?} MiB), half of it and 256 MiB"
         )),
-        (None, _) => err("BICRAFT_MEMORY_LIMIT must be set (pod limit = it + 64 MiB)".into()),
+        (None, _) => err("BICRAFT_MEMORY_LIMIT must be set (pod limit = it, half of it and 256 MiB)".into()),
     }
     // Threads = the CPU limit.
     let cpu = str_of(lookup(first, "resources.limits.cpu")).and_then(|q| cpu_cores(&q));
@@ -1546,7 +1549,7 @@ mod tests {
             ),
             ("                - ALL", "                - NET_RAW", "drop"),
             ("runAsUser: 65532", "runAsUser: 0", "runAsUser"),
-            ("value: 1984M", "value: 2048M", "BICRAFT_MEMORY_LIMIT"),
+            ("value: 1152M", "value: 1984M", "BICRAFT_MEMORY_LIMIT"),
             ("value: \"2\"", "value: \"4\"", "BICRAFT_SCAN_THREADS"),
             (
                 "terminationGracePeriodSeconds: 35",

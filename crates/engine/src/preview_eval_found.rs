@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use bicraft_vertipaq::CellValue;
 
-use super::super::{V, as_num, held_codes, overflow, spread};
-use super::{Acc, Agg, ColData, ColId, Engine, Entry, Fail, Lut, hist_card, numbered, scan};
+use super::super::{V, as_num, held_codes, spread};
+use super::{Acc, Agg, ColData, ColId, Engine, Entry, Fail, Lut, VecPlan, hist_card, numbered, scan};
 use crate::preview::{Nth, currency, limit};
 
 /// Places of a histogram a core's cache holds, so that counting a row in one is nothing.
@@ -113,10 +113,10 @@ impl Numbers {
                 };
                 if self.currency {
                     let x = match odd {
-                        true => Some(a),
-                        false => currency::div_round(i128::from(a).saturating_add(i128::from(b)), 2),
+                        true => Some(i128::from(a)),
+                        false => currency::div_wide(i128::from(a).saturating_add(i128::from(b)), 2),
                     };
-                    return x.map_or_else(overflow, |x| Ok(V::Cur(x)));
+                    return Ok(V::amount_of(x)?);
                 }
                 let (a, b) = (of_ordered_bits(a), of_ordered_bits(b));
                 Ok(V::Num(if odd { a } else { (a + b) / 2.0 }))
@@ -287,6 +287,63 @@ impl Engine<'_, '_> {
         }
         let nums = self.spread_nums(agg, c, d)?;
         result(agg, d, nums.as_deref().map(Vec::as_slice), &e.acc, g)
+    }
+
+    /// The codes that group `g` of `plan` holds and the rows of each; `None`: its scan holds something else.
+    pub(in crate::preview::general) fn codes_held(
+        plan: &VecPlan,
+        g: Option<usize>,
+    ) -> Option<Vec<(u32, u64)>> {
+        match (&plan.entry.acc, g) {
+            (Acc::Hist(..) | Acc::Counts(..), None) => Some(Vec::new()),
+            (Acc::Hist(h, _), Some(g)) => Some(held_codes(h.group(g)).collect()),
+            (Acc::Counts(k, _), Some(g)) => Some(k.group(g).collect()),
+            _ => None,
+        }
+    }
+
+    /// Of each of `asks` its own aggregation of a group of `plan` (`None`: no group), where these are all read from the
+    /// rows of every value: one scan for places that differ, and no group read for a place that it was not asked. `None`: its scan holds
+    /// something else.
+    pub(in crate::preview::general) fn groups_at(
+        &mut self,
+        plan: &VecPlan,
+        asks: &[(Agg, Option<usize>)],
+    ) -> Result<Option<Vec<Result<V, Fail>>>, Fail> {
+        let (d, acc) = (&*plan.d, &plan.entry.acc);
+        if !matches!(acc, Acc::Hist(..) | Acc::Counts(..) | Acc::Numbers(..)) {
+            return Ok(None);
+        }
+        let Some((first, _)) = asks.first() else {
+            return Ok(Some(Vec::new()));
+        };
+        let nums = self.spread_nums(*first, plan.c, d)?;
+        let nums = nums.as_deref().map(Vec::as_slice);
+        let values = match acc {
+            Acc::Hist(h, _) => h.counts.len(),
+            Acc::Counts(k, _) => k.len(),
+            Acc::Numbers(x, _) => x.len(),
+            _ => 0,
+        };
+        self.tick(values.saturating_add(asks.len()))?;
+        let one = |(agg, g): &(Agg, Option<usize>)| match g {
+            None => Ok(V::Blank),
+            Some(g) => result(*agg, d, nums, acc, *g),
+        };
+        let tasks = (values / TASK_VALUES).clamp(1, asks.len());
+        let step = asks.len().div_ceil(tasks);
+        let parts = scan::pool::map(asks.len().div_ceil(step), |i| {
+            let from = i.saturating_mul(step);
+            let own = asks.get(from..from.saturating_add(step).min(asks.len()));
+            own.unwrap_or_default()
+                .iter()
+                .map(|a| one(a).ok())
+                .collect::<Vec<_>>()
+        });
+        let parts = parts.ok_or_else(|| Fail::Unsupported("a storage scan failed".into()))?;
+        // (an error is made again where it is told)
+        let made = parts.into_iter().flatten().zip(asks);
+        Ok(Some(made.map(|(v, a)| v.map_or_else(|| one(a), Ok)).collect()))
     }
 
     /// The result of each of `groups` groups, kept in `found`; `None`: no room for them.

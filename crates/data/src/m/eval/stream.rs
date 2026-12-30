@@ -287,6 +287,11 @@ impl Plan {
             let Some((consumed, end)) = records_end(&text, eof, &d, interp)? else {
                 return Ok(None);
             };
+            // where the records end among the bytes: a character of a single-byte code page may take two or three as text
+            let read_to = match mode {
+                Mode::Utf8 => consumed,
+                Mode::Single => text.get(..consumed).unwrap_or("").chars().count(),
+            };
             if first && self.promote && header.is_empty() {
                 let mut rec = Rec::new();
                 match csvscan::scan(&text, 0, eof, &d, 0, &mut rec) {
@@ -303,7 +308,7 @@ impl Plan {
                     if eof {
                         return Ok(None);
                     }
-                    buf.drain(..consumed);
+                    buf.drain(..read_to.min(buf.len()));
                     eof = match read(&mut file, &mut buf, limit, interp.limits.max_bytes) {
                         Some(e) => e,
                         None => return Ok(None),
@@ -371,7 +376,7 @@ impl Plan {
             } else if eof {
                 return Ok(None);
             }
-            buf.drain(..consumed);
+            buf.drain(..read_to.min(buf.len()));
             if eof {
                 return Ok(None);
             }
@@ -447,8 +452,9 @@ fn give_width(args: &mut Vec<Value>, width: usize) {
             let (names, values): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
             let record = Record {
                 names: Rc::new(names),
-                values,
+                values: values.into(),
                 view_error: r.view_error,
+                ty: r.ty.clone(),
             };
             if let Some(slot) = args.get_mut(1) {
                 *slot = Value::Record(Rc::new(record));
@@ -478,7 +484,13 @@ fn read(file: &mut std::fs::File, buf: &mut Vec<u8>, n: usize, cap: usize) -> Op
 fn decode_region(buf: &[u8], mode: Mode, encoding: Option<f64>, eof: bool) -> Option<String> {
     match mode {
         // a byte order mark inside the text would be read as one by `decode`: not worth a guess
-        Mode::Single if buf.starts_with(&[0xEF, 0xBB, 0xBF]) => None,
+        Mode::Single
+            if [&[0xEF, 0xBB, 0xBF][..], &[0xFF, 0xFE], &[0xFE, 0xFF]]
+                .iter()
+                .any(|m| buf.starts_with(m)) =>
+        {
+            None
+        }
         Mode::Single => lib::misc::decode(buf, encoding).ok(),
         Mode::Utf8 => match std::str::from_utf8(buf) {
             Ok(s) => Some(s.to_string()),

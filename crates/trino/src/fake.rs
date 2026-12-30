@@ -176,7 +176,7 @@ pub fn start(script: Script) -> std::io::Result<FakeServer> {
             // no wait for the client's delayed acknowledgement between the parts of a reply
             let _ = conn.set_nodelay(true);
             let (script, state) = (script.clone(), Arc::clone(&s2));
-            std::thread::spawn(move || {
+            let _ = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
                 let _ = serve(conn, &script, &state, port);
             });
         }

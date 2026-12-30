@@ -90,6 +90,34 @@ pub struct Warehouse {
     pub truncated: bool,
     /// Answers every `SELECT` (but the `information_schema` listing) in place of the tables.
     pub answer: Option<SqlAnswer>,
+    /// Makes the files of `ARROW_STREAM` results; without it the format is refused (HTTP 400).
+    pub arrow: Option<ToArrow>,
+    /// `EXTERNAL_LINKS` is refused (HTTP 400), as in a workspace where it was turned off.
+    pub no_links: bool,
+    /// `INLINE` results are over the API's 25 MiB: their statements fail.
+    pub inline_fails: bool,
+    /// Where the links lead, in place of this server (`http://127.0.0.1:<port>`).
+    pub storage: Option<String>,
+    /// Downloads by chunk index that answer HTTP 403 before one that gives the file (`usize::MAX`:
+    /// always): a link that has ended.
+    pub ended: HashMap<usize, usize>,
+    /// How long the storage takes for a file.
+    pub file_delay: Duration,
+    /// Takes one row off each result file (a storage that loses some).
+    pub short_files: bool,
+}
+
+/// The bytes of an Arrow stream of rows of the columns.
+pub type ArrowFn = dyn Fn(&[(String, String, String)], &[Vec<Value>]) -> Vec<u8> + Send + Sync;
+
+/// [`Warehouse::arrow`].
+#[derive(Clone)]
+pub struct ToArrow(pub Arc<ArrowFn>);
+
+impl std::fmt::Debug for ToArrow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToArrow")
+    }
 }
 
 /// A statement's answer: from its text and parameter values, its columns `(name, type_name,
@@ -112,6 +140,9 @@ struct Stmt {
     columns: Vec<(String, String, String)>,
     rows: Vec<Vec<Value>>,
     links: bool,
+    arrow: bool,
+    /// The files already made, by chunk.
+    files: HashMap<usize, Arc<Vec<u8>>>,
     failed: Option<(String, String)>,
 }
 
@@ -120,6 +151,9 @@ struct State {
     stmts: HashMap<String, Stmt>,
     next_id: usize,
     served: usize,
+    /// Result files being sent, and the most there were at once.
+    sending: usize,
+    most_sent: usize,
 }
 
 pub struct FakeServer {
@@ -149,6 +183,8 @@ impl FakeServer {
             stmts: HashMap::new(),
             next_id: IDS.fetch_add(1000, Ordering::SeqCst),
             served: 0,
+            sending: 0,
+            most_sent: 0,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (r, s, st) = (Arc::clone(&requests), Arc::clone(&state), Arc::clone(&stop));
@@ -161,7 +197,9 @@ impl FakeServer {
                 }
                 let Ok(conn) = conn else { continue };
                 let (r, s, b) = (Arc::clone(&r), Arc::clone(&s), b.clone());
-                std::thread::spawn(move || serve(conn, &r, &s, &b));
+                let _ = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
+                    serve(conn, &r, &s, &b)
+                });
             }
         });
         Self {
@@ -189,6 +227,11 @@ impl FakeServer {
                     .map(str::to_string)
             })
             .collect()
+    }
+
+    /// The most result files downloaded at the same time.
+    pub fn most_files(&self) -> usize {
+        self.state.lock().unwrap().most_sent
     }
 
     pub fn set(&self, f: impl FnOnce(&mut Warehouse)) {
@@ -229,10 +272,18 @@ fn serve(conn: TcpStream, requests: &Mutex<Vec<Req>>, state: &Mutex<State>, base
         body: String::from_utf8_lossy(&body).into_owned(),
     };
     requests.lock().unwrap().push(req.clone());
-    let (status, extra, body) = respond(&req, state, base);
+    let (status, extra, body) = match req.path.strip_prefix("/ext/") {
+        // a link: no credentials expected
+        Some(rest) => file(rest, state),
+        None => {
+            let (status, extra, body) = respond(&req, state, base);
+            (status, extra, Arc::new(body.into_bytes()))
+        }
+    };
     let reason = match status {
         200 => "OK",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         429 => "Too Many Requests",
         _ => "Status",
@@ -245,10 +296,60 @@ fn serve(conn: TcpStream, requests: &Mutex<Vec<Req>>, state: &Mutex<State>, base
         out.push_str(&format!("{k}: {v}\r\n"));
     }
     out.push_str("\r\n");
-    out.push_str(&body);
     let mut conn = conn;
     let _ = conn.write_all(out.as_bytes());
+    let _ = conn.write_all(&body);
     let _ = conn.flush();
+}
+
+/// The result file `<statement>/<chunk>?…`, made once.
+fn file(rest: &str, state: &Mutex<State>) -> (u16, Vec<(String, String)>, Arc<Vec<u8>>) {
+    let answer = |status: u16, text: &str| (status, vec![], Arc::new(text.as_bytes().to_vec()));
+    let mut it = rest.split('/');
+    let id = it.next().unwrap_or("").to_string();
+    let chunk: usize = it
+        .next()
+        .and_then(|c| c.split('?').next()?.parse().ok())
+        .unwrap_or(0);
+    let mut st = state.lock().unwrap();
+    st.served += 1;
+    if let Some(left) = st.wh.ended.get_mut(&chunk)
+        && *left > 0
+    {
+        *left = left.saturating_sub(usize::from(*left != usize::MAX));
+        return answer(403, "<Error><Code>AccessDenied</Code></Error>");
+    }
+    let (delay, arrow, short) = (st.wh.file_delay, st.wh.arrow.clone(), st.wh.short_files);
+    st.sending += 1;
+    st.most_sent = st.most_sent.max(st.sending);
+    let sent = |made: Arc<Vec<u8>>| {
+        std::thread::sleep(delay);
+        state.lock().unwrap().sending -= 1;
+        (200, vec![], made)
+    };
+    let size = st.wh.chunk_rows;
+    let Some(s) = st.stmts.get(&id) else {
+        return answer(404, "[]");
+    };
+    if let Some(made) = s.files.get(&chunk).cloned() {
+        drop(st);
+        return sent(made);
+    }
+    let (as_arrow, columns, mut rows) = (s.arrow, s.columns.clone(), chunk_of(&s.rows, size, chunk));
+    drop(st);
+    if short {
+        rows.pop();
+    }
+    let made = Arc::new(match arrow {
+        Some(ToArrow(f)) if as_arrow => f(&columns, &rows),
+        _ => Value::Array(rows.into_iter().map(Value::Array).collect())
+            .to_string()
+            .into_bytes(),
+    });
+    if let Some(s) = state.lock().unwrap().stmts.get_mut(&id) {
+        s.files.insert(chunk, Arc::clone(&made));
+    }
+    sent(made)
 }
 
 fn api_error(status: u16, code: &str, message: &str) -> (u16, Vec<(String, String)>, String) {
@@ -280,25 +381,6 @@ fn ident_path(s: &str) -> String {
 fn respond(req: &Req, state: &Mutex<State>, base: &str) -> (u16, Vec<(String, String)>, String) {
     let mut st = state.lock().unwrap();
     st.served += 1;
-    if req.path.starts_with("/ext/") {
-        // presigned link: no credentials expected
-        let mut it = req.path.trim_start_matches("/ext/").split('/');
-        let id = it.next().unwrap_or("").to_string();
-        let chunk: usize = it
-            .next()
-            .and_then(|c| c.split('?').next()?.parse().ok())
-            .unwrap_or(0);
-        let size = st.wh.chunk_rows;
-        let Some(s) = st.stmts.get(&id) else {
-            return (404, vec![], "[]".into());
-        };
-        let rows = chunk_of(&s.rows, size, chunk);
-        return (
-            200,
-            vec![],
-            Value::Array(rows.into_iter().map(Value::Array).collect()).to_string(),
-        );
-    }
     if st.served <= st.wh.throttle_first {
         return (
             429,
@@ -326,9 +408,20 @@ fn respond(req: &Req, state: &Mutex<State>, base: &str) -> (u16, Vec<(String, St
             })
             .unwrap_or_default();
         let links = b["disposition"].as_str() == Some("EXTERNAL_LINKS");
+        let arrow = b["format"].as_str() == Some("ARROW_STREAM");
+        if links && st.wh.no_links {
+            return api_error(400, "INVALID_PARAMETER_VALUE", "This disposition is not enabled.");
+        }
+        if arrow && (!links || st.wh.arrow.is_none()) {
+            return api_error(400, "INVALID_PARAMETER_VALUE", "This format is not supported.");
+        }
         let id = format!("stmt-{}", st.next_id);
         st.next_id += 1;
-        let (columns, rows, failed) = run_sql(&st.wh, &sql, &params);
+        let (columns, rows, mut failed) = run_sql(&st.wh, &sql, &params);
+        if !links && st.wh.inline_fails {
+            let why = "Inline byte limit exceeded: the result is over 25 MiB.";
+            failed.get_or_insert(("BAD_REQUEST".into(), why.into()));
+        }
         let stmt = Stmt {
             polls_left: if st.wh.never_finish {
                 usize::MAX
@@ -338,6 +431,8 @@ fn respond(req: &Req, state: &Mutex<State>, base: &str) -> (u16, Vec<(String, St
             columns,
             rows,
             links,
+            arrow,
+            files: HashMap::new(),
             failed,
         };
         st.stmts.insert(id.clone(), stmt);
@@ -625,6 +720,7 @@ fn chunk_json(id: &str, s: &Stmt, wh: &Warehouse, n: usize, base: &str) -> Value
     let mut c = json!({"chunk_index": n, "row_offset": offset, "row_count": rows.len()});
     let next = (n + 1 < total).then_some(n + 1);
     if s.links {
+        let base = wh.storage.as_deref().unwrap_or(base);
         let mut link = json!({
             "chunk_index": n, "row_offset": offset, "row_count": rows.len(),
             "external_link": format!("{base}/ext/{id}/{n}?X-Amz-Signature=secret-signature"),
@@ -668,13 +764,15 @@ fn statement_json(id: &str, s: &mut Stmt, wh: &Warehouse, base: &str) -> String 
         .map(|(i, (n, t, x))| json!({"name": n, "type_name": t, "type_text": x, "position": i}))
         .collect();
     let chunks: Vec<Value> = (0..total)
-        .map(|n| json!({"chunk_index": n, "row_count": chunk_of(&s.rows, wh.chunk_rows, n).len()}))
+        .map(|n| {
+            json!({"chunk_index": n, "row_count": chunk_of(&s.rows, wh.chunk_rows, n).len(), "row_offset": n * wh.chunk_rows})
+        })
         .collect();
     let mut v = json!({
         "statement_id": id,
         "status": {"state": "SUCCEEDED"},
         "manifest": {
-            "format": "JSON_ARRAY",
+            "format": if s.arrow { "ARROW_STREAM" } else { "JSON_ARRAY" },
             "schema": {"column_count": columns.len(), "columns": columns},
             "total_chunk_count": total,
             "chunks": chunks,

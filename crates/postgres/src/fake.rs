@@ -88,7 +88,37 @@ pub struct Script {
     /// types written as Vertica's type ids), the protocol version it runs (3.16 at most) answered
     /// as a parameter.
     pub vertica: bool,
+    /// Whether the network carries what the server says; it may change while the server runs.
+    pub network: Network,
     pub answer: Answer,
+}
+
+/// The network between a fake server and who asks it.
+#[derive(Clone, Default)]
+pub struct Network(Arc<std::sync::atomic::AtomicU8>);
+
+impl Network {
+    const CUT: u8 = 1;
+    const DOWN: u8 = 2;
+
+    /// It works.
+    pub fn mend(&self) {
+        self.0.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The rows of an answer stop half way, and the connection closes.
+    pub fn cut(&self) {
+        self.0.store(Self::CUT, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Every connection closes at once, without an answer.
+    pub fn stop(&self) {
+        self.0.store(Self::DOWN, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn is(&self, how: u8) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) == how
+    }
 }
 
 impl Script {
@@ -100,6 +130,7 @@ impl Script {
             tls: true,
             silent_checks: false,
             vertica: false,
+            network: Network::default(),
             answer,
         }
     }
@@ -342,6 +373,9 @@ fn cstrs(b: &[u8]) -> Vec<String> {
 }
 
 fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<Seen>) -> io::Result<()> {
+    if script.network.is(Network::DOWN) {
+        return Ok(());
+    }
     let head = read_exact_vec(&mut tcp, 8)?;
     let len = i32::from_be_bytes([head[0], head[1], head[2], head[3]]);
     let code = i32::from_be_bytes([head[4], head[5], head[6], head[7]]);
@@ -525,6 +559,9 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
     let mut p = Portal::default();
     loop {
         let (tag, body) = read_tagged(io)?;
+        if script.network.is(Network::DOWN) {
+            return Ok(());
+        }
         let text = || cstrs(&body).first().cloned().unwrap_or_default();
         match tag {
             b'X' => return Ok(()),
@@ -677,6 +714,9 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
                             out.extend(msg(b'C', format!("SELECT {sent}\0").as_bytes()));
                         }
                     }
+                }
+                if script.network.is(Network::CUT) {
+                    return io.write_all(out.get(..out.len() / 2).unwrap_or_default());
                 }
                 io.write_all(&out)?;
             }

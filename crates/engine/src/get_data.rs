@@ -65,7 +65,7 @@ fn delimiter(p: &Value) -> Result<Option<char>, String> {
 }
 
 /// How `source.navigate` reads texts: `delimiter`, `encoding`, `culture` and `detect_types`.
-fn nav_options(p: &Value) -> Result<NavOptions, String> {
+pub(crate) fn nav_options(p: &Value) -> Result<NavOptions, String> {
     let culture = match opt_str(p, "culture")?.map(str::trim) {
         None | Some("") => None,
         Some(c) => match bicraft_locale::Locale::find(c).filter(|l| !l.is_invariant()) {

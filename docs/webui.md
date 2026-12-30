@@ -4,8 +4,8 @@ Decision of 2026-10-29: the web viewer and the desktop app must not differ. Ther
 the egui app of [`crates/ui`](../crates/ui) (`bicraft_ui::App`). It runs natively in
 [`bicraft`](desktop.md), and compiled to WebAssembly in the browser, served by
 `bicraft-cli view` and `bicraft-cli serve`. Since 2026-12-23 it is the viewer those two open. The
-HTML viewer it replaced (`crates/view/src/page.html`) is kept for one version, with `--ui html`, and
-is removed in the next.
+HTML viewer it replaced (`crates/view/src/page.html`) is still there with `--ui html`, and
+will be removed in a later version.
 
 This page covers the toolchain, the two shells, serving, and the parity checklist.
 The look (tokens, fonts, chrome, icons, widgets, light and dark) is specified in [design.md](design.md).
@@ -59,12 +59,11 @@ The look (tokens, fonts, chrome, icons, widgets, light and dark) is specified in
   metric-compatible with Segoe UI, the viewer's font; one copy in the binary, shared with the
   renderer) as egui's proportional family and as `semibold`, `bold` and `light` families;
   headings and card headers are semibold. Hack (egui's monospace face) draws DAX, badges and
-  format strings, as the viewer's `ui-monospace`. The glyphs Selawik lacks come from the faces
-  egui already embeds (Ubuntu Light, Hack, Noto Emoji under OFL, the emoji icon font; listed in
-  `THIRD_PARTY_CRATES.md`): `→ ▶ ● Σ ✔ ✖ ⚠` render. No font in the build has `✓` (U+2713) or `✕`
-  (U+2715), so the app writes `✔` and `×` (close) instead; a test reads the faces' cmaps and
-  checks that every non-ASCII character in the UI's strings has a glyph. No system font is read
-  for the chrome.
+  format strings, as the viewer's `ui-monospace`. The symbols Selawik lacks (`✓ ✕ ⚠ ● ▶`) come from a
+  bundled subset of Noto Sans Symbols 2, then from the renderer's Noto subsets; then, on the desktop, from the faces egui
+  embeds (listed in `THIRD_PARTY_CRATES.md`), of which the browser holds Hack only. A test reads the faces' cmaps and
+  checks that every non-ASCII character in the UI's strings has a glyph. Characters no bundled face has come from
+  the computer's fonts, or the server's in the browser.
 - **`apps/bicraft-web`**: `protocol.rs` (pure, tested natively: the page's configuration, URLs
   relative to the page, reading answers, refetch coalescing, back-off) and `web.rs` (wasm32
   only: the eframe web runner, the browser shell, `fetch`, `EventSource`, `document.title`).
@@ -92,9 +91,8 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
   as with the HTML page. `POST …/api/session` (bearer only) is for native clients and is not used
   here: the page load mints the view, with the same checks as the HTML page.
 - **Browser storage** (decision of 2026-11-04): the app keeps **UI preferences only** in
-  `localStorage`, as page.html keeps its tab and display mode: the theme (light/dark), the fit
-  mode, the ribbon collapsed or not, the remembered tab, the palette's recent commands (ids
-  only), the Report view's panes open or collapsed and their widths, the language chosen. Never a token, a path, a server URL,
+  `localStorage`, as page.html keeps its tab and display mode: the theme, the ribbon collapsed or not, the remembered tab, the palette's recent commands (ids
+  only), the Report view's panes open or collapsed and their widths, the language chosen. Never a token, a disk path, a server URL,
   report data or anything from the snapshot; nothing in `sessionStorage` or IndexedDB. The store
   is the web shell's `PrefsStore`; every access is wrapped, so storage that is blocked, absent or
   full, or a damaged value, gives the defaults and the app keeps working ([design.md](design.md) §8).
@@ -116,8 +114,8 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
 | embed page | none | `/w/<id>/view/embed/`, with `--embed-origin` or `--embed-secret-file` only: the app with no credentials of its own, framed by the allowed origins (docs/embedding.md) |
 
 - `bicraft-cli view FILE`, `mcp --view` and `serve` print (and with `--open` open) the app's URL.
-  `--ui html` prints and serves the HTML page instead and says on stderr that it goes in the next
-  version. A build without the app serves the HTML page and says why; `--ui egui` there is an error.
+  `--ui html` prints and serves the HTML page instead and says on stderr that it will be removed
+  in a later version. A build without the app serves the HTML page and says why; `--ui egui` there is an error.
   The embed page has always been the app, and its address does not change.
 - **A browser that cannot run the app** (no WebAssembly, or neither WebGL 2 nor WebGPU) gets one
   sentence and the link to the HTML page, `?ui=html` (`crates/view/src/webui/boot.js`, in the app's
@@ -160,6 +158,12 @@ the reason. With `--control` the whole app shows, as before: an agent asks for i
   the server answers. A server whose snapshot has a newer format is said in the title row.
 - **Under 860 points of width** a pane opens over the page, one at a time (`crates/ui/src/panes.rs`,
   in every shell).
+
+**The last state.** `bicraft-cli view` keeps what the report last showed as the desktop app does, in the same folder, so either opens on what the other left
+([desktop.md](desktop.md#the-last-state-of-a-report-2026-12-27-g936)): the page gets it in the first snapshot, before the file's data is read. The browser itself stores
+nothing of it. `bicraft-cli serve` keeps no values: only the reader's page, slicers and filters, as before. `mcp --view` shows an agent's session, which keeps nothing.
+There a reader's click still waits for the snapshot being computed (a second at most, or one visual); only the desktop app stops it. Ctrl+C ends `bicraft-cli view`
+after keeping what was last shown, a second at most (exit code 130).
 
 ## Screen readers
 
@@ -269,7 +273,7 @@ cargo build --release -p bicraft-cli
   the binary it ships, prebuilt ones included. `cargo xtask deploy check` fails when the Dockerfile
   lacks any of these or pins another wasm-bindgen than Cargo.lock, and
   `cargo xtask deploy check --binary PATH` fails on a binary without the app.
-- **MSRV.** egui/eframe 0.36 and 0.37 need Rust 1.95, which is the workspace's `rust-version` since
+- **MSRV.** egui/eframe 0.38 needs Rust 1.95, which is the workspace's `rust-version` since
   2026-11-24 (`bicraft-ui`, `bicraft-desktop` and `bicraft-web` inherit it); the CI MSRV job
   builds and tests the whole workspace on it.
 - **CI.** `cargo xtask ci` runs `cargo xtask webui check` (a wasm32 `cargo check` of the app,
@@ -386,6 +390,43 @@ GET parts/icons.bin | templates.bin | basemap.bin | regions.bin | places.bin | l
   Windows with the UI speed test at 100,000 rows (three runs of each build in turns, beside other builds, 2026-12-23):
   dragging, resizing, typing and the Format pane 6.2–7.7 ms a frame at 3, 7.2–9.4 ms at `s`; the times to a drawn
   page overlap from run to run. Not measured in a browser.
+
+## The engine and the browser (2026-12-28, G962)
+
+**What runs where.** The app holds no engine, by design (`cargo xtask layers` keeps it out of `bicraft-ui`): the page draws, and every DAX question, edit and file is
+answered by `bicraft-cli view` or `serve`. The plan by blocks ([batch-evaluation.md](batch-evaluation.md), on unless `BICRAFT_BATCH=0`) is therefore a matter of the server: the page's file is the
+same with it on or off. A question is refused in the browser when the server refuses it, and then on the desktop too.
+
+**Size**, `cargo xtask webui` on Linux, without `wasm-opt`: 21.62 MB (7.46 MB in gzip) before the branches of the new engine, 21.64 MB (7.47 MB) with them, 20 kB more. What the interface gained in between is what a
+report last showed and its option; the engine is not in it.
+
+**Through the app**, 24 questions of the engine bench's star, asked by the page of `bicraft-cli serve` in headless Chromium; from the request to the end of the answer as the page's own
+clock tells it, caches emptied before each, medians of five in turns, release build in 16 units of code without LTO, 4 virtual cores:
+
+| | off | on |
+|---|---|---|
+| 100,000 rows, the 24 together | 102 ms | 91 ms |
+| 1 million rows, the 24 together | 135 ms | 122 ms |
+| a rank by a condition on the outer row, 1 million | 20.7 ms | 3.5 ms |
+| store × category, 2,000 cells, 1 million | 12.3 ms | 8.5 ms |
+| customers active in a year, 1 million ([G963](history/gaps-done.md#g963-counting-the-members-that-a-filtered-grouping-keeps-is-slower-by-the-plan-by-blocks-2026-12-28-closed-2026-12-28)) | 5.9 ms | **11.5 ms** |
+| the most memory the server held, 100,000 and 1 million | 102, 124 MB | 103, 135 MB |
+
+The rank is the whole gain: the 23 other questions together are 4 to 6 % slower with the plan (83 → 87 ms, 114 → 119). The answers are the same on every line.
+
+**The engine itself in a browser, tried.** `bicraft-engine` whole, compiled for `wasm32-wasip1`, ran in a worker of headless Chromium, on one thread, with a hundred lines of JavaScript in place of the system (a clock,
+random numbers, files in memory). It is not part of the product. It opened `.pbix` files and answered 87 questions, on the star at 100,000 and 1 million rows and on three models drawn from a seed, and 164 questions on first rows at both sizes, on and off: every answer is
+that of the native engine, once what [G962](gaps-open.md#g962-the-engine-compiled-for-the-browser-what-is-left-2026-12-28) tells was corrected. Medians of three turns:
+
+| 24 questions of the star | in the browser, off | on | native, one thread, off | on |
+|---|---|---|---|---|
+| 100,000 rows | 58 ms | 30 ms | 23 ms | 12 ms |
+| 1 million rows | 111 ms | 97 ms | 55 ms | 72 ms |
+| memory, 100,000 and 1 million | 59, 60 MB | 59, 61 MB | 56, 77 MB | 56, 78 MB |
+
+The browser's memory is that of the module; the native figure is the most the process held. The module is 84 MB, 26 MB in gzip: the whole session with its connectors, not compiled for size.
+
+What it took, and what is missing, is in [G962](gaps-open.md#g962-the-engine-compiled-for-the-browser-what-is-left-2026-12-28).
 
 ## Tests and checks
 
@@ -619,7 +660,7 @@ the menus call too).
 - **The palette** lists every command, recent ones first (kept in the preferences, `commands`);
   typing filters on the label (English and French), the id, the engine's label and the place,
   accents ignored, letters in order counting. Each row shows the label, its place
-  (`Model › Relationships`), its id and its shortcut; a command that cannot run is greyed with
+  (`Modeling › Relationships`), its id and its shortcut; a command that cannot run is greyed with
   `Unavailable: <reason>`. ↑ ↓, Page Up/Down; Enter runs it as its button does
   (`ribbon::invoke`: the File view's flows, the form when values are missing, else the command,
   a read command's answer in the answer window); Shift+Enter always opens the form; Escape
@@ -892,7 +933,7 @@ difference is the shell's.
 | Rendered mode (theme, data, wallpaper, page background, images) | ✅ bicraft-render | ✅ | the same renderer as `bicraft-cli render` |
 | Wireframe mode (type icon, title, fields per role) | ➖ | ➖ | dropped 2026-12-23: it dates from before the renderer |
 | Page info (size, visual count, theme name, hidden, top-500 note) | ❌ | ❌ | |
-| Visual selection → details panel (issues, fields, data preview 30 rows, position, identity, group members, raw JSON) | partly: the Build pane (type, fields by well) | partly: the same | the egui app edits the fields (Build and Data panes, drag and drop, below); issues, data preview, position and raw JSON not shown yet |
+| Visual selection → details panel (issues, fields, data preview 30 rows, position, identity, group members, raw JSON) | partly: the Build pane (type, fields by well) | partly: the same | the egui app edits the fields (Build and Data panes, drag and drop, below); position is in Format visual's Size and position card, issues in the Problems pane; data preview and raw JSON are not shown |
 | Field editing: Data pane (tables, columns, measures, hierarchies, folders, search, hidden toggle), Build pane (type picker, wells, aggregation, ×), drag and drop to wells and onto visuals | ✅ | ✅ | not in page.html; every edit an engine command (`visual.bind`, `visual.unbind`, `visual.move_field`, `visual.set_aggregation`, `visual.set_type`); readers read-only |
 | Format visual (the Build pane's second sub-tab, ROADMAP M11.22): Visual and General cards (title as free text, subtitle, effects, header icons, tooltips, properties; axes, legend, data labels, data colours, card, table, slicer and image cards by type), search, on/off switches, Reset to default | ✅ | ✅ | not in page.html; every edit an engine command (`visual.set_title`, `visual.format`, `visual.axis`, `visual.tooltip_page`, `image.set`), values read with `visual.props`; the Visual ribbon tab's Format button opens it; no Format visual tab for readers |
 | DAX formula bar: `Name = <DAX>` of the selected measure, calculated column or calculated table, colours, expand, Enter / Esc, autocomplete, signature help, live check | ✅ | ✅ | not in page.html (it shows a measure's DAX read-only in its details); commits through `measure.set`, `column.set`, `partition.set` + `table.rename`, `measure.add`; checks through `dax.validate` on the document's source; readers read-only |
@@ -929,7 +970,7 @@ difference is the shell's.
 | Report-page tooltips (the page drawn small under the pointer) | ✅ | ✅ | page.html: the tooltip page drawn by the server (`GET api/drawn/<page>`) after `view.interact tooltip`, kept per point until the state changes; a served workspace's viewer too (`GET …/view/api/drawn/<page>?v=<view>`, the view's own snapshot) |
 | View as (Modeling › Security › View as: None, Other user, roles, OK; "Now viewing as" banner, Stop viewing) | ✅ | ✅ | not in page.html; `view.interact` view_as, view state (docs/view-snapshot.md "View as"); readers too (`crates/ui/src/tests/view_as_ui_tests.rs`) |
 | Banner of the server's model roles (a reader under `model_roles`: "Model roles applied by the server: N", lock icon, no way to lift them, announced once, focusable) | ✅ | ✅ | page.html too (`renderRoles`, its own polite live region); from the snapshot's `view.model_roles` (docs/auth.md "Model roles"); `crates/ui/src/tests/view_as_ui_tests.rs` |
-| Bookmarks, matrix points, scatter/waterfall/ribbon points | ❌ | ❌ | not in page.html either (gaps.md G29) |
+| Bookmarks, matrix points, scatter and waterfall points | ✅ | ✅ | what is left of clicks on points: gaps.md G29 |
 
 ### Model tab
 
@@ -960,11 +1001,11 @@ difference is the shell's.
 | Language: chrome FR/EN from the browser; generated text from `ui.strings` | ✅ chrome from `--lang`, the settings or the OS, any catalogue file ([translating.md](translating.md)); visuals from the snapshot | ✅ chrome from the settings or `navigator.language` | |
 | Light and dark themes (`prefers-color-scheme`) | ✅ design tokens, light by default, toggle kept | ✅ | the app's choice, not the OS's (design.md §8); page canvas colours are the report's |
 | Empty states (waiting, no report, no pages, no model, snapshot error) | 🟡 | 🟡 | no report (a `.bim`) and no pages ✅ as page.html, without an error bar; snapshot error still the red bar |
-| Remembered tab and display mode (`localStorage`) | ✅ settings file (tab, fit, theme, ribbon) | ✅ `localStorage` (UI preferences only, see "Browser storage") | |
+| Remembered tab and display mode (`localStorage`) | ✅ settings file (tab, theme, ribbon) | ✅ `localStorage` (UI preferences only, see "Browser storage") | |
 | Hostile-input caps (500 visuals, 300 tables, 1500 relationships, virtualized lists) | ✅ renderer caps | ✅ | |
 | Narrow / mobile layout (≤ 860 px stacks the panels) | ✅ | ✅ | the panes open over the page, one at a time |
 | Touch | ➖ | 🟡 egui touch events | untested |
-| Accessibility: roles, `aria-*`, keyboard focus on visuals (Enter/Space) | 🟡 AccessKit tree, every control named (EN, FR); Ctrl+F6 sections, Tab inside a section, modal dialogs that give the focus back, the focus ring (docs/desktop.md "Keyboard navigation") | 🟡 eframe web AccessKit, the same code; F6 and Ctrl+F6 not checked in a browser | visuals are not focusable items |
+| Accessibility: roles, `aria-*`, keyboard focus on visuals (Enter/Space) | 🟡 AccessKit tree, every control named (EN, FR); Ctrl+F6 sections, Tab inside a section, modal dialogs that give the focus back, the focus ring (docs/desktop.md "Keyboard navigation") | 🟡 the same code; eframe drops the accessibility tree, so the page holds the window in words (Screen readers) | each visual is a Tab stop |
 | Keyboard: Escape; Ctrl+O; the command palette (Ctrl+Shift+P, or the title row's search); the registry's shortcuts (Ctrl+M, Ctrl+Z, Ctrl+Y, Ctrl+N, Ctrl+Shift+S, Delete, F5 Refresh or Reload) | ✅ | ✅ F5 kept from the browser; New is Alt+N (browsers keep Ctrl+N) | M11, "Keyboard in the browser" |
 | Errors never crash the page | ✅ | ✅ | |
 
@@ -988,7 +1029,7 @@ difference is the shell's.
   title row, tab row and ribbon card, status bar, light by default with a kept dark toggle.
 - The ribbon is built from the engine's command registry (ROADMAP M11): every ribbon-placed
   command is a button of its tab and group (Home, Insert, Modeling, Design, Analyze, View, Optimize, and the
-  contextual Visual, Table and Measure tabs), greyed with the session's reason; menu-placed ones
+  contextual Format, Visual, Table and Measure tabs), greyed with the session's reason; menu-placed ones
   are in the right-click menus. The browser links no engine: both shells compile the same table,
   `crates/ui/src/registry_table.rs`, generated from `bicraft_engine::COMMANDS` and checked by a
   test, and read the enabled state from the snapshot (`commands.disabled`, computed by the
@@ -1002,7 +1043,8 @@ difference is the shell's.
   dropped on the canvas are ignored (no paths in a browser). Everywhere else the two shells draw the same frames.
 - The File view: Open lists Recent and Browse (the server workspace's files on `bicraft-cli serve`;
   nothing on `bicraft-cli view`), no Servers; Export and Save As take a workspace-relative name instead
-  of the Save dialog; New creates the project at the workspace's root; no template tile.
+  of the Save dialog; New creates the project at the workspace's root; no From a template (.pbit) tile (the
+  built-in templates are there).
 - `bicraft-cli view` runs no engine command: its page opens as the viewer
   ([its page](#the-page-of-bicraft-cli-view)).
 - Keyboard reservation: New is Alt+N instead of Ctrl+N, shown in its tooltip and palette row
@@ -1053,4 +1095,4 @@ difference is the shell's.
    row of the interaction table, plus a headless-browser smoke test of `/app/` where a browser
    is available (wasm-bindgen-test, or Edge/Chrome headless with WebGL via SwiftShader).
 4. Make `/app/` the default (`/` redirects, `--ui html` keeps the old page for a release): done
-   2026-12-23. Then remove `page.html` and its tests, in the version after.
+   2026-12-23. Left: remove `page.html` and its tests, in a later version.

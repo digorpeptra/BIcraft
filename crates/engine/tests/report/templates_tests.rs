@@ -125,6 +125,29 @@ fn every_template_chart_is_large_enough_for_desktop_to_draw() {
     assert!(small.is_empty(), "too small for Desktop: {small:#?}");
 }
 
+/// A share none of whose rows is on target is 0 %, not a missing value (G534); one of no row at all has none.
+#[test]
+fn a_share_with_nothing_on_target_is_zero() {
+    // the row furthest from its target, and no row
+    for (id, share, late) in [
+        ("support", "[Reply within target]", "Ticket[First reply min]"),
+        ("care", "[Seen within target %]", "Visit[Minutes to clinician]"),
+        ("supply-chain", "[On-time %]", "'PO line'[Actual days]"),
+    ] {
+        let mut s = Session::new();
+        run(&mut s, "template.new", json!({"id": id, "lang": "en"}));
+        let q = format!(
+            "EVALUATE VAR m = MAX({late}) RETURN ROW(\"off\", CALCULATE({share}, {late} = m), \"none\", CALCULATE({share}, {late} = -1))"
+        );
+        let r = run(&mut s, "dax.evaluate", json!({"query": q}))["results"][0]["rows"][0].clone();
+        assert_eq!(
+            (r["[off]"].as_f64(), r["[none]"].is_null()),
+            (Some(0.0), true),
+            "{id} {share}: {r}"
+        );
+    }
+}
+
 #[test]
 fn template_list_lists_every_template_in_each_language() {
     let s = Session::new();

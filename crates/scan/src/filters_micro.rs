@@ -100,6 +100,7 @@ fn filters_micro() {
     for t in [1usize, configured_threads()] {
         for (filter, preds) in &filters {
             let sel = Selection {
+                spans: Vec::new(),
                 rows: n,
                 preds: preds.clone(),
                 masks: Vec::new(),

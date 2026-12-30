@@ -25,7 +25,7 @@ const MAX_FORMATTED: f64 = 1e15;
 /// A scroll bar of a layout: `count` items of which `shown` fit whole, from item `first`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scroll {
-    /// What the items are: `cards`, `items`, `rows` or `columns`, or `tree`: steps of an organization chart.
+    /// What the items are: `cards`, `items`, `rows`, `columns`, `categories` or `multiples`, or `tree`: steps of an organization chart.
     pub unit: &'static str,
     /// It runs sideways.
     pub across: bool,
@@ -49,7 +49,7 @@ pub struct Scroll {
 
 impl Scroll {
     /// The golden tests' form (the TypeScript writes the same object).
-    pub(crate) fn json(&self) -> Value {
+    pub fn json(&self) -> Value {
         let mut o = json!({
             "unit": self.unit, "across": self.across, "first": self.first, "shown": self.shown,
             "count": self.count, "per": self.per, "step": self.step, "area": self.area,
@@ -59,6 +59,12 @@ impl Scroll {
             o["start"] = json!(self.start);
         }
         o
+    }
+
+    /// The bar `by` pixels further right.
+    pub(crate) fn shift_x(&mut self, by: f64) {
+        self.area[0] = r2(self.area[0] + by);
+        self.bar[0] = r2(self.bar[0] + by);
     }
 
     /// The bar on the other side of a visual `w` pixels wide.
@@ -81,8 +87,15 @@ pub(crate) fn whole(v: Option<&Value>, max: usize, def: usize) -> usize {
     }
 }
 
-/// Draws a scroll bar's thumb and records the bar (`s.thumb` is computed here).
-pub(crate) fn scroll_bar(out: &mut Out, k: &Look, mut s: Scroll) {
+/// Draws a scroll bar's thumb and records the bar.
+pub(crate) fn scroll_bar(out: &mut Out, k: &Look, s: Scroll) {
+    let (p, s) = thumb(k, s);
+    out.prims.push(p);
+    out.scroll.push(s);
+}
+
+/// The thumb of scroll bar `s` as drawn, and the bar with its thumb's place.
+pub(crate) fn thumb(k: &Look, mut s: Scroll) -> (Prim, Scroll) {
     let [x, y, w, h] = s.bar;
     let track = if s.across { w } else { h };
     let len = (s.shown as f64 / s.count.max(1) as f64 * track)
@@ -100,24 +113,24 @@ pub(crate) fn scroll_bar(out: &mut Out, k: &Look, mut s: Scroll) {
     if let Prim::Rect { deco, .. } = &mut p {
         deco.rx = 2.5;
     }
-    out.prims.push(p);
     s.step = r2(s.step);
     s.area = s.area.map(r2);
     s.bar = s.bar.map(r2);
     s.thumb = [r2(at), r2(len)];
-    out.scroll.push(s);
+    (p, s)
 }
 
 /// Records the layout's scroll bars for the app, which lays its own over them
 /// (`crates/ui/src/visual_scroll.rs`): `all` items of the visual's whole result, down.
-pub(crate) fn scroll_regions(cv: &mut Canvas, ctx: &Ctx<'_>, out: &Out, all: usize) {
-    for s in &out.scroll {
+pub(crate) fn scroll_regions(cv: &mut Canvas, ctx: &Ctx<'_>, scroll: &[Scroll], all: usize) {
+    for s in scroll {
         let f = |b: [f64; 4]| (b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32);
         let bar = f(s.bar);
         let v = ScrollView {
             unit: s.unit,
             across: s.across,
-            second: s.across,
+            // (the one bar of a visual's categories keeps its place under the visual's name)
+            second: s.across && s.unit != "categories",
             first: s.first,
             shown: s.shown,
             count: s.count,

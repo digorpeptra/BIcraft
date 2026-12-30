@@ -11,6 +11,7 @@
 
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 
 use base64::Engine as _;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -19,6 +20,7 @@ use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::tls::RootCerts;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::time::Duration::NotHappening;
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, RustlsConnector, TcpConnector,
     Transport, TransportAdapter,
@@ -39,7 +41,42 @@ fn other(why: impl Into<String>) -> ureq::Error {
 /// The resolver of a client without a rule on addresses: a name a proxy will look up is not looked up here,
 /// where a company's network may not know it.
 #[derive(Debug, Default)]
-pub struct Names(DefaultResolver);
+pub struct Names(Lookup);
+
+/// ureq's own resolver, whose thread for a lookup with a time limit ends after it was let go
+/// ([`crate::threads`]): ureq detaches it as it ends.
+#[derive(Debug, Default)]
+pub struct Lookup(DefaultResolver);
+
+impl Resolver for Lookup {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        // (without a limit, ureq starts no thread)
+        let unlimited = NextTimeout {
+            after: NotHappening,
+            ..timeout
+        };
+        if timeout.after.is_not_happening() {
+            return self.0.resolve(uri, config, unlimited);
+        }
+        let (tx, found) = sync_channel(1);
+        let (uri, config) = (uri.clone(), config.clone());
+        let thread = std::thread::Builder::new().name("bicraft-lookup".into());
+        crate::threads::let_go(thread, move || {
+            // (nobody listens any more once the time is over)
+            let _ = tx.send(DefaultResolver::default().resolve(&uri, &config, unlimited));
+        })?;
+        match found.recv_timeout(*timeout.after) {
+            Ok(found) => found,
+            Err(RecvTimeoutError::Timeout) => Err(ureq::Error::Timeout(timeout.reason)),
+            Err(RecvTimeoutError::Disconnected) => Err(other("the lookup of the server's name stopped")),
+        }
+    }
+}
 
 impl Resolver for Names {
     fn resolve(
@@ -223,7 +260,7 @@ fn dial(p: &Proxy, details: &ConnectionDetails) -> Result<Box<dyn Transport>, ur
         .address()
         .parse()
         .map_err(|_| other(format!("{}: the proxy's address is not readable", p.setting)))?;
-    let addrs = DefaultResolver::default()
+    let addrs = Lookup::default()
         .resolve(&uri, details.config, details.timeout)
         .map_err(down)?;
     let at = with(details, &uri, addrs, details.timeout);
@@ -537,5 +574,29 @@ impl Transport for Secure {
 
     fn is_tls(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ureq::unversioned::transport::time::Duration;
+
+    #[test]
+    fn a_lookup_with_a_limit_gives_what_one_without_gives() {
+        let (lookup, config) = (Lookup::default(), Config::default());
+        let ask = |after: Duration| {
+            let reason = ureq::Timeout::Resolve;
+            let uri = Uri::from_static("http://127.0.0.1:81/x");
+            let limit = NextTimeout {
+                after,
+                reason,
+                ..NextTimeout::default()
+            };
+            lookup.resolve(&uri, &config, limit)
+        };
+        let found = ask(Duration::from_secs(60)).unwrap();
+        assert_eq!(*found, *ask(NotHappening).unwrap());
+        assert_eq!(found.iter().map(|a| a.port()).collect::<Vec<_>>(), [81]);
     }
 }

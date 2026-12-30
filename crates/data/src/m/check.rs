@@ -303,6 +303,10 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Walked {
                             stack.push(Work::Type(x));
                         }
                     }
+                    TypeExpr::Function(params, returns) => {
+                        stack.push(Work::Type(returns));
+                        stack.push(Work::Type(params));
+                    }
                     TypeExpr::Expr(x) => stack.push(Work::Expr(x)),
                 }
                 continue;

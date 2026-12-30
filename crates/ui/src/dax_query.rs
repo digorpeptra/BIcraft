@@ -84,6 +84,8 @@ pub struct Res {
     pub grid: Option<Grid>,
     pub row_count: usize,
     pub truncated: bool,
+    /// `past_currency`: its columns that hold an amount past the largest one.
+    pub past: Value,
 }
 
 /// The last Run of a tab.
@@ -827,6 +829,7 @@ fn result(v: &Value) -> Res {
             .and_then(Value::as_u64)
             .map_or(rows, |n| usize::try_from(n).unwrap_or(usize::MAX)),
         truncated: v.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+        past: json!({"past_currency": v.get("past_currency")}),
         grid,
     }
 }
@@ -1476,6 +1479,7 @@ fn results_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
             ui.label(RichText::new(format!("· {ms:.0} ms")).color(t.text_dim));
         }
     });
+    crate::past_currency::show(ui, crate::past_currency::said(&res.past, l).as_deref(), t.text);
     ui.add_space(2.0);
     let max_h = (rect.max.y - ui.cursor().min.y - 32.0).max(answer::ROW_H * 4.0);
     match res.grid.as_mut() {

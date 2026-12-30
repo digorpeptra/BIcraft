@@ -337,26 +337,25 @@ impl Stream {
     pub(crate) fn spawn(reader: Box<dyn std::io::Read + Send>) -> Stream {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Piece>(AHEAD);
         let mut reader = reader;
-        let spawned = std::thread::Builder::new()
-            .name("bicraft-m-inflate".into())
-            .spawn(move || {
-                loop {
-                    let mut chunk = vec![0u8; CHUNK];
-                    let piece = match reader.read(&mut chunk) {
-                        Ok(n) => {
-                            chunk.truncate(n);
-                            Ok(chunk)
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => Err(e.to_string()),
-                    };
-                    let last = !matches!(&piece, Ok(c) if !c.is_empty());
-                    // the receiver gone: the tokens are no longer wanted
-                    if tx.send(piece).is_err() || last {
-                        return;
+        let thread = std::thread::Builder::new().name("bicraft-m-inflate".into());
+        let spawned = bicraft_env::threads::let_go(thread, move || {
+            loop {
+                let mut chunk = vec![0u8; CHUNK];
+                let piece = match reader.read(&mut chunk) {
+                    Ok(n) => {
+                        chunk.truncate(n);
+                        Ok(chunk)
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => Err(e.to_string()),
+                };
+                let last = !matches!(&piece, Ok(c) if !c.is_empty());
+                // the receiver gone: the tokens are no longer wanted
+                if tx.send(piece).is_err() || last {
+                    return;
                 }
-            });
+            }
+        });
         let mut s = Stream {
             buf: String::new(),
             pos: 0,

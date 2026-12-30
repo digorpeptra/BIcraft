@@ -12,8 +12,12 @@ exclude.workspace = true
 [features]
 # The organization's own authorities, for the TLS clients (`authority`).
 authority = ["dep:base64", "dep:rustls", "dep:rustls-native-certs", "dep:ureq", "dep:webpki", "dep:webpki-roots"]
+# The cuts of the loops may be drawn at random (`seams`): the tests of the crates above alone turn it on.
+drawn-seams = []
 
 [dependencies]
+# The checksum of what is set aside (`aside`); already in the build (MIT/Apache-2.0).
+crc32fast.workspace = true
 # Unicode's normalisation and character classes (`names`), for the file names macOS compares and
 # refuses by them. Already in the build through `url` (Unicode-3.0).
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }

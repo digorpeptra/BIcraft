@@ -296,8 +296,16 @@ fn text_string(s: &str) -> String {
         return out;
     }
     let mut out = String::from("<FEFF");
-    for u in s.encode_utf16().take(4000) {
-        let _ = write!(out, "{u:04X}");
+    let mut left = 4000usize;
+    for c in s.chars() {
+        // (never the first half of a character alone)
+        let Some(rest) = left.checked_sub(c.len_utf16()) else {
+            break;
+        };
+        left = rest;
+        for u in c.encode_utf16(&mut [0; 2]) {
+            let _ = write!(out, "{u:04X}");
+        }
     }
     out.push('>');
     out
@@ -2063,6 +2071,9 @@ mod tests {
         assert_eq!(num(f32::NAN), "0");
         assert_eq!(num(1e30), "10000000");
         assert_eq!(text_string("Aé"), "<FEFF004100E9>");
+        // cut between two characters, not in one
+        let long = text_string(&format!("a{}", "\u{1f600}".repeat(2_000)));
+        assert!(long.ends_with("D83DDE00>"), "{}", long.len());
         let t = subset_tag(3, &[1u16, 2].into_iter().collect());
         assert!(t.len() == 6 && t.chars().all(|c| c.is_ascii_uppercase()));
     }

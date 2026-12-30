@@ -17,7 +17,7 @@ use super::{Agg, ColId, Entry, EntryKey, RelKey, linear};
 type ByBase = HashMap<Vec<u64>, Vec<Arc<EntryKey>>>;
 
 /// The grouped scans kept.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Entries {
     all: HashMap<Arc<EntryKey>, Arc<Entry>>,
     /// Those that have groups, by [`family`].
@@ -41,12 +41,17 @@ impl Entries {
         self.all.contains_key(key)
     }
 
-    pub(super) fn values(&self) -> impl Iterator<Item = &Arc<Entry>> {
+    pub(super) fn values(&self) -> impl ExactSizeIterator<Item = &Arc<Entry>> {
         self.all.values()
     }
 
-    pub(super) fn insert(&mut self, key: EntryKey, e: Arc<Entry>) {
-        let key = Arc::new(key);
+    /// Each scan and its key.
+    pub(super) fn into_all(self) -> impl Iterator<Item = (Arc<EntryKey>, Arc<Entry>)> {
+        self.all.into_iter()
+    }
+
+    pub(super) fn insert(&mut self, key: impl Into<Arc<EntryKey>>, e: Arc<Entry>) {
+        let key = key.into();
         if self.all.insert(Arc::clone(&key), e).is_none() {
             self.file(key);
         }

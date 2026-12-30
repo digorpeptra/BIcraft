@@ -2,19 +2,20 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use bicraft_env::aside::Growing;
+
 use super::huffman::limited_code_lengths;
 use super::ids::Entries;
-use super::{EncodeOptions, StringCompression};
-use crate::Error;
+use super::{EncodeOptions, StringCompression, unwritten};
 use crate::dictionary::{
     CHARSET_MULTIPLE, CHARSET_SINGLE, INVALID_BIN_COUNT, PAGE_BEGIN_MARK, PAGE_END_MARK, XM_TYPE_LONG,
     XM_TYPE_REAL, XM_TYPE_STRING,
 };
 use crate::huffman::{BitWriter, HuffmanCode};
+use crate::{Error, TextPool};
 
 /// A written dictionary and the facts the metadata needs.
 pub(super) struct Written {
-    pub bytes: Vec<u8>,
     pub len: u64,
     /// 4 or 8 for long dictionaries, 8 for reals, `None` for strings.
     pub element_size: Option<u32>,
@@ -43,7 +44,12 @@ fn header(out: &mut Vec<u8>, type_tag: i32, h: (i32, u32, u32, u32)) {
     out.extend_from_slice(&INVALID_BIN_COUNT.to_le_bytes());
 }
 
-pub(super) fn write(values: &Entries<'_>, options: &EncodeOptions) -> Result<Written, Error> {
+/// Writes the dictionary of `values` in `file`.
+pub(super) fn write(
+    values: &Entries<'_>,
+    options: &EncodeOptions,
+    file: &mut Growing,
+) -> Result<Written, Error> {
     let mut out = Vec::new();
     match values {
         Entries::Long(v) => {
@@ -56,37 +62,73 @@ pub(super) fn write(values: &Entries<'_>, options: &EncodeOptions) -> Result<Wri
             let size: u32 = if narrow { 4 } else { 8 };
             out.extend_from_slice(&(v.len() as u64).to_le_bytes());
             out.extend_from_slice(&size.to_le_bytes());
-            for &n in v {
-                if narrow {
-                    out.extend_from_slice(&(n as i32).to_le_bytes());
-                } else {
-                    out.extend_from_slice(&n.to_le_bytes());
+            file.reserve(v.len().saturating_mul(size as usize).saturating_add(out.len()));
+            for some in v.chunks(WORDS) {
+                for &n in some {
+                    if narrow {
+                        out.extend_from_slice(&(n as i32).to_le_bytes());
+                    } else {
+                        out.extend_from_slice(&n.to_le_bytes());
+                    }
                 }
+                file.put(&out).map_err(unwritten)?;
+                out.clear();
             }
-            Ok(numeric(out, v.len(), size))
+            file.put(&out).map_err(unwritten)?;
+            Ok(numeric(v.len(), size))
         }
         Entries::Real(v) => {
             header(&mut out, XM_TYPE_REAL, REAL_HASH);
             out.extend_from_slice(&(v.len() as u64).to_le_bytes());
             out.extend_from_slice(&8u32.to_le_bytes());
-            for r in v {
-                out.extend_from_slice(&r.to_le_bytes());
+            file.reserve(v.len().saturating_mul(8).saturating_add(out.len()));
+            for some in v.chunks(WORDS) {
+                out.extend(some.iter().flat_map(|r| r.to_le_bytes()));
+                file.put(&out).map_err(unwritten)?;
+                out.clear();
             }
-            Ok(numeric(out, v.len(), 8))
+            file.put(&out).map_err(unwritten)?;
+            Ok(numeric(v.len(), 8))
         }
-        Entries::Text(v) => strings(out, v, options),
+        Entries::Text(v) => strings(file, v.as_slice(), options),
+        Entries::Pool(v) => strings(file, *v, options),
     }
 }
 
-fn numeric(bytes: Vec<u8>, len: usize, size: u32) -> Written {
+fn numeric(len: usize, size: u32) -> Written {
     Written {
-        bytes,
         len: len as u64,
         element_size: Some(size),
         longest: 0,
         used_chars: 0,
         compressed_pages: 0,
         compressed_bytes: 0,
+    }
+}
+
+/// The strings of a dictionary in the order of their ids.
+trait Strings: Sync {
+    fn count(&self) -> usize;
+    fn string(&self, i: usize) -> &str;
+}
+
+impl<S: AsRef<str> + Sync> Strings for [S] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn string(&self, i: usize) -> &str {
+        self.get(i).map_or("", S::as_ref)
+    }
+}
+
+impl Strings for TextPool {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn string(&self, i: usize) -> &str {
+        self.get(i).unwrap_or_default()
     }
 }
 
@@ -98,13 +140,14 @@ struct Page {
 }
 
 impl Page {
-    fn of(strings: &[impl AsRef<str>]) -> Self {
+    /// The page of the strings `range` of `strings`, `units` of them in all.
+    fn of<S: Strings + ?Sized>(strings: &S, range: std::ops::Range<usize>, units: u64) -> Self {
         let mut page = Page {
-            units: Vec::new(),
-            ends: Vec::with_capacity(strings.len()),
+            units: Vec::with_capacity(usize::try_from(units).unwrap_or(0)),
+            ends: Vec::with_capacity(range.len()),
         };
-        for s in strings {
-            let s = s.as_ref();
+        for i in range {
+            let s = strings.string(i);
             if s.is_ascii() {
                 page.units.extend(s.bytes().map(u16::from));
             } else {
@@ -136,14 +179,35 @@ struct Store {
     compressed: bool,
     /// [`Page::chars`].
     chars: u64,
+    /// Some string is empty.
+    empty: bool,
 }
 
 /// Pages from which they are written on several threads (few in tests).
 const PARALLEL_PAGES: usize = if cfg!(test) { 2 } else { 4 };
 
-/// The stores of `pages` (each some of the column's strings), in order.
-fn stores<S: AsRef<str> + Sync>(pages: &[&[S]], mode: StringCompression) -> Result<Vec<Store>, Error> {
-    let one = |i: usize| page_store(&Page::of(pages.get(i).copied().unwrap_or_default()), mode);
+/// Numbers put in the file at once.
+const WORDS: usize = 1 << 13;
+
+/// Pages written before their stores are put in the file: enough for every thread, their bytes held twice.
+const TOGETHER: usize = if cfg!(test) { 3 } else { 64 };
+
+/// Strings whose units are counted by a thread at once.
+const COUNTED: usize = 1 << 16;
+
+/// Some strings that make a page: the first of them, how many, and their units, terminators included.
+type Span = (usize, usize, u64);
+
+/// The stores of `pages`, in order.
+fn stores<S: Strings + ?Sized>(
+    strings: &S,
+    pages: &[Span],
+    mode: StringCompression,
+) -> Result<Vec<Store>, Error> {
+    let one = |i: usize| {
+        let (from, count, chars) = pages.get(i).copied().unwrap_or_default();
+        page_store(&Page::of(strings, from..from.saturating_add(count), chars), mode)
+    };
     if pages.len() < PARALLEL_PAGES {
         return (0..pages.len()).map(one).collect();
     }
@@ -177,10 +241,12 @@ pub(crate) fn on_threads<T: Send>(n: usize, one: impl Fn(usize) -> T + Sync) -> 
         }
     };
     let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    let around = bicraft_env::seams::Around::here();
     std::thread::scope(|s| {
         // (a thread that does not start leaves its work to the others)
+        let help = || around.run(work);
         let handles: Vec<_> = (1..threads.min(n))
-            .filter_map(|_| std::thread::Builder::new().spawn_scoped(s, work).ok())
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(s, help).ok())
             .collect();
         let mut done = work();
         for h in handles {
@@ -199,86 +265,124 @@ pub(crate) fn on_threads<T: Send>(n: usize, one: impl Fn(usize) -> T + Sync) -> 
         .collect()
 }
 
-fn strings<S: AsRef<str> + Sync>(
-    mut out: Vec<u8>,
-    values: &[S],
+/// The pages of `values`, of at most `limit` units each unless one string has more, and the units of the
+/// longest string.
+fn paged<S: Strings + ?Sized>(values: &S, limit: u64) -> (Vec<Span>, u64) {
+    let units = |s: &str| {
+        if s.is_ascii() {
+            s.len() as u64
+        } else {
+            s.encode_utf16().count() as u64
+        }
+    };
+    let (mut pages, mut longest) = (Vec::<Span>::new(), 0u64);
+    let starts: Vec<usize> = (0..values.count()).step_by(COUNTED).collect();
+    // some counted at a time, so that the counts of ten million strings are not held
+    for some in starts.chunks(TOGETHER) {
+        let counted = on_threads(some.len(), |i| {
+            let from = some.get(i).copied().unwrap_or(0);
+            let strings = from..from.saturating_add(COUNTED).min(values.count());
+            strings.map(|i| units(values.string(i))).collect::<Vec<u64>>()
+        });
+        for (from, counts) in some.iter().zip(counted) {
+            for (i, units) in (*from..).zip(counts) {
+                longest = longest.max(units);
+                let need = units.saturating_add(1);
+                match pages.last_mut() {
+                    Some((_, count, chars)) if chars.saturating_add(need) <= limit => {
+                        *count += 1;
+                        *chars = chars.saturating_add(need);
+                    }
+                    _ => pages.push((i, 1, need)),
+                }
+            }
+        }
+    }
+    (pages, longest)
+}
+
+fn strings<S: Strings + ?Sized>(
+    file: &mut Growing,
+    values: &S,
     options: &EncodeOptions,
 ) -> Result<Written, Error> {
+    let mut out = Vec::new();
     header(&mut out, XM_TYPE_STRING, STRING_HASH);
     let limit = options.max_page_chars.clamp(1, u64::from(u32::MAX));
-    // Split into pages by character count (terminators included).
-    let mut starts: Vec<usize> = Vec::new();
-    let mut chars_on_page = 0u64;
-    let mut longest = 0u64;
-    for (i, s) in values.iter().map(S::as_ref).enumerate() {
-        let units = if s.is_ascii() {
-            s.len()
-        } else {
-            s.encode_utf16().count()
-        };
-        longest = longest.max(units as u64);
-        let need = units as u64 + 1;
-        if starts.is_empty() || chars_on_page.saturating_add(need) > limit {
-            starts.push(i);
-            chars_on_page = 0;
-        }
-        chars_on_page = chars_on_page.saturating_add(need);
+    let (pages, longest) = paged(values, limit);
+    if u32::try_from(pages.len()).is_err() {
+        return Err(Error::LimitExceeded(format!("{} dictionary pages", pages.len())));
     }
-    if u32::try_from(starts.len()).is_err() {
-        return Err(Error::LimitExceeded(format!("{} dictionary pages", starts.len())));
-    }
-    let pages: Vec<&[S]> = starts
-        .iter()
-        .enumerate()
-        .map(|(i, &from)| {
-            let to = starts.get(i + 1).copied().unwrap_or(values.len());
-            values.get(from..to).unwrap_or_default()
-        })
-        .collect();
-    out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+    let len = values.count();
+    out.extend_from_slice(&(len as u64).to_le_bytes());
     out.push(1); // store_compressed: Desktop writes 1 even without compressed pages
     out.extend_from_slice(&longest.to_le_bytes());
     out.extend_from_slice(&(pages.len() as u64).to_le_bytes());
-    let mut handles: Vec<(u32, u32)> = Vec::with_capacity(values.len());
+    // where each text starts in its page, and how many each page has
+    let mut offsets: Vec<u32> = Vec::with_capacity(len);
+    let mut of_page: Vec<usize> = Vec::with_capacity(pages.len());
     let mut used_total = 0u64;
     let mut compressed_pages = 0u64;
     let mut compressed_bytes = 0u64;
-    let stores = stores(&pages, options.string_compression)?;
-    for (page_no, ((page, start), store)) in pages.iter().zip(&starts).zip(stores).enumerate() {
-        let page_no = page_no as u32;
-        // mask: 1 on compressed pages, 0 on plain ones (engine-written dictionaries)
-        out.extend_from_slice(&u64::from(store.compressed).to_le_bytes());
-        out.push(u8::from(page.iter().any(|s| s.as_ref().is_empty())));
-        out.extend_from_slice(&(*start as u64).to_le_bytes());
-        out.extend_from_slice(&(page.len() as u64).to_le_bytes());
-        out.push(u8::from(store.compressed));
-        out.extend_from_slice(&PAGE_BEGIN_MARK);
-        out.extend_from_slice(&store.bytes);
-        out.extend_from_slice(&PAGE_END_MARK);
-        if store.compressed {
-            // the store starts with total bits (u32), the character-set mode (u32) and the
-            // buffer size (u64)
-            let buffer = store
-                .bytes
-                .get(8..16)
-                .and_then(|b| <[u8; 8]>::try_from(b).ok())
-                .map_or(0, u64::from_le_bytes);
-            compressed_pages += 1;
-            compressed_bytes = compressed_bytes.saturating_add(buffer);
-        } else {
-            used_total += store.chars;
+    let mut written = 0usize;
+    for some in pages.chunks(TOGETHER) {
+        for ((start, count, _), store) in some.iter().zip(stores(values, some, options.string_compression)?) {
+            // mask: 1 on compressed pages, 0 on plain ones (engine-written dictionaries)
+            out.extend_from_slice(&u64::from(store.compressed).to_le_bytes());
+            out.push(u8::from(store.empty));
+            out.extend_from_slice(&(*start as u64).to_le_bytes());
+            out.extend_from_slice(&(*count as u64).to_le_bytes());
+            out.push(u8::from(store.compressed));
+            out.extend_from_slice(&PAGE_BEGIN_MARK);
+            file.put(&out).map_err(unwritten)?;
+            file.put(&store.bytes).map_err(unwritten)?;
+            written = written
+                .saturating_add(out.len())
+                .saturating_add(store.bytes.len());
+            out.clear();
+            out.extend_from_slice(&PAGE_END_MARK);
+            if store.compressed {
+                // the store starts with total bits (u32), the character-set mode (u32) and the
+                // buffer size (u64)
+                let buffer = store
+                    .bytes
+                    .get(8..16)
+                    .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                    .map_or(0, u64::from_le_bytes);
+                compressed_pages += 1;
+                compressed_bytes = compressed_bytes.saturating_add(buffer);
+            } else {
+                used_total += store.chars;
+            }
+            of_page.push(store.offsets.len());
+            offsets.extend(store.offsets);
         }
-        handles.extend(store.offsets.into_iter().map(|o| (o, page_no)));
+        // the room the others will take, as the first ones tell: the file is not copied each time it grows
+        if of_page.len() == TOGETHER && pages.len() > TOGETHER {
+            let each = written / TOGETHER;
+            let left = pages.len().saturating_sub(TOGETHER).saturating_mul(each);
+            file.reserve(
+                left.saturating_add(left / 16)
+                    .saturating_add(len.saturating_mul(8)),
+            );
+        }
     }
-    out.extend_from_slice(&(handles.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(offsets.len() as u64).to_le_bytes());
     out.extend_from_slice(&8u32.to_le_bytes());
-    for (offset, page) in handles {
-        out.extend_from_slice(&offset.to_le_bytes());
-        out.extend_from_slice(&page.to_le_bytes());
+    let mut offsets = offsets.into_iter();
+    for (page, count) in (0u32..).zip(of_page) {
+        for offset in offsets.by_ref().take(count) {
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&page.to_le_bytes());
+            if out.len() >= 8 * WORDS {
+                file.put(&out).map_err(unwritten)?;
+                out.clear();
+            }
+        }
     }
+    file.put(&out).map_err(unwritten)?;
     Ok(Written {
-        bytes: out,
-        len: values.len() as u64,
+        len: len as u64,
         element_size: None,
         longest,
         used_chars: used_total,
@@ -302,6 +406,7 @@ fn page_store(page: &Page, mode: StringCompression) -> Result<Store, Error> {
         offsets,
         compressed,
         chars,
+        empty: page.strings().any(<[u16]>::is_empty),
     };
     if let Some(c) = packed {
         if mode != StringCompression::WhenSmaller {
@@ -372,6 +477,12 @@ fn compressed(page: &Page, least: usize) -> Option<(Vec<u8>, Vec<u32>)> {
     let mut offsets = Vec::with_capacity(page.ends.len());
     for s in page.strings() {
         offsets.push(u32::try_from(w.bit_len()).ok()?);
+        // (two codewords of 15 bits at most are written at once)
+        let (twos, s) = if single { s.as_chunks::<2>() } else { (&[][..], s) };
+        for [a, b] in twos {
+            let ((c, l), (d, m)) = (codeword(*a as u8), codeword(*b as u8));
+            w.push(c << m | d, l + m);
+        }
         for u in s {
             let [low, high] = u.to_le_bytes();
             let (c, l) = codeword(low);
@@ -443,8 +554,10 @@ mod tests {
                 ..EncodeOptions::default()
             };
             let texts: Vec<&str> = values.iter().map(String::as_str).collect();
-            let written = strings(Vec::new(), &texts, &options).unwrap();
-            let read = crate::parse_dictionary(&written.bytes).unwrap();
+            let mut file = Growing::in_memory();
+            strings(&mut file, texts.as_slice(), &options).unwrap();
+            let bytes = file.finish().unwrap().into_vec().unwrap();
+            let read = crate::parse_dictionary(&bytes).unwrap();
             assert_eq!(read.values, DictionaryValues::Text(values.clone()));
             if let DictionaryValues::Text(t) = &read.values {
                 assert!(
@@ -465,11 +578,16 @@ mod tests {
                 assert!(to == values.len() || chars(from, to + 1) > limit);
             }
             // cut anywhere, the pages are those `page_store` gives one by one
-            let pages: Vec<&[&str]> = texts.chunks(1 + below(700) as usize).collect();
-            let together = stores(&pages, mode).unwrap();
+            let each = 1 + below(700) as usize;
+            let starts = (0..texts.len()).step_by(each);
+            let pages: Vec<Span> = starts
+                .map(|from| (from, each.min(texts.len() - from), 0))
+                .collect();
+            let texts = texts.as_slice();
+            let together = stores(texts, &pages, mode).unwrap();
             assert_eq!(together.len(), pages.len());
-            for (page, store) in pages.iter().zip(together) {
-                let alone = page_store(&Page::of(page), mode).unwrap();
+            for ((from, count, _), store) in pages.iter().zip(together) {
+                let alone = page_store(&Page::of(texts, *from..from + count, 0), mode).unwrap();
                 assert_eq!((store.bytes, store.offsets), (alone.bytes, alone.offsets));
                 assert_eq!((store.compressed, store.chars), (alone.compressed, alone.chars));
             }

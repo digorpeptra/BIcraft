@@ -115,3 +115,9 @@ impl<R: Read> In<R> {
         String::from_utf8(b).ok()
     }
 }
+
+/// `file` with the CRC-32 of what it holds, whatever that is: what a writer of damaged bytes would give.
+pub(super) fn with_its_crc(file: &[u8]) -> Vec<u8> {
+    let content = file.get(..file.len().saturating_sub(4)).unwrap_or_default();
+    [content, &crc32fast::hash(content).to_le_bytes()].concat()
+}

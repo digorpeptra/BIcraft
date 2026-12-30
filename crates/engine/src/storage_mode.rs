@@ -103,6 +103,19 @@ pub(crate) fn limited(a: &str, b: &str) -> bool {
     !((ai && bi) || (ad && bd))
 }
 
+/// What BIcraft shows over a limited relationship and Power BI does not (G956).
+pub(crate) const BLANK_MEMBER: &str = "over a relationship between an Import and a DirectQuery table, rows without a match \
+                                       are shown under a blank member, which Power BI leaves out";
+
+/// Whether the relationship `r` of `m` is limited ([`limited`]).
+pub(crate) fn is_limited(m: &SemanticModel, r: &bicraft_model::Relationship) -> bool {
+    let mode = |name: &str| {
+        let table = m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name));
+        table.map_or("import", |t| table_mode(m, t))
+    };
+    limited(mode(&r.from_table), mode(&r.to_table))
+}
+
 /// Whether the relationship has `table` on its one side (`toCardinality` defaults to one).
 fn one_side_is(r: &bicraft_model::Relationship, table: &str) -> Option<String> {
     let many_to_one = r
@@ -300,6 +313,9 @@ pub(crate) fn table_set_storage_mode(s: &mut Session, p: &Value) -> Result<Value
                 ));
                 limited_rels.push(json!(text));
             }
+        }
+        if !limited_rels.is_empty() {
+            notes.push(BLANK_MEMBER.to_string());
         }
         if mode == "dual" && many_side > 0 {
             notes.push(format!(

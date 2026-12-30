@@ -159,7 +159,8 @@ impl FakeServer {
                 }
                 let Ok(conn) = conn else { continue };
                 let (r, s) = (Arc::clone(&r), Arc::clone(&s));
-                std::thread::spawn(move || serve(conn, &r, &s));
+                let _ =
+                    bicraft_env::threads::let_go(std::thread::Builder::new(), move || serve(conn, &r, &s));
             }
         });
         Self {

@@ -1,0 +1,166 @@
+{
+ "name": "rest",
+ "compatibilityLevel": 1567,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "T",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Id",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Id]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Whole",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Whole]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Amount",
+      "dataType": "decimal",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Amount]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "T",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Id\", INTEGER, \"Whole\", INTEGER, \"Amount\", CURRENCY, {{1, 1, 5.5}, {2, 2, 3.5}, {3, 4, 2.25}})"
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Spread",
+      "expression": "STDEV.S(T[Amount])"
+     }
+    ]
+   },
+   {
+    "name": "X",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "k",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[k]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "x",
+      "dataType": "double",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[x]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "X",
+      "source": {
+       "type": "calculated",
+       "expression": "SELECTCOLUMNS(DATATABLE(\"k\", INTEGER, \"v\", DOUBLE, {{1, 0}, {2, 0.5}, {3, 1}, {4, 2}}), \"k\", [k], \"x\", IF([k] = 1, 0 / 0, [v]))"
+      }
+     }
+    ]
+   },
+   {
+    "name": "P",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "n",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[n]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "g",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[g]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "P",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"n\", INTEGER, \"g\", INTEGER, {{1, 1}, {2, 2}, {3, 1}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "G",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "g",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[g]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "G",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"g\", INTEGER, {{1}, {2}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "N",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "n",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[n]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "N",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"n\", INTEGER, {{1}, {2}, {3}})"
+      }
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "P_G",
+    "fromTable": "P",
+    "fromColumn": "g",
+    "toTable": "G",
+    "toColumn": "g"
+   }
+  ]
+ }
+}
