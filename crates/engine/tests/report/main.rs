@@ -34,6 +34,7 @@ mod gantt_tests;
 mod icons_tests;
 mod item_scroll_tests;
 mod legend_scroll_tests;
+mod look_earlier_tests;
 mod look_minimal_tests;
 mod matrix_tests;
 mod measure_filter_tests;
@@ -64,6 +65,7 @@ mod value_styles_tests;
 mod viewer_templates_tests;
 mod visual_contrast_tests;
 mod visual_languages_tests;
+mod visual_look_tests;
 mod visual_project_tests;
 mod visual_runtime_tests;
 mod waterfall_gauge_tests;
@@ -121,4 +123,6 @@ mod theme_edit {
 }
 
 mod buttons_tests;
+mod events_tests;
 mod rich_tests;
+mod story_tests;

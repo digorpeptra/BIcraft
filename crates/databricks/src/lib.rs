@@ -473,6 +473,14 @@ impl Source for DbxSource {
         true
     }
 
+    fn folds_not(&self) -> bool {
+        self.folds_group()
+    }
+
+    fn folds_any_case(&self) -> bool {
+        self.folds_upper_key()
+    }
+
     fn folds_products(&self) -> bool {
         true
     }

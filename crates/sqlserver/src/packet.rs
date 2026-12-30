@@ -11,6 +11,8 @@ pub const MAX_PACKET: usize = 32_767;
 /// Packet types ([MS-TDS] 2.2.3.1.1).
 pub const SQL_BATCH: u8 = 0x01;
 pub const REPLY: u8 = 0x04;
+/// "Attention": the batch that runs is cancelled ([MS-TDS] 2.2.1.7).
+pub const ATTENTION: u8 = 0x06;
 pub const LOGIN7: u8 = 0x10;
 pub const PRELOGIN: u8 = 0x12;
 /// An SSPI message: the client's next Windows authentication token ([MS-TDS] 2.2.6.8).

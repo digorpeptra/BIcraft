@@ -15,7 +15,7 @@ BIcraft's (no visual's code, text or image was read or copied).
 | display name | BIcraft Waterfall+ | BIcraft Gauge / KPI+ |
 | guid (visual type) | `bicraftWaterfallPlus3C5E7A9B1D2F4A6C8E0B` | `bicraftGaugeKpi9E1A3C5B7D2F4E6A8C0B1D3F` |
 | name (`visual.add`, `bicraft-cli visual export`) | `bicraftWaterfallPlus` | `bicraftGaugeKpi` |
-| version | 1.0.21.0; the gauge 1.0.22.0 (the gauge's 1.0.22.0, its small multiples without room scroll (G1017, [drawing-limits.md](../drawing-limits.md#the-scroll-of-the-bullet-the-dumbbell-the-box-plot-and-the-gauge)), 2026-12-28; 1.0.21.0, how they give way in a small place (G1016, [drawing-limits.md](../drawing-limits.md#in-a-small-place)), 2026-12-28; 1.0.20.0, only the shared code it bundles (G151), 2026-12-28; 1.0.19.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.18.0, each value's own dynamic format string (G345), a measure's colour on the total, the subtotals and the gauge's value (G151), 2026-12-23; 1.0.17.0, only the shared code it bundles (G315); wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.16.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.14.0, the reading direction (G274), 2026-12-23; 1.0.13.0, the data labels' background (G146), 2026-12-04; 1.0.12.0, the rise and fall colours from a measure (fx, G151), 2026-12-03; 1.0.11.0, the axis titles (G151), 2026-12-03; 1.0.10.0, the Tooltips well (G151), 2026-12-03; 1.0.9.0, 2026-12-03, every ink, the gridlines, plot area, outline, target style and bar width in the format pane, G151; 1.0.8.0, 2026-12-02, the tooltips write a measure without a format string as the labels do, `Cumul 1 490`, below; 1.0.7.0, 2026-12-02, only the runtime it bundles, whose tooltips write a date field in its format; 1.0.6.0, 2026-12-02, the measures broken down by category and steps of several measures that select, G117; 1.0.5.0, 2026-12-02, the text cards and the value axis range, G119; 1.0.3.0 until 2026-11-27, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0 the whole format string in its labels, below) | 1.0.19.0 (1.0.19.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.14.0 to 1.0.18.0, not described here; 1.0.13.0, the good and bad colours from a measure (fx, G151), 2026-12-03; 1.0.12.0, the scale and target label cards (G151), 2026-12-03; 1.0.11.0, the Tooltips well (G151), 2026-12-03; 1.0.10.0, 2026-12-03, every ink and the target width in the format pane, G151; 1.0.9.0, 2026-12-02, the tooltips write a measure without a format string as the labels do, below; 1.0.8.0, 2026-12-02, the trend date in its format in the tooltip, "Seen in Desktop"; 1.0.7.0, 2026-12-02, small multiples, G118; 1.0.6.0, 2026-12-02, the Data labels card for the value, G119; 1.0.4.0 until 2026-12-01, 1.0.3.0 until 2026-11-27, 1.0.2.0 until 2026-11-26, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.2.0 only the runtime it bundles, G119; 1.0.3.0 the whole format string, the arc's variance and the KPI card's sparkline, "Gauge / KPI+"; 1.0.4.0 only the runtime it bundles, which now reads the scaling commas itself; 1.0.5.0 the arc's threshold ticks and needle and the sparkline's axis, each off by default, G118) |
+| version | 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.0.21.0; the gauge 1.0.22.0 (the gauge's 1.0.22.0, its small multiples without room scroll (G1017, [drawing-limits.md](../drawing-limits.md#the-scroll-of-the-bullet-the-dumbbell-the-box-plot-and-the-gauge)), 2026-12-28; 1.0.21.0, how they give way in a small place (G1016, [drawing-limits.md](../drawing-limits.md#in-a-small-place)), 2026-12-28; 1.0.20.0, only the shared code it bundles (G151), 2026-12-28; 1.0.19.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.18.0, each value's own dynamic format string (G345), a measure's colour on the total, the subtotals and the gauge's value (G151), 2026-12-23; 1.0.17.0, only the shared code it bundles (G315); wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.16.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.14.0, the reading direction (G274), 2026-12-23; 1.0.13.0, the data labels' background (G146), 2026-12-04; 1.0.12.0, the rise and fall colours from a measure (fx, G151), 2026-12-03; 1.0.11.0, the axis titles (G151), 2026-12-03; 1.0.10.0, the Tooltips well (G151), 2026-12-03; 1.0.9.0, 2026-12-03, every ink, the gridlines, plot area, outline, target style and bar width in the format pane, G151; 1.0.8.0, 2026-12-02, the tooltips write a measure without a format string as the labels do, `Cumul 1 490`, below; 1.0.7.0, 2026-12-02, only the runtime it bundles, whose tooltips write a date field in its format; 1.0.6.0, 2026-12-02, the measures broken down by category and steps of several measures that select, G117; 1.0.5.0, 2026-12-02, the text cards and the value axis range, G119; 1.0.3.0 until 2026-11-27, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0 the whole format string in its labels, below) | 1.0.19.0 (1.0.19.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.14.0 to 1.0.18.0, not described here; 1.0.13.0, the good and bad colours from a measure (fx, G151), 2026-12-03; 1.0.12.0, the scale and target label cards (G151), 2026-12-03; 1.0.11.0, the Tooltips well (G151), 2026-12-03; 1.0.10.0, 2026-12-03, every ink and the target width in the format pane, G151; 1.0.9.0, 2026-12-02, the tooltips write a measure without a format string as the labels do, below; 1.0.8.0, 2026-12-02, the trend date in its format in the tooltip, "Seen in Desktop"; 1.0.7.0, 2026-12-02, small multiples, G118; 1.0.6.0, 2026-12-02, the Data labels card for the value, G119; 1.0.4.0 until 2026-12-01, 1.0.3.0 until 2026-11-27, 1.0.2.0 until 2026-11-26, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.2.0 only the runtime it bundles, G119; 1.0.3.0 the whole format string, the arc's variance and the KPI card's sparkline, "Gauge / KPI+"; 1.0.4.0 only the runtime it bundles, which now reads the scaling commas itself; 1.0.5.0 the arc's threshold ticks and needle and the sparkline's axis, each off by default, G118) |
 | data roles | `category`, `group`, `subtotal` (Grouping), `target` (Measure), `values` (Measure, required, up to 8 fields), `tooltips` (Measure, up to 10 fields, since 1.0.10.0) | `trend` (Grouping), `value` (Measure, required), `target`, `min`, `max`, `threshold1`–`threshold3`, `previous` (Measure), `multiples` (Grouping, Small multiples, Multiples; since 1.0.7.0), `tooltips` (Measure, up to 10 fields, since 1.0.11.0) |
 | data view | categorical: categories `category`, `group`, `subtotal` (top 30,000; 1,000 before 1.0.19.0), values `values`, `target` | categorical: categories `multiples` and `trend` (top 30,000 rows together; 1,000 before 1.0.19.0), values the eight measures |
 | format objects | `waterfall`: `orientation` (`vertical`, `horizontal`), `showTotal`, `subtotalEvery`, `connectors`, `breakdown` (since 1.0.6.0); `colors`: `colorBy` (`sign`, `category`, `rule`), `increase`, `decrease`, `total`, `ruleValue`, `ruleAbove`, `ruleBelow`; `labels`: `mode` (`value`, `percent`, `both`, `none`), `fontSize`, since 1.0.13.0 `enableBackground`, `backgroundColor`, `backgroundTransparency`; `target`: `fill`; `style`; since 1.0.9.0 `waterfall`: `connectorColor`, `barWidth`; `colors`: `subtotal`; `target`: `width`, `style`, `varianceColor`; `valueAxis`: `gridlineShow`, `gridlineColor`, `gridlineThickness`, `gridlineStyle`, `axisColor`; `plotArea`: `color`, `transparency`; `outline`: `show`, `color`, `width` | `gauge`: `style` (`arc`, `bullet`, `kpi`), `compareTo` (`target`, `previous`), `lowerIsBetter`, `showTrend`, `ticks`, `needle`, `trendAxis` (since 1.0.5.0); `range`: `min`, `max`, `target`, `threshold1`–`threshold3`; `colors`: `value`, `valueByBand`, `band1`–`band4`, `target`, since 1.0.10.0 `targetWidth`, `needle`, `ticks`, `scale`, `good`, `bad`, `trend`, `axisColor`; since 1.0.12.0 `scaleLabels` and `targetLabel`: `fontFamily`, `fontSize`, `color`; `style` |
@@ -83,14 +83,30 @@ alike in both languages, so both drawers agree to the hundredth.
   total is of every row; before, it was of the bars drawn. When not every row was given (more than 30,000), there is no
   total, target or variance ([chart-pack.md](chart-pack.md#what-is-not-drawn-g462), [drawing-limits.md](../drawing-limits.md)).
 - **Total.** `showTotal` (default on) adds a final bar from zero to the end total.
-- **Orientation.** `vertical` (columns, categories along the foot, value ticks on the left) or
-  `horizontal` (bars top to bottom, names on the left, value ticks at the foot). Bars are 68 % of
-  their slot (60 % in Minimal), BIcraft's look bars: steps rounded on every corner, subtotals and
+- **Orientation** (`waterfall.orientation`). `vertical` (columns, categories along the foot, value ticks on the
+  left), `horizontal` (bars top to bottom, names on the left, value ticks at the foot), `statement` (below) or
+  `auto`, the default since G1214: upright, unless a name would be cut or left out under its bar, or a value
+  with its percentage would not hold on one line over it, and each bar has a row of its own when lying (the visual is
+  then at least 160 px wide). A report that holds a version before 2.0.0.0 is
+  drawn as that version draws, upright ([visual-look.md](visual-look.md)). Lying, the names take up to
+  40 % of the width, on two lines when the row is high enough.
+- **Income statement** (`statement`, Compte de résultat). Lying, without a scale, gridlines or a legend unless the Y axis
+  card's Show, the Gridlines switch or the Legend card's Show asks for them; totals and subtotals in one grey (the label ink mixed 42 %
+  with the surface, `totalFill` and `subtotalFill` still win) with their names bold, so that the colours are
+  left to what goes up and down; every value after its bar; with `labels.mode` `both` the percentages stand in
+  a column of their own at the end. Bars are at most 34 px thick, and a row is at least as high as its text: the
+  steps past those are one, Other, which the line under the drawing counts.
+- **Bars** are 68 % of
+  their slot (60 % in Minimal), BIcraft's look bars: a step rounded at the end it runs to (every corner before 2.0.0.0), subtotals and
   the total square on their zero side.
 - **Colours.** `sign` (default): increases `#1F9D55`, decreases `#D64545`; `category`: the
   look's palette by step; `rule`: a step at or above `ruleValue` takes `ruleAbove` (`#1C8FCC`),
   below it `ruleBelow` (`#BF8700`). The total takes `totalFill` (the look's first colour), a
   subtotal the total's colour 35 % towards white. Each can be set in the format pane.
+  Bold (2.0.0.0): rises in the palette's first colour, falls and totals in two greys.
+- **Legend** (since 2.0.0.0, on by default, `legend.show`): Increase, Decrease, Total in the reader's language, each only when there is
+  such a bar, with the pack's legend options (`position`, `align`, title, text). None under `category` or `rule`,
+  nor when a measure colours the steps row by row.
 - **Colours from a measure** (fx, since 1.0.12.0, G151). `colors.increase` and `colors.decrease`
   can each be bound to a measure, written as PBIR writes a conditional colour: the `colors` entry whose selector is a data view wildcard (`matchingOption` 0) and whose value is `solid.color.expr.Measure`, the measure's text (`#RRGGBB`) evaluated in each row's filters. With `sign` colouring a step
   takes its row's colour where the measure gave a valid one, else the option's. Only a step of
@@ -99,20 +115,22 @@ alike in both languages, so both drawers agree to the hundredth.
   engine writes the colours as `data.row_colors`; the visual reads them from the first
   category's `objects`, as the bullet does (BIcraft's reading of the public custom visuals API,
   not yet observed in Desktop).
-- **Connectors.** `connectors` (default on): a 1 px line in the axis colour at the running total
+- **Connectors.** `connectors` (default on): a 1 px line in a grey that reads at 3:1 (the text ink mixed 25 %
+  with the surface since G1214, the axis colour before and in Minimal) at the running total
   from each bar to the next.
 - **Labels.** `labels.mode`: `value` (default; a step's change signed, `+120`), `percent` (the
   change against the running total before it, `+12.5%`, the value when that total is 0), `both`
   (`+120 (+12.5%)`), `none`. At the look's value size (`fontSize`, 8–20) and weight, above a rise
-  and below a fall (right and left when horizontal), on chips in Bold; left out where they do not
-  fit the slot or the visual. Since 1.0.1.0 a fall's label in the horizontal layout goes left of
+  and below a fall (right and left when horizontal), on chips when `style.pills` is on (Bold's default before 2.0.0.0); left out where they do not
+  fit the slot or the visual. Upright, a value and its percentage too wide for one line take two (since G1214);
+  lying, the value alone where both have no room. Since 1.0.1.0 a fall's label in the horizontal layout goes left of
   its bar only when it ends at least 2 px inside the plot (clear of the category names, which end
   6 px left of it), else right of the bar's other end, else it is left out; 1.0.0.0 checked only
   the visual's edge, so a small fall near the axis's start wrote `-5` over its name.
 - **Value axis.** Ticks with the decimals the step needs, grouped by the culture since 1.0.1.0:
   `1,000.5` in English, `1 000,5` in French (a no-break space, as the runtime's `formatNumber`
   and the tooltips group them); 1.0.0.0 wrote `1,000` in both.
-- **Target.** The `target` field's total over the rows: a 3 px line (2 in Minimal, `target.fill`,
+- **Target.** The `target` field's total over the rows: a 3 px line (2 in Minimal, 5 in Bold, `target.fill`,
   default the label ink) across the last bar at the target, and the header line
   `vs target: +12 (+8.0%)` (`Écart à la cible : …`), the end total against the target.
 - **Axis titles.** Since 1.0.11.0 (G151) the X axis and Y axis cards have Power BI's Title
@@ -153,7 +171,8 @@ alike in both languages, so both drawers agree to the hundredth.
   `valueByBand` the colour of the band it falls in.
 - **Variance.** Against the target (`compareTo: target`, default) or the previous value
   (`previous`); when the chosen one is missing, the other. Written signed with the format of the value's field
-  and as a percentage of the reference: `-8 (-10.0%) vs target` (`vs cible`, `vs précédent`), in
+  and as a percentage of the reference, or in points alone when the value is a percentage (`-8 pts vs target` since
+  G1214: `-8% (-8.4%)` read as two rival answers): `-8 (-10.0%) vs target` (`vs cible`, `vs précédent`), in
   green when good and red when bad (`#137A3F` / `#C0392B`, on a dark theme `#5BD08A` / `#FF7B6E`;
   the sign and words say it too), lower being good with `lowerIsBetter`. Since 1.0.13.0 (fx,
   G151) `colors.good` and `colors.bad` can each be bound to a measure, written as PBIR writes a conditional colour: the `colors` entry whose selector is a data view wildcard (`matchingOption` 0) and whose value is `solid.color.expr.Measure`, the measure's text (`#RRGGBB`) evaluated in each row's filters;
@@ -162,7 +181,8 @@ alike in both languages, so both drawers agree to the hundredth.
 - **Arc** (`gauge.style: arc`, default): a half ring centred at the foot, as wide as the visual
   allows, the bands along its outer 26 %, the value as an inner ring from the minimum, the target
   a radial tick across the ring, the minimum and maximum under the ring's ends, the value (bold,
-  30 % of the radius, 12–40 px) and the variance inside. Below 16 px of radius only the value.
+  30 % of the radius, 12–40 px) and the variance inside, and since G1214 the target's number (`Target: 95%`) between
+  the minimum and the maximum, where it has the room. Below 16 px of radius only the value.
   Since 1.0.3.0 the variance is never cut: the first of the whole line, the line without its
   words (`-0.5% (-1.3%)`) and the difference alone that fits the ring's inner width (and the
   room between the minimum and maximum when it reaches their line), at the name size, else the
@@ -186,13 +206,27 @@ alike in both languages, so both drawers agree to the hundredth.
   ring, dimmed when the visual is highlighted and its row is not. The value ring stays.
 - **Bullet** (`bullet`): the value top left (bold) and the variance top right; the bands as one
   rounded bar (at most 40 px tall), the value a bar 42 % as tall from the minimum, the target a
-  vertical tick, the minimum and maximum under the ends.
+  vertical tick, the minimum and maximum under the ends. Without a trend the whole stands in the middle of a visual
+  higher than it is (since G1214).
 - **KPI card** (`kpi`): the value centred (bold, up to 48 px), the variance, then the reference
   (`Target: 80`, `Cible : 80`, `Previous: 66`, `Précédent : 66`). Since 1.0.3.0 the text comes
   first: the sparkline takes the height the value, variance and reference leave (left out under
   16 px), then the reference and the variance lines give way when even the text does not fit;
   the variance drops its words before it is cut. 1.0.2.0 drew the sparkline over the reference
   line in a card about 100 px tall.
+- **Trend over its usual range** (`zone`, Tendance sur sa zone habituelle, since G1214): the value top left, a sentence that
+  says where it stands and since which point (`Below the usual range since Dec`; `In the usual range`), the range in
+  numbers with the difference from the target, and the trend as a line over a band, the range. The range is
+  `range.zoneLow` and `range.zoneHigh` (one alone leaves the other side open; reversed, they are put in order). With neither it is
+  **found from the past**: the average of the values before the latest, two standard deviations (of those same
+  values) on each side; the text says `Usual range, from the past`, and the band's tooltip gives the rule. It
+  takes five earlier values. A point out of the range is a ring (the latest with its middle filled), a point in
+  it a dot, so the colour is not alone to tell; the colour is `colors.good` or `colors.bad` by the side it is on
+  (`lowerIsBetter` swaps them), the band `colors.zone` (`#2E9E5B`, 82 % towards the surface between two lines of
+  it). Past 60 points only the latest and the points out of the range have a mark (the latest alone when those too
+  are more than 60). The target is a dashed line. Without a trend, or with too few earlier values and no bound, a
+  line under the drawing says what is missing. In a low visual the numbers of the range go first, then the names of the
+  first and last points.
 - **Trend.** With two points or more and `showTrend` (default on), a sparkline along the foot
   (its own vertical scale): a line in the value's colour through every point and a dot on each
   (the latest larger), only the latest past 60 points. The arc and the bullet keep it for a
@@ -279,7 +313,7 @@ purpose, and drawn by BIcraft's renderer as for any visual.
 | Outline | `outline.show`, `color`, `width` → `outlineShow`, `outlineColor`, `outlineWidth` | added (off by default; the edge over each bar) |
 | Target | fill | there |
 | Target | `width` (1–10), `style` (`solid`, `dashed`, `dotted`), `varianceColor` → `targetWidth`, `targetStyle`, `varianceColor` | added |
-| Legend | – | left out: not relevant (the steps are named on the axis; the colours follow the sign, written with a sign in the labels) |
+| Legend | `legend.show`, `position`, `align`, `showTitle`, `titleText`, font | added (2.0.0.0): what a rise, a fall and a total are coloured in |
 | Small multiples | – | left out: not relevant |
 
 **Gauge / KPI+** (compared with the gauge, card and KPI)

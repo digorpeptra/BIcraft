@@ -19,7 +19,7 @@ use crate::chart_pack::{GRID_STYLES, dashes, styled_line};
 use crate::charts::{Bx, font};
 use crate::data::{Ctx, Dataset};
 use crate::inks::Ink;
-use crate::legends::{LegendView, Place, SWATCH};
+use crate::legends::{Key, LegendView, Place};
 use crate::look::clip_to;
 use crate::room;
 use crate::side_legend;
@@ -225,6 +225,8 @@ pub struct Spec {
     pub legend_below: bool,
     /// The side the legend stands at (`Left` or `Right`; empty: at the top or under the plot).
     pub legend_side: &'static str,
+    /// Where the legend stands along its side (`legendAlign`; none: at its start).
+    pub legend_align: Option<f64>,
     pub legend_title: LegendTitle,
     pub grid: GridLook,
     /// The X axis's line (none: the look's).
@@ -237,6 +239,19 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// The look the spec asks for over `data` in a report whose theme is `theme`.
+    fn look(&self, theme: &Value, data: &SpecData) -> crate::look::Look {
+        let mut k = crate::look::Look::of(Some(&self.style), Some(theme));
+        k.align = self.legend_align;
+        if k.focus.is_empty() || !k.staged() {
+            return k;
+        }
+        // the series the legend names, among which one is in colour
+        let (spec, _) = resolve(self, data, &k.palette);
+        let items = legend_items(&spec, data, &k.palette);
+        k.led_by(items.iter().map(|(n, _, _)| n.as_str()))
+    }
+
     /// The measures the spec refers to (highest index plus one).
     pub fn values_used(&self) -> usize {
         self.marks.iter().map(mark_reads).max().unwrap_or(0)
@@ -323,6 +338,7 @@ fn style_of(v: Option<&Value>) -> Result<Value, String> {
             "card",
             "pills",
             "direction",
+            "focus",
         ],
         "spec.style",
     )?;
@@ -341,6 +357,9 @@ fn style_of(v: Option<&Value>) -> Result<Value, String> {
         if let Some(x) = o.get(k) {
             bool_of(x, &format!("spec.style.{k}"))?;
         }
+    }
+    if let Some(x) = o.get("focus") {
+        text_of(x, "spec.style.focus")?;
     }
     Ok(v.clone())
 }
@@ -743,6 +762,7 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
             "y2",
             "legend",
             "legendPosition",
+            "legendAlign",
             "legendTitle",
             "grid",
             "axisColor",
@@ -804,6 +824,13 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
                 LEGEND_PLACES.join(", ")
             ));
         }
+    };
+    let legend_align = match o.get("legendAlign") {
+        None => None,
+        v => Some(
+            crate::look::along(v)
+                .ok_or_else(|| format!("spec.legendAlign: one of {}", crate::look::ALIGNS.join(", ")))?,
+        ),
     };
     let lt = part_of(o, "legendTitle", &["show", "text"])?;
     let legend_title = LegendTitle {
@@ -931,6 +958,7 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
         legend,
         legend_below,
         legend_side,
+        legend_align,
         legend_title,
         grid,
         axis_color,
@@ -1901,6 +1929,23 @@ impl Prim {
         }
     }
 
+    /// The primitive moved down by `dy` in place, its other coordinates untouched.
+    pub(crate) fn shift_y(&mut self, dy: f64) {
+        let mv = |v: &mut f64| *v = r2(*v + dy);
+        match self {
+            Prim::Rect { y, .. } | Prim::Text { y, .. } | Prim::Circle { cy: y, .. } => mv(y),
+            Prim::Line { y1, y2, .. } => {
+                mv(y1);
+                mv(y2);
+            }
+            Prim::Path { points, .. } | Prim::Poly { points, .. } => {
+                for (_, y) in points {
+                    mv(y);
+                }
+            }
+        }
+    }
+
     /// The golden tests' form (spec.ts writes the same objects).
     pub fn json(&self) -> Value {
         let pts = |p: &[(f64, f64)]| Value::Array(p.iter().map(|(x, y)| json!([x, y])).collect());
@@ -2769,7 +2814,8 @@ pub(crate) fn laid_out(
     } else {
         layout_facets(given, data, (w, room), theme, false, &mut view, &mut left)
     };
-    let look = crate::look::Look::of(Some(&given.style), Some(theme));
+    let look = given.look(theme, data);
+    crate::readable::settle(&mut prims, &look, h);
     if room < h {
         cuts.say(&mut prims, &look, &data.lang, w, h);
     }
@@ -3035,7 +3081,14 @@ fn with_side(
     );
     let t = text_opts(&spec.text, "legend", look.name, look.text);
     let title = legend_title_of(spec, data);
-    let wide = side_legend::width(&title, items.iter().map(|(n, _, _)| n.as_str()), t.set.size, w);
+    let wide = side_legend::width(
+        look,
+        &title,
+        items.iter().map(|(n, _, _)| n.as_str()),
+        key_of(items),
+        t.set.size,
+        w,
+    );
     if wide <= 0.0 {
         return None;
     }
@@ -3052,10 +3105,11 @@ fn with_side(
         wide,
         title: &title,
         ink: look.text,
+        key: key_of(items),
     };
     let pairs = items.iter().map(|(n, c, _)| (n.as_str(), c.as_str()));
-    side_legend::draw(&mut out, look, &side, pairs, &t, (w, h), &|p, i| {
-        p.inked(items.get(i).map_or(Ink::Plain, |(_, _, ink)| *ink))
+    side_legend::draw(&mut out, look, &side, pairs, &t, (w, h), &|i| {
+        items.get(i).map_or(Ink::Plain, |(_, _, ink)| *ink)
     });
     let dx = if place == "Left" { wide } else { 0.0 };
     let base = out.len();
@@ -3065,6 +3119,12 @@ fn with_side(
     }
     out.extend(inner.into_iter().map(|p| p.shifted(dx, 0.0)));
     Some((out, hits))
+}
+
+/// The room each of the legend's `items` gives its swatch: a line's when one is a line.
+fn key_of(items: &[(String, String, Ink)]) -> Key {
+    let mut keys = items.iter().map(|(_, _, ink)| Key::of(*ink));
+    keys.find(|k| matches!(k, Key::Line(_))).unwrap_or(Key::Bar)
 }
 
 /// The legend row at `head`, after its `title` (empty: none): a swatch and a name per item, from item `first` with how many are out
@@ -3101,6 +3161,7 @@ fn push_legend(
         bar: head + height - 4.0,
         gap: 12.0,
         size: tl.size,
+        key: key_of(items).reach(look),
     };
     let row = crate::legends::row(&names, &|s| clip_to(s, 30), at, first, look.text);
     if row.entries.is_empty() && !title.is_empty() {
@@ -3113,12 +3174,13 @@ fn push_legend(
         let Some((_, c, ink)) = items.get(j) else {
             continue;
         };
-        out.push(look.swatch(x, ly + 4.0, 10.0, c).inked(*ink));
-        out.push(written(x + SWATCH, name));
+        Key::of(*ink).push(out, look, x, ly + 9.0, c, *ink);
+        out.push(written(x + at.key, name));
     }
     if let Some((x, s)) = row.mark {
         out.push(written(x, s));
     }
+    crate::legends::settle(out, before, row.end, w - pad, look);
     row.view
 }
 
@@ -3178,7 +3240,7 @@ fn layout_rows(
     if !(w.is_finite() && h.is_finite()) {
         return (out, hits);
     }
-    let look = crate::look::Look::of(Some(&given.style), Some(theme));
+    let look = given.look(theme, data);
     let (tick, size) = (look.tick, look.name);
     let pal = if given.own_palette {
         given.palette.clone()
@@ -3228,7 +3290,7 @@ fn layout_rows(
     };
     let head_of = |n: bool| pad + if n { 14.0 } else { 0.0 };
     let below = spec.legend_below;
-    let legend_h = 18.0 + (tl.size - size);
+    let legend_h = 18.0 + look.legend_gap() + (tl.size - size);
     // the plot, its axes and titles end here: over the legend when it is below
     let foot_of = |legend: bool| h - if legend && below { legend_h } else { 0.0 };
     let top_of = |n: bool, legend: bool| {
@@ -3399,6 +3461,7 @@ fn layout_rows(
     let mut over = Over {
         labels: Vec::new(),
         taken: room::Taken::new(w),
+        lines: crate::clear::Clear::default(),
     };
     for (mi, m) in spec.marks.iter().enumerate() {
         let slot = (nb.max(1), slots.get(mi).copied().unwrap_or(0));
@@ -3426,8 +3489,25 @@ fn layout_rows(
     }
     // the values over the marks, those that have a place of their own
     let foot = if spec.x.axis { bottom + 3.0 } else { h };
-    let Over { labels, mut taken } = over;
-    for l in labels {
+    let Over {
+        labels,
+        mut taken,
+        lines,
+    } = over;
+    for mut l in labels {
+        // over the line that would cross it, where there is room
+        if let Some(mi) = l.over.filter(|_| !f.look.earlier) {
+            let near = |up: f64| [l.at[0], l.at[1] - up - 3.0, l.at[2], l.at[3] - up + 3.0];
+            let steps = (0..=(RISE / RISE_STEP) as usize).map(|n| n as f64 * RISE_STEP);
+            let up = steps
+                .take_while(|up| *up == 0.0 || l.at[1] - up >= 0.0)
+                .find(|up| lines.uncrossed(&near(*up), Some(mi)))
+                .unwrap_or(0.0);
+            if up > 0.0 {
+                l.at = [l.at[0], l.at[1] - up, l.at[2], l.at[3] - up];
+                l.prims = l.prims.into_iter().map(|p| p.shifted(0.0, -up)).collect();
+            }
+        }
         if l.at[3] > foot || (spec.y.axis && l.at[0] < left - 3.01) || !taken.place(l.at, l.within) {
             continue;
         }
@@ -3609,7 +3689,11 @@ fn layout_rows(
         _ => {}
     }
     if legend {
-        let at = if below { foot_of(true) - pad } else { head };
+        let at = if below {
+            foot_of(true) - pad + f.look.legend_gap()
+        } else {
+            head
+        };
         *view = push_legend(
             &mut out,
             &f.look,
@@ -3710,7 +3794,7 @@ fn layout_facets(
     let shown = keys.len().min(MAX_PANELS);
     let drawn = |i: usize| panel_of.get(i).is_some_and(|p| *p < shown);
     let independent = given.facet.independent;
-    let look = crate::look::Look::of(Some(&given.style), Some(theme));
+    let look = given.look(theme, data);
     let size = look.name;
     let pal = if given.own_palette {
         given.palette.clone()
@@ -3827,7 +3911,7 @@ fn layout_facets(
     }
     let head_of = |n: bool| pad + if n { 14.0 } else { 0.0 };
     let below = spec.legend_below;
-    let legend_h = 18.0 + (tl.size - size);
+    let legend_h = 18.0 + look.legend_gap() + (tl.size - size);
     let top_of = |n: bool, legend: bool| head_of(n) + if legend { legend_h } else { 0.0 };
     // the grid of `count` panels under a notice and a legend: about square unless the spec gives its
     // columns, panels inset by half the padding: its top, columns and a panel's sides
@@ -3912,7 +3996,11 @@ fn layout_facets(
         push_notice(&mut out, &look, s, pad, w);
     }
     if legend {
-        let at = if below { foot - pad } else { head };
+        let at = if below {
+            foot - pad + look.legend_gap()
+        } else {
+            head
+        };
         *view = push_legend(
             &mut out,
             &look,
@@ -4017,13 +4105,21 @@ struct Label {
     row: usize,
     at: [f64; 4],
     within: bool,
+    /// It is over its mark (`mi`), and may go higher.
+    over: Option<usize>,
 }
 
 /// What the marks leave to write over them, and the room they take.
 struct Over {
     labels: Vec<Label>,
     taken: room::Taken,
+    /// The lines of the marks, and their dots.
+    lines: crate::clear::Clear,
 }
+
+/// How far over its place a value goes to keep clear of another mark's line, and by which step.
+const RISE: f64 = 36.0;
+const RISE_STEP: f64 = 2.0;
 
 // The primitives of one mark.
 /// Bar, rectangle or point `p` with the border the spec sets (`outline`).
@@ -4097,6 +4193,7 @@ fn mark(
                     row: i,
                     at,
                     within: side == 'c',
+                    over: (side == 'n').then_some(mi),
                 });
             }
         };
@@ -4216,12 +4313,22 @@ fn mark(
             let c = f.mark_color(m, mi);
             for r in &runs {
                 if m.kind == MarkType::Line {
+                    let points: Vec<(f64, f64)> = r.iter().map(|(x, y, _)| (*x, *y)).collect();
+                    over.lines.line(mi, &points);
                     let modern = !f.look.minimal();
                     if r.len() >= 2 {
                         out.push(Prim::Path {
                             points: r.iter().map(|(x, y, _)| (*x, *y)).collect(),
                             stroke: c.clone(),
-                            width: r2(f.size_at(m, 0, if modern { 2.5 } else { 2.0 })),
+                            width: r2(f.size_at(
+                                m,
+                                0,
+                                if f.look.earlier && modern {
+                                    2.5
+                                } else {
+                                    f.look.line_width()
+                                },
+                            )),
                             ink: Ink::Dash(mi),
                         });
                     }
@@ -4355,10 +4462,15 @@ pub(crate) fn theme_hex(ctx: &Ctx<'_>) -> Vec<String> {
         .collect()
 }
 
-/// The report theme as BIcraft's visuals read it: `{colors, background}` (`#RRGGBB`).
-pub(crate) fn theme_value(ctx: &Ctx<'_>) -> Value {
+/// The report theme as BIcraft's visual `v` reads it: `{colors, background}` (`#RRGGBB`), and
+/// `earlier` when the report holds a version of the visual with the earlier look.
+pub(crate) fn theme_value(v: &Value, ctx: &Ctx<'_>) -> Value {
     let bg = format!("#{:02X}{:02X}{:02X}", ctx.bg.0, ctx.bg.1, ctx.bg.2);
-    crate::look::theme_json_bg(&theme_hex(ctx), &bg)
+    let mut theme = crate::look::theme_json_bg(&theme_hex(ctx), &bg);
+    if crate::data::get(v, "earlier_look").as_bool() == Some(true) {
+        theme["earlier"] = json!(true);
+    }
+    theme
 }
 
 /// `f` at `weight` (400 keeps the font's own).
@@ -4605,12 +4717,12 @@ pub(crate) fn spec_body(
     let mut data = if ds.empty {
         SpecData::default()
     } else {
-        data_of(ds, &ctx.ui_lang)
+        data_of(ds, &ctx.own_lang)
     };
     data.locale.clone_from(&ctx.locale);
     data.legend_first = ctx.scrolled_legend();
     let ((mut prims, hits), legend, left) =
-        laid_out(&spec, &data, f64::from(b.w), f64::from(b.h), &theme_value(ctx));
+        laid_out(&spec, &data, f64::from(b.w), f64::from(b.h), &theme_value(v, ctx));
     crate::legends::push_bar(&mut prims, legend.as_ref(), ctx);
     // one target per data row: its marks, its line points and its labels (those the layout fades
     // in a target of their own); the selection ids are the category's (the TypeScript's

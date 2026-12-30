@@ -38,6 +38,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+mod machine;
+
+use machine::Room;
+
 /// What a reservation is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Class {
@@ -134,10 +138,11 @@ pub struct Refused {
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let from = if self.fallback {
-            "three quarters of the memory this machine or container has for BIcraft now; closing other programs \
-             gives it more, BICRAFT_MEMORY_LIMIT sets another limit"
+            format!(
+                "three quarters of the memory {MACHINE} for BIcraft now; closing other programs gives it more, BICRAFT_MEMORY_LIMIT sets another limit"
+            )
         } else {
-            "BICRAFT_MEMORY_LIMIT"
+            "BICRAFT_MEMORY_LIMIT".to_string()
         };
         match self.share {
             Some((share, queries)) => write!(
@@ -161,10 +166,16 @@ impl Refused {
     pub fn is_said_in(reason: &str) -> bool {
         reason.contains(SHARE) || reason.contains(LIMIT)
     }
+
+    /// Whether `reason` says that memory was refused for what the machine has left ([`follow_system`], [`fits_in_fact`]).
+    pub fn is_of_the_machine(reason: &str) -> bool {
+        reason.contains(MACHINE)
+    }
 }
 
 const SHARE: &str = "over this query's share of the memory limit";
 const LIMIT: &str = "over the memory limit of";
+const MACHINE: &str = "this machine or container has";
 
 /// Counters of a [`Pool`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1001,6 +1012,15 @@ const LARGE: usize = 8 << 20;
 const ASKED_EVERY: Duration = Duration::from_millis(20);
 
 impl Pool {
+    /// The limit that what the process really holds counts against, if any: the one that follows the machine, there so that
+    /// the system does not end the process, or the one its evaluations are watched under.
+    fn held_against(&self) -> Option<usize> {
+        match self.limit_from() {
+            (limit, true) => limit,
+            _ => watched_limit(),
+        }
+    }
+
     /// Looks at what the process holds, the program itself apart, and at what of it is neither reserved nor [`tolerated`]. `None`: neither watched nor under a
     /// limit that follows the machine, or the system does not tell.
     fn look_beside(&self) -> Option<usize> {
@@ -1008,11 +1028,7 @@ impl Pool {
         if !std::ptr::eq(self, &GLOBAL) {
             return None;
         }
-        // (a limit that follows the machine is there so that the system does not end the process: what it really holds counts)
-        let limit = match self.limit_from() {
-            (limit, true) => limit?,
-            _ => watched_limit()?,
-        };
+        let limit = self.held_against()?;
         let held = allocated_bytes()?.saturating_sub(IDLE.load(Ordering::Relaxed));
         let held = usize::try_from(held).unwrap_or(usize::MAX);
         let beside = held
@@ -1075,9 +1091,10 @@ impl Drop for Watch {
 
 /// Where nothing says how the allocator gives back ([`set_give_back`]: Windows, macOS), what it keeps of the evaluations that
 /// ended is no part of the limit for the next one: it cannot be asked for, and everything after a large question would be
-/// refused, with nothing reserved. Called as the first of the evaluations running begins.
+/// refused, with nothing reserved. So it is under the limit of a server and under one that follows the machine, whose window
+/// and graphics driver hold memory too. Called as the first of the evaluations running begins.
 fn begin_from_what_stays() {
-    if GIVE_BACK.get().is_some() || watched_limit().is_none() {
+    if GIVE_BACK.get().is_some() || GLOBAL.held_against().is_none() {
         return;
     }
     if let Some(held) = allocated_bytes() {
@@ -1135,14 +1152,14 @@ impl Watch {
 /// Gives the process the machine's limit when none is chosen: three quarters of
 /// [`holdable_bytes`], the rest for what is not counted, looked at again as the process works, so that
 /// what other programs take and give back counts. No limit where the system does not say
-/// what the process may use (Windows, macOS). Called once by the programs as they start.
+/// what the process may use. Called once by the programs as they start.
 pub fn follow_system() {
-    let share = |b: u64| usize::try_from(b / 4 * 3).unwrap_or(usize::MAX);
-    GLOBAL.set_fallback(system_memory_bytes().map(share));
-    GLOBAL.follow(|| {
-        let share = |b: u64| usize::try_from(b / 4 * 3).unwrap_or(usize::MAX);
-        holdable_bytes().map(share)
-    });
+    GLOBAL.set_fallback(system_memory_bytes().map(three_quarters));
+    GLOBAL.follow(|| holdable_bytes().map(three_quarters));
+}
+
+fn three_quarters(b: u64) -> usize {
+    usize::try_from(b / 4 * 3).unwrap_or(usize::MAX)
 }
 
 /// The process' counters.
@@ -1179,21 +1196,82 @@ fn allocated_bytes() -> Option<u64> {
     bytes
 }
 
-/// The memory this process may use, where the system says it without `unsafe` code: the least of the
+/// The memory this process may use, where the system says it: the least of the
 /// machine's physical memory (`MemTotal` in `/proc/meminfo`), of the limits of the process' own
 /// cgroup and of those above it (cgroup v2 `memory.max`, cgroup v1 `memory.limit_in_bytes`), and of the
-/// address space it may have (`ulimit -v`); `None` elsewhere (Windows, macOS).
+/// address space it may have (`ulimit -v`). On Windows the physical memory, or what the process may commit when that is
+/// less; on macOS the physical memory. `None` elsewhere.
 pub fn system_memory_bytes() -> Option<u64> {
-    memory_seen(&|p| std::fs::read_to_string(p).ok()).0
+    memory_now().0
 }
 
 /// The memory this process holds, and what it could take now beside the other programs: what the
 /// machine has available, its swap space included (`/proc/meminfo`), and what its cgroup and those
-/// above it have left, the pages of files they would give back included. At most
+/// above it have left, the pages of files they would give back included. On Windows the memory available and the page
+/// files, up to what may still be committed; on macOS what is neither used, wired nor compressed, and part of what can be
+/// (`machine.rs`). At most
 /// [`system_memory_bytes`], at least a sixteenth of it, for the questions that need little; `None` where
 /// the system does not say.
 pub fn holdable_bytes() -> Option<u64> {
-    memory_seen(&|p| std::fs::read_to_string(p).ok()).1
+    memory_now().1
+}
+
+/// [`system_memory_bytes`] and [`holdable_bytes`], as this system says them.
+fn memory_now() -> (Option<u64>, Option<u64>) {
+    #[cfg(any(windows, target_os = "macos"))]
+    let now = {
+        let held = allocated_bytes();
+        #[cfg(windows)]
+        let room = machine::read().map(machine::Windows::room);
+        #[cfg(target_os = "macos")]
+        let room = machine::read().map(|m| m.room(held.unwrap_or(0)));
+        (room.map(|r| r.all), holdable(room, held))
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let now = memory_seen(&|p| std::fs::read_to_string(p).ok());
+    now
+}
+
+/// What a process that holds `held` may hold in `room`: never so little that a small question is refused.
+fn holdable(room: Option<Room>, held: Option<u64>) -> Option<u64> {
+    room.zip(held)
+        .map(|(r, held)| held.saturating_add(r.left).clamp(r.all / 16, r.all))
+}
+
+/// What the system says of the memory, by the name of each number and where it is read, then what follows from it: for
+/// who looks at them on a machine (`examples/memory_seen.rs`).
+pub fn numbers_seen() -> Vec<(&'static str, Option<u64>)> {
+    let mut seen = Vec::new();
+    #[cfg(windows)]
+    {
+        let m = machine::read();
+        seen.extend([
+            ("physical memory (ullTotalPhys)", m.map(|m| m.physical)),
+            ("available (ullAvailPhys)", m.map(|m| m.physical_left)),
+            ("may be committed (ullTotalPageFile)", m.map(|m| m.commit)),
+            ("left to commit (ullAvailPageFile)", m.map(|m| m.commit_left)),
+        ]);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let m = machine::read();
+        seen.extend([
+            ("physical memory (hw.memsize)", m.map(|m| m.physical)),
+            (
+                "used: internal - purgeable + wired + compressor",
+                m.map(|m| m.used),
+            ),
+            ("pageable: active + inactive + free", m.map(|m| m.pageable)),
+            ("free swap space (vm.swapusage)", m.map(|m| m.swap_left)),
+        ]);
+    }
+    seen.extend([
+        ("resident memory of the process", process_resident_bytes()),
+        ("held by the process, as counted", allocated_bytes()),
+        ("the process may use", system_memory_bytes()),
+        ("the process may hold now", holdable_bytes()),
+    ]);
+    seen
 }
 
 /// Refuses `bytes` more that would take the process past what it may hold now ([`holdable_bytes`]) but for a
@@ -1203,16 +1281,11 @@ pub fn fits_in_fact(bytes: usize) -> Result<(), String> {
     if limit().is_none() {
         return Ok(());
     }
-    let seen = memory_seen(&|p| std::fs::read_to_string(p).ok());
-    let held = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|t| field(&t, "RssAnon:"))
-        .map(|k| k.saturating_mul(1024));
-    match (seen.1, held) {
+    match (holdable_bytes(), allocated_bytes()) {
         (Some(may), Some(held)) if is_past(may, held, bytes) => {
             let text = |n: u64| size_text(usize::try_from(n).unwrap_or(usize::MAX));
             Err(format!(
-                "this machine or container has {} for BIcraft now, which holds {} of it and needs {} more",
+                "{MACHINE} {} for BIcraft now, which holds {} of it and needs {} more",
                 text(may),
                 text(held),
                 size_text(bytes)
@@ -1229,6 +1302,7 @@ fn is_past(may: u64, held: u64, bytes: usize) -> bool {
 }
 
 /// The number after `name` on a line of `text`.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
 fn field(text: &str, name: &str) -> Option<u64> {
     text.lines()
         .find_map(|l| l.strip_prefix(name))
@@ -1236,6 +1310,7 @@ fn field(text: &str, name: &str) -> Option<u64> {
 }
 
 /// [`system_memory_bytes`] and [`holdable_bytes`] from the files `read` gives.
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
 fn memory_seen(read: &dyn Fn(&str) -> Option<String>) -> (Option<u64>, Option<u64>) {
     let kib = |text: &str, name: &str| field(text, name).map(|k| k.saturating_mul(1024));
     let machine = read("/proc/meminfo").unwrap_or_default();
@@ -1303,11 +1378,8 @@ fn memory_seen(read: &dyn Fn(&str) -> Option<String>) -> (Option<u64>, Option<u6
         least(&mut all, space);
     }
     let held = read("/proc/self/status").and_then(|t| kib(&t, "RssAnon:"));
-    let holdable = all
-        .zip(left)
-        .zip(held)
-        .map(|((all, left), held)| held.saturating_add(left).clamp(all / 16, all));
-    (all, holdable)
+    let room = all.zip(left).map(|(all, left)| Room { all, left });
+    (all, holdable(room, held))
 }
 
 fn status_kib(field: &str) -> Option<u64> {
@@ -1612,6 +1684,55 @@ mod tests {
         }
     }
 
+    /// What this system says holds together: the numbers a maintainer looks at with `examples/memory_seen.rs`.
+    #[test]
+    fn the_system_says_what_the_process_may_hold() {
+        let known = cfg!(any(target_os = "linux", target_os = "macos", windows));
+        assert_eq!(holdable_bytes().is_some(), known, "{:?}", numbers_seen());
+        if let (Some(all), Some(may)) = memory_now() {
+            assert!(
+                all > (64 << 20) && may <= all && may >= all / 16,
+                "{:?}",
+                numbers_seen()
+            );
+        }
+    }
+
+    /// A computer of 8 GB of which other programs hold 5, whatever its system: BIcraft still has most of the 3 GB there are,
+    /// and never less than a small question needs when they hold everything.
+    #[test]
+    fn a_computer_of_8_gb_with_5_taken_leaves_room_to_work_on_each_system() {
+        const GB: u64 = 1 << 30;
+        let held = GB / 4;
+        let windows = |left: u64| {
+            machine::Windows {
+                physical: 8 * GB,
+                physical_left: left,
+                commit: 9 * GB,
+                commit_left: left + GB / 2,
+            }
+            .room()
+        };
+        let mac = |left: u64| {
+            machine::Mac {
+                physical: 8 * GB,
+                used: 8 * GB - left,
+                pageable: left,
+                swap_left: 0,
+            }
+            .room(held)
+        };
+        let linux = |left: u64| Room { all: 8 * GB, left };
+        let systems: [&dyn Fn(u64) -> Room; 3] = [&windows, &mac, &linux];
+        for (i, room) in systems.iter().enumerate() {
+            let limit = |left: u64| three_quarters(holdable(Some(room(left)), Some(held)).unwrap()) as u64;
+            assert!(limit(3 * GB) > 2 * GB, "{i}: {}", limit(3 * GB));
+            assert!(limit(3 * GB) < 3 * GB + held, "{i}: {}", limit(3 * GB));
+            assert!(limit(0) >= 8 * GB / 16 / 4 * 3, "{i}: {}", limit(0));
+            assert!(limit(GB) < limit(3 * GB), "{i}: what the others take counts");
+        }
+    }
+
     #[test]
     fn the_machines_limit_gives_way_to_a_chosen_one() {
         let p = pool(None);
@@ -1619,11 +1740,11 @@ mod tests {
         p.set_fallback(Some(1000));
         assert_eq!((p.limit(), p.chosen()), (Some(1000), None));
         let e = p.reserve(Class::Io, 1001).unwrap_err();
-        assert!(e.to_string().contains("this machine or container"), "{e}");
+        assert!(Refused::is_of_the_machine(&e.to_string()), "{e}");
         p.set_limit(Some(10));
         assert_eq!((p.limit(), p.chosen()), (Some(10), Some(10)));
         let e = p.reserve(Class::Io, 11).unwrap_err();
-        assert!(!e.to_string().contains("this machine"), "{e}");
+        assert!(!Refused::is_of_the_machine(&e.to_string()), "{e}");
         // no limit asked for: none, whatever the machine
         p.set_limit(None);
         assert_eq!((p.limit(), p.chosen()), (None, None));

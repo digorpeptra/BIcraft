@@ -84,6 +84,15 @@ impl Firewall {
         }))
     }
 
+    /// Whether the sources read are one, as the files of one place are when no level is set for a file: no step
+    /// may then send the data of one to another.
+    pub fn one_place(&self) -> bool {
+        let file = |kind: &str| matches!(kind, "file" | "folder");
+        self.tracked.len() <= 1
+            && self.tracked.iter().all(|t| file(&t.kind))
+            && !self.privacy.levels.iter().any(|l| file(&l.kind))
+    }
+
     /// The source `name` of kind `kind`.
     pub fn target(&self, kind: &str, name: &str) -> Rc<Target> {
         let (key, level) = self.privacy.level_of(kind, name);

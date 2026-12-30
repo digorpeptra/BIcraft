@@ -1110,6 +1110,16 @@ impl Draw<'_> {
                 }
                 p
             }
+            "macro.run" => {
+                let on = self.r.one(&["current", "each"]);
+                json!({"macro": {"bicraft_macro": 1, "name": "Some edits", "steps": [
+                    {"command": "page.add", "params": {"display_name": "Macro"}, "makes": ["made"]},
+                    {"command": "page.rename", "params": {"page": "{{made}}", "display_name": "Made"}},
+                    {"command": "page.format", "params": {"background_color": self.r.one(COLORS)},
+                     "target": {"object": "page", "which": on}},
+                    {"command": "table.set", "params": {"description": "{{target}}"},
+                     "target": {"object": "table", "which": "each", "name": "*a*"}}]}})
+            }
             "measure.quick" => {
                 let base = dax_measure(&self.measure()?.1);
                 let c = self.column_field()?;
@@ -1681,6 +1691,22 @@ impl Draw<'_> {
                         json!({"page": p, "visual": v.name, "step": self.r.one(&["expand_all", "next", "up"])})
                     }
                 }
+            }
+            "visual.set_events" | "visual.add_event" => {
+                let mut p = self.at_where(|v| {
+                    v.visual_type
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with("bicraftLineAreaPlus"))
+                })?;
+                if id == "visual.set_events" {
+                    let m = self.s.model.as_ref()?;
+                    let made = m.tables.iter().find(|t| t.name.starts_with("Events"))?;
+                    p["table"] = json!(made.name);
+                } else {
+                    p["date"] = json!(format!("2025-01-{:02}", 1 + self.r.below(28)));
+                    p["title"] = json!(self.text());
+                }
+                p
             }
             "visual.toggle_node" => {
                 let mut p = self.at_where(|v| {

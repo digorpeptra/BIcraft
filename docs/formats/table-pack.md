@@ -22,9 +22,9 @@ texts in the seven languages of the visuals' one catalogue
 | display name | BIcraft Card | BIcraft List slicer | BIcraft Matrix |
 | guid (visual type) | `bicraftCard6B1E9D3A7C5F2084E1D6A9B3C7F` | `bicraftListSlicer3D8C1F6A9E2B7054C6A1F8E3` | `bicraftMatrix7F2A5C9D1E8B4036A7D2C5E9` |
 | name (`visual.add`, `bicraft-cli visual export`) | `bicraftCard` | `bicraftListSlicer` | `bicraftMatrix` |
-| version | 1.0.5.0 (only the shared code it bundles, 2026-12-28) | 1.0.5.0 (the same) | 1.0.6.0 (only the shared code it bundles; 1.0.5.0, the fields its roles take, the name over a lone measure, 2026-12-28) |
-| data roles | `category` (Grouping), `values` (Measure, required, up to 12 fields), `tooltips` (Measure, up to 10) | `field` (Grouping, required, one field) | `Rows`, `Columns` (Grouping, up to 8 fields each), `Values` (Measure, required, up to 32) |
-| data view | categorical: `category` (top 30,000; 1,000 before 1.0.3.0), `values`, `tooltips` | categorical: `field` (top 30,000) | matrix: `Rows` (top 30,000), `Columns` (top 1,000), `Values` |
+| version | 2.0.0.0 (plain by default, Bold, G1212, 2026-12-30); before it 1.0.5.0 (only the shared code it bundles, 2026-12-28) | 2.0.0.0 (the same); before it 1.0.5.0 (the same) | 2.0.0.0 (the same); before it 1.0.6.0 (only the shared code it bundles; 1.0.5.0, the fields its roles take, the name over a lone measure, 2026-12-28) |
+| data roles | `category` (Grouping), `values` (Measure, required, up to 12 fields), `previous` (Measure, one field), `tooltips` (Measure, up to 10) | `field` (Grouping, required, one field) | `Rows`, `Columns` (Grouping, up to 8 fields each), `Values` (Measure, required, up to 32) |
+| data view | categorical: `category` (top 30,000; 1,000 before 1.0.3.0), `values`, `previous`, `tooltips` | categorical: `field` (top 30,000) | matrix: `Rows` (top 30,000), `Columns` (top 1,000), `Values` |
 | format objects | `layout`: `columns`, `align`; `heading`: `show`, `text`, font, `color`; `cardTitle`: font, `color`; `labels` (Value: the text card with units and decimals); `categoryLabels` (Labels): `show`, `position`, font, `color`; `style` | `selection`: `strictSingleSelect`, `singleSelect`, `selectAllCheckboxEnabled`; `items`: `mode` (`list`, `buttons`), `columns`, `chosen`, font, `color`; `search`: `show`; `heading`; `style`; `general.filter`, not shown | `columnHeaders`: font, `color`, `background`; `rowHeaders`: font, `color`; `labels` (Values: the text card); `subTotals`: `rowSubtotals`, `columnSubtotals`, `label`, `background`; `widths`: `rowHead`, `column`; `grid`: `gridlineShow`, `gridlineColor`, `gridlineThickness`, `gridlineStyle`, `axisColor`, `bands`, `rowPadding`; `heading`; `style`; `subtotalLevels` and `general.formatString`, not shown |
 
 ## What the three share
@@ -56,17 +56,27 @@ golden case moved).
 |---|---|---|
 | all | `heading`, and each text's own (`cardTitle`, `categoryLabels`, `items`, `columnHeaders`, `rowHeaders`) | `bold`, `italic`, `underline` |
 | Card | `cards` | `background`; `accentShow`, `accentColor`: a 4 px bar at the start side of each card; `spacing` between cards (0 to 40 px, default 8); `padding` inside them (0 to 60 px, default 8) |
+| Card | `ranking` | `show`, `first` (`highest`, `lowest`), `wonColor`, `lostColor`: [Ranking](#ranking) |
 | Card | `outline` | `show`, `color`, `width` (0.5 to 10 px): each card's border |
 | List slicer | `items` | `chosenText`; `background`, `borderColor` (the buttons' when not chosen); `spacing` (default 6 between buttons, 0 in a list); `rowPadding` (default 16 for buttons, 14 in a list) |
 | Matrix | `labels` | `background` of the values; `align`: `auto` (at the end), `start`, `center`, `end` |
 | Matrix | `columnHeaders` | `align`: `auto` (a member over several columns in their middle, the others at the end), `start`, `center`, `end` |
 | Matrix | `rowHeaders` | `background`; `indent` of each level (0 to 60 px, default 14) |
+| Matrix | `widths` | `fill` (since G1214) |
+| Matrix | `bars` | `show`, `value`, `color`, `negative` (since G1214) |
+| Matrix | `rowLine` | `show`, `color` (since G1214) |
 | Matrix | `subTotals` | `color`: the text of the grand total and of the totals' columns |
 | Matrix | `grid` | `bandColor` of the shaded rows; `verticalShow`: lines between the columns, drawn as the gridlines are |
 
 A shaded row is one from edge to edge, unless the row headers have a background of their own. Left: colours
 from a measure on a value of the three (Microsoft Learn's conditional formatting page says table and matrix
 visuals do not support it; the card's could), values as rows, a total's own font.
+
+Bold, since 2.0.0.0 (each only where its own option is unset): the card's name on a band of the palette's first
+colour, or without a name an accent bar beside it, figures up to 44 px (84 alone); the matrix's
+header row in that colour, 15 px values and a 3 px line over the total; the list slicer's boxes 20 px with a
+thick tick, the rows chosen in a band of that colour. Under every preset the cards without a card behind them are parted by a
+light line.
 
 ## Card
 
@@ -80,6 +90,24 @@ visuals do not support it; the card's could), values as rows, a total's own font
   By default a lone card or the cards of several fields are centred, those of a category start at the start.
 - A click selects the card's category value; Ctrl adds. A card without a category selects nothing.
 - A value without a number is written as it is, a blank as `(Blank)` in the reader's language.
+
+### Ranking
+
+`ranking.show` (G1217, 2026-12-30; Ranking, Classement; layout key `rankShow`), off by default: the cards of a category become the
+rows of a ranking by the first field of Values, the highest first (`ranking.first`: `highest`, `lowest`).
+
+- **A row**: the rank, the name, the places won or lost, the value, the gap to the first ("in the lead" for the first). The
+  columns are named over them when the labels are on and three rows keep their height.
+- **The places** compare the rank with the one that the role `previous` (Previous value, a measure: last year's, the
+  budget…) gives each item, among those that have one: a triangle up or down and the number of places, `=` for the same
+  rank, "new" for an item without a previous value. The colours (`wonColor`, `lostColor`) are never alone.
+- **Ties** share a rank, written `4=`, and the next one counts them: 4=, 4=, 6. **A blank** has no rank (`–`) and comes last.
+- **Nothing to compare with** is said at the foot, on two lines at most: no field in Previous value, or one without a value. A
+  ranking without a category draws the cards as before and says that it needs one.
+- **In a narrow visual** the gap gives way first, then the places. Rows are 26 to 52 px high and scroll when they do not fit.
+- The tooltip adds the rank, the previous rank and the previous value; a click selects the item, as a card does.
+- `cards.background`, `cards.spacing` (default 4 here), `outline`, the fonts of the title, the values and the labels apply. Only the first
+  field of Values is ranked and drawn; the others stay in the tooltip.
 
 ## List slicer
 
@@ -102,6 +130,9 @@ visuals do not support it; the card's could), values as rows, a total's own font
   and input method works; the items that hold the text stay, whatever its case; Escape empties it, the down arrow goes to
   the items. It searches the items the data view holds. In BIcraft's app a click on it opens the list of values with
   its own search.
+- **No scroll bar when everything can fit** (since G1214): the lines close up, to 6 px over the text in a list (18 px a
+  line at least) and 8 px in buttons, and buttons whose columns are automatic take more columns while every name stays
+  whole (56 px at least), before the items scroll. A padding or a number of columns set in the report is kept.
 - Keyboard: the arrows, Home, End, Page Up and Page Down go through the items and scroll; Space or Enter
   chooses, with Ctrl adds.
 
@@ -115,6 +146,22 @@ visuals do not support it; the card's could), values as rows, a total's own font
 - **Widths** are the widest text's of the first rows, 44 to 220 px, the row names at most 45 % of the visual. The Column
   widths card fixes them, one width for the row names and one for every value column; in Power BI a header's edge drags,
   and the width is saved in the report.
+- **The whole width** (`widths.fill`, Fill the width, Occuper toute la largeur; on by default since G1214): the width
+  the columns leave is shared among them by their own widths, the row names' column growing to 40 % at most, and rows grow
+  by up to 8 px when all of them are in view. A width set (a drag, the Column widths card) or a row padding set is
+  kept, and so is a matrix wider than its visual. A report that holds a version before 2.0.0.0 keeps its
+  narrow columns, and its total on a grey ground: in this build the total stands under a 2 px stroke, and has a ground
+  only when `subTotals.background` is set.
+- **Bars in the cells** (`bars`: `show`, `value`, `color`, `negative`; off by default, since G1214): the value named
+  `value` (the first one when empty) has a bar beside its figures, on one scale down all its columns, the totals'
+  columns on their own; a bar under zero starts on the other side of the zero, in `negative` (`#D64545`), hatched in
+  high contrast, and its figures keep their sign. The grand total has no bar. The scale is that of every row, in view or
+  not. A name that is no value of the matrix is said under the drawing.
+- **A line for each row** (`rowLine`: `show`, `color`; off by default, since G1214): when the last field of Columns is
+  a date, its columns become one small line for each row and value, under their first and last dates; the columns'
+  total, asked of the engine as before, stays beside it. Each line has its own vertical scale (it shows a shape, not a
+  size), its horizontal one is the time; a blank breaks it, a dot marks the last value; the tooltip gives the first and
+  the last value. Without a date there, the columns stay and the line under the drawing says what is needed. The dates count in the 1,000 columns read.
 - **Expand and collapse.** In Power BI the rows' buttons ask the host (`toggleExpandCollapse`, with
   `expandCollapse` in the capabilities, Learn's
   [Understand data view mapping](https://learn.microsoft.com/power-bi/developer/visuals/dataview-mappings#expand-and-collapse-row-headers)),

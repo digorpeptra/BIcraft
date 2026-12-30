@@ -19,7 +19,7 @@ import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
 import { LegendScroll } from "./runtime/legend";
 import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
-import { Card, Slice, card, color, dropdown, group, model, number, textInput, toggle, withLook } from "./runtime/formatting";
+import { Card, Slice, alignment, card, color, dropdown, group, model, number, textInput, toggle, withLook } from "./runtime/formatting";
 import { PLACES } from "./runtime/side_legend";
 import { langOf, word } from "./runtime/strings";
 import { Look, lookFlat } from "./runtime/style";
@@ -197,7 +197,7 @@ function dateOf(c: RoleColumn, v: any): any {
 /** The Style card's options (format object `style`) as the layouts' flat keys. */
 export function styleOptions(dv: any): { [k: string]: any } {
     const out: { [k: string]: any } = {};
-    const keys: [string, string][] = [["preset", "stylePreset"], ["palette", "stylePalette"], ["rounded", "styleRounded"], ["gradient", "styleGradient"], ["shadow", "styleShadow"], ["animation", "styleAnimation"], ["card", "styleCard"], ["pills", "stylePills"], ["direction", "styleDirection"]];
+    const keys: [string, string][] = [["preset", "stylePreset"], ["palette", "stylePalette"], ["rounded", "styleRounded"], ["gradient", "styleGradient"], ["shadow", "styleShadow"], ["animation", "styleAnimation"], ["card", "styleCard"], ["pills", "stylePills"], ["direction", "styleDirection"], ["focus", "styleFocus"]];
     const objects = dv && dv.metadata ? dv.metadata.objects : undefined;
     const style = objects && typeof objects === "object" ? objects.style : undefined;
     for (const [p, k] of keys) {
@@ -347,8 +347,8 @@ export abstract class PackVisual {
         return s;
     }
 
-    /** The legend's rows: its position (`legend.position`, one of PLACES), `place` when it is not set, its title's switch and text. */
-    protected legendRows(place: string = "Top"): Slice[] {
+    /** The legend's rows: its position (`legend.position`, one of PLACES), `place` when it is not set, its place along that side (`legend.align`, `align` when it is not set), its title's switch and text. */
+    protected legendRows(place: string = "Top", align: string = "start"): Slice[] {
         const L = (text: string) => word(this.locale, text);
         const dv = this.dataView;
         const v = String(objectValue(dv, "legend", "position", place));
@@ -360,6 +360,7 @@ export abstract class PackVisual {
         ];
         return [
             dropdown("legend", "position", L("Position"), PLACES.indexOf(v) >= 0 ? v : place, items),
+            alignment(this.locale, objectValue(dv, "legend", "align", ""), align),
             toggle("legend", "showTitle", L("Title"), objectValue(dv, "legend", "showTitle", false)),
             textInput("legend", "titleText", L("Title text"), objectValue(dv, "legend", "titleText", "")),
         ];

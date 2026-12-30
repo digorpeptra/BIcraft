@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="BIcraft">
+<rect x="0" y="0" width="100" height="100" rx="20" fill="#202e40" />
+<rect x="9" y="9" width="82" height="82" rx="12" fill="none" stroke="#f4af39" stroke-width="3"/>
+<path d="M21 75V61l15 -9V75q0 2 -2 2h-11q-2 0 -2 -2Z" fill="#38c8b4" />
+<path d="M42 75V46l15 -9V75q0 2 -2 2h-11q-2 0 -2 -2Z" fill="#ffc24c" />
+<path d="M63 75V31l15 -9V75q0 2 -2 2h-11q-2 0 -2 -2Z" fill="#fa9039" />
+</svg>

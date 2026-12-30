@@ -8,7 +8,7 @@
 //! shows it, how many points are selected: once each, when a key changed them.
 
 use egui::{Context, Id, Key, Modifiers, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::App;
 use crate::i18n::Lang;
@@ -52,7 +52,8 @@ pub struct Target {
     pub stop: Option<(u32, u32)>,
 }
 
-/// The distinct `select` actions of `visual` on the page shown (a point, not the background).
+/// The distinct `select` actions of `visual` on the page shown (a point, not the background), and the
+/// marks of events over a line chart, which select nothing (`open_link`: Enter opens the event's link).
 pub fn targets(app: &App, visual: &str) -> Vec<Target> {
     if app.shell.view_only {
         return Vec::new();
@@ -62,8 +63,23 @@ pub fn targets(app: &App, visual: &str) -> Vec<Target> {
     };
     let mut out: Vec<Target> = Vec::new();
     for h in img.hits.iter().filter(|h| h.visual == visual) {
-        let bicraft_render::hits::HitAction::Send { action, ctrl } = &h.action else {
-            continue;
+        let (action, ctrl) = match &h.action {
+            bicraft_render::hits::HitAction::Send { action, ctrl } => (action, ctrl),
+            bicraft_render::hits::HitAction::Menu(m) => {
+                if let Some(url) = event_link(m) {
+                    out.push(Target {
+                        action: json!({"action": OPEN_LINK, "url": url}),
+                        ctrl: false,
+                        bounds: h.shape.bounds(),
+                        tip: h.tip.clone(),
+                        tip_head: None,
+                        tip_marks: Vec::new(),
+                        stop: None,
+                    });
+                }
+                continue;
+            }
+            _ => continue,
         };
         if action.get("action").and_then(Value::as_str) != Some("select")
             || action.get("point").is_none_or(Value::is_null)
@@ -85,6 +101,20 @@ pub fn targets(app: &App, visual: &str) -> Vec<Target> {
         }
     }
     out
+}
+
+/// The app's own action of a mark of events: it opens the event's link, if it has one.
+pub(crate) const OPEN_LINK: &str = "open_link";
+
+/// The link of a mark of events (empty: none), `None` for another region.
+pub(crate) fn event_link(menu: &Value) -> Option<&str> {
+    let event = menu.get("kind").and_then(Value::as_str) == Some("event");
+    event.then(|| menu.get("link").and_then(Value::as_str).unwrap_or(""))
+}
+
+/// Whether `t` selects data (a mark of events does not).
+fn selects(t: &Target) -> bool {
+    t.action.get("action").and_then(Value::as_str) == Some("select")
 }
 
 /// The action that selects `t`, with Ctrl or not.
@@ -252,13 +282,15 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
     if let Some(t) = list.get(to)
         && (add || pick)
     {
-        let said = Said(visual.clone(), shown_seq(app));
-        ctx.data_mut(|d| d.insert_temp(said_id(), said));
+        if selects(t) {
+            let said = Said(visual.clone(), shown_seq(app));
+            ctx.data_mut(|d| d.insert_temp(said_id(), said));
+        }
         app.interact(action_of(t, add));
         taken = true;
     }
     if leave {
-        if let Some(t) = list.first() {
+        if let Some(t) = list.iter().find(|t| selects(t)) {
             let mut a = t.action.clone();
             if let Some(o) = a.as_object_mut() {
                 o.insert("point".into(), Value::Null);

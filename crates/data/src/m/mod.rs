@@ -38,6 +38,7 @@ mod fastliteral;
 mod fastload;
 mod fastparquet;
 mod fastremote;
+mod fields;
 mod firewall;
 pub mod folding;
 mod format;
@@ -57,6 +58,7 @@ mod parquetwork;
 mod parser;
 mod remote;
 pub mod scan;
+mod settled;
 pub mod signature;
 pub mod sources;
 pub mod step_names;
@@ -239,7 +241,7 @@ pub fn load_m_chunked(
     sink: fastcsv::Sink<'_>,
 ) -> Result<Chunked, Error> {
     let mut cells = |chunk: crate::Chunk| sink(chunk.into_table()?);
-    chunked(expression, opts, false, &mut cells)
+    chunked(expression, opts, false, true, &mut cells)
 }
 
 /// Receives the rows of a table in consecutive chunks whose columns may be packed
@@ -252,14 +254,16 @@ pub type ChunkSink<'s> = &'s mut (dyn FnMut(crate::Chunk) -> Result<(), Error> +
 /// whole gives the columns its steps hold as distinct values and codes. Everything else is
 /// [`load_m_chunked`]'s.
 pub fn load_m_chunks(expression: &str, opts: &SourceOptions, sink: ChunkSink<'_>) -> Result<Chunked, Error> {
-    chunked(expression, opts, true, sink)
+    chunked(expression, opts, true, true, sink)
 }
 
-/// [`load_m_chunks`]; `packed`: whether the columns may be packed.
+/// [`load_m_chunks`]; `packed`: whether the columns may be packed; `pieces`: whether a query the fast paths leave may
+/// be evaluated a piece at a time ([`in_pieces`]).
 fn chunked(
     expression: &str,
     opts: &SourceOptions,
     packed: bool,
+    pieces: bool,
     sink: ChunkSink<'_>,
 ) -> Result<Chunked, Error> {
     opts.limits.check_bytes(expression.len(), "M expression")?;
@@ -268,13 +272,13 @@ fn chunked(
             .check_bytes(e.len(), &format!("M expression `{name}`"))?;
     }
     let opts = opts.clone();
-    let until = bicraft_env::deadline::until();
+    let ends = bicraft_env::deadline::here();
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name("bicraft-m".into())
             .stack_size(EVAL_STACK)
             .spawn_scoped(scope, move || {
-                let _until = bicraft_env::deadline::set(until);
+                let _ends = bicraft_env::deadline::enter(ends.clone());
                 if let Some(literal) = fastliteral::load(expression, &opts, packed) {
                     return literal.map(Chunked::Whole);
                 }
@@ -296,6 +300,17 @@ fn chunked(
                     return Ok(Chunked::Streamed { columns, rows });
                 }
                 drop(interp);
+                // files read a piece at a time through any steps
+                let mut errors = Vec::new();
+                let mut counted = |t: crate::Chunk, more: &[usize]| {
+                    crate::tally(&mut errors, more);
+                    sink(t)
+                };
+                if pieces && let Some(r) = in_pieces(&main, &shared, &opts, &mut counted, packed) {
+                    let (columns, rows) = r?;
+                    told(&columns, &errors);
+                    return Ok(Chunked::Streamed { columns, rows });
+                }
                 // a connector's folded query streams too, and one a type step ends
                 let mut interp = eval::Interp::new(&opts, shared.clone());
                 let mut errors = Vec::new();
@@ -334,6 +349,65 @@ fn chunked(
             ))),
         }
     })
+}
+
+/// [`load_m_chunks`] by the fast paths, or whole: what their tests compare.
+#[cfg(test)]
+fn fast_chunks(expression: &str, opts: &SourceOptions, sink: ChunkSink<'_>) -> Result<Chunked, Error> {
+    chunked(expression, opts, true, false, sink)
+}
+
+/// [`load_m_chunked`] by the fast paths, or whole.
+#[cfg(test)]
+fn fast_chunked(expression: &str, opts: &SourceOptions, sink: fastcsv::Sink<'_>) -> Result<Chunked, Error> {
+    let mut cells = |chunk: crate::Chunk| sink(chunk.into_table()?);
+    chunked(expression, opts, false, false, &mut cells)
+}
+
+/// The rows of `main` handed to `sink` as its files are read (`eval::pieces`); `None`: the evaluator loads it, and the
+/// chunks the sink received are void.
+fn in_pieces(
+    main: &ast::Expr,
+    shared: &[(Rc<str>, Rc<ast::Expr>)],
+    opts: &SourceOptions,
+    sink: fastcsv::CountSink<'_>,
+    packed: bool,
+) -> Option<Result<(TableData, usize), Error>> {
+    use eval::pieces::{Halt, stream};
+    use settled::{Refused, Settling};
+    if opts.strict_errors || opts.reuse.is_some() {
+        return None;
+    }
+    let mut interp = eval::Interp::new(opts, shared.to_vec());
+    let refused = |r: Refused| match r {
+        Refused::Back => Halt::Back,
+        Refused::Error(e) => Halt::Fail(e),
+    };
+    // (the pieces kept for the types of their columns are handed over once the evaluation is done)
+    let cancel = opts.cancel.clone().unwrap_or_else(|| Cancel::new(Vec::new()));
+    let mut sink = |chunk: crate::Chunk, errors: &[usize]| {
+        if cancel.is_raised() {
+            return Err(Error::LimitExceeded(CANCELLED.into()));
+        }
+        sink(chunk, errors)
+    };
+    let mut to = Settling::new(&mut sink, true, packed);
+    let most = opts.limits.max_rows;
+    let done = stream(main, &mut interp, &mut |_, t| {
+        to.take(&t).map_err(refused)?;
+        if to.rows() > most {
+            return Err(Halt::Fail(Error::LimitExceeded(format!("more than {most} rows"))));
+        }
+        Ok(())
+    })?;
+    if let Err(e) = done {
+        return Some(Err(e));
+    }
+    match to.finish() {
+        Ok(made) => Some(Ok(made)),
+        Err(Refused::Back) => None,
+        Err(Refused::Error(e)) => Some(Err(e)),
+    }
 }
 
 /// [`load_m_with`], also counting each column's error values (loaded as blanks, whatever
@@ -383,13 +457,13 @@ pub fn load_m_streamed_counting(
             .check_bytes(e.len(), &format!("M expression `{name}`"))?;
     }
     let opts = opts.clone();
-    let until = bicraft_env::deadline::until();
+    let ends = bicraft_env::deadline::here();
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name("bicraft-m".into())
             .stack_size(EVAL_STACK)
             .spawn_scoped(scope, move || {
-                let _until = bicraft_env::deadline::set(until);
+                let _ends = bicraft_env::deadline::enter(ends.clone());
                 let (main, shared) = parsed(expression, &opts)?;
                 // nothing is kept: the rows are not capped
                 let mut streamed = opts.clone();
@@ -573,14 +647,14 @@ fn with_room<T: Send>(text: &str, f: impl FnOnce() -> Result<T, Error> + Send) -
 fn on_eval_thread<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    let until = bicraft_env::deadline::until();
+    let ends = bicraft_env::deadline::here();
     let failed = std::sync::Arc::new(crate::connect::FailureRelay::default());
     let relay = std::sync::Arc::clone(&failed);
     let handle = std::thread::Builder::new()
         .name("bicraft-m".into())
         .stack_size(EVAL_STACK)
         .spawn(move || {
-            let _until = bicraft_env::deadline::set(until);
+            let _ends = bicraft_env::deadline::enter(ends.clone());
             relay.within(f)
         });
     let made = match handle {

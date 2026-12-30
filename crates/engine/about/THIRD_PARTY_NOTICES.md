@@ -510,6 +510,8 @@ copied; [docs/sign-in.md](docs/sign-in.md)):
 | `byteorder` | Unlicense OR MIT |
 | `keyring-core`, `windows-native-keyring-store` (Windows only) | MIT OR Apache-2.0 |
 | `memory-stats` (Windows and macOS only) | MIT OR Apache-2.0 |
+| `winsafe` (Windows only: the machine's memory) | MIT |
+| `sysinfo`, `objc2-io-kit` (macOS only: the machine's memory) | MIT; Zlib OR Apache-2.0 OR MIT |
 
 ## TypeScript compiler of custom visual projects (swc)
 

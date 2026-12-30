@@ -514,6 +514,8 @@ enum E {
     /// under an explicit collation, PostgreSQL's `COLLATE "C"`) or `RTRIM` (trailing spaces) of a
     /// text, under its operand's collation.
     Text(String, Box<E>),
+    /// Whether a text holds a character that is not printable ASCII (PostgreSQL's `x ~ '[^ -~]'`).
+    Odd(Box<E>),
     Agg(String, Option<Box<E>>),
 }
 
@@ -903,6 +905,11 @@ impl Sql {
             }
             return self.sym(")").then(|| E::In(Box::new(a), list));
         }
+        if self.sym("~") {
+            let odd = matches!(self.peek(), Some(Tok::Str(t)) if t == "[^ -~]");
+            self.at += 1;
+            return odd.then(|| E::Odd(Box::new(a)));
+        }
         for op in ["=", "<>", "<=", ">=", "<", ">"] {
             if self.sym(op) {
                 return Some(E::Cmp(op.into(), Box::new(a), Box::new(self.additive()?)));
@@ -991,6 +998,14 @@ impl Sql {
             // a text, or SQL Server's `N'…'`
             Tok::Str(t) => E::Lit(V::T(text_id(&t))),
             Tok::Word(w) if w == "N" && matches!(self.peek(), Some(Tok::Str(_))) => return self.primary(),
+            // PostgreSQL's `E'…'`, whose only escape here is a backslash's own
+            Tok::Word(w) if w == "E" && matches!(self.peek(), Some(Tok::Str(_))) => {
+                let Some(Tok::Str(t)) = self.peek().cloned() else {
+                    return None;
+                };
+                self.at += 1;
+                E::Lit(V::T(text_id(&t.replace("\\\\", "\\"))))
+            }
             // MySQL's `_utf8mb4 X'…'`: the text's UTF-8 bytes in hexadecimal
             Tok::Word(w) if w == "_UTF8MB4" => {
                 if !self.word("X") {
@@ -1376,6 +1391,16 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
                 })
             }
         },
+        E::Odd(x) => match eval(x, env, group, d)? {
+            V::Null => V::Null,
+            V::T(i) => V::B(
+                text_at(i)
+                    .ok_or("no such text")?
+                    .chars()
+                    .any(|c| !(' '..='~').contains(&c)),
+            ),
+            _ => return Err("~ of a value that is not a text".into()),
+        },
         E::Text(f, x) => match eval(x, env, group, d)? {
             V::Null => V::Null,
             V::T(i) => {
@@ -1478,6 +1503,7 @@ fn ty_of(e: &E, cols: &[(String, Ty)]) -> Option<Ty> {
         E::Cast(_, ty) => Some(*ty),
         E::Fn(..) => Some(Ty::F),
         E::Text(..) => Some(Ty::T),
+        E::Odd(..) => Some(Ty::B),
         E::Agg(f, Some(x)) if f != "COUNT" && f != "COUNT_BIG" => t(x),
         _ => Some(Ty::I),
     }

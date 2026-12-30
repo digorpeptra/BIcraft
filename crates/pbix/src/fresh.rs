@@ -149,7 +149,7 @@ pub(crate) fn compressed(
     abf: &[u8],
     like: Option<&bicraft_xpress9::DataModelInfo>,
 ) -> Result<Vec<u8>, bicraft_xpress9::Error> {
-    bicraft_xpress9::compress_datamodel_until(abf, like, bicraft_env::deadline::until())
+    bicraft_xpress9::compress_datamodel_until(abf, like, &bicraft_env::deadline::here())
 }
 
 struct DatabaseXml<'a> {

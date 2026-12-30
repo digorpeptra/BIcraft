@@ -9,19 +9,36 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, outlineOptions, roleColumn, rowsOf, tipLine, ownFormatsOf, styleOptions } from "./base";
-import { Hit, Out, optNum, respelled, turnedInput } from "./kit";
+import { Hit, Out, linkInk, optNum, respelled, turnedInput } from "./kit";
 import { joinSpellings } from "./spellings";
 import { TextShown } from "./runtime/textsettings";
 import { MAX_TOGGLED, layoutOrg } from "./org";
 import { Pan } from "./pan";
 import { Drawn, turnTable } from "./parts";
 import { objectValue } from "./runtime/data";
-import { card, color, group, number, toggle } from "./runtime/formatting";
-import { Look, color as colorOf, minimal } from "./runtime/style";
+import { card, color, group, number, toggle, dropdown } from "./runtime/formatting";
+import { Look, bold, color as colorOf, minimal } from "./runtime/style";
 import { word } from "./runtime/strings";
 
 const EXPAND = "Expand";
 const COLLAPSE = "Collapse";
+
+/** Which way the tree grows. */
+const DIRECTIONS = [
+    { value: "auto", name: "Automatic" },
+    { value: "down", name: "Top to bottom" },
+    { value: "across", name: "Left to right" },
+];
+
+/** The Direction row's value, else what the Left to right switch before it said when it was set. */
+function directionOf(dv: any): string {
+    const v = objectValue(dv, "tree", "direction", "");
+    if (DIRECTIONS.some((d) => d.value === v)) {
+        return v;
+    }
+    const tree = dv && dv.metadata && dv.metadata.objects ? dv.metadata.objects.tree : null;
+    return tree && typeof tree.leftToRight === "boolean" ? (tree.leftToRight ? "across" : "down") : "auto";
+}
 
 /** The toggled ids of a `tree.toggled` text (a JSON list). */
 export function toggledOf(text: string): string[] {
@@ -91,7 +108,7 @@ export class Visual extends PackVisual implements IVisual {
                 showValues: objectValue(dv, "nodes", "showValues", true),
                 levels: objectValue(dv, "tree", "levels", 0),
                 compact: objectValue(dv, "tree", "compact", true),
-                leftToRight: objectValue(dv, "tree", "leftToRight", false),
+                treeDirection: directionOf(dv),
                 toggleColor: objectValue(dv, "tree", "buttonColor", ""),
                 toggleInk: objectValue(dv, "tree", "buttonSign", ""),
                 linkColor: objectValue(dv, "links", "color", ""),
@@ -230,15 +247,15 @@ export class Visual extends PackVisual implements IVisual {
             group("tree_group", L("Tree"), [
                 number("tree", "levels", L("Open levels (0: all)"), objectValue(dv, "tree", "levels", 0), 0, 20),
                 toggle("tree", "compact", L("Compact tree"), objectValue(dv, "tree", "compact", true)),
-                toggle("tree", "leftToRight", L("Left to right"), objectValue(dv, "tree", "leftToRight", false)),
+                dropdown("tree", "direction", L("Tree direction"), directionOf(dv), DIRECTIONS.map((d) => ({ value: d.value, displayName: L(d.name) }))),
                 color("tree", "buttonColor", L("Button color"), objectValue(dv, "tree", "buttonColor", minimal(k) ? "#605E5C" : colorOf(k, 0))),
                 color("tree", "buttonSign", L("Button sign color"), objectValue(dv, "tree", "buttonSign", "#FFFFFF")),
             ]),
         ]);
         const links = card("links", L("Connector lines"), [
             group("links_group", L("Connector lines"), [
-                color("links", "color", L("Color"), objectValue(dv, "links", "color", k.axis)),
-                number("links", "width", L("Width"), objectValue(dv, "links", "width", minimal(k) ? 1 : 1.5), 0.5, 10),
+                color("links", "color", L("Color"), objectValue(dv, "links", "color", linkInk(k))),
+                number("links", "width", L("Width"), objectValue(dv, "links", "width", minimal(k) ? 1 : bold(k) ? 3 : 1.5), 0.5, 10),
             ]),
         ]);
         return this.pane([nodes, tree, links], [this.outlineCard()]) as any;

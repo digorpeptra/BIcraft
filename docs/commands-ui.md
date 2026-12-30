@@ -16,7 +16,7 @@ Needs: `file` an open file; `saved_report_file` a PBIX, PBIT or PBIP file; `proj
 | Model | Value styles, Relationships, Calculations, Calendars, Parameters, Security, Translations, Report measures | 20 |
 | Design | Customize page, Themes | 6 |
 | Analyze | BIcraft deployment, Storage, Validate, Usage, Tests | 11 |
-| View | Language, Preview, Page view, Mobile layout | 7 |
+| View | Language, Preview, Page view, Mobile layout, Macros | 10 |
 | Optimize | Pause visuals, Optimization presets, Apply, DAX engine, Performance | 8 |
 | Format (contextual) | Arrange, Interactions | 8 |
 | Visual (contextual) | Type, Format | 5 |
@@ -24,7 +24,7 @@ Needs: `file` an open file; `saved_report_file` a PBIX, PBIT or PBIP file; `proj
 | Measure (contextual) | Properties, Structure | 2 |
 | Title row |  | 3 |
 | Menu: Page tab |  | 6 |
-| Menu: Visual |  | 19 |
+| Menu: Visual |  | 21 |
 | Menu: Model object |  | 47 |
 | Menu: Power Query editor |  | 27 |
 | Problems pane |  | 2 |
@@ -38,8 +38,9 @@ Needs: `file` an open file; `saved_report_file` a PBIX, PBIT or PBIP file; `proj
 | Mobile layout pane |  | 1 |
 | Customize theme window |  | 3 |
 | DAX query view |  | 2 |
+| Macros window |  | 6 |
 | Palette |  | 122 |
-| **All** | | **380** |
+| **All** | | **391** |
 
 ## Shortcuts
 
@@ -163,6 +164,9 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | View | Page view | `page.set_display_option` | Page view | `fit-width` |  | report |
 | View | Mobile layout | `visual.mobile_auto` | Auto-create | `layers` |  | report |
 | View | Mobile layout | `visual.mobile_remove_all` | Remove all | `delete` |  | report |
+| View | Macros | `macro.record` | Record macro | `record` |  |  |
+| View | Macros | `macro.stop` | Stop recording | `stop` |  |  |
+| View | Macros | `macro.list` | Macros | `play` |  |  |
 | Optimize | Pause visuals | `report.pause_visuals` | Pause visuals | `eye-off` |  | report |
 | Optimize | Pause visuals | `report.refresh_visuals` | Refresh all visuals | `reload` |  | report |
 | Optimize | Optimization presets | `report.query_reduction` | Optimization presets | `settings` |  | report |
@@ -206,6 +210,8 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Menu: Visual |  | `visual.export_data` | Export data | `export` |  | report, model |
 | Menu: Visual |  | `view.keep_drill` | Keep drill state | `hierarchy` |  | report |
 | Menu: Visual |  | `visual.expand` | Expand or collapse | `hierarchy` |  | report |
+| Menu: Visual |  | `visual.set_events` | Events from a table | `calendar` |  | report, model |
+| Menu: Visual |  | `visual.add_event` | Add an event | `calendar` |  | report, model |
 | Menu: Visual |  | `visual.calculation.add` | New calculation | `calculator` |  | report |
 | Menu: Visual |  | `textbox.set` | Edit text | `edit` |  | report |
 | Menu: Visual |  | `icon.set` | Change icon | `icons` |  | report |
@@ -324,6 +330,12 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Customize theme window |  | `theme.set_visual_style` | Visual styles | `format` |  | report |
 | DAX query view |  | `dax.evaluate` | Run DAX query | `play` |  | model |
 | DAX query view |  | `dax.apply_define` | Update model | `measure` |  | model |
+| Macros window |  | `macro.get` | Show macro | `list` |  |  |
+| Macros window |  | `macro.check` | Preview macro | `search` |  |  |
+| Macros window |  | `macro.run` | Run macro | `play` |  |  |
+| Macros window |  | `macro.save` | Add a macro file | `import` |  |  |
+| Macros window |  | `macro.edit` | Edit macro | `edit` |  |  |
+| Macros window |  | `macro.remove` | Delete macro | `delete` |  |  |
 | Palette |  | `session.revision` | Session revision | `info` |  |  |
 | Palette |  | `file.take_changes` | Bring in changes | `reload` |  | file |
 | Palette |  | `file.textconv` | Text form of a file | `file` |  |  |
@@ -452,4 +464,4 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 
 The icon names the commands use (kebab-case, drawn in code by the UI; docs/design.md §6). A name the UI does not draw yet falls back to a generic icon until it is added.
 
-`align` (3), `button` (1), `calculator` (7), `calendar` (5), `chart` (16), `check` (8), `chevron-right` (1), `chevron-up` (2), `close` (7), `column` (5), `compare` (5), `contrast` (1), `copy` (2), `cut` (1), `delete` (29), `duplicate` (1), `edit` (23), `export` (16), `eye` (2), `eye-off` (2), `file` (3), `filter` (5), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (10), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `home` (1), `icons` (3), `image` (4), `import` (5), `info` (9), `language` (3), `layers` (7), `link` (6), `list` (19), `lock` (9), `measure` (9), `minus` (2), `mobile` (2), `model` (4), `move` (1), `open-in-desktop` (1), `page` (6), `palette` (9), `paste` (1), `pin` (2), `play` (7), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (11), `rename` (12), `save` (3), `save-as` (1), `search` (5), `server` (5), `settings` (14), `shapes` (1), `sort` (5), `table` (9), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)
+`align` (3), `button` (1), `calculator` (7), `calendar` (7), `chart` (16), `check` (8), `chevron-right` (1), `chevron-up` (2), `close` (7), `column` (5), `compare` (5), `contrast` (1), `copy` (2), `cut` (1), `delete` (30), `duplicate` (1), `edit` (24), `export` (16), `eye` (2), `eye-off` (2), `file` (3), `filter` (5), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (10), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `home` (1), `icons` (3), `image` (4), `import` (6), `info` (9), `language` (3), `layers` (7), `link` (6), `list` (20), `lock` (9), `measure` (9), `minus` (2), `mobile` (2), `model` (4), `move` (1), `open-in-desktop` (1), `page` (6), `palette` (9), `paste` (1), `pin` (2), `play` (9), `plus` (11), `print` (1), `record` (1), `redo` (1), `relationship` (3), `reload` (11), `rename` (12), `save` (3), `save-as` (1), `search` (6), `server` (5), `settings` (14), `shapes` (1), `sort` (5), `stop` (1), `table` (9), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)

@@ -57,6 +57,10 @@ TMDL scripts of any objects (`tmdl.script`, `tmdl.apply`) and DAX layout (`dax.f
 has a dialog for each new command (the Modeling tab, the command palette, the Model explorer's
 menu on selected measures).
 
+**Macros.** What one does is recorded and played again on another report, without writing code: each step runs on the selected
+visual, each visual of a type or each table whose name matches, the fields are asked, a preview says what changes, and a run is
+one step of undo (`macro.*`, [macros.md](macros.md)).
+
 **Reports.** Pages (report, tooltip, drillthrough; size, background, wallpaper, hidden), visuals
 with their field wells, summarization and Show value as, every formatting option checked against
 a catalogue ([formats/visual-options.md](formats/visual-options.md)), conditional formatting,
@@ -74,7 +78,7 @@ finished report, its dates moved to the last complete month, from File › New's
 **Power Query.** BIcraft's own M evaluator in Rust (`crates/data`, [formats/data-sources.md](formats/data-sources.md)):
 the language, a library checked against Desktop's M engine (see [DAX and M engines](#dax-and-m-engines)),
 `#shared`, `#sections` and `Expression.Evaluate` (queries read lazily, inside the firewall; G108),
-every step the editor's menus write runs over blocks of columns on every core (G248),
+every step the editor's menus write runs over blocks of columns on every core (G248), over large files a piece at a time (G1074),
 the privacy firewall, query folding for the database connectors; the Power Query editor (steps,
 transforms, types detected, preview, each step's preview kept once read and renames that evaluate nothing,
 profiling, dependencies, query groups, functions tied to their query, a column from examples or
@@ -86,10 +90,12 @@ the Advanced editor with formatting, completion and signature help.
 the rows into a PBIP's data cache or a PBIX's `DataModel` (`bicraft-cli refresh`). A connector
 runs only when the caller allows its family. A project's rows stay between sessions, for their owner
 only and out of git; the window says when they were read and why they are out of date
-(`model.data_state`), and a command removes them (`model.forget_data`, G270). What BIcraft
+(`model.data_state`), and a command removes them (`model.forget_data`, G270). The rows of a new table
+of a database, and those of a report never saved, are held in memory: the first answer waits for no
+file, and a save writes them (G854, [mcp.md](mcp.md)). What BIcraft
 keeps on the computer between sessions is listed, limited and removed in one place, File › Options ›
 Kept on this computer (`view.kept`, G976). DirectQuery tables can be read live from allowed
-sources, with filters and simple aggregates sent to the source (not compared with Desktop, G10); the rows read are kept until a refresh, or the age one
+sources, with filters, aggregates, medians and distinct counts asked of the source as groups, under a role too (not compared with Desktop, G10; [what sixty-seven visuals ask](directquery-visuals.md)); the rows read are kept until a refresh, or the age one
 chooses (`max_age_seconds`), and the status bar says when they were read.
 A refresh, of a project or a PBIX, loads its import tables in parallel (File › Options › Data
 load › Parallel loading of tables; a PBIX writes the bytes a serial refresh writes) and applies
@@ -210,9 +216,11 @@ Style card says so (since 2026-12-23, G274, not opened in Desktop). The first fo
 | BIcraft Histogram, Bullet, Box Plot, Dumbbell | High contrast not checked in Desktop (G110), nor the scroll of the bullet, box plot and dumbbell (G1017); 200 bins, 200 lines in a slope chart, what passes them said under the drawing |
 | BIcraft Org Chart, Venn, Marimekko, Calendar Heatmap | Org chart pictures from a `data:` URL only, a large tree moved by drag, wheel or keys but drawn whole in the HTML viewer; not opened in Desktop since (G109) |
 | BIcraft Sankey | Cycles left out with a note (G113) |
-| BIcraft Line / Area+, Waterfall+, Gauge / KPI+, Scatter+ | Text format cards seen in Desktop on nine of the fourteen visuals (G119); every chart-pack visual takes every colour it draws in its format pane, with gridlines, plot area and outlines where it has them, and BIcraft's Format pane has their cards; a Tooltips well on the Scatter+, Line / Area+, Marimekko, Waterfall+ and Gauge / KPI+; a title on the legends, which go at any side, the Spec visual's included; a measure's colour (fx) on some marks, a total and a gauge's value among them; not one colour per series chosen by its name, and none of it checked in Desktop (G151) |
-| BIcraft Card, List slicer, Matrix (since 2026-12-23) | Not opened in Desktop; stand in for the built-in ones where a report is read from the right; one width for every value column, no colour from a measure, and in the app only the first 30,000 rows (G274) |
+| BIcraft Line / Area+, Waterfall+, Gauge / KPI+, Scatter+ | Line / Area+: one series in colour among grey ones and notes on the curve (G1216, 2026-12-30), events of a table over the curve, added from the chart too (G1241, 2026-12-30), not seen in Desktop. Text format cards seen in Desktop on nine of the fourteen visuals (G119); every chart-pack visual takes every colour it draws in its format pane, with gridlines, plot area and outlines where it has them, and BIcraft's Format pane has their cards; a Tooltips well on the Scatter+, Line / Area+, Marimekko, Waterfall+ and Gauge / KPI+; a title on the legends, which go at any side, the Spec visual's included; a measure's colour (fx) on some marks, a total and a gauge's value among them; not one colour per series chosen by its name, and none of it checked in Desktop (G151) |
+| BIcraft Card, List slicer, Matrix (since 2026-12-23) | The card can be a ranking, with the places won and lost against a previous measure (G1217, 2026-12-30). Not opened in Desktop; stand in for the built-in ones where a report is read from the right; one width for every value column, no colour from a measure, and in the app only the first 30,000 rows (G274) |
 
+Since 2026-12-30 (2.0.0.0, G1212) the seventeen draw plain unless a decoration is switched on, Bold is a style for a presentation, and a legend stands
+anywhere along the four sides ([formats/visual-look.md](formats/visual-look.md)); not opened in Desktop since. A report made before keeps its drawing.
 The seventeen draw their data from 120 x 80 pixels, title and margins not counted, say in a smaller place that they have no room (G1016, G1065), read 30,000 rows (the Spec visual 1,000) and say on a line what they do not draw
 ([drawing-limits.md](drawing-limits.md)); a click on a mark of many rows selects its first 1,000 (G547).
 
@@ -355,7 +363,7 @@ readers do not take is evaluated whole in memory (G50).
   mixed values, one undo step, a Size and position card with X, Y, width, height and a
   lock-aspect toggle; the Data pane's search stays a pass per keystroke on a model of
   10,000 fields, G222), the command palette (Ctrl+Shift+P). Every engine command has its button
-  (`every_command_has_a_button`). Light, dark and high-contrast themes; seven languages, all but English
+  (`every_command_has_a_button`). Light, dark and high-contrast themes; nine styles of the logo; seven languages, all but English
   automatic translations waiting for reviewers, with one checked table of terms each
   ([translating.md](translating.md)), the engine's most met messages included (the others show in English, G678); an
   AccessKit tree with every control named, keyboard navigation to every control and visual
@@ -392,7 +400,7 @@ readers do not take is evaluated whole in memory (G50).
   tokens, framed only by the origins the operator allows, renewed inside the frame and revocable
   by an owner (both Helm charts), made, listed and revoked in the app by an owner, exporting (PDF, a visual's data) only when the token allows it, with a plain message in place of the report once access has ended
   and the report in words for screen readers, which change the page and pick a slicer's items there; a
-  signed-in reader finds the page, slicers and filters they left, with a way back to the report's own
+  signed-in reader finds the page, slicers and filters they left, with a way back to the report's own; each reader's visuals, exports and text version in the language their site, page or browser gives, or `--lang`
   ([server-mode.md](server-mode.md), [auth.md](auth.md), [embedding.md](embedding.md)). OIDC sign-in is checked against
   Keycloak and Dex on loopback ([auth.md](auth.md#checked-against-real-providers)), no cloud provider; the Kubernetes image, Helm charts and controller only in a local kind
   cluster ([kubernetes.md](kubernetes.md)): a preview, **untested** in production. What is

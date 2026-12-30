@@ -10,10 +10,12 @@
 use crate::exact::{Cut, Grid, RealSum};
 use crate::wide::wide;
 use crate::{
-    BLOCK, Col, Histogram, Key, Plan, Ranged, Scratch, Selection, Sink, Sums, configured_threads, fold, join,
-    list_rows, morsels, per_worker, pool, scan_groups_range, scan_groups_within, threads_for, too_small,
+    Added, BLOCK, Col, Histogram, Key, Plan, Ranged, Scratch, Selection, Sink, Sums, configured_threads,
+    fold, join, list_rows, morsels, per_worker, pool, scan_groups_range, scan_groups_within, threads_for,
+    too_small,
 };
 use bicraft_env::seams::Seam;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// A row without a value: the zero a sum does not see. A value of -0 is held as 0.
 const BLANK: f64 = -0.0;
@@ -86,6 +88,49 @@ impl RealValues {
             grid,
             held: Held::Rows(rows, same),
         })
+    }
+
+    /// The values of `rows` rows, those from a row on put in a block by `read`, [`Added::NO_REAL`] for a blank, and whether some
+    /// row has none. `None`: one is infinite or no number, their sum holds on no grid, or a worker failed.
+    pub fn of_read(rows: usize, read: impl Fn(usize, &mut [f64]) + Sync) -> Option<(RealValues, bool)> {
+        const SHARE: Seam = Seam::new("scan::reals::SHARE", 1 << 16).of(2048);
+        let mut held = vec![BLANK; rows];
+        let mut grids = vec![Some(Grid::NONE); rows.div_ceil(SHARE.get())];
+        let (minus, blank) = (AtomicBool::new(false), AtomicBool::new(false));
+        let shares: Vec<_> = held.chunks_mut(SHARE.get()).zip(&mut grids).collect();
+        let done = pool::each(shares, |i, (out, grid): (&mut [f64], &mut Option<Grid>)| {
+            for (k, out) in out.chunks_mut(BLOCK).enumerate() {
+                pool::read(BLOCK);
+                let from = i
+                    .saturating_mul(SHARE.get())
+                    .saturating_add(k.saturating_mul(BLOCK));
+                read(from, out);
+                let (mut none, mut less) = (false, false);
+                for x in out.iter_mut() {
+                    let bits = x.to_bits();
+                    (none, less) = (none | (bits == Added::NO_REAL), less | (bits == BLANK.to_bits()));
+                    // (-0 + 0 is 0)
+                    *x = if bits == Added::NO_REAL { BLANK } else { *x + 0.0 };
+                }
+                if none {
+                    blank.store(true, Relaxed);
+                }
+                if less {
+                    minus.store(true, Relaxed);
+                }
+                let own = Grid::of(out.iter().copied());
+                *grid = grid.zip(own).map(|(a, b)| a.with(b));
+                if grid.is_none() {
+                    return;
+                }
+            }
+        });
+        let grid = grids
+            .into_iter()
+            .try_fold(Grid::NONE, |all, own| Some(all.with(own?)))?;
+        let same = !minus.into_inner();
+        let held = Held::Rows(held, same);
+        (done && grid.holds(rows)).then_some((RealValues { grid, held }, blank.into_inner()))
     }
 
     pub fn grid_of(&self) -> Grid {

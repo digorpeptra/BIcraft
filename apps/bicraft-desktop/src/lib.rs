@@ -41,9 +41,6 @@ pub mod window_libs;
 
 pub use bicraft_ui::App;
 
-/// The app icon (256 px PNG), drawn from `assets/logo/bicraft-icon.svg` by `build.rs`.
-pub const ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon-256.png"));
-
 /// File extensions the app opens (also the Open-with registrations of `--register`).
 pub const EXTENSIONS: [&str; 4] = ["pbix", "pbit", "pbip", "bim"];
 

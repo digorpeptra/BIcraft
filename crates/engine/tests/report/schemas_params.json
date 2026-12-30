@@ -261,6 +261,8 @@
   ["visual.show_value_as", {"visual": "$matrix", "role": "Values", "field": "[Total]", "as": "percent_of_column_total"}],
   ["visual.small_multiples", {"field": "Sales[Product]", "rows": 2, "columns": 2, "title": {"show": true, "font_size": 12, "color": "#222222", "alignment": "center", "position": "top"}}],
   ["visual.tab_order", {"visuals": "$visuals"}],
+  ["visual.set_events", {"visual": "$curve", "table": "Fairs", "date": "Date", "title": "Title", "end": "End", "kind": "Kind", "detail": "Kind", "link": "Title", "calendar": "Sales[Date]"}],
+  ["visual.add_event", {"visual": "$curve", "date": "2025-01-02", "title": "Launch", "end": "2025-01-03", "kind": "Shop", "detail": "By night", "link": "https://example.com", "calendar": "Sales[Date]", "table": "Notes"}],
   ["visual.toggle_node", {"id": "North"}],
   ["visual.tooltip_page", {"tooltip_page": "default", "visuals": "$visuals"}]
 ]
