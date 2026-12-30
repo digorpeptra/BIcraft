@@ -154,7 +154,7 @@
 {"command":"measure.add","params":{"table":"Invoice","name":"Late","expression":"CALCULATE([Owed], KEEPFILTERS(Invoice[Days late] > 0))","display_folder":"Receivables","format_string":"€#,0"}},
 {"command":"translation.set","params":{"culture":"fr-FR","object":{"table":"Invoice","measure":"Late"},"property":"caption","value":"En retard"}},
 {"command":"translation.set","params":{"culture":"fr-FR","object":{"table":"Invoice","measure":"Late"},"property":"display_folder","value":"Créances"}},
-{"command":"measure.add","params":{"table":"Invoice","name":"Late share","expression":"DIVIDE([Late], [Owed])","display_folder":"Receivables","format_string":"0%"}},
+{"command":"measure.add","params":{"table":"Invoice","name":"Late share","expression":"DIVIDE(COALESCE([Late], 0), [Owed])","display_folder":"Receivables","format_string":"0%"}},
 {"command":"translation.set","params":{"culture":"fr-FR","object":{"table":"Invoice","measure":"Late share"},"property":"caption","value":"Part en retard"}},
 {"command":"translation.set","params":{"culture":"fr-FR","object":{"table":"Invoice","measure":"Late share"},"property":"display_folder","value":"Créances"}},
 {"command":"measure.add","params":{"table":"Invoice","name":"Oldest days","expression":"CALCULATE(MAX(Invoice[Days late]), KEEPFILTERS(ISBLANK(Invoice[Paid date])))","display_folder":"Receivables","format_string":"0"}},

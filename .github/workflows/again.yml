@@ -1,0 +1,70 @@
+name: again
+on:
+  push:
+    branches: ["ci/again*"]
+permissions:
+  contents: read
+  actions: read
+env:
+  RUST_BACKTRACE: "1"
+jobs:
+  again:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The program built before
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 52666127558 -R digorpeptra/BIcraft -n engine-tests -D kept && ls -la kept
+      - name: Beside its neighbours, a dump of each end
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path kept/engine_tests.exe).Path; $kept = (Resolve-Path kept).Path
+          $w = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
+          Set-ItemProperty $w Disabled 0 -Type DWord; Set-ItemProperty $w DontShowUI 1 -Type DWord
+          New-Item "$w\LocalDumps" -Force | Out-Null; $d = (New-Item dumps -ItemType Directory -Force).FullName
+          Set-ItemProperty "$w\LocalDumps" DumpFolder $d -Type ExpandString
+          Set-ItemProperty "$w\LocalDumps" DumpType 1 -Type DWord; Set-ItemProperty "$w\LocalDumps" DumpCount 4 -Type DWord
+          Set-Service WerSvc -StartupType Manual -ErrorAction Continue; Start-Service WerSvc -ErrorAction Continue
+          Add-Type -Namespace K -Name E -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint m); [DllImport("kernel32.dll")] public static extern uint GetErrorMode();'
+          "error mode was $([K.E]::GetErrorMode())"; [void][K.E]::SetErrorMode(0); "is $([K.E]::GetErrorMode())"
+          Push-Location crates/engine
+          $h = 'preview::general::batch::hostile_tests::an_item_within_itself_ends_in_words'
+          $all = (& $exe --list 2>$null) -match '^preview::general::batch::(hostile|functions|fold|iterated|hidden_members)_tests::.*: test$' -replace ': test$', ''
+          $mix = foreach ($t in $all) { $t; $h }
+          $run = [Collections.Generic.List[object]]::new(); $n = 0; $done = 0; $began = Get-Date
+          while (((Get-Date) - $began).TotalMinutes -lt 25 -and (Get-ChildItem $d -Filter *.dmp).Count -lt 3) {
+            while ($run.Count -lt 5) {
+              $t = $mix[$n++ % $mix.Count]
+              $si = [Diagnostics.ProcessStartInfo]::new($exe); $si.UseShellExecute = $false; $si.WorkingDirectory = (Get-Location).Path
+              $si.RedirectStandardOutput = $true; $si.RedirectStandardError = $true
+              '--exact', $t | ForEach-Object { $si.ArgumentList.Add($_) }
+              $p = [Diagnostics.Process]::Start($si); $p.BeginOutputReadLine(); $p.BeginErrorReadLine()
+              $run.Add([pscustomobject]@{ p = $p; t = $t; at = Get-Date })
+            }
+            Start-Sleep -Milliseconds 30
+            foreach ($x in @($run)) {
+              if ($x.p.HasExited) { $done++; if ($x.p.ExitCode -ne 0) { "$n $($x.t) code $($x.p.ExitCode)" }; [void]$run.Remove($x) }
+              elseif (((Get-Date) - $x.at).TotalSeconds -gt 90) { "$n $($x.t) held, ended"; Start-Sleep 5; $x.p.Kill(); [void]$run.Remove($x) }
+            }
+          }
+          "$done runs done"
+          Start-Sleep 20; Get-Process WerFault -ErrorAction SilentlyContinue | Stop-Process -Force
+          Pop-Location
+          Get-ChildItem dumps | Format-Table Name, Length
+          Set-Content cmds.txt '.lines -e', '.echo ==DUMP==', '.exr -1', '.ecxr', 'r', '!teb', '!address @rsp', '!address @rip', 'kn 90', '.echo ==ALL==', '~*kn 25', '.echo ==END==', 'q'
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          Get-ChildItem dumps -Filter *.dmp | Select-Object -First 4 | ForEach-Object {
+            "######## $($_.Name)"; & $cdb -y "$kept" -z $_.FullName -cf cmds.txt 2>&1 | Out-String
+          }
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: dumps
+          path: dumps
+          retention-days: 3

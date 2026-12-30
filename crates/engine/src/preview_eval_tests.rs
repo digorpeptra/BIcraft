@@ -371,6 +371,39 @@ fn deep_measure_recursion_is_refused() {
     assert_eq!(d["status"], "unsupported", "{d}");
 }
 
+/// In a browser the calls have the browser's stack, which ends the program where it is full: measures nested deep are
+/// refused before, by the plan as by the evaluator (G962).
+#[test]
+fn where_the_stack_cannot_grow_deep_measures_are_refused() {
+    let mut s = shop();
+    let mut ask = |deep: usize| {
+        let measures: Vec<String> = (1..=deep)
+            .map(|i| format!("MEASURE Sales[m{i}] = [m{}] + 1", i - 1))
+            .collect();
+        let query = format!(
+            "DEFINE MEASURE Sales[m0] = 1 {} EVALUATE ROW(\"x\", [m{deep}])",
+            measures.join(" ")
+        );
+        super::stack::with_fixed_calls(|| s.execute("dax.evaluate", &json!({"query": query})))
+    };
+    for plan in [false, true] {
+        let mut both = || (ask(50), ask(900));
+        let (few, many) = if plan {
+            super::batch::by_plan(both).0
+        } else {
+            let _evaluator = super::batch::by_evaluator();
+            both()
+        };
+        assert_eq!(
+            few.unwrap()["results"][0]["rows"],
+            json!([{"[x]": 51}]),
+            "plan: {plan}"
+        );
+        let said = many.unwrap_err().to_string();
+        assert!(said.contains("nest too deeply"), "plan: {plan}: {said}");
+    }
+}
+
 // --- date rules (checked against Power BI Desktop) ---------------------------------------------
 
 fn day(y: i64, m: i64, d: i64) -> i64 {
@@ -653,6 +686,13 @@ fn variation_references_evaluate_as_the_local_date_table() {
     for (name, _, want) in cases {
         let got = card(&mut s, &format!("[{name}]"));
         assert!(close(&got, *want), "[{name}] = {got}, want {want}");
+    }
+    for (name, _, want) in cases {
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        let q = format!("EVALUATE ROW(\"x\", [{name}])");
+        let (got, _) = super::batch::by_plan(|| run(&mut s, "dax.evaluate", json!({ "query": q })));
+        let got = &got["results"][0]["rows"][0]["[x]"];
+        assert!(close(got, *want), "[{name}] = {got} by blocks, want {want}");
     }
     run(
         &mut s,

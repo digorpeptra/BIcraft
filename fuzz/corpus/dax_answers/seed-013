@@ -1,0 +1,1 @@
+EVALUATE ROW("c", CALCULATE([Units], KEEPFILTERS(FILTER(ALL(S[Tag], S[Qty]), S[Tag] IN {"a", "b"} || S[Qty] = 1)), USERELATIONSHIP(S[Ship], C[Date]), CROSSFILTER(S[Prod], P[Id], BOTH)))

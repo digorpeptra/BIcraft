@@ -299,3 +299,57 @@ fn no_open_button_flag_removes_the_button() {
     assert_eq!(s["source"]["desktop"]["path"], Value::Null);
     open_button_is_guarded(&addr, false);
 }
+
+/// Stopped as soon as its page is whole, the viewer still keeps what it showed for the next opening.
+#[cfg(unix)]
+#[test]
+fn a_viewer_stopped_at_once_keeps_what_it_showed() {
+    let dir = temp_dir("stopped");
+    let (path, kept) = (dir.join("shop.pbix"), dir.join("kept"));
+    let mut s = bicraft_engine::Session::new();
+    for (id, p) in [
+        ("model.new", json!({"name": "Shop"})),
+        (
+            "table.import",
+            json!({"name": "Sales", "m": "let T = #table(type table [Kind = text, Amount = Int64.Type], {{\"Toys\", 3}}) in T"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
+        ),
+        ("report.new", json!({})),
+        (
+            "visual.add",
+            json!({"page": "Page 1", "visual_type": "card", "x": 20, "y": 20, "width": 300, "height": 200,
+                   "fields": [{"role": "Values", "field": "[Total]"}]}),
+        ),
+        ("file.save_as", json!({"path": path})),
+    ] {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    let mut child = Kill(
+        bicraft()
+            .arg("view")
+            .arg(&path)
+            .env("BICRAFT_LAST_STATE", &kept)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let addr = viewer_addr(&mut child.0);
+    wait_for(&addr, |s| {
+        s.pointer("/report/pages/0/visuals/0/data/rows") == Some(&json!([[3]]))
+    });
+    let pid = child.0.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(child.0.wait().unwrap().code(), Some(130));
+    let files = std::fs::read_dir(&kept).into_iter().flatten().count();
+    assert_eq!(files, 1);
+}

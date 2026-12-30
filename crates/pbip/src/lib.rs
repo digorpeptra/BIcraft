@@ -166,6 +166,15 @@ pub fn locate(path: &Path) -> Result<Project, Error> {
     items.sort();
     let semantic_model = pick_item(&items, SEMANTIC_MODEL, stem.as_deref());
     let report = pick_item(&items, REPORT, stem.as_deref());
+    // (a name that neither a file nor an item has is not the project beside it)
+    if let Some(stem) = stem.as_deref().filter(|_| !path.exists())
+        && ![&semantic_model, &report]
+            .iter()
+            .any(|i| i.as_deref().is_some_and(|i| is_named(i, stem)))
+    {
+        let e = std::io::Error::new(std::io::ErrorKind::NotFound, "no such project");
+        return Err(Error::Io(path.to_path_buf(), e));
+    }
     let model_format = match &semantic_model {
         Some(dir) if dir.join("model.bim").is_file() => ModelFormat::Tmsl,
         Some(dir) if dir.join("definition").is_dir() => ModelFormat::Tmdl,
@@ -215,19 +224,17 @@ fn project_stem(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether the item folder `item` is that of the project `stem`.
+fn is_named(item: &Path, stem: &str) -> bool {
+    project_stem(item).is_some_and(|s| s.eq_ignore_ascii_case(stem))
+}
+
 fn pick_item(items: &[PathBuf], suffix: &str, stem: Option<&str>) -> Option<PathBuf> {
     let mut candidates = items.iter().filter(|p| is_item(p, suffix));
     let first = candidates.clone().next();
-    stem.and_then(|stem| {
-        candidates.find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| strip_suffix_ignore_case(n, suffix))
-                .is_some_and(|s| s.eq_ignore_ascii_case(stem))
-        })
-    })
-    .or(first)
-    .cloned()
+    stem.and_then(|stem| candidates.find(|p| is_named(p, stem)))
+        .or(first)
+        .cloned()
 }
 
 /// `name` without `suffix` (ASCII, compared case-insensitively), if it ends with it and keeps a
@@ -329,6 +336,17 @@ mod tests {
             assert!(read_model(&p).unwrap().table("T").is_some());
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file that does not exist is not the other project of its folder (G618).
+    #[test]
+    fn a_project_that_is_not_there_is_not_its_neighbour() {
+        let root = temp_project("neighbour");
+        let e = locate(&root.join("Nope.pbip")).map(|p| p.semantic_model);
+        assert!(matches!(e, Err(Error::Io(..))), "{e:?}");
+        // (without its .pbip file, a project is still known by its items)
+        let _ = std::fs::remove_file(root.join("Sales.pbip"));
+        assert!(locate(&root.join("sales.pbip")).unwrap().semantic_model.is_some());
     }
 
     #[test]

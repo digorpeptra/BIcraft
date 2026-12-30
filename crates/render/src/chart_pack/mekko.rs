@@ -5,13 +5,14 @@
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, axis_ink, cell_label, cell_num, cell_text, est, fit, grid_line, highlighted, hl_num, lang_of,
+    Out, PAD, axis_ink, cell_label, cell_num, cell_text, est, grid_line, highlighted, hl_num, lang_of,
     legend, legend_aside, legend_extra, legend_place, legend_title, line, look_of, names_of, opt_bool,
     opt_color, opt_num, options_of, other_ink, outlined, pct_label, places_of, plot_back, rows_of, text,
     text_in, title_above, title_below, title_row,
 };
 use crate::inks::Ink;
 use crate::look::text_w;
+use crate::room;
 use crate::spec::{Prim, TextOpts, dressed};
 
 pub use crate::cuts::MAX_ROWS;
@@ -38,14 +39,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let ty = text_in(input, "y", k.tick, k.text);
     let show_labels = tl.shown(opt_bool(o, "showLabels", true));
     let show_legend = tg.shown(opt_bool(o, "showLegend", true));
-    let place = legend_place(input, "Top");
+    let place = legend_place(input, "Top", w, h);
     let legend_top = place != "Bottom";
     let lg_title = legend_title(input, 1);
     // the axis titles, drawn when their card's Title switch is on: the fields' names
     let txt = text_in(input, "xTitle", k.tick, k.text);
     let tyt = text_in(input, "yTitle", k.tick, k.text);
     let titled = |t: &TextOpts, f: usize| {
-        if t.shown(false) {
+        if t.shown(false) && room::titled(h) {
             names_of(input, &[f])
         } else {
             String::new()
@@ -141,7 +142,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     k.push_card(&mut out.prims, w, h);
     // Modern and Bold part the columns and the segments with a surface gap
     let gap = if k.minimal() { 0.0 } else { 2.0 };
-    let named = show_legend && !(series.len() == 1 && series.first().is_some_and(String::is_empty));
+    let named = show_legend
+        && !place.is_empty()
+        && !(series.len() == 1 && series.first().is_some_and(String::is_empty));
     // the legend at the left or right takes its column from the plot
     let side = if named {
         let size = (w, h);
@@ -230,10 +233,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     plot_back(&mut out.prims, o, x0, y0, pw, ph);
     let axis = axis_ink(o, &k);
-    for t in [0.0, 25.0, 50.0, 75.0, 100.0] {
+    let every = room::every(5, ph / 4.0, ty.set.size + 1.0);
+    for (i, t) in [0.0, 25.0, 50.0, 75.0, 100.0].into_iter().enumerate() {
         let y = y1 - (ph * t) / 100.0;
         grid_line(&mut out.prims, o, &k, x0, y, x1, y);
-        if show_y {
+        if show_y && i % every == 0 {
             out.prims.push(dressed(
                 text(x0 - 4.0, y, pct_label(t, 0, lang), ty.set.size, k.text, "end"),
                 &ty,
@@ -242,7 +246,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     if width_axis {
         // the columns' widths: shares of the grand total along the top
-        for t in [0.0, 25.0, 50.0, 75.0, 100.0] {
+        let every = room::every(5, pw / 4.0, est(&pct_label(100.0, 0, lang), k.tick) + 6.0);
+        for (i, t) in [0.0, 25.0, 50.0, 75.0, 100.0].into_iter().enumerate() {
             let x = x0 + (pw * t) / 100.0;
             let anchor = if t == 0.0 {
                 "start"
@@ -252,6 +257,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 "middle"
             };
             out.prims.push(line(x, y0 - 3.0, x, y0, &axis, 1.0));
+            if i % every != 0 {
+                continue;
+            }
             out.prims.push(text(
                 x,
                 y0 - 9.0,
@@ -369,7 +377,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 lowest = false;
             }
             let name = if show_x {
-                fit(name, tx.set.size, cw - 2.0)
+                room::name(name, tx.set.size, cw - 2.0)
             } else {
                 String::new()
             };

@@ -23,6 +23,38 @@ const MAX_HEIGHT: usize = 2 * MAX_DEPTH;
 /// balanced ([`balanced`]) or as an [`Expr::Chain`].
 const MAX_LEANING: usize = MAX_DEPTH;
 
+/// The levels of the operators that stand between two operands, from those that bind least. `NOT` is between [`AND`] and
+/// [`COMPARE`], a sign between [`MULTIPLY`] and [`POWER`].
+const OR: usize = 0;
+const AND: usize = 1;
+const COMPARE: usize = 2;
+const CONCAT: usize = 3;
+const ADD: usize = 4;
+const MULTIPLY: usize = 5;
+const POWER: usize = 6;
+
+/// The operator of the precedence `level` that `t` is.
+fn operator(level: usize, t: &TokenKind) -> Option<&'static str> {
+    let (op, at) = match t {
+        TokenKind::Op(op) => {
+            let at = match *op {
+                "||" => OR,
+                "&&" => AND,
+                "=" | "==" | "<>" | "<" | ">" | "<=" | ">=" => COMPARE,
+                "&" => CONCAT,
+                "+" | "-" => ADD,
+                "*" | "/" => MULTIPLY,
+                "^" => POWER,
+                _ => return None,
+            };
+            (*op, at)
+        }
+        TokenKind::Ident(s) if s.eq_ignore_ascii_case("IN") => ("IN", COMPARE),
+        _ => return None,
+    };
+    (at == level).then_some(op)
+}
+
 pub(crate) fn parse(tokens: &[Token], diags: &mut Vec<Raw>) -> Option<Expr> {
     // Lexer errors already explain the problem; parsing broken tokens adds only noise.
     if diags.iter().any(|d| d.severity == crate::Severity::Error) {
@@ -197,7 +229,7 @@ impl Parser<'_, '_> {
 
     fn expr(&mut self) -> Option<Expr> {
         self.enter()?;
-        let e = self.or();
+        let e = self.from(OR);
         self.depth -= 1;
         self.below = self.below.max(self.height);
         e
@@ -216,26 +248,51 @@ impl Parser<'_, '_> {
         }
     }
 
-    /// One left-associative precedence level: a short chain is a left-leaning tree of
+    /// An expression whose operators are of the precedence `level` or bind more. What stands first is read once, then the
+    /// operators after it are taken from those that bind most: one call for all the levels rather than one for each, which took
+    /// 1.5 MB of stack for [`MAX_DEPTH`] parentheses.
+    fn from(&mut self, level: usize) -> Option<Expr> {
+        let (mut e, mut at) = if level <= AND && self.is_not() {
+            (self.not()?, AND)
+        } else {
+            (self.sign()?, MULTIPLY)
+        };
+        loop {
+            if operator(at, self.peek()).is_some() {
+                e = self.left_assoc(e, at)?;
+            }
+            if at <= level {
+                return Some(e);
+            }
+            at -= 1;
+        }
+    }
+
+    /// An operand of the operators of a level.
+    fn operand(&mut self, level: usize) -> Option<Expr> {
+        match level {
+            AND => self.not(),
+            MULTIPLY => self.sign(),
+            POWER => self.primary(),
+            _ => self.from(level + 1),
+        }
+    }
+
+    /// The operators of one left-associative precedence level after `first`: a short chain is a left-leaning tree of
     /// [`Expr::Binary`], as high as it is long. One longer than [`MAX_LEANING`] is built balanced
     /// when its operator gives the same value however it is grouped (`&`, `&&`, `||`: long texts
     /// are often built of hundreds of pieces), else as one [`Expr::Chain`], since regrouping sums
     /// would change their rounding.
-    fn left_assoc(
-        &mut self,
-        next: fn(&mut Self) -> Option<Expr>,
-        op_of: fn(&TokenKind) -> Option<&'static str>,
-    ) -> Option<Expr> {
-        let first = next(self)?;
-        let Some(first_op) = op_of(self.peek()) else {
+    fn left_assoc(&mut self, first: Expr, level: usize) -> Option<Expr> {
+        let Some(first_op) = operator(level, self.peek()) else {
             return Some(first);
         };
         // the operands, each with its height
         let mut chain: Vec<(Expr, usize)> = vec![(first, self.height)];
         let mut ops: Vec<&'static str> = Vec::new();
-        while let Some(op) = op_of(self.peek()) {
+        while let Some(op) = operator(level, self.peek()) {
             self.bump();
-            let rhs = next(self)?;
+            let rhs = self.operand(level)?;
             ops.push(op);
             chain.push((rhs, self.height));
         }
@@ -266,17 +323,13 @@ impl Parser<'_, '_> {
         Some(lhs)
     }
 
-    fn or(&mut self) -> Option<Expr> {
-        self.left_assoc(Self::and, |t| matches!(t, TokenKind::Op("||")).then_some("||"))
-    }
-
-    fn and(&mut self) -> Option<Expr> {
-        self.left_assoc(Self::not, |t| matches!(t, TokenKind::Op("&&")).then_some("&&"))
+    /// `NOT x` is an operator; `NOT(x)` is the same thing written as a call.
+    fn is_not(&self) -> bool {
+        self.is_keyword("NOT") && !matches!(self.peek_at(1), TokenKind::LParen)
     }
 
     fn not(&mut self) -> Option<Expr> {
-        // `NOT x` is an operator; `NOT(x)` is the same thing written as a call.
-        if self.is_keyword("NOT") && !matches!(self.peek_at(1), TokenKind::LParen) {
+        if self.is_not() {
             let start = self.bump().start;
             self.enter()?;
             let operand = self.not();
@@ -293,33 +346,7 @@ impl Parser<'_, '_> {
                 span,
             });
         }
-        self.comparison()
-    }
-
-    fn comparison(&mut self) -> Option<Expr> {
-        self.left_assoc(Self::concat, |t| match t {
-            TokenKind::Op(o @ ("=" | "==" | "<>" | "<" | ">" | "<=" | ">=")) => Some(*o),
-            TokenKind::Ident(s) if s.eq_ignore_ascii_case("IN") => Some("IN"),
-            _ => None,
-        })
-    }
-
-    fn concat(&mut self) -> Option<Expr> {
-        self.left_assoc(Self::additive, |t| matches!(t, TokenKind::Op("&")).then_some("&"))
-    }
-
-    fn additive(&mut self) -> Option<Expr> {
-        self.left_assoc(Self::multiplicative, |t| match t {
-            TokenKind::Op(o @ ("+" | "-")) => Some(*o),
-            _ => None,
-        })
-    }
-
-    fn multiplicative(&mut self) -> Option<Expr> {
-        self.left_assoc(Self::sign, |t| match t {
-            TokenKind::Op(o @ ("*" | "/")) => Some(*o),
-            _ => None,
-        })
+        self.from(COMPARE)
     }
 
     fn sign(&mut self) -> Option<Expr> {
@@ -345,7 +372,8 @@ impl Parser<'_, '_> {
     }
 
     fn power(&mut self) -> Option<Expr> {
-        self.left_assoc(Self::primary, |t| matches!(t, TokenKind::Op("^")).then_some("^"))
+        let first = self.primary()?;
+        self.left_assoc(first, POWER)
     }
 
     fn primary(&mut self) -> Option<Expr> {
@@ -408,7 +436,11 @@ impl Parser<'_, '_> {
                 }
                 if self.query
                     && is_query_keyword(&name)
-                    && !matches!(self.peek_at(1), TokenKind::LParen | TokenKind::Bracket(_))
+                    && !matches!(
+                        self.peek_at(1),
+                        // (a comma or the end of a call after it: a keyword argument, `NAMEOF(T[c], TABLE)`)
+                        TokenKind::LParen | TokenKind::Bracket(_) | TokenKind::RParen | TokenKind::Comma
+                    )
                 {
                     return self.fail("an expression");
                 }
@@ -647,7 +679,7 @@ fn describe(kind: &TokenKind) -> String {
 }
 
 /// Words that structure a DAX query. Inside a query they cannot begin an expression (unless
-/// followed by `(` or `[`), so a missing expression is reported where it is missing.
+/// followed by `(`, `[`, `,` or `)`), so a missing expression is reported where it is missing.
 fn is_query_keyword(word: &str) -> bool {
     [
         "DEFINE", "EVALUATE", "MEASURE", "COLUMN", "TABLE", "FUNCTION", "ORDER", "START",

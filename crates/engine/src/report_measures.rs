@@ -235,7 +235,7 @@ pub(crate) fn resolve(measures: &[ReportMeasure], text: &str) -> Option<FieldRef
 
 /// The model with the report measures added to their tables (a table the model lacks is added
 /// empty), so they can be validated together.
-fn extended_model(model: &SemanticModel, measures: &[ReportMeasure]) -> SemanticModel {
+pub(crate) fn extended_model(model: &SemanticModel, measures: &[ReportMeasure]) -> SemanticModel {
     let mut ext = model.clone();
     for m in measures {
         if ext.measure(&m.name).is_some() {

@@ -23,58 +23,114 @@ pub fn words_needed(count: usize, width: u8) -> Option<usize> {
     Some(count.div_ceil(per))
 }
 
+/// `$f::<bits of a value, values of a word>($arg...)` for an allowed `$width`, `$other` for another one: a loop
+/// whose bounds the compiler knows.
+macro_rules! of_width {
+    ($width:expr, $f:ident($($arg:expr),*), $other:expr) => {
+        match $width {
+            1 => $f::<1, 64>($($arg),*),
+            2 => $f::<2, 32>($($arg),*),
+            3 => $f::<3, 21>($($arg),*),
+            4 => $f::<4, 16>($($arg),*),
+            5 => $f::<5, 12>($($arg),*),
+            6 => $f::<6, 10>($($arg),*),
+            7 => $f::<7, 9>($($arg),*),
+            8 => $f::<8, 8>($($arg),*),
+            9 => $f::<9, 7>($($arg),*),
+            10 => $f::<10, 6>($($arg),*),
+            12 => $f::<12, 5>($($arg),*),
+            16 => $f::<16, 4>($($arg),*),
+            21 => $f::<21, 3>($($arg),*),
+            32 => $f::<32, 2>($($arg),*),
+            _ => $other,
+        }
+    };
+}
+
 /// Unpacks the first `count` values of `words` (raw bytes, whole words only).
 ///
 /// Returns `None` when `width` is not an allowed width or the words hold fewer values.
 pub fn unpack(words: &[u8], width: u8, count: usize) -> Option<Vec<u32>> {
-    let per = values_per_word(width);
-    if per == 0 {
-        return None;
+    let mut out = Vec::new();
+    unpack_over(words, width, count, 0, &mut out).then_some(out)
+}
+
+/// [`unpack`] of values packed over `base`, added to `out`. `false`, and `out` as it was, when they are not there
+/// or when some value the width allows would be over 32 bits once `base` is added.
+pub fn unpack_over(words: &[u8], width: u8, count: usize, base: u32, out: &mut Vec<u32>) -> bool {
+    let words = words.as_chunks::<8>().0;
+    let enough = words.len().checked_mul(values_per_word(width));
+    if enough.is_none_or(|n| count > n) || base > u32::MAX - largest(width) {
+        return false;
     }
-    let available = (words.len() / 8).checked_mul(per)?;
-    if count > available {
-        return None;
+    out.reserve(count);
+    of_width!(width, unpack_words(words, count, base, out), return count == 0);
+    true
+}
+
+/// The largest value of `width` bits.
+fn largest(width: u8) -> u32 {
+    u32::MAX
+        .checked_shr(32u32.saturating_sub(u32::from(width)))
+        .unwrap_or(0)
+}
+
+fn unpack_words<const W: usize, const P: usize>(
+    words: &[[u8; 8]],
+    count: usize,
+    base: u32,
+    out: &mut Vec<u32>,
+) {
+    let mask = (1u64 << W) - 1;
+    // (`W` ≤ 32: the masked value fits in u32)
+    let values = |word: &[u8; 8]| -> [u32; P] {
+        let word = u64::from_le_bytes(*word);
+        std::array::from_fn(|i| ((word >> (i * W)) & mask) as u32 + base)
+    };
+    let (whole, last) = words.split_at_checked(count / P).unwrap_or((words, &[]));
+    for word in whole {
+        out.extend_from_slice(&values(word));
     }
-    // Allowed widths are at most 32, so the shift cannot overflow.
-    let mask: u64 = (1u64 << width) - 1;
-    let mut out = Vec::with_capacity(count);
-    'outer: for w in crate::cursor::words(words) {
-        let mut word = w;
-        for _ in 0..per {
-            if out.len() == count {
-                break 'outer;
-            }
-            // `width` ≤ 32, so the masked value fits in u32.
-            out.push((word & mask) as u32);
-            word = word.checked_shr(u32::from(width)).unwrap_or(0);
-        }
+    if let Some(word) = last.first() {
+        out.extend(values(word).iter().take(count % P));
     }
-    Some(out)
 }
 
 /// Packs `values` at `width` bits (inverse of [`unpack`]); `None` if a value does not fit.
 pub fn pack(values: &[u32], width: u8) -> Option<Vec<u8>> {
-    let per = values_per_word(width);
-    if per == 0 {
-        return None;
-    }
-    let limit = if width >= 32 {
-        u64::from(u32::MAX)
-    } else {
-        (1u64 << width) - 1
+    let mut out = Vec::new();
+    pack_over(values, 0, width, &mut out).then_some(out)
+}
+
+/// [`pack`] of the values less `base`, added to `out`; `false` if one does not fit.
+pub fn pack_over(values: &[u32], base: u32, width: u8, out: &mut Vec<u8>) -> bool {
+    let Some(words) = words_needed(values.len(), width) else {
+        return false;
     };
-    let mut out = Vec::with_capacity(values.len().div_ceil(per) * 8);
-    for chunk in values.chunks(per) {
+    out.reserve(words.saturating_mul(8));
+    of_width!(width, pack_words(values, base, out), false)
+}
+
+fn pack_words<const W: usize, const P: usize>(values: &[u32], base: u32, out: &mut Vec<u8>) -> bool {
+    // the bits of all the values: none is wider than a word allows (one below `base` has them all)
+    let mut met = 0u64;
+    let mut word = |values: &[u32]| {
         let mut word = 0u64;
-        for (i, &v) in chunk.iter().enumerate() {
-            if u64::from(v) > limit {
-                return None;
-            }
-            word |= u64::from(v) << (i * usize::from(width));
+        for (i, v) in values.iter().enumerate() {
+            let v = u64::from(v.wrapping_sub(base)) | u64::from(*v < base) << 32;
+            met |= v;
+            word |= v << (i * W);
         }
-        out.extend_from_slice(&word.to_le_bytes());
+        word.to_le_bytes()
+    };
+    let (whole, last) = values.as_chunks::<P>();
+    for some in whole {
+        out.extend_from_slice(&word(some));
     }
-    Some(out)
+    if !last.is_empty() {
+        out.extend_from_slice(&word(last));
+    }
+    met >> W == 0
 }
 
 /// Smallest allowed bit width that can hold `max_value`.

@@ -199,11 +199,26 @@ impl RefreshInfo {
         self.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name))
     }
 
+    /// When the rows of each table were last read, by its lower-cased name.
+    pub fn times(&self) -> std::collections::HashMap<String, String> {
+        let at = |t: &TableRefresh| {
+            let at = time(t.last_refresh()).as_str()?.to_string();
+            Some((t.name.to_lowercase(), at))
+        };
+        self.tables.iter().filter_map(at).collect()
+    }
+
     /// When each table's rows were read, `{table: time}`: its oldest partition's.
     pub fn read_at(&self) -> Value {
         let oldest = |t: &TableRefresh| time(t.partitions.iter().filter_map(|p| p.refreshed).min());
         let tables = self.tables.iter();
         Value::Object(tables.map(|t| (t.name.clone(), oldest(t))).collect())
+    }
+
+    /// When the newest rows were read, as ISO text.
+    pub fn last_read(&self) -> Option<String> {
+        let last = self.tables.iter().filter_map(TableRefresh::last_refresh).max();
+        last.and_then(filetime_iso)
     }
 
     /// The model-level block: last refresh (latest partition), partitions not ready, times.
@@ -220,7 +235,7 @@ impl RefreshInfo {
                 .collect();
         json!({
             "source": self.source,
-            "last_refresh": time(self.tables.iter().filter_map(TableRefresh::last_refresh).max()),
+            "last_refresh": self.last_read(),
             "last_data_change": time(self.data_change),
             "last_schema_change": time(self.schema_change),
             "modified_time": time(self.modified),
@@ -322,7 +337,7 @@ fn read(s: &Session) -> Result<Option<RefreshInfo>, String> {
                 return Ok(None);
             };
             // of a large part, only the blocks that hold the metadata are decompressed
-            let sqlitedb = match crate::preview::open_ranged(part) {
+            let sqlitedb = match crate::preview::open_ranged(part, None) {
                 Some((_, sqlitedb)) => sqlitedb,
                 None => {
                     bicraft_pbix::storage::read_part(part, &none, &limits)
@@ -349,6 +364,71 @@ fn read(s: &Session) -> Result<Option<RefreshInfo>, String> {
     let mut info = from_db(&db)?;
     info.source = source;
     Ok(Some(info))
+}
+
+/// The refresh state of the rows the session shows, as [`crate::newest_rows`] finds them: those of BIcraft's last
+/// refresh of a project for the tables read from it, else the stored backup's ([`load`]). While that refresh is
+/// the newer, a table whose definition changed since shows none unless the backup still gives its rows.
+pub(crate) fn shown(s: &Session) -> Option<Arc<RefreshInfo>> {
+    let newest = crate::newest_rows::of(s).filter(|n| !n.kept.is_empty());
+    let own = crate::refresh::active_snapshot(s);
+    let project = match (&s.source, &s.model) {
+        (Some(Source::Project { project, .. }), Some(model)) => Some((project, model)),
+        _ => None,
+    };
+    let (Some((project, model)), true) = (project, newest.is_some() || own.is_some()) else {
+        return load(s);
+    };
+    let head = crate::refresh::readable_snapshot_path(project)
+        .and_then(|p| std::fs::File::open(p).ok())
+        .and_then(bicraft_data::store::read_head);
+    let Some(head) = head else {
+        return load(s);
+    };
+    let backup = load(s);
+    let view = newest.as_ref().and_then(|n| n.view.as_ref());
+    let times = crate::refresh::TableTimes::new(&head.refreshed_at, &head.notes);
+    let read = |t: &bicraft_model::Table| {
+        let lower = t.name.to_lowercase();
+        let Some(kept) = newest.as_ref().and_then(|n| n.kept.get(&lower)) else {
+            if view.is_some_and(|v| v.defined.contains(&lower)) {
+                return None;
+            }
+            let stored = view.and_then(|v| v.tables.iter().find(|(_, new)| *new == lower));
+            let mut found = backup
+                .as_ref()?
+                .table(stored.map_or(&t.name, |(old, _)| old))?
+                .clone();
+            found.name.clone_from(&t.name);
+            return Some(found);
+        };
+        let part = |name: &str| PartitionRefresh {
+            name: name.to_string(),
+            state: Some(1),
+            refreshed: iso_filetime(times.get(&kept.stored)),
+            ..PartitionRefresh::default()
+        };
+        let partitions = if kept.ranges {
+            // (each range has its own time: the table's is its last)
+            vec![part("")]
+        } else {
+            t.partitions.iter().map(|p| part(&p.name)).collect()
+        };
+        Some(TableRefresh {
+            name: t.name.clone(),
+            partitions,
+            ..TableRefresh::default()
+        })
+    };
+    Some(Arc::new(RefreshInfo {
+        source: if own.is_some() {
+            "bicraft-data"
+        } else {
+            crate::cache_abf::label(s)
+        },
+        tables: model.tables.iter().filter_map(read).collect(),
+        ..RefreshInfo::default()
+    }))
 }
 
 /// Adds `refresh` blocks to a `table.get` / `model.get` table object and its partitions.

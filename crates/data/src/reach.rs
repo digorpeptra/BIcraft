@@ -188,11 +188,11 @@ fn by_proxy(
 /// for one).
 #[cfg(feature = "http")]
 pub fn http_agent(config: ureq::config::Config) -> ureq::Agent {
-    use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+    use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
     use ureq::unversioned::transport::NextTimeout;
 
     #[derive(Debug, Default)]
-    struct Guarded(DefaultResolver);
+    struct Guarded(bicraft_env::authority::Lookup);
 
     impl Resolver for Guarded {
         fn resolve(

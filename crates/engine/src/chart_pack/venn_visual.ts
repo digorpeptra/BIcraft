@@ -6,7 +6,7 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, namesOfColumns, roleColumn, rowsOf, tipLine } from "./base";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, outlineOptions, namesOfColumns, roleColumn, rowsOf, tipLine } from "./base";
 import { Hit, Out, cellText, optNum } from "./kit";
 import { TextShown } from "./runtime/textsettings";
 import { Look, color as colorOf } from "./runtime/style";
@@ -64,6 +64,7 @@ export class Visual extends PackVisual implements IVisual {
                 legendTitle: objectValue(dv, "legend", "titleText", ""),
                 // unset: the look's text size, as report.render draws it
                 fontSize: objectValue(dv, "labels", "fontSize", NaN),
+                ...outlineOptions(dv),
             },
         };
     }
@@ -143,6 +144,6 @@ export class Visual extends PackVisual implements IVisual {
             ]),
         ]);
         const legend = card("legend", L("Legend"), [group("legend_group", L("Legend"), [...this.legendRows()])]);
-        return this.pane([sets, labels, legend]) as any;
+        return this.pane([sets, labels, legend], [this.outlineCard()]) as any;
     }
 }

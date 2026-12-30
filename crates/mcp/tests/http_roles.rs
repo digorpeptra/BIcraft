@@ -475,7 +475,7 @@ fn readers_after_a_restart_and_an_idle_close() {
 
 /// Minutes of evaluation: only a cancel ends it.
 const LONG: &str =
-    "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), SUMX(GENERATESERIES(1, 100000), [Value])))";
+    "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), SUMX(GENERATESERIES(1, 100000), [Value] * RAND())))";
 
 /// Readers and editors on one workspace: a reader's read runs beside an editor's long read on
 /// the clean editor session; an editor's write waits for the reads; after it (unsaved) the

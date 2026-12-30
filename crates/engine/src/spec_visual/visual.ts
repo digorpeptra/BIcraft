@@ -14,17 +14,18 @@ import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import DataView = powerbi.DataView;
 import { unread, unreadOf } from "./runtime/cuts";
-import { Cat, Extra, Hit, MAX_ROWS, Prim, Spec, SpecData, catOf, formatOf, layout, parseText, resolve, someTexts, textCell, textSet } from "./spec";
+import { Cat, Extra, GRID_STYLES, Hit, MAX_ROWS, Prim, Spec, SpecData, catOf, formatOf, layout, parseText, resolve, someTexts, textCell, textSet } from "./spec";
 import { Contrast, contrastOf, contrastPrim } from "./runtime/contrast";
 import { Table, boundRoles, rowFormat, tableOf } from "./runtime/data";
 import { turnRoot, turned } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
-import { card, dropdown, group, model, number, textArea, toggle, withLook } from "./runtime/formatting";
+import { card, color, dropdown, group, model, number, textArea, textInput, toggle, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
 import { LegendScroll } from "./runtime/legend";
 import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
 import { categoryIds } from "./runtime/selection";
+import { PLACES, aside } from "./runtime/side_legend";
 import { lookOf, valueWeight } from "./runtime/style";
 import { TextShown, mergeText, textOf, withText } from "./runtime/textsettings";
 import { langOf, word } from "./runtime/strings";
@@ -72,23 +73,45 @@ function rowIds(host: any, category: any, facet: any, rows: number): any[] {
     return out;
 }
 
-/** The Y axis card's range and gridlines and the Legend card's position over the spec's own (as `over_spec` in spec_visual.rs). */
+/** The format pane's cards over the spec's own keys (as `over_spec` in spec_visual.rs): the Y axis's range and gridlines, the axis line, the legend's place and title, the plot area and the marks' border. A number out of range is brought into it. */
 function overSpec(spec: Spec, objects: any): void {
-    const y = objects && objects.valueAxis ? objects.valueAxis : {};
-    const bound = (v: any) => typeof v === "number" && isFinite(v) && Math.abs(v) <= 1e15;
-    if (bound(y.start)) {
-        spec.y.min = y.start;
-    }
-    if (bound(y.end)) {
-        spec.y.max = y.end;
-    }
-    if (typeof y.gridlineShow === "boolean") {
-        spec.y.grid = y.gridlineShow;
-    }
-    const place = objects && objects.legend ? objects.legend.position : undefined;
-    if (place === "Top" || place === "Bottom") {
+    const at = (object: string, property: string) => (objects && objects[object] && typeof objects[object] === "object" ? objects[object][property] : undefined);
+    const bound = (p: string, def: number | null): number | null => {
+        const v = at("valueAxis", p);
+        return typeof v === "number" && isFinite(v) && Math.abs(v) <= 1e15 ? v : def;
+    };
+    const flag = (o: string, p: string, def: boolean): boolean => (typeof at(o, p) === "boolean" ? at(o, p) : def);
+    const ink = (o: string, p: string, def: string | null): string | null => {
+        const v = at(o, p);
+        const c = v && v.solid ? v.solid.color : v;
+        return typeof c === "string" && /^#[0-9A-Fa-f]{6}$/.test(c) ? c.toUpperCase() : def;
+    };
+    const num = (o: string, p: string, lo: number, hi: number, def: number): number => {
+        const v = at(o, p);
+        return typeof v === "number" && isFinite(v) ? Math.min(Math.max(v, lo), hi) : def;
+    };
+    spec.y.min = bound("start", spec.y.min);
+    spec.y.max = bound("end", spec.y.max);
+    spec.y.grid = flag("valueAxis", "gridlineShow", spec.y.grid);
+    const style = at("valueAxis", "gridlineStyle");
+    spec.grid = {
+        color: ink("valueAxis", "gridlineColor", spec.grid.color),
+        width: num("valueAxis", "gridlineThickness", 0.5, 10, spec.grid.width),
+        style: GRID_STYLES.indexOf(style) >= 0 ? style : spec.grid.style,
+    };
+    spec.axisColor = ink("valueAxis", "axisColor", spec.axisColor);
+    const place = at("legend", "position");
+    if (PLACES.indexOf(place) >= 0) {
         spec.legendBelow = place === "Bottom";
+        spec.legendSide = aside(place) ? place : "";
     }
+    const title = at("legend", "titleText");
+    spec.legendTitle = {
+        show: flag("legend", "showTitle", spec.legendTitle.show),
+        text: typeof title === "string" && !/[\u0000-\u001f\u007f-\u009f]/.test(title) ? Array.from(title).slice(0, 200).join("") : spec.legendTitle.text,
+    };
+    spec.plotArea = { color: ink("plotArea", "color", spec.plotArea.color), transparency: num("plotArea", "transparency", 0, 100, spec.plotArea.transparency) };
+    spec.outline = { show: flag("outline", "show", spec.outline.show), color: ink("outline", "color", spec.outline.color), width: num("outline", "width", 0.5, 10, spec.outline.width) };
 }
 
 /** What is wrong with a spec, in the locale's language: `spec.ts`'s faults from the catalogue, any other error as it says itself. */
@@ -115,8 +138,8 @@ export class Visual implements IVisual {
     private theme: { colors: string[]; background?: string } = { colors: [] };
     /** The text elements as drawn (the format pane's Data labels, X axis, Y axis and Legend cards). */
     private shown: { [part: string]: TextShown } = {};
-    /** The left axis's range and gridlines and the legend's place as drawn. */
-    private axis: { start: number | null; end: number | null; grid: boolean; below: boolean } = { start: null, end: null, grid: true, below: false };
+    /** The spec as drawn, the format pane's cards over its own keys (null: none yet). */
+    private drawn: Spec | null = null;
 
     constructor(options: VisualConstructorOptions) {
         this.host = (options as any).host;
@@ -182,7 +205,7 @@ export class Visual implements IVisual {
             spec.style = Object.assign({}, spec.style, own);
             rtl = turned(spec.style.direction, this.locale);
             overSpec(spec, objects);
-            this.axis = { start: spec.y.min, end: spec.y.max, grid: spec.y.grid, below: spec.legendBelow };
+            this.drawn = spec;
             // the text cards' settings over the spec's own `text`
             spec.text = mergeText(spec.text, textOf(objects));
             this.style = spec.style;
@@ -233,18 +256,47 @@ export class Visual implements IVisual {
         const json = word(this.locale, "Spec (JSON)");
         const spec = card("spec", name, [group("spec_group", name, [textArea("spec", "json", json, this.specText)])], false);
         const L = (text: string) => word(this.locale, text);
-        const a = this.axis;
+        const d = this.drawn;
+        const look = lookOf(this.style, this.theme);
+        const items = (list: [string, string][]) => list.map(([value, name]) => ({ value, displayName: L(name) }));
+        const g = d ? d.grid : { color: null, width: 1, style: "solid" };
         const axis = card("valueAxis", L("Y axis"), [
             group("valueAxis_range", L("Range"), [
-                number("valueAxis", "start", L("Start"), a.start === null ? (undefined as any) : a.start),
-                number("valueAxis", "end", L("End"), a.end === null ? (undefined as any) : a.end),
-                toggle("valueAxis", "gridlineShow", L("Gridlines"), a.grid),
+                number("valueAxis", "start", L("Start"), d && d.y.min !== null ? d.y.min : (undefined as any)),
+                number("valueAxis", "end", L("End"), d && d.y.max !== null ? d.y.max : (undefined as any)),
+            ]),
+            group("valueAxis_gridlines", L("Gridlines"), [
+                toggle("valueAxis", "gridlineShow", L("Gridlines"), d ? d.y.grid : true),
+                color("valueAxis", "gridlineColor", L("Gridline color"), g.color !== null ? g.color : look.grid),
+                number("valueAxis", "gridlineThickness", L("Gridline width"), g.width, 0.5, 10),
+                dropdown("valueAxis", "gridlineStyle", L("Gridline style"), g.style, items([["solid", "Solid"], ["dashed", "Dashed"], ["dotted", "Dotted"]])),
+                color("valueAxis", "axisColor", L("Axis line color"), d && d.axisColor !== null ? d.axisColor : look.axis),
             ]),
         ]);
-        const places = [{ value: "Top", displayName: L("Top") }, { value: "Bottom", displayName: L("Bottom") }];
-        const legend = card("legend", L("Legend"), [group("legend_place", L("Position"), [dropdown("legend", "position", L("Position"), a.below ? "Bottom" : "Top", places)])]);
-        const cards = withText([spec, axis, legend], this.locale, this.shown);
-        return model(withLook(cards, this.locale, lookOf(this.style, this.theme), this.style.palette, this.style.direction)) as any;
+        const place = d && d.legendSide !== "" ? d.legendSide : d && d.legendBelow ? "Bottom" : "Top";
+        const legend = card("legend", L("Legend"), [
+            group("legend_place", L("Position"), [
+                dropdown("legend", "position", L("Position"), place, items([["Top", "Top"], ["Bottom", "Bottom"], ["Left", "Left"], ["Right", "Right"]])),
+                toggle("legend", "showTitle", L("Title"), d ? d.legendTitle.show : false),
+                textInput("legend", "titleText", L("Title text"), d ? d.legendTitle.text : ""),
+            ]),
+        ]);
+        const plot = card("plotArea", L("Plot area"), [
+            group("plotArea_group", L("Plot area"), [
+                color("plotArea", "color", L("Background color"), d && d.plotArea.color !== null ? d.plotArea.color : "#FFFFFF"),
+                number("plotArea", "transparency", L("Background transparency (%)"), d ? d.plotArea.transparency : 0, 0, 100),
+            ]),
+        ]);
+        const o = d ? d.outline : { show: false, color: null, width: 1 };
+        const outline = card("outline", L("Outline"), [
+            group("outline_group", L("Outline"), [
+                toggle("outline", "show", L("Show"), o.show),
+                color("outline", "color", L("Color"), o.color !== null ? o.color : look.label),
+                number("outline", "width", L("Width"), o.width, 0.5, 10),
+            ]),
+        ]);
+        const cards = withText([spec, axis, legend], this.locale, this.shown).concat([plot, outline]);
+        return model(withLook(cards, this.locale, look, this.style.palette, this.style.direction)) as any;
     }
 
     /** Each text element's settings as drawn, for the format pane. */

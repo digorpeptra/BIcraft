@@ -15,6 +15,7 @@ use super::topn::narrow::{NARROWED, SOME_ROWS};
 /// filters, is the general evaluator's: the rows it keeps and those that tie with the last.
 #[test]
 fn the_first_rows_of_many_groups_are_those_of_all_of_them() {
+    let _evaluator = crate::preview::by_evaluator();
     let var = |name: &str, or: u64| {
         let own = bicraft_env::var(name).ok().and_then(|v| v.parse().ok());
         own.unwrap_or(or)

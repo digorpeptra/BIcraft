@@ -33,12 +33,13 @@ use std::time::Instant;
 
 use bicraft_scan::pool;
 
+use super::carried::Simple;
 use super::step_keys::{Outside, may_observe, step_keys};
 use super::{Frame, Interp, Slot};
 use crate::m::ast::{Bindings, Expr};
 use crate::m::cols::{Cells, Col, Flat, Rows};
 use crate::m::firewall::Target;
-use crate::m::value::{Column, Facet, Kind, MError, MType, Num, Res, Table, Value};
+use crate::m::value::{Column, Facet, Kind, MError, MType, Num, Record, Res, Table, Value};
 use crate::stamp::SourceKind;
 
 /// The message of an evaluation stopped by its [`Cancel`] (an [`crate::Error::LimitExceeded`]).
@@ -111,9 +112,19 @@ enum Cell {
     Time(i64),
     Duration(i64),
     Error(Box<KeptError>),
+    /// A part of an error's detail, as the three below: the row a field is missing from, the
+    /// operands of an operator, a type without fields.
+    List(Box<[Cell]>),
+    Record(Box<[(Box<str>, Cell)]>),
+    Type(Simple),
 }
 
-/// A kept error value; its detail, parameters and code are cells without errors.
+/// How deep lists and records are kept in an error's detail.
+const DETAIL_DEPTH: usize = 4;
+/// Most items of a list or fields of a record kept there.
+const DETAIL_ITEMS: usize = 1_000;
+
+/// A kept error value; its detail, parameters and code hold no error and no table.
 #[derive(Debug)]
 struct KeptError {
     reason: String,
@@ -494,13 +505,30 @@ fn cell(v: &Value, errors: bool) -> Option<Cell> {
         Value::Error(e) if errors => Cell::Error(Box::new(KeptError {
             reason: e.reason.clone(),
             message: e.message.clone(),
-            detail: cell(&e.detail, false)?,
-            parameters: cell(&e.parameters, false)?,
-            code: cell(&e.code, false)?,
+            detail: part(&e.detail, DETAIL_DEPTH)?,
+            parameters: part(&e.parameters, DETAIL_DEPTH)?,
+            code: part(&e.code, DETAIL_DEPTH)?,
             view: e.view,
             described: e.described,
         })),
         _ => return None,
+    })
+}
+
+/// A value of an error's detail, whose lists and records go `depth` deep at most.
+fn part(v: &Value, depth: usize) -> Option<Cell> {
+    let deeper = depth.checked_sub(1);
+    Some(match v {
+        Value::List(l) if l.len() <= DETAIL_ITEMS => {
+            Cell::List(l.iter().map(|v| part(v, deeper?)).collect::<Option<_>>()?)
+        }
+        Value::Record(r) if r.values.len() <= DETAIL_ITEMS && !r.view_error && r.ty.is_none() => {
+            let fields = r.names.iter().zip(&r.values);
+            let fields = fields.map(|(n, v)| Some((Box::from(&**n), part(v, deeper?)?)));
+            Cell::Record(fields.collect::<Option<_>>()?)
+        }
+        Value::Type(t) => Cell::Type(Simple::of(t)?),
+        v => cell(v, false)?,
     })
 }
 
@@ -524,6 +552,11 @@ fn value(c: &Cell) -> Value {
             view: e.view,
             described: e.described,
         })),
+        Cell::List(l) => Value::list(l.iter().map(value).collect()),
+        Cell::Record(r) => Value::Record(Rc::new(Record::new(
+            r.iter().map(|(n, v)| (Rc::from(&**n), value(v))).collect(),
+        ))),
+        Cell::Type(t) => Value::ty(t.make()),
     }
 }
 
@@ -535,7 +568,20 @@ fn heap(c: &Cell) -> usize {
             .reason
             .len()
             .saturating_add(e.message.len())
+            .saturating_add([&e.detail, &e.parameters, &e.code].map(heap).iter().sum())
             .saturating_add(std::mem::size_of::<KeptError>()),
+        Cell::List(l) => l
+            .iter()
+            .map(|v| heap(v).saturating_add(std::mem::size_of::<Cell>()))
+            .sum(),
+        Cell::Record(r) => r
+            .iter()
+            .map(|(n, v)| {
+                heap(v)
+                    .saturating_add(n.len())
+                    .saturating_add(std::mem::size_of::<(Box<str>, Cell)>())
+            })
+            .sum(),
         _ => 0,
     }
 }

@@ -11,9 +11,10 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use bicraft_abf::{AbfWriter, Documents, FileEntry, PAGE_SIZE, StreamedIndex};
+use bicraft_env::aside::{FileBytes, Growing};
 use bicraft_metadata as md;
 use bicraft_model::SemanticModel;
-use bicraft_xpress9::{DataModelInfo, NewBackup, PartSource, RangedDataModel};
+use bicraft_xpress9::{DataModelInfo, NewBackup, PartSink, PartSource, RangedDataModel};
 
 use crate::structural::{Changes, diff};
 use crate::{DataModelLimits, Error, metadata_error};
@@ -144,15 +145,38 @@ pub fn without_deleted_rows(part: &[u8], limits: &DataModelLimits) -> Result<Opt
     let source = &part;
     if !folders
         && let Ok(m) = StoredModel::open(source, limits)
-        && let Ok(new) = m.rewritten(Edits {
-            sqlitedb: edits.sqlitedb.clone(),
-            ..Edits::default()
-        })
+        && let Ok(new) = m.rewritten(
+            Edits {
+                sqlitedb: edits.sqlitedb.clone(),
+                ..Edits::default()
+            },
+            None,
+        )
     {
-        return Ok(new);
+        return new.map(held).transpose();
     }
     let new = crate::structural::backup(&abf, edits)?.over(abf)?;
     crate::structural::seal(&info, new).map(Some)
+}
+
+/// The new part, as it is compressed.
+struct Sink(Growing);
+
+impl PartSink for Sink {
+    fn put(&mut self, bytes: &[u8]) -> Result<(), bicraft_xpress9::Error> {
+        let put = self.0.put(bytes);
+        put.map_err(|e| bicraft_xpress9::Error::Read(format!("a temporary file: {e}")))
+    }
+}
+
+/// A new part set aside that cannot be read back.
+pub(crate) fn unread(e: std::io::Error) -> Error {
+    Error::Structural(format!("the new DataModel cannot be read back: {e}"))
+}
+
+/// The bytes of a new part, in memory.
+fn held(part: FileBytes) -> Result<Vec<u8>, Error> {
+    part.into_vec().map_err(unread)
 }
 
 /// What a write changes in a backup.
@@ -177,7 +201,7 @@ impl Edits {
             writer.remove(r)?;
         }
         for a in self.adds {
-            writer.add(&a.path, std::sync::Arc::unwrap_or_clone(a.bytes))?;
+            writer.add_kept(&a.path, a.bytes)?;
         }
         if self.sqlitedb.as_slice() != old {
             writer.replace_metadata_sqlitedb(self.sqlitedb)?;
@@ -217,7 +241,7 @@ impl<'s> StoredModel<'s> {
                 limit,
             });
         }
-        ranged.decode_ahead(&[0..1, len.saturating_sub(1)..len]);
+        ranged.read_ahead(ranged.decode_ahead(&[0..1, len.saturating_sub(1)..len]));
         let (index, sqlitedb) = crate::backup_index_at(&mut |offset, size| Ok(at(&ranged, offset, size)?))?;
         let base = crate::model_from_sqlitedb(&sqlitedb, index.compatibility_level)?;
         let header = &index.header;
@@ -309,15 +333,17 @@ impl<'s> StoredModel<'s> {
             None => md::write_sqlitedb(&self.sqlitedb, model),
         }
         .map_err(metadata_error)?;
-        self.rewritten(Edits {
+        let edits = Edits {
             sqlitedb,
             level: model.compatibility_level,
             ..Edits::default()
-        })
+        };
+        self.rewritten(edits, None)?.map(held).transpose()
     }
 
-    /// The part with `edits` in its backup; `None` when they change nothing.
-    pub(crate) fn rewritten(&self, edits: Edits) -> Result<Option<Vec<u8>>, Error> {
+    /// The part with `edits` in its backup, in memory or put in `part` as it is compressed; `None` when they
+    /// change nothing.
+    pub(crate) fn rewritten(&self, edits: Edits, part: Option<Growing>) -> Result<Option<FileBytes>, Error> {
         let stored = |r: Range<usize>| self.range(r);
         let documents = Documents {
             page: &self.page,
@@ -336,7 +362,8 @@ impl<'s> StoredModel<'s> {
             new.read(r, &stored)
                 .map_err(|e| bicraft_xpress9::Error::Read(e.to_string()))
         };
-        let (part, _) = bicraft_xpress9::recompress_datamodel(
+        let mut part = Sink(part.unwrap_or_else(Growing::in_memory));
+        bicraft_xpress9::recompress_datamodel_to(
             self.source,
             &self.info,
             NewBackup::Once {
@@ -347,8 +374,9 @@ impl<'s> StoredModel<'s> {
             },
             &same,
             bicraft_env::deadline::until(),
+            &mut part,
         )?;
-        Ok(Some(part))
+        part.0.finish().map(Some).map_err(unread)
     }
 }
 
@@ -399,7 +427,7 @@ mod tests {
             ] {
                 let data = StructuralData::default();
                 let editor = editor.unwrap().into_refreshed(&model, data, &[], &[], Some(NOW));
-                assert!(ranged == editor.unwrap(), "edit {i}");
+                assert!(ranged == editor.unwrap().into_vec().unwrap(), "edit {i}");
             }
             part = ranged;
             let back = crate::read_data_model(&part).unwrap();

@@ -19,6 +19,7 @@ pub fn done(id: &str, l: Lang) -> Option<&'static str> {
 /// kept in the settings, applied again each time a file opens.
 pub const SILENT: &[&str] = &[
     "source.privacy",
+    "view.kept",
     "view.set_language",
     "view.set_culture",
     "view.set_as_of",

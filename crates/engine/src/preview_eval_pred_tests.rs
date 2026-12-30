@@ -101,3 +101,45 @@ fn numbers_and_texts_are_tested_as_their_values() {
     }
     assert!(direct > 5_000 && texts > 500, "{direct} {texts}");
 }
+
+/// Texts looked for by their bytes where they are written one after the other, or in the index of the values,
+/// are those the comparison of each finds: other lengths, other cases, a text that ends as another does.
+#[test]
+fn a_text_is_found_by_its_bytes_as_by_comparing_each() {
+    let texts: Vec<String> = (0..3_000u32)
+        .map(|i| match i % 5 {
+            0 => format!("ID-{:04}", i * 7),
+            1 => format!("id/{i}"),
+            2 => format!("X{i} "),
+            3 => String::new(),
+            _ => format!("{i}"),
+        })
+        .collect();
+    let all: String = texts.concat();
+    let mut end = 0u32;
+    let ends: Vec<u32> = texts
+        .iter()
+        .map(|t| {
+            end += t.len() as u32;
+            end
+        })
+        .collect();
+    let keys = [TextStorage::for_culture("en-US", false), TextStorage::exact()];
+    let mut found = 0;
+    for keys in keys {
+        let cased = keys.by_bytes().unwrap();
+        for find in [
+            "id-0035", "ID-0035", "Id/16", "x22 ", "x22", "", "44", "D-0035", "none",
+        ] {
+            let mut out = vec![false; texts.len()];
+            mark_equal(all.as_bytes(), &ends, find.as_bytes(), cased, &mut out);
+            let want: Vec<bool> = texts.iter().map(|t| keys.equivalent(t, find)).collect();
+            assert_eq!(out, want, "{find}");
+            found += out.iter().filter(|o| **o).count();
+        }
+    }
+    assert!(found > 8, "{found}");
+    // where a language says which texts are one, or some are changed when they are stored, each is compared
+    assert_eq!(TextStorage::for_culture("fr-FR", false).by_bytes(), None);
+    assert_eq!(TextStorage::for_culture("en-US", true).by_bytes(), None);
+}

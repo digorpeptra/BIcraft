@@ -49,7 +49,8 @@ impl Rng {
 /// hole [`Groups::fill`] fills: `{m}` the selected measure, `{n}` its name, `{f}` its format
 /// string, `{is:A,B}` whether it is one of these, `{ref:A}` a measure, `{to:G:i}` the selected
 /// measure under item `i` of group `G`, `{clear:G}` with nothing selected in it, `{all}` without
-/// any filter.
+/// any filter, `{shown}` under what is selected (`ALLSELECTED()`), `{shown:A}` a measure so, `{row}`
+/// nothing: what comes after it is in the rows of an iterator, past which `ALLSELECTED` goes back.
 const MEASURES: &[(&str, &str, Option<&str>, Option<&str>)] = &[
     ("CA", "SUM(Sales[Amount])", Some("#,0"), None),
     (
@@ -71,7 +72,8 @@ const MEASURES: &[(&str, &str, Option<&str>, Option<&str>)] = &[
         Some("0.0%"),
         Some(r##"IF({ref:Lines} > 6, "0.0%", "0%")"##),
     ),
-    ("Best", "MAXX(VALUES(Sales[Kind]), {ref:CA})", None, None),
+    ("Best", "MAXX(VALUES(Sales[Kind]), {row}{ref:CA})", None, None),
+    ("Part", "DIVIDE({ref:CA}, {shown:CA})", Some("0.0%"), None),
 ];
 
 /// The function the items call.
@@ -86,13 +88,18 @@ const ITEMS: &[&str] = &[
     "CALCULATE({m}, DATESYTD(Dates[Day]))",
     "CALCULATE({m}, DATEADD(Dates[Day], -1, MONTH))",
     "VAR x = {m} VAR y = CALCULATE({m}, ALL(Sales[Region])) RETURN DIVIDE(x, y)",
-    "SUMX(VALUES(Sales[Kind]), {m} + 1)",
+    "SUMX(VALUES(Sales[Kind]), {row}{m} + 1)",
     "IF({is:CA,Units}, -{m}, {m})",
     "{m} + {ref:Lines}",
     "Bump({m}, 2)",
     "IF({m} > 60, {m})",
     "LEN({n}) + {m}",
     "IF({f} = \"0\", 1, 2) * {m}",
+    "DIVIDE({m}, {shown})",
+    "{shown} - {m}",
+    "SUMX(VALUES(Sales[Region]), {row}DIVIDE({m}, {shown}))",
+    "DIVIDE({m}, CALCULATE({m}, ALLSELECTED(Sales)))",
+    "DIVIDE({m}, CALCULATE({m}, ALLEXCEPT(Sales, Sales[Kind])))",
 ];
 const SIDEWAYS: &[&str] = &[
     "{m} - {to:G:0}",
@@ -101,6 +108,7 @@ const SIDEWAYS: &[&str] = &[
     "{clear:G} + {m}",
     "{clear:H} * 2",
     "DIVIDE({m}, {all})",
+    "DIVIDE({to:G:0}, {shown})",
 ];
 const FORMATS: &[&str] = &[
     r##""0.0 ""x""""##,
@@ -109,6 +117,7 @@ const FORMATS: &[&str] = &[
     r##"IF({m} < 100, "0.0 \s", "#,0 \l")"##,
     r##"IF(ISBLANK(SELECTEDVALUE(Sales[Region])), {f}, "0.00 \r")"##,
     r##"IF({is:CA}, "$#,0", {f})"##,
+    r##"IF({shown} > 300, "0 \m", "0")"##,
 ];
 
 /// The items' names, in the order of their ordinals (not the alphabet's).
@@ -144,6 +153,8 @@ struct Groups {
     list: Vec<Group>,
     /// `selectionExpressionBehavior` is `visual`.
     visual: bool,
+    /// An item written was within itself without end.
+    endless: std::cell::Cell<bool>,
 }
 
 /// What is selected in each group, and the groups already applied.
@@ -151,13 +162,39 @@ struct Groups {
 struct At {
     picks: Vec<Pick>,
     used: Vec<bool>,
+    /// What each group applied last, until another selection is made in it.
+    last: Vec<Option<Pick>>,
+    /// What `ALLSELECTED` goes back to: the selection around the visual, and what a `CALCULATE` has set or taken away since.
+    around: Vec<Pick>,
+    /// The items being written, for one within itself.
+    path: Vec<String>,
 }
 
 impl At {
-    fn of(picks: &[Pick]) -> At {
+    fn of(picks: &[Pick], around: &[Pick]) -> At {
         At {
             picks: picks.to_vec(),
             used: vec![false; picks.len()],
+            last: vec![None; picks.len()],
+            around: around.to_vec(),
+            path: Vec::new(),
+        }
+    }
+
+    fn apply(&mut self, g: usize) {
+        self.used[g] = true;
+        self.last[g] = Some(self.picks[g].clone());
+    }
+
+    /// `ALLSELECTED()`: the item being applied is not applied again within itself, another one is.
+    fn go_back(&mut self) {
+        self.picks.clone_from(&self.around);
+        for (g, pick) in self.picks.iter().enumerate() {
+            let same = |last: &Pick| match (last, pick) {
+                (Pick::Several(_), Pick::Several(_)) => true,
+                (a, b) => a == b,
+            };
+            self.used[g] = self.last[g].as_ref().is_some_and(same);
         }
     }
 }
@@ -198,6 +235,7 @@ fn random_groups(r: &mut Rng) -> Groups {
     Groups {
         list,
         visual: r.chance(35),
+        endless: std::cell::Cell::default(),
     }
 }
 
@@ -233,6 +271,11 @@ fn written(text: &str) -> String {
             }
             "clear" => format!("CALCULATE(SELECTEDMEASURE(), REMOVEFILTERS({}))", p[1]),
             "all" => "CALCULATE(SELECTEDMEASURE(), REMOVEFILTERS())".into(),
+            "shown" => {
+                let of = p.get(1).map_or("SELECTEDMEASURE()".into(), |m| format!("[{m}]"));
+                format!("CALCULATE({of}, ALLSELECTED())")
+            }
+            "row" => String::new(),
             _ => panic!("{h}"),
         }
     })
@@ -272,11 +315,21 @@ impl Groups {
         for g in self.order() {
             if let Some(i) = self.applies(g, at) {
                 let mut at = at.clone();
-                at.used[g] = true;
+                at.apply(g);
+                let here = format!("{m} {g} {:?} {:?} {:?}", at.picks, at.used, at.around);
+                if at.path.contains(&here) {
+                    self.endless.set(true);
+                    return "BLANK()".into();
+                }
+                at.path.push(here);
                 return format!("CALCULATE({})", self.fill(&i.expr, m, &at));
             }
         }
-        format!("[{m} base]")
+        // (what goes back to the selection may find an item there)
+        match MEASURES.iter().find(|x| x.0 == m && x.1.contains("{shown")) {
+            Some(x) => format!("CALCULATE({})", self.fill(x.1, m, at)),
+            None => format!("[{m} base]"),
+        }
     }
 
     /// `text`, applied to measure `m`, written without groups.
@@ -285,6 +338,21 @@ impl Groups {
             let p: Vec<&str> = h.split(':').collect();
             match p[0] {
                 "m" => self.value(m, at),
+                // (the rows are of no group: what is selected around stays what it was)
+                "row" => String::new(),
+                "shown" => {
+                    let mut at = at.clone();
+                    at.go_back();
+                    // (one group is kept as it is applied and another goes back to another item: refused)
+                    let back = |g: &usize| at.last[*g].is_some();
+                    let (kept, other): (Vec<usize>, Vec<usize>) =
+                        (0..self.list.len()).filter(back).partition(|g| at.used[*g]);
+                    if !kept.is_empty() && other.iter().any(|g| self.applies(*g, &at).is_some()) {
+                        self.endless.set(true);
+                    }
+                    let of = self.value(p.get(1).unwrap_or(&m), &at);
+                    format!("CALCULATE({of}, ALLSELECTED())")
+                }
                 "n" => format!("\"{m}\""),
                 "f" => format!("({})", self.format(m, at)),
                 "is" => if p[1].split(',').any(|x| x == m) {
@@ -297,7 +365,9 @@ impl Groups {
                 "to" => {
                     let (g, mut at) = (self.index(p[1]), at.clone());
                     at.picks[g] = Pick::One(p[2].parse().unwrap());
-                    at.used[g] = false;
+                    // (what a `CALCULATE` sets, `ALLSELECTED` keeps)
+                    at.around[g] = at.picks[g].clone();
+                    (at.used[g], at.last[g]) = (false, None);
                     self.value(m, &at)
                 }
                 "clear" => {
@@ -322,7 +392,7 @@ impl Groups {
         let mut cur = at.clone();
         for g in self.order() {
             if let Some(i) = self.applies(g, at) {
-                cur.used[g] = true;
+                cur.apply(g);
                 if let Some(f) = i.format {
                     return self.fill(&f, m, &cur);
                 }
@@ -337,11 +407,12 @@ impl Groups {
     }
 }
 
-/// Nothing selected in `g` any more: it applies again when that changed something.
+/// Nothing selected in `g` any more, nor for `ALLSELECTED`: it applies again when that changed something.
 fn clear(at: &mut At, g: usize) {
+    at.around[g] = Pick::None;
     if at.picks[g] != Pick::None {
         at.picks[g] = Pick::None;
-        at.used[g] = false;
+        (at.used[g], at.last[g]) = (false, None);
     }
 }
 
@@ -485,16 +556,20 @@ fn grouped(g: &Groups, mut seed: u64) -> Session {
     s
 }
 
-/// The model without groups whose measures are what `picks` makes of them.
-fn plain(g: &Groups, picks: &[Pick], mut seed: u64) -> Session {
+/// The model without groups whose measures are what `picks` makes of them, `around` being selected
+/// around the visual; `None`: an item is within itself without end.
+fn plain(g: &Groups, picks: &[Pick], around: &[Pick], mut seed: u64) -> Option<Session> {
+    g.endless.set(false);
     let mut s = base(&mut seed);
     for (name, expr, _, _) in MEASURES {
-        let expr = holes(expr, &mut |h| {
-            format!("[{} base]", h.strip_prefix("ref:").unwrap())
+        let expr = holes(expr, &mut |h| match h.split_once(':') {
+            Some(("shown", m)) => format!("CALCULATE([{m} base], ALLSELECTED())"),
+            Some((_, m)) => format!("[{m} base]"),
+            None => String::new(),
         });
         measure(&mut s, &format!("{name} base"), expr, None, None);
     }
-    let at = At::of(picks);
+    let at = At::of(picks, around);
     for (name, _, format, by) in MEASURES {
         measure(&mut s, name, g.value(name, &at), None, Some(g.format(name, &at)));
         // (the format string expression replaced the static one, which its values are told by)
@@ -503,7 +578,7 @@ fn plain(g: &Groups, picks: &[Pick], mut seed: u64) -> Session {
         m.format_string = format.filter(|_| by.is_none()).map(str::to_string);
     }
     finish(&mut s);
-    s
+    (!g.endless.get()).then_some(s)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -729,7 +804,7 @@ fn shows(s: &mut Session, v: &Shown, picks: Option<(&Groups, &[Pick])>, dir: &st
             &json!({"visual": name, "out": out.display().to_string()}),
         )
         .map(|_| std::fs::read_to_string(&out).unwrap())
-        .unwrap_or_else(|e| format!("refused: {e}"));
+        .unwrap_or_else(|e| format!("refused: {}", e.replace(&name, "it")));
     let on = page(s);
     run(s, "visual.remove", json!({"page": on, "visual": name}));
     run(s, "page.clear_filters", json!({"page": on}));
@@ -822,6 +897,17 @@ fn random_pick(r: &mut Rng, g: &Group) -> Pick {
     }
 }
 
+/// Items drawn in each group, and the model without groups they make; drawn again where one is within itself without end.
+fn picked(r: &mut Rng, g: &Groups, seed: u64) -> (Vec<Pick>, Session) {
+    (0..40)
+        .find_map(|_| {
+            let picks: Vec<Pick> = g.list.iter().map(|x| random_pick(r, x)).collect();
+            let made = plain(g, &picks, &picks, seed)?;
+            Some((picks, made))
+        })
+        .expect("every choice of items is without end")
+}
+
 const PER_MODEL: u64 = 5;
 
 /// A visual under any selection of the groups shows what it shows over the measures rewritten.
@@ -837,8 +923,7 @@ fn a_visual_under_calculation_groups_is_the_one_of_the_measures_rewritten() {
         let mut r = Rng(seed);
         let g = random_groups(&mut r);
         let mut with = grouped(&g, seed);
-        let picks: Vec<Pick> = g.list.iter().map(|x| random_pick(&mut r, x)).collect();
-        let mut without = plain(&g, &picks, seed);
+        let (picks, mut without) = picked(&mut r, &g, seed);
         for _ in 0..PER_MODEL {
             let v = random_visual(&mut r);
             let got = shows(&mut with, &v, Some((&g, &picks)), dir.path());
@@ -907,7 +992,7 @@ fn by_key(rows: &Value, at: &[usize]) -> BTreeMap<String, Vec<Value>> {
 fn each_item_grouped_by_shows_its_own_measures() {
     let cases = var("BICRAFT_FUZZ_CASES", 40) / 4;
     let start = var("BICRAFT_FUZZ_SEED", 0xCA1C_8001);
-    let mut failures = Vec::new();
+    let (mut failures, mut compared) = (Vec::new(), 0u64);
     for k in 0..cases {
         let seed = start.wrapping_add(k);
         let mut r = Rng(seed);
@@ -926,36 +1011,50 @@ fn each_item_grouped_by_shows_its_own_measures() {
         let b = if b >= a { b + 1 } else { b };
         let measures = [format!("[{}]", MEASURES[a].0), format!("[{}]", MEASURES[b].0)];
         // rows of the matrix of `picks`, without the group: its cells and its total
-        let cells = |picks: &[Pick]| -> (BTreeMap<String, Vec<Value>>, Value) {
-            let mut s = plain(&g, picks, seed);
+        let cells = |picks: &[Pick], around: &[Pick]| -> Option<(BTreeMap<String, Vec<Value>>, Value)> {
+            let mut s = plain(&g, picks, around, seed)?;
             let q: Vec<String> = measures.iter().map(|m| format!("\"{m}\", {m}")).collect();
             let q = format!(
-                "EVALUATE SUMMARIZECOLUMNS({dim}, \"none\", BLANK(), {})\nEVALUATE ROW({})",
+                "EVALUATE SUMMARIZECOLUMNS({dim}, \"none\", BLANK(), {})\nEVALUATE SUMMARIZECOLUMNS({})",
                 q.join(", "),
                 q.join(", ")
             );
             let out = run(&mut s, "dax.evaluate", json!({"query": q}));
-            (
+            Some((
                 by_key(&listed(&out["results"][0]), &[0]),
-                listed(&out["results"][1])[0].clone(),
-            )
+                // (no row where every measure is blank)
+                match &listed(&out["results"][1])[0] {
+                    Value::Null => json!([null, null]),
+                    row => row.clone(),
+                },
+            ))
         };
         let mut want = BTreeMap::new();
         let mut totals = BTreeMap::new();
-        for i in &kept {
-            others[0] = Pick::One(*i);
-            let (rows, total) = cells(&others);
-            for (key, v) in rows {
-                want.insert(format!("{key}|\"{}\"", NAMES[*i]), v);
-            }
-            totals.insert(format!("\"{}\"", NAMES[*i]), total);
-        }
         others[0] = if filtered {
             Pick::Several(kept.clone())
         } else {
             Pick::None
         };
-        let (across, grand) = cells(&others);
+        let mut each = Vec::new();
+        for i in &kept {
+            let mut picks = others.clone();
+            picks[0] = Pick::One(*i);
+            each.push((NAMES[*i], cells(&picks, &others)));
+        }
+        let Some((across, grand)) = cells(&others, &others) else {
+            continue;
+        };
+        if each.iter().any(|(_, c)| c.is_none()) {
+            continue;
+        }
+        compared += 1;
+        for (name, (rows, total)) in each.into_iter().filter_map(|(n, c)| Some((n, c?))) {
+            for (key, v) in rows {
+                want.insert(format!("{key}|\"{name}\""), v);
+            }
+            totals.insert(format!("\"{name}\""), total);
+        }
         for (kind, roles) in [
             ("tableEx", ["Values", "Values", "Values"]),
             ("pivotTable", ["Rows", "Columns", "Values"]),
@@ -1070,6 +1169,7 @@ fn each_item_grouped_by_shows_its_own_measures() {
         failures.len(),
         failures.join("\n\n")
     );
+    assert!(compared * 2 >= cases, "{compared} of {cases}");
 }
 
 /// Queries: groups selected by `CALCULATE`, under iterators, in filters and in `TOPN`.
@@ -1085,8 +1185,26 @@ fn a_query_under_calculation_groups_is_the_one_of_the_measures_rewritten() {
         let g = random_groups(&mut r);
         let mut with = grouped(&g, seed);
         for _ in 0..PER_MODEL {
-            let picks: Vec<Pick> = g.list.iter().map(|x| random_pick(&mut r, x)).collect();
-            let mut without = plain(&g, &picks, seed);
+            let dim = r.pick(&["Sales[Region]", "Sales[Kind]", "Dates[Month]"]);
+            let (m, o) = (r.pick(MEASURES).0, r.pick(MEASURES).0);
+            let q = match r.below(8) {
+                0 => format!("SUMMARIZECOLUMNS({dim}, \"a\", [{m}], \"b\", [{o}])"),
+                1 => format!("ADDCOLUMNS(VALUES({dim}), \"a\", [{m}], \"b\", [{o}] + 1)"),
+                2 => format!("FILTER(ADDCOLUMNS(VALUES({dim}), \"a\", [{m}]), [{o}] > 30)"),
+                3 => format!("ADDCOLUMNS(TOPN(2, VALUES({dim}), [{m}]), \"a\", [{o}])"),
+                4 => format!("ROW(\"a\", SUMX(VALUES({dim}), [{m}]), \"b\", MAXX(Sales, [{o}]))"),
+                // (a row around both: `ALLSELECTED` has nothing to go back to otherwise)
+                5 => format!(
+                    "ADDCOLUMNS(VALUES(Sales[Unit]), \"a\", CALCULATE([{m}], FILTER(VALUES({dim}), [{o}] > 30)))"
+                ),
+                6 => format!(
+                    "ADDCOLUMNS(VALUES({dim}), \"a\", RANKX(ALL({dim}), [{m}]), \"b\", CALCULATE([{m}], ALL({dim})))"
+                ),
+                _ => format!(
+                    "SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL({dim}, \"t\"), TREATAS({{\"A\", \"B\"}}, Sales[Kind]), \"a\", [{m}], \"b\", [{o}])"
+                ),
+            };
+            let (picks, mut without) = picked(&mut r, &g, seed);
             let selected: Vec<String> = g
                 .list
                 .iter()
@@ -1105,22 +1223,6 @@ fn a_query_under_calculation_groups_is_the_one_of_the_measures_rewritten() {
                     })
                 })
                 .collect();
-            let dim = r.pick(&["Sales[Region]", "Sales[Kind]", "Dates[Month]"]);
-            let (m, o) = (r.pick(MEASURES).0, r.pick(MEASURES).0);
-            let q = match r.below(8) {
-                0 => format!("SUMMARIZECOLUMNS({dim}, \"a\", [{m}], \"b\", [{o}])"),
-                1 => format!("ADDCOLUMNS(VALUES({dim}), \"a\", [{m}], \"b\", [{o}] + 1)"),
-                2 => format!("FILTER(ADDCOLUMNS(VALUES({dim}), \"a\", [{m}]), [{o}] > 30)"),
-                3 => format!("ADDCOLUMNS(TOPN(2, VALUES({dim}), [{m}]), \"a\", [{o}])"),
-                4 => format!("ROW(\"a\", SUMX(VALUES({dim}), [{m}]), \"b\", MAXX(Sales, [{o}]))"),
-                5 => format!("ROW(\"a\", CALCULATE([{m}], FILTER(VALUES({dim}), [{o}] > 30)))"),
-                6 => format!(
-                    "ADDCOLUMNS(VALUES({dim}), \"a\", RANKX(ALL({dim}), [{m}]), \"b\", CALCULATE([{m}], ALL({dim})))"
-                ),
-                _ => format!(
-                    "SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL({dim}, \"t\"), TREATAS({{\"A\", \"B\"}}, Sales[Kind]), \"a\", [{m}], \"b\", [{o}])"
-                ),
-            };
             let under = |sel: &[String]| match sel {
                 [] => format!("EVALUATE {q}"),
                 l => format!("EVALUATE CALCULATETABLE({q}, {})", l.join(", ")),
@@ -1268,5 +1370,5 @@ fn selections_that_call_each_other_end() {
     let e = s
         .execute("dax.evaluate", &json!({"query": "EVALUATE ROW(\"v\", [M])"}))
         .unwrap_err();
-    assert!(e.contains("nest"), "{e}");
+    assert!(e.contains("is applied within itself"), "{e}");
 }

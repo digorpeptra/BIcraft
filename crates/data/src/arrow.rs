@@ -327,10 +327,13 @@ const SCHEMA: u8 = 1;
 const DICTIONARY_BATCH: u8 = 2;
 const RECORD_BATCH: u8 = 3;
 
+/// A dictionary's id and the type of the integers that name its values.
+type Coding = (i64, ArrowType);
+
 /// A field of the schema: its type, and the dictionary its values come from.
 struct SchemaField {
     field: Field,
-    dictionary: Option<(i64, ArrowType)>,
+    dictionary: Option<Coding>,
 }
 
 fn field_type(f: &Table<'_>) -> R<ArrowType> {
@@ -517,115 +520,161 @@ fn half(bits: u16) -> f64 {
     }
 }
 
-/// Reads the next column of a record batch: its node and as many buffers as its type has.
-struct Decoder<'b> {
-    body: &'b [u8],
-    nodes: std::vec::IntoIter<(i64, i64)>,
-    buffers: std::vec::IntoIter<(i64, i64)>,
-    bytes: usize,
-    max_bytes: usize,
+/// One value of a record batch read in place: a text or binary value still in the file's bytes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CellRef<'a> {
+    Null,
+    Bool(bool),
+    Int(i128),
+    Float(f64),
+    /// `unscaled / 10^scale`.
+    Decimal {
+        unscaled: i128,
+        scale: u32,
+    },
+    /// Days since 1970-01-01.
+    Date(i64),
+    /// Milliseconds since midnight.
+    Time(i64),
+    /// Milliseconds since 1970-01-01T00:00.
+    Timestamp(i64),
+    /// Milliseconds.
+    Duration(i64),
+    Text(&'a str),
+    Bytes(&'a [u8]),
 }
 
-impl<'b> Decoder<'b> {
-    fn next_buffer(&mut self) -> R<&'b [u8]> {
-        let b = self
-            .buffers
-            .next()
-            .ok_or_else(|| ArrowError::Malformed("a record batch has too few buffers".into()))?;
-        buffer(self.body, b)
+impl<'a> CellRef<'a> {
+    fn owned(self) -> Cell {
+        match self {
+            CellRef::Null => Cell::Null,
+            CellRef::Bool(b) => Cell::Bool(b),
+            CellRef::Int(i) => Cell::Int(i),
+            CellRef::Float(x) => Cell::Float(x),
+            CellRef::Decimal { unscaled, scale } => Cell::Decimal { unscaled, scale },
+            CellRef::Date(d) => Cell::Date(d),
+            CellRef::Time(t) => Cell::Time(t),
+            CellRef::Timestamp(t) => Cell::Timestamp(t),
+            CellRef::Duration(t) => Cell::Duration(t),
+            CellRef::Text(t) => Cell::Text(t.to_string()),
+            CellRef::Bytes(b) => Cell::Bytes(b.to_vec()),
+        }
     }
 
-    fn spend(&mut self, n: usize) -> R<()> {
-        self.bytes = self.bytes.saturating_add(n);
-        if self.bytes > self.max_bytes {
-            return Err(ArrowError::Limit(format!(
-                "the Arrow file holds more than {} bytes of text and binary values",
-                self.max_bytes
-            )));
+    fn of(c: &'a Cell) -> Self {
+        match c {
+            Cell::Null => CellRef::Null,
+            Cell::Bool(b) => CellRef::Bool(*b),
+            Cell::Int(i) => CellRef::Int(*i),
+            Cell::Float(x) => CellRef::Float(*x),
+            Cell::Decimal { unscaled, scale } => CellRef::Decimal {
+                unscaled: *unscaled,
+                scale: *scale,
+            },
+            Cell::Date(d) => CellRef::Date(*d),
+            Cell::Time(t) => CellRef::Time(*t),
+            Cell::Timestamp(t) => CellRef::Timestamp(*t),
+            Cell::Duration(t) => CellRef::Duration(*t),
+            Cell::Text(t) => CellRef::Text(t),
+            Cell::Bytes(b) => CellRef::Bytes(b),
+        }
+    }
+}
+
+/// The buffers of one column of a record batch.
+struct ColumnView<'a> {
+    ty: ArrowType,
+    rows: usize,
+    /// Empty: every value is there.
+    validity: &'a [u8],
+    /// Of a text or binary column.
+    offsets: &'a [u8],
+    values: &'a [u8],
+    /// The values the column's integers name.
+    dictionary: Option<&'a [Cell]>,
+}
+
+impl<'a> ColumnView<'a> {
+    /// The value at `i` (a row of the batch).
+    fn cell(&self, i: usize) -> R<CellRef<'a>> {
+        if self.ty == ArrowType::Null || (!self.validity.is_empty() && !bit(self.validity, i)?) {
+            return Ok(CellRef::Null);
+        }
+        let cell = match &self.ty {
+            ArrowType::Utf8 { large } => {
+                let bytes = self.bytes(i, *large)?;
+                CellRef::Text(
+                    std::str::from_utf8(bytes)
+                        .map_err(|_| ArrowError::Malformed("a text value is not UTF-8".into()))?,
+                )
+            }
+            ArrowType::Binary { large } => CellRef::Bytes(self.bytes(i, *large)?),
+            ty => value(ty, self.values, i)?,
+        };
+        match self.dictionary {
+            None => Ok(cell),
+            Some(dictionary) => match cell {
+                CellRef::Int(k) => usize::try_from(k)
+                    .ok()
+                    .and_then(|k| dictionary.get(k))
+                    .map(CellRef::of)
+                    .ok_or_else(|| ArrowError::Malformed("a dictionary index".into())),
+                _ => Ok(CellRef::Null),
+            },
+        }
+    }
+
+    fn bytes(&self, i: usize, large: bool) -> R<&'a [u8]> {
+        let off = |i: usize| -> R<usize> {
+            let v = if large {
+                i64::from_le_bytes(fixed(self.offsets, i)?)
+            } else {
+                i64::from(i32::from_le_bytes(fixed(self.offsets, i)?))
+            };
+            usize::try_from(v).map_err(|_| ArrowError::Malformed("a negative offset".into()))
+        };
+        let (start, end) = (off(i)?, off(i.saturating_add(1))?);
+        self.values
+            .get(start..end)
+            .ok_or_else(|| ArrowError::Malformed("a value lies outside its data buffer".into()))
+    }
+
+    /// Adds every value to `out`, copied; text and binary bytes counted in `spent`, a
+    /// dictionary's not again.
+    fn copy_to(&self, out: &mut Vec<Cell>, spent: &mut usize, caps: &Caps) -> R<()> {
+        // the rows were held to the caps
+        out.reserve(self.rows);
+        for i in 0..self.rows {
+            let cell = self.cell(i)?;
+            let bytes = match cell {
+                CellRef::Text(t) => t.len(),
+                CellRef::Bytes(b) => b.len(),
+                _ => 0,
+            };
+            if bytes > 0 && self.dictionary.is_none() {
+                *spent = spent.saturating_add(bytes);
+                if *spent > caps.max_bytes {
+                    return Err(ArrowError::Limit(format!(
+                        "the Arrow file holds more than {} bytes of text and binary values",
+                        caps.max_bytes
+                    )));
+                }
+            }
+            out.push(cell.owned());
         }
         Ok(())
-    }
-
-    fn column(&mut self, ty: &ArrowType, rows_cap: usize) -> R<Vec<Cell>> {
-        let (length, _) = self
-            .nodes
-            .next()
-            .ok_or_else(|| ArrowError::Malformed("a record batch has too few field nodes".into()))?;
-        let n = usize::try_from(length).map_err(|_| ArrowError::Malformed("field length".into()))?;
-        if n > rows_cap {
-            return Err(ArrowError::Limit(format!(
-                "the Arrow file has more than {rows_cap} rows"
-            )));
-        }
-        if *ty == ArrowType::Null {
-            return Ok(vec![Cell::Null; n]);
-        }
-        let validity = self.next_buffer()?;
-        let valid = |i: usize| -> R<bool> {
-            if validity.is_empty() {
-                Ok(true)
-            } else {
-                bit(validity, i)
-            }
-        };
-        let mut out = Vec::with_capacity(n);
-        match ty {
-            ArrowType::Utf8 { large } | ArrowType::Binary { large } => {
-                let offsets = self.next_buffer()?;
-                let data = self.next_buffer()?;
-                let off = |i: usize| -> R<usize> {
-                    let v = if *large {
-                        i64::from_le_bytes(fixed(offsets, i)?)
-                    } else {
-                        i64::from(i32::from_le_bytes(fixed(offsets, i)?))
-                    };
-                    usize::try_from(v).map_err(|_| ArrowError::Malformed("a negative offset".into()))
-                };
-                let text = matches!(ty, ArrowType::Utf8 { .. });
-                for i in 0..n {
-                    if !valid(i)? {
-                        out.push(Cell::Null);
-                        continue;
-                    }
-                    let (s, e) = (off(i)?, off(i + 1)?);
-                    let bytes = data.get(s..e).ok_or_else(|| {
-                        ArrowError::Malformed("a value lies outside its data buffer".into())
-                    })?;
-                    self.spend(bytes.len())?;
-                    out.push(if text {
-                        Cell::Text(
-                            String::from_utf8(bytes.to_vec())
-                                .map_err(|_| ArrowError::Malformed("a text value is not UTF-8".into()))?,
-                        )
-                    } else {
-                        Cell::Bytes(bytes.to_vec())
-                    });
-                }
-            }
-            _ => {
-                let values = self.next_buffer()?;
-                for i in 0..n {
-                    if !valid(i)? {
-                        out.push(Cell::Null);
-                        continue;
-                    }
-                    out.push(value(ty, values, i, self)?);
-                }
-            }
-        }
-        Ok(out)
     }
 }
 
 /// The value at `i` of a fixed-width column.
-fn value(ty: &ArrowType, values: &[u8], i: usize, d: &mut Decoder<'_>) -> R<Cell> {
+fn value<'a>(ty: &ArrowType, values: &'a [u8], i: usize) -> R<CellRef<'a>> {
     let range = || ArrowError::Unsupported("an Arrow time value is out of range".into());
     Ok(match ty {
-        ArrowType::Bool => Cell::Bool(bit(values, i)?),
-        ArrowType::Int { bits, signed } => Cell::Int(int_at(values, i, *bits, *signed)?),
-        ArrowType::Float { bits: 16 } => Cell::Float(half(u16::from_le_bytes(fixed(values, i)?))),
-        ArrowType::Float { bits: 32 } => Cell::Float(f64::from(f32::from_le_bytes(fixed(values, i)?))),
-        ArrowType::Float { .. } => Cell::Float(f64::from_le_bytes(fixed(values, i)?)),
+        ArrowType::Bool => CellRef::Bool(bit(values, i)?),
+        ArrowType::Int { bits, signed } => CellRef::Int(int_at(values, i, *bits, *signed)?),
+        ArrowType::Float { bits: 16 } => CellRef::Float(half(u16::from_le_bytes(fixed(values, i)?))),
+        ArrowType::Float { bits: 32 } => CellRef::Float(f64::from(f32::from_le_bytes(fixed(values, i)?))),
+        ArrowType::Float { .. } => CellRef::Float(f64::from_le_bytes(fixed(values, i)?)),
         ArrowType::Decimal { scale, bits, .. } => {
             let unscaled = match bits {
                 32 => i128::from(i32::from_le_bytes(fixed(values, i)?)),
@@ -633,9 +682,9 @@ fn value(ty: &ArrowType, values: &[u8], i: usize, d: &mut Decoder<'_>) -> R<Cell
                 _ => i128::from_le_bytes(fixed(values, i)?),
             };
             match u32::try_from(*scale) {
-                Ok(scale) => Cell::Decimal { unscaled, scale },
+                Ok(scale) => CellRef::Decimal { unscaled, scale },
                 // a negative scale: whole tens
-                Err(_) => Cell::Decimal {
+                Err(_) => CellRef::Decimal {
                     unscaled: 10i128
                         .checked_pow(scale.unsigned_abs())
                         .and_then(|p| unscaled.checked_mul(p))
@@ -644,9 +693,9 @@ fn value(ty: &ArrowType, values: &[u8], i: usize, d: &mut Decoder<'_>) -> R<Cell
                 },
             }
         }
-        ArrowType::Date { millis: false } => Cell::Date(i64::from(i32::from_le_bytes(fixed(values, i)?))),
+        ArrowType::Date { millis: false } => CellRef::Date(i64::from(i32::from_le_bytes(fixed(values, i)?))),
         ArrowType::Date { millis: true } => {
-            Cell::Date(i64::from_le_bytes(fixed(values, i)?).div_euclid(86_400_000))
+            CellRef::Date(i64::from_le_bytes(fixed(values, i)?).div_euclid(86_400_000))
         }
         ArrowType::Time { unit, bits } => {
             let v = if *bits == 32 {
@@ -654,13 +703,13 @@ fn value(ty: &ArrowType, values: &[u8], i: usize, d: &mut Decoder<'_>) -> R<Cell
             } else {
                 i64::from_le_bytes(fixed(values, i)?)
             };
-            Cell::Time(unit.millis(v).ok_or_else(range)?)
+            CellRef::Time(unit.millis(v).ok_or_else(range)?)
         }
-        ArrowType::Timestamp { unit, .. } => Cell::Timestamp(
+        ArrowType::Timestamp { unit, .. } => CellRef::Timestamp(
             unit.millis(i64::from_le_bytes(fixed(values, i)?))
                 .ok_or_else(range)?,
         ),
-        ArrowType::Duration { unit } => Cell::Duration(
+        ArrowType::Duration { unit } => CellRef::Duration(
             unit.millis(i64::from_le_bytes(fixed(values, i)?))
                 .ok_or_else(range)?,
         ),
@@ -668,47 +717,127 @@ fn value(ty: &ArrowType, values: &[u8], i: usize, d: &mut Decoder<'_>) -> R<Cell
             let start = i
                 .checked_mul(*width)
                 .ok_or_else(|| ArrowError::Malformed("width".into()))?;
-            let bytes = start
-                .checked_add(*width)
-                .and_then(|e| values.get(start..e))
-                .ok_or_else(|| ArrowError::Malformed("a value buffer is cut short".into()))?;
-            d.spend(bytes.len())?;
-            Cell::Bytes(bytes.to_vec())
+            CellRef::Bytes(
+                start
+                    .checked_add(*width)
+                    .and_then(|e| values.get(start..e))
+                    .ok_or_else(|| ArrowError::Malformed("a value buffer is cut short".into()))?,
+            )
         }
-        ArrowType::Null | ArrowType::Utf8 { .. } | ArrowType::Binary { .. } => Cell::Null,
+        ArrowType::Null | ArrowType::Utf8 { .. } | ArrowType::Binary { .. } => CellRef::Null,
     })
 }
 
-/// Decodes a `RecordBatch` table's columns, typed by `types`.
-fn record_batch(
+/// The columns of a `RecordBatch` table, typed by `types`: each its node and as many buffers as
+/// its type has.
+fn record_batch<'a>(
     rb: &Table<'_>,
-    body: &[u8],
+    body: &'a [u8],
     types: &[ArrowType],
     rows_cap: usize,
-    bytes: &mut usize,
-    caps: &Caps,
-) -> R<Vec<Vec<Cell>>> {
+) -> R<Vec<ColumnView<'a>>> {
     if rb.table(3)?.is_some() {
         return unsupported("compressed Arrow record batches (LZ4, ZSTD)");
     }
-    let mut d = Decoder {
-        body,
-        nodes: rb.pairs(1)?.into_iter(),
-        buffers: rb.pairs(2)?.into_iter(),
-        bytes: *bytes,
-        max_bytes: caps.max_bytes,
+    let mut nodes = rb.pairs(1)?.into_iter();
+    let mut buffers = rb.pairs(2)?.into_iter();
+    let mut next_buffer = || {
+        let b = buffers
+            .next()
+            .ok_or_else(|| ArrowError::Malformed("a record batch has too few buffers".into()))?;
+        buffer(body, b)
     };
-    let cols = types
+    types
         .iter()
-        .map(|t| d.column(t, rows_cap))
-        .collect::<R<Vec<_>>>()?;
-    *bytes = d.bytes;
-    Ok(cols)
+        .map(|ty| {
+            let (length, _) = nodes
+                .next()
+                .ok_or_else(|| ArrowError::Malformed("a record batch has too few field nodes".into()))?;
+            let rows = usize::try_from(length).map_err(|_| ArrowError::Malformed("field length".into()))?;
+            if rows > rows_cap {
+                return Err(ArrowError::Limit(format!(
+                    "the Arrow file has more than {rows_cap} rows"
+                )));
+            }
+            let mut c = ColumnView {
+                ty: ty.clone(),
+                rows,
+                validity: &[],
+                offsets: &[],
+                values: &[],
+                dictionary: None,
+            };
+            if *ty != ArrowType::Null {
+                c.validity = next_buffer()?;
+                if matches!(ty, ArrowType::Utf8 { .. } | ArrowType::Binary { .. }) {
+                    c.offsets = next_buffer()?;
+                }
+                c.values = next_buffer()?;
+            }
+            Ok(c)
+        })
+        .collect()
+}
+
+/// A record batch read in place ([`read_batches`]).
+pub struct BatchView<'a> {
+    columns: Vec<ColumnView<'a>>,
+    rows: usize,
+}
+
+impl<'a> BatchView<'a> {
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn columns(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// The value at `row` of column `column`.
+    pub fn cell(&self, column: usize, row: usize) -> R<CellRef<'a>> {
+        match self.columns.get(column) {
+            Some(c) if row < c.rows => c.cell(row),
+            _ => bad("a value outside its record batch"),
+        }
+    }
 }
 
 /// Reads an Arrow IPC file (`ARROW1` …) or stream: its schema and every record batch, in order,
 /// dictionary-encoded columns replaced by their values.
 pub fn read(bytes: &[u8], caps: &Caps) -> R<Batch> {
+    let mut columns: Vec<Vec<Cell>> = Vec::new();
+    let mut spent = 0usize;
+    let fields = messages(bytes, caps, &mut spent, |_, batch, spent| {
+        columns.resize_with(batch.columns.len(), Vec::new);
+        for (all, c) in columns.iter_mut().zip(&batch.columns) {
+            c.copy_to(all, spent, caps)?;
+        }
+        Ok::<(), ArrowError>(())
+    })?;
+    columns.resize_with(fields.len(), Vec::new);
+    Ok(Batch { fields, columns })
+}
+
+/// Reads an Arrow IPC file or stream as [`read`] does, handing each record batch to `each` with
+/// the schema's fields, its values left where they are; the fields. The caller bounds the
+/// texts it copies: [`Caps::max_bytes`] counts the dictionaries' only.
+pub fn read_batches<E: From<ArrowError>>(
+    bytes: &[u8],
+    caps: &Caps,
+    mut each: impl FnMut(&[Field], &BatchView<'_>) -> Result<(), E>,
+) -> Result<Vec<Field>, E> {
+    messages(bytes, caps, &mut 0, |fields, batch, _| each(fields, batch))
+}
+
+/// The messages of an Arrow IPC file or stream, each record batch given to `each` with the
+/// schema's fields and the bytes of text copied so far; the fields.
+fn messages<E: From<ArrowError>>(
+    bytes: &[u8],
+    caps: &Caps,
+    spent: &mut usize,
+    mut each: impl FnMut(&[Field], &BatchView<'_>, &mut usize) -> Result<(), E>,
+) -> Result<Vec<Field>, E> {
     const MAGIC: &[u8] = b"ARROW1";
     let (mut pos, end) = if bytes.starts_with(MAGIC) {
         // the stream part ends where the footer starts
@@ -722,11 +851,10 @@ pub fn read(bytes: &[u8], caps: &Caps) -> R<Batch> {
     } else {
         (0, bytes.len())
     };
-    let mut fields: Option<Vec<SchemaField>> = None;
-    let mut columns: Vec<Vec<Cell>> = Vec::new();
+    // the fields, and beside them the dictionary each takes its values from
+    let mut schema_read: Option<(Vec<Field>, Vec<Option<Coding>>)> = None;
     let mut dictionaries: Vec<(i64, Vec<Cell>)> = Vec::new();
     let mut rows = 0usize;
-    let mut spent = 0usize;
     while pos.checked_add(4).is_some_and(|e| e <= end) {
         let mut len = i32::from_le_bytes(le(bytes, pos)?);
         pos += 4;
@@ -756,28 +884,30 @@ pub fn read(bytes: &[u8], caps: &Caps) -> R<Batch> {
             .ok_or_else(|| ArrowError::Malformed("a message without its header".into()))?;
         match msg.u8(1, 0)? {
             SCHEMA => {
-                if fields.is_some() {
-                    return bad("a second schema");
+                if schema_read.is_some() {
+                    return Err(ArrowError::Malformed("a second schema".into()).into());
                 }
-                let f = schema(&header, caps)?;
-                columns = vec![Vec::new(); f.len()];
-                fields = Some(f);
+                let of = schema(&header, caps)?;
+                schema_read = Some(of.into_iter().map(|s| (s.field, s.dictionary)).unzip());
             }
             DICTIONARY_BATCH => {
-                let Some(f) = &fields else {
-                    return bad("a dictionary before the schema");
+                let Some((fields, coded)) = &schema_read else {
+                    return Err(ArrowError::Malformed("a dictionary before the schema".into()).into());
                 };
                 let id = header.i64(0, 0)?;
-                let ty = f
+                let ty = fields
                     .iter()
-                    .find(|s| s.dictionary.as_ref().is_some_and(|(i, _)| *i == id))
-                    .map(|s| s.field.ty.clone())
+                    .zip(coded)
+                    .find(|(_, d)| d.as_ref().is_some_and(|(i, _)| *i == id))
+                    .map(|(f, _)| f.ty.clone())
                     .ok_or_else(|| ArrowError::Malformed(format!("dictionary {id} has no field")))?;
                 let data = header
                     .table(1)?
                     .ok_or_else(|| ArrowError::Malformed("a dictionary without its data".into()))?;
-                let mut got = record_batch(&data, body, &[ty], caps.max_rows, &mut spent, caps)?;
-                let values = got.pop().unwrap_or_default();
+                let mut values = Vec::new();
+                for c in record_batch(&data, body, &[ty], caps.max_rows)? {
+                    c.copy_to(&mut values, spent, caps)?;
+                }
                 let delta = header.u8(2, 0)? != 0;
                 match dictionaries.iter_mut().find(|(i, _)| *i == id) {
                     Some((_, v)) if delta => v.extend(values),
@@ -786,60 +916,42 @@ pub fn read(bytes: &[u8], caps: &Caps) -> R<Batch> {
                 }
             }
             RECORD_BATCH => {
-                let Some(f) = &fields else {
-                    return bad("a record batch before the schema");
+                let Some((fields, coded)) = &schema_read else {
+                    return Err(ArrowError::Malformed("a record batch before the schema".into()).into());
                 };
-                let types: Vec<ArrowType> = f
+                let types: Vec<ArrowType> = fields
                     .iter()
-                    .map(|s| {
-                        s.dictionary
-                            .as_ref()
-                            .map_or_else(|| s.field.ty.clone(), |(_, i)| i.clone())
-                    })
+                    .zip(coded)
+                    .map(|(f, d)| d.as_ref().map_or_else(|| f.ty.clone(), |(_, i)| i.clone()))
                     .collect();
-                let cap = caps.max_rows.saturating_sub(rows);
-                let got = record_batch(&header, body, &types, cap, &mut spent, caps)?;
-                let n = got.first().map_or(0, Vec::len);
-                if got.iter().any(|c| c.len() != n) {
-                    return bad("the columns of a record batch differ in length");
+                let mut columns = record_batch(&header, body, &types, caps.max_rows.saturating_sub(rows))?;
+                let n = columns.first().map_or(0, |c| c.rows);
+                if columns.iter().any(|c| c.rows != n) {
+                    return Err(ArrowError::Malformed(
+                        "the columns of a record batch differ in length".into(),
+                    )
+                    .into());
                 }
-                rows += n;
-                for ((col, cells), s) in columns.iter_mut().zip(got).zip(f) {
-                    match &s.dictionary {
-                        None => col.extend(cells),
-                        Some((id, _)) => {
-                            let dict = dictionaries
-                                .iter()
-                                .find(|(i, _)| i == id)
-                                .map(|(_, v)| v)
-                                .ok_or_else(|| {
-                                    ArrowError::Malformed(format!("dictionary {id} is missing"))
-                                })?;
-                            for c in cells {
-                                col.push(match c {
-                                    Cell::Int(k) => usize::try_from(k)
-                                        .ok()
-                                        .and_then(|k| dict.get(k))
-                                        .cloned()
-                                        .ok_or_else(|| ArrowError::Malformed("a dictionary index".into()))?,
-                                    _ => Cell::Null,
-                                });
-                            }
-                        }
+                for (c, d) in columns.iter_mut().zip(coded) {
+                    if let Some((id, _)) = d {
+                        let values = dictionaries.iter().find(|(i, _)| i == id);
+                        c.dictionary =
+                            Some(values.map(|(_, v)| v.as_slice()).ok_or_else(|| {
+                                ArrowError::Malformed(format!("dictionary {id} is missing"))
+                            })?);
                     }
                 }
+                rows += n;
+                each(fields, &BatchView { columns, rows: n }, spent)?;
             }
-            4 | 5 => return unsupported("Arrow tensors"),
-            h => return bad(format!("message header {h}")),
+            4 | 5 => return Err(ArrowError::Unsupported("Arrow tensors".into()).into()),
+            h => return Err(ArrowError::Malformed(format!("message header {h}")).into()),
         }
     }
-    let Some(fields) = fields else {
-        return bad("no schema");
-    };
-    Ok(Batch {
-        fields: fields.into_iter().map(|s| s.field).collect(),
-        columns,
-    })
+    match schema_read {
+        Some((fields, _)) => Ok(fields),
+        None => Err(ArrowError::Malformed("no schema".into()).into()),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1000,7 +1112,20 @@ fn type_obj(t: &ArrowType) -> R<(u8, Obj)> {
                 (1, Fv::U8(u8::from(*signed))),
             ]),
         ),
+        ArrowType::Float { bits: 32 } => (3, Obj(vec![(0, Fv::I16(1))])),
         ArrowType::Float { bits: 64 } => (3, Obj(vec![(0, Fv::I16(2))])),
+        ArrowType::Decimal {
+            precision,
+            scale,
+            bits: 128,
+        } => (
+            7,
+            Obj(vec![
+                (0, Fv::I32(*precision)),
+                (1, Fv::I32(*scale)),
+                (2, Fv::I32(128)),
+            ]),
+        ),
         ArrowType::Utf8 { large: false } => (5, Obj(vec![])),
         ArrowType::Binary { large: false } => (4, Obj(vec![])),
         ArrowType::Bool => (6, Obj(vec![])),
@@ -1059,7 +1184,8 @@ fn bitmap(bits: impl Iterator<Item = bool>, n: usize) -> Vec<u8> {
 }
 
 /// Writes `batch` as an Arrow IPC stream: the schema, one record batch, the end marker. Columns
-/// are Null, Bool, Int, 64-bit Float, Date32, Time, Timestamp, Duration, Utf8 or Binary; every
+/// are Null, Bool, signed Int, 32- or 64-bit Float, 128-bit Decimal, Date32, 32-bit Time and
+/// Duration in milliseconds, Timestamp in milliseconds or microseconds, Utf8 or Binary; every
 /// field is nullable.
 pub fn write_stream(batch: &Batch) -> R<Vec<u8>> {
     let mut out = Vec::new();
@@ -1129,15 +1255,33 @@ pub fn write_stream(batch: &Batch) -> R<Vec<u8>> {
                 let mut values = Vec::new();
                 for c in col {
                     match (ty, c) {
+                        (ArrowType::Int { bits, signed: true }, Cell::Int(v)) => match bits {
+                            8 => values
+                                .extend_from_slice(&i8::try_from(*v).map_err(|_| wrong(f))?.to_le_bytes()),
+                            16 => values
+                                .extend_from_slice(&i16::try_from(*v).map_err(|_| wrong(f))?.to_le_bytes()),
+                            32 => values
+                                .extend_from_slice(&i32::try_from(*v).map_err(|_| wrong(f))?.to_le_bytes()),
+                            _ => values
+                                .extend_from_slice(&i64::try_from(*v).map_err(|_| wrong(f))?.to_le_bytes()),
+                        },
+                        (ArrowType::Float { bits: 32 }, Cell::Float(x)) => {
+                            values.extend_from_slice(&(*x as f32).to_le_bytes())
+                        }
                         (
-                            ArrowType::Int {
-                                bits: 64,
-                                signed: true,
+                            ArrowType::Decimal { scale, bits: 128, .. },
+                            Cell::Decimal { unscaled, scale: s },
+                        ) if i64::from(*scale) == i64::from(*s) => {
+                            values.extend_from_slice(&unscaled.to_le_bytes())
+                        }
+                        (
+                            ArrowType::Timestamp {
+                                unit: Unit::Micro, ..
                             },
-                            Cell::Int(v),
+                            Cell::Timestamp(ms),
                         ) => {
-                            let v = i64::try_from(*v).map_err(|_| wrong(f))?;
-                            values.extend_from_slice(&v.to_le_bytes());
+                            let us = ms.checked_mul(1000).ok_or_else(|| wrong(f))?;
+                            values.extend_from_slice(&us.to_le_bytes());
                         }
                         (ArrowType::Float { bits: 64 }, Cell::Float(x)) => {
                             values.extend_from_slice(&x.to_le_bytes())
@@ -1167,7 +1311,11 @@ pub fn write_stream(batch: &Batch) -> R<Vec<u8>> {
                         }
                         (_, Cell::Null) => {
                             let width = match ty {
-                                ArrowType::Date { .. } | ArrowType::Time { bits: 32, .. } => 4,
+                                ArrowType::Date { .. }
+                                | ArrowType::Time { bits: 32, .. }
+                                | ArrowType::Float { bits: 32 } => 4,
+                                ArrowType::Int { bits, .. } => usize::from(*bits / 8),
+                                ArrowType::Decimal { .. } => 16,
                                 _ => 8,
                             };
                             values.extend(std::iter::repeat_n(0u8, width));

@@ -231,6 +231,7 @@ fn query(r: &mut Rng) -> String {
 
 #[test]
 fn percentiles_deviations_and_sums_of_doubles_are_the_bits_of_the_cells_one_by_one() {
+    let _evaluator = crate::preview::by_evaluator();
     let env = |key: &str, default: u64| {
         let v = bicraft_env::var(key).ok();
         v.and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -249,6 +250,7 @@ fn percentiles_deviations_and_sums_of_doubles_are_the_bits_of_the_cells_one_by_o
             asked += 1;
             let reference = evaluate(&mut s, &q, false);
             errors += u64::from(reference.is_err());
+            failures.extend(super::batch::plan_differs(&s, &q, &reference, 1e3));
             if r.chance(70) {
                 s.execute("dax.clear_cache", &json!({})).unwrap();
             }

@@ -5,8 +5,13 @@
 
 use bicraft_model::{Column, DataType, Partition, Relationship, SemanticModel, Table};
 use bicraft_opc::Package;
-use bicraft_pbix::structural::{Cell, ColumnValues, DataModelEditor, StructuralData, TableValues};
+use bicraft_pbix::structural::{
+    Cell, ColumnValues, DataModelEditor, PartitionRows, StructuralData, TableValues,
+};
 use bicraft_pbix::{DATA_MODEL, DataModelLimits, read_model};
+
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
 
 const NOW: i64 = 134_116_992_000_000_000;
 
@@ -266,7 +271,7 @@ fn synthetic_pbix_large_tables() {
         .with_encoding_room(0)
         .into_refreshed(&m, data.clone(), &[], &[], Some(NOW))
         .unwrap();
-    assert!(freed == editor(&pkg).write_at(&m, &data, Some(NOW)).unwrap());
+    assert!(freed.into_vec().unwrap() == editor(&pkg).write_at(&m, &data, Some(NOW)).unwrap());
 
     data.tables[1].columns[2].values = values("Amount", vec![text("x"); 5000]).values;
     let e = editor(&pkg)
@@ -274,6 +279,96 @@ fn synthetic_pbix_large_tables() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("'Two'[Amount]"), "{e}");
+}
+
+/// The files of the columns and the new part in temporary files, or in memory where those cannot be made: the
+/// part is the one written with everything held, whether each table is encoded before the write or by it.
+#[test]
+fn files_set_aside_make_the_same_part() {
+    use bicraft_env::aside::SetAside;
+    use std::sync::Arc;
+
+    const ROWS: i64 = 150_000;
+    let pkg = bicraft_pbix::synthetic::pbix(&bicraft_pbix::synthetic::storage_database().unwrap()).unwrap();
+    let mut m = read_model(&pkg).unwrap();
+    m.tables
+        .push(table("Dim", 1, vec![col("Key", DataType::Int64, 1)]));
+    let mut fact = table(
+        "Fact",
+        2,
+        vec![
+            col("Key", DataType::Int64, 2),
+            col("Name", DataType::String, 3),
+            col("Amount", DataType::Double, 4),
+        ],
+    );
+    let mut second = fact.partitions[0].clone();
+    second.name = "Fact 2".into();
+    fact.partitions.push(second);
+    m.tables.push(fact);
+    m.relationships.push(relationship("Fact", "Dim"));
+    let rows = || 0..ROWS;
+    let data = StructuralData {
+        tables: vec![
+            TableValues {
+                name: "Dim".into(),
+                columns: vec![values("Key", rows().map(|i| Cell::Int(i * 7)).collect())],
+            },
+            TableValues {
+                name: "Fact".into(),
+                columns: vec![
+                    values("Key", rows().map(|i| Cell::Int(i * 49 % (ROWS * 7))).collect()),
+                    values("Name", rows().map(|i| text(&format!("name {i}"))).collect()),
+                    values("Amount", rows().map(|i| Cell::Real(i as f64 / 7.0)).collect()),
+                ],
+            },
+        ],
+        ..StructuralData::default()
+    };
+    let parts = [PartitionRows {
+        table: "Fact".into(),
+        rows: vec![60_000, ROWS as u64 - 60_000],
+        refreshed: Vec::new(),
+    }];
+    let limits = DataModelLimits::default();
+    let source = &pkg.get(DATA_MODEL).unwrap().data.as_slice();
+    let open = || DataModelEditor::open_stored(source, &limits).unwrap();
+    let whole = open().write_partitioned(&m, &data, &parts, Some(NOW)).unwrap();
+
+    let dir = tempdir::TempDir::new("pbix-aside");
+    for (at, there) in [(dir.to_path_buf(), true), (dir.join("none"), false)] {
+        for early in [false, true] {
+            let aside = Arc::new(SetAside::new(at.clone(), 0));
+            let mut editor = open().with_set_aside(Arc::clone(&aside), 0);
+            let mut data = data.clone();
+            if early {
+                let mut encoded = Vec::new();
+                for t in &mut data.tables {
+                    let given = std::mem::replace(
+                        t,
+                        TableValues {
+                            name: t.name.clone(),
+                            columns: Vec::new(),
+                        },
+                    );
+                    let name = given.columns.last().unwrap().clone();
+                    let counts = if t.name == "Fact" { &parts[0].rows[..] } else { &[] };
+                    let (e, left) = editor.encode_table(&m, given, counts, usize::MAX);
+                    assert!(
+                        e.column(&name.name).unwrap().unwrap() == name.values,
+                        "{}",
+                        t.name
+                    );
+                    *t = left;
+                    encoded.push(e);
+                }
+                editor = editor.with_encoded(encoded);
+            }
+            let part = editor.into_refreshed(&m, data, &parts, &[], Some(NOW)).unwrap();
+            assert_eq!(aside.bytes() > 0, there);
+            assert!(part.into_vec().unwrap() == whole, "early {early}, there {there}");
+        }
+    }
 }
 
 #[test]

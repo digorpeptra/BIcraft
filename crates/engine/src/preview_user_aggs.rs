@@ -1013,23 +1013,24 @@ pub(super) fn compute(
     if listed && !p.swaps.is_empty() && !v.fields.iter().any(|b| replaced(&b.field)) {
         return Some(miss(st, vec![LISTED.into()]));
     }
+    // (nor do the values of a measure that filters them say what is listed, G355)
+    let column = |f: &FieldRef| matches!(f, FieldRef::Column { .. });
+    if v.fields.iter().all(|b| column(&b.field)) && !super::plan(applied).values.is_empty() {
+        return Some(miss(st, vec![LISTED.into()]));
+    }
     let hit = rewrite(model, &aggs, v, applied, &read, &p, listed && p.swaps.is_empty())?;
     let mut iso = dq::isolated(st);
     iso.dq_model = Some(Arc::new(hit.model));
     iso.trace = st.trace.take();
     let mut d = dq::compute(s, &mut iso, &hit.visual, &hit.applied, limits);
     st.trace = iso.trace.take();
-    // what the evaluator cannot do over the aggregation tables it may over the detail table, a filter it
-    // left out among it
+    // what the evaluator cannot do over the aggregation tables it may over the detail table
     let told = |d: &Value, k: &str| d.get(k).and_then(Value::as_str).map(str::to_string);
     let failed = |d: &Value| told(d, "status").as_deref() != Some("ok");
-    let ignored = !super::plan(applied).ignored.is_empty();
-    let unfiltered = |d: &Value| !ignored && d.get("filters_ignored") == Some(&Value::Bool(true));
-    if failed(&d) || unfiltered(&d) {
-        let why = told(&d, "reason").or_else(|| told(&d, "filters_ignored_reason"));
-        let why = why.unwrap_or_default();
+    if failed(&d) {
+        let why = told(&d, "reason").unwrap_or_default();
         let detail = miss(st, vec![format!("{FAILED}: {why}")]);
-        if !failed(&detail) && !unfiltered(&detail) {
+        if !failed(&detail) {
             return Some(detail);
         }
     }

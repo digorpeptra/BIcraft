@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use super::{
     Out, PAD, cell_label, cell_text, circle, est, fit, lang_of, legend, legend_aside, legend_extra,
-    legend_place, legend_title, line, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, poly,
-    rows_of, text, text_in,
+    legend_place, legend_title, line, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, outlined,
+    poly, rows_of, text, text_in,
 };
 use crate::inks::Ink;
 use crate::spec::{Prim, dressed, fmt_fixed, local_num, r2, unit_text};
@@ -33,6 +33,8 @@ pub use crate::cuts::MAX_ROWS;
 
 /// Most sets the combination matrix draws (five sets or more).
 pub const MATRIX_SETS: usize = 8;
+/// The smallest size of a count.
+const SMALLEST: f64 = 8.0;
 /// Most combinations (columns) the matrix draws.
 pub const MATRIX_COMBOS: usize = 40;
 
@@ -76,6 +78,19 @@ fn left_cuts(cuts: &mut crate::cuts::Cuts, more: usize, cut: usize) {
             n => cuts.drawn(many, &[n]),
         }
     }
+}
+
+/// The regions whose count has no place in small circles.
+fn left_counts(cuts: &mut crate::cuts::Cuts, n: usize) {
+    let one = n == 1;
+    cuts.add(
+        if one {
+            "1 more combination not drawn"
+        } else {
+            "{0} more combinations not drawn"
+        },
+        n,
+    );
 }
 
 /// Five sets or more as a combination matrix (docs/formats/chart-pack.md "Venn diagram"): the
@@ -182,7 +197,8 @@ fn matrix(
         let bh = *count as f64 / most * (bb - bt);
         let y = bb - bh;
         out.hit(-1, json!({"region": m, "n": count}));
-        out.prims.push(lk.bar(xc - bw / 2.0, y, bw, bh, &combo, "b"));
+        out.prims
+            .push(outlined(lk.bar(xc - bw / 2.0, y, bw, bh, &combo, "b"), o, lk));
         if show_counts {
             let s = unit_text(
                 tl,
@@ -223,8 +239,8 @@ fn matrix(
             .push(dressed(text(ax + lw - 4.0, y, name, ns, lk.text, "end"), tg));
         let bw = s.items.len() as f64 / biggest * (sw - 4.0);
         out.hit(d_first(s), json!({"set": j, "n": s.items.len()}));
-        out.prims
-            .push(lk.bar(ax + lw, y - rh * 0.3, bw, rh * 0.6, &color(j), "l"));
+        let bar = lk.bar(ax + lw, y - rh * 0.3, bw, rh * 0.6, &color(j), "l");
+        out.prims.push(outlined(bar, o, lk));
     }
     out
 }
@@ -339,8 +355,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     );
     let tg = text_in(input, "legend", lk.name, lk.label);
     let show_counts = tl.shown(opt_bool(o, "showCounts", true));
-    let show_legend = tg.shown(true);
-    let place = legend_place(input, "Top");
+    let place = legend_place(input, "Top", w, h);
+    let show_legend = tg.shown(true) && !place.is_empty();
     let legend_top = place != "Bottom";
     let proportional = opt_bool(o, "proportional", false);
     let size = tl.set.size;
@@ -566,7 +582,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let Some(s) = sets.get(d) else { continue };
         out.hit(s.first as i64, json!({"set": j, "n": s.items.len()}));
         out.prims
-            .push(lk.blob(c.0, c.1, r, color, 0.35).inked(Ink::Veil(j + 1)));
+            .push(outlined(lk.blob(c.0, c.1, r, color, 0.35), o, &lk).inked(Ink::Veil(j + 1)));
     }
     for (j, pts) in ellipses.iter().enumerate() {
         let (Some(&d), Some(color)) = (drawn.get(j), colors.get(j)) else {
@@ -586,16 +602,49 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     if show_counts {
         let most = counts.iter().skip(1).copied().max().unwrap_or(0) as f64;
+        let label = |m: usize| {
+            let n = counts.get(m).copied().unwrap_or(0);
+            let s = local_num(&fmt_fixed(n as f64, 0), lang);
+            (n, unit_text(&tl, n as f64, most, lang, s))
+        };
+        // small circles: the largest counts have a place, those that would lie over them are left out
+        let mut order: Vec<usize> = (1..16).collect();
+        order.sort_by_key(|m| std::cmp::Reverse(label(*m).0));
+        let pill = if lk.pills { (5.0, 3.0) } else { (0.0, 0.0) };
+        let fits = |size: f64| {
+            let mut boxes: Vec<(usize, [f64; 4])> = Vec::new();
+            let (mut zeros, mut hidden) = (0usize, 0usize);
+            for m in &order {
+                let (n, s) = label(*m);
+                let Some((x, y)) = at.get(*m).copied().flatten() else {
+                    continue;
+                };
+                let (half, tall) = (est(&s, size) / 2.0 + pill.0, size * 0.42 + pill.1);
+                let b = [x - half, y - tall, x + half, y + tall];
+                let over = |a: &[f64; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+                if !boxes.iter().any(|(_, a)| over(a)) {
+                    boxes.push((*m, b));
+                } else if n > 0 {
+                    hidden += 1;
+                } else {
+                    zeros += 1;
+                }
+            }
+            (boxes, zeros, hidden)
+        };
+        // written smaller before any is left out
+        let mut size = size;
+        let (mut boxes, mut zeros, mut hidden) = fits(size);
+        while zeros + hidden > 0 && size - 1.0 >= SMALLEST {
+            size -= 1.0;
+            (boxes, zeros, hidden) = fits(size);
+        }
+        left_counts(&mut out.cuts, hidden);
         for (m, p) in at.iter().enumerate().skip(1) {
-            if let Some((x, y)) = p {
-                let n = counts.get(m).copied().unwrap_or(0);
-                let s = unit_text(
-                    &tl,
-                    n as f64,
-                    most,
-                    lang,
-                    local_num(&fmt_fixed(n as f64, 0), lang),
-                );
+            if let Some((x, y)) = p
+                && boxes.iter().any(|(k, _)| *k == m)
+            {
+                let (n, s) = label(m);
                 let t = lk.value_label(&mut out.prims, *x, *y, s, 'c', 0.0, size);
                 if let Some(q) = out.prims.get_mut(t) {
                     *q = dressed(q.clone(), &tl);

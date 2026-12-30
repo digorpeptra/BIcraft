@@ -22,7 +22,7 @@ use std::rc::Rc;
 use super::table::{col, group_rows, index_of, make, sub_table};
 use super::{Builtin, arg, b, conv_err, func, items, list, native, tbl, text};
 use crate::m::eval::Interp;
-use crate::m::value::{Column, Kind, MType, Native, Res, Table, Value, expr_err};
+use crate::m::value::{Column, Kind, MType, Native, Res, Table, Value, expr_err, missing_column};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("Cube.AddAndExpandDimensionColumn", 3, 4, add_and_expand),
@@ -277,7 +277,7 @@ fn collapse_and_remove(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         let before = cube.view.len();
         cube.view.retain(|(c, _)| *c != n);
         if cube.view.len() == before {
-            return expr_err(format!("The column '{n}' of the table wasn't found."));
+            return missing_column(&n);
         }
     }
     render(interp, cube)

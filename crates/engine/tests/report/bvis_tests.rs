@@ -1350,7 +1350,7 @@ fn every_chart_takes_its_lines_plot_area_border_and_titles() {
         ("frame_box_horizontal", false),
         ("frame_bullet", true),
         ("frame_bullet_vertical", true),
-        ("frame_dumbbell", false),
+        ("frame_dumbbell", true),
     ] {
         let l = prims(name);
         let count = |f: &dyn Fn(&Value) -> bool| l.iter().filter(|p| f(p)).count();
@@ -1382,7 +1382,7 @@ fn every_chart_takes_its_lines_plot_area_border_and_titles() {
             }
         }
         if border != (count(&|p| p["stroke"] == "#3A3B3C") > 0) {
-            errors.push(format!("{name}: the bars' border, expected {border}"));
+            errors.push(format!("{name}: the marks' border, expected {border}"));
         }
     }
     let has = |name: &str, s: &str| prims(name).iter().any(|p| p["text"] == s);
@@ -1429,6 +1429,13 @@ fn every_chart_takes_its_lines_plot_area_border_and_titles() {
                 x("2025")
             ));
         }
+    }
+    // the slope chart's dots take the border too
+    if !prims("frame_slope")
+        .iter()
+        .any(|p| p["t"] == "circle" && p["stroke"] == "#3A3B3C")
+    {
+        errors.push("frame_slope: no border on the dots".into());
     }
     if !has("legend_dumbbell_top", "Years") {
         errors.push("legend_dumbbell_top: no title".into());

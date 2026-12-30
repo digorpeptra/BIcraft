@@ -13,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
+use bicraft_env::aside::FileBytes;
+
 use crate::abf::{Abf, METADATA_NAME};
 use crate::header::HEADER_XML_OFFSET;
 use crate::text::{TextEncoding, decode_xml, detect_encoding, encode, utf16_len_before_nul};
@@ -162,6 +164,8 @@ enum Data<'a> {
     /// Where the original backup has them (with any CRC end marker).
     Original(Range<usize>),
     New(Cow<'a, [u8]>),
+    /// In memory or set aside.
+    Kept(FileBytes),
 }
 
 impl Data<'_> {
@@ -169,6 +173,7 @@ impl Data<'_> {
         match self {
             Data::Original(r) => r.len(),
             Data::New(b) => b.len(),
+            Data::Kept(b) => b.len(),
         }
     }
 }
@@ -190,7 +195,7 @@ struct WriterFile<'a> {
 struct AddedFile<'a> {
     path: String,
     storage_path: String,
-    data: Cow<'a, [u8]>,
+    data: Data<'a>,
 }
 
 /// The documents of a backup a writer needs: the files' bytes stay where they are.
@@ -476,7 +481,7 @@ impl<'a> AbfWriter<'a> {
             Target::Original(index) => self.replace_at(index, data),
             Target::Added(index) => {
                 let added = self.added.get_mut(index).ok_or(Error::FileNotFound)?;
-                added.data = data;
+                added.data = Data::New(data);
                 Ok(())
             }
         }
@@ -540,6 +545,16 @@ impl<'a> AbfWriter<'a> {
     /// case-insensitive); [`Error::Unsupported`] for an empty, absolute or `..` path, for a
     /// backup with CRC end markers or without a BackupLog file group.
     pub fn add(&mut self, path: &str, data: impl Into<Cow<'a, [u8]>>) -> Result<(), Error> {
+        self.add_data(path, Data::New(data.into()))
+    }
+
+    /// [`add`](Self::add) of bytes that may be set aside, read when the backup is
+    /// ([`into_backup`](Self::into_backup)).
+    pub fn add_kept(&mut self, path: &str, data: FileBytes) -> Result<(), Error> {
+        self.add_data(path, Data::Kept(data))
+    }
+
+    fn add_data(&mut self, path: &str, data: Data<'a>) -> Result<(), Error> {
         self.check_editable("adding files")?;
         let path = normalize_new_path(path)?;
         if self.names.has_path(&path) {
@@ -556,7 +571,7 @@ impl<'a> AbfWriter<'a> {
         self.added.push(AddedFile {
             path,
             storage_path,
-            data: data.into(),
+            data,
         });
         Ok(())
     }
@@ -648,6 +663,7 @@ impl<'a> AbfWriter<'a> {
             match p {
                 Data::Original(r) => out.extend_from_slice(original.get(r).ok_or_else(lost)?),
                 Data::New(b) => out.extend_from_slice(&b),
+                Data::Kept(b) => out.extend_from_slice(&b.read().map_err(unread)?),
             }
         }
         layout.check.of(&out)?;
@@ -664,6 +680,7 @@ impl<'a> AbfWriter<'a> {
             .map(|p| match p {
                 Data::Original(r) => Kept::Original(r),
                 Data::New(b) => Kept::New(NewBytes::of(b.into_owned())),
+                Data::Kept(b) => Kept::New(NewBytes::of(b)),
             })
             .collect();
         Ok(Backup {
@@ -816,7 +833,7 @@ impl<'a> AbfWriter<'a> {
                 Item::Added(i) => self
                     .added
                     .get_mut(*i)
-                    .map(|a| Data::New(std::mem::take(&mut a.data))),
+                    .map(|a| std::mem::replace(&mut a.data, Data::Original(0..0))),
             };
             pieces.extend(data);
         }
@@ -921,22 +938,23 @@ enum Kept {
 /// Bytes the original backup has not, until they are asked for no more ([`Backup::written_before`]).
 struct NewBytes {
     len: usize,
-    held: RwLock<Vec<u8>>,
+    held: RwLock<FileBytes>,
 }
 
 impl NewBytes {
-    fn of(bytes: Vec<u8>) -> Self {
+    fn of(bytes: impl Into<FileBytes>) -> Self {
+        let bytes = bytes.into();
         NewBytes {
             len: bytes.len(),
             held: RwLock::new(bytes),
         }
     }
 
-    fn held(&self) -> RwLockReadGuard<'_, Vec<u8>> {
+    fn held(&self) -> RwLockReadGuard<'_, FileBytes> {
         self.held.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn into_bytes(self) -> Vec<u8> {
+    fn into_bytes(self) -> FileBytes {
         self.held.into_inner().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -958,14 +976,15 @@ pub type ReadOriginal<'r> = &'r dyn Fn(Range<usize>) -> Result<Vec<u8>, Error>;
 
 /// Whether the original backup holds `bytes` at `at`: read a piece at a time, up to the first that
 /// differs, a short one first (most files of a table given new rows differ from their start).
-fn holds(original: ReadOriginal<'_>, at: usize, bytes: &[u8]) -> Result<bool, Error> {
+fn holds(original: ReadOriginal<'_>, at: usize, bytes: &FileBytes) -> Result<bool, Error> {
     const FIRST: usize = 64 << 10;
     const PIECE: usize = 8 << 20;
-    let (head, rest) = bytes.split_at(bytes.len().min(FIRST));
-    let mut from = at;
-    for piece in std::iter::once(head).chain(rest.chunks(PIECE)) {
-        let to = from.saturating_add(piece.len());
-        if original(from..to)? != piece {
+    let mut from = 0usize;
+    while from < bytes.len() {
+        let size = if from == 0 { FIRST } else { PIECE };
+        let to = from.saturating_add(size).min(bytes.len());
+        let piece = bytes.read_range(from..to).map_err(unread)?;
+        if original(at.saturating_add(from)..at.saturating_add(to))? != *piece {
             return Ok(false);
         }
         from = to;
@@ -1018,8 +1037,12 @@ impl Backup {
         if range.end > self.total {
             return Err(Error::Write("a range outside the new backup".into()));
         }
-        let mut out = Vec::with_capacity(range.len());
+        let mut out = Vec::new();
         for (at, p) in self.places() {
+            // (room for all once some of it is copied)
+            if !out.is_empty() {
+                out.reserve(range.len().saturating_sub(out.len()));
+            }
             let from = range.start.max(at).saturating_sub(at);
             let to = range.end.min(at.saturating_add(p.len())).saturating_sub(at);
             if from >= to {
@@ -1030,7 +1053,14 @@ impl Backup {
                     let start = r.start.saturating_add(from);
                     out.extend_from_slice(&original(start..start.saturating_add(to - from))?);
                 }
-                Kept::New(b) => out.extend_from_slice(b.held().get(from..to).ok_or_else(lost)?),
+                Kept::New(b) => {
+                    let held = b.held();
+                    match held.read_range(from..to).map_err(unread)? {
+                        // (read from a file, and all there is to give)
+                        Cow::Owned(bytes) if bytes.len() == range.len() => out = bytes,
+                        bytes => out.extend_from_slice(&bytes),
+                    }
+                }
             }
         }
         if out.len() != range.len() {
@@ -1048,7 +1078,7 @@ impl Backup {
             }
             if let Kept::New(b) = p {
                 let mut held = b.held.write().unwrap_or_else(PoisonError::into_inner);
-                drop(std::mem::take(&mut *held));
+                *held = Vec::new().into();
             }
         }
     }
@@ -1090,7 +1120,7 @@ impl Backup {
             for (_, p) in places {
                 match p {
                     Kept::Original(r) => out.extend_from_slice(original.get(r).ok_or_else(lost)?),
-                    Kept::New(b) => out.extend_from_slice(&b.into_bytes()),
+                    Kept::New(b) => out.extend_from_slice(&b.into_bytes().read().map_err(unread)?),
                 }
             }
             out
@@ -1111,7 +1141,7 @@ impl Backup {
                     .ok_or_else(lost)?;
                 match p {
                     Kept::Original(_) => {}
-                    Kept::New(b) => to.copy_from_slice(&b.into_bytes()),
+                    Kept::New(b) => to.copy_from_slice(&b.into_bytes().read().map_err(unread)?),
                 }
             }
             original
@@ -1245,6 +1275,11 @@ fn malformed(part: &'static str, reason: &str) -> Error {
         part,
         reason: reason.to_string(),
     }
+}
+
+/// Bytes set aside that cannot be read back.
+fn unread(e: std::io::Error) -> Error {
+    Error::Write(format!("the new files cannot be read back: {e}"))
 }
 
 fn lost() -> Error {

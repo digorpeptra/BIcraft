@@ -108,8 +108,8 @@ pub fn text_tables(
             v
         });
         let v = other.as_ref().unwrap_or(v);
-        let ds = dataset(v, crate::render_kind(sk(v, "type")).unwrap_or("other"), &ctx);
-        if ds.fake || ds.cols.is_empty() {
+        let ds = dataset(v, &ctx);
+        if ds.cols.is_empty() {
             continue;
         }
         let rows = cells(&ds, &ctx, skip.unwrap_or(usize::MAX), max_rows);

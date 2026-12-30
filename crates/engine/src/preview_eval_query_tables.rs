@@ -45,8 +45,9 @@ impl Engine<'_, '_> {
         for (i, c) in cols.iter().enumerate() {
             let mut values: Vec<CellValue> = rows
                 .iter()
-                .map(|r| r.get(i).map_or(CellValue::Null, V::to_cell))
-                .collect();
+                .map(|r| r.get(i).map_or(Ok(CellValue::Null), V::stored))
+                .collect::<Result<_, Fail>>()
+                .map_err(|f| Fail::dax(format!("column [{}]: {}", self.tcol_name(c), f.told())))?;
             let date = values.iter().any(|v| matches!(v, CellValue::DateTime(_)));
             let other = values
                 .iter()
@@ -77,6 +78,7 @@ impl Engine<'_, '_> {
                 name: self.tcol_name(c),
                 date,
                 row_number: false,
+                hidden_key: None,
                 data: Some(Arc::new(data)),
                 index: None,
                 nums: None,
@@ -262,11 +264,17 @@ fn pieces(q: &Query) -> Vec<Piece<'_>> {
 
 /// Refuses the query (`text`) when one of its tables is named like a table of `model` that a measure
 /// of the model reads for it, or that an earlier definition reads: which of the two tables the engine
-/// takes there is not documented. `model` has the query's measures.
-pub(super) fn check_hidden(q: &Query, model: &SemanticModel, text: &str) -> Result<(), String> {
+/// takes there is not documented. `model` has the query's measures; `told`: whether the caller may know of a table of
+/// that name (one their roles hide is read by nothing they may ask for).
+pub(super) fn check_hidden(
+    q: &Query,
+    model: &SemanticModel,
+    text: &str,
+    told: impl Fn(&str) -> bool,
+) -> Result<(), String> {
     for (own, d) in q.defines.iter().enumerate() {
         let Define::Table { name, .. } = d else { continue };
-        let Some(hidden) = model.table(name) else {
+        let Some(hidden) = model.table(name).filter(|_| told(name)) else {
             continue;
         };
         let no = |why: String| {

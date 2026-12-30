@@ -102,18 +102,25 @@ known: what Desktop's visuals, `FORMAT` and Power Query write in a Thai model. B
 
 ### Arabic and Hebrew (2026-12-24)
 
-ar-SA, ar-EG, ar-AE, ar-MA, ar-JO and he-IL are CLDR 48's too, in the same shapes as the five above, and
-**not compared with Desktop**. Another Arabic country takes ar-SA's data. Before, an Arabic or Hebrew model
+ar-SA, ar-EG, ar-AE, ar-MA, ar-JO, ar-DZ, ar-TN and he-IL are CLDR 48's too, in the same shapes as the five above, but for the
+number and the short date, which `FORMAT` of Power BI Desktop 2.161.851.0 gave on 2026-12-28 and 2026-12-29
+([the session](../desktop-session.md#done-on-2026-12-28), [G988](../history/gaps-done.md#g988-numbers-moments-and-filters-what-the-next-desktop-session-is-to-tell-2026-12-28-closed-2026-12-29)):
+**the short date has two digits for the day and the month in the eight**, with `-` between them in ar-MA, ar-DZ and ar-TN, where CLDR
+has `/`, and `/` in he-IL, where it has `.`; and **ar-MA, ar-DZ and ar-TN write `1,234.5`**, where CLDR has `1.234,5` (`SEEN` in
+`gen_data.mjs`). The rest was **not compared with Desktop**. Another Arabic country takes ar-SA's data, as ar-DZ and ar-TN did
+until 2026-12-29. Before, an Arabic or Hebrew model
 used en-US: `03/01/2025` was read as a text or in March, months were in English.
 
 | Culture | Numbers | Currency | Short date | Long date | Units (thousand to trillion) |
 |---|---|---|---|---|---|
-| ar-SA, ar-EG, ar-AE | `1,234.5` | `12.50 ر.س.`, `ج.م.`, `د.إ.` | `29/2/2024` | `الخميس، 29 فبراير 2024` | ألف، مليون، مليار، ترليون |
-| ar-MA | `1.234,5` | `12,50 د.م.` | `29/2/2024` | the same | the same |
-| ar-JO | `1,234.5` | `12.500 د.أ.` | `29/2/2024` | `الخميس، 29 شباط 2024` | the same |
-| he-IL | `1,234.5` | `12.50 ₪` | `29.2.2024` | `יום חמישי, 29 בפברואר 2024` | K M B T |
+| ar-SA | `1,234.5` | `12.50 ر.س.` | `29/02/2024` | `الخميس، 29 فبراير 2024` | ألف، مليون، مليار، ترليون |
+| ar-EG, ar-AE | `1,234.5` | `12.50 ج.م.`, `د.إ.` | `29/02/2024` | the same | the same |
+| ar-MA | `1,234.5` | `12.50 د.م.` | `29-02-2024` | the same | the same |
+| ar-JO | `1,234.5` | `12.500 د.أ.` | `29/02/2024` | `الخميس، 29 شباط 2024` | the same |
+| ar-DZ, ar-TN | `1,234.5` | `12.50 د.ج.`, `12.500 د.ت.` | `29-02-2024` | `الخميس، 29 فيفري 2024` | the same |
+| he-IL | `1,234.5` | `12.50 ₪` | `29/02/2024` | `יום חמישי, 29 בפברואר 2024` | K M B T |
 
-LCIDs (published in [MS-LCID]): ar-SA 1025, ar-EG 3073, ar-AE 14337, ar-MA 6145, ar-JO 11265, he-IL 1037.
+LCIDs (published in [MS-LCID]): ar-SA 1025, ar-EG 3073, ar-AE 14337, ar-MA 6145, ar-JO 11265, ar-DZ 5121, ar-TN 7169, he-IL 1037.
 
 BIcraft's choices, which only Desktop can confirm:
 
@@ -122,7 +129,7 @@ BIcraft's choices, which only Desktop can confirm:
   separators and the percent sign are those CLDR gives with these digits, `%` for ar-SA too.
 - **Years are Gregorian** on pages, in `FORMAT` and in a CSV file read. .NET documents a Hijri calendar as the
   default of ar-SA, which Power Query's date functions follow when they are given a `Format`
-  ([data-sources.md](data-sources.md)); whether Desktop writes a Saudi model's dates in it is not known.
+  ([data-sources.md](data-sources.md)). `FORMAT` of Desktop writes a Saudi date with its Gregorian year (2026-12-28).
 - CLDR's invisible direction marks are left out, or a text written would not be read back: the renderer orders
   signs and amounts itself ([render.md](../render.md#text-written-from-right-to-left-2026-12-22)). The one kept is
   before `₪`, which no letter tells to read from the right.

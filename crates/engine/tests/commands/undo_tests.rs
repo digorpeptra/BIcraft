@@ -55,6 +55,7 @@ const NOT_UNDONE: &[(&str, &str)] = &[
     ("source.sign_in", "a setting of the session, never of the file"),
     ("source.sign_out", "a setting of the session, never of the file"),
     ("source.proxy", "a setting of the user, never of the file"),
+    ("view.kept", "a setting of the user, never of the file"),
     ("source.privacy", "a setting of the session, never of the file"),
     ("view.set_language", "how the session shows the file"),
     ("view.set_culture", "how the session shows the file"),

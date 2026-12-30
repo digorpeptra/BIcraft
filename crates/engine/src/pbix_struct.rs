@@ -32,12 +32,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use bicraft_data::csv::{CsvOptions, read_csv_remarked};
 use bicraft_data::{Chunk, Culture, DataType, TableData, Values};
 use bicraft_model::{Column, Partition, SemanticModel, Table};
-use bicraft_opc::Package;
+use bicraft_opc::{FileBytes, Package};
 use bicraft_pbix::structural::{
     self, ColumnValues, DataModelEditor, EncodedTable, NewColumnValues, PartitionRows, StructuralData,
     TableValues,
 };
-use bicraft_vertipaq::{CellValue, CodedColumn, GrowingColumn};
+use bicraft_vertipaq::{CellValue, CodedColumn, GrowingColumn, JoinedColumn};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -47,6 +47,7 @@ use crate::edit::{check_name, new_guid};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::preview::StructEval;
 use crate::preview::store::{StoredPart, model_table};
+use crate::read_rows::Reading;
 use crate::write_memory::{Loading, WriteMemory};
 
 /// Largest CSV file `table.import {csv}` reads: its data becomes an M `#table` literal in the
@@ -103,7 +104,7 @@ pub(crate) fn written_part(
     part: &bicraft_opc::Part,
     model: &SemanticModel,
     ld: &Load<'_>,
-) -> Result<Vec<u8>, String> {
+) -> Result<FileBytes, String> {
     if part.len() > bicraft_opc::MAX_PART_BYTES {
         return Err(bicraft_pbix::Error::DataModelTooLargeToWrite(part.len()).to_string());
     }
@@ -125,7 +126,13 @@ pub(crate) fn written_part(
     let edited = editor.changes(model);
     // the import tables that take the rows a project keeps from its last refresh
     let kept = ld.kept.as_ref();
-    let taken = kept.map_or_else(Vec::new, |k| k.taken(editor.base(), model, &edited));
+    let mut taken = kept.map_or_else(Vec::new, |k| k.taken(editor.base(), model, &edited, &ld.asked));
+    // and those whose rows a parameter changed since
+    for t in &ld.asked {
+        if !taken.contains(t) {
+            taken.push(t.clone());
+        }
+    }
     let mut moved = edited.clone();
     for t in &taken {
         if !moved.tables_needing_data().any(|n| n == t) {
@@ -189,6 +196,7 @@ pub(crate) fn written_part(
     tables.retain(|t| !g.unchanged.contains(t));
     let refreshed = [taken, tables].concat();
     let written = std::mem::take(&mut g.data);
+    ld.tell(crate::Writing::File);
     let room = memory
         .encoding(&written, &g.encoded, &g.model, &editor, &refreshed)
         .map_err(unwritten)?;
@@ -222,6 +230,9 @@ pub(crate) type Cols = Vec<(String, CodedColumn)>;
 /// ([`finished`]).
 pub(crate) type GrowingCols = Vec<(String, GrowingColumn)>;
 
+/// [`Cols`] while the partitions of their table are put together ([`joined_cols`]).
+type JoinedCols = Vec<(String, JoinedColumn)>;
+
 /// Values of the data columns of a table, one `CellValue` per row.
 pub(crate) type RawCols = Vec<(String, Vec<CellValue>)>;
 
@@ -237,18 +248,27 @@ fn coded_column(values: Vec<CellValue>) -> Result<CodedColumn, String> {
 }
 
 /// Appends `more` (the next rows, the same columns) to `all` (empty: takes `more`).
-fn append_cols(all: &mut Cols, more: Cols) -> Result<(), String> {
+fn append_cols(all: &mut JoinedCols, more: Cols) -> Result<(), String> {
     if all.is_empty() {
-        *all = more;
-        return Ok(());
+        *all = more
+            .iter()
+            .map(|(n, _)| (n.clone(), JoinedColumn::default()))
+            .collect();
     }
     for (name, values) in more {
         match all.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, v)) => v.append_owned(values).map_err(|e| e.to_string())?,
+            Some((_, v)) => v.append(values, &on_pool).map_err(|e| e.to_string())?,
             None => return Err(format!("column `{name}` not in the first rows")),
         }
     }
     Ok(())
+}
+
+/// The columns once every partition was appended.
+fn joined_cols(all: JoinedCols) -> Result<Cols, String> {
+    all.into_iter()
+        .map(|(name, column)| Ok((name, column.finish(&on_pool).map_err(|e| e.to_string())?)))
+        .collect()
 }
 
 /// A check of each table's loaded data (rows, columns) before the next one loads; called on the
@@ -296,14 +316,25 @@ pub(crate) struct Load<'a> {
     /// The rows the project keeps from its last refresh: a save writes them, for the tables whose
     /// query did not change since, instead of running the queries again.
     pub kept: Option<std::sync::Arc<crate::kept_rows::Kept>>,
+    /// Tables whose rows are loaded again though their definition is the stored one: a parameter their query
+    /// reads is another (`newest_rows.rs`).
+    pub asked: Vec<String>,
     /// The tables read by the ranges of their refresh policy (`refresh_ranges.rs`).
     pub ranges: Vec<RangeLoad>,
     /// What a save computes again although its definition did not change.
     pub recalc: Recalc,
     /// Where a save says which of [`Load::recalc`] it could not compute and left as stored.
     pub left: Option<&'a Mutex<Vec<Left>>>,
+    /// Told what is loaded and written, table after table.
+    pub told: Option<crate::Teller>,
     /// What ends a refresh's loads before the last table; `None`: every table is tried.
     pub halt: Option<&'a crate::refresh_parallel::Halt>,
+    /// The rows imports read ([`crate::read_rows`]) and the privacy levels they were read with: a save takes
+    /// those of a table whose query would give them again.
+    pub read: Option<(
+        &'a crate::read_rows::ReadRows,
+        &'a crate::source_settings::UserPrivacy,
+    )>,
 }
 
 /// The calculated objects of a save whose values another change moves (`crate::recalc`): each keeps
@@ -430,8 +461,10 @@ impl<'a> Load<'a> {
             parallel: self.parallel,
             emptied: self.emptied,
             kept: self.kept.clone(),
+            asked: self.asked.clone(),
             ranges: self.ranges.clone(),
             left: self.left,
+            read: self.read,
             ..self.shallow()
         }
     }
@@ -451,10 +484,19 @@ impl<'a> Load<'a> {
             parallel: 0,
             emptied: None,
             kept: None,
+            asked: Vec::new(),
             ranges: Vec::new(),
             recalc: Recalc::default(),
             left: None,
             halt: None,
+            read: None,
+            told: self.told.clone(),
+        }
+    }
+
+    pub(crate) fn tell(&self, now: crate::Writing<'_>) {
+        if let Some(told) = &self.told {
+            told.tell(now);
         }
     }
 
@@ -879,7 +921,7 @@ pub(crate) fn gather(
                             .map_or(DataType::Unknown, |c| c.data_type);
                         let result = ev
                             .column(&table, &expression)
-                            .and_then(|v| stored_coded(&m, false, coerce_coded(&v, data_type)?));
+                            .and_then(|v| stored_coded(&m, false, coerce_coded(v, data_type)?));
                         match result {
                             Ok(values) => {
                                 progressed = true;
@@ -1342,8 +1384,13 @@ fn stored_cols(m: &SemanticModel, imported: bool, cols: Cols) -> Result<Cols, St
 }
 
 /// [`stored_cols`] of one column.
-fn stored_coded(m: &SemanticModel, imported: bool, values: CodedColumn) -> Result<CodedColumn, String> {
-    if !values.distinct().iter().any(|v| matches!(v, CellValue::Text(_))) {
+pub(crate) fn stored_coded(
+    m: &SemanticModel,
+    imported: bool,
+    values: CodedColumn,
+) -> Result<CodedColumn, String> {
+    let texts = |c: &CodedColumn| c.distinct().iter().any(|v| matches!(v, CellValue::Text(_)));
+    if values.numbers().is_some() || (values.pool().is_none() && !texts(&values)) {
         return Ok(values);
     }
     values
@@ -1397,7 +1444,7 @@ fn encoded_now(
     };
     let (encoded, left) = editor.encode_table(m, values, partitions, work.room());
     let left: Cols = left.columns.into_iter().map(|c| (c.name, c.values)).collect();
-    work.done(&left, &encoded);
+    work.done(&left, &encoded).map_err(refused)?;
     Ok((left, (!encoded.is_empty()).then(|| Arc::new(encoded))))
 }
 
@@ -1407,11 +1454,13 @@ fn load_admitted(t: &Table, m: &mut SemanticModel, editor: &DataModelEditor<'_>,
         return Err(Failed::NotTried);
     }
     let t0 = std::time::Instant::now();
+    ld.tell(crate::Writing::Loading(&t.name));
     let Some((rows, cols, partitions, origin)) = load_table(t, m, editor, ld).map_err(Failed::Table)? else {
         return Ok((None, 0, None, millis_since(t0)));
     };
     ld.admit(&t.name, rows, &cols).map_err(Failed::Refused)?;
     let columns = cols.len();
+    ld.tell(crate::Writing::Table(&t.name, rows));
     let (cols, encoded) = encoded_now(&t.name, m, &partitions, cols, editor, ld).map_err(Failed::Refused)?;
     Ok((
         Some((rows, cols, partitions, origin)),
@@ -1570,18 +1619,23 @@ fn kept_rows(t: &Table, m: &SemanticModel, ld: &Load<'_>) -> Result<Option<(usiz
     let Some(given) = ld.kept.as_ref().and_then(|k| k.rows(t)) else {
         return Ok(None);
     };
-    let mut cols = RawCols::new();
+    let mut cols = Cols::new();
     let stored = given.stored;
     for (name, held) in given.columns {
         let column = t.columns.iter().find(|c| c.name == *name);
-        let values = stored.data.columns().iter().find(|h| h.name == *held);
+        let values = stored.column(held);
         let (Some(c), Some(h)) = (column, values) else {
             return Err(format!("the rows kept have no column '{name}'"));
         };
-        cols.push((name.clone(), coerce(h.values.clone(), c.data_type)?.0));
+        let rows = Arc::unwrap_or_clone(h.rows().map_err(|e| e.to_string())?);
+        let rows = match c.data_type == h.data_type && is_storable(h.data_type) {
+            true => rows,
+            false => coerce_coded(rows, c.data_type)?,
+        };
+        cols.push((name.clone(), rows));
     }
-    let cols = stored_cols(m, true, coded(cols)?)?;
-    Ok(Some((stored.data.row_count(), cols, given.partitions)))
+    let cols = stored_cols(m, true, cols)?;
+    Ok(Some((stored.row_count(), cols, given.partitions)))
 }
 
 /// The data columns of `t`, without rows.
@@ -1634,6 +1688,15 @@ fn literal_data(
             .any(|c| c.expression.is_none() && !c.is_row_number())
         {
             return Err("the table declares no columns".into());
+        }
+        // (as they were read, numbered and all, if its files are still those)
+        if let Some((read, privacy)) = ld.read
+            && let Some(read) = read.take((m, t), privacy, root, MAX_ROWS)
+        {
+            let rows = read.rows;
+            let mut cols = finished(read.into_columns())?;
+            cols.iter_mut().for_each(|(_, c)| c.shrink_to_fit());
+            return Ok(Some((rows, stored_cols(m, true, cols)?, Vec::new())));
         }
         let opts = ld.options(m, &t.name, expr, limits);
         let (rows, cols) = load_m_or_empty(t, m, expr, &opts, ld).map_err(|e| match e {
@@ -1708,7 +1771,7 @@ pub(crate) fn binary_columns_blank<'n>(
 }
 
 /// Why [`load_m_coded`] failed: the query, or mapping its rows onto the table's columns.
-enum LoadError {
+pub(crate) enum LoadError {
     Source(bicraft_data::Error),
     Rows(String),
 }
@@ -1806,6 +1869,19 @@ fn load_m_coded(
     Ok((rows, all))
 }
 
+/// The rows of `expr`, the query of a table `t` whose data columns are declared, coded as they are read and mapped onto
+/// them. They are counted in `pool` while they load.
+pub(crate) fn load_columns(
+    t: &Table,
+    model: &SemanticModel,
+    expr: &str,
+    opts: &bicraft_data::SourceOptions,
+    pool: &'static bicraft_mem::Pool,
+) -> Result<Cols, LoadError> {
+    let loading = Loading::new(pool);
+    load_m_coded(t, &mut model.clone(), expr, opts, loading).map(|(_, cols)| cols)
+}
+
 /// [`calculated_table_at`] of a chunk of an `m` partition's rows onto `name`'s declared data
 /// columns (`bicraft_data::conform_chunk`): the same values, types and errors, a packed column
 /// kept packed and a coded one converted by its distinct values.
@@ -1859,6 +1935,15 @@ fn chunk_at(
 /// Appends `more` (the next rows of the same columns) to `all` (empty: the columns of `more`),
 /// the columns on several threads when the cells are many.
 pub(crate) fn append_values(all: &mut GrowingCols, more: Vec<(String, Values)>) -> Result<(), String> {
+    append_rows(all, more, false)
+}
+
+/// [`append_values`]; `later`: of columns that may never be read ([`GrowingColumn::append_later`]).
+pub(crate) fn append_rows(
+    all: &mut GrowingCols,
+    more: Vec<(String, Values)>,
+    later: bool,
+) -> Result<(), String> {
     if all.is_empty() {
         *all = more
             .iter()
@@ -1881,13 +1966,13 @@ pub(crate) fn append_values(all: &mut GrowingCols, more: Vec<(String, Values)>) 
         .filter_map(|((_, column), values)| values.map(|v| (column, v)));
     if cells < PARALLEL_APPEND {
         for (column, values) in pairs {
-            values.grow(column, &on_pool).map_err(|e| e.to_string())?;
+            values.grow(column, later, &on_pool).map_err(|e| e.to_string())?;
         }
     } else {
         each_column(
             pairs.collect(),
             |(column, values): (&mut GrowingColumn, Values)| {
-                values.grow(column, &on_pool).map_err(|e| e.to_string())
+                values.grow(column, later, &on_pool).map_err(|e| e.to_string())
             },
         )?;
     }
@@ -1909,22 +1994,57 @@ fn most_waiting() -> usize {
     })
 }
 
-/// The columns once every row was read, those that waited numbered.
+/// The bytes of the rows of columns numbered at once, those of the largest when it has more: a column being numbered is
+/// held twice, as it was read and with its codes.
+const NUMBERED_AT_ONCE: usize = 256 << 20;
+
+/// The places of columns of these `bytes`, by turns that take no more than `room` together, or than the largest.
+fn turns(bytes: &[usize], room: usize) -> Vec<Vec<usize>> {
+    let mut places: Vec<usize> = (0..bytes.len()).collect();
+    let of = |i: &usize| bytes.get(*i).copied().unwrap_or(0);
+    places.sort_by_key(|i| std::cmp::Reverse(of(i)));
+    let room = places.first().map_or(room, |i| of(i).max(room));
+    let (mut turns, mut held) = (Vec::<Vec<usize>>::new(), 0usize);
+    for i in places {
+        held = held.saturating_add(of(&i));
+        match turns.last_mut() {
+            Some(turn) if held <= room => turn.push(i),
+            _ => {
+                held = of(&i);
+                turns.push(vec![i]);
+            }
+        }
+    }
+    turns
+}
+
+/// The columns once every row was read, those that waited numbered: many at once when they are small, a large one by
+/// itself, on every thread.
 pub(crate) fn finished(all: GrowingCols) -> Result<Cols, String> {
     let made: Vec<std::sync::Mutex<CodedColumn>> = all.iter().map(|_| std::sync::Mutex::default()).collect();
     let (names, columns): (Vec<String>, Vec<GrowingColumn>) = all.into_iter().unzip();
-    each_column(columns.into_iter().zip(&made).collect(), |(column, made)| {
-        let column = column.finish(&on_pool).map_err(|e| e.to_string())?;
-        *made.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = column;
-        Ok(())
-    })?;
+    let bytes: Vec<usize> = columns.iter().map(GrowingColumn::heap_bytes).collect();
+    let mut columns: Vec<Option<GrowingColumn>> = columns.into_iter().map(Some).collect();
+    for turn in turns(&bytes, NUMBERED_AT_ONCE) {
+        let mut some = Vec::with_capacity(turn.len());
+        for i in turn {
+            if let (Some(column), Some(made)) = (columns.get_mut(i).and_then(Option::take), made.get(i)) {
+                some.push((column, made));
+            }
+        }
+        each_column(some, |(column, made)| {
+            let column = column.finish(&on_pool).map_err(|e| e.to_string())?;
+            *made.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = column;
+            Ok(())
+        })?;
+    }
     let made = made
         .into_iter()
         .map(|c| c.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner));
     Ok(names.into_iter().zip(made).collect())
 }
 
-fn on_pool(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+pub(crate) fn on_pool(n: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
     bicraft_scan::pool::run(n, task)
 }
 
@@ -1975,7 +2095,7 @@ fn partitioned_data(
         return Err("the table declares no columns".into());
     }
     let mut counts = Vec::with_capacity(t.partitions.len());
-    let mut all: Cols = Vec::new();
+    let mut all: JoinedCols = Vec::new();
     let mut total = 0usize;
     for p in &t.partitions {
         if !p.source_type.eq_ignore_ascii_case("m") {
@@ -2017,7 +2137,7 @@ fn partitioned_data(
         counts.push(rows as u64);
         append_cols(&mut all, cols).map_err(|e| format!("partition `{}`: {e}", p.name))?;
     }
-    Ok((total, stored_cols(m, true, all)?, counts))
+    Ok((total, stored_cols(m, true, joined_cols(all)?)?, counts))
 }
 
 /// The rows of a table read by the ranges of its refresh policy: each partition's, those stored
@@ -2053,9 +2173,9 @@ fn ranges_data(
         }
     }
     let base = ld.untraced(m, &t.name, &job.source);
-    let mut all: Cols = columns
+    let mut all: JoinedCols = columns
         .iter()
-        .map(|c| (c.name.clone(), CodedColumn::default()))
+        .map(|c| (c.name.clone(), JoinedColumn::default()))
         .collect();
     let (mut total, mut counts) = (0usize, Vec::new());
     for (name, pieces) in job.pieces() {
@@ -2102,7 +2222,7 @@ fn ranges_data(
         }
         counts.push(here as u64);
     }
-    Ok((total, stored_cols(m, true, all)?, counts))
+    Ok((total, stored_cols(m, true, joined_cols(all)?)?, counts))
 }
 
 /// Maps a table's computed data onto its declared data columns (by source column, then name),
@@ -2298,6 +2418,11 @@ fn normalize(v: CellValue, t: DataType) -> CellValue {
     }
 }
 
+/// Whether a column of type `t` can be stored with values.
+fn is_storable(t: DataType) -> bool {
+    !matches!(t, DataType::Variant | DataType::Binary | DataType::Unknown)
+}
+
 /// Evaluated values converted to the column type (`Unknown`: inferred). Values that do not
 /// convert exactly are an error.
 pub(crate) fn coerce(values: Vec<CellValue>, t: DataType) -> Result<(Vec<CellValue>, DataType), String> {
@@ -2306,7 +2431,7 @@ pub(crate) fn coerce(values: Vec<CellValue>, t: DataType) -> Result<(Vec<CellVal
     } else {
         t
     };
-    if matches!(t, DataType::Variant | DataType::Binary | DataType::Unknown) {
+    if !is_storable(t) {
         return Err(format!(
             "values of mixed or unsupported types ({}) cannot be stored",
             t.as_tmsl().unwrap_or("unknown")
@@ -2339,10 +2464,46 @@ pub(crate) fn coerce(values: Vec<CellValue>, t: DataType) -> Result<(Vec<CellVal
 
 /// [`coerce`] of a coded column: its distinct values are in the order the rows first have them, so
 /// the first one that does not fit is the first row's.
-fn coerce_coded(values: &CodedColumn, t: DataType) -> Result<CodedColumn, String> {
+fn coerce_coded(values: CodedColumn, t: DataType) -> Result<CodedColumn, String> {
+    if is_of(&values, t) {
+        return Ok(values);
+    }
+    coerce_typed(&values, t).map(|(values, _)| values)
+}
+
+/// Whether [`coerce_typed`] would give `values` as they are, told without making a list of them: that of a column of
+/// numbers nearly all different, copied three times, takes a gigabyte for ten million rows.
+fn is_of(values: &CodedColumn, t: DataType) -> bool {
+    use bicraft_vertipaq::CellRef;
+    // (all are whole: it may be a column of whole numbers)
+    let mut fraction = false;
+    let own = values.values().all(|v| match (t, v) {
+        (_, CellRef::Null)
+        | (DataType::Int64, CellRef::Int(_))
+        | (DataType::Double, CellRef::Real(_))
+        | (DataType::Decimal, CellRef::Decimal(_))
+        | (DataType::DateTime, CellRef::DateTime(_))
+        | (DataType::Boolean, CellRef::Bool(_)) => true,
+        (DataType::Unknown, CellRef::Real(x)) => {
+            fraction |= x.fract() != 0.0;
+            true
+        }
+        _ => false,
+    });
+    own && (t != DataType::Unknown || fraction)
+}
+
+/// [`coerce_coded`], with the type of the values.
+pub(crate) fn coerce_typed(values: &CodedColumn, t: DataType) -> Result<(CodedColumn, DataType), String> {
+    let t = match t {
+        DataType::Unknown => infer_type(values.distinct()),
+        t => t,
+    };
+    // (converted beside themselves, then numbered again)
+    bicraft_mem::fits_in_fact(values.heap_bytes().saturating_mul(2))
+        .map_err(|e| format!("its values do not fit in memory: {e}"))?;
     let mut failed = None;
     let out = values.map_distinct(|d| {
-        let t = if t == DataType::Unknown { infer_type(d) } else { t };
         d.iter()
             .enumerate()
             .map(|(code, v)| match coerce(vec![v.clone()], t) {
@@ -2359,7 +2520,7 @@ fn coerce_coded(values: &CodedColumn, t: DataType) -> Result<CodedColumn, String
         // (`coerce` was given one row)
         Some((Some(row), e)) => Err(e.replacen("row 1:", &format!("row {}:", row.saturating_add(1)), 1)),
         Some((None, e)) => Err(e),
-        None => out.map_err(|e| e.to_string()),
+        None => Ok((out.map_err(|e| e.to_string())?, t)),
     }
 }
 
@@ -2385,6 +2546,28 @@ fn parse_type(name: &str) -> Result<DataType, String> {
     Ok(t)
 }
 
+/// The data of a `table.import` / `table.set_data` call.
+struct Imported {
+    data: TableData,
+    rows: usize,
+    partition: Partition,
+    remarks: Vec<String>,
+    /// Per column of a calculated table, the model column it comes from (`Table[Column]`).
+    sources: Vec<Option<String>>,
+}
+
+impl Imported {
+    fn query(data: TableData, rows: usize, partition: Partition, remarks: Vec<String>) -> Self {
+        Self {
+            data,
+            rows,
+            partition,
+            remarks,
+            sources: Vec::new(),
+        }
+    }
+}
+
 /// The data a `table.import` / `table.set_data` call describes, and the partition that holds it.
 /// An `m` query runs in bicraft's Power Query evaluator with the model's culture and shared
 /// queries, reading files only under `ld.root`, with `ld`'s connectors and privacy levels.
@@ -2395,7 +2578,8 @@ fn import_source(
     ld: Load<'_>,
     stored: Option<&[u8]>,
     csv_file: Option<&Path>,
-) -> Result<(TableData, usize, Partition, Vec<String>), String> {
+    reading: &mut Option<Reading>,
+) -> Result<Imported, String> {
     let Load {
         root,
         connectors,
@@ -2467,18 +2651,31 @@ fn import_source(
             // The literal's column types (`date` for date-only columns) come with it.
             let rows = back.row_count();
             let remarks = doubts.iter().map(bicraft_data::Doubt::message).collect();
-            Ok((back, rows, partition("m", m), remarks))
+            Ok(Imported::query(back, rows, partition("m", m), remarks))
         }
         "m" => {
             let m = str_param(p, "m")?.to_string();
             let mut opts = crate::datasrc::source_options(Some(model), &privacy, table, &m, root, limits);
+            let mut remarks = Vec::new();
             let loaded = if connectors.is_empty() {
-                // The rows are only counted (the save loads them again): a CSV file on the fast
-                // path is read region by region and never held whole.
-                let mut ignore = |_: Chunk| -> Result<(), bicraft_data::Error> { Ok(()) };
-                bicraft_data::m::load_m_chunks(&m, &opts, &mut ignore).and_then(|r| match r {
+                // The rows are counted, and kept for the first question when they may be (the save loads
+                // them again): a CSV file on the fast path is read region by region.
+                let trace = reading.as_ref().map(|r| r.trace.clone()).unwrap_or_default();
+                opts.trace = Some(trace.clone());
+                opts.later = true;
+                let mut sink = |chunk: Chunk| -> Result<(), bicraft_data::Error> {
+                    if let Some(reading) = reading.as_mut() {
+                        reading.take(chunk);
+                    }
+                    Ok(())
+                };
+                let read = bicraft_data::m::load_m_chunks(&m, &opts, &mut sink);
+                remarks.extend(crate::refresh_cache::rounded_remark(table, &trace));
+                read.and_then(|r| match r {
                     bicraft_data::m::Chunked::Streamed { columns, rows } => Ok((columns, rows)),
                     bicraft_data::m::Chunked::Whole(data) => {
+                        // (evaluated whole: what came before is void)
+                        *reading = None;
                         let rows = data.row_count();
                         Ok((data.into_table()?, rows))
                     }
@@ -2495,12 +2692,12 @@ fn import_source(
                 })
             }
             .map_err(|e| format!("m: {}", crate::datasrc::describe(&e, root)))?;
-            Ok((loaded.0, loaded.1, partition("m", m), Vec::new()))
+            Ok(Imported::query(loaded.0, loaded.1, partition("m", m), remarks))
         }
         _ => {
             let dax = str_param(p, "dax")?.to_string();
-            let data = match bicraft_data::dax::load_dax(&dax, &limits) {
-                Ok(data) => data,
+            let (data, sources) = match bicraft_data::dax::load_dax(&dax, &limits) {
+                Ok(data) => (data, Vec::new()),
                 // Beyond literal tables: the DAX evaluator over the model and its data.
                 Err(bicraft_data::Error::UnsupportedSource(_)) => {
                     eval_dax_table(stored, model, &dax, root).map_err(|e| format!("dax: {e}"))?
@@ -2508,20 +2705,24 @@ fn import_source(
                 Err(e) => return Err(format!("dax: {e}")),
             };
             let rows = data.row_count();
-            Ok((data, rows, partition("calculated", dax), Vec::new()))
+            Ok(Imported {
+                sources,
+                ..Imported::query(data, rows, partition("calculated", dax), Vec::new())
+            })
         }
     }
 }
 
 /// A calculated table expression evaluated by the DAX evaluator in an empty filter context,
 /// over `stored` (the open file's data) and the tables bicraft can load (M queries, literal
-/// tables); column types come from lineage, else from the values.
+/// tables); column types come from lineage, else from the values. Beside each column, the model column it
+/// comes from (`Table[Column]`), when it has one.
 fn eval_dax_table(
     stored: Option<&[u8]>,
     model: &SemanticModel,
     dax: &str,
     root: Option<&Path>,
-) -> Result<TableData, String> {
+) -> Result<(TableData, Vec<Option<String>>), String> {
     let mut ev = StructEval::new(stored, model.clone(), MAX_ROWS);
     ev.set_data_root(root.map(Path::to_path_buf));
     let result = ev.table(dax)?;
@@ -2535,7 +2736,8 @@ fn eval_dax_table(
             values: crate::datasrc::stored_values(model, false, &values),
         });
     }
-    TableData::new(columns).map_err(|e| e.to_string())
+    let data = TableData::new(columns).map_err(|e| e.to_string())?;
+    Ok((data, result.sources))
 }
 
 /// Declares the columns of the calculated table `name` from its expression evaluated now, as a
@@ -2608,7 +2810,17 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
     let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
     let allow_list = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
     let (connectors, _) = crate::refresh::connectors(s, &allow_list, false)?;
-    let (data, row_count, partition, mut warnings) = {
+    let mut reading = s
+        .server
+        .is_none()
+        .then(|| Reading::new(&s.read_rows, s.preview.memory_pool()));
+    let Imported {
+        data,
+        rows: row_count,
+        partition,
+        remarks: mut warnings,
+        sources,
+    } = {
         // The open file's data, for a DAX expression over the model.
         let backup = if p.get("dax").is_some_and(|v| !v.is_null()) {
             crate::preview::stored_backup(s)
@@ -2632,6 +2844,7 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
             },
             backup.as_deref(),
             csv_file.as_deref(),
+            &mut reading,
         )?
     };
     if data.columns().is_empty() && data.left_out().is_empty() {
@@ -2641,6 +2854,11 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
         );
     }
     let calculated = partition.source_type == "calculated";
+    // as the engine writes it: a calculated table's column that comes from another one names it
+    let source = |i: usize, name: &str| {
+        let from = sources.get(i).cloned().flatten();
+        from.unwrap_or_else(|| format!("[{name}]"))
+    };
     let mut m = model(s)?.clone();
     let existing = m.tables.iter().position(|t| t.name.eq_ignore_ascii_case(&name));
     let left_out = data.left_out().to_vec();
@@ -2677,7 +2895,7 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
                 }
                 col.name.clone_from(&c.name);
                 if calculated {
-                    col.source_column = Some(format!("[{}]", c.name));
+                    col.source_column = Some(source(ci, &c.name));
                     col.extra.insert("type".into(), json!("calculatedTableColumn"));
                 } else {
                     col.source_column = Some(c.name.clone());
@@ -2728,8 +2946,11 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
                 ..Default::default()
             };
             for (ci, c) in data.columns().iter().enumerate() {
-                t.columns
-                    .push(new_column(&c.name, c.data_type, calculated, data.date_kind(ci)));
+                let mut col = new_column(&c.name, c.data_type, calculated, data.date_kind(ci));
+                if calculated {
+                    col.source_column = Some(source(ci, &c.name));
+                }
+                t.columns.push(col);
             }
             crate::desktop_defaults::new_table(&mut t);
             m.tables.push(t);
@@ -2749,6 +2970,12 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
     s.dirty = true;
     if given_root.is_some() {
         s.data_root.clone_from(&root);
+    }
+    if let Some(read) = reading.filter(|_| !calculated)
+        && let Some(m) = &s.model
+        && let Some(t) = model_table(m, &name)
+    {
+        warnings.extend(s.read_rows.keep(read, (m, t), &s.privacy, s.data_root.as_deref()));
     }
     Ok(json!({
         "table": name,

@@ -42,6 +42,13 @@ Nothing below L6 depends on the engine, and nothing below L5 uses an async runti
 - **Input files are hostile.** No `unsafe`, no panicking calls outside tests, checked arithmetic,
   capped allocations, bounded recursion; every command runs under a panic guard and the readers
   are fuzzed ([fuzzing.md](fuzzing.md)).
+- **A thread's handle is joined, or never held.** Dropping a `JoinHandle` detaches the thread, and in the
+  GNU C library before 2.43 (Ubuntu 24.04 has 2.39) that call may read the thread's record after it ended:
+  a segmentation fault ([glibc bug 19951](https://sourceware.org/bugzilla/show_bug.cgi?id=19951),
+  [G941](history/gaps-done.md#g941-a-crash-in-pthread_detach-on-linux-from-the-thread-that-evaluates-power-query-2026-12-28-closed-2026-12-28)).
+  A thread nobody waits for is started with `bicraft_env::threads::let_go`, or `let_go_in` for one of a scope,
+  whose threads end after their handle was dropped. A list of handles is emptied with `join_ended`, not
+  with `is_finished` alone: a finished thread may still be ending.
 
 ## Code map
 

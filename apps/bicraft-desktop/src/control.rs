@@ -166,9 +166,9 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
                 }
                 let _ = stream.set_nodelay(true);
                 let s = Arc::clone(shared);
-                let _ = thread::Builder::new()
-                    .name("bicraft-control-conn".into())
-                    .spawn(move || {
+                let _ = bicraft_env::threads::let_go(
+                    thread::Builder::new().name("bicraft-control-conn".into()),
+                    move || {
                         let Some(_slot) = Slot::acquire(&s.open, s.limits.connections) else {
                             let mut stream = stream;
                             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
@@ -185,7 +185,8 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
                             return;
                         };
                         serve(stream, &s);
-                    });
+                    },
+                );
             }
             Err(_) => thread::sleep(bicraft_http::ACCEPT_POLL),
         }

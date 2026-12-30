@@ -75,7 +75,7 @@ impl Fusion {
             .keys
             .iter()
             .filter_map(|(_, l)| l.map.as_ref())
-            .map(Vec::len)
+            .map(|m| m.len())
             .sum();
         pairs.saturating_mul(24).saturating_add(maps.saturating_mul(4))
     }
@@ -209,7 +209,7 @@ impl Engine<'_, '_> {
                 *g,
                 Arc::new(Lut {
                     col: from,
-                    map: Some(number),
+                    map: Some(number.into()),
                     ids: None,
                     card,
                     fp: h.finish() | 1,

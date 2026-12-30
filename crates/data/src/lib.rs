@@ -58,7 +58,7 @@ mod zone;
 
 pub use bicraft_model::DataType;
 pub use bicraft_vertipaq::CellValue;
-pub use chunk::{Chunk, ChunkColumn, Values, conform_chunk};
+pub use chunk::{Chunk, ChunkColumn, Indexed, Values, conform_chunk};
 pub use textforms::{Doubt, DoubtKind};
 pub use value::{Culture, DateOrder, misfit};
 pub use zone::{LocalZone, OffsetFn};
@@ -283,6 +283,9 @@ pub struct SourceOptions {
     /// (docs/formats/data-sources.md, *Steps by blocks*): the same tables, slower. For the tests
     /// and benchmarks that compare the two; no command sets it.
     pub by_rows: bool,
+    /// The columns may never be read: a chunked load gives them in as few bytes as their values need
+    /// ([`Values::Kept`]) where the thread that read them can. Off (the default) for what reads every column.
+    pub later: bool,
 }
 
 /// One typed column.
