@@ -14,6 +14,9 @@ pub fn of(id: &str, l: Lang) -> Option<&'static str> {
 /// (command id, English, French).
 #[rustfmt::skip]
 const TIPS: &[(&str, &str, &str)] = &[
+    ("macro.record", "Note what you do from now on, to play it again on this report or another", "Noter ce que vous faites maintenant, pour le rejouer sur ce rapport ou un autre"),
+    ("macro.stop", "End the recording and see its steps", "Terminer l'enregistrement et voir ses étapes"),
+    ("macro.list", "Play, change and keep recorded steps", "Exécuter, modifier et garder des étapes enregistrées"),
     ("file.open", "Open a report, a project or a model", "Ouvrir un rapport, un projet ou un modèle"),
     ("file.inspect", "Show what the open file contains", "Afficher le contenu du fichier ouvert"),
     ("file.take_changes", "Bring in what another program changed in the file, beside your unsaved changes", "Intégrer ce qu'un autre programme a modifié dans le fichier, à côté de vos modifications non enregistrées"),

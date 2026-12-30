@@ -10,7 +10,7 @@ import { paneText } from "./spec";
 import { Look, color as colorOf, lookOf } from "./runtime/style";
 import { colorsOf, layout, legendAt, legendTitleText } from "./dumbbell";
 import { BVisual, Def, axisCard, outlineCard, plotCard, rowTooltip, titlePane } from "./host";
-import { card, color, colorRule, dropdown, group, textInput, toggle } from "./runtime/formatting";
+import { alignment, card, color, colorRule, dropdown, group, textInput, toggle } from "./runtime/formatting";
 import { word } from "./runtime/strings";
 
 const DEF: Def = {
@@ -63,6 +63,7 @@ const DEF: Def = {
                         { value: "Left", displayName: word(locale, "Left") },
                         { value: "Right", displayName: word(locale, "Right") },
                     ]),
+                    alignment(locale, o && o.legend ? o.legend.align : "", "start"),
                     toggle("legend", "showTitle", word(locale, "Title"), optFlag(o, "legend", "showTitle", false)),
                     textInput("legend", "titleText", word(locale, "Title text"), legendTitleText(o)),
                 ]),

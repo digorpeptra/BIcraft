@@ -16,6 +16,8 @@ mod embed;
 mod held;
 #[path = "http_viewer/kept.rs"]
 mod kept;
+#[path = "http_viewer/language.rs"]
+mod language;
 #[path = "http_viewer/rights.rs"]
 mod rights;
 #[path = "http_viewer/signed_out.rs"]

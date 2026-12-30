@@ -628,6 +628,8 @@ pub(super) enum Node {
     First(Vec<Node>),
     Caught(Box<Node>, Box<Node>),
     Fails(Box<Node>),
+    /// `ISBLANK`, which asks for no value.
+    Blank(Box<Node>),
     /// The value of a measure, whose name an error may tell.
     Named(Arc<str>, Box<Node>),
 }
@@ -660,7 +662,7 @@ impl Node {
             Node::Cmp(_, _, two) | Node::Both(_, two) => two.iter_mut().collect(),
             Node::If(all) => all.iter_mut().collect(),
             Node::Caught(a, b) => vec![a, b],
-            Node::Fails(a) | Node::Named(_, a) => vec![a],
+            Node::Fails(a) | Node::Blank(a) | Node::Named(_, a) => vec![a],
         }
     }
 
@@ -720,7 +722,7 @@ impl Node {
                 a.read(most);
                 b.read(most);
             }
-            Node::Fails(a) | Node::Named(_, a) => a.read(most),
+            Node::Fails(a) | Node::Blank(a) | Node::Named(_, a) => a.read(most),
         }
     }
 }
@@ -763,7 +765,7 @@ impl Node {
             Node::Cmp(_, _, two) | Node::Both(_, two) => all(two.as_slice()),
             Node::If(three) => all(three.as_slice()),
             Node::Caught(a, b) => a.starts(k) && b.starts(k),
-            Node::Fails(a) | Node::Named(_, a) => a.starts(k),
+            Node::Fails(a) | Node::Blank(a) | Node::Named(_, a) => a.starts(k),
         }
     }
 }
@@ -1197,6 +1199,18 @@ impl<'t> Block<'t> {
             }
             Node::Fun(f, args) => {
                 let args: Vec<Rc<Cells<'t>>> = args.iter().map(|n| self.cells(n, asked, names)).collect();
+                // (of truths alone there are two values)
+                if let ([one], None) = (args.as_slice(), asked)
+                    && let Some(truths) = one.truths()
+                {
+                    let of = |b: bool| f(&Args::of(&[Ok(Cow::Owned(V::Bool(b)))]));
+                    if let (Ok(V::Bool(no)), Ok(V::Bool(yes))) = (of(false), of(true)) {
+                        out.of = Some(Of::Flags(
+                            truths.iter().map(|b| if *b { yes } else { no }).collect(),
+                        ));
+                        return out.done();
+                    }
+                }
                 let mut given: Vec<Result<Cow<'_, V>, Wrong>> = Vec::with_capacity(args.len());
                 let mut met = Met::of(&args);
                 self.each(asked, |p| {
@@ -1312,6 +1326,21 @@ impl<'t> Block<'t> {
                     _ => left.push(p as u32),
                 });
                 self.into(b, &left, names, &mut out);
+            }
+            Node::Blank(a) => {
+                if let (Node::Leaf(k), None) = (a.as_ref(), asked)
+                    && let Some(leaf) = self.leaves.get(*k)
+                    && let (Source::Texts(d), None, None, None) = (&leaf.of, &leaf.at, &leaf.by, &leaf.err)
+                {
+                    let blank = |p: usize| d.values.is_blank(self.from.saturating_add(p));
+                    out.of = Some(Of::Flags((0..self.n).map(blank).collect()));
+                    return out.done();
+                }
+                let a = self.cells(a, asked, names);
+                self.each(asked, |p| match a.mark(p) {
+                    0 => out.flag(p, a.get(p).is_blank()),
+                    e => out.fail(p, e),
+                });
             }
             Node::Fails(a) => {
                 let a = self.cells(a, asked, names);

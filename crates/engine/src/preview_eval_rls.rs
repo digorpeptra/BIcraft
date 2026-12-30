@@ -101,21 +101,13 @@ struct SecRel {
 /// filters, while `VALUES`, `ALL` and the table list no blank row).
 pub(in crate::preview) type Secured = (HashMap<String, RowSet>, HashMap<String, bool>, HashSet<String>);
 
-/// The rows the roles keep and the blank rows the tables show ([`Secured`]). A table no role
-/// restricts shows its blank row as the stored data has it (keys of hidden rows count, Desktop
-/// 2.160: a role on the facts leaves a dimension's blank row); a restricted one when some role
-/// keeps it and the stored data has it.
-pub(in crate::preview) fn secured_rows(ctx: &mut Ctx<'_>, roles: &[&Role]) -> Result<Secured, String> {
-    let model = ctx.model;
-    let mut eng = Engine::new(ctx);
-    let start = Instant::now();
-    // (one budget for the filters together, `MAX_TOTAL`)
-    eng.start = start;
-    eng.max_time = MAX_TOTAL;
-    eng.max_work = u64::MAX;
-    let tables = eng.tabs.len();
+#[path = "preview_eval_rls_source.rs"]
+pub(in crate::preview) mod source;
+
+/// The relationships that carry a security filter.
+fn security_rels(eng: &Engine<'_, '_>) -> Vec<SecRel> {
     let mut rels = Vec::new();
-    for r in model.relationships.iter().filter(|r| r.is_active) {
+    for r in eng.model.relationships.iter().filter(|r| r.is_active) {
         let behavior = r
             .extra
             .get("securityFilteringBehavior")
@@ -150,6 +142,37 @@ pub(in crate::preview) fn secured_rows(ctx: &mut Ctx<'_>, roles: &[&Role]) -> Re
             });
         }
     }
+    rels
+}
+
+/// `m`, of the rows of a table, without those from `own` on, which are keys of rows no role keeps
+/// ([`source::Cuts::own`]).
+fn own_rows(m: &mut [bool], own: Option<usize>) {
+    if let Some(m) = own.and_then(|n| m.get_mut(n..)) {
+        m.fill(false);
+    }
+}
+
+/// The rows the roles keep and the blank rows the tables show ([`Secured`]). A table no role
+/// restricts shows its blank row as the stored data has it (keys of hidden rows count, Desktop
+/// 2.160: a role on the facts leaves a dimension's blank row); a restricted one when some role
+/// keeps it and the stored data has it.
+///
+/// `own`: how many rows of a table are its own, where others stand after them ([`source::Cuts::own`]).
+pub(in crate::preview) fn secured_rows(
+    ctx: &mut Ctx<'_>,
+    roles: &[&Role],
+    own: &HashMap<String, usize>,
+) -> Result<Secured, String> {
+    let mut eng = Engine::new(ctx);
+    let start = Instant::now();
+    // (one budget for the filters together, `MAX_TOTAL`)
+    eng.start = start;
+    eng.max_time = MAX_TOTAL;
+    eng.max_work = u64::MAX;
+    let tables = eng.tabs.len();
+    let ends: Vec<Option<usize>> = eng.tabs.iter().map(|t| own.get(&t.lower).copied()).collect();
+    let rels = security_rels(&eng);
     // per table: what the roles keep so far (`None`: no role restricted it yet)
     let mut union: Vec<Option<Vec<bool>>> = vec![None; tables];
     // tables some role leaves unrestricted (they keep every row)
@@ -183,8 +206,9 @@ pub(in crate::preview) fn secured_rows(ctx: &mut Ctx<'_>, roles: &[&Role]) -> Re
                         role.name, tp.table
                     )
                 })?;
-                let (m, blank) = row_filter(&mut eng, t, text, start)
+                let (mut m, blank) = row_filter(&mut eng, t, text, start)
                     .map_err(|e| format!("role `{}`, table `{}`: {e}", role.name, tp.table))?;
+                own_rows(&mut m, ends.get(t).copied().flatten());
                 // each table's filter spreads through the relationships on its own, never back
                 // into its table (Desktop 2.160: a one-to-one partner that keeps no row does not
                 // take the filtered table's unmatched rows away); the spreads intersect
@@ -194,7 +218,7 @@ pub(in crate::preview) fn secured_rows(ctx: &mut Ctx<'_>, roles: &[&Role]) -> Re
                     *slot = Some(m);
                 }
                 own_blanks.narrow(t, blank, blank);
-                propagate(&mut eng, &rels, &mut own, &mut own_blanks, t, start)?;
+                propagate(&mut eng, &rels, &mut own, &mut own_blanks, t, start, &ends)?;
                 for (u, m) in own.into_iter().enumerate() {
                     if let Some(m) = m {
                         and_into(&mut masks, u, m);
@@ -292,8 +316,14 @@ fn row_filter(
     }
     let expr = expr.ok_or("the filter does not parse")?;
     let out = kept_rows(eng, t, &expr, start)?;
-    if let Some(blank) = eng.blank_row_by_plan(t, &expr) {
-        return Ok((out, blank.and_then(|v| truth(&v)).unwrap_or(false)));
+    let blank = blank_kept(eng, t, &expr).unwrap_or(false);
+    Ok((out, blank))
+}
+
+/// Whether the filter `expr` keeps the virtual blank row of table `t`; `None`: it fails on it.
+fn blank_kept(eng: &mut Engine<'_, '_>, t: TabId, expr: &Expr) -> Option<bool> {
+    if let Some(blank) = eng.blank_row_by_plan(t, expr) {
+        return blank.and_then(|v| truth(&v)).ok();
     }
     let fc = FCtx::default();
     let env = Env::new();
@@ -309,12 +339,7 @@ fn row_filter(
         depth: 0,
         mdepth: 0,
     };
-    let blank = eng
-        .scalar(&expr, &scope)
-        .ok()
-        .and_then(|v| truth(&v).ok())
-        .unwrap_or(false);
-    Ok((out, blank))
+    eng.scalar(expr, &scope).ok().and_then(|v| truth(&v).ok())
 }
 
 /// Why a filter stopped, when it did for want of time or because its caller left.
@@ -772,6 +797,7 @@ fn propagate(
     blanks: &mut Blanks,
     origin: usize,
     start: Instant,
+    ends: &[Option<usize>],
 ) -> Result<(), String> {
     // per table, how often what it keeps changed; per relationship and way, that of the table it
     // was last crossed from (crossed again from the same rows it narrows nothing), what it changed there itself left out:
@@ -811,7 +837,8 @@ fn propagate(
                     continue;
                 }
                 *last = now;
-                let (m, shown, reach) = cross(eng, masks, blanks, r, down)?;
+                let (mut m, shown, reach) = cross(eng, masks, blanks, r, down)?;
+                own_rows(&mut m, ends.get(dst).copied().flatten());
                 if narrow(masks, dst, m) | blanks.narrow(dst, shown, reach) {
                     changed = true;
                     *other = other.saturating_add(1);

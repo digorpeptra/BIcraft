@@ -16,7 +16,7 @@ built the same way, have their own note ([waterfall-gauge.md](waterfall-gauge.md
 |---|---|---|---|---|---|
 | display name | BIcraft Org Chart | BIcraft Venn | BIcraft Marimekko | BIcraft Calendar Heatmap | BIcraft Sankey |
 | guid (visual type) | `bicraftOrgChart3C8E1A6F2D4B9E7A5C1F0D2B` | `bicraftVenn9A2E4C6B8D1F3A5E7C9B0D2F` | `bicraftMarimekko5D7F9B1E3A6C8E0B2D4F6A` | `bicraftCalendarHeatmap1E3B5D7F9A2C4E6B8D0F` | `bicraftSankey7B3D5F1A9C2E4B6D8F0A1C3E` |
-| version | 1.4.14.0 (1.4.14.0, org chart and Sankey: a value the two columns spell in two ways is one node (G420), 2026-12-28; Venn 1.4.13.0; 1.4.13.0, how it gives way in a small place (G1016), 2026-12-28; Marimekko 1.3.21.0, calendar 1.3.19.0; 1.4.12.0, 2026-12-28, a border on the nodes, G151; 1.4.11.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.4.10.0, 2026-12-23, a tree larger than the visual is moved, small subtrees spread evenly, G109; Venn, Marimekko, calendar and Sankey: legend titles and sides, G151; 1.4.8.0, G311 seven languages, G312 marks in high contrast; each value's own dynamic format string (G345), 2026-12-23; 1.4.9.0, only the shared code it bundles (G315); wide Japanese and Chinese characters (G311), 2026-12-23; 1.4.8.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.4.7.0, the shared runtime's high contrast and selection, 2026-12-23; 1.4.6.0, the reading direction (G274), 2026-12-23; 1.4.5.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.4.4.0, 2026-12-03, the connector line colour and width and the expand button's colours in the format pane, G151; 1.4.3.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.4.2.0, 2026-12-02, French marks in its values and in numeric ids, "French marks" below; 1.4.1.0, 2026-12-02, only the runtime it bundles, whose tooltips write a date field in its format; 1.4.0.0 images, 2026-12-02) | 1.4.11.0 (1.4.11.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.4.10.0, the legend's title and sides (G151), 2026-12-23; 1.4.9.0, wide Japanese and Chinese characters (G311), 2026-12-23; 1.4.7.0, the shared runtime's high contrast and selection, 2026-12-23; 1.4.6.0, the reading direction (G274), 2026-12-23; 1.4.5.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.4.4.0, 2026-12-03, the combination matrix's bar and empty dot colours in the format pane, G151; 1.4.3.0 only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.4.2.0 French marks in its counts; 1.4.1.0 as the org chart; 1.4.0.0 the combination matrix of five sets or more, 2026-12-02; 1.3.7.0 four sets, 2026-12-01) | 1.3.19.0 (1.3.19.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.3.18.0, the legend's title and sides (G151), 2026-12-23; 1.3.17.0, wide Japanese and Chinese characters (G311), 2026-12-23; 1.3.15.0, the axis titles (G151) and the shared runtime's high contrast and selection, 2026-12-23; 1.3.14.0, the reading direction (G274), 2026-12-23; 1.3.13.0, a default segment colour and segment colours from a measure (fx, G151), 2026-12-03; 1.3.12.0, the Tooltips well (G151), 2026-12-03; 1.3.11.0, 2026-12-03, the gridlines, axis line, plot area and segment outline in the format pane, G151; 1.3.10.0 only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.3.9.0 French marks in its shares and percent axes, `25 %`; 1.3.8.0 as the org chart) | 1.3.17.0 (1.3.17.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.3.16.0, the legend's title and sides (G151), 2026-12-23; 1.3.15.0, wide Japanese and Chinese characters (G311), 2026-12-23; 1.3.13.0, the legend above the days and the days' values (G151) and the shared runtime's high contrast and selection, 2026-12-23; 1.3.12.0, the reading direction (G274), 2026-12-23; 1.3.11.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.3.10.0, 2026-12-03, the colour of the line between months in the format pane, G151; 1.3.9.0 only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.3.8.0 French marks in its legend's values; 1.3.7.0 as the org chart; 1.3.6.0 week ranges and fiscal years, 2026-12-01) | 1.4.11.0 (1.4.11.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.4.10.0, the legend's title and sides (G151), 2026-12-23; 1.4.9.0, wide Japanese and Chinese characters (G311), 2026-12-23; 1.4.7.0, the shared runtime's high contrast and selection, 2026-12-23; 1.4.6.0, the reading direction (G274), 2026-12-23; 1.4.5.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.4.4.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.4.3.0, 2026-12-02, only the shared code it bundles, whose numeric node names take French marks; 1.4.2.0, 2026-12-02, a node swatch selector of one identity and the runtime as the org chart, "The 2026-12-02 changes in Desktop"; 1.4.1.0 a colour per node, 2026-12-02; 1.4.0.0 steps, multi-level paths, 2026-12-02; 1.3.9.0 and before: each raised again on 2026-12-02 for the text cards, G119, [bicraft-visuals-format-gaps.md](bicraft-visuals-format-gaps.md) "Added on 2026-12-02"; each raised on 2026-11-25 for the runtime's text settings it bundles, G119, nothing it draws changed; the Sankey's 1.3.7.0, 2026-11-26, places its labels beside the plot, below; each raised again on 2026-11-27 for the runtime's number formatting, which reads commas right after the last decimal placeholder as scaling commas) |
+| version | 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.4.14.0 (1.4.14.0, org chart and Sankey: a value the two columns spell in two ways is one node (G420), 2026-12-28; Venn 1.4.13.0; 1.4.13.0, how it gives way in a small place (G1016), 2026-12-28; Marimekko 1.3.21.0, calendar 1.3.19.0; 1.4.12.0, 2026-12-28, a border on the nodes, G151; 1.4.11.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.4.10.0, 2026-12-23, a tree larger than the visual is moved, small subtrees spread evenly, G109; Venn, Marimekko, calendar and Sankey: legend titles and sides, G151; 1.4.8.0, G311 seven languages, G312 marks in high contrast; each value's own dynamic format string (G345), 2026-12-23; 1.4.9.0, only the shared code it bundles (G315); wide Japanese and Chinese characters (G311), 2026-12-23; 1.4.8.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.4.7.0, the shared runtime's high contrast and selection, 2026-12-23; 1.4.6.0, the reading direction (G274), 2026-12-23; 1.4.5.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.4.4.0, 2026-12-03, the connector line colour and width and the expand button's colours in the format pane, G151; 1.4.3.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.4.2.0, 2026-12-02, French marks in its values and in numeric ids, "French marks" below; 1.4.1.0, 2026-12-02, only the runtime it bundles, whose tooltips write a date field in its format; 1.4.0.0 images, 2026-12-02) | 1.4.11.0 (1.4.11.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.4.10.0, the legend's title and sides (G151), 2026-12-23; 1.4.9.0, wide Japanese and Chinese characters (G311), 2026-12-23; 1.4.7.0, the shared runtime's high contrast and selection, 2026-12-23; 1.4.6.0, the reading direction (G274), 2026-12-23; 1.4.5.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.4.4.0, 2026-12-03, the combination matrix's bar and empty dot colours in the format pane, G151; 1.4.3.0 only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.4.2.0 French marks in its counts; 1.4.1.0 as the org chart; 1.4.0.0 the combination matrix of five sets or more, 2026-12-02; 1.3.7.0 four sets, 2026-12-01) | 1.3.19.0 (1.3.19.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.3.18.0, the legend's title and sides (G151), 2026-12-23; 1.3.17.0, wide Japanese and Chinese characters (G311), 2026-12-23; 1.3.15.0, the axis titles (G151) and the shared runtime's high contrast and selection, 2026-12-23; 1.3.14.0, the reading direction (G274), 2026-12-23; 1.3.13.0, a default segment colour and segment colours from a measure (fx, G151), 2026-12-03; 1.3.12.0, the Tooltips well (G151), 2026-12-03; 1.3.11.0, 2026-12-03, the gridlines, axis line, plot area and segment outline in the format pane, G151; 1.3.10.0 only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.3.9.0 French marks in its shares and percent axes, `25 %`; 1.3.8.0 as the org chart) | 1.3.17.0 (1.3.17.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.3.16.0, the legend's title and sides (G151), 2026-12-23; 1.3.15.0, wide Japanese and Chinese characters (G311), 2026-12-23; 1.3.13.0, the legend above the days and the days' values (G151) and the shared runtime's high contrast and selection, 2026-12-23; 1.3.12.0, the reading direction (G274), 2026-12-23; 1.3.11.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.3.10.0, 2026-12-03, the colour of the line between months in the format pane, G151; 1.3.9.0 only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.3.8.0 French marks in its legend's values; 1.3.7.0 as the org chart; 1.3.6.0 week ranges and fiscal years, 2026-12-01) | 1.4.11.0 (1.4.11.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.4.10.0, the legend's title and sides (G151), 2026-12-23; 1.4.9.0, wide Japanese and Chinese characters (G311), 2026-12-23; 1.4.7.0, the shared runtime's high contrast and selection, 2026-12-23; 1.4.6.0, the reading direction (G274), 2026-12-23; 1.4.5.0, only the shared helpers it bundles (G151: the Tooltips well's lines), 2026-12-03; 1.4.4.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.4.3.0, 2026-12-02, only the shared code it bundles, whose numeric node names take French marks; 1.4.2.0, 2026-12-02, a node swatch selector of one identity and the runtime as the org chart, "The 2026-12-02 changes in Desktop"; 1.4.1.0 a colour per node, 2026-12-02; 1.4.0.0 steps, multi-level paths, 2026-12-02; 1.3.9.0 and before: each raised again on 2026-12-02 for the text cards, G119, [bicraft-visuals-format-gaps.md](bicraft-visuals-format-gaps.md) "Added on 2026-12-02"; each raised on 2026-11-25 for the runtime's text settings it bundles, G119, nothing it draws changed; the Sankey's 1.3.7.0, 2026-11-26, places its labels beside the plot, below; each raised again on 2026-11-27 for the runtime's number formatting, which reads commas right after the last decimal placeholder as scaling commas) |
 | data roles (at most one field each) | `id`, `parent` (Grouping, required), `label` (Grouping), `value` (Measure), `image` (Grouping, since 1.4.0.0) | `item`, `set` (Grouping, required) | `category` (Grouping, required), `series` (Grouping), `value` (Measure, required), `tooltips` (Measure, up to 10 fields, since 1.3.12.0) | `date` (Grouping, required), `value` (Measure, required) | `source`, `destination` (Grouping, required), `weight` (Measure, required), `steps` (Grouping, up to four fields, since 1.4.0.0) |
 | data view | categorical: categories `id`, `parent`, `label`, `image` (top 30,000; 1,000 before 1.4.11.0), values `value` | categorical: categories `item`, `set` (top 30,000; 5,000 before 1.4.11.0) | categorical: categories `category`, `series` (top 30,000; 3,000 before 1.3.19.0), values `value` | categorical: category `date` (top 30,000; 4,000 before 1.3.17.0), values `value` | categorical: categories `source`, `destination`, `steps` (top 30,000; 3,000 before 1.4.11.0), values `weight` |
 | format objects | `nodes`: `fill`, `fontColor`, `fontSize`, `showValues`; `tree`: `levels`, `toggled`, `compact`, `leftToRight`, since 1.4.4.0 `buttonColor`, `buttonSign`; `links` (since 1.4.4.0): `color`, `width` | `sets`: `color1`–`color4` (`color4` since 1.3.6.0), `proportional`, `many` (since 1.4.0.0: enumeration `matrix`, `largest`), since 1.4.4.0 `comboColor`, `emptyDotColor`; `labels`: `show`, `fontSize` | `colors`: `series1`–`series20` (`series7` and up since 1.3.17.0); `labels`: `show`, `fontSize`; `legend`: `show`; `columns`: `sort`, `widthAxis`; since 1.3.11.0 `valueAxis`: `gridlineShow`, `gridlineColor`, `gridlineThickness`, `gridlineStyle`, `axisColor`; `plotArea`: `color`, `transparency`; `outline`: `show`, `color`, `width` | `colors`: `low`, `high`, `empty`, since 1.3.10.0 `monthEdge`; `legend`: `show`; `range`: `months`, `sundayFirst`, `weeks`, `fiscalStart` (both since 1.3.5.0) | `nodes`: `width`, `padding`; `colors` (since 1.3.4.0): `node1`–`node12`, and since 1.4.1.0 `sourceFill`, `destinationFill`, `step1Fill`–`step4Fill` (set with a row's identity as selector); `links`: `colorBy` (enumeration `source`, `destination`, `fixed`), `fill`, `opacity`; `labels`: `show`, `fontSize` |
@@ -56,6 +56,9 @@ draws what 1.3.2.0 drew. The next versions of the five (2026-11-25: org chart an
 Venn 1.3.3.0, calendar 1.3.2.0, Sankey 1.3.5.0) change only the package icon, darker and bolder
 (G111); they draw what the versions before drew. Version 1.3.7.0 of the Sankey (2026-11-26) moves
 its node labels off the ribbons ("Labels" under Sankey below).
+Version 2.0.0.0 of every visual of the pack (2026-12-30, G1212) draws plain by default, gives Bold its own
+drawing and the legends their place along a side ([visual-look.md](visual-look.md)); a report that holds an
+earlier version keeps that version's drawing.
 
 ## One input, two drawers
 
@@ -108,7 +111,7 @@ are estimated as `characters × size × 0.55`, a Japanese or Chinese character c
 tooltips, focus and high contrast change only attributes of the drawn elements, so BIcraft's
 renderer draws a visual unselected as Power BI draws it.
 
-Common layout: 8 px padding; legends are a row of 10 px swatches and 11 px names (cut with an
+Common layout: 8 px padding; legends are a row of 10 px swatches in their mark's shape (a line's 16 px long) and 11 px names (cut with an
 ellipsis at 140 px; a row whose names do not all fit shows them from the input's `legendFirst`, then
 "+7" for those out of view, and scrolls: `runtime/legend.ts`, `crates/render/src/legends.rs`); texts in `#333333` or `#555555`; BIcraft's
 eight palette colours with a text colour per colour of at least 4.5:1 contrast.
@@ -178,6 +181,13 @@ eight palette colours with a text colour per colour of at least 4.5:1 contrast.
   state for the session: nothing is written to the report. A file (`report.render`, PDF) shows the
   tree as it is on screen, like a table that scrolls; the live viewer's HTML page, which cannot
   redraw a moved tree, draws all of it (`RenderOptions::whole_trees`).
+- Direction (`tree.direction`, Tree direction, Sens de l'arbre: `auto`, `down`, `across`; since G1214): by default the tree grows down
+  unless names would be cut there, or the tree would be larger than the visual, and more of them are whole from left
+  to right without the tree being larger than the visual. `tree.leftToRight`, the switch before it, is still read
+  when no direction is set. A report that holds a version before 2.0.0.0 keeps its tree growing down.
+- Names: a box is 160 px wide at most, up to 220 px when a name needs it; a name too wide for its box is written
+  on two lines where the box is high enough (it grows for them, past 44 px), and only then shortened (since G1214). The
+  connectors are in a grey that reads at 3:1 (the text ink mixed 25 % with the surface; the axis colour in Minimal).
 - Left to right (`tree.leftToRight`, off by default, since 1.3.3.0): the same placement with the
   axes swapped. The slots run down (slot height `(h − 16) / units`) and the levels across (level
   width `(w − 16) / levels`); boxes `min(160, 0.75 × level)` × `min(44, 0.85 × slot)`, at the left
@@ -257,6 +267,10 @@ list in its view state, as the visual does where the host persists nothing.
 - Counts: each item counts once, in the region of exactly the drawn sets it belongs to; every
   region's count (also 0) is written at a fixed point of the region (12 px, `fontSize`).
 
+Since 2026-12-30 (G1219): a legend in a row leaves the sets the whole height when they can stand beside its names, moved
+right as far as that takes (at most to the margin); each count of three sets is at the point of its region farthest from every
+edge (1.10 r and 0.75 r from the middle, for the regions of one set and of two); the fills are lighter outside Minimal (0.28 × 0.8).
+
 In Power BI a circle is a data point (tooltip: the set and its items; selection by every row of the
 set, at most 5,000, which cross-filters the page: Power BI gives one identity per item and set
 row, seen in Desktop 2.159.1231.0 on 2026-11-24); a region's count is a focusable point with a tooltip naming the
@@ -287,6 +301,9 @@ region (`P ∩ Q (not R)`) and its count, not selectable.
 
 In Power BI a segment is a data point (tooltip: category, series, value, share of the category;
 selection by category and series).
+
+Since 2026-12-30 (G1216) a column's name that is wider than the column is written on two lines, broken between its
+words, in a visual at least 140 px high; the row under the columns is then one line higher.
 
 ### Calendar heatmap
 
@@ -321,20 +338,48 @@ The block above is the Minimal preset (the drawing before the look). Modern and 
 1.2.0.0) fill the visual instead:
 
 - A gutter left of the grid as wide as the year (name size) or the weekday names (tick size − 1)
-  plus 10 px; each year's header is tick size + 10 px high; years 12 px apart; the legend 30 px.
+  plus 10 px; each year's header is tick size + 10 px high; years 12 px apart; the legend 36 px (30 before 2.0.0.0).
 - Cells: width `min(available width / weeks, 48)`, height `min((available height / years −
   header) / 7, 48)`, then each kept to at most twice (width) or 1.6 times (height) the other;
   nothing is drawn below 3 px. Gap 3 px from 12 px, 2 px from 6 px, else 1 px; corners
-  `min((size − gap) × 0.3, 6)`. The grid is centred both ways, on the card.
+  `min((size − gap) × 0.3, 2)` (6 px at most before 2.0.0.0). The grid is centred both ways.
 - Header: the year right-aligned left of the grid at 600; month names (tick size) over the column
   of their first drawn day when four cells are as wide as the name. With cells of 8 px or more a
   1.5 px axis-colour line
   parts each month from the one before, along the gaps: straight when the month starts on the
   first row, else a step around the first week's earlier days.
 - Weekday names (tick size − 1) when cells are at least 9 px tall.
-- Legend (`show`): the minimum, five 12 px steps 15 px apart (3 px corners) and the maximum, under
-  the grid, right-aligned to it.
+- Legend (`show`): the minimum, five 12 px steps 15 px apart (2 px corners) and the maximum, under
+  the grid, right-aligned to it unless `legend.align` places it.
 - `low` defaults to `high` mixed 86 % with white, or with the surface on a dark background.
+- Bold, since 2.0.0.0: with neither colour set the scale runs through greys up to its middle, then to a
+  deep shade of the palette's first colour, so that the highest days stand out; the lines between months
+  are 3 px in the label ink.
+
+Since 2026-12-30 (G1219), in every preset:
+
+- **A year alone on several rows.** A whole year is cut into two, three or four rows of whole months where that makes a day at
+  least 1.5 times larger in area; the first row is headed by the year. A narrow and tall calendar keeps all its days that way.
+  Several years, and a range of months or weeks, keep a row each.
+- **Minimal follows the theme**: `high` is the theme's first colour and `low` its tint, as in Modern (without a theme, the
+  earlier blues); its legend is 12 px under the last days, right-aligned to them, no longer at the foot of the visual.
+- The legend has its place under a grid narrower than itself too.
+
+**The year as stripes** (`range.stripes`, layout key `stripes`, off by default, G1218, 2026-12-30; One stripe per day, Une
+rayure par jour; `crates/render/src/chart_pack/calendar_stripes.rs`, `stripes` in `calendar.ts`):
+
+- A band per year (the latest ten, or as many as get 24 px each) over the height there is, 8 px apart, headed at its left; a stroke
+  per day over the whole band, all of the same width; the months' names under the last band. `range.months`, `range.weeks` and
+  `range.fiscalStart` say which days, as for the cells.
+- Colours: unset, `low` is the first data colour 76 % towards white and `high` 35 % towards black; on a dark page towards the
+  surface and towards white, so the high values are the bright ones. Colours that are set are kept as they are.
+- A day without data has no stroke but a dash 2 px high at half the band (`colors.empty`, else the look's text colour). Where
+  there is one, the row of the legend says so (Day without data).
+- The legend is a strip of 24 pieces of 4 px with the lowest and the highest value at its ends (`legend.align` places it along
+  its side; the dash's words then stand past it), or the five steps at a side. Under Bold the scale is grey up to its middle, as the cells'.
+- High contrast: a stroke is as high as its value, from the foot of its band (`rise`, [visual-look.md](visual-look.md#high-contrast)).
+- Data labels are not drawn on strokes. A stroke is a data point as a cell is: the same tooltip (the exact day and value),
+  selection and keyboard.
 
 In Power BI a day with data is a data point (tooltip: the date and the day's value written with the
 field's format; selection by date).
@@ -437,6 +482,9 @@ Sankey visual's code, text or drawing was looked at.
   labels on the right of their nodes and the last column's on the left, over the ribbons. In each
   column the labels of the larger nodes are placed first and a label whose centre is closer than
   its size to one placed is left out (dense columns). The cycle note uses the tick size.
+- Since 2026-12-30 (G1216) a name too long for its room is written on two lines, broken between its words, before it is cut; when
+  that would run into a label of its column it goes back to one line. The halo has the height of the lines and the width of the
+  words, estimated letter by letter, with 3 px at each end and corners of 2 px (`crates/render/src/clear.rs`).
 - Dates: a node is told apart by its value; its drawn name (label and tooltip) is a date cell
   written with the format string of the column it was first seen in (`formats`, as above).
 
@@ -451,7 +499,7 @@ identity per row of the categories, as for the Venn diagram); both cross-filter 
 Added 2026-11-24 at the user's request: a scatter chart for many points, with the textbook
 additions (hexagonal binning, marginal distributions, least-squares fit, quadrants); no scatter
 visual's code, text or drawing was looked at. Display name BIcraft Scatter+, guid
-`bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F`, version 1.0.19.0 (1.0.19.0, how it gives way in a small place (G1016), 2026-12-28; 1.0.18.0, only the shared code it bundles (G151), 2026-12-28; 1.0.17.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.16.0, each value's own dynamic format string (G345), the legend's title and sides (G151), 2026-12-23; 1.0.15.0, G315, a legend that scrolls and says how many entries are out of view; numbers shortened in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.14.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.13.0, the shared runtime's high contrast and selection, 2026-12-23; 1.0.12.0, the reading direction (G274), 2026-12-23; 1.0.11.0, one marker colour and marker colours from a measure (fx, G151), 2026-12-03; 1.0.10.0, the Tooltips well (G151), 2026-12-03; 1.0.9.0, 2026-12-03, the gridlines, axis line, plot area, marker border, density, marginal, trend and quadrant colours in the format pane, G151, "Format panes against Power BI's own" below; 1.0.8.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.7.0, 2026-12-02, French marks in its axes, notes, quadrant shares and R², "French marks"; 1.0.6.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.5.0, 2026-12-02, the text cards, legend position and axis ranges, G119; 1.0.1.0 and 1.0.0.0 until
+`bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F`, version 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.0.19.0 (1.0.19.0, how it gives way in a small place (G1016), 2026-12-28; 1.0.18.0, only the shared code it bundles (G151), 2026-12-28; 1.0.17.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.16.0, each value's own dynamic format string (G345), the legend's title and sides (G151), 2026-12-23; 1.0.15.0, G315, a legend that scrolls and says how many entries are out of view; numbers shortened in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.14.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.13.0, the shared runtime's high contrast and selection, 2026-12-23; 1.0.12.0, the reading direction (G274), 2026-12-23; 1.0.11.0, one marker colour and marker colours from a measure (fx, G151), 2026-12-03; 1.0.10.0, the Tooltips well (G151), 2026-12-03; 1.0.9.0, 2026-12-03, the gridlines, axis line, plot area, marker border, density, marginal, trend and quadrant colours in the format pane, G151, "Format panes against Power BI's own" below; 1.0.8.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.7.0, 2026-12-02, French marks in its axes, notes, quadrant shares and R², "French marks"; 1.0.6.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.5.0, 2026-12-02, the text cards, legend position and axis ranges, G119; 1.0.1.0 and 1.0.0.0 until
 2026-11-25; 1.0.2.0 changes only its package icon, G111; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0,
 2026-11-27, only the runtime's scaling commas after the decimals).
 
@@ -510,6 +558,10 @@ visual's code, text or drawing was looked at. Display name BIcraft Scatter+, gui
   value, right of its point, or left when it would leave the plot. In Power BI a selection
   redraws the visual with the new labels; BIcraft's renderer draws its selection from the same
   input field `selected` (rows), empty in the snapshot today (docs/gaps.md).
+- **Words kept clear** (G1216, 2026-12-30): a quadrant's name stands in its corner, or at the nearest place of its quadrant,
+  along the edge and then line by line, where no point and no trend line is; in a full quadrant it stands on a plate. The R² text
+  takes the first of its places clear of the points and of its line too, then the first clear of the labels. In a density view the
+  legend's place holds the scale of the cells, five tones from one point to the fullest cell's, in place of groups that no cell shows.
 - Highlights: a point without a highlighted value is dimmed; a cell is dimmed when none of its
   points is highlighted.
 
@@ -518,13 +570,13 @@ visual's code, text or drawing was looked at. Display name BIcraft Scatter+, gui
 Added 2026-11-24 at the user's request: lines and areas with the additions report authors
 build by hand (bands, thresholds, forecast stretches, line-end names); no line visual's code,
 text or drawing was looked at. Display name BIcraft Line / Area+, guid
-`bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A`, version 1.0.20.0 (1.0.20.0, how it gives way in a small place (G1016), 2026-12-28; 1.0.19.0, only the shared code it bundles (G151), 2026-12-28; 1.0.18.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.17.0, each value's own dynamic format string (G345), the legend's title and sides (G151), 2026-12-23; 1.0.16.0, G315, a legend that scrolls and says how many entries are out of view; numbers shortened in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.15.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.14.0, the axis titles (G151) and the shared runtime's high contrast and selection, 2026-12-23; 1.0.13.0, the reading direction (G274), 2026-12-23; 1.0.12.0, the Tooltips well (G151), 2026-12-03; 1.0.11.0, 2026-12-03, the gridlines, axis line, plot area and forecast line colour in the format pane, G151, "Format panes against Power BI's own" below; 1.0.10.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.9.0, 2026-12-02, French marks in its value and numeric axes, threshold values and labels, "French marks"; 1.0.8.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.7.0, 2026-12-02, stacking to 100 %, the band when stacked, three thresholds and three rules, a colour per series, G116; 1.0.6.0, 2026-12-02, the text cards, legend position and the value axis range, G119; 1.0.5.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.0.4.0 only the runtime it bundles, G119; 1.0.3.0, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until
+`bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A`, version 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.0.20.0 (1.0.20.0, how it gives way in a small place (G1016), 2026-12-28; 1.0.19.0, only the shared code it bundles (G151), 2026-12-28; 1.0.18.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.17.0, each value's own dynamic format string (G345), the legend's title and sides (G151), 2026-12-23; 1.0.16.0, G315, a legend that scrolls and says how many entries are out of view; numbers shortened in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.15.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.14.0, the axis titles (G151) and the shared runtime's high contrast and selection, 2026-12-23; 1.0.13.0, the reading direction (G274), 2026-12-23; 1.0.12.0, the Tooltips well (G151), 2026-12-03; 1.0.11.0, 2026-12-03, the gridlines, axis line, plot area and forecast line colour in the format pane, G151, "Format panes against Power BI's own" below; 1.0.10.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.9.0, 2026-12-02, French marks in its value and numeric axes, threshold values and labels, "French marks"; 1.0.8.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.7.0, 2026-12-02, stacking to 100 %, the band when stacked, three thresholds and three rules, a colour per series, G116; 1.0.6.0, 2026-12-02, the text cards, legend position and the value axis range, G119; 1.0.5.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.0.4.0 only the runtime it bundles, G119; 1.0.3.0, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until
 2026-11-25; 1.0.3.0 changes only its package icon, G111).
 
 - Roles: `axis` (Grouping, required), `series` (Grouping: one line per value, at most 12; stacked, the 12th is Other and holds the rest),
-  `value` (Measure, required), `value2` (Measure: the second measure of the band), since
+  `value` (Measure, required), `value2` (Measure: the second measure of the band), `note` (Measure: a text on the curve), since
   1.0.12.0 `tooltips` (Measure, up to 10 fields, shown after a point's own tooltip lines). Data
-  view: categories `axis`, `series` (top 30,000), values `value`, `value2`, `tooltips`. Rows of the same series
+  view: categories `axis`, `series` (top 30,000), values `value`, `value2`, `note`, `tooltips`. Rows of the same series
   and axis value add up; at most 2,000 points a series.
 - The axis: dates when every axis cell is a date, numbers when every one is a number, else
   categories in the order seen; `axes.type: category` keeps one slot per value. The date axis is
@@ -588,6 +640,28 @@ text or drawing was looked at. Display name BIcraft Line / Area+, guid
   most 60 a series, else none), `none`; `fontSize`; `endLabels` (on by default): with several
   series, each name is written at the end of its line (spread at least the name size apart),
   instead of the legend (`legend.show` when `endLabels` is off).
+- **One series in color** (G1216, 2026-12-30; Une série en couleur, les autres en gris): `lines.story`, off by default (layout
+  key `story`), with two series or more. The series in colour is the one `lines.emphasize` names, else the one `style.focus` names, else the one that
+  changed most from its first value to its last (the first of equals), and then a line over the plot says so: "Bikes
+  changed most: from 41 to 84". A name that is no series says that too. The one in colour takes the look's first colour, a
+  line 1.4 times the width, drawn over the others, a dot at its end and its name in bold; the others take the
+  greys of [Bold](visual-look.md#presets), by the same function (`Look::led_at`, `ledAt`), whatever the preset: one grey for all, at least
+  3:1, where their names stand at the lines' ends, and those names the text colour. A series with a colour of its own
+  (`seriesColors`) keeps it. Without names at the line ends neighbours take greys far apart, as under Bold, for the legend to tell them. In high contrast
+  the one in colour is the solid line.
+- **Notes on the curve** (G1216; Notes sur la courbe): `notes.at1`, `text1` to `at3`, `text3` (layout keys `note1At`,
+  `note1Text`…), typed by the author: a date, a number or a category's name, and a text of up to 200 characters; and the
+  role `note` (Measure, one field), whose text is written at its own row's point. A typed note goes on the series in
+  colour (the first series without one), at its nearest point for a date between two. A note takes up to three lines of 150 px,
+  joined to its point by a thin line, over it or under it at the first place that no line, no label and no other note
+  crosses (`crates/render/src/chart_pack/story.rs` `write_notes`); without such a place it stands on a plate of the surface's colour at
+  the plot's edge. At most 12 are written; the others are counted ("Notes not written: 3"), as is a note whose date is not in the
+  data ("Notes outside the data: 1").
+- **Words kept clear** (G1216, by default since version 2.0.0.0; a report that holds an earlier version keeps its drawing, [visual-look.md](visual-look.md)): the last value is written after its series' name at the line's end, where the two
+  take at most a third of the width, and at its point otherwise; names that have no room one under the other are left out and counted
+  ("Names not written: 4"), the series in colour and the largest last values first; the word Forecast is whole, at the left of
+  its line when the right has no room; a threshold's value, the word Forecast and the value labels take the first place that no line
+  crosses. Labels stand 2 px further from their points, 5 px with markers.
 - Hits: each point up to 3,000 in all, on its marker or an invisible 4 px circle; past that,
   each line is one target that selects every row of its series. A point's tooltip gives its axis,
   series and values.

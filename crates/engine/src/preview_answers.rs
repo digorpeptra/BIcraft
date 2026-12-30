@@ -26,11 +26,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::filters::Applied;
 use super::fork::StateRef;
 use super::rls::{Ident, Share};
-use super::{PreviewCache, Short, State};
+use super::{PreviewCache, PreviewLimits, Short, State, general, rls};
 use crate::Session;
 use crate::visual_rows::{Held, Wholes};
+use bicraft_report::Visual;
 
 /// Most bytes the answers hold together (estimated, [`weight`]) without a memory budget.
 const MAX_BYTES: usize = 256 << 20;
@@ -371,7 +373,8 @@ impl<'a> Asker<'a> {
         };
         // the caller's own until its state says whose rows it shares
         let own = |rows: &Rows| rows.as_ref().is_some_and(|r| r.share == Share::Own);
-        if own(&asker.results.rows) {
+        // (the sources may answer without it)
+        if own(&asker.results.rows) && !rls::groups::may(s) {
             asker.state();
         }
         asker
@@ -381,6 +384,47 @@ impl<'a> Asker<'a> {
         let st = self.st.get_or_insert_with(|| self.s.preview.acquire(self.s));
         self.results.rows.clone_from(&st.results.rows);
         st
+    }
+
+    /// What `run` gives of visual `v` under `applied`, the question `key`: over the groups a source sends of the rows the
+    /// caller's roles keep, else on the evaluation state.
+    pub(super) fn evaluate(
+        &mut self,
+        key: Option<u64>,
+        v: &Visual,
+        applied: &Applied,
+        mut run: impl FnMut(&mut State) -> Value,
+    ) -> Value {
+        if let Some(d) = rls::groups::answer(self.s, v, applied, &mut run) {
+            return d;
+        }
+        // (the caller may share the rows of another, who asked before)
+        let before = self.results.rows.clone();
+        self.state();
+        if self.results.rows != before
+            && let Some(d) = key.and_then(|k| self.results.get(k))
+        {
+            return Value::clone(&d);
+        }
+        run(self.state())
+    }
+
+    /// Adds the formats of the values of `d` (`general::formats::add`).
+    pub(super) fn formats(&mut self, v: &Visual, applied: &Applied, limits: &PreviewLimits, d: &mut Value) {
+        let s = self.s;
+        *d = self.evaluate(None, v, applied, |st| {
+            let mut d = d.clone();
+            general::formats::add(s, st, v, applied, limits, &mut d);
+            d
+        });
+    }
+
+    /// The pool of the session's evaluations.
+    pub(super) fn pool(&mut self) -> &'static bicraft_mem::Pool {
+        match &self.st {
+            Some(st) => st.memory.pool(),
+            None => self.s.preview.acquire_raw(self.s).memory.pool(),
+        }
     }
 
     /// The evaluation state, when it is taken.
@@ -400,8 +444,14 @@ impl<'a> Asker<'a> {
             return d;
         }
         let s = self.s;
-        let st = self.state();
-        let d = (st.generation, st.model_hash(s));
+        // (the sources may answer without the state of the caller's roles, which is of the same data)
+        let d = if rls::groups::may(s) {
+            let mut st = s.preview.acquire_raw(s);
+            (st.generation, st.model_hash(s))
+        } else {
+            let st = self.state();
+            (st.generation, st.model_hash(s))
+        };
         self.data = Some(d);
         d
     }
@@ -443,12 +493,18 @@ impl<'a> Asker<'a> {
     }
 
     /// The answer kept under `key`, else what `evaluate` gives.
-    pub(super) fn answer(&mut self, key: u64, evaluate: impl FnOnce(&mut State) -> Value) -> Arc<Value> {
+    pub(super) fn answer(
+        &mut self,
+        key: u64,
+        v: &Visual,
+        applied: &Applied,
+        run: impl FnMut(&mut State) -> Value,
+    ) -> Arc<Value> {
         let turn = match self.turn(key, Instant::now() + TURN) {
             Ok(d) => return d,
             Err(turn) => turn,
         };
-        let d = Arc::new(evaluate(self.state()));
+        let d = Arc::new(self.evaluate(Some(key), v, applied, run));
         if let Some(turn) = turn.filter(|_| !self.s.is_cancelled()) {
             turn.keep(&self.rows(), Arc::clone(&d));
         }

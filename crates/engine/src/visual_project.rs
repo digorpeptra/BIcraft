@@ -846,9 +846,11 @@ fn package_files_in(p: &Project, js: &str, style: Style) -> Result<Vec<(String, 
 }
 
 pub(crate) fn write_out(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        bicraft_env::files::create_dirs(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
+    // (gone again when nothing comes to be in it)
+    let made = path.parent().filter(|d| !d.as_os_str().is_empty()).map(|dir| {
+        bicraft_env::files::create_dirs(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
+    });
+    let _made = made.transpose()?;
     if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
         return Err(format!("{} is a folder", path.display()));
     }
@@ -1721,6 +1723,7 @@ pub(crate) fn visual_scaffold(_s: &mut Session, p: &Value) -> Result<Value, Stri
             pretty(texts)?,
         ));
     }
+    let _ends = crate::server_limits::all_of_it()?;
     for (rel, bytes) in &files {
         no_links(&folder, Path::new(rel))?;
         write_out(&folder.join(rel), bytes)?;

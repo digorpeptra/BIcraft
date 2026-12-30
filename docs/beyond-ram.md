@@ -592,8 +592,8 @@ against a session without one (`bench_queries_under_budgets_equal_the_unlimited_
 - **Unset, the limit follows the machine (2026-12-24, G506).** `bicraft-cli` and the desktop app take
   three quarters of the memory the process may use (`bicraft_mem::follow_system`): the least of the
   machine's memory and of the limits of its own cgroup and of those above it (v1 and v2, so a systemd
-  slice or a container counts). Linux only: Windows and macOS do not say it without `unsafe` code, and
-  have no limit unless one is set. Under this limit a session has its budget and every reservation
+  slice or a container counts); on Windows and macOS too since 2026-12-29
+  ([the numbers of each system](#the-numbers-of-each-system)). Under this limit a session has its budget and every reservation
   below, but the backup stays compressed where it is (`Memory::spills`): a file opens as fast as
   without a limit and holds as little. A model whose decompressed backup is at most a sixty-fourth of
   the limit is not counted (`Memory::weigh`): its queries stay far under it, and the shortest warm ones
@@ -608,6 +608,19 @@ against a session without one (`bench_queries_under_budgets_equal_the_unlimited_
   someone sets does not move, nor a server's.
 - **What grows beside memory that is not counted looks at the real one** (`bicraft_mem::fits_in_fact`): the values of a
   calculated column as they are made, the rows of a calculated table, a new `DataModel`. A thirty-second is left for the system.
+- <a id="the-numbers-of-each-system"></a>**The numbers of each system (2026-12-29, [G1120](gaps-open.md#g1120-the-limit-that-follows-the-machine-on-a-real-windows-and-a-real-mac-2026-12-29)).** The rules
+  are the same code; only the numbers differ (`crates/mem/src/machine.rs`, `memory_seen` for Linux):
+
+  | Number | Linux | Windows | macOS |
+  |---|---|---|---|
+  | What the process may use at most | the least of `MemTotal`, each cgroup's limit and `ulimit -v` | the least of the physical memory (`ullTotalPhys`) and of what the system, or this process when that is less, may commit (`ullTotalPageFile`) | the physical memory (`hw.memsize`) |
+  | What is left for it | the least of `MemAvailable` with `SwapFree`, and of what each cgroup has left | what is available (`ullAvailPhys`) with the size of the page files, up to what the process may still commit (`ullAvailPageFile`) | the physical memory less what is used (`internal - purgeable + wired + compressor` pages of `host_statistics64`: free pages, those of files and those that can be purged are left, the compressed ones are not), a quarter of what the other programs hold uncompressed (estimated: half of it compressed to half its size), and the free part of the swap files (`vm.swapusage`) |
+  | What the process holds | `RssAnon` | what it committed (`PagefileUsage`) | its resident memory (`task_info`) |
+  | Read by | the files of `/proc` and `/sys/fs/cgroup` | `winsafe` ([`GlobalMemoryStatusEx`](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-memorystatusex)), `memory-stats` | `sysinfo`, `memory-stats` |
+
+  On Windows and macOS nothing asks the allocator to give back what it keeps, so what the process holds as a question begins, its window and
+  graphics driver included, takes no room of that question. `cargo run -p bicraft-mem --example memory_seen -- 1G` prints the numbers of the
+  machine it runs on, and the limit, before, while and after it holds 1 GB.
 - **Under a limit there is always a budget**: the session's (or `BICRAFT_MEMORY_BUDGET`), never
   more than the limit, and half of it by default. Everything lots 1 to 4 do under a budget
   follows (backup in a temporary file, LRU columns, segments on demand, the query cap).

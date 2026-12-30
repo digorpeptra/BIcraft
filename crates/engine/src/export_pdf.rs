@@ -286,6 +286,8 @@ pub(crate) fn pdf_on(
         unread: drawn.unread,
         ..RenderOptions::default()
     };
+    crate::server_limits::still_time()?;
+    s.tell_writing(crate::Writing::Drawing(0, picked.len()));
     let doc = bicraft_render::render_pdf_as(&snap, &picked, &assets, &fonts, &opts, &title, conf)
         .map_err(|e| e.to_string())?;
     let mut warnings: Vec<String> = no_language.into_iter().collect();

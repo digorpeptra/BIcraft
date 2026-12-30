@@ -257,7 +257,7 @@ impl Values {
     }
 
     /// The rows as a column being read takes them; back when they are cells or have codes.
-    fn into_rows(self) -> Result<Rows, Box<Values>> {
+    pub(crate) fn into_rows(self) -> Result<Rows, Box<Values>> {
         Ok(match self {
             Values::Texts(t) => Rows::Texts(t),
             Values::Int { values, blank } => Rows::Int(values, blank),
@@ -419,6 +419,17 @@ impl Chunk {
 
     pub(crate) fn set_left_out(&mut self, names: Vec<String>) {
         self.left_out = names;
+    }
+
+    /// The chunk with each column, and its place, as `f` makes it, of the same rows; `None` when `f` does not make
+    /// one.
+    pub(crate) fn map_columns(
+        mut self,
+        f: impl Fn(usize, ChunkColumn) -> Option<ChunkColumn>,
+    ) -> Option<Self> {
+        let columns = std::mem::take(&mut self.columns).into_iter().enumerate();
+        self.columns = columns.map(|(i, c)| f(i, c)).collect::<Option<_>>()?;
+        Some(self)
     }
 
     /// How much of the source was read up to this chunk's last row, and how much there is, in the

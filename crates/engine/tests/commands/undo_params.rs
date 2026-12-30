@@ -1110,6 +1110,16 @@ impl Draw<'_> {
                 }
                 p
             }
+            "macro.run" => {
+                let on = self.r.one(&["current", "each"]);
+                json!({"macro": {"bicraft_macro": 1, "name": "Some edits", "steps": [
+                    {"command": "page.add", "params": {"display_name": "Macro"}, "makes": ["made"]},
+                    {"command": "page.rename", "params": {"page": "{{made}}", "display_name": "Made"}},
+                    {"command": "page.format", "params": {"background_color": self.r.one(COLORS)},
+                     "target": {"object": "page", "which": on}},
+                    {"command": "table.set", "params": {"description": "{{target}}"},
+                     "target": {"object": "table", "which": "each", "name": "*a*"}}]}})
+            }
             "measure.quick" => {
                 let base = dax_measure(&self.measure()?.1);
                 let c = self.column_field()?;

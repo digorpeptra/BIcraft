@@ -70,6 +70,16 @@ priority = 50
 filter = 'package(bicraft-engine-tests) & (test(/^templates_(checks_)?tests::every_te/) | binary(hostile_params) | binary(fuzz_smoke))'
 priority = 50
 
+# The other tests of more than 35 s (docs/ci.md "Half the time"), which start before those: one that starts last
+# has the whole run wait for it.
+[[profile.default.overrides]]
+filter = '(package(bicraft-engine) & test(/::(fast_edges_tests::(edges_of_groupings_|ranks_under_each_)|mem_tests::topn_over_a_grouping_under_|seams_tests::(a_relationship_turned_on_|the_plan_answers_)|regions_tests::random_questions_under_small_caps_with_|together_tests::several_readers_|key_kinds_tests::)/)) | (package(bicraft-engine-tests) & test(/^(edits_with_data_tests::(a_rename_|saved_edits_|columns_follow_|automatic_)|undo::tests::undo_gives_back_|chains_tests::generated_|redact_known::tests::ordinary_|refresh_ranges_tests::a_project_every_day_|merge::pairs::)/)) | (package(bicraft-duckdb) & binary(fuzz_smoke))'
+priority = 55
+
+[[profile.ci.overrides]]
+filter = '(package(bicraft-engine) & test(/::(fast_edges_tests::(edges_of_groupings_|ranks_under_each_)|mem_tests::topn_over_a_grouping_under_|seams_tests::(a_relationship_turned_on_|the_plan_answers_)|regions_tests::random_questions_under_small_caps_with_|together_tests::several_readers_|key_kinds_tests::)/)) | (package(bicraft-engine-tests) & test(/^(edits_with_data_tests::(a_rename_|saved_edits_|columns_follow_|automatic_)|undo::tests::undo_gives_back_|chains_tests::generated_|redact_known::tests::ordinary_|refresh_ranges_tests::a_project_every_day_|merge::pairs::)/)) | (package(bicraft-duckdb) & binary(fuzz_smoke))'
+priority = 55
+
 # The pages drawn by both engines (docs/ci.md "Every page, by both engines"): two processes of two threads each on four
 # cores, 45 s alone. They take the place of four tests and start first; half an hour for each gesture on every visual.
 [[profile.default.overrides]]

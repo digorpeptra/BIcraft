@@ -11,11 +11,11 @@
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::files::{Lock, WAIT, fnv, lock, rename, replace, sync_dir};
+use crate::files::{self, Lock, WAIT, fnv, lock, rename, replace, sync_dir};
 use crate::quota::{self, Permit};
 use crate::{deadline, names};
 
@@ -93,7 +93,9 @@ impl Changes {
             if let Some(d) = p.parent() {
                 std::fs::create_dir_all(d).map_err(|e| CommitError::io(d, e))?;
             }
-            std::fs::write(p, b).map_err(|e| CommitError::io(p, e))?;
+            File::create(p)
+                .and_then(|f| files::write_whole(&f, b))
+                .map_err(|e| CommitError::io(p, e))?;
         }
         for p in &self.removes {
             gone(std::fs::remove_file(p)).map_err(|e| CommitError::io(p, e))?;
@@ -124,6 +126,8 @@ impl Changes {
     pub fn apply_each(mut self) -> Result<(), CommitError> {
         self.drop_same();
         let _permit = self.permit(0, &[], Path::new(""))?;
+        // (once one is in its place, the others follow)
+        let _ends = deadline::unhurried();
         let dirs: BTreeSet<&Path> = self.writes.iter().filter_map(|(p, _)| p.parent()).collect();
         for d in dirs {
             std::fs::create_dir_all(d).map_err(|e| CommitError::io(d, e))?;
@@ -310,6 +314,8 @@ impl Commit {
                 return Err(e);
             }
         };
+        // (made, or taken back: not left between the two)
+        let _ends = deadline::unhurried();
         if ops.is_empty() {
             self.abandon();
             return Ok(());
@@ -730,19 +736,20 @@ fn gone(r: io::Result<()>) -> io::Result<()> {
 }
 
 fn write_new(to: &Path, bytes: &[u8], like: Option<&Path>) -> io::Result<()> {
-    let mut f = OpenOptions::new().write(true).create_new(true).open(to)?;
-    f.write_all(bytes)?;
+    let f = OpenOptions::new().write(true).create_new(true).open(to)?;
+    files::write_whole(&f, bytes)?;
     #[cfg(unix)]
     if let Some(m) = like.and_then(|p| std::fs::metadata(p).ok()) {
         let _ = f.set_permissions(m.permissions());
     }
     #[cfg(not(unix))]
     let _ = like;
-    f.sync_all()
+    crate::files::sync(&f)
 }
 
 /// A copy with the same time, so a file put back is the file it was.
 fn copy_exact(from: &Path, to: &Path) -> io::Result<()> {
+    deadline::check()?;
     let time = std::fs::metadata(from)?.modified();
     std::fs::copy(from, to)?;
     // a read-only file's copy cannot be opened for writing: it is a copy all the same
@@ -750,13 +757,14 @@ fn copy_exact(from: &Path, to: &Path) -> io::Result<()> {
         if let Ok(t) = time {
             f.set_modified(t)?;
         }
-        f.sync_all()?;
+        crate::files::sync(&f)?;
     }
     Ok(())
 }
 
 fn sync_file(p: &Path) -> io::Result<()> {
-    File::options().write(true).open(p)?.sync_all()
+    deadline::check()?;
+    crate::files::sync(&File::options().write(true).open(p)?)
 }
 
 /// Every file under `dir`.
@@ -938,11 +946,15 @@ fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R>
         return items.iter().map(f).collect();
     }
     let f = &f;
+    let ends = &deadline::here();
     std::thread::scope(|s| {
         let parts: Vec<_> = items
             .chunks(items.len().div_ceil(MAX_WORKERS))
             .map(|part| {
-                let run = move || part.iter().map(f).collect::<Vec<R>>();
+                let run = move || {
+                    let _ends = deadline::enter(ends.clone());
+                    part.iter().map(f).collect::<Vec<R>>()
+                };
                 (part, std::thread::Builder::new().spawn_scoped(s, run).ok())
             })
             .collect();

@@ -20,6 +20,9 @@ pub fn done(id: &str, l: Lang) -> Option<&'static str> {
 pub const SILENT: &[&str] = &[
     "source.privacy",
     "view.kept",
+    "macro.list",
+    "macro.get",
+    "macro.check",
     "view.set_language",
     "view.set_culture",
     "view.set_as_of",
@@ -47,6 +50,12 @@ pub const SILENT: &[&str] = &[
 /// (command id, English, French).
 #[rustfmt::skip]
 const DONE: &[(&str, &str, &str)] = &[
+    ("macro.record", "Recording a macro", "Enregistrement d'une macro"),
+    ("macro.stop", "Recording stopped", "Enregistrement arrêté"),
+    ("macro.run", "Macro played", "Macro jouée"),
+    ("macro.save", "Macro kept", "Macro gardée"),
+    ("macro.edit", "Macro changed", "Macro modifiée"),
+    ("macro.remove", "Macro deleted", "Macro supprimée"),
     ("file.open", "File opened", "Fichier ouvert"),
     ("file.save", "Saved", "Enregistré"),
     ("file.save_as", "Saved", "Enregistré"),

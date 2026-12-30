@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="BIcraft">
+<rect x="0" y="0" width="100" height="100" rx="21" fill="#303443" />
+<rect x="8" y="8" width="84" height="84" rx="14" fill="none" stroke="#ffe5af" stroke-width="4"/>
+<rect x="13" y="13" width="74" height="74" rx="9" fill="none" stroke="#e28a50" stroke-width="2"/>
+<rect x="21" y="52" width="15" height="25" rx="7.5" fill="#61bfab" />
+<path d="M24 68h9m-9 4h9" fill="none" stroke="#303443" stroke-width="2"/>
+<rect x="42" y="37" width="15" height="40" rx="7.5" fill="#f5bd55" />
+<path d="M45 68h9m-9 4h9" fill="none" stroke="#303443" stroke-width="2"/>
+<rect x="63" y="22" width="15" height="55" rx="7.5" fill="#eb8951" />
+<path d="M66 68h9m-9 4h9" fill="none" stroke="#303443" stroke-width="2"/>
+</svg>

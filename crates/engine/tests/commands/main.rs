@@ -13,6 +13,7 @@ const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine");
 mod tempdir;
 
 mod binaries_tests;
+mod macro_tests;
 mod roles_tests;
 mod tests;
 

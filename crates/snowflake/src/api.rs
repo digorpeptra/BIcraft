@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows};
+use bicraft_env::deadline::TellStopped;
 use serde_json::{Value, json};
 
 use crate::sql::Statement;
@@ -336,7 +337,7 @@ impl Client {
             let resp = match sent {
                 Ok(r) => r,
                 Err(_) if !last => {
-                    std::thread::sleep(delay);
+                    bicraft_env::deadline::sleep(delay);
                     delay = delay.saturating_mul(2);
                     continue;
                 }
@@ -420,7 +421,7 @@ impl Client {
                         .map(|s| Duration::from_secs(s.min(60)))
                         .unwrap_or(delay)
                         .max(self.settings.retry_delay);
-                    std::thread::sleep(wait);
+                    bicraft_env::deadline::sleep(wait);
                     delay = delay.saturating_mul(2);
                 }
                 _ => {
@@ -471,6 +472,13 @@ impl Client {
         let mut reply = self.call(Method::Post, "/api/v2/statements", Some(&body))?;
         let deadline = started + self.settings.max_wait;
         let mut poll = self.settings.poll_initial;
+        // (its warehouse does not go on for nobody)
+        let running = handle_of(&reply.body).ok().filter(|_| reply.status != 200);
+        let _stopped = TellStopped::new(|| {
+            if let Some(handle) = &running {
+                let _ = self.call(Method::Post, &format!("/api/v2/statements/{handle}/cancel"), None);
+            }
+        });
         loop {
             match reply.status {
                 200 => break,
@@ -486,7 +494,7 @@ impl Client {
                             self.settings.max_wait.as_secs()
                         )));
                     }
-                    std::thread::sleep(poll);
+                    bicraft_env::deadline::sleep(poll);
                     poll = poll.saturating_mul(2).min(self.settings.poll_max);
                     reply = self.call(Method::Get, &format!("/api/v2/statements/{handle}"), None)?;
                 }

@@ -16,7 +16,7 @@ import { MAX_ROWS } from "./runtime/cuts";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Slice, card, color, group, number, toggle } from "./runtime/formatting";
-import { Look, color as colorOf } from "./runtime/style";
+import { Look, bold, color as colorOf } from "./runtime/style";
 import { word } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
@@ -215,7 +215,7 @@ export class Visual extends PackVisual implements IVisual {
         const input = this.input(this.dataView);
         const o = (input && input.options) || {};
         return {
-            labels: this.shownText(text, "labels", optNum(o, "fontSize", 8, 20, 11 + k.value - 10), k.label, o.showLabels !== false, false),
+            labels: this.shownText(text, "labels", optNum(o, "fontSize", 8, 20, bold(k) ? k.name : 1 + k.value), k.label, o.showLabels !== false, false),
         };
     }
 
