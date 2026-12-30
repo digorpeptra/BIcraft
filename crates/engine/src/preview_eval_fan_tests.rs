@@ -550,6 +550,15 @@ fn members_of_several_keys_answer_as_the_general_evaluator() {
 /// `n` sales of `zones` zones, and `sellers`: each covers one of them, in turn, but the first `everywhere`,
 /// who are one seller.
 fn covered(n: u64, zones: u64, sellers: u64, everywhere: u64) -> Session {
+    covered_by((n, zones), (sellers, everywhere), |_| CellValue::Null)
+}
+
+/// [`covered`], each sale of a weight.
+fn covered_by(
+    (n, zones): (u64, u64),
+    (sellers, everywhere): (u64, u64),
+    weight: impl Fn(u64) -> CellValue,
+) -> Session {
     let mut m = model(&mut Rng(1));
     (m.seg, m.roles) = (0, false);
     let whole = |x: u64| CellValue::Int(x as i64);
@@ -560,6 +569,7 @@ fn covered(n: u64, zones: u64, sellers: u64, everywhere: u64) -> Session {
                 ("Sales", "Month" | "Qty") => (0..n).map(whole).collect(),
                 ("Sales", "Amount") => (0..n).map(|k| CellValue::Decimal(k as i64 * 10_000)).collect(),
                 ("Sales", "Tag") => (0..n).map(|k| text(format!("t{k}"))).collect(),
+                ("Sales", "Weight") => (0..n).map(&weight).collect(),
                 ("Sales", _) => vec![CellValue::Null; n as usize],
                 ("Cover", "Zone") => (0..sellers).map(|k| whole(k % zones)).collect(),
                 ("Cover", "Seller") => (0..sellers)
@@ -597,6 +607,46 @@ fn a_total_counts_once_the_rows_its_members_share() {
         let rolled = evaluate(&mut s, &format!("{rolled}{m})"), true).unwrap();
         assert!((sum(&rolled) - 4.0 * sum(&total)).abs() < 1e-6, "{m}: {rolled}");
     }
+}
+
+/// Decimal numbers that are all whole, by whole numbers: a product is a decimal number however large, by the type of one side,
+/// and is added up by one scan for all the members.
+#[test]
+fn large_products_of_a_decimal_column_are_added_up_by_one_scan() {
+    let blank_or = |k: u64, x: f64| {
+        if k % 7 == 3 {
+            CellValue::Null
+        } else {
+            CellValue::Real(x)
+        }
+    };
+    let mut s = covered_by((200, 10), (30, 10), |k| blank_or(k, (k + 1) as f64 * 1e14));
+    let mut wrong = Vec::new();
+    for body in [
+        "Sales[Weight] * Sales[Qty]",
+        "Sales[Qty] * Sales[Weight]",
+        "Sales[Weight] * Sales[Weight]",
+        "Sales[Weight] * Sales[Qty] + Sales[Weight]",
+        "Sales[Weight] * Sales[Qty] - Sales[Qty]",
+        "IF(Sales[Qty] > 9, Sales[Weight] * Sales[Qty], 1)",
+    ] {
+        for f in ["SUMX", "AVERAGEX", "COUNTX"] {
+            let q = format!(
+                "EVALUATE SUMMARIZECOLUMNS(Cover[Seller], \"x\", {f}(Sales, {body})) ORDER BY Cover[Seller]"
+            );
+            let want = evaluate(&mut s, &q, false);
+            let before = fan::hits();
+            let got = evaluate(&mut s, &q, true);
+            if want.is_err() || !agree(&want, &got, false, EXACT) || fan::hits() == before {
+                wrong.push(format!(
+                    "{q}: {} scans\n{:?}",
+                    fan::hits() - before,
+                    apart(&want, &got, EXACT)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Cells that the evaluator visits one by one read one scan, once a few of them asked.

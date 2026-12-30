@@ -407,6 +407,7 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
             Writing::Loading(table) => Update::Loading(table.to_string()),
             Writing::Table(table, rows) => Update::Writing(Some((table.to_string(), rows))),
             Writing::File => Update::Writing(None),
+            Writing::Drawing(done, of) => Update::Drawing(done, of),
         });
     });
     let mut watcher = Watcher::new(&path, &session);
@@ -478,8 +479,16 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
             }
             Ok(Request::Command { tag, id, params }) => {
                 let before = session.revision;
-                // a preview a newer one replaces stops (its own flag, `CallFlags`)
+                // (the query view's Cancel is for a query: a save or a refresh has its own Stop)
+                let long = bicraft_ui::stop_ui::LONG.contains(&id.as_str());
+                let queries = session.set_cancel(None);
+                if !long {
+                    session.set_cancel(queries.clone());
+                }
+                // a preview a newer one replaces stops, and what the status bar's Stop is for (their own
+                // flag, `CallFlags`)
                 let result = session.execute_with_cancel(&id, &params, link.calls.flag(tag));
+                session.set_cancel(queries);
                 link.calls.done(tag);
                 // a Cancel was for this command (or came after it): the next ones run in full
                 link.cancel.store(false, Ordering::SeqCst);

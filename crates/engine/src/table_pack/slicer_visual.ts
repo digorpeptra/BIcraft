@@ -15,7 +15,7 @@ import { Drawn } from "./parts";
 import { MAX_SEARCH, itemKey, layoutSlicer } from "./slicer";
 import { Contrast } from "./runtime/contrast";
 import { Card, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
-import { Look } from "./runtime/style";
+import { Look, bold } from "./runtime/style";
 import { color as ink } from "./runtime/style";
 
 /** The filter API's `FilterAction.merge`, and its basic filter's schema and type. */
@@ -295,7 +295,7 @@ export class Visual extends TableVisual implements IVisual {
             color("items", "background", this.say("Background color"), this.value("items", "background", k.surface)),
             color("items", "borderColor", this.say("Border color"), this.value("items", "borderColor", k.text)),
             number("items", "spacing", this.say("Spacing"), this.value("items", "spacing", buttons ? 6 : 0), 0, 40),
-            number("items", "rowPadding", this.say("Row padding"), this.value("items", "rowPadding", buttons ? 16 : 14), 0, 60),
+            number("items", "rowPadding", this.say("Row padding"), this.value("items", "rowPadding", bold(k) ? 20 : buttons ? 16 : 14), 0, 60),
         ]);
         return [
             card("selection", this.say("Selection"), [

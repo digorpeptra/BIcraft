@@ -76,8 +76,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    Arg, ConnectError, ConnectErrorKind, Connector, ForeignKey, NativeQuery, NavEntry, RemoteColumn,
-    RemoteQuery, RemoteRows, Source,
+    Arg, ColumnChunks, ConnectError, ConnectErrorKind, Connector, ForeignKey, NativeQuery, NavEntry,
+    RemoteColumn, RemoteQuery, RemoteRows, Source,
 };
 use rustls::ClientConfig;
 
@@ -682,6 +682,22 @@ impl SqlSource {
         r
     }
 
+    /// [`SqlSource::run`], the rows handed to `out` as they arrive.
+    fn run_columns(
+        &mut self,
+        sql: &str,
+        max_rows: usize,
+        out: &mut ColumnChunks<'_>,
+    ) -> Result<(), ConnectError> {
+        let sql = format!("{}{sql}", self.prelude);
+        let read = self.connect()?.query_columns(&sql, max_rows, out);
+        if read.is_err() {
+            // (it may be in the middle of an answer)
+            self.conn = None;
+        }
+        out.finish(read?)
+    }
+
     /// The database a path is in (`Sql.Databases`: its first name) and the rest of the path.
     fn split<'p>(&self, path: &'p [String]) -> Result<(Option<String>, &'p [String]), ConnectError> {
         if self.all {
@@ -881,6 +897,22 @@ impl Source for SqlSource {
         }
         let text = self.select(q)?;
         rows(self.run(&text, max_rows)?)
+    }
+
+    fn fetch_columns(
+        &mut self,
+        q: &RemoteQuery,
+        max_rows: usize,
+        out: &mut ColumnChunks<'_>,
+    ) -> Result<(), ConnectError> {
+        let text = match &self.query {
+            Some(native) if q.table.is_empty() && !(self.fold && !NativeQuery::plain(q)) => native.clone(),
+            None if q.table.is_empty() => {
+                return Err(unsupported("a SQL Server navigation table has no rows"));
+            }
+            _ => self.select(q)?,
+        };
+        self.run_columns(&text, max_rows, out)
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {

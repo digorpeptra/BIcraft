@@ -6,8 +6,8 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import { Data, Unit, col, optColor, optFlag, optInt, optNum, textAt } from "./common";
 import { paneText } from "./spec";
-import { Look, color as colorOf, lookOf, mix } from "./runtime/style";
-import { MAX_BINS, layout } from "./histogram";
+import { Look, color as colorOf, lookOf } from "./runtime/style";
+import { MAX_BINS, curveInk, layout } from "./histogram";
 import { BVisual, Def, axisCard, outlineCard, plotCard, titlePane } from "./host";
 import { formatValue } from "./runtime/format";
 import { card, color, group, number, toggle } from "./runtime/formatting";
@@ -65,7 +65,7 @@ const DEF: Def = {
             card("colors", word(locale, "Colors"), [
                 group("colors_group", word(locale, "Colors"), [
                     color("colors", "fill", word(locale, "Bars"), fill),
-                    color("colors", "curve", word(locale, "Density curve"), optColor(o, "colors", "curve", mix(fill, "#000000", 0.35))),
+                    color("colors", "curve", word(locale, "Density curve"), optColor(o, "colors", "curve", curveInk(k, fill))),
                     color("colors", "grid", word(locale, "Gridlines"), optColor(o, "colors", "grid", k.grid)),
                 ]),
             ]),

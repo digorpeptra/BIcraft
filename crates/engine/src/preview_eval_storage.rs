@@ -708,7 +708,7 @@ impl Lut {
         self.ids.is_some() || self.fp != 0
     }
 
-    /// Whether its codes are numbers made for the rows, which no column's codes tell.
+    /// Whether its codes are numbers made for the rows, which no column's codes tell: they are not read through a column.
     pub(super) fn has_ids(&self) -> bool {
         self.ids.is_some()
     }
@@ -4309,7 +4309,9 @@ impl Engine<'_, '_> {
                     }
                     let t = self.table_id(name)?;
                     let c = self.counted_col(t)?;
-                    return self.col(c).is_ok().then_some((Agg::CountRows, c));
+                    // (its rows are there while they wait for their codes: nobody numbers them to know it)
+                    let there = self.has_rows_waiting(c) || self.col(c).is_ok();
+                    return there.then_some((Agg::CountRows, c));
                 }
                 let percentile = up.starts_with("PERCENTILE.") && args.len() == 2;
                 let agg = match percentile {

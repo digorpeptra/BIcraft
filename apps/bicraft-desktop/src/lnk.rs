@@ -20,6 +20,7 @@ const HAS_NAME: u32 = 0x0000_0004;
 const HAS_WORKING_DIR: u32 = 0x0000_0010;
 const HAS_ICON_LOCATION: u32 = 0x0000_0040;
 const IS_UNICODE: u32 = 0x0000_0080;
+const HAS_EXP_STRING: u32 = 0x0000_0200;
 /// FILE_ATTRIBUTE_ARCHIVE
 const ARCHIVE: u32 = 0x20;
 /// SW_SHOWNORMAL
@@ -28,6 +29,10 @@ const SHOW_NORMAL: u32 = 1;
 const DRIVE_FIXED: u32 = 3;
 /// VolumeIDAndLocalBasePath
 const VOLUME_ID_AND_LOCAL_BASE_PATH: u32 = 1;
+/// EnvironmentVariableDataBlock
+const ENVIRONMENT_SIGNATURE: u32 = 0xA000_0001;
+/// The characters its target holds, the terminator included.
+const ENVIRONMENT_CHARS: usize = 260;
 /// PropertyStoreDataBlock
 const PROPERTY_STORE_SIGNATURE: u32 = 0xA000_0009;
 /// '1SPS'
@@ -76,11 +81,7 @@ fn link_info(target: &str) -> Vec<u8> {
     u32le(&mut volume, 0); // serial number
     u32le(&mut volume, 0x10); // VolumeLabelOffset
     volume.push(0);
-    let ansi: Vec<u8> = target
-        .chars()
-        .map(|c| if c.is_ascii() && c != '\0' { c as u8 } else { b'?' })
-        .chain([0])
-        .collect();
+    let ansi = ansi(target);
     let mut unicode = Vec::new();
     for u in target.encode_utf16().chain([0]) {
         u16le(&mut unicode, u);
@@ -107,6 +108,41 @@ fn link_info(target: &str) -> Vec<u8> {
     b.extend_from_slice(&unicode);
     u16le(&mut b, 0); // CommonPathSuffixUnicode: empty
     b
+}
+
+/// `target` with `?` for the characters that are not ASCII, and its terminator.
+fn ansi(target: &str) -> Vec<u8> {
+    target
+        .chars()
+        .map(|c| if c.is_ascii() && c != '\0' { c as u8 } else { b'?' })
+        .chain([0])
+        .collect()
+}
+
+/// An EnvironmentVariableDataBlock with the target's path: what Windows starts the shortcut by, as the
+/// file has no LinkTargetIDList (with LinkInfo alone it starts nothing: Windows Server runner of GitHub,
+/// 2026-12-30). `None` when the path is longer than the block's fields.
+fn environment(target: &str) -> Option<Vec<u8>> {
+    let (ansi, units) = (ansi(target), target.encode_utf16().collect::<Vec<u16>>());
+    if units.len() >= ENVIRONMENT_CHARS {
+        return None;
+    }
+    let mut b = Vec::new();
+    u32le(&mut b, len32(8 + ENVIRONMENT_CHARS * 3));
+    u32le(&mut b, ENVIRONMENT_SIGNATURE);
+    b.extend(
+        ansi.into_iter()
+            .chain(std::iter::repeat(0))
+            .take(ENVIRONMENT_CHARS),
+    );
+    for u in units
+        .into_iter()
+        .chain(std::iter::repeat(0))
+        .take(ENVIRONMENT_CHARS)
+    {
+        u16le(&mut b, u);
+    }
+    Some(b)
 }
 
 /// A PropertyStoreDataBlock holding one string property of the AppUserModel set.
@@ -146,15 +182,16 @@ fn property_store(id: &str) -> Vec<u8> {
     block
 }
 
-/// The `.lnk` file's bytes.
-pub fn shortcut_bytes(s: &Shortcut) -> Vec<u8> {
+/// The `.lnk` file's bytes; `None` when the target's path is too long for a shortcut (259 characters).
+pub fn shortcut_bytes(s: &Shortcut) -> Option<Vec<u8>> {
+    let environment = environment(&s.target)?;
     let mut b = Vec::new();
     // ShellLinkHeader (76 bytes)
     u32le(&mut b, 0x4C);
     b.extend_from_slice(&LINK_CLSID);
     u32le(
         &mut b,
-        HAS_LINK_INFO | HAS_NAME | HAS_WORKING_DIR | HAS_ICON_LOCATION | IS_UNICODE,
+        HAS_LINK_INFO | HAS_NAME | HAS_WORKING_DIR | HAS_ICON_LOCATION | IS_UNICODE | HAS_EXP_STRING,
     );
     u32le(&mut b, ARCHIVE);
     b.extend_from_slice(&[0; 24]); // creation, access and write times
@@ -170,10 +207,11 @@ pub fn shortcut_bytes(s: &Shortcut) -> Vec<u8> {
     string_data(&mut b, &s.description);
     string_data(&mut b, &s.working_dir);
     string_data(&mut b, &s.icon);
-    // ExtraData: the property store, then the TerminalBlock
+    // ExtraData: the target's path, the property store, then the TerminalBlock
+    b.extend_from_slice(&environment);
     b.extend_from_slice(&property_store(&s.app_user_model_id));
     u32le(&mut b, 0);
-    b
+    Some(b)
 }
 
 #[cfg(test)]
@@ -193,10 +231,10 @@ mod tests {
             icon: r"C:\Users\Zoë\AppData\Local\bicraft\bicraft.exe".into(),
             app_user_model_id: "BIcraft.Desktop".into(),
         };
-        let b = shortcut_bytes(&s);
+        let b = shortcut_bytes(&s).unwrap();
         assert_eq!(u32_at(&b, 0), 0x4C);
         assert_eq!(&b[4..20], &LINK_CLSID);
-        assert_eq!(u32_at(&b, 20), 0xD6);
+        assert_eq!(u32_at(&b, 20), 0x2D6);
         // LinkInfo right after the header, its size and its Unicode path
         let info = 0x4C;
         let size = u32_at(&b, info) as usize;
@@ -238,5 +276,37 @@ mod tests {
             0,
             "the storage ends with a zero-size value"
         );
+    }
+
+    /// Windows starts what the shortcut points to, whatever the letters of its folder.
+    #[cfg(windows)]
+    #[test]
+    fn windows_starts_the_target() {
+        let tmp = crate::tempdir::TempDir::new("shortcut-starts");
+        let dir = tmp.join("Zo\u{eb} \u{65e5}\u{672c}");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (target, started) = (dir.join("mark.cmd"), dir.join("started.txt"));
+        std::fs::write(&target, "@echo off\r\necho started> \"%~dp0started.txt\"\r\n").unwrap();
+        let lnk = tmp.join("mark.lnk");
+        let bytes = shortcut_bytes(&Shortcut {
+            target: target.display().to_string(),
+            working_dir: std::env::temp_dir().display().to_string(),
+            description: "BIcraft".into(),
+            icon: target.display().to_string(),
+            app_user_model_id: "BIcraft.Desktop".into(),
+        });
+        std::fs::write(&lnk, bytes.unwrap()).unwrap();
+        // `start` opens a file as a double click does
+        let run = std::process::Command::new("cmd")
+            .args(["/C", "start", "", "/MIN"])
+            .arg(&lnk)
+            .status()
+            .unwrap();
+        assert!(run.success(), "Windows does not start the shortcut");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !started.exists() {
+            assert!(std::time::Instant::now() < until, "the target was not started");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }

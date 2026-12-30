@@ -49,8 +49,14 @@ pub trait PrefsStore {
     fn save(&self, v: &Value) -> Result<(), String>;
 }
 
+/// Puts the logo chosen on the browser tab.
+pub type SetIcon = Box<dyn Fn(crate::logo::Logo)>;
+
 /// Sets the window's title (the browser: `document.title`).
 pub type SetTitle = Box<dyn Fn(&egui::Context, &str)>;
+
+/// Takes the tag of the reader's language ([`Shell::tell_language`]).
+pub type TellLanguage = Box<dyn Fn(&str)>;
 
 /// Where a shell puts a dialog's answer, at once or on a later frame: the app looks at it each
 /// frame. The desktop's native dialogs answer later, so no dialog's modal loop runs inside the
@@ -194,6 +200,8 @@ pub struct Shell {
     pub prefs: Option<Box<dyn PrefsStore>>,
     /// Sets the title; none: egui's viewport title.
     pub set_title: Option<SetTitle>,
+    /// Shows the logo's style outside the window's own drawing; none: egui's viewport icon.
+    pub set_icon: Option<SetIcon>,
     /// The token Connect to server starts with (the desktop: `BICRAFT_SERVER_TOKEN`).
     pub server_token: String,
     /// Lists the recoverable journals without an open document (the desktop's start screen);
@@ -236,6 +244,10 @@ pub struct Shell {
     /// The language given to [`crate::App::new`] was asked for (the desktop's `--lang`), not the
     /// system's: it is used whatever the settings say.
     pub lang_given: bool,
+    /// Tells the page's server the reader's language, whose words it then writes in the visuals: called
+    /// when the reader chooses another. None: the window's own sessions, and a server whose sessions
+    /// keep theirs.
+    pub tell_language: Option<TellLanguage>,
     /// Finds faces for the characters the bundled ones lack; none: they draw as boxes.
     pub find_faces: Option<FindFaces>,
     /// Loads the parts the browser app leaves out of its first download ([`crate::parts`]); none:
@@ -277,6 +289,7 @@ impl Shell {
             ws_tabs: false,
             prefs: None,
             set_title: None,
+            set_icon: None,
             server_token: String::new(),
             recovery_list: None,
             read_clipboard: None,
@@ -288,6 +301,7 @@ impl Shell {
             no_commands: false,
             view_only: false,
             lang_given: false,
+            tell_language: None,
             find_faces: None,
             load_part: None,
             system_high_contrast: false,

@@ -144,8 +144,19 @@ impl Pivot {
                 path.push(total.clone());
                 ids.push(TOTAL);
             }
+            // a date: a line for each row goes over them
+            let date = p.last().filter(|_| !closing && p.len() == nc);
+            let date = date.filter(|_| {
+                c_i.last()
+                    .and_then(|i| ds.cols.get(*i))
+                    .is_some_and(|c| c.is_date())
+            });
             for v in 0..v_i.len() {
-                heads.push(json!({"path": path, "ids": ids, "v": v}));
+                let mut head = json!({"path": path, "ids": ids, "v": v});
+                if let Some(d) = date.filter(|d| d.is_string()) {
+                    head["at"] = d.clone();
+                }
+                heads.push(head);
                 cols.push((p.clone(), v));
             }
         }
@@ -293,6 +304,8 @@ impl Pivot {
             if let Some((p, _)) = col {
                 let n = if part == "col" {
                     level.saturating_add(1)
+                } else if part == "line" {
+                    p.len().saturating_sub(1)
                 } else {
                     MAX_LEVELS
                 };
@@ -330,21 +343,39 @@ impl Pivot {
                     }
                     ctx.ix.menu("matrix_row", info)
                 }
-                ("cell", _) => {
-                    let of = |k: &str| {
-                        input
-                            .get("body")
-                            .and_then(|b| b.get(at(h, "r")?)?.get(k)?.get(at(h, "c")?))
-                    };
-                    if let (Some(x), Some(col)) = (of("cells"), measure.and_then(|m| ds.cols.get(m))) {
-                        let mut f = col.cf();
+                ("cell" | "line", _) => {
+                    // the value of column `c`, as its measure or its own format writes it
+                    let of = |c: usize| {
+                        let row = input.get("body").and_then(|b| b.get(at(h, "r")?))?;
+                        let of = |k: &str| row.get(k).and_then(|l| l.get(c));
+                        let mut f = measure.and_then(|m| ds.cols.get(m))?.cf();
                         if let Some(own) = of("formats").and_then(Value::as_str) {
                             f.fmt = own.to_string();
                         }
-                        let t = crate::hits::cell_as(x, &f, ctx);
-                        tip.push((crate::data::clip(&col.name, 120), t));
+                        Some(crate::hits::cell_as(of("cells")?, &f, ctx))
+                    };
+                    let name = measure
+                        .and_then(|m| ds.cols.get(m))
+                        .map(|c| crate::data::clip(&c.name, 120))
+                        .unwrap_or_default();
+                    if part == "line" {
+                        // a line's cell: its first and its last value, each under its date
+                        tip.push((String::new(), name));
+                        let ends = [at(h, "from"), at(h, "to")];
+                        for c in ends.into_iter().skip(usize::from(ends[0] == ends[1])).flatten() {
+                            let path = input.pointer(&format!("/cols/{c}/path"));
+                            let date = path.and_then(|p| p.as_array()?.last()?.as_str());
+                            if let Some(t) = of(c) {
+                                tip.push((date.unwrap_or_default().to_string(), t));
+                            }
+                        }
+                        ctx.ix.select(&point)
+                    } else {
+                        if let Some(t) = at(h, "c").and_then(of) {
+                            tip.push((name, t));
+                        }
+                        ctx.ix.select_value(&point, measure)
                     }
-                    ctx.ix.select_value(&point, measure)
                 }
                 _ => ctx.ix.select(&point),
             };

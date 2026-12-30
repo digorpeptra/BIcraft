@@ -1,7 +1,8 @@
-//! Draws the app icon from `assets/logo/bicraft-icon.svg` (the viewer's logo) into `OUT_DIR`:
-//! `icon-256.png` for the window and the taskbar, and on Windows `bicraft-desktop.ico` (16 to
-//! 256 px, PNG entries) embedded in the executable with its version information, so the icon
-//! shows in Explorer, the Start menu and Alt-Tab. One source, no committed binaries.
+//! Draws the app icon from `assets/logo/bicraft-icon.svg` (`bicraft-icon-small.svg` at 24 px and
+//! less) into `OUT_DIR` for Windows: `bicraft-desktop.ico` (16 to 256 px, PNG entries) embedded in
+//! the executable with its version information, so the icon shows in Explorer, the Start menu and
+//! Alt-Tab. One source, no committed binaries. (The window's own icon is `bicraft_ui::logo`'s, in
+//! the style the user chose.)
 //!
 //! A missing resource compiler on Windows is a warning (the app still builds, without an
 //! embedded icon), unless `BICRAFT_REQUIRE_WINRES=1` turns it into an error (release builds).
@@ -9,33 +10,32 @@
 use std::path::{Path, PathBuf};
 
 const SVG: &str = "../../assets/logo/bicraft-icon.svg";
+const SMALL_SVG: &str = "../../assets/logo/bicraft-icon-small.svg";
 const SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={SVG}");
+    println!("cargo:rerun-if-changed={SMALL_SVG}");
     println!("cargo:rerun-if-env-changed=BICRAFT_REQUIRE_WINRES");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
-    let svg = std::fs::read(SVG).unwrap_or_default();
     let mut pngs = Vec::new();
     for size in SIZES {
+        let svg = std::fs::read(if size <= 24 { SMALL_SVG } else { SVG }).unwrap_or_default();
         match draw(&svg, size) {
             Some(png) => pngs.push((size, png)),
             None => println!("cargo:warning=cannot draw the app icon at {size} px"),
         }
     }
-    let big = pngs.last().map(|(_, p)| p.clone()).unwrap_or_default();
-    if let Err(e) = std::fs::write(out.join("icon-256.png"), &big) {
+    let ico = out.join("bicraft-desktop.ico");
+    if let Err(e) = std::fs::write(&ico, ico_bytes(&pngs)) {
         println!("cargo:warning=cannot write the icon: {e}");
+        return;
     }
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let ico = out.join("bicraft-desktop.ico");
-        if let Err(e) = std::fs::write(&ico, ico_bytes(&pngs)) {
-            println!("cargo:warning=cannot write the icon: {e}");
-            return;
-        }
-        resources(&ico);
-    }
+    resources(&ico);
 }
 
 /// The SVG drawn at `size` × `size`, as PNG.

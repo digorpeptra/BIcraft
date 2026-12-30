@@ -334,6 +334,8 @@ pub struct PreviewCache {
     refresh: AtomicBool,
     /// Which visuals read the time of day, at the revision given ([`moment::Moments::of`]).
     moments: Mutex<Option<(u64, Arc<moment::Moments>)>>,
+    /// Whether some value depends on the reader's language, at the revision given ([`moment::by_language`]).
+    by_language: Mutex<Option<(u64, bool)>>,
     /// One more than the last revision at which something computed in the session read the time of day ([`moment::ReadClock`]).
     of_a_moment: std::sync::atomic::AtomicU64,
     /// A visual's own Refresh (`visual.refresh`, `optimize.rs`): the next snapshot evaluates
@@ -966,6 +968,11 @@ pub(crate) fn check_one_side(
     keys: &bicraft_vertipaq::system::TextStorage,
     check: impl FnOnce(&[CellValue]) -> Result<(), String>,
 ) -> Result<Option<Result<(), String>>, String> {
+    if let Some(model) = s.model.as_ref()
+        && with_ctx(s, model, max_rows, |ctx| ctx.has_keys_as_read(table, column))
+    {
+        return Ok(Some(Ok(())));
+    }
     let said = with_column(s, table, column, max_rows, |c| {
         if c.values.are_keys(keys) {
             return Some(match c.first_repeated() {
@@ -1574,6 +1581,7 @@ fn literal_inputs(s: &Session) -> u64 {
 fn source_inputs(s: &Session) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.data_root.hash(&mut h);
+    s.read_rows.fetched.version().hash(&mut h);
     // DirectQuery tables are read again when the session's settings change or a refresh ran
     crate::direct_query::Settings {
         retries: 0,
@@ -2564,9 +2572,9 @@ pub(crate) fn report_data(
     let now = limits.now;
     let clock = clock_key(s, limits);
     let moments = moment::Moments::of(s);
-    // what each visual showed last time, and what it shows now (the main call only; never
-    // under a server's model roles: that memory is shared by every caller of the session)
-    let remember = pause.main && crate::call_scope::served_now().is_none();
+    // what each visual showed last time, and what it shows now (the main call only):
+    // that memory is shared by every caller of the session
+    let remember = pause.main && remembers(s);
     let mut last = if remember {
         std::mem::take(&mut *s.preview.shown())
     } else {
@@ -3479,10 +3487,32 @@ pub(crate) fn grouped_rows(
     }
 }
 
+/// Whether what the visuals show now may be shown to the session's other callers later: never what a
+/// server's model roles keep, nor values that read the language of one of its readers.
+fn remembers(s: &Session) -> bool {
+    crate::call_scope::served_now().is_none()
+        && !(crate::call_scope::has_reader_language() && moment::by_language(s))
+}
+
 /// What cached results depend on besides the data and the visual, unless it reads the time of day
-/// ([`moment`]): the reader's language, and in the clock the day, here and at UTC (`UTCTODAY()` changes with its own midnight), or the exact `as_of`
+/// ([`moment`]): the reader's language when a value may read it, and in the clock the day, here and at UTC (`UTCTODAY()` changes with its own midnight), or the exact `as_of`
 /// when one is set (at midnight it is not the day either), and the time from UTC (`UTCNOW()`).
 fn clock_key(s: &Session, limits: &PreviewLimits) -> u64 {
+    // (`USERCULTURE()`)
+    let language = moment::by_language(s).then(|| (s.display_culture_now(), s.ui_language_now()));
+    let (culture, tag) = match &language {
+        Some((c, l)) => (c.as_deref().unwrap_or_default(), l.tag()),
+        None => ("", ""),
+    };
+    hash_of(&[
+        &every_readers_clock(s, limits).to_le_bytes(),
+        culture.as_bytes(),
+        tag.as_bytes(),
+    ])
+}
+
+/// [`clock_key`] of what is the same for the readers of every language.
+fn every_readers_clock(s: &Session, limits: &PreviewLimits) -> u64 {
     let set = s.as_of_now().is_some();
     let now = if set { limits.now } else { limits.now.floor() };
     hash_of(&[
@@ -3490,9 +3520,6 @@ fn clock_key(s: &Session, limits: &PreviewLimits) -> u64 {
         &now.to_bits().to_le_bytes(),
         &(limits.now - limits.utc_offset).floor().to_bits().to_le_bytes(),
         &limits.utc_offset.to_bits().to_le_bytes(),
-        // (`USERCULTURE()`)
-        s.display_culture_now().unwrap_or_default().as_bytes(),
-        s.ui_language_now().tag().as_bytes(),
     ])
 }
 
@@ -3514,9 +3541,8 @@ pub(crate) fn report_bound(
     let until = start.checked_add(limits.budget).unwrap_or(start);
     let mut out = HashMap::new();
     let mut st = answers::Asker::new(s);
-    // the values last shown are shared by every caller of the session: never under a server's
-    // model roles
-    let remember = crate::call_scope::served_now().is_none();
+    // the values last shown are shared by every caller of the session
+    let remember = remembers(s);
     let mut last = if remember {
         std::mem::take(&mut *s.preview.shown_bound())
     } else {
@@ -4881,6 +4907,38 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
+    /// The data column `column` of a table never saved nor held yet, and what tells its rows from others; `None` when the
+    /// table is held, or read from elsewhere.
+    fn unsaved_column(
+        &mut self,
+        table: &str,
+        column: &str,
+    ) -> Option<(&'a bicraft_model::Table, &'a bicraft_model::Column, u64)> {
+        let model = self.model;
+        let t = model_table(model, table)?;
+        let c = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))?;
+        if c.expression.is_some() || self.stored(table).ok()?.is_some() || self.kept(table).is_some() {
+            return None;
+        }
+        if crate::storage_mode::is_direct_query(model, t)
+            || self.dual_from_source(t)
+            || self.s.read_rows.fetched.has(model, t)
+        {
+            return None;
+        }
+        let fingerprint = literal_key(t);
+        let lower = t.name.to_lowercase();
+        if self
+            .st
+            .literal
+            .get(&lower)
+            .is_some_and(|(k, _)| *k == fingerprint)
+        {
+            return None;
+        }
+        Some((t, c, fingerprint))
+    }
+
     /// The model calculated tables and columns are computed from: the session's, not the copy of it
     /// where a query's `DEFINE MEASURE` gives a measure another expression, as they are kept for
     /// every query. An evaluation over a model of its own (`State::dq_model`) keeps nothing.
@@ -5135,7 +5193,7 @@ impl Ctx<'_> {
     fn may_have_waiting(&self) -> bool {
         let tables = self.st.literal.values().filter_map(|(_, t)| t.as_ref().ok());
         let waits = |t: &Arc<LiteralTable>| t.waiting.values().any(|c| c.ready().is_none());
-        !self.s.read_rows.is_empty() || tables.into_iter().any(waits)
+        !self.s.read_rows.is_empty() || !self.s.read_rows.fetched.is_empty() || tables.into_iter().any(waits)
     }
 
     fn literal_possible(&self, table: &str) -> bool {
@@ -5180,6 +5238,21 @@ impl Ctx<'_> {
             });
             // (stopped because its caller left, it says nothing of the table)
             if data.is_ok() || !self.s.is_cancelled() {
+                self.st.literal.insert(lower, (key, data.clone()));
+            }
+            return data;
+        }
+        if let Some(rows) = (self.s.read_rows.fetched).table(self.model, t, self.st.memory.pool()) {
+            let data = if rows.rows > self.limits.table_rows {
+                Err(Miss::Error(format!(
+                    "table '{}' has more than {} rows (preview limit)",
+                    t.name, self.limits.table_rows
+                )))
+            } else {
+                self.s.preview.set_pending();
+                Ok(kept::as_asked(Arc::new(rows)))
+            };
+            if data.is_ok() || keep_errors {
                 self.st.literal.insert(lower, (key, data.clone()));
             }
             return data;
@@ -5316,27 +5389,12 @@ impl Ctx<'_> {
     /// earlier one, or read from elsewhere, and on an error, which [`Self::column`] gives.
     fn checked(&mut self, table: &str, column: &str) -> Option<Arc<ColData>> {
         let model = self.model;
-        let t = model_table(model, table)?;
-        let c = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))?;
+        let (t, c, fingerprint) = self.unsaved_column(table, column)?;
         // (read whole then, but for more rows than that would take of those an import read)
-        let one = t.columns.len() == 1 && !self.s.read_rows.hold_more_than(self.limits.table_rows, &t.name);
-        if one || c.expression.is_some() || self.stored(table).ok()?.is_some() || self.kept(table).is_some() {
+        if t.columns.len() == 1 && !self.s.read_rows.hold_more_than(self.limits.table_rows, &t.name) {
             return None;
         }
-        if crate::storage_mode::is_direct_query(model, t) || self.dual_from_source(t) {
-            return None;
-        }
-        let fingerprint = literal_key(t);
-        let lower = t.name.to_lowercase();
-        if self
-            .st
-            .literal
-            .get(&lower)
-            .is_some_and(|(k, _)| *k == fingerprint)
-        {
-            return None;
-        }
-        let key = (lower, c.name.to_lowercase());
+        let key = (t.name.to_lowercase(), c.name.to_lowercase());
         if let Some((k, data)) = self.st.checked.get(&key)
             && *k == fingerprint
         {
@@ -5364,6 +5422,18 @@ impl Ctx<'_> {
         };
         self.st.checked.insert(key, (fingerprint, Arc::clone(&data)));
         Some(data)
+    }
+
+    /// Whether the rows an import read say by themselves that the column can be a "one" side; `false` when they do not,
+    /// or are not there: [`Self::checked`] and [`Self::column`] tell.
+    fn has_keys_as_read(&mut self, table: &str, column: &str) -> bool {
+        let model = self.model;
+        let Some((t, c, _)) = self.unsaved_column(table, column) else {
+            return false;
+        };
+        let root = self.s.data_root.as_deref();
+        !kept::slot(self.s, model, t, root).is_some_and(|k| k.is_kept())
+            && (self.s.read_rows).has_keys((model, t), &self.s.privacy, root, &c.name)
     }
 
     /// Whether calculated table `t`, which the data does not hold, is computed here
@@ -8723,8 +8793,15 @@ impl Eval<'_, '_> {
                 continue;
             };
             let texts = |o: &Operand| match o {
-                Operand::Col { table, .. } => general::column_texts(self.ctx.model, table),
-                _ => None,
+                // (a list of DAX: constants, not members)
+                Operand::Col { table, .. } => {
+                    let of = general::column_texts(self.ctx.model, table);
+                    general::Matched {
+                        listed: of,
+                        compared: of,
+                    }
+                }
+                _ => general::Matched::default(),
             };
             let Some(cc) = general::CCond::compile(&cond, &|_o: &Operand| Some(0), &texts, lang) else {
                 return unsupported("a filter bicraft does not compile");
@@ -10980,7 +11057,7 @@ fn keep_rows(
     let all: Vec<&FieldRef> = v.fields.iter().map(|b| &b.field).chain(extra).collect();
     for c in conditions {
         let at = |o: &Operand| all.iter().position(|x| same_field(x, &operand_field(o)));
-        match general::CCond::compile(c, &at, &|_| None, ctx.text_order()) {
+        match general::CCond::compile(c, &at, &|_| general::Matched::default(), ctx.text_order()) {
             Some(cc) => grid
                 .rows
                 .retain(|r| cc.holds(&r.iter().map(general::out_v).collect::<Vec<_>>())),
@@ -11030,7 +11107,13 @@ fn finish_data(
     if made.is_none() {
         let whole = axis_order::sort(ctx, v, &mut grid, &plan.items);
         if !matches!(whole, Ok(true)) {
-            Sorter::new(ctx, v, &grid.is_group, &grid.groups).sort(&mut grid.rows);
+            let stop = ctx.s.stop_at(None);
+            let sorter = Sorter::new(ctx, v, &grid.is_group, &grid.groups);
+            if bicraft_scan::pool::stoppable(stop, || sorter.sort(&mut grid.rows)).is_err() {
+                // (its reader left: nobody is shown them, nor are they kept)
+                grid.rows.clear();
+                ctx.st.note_lack(Lacks::Order, crate::CANCELLED);
+            }
         }
         if let Err(f) = whole {
             ctx.st.note_lack(Lacks::Order, f.reason());
