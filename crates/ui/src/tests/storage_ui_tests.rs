@@ -169,3 +169,25 @@ fn cancel_keeps_the_mode_and_dual_is_sent_at_once_in_french() {
         })
     });
 }
+
+/// The status bar says when the oldest rows of the page were read: they stay until a refresh.
+#[test]
+fn the_note_of_a_direct_query_page_says_when_its_rows_were_read() {
+    let mut h = app_with("en", session);
+    assert_eq!(crate::storage_ui::live_note(h.state()), None);
+    let read = |at: &str| json!({"data": {"direct_query": {"live": true, "read_at": at}}});
+    let page = h.state().active_page();
+    let l = h.state_mut().loaded.as_mut().unwrap();
+    let mut snap = (*l.snap).clone();
+    let visuals = [
+        read("2026-12-28T14:05:09Z"),
+        read("2026-12-28T09:41:00Z"),
+        json!({"data": {}}),
+    ];
+    *snap
+        .pointer_mut(&format!("/report/pages/{page}/visuals"))
+        .unwrap() = json!(visuals);
+    l.snap = std::sync::Arc::new(snap);
+    let note = crate::storage_ui::live_note(h.state()).unwrap();
+    assert!(note.ends_with("(2026-12-28 09:41 UTC)"), "{note}");
+}

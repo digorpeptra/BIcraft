@@ -1,5 +1,6 @@
 //! Data ids → `.idf` blocks and the `.idfmeta` that describes them.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use super::{EncodeOptions, Runner, SegmentStatsOut};
@@ -39,15 +40,29 @@ pub(super) fn encode_hybrid(
     // (a column without rows has one segment)
     let segments = rows.div_ceil(seg_rows).max(1);
     let done: Vec<OnceLock<Result<Writer, Error>>> = (0..segments).map(|_| OnceLock::new()).collect();
+    // (the ids of a dictionary made of the codes' values follow the codes: nothing to look up)
+    let following = by_code.iter().zip(NULL_DATA_ID..).all(|(id, next)| *id == next);
+    let most = u32::try_from(by_code.len()).unwrap_or(u32::MAX);
     let finished = run(segments, &|i| {
         let Some(slot) = done.get(i) else {
             return;
         };
         let first = i.saturating_mul(seg_rows);
         let here = seg_rows.min(rows.saturating_sub(first));
-        let ids: Vec<u32> = codes.map_range(from.saturating_add(first), here, |c| {
-            by_code.get(c as usize).copied().unwrap_or(NULL_DATA_ID)
-        });
+        let rows = from.saturating_add(first);
+        let ids: Vec<u32> = if following {
+            let id = |c: u32| {
+                if c < most {
+                    c.wrapping_add(NULL_DATA_ID)
+                } else {
+                    NULL_DATA_ID
+                }
+            };
+            codes.map_range(rows, here, id)
+        } else {
+            let id = |c: u32| by_code.get(c as usize).copied().unwrap_or(NULL_DATA_ID);
+            codes.map_range(rows, here, id)
+        };
         let mut w = Writer::default();
         let _ = slot.set(w.hybrid(&ids, value_encoded, options).map(|()| w));
     });
@@ -141,6 +156,24 @@ impl Writer {
         }
     }
 
+    /// [`Writer::block`] of `ids` packed over `base`, in `words` words.
+    fn packed(&mut self, ids: &[u32], base: u32, width: u8, words: usize) -> Result<DataObject, Error> {
+        let object = self.block(&[], 0);
+        let head = self.idf.len();
+        self.idf.reserve(words.saturating_mul(8));
+        if !bitpack::pack_over(ids, base, width, &mut self.idf) {
+            return Err(Error::LimitExceeded("bit packing failed".into()));
+        }
+        self.idf.resize(head.saturating_add(words.saturating_mul(8)), 0);
+        if let Some(size) = head.checked_sub(8).and_then(|at| self.idf.get_mut(at..head)) {
+            size.copy_from_slice(&(words as u64).to_le_bytes());
+        }
+        Ok(DataObject {
+            words: words as u64,
+            ..object
+        })
+    }
+
     fn primary(&mut self, entries: &[Entry]) -> (DataObject, usize) {
         let allocated = allocated_entries(entries.len());
         let mut payload = Vec::with_capacity(entries.len() * 8);
@@ -156,15 +189,20 @@ impl Writer {
         if u32::try_from(ids.len()).is_err() {
             return Err(Error::LimitExceeded(format!("{records} rows in a segment")));
         }
-        let (mut min, mut max, mut has_nulls) = (u32::MAX, 0u32, false);
+        let (mut min, mut max) = (u32::MAX, 0u32);
+        let mut least = u32::MAX;
         for &id in ids {
-            if id == NULL_DATA_ID {
-                has_nulls = true;
-            } else {
-                min = min.min(id);
-                max = max.max(id);
-            }
+            // (the blank's id is the least there is: less one more than it, it is the greatest number)
+            min = min.min(id.wrapping_sub(FIRST_DATA_ID));
+            least = least.min(id);
+            max = max.max(id);
         }
+        let has_nulls = least == NULL_DATA_ID;
+        (min, max) = if max <= NULL_DATA_ID {
+            (u32::MAX, 0)
+        } else {
+            (min.wrapping_add(FIRST_DATA_ID), max)
+        };
         let only_blanks = has_nulls && min > max;
         if min > max {
             (min, max) = (NULL_DATA_ID, NULL_DATA_ID);
@@ -183,13 +221,10 @@ impl Writer {
         let width = width_for((max - base).max(1));
         let (entries, packed, rle_runs) = rle_split(ids, options.rle_min_run);
         let others = entries.len() as u64 - rle_runs;
-        let relative: Vec<u32> = packed.iter().map(|&id| id - base).collect();
-        let packed_bytes = bitpack::pack(&relative, width)
-            .ok_or_else(|| Error::LimitExceeded("bit packing failed".into()))?;
         // Room for one extra value, as Desktop allocates.
         let sub_words = bitpack::words_needed(packed.len() + 1, width).unwrap_or(1);
         let (primary, allocated) = self.primary(&entries);
-        let sub = self.block(&packed_bytes, sub_words);
+        let sub = self.packed(&packed, base, width, sub_words)?;
         let used = entries.len() as u64;
         // An empty segment (engine-written: the DirectQuery partition of a hybrid table) has
         // base id 0 and bookmark bits 1.
@@ -316,7 +351,14 @@ impl Writer {
 /// A run whose id equals the marker the next bit-packed entry would carry
 /// (`0xFFFFFFFF − packed so far`) would be misread, so it is bit-packed instead; data ids
 /// never get that large in practice.
-fn rle_split(ids: &[u32], min_run: u32) -> (Vec<Entry>, Vec<u32>, u64) {
+fn rle_split(ids: &[u32], min_run: u32) -> (Vec<Entry>, Cow<'_, [u32]>, u64) {
+    // a run so long holds two rows `step` apart, both at multiples of it: without two such rows of one id,
+    // there is none and the rows are one entry
+    let step = (min_run / 2) as usize;
+    let apart = |of: &[u32]| of.first() != of.last();
+    if step > 0 && !ids.is_empty() && ids.windows(step.saturating_add(1)).step_by(step).all(apart) {
+        return (vec![(u32::MAX, ids.len() as u32)], Cow::Borrowed(ids), 0);
+    }
     let mut entries: Vec<Entry> = Vec::new();
     let mut runs = 0u64;
     let mut packed: Vec<u32> = Vec::new();
@@ -349,7 +391,7 @@ fn rle_split(ids: &[u32], min_run: u32) -> (Vec<Entry>, Vec<u32>, u64) {
     if let Some(from) = pending_from {
         flush(&mut entries, &mut packed, from, ids.len());
     }
-    (entries, packed, runs)
+    (entries, Cow::Owned(packed), runs)
 }
 
 /// RLE entries allocated for `used` entries: the next power of two above `used`, at least 16.

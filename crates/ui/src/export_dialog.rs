@@ -360,6 +360,7 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang) {
                     ))
                     .color(t.ok),
                 );
+                crate::past_currency::show(ui, crate::past_currency::said(v, l).as_deref(), t.text);
                 if v.get("truncated").and_then(Value::as_bool) == Some(true) {
                     ui.label(
                         RichText::new(l.t(

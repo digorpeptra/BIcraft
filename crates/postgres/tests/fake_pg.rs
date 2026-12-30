@@ -1222,6 +1222,95 @@ fn rows_decoded_into_columns_load_as_the_general_path() {
     }
 }
 
+/// G855: a query that ends with a type step is streamed, and loads what the evaluator loads: every type to
+/// every other, numbers no currency holds or rounds, texts that are no number, blanks, another culture.
+#[test]
+fn a_type_step_over_a_table_is_streamed_and_loads_as_the_general_path() {
+    let srv = fake::start(Script::new(
+        USER,
+        PASSWORD,
+        Arc::new(|q: &str| {
+            if q == sql::OBJECTS {
+                let columns = ["nspname", "relname", "relkind"].map(|n| (n, oid::TEXT));
+                return Reply::rows(&columns, &[&[Some("public"), Some("g139"), Some("r")]]);
+            }
+            let Reply::Rows { columns, mut rows } = g139() else {
+                return answer(q);
+            };
+            rows.truncate(1_200);
+            Reply::Rows { columns, rows }
+        }),
+    ))
+    .unwrap();
+    let opts = options(&connector(USER, PASSWORD));
+    let table = format!(
+        "PostgreSQL.Database(\"{}\", \"sales\"){{[Schema=\"public\",Item=\"g139\"]}}[Data]",
+        srv.server()
+    );
+    let show =
+        |c: &bicraft_data::ColumnData, kind| format!("{} {:?} {kind:?} {:?}", c.name, c.data_type, c.values);
+    let names = [
+        "id", "big", "qty", "amount", "city", "code", "day", "at", "ratio", "flag", "tag", "stamp", "doc",
+    ];
+    let types = [
+        "Currency.Type",
+        "Int64.Type",
+        "type number",
+        "Percentage.Type",
+        "type text",
+        "type date",
+        "type datetime",
+        "type logical",
+    ];
+    // each column to a type of its own, and to each type in turn
+    for turn in 0..types.len() {
+        let list: Vec<String> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("{{\"{n}\", {}}}", types[(i + turn) % types.len()]))
+            .collect();
+        let culture = if turn % 2 == 0 { "" } else { ", \"fr-FR\"" };
+        let step = |of: &str| {
+            format!(
+                "let t = {table}, k = Table.TransformColumnTypes({of}, {{{}}}{culture}) in k",
+                list.join(", ")
+            )
+        };
+        let whole = load_m_with(&step("Table.Buffer(t)"), &opts).unwrap();
+        let mut got: Vec<bicraft_data::ColumnData> = Vec::new();
+        let mut take = |c: bicraft_data::Chunk| {
+            let t = c.into_table()?;
+            if got.is_empty() {
+                got = t.columns().to_vec();
+            } else {
+                for (g, c) in got.iter_mut().zip(t.columns()) {
+                    g.values.extend(c.values.iter().cloned());
+                }
+            }
+            Ok(())
+        };
+        let read = bicraft_data::m::load_m_chunks(&step("t"), &opts, &mut take).unwrap();
+        let bicraft_data::m::Chunked::Streamed { columns, rows } = read else {
+            panic!("turn {turn}: evaluated whole");
+        };
+        assert_eq!(rows, 1_200);
+        for (i, (g, w)) in got.iter().zip(whole.columns()).enumerate() {
+            assert!(
+                show(g, columns.date_kind(i)) == show(w, whole.date_kind(i)),
+                "turn {turn}: {} {}",
+                w.name,
+                list[i]
+            );
+        }
+        assert_eq!(got.len(), whole.columns().len());
+    }
+    // a column that is not there is the evaluator's to report
+    let missing = format!("let t = {table} in Table.TransformColumnTypes(t, {{{{\"none\", type text}}}})");
+    let mut ignore = |_: bicraft_data::Chunk| Ok(());
+    let said = bicraft_data::m::load_m_chunks(&missing, &opts, &mut ignore).unwrap_err();
+    assert_eq!(said, load_m_with(&missing, &opts).unwrap_err());
+}
+
 /// An answer of many rows, which several threads decode, ends as one decoded in turn: with the error of
 /// a row far into it, at the cap, or when the receiver refuses a chunk; the connection is used again
 /// where it was.
@@ -2032,4 +2121,249 @@ fn odbc_connection_strings_of_the_vertica_driver_run_through_the_connector() {
         assert!(e.contains(says) && !e.contains("Hunter2"), "{bad}: {e}");
     }
     assert_eq!(srv.seen().queries.len(), before);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A large table read by several connections
+// ---------------------------------------------------------------------------------------------
+
+/// Pages of a range, and rows on each page of the table the fake server has.
+const RANGE: usize = 4_096;
+const PER_PAGE: usize = 3;
+
+/// The tests that read a large table, one after the other: they share the connections a process may open.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the fake server refuses.
+#[derive(Clone, Copy, PartialEq)]
+enum Refuses {
+    Nothing,
+    Snapshots,
+    Joins,
+    /// A value of the third range does not decode.
+    Value,
+}
+
+/// A server with the table `public.large` of `pages` pages, that the catalogue says to have `listed`.
+fn large(pages: usize, listed: Option<&'static str>, refuses: Refuses) -> FakeServer {
+    let error = |code: &str| Reply::Error(code.into(), "no".into());
+    fake::start(Script::new(
+        USER,
+        PASSWORD,
+        Arc::new(move |q: &str| {
+            if q == sql::OBJECTS {
+                let columns = ["nspname", "relname", "relkind", "loose", "pages"].map(|n| (n, oid::TEXT));
+                let mut columns = columns.to_vec();
+                columns[4].1 = oid::INT4;
+                return Reply::rows(
+                    &columns,
+                    &[&[Some("public"), Some("large"), Some("r"), None, listed]],
+                );
+            }
+            if q.contains("pg_export_snapshot") {
+                if refuses == Refuses::Snapshots {
+                    return error("0A000");
+                }
+                let pages = pages.to_string();
+                return Reply::rows(
+                    &[("s", oid::TEXT), ("p", oid::INT8)],
+                    &[&[Some("0003-1"), Some(&pages)]],
+                );
+            }
+            if q.contains("SET TRANSACTION SNAPSHOT") {
+                return if refuses == Refuses::Joins {
+                    error("22023")
+                } else {
+                    assert!(q.contains("'0003-1'"), "{q}");
+                    Reply::rows(&[("ok", oid::INT4)], &[&[Some("1")]])
+                };
+            }
+            if q.starts_with("ROLLBACK") {
+                return Reply::rows(&[("ok", oid::INT4)], &[&[Some("1")]]);
+            }
+            let page = |after: &str| -> Option<usize> {
+                let at = q.split(after).nth(1)?;
+                at.split(',').next()?.parse().ok()
+            };
+            let from = page(">= '(").unwrap_or(0);
+            let to = page("< '(").unwrap_or(pages);
+            let value = |row: usize| {
+                let bad = refuses == Refuses::Value && row == RANGE * PER_PAGE * 2 + 5;
+                Some(
+                    if bad {
+                        "a0"
+                    } else {
+                        "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+                    }
+                    .to_string(),
+                )
+            };
+            Reply::Rows {
+                columns: vec![("n".into(), oid::INT4), ("id".into(), oid::UUID)],
+                rows: if q.contains("LIMIT 0") {
+                    Vec::new()
+                } else {
+                    (from * PER_PAGE..to * PER_PAGE)
+                        .map(|i| vec![Some(i.to_string()), value(i)])
+                        .collect()
+                },
+            }
+        }),
+    ))
+    .unwrap()
+}
+
+/// The numbers of the rows of `public.large`, as the load gets them.
+fn numbers(srv: &FakeServer) -> Result<Vec<CellValue>, Error> {
+    let body = format!(
+        "let S = PostgreSQL.Database(\"{}\", \"db\") in S{{[Schema=\"public\",Item=\"large\"]}}[Data]",
+        srv.server()
+    );
+    let t = load_m_with(&body, &options(&connector(USER, PASSWORD)))?;
+    Ok(col(&t, "n").to_vec())
+}
+
+/// Each page is asked for once, in one snapshot, and the rows come in the table's order; the connections
+/// are those the server gives, and one reads it all when there is no snapshot to share.
+#[test]
+fn a_large_table_is_read_by_ranges_of_its_pages_in_order() {
+    let _alone = alone();
+    let pages = RANGE * 4 + 9;
+    let whole: Vec<CellValue> = (0..pages * PER_PAGE).map(|i| CellValue::Int(i as i64)).collect();
+    // (this machine may have one processor, which reads by one connection)
+    let several = std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+    for (listed, refuses) in [
+        (Some("20000"), Refuses::Nothing),
+        // never analysed: its size is asked for
+        (Some("-1"), Refuses::Nothing),
+        (Some("20000"), Refuses::Joins),
+        (Some("20000"), Refuses::Snapshots),
+        // a small table, and one that has no pages to range over (a view, a server before 14)
+        (Some("12"), Refuses::Nothing),
+        (None, Refuses::Nothing),
+    ] {
+        let srv = large(pages, listed, refuses);
+        assert!(numbers(&srv).unwrap() == whole, "{listed:?}");
+        let seen = srv.seen();
+        let ran: Vec<&String> = seen.prepared.iter().filter(|q| !q.contains("LIMIT 0")).collect();
+        let ranges = ran.iter().filter(|q| q.contains("ctid <")).count();
+        let ranged = several && refuses != Refuses::Snapshots && matches!(listed, Some("20000" | "-1"));
+        assert_eq!(ranges, if ranged { 4 } else { 0 }, "{ran:?}");
+        let joined = seen
+            .queries
+            .iter()
+            .filter(|q| q.contains("SET TRANSACTION SNAPSHOT"))
+            .count();
+        assert_eq!(joined > 0, ranged, "{:?}", seen.queries);
+    }
+}
+
+/// A value that does not decode is the error one connection gives, whichever range has it.
+#[test]
+fn an_error_in_a_range_is_the_reads() {
+    let _alone = alone();
+    let pages = RANGE * 4 + 9;
+    let messages = [Some("20000"), None].map(|listed| {
+        let srv = large(pages, listed, Refuses::Value);
+        numbers(&srv).unwrap_err().to_string()
+    });
+    assert!(messages[0].contains("`id`"), "{messages:?}");
+    assert_eq!(messages[0], messages[1]);
+}
+
+/// The database of [`real_server_opt_in`], where it makes and drops `public.bicraft_pages`: a table that
+/// others change while it is read is read as it was at one moment, by several connections as by one.
+#[test]
+fn a_table_that_changes_is_read_as_it_was_at_one_moment() {
+    let _alone = alone();
+    let var = |n: &str| std::env::var(n).ok();
+    let (Some(server), Some(user), Some(password)) = (
+        var("BICRAFT_POSTGRESQL_TEST_SERVER"),
+        var(bicraft_postgres::USER_ENV),
+        var(bicraft_postgres::PASSWORD_ENV),
+    ) else {
+        eprintln!("note: BICRAFT_POSTGRESQL_TEST_SERVER, _USER or _PASSWORD is unset; skipped");
+        return;
+    };
+    let db = var("BICRAFT_POSTGRESQL_TEST_DATABASE").unwrap_or_else(|| "postgres".into());
+    let c = connector_with(&user, &password, Settings::from_env().unwrap());
+    let run = |statement: &str| {
+        let args = [
+            Arg::Text(server.clone()),
+            Arg::Text(db.clone()),
+            Arg::Record(vec![(
+                "Query".into(),
+                Arg::Text(format!("{statement}; SELECT 1 AS ok")),
+            )]),
+        ];
+        let mut source = c.open("PostgreSQL.Database", &args).unwrap();
+        source.fetch(&RemoteQuery::default(), 1).unwrap();
+    };
+    const ROWS: usize = 700_000;
+    run("DROP TABLE IF EXISTS public.bicraft_pages");
+    run(&format!(
+        "CREATE TABLE public.bicraft_pages AS SELECT i::int8 AS id, 100::int8 AS held, \
+         CASE WHEN i % 7 = 0 THEN NULL ELSE (i / 100.0)::numeric(18, 4) END AS n, i / 7.0::float8 AS x, \
+         CASE WHEN i % 5 = 0 THEN NULL ELSE 'text ' || (i % 1000) END AS t, i % 2 = 0 AS b, \
+         DATE '1990-01-01' + i % 20000 AS d, TIMESTAMP '2024-01-01' + i * interval '1 second' AS ts, \
+         repeat('p', 60) AS pad FROM generate_series(1, {ROWS}) AS s(i)"
+    ));
+    let m = |steps: &str| {
+        format!(
+            "let S = PostgreSQL.Database(\"{server}\", \"{db}\"), T = S{{[Schema=\"public\",Item=\"bicraft_pages\"]}}[Data] in {steps}"
+        )
+    };
+    let load = |steps: &str| load_m_with(&m(steps), &options(&c)).unwrap();
+    // a filter that every row passes has it read by one connection
+    let (several, one) = (load("T"), load("Table.SelectRows(T, each [id] > 0)"));
+    for name in ["id", "held", "n", "x", "t", "b", "d", "ts", "pad"] {
+        assert!(col(&several, name) == col(&one, name), "column {name}");
+    }
+    run("CREATE UNIQUE INDEX ON public.bicraft_pages (id)");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // what moves from a row to another, far from it, leaves the sum as it was: each move is a transaction, and
+        // hundreds end between the first connection's and the last one's
+        scope.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let moves = format!(
+                    "DO $$ BEGIN PERFORM set_config('synchronous_commit', 'off', false); \
+                     FOR i IN 1..3000 LOOP UPDATE public.bicraft_pages \
+                     SET held = held + CASE WHEN id <= {half} THEN 1000 ELSE -1000 END \
+                     WHERE id IN (1 + (i * 7919) % {half}, {ROWS} - (i * 7919) % {half}); COMMIT; END LOOP; END $$",
+                    half = ROWS / 2
+                );
+                let args = [
+                    Arg::Text(server.clone()),
+                    Arg::Text(db.clone()),
+                    Arg::Record(vec![("Query".into(), Arg::Text(moves))]),
+                ];
+                let mut source = c.open("PostgreSQL.Database", &args).unwrap();
+                // (it has run, and says it returned no rows)
+                let said = source.fetch(&RemoteQuery::default(), 1).unwrap_err();
+                assert!(said.message.contains("returned no rows"), "{}", said.message);
+            }
+        });
+        let sums: Vec<(usize, i64)> = (0..6)
+            .map(|_| {
+                // (connections signed in anew: the last one begins well after the first)
+                let c = connector_with(&user, &password, Settings::from_env().unwrap());
+                let t = load_m_with(&m("T"), &options(&c)).unwrap();
+                let held = col(&t, "held").iter().map(|v| match v {
+                    CellValue::Int(i) => *i,
+                    _ => 0,
+                });
+                (held.len(), held.sum())
+            })
+            .collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(sums, vec![(ROWS, 100 * ROWS as i64); 6]);
+    });
+    run("DROP TABLE public.bicraft_pages");
 }

@@ -3920,6 +3920,18 @@ fn load(app: &mut App) {
     app.run(c, Then::GetData(Step::Load(g)));
 }
 
+/// A folder's list for the Power Query editor: with its files' contents, which Combine files reads
+/// and a load leaves out, where the Navigator's query takes them away.
+fn whole_list(m: &str) -> String {
+    let source = m
+        .strip_prefix("let\n    Source = Folder.Files(")
+        .and_then(|_| m.split_once(",\n    #\"Removed Other Columns\" = Table.SelectColumns(Source,"));
+    match source {
+        Some((source, _)) => format!("{source}\nin\n    Source"),
+        None => m.to_string(),
+    }
+}
+
 /// Transform data: the checked items open in the Power Query editor as new queries (named as
 /// Load would name their tables); Close & Apply there loads them.
 fn transform(app: &mut App) {
@@ -3928,7 +3940,7 @@ fn transform(app: &mut App) {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|t| (s(t, "name"), s(t, "m")))
+        .map(|t| (s(t, "name"), whole_list(&s(t, "m"))))
         .collect();
     let root = c.params["data_root"].as_str().map(str::to_string);
     app.cmd.get_data = None;

@@ -714,7 +714,7 @@ fn model_brief(m: &SemanticModel) -> Value {
 
 pub(crate) fn model_get(s: &Session, params: &Value) -> Result<Value, String> {
     allow(params, &["detail", "culture"])?;
-    let refresh = crate::refresh_info::load(s);
+    let refresh = crate::refresh_info::shown(s);
     let m = model(s)?;
     let captions = captions_param(m, params)?;
     let mut out = match opt_str(params, "detail")?.unwrap_or("summary") {
@@ -799,7 +799,7 @@ fn find_table<'m>(m: &'m SemanticModel, name: &str) -> Result<&'m Table, String>
 
 pub(crate) fn table_get(s: &Session, params: &Value) -> Result<Value, String> {
     allow(params, &["name", "culture"])?;
-    let refresh = crate::refresh_info::load(s);
+    let refresh = crate::refresh_info::shown(s);
     let m = model(s)?;
     let captions = captions_param(m, params)?;
     let mut v = table_json(find_table(m, str_param(params, "name")?)?);

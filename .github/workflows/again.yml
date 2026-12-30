@@ -1,0 +1,62 @@
+name: again
+on:
+  push:
+    branches: ["ci/again*"]
+permissions:
+  contents: read
+jobs:
+  again:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - shell: bash
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update && rustup default 1.99.1
+          mkdir -p f/src && cd f
+          cat > Cargo.toml <<'T'
+          [package]
+          name = "f"
+          version = "0.0.0"
+          edition = "2024"
+          [dependencies]
+          stacker = "=0.1.25"
+          [profile.release]
+          debug = 1
+          T
+          cat > src/main.rs <<'T'
+          use std::hint::black_box;
+          fn touch(n: usize) -> u8 { let mut a = [0u8; 4096]; a[n % 4096] = 1; black_box(&mut a); if n == 0 { a[0] } else { touch(n - 1) ^ a[7] } }
+          fn work(kind: &str, size: usize, secs: f32) -> usize {
+              let start = std::time::Instant::now(); let mut n = 0;
+              while start.elapsed().as_secs_f32() < secs {
+                  match kind {
+                      "empty" => stacker::grow(size, || { black_box(n); }),
+                      "touch" => stacker::grow(size, || { black_box(touch(20)); }),
+                      "deep" => stacker::grow(size, || { black_box(touch(size / 4096 / 2)); }),
+                      "alloc" => stacker::grow(size, || { black_box(vec![1u8; 70_000]); }),
+                      _ => panic!(),
+                  }
+                  n += 1;
+              }
+              n
+          }
+          fn main() {
+              let a: Vec<String> = std::env::args().collect();
+              let (kind, mib, within, idle) = (a[1].clone(), a[2].parse::<usize>().unwrap(), a[3] == "in", a[4].parse::<usize>().unwrap());
+              for _ in 0..idle { std::thread::spawn(|| loop { std::thread::park_timeout(std::time::Duration::from_micros(80)); std::thread::yield_now(); }); }
+              let t = std::thread::spawn(move || if within { stacker::grow(16 << 20, || work(&kind, mib << 20, 2.0)) } else { work(&kind, mib << 20, 2.0) });
+              println!("{}", t.join().unwrap());
+          }
+          T
+          cargo build --release 2>&1 | tail -2
+      - shell: pwsh
+        run: |
+          $exe = (Resolve-Path f/target/release/f.exe).Path
+          foreach ($v in 'empty 16 in 0','empty 16 out 0','touch 16 in 0','touch 16 in 3','alloc 16 in 3','deep 16 in 0','touch 1 in 0','touch 64 in 0') {
+            foreach ($at in 1, 5) {
+              $n = if ($at -eq 1) { 20 } else { 200 }
+              $r = 1..$n | ForEach-Object -ThrottleLimit $at -Parallel { $a = $using:v -split ' '; $o = & $using:exe @a 2>&1 | Out-String; [pscustomobject]@{ code = $LASTEXITCODE; o = $o } }
+              "$v, $at at once: " + (($r | Group-Object code | ForEach-Object { "code $($_.Name) x$($_.Count)" }) -join ', ') + "; parts of the first: $($r[0].o.Trim())"
+            }
+          }
+          exit 0

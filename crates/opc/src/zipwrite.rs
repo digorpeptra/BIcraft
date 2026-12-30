@@ -144,6 +144,9 @@ fn deflate_piece(piece: &[u8], last: bool) -> Result<Vec<u8>> {
     if last {
         return Ok(enc.finish()?);
     }
+    // twice: where the deflater still held output, the first flush writes that and no mark of the end; nothing is held at
+    // the second, whose mark costs five bytes when there is one already
+    enc.flush()?;
     enc.flush()?;
     // the flushed stream; the encoder's final block goes to the emptied buffer it drops
     Ok(std::mem::take(enc.get_mut()))
@@ -410,4 +413,38 @@ pub(crate) fn write_parts<W: Write>(parts: &[Part], writer: W, opts: &WriteOptio
     r.extend_from_slice(&0u16.to_le_bytes()); // comment length
     out.put(&r)?;
     Ok(out.inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// A piece ends with what tells its end, wherever it is cut: else what follows it is read out of step, and the archive is
+    /// damaged. (The deflater keeps what one call has no room for: a piece that ends within the 258 bytes after it closed a
+    /// block had that left to write, and nothing else.)
+    #[test]
+    fn a_piece_cut_anywhere_is_read_back() {
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut data = String::new();
+        while data.len() < 200_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            data.push_str(&format!("<v>{}</v>", seed % 100_000));
+        }
+        let torn: Vec<usize> = (1_000..data.len())
+            .step_by(200)
+            .filter(|cut| {
+                let (piece, rest) = data.as_bytes().split_at(*cut);
+                let rest = &rest[..rest.len().min(100)];
+                let mut out = deflate_piece(piece, false).unwrap();
+                out.extend(deflate_piece(rest, true).unwrap());
+                let mut back = Vec::new();
+                let read = flate2::read::DeflateDecoder::new(&out[..]).read_to_end(&mut back);
+                read.is_err() || back != data.as_bytes()[..cut + rest.len()]
+            })
+            .collect();
+        assert_eq!(torn, [0usize; 0]);
+    }
 }

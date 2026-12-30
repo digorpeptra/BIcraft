@@ -117,6 +117,17 @@ impl Database {
         let path = dir.join("Shop.pbip");
         run(&mut s, "file.save_as", json!({"path": path}));
         self.calculated(&mut s, "Total", "ROW(\"sum\", SUM(A[qty]))");
+        // one whose columns the files list, as those of a table Desktop computed
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "Summed", "dax": "ROW(\"s\", 1)"}),
+        );
+        let own = s.model.as_mut().unwrap().table_mut("Summed").unwrap();
+        own.partitions[0].expression = Some("ROW(\"s\", SUM(A[qty]))".into());
+        s.dirty = true;
+        s.revision += 1;
+        run(&mut s, "file.save", json!({}));
         path
     }
 
@@ -180,8 +191,6 @@ impl Dice {
 struct Read {
     version: i64,
     query: u32,
-    /// The whole definition they were read under: a partial refresh drops the others' rows after it changed.
-    definition: u32,
 }
 
 /// What the files hold, as a user would reckon it.
@@ -206,9 +215,21 @@ impl Files {
     }
 }
 
-/// Random orders of refreshes, edits, saves and Desktop's writes: the PBIX saved has, for each table, the
-/// newest rows its present query gave, computed columns and tables follow them, and the database is not
-/// asked. When it would have to be, the save is refused with what to do.
+/// The one value of a query, with the tables the answer says have older rows; or why there is none.
+fn told(s: &mut Session, query: &str) -> Result<(Value, String), String> {
+    let v = s.execute(
+        "dax.evaluate",
+        &json!({"query": format!("EVALUATE ROW(\"x\", {query})")}),
+    )?;
+    let older = v["older_rows"].to_string();
+    assert_eq!(v["older_rows"].is_array(), v["warnings"].is_array(), "{v}");
+    Ok((v["results"][0]["rows"][0]["[x]"].clone(), older))
+}
+
+/// Random orders of refreshes, edits, saves and Desktop's writes: the open project shows, and the PBIX saved
+/// has, for each table, the newest rows its present query gave, computed columns and tables follow them, and
+/// the database is not asked. When it would have to be, the save is refused with what to do, and the
+/// project shows nothing or says that the rows are older.
 #[test]
 fn a_pbix_has_the_newest_rows_known_in_any_order_of_events() {
     let (mut saved, mut from_cache, mut refused) = (0, 0, 0);
@@ -219,7 +240,7 @@ fn a_pbix_has_the_newest_rows_known_in_any_order_of_events() {
         let project = db.project(&dir);
         let mut s = open(&project);
         let mut files = Files::default();
-        let (mut query, mut definition) = ([60u32; 2], [0u32; 2]);
+        let mut query = [60u32; 2];
         let (mut factor, mut name) = (2, "qty".to_string());
         let mut said = Vec::new();
         for step in 0..14u64 {
@@ -229,7 +250,6 @@ fn a_pbix_has_the_newest_rows_known_in_any_order_of_events() {
             let read = |t: usize| Read {
                 version,
                 query: query[t],
-                definition: definition[t],
             };
             match dice.roll(9) {
                 0 | 1 => {
@@ -249,8 +269,12 @@ fn a_pbix_has_the_newest_rows_known_in_any_order_of_events() {
                 2 | 3 => {
                     db.version.fetch_add(1, Ordering::SeqCst);
                     db.refresh(&mut s, Some(table));
-                    let before = files.kept.filter(|_| files.kept_is_newer).unwrap_or_default();
-                    let mut now = [0, 1].map(|t| before[t].filter(|r| r.definition == definition[t]));
+                    // the other table keeps the rows read for it that the cache does not have
+                    let before = files.kept.unwrap_or_default();
+                    let cached = |t: usize| {
+                        !files.kept_is_newer && files.cache.is_some_and(|c| c[t].query == query[t])
+                    };
+                    let mut now = [0, 1].map(|t| before[t].filter(|r| r.query == query[t] && !cached(t)));
                     now[t] = Some(Read {
                         version: version + 1,
                         ..read(t)
@@ -262,7 +286,6 @@ fn a_pbix_has_the_newest_rows_known_in_any_order_of_events() {
                 }
                 4 => {
                     query[t] += 1;
-                    definition[t] = query[t] * 1000;
                     // (the text alone: Close & Apply would read the database)
                     let m = db.query(["a", "b"][t], query[t]);
                     let model = s.model.as_mut().unwrap();
@@ -275,7 +298,6 @@ fn a_pbix_has_the_newest_rows_known_in_any_order_of_events() {
                 }
                 5 => {
                     factor += 1;
-                    definition[0] += 1;
                     let e = format!("A[{name}] * {factor}");
                     run(
                         &mut s,
@@ -292,7 +314,6 @@ fn a_pbix_has_the_newest_rows_known_in_any_order_of_events() {
                         json!({"table": "A", "name": name, "new_name": new}),
                     );
                     name = new;
-                    definition[0] += 1;
                     said.push(format!("renamed {name}"));
                 }
                 7 => {
@@ -317,9 +338,35 @@ fn a_pbix_has_the_newest_rows_known_in_any_order_of_events() {
             let at = format!("seed {seed}: {said:?}\n{files:?}");
             let want = [0, 1].map(|t| files.newest(t, query[t]));
             let to = dir.join("out.pbix");
+            let asked = db.srv.seen().logins.len();
+            let sums = [format!("SUM(A[{name}])"), "SUM(B[qty])".to_string()];
+            let shows = |s: &mut Session, of: &str| {
+                for (t, table) in ["A", "B"].into_iter().enumerate() {
+                    match (want[t], told(s, &sums[t])) {
+                        (Some(r), got) => assert_eq!(got.map(|g| g.0), Ok(r.version.into()), "{of} {at}"),
+                        (None, Ok((_, older))) => assert!(older.contains(table), "{of} {at}: {older}"),
+                        (None, Err(_)) => {}
+                    }
+                }
+                if let Some(a) = want[0] {
+                    assert_eq!(value(s, "SUM(A[Times])"), a.version * factor, "{of} {at}");
+                    assert_eq!(value(s, "SUM(Summed[s])"), a.version, "{of} {at}");
+                }
+            };
+            shows(&mut s, "in the session");
             // edits not saved yet go with the file, in a session of its own
             run(&mut s, "file.save", json!({}));
-            let asked = db.srv.seen().logins.len();
+            shows(&mut s, "saved");
+            shows(&mut open(&project), "opened again");
+            // another project has them too, in the file Desktop reads
+            if step % 5 == 0 && files.cache.is_some() && want.iter().all(Option::is_some) {
+                let copy = dir.join(format!("copy{step}/Shop.pbip"));
+                run(&mut open(&project), "file.save_as", json!({"path": copy}));
+                shows(&mut open(&copy), "saved as another project");
+                let _ = std::fs::remove_file(kept_file(&copy));
+                shows(&mut open(&copy), "in the cache of another project");
+            }
+            assert_eq!(db.srv.seen().logins.len(), asked, "{at}");
             let out = open(&project).execute("file.save_as", &json!({"path": to, "overwrite": true}));
             assert_eq!(db.srv.seen().logins.len(), asked, "{at}");
             let [Some(a), Some(b)] = want else {
@@ -361,8 +408,20 @@ fn the_age_of_the_rows_goes_with_them() {
     let cache = dir.join("old.abf");
     std::fs::copy(cache_file(&project), &cache).unwrap();
     db.version.store(7, Ordering::SeqCst);
+    let older =
+        run(&mut open(&project), "table.get", json!({"name": "A"}))["refresh"]["last_refresh"].clone();
     let read = db.refresh(&mut open(&project), None)["refreshed_at"].clone();
     at(&cache_file(&project), 0);
+    // what the project tells of the rows it shows
+    let mut s = open(&project);
+    let told = run(&mut s, "table.get", json!({"name": "A"}));
+    assert_eq!(
+        told["refresh"]["last_refresh"], read,
+        "not {older}, the cache's: {told}"
+    );
+    assert_eq!(told["partitions"][0]["refresh"]["refreshed_time"], read, "{told}");
+    let model = run(&mut s, "model.get", json!({"detail": "full"}));
+    assert_eq!(model["refresh"]["last_refresh"], read);
     // the clock of the refresh is whole seconds: the save is made in another one
     std::thread::sleep(Duration::from_millis(1100));
 
@@ -674,4 +733,89 @@ fn each_partition_has_its_rows() {
         [("2026Q10101", 1), ("2026Q10102", 2), ("2026Q10103", 1)],
         "{parts:?}"
     );
+}
+
+/// A redacted copy of a project whose last refresh is newer than Desktop's `cache.abf` has the rows
+/// of that refresh, and its columns computed from them.
+#[test]
+fn a_redacted_copy_has_the_rows_of_the_last_refresh() {
+    let dir = TempDir::new("engine-kept-rows-redacted");
+    let db = Database::start();
+    let project = db.project(&dir);
+    desktop_refreshes(&db, &project);
+    at(&cache_file(&project), 1);
+    db.version.store(7, Ordering::SeqCst);
+    db.refresh(&mut open(&project), None);
+    at(&kept_file(&project), 2);
+    let copy = dir.join("shared/Copy.pbip");
+    run(
+        &mut Session::new(),
+        "file.redact",
+        json!({"path": project, "out": copy}),
+    );
+    let mut s = open(&copy);
+    assert_eq!(value(&mut s, "SUM(A[qty])"), json!(7));
+    assert_eq!(value(&mut s, "SUM(A[Times])"), json!(14));
+}
+
+/// A parameter changed: the rows `cache.abf` has are older than the model, which the answers, the state and
+/// the PBIX saved say until a refresh; those of a table that does not read it are not.
+#[test]
+fn older_rows_are_said_until_the_refresh() {
+    let db = Database::start();
+    let dir = TempDir::new("engine-kept-rows-older");
+    let project = db.project(&dir);
+    let mut s = open(&project);
+    let limit = "60 meta [IsParameterQuery=true, Type=\"Number\", IsParameterQueryRequired=true]";
+    run(
+        &mut s,
+        "expression.add",
+        json!({"name": "Limit", "expression": limit}),
+    );
+    let model = s.model.as_mut().unwrap();
+    let own = model.tables.iter_mut().find(|x| x.name == "A").unwrap();
+    let m = own.partitions[0].expression.clone().unwrap();
+    own.partitions[0].expression = Some(m.replace("0, 0, 0, 60", "0, 0, 0, Limit"));
+    s.dirty = true;
+    s.revision += 1;
+    run(&mut s, "file.save", json!({}));
+    desktop_refreshes(&db, &project);
+    let mut s = open(&project);
+    let one = |s: &mut Session| told(s, "SUM(A[qty])").unwrap();
+    let state = |s: &mut Session| run(s, "model.data_state", json!({}))["stale"].clone();
+    assert_eq!(one(&mut s), (json!(1), "null".into()));
+    assert_eq!(state(&mut s), json!([]));
+
+    db.version.store(4, Ordering::SeqCst);
+    run(&mut s, "parameter.set", json!({"values": {"Limit": 50}}));
+    for again in ["changed", "saved", "opened again"] {
+        assert_eq!(one(&mut s), (json!(1), "[\"A\"]".into()), "{again}");
+        assert_eq!(value(&mut s, "SUM(Summed[s])"), json!(1), "{again}");
+        assert_eq!(
+            told(&mut s, "SUM(B[qty])").unwrap(),
+            (json!(1), "null".into()),
+            "{again}"
+        );
+        let rows = run(&mut s, "table.rows", json!({"table": "A"}));
+        assert_eq!(rows["older_rows"], json!(["A"]), "{again}");
+        assert_eq!(state(&mut s), json!(["A"]), "{again}");
+        run(&mut s, "file.save", json!({}));
+        if again == "saved" {
+            s = open(&project);
+        }
+    }
+    let out = run(
+        &mut open(&project),
+        "file.save_as",
+        json!({"path": dir.join("Older.pbix")}),
+    );
+    assert!(
+        out["warnings"].to_string().contains("written for A are older"),
+        "{out}"
+    );
+
+    db.refresh(&mut s, None);
+    assert_eq!(one(&mut s), (json!(4), "null".into()));
+    assert_eq!(state(&mut s), json!([]));
+    assert_eq!(one(&mut open(&project)), (json!(4), "null".into()));
 }

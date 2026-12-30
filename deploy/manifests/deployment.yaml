@@ -49,7 +49,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: bicraft
-          image: bicraft:0.15.2
+          image: bicraft:0.16.0
           imagePullPolicy: IfNotPresent
           args:
             - --root
@@ -103,9 +103,9 @@ spec:
               value: json
             - name: BICRAFT_SPILL_DIR
               value: /tmp
-            # Sizing (an admin setting): pod memory limit = BICRAFT_MEMORY_LIMIT + 64 MiB.
+            # Sizing (an admin setting): pod memory limit = BICRAFT_MEMORY_LIMIT, half of it and 256 MiB.
             - name: BICRAFT_MEMORY_LIMIT
-              value: 1984M
+              value: 1152M
             - name: BICRAFT_SCAN_THREADS
               value: "2"
             - name: BICRAFT_AGG_THREADS
@@ -151,10 +151,10 @@ spec:
           resources:
             requests:
               cpu: "2"
-              memory: 2048Mi
+              memory: 1984Mi
             limits:
               cpu: "2"
-              memory: 2048Mi
+              memory: 1984Mi
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false

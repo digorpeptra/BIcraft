@@ -122,6 +122,7 @@ pub(super) fn same_refusal(why: &str, variable: &str) -> bool {
 
 #[test]
 fn the_first_rows_of_a_matrix_are_the_general_evaluators() {
+    let _evaluator = crate::preview::by_evaluator();
     let cases = var("BICRAFT_FUZZ_CASES", 240);
     let start = var("BICRAFT_FUZZ_SEED", 0x0762_0001);
     let read = LEVEL_TOPS.with(std::cell::Cell::get);

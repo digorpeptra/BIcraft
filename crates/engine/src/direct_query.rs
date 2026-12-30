@@ -9,6 +9,8 @@
 //! evaluated over them as over imported rows. Nothing is written into the saved file. Without the
 //! connector allowed, the table stays "not evaluated: DirectQuery", as before.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -17,6 +19,11 @@ use crate::params::allow;
 /// Rows a DirectQuery table may bring back by default, and at most.
 pub(crate) const DEFAULT_MAX_ROWS: usize = 1_000_000;
 pub(crate) const MAX_MAX_ROWS: usize = 50_000_000;
+/// The longest age of the rows kept that can be asked for, in seconds: a day.
+const MAX_MAX_AGE: u64 = 86_400;
+/// How long the error of a source that the network failed is told before the source is asked again: a network that is down makes
+/// whoever asks wait each time.
+const RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 /// The session's DirectQuery settings (never saved or journaled).
 #[derive(Debug, Clone, Default, Hash)]
@@ -26,9 +33,13 @@ pub(crate) struct Settings {
     pub allow: Vec<String>,
     /// Most rows one source query may return (0: [`DEFAULT_MAX_ROWS`]).
     pub max_rows: usize,
-    /// Bumped by every change and by `model.refresh`: the rows kept from the sources are read
-    /// again.
+    /// Bumped by every change, by `model.refresh` and by the settings of the sources
+    /// ([`changes_sources`]): the rows kept from the sources are read again.
     pub epoch: u64,
+    /// Oldest the rows kept may be when something is asked, in seconds (0: until a refresh).
+    pub max_age: u64,
+    /// How many times sources that failed were left to be asked again ([`renew`]).
+    pub retries: u64,
     /// Visuals read the tables' rows even when their source could group them
     /// (`preview_dq_agg.rs`): tests compare both paths with it.
     pub rows_only: bool,
@@ -58,9 +69,41 @@ impl Settings {
     }
 }
 
-/// `view.set_direct_query {allow_connectors, max_rows?}`.
+/// Before a command: the rows kept from the sources are read again when they are older than the session lets them be
+/// ([`Settings::max_age`]), and a source that the network failed is asked again after [`RETRY`]. Whether it did either.
+pub(crate) fn renew(s: &mut Session) -> bool {
+    if s.direct_query.allow.is_empty() {
+        return false;
+    }
+    let most = s.direct_query.max_age;
+    if most > 0 && s.preview.dq_older_than(Duration::from_secs(most)) {
+        s.direct_query.invalidate();
+        s.preview.dq_clear();
+        return true;
+    }
+    if s.preview.dq_failed_since(RETRY) {
+        s.direct_query.retries = s.direct_query.retries.wrapping_add(1);
+        s.preview.dq_forget_failures();
+        return true;
+    }
+    false
+}
+
+/// Whether the command `id` changes how the sources are read: as whom, through what, or how their data
+/// may be combined. It counts as a refresh, as a change of a query does: another account may see other rows.
+pub(crate) fn changes_sources(id: &str, p: &Value) -> bool {
+    match id {
+        "source.credentials" | "source.sign_in" | "source.sign_out" | "source.privacy"
+        | "source.firewall" => true,
+        // (without a setting, it tells the proxy in use)
+        "source.proxy" => p.as_object().is_some_and(|o| o.values().any(|v| !v.is_null())),
+        _ => false,
+    }
+}
+
+/// `view.set_direct_query {allow_connectors, max_rows?, max_age_seconds?}`.
 pub(crate) fn view_set_direct_query(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["allow_connectors", "max_rows"])?;
+    allow(p, &["allow_connectors", "max_rows", "max_age_seconds"])?;
     if p.get("allow_connectors").is_none_or(Value::is_null) {
         return Err(
             "`allow_connectors` is required: the connector families DirectQuery tables may query \
@@ -95,16 +138,25 @@ pub(crate) fn view_set_direct_query(s: &mut Session, p: &Value) -> Result<Value,
             .filter(|n| (1..=MAX_MAX_ROWS).contains(n))
             .ok_or_else(|| format!("`max_rows` must be a whole number from 1 to {MAX_MAX_ROWS}"))?,
     };
+    let max_age = match p.get("max_age_seconds") {
+        None | Some(Value::Null) => s.direct_query.max_age,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n <= MAX_MAX_AGE)
+            .ok_or_else(|| format!("`max_age_seconds` must be a whole number from 0 to {MAX_MAX_AGE}"))?,
+    };
     if !ordered.is_empty() {
         crate::sandbox::require_network(s, "DirectQuery evaluation")?;
     }
     s.direct_query.allow = ordered;
     s.direct_query.max_rows = max_rows;
+    s.direct_query.max_age = max_age;
     s.direct_query.invalidate();
     s.preview.dq_clear();
     Ok(json!({
         "allow_connectors": s.direct_query.allow,
         "max_rows": max_rows,
+        "max_age_seconds": max_age,
         "tables": tables(s),
     }))
 }

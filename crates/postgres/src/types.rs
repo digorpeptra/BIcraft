@@ -260,6 +260,50 @@ fn push_group(out: &mut String, g: i16, padded: bool) {
     }
 }
 
+/// A binary `numeric` as a whole number of units of its last decimal, and how many decimals it has; `None` for
+/// one that is no plain number of at most 18 digits (its text says it, or why there is none).
+fn numeric_units(bytes: &[u8]) -> Option<(i64, u32)> {
+    let (head, digits) = bytes.split_first_chunk::<8>()?;
+    let [n0, n1, w0, w1, s0, s1, d0, d1] = *head;
+    let ndigits = usize::try_from(i16::from_be_bytes([n0, n1])).ok()?;
+    let weight = i64::from(i16::from_be_bytes([w0, w1]));
+    let negative = match u16::from_be_bytes([s0, s1]) {
+        0x0000 => false,
+        0x4000 => true,
+        _ => return None,
+    };
+    let scale = u32::try_from(i16::from_be_bytes([d0, d1])).ok()?;
+    // groups of four digits: those before the point, and those that hold the decimals
+    let after = scale.div_ceil(4);
+    let before = weight.saturating_add(1).max(0);
+    if digits.len() != ndigits.checked_mul(2)? || before.saturating_add(i64::from(after)) > 4 {
+        return None;
+    }
+    let mut groups = digits
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|g| i64::from(i16::from_be_bytes(*g)));
+    let mut units = 0i64;
+    // (zero groups between the point and the first digit are not sent)
+    for place in (-i64::from(after)..before).rev() {
+        let group = if place <= weight {
+            groups.next().unwrap_or(0)
+        } else {
+            0
+        };
+        if !(0..10_000).contains(&group) {
+            return None;
+        }
+        units = units.checked_mul(10_000)?.checked_add(group)?;
+    }
+    if groups.any(|g| !(0..10_000).contains(&g)) {
+        return None;
+    }
+    let units = units / 10i64.pow(after * 4 - scale);
+    Some((if negative { -units } else { units }, scale))
+}
+
 /// [`numeric_text`] written to `out` (cleared first).
 pub fn numeric_text_into(bytes: &[u8], out: &mut String) -> Result<(), String> {
     out.clear();
@@ -359,6 +403,11 @@ fn decode_binary(
         FLOAT4 => RemoteValue::Double(f64::from(f32::from_be_bytes(fixed(b, "real")?))),
         FLOAT8 => RemoteValue::Double(f64::from_be_bytes(fixed(b, "double precision")?)),
         NUMERIC => {
+            if let Some((units, scale)) = numeric_units(b)
+                && out.scaled(units, scale)
+            {
+                return Ok(());
+            }
             numeric_text_into(b, scratch)?;
             out.decimal(scratch);
             return Ok(());
@@ -367,6 +416,9 @@ fn decode_binary(
             let d = i32::from_be_bytes(fixed(b, "date")?);
             if d == i32::MAX || d == i32::MIN {
                 return Err("an infinite date cannot be read".into());
+            }
+            if out.moment(i64::from(d).saturating_add(PG_EPOCH_DAY), 0) {
+                return Ok(());
             }
             date_of_days(i64::from(d))?
         }
@@ -380,7 +432,15 @@ fn decode_binary(
                 u32::try_from((us / 1000).min(86_399_999)).map_err(|_| "a time out of range".to_string())?;
             RemoteValue::Time { millis }
         }
-        TIMESTAMP => date_time(i64::from_be_bytes(fixed(b, "timestamp")?))?,
+        TIMESTAMP => {
+            let us = i64::from_be_bytes(fixed(b, "timestamp")?);
+            let day = us.div_euclid(MICROS_PER_DAY).saturating_add(PG_EPOCH_DAY);
+            // (an infinite one is a day no date has)
+            if u32::try_from(us.rem_euclid(MICROS_PER_DAY) / 1000).is_ok_and(|ms| out.moment(day, ms)) {
+                return Ok(());
+            }
+            date_time(us)?
+        }
         TIMESTAMPTZ => with_zone(date_time(i64::from_be_bytes(fixed(b, "timestamptz")?))?, 0),
         UUID => {
             out.text(&uuid_text(b)?);
@@ -612,6 +672,35 @@ mod tests {
         assert!(numeric_text(&numeric(2, 0, 0, 0, &[1])).is_err());
         assert!(numeric_text(&numeric(1, 0, 0x1234, 0, &[1])).is_err());
         assert!(numeric_text(&[0, 1]).is_err());
+    }
+
+    /// The units are the text's number, for every shape a server sends; what is no plain number has none.
+    #[test]
+    fn numeric_units_are_those_of_the_text() {
+        let mut some = 0;
+        for weight in -3i16..=4 {
+            for scale in 0i16..=9 {
+                for digits in [&[][..], &[1], &[9999], &[1, 2345], &[12, 0, 6780], &[1, 2, 3, 4]] {
+                    for sign in [0u16, 0x4000, 0xC000] {
+                        let n = i16::try_from(digits.len()).unwrap();
+                        let b = numeric(n, weight, sign, scale, digits);
+                        let Some((units, decimals)) = numeric_units(&b) else {
+                            continue;
+                        };
+                        some += 1;
+                        let text = numeric_text(&b).unwrap();
+                        let places = text.split_once('.').map_or(0, |(_, d)| d.len());
+                        assert_eq!(places, decimals as usize, "{text}");
+                        assert_eq!(text.replace('.', "").parse::<i64>().unwrap(), units, "{text}");
+                    }
+                }
+            }
+        }
+        assert!(some > 300, "{some}");
+        assert_eq!(numeric_units(&numeric(1, 0, 0xC000, 0, &[1])), None);
+        assert_eq!(numeric_units(&numeric(1, 0, 0, 0, &[10_000])), None);
+        assert_eq!(numeric_units(&numeric(2, 0, 0, 0, &[1])), None);
+        assert_eq!(numeric_units(&[0, 1]), None);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! the published schemas and of the visuals' catalog, the names of the file's own objects, a colour, a
 //! number format, a number of four digits at most, a text of two characters or without a letter or digit.
 
+use bicraft_scan::pool::Once as _;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -181,7 +182,7 @@ fn split(list: &str) -> impl Iterator<Item = String> + '_ {
 /// The words of the formats.
 fn words() -> &'static HashSet<String> {
     static WORDS: OnceLock<HashSet<String>> = OnceLock::new();
-    WORDS.get_or_init(|| {
+    WORDS.once(|| {
         let mut out = bicraft_pbir::vocabulary().clone();
         if let Ok(theme) = serde_json::from_str(bicraft_visuals::THEME_SCHEMA) {
             bicraft_pbir::words_of(&theme, &mut out);

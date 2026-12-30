@@ -221,34 +221,92 @@ pub fn keep_points<C: Borrow<Value>>(
         }
         of.push((c, s));
     }
-    let cats = cat_t.len();
-    let nser = ser.len().max(1);
+    let of = |r: usize| of.get(r).copied().unwrap_or((usize::MAX, 0));
+    let (rows, kept) = keep_numbered(&cat_t, (cats.len(), ser.len()), of, vals, y)?;
+    Some(Kept {
+        rows,
+        categories: cat_t.len(),
+        kept,
+        series_rows,
+    })
+}
+
+/// A value's place on a continuous axis, for a caller of [`keep_numbered`].
+pub fn place_of(x: &Value) -> Option<f64> {
+    axis_value(x)
+}
+
+/// The rule of [`keep_points`] over `rows` rows whose categories and series are numbered already, in order of first
+/// appearance: `places` is each category's place on the axis (none for no number or date), `of(r)` row `r`'s
+/// category and series, one of `series`. The rows kept, and of how many categories.
+pub fn keep_numbered(
+    places: &[Option<f64>],
+    (rows, series): (usize, usize),
+    of: impl Fn(usize) -> (usize, usize),
+    vals: usize,
+    y: impl Fn(usize, usize) -> Option<f64>,
+) -> Option<(Vec<bool>, usize)> {
+    let cats = places.len();
+    let nser = series.max(1);
     let lines = nser.saturating_mul(vals.max(1));
     if cats.saturating_mul(nser) <= MAX_POINTS {
         return None;
     }
-    // the categories in the axis' order (those without a place last, ties in order of appearance)
-    let t_of = |c: usize| cat_t.get(c).copied().flatten();
-    let mut order: Vec<usize> = (0..cats).collect();
-    order.sort_unstable_by(|a, b| match (t_of(*a), t_of(*b)) {
-        (Some(x), Some(y)) => x.total_cmp(&y).then(a.cmp(b)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => a.cmp(b),
-    });
-    let mut pos = vec![0usize; cats];
-    for (p, c) in order.iter().enumerate() {
-        if let Some(x) = pos.get_mut(*c) {
-            *x = p;
+    // the categories in the axis' order (those without a place last, ties in order of appearance); numbered in
+    // that order already when the rows are sorted by it
+    let t_of = |c: usize| places.get(c).copied().flatten();
+    let rising = places.iter().all(Option::is_some) && places.is_sorted_by(|a, b| a < b);
+    let mut order: Vec<usize> = Vec::new();
+    let mut pos: Vec<usize> = Vec::new();
+    if !rising {
+        order.extend(0..cats);
+        order.sort_unstable_by(|a, b| match (t_of(*a), t_of(*b)) {
+            (Some(x), Some(y)) => x.total_cmp(&y).then(a.cmp(b)),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => a.cmp(b),
+        });
+        pos.resize(cats, 0);
+        for (p, c) in order.iter().enumerate() {
+            if let Some(x) = pos.get_mut(*c) {
+                *x = p;
+            }
         }
     }
-    let placed: Vec<usize> = order.iter().copied().filter(|c| t_of(*c).is_some()).collect();
+    let ends = match rising {
+        true => cats.checked_sub(1).map(|last| (0, last)),
+        // (those without a place come last)
+        false => {
+            let mut placed = order.iter().copied().filter(|c| t_of(*c).is_some());
+            placed.next().map(|a| (a, placed.next_back().unwrap_or(a)))
+        }
+    };
     let nv = vals.max(1);
+    // every point (its category's place, its category, its line, its value) in the rows' order, read once: the
+    // search below goes over them for each number of bins it tries
+    let mut points: Vec<(usize, u32, u32, f64)> = Vec::with_capacity(rows.saturating_mul(vals));
+    for r in 0..rows {
+        let (c, s) = of(r);
+        let place = if rising {
+            c
+        } else {
+            pos.get(c).copied().unwrap_or(0)
+        };
+        for j in 0..vals {
+            let line = s.saturating_mul(nv).saturating_add(j);
+            if let (Some(y), Ok(c), Ok(line)) = (
+                y(r, j).filter(|y| y.is_finite()),
+                u32::try_from(c),
+                u32::try_from(line),
+            ) {
+                points.push((place, c, line, y));
+            }
+        }
+    }
     // the categories kept with `bins` bins, and how many: each line's low and high in each bin
     // (by (bin, series, value column): low, its category, high, its category), the ends, and
     // the categories without a place
     let kept_with = |bins: usize| -> (Vec<bool>, usize) {
-        let bin_of = |c: usize| pos.get(c).copied().unwrap_or(0).saturating_mul(bins) / cats;
         let mut keep_cat = vec![false; cats];
         let mut n = 0usize;
         let mut keep = |c: usize| {
@@ -259,58 +317,51 @@ pub fn keep_points<C: Borrow<Value>>(
                 n = n.saturating_add(1);
             }
         };
-        for c in (0..cats).filter(|c| t_of(*c).is_none()) {
-            keep(c);
+        if !rising {
+            for c in (0..cats).filter(|c| t_of(*c).is_none()) {
+                keep(c);
+            }
         }
-        if let (Some(a), Some(b)) = (placed.first(), placed.last()) {
-            keep(*a);
-            keep(*b);
+        if let Some((a, b)) = ends {
+            keep(a);
+            keep(b);
         }
-        let slots = bins.saturating_mul(nser).saturating_mul(nv);
-        let mut ext: Vec<Option<(f64, usize, f64, usize)>> = vec![None; slots];
-        for (r, (c, s)) in of.iter().enumerate() {
-            let b = bin_of(*c);
-            for j in 0..vals {
-                let Some(y) = y(r, j).filter(|y| y.is_finite()) else {
-                    continue;
-                };
-                let at = b
-                    .saturating_mul(nser)
-                    .saturating_add(*s)
-                    .saturating_mul(nv)
-                    .saturating_add(j);
-                let Some(e) = ext.get_mut(at) else {
-                    continue;
-                };
-                match e {
-                    None => *e = Some((y, *c, y, *c)),
-                    Some(e) => {
-                        if y < e.0 {
-                            (e.0, e.1) = (y, *c);
-                        }
-                        if y > e.2 {
-                            (e.2, e.3) = (y, *c);
-                        }
+        let slots = bins.saturating_mul(lines);
+        let mut ext: Vec<Option<(f64, u32, f64, u32)>> = vec![None; slots];
+        // the bin of the point before, and the places it holds: the next point is mostly in it too
+        let mut bin = 0usize;
+        let mut places = 0..0;
+        for (p, c, line, y) in &points {
+            if !places.contains(p) {
+                bin = p.saturating_mul(bins) / cats;
+                let from = |b: usize| b.saturating_mul(cats).div_ceil(bins.max(1));
+                places = from(bin)..from(bin.saturating_add(1));
+            }
+            let at = bin.saturating_mul(lines).saturating_add(*line as usize);
+            let Some(e) = ext.get_mut(at) else {
+                continue;
+            };
+            match e {
+                None => *e = Some((*y, *c, *y, *c)),
+                Some(e) => {
+                    if *y < e.0 {
+                        (e.0, e.1) = (*y, *c);
+                    }
+                    if *y > e.2 {
+                        (e.2, e.3) = (*y, *c);
                     }
                 }
             }
         }
         for (_, lo, _, hi) in ext.iter().flatten() {
-            keep(*lo);
-            keep(*hi);
+            keep(*lo as usize);
+            keep(*hi as usize);
         }
         (keep_cat, n)
     };
     let (keep_cat, kept) = most_bins(nser, lines, kept_with);
-    Some(Kept {
-        rows: of
-            .iter()
-            .map(|(c, _)| keep_cat.get(*c).copied().unwrap_or(true))
-            .collect(),
-        categories: cats,
-        kept,
-        series_rows,
-    })
+    let on = (0..rows).map(|r| keep_cat.get(of(r).0).copied().unwrap_or(true));
+    Some((on.collect(), kept))
 }
 
 /// The bins of a continuous axis over `series` legend series and `lines` lines (series × value
@@ -553,5 +604,18 @@ mod tests {
             );
             assert_eq!(got, want, "case {k}");
         }
+    }
+
+    #[test]
+    fn a_point_is_read_once_however_many_bins_are_tried() {
+        // G1090: the search for the most bins read a million points again at each number it tried
+        let cats: Vec<Value> = (0..20_000).map(|i| json!(i)).collect();
+        let read = std::cell::Cell::new(0usize);
+        let kept = keep_points(&cats, None, 2, |r, j| {
+            read.set(read.get() + 1);
+            Some(((r * 37 + j) % 101) as f64)
+        });
+        assert!(kept.is_some_and(|k| k.kept < k.categories), "reduced");
+        assert_eq!(read.get(), 2 * cats.len());
     }
 }

@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 
 use super::columns::ColumnRows;
 use super::every::{Dress, Part};
+use super::untotalled::Level;
 use super::{Ctx, Fail, Item, Keep, Plan, Query, columns, finish_data, format, general, grid};
 
 /// Most levels of one hierarchy evaluated (Desktop has no such limit; deeper levels are rare;
@@ -415,48 +416,107 @@ pub(super) fn with_fields(v: &Visual, keep: &[bool]) -> Visual {
     d
 }
 
-/// The subtotal levels of matrix `v` (whose grouping fields are `is_group`), evaluated under
+/// The subtotals of a matrix.
+#[derive(Default)]
+pub(super) struct Levels {
+    /// `[{rows, columns, data}]`, those computed.
+    pub data: Vec<Value>,
+    /// Beside them every row of each, kept as columns.
+    pub parts: Vec<Option<Part>>,
+    /// The levels that were not, by the row and the column fields they keep.
+    pub missing: Vec<Level>,
+    /// Why the first of these was not, one that the matrix shows if it shows any, and whether it does.
+    pub why: Option<(String, bool)>,
+}
+
+impl Levels {
+    /// Every level of matrix `v`, none computed for the reason `why`.
+    pub(super) fn none(ctx: &Ctx<'_>, v: &Visual, is_group: &[bool], why: &str) -> Levels {
+        let mut out = Levels::default();
+        for (r, c, shown) in wanted(ctx, v, is_group) {
+            out.lose((r, c), why, shown);
+        }
+        out
+    }
+
+    fn lose(&mut self, level: Level, why: &str, shown: bool) {
+        self.missing.push(level);
+        if self.why.as_ref().is_none_or(|(_, s)| shown && !s) {
+            self.why = Some((why.to_string(), shown));
+        }
+    }
+}
+
+/// The levels of matrix `v` but its leaves, and whether it shows each; those shown first.
+fn wanted(ctx: &Ctx<'_>, v: &Visual, is_group: &[bool]) -> Vec<(usize, usize, bool)> {
+    let (nr, nc) = (
+        group_fields(v, is_group, "Rows").len(),
+        group_fields(v, is_group, "Columns").len(),
+    );
+    let (dr, dc) = (reach(v, "Rows", nr), reach(v, "Columns", nc));
+    let mut out: Vec<(usize, usize, bool)> = (0..=dr)
+        .flat_map(|r| (0..=dc).map(move |c| (r, c)))
+        .filter(|l| *l != (nr, nc))
+        .map(|(r, c)| (r, c, level_shown(ctx, v, r < dr, c < dc)))
+        .collect();
+    out.sort_by_key(|(_, _, shown)| !shown);
+    out
+}
+
+/// The subtotal levels of matrix `v` (whose grouping fields are `is_group`, and whose data has `columns`), evaluated under
 /// the visual's outer `filters`: `[{rows, columns, data}]` where `rows` / `columns` count the
 /// leading row / column fields kept and `data` has one row per member combination, with a cell
 /// per visual field (null under the dropped grouping fields). The leaf level (every field) is
 /// the visual's own `data.rows` and is not repeated. Beside them, unless `keep` is
 /// [`Keep::First`], every row of each level but the grand total's, kept as columns
-/// ([`Keep::Only`]: `data` holds none then). `Err` carries why a level failed.
+/// ([`Keep::Only`]: `data` holds none then). A level that could not be computed is named apart; once one
+/// ran out of time, those after it are not asked. `Err`: an error of the visual's.
 pub(super) fn levels(
     ctx: &mut Ctx<'_>,
     v: &Visual,
-    is_group: &[bool],
+    (is_group, columns): (&[bool], &[Value]),
     filters: &[Item],
     keep: Keep,
-) -> Result<(Value, Vec<Option<Part>>), Fail> {
+) -> Result<Levels, Fail> {
     let rows = group_fields(v, is_group, "Rows");
     let cols = group_fields(v, is_group, "Columns");
-    let (dr, dc) = (reach(v, "Rows", rows.len()), reach(v, "Columns", cols.len()));
-    let mut out = Vec::new();
-    let mut parts = Vec::new();
-    for r in 0..=dr {
-        for c in 0..=dc {
-            if r == rows.len() && c == cols.len() {
+    let mut out = Levels::default();
+    let mut made = Vec::new();
+    let mut late: Option<String> = None;
+    for (r, c, shown) in wanted(ctx, v, is_group) {
+        if let Some(why) = &late {
+            out.lose((r, c), why, shown);
+            continue;
+        }
+        let kept: Vec<usize> = rows.iter().take(r).chain(cols.iter().take(c)).copied().collect();
+        let level = if kept.is_empty() {
+            // the grand total: Desktop's total row context (as a table's)
+            general::totals(ctx, v, filters)
+                .inspect(|t| ctx.st.note_past_row(t, columns))
+                .map(|t| (vec![Value::Array(t.iter().map(super::out_json).collect())], None))
+        } else {
+            level_rows(ctx, v, is_group, &kept, filters, keep)
+        };
+        let (data, part) = match level {
+            Ok(level) => level,
+            // an error of a level the matrix does not show: that level has no value
+            Err(Fail::Dax(_)) if !shown => (Vec::new(), None),
+            Err(f @ Fail::Dax(_)) => return Err(f),
+            Err(f) => {
+                let why = f.reason();
+                out.lose((r, c), &why, shown);
+                late = general::timed_out(&why).then_some(why);
                 continue;
             }
-            let kept: Vec<usize> = rows.iter().take(r).chain(cols.iter().take(c)).copied().collect();
-            let made = if kept.is_empty() {
-                // the grand total: Desktop's total row context (as a table's)
-                general::totals(ctx, v, filters)
-                    .map(|t| (vec![Value::Array(t.iter().map(super::out_json).collect())], None))
-            } else {
-                level_rows(ctx, v, is_group, &kept, filters, keep)
-            };
-            let (data, part) = match made {
-                // an error of a level the matrix does not show: that level has no value
-                Err(Fail::Dax(_)) if !level_shown(ctx, v, r < dr, c < dc) => (Vec::new(), None),
-                made => made?,
-            };
-            out.push(json!({"rows": r, "columns": c, "data": data}));
-            parts.push(part);
-        }
+        };
+        made.push(((r, c), data, part));
     }
-    Ok((Value::Array(out), parts))
+    made.sort_by_key(|(level, ..)| *level);
+    for ((r, c), data, part) in made {
+        out.data.push(json!({"rows": r, "columns": c, "data": data}));
+        out.parts.push(part);
+    }
+    Ok(out)
 }
 
 /// Whether the matrix shows a level that totals over some of its rows (`rows`) or columns.
@@ -499,16 +559,18 @@ fn level_rows(
         conditions: false,
     };
     let mut grid = grid(ctx, &pv, &q)?;
-    // "Show items with no data": a level lists its members without values too (why they could
-    // not be listed is the visual's own note, from its leaf rows)
-    let _ = super::show::add_items_with_no_data(ctx, &pv, &mut grid, filters);
+    // "Show items with no data": a level lists its members without values too
+    if let Err(why) = super::show::add_items_with_no_data(ctx, &pv, &mut grid, filters) {
+        ctx.st.note_lack(super::said::Lacks::Items, why);
+    }
     let plan = Plan {
         items: filters.to_vec(),
         values: Vec::new(),
+        lines: None,
         ignored: Vec::new(),
     };
     let rules = format::Rules::of(&pv, None);
-    let (d, mut part) = finish_data(ctx, &pv, grid, &[], &plan, &rules, Vec::new(), &[], keep_rows, 0);
+    let (d, mut part) = finish_data(ctx, &pv, grid, &[], &plan, &rules, Vec::new(), &[], keep_rows, 0)?;
     // back to the visual's columns
     let at: Vec<usize> = (0..width)
         .filter(|i| keep.get(*i).copied().unwrap_or(false))

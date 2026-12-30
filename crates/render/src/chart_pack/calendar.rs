@@ -23,6 +23,10 @@ use crate::visual_words;
 pub use crate::cuts::MAX_ROWS;
 /// Most years drawn (the latest ones).
 pub const MAX_YEARS: i64 = 4;
+/// A week's width when a visual has no room for every week with a value.
+const LEGIBLE: f64 = 6.0;
+/// The least height of a visual whose scale has a row of its own.
+const SCALED: f64 = 96.0;
 
 /// The months' short names, and Monday's, Wednesday's and Friday's.
 fn names_in(lang: &str) -> (&'static [&'static str; 12], [&'static str; 3]) {
@@ -101,6 +105,8 @@ struct Grid<'a> {
     sunday_first: bool,
     /// The first month of the year (1: calendar years).
     fiscal: i64,
+    /// The room left of the days (0: the years head their row).
+    gutter: f64,
     show_legend: bool,
     /// The legend's place: above the days (`Top`), under them, or at a side, and its title.
     place: &'static str,
@@ -220,10 +226,7 @@ fn modern(
     let tg = text_opts(g.text, "legend", tick, lk.text);
     let show_x = tx.shown(true);
     let (months, wds) = names_in(g.lang);
-    let mut gutter = est(&year_label(g.last_year, g.fiscal, g.lang), lk.name) + 10.0;
-    for s in wds.iter().filter(|_| show_x) {
-        gutter = gutter.max(est(s, tx.set.size - 1.0) + 10.0);
-    }
+    let gutter = g.gutter;
     let hdr = tick + 10.0;
     let year_gap = 12.0;
     // the scale at the left or right takes its column from the days
@@ -235,7 +238,7 @@ fn modern(
         0.0
     };
     let w = w - side;
-    let rowed = g.show_legend && side == 0.0;
+    let rowed = g.show_legend && side == 0.0 && h >= SCALED;
     let legend_top = g.place != "Bottom";
     let legend_h = if rowed { 30.0 } else { 0.0 };
     let aw = w - 2.0 * PAD - gutter;
@@ -272,13 +275,25 @@ fn modern(
         let ty = top + hdr;
         let (z0, z1) = span(y);
         let start = z0 - row(z0);
+        let head = year_label(y, g.fiscal, g.lang);
+        // without room at the left the year heads its row, over the first months
+        let mut end = if gutter > 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            x0 + est(&head, lk.name) + 6.0
+        };
+        let (hx, anchor) = if gutter > 0.0 {
+            (x0 - 8.0, "end")
+        } else {
+            (x0, "start")
+        };
         out.prims.push(text_w(
-            x0 - 8.0,
+            hx,
             top + hdr / 2.0,
-            year_label(y, g.fiscal, g.lang),
+            head,
             lk.name,
             lk.label,
-            "end",
+            anchor,
             0.0,
             600,
         ));
@@ -288,10 +303,12 @@ fn modern(
                 continue;
             }
             let col = (m0.max(z0) - start).div_euclid(7) as f64;
-            if show_x && cw * 4.0 >= est(label, tx.set.size) {
+            let (mx, wide) = (x0 + col * cw, est(label, tx.set.size));
+            if show_x && mx >= end && mx + wide <= full - 2.0 {
+                end = mx + wide + 4.0;
                 out.prims.push(dressed(
                     text(
-                        x0 + col * cw,
+                        mx,
                         top + hdr / 2.0,
                         label.to_string(),
                         tx.set.size,
@@ -315,7 +332,7 @@ fn modern(
                 out.prims.push(path_p(&pts, g.edge, 1.5));
             }
         }
-        if ch >= 9.0 && show_x {
+        if ch >= 9.0 && show_x && gutter > 0.0 {
             for (k, label) in wds.iter().enumerate() {
                 let r = 2.0 * k as f64 + if g.sunday_first { 1.0 } else { 0.0 };
                 out.prims.push(dressed(
@@ -470,6 +487,78 @@ impl<'a> Scale<'a> {
     }
 }
 
+/// The weeks a calendar draws: its first year and first day, its last day, and the room at the left
+/// for the years and the weekdays (0: the years head their row).
+struct Weeks {
+    first_year: i64,
+    first_day: i64,
+    last_day: i64,
+    gutter: f64,
+    /// Whether days with a value are left out before `first_day`.
+    cut: bool,
+}
+
+/// `g`, or fewer weeks when `room` pixels do not hold them, each at least `least` wide: the room at
+/// the left goes first, then the years but the last, then its weeks without a value, then the
+/// earliest ones.
+fn fit_weeks(
+    g: Weeks,
+    last_year: i64,
+    fiscal: i64,
+    days: &HashMap<i64, (f64, usize)>,
+    row: &dyn Fn(i64) -> i64,
+    room: f64,
+    least: f64,
+) -> Weeks {
+    let weeks = |a: i64, b: i64| ((b - (a - row(a))).div_euclid(7) + 1) as f64;
+    let widest = |g: &Weeks| {
+        (g.first_year..=last_year)
+            .map(|y| {
+                let a = year_start(y, fiscal).max(g.first_day);
+                weeks(a, (year_start(y + 1, fiscal) - 1).min(g.last_day))
+            })
+            .fold(1.0, f64::max)
+    };
+    let holds = |n: f64, gutter: f64| (room - gutter) / n >= least;
+    let n = widest(&g);
+    if holds(n, g.gutter) {
+        return g;
+    }
+    if holds(n, 0.0) {
+        return Weeks { gutter: 0.0, ..g };
+    }
+    let from = year_start(last_year, fiscal);
+    let mut seen: Vec<i64> = days.keys().copied().filter(|z| *z >= from).collect();
+    seen.sort_unstable();
+    let (Some(a), Some(b)) = (seen.first().copied(), seen.last().copied()) else {
+        return g;
+    };
+    let (a, b) = (a - row(a), b - row(b) + 6);
+    let gutter = if holds(weeks(a, b), g.gutter) {
+        g.gutter
+    } else {
+        0.0
+    };
+    if holds(weeks(a, b), gutter) {
+        return Weeks {
+            first_year: last_year,
+            first_day: a.max(from),
+            last_day: b,
+            gutter,
+            cut: false,
+        };
+    }
+    // the last weeks, wide enough to be read
+    let n = (room / LEGIBLE).floor().clamp(1.0, 60.0) as i64;
+    Weeks {
+        first_year: last_year,
+        first_day: (b + 1 - 7 * n).max(from),
+        last_day: b,
+        gutter: 0.0,
+        cut: true,
+    }
+}
+
 /// Lays out `{rows: [[date, value]], options, lang}` in a `w`×`h` visual.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let o = options_of(input);
@@ -491,7 +580,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let tx9 = text_opts(text9, "x", 9.0, lk.text);
     let tg9 = text_opts(text9, "legend", 9.0, lk.text);
     let show_x9 = tx9.shown(true);
-    let place = legend_place(input, "Bottom");
+    let place = legend_place(input, "Bottom", w, f64::INFINITY);
     let title = legend_title(input, 1);
     let legend_top = place != "Bottom";
     let months_only = opt_bool(o, "monthsOnly", false);
@@ -534,14 +623,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         return out;
     }
     let last_year = year_of(max_day, fiscal);
-    let mut years: BTreeSet<i64> = days.keys().map(|z| year_of(*z, fiscal)).collect();
+    let years: BTreeSet<i64> = days.keys().map(|z| year_of(*z, fiscal)).collect();
     let mut first_year = years.first().copied().unwrap_or(last_year);
     // the last years, as many as the height gives a day three pixels in
     let tall = if lk.minimal() { 36.0 } else { 50.0 };
-    let fit = ((h - 2.0 * PAD - if show_legend { 30.0 } else { 0.0 }) / tall).floor();
+    let fit = ((h - 2.0 * PAD - if show_legend && h >= SCALED { 30.0 } else { 0.0 }) / tall).floor();
     first_year = first_year.max(last_year - (MAX_YEARS.min(fit.clamp(1.0, 100.0) as i64) - 1));
-    years.retain(|y| *y < first_year);
-    out.cuts.add("Years not drawn: {0}", years.len());
     let from = year_start(first_year, fiscal);
     let mut vmin = f64::INFINITY;
     let mut vmax = f64::NEG_INFINITY;
@@ -569,7 +656,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             days_from_civil(y, m + 1, 1) - 1
         }
     };
-    let (first_day, last_day) = if weeks_only {
+    let (mut first_day, mut last_day) = if weeks_only {
         first_year = year_of(min_day, fiscal);
         (min_day - row(min_day), max_day - row(max_day) + 6)
     } else if months_only {
@@ -580,6 +667,48 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     } else {
         (from, year_start(last_year + 1, fiscal) - 1)
     };
+    // a fiscal year's longer heading widens the gutter when it needs to
+    let (months, wds) = names_in(lang);
+    let gutter = if !lk.minimal() {
+        let tx = text_opts(text9, "x", lk.tick, lk.text);
+        let names = wds.iter().filter(|_| tx.shown(true));
+        names.fold(
+            est(&year_label(last_year, fiscal, lang), lk.name) + 10.0,
+            |g, s| g.max(est(s, tx.set.size - 1.0) + 10.0),
+        )
+    } else if fiscal > 1 {
+        30f64.max(est(&year_label(last_year, fiscal, lang), 11.0) + 4.0)
+    } else {
+        30.0
+    };
+    // the scale at the left or right takes its column from the days
+    let scale = Scale::new(&title, vmin, vmax, &low, &high, lang);
+    let side = if !show_legend {
+        0.0
+    } else if lk.minimal() {
+        scale.width(place, &tg9, 12.0, (w, h))
+    } else {
+        scale.width(place, &text_opts(text9, "legend", lk.tick, lk.text), 15.0, (w, h))
+    };
+    let all = Weeks {
+        first_year,
+        first_day,
+        last_day,
+        gutter,
+        cut: false,
+    };
+    let least = if lk.minimal() { 2.0 } else { 3.0 };
+    let kept = fit_weeks(all, last_year, fiscal, &days, &row, w - side - 2.0 * PAD, least);
+    if kept.cut {
+        let left = days.keys().filter(|z| **z < kept.first_day && **z >= from);
+        out.cuts.add("Days not drawn: {0}", left.count());
+    }
+    (first_year, first_day, last_day) = (kept.first_year, kept.first_day, kept.last_day);
+    let gutter = kept.gutter;
+    out.cuts.add(
+        "Years not drawn: {0}",
+        years.iter().filter(|y| **y < first_year).count(),
+    );
     let span = |y: i64| {
         (
             year_start(y, fiscal).max(first_day),
@@ -587,12 +716,6 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         )
     };
     let years = (last_year - first_year + 1) as f64;
-    // a fiscal year's longer heading widens the gutter when it needs to
-    let gutter = if fiscal > 1 {
-        30f64.max(est(&year_label(last_year, fiscal, lang), 11.0) + 4.0)
-    } else {
-        30.0
-    };
     let mut weeks = 0i64;
     for y in first_year..=last_year {
         let (z0, z1) = span(y);
@@ -608,6 +731,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             weeks,
             sunday_first,
             fiscal,
+            gutter,
             show_legend,
             place,
             title: &title,
@@ -625,14 +749,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         modern(&mut out, &lk, &g, &days, &row, &span, w, h);
         return out;
     }
-    // the scale at the left or right takes its column from the days
-    let scale = Scale::new(&title, vmin, vmax, &low, &high, lang);
-    let side = if show_legend {
-        scale.width(place, &tg9, 12.0, (w, h))
-    } else {
-        0.0
-    };
-    let rowed = show_legend && side == 0.0;
+    let rowed = show_legend && side == 0.0 && h >= SCALED;
     let legend_h = if rowed { 18.0 } else { 0.0 };
     let block = (h - 2.0 * PAD - legend_h) / years;
     let c = 24f64
@@ -655,37 +772,30 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     if side > 0.0 {
         scale.aside(&mut out, &lk, place, side, &tg9, (10.0, 2.0), w);
     }
-    let (months, wds) = names_in(lang);
     for y in first_year..=last_year {
         let top = PAD + lead + (y - first_year) as f64 * (14.0 + 7.0 * c + 8.0);
         let (z0, z1) = span(y);
         let start = z0 - row(z0);
-        out.prims.push(text(
-            PAD,
-            top + 6.0,
-            year_label(y, fiscal, lang),
-            11.0,
-            lk.label,
-            "start",
-        ));
+        let head = year_label(y, fiscal, lang);
+        let mut end = PAD + est(&head, 11.0) + 4.0;
+        out.prims
+            .push(text(PAD, top + 6.0, head, 11.0, lk.label, "start"));
         for (m0, m1, mi) in months_of(y, fiscal) {
             let label = months.get(mi).copied().unwrap_or_default();
-            if show_x9 && c * 4.0 >= est(label, tx9.set.size) && m1 >= z0 && m0 <= z1 {
-                let col = (m0.max(z0) - start).div_euclid(7);
+            if !show_x9 || m1 < z0 || m0 > z1 {
+                continue;
+            }
+            let mx = x0 + (m0.max(z0) - start).div_euclid(7) as f64 * c;
+            let wide = est(label, tx9.set.size);
+            if mx >= end && mx + wide <= w - 2.0 {
+                end = mx + wide + 4.0;
                 out.prims.push(dressed(
-                    text(
-                        x0 + col as f64 * c,
-                        top + 6.0,
-                        label.to_string(),
-                        tx9.set.size,
-                        lk.text,
-                        "start",
-                    ),
+                    text(mx, top + 6.0, label.to_string(), tx9.set.size, lk.text, "start"),
                     &tx9,
                 ));
             }
         }
-        if c >= 7.0 && show_x9 {
+        if c >= 7.0 && show_x9 && gutter > 0.0 {
             for (k, label) in wds.iter().enumerate() {
                 let r = 2.0 * k as f64 + if sunday_first { 1.0 } else { 0.0 };
                 let yy = top + 14.0 + r * c + cs / 2.0;

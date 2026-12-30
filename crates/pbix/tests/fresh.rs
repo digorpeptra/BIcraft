@@ -311,3 +311,79 @@ fn text_columns_carry_the_language_of_the_model() {
         );
     }
 }
+
+/// A column of texts nearly all different, left where a load read them, is written as the same texts held one
+/// by one: the part is the same to the byte, whether the column has blanks, sorts another or has a relationship.
+#[test]
+fn texts_left_where_they_were_read_make_the_same_part() {
+    use bicraft_vertipaq::{CodedColumn, GrowingColumn, Rows, TextRows};
+    let in_turn = |n: usize, task: &(dyn Fn(usize) + Sync)| {
+        (0..n).for_each(task);
+        true
+    };
+    // (from 16,384 texts on, they stay in their buffers)
+    let texts = |blanks: bool, name: &str| -> [CodedColumn; 2] {
+        let mut rows = TextRows::default();
+        let (mut growing, mut cells) = (GrowingColumn::default(), Vec::new());
+        for i in 0..40_000usize {
+            if blanks && i % 97 == 5 {
+                rows.push_blank();
+                cells.push(CellValue::Null);
+                continue;
+            }
+            let text = format!("{name} {}É{}", i * 7919 % 100_003, i % 13);
+            assert!(rows.push(&text));
+            cells.push(CellValue::Text(text));
+        }
+        growing.append(Rows::Texts(rows), &in_turn).unwrap();
+        let read = growing.finish(&in_turn).unwrap();
+        assert!(read.pool().is_some());
+        [read, CodedColumn::from_values(cells).unwrap()]
+    };
+    let mut m = model();
+    m.roles.clear();
+    let mut names = column("Name", DataType::String);
+    names.sort_by_column = Some("Order".into());
+    let columns = vec![
+        column("Key", DataType::String),
+        names,
+        column("Order", DataType::String),
+        column("Note", DataType::String),
+    ];
+    m.tables = vec![
+        m_table("One", columns.clone(), "1"),
+        m_table("Many", vec![column("Key", DataType::String)], "1"),
+    ];
+    let r = &mut m.relationships[0];
+    (r.from_table, r.to_table) = ("Many".into(), "One".into());
+    let columns = [
+        ("Key", texts(false, "k")),
+        ("Name", texts(false, "n")),
+        ("Order", texts(false, "o")),
+        ("Note", texts(true, "a longer note")),
+    ];
+    let part = |which: usize| {
+        let given = |(name, values): &(&str, [CodedColumn; 2])| ColumnValues {
+            name: (*name).into(),
+            values: values[which].clone(),
+        };
+        let table = |name: &str, columns| TableValues {
+            name: name.into(),
+            columns,
+        };
+        let data = StructuralData {
+            tables: vec![
+                table("One", columns.iter().map(given).collect()),
+                table("Many", vec![given(&columns[0])]),
+            ],
+            ..StructuralData::default()
+        };
+        bicraft_pbix::fresh::build_data_model_at(&m, &data, NOW).unwrap()
+    };
+    let read = part(0);
+    assert!(read == part(1), "another part");
+    let editor = DataModelEditor::open(&read, &bicraft_pbix::DataModelLimits::default()).unwrap();
+    for (name, values) in &columns {
+        assert_eq!(editor.column_values("One", name).unwrap(), values[1], "{name}");
+    }
+}

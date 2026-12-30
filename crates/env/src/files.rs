@@ -145,10 +145,17 @@ pub(crate) fn sync_dir(dir: &Path) {
 /// Renames `from` over `to`. On Windows a scanner or a synchronising client can hold a file for a
 /// moment, so a refused rename is tried again for a second.
 pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    when_let_go(|| std::fs::rename(from, to))
+}
+
+/// `act`, tried again for a second on Windows while another program holds the file.
+fn when_let_go(act: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    // (ERROR_SHARING_VIOLATION)
+    let held = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32);
     let mut tries = if cfg!(windows) { 20 } else { 0 };
     loop {
-        match std::fs::rename(from, to) {
-            Err(e) if tries > 0 && e.kind() == io::ErrorKind::PermissionDenied => {
+        match act() {
+            Err(e) if tries > 0 && held(&e) => {
                 tries -= 1;
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -303,6 +310,11 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
 /// [`replace`] for a file only its owner may read (0600 on Linux and macOS, the one it replaces
 /// too; on Windows the folder's permissions apply).
 pub fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_private_by(path, |file| file.write_all(bytes))
+}
+
+/// [`replace_private`] of a file that `write` writes.
+pub fn replace_private_by(path: &Path, write: impl FnOnce(&mut &File) -> io::Result<()>) -> io::Result<()> {
     let r = Replacement::begin(path)?;
     #[cfg(unix)]
     {
@@ -310,7 +322,7 @@ pub fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         r.file()?
             .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    r.file()?.write_all(bytes)?;
+    write(&mut r.file()?)?;
     r.commit(None)
 }
 
@@ -330,7 +342,7 @@ pub fn remove_left(path: &Path) -> bool {
     }
     let mut any = false;
     for p in left {
-        any |= std::fs::remove_file(p).is_ok();
+        any |= when_let_go(|| std::fs::remove_file(&p)).is_ok();
     }
     any
 }
@@ -565,6 +577,24 @@ mod tests {
         std::fs::write(dir.join("a.txt.bicraft-tmp"), "half").unwrap();
         assert!(remove_left(&f));
         assert_eq!(names(&dir), ["a.txt"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_a_stopped_save_left_goes_once_a_scanner_lets_it_go() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = TempDir::new("env-held");
+        let tmp = dir.join("a.txt.bicraft-tmp");
+        std::fs::write(&tmp, "half").unwrap();
+        let held = File::options().read(true).share_mode(0).open(&tmp).unwrap();
+        let removed = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                drop(held);
+            });
+            remove_left(&dir.join("a.txt"))
+        });
+        assert!(removed && !tmp.exists());
     }
 
     #[cfg(unix)]

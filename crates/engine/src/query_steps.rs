@@ -21,6 +21,7 @@
 use bicraft_data::m::step_names::{self, StepLanguage};
 use bicraft_data::m::steps::{self, Steps};
 use bicraft_data::m::transform::{Aggregate, ColumnType, FilterOp, JoinKind, Literal, Transform};
+use bicraft_data::m::transform_more::More;
 use bicraft_data::{DateKind, Limits};
 use serde_json::{Value, json};
 
@@ -37,12 +38,12 @@ const MAX_QUERIES: usize = 200;
 /// Most steps listed in an answer.
 const MAX_LISTED: usize = steps::MAX_STEPS;
 
-fn limits() -> Limits {
+pub(crate) fn limits() -> Limits {
     Limits::default()
 }
 
 /// The query's (kind, name, M): `expression` (a draft), else query or table `name`.
-fn query_text(s: &Session, p: &Value) -> Result<(&'static str, String, String), String> {
+pub(crate) fn query_text(s: &Session, p: &Value) -> Result<(&'static str, String, String), String> {
     let (kind, name, text) = crate::query_preview::source(s, p)?;
     if text.len() > MAX_EXPRESSION {
         return Err(format!("the query is longer than {MAX_EXPRESSION} bytes"));
@@ -87,7 +88,7 @@ fn parameters_json(a: &bicraft_data::m::Analysis) -> Value {
     }
 }
 
-fn answer(s: &Session, name: &str, text: String, step: Option<&str>) -> Result<Value, String> {
+pub(crate) fn answer(s: &Session, name: &str, text: String, step: Option<&str>) -> Result<Value, String> {
     let st = steps::steps(&text, &limits())?;
     let movable = steps::movable(&text, &limits())?;
     let connectors = crate::query_folding::needed_connectors(s, &text);
@@ -539,14 +540,46 @@ fn duration_literals(t: &mut Transform, kinds: &[(String, DateKind)]) {
     }
 }
 
-/// Reads the column types at `at` from its M and writes filter literals on a duration column as
-/// `#duration` (the step the editor inserts reads the step before it).
-fn duration_literals_at(t: &mut Transform, at: &str) {
-    if !matches!(t, Transform::FilterRows { .. } | Transform::FilterValues { .. }) {
-        return;
+/// Reads the column types at `at` from its M: filter literals on a duration column are written as
+/// `#duration`, and the start and end of a day or an hour have the type of the column they are read from
+/// (the step the editor inserts reads the step before it).
+fn typed_at(t: &mut Transform, at: &str) -> Result<(), String> {
+    let kinds = || bicraft_data::m::analyze(at, &limits()).date_kinds;
+    match t {
+        Transform::FilterRows { .. } | Transform::FilterValues { .. } => duration_literals(t, &kinds()),
+        Transform::More(More::ColumnOp { op, columns, .. }) if op.follows_column() => {
+            let kinds = kinds();
+            let of = |c: &String| {
+                kinds
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(c))
+                    .map(|(_, k)| *k)
+            };
+            let mut known = columns.iter().filter_map(of);
+            let first = known.next();
+            if known.any(|k| Some(k) != first) {
+                return Err("the columns are of several types: take those of one type at a time".into());
+            }
+            op.reads(first);
+        }
+        _ => {}
     }
-    let a = bicraft_data::m::analyze(at, &limits());
-    duration_literals(t, &a.date_kinds);
+    Ok(())
+}
+
+/// `text` with the step `{kind, …}` added after its step `after`, and that step's name.
+pub(crate) fn with_step(
+    text: &str,
+    after: &str,
+    step: &Value,
+    ui_language: Option<&str>,
+) -> Result<(String, String), String> {
+    let lang = ui_language.map_or_else(Default::default, StepLanguage::from_tag);
+    let mut t = transform(step)?;
+    typed_at(&mut t, &steps::at_step(text, after, &limits())?)?;
+    let name = steps::steps(text, &limits())?.free_name(&step_names::step_name(&t, lang));
+    let out = steps::insert_step(text, Some(after), &name, &t.m(after)?, &limits())?;
+    Ok((out, name))
 }
 
 /// `query.apply_step`: one transform added after a step.
@@ -575,7 +608,7 @@ pub(crate) fn query_apply_step(s: &Session, p: &Value) -> Result<Value, String> 
         None => st.last().ok_or("the query has no steps")?,
     };
     let at = steps::at_step(&text, &after.name, &limits())?;
-    duration_literals_at(&mut t, &at);
+    typed_at(&mut t, &at)?;
     let step_name = match opt_str(p, "step_name")? {
         Some(n) => {
             steps::check_name(n)?;
@@ -668,7 +701,7 @@ fn from_settings(text: &str, step: &str, settings: &Value) -> Result<String, Str
             .clone(),
     };
     let at = steps::at_step(text, &input, &limits())?;
-    duration_literals_at(&mut t, &at);
+    typed_at(&mut t, &at)?;
     t.m(&input)
 }
 
@@ -724,7 +757,7 @@ pub const BLANK: &str = "let\n    Source = \"\"\nin\n    Source";
 /// The names a new or renamed query may not take: `names` (the editor's queries, its drafts
 /// included) when given, else the model's queries; and the model's tables that no M query loads
 /// (calculated tables), whose names queries share.
-fn taken_names(s: &Session, p: &Value) -> Result<Vec<String>, String> {
+pub(crate) fn taken_names(s: &Session, p: &Value) -> Result<Vec<String>, String> {
     let model = crate::commands::model(s)?;
     let mut out: Vec<String> = match p.get("names") {
         None | Some(Value::Null) => model
@@ -745,7 +778,7 @@ fn taken_names(s: &Session, p: &Value) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn is_taken(taken: &[String], name: &str) -> bool {
+pub(crate) fn is_taken(taken: &[String], name: &str) -> bool {
     taken.iter().any(|t| t.eq_ignore_ascii_case(name))
 }
 
@@ -1251,6 +1284,7 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
             function_of: function_of.map(str::to_string),
         });
     }
+    follow_edited(s, &mut edited)?;
     if let Some(r) = removed
         .iter()
         .find(|r| edited.iter().any(|e| e.name.eq_ignore_ascii_case(r)))
@@ -1322,6 +1356,32 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
             Err(e)
         }
     }
+}
+
+/// A function of `edited` sent with the sample it is made from is written from it, before the tables
+/// that call it are loaded: what was sent may be older than the sample.
+fn follow_edited(s: &Session, edited: &mut [Edited]) -> Result<(), String> {
+    let known = |edited: &[Edited]| -> Vec<(String, String)> {
+        let model = s.model.iter().flat_map(|m| &m.expressions);
+        edited
+            .iter()
+            .map(|e| (e.name.clone(), e.m.clone()))
+            .chain(model.map(|e| (e.name.clone(), e.expression.clone())))
+            .collect()
+    };
+    for i in 0..edited.len() {
+        let of = edited.get(i).and_then(|e| e.function_of.as_deref());
+        let sample = of.and_then(|of| edited.iter().find(|e| e.name.eq_ignore_ascii_case(of)));
+        let Some(body) = sample.map(|e| e.m.clone()) else {
+            continue;
+        };
+        let args = function_args(&body, &known(edited))?;
+        let decls: Vec<String> = args.into_iter().map(|(_, d)| d).collect();
+        if let Some(e) = edited.get_mut(i) {
+            e.m = crate::query_function::function_text(&decls, &body);
+        }
+    }
+    Ok(())
 }
 
 /// The model's M text of query `name`, when it has the query.
@@ -1415,6 +1475,47 @@ fn target(s: &Session, name: &str) -> Result<(Target, String), String> {
     Ok((Target::New, name.to_string()))
 }
 
+/// The queries of `edited` with the names of those among them each reads, a query after those it
+/// reads (one that reads itself through others: where it was found).
+fn in_order(edited: &[Edited]) -> Vec<(&Edited, Vec<&str>)> {
+    let reads: Vec<Vec<usize>> = edited
+        .iter()
+        .map(|e| {
+            let named = bicraft_data::m::analyze(&e.m, &limits()).references;
+            (0..edited.len())
+                .filter(|i| {
+                    edited
+                        .get(*i)
+                        .is_some_and(|x| x.name != e.name && named.iter().any(|r| r.name == x.name))
+                })
+                .collect()
+        })
+        .collect();
+    let mut order: Vec<usize> = Vec::with_capacity(edited.len());
+    let mut seen = vec![false; edited.len()];
+    for start in 0..edited.len() {
+        // (a query, whether those it reads are placed): no recursion, a chain may be long
+        let mut stack = vec![(start, false)];
+        while let Some((i, placed)) = stack.pop() {
+            if placed {
+                order.push(i);
+                continue;
+            }
+            match seen.get_mut(i) {
+                Some(s) if !*s => *s = true,
+                _ => continue,
+            }
+            stack.push((i, true));
+            stack.extend(reads.get(i).into_iter().flatten().rev().map(|x| (*x, false)));
+        }
+    }
+    let name = |i: &usize| edited.get(*i).map(|e| e.name.as_str());
+    order
+        .into_iter()
+        .filter_map(|i| Some((edited.get(i)?, reads.get(i)?.iter().filter_map(name).collect())))
+        .collect()
+}
+
 fn apply_all(
     s: &mut Session,
     p: &Value,
@@ -1426,9 +1527,23 @@ fn apply_all(
     let mut warnings: Vec<String> = Vec::new();
     let mut reload: Vec<String> = Vec::new();
     let mut changed_queries: Vec<String> = Vec::new();
+    let edited = in_order(edited);
+    // the new queries that load a table, and those that read one of them
+    let mut late: Vec<&str> = Vec::new();
     // the shared queries first: the tables' reload reads them
-    for e in edited {
+    for &(e, ref reads) in &edited {
         let (kind, actual) = target(s, &e.name)?;
+        if kind == Target::New {
+            let unloaded = not_loaded.iter().any(|n| n.eq_ignore_ascii_case(&actual));
+            if !unloaded || reads.iter().any(|n| late.contains(n)) {
+                late.push(&e.name);
+                continue;
+            }
+            crate::partition::expression_add(s, &json!({"name": actual, "expression": e.m}))
+                .map_err(|err| format!("query `{actual}`: {err}"))?;
+            results.push(json!({"name": actual, "source": "query", "new": true}));
+            continue;
+        }
         if kind != Target::Query {
             continue;
         }
@@ -1464,7 +1579,7 @@ fn apply_all(
         changed_queries.push(actual.clone());
         results.push(json!({"name": actual, "source": "query", "changed": true}));
     }
-    for e in edited {
+    for &(e, _) in &edited {
         let (kind, actual) = target(s, &e.name)?;
         match kind {
             Target::Query => {}

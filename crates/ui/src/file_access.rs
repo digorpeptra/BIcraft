@@ -99,7 +99,7 @@ pub fn answer(app: &mut App, r: Result<Value, String>) {
 
 /// The folder that holds every file and folder named in the sources' M: none when a path is
 /// computed, or when only a whole disk holds them all.
-fn folder_of(sources: &Value) -> Option<String> {
+pub(crate) fn folder_of(sources: &Value) -> Option<String> {
     let mut common: Option<Vec<&str>> = None;
     let list = sources.get("sources").and_then(Value::as_array)?;
     let arguments = list

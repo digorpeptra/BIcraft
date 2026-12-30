@@ -360,3 +360,36 @@ fn pictures_past_the_pixel_budget_keep_their_placeholder() {
     let drawn = seen.iter().filter(|s| s[0][1] == 200 && s[0][0] == 0).count();
     assert_eq!(drawn, 4);
 }
+
+/// G534: past the number of nodes drawn, the tree keeps its top: a manager written after everyone else is
+/// drawn over them, nobody is a root for want of a manager who is left out, and the count says the rest.
+#[test]
+fn a_tree_of_too_many_nodes_keeps_its_top() {
+    let (teams, people) = (30usize, 1_500usize);
+    let mut rows: Vec<Value> = (0..people)
+        .map(|i| json!([format!("p{i}"), format!("t{}", i % teams)]))
+        .collect();
+    rows.extend((0..teams).map(|t| json!([format!("t{t}"), "boss"])));
+    rows.push(json!(["boss", null]));
+    // room for every box of the thousand
+    let out = layout("org", &json!({"rows": rows}), 120_000.0, 6_000.0);
+    let b = boxes(&out);
+    assert_eq!(b.len(), org::MAX_NODES);
+    let top = |id: &str| {
+        b.get(id)
+            .map(|b| b.1)
+            .unwrap_or_else(|| panic!("{id} is not drawn"))
+    };
+    for t in 0..teams {
+        assert!(top(&format!("t{t}")) > top("boss"));
+    }
+    for id in b.keys().filter(|id| id.starts_with('p')) {
+        assert!(top(id) > top("t0"), "{id}");
+    }
+    let note = out.cuts.note().unwrap_or_default();
+    assert!(
+        note.to_string()
+            .contains(&(people + teams + 1 - org::MAX_NODES).to_string()),
+        "{note}"
+    );
+}

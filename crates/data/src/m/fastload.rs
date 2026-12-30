@@ -1,16 +1,21 @@
 //! What the fast paths of plain loads share (`fastparquet`, `fastexcel`, `fastjson`): the
-//! query's last `Table.TransformColumnTypes` step, the columns chosen around it, the conversion of one M value as that step
+//! query's last `Table.TransformColumnTypes` step, the steps that choose, order, rename and type columns ([`Shaping`]), the conversion of one M value as that step
 //! and the load make it, and the loaded columns as a table.
 //!
 //! Role: load table (fast-path)
+
+use std::collections::{HashMap, HashSet};
 
 use super::ast::Expr;
 use super::convert::{self, CultureInfo};
 use super::eval::Interp;
 use super::fastcsv::Steps;
 use super::value::{Facet, Flow, Kind, MType, Value};
+use crate::stamp::Losing;
 use crate::value::{self as cv, Coercion};
-use crate::{CellValue, Chunk, ChunkColumn, ColumnData, DataType, DateKind, Error, TableData, Values};
+use crate::{
+    CellValue, Chunk, ChunkColumn, ColumnData, DataType, DateKind, Error, SourceOptions, TableData, Values,
+};
 
 /// A query's columns: their names, and their types in M.
 pub(super) type Columns = Vec<(String, Kind, Facet)>;
@@ -22,11 +27,6 @@ pub(super) struct Types {
 }
 
 impl Types {
-    /// The columns a type step names, with their types.
-    pub(super) fn ops(t: Option<&Self>) -> &[(String, MType)] {
-        t.map_or(&[], |t| &t.ops)
-    }
-
     /// The type step's type for column `name`.
     pub(super) fn of(t: Option<&Self>, name: &str) -> Option<MType> {
         t.and_then(|t| t.ops.iter().find(|(n, _)| *n == name).map(|(_, ty)| ty.clone()))
@@ -61,106 +61,250 @@ pub(super) fn types_step<'e>(
     Some((Some(Types { ops, culture }), steps.resolve(ta.first()?)))
 }
 
-/// `Table.SelectColumns(…, names)`, or `Table.RemoveColumns` (`false`), as written.
-pub(super) type Choice = (bool, Vec<String>);
-
-/// The steps that choose columns `top` starts with, the last one first, and what they choose from;
-/// `None` when one is not a plain list of names.
-pub(super) fn choices<'e>(
-    steps: &Steps<'e>,
-    interp: &mut Interp,
-    top: &'e Expr,
-) -> Option<(Vec<Choice>, &'e Expr)> {
-    let mut found = Vec::new();
-    let mut top = top;
-    loop {
-        let (keep, args) = if let Some(a) = steps.call(interp, top, "Table.SelectColumns") {
-            (true, a)
-        } else if let Some(a) = steps.call(interp, top, "Table.RemoveColumns") {
-            (false, a)
-        } else {
-            return Some((found, top));
-        };
-        let [input, names] = args else { return None };
-        let names = match steps.value(interp, Some(names))? {
-            Value::Text(t) => vec![t.to_string()],
-            Value::List(l) => l
-                .iter()
-                .map(|v| match v {
-                    Value::Text(t) => Some(t.to_string()),
-                    _ => None,
-                })
-                .collect::<Option<_>>()?,
-            _ => return None,
-        };
-        found.push((keep, names));
-        top = steps.resolve(input);
-    }
+/// A step that only chooses, orders, renames or types columns, as written: no row of the file is read
+/// for it.
+enum Shape {
+    /// `Table.SelectColumns`.
+    Keep(Vec<String>),
+    /// `Table.RemoveColumns`.
+    Drop(Vec<String>),
+    /// `Table.ReorderColumns`: the columns named take the places they have, in this order.
+    Order(Vec<String>),
+    /// `Table.RenameColumns`: each column's name, then its new one.
+    Rename(Vec<(String, String)>),
+    /// `Table.TransformColumnTypes`.
+    Types(Vec<(String, MType)>),
 }
 
-/// `columns`, each of the name `named` gives, as the steps leave them; `None` when one names a column
-/// twice or one that is not there, or leaves none (the evaluator reports it).
-fn choose<T>(mut columns: Vec<T>, steps: &[Choice], named: impl Fn(&T) -> &str) -> Option<Vec<T>> {
-    for (keep, names) in steps.iter().rev() {
-        let mut taken = Vec::with_capacity(names.len());
-        for n in names {
-            let at = columns.iter().position(|c| named(c) == n)?;
-            taken.push(columns.remove(at));
-        }
-        if *keep {
-            columns = taken;
-        }
-    }
-    // (a table without columns is the evaluator's)
-    (!columns.is_empty() || steps.is_empty()).then_some(columns)
-}
+/// The most such steps read, one after the other.
+const MAX_SHAPES: usize = 256;
 
-/// The columns a query keeps, chosen before and after its type step.
+/// The steps between a file's columns and those a query gives ([`Shape`]), the first one first.
 #[derive(Default)]
-pub(super) struct Chosen {
-    pub(super) first: Vec<Choice>,
-    pub(super) last: Vec<Choice>,
+pub(super) struct Shaping {
+    steps: Vec<Shape>,
+    /// That of the type steps' conversions, one for all of them.
+    culture: Option<CultureInfo>,
 }
 
-impl Chosen {
-    /// Whether every column is kept, in its place.
-    pub(super) fn is_all(&self) -> bool {
-        self.first.is_empty() && self.last.is_empty()
-    }
+/// A column a query keeps.
+#[derive(Debug, Clone)]
+pub(super) struct Shaped<T> {
+    pub(super) column: T,
+    /// Its name once every step is made.
+    pub(super) name: String,
+    /// The type a step gives it.
+    pub(super) to: Option<MType>,
+}
 
-    /// Those of `columns`, each of the name `named` gives, that are kept, in their order; `None` when a
-    /// step names one that is not there, the evaluator's to report.
-    pub(super) fn of<T>(
-        &self,
-        columns: Vec<T>,
-        types: &[(String, MType)],
-        named: impl Fn(&T) -> &str,
-    ) -> Option<Vec<T>> {
-        let columns = choose(columns, &self.first, &named)?;
-        let there = |name: &str| columns.iter().any(|c| named(c) == name);
-        if types.iter().any(|(n, _)| !there(n)) {
-            return None;
+impl Shaping {
+    /// The steps `top` starts with, and the table they are made of; `None` when the arguments of one do not
+    /// read so (the evaluator runs the query).
+    pub(super) fn of_steps<'e>(
+        steps: &Steps<'e>,
+        interp: &mut Interp,
+        top: &'e Expr,
+    ) -> Option<(Shaping, &'e Expr)> {
+        let mut found = Shaping::default();
+        let mut top = top;
+        while found.steps.len() < MAX_SHAPES {
+            let Some((step, culture, input)) = shape(steps, interp, top)? else {
+                found.steps.reverse();
+                return Some((found, top));
+            };
+            if let Some(culture) = culture {
+                // (texts converted by two languages: the evaluator's)
+                if found.culture.as_ref().is_some_and(|c| c.name != culture.name) {
+                    return None;
+                }
+                found.culture = Some(culture);
+            }
+            found.steps.push(step);
+            top = input;
         }
-        choose(columns, &self.last, named)
+        None
+    }
+
+    /// The language of the type steps, or `other` without one.
+    pub(super) fn culture_or(&self, other: &CultureInfo) -> CultureInfo {
+        self.culture.as_ref().unwrap_or(other).clone()
+    }
+
+    /// The language of the type steps of both, or `other` without one; `None`: they have two.
+    pub(super) fn culture_with(&self, last: &Shaping, other: &CultureInfo) -> Option<CultureInfo> {
+        match (&self.culture, &last.culture) {
+            (Some(a), Some(b)) if a.name != b.name => None,
+            (a, b) => Some(a.as_ref().or(b.as_ref()).unwrap_or(other).clone()),
+        }
+    }
+
+    /// The types the steps give, one for each column a step names.
+    pub(super) fn typed(&self) -> usize {
+        let of = |s: &Shape| if let Shape::Types(t) = s { t.len() } else { 0 };
+        self.steps.iter().map(of).sum()
+    }
+
+    /// Whether every column is kept, in its place.
+    pub(super) fn keeps_all(&self) -> bool {
+        let same = |s: &Shape| matches!(s, Shape::Rename(_) | Shape::Types(_));
+        self.steps.iter().all(same)
+    }
+
+    /// `columns` as the steps leave them; `None` when what a step makes of them is the evaluator's to say:
+    /// a column that is not there or named twice, two columns of one name, a second type, no column left.
+    pub(super) fn of<T>(&self, columns: Vec<Shaped<T>>) -> Option<Vec<Shaped<T>>> {
+        self.steps
+            .iter()
+            .try_fold(columns, |columns, step| step.of(columns))
     }
 }
 
-/// `top` read as a type step ([`types_step`]) before and after which columns may be chosen: what is
-/// kept, the types, and the table they come from.
-pub(super) fn chosen_step<'e>(
+impl<T> Shaped<T> {
+    pub(super) fn new(name: String, column: T) -> Self {
+        Shaped {
+            column,
+            name,
+            to: None,
+        }
+    }
+}
+
+impl Shape {
+    fn of<T>(&self, mut columns: Vec<Shaped<T>>) -> Option<Vec<Shaped<T>>> {
+        let mut places: HashMap<String, usize> = HashMap::with_capacity(columns.len());
+        for (at, c) in columns.iter().enumerate() {
+            if places.insert(c.name.clone(), at).is_some() {
+                return None;
+            }
+        }
+        // the place of each column named, none of them twice
+        let mut taken = vec![false; columns.len()];
+        let mut place = |name: &str| {
+            let at = *places.get(name)?;
+            let taken = taken.get_mut(at)?;
+            (!std::mem::replace(taken, true)).then_some(at)
+        };
+        match self {
+            Shape::Rename(pairs) => {
+                // (the names are those before the step: two columns may exchange theirs)
+                for (old, new) in pairs {
+                    let at = place(old)?;
+                    columns.get_mut(at)?.name.clone_from(new);
+                }
+                let mut names = HashSet::with_capacity(columns.len());
+                columns
+                    .iter()
+                    .all(|c| names.insert(c.name.as_str()))
+                    .then_some(())?;
+                return Some(columns);
+            }
+            Shape::Types(types) => {
+                for (name, to) in types {
+                    let at = place(name)?;
+                    let held = &mut columns.get_mut(at)?.to;
+                    // (the type it has already changes nothing)
+                    let same = |t: &MType| {
+                        Step::of(t)
+                            .zip(Step::of(to))
+                            .is_some_and(|(a, b)| a == b && t.kind != Kind::Any)
+                    };
+                    match held {
+                        None => *held = Some(to.clone()),
+                        Some(t) if same(t) => {}
+                        Some(_) => return None,
+                    }
+                }
+                return Some(columns);
+            }
+            Shape::Keep(_) | Shape::Drop(_) | Shape::Order(_) => {}
+        }
+        let (Shape::Keep(names) | Shape::Drop(names) | Shape::Order(names)) = self else {
+            return None;
+        };
+        let named: Vec<usize> = names.iter().map(|n| place(n)).collect::<Option<_>>()?;
+        let order: Vec<usize> = match self {
+            Shape::Keep(_) => named,
+            Shape::Drop(_) => {
+                let others = taken.iter().enumerate().filter(|(_, taken)| !**taken);
+                others.map(|(at, _)| at).collect()
+            }
+            _ => {
+                let mut next = named.into_iter();
+                let all = taken.iter().enumerate();
+                all.map(|(at, taken)| if *taken { next.next() } else { Some(at) })
+                    .collect::<Option<_>>()?
+            }
+        };
+        let mut columns: Vec<Option<Shaped<T>>> = columns.into_iter().map(Some).collect();
+        let kept: Option<Vec<Shaped<T>>> = order
+            .into_iter()
+            .map(|at| columns.get_mut(at).and_then(Option::take))
+            .collect();
+        // (a table without columns is the evaluator's)
+        kept.filter(|kept| !kept.is_empty())
+    }
+}
+
+/// `top` as one of the steps of [`Shape`], with the language of its conversions, and the table it is made of;
+/// `Some(None)`: another step; `None`: its arguments are the evaluator's to read.
+#[expect(
+    clippy::type_complexity,
+    reason = "a step, its language and its table, or why there is none"
+)]
+fn shape<'e>(
     steps: &Steps<'e>,
     interp: &mut Interp,
     top: &'e Expr,
-) -> Option<(Chosen, Option<Types>, &'e Expr)> {
-    let (last, top) = choices(steps, interp, top)?;
-    let (types, table) = types_step(steps, interp, top)?;
-    let (first, table) = choices(steps, interp, table)?;
-    Some((Chosen { first, last }, types, table))
+) -> Option<Option<(Shape, Option<CultureInfo>, &'e Expr)>> {
+    if let (Some(types), input) = types_step(steps, interp, top)? {
+        return Some(Some((Shape::Types(types.ops), Some(types.culture), input)));
+    }
+    let made: [(&str, fn(Vec<String>) -> Shape); 3] = [
+        ("Table.SelectColumns", Shape::Keep),
+        ("Table.RemoveColumns", Shape::Drop),
+        ("Table.ReorderColumns", Shape::Order),
+    ];
+    for (name, made) in made {
+        if let Some(args) = steps.call(interp, top, name) {
+            // (what to do of a column that is missing is the evaluator's)
+            let [input, names] = args else { return None };
+            let names = names_of(&steps.value(interp, Some(names))?)?;
+            return Some(Some((made(names), None, steps.resolve(input))));
+        }
+    }
+    let Some(args) = steps.call(interp, top, "Table.RenameColumns") else {
+        return Some(None);
+    };
+    let [input, renamed] = args else { return None };
+    let list = steps.value(interp, Some(renamed))?;
+    let text = |v: Option<&Value>| match v {
+        Some(Value::Text(t)) => Some(t.to_string()),
+        _ => None,
+    };
+    let pairs = super::lib::table::pairs(&list).ok()?;
+    let pairs = pairs.iter().map(|p| Some((text(p.first())?, text(p.get(1))?)));
+    let pairs = pairs.collect::<Option<_>>()?;
+    Some(Some((Shape::Rename(pairs), None, steps.resolve(input))))
+}
+
+/// A name, or a list of names.
+fn names_of(v: &Value) -> Option<Vec<String>> {
+    match v {
+        Value::Text(t) => Some(vec![t.to_string()]),
+        Value::List(l) => l
+            .iter()
+            .map(|v| match v {
+                Value::Text(t) => Some(t.to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
 }
 
 /// A type step's conversion as a worker thread carries it: an [`MType`] holds `Rc`s, so the
 /// thread gets a plain type's kind and facet and builds its own.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Step {
     kind: Kind,
     facet: Facet,
@@ -190,9 +334,24 @@ pub(super) struct Conv {
     /// The type step's type for this column: each value is converted to it.
     pub(super) to: Option<MType>,
     pub(super) kind: Option<DateKind>,
+    /// Where the numbers its type step rounds are noted.
+    pub(super) losing: Option<Losing>,
+}
+
+/// Where the type step to `to` of the column `name` notes the numbers it rounds, when it rounds any and the
+/// caller keeps what the evaluation meets.
+pub(super) fn losing(opts: &SourceOptions, name: &str, to: Option<&MType>) -> Option<Losing> {
+    let trace = opts.trace.as_ref()?;
+    to.filter(|t| convert::rounds(t)).map(|_| trace.losing(name))
 }
 
 impl Conv {
+    /// The column, the numbers its type step rounds noted for the caller of `opts`.
+    pub(super) fn noted(mut self, opts: &SourceOptions) -> Self {
+        self.losing = losing(opts, &self.name, self.to.as_ref());
+        self
+    }
+
     /// A column of M type `mtype` (its type in the table), converted by the type step to `to`
     /// when that names it. `None` for a type that does not load (the evaluator reports it).
     pub(super) fn new(name: String, mtype: &MType, to: Option<MType>) -> Option<Self> {
@@ -209,6 +368,7 @@ impl Conv {
             declared,
             to,
             kind,
+            losing: None,
         })
     }
 
@@ -226,6 +386,11 @@ impl Conv {
         if let Some(to) = &self.to
             && !matches!(m, Value::Error(_))
         {
+            if let Some(l) = &self.losing
+                && let Some(x) = convert::with_decimals(&m, culture)
+            {
+                l.note(x);
+            }
             m = Value::store(convert::convert_to(&m, to, culture)).ok()?;
         }
         if matches!(m, Value::Error(_)) {

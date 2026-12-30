@@ -66,6 +66,7 @@ mod conn;
 pub mod netezza;
 mod nz_conn;
 pub mod nz_proto;
+mod pages;
 pub mod proto;
 pub mod server;
 pub mod sql;
@@ -600,6 +601,9 @@ struct Object {
     view: bool,
     /// The numbers of its columns whose collation finds unlike texts equal ([`sql::OBJECTS`]).
     loose: Vec<i16>,
+    /// The pages the catalogue last counted, of a table several connections may read ([`pages`]):
+    /// under zero when it never did.
+    pages: Option<i64>,
 }
 
 /// The navigation tree and queries of one connector call.
@@ -649,49 +653,144 @@ fn text_at(row: &[RemoteValue], i: usize) -> Option<String> {
 impl PgSource {
     fn connect(&mut self) -> Result<&mut Conn, ConnectError> {
         if self.conn.is_none() {
-            let credential = (self.credentials)(&self.server_text)
-                .map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?;
-            let target = conn::Target {
-                host: &self.server.host,
-                port: self.server.port,
-                user: &credential.user,
-                password: credential.password.text(),
-                database: &self.database,
-                tls: self.tls.clone(),
-                connect_timeout: self.settings.connect_timeout,
-                command_timeout: self.settings.command_timeout,
-                max_message: self.settings.max_message_bytes,
-                max_value: self.settings.max_value_bytes,
-                redshift: self.redshift,
-                vertica: self.vertica,
-                datavirtuality: self.datavirtuality,
-            };
-            // a native query may change the session: its connection is its own
-            let key = self.query.is_none().then(|| {
-                let s = &self.settings;
-                self.pool.0.key(&(
-                    (
-                        target.host,
-                        target.port,
-                        target.database,
-                        target.user,
-                        target.password,
-                    ),
-                    (target.tls.is_some(), s.trust_server_certificate, &s.extra_roots),
-                    (target.command_timeout, target.max_message, target.max_value),
-                    (target.redshift, target.vertica, target.datavirtuality),
-                ))
-            });
-            let reused = key.and_then(|k| self.pool.0.take(k));
-            self.conn = Some(match reused {
-                Some(c) => c,
-                None => conn::open(&target)?,
-            });
+            let (conn, key) = self.connection()?;
+            self.conn = Some(conn);
             self.key = key;
         }
         self.conn
             .as_mut()
             .ok_or_else(|| ConnectError::new(ConnectErrorKind::Network, "PostgreSQL: no connection"))
+    }
+
+    /// A connection of the pool or a new one, and its key there.
+    fn connection(&self) -> Result<(Conn, Option<u64>), ConnectError> {
+        let credential = (self.credentials)(&self.server_text)
+            .map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?;
+        let target = conn::Target {
+            host: &self.server.host,
+            port: self.server.port,
+            user: &credential.user,
+            password: credential.password.text(),
+            database: &self.database,
+            tls: self.tls.clone(),
+            connect_timeout: self.settings.connect_timeout,
+            command_timeout: self.settings.command_timeout,
+            max_message: self.settings.max_message_bytes,
+            max_value: self.settings.max_value_bytes,
+            redshift: self.redshift,
+            vertica: self.vertica,
+            datavirtuality: self.datavirtuality,
+        };
+        // a native query may change the session: its connection is its own
+        let key = self.query.is_none().then(|| {
+            let s = &self.settings;
+            self.pool.0.key(&(
+                (
+                    target.host,
+                    target.port,
+                    target.database,
+                    target.user,
+                    target.password,
+                ),
+                (target.tls.is_some(), s.trust_server_certificate, &s.extra_roots),
+                (target.command_timeout, target.max_message, target.max_value),
+                (target.redshift, target.vertica, target.datavirtuality),
+            ))
+        });
+        let reused = key.and_then(|k| self.pool.0.take(k));
+        let conn = match reused {
+            Some(c) => c,
+            None => conn::open(&target)?,
+        };
+        Ok((conn, key))
+    }
+
+    /// The quoted name of the table `q` reads whole, but for its columns, when it is worth several connections.
+    fn many_pages(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
+        let whole = RemoteQuery {
+            table: q.table.clone(),
+            columns: q.columns.clone(),
+            wide_sums: q.wide_sums,
+            ..RemoteQuery::default()
+        };
+        let [path] = q.table.as_slice() else {
+            return Ok(None);
+        };
+        if *q != whole || self.query.is_some() || self.by_schema() || pages::connections(u64::MAX) < 2 {
+            return Ok(None);
+        }
+        let listed = self.objects()?;
+        let object = listed
+            .iter()
+            .find(|o| format!("{}.{}", o.schema, o.item) == *path);
+        let many = |o: &&Object| {
+            o.pages
+                .is_some_and(|n| u64::try_from(n).is_ok_and(|n| n >= pages::MANY) || n < 0)
+        };
+        Ok(object.filter(many).map(|o| sql::path(&[&o.schema, &o.item])))
+    }
+
+    /// Reads `table`, all its rows by several connections ([`pages`]); `false` when nothing was read, so one is to.
+    fn fetch_pages(
+        &mut self,
+        q: &RemoteQuery,
+        table: &str,
+        max_rows: usize,
+        out: &mut ColumnChunks<'_>,
+    ) -> Result<bool, ConnectError> {
+        let text = self.select(q)?;
+        let (mut first, key) = match self.conn.take() {
+            Some(c) => (c, self.key),
+            None => self.connection()?,
+        };
+        let first_range = pages::range_of(&text, 0, true);
+        let begun =
+            pages::share(&mut first, table).and_then(|shared| Ok((first.columns_of(&first_range)?, shared)));
+        let ready = match begun {
+            Ok((described, shared)) if pages::connections(shared.pages) > 1 => Some((described, shared)),
+            _ => None,
+        };
+        let Some(((fields, columns), shared)) = ready else {
+            // whatever the server refused, it is asked for the rows as if nothing had been tried
+            if pages::end(&mut first).is_ok() {
+                (self.conn, self.key) = (Some(first), key);
+            }
+            return Ok(false);
+        };
+        let leave = pages::Leave::of(pages::connections(shared.pages).saturating_sub(1));
+        let mut conns = vec![first];
+        conns.extend(self.others(leave.count, &shared));
+        out.begin(&columns)?;
+        pages::read(&mut conns, &text, shared.pages, &fields, max_rows, out)?;
+        // each goes back to the pool once its transaction is over
+        for (i, mut c) in conns.into_iter().enumerate() {
+            if pages::end(&mut c).is_ok() {
+                if i == 0 {
+                    (self.conn, self.key) = (Some(c), key);
+                } else {
+                    self.pool.0.give_back(key, Some(c));
+                }
+            }
+        }
+        out.finish(columns)?;
+        Ok(true)
+    }
+
+    /// At most `count` other connections in the shared transaction, opened at once: those the server gives.
+    fn others(&self, count: usize, shared: &pages::Shared) -> Vec<Conn> {
+        let until = bicraft_env::deadline::until();
+        let open = || {
+            let _guard = bicraft_env::deadline::set(until);
+            let (mut c, _) = self.connection().ok()?;
+            pages::join(&mut c, shared).ok()?;
+            Some(c)
+        };
+        std::thread::scope(|scope| {
+            let all: Vec<_> = (0..count)
+                .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, open).ok())
+                .collect();
+            all.into_iter().filter_map(|t| t.join().ok().flatten()).collect()
+        })
     }
 
     /// Runs `f` on the connection; a failure other than a server error drops it.
@@ -752,6 +851,10 @@ impl PgSource {
                     loose: text_at(row, 3)
                         .map(|n| n.split(',').filter_map(|n| n.trim().parse().ok()).collect())
                         .unwrap_or_default(),
+                    pages: match row.get(4) {
+                        Some(RemoteValue::Int(n)) => Some(*n),
+                        _ => None,
+                    },
                 })
             })
             .collect();
@@ -1035,6 +1138,11 @@ impl Source for PgSource {
         max_rows: usize,
         out: &mut ColumnChunks<'_>,
     ) -> Result<(), ConnectError> {
+        if let Some(table) = self.many_pages(q)?
+            && self.fetch_pages(q, &table, max_rows, out)?
+        {
+            return Ok(());
+        }
         let (text, simple) = self.statement(q)?;
         let params = self.params.clone();
         let read = self.with(|c| {

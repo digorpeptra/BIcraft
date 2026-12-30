@@ -9,8 +9,8 @@ use serde_json::Value;
 use crate::canvas::{Base, Canvas, CellTag, LinkTo, Part, Rgb, Text};
 use crate::charts::{Bx, font};
 use crate::data::{
-    CellStyle, Col, Ctx, Dataset, Fmt, LevelTotal, Rc, SparkStyle, clampf, cmp_col, fin, is_num_col, key_of,
-    spark_points, spark_x,
+    CellStyle, Col, Ctx, Dataset, Fmt, LevelTotal, Rc, SparkStyle, amount, clampf, cmp_col, is_num_col,
+    key_of, spark_points, spark_x,
 };
 use crate::fmt::{fmt_cell, fmt_parts, fmt_val, plain_cell};
 
@@ -82,6 +82,10 @@ fn url_icon(icon: &Option<(String, String, String)>) -> bool {
 /// The cell of value `x` in sparkline column `st`: the small chart, no text; each point's X and
 /// value written out for its tooltip.
 fn spark_cell(x: &Value, st: &SparkStyle, ctx: &Ctx<'_>) -> Cell {
+    // its points were not all read
+    if x.get("missing") == Some(&Value::Bool(true)) {
+        return Cell::text(not_computed(ctx));
+    }
     let pts = x.get("sparkline").and_then(Value::as_array);
     let at = match st.domain {
         Some((lo, hi)) => pts.and_then(|pts| {
@@ -1915,7 +1919,7 @@ fn expand_button(cv: &mut Canvas, x: f32, cy: f32, s: f32, open: bool, color: Rg
 
 fn additive(c: &Col, ds: &Dataset) -> bool {
     !ds.truncated
-        && if ds.fake || c.kind == "measure" {
+        && if c.kind == "measure" {
             !fmt_parts(&c.fmt).pct
         } else {
             c.kind == "aggregation"
@@ -1924,7 +1928,12 @@ fn additive(c: &Col, ds: &Dataset) -> bool {
 }
 
 fn sum_col(rows: &[Vec<Value>], i: usize) -> f64 {
-    rows.iter().filter_map(|r| r.get(i).and_then(fin)).sum()
+    rows.iter().filter_map(|r| r.get(i).and_then(amount)).sum()
+}
+
+/// What is written in the place of a total that was not computed.
+pub(crate) fn not_computed(ctx: &Ctx<'_>) -> String {
+    ctx.t("not_computed", "Not computed")
 }
 
 pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
@@ -1974,13 +1983,11 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
     let sums: Vec<bool> = cols
         .iter()
         .enumerate()
-        .map(|(i, c)| is_n.get(i).copied().unwrap_or(false) && additive(c, ds))
+        .map(|(i, c)| is_n.get(i).copied().unwrap_or(false) && additive(c, ds) && !c.untotalled_at(0, 0))
         .collect();
+    let none_computed = cols.iter().any(|c| c.untotalled_at(0, 0));
     // the engine's total row (evaluated like Desktop's, not added up) when it has one
-    let engine_total = ds
-        .totals
-        .as_ref()
-        .filter(|t| !ds.fake && t.iter().any(|x| !x.is_null()));
+    let engine_total = ds.totals.as_ref().filter(|t| t.iter().any(|x| !x.is_null()));
     let total: Option<Vec<Cell>> = if let Some(t) = engine_total {
         (rows.len() > 1).then(|| {
             cols.iter()
@@ -1996,11 +2003,13 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                 .collect()
         })
     } else {
-        (rows.len() > 1 && sums.iter().any(|x| *x)).then(|| {
+        (rows.len() > 1 && (none_computed || sums.iter().any(|x| *x))).then(|| {
             cols.iter()
                 .enumerate()
                 .map(|(i, c)| {
-                    if sums.get(i).copied().unwrap_or(false) {
+                    if c.untotalled_at(0, 0) {
+                        Cell::text(not_computed(ctx))
+                    } else if sums.get(i).copied().unwrap_or(false) {
                         Cell::text(fmt_val(sum_col(rows, i), Some(&c.total_cf()), &ctx.loc, false))
                     } else {
                         Cell::text(if i == 0 {
@@ -2026,11 +2035,11 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
     lay.rows = ds.total_rows;
     lay.over = ds.over;
     lay.offset = ds.offset;
-    lay.further = ctx.reads_further() && !ds.fake;
+    lay.further = ctx.reads_further();
     lay.first = ctx.scrolled_to();
     lay.first_col = ctx.scrolled_across();
     // a row is a point: its grouping columns (the selected rows stay, the others fade)
-    if !ds.fake && ctx.ix.on() {
+    if ctx.ix.on() {
         lay.row_hits = rows
             .iter()
             .take(MAX_GRID_ROWS)
@@ -2533,11 +2542,12 @@ impl Cube {
                         s
                     });
                     for vi in v_i {
-                        let add = ds.cols.get(*vi).is_some_and(|c| additive(c, ds));
-                        if let (true, Some(x)) = (add, row.get(*vi).and_then(fin))
+                        let add = |col: &Col| additive(col, ds) && !col.untotalled_at(r, c);
+                        let add = ds.cols.get(*vi).is_some_and(add);
+                        if let (true, Some(x)) = (add, row.get(*vi).and_then(amount))
                             && let Some(slot) = e.get_mut(*vi)
                         {
-                            *slot = json_num(slot.as_f64().unwrap_or(0.0) + x);
+                            *slot = json_num(amount(slot).unwrap_or(0.0) + x);
                         }
                     }
                 }
@@ -2550,12 +2560,26 @@ impl Cube {
         Cube { cells, order }
     }
 
+    /// Whether the value of column `col` was not computed at a level, `hit` its row there: a member without any
+    /// row has none, where every row is there.
+    pub(crate) fn untotalled(
+        ds: &Dataset,
+        col: Option<&Col>,
+        (r, c): (usize, usize),
+        hit: Option<&CubeRow>,
+    ) -> bool {
+        col.is_some_and(|x| x.untotalled_at(r, c)) && (hit.is_some() || ds.truncated || ds.body.is_some())
+    }
+
     pub(crate) fn get(&self, r: usize, c: usize, key: String) -> Option<&CubeRow> {
         self.cells.get(&(r, c, key))
     }
 }
 
 fn json_num(x: f64) -> Value {
+    if let Some(t) = crate::fmt::infinite_name(x) {
+        return Value::String(t.into());
+    }
     serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number)
 }
 
@@ -2613,7 +2637,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     let row_label = |d: usize| lvl_label(&ds.row_level_totals, d, &opt.row_label);
     let col_label = |d: usize| lvl_label(&ds.col_level_totals, d, &opt.col_label);
     let cube = Cube::new(ds, &r_i, &c_i, &v_i, (nr, nc));
-    let engine = !ds.subtotals.is_empty() && !ds.fake;
+    let engine = !ds.subtotals.is_empty();
     let n_v = v_i.len().max(1);
     let col_cf = |vi: Option<&usize>| vi.and_then(|i| cols.get(*i)).map(|c| c.cf());
     // column member paths per depth, ascending; a window of the body rows (#35) holds the leaves
@@ -2648,7 +2672,10 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     };
     let col_levels: Vec<Vec<Vec<Value>>> = (1..=nc).map(col_paths).collect();
     let ck_n = col_levels.first().map_or(0, Vec::len);
-    let any_add = v_i.iter().any(|i| cols.get(*i).is_some_and(|c| additive(c, ds)));
+    let any_add = v_i
+        .iter()
+        .filter_map(|i| cols.get(*i))
+        .any(|c| additive(c, ds) || !c.untotalled.is_empty());
     // the column slots: members (collapsed or leaves), then an expanded member's children and
     // its subtotal, then the grand total (Desktop 2.158)
     let mut slots_c: Vec<ColSlot> = Vec::new();
@@ -2813,6 +2840,11 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                         hit
                     }
                 };
+                if Cube::untotalled(ds, vi.and_then(|i| cols.get(*i)), (r, cp.len()), hit) {
+                    let mut cell = Cell::text(not_computed(ctx));
+                    cell.bold = bold || !leaf;
+                    return cell;
+                }
                 let x = hit.and_then(|h| vi.and_then(|i| h.cells.get(*i)));
                 if let Some(st) = vi.and_then(|i| ds.cols.get(*i)).and_then(|c| c.spark.as_ref()) {
                     return spark_cell(x.unwrap_or(&Value::Null), st, ctx);
@@ -2879,7 +2911,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         && f.drill.get("can_down").and_then(Value::as_bool) == Some(true);
     // each value cell is a data point: its row members' and column members' values (a subtotal
     // cell holds fewer of them, the grand total's none of the rows')
-    let ix_on = !ds.fake && ctx.ix.on();
+    let ix_on = ctx.ix.on();
     let field_name = |i: &usize| cols.get(*i).map(|c| c.name.clone()).unwrap_or_default();
     let hits_of = |p: &[Value], cells: &[Cell], vc: &[usize]| -> Vec<CellHit> {
         if !ix_on {
@@ -3079,7 +3111,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     {
         lay.rows = Some(w.all);
         lay.offset = ds.offset;
-        lay.further = ctx.reads_further() && !ds.fake;
+        lay.further = ctx.reads_further();
     }
     // Fluent 2: the grid under the visual's Filter button (Desktop 2.161.732.0)
     if ctx.fluent2 && !ctx.classic {

@@ -6,14 +6,16 @@
 //! Role: limit memory table (streaming)
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use bicraft_env::aside::SetAside;
 use bicraft_mem::{Class, Pool, Reservation, size_text};
 use bicraft_model::{SemanticModel, Table};
 use bicraft_pbix::structural::{
     DataModelEditor, ENCODE_AHEAD_BYTES, ENCODE_ROW_BYTES, EncodedTable, StructuralData, asked_again,
+    is_related,
 };
-use bicraft_vertipaq::{CellValue, CodedColumn, GrowingColumn};
+use bicraft_vertipaq::{CodedColumn, GrowingColumn, JoinedColumn};
 
 use crate::pbix_struct::Cols;
 use crate::preview::store::StoredPart;
@@ -31,6 +33,30 @@ const TELLING_BACKUP: usize = 16 << 20;
 /// Else, the share of their size files take compressed: that of numbers of many values.
 const COMPRESSED: f64 = 0.75;
 
+/// The bytes of new files a write holds before the next ones go to a temporary file: those of an everyday
+/// model never leave the memory (few in tests, which then take the way of large ones).
+pub(crate) const HELD_FILES: usize = if cfg!(test) { 1 << 20 } else { 128 << 20 };
+
+/// The bytes of a new part held until the package is written, past which it goes to a temporary file: an eighth of
+/// the limit. The rows written before it took more, and it is written once instead of twice.
+fn part_held(pool: &Pool) -> usize {
+    const LEAST: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
+    pool.limit().map_or(1 << 30, |limit| limit / 8).max(LEAST)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes the last write of this thread put in its temporary file.
+    pub(crate) static SET_ASIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Drop for WriteMemory {
+    fn drop(&mut self) {
+        SET_ASIDE.with(|b| b.set(self.aside.as_ref().map_or(0, |a| a.bytes())));
+    }
+}
+
 /// What a write that reads the stored backup by ranges holds beside the rows, the files and the new
 /// part: the blocks read, and the chunk and the encoder of each thread.
 fn work_beside() -> usize {
@@ -39,6 +65,15 @@ fn work_beside() -> usize {
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let threads = threads.min(bicraft_xpress9::datamodel::MAX_AUTO_THREADS);
     BLOCKS.saturating_add(threads.saturating_mul(A_THREAD))
+}
+
+/// The limits of a stored backup that is read by ranges, never decompressed whole: a file is written as long as
+/// questions can be asked of it.
+pub(crate) fn by_ranges() -> bicraft_pbix::DataModelLimits {
+    bicraft_pbix::DataModelLimits {
+        max_bytes: crate::preview::MAX_BACKUP_BYTES,
+        ..bicraft_pbix::DataModelLimits::default()
+    }
 }
 
 /// The memory of one write, given back when it is dropped.
@@ -52,6 +87,8 @@ pub(crate) struct WriteMemory {
     work: AtomicUsize,
     /// What the tables being encoded use of [`ENCODE_AHEAD_BYTES`] ([`Encoding::room`]).
     ahead: AtomicUsize,
+    /// Where the editor puts the large files; `None`: it holds them.
+    aside: Option<Arc<SetAside>>,
 }
 
 impl WriteMemory {
@@ -69,7 +106,10 @@ impl WriteMemory {
             let held = pool
                 .reserve(Class::Io, work)
                 .map_err(|e| format!("reading the stored DataModel needs memory {e}"))?;
-            if let Ok(editor) = DataModelEditor::open_stored(source, &limits) {
+            if let Ok(editor) = DataModelEditor::open_stored(source, &by_ranges()) {
+                let aside = SetAside::new(crate::preview::memory::spill_dir(), HELD_FILES);
+                let aside = Arc::new(aside);
+                let editor = editor.with_set_aside(Arc::clone(&aside), part_held(pool));
                 let memory = WriteMemory {
                     pool,
                     held: Mutex::new(held),
@@ -77,6 +117,7 @@ impl WriteMemory {
                     backup: 0,
                     work: AtomicUsize::new(0),
                     ahead: AtomicUsize::new(0),
+                    aside: Some(aside),
                 };
                 return Ok((memory, editor));
             }
@@ -105,6 +146,7 @@ impl WriteMemory {
             backup: 0,
             work: AtomicUsize::new(0),
             ahead: AtomicUsize::new(0),
+            aside: None,
         })
     }
 
@@ -118,6 +160,13 @@ impl WriteMemory {
     /// The compressed part of `bytes` was freed.
     pub fn part_freed(&self, bytes: u64) {
         self.freed(usize::try_from(bytes).unwrap_or(0));
+    }
+
+    /// The new part is made: the files set aside for it give their room on the disk to the package.
+    pub fn part_made(&self) {
+        if let Some(aside) = &self.aside {
+            aside.close();
+        }
     }
 
     fn freed(&self, bytes: usize) {
@@ -193,6 +242,16 @@ impl WriteMemory {
         self.pool
     }
 
+    /// What stays in memory of files of `bytes` in all, made one after the other.
+    fn staying(&self, bytes: usize, held: usize) -> usize {
+        let aside = self.aside.as_ref().filter(|_| bytes > held);
+        if aside.is_some_and(|a| a.works()) {
+            held
+        } else {
+            bytes
+        }
+    }
+
     /// Refuses a new part of about `bytes` that would take the process past the memory of the machine or
     /// its container, whatever is reserved: what the allocator keeps of the memory freed is not counted, and
     /// the system would end the process.
@@ -200,21 +259,7 @@ impl WriteMemory {
         if !std::ptr::eq(self.pool, bicraft_mem::global()) {
             return Ok(());
         }
-        let there = bicraft_mem::system_memory_bytes().zip(bicraft_mem::process_resident_bytes());
-        let Some((all, held)) = there else {
-            return Ok(());
-        };
-        if past(all, held, bytes) {
-            let text = |n: u64| size_text(usize::try_from(n).unwrap_or(usize::MAX));
-            return Err(format!(
-                "writing the new DataModel needs about {} more memory: this machine or container has {}, and \
-                 BIcraft holds {} of it",
-                size_text(bytes),
-                text(all),
-                text(held)
-            ));
-        }
-        Ok(())
+        bicraft_mem::fits_in_fact(bytes).map_err(|e| format!("the new DataModel does not fit in memory: {e}"))
     }
 
     /// Reserves what encoding the columns `cols` of table `t` of `model` takes beside them
@@ -242,16 +287,33 @@ impl WriteMemory {
             });
         };
         let held = held_bytes(cols);
-        let beside = sum(cols.iter().map(|(name, c)| {
-            let gone = if asked_again(model, t, name) {
-                0
-            } else {
-                c.heap_bytes()
-            };
-            encoded_bytes(c, c.len()).saturating_sub(gone)
-        }));
-        let one = cols.iter().map(|(_, c)| work_bytes(c)).max().unwrap_or(0);
-        let least = beside.saturating_add(one);
+        let gone = |name: &str, c: &CodedColumn| match asked_again(model, t, name) {
+            true => 0,
+            false => c.heap_bytes(),
+        };
+        let files = sum(cols.iter().map(|(_, c)| encoded_bytes(c, c.len())));
+        let staying = self.staying(files, HELD_FILES);
+        let least = if staying < files {
+            // each column in its turn, those of the most values first, beside the rows of the others: its
+            // files, then nothing of it
+            let mut turns: Vec<_> = cols.iter().collect();
+            turns.sort_by_key(|(_, c)| {
+                std::cmp::Reverse((c.pool().map(|p| p.text_bytes()), c.distinct_len()))
+            });
+            let (mut before, mut most) = (0usize, 0usize);
+            for (name, c) in turns {
+                let turn = turn_bytes(c, is_related(model, &t.name, name));
+                most = most.max(turn.saturating_sub(before));
+                before = before.saturating_add(gone(name, c));
+            }
+            staying.saturating_add(most)
+        } else {
+            let beside = cols
+                .iter()
+                .map(|(name, c)| encoded_bytes(c, c.len()).saturating_sub(gone(name, c)));
+            let one = cols.iter().map(|(_, c)| work_bytes(c)).max().unwrap_or(0);
+            sum(beside).saturating_add(one)
+        };
         self.grow(least).map_err(|e| {
             self.freed(held);
             format!(
@@ -291,6 +353,7 @@ impl WriteMemory {
         if data.tables.is_empty() && data.columns.is_empty() && data.replaced_columns.is_empty() {
             // the metadata alone: compressed, beside the stored backup when it is held
             let new = self.part.saturating_add(self.part / 16);
+            let new = self.staying(new, part_held(self.pool));
             return match self.grow(new) {
                 Ok(()) => Ok(0),
                 Err(e) => Err(format!("the new DataModel needs about {}, {e}", size_text(new))),
@@ -318,8 +381,9 @@ impl WriteMemory {
         // the files are let go of as they are written: the large ones make room for the new part, which
         // grows as they go, beside the one being written; the others stay with the allocator
         let sizes = || early.iter().flat_map(EncodedTable::file_sizes);
-        let largest = sizes().filter(|n| *n >= GIVEN_BACK).max().unwrap_or(0);
-        let small = sum(sizes().filter(|n| *n < GIVEN_BACK));
+        let largest = sizes().filter(|(_, n)| *n >= GIVEN_BACK).map(|(_, n)| n).max();
+        let largest = largest.unwrap_or(0);
+        let small = sum(sizes().filter(|(_, n)| *n < GIVEN_BACK).map(|(n, _)| n));
         let early = sum(early.iter().map(EncodedTable::heap_bytes));
         let mut growth = 0usize;
         let encoded = sum(columns().map(|c| encoded_bytes(c, c.len())));
@@ -355,7 +419,8 @@ impl WriteMemory {
                 false => COMPRESSED,
             };
             let new = (encoded.saturating_add(small) as f64 * compressed.min(1.0)) as usize;
-            growth = new.saturating_add(largest).saturating_add(part);
+            growth = self.staying(new.saturating_add(part), part_held(self.pool));
+            growth = growth.saturating_add(largest);
             encoded.saturating_add(growth).saturating_sub(rows)
         };
         let least = beside.saturating_add(one).max(together);
@@ -393,16 +458,25 @@ impl Encoding<'_> {
     }
 
     /// The table is encoded: `left` and `encoded` are what it now holds.
-    pub fn done(mut self, left: &Cols, encoded: &EncodedTable) {
+    pub fn done(mut self, left: &Cols, encoded: &EncodedTable) -> Result<(), String> {
         if self.memory.pool.limit().is_none() {
-            return;
+            return Ok(());
         }
         let now = held_bytes(left).saturating_add(encoded.heap_bytes());
         match now.checked_sub(self.held) {
             None => self.memory.freed(self.held - now),
             // (part of what was reserved stays)
-            Some(more) => self.reserved = self.reserved.saturating_sub(more),
+            Some(more) => {
+                // files that no disk took, more of them than there was room for
+                let over = more.saturating_sub(self.reserved);
+                self.memory.grow(over).map_err(|e| {
+                    let name = encoded.name();
+                    format!("the new files of table '{name}' fit neither in memory nor on the disk: {e}")
+                })?;
+                self.reserved = self.reserved.saturating_sub(more);
+            }
         }
+        Ok(())
     }
 }
 
@@ -439,6 +513,16 @@ impl Held for GrowingColumn {
     }
 }
 
+impl Held for JoinedColumn {
+    fn bytes(&self) -> usize {
+        self.heap_bytes()
+    }
+
+    fn numbered(&self) -> &CodedColumn {
+        self.joined()
+    }
+}
+
 /// The rows of one table while they are read, reserved as they come and given back when it is
 /// dropped ([`WriteMemory::table`] then counts the whole table).
 pub(crate) struct Loading {
@@ -446,6 +530,8 @@ pub(crate) struct Loading {
     held: Reservation,
     /// The rows from which the bytes are counted again.
     next: usize,
+    /// The rows are to be written, beside what they take here.
+    written: bool,
 }
 
 impl Loading {
@@ -454,6 +540,15 @@ impl Loading {
             pool,
             held: pool.empty(Class::Io),
             next: 0,
+            written: true,
+        }
+    }
+
+    /// The rows are held to answer questions, not written.
+    pub fn to_be_asked(pool: &'static Pool) -> Self {
+        Loading {
+            written: false,
+            ..Self::new(pool)
         }
     }
 
@@ -466,7 +561,7 @@ impl Loading {
         let more = bytes.saturating_sub(self.held.bytes());
         self.held
             .grow(more, None, &mut |_| 0)
-            .map_err(|e| format!("its stored rows need about {} of memory, {e}", size_text(bytes)))
+            .map_err(|e| format!("its rows need about {} of memory, {e}", size_text(bytes)))
     }
 
     /// `cols` now holds `rows` rows, `read` telling how much of the source they come
@@ -492,8 +587,8 @@ impl Loading {
                 size_text(bytes)
             )
         })?;
-        // the codes of the rows to come, in as many bits as now, and their packed form, with no more
-        // distinct values than now: the least the table can take
+        // the codes of the rows to come, in as many bits as now, with no more distinct values than now: the
+        // least the table can take
         let Some((done, total)) = read.filter(|(done, total)| *done > 0 && *done >= total / ESTIMATE_FROM)
         else {
             return Ok(());
@@ -502,30 +597,27 @@ impl Loading {
         let least = sum(cols.iter().map(|(_, c)| {
             let c = c.numbered();
             let codes = c.codes().bytes() as f64 * total as f64 / done as f64;
-            (codes as usize)
-                .saturating_add(c.distinct().len().saturating_mul(size_of::<CellValue>()))
-                .saturating_add(c.text_bytes())
-                .saturating_add(encoded_bytes(c, all))
+            (codes as usize).saturating_add(c.values_bytes())
         }));
+        // (its files, or what stays of them in memory when the others are set aside)
+        let files = match self.written {
+            true => sum(cols.iter().map(|(_, c)| encoded_bytes(c.numbered(), all))),
+            false => 0,
+        };
+        let least = least.saturating_add(files.min(HELD_FILES));
         let others = self.pool.stats().used.saturating_sub(self.held.bytes());
         if least > limit.saturating_sub(others) {
             return Err(format!(
-                "its rows, about {all}, need at least {} of memory, over the memory limit of {} ({} already \
-                 reserved; BICRAFT_MEMORY_LIMIT)",
+                "its rows, about {all}, need at least {} of memory, {} more than is left, over the memory limit of {} \
+                 ({} already reserved; BICRAFT_MEMORY_LIMIT)",
                 size_text(least),
+                size_text(least.saturating_sub(limit.saturating_sub(others))),
                 size_text(limit),
                 size_text(others)
             ));
         }
         Ok(())
     }
-}
-
-/// Whether a process that holds `held` bytes of the `all` there are has no room for `more`, a
-/// thirty-second left for the system's own accounts.
-fn past(all: u64, held: u64, more: usize) -> bool {
-    let more = u64::try_from(more).unwrap_or(u64::MAX);
-    held.saturating_add(more) > all.saturating_sub(all / 32)
 }
 
 fn too_large(table: &str, rows: usize, bytes: usize, e: &bicraft_mem::Refused) -> String {
@@ -547,7 +639,7 @@ fn held_bytes(cols: &Cols) -> usize {
 /// Bytes of the files of `rows` rows of a column, about: packed ids, dictionary and hierarchy, with the
 /// ids of its values kept beside them.
 fn encoded_bytes(c: &CodedColumn, rows: usize) -> usize {
-    let distinct = c.distinct().len();
+    let distinct = c.distinct_len();
     let bits = usize::BITS.saturating_sub(distinct.leading_zeros()) as usize;
     (rows / 8)
         .saturating_mul(bits)
@@ -563,16 +655,46 @@ fn work_bytes(c: &CodedColumn) -> usize {
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let rows = c.len().min(threads.saturating_mul(SEGMENT_ROWS));
     let text = c.text_bytes();
+    // (texts left where they were read are compared there, not copied)
+    let copied = if c.pool().is_some() { 0 } else { text };
     encoded_bytes(c, c.len())
         .saturating_sub(text)
         .saturating_add(rows.saturating_mul(ENCODE_ROW_BYTES))
-        .saturating_add(c.distinct().len().saturating_mul(64))
-        .saturating_add(text)
+        .saturating_add(c.distinct_len().saturating_mul(64))
+        .saturating_add(copied)
         .saturating_add(text.saturating_mul(4).min(256 << 20))
+}
+
+/// Bytes held while a column is encoded, read back and sorted, its files set aside as each is made: what it holds of its
+/// rows is counted already. Measured on columns of 30 million values: 19 bytes a text, 21 to 26 a number. `related`:
+/// an end of a relationship, whose index is made of its values: a hash and a place and a half for each key looked for,
+/// and the index.
+fn turn_bytes(c: &CodedColumn, related: bool) -> usize {
+    const SEGMENT_ROWS: usize = 1 << 20;
+    /// The pages of texts written together.
+    const PAGES: usize = 160 << 20;
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let rows = c.len().min(threads.saturating_mul(SEGMENT_ROWS));
+    let distinct = c.distinct_len();
+    let bits = usize::BITS.saturating_sub(distinct.leading_zeros()) as usize;
+    let (each, copied) = match c.pool() {
+        Some(_) => (22, 0),
+        // (texts held as cells are copied next to one another)
+        None => (28, c.text_bytes()),
+    };
+    let sought = if related { 16 } else { 0 };
+    (c.len() / 8)
+        .saturating_mul(bits)
+        .saturating_add(rows.saturating_mul(ENCODE_ROW_BYTES))
+        .saturating_add(distinct.saturating_mul(each + sought))
+        .saturating_add(copied)
+        .saturating_add(c.text_bytes().saturating_mul(8).min(PAGES))
 }
 
 #[cfg(test)]
 mod tests {
+    use bicraft_vertipaq::CellValue;
+
     use super::*;
 
     fn pool(limit: usize) -> &'static Pool {
@@ -601,14 +723,6 @@ mod tests {
         }
         drop(l);
         assert_eq!(p.stats().used, 0);
-    }
-
-    #[test]
-    fn a_part_past_the_memory_there_is_does_not_fit() {
-        let mib = |n: u64| n << 20;
-        assert!(!past(mib(1024), mib(640), 340 << 20));
-        assert!(past(mib(1024), mib(700), 340 << 20));
-        assert!(past(mib(1024), mib(10), usize::MAX));
     }
 
     #[test]

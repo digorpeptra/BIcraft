@@ -85,6 +85,10 @@ fn session() -> Session {
 }
 
 fn app() -> Harness<'static, App> {
+    app_of(session)
+}
+
+fn app_of(session: fn() -> Session) -> Harness<'static, App> {
     let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, session)).with_sync_render();
     app.prefs.panes.data = false;
     app.prefs.panes.build = false;
@@ -752,5 +756,194 @@ fn a_long_legend_scrolls_by_wheel_and_keys_apart_from_the_categories() {
     h.key_press(Key::End);
     settle(&mut h);
     assert_eq!(first(&h, "entries"), entry);
+    sent_nothing(&h);
+}
+
+/// Items(Name, Qty, Goal): 300 rows; BIcraft's bullet, dumbbell, box plot and gauge of them by Name,
+/// 400 × 250 px each.
+fn own_session() -> Session {
+    let mut s = Session::new();
+    let rows: Vec<String> = (0..300)
+        .map(|i| format!("{{\"R{i:03}\", {}, {}}}", 20 + i % 61, 50 + i % 7))
+        .collect();
+    let m = format!(
+        "let Source = #table(type table [Name = text, Qty = number, Goal = number], {{{}}}) in Source",
+        rows.join(", ")
+    );
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run(&mut s, "model.new", json!({"name": "Stock"}));
+    run(&mut s, "table.import", json!({"name": "Items", "m": m}));
+    run(&mut s, "report.new", json!({}));
+    let page = s
+        .report
+        .as_ref()
+        .map(|r| r.pages[0].name.clone())
+        .unwrap_or_default();
+    let (qty, goal) = ("Sum(Items[Qty])", "Sum(Items[Goal])");
+    for (name, ty, x, y, fields) in [
+        (
+            "bullet",
+            "bicraftBullet",
+            40,
+            60,
+            json!([{"role": "category", "field": "Items[Name]"}, {"role": "value", "field": qty},
+                   {"role": "target", "field": goal}]),
+        ),
+        (
+            "dumbbell",
+            "bicraftDumbbell",
+            600,
+            60,
+            json!([{"role": "category", "field": "Items[Name]"}, {"role": "start", "field": qty},
+                   {"role": "end", "field": goal}]),
+        ),
+        (
+            "box",
+            "bicraftBoxPlot",
+            40,
+            360,
+            json!([{"role": "category", "field": "Items[Name]"}, {"role": "sample", "field": "Items[Goal]"},
+                   {"role": "value", "field": qty}]),
+        ),
+        (
+            "gauge",
+            "bicraftGaugeKpi",
+            600,
+            360,
+            json!([{"role": "multiples", "field": "Items[Name]"}, {"role": "value", "field": qty}]),
+        ),
+    ] {
+        let r = run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": ty, "x": x, "y": y, "width": 400, "height": 250,
+                   "fields": fields}),
+        );
+        let made = r["visual"].as_str().unwrap_or_default().to_string();
+        if let Some(v) = s
+            .report
+            .as_mut()
+            .and_then(|r| r.pages.first_mut())
+            .and_then(|p| p.visuals.iter_mut().find(|v| v.name == made))
+        {
+            v.name = name.into();
+        }
+    }
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+/// The bullet, the dumbbell, the box plot (sideways) and the gauge reach their last item by the wheel,
+/// the bar's keys and its thumb, and the bar tells assistive technology the place and the number.
+#[test]
+fn bicrafts_own_visuals_scroll_the_items_without_room() {
+    let mut h = app_of(own_session);
+    for name in ["bullet", "dumbbell", "box", "gauge"] {
+        let (m, bar) = view(&h, name);
+        let n = |k: &str| m[k].as_f64().unwrap_or(0.0) as f32;
+        assert_eq!(
+            (m["first"].as_u64(), m["count"].as_u64()),
+            (Some(0), Some(300)),
+            "{name}: {m}"
+        );
+        assert_eq!(m["across"] == true, name == "box", "{name}: {m}");
+        let at = screen(&h, items_middle(&h, name));
+        wheel(&mut h, at, -120.0);
+        assert!(first(&h, name) > 0, "{name}: {}", view(&h, name).0);
+        // the thumb, from where it was, to the other end and past it
+        h.state_mut().scroll.clear();
+        settle(&mut h);
+        let (from, by) = if name == "box" {
+            (
+                pos2(bar.min.x + n("thumb_at") + 4.0, bar.center().y),
+                vec2(900.0, 0.0),
+            )
+        } else {
+            (
+                pos2(bar.center().x, bar.min.y + n("thumb_at") + 4.0),
+                vec2(0.0, 900.0),
+            )
+        };
+        let from = screen(&h, from);
+        drag(&mut h, from, from + by, Modifiers::NONE);
+        settle(&mut h);
+        let (end, _) = view(&h, name);
+        let last = end["first"].as_u64().unwrap_or(0) + end["shown"].as_u64().unwrap_or(0);
+        assert!(last >= 300, "{name}: {end}");
+    }
+    let what = |s: &str| format!("Scroll the {s}: {s} ");
+    let bars = |h: &Harness<'_, App>, s: &str| -> Vec<String> {
+        h.query_all_by_label_contains(&what(s))
+            .map(|n| n.accesskit_node().label().unwrap_or_default().to_string())
+            .collect()
+    };
+    assert_eq!(bars(&h, "categories").len(), 3);
+    let label = bars(&h, "small multiples").pop().unwrap_or_default();
+    assert!(label.ends_with("–300 / 300"), "{label}");
+    h.get_by_label(&label).focus();
+    h.step();
+    h.key_press(Key::Home);
+    settle(&mut h);
+    assert_eq!(first(&h, "gauge"), 0);
+    h.key_press(Key::ArrowDown);
+    settle(&mut h);
+    let (m, _) = view(&h, "gauge");
+    assert_eq!(m["first"], m["per"], "a row of gauges: {m}");
+    sent_nothing(&h);
+}
+
+/// In Reading view a finger on the items scrolls them, and on the bar drags its thumb.
+#[test]
+fn a_finger_scrolls_the_items_in_reading_view() {
+    let mut h = app_of(own_session);
+    let finger = |h: &mut Harness<'_, App>, from: Pos2, by: egui::Vec2| {
+        let touch = |phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.event(touch(egui::TouchPhase::Start, from));
+        h.event(Event::PointerMoved(from));
+        h.event(button(from, true));
+        h.step();
+        for k in [0.5, 1.0] {
+            h.event(touch(egui::TouchPhase::Move, from + by * k));
+            h.event(Event::PointerMoved(from + by * k));
+            h.step();
+        }
+        h.event(touch(egui::TouchPhase::End, from + by));
+        h.event(button(from + by, false));
+        h.event(Event::PointerGone);
+        h.step();
+        settle(h);
+    };
+    crate::reading::set(h.state_mut(), crate::reading::Chrome::Viewer);
+    settle(&mut h);
+    let at = screen(&h, items_middle(&h, "bullet"));
+    finger(&mut h, at, vec2(0.0, -80.0));
+    let there = first(&h, "bullet");
+    assert!(there > 0, "{}", view(&h, "bullet").0);
+    finger(&mut h, at, vec2(0.0, 400.0));
+    assert_eq!(first(&h, "bullet"), 0);
+    // as a mouse, which selects, does not
+    drag(&mut h, at, at + vec2(0.0, -80.0), Modifiers::NONE);
+    settle(&mut h);
+    assert_eq!(first(&h, "bullet"), 0);
+    let (thumb, _) = thumb_and_track(&h, "bullet");
+    finger(&mut h, thumb, vec2(0.0, 900.0));
+    let (m, _) = view(&h, "bullet");
+    assert!(
+        m["first"].as_u64().unwrap_or(0) + m["shown"].as_u64().unwrap_or(0) >= 300,
+        "{m}"
+    );
     sent_nothing(&h);
 }

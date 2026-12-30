@@ -8,6 +8,12 @@
 //!
 //! Role: schedule function (fast-path)
 
+use bicraft_env::seams::{Seam, is_drawn};
+
+/// The most bits of the vectors of a loop, where the tests draw them.
+#[cfg(target_arch = "x86_64")]
+const BITS: Seam = Seam::new("scan::wide::BITS", usize::MAX).among(&[128, 256, 512]);
+
 /// Which vectors a loop runs on.
 #[cfg(target_arch = "x86_64")]
 fn level() -> fearless_simd::Level {
@@ -16,8 +22,13 @@ fn level() -> fearless_simd::Level {
     if let Some(bits) = tests::BITS.get() {
         return at_most(bits);
     }
+    if is_drawn() {
+        return at_most(BITS.get());
+    }
     // (measures: at most so many bits)
-    *LEVEL.get_or_init(|| at_most(super::env_rows("BICRAFT_SCAN_VECTOR_BITS").unwrap_or(usize::MAX)))
+    *crate::pool::Once::once(&LEVEL, || {
+        at_most(super::env_rows("BICRAFT_SCAN_VECTOR_BITS").unwrap_or(usize::MAX))
+    })
 }
 
 /// The widest vectors of this processor, of at most `bits` bits.
@@ -35,7 +46,7 @@ fn at_most(bits: usize) -> fearless_simd::Level {
 /// Runs `f`, compiled for this processor's vectors: a closure marked `#[inline(always)]`, as is what
 /// it calls.
 #[inline(always)]
-pub(crate) fn wide<R>(f: impl FnOnce() -> R) -> R {
+pub fn wide<R>(f: impl FnOnce() -> R) -> R {
     wide_or(
         #[inline(always)]
         |_| f(),
@@ -88,7 +99,14 @@ pub(crate) fn words_of(ok: &[bool], out: &mut [u64]) {
         fn each<S: fearless_simd::Simd>(simd: S, ok: &[bool], out: &mut [u64]) {
             for (o, ok) in out.iter_mut().zip(ok.chunks(64)) {
                 *o = match ok.first_chunk::<64>() {
-                    Some(ok) => u8x64::simd_from(simd, ok.map(u8::from)).simd_gt(0u8).to_bitmask(),
+                    Some(ok) => {
+                        // (a loop: `map` of an array is a call here, a value at a time)
+                        let mut bytes = [0u8; 64];
+                        for (b, o) in bytes.iter_mut().zip(ok) {
+                            *b = u8::from(*o);
+                        }
+                        u8x64::simd_from(simd, bytes).simd_gt(0u8).to_bitmask()
+                    }
                     None => super::word_of(ok),
                 };
             }

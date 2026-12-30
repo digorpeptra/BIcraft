@@ -869,6 +869,63 @@ fn a_measure_filter_applies_to_columns_related_cannot_reach() {
     assert_eq!(amounts(&run(&mut s, "visual.records", all)).len(), 5);
 }
 
+/// A grouping column `RELATED` does not reach filters the records all the same where its relationship filters
+/// both ways: under a measure filter every record was listed as soon as one of its values met it.
+#[test]
+fn a_measure_filter_follows_a_relationship_both_ways() {
+    let (mut s, page, _) = star();
+    let tag = r#"#table(type table [Key = Int64.Type, Tag = text], {{1, "Red"}, {2, "Blue"}, {3, "Blue"}})"#;
+    for (id, p) in [
+        (
+            "table.add",
+            json!({"name": "Tags", "partition": {"source_type": "m", "expression": tag}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Tags", "name": "Key", "data_type": "int64"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Tags", "name": "Tag", "data_type": "string"}),
+        ),
+        (
+            "relationship.add",
+            json!({"from": "Tags[Key]", "to": "Product[Key]", "cross_filter": "both"}),
+        ),
+    ] {
+        run(&mut s, id, p);
+    }
+    for (fields, want) in [
+        // Red 50, Blue 100
+        (vec!["Tags[Tag]"], vec![20.0, 30.0, 50.0]),
+        // Red Toys 50, Blue Games 70, Blue Toys 30
+        (
+            vec!["Tags[Tag]", "Product[Category]"],
+            vec![10.0, 20.0, 40.0, 50.0],
+        ),
+    ] {
+        let least = if fields.len() == 1 { 75 } else { 40 };
+        let mut roles: Vec<Value> = fields
+            .iter()
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        roles.push(json!({"role": "Values", "field": "[Total]"}));
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 320, "width": 400, "height": 200, "fields": roles}),
+        )["visual"]
+            .clone();
+        run(
+            &mut s,
+            "visual.filter",
+            json!({"page": page, "visual": v, "field": "[Total]", "op": ">", "value": least}),
+        );
+        let r = run(&mut s, "visual.records", json!({"page": page, "visual": v}));
+        assert_eq!(amounts(&r), want, "{fields:?}: {r}");
+    }
+}
+
 /// The records' table is the table the visual's first measure reads, not the table the
 /// measure is stored in (docs/gaps.md G49).
 #[test]

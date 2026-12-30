@@ -2093,6 +2093,57 @@ fn a_bicraft_chart_visual_has_its_format_cards() {
     );
 }
 
+/// The Spec visual has its Format cards too (G151): a legend title typed in its box is
+/// one edit, and the spec the canvas draws has it.
+#[test]
+fn the_spec_visual_has_its_format_cards() {
+    let guid = bicraft_engine::spec_visual::SPEC_GUID;
+    let make = || {
+        let mut s = session_with(false);
+        let page = s.report.as_ref().unwrap().pages[0].name.clone();
+        s.execute(
+            "visual.add",
+            &json!({"page": page, "visual_type": bicraft_engine::spec_visual::SPEC_GUID, "x": 20, "y": 500, "width": 500,
+                    "height": 260, "fields": [{"role": "values", "field": "[Total]"}]}),
+        )
+        .unwrap();
+        s.dirty = false;
+        s.report_dirty = false;
+        s
+    };
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1500.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().placed.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    let spec = visual_of(&h, guid);
+    format_tab(&mut h, &spec, "Visual cards");
+    open_card(&mut h, "Legend");
+    h.get_by_role_and_label(Role::TextInput, "Legend Title text")
+        .focus();
+    steps(&mut h, 1);
+    h.event(egui::Event::Text("Measures".into()));
+    steps(&mut h, 1);
+    h.key_press(Key::Enter);
+    settle(&mut h);
+    assert_eq!(
+        last_edit(&h),
+        (
+            "visual.format",
+            json!({"objects": [{"object": "legend", "property": "titleText", "value": "Measures"}]})
+        )
+    );
+    assert_eq!(snap_visual(&h, &spec)["spec"]["legendTitle"]["text"], "Measures");
+    for card in ["Y axis", "Plot area", "Outline"] {
+        assert!(h.query_by_role_and_label(Role::Button, card).is_some(), "{card}");
+    }
+}
+
 /// Several visuals formatted at once (G222): with a column chart and a card selected, the pane
 /// says so and shows the cards they share (General; their Visual cards differ by type), a title
 /// that differs shows as mixed, and the text typed is one `visual.set_title` over both visuals,

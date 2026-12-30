@@ -1,6 +1,7 @@
-//! Sorts over numbers holding NaN: DAX's `=` and `<` take NaN as equal to every number, which is
-//! no order, so a sort by them could panic or answer by where the rows were. Every sort places
-//! NaN before the numbers: the same rows in another order give the same answer.
+//! Numbers holding NaN. No comparison holds with it, and it is the greatest of `MIN` and `MAX`, as Power BI Desktop
+//! 2.161.851.0 answered (2026-12-29, G942). `<` leaves no order, so a sort by it could panic or answer by where the rows
+//! were: every sort places NaN before the numbers (not asked of Desktop), and the same rows in another order give the
+//! same answer.
 
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
@@ -67,7 +68,7 @@ fn table(r: &mut Rng) -> Session {
 }
 
 /// The rows' ids by `X` ascending as `CONCATENATEX` orders them: NaN, then the numbers (a blank
-/// is 0), ties by id.
+/// is 0, before the zeros: Power BI Desktop 2.161.851.0, G942), ties by id.
 fn ordered() -> Vec<i64> {
     let mut ids: Vec<i64> = (0..ROWS).collect();
     ids.sort_by(|a, b| {
@@ -75,6 +76,7 @@ fn ordered() -> Vec<i64> {
         (!x.is_nan(), x)
             .partial_cmp(&(!y.is_nan(), y))
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then(number(*a).is_some().cmp(&number(*b).is_some()))
             .then(a.cmp(b))
     });
     ids
@@ -152,10 +154,10 @@ fn a_visual_over_nan_shows_the_same_rows_whatever_their_order() {
     let run = |s: &mut Session, id: &str, p: Value| -> Value {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
     };
-    // the visual calculation's order: NaN, the numbers under 0, a number the visual shows as blank
-    // (its own NaN, an infinity), the others; a row without a number is not in the visual
+    // the visual calculation's order: NaN, the numbers under 0, a number the calculation reads as blank
+    // (its own NaN), the others; a row without a number is not in the visual
     let mut walked: Vec<i64> = (0..ROWS).filter(|i| number(*i).is_some()).collect();
-    let place = |i: &i64| match number(*i).filter(|x| x.is_finite()) {
+    let place = |i: &i64| match number(*i).filter(|x| !x.is_nan()) {
         Some(x) if x > 15.0 => (0, 0),
         Some(x) => (if x < 0.0 { 1 } else { 3 }, x as i64),
         None => (2, 0),
@@ -190,7 +192,7 @@ fn a_visual_over_nan_shows_the_same_rows_whatever_their_order() {
             &mut s,
             &["Median(T[X])", "Max(T[X])", "[Largest]", "[Smallest]", "[Middle]"],
         );
-        // (without the infinities, shown as blank like NaN)
+        // (without the infinities)
         let finite = add(&mut s, &["[Largest]", "[Smallest]", "[Middle]"]);
         run(
             &mut s,
@@ -278,5 +280,37 @@ fn an_order_by_values_of_two_types_is_an_error() {
             let out = evaluate(&mut s, q, storage).unwrap();
             assert_eq!(out["results"][0]["rows"][0]["[v]"], want);
         }
+    }
+}
+
+/// `IN` takes NaN as `=` does, equal to no number nor to itself, whether the list is written in place or read from a
+/// table, of one column or of two.
+#[test]
+fn no_list_holds_nan_wherever_it_is_read_from() {
+    let mut s = table(&mut Rng(0x249));
+    let want = json!((0..ROWS).filter(|id| number(*id) == Some(3.0)).count());
+    let none = Value::Null;
+    assert_ne!(want, json!(0));
+    for (q, want) in [
+        ("COUNTROWS(FILTER(T, T[X] IN {3}))", &want),
+        ("VAR L = {3} RETURN COUNTROWS(FILTER(T, T[X] IN L))", &want),
+        (
+            "VAR L = {(3, 1)} RETURN COUNTROWS(FILTER(T, (T[X], 1) IN L))",
+            &want,
+        ),
+        (
+            "COUNTROWS(FILTER(T, T[X] IN SELECTCOLUMNS(FILTER(T, T[Id] = 4), \"x\", T[X])))",
+            &none,
+        ),
+    ] {
+        let q = format!("EVALUATE ROW(\"v\", {q})");
+        let by_evaluator = {
+            let _evaluator = super::batch::by_evaluator();
+            evaluate(&mut s, &q, true).unwrap()
+        };
+        assert_eq!(&by_evaluator["results"][0]["rows"][0]["[v]"], want, "{q}");
+        let (plan, left) = super::batch::by_plan(|| evaluate(&mut s, &q, true).unwrap());
+        assert_eq!(&plan["results"][0]["rows"][0]["[v]"], want, "by blocks, {q}");
+        assert_eq!(left, None, "{q}");
     }
 }

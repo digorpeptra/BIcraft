@@ -12,7 +12,7 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::super::store::ColData;
-use super::storage_tests::{evaluate, same};
+use super::storage_tests::{evaluate, evaluate_kept, same};
 use crate::Session;
 
 fn splitmix(mut x: u64) -> u64 {
@@ -159,7 +159,8 @@ fn results(s: &mut Session) -> Vec<Value> {
         .iter()
         .map(|q| {
             let on = evaluate(s, q, true).unwrap_or_else(|e| json!({ "error": e }));
-            let off = evaluate(s, q, false).unwrap_or_else(|e| json!({ "error": e }));
+            // (its columns kept: the indexes are those of the columns)
+            let off = evaluate_kept(s, q, false).unwrap_or_else(|e| json!({ "error": e }));
             assert!(same(&on, &off), "{q}: storage {on} vs reference {off}");
             on
         })
@@ -201,6 +202,82 @@ fn rel_indexes_are_built_once_and_kept_by_warm_queries_and_clear_cache() {
         v.to_string().contains("\"[n]\":8"),
         "7 segments plus the blank row: {v}"
     );
+}
+
+/// The map between whole numbers, or amounts, is the one a look at each key gives: keys in no order, blanks on
+/// either side, keys without a partner, the ends of what a number holds; and keys that follow one another, or have no blank
+/// among them, whose places are told without a look.
+#[test]
+fn the_map_of_whole_keys_is_that_of_a_look_at_each() {
+    let ends = [
+        i64::MIN,
+        i64::MIN + 1,
+        i64::MAX,
+        1 << 53,
+        (1 << 53) + 1,
+        -(1 << 50),
+    ];
+    let mut fast = 0;
+    for round in 0..60u64 {
+        let amounts = round % 2 == 1;
+        let far = [0, 1 << 20, 1 << 40][(round / 2 % 3) as usize];
+        let one = |i: u64, side: u64| {
+            let n = far + (splitmix(round << 32 | side << 30 | i) % 3_000) as i64;
+            let n = match round % 5 == 4 && side == 1 && i.is_multiple_of(700) {
+                true => ends[(i / 700 + round) as usize % ends.len()],
+                false => n,
+            };
+            // (as far from a key as 32 bits count: none of the other side's)
+            let n = n + (i64::from(side == 1 && i % 50 == 7) << 32);
+            let (n, blank) = match (side, round % 6) {
+                (2, 4) => (n, false),
+                (2, 5) => (far + 40 + i as i64, false),
+                _ => (n, i % 97 == 5),
+            };
+            match blank {
+                true => CellValue::Null,
+                false if amounts => CellValue::Decimal(n),
+                false => CellValue::Int(n),
+            }
+        };
+        let column = |side: u64| {
+            let mut values: Vec<CellValue> = vec![];
+            let mut seen = std::collections::HashSet::new();
+            for v in (0..2_500).map(|i| one(i, side)) {
+                if seen.insert(format!("{v:?}")) {
+                    values.push(v);
+                }
+            }
+            col(values)
+        };
+        let (src, dst) = (column(1), column(2));
+        let Some(map) = super::rels::build_ints(&src, &dst) else {
+            continue;
+        };
+        fast += 1;
+        for (code, to) in map.map.iter().enumerate() {
+            let v = src.values.cell(code).into_owned();
+            let look = dst.values.cells().position(|d| *d == v);
+            let want = look.filter(|_| !matches!(v, CellValue::Null));
+            let got = (*to != super::NONE).then_some(*to as usize);
+            assert_eq!(got, want, "round {round}, {v:?}");
+        }
+    }
+    assert!(fast >= 40, "{fast}");
+    // another kind of key, on either side
+    let (whole, text) = (
+        col(vec![CellValue::Int(1)]),
+        col(vec![CellValue::Text("1".into())]),
+    );
+    let amount = col(vec![CellValue::Decimal(10_000)]);
+    for (a, b) in [
+        (&whole, &text),
+        (&text, &whole),
+        (&whole, &amount),
+        (&amount, &whole),
+    ] {
+        assert!(super::rels::build_ints(a, b).is_none());
+    }
 }
 
 #[test]

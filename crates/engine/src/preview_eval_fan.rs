@@ -39,6 +39,7 @@ use super::{
     NONE, PAIR_BYTES, PredSet, RelKey, Scope, TabId, V, VecPlan, blocks, by_code, dense_distinct_limit,
     entry_bytes, internal, rel_key, trace,
 };
+use crate::preview::bound;
 
 /// Most members in all the lists of a way: 4 bytes each.
 const MAX_LISTED: usize = MAX_ENTRY_BYTES / 4;
@@ -64,12 +65,19 @@ const SAMPLED_KEYS: usize = 16;
 /// Rows from which they are asked first.
 const SAMPLED_ROWS: usize = crate::preview::limit(1 << 14, 20);
 
-/// Most groups counted for members: 8 bytes each.
-const MAX_PAIRS: usize = MAX_ENTRY_BYTES / 8;
+/// Most groups counted for members where each is kept: 8 bytes each.
+const MAX_PAIRS: usize = crate::preview::limit(MAX_ENTRY_BYTES / 8, 1 << 15);
 
 /// Tasks the groups of a scan are given to their members by, and fewest groups of one.
 const SPREAD_TASKS: usize = 32;
 const SPREAD_GROUPS: usize = 1 << 12;
+
+/// Rows the filters leave for each value of the key of a grouping's columns from which they are added up by the key
+/// first: with fewer, making the sums of every key and dealing them out costs more than dealing out the rows. And
+/// the share of the table's rows, its first ones, that tells how many are left: counting them all costs a good part of
+/// what is saved.
+const ROWS_PER_KEY: usize = crate::preview::limit(8, 1);
+const LEFT_SAMPLE: usize = 16;
 
 /// Most cells each thread adds sums for, 32 bytes each: whatever the groups, and where there are as many
 /// groups as cells ([`adds_at_once`]).
@@ -81,6 +89,9 @@ const MAX_ADDED: usize = crate::preview::limit(1 << 19, 1 << 14);
 const ROWS_PER_GROUP: usize = 2;
 /// Classes whose members stay in a processor's cache: with more, the rows are first put together by class.
 const NEAR_CLASSES: usize = crate::preview::limit(1 << 12, 1 << 6);
+
+/// Most classes, and most cells, whose sums of an expression are made at once ([`Engine::fanned_totals`]).
+const MAX_TOTALS: usize = 1 << 20;
 
 /// Most ways kept between queries.
 const MAX_FANS: usize = 64;
@@ -413,11 +424,13 @@ impl Led {
 
 /// How the rows of a table lead to the members of some grouping columns, by one of its columns.
 #[derive(Debug)]
-pub(super) struct Fan {
+pub(in crate::preview::general) struct Fan {
     /// The table's column → the class of each of its codes, 0 without a member.
     lut: Arc<Lut>,
     /// Members of each class, and the codes of each member.
     led: Led,
+    /// The members the table's virtual blank row is seen under.
+    blank: Vec<u32>,
     /// Rows of the table and of those on the way.
     rows: usize,
 }
@@ -561,7 +574,7 @@ fn worth(keys: &[(ColId, Arc<Lut>)], fans: &[Fan], n: usize, apart: &Apart) -> b
         groups = groups.saturating_mul(classes);
         // (what one column tells makes no more groups than it has values)
         if keys.iter().all(|(_, l)| l.col == f.lut.col) {
-            groups = groups.min(f.lut.map.as_ref().map_or(1, Vec::len));
+            groups = groups.min(f.lut.map.as_ref().map_or(1, |m| m.len()));
         }
     }
     groups = groups.min(n);
@@ -572,7 +585,7 @@ fn worth(keys: &[(ColId, Arc<Lut>)], fans: &[Fan], n: usize, apart: &Apart) -> b
         true => ADDED_ROWS,
         false => COUNTED_ROWS,
     };
-    let scan = match groups <= FEW_GROUPS {
+    let scan = match groups <= bound(FEW_GROUPS, 2) {
         true => n,
         false => n.saturating_mul(SORTED_ROWS),
     };
@@ -587,12 +600,56 @@ fn worth(keys: &[(ColId, Arc<Lut>)], fans: &[Fan], n: usize, apart: &Apart) -> b
 }
 
 impl Fan {
+    /// The column of the table that tells the class of a row.
+    pub(in crate::preview::general) fn reads(&self) -> ColId {
+        self.lut.reads()
+    }
+
+    /// The class of each code of that column; `None`: the same number.
+    pub(in crate::preview::general) fn classes_of_codes(&self) -> Option<&[u32]> {
+        self.lut.map_codes()
+    }
+
+    /// How many classes there are, 0 being that of the rows without a member.
+    pub(in crate::preview::general) fn classes(&self) -> usize {
+        self.led.lists.len()
+    }
+
+    /// The members of a class.
+    pub(in crate::preview::general) fn list(&self, class: usize) -> &[u32] {
+        self.led.lists.get(u32::try_from(class).unwrap_or(NONE))
+    }
+
+    /// Members in all the classes together.
+    pub(in crate::preview::general) fn listed(&self) -> usize {
+        self.led.lists.items.len()
+    }
+
+    /// The columns a member is a combination of the codes of.
+    pub(in crate::preview::general) fn cols(&self) -> &[ColId] {
+        &self.led.cols
+    }
+
+    pub(in crate::preview::general) fn members(&self) -> usize {
+        self.led.members()
+    }
+
+    /// The codes of a member, in the order of [`Fan::cols`].
+    pub(in crate::preview::general) fn member(&self, m: u32) -> &[u32] {
+        self.led.member(m)
+    }
+
+    pub(in crate::preview::general) fn blank(&self) -> &[u32] {
+        &self.blank
+    }
+
     fn bytes(&self) -> usize {
         let l = &self.led;
-        let lut = self.lut.map.as_ref().map_or(0, Vec::len);
+        let lut = self.lut.map.as_ref().map_or(0, |m| m.len());
         let codes = lut
             .saturating_add(l.codes.len())
-            .saturating_add(l.lists.items.len());
+            .saturating_add(l.lists.items.len())
+            .saturating_add(self.blank.len());
         codes
             .saturating_mul(4)
             .saturating_add(l.lists.len().saturating_mul(24))
@@ -630,14 +687,14 @@ impl Spread {
 }
 
 /// The columns of a grouping as a table reads them ([`Engine::read_through`]).
-pub(super) struct Through {
+pub(in crate::preview::general) struct Through {
     /// Those with one code per row, and their positions in the grouping.
-    pub(super) keys: Vec<(ColId, Arc<Lut>)>,
-    pub(super) pos: Vec<usize>,
+    pub(in crate::preview::general) keys: Vec<(ColId, Arc<Lut>)>,
+    pub(in crate::preview::general) pos: Vec<usize>,
     /// Those a row leads to several codes of, with their positions.
-    pub(super) fanned: Vec<(usize, ColId)>,
+    pub(in crate::preview::general) fanned: Vec<(usize, ColId)>,
     /// The filters that reach the table.
-    pub(super) base: FCtx,
+    pub(in crate::preview::general) base: FCtx,
 }
 
 /// The combinations [`Engine::fanned_combos`] lists.
@@ -673,8 +730,9 @@ struct Cells<'a> {
     /// Where each column of the scan that is no class, and of the members of each way, is in a cell.
     own: Vec<usize>,
     led: Vec<Vec<usize>>,
-    /// Groups given so far, once for each member.
+    /// Groups given so far, once for each member, and the most of them.
     made: AtomicUsize,
+    most: usize,
 }
 
 impl<'a> Cells<'a> {
@@ -697,6 +755,7 @@ impl<'a> Cells<'a> {
                 .map(|f| f.led.cols.iter().map(of_column).collect())
                 .collect(),
             made: AtomicUsize::new(0),
+            most: MAX_PAIRS,
         }
     }
 
@@ -709,8 +768,46 @@ impl<'a> Cells<'a> {
         self.groups.div_ceil(self.step())
     }
 
+    /// Whether the groups given to the members of their classes are more than `most`: counted, where there may be as many, before
+    /// any is given.
+    fn too_many(&self) -> bool {
+        let longest = |f: &Fan| (0..f.led.lists.len()).filter_map(|i| u32::try_from(i).ok());
+        let longest = |f: &Fan| longest(f).map(|i| f.led.lists.get(i).len()).max().unwrap_or(0);
+        let bound = self
+            .fans
+            .iter()
+            .map(longest)
+            .fold(self.groups, usize::saturating_mul);
+        if bound <= self.most {
+            return false;
+        }
+        let made = AtomicUsize::new(0);
+        let task = |task: usize| {
+            if made.load(Ordering::Relaxed) > self.most {
+                return;
+            }
+            let mut read = vec![0u32; self.own.len().saturating_add(self.fans.len())];
+            let (mut w, mut own) = (Work::default(), 0usize);
+            let from = task.saturating_mul(self.step());
+            for g in from..from.saturating_add(self.step()).min(self.groups) {
+                if self.fine.by.is_none() && !holds_row(&self.fine.acc, g) {
+                    continue;
+                }
+                self.fine.codes(g, &mut w, &mut read);
+                let classes = self.fans.iter().zip(read.iter().skip(self.own.len()));
+                let members = classes.map(|(f, c)| f.led.lists.get(*c).len());
+                own = own.saturating_add(members.fold(1, usize::saturating_mul));
+            }
+            made.fetch_add(own, Ordering::Relaxed);
+        };
+        if scan::pool::map(self.tasks(), task).is_none() {
+            return false;
+        }
+        made.into_inner() > self.most
+    }
+
     /// `f` of each group of `task` that holds rows and of the codes of each cell it counts in; `None`
-    /// when `f` gives it, or past [`MAX_PAIRS`].
+    /// when `f` gives it, or past `most`.
     fn each(&self, task: usize, mut f: impl FnMut(usize, &[u32]) -> Option<()>) -> Option<()> {
         let mut read = vec![0u32; self.own.len().saturating_add(self.fans.len())];
         let mut cell = vec![0u32; self.width];
@@ -763,11 +860,11 @@ impl<'a> Cells<'a> {
     }
 
     /// Adds `given` groups to those given by every task, and counts from 0 again; `None`: past
-    /// [`MAX_PAIRS`].
+    /// `most`.
     fn give(&self, given: &mut usize) -> Option<()> {
         let more = std::mem::take(given);
         let all = self.made.fetch_add(more, Ordering::Relaxed).saturating_add(more);
-        (all <= MAX_PAIRS).then_some(())
+        (all <= self.most).then_some(())
     }
 }
 
@@ -783,6 +880,26 @@ struct ToMembers<'a> {
     /// What each code adds; `None`: the rows are counted.
     per_code: Option<&'a [Option<i64>]>,
     cells: Vec<(i128, u64)>,
+}
+
+impl ToMembers<'_> {
+    /// Adds a sum and the rows it is of to the cells of the members of `class`, under the combination `own` of the
+    /// other columns.
+    fn add_total(&mut self, class: usize, own: usize, (x, n): (i128, u64)) {
+        let (Some(own), Some(from), Some(to)) = (
+            self.own.get(own),
+            self.offsets.get(class),
+            self.offsets.get(class.wrapping_add(1)),
+        ) else {
+            return;
+        };
+        for m in self.members.get(*from..*to).unwrap_or(&[]) {
+            if let Some((sum, rows)) = self.cells.get_mut(own.wrapping_add(*m as usize)) {
+                *sum = sum.saturating_add(x);
+                *rows = rows.wrapping_add(n);
+            }
+        }
+    }
 }
 
 impl scan::Sink for ToMembers<'_> {
@@ -899,13 +1016,49 @@ impl Engine<'_, '_> {
         }
         let made = self.make_fans(t, fc, fps, cols, must)?.map(Arc::new);
         let bytes = made.iter().flat_map(|f| f.iter()).map(Fan::bytes).sum();
-        if self.keep_soft(&|| "the members a grouping's rows lead to".into(), bytes) {
+        if self.keep_soft_result(&|| "the members a grouping's rows lead to".into(), bytes) {
             let store = self.store_mut()?;
             let cap = store.cap() / 4;
             store.fans.grow(bytes, cap);
             store.fans.fans.insert(key, made.clone());
         }
         Ok(made)
+    }
+
+    /// The members the rows of `t` in `fc` lead to in the columns `cols`, each of which leads a row to several
+    /// ([`Engine::fans`]).
+    pub(in crate::preview::general) fn led_members(
+        &mut self,
+        fc: &FCtx,
+        t: TabId,
+        cols: &[ColId],
+        must: bool,
+    ) -> Result<Option<Arc<Vec<Fan>>>, Fail> {
+        let base = self.read_unmade(fc, t, &[])?.base;
+        let (fps, _) = self.context_fps(&base)?;
+        self.fans(t, &base, &fps, cols, must)
+    }
+
+    /// The scan of `agg(c)` by `groups`, some of which a row leads to several codes of, whatever listing their
+    /// members costs. `None`: by more ways than one, or too many.
+    pub(in crate::preview::general) fn fanned_agg(
+        &mut self,
+        (agg, c): (Agg, ColId),
+        fc: &FCtx,
+        groups: &[ColId],
+    ) -> Result<Option<VecPlan>, Fail> {
+        let t = self.col_table(c)?;
+        let through = self.read_through(fc, t, groups)?;
+        if through.fanned.is_empty() {
+            return Ok(None);
+        }
+        let Through {
+            keys,
+            pos,
+            fanned,
+            base,
+        } = through;
+        self.fanned_plan((agg, c), t, base, &keys, &pos, &fanned, true)
     }
 
     /// What a scan of the `n` rows of a table for each member would read, grouped by `keys`: columns read
@@ -924,8 +1077,9 @@ impl Engine<'_, '_> {
             let codes = self.col(l.col)?.values.len();
             outer = outer.saturating_mul(match of.len() {
                 1 => every,
-                _ if codes > FEW_GROUPS => every.min(codes),
+                _ if codes > bound(FEW_GROUPS, 2) => every.min(codes),
                 _ => {
+                    let of: Vec<_> = of.iter().map(|k| k.coded()).collect();
                     let held = (0..codes).map(|x| of.iter().map(|k| k.code(x)).collect::<Vec<_>>());
                     held.collect::<std::collections::HashSet<_>>().len()
                 }
@@ -1017,7 +1171,7 @@ impl Engine<'_, '_> {
             let Some(led) = self.led(fc, (other, r), &mut visited, 1, &ways, rows)? else {
                 return Ok(None);
             };
-            let Some((col, classes, _, mut led)) = self.led_codes(r, other_is_from, led, rows)? else {
+            let Some((col, classes, blank, mut led)) = self.led_codes(r, other_is_from, led, rows)? else {
                 return Ok(None);
             };
             // the lists some code has, numbered in the order the codes meet them
@@ -1039,6 +1193,7 @@ impl Engine<'_, '_> {
                 }
                 map.push(*number);
             }
+            let blank = led.lists.get(blank).to_vec();
             led.lists = own;
             led.take_rows();
             // (what the lists are made of; the store holds them for one state of the data)
@@ -1047,13 +1202,18 @@ impl Engine<'_, '_> {
             settle(self.col(col)?.as_ref());
             let lut = Arc::new(Lut {
                 col,
-                map: Some(map),
+                map: Some(map.into()),
                 card: led.lists.len(),
                 ids: None,
                 fp: h.finish() | 1,
                 one_each: Default::default(),
             });
-            out.push(Fan { lut, led, rows });
+            out.push(Fan {
+                lut,
+                led,
+                blank,
+                rows,
+            });
         }
         Ok(Some(out))
     }
@@ -1163,14 +1323,17 @@ impl Engine<'_, '_> {
         let Some(rel) = self.rels.get(r) else {
             return internal();
         };
-        let (oc, tc, other_one, t_one) = match other_is_from {
-            true => (rel.from, rel.to, rel.from_one, rel.to_one),
-            false => (rel.to, rel.from, rel.to_one, rel.from_one),
+        let (oc, tc, other_one, t_one, other) = match other_is_from {
+            true => (rel.from, rel.to, rel.from_one, rel.to_one, rel.from_t),
+            false => (rel.to, rel.from, rel.to_one, rel.from_one, rel.to_t),
         };
         let ocd = self.col(oc)?;
         let n = ocd.codes.len();
         self.tick(n)?;
-        let o_blank = led.rows.blank();
+        let mut o_blank = led.rows.blank();
+        if o_blank != 0 && t_one && !other_one && !self.may_show_blank_row(other)? {
+            o_blank = 0;
+        }
         let rows = led.take_rows();
         // the list of each key: its rows' together
         let mut of = vec![0u32; ocd.values.len()];
@@ -1508,7 +1671,7 @@ impl Engine<'_, '_> {
         let rels = base.rels.clone();
         let fc = FCtx {
             rels,
-            applied: base.applied,
+            applied: base.applied.clone(),
             ..FCtx::default()
         };
         let e = match self.rows_added((agg, c), (t, n), &base, &scanned, &fans, (&all, pos))? {
@@ -1525,7 +1688,7 @@ impl Engine<'_, '_> {
         };
         let e = Arc::new(e);
         let bytes = entry_bytes(&e);
-        self.keep_charge(&|| "a grouped scan's result".into(), bytes)?;
+        self.keep_result(bytes)?;
         self.store_mut()?.keep_entry(key, Arc::clone(&e), bytes);
         Ok(Some(VecPlan {
             agg,
@@ -1630,6 +1793,30 @@ impl Engine<'_, '_> {
                 u32::try_from(place).unwrap_or(u32::MAX)
             })
             .collect();
+        let entry = |cells: Vec<(i128, u64)>| {
+            let (sums, counts): (Vec<i128>, Vec<u64>) = cells.into_iter().unzip();
+            let acc = match agg {
+                Agg::CountRows => Acc::Rows(counts),
+                _ if d.kinds().0 => Acc::Cur(scan::Sums::new(sums, counts)),
+                _ => Acc::Int(scan::Sums::new(sums, counts)),
+            };
+            hit();
+            Entry {
+                cards: cards.clone(),
+                by: None,
+                acc,
+            }
+        };
+        let to = ToMembers {
+            own: &own,
+            offsets: &lists.offsets,
+            members: &members,
+            per_code: None,
+            cells: Vec::new(),
+        };
+        if let Some(cells) = self.added_by_key((agg, c), (t, n), base, scanned, (&to, count))? {
+            return Ok(Some(entry(cells)));
+        }
         let mut datas = Vec::with_capacity(scanned.len());
         for (_, l) in scanned {
             datas.push(self.col(l.col)?);
@@ -1671,15 +1858,94 @@ impl Engine<'_, '_> {
             }
         });
         self.trace_end(made.is_ok(), made.is_ok().then_some(count));
-        let (sums, counts): (Vec<i128>, Vec<u64>) = made?.into_iter().unzip();
-        hit();
         added_rows();
-        let acc = match agg {
-            Agg::CountRows => Acc::Rows(counts),
-            _ if d.kinds().0 => Acc::Cur(scan::Sums::new(sums, counts)),
-            _ => Acc::Int(scan::Sums::new(sums, counts)),
+        Ok(Some(entry(made?)))
+    }
+
+    /// The cells of [`Engine::rows_added`] where every column is read through one key of the table that has far
+    /// fewer values than the rows left (a respondent's town, age band and panels): these are added up by the key, as any
+    /// grouping, then each key's sum and count to the cells of its members, which `to` tells, among `count`. `None`:
+    /// another grouping, or a scan that gives neither.
+    fn added_by_key(
+        &mut self,
+        (agg, c): (Agg, ColId),
+        (t, n): (TabId, usize),
+        base: &FCtx,
+        scanned: &[(ColId, Arc<Lut>)],
+        (to, count): (&ToMembers<'_>, usize),
+    ) -> Result<Option<Vec<(i128, u64)>>, Fail> {
+        let Some(((_, class), others)) = scanned.split_last() else {
+            return Ok(None);
         };
-        Ok(Some(Entry { cards, by: None, acc }))
+        let key = class.col;
+        let through = |l: &Lut| l.col == key && l.ids.is_none();
+        let codes = self.col(key)?.values.len();
+        if !scanned.iter().all(|(_, l)| through(l)) || codes > n / ROWS_PER_KEY {
+            return Ok(None);
+        }
+        if let Some(p) = self.pred(base, t)? {
+            let mut first = p.selection();
+            first.rows = n.div_ceil(LEFT_SAMPLE);
+            if codes > self.count_left(&first)?.saturating_mul(LEFT_SAMPLE) / ROWS_PER_KEY {
+                return Ok(None);
+            }
+        }
+        let Some(own) = self.group_lut(base, t, key)?.filter(|l| through(l)) else {
+            return Ok(None);
+        };
+        let fc = FCtx {
+            rels: base.rels.clone(),
+            applied: base.applied.clone(),
+            ..FCtx::default()
+        };
+        let d = self.col(c)?;
+        let Some(by_key) = self.entry(agg, c, &d, t, n, &fc, base.filters.clone(), &[(key, own)])? else {
+            return Ok(None);
+        };
+        let of = |g: usize| match &by_key.acc {
+            Acc::Rows(v) => (0i128, v.get(g).copied().unwrap_or(0)),
+            Acc::Int(v) | Acc::Cur(v) => v.get(g),
+            _ => (0, 0),
+        };
+        if !matches!(by_key.acc, Acc::Rows(_) | Acc::Int(_) | Acc::Cur(_)) {
+            return Ok(None);
+        }
+        self.tick(codes)?;
+        let code_of = |l: &Lut, code: u32| l.map.as_ref().map_or(code, |m| m.at(code)) as usize;
+        let tasks = scan::threads_for(codes, count.saturating_mul(16)).max(1);
+        let share = codes.div_ceil(tasks).max(1);
+        let made = scan::pool::map(tasks, |task| {
+            let mut own = ToMembers {
+                cells: vec![(0i128, 0u64); count],
+                ..*to
+            };
+            let from = task.saturating_mul(share);
+            for code in from..from.saturating_add(share).min(codes) {
+                let Ok(code) = u32::try_from(code) else {
+                    break;
+                };
+                let (sum, rows) = by_key.group(&[code]).map_or((0, 0), of);
+                if rows > 0 {
+                    let place = others.iter().fold(0usize, |at, (_, l)| {
+                        at.saturating_mul(l.card.max(1)).saturating_add(code_of(l, code))
+                    });
+                    own.add_total(code_of(class, code), place, (sum, rows));
+                }
+            }
+            own
+        });
+        // (one task, most often: its cells are the answer)
+        let mut made = made.unwrap_or_default().into_iter();
+        let Some(mut all) = made.next() else {
+            return internal();
+        };
+        let others: Vec<ToMembers<'_>> = made.collect();
+        if !others.is_empty() && scan::Sink::merge(&mut all, &others).is_none() {
+            return internal();
+        }
+        #[cfg(test)]
+        BY_KEY.with(|k| k.set(k.get().saturating_add(1)));
+        Ok(Some(all.cells))
     }
 
     /// The value of each cell of the grouping `at.0` (its columns with their positions) from `fine`,
@@ -1766,7 +2032,11 @@ impl Engine<'_, '_> {
         at: (&[(usize, ColId)], &[usize]),
         cards: &[usize],
     ) -> Result<Option<Acc>, Fail> {
-        let cells = Cells::of(fine, fans, at, cards);
+        // (a group given to a cell is added and not kept, however many there are)
+        let cells = Cells {
+            most: usize::MAX,
+            ..Cells::of(fine, fans, at, cards)
+        };
         let Some(count) = product(cards).filter(|c| adds_at_once(*c, cells.groups)) else {
             return Ok(None);
         };
@@ -1827,6 +2097,19 @@ impl Engine<'_, '_> {
 
     /// How the rows of `t` give the codes of those of `groups` that reach it, and the filters of `fc` that do.
     pub(super) fn read_through(&mut self, fc: &FCtx, t: TabId, groups: &[ColId]) -> Result<Through, Fail> {
+        let out = self.read_unmade(fc, t, groups)?;
+        out.keys.iter().for_each(|(_, l)| l.make());
+        Ok(out)
+    }
+
+    /// [`Engine::read_through`], its lookup tables as [`Engine::lut_unmade`] gives them: a scan that is kept is
+    /// found without them.
+    pub(in crate::preview::general) fn read_unmade(
+        &mut self,
+        fc: &FCtx,
+        t: TabId,
+        groups: &[ColId],
+    ) -> Result<Through, Fail> {
         let reach = self.reach(fc, t)?;
         let filters = fc
             .filters
@@ -1836,7 +2119,7 @@ impl Engine<'_, '_> {
             base: FCtx {
                 filters: filters.cloned().collect(),
                 rels: fc.rels.clone(),
-                applied: fc.applied,
+                applied: fc.applied.clone(),
                 ..FCtx::default()
             },
             keys: Vec::new(),
@@ -1847,7 +2130,7 @@ impl Engine<'_, '_> {
             if !reach.get(self.col_table(*g)?).copied().unwrap_or(true) {
                 continue;
             }
-            match self.group_lut(fc, t, *g)? {
+            match self.lut_unmade(fc, t, *g)? {
                 Some(l) => {
                     out.keys.push((*g, l));
                     out.pos.push(i);
@@ -1949,7 +2232,7 @@ impl Engine<'_, '_> {
         let base = FCtx {
             filters: st.rows.base.clone(),
             rels: fc.rels.clone(),
-            applied: fc.applied,
+            applied: fc.applied.clone(),
             ..FCtx::default()
         };
         let (fps, _) = self.context_fps(&base)?;
@@ -1991,6 +2274,116 @@ impl Engine<'_, '_> {
         Ok(Some(out))
     }
 
+    /// `f(src, body)` for each of `combos`, over the rows of a table that lead to several codes of some of
+    /// `groups`: the values added up once by class (`preview_eval_vectors.rs`), then each class given to
+    /// its members. `None`: not this way.
+    pub(super) fn fanned_totals(
+        &mut self,
+        f: &str,
+        (src, body): (&Expr, &Expr),
+        (s, fc, groups): (&Scope, &FCtx, &[ColId]),
+        combos: &Combos,
+    ) -> Result<Option<Vec<V>>, Fail> {
+        let Some(agg) = terms_agg(f).filter(|_| !off()) else {
+            return Ok(None);
+        };
+        let table = match src {
+            Expr::Call { args, .. } => super::super::arg(args, 0),
+            x => Some(x),
+        };
+        let Some(Expr::Name { name, .. }) = table else {
+            return Ok(None);
+        };
+        let Some(t) = self.table_id(name) else {
+            return Ok(None);
+        };
+        let Through {
+            keys,
+            pos,
+            fanned,
+            base,
+        } = self.read_through(fc, t, groups)?;
+        if fanned.is_empty() {
+            return Ok(None);
+        }
+        let inner = Scope { fc, rc: &[], ..*s };
+        let Some(it) = self.block_iterator((src, body), (agg, None), &inner)? else {
+            return Ok(None);
+        };
+        if it.contextual() {
+            return Ok(None);
+        }
+        let n = self.rows(t)?;
+        let (fps, _) = self.context_fps(&base)?;
+        let cols: Vec<ColId> = fanned.iter().map(|(_, g)| *g).collect();
+        let Some(fans) = self.fans(t, &base, &fps, &cols, false)? else {
+            return Ok(None);
+        };
+        let apart = self.apart(&keys, n)?;
+        if !worth(&keys, &fans, n, &apart) {
+            return Ok(None);
+        }
+        let mut all: Vec<(usize, ColId)> = pos.iter().copied().zip(keys.iter().map(|(g, _)| *g)).collect();
+        all.extend(fanned);
+        all.sort_unstable();
+        let mut cards = Vec::with_capacity(all.len());
+        for (_, g) in &all {
+            cards.push(self.col(*g)?.values.len().max(1));
+        }
+        let scanned = with_classes(&keys, &fans);
+        let classes: Vec<usize> = scanned.iter().map(|(_, l)| l.card).collect();
+        let few = |cards: &[usize]| product(cards).filter(|c| *c <= bound(MAX_TOTALS, 8));
+        let (Some(count), Some(cells)) = (few(&classes), few(&cards)) else {
+            return Ok(None);
+        };
+        let p = self.pred(&base, t)?;
+        let made = self.totals_by_vectors(agg, &it, p.as_ref(), (&scanned, count))?;
+        let Some(made) = made else {
+            return Ok(None);
+        };
+        self.trace_scanned(n);
+        let fine = Entry {
+            cards: classes,
+            by: None,
+            acc: Acc::Rows((0..count).map(|c| made.cell(c).count).collect()),
+        };
+        let _held = self.charge_bytes(
+            &move || format!("the sums of an expression for {cells} cells"),
+            cells.saturating_mul(size_of::<blocks::vectors::Total>()),
+        )?;
+        let mut out = vec![blocks::vectors::Total::NEW; cells];
+        let given = Cells::of(&fine, &fans, (&all, &pos), &cards);
+        for task in 0..given.tasks() {
+            self.tick(given.step())?;
+            let done = given.each(task, |g, cell| {
+                out.get_mut(place(cell, &cards))?.merge(&made.cell(g));
+                Some(())
+            });
+            if done.is_none() {
+                return Ok(None);
+            }
+        }
+        self.tick(combos.len())?;
+        let mut codes = vec![0u32; all.len()];
+        let mut values = Vec::with_capacity(combos.len());
+        for combo in combos.iter() {
+            for (slot, (p, _)) in codes.iter_mut().zip(&all) {
+                *slot = combo.get(*p).copied().unwrap_or(0);
+            }
+            let v = match out.get(place(&codes, &cards)) {
+                Some(t) => made.value(t, agg),
+                None => Some(V::Blank),
+            };
+            // (an error is told by the cell that meets it)
+            match v {
+                Some(v) => values.push(v),
+                None => return Ok(None),
+            }
+        }
+        hit();
+        Ok(Some(values))
+    }
+
     /// The cells of a grouping of `cards` codes, its columns with their positions `at.0`, as groups of
     /// `fine`, the scan of `n` rows by `scanned`: the columns at `at.1`, then the classes of `fans`.
     /// `None`: too many.
@@ -2018,6 +2411,9 @@ impl Engine<'_, '_> {
         let cells = Cells::of(fine, fans, at, &cards);
         let groups = cells.groups;
         self.tick(groups)?;
+        if cells.too_many() {
+            return Ok(None);
+        }
         // each group once for each member, and the cell of each: its codes, column after column
         let every_cell = every(product(&cards), size_of::<V>(), n);
         let part = |task: usize| -> Option<Pairs> {
@@ -2043,6 +2439,8 @@ impl Engine<'_, '_> {
         };
         // (too many)
         let Some(parts) = parts.into_iter().collect::<Option<Vec<Pairs>>>() else {
+            #[cfg(test)]
+            GIVEN_UP.with(|n| n.set(n.get().saturating_add(1)));
             return Ok(None);
         };
         let pairs = parts.iter().map(|p| p.groups.len()).sum();
@@ -2115,7 +2513,7 @@ impl Engine<'_, '_> {
         });
         let bytes = s.bytes();
         if let Some((by, key)) = kept
-            && self.keep_soft(&|| "the cells of a grouping's members".into(), bytes)
+            && self.keep_soft_result(&|| "the cells of a grouping's members".into(), bytes)
         {
             let store = self.store_mut()?;
             let cap = store.cap() / 4;
@@ -2176,6 +2574,10 @@ fn added_rows() {
 #[cfg(test)]
 thread_local! {
     static ADDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Groupings whose rows were added up by the key of their columns first ([`Engine::added_by_key`]).
+    pub(in crate::preview::general) static BY_KEY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Groupings whose pairs of a group and a member were made, then given up for being too many.
+    pub(in crate::preview::general) static GIVEN_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SCANNED: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };

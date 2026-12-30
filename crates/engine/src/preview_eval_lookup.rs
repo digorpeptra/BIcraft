@@ -9,14 +9,19 @@
 //! comparison for texts, and for numbers a double holds apart; every other case (a text looked for among
 //! numbers, which is an error, NaN, whole numbers past 2^53) is left to the reading of the table.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use bicraft_dax::Span;
+use bicraft_dax::ast::Expr;
 use bicraft_vertipaq::CellValue;
 
 use super::super::Fail;
 use super::super::store::{ColData, Key};
-use super::{ColId, Engine, TabId, V, mem};
+use super::{ColId, Dir, Engine, FCtx, TabId, V, mem};
+
+/// The filter argument that is what `LOOKUPVALUE` takes away: a name nobody can write.
+pub(super) const LOOKED_UP: &str = "LOOKUPVALUE OF";
 
 /// Rows from which a table's columns are indexed.
 const MIN_ROWS: usize = 64;
@@ -61,7 +66,7 @@ fn is_exact(v: &V) -> bool {
         V::Whole(n) => (*n as f64).abs() < EXACT,
         // (ten-thousandths: the double of an amount is that of a quotient)
         V::Cur(n) => n.unsigned_abs() < 1 << 50,
-        V::Blank | V::Text(_) | V::Bool(_) => false,
+        V::Large(_) | V::Blank | V::Text(_) | V::Bool(_) => false,
     }
 }
 
@@ -78,6 +83,95 @@ type Found = Option<Arc<Vec<u32>>>;
 pub(super) type Looked = (ColId, ColId, ColId);
 
 impl Engine<'_, '_> {
+    /// The columns `cols` without what filters them, as an argument of `CALCULATE`.
+    pub(super) fn freed(&self, cols: &HashSet<ColId>, span: Span) -> Expr {
+        let mut cols: Vec<ColId> = cols.iter().copied().collect();
+        cols.sort_unstable();
+        let named = cols.into_iter().filter_map(|c| {
+            let info = self.cols.get(c)?;
+            Some(Some(Expr::Column {
+                table: Some(self.tabs.get(info.table)?.name.clone()),
+                name: info.name.clone(),
+                variation: None,
+                table_span: None,
+                span,
+            }))
+        });
+        Expr::Call {
+            name: "REMOVEFILTERS".to_string(),
+            name_span: span,
+            args: named.collect(),
+            span,
+        }
+    }
+
+    /// What `LOOKUPVALUE` takes away from the filters, the rows around among them, before it reads the table `t`: as `ALL(t)`,
+    /// those of `t` and of the tables it leads to in `fc`, one argument of `CALCULATE` for each. A filter on another table still
+    /// reaches `t` by a relationship that filters both ways (<https://learn.microsoft.com/dax/lookupvalue-function-dax>).
+    /// Empty where none can: every row is read then.
+    pub(super) fn lookup_removes(&self, fc: &FCtx, t: TabId, span: Span) -> Vec<Expr> {
+        let own: Vec<TabId> = self.expanded_in(fc, t).into_iter().map(|(x, _)| x).collect();
+        let reached = self.rels.iter().enumerate().any(|(i, r)| {
+            let (from, to) = (own.contains(&r.from_t), own.contains(&r.to_t));
+            let (active, dir) = self.rel_state(fc, i);
+            active && dir != Dir::None && ((from && !to) || (to && !from && dir == Dir::Both))
+        });
+        if !reached {
+            return Vec::new();
+        }
+        let freed = |t: &TabId| self.freed(&self.value_cols(*t).into_iter().collect(), span);
+        own.iter().map(freed).collect()
+    }
+
+    /// The same as one argument, where a `CALCULATE` that is not known yet may turn relationships: they are looked at when it
+    /// is computed ([`Engine::lookup_cols`]). `None`: `t` has none.
+    pub(super) fn lookup_removes_later(&self, t: TabId, span: Span) -> Option<Expr> {
+        let related = self.rels.iter().any(|r| r.from_t == t || r.to_t == t);
+        let table = Expr::Name {
+            name: self.tabs.get(t).filter(|_| related)?.name.clone(),
+            quoted: true,
+            span,
+        };
+        Some(Expr::Call {
+            name: LOOKED_UP.to_string(),
+            name_span: span,
+            args: vec![Some(table)],
+            span,
+        })
+    }
+
+    /// The columns whose filters `LOOKUPVALUE` takes away: those of `t` and of the tables it leads to in `fc`.
+    pub(super) fn lookup_cols(&self, fc: &FCtx, t: TabId) -> HashSet<ColId> {
+        let own = self.expanded_in(fc, t);
+        own.iter().flat_map(|(x, _)| self.value_cols(*x)).collect()
+    }
+
+    /// The columns whose filters reach the rows of `t` by the relationships as `fc` has them: its own, those of the tables it leads to, and those of the tables on the
+    /// other side of a relationship that filters both ways or is many to many, however far
+    /// (<https://learn.microsoft.com/dax/allcrossfiltered-function-dax>, its example).
+    pub(super) fn reaching_cols(&self, fc: &FCtx, t: TabId) -> HashSet<ColId> {
+        let mut from: Vec<TabId> = self.expanded_in(fc, t).into_iter().map(|(x, _)| x).collect();
+        let mut at = 0usize;
+        while let Some(x) = from.get(at).copied() {
+            at = at.saturating_add(1);
+            for (i, r) in self.rels.iter().enumerate() {
+                let (active, dir) = self.rel_state(fc, i);
+                if !active || dir == Dir::None {
+                    continue;
+                }
+                let other = match (r.from_t == x, r.to_t == x && dir == Dir::Both) {
+                    (true, _) => r.to_t,
+                    (_, true) => r.from_t,
+                    _ => continue,
+                };
+                if !from.contains(&other) {
+                    from.push(other);
+                }
+            }
+        }
+        from.iter().flat_map(|x| self.table_cols(*x)).collect()
+    }
+
     /// The code of `LOOKUPVALUE(result, search, key)` for each code of the column `key` (0: blank, or not
     /// found), computed once per query; `None`: a value finds several, or a comparison the keys do not
     /// settle.

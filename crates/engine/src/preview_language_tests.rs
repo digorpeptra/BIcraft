@@ -500,7 +500,7 @@ fn spellings_of_one_value_are_one_group() {
         ("tr-TR", vec!["apple", "ILIK", "école", "ilik"]),
     ] {
         let mut s = session(culture, &["a", "b", "c", "d", "e"]);
-        let column = |v: Vec<CellValue>| ColData::from_stored(v).unwrap();
+        let column = |v: Vec<CellValue>| super::as_loaded(ColData::from_stored(v).unwrap(), culture);
         let texts = words.map(|w| CellValue::Text(w.into())).to_vec();
         let ones = vec![CellValue::Int(1); words.len()];
         let columns = vec![("Word".into(), column(texts)), ("N".into(), column(ones))];

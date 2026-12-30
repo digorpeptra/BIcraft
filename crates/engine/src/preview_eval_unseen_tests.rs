@@ -1,5 +1,5 @@
 //! The queries of the unseen-data bench against the general evaluator (docs/benchmarks.md, "Data
-//! nobody tuned for"): fourteen kinds of models drawn from a seed, written as CSV files, loaded,
+//! nobody tuned for"): seventeen kinds of models drawn from a seed, written as CSV files, loaded,
 //! saved and opened again as a report is, and what its visuals ask. The bench times the same
 //! models and queries (`xtask/src/engine_unseen.rs`); only a test reaches the evaluator without
 //! the storage engine, so the answers are checked here.
@@ -7,7 +7,8 @@
 //! The gate runs two small models; `BICRAFT_UNSEEN_MODELS`, `BICRAFT_UNSEEN_ROWS` and
 //! `BICRAFT_UNSEEN_SEED` run more, larger or others (`cargo xtask engine-bench unseen answers`), and
 //! `BICRAFT_UNSEEN_SECONDS` bounds each answer of the general evaluator, which visits every row for
-//! every cell: a query it gives up on is counted, not compared.
+//! every cell: a query it gives up on is counted, not compared. `BICRAFT_UNSEEN_COMPOSED=1` asks the questions
+//! composed at random (`xtask/src/engine_unseen/compose.rs`) in the place of the drawn forms.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -21,6 +22,15 @@ use crate::tempdir::TempDir;
 #[path = "../../../xtask/src/engine_unseen/asks.rs"]
 #[allow(dead_code)]
 mod asks;
+#[path = "../../../xtask/src/engine_unseen/compose.rs"]
+#[allow(dead_code)]
+mod compose;
+#[path = "../../../xtask/src/engine_unseen/forms.rs"]
+#[allow(dead_code)]
+mod forms;
+#[path = "../../../xtask/src/engine_unseen/ground.rs"]
+#[allow(dead_code)]
+mod ground;
 #[path = "../../../xtask/src/engine_unseen/models.rs"]
 #[allow(dead_code)]
 mod models;
@@ -68,6 +78,17 @@ struct Compared {
     wrong: Vec<String>,
 }
 
+/// The questions composed over a model: what each is made of, and its DAX.
+fn composed(m: &models::Model, seed: u64) -> Vec<(String, String)> {
+    let g = ground::ground(m).unwrap_or_else(|e| panic!("{}: {e}", m.kind));
+    let drawn = compose::draw(m.kind, &g, seed, compose::QUESTIONS);
+    let written = drawn.iter().map(|q| {
+        let dax = compose::text(q, &g).unwrap_or_else(|e| panic!("{} {q:?}: {e}", m.kind));
+        (compose::pieces(q, &g).join("; "), dax)
+    });
+    written.collect()
+}
+
 /// Every query of the model of `kind`: the general evaluator's answer, then the storage engine's from
 /// cold, from warm and on one thread.
 fn compare(kind: &str, seed: u64, rows: u64, seconds: u64) -> Compared {
@@ -79,9 +100,29 @@ fn compare(kind: &str, seed: u64, rows: u64, seconds: u64) -> Compared {
     // (some of them where the gate runs, all in a run asked for)
     let dated = asks::dated(m.kind, &m.views, seed).into_iter();
     asked.extend(dated.step_by(if rows > 1_000 { 1 } else { 3 }));
-    for (view, a) in asked {
-        let q = asks::text(&a, &m.views[view]);
-        let title = format!("seed {seed}, {rows} rows, {kind}, {}", a.kind.title());
+    let asked = asked
+        .iter()
+        .map(|(view, a)| (a.kind.title(), asks::text(a, &m.views[*view])));
+    let mut asked: Vec<(&str, String)> = asked.collect();
+    // the forms added since, and the first questions of a file
+    let added = forms::queries(m.kind, &m.views, seed);
+    asked.extend(
+        added
+            .iter()
+            .map(|(view, a)| (a.form.title(), forms::text(a, &m.views[*view]))),
+    );
+    let openings = forms::openings(m.kind, &m.views, seed);
+    asked.extend(
+        openings
+            .iter()
+            .map(|(view, a)| (a.kind.title(), asks::text(a, &m.views[*view]))),
+    );
+    let mut asked: Vec<(String, String)> = asked.into_iter().map(|(w, q)| (w.to_string(), q)).collect();
+    if setting("BICRAFT_UNSEEN_COMPOSED", 0) == 1 {
+        asked = composed(&m, seed);
+    }
+    for (what, q) in asked {
+        let title = format!("seed {seed}, {rows} rows, {kind}, {what}");
         let reference = ask(&mut s, &q, false, seconds);
         if let Err(e) = &reference {
             all.left.push(format!("{title}: {e}\n    {q}"));
@@ -150,6 +191,36 @@ fn unseen_answers_match_the_general_evaluator() {
     );
     // the general evaluator answers everything on small data
     assert!(same > 0 && (rows > 1_000 || left.is_empty()), "{left:?}");
+}
+
+/// Whatever is composed is a query the engine takes: names, types and contexts, on every kind of model.
+#[test]
+fn unseen_composed_questions_bind() {
+    let seed = setting("BICRAFT_UNSEEN_SEED", 1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut wrong = Vec::new();
+        while let Some(kind) = models::KINDS.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            let m = models::model(kind, seed, 60).unwrap();
+            let dir = TempDir::new("unseen");
+            let mut s = opened(&m, &dir);
+            for seed in [seed, seed + 1, seed + 2] {
+                let asked = composed(&m, seed);
+                assert_eq!(asked.len(), compose::QUESTIONS, "{kind}, seed {seed}");
+                for (what, q) in asked {
+                    if let Err(e) = ask(&mut s, &q, true, 60) {
+                        wrong.push(format!("{kind}, {what}: {e}\n    {q}"));
+                    }
+                }
+            }
+        }
+        wrong
+    };
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..4).map(|_| s.spawn(work)).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(wrong.is_empty(), "{} refused:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// The rows of a table as its file holds them: texts, an empty one a blank. Two texts equal but for

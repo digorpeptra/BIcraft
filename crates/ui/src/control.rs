@@ -817,7 +817,9 @@ fn data_pending(snap: &Value) -> bool {
                 .get("fields")
                 .and_then(Value::as_array)
                 .is_some_and(|f| !f.is_empty());
-            (bound && v.get("data").is_none_or(Value::is_null)) || v.get("bound_pending").is_some()
+            (bound && v.get("data").is_none_or(Value::is_null))
+                || v.get("bound_pending").is_some()
+                || crate::last_state::kept(v)
         })
     })
 }

@@ -346,6 +346,61 @@ fn unsupported_filters_are_named() {
     );
 }
 
+/// Where a condition cannot be read the figures stand under their badge, and who asks for a file or an analysis is
+/// told which visuals; where a filter that is read cannot be applied there is no figure at all (G1109).
+#[test]
+fn an_answer_names_the_visuals_whose_filters_were_left_out() {
+    let mut s = shop();
+    let fields = json!([{"role": "Category", "field": "Sales[Product]"}, {"role": "Y", "field": "[Total]"}]);
+    let read = add_visual(&mut s, "clusteredColumnChart", fields);
+    let gone = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Total]"}]));
+    let plain = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Total]"}]));
+    let unread = json!({"In": {"Expressions": [{"HierarchyLevel": {}}], "Values": [[lit("1L")]]}});
+    edit(&mut s, |r| {
+        for v in main(r).into_iter().flat_map(|p| &mut p.visuals) {
+            if v.name == read {
+                v.filter_config = Some(config(where_(unread.clone())));
+            } else if v.name == gone {
+                v.filter_config = Some(config(where_(in_("Sales", "Gone", &["'Ball'"]))));
+            }
+        }
+    });
+    let d = data(&s, &gone);
+    assert_eq!(d["status"], "unsupported", "{d}");
+    assert!(d["rows"].is_null() && d["filters_ignored"].is_null(), "{d}");
+    assert!(d["reason"].as_str().is_some_and(|r| r.contains("[Gone]")), "{d}");
+    assert_eq!(rows(&data(&s, &plain)), vec![json!([1162.5])]);
+
+    let dir = crate::tempdir::TempDir::new("filters-left-out");
+    let drawn = json!({"page": "Main", "system_fonts": false});
+    let pdf = json!({"system_fonts": false, "out": dir.path().join("r.pdf")});
+    for (id, p) in [("report.render", drawn), ("report.export_pdf", pdf)] {
+        let r = run(&mut s, id, p);
+        assert_eq!(r["visuals_not_shown"], 1, "{id}");
+        assert_eq!(r["visuals_filters_ignored"], 1, "{id}");
+        let said = |k: usize| r["warnings"][k].as_str().unwrap_or_default().to_string();
+        assert!(
+            said(0).contains(&gone) && !said(0).contains(&read),
+            "{id}: {}",
+            said(0)
+        );
+        assert!(
+            said(1).contains(&read) && said(1).contains("hierarchy"),
+            "{id}: {}",
+            said(1)
+        );
+        assert!(
+            !said(1).contains(&gone) && !said(1).contains(&plain),
+            "{id}: {}",
+            said(1)
+        );
+    }
+    let p = json!({"page": "Main", "visual": read, "point": [{"c": 0, "v": "Car"}]});
+    let r = run(&mut s, "visual.analyze", p);
+    let told = r["warnings"].to_string();
+    assert!(told.contains("hierarchy"), "{r}");
+}
+
 #[test]
 fn categories_follow_their_sort_by_column() {
     let mut s = shop();

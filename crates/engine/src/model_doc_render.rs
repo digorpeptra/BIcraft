@@ -7,6 +7,7 @@
 //!
 //! Role: export model html excel
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use crate::export_data::{col_letters, workbook, xml_escape};
@@ -14,6 +15,15 @@ use crate::model_doc::{Doc, MAX_TEXT, MAX_USAGES, TableDoc, XLSX_CELL};
 
 /// Most rows of one sheet (the format's 1,048,576 less the header).
 const SHEET_ROWS: usize = 1_048_575;
+
+/// `s` with every end of line a line feed: a carriage return alone ends one too.
+fn line_feeds(s: &str) -> Cow<'_, str> {
+    if s.contains('\r') {
+        Cow::Owned(s.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
 
 /// `s` cut to `max` characters, saying how many were left out.
 fn cut(s: &str, max: usize) -> String {
@@ -64,9 +74,12 @@ fn md(s: &str) -> String {
 /// table cell).
 fn esc(s: &str, block: bool) -> String {
     let mut o = String::with_capacity(s.len());
-    for c in cut(s, MAX_TEXT).chars() {
+    let text = cut(&line_feeds(s), MAX_TEXT);
+    // four spaces or a tab before a paragraph make it code
+    let text = if block { text.trim_start() } else { &text };
+    for c in text.chars() {
         match c {
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' => {
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '&' | '~' => {
                 o.push('\\');
                 o.push(c);
             }
@@ -75,7 +88,10 @@ fn esc(s: &str, block: bool) -> String {
                 o.push('\\');
                 o.push(c);
             }
-            '\r' => {}
+            '.' | ')' if block && !o.is_empty() && o.bytes().all(|b| b.is_ascii_digit()) => {
+                o.push('\\');
+                o.push(c);
+            }
             '\n' => o.push(' '),
             c => o.push(c),
         }
@@ -85,7 +101,7 @@ fn esc(s: &str, block: bool) -> String {
 
 /// A Markdown table cell (line breaks as `<br>`).
 fn cell(s: &str) -> String {
-    cut(s, MAX_TEXT)
+    cut(&line_feeds(s), MAX_TEXT)
         .lines()
         .map(|l| esc(l, false))
         .collect::<Vec<_>>()
@@ -94,7 +110,7 @@ fn cell(s: &str) -> String {
 
 /// A fenced code block that no backtick run inside `code` can close.
 fn fence(out: &mut String, code: &str, lang: &str) {
-    let code = cut(&code.replace("\r\n", "\n").replace('\r', "\n"), MAX_TEXT);
+    let code = cut(&line_feeds(code), MAX_TEXT);
     let mut run = 0usize;
     let mut longest = 0usize;
     for c in code.chars() {
@@ -528,14 +544,13 @@ pub(crate) fn markdown_folder(d: &Doc) -> Vec<(String, String)> {
 /// HTML text, escaped.
 fn h(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
-    for c in cut(s, MAX_TEXT).chars() {
+    for c in cut(&line_feeds(s), MAX_TEXT).chars() {
         match c {
             '&' => o.push_str("&amp;"),
             '<' => o.push_str("&lt;"),
             '>' => o.push_str("&gt;"),
             '"' => o.push_str("&quot;"),
             '\'' => o.push_str("&#39;"),
-            '\r' => {}
             c => o.push(c),
         }
     }
@@ -965,6 +980,16 @@ pub(crate) fn html(d: &Doc) -> String {
 // XLSX
 // ---------------------------------------------------------------------------------------------
 
+/// `s` as a cell holds it: cut by what a cell counts, UTF-16 units, of which an emoji takes two.
+fn cell_text(s: &str) -> String {
+    let mut units = 0usize;
+    let whole = s.chars().take_while(|c| {
+        units = units.saturating_add(c.len_utf16());
+        units <= XLSX_CELL
+    });
+    cut(s, whole.count())
+}
+
 /// A worksheet: a bold, frozen header row, then the rows as inline strings.
 fn sheet(head: &[&str], rows: &[Vec<String>]) -> String {
     let mut s = String::from(
@@ -975,7 +1000,7 @@ fn sheet(head: &[&str], rows: &[Vec<String>]) -> String {
             let _ = write!(
                 s,
                 "<c r=\"{at}\" t=\"inlineStr\"{style}><is><t xml:space=\"preserve\">{}</t></is></c>",
-                xml_escape(&cut(text, XLSX_CELL))
+                xml_escape(&cell_text(text))
             );
         }
     };
