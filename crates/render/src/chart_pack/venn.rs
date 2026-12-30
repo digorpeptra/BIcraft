@@ -10,11 +10,13 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, cell_label, cell_text, circle, est, fit, lang_of, legend, legend_aside, legend_extra,
-    legend_place, legend_title, line, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, outlined,
-    poly, rows_of, text, text_in,
+    Out, PAD, cell_label, cell_text, circle, est, fit, lang_of, legend, legend_aside, legend_foot,
+    legend_place, legend_row, legend_title, line, look_of, opt_bool, opt_color, opt_enum, opt_num,
+    options_of, outlined, poly, rows_of, text, text_in,
 };
 use crate::inks::Ink;
+use crate::legends::Key;
+use crate::look::Look;
 use crate::spec::{Prim, dressed, fmt_fixed, local_num, r2, unit_text};
 use crate::visual_words;
 
@@ -250,6 +252,59 @@ fn d_first(s: &VennSet) -> i64 {
     i64::try_from(s.first).unwrap_or(-1)
 }
 
+/// Where the sets are drawn: the circles' radii and centres, or the ellipses' outlines, and the
+/// counts' points by region (bit j: drawn set j).
+struct Shapes {
+    rs: Vec<f64>,
+    cs: Vec<(f64, f64)>,
+    at: [Option<(f64, f64)>; 16],
+    ellipses: Vec<Vec<(f64, f64)>>,
+}
+
+impl Shapes {
+    /// The leftmost and the rightmost point.
+    fn sides(&self) -> (f64, f64) {
+        let circles = self.cs.iter().zip(&self.rs).flat_map(|(c, r)| [c.0 - r, c.0 + r]);
+        let all = circles.chain(self.ellipses.iter().flatten().map(|p| p.0));
+        all.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
+            (a.min(x), b.max(x))
+        })
+    }
+
+    fn size(&self) -> f64 {
+        let (a, b) = self.sides();
+        b - a
+    }
+
+    /// The sets as far right as they must go to leave the box `row` free; `None` when that is past
+    /// `right`.
+    fn beside(mut self, row: [f64; 4], right: f64) -> Option<Self> {
+        let slack = right - self.sides().1;
+        let free = |by: f64| {
+            let near = |x: f64, y: f64| (x.clamp(row[0], row[2]) - x, y.clamp(row[1], row[3]) - y);
+            self.cs.iter().zip(&self.rs).all(|(c, r)| {
+                let (dx, dy) = near(c.0 + by, c.1);
+                dx * dx + dy * dy >= r * r
+            }) && self
+                .ellipses
+                .iter()
+                .flatten()
+                .all(|p| near(p.0 + by, p.1) != (0.0, 0.0))
+        };
+        let by = (0..500)
+            .map(|i| f64::from(i) * 4.0)
+            .take_while(|by| *by <= slack)
+            .find(|by| free(*by))?;
+        for p in self.cs.iter_mut().chain(self.ellipses.iter_mut().flatten()) {
+            p.0 += by;
+        }
+        for p in self.at.iter_mut().flatten() {
+            p.0 += by;
+        }
+        Some(self)
+    }
+}
+
 struct VennSet {
     name: String,
     first: usize,
@@ -341,12 +396,6 @@ pub fn in_ellipse(j: usize, x: f64, y: f64) -> bool {
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let o = options_of(input);
     let lk = look_of(input);
-    let colors = [
-        opt_color(o, "color1", &lk.color(0)),
-        opt_color(o, "color2", &lk.color(1)),
-        opt_color(o, "color3", &lk.color(2)),
-        opt_color(o, "color4", &lk.color(3)),
-    ];
     let tl = text_in(
         input,
         "labels",
@@ -390,9 +439,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         out.cuts.nothing(false);
         return out;
     }
+    let colors_of = |lk: &Look| {
+        [
+            opt_color(o, "color1", &lk.color(0)),
+            opt_color(o, "color2", &lk.color(1)),
+            opt_color(o, "color3", &lk.color(2)),
+            opt_color(o, "color4", &lk.color(3)),
+        ]
+    };
     // five sets or more: the combination matrix, unless the four largest are asked for
     if sets.len() >= 5 && opt_enum(o, "manySets", &["matrix", "largest"], "matrix") == "matrix" {
-        return matrix(&sets, &colors, &lk, o, &tl, &tg, show_counts, lang, w, h);
+        let lk = lk.led_by(sets.iter().map(|s| s.name.as_str()));
+        return matrix(&sets, &colors_of(&lk), &lk, o, &tl, &tg, show_counts, lang, w, h);
     }
     // the four largest sets (ties: the first seen), in the order they were seen
     let mut ranked: Vec<usize> = (0..sets.len()).collect();
@@ -422,6 +480,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .iter()
         .filter_map(|d| sets.get(*d).map(|s| s.name.clone()))
         .collect();
+    let lk = lk.led_by(names.iter().map(String::as_str));
+    let colors = colors_of(&lk);
     lk.push_card(&mut out.prims, w, h);
     let lg_title = legend_title(input, 1);
     let ink = |j: usize| Ink::Veil(j + 1);
@@ -436,6 +496,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &colors,
             (w, h),
             &tg,
+            Key::Disc,
             &ink,
         )
     } else {
@@ -444,13 +505,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let w = w - side;
     // else its row: at the top, or at the bottom
     let rowed = show_legend && side == 0.0;
-    let legend_row = if rowed { 20.0 + legend_extra(&lk, &tg) } else { 0.0 };
+    let legend_row = if rowed { legend_row(&lk, &tg) } else { 0.0 };
     let bottom = if legend_top { 0.0 } else { legend_row };
     if rowed {
         let y = if legend_top {
             PAD + 4.0
         } else {
-            h - PAD - legend_row + 4.0
+            legend_foot(&lk, &tg, h)
         };
         legend(
             &mut out,
@@ -463,6 +524,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             y,
             w - PAD,
             &tg,
+            Key::Disc,
             &ink,
         );
     }
@@ -479,110 +541,148 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     if aw < 16.0 || ah < 16.0 {
         return out;
     }
-    let cx = ax + aw / 2.0;
-    let cy = ay + ah / 2.0;
     let s3 = 3f64.sqrt();
-    let mut rs: Vec<f64> = Vec::new();
-    let mut cs: Vec<(f64, f64)> = Vec::new();
-    // region label points by mask (bit j: drawn set j)
-    let mut at: [Option<(f64, f64)>; 16] = [None; 16];
-    // four sets: the ellipses scaled to fit the area, centred
-    let mut ellipses: Vec<Vec<(f64, f64)>> = Vec::new();
-    match k {
-        4 => {
-            let e = ((ELLIPSE_A * ELLIPSE_A + ELLIPSE_B * ELLIPSE_B) / 2.0).sqrt();
-            let f = (aw / (2.0 * (ELLIPSE_U + e))).min(ah / (ELLIPSE_V + 2.0 * e));
-            let to = |x: f64, y: f64| (cx + x * f, cy + (y - ELLIPSE_V / 2.0) * f);
-            let r = std::f64::consts::FRAC_1_SQRT_2;
-            for &(ex, ey, s) in &ELLIPSES {
-                let pts: Vec<(f64, f64)> = (0..72)
-                    .map(|i| {
-                        let t = std::f64::consts::PI * f64::from(i) / 36.0;
-                        let (u, v) = (ELLIPSE_A * t.cos(), ELLIPSE_B * t.sin());
-                        to(ex + (u - s * v) * r, ey + (s * u + v) * r)
-                    })
-                    .collect();
-                ellipses.push(pts);
-            }
-            for (m, p) in REGION_POINTS.iter().enumerate().skip(1) {
-                if let Some(slot) = at.get_mut(m) {
-                    *slot = Some(to(p.0, p.1));
+    // from the middle of the circles to a count, past their centres and past the middles of two
+    let one = lk.since(0.906, s3 * 0.45);
+    let two = lk.since(1.583, s3 * 0.5);
+    let place = |(cx, cy): (f64, f64), aw: f64, ah: f64| -> Shapes {
+        let mut rs: Vec<f64> = Vec::new();
+        let mut cs: Vec<(f64, f64)> = Vec::new();
+        // region label points by mask (bit j: drawn set j)
+        let mut at: [Option<(f64, f64)>; 16] = [None; 16];
+        // four sets: the ellipses scaled to fit the area, centred
+        let mut ellipses: Vec<Vec<(f64, f64)>> = Vec::new();
+        match k {
+            4 => {
+                let e = ((ELLIPSE_A * ELLIPSE_A + ELLIPSE_B * ELLIPSE_B) / 2.0).sqrt();
+                let f = (aw / (2.0 * (ELLIPSE_U + e))).min(ah / (ELLIPSE_V + 2.0 * e));
+                let to = |x: f64, y: f64| (cx + x * f, cy + (y - ELLIPSE_V / 2.0) * f);
+                let r = std::f64::consts::FRAC_1_SQRT_2;
+                for &(ex, ey, s) in &ELLIPSES {
+                    let pts: Vec<(f64, f64)> = (0..72)
+                        .map(|i| {
+                            let t = std::f64::consts::PI * f64::from(i) / 36.0;
+                            let (u, v) = (ELLIPSE_A * t.cos(), ELLIPSE_B * t.sin());
+                            to(ex + (u - s * v) * r, ey + (s * u + v) * r)
+                        })
+                        .collect();
+                    ellipses.push(pts);
                 }
-            }
-        }
-        1 => {
-            rs.push(aw.min(ah) / 2.0);
-            cs.push((cx, cy));
-            at[1] = Some((cx, cy));
-        }
-        2 if proportional => {
-            // areas as the counts: radii √n, the overlap's area the shared items', scaled to fit
-            let n = |j: usize| {
-                drawn
-                    .get(j)
-                    .and_then(|d| sets.get(*d))
-                    .map_or(1, |s| s.items.len())
-            };
-            let a = (n(0) as f64).sqrt();
-            let b = (n(1) as f64).sqrt();
-            let d = apart(a, b, counts[3] as f64);
-            let lo = (-a).min(d - b);
-            let hi = a.max(d + b);
-            let f = (aw / (hi - lo)).min(ah / (2.0 * a.max(b)));
-            let xa = cx - ((lo + hi) / 2.0) * f;
-            let xb = xa + d * f;
-            rs.push(a * f);
-            rs.push(b * f);
-            cs.push((xa, cy));
-            cs.push((xb, cy));
-            let (al, ar) = (xa - a * f, xa + a * f);
-            let (bl, br) = (xb - b * f, xb + b * f);
-            at[1] = Some(((al + al.max(bl.min(ar))) / 2.0, cy));
-            at[2] = Some(((br + br.min(ar.max(bl))) / 2.0, cy));
-            at[3] = Some(((al.max(bl) + ar.min(br)) / 2.0, cy));
-        }
-        2 => {
-            let r = (aw / 3.0).min(ah / 2.0);
-            rs.push(r);
-            rs.push(r);
-            cs.push((cx - r / 2.0, cy));
-            cs.push((cx + r / 2.0, cy));
-            at[1] = Some((cx - r, cy));
-            at[2] = Some((cx + r, cy));
-            at[3] = Some((cx, cy));
-        }
-        _ => {
-            let r = (aw / 3.0).min(ah / (2.0 + s3 / 2.0));
-            rs.extend([r, r, r]);
-            let gy = cy - (r * s3) / 12.0;
-            cs.push((cx - r / 2.0, gy - r / (2.0 * s3)));
-            cs.push((cx + r / 2.0, gy - r / (2.0 * s3)));
-            cs.push((cx, gy + r / s3));
-            for (j, c) in cs.iter().enumerate() {
-                if let Some(slot) = at.get_mut(1 << j) {
-                    *slot = Some((c.0 + (c.0 - cx) * s3 * 0.45, c.1 + (c.1 - gy) * s3 * 0.45));
-                }
-            }
-            for (a, b) in [(0usize, 1usize), (0, 2), (1, 2)] {
-                if let (Some(p), Some(q)) = (cs.get(a), cs.get(b)) {
-                    let mx = (p.0 + q.0) / 2.0;
-                    let my = (p.1 + q.1) / 2.0;
-                    if let Some(slot) = at.get_mut((1 << a) | (1 << b)) {
-                        *slot = Some((mx + (mx - cx) * s3 * 0.5, my + (my - gy) * s3 * 0.5));
+                for (m, p) in REGION_POINTS.iter().enumerate().skip(1) {
+                    if let Some(slot) = at.get_mut(m) {
+                        *slot = Some(to(p.0, p.1));
                     }
                 }
             }
-            at[7] = Some((cx, gy));
+            1 => {
+                rs.push(aw.min(ah) / 2.0);
+                cs.push((cx, cy));
+                at[1] = Some((cx, cy));
+            }
+            2 if proportional => {
+                // areas as the counts: radii √n, the overlap's area the shared items', scaled to fit
+                let n = |j: usize| {
+                    drawn
+                        .get(j)
+                        .and_then(|d| sets.get(*d))
+                        .map_or(1, |s| s.items.len())
+                };
+                let a = (n(0) as f64).sqrt();
+                let b = (n(1) as f64).sqrt();
+                let d = apart(a, b, counts[3] as f64);
+                let lo = (-a).min(d - b);
+                let hi = a.max(d + b);
+                let f = (aw / (hi - lo)).min(ah / (2.0 * a.max(b)));
+                let xa = cx - ((lo + hi) / 2.0) * f;
+                let xb = xa + d * f;
+                rs.push(a * f);
+                rs.push(b * f);
+                cs.push((xa, cy));
+                cs.push((xb, cy));
+                let (al, ar) = (xa - a * f, xa + a * f);
+                let (bl, br) = (xb - b * f, xb + b * f);
+                at[1] = Some(((al + al.max(bl.min(ar))) / 2.0, cy));
+                at[2] = Some(((br + br.min(ar.max(bl))) / 2.0, cy));
+                at[3] = Some(((al.max(bl) + ar.min(br)) / 2.0, cy));
+            }
+            2 => {
+                let r = (aw / 3.0).min(ah / 2.0);
+                rs.push(r);
+                rs.push(r);
+                cs.push((cx - r / 2.0, cy));
+                cs.push((cx + r / 2.0, cy));
+                at[1] = Some((cx - r, cy));
+                at[2] = Some((cx + r, cy));
+                at[3] = Some((cx, cy));
+            }
+            _ => {
+                let r = (aw / 3.0).min(ah / (2.0 + s3 / 2.0));
+                rs.extend([r, r, r]);
+                let gy = cy - (r * s3) / 12.0;
+                cs.push((cx - r / 2.0, gy - r / (2.0 * s3)));
+                cs.push((cx + r / 2.0, gy - r / (2.0 * s3)));
+                cs.push((cx, gy + r / s3));
+                for (j, c) in cs.iter().enumerate() {
+                    if let Some(slot) = at.get_mut(1 << j) {
+                        // the point of its own region farthest from every edge, as a pair's below
+                        *slot = Some((c.0 + (c.0 - cx) * one, c.1 + (c.1 - gy) * one));
+                    }
+                }
+                for (a, b) in [(0usize, 1usize), (0, 2), (1, 2)] {
+                    if let (Some(p), Some(q)) = (cs.get(a), cs.get(b)) {
+                        let mx = (p.0 + q.0) / 2.0;
+                        let my = (p.1 + q.1) / 2.0;
+                        if let Some(slot) = at.get_mut((1 << a) | (1 << b)) {
+                            *slot = Some((mx + (mx - cx) * two, my + (my - gy) * two));
+                        }
+                    }
+                }
+                at[7] = Some((cx, gy));
+            }
+        }
+        Shapes { rs, cs, at, ellipses }
+    };
+    let mut shapes = place((ax + aw / 2.0, ay + ah / 2.0), aw, ah);
+    if rowed && out.legend.is_none() && !lk.earlier {
+        // the legend is short: larger sets, the whole height theirs, beside it
+        let (top, high) = (PAD + 2.0, ah + legend_row);
+        let taller = place((ax + aw / 2.0, top + high / 2.0), aw, high);
+        let end = out.prims.iter().fold(0.0, |e: f64, p| match p {
+            Prim::Text { x, text, size, .. } => e.max(x + est(text, *size)),
+            _ => e,
+        });
+        let row = if legend_top {
+            [0.0, 0.0, end + 6.0, PAD + legend_row]
+        } else {
+            [0.0, h - PAD - legend_row, end + 6.0, h]
+        };
+        if taller.size() > shapes.size() * 1.03
+            && let Some(t) = taller.beside(row, w - PAD)
+        {
+            shapes = t;
         }
     }
+    let Shapes { rs, cs, at, ellipses } = shapes;
     for (j, c) in cs.iter().enumerate() {
         let (Some(&d), Some(color), Some(&r)) = (drawn.get(j), colors.get(j), rs.get(j)) else {
             continue;
         };
         let Some(s) = sets.get(d) else { continue };
         out.hit(s.first as i64, json!({"set": j, "n": s.items.len()}));
-        out.prims
-            .push(outlined(lk.blob(c.0, c.1, r, color, 0.35), o, &lk).inked(Ink::Veil(j + 1)));
+        out.prims.push(
+            outlined(
+                lk.blob(
+                    c.0,
+                    c.1,
+                    r,
+                    color,
+                    if lk.minimal() || lk.earlier { 0.35 } else { 0.28 },
+                ),
+                o,
+                &lk,
+            )
+            .inked(Ink::Veil(j + 1)),
+        );
     }
     for (j, pts) in ellipses.iter().enumerate() {
         let (Some(&d), Some(color)) = (drawn.get(j), colors.get(j)) else {
@@ -596,8 +696,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         if !m {
             let mut edge = pts.clone();
             edge.extend(pts.first().copied());
-            out.prims
-                .push(path_p(&edge, color, if lk.bold() { 2.0 } else { 1.5 }));
+            out.prims.push(path_p(
+                &edge,
+                color,
+                if lk.bold() { lk.since(3.0, 2.0) } else { 1.5 },
+            ));
         }
     }
     if show_counts {

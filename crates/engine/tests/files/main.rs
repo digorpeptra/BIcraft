@@ -7,6 +7,8 @@
 //! `#[path = "."]` on an inline module keeps its files next to `main.rs` (a path through the
 //! module's missing directory, `module/../file.rs`, does not resolve on Linux).
 
+#[path = "../../../../testsupport/cancelled.rs"]
+mod cancelled;
 #[path = "../../../../testsupport/gen_model.rs"]
 mod gen_model;
 #[path = "../../../../testsupport/gen_report.rs"]
@@ -25,6 +27,7 @@ mod pace;
 #[path = "../../../../testsupport/tempdir.rs"]
 mod tempdir;
 
+mod cancelled_tests;
 mod chains_found_tests;
 mod chains_tests;
 mod checks_broken_tests;

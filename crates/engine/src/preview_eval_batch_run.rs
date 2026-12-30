@@ -53,6 +53,11 @@ const READS_AGAIN: usize = 64;
 fn most_seen(f: &Frame) -> usize {
     if f.n > 1 { MOST_AT_ONCE.get() } else { MAX_PAIRS }
 }
+/// Combinations of the values of a filter's columns that one number tells apart: past them the filter looks each row's up by its
+/// values, and what it keeps is added up from a scan by its columns.
+const NUMBERED: Seam = crate::preview::seam("batch::run::NUMBERED", usize::MAX >> 1, 1 << 9);
+/// Rows of such a filter from which that is worth a scan.
+const PAIRED: Seam = crate::preview::seam("batch::run::PAIRED", 1 << 10, 1);
 /// Why a join is not made whole.
 const TOO_MANY: &str = "more than 134217728 rows made by the query itself (CROSSJOIN, GENERATE, a join): \
                          filter its tables before they are put together";
@@ -381,6 +386,8 @@ pub(super) struct Run<'r, 'c, 'a> {
     whole: HashSet<Rows>,
     /// The iterators over a table's rows that the store may be asked for whole, and the conditions on them.
     asked: HashMap<Rows, Rc<Expr>>,
+    /// Relationships may be turned on or off: which tables a row leads to is not one thing for the whole question.
+    turns: bool,
     /// The value of each iterator over the rows of a group, by where its expression is, in the frame of the groups.
     folded: Vec<(usize, Rc<Frame>, Column)>,
     /// What a column that rows lead to is, in the rows of a frame that are its values.
@@ -625,7 +632,7 @@ fn through(outer: &Map, inner: &Map) -> Map {
 }
 
 /// Whether the argument `e` of `CALCULATE` turns relationships on or off.
-fn changes_relationships(e: &Expr) -> bool {
+pub(super) fn changes_relationships(e: &Expr) -> bool {
     matches!(e, Expr::Call { name, .. }
         if name.eq_ignore_ascii_case("USERELATIONSHIP") || name.eq_ignore_ascii_case("CROSSFILTER"))
 }
@@ -720,7 +727,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         eng: &'r mut Engine<'c, 'a>,
         known: Known,
         env: Env,
-        (slots, whole, asked): super::plan::Numbered,
+        (slots, whole, asked, turns): super::plan::Numbered,
         items: Rc<Vec<super::plan::Referred>>,
         (iterated, items_shown): (Vec<(Rows, super::plan::Shape)>, bool),
     ) -> Self {
@@ -746,6 +753,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             in_ranges: false,
             whole,
             asked,
+            turns,
             folded: Vec::new(),
             led_to: None,
             summed: Vec::new(),
@@ -830,6 +838,11 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         if let Some(s) = self.written.get_mut(slot) {
             *s = Some((Rc::clone(f), Rc::clone(t)));
         }
+    }
+
+    /// Notes that a question is asked where `fc` turns relationships on or off, when it does.
+    pub(super) fn under_relationships(&mut self, fc: &FCtx) {
+        self.turns |= !fc.rels.is_empty();
     }
 
     /// The frame of a question asked under the filters `fc`.
@@ -1452,6 +1465,68 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         own || depth > MAX_EXPR_DEPTH || inside(e).into_iter().any(|x| self.may_turn(x, d))
     }
 
+    /// The columns that the rows of `t` filter: its own, and those of the tables they lead to where that is one thing for the whole question.
+    fn filtered_by_rows(&self, t: TabId) -> HashSet<ColId> {
+        match self.turns {
+            true => self.eng.table_cols(t).into_iter().collect(),
+            false => self.eng.expanded_cols(t),
+        }
+    }
+
+    /// The columns whose filters the arguments of `c` that depend on a row replace.
+    fn replaced_by_arguments(&self, c: &Calc) -> HashSet<ColId> {
+        let mut gone: HashSet<ColId> = HashSet::new();
+        gone.extend(c.set.iter().filter(|(.., keep)| !keep).map(|(c, ..)| *c));
+        gone.extend(c.when.iter().filter(|(.., keep)| !keep).map(|(c, ..)| *c));
+        for k in c.kept.iter().filter(|k| !k.keep) {
+            match &k.keeps {
+                Keeps::Nothing => {}
+                Keeps::Column(_, c) => gone.extend([*c]),
+                Keeps::Rows(t) => gone.extend(self.filtered_by_rows(*t)),
+                Keeps::Several(_, of) | Keeps::Across(of) => {
+                    let cols: HashSet<ColId> = of.iter().map(|(_, c)| *c).collect();
+                    // (one column twice is a filter of another kind)
+                    if cols.len() > 1 {
+                        gone.extend(cols);
+                    }
+                }
+            }
+        }
+        gone
+    }
+
+    /// The row contexts of `c` that filter something in the end: the columns of the others are all replaced by a filter argument, or
+    /// by a row further in (`RANKX(ALL(T[Key]), [M])` in the rows of `T[Key]`).
+    fn left_as_filters<'x>(&self, c: &'x Calc) -> Vec<&'x super::plan::Turned> {
+        if c.of_group || !c.selected.is_empty() {
+            return c.rows.iter().collect();
+        }
+        let of_rows = |t: TabId| self.filtered_by_rows(t);
+        let mut gone = self.replaced_by_arguments(c);
+        let mut whole: Vec<TabId> = Vec::new();
+        let mut left = Vec::with_capacity(c.rows.len());
+        for r in c.rows.iter().rev() {
+            let replaced = match r.model {
+                Some(t) => {
+                    let replaced = whole.contains(&t) || !self.turns && of_rows(t).is_subset(&gone);
+                    whole.push(t);
+                    gone.extend(of_rows(t));
+                    replaced
+                }
+                None => {
+                    let replaced = r.cols.iter().all(|(_, c)| gone.contains(c));
+                    gone.extend(r.cols.iter().map(|(_, c)| *c));
+                    replaced
+                }
+            };
+            if !replaced {
+                left.push(r);
+            }
+        }
+        left.reverse();
+        left
+    }
+
     /// The columns whose filters `CALCULATE` replaces, with those already replaced.
     fn needs_calc(&mut self, c: &Calc, gone: &HashSet<ColId>, n: &mut Needs) -> HashSet<ColId> {
         let mut now = gone.clone();
@@ -1463,7 +1538,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         for e in &c.same {
             now.extend(self.freed_by(&e.written));
         }
-        for r in &c.rows {
+        for r in self.left_as_filters(c) {
             match r.model {
                 Some(_) => {
                     n.whole.insert(r.rows);
@@ -1473,23 +1548,20 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             // (a filter on more columns than those of a group is there still)
             if !c.of_group {
                 now.extend(r.cols.iter().map(|(_, c)| *c));
+                // (a row of a table filters those it leads to as well)
+                now.extend(r.model.iter().flat_map(|t| self.filtered_by_rows(*t)));
             }
         }
-        for (c, _, x, keep) in &c.set {
+        for (_, _, x, _) in &c.set {
             self.needs_x(x, gone, n);
-            if !keep {
-                now.insert(*c);
-            }
         }
         for (_, _, x, _) in &c.when {
             self.needs_x(x, gone, n);
         }
         for k in &c.kept {
             self.needs_t(&k.table, gone, n);
-            if let (Keeps::Column(_, c), false) = (&k.keeps, k.keep) {
-                now.insert(*c);
-            }
         }
+        now.extend(self.replaced_by_arguments(c));
         now
     }
 
@@ -2102,6 +2174,16 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         // (one for all the rows, where they are no lists)
         let mut same: Vec<(Vec<Filter>, bool)> = Vec::new();
         for (i, (k, at)) in c.kept.iter().zip(&c.places.kept).enumerate() {
+            if f.n > 1 && !self.is_given(c) {
+                let less = match &k.keeps {
+                    Keeps::Rows(home) => spared.get(home),
+                    _ => None,
+                };
+                if let Some(own) = self.kept_between(k, less, f)? {
+                    kept.push((own, k.keep));
+                    continue;
+                }
+            }
             let t = self.kept_table(c, i, f)?;
             // (what `ALLSELECTED` gives, the same for all the rows, is a filter of the store)
             if matches!(k.table, T::Shown(_))
@@ -2134,7 +2216,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         base.filters.extend(f.ctx.links.iter().cloned());
         let (mut by, mut tests) = (f.ctx.by.clone(), f.ctx.when.clone());
         let (mut among, mut rowed) = (f.ctx.among.clone(), f.ctx.rowed.clone());
-        for r in &c.rows {
+        for r in self.left_as_filters(c) {
             let mut cols: HashSet<ColId> = r.cols.iter().map(|(_, c)| *c).collect();
             let mut turned_rows: Option<Rowed> = None;
             let turned: Vec<By> = match r.model {
@@ -2239,7 +2321,8 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             self.eng.remove_cols(&mut base.filters, &gone)?;
             self.without(&gone, (&mut by, &mut tests, &mut among, &mut rowed))?;
         }
-        for cols in &c.selected {
+        let selected = self.taken_back(c, f);
+        for cols in selected {
             self.eng.groups_back(&mut base, cols.as_ref());
             match cols {
                 None => {
@@ -2256,6 +2339,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             }
         }
         let mut after = back::Applied::of(f, gone);
+        after.turned = !c.rows.is_empty();
         if !c.same.is_empty()
             && let Some(e) = self.common(
                 &c.same,
@@ -2267,7 +2351,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         {
             failing.push((c.places.same, Errors::everywhere(e, f.n)));
         }
-        for cols in &c.selected {
+        for cols in selected {
             self.back_to_shown(
                 cols.as_ref(),
                 f,
@@ -2955,7 +3039,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
     }
 
     fn scalar_at_once(&mut self, x: &X, f: &Rc<Frame>) -> Out<Column> {
-        let n = f.n;
+        let (n, asked) = (f.n, x);
         // (a part that no cell takes, `IF`'s other side: nothing is read for it, from a DirectQuery table's source least of all)
         if n == 0 {
             return Ok(Column::constant(V::Blank));
@@ -3133,10 +3217,23 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 if let Some(inner) = self.under_rows(c, x, f)? {
                     return self.scalar(x, &inner);
                 }
+                // (rows that differ in nothing it reads are one: a filter may replace all that tells them apart)
+                if f.n > 1 && !f.single && !c.kept.is_empty() {
+                    let needs = self.needs(|r, n| r.needs_x(asked, &HashSet::new(), n));
+                    if needs.rows.is_empty() && needs.whole.is_empty() && needs.slots.is_empty() {
+                        let (g, map) = self.narrowed(f, &needs)?;
+                        if g.n.saturating_mul(2) <= f.n {
+                            let made = self.scalar(asked, &g)?;
+                            return self.at(&made, &map);
+                        }
+                    }
+                }
+                let given = self.given.len();
                 if let Some(made) = self.by_pair(c, f)? {
                     return Ok(made);
                 }
                 let (inner, err) = self.calculated_x(c, x, f)?;
+                self.given.truncate(given);
                 self.scalar(x, &inner)?.after(err)
             }
             // (of one table a value is looked for once whatever rows repeat it: they are not told apart first)
@@ -3160,17 +3257,27 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         })
     }
 
-    /// [`ByPair`], where the table that filters differs by row and each of its columns has one value in a row of the table
+    /// [`ByPair`], where the table that filters differs by row, or has more columns than a number tells apart, and each of its columns has one value in a row of the table
     /// aggregated; `None`: it does not, or the pairs are too many to be made at once.
     fn by_pair(&mut self, c: &Calc, f: &Rc<Frame>) -> Out<Option<Column>> {
-        let (Some(by), [kept], true) = (&c.by_pair, c.kept.as_slice(), f.n > 1 && !f.single) else {
+        let (Some(by), [kept], true) = (&c.by_pair, c.kept.as_slice(), !f.single) else {
             return Ok(None);
         };
-        if self
-            .needs(|r, n| r.needs_t(&kept.table, &HashSet::new(), n))
-            .none()
-        {
-            return Ok(None);
+        let alike = f.n <= 1
+            || self
+                .needs(|r, n| r.needs_t(&kept.table, &HashSet::new(), n))
+                .none();
+        // (one table for all is a filter, whose rows are kept here for it)
+        if alike {
+            let t = self.as_an_argument(f, |run, f| run.table(&kept.table, f))?;
+            let mut all = 1usize;
+            for c in &by.cols {
+                all = all.saturating_mul(self.dict(*c)?.len().max(1));
+            }
+            if all <= NUMBERED.get() || t.rel.n < PAIRED.get() || t.err.is_some() {
+                self.give(c, f, t);
+                return Ok(None);
+            }
         }
         for col in &by.cols {
             // (rows without a match are let in by a filter, even an empty one, where a role hides the blank they lead to)
@@ -3332,6 +3439,9 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 if let Some(made) = self.counted_values(t, f)? {
                     return Ok(made);
                 }
+                if let Some(made) = self.folded_between(("COUNTX", false), t, (usize::MAX, &one), f)? {
+                    return Ok(made);
+                }
                 let t = self.table(t, f)?;
                 let k = self.counts(&t);
                 let count = |i: usize| k.get(i).copied().unwrap_or(0);
@@ -3487,6 +3597,9 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 }
                 let whole = self.whole.contains(rows);
                 if let Some(made) = self.running((*of, whole), t, *rows, body, f)? {
+                    return Ok(made);
+                }
+                if let Some(made) = self.folded_between((*of, whole), t, (*rows, body), f)? {
                     return Ok(made);
                 }
                 if let Some(made) = self.folded_at_once(x, f)? {
@@ -4045,6 +4158,11 @@ pub(super) mod asread;
 
 #[path = "preview_eval_batch_back.rs"]
 mod back;
+
+#[path = "preview_eval_batch_between.rs"]
+mod between;
+#[cfg(test)]
+pub(super) use between::between_hits;
 
 #[path = "preview_eval_batch_bridge.rs"]
 pub(super) mod bridge;

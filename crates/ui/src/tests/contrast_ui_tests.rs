@@ -130,7 +130,13 @@ fn inks(t: &TextShape, on: Color32) -> Vec<Color32> {
 
 /// The pairs of the last frame below their contrast: the pair, and where it was first seen.
 pub(super) fn low(h: &Harness<'_, App>) -> BTreeMap<String, String> {
-    let shapes = flat(h);
+    let mut shapes = flat(h);
+    // the panel the harness puts under the app: a window and a browser have none, and what the app
+    // leaves see-through there is on their near black
+    let first = shapes.iter().position(|(_, s)| matches!(s, Shape::Rect(_)));
+    if let Some(i) = first {
+        drop(shapes.remove(i));
+    }
     let off = greyed(h);
     let page = h.state().placed.map(|p| p.rect);
     let mut out = BTreeMap::new();
@@ -365,6 +371,42 @@ fn the_lenses_of_a_query_meet_their_contrast_in_every_theme() {
         h.state_mut().prefs.theme = theme;
         look(&mut h, "DAX query view", &mut all);
         h.get_by_label("Update model: Add new measure Count");
+    }
+    assert!(all.is_empty(), "{} pairs:\n{}", all.len(), told(&all));
+}
+
+/// G502: the bands that say under which roles the report is shown were see-through over nothing in
+/// a report shown alone: dark words on dark brown in the light theme.
+#[test]
+fn the_bands_over_a_report_alone_meet_their_contrast_in_every_theme() {
+    let shop_report = shop_snapshot();
+    let mut all = BTreeMap::new();
+    for (part, value, words) in [
+        (
+            "view",
+            json!({"role": "reader", "model_roles": ["East"]}),
+            "Model roles applied",
+        ),
+        (
+            "interaction",
+            json!({"view_as": {"roles": ["East"]}}),
+            "Now viewing as",
+        ),
+    ] {
+        let mut loaded = shop_report.clone();
+        let mut snap = (*loaded.snap).clone();
+        snap[part] = value;
+        loaded.snap = std::sync::Arc::new(snap);
+        for theme in THEMES {
+            let mut h = shop("en-US", &loaded, (1100.0, 700.0));
+            h.state_mut().prefs.theme = theme;
+            h.state_mut().chrome = crate::reading::Chrome::Report {
+                tabs: true,
+                fixed: true,
+            };
+            look(&mut h, words, &mut all);
+            assert!(h.query_all_by_label_contains(words).count() > 0, "{words}");
+        }
     }
     assert!(all.is_empty(), "{} pairs:\n{}", all.len(), told(&all));
 }

@@ -337,7 +337,7 @@ fn packed_columns_are_the_evaluators_values() {
                 chunks.push(c);
                 Ok(())
             };
-            let whole = super::load_m_chunks(&query, &opts, &mut sink).unwrap();
+            let whole = super::fast_chunks(&query, &opts, &mut sink).unwrap();
             assert!(matches!(whole, super::Chunked::Streamed { .. }), "{query}");
             if query == doc {
                 let cells = |c: &crate::Chunk| {
@@ -403,7 +403,7 @@ fn rows_given_on_by_blocks_take_few_steps() {
             read += chunk.row_count();
             Ok(())
         };
-        super::load_m_chunks(expr, opts, &mut sink).map(|c| match c {
+        super::fast_chunks(expr, opts, &mut sink).map(|c| match c {
             super::Chunked::Streamed { rows, .. } => assert_eq!(rows, 4_000),
             super::Chunked::Whole(_) => panic!("not read by blocks"),
         })?;

@@ -36,7 +36,10 @@ const PAGES_AT: usize = 53;
 const PAGE_HEAD: usize = 26;
 const STORE_HEAD: usize = 157;
 
-/// Bytes read around the place where a page should start, at first: a page of texts takes some hundreds of KiB.
+/// Bytes read around the place where a page should start, going by its number.
+const NEAR: usize = if cfg!(test) { 1 << 9 } else { 64 << 10 };
+
+/// Bytes read around the place where a page not met so should start, going by the texts before it, at first: a page of texts takes some hundreds of KiB.
 const AROUND: usize = if cfg!(test) { 1 << 10 } else { 512 << 10 };
 
 /// Times pages are looked for before the whole file is read.
@@ -172,16 +175,13 @@ fn texts(
         count,
         met: BTreeMap::new(),
     };
-    // the handles, each with the next one's, and the places where the pages should be
+    // the handles, each with the next one's
     let mut places = Vec::with_capacity(wanted.len().saturating_mul(2).saturating_add(1));
     places.push(end..handles);
     for i in wanted {
         let at = handles.checked_add(i.checked_mul(8)?)?;
         places.push(at..at.checked_add(16)?.min(size));
     }
-    let guessed = found.looked_at(wanted, 0);
-    let own = places.len();
-    places.extend(guessed.iter().cloned());
     let bytes = read(&places)?;
     let mut said = Cursor::new(bytes.first()?, FileKind::Dictionary);
     let same = said.u64("handles").ok()? == count as u64 && said.u32("handle size").ok()? == 8;
@@ -191,9 +191,16 @@ fn texts(
         Some((record_handle(own), next.first_chunk::<8>().map(record_handle)))
     };
     let of: Vec<(RecordHandle, Option<RecordHandle>)> =
-        bytes.get(1..own)?.iter().map(handle).collect::<Option<_>>()?;
-    for (at, bytes) in guessed.iter().zip(bytes.get(own..)?) {
-        found.note(at.start, bytes);
+        bytes.get(1..)?.iter().map(handle).collect::<Option<_>>()?;
+    // the pages where their numbers say
+    let numbered: Vec<(usize, usize)> = wanted
+        .iter()
+        .zip(&of)
+        .map(|(i, h)| (*i, h.0.page as usize))
+        .collect();
+    let places = found.by_number(&numbered, pages);
+    for (at, bytes) in places.iter().zip(read(&places)?) {
+        found.note(at.start, &bytes);
     }
     for round in 0.. {
         let left: Vec<usize> = wanted
@@ -298,15 +305,34 @@ impl Pages {
             .iter()
             .map(|i| self.around(*i, reach, round % 2 == 1))
             .collect();
-        places.sort_by_key(|r| r.start);
-        let mut out: Vec<Range<usize>> = Vec::with_capacity(places.len());
-        for r in places {
-            match out.last_mut() {
-                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
-                _ => out.push(r),
-            }
+        joined(&mut places)
+    }
+
+    /// Where the pages of some texts should start, given the number of each: pages hold as many characters, so take about
+    /// as many bytes, but for the last. How full that one is, the numbers tell: page `p` has text `i` when each has between
+    /// `i / (p + 1)` and `i / p` texts.
+    fn by_number(&self, numbered: &[(usize, usize)], pages: usize) -> Vec<Range<usize>> {
+        let (mut least, mut most) = (0f64, f64::INFINITY);
+        let last = (self.count.saturating_sub(1), pages.saturating_sub(1));
+        for (i, page) in numbered.iter().chain([&last]) {
+            least = least.max(*i as f64 / (*page as f64 + 1.0));
+            most = most.min(*i as f64 / *page as f64);
         }
-        out
+        // (texts of unlike lengths may leave nothing between the two)
+        let each = if most.is_finite() {
+            least.midpoint(most)
+        } else {
+            least
+        };
+        let pages = (self.count as f64 / each.max(1.0)).max(1.0);
+        let bytes = self.end.saturating_sub(PAGES_AT) as f64 / pages;
+        let place = |(_, page): &(usize, usize)| {
+            let start = PAGES_AT
+                .saturating_add((bytes * *page as f64) as usize)
+                .min(self.end);
+            start.saturating_sub(NEAR / 2).max(PAGES_AT)..start.saturating_add(NEAR / 2).min(self.end)
+        };
+        joined(&mut numbered.iter().map(place).collect())
     }
 
     /// `reach` bytes where the header of the page of text `i` may be, between the pages met before and after it: where its
@@ -360,6 +386,19 @@ impl Pages {
             }
         }
     }
+}
+
+/// The places in order, no byte twice.
+fn joined(places: &mut Vec<Range<usize>>) -> Vec<Range<usize>> {
+    places.sort_by_key(|r| r.start);
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(places.len());
+    for r in places.drain(..) {
+        match out.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
 }
 
 /// The page whose header, at `at` of the file, `bytes` starts with, and its first text.
@@ -465,6 +504,34 @@ mod tests {
             assert_eq!(told(&file, &[whole.len()]).0, None, "past the last");
         }
         assert!(texts > 50 && fewer > 50, "{texts} {fewer}");
+    }
+
+    /// Texts alike in length: the page of each is found at once by its number, the last one hardly begun, whatever the size of
+    /// a page beside what is read of it.
+    #[test]
+    fn pages_as_long_as_one_another_are_found_at_once() {
+        for string_compression in [StringCompression::Never, StringCompression::Always] {
+            let options = EncodeOptions {
+                max_page_chars: 900,
+                string_compression,
+                ..EncodeOptions::default()
+            };
+            let texts = (0..40_300u64)
+                .map(|i| format!("{:08}", i * 7_919 % 90_000_049))
+                .collect();
+            let file = dictionary_file(&DictionaryValues::Text(texts), &options);
+            let mut below = draws(9);
+            let wanted: Vec<usize> = (0..60).map(|_| below(40_300)).collect();
+            let mut calls = 0;
+            let mut read = |places: &[Range<usize>]| {
+                calls += 1;
+                let bytes = |r: &Range<usize>| file.get(r.clone()).map(<[u8]>::to_vec);
+                places.iter().map(bytes).collect()
+            };
+            assert!(some_values(file.len(), &wanted, &mut read).is_some());
+            // (the head, the handles, the pages, the texts)
+            assert_eq!(calls, 4, "{string_compression:?}");
+        }
     }
 
     /// Damaged and cut files: a value, or none; never a panic nor a long search.

@@ -533,6 +533,71 @@ item against `ROADMAP.md` before you start on it.
 
 ## P1
 
+### G1204. Over DirectQuery, the total of a table filtered by a measure counts a group that the filter leaves out (2026-12-30)
+
+Closed on 2026-12-30, for 0.16.1. What is left beside it: [G1210](../gaps-open.md#g1210-texts-equal-in-dax-and-stored-apart-over-a-database-read-live-what-is-left-2026-12-30).
+
+- **What.** Two texts that the rows of a visual keep apart, such as `É` and `é`, or `straße` and `strasse`: where a filter on a measure keeps one of the two groups, the total over a DirectQuery table is that of both. The same tables imported give the total of the one kept. The rows are the same, and nothing says it.
+  Two sales, `[Lines]` by `Sales[Tag]` under `[Amt] <= 100`: one row of 1, a total of 1 imported and of 2 over the source.
+- **Cause.** The groups kept, as every list of members, become a list on their columns (`Cond::In`). A constant is compared with a DirectQuery column by DAX's `=`, on purpose ([model-objects.md](../formats/model-objects.md)); the list went the same way, `É` for `é`, and
+  one DirectQuery column among several made the imported ones beside it go so too.
+- **Done.** The list of a filter is matched as the model stores texts, whichever way its table is read (`Matched`, `crates/engine/src/preview_eval.rs`), in the condition evaluated and in the texts sent to the source (`text_condition`, `preview_dq.rs`). A comparison (`=`) and DAX's own `IN` are as before.
+  The first N that a source tells are its texts as the column holds them (`preview_dq_having.rs`), and it is asked for them where two texts are equal by `=` too, which had to be refused.
+- **The places**, each asked of the tables imported, live, and live with one of them imported, by four ways of reading the source (`crates/engine/src/preview_eval_dq_apart_tests.rs`, no server needed):
+
+| Place | Before, live |
+|---|---|
+| Total of a table filtered by a measure, one column or two | wrong: 1,346 for 44 |
+| "Show value as" of it | wrong: 0.8 % for 25 % |
+| A measure that goes back by `ALLSELECTED`; a matrix with columns, its rows, subtotals and total | wrong: the matrix showed the lines left out |
+| The first N of a column | right; asked of the source now where two texts are equal by `=` too |
+| What a click lights up in a chart filtered by the first N of a column it does not show | wrong: 1,317 lit in a column of 17 |
+| A member followed in a decomposition tree | wrong: the children of both |
+| A slicer's items, picked or all but them; a click in another visual | wrong: filtered by both |
+| See records of a mark, or under such a filter | wrong: the rows of both |
+| Exports, collapsed levels, a drillthrough page | the same lists, by reading the code; no test of their own |
+
+- **Checked.** Seeds 1651028 and 1651045 against PostgreSQL 16 fail on the code before (questions 8 and 5) and pass. 1,416 new random questions on PostgreSQL 16 and 312 on MariaDB 10.11 (its collations without case or accents among them), live beside imported, none different; the lists of filters now keep such texts in that comparison.
+  Each of the six tests fails on the code before.
+- **A source that cannot tell two texts apart** in its own SQL gives no wrong figure here: its texts are read under an exact collation or the rows are read, and the list is applied to what comes back. Nothing had to be refused.
+
+### G1224. The first click on a report's button was lost on a slow page (2026-12-30, closed 2026-12-30)
+
+- **What.** In 0.16.0, an embedded report in Chromium: the pointer comes onto a navigation button, presses 60 ms later and lets go after 60 ms.
+  The page did not change, most of the time on some machines; a second click always worked, and so did the first when the pointer had rested.
+- **Why.** Two mechanisms, both between the press and the release:
+  - **The press was timed by the frames.** egui gives a press and its release the time of the frames that take them in, and sees no click past
+    0.8 s. The browser draws the page on its one thread: the frame that took the press first drew the button's look under the pointer. Seen with
+    the page's thread six times slower: press at 5,826 ms and release at 5,886 by the browser's clock, 1,008 ms of drawing in the frame of the
+    press, the release taken in at 6,873. That look is kept once drawn, so the next click was on time. A finger has no hover before it, and is
+    lost the same way. The window had the same fault where its own frames are late.
+  - **The click was read on the page as drawn at the release.** An answer of the server come meanwhile sent it to what had taken the place: the
+    slicer's item pressed was a click on the next page's chart. Laid over the drawing, a decomposition tree's controls, a Gantt's and the tabs
+    of the reading views were known by their place in a list: with one more or one less, the click was their neighbour's.
+- **Not a cause**, tried: the regions of the page while it is drawn (the page drawn before keeps its own), a press and a release in one frame.
+- **Done.** `crates/ui/src/press.rs`, once for the whole window: what a frame takes over 0.1 s while something is held is added to the time a click
+  may last, and the window asks for a frame every 50 ms meanwhile, to tell a hand that holds from a window that is late; what is under the
+  pointer is noted at the press, before anything new is taken in, and the click is that. The controls and the tabs are known by their words, their
+  category and their page.
+- **Measured** (2026-12-30, Linux, 4 cores, Chromium 159, a synthetic report of two pages, a press of 60 ms). Clicks lost on the button, of 24 for each
+  line, four browsers at once and the page's thread six times slower; none was counted twice:
+
+  | | 0.16.0 | Now |
+  |---|--:|--:|
+  | mouse, 0 ms on the button before the press | 8 | 0 |
+  | mouse, 16 ms | 11 | 0 |
+  | mouse, 60 ms | 7 | 0 |
+  | mouse, 200 ms | 9 | 0 |
+  | mouse, 1,500 ms | 0 | 0 |
+  | finger | 13 | 0 |
+
+  A slicer's item lost 2 of 24 with the mouse, now none; a chart's column and a table's cell lose none now. With the page's thread at its own speed none was lost, before
+  or since, four browsers at once: the first page here takes 0.1 s to draw. Now also on a quiet machine, 20 of each: none lost.
+- **Tests**, each seen failing without its part: `the_first_click_counts_at_every_pace`, `a_click_belongs_to_what_was_pressed`,
+  `a_press_held_or_let_go_elsewhere_is_no_click`, `a_tab_pressed_is_the_one_shown` (`first_click_ui_tests.rs`),
+  `a_control_pressed_acts_even_when_the_tree_gets_others_meanwhile`; in a browser, `the_first_click_counts` (`browser_control/clicks.rs`).
+- What is left: [G1225](../gaps-open.md#g1225-clicks-on-a-late-window-what-is-left-2026-12-30).
+
 ### G1195. A test of nested items ended the program once on Windows (2026-12-30, closed 2026-12-30)
 
 - **What.** On GitHub's Windows machine, at d98124b0c, `preview::general::batch::hostile_tests::an_item_within_itself_ends_in_words` ended with "ABORT, code 0xc0000005, invalid access to memory location" after 2.7 s. It passed there some hours before, at 541b3380a, with the same evaluator.
@@ -5646,6 +5711,17 @@ Found by [G285](../gaps-open.md#g285-every-fast-path-gives-the-general-evaluator
 - **Tests**, each seen failing: `a_filter_a_blank_passes_lists_the_combinations_of_the_table_that_relates_them`, `a_title_coloured_by_an_aggregation_has_its_colour_over_a_source`, `the_cuts_that_answered_otherwise_answer_as_the_general_evaluator`, `a_branch_beside_an_amount_is_one`, `a_question_refused_among_others_is_answered_in_its_turn`.
 - **Not asked of Power BI Desktop**: the first follows from what a table is as a filter, the second from what Desktop 2.161.851.0 answered of the same `IF` in the iterator itself.
 
+### G1140. The browser app drew the whole page at every frame of the wheel (2026-12-29, closed 2026-12-29)
+
+- **What.** In the browser app a frame of the wheel over a table of 100,000 rows took 33 ms of the page's thread, twice what a screen of 60 Hz gives, in 0.15.2 as in 0.16.0; a frame of a resize on a page of 20 visuals 40; one frame in twenty of a zoom more than a second. The window has a thread that draws the page, a browser has not.
+- **Why.** Seven tenths of the time went to the layers a visual is drawn on: each pixel of each layer, clear or not, went through the floating-point pipeline of `draw_pixmap`, and what lies beneath was copied a pixel at a time. A resize also copied the whole report's data twenty times a second, and the page's texture was made again at each picture.
+- **Closed on 2026-12-29 (branch `claude/browser-as-smooth-as-the-window`).** 15.8 ms for the wheel where the version before took 41.1 on the same machine by turns, 6.7 for 52.2 in a resize ([figures and parts](../ui-perf.md#the-browser-app-at-the-screens-rate-2026-12-29)). The window and the browser draw with the same code. Pictures, hits and texts are the same to the bit.
+- **Seen otherwise.** In the browser a page being zoomed is stretched, as in the window while its thread draws, and is sharp 0.12 s after the zoom rests.
+- **Memory.** The eight pages kept could each hold a page at 400 % (59 MB): they hold 30 million pixels together now, the last two always. The 36 MiB more at the end of a report of a million rows are held by nothing in the app.
+- **For an agent.** `ui.inspect` says where the page is in the window (`pageAt`).
+- **Tests**, each seen failing without its change: `a_layer_is_laid_over_as_a_pixmap_is_drawn`, `a_text_drawn_again_is_the_same_picture`, `the_runs_kept_are_bounded` (`crates/render/src/canvas.rs`), `a_texture_is_sent_what_changed_of_the_page`, `a_page_is_drawn_once_its_zoom_rests`, `the_pages_kept_hold_a_bounded_number_of_pixels` (`crates/ui/src/pages.rs`), `a_page_is_drawn_the_same_from_what_a_resize_copies`. The gestures: `the_page_by_gesture`.
+- **What is left** is [G1091](../gaps-open.md#g1091-the-window-by-gesture-what-is-left-2026-12-29).
+
 ### G1090. A line over a million rows was three times slower in the tree of 0.16.0 (2026-12-29, closed 2026-12-29)
 
 - **What.** The window and the browser app of 0.16.0 beside those of 0.15.2, gesture by gesture ([figures](../ui-perf.md#the-window-by-gesture-0152-and-0160-2026-12-29)). One gesture was slower: a line over 1,000,000 rows, 280 ms to 769 ms. No release had it.
@@ -5884,3 +5960,71 @@ Found by [G285](../gaps-open.md#g285-every-fast-path-gives-the-general-evaluator
   - **Three faults of the lot itself**, never merged, found by the drawn tables: with a table without rows the crossing is empty, and shown; telling was charged to the work of the visual, which then lacked it; a few moments of three readings were enough to tell nothing.
   - Tests: `a_crossing_too_large_is_refused_before_its_rows_are_read` (by counts of listings and readings), `a_crossing_with_a_table_without_rows_is_not_refused`, `no_table_is_refused_that_its_rows_would_show` (drawn tables with and without what is told first, under roles, filters, any order and any limit).
   - What is left: [G1190](../gaps-open.md#g1190-a-table-with-a-row-for-every-combination-what-is-left-2026-12-30).
+
+### G1085. An agent on stdio that cancels a question waits for its end all the same (2026-12-29, closed 2026-12-29)
+
+- **What.** `bicraft-cli mcp` reads its next line once it has answered the one before, so `notifications/cancelled` is read when the question is over, and is ignored (`Server::notification`, `serve_with_limit` in `crates/mcp/src/lib.rs`). Seen: a question of 5 to 7 s cancelled after 0.5, 1.5 and 2.5 s; the next one, `EVALUATE ROW("n", 1 + 1)`, is answered 2 to 5 s later, when the first ends.
+  Its own time limit (`timeout_ms`, 30 s by default) is the only thing that stops it.
+- **Not so elsewhere.** On a server a closed connection stops the question, and an edit that waits for the session is answered 7 to 58 ms later ([G1011](#g1011-a-time-limit-is-looked-at-between-two-operators-2026-12-28-closed-2026-12-28)).
+- **To do.** A thread that reads the lines, and raises the cancel flag of the call named (`Session::execute_with_cancel`) as `serve` does; the answer to a call that was cancelled is not sent, as the protocol asks. S (estimated).
+- **Priority.** P2: an agent that changes its mind waits, 30 s at most unless it asked for more.
+- **Closed 2026-12-29, branch `claude/stopped-and-said`.** The messages are read while a call runs (`crates/mcp/src/stdio.rs`): a cancellation stops it, `ping` is answered at once, the progress is told, and the end of the input stops a question ([mcp.md](../mcp.md#cancelling-ping-and-progress)).
+  What it does not stop is in [G1103](../gaps-open.md#g1103-what-a-cancellation-does-not-stop-2026-12-29).
+
+### G1117. The width of a column follows rows a role hides (2026-12-29, closed 2026-12-29)
+
+- **What.** Found by the judge of [G1080](../gaps-open.md#g1080-every-way-a-reader-is-told-something-judged-with-a-twin-2026-12-29) (`ways.py`, seed 111601, model 0, the reader held to `'Store'[Area] = USERPRINCIPALNAME()`): the PDF of the report has two table visuals whose first column is 8.4 px narrower or wider when only hidden rows differ (147.45 and 139.07 px). No value is told; the width of one that is hidden is.
+- **Where it comes from.** Not of DirectQuery: the same over the tables imported (`--ways view`). Not looked further: which measure of a column's texts the width is taken from (`crates/render/src/tables.rs`, or the format the engine gives).
+- **To do.** Take the width from the rows the roles keep; the page and the pictures too, if they do the same.
+- **Effort.** S. **Priority.** P2.
+- **Closed on 2026-12-29 (branch `claude/groups-under-a-role`): the width is that of the text shown, whose capitals are the model's.** The same seed made again: every row of the reader reads `CLOSED` in one file and `Closed` in the other. An imported column keeps one spelling
+  of the texts that differ by case alone, that of the first row that holds one, as a model stores it; in the twin, that row was hidden and had another text. The judge puts what it compares in lower case, so that only the width of the drawing told the two apart.
+  - Nothing is laid out from a hidden row: the renderer is given the rows that the roles keep and no other. Test: `a_table_is_as_wide_as_the_texts_its_reader_sees` (`crates/engine/src/export_pdf_tests.rs`), which asks also that the pictures differ without the role. No code was changed for it, so it was not seen failing.
+  - What a reader may gather is that some row, theirs or not, writes the word in capitals. The spelling is in the stored column and the others are not, in a file saved by Desktop too: BIcraft cannot give it back. Over DirectQuery the spelling is that of a row the role keeps.
+  - The judge's twin keeps the text of a hidden row that spells a word for the others (`oracles/judge-outside/ways.py`, `twin`), but over DirectQuery.
+
+### G1045. A record or a list made for each row (2026-12-28, closed 2026-12-28)
+
+- **What.** `each [Net = …, Tax = …]`, `each try …`, `each {…, …}` and `Table.TransformRows` made a record or a list as a value for each row, which the step after, most often an expand, took apart again: 1.2 GB or more for 2 million rows of three fields (estimated from 5 million).
+- **Closed 2026-12-28, branch `claude/power-query-row-by-row`.** The workers write a column for each field (`crates/data/src/m/fields.rs`, [data-sources.md](../formats/data-sources.md#steps-by-blocks)); a function without a compiled form whose first row gives a record has its records
+  taken apart too. Figures in [benchmarks.md](../benchmarks.md#row-functions-lookups-and-records-2026-12-28). Test, against the row evaluator: `row_functions_over_drawn_tables_are_the_evaluators`.
+- **Left**, in [G1044](../gaps-open.md#g1044-row-functions-what-is-still-computed-a-row-at-a-time-2026-12-28): a `try` that fails on most rows.
+
+### G1258. A question stopped while it is the first to read an imported column loses that column (2026-12-30)
+
+- **What.** After an import, before any save, a question that reaches its time limit while it numbers a column nobody had read leaves the column without its rows: each later question that reads it is refused, "a column could not be stored", until the table is loaded again. The other columns answer.
+  Seen from `bicraft-cli mcp` on 10 million rows (`Sales[Amount]`, a decimal column of some 5 million values), a rank for each of a million members stopped after 200, 300, 400 or 700 ms: `[Net]` is refused from then on, on 1 and 4 threads. Stopped after 60 ms or 1 s, nothing is lost.
+  The code of 0.16.2 without G1094 (`day-0162` at bdf5e5b1) does the same. A `.pbix` saved afterwards has the column whole: `[Net]` is right once it is opened.
+- **Why**, as the code reads. `WaitingColumn::numbered` (`preview_store_waiting.rs`) lets go of the kept rows (`*held() = None`) before `finish_loose(run)` has made the column; a stop there leaves neither. Not followed further.
+- **Left.** The rows put back, or let go of only once the column is made; a test that stops the first question at any moment and asks again. A stop by the reader's cancellation, not tried, goes by the same `run`. S.
+- **Priority.** P1.
+- **Closed 2026-12-30**: a column is made whole once its kept rows are let go of (`WaitingColumn::numbered`, `pool::unstopped`), in 0.16.1. Test: `a_question_stopped_while_it_numbers_a_column_leaves_it_whole`.
+
+### G1257. `ALLSELECTED` of a table under a filter on columns of several tables, where nothing is iterated (2026-12-30)
+
+- **What.** A wrong figure, of the plan by blocks: in `EVALUATE ROW("a", CALCULATE(CALCULATE([Amt], ALLSELECTED(Prod)), FILTER(CROSSJOIN(VALUES(Prod[Id]), VALUES(Sales[Qty])), MOD(Prod[Id] + Sales[Qty], 2) = 0)))` the pairs kept are lost, and every pair of a product kept and a quantity kept is counted.
+  Found by the random questions of G1094 (`filters_on_pairs_answer_as_the_general_evaluator`, seed 153716266, model 6, query 13: 6,402.9 for 2,933.5). The code of 0.16.2 without G1094 (`day-0162` at bdf5e5b1) gives the same wrong figure.
+- **Why**, as the code reads. Where no filter is of a group or of a row iterated, the evaluator leaves the filters as they are (`Engine::modifier`, `stays`). The plan (`Run::filtered_by`, over `Calc::selected`) takes away those on the columns named, then puts back those `ALLSELECTED` goes back to on the same columns:
+  a filter on pairs is cut in two, one for each side. `Run::is_all_written` tells the case, and is asked for groupings only.
+- **Left.** To pass over `selected` where `is_all_written` holds, for one row and for several; then the values of `pairs` that name `ALLSELECTED`, left out of its questions today, are drawn again. S.
+- **Priority.** P2.
+- **Closed 2026-12-30**: where every filter was written, `ALLSELECTED` takes nothing away in the plan either (`Run::taken_back`), in 0.16.1. Test: `what_is_selected_keeps_a_filter_on_pairs_where_nothing_is_iterated`; the values of `pairs` that name `ALLSELECTED` are drawn again.
+
+### G1262. After an undo and a redo, a query of the model is in another place (2026-12-30)
+
+- **What.** `undo_gives_back_what_was_there_and_redo_the_changed_one` (`crates/engine/tests/commands/undo_tests.rs`) fails on one of its 56 sequences, each time: case 41, seed 1, start 4 (a PBIX), saved after each step: `visual.exclude`, then `expression.remove {"name": "Staging", "force": true}`, both undone, then the first done again.
+  After the first query of the list, the others are then `RangeStart`, `RangeEnd`, `Staging`, where they were `Staging`, `RangeStart`, `RangeEnd`. None is lost and none differs; the order is what the Queries pane and the file show.
+- **Found.** By the tests of G1261, on `day-0162` at 0a939c1a without that lot too: not of it, not corrected there. The sequences are drawn from the list of commands, which the lots of 0.16.2 made longer: this one may be new to the test, and the fault older. Not looked for on an earlier tree.
+- **Want.** The order it had. The steps of the undo keep it (`history.rs` holds whole models), so what a save and an undo do between them to a PBIX's queries is where to look.
+- **Priority.** P3, but the test is red until then. **Effort.** S (estimated).
+- **Closed 2026-12-30**: one fault, seen twice: a save numbered an object given back after all the others. An undo past a save of a PBIX gives it back in its place (`crates/metadata/src/former.rs`, G696). Test: `a_pbix_gives_back_an_object_in_its_place`; case 41 of the undo test passes.
+
+### G1255. Redo after a query was removed puts the list of queries back another way (2026-12-30)
+
+- **What.** `undo_gives_back_what_was_there_and_redo_the_changed_one` (`crates/engine/tests/commands/undo_tests.rs`) fails on one of its 56 sequences: case 41 (seed 1, start 4, saved after each step), `visual.exclude`, then `expression.remove` of the query `Staging`, then undo and redo of the first. The model's expressions are not those of before: where one side has
+  `RangeStart`, the other has `Staging`, and those after it are one place off.
+- **Found.** By the tests of the lot `keys-made-in-the-question-016`. The same case fails on `day-0162` at bdf5e5b1 alone: not of that lot, not corrected there. The other 52 tests of the program pass.
+- **Not known.** Whether a user can see it (a removed query that comes back at a redo) or only the comparison of the test; whether 0.16.1 has it.
+- **Where.** The undo of `expression.remove` beside a step of the report, with a save between them.
+- **Priority.** P2 until it is known: it would be a change of the user's model that nobody asked for. S (estimated).
+- **Closed 2026-12-30**: one fault, seen twice: a save numbered an object given back after all the others. An undo past a save of a PBIX gives it back in its place (`crates/metadata/src/former.rs`, G696). Test: `a_pbix_gives_back_an_object_in_its_place`; case 41 of the undo test passes.

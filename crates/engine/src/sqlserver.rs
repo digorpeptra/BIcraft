@@ -155,7 +155,8 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<SqlServerConnector>, String> 
             Arc::new(move |server: &str| credential(&store, &sign_ins, server)),
             settings,
         )
-        .with_pool(s.sql_pool.clone()),
+        .with_pool(s.sql_pool.clone())
+        .with_told(crate::call_scope::told_now()),
     ))
 }
 

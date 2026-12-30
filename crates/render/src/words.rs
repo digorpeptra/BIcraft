@@ -63,6 +63,10 @@ pub struct Window {
 /// is an empty text.
 pub(crate) fn cells(ds: &Dataset, ctx: &Ctx<'_>, skip: usize, max: usize) -> Vec<Vec<String>> {
     let cell = |x: &Value, r: usize, i: usize| match ds.cols.get(i) {
+        Some(c) if c.role == "events" && x.as_str().is_some_and(|t| t.contains('\t')) => clip(
+            &crate::chart_pack::events::in_words(x.as_str().unwrap_or_default()),
+            10 * MAX_CELL,
+        ),
         Some(c) if !c.image && c.spark.is_none() => {
             clip(&fmt_cell(x, ds.cf(r, i).as_ref(), &ctx.loc, false), MAX_CELL)
         }

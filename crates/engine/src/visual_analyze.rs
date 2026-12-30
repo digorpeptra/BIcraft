@@ -711,6 +711,13 @@ impl Ctx<'_> {
     }
 }
 
+/// How the score `a` compares with `b`: two fields that explain as much, but for the last digits that the order of a sum leaves
+/// (a source adds its numbers in an order of its own), come by their names.
+fn better(a: f64, b: f64) -> Ordering {
+    let place = |x: f64| (x * 1e9).round() + 0.0;
+    place(a).total_cmp(&place(b))
+}
+
 /// `visual.analyze`; see the module docs.
 pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
     allow(
@@ -871,7 +878,7 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
     if pairs {
         // the pairs of the best columns scored as categories
         let mut best: Vec<&Scored> = scored.iter().filter(|x| x.pairable.is_some()).collect();
-        best.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.field.cmp(&b.field)));
+        best.sort_by(|a, b| better(b.score, a.score).then_with(|| a.field.cmp(&b.field)));
         let cols: Vec<FieldRef> = best
             .iter()
             .take(PAIR_FIELDS)
@@ -885,7 +892,7 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         }
         run(&list, &mut scored, &mut skipped, &mut considered);
     }
-    scored.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.field.cmp(&b.field)));
+    scored.sort_by(|a, b| better(b.score, a.score).then_with(|| a.field.cmp(&b.field)));
     let found = scored.len();
     let list: Vec<Value> = scored
         .into_iter()
@@ -1426,7 +1433,7 @@ pub(crate) fn visual_explain_anomaly(s: &Session, p: &Value) -> Result<Value, St
             Err(reason) => skipped.push(json!({"field": name, "reason": reason})),
         }
     }
-    scored.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.field.cmp(&b.field)));
+    scored.sort_by(|a, b| better(b.score, a.score).then_with(|| a.field.cmp(&b.field)));
     let found = scored.len();
     let list: Vec<Value> = scored
         .into_iter()
@@ -1585,4 +1592,19 @@ fn score_distribution(
 /// A score or a share to 4 decimals.
 fn round(x: f64) -> f64 {
     (x * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The last digits of a sum are those of the order its numbers were added in, which nobody chose.
+    #[test]
+    fn fields_that_explain_as_much_come_by_name() {
+        let (one, other) = (0.1 + 0.2 + 0.3, 0.3 + 0.2 + 0.1);
+        assert!(one != other);
+        assert_eq!(better(one, other), Ordering::Equal);
+        assert_eq!(better(one + 0.0001, other), Ordering::Greater);
+        assert_eq!(better(-0.0, 0.0), Ordering::Equal);
+    }
 }

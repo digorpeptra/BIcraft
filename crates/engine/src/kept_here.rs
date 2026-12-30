@@ -286,7 +286,7 @@ impl Home {
         let file = dir.join(name);
         let done = match content {
             Some(c) => bicraft_env::files::create_dirs(&dir)
-                .and_then(|()| bicraft_env::files::replace_private(&file, c)),
+                .and_then(|_made| bicraft_env::files::replace_private(&file, c)),
             None => match std::fs::remove_file(&file) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),

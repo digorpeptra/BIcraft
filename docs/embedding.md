@@ -122,6 +122,8 @@ bicraft-cli serve token embed --secret-file embed.secret --workspace sales \
 | `export` | what the frame's reader may export, a list of `"pdf"` (the page to PDF, and Print) and `"data"` (a visual's Export data); `--allow-export pdf` and `--allow-export data` on the command line; none by default ("Export and print") |
 | `custom_data` | what `CUSTOMDATA()` returns, for row filters and measures written on it (`--custom-data TEXT` on the command line): 1 to 1024 characters, no control character; needs at least one role; blank when not given |
 
+| `lang` | the language of the words BIcraft writes in the report and around it, a language tag (`fr-FR`; `--lang TAG` on the command line), before the reader's own ([server-mode.md](server-mode.md#the-readers-language-2026-12-30)); the reader's browser decides when not given. One BIcraft has no phrases of is said in the answer's `note` |
+
 `custom_data` suits a site whose readers are not people the model knows: the site puts its tenant or
 customer number there and one role filters on it (`[Tenant] = CUSTOMDATA()`). It is signed with the
 rest of the token but not encrypted: whoever holds the token can read it, so it must not be a
@@ -175,7 +177,7 @@ another token, with its own id.
 
 The site does not need to reload the frame when its token nears its expiry: it asks its back end
 for a new token for the same file (the same model roles, user and custom data, so the frame keeps its view,
-its page, slicers and selections) and posts it to the frame:
+its page, slicers and selections; its `lang` may be another, the open report then turns to it) and posts it to the frame:
 
 ```js
 frame.contentWindow.postMessage(
@@ -198,8 +200,10 @@ answers the parent page, at that origin only:
 A message from any other origin is refused without an answer; messages of other types are
 ignored. The server checks every token as before: the app only makes sure a new token opens the
 same report, and the server lets a token of the same scope (workspace, file, roles, user, custom data) take
-over the frame's view, which only that frame knows the id of. A token with other roles, another user
-or other custom data opens a view of its own: reload the frame with it.
+over the frame's view, which only that frame knows the id of. A token for another reader (other
+roles, another user, other custom data or exports) is taken too, since 2026-12-30: what the first reader saw
+leaves the frame at once, and the report opens for the other one on the page shown, without their slicers.
+Before, the frame accepted it, kept the first reader's figures on the screen and refused every click.
 
 A complete page that renews its frame five minutes before each expiry, its back end answering
 `GET /embed-token` with the JSON of `POST /w/<id>/view/embed-token`:
@@ -280,6 +284,8 @@ report-only view for a person signed in to BIcraft; that page is never framed):
 | `embed` | `1` or `true`: the report alone (implied on the embed page) | off |
 | `page` | the page to open, by its name or its display name (any case) | the report's active page |
 | `tabs` | `0` or `false` hides the page tabs | shown |
+| `lang` | the language of the report's words, a language tag, unless the token gives one | the reader's |
+| `play`, `pages` | the pages turn by themselves: `play=20s` ([server-mode.md](server-mode.md#a-report-on-a-wall-screen-2026-12-30)) | off |
 
 **Keyboard.** Tab enters the frame from the page around it and goes through the report: the export
 buttons when there are any, the page, each visual, then the page tabs, and out of the frame on the
@@ -365,6 +371,9 @@ Convert, Redact a copy). A PDF asked for with a token that does not allow `data`
 charts' values that screen readers are given ([render.md](render.md#pdf-reportexport_pdf-m1121)). The permissions are signed in the token and are part of its scope: a
 token with others opens a view of its own. A permission holds until the token expires or is
 revoked.
+
+Since 2026-12-30 the frame says beside the buttons, and to a screen reader, what became of the file: "Downloaded",
+with its name, or "Sent to your browser's print dialog"; until the next export or another page.
 
 The permissions gate the files the server makes. What a frame shows, a visual's records
 included, can still be copied from the screen.

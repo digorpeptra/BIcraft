@@ -368,6 +368,12 @@ fn build(dir: &Path, n: usize) -> Base {
     );
     run(
         &mut s,
+        "visual.add",
+        json!({"page": second, "visual_type": "bicraftLineAreaPlus", "x": 640, "y": 320, "width": 300, "height": 300,
+               "fields": [{"role": "axis", "field": q("Date")}, {"role": "value", "field": "[Total]"}]}),
+    );
+    run(
+        &mut s,
         "textbox.add",
         json!({"page": second, "text": "Hello\nworld", "x": 640, "y": 10, "width": 200, "height": 80}),
     );

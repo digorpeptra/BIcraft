@@ -1,6 +1,6 @@
 # BIcraft roadmap: milestones and what's next
 
-> **Last updated:** 2026-12-30 · **BIcraft:** v0.16.0 released · **Target:**
+> **Last updated:** 2026-12-31 · **BIcraft:** v0.16.1 released · **Target:**
 > Power BI Desktop 2.160 (its UI, read once) and 2.161 (files and results), under the "Interoperability first" rule of
 > [gaps.md](gaps.md)
 
@@ -26,7 +26,7 @@ closed service): BIcraft's files are checked in Desktop only.
 | Author DAX and M with validation | yes | The DAX validator's verdicts replayed from Microsoft's engine (`crates/dax/tests/oracle.rs`, 1166 expressions; the signature corpus of 472 functions); the evaluator's query results compared on the engine's recorded answers ([dax-oracle.md](dax-oracle.md)); M signatures agree with Desktop's M engine; the formula bar, the Advanced editor and `m.validate` check as you type | — |
 | Share: a PDF of the report, a browser viewer | yes | `report.export_pdf` (tagged PDF, veraPDF finds no failed rule on synthetic exports, G53); `bicraft-cli view` and `bicraft-cli serve` serve the app in a browser with roles; reader interactions agree with the interaction oracle (180 of 180 visuals over 20 click states, [interaction-oracle.md](interaction-oracle.md)) | 5–15 |
 | Read a report: cross-filter, drill, drillthrough, tooltips, bookmarks | yes | The app and the HTML viewer, measured against the interaction oracle; drill, drillthrough, tooltip pages and View as agree with Desktop 2.160 on a synthetic report, drill mode, matrix expansion and the saved drill state with 2.161.851.0; summarized and cross-report drillthrough not observed (G51) | 3–30 |
-| An agent authors a report through MCP | yes | 380 engine commands, every one reachable from `bicraft-cli mcp` (`run_command`, `batch`) and the CLI; every command run with hostile parameters returns an error, never a panic (`crates/engine/tests/hostile_params.rs`); undo, atomic batches, `report.apply` | 0–5 |
+| An agent authors a report through MCP | yes | 389 engine commands, every one reachable from `bicraft-cli mcp` (`run_command`, `batch`) and the CLI; every command run with hostile parameters returns an error, never a panic (`crates/engine/tests/hostile_params.rs`); undo, atomic batches, `report.apply` | 0–5 |
 
 Every core workflow passes or passes in part; none is blocked.
 
@@ -83,5 +83,5 @@ the open P2 gaps not in the plan, P3 items counted at their low end).
 | M0–M10 | Foundations, PBIP models, PBIR reports, PBIT and PBIX writing, the `DataModel` reader, DAX validation v2, distribution, the live viewer, agent authoring, languages | ✅ ([history/roadmap-done.md](history/roadmap-done.md)) |
 | M11 | One UI: every command has its button | ✅ ([history/roadmap-done.md](history/roadmap-done.md#m11-one-ui-every-command-has-its-button-)) |
 | M12 | Community visuals: seventeen BIcraft visuals built in | ✅ ([history/roadmap-done.md](history/roadmap-done.md#m12-community-visuals-)) |
-| v0.1.0 to v0.16.0 | Releases of 2026-11-28 to 2026-12-30 | ✅ ([CHANGELOG.md](../CHANGELOG.md)) |
+| v0.1.0 to v0.16.1 | Releases of 2026-11-28 to 2026-12-31 | ✅ ([CHANGELOG.md](../CHANGELOG.md)) |
 | next | Every open P1 gap closed, the plan above | ⏳ |

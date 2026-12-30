@@ -1866,6 +1866,187 @@ A preview of the first 1,000 rows, nothing read before, over `texts`:
 | A filter that keeps one row in 500 | 8.6–8.7 s | 0.64–0.76 s | 4.0 → 0.4 GB |
 | A step that needs every row (a sort, a group, a count) | 8.1–8.8 s | 2.3–2.8 s | 3.3–3.9 → 1.7–2.0 GB |
 
+### Row functions, lookups and records (2026-12-28)
+
+G1044 and G1045. Custom columns people write and the steps the editor's windows write, fifty-three wordings
+(`crates/data/examples/m_rows_bench.rs`), over synthetic CSV files read before: 1,000,000 and 5,000,000 rows of nine columns, a table of 200 rows, one of 10,000, and
+eight files that hold the same number of rows in all. The whole step, in a process of its own; the memory is the peak beside what the sources hold. The tree before
+and after in turn on one shared cloud machine of 4 cores (Linux, a release build): medians of three turns at 1 M rows, middle of two at 5 M. Stopped: not finished after 20 seconds.
+
+```text
+cargo run --release -p bicraft-data --example m_rows_bench -- DIR ROWS [SECONDS] [rows] [NAME…]
+```
+
+| Step | 1 M before | 1 M after | 5 M before | 5 M after |
+|---|---:|---:|---:|---:|
+| Rows of a table of 200 by a code: `Table.SelectRows(Rates, each [Code] = r[Code]){0}[Rate]` | stopped | 0.64 s, 10 MB | stopped | 3.72 s, 40 MB |
+| The same, and a date: `… and [From] <= r[Day]`, added up | stopped | 0.98 s, 13 MB | stopped | 6.52 s, 40 MB |
+| Rows of a table of 10,000 by a code | stopped | 0.78 s, 39 MB | stopped | 6.00 s, 144 MB |
+| `Rates{[Code = [Code]]}[Rate]` | 2.28 s, 8 MB | 0.46 s, 13 MB | 11.7 s, 38 MB | 1.98 s, 38 MB |
+| `List.Contains(Rates[Code], [Code])`, a filter | stopped | 0.03 s, 13 MB | stopped | 0.15 s, 58 MB |
+| `Values{List.PositionOf(Codes, [Code])}` | 2.08 s, 11 MB | 0.03 s, 11 MB | 13.3 s, 45 MB | 0.18 s, 40 MB |
+| A running total by `List.Generate` | stopped | 1.54 s, 152 MB | stopped | 7.93 s, 746 MB |
+| The row before: `Buffered{[I] - 1}[Amount]` | 1.16 s, 18 MB | 0.37 s, 21 MB | 5.93 s, 76 MB | 1.85 s, 77 MB |
+| The value before, in a list | 0.58 s, 39 MB | 0.09 s, 72 MB | 3.04 s, 193 MB | 0.52 s, 306 MB |
+| After a merge, `Table.RowCount([C])` | 1.02 s, 13 MB | 0.22 s, 15 MB | 5.21 s, 51 MB | 1.49 s, 54 MB |
+| After a merge, `[C]{0}?[Name]?` | 1.23 s, 31 MB | 0.28 s, 41 MB | 6.31 s, 112 MB | 1.84 s, 166 MB |
+| After a merge, `List.Sum([C][Limit])` | 1.20 s, 13 MB | 0.27 s, 15 MB | 6.34 s, 51 MB | 2.05 s, 58 MB |
+| Group by, two sums under a condition | 0.66 s, 20 MB | 0.11 s, 20 MB | 4.82 s, 61 MB | 0.51 s, 61 MB |
+| Combine files: eight files, a function for each, then types | 1.27 s, 855 MB | 0.29 s, 247 MB | 6.54 s, 4.3 GB | 1.49 s, 1.3 GB |
+| Replace values by functions of the row | 1.90 s, 640 MB | 0.10 s, 47 MB | 10.00 s, 3.2 GB | 0.73 s, 218 MB |
+| Replace nulls by another column | 1.41 s, 640 MB | 0.07 s, 32 MB | 7.57 s, 3.2 GB | 0.38 s, 118 MB |
+| Split column by a function | 2.04 s, 830 MB | 0.15 s, 40 MB | 10.4 s, 4.1 GB | 1.15 s, 179 MB |
+| Split column, the rest in a list | 1.97 s, 929 MB | 0.10 s, 110 MB | 9.79 s, 4.6 GB | 0.57 s, 474 MB |
+| A column from examples | 0.92 s, 29 MB | 0.51 s, 27 MB | 7.69 s, 110 MB | 2.72 s, 105 MB |
+| Each word of a text in proper case | 0.58 s, 37 MB | 0.47 s, 34 MB | 3.42 s, 128 MB | 2.99 s, 132 MB |
+| The digits of a text | 0.60 s, 27 MB | 0.25 s, 26 MB | 2.80 s, 97 MB | 1.65 s, 99 MB |
+| A text after the first dash | 0.35 s, 14 MB | 0.20 s, 14 MB | 2.16 s, 43 MB | 0.94 s, 51 MB |
+| A date as text by a record of options | 0.49 s, 39 MB | 0.26 s, 39 MB | 3.54 s, 144 MB | 1.44 s, 140 MB |
+| The first day of the month by `#date` | 0.33 s, 12 MB | 0.09 s, 13 MB | 2.16 s, 43 MB | 0.56 s, 41 MB |
+| A record of three fields a row, then expanded | 1.30 s, 602 MB | 0.11 s, 68 MB | 6.01 s, 3.0 GB | 0.52 s, 335 MB |
+| A list of two a row, then expanded into rows | 0.60 s, 451 MB | 0.09 s, 118 MB | 3.23 s, 2.2 GB | 0.57 s, 499 MB |
+| `try`, a quarter of the rows failing, then expanded | 1.26 s, 642 MB | 0.73 s, 272 MB | 5.19 s, 3.1 GB | 3.67 s, 1.4 GB |
+| `Table.FromRecords(Table.TransformRows(…))` | 2.70 s, 771 MB | 0.60 s, 302 MB | 13.6 s, 3.8 GB | 3.17 s, 1.5 GB |
+| The same by `Record.TransformFields` | 2.85 s, 1.0 GB | 2.08 s, 838 MB | 14.9 s, 5.2 GB | 11.3 s, 4.2 GB |
+| The first word of a list the text holds | 0.91 s, 19 MB | 0.95 s, 20 MB | 7.30 s, 75 MB | 5.36 s, 79 MB |
+| Several replacements by `List.Accumulate` | 0.60 s, 37 MB | 0.54 s, 36 MB | 3.43 s, 138 MB | 3.24 s, 138 MB |
+| Group by, the row of the largest | 0.35 s, 19 MB | 0.41 s, 19 MB | 2.43 s, 60 MB | 2.30 s, 65 MB |
+| `try` failing on every row, then expanded | 1.93 s, 1.1 GB | 1.90 s, 1.1 GB | — | — |
+
+The machine's speed changes by up to 1.6 times from one minute to the next, as the steps nothing was changed in show (a condition with `if`, 0.04–0.07 s): a difference under a third says nothing. The twenty other wordings
+(split by a delimiter, merge and expand, group by, fill, replace a text, a list of literals…) already ran by blocks and take as long as before.
+
+A lookup in a table of 10,000 rows costs a little more than in one of 200, not fifty times more. A running total by `List.Generate` took four times longer for twice the rows (1.9 s for 50,000, 10.9 for 100,000);
+it follows the rows now. What still costs about as much for each row, and why, is in [G1044](gaps-open.md#g1044-row-functions-what-is-still-computed-a-row-at-a-time-2026-12-28).
+
+### Queries of large files, a piece at a time (2026-12-29)
+
+G1074 ([formats/data-sources.md](formats/data-sources.md#tables-read-in-pieces)). Synthetic files of nine columns: 100 CSV files of a folder, one CSV file and one Parquet file of as many rows each, a table of 100,000 rows, one of a quarter of the
+rows and one of 1,000. Each query from its files, as a refresh takes it (each chunk dropped, no file written) or as the editor shows its first 1,000 rows; a process a query, the tree before and after in turn, on one shared cloud machine of 4 cores and
+16 GB (Linux, a release build). Medians of 5 to 15 runs at 1 M rows and of 3 to 7 at 5 M; one run at 20 M, three for the lines measured again. Memory is the peak over what the process held.
+
+```text
+cargo run --release -p bicraft-data --example m_stream_bench -- DIR ROWS [RUNS] [rows|sum] [NAME…]
+```
+
+| Query | 1 M rows | 5 M rows | 20 M rows |
+|---|---:|---:|---:|
+| The files of a folder (100), put together and typed | 0.49 → 0.30 s, 356 MB → 88 MB | 2.33 → 1.50 s, 1.6 GB → 196 MB | 8.95 → 5.61 s, 4.9 GB → 490 MB |
+| The same, a column computed | 0.55 → 0.32 s, 378 MB → 90 MB | 2.82 → 1.55 s, 1.7 GB → 206 MB | 11.1 → 6.05 s, 6.6 GB → 516 MB |
+| The same, a group by of 100,000 groups | 0.47 → 0.18 s, 358 MB → 110 MB | 2.16 → 0.80 s, 1.7 GB → 164 MB | 8.80 → 2.76 s, 6.6 GB → 510 MB |
+| A filtered CSV file and a Parquet file whose columns differ, put together | 0.48 → 0.49 s, 391 MB → 436 MB | 3.40 → 2.69 s, 1.9 GB → 926 MB | 11.1 → 10.7 s, 7.2 GB → 2.8 GB |
+| One CSV file, a column by a condition | 0.34 → 0.33 s, 334 MB → 205 MB | 1.70 → 1.51 s, 1.3 GB → 227 MB | 7.27 → 6.11 s, 5.2 GB → 259 MB |
+| One CSV file, a group by: sum, average, count, greatest | 0.26 → 0.16 s, 246 MB → 153 MB | 1.33 → 0.65 s, 1.2 GB → 157 MB | 6.10 → 2.79 s, 3.7 GB → 163 MB |
+| A Parquet file, as many groups as rows | 0.18 → 0.12 s, 212 MB → 159 MB | 1.05 → 0.86 s, 950 MB → 858 MB | 4.27 → 3.98 s, 3.5 GB → 2.9 GB |
+| A Parquet file, a sum and a distinct count for 420 groups | 0.13 → 0.10 s, 204 MB → 163 MB | 0.78 → 0.60 s, 796 MB → 269 MB | 3.54 → 2.24 s, 3.0 GB → 285 MB |
+| A Parquet file, a median for 100,000 groups | 0.19 → 0.11 s, 210 MB → 86 MB | 0.84 → 0.53 s, 850 MB → 293 MB | 3.45 → 2.34 s, 3.0 GB → 869 MB |
+| Distinct rows of two columns | 0.26 → 0.22 s, 237 MB → 159 MB | 1.47 → 1.10 s, 1.2 GB → 163 MB | 5.30 → 4.30 s, 3.6 GB → 163 MB |
+| Merge with a table of 100,000 rows, two columns expanded | 0.46 → 0.39 s, 362 MB → 227 MB | 2.17 → 1.90 s, 1.5 GB → 259 MB | 8.66 → 7.01 s, 5.7 GB → 259 MB |
+| Merge with a table of a quarter of the rows, inner | 0.14 → 0.14 s, 217 MB → 222 MB | 0.75 → 0.75 s, 911 MB → 364 MB | 3.19 → 3.17 s, 3.1 GB → 644 MB |
+| A table of 1,000 rows merged with the large one | 0.20 → 0.14 s, 248 MB → 133 MB | 1.27 → 0.67 s, 1.2 GB → 139 MB | 4.66 → 2.02 s, 3.6 GB → 145 MB |
+| Merge, full outer | 0.30 → 0.29 s, 415 MB → 358 MB | 1.47 → 1.52 s, 1.7 GB → 524 MB | 5.86 → 5.81 s, 6.3 GB → 725 MB |
+| Merge, the rows without a match | 0.26 → 0.26 s, 289 MB → 356 MB | 1.25 → 1.27 s, 1.1 GB → 434 MB | 5.64 → 5.51 s, 4.7 GB → 645 MB |
+| Merge, then a group by | 0.39 → 0.24 s, 248 MB → 129 MB | 1.83 → 1.07 s, 1.2 GB → 163 MB | 6.96 → 3.83 s, 3.6 GB → 151 MB |
+| First rows after a sort, Parquet | 0.10 → 0.09 s, 206 MB → 197 MB | 0.54 → 0.46 s, 796 MB → 277 MB | 2.16 → 1.90 s, 2.9 GB → 279 MB |
+| First rows after a sort, CSV | 0.33 → 0.14 s, 92 MB → 137 MB | 1.87 → 0.75 s, 92 MB → 163 MB | 6.39 → 2.40 s, 110 MB → 131 MB |
+| First rows after a sort, a folder | 0.33 → 0.15 s, 344 MB → 68 MB | 1.79 → 0.74 s, 1.6 GB → 162 MB | 5.98 → 2.31 s, 6.3 GB → 516 MB |
+| First rows after a group by, Parquet | 0.14 → 0.05 s, 202 MB → 76 MB | 0.89 → 0.23 s, 838 MB → 99 MB | 3.27 → 0.90 s, 3.0 GB → 99 MB |
+| First rows after a group by, CSV | 0.23 → 0.17 s, 235 MB → 151 MB | 1.33 → 0.78 s, 1.2 GB → 131 MB | 5.43 → 2.88 s, 3.6 GB → 163 MB |
+| First rows without duplicates | 0.23 → 0.20 s, 228 MB → 229 MB | 0.80 → 0.65 s, 836 MB → 267 MB | 2.83 → 2.22 s, 3.0 GB → 327 MB |
+| First rows after a merge | 0.04 → 0.04 s, 40 MB → 41 MB | 0.13 → 0.13 s, 138 MB → 149 MB | 0.58 → 0.53 s, 460 MB → 445 MB |
+
+| Query, one thread | 1 M rows | 5 M rows | 20 M rows |
+|---|---:|---:|---:|
+| The files of a folder (100), put together and typed | 0.87 → 0.69 s, 354 MB → 19 MB | 3.88 → 2.92 s, 1.6 GB → 55 MB | 16.2 → 13.1 s, 6.2 GB → 131 MB |
+| The same, a column computed | 0.99 → 0.86 s, 364 MB → 69 MB | 4.56 → 3.67 s, 1.7 GB → 55 MB | 18.8 → 15.1 s, 6.5 GB → 155 MB |
+| The same, a group by of 100,000 groups | 0.62 → 0.55 s, 354 MB → 35 MB | 2.55 → 1.78 s, 1.7 GB → 71 MB | 11.0 → 7.62 s, 6.4 GB → 115 MB |
+| A filtered CSV file and a Parquet file whose columns differ, put together | 1.16 → 1.06 s, 371 MB → 418 MB | 6.29 → 5.37 s, 1.8 GB → 905 MB | 24.8 → 20.2 s, 7.0 GB → 2.8 GB |
+| One CSV file, a column by a condition | 0.78 → 0.69 s, 270 MB → 147 MB | 4.64 → 3.74 s, 1.2 GB → 163 MB | 15.5 → 12.8 s, 4.2 GB → 191 MB |
+| One CSV file, a group by: sum, average, count, greatest | 0.41 → 0.30 s, 248 MB → 131 MB | 2.33 → 1.57 s, 1.2 GB → 133 MB | 8.99 → 6.36 s, 3.6 GB → 133 MB |
+| A Parquet file, as many groups as rows | 0.32 → 0.21 s, 204 MB → 157 MB | 1.78 → 1.25 s, 876 MB → 697 MB | 7.79 → 5.24 s, 3.5 GB → 2.2 GB |
+| A Parquet file, a sum and a distinct count for 420 groups | 0.27 → 0.22 s, 207 MB → 143 MB | 1.65 → 1.20 s, 770 MB → 305 MB | 8.04 → 4.36 s, 2.9 GB → 355 MB |
+| A Parquet file, a median for 100,000 groups | 0.41 → 0.24 s, 206 MB → 65 MB | 1.49 → 0.86 s, 774 MB → 239 MB | 6.09 → 3.20 s, 2.9 GB → 785 MB |
+| Distinct rows of two columns | 0.55 → 0.37 s, 237 MB → 117 MB | 2.19 → 1.64 s, 1.2 GB → 119 MB | 11.9 → 6.59 s, 3.6 GB → 119 MB |
+| Merge with a table of 100,000 rows, two columns expanded | 1.14 → 0.83 s, 308 MB → 197 MB | 5.31 → 4.03 s, 1.2 GB → 195 MB | 22.7 → 17.8 s, 4.4 GB → 207 MB |
+| Merge with a table of a quarter of the rows, inner | 0.33 → 0.30 s, 213 MB → 218 MB | 1.58 → 1.44 s, 809 MB → 347 MB | 7.42 → 6.91 s, 3.0 GB → 576 MB |
+| A table of 1,000 rows merged with the large one | 0.30 → 0.23 s, 256 MB → 107 MB | 1.60 → 0.93 s, 1.2 GB → 131 MB | 7.52 → 4.51 s, 3.7 GB → 131 MB |
+| Merge, full outer | 0.64 → 0.60 s, 355 MB → 310 MB | 3.38 → 3.04 s, 1.5 GB → 439 MB | 16.7 → 14.2 s, 5.4 GB → 639 MB |
+| Merge, the rows without a match | 0.55 → 0.48 s, 265 MB → 314 MB | 2.52 → 2.46 s, 1.0 GB → 412 MB | 12.9 → 11.0 s, 3.9 GB → 589 MB |
+| Merge, then a group by | 0.62 → 0.37 s, 248 MB → 99 MB | 3.04 → 1.70 s, 1.2 GB → 99 MB | 18.4 → 8.29 s, 3.7 GB → 99 MB |
+| First rows after a sort, Parquet | 0.18 → 0.18 s, 198 MB → 199 MB | 0.90 → 0.81 s, 770 MB → 251 MB | 5.08 → 3.43 s, 2.8 GB → 255 MB |
+| First rows after a sort, CSV | 0.45 → 0.25 s, 92 MB → 99 MB | 2.00 → 0.98 s, 106 MB → 131 MB | 8.92 → 5.03 s, 106 MB → 131 MB |
+| First rows after a sort, a folder | 0.50 → 0.44 s, 342 MB → 67 MB | 2.06 → 1.31 s, 1.6 GB → 35 MB | 8.68 → 5.59 s, 6.2 GB → 103 MB |
+| First rows after a group by, Parquet | 0.28 → 0.12 s, 197 MB → 77 MB | 1.13 → 0.51 s, 732 MB → 131 MB | 5.35 → 2.06 s, 2.9 GB → 133 MB |
+| First rows after a group by, CSV | 0.42 → 0.29 s, 246 MB → 101 MB | 2.05 → 1.43 s, 1.2 GB → 99 MB | 8.12 → 6.16 s, 3.7 GB → 123 MB |
+| First rows without duplicates | 0.35 → 0.30 s, 202 MB → 205 MB | 1.18 → 0.95 s, 734 MB → 246 MB | 4.87 → 3.65 s, 2.9 GB → 260 MB |
+| First rows after a merge | 0.05 → 0.04 s, 34 MB → 35 MB | 0.20 → 0.16 s, 138 MB → 151 MB | 0.87 → 0.66 s, 444 MB → 441 MB |
+
+Every result has the same checksum before and after at 1 and 5 million rows (`sum`). Differences under a tenth say little here: a full outer merge at 20 M rows, 7 % slower in one run, takes as long as before over three, and so does an inner merge at 1 M rows (5 % in one series, 1 % in three more). No query is slower by 5 %.
+What does not gain is held as before: two queries put together whose columns have other types in each keep their values until the types are known, and a group for each row is as large as the table.
+
+Custom columns that go through a list or a table for each row (G1044, `m_rows_bench`; rates of 200 rows, four to six keywords), the same machine, one run at each size:
+
+| Step | 1 M rows, 4 threads | 1 M rows, 1 thread | 5 M rows, 4 threads | 5 M rows, 1 thread |
+|---|---:|---:|---:|---:|
+| Keywords: `List.AnyTrue(List.Transform(Words, each Text.Contains(r[Note], _)))` | 1.64 → 0.13 s | 3.99 → 0.40 s | 5.23 → 0.68 s | 24.7 → 2.97 s |
+| Rows that hold one of the keywords, a filter | 1.39 → 0.12 s | 4.37 → 0.35 s | 6.55 → 0.47 s | 23.2 → 1.92 s |
+| The first keyword found | 1.38 → 0.14 s | 4.17 → 0.42 s | 5.46 → 0.69 s | 24.0 → 2.17 s |
+| `List.MatchesAny` | 1.16 → 0.09 s | 3.44 → 0.35 s | 5.07 → 0.44 s | 20.0 → 2.17 s |
+| The pieces of a text in proper case | 0.47 → 0.24 s | 1.26 → 0.72 s | 2.09 → 1.25 s | 6.27 → 4.14 s |
+| The last rate before a day: `each [From] <= r[Day]` | 3.64 → 1.1 s | 12.6 → 2.57 s | 17.1 → 5.42 s | 65.0 → 11.6 s |
+| Rates between two dates, added up | 4.58 → 0.83 s | 16.0 → 2.63 s | 20.8 → 4.61 s | 84.5 → 14.0 s |
+| Rates of a code before a day, added up | 0.93 → 0.29 s | 2.76 → 0.95 s | 4.72 → 1.22 s | 14.1 → 4.68 s |
+
+### The two sections above, beside 0.16.1 (2026-12-30)
+
+The code of 0.16.1 and the same with G1044 and G1074 joined, the same two examples, a process a query, the trees in turn, on another shared cloud machine of 4 cores and 16 GB (Linux, a release build). 1 M rows: two turns of
+the median of 5 runs, averaged; 5 M: two turns of 3; 20 M: one run of the eight queries asked. The "before" of the folder's lines is higher than above, where it already had the row functions of G1044. Out of memory: ended by the system at 13.9 GB.
+
+| Query | 1 M rows | 5 M rows | 20 M rows |
+|---|---:|---:|---:|
+| The files of a folder (100), put together and typed | 1.07 → 0.32 s, 1.0 GB → 93 MB | 6.04 → 1.29 s, 5.0 GB → 165 MB | out of memory → 6.43 s, 515 MB |
+| The same, a column computed | 1.10 → 0.32 s, 1.0 GB → 93 MB | 6.31 → 1.47 s, 5.1 GB → 197 MB | — |
+| The same, a group by of 100,000 groups | 0.96 → 0.20 s, 1.0 GB → 85 MB | 5.35 → 0.71 s, 5.1 GB → 161 MB | out of memory → 3.36 s, 515 MB |
+| A filtered CSV file and a Parquet file whose columns differ, put together | 0.50 → 0.48 s, 459 MB → 490 MB | 2.64 → 2.52 s, 1.8 GB → 961 MB | — |
+| One CSV file, a column by a condition | 0.35 → 0.32 s, 324 MB → 199 MB | 1.88 → 1.60 s, 1.3 GB → 233 MB | 9.56 → 7.33 s, 5.2 GB → 258 MB |
+| One CSV file, a group by: sum, average, count, greatest | 0.25 → 0.17 s, 248 MB → 157 MB | 1.47 → 0.83 s, 1.2 GB → 159 MB | 5.99 → 3.36 s, 3.6 GB → 162 MB |
+| A Parquet file, as many groups as rows | 0.17 → 0.13 s, 215 MB → 183 MB | 1.06 → 0.87 s, 958 MB → 875 MB | — |
+| A Parquet file, a sum and a distinct count for 420 groups | 0.13 → 0.12 s, 206 MB → 169 MB | 0.80 → 0.62 s, 840 MB → 283 MB | — |
+| A Parquet file, a median for 100,000 groups | 0.18 → 0.12 s, 205 MB → 67 MB | 0.96 → 0.57 s, 856 MB → 287 MB | — |
+| Distinct rows of two columns | 0.26 → 0.22 s, 256 MB → 153 MB | 1.78 → 1.21 s, 1.2 GB → 162 MB | — |
+| Merge with a table of 100,000 rows, two columns expanded | 0.46 → 0.42 s, 386 MB → 227 MB | 2.33 → 2.15 s, 1.5 GB → 281 MB | 8.98 → 8.88 s, 5.7 GB → 258 MB |
+| Merge with a table of a quarter of the rows, inner | 0.15 → 0.16 s, 219 MB → 227 MB | 0.90 → 0.88 s, 981 MB → 401 MB | — |
+| A table of 1,000 rows merged with the large one | 0.19 → 0.14 s, 254 MB → 137 MB | 1.32 → 0.67 s, 1.2 GB → 163 MB | — |
+| Merge, full outer | 0.32 → 0.33 s, 425 MB → 381 MB | 1.62 → 1.59 s, 1.6 GB → 521 MB | 7.16 → 6.55 s, 6.7 GB → 746 MB |
+| Merge, the rows without a match | 0.31 → 0.28 s, 307 MB → 383 MB | 1.32 → 1.35 s, 1.3 GB → 459 MB | 5.72 → 5.54 s, 4.7 GB → 639 MB |
+| Merge, then a group by | 0.35 → 0.24 s, 250 MB → 149 MB | 1.75 → 0.96 s, 1.2 GB → 162 MB | — |
+| First rows after a sort, Parquet | 0.10 → 0.09 s, 202 MB → 207 MB | 0.48 → 0.47 s, 832 MB → 273 MB | — |
+| First rows after a sort, CSV | 0.33 → 0.16 s, 106 MB → 140 MB | 1.74 → 0.76 s, 118 MB → 164 MB | — |
+| First rows after a sort, a folder | 0.94 → 0.17 s, 1.0 GB → 67 MB | 6.08 → 0.71 s, 5.0 GB → 163 MB | out of memory → 2.34 s, 421 MB |
+| First rows after a group by, Parquet | 0.15 → 0.06 s, 212 MB → 77 MB | 0.83 → 0.23 s, 860 MB → 99 MB | — |
+| First rows after a group by, CSV | 0.25 → 0.19 s, 246 MB → 130 MB | 1.48 → 0.79 s, 1.2 GB → 152 MB | — |
+| First rows without duplicates | 0.22 → 0.20 s, 246 MB → 243 MB | 0.74 → 0.64 s, 836 MB → 293 MB | — |
+| First rows after a merge | 0.04 → 0.03 s, 38 MB → 41 MB | 0.13 → 0.12 s, 146 MB → 160 MB | — |
+
+Two queries put together (`append`) are 5 % slower at 1 M rows (0.51 → 0.53 s, medians of 6 turns of 9 runs) and 5 % faster at 5 M; the inner and full merges, measured again the same way, take as long as before.
+With one thread, 5 M rows, one run: the folder 7.77 → 3.63 s and 5.0 GB → 35 MB, a group by 2.84 → 1.96 s, a merge with 100,000 rows 8.09 → 5.21 s, a full outer merge 3.94 → 3.44 s, two queries put together 5.94 → 5.29 s.
+The 23 results have the same checksum on both trees at 1 and at 5 million rows.
+
+| Custom columns, 1 M rows, one run | 0.16.1 | Joined |
+|---|---:|---:|
+| `Rates{[Code = [Code]]}[Rate]` | 2.48 s, 0 MB | 0.35 s, 11 MB |
+| Rows of a table of 200 by a code | stopped at 20 s | 0.75 s, 12 MB |
+| A row between two dates | stopped at 20 s | 1.11 s, 13 MB |
+| Keywords by `List.AnyTrue` | 0.97 s, 9 MB | 0.09 s, 22 MB |
+| `List.MatchesAny` | 1.06 s, 13 MB | 0.09 s, 15 MB |
+| The pieces of a text in proper case | 0.59 s, 39 MB | 0.19 s, 38 MB |
+| After a merge, `[C]{0}?[Name]?` | 1.42 s, 26 MB | 0.30 s, 42 MB |
+| Combine files: eight files | 1.41 s, 859 MB | 0.26 s, 247 MB |
+| Replace values by functions of the row | 1.83 s, 640 MB | 0.10 s, 50 MB |
+| Split column by a function | 1.90 s, 819 MB | 0.17 s, 41 MB |
+| A record of three fields a row, then expanded | 1.24 s, 611 MB | 0.10 s, 73 MB |
+| A running total by `List.Generate` | stopped at 20 s | 1.40 s, 152 MB |
+
 ## Models of many objects (2026-12-24)
 
 Many tables, measures and visuals, no rows (G540). `wide_bench` runs the everyday acts one by one and

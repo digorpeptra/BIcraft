@@ -78,7 +78,7 @@ fn listed_once(col: ColId, order: &Arc<Vec<u32>>, places: impl Iterator<Item = V
     Listed::new(col, Arc::clone(order), one_after_another(places.map(runs)))
 }
 
-fn one_after_another(each: impl Iterator<Item = Vec<(u32, u32)>>) -> Runs {
+pub(super) fn one_after_another(each: impl Iterator<Item = Vec<(u32, u32)>>) -> Runs {
     let (mut first, mut runs) = (vec![0], Vec::new());
     for r in each {
         runs.extend(r);
@@ -338,7 +338,6 @@ impl Run<'_, '_, '_> {
             // the value there was, where the list has it
             let to = self.map(f, &b.at)?;
             let was = self.moved(&b.codes, &to)?;
-            let (_, places) = self.ordered(new.col)?;
             let had = b.none.clone();
             let same = match &b.cols {
                 None => new.cols.len() == 1 && new.cols.contains(&new.col),
@@ -350,7 +349,7 @@ impl Run<'_, '_, '_> {
             };
             let from = Origin::met(b.from.clone(), new.from);
             let (of, kept) = (Arc::clone(&new.of), new.lists.as_ref());
-            let held = |i: usize| kept.holds(of.get(i).copied(), was.get(i).copied(), &places);
+            let held = |i: usize| kept.holds(of.get(i).copied(), was.get(i).copied());
             let none = pool::table(f.n, |i| {
                 !held(i) || had.as_ref().is_some_and(|b| b.get(place(&to, i)) == Some(&true))
             });

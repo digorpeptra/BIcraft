@@ -35,12 +35,16 @@ pub const VISUAL: &[&str] = &[
     "textbox.set",
     crate::icon_gallery::SET,
     "visual.set_action",
+    "visual.add_event",
+    "visual.set_events",
     "visual.cut",
     "visual.copy",
     "visual.paste",
     "visual.duplicate",
     "visual.remove",
+    crate::heat_grid_ui::COMMAND,
     "visual.set_sort",
+    crate::fields_dialog::REPLACE,
     "visual.calculation.add",
     "visual.rename_group",
     "view.keep_drill",
@@ -278,6 +282,8 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
                 .is_some_and(|v| app.cmd.point.as_ref().is_some_and(|p| is_anomaly(v, p)))
         });
         let icon = icon_selected(app);
+        let events = app.cmd.visual.as_ref().is_some_and(|s| events_on(app, &s.visual));
+        let grid = crate::heat_grid_ui::selection_fits(app);
         let paused = crate::optimize_ui::paused(app);
         let ids: Vec<&'static str> = ids
             .iter()
@@ -287,7 +293,10 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
             .filter(|id| *id != "textbox.set" || textbox)
             .filter(|id| *id != "visual.set_action" || action)
             .filter(|id| *id != crate::icon_gallery::SET || icon)
+            .filter(|id| !EVENTS.contains(id) || events)
             .filter(|id| *id != "visual.expand" || matrix)
+            // a heat grid from a visual of two columns and a value
+            .filter(|id| *id != crate::heat_grid_ui::COMMAND || grid)
             // Analyze only on a data point
             .filter(|id| *id != "visual.analyze" || point)
             .filter(|id| *id != "visual.add_analysis" || point)
@@ -397,9 +406,44 @@ fn run_items_at(app: &mut App, ui: &mut Ui, ids: &[&'static str]) {
         } else {
             None
         };
-        let p = ribbon::prefill(app, c, None);
+        let mut p = ribbon::prefill(app, c, None);
+        if id == ADD_EVENT
+            && let Some(date) = event_date(app)
+        {
+            p["date"] = Value::String(date);
+        }
         ribbon::invoke(app, id, p);
     }
+}
+
+/// The items that put events over a curve: on a BIcraft Line / Area+ only.
+const EVENTS: &[&str] = &[ADD_EVENT, "visual.set_events"];
+const ADD_EVENT: &str = "visual.add_event";
+
+/// Whether visual `visual` of the page shown shows events over its curve.
+fn events_on(app: &App, visual: &str) -> bool {
+    let page = app.page_names().get(app.active_page()).map(|p| p.0.clone());
+    page.and_then(|p| crate::rich::snap_visual(app, &p, visual))
+        .and_then(|v| v.pointer("/chart_pack/kind")?.as_str())
+        == Some("linearea")
+}
+
+/// The date of the curve's point nearest the place right-clicked, for the event added there; `None`
+/// on an axis that holds no dates.
+fn event_date(app: &App) -> Option<String> {
+    let at = app.canvas.menu_at?;
+    let (_, Ok(img)) = app.shown.as_ref()? else {
+        return None;
+    };
+    let hit = crate::data_tip::read(img, at)?.hit?;
+    let action = hit.action_for(false)?;
+    let cells = action.get("point")?.as_array()?;
+    cells
+        .iter()
+        .filter_map(|c| c.get("v")?.as_str())
+        .find(|t| bicraft_render::spec::parse_iso(t).is_some())
+        .and_then(|t| t.get(..10))
+        .map(str::to_string)
 }
 
 /// The visual's menu of the header's More options: Show as a table and Sort axis, then its
@@ -431,12 +475,16 @@ fn visual_menu(app: &mut App, ui: &mut Ui, visual: &str) {
     let paused = crate::optimize_ui::paused(app);
     let action = action_on(app, visual);
     let icon = icon_selected(app);
+    let events = events_on(app, visual);
+    let grid = crate::heat_grid_ui::selection_fits(app);
     let ids: Vec<&'static str> = VISUAL
         .iter()
         .copied()
         .filter(|id| *id != crate::optimize_ui::REFRESH_ONE || paused)
         .filter(|id| *id != "visual.set_action" || action)
         .filter(|id| *id != crate::icon_gallery::SET || icon)
+        .filter(|id| !EVENTS.contains(id) || events)
+        .filter(|id| *id != crate::heat_grid_ui::COMMAND || grid)
         // Include and Exclude act on a data point: its own right click
         .filter(|id| !POINT_FILTERS.contains(id))
         .collect();

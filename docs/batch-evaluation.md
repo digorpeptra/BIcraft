@@ -216,6 +216,30 @@ context around `CALCULATE`, never among the rows another filter, or a `FILTER` i
 are given to `CALCULATE`, counted or iterated over, held by a variable, or kept by several `FILTER`s: a condition that no cell changes is a filter by value or, where it reads several columns, a mask the store judges whole on its vectors; a column compared with a value of the
 cell stays such a comparison, which one pass over the rows, or the lists of a column of few values, answers (`preview_eval_batch_places.rs`: the values after `w` are a run of places in the order of the column, so one scan by that column answers every cell).
 
+### Rows between two limits
+
+What a member asks of the others is often a stretch of them: the five before it, those up to it, those that sold more. `FILTER(ALL(T[k]), T[k] >= c - 5 && T[k] < c)` is one, as are `[Net] >= m`, `TOPN(5, …)` of either by the same number, and a `WINDOW` over
+one relation (`preview_eval_batch_between.rs`, 2026-12-29, [G1094](gaps-open.md#g1094-what-each-of-a-million-members-asks-of-the-others-2026-12-29)). No pair of a row and a cell is written:
+
+1. the number compared is computed once for each row of the table, whose rows are sorted by it, within the values they must equal (`T[g] = g`);
+2. each row of the frame finds its two places by two searches: what it keeps is a **run** of that order. `TOPN` cuts the run, ties included; a window is one already;
+3. what reads the run is chosen by who asks. A filter of `CALCULATE` is a list of values whose runs are those ([Lists of values](#lists-of-values)): a difference of two running totals where sums are exact, a tree of the best of two for a least or a greatest.
+   An iterator folds its value by blocks of 16 places put together two by two, and each run is some twenty of these. Anything else has the rows written out, those kept alone.
+
+| Condition | Because |
+|---|---|
+| One side of each comparison reads the row and nothing that tells the cells apart, the other nothing of the row; all compare the same number | the order is one for all the cells |
+| Numbers, dates and blanks (as zeros), none of them NaN | as a comparison takes them |
+| `TOPN` by the same number, which has no blank | a blank is before zero there |
+| A value, or a row of a table that leads to no other, once in the order | a list has each value once |
+
+A condition of another kind after the limits (`T[k] <> c`) is judged on the rows written out; one before them leaves the question as it was, since its errors are those of every row.
+
+**A row around that filters nothing.** In `RANKX(ALL(T[k]), [M])` in the rows of `T[k]`, the filter of the outer row is replaced by that of the inner one, and that of a row around `CALCULATE([M], FILTER(…))` by the argument on the same columns. Such a row is left out of what the expression depends on
+(`Run::left_as_filters`): the values ranked are computed once, not once for each row that asks. So is a filter around that the arguments, or the row of a table, replace: `CALCULATE([M], FILTER(ALL(Facts), [M] > 1))` in each cell of a dimension is one value. Rows of a table lead to others by relationships that `USERELATIONSHIP` may change: where the question has one, only a row of the same table replaces another.
+
+**A filter on columns of several tables that is one for every cell** is held as numbers of combinations. Where its columns have more combinations than 64 bits number (the rows of `NATURALINNERJOIN`), it is folded over its rows instead, from a scan by its columns, as one that differs by cell is.
+
 ### Expressions of rows, and numbers
 
 - **An expression that reads its row alone is asked of the store whole** (`preview_eval_batch_expressions.rs`): `SUMX(Sales, Sales[Qty] * RELATED(Prod[Price]))` is one scan, from the columns to the sums of every cell, and no array as long as the table is made between them. Its own variables and the unit of `DATEDIFF` are
@@ -870,6 +894,19 @@ The release build, in strict turns with the plan before (`claude/engine-join` at
 - Whole numbers whose total passes 2^53, a text made by one table function and read by another, texts of columns made in memory, `WEEKNUM`: the operators of before.
 - Only `GROUPBY` and iterators over rows take it: a measure's grouped scan (`SUMMARIZECOLUMNS` by a stored column) is the store's, and the scans of a frame's measures are still one each.
 - Windows, macOS and the browser were not run.
+
+### Keys made in the question
+
+**What it is (2026-12-29, [G1124](gaps-open.md#g1124-a-key-that-the-question-itself-computes-what-is-left-2026-12-29)).** `DEFINE COLUMN 'Sales'[Band] = SWITCH(TRUE(), 'Sales'[Amount] < 100, "low", …)` gives a table a column that no load numbered. It was computed for each value, written as texts, hashed, looked up and
+numbered again, three passes over the rows on one thread. It is told now as `GROUPBY` tells its groups (`preview_eval_batch_defined.rs`): the number of each row's value, made on every thread, and each different value once.
+
+- **By the column it reads.** An expression of one column is known by the values of that column: through a part of them (the month of a date, the first letters of a text), each value where there are few, else the small numbers of [One pass](#one-pass). One of several columns, few itself, is numbered in the rows. A sample says first whether the values
+  are few: a million texts nearly all different are numbered as they are made, and kept so when the rows meet them in that order: nothing is hashed a second time.
+- **Bands** (`preview_eval_batch_bands.rs`). An expression that only compares a column of numbers with constants, or asks whether it is blank, has one value between two of these constants, whatever `IF`, `SWITCH`, `AND` or `NOT` make of the comparisons. The first number of each band is found by halves with the comparison DAX itself makes, so an amount beside
+  a decimal number stays right to its last ten-thousandth; the expression is computed for one number of each band and for the blank, by the functions it always had; and a number's band is a few comparisons of plain numbers, by vectors.
+- **Steps.** `INT(DIVIDE([x], k))`, an `INT` of the column plus, minus, times or over a constant, and a limit on such a sum or quotient only rise or only fall: where each step begins is found by halves too, up to 256 steps, and no row is divided. Rounding keeps the order, so the numbers on each side of a step are those the function itself says.
+- **What does not follow** goes as before: a number that is none (`NaN`), an error in any value, `==` where several numbers are equal by `<`, more than 32 constants.
+- **Who reads them**: columns of a query; `GROUPBY`, `DISTINCT` and `SUMMARIZE` over `ADDCOLUMNS` or `SELECTCOLUMNS`; a calculated column that the data does not hold, computed when a question first reads it, under a role too.
 
 ### Columns in parts
 
