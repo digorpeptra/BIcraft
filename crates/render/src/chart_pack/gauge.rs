@@ -1212,7 +1212,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
 /// What each hit selects and shows, as `gauge_visual.ts` `point` does: the value, its target
 /// and a sparkline point their row (the latest for the value).
 pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
-    let lang = visual_words::lang_of(&ctx.ui_lang);
+    let lang = visual_words::lang_of(&ctx.own_lang);
     let vc = role_col(ds, "value");
     let field_f = |c: Option<usize>| {
         c.and_then(|c| ds.cols.get(c))

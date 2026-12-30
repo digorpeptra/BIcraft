@@ -360,8 +360,8 @@ pub fn give_back_memory() {
 }
 
 pub use call_scope::{
-    AuthorScope, CancelScope, ServedRoles, ServedScope, author, cancel_with, served_now, served_roles,
-    stop_with,
+    AuthorScope, CancelScope, LanguageScope, ServedRoles, ServedScope, author, cancel_with, reader_language,
+    served_now, served_roles, stop_with,
 };
 pub use clickhouse::ClickHouseCredentials;
 pub use clock::{
@@ -1138,7 +1138,7 @@ impl std::fmt::Debug for Loading {
     }
 }
 
-/// What a save of a `.pbix` or its refresh does now, table after table ([`Session::set_writing`]). Several
+/// What a save, a refresh or an export of pages does now, table after table ([`Session::set_writing`]). Several
 /// tables may be loaded at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Writing<'a> {
@@ -1148,9 +1148,22 @@ pub enum Writing<'a> {
     Table(&'a str, usize),
     /// Every table is: the file is put together.
     File,
+    /// So many pages are drawn, of so many.
+    Drawing(usize, usize),
 }
 
-/// Who is told what a save or a refresh does ([`Session::set_writing`]).
+impl std::fmt::Display for Writing<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Writing::Loading(table) => write!(f, "loading `{table}`"),
+            Writing::Table(table, rows) => write!(f, "writing `{table}`, rows: {rows}"),
+            Writing::File => f.write_str("putting the file together"),
+            Writing::Drawing(done, of) => write!(f, "drawing the pages, {done} of {of}"),
+        }
+    }
+}
+
+/// Who is told what a long command does ([`Session::set_writing`]).
 #[derive(Clone)]
 pub(crate) struct Teller(Arc<dyn Fn(Writing<'_>) + Send + Sync>);
 
@@ -1167,20 +1180,22 @@ impl std::fmt::Debug for Teller {
 }
 
 /// The error text of a DAX evaluation stopped by [`Session::set_cancel`]'s flag.
-pub const CANCELLED: &str = "cancelled by the client";
+pub const CANCELLED: &str = bicraft_env::deadline::CANCELLED;
 
 impl Session {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Sets (or clears) the flag another thread raises to stop the running command. The DAX
-    /// evaluator checks it where it checks its time budget (`dax.evaluate` then fails with
-    /// [`CANCELLED`]), and so does the M evaluator of `query.preview` and `query.profile`;
-    /// other commands run to completion. The MCP HTTP transport raises it when
+    /// Sets (or clears) the flag another thread raises to stop the running command, which then fails with
+    /// [`CANCELLED`] in its text and leaves the files and the session as they were. Every command looks at
+    /// it where it looks at the time a server gives it (`bicraft_env::deadline`); one whose file is in its place, or
+    /// that ends before it looks again, is done and says so. The MCP HTTP transport raises it when
     /// the client closes the request's response stream.
-    pub fn set_cancel(&mut self, flag: Option<Arc<AtomicBool>>) {
-        self.cancel = flag;
+    /// The MCP stdio transport raises it for `notifications/cancelled`. A batch also stops between two of
+    /// its steps. Gives the flag there was.
+    pub fn set_cancel(&mut self, flag: Option<Arc<AtomicBool>>) -> Option<Arc<AtomicBool>> {
+        std::mem::replace(&mut self.cancel, flag)
     }
 
     /// `told` gets a table's name just before a visual's query loads its rows from their source
@@ -1190,10 +1205,17 @@ impl Session {
         self.loading = Some(Loading(Box::new(told)));
     }
 
-    /// `told` gets what a save of a `.pbix` or its refresh does, as it begins it, so that a front end says how far a
+    /// `told` gets what a save, a refresh or an export of pages does, as it begins it, so that a front end says how far a
     /// long one is. Called from the threads that load the tables.
     pub fn set_writing(&mut self, told: impl Fn(Writing<'_>) + Send + Sync + 'static) {
         self.writing = Some(Teller(Arc::new(told)));
+    }
+
+    /// Tells what a long command does ([`Session::set_writing`]).
+    pub(crate) fn tell_writing(&self, now: Writing<'_>) {
+        if let Some(told) = &self.writing {
+            told.tell(now);
+        }
     }
 
     /// The rows of `table` are about to be loaded ([`Session::set_loading`]).
@@ -1224,13 +1246,16 @@ impl Session {
             .collect()
     }
 
-    /// Whether the cancel flag ([`Session::set_cancel`]) is raised.
+    /// Whether the cancel flag ([`Session::set_cancel`]) is raised, the call's own, or its time is over;
+    /// never once the command is past what can be cancelled ([`bicraft_env::deadline::placed`]).
     pub fn is_cancelled(&self) -> bool {
-        self.cancel
-            .as_ref()
-            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-            || call_scope::cancelled()
-            || self.dax_cancelled()
+        !bicraft_env::deadline::is_placed()
+            && (self
+                .cancel
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                || call_scope::cancelled()
+                || self.dax_cancelled())
     }
 
     /// The last command run on this session, shared runs ([`Session::execute_shared`])

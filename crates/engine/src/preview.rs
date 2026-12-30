@@ -334,6 +334,8 @@ pub struct PreviewCache {
     refresh: AtomicBool,
     /// Which visuals read the time of day, at the revision given ([`moment::Moments::of`]).
     moments: Mutex<Option<(u64, Arc<moment::Moments>)>>,
+    /// Whether some value depends on the reader's language, at the revision given ([`moment::by_language`]).
+    by_language: Mutex<Option<(u64, bool)>>,
     /// One more than the last revision at which something computed in the session read the time of day ([`moment::ReadClock`]).
     of_a_moment: std::sync::atomic::AtomicU64,
     /// A visual's own Refresh (`visual.refresh`, `optimize.rs`): the next snapshot evaluates
@@ -2564,9 +2566,9 @@ pub(crate) fn report_data(
     let now = limits.now;
     let clock = clock_key(s, limits);
     let moments = moment::Moments::of(s);
-    // what each visual showed last time, and what it shows now (the main call only; never
-    // under a server's model roles: that memory is shared by every caller of the session)
-    let remember = pause.main && crate::call_scope::served_now().is_none();
+    // what each visual showed last time, and what it shows now (the main call only):
+    // that memory is shared by every caller of the session
+    let remember = pause.main && remembers(s);
     let mut last = if remember {
         std::mem::take(&mut *s.preview.shown())
     } else {
@@ -3479,10 +3481,32 @@ pub(crate) fn grouped_rows(
     }
 }
 
+/// Whether what the visuals show now may be shown to the session's other callers later: never what a
+/// server's model roles keep, nor values that read the language of one of its readers.
+fn remembers(s: &Session) -> bool {
+    crate::call_scope::served_now().is_none()
+        && !(crate::call_scope::has_reader_language() && moment::by_language(s))
+}
+
 /// What cached results depend on besides the data and the visual, unless it reads the time of day
-/// ([`moment`]): the reader's language, and in the clock the day, here and at UTC (`UTCTODAY()` changes with its own midnight), or the exact `as_of`
+/// ([`moment`]): the reader's language when a value may read it, and in the clock the day, here and at UTC (`UTCTODAY()` changes with its own midnight), or the exact `as_of`
 /// when one is set (at midnight it is not the day either), and the time from UTC (`UTCNOW()`).
 fn clock_key(s: &Session, limits: &PreviewLimits) -> u64 {
+    // (`USERCULTURE()`)
+    let language = moment::by_language(s).then(|| (s.display_culture_now(), s.ui_language_now()));
+    let (culture, tag) = match &language {
+        Some((c, l)) => (c.as_deref().unwrap_or_default(), l.tag()),
+        None => ("", ""),
+    };
+    hash_of(&[
+        &every_readers_clock(s, limits).to_le_bytes(),
+        culture.as_bytes(),
+        tag.as_bytes(),
+    ])
+}
+
+/// [`clock_key`] of what is the same for the readers of every language.
+fn every_readers_clock(s: &Session, limits: &PreviewLimits) -> u64 {
     let set = s.as_of_now().is_some();
     let now = if set { limits.now } else { limits.now.floor() };
     hash_of(&[
@@ -3490,9 +3514,6 @@ fn clock_key(s: &Session, limits: &PreviewLimits) -> u64 {
         &now.to_bits().to_le_bytes(),
         &(limits.now - limits.utc_offset).floor().to_bits().to_le_bytes(),
         &limits.utc_offset.to_bits().to_le_bytes(),
-        // (`USERCULTURE()`)
-        s.display_culture_now().unwrap_or_default().as_bytes(),
-        s.ui_language_now().tag().as_bytes(),
     ])
 }
 
@@ -3514,9 +3535,8 @@ pub(crate) fn report_bound(
     let until = start.checked_add(limits.budget).unwrap_or(start);
     let mut out = HashMap::new();
     let mut st = answers::Asker::new(s);
-    // the values last shown are shared by every caller of the session: never under a server's
-    // model roles
-    let remember = crate::call_scope::served_now().is_none();
+    // the values last shown are shared by every caller of the session
+    let remember = remembers(s);
     let mut last = if remember {
         std::mem::take(&mut *s.preview.shown_bound())
     } else {
@@ -8723,8 +8743,15 @@ impl Eval<'_, '_> {
                 continue;
             };
             let texts = |o: &Operand| match o {
-                Operand::Col { table, .. } => general::column_texts(self.ctx.model, table),
-                _ => None,
+                // (a list of DAX: constants, not members)
+                Operand::Col { table, .. } => {
+                    let of = general::column_texts(self.ctx.model, table);
+                    general::Matched {
+                        listed: of,
+                        compared: of,
+                    }
+                }
+                _ => general::Matched::default(),
             };
             let Some(cc) = general::CCond::compile(&cond, &|_o: &Operand| Some(0), &texts, lang) else {
                 return unsupported("a filter bicraft does not compile");
@@ -10980,7 +11007,7 @@ fn keep_rows(
     let all: Vec<&FieldRef> = v.fields.iter().map(|b| &b.field).chain(extra).collect();
     for c in conditions {
         let at = |o: &Operand| all.iter().position(|x| same_field(x, &operand_field(o)));
-        match general::CCond::compile(c, &at, &|_| None, ctx.text_order()) {
+        match general::CCond::compile(c, &at, &|_| general::Matched::default(), ctx.text_order()) {
             Some(cc) => grid
                 .rows
                 .retain(|r| cc.holds(&r.iter().map(general::out_v).collect::<Vec<_>>())),
@@ -11030,7 +11057,13 @@ fn finish_data(
     if made.is_none() {
         let whole = axis_order::sort(ctx, v, &mut grid, &plan.items);
         if !matches!(whole, Ok(true)) {
-            Sorter::new(ctx, v, &grid.is_group, &grid.groups).sort(&mut grid.rows);
+            let stop = ctx.s.stop_at(None);
+            let sorter = Sorter::new(ctx, v, &grid.is_group, &grid.groups);
+            if bicraft_scan::pool::stoppable(stop, || sorter.sort(&mut grid.rows)).is_err() {
+                // (its reader left: nobody is shown them, nor are they kept)
+                grid.rows.clear();
+                ctx.st.note_lack(Lacks::Order, crate::CANCELLED);
+            }
         }
         if let Err(f) = whole {
             ctx.st.note_lack(Lacks::Order, f.reason());

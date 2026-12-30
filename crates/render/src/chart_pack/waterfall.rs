@@ -936,7 +936,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
 /// What each hit selects and shows, as `waterfall_visual.ts` `point` does: a step its row (none
 /// with several measures), a subtotal, the total, the target and the variance only a tooltip.
 pub(crate) fn targets(input: &Value, out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
-    let lang = visual_words::lang_of(&ctx.ui_lang);
+    let lang = visual_words::lang_of(&ctx.own_lang);
     let names: Vec<String> = input
         .get("names")
         .and_then(Value::as_array)

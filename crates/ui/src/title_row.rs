@@ -284,10 +284,18 @@ pub fn theme_and_settings(app: &mut App, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 0.0;
         let arrow = widgets::split_arrow(ui, l.t("Theme options", "Options de thème"), ARROW_H);
         let mut picked = None;
+        let mut logo = false;
         egui::Popup::menu(&arrow).show(|ui| {
             for (b, label) in themes(l) {
                 if ui.selectable_label(now == b, label).clicked() {
                     picked = Some(b);
+                    ui.close();
+                }
+            }
+            if !app.chrome.reading() {
+                ui.separator();
+                if ui.button(l.t("Logo…", "Logo…")).clicked() {
+                    logo = true;
                     ui.close();
                 }
             }
@@ -302,6 +310,9 @@ pub fn theme_and_settings(app: &mut App, ui: &mut Ui) {
         }
         if let Some(b) = picked {
             app.set_theme(b);
+        }
+        if logo {
+            crate::options_dialog::open(app, crate::options_dialog::Page::Appearance);
         }
     });
 }

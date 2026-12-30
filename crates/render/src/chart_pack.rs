@@ -1247,7 +1247,7 @@ pub(crate) fn body(
     if !KINDS.contains(&kind) {
         return Err(format!("unknown chart pack kind `{}`", clip(kind, 40)));
     }
-    let mut input = input_of(v, ds, &ctx.ui_lang);
+    let mut input = input_of(v, ds, &ctx.own_lang);
     input["theme"] = crate::spec::theme_value(ctx);
     input["locale"] = json!(ctx.locale);
     input["first"] = json!(ctx.scrolled_to());

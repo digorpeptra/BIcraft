@@ -289,16 +289,26 @@ pub(crate) fn ensure(s: &mut Session, b: &BuiltinVisual) -> Result<bool, String>
 }
 
 /// Drops the package of every BIcraft visual the session's edited report carries but no visual
-/// uses (before a save writes it); returns their guids. A report without unsaved edits, or a
-/// legacy one, is left as it is.
-pub(crate) fn drop_unused(s: &mut Session) -> Vec<String> {
+/// uses (before a save writes it). A report without unsaved edits, or a legacy one, is left as it is.
+/// The report as it was, when any was dropped: a save that fails puts it back.
+pub(crate) fn drop_unused(s: &mut Session) -> Option<bicraft_report::Report> {
+    let unused = unused(s);
+    let before = s.report.clone().filter(|_| !unused.is_empty());
+    for guid in unused {
+        let _ = crate::custom_visuals::visual_remove_custom(s, &json!({"name": guid}));
+    }
+    before
+}
+
+/// The BIcraft visuals [`drop_unused`] drops, by their guids.
+fn unused(s: &Session) -> Vec<&'static str> {
     if !s.report_dirty || crate::convert::source_is_legacy(s) {
         return Vec::new();
     }
     let Some(r) = s.report.as_ref() else {
         return Vec::new();
     };
-    let unused: Vec<&'static str> = VISUALS
+    VISUALS
         .iter()
         .filter(|b| {
             let carried = r
@@ -312,11 +322,6 @@ pub(crate) fn drop_unused(s: &mut Session) -> Vec<String> {
             carried && crate::custom_visuals::used_by(r, b.guid).is_empty()
         })
         .map(|b| b.guid)
-        .collect();
-    unused
-        .into_iter()
-        .filter(|guid| crate::custom_visuals::visual_remove_custom(s, &json!({"name": guid})).is_ok())
-        .map(str::to_string)
         .collect()
 }
 
@@ -453,6 +458,7 @@ pub(crate) fn visual_export_bicraft_visual(_s: &mut Session, p: &Value) -> Resul
     for b in &picks {
         built.push((*b, &(b.package)(b.guid)?.0));
     }
+    let _ends = crate::server_limits::all_of_it()?;
     let mut files = Vec::with_capacity(built.len());
     for (b, bytes) in built {
         let path = target(b);

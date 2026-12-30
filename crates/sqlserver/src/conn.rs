@@ -12,7 +12,7 @@ use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteValue};
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::login::{self, ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON, ENCRYPT_REQ, Login, LoginAuth};
-use crate::packet::{self, LOGIN7, PRELOGIN, REPLY, SQL_BATCH, SSPI_MESSAGE};
+use crate::packet::{self, ATTENTION, LOGIN7, PRELOGIN, REPLY, SQL_BATCH, SSPI_MESSAGE};
 use crate::sspi::Context;
 use crate::token::{Column, ServerMessage, Token, Tokens};
 use bicraft_data::wire::{self, Timed, network};
@@ -252,6 +252,17 @@ fn host_name() -> String {
         .iter()
         .find_map(|v| std::env::var(v).ok())
         .unwrap_or_default()
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if !self.idle {
+            // the server is told that nobody waits for the batch that runs
+            bicraft_env::deadline::tell_stopped(|| {
+                let _ = packet::write_message(&mut self.stream, ATTENTION, &[], self.packet_size);
+            });
+        }
+    }
 }
 
 impl Conn {

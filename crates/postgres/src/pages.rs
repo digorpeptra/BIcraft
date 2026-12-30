@@ -156,7 +156,7 @@ pub(crate) fn read(
     let count = usize::try_from(ranges(pages)).unwrap_or(usize::MAX);
     let maker = out.maker();
     let begun = Instant::now();
-    let until = bicraft_env::deadline::until();
+    let ends = bicraft_env::deadline::here();
     let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
     let sockets: Vec<TcpStream> = conns.iter().filter_map(Conn::socket).collect();
     std::thread::scope(|scope| {
@@ -165,9 +165,9 @@ pub(crate) fn read(
         let claim = Arc::new(Mutex::new(starts));
         let mut working = false;
         for c in conns.iter_mut() {
-            let (next, stop, maker, claim) = (&next, &stop, &maker, Arc::clone(&claim));
+            let (next, stop, maker, claim, ends) = (&next, &stop, &maker, Arc::clone(&claim), &ends);
             let work = move || {
-                let _guard = bicraft_env::deadline::set(until);
+                let _ends = bicraft_env::deadline::enter(ends.clone());
                 loop {
                     // (claimed and announced together: the receivers come in the order of the ranges, near enough)
                     let (at, say) = {

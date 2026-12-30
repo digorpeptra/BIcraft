@@ -312,7 +312,7 @@ pub(crate) fn number_text(v: f64, f: &str, lang: &str) -> Option<String> {
     if bicraft_locale::vb::is_date_format(f) {
         return None;
     }
-    let loc = crate::fmt::Locale::new(lang);
+    let loc = crate::fmt::Locale::new(crate::visual_words::culture_of(lang).name);
     let f = crate::scale_commas(f);
     bicraft_locale::vb::format(bicraft_locale::vb::Value::Number(v), &f, loc.culture)
         .filter(|s| !s.is_empty())
@@ -1114,7 +1114,7 @@ pub(crate) fn body(
     let mut data = if ds.empty {
         Data::default()
     } else {
-        data_of(ds, &ctx.ui_lang)
+        data_of(ds, &ctx.own_lang)
     };
     data.locale.clone_from(&ctx.locale);
     let mut opts = bv.get("options").cloned().unwrap_or(Value::Null);

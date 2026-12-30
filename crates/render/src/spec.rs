@@ -4605,7 +4605,7 @@ pub(crate) fn spec_body(
     let mut data = if ds.empty {
         SpecData::default()
     } else {
-        data_of(ds, &ctx.ui_lang)
+        data_of(ds, &ctx.own_lang)
     };
     data.locale.clone_from(&ctx.locale);
     data.legend_first = ctx.scrolled_legend();

@@ -29,6 +29,9 @@ use super::super::making::{Making, Taken};
 use super::super::store::{CodeIndex, ColData, Kinds};
 use super::{ColId, Engine, Fail, Key, NONE, V};
 
+#[path = "preview_eval_rels_texts.rs"]
+mod texts;
+
 /// Most entries kept (an entry is a few small vectors; the bound only stops pathological growth,
 /// such as data rebuilt by every query).
 const MAX_ENTRIES: usize = 4_096;
@@ -365,6 +368,9 @@ impl RelIndexes {
 /// stores them, not case-insensitively).
 fn build(src: &ColData, dst: &ColData, keys: &bicraft_vertipaq::system::TextStorage) -> RelMap {
     if let Some(m) = build_ints(src, dst) {
+        return m;
+    }
+    if let Some(m) = texts::build(src, dst, keys) {
         return m;
     }
     let key = |v: &CellValue| Key::related(v, keys);
@@ -1024,5 +1030,55 @@ mod tests {
             assert!(got.map.iter().any(|code| *code != NONE));
             assert_eq!(build(&few, &many, &keys).map, want.map);
         }
+    }
+
+    /// Texts matched by their bytes on every thread give the map that looking each key up does, whichever column is longer: texts
+    /// spelled two ways on either side, blanks, texts that the other side has not, languages that tell a case apart or not.
+    #[test]
+    fn texts_matched_by_their_bytes_give_the_map_of_their_keys() {
+        use bicraft_vertipaq::{GrowingColumn, Rows, TextRows};
+        let column = |texts: Vec<Option<String>>| {
+            let mut rows = TextRows::with_capacity(texts.len());
+            for t in &texts {
+                match t {
+                    Some(t) => assert!(rows.push(t)),
+                    None => rows.push_blank(),
+                }
+            }
+            let mut column = GrowingColumn::default();
+            let run = &crate::pbix_struct::on_pool;
+            column.append_later(Rows::Texts(rows), run).unwrap();
+            ColData::of_loaded(column.finish(run).unwrap()).unwrap()
+        };
+        let text = |i: usize| match i % 11 {
+            0 => None,
+            1 => Some(format!("KEY of some length {}", i / 3)),
+            2 => Some(format!("é{}", i / 3)),
+            3 => Some(format!("É{}", i / 3)),
+            4 => Some(String::new()),
+            5 => Some(format!("{i}")),
+            _ => Some(format!("key of some length {}", i / 3)),
+        };
+        let many = column((0..60_000).map(text).collect());
+        let few = column((0..9_000).map(|i| text(50_000 + i * 3)).collect());
+        let mut matched = 0;
+        for keys in [
+            bicraft_vertipaq::system::TextStorage::for_culture("en-US", false),
+            bicraft_vertipaq::system::TextStorage::exact(),
+        ] {
+            let key = |v: &CellValue| Key::related(v, &keys);
+            for (src, dst) in [(&few, &many), (&many, &few)] {
+                let got = texts::build(src, dst, &keys).expect("texts in memory");
+                let want = build_by_index(src, dst, key);
+                assert_eq!((&got.map, got.unmatched), (&want.map, want.unmatched));
+                matched += got.map.iter().filter(|code| **code != NONE).count();
+            }
+        }
+        assert!(matched > 1_000, "{matched}");
+        let french = bicraft_vertipaq::system::TextStorage::for_culture("tr-TR", false);
+        assert_eq!(
+            texts::build(&few, &many, &french).is_some(),
+            french.by_bytes().is_some()
+        );
     }
 }

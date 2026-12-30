@@ -778,9 +778,9 @@ impl PgSource {
 
     /// At most `count` other connections in the shared transaction, opened at once: those the server gives.
     fn others(&self, count: usize, shared: &pages::Shared) -> Vec<Conn> {
-        let until = bicraft_env::deadline::until();
+        let ends = bicraft_env::deadline::here();
         let open = || {
-            let _guard = bicraft_env::deadline::set(until);
+            let _ends = bicraft_env::deadline::enter(ends.clone());
             let (mut c, _) = self.connection().ok()?;
             pages::join(&mut c, shared).ok()?;
             Some(c)

@@ -1241,6 +1241,7 @@ fn large_files_wait_on_the_disk_and_each_step_is_told() {
                     Writing::Loading(t) => format!("loading {t}"),
                     Writing::Table(t, rows) => format!("writing {t} {rows}"),
                     Writing::File => "file".to_string(),
+                    now @ Writing::Drawing(..) => now.to_string(),
                 });
             });
             SET_ASIDE.with(|b| b.set(0));

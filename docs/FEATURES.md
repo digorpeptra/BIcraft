@@ -355,7 +355,7 @@ readers do not take is evaluated whole in memory (G50).
   mixed values, one undo step, a Size and position card with X, Y, width, height and a
   lock-aspect toggle; the Data pane's search stays a pass per keystroke on a model of
   10,000 fields, G222), the command palette (Ctrl+Shift+P). Every engine command has its button
-  (`every_command_has_a_button`). Light, dark and high-contrast themes; seven languages, all but English
+  (`every_command_has_a_button`). Light, dark and high-contrast themes; nine styles of the logo; seven languages, all but English
   automatic translations waiting for reviewers, with one checked table of terms each
   ([translating.md](translating.md)), the engine's most met messages included (the others show in English, G678); an
   AccessKit tree with every control named, keyboard navigation to every control and visual
@@ -392,7 +392,7 @@ readers do not take is evaluated whole in memory (G50).
   tokens, framed only by the origins the operator allows, renewed inside the frame and revocable
   by an owner (both Helm charts), made, listed and revoked in the app by an owner, exporting (PDF, a visual's data) only when the token allows it, with a plain message in place of the report once access has ended
   and the report in words for screen readers, which change the page and pick a slicer's items there; a
-  signed-in reader finds the page, slicers and filters they left, with a way back to the report's own
+  signed-in reader finds the page, slicers and filters they left, with a way back to the report's own; each reader's visuals, exports and text version in the language their site, page or browser gives, or `--lang`
   ([server-mode.md](server-mode.md), [auth.md](auth.md), [embedding.md](embedding.md)). OIDC sign-in is checked against
   Keycloak and Dex on loopback ([auth.md](auth.md#checked-against-real-providers)), no cloud provider; the Kubernetes image, Helm charts and controller only in a local kind
   cluster ([kubernetes.md](kubernetes.md)): a preview, **untested** in production. What is

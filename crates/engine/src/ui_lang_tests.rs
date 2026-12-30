@@ -100,6 +100,16 @@ fn every_language_has_a_complete_table() {
                 assert!(!v.as_str().unwrap().is_empty(), "{code} {k}");
             }
         }
+        // a button, a range and a period of each language, in its own words
+        if *code != "en" {
+            for (key, english) in [
+                ("sort", "Sort"),
+                ("relative_last", "Last"),
+                ("this_weeks", "Week"),
+            ] {
+                assert!(strings[key] != english || *code == "nl", "{code} {key}");
+            }
+        }
         let by = strings["title_by"].as_str().unwrap();
         assert!(by.contains("{v}") && by.contains("{c}"), "{code}");
         // Every aggregation code the report model uses has a name.
