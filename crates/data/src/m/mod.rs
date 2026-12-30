@@ -268,13 +268,13 @@ fn chunked(
             .check_bytes(e.len(), &format!("M expression `{name}`"))?;
     }
     let opts = opts.clone();
-    let until = bicraft_env::deadline::until();
+    let ends = bicraft_env::deadline::here();
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name("bicraft-m".into())
             .stack_size(EVAL_STACK)
             .spawn_scoped(scope, move || {
-                let _until = bicraft_env::deadline::set(until);
+                let _ends = bicraft_env::deadline::enter(ends.clone());
                 if let Some(literal) = fastliteral::load(expression, &opts, packed) {
                     return literal.map(Chunked::Whole);
                 }
@@ -383,13 +383,13 @@ pub fn load_m_streamed_counting(
             .check_bytes(e.len(), &format!("M expression `{name}`"))?;
     }
     let opts = opts.clone();
-    let until = bicraft_env::deadline::until();
+    let ends = bicraft_env::deadline::here();
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
             .name("bicraft-m".into())
             .stack_size(EVAL_STACK)
             .spawn_scoped(scope, move || {
-                let _until = bicraft_env::deadline::set(until);
+                let _ends = bicraft_env::deadline::enter(ends.clone());
                 let (main, shared) = parsed(expression, &opts)?;
                 // nothing is kept: the rows are not capped
                 let mut streamed = opts.clone();
@@ -573,14 +573,14 @@ fn with_room<T: Send>(text: &str, f: impl FnOnce() -> Result<T, Error> + Send) -
 fn on_eval_thread<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    let until = bicraft_env::deadline::until();
+    let ends = bicraft_env::deadline::here();
     let failed = std::sync::Arc::new(crate::connect::FailureRelay::default());
     let relay = std::sync::Arc::clone(&failed);
     let handle = std::thread::Builder::new()
         .name("bicraft-m".into())
         .stack_size(EVAL_STACK)
         .spawn(move || {
-            let _until = bicraft_env::deadline::set(until);
+            let _ends = bicraft_env::deadline::enter(ends.clone());
             relay.within(f)
         });
     let made = match handle {

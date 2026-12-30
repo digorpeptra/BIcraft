@@ -295,6 +295,20 @@ impl Page for Tab {
         self.answer(self.next, "Input.dispatchKeyEvent").unwrap();
     }
 
+    fn click_in_frame(&mut self, x: f64, y: f64) {
+        // the page's own target gives the mouse to the frame that is under it
+        let at = self.eval(
+            "(() => { const r = document.querySelector('iframe').getBoundingClientRect(); return [r.x, r.y] })()",
+        );
+        let (x, y) = (x + at[0].as_f64().unwrap(), y + at[1].as_f64().unwrap());
+        let s = self.main.clone();
+        for (kind, held) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
+            let button = if kind == "mouseMoved" { "none" } else { "left" };
+            let p = json!({"type": kind, "x": x, "y": y, "button": button, "buttons": held, "clickCount": 1});
+            self.send(&s, "Input.dispatchMouseEvent", p);
+        }
+    }
+
     fn accessibility(&mut self) -> Vec<String> {
         let s = self.frame().expect("a frame");
         let t = self.send(&s, "Accessibility.getFullAXTree", json!({}));

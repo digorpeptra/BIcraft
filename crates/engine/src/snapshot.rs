@@ -1818,6 +1818,8 @@ fn filter_cards(cfg: Option<&Value>, hidden: Option<&Result<Hidden, String>>) ->
 /// What object-level security shows of a visual that needs a hidden object (Microsoft Learn:
 /// the message of a field that cannot be found).
 pub(crate) const CONCEALED: &str = "View as: cannot find a field this visual uses (object-level security)";
+/// How the evaluator ends the error of an object that a role hides (`preview_rls.rs`).
+pub(crate) const BY_OLS: &str = "(object-level security)";
 
 /// A [`concealed`] visual: its place and type, no field, filter, title or formatting, and the
 /// error (the roles' own reason when they cannot be applied).

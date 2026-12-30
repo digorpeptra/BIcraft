@@ -86,8 +86,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "pn
 
 [build-dependencies]
 bicraft-env.workspace = true
-# The app icon, drawn from assets/logo/bicraft-icon.svg at build time (PNG for the window, ICO
-# for the executable on Windows).
+# The app icon, drawn from assets/logo/ at build time as the ICO of the Windows executable.
 resvg = { version = "0.48", default-features = false }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
 # Embeds the icon and version information in bicraft.exe (Windows targets only).

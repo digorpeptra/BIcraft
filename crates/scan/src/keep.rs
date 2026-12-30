@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::packed::{Col, Ids, Packed, Run, SegData, Segment};
 use crate::pool;
-use crate::{Key, MORSEL, Plan};
+use crate::{Added, Key, MORSEL, Plan};
 
 /// Rows read at a time.
 const BLOCK: usize = 2048;
@@ -460,16 +460,18 @@ pub struct ByValue {
     blank: bool,
 }
 
+/// The largest number that both are multiples of; the other one when one is 0.
+fn common(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 /// The largest number that every difference between two of `values` is a multiple of (1 when there is none): amounts
 /// in cents, held in ten-thousandths, are a hundred apart.
 fn step_of(values: &[Option<i64>]) -> i64 {
     const SHARE: Seam = Seam::new("scan::keep::SHARE", 1 << 14);
-    fn common(mut a: u64, mut b: u64) -> u64 {
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        a
-    }
     let Some(first) = values.iter().flatten().next() else {
         return 1;
     };
@@ -514,28 +516,98 @@ impl ByValue {
         // (divided once for each value, not for each row)
         let of_code = |code: usize| by_code.get(code).copied().flatten().and_then(place).unwrap_or(0);
         let ids = pool::table(by_code.len(), of_code);
-        let rows = col.len();
-        let id = |code: u32| ids.get(code as usize).copied();
+        Self::packed_of(col.len(), (base, step, max), |from, out, buf| {
+            let codes = col.block(from, out.len(), buf);
+            for (o, code) in out.iter_mut().zip(codes) {
+                *o = ids.get(*code as usize).copied().unwrap_or(0);
+            }
+            true
+        })
+    }
+
+    /// The numbers of `rows` rows, none below or above `ends`, those from a row on put in a block by `read`,
+    /// [`Added::NO_WHOLE`] for a blank. `None`: they are too far apart for 32 bits, or a worker failed.
+    pub fn of_read(
+        rows: usize,
+        (least, most): (i64, i64),
+        read: impl Fn(usize, &mut [i64]) + Sync,
+    ) -> Option<ByValue> {
+        let over = |v: i64| v.wrapping_sub(least) as u64;
+        // (what the first ones say, asked of the others while they are written)
+        let mut some = vec![Added::NO_WHOLE; rows.min(BLOCK)];
+        read(0, &mut some);
+        let far = some.iter().filter(|v| **v != Added::NO_WHOLE).map(|v| over(*v));
+        let first = far.fold(over(most), common).max(1);
+        let with = |step: u64| {
+            let max = u32::try_from(over(most) / step).ok()?.checked_add(Self::FIRST)?;
+            let own = i64::try_from(step).ok()?;
+            let base = least.checked_sub(own.checked_mul(i64::from(Self::FIRST))?)?;
+            // (32 bits are divided several times faster than 64)
+            let near = u32::try_from(over(most)).ok().zip(u32::try_from(step).ok());
+            Self::packed_of(
+                rows,
+                (base, own, Some(max).filter(|max| *max < u32::MAX)?),
+                |from, out, _| {
+                    let mut some = [0i64; BLOCK];
+                    let some = some.get_mut(..out.len()).unwrap_or_default();
+                    read(from, some);
+                    let mut whole = true;
+                    for (o, v) in out.iter_mut().zip(some.iter()) {
+                        let (id, back) = match near {
+                            Some((_, 1)) => (over(*v) as u32, over(*v)),
+                            Some((_, step)) => {
+                                let id = over(*v) as u32 / step;
+                                (id, u64::from(id) * u64::from(step))
+                            }
+                            None => {
+                                let id = over(*v) / step;
+                                (id as u32, id.wrapping_mul(step))
+                            }
+                        };
+                        let blank = *v == Added::NO_WHOLE;
+                        whole &= blank || back == over(*v);
+                        *o = if blank { 0 } else { id.wrapping_add(Self::FIRST) };
+                    }
+                    whole
+                },
+            )
+        };
+        with(first).or_else(|| if first > 1 { with(1) } else { None })
+    }
+
+    /// `rows` rows whose ids `fill` puts in a block from a row on; `None`: it could not, or a worker failed.
+    fn packed_of(
+        rows: usize,
+        (base, step, max): (i64, i64, u32),
+        fill: impl Fn(usize, &mut [u32], &mut Vec<u32>) -> bool + Sync,
+    ) -> Option<ByValue> {
         let done = pool::map(rows.div_ceil(CODE_ROWS.get()), |i| {
             let from = i.saturating_mul(CODE_ROWS.get());
             let to = from.saturating_add(CODE_ROWS.get()).min(rows);
             let mut out = Packer::new(0, max);
             let (mut buf, mut low, mut high) = (Vec::new(), u32::MAX, 0u32);
+            let mut some = [0u32; BLOCK];
             for at in (from..to).step_by(BLOCK) {
                 pool::read(BLOCK);
-                for code in col.block(at, BLOCK.min(to.saturating_sub(at)), &mut buf) {
-                    let id = id(*code).unwrap_or(0);
-                    (low, high) = (low.min(id), high.max(id));
-                    out.push(id);
+                let some = some
+                    .get_mut(..BLOCK.min(to.saturating_sub(at)))
+                    .unwrap_or_default();
+                if !fill(at, some, &mut buf) {
+                    return None;
+                }
+                for id in some.iter() {
+                    (low, high) = (low.min(*id), high.max(*id));
+                    out.push(*id);
                 }
             }
-            Segment {
+            Some(Segment {
                 rows: out.len,
                 data: SegData::Plain(out.finish()),
                 min_id: low,
                 max_id: high,
-            }
+            })
         })?;
+        let done = done.into_iter().collect::<Option<Vec<Segment>>>()?;
         Some(ByValue {
             blank: done.iter().any(|s| s.rows > 0 && s.min_id < Self::FIRST),
             packed: Packed::new(done, Vec::new()),

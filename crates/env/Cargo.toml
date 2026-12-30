@@ -14,6 +14,9 @@ exclude.workspace = true
 authority = ["dep:base64", "dep:rustls", "dep:rustls-native-certs", "dep:ureq", "dep:webpki", "dep:webpki-roots"]
 # The cuts of the loops may be drawn at random (`seams`): the tests of the crates above alone turn it on.
 drawn-seams = []
+# A save need not wait for the disk (`files::sync`): for the tests, which write thousands of projects that no power
+# cut concerns. It does so only where BICRAFT_TEST_UNSYNCED is set too, as `cargo xtask ci` does.
+unsynced-tests = []
 
 [dependencies]
 # The checksum of what is set aside (`aside`); already in the build (MIT/Apache-2.0).

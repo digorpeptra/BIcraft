@@ -198,8 +198,10 @@ answers the parent page, at that origin only:
 A message from any other origin is refused without an answer; messages of other types are
 ignored. The server checks every token as before: the app only makes sure a new token opens the
 same report, and the server lets a token of the same scope (workspace, file, roles, user, custom data) take
-over the frame's view, which only that frame knows the id of. A token with other roles, another user
-or other custom data opens a view of its own: reload the frame with it.
+over the frame's view, which only that frame knows the id of. A token for another reader (other
+roles, another user, other custom data or exports) is taken too, since 2026-12-30: what the first reader saw
+leaves the frame at once, and the report opens for the other one on the page shown, without their slicers.
+Before, the frame accepted it, kept the first reader's figures on the screen and refused every click.
 
 A complete page that renews its frame five minutes before each expiry, its back end answering
 `GET /embed-token` with the JSON of `POST /w/<id>/view/embed-token`:
@@ -365,6 +367,9 @@ Convert, Redact a copy). A PDF asked for with a token that does not allow `data`
 charts' values that screen readers are given ([render.md](render.md#pdf-reportexport_pdf-m1121)). The permissions are signed in the token and are part of its scope: a
 token with others opens a view of its own. A permission holds until the token expires or is
 revoked.
+
+Since 2026-12-30 the frame says beside the buttons, and to a screen reader, what became of the file: "Downloaded",
+with its name, or "Sent to your browser's print dialog"; until the next export or another page.
 
 The permissions gate the files the server makes. What a frame shows, a visual's records
 included, can still be copied from the screen.

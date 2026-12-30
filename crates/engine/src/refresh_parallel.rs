@@ -142,7 +142,7 @@ pub(crate) fn run_within<J: Sync, R: Send>(
     });
     let ended = Condvar::new();
     let results: Mutex<Vec<Option<Result<R, String>>>> = Mutex::new((0..n).map(|_| None).collect());
-    let until = bicraft_env::deadline::until();
+    let ends = bicraft_env::deadline::here();
     // the next job, and whether it runs by itself; none once all are done
     let next = || {
         let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -163,7 +163,7 @@ pub(crate) fn run_within<J: Sync, R: Send>(
         }
     };
     let work = || {
-        let _until = bicraft_env::deadline::set(until);
+        let _ends = bicraft_env::deadline::enter(ends.clone());
         while let Some((i, alone)) = next() {
             let Some(job) = jobs.get(i) else { continue };
             let r = one(job);

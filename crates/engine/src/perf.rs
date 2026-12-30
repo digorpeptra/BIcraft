@@ -417,11 +417,11 @@ pub(crate) fn perf_export(s: &mut Session, p: &Value) -> Result<Value, String> {
         (results_json(&g, true), g.events.len())
     };
     let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| format!("cannot write the results: {e}"))?;
-    if let Some(dir) = out.parent()
-        && !dir.as_os_str().is_empty()
-    {
-        bicraft_env::files::create_dirs(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
+    // (gone again when nothing comes to be in it)
+    let made = out.parent().filter(|d| !d.as_os_str().is_empty()).map(|dir| {
+        bicraft_env::files::create_dirs(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
+    });
+    let _made = made.transpose()?;
     bicraft_env::files::replace(&out, &bytes).map_err(|e| {
         format!(
             "cannot write {}: {}",

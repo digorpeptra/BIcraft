@@ -84,6 +84,22 @@ where
     Ok(Listener { port, seen, thread })
 }
 
+/// Runs `work` as a command that is cancelled `after` it began, with how long it went on from then.
+pub fn cancelled_after<T>(after: Duration, work: impl FnOnce() -> T) -> (T, Duration) {
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raised = Arc::clone(&flag);
+    let _ends = bicraft_env::deadline::stop_with(vec![flag]);
+    let begun = std::time::Instant::now();
+    let raises = std::thread::spawn(move || {
+        std::thread::sleep(after);
+        raised.store(true, Ordering::SeqCst);
+    });
+    let made = work();
+    let on = begun.elapsed().saturating_sub(after);
+    let _ = raises.join();
+    (made, on)
+}
+
 /// A proxy on an ephemeral port of 127.0.0.1 in front of the server on `upstream_port`, for the
 /// tests of a client's statement deadline: it passes each connection's bytes on both ways, and
 /// once the client has sent more than `after` bytes (a statement padded past what the sign-in

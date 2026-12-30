@@ -157,7 +157,7 @@ pub(crate) fn cancel_flags() -> Vec<Arc<AtomicBool>> {
     })
 }
 
-/// The call's cancel flag is raised, or the time a server gives it is over.
+/// The call's cancel flag is raised, or its work is to end ([`bicraft_env::deadline`]).
 pub(crate) fn cancelled() -> bool {
     bicraft_env::deadline::passed()
         || SCOPE.with(|s| {

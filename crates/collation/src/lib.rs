@@ -21,6 +21,7 @@
     clippy::unreachable
 )]
 
+mod alike;
 pub mod desktop;
 mod identity;
 mod linguistic;

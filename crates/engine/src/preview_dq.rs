@@ -888,16 +888,20 @@ fn text_condition(
     source: &str,
     cond: &Cond,
 ) -> Option<Pushed> {
-    use super::general::{CCond, V};
+    use super::general::{CCond, Matched, V};
     let lang = TextOrder::for_culture(model.culture.as_deref());
-    let cc = CCond::compile(cond, &|_| Some(0), &|_| None, lang)?;
+    let culture = model.culture.as_deref().unwrap_or("en-US");
+    let storage = bicraft_vertipaq::system::TextStorage::for_culture(culture, true);
+    let matched = Matched {
+        listed: Some(crate::datasrc::relationship_keys(model)),
+        compared: None,
+    };
+    let cc = CCond::compile(cond, &|_| Some(0), &|_| matched, lang)?;
     let blank = cc.holds(&[V::Blank]);
     if blank && one_side(model, t) {
         return None;
     }
     let values = texts(s, model, t, source)?;
-    let culture = model.culture.as_deref().unwrap_or("en-US");
-    let storage = bicraft_vertipaq::system::TextStorage::for_culture(culture, true);
     let keeps = |v: &str| {
         let stored = storage.stored(v);
         cc.holds(&[V::Text(stored.to_string())]) || (stored.is_empty() && blank)
