@@ -95,3 +95,24 @@ fn numbers_take_the_culture_marks() {
     assert_eq!(month_with("ja", 3, 2024, true), "2024年3月");
     assert_eq!(month_with("de", 3, 5, false), "5. Mrz");
 }
+
+/// A server's reader reads the words in their language and the numbers in the report's culture, once the
+/// two are together and through every function that takes a language.
+#[test]
+fn a_readers_words_go_with_the_reports_numbers() {
+    let both = super::reader_lang("fr", "de-CH");
+    let lang = super::lang_of(&both);
+    assert_eq!(super::lang_of(lang), lang);
+    assert_eq!(super::word(lang, "(Blank)"), super::word("fr", "(Blank)"));
+    assert_ne!(super::word(lang, "(Blank)"), "(Blank)");
+    assert_eq!(super::culture_of(lang).name, "de-CH");
+    assert_eq!(
+        local_marks("1,234.5", &super::reader_lang("ja", "de-DE")),
+        "1.234,5"
+    );
+    assert_eq!(
+        super::month_names(&super::reader_lang("ja", "fr-FR")),
+        super::month_names("fr")
+    );
+    assert_eq!(super::reader_words("fr"), None);
+}

@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use super::super::store::ColData;
 use super::{ColId, V};
-use bicraft_scan::pool::Once as _;
+use bicraft_scan::pool::{Looking as _, Once as _};
 
 /// One column of such a table.
 #[derive(Debug, Clone)]
@@ -308,6 +308,7 @@ impl Tuples {
             Some(Held::Vals(v)) => Arc::clone(v),
             _ => Arc::new(
                 (0..self.len())
+                    .looking()
                     .map(|i| self.cell(i, at).map_or(V::Blank, Cow::into_owned))
                     .collect(),
             ),

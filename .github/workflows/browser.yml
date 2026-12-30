@@ -1,0 +1,91 @@
+# Browser: the browser app and the embedded report in a real Chromium (docs/ci.md "The browser
+# tests"). They need the app built for the browser and embedded in bicraft-cli, which no job of the
+# gate makes.
+#
+# - builds the browser app (`cargo xtask webui`) with the wasm-bindgen CLI of the version in
+#   Cargo.lock, as release.yml does;
+# - runs `browser_control`'s `chromium::` tests with the runner's own Chrome, headless, its WebGL
+#   drawn on the CPU; a missing browser or app fails, never skips;
+# - keeps the screenshots when a test fails.
+#
+# Runs once a day on main and on demand (Actions > Browser > Run workflow). Firefox and WebKitGTK are
+# run by hand (docs/ci.md).
+name: Browser
+
+on:
+  schedule:
+    - cron: "13 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Keep in sync with ci.yml.
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
+  CACHE_VERSION: v1
+
+jobs:
+  chromium:
+    name: browser tests (Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update \
+            --target wasm32-unknown-unknown
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: ${{ env.CACHE_VERSION }}-rust
+          shared-key: browser
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: wasm-bindgen CLI
+        run: |
+          v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$v" --locked --root "$RUNNER_TEMP/webui-tools"
+          echo "BICRAFT_WEBUI_TOOLS=$RUNNER_TEMP/webui-tools" >> "$GITHUB_ENV"
+
+      - name: cargo xtask webui
+        run: cargo xtask webui --out "$RUNNER_TEMP/webui"
+
+      # BICRAFT_REQUIRE_WEBUI: a build without the app fails instead of warning
+      - name: Build the tests, the app embedded
+        run: |
+          echo "BICRAFT_WEBUI_DIR=$RUNNER_TEMP/webui" >> "$GITHUB_ENV"
+          echo "BICRAFT_REQUIRE_WEBUI=1" >> "$GITHUB_ENV"
+          export BICRAFT_WEBUI_DIR="$RUNNER_TEMP/webui" BICRAFT_REQUIRE_WEBUI=1
+          cargo test -p bicraft-cli --test browser_control --no-run
+
+      - name: browser_control in Chromium
+        env:
+          BICRAFT_CHROMIUM: /usr/bin/google-chrome
+          BICRAFT_BROWSER_REQUIRED: chromium
+          BICRAFT_BROWSER_SHOTS: ${{ runner.temp }}/shots
+        run: |
+          "$BICRAFT_CHROMIUM" --version
+          cargo test -p bicraft-cli --test browser_control -- --ignored --test-threads 1 chromium::
+
+      - name: Screenshots
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-shots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore

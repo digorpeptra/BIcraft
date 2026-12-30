@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="BIcraft">
+<defs><linearGradient id="slate" x2="1" y2="1"><stop offset="0.000" stop-color="#2b3950"/><stop offset="0.500" stop-color="#10192a"/><stop offset="1.000" stop-color="#293950"/></linearGradient></defs>
+<rect x="0" y="0" width="100" height="100" rx="21" fill="url(#slate)" />
+<rect x="1" y="1" width="98" height="98" rx="20" fill="none" stroke="#8398ac" stroke-width="1"/>
+<defs><linearGradient id="pane0" x2="1" y2="1"><stop offset="0.000" stop-color="#a4fff3"/><stop offset="0.333" stop-color="#39d6c3"/><stop offset="0.667" stop-color="#32caba"/><stop offset="1.000" stop-color="#73f3e3"/></linearGradient></defs>
+<rect x="16" y="53" width="18" height="28" rx="4" fill="url(#pane0)" fill-opacity=".91" stroke="#a4fff3" stroke-width="1.5"/>
+<defs><linearGradient id="pane1" x2="1" y2="1"><stop offset="0.000" stop-color="#fff1ad"/><stop offset="0.333" stop-color="#ffd162"/><stop offset="0.667" stop-color="#efa62d"/><stop offset="1.000" stop-color="#ffdb71"/></linearGradient></defs>
+<rect x="41" y="34" width="18" height="47" rx="4" fill="url(#pane1)" fill-opacity=".91" stroke="#fff1ad" stroke-width="1.5"/>
+<defs><linearGradient id="pane2" x2="1" y2="1"><stop offset="0.000" stop-color="#ffcf98"/><stop offset="0.333" stop-color="#ffa451"/><stop offset="0.667" stop-color="#ff964a"/><stop offset="1.000" stop-color="#ffad63"/></linearGradient></defs>
+<rect x="66" y="15" width="18" height="66" rx="4" fill="url(#pane2)" fill-opacity=".91" stroke="#ffcf98" stroke-width="1.5"/>
+</svg>

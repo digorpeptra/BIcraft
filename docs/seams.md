@@ -383,6 +383,7 @@ How the tests draw them, what is asked and what was found: [storage-engine.md](s
 | `vertipaq::firsts::SMALL` | 262,144 | The slots of the table of hashes, which stays in the processor's caches, and those looked at for a number before the table is known to be too small | own tests | yes |
 | `vertipaq::firsts::NEAR` | 64 |  | yes | yes |
 | `vertipaq::firsts::SAMPLE` | 32,768 | The rows looked at to tell whether they have few numbers | own tests | yes |
+| `vertipaq::firsts::SPARSE_PLACES` | 1,048,576 | The fewest places from which those that some row has are numbered first | own tests | yes |
 | **`crates/vertipaq/src/growing.rs`** | | | | |
 | `vertipaq::growing::MANY` | 131,072 | The distinct values from which the rows that follow wait (few in tests) | own tests | yes |
 | `vertipaq::growing::MANY_APART` | 16,384 | The texts of some rows from which they wait whatever the column holds, most having one of their own | own tests | yes |

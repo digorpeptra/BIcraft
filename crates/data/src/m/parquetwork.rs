@@ -29,6 +29,11 @@ const WHOLE: u64 = if cfg!(test) { 1 << 11 } else { 8 << 20 };
 /// The bytes and the rows worth a range of their own.
 const RANGE_BYTES: u64 = if cfg!(test) { 1 << 9 } else { 2 << 20 };
 const RANGE_ROWS: usize = if cfg!(test) { 40 } else { 1 << 15 };
+/// The columns still to be read for each thread from which those of a row group are not cut: a page is then decoded once, and a dictionary
+/// serves all of its rows. The last row group is cut whatever there is: nothing is left to read beside it.
+const EACH_COLUMNS: usize = 4;
+/// The bytes of the texts of a row group read whole, at most: past them, the table that tells them apart leaves the processor's cache.
+const NEAR_BYTES: u64 = 2 << 20;
 /// The rows of a range when there are enough for the threads.
 const NEAR_ROWS: usize = 1 << 17;
 /// The bytes of the row groups held at once, beside the two that always may be.
@@ -437,6 +442,15 @@ impl<B: Send> Shared<'_, B> {
             // two ranges for each thread, or more so that what is made of one stays near the processor
             let parts = (self.work.threads.saturating_mul(2)).max(rows / NEAR_ROWS);
             let parts = parts.min(rows / RANGE_ROWS).min(bytes);
+            // (this row group and those after it)
+            let left = self.work.reader.groups().len().saturating_sub(group);
+            let kinds = self.work.reader.columns();
+            let sizes = kinds.iter().enumerate().map(|(c, (_, kind))| {
+                let text = matches!(kind, bicraft_parquet::ColumnType::Text);
+                (self.work.reader.column_size(group, c), text)
+            });
+            let enough = keeps_threads_busy(sizes, g.bytes, left, self.work.threads);
+            let parts = if enough { 1 } else { parts };
             let held: Vec<&ColumnChunk> = chunks.iter().map(|c| &**c).collect();
             let cuts = bicraft_parquet::cuts(&held, rows, parts);
             let ranges: Vec<std::ops::Range<usize>> = cuts
@@ -517,10 +531,52 @@ impl<B: Send> Shared<'_, B> {
     }
 }
 
+/// Whether the columns of a row group are read whole, each by one thread; `sizes`: the bytes of each and whether it is of texts, `bytes` in
+/// all. As many as there are to read in the `left` row groups from it on keep `threads` busy, the longest is no more than half of a
+/// thread's share of the row groups held at once (a thread that reads a column of long texts to its end holds back the row groups after
+/// it), and no texts are of more than [`NEAR_BYTES`].
+fn keeps_threads_busy(
+    sizes: impl ExactSizeIterator<Item = (u64, bool)>,
+    bytes: u64,
+    left: usize,
+    threads: usize,
+) -> bool {
+    let columns = sizes.len();
+    let (longest, near) = sizes.fold((0, true), |(longest, near), (size, text)| {
+        (size.max(longest), near && (!text || size <= NEAR_BYTES))
+    });
+    let held = bytes
+        .saturating_mul(left as u64)
+        .min(HELD.max(bytes.saturating_mul(2)));
+    left > 1
+        && near
+        && left.saturating_mul(columns) >= threads.saturating_mul(EACH_COLUMNS)
+        && longest.saturating_mul(threads as u64).saturating_mul(2) <= held
+}
+
 /// What a reader's error is to the load: a limit is its error, anything else the evaluator's to report.
 fn stop_of(e: bicraft_parquet::Error) -> Stop {
     match super::lib::parquet::pq_err::<()>(e) {
         Err(super::value::Flow::Fatal(e)) => Stop::Failed(e),
         _ => Stop::Evaluator,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Columns alike are read whole while there are enough of them; one of long texts among them, or the last row group, is cut.
+    #[test]
+    fn a_long_column_is_cut_whatever_there_is_beside_it() {
+        const MB: u64 = 1 << 20;
+        let alike = || [(2 * MB, true); 10].into_iter();
+        assert!(keeps_threads_busy(alike(), 20 * MB, 9, 4));
+        assert!(!keeps_threads_busy(alike(), 20 * MB, 1, 4));
+        assert!(!keeps_threads_busy(alike(), 20 * MB, 2, 16));
+        let long = |text| [(MB, true), (MB, false), (38 * MB, text), (10 * MB, false)].into_iter();
+        assert!(!keeps_threads_busy(long(false), 50 * MB, 40, 4));
+        assert!(keeps_threads_busy(long(false), 50 * MB, 40, 1));
+        assert!(!keeps_threads_busy(long(true), 50 * MB, 40, 1));
     }
 }

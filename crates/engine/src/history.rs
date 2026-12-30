@@ -1390,6 +1390,8 @@ impl Session {
         let mut out = Vec::with_capacity(steps.len());
         for (i, (id, mut params)) in steps.into_iter().enumerate() {
             let ran = match fix(&mut params, &out) {
+                // (nothing is left of the steps before it: the batch is rolled back)
+                Ok(()) if self.is_cancelled() => Err(crate::CANCELLED.to_string()),
                 Ok(()) if nested => self.execute(&id, &params),
                 Ok(()) => self.execute_step(&id, &params),
                 Err(e) => Err(e),
@@ -1436,6 +1438,7 @@ fn begin(s: &mut Session) {
 }
 
 fn rollback(s: &mut Session) {
+    let _ends = crate::server_limits::unhurried();
     let Some(tx) = s.history.tx.take() else {
         return;
     };
@@ -1471,6 +1474,7 @@ fn rollback(s: &mut Session) {
 }
 
 fn commit(s: &mut Session) {
+    let _ends = crate::server_limits::unhurried();
     let Some(tx) = s.history.tx.take() else {
         return;
     };

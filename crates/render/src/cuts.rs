@@ -84,6 +84,11 @@ fn whole(n: usize, lang: &str) -> String {
 }
 
 impl Cut {
+    /// Whether it says what an option set lacks, in words without a number.
+    fn need(&self) -> bool {
+        !self.key.contains("{0}")
+    }
+
     fn counts(&self, lang: &str) -> Vec<String> {
         self.counts.iter().map(|n| whole(*n, lang)).collect()
     }
@@ -106,7 +111,9 @@ impl Cut {
     /// Its numbers alone, for a visual too narrow for the words (cut words would lose them).
     fn short(&self, lang: &str) -> String {
         let c = self.counts(lang).join(" / ");
-        if self.key == FIRST_ROWS {
+        if self.need() {
+            self.text(lang)
+        } else if self.key == FIRST_ROWS {
             c
         } else {
             format!("+{c}")
@@ -115,7 +122,8 @@ impl Cut {
 }
 
 impl Cuts {
-    /// `n` things are left out, in the words of phrase `key` (its `{0}` their number).
+    /// `n` things are left out, in the words of phrase `key` (its `{0}` their number; without one it
+    /// says what an option set lacks).
     pub(crate) fn add(&mut self, key: &'static str, n: usize) {
         if n > 0 {
             self.0.push(Cut {
@@ -151,6 +159,11 @@ impl Cuts {
     /// There is nothing to draw: no value, or (`low`) none above zero where only those are drawn.
     pub(crate) fn nothing(&mut self, low: bool) {
         self.drawn(if low { NONE_ABOVE } else { NO_VALUE }, &[]);
+    }
+
+    /// Whether phrase `key` is among what is said.
+    pub(crate) fn has(&self, key: &str) -> bool {
+        self.0.iter().any(|c| c.key == key)
     }
 
     /// Why there is nothing to draw, when the layout found so.

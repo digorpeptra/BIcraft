@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
@@ -137,6 +137,39 @@ pub struct Conn {
     vertica: Option<Vertica>,
     /// The server in its errors: PostgreSQL, or Vertica.
     product: &'static str,
+    /// How the statement that runs is cancelled: its server, and what it gave at sign-in.
+    cancel: Cancel,
+}
+
+/// Cancelling a connection's statement ("Canceling Requests in Progress" in the PostgreSQL documentation, "Message
+/// Flow"): on a connection of its own, encrypted when the first one is.
+struct Cancel {
+    key: Option<[u8; 8]>,
+    at: Option<SocketAddr>,
+    host: String,
+    tls: Option<Arc<ClientConfig>>,
+}
+
+impl Cancel {
+    /// Asks the server, which says nothing back.
+    fn ask(&self) -> Option<()> {
+        let key = self.key?;
+        let wait = Some(bicraft_env::deadline::TELL_FOR);
+        let open = bicraft_data::reach::open(&self.host, &[self.at?]).ok()?;
+        let to = TcpStream::connect_timeout(open.first()?, bicraft_env::deadline::TELL_FOR).ok()?;
+        to.set_read_timeout(wait).ok()?;
+        to.set_write_timeout(wait).ok()?;
+        let to = Timed::new(to);
+        let mut to = match &self.tls {
+            Some(config) => start_tls(to, Arc::clone(config), &self.host).ok()?,
+            None => Inner::Plain(to),
+        };
+        to.write_all(&proto::cancel_request(key)).ok()?;
+        to.flush().ok()?;
+        // (it closes the connection once it has heard)
+        let _ = to.read(&mut [0u8]);
+        Some(())
+    }
 }
 
 /// A message read by [`Conn::next_reply`].
@@ -269,6 +302,12 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         } else {
             PRODUCT
         },
+        cancel: Cancel {
+            key: None,
+            at: timeouts.peer_addr().ok(),
+            host: t.host.to_string(),
+            tls: t.tls.clone(),
+        },
     };
     if t.vertica {
         // the parameters vertica-python sends, without the machine's name, user or process:
@@ -315,6 +354,12 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
 
 impl Drop for Conn {
     fn drop(&mut self) {
+        if !self.idle {
+            // the server goes on with a statement whose connection is closed until it has rows to send
+            bicraft_env::deadline::tell_stopped(|| {
+                let _ = self.cancel.ask();
+            });
+        }
         // a fresh clock: a connection idle in the pool still says goodbye
         self.begin();
         let _ = self.io.get_mut().write_all(&proto::terminate());
@@ -485,7 +530,8 @@ impl Conn {
                     }
                 }
                 Backend::Error(e) => return Err(server_error(self.product, &e)),
-                Backend::BackendKeyData | Backend::Notice(_) | Backend::NegotiateProtocol { .. } => {}
+                Backend::BackendKeyData(key) => self.cancel.key = key,
+                Backend::Notice(_) | Backend::NegotiateProtocol { .. } => {}
                 other => return Err(protocol(format!("unexpected message after sign-in: {other:?}"))),
             }
         }
@@ -660,7 +706,7 @@ impl Conn {
                 | Backend::Notice(_)
                 | Backend::ParameterStatus { .. }
                 | Backend::Notification
-                | Backend::BackendKeyData => {}
+                | Backend::BackendKeyData(_) => {}
                 other => {
                     return Err(protocol(format!(
                         "unexpected message in a query's answer: {other:?}"
