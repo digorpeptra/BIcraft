@@ -436,6 +436,47 @@ fn matrix_draws_the_engines_subtotals_collapsed() {
     assert_eq!(text.iter().filter(|x| **x == "Total").count(), 2, "{text:?}");
 }
 
+/// A level that the engine did not compute: the sum of the rows where they add up to it, and that it was not computed
+/// where the column says that they do not.
+#[test]
+fn a_total_that_was_not_computed_says_so_in_its_place() {
+    let not = |t: &[crate::canvas::TextRun]| t.iter().filter(|r| r.text == "Not computed").count();
+    let mut v = region_matrix(json!({}));
+    v["data"]["subtotals"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|l| l["rows"] == 1);
+    v["data"]["columns"][4]["total_missing"] = json!([[0, 0], [0, 1]]);
+    let (_, t) = render(v.clone(), Value::Null);
+    // the rate of each channel and of all; the amounts add up
+    assert_eq!(not(&t), 3, "{t:?}");
+    for s in ["1,200", "600", "44.0%"] {
+        assert!(t.iter().any(|r| r.text == s), "{s}: {t:?}");
+    }
+    // none computed
+    v["data"]["subtotals"] = json!([]);
+    let every = json!([[0, 0], [0, 1], [1, 0], [1, 1]]);
+    v["data"]["columns"][3]["total_missing"] = every.clone();
+    v["data"]["columns"][4]["total_missing"] = every;
+    let (_, t) = render(v, Value::Null);
+    assert_eq!(not(&t), 18, "{t:?}");
+    assert!(
+        !t.iter().any(|r| r.text.contains('%') || r.text.contains("00")),
+        "{t:?}"
+    );
+    // a table, whose one value has no total
+    let table = json!({"name": "t", "type": "tableEx", "x": 0, "y": 0, "width": 400, "height": 200, "title": "",
+        "data": {"status": "ok", "rows": [["a", 7.5], ["b", 3.25], ["c", 9]], "columns": [
+            {"name": "K", "role": "Values", "kind": "column", "data_type": "string"},
+            {"name": "Average", "role": "Values", "kind": "measure", "data_type": "double", "total_missing": [[0, 0]]}]}});
+    let (_, t) = render(table, Value::Null);
+    assert_eq!(not(&t), 1, "{t:?}");
+    assert!(
+        t.iter().any(|r| r.text == "Total") && !t.iter().any(|r| r.text == "19.75"),
+        "{t:?}"
+    );
+}
+
 #[test]
 fn matrix_subtotal_switches() {
     // rowSubtotals off: no total row; columnSubtotals off: no total column

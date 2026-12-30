@@ -278,8 +278,9 @@ pub(super) const CROSSFILTER_DIRECTION: ParamKind = ParamKind::Keyword(&[
     "ONEWAY_LEFTFILTERSRIGHT",
     "ONEWAY_RIGHTFILTERSLEFT",
 ]);
-/// Placement of blanks when sorting (window functions).
-pub(super) const BLANKS: ParamKind = ParamKind::Keyword(&["DEFAULT", "FIRST", "LAST"]);
+/// Placement of blanks when sorting (window functions). `KEEP`, which the first example of the page of `WINDOW` writes
+/// (<https://learn.microsoft.com/dax/window-function-dax>), is as `DEFAULT` (Desktop 2.161.851.0).
+pub(super) const BLANKS: ParamKind = ParamKind::Keyword(&["DEFAULT", "KEEP", "FIRST", "LAST"]);
 /// `WINDOW` bound type.
 pub(super) const BOUND_TYPE: ParamKind = ParamKind::Keyword(&["ABS", "REL"]);
 /// Visual-calculation axis.
@@ -306,7 +307,7 @@ pub(super) const MATCH_MODE: ParamKind =
 pub(super) const NAME_COMPONENT: ParamKind =
     ParamKind::Keyword(&["FULL", "SELF", "PARENT", "TABLE", "COLUMN", "MEASURE", "CALENDAR"]);
 /// `NAMEOF` escaping.
-pub(super) const ESCAPING: ParamKind = ParamKind::Keyword(&["ESCAPED", "UNESCAPED"]);
+pub(super) const ESCAPING: ParamKind = ParamKind::Keyword(&["ESCAPED", "UNESCAPED", "MINIMALLYESCAPED"]);
 /// `LOOKUP` associated-columns behavior.
 pub(super) const ASSOCIATED_COLUMNS: ParamKind = ParamKind::Keyword(&["EXPLICIT", "INFERRED"]);
 

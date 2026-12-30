@@ -15,25 +15,23 @@ use super::{Builtin, arg, b, conv_err, count, items, list, opt_number, position,
 use crate::m::described::Meta;
 use crate::m::eval::Interp;
 use crate::m::lib::table::hash_key;
-use crate::m::value::{Res, Value, expr_err};
+use crate::m::value::{Res, Value, expr_err, not_enough};
 
 pub(crate) static FUNCS: &[Builtin] = &[
-    b("List.Modes", 1, 2, modes),
+    b("List.Modes", 1, 2, modes).with(Meta::First(&[])),
     b("List.Covariance", 2, 2, covariance),
     b("List.Percentile", 2, 3, percentile),
-    b("List.MaxN", 2, 4, max_n),
-    b("List.MinN", 2, 4, min_n),
+    b("List.MaxN", 2, 4, max_n).with(Meta::First(&[])),
+    b("List.MinN", 2, 4, min_n).with(Meta::First(&[])),
     b("List.PositionOfAny", 2, 4, position_of_any),
     b("List.Positions", 1, 1, positions),
     b("List.IsDistinct", 1, 2, is_distinct),
-    b("List.RemoveMatchingItems", 2, 3, remove_matching_items),
+    b("List.RemoveMatchingItems", 2, 3, remove_matching_items).with(Meta::First(&[])),
     b("List.RemoveRange", 2, 3, remove_range).with(Meta::Items(&[])),
-    b("List.ReplaceMatchingItems", 2, 3, replace_matching_items),
+    b("List.ReplaceMatchingItems", 2, 3, replace_matching_items).with(Meta::First(&[1])),
     b("List.ReplaceRange", 4, 4, replace_range).with(Meta::Items(&[])),
     b("List.DateTimeZones", 3, 3, datetimezones),
 ];
-
-const NOT_ENOUGH: &str = "There weren't enough elements in the enumeration to complete the operation.";
 
 /// Most values [`value_counts`] compares with each other.
 const FEW: usize = 8;
@@ -82,7 +80,10 @@ pub(crate) fn value_counts(
     let mut out: Vec<(Value, usize)> = Vec::new();
     let mut keys: Vec<Value> = Vec::new();
     // a few scalars are compared, without the texts that hash them
-    let few = values.len() <= FEW && by.by_equality() && !by.ignores_case() && values.iter().all(is_scalar);
+    let few = values.len() <= FEW
+        && by.by_equality()
+        && !by.ignores_case()
+        && values.iter().all(|v| is_scalar(v.plain()));
     for v in values {
         interp.tick(1)?;
         let k = by.key(interp, &v)?;
@@ -285,7 +286,7 @@ fn extreme_n(interp: &mut Interp, a: &[Value], largest: bool) -> Res<Value> {
     };
     let values: Vec<Value> = items(arg(a, 0))?
         .into_iter()
-        .filter(|v| include_nulls || !v.is_null())
+        .filter(|v| include_nulls || !v.plain().is_null())
         .collect();
     let mut sorted = sort_values(interp, values, arg(a, 2))?;
     if largest {
@@ -372,7 +373,7 @@ fn remove_matching_items(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 /// `l` with `remove` items from `index` replaced by `insert`.
 fn splice(interp: &mut Interp, l: &[Value], index: usize, remove: usize, insert: &[Value]) -> Res<Value> {
     let Some(end) = index.checked_add(remove).filter(|&e| e <= l.len()) else {
-        return expr_err(NOT_ENOUGH);
+        return not_enough(&Value::list(l.to_vec()).unwoven());
     };
     interp.check_rows(l.len().saturating_sub(remove).saturating_add(insert.len()))?;
     let mut out = Vec::with_capacity(l.len() - remove + insert.len());
@@ -404,7 +405,7 @@ fn replace_range(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 /// `new` (the first pair that matches).
 fn replace_matching_items(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let mut pairs = Vec::new();
-    for r in items(arg(a, 1))? {
+    for r in items(&arg(a, 1).woven_twice())? {
         let pair = items(&r)?;
         match pair.as_slice() {
             [old, new] => pairs.push((old.clone(), new.clone())),

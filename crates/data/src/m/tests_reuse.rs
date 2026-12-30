@@ -77,6 +77,42 @@ fn an_edit_below_a_group_by_starts_from_the_step_above_it() {
     assert_eq!(edited, load_m_with(&preview(&dir, TRIPLED), &plain).unwrap());
 }
 
+/// A step whose cells are errors about a record, an operator or a conversion is kept with their details.
+#[test]
+fn a_step_of_errors_is_kept_with_their_details() {
+    let dir = folder(200);
+    let store = Arc::new(StepStore::new(64 << 20));
+    let wrong = "Table.AddColumn(Grouped, \"X\", each if [Region] = \"R1\" then [Nope] else if [Region] = \"R2\" then [Region] + 1 else [Region] as number)";
+    let query = |last: &str| {
+        preview(&dir, last).replace("Table.Sort(Grouped, {{\"Region\", Order.Ascending}})", wrong)
+    };
+    let details = |n: usize| {
+        query(&format!(
+            "Table.FromRecords(List.Transform({{0..4}}, each let r = Sorted{{_}}, e = (try r[X])[Error] in [N = Text.Combine(Record.FieldNames(e[Detail]), \",\"), K = {n}]))"
+        ))
+    };
+    let (opts, _) = options(&dir, &store);
+    load_m_with(&details(1), &opts).unwrap();
+    let (opts, again) = options(&dir, &store);
+    let kept = load_m_with(&details(2), &opts).unwrap();
+    let report = again.report();
+    assert_eq!(report.kept, vec!["Sorted".to_string()], "{report:?}");
+    let plain = SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    };
+    assert_eq!(kept, load_m_with(&details(2), &plain).unwrap());
+    let names: Vec<String> = kept.columns()[0]
+        .values
+        .iter()
+        .map(|v| format!("{v:?}"))
+        .collect();
+    let all = names.join(" ");
+    for want in ["Region,Qty", "Operator,Left,Right", "Value,Type"] {
+        assert!(all.contains(want), "{want}: {all}");
+    }
+}
+
 #[test]
 fn a_source_file_changed_on_disk_is_read_again() {
     let dir = folder(500);

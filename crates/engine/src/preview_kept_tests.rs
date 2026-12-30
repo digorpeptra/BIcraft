@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use super::{EXT, In, Kept, MAX_AGE, Place, in_git, read_file, trim, worth_it};
+use super::super::store::{ColData, LiteralTable};
+use super::{In, Kept, read_back, read_file, worth_it, write_file};
 use crate::Session;
 use crate::tempdir::TempDir;
 
@@ -84,8 +85,12 @@ impl Fixture {
         self.dir.join("data/a.csv")
     }
 
-    fn cache(&self) -> PathBuf {
+    fn home(&self) -> PathBuf {
         self.dir.join("cache")
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.home().join("tables")
     }
 
     fn kept_files(&self) -> Vec<PathBuf> {
@@ -109,7 +114,8 @@ impl Fixture {
     /// The rows of `A` in a new session changed by `with`, and the queries it ran.
     fn open_with(&self, with: impl FnOnce(&mut Session)) -> (Value, usize) {
         let mut s = Session::new();
-        s.kept_tables.place = Place::Folder(self.cache());
+        s.set_kept_folder(self.home());
+        s.kept_tables.always = true;
         let ran = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&ran);
         s.set_loading(move |_| {
@@ -232,7 +238,8 @@ fn a_missing_source_gives_its_error_again() {
     f.kept();
     std::fs::remove_file(f.csv()).unwrap();
     let mut s = Session::new();
-    s.kept_tables.place = Place::Folder(f.cache());
+    s.set_kept_folder(f.home());
+    s.kept_tables.always = true;
     let path = f.dir.join("project/Shop.pbip");
     run(
         &mut s,
@@ -283,6 +290,7 @@ fn a_damaged_file_is_dropped_and_the_query_runs() {
         for b in [&bad[..], &good[..i]] {
             let slot = super::Slot {
                 path: file.clone(),
+                home: crate::kept_here::Home::in_folder(f.home()),
                 always: true,
             };
             std::fs::write(&file, b).unwrap();
@@ -294,11 +302,81 @@ fn a_damaged_file_is_dropped_and_the_query_runs() {
     for n in [0u64, u64::MAX / 8, 1, 0, 1] {
         bytes.extend_from_slice(&n.to_le_bytes());
     }
-    bytes.push(0);
+    // (values one by one, the blank alone, a code a row)
+    bytes.extend_from_slice(&[0, 0, 0]);
     let mut r = In::new(&bytes[..], bytes.len() as u64 + 4, super::MAX_STR);
     assert!(matches!(read_file(&mut r, usize::MAX), Kept::Stale));
     std::fs::write(&file, &good[..good.len() / 2]).unwrap();
     assert_eq!(f.open(), (rows, 1));
+}
+
+/// A table with a column of each form a file holds.
+fn every_form() -> LiteralTable {
+    use bicraft_vertipaq::CellValue;
+    let of = |f: &dyn Fn(i64) -> CellValue| {
+        let c = ColData::from_kept((0..150).map(f).collect()).unwrap();
+        assert!(c.codes.as_packed().is_some());
+        Arc::new(c)
+    };
+    let mut columns = std::collections::HashMap::new();
+    columns.insert("key".to_string(), of(&CellValue::Int));
+    columns.insert("amount".to_string(), of(&|i| CellValue::Decimal(i * i % 97)));
+    columns.insert("few".to_string(), of(&|i| CellValue::Real((i % 3) as f64)));
+    columns.insert("run".to_string(), of(&|i| CellValue::Bool(i > 90)));
+    columns.insert(
+        "name".to_string(),
+        of(&|i| CellValue::Text(format!("é{}", i % 40))),
+    );
+    columns.insert("blank".to_string(), of(&|_| CellValue::Null));
+    LiteralTable::of(150, columns)
+}
+
+/// The rows and the columns of a file of it, for the fuzzers: no source.
+pub(crate) fn seed() -> Vec<u8> {
+    let mut file = Vec::new();
+    write_file(&mut file, &every_form(), &[], u64::MAX).unwrap();
+    file.split_off(super::MAGIC.len() + 8)
+}
+
+/// A table of compressed codes, typed numbers and pooled texts reads back as itself; none of its bytes changed,
+/// nor any end cut off, makes the reader panic, and what is still a table then has all of its rows.
+#[test]
+fn a_damaged_table_of_many_rows_is_refused_or_whole() {
+    let table = every_form();
+    let again = read_back(&table).unwrap();
+    assert_eq!(again.rows, 150);
+    for (name, c) in &table.columns {
+        assert_eq!(**c, *again.columns[name], "{name}");
+        let bytes = crate::preview::memory::base_bytes;
+        assert!(bytes(&again.columns[name]) <= bytes(c), "{name}");
+    }
+    let mut good = Vec::new();
+    write_file(&mut good, &table, &[], u64::MAX).unwrap();
+    let read = |b: &[u8]| {
+        let mut r = In::new(b, b.len() as u64, super::MAX_STR);
+        match read_file(&mut r, 1 << 20) {
+            // (made whatever its CRC-32, which another writer may get right)
+            Kept::Table(t) => t.made(),
+            _ => None,
+        }
+    };
+    let mut made = 0;
+    for i in 0..good.len() {
+        assert!(read(&good[..i]).is_none_or(|t| i + 4 > good.len() && t.rows == 150));
+        for flip in [0x01, 0x41, 0x80, 0xff] {
+            let mut bad = good.clone();
+            bad[i] ^= flip;
+            if let Some(t) = read(&bad) {
+                made += 1;
+                for c in t.columns.values() {
+                    assert_eq!(c.rows(), t.rows);
+                    let values = c.values.cells().count();
+                    assert!(c.codes.iter().all(|code| (*code as usize) < values));
+                }
+            }
+        }
+    }
+    assert!(made > 0);
 }
 
 #[test]
@@ -306,7 +384,8 @@ fn nothing_is_written_in_the_project_nor_kept_by_a_server() {
     let f = Fixture::new(CSV);
     let project = files(&f.dir.join("project"));
     let mut s = Session::server(crate::ServerConfig::new(f.dir.path()).unwrap());
-    s.kept_tables.place = Place::Folder(f.cache());
+    s.set_kept_folder(f.home());
+    s.kept_tables.always = true;
     s.execute(
         "file.open",
         &json!({"path": "project/Shop.pbip", "data_root": "data"}),
@@ -335,37 +414,9 @@ fn only_the_user_may_read_the_files_and_a_folder_others_write_in_is_not_used() {
 }
 
 #[test]
-fn the_folder_keeps_to_its_size_and_drops_what_nobody_reads() {
-    let dir = TempDir::new("kept-trim");
-    let now = SystemTime::now();
-    let file = |name: &str, age: Duration| {
-        let p = dir.join(name);
-        put_at(&p, "0123456789", now - age);
-        p
-    };
-    let hour = Duration::from_secs(3600);
-    let old = file(&format!("old.{EXT}"), MAX_AGE + hour);
-    let older = file(&format!("a.{EXT}"), 3 * hour);
-    let newer = file(&format!("b.{EXT}"), 2 * hour);
-    let keep = file(&format!("keep.{EXT}"), 4 * hour);
-    let (writing, left) = (file("c.tmp1-0", hour), file("d.tmp1-0", 48 * hour));
-    let other = file("notes.txt", 2 * MAX_AGE);
-    let there = || [&old, &older, &newer, &keep, &writing, &left, &other].map(|p| p.exists());
-    trim(dir.path(), &keep, 1000, now);
-    assert_eq!(there(), [false, true, true, true, true, false, true]);
-    trim(dir.path(), &keep, 30, now);
-    assert_eq!(there(), [false, false, true, true, true, false, true]);
-}
-
-#[test]
-fn a_fast_load_is_not_kept_and_a_folder_under_git_is_seen() {
+fn a_fast_load_is_not_kept() {
     let second = Duration::from_secs(1);
     assert!(worth_it(8 * second, 50 << 20));
     assert!(!worth_it(second / 10, 0));
     assert!(!worth_it(second, 4 << 30));
-    let dir = TempDir::new("kept-git");
-    let deep = dir.join("a/b");
-    assert!(!in_git(&deep));
-    std::fs::create_dir_all(dir.join(".git")).unwrap();
-    assert!(in_git(&deep));
 }

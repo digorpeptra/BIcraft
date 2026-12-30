@@ -10,8 +10,8 @@
 //! another table filtered by as many columns is filtered through it, as `preview_eval_cross.rs`
 //! applies the selections of a page.
 //!
-//! What Power BI Desktop makes of the filter on a table that no fact ties to the others was not
-//! asked there.
+//! Where no table leads to all of them (respondents in several panels, through a bridge), each is filtered by its part, and
+//! `SUMMARIZECOLUMNS` by these columns gives no group that the filter does not hold (Power BI Desktop 2.161.851.0, G771).
 
 use std::collections::HashSet;
 use std::hash::{Hash as _, Hasher as _};
@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use super::comboset::{ComboSet, Read};
 use super::tuples::{Held, Tuples};
-use super::{ColId, Combos, Engine, FCtx, FKind, Fail, Filter, TCol, Tab, TabId, V, hops_to};
+use super::{ColId, Combos, Engine, FCtx, FKind, Fail, Filter, TCol, Tab, TabId, V, hops_to, lineage_at};
 use crate::preview::limit;
 
 /// Fewest rows of a table held as codes whose filters are made from them.
@@ -174,7 +174,7 @@ impl Engine<'_, '_> {
         }
         let (mut held, mut cards, mut tables) = (Vec::new(), Vec::new(), Vec::new());
         for c in lineage {
-            let at = cols.iter().position(|x| x.lin == Some(*c));
+            let at = lineage_at(cols, *c);
             let Some(codes) = at.and_then(|at| rows.codes_of(at, *c)) else {
                 return Ok(None);
             };
@@ -290,6 +290,17 @@ impl Engine<'_, '_> {
                 table: t,
                 cols: Arc::new(part.cols.clone()),
                 kind: FKind::Together(Arc::new(part)),
+            });
+        }
+        // (no table leads to all of them, as across a many-to-many relationship: each is filtered by its part, and a
+        // grouping by these columns still has no group that the filter does not hold, [`Engine::combos_together`])
+        if !led.iter().any(|reached| reached.len() == tables.len())
+            && let Some(t) = tables.first()
+        {
+            out.push(Filter {
+                table: *t,
+                cols: Arc::new(all.cols.clone()),
+                kind: FKind::Together(Arc::new(all.part(|_| true))),
             });
         }
         Ok(out)

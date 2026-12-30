@@ -5,7 +5,7 @@
 //! match with confidence. BIcraft's candidates, in model order:
 //!
 //! - two columns of two different tables with the same name (ignoring case and the digits that
-//!   end it) and the same data type, not a date/time, the tables not related yet (one candidate
+//!   end it; not two texts named `Column1` by default) and the same data type, not a date/time, the tables not related yet (one candidate
 //!   per pair of tables: the first match);
 //! - the session holds both columns' data, they share at least one value, and at least one side
 //!   holds unique, non-blank values: that side is the "one" side (many-to-one, single direction);
@@ -103,6 +103,16 @@ fn names_match(a: &str, b: &str) -> bool {
     sa == sb
 }
 
+/// Whether `n` is a name Power Query gives the columns of a file without headers (`Column1`). Desktop left two
+/// text columns so named, of the same unique values, unrelated, and related two of whole numbers.
+fn default_name(n: &str) -> bool {
+    let number = n
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("column"))
+        .and(n.get(6..));
+    number.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn related(m: &SemanticModel, a: &str, b: &str) -> bool {
     m.relationships.iter().any(|r| {
         (r.from_table.eq_ignore_ascii_case(a) && r.to_table.eq_ignore_ascii_case(b))
@@ -168,6 +178,9 @@ fn detect(s: &Session, tables_of: Option<&[String]>) -> Result<(Vec<Candidate>, 
                     if !names_match(&ca.name, &cb.name)
                         || ca.data_type != cb.data_type
                         || matches!(ca.data_type, DataType::Unknown | DataType::DateTime)
+                        || (ca.data_type == DataType::String
+                            && default_name(&ca.name)
+                            && default_name(&cb.name))
                     {
                         continue;
                     }

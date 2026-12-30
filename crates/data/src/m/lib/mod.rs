@@ -8,7 +8,9 @@ use std::rc::Rc;
 
 use super::described::Meta;
 use super::eval::{Interp, whole};
-use super::value::{Facet, Func, Kind, MType, Native, Num, Record, Res, Table, Value, err_about, expr_err};
+use super::value::{
+    Facet, Func, Kind, MType, Native, Num, Record, Res, Table, Value, Values, err_about, expr_err,
+};
 
 pub(crate) mod access;
 pub(crate) mod arrow;
@@ -205,6 +207,27 @@ pub(crate) fn kind_title(k: Kind) -> &'static str {
         Kind::Function => "Function",
         Kind::Type => "Type",
     }
+}
+
+/// The kind [`kind_title`] writes so; `None` for a word that is not a type's name.
+fn titled(title: &str) -> Option<Kind> {
+    const NAMED: [Kind; 14] = [
+        Kind::Logical,
+        Kind::Number,
+        Kind::Text,
+        Kind::Date,
+        Kind::DateTime,
+        Kind::DateTimeZone,
+        Kind::Time,
+        Kind::Duration,
+        Kind::Binary,
+        Kind::List,
+        Kind::Record,
+        Kind::Table,
+        Kind::Function,
+        Kind::Type,
+    ];
+    NAMED.into_iter().find(|k| kind_title(*k) == title)
 }
 
 /// Checks a builtin's arguments against its parameter types before it runs, as M does: a value
@@ -406,13 +429,21 @@ pub(crate) fn conv_err<T>(v: &Value, to: &str) -> Res<T> {
         Value::Text(t) => Some(format!("\"{}\"", crate::value::truncate(t))),
         other => types::source_of(other),
     };
-    expr_err(match shown {
+    let message = match shown {
         Some(shown) => format!("We cannot convert the value {shown} to type {to}."),
         None => format!(
             "We cannot convert a value of type {} to type {to}.",
             kind_title(v.kind())
         ),
-    })
+    };
+    let detail = match titled(to) {
+        Some(kind) => Value::record(vec![
+            ("Value", v.plain().clone()),
+            ("Type", Value::ty(MType::prim(kind))),
+        ]),
+        None => Value::Null,
+    };
+    err_about("Expression.Error", message, detail)
 }
 
 /// The error of an argument outside the values it may have, its parameter named.
@@ -435,13 +466,6 @@ pub(crate) fn distinct_fields(r: Record) -> Res<Value> {
     drop(seen);
     Ok(Value::Record(Rc::new(r)))
 }
-
-/// The error of a list or a table with fewer items than an operation reads.
-pub(crate) const NOT_ENOUGH: &str =
-    "There weren't enough elements in the enumeration to complete the operation.";
-/// The error of one with more.
-pub(crate) const TOO_MANY: &str =
-    "There were too many elements in the enumeration to complete the operation.";
 
 pub(crate) fn text(v: &Value) -> Res<&str> {
     match v {
@@ -511,7 +535,7 @@ pub(crate) fn int(v: &Value) -> Res<i64> {
     }
 }
 
-pub(crate) fn list(v: &Value) -> Res<&Rc<Vec<Value>>> {
+pub(crate) fn list(v: &Value) -> Res<&Rc<Values>> {
     match v {
         Value::List(l) => Ok(l),
         other => conv_err(other, "List"),

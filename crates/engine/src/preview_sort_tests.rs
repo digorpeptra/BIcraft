@@ -286,3 +286,69 @@ fn rows_in_order_are_not_given_keys() {
         before.iter().map(|r| r.0).collect::<Vec<_>>()
     );
 }
+
+/// Numbers sorted by what stands for each, whole numbers near one another or far apart, amounts, moments, doubles of any kind with
+/// blanks, both zeros, infinities and what is no number: the order and the ties are those of the comparisons.
+#[test]
+fn numbers_sort_as_their_comparisons_do() {
+    use super::sort::{BLOCK, numbers};
+    let n = 40 * BLOCK;
+    let odd = [
+        f64::NAN,
+        -0.0,
+        0.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        1e300,
+        -1.0 / 3.0,
+    ];
+    let kinds: [&(dyn Fn(u64) -> CellValue + Sync); 9] = [
+        &|r| CellValue::Int(r as i64 % 700),
+        &|r| CellValue::Int(r as i64),
+        &|r| CellValue::Real((r % 3_000) as f64 / 100.0 - 7.0),
+        &|r| CellValue::DateTime(45_000.0 + (r % 90_000) as f64 / 86_400.0),
+        &|r| CellValue::Decimal((r as i64 % 90_000) - 1_000),
+        &|r| CellValue::Decimal(r as i64),
+        &|r| CellValue::Decimal(900_000_000_000_000_000 + r as i64 % 900),
+        &|r| match r % 9 {
+            k if (k as usize) < odd.len() => CellValue::Real(odd[k as usize]),
+            _ => CellValue::Real((r >> 9) as f64 / 7.0),
+        },
+        &|_| CellValue::Null,
+    ];
+    for (kind, value) in kinds.into_iter().enumerate() {
+        let cell = |i: usize| match splitmix(i as u64 * 31 + kind as u64) {
+            r if r % 11 == 0 => CellValue::Null,
+            r => value(splitmix(r)),
+        };
+        let key = |i: usize| super::cell_sort_key(TextOrder::default(), &cell(i));
+        let mut want: Vec<u32> = (0..n as u32).collect();
+        want.sort_by(|a, b| super::compare_keys(&key(*a as usize), &key(*b as usize)));
+        let tie = |i: usize| {
+            i > 0 && super::compare_keys(&key(want[i] as usize), &key(want[i - 1] as usize)).is_eq()
+        };
+        let tied: Vec<bool> = (0..n).map(tie).collect();
+        let got = numbers(n, |i| super::a_number(&cell(i)));
+        assert!(got == Some((want, tied)), "kind {kind}");
+    }
+    // a text, or a whole number among others, is for the comparisons
+    let mixed = |i: usize| {
+        if i == n - 1 {
+            CellValue::Int(3)
+        } else {
+            CellValue::Real(i as f64)
+        }
+    };
+    assert!(numbers(n, |i| super::a_number(&mixed(i))).is_none());
+    for odd in [0, n - 1] {
+        let mixed = |i: usize| {
+            if i == odd {
+                CellValue::Int(3)
+            } else {
+                CellValue::Decimal(i as i64)
+            }
+        };
+        assert!(numbers(n, |i| super::a_number(&mixed(i))).is_none());
+    }
+    assert!(numbers(n, |i| (i != 7).then_some(super::sort::Number::Whole(1))).is_none());
+}

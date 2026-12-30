@@ -26,10 +26,16 @@ pub struct HuffmanCode {
     /// For the next [`PEEK`] bits of a stream: the symbol they start with and its codeword's length,
     /// 0 when it is longer (or no codeword starts so).
     peek: Vec<(u8, u8)>,
+    /// The same for two symbols when both codewords are within these bits: the symbols, the length of the
+    /// first codeword and that of both (0: only one is).
+    pairs: Vec<[u8; 4]>,
 }
 
 /// Bits looked up at once by [`HuffmanCode::decode`].
 const PEEK: u8 = 11;
+
+/// Most symbols of [`HuffmanCode::decode_few`].
+pub const FEW: usize = 16;
 
 impl HuffmanCode {
     /// Builds the code from the 128-byte nibble-packed length array of a page.
@@ -78,11 +84,21 @@ impl HuffmanCode {
             }
             at += more;
         }
+        // (the bits after the first codeword, zeros after them, start with the second one)
+        let pair = |(at, &(first, len)): (usize, &(u8, u8))| {
+            let rest = (at << len) & ((1 << PEEK) - 1);
+            let (second, more) = peek.get(rest).copied().unwrap_or_default();
+            let both = len + more;
+            let two = len > 0 && more > 0 && both <= PEEK;
+            [first, second, len, if two { both } else { 0 }]
+        };
+        let pairs = peek.iter().enumerate().map(pair).collect();
         Ok(HuffmanCode {
             lengths: *lengths,
             counts,
             symbols,
             peek,
+            pairs,
         })
     }
 
@@ -137,36 +153,59 @@ impl HuffmanCode {
         out: &mut Vec<u8>,
     ) -> Result<(), &'static str> {
         out.clear();
+        self.decode_onto(stream, (start, end), usize::MAX, out)
+    }
+
+    /// The first `most` symbols of [`HuffmanCode::decode`], after what `out` holds.
+    pub(crate) fn decode_onto(
+        &self,
+        stream: &[u8],
+        (start, end): (u64, u64),
+        most: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), &'static str> {
         if end < start {
             return Err("string ends before it starts");
         }
-        out.reserve(usize::try_from((end - start) / 2).unwrap_or(0).min(1 << 20));
+        let full = out.len().saturating_add(most);
+        out.reserve(
+            usize::try_from((end - start) / 2)
+                .unwrap_or(0)
+                .min(most)
+                .min(1 << 20),
+        );
         let mut pos = start;
-        // several symbols of each eight bytes, short of the end
-        while pos.saturating_add(64) <= end
+        // several symbols of each eight bytes, two at a time where they are short
+        while pos < end
+            && out.len() < full
             && let Some(mut bits) = bits_at(stream, pos)
         {
+            // 49 bits or more are there, some of them after the end
+            let left = u8::try_from(end - pos).unwrap_or(u8::MAX);
             let mut read = 0u8;
-            // 49 bits or more are there
-            while read <= 48 - PEEK {
-                let (symbol, len) = self
-                    .peek
-                    .get((bits >> (64 - PEEK)) as usize)
-                    .copied()
-                    .unwrap_or_default();
-                if len == 0 {
+            let mut long = false;
+            while read <= 48 - PEEK && read < left {
+                let at = (bits >> (64 - PEEK)) as usize;
+                let [first, second, one, both] = self.pairs.get(at).copied().unwrap_or_default();
+                let len = if both > 0 && read + both <= left {
+                    out.extend_from_slice(&[first, second]);
+                    both
+                } else if one > 0 && read + one <= left {
+                    out.push(first);
+                    one
+                } else {
+                    long = true;
                     break;
-                }
-                out.push(symbol);
+                };
                 bits <<= len;
                 read += len;
             }
             pos += u64::from(read);
-            if read <= 48 - PEEK {
+            if long {
                 out.push(self.symbol(stream, &mut pos, end)?);
             }
         }
-        while pos < end {
+        while pos < end && out.len() < full {
             let (symbol, len) = self.peeked(stream, pos).unwrap_or_default();
             if len > 0 && u64::from(len) <= end - pos {
                 out.push(symbol);
@@ -175,7 +214,46 @@ impl HuffmanCode {
                 out.push(self.symbol(stream, &mut pos, end)?);
             }
         }
+        out.truncate(full);
         Ok(())
+    }
+
+    /// The first `most` symbols of [`HuffmanCode::decode_onto`] into `out`, how many there are, and the bits they
+    /// take; `None`: one is not told by the bits looked at once, and they are to be decoded that way.
+    #[inline]
+    pub(crate) fn decode_few(
+        &self,
+        stream: &[u8],
+        (start, end): (u64, u64),
+        most: usize,
+        out: &mut [u8; FEW + 1],
+    ) -> Option<(usize, u64)> {
+        let pairs = self.pairs.first_chunk::<{ 1 << PEEK }>()?;
+        let (mut pos, mut n) = (start, 0usize);
+        while n < most && pos < end {
+            let mut bits = bits_at(stream, pos)?;
+            // (49 bits are there)
+            let left = u8::try_from(end - pos).unwrap_or(u8::MAX);
+            let mut read = 0u8;
+            while read <= 49 - PEEK && n < most && read < left {
+                let at = (bits >> (64 - PEEK)) as usize;
+                let [first, second, one, both] = pairs.get(at).copied().unwrap_or_default();
+                *out.get_mut(n..)?.first_chunk_mut::<2>()? = [first, second];
+                let len = if both > 0 && read + both <= left {
+                    n += 2;
+                    both
+                } else if one > 0 && read + one <= left {
+                    n += 1;
+                    one
+                } else {
+                    return None;
+                };
+                bits <<= len;
+                read += len;
+            }
+            pos += u64::from(read);
+        }
+        Some((n.min(most), pos - start))
     }
 
     /// The symbol whose codeword the bits from `pos` start with, and its length (0: a longer one);
@@ -212,6 +290,63 @@ impl HuffmanCode {
             code <<= 1;
         }
         Err("invalid codeword")
+    }
+}
+
+/// Beginnings a [`Starts`] finds by their bits.
+const MET: usize = 1 << 12;
+
+/// The beginnings of the texts of a page met so far, by the bits they are written with: texts that begin alike, as codes
+/// and names do, are decoded once.
+pub(crate) struct Starts {
+    /// The bits a beginning is looked for by: no fewer than those of any that is held.
+    bits: u32,
+    /// These bits, how many characters they are, and the number of the beginning.
+    met: Vec<(u64, u32, u16)>,
+}
+
+impl Starts {
+    pub(crate) fn new() -> Starts {
+        Starts {
+            bits: 1,
+            met: vec![(0, 0, 0); MET],
+        }
+    }
+
+    /// Forgets the beginnings, which another page writes with other bits.
+    pub(crate) fn clear(&mut self) {
+        self.met.fill((0, 0, 0));
+        self.bits = 1;
+    }
+
+    fn slot(own: u64) -> usize {
+        (own.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize
+    }
+
+    /// The number of the beginning of `most` symbols that `stream` has between two bits, if it was met.
+    #[inline]
+    pub(crate) fn met(&self, stream: &[u8], (start, end): (u64, u64)) -> Option<u16> {
+        let own = bits_at(stream, start)? >> (64 - self.bits);
+        let (key, bits, number) = *self.met.get(Self::slot(own))?;
+        ((key, bits) == (own, self.bits) && end.checked_sub(start)? >= u64::from(self.bits)).then_some(number)
+    }
+
+    /// Notes that what `stream` has between two bits begins as the beginning `number`, all of whose symbols, as many as
+    /// are looked for, take `took` bits.
+    pub(crate) fn note(&mut self, stream: &[u8], (start, end): (u64, u64), took: u64, number: u16) {
+        // (a beginning of more bits than are looked at once is not told by them)
+        if !(1..=49).contains(&took) {
+            return;
+        }
+        self.bits = self.bits.max(took as u32);
+        let Some(own) = bits_at(stream, start).map(|b| b >> (64 - self.bits)) else {
+            return;
+        };
+        if let Some(held) = self.met.get_mut(Self::slot(own))
+            && end.saturating_sub(start) >= u64::from(self.bits)
+        {
+            *held = (own, self.bits, number);
+        }
     }
 }
 
@@ -367,6 +502,55 @@ mod tests {
     }
 
     /// A dominant symbol gets a 1-bit code, as in engine-written pages.
+    /// G838: symbols read two at a time are those read bit by bit, from any codeword to any other, and
+    /// where the stream is cut inside one too.
+    #[test]
+    fn symbols_by_twos_are_those_read_one_by_one() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut refused = 0;
+        for round in 0..400 {
+            let mut freqs = [0u64; 256];
+            for _ in 0..2 + next(60) {
+                freqs[next(256)] = 1 << next(1 + round % 30);
+            }
+            let code = HuffmanCode::from_lengths(&crate::encode::limited_code_lengths(&freqs)).unwrap();
+            let used: Vec<u8> = (0..=255u8).filter(|s| freqs[usize::from(*s)] > 0).collect();
+            let mut w = BitWriter::new();
+            let mut starts = vec![0];
+            for _ in 0..next(80) {
+                let (c, l) = code.codeword(used[next(used.len())]).unwrap();
+                w.push(c, l);
+                starts.push(w.bit_len());
+            }
+            let stream = w.into_bytes();
+            for _ in 0..10 {
+                let (a, b) = (starts[next(starts.len())], starts[next(starts.len())]);
+                let (start, end) = (a.min(b), a.max(b) + next(3) as u64);
+                let one_by_one = || {
+                    let (mut pos, mut out) = (start, Vec::new());
+                    while pos < end {
+                        out.push(code.symbol(&stream, &mut pos, end)?);
+                    }
+                    Ok::<_, &'static str>(out)
+                };
+                let want = one_by_one();
+                refused += usize::from(want.is_err());
+                assert_eq!(
+                    code.decode(&stream, start, end),
+                    want,
+                    "round {round}, {start}..{end}"
+                );
+            }
+        }
+        assert!(refused > 50, "{refused}");
+    }
+
     #[test]
     fn one_bit_codes_decode() {
         let mut lengths = [0u8; 256];

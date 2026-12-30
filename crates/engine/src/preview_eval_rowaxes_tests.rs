@@ -342,6 +342,7 @@ fn setting(name: &str, default: u64) -> u64 {
 
 #[test]
 fn a_measure_for_each_row_agrees_with_the_reference() {
+    let _evaluator = crate::preview::by_evaluator();
     let cases = setting("BICRAFT_FUZZ_CASES", 300);
     let mut r = Rng(setting("BICRAFT_FUZZ_SEED", 643));
     let mut s = Session::new();
@@ -378,6 +379,10 @@ fn a_measure_for_each_row_agrees_with_the_reference() {
             format!("EVALUATE SUMMARIZECOLUMNS({}){by}", args.join(", "))
         };
         let want = evaluate(&mut s, &query, false);
+        if let Some(why) = super::batch::plan_differs(&s, &query, &want, 1e3) {
+            panic!("case {case}: {why}");
+        }
+        s.execute("dax.clear_cache", &json!({})).unwrap();
         for way in ["cold", "warm", "row by row"] {
             // (a row turned into filters by itself, `preview_eval_onerow.rs`)
             set_cells_off(way == "row by row");
@@ -513,6 +518,7 @@ fn values_of_two_tables_kept_together_add_up_pair_by_pair() {
 /// The usual ways to ask a measure for each row are computed for all the cells at once.
 #[test]
 fn usual_measures_of_rows_are_computed_at_once() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = model_of(&mut Rng(7), 20, false);
     let mut left = Vec::new();
     for body in [
@@ -555,6 +561,7 @@ fn usual_measures_of_rows_are_computed_at_once() {
 /// whichever way it is written.
 #[test]
 fn a_calculated_column_of_the_row_before_is_computed_at_once() {
+    let _evaluator = crate::preview::by_evaluator();
     let model = bicraft_tmsl::read(
         r#"{"name": "m", "model": {"tables": [{"name": "Sub", "columns": [
             {"name": "Id", "dataType": "int64", "sourceColumn": "Id"},

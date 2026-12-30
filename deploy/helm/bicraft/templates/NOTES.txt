@@ -13,7 +13,7 @@ From your machine:
   then send the header "Host: {{ include "bicraft.fullname" . }}:{{ .Values.service.port }}"
   (or add 127.0.0.1:{{ .Values.service.port }} to auth.allowedHosts).
 
-Memory: pod limit {{ include "bicraft.podMemoryMiB" . }} MiB = BICRAFT_MEMORY_LIMIT {{ .Values.model.memoryLimitMiB }} MiB + 64 MiB.
+Memory: pod limit {{ include "bicraft.podMemoryMiB" . }} MiB = BICRAFT_MEMORY_LIMIT {{ .Values.model.memoryLimitMiB }} MiB, half of it and 256 MiB.
 Nothing is saved implicitly on shutdown: save with file.save before upgrades and restarts.
 {{- if .Values.metrics.enabled }}
 

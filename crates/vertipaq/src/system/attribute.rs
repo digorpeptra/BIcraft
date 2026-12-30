@@ -2,12 +2,17 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
-use super::sorting::{Placed, by_whole_keys, kept_of, sort_on_threads, text_order};
+use super::sorting::{Placed, by_whole_keys, kept_of, sort_on_threads, sorted_texts, text_order};
 use super::{
     BLANK_DATA_ID, Collation, SystemColumn, SystemTableData, SystemTableError, SystemTableKind, check_rows,
 };
-use crate::CellValue;
+use crate::encode::on_threads;
+use crate::{CellValue, CodedColumn, FIRST_DATA_ID, TextPool};
+
+/// Texts whose units a thread counts at once.
+const COUNTED: usize = 1 << 16;
 
 /// Options of [`build_attribute_hierarchy_with`].
 #[derive(Debug, Clone, Copy)]
@@ -33,9 +38,6 @@ impl Default for AttributeHierarchyOptions<'_> {
 /// A built attribute hierarchy (`H$` system table plus the `AttributeHierarchyStorage` facts).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttributeHierarchy {
-    /// Member data ids in sort order: `members[p]` is the data id at position `p`. The blank
-    /// member (data id 2) is included when the column has blanks.
-    pub members: Vec<u32>,
     /// The `H$` table: `POS_TO_ID` and, if requested, `ID_TO_POS`.
     pub table: SystemTableData,
     /// `AttributeHierarchyStorage.MaterializationType`: 0 with `ID_TO_POS`, 1 without.
@@ -48,7 +50,18 @@ pub struct AttributeHierarchy {
     pub max_value: Option<CellValue>,
     /// `StringValueMaxLength`: longest string member in UTF-16 units (0 for other types).
     pub string_value_max_length: u64,
-    positions: Positions,
+    positions: OfMembers,
+}
+
+/// The positions of the members of a hierarchy, found when one is asked for unless they were before: they follow
+/// from its members, so that two hierarchies of the same ones do not differ by them.
+#[derive(Debug, Clone, Default)]
+struct OfMembers(OnceLock<Positions>);
+
+impl PartialEq for OfMembers {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The place of each data id in a list of distinct ones.
@@ -128,7 +141,25 @@ impl PartialEq for Positions {
 impl AttributeHierarchy {
     /// Sort position of a data id (`None` if it is not a member).
     pub fn position_of(&self, data_id: u32) -> Option<u32> {
-        self.positions.get(data_id)
+        let none = |_| Positions::Sorted(Vec::new());
+        let positions = self
+            .positions
+            .0
+            .get_or_init(|| Positions::of(self.members()).unwrap_or_else(none));
+        positions.get(data_id)
+    }
+
+    /// Member data ids in sort order: `members()[p]` is the data id at position `p`. The blank
+    /// member (data id 2) is included when the column has blanks. They are held once, in the `H$` table.
+    pub fn members(&self) -> &[u32] {
+        let of = self.table.columns.first().map_or(&[][..], |c| &c.values);
+        let count = usize::try_from(self.distinct_data_count).unwrap_or(usize::MAX);
+        of.get(..count).unwrap_or_default()
+    }
+
+    /// Its `H$` table, all that is written of it: the rest is let go of.
+    pub fn into_written(self) -> SystemTableData {
+        self.table
     }
 
     /// The member order of a stored attribute hierarchy: the first `DistinctDataCount` values
@@ -138,19 +169,19 @@ impl AttributeHierarchy {
     pub fn from_members(members: Vec<u32>) -> Result<Self, SystemTableError> {
         check_rows(members.len())?;
         let positions = Positions::of(&members).map_err(SystemTableError::DuplicateDataId)?;
+        let count = members.len() as u64;
         Ok(AttributeHierarchy {
             table: SystemTableData {
                 kind: SystemTableKind::AttributeHierarchy,
-                columns: vec![SystemColumn::new("POS_TO_ID", members.clone(), 0, 32, 7)],
-                records_per_segment: (members.len() as u64).max(1),
+                columns: vec![SystemColumn::new("POS_TO_ID", members, 0, 32, 7)],
+                records_per_segment: count.max(1),
             },
             materialization_type: 0,
-            distinct_data_count: members.len() as u64,
-            members,
+            distinct_data_count: count,
             min_value: None,
             max_value: None,
             string_value_max_length: 0,
-            positions,
+            positions: OfMembers(positions.into()),
         })
     }
 }
@@ -194,17 +225,221 @@ pub fn build_attribute_hierarchy_with(
     };
     let order = order.unwrap_or_else(|| sorted_order(entries, collation, options));
     let members: Vec<u32> = order.iter().filter_map(|&i| ids.get(i).copied()).collect();
-
-    let non_blank = members.len() - usize::from(has_blank);
-    let stored_len = non_blank + 3;
-    let mut pos_to_id = members.clone();
-    pos_to_id.resize(stored_len.max(members.len()), 0);
-
+    let sorted = order.iter().filter_map(|&i| entries.get(i));
+    let mut non_blank_members = sorted.filter(|(id, _)| *id != BLANK_DATA_ID);
+    let ends = Ends {
+        min_value: non_blank_members.clone().next().map(|(_, v)| v.clone()),
+        max_value: non_blank_members.next_back().map(|(_, v)| v.clone()),
+        longest: entries
+            .iter()
+            .filter_map(|(_, v)| match v {
+                CellValue::Text(t) => Some(units_of(t)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0),
+    };
+    drop((order, places, ids));
     let positions = Positions::of(&members).map_err(SystemTableError::DuplicateDataId)?;
-    let member_count = u32::try_from(members.len()).unwrap_or(u32::MAX);
+    let positions = OfMembers(positions.into());
+    hierarchy_of(members, (has_blank, max_id), ends, options.id_to_pos, positions)
+}
 
-    let mut columns = vec![SystemColumn::new("POS_TO_ID", pos_to_id, 0, 32, 7)];
-    if options.id_to_pos {
+/// The UTF-16 units of a text.
+fn units_of(t: &str) -> u64 {
+    if t.is_ascii() {
+        t.len() as u64
+    } else {
+        t.encode_utf16().count() as u64
+    }
+}
+
+/// The places of `texts` in the order of `collation`, for [`build_text_hierarchy`]: apart from it, since sorting
+/// takes the most memory and needs nothing else of the column.
+pub fn text_places(texts: &TextPool, collation: &Collation) -> Vec<u32> {
+    let run = sorted_texts(texts, collation);
+    let mut places = Vec::with_capacity(run.len().saturating_add(1));
+    places.extend(run.into_iter().map(|(_, place)| place));
+    places
+}
+
+/// [`build_attribute_hierarchy_with`] of a hash-encoded column of texts, sorted by their own values: `texts`
+/// are its dictionary, in the order of their ids, and `places` theirs in the order of their values
+/// ([`text_places`]); `has_blank`: some row is blank.
+pub fn build_text_hierarchy(
+    texts: &TextPool,
+    places: Vec<u32>,
+    has_blank: bool,
+) -> Result<AttributeHierarchy, SystemTableError> {
+    check_rows(texts.len().saturating_add(1))?;
+    let text = |place: Option<&u32>| {
+        let text = texts.get(*place? as usize)?;
+        Some(CellValue::Text(text.to_string()))
+    };
+    let longest = on_threads(texts.len().div_ceil(COUNTED), |b| {
+        let from = b.saturating_mul(COUNTED);
+        let places = from..from.saturating_add(COUNTED).min(texts.len());
+        let units = places.map(|place| texts.get(place).map_or(0, units_of));
+        units.max().unwrap_or(0)
+    });
+    let ends = Ends {
+        min_value: text(places.first()),
+        max_value: text(places.last()),
+        longest: longest.into_iter().max().unwrap_or(0),
+    };
+    let mut members = places;
+    for place in &mut members {
+        *place = place.saturating_add(FIRST_DATA_ID);
+    }
+    if has_blank {
+        members.insert(0, BLANK_DATA_ID);
+    }
+    let last = u32::try_from(texts.len()).unwrap_or(u32::MAX);
+    let max_id = last.saturating_add(FIRST_DATA_ID - 1);
+    // (the places of a pool's texts are all different)
+    hierarchy_of(members, (has_blank, max_id), ends, true, OfMembers::default())
+}
+
+/// The hierarchy of a column of numbers whose non-blank data ids, `members`, are in the order of their values:
+/// those of a value-encoded column, ascending, or [`number_members`]. `ends`: the least and the greatest value.
+/// [`build_attribute_hierarchy_with`] makes the same one of the entries.
+pub fn build_ordered_hierarchy(
+    mut members: Vec<u32>,
+    has_blank: bool,
+    ends: [Option<CellValue>; 2],
+    id_to_pos: bool,
+) -> Result<AttributeHierarchy, SystemTableError> {
+    check_rows(members.len().saturating_add(1))?;
+    let max_id = members.iter().copied().max().unwrap_or(BLANK_DATA_ID);
+    if has_blank {
+        members.insert(0, BLANK_DATA_ID);
+    }
+    let [min_value, max_value] = ends;
+    let ends = Ends {
+        min_value,
+        max_value,
+        longest: 0,
+    };
+    hierarchy_of(
+        members,
+        (has_blank, max_id),
+        ends,
+        id_to_pos,
+        OfMembers::default(),
+    )
+}
+
+/// The data ids of the distinct values of a column but its blank, in the order of the values: numbers of one
+/// kind, each with an id of its own (`ids`, by code). `None` for others.
+pub fn number_members(values: &CodedColumn, ids: &[u32]) -> Option<Vec<u32>> {
+    let key = &number_keys(values)?;
+    let ids = ids
+        .get(1..)
+        .filter(|ids| ids.len().checked_add(1) == Some(values.distinct_len()))?;
+    let parts: Vec<(usize, &[u32])> = (1..).step_by(COUNTED).zip(ids.chunks(COUNTED)).collect();
+    // numbers that grow from row to row are in order: nothing is held to sort them
+    let grows = on_threads(parts.len(), |i| {
+        let (from, ids) = parts.get(i)?;
+        let mut last = from.checked_sub(1).filter(|before| *before > 0).map(key);
+        for code in *from..from.saturating_add(ids.len()) {
+            let now = Some(key(code));
+            if last.is_some_and(|last| Some(last) >= now) || now == Some(None) {
+                return None;
+            }
+            last = now;
+        }
+        Some(())
+    });
+    if grows.iter().all(Option::is_some) {
+        return Some(ids.to_vec());
+    }
+    // (each written in its place, not held by parts and then together)
+    let mut keys: Vec<Placed> = vec![(0, 0); ids.len()];
+    let places: Vec<_> = keys.chunks_mut(COUNTED).map(|k| Mutex::new(Some(k))).collect();
+    let placed = on_threads(parts.len(), |i| {
+        let (from, ids) = parts.get(i)?;
+        let places = places.get(i)?.lock().ok()?.take()?;
+        for ((code, id), place) in (*from..).zip(*ids).zip(places) {
+            *place = (key(code)?, *id);
+        }
+        Some(())
+    });
+    drop(places);
+    if placed.iter().any(Option::is_none) {
+        return None;
+    }
+    if !keys.is_sorted() {
+        sort_on_threads(&mut keys);
+    }
+    // (in room of their own: collected, they would keep that of the keys)
+    let mut members = Vec::with_capacity(keys.len().saturating_add(3));
+    members.extend(keys.into_iter().map(|(_, id)| id));
+    Some(members)
+}
+
+/// What orders the distinct values of a column by code: `None` for one that is no number, or of another kind than the
+/// first. `None` for a column of texts or of blanks.
+fn number_keys(values: &CodedColumn) -> Option<impl Fn(usize) -> Option<u64> + Sync + '_> {
+    if values.pool().is_some() {
+        return None;
+    }
+    // (cells or not, each is read where it is)
+    let kind = CellValue::from(values.value(1)?);
+    let kind = std::mem::discriminant(&kind);
+    Some(move |code: usize| {
+        let v = CellValue::from(values.value(u32::try_from(code).ok()?)?);
+        let same = std::mem::discriminant(&v) == kind;
+        // (whatever its bits, what is no number is stored as one of them)
+        let v = match v {
+            CellValue::Real(r) | CellValue::DateTime(r) if r.is_nan() => CellValue::Real(f64::NAN),
+            v => v,
+        };
+        number_key(&v).filter(|_| same)
+    })
+}
+
+/// Whether the distinct values of a column but its blank are numbers of one kind, which [`number_members`] orders.
+pub fn are_numbers_alike(values: &CodedColumn) -> bool {
+    let key = number_keys(values);
+    key.is_some_and(|key| values.numbers().is_some() || (1..values.distinct_len()).all(|c| key(c).is_some()))
+}
+
+/// A word that orders numbers of one kind; `None` for another value.
+fn number_key(v: &CellValue) -> Option<u64> {
+    // the order of signed numbers as that of unsigned ones
+    let signed = |n: i64| n as u64 ^ (1 << 63);
+    Some(match v {
+        CellValue::Int(n) | CellValue::Decimal(n) => signed(*n),
+        CellValue::Real(_) | CellValue::DateTime(_) => {
+            // as `f64::total_cmp` orders them
+            let bits = number(v)?.to_bits() as i64;
+            signed(bits ^ (((bits >> 63) as u64) >> 1) as i64)
+        }
+        CellValue::Null | CellValue::Text(_) | CellValue::Bool(_) => return None,
+    })
+}
+
+/// The least and the greatest value of a hierarchy, and the units of its longest text.
+struct Ends {
+    min_value: Option<CellValue>,
+    max_value: Option<CellValue>,
+    longest: u64,
+}
+
+/// The hierarchy of `members`, data ids up to `max_id` in the order of their values.
+fn hierarchy_of(
+    members: Vec<u32>,
+    (has_blank, max_id): (bool, u32),
+    ends: Ends,
+    id_to_pos: bool,
+    positions: OfMembers,
+) -> Result<AttributeHierarchy, SystemTableError> {
+    let count = members.len();
+    let non_blank = count - usize::from(has_blank);
+    let stored_len = non_blank + 3;
+    let member_count = u32::try_from(count).unwrap_or(u32::MAX);
+
+    let id_to_pos = if id_to_pos {
         let len = usize::try_from(max_id)
             .ok()
             .and_then(|m| m.checked_add(1))
@@ -219,35 +454,29 @@ pub fn build_attribute_hierarchy_with(
                 *slot = u32::try_from(p).unwrap_or(u32::MAX);
             }
         }
-        columns.push(SystemColumn::new("ID_TO_POS", id_to_pos, 0, 32, 5));
-    }
-
-    let sorted = order.iter().filter_map(|&i| entries.get(i));
-    let mut non_blank_members = sorted.filter(|(id, _)| *id != BLANK_DATA_ID);
-    let min_value = non_blank_members.clone().next().map(|(_, v)| v.clone());
-    let max_value = non_blank_members.next_back().map(|(_, v)| v.clone());
-    let string_value_max_length = entries
-        .iter()
-        .filter_map(|(_, v)| match v {
-            CellValue::Text(t) if t.is_ascii() => Some(t.len() as u64),
-            CellValue::Text(t) => Some(t.encode_utf16().count() as u64),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
+        Some(id_to_pos)
+    } else {
+        None
+    };
+    let materialization_type = if id_to_pos.is_some() { 0 } else { 1 };
+    // (three places more at most: no room is made for as many again)
+    let mut pos_to_id = members;
+    pos_to_id.reserve_exact(stored_len.saturating_sub(count));
+    pos_to_id.resize(stored_len.max(count), 0);
+    let mut columns = vec![SystemColumn::new("POS_TO_ID", pos_to_id, 0, 32, 7)];
+    columns.extend(id_to_pos.map(|places| SystemColumn::new("ID_TO_POS", places, 0, 32, 5)));
 
     Ok(AttributeHierarchy {
         table: SystemTableData {
             kind: SystemTableKind::AttributeHierarchy,
             columns,
-            records_per_segment: (members.len() as u64).max(1),
+            records_per_segment: (count as u64).max(1),
         },
-        materialization_type: if options.id_to_pos { 0 } else { 1 },
-        distinct_data_count: members.len() as u64,
-        members,
-        min_value,
-        max_value,
-        string_value_max_length,
+        materialization_type,
+        distinct_data_count: count as u64,
+        min_value: ends.min_value,
+        max_value: ends.max_value,
+        string_value_max_length: ends.longest,
         positions,
     })
 }
@@ -291,8 +520,6 @@ fn number_order(entries: &[(u32, CellValue)], places: &Positions) -> Option<Vec<
         .iter()
         .map(|(_, v)| v)
         .find(|v| !matches!(v, CellValue::Null))?;
-    // the order of signed numbers as that of unsigned ones
-    let signed = |n: i64| n as u64 ^ (1 << 63);
     let mut blank = None;
     let mut keys: Vec<Placed> = Vec::with_capacity(entries.len());
     for (i, (id, v)) in entries.iter().enumerate() {
@@ -303,13 +530,7 @@ fn number_order(entries: &[(u32, CellValue)], places: &Positions) -> Option<Vec<
                 0
             }
             v if kind(v) != kind(first) => return None,
-            CellValue::Int(n) | CellValue::Decimal(n) => signed(*n),
-            CellValue::Real(_) | CellValue::DateTime(_) => {
-                // as `f64::total_cmp` orders them
-                let bits = number(v)?.to_bits() as i64;
-                signed(bits ^ (((bits >> 63) as u64) >> 1) as i64)
-            }
-            CellValue::Text(_) | CellValue::Bool(_) => return None,
+            v => number_key(v)?,
         };
         keys.push((key, *id));
     }
@@ -441,7 +662,7 @@ mod tests {
             (5, CellValue::Int(20)),
         ];
         let h = build_attribute_hierarchy(&entries, &Collation::default()).unwrap();
-        assert_eq!(h.members, [4, 5, 3]);
+        assert_eq!(h.members(), [4, 5, 3]);
         assert_eq!(h.table.columns[0].values, [4, 5, 3, 0, 0, 0]);
         assert_eq!(h.table.columns[1].values, [0, 3, 0, 2, 0, 1]);
         assert_eq!(h.table.records_per_segment, 3);
@@ -467,7 +688,7 @@ mod tests {
             let mut want: Vec<&(u32, CellValue)> = entries.iter().collect();
             want.sort_by(|a, b| compare_values(&a.1, &b.1, &c).then(a.0.cmp(&b.0)));
             let want: Vec<u32> = want.iter().map(|e| e.0).collect();
-            assert_eq!(h.members, want, "{culture}");
+            assert_eq!(h.members(), want, "{culture}");
         }
     }
 
@@ -498,7 +719,7 @@ mod tests {
                 let h = build_attribute_hierarchy_with(&entries, &c, &options).unwrap();
                 let value = |id: u32| &entries.iter().find(|e| e.0 == id).unwrap().1;
                 let key = |id: u32| by.map(|b| &b.iter().find(|e| e.0 == id).unwrap().1);
-                for w in h.members.windows(2) {
+                for w in h.members().windows(2) {
                     let first = match (key(w[0]), key(w[1])) {
                         (Some(a), Some(b)) => compare_values(a, b, &c),
                         _ => Ordering::Equal,
@@ -637,7 +858,7 @@ mod tests {
     fn blank_sorts_first_and_takes_a_reserved_slot() {
         let entries = [(3, text("b")), (2, CellValue::Null), (4, text("a"))];
         let h = build_attribute_hierarchy(&entries, &Collation::default()).unwrap();
-        assert_eq!(h.members, [2, 4, 3]);
+        assert_eq!(h.members(), [2, 4, 3]);
         assert_eq!(h.table.columns[0].values, [2, 4, 3, 0, 0]);
         assert_eq!(h.table.columns[1].values, [0, 3, 0, 2, 1]);
         assert_eq!(h.distinct_data_count, 3);

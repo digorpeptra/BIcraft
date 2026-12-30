@@ -313,7 +313,6 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 .tl a { pointer-events: auto; color: inherit; }
 .pl { position: absolute; overflow: hidden; }
 .pl > svg { position: absolute; left: 0; top: 0; display: block; overflow: hidden; }
-.rb.fake { opacity: .5; filter: saturate(.5); }
 .nod {
   position: absolute; right: 3px; bottom: 3px; z-index: 5; max-width: calc(100% - 6px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font: 600 10px/15px system-ui, -apple-system, "Segoe UI", sans-serif; padding: 0 6px; border-radius: 8px; background: rgba(50, 49, 48, .78); color: #fff; cursor: help;
@@ -1118,7 +1117,8 @@ function ixRect(P, x, y, w, hh, act, tip) {
 }
 // Equal values: the engine writes the values a selection or a colour names as the rows spell them
 // (docs/view-snapshot.md), a browser cannot tell which texts the model's language takes for one.
-const ixSame = (a, b) => a === b || (a == null && b == null);
+// (a long whole number is its digits in a point made here, a number in what the engine answers)
+const ixSame = (a, b) => a === b || (a == null && b == null) || (typeof a !== typeof b && /^-?\d{16,19}$/.test(a) && Number(a) === Number(b));
 // The grouping values of category i and series j of a chart (chartData) as a view.interact point.
 function cdPoint(cd, i, j) {
   const p = [];
@@ -1631,7 +1631,7 @@ function tellVisual(v, kind, ctx, drawn) {
   const grid = kind === 'table' || kind === 'matrix';
   if (!grid && kind && !CHARTS.has(kind) || str(obj(v.data).status) !== 'ok') return null;
   const ds = dataset(v, kind, ctx), cols = ds.cols.slice(0, TOLD_COLS), rows = ds.rows;
-  if (ds.fake || !cols.length || !rows.length) return null;
+  if (!cols.length || !rows.length) return null;
   const text = (r, i) => { const x = rows[r][i]; return x == null ? U('blank', '(Vide)', '(Blank)') : clip(fmtCell(x, cellCol(rows[r], i, cols[i]), ctx), 200); };
   const heads = cols.map((c, i) => i).filter(i => ['cat', 'col', 'leg'].includes(cols[i].rc) || cols[i].kind === 'column' && !cols[i].fn);
   const label = r => heads.map(i => text(r, i)).join(', ');
@@ -1963,8 +1963,6 @@ const WORDS = new Map([
   [" by ", [" nach ", " por ", " por ", " / ", " / "]],
   ["filters not applied", ["nicht angewendete Filter", "filtros no aplicados", "filtros não aplicados", "適用されていないフィルター", "未应用的筛选器"]],
   ["dynamic format strings: ", ["dynamische Formatzeichenfolgen: ", "cadenas de formato dinámicas: ", "cadeias de formato dinâmicas: ", "動的な書式指定文字列：", "动态格式字符串："]],
-  ["no data in the snapshot", ["keine Daten im Snapshot", "no hay datos en la instantánea", "sem dados no instantâneo", "スナップショットにデータがありません", "快照中没有数据"]],
-  ["Preview with made-up values — ", ["Vorschau mit erfundenen Werten — ", "Vista previa con valores ficticios — ", "Prévia com valores fictícios — ", "架空の値によるプレビュー — ", "使用虚构值的预览 — "]],
   ["Scroll", ["Scrollen", "Desplazar", "Rolar", "スクロール", "滚动"]],
   [": ", [": ", ": ", ": ", "：", "："]],
   ["items", ["Elemente", "elementos", "itens", "項目", "项"]],
@@ -1988,7 +1986,6 @@ const WORDS = new Map([
   ["The value must fall on a step of ", ["Der Wert muss auf einem Schritt liegen von ", "El valor debe caer en un incremento de ", "O valor deve cair em um incremento de ", "値は次の刻みに合わせてください：", "值必须符合步长："]],
   ["The only value is ", ["Der einzige Wert ist ", "El único valor es ", "O único valor é ", "使用できる値は次の1つだけです：", "唯一的值为 "]],
   ["Text box (text not in the snapshot)", ["Textfeld (Text nicht im Snapshot)", "Cuadro de texto (el texto no está en la instantánea)", "Caixa de texto (texto ausente do instantâneo)", "テキストボックス（テキストはスナップショットにありません）", "文本框 (快照中没有文本)"]],
-  ["no data · preview", ["keine Daten · Vorschau", "sin datos · vista previa", "sem dados · prévia", "データなし · プレビュー", "无数据 · 预览"]],
   ["filters ignored", ["Filter ignoriert", "filtros omitidos", "filtros ignorados", "フィルターを無視", "已忽略筛选器"]],
   ["Pending selection: click \"Apply all slicers\"", ["Ausstehende Auswahl: auf „Alle Datenschnitte anwenden“ klicken", "Selección pendiente: haga clic en «Aplicar todas las segmentaciones»", "Seleção pendente: clique em “Aplicar todas as segmentações de dados”", "保留中の選択：「すべてのスライサーを適用」をクリックしてください", "待处理的选择：请单击“应用所有切片器”"]],
   ["pending", ["ausstehend", "pendiente", "pendente", "保留中", "待处理"]],
@@ -2040,7 +2037,7 @@ const T = (fr, en) => {
 };
 // Generated visual text (auto titles, (Blank), Total, slicer All…) follows the snapshot's UI
 // language (`ui.strings`, M10.2); the viewer's own chrome follows the browser.
-const UI_KEYS = new Set(['and', 'list_separator', 'blank', 'total', 'all', 'multiple_selections', 'search', 'other', 'increase', 'decrease', 'goal', 'empty_visual', 'no_filters_applied', 'negatives_not_drawn', 'first_rows_only', 'series_not_drawn', 'columns_not_drawn', 'open_in_desktop']);
+const UI_KEYS = new Set(['and', 'list_separator', 'blank', 'total', 'all', 'multiple_selections', 'search', 'other', 'increase', 'decrease', 'goal', 'empty_visual', 'no_values', 'no_values_above_zero', 'no_items', 'visual_error', 'visual_error_calculation', 'visual_error_legend', 'visual_error_sparkline_group', 'visual_error_measure', 'visual_error_value', 'visual_error_too_large', 'visual_error_by_zero', 'cause_reading', 'cause_paused', 'cause_no_data', 'cause_memory', 'cause_time', 'cause_cancelled', 'cause_roles', 'cause_field', 'cause_source', 'cause_unsupported', 'cause_fault', 'no_filters_applied', 'negatives_not_drawn', 'first_rows_only', 'series_not_drawn', 'columns_not_drawn', 'lacks_order', 'lacks_totals', 'lacks_shares', 'lacks_items', 'lacks_sparklines', 'lacks_calculations', 'lacks_highlight', 'lacks_formatting', 'not_computed', 'infinity', 'open_in_desktop']);
 function U(key, fr, en) {
   const st = isObj(S.snap) && isObj(S.snap.ui) && isObj(S.snap.ui.strings) ? S.snap.ui.strings : null;
   const x = st && UI_KEYS.has(key) ? st[key] : null;
@@ -2162,16 +2159,6 @@ function hash32(s) {
   for (let i = 0; i < s.length; i++) { x ^= s.charCodeAt(i); x = Math.imul(x, 16777619); }
   return x >>> 0;
 }
-// Deterministic PRNG (mulberry32): placeholder values depend only on the visual, never on time.
-function rngOf(seed) {
-  let a = hash32(seed) || 1;
-  return () => {
-    a = a + 0x6D2B79F5 | 0;
-    let t = Math.imul(a ^ a >>> 15, 1 | a);
-    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
-    return ((t ^ t >>> 14) >>> 0) / 4294967296;
-  };
-}
 
 // Colours: only #rgb/#rrggbb (alpha forms accepted, alpha dropped) ever reach a style or attribute.
 function hexColor(v, d) {
@@ -2250,6 +2237,9 @@ const NF = new Map();
 function nf(loc, o) {
   // groups of three digits, as FORMAT's, where a browser makes them of two past the first
   if (/^(en|hi)-IN\b/i.test(loc)) loc = 'en-US';
+  // the separators Power BI Desktop writes in Morocco, Algeria and Tunisia, where a browser has them the
+  // other way round
+  if (/^ar-(MA|DZ|TN)\b/i.test(loc)) loc = 'en-US';
   const k = loc + '|' + JSON.stringify(o);
   let f = NF.get(k);
   if (!f) {
@@ -2563,6 +2553,7 @@ function settleFormats(d, cols, rows, totals, subtotals) {
   }
 }
 function fmtVal(n, col, ctx, abbrev) {
+  if (n === Infinity || n === -Infinity) return infinityText(n);
   if (typeof n !== 'number' || !Number.isFinite(n)) return n == null ? '' : clip(str(n), 200);
   const f = str(col && col.fmt), k = f ? numFormat(f) : null, p = fmtParts(f);
   // the whole format string where the parts do not say it all: scaling commas, literal text, a
@@ -2698,6 +2689,8 @@ const MABBR = {
   'ar-MA': 'يناير فبراير مارس أبريل ماي يونيو يوليوز غشت شتنبر أكتوبر نونبر دجنبر',
   // (a name of two words: `_` is its space)
   'ar-JO': 'كانون_الثاني شباط آذار نيسان أيار حزيران تموز آب أيلول تشرين_الأول تشرين_الثاني كانون_الأول',
+  'ar-DZ': 'جانفي فيفري مارس أفريل ماي جوان جويلية أوت سبتمبر أكتوبر نوفمبر ديسمبر',
+  'ar-TN': 'جانفي فيفري مارس أفريل ماي جوان جويلية أوت سبتمبر أكتوبر نوفمبر ديسمبر',
   'he-IL': 'ינו׳ פבר׳ מרץ אפר׳ מאי יוני יולי אוג׳ ספט׳ אוק׳ נוב׳ דצמ׳',
 };
 function monthNames(loc) {
@@ -2708,7 +2701,10 @@ function monthNames(loc) {
 }
 const CUL = new Map();
 function culNames(loc) {
-  let c = CUL.get(loc);
+  // the model's own days and months, as the engine writes them (`model.date_names`)
+  const model = obj(S.snap && S.snap.model), names = locOf(model.culture) === loc ? obj(model.date_names) : {};
+  const key = names.days ? '*' + loc : loc;
+  let c = CUL.get(key);
   if (c) return c;
   const mk = (o, k) => { try { return new Intl.DateTimeFormat(loc, Object.assign({ timeZone: 'UTC' }, o)); } catch (e) { return new Intl.DateTimeFormat('en-US', Object.assign({ timeZone: 'UTC' }, o)); } };
   const part = (f, d, t) => { try { const x = f.formatToParts(d).find(p => p.type === t); return x ? x.value : ''; } catch (e) { return ''; } };
@@ -2716,8 +2712,10 @@ function culNames(loc) {
   const days = o => Array.from({ length: 7 }, (_, k) => mk(o).format(new Date(Date.UTC(2025, 0, 5 + k))));
   c = { m: months({ month: 'long' }), mg: months({ month: 'long' }, true), ma: monthNames(loc).fmt, mag: monthNames(loc).day,
     d: days({ weekday: 'long' }), da: days({ weekday: 'short' }) };
+  const own = (k, n, has) => arr(names[k]).length === n && names[k].every(x => typeof x === 'string') ? names[k] : has;
+  Object.assign(c, { m: own('months', 12, c.m), mg: own('months_genitive', 12, c.mg), d: own('days', 7, c.d), da: own('days_abbr', 7, c.da) });
   if (CUL.size > 20) CUL.clear();
-  CUL.set(loc, c);
+  CUL.set(key, c);
   return c;
 }
 // AM/PM designators of the cultures bicraft-locale knows (its data.rs; the `AMPM` date token prints
@@ -2739,7 +2737,7 @@ const AMPM = {
   'nn-NO': ['f.m.', 'e.m.'], 'is-IS': ['f.h.', 'e.h.'], 'sr-Latn-RS': ['', ''], 'ms-MY': ['PG', 'PTG'],
   'en-SG': ['am', 'pm'], 'hi-IN': ['पूर्वाह्न', 'अपराह्न'],
   'eu-ES': ['AM', 'PM'], 'gl-ES': ['a.m.', 'p.m.'], 'kk-KZ': ['AM', 'PM'], 'sr-Cyrl-RS': ['AM', 'PM'], 'th-TH': ['AM', 'PM'],
-  'ar-SA': ['ص', 'م'], 'ar-EG': ['ص', 'م'], 'ar-AE': ['ص', 'م'], 'ar-MA': ['ص', 'م'], 'ar-JO': ['ص', 'م'], 'he-IL': ['AM', 'PM'],
+  'ar-SA': ['ص', 'م'], 'ar-EG': ['ص', 'م'], 'ar-AE': ['ص', 'م'], 'ar-MA': ['ص', 'م'], 'ar-JO': ['ص', 'م'], 'ar-DZ': ['ص', 'م'], 'ar-TN': ['ص', 'م'], 'he-IL': ['AM', 'PM'],
 };
 function ampmOf(culture) {
   const c = str(culture).trim().replace(/_/g, '-').toLowerCase(), names = Object.keys(AMPM);
@@ -2863,16 +2861,18 @@ const DPAT = {
   'kk-KZ': ["dd/MM/yyyy", "yyyy'\u202fж. 'd' 'MMMM', 'dddd", "HH:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
   'sr-Cyrl-RS': ["d/M/yyyy'.'", "dddd', 'd'. 'MMMM' 'yyyy'.'", "HH:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
   'th-TH': ["d/M/yyyy", "dddd'ที่ 'd' 'MMMM' พ.ศ. 'yyyy", "HH:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
-  'ar-SA': ["d/M/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
-  'ar-EG': ["d/M/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
-  'ar-AE': ["d/M/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
-  'ar-MA': ["d/M/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "HH:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
-  'ar-JO': ["d/M/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
-  'he-IL': ["d/M/yyyy", "dddd', 'd' ב'MMMM' 'yyyy", "H:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'ar-SA': ["dd/MM/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'ar-EG': ["dd/MM/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'ar-AE': ["dd/MM/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'ar-MA': ["dd/MM/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "HH:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'ar-JO': ["dd/MM/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'ar-DZ': ["dd/MM/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'ar-TN': ["dd/MM/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'he-IL': ["dd/MM/yyyy", "dddd', 'd' ב'MMMM' 'yyyy", "H:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
 };
 // The date separator of the cultures bicraft-locale writes no `/` in (its data.rs): the exact culture,
 // else the first one of its language.
-const DSEP = { '.': 'de-DE fr-CH de-CH de-AT nb-NO fi-FI pl-PL cs-CZ ru-RU tr-TR ro-RO uk-UA lv-LV et-EE hr-HR bg-BG it-CH de-LU nn-NO is-IS sr-Latn-RS kk-KZ he-IL', '-': 'nl-NL fr-CA fr-BE en-CA en-IN sv-SE da-DK ko-KR lt-LT hi-IN',
+const DSEP = { '.': 'de-DE fr-CH de-CH de-AT nb-NO fi-FI pl-PL cs-CZ ru-RU tr-TR ro-RO uk-UA lv-LV et-EE hr-HR bg-BG it-CH de-LU nn-NO is-IS sr-Latn-RS kk-KZ', '-': 'nl-NL fr-CA fr-BE en-CA en-IN sv-SE da-DK ko-KR lt-LT hi-IN ar-MA ar-DZ ar-TN',
   '. ': 'hu-HU sk-SK sl-SI sr-Cyrl-RS' };
 function dateSep(culture) {
   const k = cultureKey(culture);
@@ -2937,9 +2937,12 @@ function fmtCell(x, col, ctx, abbrev, whole) {
   if (whole && typeof x === 'number') { WHOLE = { n: x, t: whole }; try { return fmtVal(x, col, ctx, abbrev); } finally { WHOLE = null; } }
   if (typeof x === 'number') return fmtVal(x, col, ctx, abbrev);
   if (typeof x === 'boolean') return x ? 'True' : 'False';
+  // a sparkline whose points were not all read
+  if (typeof x === 'object' && x.missing === true) return notComputed();
   if (typeof x !== 'string') return '';
   // a text is no day, whatever it reads as (a measure's moments may come as texts)
   if (x.length <= 10 && col && /^(string|text)$/i.test(col.type)) return x;
+  if (typeof amount(x) === 'number') return infinityText(amount(x));
   const m = ISO.exec(x);
   if (m && col && str(col.fmt)) {
     // a named date format (`Long Date`, `General Date`…), else a date format string
@@ -3216,8 +3219,18 @@ function dataCol(c, fields, ctx) {
   const base = f ? fieldCol(f, ctx) : { name: '', rc: '', kind: '', type: '', fmt: str(ctx.fmts.get('\u0000' + name)), fn: '' };
   // shown by its translated caption (M10.4), else the field's label in the UI language
   const label = f && typeof f.label === 'string' ? f.label : '';
-  return { name: clip(str(o.caption) || label || name, 200) || base.name || '?', role, rc: roleClass(role) || base.rc, kind: str(o.kind) || base.kind, type: str(o.data_type) || base.type, fmt: plainFormat(colFormat(o) || base.fmt), fn: base.fn };
+  return { name: clip(str(o.caption) || label || name, 200) || base.name || '?', role, rc: roleClass(role) || base.rc, kind: str(o.kind) || base.kind, type: str(o.data_type) || base.type, fmt: plainFormat(colFormat(o) || base.fmt), fn: base.fn,
+    untotalled: new Set(arr(o.total_missing).slice(0, 81).filter(Array.isArray).map(l => l[0] + '|' + l[1])) };
 }
+// Whether the total of column `c` at the level of `r` row fields and `k` column fields was not computed (data.rs
+// `Col::untotalled_at`): its rows do not add up to it, and its place says so.
+const untotalled = (c, r, k) => !!c && !!c.untotalled && c.untotalled.has(r + '|' + k);
+// An infinite value in words, a minus before a negative one; the engine names it among the values, as
+// JSON has no number for it (fmt.rs `infinite`).
+const infinityText = n => (n < 0 ? '-' : '') + U('infinity', 'Infini', 'Infinity');
+const INFINITE = { Infinity, '-Infinity': -Infinity };
+const amount = x => typeof x === 'string' && Object.hasOwn(INFINITE, x) ? INFINITE[x] : x;
+const notComputed = () => U('not_computed', 'Non calculé', 'Not computed');
 // Format string `f` as it is read: a named number format is the custom one it stands for (fmt.rs
 // `plain_format`), the currency's as the snapshot gives it in the model culture.
 function plainFormat(f) {
@@ -3247,13 +3260,20 @@ function dropHidden(d) {
   const placed = l => arr(l).filter(e => Array.isArray(e) && at[e[1]] != null).map(e => [e[0], at[e[1]], e[2]]);
   // entries that name a column under `k`, moved with it
   const named = (l, k) => Array.isArray(l) ? l.filter(e => isObj(e) && at[e[k]] != null).map(e => Object.assign({}, e, { [k]: at[e[k]] })) : l;
-  return Object.assign({}, d, { columns: cols.filter((_, i) => at[i] != null), rows: rows(d.rows), totals: row(d.totals), highlights: rows(d.highlights),
-    subtotals: Array.isArray(d.subtotals) ? d.subtotals.map(l => isObj(l) ? Object.assign({}, l, { data: rows(l.data), wholes: placed(l.wholes) }) : l) : d.subtotals, wholes: placed(d.wholes),
+  return Object.assign({}, d, { columns: cols.filter((_, i) => at[i] != null), rows: rows(d.rows), totals: row(d.totals), highlights: rows(d.highlights), line_highlights: rows(d.line_highlights),
+    subtotals: Array.isArray(d.subtotals) ? d.subtotals.map(l => isObj(l) ? Object.assign({}, l, { data: rows(l.data), wholes: placed(l.wholes), error_bars: named(l.error_bars, 'column') }) : l) : d.subtotals, wholes: placed(d.wholes),
     cell_styles: named(d.cell_styles, 'c'), lines: named(d.lines, 'column'), error_bars: named(d.error_bars, 'column'),
     anomalies: named([d.anomalies], 'column')[0], forecast: named([d.forecast], 'column')[0],
     formats: isObj(d.formats) ? Object.assign({}, d.formats, { columns: named(d.formats.columns, 'c') }) : d.formats });
 }
 const bound = x => finite(x) ? clamp(x, -1e15, 1e15) : null;
+// `error_bars` of the data or of a level of it (data.rs `err_rows`)
+const errRows = d => arr(d.error_bars).slice(0, 12).filter(e => isObj(e) && Number.isInteger(e.column)).map(e => ({ column: e.column, upper: arr(e.upper).map(bound), lower: arr(e.lower).map(bound) }));
+// What a chart draws for a wider group than its rows, as the engine evaluated it (data.rs `Dataset::wider`): a
+// combo's line beside a legend, a donut's number, a waterfall's columns with a breakdown. None: its rows add up
+// to it, unless it could not be computed (`noWider`).
+const wider = ds => arr(ds.subtotals).slice(0, 1).find(l => l.cols === 0) || null;
+const noWider = (ds, j) => { const c = ds.cols[j]; return !!c && !!c.untotalled && c.untotalled.size > 0; };
 // `data.anomalies`: each row's expected range, and whether its value is outside it (data.rs `Analytics`).
 function anomaliesOf(a) {
   if (!Number.isInteger(a.column)) return null;
@@ -3277,6 +3297,10 @@ function dataset(v, kind, ctx) {
   const d = isObj(v.data) ? dropHidden(v.data) : v.data;
   if (isObj(d) && str(d.status) === 'ok') {
     const cols = arr(d.columns).slice(0, MAX_FIELDS).map(c => dataCol(c, fields, ctx));
+    // a line chart with a legend whose only values are on the secondary axis: its legend splits them, the axis is on
+    // the right (data.rs `second_axis_alone`)
+    const has = k => cols.some(c => c.rc === k);
+    if (/^lineChart$/i.test(str(v.type)) && has('leg') && !has('val') && !has('')) for (const c of cols) if (c.rc === 'y2') { c.rc = 'val'; c.second = true; }
     if (cols.length) {
       const rows = [];
       for (const r of arr(d.rows)) { if (rows.length >= 5000) break; if (Array.isArray(r)) rows.push(r); }
@@ -3299,15 +3323,22 @@ function dataset(v, kind, ctx) {
         : str(d.formats_reason) ? clip(T('chaînes de format dynamiques : ', 'dynamic format strings: ') + str(d.formats_reason), 600) : null;
       // the engine's total row, a matrix's subtotal levels and displayed depth, the full row count
       const subtotals = arr(d.subtotals).slice(0, 64).filter(l => Number.isInteger(obj(l).rows) && Number.isInteger(obj(l).columns) && l.rows >= 0 && l.columns >= 0)
-        .map(l => ({ rows: l.rows, cols: l.columns, wholes: l.wholes, data: arr(l.data).filter(Array.isArray).slice(0, 5000) }));
+        .map(l => ({ rows: l.rows, cols: l.columns, wholes: l.wholes, data: arr(l.data).filter(Array.isArray).slice(0, 5000), errs: errRows(l) }));
       const nat = x => Number.isInteger(x) && x >= 0 ? x : null;
       const totals = Array.isArray(d.totals) ? d.totals.slice(0, MAX_FIELDS) : null;
+      // the infinite values of measures, numbers from here on
+      cols.forEach((c, i) => {
+        if (c.kind === 'column' || /^(string|text)$/i.test(c.type)) return;
+        for (const l of [rows, totals ? [totals] : [], ...subtotals.map(l => l.data)]) for (const r of l) if (typeof r[i] === 'string') r[i] = amount(r[i]);
+      });
       settleFormats(d, cols, rows, totals, subtotals);
       settleWholes(d.wholes, rows, totals);
       subtotals.forEach(l => settleWholes(l.wholes, l.data, null));
-      return { fake: false, cols, rows, truncated: d.truncated === true, styles, note, totals,
+      return { cols, rows, truncated: d.truncated === true, styles, note, totals,
         // the highlighted part of each row's values (a selection in another visual highlights this one)
         hl: Array.isArray(d.highlights) ? d.highlights.slice(0, 5000).map(x => Array.isArray(x) ? x : []) : null,
+        // the lit values of a line beside a legend, a row for each category (data.rs `line_hl`)
+        lineHl: Array.isArray(d.line_highlights) ? d.line_highlights.slice(0, 5000).filter(Array.isArray) : null,
         subtotals, rowLevels: nat(d.row_levels), totalRows: nat(d.total_rows) != null ? Math.min(d.total_rows, 2e9) : null,
         // a matrix's expansion and per-level subtotal switches and labels
         rowExp: expansionOf(d.row_expansion), colExp: expansionOf(d.column_expansion),
@@ -3315,71 +3346,13 @@ function dataset(v, kind, ctx) {
         // the analysis lines' values, which the engine reads from every row
         lines: arr(d.lines).slice(0, 2000).filter(isObj),
         // each error bar's bounds per row; the estimates of anomalies and forecasts, and what is not drawn
-        errs: arr(d.error_bars).slice(0, 12).filter(e => isObj(e) && Number.isInteger(e.column)).map(e => ({ column: e.column, upper: arr(e.upper).map(bound), lower: arr(e.lower).map(bound) })),
+        errs: errRows(d),
         anomalies: anomaliesOf(obj(d.anomalies)), forecast: forecastOf(obj(d.forecast)),
         undrawn: new Set(arr(d.analytics_limits).slice(0, 60).filter(l => isObj(l) && l.drawn === false).map(l => str(l.kind))) };
     }
   }
-  if (!fields.length) return { empty: true, cols: [], rows: [] };
-  const why = isObj(d) ? [str(d.status) || '?', clip(str(d.reason), 400)].filter(Boolean).join(': ') : T('pas de données dans l’instantané', 'no data in the snapshot');
-  const ds = fakeData(v, kind, fields, ctx);
-  ds.fake = true;
-  ds.reason = T('Aperçu avec des valeurs fictives — ', 'Preview with made-up values — ') + why;
-  return ds;
-}
-const ZIP = new Set(['table', 'slicer', 'slicerList', 'slicerTiles', 'slicerText', 'multiRow']);
-function domainSize(kind, rc) {
-  if (rc === 'leg' || rc === 'col') return 3;
-  switch (kind) {
-    case 'line': case 'area': case 'combo': case 'comboS': case 'kpi': return 12;
-    case 'pie': case 'donut': return 5;
-    case 'table': return 10;
-    case 'matrix': return 4;
-    case 'slicer': case 'slicerList': case 'slicerTiles': case 'slicerText': return 6;
-    case 'multiRow': return 3;
-    case 'card': case 'cardNew': case 'gauge': return 1;
-    default: return 6;
-  }
-}
-function fakeDomain(c, n, ctx) {
-  const out = [], nm = c.name, t = c.type;
-  for (let i = 0; i < n; i++) {
-    if (/date|time/i.test(t)) out.push('2025-' + String(i % 12 + 1).padStart(2, '0') + '-01');
-    else if (/ann[ée]e|year|jahr|año|anno/i.test(nm)) out.push(2026 - n + i);
-    else if (NUM_T.test(t)) out.push(i + 1);
-    else if (/bool/i.test(t)) out.push(i % 2 === 0);
-    else if (/mois|month|monat|\bmes\b/i.test(nm)) out.push(monthName(i, ctx));
-    else out.push(clip(nm, 14) + ' ' + String.fromCharCode(65 + i % 26) + (i >= 26 ? String(Math.floor(i / 26)) : ''));
-  }
-  return out;
-}
-function fakeData(v, kind, fields, ctx) {
-  const rng = rngOf(str(v.name) || str(v.type) || 'visual');
-  const cols = fields.map(f => fieldCol(f, ctx));
-  const isN = cols.map(isNumType);
-  const dims = cols.map((c, i) => isN[i] ? 0 : domainSize(kind, c.rc));
-  const domains = cols.map((c, i) => isN[i] ? null : fakeDomain(c, dims[i], ctx));
-  const bases = cols.map(c => fmtParts(c.fmt).pct ? 0.15 + rng() * 0.5 : [900, 4200, 12500, 86000, 240000, 1350000, 4700000][Math.floor(rng() * 7)]);
-  const phases = cols.map(() => rng() * 6.28);
-  const dimIdx = cols.map((_, i) => i).filter(i => !isN[i]);
-  let combos = [[]];
-  if (dimIdx.length && ZIP.has(kind)) {
-    combos = [];
-    const m = Math.max(...dimIdx.map(i => dims[i]));
-    for (let r = 0; r < m; r++) combos.push(dimIdx.map(i => r % dims[i]));
-  } else {
-    for (const i of dimIdx) {
-      const next = [];
-      for (const c of combos) for (let k = 0; k < dims[i] && next.length < 240; k++) next.push(c.concat(k));
-      combos = next;
-    }
-  }
-  const rows = combos.map((c, r) => cols.map((col, i) => {
-    if (!isN[i]) return domains[i][c[dimIdx.indexOf(i)]];
-    const x = bases[i] * (0.62 + 0.25 * Math.sin(r * 0.7 + phases[i]) + 0.22 * rng());
-    return fmtParts(col.fmt).pct ? Math.round(x * 1000) / 1000 : Math.round(x);
-  }));
-  return { cols, rows, truncated: false };
+  // no field, or no values for them: none is made up (withoutData says why)
+  return { empty: true, cols: [], rows: [] };
 }
 const keyOf = x => typeof x + ':' + (x !== null && typeof x === 'object' ? safeJson(x, 200) : String(x));
 function cmpRaw(a, b) {
@@ -3402,7 +3375,9 @@ function byColumn(c) {
   return (a, b) => at(a) - at(b) || cmpRaw(a, b);
 }
 const finite = x => typeof x === 'number' && Number.isFinite(x);
-function addTo(a, i, x) { if (finite(x)) a[i] = (a[i] || 0) + clamp(x, -1e15, 1e15); else if (a[i] === undefined) a[i] = null; }
+const infinite = x => x === Infinity || x === -Infinity;
+// (an infinite value is one: what tells shares, areas or places leaves it out, `chartData`)
+function addTo(a, i, x) { if (finite(x)) a[i] = (a[i] || 0) + clamp(x, -1e15, 1e15); else if (infinite(x)) a[i] = (a[i] || 0) + x; else if (a[i] === undefined) a[i] = null; }
 
 // Most series a chart draws (data.rs `MAX_SERIES`): a stack that left some out would be too low
 // without a word.
@@ -3420,14 +3395,15 @@ function chartData(ds, ctx, o) {
   let ci = cols.findIndex(c => c.rc === 'cat');
   if (ci < 0) ci = cols.findIndex((c, i) => !isN[i] && c.rc !== 'leg' && c.rc !== 'tip' && c.rc !== 'col');
   const li = cols.findIndex((c, i) => c.rc === 'leg' && i !== ci);
-  // the other category columns, each combination of them a category (`o.details`, data.rs `more`)
-  const more = o.details && ci >= 0 && cols[ci].rc === 'cat' ? cols.map((_, i) => i).filter(i => i !== ci && cols[i].rc === 'cat').slice(0, 3) : [], rawMore = [];
+  // the other category columns, each combination of them a category (data.rs `more`)
+  const more = ci >= 0 && cols[ci].rc === 'cat' ? cols.map((_, i) => i).filter(i => i !== ci && cols[i].rc === 'cat') : [], rawMore = [];
   const vi = cols.map((_, i) => i).filter(i => isN[i] && i !== ci && i !== li && ['val', 'y2', ''].includes(cols[i].rc));
   const cats = [], raw = [], at = new Map();
   const monthCat = ci >= 0 && /date|time/i.test(cols[ci].type);
   let truncated = ds.truncated === true;
+  const catKey = r => more.length ? JSON.stringify([ci, ...more].map(j => keyOf(r[j]))) : keyOf(ci >= 0 ? r[ci] : null);
   const catOf = r => {
-    const x = ci >= 0 ? r[ci] : null, k = more.length ? JSON.stringify([ci, ...more].map(j => keyOf(r[j]))) : keyOf(x);
+    const x = ci >= 0 ? r[ci] : null, k = catKey(r);
     let i = at.get(k);
     if (i == null) {
       if (cats.length >= o.maxCats) { truncated = true; return -1; }
@@ -3466,10 +3442,12 @@ function chartData(ds, ctx, o) {
     series.sort((a, b) => by(a.raw, b.raw));
     const extra = vi.filter(i => cols[i].rc === 'y2').slice(0, 4).map(j => ({ name: cols[j].name, col: cols[j], vals: [], y2: true, j, src: j }));
     for (const s of extra) {
+      // on the axis alone: the engine's value of each category, not its rows' (below)
+      if (wider(ds) || noWider(ds, s.j)) continue;
       const n = [], e = errsOf(s.j), sums = [];
       rows.forEach((r, k) => {
         const i = catOf(r);
-        if (i < 0 || !finite(r[s.j])) return;
+        if (i < 0 || !finite(r[s.j]) && !infinite(r[s.j])) return;
         serFmt(s, i, r, s.j); addTo(s.vals, i, r[s.j]); n[i] = (n[i] || 0) + 1;
         // its bounds add up over the legend's rows as its value does, where every row has one
         if (e) [e.upper[k], e.lower[k]].forEach((b, q) => { const t = (sums[i] || (sums[i] = [[0, 0], [0, 0]]))[q]; if (finite(b)) { t[0] += b; t[1]++; } });
@@ -3499,20 +3477,24 @@ function chartData(ds, ctx, o) {
       }
     });
   }
+  // what the engine evaluated for the whole category: a line beside a legend, a waterfall's columns with a breakdown
+  const broken = cols.some(c => /^breakdown$/i.test(c.role)), whole = wider(ds);
   for (const s of series) {
-    s.vals = Array.from({ length: cats.length }, (_, i) => s.vals[i] == null ? null : s.vals[i]);
-    if (ds.hl) s.hvals = Array.from({ length: cats.length }, (_, i) => s.hvals && s.hvals[i] != null ? s.hvals[i] : null);
+    if (s.j == null || !(li >= 0 ? s.y2 : broken)) continue;
+    if (s.y2) for (const r of ds.lineHl || []) { const i = at.get(catKey(r)); if (i != null) addTo(s.hvals || (s.hvals = []), i, r[s.j]); }
+    if (!(whole || noWider(ds, s.j))) continue;
+    s.vals = []; s.err = undefined; s.fmts = undefined;
+    if (noWider(ds, s.j)) continue;
+    const e = whole.errs && whole.errs.find(e => e.column === s.j);
+    whole.data.forEach((r, k) => { const i = at.get(catKey(r)); if (i != null) { serFmt(s, i, r, s.j); addTo(s.vals, i, r[s.j]); bounds(s, e, i, k); } });
+  }
+  for (const s of series) {
+    // an infinite value is drawn to the end of an axis only (`o.ends`); infinities of both signs have no sum
+    const told = x => x != null && (finite(x) || (o.ends && infinite(x))) ? x : null;
+    s.vals = Array.from({ length: cats.length }, (_, i) => told(s.vals[i]));
+    if (ds.hl) s.hvals = Array.from({ length: cats.length }, (_, i) => told(s.hvals && s.hvals[i]));
   }
   // Desktop sorts text categories by the measure, descending; dates and numbers stay in order.
-  if (o.sortDesc && ds.fake && !more.length && ci >= 0 && !isN[ci] && !/date|time/i.test(cols[ci].type) && series.length && cats.length > 1) {
-    const weight = i => li >= 0 ? series.reduce((a, s) => a + (s.vals[i] || 0), 0) : series[0].vals[i] || 0;
-    const order = cats.map((_, i) => i).sort((a, b) => weight(b) - weight(a) || a - b);
-    const c2 = order.map(i => cats[i]);
-    cats.length = 0; cats.push(...c2);
-    const r2 = order.map(i => raw[i]);
-    raw.length = 0; raw.push(...r2);
-    for (const s of series) { s.vals = order.map(i => s.vals[i]); if (s.pts) s.pts = order.map(i => s.pts[i]); if (s.lpts) s.lpts = order.map(i => s.lpts[i]); if (s.err) s.err = order.map(i => s.err[i]); if (s.fmts) s.fmts = order.map(i => s.fmts[i]); if (s.hvals) s.hvals = order.map(i => s.hvals[i]); }
-  }
   // explicit colors (format.series_colors): per legend value, per series column, the default one
   const C = o.F ? o.F.colors : null;
   series.forEach((s, i) => {
@@ -3972,6 +3954,7 @@ function scaledText(n, u, min, max, p, ctx) {
   return withCur(numText(ctx, n / DIV[i], min, Math.max(min, max), true) + UNITS[i - 1], p);
 }
 function fmtLabel(n, col, ctx, units, prec) {
+  if (n === Infinity || n === -Infinity) return infinityText(n);
   const f = str(col && col.fmt), k = f ? numFormat(f) : null, p = fmtParts(f);
   if (k && k.out) return fmtVal(n, col, ctx, false);
   if (prec == null) {
@@ -4235,22 +4218,139 @@ function sideLegend(F, items, title, box, ctx, centred, body) {
   return s;
 }
 const wantLegend = (F, cd) => F.legend.show !== false && (cd.series.length > 1 || !!cd.legendName);
+// What a visual without anything to draw says (the renderer's nothing.rs, the same words).
+const WHY = {
+  empty_visual: () => U('empty_visual', 'Ajoutez des champs pour afficher des données dans ce visuel', 'Add fields to show data in this visual'),
+  no_values: () => U('no_values', 'Aucune valeur à dessiner.', 'No values to draw.'),
+  no_values_above_zero: () => U('no_values_above_zero', 'Aucune valeur au-dessus de zéro à dessiner.', 'No value above zero to draw.'),
+  no_items: () => U('no_items', 'Aucun élément', 'No item'),
+};
+// The charts whose axes would stand around nothing, and where the words of a grid or a list begin.
+const CHARTED = /^(col|bar)[SP]?$|^(line|area[SP]?|comboS?|ribbon|waterfall|funnel|pie|donut|treemap|scatter)$/, UNDER_HEADERS = 38;
+// Why visual `kind` has nothing to draw of `ds`: null when it has something, or says so itself ("(Blank)").
+function whyNothing(kind, ds, v, box) {
+  if (!ds.rows.length) {
+    if (/^(card|cardNew|gauge|kpi|slicerText)$/.test(kind)) return null;
+    if (!kind.startsWith('slicer')) return 'no_values';
+    const st = slState(v, kind === 'slicerList' ? 'list' : kind === 'slicerTiles' ? 'tiles' : 'slicer');
+    if (!st.inverted && st.selRaw.length) return null;
+    return kind !== 'slicer' || /^(list|tiles)$/.test(slMode(st, ds.cols[0], [], box.h)) ? 'no_items' : null;
+  }
+  if (!CHARTED.test(kind)) return null;
+  const at = ds.cols.map((c, i) => i).filter(i => !/^(cat|col|leg|tip)$/.test(ds.cols[i].rc) && isNumCol(ds.cols[i], ds.rows, i));
+  if (!at.length) return null;
+  const any = f => ds.rows.some(r => at.some(i => finite(r[i]) && f(r[i])));
+  if (!any(() => true)) return 'no_values';
+  if (/^(pie|donut|treemap)$/.test(kind)) return any(x => x > 0) ? null : 'no_values_above_zero';
+  return /^(col|bar)[SP]$|^(areaP|ribbon)$/.test(kind) && !any(x => x !== 0) ? 'no_values_above_zero' : null;
+}
+// `t` on lines `w` wide; a language that writes no space is broken between its letters.
+function wrapWhy(t, w) {
+  if (/\s/.test(t) || tw(t, 12) <= w) return wrapWords(t, w, 12) || [fitText(t, w, 12)];
+  const lines = [''];
+  for (const c of t) { if (lines[lines.length - 1] && c !== '。' && tw(lines[lines.length - 1] + c, 12) > w) lines.push(''); lines[lines.length - 1] += c; }
+  return lines;
+}
+// Lines of words in the middle of a strip of plane P.
+function sayWords(P, lines, w, top, high, color) {
+  const n = Math.max(Math.floor(high / 16), 1), l = lines.slice(0, n);
+  if (lines.length > n) l[n - 1] = fitText(lines.slice(n - 1).join(' '), w - 8, 12);
+  const y = top + (high - l.length * 16) / 2;
+  l.forEach((t, i) => pText(P, w / 2, y + (i + 0.5) * 16, t, 12, color, { anchor: 'middle' }));
+}
+// The icon of the visual over the words, in the middle of its body; `under`: the words alone, under its headers.
+function sayNothing(box, ctx, v, why, s, under) {
+  const P = plane(box.w, box.h), lines = wrapWhy(WHY[why](), Math.max(box.w - 8, 10)), tall = lines.length * 16, above = box.h - tall - 4;
+  let top = 0;
+  if (under) top = Math.min(UNDER_HEADERS, Math.max(box.h - 18, 0));
+  else if (above >= 20) {
+    const m = Math.min(above, Math.min(box.w, box.h) * 0.42), y = (box.h - m - 4 - tall) / 2;
+    P.s.append(iconAt(v, ctx, (box.w - m) / 2, y, m));
+    top = y + m + 4;
+  }
+  sayWords(P, lines, box.w, top, under || !top ? box.h - top : tall, ctx.fg);
+  P.el.plane = P;
+  return P.el;
+}
+// A visual whose query fails as a whole, or whose fields the reader may not see: a crossed circle, that it
+// cannot show its data, and why (lib.rs `visual_error_state`).
+function dataError(v) {
+  const d = obj(v.data), e = obj(d.error);
+  if (str(e.kind)) return { kind: str(e.kind), name: clip(str(e.name), 200), why: clip(str(e.why), 400), cause: str(e.cause), reason: clip(str(e.reason) || str(d.reason), 600) };
+  return !arr(v.fields).length && str(d.status) === 'error' ? { kind: '', reason: clip(str(d.reason), 600) } : null;
+}
+// Why a visual that holds fields has no values, by the code of `data.cause` (crates/render/src/without.rs).
+const CAUSES = {
+  reading: () => U('cause_reading', "Ses données n'ont pas encore été lues.", 'Its data has not been read yet.'),
+  paused: () => U('cause_paused', "Ses données n'ont pas été lues : les visuels sont en pause.", 'Its data has not been read: the visuals are paused.'),
+  no_data: () => U('cause_no_data', "Il n'y a pas encore de données : actualisez le rapport pour les charger.", 'There is no data yet: refresh the report to load it.'),
+  memory: () => U('cause_memory', "Ses données demandent plus de mémoire qu'il n'y en a pour elles.", 'Its data needs more memory than there is for it.'),
+  time: () => U('cause_time', 'Ses données sont trop longues à calculer.', 'Its data takes too long to compute.'),
+  cancelled: () => U('cause_cancelled', 'La lecture de ses données a été annulée.', 'The reading of its data was cancelled.'),
+  roles: () => U('cause_roles', "Les rôles de sécurité n'ont pas pu être appliqués.", 'The security roles could not be applied.'),
+  field: () => U('cause_field', "Un champ qu'il utilise est introuvable.", 'A field it uses cannot be found.'),
+  source: () => U('cause_source', "Sa source de données n'a pas répondu.", 'Its data source gave no answer.'),
+  unsupported: () => U('cause_unsupported', 'BIcraft ne sait pas calculer ses données.', 'BIcraft cannot compute its data.'),
+  fault: () => U('cause_fault', "Un défaut de BIcraft l'a interrompu.", 'A fault of BIcraft stopped it.'),
+};
+// null when visual `v` has values, or holds no field; else its state (`error`, `pending`: not read yet,
+// `no_data`: the report has none yet), and why. No value is made up in their place.
+function withoutData(v) {
+  const d = obj(v.data), status = str(d.status), cause = str(d.cause);
+  if ((status === 'ok' && arr(d.columns).length) || !arr(v.fields).some(isObj)) return null;
+  const why = Object.hasOwn(CAUSES, cause) ? cause : status === '' || status === 'pending' ? 'reading' : status === 'unavailable' ? 'no_data' : status === 'unsupported' ? 'unsupported' : null;
+  return { status: why === 'reading' || why === 'paused' ? 'pending' : why === 'no_data' ? 'no_data' : 'error', words: why ? CAUSES[why]() : clip(str(d.reason), 400), reason: clip(str(d.reason), 600) };
+}
+const CANNOT_SHOW = () => U('visual_error', 'Ce visuel ne peut pas afficher ses données', "This visual can't show its data");
+function withoutBody(box, ctx, v, l) {
+  if (l.status === 'error') return stateBody(box, ctx, CANNOT_SHOW(), l.words, true);
+  const names = arr(v.fields).filter(isObj).slice(0, 60).map(f => str(f.label) || str(f.name)).filter(Boolean);
+  return stateBody(box, ctx, l.words, clip([...new Set(names)].join(', '), 300), false);
+}
+function errorBody(box, ctx, e) {
+  const fillIn = (t, a, b) => t.split(/(\{[01]\})/).map(p => p === '{0}' ? a : p === '{1}' ? b : p).join('');
+  const why = () => e.cause === 'too_large' ? U('visual_error_too_large', 'un résultat de type Devise est trop grand ou trop petit.', 'a Currency result is too large or too small.')
+    : e.cause === 'by_zero' ? U('visual_error_by_zero', 'une valeur de type Devise est divisée par zéro.', 'a Currency is divided by zero.') : e.why;
+  const detail = e.kind === 'measure' ? fillIn(U('visual_error_measure', 'La mesure {0} contient une erreur : {1}', 'The measure {0} has an error: {1}'), e.name, why())
+    : e.kind === 'value' ? (e.name ? fillIn(U('visual_error_value', '{0} contient une erreur : {1}', '{0} has an error: {1}'), e.name, why()) : why())
+    : e.kind === 'visual_calculation' ? fillIn(U('visual_error_calculation', 'Le calcul visuel {0} contient une erreur.', 'The visual calculation {0} has an error.'), e.name, '')
+    : e.kind === 'legend_values' ? U('visual_error_legend', "Avec une légende, ce graphique ne prend qu'une valeur : retirez les autres valeurs ou la légende.", 'With a legend, this chart takes a single value: remove the other values or the legend.')
+    : e.kind === 'sparkline_calculation_group' ? U('visual_error_sparkline_group', "Un groupe de calcul s'applique à ces graphiques sparkline dans leur ensemble : appliquez-le à chaque point.", 'A calculation group applies to these sparklines as a whole: apply it to each point instead.') : '';
+  return stateBody(box, ctx, CANNOT_SHOW(), detail, true);
+}
+// `headline` over `detail` in the middle of the body, under a crossed circle when `crossed` and there is room for it.
+function stateBody(box, ctx, headline, detail, crossed) {
+  const P = plane(box.w, box.h), w = Math.max(box.w - 16, 10), head = wrapWhy(headline, w), rest = detail ? wrapWhy(detail, w) : [];
+  const circled = crossed && box.h - 30 >= head.length * 16, over = circled ? 26 : 0, n = Math.max(Math.floor((box.h - over - 4) / 16), 1);
+  let lines = head.concat(rest);
+  if (lines.length > n) { lines = lines.slice(0, n); lines[n - 1] = fitText(lines[n - 1] + ' …', w, 12); }
+  const top = Math.max((box.h - over - lines.length * 16) / 2, 2), cx = box.w / 2, cy = top + 9, k = 4;
+  if (circled) {
+    P.s.append(svg('circle', { cx: rd(cx), cy: rd(cy), r: 9, fill: 'none', stroke: ctx.fg, 'stroke-width': 1.5 }));
+    pLine(P, [[cx - k, cy - k], [cx + k, cy + k]], ctx.fg, 1.5);
+    pLine(P, [[cx - k, cy + k], [cx + k, cy - k]], ctx.fg, 1.5);
+  }
+  lines.forEach((t, i) => pText(P, cx, top + over + 12 + i * 16, t, 12, i < head.length ? ctx.fg : ctx.muted, { anchor: 'middle', base: true }));
+  return P.el;
+}
+const iconAt = (v, ctx, x, y, m) => svg('g', { transform: 'translate(' + rd(x) + ' ' + rd(y) + ') scale(' + rd(m / 16 * 100) / 100 + ')', fill: 'none', stroke: ctx.grid, 'stroke-width': 1.2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+  (ICONS[v ? typeKind(v) : 'other'] || ICONS.other).map(d => svg('path', { d })));
+// A visual that holds no field: its icon, and Desktop's prompt.
 function blankVisual(box, ctx, v, s) {
   s = s || svgRoot(box.w, box.h, ctx);
   const m = Math.min(box.w, box.h) * 0.42;
   if (m < 6) return s;
-  s.append(svg('g', { transform: 'translate(' + rd((box.w - m) / 2) + ' ' + rd((box.h - m) / 2) + ') scale(' + rd(m / 16 * 100) / 100 + ')', fill: 'none', stroke: ctx.grid, 'stroke-width': 1.2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
-    (ICONS[v ? typeKind(v) : 'other'] || ICONS.other).map(d => svg('path', { d }))));
-  // a visual that binds no field: Desktop's prompt at the top left of the visual (lib.rs
+  if (box.w >= 200 || box.h >= 90) s.append(iconAt(v, ctx, (box.w - m) / 2, (box.h - m) / 2, m));
+  // Desktop's prompt at the top left of the visual, under its title when it has one (lib.rs
   // `empty_visual_prompt`: an "i" in a circle at (16, 17), 12 px text from x 34 on baseline 22;
-  // UI language, M10.2), placed from the body's offset in the visual
-  const ox = num(box.x, 0), oy = num(box.y, 0), vw = box.w + 2 * ox;
+  // UI language, M10.2), placed from the body's offset in the visual; on several lines in a narrow one
+  const ox = num(box.x, 0), oy = num(box.y, 0) - num(box.head, 0), vw = box.w + 2 * ox;
   if (v && !arr(v.fields).length && vw >= 60) {
-    const ink = '#252423', t = U('empty_visual', 'Ajoutez des champs pour afficher des données dans ce visuel', 'Add fields to show data in this visual');
+    const ink = '#252423', room = Math.max(vw - 40, 10), t = WHY.empty_visual(), all = wrapWhy(t, room), most = Math.max(Math.floor((box.h + oy - 10) / 16), 1);
     s.append(svg('circle', { cx: rd(16 - ox), cy: rd(17 - oy), r: 6.5, fill: 'none', stroke: ink, 'stroke-width': 1 }));
     s.append(svg('circle', { cx: rd(16 - ox), cy: rd(14 - oy), r: 0.7, fill: ink }));
     s.append(svg('path', { d: 'M' + rd(16 - ox) + ' ' + rd(16 - oy) + ' V' + rd(20.5 - oy), stroke: ink, 'stroke-width': 1 }));
-    s.append(tx(34 - ox, 22 - oy, fitText(t, Math.max(vw - 40, 10), 12), { 'font-size': 12, fill: ink }));
+    (all.length > most ? all.slice(0, most - 1).concat(fitText(all.slice(most - 1).join(' '), room, 12)) : all).forEach((l, i) => s.append(tx(34 - ox, 22 - oy + i * 16, l, { 'font-size': 12, fill: ink })));
   }
   return s;
 }
@@ -4311,7 +4411,7 @@ function refValues(F, ser) {
       const se = ser.find(s => s.j === l.column) || ser[0];
       if (!['average', 'min', 'max', 'median', 'percentile'].includes(kind)) continue;
       x = lineValue(se && se.lines, kind, num(l.percentile, 50));
-      const xs = se && x === null ? se.vals.filter(finite).slice().sort((a, b) => a - b) : [];
+      const xs = se && x === null ? se.vals.filter(x => finite(x) || infinite(x)).sort((a, b) => a - b) : [];
       if (x === null && !xs.length) continue;
       const q = p => { const k = clamp(p, 0, 1) * (xs.length - 1), i = Math.floor(k); return xs[i] + ((xs[i + 1] ?? xs[i]) - xs[i]) * (k - i); };
       if (x !== null) { /* from every row */ }
@@ -4545,11 +4645,11 @@ const axisTitle = (ax, fallback) => ax.title ? (ax.text || fallback) : '';
 // labels from catLabels, data labels by position with display units and precision.
 function barChart(ds, box, F, ctx, v, o) {
   const s = svgRoot(box.w, box.h, ctx);
-  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: MAX_SCROLLED_CATEGORIES });
+  const cd = chartData(ds, ctx, { F, maxCats: MAX_SCROLLED_CATEGORIES, ends: !o.pct });
   // a continuous category axis (dates, numbers): each category at its value
   const ca = contAxis(cd, ds.cols, F, v && v.drill);
   const ser = cd.series, n = cd.cats.length, m = ser.length;
-  if (!m || !n) return blankVisual(box, ctx, v, s);
+  if (!m || !n) return sayNothing(box, ctx, v, m ? 'no_values' : 'empty_visual', s);
   const px = ctx.chartPx, cpx = F.x.px || px, vpx = F.y.px || px;
   // drawn once the plot has its room
   const legend = wantLegend(F, cd), beside = legend && sideLegend(F, ser, cd.legendName, box, ctx, false, (b, f) => barChart(ds, b, f, ctx, v, o));
@@ -4562,7 +4662,8 @@ function barChart(ds, box, F, ctx, v, o) {
     let p = 0, q = 0;
     for (let j = 0; j < m; j++) {
       const x = val(j, i);
-      if (x == null) continue;
+      // (an infinite value goes to the end of the axis, which the others give)
+      if (!finite(x)) continue;
       if (o.stacked) { if (x >= 0) p += x; else q += x; } else { hi = Math.max(hi, x); lo = Math.min(lo, x); }
     }
     if (o.stacked) { hi = Math.max(hi, p); lo = Math.min(lo, q); }
@@ -4906,8 +5007,8 @@ function ribbonStack(vals, gap) {
 }
 function ribbonChart(ds, box, F, ctx, v) {
   const s = svgRoot(box.w, box.h, ctx);
-  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: MAX_SCROLLED_CATEGORIES }), ser = cd.series, n = cd.cats.length;
-  if (!ser.length || !n) return blankVisual(box, ctx, v, s);
+  const cd = chartData(ds, ctx, { F, maxCats: MAX_SCROLLED_CATEGORIES }), ser = cd.series, n = cd.cats.length;
+  if (!ser.length || !n) return sayNothing(box, ctx, v, ser.length ? 'no_values' : 'empty_visual', s);
   const px = ctx.chartPx, lpx = px * 0.92, vpx = F.y.px || px;
   const legend = wantLegend(F, cd), beside = legend && sideLegend(F, ser, cd.legendName, box, ctx, false, (b, f) => ribbonChart(ds, b, f, ctx, v));
   if (beside) return beside;
@@ -5004,7 +5105,8 @@ function lineRange(list, n, stacked, zero) {
   let lo = zero ? 0 : Infinity, hi = zero ? 0 : -Infinity;
   for (let i = 0; i < n; i++) {
     let p = 0, q = 0;
-    for (const se of list) { const x = se.vals[i]; if (x == null) continue; if (stacked) { if (x >= 0) p += x; else q += x; } else { hi = Math.max(hi, x); lo = Math.min(lo, x); } }
+    // (an infinite value goes to the end of the axis, which the others give)
+    for (const se of list) { const x = se.vals[i]; if (!finite(x)) continue; if (stacked) { if (x >= 0) p += x; else q += x; } else { hi = Math.max(hi, x); lo = Math.min(lo, x); } }
     if (stacked) { hi = Math.max(hi, p); lo = Math.min(lo, q); }
   }
   if (!(hi >= lo) || !Number.isFinite(hi) || !Number.isFinite(lo)) return [0, 1];
@@ -5017,16 +5119,23 @@ function mergeAxes(F, a, b) {
   return Number.isFinite(union) && union > 0 && overlap >= union * 0.1;
 }
 function lineChart(ds, box, F, ctx, v, o) {
+  // its lines on the secondary axis alone: the one axis is that one, on the right
+  const onRight = ds.cols.some(c => c.second);
+  if (onRight && !F.second) F = Object.assign({}, F, { second: true, y: Object.assign({}, F.y2, Object.fromEntries(['grid', 'gridColor', 'gridW', 'gridStyle', 'shared', 'bare'].map(k => [k, F.y[k]]))) });
   const s = svgRoot(box.w, box.h, ctx);
-  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: MAX_SCROLLED_CATEGORIES });
+  const cd = chartData(ds, ctx, { F, maxCats: MAX_SCROLLED_CATEGORIES, ends: !o.pct && !(o.area && o.stacked) });
   const ca = contAxis(cd, ds.cols, F, v && v.drill);
   const n = cd.cats.length;
-  if (!cd.series.length || !n) return blankVisual(box, ctx, v, s);
+  if (!cd.series.length || !n) return sayNothing(box, ctx, v, cd.series.length ? 'no_values' : 'empty_visual', s);
   let colS = [], lineS = cd.series;
   if (o.combo) {
     colS = cd.series.filter(x => !x.y2); lineS = cd.series.filter(x => x.y2);
     if (!lineS.length && colS.length > 1 && !cd.legendName) lineS = [colS.pop()];
   }
+  // a combo highlighted by another visual draws its lines through the lit values only, on an axis of those values,
+  // passing over the blank ones (charts.rs `joined`)
+  const joined = new Set();
+  if (o.combo) for (const se of lineS) if (se.hvals) { se.vals = se.hvals; se.hvals = undefined; joined.add(se); }
   const px = ctx.chartPx, cpx = F.x.px || px, vpx = F.y.px || px, rpx = F.y2.px || vpx;
   const legend = wantLegend(F, cd), beside = legend && sideLegend(F, cd.series, cd.legendName, box, ctx, false, (b, f) => lineChart(ds, b, f, ctx, v, o));
   if (beside) return beside;
@@ -5110,9 +5219,10 @@ function lineChart(ds, box, F, ctx, v, o) {
   let tkR = dual ? rightTicks(bb - t0) : null, tlR = tkR ? rightLabels(tkR) : [];
   let l = 0, r = box.w, bands = mkBands(n, 1, ip, minw), cl = null, ticks = [];
   for (let pass = 0; pass < 2; pass++) {
-    l = yTW + (ends && ends.left ? endW : 0) + (F.y.show ? valueRoom(ctx, Math.max(0, ...tlL.map(t => tw(t, vpx)))) : bareRoom(ctx));
+    const ticksW = F.y.show ? valueRoom(ctx, Math.max(0, ...tlL.map(t => tw(t, vpx)))) : bareRoom(ctx);
+    l = (onRight ? bareRoom(ctx) : yTW + ticksW) + (ends && ends.left ? endW : 0);
     // a line that scrolls its categories keeps a column chart's plot (Desktop 2.161.851.0)
-    r = box.w - (showR ? valueRoom(ctx, Math.max(0, ...tlR.map(t => tw(t, rpx)))) + rightRoom(ctx) : ca ? 13 : !colS.length && !bands.scrolls ? px * 0.6 : rightRoom(ctx)) - (ends && !ends.left ? endW : 0);
+    r = box.w - (showR ? valueRoom(ctx, Math.max(0, ...tlR.map(t => tw(t, rpx)))) + rightRoom(ctx) : onRight && F.y.show ? ticksW + yTW : ca ? 13 : !colS.length && !bands.scrolls ? px * 0.6 : rightRoom(ctx)) - (ends && !ends.left ? endW : 0);
     bands = cont ? mkBands(n, 1, ip, 0) : ca ? contBands(ca, r - l, ip) : scrolledBands(mkBands(n, r - l, ip, minw, ctx.fluent2));
     let c = null;
     if (ca) {
@@ -5136,7 +5246,7 @@ function lineChart(ds, box, F, ctx, v, o) {
   const vcolor = F.y.color || ctx.muted, everyT = tickEvery(bb - topL, tkL.ticks.length, vpx);
   tkL.ticks.forEach((t, k) => {
     if (F.y.grid) s.append(svg('line', Object.assign({ x1: rd(l), x2: rd(r), y1: rd(YL(t)), y2: rd(YL(t)) }, gridOf(F.y, ctx))));
-    if (tlL[k] && !F.y.bare && k % everyT === 0) s.append(tx(l - 10, YL(t), tlL[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(vpx), fill: vcolor }));
+    if (tlL[k] && !F.y.bare && k % everyT === 0) s.append(tx(onRight ? r + 9 : l - 10, YL(t), tlL[k], { 'text-anchor': onRight ? 'start' : 'end', 'dominant-baseline': 'central', 'font-size': rd(vpx), fill: vcolor }));
   });
   if (tkR) tkR.ticks.forEach((t, k) => {
     if (!tlR[k]) return;
@@ -5197,7 +5307,7 @@ function lineChart(ds, box, F, ctx, v, o) {
     let cur = [];
     for (const i of order) {
       const x = se.vals[i];
-      if (x == null) { if (cur.length) segs.push(cur); cur = []; } else cur.push([X(i), Y(x), i]);
+      if (x == null) { if (joined.has(se)) continue; if (cur.length) segs.push(cur); cur = []; } else cur.push([X(i), Y(x), i]);
     }
     if (cur.length) segs.push(cur);
     // this line's error bars: the band under the lines, the whiskers over them; its expected range
@@ -5284,7 +5394,7 @@ function lineChart(ds, box, F, ctx, v, o) {
   else if (cl) drawCatLabels(s, ctx, cl, cd.cats.slice(s0, s1), s1 - s0, band, F.x.color || ctx.muted, k => X(s0 + k), bb);
   if (!cont && bands.scrolls) scrollBar(s, false, l, r, box.h - lb - xTH - SCROLL, bands);
   if (xTH) s.append(tx((l + r) / 2, box.h - lb - px * 0.55, fitText(ctitle, r - l, px), Object.assign({ fill: F.x.titleColor || ctx.fg2 }, MID)));
-  if (yTW) s.append(tx(0, 0, fitText(ytitle, bb - t0, px), Object.assign({ fill: F.y.titleColor || ctx.fg2, transform: 'translate(' + rd(px * 0.7) + ' ' + rd((t0 + bb) / 2) + ') rotate(-90)' }, MID)));
+  if (yTW) s.append(tx(0, 0, fitText(ytitle, bb - t0, px), Object.assign({ fill: F.y.titleColor || ctx.fg2, transform: 'translate(' + rd(onRight ? box.w - px * 0.7 : px * 0.7) + ' ' + rd((t0 + bb) / 2) + ') rotate(-90)' }, MID)));
   return s;
 }
 
@@ -5401,24 +5511,28 @@ function placeInside(p, ri, labels, measure, px) {
 const DONUT_TOTAL_PX = 28;
 function pieChart(ds, box, F, ctx, v, o) {
   const s = svgRoot(box.w, box.h, ctx);
-  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: MAX_SCROLLED_CATEGORIES });
+  const cd = chartData(ds, ctx, { F, maxCats: MAX_SCROLLED_CATEGORIES });
   const bySeries = cd.cats.length <= 1 && cd.series.length > 1;
+  // the Details well: a slice for each of its members in each of the legend's, in the legend's colour (parts.rs `detailed`)
+  const detailed = !bySeries && cd.ci >= 0 && cd.li >= 0;
   let sl;
   if (bySeries) sl = cd.series.map((se, j) => ({ name: se.name, v: se.vals[0], col: serCol(se, 0), color: se.color, pt: cdPoint(cd, null, j), tip: cdTip(cd, 0, j, ctx) }));
   else if (cd.series.length) {
     // Desktop colours slices in the categories' own order, whatever the sort that lays them out
     const s0 = cd.series[0], order = cd.cats.map((_, i) => i).sort((a, b) => cd.catBy(cd.raw[a], cd.raw[b]) || a - b), rank = [];
     order.forEach((i, k) => { rank[i] = k; });
-    sl = cd.cats.map((c, i) => ({ name: c, v: s0.vals[i], col: serCol(s0, i), color: (s0.pts && s0.pts[i]) || ctx.colors[(rank[i] != null ? rank[i] : i) % ctx.colors.length], pt: cdPoint(cd, i, null), tip: cdTip(cd, i, 0, ctx), h: hv(s0, i) }));
+    const colour = i => (s0.pts && s0.pts[i]) || ctx.colors[(rank[i] != null ? rank[i] : i) % ctx.colors.length];
+    sl = cd.cats.flatMap((c, i) => (detailed ? cd.series : [s0]).map((se, j) => ({ name: detailed ? c + ' ' + se.name : c, i, v: se.vals[i], col: serCol(se, i), color: colour(i), pt: cdPoint(cd, i, detailed ? j : null), tip: cdTip(cd, i, j, ctx), h: hv(se, i) })));
   } else sl = [];
   sl = sl.filter(x => finite(x.v) && x.v > 0);
-  if (!sl.length) return blankVisual(box, ctx, v, s);
+  if (!sl.length) return sayNothing(box, ctx, v, cd.series.length ? 'no_values_above_zero' : 'empty_visual', s);
   const most = Math.max(...sl.map(x => x.v));
   for (const x of sl) x.most = most;
+  const its = detailed ? cd.cats.flatMap((name, i) => sl.filter(x => x.i === i).slice(0, 1).map(x => ({ name, color: x.color }))) : sl;
   // Desktop 2.158: no legend unless the report turns it on; the labels name the slices
-  const beside = F.legend.show === true && sideLegend(F, sl, cd.catName, box, ctx, true, (b, f) => pieChart(ds, b, f, ctx, v, o));
+  const beside = F.legend.show === true && sideLegend(F, its, cd.catName, box, ctx, true, (b, f) => pieChart(ds, b, f, ctx, v, o));
   if (beside) return beside;
-  const [lt, lb] = F.legend.show === true && legendFits(F, ctx, box) ? placeLegend(s, F, sl, cd.catName, box, ctx) : [0, 0];
+  const [lt, lb] = F.legend.show === true && legendFits(F, ctx, box) ? placeLegend(s, F, its, cd.catName, box, ctx) : [0, 0];
   const total = sl.reduce((a, x) => a + x.v, 0);
   const vy = lt > 0 ? lt : 0, vw = box.w, vh = Math.max(1, box.h - lb - vy);
   const showLab = F.labels !== false && vw > 40 && vh > 30;
@@ -5449,10 +5563,16 @@ function pieChart(ds, box, F, ctx, v, o) {
     mids.push(f32(a + da / 2)); arcs.push([a, da]);
     a = f32(a + da);
   }
+  // slices of one colour, parted
+  if (detailed) sl.forEach((x, k) => { if (k && sl[k - 1].i === x.i) { const [c, si] = [Math.cos(arcs[k][0]), Math.sin(arcs[k][0])]; g.append(svg('line', { x1: rd(cx + ri * c), y1: rd(cy + ri * si), x2: rd(cx + r * c), y2: rd(cy + r * si), stroke: ctx.bg, 'stroke-width': 1 })); } });
   s.append(g);
   // the total in a donut's hole under Fluent 2 (parts.rs `donut_total`), unless the hole is too narrow
   if (o.donut && ctx.fluent2) {
-    const t = lblText(total, sl[0].col, F, ctx);
+    // the value of the whole visual, as the engine evaluated it, negative slices not drawn counted too; of several
+    // values, the first one's
+    const s0 = cd.series[0], j = s0.src != null ? s0.src : s0.j, one = cd.li >= 0 || !bySeries, l = one && wider(ds), c0 = s0.col;
+    const whole = !one ? s0.vals[0] : noWider(ds, j) ? null : l && l.data[0] ? l.data[0][j] : ds.rows.reduce((a, r) => a + (finite(r[j]) ? r[j] : 0), 0);
+    const t = finite(whole) || infinite(whole) ? lblText(whole, l ? totalCol(c0) : one ? sl[0].col : serCol(s0, 0), F, ctx) : '';
     if (t && DONUT_TOTAL_PX <= ri && tw(t, DONUT_TOTAL_PX, 600) <= ri * 1.8) s.append(tx(cx, cy, t, Object.assign({ 'font-size': DONUT_TOTAL_PX, 'font-weight': 600, fill: ctx.fg }, MID)));
   }
   if (!showLab) return s;
@@ -5561,17 +5681,17 @@ function gaugeChart(ds, box, F, ctx, v) {
   const at = rc => { const i = cols.findIndex((c, k) => c.rc === rc && isNumCol(c, rows, k)); return i < 0 ? null : i; };
   let vi = at('val');
   if (vi == null) { const i = cols.findIndex((c, k) => isNumCol(c, rows, k) && !['min', 'max', 'goal', 'tip'].includes(c.rc)); vi = i < 0 ? null : i; }
-  if (vi == null) return blankVisual(box, ctx, v, null);
+  if (vi == null) return sayNothing(box, ctx, v, 'empty_visual', null);
   const cell = i => i != null && finite(r0[i]) ? r0[i] : null;
   // a bound is a literal, or `{field, column}` (Desktop's fx binding) read from the data
   const bound = k => { const x = g[k]; if (finite(x)) return x; const c = obj(x).column; return finite(c) ? cell(Math.floor(clamp(c, 0, 4096))) : null; };
   const nn = (a, b) => a != null ? a : b;
-  const col = cellCol(r0, vi, cols[vi]), blank = cell(vi) == null, value = nn(cell(vi), 0), lo = nn(nn(bound('min'), cell(at('min'))), 0);
+  const col = cellCol(r0, vi, cols[vi]), given = infinite(r0[vi]) ? r0[vi] : cell(vi), blank = given == null, value = nn(given, 0), lo = nn(nn(bound('min'), cell(at('min'))), 0);
   let hi = nn(nn(bound('max'), cell(at('max'))), NaN);
   const pct = fmtParts(col.fmt).pct;
   // a percentage gauge without a maximum runs to 100 % (Desktop 2.158)
   if ((Number.isNaN(hi) || hi <= lo) && pct && value >= 0 && value <= 1 && lo < 1) hi = 1;
-  if (Number.isNaN(hi) || hi <= lo) hi = value > lo ? lo + (value - lo) * 2 : lo + 1;
+  if (Number.isNaN(hi) || hi <= lo) hi = value > lo && !infinite(value) ? lo + (value - lo) * 2 : lo + 1;
   const target = nn(bound('target'), cell(at('goal')));
   const PI = Math.PI, ang = x => PI + PI * clamp((x - lo) / (hi - lo), 0, 1);
   const callout = obj(g.callout), tl = obj(g.target_label), showTL = tl.show !== false;
@@ -5650,6 +5770,7 @@ function literalEnds(f) {
   return [txt(ch.slice(0, a)), txt(ch.slice(b + 1))];
 }
 function fmtKpi(n, col, ctx, units, precision) {
+  if (infinite(n)) return infinityText(n);
   if (!finite(n)) return '';
   const fs = str(col && col.fmt), p = fmtParts(fs), general = !fs.trim();
   let u = null;
@@ -5672,21 +5793,23 @@ const KPI_FLUENT2 = { value: 28, goal: 16.8, dy: 23 };
 // 59.7 px centred at 0.519 of the height, raised above a goal, moved left by half the status
 // icon), a check mark or "!" after it, and the goal as two runs centred together.
 function kpiChart(ds, box, F, ctx, v) {
-  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: MAX_SCROLLED_CATEGORIES });
+  // (every step it is given, parts.rs: its value is that of the last one)
+  const cd = chartData(ds, ctx, { F, maxCats: 30000, ends: true });
   const se = cd.series[0];
-  if (!se) return blankVisual(box, ctx, v, null);
+  if (!se) return sayNothing(box, ctx, v, 'empty_visual', null);
   const P = plane(box.w, box.h);
-  // Desktop draws nothing without a trend axis
-  if (!ds.cols.some(c => c.rc === 'cat') && cd.cats.length <= 1) return P.el;
+  // Desktop draws nothing without a trend axis: the visual says that it lacks a field
+  if (!ds.cols.some(c => c.rc === 'cat') && cd.cats.length <= 1) return sayNothing(box, ctx, v, 'empty_visual', null);
   let value = null, vcol = se.col, goalRow = null;
   for (let i = se.vals.length - 1; i >= 0; i--) if (se.vals[i] != null) { value = se.vals[i]; vcol = serCol(se, i); break; }
   const gi = ds.cols.findIndex(c => c.rc === 'goal');
   let goal = null;
   if (gi >= 0) for (let k = ds.rows.length - 1; k >= 0; k--) { const x = ds.rows[k][gi]; if (finite(x)) { goal = x; goalRow = ds.rows[k]; break; } }
-  const status = goal != null && value != null ? value >= goal : null;
+  const low = obj(F.raw.kpi).low_is_good === true;
+  const status = goal != null && value != null ? (low ? value <= goal : value >= goal) : null;
   const color = status === true ? ctx.good : status === false ? ctx.kpiBad : ctx.fg, alpha = status == null ? 0.15 : 0.2;
   const px = ctx.fluent2 ? KPI_FLUENT2.goal : 10.67, gwt = ctx.fluent2 ? 400 : 600, n = se.vals.length;
-  const pts = se.vals.map((x, i) => [i, x]).filter(p => p[1] != null);
+  const pts = se.vals.map((x, i) => [i, x]).filter(p => finite(p[1]));
   let lo = Infinity, hi = -Infinity;
   for (const p of pts) { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
   // a flat trend draws no area (Desktop 2.158 on `oracle-gen kpis`, constant measures)
@@ -5724,7 +5847,7 @@ function kpiChart(ds, box, F, ctx, v) {
     let dist = '';
     // the distance: the culture's digits in the UI language's percent pattern (French UI
     // "(+5,26 %)", English UI "(+5,26%)" on the same fr-FR report, Desktop 2.158)
-    if (value != null && goal !== 0) {
+    if (finite(value) && goal !== 0) {
       const d = (value - goal) / Math.abs(goal), en = str(obj(obj(S.snap).ui).strings_language).toLowerCase() === 'en';
       dist = '(' + (d >= 0 ? '+' : '') + (en ? numText(ctx, d * 100, 2, 2, true) + '%' : cultPct(ctx, d)) + ')';
     }
@@ -5743,13 +5866,16 @@ function kpiChart(ds, box, F, ctx, v) {
 // A pie, donut, funnel or treemap has no negative part: under the chart, how many values that leaves
 // out (parts.rs `negatives_line`), when there is room for the words and a chart over them.
 const saysNegatives = body => (ds, box, F, ctx, v) => {
-  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: MAX_SCROLLED_CATEGORIES }), below = se => se.vals.filter(x => x < 0).length;
-  const n = ds.fake ? 0 : (cd.cats.length <= 1 ? cd.series : cd.series.slice(0, 1)).reduce((a, se) => a + below(se), 0);
+  const cd = chartData(ds, ctx, { F, maxCats: MAX_SCROLLED_CATEGORIES }), below = se => se.vals.filter(x => x < 0).length;
+  const n = (cd.cats.length <= 1 ? cd.series : cd.series.slice(0, 1)).reduce((a, se) => a + below(se), 0);
   const px = ctx.chartPx, line = lineH(px) + 2;
   if (!n || box.h < line + 2 * CRAMPED) return body(ds, box, F, ctx, v);
   const s = body(ds, Object.assign({}, box, { h: box.h - line }), F, ctx, v), t = U('negatives_not_drawn', 'Valeurs négatives non dessinées', 'Negative values not drawn') + ': ' + n;
+  const words = tw(t, px) > box.w ? '< 0: ' + n : t;
+  // words in place of the drawing (`sayNothing`)
+  if (s.plane) { s.style.height = rd(box.h) + 'px'; pText(s.plane, 0, box.h - line / 2 + 1, words, px, ctx.muted); return s; }
   s.setAttribute('height', rd(box.h)); s.setAttribute('viewBox', '0 0 ' + rd(box.w) + ' ' + rd(box.h));
-  s.append(tx(0, box.h - line / 2 + 1, tw(t, px) > box.w ? '< 0: ' + n : t, { 'dominant-baseline': 'central', 'font-size': rd(px), fill: ctx.muted }));
+  s.append(tx(0, box.h - line / 2 + 1, words, { 'dominant-baseline': 'central', 'font-size': rd(px), fill: ctx.muted }));
   return s;
 };
 // The kinds whose rows the app reads past the snapshot's as the reader scrolls (further.rs
@@ -5767,6 +5893,18 @@ function seriesLeft(ds, kind, ctx) {
   const li = ds.cols.findIndex(c => c.rc === 'leg');
   const n = (li < 0 ? ds.cols.filter(c => c.rc === 'val').length : new Set(arr(ds.legend).concat(ds.rows.map(r => r[li])).map(keyOf)).size) - MAX_SERIES;
   return n > 0 ? leftOut(U('series_not_drawn', 'Séries non dessinées', 'Series not drawn'), n, ctx) : null;
+}
+// What a visual lacks for want of time, rows or memory (`data.cut_short`; lacks.rs `line`): the words of
+// each thing, after a warning sign, and the reasons, in English, as their tooltip.
+const LACKS = { order: ['Tri demandé non appliqué', 'Not sorted as asked'], totals: ['Totaux non calculés', 'Totals not computed'],
+  shares: ['Valeurs, et non pourcentages', 'Values, not percentages'], items: ['Éléments manquants', 'Items missing'],
+  sparklines: ['Graphiques sparkline incomplets', 'Sparklines incomplete'], calculations: ['Calculs incomplets', 'Calculations incomplete'],
+  highlight: ['Mise en évidence incomplète', 'Highlighting incomplete'],
+  formatting: ['Mise en forme conditionnelle non appliquée', 'Conditional formatting not applied'] };
+function lacksOf(v) {
+  const l = arr(obj(v.data).cut_short).slice(0, 8).filter(x => isObj(x) && Object.hasOwn(LACKS, str(x.what)));
+  if (!l.length) return null;
+  return { t: '⚠ ' + l.map(x => U('lacks_' + x.what, ...LACKS[x.what])).join(' · '), count: '⚠', why: l.map(x => clip(str(x.why), 400)).join('\n') };
 }
 // What a line under a visual says is left out, and its number alone for a narrow visual.
 const leftOut = (what, n, ctx) => ({ t: what + ': ' + numText(ctx, n, 0, 0, true), count: '+' + numText(ctx, n, 0, 0, true) });
@@ -5787,9 +5925,9 @@ function firstRows(ds, box, v, kind, F, ctx, pk) {
 const FUNNEL_BAR = 0.89;
 function funnelChart(ds, box, F, ctx, v) {
   const s = svgRoot(box.w, box.h, ctx);
-  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: MAX_SCROLLED_CATEGORIES });
+  const cd = chartData(ds, ctx, { F, maxCats: MAX_SCROLLED_CATEGORIES });
   const se = cd.series[0], n = cd.cats.length;
-  if (!se || !n) return blankVisual(box, ctx, v, s);
+  if (!se || !n) return sayNothing(box, ctx, v, se ? 'no_values' : 'empty_visual', s);
   const face = labelFace(ctx), cpx = LABEL_PX, vw = box.w, vh = box.h;
   const catW = Math.min(vw * 0.3, Math.max(0, ...cd.cats.map(c => faceW(c, cpx, face))) + 18);
   const x0 = catW;
@@ -5854,12 +5992,12 @@ const WATERFALL_BREAKDOWNS = 5, MAX_BREAKDOWN_ITEMS = 1000, WATERFALL_OTHER = '#
 // A waterfall's breakdown (charts.rs `waterfall_breakdown`), as Desktop 2.161.732.0 draws it: for
 // each category after the first, the change of each item (the value column summed over the
 // category's rows of that item) from the previous category, items without a change left out, the
-// `max` largest by size and the rest summed into one Other step, the steps in decreasing order of
-// their change. The first category has no steps; null without a breakdown column.
+// `max` largest by size (of equal ones the first in the field's order) and one Other step for the rest of the
+// category's change, the steps in decreasing order of their change. The first category has no steps; null without a breakdown column.
 function waterfallBreakdown(ds, cd, se, ctx, max) {
   const bi = ds.cols.findIndex(c => /^breakdown$/i.test(c.role));
   if (bi < 0 || cd.ci < 0 || !Number.isInteger(se.j) || ds.cols.some((c, i) => i !== cd.ci && c.rc === 'cat')) return null;
-  const at = new Map(cd.raw.map((x, i) => [keyOf(x), i])), idx = new Map(), names = [];
+  const at = new Map(cd.raw.map((x, i) => [keyOf(x), i])), idx = new Map(), names = [], members = [];
   // per category: each item's value (by its index in names) and the value of the items past the cap
   const per = cd.cats.map(() => ({ items: new Map(), over: 0 }));
   for (const r of ds.rows) {
@@ -5869,16 +6007,24 @@ function waterfallBreakdown(ds, cd, se, ctx, max) {
     let n = idx.get(k);
     if (n == null) {
       if (names.length >= MAX_BREAKDOWN_ITEMS) { p.over += y; continue; }
-      n = names.length; idx.set(k, n); names.push(fmtCell(item, ds.cols[bi], ctx, false) || BLANK());
+      n = names.length; idx.set(k, n); members.push(item); names.push(fmtCell(item, ds.cols[bi], ctx, false) || BLANK());
     }
     p.items.set(n, (p.items.get(n) || 0) + y);
   }
-  const other = U('other', 'Autre', 'Other'), out = [[]];
+  const other = U('other', 'Autre', 'Other'), out = [[]], by = byColumn(ds.cols[bi]), whole = !!wider(ds);
+  const order = names.map((_, n) => n).sort((a, b) => by(members[a], members[b]) || a - b);
   for (let i = 1; i < per.length; i++) {
     const was = per[i - 1], now = per[i], val = (m, n) => m.items.get(n) || 0;
-    const changes = names.map((name, n) => [name, val(now, n) - val(was, n)]).filter(e => e[1] !== 0).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
-    const over = now.over - was.over, many = changes.length > max || over !== 0;
-    const rest = changes.slice(max).reduce((a, e) => a + e[1], 0) + over;
+    const held = order.filter(n => was.items.has(n) || now.items.has(n)), changes = held.map(n => [names[n], val(now, n) - val(was, n)]).filter(e => e[1] !== 0).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+    const over = now.over - was.over;
+    let many = changes.length > max || over !== 0, rest = changes.slice(max).reduce((a, e) => a + e[1], 0) + over;
+    if (whole) {
+      // the engine's value of each category: Other takes the rest (charts.rs `rest`)
+      const from = se.vals[i - 1] || 0, to = se.vals[i] || 0, drawn = changes.slice(0, max), size = Math.max(Math.abs(from), Math.abs(to), ...drawn.map(e => Math.abs(e[1])));
+      rest = drawn.reduce((a, e) => a - e[1], to - from);
+      if (Math.abs(rest) <= size * 1e-9) rest = 0;
+      many = many || (held.length > max && rest !== 0);
+    }
     const steps = changes.slice(0, max).map(([name, d]) => ({ name, d, other: false }));
     if (many) steps.push({ name: other, d: rest, other: true });
     out.push(steps.sort((a, b) => b.d - a.d));
@@ -5909,9 +6055,9 @@ function stepLabels(names, b, px, chartH) {
 function waterfallChart(ds, box, F, ctx, v) {
   const s = svgRoot(box.w, box.h, ctx);
   // a breakdown's steps scroll; without one the steps share the plot's width
-  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: MAX_SCROLLED_CATEGORIES });
+  const cd = chartData(ds, ctx, { F, maxCats: MAX_SCROLLED_CATEGORIES });
   const se = cd.series[0];
-  if (!se || !cd.cats.length) return blankVisual(box, ctx, v, s);
+  if (!se || !cd.cats.length) return sayNothing(box, ctx, v, se ? 'no_values' : 'empty_visual', s);
   const mb = num(obj(F.raw.waterfall).max_breakdowns, NaN);
   const parts = waterfallBreakdown(ds, cd, se, ctx, Number.isFinite(mb) ? Math.floor(clamp(mb, 1, MAX_BREAKDOWN_ITEMS)) : WATERFALL_BREAKDOWNS), broken = !!parts;
   const steps = [];
@@ -6020,12 +6166,12 @@ function treemapGroups(ds, cd, items, ctx) {
 }
 function treemapChart(ds, box, F, ctx, v) {
   const s = svgRoot(box.w, box.h, ctx);
-  const cd = chartData(ds, ctx, { F, sortDesc: true, maxCats: MAX_SCROLLED_CATEGORIES, details: true });
+  const cd = chartData(ds, ctx, { F, maxCats: MAX_SCROLLED_CATEGORIES });
   const se = cd.series[0];
-  if (!se) return blankVisual(box, ctx, v, s);
+  if (!se) return sayNothing(box, ctx, v, 'empty_visual', s);
   const items = cd.cats.map((c, i) => ({ name: c, v: se.vals[i], i, color: (se.pts && se.pts[i]) || ctx.colors[i % ctx.colors.length] })).filter(x => finite(x.v) && x.v > 0);
   const total = items.reduce((a, x) => a + x.v, 0);
-  if (!items.length || !(total > 0)) return blankVisual(box, ctx, v, s);
+  if (!items.length || !(total > 0)) return sayNothing(box, ctx, v, 'no_values_above_zero', s);
   // stable descending sort (d3 pops the largest of an ascending sort)
   items.sort((a, b) => b.v - a.v);
   const groups = treemapGroups(ds, cd, items, ctx), named = groups || items;
@@ -6111,10 +6257,10 @@ function scatterChart(ds, box, F, ctx, v) {
   const s = svgRoot(box.w, box.h, ctx);
   const cols = ds.cols, rows = ds.rows, at = r => cols.findIndex(c => c.role.toLowerCase() === r);
   const xi = at('x'), yi = at('y'), si = at('size'), li = cols.findIndex(c => c.rc === 'leg');
-  if (xi < 0 || yi < 0) return blankVisual(box, ctx, v, s);
+  if (xi < 0 || yi < 0) return sayNothing(box, ctx, v, 'empty_visual', s);
   const pts = [];
   for (const r of rows) { if (pts.length >= 3000) break; if (finite(r[xi]) && finite(r[yi])) pts.push({ x: r[xi], y: r[yi], z: si >= 0 && finite(r[si]) ? r[si] : null, l: li >= 0 ? r[li] : null, r }); }
-  if (!pts.length) return blankVisual(box, ctx, v, s);
+  if (!pts.length) return sayNothing(box, ctx, v, 'no_values', s);
   const px = ctx.chartPx;
   const legs = li >= 0 ? [...new Map(pts.map(p => [keyOf(p.l), p.l])).values()].sort(byColumn(cols[li])).slice(0, MAX_SERIES) : [];
   const legAt = new Map(legs.map((l, i) => [keyOf(l), i]));
@@ -6458,7 +6604,7 @@ function multiRowBody(ds, box, F, ctx) {
   }
   return P.el;
 }
-const additive = (c, ds) => ds.truncated !== true && (ds.fake || c.kind === 'measure' ? !fmtParts(c.fmt).pct : c.kind === 'aggregation' && /^(sum|count|countnonnull)$/i.test(c.fn));
+const additive = (c, ds) => ds.truncated !== true && (c.kind === 'measure' ? !fmtParts(c.fmt).pct : c.kind === 'aggregation' && /^(sum|count|countnonnull)$/i.test(c.fn));
 // Web URL conditional formats: only an absolute web address (protocol in WEB_PROTOCOLS) becomes a
 // link, opened in a new tab without referrer or opener, and only when clicked; anything else stays
 // text.
@@ -6849,7 +6995,7 @@ function gridTable(box, ctx, heads, body, total, top, rowHeader, lay) {
   }
   return P.el;
 }
-function sumCol(rows, i) { let t = 0; for (const r of rows) if (finite(r[i])) t += r[i]; return t; }
+function sumCol(rows, i) { let t = 0; for (const r of rows) if (finite(r[i]) || infinite(r[i])) t += r[i]; return t; }
 // A cell: conditional formatting (data.cell_styles) over the column style (format.column_styles).
 const styled = (t, st, cs) => ({ t, bg: (st && st.bg) || (cs && cs.bg) || null, fg: (st && st.fg) || (cs && cs.fg) || null, bar: (st && st.bar) || null,
   icon: (st && st.icon) || null, url: (st && st.url) || null });
@@ -6860,19 +7006,20 @@ function tableBody(ds, box, F, ctx, v) {
   const sty = ds.styles && ds.styles.size ? ds.styles : null, cst = F.colStyles;
   // the rows the reader scrolls through: those the snapshot gives (#35)
   const body = rows.slice(0, 1000).map((r, k) => cols.map((c, i) => styled(fmtCell(r[i], cellCol(r, i, c), ctx, false, wholeOf(r, i)), sty && sty.get(k + ':' + i), cst.get(i))));
-  const sums = cols.map((c, i) => isN[i] && additive(c, ds));
+  const sums = cols.map((c, i) => isN[i] && additive(c, ds) && !untotalled(c, 0, 0));
   const word = U('total', 'Total', 'Total');
   // the engine's total row (evaluated like Desktop's, not added up) when it has one
-  const et = !ds.fake && Array.isArray(ds.totals) && ds.totals.some(x => x != null) ? ds.totals : null;
+  const et = Array.isArray(ds.totals) && ds.totals.some(x => x != null) ? ds.totals : null;
   // the visual's Totals switch off: no total row
   let total = null;
   if (obj(F.raw.table).totals === false) { /* none */ } else if (et) { if (rows.length > 1) total = cols.map((c, i) => ({ t: et[i] != null ? fmtCell(et[i], cellCol(et, i, c), ctx, false, wholeOf(et, i)) : i === 0 ? word : '' })); }
-  else if (rows.length > 1 && sums.some(Boolean)) total = cols.map((c, i) => ({ t: sums[i] ? fmtVal(sumCol(rows, i), c, ctx, false) : i === 0 ? word : '' }));
+  else if (rows.length > 1 && (sums.some(Boolean) || cols.some(c => untotalled(c, 0, 0)))) total = cols.map((c, i) => ({ t: untotalled(c, 0, 0) ? notComputed() : sums[i] ? fmtVal(sumCol(rows, i), c, ctx, false) : i === 0 ? word : '' }));
   const lay = gridLayout(F, c => c < cols.length ? c : null);
   lay.rows = ds.totalRows;
   // a row is a point: its grouping columns (the selected rows stay, the others fade)
-  if (!ds.fake && v) {
-    const pointOf = r => cols.map((c, i) => c.kind === 'column' ? { c: i, v: r[i] === undefined ? null : r[i] } : null).filter(Boolean);
+  if (v) {
+    // a long identifier goes as its digits: a number of the page is the nearest double, another row's
+    const pointOf = r => cols.map((c, i) => c.kind === 'column' ? { c: i, v: wholeOf(r, i) || (r[i] === undefined ? null : r[i]) } : null).filter(Boolean);
     lay.rowHit = (P, k, y, w, hh) => {
       const r = rows[k];
       if (!r) return;
@@ -6881,7 +7028,7 @@ function tableBody(ds, box, F, ctx, v) {
       ixRect(P, 0, y, w, hh, ptAct(pt), cols.map((c, i) => [c.name, fmtCell(r[i], cellCol(r, i, c), ctx, false, wholeOf(r, i)) || '']));
     };
   }
-  const grid = gridTable(box, ctx, heads, body, total, null, false, lay), left = ds.fake ? 0 : fieldsLeft(v);
+  const grid = gridTable(box, ctx, heads, body, total, null, false, lay), left = fieldsLeft(v);
   grid.leftOut = [left > 0 && leftOut(U('columns_not_drawn', 'Colonnes non dessinées', 'Columns not drawn'), left, ctx)].filter(Boolean);
   return grid;
 }
@@ -6949,11 +7096,11 @@ function matrixBody(ds, box, F, ctx, v) {
       const pk = path(row, r, c);
       let s = sums.get(pk);
       if (!s) { s = new Array(row.length).fill(null); for (const i of rI.slice(0, r).concat(cI.slice(0, c))) s[i] = row[i] === undefined ? null : row[i]; sums.set(pk, s); }
-      for (const vi of vI) if (additive(cols[vi], ds) && finite(row[vi])) s[vi] = (finite(s[vi]) ? s[vi] : 0) + row[vi];
+      for (const vi of vI) if (additive(cols[vi], ds) && !untotalled(cols[vi], r, c) && (finite(row[vi]) || infinite(row[vi]))) s[vi] = (finite(s[vi]) || infinite(s[vi]) ? s[vi] : 0) + row[vi];
     }
     for (const [pk, s] of sums) { cells.set(ck3(r, c, pk), [s, null]); OWN_FMTS.set(s, Object.fromEntries(vI.map(i => [i, cols[i].fmt]))); }
   }
-  const engine = arr(ds.subtotals).length > 0 && !ds.fake, nV = Math.max(vI.length, 1);
+  const engine = arr(ds.subtotals).length > 0, nV = Math.max(vI.length, 1);
   // column member paths per depth, ascending
   const colPaths = d => {
     const seen = new Set(), out = [];
@@ -6967,11 +7114,11 @@ function matrixBody(ds, box, F, ctx, v) {
   const colLevels = [];
   for (let d = 1; d <= nc; d++) colLevels.push(colPaths(d));
   const ckN = colLevels.length ? colLevels[0].length : 0;
-  const anyAdd = vI.some(i => additive(cols[i], ds));
+  const anyAdd = vI.some(i => additive(cols[i], ds) || (cols[i].untotalled && cols[i].untotalled.size > 0));
   // the column slots: members (collapsed or leaves), then an expanded member's children and its
   // subtotal, then the grand total (Desktop 2.158)
   const slotsC = [];
-  let colsLeft = ds.fake ? 0 : fieldsLeft(v);
+  let colsLeft = fieldsLeft(v);
   if (!nc) slotsC.push({ sub: false, p: [] });
   else {
     const stack = (colLevels[0] || []).slice().reverse().map(p => [p, false]);
@@ -7025,6 +7172,7 @@ function matrixBody(ds, box, F, ctx, v) {
   const cellsOf = (p, bold) => slots.map(([s, j]) => {
     const vi = vI[j], sl = slotsC[s], leaf = !sl.sub;
     const hit = cells.get(ck3(p.length, sl.p.length, pathKey(p.concat(sl.p))));
+    if ((hit || ds.truncated) && untotalled(cols[vi], p.length, sl.p.length)) return { t: notComputed(), bold: bold || !leaf };
     const x = hit && vi != null ? hit[0][vi] : null;
     const st = hit && hit[1] != null && vi != null && sty ? sty.get(hit[1] + ':' + vi) : null;
     const cell = styled(x == null ? '' : fmtCell(x, cellCol(hit[0], vi, cols[vi]), ctx, false, wholeOf(hit[0], vi)), leaf ? st : null, vi != null ? F.colStyles.get(vi) : null);
@@ -7065,7 +7213,7 @@ function matrixBody(ds, box, F, ctx, v) {
   const btns = t.expand_buttons === true, moreLevels = dr.matrix === true && str(dr.role).toLowerCase() === 'rows' && dr.can_down === true;
   // each value cell is a data point: its row members' and column members' values (a subtotal
   // cell holds fewer of them, the grand total's none of the rows')
-  const ixOnM = !ds.fake && !!v;
+  const ixOnM = !!v;
   const hitsOf = (p, cells) => !ixOnM ? [] : slots.map(([s, j], g) => {
     const cp = slotsC[s].p, pt = [];
     rI.forEach((c, d) => { if (d < p.length) pt.push({ c, v: p[d] === undefined ? null : p[d] }); });
@@ -7290,7 +7438,7 @@ function slicerBody(ds, box, F, ctx, v, dmode) {
   const seen = new Set(), vals = [];
   for (const r of ds.rows) { const k = keyOf(r[0]); if (!seen.has(k)) { seen.add(k); vals.push(r[0]); if (vals.length >= MAX_SL_ITEMS) break; } }
   // a selected value the other filters leave out is still listed and ticked (oracle rule 4)
-  if (!st.inverted && !ds.fake) {
+  if (!st.inverted) {
     const missing = st.selRaw.filter(x => !seen.has(keyOf(x)));
     if (missing.length) {
       // the engine says before which row's value each goes (slicer.missing: [value, place])
@@ -7815,7 +7963,7 @@ function liftText(s) {
 // Past the snapshot's rows it reads windows of multiples as the app does (the view's `rows`
 // interaction, `visual.rows`: `data.multiples`, every row of each panel), from 12 multiples above
 // the first in view; the panels not read yet are blank until they come.
-const SM_KINDS = new Set(['col', 'colS', 'colP', 'bar', 'barS', 'barP', 'line', 'area', 'areaS', 'areaP', 'combo', 'comboS']);
+const SM_KINDS = new Set(['col', 'colS', 'colP', 'bar', 'barS', 'barP', 'line', 'area', 'areaS', 'areaP', 'combo', 'comboS', 'ribbon']);
 const SM_MAX_PANELS = 36, SM_ABOVE = 12, SM_WINDOW = 1000;
 // per page/visual: {data, asked, of (the snapshot data it was read for)}; the request in flight;
 // the snapshot data whose window was refused
@@ -7853,7 +8001,7 @@ function panelFormat(F, ci) {
 function panelRange(ds, F, ctx, k) {
   const bars = /^(col|bar)S?$/.test(k), stacked = /S$/.test(k);
   if (!bars && !['line', 'area', 'areaS'].includes(k)) return null;
-  const cd = chartData(ds, ctx, { F, sortDesc: false, maxCats: MAX_SCROLLED_CATEGORIES }), list = cd.series.filter(se => !se.y2);
+  const cd = chartData(ds, ctx, { F, maxCats: MAX_SCROLLED_CATEGORIES, ends: true }), list = cd.series.filter(se => !se.y2);
   if (!list.length || !cd.cats.length) return null;
   const range = lineRange(list, cd.cats.length, stacked, bars), errs = stacked ? [] : errStyles(F, cd.series, ctx);
   // the panels' error bars, so that every panel keeps the one scale
@@ -7865,7 +8013,7 @@ function smallMultiples(ds, box, F, ctx, v, kind) {
   if (ci < 0 || ci >= ds.cols.length) return BODY[kind](ds, box, F, ctx, v);
   const without = r => r.filter((_, i) => i !== ci);
   // the visual without its split column: the series of every panel
-  const cd = chartData({ cols: without(ds.cols), rows: ds.rows.map(without), truncated: ds.truncated }, ctx, { F: panelFormat(F, ci), sortDesc: false, maxCats: MAX_SCROLLED_CATEGORIES });
+  const cd = chartData({ cols: without(ds.cols), rows: ds.rows.map(without), truncated: ds.truncated }, ctx, { F: panelFormat(F, ci), maxCats: MAX_SCROLLED_CATEGORIES });
   const legend = cd.legendName ? cd.series.filter(se => !se.y2).map(se => se.raw) : [];
   if (!wantLegend(F, cd)) return multiplesGrid(ds, box, F, ctx, v, kind, legend);
   let at = null;
@@ -7879,21 +8027,24 @@ function smallMultiples(ds, box, F, ctx, v, kind) {
     multiplesGrid(ds, Object.assign({}, box, { w: at.w, h: at.h }), F, ctx, v, kind, legend)));
   return el;
 }
+// Row `r` without its cell `ci`; the formats of its values go with it.
+function withoutCol(r, ci) {
+  const own = OWN_FMTS.get(r), row = r.filter((_, i) => i !== ci);
+  if (own) OWN_FMTS.set(row, Object.fromEntries(Object.entries(own).filter(([c]) => +c !== ci).map(([c, f]) => [+c > ci ? c - 1 : c, f])));
+  return row;
+}
 function multiplesGrid(ds, box, F, ctx, v, kind, legend) {
   const ci = F.sm.column;
   if (ci < 0 || ci >= ds.cols.length) return BODY[kind](ds, box, F, ctx, v);
   const pk = IXB.pk, held = IXB.panel ? null : smHeld(pk, v);
-  if (held) { const w = dataset(Object.assign({}, v, { data: held.data }), kind, ctx); if (!w.fake && w.cols.length === ds.cols.length) ds = w; }
+  if (held) { const w = dataset(Object.assign({}, v, { data: held.data }), kind, ctx); if (w.cols.length === ds.cols.length) ds = w; }
   const win = held ? obj(held.data.multiples) : {};
   const keys = [], groups = new Map();
   ds.rows.forEach((r, k) => {
     const key = keyOf(r[ci]);
     let g = groups.get(key);
     if (!g) { g = { value: r[ci], key, rows: [], at: [] }; groups.set(key, g); keys.push(key); }
-    const own = OWN_FMTS.get(r), row = r.filter((_, i) => i !== ci);
-    // the formats of its values go with it
-    if (own) OWN_FMTS.set(row, Object.fromEntries(Object.entries(own).filter(([c]) => +c !== ci).map(([c, f]) => [+c > ci ? c - 1 : c, f])));
-    g.rows.push(row); g.at.push(k);
+    g.rows.push(withoutCol(r, ci)); g.at.push(k);
   });
   const multiple = byColumn(ds.cols[ci]), list = keys.map(k => groups.get(k)).sort((a, b) => multiple(a.value, b.value) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   // a window of them lies from multiple `base` of the `all` the whole result has
@@ -7929,8 +8080,18 @@ function multiplesGrid(ds, box, F, ctx, v, kind, legend) {
   // the panels share one value scale and draw its labels once: beside each row's first panel, or under
   // the last row for bars; 100 % panels end alike unless a negative share stretches one of them
   // a panel's error bars, the bounds of its own rows; none on a stacked chart, whose panels would lose their scale
-  const errsOf = g => (ds.undrawn && ds.undrawn.has('error_bars')) || /^(col|bar)[SP]$/.test(kind) ? [] : (ds.errs || []).filter(e => e.column !== ci).map(e => ({ column: at(e.column), upper: g.at.map(k => e.upper[k] ?? null), lower: g.at.map(k => e.lower[k] ?? null) }));
-  const ranges = shown.filter(Boolean).map(g => panelRange({ cols: cols2, rows: g.rows, legend, errs: errsOf(g) }, sub, ctx, kind)).filter(Boolean);
+  const errsAt = (errs, rows) => (ds.undrawn && ds.undrawn.has('error_bars')) || /^(col|bar)[SP]$/.test(kind) ? [] : (errs || []).filter(e => e.column !== ci).map(e => ({ column: at(e.column), upper: rows.map(k => e.upper[k] ?? null), lower: rows.map(k => e.lower[k] ?? null) }));
+  const errsOf = g => errsAt(ds.errs, g.at);
+  // what the engine evaluated of the whole categories of a panel, by its value (a line beside a legend)
+  const panelWider = g => {
+    const l = wider(ds), on = [];
+    if (!l) return [];
+    l.data.forEach((r, k) => { if (keyOf(r[ci]) === g.key) on.push(k); });
+    return [Object.assign({}, l, { data: on.map(k => withoutCol(l.data[k], ci)), errs: errsAt(l.errs, on) })];
+  };
+  // the lit values of the whole categories of a panel
+  const panelLit = g => ds.lineHl ? ds.lineHl.filter(r => keyOf(r[ci]) === g.key).map(r => withoutCol(r, ci)) : null;
+  const ranges = shown.filter(Boolean).map(g => panelRange({ cols: cols2, rows: g.rows, legend, errs: errsOf(g), subtotals: panelWider(g) }, sub, ctx, kind)).filter(Boolean);
   sub.y = Object.assign({}, F.y, { shared: ranges.length ? [Math.min(...ranges.map(r => r[0])), Math.max(...ranges.map(r => r[1]))] : null });
   // Fluent 2's column panels turn their category labels upright, all alike
   if (ctx.fluent2 && /^(col|combo)/.test(kind)) sub.x = Object.assign({}, sub.x, { upright: true });
@@ -7948,7 +8109,7 @@ function multiplesGrid(ds, box, F, ctx, v, kind, legend) {
       const hl = ds.hl ? g.at.map(k => (ds.hl[k] || []).filter((_, i) => i !== ci)) : null;
       IXB.panel = { c: ci, v: g.value };
       let body;
-      try { body = BODY[kind]({ fake: false, cols: cols2, rows: g.rows, truncated: ds.truncated, styles, hl, legend, lines: panelLines(g.key), errs: errsOf(g) }, pbox, Object.assign({}, sub, { y: Object.assign({}, sub.y, { bare: oneAxis && (horiz ? i + cols < shown.length : i % cols !== 0) }) }), ctx, v); } finally { IXB.panel = null; }
+      try { body = BODY[kind]({ cols: cols2, rows: g.rows, truncated: ds.truncated, styles, hl, lineHl: panelLit(g), legend, lines: panelLines(g.key), errs: errsOf(g), subtotals: panelWider(g) }, pbox, Object.assign({}, sub, { y: Object.assign({}, sub.y, { bare: oneAxis && (horiz ? i + cols < shown.length : i % cols !== 0) }) }), ctx, v); } finally { IXB.panel = null; }
       const plot = body.plotBottom;
       if (body instanceof SVGElement) body = liftText(body);
       const name = fmtCell(g.value, ds.cols[ci], ctx) || BLANK(), P = plane(pbox.w, th);
@@ -8021,21 +8182,23 @@ function buildRendered(v, kind, ctx, pk) {
   // the body: under the header with Desktop's gap (classic charts: the plot area 4 px under a
   // 17 px title), else at the top padding
   const by = top > 0 ? top + (ctx.classic && CHARTS.has(kind) ? 4 : 8) : pt;
-  const box = { x: pl, y: by, w: W - pl - pr, h: H - by - pb };
+  const box = { x: pl, y: by, w: W - pl - pr, h: H - by - pb, head: top };
   F.titled = top > 0;
-  let reason = null, note = null;
+  let note = null;
   if (box.w >= 4 && box.h >= 4) {
-    let body, fake = false;
+    let body;
     if (kind === 'text') body = textBody(v, box, ctx);
     else if (kind === 'button') body = isObj(v.button) ? buttonBody(v, box, ctx) : buttonFallback(v, box, ctx);
     else if (kind === 'image' && imgOf(v.image)) body = imageBody(imgOf(v.image), obj(v.image).scaling);
     else if (kind === 'nav') body = navBody(v, box, ctx, pk);
     else if (DECOR.has(kind)) body = decorBody(v, box, ctx, kind);
     else {
-      const ds = dataset(v, kind, ctx);
-      if (ds.empty) body = blankVisual(box, ctx, v, null);
+      const failed = dataError(v), lacks = failed ? null : withoutData(v), ds = dataset(v, kind, ctx);
+      if (failed) { body = errorBody(box, ctx, failed); root.title = failed.reason; }
+      else if (lacks) { body = withoutBody(box, ctx, v, lacks); if (lacks.reason) root.title = lacks.reason; }
+      else if (ds.empty) body = blankVisual(box, ctx, v, null);
       else {
-        fake = ds.fake === true; reason = fake ? ds.reason : null; note = fake ? null : ds.note;
+        note = ds.note;
         // the rows past the snapshot's, when there is room for the words and a visual over them
         const px = ctx.chartPx, line = lineH(px) + 2;
         let at = box;
@@ -8043,15 +8206,23 @@ function buildRendered(v, kind, ctx, pk) {
           if (!cut || at.h < line + 2 * CRAMPED) return false;
           at = Object.assign({}, at, { h: at.h - line });
           const P = plane(box.w, line);
-          pText(P, 0, line / 2 + 1, tw(cut.t, px) > box.w ? cut.count : cut.t, px, ctx.muted);
-          root.append(h('div', { class: 'rb', style: { left: box.x + 'px', top: rd(box.y + at.h) + 'px', width: rd(box.w) + 'px', height: rd(line) + 'px' } }, P.el));
+          pText(P, 0, line / 2 + 1, tw(cut.t, px) <= box.w ? cut.t : cut.why ? fitText(cut.t, box.w, px) : cut.count, px, ctx.muted);
+          root.append(h('div', { class: 'rb', title: cut.why || null, style: { left: box.x + 'px', top: rd(box.y + at.h) + 'px', width: rd(box.w) + 'px', height: rd(line) + 'px' } }, P.el));
           return true;
         };
-        if (!fake) { say(firstRows(ds, box, v, kind, F, ctx, pk)); say(seriesLeft(ds, kind, ctx)); }
-        const draw = () => F.sm && !fake && SM_KINDS.has(kind) ? smallMultiples(ds, at, F, ctx, v, kind) : BODY[kind](ds, at, F, ctx, v);
+        // (no room for the line: the sign alone, in the corner)
+        const lacks = lacksOf(v);
+        if (lacks && !say(lacks)) root.append(h('span', { class: 'nod', title: lacks.t.slice(2) + '\n' + lacks.why }, lacks.count));
+        say(firstRows(ds, box, v, kind, F, ctx, pk));
+        say(seriesLeft(ds, kind, ctx));
+        // (a pie or a treemap says it itself, over the line that counts its negative values)
+        const none = whyNothing(kind, ds, v, box), why = none === 'no_values_above_zero' && /^(pie|donut|treemap)$/.test(kind) ? null : none;
+        const draw = () => why && (CHARTED.test(kind) || kind === 'multiRow') ? sayNothing(at, ctx, v, why, null) : F.sm && SM_KINDS.has(kind) ? smallMultiples(ds, at, F, ctx, v, kind) : BODY[kind](ds, at, F, ctx, v);
         body = draw();
         // a matrix counts what it leaves out as it lays out its members: drawn again over the lines
-        if (!fake && arr(body.leftOut).map(say).some(Boolean)) body = draw();
+        if (arr(body.leftOut).map(say).some(Boolean)) body = draw();
+        // a grid or a list says it under its headers
+        if (why && !CHARTED.test(kind) && kind !== 'multiRow') body = h('div', { style: { width: '100%', height: '100%' } }, body, sayNothing(at, ctx, v, why, null, true));
       }
     }
     if (body instanceof SVGElement) body = liftText(body);
@@ -8061,9 +8232,9 @@ function buildRendered(v, kind, ctx, pk) {
       const name = str(v.name);
       body = ixHit(h('div', { style: { width: '100%', height: '100%' } }, body), () => ({ action: 'button', page: pk, visual: name }), null);
     }
-    root.append(h('div', { class: cls('rb', fake && 'fake'), style: { left: box.x + 'px', top: box.y + 'px', width: rd(box.w) + 'px', height: rd(box.h) + 'px' } }, body));
+    root.append(h('div', { class: 'rb', style: { left: box.x + 'px', top: box.y + 'px', width: rd(box.w) + 'px', height: rd(box.h) + 'px' } }, body));
   }
-  return { el: root, reason, note };
+  return { el: root, note };
 }
 
 // Build cache and job queue: a page renders within a frame budget, the rest over the next frames.
@@ -8087,7 +8258,6 @@ function pumpJobs(budget) {
 function attachRendered(box, e) {
   box.append(e.el);
   sayVisual(box, e.told);
-  if (e.reason) box.append(h('span', { class: 'nod', title: e.reason }, T('aperçu sans données', 'no data · preview')));
   if (e.note) box.append(h('span', { class: 'nod fil', title: e.note }, T('filtres ignorés', 'filters ignored')));
   if (e.estimate) box.append(h('span', { class: 'nod est', title: ESTIMATE() }, T('estimation BIcraft', 'BIcraft estimate')));
   if (e.keys) box.setAttribute('aria-keyshortcuts', 'Control+ArrowRight');
@@ -8553,7 +8723,10 @@ function renderedBox(v, rank, pw, ph, pk, ctx) {
     sayVisual(box, tellVisual(v, null, ctx));
     return box;
   }
-  if (!kind) { add(box, wireKids(v)); return box; }
+  // (one that needs a picture, without its values: why; another type is a labelled box, without one either)
+  const lacks = !kind && withoutData(v);
+  if (!kind && !dataError(v) && !(lacks && str(obj(v.data).status) !== 'unsupported')) { add(box, wireKids(v)); return box; }
+  box.classList.remove('wf');
   const issues = arr(v.issues);
   if (issues.length) box.append(h('span', { class: cls('ib', worst(issues)) }, String(issues.length)));
   if (cacheable) RC.stats.miss[!hit ? 'none' : hit.sig !== sig ? 'sig' : hit.ctx !== ctx.id ? 'ctx' : 'box']++;
@@ -8567,16 +8740,16 @@ function renderedBox(v, rank, pw, ph, pk, ctx) {
   RC.jobs.push(() => {
     let entry;
     try {
-      const b = buildRendered(v, kind, ctx, pk), told = tellVisual(v, kind, ctx, b.el), estimate = CHARTS.has(kind) && estimated(analysisOf(b.el));
+      const b = buildRendered(v, kind || 'other', ctx, pk), told = kind ? tellVisual(v, kind, ctx, b.el) : null, estimate = CHARTS.has(kind) && estimated(analysisOf(b.el));
       // the drawing's labels say less than the table: read once (a drawing with controls stays)
       if (told && told.table && !b.el.querySelector('[tabindex], [role="button"], a, input')) {
         for (const x of b.el.children) if (!x.matches('.rt, .rst')) x.setAttribute('aria-hidden', 'true');
       }
-      entry = { sig, ctx: ctx.id, told, estimate, keys: CHARTS.has(kind), el: b.el, reason: b.reason, note: b.note, pending: obj(v.slicer).pending === true, box, boxKey };
+      entry = { sig, ctx: ctx.id, told, estimate, keys: CHARTS.has(kind), el: b.el, note: b.note, pending: obj(v.slicer).pending === true, box, boxKey };
       RC.stats.built++;
     } catch (e) {
       // A visual that cannot be drawn says so; the rest of the page still renders.
-      entry = { sig, ctx: ctx.id, el: h('div', { class: 'rerr' }, T('erreur de rendu : ', 'render error: ') + clip(String(e && e.message || e), 200)), reason: null, box, boxKey };
+      entry = { sig, ctx: ctx.id, el: h('div', { class: 'rerr' }, T('erreur de rendu : ', 'render error: ') + clip(String(e && e.message || e), 200)), box, boxKey };
       RC.stats.failed++;
     }
     if (cacheable) RC.cur.set(key, entry);

@@ -24,7 +24,7 @@ use crate::lexer::{self, Token, TokenKind};
 use crate::types::{Returns, ValueType};
 use crate::udf::{UdfParam, UdfSignature};
 use crate::udf_names::{Scoped, Site};
-use crate::{Context, Diagnostic, Raw, Severity, Span, Validation, parser, validate};
+use crate::{Context, Diagnostic, ModelIndex, Raw, Severity, Span, Validation, parser, validate};
 
 /// Parses a DAX query without binding it; returns the tree (if syntactically valid) and the
 /// lexer/parser diagnostics.
@@ -494,8 +494,17 @@ impl<'q> Checker<'q> {
             self.check_used_cycles(m, diags);
         }
         let q = self.query;
-        for d in &q.defines {
-            self.check_define(d, aug.as_ref(), diags);
+        {
+            // (each definition may name the others: looked for from the first one, thousands of them would take a minute)
+            let index = match &aug {
+                Some(Aug::Full(m)) if q.defines.len() >= INDEXED_DEFINES => Some(ModelIndex::new(m)),
+                _ => None,
+            };
+            let indexed = index.as_ref().map(Aug::Indexed);
+            let within = indexed.as_ref().or(aug.as_ref());
+            for d in &q.defines {
+                self.check_define(d, within, diags);
+            }
         }
         self.check_calculations(diags);
         for st in &q.statements {
@@ -1299,6 +1308,7 @@ impl<'q> Checker<'q> {
         prefix.push_str(body);
         let v = match model {
             Some(Aug::Overlay(base, extra)) => crate::validate_overlay(&prefix, base, extra, sub.table),
+            Some(Aug::Indexed(ix)) => crate::validate_indexed(&prefix, ix, sub.table),
             Some(Aug::Full(m)) => validate(
                 &prefix,
                 &Context {
@@ -1466,6 +1476,7 @@ impl<'q> Checker<'q> {
         let empty = SemanticModel::default();
         let names = match aug {
             Some(Aug::Overlay(base, extra)) => crate::index::Names::Overlay(base, extra),
+            Some(Aug::Indexed(ix)) => crate::index::Names::Index(ix),
             Some(Aug::Full(m)) => crate::index::Names::Scan(m),
             None => crate::index::Names::Scan(&empty),
         };
@@ -1856,7 +1867,12 @@ fn force_copy() -> bool {
 enum Aug<'q> {
     Full(Box<SemanticModel>),
     Overlay(&'q SemanticModel, Vec<Table>),
+    /// The first with its names indexed, while many definitions are checked: no table is added to it.
+    Indexed(&'q ModelIndex<'q>),
 }
+
+/// Definitions of a query from which an index of the names costs less than looking for each.
+const INDEXED_DEFINES: usize = 16;
 
 impl Aug<'_> {
     /// Adds a table after the others.
@@ -1864,6 +1880,7 @@ impl Aug<'_> {
         match self {
             Aug::Full(m) => m.tables.push(t),
             Aug::Overlay(_, extra) => extra.push(t),
+            Aug::Indexed(_) => {}
         }
     }
 
@@ -1876,6 +1893,7 @@ impl Aug<'_> {
             Aug::Overlay(_, extra) => {
                 extra.pop();
             }
+            Aug::Indexed(_) => {}
         }
     }
 }

@@ -1,6 +1,6 @@
 # What is not finished or not tested
 
-- **Not a full Analysis Services engine.** BIcraft's DAX evaluator answers 437 of the 472 functions and
+- **Not a full Analysis Services engine.** BIcraft's DAX evaluator answers 438 of the 472 functions and
   refuses the others by name (G442). An unusual model can make a query slow, or stop it at its time
   limit (G490). DirectQuery tables are read live only from sources the session allows; many visuals are
   grouped at the source, the rest read rows (capped). They give what the same rows give imported on

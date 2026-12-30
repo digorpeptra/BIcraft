@@ -156,7 +156,11 @@ fn switching_to_import_reports_limited_relationships_and_offers_dual() {
         json!(["Sales[ProductKey] → Product[ProductKey]"])
     );
     assert_eq!(out["dual_candidates"], json!(["Product", "Category"]));
-    assert!(out["warnings"].to_string().contains("limited"), "{out}");
+    let told = out["warnings"].to_string();
+    assert!(
+        told.contains("limited") && told.contains("a blank member"),
+        "{out}"
+    );
     run(&mut s, "edit.undo", json!({}));
     // with dual_related, in one undo step
     let out = run(

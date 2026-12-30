@@ -4,14 +4,14 @@
 use serde_json::Value;
 
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, annulus};
-use crate::charts::{
-    Bx, ICON_BAR, ICON_GAUGE, ICON_KPI, ICON_PIE, ICON_TABLE, blank_visual, fit, font, lbl, place_legend, tx,
-    tx_w,
+use crate::charts::{Bx, fit, font, lbl, place_legend, tx, tx_w};
+use crate::data::{
+    Ctx, Dataset, Fmt, PT, Rc, amount, chart_data, clampf, fin, get, is_num_col, plot_data, sk,
 };
-use crate::data::{Ctx, Dataset, Fmt, PT, Rc, chart_data, clampf, fin, get, is_num_col, sk};
 use crate::fmt::{ColFmt, fmt_kpi, fmt_label, fmt_val};
 use crate::hits;
 use crate::inks::{Kind, tell_apart};
+use crate::nothing::{self, Why};
 
 /// Desktop's pie, donut and funnel labels: 12 px, in `wf_standard-font` (DIN) in the classic
 /// look (Desktop 2.158 DOM; DIN is not a system font, so Segoe UI stands in). Themed reports
@@ -156,8 +156,10 @@ struct PieLabel {
 }
 
 pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, donut: bool) {
-    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
+    let cd = chart_data(ds, ctx, Some(f), crate::charts::MAX_SCROLLED_CATEGORIES);
     let by_series = cd.cats.len() <= 1 && cd.series.len() > 1;
+    // the Details well: a slice for each of its members in each of the legend's, in the legend's colour (G1182)
+    let detailed = !by_series && cd.ci.is_some() && cd.li.is_some();
     let mut sl: Vec<Slice> = if by_series {
         cd.series
             .iter()
@@ -188,18 +190,27 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         cd.cats
             .iter()
             .enumerate()
-            .map(|(i, c)| Slice {
-                name: c.clone(),
-                v: s0.vals.get(i).copied().flatten().unwrap_or(f64::NAN),
-                col: s0.cf(i),
-                color: s0
-                    .pts
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .unwrap_or_else(|| ctx.color(rank.get(i).copied().unwrap_or(i))),
-                i: Some(i),
-                j: None,
+            .flat_map(|(i, c)| {
+                let color = s0.pts.get(i).copied().flatten();
+                let color = color.unwrap_or_else(|| ctx.color(rank.get(i).copied().unwrap_or(i)));
+                let of = move |j: usize, s: &crate::data::Series| Slice {
+                    name: if detailed {
+                        format!("{c} {}", s.name)
+                    } else {
+                        c.clone()
+                    },
+                    v: s.vals.get(i).copied().flatten().unwrap_or(f64::NAN),
+                    col: s.cf(i),
+                    color,
+                    i: Some(i),
+                    j: detailed.then_some(j),
+                };
+                let shown = if detailed { cd.series.len() } else { 1 };
+                cd.series
+                    .iter()
+                    .take(shown)
+                    .enumerate()
+                    .map(move |(j, s)| of(j, s))
             })
             .collect()
     } else {
@@ -207,10 +218,21 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     };
     sl.retain(|x| x.v.is_finite() && x.v > 0.0);
     if sl.is_empty() {
-        return blank_visual(cv, ctx, b, ICON_PIE);
+        let why = if cd.series.is_empty() {
+            Why::Fields
+        } else {
+            Why::Above
+        };
+        return nothing::draw(cv, ctx, b, "pie", why);
     }
     let lab = get(&f.raw, "labels");
-    let its: Vec<(String, Rgb)> = sl.iter().map(|x| (x.name.clone(), x.color)).collect();
+    let mut its: Vec<(String, Rgb)> = sl.iter().map(|x| (x.name.clone(), x.color)).collect();
+    if detailed {
+        let drawn = |i: &usize| sl.iter().any(|x| x.i == Some(*i));
+        let first = |i: usize| sl.iter().find(|x| x.i == Some(i)).map(|x| x.color);
+        let named = |i: usize| Some((cd.cats.get(i)?.clone(), first(i)?));
+        its = (0..cd.cats.len()).filter(drawn).filter_map(named).collect();
+    }
     tell_apart(its.iter().map(|x| x.1), Kind::Fill);
     // Desktop 2.158: no legend unless the report turns it on; the labels name the slices
     if f.legend_show == Some(true)
@@ -260,7 +282,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         if da > 0.0 {
             let pt = hits::cd_point(&cd, s.i, s.j);
             // highlighted: the slice's highlighted share as that share of its area, from the centre
-            let h = s.i.and_then(|i| hits::hv(&cd, i, 0));
+            let h = s.i.and_then(|i| hits::hv(&cd, i, s.j.unwrap_or(0)));
             let alpha = if h.is_some() { hits::DIM } else { ctx.ix.alpha(&pt) };
             if let Some(p) = annulus(cx, cy, ri, r, a, a + da) {
                 cv.fill_path(&p, s.color, alpha);
@@ -301,9 +323,34 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         arcs.push((a, da));
         a += da;
     }
+    // slices of one colour, parted
+    for (w, (a0, _)) in sl.windows(2).zip(arcs.iter().skip(1)) {
+        if detailed
+            && let [was, now] = w
+            && was.i == now.i
+        {
+            let at = |r: f32| (cx + r * a0.cos(), cy + r * a0.sin());
+            let ((x1, y1), (x2, y2)) = (at(ri), at(r));
+            cv.line(x1, y1, x2, y2, ctx.bg, 1.0, None);
+        }
+    }
     if donut && crate::charts::fluent2_bars(ctx) {
-        let cf = cd.series.first().map(|s| s.col.total_cf());
-        donut_total(cv, ctx, f, (cx, cy, ri), total, cf.as_ref());
+        let first = cd.series.first();
+        let cf = first.map(|s| s.col.total_cf());
+        // the value of the whole visual, as the engine evaluated it (G1170), negative slices not drawn counted
+        // too; of several values, the first one's (Power BI Desktop 2.161.851.0, G1180)
+        let whole = match first.and_then(|s| s.src) {
+            _ if by_series && cd.li.is_none() => first.and_then(|s| s.vals.first().copied().flatten()),
+            Some(j) if ds.no_wider(j) => None,
+            Some(j) => match ds.wider().and_then(|l| l.data.first()) {
+                Some(r) => r.get(j).and_then(amount),
+                None => Some(ds.rows.iter().filter_map(|r| fin(r.get(j)?)).sum()),
+            },
+            None => Some(total),
+        };
+        if let Some(whole) = whole {
+            donut_total(cv, ctx, f, (cx, cy, ri), whole, cf.as_ref());
+        }
     }
     if !show_lab {
         return;
@@ -346,7 +393,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     // part's share of the whole pie (Power BI Desktop 2.161.851.0, 2026-12-18, docs/render.md
     // "Highlights in ribbon charts, combo lines and pies")
     let shown = |s: &Slice| -> (Option<f64>, f64) {
-        match s.i.and_then(|i| hits::hv(&cd, i, 0)) {
+        match s.i.and_then(|i| hits::hv(&cd, i, s.j.unwrap_or(0))) {
             Some(h) => {
                 let h = h.filter(|h| h.is_finite() && *h != 0.0);
                 (h, h.unwrap_or(0.0) / total)
@@ -633,7 +680,7 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         })
     });
     let Some(vi) = vi else {
-        return blank_visual(cv, ctx, b, ICON_GAUGE);
+        return nothing::draw(cv, ctx, b, "gauge", Why::Fields);
     };
     let cell = |i: Option<usize>| i.and_then(|i| r0.get(i)).and_then(fin);
     // a bound is a literal, or `{field, column}` (Desktop's fx binding) read from the data
@@ -642,8 +689,10 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         fin(x).or_else(|| fin(get(x, "column")).and_then(|c| cell(Some(c.clamp(0.0, 4096.0) as usize))))
     };
     let col = ds.cf(0, vi);
-    let blank = cell(Some(vi)).is_none();
-    let value = cell(Some(vi)).unwrap_or(0.0);
+    // (an infinite value fills the arc)
+    let given = r0.get(vi).and_then(crate::data::amount);
+    let blank = given.is_none();
+    let value = given.unwrap_or(0.0);
     let lo = bound("min").or(cell(at(Rc::Min))).unwrap_or(0.0);
     let mut hi = bound("max").or(cell(at(Rc::Max))).unwrap_or(f64::NAN);
     let pct = col.as_ref().is_some_and(|c| crate::fmt::fmt_parts(&c.fmt).pct);
@@ -652,7 +701,7 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         hi = 1.0;
     }
     if hi.is_nan() || hi <= lo {
-        hi = if value > lo {
+        hi = if value > lo && value.is_finite() {
             lo + (value - lo) * 2.0
         } else {
             lo + 1.0
@@ -829,13 +878,14 @@ const KPI_FLUENT2_GOAL_PX: f32 = 16.8;
 const KPI_FLUENT2_GOAL_DY: f32 = 23.0;
 
 pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), false, crate::charts::MAX_SCROLLED_CATEGORIES);
+    // (every step it is given: its value is that of the last one)
+    let cd = plot_data(ds, ctx, Some(f), crate::cuts::MAX_ROWS);
     let Some(se) = cd.series.first() else {
-        return blank_visual(cv, ctx, b, ICON_KPI);
+        return nothing::draw(cv, ctx, b, "kpi", Why::Fields);
     };
-    // Desktop draws nothing without a trend axis
+    // Desktop draws nothing without a trend axis: the visual says that it lacks a field
     if !ds.cols.iter().any(|c| c.rc == Rc::Cat) && cd.cats.len() <= 1 {
-        return;
+        return nothing::draw(cv, ctx, b, "kpi", Why::Fields);
     }
     let at = se.vals.iter().rposition(Option::is_some);
     let value = at.and_then(|i| se.vals.get(i).copied().flatten());
@@ -847,8 +897,10 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         |k: &str| Rgb::from_value(f.raw.get("kpi").and_then(|x| x.get(k)).unwrap_or(&Value::Null));
     let bad = kpi_color("bad_color").unwrap_or_else(|| ctx.bad(Rgb(0xe8, 0x11, 0x23)));
     let good = kpi_color("good_color").unwrap_or_else(|| ctx.good());
+    // the direction: high is good, unless the visual says that low is
+    let low = f.raw.pointer("/kpi/low_is_good").and_then(Value::as_bool) == Some(true);
     let status = match (goal, value) {
-        (Some(g), Some(v)) => Some(v >= g),
+        (Some(g), Some(v)) => Some(if low { v <= g } else { v >= g }),
         _ => None,
     };
     // at the goal, the Neutral colour when one is set (`status.neutralColor`, or its fx); without
@@ -866,7 +918,7 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         .vals
         .iter()
         .enumerate()
-        .filter_map(|(i, x)| x.map(|x| (i, x)))
+        .filter_map(|(i, x)| x.filter(|x| x.is_finite()).map(|x| (i, x)))
         .collect();
     let (_, vy, _, vh) = viewport(f, ctx, b);
     let lo = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
@@ -988,7 +1040,7 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
             fmt_val(g, Some(&gcf), &ctx.loc, gcf.fmt.is_empty())
         );
         let mut dist = String::new();
-        if let Some(v) = value
+        if let Some(v) = value.filter(|v| v.is_finite())
             && g != 0.0
         {
             let d = (v - g) / g.abs();
@@ -1045,7 +1097,7 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
 /// How many negative values pie, donut, funnel or treemap `ds` holds: a share of a whole has no
 /// negative part, so none of them is drawn.
 pub(crate) fn negatives(ds: &Dataset, f: &Fmt, ctx: &Ctx<'_>) -> usize {
-    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
+    let cd = chart_data(ds, ctx, Some(f), crate::charts::MAX_SCROLLED_CATEGORIES);
     let below = |s: &crate::data::Series| s.vals.iter().filter(|x| x.is_some_and(|x| x < 0.0)).count();
     if cd.cats.len() <= 1 {
         // a pie of measures, a slice each
@@ -1170,10 +1222,10 @@ fn funnel_scroll(
 /// value scroll from the reader's first one, over a scroll bar at the right; the rates stay the
 /// first and the last stage's. A negative value has its name and its value, no bar.
 pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
+    let cd = chart_data(ds, ctx, Some(f), crate::charts::MAX_SCROLLED_CATEGORIES);
     let n = cd.cats.len();
     let Some(se) = cd.series.first().filter(|_| n > 0) else {
-        return blank_visual(cv, ctx, b, ICON_BAR);
+        return nothing::draw(cv, ctx, b, "funnel", Why::Fields);
     };
     crate::charts::tell_series_apart(ds, &cd.series);
     let px = 12.0;
@@ -1381,9 +1433,9 @@ const TREEMAP_FLUENT2_PX: f32 = 14.0;
 const TREEMAP_DETAIL_FLUENT2_PX: f32 = 12.67;
 
 pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
+    let cd = chart_data(ds, ctx, Some(f), crate::charts::MAX_SCROLLED_CATEGORIES);
     let Some(se) = cd.series.first() else {
-        return blank_visual(cv, ctx, b, ICON_TABLE);
+        return nothing::draw(cv, ctx, b, "treemap", Why::Fields);
     };
     let mut items: Vec<(String, f64, Rgb, f64, usize)> = cd
         .cats
@@ -1404,7 +1456,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         .collect();
     let total: f64 = items.iter().map(|x| x.1).sum();
     if items.is_empty() || total <= 0.0 {
-        return blank_visual(cv, ctx, b, ICON_TABLE);
+        return nothing::draw(cv, ctx, b, "treemap", Why::Above);
     }
     // stable descending sort (d3 pops the largest of an ascending sort)
     items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));

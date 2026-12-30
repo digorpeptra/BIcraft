@@ -269,6 +269,7 @@ fn bad(what: &str) -> Error {
 
 const MS_PER_DAY: i64 = 86_400_000;
 
+#[inline]
 pub(crate) fn to_millis(v: i64, unit: Unit) -> i64 {
     match unit {
         Unit::Millis => v,
@@ -653,6 +654,19 @@ pub(crate) trait Target {
         dict: Option<&Self::Dict>,
         budget: &mut Budget,
     ) -> Result<()>;
+    /// [`Target::page`] of a page of its own, its values from `at` on, whose buffer may be kept: it is given
+    /// back, and nothing is read, when it is not.
+    fn take_page(
+        &mut self,
+        page: Vec<u8>,
+        _at: usize,
+        _encoding: i32,
+        _levels: Option<&Validity>,
+        _nn: usize,
+        _budget: &mut Budget,
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(Some(page))
+    }
     /// Keeps the first `rows` rows.
     fn truncate(&mut self, rows: usize);
 }
@@ -906,7 +920,7 @@ impl Pieces {
     }
 
     /// The values of `rows`, `src` being the chunk's source; `coded`: a column of numbers may be given by
-    /// its codes; `tag`: texts may be left as the pages have them, with what it makes of each.
+    /// its codes; `marked`: texts may be left as the pages have them, with what it says of them.
     pub(crate) fn read(
         &self,
         src: &mut impl Source,
@@ -914,7 +928,7 @@ impl Pieces {
         rows: Range<usize>,
         (caps, (reads, buffers)): (&Caps, Buffers<'_>),
         budget: &mut Budget,
-        (coded, tag): (bool, Option<crate::typed::Tag>),
+        (coded, marked): (bool, Option<(crate::typed::Marks, bool)>),
     ) -> Result<crate::typed::ColumnValues> {
         let first = self.pages.partition_point(|p| p.rows.end <= rows.start);
         let after = self.pages.partition_point(|p| p.rows.start < rows.end);
@@ -939,8 +953,8 @@ impl Pieces {
             )?),
         };
         let mut target = crate::typed::AsTyped::new(leaf, rows.len(), coded);
-        if let Some(tag) = tag {
-            target.tag_texts(tag);
+        if let Some((marked, several)) = marked {
+            target.mark_texts(marked, several);
         }
         if let Some(dict) = self
             .dict
@@ -954,6 +968,16 @@ impl Pieces {
             .iter()
             .map(|p| usize::try_from(p.header.uncompressed).unwrap_or(0));
         let texts = texts.fold(0usize, usize::saturating_add);
+        if matches!(pages, [page] if page.rows.start >= rows.start) {
+            target.one_page();
+        }
+        let plain = |p: &PageAt| {
+            let data = p.header.data.as_ref().map(|d| d.encoding);
+            data.or(p.header.v2.as_ref().map(|d| d.encoding)) == Some(enc::PLAIN)
+        };
+        if self.dict.is_some() && pages.iter().any(plain) {
+            target.dictionary_given_up();
+        }
         target.expect_bytes(texts.min(to.saturating_sub(from).saturating_mul(8)));
         let mut spare = buffers.take();
         for (at, page) in (first..).zip(pages) {
@@ -1172,6 +1196,7 @@ fn data_page<T: Target>(
     target: &mut T,
 ) -> Result<Vec<u8>> {
     let unc = size(h.uncompressed, caps)?;
+    let all = n;
     if let Some(d) = &h.data
         && h.ty == meta::DATA_PAGE
     {
@@ -1194,8 +1219,16 @@ fn data_page<T: Target>(
             None
         };
         let nn = lv.as_ref().map_or(n, |l| n.saturating_sub(l.nulls()));
-        target.page(&mut cur, d.encoding, lv.as_ref(), nn, dict, budget)?;
-        return Ok(used(bytes));
+        let at = cur.pos;
+        return page_values(
+            target,
+            (bytes, at),
+            d.encoding,
+            lv.as_ref(),
+            nn,
+            (dict, n == all),
+            budget,
+        );
     }
     let Some(d) = h.v2.as_ref().filter(|_| h.ty == meta::DATA_PAGE_V2) else {
         return Ok(spare);
@@ -1203,7 +1236,6 @@ fn data_page<T: Target>(
     if d.rep_len != 0 {
         return Err(bad("repetition levels in a flat column"));
     }
-    let all = n;
     let n = decoded(n, wanted, d.encoding, caps)?;
     let def_len = usize::try_from(d.def_len).map_err(|_| bad("a negative level length"))?;
     let (lv_bytes, vals_bytes) = body
@@ -1228,7 +1260,38 @@ fn data_page<T: Target>(
     if n == all && usize::try_from(d.num_nulls).ok() != Some(n - nn) {
         return Err(bad("a page's null count differs from its levels"));
     }
-    target.page(&mut Cur::new(&bytes), d.encoding, lv.as_ref(), nn, dict, budget)?;
+    page_values(
+        target,
+        (bytes, 0),
+        d.encoding,
+        lv.as_ref(),
+        nn,
+        (dict, n == all),
+        budget,
+    )
+}
+
+/// Decodes into `target` the `nn` values of a page, from `at` on in `bytes`; `whole`: they are all of its.
+/// Gives back the buffer of a page that was decompressed, unless `target` kept it.
+fn page_values<T: Target>(
+    target: &mut T,
+    (bytes, at): (Cow<'_, [u8]>, usize),
+    encoding: i32,
+    levels: Option<&Validity>,
+    nn: usize,
+    (dict, whole): (Option<&T::Dict>, bool),
+    budget: &mut Budget,
+) -> Result<Vec<u8>> {
+    let bytes = match bytes {
+        Cow::Owned(page) if whole => match target.take_page(page, at, encoding, levels, nn, budget)? {
+            Some(page) => Cow::Owned(page),
+            None => return Ok(Vec::new()),
+        },
+        bytes => bytes,
+    };
+    let mut cur = Cur::new(&bytes);
+    cur.take(at)?;
+    target.page(&mut cur, encoding, levels, nn, dict, budget)?;
     Ok(used(bytes))
 }
 

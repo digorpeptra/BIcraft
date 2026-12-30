@@ -15,6 +15,10 @@ export const ROW = 14;
 const LEAST = 72;
 /** From the visual's edges to the line. */
 const PAD = 8;
+/** The smallest visual that draws its data whatever they are (docs/drawing-limits.md "In a small place"). */
+const SMALLEST = [120, 80];
+/** From a line of the words in the middle to the next, in text sizes. */
+const LINE = 1.3;
 
 const FIRST_ROWS = "First rows only: {0}";
 const NO_VALUE = "No values to draw.";
@@ -32,6 +36,28 @@ function whole(n: number, lang: string): string {
     const c = cultureOf(lang);
     const s = String(n);
     return s.length <= 3 || (s.length === 4 && c.minGrouping >= 2) ? s : s.replace(/\B(?=(\d{3})+$)/g, c.group);
+}
+
+/** `s` on lines at most `room` wide, broken between its words, or between the letters of a language that writes no space; null when a word is wider. */
+function linesOf(s: string, size: number, room: number): string[] | null {
+    const spaced = s.indexOf(" ") >= 0;
+    const out: string[] = [];
+    let line = "";
+    for (const w of spaced ? s.split(" ") : Array.from(s)) {
+        if (estW(w, size) > room) {
+            return null;
+        }
+        const next = line + (spaced && line !== "" ? " " : "") + w;
+        // (a full stop does not begin a line)
+        if (estW(next, size) > room && w !== "。") {
+            out.push(line);
+            line = w;
+        } else {
+            line = next;
+        }
+    }
+    out.push(line);
+    return out;
 }
 
 /** `n` things are left out, in the words of phrase `key`. */
@@ -52,25 +78,35 @@ export function whyEmpty(cuts: Cut[] | undefined): string | null {
     return c ? c.key : null;
 }
 
-/** A visual that draws nothing (`prims` empty) says why in its middle: `why` (`whyEmpty`), or no room for its values (said only where the words are whole). */
-export function sayEmpty(why: string | null, prims: Prim[], k: Look, lang: string, w: number, h: number): void {
+/** Whether a `w`×`h` visual has no room for its `items` rows: it is under the smallest size and none of its marks is of the data (`drawn`). */
+export function unplaced(cuts: Cut[] | undefined, drawn: boolean, items: number, w: number, h: number): boolean {
+    return !drawn && items > 0 && whyEmpty(cuts) === null && (w < SMALLEST[0] || h < SMALLEST[1]);
+}
+
+/** A visual that draws nothing (`prims` empty) says why in its middle: `why` (`whyEmpty`), or no room for its `items` rows. The words go on several lines, then smaller; where they have no room either, the rows not drawn are counted ("+250"). */
+export function sayEmpty(why: string | null, prims: Prim[], k: Look, lang: string, w: number, h: number, items: number): void {
     if (prims.length > 0 || !isFinite(w) || !isFinite(h)) {
         return;
     }
+    const words = word(lang, why !== null ? why : NO_ROOM);
     const room = w - 2 * PAD;
-    let s = word(lang, why !== null ? why : NO_ROOM);
-    if (estW(s, k.name) > room) {
-        const n = Math.floor(room / (k.name * 0.55));
-        s = n < 2 ? "" : clipTo(s, n);
-        if (why === null) {
-            return;
-        }
+    let size = k.name;
+    let lines = linesOf(words, size, room);
+    if (lines === null || lines.length * size * LINE > h - 4) {
+        size = k.tick;
+        lines = linesOf(words, size, room);
     }
-    if (s === "" || h < 24) {
+    if (lines === null || lines.length * size * LINE > h - 4) {
+        const n = Math.floor(room / (size * 0.55));
+        const count = "+" + whole(items, lang);
+        lines = [why !== null ? (estW(words, size) <= room ? words : n < 2 ? "" : clipTo(words, n)) : items === 0 ? "" : estW(count, size) <= w - 4 ? count : "+"];
+    }
+    if (lines[0] === "" || h < size + 2) {
         return;
     }
     pushCard(prims, k, w, h);
-    prims.push(textW(w / 2, h / 2, s, k.name, k.text, "middle", 0, 400));
+    const mid = (lines.length - 1) / 2;
+    lines.forEach((s, i) => prims.push(textW(w / 2, h / 2 + (i - mid) * size * LINE, s, size, k.text, "middle", 0, 400)));
 }
 
 /** How many rows of a layout's input are read, and of how many, when some are not (null: every row is): those past `max`, or past those the data view holds (the input's `unread`: `{all}`, null when they are not counted). */

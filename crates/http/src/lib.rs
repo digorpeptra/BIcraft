@@ -1388,9 +1388,9 @@ pub fn accept_loop(
     let done = &done_flag;
     thread::scope(|s| {
         let waker = match wake {
-            Some(addr) if listener.set_nonblocking(false).is_ok() => thread::Builder::new()
-                .name("bicraft-accept-waker".into())
-                .spawn_scoped(s, move || {
+            Some(addr) if listener.set_nonblocking(false).is_ok() => {
+                let thread = thread::Builder::new().name("bicraft-accept-waker".into());
+                bicraft_env::threads::let_go_in(s, thread, move || {
                     while !done.load(Ordering::SeqCst) {
                         if stop.load(Ordering::SeqCst) {
                             // the loop sees `stop` once this connection ends its accept
@@ -1399,7 +1399,8 @@ pub fn accept_loop(
                         thread::sleep(ACCEPT_POLL);
                     }
                 })
-                .is_ok(),
+                .is_ok()
+            }
             _ => false,
         };
         if !waker && listener.set_nonblocking(true).is_err() {
@@ -1454,7 +1455,7 @@ fn dispatch(stream: TcpStream, peer: SocketAddr, conns: &Arc<Connections>, name:
     };
     let handler = Arc::clone(handler);
     // If the spawn fails the closure (stream and guard) is dropped, closing the connection.
-    let _ = thread::Builder::new().name(name.into()).spawn(move || {
+    let _ = bicraft_env::threads::let_go(thread::Builder::new().name(name.into()), move || {
         handler(stream, peer);
         drop(guard);
     });

@@ -898,8 +898,9 @@ fn columns_are_packed() {
     let mut sink = |t: crate::Chunk| -> Result<(), Error> {
         let kind = |i: usize| match &t.columns()[i].values {
             crate::Values::Cells(_) => "cells",
-            crate::Values::Coded(_) => "coded",
+            crate::Values::Coded(_) | crate::Values::Indexed(_) => "coded",
             crate::Values::Texts(_) => "texts",
+            crate::Values::Kept(_) => "kept",
             crate::Values::Int { .. } => "int",
             crate::Values::Decimal { .. } => "decimal",
             crate::Values::Real { .. } => "real",

@@ -132,7 +132,7 @@ pub fn start() -> std::io::Result<FakeProvider> {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (state, lifetime, key) = (Arc::clone(&s2), Arc::clone(&l2), Arc::clone(&key));
-            std::thread::spawn(move || {
+            let _ = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
                 let _ = serve(stream, &state, &lifetime, &key, port);
             });
         }

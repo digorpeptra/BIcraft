@@ -223,6 +223,13 @@ export function lineOptions(dv: any): { [k: string]: any } {
         axisColor: objectValue(dv, "valueAxis", "axisColor", ""),
         plotColor: objectValue(dv, "plotArea", "color", ""),
         plotTransparency: objectValue(dv, "plotArea", "transparency", NaN),
+        ...outlineOptions(dv),
+    };
+}
+
+/** The outline options (kit.ts `outlined`) of a visual without gridlines. */
+export function outlineOptions(dv: any): { [k: string]: any } {
+    return {
         outlineShow: objectValue(dv, "outline", "show", false),
         outlineColor: objectValue(dv, "outline", "color", ""),
         outlineWidth: objectValue(dv, "outline", "width", NaN),

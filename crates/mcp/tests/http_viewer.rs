@@ -12,6 +12,8 @@ mod access;
 mod editors;
 #[path = "http_viewer/embed.rs"]
 mod embed;
+#[path = "http_viewer/held.rs"]
+mod held;
 #[path = "http_viewer/kept.rs"]
 mod kept;
 #[path = "http_viewer/rights.rs"]
@@ -128,7 +130,8 @@ fn send(addr: SocketAddr, bytes: &[u8]) -> Response {
     }
 }
 
-/// A request with extra header lines (each ending in `\r\n`).
+/// A request with extra header lines (each ending in `\r\n`). The answer's end can come before the server
+/// counts its connection out: a refusal for too many connections is asked again, for ten seconds at most.
 fn request(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &[u8]) -> Response {
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}Content-Length: {}\r\n\r\n",
@@ -136,7 +139,15 @@ fn request(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &[u8
     );
     let mut bytes = req.into_bytes();
     bytes.extend_from_slice(body);
-    send(addr, &bytes)
+    let start = std::time::Instant::now();
+    loop {
+        let r = send(addr, &bytes);
+        let refused = r.status == 503 && r.text().contains("too many connections");
+        if !refused || start.elapsed() > Duration::from_secs(10) {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn bearer(token: &str) -> String {
@@ -2069,7 +2080,7 @@ fn a_login_ends_with_the_api_token_it_came_from() {
 fn waiting_viewer_reads_leave_the_tool_call_queue_to_tool_calls() {
     // minutes of evaluation without a budget: its timeout ends it
     const LONG: &str = "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), \
-                        SUMX(GENERATESERIES(1, 100000), [Value])))";
+                        SUMX(GENERATESERIES(1, 100000), [Value] * RAND())))";
     let dir = workspace("viewer-queue");
     let server = start(
         &dir,
@@ -2124,7 +2135,7 @@ fn waiting_viewer_reads_leave_the_tool_call_queue_to_tool_calls() {
 fn a_full_line_refuses_and_a_reader_who_leaves_makes_room() {
     // minutes of evaluation: it ends when its client leaves
     const LONG: &str = "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), \
-                        SUMX(GENERATESERIES(1, 100000), [Value])))";
+                        SUMX(GENERATESERIES(1, 100000), [Value] * RAND())))";
     let dir = workspace("viewer-line");
     let logged: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink = Arc::clone(&logged);

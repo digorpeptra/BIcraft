@@ -933,6 +933,36 @@ fn free_captured(text: &str, model: &SemanticModel, round: usize) -> Option<Stri
     Some(splice(text, edits))
 }
 
+/// Of `names`, the variables a query defines, those that would hide from a model function a table or
+/// calendar its definition names ([`free_captured`] sees those of one expression).
+pub fn hidden_from_functions<'n>(names: &[&'n str], model: &SemanticModel) -> Vec<&'n str> {
+    let free: Vec<String> = model_function_names(model)
+        .iter()
+        .flat_map(|f| free_names(model, f))
+        .collect();
+    let read = |n: &&str| free.iter().any(|x| x.eq_ignore_ascii_case(n));
+    names.iter().copied().filter(read).collect()
+}
+
+/// `text` with the names of `names` it reads, unless a variable of its own has them, each followed by
+/// `suffix`; `None`: it reads none.
+pub fn rename_free(text: &str, names: &[&str], suffix: &str) -> Option<String> {
+    let (e, _) = crate::parse_expression(text);
+    let mut edits: Vec<(Span, String)> = Vec::new();
+    Scoped::default().walk(&e?, &mut |_, site| {
+        if let Site::Name {
+            name,
+            span,
+            var: None,
+        } = site
+            && names.iter().any(|n| n.eq_ignore_ascii_case(name))
+        {
+            edits.push((span, format!("{name}{suffix}")));
+        }
+    });
+    (!edits.is_empty()).then(|| splice(text, edits))
+}
+
 /// The names the definition of the model function `name` reads that are neither its parameters nor
 /// variables of its own.
 fn free_names(model: &SemanticModel, name: &str) -> Vec<String> {

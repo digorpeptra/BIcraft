@@ -467,9 +467,8 @@ The first recording showed three behaviors BIcraft then adopted:
   determined" error, while a `DEFINE VAR` table keeps the lineage. Since 2026-12-23 its columns are
   `T[c]`, of a table of the query's own (G347).
 - **`DEFINE MEASURE` with a model measure's name** replaces it for the query's own references
-  only: model measures that use it keep the model's definition. BIcraft refuses such a query
-  (the one refused entry) rather than evaluate it differently; redefining a measure no model
-  measure uses agrees.
+  only: model measures that use it keep the model's definition. BIcraft answers so since 2026-12-28
+  (G956); it refused such a query before.
 
 After a change of the model or the queries, `expected.json` is regenerated with the maintainers'
 development oracles (not in this repository; `BICRAFT_ORACLES_DIR` points to them). Engine
@@ -529,7 +528,8 @@ What the engine showed (each rule is implemented and has entries):
   1899-12-30), number − date and −date are numbers; `ROUND`, `TRUNC`, `ROUNDUP` of an integer
   stay integers; `CEILING`/`FLOOR`/`MROUND` take the significance's type (Currency wins);
   two-argument `MIN`/`MAX` and `IFERROR` the wider type.
-- **`LOOKUPVALUE`** ignores the filter context.
+- **`LOOKUPVALUE`** ignores the filters on the table it searches and on those this one leads to; a filter that reaches it by a
+  relationship that filters both ways stays (its page, [below](#the-public-pages-asked-on-data-of-our-own-testsdocumented-2026-12-28)).
 - **`IGNORE`** in `SUMMARIZECOLUMNS` keeps the expression out of the non-blank test (a row with
   only ignored expressions is kept); `SAMPLEAXISWITHLOCALMINMAX` returns a table that is not
   larger than its size unchanged (both seen in Desktop's own visual queries: the
@@ -544,7 +544,7 @@ What the engine showed (each rule is implemented and has entries):
   then the test also fails when more than six queries are refused. Since 2026-11-20
   `ADDMISSINGITEMS`, `SUBSTITUTEWITHINDEX`, `SAMPLE` and `TOPNSKIP` are evaluated and agree
   (`fn-addmissingitems` 4, `fn-substitutewithindex` 6, `fn-sample` 3, `fn-topnskip` 2 rows); the
-  cap is two refusals (`fn-search-wild`, `fn-format-fr-scale`).
+  cap is two refusals (`fn-search-wild`, `fn-format-fr-scale`), none since 2026-12-28.
 
 ### Results (2026-10-23)
 
@@ -662,6 +662,33 @@ functions inside; what reads the clock, the reader or chance beyond a relation (
 
 What differed, and the readings taken where the pages are open:
 [dax-functions.md](formats/dax-functions.md#every-function-at-its-edges).
+
+## The public pages, asked on data of our own: `tests/documented` (2026-12-28)
+
+The examples of the reference's pages whose data fits in a few rows, asked in our own words on four small synthetic models, with the answers worked out from the
+data by a program that shares no code with BIcraft; beside them, questions that a stored verdict settles.
+
+| File | What it is |
+|---|---|
+| `crates/engine/tests/documented/{shop,both,panel,money}.bim` | The models (their `SOURCE.txt` describes them) |
+| `crates/engine/tests/documented/questions.json` | The questions, what settles each, and its rows or error |
+| `crates/engine/src/preview_eval_batch_documented_tests.rs` | Asks each of the plan by blocks, of the engine as it is and of the general evaluator |
+
+The functions of one value are in `tests/dax_edges` and `dax_functions_tests.rs` already; here are those of tables, filters, relationships and dates.
+
+**What differed**, corrected in every way of evaluating:
+
+- `ALLSELECTED` in an expression of `SUMMARIZE`: the plan by blocks refused it, and `ALLSELECTED()` gave the total of the whole model where
+  [its page](https://learn.microsoft.com/dax/allselected-function-dax) shows that of the filters around. `SUMMARIZE` goes through its rows as an iterator does.
+- `LOOKUPVALUE` where a relationship filters both ways: [its page](https://learn.microsoft.com/dax/lookupvalue-function-dax) turns the rows around into filters and takes away those of the table searched alone, so a sale finds its own product or nothing.
+- `ALLCROSSFILTERED(Fact)` across a many-to-many relationship left the filter that comes through it; [its page](https://learn.microsoft.com/dax/allcrossfiltered-function-dax) shows one total in every row.
+- `MATCHBY` over rows that it and `PARTITIONBY` do not tell apart is an error, as the engine's verdict says (`MATCHBY/max` of the signature corpus), even where `ORDERBY` tells them apart.
+- `NAMEOF(T[c], TABLE)`, `COLUMN` and `MEASURE`, which the engine accepts, were a syntax error in a query; `MINIMALLYESCAPED`, of [the page](https://learn.microsoft.com/dax/nameof-function-dax), was not known.
+- `PATHITEM(path, 2, INTEGER)`, answered by the engine as it is, was refused by the plan by blocks; the test of `tests/dax_coverage` allowed two refusals and said nothing. It allows none now.
+- The type of an `AVERAGEX` of amounts, and of `ABS` or `COALESCE` of blanks alone, is that of the recorded results: `tests/dax_coverage` has no known difference left.
+
+Not corrected: an `IF` whose results are a Currency and a whole number, one type by [its page](https://learn.microsoft.com/dax/if-function-dax) and none here ([G656](gaps-open.md#g656-a-branch-of-another-number-type-than-its-expression-keeps-its-own-2026-12-24)). The page of `WINDOW` writes `KEEP` in an example and does not list it among the values of that argument: refused, and in the
+[questions for Desktop](gaps-open.md#g942-what-only-power-bi-desktop-can-say-of-the-answers-of-the-engine-2026-12-28).
 
 ## Leftovers and calendars: `tests/dax_leftovers` (G30, 2026-12-01)
 

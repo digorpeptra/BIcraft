@@ -10,9 +10,10 @@
 //! ```
 //!
 //! (the Navigator's query; also as a nested call, over any binary value read from a file not
-//! read yet, such as a `Folder.Files` item, and followed by one
-//! `Table.TransformColumnTypes(…, {{name, type}, …}[, culture])` step, with columns chosen before or
-//! after it by `Table.SelectColumns` or `Table.RemoveColumns`: only those kept are read). Instead of
+//! read yet, such as a `Folder.Files` item, and followed by
+//! steps that only choose, order, rename or type columns, in any order: `Table.SelectColumns`,
+//! `Table.RemoveColumns`, `Table.ReorderColumns`, `Table.RenameColumns` and
+//! `Table.TransformColumnTypes(…, {{name, type}, …}[, culture])`: only the columns kept are read). Instead of
 //! building an M row of values per record, each range of rows of each column is decoded straight into
 //! typed buffers (`bicraft_parquet::Reader::read_piece`: integers, doubles, dates, decimals, text as a
 //! dictionary and one code per row or as offsets and bytes) and converted straight into the loaded
@@ -32,53 +33,50 @@
 //! the evaluator runs the query.
 
 use bicraft_parquet::{
-    Budget, ColumnType, ColumnValues, FileSource, Reader, TextValues, Texts, Validity, Value as PqValue,
+    Budget, ColumnType, ColumnValues, FileSource, Reader, TextPart, TextValues, Texts, Validity,
+    Value as PqValue,
 };
 
 use super::convert::CultureInfo;
 use super::csvrows::Column;
 use super::eval::{Interp, MAX_DAY, MIN_DAY};
 use super::fastcsv::{CountSink, Steps};
-use super::fastload::{Chosen, Columns, Conv, Step, Types, chosen_step, chunk, table};
+use super::fastload::{Columns, Conv, Shaped, Shaping, Step, chunk, table};
 use super::lib::parquet as pq;
 use super::parquetwork::{self, Stop, Work};
 use super::value::{Facet, Flow, Kind, MType, Value};
 use crate::csvscan;
+use crate::stamp::Losing;
 use crate::value as cv;
-use crate::{CellValue, Chunk, DataType, DateKind, Error, SourceOptions, TableData, Values};
-use bicraft_vertipaq::TextRows;
+use crate::{CellValue, Chunk, DataType, DateKind, Error, Indexed, SourceOptions, TableData, Values};
+use bicraft_vertipaq::{KeptRows, TextRows};
 
 /// The columns `main` gives when it has the shape of a query read here and a load leaves none of them out.
 pub(super) fn columns(main: &super::ast::Expr, interp: &mut Interp, opts: &SourceOptions) -> Option<Columns> {
-    let Query {
-        reader,
-        chosen,
-        types,
-        ..
-    } = query(main, interp, opts)?;
-    let (places, left) = picked(&reader, &chosen, types.as_ref())?;
+    let Query { reader, shaping, .. } = query(main, interp, opts)?;
+    let (kept, left) = picked(&reader, &shaping)?;
     let all = reader.columns();
-    let kept = places.iter().filter_map(|at| all.get(*at));
-    let typed = |(name, ty): &(String, ColumnType)| {
-        let to = Types::of(types.as_ref(), name).unwrap_or_else(|| pq::m_type(*ty));
-        (name.clone(), to.kind, to.facet)
+    let typed = |c: Shaped<usize>| {
+        let (_, ty) = all.get(c.column)?;
+        let to = c.to.unwrap_or_else(|| pq::m_type(*ty));
+        Some((c.name, to.kind, to.facet))
     };
-    left.is_empty().then(|| kept.map(typed).collect())
+    let typed = kept.into_iter().map(typed).collect::<Option<_>>()?;
+    left.is_empty().then_some(typed)
 }
 
 /// A query of the shape read here.
 struct Query {
     reader: Reader<FileSource>,
     path: std::path::PathBuf,
-    chosen: Chosen,
-    types: Option<Types>,
+    shaping: Shaping,
 }
 
 /// `main` when it has the shape: its file opened, and what the steps after it keep.
 fn query(main: &super::ast::Expr, interp: &mut Interp, opts: &SourceOptions) -> Option<Query> {
     let (steps, body) = Steps::of(main, interp, opts);
     let top = steps.resolve(body);
-    let (chosen, types, source) = chosen_step(&steps, interp, top)?;
+    let (shaping, source) = Shaping::of_steps(&steps, interp, top)?;
     let args = steps.call(interp, source, "Parquet.Document")?;
     let options = steps.value(interp, args.get(1))?;
     pq::check_options(&options).ok()?;
@@ -92,41 +90,36 @@ fn query(main: &super::ast::Expr, interp: &mut Interp, opts: &SourceOptions) -> 
     Some(Query {
         reader,
         path: path.to_path_buf(),
-        chosen,
-        types,
+        shaping,
     })
 }
 
-/// The places among [`Reader::columns`] of the columns the query keeps, and the names of those of them a
+/// The columns the query keeps, by their places among [`Reader::columns`], and the names of those of them a
 /// load leaves out; `None` when the evaluator must read the file.
-fn picked(
-    reader: &Reader<FileSource>,
-    chosen: &Chosen,
-    types: Option<&Types>,
-) -> Option<(Vec<usize>, Vec<String>)> {
-    // two columns of one name: the evaluator reports them
+fn picked(reader: &Reader<FileSource>, shaping: &Shaping) -> Option<(Vec<Shaped<usize>>, Vec<String>)> {
     let read = reader.columns();
     let named = |c: &Result<usize, String>| match c {
         Ok(at) => read.get(*at).map_or_else(String::new, |(name, _)| name.clone()),
         Err(name) => name.clone(),
     };
-    let all: Vec<(String, Result<usize, String>)> =
-        reader.order().into_iter().map(|c| (named(&c), c)).collect();
+    let order = reader.order().into_iter();
+    let all: Vec<_> = order.map(|c| Shaped::new(named(&c), c)).collect();
+    // two columns of one name: the evaluator reports them
     let mut names = std::collections::HashSet::with_capacity(all.len());
-    if !all.iter().all(|(name, _)| names.insert(name.clone())) {
+    if !all.iter().all(|c| names.insert(c.name.as_str())) {
         return None;
     }
     let mut left: Vec<String> = Vec::new();
-    let mut places: Vec<usize> = Vec::new();
-    for (_, column) in chosen.of(all, Types::ops(types), |(name, _)| name)? {
+    let mut kept: Vec<Shaped<usize>> = Vec::new();
+    for Shaped { column, name, to } in shaping.of(all)? {
         match column {
-            Ok(at) => places.push(at),
-            Err(name) => left.push(name),
+            Ok(column) => kept.push(Shaped { column, name, to }),
+            // a type step does not make a column loadable that the load leaves out: the evaluator reports it
+            Err(_) if to.is_some() => return None,
+            Err(_) => left.push(name),
         }
     }
-    // a type step does not make a column loadable that the load leaves out: the evaluator reports it
-    let refused = Types::ops(types).iter().any(|(name, _)| left.contains(name));
-    (!refused).then_some((places, left))
+    Some((kept, left))
 }
 
 /// Loads `main` by the fast path when it has the shape; `None` otherwise (the caller evaluates
@@ -158,25 +151,27 @@ fn load(
     packed: bool,
 ) -> Option<Result<(TableData, usize), Error>> {
     let mut reader = query.reader;
-    let types = query.types.as_ref();
     // the columns kept, and those of them a load leaves out
-    let (places, left) = picked(&reader, &query.chosen, types)?;
-    if !query.chosen.is_all() {
-        reader.select(&places);
+    let (kept, left) = picked(&reader, &query.shaping)?;
+    if !query.shaping.keeps_all() {
+        reader.select(&kept.iter().map(|c| c.column).collect::<Vec<usize>>());
     }
     let mut cols: Vec<Conv> = Vec::new();
     let mut tys: Vec<ColumnType> = Vec::new();
-    for (name, ty) in reader.columns() {
-        let to = Types::of(types, &name);
+    let read = reader.columns();
+    if read.len() != kept.len() {
+        return None;
+    }
+    for ((_, ty), Shaped { name, to, .. }) in read.into_iter().zip(kept) {
         let mut conv = Conv::new(name, &pq::m_type(ty), to)?;
         if conv.to.as_ref().is_some_and(|to| loads_alike(ty, to)) {
             conv.to = None;
         }
-        cols.push(conv);
+        cols.push(conv.noted(opts));
         tys.push(ty);
     }
     if packed && sink.is_some() {
-        reader.tag_texts(bicraft_vertipaq::text_tag);
+        reader.mark_texts(bicraft_vertipaq::text_marks, opts.later);
     }
     // the type of an untyped column comes from all its values, not from those of some rows: with a
     // sink, the evaluator reads the file
@@ -200,10 +195,11 @@ fn load(
             declared: c.declared,
             step,
             kind: c.kind,
+            losing: c.losing.clone(),
             ty: *ty,
         });
     }
-    let culture = types.map_or_else(|| interp.culture.clone(), |t| t.culture.clone());
+    let culture = query.shaping.culture_or(&interp.culture);
     let caps = pq::caps(&interp.limits);
     let nulls = !opts.strict_errors;
     let chunks = sink.is_some();
@@ -218,9 +214,14 @@ fn load(
             whole.share()
         }
     };
+    let later = packed && opts.later;
     let convert = |column: usize, values: ColumnValues| match jobs.get(column) {
-        Some(job) => match column_values(values, job, &culture, nulls, packed) {
-            Some(Ok(values)) => Ok(values),
+        Some(job) => match column_values(values, job, &culture, nulls, (packed, later)) {
+            // (by the thread that made them, which has them at hand)
+            Some(Ok((values, erred))) => Ok(match job.declared.filter(|_| later) {
+                Some(data_type) => (values.kept(data_type), erred),
+                None => (values, erred),
+            }),
             Some(Err(e)) => Err(Stop::Failed(e)),
             None => Err(Stop::Evaluator),
         },
@@ -249,10 +250,14 @@ fn load(
     let mut failed = Vec::new();
     let mut rows = 0usize;
     let mut stopped: Option<Option<Error>> = None;
+    let total: u64 = reader.groups().iter().map(|n| *n as u64).sum();
     let done = parquetwork::each(&work, |(n, body, errors)| {
         rows = rows.saturating_add(n);
         let cells = (n as u64).saturating_mul(cols.len() as u64 + 1);
-        if let Err(e) = interp.check_rows(rows).and_then(|()| interp.tick(cells)) {
+        // rows given on are read by blocks, as many as the file has, and none is held: like the bytes of a
+        // text, no step for each cell
+        let steps = if chunks { 1 + cells / 64 } else { cells };
+        if let Err(e) = interp.check_rows(rows).and_then(|()| interp.tick(steps)) {
             stopped = Some(match e {
                 Flow::Fatal(e) => Some(e),
                 Flow::Err(_) => None,
@@ -260,7 +265,8 @@ fn load(
             return false;
         }
         match (sink.as_mut(), body) {
-            (Some(sink), Body::Chunk(chunk)) => {
+            (Some(sink), Body::Chunk(mut chunk)) => {
+                chunk.set_read((rows as u64).min(total), total);
                 if let Err(e) = sink(chunk, &errors) {
                     stopped = Some(Some(e));
                     return false;
@@ -301,6 +307,7 @@ struct Job {
     declared: Option<DataType>,
     step: Option<Step>,
     kind: Option<DateKind>,
+    losing: Option<Losing>,
     ty: ColumnType,
 }
 
@@ -695,11 +702,11 @@ fn column_values(
     job: &Job,
     culture: &CultureInfo,
     nulls: bool,
-    packed: bool,
+    (packed, later): (bool, bool),
 ) -> Loaded {
     let c = job.conv();
     let column = if packed {
-        match pack(column, &c) {
+        match pack(column, &c, later) {
             Ok(Ok(values)) => return Some(Ok((values, 0))),
             Ok(Err(e)) => return Some(Err(e)),
             Err(column) => column,
@@ -727,19 +734,16 @@ fn serial(millis: i64) -> Option<f64> {
 /// column loaded as they are, a currency's exact ten-thousandths, and truth values and texts, or a
 /// column of these numbers left as a dictionary, as distinct values and one code per row. The column
 /// back when a row would go through the general path (or the evaluator); `Err`
-/// inside when the rows cannot be held.
-fn pack(column: ColumnValues, c: &Conv) -> Result<Result<Values, Error>, ColumnValues> {
+/// inside when the rows cannot be held. `later`: of a column that may never be read, its truth values and moments
+/// in few bytes at once.
+fn pack(column: ColumnValues, c: &Conv, later: bool) -> Result<Result<Values, Error>, ColumnValues> {
     let plain = |t: DataType| c.declared == Some(t) && c.to.is_none();
     let rows = column.rows();
     // the compact values are enough for the valid rows (else the general path reports it)
     let enough = |len: usize, valid: &Validity| len >= rows.saturating_sub(valid.nulls());
     match column {
-        ColumnValues::Coded { entries, codes } => match pack(*entries, c) {
-            Ok(Ok(entries)) => Ok(
-                bicraft_vertipaq::CodedColumn::from_codes(entries.into_cells(), codes)
-                    .map(Values::Coded)
-                    .map_err(|e| Error::LimitExceeded(e.to_string())),
-            ),
+        ColumnValues::Coded { entries, codes } => match pack(*entries, c, false) {
+            Ok(Ok(entries)) => Ok(Ok(Values::Indexed(Box::new(Indexed::new(entries, codes))))),
             Ok(Err(e)) => Ok(Err(e)),
             Err(entries) => Err(ColumnValues::Coded {
                 entries: Box::new(entries),
@@ -770,6 +774,12 @@ fn pack(column: ColumnValues, c: &Conv) -> Result<Result<Values, Error>, ColumnV
             if plain(DataType::DateTime) && enough(millis.len(), &valid) =>
         {
             millis.truncate(rows.saturating_sub(valid.nulls()));
+            if later && valid.nulls() == 0 {
+                let from = pq::UNIX_DAY * cv::MS_PER_DAY;
+                if let Some(kept) = KeptRows::of_moments(&millis, &[], from, MAX_DAY + 1) {
+                    return Ok(Ok(Values::of_kept(kept, DataType::DateTime)));
+                }
+            }
             // (those between two dates that are read are)
             let ends = [millis.iter().min(), millis.iter().max()];
             if ends.into_iter().flatten().any(|ms| serial(*ms).is_none()) {
@@ -787,7 +797,7 @@ fn pack(column: ColumnValues, c: &Conv) -> Result<Result<Values, Error>, ColumnV
             Ok(spread(serials, &valid, rows).map(|(values, blank)| Values::DateTime { values, blank }))
         }
         ColumnValues::Bool { values, valid } if plain(DataType::Boolean) && enough(values.len(), &valid) => {
-            Ok(coded_flags(&values, &valid, rows))
+            Ok(coded_flags(&values, &valid, rows, later))
         }
         ColumnValues::Decimal {
             unscaled,
@@ -795,6 +805,22 @@ fn pack(column: ColumnValues, c: &Conv) -> Result<Result<Values, Error>, ColumnV
             scale,
             valid,
         } if plain(DataType::Double) && wide.is_empty() && enough(unscaled.len(), &valid) => {
+            if later
+                && scale <= 4
+                && let Some(wholes) = unscaled
+                    .iter()
+                    .map(|v| i64::try_from(*v).ok())
+                    .collect::<Option<_>>()
+            {
+                let (wholes, blank) = match spread(wholes, &valid, rows) {
+                    Ok(rows) => rows,
+                    Err(e) => return Ok(Err(e)),
+                };
+                // (what a decimal is as a double: its mantissa divided by this power)
+                if let Some(kept) = KeptRows::of_parts(&wholes, &blank, 10u32.pow(scale)) {
+                    return Ok(Ok(Values::of_kept(kept, DataType::Double)));
+                }
+            }
             let doubles = pq::doubles(&unscaled, scale);
             Ok(spread(doubles, &valid, rows).map(|(values, blank)| Values::Real { values, blank }))
         }
@@ -807,17 +833,35 @@ fn pack(column: ColumnValues, c: &Conv) -> Result<Result<Values, Error>, ColumnV
             && currency(c.to.as_ref())
             && scale <= 4
             && wide.is_empty()
-            && enough(unscaled.len(), &valid)
-            && unscaled
-                .iter()
-                .take(rows.saturating_sub(valid.nulls()))
-                .all(|v| priced(*v, scale) && priced_cents(*v, scale).is_some()) =>
+            && enough(unscaled.len(), &valid) =>
         {
-            let cents = unscaled
-                .iter()
-                .map(|v| priced_cents(*v, scale).unwrap_or(0))
-                .collect();
-            Ok(spread(cents, &valid, rows).map(|(values, blank)| Values::Decimal { values, blank }))
+            let own = unscaled.iter().take(rows.saturating_sub(valid.nulls()));
+            // (every amount that fits is read once; one that does not leaves them all to the general path)
+            let factor = 10i64.pow(4u32.saturating_sub(scale));
+            let mut exact = true;
+            let cents = own.map(|v| {
+                let cents = i64::try_from(*v).ok().and_then(|v| v.checked_mul(factor));
+                exact &= cents.is_some();
+                cents.unwrap_or(0)
+            });
+            let cents = cents.collect();
+            match exact {
+                true => {
+                    Ok(spread(cents, &valid, rows).map(|(values, blank)| Values::Decimal { values, blank }))
+                }
+                false => Err(ColumnValues::Decimal {
+                    unscaled,
+                    wide,
+                    scale,
+                    valid,
+                }),
+            }
+        }
+        ColumnValues::Text(TextValues::Pages { parts, valid }) if later && plain(DataType::String) => {
+            match parted_rows(parts, &valid) {
+                Ok(rows) => Ok(Ok(Values::of_kept(KeptRows::of_texts(rows), DataType::String))),
+                Err(parts) => Err(ColumnValues::Text(TextValues::Pages { parts, valid })),
+            }
         }
         ColumnValues::Text(text) if plain(DataType::String) => match text_rows(text, rows) {
             // (by the thread that decoded them: the column takes every thread's rows in turn)
@@ -833,12 +877,7 @@ fn pack(column: ColumnValues, c: &Conv) -> Result<Result<Values, Error>, ColumnV
 /// file) or the texts are too long to be held so.
 fn text_rows(text: TextValues, rows: usize) -> Result<TextRows, TextValues> {
     let text = match text {
-        TextValues::Pages {
-            ends,
-            tags,
-            bytes,
-            valid,
-        } => match paged_rows((ends, tags), bytes, valid, rows) {
+        pages @ TextValues::Pages { .. } => match paged_rows(pages, rows) {
             Ok(out) => return Ok(out),
             Err(pages) => pages.clone().without_gaps().map_err(|_| pages)?,
         },
@@ -875,35 +914,48 @@ fn text_rows(text: TextValues, rows: usize) -> Result<TextRows, TextValues> {
 
 /// The rows of texts kept as the file's pages have them ([`TextValues::Pages`]), their buffer the column's
 /// when most have a text of their own. The column back when a text is not UTF-8 or out of its buffer.
-fn paged_rows(
-    (ends, tags): (Vec<u32>, Vec<u32>),
-    bytes: Vec<u8>,
-    valid: Validity,
-    rows: usize,
-) -> Result<TextRows, TextValues> {
+fn paged_rows(pages: TextValues, rows: usize) -> Result<TextRows, TextValues> {
     const GAP: u32 = bicraft_parquet::GAP as u32;
+    let TextValues::Pages { mut parts, valid } = pages else {
+        return Err(pages);
+    };
+    let (Some(part), true) = (parts.pop(), parts.is_empty()) else {
+        return Err(TextValues::Pages { parts, valid });
+    };
+    let back = |part| {
+        Err(TextValues::Pages {
+            parts: vec![part],
+            valid: valid.clone(),
+        })
+    };
+    let TextPart {
+        start,
+        ends,
+        marks,
+        bytes,
+    } = part;
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(e) => {
             let bytes = e.into_bytes();
-            return Err(TextValues::Pages {
+            return back(TextPart {
+                start,
                 ends,
-                tags,
+                marks,
                 bytes,
-                valid,
             });
         }
     };
     let mut out = TextRows::with_capacity(rows);
-    let (mut from, mut next) = (0u32, ends.iter().zip(&tags));
+    let (mut from, mut next) = (start, ends.iter());
     for row in 0..rows {
         if !valid.is_valid(row) {
             out.push_blank();
             continue;
         }
-        let (to, tag) = next.next().map_or((0, 0), |(to, tag)| (*to, *tag));
+        let to = next.next().copied().unwrap_or(0);
         let t = text.get(from.saturating_add(GAP) as usize..to as usize);
-        if !t.is_some_and(|t| out.push_tagged(tag, t)) || (out.is_apart() && row < rows / 4) {
+        if !t.is_some_and(|t| out.push(t)) || (out.is_apart() && row < rows / 4) {
             break;
         }
         from = to;
@@ -911,13 +963,67 @@ fn paged_rows(
     if out.len() == rows {
         return Ok(out);
     }
-    let made = TextRows::of_pages(text, (ends, tags), GAP, rows, |row| valid.is_valid(row));
-    made.map_err(|(text, ends)| TextValues::Pages {
-        ends,
-        tags: Vec::new(),
-        bytes: text.into_bytes(),
-        valid,
-    })
+    match TextRows::of_pages(text, (ends, marks), (start, GAP), rows, |row| valid.is_valid(row)) {
+        Ok(out) => Ok(out),
+        Err((text, ends)) => back(TextPart {
+            start,
+            ends,
+            marks,
+            bytes: text.into_bytes(),
+        }),
+    }
+}
+
+/// The rows of texts kept as the file's pages have them, each part's in its own buffer, those of `valid` in all. The parts
+/// back when one is not UTF-8, or does not have the texts its rows hold.
+fn parted_rows(parts: Vec<TextPart>, valid: &Validity) -> Result<Vec<TextRows>, Vec<TextPart>> {
+    const GAP: u32 = bicraft_parquet::GAP as u32;
+    let texts: usize = parts.iter().map(|p| p.ends.len()).sum();
+    if texts != valid.rows().saturating_sub(valid.nulls()) {
+        return Err(parts);
+    }
+    // (texts that come again, before the bytes of all of them are checked)
+    let pages: Vec<(&[u8], u32, &[u32])> = parts.iter().map(|p| (&*p.bytes, p.start, &*p.ends)).collect();
+    if let Some(rows) = TextRows::shared_pages(&pages, GAP, valid.rows(), |row| valid.is_valid(row)) {
+        return Ok(vec![rows]);
+    }
+    let mut all: Vec<(String, TextPart)> = Vec::with_capacity(parts.len());
+    let mut parts = parts.into_iter();
+    while let Some(mut part) = parts.next() {
+        match String::from_utf8(std::mem::take(&mut part.bytes)) {
+            Ok(text) => all.push((text, part)),
+            Err(e) => {
+                part.bytes = e.into_bytes();
+                let read = all.into_iter().map(|(text, mut part)| {
+                    part.bytes = text.into_bytes();
+                    part
+                });
+                return Err(read.chain([part]).chain(parts).collect());
+            }
+        }
+    }
+    let (mut from, count) = (0usize, all.len());
+    let mut rows = Vec::with_capacity(count);
+    for (k, (text, part)) in all.into_iter().enumerate() {
+        // the rows up to that of its last text, the last part's up to the end
+        let to = match (valid.nulls(), count.saturating_sub(1) == k) {
+            (_, true) => valid.rows(),
+            (0, _) => from.saturating_add(part.ends.len()),
+            _ => {
+                let held = (from..valid.rows()).filter(|row| valid.is_valid(*row));
+                held.take(part.ends.len())
+                    .last()
+                    .map_or(from, |row| row.saturating_add(1))
+            }
+        };
+        let own = |row: usize| valid.is_valid(from.saturating_add(row));
+        let ends = (part.ends, part.marks);
+        // (the bytes between two texts being ASCII, a buffer that is UTF-8 has no text that is not)
+        let made = TextRows::of_pages(text, ends, (part.start, GAP), to.saturating_sub(from), own);
+        rows.push(made.map_err(|_| Vec::new())?);
+        from = to;
+    }
+    Ok(rows)
 }
 
 /// What looking a column's texts up gave.
@@ -978,20 +1084,20 @@ fn coded_rows(text: &TextValues, rows: usize) -> Option<TextRows> {
         return None;
     };
     let codes = codes.get(..rows)?;
-    TextRows::of_dictionary(
-        entries.len(),
-        |at| entries.get(at),
-        codes,
-        |row| valid.is_valid(row),
-    )
+    let text = |at| entries.get(at);
+    match valid.nulls() {
+        0 => TextRows::of_dictionary(entries.len(), text, codes, |_| true),
+        _ => TextRows::of_dictionary(entries.len(), text, codes, |row| valid.is_valid(row)),
+    }
 }
 
-/// Compact flags (one per valid row) as their distinct values and one code per row.
-fn coded_flags(values: &[bool], valid: &Validity, rows: usize) -> Result<Values, Error> {
+/// Compact flags (one per valid row) as their distinct values and one code per row, `later` in few bytes.
+fn coded_flags(values: &[bool], valid: &Validity, rows: usize, later: bool) -> Result<Values, Error> {
     // the codes in the order the rows first use them
     let first = values.first().copied().unwrap_or(false);
-    let code = |v: &bool| 1 + u32::from(*v != first);
-    let codes = if valid.nulls() == 0 {
+    let entries = vec![CellValue::Bool(first), CellValue::Bool(!first)];
+    let code = |v: &bool| 1 + u8::from(*v != first);
+    let codes: Vec<u8> = if valid.nulls() == 0 {
         values.iter().take(rows).map(code).collect()
     } else {
         let mut it = values.iter();
@@ -999,7 +1105,13 @@ fn coded_flags(values: &[bool], valid: &Validity, rows: usize) -> Result<Values,
             .map(|row| valid.is_valid(row).then(|| it.next()).flatten().map_or(0, code))
             .collect()
     };
-    let entries = vec![CellValue::Bool(first), CellValue::Bool(!first)];
+    // (blanks alone are of any type)
+    if later && !values.is_empty() {
+        let kept = KeptRows::of_few(entries, codes);
+        let kept = kept.ok_or_else(|| Error::LimitExceeded("a code out of range".into()))?;
+        return Ok(Values::of_kept(kept, DataType::Boolean));
+    }
+    let codes = codes.into_iter().map(u32::from).collect();
     bicraft_vertipaq::CodedColumn::from_codes(entries, codes)
         .map(Values::Coded)
         .map_err(|e| Error::LimitExceeded(e.to_string()))
@@ -1044,6 +1156,7 @@ impl Job {
             declared: self.declared,
             to: self.step.map(Step::mtype),
             kind: self.kind,
+            losing: self.losing.clone(),
         }
     }
 }

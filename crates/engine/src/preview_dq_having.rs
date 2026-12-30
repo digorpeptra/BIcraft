@@ -25,7 +25,7 @@ use bicraft_report::{FieldBinding, FieldRef, Visual};
 use super::super::super::filters::{Applied, CmpOp, Cond, Item, Operand, TopN, Val};
 use super::super::super::general::{CCond, V};
 use super::super::super::store::model_table;
-use super::super::super::{State, operand_field, plan};
+use super::super::super::{State, operand_field, plan, untotalled};
 use super::super::{MAX_EXACT, MAX_LISTED, Pushed, conjuncts, m_text, pushable, single_column, texts};
 use super::{
     Agg, Func, Grouped, MAX_READ_WHOLE, SLOW_JOINS, answer, cell, data_column, dax_ref, dim_col, dim_key,
@@ -163,6 +163,17 @@ fn one_spelling(s: &Session, model: &SemanticModel, t: &Table, c: &Column) -> bo
     }
 }
 
+/// Whether no two texts of column `c` of `t` are equal to a condition: `é` and `É`, or `fi` and its ligature, are two values of the
+/// model that `=` takes for one.
+fn no_equal_texts(s: &Session, model: &SemanticModel, t: &Table, c: &Column) -> bool {
+    let source = c.source_column.clone().unwrap_or_else(|| c.name.clone());
+    let mut seen = std::collections::HashSet::new();
+    texts(s, model, t, &source).is_some_and(|values| {
+        let mut keys = values.iter().map(|v| bicraft_locale::collation::equality_key(v));
+        keys.all(|k| seen.insert(k))
+    })
+}
+
 /// Whether `c` keeps one value that no blank equals.
 fn pins(c: &Cond) -> bool {
     let one = |v: &Val| match v {
@@ -268,7 +279,7 @@ fn holds_blank(model: &SemanticModel, c: &Cond) -> bool {
 
 /// Whether the conditions `values` (on measures and aggregations) keep a row that has no value: one
 /// the rows give and no group does.
-pub(super) fn blank_passes(model: &SemanticModel, values: &[Cond]) -> bool {
+pub(in crate::preview) fn blank_passes(model: &SemanticModel, values: &[Cond]) -> bool {
     !values.is_empty() && values.iter().all(|c| holds_blank(model, c))
 }
 
@@ -320,7 +331,9 @@ pub(super) fn of(
     g: &Grouped<'_>,
 ) -> After {
     let conds = conditions(model, g, &plan(applied).values);
+    // (in a matrix with columns they are on the groups of its rows, not on each cell)
     if conds.is_empty()
+        || untotalled::across(v)
         || !runs_on(s, g.table, CONNECTORS)
         || single_groups(s, model, v, applied, g, &[], false).is_none()
     {
@@ -403,6 +416,10 @@ fn top_values(
     if joined && column.data_type == DataType::String && runs_on(s, g.table, SLOW_JOINS) {
         return None;
     }
+    // (a list of the texts kept would keep those equal to them too)
+    if column.data_type == DataType::String && !no_equal_texts(s, model, table, column) {
+        return None;
+    }
     let counts = joins(s, model, &mut g, &mut why)?;
     // few values: the visual's groups hold them all, and one query is better than two
     if let Some(j) = g.dims.iter().position(|d| std::ptr::eq(d.table, table))
@@ -454,8 +471,8 @@ fn top_values(
     let (names, by) = (sent.data.columns.get(&shown)?, sent.data.columns.get(&target)?);
     let mut kept = sent.data.rows.min(t.n);
     if sent.data.rows > t.n {
-        let last = number(&cell(by, t.n.checked_sub(1)?))?;
-        while kept < sent.data.rows && number(&cell(by, kept))? == last {
+        let last = cell(by, t.n.checked_sub(1)?);
+        while kept < sent.data.rows && tied(&cell(by, kept), &last)? {
             kept += 1;
         }
         // tied up to the cut: there may be more
@@ -497,10 +514,19 @@ pub(super) fn crowded(s: &Session, model: &SemanticModel, v: &Visual, applied: &
     })
 }
 
+/// Whether two values order a top N alike; `None`: one of them is no number. Whole numbers and amounts are compared as they are: past
+/// 2^53 two of them may have one double.
+fn tied(a: &CellValue, b: &CellValue) -> Option<bool> {
+    let (x, y) = (number(a)?, number(b)?);
+    Some(match (a, b) {
+        (CellValue::Int(a), CellValue::Int(b)) | (CellValue::Decimal(a), CellValue::Decimal(b)) => a == b,
+        _ => x == y,
+    })
+}
+
 /// The finite number a value is ordered by.
 fn number(v: &CellValue) -> Option<f64> {
     let x = match v {
-        // numbers past 2^53 may tie as doubles only: taken for a tie
         CellValue::Int(n) | CellValue::Decimal(n) => *n as f64,
         CellValue::Real(x) | CellValue::DateTime(x) => *x,
         _ => return None,

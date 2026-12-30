@@ -16,7 +16,7 @@ use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::relationship_set::{ambiguous_pairs, check_unique};
 
 /// Rows read per column for the uniqueness checks.
-const MAX_CHECK_ROWS: usize = 5_000_000;
+const MAX_CHECK_ROWS: usize = if cfg!(test) { 280 } else { 5_000_000 };
 
 /// One finding: a stable code and a message.
 #[derive(Debug, Clone)]
@@ -156,7 +156,9 @@ fn active_problem(before: &SemanticModel, next: &SemanticModel, new: &Relationsh
 /// Whether column `table[column]` holds unique, non-blank values, read from the session's data.
 fn unique(s: &Session, table: &str, column: &str) -> Result<Option<Result<(), String>>, String> {
     let keys = crate::datasrc::member_keys(s.model.as_ref());
-    crate::preview::check_column(s, table, column, MAX_CHECK_ROWS, |v| check_unique(v, &keys))
+    crate::preview::check_one_side(s, table, column, MAX_CHECK_ROWS, &keys, |v| {
+        check_unique(v, &keys)
+    })
 }
 
 /// Inputs of a review.

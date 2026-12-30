@@ -18,7 +18,7 @@ These codes are stable; scripts may rely on them.
 | 2 | Nothing was done: wrong arguments, or a file that cannot be read. |
 | 3 | `serve` and `controller` only: the shutdown cut requests or dropped unsaved changes ([web-deployment.md](web-deployment.md)). |
 | 4 | `controller --lease` only: another controller took the lease; started again, it stands by ([web-deployment.md](web-deployment.md#two-controllers-one-leader)). |
-| 130 | `serve` and `controller` only: a second Ctrl+C ended them at once. |
+| 130 | `view`: stopped by Ctrl+C, once what the report shows was kept for its next opening (a second at the most). `serve` and `controller`: a second Ctrl+C ended them at once. |
 
 Where a subcommand draws the line between them:
 

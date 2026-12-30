@@ -9,6 +9,7 @@
 //!   superaccumulators", 2015).
 //! - [`Grid`] is the power of two every value of a column is a multiple of, and how large they are: when
 //!   the sum of all its rows holds in 128 bits, a scan adds whole numbers.
+//! - [`CellSums`] adds the values of many cells, a block of rows at a time.
 //! - [`RealSum::add_all`] adds many at once in lanes: each value is cut in two or three parts by adding and
 //!   taking away a large number, which rounds it without an error (Dekker's splitting, as Rump, Ogita and Oishi
 //!   use it in "Accurate floating-point summation", 2008), and the parts are too short for their sums to be
@@ -17,6 +18,7 @@
 //! Role: aggregate number (fast-path)
 
 use crate::wide::wide;
+use bicraft_env::seams::Seam;
 
 /// The power of two of the last bit of the smallest double.
 const LEAST: i32 = -1074;
@@ -388,47 +390,222 @@ impl RealSum {
     }
 }
 
-/// Adds each of `values`, a few thousand at most, to the `words` of its cell (`cells`, of which `mask` keeps the
-/// place), cut in two whole numbers: what a cell holds is `(high × 2^by + low) × 2^unit`, of `n` values. Gives
-/// `(by, unit)`; `None`: they are too far apart, or one is infinite, no number or nearly as large, and `words` hold
-/// nothing of use.
-pub fn cut_by_cell(
-    words: &mut [[i64; 3]],
-    (cells, mask): (&[u32], usize),
-    values: &[f64],
-) -> Option<(u32, i32)> {
-    let largest = wide(
-        #[inline(always)]
-        || largest_bits(values),
-    );
-    let top = (largest >> 52) as i32 - 1022;
-    if top > 900 || values.len() > LANED {
-        return None;
+/// Bits of a part of a value of [`CellSums`]: 2^21 of them, each under 2^41, add up in 64 bits.
+const CELL_PART: i32 = 40;
+/// Rows whose parts a cell of [`CellSums`] takes before they are emptied.
+const CELL_ROWS: Seam = Seam::new("scan::exact::CELL_ROWS", 1 << 21);
+/// Cells of [`CellSums`] that take their rows in [`TURNS`] places in turn: rows that follow each other are often
+/// of one cell, and a sum waits for the one before.
+const FEW_CELLS: Seam = Seam::new("scan::exact::FEW_CELLS", 256);
+const TURNS: usize = 4;
+
+/// The sums of doubles by cell, without an error, of rows given a block at a time.
+///
+/// A value is cut in two whole numbers of 64 bits as it is added, on powers of two that suit the largest one met
+/// so far; what is left of one far smaller is added alone. The words are emptied in a [`RealSum`] for each
+/// cell when a larger value comes, or before one can be full.
+#[derive(Debug, Clone)]
+pub struct CellSums {
+    cells: usize,
+    /// Places a cell has among `words`.
+    turns: usize,
+    /// The high parts, the low ones, and the rows of each cell so far.
+    words: Vec<[i64; 3]>,
+    /// Values are under 2^`top`; none before a value is met.
+    top: Option<i32>,
+    /// Rows added since the words were emptied, at most.
+    used: usize,
+    /// What the words were emptied in, by cell; none before they are.
+    sums: Vec<RealSum>,
+}
+
+impl CellSums {
+    pub fn new(cells: usize) -> CellSums {
+        let turns = if cells > 1 && cells <= FEW_CELLS.get() {
+            TURNS
+        } else {
+            1
+        };
+        CellSums {
+            cells,
+            turns,
+            words: vec![[0; 3]; cells.saturating_mul(turns)],
+            top: None,
+            used: 0,
+            sums: Vec::new(),
+        }
     }
-    let first = (top - PART).max(LEAST);
-    let unit = (first - 1 - PART).max(LEAST);
-    let (m, n) = (1.5 * power(first + 52), 1.5 * power(unit + 52));
-    let whole = |sum: f64, of: f64| (sum.to_bits() as i64).wrapping_sub(of.to_bits() as i64);
-    let left = wide(
-        #[inline(always)]
-        || {
-            let mut left = 0u64;
+
+    /// Bytes a cell takes, and those it takes at most: when the words are emptied, and but for values too far apart
+    /// for 128 bits.
+    pub const CELL: usize = size_of::<[i64; 3]>();
+    pub const CELL_MOST: usize = CellSums::CELL + size_of::<RealSum>();
+
+    /// The powers of two of the last bits of the high and of the low parts.
+    fn units(top: i32) -> (i32, i32) {
+        let first = (top - CELL_PART).max(LEAST);
+        (first, (first - 1 - CELL_PART).max(LEAST))
+    }
+
+    /// Adds each of `values` to its cell of `cells`; one of a cell past the last is not counted.
+    pub fn add(&mut self, cells: &[u32], values: &[f64]) {
+        for (cells, values) in cells.chunks(LANED).zip(values.chunks(LANED)) {
+            if self.cells == 1 {
+                self.add_to_one(cells, values);
+            } else {
+                self.add_block(cells, values);
+            }
+        }
+    }
+
+    /// Adds a block to the one cell, in lanes.
+    fn add_to_one(&mut self, cells: &[u32], values: &[f64]) {
+        let mut kept = [-0.0; LANED];
+        let mut rows = 0i64;
+        for ((k, c), x) in kept.iter_mut().zip(cells).zip(values) {
+            *k = if *c == 0 { *x } else { -0.0 };
+            rows = rows.wrapping_add(i64::from(*c == 0));
+        }
+        if let Some([_, _, n]) = self.words.first_mut() {
+            *n = n.wrapping_add(rows);
+        }
+        self.sums.resize(1, RealSum::NEW);
+        if let Some(sum) = self.sums.first_mut() {
+            sum.add_all(kept.get(..values.len()).unwrap_or(&[]));
+        }
+    }
+
+    fn add_block(&mut self, cells: &[u32], values: &[f64]) {
+        let largest = wide(
+            #[inline(always)]
+            || largest_bits(values),
+        );
+        let top = (largest >> 52) as i32 - 1022;
+        if top > 900 {
+            return self.add_each(cells, values);
+        }
+        if self.top.is_none_or(|t| t < top) || self.used.saturating_add(values.len()) > CELL_ROWS.get() {
+            self.empty();
+            // (a little more, so that values that grow slowly do not empty the words each time)
+            self.top = Some(self.top.map_or(top, |t| if t < top { top + 2 } else { t }));
+        }
+        self.used = self.used.saturating_add(values.len());
+        let (first, second) = CellSums::units(self.top.unwrap_or(top));
+        let (m, n) = (1.5 * power(first + 52), 1.5 * power(second + 52));
+        let whole = |sum: f64, of: f64| (sum.to_bits() as i64).wrapping_sub(of.to_bits() as i64);
+        let (words, turns) = (self.words.as_mut_slice(), self.turns);
+        let left = wide(
+            #[inline(always)]
+            || {
+                let mut left = 0u64;
+                for (i, (x, c)) in values.iter().zip(cells).enumerate() {
+                    let high = *x + m;
+                    let low = *x - (high - m);
+                    let mid = low + n;
+                    // (0 or -0 when nothing is left)
+                    left |= (low - (mid - n)).to_bits() << 1;
+                    let at = (*c as usize).wrapping_mul(turns).wrapping_add(i & (turns - 1));
+                    if let Some([a, b, k]) = words.get_mut(at) {
+                        *a = a.wrapping_add(whole(high, m));
+                        *b = b.wrapping_add(whole(mid, n));
+                        *k = k.wrapping_add(1);
+                    }
+                }
+                left
+            },
+        );
+        if left != 0 {
+            self.held();
             for (x, c) in values.iter().zip(cells) {
-                let high = *x + m;
-                let low = *x - (high - m);
-                let mid = low + n;
-                // (0 or -0 when nothing is left)
-                left |= (low - (mid - n)).to_bits() << 1;
-                if let Some([a, b, k]) = words.get_mut(*c as usize & mask) {
-                    *a = a.wrapping_add(whole(high, m));
-                    *b = b.wrapping_add(whole(mid, n));
-                    *k = k.wrapping_add(1);
+                let low = *x - ((*x + m) - m);
+                let rest = low - ((low + n) - n);
+                if let Some(sum) = self.sums.get_mut(*c as usize).filter(|_| rest != 0.0) {
+                    sum.add(rest);
                 }
             }
-            left
-        },
-    );
-    (left == 0).then_some((first.abs_diff(unit), unit))
+        }
+    }
+
+    /// Adds a block of values that are not cut: one is infinite, no number or nearly as large.
+    #[cold]
+    fn add_each(&mut self, cells: &[u32], values: &[f64]) {
+        self.held();
+        for (c, x) in cells.iter().zip(values) {
+            let at = *c as usize;
+            if let (Some(sum), Some([_, _, n])) = (
+                self.sums.get_mut(at),
+                self.words.get_mut(at.wrapping_mul(self.turns)),
+            ) {
+                sum.add(*x);
+                *n = n.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Makes room for what the words do not hold.
+    fn held(&mut self) {
+        if self.sums.is_empty() {
+            self.sums.resize(self.cells, RealSum::NEW);
+        }
+    }
+
+    /// Empties the words, but for the rows of the cells.
+    fn empty(&mut self) {
+        let Some(top) = self.top.filter(|_| self.used > 0) else {
+            return;
+        };
+        self.used = 0;
+        self.held();
+        let (first, second) = CellSums::units(top);
+        for (sum, words) in self.sums.iter_mut().zip(self.words.chunks_mut(self.turns)) {
+            for [high, low, _] in words {
+                sum.add_whole(CellSums::whole(*high, *low, (first, second)), second);
+                (*high, *low) = (0, 0);
+            }
+        }
+    }
+
+    /// Adds the rows `other`, of as many cells, was given.
+    pub fn merge(&mut self, other: &mut CellSums) {
+        let used = self.used.saturating_add(other.used);
+        if used > CELL_ROWS.get() || self.top != other.top && self.used > 0 && other.used > 0 {
+            other.empty();
+        }
+        if other.used > 0 {
+            (self.top, self.used) = (other.top, used);
+        }
+        for (a, b) in self.words.iter_mut().zip(&other.words) {
+            for (a, b) in a.iter_mut().zip(b) {
+                *a = a.wrapping_add(*b);
+            }
+        }
+        if !other.sums.is_empty() {
+            self.held();
+            self.sums
+                .iter_mut()
+                .zip(&other.sums)
+                .for_each(|(a, b)| a.merge(b));
+        }
+    }
+
+    /// The sum of the cell `cell`, and its rows.
+    pub fn sum(&self, cell: usize) -> (RealSum, u64) {
+        let mut sum = self.sums.get(cell).cloned().unwrap_or_default();
+        let mut rows = 0i64;
+        let from = cell.saturating_mul(self.turns);
+        let own = self.words.get(from..from.saturating_add(self.turns));
+        let (first, second) = CellSums::units(self.top.unwrap_or(0));
+        for [high, low, n] in own.unwrap_or(&[]) {
+            sum.add_whole(CellSums::whole(*high, *low, (first, second)), second);
+            rows = rows.wrapping_add(*n);
+        }
+        (sum, rows as u64)
+    }
+
+    /// The parts `high` and `low`, whose last bits are the powers of two given, in units of the second.
+    fn whole(high: i64, low: i64, (first, second): (i32, i32)) -> i128 {
+        (i128::from(high) << first.abs_diff(second)).wrapping_add(i128::from(low))
+    }
 }
 
 /// How the values of a [`Grid`] are added in lanes ([`Grid::block_sum`]).
@@ -610,6 +787,15 @@ impl Grid {
         }
     }
 
+    /// The power of two every value is under.
+    pub fn most(self) -> f64 {
+        if self.top == i32::MIN {
+            0.0
+        } else {
+            power(self.top)
+        }
+    }
+
     /// Whether every value is under 2^`bits`.
     pub fn under(self, bits: i32) -> bool {
         self.top <= bits
@@ -677,7 +863,8 @@ impl Grid {
             high: 1.5 * power(first + 52),
             low: 1.5 * power(unit + 52),
             by: low as u32,
-            rows: 1 << (62 - (bits - low).max(low)).min(40),
+            // (a count of rows: no more than a size holds, which has 32 bits in a browser)
+            rows: 1 << (62 - (bits - low).max(low)).min(if usize::BITS > 32 { 40 } else { 30 }),
         })
     }
 

@@ -80,7 +80,7 @@ fn sales(rng: &mut Rng, clients: u64, rows: u64, culture: &str, wild: bool) -> S
     }
     let col = |n: &str, v: Vec<CellValue>| {
         let stored = super::super::store::ColData::from_stored(v).unwrap();
-        (n.to_string(), stored)
+        (n.to_string(), super::super::as_loaded(stored, culture))
     };
     // the keys in no order, so that codes and values differ in theirs
     let key = |k: u64| CellValue::Int(((k * 37) % (clients.max(1) * 2 + 1)) as i64);
@@ -374,6 +374,7 @@ fn values_held_as_codes_read_as_rows() {
 /// customer at a time, each would be its own.
 #[test]
 fn a_calculate_whose_filters_read_no_row_is_one_scan_for_every_customer() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut rng = Rng(7);
     let mut s = sales(&mut rng, 150, 700, "en-US", false);
     let mut scans = |filters: &str| {

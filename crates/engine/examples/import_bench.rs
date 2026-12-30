@@ -6,7 +6,13 @@
 //! cargo run --release -p bicraft-engine --example import_bench -- import DIR
 //! cargo run --release -p bicraft-engine --example import_bench -- relate DIR
 //! cargo run --release -p bicraft-engine --example import_bench -- recompute DIR [RUNS]
+//! cargo run --release -p bicraft-engine --example import_bench -- asked DIR [RUNS] [each]
 //! ```
+//!
+//! `asked` runs the commands of `load.json` (`[{command, params}]`, as `cargo xtask open-bench set` leaves them
+//! in the folder of a model), then asks the queries of `ask.json` (a list of DAX texts): the import, the first
+//! answer, the first run of all the queries, then the median of RUNS (3) of each after `dax.clear_cache`, added
+//! up; `each`: a line for each query. It says which tables' queries run again for a question.
 //!
 //! `gen` writes `sales.csv` (ROWS rows of seven columns, a text of its own in each) and
 //! `clients.csv` (a tenth of them). One measure per process, so that two builds can be run in turn
@@ -33,7 +39,14 @@ fn main() -> ExitCode {
             let runs = runs.parse().map_err(|_| format!("not a run count: {runs}"));
             runs.and_then(|n| recompute(Path::new(dir), n))
         }
-        _ => Err("gen ROWS DIR | import DIR | relate DIR | recompute DIR [RUNS]".into()),
+        ["asked", dir] => asked(Path::new(dir), 3, false),
+        ["asked", dir, runs, rest @ ..] => {
+            let runs = runs.parse().map_err(|_| format!("not a run count: {runs}"));
+            runs.and_then(|n| asked(Path::new(dir), n, rest == ["each"]))
+        }
+        _ => Err(
+            "gen ROWS DIR | import DIR | relate DIR | recompute DIR [RUNS] | asked DIR [RUNS] [each]".into(),
+        ),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -151,5 +164,53 @@ fn recompute(dir: &Path, runs: usize) -> Result<(), String> {
         let out = s.execute("model.refresh", &json!({"tables": ["Clients"], "full": true}))?;
         report("recompute", start, &json!([out["phases_ms"], out["tables"]]));
     }
+    Ok(())
+}
+
+fn asked(dir: &Path, runs: usize, each: bool) -> Result<(), String> {
+    let read = |name: &str| -> Result<Vec<Value>, String> {
+        let path = dir.join(name);
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let (commands, queries) = (read("load.json")?, read("ask.json")?);
+    let mut s = Session::new();
+    // (an import read the rows: a query that runs again for a question reads them twice)
+    s.set_loading(|table| println!("the query of {table} runs again"));
+    let ask = |s: &mut Session, q: &Value| -> Result<f64, String> {
+        let start = Instant::now();
+        let query = json!({"query": q, "max_rows": 1_000_000, "timeout_ms": 600_000});
+        s.execute("dax.evaluate", &query)?;
+        Ok(start.elapsed().as_secs_f64() * 1000.0)
+    };
+    let start = Instant::now();
+    for c in &commands {
+        let id = c["command"].as_str().ok_or("a command without its name")?;
+        s.execute(id, &c["params"])?;
+    }
+    report("import", start, &Value::Null);
+    let mut firsts = Vec::new();
+    for q in &queries {
+        firsts.push(ask(&mut s, q)?);
+        if firsts.len() == 1 {
+            report("and the first answer", start, &Value::Null);
+        }
+    }
+    report("and every query once", start, &Value::Null);
+    let mut sum = 0.0;
+    for (i, (q, first)) in queries.iter().zip(firsts).enumerate() {
+        let mut times = Vec::new();
+        for _ in 0..runs.max(1) {
+            s.execute("dax.clear_cache", &json!({}))?;
+            times.push(ask(&mut s, q)?);
+        }
+        times.sort_by(f64::total_cmp);
+        let median = times.get(times.len() / 2).copied().unwrap_or(0.0);
+        sum += median;
+        if each {
+            println!("query {i}: first {first:.1} ms, then {median:.1}");
+        }
+    }
+    report("everything", start, &json!({"medians_ms": sum.round()}));
     Ok(())
 }

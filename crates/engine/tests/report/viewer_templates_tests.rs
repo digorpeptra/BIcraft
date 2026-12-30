@@ -305,6 +305,13 @@ fn format_strings_are_written_as_the_renderer_does() {
                 cases.push((culture.clone(), f, day, "column", "dateTime"));
             }
         }
+        // the names of the days and of the months, which a browser writes otherwise in some cultures
+        for f in ["dddd d mmmm yyyy", "ddd", "dddd", "mmmm yyyy"] {
+            for m in 1..=12 {
+                let day = json!(format!("2026-{m:02}-{:02}", m + 1));
+                cases.push((culture.clone(), f, day, "column", "dateTime"));
+            }
+        }
         // the order and the separators of a date, the minus sign and the groups of digits
         for f in ["", "dd/mm/yyyy hh:nn"] {
             let moment = json!("2026-08-09T15:04:05");
@@ -316,9 +323,21 @@ fn format_strings_are_written_as_the_renderer_does() {
             }
         }
     }
+    // the names each culture's snapshot gives the page
+    let mut names: HashMap<String, Value> = HashMap::new();
+    for (culture, ..) in &cases {
+        names.entry(culture.clone()).or_insert_with(|| {
+            let mut s = bicraft_engine::Session::new();
+            s.execute("model.new", &json!({"name": "M", "culture": culture}))
+                .unwrap();
+            s.snapshot()["model"]["date_names"].clone()
+        });
+    }
     let input: Vec<Value> = cases
         .iter()
-        .map(|(c, f, x, kind, ty)| json!({"culture": c, "format": f, "value": x, "kind": kind, "type": ty}))
+        .map(|(c, f, x, kind, ty)| {
+            json!({"culture": c, "format": f, "value": x, "kind": kind, "type": ty, "date_names": names[c]})
+        })
         .collect();
     let Some(out) = crate::viewer_page::draw_with_node(&json!([{"formats": input}])) else {
         return;
@@ -358,6 +377,10 @@ fn groups_of_another_cldr(cultures: &[String]) -> HashMap<String, (char, String)
     let same_release = out[0].as_str().is_some_and(|v| v.split('.').next() == Some("48"));
     let mut found = HashMap::new();
     for (culture, theirs) in cultures.iter().zip(out[1].as_array().unwrap()) {
+        // the page takes these from another culture, whatever its browser writes (`nf` of page.html)
+        if ["ar-MA", "ar-DZ", "ar-TN", "en-IN", "hi-IN"].contains(&culture.as_str()) {
+            continue;
+        }
         let text = bicraft_render::value_text(&json!(1_234_567), "#,0", "measure", "double", culture);
         let Some(ours) = text.chars().find(|c| !c.is_ascii_digit()) else {
             continue;

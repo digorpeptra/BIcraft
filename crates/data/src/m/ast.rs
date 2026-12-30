@@ -61,6 +61,9 @@ pub(crate) enum TypeExpr {
     Record(Vec<(Rc<str>, TypeExpr, bool)>, bool),
     /// `table [..]` or `table <row type expression>`.
     Table(Box<TypeExpr>),
+    /// A function type whose parameters' or return type is not a primitive one's name (`x as (type text
+    /// meta [..])`): its parameters, as the fields of a record type, and its return type.
+    Function(Box<TypeExpr>, Box<TypeExpr>),
     /// A primary expression that must evaluate to a type value (`Int64.Type`, `_t`).
     Expr(Box<Expr>),
 }

@@ -1,0 +1,1 @@
+EVALUATE ADDCOLUMNS(VALUES(P[Name]), "o", CALCULATE([Units], OFFSET(-1, ALL(P[Name]), ORDERBY(P[Name]))), "w", SUMX(WINDOW(1, ABS, 0, REL, ALL(P[Name]), ORDERBY(P[Name])), [Units]))
