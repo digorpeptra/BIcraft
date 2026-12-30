@@ -7,8 +7,9 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf } from "./base";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, outlineOptions, roleColumn, rowsOf } from "./base";
 import { Hit, Out, cellText, optNum } from "./kit";
+import { joinSpellings } from "./spellings";
 import { TextShown } from "./runtime/textsettings";
 import { FIXED_LINK, MAX_NAMED_COLORS, MAX_STEPS, NODE_COLORS, layoutSankey, namedColors, Paths, pathOf, pathsOf } from "./sankey";
 import { MAX_ROWS } from "./runtime/cuts";
@@ -126,7 +127,7 @@ export class Visual extends PackVisual implements IVisual {
         for (const c of stepColumns(dv)) {
             this.cols.push(c);
         }
-        this.rows = rowsOf(this.cols);
+        this.rows = joinSpellings(rowsOf(this.cols), [0, 3, 4, 5, 6, 1], [0, 3, 4, 5, 6, 1]);
         // each node's first cell, and each node's own colour: the `colors` property of its place
         // in a row that Power BI gives that row (saved with the row's identity as its selector)
         const nodeColors: any[] = [];
@@ -153,6 +154,7 @@ export class Visual extends PackVisual implements IVisual {
             showLabels: objectValue(dv, "labels", "show", true),
             // unset: the look's text size, as report.render draws it
             fontSize: objectValue(dv, "labels", "fontSize", NaN),
+            ...outlineOptions(dv),
         };
         // no colour set: the nodes take the look's palette
         for (let i = 1; i <= NODE_COLORS; i++) {
@@ -269,6 +271,6 @@ export class Visual extends PackVisual implements IVisual {
         for (let i = 1; i <= NODE_COLORS; i++) {
             colors.revertToDefaultDescriptors.push({ objectName: "colors", propertyName: "node" + i });
         }
-        return this.pane([nodes, colors, links, labels]) as any;
+        return this.pane([nodes, colors, links, labels], [this.outlineCard()]) as any;
     }
 }

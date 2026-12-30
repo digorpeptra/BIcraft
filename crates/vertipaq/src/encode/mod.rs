@@ -19,10 +19,12 @@ mod huffman;
 mod ids;
 mod segments;
 
+use bicraft_env::aside::{FileBytes, Growing, SetAside};
+
 use crate::coded::CodedColumn;
 use crate::column::{CellValue, EncodingKind, LogicalType, StorageType};
 use crate::idf::NULL_DATA_ID;
-use crate::{DEFAULT_MAX_ROWS, Error};
+use crate::{DEFAULT_MAX_ROWS, Error, TextPool};
 
 pub(crate) use dictionary::{on_threads, threads};
 
@@ -35,7 +37,9 @@ pub(crate) fn dictionary_file(values: &crate::DictionaryValues, options: &Encode
         D::Real(v) => ids::Entries::Real(v.clone()),
         D::Text(v) => ids::Entries::Text(v.iter().map(String::as_str).collect()),
     };
-    dictionary::write(&entries, options).unwrap().bytes
+    let mut file = Growing::in_memory();
+    dictionary::write(&entries, options, &mut file).unwrap();
+    file.finish().unwrap().into_vec().unwrap()
 }
 pub use huffman::limited_code_lengths;
 
@@ -155,16 +159,18 @@ impl Default for EncodeOptions {
 
 /// The files of one encoded column partition and its statistics.
 #[derive(Debug, Clone, PartialEq)]
-pub struct EncodedColumn {
+pub struct EncodedColumn<B = Vec<u8>> {
     pub idf: Vec<u8>,
     pub idfmeta: Vec<u8>,
     /// Hash encoding only.
-    pub dictionary: Option<Vec<u8>>,
+    pub dictionary: Option<B>,
     /// Value encoding with [`EncodeOptions::build_hidx`] only.
-    pub hidx: Option<Vec<u8>>,
+    pub hidx: Option<B>,
     /// The data id given to each distinct value, in the order of [`CodedColumn::distinct`] (the
     /// blank first); empty for a RowNumber column.
     pub ids: Vec<u32>,
+    /// Value encoding: the ids of the non-blank values, ascending, which is the order of the values.
+    pub sorted: Vec<u32>,
     pub stats: ColumnStats,
 }
 
@@ -309,22 +315,84 @@ pub fn encode_coded_on(
     options: &EncodeOptions,
     run: Runner<'_>,
 ) -> Result<EncodedColumn, Error> {
+    let texts = values.pool().map(|p| &**p);
+    encode_aside(values, texts, logical_type, options, run, None)?.held()
+}
+
+/// [`encode_coded_on`] of a column of texts, `texts` being its distinct ones, each at the place before its
+/// code's: those of its [`CodedColumn::pool`], or what [`TextPool::of_column`] made of its cells.
+pub fn encode_texts_on(
+    values: &CodedColumn,
+    texts: &TextPool,
+    options: &EncodeOptions,
+    run: Runner<'_>,
+) -> Result<EncodedColumn, Error> {
+    encode_aside(values, Some(texts), LogicalType::String, options, run, None)?.held()
+}
+
+impl EncodedColumn<FileBytes> {
+    /// The same with every file in memory.
+    fn held(self) -> Result<EncodedColumn, Error> {
+        let held = |file: Option<FileBytes>| file.map(FileBytes::into_vec).transpose().map_err(unwritten);
+        Ok(EncodedColumn {
+            idf: self.idf,
+            idfmeta: self.idfmeta,
+            dictionary: held(self.dictionary)?,
+            hidx: held(self.hidx)?,
+            ids: self.ids,
+            sorted: self.sorted,
+            stats: self.stats,
+        })
+    }
+}
+
+/// A file set aside that cannot be written or read back.
+pub(crate) fn unwritten(e: std::io::Error) -> Error {
+    Error::LimitExceeded(format!("a temporary file: {e}"))
+}
+
+/// [`encode_coded_on`], or [`encode_texts_on`] with `texts`: the dictionary and the hash index, which take the most of a
+/// column of many values, are set `aside` as they are made when they are large.
+pub fn encode_aside(
+    values: &CodedColumn,
+    texts: Option<&TextPool>,
+    logical_type: LogicalType,
+    options: &EncodeOptions,
+    run: Runner<'_>,
+    aside: Option<&SetAside>,
+) -> Result<EncodedColumn<FileBytes>, Error> {
+    if texts.is_some_and(|t| t.len().saturating_add(1) != values.distinct_len()) {
+        return Err(Error::LimitExceeded("the texts are not the column's".into()));
+    }
+    let start = || aside.map_or_else(Growing::in_memory, SetAside::start);
+    let kept = |file: Growing| {
+        let file = file.finish().map_err(unwritten)?;
+        Ok::<_, Error>(match aside {
+            Some(aside) => aside.keep(file),
+            None => file,
+        })
+    };
     bicraft_env::deadline::check().map_err(|e| Error::LimitExceeded(e.to_string()))?;
     check_common(values.len() as u64, options)?;
-    let assigned = ids::assign(values, logical_type, options)?;
+    let mut assigned = ids::assign(values, texts, logical_type, options)?;
     let value_encoded = assigned.kind == EncodingKind::Value;
     let rows = (values.codes(), 0, values.len());
     let (idf, idfmeta, segs) = segments::encode_hybrid(rows, &assigned.by_code, value_encoded, options, run)?;
     // A hash-encoded column holding only blanks has no `.dictionary` (engine-written:
     // `DictionaryStorage.StorageFileID` 0).
     let only_blanks = assigned.kind == EncodingKind::Hash && assigned.distinct == 0 && !values.is_empty();
-    let dictionary = match &assigned.dictionary {
-        Some(_) if only_blanks => None,
-        Some(d) => Some(dictionary::write(d, options)?),
+    // (the values made for it go once it is written)
+    let mut file = start();
+    let dictionary = match assigned.dictionary.take().filter(|_| !only_blanks) {
+        Some(d) => Some(dictionary::write(&d, options, &mut file)?),
         None => None,
     };
+    let dictionary_file = dictionary.is_some().then(|| kept(file)).transpose()?;
     let hidx = if value_encoded && options.build_hidx {
-        Some(hidx::write(&assigned.sorted, segs.iter().any(|s| s.has_nulls))?)
+        let blank = segs.iter().any(|s| s.has_nulls);
+        let mut file = start();
+        hidx::write(&assigned.sorted, blank, &mut file)?;
+        Some(kept(file)?)
     } else {
         None
     };
@@ -340,9 +408,10 @@ pub fn encode_coded_on(
     Ok(EncodedColumn {
         idf,
         idfmeta,
-        dictionary: dictionary.map(|d| d.bytes),
+        dictionary: dictionary_file,
         hidx,
         ids: assigned.by_code,
+        sorted: assigned.sorted,
         stats,
     })
 }
@@ -430,6 +499,7 @@ pub fn encode_row_number_from(
         dictionary: None,
         hidx: None,
         ids: Vec::new(),
+        sorted: Vec::new(),
         stats,
     })
 }

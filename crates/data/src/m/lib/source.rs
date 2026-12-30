@@ -932,7 +932,7 @@ impl Book {
                 } else if n == "tableColumn"
                     && let Some(names) = &mut headless
                 {
-                    names.push(xml::attr(&a, "name").unwrap_or("").to_string());
+                    names.push(workbooks::characters(xml::attr(&a, "name").unwrap_or("")).into_owned());
                 }
             }
             let Some((from, to)) = range
@@ -1142,7 +1142,7 @@ pub(crate) fn open_book(interp: &mut Interp, from: BookFrom<'_>) -> Res<Book> {
                 Event::Text(t) if in_si && in_t && !in_rph => cur.push_str(&t),
                 Event::End(n) if n == "si" => {
                     in_si = false;
-                    shared.push(std::mem::take(&mut cur).into());
+                    shared.push(workbooks::characters(&std::mem::take(&mut cur)).into());
                     interp.tick(1)?;
                 }
                 _ => {}
@@ -1846,6 +1846,7 @@ impl<'a> Walker<'a> {
                 st.val.clear();
                 st.val.push_str(c.val);
                 st.inline.clear();
+                st.characters();
                 return Some(st.cell());
             }
             let tok = match &mut self.src {
@@ -1911,6 +1912,7 @@ impl<'a> Walker<'a> {
                 xml::Tok::End("c") => {
                     st.orphan_end |= !st.any_cell;
                     st.in_cell = false;
+                    st.characters();
                     return Some(st.cell());
                 }
                 xml::Tok::Text(t) => st.text(t, true),
@@ -1988,6 +1990,18 @@ impl WalkState {
             val: self.has_val.then_some(self.val.as_str()),
             inline: &self.inline,
         })
+    }
+
+    /// Reads the characters written `_x0041_` in the texts a cell holds itself.
+    fn characters(&mut self) {
+        let text = match self.ctype.as_str() {
+            "str" => &mut self.val,
+            "inlineStr" => &mut self.inline,
+            _ => return,
+        };
+        if let std::borrow::Cow::Owned(read) = workbooks::characters(text) {
+            *text = read;
+        }
     }
 
     fn text(&mut self, t: &str, escaped: bool) {

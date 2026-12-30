@@ -22,7 +22,8 @@ use bicraft_dax::ast::Expr;
 
 use super::super::Fail;
 use super::math::round_half_away;
-use super::{Engine, Scope, V, dax_error, num, truth, unsupported};
+use super::values::Reads;
+use super::{Scope, V, dax_error, num, truth, unsupported};
 
 /// Functions this module evaluates.
 pub(super) fn handles(up: &str) -> bool {
@@ -515,35 +516,38 @@ fn distribution(up: &str, a: &[f64], flag: bool) -> Result<f64, Fail> {
     })
 }
 
-impl Engine<'_, '_> {
-    /// A function of [`handles`].
-    pub(super) fn statistics(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
-        let logical = match up {
-            "NORM.S.DIST" => Some(1),
-            "CHISQ.DIST" | "T.DIST" | "EXPON.DIST" | "POISSON.DIST" => Some(2),
-            "NORM.DIST" | "BETA.DIST" => Some(3),
-            _ => None,
+/// A function of [`handles`].
+pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
+    r: &mut R,
+    up: &str,
+    args: &[Option<Expr>],
+    s: &Scope,
+) -> Result<V, Fail> {
+    let logical = match up {
+        "NORM.S.DIST" => Some(1),
+        "CHISQ.DIST" | "T.DIST" | "EXPON.DIST" | "POISSON.DIST" => Some(2),
+        "NORM.DIST" | "BETA.DIST" => Some(3),
+        _ => None,
+    };
+    // (a call may take milliseconds, and a row's others none: the time is looked at here)
+    r.eng().tick(0)?;
+    let mut flag = false;
+    let mut values = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        let v = match a {
+            Some(e) => r.scalar(e, s)?,
+            None => V::Blank,
         };
-        // (a call may take milliseconds, and a row's others none: the time is looked at here)
-        self.tick(0)?;
-        let mut flag = false;
-        let mut values = Vec::with_capacity(args.len());
-        for (i, a) in args.iter().enumerate() {
-            let v = match a {
-                Some(e) => self.scalar(e, s)?,
-                None => V::Blank,
-            };
-            if logical == Some(i) {
-                flag = truth(&v)?;
-            } else {
-                values.push(num(&v)?.unwrap_or(0.0));
-            }
-        }
-        let x = distribution(up, &values, flag)?;
-        if x.is_finite() {
-            Ok(V::Num(x))
+        if logical == Some(i) {
+            flag = truth(&v)?;
         } else {
-            dax_error(format!("{up}(): the result is not a number"))
+            values.push(num(&v)?.unwrap_or(0.0));
         }
+    }
+    let x = distribution(up, &values, flag)?;
+    if x.is_finite() {
+        Ok(V::Num(x))
+    } else {
+        dax_error(format!("{up}(): the result is not a number"))
     }
 }

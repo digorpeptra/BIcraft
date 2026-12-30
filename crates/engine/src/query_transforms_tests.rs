@@ -671,6 +671,10 @@ fn a_list_a_count_and_operations_between_columns_preview() {
     for bad in [
         json!({"kind": "to_list"}),
         json!({"kind": "split_length", "column": "City", "length": 0}),
+        json!({"kind": "split_positions", "column": "City", "positions": []}),
+        json!({"kind": "split_positions", "column": "City", "positions": [4, 2]}),
+        json!({"kind": "split_positions", "column": "City", "positions": [0, -1]}),
+        json!({"kind": "split_transition", "column": "City", "transition": "up"}),
         json!({"kind": "split_length", "column": "City", "length": 1, "parts": 100000}),
         json!({"kind": "calculate", "op": "power", "columns": ["Qty", "Qty"]}),
         json!({"kind": "calculate", "op": "divide", "columns": ["Qty"]}),
@@ -782,4 +786,45 @@ fn a_column_becomes_a_new_query_named_after_it() {
     ] {
         assert!(s.execute("query.new", &bad).is_err(), "{bad}");
     }
+}
+
+/// The start and the end of an hour or a day have the type of the column they are read from, in place or
+/// as a new column, and the step's settings are read back.
+#[test]
+fn the_start_of_an_hour_has_the_type_of_its_column() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    let m = "#table(type table [T = time, D = date, W = datetime], \
+             {{#time(9, 45, 0), #date(2024, 3, 5), #datetime(2024, 3, 5, 9, 45, 0)}})";
+    run(&mut s, "table.import", json!({"name": "Sales", "m": m}));
+    for (op, column, ty) in [
+        ("start_of_hour", "T", "time"),
+        ("end_of_hour", "T", "time"),
+        ("start_of_hour", "W", "datetime"),
+        ("start_of_day", "D", "date"),
+        ("end_of_day", "W", "datetime"),
+    ] {
+        for add in [false, true] {
+            let mut step = json!({"kind": "column_op", "op": op, "columns": [column]});
+            if add {
+                step["add"] = json!(true);
+                step["name"] = json!("New");
+            }
+            let (v, p) = step_preview(&mut s, step);
+            let name = if add { "New" } else { column };
+            let columns = p["columns"].as_array().unwrap();
+            let c = columns.iter().find(|c| c["name"] == name).unwrap();
+            assert_eq!(c["date_kind"], ty, "{op} {column}: {c} {v}");
+            if add {
+                let steps = run(&mut s, "query.steps", json!({"expression": v["expression"]}));
+                let last = steps["steps"].as_array().unwrap().last().unwrap();
+                assert_eq!(last["settings"]["op"], op, "{last}");
+            }
+        }
+    }
+    let several = json!({"kind": "column_op", "op": "start_of_hour", "columns": ["T", "W"]});
+    let e = s
+        .execute("query.apply_step", &json!({"name": "Sales", "step": several}))
+        .unwrap_err();
+    assert!(e.contains("several types"), "{e}");
 }

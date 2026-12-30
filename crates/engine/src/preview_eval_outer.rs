@@ -29,8 +29,8 @@ use super::super::Fail;
 use super::storage::{pure_function, word_argument};
 use super::text::MAX_TEXT;
 use super::{
-    Bind, ColId, Engine, Env, RowB, Scope, Tab, V, arg, dax_error, internal, keyword, need, num, order_vals,
-    push_row, text_of, unsupported,
+    Bind, ColId, Engine, Env, RowB, Scope, Tab, TabId, V, arg, dax_error, internal, keyword, need, num,
+    order_vals, push_row, text_of, unsupported,
 };
 
 /// Most nested operators looked into for `EARLIER`.
@@ -185,16 +185,7 @@ impl Engine<'_, '_> {
         match up {
             "EARLIER" | "EARLIEST" => self.earlier(up, args, s),
             "PATH" => self.path(args, s),
-            _ => {
-                for (a, b, descending) in pairs(up, args)? {
-                    let (a, b) = (self.scalar(a, s)?, self.scalar(b, s)?);
-                    let o = sorted(self.lang, &a, &b)?;
-                    if o != Ordering::Equal {
-                        return Ok(V::Bool((o == Ordering::Greater) != descending));
-                    }
-                }
-                Ok(V::Bool(up == "ISONORAFTER"))
-            }
+            _ => unsupported(format!("{up}() is not evaluated by the preview")),
         }
     }
 
@@ -205,7 +196,7 @@ impl Engine<'_, '_> {
         };
         let one = std::slice::from_ref(b);
         if table.is_none()
-            && let Some(v) = self.ext_value(name, one)
+            && let Some(v) = self.named_value(name, one)
         {
             return Ok(Some(v));
         }
@@ -301,6 +292,20 @@ impl Engine<'_, '_> {
     fn path(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
         let id = self.col_arg(need(args, 0, "PATH")?, s.rc, "PATH")?;
         let parent = self.col_arg(need(args, 1, "PATH")?, s.rc, "PATH")?;
+        let t = self.path_table(id, parent)?;
+        let own = self.row_value(id, s.rc)?;
+        let mask = self.mask(s.fc, t)?;
+        let visible = match &mask {
+            Some(_) => Some(self.values_codes(s.fc, id, true)?),
+            None => None,
+        };
+        self.path_to((id, parent), &own, |code| {
+            visible.as_ref().is_none_or(|v| v.contains(&code))
+        })
+    }
+
+    /// The table of the identifiers and the parents of a `PATH`.
+    pub(super) fn path_table(&mut self, id: ColId, parent: ColId) -> Result<TabId, Fail> {
         let t = self.col_table(id)?;
         if self.col_table(parent)? != t {
             return dax_error("PATH() takes two columns of one table");
@@ -309,19 +314,23 @@ impl Engine<'_, '_> {
         if types[0] != types[1] || !matches!(types[0], Some(DataType::Int64 | DataType::String)) {
             return dax_error("PATH() takes two columns of whole numbers, or two of text");
         }
-        let own = self.row_value(id, s.rc)?;
+        Ok(t)
+    }
+
+    /// `PATH` of the identifier `own`; `seen`: whether the filters show the one of a code.
+    pub(super) fn path_to(
+        &mut self,
+        (id, parent): (ColId, ColId),
+        own: &V,
+        seen: impl Fn(u32) -> bool,
+    ) -> Result<V, Fail> {
         if own.is_blank() {
             return Ok(V::Blank);
         }
         let parents = self.parents(id, parent)?;
         let d = self.col(id)?;
-        let Some(mut code) = self.code_of(id, &own)? else {
+        let Some(mut code) = self.code_of(id, own)? else {
             return internal();
-        };
-        let mask = self.mask(s.fc, t)?;
-        let visible = match &mask {
-            Some(_) => Some(self.values_codes(s.fc, id, true)?),
-            None => None,
         };
         let mut steps: Vec<String> = Vec::new();
         let mut bytes = 0usize;
@@ -331,7 +340,7 @@ impl Engine<'_, '_> {
             if text.contains('|') {
                 return dax_error(format!("PATH(): the identifier `{text}` contains a vertical bar"));
             }
-            if visible.as_ref().is_some_and(|v| !v.contains(&code)) {
+            if !seen(code) {
                 return unsupported(
                     "PATH() where a filter hides a parent: the reference does not say whether it is read",
                 );
@@ -342,7 +351,7 @@ impl Engine<'_, '_> {
             if steps.len() > d.values.len() {
                 return dax_error(format!(
                     "PATH(): the parents of `{}` go round in a circle",
-                    text_of(&own)
+                    text_of(own)
                 ));
             }
             if bytes > MAX_TEXT {

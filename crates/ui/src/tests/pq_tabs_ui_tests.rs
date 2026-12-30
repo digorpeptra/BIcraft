@@ -25,7 +25,7 @@ fn session() -> Session {
     session_of(SALES)
 }
 
-fn session_of(m: &str) -> Session {
+pub(super) fn session_of(m: &str) -> Session {
     let mut s = Session::new();
     for (id, p) in [
         ("model.new", json!({"name": "Shop"})),
@@ -43,7 +43,10 @@ pub(super) fn opened(lang: &str) -> Harness<'static, App> {
     opened_with(lang, session)
 }
 
-fn opened_with(lang: &str, make: fn() -> Session) -> Harness<'static, App> {
+pub(super) fn opened_with(
+    lang: &str,
+    make: impl Fn() -> Session + Send + Sync + 'static,
+) -> Harness<'static, App> {
     let mut app = App::new(lang, engine_shell(Caps::DESKTOP, make)).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
     let mut h = harness(app, (1500.0, 950.0));
@@ -81,7 +84,7 @@ pub(super) fn last(h: &mut Harness<'_, App>, label: &str) {
     steps(h, 3);
 }
 
-fn type_into(h: &mut Harness<'_, App>, label: &str, text: &str) {
+pub(super) fn type_into(h: &mut Harness<'_, App>, label: &str, text: &str) {
     h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some(label))
         .click();
     steps(h, 2);
@@ -100,7 +103,7 @@ pub(super) fn last_sent(h: &Harness<'_, App>, id: &str) -> Option<Value> {
         .map(|c| c.params.clone())
 }
 
-fn until(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) {
+pub(super) fn until(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) {
     for _ in 0..400 {
         if done(h.state()) {
             steps(h, 2);
@@ -649,7 +652,7 @@ fn tick(h: &mut Harness<'_, App>, label: &str) {
 }
 
 /// The selected query's draft.
-fn draft(h: &Harness<'_, App>) -> String {
+pub(super) fn draft(h: &Harness<'_, App>) -> String {
     let e = editor(h);
     e.selected
         .and_then(|i| e.queries.get(i))
@@ -658,7 +661,7 @@ fn draft(h: &Harness<'_, App>) -> String {
 }
 
 /// Selects step `step` and opens its settings (its form, or its filter menu).
-fn gear(h: &mut Harness<'_, App>, step: &str) {
+pub(super) fn gear(h: &mut Harness<'_, App>, step: &str) {
     click(h, step);
     preview(h);
     click(h, "Step settings");
@@ -666,7 +669,7 @@ fn gear(h: &mut Harness<'_, App>, step: &str) {
 }
 
 /// OK in the open form or filter menu, then the step's new M once rewritten.
-fn ok_rewrites(h: &mut Harness<'_, App>, step: &str, before: &str) -> Value {
+pub(super) fn ok_rewrites(h: &mut Harness<'_, App>, step: &str, before: &str) -> Value {
     click(h, "OK");
     let p = last_sent(h, "query.edit_step").expect("OK runs query.edit_step");
     assert_eq!(p["step"], step);
@@ -1081,7 +1084,7 @@ fn prices() -> Session {
 }
 
 /// The values of the preview's column `name`.
-fn values(h: &mut Harness<'_, App>, name: &str) -> Vec<Value> {
+pub(super) fn values(h: &mut Harness<'_, App>, name: &str) -> Vec<Value> {
     let (cols, rows) = preview(h);
     let at = cols.iter().position(|c| c == name);
     let at = at.unwrap_or_else(|| panic!("no column {name}: {cols:?}"));
@@ -1089,7 +1092,7 @@ fn values(h: &mut Harness<'_, App>, name: &str) -> Vec<Value> {
 }
 
 /// Picks the preview's columns `names`, in that order.
-fn pick(h: &mut Harness<'_, App>, names: &[&str]) {
+pub(super) fn pick(h: &mut Harness<'_, App>, names: &[&str]) {
     for (i, n) in names.iter().enumerate() {
         let node = h.get_all_by_label(n).last().expect("the header");
         if i == 0 {

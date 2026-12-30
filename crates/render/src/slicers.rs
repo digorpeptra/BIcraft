@@ -318,9 +318,7 @@ pub fn slicer_v2(
         offset,
         all: match window {
             Some(w) => w.all.max(held),
-            None if ctx.reads_further() && !ds.fake && ds.cols.len() == 1 => {
-                ds.total_rows.unwrap_or(0).max(held)
-            }
+            None if ctx.reads_further() && ds.cols.len() == 1 => ds.total_rows.unwrap_or(0).max(held),
             None => held,
         },
     };
@@ -1572,7 +1570,7 @@ mod tests {
             "textSlicer" => "text",
             _ => "slicer",
         };
-        let ds = dataset(v, "slicer", &ctx);
+        let ds = dataset(v, &ctx);
         let f = vis_format(v, "slicer", &ctx);
         let mut cv = Canvas::new(w, h, 1.0).unwrap();
         slicer_v2(&mut cv, &ds, Bx { w, h }, &f, &ctx, v, kind);
@@ -1748,7 +1746,7 @@ mod tests {
             let snap = json!({"model": {"culture": culture}, "report": {"theme": Value::Null, "pages": []}});
             let ctx = Ctx::new(&snap, &fonts, None);
             ctx.ix.enter("p", &v, ctx.identity);
-            let ds = dataset(&v, "slicer", &ctx);
+            let ds = dataset(&v, &ctx);
             let (_, items) = choices(&v, &ds, &ctx).unwrap();
             let ticked: Vec<(String, bool)> = items.into_iter().map(|(_, l, on)| (l, on)).collect();
             assert_eq!(
@@ -1781,7 +1779,7 @@ mod tests {
         let mut ctx = Ctx::new(&snap, &fonts, None);
         ctx.ix = crate::hits::Ix::new(true);
         ctx.ix.enter("p", &v, ctx.identity);
-        let ds = dataset(&v, "chart_pack", &ctx);
+        let ds = dataset(&v, &ctx);
         let mut cv = Canvas::new(200.0, 200.0, 1.0).unwrap();
         crate::chart_pack::body(&mut cv, &v, &ds, Bx { w: 200.0, h: 200.0 }, &ctx).unwrap();
         let on: Vec<(String, u8)> = cv
@@ -1810,7 +1808,7 @@ mod tests {
             ctx.ix = crate::hits::Ix::new(true);
             ctx.ix.enter("p", &v, ctx.identity);
             let kind = if ty == "listSlicer" { "list" } else { "slicer" };
-            let ds = dataset(&v, "slicer", &ctx);
+            let ds = dataset(&v, &ctx);
             let f = vis_format(&v, "slicer", &ctx);
             let mut cv = Canvas::new(120.0, 200.0, 1.0).unwrap();
             slicer_v2(&mut cv, &ds, Bx { w: 120.0, h: 200.0 }, &f, &ctx, &v, kind);

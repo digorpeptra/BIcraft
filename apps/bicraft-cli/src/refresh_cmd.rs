@@ -12,8 +12,8 @@ use std::io::IsTerminal;
 use std::sync::Arc;
 
 use bicraft_engine::{
-    DatabricksToken, Session, SnowflakeToken, SnowflakeTokenSource, TokenSource, snowflake_token_from_env,
-    token_from_env,
+    DatabricksToken, Session, SnowflakeToken, SnowflakeTokenSource, TokenSource, Writing,
+    snowflake_token_from_env, token_from_env,
 };
 use serde_json::{Value, json};
 
@@ -108,6 +108,7 @@ pub(crate) fn refresh(args: &[String]) -> Result<u8, Failure> {
     let mut session = Session::new();
     session.token_source = Some(TokenSource(Arc::new(token)));
     session.snowflake_token_source = Some(SnowflakeTokenSource(Arc::new(snowflake_token)));
+    say_how_far(&mut session);
     open_with(&mut session, path, None)?;
     let v = session
         .execute("model.refresh", &Value::Object(params))
@@ -119,4 +120,16 @@ pub(crate) fn refresh(args: &[String]) -> Result<u8, Failure> {
         })?;
     print_json(&v);
     Ok(OK)
+}
+
+/// Says what a long save or refresh does, table after table, to who watches the terminal.
+pub(crate) fn say_how_far(session: &mut Session) {
+    if !std::io::stderr().is_terminal() {
+        return;
+    }
+    session.set_writing(|now| match now {
+        Writing::Loading(table) => eprintln!("loading {table}…"),
+        Writing::Table(table, rows) => eprintln!("writing {table}, rows: {rows}…"),
+        Writing::File => eprintln!("putting the file together…"),
+    });
 }

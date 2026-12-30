@@ -22,8 +22,10 @@ other.
 | `pbiviz_read` | pbix | `pbiviz::read_pbiviz` (a custom visual package, `visual.import_custom`); a package that reads keeps only `package.json` and `resources/…` | ZIP bytes |
 | `import_readers` | engine | `readers::read_bytes` (`file.open` of `.vpax`, `.pbids`, M text, `.pqt`, CDM `model.json`, a Dataflow's `queryMetadata.json` with its `mashup.pq`, a CDM manifest with its schema documents, M11.36); what reads round-trips through TMSL | three frames: the reader, the file, the M or schema document |
 | `redact_files` | engine | `file.redact` on a damaged `model.bim`, template (`Settings`, `DataMashup` or page) or TMDL project, as a dry run then written (`testsupport/redact_files.rs`): no planted secret in an answer, the dry run's places are the run's | two frames: which piece, its bytes |
+| `kept_files` | engine | `fuzz::kept_files`: the files of this user's cache folder, as they are and with the checksum they should have: report-derived aggregations, the columns of a kept table, the record of a file checked before, what a report last showed (put back in a report, `testsupport/kept_report.rs`). What reads is written and read again. The sources a kept table names are left out: their paths would be read | which file (first byte modulo 4), then its bytes |
 | `xpress9_decompress` | xpress9 | `decompress` (output capped at 4 MiB) | u32 LE expected length, then the stream |
 | `xpress9_datamodel` | xpress9 | `inspect_datamodel`, `datamodel::detect_layout`, `decompress_datamodel` (cap 16 MiB) | `DataModel` part |
+| `xpress9_blocks` | xpress9 | the same readers once the CRC-32 of every block header is made right (`testsupport/xpress9_blocks.rs`), so that sizes, flags and numbers that lie reach them, on the blocks this version writes: checksums, literals of eight bits each. On one thread, on three, by ranges, with blocks decoded ahead and with places of chunks that lie: the bytes the decoder ported from upstream gives, or an error | `DataModel` part |
 | `xpress8_decompress` | xpress8 | `decompress_chunked` (cap 1 MiB) and `decompress_block` (first byte × 64 bytes) | chunked file |
 | `parquet_read` | parquet | `read`, the footer's metadata and `nested::read` with small caps (100,000 rows, 64 columns, 1 MiB metadata, 4 MiB pages, 64 KiB values) | Parquet file |
 | `access_read` | access | `Database::open`, `objects` and `read` of every table with small caps (10,000 rows, 64 KiB long values, 1 MiB of texts a table) | Access database (`.accdb`, `.mdb`) |
@@ -41,6 +43,7 @@ other.
 | `vertipaq_dictionary` | vertipaq | `parse_dictionary` | `.dictionary` |
 | `vertipaq_hidx` | vertipaq | `parse_hash_index` | `.hidx` |
 | `vertipaq_column` | vertipaq | `decode_column_with_limits` (max 2^16 rows) under 8 encodings × 8 logical types | frames `[selector, idfmeta, dictionary, idf]` |
+| `waiting_columns` | vertipaq | `GrowingColumn`: chunks of rows kept to be numbered later, given in every way an import gives them, then read as they are, by chunks and numbered: the column that pushing each row makes (`testsupport/waiting_columns.rs`) | 14 bytes a chunk: kind, rows, first number, step, range, blanks |
 | `metadata_sqlitedb` | metadata | `read_sqlitedb` | SQLite image |
 | `metadata_rows` | metadata | `build_model` then `apply_model_at` on the fixture rows edited by a byte script (6-byte ops: set int/text/real/blob/null, remove or duplicate a row) | script |
 | `tmsl_read` | tmsl | `read`; a model that reads must `write` and read back | JSON (lossy UTF-8) |
@@ -66,7 +69,7 @@ other.
 | `m_evaluate` | data | `m::load_m` (parsing and evaluation together, no file access, no connector) on the text as a query and as the one cell of a `#table`, which forces a value the query would leave unread; the default `Limits` but a 5 s wall-clock cap (the smoke test: 2 million units of work, 1 s); the error `load_m` makes of a panic on its evaluation thread is a finding | M text (lossy UTF-8) |
 | `odbc_connection_string` | data | `m::odbc_drivers::parse` (ODBC attributes: braces, `}}`, the attribute and length caps), then `reach` (the driver map, the keyword checks) and `target_of` | an ODBC connection string (lossy UTF-8) |
 | `snowflake_answers` | snowflake | `read_answer`: each body through `decode_body` (gzip by its magic, 1 MiB cap), the statement's answer through `parse_result`, partitions through `parse_partition`, the row caps (10 000 rows), every cell through the type readers | three frames: the HTTP 200 answer, partitions 1 and 2 |
-| `databricks_answers` | databricks | `read_answer`: the `SUCCEEDED` answer's manifest (`truncated`, columns), the chunk loop the connector runs (inline `data_array`, `external_links` read as files, `next_chunk_index`), the row caps (10 000 rows), every cell through the type readers | four frames, taken in the order the connector asks for them: the answer, then each chunk or link file |
+| `databricks_answers` | databricks | `read_answer`: the `SUCCEEDED` answer's manifest (`truncated`, columns), the chunk loop the connector runs (inline `data_array`, `external_links` read as files, JSON or, for an `ARROW_STREAM` manifest, Arrow streams, `next_chunk_index`), the row caps (10 000 rows), every cell through the type readers | four frames, taken in the order the connector asks for them: the answer, then each chunk or link file |
 | `clickhouse_answers` | clickhouse | `read_answer`: the names and types lines, each row against the types (every value reader), an exception text in place of a row, the line, column and row caps (10 000 rows) | an HTTP answer body |
 | `bigquery_answers` | bigquery | `read_answer`: the `jobs.query` answer, then each `jobs.getQueryResults` poll and page in order (`jobComplete`, the job reference, the page token checks), the schema (nested records, depth and field caps), every cell against its field (every value reader, `TIMESTAMP` seconds, base64, records and repeated fields as JSON text), error objects, the row cap (10 000 rows) | three frames: the first answer, then two polls or pages |
 | `salesforce_answers` | salesforce | `read_answer`: an object's `describe` (field names and types), then two `query` pages in order (`records`, `done`, the `nextRecordsUrl` checks), every value against its field (dates, times, date-times with their offset, currency objects, records as JSON text), the error array, the row cap (10 000 rows); `read_report`: the first frame as a report run (tabular reports only, columns by label, the `T!T` detail rows) | three frames: the describe, then two query pages |
@@ -96,6 +99,7 @@ other.
 | `mashup_read` | pbix | `DataMashup::read`, `MashupMetadata::read`; what reads writes back the same bytes | `DataMashup` part |
 | `package_ranges` | pbix | `Package::open_deferring_if` on a file with every part left on disk, `large::read_data_model_streamed`, `storage::read_part` | ZIP bytes |
 | `model_files` | engine | a sample PBIX with one file of its backup replaced: `file.open`, `table.rows`, `dax.evaluate`, `model.storage_stats`, `model.validate` | two frames: the file's place, its bytes |
+| `dax_answers` | engine | `dax.evaluate` of a small model with blanks, odd numbers and an item within itself (`testsupport/asked_model.rs`), limit 1 s | the text of a query |
 | `session_texts` | engine | the command that reads each text a person brings: `visual.paste`, `shape_map.set_map`, `theme.import`, `translations.import`, `project.test`, `tmdl.apply`, `dax.apply_define`, `file.open` of a `model.bim`, `report.apply` | two frames: the command, the text |
 | `fhir_answers`, `opensearch_answers`, `oracle_answers`, `hive_replies` | fhir, opensearch, oracle, hive | the logic of these crates' smoke tests (`hive_replies`: up to four replies, the rows read against the input's own schema) | an answer |
 | `rdl_outline` | rdl | `outline` | `.rdl` file |
@@ -135,12 +139,13 @@ beside a fixed piece of work, which says how much slower the machine is just the
 | Crate | Targets | Inputs per run | Debug time (Windows) |
 |---|---|---|---|
 | opc | opc_package, opc_text | 30 000 + 50 000 | 0.5 s |
-| xpress9 | xpress9_decompress, xpress9_datamodel | 10 000 + 8 000 | 4 s |
+| xpress9 | xpress9_decompress, xpress9_datamodel, xpress9_blocks | 10 000 + 8 000 + 1 500 | 4 s (xpress9_blocks not among them; 3.3 s for the three on Linux) |
 | abf | abf_parse | 15 000 | 5.5 s |
 | sqlite | sqlite_database, sqlite_wal (smoke only: mutated `-wal` files applied to a SQLite-written WAL-mode database, 2026-12-14) | 15 000 + 4 000 | 2.6 s + under 1 s |
 | duckdb | duckdb_database | 15 000 | 10 to 25 s, by machine load (12 s with the 0.5 MB 128-bit BitPacking, 0.8 MB Chimp and Patas, 0.1 MB storage version 68, 0.2 MB Roaring and 0.3 MB ZSTD seeds, 2026-12-17; 28 s with the 0.4 MB nested-types seed the same day; 13 s with the 1 MB ALP and ALPRD seed alone, 2026-12-16) |
 | duckdb | duckdb_wal over nine databases and their logs (rows, ALTER TABLE, refused ALTERs, STRUCT field updates, two checkpoints DuckDB was stopped in, one with a `.wal.checkpoint`), then duckdb_wal_log for `wal.duckdb`, `walschema.duckdb` and `walstruct.duckdb` and duckdb_wal_checkpoint_cpheader (smoke only: one log alone mutated next to its database, since most of a framed input is the database; it found a planted unchecked index in 2,000 inputs where the framed run did not, 2026-12-17) | 3 000 + 4 × 3 000 | 27 to 34 s with other builds loading the machine (2026-12-17; 11 s with six pairs and two log runs); 129 s at 30 000 inputs each with six pairs |
 | vertipaq | 5 targets | 5 × 50 000 | 0.5 s |
+| vertipaq | waiting_columns | 150 | 6 s (Linux) |
 | metadata | metadata_sqlitedb, metadata_rows | 6 000 + 6 000 | 4.5 s |
 | tmsl | tmsl_read | 20 000 | 3 s |
 | tmdl | tmdl_read | 10 000 | 6–9 s |
@@ -184,7 +189,9 @@ beside a fixed piece of work, which says how much slower the machine is just the
 | dax | long_expressions (long inputs, once each) | — | not timed |
 | scripts, locale, tsbuild, auth | script_exchange, format_strings, visual_sources, auth_tokens | 30 000, 40 000, 1 500, 30 000 | not timed |
 | pbix | mashup_read, package_ranges | 20 000 + 1 500 | not timed |
+| engine | dax_answers | 3 000 | 1.7 s |
 | engine | model_files, session_texts | 600 + 1 500 | 21 s with import_readers and zip_extract (Linux, one test at a time) |
+| engine (unit tests: private readers) | kept_files, column_parts (smoke only: columns of texts and of moments cut into parts, each part giving every row a value with the same piece as its own; the program cuts columns of 131,072 values and more, too many for a fuzzer) | 4 000 + 300 | 1 s + 3 s (Linux) |
 | web | viewer_answers, long_event_streams (two long streams, once each) | 20 000 | 0.5 s (Linux) |
 | controller | kube_objects | 10 000 | 1 s (Linux) |
 
@@ -241,6 +248,42 @@ when it stops early; an endless chain of pages, a stalled server and a drip are 
 Still bounded by the deadline alone, with no count: PostgreSQL, MySQL and SQL Server messages read
 and discarded (notices, a second result set's rows, rows after an error), Db2 warning-only rows.
 
+## Hostile questions (the plan by blocks)
+
+The plan by blocks ([batch-evaluation.md](batch-evaluation.md)) answers every DAX question, those of a server's readers too. Its other random
+comparisons draw questions that somebody could write; these draw the others (2026-12-29, [G1088](gaps-open.md#g1088-hostile-questions-to-the-plan-by-blocks-what-is-left-2026-12-29)). Each is an answer or an error in words, within its
+limit. A hook writes down every panic, whichever thread it is on and whoever caught it: `Session::execute` makes an error of one, and a loop of the pool only says that it gave nothing.
+
+| Test (`crates/engine/src/`) | What it asks | In the gate |
+|---|---|---|
+| `preview_eval_batch_hostile_tests.rs`, `a_question_made_of_any_pieces_…` | questions of 30 families, their expressions replaced by those of others or by odd ones (tree by tree, so that most are still DAX), or their text broken, of models without rows, of one row, all blank, their keys twice, their numbers infinite, NaN or at the ends of their types, texts of odd characters, 10,000 members; with measures in a ring, items within themselves, relationships in rings; most with every loop cut anywhere (`bicraft_env::seams`), on 1, 2, 3 or 8 threads | 600 |
+| the same, `a_function_given_anything_…` | each function of the catalogue, its arguments of any type and size, in four places | 400 |
+| the same, `a_question_of_any_depth_or_width_…` | 36 shapes nested, or repeated: functions, variables, measures, columns, filters, rows, statements | 2, 40 and 400 (up to 30,000 with `BICRAFT_HOSTILE_CASES=100`) |
+| the same, `an_item_within_itself_…`, `a_blank_among_values_…` | the faults found | all |
+| `preview_eval_batch_lasting_tests.rs` | the same questions again and again under four limits of memory, some stopped anywhere: nothing stays reserved; four readers who leave at any moment while a model is edited and undone: each answer is that of its version; a file replaced or cut on the disk while questions read it | 312 a limit, 60 edits, 12 files |
+| `crates/engine/tests/fuzz_smoke.rs`, `dax_answers` | the text of 14 questions mutated byte by byte (`testsupport/asked_model.rs`); the `dax_answers` cargo-fuzz target asks the same | 3,000 |
+
+`BICRAFT_HOSTILE_CASES` and `BICRAFT_HOSTILE_SEED` ask more or others, `BICRAFT_HOSTILE_LIMIT` under a limit of memory, `BICRAFT_HOSTILE_SAID=1` counts the errors by their words. A question that ends the program
+is in the file `BICRAFT_HOSTILE_TRACE` names. `what_a_question_takes_is_what_it_reserved` (ignored: a tool) prints what the process takes for each question over a large table beside what the question reserved.
+
+Asked on 2026-12-29 (Linux, 4 cores, test build):
+
+| Family | Seeds | Questions | Answered | Not valid | Errors in words | Out of time | No room | Faults |
+|---|---|---|---|---|---|---|---|---|
+| made of any pieces | 21 (before the corrections) | 60,000 | 24,351 | 24,967 | 10,501 | 181 | 0 | 0 |
+| the same, under a limit of 300,000 bytes | 22 | ended in its third minute | | | | | | F22 |
+| the same, corrected | 22 | 60,000 | 22,015 | 25,166 | 9,637 | 184 | 2,998 | 0 |
+| the same, no limit | 31 | 40,020 | 16,052 | 16,791 | 7,057 | 120 | 0 | 0 |
+| the same, under a limit of 1,000,000 bytes | 51 | 6,000 | 2,372 | 2,452 | 1,017 | 34 | 125 | 0 |
+| functions given anything | 9000000 and on, 500001 and 500008 (1 and 8 threads) | 166,000 | 91,873 | 17,209 | 56,918 | 0 | 0 | 0 |
+| depth and width, sizes 1 to 1,000 and 3,000 to 30,000 | none | 360 | | | | | | F24, F25; 3 past their limit at 10,000 and 30,000 (G1088) |
+| texts mutated (`dax_answers`) | its own | 300,000 | not counted | | | | | 0 |
+
+A panic planted in a loop of `RANKX` was found, and its question made smaller, in the first 600. Over 15,600 questions a session, some refused and some stopped, nothing stays reserved for one; what the session keeps is
+the same from the 60th on under limits of 256 KB and 4 MB, and under 1 and 64 MB its results fill their share of the limit (an eighth) little by little, the oldest going first (90 KB at the start and 109 at the end under 1 MB).
+Read beside: every sort of the plan by blocks and what compares its rows, its divisions, `clamp`, `split_at` and `select_nth_unstable`, the allocations sized from data, and those of `crates/scan`. Not read: `preview_eval_*` outside the plan but for its sorts.
+
+
 ## Seeds
 
 Only our own committed material: the crates' fixtures (`crates/sqlite/tests/fixtures/*.db`,
@@ -254,6 +297,7 @@ from `$BICRAFT_TESTDATA` (client material) in `fuzz/corpus`.**
 
 `fuzz/corpus/<target>/` holds the seeds (9 MB, measured 2026-12-23). The corpus libFuzzer grows during a campaign goes to a
 separate directory outside the repo (see below), never into `fuzz/corpus`.
+`kept_files` has its seeds written by `cargo test -p bicraft-engine --lib kept_files`, with the same variables.
 Every target has some since that day (29 had none, and cargo-fuzz does not start without the folder), except
 `access_read`, whose seeds are the crate's own files: give it `crates/access/tests/data` instead.
 
@@ -277,6 +321,9 @@ cd fuzz   # from the repository root
 cargo +nightly fuzz build --target-dir ~/target/bicraft-fuzz        # every [[bin]] of fuzz/Cargo.toml
 cargo +nightly fuzz list
 ```
+
+The engine built so takes over 10 GB of memory in one compiler process (measured 2026-12-28: stopped by the system on a
+machine of 16 GB). There, `-s none` with `CARGO_PROFILE_RELEASE_OPT_LEVEL=1`, and nothing else built meanwhile.
 
 Run one target (the first corpus directory receives new inputs; the second is the read-only seed set):
 
@@ -372,6 +419,19 @@ report_image 12 000 000 (after F9; 211 s), arrow_read 8 000 000, format_strings 
 mashup_read 3 000 000 each, data_snapshot 1 500 000, bpa_rules 600 000, pdf_read 150 000, visual_sources 100 000, font_faces
 80 000, package_ranges 60 000, local_files 40 000, session_texts 30 000, model_files 12 000: no finding but F9.
 
+2026-12-28, Linux, 4 cores, nightly + cargo-fuzz 0.13.2, one hour a target from the seeds of `fuzz/corpus`, other builds beside. The three first
+under ASan, from a small package outside the repository that holds these crates alone; `kept_files` without it, at `opt-level=1`, in two processes.
+
+| Target | Executions | cov | Peak RSS | Crashes / timeouts / OOMs |
+|---|---:|---:|---:|---|
+| xpress9_blocks | 469 783 | 2 894 | 478 MB | 0 / 0 / 0 |
+| waiting_columns | 15 508 (4 a second: up to 40,000 rows a chunk) | 7 954 | 694 MB | 0 / 0 / 0 |
+| databricks_answers | 17 841 778 | 3 961 | 583 MB | 0 / 0 / 0; its corpus had no Arrow file before |
+| kept_files | 17 085 529 | 5 669 | 197 MB | 0 / 0 / 0; none took a second |
+
+The same day, on stable Rust: kept_files 6 000 000 inputs, column_parts 80 000, 20 000 files of aggregations damaged under a right CRC-32 and asked
+three questions each (5 304 were read), 100 000 drawn columns that wait to be numbered, 12 000 drawn questions over parts of columns: no finding.
+
 ## Findings
 
 | Id | Target | Kind | Reproducer | Location | Status |
@@ -394,6 +454,14 @@ mashup_read 3 000 000 each, data_snapshot 1 500 000, bpa_rules 600 000, pdf_read
 | F16 | (long inputs) web | quadratic time: the event stream of an embedded report searched again from its start at each chunk | `long_event_streams` (`apps/bicraft-web/tests/fuzz_smoke.rs`) | `apps/bicraft-web/src/protocol.rs`, `EventReader::push` | fixed (2026-12-23) |
 | F17 | (measured) bpa | quadratic time: rules that compare each object with every other, stopped by their step budget and so incomplete past 1,000 measures or so | `the_default_rules_finish_on_a_model_of_thousands_of_objects` (`crates/bpa/tests/fuzz_smoke.rs`) | `crates/bpa/src/pairs.rs`, `names.rs` | fixed (2026-12-23) |
 | F18 | package_ranges | allocation: a part left in the file, or a large stored one, was given the size its header declares, 4 GB for a few bytes | `a_part_is_given_the_room_its_compressed_bytes_can_fill`, `a_part_past_the_end_of_the_archive_is_refused` (`crates/opc/src/package.rs`) | `crates/opc/src/package.rs`, `read_parts`; `deferred.rs`, `most_bytes` | fixed (2026-12-23) |
+| F19 | (code reading) engine | allocation: the number of aggregations a kept file says it has made room for as many, 300 bytes for each byte of the file, before its CRC-32 was looked at: the program stopped | `a_count_that_lies_makes_no_room` (`crates/engine/src/preview_eval_aggs_disk.rs`) | `crates/engine/src/preview_eval_aggs_disk.rs`, `read_file` | fixed (2026-12-28) |
+| F20 | (code reading) engine | allocation: classes that no value has, in a kept aggregation whose CRC-32 is right; each question makes room for every one | `classes_no_value_has_are_refused` (same file) | the same | fixed (2026-12-28) |
+| F21 | (code reading) databricks | work past any bound: a decimal of four bytes written with up to 10,000 places | `decimals_of_too_many_places_are_not_read` (`crates/databricks/tests/fuzz_smoke.rs`) | `crates/databricks/src/arrow.rs`, `holds` | fixed (2026-12-28) |
+| F22 | hostile questions (seed 22 under a limit of memory; without one too) | the program ended: the stack overflowed, which no `catch_unwind` holds | `an_item_within_itself_ends_in_words` (`crates/engine/src/preview_eval_batch_hostile_tests.rs`), `frames_one_in_another_do_not_fill_the_stack` (`preview_eval_batch_run.rs`) | `crates/engine/src/preview_eval_batch_run.rs`, `Run::map`, `Drop for Frame` | fixed (2026-12-29) |
+| F23 | (code reading) engine | an order that is none: a blank equal to a zero, to an empty text and to FALSE, sorted among values of several types; a sort may panic | `a_blank_among_values_of_several_types_leaves_one_order` (same file) | `crates/engine/src/preview_eval_batch_cols.rs`, `ranked` | fixed (2026-12-29) |
+| F24 | hostile questions (depth) | the time limit passed: 8 to 12 s for 2, the translation of a question looked at no clock | `a_question_of_any_depth_or_width_is_answered_or_told_why_not` (same file) | `crates/engine/src/preview_eval_batch_plan.rs`, `within_bounds` | fixed (2026-12-29) |
+| F25 | hostile questions (width) dax | quadratic time: definitions of a query that name one another | `long_queries` (`crates/dax/tests/fuzz_smoke.rs`) | `crates/dax/src/query.rs`, `Aug::Indexed` | fixed (2026-12-29) |
+| F26 | (a test that failed) engine | a question served first was refused for a column while the others' memory was on its way back | `a_question_refused_among_others_is_answered_in_its_turn` (`crates/engine/src/memory_limit_tests.rs`) | `crates/engine/src/preview.rs`, `grow_in_turn` | fixed (2026-12-29) |
 
 **F1: TMDL writer emits a fence the reader cannot close.** The reader accepts an indented multi-line
 expression containing a line that is just ```` ``` ````. When the writer fences that expression (because it

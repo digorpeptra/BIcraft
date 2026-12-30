@@ -301,7 +301,10 @@ pub fn outline(app: &App, fonts: &FontBook) -> Outline {
             .collect();
         let mut d = Described {
             label: s.label,
-            alt: s.alt,
+            alt: match (s.alt, s.note) {
+                (Some(alt), Some(note)) => Some(format!("{alt}. {note}")),
+                (alt, note) => alt.or(note),
+            },
             text: v.and_then(text_of),
             single,
             ..Described::default()

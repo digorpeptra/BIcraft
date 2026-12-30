@@ -9,8 +9,8 @@
 
 use crate::canvas::{Anchor, Canvas, Rgb};
 use crate::charts::{
-    Bx, ICON_BAR, axis_title, blank_visual, cat_axis, draw_cat_axis, first_name_over, fit, grid_of, items,
-    nice_ticks, place_legend, side_legend, tick_fmt, tw, tx, value_scale, want_legend,
+    Bx, axis_title, cat_axis, draw_cat_axis, first_name_over, fit, grid_of, items, nice_ticks, place_legend,
+    side_legend, tick_fmt, tw, tx, value_scale, want_legend,
 };
 use crate::data::{Ctx, Dataset, Fmt, chart_data, fin, get};
 use crate::hits;
@@ -220,10 +220,10 @@ fn ribbon_path(x0: f32, a0: f32, b0: f32, x1: f32, a1: f32, b1: f32) -> Option<t
 }
 
 pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
-    let cd = chart_data(ds, ctx, Some(f), true, crate::charts::MAX_SCROLLED_CATEGORIES);
+    let cd = chart_data(ds, ctx, Some(f), crate::charts::MAX_SCROLLED_CATEGORIES);
     let (ser, n, m) = (&cd.series, cd.cats.len(), cd.series.len());
     if m == 0 || n == 0 {
-        return blank_visual(cv, ctx, b, ICON_BAR);
+        return crate::nothing::draw(cv, ctx, b, "ribbon", crate::nothing::Why::of(m));
     }
     let px = ctx.chart_px;
     let lpx = px * 0.92;
@@ -572,7 +572,7 @@ mod tests {
                             {"name": "Total", "role": "Y", "kind": "measure"}],
                 "rows": [["A", "x", 10.0], ["A", "y", 30.0], ["B", "x", 40.0], ["B", "y", 20.0]]}
         });
-        let ds = crate::data::dataset(&v, "ribbon", &ctx);
+        let ds = crate::data::dataset(&v, &ctx);
         let f = crate::data::vis_format(&v, "ribbon", &ctx);
         let (w, h) = (400.0, 300.0);
         let Some(mut cv) = Canvas::new(w, h, 1.0) else {
@@ -626,7 +626,7 @@ mod tests {
                 "rows": [["A", "x", 10.0], ["A", "y", 30.0], ["B", "x", 40.0], ["B", "y", 20.0]]}
         });
         ctx.ix.enter("p", &v, ctx.identity);
-        let ds = crate::data::dataset(&v, "ribbon", &ctx);
+        let ds = crate::data::dataset(&v, &ctx);
         let f = crate::data::vis_format(&v, "ribbon", &ctx);
         let (w, h) = (400.0, 300.0);
         let Some(mut cv) = Canvas::new(w, h, 1.0) else {

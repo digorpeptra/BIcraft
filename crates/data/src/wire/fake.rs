@@ -76,7 +76,7 @@ where
             // acknowledgement (40 ms on Linux) before its last one
             let _ = stream.set_nodelay(true);
             let (script, tls, seen) = (script.clone(), Arc::clone(&tls), Arc::clone(&s2));
-            std::thread::spawn(move || {
+            let _ = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
                 let _ = serve(stream, &script, tls, &seen);
             });
         }
@@ -102,7 +102,7 @@ pub fn drip_proxy(upstream_port: u16, after: usize, gap: Duration) -> io::Result
                 continue;
             };
             let counted = Arc::clone(&sent);
-            std::thread::spawn(move || {
+            let _ = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
                 let mut buf = [0u8; 16 << 10];
                 while let Ok(n @ 1..) = c_in.read(&mut buf) {
                     counted.fetch_add(n, Ordering::SeqCst);
@@ -113,7 +113,7 @@ pub fn drip_proxy(upstream_port: u16, after: usize, gap: Duration) -> io::Result
                 let _ = s_out.shutdown(Shutdown::Both);
             });
             let (mut s_in, mut c_out) = (server, client);
-            std::thread::spawn(move || {
+            let _ = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
                 let mut buf = [0u8; 16 << 10];
                 'copy: while let Ok(n @ 1..) = s_in.read(&mut buf) {
                     let Some(bytes) = buf.get(..n) else { break };

@@ -41,9 +41,18 @@ pub(crate) const PARAMS: &[&str] = &[
     "timeout_ms",
 ];
 
+/// The functions that read this computer's files under an allowed folder (`crates/data/src/m/lib/files.rs`).
+const FILE_FUNCTIONS: &[&str] = &["File.Contents", "Folder.Files", "Folder.Contents"];
+
 /// The connector families (`allow_connectors`) that `text` calls, itself or through the model's
 /// queries it reads, in the order of [`crate::refresh::CONNECTORS`].
 pub(crate) fn needed_connectors(s: &Session, text: &str) -> Vec<&'static str> {
+    needs(s, text).0
+}
+
+/// [`needed_connectors`], and whether `text` reads local files (`data_root`) in the same way.
+pub(crate) fn needs(s: &Session, text: &str) -> (Vec<&'static str>, bool) {
+    let mut files = false;
     let limits = Limits::default();
     let mut found: Vec<&'static str> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -56,6 +65,7 @@ pub(crate) fn needed_connectors(s: &Session, text: &str) -> Vec<&'static str> {
                 }
                 continue;
             }
+            files |= FILE_FUNCTIONS.contains(&r.name.as_str());
             if seen.len() >= MAX_FOLLOWED || seen.contains(&r.name) {
                 continue;
             }
@@ -69,11 +79,12 @@ pub(crate) fn needed_connectors(s: &Session, text: &str) -> Vec<&'static str> {
             }
         }
     }
-    crate::refresh::CONNECTORS
+    let connectors = crate::refresh::CONNECTORS
         .iter()
         .copied()
         .filter(|c| found.contains(c))
-        .collect()
+        .collect();
+    (connectors, files)
 }
 
 /// What a probe of the query needs: its name and text, the connectors, the folder and the

@@ -1,0 +1,1 @@
+DEFINE MEASURE S[a] = VAR m = MAX(S[Weight]) RETURN CALCULATE(COUNTROWS(S), S[Weight] < m) MEASURE S[b] = DIVIDE([a], [Units], ERROR("none")) EVALUATE SUMMARIZECOLUMNS(C[Month], "a", [a], "b", IFERROR([b], -1))

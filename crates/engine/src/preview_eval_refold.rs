@@ -21,10 +21,11 @@ use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
 
-use super::super::{Combos, MAX_EXPR_DEPTH, Scope, arg, calendar_ti::takes_calendar};
+use super::super::{Combos, MAX_EXPR_DEPTH, Scope, arg, calendar_ti::takes_calendar, once::inside};
 use super::cells::CellItem;
 use super::{
-    Acc, Agg, ColId, Engine, Entry, EntryKey, Env, FCtx, FKind, Fail, Lut, TabId, coarsen, rel_key, scan,
+    Acc, Agg, AggKey, ColId, Engine, Entry, EntryKey, Env, FCtx, FKind, Fail, Filter, Lut, TabId, coarsen,
+    rel_key, scan, state_of,
 };
 
 /// A kept scan is folded when it has at most one group per this many rows of the table, and the
@@ -34,13 +35,29 @@ const ROWS_PER_GROUP: usize = 2;
 /// Kept scans tried for one request.
 const MAX_TRIED: usize = 4;
 
+/// Filters made to keep the rows of several others that are known at once.
+const MAX_WIDER: usize = 8;
+
+/// Measures looked into for what a visual reads by date, at most.
+const MAX_MEASURES: usize = 64;
+
 /// A fine group's rows are not in the result.
 const DROPPED: usize = usize::MAX;
 
+/// The codes of a [`Lut`], made: for a loop over them.
+#[derive(Clone, Copy)]
+pub(super) struct Coded<'a>(Option<&'a [u32]>);
+
 impl Lut {
+    pub(super) fn coded(&self) -> Coded<'_> {
+        Coded(self.map.as_deref())
+    }
+}
+
+impl Coded<'_> {
     /// The grouping column's code of the rows whose code in [`Lut::col`] is `x`.
-    pub(super) fn code(&self, x: usize) -> Option<usize> {
-        match &self.map {
+    pub(super) fn code(self, x: usize) -> Option<usize> {
+        match self.0 {
             Some(m) => m.get(x).map(|c| *c as usize),
             None => Some(x),
         }
@@ -108,11 +125,12 @@ impl Engine<'_, '_> {
         fps: &[u64],
         keys: &[(ColId, Arc<Lut>)],
     ) -> Result<Option<Entry>, Fail> {
-        // (a kept total does not know the numbers made for rows)
-        if keys.iter().any(|(_, l)| l.numbers_rows()) {
+        // (a kept total does not know the numbers made for rows; those of the values of a column follow from these)
+        if keys.iter().any(|(_, l)| l.has_ids()) {
             return Ok(None);
         }
-        if let Some(e) = self.slice(agg, c, base, fps, keys)? {
+        let by_codes = keys.iter().all(|(_, l)| !l.numbers_rows());
+        if by_codes && let Some(e) = self.slice(agg, c, base, fps, keys)? {
             hit();
             return Ok(Some(e));
         }
@@ -121,9 +139,12 @@ impl Engine<'_, '_> {
             return Ok(None);
         };
         let size = |e: &Entry| e.cards.iter().fold(1usize, |a, k| a.saturating_mul((*k).max(1)));
+        // (and those under filters known to keep more: whether they keep all that is asked for is told code by code)
+        let mut known = fps.to_vec();
+        known.extend(store.wider.keys().filter(|fp| !fps.contains(fp)));
         let mut kept: Vec<(Vec<ColId>, Vec<u64>, Arc<Entry>)> = store
             .entries
-            .under((agg, c), &rels, fps)
+            .under((agg, c), &rels, &known)
             .filter(|(k, e)| {
                 e.by.is_none()
                     && k.wanted.iter().all(|w| *w == 0)
@@ -151,6 +172,107 @@ impl Engine<'_, '_> {
             }
         }
         Ok(None)
+    }
+
+    /// Notes that `f`, a filter on the values of one column, was made to keep the rows of several others: a scan under it may
+    /// answer what asks for fewer.
+    pub(in crate::preview::general) fn is_wider(&mut self, f: &Filter) -> Result<(), Fail> {
+        let fp = self.filter_fp(f)?;
+        let wider = &mut self.store_mut()?.wider;
+        if wider.len() >= MAX_WIDER {
+            wider.clear();
+        }
+        wider.insert(fp, f.clone());
+        Ok(())
+    }
+
+    /// Moves to `base` the filters of a column of `keys` under which the scan of `agg(c)` by the others and by `own`
+    /// is kept: another one, by that column too, would read the rows again.
+    pub(super) fn keep_as_filters(
+        &mut self,
+        (agg, c): (Agg, ColId),
+        fc: &FCtx,
+        own: &[ColId],
+        keys: &mut Vec<AggKey>,
+        base: &mut Vec<Filter>,
+    ) -> Result<(), Fail> {
+        let rels = rel_key(fc);
+        let mut at = 0usize;
+        while let Some((_, _, _, filters)) = keys.get(at) {
+            let mut fps = Vec::with_capacity(base.len().saturating_add(filters.len()));
+            for f in base.iter().chain(filters) {
+                fps.push(self.filter_fp(f)?);
+            }
+            let others = keys.iter().enumerate().filter(|(i, _)| *i != at);
+            let mut groups: Vec<ColId> = others.map(|(_, (g, ..))| *g).chain(own.iter().copied()).collect();
+            groups.sort_unstable();
+            let Some(store) = self.store.as_ref() else {
+                return Ok(());
+            };
+            let same = |k: &EntryKey| {
+                let mut kept = k.groups.clone();
+                kept.sort_unstable();
+                kept == groups && k.base.len() == fps.len() && k.wanted.iter().all(|w| *w == 0)
+            };
+            let mut kept = store.entries.under((state_of(agg, true, true), c), &rels, &fps);
+            if !groups.is_empty() && kept.any(|(k, _)| same(k)) {
+                let (_, _, _, filters) = keys.remove(at);
+                base.extend(filters);
+            } else {
+                at = at.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a scan of `agg(c)` under just the filters of `fc` is kept, by a column through which the table
+    /// reaches one of `axes`: by day, when a sum by month is asked for.
+    pub(super) fn kept_finer(
+        &mut self,
+        (agg, c): (Agg, ColId),
+        fc: &FCtx,
+        axes: &[ColId],
+    ) -> Result<bool, Fail> {
+        let t = self.col_table(c)?;
+        let reach = self.reach(fc, t)?;
+        let mut fps = Vec::new();
+        for f in &fc.filters {
+            if reach.get(f.table).copied().unwrap_or(true) {
+                fps.push(self.filter_fp(f)?);
+            }
+        }
+        let (rels, held) = (rel_key(fc), fps.len());
+        let Some(store) = self.store.as_ref() else {
+            return Ok(false);
+        };
+        let kept: Vec<Vec<ColId>> = store
+            .entries
+            .under((state_of(agg, true, true), c), &rels, &fps)
+            .filter(|(k, e)| k.base.len() == held && e.by.is_none() && !k.groups.is_empty())
+            .map(|(k, _)| k.groups.clone())
+            .take(MAX_TRIED)
+            .collect();
+        let read = |eng: &mut Self, of: &[ColId]| -> Result<Vec<ColId>, Fail> {
+            let mut read = Vec::with_capacity(of.len());
+            for g in of {
+                if reach.get(eng.col_table(*g)?).copied().unwrap_or(true) {
+                    // (one no row of the table tells: read by nothing kept)
+                    read.push(eng.group_lut(fc, t, *g)?.map_or(ColId::MAX, |l| l.col));
+                }
+            }
+            Ok(read)
+        };
+        if kept.is_empty() {
+            return Ok(false);
+        }
+        let asked = read(self, axes)?;
+        for groups in kept {
+            let finer = read(self, &groups)?;
+            if asked.iter().all(|c| finer.contains(c)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The entry of `agg(c)` under `base` grouped by `keys`, cut from a kept one that groups by one column
@@ -285,16 +407,44 @@ impl Engine<'_, '_> {
             if held.contains(fp) {
                 continue;
             }
+            // (rows of the calendar are its days)
+            let of_rows = match &f.kind {
+                FKind::Rows(m) if f.table != t => self.key_of_rows(f, m)?,
+                _ => None,
+            };
+            let (g, kind) = match (&f.kind, f.cols.as_slice(), of_rows) {
+                (FKind::Code(_) | FKind::Codes(_), [g], _) => (*g, f.kind.clone()),
+                (_, _, Some((g, set))) => {
+                    let mut allowed = vec![false; self.col(g)?.values.len()];
+                    for code in set {
+                        if let Some(a) = allowed.get_mut(code as usize) {
+                            *a = true;
+                        }
+                    }
+                    (g, FKind::Codes(Arc::new(allowed)))
+                }
+                _ => return Ok(None),
+            };
+            match self.group_lut(base, t, g)? {
+                Some(l) => left.push((l, kind)),
+                None => return Ok(None),
+            }
+        }
+        // those that the kept scan alone has: each must keep every row that is asked for
+        let mut wider: Vec<(Arc<Lut>, FKind)> = Vec::new();
+        for fp in held.iter().filter(|fp| !fps.contains(fp)) {
+            let of = self.store.as_ref().and_then(|s| s.wider.get(fp)).cloned();
+            let Some(f) = of else { return Ok(None) };
             let (FKind::Code(_) | FKind::Codes(_), [g]) = (&f.kind, f.cols.as_slice()) else {
                 return Ok(None);
             };
             match self.group_lut(base, t, *g)? {
-                Some(l) => left.push((l, f.kind.clone())),
+                Some(l) => wider.push((l, f.kind.clone())),
                 None => return Ok(None),
             }
         }
         let reads = |l: &Lut| luts.iter().any(|f| f.col == l.col);
-        if !keys.iter().all(|(_, l)| reads(l)) || !left.iter().all(|(l, _)| reads(l)) {
+        if !keys.iter().all(|(_, l)| reads(l)) || !left.iter().chain(&wider).all(|(l, _)| reads(l)) {
             return Ok(None);
         }
         let allows = |k: &FKind, code: usize| match k {
@@ -325,26 +475,45 @@ impl Engine<'_, '_> {
             // (fewer groups than codes, the countries of the customers: each has its place, nothing to sort)
             let mut placed: Vec<Option<usize>> = vec![None; if fine_n <= codes { fine_n } else { 0 }];
             let mut add: Vec<(usize, usize)> = Vec::with_capacity(if placed.is_empty() { codes } else { 0 });
+            // (each table's codes taken out of it once, not for every code)
+            let own = |k: &Lut| k.col == l.col;
+            let fine_of = luts.iter().zip(&places).filter(|(f, _)| own(f));
+            let fine_of: Vec<_> = fine_of.map(|(f, place)| (f.coded(), *place)).collect();
+            let keys_of = keys.iter().zip(&strides).filter(|((_, k), _)| own(k));
+            let keys_of: Vec<_> = keys_of.map(|((_, k), stride)| (k.coded(), *stride)).collect();
+            let left_of = left.iter().filter(|(f, _)| own(f));
+            let left_of: Vec<_> = left_of.map(|(f, kind)| (f.coded(), kind)).collect();
+            let wider_of = wider.iter().filter(|(f, _)| own(f));
+            let wider_of: Vec<_> = wider_of.map(|(f, kind)| (f.coded(), kind)).collect();
             for x in 0..codes {
                 let (mut from, mut to) = (0usize, 0usize);
-                for (f, place) in luts.iter().zip(&places).filter(|(f, _)| f.col == l.col) {
+                for (f, place) in &fine_of {
                     let Some(code) = f.code(x) else {
                         return Ok(None);
                     };
                     from = from.saturating_add(code.saturating_mul(*place));
                 }
-                for ((_, k), stride) in keys.iter().zip(&strides).filter(|((_, k), _)| k.col == l.col) {
+                for (k, stride) in &keys_of {
                     let Some(code) = k.code(x) else {
                         return Ok(None);
                     };
                     to = to.saturating_add(code.saturating_mul(*stride));
                 }
-                for (f, kind) in left.iter().filter(|(f, _)| f.col == l.col) {
+                for (f, kind) in &left_of {
                     let Some(code) = f.code(x) else {
                         return Ok(None);
                     };
                     if !allows(kind, code) {
                         to = DROPPED;
+                    }
+                }
+                for (f, kind) in &wider_of {
+                    let Some(code) = f.code(x) else {
+                        return Ok(None);
+                    };
+                    // (rows asked for that the kept scan did not read)
+                    if to != DROPPED && !allows(kind, code) {
+                        return Ok(None);
                     }
                 }
                 match placed.get_mut(from) {
@@ -399,6 +568,7 @@ impl Engine<'_, '_> {
         groups: &[ColId],
         combos: &Combos,
     ) -> Result<(), Fail> {
+        self.one_filter = false;
         // (over DirectQuery tables a second evaluation may be a second statement)
         if self.store.is_none() || self.reads_a_source() {
             return Ok(());
@@ -406,19 +576,25 @@ impl Engine<'_, '_> {
         let mut reads = Reads::default();
         for item in items {
             match item {
-                CellItem::Expr(e) => self.reads_of(e, &mut reads, 0),
+                CellItem::Expr(e) => self.reads_of(e, &[], &mut reads, 0),
                 CellItem::Measure(def) => {
                     if let Some(e) = &def.expr {
-                        self.reads_of(e, &mut reads, 0);
+                        self.reads_of(e, &[], &mut reads, 0);
                     }
                 }
                 CellItem::Agg(agg, c) => {
-                    reads.plain.insert((agg, c));
+                    reads.plain.push(((agg, c), Vec::new()));
                 }
             }
         }
-        reads.shifted.retain(|(a, _)| reads.plain.contains(a));
-        let Some(cell) = combos.get(0).filter(|_| !reads.shifted.is_empty()) else {
+        self.one_filter = reads.one_filter();
+        let Reads {
+            plain, mut shifted, ..
+        } = reads;
+        shifted.retain(|(a, _)| plain.iter().any(|b| same_read(a, b)));
+        // (a scan of every day, where there is one, holds the days up to one of the slicer's too)
+        shifted.sort_by_key(|(_, e)| self.to_date(e));
+        let Some(cell) = combos.get(0).filter(|_| !shifted.is_empty()) else {
             return Ok(());
         };
         let mut fc = base.child();
@@ -435,9 +611,13 @@ impl Engine<'_, '_> {
         };
         // (its work is not counted: the cells count their own)
         let (work, refused) = (self.work, self.mem.refused);
-        for (a, e) in &reads.shifted {
+        for ((a, under), e) in &shifted {
+            let around = match self.under_constants(base, under) {
+                Some(fc) => fc,
+                None => continue,
+            };
             // (its path asks for the same scan again, and finds it)
-            if !matches!(self.read_period_first(*a, e, base, groups), Ok(true)) {
+            if !matches!(self.read_period_first(*a, e, &around, groups), Ok(true)) && under.is_empty() {
                 let _ = self.scalar(e, &s);
             }
         }
@@ -446,33 +626,148 @@ impl Engine<'_, '_> {
         Ok(())
     }
 
-    /// Adds to `reads` the aggregations `e` reads, through its measures.
-    fn reads_of(&mut self, e: &Expr, reads: &mut Reads, depth: usize) {
+    /// The items of a visual to compute before the others, in their turn, for what their scans give these:
+    ///
+    /// - those that go over the members of a column (`AVERAGEX(VALUES(Sales[Customer]), [Amount])`) and read an
+    ///   aggregation that another shows as it is: that one is added up from the scan by member;
+    /// - the sum or the average of a column without a blank, where another counts the rows of its table: a sum
+    ///   counts what it adds ([`Engine::counted_by_sums`]).
+    pub(in crate::preview::general) fn items_first(&mut self, items: &[Option<CellItem<'_>>]) -> Vec<usize> {
+        if self.store.is_none() || self.reads_a_source() || items.iter().flatten().count() < 2 {
+            return Vec::new();
+        }
+        let mut goes = Vec::with_capacity(items.len());
+        let mut shown: Vec<(usize, Vec<Read>)> = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let Some(item) = *item else {
+                continue;
+            };
+            let mut reads = Reads::default();
+            match item {
+                CellItem::Expr(e) => self.reads_of(e, &[], &mut reads, 0),
+                CellItem::Measure(def) => {
+                    if let Some(e) = &def.expr {
+                        self.reads_of(e, &[], &mut reads, 0);
+                    }
+                }
+                CellItem::Agg(agg, c) => reads.plain.push(((agg, c), Vec::new())),
+            }
+            match self.iterates_values(item, &mut HashSet::new(), 0) {
+                true => goes.push((i, reads.plain)),
+                false => shown.push((i, reads.plain)),
+            }
+        }
+        // the sums that count rows, for those that go over members too: they may count them first
+        let mut first: Vec<usize> = Vec::new();
+        let counts: Vec<Read> = shown
+            .iter()
+            .chain(&goes)
+            .flat_map(|(_, reads)| reads)
+            .filter(|((agg, _), _)| *agg == Agg::CountRows)
+            .cloned()
+            .collect();
+        for (i, reads) in &shown {
+            for ((agg, c), under) in reads {
+                let sums = matches!(agg, Agg::Sum | Agg::Avg);
+                // (a column that cannot be read says so in its turn)
+                if sums && self.counts_rows(*c, under, &counts).unwrap_or(false) {
+                    first.push(*i);
+                    break;
+                }
+            }
+        }
+        goes.retain(|(_, reads)| {
+            let mut others = shown.iter().flat_map(|(_, reads)| reads);
+            others.any(|a| reads.iter().any(|b| same_read(a, b)))
+        });
+        first.extend(goes.into_iter().map(|(i, _)| i));
+        first
+    }
+
+    /// Whether one of `counts` counts the rows of the table of `c`, a column without a blank, under `under`.
+    fn counts_rows(&mut self, c: ColId, under: &[Vec<Expr>], counts: &[Read]) -> Result<bool, Fail> {
+        let t = self.col_table(c)?;
+        for ((_, of), other) in counts {
+            if self.col_table(*of)? == t && same_filters(under, other) {
+                return Ok(self.col(c)?.codes.known_blank() == Some(false));
+            }
+        }
+        Ok(false)
+    }
+
+    /// `base` under the filters `under` of one `CALCULATE` after another, the same in every cell.
+    fn under_constants(&mut self, base: &FCtx, under: &[Vec<Expr>]) -> Option<FCtx> {
+        let env = Env::new();
+        let mut fc = base.child();
+        for filters in under {
+            let filters: Vec<&Expr> = filters.iter().collect();
+            let s = Scope {
+                fc: &fc,
+                rc: &[],
+                env: &env,
+                depth: 0,
+                mdepth: 0,
+            };
+            fc = self.calc_ctx_with(&filters, Vec::new(), &s).ok()?;
+        }
+        Some(fc)
+    }
+
+    /// Adds to `reads` the aggregations `e` reads, through its measures, `under` the filters around it.
+    fn reads_of(&mut self, e: &Expr, under: &[Vec<Expr>], reads: &mut Reads, depth: usize) {
         if depth > MAX_EXPR_DEPTH {
             return;
         }
         if let Some(a) = self.direct_agg(e, &Env::new(), 0) {
-            reads.plain.insert(a);
+            reads.plain.push((a, under.to_vec()));
             return;
         }
         let d = depth.saturating_add(1);
         match e {
             Expr::Call { name, args, .. } => {
-                let shifts = match name.to_ascii_uppercase().as_str() {
+                let up = name.to_ascii_uppercase();
+                let calculates = up == "CALCULATE";
+                let shifts = match up.as_str() {
                     "TOTALYTD" | "TOTALQTD" | "TOTALMTD" => true,
                     "CALCULATE" => args.iter().skip(1).flatten().any(|a| {
                         matches!(a, Expr::Call { name, .. } if takes_calendar(&name.to_ascii_uppercase()))
+                            || self.compared_axis(a).is_some()
                     }),
                     _ => false,
                 };
-                if shifts && let Some(a) = arg(args, 0).and_then(|x| self.direct_agg(x, &Env::new(), 0)) {
-                    if !reads.shifted.iter().any(|(b, _)| *b == a) {
-                        reads.shifted.push((a, e.clone()));
+                if shifts && let Some(x) = arg(args, 0) {
+                    // (one aggregation, or those of `SUM(…) / 1000`)
+                    let mut inside = Reads::default();
+                    self.reads_of(x, under, &mut inside, d);
+                    // (one to date and one of other days, which are read otherwise under a slicer)
+                    let within = |e: &Expr| self.to_date(e);
+                    let own = inside.plain.into_iter();
+                    for a in own.chain(inside.shifted.into_iter().map(|(a, _)| a)) {
+                        let known = |(b, x): &(Read, Expr)| same_read(b, &a) && within(x) == within(e);
+                        if !reads.shifted.iter().any(known) {
+                            reads.shifted.push((a, e.clone()));
+                        }
+                    }
+                    return;
+                }
+                if calculates {
+                    // under filters that differ from cell to cell, these are other scans
+                    let filters: Vec<Expr> = args.iter().skip(1).flatten().cloned().collect();
+                    if let Some(x) = arg(args, 0)
+                        && filters.iter().all(|f| self.constant_filter(f, 0))
+                    {
+                        let mut under = under.to_vec();
+                        if !filters.is_empty() {
+                            under.push(filters);
+                        }
+                        self.reads_of(x, &under, reads, d);
+                    } else {
+                        reads.others = true;
                     }
                     return;
                 }
                 for a in args.iter().flatten() {
-                    self.reads_of(a, reads, d);
+                    self.reads_of(a, under, reads, d);
                 }
             }
             Expr::Column {
@@ -481,31 +776,56 @@ impl Engine<'_, '_> {
                 variation: None,
                 ..
             } => {
-                let body = self
-                    .measure_def(table.as_deref(), name)
-                    .filter(|def| reads.seen.insert(def.name.to_lowercase()))
-                    .and_then(|def| def.expr.clone());
+                let Some(def) = self.measure_def(table.as_deref(), name) else {
+                    return;
+                };
+                let met = (def.name.to_lowercase(), under.to_vec());
+                if reads.seen.contains(&met) || reads.seen.len() >= MAX_MEASURES {
+                    return;
+                }
+                reads.seen.push(met);
+                let body = def.expr.clone();
                 if let Some(body) = body {
-                    self.reads_of(&body, reads, d);
+                    self.reads_of(&body, under, reads, d);
                 }
             }
-            Expr::Unary { operand, .. } => self.reads_of(operand, reads, d),
+            Expr::Unary { operand, .. } => self.reads_of(operand, under, reads, d),
             Expr::Binary { lhs, rhs, .. } => {
-                self.reads_of(lhs, reads, d);
-                self.reads_of(rhs, reads, d);
+                self.reads_of(lhs, under, reads, d);
+                self.reads_of(rhs, under, reads, d);
             }
             Expr::Chain { operands, .. } => {
                 for x in operands {
-                    self.reads_of(x, reads, d);
+                    self.reads_of(x, under, reads, d);
                 }
             }
             Expr::Var { bindings, body, .. } => {
                 for b in bindings {
-                    self.reads_of(&b.value, reads, d);
+                    self.reads_of(&b.value, under, reads, d);
                 }
-                self.reads_of(body, reads, d);
+                self.reads_of(body, under, reads, d);
             }
             _ => {}
+        }
+    }
+
+    /// Whether `e`, a filter argument, is a condition on columns written with constants alone.
+    fn constant_filter(&mut self, e: &Expr, depth: usize) -> bool {
+        let d = depth.saturating_add(1);
+        if d > MAX_EXPR_DEPTH {
+            return false;
+        }
+        match e {
+            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => true,
+            Expr::Column { table, name, .. } => {
+                table.is_some() && self.measure_def(table.as_deref(), name).is_none()
+            }
+            Expr::Name { .. } | Expr::Var { .. } => false,
+            Expr::Call { name, args, .. } if !name.eq_ignore_ascii_case("ISBLANK") => {
+                super::pure_function(&name.to_ascii_uppercase(), args.len())
+                    && args.iter().flatten().all(|a| self.constant_filter(a, d))
+            }
+            _ => inside(e).into_iter().all(|x| self.constant_filter(x, d)),
         }
     }
 }
@@ -514,11 +834,104 @@ impl Engine<'_, '_> {
 #[derive(Default)]
 struct Reads {
     /// In the cell's own filters.
-    plain: HashSet<(Agg, ColId)>,
+    plain: Vec<Read>,
     /// Shifted in time, each with the first expression that does it.
-    shifted: Vec<((Agg, ColId), Expr)>,
-    /// The measures looked into.
-    seen: HashSet<String>,
+    shifted: Vec<(Read, Expr)>,
+    /// The measures looked into, each under the filters around it.
+    seen: Vec<(String, Vec<Vec<Expr>>)>,
+    /// Some are under filters that are not written with constants.
+    others: bool,
+}
+
+impl Reads {
+    /// Whether each column is read under the same filters by all of them.
+    fn one_filter(&self) -> bool {
+        let all = || self.plain.iter().chain(self.shifted.iter().map(|(a, _)| a));
+        let same = |((_, c), under): &Read| {
+            all()
+                .find(|((_, other), _)| other == c)
+                .is_none_or(|(_, first)| same_filters(first, under))
+        };
+        !self.others && all().all(same)
+    }
+}
+
+/// An aggregation, and the filters of each `CALCULATE` around it, the same in every cell.
+type Read = ((Agg, ColId), Vec<Vec<Expr>>);
+
+/// Whether `a` and `b` read the same, wherever they are written.
+fn same_read(a: &Read, b: &Read) -> bool {
+    a.0 == b.0 && same_filters(&a.1, &b.1)
+}
+
+fn same_filters(a: &[Vec<Expr>], b: &[Vec<Expr>]) -> bool {
+    let each = |(a, b): (&Vec<Expr>, &Vec<Expr>)| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_written(a, b, 0))
+    };
+    a.len() == b.len() && a.iter().zip(b).all(each)
+}
+
+/// Whether two conditions written with constants ([`Engine::constant_filter`]) are written the same, their places in
+/// the text aside; `false` may also say that it was not looked at.
+fn same_written(a: &Expr, b: &Expr, depth: usize) -> bool {
+    let d = depth.saturating_add(1);
+    if d > MAX_EXPR_DEPTH {
+        return false;
+    }
+    match (a, b) {
+        (Expr::Number { text: a, .. }, Expr::Number { text: b, .. })
+        | (Expr::Str { value: a, .. }, Expr::Str { value: b, .. })
+        | (Expr::Date { text: a, .. }, Expr::Date { text: b, .. }) => a == b,
+        (Expr::Bool { value: a, .. }, Expr::Bool { value: b, .. }) => a == b,
+        (
+            Expr::Column {
+                table: t,
+                name: a,
+                variation: None,
+                ..
+            },
+            Expr::Column {
+                table: u,
+                name: b,
+                variation: None,
+                ..
+            },
+        ) => t == u && a == b,
+        (Expr::Call { name: f, args: a, .. }, Expr::Call { name: g, args: b, .. }) => {
+            let same = |(a, b): (&Option<Expr>, &Option<Expr>)| match (a, b) {
+                (Some(a), Some(b)) => same_written(a, b, d),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            f.eq_ignore_ascii_case(g) && a.len() == b.len() && a.iter().zip(b).all(same)
+        }
+        (
+            Expr::Unary {
+                op: o, operand: a, ..
+            },
+            Expr::Unary {
+                op: p, operand: b, ..
+            },
+        ) => o == p && same_written(a, b, d),
+        (
+            Expr::Binary {
+                op: o,
+                lhs: a,
+                rhs: x,
+                ..
+            },
+            Expr::Binary {
+                op: p,
+                lhs: b,
+                rhs: y,
+                ..
+            },
+        ) => o == p && same_written(a, b, d) && same_written(x, y, d),
+        (Expr::TableCtor { rows: a, .. }, Expr::TableCtor { rows: b, .. })
+        | (Expr::Tuple { items: a, .. }, Expr::Tuple { items: b, .. }) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_written(a, b, d))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

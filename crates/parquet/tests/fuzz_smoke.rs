@@ -187,7 +187,7 @@ fn mutated_files_never_panic() {
                 let values = groups(input, &caps, |r, i, n, b| r.read_group(i, n, b));
                 let typed = groups(input, &caps, |r, i, n, b| r.read_group_typed(i, n, b));
                 let whole = |r: &mut Reader<&[u8]>, i, n, b: &mut Budget| {
-                    r.tag_texts(|text| text.len() as u32);
+                    r.mark_texts(|text| u8::from(text.is_empty()), cut.is_multiple_of(2));
                     pieces(r, input, (i, &[0, n]), true, b)
                 };
                 let codes = groups(input, &caps, whole).map(|groups| {
@@ -206,7 +206,7 @@ fn mutated_files_never_panic() {
                     cuts.sort_unstable();
                     let coded = xorshift(&mut state).is_multiple_of(2);
                     if xorshift(&mut state).is_multiple_of(2) {
-                        r.tag_texts(|text| text.len() as u32);
+                        r.mark_texts(|text| u8::from(text.is_empty()), cut.is_multiple_of(2));
                     }
                     pieces(r, input, (i, &cuts), coded, b)
                 });

@@ -19,11 +19,11 @@ const TOO_LARGE: &str = "the result of a Currency operation is too large or too 
 const BY_ZERO: &str = "division by zero";
 const CHART: &str = "clusteredColumnChart";
 
-fn run(s: &mut Session, id: &str, p: Value) -> Value {
+pub(super) fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
 }
 
-fn session(columns: &[(&str, &str)]) -> Session {
+pub(super) fn session(columns: &[(&str, &str)]) -> Session {
     let mut s = Session::new();
     run(&mut s, "model.new", json!({"name": "Errors"}));
     run(
@@ -43,7 +43,7 @@ fn session(columns: &[(&str, &str)]) -> Session {
 
 /// A report whose page `Main` holds a visual of type `kind` of `T[G]` and each measure `M0`, `M1`…:
 /// a table shows its total, a chart no other cell than its rows'.
-fn visuals(s: &mut Session, kind: &str, measures: &[String]) -> Vec<Value> {
+pub(super) fn visuals(s: &mut Session, kind: &str, measures: &[String]) -> Vec<Value> {
     for (i, m) in measures.iter().enumerate() {
         run(
             s,
@@ -69,7 +69,7 @@ fn visuals(s: &mut Session, kind: &str, measures: &[String]) -> Vec<Value> {
         .collect()
 }
 
-fn inject(s: &Session, columns: Vec<(&str, Vec<CellValue>)>) {
+pub(super) fn inject(s: &Session, columns: Vec<(&str, Vec<CellValue>)>) {
     let rows = columns.first().map_or(0, |c| c.1.len());
     let columns = columns
         .into_iter()
@@ -78,8 +78,19 @@ fn inject(s: &Session, columns: Vec<(&str, Vec<CellValue>)>) {
     super::super::inject_table(s, "T", rows, columns);
 }
 
+/// The table `T` of a seed.
+pub(super) fn seeded(seed: u64) -> Session {
+    let mut r = Rng(seed);
+    let s = session(COLUMNS);
+    for _ in 0..12 {
+        measure(&mut r);
+    }
+    inject(&s, rows(&mut r).0);
+    s
+}
+
 /// The data of a visual, by the row-by-row evaluator where it can (`by_row`).
-fn shown(s: &mut Session, visual: &Value, by_row: bool) -> Value {
+pub(super) fn shown(s: &mut Session, visual: &Value, by_row: bool) -> Value {
     run(s, "dax.clear_cache", json!({}));
     super::super::set_row_by_row_first(by_row);
     let p = json!({"page": "Main", "visual": visual, "limit": 1000});
@@ -94,9 +105,9 @@ fn shown(s: &mut Session, visual: &Value, by_row: bool) -> Value {
 fn a_visual_shows_the_error_dax_gives() {
     let mut s = session(&[("G", "int64"), ("Qty", "int64"), ("Amount", "decimal")]);
     let measures = [
-        ("SUMX(T, T[Qty] * T[Amount])", TOO_LARGE, "too_large"),
-        ("COUNTX(T, T[Qty] * T[Amount])", TOO_LARGE, "too_large"),
-        ("SUM(T[Amount]) * 2000", TOO_LARGE, "too_large"),
+        ("SUMX(T, T[Qty] * T[Amount] * 1E30)", TOO_LARGE, "too_large"),
+        ("COUNTX(T, T[Qty] * T[Amount] * 1E30)", TOO_LARGE, "too_large"),
+        ("SUM(T[Amount]) * 1E30", TOO_LARGE, "too_large"),
         ("SUM(T[Amount]) / 0", BY_ZERO, "by_zero"),
     ];
     let of = visuals(&mut s, CHART, &measures.map(|m| m.0.to_string()));
@@ -132,6 +143,57 @@ fn a_visual_shows_the_error_dax_gives() {
     }
 }
 
+/// Two Currency columns multiplied are a decimal number, past what a Currency holds too; a whole number or a
+/// decimal one times a Currency is a Currency, whose total may pass what one holds though each row fits: it is the exact
+/// amount, and the visual says so (docs/formats/dax-functions.md, "Past the largest amount"; G820).
+#[test]
+fn a_product_past_a_currency_is_its_exact_total() {
+    let mut s = session(&[("G", "int64"), ("W", "int64"), ("C", "decimal"), ("R", "double")]);
+    let cases: [(&str, Result<f64, &str>); 11] = [
+        ("SUMX(T, T[C] * T[C])", Ok(4e24)),
+        ("SUMX(T, T[C] * T[C] * T[W])", Ok(2e27)),
+        ("AVERAGEX(T, T[C] * T[C])", Ok(1e24)),
+        ("PRODUCTX(T, T[C])", Ok(1e48)),
+        ("SUMX(T, CONVERT(T[C], DOUBLE) * T[W])", Ok(2e15)),
+        ("SUMX(T, T[C] / T[C])", Ok(4.0)),
+        ("SUM(T[C]) * SUM(T[C])", Ok(1.6e25)),
+        ("SUMX(T, T[W] * T[C])", Ok(2e15)),
+        ("SUMX(T, T[R] * T[C])", Ok(2.002e15)),
+        ("SUMX(T, T[W] * CURRENCY(T[C]) * 1E30)", Err(TOO_LARGE)),
+        // (the average fits where the total does not)
+        ("AVERAGEX(T, T[W] * T[C])", Ok(5e14)),
+    ];
+    let of = visuals(&mut s, CHART, &cases.map(|c| c.0.to_string()));
+    // a row of T[W] * T[C] is 5 * 10^14, a Currency; four of them are past one
+    inject(
+        &s,
+        vec![
+            ("G", vec![CellValue::Int(1); 4]),
+            ("W", vec![CellValue::Int(500); 4]),
+            ("C", vec![CellValue::Decimal(10_000_000_000_000_000); 4]),
+            ("R", vec![CellValue::Real(500.5); 4]),
+        ],
+    );
+    for (i, ((dax, want), v)) in cases.iter().zip(&of).enumerate() {
+        let want: Answer = match want {
+            Ok(x) => Ok(vec![(1, Some(*x))]),
+            Err(e) => Err(e.to_string()),
+        };
+        let q = format!("EVALUATE SUMMARIZECOLUMNS(T[G], \"v\", [M{i}])");
+        for storage in [false, true] {
+            let got = answer(&mut s, &q, storage);
+            assert!(
+                agree(&want, &got, true),
+                "{dax}, storage engine {storage}: {got:?}"
+            );
+        }
+        for by_row in [false, true] {
+            let got = seen(&shown(&mut s, v, by_row)).unwrap();
+            assert!(agree(&want, &got, true), "{dax}, row by row {by_row}: {got:?}");
+        }
+    }
+}
+
 /// An error in a branch not taken, or in the rows a filter leaves out, is none.
 #[test]
 fn an_error_nothing_reads_is_not_shown() {
@@ -142,7 +204,7 @@ fn an_error_nothing_reads_is_not_shown() {
         &[
             "IF(COUNT(T[C]) > 5, SUMX(T, T[C] * 2000), 7)".into(),
             "IF(SUM(T[C]) = 0, 1, SUM(T[C]) / SUM(T[C]))".into(),
-            "IFERROR(SUM(T[C]) * 2000, -1)".into(),
+            "IFERROR(SUM(T[C]) * 1E30, -1)".into(),
         ],
     );
     let most = CellValue::Decimal(i64::MAX);
@@ -168,42 +230,75 @@ fn an_error_nothing_reads_is_not_shown() {
     }
 }
 
+/// A table and a matrix of `T[G]` and the measure `dax`, each group an amount of nearly the largest.
+fn totalled(dax: &str) -> (Session, [Value; 2]) {
+    let mut s = session(&[("G", "int64"), ("C", "decimal")]);
+    let table = visuals(&mut s, "tableEx", &[dax.to_string()]).remove(0);
+    let matrix = json!({"page": "Main", "visual_type": "pivotTable", "x": 0, "y": 0, "width": 300,
+        "height": 200, "fields": [{"role": "Rows", "field": "T[G]"}, {"role": "Values", "field": "[M0]"}]});
+    let matrix = run(&mut s, "visual.add", matrix)["visual"].clone();
+    (s, [table, matrix])
+}
+
+fn two_groups(s: &Session) {
+    inject(
+        s,
+        vec![
+            ("G", vec![CellValue::Int(1), CellValue::Int(2)]),
+            ("C", vec![CellValue::Decimal(i64::MAX - 5); 2]),
+        ],
+    );
+}
+
+fn without_totals(s: &mut Session, visuals: &[Value; 2]) {
+    for (v, (object, property)) in visuals
+        .iter()
+        .zip([("total", "totals"), ("subTotals", "rowSubtotals")])
+    {
+        let set = json!({"page": "Main", "visual": v,
+            "objects": [{"object": object, "property": property, "value": false}]});
+        run(s, "visual.format", set);
+    }
+    two_groups(s);
+}
+
 /// A total DAX gives an error for is the error of the visual that shows it, not the rows' sum.
 #[test]
 fn a_total_in_error_is_not_the_sum_of_the_rows() {
-    let mut s = session(&[("G", "int64"), ("C", "decimal")]);
-    let v = visuals(&mut s, "tableEx", &["SUM(T[C])".into()]).remove(0);
-    let matrix = json!({"page": "Main", "visual_type": "pivotTable", "x": 0, "y": 0, "width": 300,
-        "height": 200, "fields": [{"role": "Rows", "field": "T[G]"}, {"role": "Values", "field": "Sum(T[C])"}]});
-    let matrix = run(&mut s, "visual.add", matrix)["visual"].clone();
-    let data = |s: &Session| {
-        inject(
-            s,
-            vec![
-                ("G", vec![CellValue::Int(1), CellValue::Int(2)]),
-                ("C", vec![CellValue::Decimal(i64::MAX - 5); 2]),
-            ],
-        );
-    };
-    data(&s);
-    for v in [&v, &matrix] {
+    let (mut s, both) = totalled("IF(HASONEVALUE(T[G]), SUM(T[C]), SUM(T[C]) / 0)");
+    two_groups(&s);
+    for v in &both {
         let d = shown(&mut s, v, false);
         assert_eq!(
             (&d["status"], &d["error"]["why"]),
-            (&json!("error"), &json!(TOO_LARGE)),
+            (&json!("error"), &json!(BY_ZERO)),
             "{d}"
         );
     }
-    assert_eq!(shown(&mut s, &matrix, false)["error"]["kind"], "value");
     // without its total, the rows are
-    for (v, object, property) in [(&v, "total", "totals"), (&matrix, "subTotals", "rowSubtotals")] {
-        let set = json!({"page": "Main", "visual": v,
-            "objects": [{"object": object, "property": property, "value": false}]});
-        run(&mut s, "visual.format", set);
-        data(&s);
+    without_totals(&mut s, &both);
+    for v in &both {
         let d = shown(&mut s, v, false);
         assert_eq!(d["status"], "ok", "{d}");
         assert_eq!(d["rows"].as_array().map(Vec::len), Some(2), "{d}");
+    }
+}
+
+/// A total past a Currency, of rows that are not, is the true one, and the data names its measure once.
+#[test]
+fn a_total_past_a_currency_is_the_true_one_and_is_said() {
+    let (mut s, both) = totalled("SUM(T[C])");
+    two_groups(&s);
+    let total = (i64::MAX - 5) as f64 * 2.0 / 10_000.0;
+    for (v, at) in both.iter().zip(["/totals/1", "/subtotals/0/data/0/1"]) {
+        let d = shown(&mut s, v, false);
+        assert_eq!(d.pointer(at).and_then(Value::as_f64), Some(total), "{d}");
+        assert_eq!(d["past_currency"], json!(["M0"]), "{d}");
+        let said = d["warnings"].as_array().map_or(&[][..], Vec::as_slice);
+        assert!(
+            said.len() == 1 && said[0].as_str().is_some_and(|w| w.starts_with("M0: Past")),
+            "{d}"
+        );
     }
 }
 
@@ -337,7 +432,7 @@ fn number(r: &mut Rng, depth: u32, atom: &dyn Fn(&mut Rng) -> String) -> String 
     }
     let a = number(r, depth - 1, atom);
     let b = number(r, depth - 1, atom);
-    match r.below(16) {
+    match r.below(18) {
         0..=2 => format!("({a} + {b})"),
         3..=5 => format!("({a} - {b})"),
         6..=8 => format!("({a} * {b})"),
@@ -346,7 +441,12 @@ fn number(r: &mut Rng, depth: u32, atom: &dyn Fn(&mut Rng) -> String) -> String 
         13 => format!("(- {a})"),
         // (branches of one type: G656)
         14 => format!("IF({a} > {b}, {a}, (- {a}))"),
-        _ => format!("COALESCE({a}, (- {a}))"),
+        // (a whole number in place of a blank is of the first one's type)
+        15 if r.below(2) == 0 => format!("COALESCE({a}, 2)"),
+        15 => format!("COALESCE({a}, (- {a}))"),
+        // (a type taken before the operation around it)
+        16 => format!("({a} * CONVERT({b}, DOUBLE))"),
+        _ => format!("({a} * CURRENCY({b}))"),
     }
 }
 
@@ -361,7 +461,7 @@ fn measure(r: &mut Rng) -> String {
             format!("{f}({c})")
         }
         _ => {
-            let f = *r.pick(&["SUMX", "SUMX", "AVERAGEX", "MINX", "MAXX", "COUNTX"]);
+            let f = *r.pick(&["SUMX", "SUMX", "AVERAGEX", "MINX", "MAXX", "COUNTX", "PRODUCTX"]);
             let depth = 1 + r.below(2) as u32;
             format!("{f}(T, {})", number(r, depth, &|r| column(r).to_string()))
         }
@@ -426,7 +526,10 @@ fn a_type_is_its_expressions_whatever_the_row_holds() {
         // a blank Currency is a Currency: 0 less it too, divided by 0
         ("SUMX(T, (0 - T[C]) / T[C])", Err(BY_ZERO)),
         // and in a column of blanks
-        ("SUMX(T, (922337203685477 + T[N]) + T[S])", Err(TOO_LARGE)),
+        (
+            "SUMX(T, (922337203685477 + T[N]) + T[S])",
+            Ok(2_767_011_611_056_435.0),
+        ),
         // a decimal number without a fraction, past what a Currency holds
         (
             "(9007199254740993 + STDEV.P(T[R])) - MAX(T[P])",
@@ -476,7 +579,7 @@ fn a_type_is_its_expressions_whatever_the_row_holds() {
     }
 }
 
-fn var(name: &str, or: u64) -> u64 {
+pub(super) fn var(name: &str, or: u64) -> u64 {
     let set = bicraft_env::var(name).ok().and_then(|v| v.parse().ok());
     set.unwrap_or(or)
 }
@@ -547,5 +650,5 @@ fn every_way_gives_the_same_error_for_the_same_cell() {
         failures.join("\n")
     );
     // (each kind often enough for the comparison to mean something)
-    assert!(numbers * 4 > cases && errors * 8 > cases && by_rows as u64 * 3 > cases);
+    assert!(numbers * 4 > cases && errors * 16 > cases && by_rows as u64 * 3 > cases);
 }

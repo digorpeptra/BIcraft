@@ -208,7 +208,7 @@ fn read_by_ranges(part: &[u8], limits: &crate::DataModelLimits) -> Option<(Seman
     if len > limits.limit_for(part.len()) {
         return None;
     }
-    ranged.decode_ahead(&[0..1, len.saturating_sub(1)..len]);
+    ranged.read_ahead(ranged.decode_ahead(&[0..1, len.saturating_sub(1)..len]));
     let (index, sqlitedb) = backup_index_at(&mut |at, n| {
         let outside = || out_of_bounds("range", at, n, len as u64);
         let start = usize::try_from(at).map_err(|_| outside())?;

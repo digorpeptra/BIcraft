@@ -94,6 +94,14 @@
     {"en": "warning", "note": "a proposal: not read on a page", "to": "警告", "source": ""},
     {"en": "bug report", "note": "a proposal: not read on a page", "to": "バグ報告", "source": ""},
     {"en": "data bar", "note": "a proposal: not read on a page", "to": "データバー", "source": ""},
-    {"en": "trend line", "note": "a proposal: not read on a page", "to": "傾向線", "source": ""}
+    {"en": "trend line", "note": "a proposal: not read on a page", "to": "傾向線", "source": ""},
+    {"en": "annotation", "note": "a proposal: not read on a page", "to": "注釈", "source": ""},
+    {"en": "cache", "note": "a proposal: not read on a page", "to": "キャッシュ", "source": ""},
+    {"en": "custom visual", "note": "a proposal: not read on a page", "to": "カスタムビジュアル", "source": ""},
+    {"en": "environment variable", "note": "a proposal: not read on a page", "to": "環境変数", "source": ""},
+    {"en": "identifier", "note": "a proposal: not read on a page", "to": "識別子", "source": ""},
+    {"en": "lineage", "note": "a proposal: not read on a page", "to": "リネージ", "source": ""},
+    {"en": "placeholder", "note": "a proposal: not read on a page", "to": "プレースホルダー", "source": ""},
+    {"en": "synonym", "note": "a proposal: not read on a page", "to": "シノニム", "source": ""}
   ]
 }

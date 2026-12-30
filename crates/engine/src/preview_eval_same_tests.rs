@@ -12,21 +12,25 @@
 //! `BICRAFT_FUZZ_CASES` and `BICRAFT_FUZZ_SEED` run more or others.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
-use bicraft_vertipaq::CellValue;
+use bicraft_vertipaq::{CellValue, CodedColumn, GrowingColumn, Rows, TextRows};
 use serde_json::{Value, json};
 
-use super::super::store::{Codes, ColData};
+use super::super::store::{Codes, ColData, LiteralTable, WaitingColumn};
 use super::storage::aggs::set_test_aggregations;
 use super::storage_fuzz::Rng;
 use super::storage_tests::evaluate;
 use crate::Session;
+use crate::preview::{compress_again, set_lowered};
 use crate::tempdir::TempDir;
 
 #[path = "preview_eval_same_bodies_tests.rs"]
 mod bodies;
 #[path = "preview_eval_same_inside_tests.rs"]
 mod inside;
+#[path = "preview_eval_same_outside_tests.rs"]
+mod outside;
 
 // ---------------------------------------------------------------------------------------------
 // models
@@ -63,7 +67,7 @@ pub(super) struct Data {
     /// The model has calculation groups.
     calc: bool,
     /// The row filters of each role.
-    roles: Vec<Vec<(&'static str, &'static str)>>,
+    pub(super) roles: Vec<Vec<(&'static str, &'static str)>>,
     /// The roles filter `Prod` from `Sales` too.
     secured_both: bool,
     /// How the calendar is told to be one.
@@ -79,6 +83,18 @@ enum Told {
     Related,
     /// Neither: related by a whole number, `Day`.
     Numbered,
+    /// Related many-to-many by its dates, which may be on several rows.
+    Several,
+}
+
+impl Data {
+    /// How many rows the sales have.
+    pub(super) fn sales(&self) -> usize {
+        self.tables
+            .iter()
+            .find(|t| t.name == "Sales")
+            .map_or(0, Table::rows)
+    }
 }
 
 /// A generator that knows what the model has, so that its queries use it.
@@ -86,6 +102,8 @@ pub(super) struct Draw {
     pub(super) r: Rng,
     many: bool,
     calc: bool,
+    /// The calendar has a relationship to the day of shipping.
+    shipped: bool,
 }
 
 impl Draw {
@@ -94,7 +112,18 @@ impl Draw {
             r,
             many: d.many.is_some(),
             calc: d.calc,
+            shipped: d.calendar != Told::Numbered,
         }
+    }
+
+    /// Whether the model has many-to-many relationships.
+    pub(super) fn has_many(&self) -> bool {
+        self.many
+    }
+
+    /// Whether the calendar has a relationship to the day of shipping.
+    pub(super) fn ships(&self) -> bool {
+        self.shipped
     }
 
     /// A column to group by.
@@ -182,6 +211,8 @@ fn currency(r: &mut Rng, n: Numbers) -> i64 {
             -7,
             1,
             900_000_000_000_000_001,
+            // (of the same double)
+            900_000_000_000_000_002,
         ]),
         Numbers::Fractions | Numbers::Thirds => r.below(2_000_003) as i64 - 700_000,
         _ => (r.below(500) as i64 - 100) * 10_000,
@@ -209,12 +240,217 @@ fn data(r: &mut Rng, exact: bool) -> Data {
         2 => 63 + r.below(3),
         _ => 70 + r.below(330),
     };
+    // (`BICRAFT_FUZZ_ROWS`: every model has about so many, which cross the sizes of the program)
+    let rows = match var("BICRAFT_FUZZ_ROWS", 0) {
+        0 => rows,
+        n => n + rows % 3,
+    };
     data_of(r, exact, rows)
 }
 
 /// A random model.
 pub(super) fn random(r: &mut Rng) -> Data {
     data(r, false)
+}
+
+/// [`plain`] with `rows` rows of sales.
+pub(super) fn of_rows(r: &mut Rng, rows: u64) -> Data {
+    Data {
+        calc: false,
+        roles: Vec::new(),
+        ..data_of(r, false, rows)
+    }
+}
+
+/// A random model without calculation groups nor roles.
+pub(super) fn plain(r: &mut Rng) -> Data {
+    Data {
+        calc: false,
+        roles: Vec::new(),
+        ..data(r, false)
+    }
+}
+
+/// A model of `rows` sales and more than ten products, without calculation groups nor roles: the first from `seed` on.
+pub(super) fn with_products(seed: u64, rows: u64) -> Data {
+    let of = |k: u64, rows: u64| Data {
+        calc: false,
+        roles: Vec::new(),
+        ..data_of(&mut Rng(seed.wrapping_add(k)), false, rows)
+    };
+    let products = |d: &Data| {
+        d.tables.iter().find(|t| t.name == "Prod").unwrap().columns[0]
+            .values
+            .len()
+    };
+    let k = (0..).find(|k| products(&of(*k, 1)) > 10).unwrap();
+    of(k, rows)
+}
+
+/// The start of the texts a role hides in the models of [`several`].
+pub(super) const HIDDEN: &str = "hidden";
+
+/// A random model without calculation groups whose rows lead to several members in every way a model has: a
+/// many-to-many relationship filtered one way or both, one filtered both ways, dates on several rows of the
+/// calendar. `held`: its readers are held to roles, some by their name ([`view_as_reader`]).
+pub(super) fn several(r: &mut Rng, held: bool) -> Data {
+    let mut d = loop {
+        let d = data(r, false);
+        if d.roles.is_empty() != held {
+            break d;
+        }
+    };
+    d.calc = false;
+    d.many = Some(r.chance(60));
+    d.both |= r.chance(40);
+    if r.chance(30) && !(held && d.both) {
+        d.calendar = Told::Several;
+        let cal = d.tables.iter_mut().find(|t| t.name == "Cal").unwrap();
+        let dates = &mut cal.columns[0].values;
+        for k in (1..dates.len()).filter(|_| r.chance(20)) {
+            dates[k] = dates[k - 1].clone();
+        }
+    }
+    if held && r.chance(40) {
+        let by_name = [
+            ("Team", "Team[Squad] = USERPRINCIPALNAME() || Team[Size] > 2"),
+            ("Prod", "Prod[Name] <> USERNAME()"),
+            ("Sales", "Sales[Tag] <> USERPRINCIPALNAME()"),
+        ];
+        d.secured_both = false;
+        d.roles[0].push(*r.pick(&by_name));
+    }
+    d
+}
+
+/// The same, where texts that start by [`HIDDEN`] are on rows the one role hides, in three tables.
+pub(super) fn hiding(r: &mut Rng) -> Data {
+    let mut d = several(r, true);
+    d.secured_both = false;
+    for (table, column) in [("Prod", 2), ("Sales", 6), ("Team", 1)] {
+        let t = d.tables.iter_mut().find(|t| t.name == table).unwrap();
+        for v in &mut t.columns[column].values {
+            if r.chance(30) {
+                *v = text(format!("{HIDDEN} {}", r.below(4)));
+            }
+        }
+    }
+    let filters = [
+        ("Prod", "LEFT(Prod[Name], 6) <> \"hidden\""),
+        ("Sales", "LEFT(Sales[Tag], 6) <> \"hidden\""),
+        ("Team", "LEFT(Team[Squad], LEN(USERNAME()) + 4) <> \"hidden\""),
+    ];
+    d.roles = vec![filters.to_vec()];
+    d
+}
+
+/// `d` where the row `i` of `Sales` has the tag `of(i)`.
+pub(super) fn tagged(mut d: Data, of: impl Fn(usize) -> String) -> Data {
+    let sales = d.tables.iter_mut().find(|t| t.name == "Sales").unwrap();
+    for (i, v) in sales.columns[6].values.iter_mut().enumerate() {
+        *v = text(of(i));
+    }
+    d
+}
+
+/// `d` where the row `i` of `Sales` has the value `of(i)` in `column`.
+pub(super) fn filled(mut d: Data, column: &str, of: impl Fn(usize) -> CellValue) -> Data {
+    let sales = d.tables.iter_mut().find(|t| t.name == "Sales").unwrap();
+    let c = sales.columns.iter_mut().find(|c| c.name == column).unwrap();
+    for (i, v) in c.values.iter_mut().enumerate() {
+        *v = of(i);
+    }
+    d
+}
+
+/// Gives `f` the values of each column of `d`, by its table, its name and its type; a table has as many rows as the
+/// shortest of its columns then.
+pub(super) fn each_column(d: &mut Data, mut f: impl FnMut(&str, &str, &str, &mut Vec<CellValue>)) {
+    for t in &mut d.tables {
+        for c in &mut t.columns {
+            f(t.name, c.name, c.ty, &mut c.values);
+        }
+        let least = t.columns.iter().map(|c| c.values.len()).min().unwrap_or(0);
+        t.columns.iter_mut().for_each(|c| c.values.truncate(least));
+    }
+}
+
+/// Every evaluation of `s` from now on is of a reader named `ab`, held to the roles of `d` when it has some.
+pub(super) fn view_as_reader(s: &mut Session, d: &Data) {
+    if !d.roles.is_empty() {
+        let roles: Vec<_> = ROLES.iter().take(d.roles.len()).collect();
+        run(
+            s,
+            "view.interact",
+            json!({"action": "view_as", "roles": roles, "user": "ab"}),
+        );
+    }
+}
+
+/// [`plain`] where, one time of two, more columns hold what a type or a value alone can spoil: whole numbers
+/// past 2^53, amounts next to the most Currency holds, texts of which some are numbers.
+pub(super) fn wider(r: &mut Rng) -> Data {
+    let mut d = plain(r);
+    if r.chance(50) {
+        widen(r, &mut d);
+    }
+    d
+}
+
+/// [`wider`] with `rows` rows of sales, one time of three with rows that lead to several members.
+pub(super) fn wider_of_rows(r: &mut Rng, rows: u64) -> Data {
+    let mut d = of_rows(r, rows);
+    if r.chance(33) {
+        d.many = Some(r.chance(60));
+    }
+    if r.chance(50) {
+        widen(r, &mut d);
+    }
+    d
+}
+
+/// A random model with what the others have apart: several members in every way, calculation groups, roles, large numbers.
+pub(super) fn whole_of_them(r: &mut Rng) -> Data {
+    let held = r.chance(45);
+    let mut d = match r.chance(70) {
+        true => several(r, held),
+        false => random(r),
+    };
+    d.calc |= r.chance(40);
+    if r.chance(35) {
+        widen(r, &mut d);
+    }
+    d
+}
+
+/// Puts in columns of `d` what a type or a value alone can spoil ([`wider`]).
+fn widen(r: &mut Rng, d: &mut Data) {
+    let big = |r: &mut Rng| CellValue::Int(whole(r, Numbers::Huge));
+    let amount = |r: &mut Rng| CellValue::Decimal(currency(r, Numbers::Large));
+    let written = |r: &mut Rng| match r.chance(85) {
+        true => text(*r.pick(&["1", "01", "2.5", "-3", "0", "12", "1e3"])),
+        false => blank_text(r, 0),
+    };
+    type Change<'a> = (&'a str, &'a str, u64, &'a dyn Fn(&mut Rng) -> CellValue);
+    let changes: [Change; 7] = [
+        ("Sales", "Qty", 45, &big),
+        ("Info", "Grade", 25, &big),
+        ("Team", "Size", 25, &big),
+        ("Sales", "Amount", 20, &amount),
+        ("Prod", "Price", 20, &amount),
+        ("Sales", "Tag", 30, &written),
+        ("Prod", "Name", 30, &written),
+    ];
+    for (table, column, chance, of) in changes {
+        if !r.chance(chance) {
+            continue;
+        }
+        let t = d.tables.iter_mut().filter(|t| t.name == table);
+        let c = t.flat_map(|t| &mut t.columns).filter(|c| c.name == column);
+        for v in c.flat_map(|c| &mut c.values).filter(|v| **v != CellValue::Null) {
+            *v = of(r);
+        }
+    }
 }
 
 /// A model of `rows` sales.
@@ -256,6 +492,10 @@ fn data_of(r: &mut Rng, exact: bool, rows: u64) -> Data {
         0 => 0,
         _ => 1 + r.below(24),
     };
+    // (`BICRAFT_FUZZ_MEMBERS`: up to so many products, and one time of two as many tags)
+    let members = var("BICRAFT_FUZZ_MEMBERS", 0);
+    let prods = if members > 0 { 1 + r.below(members) } else { prods };
+    let tags = if members > 0 && r.chance(50) { members } else { 0 };
     let mut prod: [Vec<CellValue>; 5] = Default::default();
     for k in 0..prods {
         prod[0].push(id(k));
@@ -322,7 +562,10 @@ fn data_of(r: &mut Rng, exact: bool, rows: u64) -> Data {
         f[4].push(blank(r, CellValue::Decimal(a)));
         let w = double(r, of(2));
         f[5].push(blank(r, CellValue::Real(w)));
-        f[6].push(blank_text(r, blanks));
+        f[6].push(match tags {
+            0 => blank_text(r, blanks),
+            n => text(format!("t{}", r.below(n))),
+        });
         let b = r.chance(50);
         f[7].push(blank(r, CellValue::Bool(b)));
     }
@@ -607,6 +850,13 @@ pub(super) fn steps(d: &Data, literal: bool) -> Vec<(&'static str, Value)> {
             }
         }
     }
+    if d.calendar == Told::Several {
+        for (_, p) in steps.iter_mut().filter(|(_, p)| p["to"] == "Cal[Date]") {
+            p["from_cardinality"] = json!("many");
+            p["to_cardinality"] = json!("many");
+            p["cross_filter"] = json!("single");
+        }
+    }
     for (name, dax) in MEASURES.iter().chain([&ALWAYS]) {
         if d.calendar == Told::Numbered && *name == "Shipped" {
             continue;
@@ -729,6 +979,92 @@ pub(super) fn inject(s: &Session, d: &Data) {
     }
 }
 
+/// Puts the data of `d` in `s` as an import leaves them: the rows of each column wait to be numbered, read in chunks.
+/// The columns are given too, to be made ready by whoever wants them so. `chunk`: the rows of one, fewest.
+pub(super) fn inject_waiting(s: &Session, d: &Data, r: &mut Rng, chunk: usize) -> Vec<Arc<WaitingColumn>> {
+    let model = s.model.clone().unwrap();
+    let storage = crate::datasrc::text_storage(&model, true);
+    let mut all = Vec::new();
+    for t in &d.tables {
+        let mut table = LiteralTable::of(t.rows(), std::collections::HashMap::new());
+        for c in &t.columns {
+            let mut column = GrowingColumn::default();
+            let mut rest = c.values.as_slice();
+            while !rest.is_empty() {
+                let (now, after) = {
+                    // (a short one first: its rows are numbered as they come, those after them are not)
+                    let chunk = if column.is_empty() {
+                        chunk.div_ceil(4)
+                    } else {
+                        chunk
+                    };
+                    rest.split_at((chunk + r.below(200) as usize).min(rest.len()))
+                };
+                let run = &crate::pbix_struct::on_pool;
+                match numbers_as_rows(c.ty, now) {
+                    Some(rows) => column.append_later(rows, run).unwrap(),
+                    None => {
+                        let mut coded = CodedColumn::default();
+                        now.iter().for_each(|v| coded.push(v.clone()).unwrap());
+                        column.append_coded_later(coded, run).unwrap();
+                    }
+                }
+                rest = after;
+            }
+            let waiting = Arc::new(WaitingColumn::new(column, storage));
+            all.push(Arc::clone(&waiting));
+            table.waiting.insert(c.name.to_lowercase(), waiting);
+        }
+        super::super::inject_literal(s, t.name, table);
+    }
+    all
+}
+
+/// `values` as the rows of a column of numbers of the type `ty`; `None`: another type.
+fn numbers_as_rows(ty: &str, values: &[CellValue]) -> Option<Rows> {
+    let blank = || {
+        values
+            .iter()
+            .map(|v| matches!(v, CellValue::Null))
+            .collect::<Vec<bool>>()
+    };
+    let whole = || {
+        let of = |v: &CellValue| match v {
+            CellValue::Int(n) | CellValue::Decimal(n) => *n,
+            _ => 0,
+        };
+        values.iter().map(of).collect::<Vec<i64>>()
+    };
+    let real = || {
+        let of = |v: &CellValue| match v {
+            CellValue::Real(x) | CellValue::DateTime(x) => *x,
+            _ => 0.0,
+        };
+        values.iter().map(of).collect::<Vec<f64>>()
+    };
+    Some(match ty {
+        "int64" => Rows::Int(whole(), blank()),
+        "decimal" => Rows::Decimal(whole(), blank()),
+        "double" => Rows::Real(real(), blank()),
+        "dateTime" => Rows::DateTime(real(), blank()),
+        // (as a page of a Parquet file has them: the length of each before it, which may be a letter or a digit)
+        "string" => {
+            let (mut bytes, mut ends, mut marks) = (String::new(), Vec::new(), 0u8);
+            for v in values {
+                let CellValue::Text(t) = v else { continue };
+                bytes.push(char::from(t.len() as u8 + b'0' - 1));
+                bytes.push_str("\0\0\0");
+                bytes.push_str(t);
+                ends.push(bytes.len() as u32);
+                marks |= bicraft_vertipaq::text_marks(t.as_bytes());
+            }
+            let held = |row: usize| !matches!(values[row], CellValue::Null);
+            Rows::Texts(TextRows::of_pages(bytes, (ends, marks), (0, 4), values.len(), held).unwrap())
+        }
+        _ => return None,
+    })
+}
+
 /// `t` written as an M table.
 fn m_table(t: &Table) -> String {
     let types: Vec<String> = t
@@ -803,7 +1139,7 @@ enum Kind {
 
 /// A part of a query: texts around its own parts.
 #[derive(Debug, Clone)]
-struct Part {
+pub(super) struct Part {
     kind: Kind,
     around: Vec<String>,
     parts: Vec<Part>,
@@ -833,7 +1169,7 @@ impl Part {
         }
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         if let Kind::List(_) = self.kind {
             let all: Vec<String> = self.parts.iter().map(Part::text).collect();
             return all.join(", ");
@@ -928,7 +1264,7 @@ const NUMBER_COLUMNS: &[&str] = &["Sales[Amount]", "Sales[Qty]", "Sales[Weight]"
 
 const COMPARE: &[&str] = &["=", "<>", "<", "<=", ">", ">=", "=="];
 
-fn literal(r: &mut Rng) -> String {
+pub(super) fn literal(r: &mut Rng) -> String {
     match r.below(11) {
         9 => format!("{}", BIG_ID + r.below(6) as i64),
         10 => (*r.pick(&["9007199254740993", "1234567890123456782", "-9007199254740993"])).into(),
@@ -943,7 +1279,7 @@ fn literal(r: &mut Rng) -> String {
     }
 }
 
-fn text_literal(r: &mut Rng) -> String {
+pub(super) fn text_literal(r: &mut Rng) -> String {
     format!("\"{}\"", r.pick(SPELLINGS))
 }
 
@@ -1031,7 +1367,7 @@ fn atom(p: Part) -> Part {
 }
 
 /// A condition in a row context of `Sales`.
-fn row_test(r: &mut Rng, depth: u32) -> Part {
+pub(super) fn row_test(r: &mut Rng, depth: u32) -> Part {
     use Kind::RowTest as K;
     if depth > 0 && r.chance(35) {
         let (a, b) = (row_test(r, depth - 1), row_test(r, depth - 1));
@@ -1132,6 +1468,8 @@ fn measure_of_row(r: &mut Rng) -> String {
             r.pick(&[
                 "Sales[Qty] * Sales[Weight]",
                 "Sales[Amount] - Sales[Qty]",
+                "MAX(Sales[Amount], Sales[Qty])",
+                "MIN(2, Sales[Amount])",
                 "[Units]"
             ])
         ),
@@ -1174,7 +1512,7 @@ fn period(r: &mut Rng) -> String {
 }
 
 /// A function of dates, over the days of the cell or over those another one gives.
-fn dates(r: &mut Rng, depth: u32) -> String {
+pub(super) fn dates(r: &mut Rng, depth: u32) -> String {
     let of = match depth {
         0 => "Cal[Date]".to_string(),
         _ if r.chance(70) => "Cal[Date]".into(),
@@ -1372,7 +1710,244 @@ fn query_over_days(r: &mut Draw) -> Part {
     Part::new(Kind::Query, &query, vec![values])
 }
 
-fn filter(r: &mut Draw, depth: u32) -> Part {
+/// A filter that keeps the rows of the calendar, or of products, by values of the cell.
+fn condition_of_the_cell(r: &mut Draw) -> (String, String) {
+    let op = *r.pick(&["<=", "<=", "<", ">=", ">", "=", "=="]);
+    let last = *r.pick(&[
+        "MAX(Cal[Date])",
+        "MAX(Cal[Date])",
+        "MIN(Cal[Date])",
+        "SELECTEDVALUE(Cal[Date])",
+        "CALCULATE(MAX(Sales[Date]), ALL(Prod))",
+        "MAX(Cal[Date]) - 40",
+        "EDATE(MAX(Cal[Date]), -2)",
+        "EOMONTH(MAX(Cal[Date]), -1)",
+    ]);
+    let among = *r.pick(&[
+        "ALL(Cal)",
+        "ALL(Cal)",
+        "ALL(Cal[Date])",
+        "ALLSELECTED(Cal)",
+        "ALLSELECTED(Cal[Date])",
+    ]);
+    match r.below(9) {
+        0 => (
+            "VAR none = 0 ".into(),
+            format!("FILTER({among}, Cal[Date] {op} MAX(Cal[Date]))"),
+        ),
+        1 => (format!("VAR last = {last} "), format!("Cal[Date] {op} last")),
+        2 => (
+            format!("VAR last = {last} "),
+            format!(
+                "FILTER({among}, Cal[Date] <= last && Cal[Date] > last - {})",
+                1 + r.below(70)
+            ),
+        ),
+        3 => (
+            format!("VAR last = {last} VAR y = MAX(Cal[Year]) "),
+            format!(
+                "FILTER({}, Cal[Year] = y && Cal[Date] {op} last)",
+                r.pick(&["ALL(Cal)", "ALLSELECTED(Cal)"])
+            ),
+        ),
+        4 => (
+            "VAR y = SELECTEDVALUE(Cal[Year]) VAR m = SELECTEDVALUE(Cal[Month]) ".into(),
+            format!(
+                "FILTER(ALL(Cal), Cal[Year] = y - {} && Cal[Month] {op} m)",
+                r.below(2)
+            ),
+        ),
+        5 => (
+            "VAR m = MAX(Cal[Month]) ".into(),
+            format!(
+                "FILTER({}, Cal[Month] {op} m)",
+                r.pick(&["ALL(Cal)", "ALL(Cal[Month])", "ALL(Cal[Year], Cal[Month])"])
+            ),
+        ),
+        6 => (
+            "VAR p = MAX(Prod[Price]) ".into(),
+            format!(
+                "FILTER({}, Prod[Price] {op} p)",
+                r.pick(&["ALL(Prod)", "ALL(Prod[Price])", "ALLSELECTED(Prod)"])
+            ),
+        ),
+        _ => (
+            format!("VAR last = {last} "),
+            format!("FILTER({among}, last {op} Cal[Date])"),
+        ),
+    }
+}
+
+/// A measure over the rows a condition keeps by values of the cell: a running total, a share of the end, what is
+/// left of it, a year before.
+fn upto(r: &mut Draw) -> String {
+    let of = *r.pick(&[
+        "[Units]",
+        "[Lines]",
+        "SUM(Sales[Amount])",
+        "SUM(Sales[Weight])",
+        "AVERAGE(Sales[Weight])",
+        "MIN(Sales[Weight])",
+        "MAX(Sales[Qty])",
+        "DISTINCTCOUNT(Sales[Tag])",
+        "STDEV.P(Sales[Qty])",
+        "DIVIDE([Units], [Lines])",
+        "([Units] - SUM(Sales[Amount]) * 2)",
+        "COUNTROWS(Cal)",
+        "SUM(Stock[Level])",
+        "CALCULATE([Units], Cal[Year] = 2021)",
+        "CALCULATE([Units], ALL(Cal[Date]))",
+        "CALCULATE([Units], ALL(Prod))",
+        "TOTALYTD([Units], Cal[Date])",
+    ]);
+    let (vars, filter) = condition_of_the_cell(r);
+    let more = *r.pick(&[
+        "",
+        "",
+        "",
+        ", ALL(Prod)",
+        ", Sales[Qty] > 0",
+        ", Cal[Month] > 2",
+        ", VALUES(Cal[Year])",
+    ]);
+    let kept = format!("CALCULATE({of}, {filter}{more})");
+    let all = *r.pick(&["ALL(Cal)", "ALLSELECTED(Cal)", "ALLSELECTED()"]);
+    // a running total read in another period, as a measure's own text is
+    if r.chance(15) {
+        let at = *r.pick(&[
+            "PREVIOUSMONTH(Cal[Date])",
+            "SAMEPERIODLASTYEAR(Cal[Date])",
+            "DATEADD(Cal[Date], -1, MONTH)",
+        ]);
+        return format!("([Units] - CALCULATE({vars}RETURN {kept}, {at}))");
+    }
+    match r.below(6) {
+        0 => format!("({vars}RETURN DIVIDE({kept}, CALCULATE({of}, {all})))"),
+        1 => format!("({vars}RETURN IF([Lines] > 1, {kept}))"),
+        2 => format!("({vars}VAR a = {kept} RETURN a - [Units])"),
+        _ => format!("({vars}RETURN {kept})"),
+    }
+}
+
+/// A rank among the members a condition keeps, or a count and a sum of those ahead (G240).
+fn rank_among_kept(r: &mut Draw) -> String {
+    let k = *r.pick(&[
+        "Prod[Name]",
+        "Prod[Id]",
+        "Sales[Tag]",
+        "Cal[Month]",
+        "Cat[Name]",
+        "Prod",
+    ]);
+    let of = *r.pick(&[
+        "[Units]",
+        "[Amt]",
+        "CALCULATE(AVERAGE(Sales[Weight]) / 10, Sales[Qty] > 0)",
+        "CALCULATE(AVERAGE(Sales[Weight]), ISBLANK(Sales[Tag]))",
+        "DIVIDE([Units], [Lines])",
+    ]);
+    let all = *r.pick(&["ALL", "ALL", "ALLSELECTED"]);
+    let kept = r
+        .pick(&["NOT ISBLANK($)", "$ > 1", "[Lines] > 2", "$ <> 0 && [Lines] > 1"])
+        .replace('$', of);
+    let table = format!("FILTER({all}({k}), {kept})");
+    let how = *r.pick(&["", ", , DESC, SKIP", ", , ASC, DENSE", ", , DESC, DENSE"]);
+    let op = *r.pick(&[">", ">=", "<", "<="]);
+    let sum = *r.pick(&[
+        "[Units]",
+        "SUM(Sales[Weight])",
+        "CALCULATE(SUM(Sales[Weight]))",
+        "[Amt]",
+        "[Lines]",
+    ]);
+    let more = *r.pick(&["", "", " && [Lines] > 1"]);
+    match r.below(8) {
+        4 => format!("(VAR me = {of} RETURN SUMX(FILTER({all}({k}), {of} {op} me{more}), {sum}))"),
+        5 => format!("(VAR me = {of} RETURN SUMX(FILTER({all}({k}), me {op} {of}), {of}))"),
+        6 => format!("(VAR me = {of} RETURN COUNTROWS(FILTER({all}({k}), {of} {op} me{more})))"),
+        0 => format!("(VAR t = {table} RETURN RANKX(t, {of}{how}))"),
+        1 => format!("(VAR me = {of} RETURN COUNTROWS(FILTER({all}({k}), {of} > me)) + 1)"),
+        2 => format!("IF(NOT ISBLANK({of}), RANKX({table}, {of}{how}))"),
+        _ => format!("RANKX({table}, {of}{how})"),
+    }
+}
+
+/// Ranks among kept members, by one of the columns or two.
+fn query_ranks(r: &mut Draw) -> Part {
+    let mut by = vec![*r.pick(&["Prod[Name]", "Prod[Id]", "Sales[Tag]", "Cal[Month]", "Cat[Name]"])];
+    if r.chance(40) {
+        let more = *r.pick(&["Cal[Year]", "Cat[Rank]", "Sales[Qty]"]);
+        by.push(more);
+    }
+    let by = by.join(", ");
+    let slicer = match r.below(5) {
+        0 => "TREATAS({2021}, Cal[Year]), ".to_string(),
+        1 => format!(
+            "TREATAS({{{}, {}}}, Prod[Name]), ",
+            text_literal(r),
+            text_literal(r)
+        ),
+        _ => String::new(),
+    };
+    let one = |r: &mut Draw| Part::leaf(Kind::Number, rank_among_kept(r));
+    let values = Part::list(1, vec![item(0, one(r)), item(1, one(r))]);
+    Part::new(
+        Kind::Query,
+        &format!("EVALUATE SUMMARIZECOLUMNS({by}, {slicer}$) ORDER BY {by}"),
+        vec![values],
+    )
+}
+
+/// A visual of such measures, by month, year or day and by another column.
+fn query_upto(r: &mut Draw) -> Part {
+    let mut by = vec![*r.pick(&[
+        "Cal[Month]",
+        "Cal[Month]",
+        "Cal[Year]",
+        "Cal[Date]",
+        "Prod[Name]",
+        "Prod[Id]",
+    ])];
+    if r.chance(50) {
+        let more = *r.pick(&[
+            "Prod[Name]",
+            "Sales[Tag]",
+            "Cat[Name]",
+            "Cal[Year]",
+            "Prod[Price]",
+        ]);
+        if !by.contains(&more) {
+            by.push(more);
+        }
+    }
+    let by = by.join(", ");
+    let slicer = match r.below(6) {
+        0 => "TREATAS({2021}, Cal[Year]), ".to_string(),
+        1 => "FILTER(KEEPFILTERS(VALUES(Cal[Date])), Cal[Date] >= DATE(2021, 2, 1)), ".into(),
+        2 => format!(
+            "TREATAS({{{}, {}}}, Prod[Name]), ",
+            text_literal(r),
+            text_literal(r)
+        ),
+        _ => String::new(),
+    };
+    let one = |r: &mut Draw| Part::leaf(Kind::Number, upto(r));
+    let values = Part::list(
+        1,
+        vec![
+            item(0, one(r)),
+            item(1, one(r)),
+            item(2, Part::leaf(Kind::Number, "[Units]")),
+        ],
+    );
+    Part::new(
+        Kind::Query,
+        &format!("EVALUATE SUMMARIZECOLUMNS({by}, {slicer}$) ORDER BY {by}"),
+        vec![values],
+    )
+}
+
+pub(super) fn filter(r: &mut Draw, depth: u32) -> Part {
     use Kind::Filter as K;
     let op = *r.pick(COMPARE);
     if r.calc && r.chance(15) {
@@ -1510,7 +2085,7 @@ fn filter(r: &mut Draw, depth: u32) -> Part {
 }
 
 /// A number in a filter context.
-fn number(r: &mut Draw, depth: u32) -> Part {
+pub(super) fn number(r: &mut Draw, depth: u32) -> Part {
     use Kind::Number as K;
     if depth == 0 || r.chance(15) {
         return Part::leaf(
@@ -2080,7 +2655,7 @@ fn item(i: usize, n: Part) -> Part {
     Part::new(Kind::Fixed, &format!("\"v{i}\", $"), vec![n])
 }
 
-fn query(r: &mut Draw) -> Part {
+pub(super) fn query(r: &mut Draw) -> Part {
     use Kind::Query as Q;
     let mut groups: Vec<&str> = Vec::new();
     // (two columns of many values make too many cells for the reference)
@@ -2314,8 +2889,13 @@ fn cell(a: &Value, b: &Value, size: f64) -> bool {
                 n.as_i64()
                     .is_some_and(|n| n.unsigned_abs() >= 9_000_000_000_000_000)
             };
+            // (a double that is exactly that whole number is it, however it is written)
+            let exactly = |n: &serde_json::Number| match n.as_i64() {
+                Some(n) => Some(i128::from(n)),
+                None => n.as_f64().filter(|x| x.fract() == 0.0).map(|x| x as i128),
+            };
             if past(x) || past(y) || x.is_i64() && y.is_i64() {
-                return x == y;
+                return x == y || exactly(x).is_some_and(|n| exactly(y) == Some(n));
             }
             let (x, y) = (x.as_f64().unwrap_or(f64::NAN), y.as_f64().unwrap_or(f64::NAN));
             let near = (x - y).abs() <= 1e-12 * x.abs().max(y.abs()) || (x - y).abs() <= 1e-13 * size;
@@ -2340,7 +2920,8 @@ pub(super) fn agree(a: &Answer, b: &Answer, ordered: bool, size: f64) -> bool {
     let mut pairs: (Vec<&Value>, Vec<&Value>) = (x.iter().collect(), y.iter().collect());
     if !ordered {
         for v in [&mut pairs.0, &mut pairs.1] {
-            v.sort_by_cached_key(|r| r.to_string());
+            // (zero and minus zero are one number, for `cell` too)
+            v.sort_by_cached_key(|r| r.to_string().replace(":-0.0", ":0.0"));
         }
     }
     pairs.0.iter().zip(&pairs.1).all(|(a, b)| {
@@ -2361,16 +2942,20 @@ enum Way {
     NoIterx,
     /// Groupings of more than a few combinations numbered by those that exist, where they can be.
     Fused,
+    /// The ways that many members, groups or combinations take: lists for bitmaps, sorts for tables.
+    Large,
 }
 
 /// Forgets every result kept, those of the roles' states too (`dax.clear_cache` keeps them).
-fn fresh(s: &mut Session) {
+pub(super) fn fresh(s: &mut Session) {
     run(s, "dax.clear_cache", json!({}));
     s.preview.drop_secured();
 }
 
 fn answer(s: &mut Session, q: &str, way: Way) -> Answer {
+    // (warm: the columns too are as the ways before left them)
     if way != Way::Warm {
+        compress_again(s);
         fresh(s);
     }
     super::factrows::set_facts_off(way == Way::NoFacts);
@@ -2379,7 +2964,9 @@ fn answer(s: &mut Session, q: &str, way: Way) -> Answer {
     // (the combinations of values of every cell sorted instead of counted, for one query of two)
     super::storage::iterx::set_tally_few(way == Way::Cold && q.len().is_multiple_of(2));
     super::storage::fused::set_most_groups((way == Way::Fused).then_some(6));
+    set_lowered(way == Way::Large);
     let a = evaluate(s, q, true);
+    set_lowered(false);
     super::storage::iterx::set_tally_few(false);
     super::factrows::set_facts_off(false);
     super::storage::cells::set_cells_off(false);
@@ -2429,6 +3016,9 @@ fn differs(s: &mut Session, q: &str, size: f64, tally: &mut Tally) -> Option<Str
     if unanswered(&reference) {
         return None;
     }
+    if let Some(why) = super::batch::plan_differs(s, q, &reference, size) {
+        return Some(why);
+    }
     for way in [
         Way::Warm,
         Way::Cold,
@@ -2436,6 +3026,7 @@ fn differs(s: &mut Session, q: &str, size: f64, tally: &mut Tally) -> Option<Str
         Way::NoCells,
         Way::NoIterx,
         Way::Fused,
+        Way::Large,
     ] {
         let got = answer(s, q, way);
         if gave_up(&reference) && got.is_ok() {
@@ -2472,7 +3063,7 @@ pub(super) fn apart(a: &Answer, b: &Answer, size: f64) -> (String, String) {
     (rest(x), rest(y))
 }
 
-fn shown(a: &Answer) -> String {
+pub(super) fn shown(a: &Answer) -> String {
     let t = match a {
         Ok(v) => Value::from(rows_of(v)).to_string(),
         Err(e) => format!("error: {e}"),
@@ -2728,7 +3319,7 @@ fn a_querys_own_tables_answer_as_the_general_evaluator() {
 
 /// `TOPN` over a grouping in the order of its columns, as a table visual asks for its first rows, and
 /// near misses of it: a grand total beside, a condition on a value, values that read other rows.
-fn first_rows_query(r: &mut Draw) -> String {
+pub(super) fn first_rows_query(r: &mut Draw) -> String {
     let mut groups: Vec<&'static str> = Vec::new();
     for _ in 0..1 + r.below(3) {
         let g = r.group();
@@ -2807,13 +3398,17 @@ fn first_rows_query(r: &mut Draw) -> String {
 /// (`preview_eval_leading.rs`), are those of the whole grouping.
 #[test]
 fn the_first_rows_of_a_grouping_are_those_of_the_whole() {
+    let _evaluator = crate::preview::by_evaluator();
     let cases = var("BICRAFT_FUZZ_CASES", 180);
     let start = var("BICRAFT_FUZZ_SEED", 0x0746_0001);
     let count = |of: &'static std::thread::LocalKey<std::cell::Cell<usize>>| of.with(std::cell::Cell::get);
     let (n0, p0) = (count(&super::leading::LEADING), count(&super::leading::PARTS));
     let mut tally = Tally::default();
-    // (first a model whose blank name comes before an empty text of many rows)
-    let seeds = std::iter::once(100_003).chain((0..cases.div_ceil(PER_MODEL)).map(|m| start.wrapping_add(m)));
+    // (first a model whose blank name comes before an empty text of many rows, then one whose role takes away the
+    // blank row that every sale is under: G920)
+    let seeds = [100_003, 10_907_815]
+        .into_iter()
+        .chain((0..cases.div_ceil(PER_MODEL)).map(|m| start.wrapping_add(m)));
     for seed in seeds {
         let mut r = Rng(seed);
         let rows = 60 + r.below(300);
@@ -2856,6 +3451,7 @@ fn every_fast_path_answers_as_the_general_evaluator() {
 /// and by columns that read the calendar or not.
 #[test]
 fn measures_over_other_days_answer_as_the_general_evaluator() {
+    let _evaluator = crate::preview::by_evaluator();
     use super::storage::cells::periods::period_hits;
     let firsts = || super::topn::FIRST_ROWS.with(std::cell::Cell::get);
     let (before, cut) = (period_hits(), firsts());
@@ -2870,6 +3466,33 @@ fn measures_over_other_days_answer_as_the_general_evaluator() {
     }
     assert!(firsts() > cut);
     assert!(hits * 2 > compared, "{hits} of {compared}");
+}
+
+/// Running totals by month, years to date and years before written by hand: conditions on the rows of a table
+/// against values of the cell (G804).
+#[test]
+fn conditions_up_to_a_value_of_the_cell_answer_as_the_general_evaluator() {
+    let _evaluator = crate::preview::by_evaluator();
+    use super::storage::cells::periods::upto::upto_hits;
+    let before = upto_hits();
+    let compared = compare_drawn_over(&[8_202_060], |_, _| {}, query_upto);
+    let hits = upto_hits() - before;
+    println!("{hits} measures in one pass, over {compared} queries");
+    // (a few queries alone may all be of data the path leaves)
+    assert!(compared < 100 || hits * 4 > compared, "{hits} of {compared}");
+}
+
+/// Ranks among the members that a condition on a measure keeps.
+#[test]
+fn ranks_among_kept_members_answer_as_the_general_evaluator() {
+    let _evaluator = crate::preview::by_evaluator();
+    use super::storage::cells::ahead::ahead_hits;
+    let before = ahead_hits();
+    let compared = compare_drawn(query_ranks);
+    let hits = ahead_hits() - before;
+    println!("{hits} counts and sums of the members ahead, over {compared} queries");
+    // (a few queries alone may hold none)
+    assert!(compared < 100 || hits * 8 > compared, "{hits} of {compared}");
 }
 
 /// Queries of `query` on every path; how many were answered.
@@ -3219,6 +3842,7 @@ fn every_way_to_a_visuals_rows_gives_the_same_windows() {
     let start = var("BICRAFT_FUZZ_SEED", 0x5A3E_9501);
     let mut failures: Vec<String> = Vec::new();
     let (mut answered, mut aggregated, mut drawn) = (0u64, 0u64, 0u64);
+    let mut planned = 0u64;
     let mut refused = std::collections::BTreeMap::<String, usize>::new();
     for m in 0..cases.div_ceil(PER_MODEL) {
         let seed = start.wrapping_add(m);
@@ -3267,17 +3891,18 @@ fn every_way_to_a_visuals_rows_gives_the_same_windows() {
             view(&mut s, &d, secured);
             for (offset, limit) in [(0, 1_000), (3, 20)] {
                 // (storage engine, kept as columns, first rows alone, the report's aggregations, the
-                // row-by-row evaluator where it can)
+                // row-by-row evaluator where it can, the plan by blocks)
                 let mut ways = [
-                    (false, false, Some(false), false, false),
-                    (true, false, Some(false), false, false),
-                    (true, true, None, false, false),
-                    (true, true, Some(true), false, false),
-                    (true, true, None, true, false),
-                    (true, true, None, false, true),
+                    (false, false, Some(false), false, false, false),
+                    (true, false, Some(false), false, false, false),
+                    (true, true, None, false, false, false),
+                    (true, true, Some(true), false, false, false),
+                    (true, true, None, true, false, false),
+                    (true, true, None, false, true, false),
+                    (true, false, Some(false), false, false, true),
                 ]
                 .into_iter()
-                .map(|(storage, columns, first, aggregated, by_row)| {
+                .map(|(storage, columns, first, aggregated, by_row, by_plan)| {
                     super::super::set_row_by_row_first(by_row);
                     set_test_aggregations(Some(aggregated), Some(1), true);
                     fresh(&mut s);
@@ -3288,7 +3913,16 @@ fn every_way_to_a_visuals_rows_gives_the_same_windows() {
                         run(&mut s, "dax.aggregations", json!({"build": true}));
                     }
                     let p = json!({"page": "Main", "visual": v, "offset": offset, "limit": limit});
-                    let data = super::query::without_time_budget(|| s.execute("visual.rows", &p));
+                    let mut rows = || super::query::without_time_budget(|| s.execute("visual.rows", &p));
+                    let data = match by_plan {
+                        true => {
+                            let before = super::batch::answers();
+                            let data = super::batch::by_plan(rows).0;
+                            planned += u64::from(super::batch::answers() > before);
+                            data
+                        }
+                        false => rows(),
+                    };
                     // (a chart of two columns of one category has no windows)
                     let data = data.unwrap_or_else(|e| json!({"data": {"status": "refused", "reason": e}}));
                     if aggregated {
@@ -3378,7 +4012,7 @@ fn every_way_to_a_visuals_rows_gives_the_same_windows() {
         }
     }
     println!(
-        "{answered} answered, {drawn} from aggregations, {aggregated} scans read from aggregations, refused {refused:#?}"
+        "{answered} answered, {planned} of them by blocks, {drawn} from aggregations, {aggregated} scans read from aggregations, refused {refused:#?}"
     );
     assert!(
         failures.is_empty(),
@@ -3390,6 +4024,7 @@ fn every_way_to_a_visuals_rows_gives_the_same_windows() {
         answered >= cases && aggregated >= cases && drawn * 8 >= answered,
         "{answered} answered, {drawn} and {aggregated} aggregated, {refused:?}"
     );
+    assert!(planned * 4 >= answered, "{planned} of {answered} by blocks");
 }
 
 /// Models of enough sales to fill a continuous axis past its points.
@@ -3573,17 +4208,15 @@ fn every_way_to_a_continuous_axis_draws_the_same_points() {
 }
 
 /// Whether a visual's data is what is left at the work an evaluation is allowed, which the ways reach at
-/// different sizes: a refusal, or the visual without its filters, said so. (Never at a time limit, which
+/// different sizes: a refusal, never the visual without its filters (G1109). (Never at a time limit, which
 /// depends on the machine: `without_time_budget` lifts it.)
 fn stopped(d: &Value) -> bool {
-    ["reason", "filters_ignored_reason"].iter().any(|k| {
-        d[*k].as_str().is_some_and(|r| {
-            r.contains("need more work than")
-                // (a measure filter over too many combinations is left out: more rows)
-                || r.contains("combinations of grouping values to evaluate")
-                // (a matrix's subtotals past the same limits)
-                || r.contains("subtotals could not be evaluated")
-        })
+    assert!(d["filters_ignored"].is_null(), "shown without its filters: {d}");
+    d["reason"].as_str().is_some_and(|r| {
+        r.contains("need more work than")
+            || r.contains("combinations of grouping values to evaluate")
+            // (a matrix's subtotals past the same limits)
+            || r.contains("subtotals could not be evaluated")
     })
 }
 
@@ -3789,8 +4422,17 @@ fn with_these_aggregations(s: &mut Session, d: &Data, these: &[&str]) -> bool {
         }
         more.tables.push(t);
     }
+    map_aggregations(s, these);
+    inject(s, d);
+    inject(s, &more);
+    true
+}
+
+/// Writes in the model that the tables `these` of [`AGGREGATIONS`] summarize `Sales`.
+fn map_aggregations(s: &mut Session, these: &[&str]) {
+    let mine = AGGREGATIONS.iter().filter(|(name, ..)| these.contains(name));
     let model = s.model.as_mut().unwrap();
-    for (name, precedence, keys, mapped, _) in mine() {
+    for (name, precedence, keys, mapped, _) in mine {
         let t = model.tables.iter_mut().find(|t| t.name == *name).unwrap();
         t.extra
             .insert("alternateSourcePrecedence".into(), json!(precedence));
@@ -3809,9 +4451,6 @@ fn with_these_aggregations(s: &mut Session, d: &Data, these: &[&str]) -> bool {
         }
     }
     s.revision += 1;
-    inject(s, d);
-    inject(s, &more);
-    true
 }
 
 /// A number aggregations may answer: aggregates of `Sales` under filters they may know.
@@ -4213,8 +4852,9 @@ fn a_condition_the_aggregations_cannot_apply_is_applied_to_the_detail_table() {
         got.as_object_mut().unwrap().remove("aggregations");
         told.push(got);
     }
-    // (every combination passes, not only those sold)
-    assert!(told[0]["total_rows"].as_u64() > Some(60 * 30), "{}", told[0]);
+    // (every row passes: those the visual lists without the condition, not every combination of the columns' values)
+    assert_eq!(told[0]["total_rows"], json!(60), "{}", told[0]);
+    assert_eq!(told[0]["filters_applied"], json!(1), "{}", told[0]);
     assert_eq!(told[0]["filters_ignored"], Value::Null, "{}", told[0]);
     assert_eq!(told[0], told[1]);
 }
@@ -4560,6 +5200,12 @@ impl Few {
         self.0.roles = sales.iter().map(|dax| vec![("Sales", *dax)]).collect();
     }
 
+    /// The values of `table[column]`, by row.
+    pub(super) fn cells(&mut self, table: &str, column: &str) -> &mut [CellValue] {
+        let t = self.0.tables.iter_mut().find(|t| t.name == table).unwrap();
+        &mut t.columns.iter_mut().find(|c| c.name == column).unwrap().values
+    }
+
     /// Adds a row to `table`: the columns named, the others blank.
     pub(super) fn row(&mut self, table: &str, cells: &[(&str, CellValue)]) {
         let t = self.0.tables.iter_mut().find(|t| t.name == table).unwrap();
@@ -4581,7 +5227,17 @@ pub(super) fn all_answers(s: &mut Session, q: &str) -> Vec<(String, Answer)> {
 /// of thousands of contexts, a quarter of a minute for one query.
 pub(super) fn most_answers(s: &mut Session, q: &str) -> Vec<(String, Answer)> {
     let mut all = vec![("reference".to_string(), evaluate(s, q, false))];
-    for way in [Way::Cold, Way::Warm, Way::NoFacts, Way::NoCells, Way::NoIterx] {
+    if let Some(why) = super::batch::plan_differs(s, q, &all[0].1, 1.0) {
+        panic!("{why}");
+    }
+    for way in [
+        Way::Cold,
+        Way::Warm,
+        Way::NoFacts,
+        Way::NoCells,
+        Way::NoIterx,
+        Way::Large,
+    ] {
         all.push((format!("{way:?}"), answer(s, q, way)));
     }
     all
@@ -4597,6 +5253,7 @@ fn all_ways(s: &mut Session, q: &str) -> Vec<Value> {
         Way::NoCells,
         Way::NoIterx,
         Way::Fused,
+        Way::Large,
     ] {
         let got = answer(s, q, way).unwrap();
         assert_eq!(rows_of(&got), rows_of(&want), "{way:?} {q}");
@@ -4652,11 +5309,11 @@ fn a_ranked_calculate_reads_the_outer_filters_in_its_filter_arguments() {
     );
 }
 
-/// The average of a decimal constant is that constant in every cell, whichever way it is made. Added
-/// up and divided it was 0.10000000000000002 over three rows and 0.09999999999999999 over ten: a
-/// `TOPN` by it kept the products of the last digit, not the first by name.
+/// The average of a decimal constant is the one of a column that holds it: the exact sum, rounded once, by the count (as Power
+/// BI Desktop has it of a column, docs/formats/dax-functions.md, "Averages of decimal numbers"), in every cell and whichever way
+/// it is made. Added up one by one, it was 0.09999999999999999 over ten rows.
 #[test]
-fn a_constants_average_is_the_constant() {
+fn a_constants_average_is_its_sum_by_the_count() {
     let mut d = Few::new();
     for k in 1..=12i64 {
         let name = text(format!("P{k:02}"));
@@ -4676,15 +5333,24 @@ fn a_constants_average_is_the_constant() {
             format!("AVERAGEX(CROSSJOIN(VALUES(Sales[Qty]), ALL(Prod[Name])), {body})"),
             format!("MAXX(Sales, CALCULATE(AVERAGEX(Sales, {body}), ALLEXCEPT(Sales, Sales[Prod])))"),
         ] {
+            let count = of.replace("AVERAGEX", "COUNTX");
             for q in [
-                format!("EVALUATE SUMMARIZECOLUMNS(Prod[Name], \"a\", {of}) ORDER BY Prod[Name]"),
                 format!(
-                    "EVALUATE ADDCOLUMNS(DISTINCT(Prod[Name]), \"a\", CALCULATE({of})) ORDER BY Prod[Name]"
+                    "EVALUATE SUMMARIZECOLUMNS(Prod[Name], \"a\", {of}, \"n\", {count}) ORDER BY Prod[Name]"
+                ),
+                format!(
+                    "EVALUATE ADDCOLUMNS(DISTINCT(Prod[Name]), \"a\", CALCULATE({of}), \"n\", CALCULATE({count})) \
+                     ORDER BY Prod[Name]"
                 ),
             ] {
                 let rows = all_ways(&mut s, &q);
                 assert_eq!(rows.len(), 12, "{q}");
-                assert!(rows.iter().all(|r| r["[a]"] == json!(value)), "{q}: {rows:?}");
+                // (one product is rounded once, as the exact sum is)
+                let mean = |n: f64| value * n / n;
+                for r in &rows {
+                    let n = r["[n]"].as_f64().unwrap();
+                    assert!(n > 0.0 && r["[a]"] == json!(mean(n)), "{q}: {r}");
+                }
             }
         }
     }
@@ -4693,7 +5359,8 @@ fn a_constants_average_is_the_constant() {
         .iter()
         .map(|r| r["Prod[Name]"].clone())
         .collect();
-    assert_eq!(names, ["P01", "P02", "P03"]);
+    // (the sums of 3, 6 and 12 of them are rounded up)
+    assert_eq!(names, ["P03", "P06", "P12"]);
 }
 
 /// Where a grouping has far more cells than rows, each row holds the number of its cell. A total kept
@@ -4792,11 +5459,10 @@ fn the_whole_numbers_of_a_querys_table_add_up_exactly() {
     }
 }
 
-/// The average of equal values is that value on every path, however many they are: rounding their sum
-/// put it a last bit aside for some counts, so products that tie were ranked apart, and not alike by the
-/// storage engine and the reference (G319).
+/// The average of equal values is their exact sum by their count on every path, a last bit aside for some counts as Power BI
+/// Desktop's is (G560): products are then ranked apart, but alike by the storage engine and the reference (G319).
 #[test]
-fn the_average_of_equal_values_is_that_value() {
+fn the_average_of_equal_values_is_their_sum_by_their_count() {
     let mut d = Few::new();
     for id in 1..=30 {
         d.row("Prod", &[("Id", CellValue::Int(id))]);
@@ -4812,24 +5478,49 @@ fn the_average_of_equal_values_is_that_value() {
         }
     }
     let mut s = session(&d.0);
-    for average in [
-        "AVERAGEX(FILTER(Sales, Sales[Qty] >= 0), -(0.1))",
-        "AVERAGEX(Sales, -Sales[Weight])",
-        "AVERAGEX(Sales, IF(Sales[Qty] > 2, 0.7, 0.7))",
-        "AVERAGEX(VALUES(Sales[Qty]), CALCULATE(MAX(Sales[Weight])))",
+    // (the rows averaged of the product `id`)
+    let every = |id: i64| id;
+    for (average, value, rows) in [
+        (
+            "AVERAGEX(FILTER(Sales, Sales[Qty] >= 0), -(0.1))",
+            -0.1,
+            every as fn(i64) -> i64,
+        ),
+        ("AVERAGEX(Sales, -Sales[Weight])", -0.1, every),
+        ("AVERAGEX(Sales, IF(Sales[Qty] > 2, 0.7, 0.7))", 0.7, every),
+        (
+            "AVERAGEX(VALUES(Sales[Qty]), CALCULATE(MAX(Sales[Weight])))",
+            0.1,
+            |id| id.min(7),
+        ),
     ] {
-        // every product ties with the first one
+        let means: Vec<f64> = (1..=30)
+            .map(|id| {
+                let n = rows(id) as f64;
+                value * n / n
+            })
+            .collect();
+        let most = means.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let least = means.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(least < most, "{average}");
+        let first = means.iter().filter(|x| **x == most).count();
+        // the last rank: those that are above the least
+        let last = 1 + means.iter().filter(|x| **x > least).count();
         let q = format!(
             "EVALUATE ROW(\"n\", COUNTROWS(TOPN(1, ADDCOLUMNS(VALUES(Prod[Id]), \"a\", CALCULATE({average})), [a])), \
              \"r\", MAXX(Prod, RANKX(ALLNOBLANKROW(Prod[Id]), CALCULATE({average}))))"
         );
         let rows = all_ways(&mut s, &q);
-        assert_eq!(rows, [json!({"[n]": 30, "[r]": 1})], "{average}");
+        assert_eq!(rows, [json!({"[n]": first, "[r]": last})], "{average}");
         // and in a grouping, computed for all the products at once
         let q = format!(
             "EVALUATE ROW(\"n\", COUNTROWS(TOPN(1, SUMMARIZECOLUMNS(Prod[Id], \"a\", {average}), [a])))"
         );
-        assert_eq!(all_ways(&mut s, &q), [json!({"[n]": 30})], "{average} by product");
+        assert_eq!(
+            all_ways(&mut s, &q),
+            [json!({"[n]": first})],
+            "{average} by product"
+        );
     }
 }
 
@@ -5407,11 +6098,10 @@ fn allnoblankrow_keeps_the_blanks_of_its_own_table() {
     }
 }
 
-/// A table of columns alone under a filter on a measure that a blank passes leaves out the rows without
-/// a value, whichever evaluator answers (G355); "Show items with no data" keeps them, and a measure
-/// that is 0 there is a value.
+/// A table of columns alone under a filter on a measure that a blank passes shows the rows without a value, whichever
+/// evaluator answers, as Power BI Desktop 2.161.851.0 does (G355).
 #[test]
-fn a_measure_filter_alone_leaves_out_rows_without_a_value() {
+fn a_measure_filter_alone_that_a_blank_passes_keeps_rows_without_a_value() {
     let mut d = Few::new();
     for (k, n) in [(1, Some(3)), (2, Some(9)), (3, None), (4, None)] {
         let name = format!("p{k}");
@@ -5435,10 +6125,18 @@ fn a_measure_filter_alone_leaves_out_rows_without_a_value() {
     );
     run(&mut s, "report.new", json!({}));
     let page = json!(s.report.as_ref().map(|r| r.pages[0].name.clone()));
-    for (measure, all, want) in [
-        ("[Units]", false, json!([["p1"]])),
-        ("[Units]", true, json!([["p1"], ["p3"], ["p4"]])),
-        ("[Zero]", false, json!([["p1"], ["p3"], ["p4"]])),
+    for (measure, (op, value), all, want) in [
+        (
+            "[Units]",
+            ("<=", json!(4)),
+            false,
+            json!([["p1"], ["p3"], ["p4"]]),
+        ),
+        ("[Units]", ("<=", json!(4)), true, json!([["p1"], ["p3"], ["p4"]])),
+        ("[Zero]", ("<=", json!(4)), false, json!([["p1"], ["p3"], ["p4"]])),
+        // (is blank)
+        ("[Units]", ("=", json!(null)), false, json!([["p3"], ["p4"]])),
+        ("[Units]", (">", json!(4)), false, json!([["p2"]])),
     ] {
         let v = run(
             &mut s,
@@ -5450,7 +6148,7 @@ fn a_measure_filter_alone_leaves_out_rows_without_a_value() {
         run(
             &mut s,
             "visual.filter",
-            json!({"page": page, "visual": v, "field": measure, "op": "<=", "value": 4}),
+            json!({"page": page, "visual": v, "field": measure, "op": op, "value": value}),
         );
         if all {
             run(
@@ -5469,16 +6167,19 @@ fn a_measure_filter_alone_leaves_out_rows_without_a_value() {
                 json!({"page": page, "visual": v, "offset": 0, "limit": 100}),
             );
             super::super::set_row_by_row_first(false);
-            assert_eq!(got["data"]["rows"], want, "{measure}, all {all}, by row {by_row}");
+            assert_eq!(
+                got["data"]["rows"], want,
+                "{measure} {op} {value}, all {all}, by row {by_row}"
+            );
         }
     }
 }
 
-/// A table of columns alone lists the blank member of a one-to-one partner when a filter on a measure keeps
-/// it, as a table that shows the measure does: the sales of a product without a row in `Info` have no
-/// grade, and are more than 2, under a filter on `Prod` too. Only the row-by-row evaluator listed it.
+/// A table of columns alone does not list the blank member of a one-to-one partner, though a filter on a measure keeps it
+/// and a table that shows the measure lists it: the sales of a product without a row in `Info` have no grade, and are more
+/// than 2, under a filter on `Prod` too. Power BI Desktop 2.161.851.0 (G778).
 #[test]
-fn a_measure_filter_alone_keeps_the_blank_member_of_a_partner() {
+fn a_measure_filter_alone_lists_no_blank_member_of_a_partner() {
     let mut d = Few::new();
     for (k, n) in [(1, 3), (2, 9), (3, 1)] {
         let name = text(format!("p{k}"));
@@ -5514,7 +6215,7 @@ fn a_measure_filter_alone_keeps_the_blank_member_of_a_partner() {
         let all = json!({"page": page, "visual": v, "offset": 0, "limit": 100});
         let got = run(&mut s, "visual.rows", all);
         super::super::set_row_by_row_first(false);
-        assert_eq!(got["data"]["rows"], json!([[null], [5]]), "by row {by_row}");
+        assert_eq!(got["data"]["rows"], json!([[5]]), "by row {by_row}");
     }
 }
 
@@ -5696,6 +6397,7 @@ fn rare_rows_answer_as_the_general_evaluator() {
 /// of a text included, and a sum it adds for each group is one scan for all of them.
 #[test]
 fn groups_of_rows_and_their_sums_are_read_at_once() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut d = Few::new();
     for i in 0..60i64 {
         let tag = [text("a"), text("A"), CellValue::Null, text("b")][i as usize % 4].clone();
@@ -5793,6 +6495,7 @@ fn a_decimal_number_read_by_key_stays_one_beside_a_currency() {
 /// among those numbers. A running total over a DirectQuery source lost every row but one.
 #[test]
 fn cells_find_their_groups_among_the_combinations_rows_hold() {
+    let _evaluator = crate::preview::by_evaluator();
     let day = |k: i64| CellValue::DateTime(44_200.0 + k as f64);
     let mut d = Few::new();
     for k in 0..90 {
@@ -5899,3 +6602,47 @@ fn measures_read_twice_at_each_level_are_followed_once() {
 mod comboset;
 #[path = "preview_eval_subtotals_tests.rs"]
 mod subtotals;
+
+/// `MINX` and `MAXX` of true and false are refused on every path, as Desktop refuses them (G285).
+#[test]
+fn the_least_of_true_and_false_is_refused_on_every_path() {
+    let mut d = Few::new();
+    for (k, n) in [(1, 5), (1, -5), (2, 7), (2, 7)] {
+        d.row(
+            "Sales",
+            &[("Prod", CellValue::Int(k)), ("Qty", CellValue::Int(n))],
+        );
+    }
+    let mut s = session(&d.0);
+    for of in [
+        "MINX(Sales, Sales[Qty] > 0)",
+        "MAXX(VALUES(Sales[Qty]), [Units] > 0)",
+        "MAXX(Sales, Sales[Paid] = TRUE())",
+    ] {
+        for q in [
+            format!("EVALUATE SUMMARIZECOLUMNS(Sales[Prod], \"v\", {of})"),
+            format!("EVALUATE ROW(\"v\", {of})"),
+        ] {
+            for (way, a) in all_answers(&mut s, &q) {
+                let refused = matches!(&a, Err(e) if e.contains("values of type Boolean"));
+                assert!(refused, "{way} {q}: {}", shown(&a));
+            }
+        }
+    }
+}
+
+/// The texts of a query's own column are stored as a model's are: two spellings are the first one met (G404).
+#[test]
+fn a_querys_column_holds_one_spelling_of_a_text() {
+    let mut d = Few::new();
+    for n in [1, 2, 3] {
+        d.row("Sales", &[("Qty", CellValue::Int(n))]);
+    }
+    let mut s = session(&d.0);
+    let q = "DEFINE COLUMN Sales[Word] = SWITCH(Sales[Qty], 1, \"ab\", 2, \"AB\", \"b\") \
+             EVALUATE SUMMARIZECOLUMNS(Sales[Word], \"v\", [Units]) ORDER BY Sales[Word]";
+    assert_eq!(
+        json!(all_ways(&mut s, q)),
+        json!([{"Sales[Word]": "ab", "[v]": 3}, {"Sales[Word]": "b", "[v]": 3}])
+    );
+}

@@ -8,6 +8,7 @@
 //! cargo run --release -p bicraft-data --example load_bench -- rows N [any] [FILE.m]
 //! cargo run --release -p bicraft-data --example load_bench -- query FILE.m
 //! cargo run --release -p bicraft-data --example load_bench -- model FILE.m
+//! cargo run --release -p bicraft-data --example load_bench -- asked FILE.m
 //! ```
 //!
 //! `FILE` is the engine bench's `Ventes` (`cargo xtask engine-bench gen --rows N --out DIR`), or
@@ -22,6 +23,10 @@
 //! then encoded, the hierarchy of each column built (`bicraft-pbix` writes and checks them
 //! after). It gives the seconds of both and a hash of everything encoded, by which two builds are
 //! compared.
+//!
+//! `asked` takes them as far as the first question about a table just imported does: into columns that hold the
+//! code of each row in four bytes. It gives the seconds to read them, then to number those that waited, and a
+//! hash of the codes and the values.
 
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -38,7 +43,8 @@ use bicraft_data::m::{Chunked, load_m_chunks};
 use bicraft_data::{CellValue, Chunk, DataType, Limits, SourceOptions, Values};
 use bicraft_vertipaq::encode::{EncodeOptions, encode_coded_on};
 use bicraft_vertipaq::system::{
-    AttributeHierarchyOptions, Collation, TextStorage, build_attribute_hierarchy_with,
+    AttributeHierarchyOptions, Collation, TextStorage, build_attribute_hierarchy_with, build_text_hierarchy,
+    text_places,
 };
 use bicraft_vertipaq::{CodedColumn, EncodingKind, GrowingColumn, LogicalType};
 
@@ -165,8 +171,14 @@ fn main() -> ExitCode {
         ["model", file] => std::fs::read_to_string(file)
             .map_err(|e| e.to_string())
             .and_then(|q| model(&q, &beside(Path::new(file)))),
+        ["asked", file] => std::fs::read_to_string(file)
+            .map_err(|e| e.to_string())
+            .and_then(|q| asked(&q, &beside(Path::new(file)))),
         [file] => run(Path::new(file)),
-        _ => Err("FILE | import FILE.csv | rows N [any] [FILE.m] | query FILE.m | model FILE.m".into()),
+        _ => Err(
+            "FILE | import FILE.csv | rows N [any] [FILE.m] | query FILE.m | model FILE.m | asked FILE.m"
+                .into(),
+        ),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -285,7 +297,7 @@ fn append(all: &mut Vec<(DataType, GrowingColumn)>, chunk: Chunk) {
     let pairs = all.iter_mut().zip(chunk.into_columns());
     let one = |i: usize, column: &mut GrowingColumn, values: Values| {
         let start = Instant::now();
-        values.grow(column, &on_pool).unwrap();
+        values.grow(column, false, &on_pool).unwrap();
         APPENDED[i % APPENDED.len()].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
     };
     if cells < 1 << 18 {
@@ -340,10 +352,7 @@ fn model(query: &str, opts: &SourceOptions) -> Result<(), String> {
     if std::env::var_os("COLUMNS_TOO").is_some() {
         for (i, (_, c)) in all.iter().enumerate() {
             let s = APPENDED[i % APPENDED.len()].load(Relaxed) as f64 / 1e9;
-            println!(
-                "  column {i}: {s:.3} s coded, {} distinct",
-                c.distinct().len() - 1
-            );
+            println!("  column {i}: {s:.3} s coded, {} distinct", c.distinct_len() - 1);
         }
         if std::env::var_os("LOADED_ONLY").is_some() {
             println!("{loaded:.3} s ({read:.3} read), peak {load_peak:.0} MB");
@@ -355,10 +364,10 @@ fn model(query: &str, opts: &SourceOptions) -> Result<(), String> {
     let start = Instant::now();
     // those of the most distinct values first, as many at once as there are threads
     let mut order: Vec<usize> = (0..all.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(all[i].1.distinct().len()));
+    order.sort_by_key(|&i| std::cmp::Reverse(all[i].1.distinct_len()));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let distinct: Vec<usize> = all.iter().map(|(_, c)| c.distinct().len() - 1).collect();
+    let distinct: Vec<usize> = all.iter().map(|(_, c)| c.distinct_len() - 1).collect();
     let all: Vec<_> = all.into_iter().map(|c| std::sync::Mutex::new(Some(c))).collect();
     let (all, order, next) = (&all, &order, &next);
     let mut hashes: Vec<(usize, u64, f64)> = std::thread::scope(|s| {
@@ -397,6 +406,63 @@ fn model(query: &str, opts: &SourceOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn asked(query: &str, opts: &SourceOptions) -> Result<(), String> {
+    let mut all: Vec<(DataType, GrowingColumn)> = Vec::new();
+    let start = Instant::now();
+    let mut sink = |c: Chunk| {
+        if all.is_empty() {
+            let empty = |c: &bicraft_data::ChunkColumn| (c.data_type, GrowingColumn::default());
+            all = c.columns().iter().map(empty).collect();
+        }
+        let pairs = all.iter_mut().zip(c.into_columns()).collect();
+        bicraft_scan::pool::each(pairs, |i, (to, c): (&mut (DataType, GrowingColumn), _)| {
+            let start = Instant::now();
+            c.values.grow(&mut to.1, false, &on_pool).unwrap();
+            APPENDED[i % APPENDED.len()].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        });
+        Ok(())
+    };
+    if let Chunked::Whole(_) = load_m_chunks(query, opts, &mut sink).map_err(|e| e.to_string())? {
+        return Err("the query is not read by columns".into());
+    }
+    let read = start.elapsed().as_secs_f64();
+    let read_cpu = usage().map_or(f64::NAN, |u| u.0);
+    let mut columns = Vec::new();
+    for (_, c) in numbered(all) {
+        let (distinct, rows) = (c.distinct_len(), c.codes().len());
+        let (values, codes) = c.into_parts();
+        // (the evaluator holds them so)
+        let codes = codes.into_flat().unwrap_or_else(|codes| {
+            bicraft_scan::pool::filled(codes.len(), |from, out| codes.copy_to(from, out))
+        });
+        columns.push((distinct, rows, (values, codes)));
+    }
+    let done = start.elapsed().as_secs_f64();
+    let (cpu, peak) = usage().unwrap_or((f64::NAN, f64::NAN));
+    let mut hash = 0u64;
+    let mut add = |n: u64| hash = (hash.rotate_left(7) ^ n).wrapping_mul(0x0100_0000_01b3);
+    for (i, (distinct, _, (values, codes))) in columns.iter().enumerate() {
+        codes.iter().for_each(|c| add(u64::from(*c)));
+        let text = match values {
+            bicraft_vertipaq::Parts::Cells(v) => format!("{v:?}"),
+            bicraft_vertipaq::Parts::Texts(t) => format!("{:?}", t.cells()),
+            bicraft_vertipaq::Parts::Numbers(n) => format!("{:?}", n.cells()),
+        };
+        text.bytes().for_each(|b| add(u64::from(b)));
+        if std::env::var_os("COLUMNS_TOO").is_some() {
+            let s = APPENDED[i % APPENDED.len()].load(Relaxed) as f64 / 1e9;
+            println!("  column {i}: {s:.3} s, {distinct} distinct");
+        }
+    }
+    let rows = columns.first().map_or(0, |c| c.1);
+    println!(
+        "{done:.3} s ({read:.3} read), cpu {cpu:.2} s ({read_cpu:.2} read), peak {peak:.0} MB, {} columns, {rows} rows, \
+         checksum {hash:016x}",
+        columns.len()
+    );
+    Ok(())
+}
+
 /// A hash of the files of a column and of its hierarchy.
 fn encoded(data_type: DataType, mut column: CodedColumn) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
@@ -409,7 +475,7 @@ fn encoded(data_type: DataType, mut column: CodedColumn) -> u64 {
         _ => LogicalType::String,
     };
     let mut at = Instant::now();
-    let many = column.distinct().len() > 1 << 19;
+    let many = column.distinct_len() > 1 << 19;
     let mut stage = |name: &str| {
         if std::env::var_os("COLUMNS_TOO").is_some() && many {
             println!("    {name} {:.3} s", at.elapsed().as_secs_f64());
@@ -429,22 +495,27 @@ fn encoded(data_type: DataType, mut column: CodedColumn) -> u64 {
     let enc = encode_coded_on(&column, logical, &options, &run).unwrap();
     stage("files");
     let blank = column.first_row(0).is_some();
-    let pairs = enc.ids.iter().zip(column.distinct()).skip(usize::from(!blank));
-    let mut entries: Vec<(u32, CellValue)> = pairs.map(|(id, v)| (*id, v.clone())).collect();
-    // values stored as one (0 and -0) have one id
-    if !entries.is_sorted_by(|a, b| a.0 < b.0) {
-        let mut seen = std::collections::HashSet::new();
-        entries.retain(|(id, _)| seen.insert(*id));
-    }
-    stage("entries");
-    let options = AttributeHierarchyOptions {
-        sort_by: None,
-        id_to_pos: enc.stats.kind == EncodingKind::Hash,
+    let h = if let Some(texts) = column.pool() {
+        let places = text_places(texts, &Collation::for_culture("en-US"));
+        build_text_hierarchy(texts, places, blank).unwrap()
+    } else {
+        let pairs = enc.ids.iter().zip(column.distinct()).skip(usize::from(!blank));
+        let mut entries: Vec<(u32, CellValue)> = pairs.map(|(id, v)| (*id, v.clone())).collect();
+        // values stored as one (0 and -0) have one id
+        if !entries.is_sorted_by(|a, b| a.0 < b.0) {
+            let mut seen = std::collections::HashSet::new();
+            entries.retain(|(id, _)| seen.insert(*id));
+        }
+        stage("entries");
+        let options = AttributeHierarchyOptions {
+            sort_by: None,
+            id_to_pos: enc.stats.kind == EncodingKind::Hash,
+        };
+        build_attribute_hierarchy_with(&entries, &Collation::for_culture("en-US"), &options).unwrap()
     };
-    let h = build_attribute_hierarchy_with(&entries, &Collation::for_culture("en-US"), &options).unwrap();
     stage("hierarchy");
     let mut hash = std::collections::hash_map::DefaultHasher::new();
-    (enc.idf, enc.idfmeta, enc.dictionary, enc.hidx, h.members).hash(&mut hash);
+    (enc.idf, enc.idfmeta, enc.dictionary, enc.hidx, h.members()).hash(&mut hash);
     hash.finish()
 }
 

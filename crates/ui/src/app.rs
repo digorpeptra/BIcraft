@@ -294,6 +294,8 @@ pub enum Then {
     GetData(crate::get_data::Step),
     /// The answer of a Data source settings command ([`crate::source_settings::answer`]).
     SourceSettings(crate::source_settings::Step),
+    /// The answer of `view.kept`, for the Options dialog ([`crate::kept_page::answer`]).
+    Kept,
     /// The answer of one of the Power Query editor's commands ([`crate::pq_editor::answer`]).
     Pq(crate::pq_editor::Step),
     /// The answer of a rich content command (`crate::rich`: insert, edit, format).
@@ -334,6 +336,8 @@ pub enum Then {
     Databases(u64),
     /// The sources of a report whose refresh was refused its files ([`crate::file_access::answer`]).
     FileAccess,
+    /// The same, for the dialog of the project's data ([`crate::data_age::answer`]).
+    DataFolder,
     /// The rows of tables just loaded, and what their load said ([`crate::data_load::answer`]).
     Loaded(String),
     /// The answers of Mark as date table ([`crate::mark_date_dialog::answer`]).
@@ -616,7 +620,7 @@ pub struct App {
     pub prefs: Prefs,
     /// The shell's services.
     pub shell: Shell,
-    fonts: bool,
+    pub(crate) fonts: bool,
     pub(crate) pages: Option<Pages>,
     /// The snapshots and the visuals' rows received, freed off the window's thread.
     pub(crate) kept: crate::discard::Kept,
@@ -652,7 +656,7 @@ pub struct App {
     pub last_action: Option<Value>,
     pub answers: u64,
     /// The theme applied to egui's style.
-    applied: Option<Brightness>,
+    pub(crate) applied: Option<Brightness>,
     /// The UI control channel's requests and waits (opt-in, [`crate::control`]).
     pub control: crate::control::Control,
     /// The last command answers (tag, result), newest last (the control channel's replies).
@@ -1381,6 +1385,22 @@ impl App {
                     table,
                 );
             }
+            Update::Writing(Some((table, rows))) => {
+                let rows = rows.to_string();
+                self.status = crate::tr!(
+                    self.lang,
+                    "Writing {table}, rows: {rows}…",
+                    "Écriture de {table}, lignes : {rows}…",
+                    table,
+                    rows,
+                );
+            }
+            Update::Writing(None) => {
+                self.status = self
+                    .lang
+                    .t("Putting the file together…", "Assemblage du fichier…")
+                    .to_string();
+            }
             Update::Snapshot(mut l) => {
                 // one counter for every document: the page cache never mixes two files
                 self.seq = self.seq.saturating_add(1);
@@ -1548,6 +1568,7 @@ impl App {
                     (Then::Show(id), r) if crate::source_settings::refused(self, id, &r) => {}
                     (Then::Loaded(said), r) => crate::data_load::answer(self, said, r),
                     (Then::FileAccess, r) => crate::file_access::answer(self, r),
+                    (Then::DataFolder, r) => crate::data_age::answer(self, r),
                     (Then::Show(id), r) => {
                         self.cmd.view = None;
                         self.cmd.result = Some((id, Some(r)));
@@ -1597,6 +1618,7 @@ impl App {
                     (Then::QuickValues(column), r) => crate::quick_dialog::values_answer(self, column, r),
                     (Then::GetData(step), r) => crate::get_data::answer(self, step, r),
                     (Then::SourceSettings(step), r) => crate::source_settings::answer(self, step, r),
+                    (Then::Kept, r) => crate::kept_page::answer(self, r),
                     (Then::Pq(step), r) => crate::pq_editor::answer(self, step, r),
                     (
                         Then::FormatProps {
@@ -3028,7 +3050,8 @@ impl App {
                     // it ends where the buttons of the last frame start
                     let right = egui::Id::unique("bicraft-status-right");
                     let taken = ui.data(|d| d.get_temp::<f32>(right)).unwrap_or(0.0);
-                    let room = (ui.available_width() - taken - 8.0).max(0.0);
+                    let data = crate::last_state::room(self);
+                    let room = (ui.available_width() - taken - data - 8.0).max(0.0);
                     let text = clip(&self.status, 160);
                     crate::keyboard::live_place(ui, "bicraft-status-message", |ui| {
                         ui.set_max_width(room);
@@ -3044,6 +3067,7 @@ impl App {
                             crate::keyboard::unsaid(ui.ctx(), r.id);
                         }
                     });
+                    crate::last_state::status(self, ui);
                     if self.pages.as_ref().is_some_and(Pages::busy) || self.faces.pending() {
                         ui.spinner();
                     }
@@ -3784,6 +3808,7 @@ impl App {
             }
             this.placed = Some(Placed { rect, zoom });
             crate::flash::paint(this, ui, rect, zoom);
+            crate::last_state::paint(this, ui, rect, zoom);
             this.page_input(ui, &resp, rect, zoom);
             crate::visual_table::show(this, ui, resp.id, rect, zoom);
             crate::point_keys::paint(this, ui, rect, zoom);
@@ -3924,8 +3949,9 @@ impl App {
             .filter(|v| v["fields"].as_array().is_some_and(|f| !f.is_empty()))
             .collect();
         let ready = bound.iter().filter(|v| !v["data"].is_null()).count();
+        let kept = bound.iter().filter(|v| crate::last_state::kept(v)).count();
         timings::mark(&format!(
-            "page shown, {ready} of {} visuals with their data",
+            "page shown, {ready} of {} visuals with their data, {kept} of an earlier session",
             bound.len()
         ));
     }
@@ -3966,7 +3992,7 @@ impl App {
             .with_gantt(&self.gantt)
             .with_scroll(&self.scroll)
             .with_rows(&further)
-            .with_today(self.today_serial())
+            .with_today(crate::pages::reference_day(&loaded.snap).or_else(|| self.today_serial()))
             .with_faces(self.faces.generation())
             .with_parts(bicraft_parts::answered())
             .with_grid(crate::canvas::grid_under(

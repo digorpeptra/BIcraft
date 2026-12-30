@@ -788,8 +788,14 @@ fn snapshot_exercise(data: &[u8]) {
     let mut file = b"BICRAFT-DATA\0\0\0\0\x01\0\0\0".to_vec();
     file.extend_from_slice(&(packed.len() as u64).to_le_bytes());
     file.extend_from_slice(&packed);
-    let _ = store::read_snapshot(&file, &limits);
+    let whole = store::read_snapshot(&file, &limits);
     let _ = store::read_head(&file[..]);
+    // what is read is written again, and a table may be left in the file
+    if let Ok(snap) = whole {
+        store::write_snapshot(&snap).unwrap();
+        let some = store::read_some(&file[..], &limits, &|name| name.len() % 2 == 0, &mut |_| Ok(()));
+        assert_eq!(some.unwrap().tables.len(), snap.tables.len());
+    }
 }
 
 #[test]
@@ -819,7 +825,7 @@ fn data_snapshot() {
             name: "T".into(),
             fingerprint: 7,
             origin: "m".into(),
-            data,
+            columns: data.try_into().unwrap(),
         }],
     })
     .unwrap();

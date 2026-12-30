@@ -50,7 +50,7 @@ impl TlsServer {
                     base.clone(),
                     Arc::clone(&answer),
                 );
-                std::thread::spawn(move || {
+                let _ = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
                     let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
                     let Ok(conn) = rustls::ServerConnection::new(config) else {
                         return;

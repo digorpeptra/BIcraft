@@ -501,8 +501,53 @@ pub fn value_at(
             };
             structural(v, &p, &svc.metadata, 0, &mut budget)
         }
+        // entities that live in another one, as a list
+        (
+            Some((
+                svc,
+                Property {
+                    shape: Shape::Navigation { target, .. },
+                    ..
+                },
+            )),
+            Some(Value::Array(items)),
+        ) => {
+            budget = budget.checked_sub(items.len()).ok_or_else(|| {
+                let message = format!(
+                    "OData.Feed: {} has more values than the row cap allows",
+                    http::clip(&url)
+                );
+                ConnectError::new(ConnectErrorKind::Limit, message)
+            })?;
+            let entities = items.iter().map(|v| as_sent(v, &target, svc, &mut budget));
+            Ok(RemoteValue::List(entities.collect::<Result<_, _>>()?))
+        }
         _ => any_value(held.unwrap_or(doc), 0, &mut budget),
     }
+}
+
+/// The entity `v` of the type `ty` with the fields it was sent with: those `$metadata` describes have their
+/// types (a decimal or a 64-bit number may come as a text), the others what JSON says.
+fn as_sent(v: &Value, ty: &str, svc: &Service, budget: &mut usize) -> Result<RemoteValue, ConnectError> {
+    let Value::Object(fields) = v else {
+        return any_value(v, 0, budget);
+    };
+    let own = fields.get("@odata.type").and_then(Value::as_str);
+    let own = own.and_then(|t| svc.metadata.entities.get(t.trim_start_matches('#')));
+    let columns = own
+        .or_else(|| svc.metadata.entities.get(ty))
+        .map_or(&[][..], |t| &t.columns);
+    let field = |(name, v): (&String, &Value)| {
+        let p = columns.iter().find(|c| c.name == *name && !c.is_navigation());
+        let v = match p {
+            Some(p) => structural(v, p, &svc.metadata, 0, budget)?,
+            None => any_value(v, 0, budget)?,
+        };
+        Ok((name.clone(), v))
+    };
+    Ok(RemoteValue::Record(
+        fields.iter().map(field).collect::<Result<_, ConnectError>>()?,
+    ))
 }
 
 /// The fields of an entity that `columns` do not declare, as a record: those of its own type

@@ -69,6 +69,7 @@ fn query_detail_lists_the_column_store_requests() {
 
 #[test]
 fn query_detail_shows_a_repeat_answered_from_the_cache() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = star_with(3_000, false, true);
     s.execute("dax.clear_cache", &json!({})).unwrap();
     let first = detailed(&mut s, BY_CATEGORY);
@@ -131,6 +132,7 @@ fn query_detail_names_the_filters_pushed_into_a_request() {
 
 #[test]
 fn query_detail_names_a_sum_of_products_and_its_scans() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = star_with(3_000, false, true);
     s.execute("dax.clear_cache", &json!({})).unwrap();
     let margin = "SUMX(Ventes, Ventes[Montant] - Ventes[Quantite] * RELATED(Produit[PrixCatalogue]))";
@@ -168,9 +170,10 @@ fn query_detail_names_a_sum_of_products_and_its_scans() {
 
 #[test]
 fn query_detail_lists_the_scans_of_row_iterators() {
-    let mut s = star_with(3_000, false, true);
-    // a body evaluated once per combination of the values it reads, for one cell and for a
-    // grouping's cells at once (few enough of them: more go by blocks)
+    let _evaluator = crate::preview::by_evaluator();
+    let mut s = star_with(20_000, false, true);
+    // a body evaluated once per combination of the values it reads, few beside the rows, for one cell and
+    // for a grouping's cells at once (more of them go by blocks)
     let body = "IF(Ventes[Quantite] > 2, 1.5, 0.5)";
     for q in [
         format!("EVALUATE ROW(\"x\", SUMX(Ventes, {body}))"),
@@ -187,7 +190,7 @@ fn query_detail_lists_the_scans_of_row_iterators() {
         assert_eq!(it["answered"], true, "{it:#}");
         let scanned = it["rows_scanned"].as_u64().unwrap_or(0);
         let returned = it["rows_returned"].as_u64().unwrap_or(0);
-        assert!(scanned >= 3_000 && returned > 0 && returned < scanned, "{it:#}");
+        assert!(scanned >= 20_000 && returned > 0 && returned < scanned, "{it:#}");
         assert!(d["rows_scanned"].as_u64().unwrap_or(0) >= scanned, "{d:#}");
     }
     // a body that is one column: that column's aggregation over the kept rows
@@ -197,7 +200,7 @@ fn query_detail_lists_the_scans_of_row_iterators() {
     );
     let agg = aggregate_of(&d, "'Ventes'[Montant]").unwrap_or_else(|| panic!("{d:#}"));
     assert_eq!(agg["function"], "MAX", "{agg:#}");
-    assert!(agg["rows_scanned"].as_u64().unwrap_or(0) >= 3_000, "{agg:#}");
+    assert!(agg["rows_scanned"].as_u64().unwrap_or(0) >= 20_000, "{agg:#}");
 }
 
 #[test]

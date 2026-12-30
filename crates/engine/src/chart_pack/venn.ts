@@ -6,15 +6,17 @@
 // crates/render/src/chart_pack/venn.rs.
 "use strict";
 
-import { Out, PAD, Prim, cellLabel, cellText, circle, dressed, est, fit, fmtFixed, legend, legendAside, legendExtra, legendPlace, legendTitle, line, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { Out, PAD, Prim, cellLabel, cellText, circle, dressed, est, fit, fmtFixed, legend, legendAside, legendExtra, legendPlace, legendTitle, line, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, outlined, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
 import { Look, bar, blob, bold, color, dot, minimal, pushCard, valueLabel } from "./runtime/style";
 import { inked } from "./runtime/contrast";
-import { Cut, MAX_ROWS, nothing } from "./runtime/cuts";
+import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { word } from "./runtime/strings";
 import { TextOpts } from "./spec";
 
 /** Most sets the combination matrix draws (five sets or more). */
 export const MATRIX_SETS = 8;
+/** The smallest size of a count. */
+const SMALLEST = 8;
 /** Most combinations (columns) the matrix draws. */
 export const MATRIX_COMBOS = 40;
 
@@ -109,7 +111,7 @@ function matrix(sets: VennSet[], colors: string[], lk: Look, o: any, tl: TextOpt
         const bh = (count / most) * (bb - bt);
         const y = bb - bh;
         out.hits.push({ row: -1, prim: p.length, region: m, n: count });
-        p.push(bar(lk, xc - bw / 2, y, bw, bh, combo, "b"));
+        p.push(outlined(bar(lk, xc - bw / 2, y, bw, bh, combo, "b"), o, lk));
         if (showCounts) {
             const t = valueLabel(p, lk, xc, y, unitText(tl, count, most, lang, localNum(fmtFixed(count, 0), lang)), "n", 7, size);
             p[t] = dressed(p[t], tl);
@@ -141,7 +143,7 @@ function matrix(sets: VennSet[], colors: string[], lk: Look, o: any, tl: TextOpt
         p.push(dressed(text(ax + lw - 4, y, fit(s.name, ns, lw - 5.5), ns, lk.text, "end"), tg));
         const bw = (s.items.size / biggest) * (sw - 4);
         out.hits.push({ row: s.first, prim: p.length, set: j, n: s.items.size });
-        p.push(bar(lk, ax + lw, y - rh * 0.3, bw, rh * 0.6, colorOf(j), "l"));
+        p.push(outlined(bar(lk, ax + lw, y - rh * 0.3, bw, rh * 0.6, colorOf(j), "l"), o, lk));
     }
     return out;
 }
@@ -221,8 +223,8 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 24, 12 + lk.value - 10), lk.label);
     const tg = textIn(input, "legend", lk.name, lk.label);
     const showCounts = shownOr(tl, optBool(o, "showCounts", true));
-    const showLegend = shownOr(tg, true);
-    const place = legendPlace(input, "Top");
+    const place = legendPlace(input, "Top", w, h);
+    const showLegend = shownOr(tg, true) && place !== "";
     const legendTop = place !== "Bottom";
     const proportional = optBool(o, "proportional", false);
     const size = tl.set.size;
@@ -373,7 +375,7 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     }
     for (let j = 0; j < cs.length; j++) {
         out.hits.push({ row: sets[drawn[j]].first, prim: p.length, set: j, n: sets[drawn[j]].items.size });
-        p.push(inked(blob(lk, cs[j][0], cs[j][1], rs[j], colors[j], 0.35), "veil", j + 1));
+        p.push(inked(outlined(blob(lk, cs[j][0], cs[j][1], rs[j], colors[j], 0.35), o, lk), "veil", j + 1));
     }
     for (let j = 0; j < ellipses.length && j < k; j++) {
         out.hits.push({ row: sets[drawn[j]].first, prim: p.length, set: j, n: sets[drawn[j]].items.size });
@@ -388,9 +390,48 @@ export function layoutVenn(input: any, w: number, h: number): Out {
         for (let m = 1; m < 16; m++) {
             most = Math.max(most, counts[m]);
         }
+        const label = (m: number) => unitText(tl, counts[m], most, lang, localNum(fmtFixed(counts[m], 0), lang));
+        // small circles: the largest counts have a place, those that would lie over them are left out
+        const order: number[] = [];
         for (let m = 1; m < 16; m++) {
-            if (at[m].length === 2) {
-                const t = valueLabel(p, lk, at[m][0], at[m][1], unitText(tl, counts[m], most, lang, localNum(fmtFixed(counts[m], 0), lang)), "c", 0, size);
+            order.push(m);
+        }
+        order.sort((a, b) => counts[b] - counts[a] || a - b);
+        const fits = (size: number) => {
+            const boxes: number[][] = [];
+            const kept: boolean[] = [];
+            let zeros = 0;
+            let hidden = 0;
+            for (const m of order) {
+                if (at[m].length !== 2) {
+                    continue;
+                }
+                const half = est(label(m), size) / 2 + (lk.pills ? 5 : 0);
+                const tall = size * 0.42 + (lk.pills ? 3 : 0);
+                const b = [at[m][0] - half, at[m][1] - tall, at[m][0] + half, at[m][1] + tall];
+                if (!boxes.some((a) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3])) {
+                    boxes.push(b);
+                    kept[m] = true;
+                } else if (counts[m] > 0) {
+                    hidden++;
+                } else {
+                    zeros++;
+                }
+            }
+            return { kept, zeros, hidden };
+        };
+        // written smaller before any is left out
+        let small = size;
+        let found = fits(small);
+        while (found.zeros + found.hidden > 0 && small - 1 >= SMALLEST) {
+            small -= 1;
+            found = fits(small);
+        }
+        const { kept, hidden } = found;
+        cut(cuts, hidden === 1 ? "1 more combination not drawn" : "{0} more combinations not drawn", hidden);
+        for (let m = 1; m < 16; m++) {
+            if (kept[m]) {
+                const t = valueLabel(p, lk, at[m][0], at[m][1], label(m), "c", 0, small);
                 p[t] = dressed(p[t], tl);
                 out.hits.push({ row: -1, prim: t, region: m, n: counts[m] });
             }

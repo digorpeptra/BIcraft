@@ -1208,22 +1208,12 @@ fn no_row_is_seen(role: Role, file: &str) {
     let w = World::new();
     let other = w.other(role);
     // (each on a server of its own)
-    let (mut one, mut two) = std::thread::scope(|s| {
+    let (one, two) = std::thread::scope(|s| {
         let two = s.spawn(|| answers(&other, role, file));
         (answers(&w, role, file), two.join().unwrap())
     });
     let mut bad = leaks(&w, role, &one);
     bad.extend(leaks(&w, role, &two));
-    if role == Role::Failing {
-        // without data an export draws made-up values, from the visuals' random names
-        for t in [&mut one, &mut two] {
-            t.retain(|(q, _)| {
-                !["export_pdf", "export_png", "print"]
-                    .iter()
-                    .any(|x| q.contains(x))
-            });
-        }
-    }
     bad.extend(differ(role, &one, &two));
     if role != Role::Failing {
         let own = w.total(role).to_string();

@@ -214,8 +214,13 @@ impl Listed {
 
 /// Most rows of a text file checked against the types detected from its first ones.
 pub const CHECKED_ROWS: usize = 100_000;
-/// The same for files appended, which are read whole.
+/// Most rows of a local file looked at for decimals in its columns of whole numbers: past them the load says
+/// which column loses some.
+const CHECKED_DECIMALS: usize = 10_000_000;
+/// The same as [`CHECKED_ROWS`] for files appended, which are read whole.
 const CHECKED_APPENDED: usize = 5_000;
+/// The same for a source behind a connector, whose rows are read once and held.
+const CHECKED_FETCHED: usize = 20_000;
 /// The same for an item of a workbook, whose first rows are read apart from the rest.
 const CHECKED_WORKBOOK: usize = 5_000;
 
@@ -265,6 +270,33 @@ pub fn navigate(
 pub fn list(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Listed, Error> {
     let (path, opts, nav) = (path.to_string(), opts.clone(), nav.clone());
     super::on_eval_thread(move || run(kind, &path, &opts, &nav))
+}
+
+/// The items of the file `file` that the expression `binary` gives (Combine files' example file, a
+/// query of `opts.shared`), each `m` reading `binary` in the place of a path.
+pub fn binary_items(
+    binary: &str,
+    file: &str,
+    opts: &SourceOptions,
+    nav: &NavOptions,
+) -> Result<Listed, Error> {
+    if let Some(k @ (NavKind::Sqlite | NavKind::DuckDb | NavKind::Zip)) = NavKind::from_extension(file) {
+        return Err(Error::UnsupportedSource(format!(
+            "files of kind {} are not combined: open each one with Get data",
+            k.name()
+        )));
+    }
+    if NavKind::from_extension(file).is_none() {
+        return Err(Error::UnsupportedSource(
+            "a file with this extension is not read: filter the list to the files to combine first".into(),
+        ));
+    }
+    let (binary, file, opts, nav) = (binary.to_string(), file.to_string(), opts.clone(), nav.clone());
+    super::on_eval_thread(move || {
+        let (_, v) = value_of(&binary, &opts)?;
+        let head = bytes_head(&v, SNIFF_BYTES)?;
+        archive::items_of(&binary, &file, &head, (&opts, &nav))
+    })
 }
 
 fn run(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Listed, Error> {
@@ -362,7 +394,14 @@ fn value_of(expr: &str, opts: &SourceOptions) -> Result<(Interp, Value), Error> 
 /// ([`Interp::row_hint`], [`Interp::peek_rows`]).
 fn value_with_hint(expr: &str, opts: &SourceOptions, hint: Option<usize>) -> Result<(Interp, Value), Error> {
     let e = super::parser::parse(expr, &opts.limits)?;
-    let mut interp = Interp::new(opts, Vec::new());
+    let mut shared = Vec::with_capacity(opts.shared.len());
+    for (name, m) in &opts.shared {
+        shared.push((
+            Rc::from(name.as_str()),
+            Rc::new(super::parser::parse(m, &opts.limits)?),
+        ));
+    }
+    let mut interp = Interp::new(opts, shared);
     interp.row_hint = hint;
     interp.peek_rows = hint.is_some();
     match interp.eval(&e, &None) {
@@ -450,7 +489,12 @@ fn finish_checked(d: Draft, opts: &SourceOptions, nav: &NavOptions) -> Finished 
     let calls = |f: &str| d.steps.iter().any(|(_, e)| e.contains(f));
     let text_file = calls("Csv.Document(");
     let workbook = d.steps.iter().any(|(_, e)| e.starts_with("Excel.Workbook("));
-    let checked = text_file || calls("Json.Document(") || calls("Xml.Tables(");
+    let local = opts.connectors.is_empty();
+    let rows = match d.kind {
+        _ if local || workbook || nav.no_types => entered::DETECT_ROWS,
+        "Combined" => CHECKED_APPENDED,
+        _ => CHECKED_FETCHED,
+    };
     let skipped = d.skipped.iter().map(|(line, n)| Doubt::skipped(line, *n));
     let cut = d.cut.iter().map(|(line, n)| Doubt::cut(line, *n));
     let mut doubts: Vec<Doubt> = skipped
@@ -464,7 +508,7 @@ fn finish_checked(d: Draft, opts: &SourceOptions, nav: &NavOptions) -> Finished 
         hidden: d.hidden,
         error: None,
     };
-    let data: TableData = match first_rows(&d.steps, &last, entered::DETECT_ROWS, opts) {
+    let data: TableData = match first_rows(&d.steps, &last, rows, opts) {
         Ok(data) => data,
         Err(e) => {
             item.error = Some(e.to_string());
@@ -485,70 +529,85 @@ fn finish_checked(d: Draft, opts: &SourceOptions, nav: &NavOptions) -> Finished 
     if columns.is_empty() {
         return (item, doubts).into();
     }
-    // more rows of a file than those types are detected from: a local file's, those already
-    // read of one behind a connector
-    let start = |columns: &[Typed]| Check {
-        quoted: !text_file,
-        ..Check::new(columns, culture)
+    // more rows than those types are detected from: a local file's are read block by block, those of a
+    // source behind a connector were read above
+    let page = d.steps.first().map_or("", |(_, source)| source.as_str());
+    let guessed = text_file && nav.code_page.is_none() && page.contains("Encoding=125");
+    let start = |columns: &[Typed]| {
+        let mut check = Check::new(columns, culture);
+        check.quoted = !text_file;
+        if guessed {
+            check.columns = check.columns.into_iter().map(|w| w.guessed(culture)).collect();
+        }
+        check
     };
     let mut check = start(&columns);
-    if checked || workbook {
-        let local = opts.connectors.is_empty();
-        // a workbook's first rows are read once, each cell with its own type: a loaded column of numbers
-        // and a text among them (a total's label, `n/a`) holds texts only
-        let sheet = if !workbook || data.row_count() < entered::DETECT_ROWS {
-            None
-        } else {
-            value_of(&head(&d.steps, &last, CHECKED_WORKBOOK), opts).ok()
+    // a workbook's first rows are read once, each cell with its own type: a loaded column of numbers
+    // and a text among them (a total's label, `n/a`) holds texts only
+    let sheet = if !workbook || data.row_count() < entered::DETECT_ROWS {
+        None
+    } else {
+        value_of(&head(&d.steps, &last, CHECKED_WORKBOOK), opts).ok()
+    };
+    let read = |check: &mut Check| {
+        if workbook {
+            match &sheet {
+                Some((_, Value::Table(t))) => check.add_cells(t),
+                _ => check.add(&data),
+            }
+            return true;
+        }
+        if !local {
+            check.add(&data);
+            return true;
+        }
+        let rows = match item.kind.as_str() {
+            "Combined" => CHECKED_APPENDED,
+            // a workbook's texts are looked for in its first rows only
+            _ if workbook => CHECKED_WORKBOOK,
+            _ => return check.stream(&item.m, opts),
         };
-        let read = |check: &mut Check| {
-            if workbook {
-                match &sheet {
-                    Some((_, Value::Table(t))) => check.add_cells(t),
-                    _ => check.add(&data),
-                }
-                return true;
-            }
-            if !local {
-                return false;
-            }
-            let rows = match item.kind.as_str() {
-                "Combined" => CHECKED_APPENDED,
-                // a workbook's texts are looked for in its first rows only
-                _ if workbook => CHECKED_WORKBOOK,
-                _ => return check.stream(&item.m, opts),
-            };
-            first_rows(&d.steps, &last, rows, opts)
-                .map(|t| check.add(&t))
-                .is_ok()
-        };
-        // the columns whose later rows are of another type are read again as that one
-        for _ in 0..CHECKS {
-            if workbook && data.row_count() < entered::DETECT_ROWS {
-                check.add(&data);
-            } else if !read(&mut check) {
-                check = start(&columns);
-                check.add(&data);
-                break;
-            }
-            let Some(better) = check.retyped(culture) else {
-                break;
-            };
-            columns = better;
+        first_rows(&d.steps, &last, rows, opts)
+            .map(|t| check.add(&t))
+            .is_ok()
+    };
+    // the columns whose later rows are of another type are read again as that one
+    for _ in 0..CHECKS {
+        if workbook && data.row_count() < entered::DETECT_ROWS {
+            check.add(&data);
+        } else if !read(&mut check) {
             check = start(&columns);
+            check.add(&data);
+            break;
         }
-        if check.rows == 0 {
-            read(&mut check);
-        }
-        if workbook && local && data.row_count() >= entered::DETECT_ROWS {
-            decimals_after(&mut columns, &d, opts);
-        }
+        let Some(better) = check.retyped(culture) else {
+            break;
+        };
+        columns = better;
+        check = start(&columns);
     }
+    if check.rows == 0 {
+        read(&mut check);
+    }
+    if workbook && local && data.row_count() >= entered::DETECT_ROWS {
+        decimals_after(&mut columns, &d, opts);
+    }
+    let seen = if local { check.rows } else { data.row_count() };
     let watches = settled(&mut columns, check.columns);
     let named = match &nav.culture {
         Some(c) => format!(", {}", m_literal(c)),
         None => String::new(),
     };
+    let looked = match d.kind {
+        _ if workbook => entered::DETECT_ROWS,
+        "Combined" => CHECKED_APPENDED,
+        _ if local => CHECKED_ROWS,
+        _ => CHECKED_FETCHED,
+    };
+    // (a local workbook's own numbers are looked at above)
+    if seen >= looked && !(workbook && local) {
+        decimals_further(&mut columns, &d.steps, (&named, &watches), text_file, opts);
+    }
     let steps = type_steps(d.steps.clone(), &columns, &named, None);
     // the detected types must read the first rows; else the query stays untyped
     let last = |steps: &[(String, String)]| steps.last().map(|(n, _)| n.clone()).unwrap_or_default();
@@ -618,7 +677,8 @@ struct Typed {
     mixed: bool,
 }
 
-/// The columns of `data`, an item's first rows, with the types found.
+/// The columns of `data`, an item's first rows, with the types that the first
+/// [`entered::DETECT_ROWS`] have.
 fn typed_columns(data: &TableData, culture: &str, text_file: bool) -> Vec<Typed> {
     let mut out = Vec::with_capacity(data.columns().len());
     for (i, c) in data.columns().iter().enumerate() {
@@ -631,7 +691,8 @@ fn typed_columns(data: &TableData, culture: &str, text_file: bool) -> Vec<Typed>
             mixed: false,
         };
         let texts = || {
-            c.values.iter().filter_map(|v| match v {
+            let first = c.values.iter().take(entered::DETECT_ROWS);
+            first.filter_map(|v| match v {
                 CellValue::Text(t) if !t.trim().is_empty() => Some(t.as_str()),
                 _ => None,
             })
@@ -772,6 +833,63 @@ fn decimals_after(columns: &mut [Typed], d: &Draft, opts: &SourceOptions) {
     };
     for i in super::lib::source::fractions(&mut interp, &file, &d.name, d.kind) {
         if let Some(c) = columns.get_mut(i).filter(|c| c.ty == EnteredType::Whole) {
+            c.ty = EnteredType::Number;
+        }
+    }
+}
+
+/// Makes decimal the columns of whole numbers that have a decimal further than the rows their types were found
+/// from: the type would round it without a word. The rows are read once more, converted as the load does, and
+/// none is kept.
+fn decimals_further(
+    columns: &mut [Typed],
+    steps: &[(String, String)],
+    (culture, marks): (&str, &[Watch]),
+    text_file: bool,
+    opts: &SourceOptions,
+) {
+    let whole: Vec<&str> = columns
+        .iter()
+        .filter(|c| c.ty == EnteredType::Whole)
+        .map(|c| c.name.as_str())
+        .collect();
+    if whole.is_empty() {
+        return;
+    }
+    let mut steps = type_steps(steps.to_vec(), columns, culture, Some(marks));
+    let mut last = steps.last().map(|(n, _)| n.clone()).unwrap_or_default();
+    if text_file {
+        // the other columns' texts are passed over
+        let kept = format!(
+            "Table.SelectColumns({last}, {})",
+            text_list(whole.iter().copied())
+        );
+        last = "__bicraft_whole".into();
+        steps.push((last.clone(), kept));
+    }
+    let trace = crate::stamp::Trace::new();
+    let opts = SourceOptions {
+        trace: Some(trace.clone()),
+        ..opts.clone()
+    };
+    let most = match opts.connectors.is_empty() {
+        true => CHECKED_DECIMALS,
+        // its answer is held whole
+        false => usize::MAX,
+    };
+    let mut rows = 0usize;
+    let mut sink = |t: TableData, _: &[usize], restart: bool| -> Result<(), Error> {
+        rows = if restart { 0 } else { rows }.saturating_add(t.row_count());
+        match rows >= most {
+            true => Err(Error::LimitExceeded("enough rows".into())),
+            false => Ok(()),
+        }
+    };
+    // (a query that fails later is the load's to report; what was met until then counts)
+    let _ = super::load_m_streamed_counting(&let_text(&steps, &last), &opts, &mut sink);
+    let found = trace.rounded_columns();
+    for c in columns.iter_mut().filter(|c| c.ty == EnteredType::Whole) {
+        if found.iter().any(|(name, _)| *name == c.name) {
             c.ty = EnteredType::Number;
         }
     }
@@ -1737,6 +1855,10 @@ fn lined_up_draft(binary: &str, text: &str, name: String, code_page: i64, found:
     ];
     if let Some(names) = &found.names {
         promoted(&mut steps);
+        if found.ruled {
+            let step = "Table.Skip(#\"Promoted Headers\", 1)";
+            steps.push(("#\"Removed Top Rows\"".into(), step.into()));
+        }
         rename_step(&mut steps, names);
     }
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
@@ -4518,9 +4640,23 @@ fn html_drafts(binary: &str, url: &str, opts: &SourceOptions) -> Result<Vec<Draf
 /// (`Csv.Document(Web.Contents(…), …)`), and an HTML page as its tables
 /// (`Web.Page(Web.Contents(…)){n}[Data]`, [`html_drafts`]). An XML document is refused, and
 /// pages are never run as a browser would (no `Web.BrowserContents`). A ZIP archive lists as a file of that
-/// kind does ([`archive`]), and a file compressed with gzip as the text, JSON or XML file in it.
+/// kind does ([`archive`]), a workbook, a Parquet or a PDF file as well (told by its first bytes), and a file
+/// compressed with gzip as the text, JSON or XML file in it.
 pub fn web(url: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Vec<NavItem>, Error> {
     web_list(url, opts, nav).map(|l| l.items)
+}
+
+/// The extension of the kind of file that is no text, and no archive of files, a document's first bytes tell:
+/// a workbook of either form, a Parquet file, a PDF file.
+fn binary_file(head: &[u8]) -> Option<&'static str> {
+    const FIRST: [(&[u8], &str); 4] = [
+        (b"PK\x03\x04", "xlsx"),
+        (&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1], "xls"),
+        (b"PAR1", "parquet"),
+        (b"%PDF-", "pdf"),
+    ];
+    let told = FIRST.iter().find(|(first, _)| head.starts_with(first));
+    told.map(|(_, ext)| *ext)
 }
 
 /// [`web`], with the remarks on what a text file holds.
@@ -4537,6 +4673,10 @@ pub fn web_list(url: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Lis
         if zip || archive::is_archive(&head, &v) {
             let mut left = archive::budget(&opts);
             return archive::list_value(&binary, &v, &name, &mut left, (&opts, &nav));
+        }
+        if let Some(ext) = binary_file(&head) {
+            let (file, given) = (format!("{name}.{ext}"), (&opts, &nav));
+            return archive::items_of(&binary, &file, &head, given);
         }
         if crate::gunzip::is_gzip(&head) {
             let bytes = super::lib::misc::binary(&v).map_err(super::flow_error)?;

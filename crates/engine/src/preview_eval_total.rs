@@ -2,11 +2,11 @@
 //! holds, and what a running total carries from a day to the next (`preview_eval_sweep.rs`).
 //! Role: aggregate number
 
-use super::super::{V, currency, overflow, spread};
+use super::super::{V, currency, spread};
 use super::{Acc, Agg, ColData, ColId, Engine, Fail, scan};
 
 /// The groups added so far.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum Total {
     /// Rows, or values (`COUNT`, `COUNTBLANK`).
     Rows(u64),
@@ -93,6 +93,21 @@ impl Total {
             _ => {}
         }
     }
+
+    /// Adds what the running total `b` has more than `a`, which it went on from: exact sums and counts alone.
+    pub(super) fn add_between(&mut self, a: &Total, b: &Total) {
+        match (self, a, b) {
+            (Total::Rows(n), Total::Rows(a), Total::Rows(b)) => {
+                *n = n.saturating_add(b.saturating_sub(*a));
+            }
+            (Total::Exact(_, sum, n), Total::Exact(_, x, k), Total::Exact(_, y, m))
+            | (Total::Real(_, sum, n), Total::Real(_, x, k), Total::Real(_, y, m)) => {
+                *sum = sum.saturating_add(y.saturating_sub(*x));
+                *n = n.saturating_add(m.saturating_sub(*k));
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Engine<'_, '_> {
@@ -109,11 +124,10 @@ impl Engine<'_, '_> {
             Total::Rows(0) | Total::Exact(_, _, 0) | Total::Real(_, _, 0) | Total::Rank(None) => V::Blank,
             Total::Rows(n) => V::Num(*n as f64),
             Total::Exact(true, sum, n) => {
-                let r = match agg {
-                    Agg::Avg => currency::div_round(*sum, i128::from(*n)),
-                    _ => i64::try_from(*sum).ok(),
-                };
-                return r.map_or_else(overflow, |x| Ok(V::Cur(x)));
+                return Ok(V::amount_of(match agg {
+                    Agg::Avg => currency::div_wide(*sum, i128::from(*n)),
+                    _ => Some(*sum),
+                })?);
             }
             Total::Exact(false, sum, n) => match agg {
                 Agg::Avg => V::Num(*sum as f64 / *n as f64),

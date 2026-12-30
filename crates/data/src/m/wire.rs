@@ -39,6 +39,17 @@ pub trait ValueWriter {
     fn decimal(&mut self, t: &str) {
         self.value(RemoteValue::Decimal(t.to_string()));
     }
+    /// The decimal number `units` / 10^`scale`, written without its text; `false` when it is to be given to
+    /// [`ValueWriter::decimal`] instead: nothing was written.
+    fn scaled(&mut self, _units: i64, _scale: u32) -> bool {
+        false
+    }
+    /// The date and time `millis` milliseconds into the day `day` (counted from 1970-01-01), or that date alone
+    /// (0), written without its year and month; `false` when it is to be given to [`ValueWriter::value`]
+    /// instead: nothing was written.
+    fn moment(&mut self, _day: i64, _millis: u32) -> bool {
+        false
+    }
 }
 
 impl ValueWriter for Option<RemoteValue> {
@@ -73,10 +84,15 @@ impl ColumnChunk {
     pub(super) fn of_rows(
         rows: crate::connect::RemoteRows,
         declared: &[Option<DataType>],
+        steps: &Stepped,
         max_text: usize,
     ) -> Self {
         let count = rows.rows.len();
-        let mut cols: Vec<Col> = declared.iter().map(|d| Col::new(*d, count)).collect();
+        let of = |(d, c): (&Option<DataType>, &RemoteColumn)| Col {
+            stepped: steps.of(&c.name).is_some(),
+            ..Col::new(*d, count)
+        };
+        let mut cols: Vec<Col> = declared.iter().zip(&rows.columns).map(of).collect();
         for row in rows.rows {
             for (col, v) in cols.iter_mut().zip(row) {
                 col.value(v, max_text);
@@ -180,6 +196,28 @@ impl Untyped {
     }
 }
 
+/// The columns a type step of the query converts, by name, and the types a load gives them
+/// (`fastremote::typed`): their values are left to the general path, which converts them, but for blanks and
+/// for the numbers whose currency is the same number.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Stepped(pub(super) std::sync::Arc<Vec<(String, DataType)>>);
+
+impl Stepped {
+    fn of(&self, name: &str) -> Option<DataType> {
+        self.0.iter().find(|(n, _)| n == name).map(|(_, t)| *t)
+    }
+}
+
+/// Ten-thousandths past which a currency is left to the conversion, which knows where they end.
+const MOST: i64 = 9_000_000_000_000_000_000;
+
+/// The number `units` / 10^`scale` as a currency's ten-thousandths, when it has no more decimals.
+fn ten_thousandths(units: i64, scale: u32) -> Option<i64> {
+    let more = 10i64.checked_pow(4u32.checked_sub(scale)?)?;
+    let cents = units.checked_mul(more)?;
+    (-MOST..=MOST).contains(&cents).then_some(cents)
+}
+
 /// A sum the source made exactly as M's `List.Sum` gives it, a double.
 fn as_sum(v: RemoteValue) -> RemoteValue {
     match v {
@@ -197,6 +235,8 @@ struct Col {
     declared: Option<DataType>,
     /// A sum of a group ([`Untyped`]).
     sum: bool,
+    /// A type step converts its values ([`Stepped`]).
+    stepped: bool,
     built: Built,
 }
 
@@ -232,6 +272,7 @@ impl Col {
         Col {
             declared,
             sum: false,
+            stepped: false,
             built: match packed {
                 Some(p) => Built::Packed(p),
                 None if declared.is_none() => Built::Untyped(Box::new(Filled::new(None, true))),
@@ -289,6 +330,9 @@ impl Col {
 
     /// A source's value, a text of at most `max_text` bytes taken as it is.
     fn value(&mut self, v: RemoteValue, max_text: usize) {
+        if self.stepped {
+            return self.unconverted(v);
+        }
         let v = if self.sum { as_sum(v) } else { v };
         // a whole number of at most 15 digits into a whole-number column: the number its
         // conversion (an M double) and the column's coercion give back, without them
@@ -306,6 +350,25 @@ impl Col {
         match fastremote::direct(v, self.declared, max_text) {
             Ok(c) => self.cell(c),
             Err(v) => self.raw(v),
+        }
+    }
+
+    /// A value a type step converts: a blank stays one, a number of at most four decimals is the same
+    /// currency, and the general path converts any other.
+    fn unconverted(&mut self, v: RemoteValue) {
+        let currency = self.declared == Some(DataType::Decimal);
+        let same = match &v {
+            RemoteValue::Null => Some(CellValue::Null),
+            RemoteValue::Int(i) if currency && (-fastremote::WHOLE..=fastremote::WHOLE).contains(i) => {
+                ten_thousandths(*i, 0).map(CellValue::Decimal)
+            }
+            RemoteValue::Decimal(t) if currency => fastremote::decimal_cell(t, self.declared)
+                .filter(|c| matches!(c, CellValue::Decimal(n) if (-MOST..=MOST).contains(n))),
+            _ => None,
+        };
+        match same {
+            Some(c) => self.cell(c),
+            None => self.raw(v),
         }
     }
 
@@ -370,6 +433,8 @@ pub struct ColumnChunks<'a> {
     out: &'a mut dyn FnMut(Handed) -> Result<(), ConnectError>,
     /// The columns M gives no type ([`ColumnChunks::untyped`]).
     untyped: Untyped,
+    /// Those a type step converts ([`ColumnChunks::stepped`]).
+    steps: Stepped,
     columns: Vec<RemoteColumn>,
     started: bool,
     cols: Vec<Col>,
@@ -386,13 +451,40 @@ pub struct ColumnChunks<'a> {
 pub struct ChunkMaker {
     max_text: usize,
     untyped: Untyped,
+    steps: Stepped,
     columns: Vec<RemoteColumn>,
 }
 
 /// Chunks made by a [`ChunkMaker`], for [`ColumnChunks::hand_made`].
 pub struct MadeChunks(Vec<Handed>);
 
+impl MadeChunks {
+    /// Their rows.
+    pub fn row_count(&self) -> usize {
+        let rows = self.0.iter().map(|h| match h {
+            Handed::Rows(r) => r.rows.len(),
+            Handed::Columns(c) => c.row_count(),
+        });
+        rows.fold(0, usize::saturating_add)
+    }
+}
+
 impl ChunkMaker {
+    /// Hands `out` each chunk of the rows `write` writes as it fills, on this thread.
+    pub fn each(
+        &self,
+        out: &mut dyn FnMut(MadeChunks) -> Result<(), ConnectError>,
+        write: impl FnOnce(&mut ColumnChunks<'_>) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        let mut give = |h: Handed| out(MadeChunks(vec![h]));
+        let mut rows = ColumnChunks::new(self.max_text, &mut give)
+            .untyped(self.untyped.clone())
+            .stepped(self.steps.clone());
+        rows.begin(&self.columns)?;
+        write(&mut rows)?;
+        rows.hand_over()
+    }
+
     /// The chunks of the `count` rows `write` writes, each ended ([`ColumnChunks::end_row`]).
     pub fn make(
         &self,
@@ -404,7 +496,9 @@ impl ChunkMaker {
             made.push(h);
             Ok(())
         };
-        let mut rows = ColumnChunks::new(self.max_text, &mut keep).untyped(self.untyped.clone());
+        let mut rows = ColumnChunks::new(self.max_text, &mut keep)
+            .untyped(self.untyped.clone())
+            .stepped(self.steps.clone());
         rows.room = count.min(CHUNK_ROWS);
         rows.begin(&self.columns)?;
         write(&mut rows)?;
@@ -420,6 +514,7 @@ impl<'a> ColumnChunks<'a> {
         ChunkMaker {
             max_text: self.max_text,
             untyped: self.untyped.clone(),
+            steps: self.steps.clone(),
             columns: self.columns.clone(),
         }
     }
@@ -444,6 +539,7 @@ impl<'a> ColumnChunks<'a> {
             room: CHUNK_ROWS,
             out,
             untyped: Untyped::default(),
+            steps: Stepped::default(),
             columns: Vec::new(),
             started: false,
             cols: Vec::new(),
@@ -458,6 +554,12 @@ impl<'a> ColumnChunks<'a> {
     /// type the grouping gives them, or of type `any`, holds them.
     pub(super) fn untyped(mut self, of: Untyped) -> Self {
         self.untyped = of;
+        self
+    }
+
+    /// The columns a type step of the query converts: of the types it gives them.
+    pub(super) fn stepped(mut self, steps: Stepped) -> Self {
+        self.steps = steps;
         self
     }
 
@@ -483,13 +585,17 @@ impl<'a> ColumnChunks<'a> {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let declared = if self.untyped.holds(i) {
+                let step = self.steps.of(&c.name);
+                let declared = if step.is_some() {
+                    step
+                } else if self.untyped.holds(i) {
                     self.untyped.declared(i)
                 } else {
                     super::column_type(&remote::column_of(c).ty).ok().flatten()
                 };
                 Col {
                     sum: self.untyped.sum(i),
+                    stepped: step.is_some(),
                     ..Col::new(declared, self.room)
                 }
             })
@@ -588,7 +694,85 @@ impl<'a> ColumnChunks<'a> {
     }
 }
 
+/// Whole numbers up to this are doubles, each and exactly.
+const EXACT: i64 = 1 << 53;
+/// The powers of ten that are doubles exactly, those a scale is.
+const TENS: [f64; 19] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18,
+];
+/// The days, counted from 1970-01-01, of the years 1 to 9999.
+const DAYS: std::ops::RangeInclusive<i64> = -719_162..=2_932_896;
+/// 1970-01-01 as a cell's day.
+const UNIX_DAY: i64 = 25_569;
+
+impl ColumnChunks<'_> {
+    /// Appends `v` to the column whose turn it is when it holds packed numbers of the kind `of` finds.
+    fn packed(
+        &mut self,
+        v: f64,
+        of: impl FnOnce(&mut Values) -> Option<(&mut Vec<f64>, &mut Vec<bool>)>,
+    ) -> bool {
+        let Some(Col {
+            sum: false,
+            stepped: false,
+            built: Built::Packed(p),
+            ..
+        }) = self.cols.get_mut(self.at)
+        else {
+            return false;
+        };
+        let Some((values, blank)) = of(p) else {
+            return false;
+        };
+        values.push(v);
+        if !blank.is_empty() {
+            blank.push(false);
+        }
+        self.at = self.at.saturating_add(1);
+        true
+    }
+}
+
 impl ValueWriter for ColumnChunks<'_> {
+    /// (The quotient of two exact doubles is rounded once, as the text's double is.)
+    fn scaled(&mut self, units: i64, scale: u32) -> bool {
+        if let Some(Col {
+            stepped: true,
+            built: Built::Packed(Values::Decimal { values, blank }),
+            ..
+        }) = self.cols.get_mut(self.at)
+        {
+            let Some(cents) = ten_thousandths(units, scale) else {
+                return false;
+            };
+            values.push(cents);
+            if !blank.is_empty() {
+                blank.push(false);
+            }
+            self.at = self.at.saturating_add(1);
+            return true;
+        }
+        let ten = usize::try_from(scale).ok().and_then(|s| TENS.get(s));
+        let Some(ten) = ten.filter(|_| (-EXACT..=EXACT).contains(&units)) else {
+            return false;
+        };
+        self.packed(units as f64 / ten, |p| match p {
+            Values::Real { values, blank } => Some((values, blank)),
+            _ => None,
+        })
+    }
+
+    fn moment(&mut self, day: i64, millis: u32) -> bool {
+        if !DAYS.contains(&day) || millis >= 86_400_000 {
+            return false;
+        }
+        let cell = cv::ole_value(day.saturating_add(UNIX_DAY), i64::from(millis));
+        self.packed(cell, |p| match p {
+            Values::DateTime { values, blank } => Some((values, blank)),
+            _ => None,
+        })
+    }
+
     fn value(&mut self, v: RemoteValue) {
         let max_text = self.max_text;
         let Some(col) = self.col() else {
@@ -602,6 +786,9 @@ impl ValueWriter for ColumnChunks<'_> {
         let Some(col) = self.col() else {
             return;
         };
+        if col.stepped {
+            return col.raw(RemoteValue::Text(t.to_string()));
+        }
         if t.len() <= max_text
             && col.declared == Some(DataType::String)
             && let Built::Packed(Values::Texts(rows)) = &mut col.built
@@ -620,7 +807,7 @@ impl ValueWriter for ColumnChunks<'_> {
         let Some(col) = self.col() else {
             return;
         };
-        if col.sum {
+        if col.sum || col.stepped {
             return col.value(RemoteValue::Decimal(t.to_string()), max_text);
         }
         match fastremote::decimal_cell(t, col.declared) {
@@ -647,6 +834,109 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(", "),
         }
+    }
+
+    /// A decimal's units and scale (`None`: a blank), a day and its milliseconds.
+    type Row = (Option<(i64, u32)>, i64, u32);
+
+    /// A decimal written as its units and a moment written as its day are the rows their text and their year,
+    /// month and day make, blanks and years no date has among them.
+    #[test]
+    fn units_and_days_load_as_text_and_dates_do() {
+        let column = |name: &str, ty| RemoteColumn {
+            name: name.into(),
+            ty,
+            comparable: true,
+            padded_text: false,
+            binary_collation: None,
+        };
+        let columns = [
+            column("n", RemoteType::Decimal),
+            column("d", RemoteType::Date),
+            column("t", RemoteType::DateTime),
+        ];
+        let rows: Vec<Row> = (0..4_000i64)
+            .map(|i| {
+                let units = [
+                    i,
+                    -i * 7,
+                    i * 1_234_567_891,
+                    -9_007_199_254_740_991 + i,
+                    i64::MAX - i,
+                ];
+                let units = units[usize::try_from(i % 5).unwrap()];
+                let scaled = (i % 11 != 0).then_some((units, u32::try_from(i % 13).unwrap()));
+                (
+                    scaled,
+                    if i < 3_998 {
+                        -719_162 + i * 913
+                    } else {
+                        2_928_898 + i
+                    },
+                    u32::try_from(i * 21_599 % 86_400_000).unwrap(),
+                )
+            })
+            .collect();
+        assert!(!DAYS.contains(&rows[3_999].1));
+        let load = |rows: &[Row], quick: bool| {
+            let mut got = Vec::new();
+            let mut out = |h: Handed| -> Result<(), ConnectError> {
+                if let Handed::Columns(c) = h {
+                    got.extend(c.values.iter().map(describe));
+                }
+                Ok(())
+            };
+            let mut quickly = [0usize; 2];
+            let mut chunks = ColumnChunks::new(1 << 20, &mut out);
+            chunks.begin(&columns).unwrap();
+            for (n, day, millis) in rows {
+                match n {
+                    None => chunks.value(RemoteValue::Null),
+                    Some((units, scale)) if quick && chunks.scaled(*units, *scale) => quickly[0] += 1,
+                    Some((units, scale)) => {
+                        let digits = format!("{:0>20}", units.unsigned_abs());
+                        let (whole, part) = digits.split_at(20 - *scale as usize);
+                        let sign = if *units < 0 { "-" } else { "" };
+                        let whole = whole.trim_start_matches('0');
+                        let whole = if whole.is_empty() { "0" } else { whole };
+                        let dot = if part.is_empty() { "" } else { "." };
+                        chunks.decimal(&format!("{sign}{whole}{dot}{part}"));
+                    }
+                }
+                let (y, month, d) = bicraft_locale::calendar::civil_from_days(*day);
+                let (year, month, day_of) = (y as i32, month as u8, d as u8);
+                if quick && chunks.moment(*day, 0) {
+                    quickly[1] += 1;
+                } else {
+                    chunks.value(RemoteValue::Date {
+                        year,
+                        month,
+                        day: day_of,
+                    });
+                }
+                if !(quick && chunks.moment(*day, *millis)) {
+                    let (day, millis) = (day_of, *millis);
+                    chunks.value(RemoteValue::DateTime {
+                        year,
+                        month,
+                        day,
+                        millis,
+                    });
+                }
+                chunks.end_row().unwrap();
+            }
+            chunks.finish(columns.to_vec()).unwrap();
+            drop(chunks);
+            (got, quickly)
+        };
+        // (the last day is past the year 9999: it is left to the general path, and so is what follows it)
+        let ((quick, quickly), (slow, _)) = (load(&rows, true), load(&rows, false));
+        assert_eq!(quick, slow);
+        let dates = rows.get(..3_999).unwrap();
+        let (quick, slow) = (load(dates, true).0, load(dates, false).0);
+        assert_eq!(quick, slow);
+        assert!(quick.iter().all(|c| c.starts_with("packed")));
+        assert!(quickly[0] > 1_000 && quickly[1] > 3_900, "{quickly:?}");
     }
 
     /// G141: whole numbers written into a whole-number column are the rows the conversion and

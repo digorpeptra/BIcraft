@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::{
     Out, PAD, cell_label, cell_num, cell_text, est, fit, highlighted, hl_num, lang_of, look_of, opt_bool,
-    opt_color, opt_num, options_of, poly, rect, rows_of, text, text_in,
+    opt_color, opt_num, options_of, outlined, poly, rect, rows_of, text, text_in,
 };
 use crate::look::text_w;
 use crate::visual_words;
@@ -576,8 +576,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     let with_note = broken > 0;
     // the first column's labels on the left of their nodes, the last column's on the right: room
-    // beside the nodes for the widest of each (at most 30% of the width on each side)
-    let room = (w - 2.0 * PAD) * 0.3;
+    // beside the nodes for the widest of each (at most 30% of the width on each side, or the five
+    // letters that still name one)
+    let inner = w - 2.0 * PAD;
+    let room = (inner * 0.3).max((5.0 * 0.55 * size + 7.0).min(inner * 0.4));
     let (mut ml, mut mr) = (0.0f64, 0.0f64);
     if show_labels {
         for x in drawn.iter().filter_map(|&i| nodes.get(i)) {
@@ -818,8 +820,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             hit["fade"] = json!(true);
         }
         out.hit(x.first as i64, hit);
-        out.prims
-            .push(k.bar(x_of(x.col), x.y, node_w, x.h.max(1.0), &color(i), ""));
+        let bar = k.bar(x_of(x.col), x.y, node_w, x.h.max(1.0), &color(i), "");
+        out.prims.push(outlined(bar, o, &k));
     }
     let weight = if k.bold() { 600 } else { 400 };
     if show_labels {
@@ -843,7 +845,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             } else {
                 step - node_w - 8.0
             };
-            let label = fit(&x.label, size, avail);
+            let label = crate::room::name(&x.label, size, avail);
             if !label.is_empty() {
                 labs.push((i, y, label));
             }

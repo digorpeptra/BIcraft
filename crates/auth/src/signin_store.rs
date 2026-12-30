@@ -292,7 +292,9 @@ mod windows {
 pub mod files {
     //! One owner-only file per record.
 
+    #[cfg(unix)]
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::PathBuf;
 
@@ -357,6 +359,13 @@ pub mod files {
             }
         }
 
+        /// Where a file cannot be its owner's alone (WebAssembly), nothing is remembered.
+        #[cfg(not(unix))]
+        fn save_bytes(&self, _name: &str, _bytes: &[u8]) -> Result<(), String> {
+            Err("this system has no file that its owner alone can read".into())
+        }
+
+        #[cfg(unix)]
         fn save_bytes(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
             let path = self.path(name)?;
             if bytes.len() > MAX_RECORD {

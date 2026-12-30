@@ -295,44 +295,57 @@ fn in_wsl(opts: &Opts, out: &Path) -> Result<(), String> {
     super::run(c, "wsl (dist --only linux)")
 }
 
+/// The arguments of `cargo` that build `program` for a release. Both packages are named each time, so
+/// that the crates they share have the same features and are compiled once.
+fn build_args(t: Target, program: &'static str) -> [&'static str; 12] {
+    [
+        "build",
+        "--profile",
+        "dist",
+        "--locked",
+        "-p",
+        "bicraft-cli",
+        "-p",
+        "bicraft-desktop",
+        "--bin",
+        program,
+        "--target",
+        t.triple(),
+    ]
+}
+
+/// Builds one of the two programs. They are built one after the other: the last step of each, the
+/// optimization of the whole program at once, holds gigabytes, and both at the same time do not
+/// fit in 16 GB, what a runner of the release workflow has (docs/releasing.md, "Building a release").
+fn build_program(t: Target, opts: &Opts, program: &'static str) -> Result<(), String> {
+    let args = build_args(t, program);
+    let mut c = super::cargo();
+    c.args(args);
+    if let Some(w) = &opts.webui {
+        // the browser app is part of every release binary (docs/webui.md)
+        c.env("BICRAFT_WEBUI_DIR", w);
+    }
+    c.env("BICRAFT_REQUIRE_WEBUI", "1");
+    if t == Target::Windows {
+        // the icon and version information must be in the release executable
+        c.env("BICRAFT_REQUIRE_WINRES", "1");
+        // Static CRT: without it the binaries need the Visual C++ runtime (VCRUNTIME140.dll),
+        // which a fresh Windows does not have. Applies to the target artifacts only.
+        c.env(WINDOWS_RUSTFLAGS.0, WINDOWS_RUSTFLAGS.1);
+    }
+    if t == Target::Linux {
+        // the AppImage's own libraries are found next to the programs (dist/libs.rs)
+        c.env(LINUX_RUSTFLAGS.0, LINUX_RUSTFLAGS.1);
+    }
+    super::run(c, &format!("cargo {}", args.join(" ")))
+}
+
 /// Builds (unless `--no-build`), packages and smoke-tests the archive of the host target.
 fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path) -> Result<(), String> {
     if opts.build {
-        let args = [
-            "build",
-            "--profile",
-            "dist",
-            "--locked",
-            "-p",
-            "bicraft-cli",
-            "--bin",
-            "bicraft-cli",
-            "-p",
-            "bicraft-desktop",
-            "--bin",
-            "bicraft",
-            "--target",
-            t.triple(),
-        ];
-        let mut c = super::cargo();
-        c.args(args);
-        if let Some(w) = &opts.webui {
-            // the browser app is part of every release binary (docs/webui.md)
-            c.env("BICRAFT_WEBUI_DIR", w);
+        for program in ["bicraft-cli", "bicraft"] {
+            build_program(t, opts, program)?;
         }
-        c.env("BICRAFT_REQUIRE_WEBUI", "1");
-        if t == Target::Windows {
-            // the icon and version information must be in the release executable
-            c.env("BICRAFT_REQUIRE_WINRES", "1");
-            // Static CRT: without it the binaries need the Visual C++ runtime (VCRUNTIME140.dll),
-            // which a fresh Windows does not have. Applies to the target artifacts only.
-            c.env(WINDOWS_RUSTFLAGS.0, WINDOWS_RUSTFLAGS.1);
-        }
-        if t == Target::Linux {
-            // the AppImage's own libraries are found next to the programs (dist/libs.rs)
-            c.env(LINUX_RUSTFLAGS.0, LINUX_RUSTFLAGS.1);
-        }
-        super::run(c, &format!("cargo {}", args.join(" ")))?;
     }
     let built = target_dir.join(t.triple()).join("dist");
     let read_bin = |name: &str| {
@@ -1002,6 +1015,23 @@ mod tests {
         assert!(parse(&s(&["--out"])).is_err());
         assert!(parse(&s(&["--bogus"])).is_err());
         assert_eq!(parse(&[]).unwrap().only, None);
+    }
+
+    /// Two programs in one build are optimized at the same time, which 16 GB do not hold; a build
+    /// that names one package alone compiles the shared crates again, with other features.
+    #[test]
+    fn a_release_build_makes_one_program_with_the_features_of_both() {
+        for program in ["bicraft-cli", "bicraft"] {
+            let args = build_args(Target::Linux, program);
+            let after = |flag: &str| {
+                args.windows(2)
+                    .filter(|w| w[0] == flag)
+                    .map(|w| w[1])
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(after("--bin"), [program]);
+            assert_eq!(after("-p"), ["bicraft-cli", "bicraft-desktop"]);
+        }
     }
 
     #[test]

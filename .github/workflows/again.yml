@@ -1,0 +1,45 @@
+name: again
+on:
+  push:
+    branches: ["ci/again*"]
+permissions:
+  contents: read
+  actions: read
+env:
+  RUST_BACKTRACE: "1"
+jobs:
+  again:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The program built before
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 52662959623 -R digorpeptra/BIcraft -n engine-tests -D kept && ls -la kept
+      - name: Beside its neighbours, under a debugger
+        shell: pwsh
+        env:
+          _NO_DEBUG_HEAP: "1"
+        run: |
+          $exe = (Resolve-Path kept/engine_tests.exe).Path; $kept = (Resolve-Path kept).Path
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          Set-Content $kept/cmds.txt '.lines -e', 'sxd eh', 'sxn ld', 'sxe -c ".echo ==AV==;.exr -1;r;!teb;!address @rsp;kn 100;~*kn 12;.echo ==END==;q" av', 'sxe -c ".echo ==SO==;r;!teb;kn 100;.echo ==END==;q" sov', 'g', 'q'
+          Set-Location crates/engine
+          $h = 'preview::general::batch::hostile_tests::an_item_within_itself_ends_in_words'
+          $all = (& $exe --list 2>$null) -match '^preview::general::batch::(hostile|functions|fold|iterated|hidden_members)_tests::.*: test$' -replace ': test$', ''
+          $mix = foreach ($t in $all) { $t; $h }
+          $r = 1..1200 | ForEach-Object -ThrottleLimit 5 -Parallel {
+            $ts = $using:mix; $t = $ts[$_ % $ts.Count]; $w = Get-Date; $mine = $t -eq $using:h; $under = $mine -and ($_ % 8 -ne 1)
+            $o = if ($under) { & $using:cdb -y $using:kept -cf "$using:kept/cmds.txt" $using:exe --exact $t --nocapture 2>&1 | Out-String }
+                 else { & $using:exe --exact $t --nocapture 2>&1 | Out-String }
+            $c = $LASTEXITCODE
+            [pscustomobject]@{ n = $_; mine = $mine; under = $under; bad = if ($under) { $o -match '(?m)^==(AV|SO)==' } else { $c -ne 0 }; s = ((Get-Date) - $w).TotalSeconds; o = $o }
+          }
+          $r | Group-Object mine, under, bad | ForEach-Object { "this test, under a debugger, bad: $($_.Name): $($_.Count) runs" }
+          "seconds of this test: $(($r | Where-Object mine).s | Measure-Object -Average -Minimum -Maximum | Out-String)"
+          $r | Where-Object { $_.under -and $_.bad } | Select-Object -First 4 | ForEach-Object { "######## run $($_.n) $($_.s) s"; $_.o }
+          exit 0

@@ -72,22 +72,34 @@ pub fn composite(model: &Value) -> bool {
 }
 
 /// The status bar's note while the page shown has visuals whose values were queried from their
-/// source live (`data.direct_query`, `view.set_direct_query`), not read from stored data.
-pub fn live_note(app: &App) -> Option<&'static str> {
+/// source live (`data.direct_query`, `view.set_direct_query`), not read from stored data, with the time the oldest of them were:
+/// they stay until a refresh, or until the age the session allows.
+pub fn live_note(app: &App) -> Option<String> {
     let l = app.loaded.as_ref()?;
     let page = l
         .snap
         .pointer(&format!("/report/pages/{}/visuals", app.active_page()))?
         .as_array()?;
-    page.iter()
+    let notes = page
+        .iter()
         .take(2000)
-        .any(|v| v.pointer("/data/direct_query/live").and_then(Value::as_bool) == Some(true))
-        .then(|| {
-            app.lang.t(
-                "DirectQuery: values queried from the source live",
-                "DirectQuery : valeurs interrogées en direct à la source",
-            )
-        })
+        .filter_map(|v| v.pointer("/data/direct_query"));
+    let live: Vec<&Value> = notes
+        .filter(|n| n.get("live").and_then(Value::as_bool) == Some(true))
+        .collect();
+    live.first()?;
+    let said = app.lang.t(
+        "DirectQuery: values queried from the source live",
+        "DirectQuery : valeurs interrogées en direct à la source",
+    );
+    // (one form of the time: its texts are in its order)
+    let read = live
+        .iter()
+        .filter_map(|n| n.get("read_at").and_then(Value::as_str));
+    Some(match read.min() {
+        Some(at) => format!("{said} ({})", crate::data_age::when(at)),
+        None => said.to_string(),
+    })
 }
 
 fn tables(app: &App) -> Vec<Value> {
