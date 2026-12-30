@@ -592,8 +592,8 @@ against a session without one (`bench_queries_under_budgets_equal_the_unlimited_
 - **Unset, the limit follows the machine (2026-12-24, G506).** `bicraft-cli` and the desktop app take
   three quarters of the memory the process may use (`bicraft_mem::follow_system`): the least of the
   machine's memory and of the limits of its own cgroup and of those above it (v1 and v2, so a systemd
-  slice or a container counts). Linux only: Windows and macOS do not say it without `unsafe` code, and
-  have no limit unless one is set. Under this limit a session has its budget and every reservation
+  slice or a container counts); on Windows and macOS too since 2026-12-29
+  ([the numbers of each system](#the-numbers-of-each-system)). Under this limit a session has its budget and every reservation
   below, but the backup stays compressed where it is (`Memory::spills`): a file opens as fast as
   without a limit and holds as little. A model whose decompressed backup is at most a sixty-fourth of
   the limit is not counted (`Memory::weigh`): its queries stay far under it, and the shortest warm ones
@@ -608,6 +608,19 @@ against a session without one (`bench_queries_under_budgets_equal_the_unlimited_
   someone sets does not move, nor a server's.
 - **What grows beside memory that is not counted looks at the real one** (`bicraft_mem::fits_in_fact`): the values of a
   calculated column as they are made, the rows of a calculated table, a new `DataModel`. A thirty-second is left for the system.
+- <a id="the-numbers-of-each-system"></a>**The numbers of each system (2026-12-29, [G1120](gaps-open.md#g1120-the-limit-that-follows-the-machine-on-a-real-windows-and-a-real-mac-2026-12-29)).** The rules
+  are the same code; only the numbers differ (`crates/mem/src/machine.rs`, `memory_seen` for Linux):
+
+  | Number | Linux | Windows | macOS |
+  |---|---|---|---|
+  | What the process may use at most | the least of `MemTotal`, each cgroup's limit and `ulimit -v` | the least of the physical memory (`ullTotalPhys`) and of what the system, or this process when that is less, may commit (`ullTotalPageFile`) | the physical memory (`hw.memsize`) |
+  | What is left for it | the least of `MemAvailable` with `SwapFree`, and of what each cgroup has left | what is available (`ullAvailPhys`) with the size of the page files, up to what the process may still commit (`ullAvailPageFile`) | the physical memory less what is used (`internal - purgeable + wired + compressor` pages of `host_statistics64`: free pages, those of files and those that can be purged are left, the compressed ones are not), a quarter of what the other programs hold uncompressed (estimated: half of it compressed to half its size), and the free part of the swap files (`vm.swapusage`) |
+  | What the process holds | `RssAnon` | what it committed (`PagefileUsage`) | its resident memory (`task_info`) |
+  | Read by | the files of `/proc` and `/sys/fs/cgroup` | `winsafe` ([`GlobalMemoryStatusEx`](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-memorystatusex)), `memory-stats` | `sysinfo`, `memory-stats` |
+
+  On Windows and macOS nothing asks the allocator to give back what it keeps, so what the process holds as a question begins, its window and
+  graphics driver included, takes no room of that question. `cargo run -p bicraft-mem --example memory_seen -- 1G` prints the numbers of the
+  machine it runs on, and the limit, before, while and after it holds 1 GB.
 - **Under a limit there is always a budget**: the session's (or `BICRAFT_MEMORY_BUDGET`), never
   more than the limit, and half of it by default. Everything lots 1 to 4 do under a budget
   follows (backup in a temporary file, LRU columns, segments on demand, the query cap).
@@ -1339,3 +1352,43 @@ for each query what is really allocated beside what is reserved, at its highest 
 ### Left
 
 [G750](gaps-open.md#g750-memory-held-while-questions-are-answered-2026-12-24).
+
+## Gestures under a limit (2026-12-29)
+
+What each gesture costs under a limit of 4, 2, 1 and a half times what its questions hold (what is kept between two and what one takes), beside the
+same without a limit, before and after the corrections of [G1040](gaps-open.md#g1040-the-engine-on-by-default-run-where-no-suite-had-run-it-what-is-left-2026-12-29).
+`oracles/open-bench/limits.py` (kept by the maintainers), Linux, 4 cores, release without link-time optimisation, one run each on an idle machine, `bicraft-cli mcp`, BIcraft alone.
+
+**A page of 12 visuals** over 400,000 synthetic rows, whose questions hold 72 MB. Seconds, before → after; "let go" is the columns, values and results let go of, then the columns read:
+
+| Gesture | No limit | 4 times (287 MB) | 2 times (143 MB) | 1 time (72 MB) | Half (36 MB) |
+|---|---:|---:|---:|---:|---:|
+| The page, first time | 0.18 → 0.17 | 0.17 → 0.17 | 0.18 → 0.18 | 0.49 → 0.49 ¹ | 0.30 → 0.28 ¹ |
+| Again, results cleared | 0.08 → 0.08 | 0.07 → 0.07 | 0.07 → 0.07 | 0.17 → 0.16 ¹ | 0.22 → 0.21 ¹ |
+| Export to PDF | 0.23 → 0.22 | 0.22 → 0.22 | 0.22 → 0.24 | 0.42 → 0.41 | 0.52 → 0.53 |
+| Save | 0.06 → 0.06 | 0.06 → 0.06 | 0.06 → 0.06 | 0.06 → 0.07 | 0.06 → 0.06 |
+| Refresh | 0.24 → 0.24 | 0.24 → 0.25 | 0.24 → 0.24 | refused | refused |
+| Let go, read (page; again; PDF) | none; 13 columns read once | the same | the same | the same | 12, 13; 13, 5; 12, 4 |
+| Most the process held, all gestures | 247 → 255 MB | 237 → 239 | 250 → 260 | 221 → 230 | 218 → 218 |
+
+¹ One visual, a list of some 180,000 texts, is refused, before as after; the time over the first columns is what it is tried for. No other answer differs, at any limit.
+
+**The two pages of the Retail template**, whose questions hold 1.4 MB: 0.04 s without a limit, 0.06 s under 5.8 MB, the PDF 0.16 s at both, before as after. Under 2.9 MB and less its tables cannot be read at all, and every visual says so.
+
+**Measures that each read the one or two before them**, asked for one value. The least limit is 1 MB for a thousand; for four thousand, 1 MB before and 16 MB after. Seconds and the most the process held:
+
+| Measures | No limit | Limit of 64 GB, before | after | Small limit, before | after |
+|---|---:|---:|---:|---:|---:|
+| 1,000, through variables | 0.04 s, 83 MB | 0.07 s, 166 MB | 0.04 s, 82 MB | 0.09 s, 160 MB | 0.06 s, 83 MB |
+| 1,000, through `CALCULATE` | 0.04 s, 86 MB | 0.06 s, 130 MB | 0.04 s, 86 MB | 0.06 s, 135 MB | 0.04 s, 86 MB |
+| 1,000, through `SUMX` | 0.09 s, 104 MB | 0.19 s, 248 MB | 0.09 s, 103 MB | 0.18 s, 253 MB | 0.09 s, 104 MB |
+| 4,000, through variables | 0.15 s, 146 MB | 0.83 s, 1,652 MB | 0.22 s, 145 MB | over 30 s, 1,523 MB | 0.16 s, 146 MB |
+| 4,000, two each, under 16 MB | 0.13 s, 145 MB | | 0.13 s, 145 MB | over 10 s | refused in 0.09 s |
+
+The last line is refused because the stack takes more than the 8 MB a question may have there; it was going on when it was stopped, and nothing said why.
+
+**On the code of 0.16.1** (2026-12-30, by the same script, `day-0162` and this branch on one machine): twice as much of the stack is left between two looks ([G1194](gaps-open.md#g1194-questions-that-could-end-the-program-by-their-stack-2026-12-30)), so deep measures want more of it.
+A part is of 16, 8, 4 or 2 MB, the largest that leaves a quarter of itself free. Measures through variables: 1,000 under 16 and 8 MB, refused after 2 s → 0.07 and 0.04 s; 4,000 under 128 MB, 0.8 s and 1,631 MB → 0.12 s and 126 MB; 4,000 under 64 MB, refused after 30 s and 1,199 MB → refused in 0.08 s and 93 MB.
+
+**What was behind it**: a copy of all that was held before each expression, and a stack asked for by 16 MB alone. The pages lose little to a limit: what they let go of is read again from the file in
+milliseconds, and no sort or walk of what is kept weighed on them. What is left: [G1098](gaps-open.md#g1098-a-server-with-little-memory-what-is-left-2026-12-29).

@@ -1,0 +1,1199 @@
+//! Visual identities (docs/formats/visual-identity.md): the settings `bicraft_render::identity`
+//! draws, as the properties of BIcraft's visuals (their capabilities, the TypeScript's table and the
+//! snapshot), and the `identity.*` commands: six ready ones, those a report keeps under a name, one
+//! put in the report's theme so that every visual of ours takes it, the next ones too, and files.
+//!
+//! Role: edit report visual
+
+use std::path::Path;
+
+use bicraft_render::identity::{self as drawn, KEYS, Key, Kind, RULED, SECTIONS, applies, object_of};
+use bicraft_report::{Report, Visual};
+use serde_json::{Map, Value, json};
+
+use crate::Session;
+use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::report::{page_at_mut, page_index, parts, report_ref, visual_index};
+use crate::theme::Theme;
+
+/// The annotation of a report that keeps its identities: `{current, saved, before, titles}`.
+const KEPT: &str = "BIcraft_Identity";
+/// The marker and version of an identity's file.
+const FILE_KEY: &str = "bicraft_identity";
+const FILE_VERSION: u64 = 1;
+/// Longest file read.
+const MAX_FILE: u64 = 64 * 1024;
+/// Most identities one report keeps.
+const MAX_SAVED: usize = 50;
+/// Longest name.
+const MAX_NAME: usize = 60;
+/// The plain look, which no setting changes.
+const PLAIN: &str = "Plain";
+
+// ---------------------------------------------------------------------------------------------
+// The settings as properties of the visuals
+// ---------------------------------------------------------------------------------------------
+
+/// The settings with a meaning in a visual of kind `kind` (empty: every one).
+fn keys_of(kind: &str) -> impl Iterator<Item = &'static Key> {
+    let kind = kind.to_string();
+    KEYS.iter().filter(move |k| kind.is_empty() || applies(&kind, k))
+}
+
+/// Declares the settings among the format `objects` of a visual of kind `kind`.
+pub(crate) fn add_objects(objects: &mut Map<String, Value>, kind: &str) {
+    for (section, title) in SECTIONS {
+        let mut props = Map::new();
+        for k in keys_of(kind).filter(|k| k.section == section) {
+            let ty = match k.kind {
+                Kind::Color => json!({"fill": {"solid": {"color": true}}}),
+                Kind::Number(..) => json!({"numeric": true}),
+                Kind::Flag => json!({"bool": true}),
+                Kind::Text => json!({"text": true}),
+                Kind::Family => json!({"formatting": {"fontFamily": true}}),
+                Kind::Choice(l) => json!({"enumeration": l
+                    .iter()
+                    .map(|(value, name)| json!({"value": value, "displayName": name}))
+                    .collect::<Vec<_>>()}),
+            };
+            props.insert(k.key.into(), json!({"displayName": k.name, "type": ty}));
+        }
+        if !props.is_empty() {
+            objects.insert(
+                object_of(section),
+                json!({"displayName": title, "properties": props}),
+            );
+        }
+    }
+}
+
+/// The TypeScript's table of the settings of a visual of kind `kind` (`identity_keys.ts`).
+pub(crate) fn keys_ts(kind: &str) -> String {
+    let mut sections = Map::new();
+    let mut names = Map::new();
+    for (section, title) in SECTIONS {
+        let mut keys = Map::new();
+        for k in keys_of(kind).filter(|k| k.section == section) {
+            let ty = match k.kind {
+                Kind::Color if (section, k.key) == ("accent", "color") && RULED.contains(&kind) => {
+                    json!("rule")
+                }
+                Kind::Color => json!("color"),
+                Kind::Number(lo, hi) => json!([lo, hi]),
+                Kind::Flag => json!("flag"),
+                Kind::Text => json!("text"),
+                Kind::Family => json!("family"),
+                Kind::Choice(l) => json!(l),
+            };
+            let mut row = json!({"name": k.name, "kind": ty});
+            if drawn::earlier(k) {
+                row["earlier"] = json!(true);
+            }
+            keys.insert(k.key.into(), row);
+        }
+        if !keys.is_empty() {
+            sections.insert(section.into(), Value::Object(keys));
+            names.insert(section.into(), json!(title));
+        }
+    }
+    format!(
+        "// BIcraft's visual runtime: the settings of a visual identity that have a meaning in this visual\n\
+         // (written by BIcraft from crates/render/src/identity.rs `KEYS`).\n\
+         \"use strict\";\n\n\
+         /** What a setting holds: a colour (which a measure's rule may give, row by row), a switch, a text, a family, two bounds, or values with their names. */\n\
+         export type Kind = string | number[] | string[][];\n\n\
+         export const KEYS: {{ [section: string]: {{ [key: string]: {{ name: string; kind: Kind; earlier?: boolean }} }} }} = {:#};\n\n\
+         export const SECTIONS: {{ [section: string]: string }} = {:#};\n",
+        Value::Object(sections),
+        Value::Object(names)
+    )
+}
+
+/// The settings of before that one of the drawing's says too, with the object and key of that one (the
+/// format pane of Power BI has the same list: `SAID` of `visual_runtime/formatting.ts`).
+const SAID: [(&str, &str, &str, &str); 8] = [
+    ("style", "rounded", "idBars", "round"),
+    ("style", "gradient", "idFills", "kind"),
+    ("style", "shadow", "idEdges", "shadow"),
+    ("style", "card", "idGround", "corner"),
+    ("valueAxis", "gridlineColor", "idGround", "gridColor"),
+    ("valueAxis", "gridlineThickness", "idGround", "gridWidth"),
+    ("valueAxis", "gridlineStyle", "idGround", "gridStyle"),
+    ("valueAxis", "axisColor", "idGround", "axisColor"),
+];
+
+/// Whether property `prop` of `object` shows in the format pane only where the report sets it: a setting of
+/// the drawing that capabilities `caps` have says the same, or it is the earlier form of others.
+pub(crate) fn said(caps: &Value, object: &str, prop: &str) -> bool {
+    let has = |o: &str, p: &str| {
+        caps.get("objects")
+            .and_then(|x| x.get(o)?.get("properties")?.get(p))
+            .is_some()
+    };
+    SAID.iter()
+        .any(|(o, p, by, key)| (*o, *p) == (object, prop) && has(by, key))
+        || KEYS
+            .iter()
+            .any(|k| drawn::earlier(k) && object_of(k.section) == object && k.key == prop)
+}
+
+/// The kind of one of BIcraft's visuals by its visual type.
+fn kind_of(visual_type: &str) -> Option<&'static str> {
+    if visual_type.eq_ignore_ascii_case(crate::spec_visual::SPEC_GUID) {
+        return Some("spec");
+    }
+    crate::bvis::def_of_type(visual_type)
+        .map(|d| d.kind)
+        .or_else(|| crate::chart_pack::def_of_type(visual_type).map(|d| d.kind))
+}
+
+/// The identity visual `v` is drawn in: its own settings over the theme's, `{section: {key:
+/// value}}`; `None` for another visual or without a setting.
+pub(crate) fn of_visual(v: &Visual, theme: Option<&Theme>) -> Option<Value> {
+    let kind = kind_of(v.visual_type.as_deref()?)?;
+    let mut out = Map::new();
+    for (section, _) in SECTIONS {
+        let object = object_of(section);
+        let mut set = Map::new();
+        for (entry, from_theme) in crate::theme::visual_sources(v, theme, &object) {
+            for k in keys_of(kind).filter(|k| k.section == section) {
+                let given = crate::theme::entry_value(entry, k.key, from_theme, theme);
+                if let Some(x) = given.and_then(|x| drawn::checked(&x, k.kind)) {
+                    set.insert(k.key.into(), x);
+                }
+            }
+        }
+        if !set.is_empty() {
+            out.insert(section.into(), Value::Object(set));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Identities by name
+// ---------------------------------------------------------------------------------------------
+
+/// An identity: its name and its settings.
+#[derive(Debug, Clone, PartialEq)]
+struct Named {
+    name: String,
+    settings: Value,
+}
+
+/// The settings `v` holds, each as it is drawn, and what is not one of them (`fills.colour`), or
+/// has a value that cannot be drawn.
+fn checked(v: &Value) -> Result<(Value, Vec<String>), String> {
+    let o = v
+        .as_object()
+        .ok_or("an identity's `settings` are an object {section: {key: value}}")?;
+    let mut refused = Vec::new();
+    let mut out = Map::new();
+    for (section, keys) in o {
+        let at = |k: &str| format!("{}.{}", clip(section), clip(k));
+        let Some(keys) = keys
+            .as_object()
+            .filter(|_| SECTIONS.iter().any(|(s, _)| s == section))
+        else {
+            refused.push(clip(section));
+            continue;
+        };
+        let mut set = Map::new();
+        for (key, x) in keys {
+            let known = KEYS.iter().find(|k| k.section == section && k.key == key);
+            match known.and_then(|k| drawn::checked(x, k.kind)) {
+                Some(x) => {
+                    set.insert(key.clone(), x);
+                }
+                None => refused.push(at(key)),
+            }
+        }
+        if !set.is_empty() {
+            out.insert(section.clone(), Value::Object(set));
+        }
+    }
+    refused.truncate(50);
+    Ok((Value::Object(out), refused))
+}
+
+fn clip(s: &str) -> String {
+    s.chars().take(60).collect()
+}
+
+/// A name as it is kept.
+fn name_of(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    if s.is_empty() || s.chars().count() > MAX_NAME || s.chars().any(char::is_control) {
+        return Err(format!(
+            "an identity's name has 1 to {MAX_NAME} characters, without control characters"
+        ));
+    }
+    Ok(s.to_string())
+}
+
+/// The identity of a file's text, and what it holds that is not drawn.
+fn parse_file(text: &str) -> Result<(Named, Vec<String>), String> {
+    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("not an identity's file: {e}"))?;
+    match v.get(FILE_KEY).and_then(Value::as_u64) {
+        Some(FILE_VERSION) => {}
+        Some(n) => {
+            return Err(format!(
+                "an identity's file of version {n}: this BIcraft reads version {FILE_VERSION}"
+            ));
+        }
+        None => return Err(format!("not an identity's file: it has no `{FILE_KEY}`")),
+    }
+    let name = name_of(v.get("name").and_then(Value::as_str).unwrap_or(""))?;
+    let (settings, refused) = checked(v.get("settings").unwrap_or(&Value::Null))?;
+    Ok((Named { name, settings }, refused))
+}
+
+fn file_text(i: &Named) -> Result<String, String> {
+    let v = json!({FILE_KEY: FILE_VERSION, "name": i.name, "settings": i.settings});
+    serde_json::to_string_pretty(&v)
+        .map(|t| t + "\n")
+        .map_err(|e| format!("cannot write the identity: {e}"))
+}
+
+/// The ready identities, the plain look last.
+fn ready() -> Vec<Named> {
+    let mut out: Vec<Named> = bicraft_visuals::IDENTITIES
+        .iter()
+        .filter_map(|t| parse_file(t).ok())
+        .map(|(i, _)| i)
+        .collect();
+    out.push(Named {
+        name: PLAIN.into(),
+        settings: json!({}),
+    });
+    out
+}
+
+/// What the report keeps of its identities.
+fn kept(r: &Report) -> Map<String, Value> {
+    crate::turn::annotation(&r.extra, KEPT)
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn keep(r: &mut Report, k: &Map<String, Value>) {
+    crate::turn::drop_annotation(&mut r.extra, KEPT, true);
+    if !k.is_empty() {
+        crate::turn::add_annotation(&mut r.extra, KEPT, &Value::Object(k.clone()).to_string());
+    }
+}
+
+/// The identities the report keeps under a name.
+fn saved(k: &Map<String, Value>) -> Vec<Named> {
+    let Some(l) = k.get("saved").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    l.iter()
+        .take(MAX_SAVED)
+        .filter_map(|(name, v)| {
+            Some(Named {
+                name: name_of(name).ok()?,
+                settings: checked(v).ok()?.0,
+            })
+        })
+        .collect()
+}
+
+/// The snapshot's `report.identity`: `{current, kept: [name]}`; `None` for a report without one.
+pub(crate) fn report_json(r: &Report) -> Option<Value> {
+    let k = kept(r);
+    let names: Vec<String> = saved(&k).into_iter().map(|i| i.name).collect();
+    let current = k.get("current").filter(|c| c.is_string());
+    (current.is_some() || !names.is_empty()).then(|| json!({"current": current, "kept": names}))
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// The identity called `name`: the report's own first, then the ready ones.
+fn find(r: &Report, name: &str) -> Result<Named, String> {
+    let mut all = saved(&kept(r));
+    all.extend(ready());
+    all.iter()
+        .find(|i| same_name(&i.name, name))
+        .cloned()
+        .ok_or_else(|| {
+            let names: Vec<&str> = all.iter().map(|i| i.name.as_str()).collect();
+            format!("no identity `{}` (one of {})", clip(name), names.join(", "))
+        })
+}
+
+// ---------------------------------------------------------------------------------------------
+// In the report's theme
+// ---------------------------------------------------------------------------------------------
+
+/// Sets `path` of `doc` to `x`, noting in `before` what was there.
+fn put(doc: &mut Map<String, Value>, path: &[&str], x: Value, before: &mut Vec<Value>) {
+    let Some((last, way)) = path.split_last() else {
+        return;
+    };
+    // the first missing step of the way is what a return takes away
+    let mut depth = path.len();
+    let mut at = &mut *doc;
+    for (i, step) in way.iter().enumerate() {
+        if !at.get(*step).is_some_and(Value::is_object) {
+            depth = depth.min(i.saturating_add(1));
+            at.insert((*step).to_string(), json!({}));
+        }
+        let Some(next) = at.get_mut(*step).and_then(Value::as_object_mut) else {
+            return;
+        };
+        at = next;
+    }
+    let was = at.insert((*last).to_string(), x);
+    let known = depth == path.len();
+    before.push(json!([
+        path.iter().take(depth).collect::<Vec<_>>(),
+        if known {
+            was.map_or(json!([]), |w| json!([w]))
+        } else {
+            json!([])
+        }
+    ]));
+}
+
+/// Puts back what [`put`] noted, the last first.
+fn restore(doc: &mut Map<String, Value>, before: &[Value]) {
+    for step in before.iter().rev() {
+        let path: Vec<&str> = step
+            .get(0)
+            .and_then(Value::as_array)
+            .map(|p| p.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let Some((last, way)) = path.split_last() else {
+            continue;
+        };
+        let at = way.iter().try_fold(&mut *doc, |at, step| {
+            at.get_mut(*step).and_then(Value::as_object_mut)
+        });
+        let Some(at) = at else { continue };
+        match step.get(1).and_then(|w| w.get(0)) {
+            Some(w) => {
+                at.insert((*last).to_string(), w.clone());
+            }
+            None => {
+                at.shift_remove(*last);
+            }
+        }
+    }
+}
+
+fn solid(c: &str) -> Value {
+    json!({"solid": {"color": c}})
+}
+
+/// The settings as the theme's or a visual's plain properties: colours as fills.
+fn props_of(settings: &Value, kind: &str, section: &str) -> Map<String, Value> {
+    keys_of(kind)
+        .filter(|k| k.section == section)
+        .filter_map(|k| {
+            let x = settings.get(section)?.get(k.key)?;
+            let x = match k.kind {
+                Kind::Color => solid(x.as_str()?),
+                _ => x.clone(),
+            };
+            Some((k.key.to_string(), x))
+        })
+        .collect()
+}
+
+/// Writes identity `i` in the theme `doc`: its settings under each of BIcraft's visuals, by the
+/// `visualStyles` a report theme gives custom visuals, and for the others what the theme format has:
+/// the data colours, the ground, the fonts and colours of the texts.
+fn write(doc: &mut Map<String, Value>, i: &Named, native: bool, before: &mut Vec<Value>) {
+    let get = |s: &str, k: &str| i.settings.get(s).and_then(|s| s.get(k));
+    let text = |s: &str, k: &str| get(s, k).and_then(Value::as_str);
+    let ground = text("ground", "color");
+    let back = ground.map(|c| json!([{"show": true, "color": solid(c), "transparency": 0}]));
+    let some = |k: &str| get("ground", k).and_then(Value::as_f64).unwrap_or(0.0) > 0.0;
+    let cast = text("ground", "shadow").filter(|s| *s != "none");
+    // the visual draws a card of its own, on the page
+    let card = some("corner") || cast.is_some();
+    let own_title = get("title", "show") == Some(&json!(true));
+    let mut title = Map::new();
+    if let Some(f) = text("title", "family") {
+        title.insert("fontFamily".into(), json!(f));
+    }
+    if let Some(c) = text("title", "color") {
+        title.insert("fontColor".into(), solid(c));
+    }
+    for b in crate::builtin_visuals::VISUALS {
+        let Some(kind) = kind_of(b.guid) else { continue };
+        for (section, _) in SECTIONS {
+            let props = props_of(&i.settings, kind, section);
+            if !props.is_empty() {
+                let object = object_of(section);
+                put(
+                    doc,
+                    &["visualStyles", b.guid, "*", &object],
+                    json!([props]),
+                    before,
+                );
+            }
+        }
+        if let Some(back) = &back {
+            let own = if card {
+                json!([{"show": false}])
+            } else {
+                back.clone()
+            };
+            put(doc, &["visualStyles", b.guid, "*", "background"], own, before);
+        }
+        if back.is_some() {
+            // it keeps its own margin
+            put(
+                doc,
+                &["visualStyles", b.guid, "*", "padding"],
+                json!([{"top": 0, "bottom": 0, "left": 0, "right": 0}]),
+                before,
+            );
+        }
+        if own_title {
+            // the visual draws its own
+            put(
+                doc,
+                &["visualStyles", b.guid, "*", "title"],
+                json!([{"show": false}]),
+                before,
+            );
+        }
+    }
+    if !native {
+        return;
+    }
+    let mut colors: Vec<Value> = doc
+        .get("dataColors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut set = false;
+    for (n, key) in ["color1", "color2", "color3", "color4"].iter().enumerate() {
+        if let Some(c) = text("fills", key) {
+            set = true;
+            match colors.get_mut(n) {
+                Some(x) => *x = json!(c),
+                None => colors.push(json!(c)),
+            }
+        }
+    }
+    if set {
+        put(doc, &["dataColors"], json!(colors), before);
+    }
+    if let Some(back) = back {
+        put(doc, &["visualStyles", "*", "*", "background"], back, before);
+        if !some("corner") && !some("edgeWidth") {
+            let none = json!([{"show": false}]);
+            put(doc, &["visualStyles", "*", "*", "border"], none, before);
+        }
+    }
+    // the texts the classes below do not name: legends, axes, subtitles
+    if let Some(c) = text("names", "color") {
+        for key in ["foreground", "foregroundNeutralSecondary"] {
+            put(doc, &[key], json!(c), before);
+        }
+    }
+    if some("corner") || some("edgeWidth") {
+        let color = text("ground", "edgeColor").or(ground).unwrap_or("#808080");
+        let mut border = json!({"show": true, "color": solid(color), "radius": 0});
+        for (key, from) in [("radius", "corner"), ("width", "edgeWidth")] {
+            if let Some(n) = get("ground", from).and_then(Value::as_f64).filter(|n| *n > 0.0) {
+                border[key] = json!(n);
+            }
+        }
+        let border = json!([border]);
+        put(doc, &["visualStyles", "*", "*", "border"], border, before);
+        for b in crate::builtin_visuals::VISUALS {
+            put(
+                doc,
+                &["visualStyles", b.guid, "*", "border"],
+                json!([{"show": false}]),
+                before,
+            );
+        }
+    }
+    if let Some(kind) = cast {
+        let size = get("ground", "shadowSize")
+            .and_then(Value::as_f64)
+            .unwrap_or(8.0)
+            .round();
+        let color = text("ground", "shadowColor").unwrap_or("#101828");
+        let shadow = if kind == "hard" {
+            json!({"angle": 45, "shadowDistance": size, "shadowBlur": 0, "transparency": 0})
+        } else {
+            json!({"angle": 90, "shadowDistance": (size / 3.0).round(), "shadowBlur": size, "transparency": 84})
+        };
+        let mut o = json!({"show": true, "color": solid(color), "position": "Outer", "preset": "Custom", "shadowSpread": 0});
+        if let (Some(o), Value::Object(s)) = (o.as_object_mut(), shadow) {
+            o.extend(s);
+        }
+        put(doc, &["visualStyles", "*", "*", "dropShadow"], json!([o]), before);
+        for b in crate::builtin_visuals::VISUALS {
+            put(
+                doc,
+                &["visualStyles", b.guid, "*", "dropShadow"],
+                json!([{"show": false}]),
+                before,
+            );
+        }
+    }
+    if let Some(c) = text("ground", "page") {
+        put(
+            doc,
+            &["visualStyles", "page", "*", "background"],
+            json!([{"color": solid(c), "transparency": 0}]),
+            before,
+        );
+    }
+    // the title and the legend of each, the ring and its texts
+    for (key, from) in [("bold", "weight"), ("fontSize", "size")] {
+        let Some(n) = get("title", from).and_then(Value::as_f64) else {
+            continue;
+        };
+        // (their size in points; a poster's would leave no room for the drawing)
+        let x = if key == "bold" {
+            json!(n >= 600.0)
+        } else {
+            json!((n * 0.75).round().clamp(8.0, 16.0))
+        };
+        title.insert(key.into(), x);
+    }
+    let mut legend = Map::new();
+    if let Some(c) = text("names", "color") {
+        legend.insert("labelColor".into(), solid(c));
+    }
+    if let Some(f) = text("names", "family") {
+        legend.insert("fontFamily".into(), json!(f));
+    }
+    if !legend.is_empty() {
+        let mut sub = Map::new();
+        for (key, from) in [("fontColor", "labelColor"), ("fontFamily", "fontFamily")] {
+            if let Some(x) = legend.get(from) {
+                sub.insert(key.into(), x.clone());
+            }
+        }
+        put(
+            doc,
+            &["visualStyles", "*", "*", "legend"],
+            json!([legend]),
+            before,
+        );
+        put(doc, &["visualStyles", "*", "*", "subTitle"], json!([sub]), before);
+    }
+    if ground.is_some() {
+        let ring = json!([{"innerRadiusRatio": 50}]);
+        put(doc, &["visualStyles", "donutChart", "*", "slices"], ring, before);
+    }
+    if !title.is_empty() {
+        put(doc, &["visualStyles", "*", "*", "title"], json!([title]), before);
+    }
+    for (class, section) in [("title", "title"), ("label", "names"), ("callout", "values")] {
+        for (key, setting) in [("fontFace", "family"), ("color", "color")] {
+            if let Some(x) = text(section, setting) {
+                put(doc, &["textClasses", class, key], json!(x), before);
+            }
+        }
+    }
+}
+
+/// The settings a visual holds itself, gone.
+fn clear_visual(v: &mut Visual) -> bool {
+    let Some(objects) = v.visual_extra.get_mut("objects").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let before = objects.len();
+    objects.retain(|name, _| !SECTIONS.iter().any(|(s, _)| object_of(s) == *name));
+    let changed = objects.len() != before;
+    if objects.is_empty() {
+        v.visual_extra.shift_remove("objects");
+    }
+    changed
+}
+
+/// Writes the settings `i` in visual `v` itself.
+fn write_visual(v: &mut Visual, kind: &str, i: &Named) -> Result<(), String> {
+    for (section, _) in SECTIONS {
+        for k in keys_of(kind).filter(|k| k.section == section) {
+            let Some(x) = i.settings.get(section).and_then(|s| s.get(k.key)) else {
+                continue;
+            };
+            let lit = match (k.kind, x) {
+                (Kind::Color, Value::String(c)) => crate::rich::color_lit(c),
+                (_, Value::String(t)) => crate::rich::text_lit(t),
+                (_, Value::Bool(b)) => crate::rich::bool_lit(*b),
+                (_, x) => crate::rich::num_lit(x.as_f64().unwrap_or(0.0)),
+            };
+            let list = crate::rich::object_list(v, "objects", &object_of(section))?;
+            crate::rich::plain_props(list)?.insert(k.key.into(), lit);
+        }
+    }
+    Ok(())
+}
+
+/// What the container's title of visual `v` says itself: whether it is shown and its text.
+struct OwnTitle {
+    show: Option<bool>,
+    /// `Err`: a text a measure gives.
+    text: Option<Result<String, ()>>,
+}
+
+fn own_title(v: &Visual) -> OwnTitle {
+    use crate::visual_props::{Lit, parse_lit};
+    let props = v
+        .visual_extra
+        .get("visualContainerObjects")
+        .and_then(|o| o.get("title"))
+        .and_then(Value::as_array)
+        .and_then(|l| l.iter().find(|e| e.get("selector").is_none_or(Value::is_null)))
+        .and_then(|e| e.get("properties"));
+    let lit = |k: &str| {
+        let x = props?.get(k)?;
+        let t = x
+            .get("expr")
+            .and_then(|e| e.get("Literal"))
+            .and_then(|l| l.get("Value"))
+            .and_then(Value::as_str);
+        Some(t.map(parse_lit))
+    };
+    OwnTitle {
+        show: match lit("show") {
+            Some(Some(Lit::Bool(b))) => Some(b),
+            _ => None,
+        },
+        text: lit("text").map(|t| match t {
+            Some(Lit::Text(t)) => Ok(t),
+            _ => Err(()),
+        }),
+    }
+}
+
+fn set_title(v: &mut Visual, show: Option<bool>) -> Result<(), String> {
+    let list = crate::rich::object_list(v, "visualContainerObjects", "title")?;
+    let props = crate::rich::plain_props(list)?;
+    match show {
+        Some(b) => {
+            props.insert("show".into(), crate::rich::bool_lit(b));
+        }
+        None => {
+            props.shift_remove("show");
+        }
+    }
+    Ok(())
+}
+
+/// Moves the title a visual gives itself into the drawing, or leaves it where it is when a measure
+/// writes it; whether the container's title was hidden for it (`show` before).
+fn move_title(v: &mut Visual) -> Result<Option<Option<bool>>, String> {
+    let t = own_title(v);
+    let put = |v: &mut Visual, key: &str, lit: Value| -> Result<(), String> {
+        let list = crate::rich::object_list(v, "objects", &object_of("title"))?;
+        crate::rich::plain_props(list)?.insert(key.into(), lit);
+        Ok(())
+    };
+    match (&t.show, t.text) {
+        // no title at all: none is drawn
+        (Some(false), _) => {
+            put(v, "show", crate::rich::bool_lit(false))?;
+            Ok(None)
+        }
+        (_, Some(Err(()))) => {
+            put(v, "show", crate::rich::bool_lit(false))?;
+            set_title(v, Some(true))?;
+            Ok(Some(t.show))
+        }
+        (_, Some(Ok(text))) if !text.trim().is_empty() => {
+            let text: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
+            put(v, "text", crate::rich::text_lit(&text))?;
+            set_title(v, Some(false))?;
+            Ok(Some(t.show))
+        }
+        (Some(true), _) => {
+            set_title(v, Some(false))?;
+            Ok(Some(t.show))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The drawing's own title was switched to `on` in visual `v` alone: the container's goes, with its text into
+/// the drawing, or comes back.
+fn switch_title(v: &mut Visual, on: bool) -> Result<(), String> {
+    if !on {
+        return if own_title(v).show == Some(false) {
+            set_title(v, None)
+        } else {
+            Ok(())
+        };
+    }
+    match own_title(v).text {
+        // a text a measure writes stays the container's
+        Some(Err(())) => return Ok(()),
+        Some(Ok(text)) if !text.trim().is_empty() => {
+            let text: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
+            let list = crate::rich::object_list(v, "objects", &object_of("title"))?;
+            let props = crate::rich::plain_props(list)?;
+            if !props.contains_key("text") {
+                props.insert("text".into(), crate::rich::text_lit(&text));
+            }
+        }
+        _ => {}
+    }
+    set_title(v, Some(false))
+}
+
+/// The settings of the drawing among the `objects` of a `visual.format`: (property of the title's switch, its value).
+fn formats(p: &Value) -> (bool, Option<bool>) {
+    let list = p.get("objects").and_then(Value::as_array);
+    let of = |i: &Value, k: &str| i.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let mut found = (false, None);
+    for i in list.into_iter().flatten() {
+        let object = of(i, "object");
+        if SECTIONS.iter().any(|(s, _)| object_of(s) == object) {
+            found.0 = true;
+            if object == object_of("title") && of(i, "property") == "show" {
+                found.1 = Some(i.get("value") == Some(&json!(true)));
+            }
+        }
+    }
+    found
+}
+
+/// `visual.format` with a setting of the drawing on one of our visuals: its package is brought to the
+/// version that draws it, and one title is drawn.
+pub(crate) fn format(
+    s: &mut Session,
+    p: &Value,
+    run: impl FnOnce(&mut Session, &Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let (drawing, title) = formats(p);
+    if !drawing {
+        return run(s, p);
+    }
+    let (page, visual) = (str_param(p, "page")?, str_param(p, "visual")?);
+    let r = report_ref(s)?;
+    let pi = page_index(r, page)?;
+    let pg = r.pages.get(pi).ok_or("internal: page index out of range")?;
+    let v = pg
+        .visuals
+        .get(visual_index(pg, visual)?)
+        .ok_or("internal: visual index out of range")?;
+    if let Some(b) = v
+        .visual_type
+        .as_deref()
+        .filter(|t| kind_of(t).is_some())
+        .and_then(crate::builtin_visuals::find)
+    {
+        crate::builtin_visuals::ensure(s, b)?;
+    } else {
+        return run(s, p);
+    }
+    let out = run(s, p)?;
+    if let Some(on) = title {
+        let (_, r) = parts(s)?;
+        let pg = page_at_mut(r, pi)?;
+        let at = visual_index(pg, visual)?;
+        let v = pg
+            .visuals
+            .get_mut(at)
+            .ok_or("internal: visual index out of range")?;
+        switch_title(v, on)?;
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The commands
+// ---------------------------------------------------------------------------------------------
+
+fn listed(i: &Named, from: &str) -> Value {
+    json!({"name": i.name, "from": from, "settings": i.settings})
+}
+
+/// `identity.list {}`.
+pub(crate) fn identity_list(s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &[])?;
+    let k = kept(report_ref(s)?);
+    let mut all: Vec<Value> = saved(&k).iter().map(|i| listed(i, "report")).collect();
+    all.extend(ready().iter().map(|i| listed(i, "BIcraft")));
+    let keys: Vec<Value> = KEYS
+        .iter()
+        .map(|k| {
+            let mut o = json!({"setting": format!("{}.{}", k.section, k.key), "name": k.name});
+            match k.kind {
+                Kind::Color => o["value"] = json!("#RRGGBB"),
+                Kind::Number(lo, hi) => o["value"] = json!([lo, hi]),
+                Kind::Flag => o["value"] = json!("true or false"),
+                Kind::Text | Kind::Family => o["value"] = json!("text"),
+                Kind::Choice(l) => o["value"] = json!(l.iter().map(|(v, _)| *v).collect::<Vec<_>>()),
+            }
+            o
+        })
+        .collect();
+    Ok(json!({"current": k.get("current"), "identities": all, "settings": keys}))
+}
+
+/// The identity a command names: `name`, or `settings` under an optional name.
+fn given(s: &Session, p: &Value) -> Result<Named, String> {
+    let name = opt_str(p, "name")?.map(str::trim).filter(|n| !n.is_empty());
+    match p.get("settings").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let v = match v {
+                Value::String(t) => &serde_json::from_str(t).map_err(|e| format!("`settings`: {e}"))?,
+                v => v,
+            };
+            let (settings, refused) = checked(v)?;
+            if !refused.is_empty() {
+                return Err(format!(
+                    "`settings`: not a setting of an identity, or not a value it takes: {} (identity.list names them)",
+                    refused.join(", ")
+                ));
+            }
+            Ok(Named {
+                name: name_of(name.unwrap_or("Custom"))?,
+                settings,
+            })
+        }
+        None => find(
+            report_ref(s)?,
+            name.ok_or("missing parameter `name`: an identity of identity.list (or `settings`)")?,
+        ),
+    }
+}
+
+/// The fonts identity `i` asks first and this machine lacks, each with the one drawn instead.
+fn fonts_missing(i: &Named) -> Vec<Value> {
+    let fonts = bicraft_render::FontBook::with(Vec::new(), true);
+    let mut out: Vec<Value> = Vec::new();
+    for section in ["title", "values", "names"] {
+        let Some(list) = i
+            .settings
+            .get(section)
+            .and_then(|s| s.get("family"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if let Some((asked, drawn)) = fonts.stand_in(list)
+            && !out.iter().any(|x| x["font"] == json!(asked))
+        {
+            out.push(json!({"font": asked, "drawn_with": drawn}));
+        }
+    }
+    out
+}
+
+/// `identity.apply {name? | settings?, page?, visual?, others?}`.
+pub(crate) fn identity_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["name", "settings", "page", "visual", "others"])?;
+    let i = given(s, p)?;
+    let others = opt_bool(p, "others")?.unwrap_or(true);
+    let missing = fonts_missing(&i);
+    if let Some(visual) = opt_str(p, "visual")? {
+        let page = str_param(p, "page")?;
+        return apply_to_one(s, page, visual, &i, missing);
+    }
+    if p.get("page").is_some_and(|v| !v.is_null()) {
+        return Err("`page` goes with `visual`: without them the whole report takes the identity".into());
+    }
+    // the packages first: what can be refused is before the report changes
+    let r = report_ref(s)?;
+    let used: Vec<_> = crate::builtin_visuals::VISUALS
+        .iter()
+        .filter(|b| {
+            let of = |v: &Visual| {
+                v.visual_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(b.guid))
+            };
+            r.pages.iter().any(|p| p.visuals.iter().any(of))
+        })
+        .collect();
+    let mut k = kept(r);
+    let mut updated = Vec::new();
+    if i.name != PLAIN {
+        for b in used {
+            if crate::builtin_visuals::ensure(s, b)? {
+                updated.push(b.display_name);
+            }
+        }
+    }
+    let before = k.shift_remove("before");
+    let created = k.shift_remove("created") == Some(json!(true));
+    let had = crate::theme_edit::has_custom(report_ref(s)?);
+    let old: Vec<Value> = before
+        .as_ref()
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let plain = i.settings.as_object().is_none_or(Map::is_empty);
+    let mut steps = Vec::new();
+    let mut warnings = Value::Null;
+    if plain && created && had {
+        crate::theme_edit::theme_remove(s, &json!({}))?;
+    } else if !(plain && old.is_empty()) {
+        let out = crate::theme_edit::edit(s, true, |doc, _| {
+            restore(doc, &old);
+            write(doc, &i, others, &mut steps);
+            Ok(())
+        })?;
+        warnings = out["warnings"].clone();
+    }
+    let titled = i.settings.get("title").and_then(|t| t.get("show")) == Some(&json!(true));
+    let (_, r) = parts(s)?;
+    let was = k.shift_remove("titles");
+    let mut visuals = 0usize;
+    let mut titles = Vec::new();
+    for page in &mut r.pages {
+        for v in &mut page.visuals {
+            if v.visual_type.as_deref().and_then(kind_of).is_none() {
+                continue;
+            }
+            visuals = visuals.saturating_add(1);
+            clear_visual(v);
+            let hidden = was.as_ref().and_then(Value::as_array).and_then(|l| {
+                l.iter()
+                    .find(|t| t[0] == json!(page.name) && t[1] == json!(v.name))
+            });
+            if let Some(t) = hidden {
+                set_title(v, t[2].as_bool())?;
+            }
+            if titled && let Some(show) = move_title(v)? {
+                titles.push(json!([page.name, v.name, show]));
+            }
+        }
+    }
+    k.shift_remove("current");
+    if !plain {
+        k.insert("current".into(), json!(i.name));
+        k.insert("before".into(), json!(steps));
+        if created || !had {
+            k.insert("created".into(), json!(true));
+        }
+        if !titles.is_empty() {
+            k.insert("titles".into(), json!(titles));
+        }
+    }
+    keep(r, &k);
+    s.report_dirty = true;
+    Ok(json!({
+        "identity": i.name,
+        "visuals": visuals,
+        "updated": updated,
+        "fonts_missing": missing,
+        "warnings": warnings.as_array().cloned().unwrap_or_default(),
+    }))
+}
+
+fn apply_to_one(
+    s: &mut Session,
+    page: &str,
+    visual: &str,
+    i: &Named,
+    missing: Vec<Value>,
+) -> Result<Value, String> {
+    let r = report_ref(s)?;
+    let pi = page_index(r, page)?;
+    let pg = r.pages.get(pi).ok_or("internal: page index out of range")?;
+    let v = pg
+        .visuals
+        .get(visual_index(pg, visual)?)
+        .ok_or("internal: visual index out of range")?;
+    let kind = v.visual_type.as_deref().and_then(kind_of).ok_or_else(|| {
+        format!(
+            "`{}` is not one of BIcraft's visuals: the others take what a report theme gives them (identity.apply without `visual`)",
+            v.name
+        )
+    })?;
+    let b = v
+        .visual_type
+        .as_deref()
+        .and_then(crate::builtin_visuals::find)
+        .ok_or("internal: the visual is not registered")?;
+    let updated = crate::builtin_visuals::ensure(s, b)?;
+    let (_, r) = parts(s)?;
+    let pg = page_at_mut(r, pi)?;
+    let at = visual_index(pg, visual)?;
+    let v = pg
+        .visuals
+        .get_mut(at)
+        .ok_or("internal: visual index out of range")?;
+    clear_visual(v);
+    write_visual(v, kind, i)?;
+    if i.settings.get("title").and_then(|t| t.get("show")) == Some(&json!(true)) {
+        switch_title(v, true)?;
+    }
+    s.report_dirty = true;
+    Ok(json!({
+        "identity": i.name,
+        "visuals": 1,
+        "updated": if updated { vec![b.display_name] } else { Vec::new() },
+        "fonts_missing": missing,
+        "warnings": [],
+    }))
+}
+
+/// `identity.save {name, settings? | page?, visual?}`.
+pub(crate) fn identity_save(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["name", "settings", "page", "visual"])?;
+    let name = name_of(str_param(p, "name")?)?;
+    if ready().iter().any(|i| same_name(&i.name, &name)) {
+        return Err(format!(
+            "`{name}` is the name of a ready identity: choose another"
+        ));
+    }
+    let settings = if p.get("settings").is_some_and(|v| !v.is_null()) {
+        given(s, p)?.settings
+    } else if let Some(visual) = opt_str(p, "visual")? {
+        let r = report_ref(s)?;
+        let pg = r
+            .pages
+            .get(page_index(r, str_param(p, "page")?)?)
+            .ok_or("internal: page index out of range")?;
+        let v = pg
+            .visuals
+            .get(visual_index(pg, visual)?)
+            .ok_or("internal: visual index out of range")?;
+        let theme = crate::theme::resolve(r);
+        let mut own = of_visual(v, theme.as_ref())
+            .ok_or_else(|| format!("`{}` has no setting of an identity to save", v.name))?;
+        // what a kind has no use for comes from the report's identity
+        if let Some(current) = kept(r).get("current").and_then(Value::as_str)
+            && let Ok(base) = find(r, current)
+        {
+            own = over(base.settings, &own);
+        }
+        // its title is its own
+        if let Some(t) = own.get_mut("title").and_then(Value::as_object_mut) {
+            t.shift_remove("text");
+        }
+        own
+    } else {
+        let r = report_ref(s)?;
+        let current = kept(r).get("current").and_then(Value::as_str).map(str::to_string);
+        find(
+            r,
+            &current.ok_or("the report has no identity to save: give `settings`, or a `visual`")?,
+        )?
+        .settings
+    };
+    store(s, Named { name, settings }, Vec::new())
+}
+
+/// `own` over `base`, setting by setting.
+fn over(mut base: Value, own: &Value) -> Value {
+    for (section, keys) in own.as_object().into_iter().flatten() {
+        for (k, x) in keys.as_object().into_iter().flatten() {
+            if !base[section].is_object() {
+                base[section] = json!({});
+            }
+            base[section][k] = x.clone();
+        }
+    }
+    base
+}
+
+/// Keeps `i` in the report.
+fn store(s: &mut Session, i: Named, ignored: Vec<String>) -> Result<Value, String> {
+    let (_, r) = parts(s)?;
+    let mut k = kept(r);
+    let mut all = saved(&k);
+    let replaced = all.iter().any(|x| same_name(&x.name, &i.name));
+    all.retain(|x| !same_name(&x.name, &i.name));
+    if all.len() >= MAX_SAVED {
+        return Err(format!(
+            "the report keeps {MAX_SAVED} identities already: delete one first"
+        ));
+    }
+    all.push(i.clone());
+    let list: Map<String, Value> = all.into_iter().map(|x| (x.name, x.settings)).collect();
+    k.insert("saved".into(), Value::Object(list));
+    keep(r, &k);
+    s.report_dirty = true;
+    Ok(json!({"identity": i.name, "settings": i.settings, "replaced": replaced, "ignored": ignored}))
+}
+
+/// `identity.delete {name}`.
+pub(crate) fn identity_delete(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["name"])?;
+    let name = str_param(p, "name")?;
+    let (_, r) = parts(s)?;
+    let mut k = kept(r);
+    let mut all = saved(&k);
+    let n = all.len();
+    all.retain(|x| !same_name(&x.name, name));
+    if all.len() == n {
+        return Err(if ready().iter().any(|i| same_name(&i.name, name)) {
+            format!("`{}` is a ready identity: it stays", clip(name))
+        } else {
+            format!("the report keeps no identity `{}`", clip(name))
+        });
+    }
+    if all.is_empty() {
+        k.shift_remove("saved");
+    } else {
+        let list: Map<String, Value> = all.into_iter().map(|x| (x.name, x.settings)).collect();
+        k.insert("saved".into(), Value::Object(list));
+    }
+    keep(r, &k);
+    s.report_dirty = true;
+    Ok(json!({"deleted": name.trim()}))
+}
+
+/// `identity.export {name, path, overwrite?}`.
+pub(crate) fn identity_export(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["name", "path", "overwrite"])?;
+    let i = find(report_ref(s)?, str_param(p, "name")?)?;
+    let path = Path::new(str_param(p, "path")?);
+    if path.exists() && !opt_bool(p, "overwrite")?.unwrap_or(false) {
+        return Err(format!(
+            "{} exists (pass overwrite: true to replace it)",
+            path.display()
+        ));
+    }
+    let text = file_text(&i)?;
+    bicraft_env::files::replace(path, text.as_bytes()).map_err(|e| {
+        format!(
+            "cannot write {}: {}",
+            path.display(),
+            bicraft_env::files::explain(&e)
+        )
+    })?;
+    Ok(json!({"identity": i.name, "path": path.display().to_string(), "bytes": text.len()}))
+}
+
+/// `identity.import {path, name?}`.
+pub(crate) fn identity_import(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["path", "name"])?;
+    let path = Path::new(str_param(p, "path")?);
+    let cannot = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
+    let len = std::fs::metadata(path).map_err(cannot)?.len();
+    if len > MAX_FILE {
+        return Err(format!(
+            "{} is {len} bytes; an identity's file has {MAX_FILE} at most",
+            path.display()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(cannot)?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{} is not a text", path.display()))?;
+    let (mut i, ignored) = parse_file(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(n) = opt_str(p, "name")? {
+        i.name = name_of(n)?;
+    } else if ready().iter().any(|r| same_name(&r.name, &i.name)) {
+        // a ready one brought back, changed or not, stands beside it
+        i.name = name_of(&format!("{} 2", i.name))?;
+    }
+    if ready().iter().any(|r| same_name(&r.name, &i.name)) {
+        return Err(format!(
+            "`{}` is the name of a ready identity: choose another",
+            i.name
+        ));
+    }
+    store(s, i, ignored)
+}

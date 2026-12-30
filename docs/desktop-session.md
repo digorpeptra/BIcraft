@@ -214,8 +214,8 @@ version.
 - G516 and G841 (numbers and dates of five cultures).
 - G526, G545, G560, G571, G584, G611, G656, G772, G442: one question or a few each, those a report
   meets most.
-- BIcraft's seventeen visuals, whose versions changed since they were last opened there (G105,
-  G109, G117, G118, G377).
+- BIcraft's eighteen visuals: the versions of seventeen changed since they were last opened there (G105,
+  G109, G117, G118, G377), and BIcraft Map never was (G1263).
 
 **Can wait, and is not in the files**
 

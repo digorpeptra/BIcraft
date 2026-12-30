@@ -271,14 +271,16 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
     let mut on = false;
     // expand/collapse: engine state of the reader's view
     let mut send: Option<Value> = None;
-    for (k, (visual, r, label, action)) in toggles(app).into_iter().enumerate() {
+    for (visual, r, label, action) in toggles(app) {
         let screen = to_screen(r);
         if !page_rect.intersects(screen) {
             continue;
         }
         let resp = ui.interact(
             screen,
-            ui.scope_id().with(("bicraft-gantt-toggle", &visual, k)),
+            // known by its category: others come and go above it between a press and its release
+            ui.scope_id()
+                .with(("bicraft-gantt-toggle", &visual, action["path"].to_string())),
             Sense::click(),
         );
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
@@ -450,6 +452,9 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
         if ui.rect_contains_pointer(body) {
             let (dz, d) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta()));
             if (dz - 1.0).abs() > 1e-4 {
+                if ui.input(|i| i.multi_touch().is_some()) {
+                    crate::phone::take(app);
+                }
                 v = zoomed(v, dz);
             }
             if a.vbar && d.y != 0.0 {

@@ -6,14 +6,14 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, namesOfColumns, ownFormatsOf, roleColumn, rowsOf, tipLine } from "./base";
-import { layoutCalendar } from "./calendar";
+import { deepOf, layoutCalendar, stripeEnds, tintOf } from "./calendar";
 import { Hit, Out } from "./kit";
 import { TextShown } from "./runtime/textsettings";
 import { objectValue, rowFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { card, color, group, number, toggle } from "./runtime/formatting";
 import { word } from "./runtime/strings";
-import { Look, color as colorOf, minimal, mix } from "./runtime/style";
+import { Look, bold } from "./runtime/style";
 
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
@@ -52,8 +52,10 @@ export class Visual extends PackVisual implements IVisual {
                 monthEdge: objectValue(dv, "colors", "monthEdge", ""),
                 showLegend: objectValue(dv, "legend", "show", true),
                 legendPosition: objectValue(dv, "legend", "position", "Bottom"),
+                legendAlign: objectValue(dv, "legend", "align", ""),
                 legendTitleShow: objectValue(dv, "legend", "showTitle", false),
                 legendTitle: objectValue(dv, "legend", "titleText", ""),
+                stripes: objectValue(dv, "range", "stripes", false),
                 monthsOnly: objectValue(dv, "range", "months", false),
                 sundayFirst: objectValue(dv, "range", "sundayFirst", false),
                 weeksOnly: objectValue(dv, "range", "weeks", false),
@@ -88,21 +90,23 @@ export class Visual extends PackVisual implements IVisual {
         const dv = this.dataView;
         const L = (text: string) => word(this.locale, text);
         const k = this.look();
-        const m = minimal(k);
-        const high = objectValue(dv, "colors", "high", m ? "#1F6F8B" : colorOf(k, 0));
+        const striped = objectValue(dv, "range", "stripes", false) === true;
+        const ends = striped ? stripeEnds(k) : { low: "", high: deepOf(k), empty: k.empty };
+        const high = objectValue(dv, "colors", "high", ends.high);
         const colors = card("colors", L("Colors"), [
             group("colors_group", L("Colors"), [
-                color("colors", "low", L("Lowest value"), objectValue(dv, "colors", "low", m ? "#D6E6EE" : mix(high, "#FFFFFF", 0.86))),
+                color("colors", "low", L("Lowest value"), objectValue(dv, "colors", "low", ends.low || tintOf(k, high))),
                 color("colors", "high", L("Highest value"), high),
-                color("colors", "empty", L("Day without data"), objectValue(dv, "colors", "empty", m ? "#EFEFEF" : k.empty)),
-                color("colors", "monthEdge", L("Line between months"), objectValue(dv, "colors", "monthEdge", k.axis)),
+                color("colors", "empty", L("Day without data"), objectValue(dv, "colors", "empty", ends.empty)),
+                color("colors", "monthEdge", L("Line between months"), objectValue(dv, "colors", "monthEdge", bold(k) ? k.label : k.axis)),
             ]),
         ]);
         const legend = card("legend", L("Legend"), [
-            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), ...this.legendRows("Bottom")]),
+            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), ...this.legendRows("Bottom", "end")]),
         ]);
         const range = card("range", L("Dates"), [
             group("range_group", L("Dates"), [
+                toggle("range", "stripes", L("One stripe per day"), striped),
                 toggle("range", "months", L("Only the months with data"), objectValue(dv, "range", "months", false)),
                 toggle("range", "sundayFirst", L("Weeks start on Sunday"), objectValue(dv, "range", "sundayFirst", false)),
                 toggle("range", "weeks", L("Only the weeks with data"), objectValue(dv, "range", "weeks", false)),

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::logo::Logo;
 use crate::remote::{safe_relative, valid_workspace};
 use crate::theme::Brightness;
 
@@ -22,8 +23,9 @@ pub const MAX_SERVERS: usize = 10;
 
 /// The keys of the UI preferences: the only ones a browser keeps (`recent` there holds
 /// workspace-relative names only, see [`ui_only`]).
-pub const UI_KEYS: [&str; 16] = [
+pub const UI_KEYS: [&str; 18] = [
     "theme",
+    "logo",
     "ribbon",
     "tab",
     "recent",
@@ -39,6 +41,7 @@ pub const UI_KEYS: [&str; 16] = [
     "language",
     "developer",
     "query_editor",
+    "play",
 ];
 
 /// Privacy levels kept (as many as a session keeps).
@@ -236,6 +239,8 @@ pub struct Prefs {
     pub servers: Vec<(String, String)>,
     /// Light (the default), dark or high contrast.
     pub theme: Brightness,
+    /// The style the logo is drawn in, here and on the window's icon.
+    pub logo: Logo,
     /// The report pages are drawn with the high-contrast palette (View › High-contrast
     /// colours): a view option, the files are never changed.
     pub report_contrast: bool,
@@ -273,6 +278,8 @@ pub struct Prefs {
     pub developer: bool,
     /// The Power Query editor's View switches: its panes, its font, its marks.
     pub pq_look: crate::pq_columns::Look,
+    /// How long each page stays and the pages left out when the pages turn by themselves.
+    pub play: crate::play::Choice,
     /// The user's privacy levels of data sources, in the order set (desktop only).
     pub privacy: Vec<PrivacyLevel>,
 }
@@ -404,6 +411,7 @@ pub fn ui_only(v: &Value) -> Value {
         .collect();
     json!({
         "theme": p.theme.name(),
+        "logo": p.logo.name(),
         "ribbon": if p.ribbon_collapsed { "collapsed" } else { "open" },
         "tab": p.tab,
         "recent": recent,
@@ -419,6 +427,7 @@ pub fn ui_only(v: &Value) -> Value {
         "language": p.language,
         "developer": p.developer,
         "query_editor": p.pq_look.to_json(),
+        "play": p.play.to_json(),
     })
 }
 
@@ -449,6 +458,12 @@ impl Prefs {
             recent,
             servers,
             theme: Brightness::from_name(v.get("theme").and_then(Value::as_str).unwrap_or("")),
+            // (one this version does not know: the main one)
+            logo: v
+                .get("logo")
+                .and_then(Value::as_str)
+                .and_then(Logo::find)
+                .unwrap_or_default(),
             report_contrast: v.get("report_contrast").and_then(Value::as_bool) == Some(true),
             ribbon_collapsed: v.get("ribbon").and_then(Value::as_str) == Some("collapsed"),
             tab: v
@@ -483,6 +498,7 @@ impl Prefs {
             no_type_detection: v.get("detect_types").and_then(Value::as_bool) == Some(false),
             developer: v.get("developer").and_then(Value::as_bool) == Some(true),
             pq_look: crate::pq_columns::Look::from_json(v.get("query_editor")),
+            play: crate::play::Choice::from_json(v.get("play")),
             privacy: v
                 .get("privacy")
                 .and_then(Value::as_array)
@@ -499,6 +515,7 @@ impl Prefs {
             "recent": self.recent.iter().map(Recent::to_json).collect::<Vec<_>>(),
             "servers": self.servers.iter().map(|(u, w)| json!({"url": u, "workspace": w})).collect::<Vec<_>>(),
             "theme": self.theme.name(),
+            "logo": self.logo.name(),
             "report_contrast": self.report_contrast,
             "ribbon": if self.ribbon_collapsed { "collapsed" } else { "open" },
             "tab": self.tab,
@@ -514,6 +531,7 @@ impl Prefs {
             "language": self.language,
             "developer": self.developer,
             "query_editor": self.pq_look.to_json(),
+            "play": self.play.to_json(),
             "privacy": self.privacy.iter().map(PrivacyLevel::to_json).collect::<Vec<_>>(),
         })
     }
@@ -717,21 +735,24 @@ mod ui_tests {
         assert_eq!(Prefs::default().theme, Brightness::Light);
         let p = Prefs {
             theme: Brightness::Dark,
+            logo: Logo::Paper,
             ribbon_collapsed: true,
             tab: "model".into(),
             show_gridlines: true,
             ..Prefs::default()
         };
         assert_eq!(Prefs::from_json(&p.to_json()), p);
+        // a browser keeps the logo too
+        assert_eq!(Prefs::from_json(&ui_only(&p.to_json())).logo, Logo::Paper);
         for bad in [
-            json!({"theme": "purple", "tab": "x", "ribbon": 3}),
+            json!({"theme": "purple", "tab": "x", "ribbon": 3, "logo": "of-a-later-version"}),
             json!(null),
             json!([1]),
         ] {
             let q = Prefs::from_json(&bad);
             assert_eq!(
-                (q.theme, q.ribbon_collapsed, q.tab.as_str()),
-                (Brightness::Light, false, "")
+                (q.theme, q.logo, q.ribbon_collapsed, q.tab.as_str()),
+                (Brightness::Light, Logo::Modern, false, "")
             );
         }
     }

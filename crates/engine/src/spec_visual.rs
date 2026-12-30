@@ -30,7 +30,7 @@ pub const SPEC_GUID: &str = "bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D";
 /// Its name in the Visualizations pane.
 pub const SPEC_DISPLAY_NAME: &str = "BIcraft Spec";
 /// Its version; raised with every change of its TypeScript.
-pub const SPEC_PACKAGE_VERSION: &str = "1.16.0.0";
+pub const SPEC_PACKAGE_VERSION: &str = "2.1.0.0";
 /// The data roles and their capabilities.json names.
 pub const CATEGORY_ROLE: &str = "category";
 pub const VALUES_ROLE: &str = "values";
@@ -79,6 +79,7 @@ pub(crate) fn capabilities() -> Value {
     crate::visual_runtime::add_text_objects(&mut text, &["labels", "x", "xTitle", "y", "yTitle", "legend"]);
     objects.extend(text);
     objects.extend(crate::bvis::objects_of(crate::bvis::STYLE_PROPS.iter()));
+    crate::identity::add_objects(&mut objects, "spec");
     let mut caps = caps;
     if let Some(m) = caps.as_object_mut() {
         m.insert("objects".into(), Value::Object(objects));
@@ -110,7 +111,7 @@ fn project() -> Result<Project, String> {
     let mut sources = std::collections::BTreeMap::new();
     sources.insert("src/visual.ts".to_string(), VISUAL_TS.to_string());
     sources.insert("src/spec.ts".to_string(), SPEC_TS.to_string());
-    crate::visual_runtime::add_sources(&mut sources);
+    crate::visual_runtime::add_sources(&mut sources, "spec");
     BuiltinProject {
         name: "bicraftSpec",
         guid: SPEC_GUID,
@@ -161,7 +162,7 @@ pub fn layout_script() -> Result<String, String> {
         "src/golden.ts".to_string(),
         "export { dataFromJson, layout, parse } from \"./spec\";\nexport { inkOf } from \"./runtime/contrast\";\n".to_string(),
     );
-    crate::visual_runtime::add_sources(&mut files);
+    crate::visual_runtime::add_sources(&mut files, "");
     bicraft_tsbuild::bundle(&files, "src/golden.ts").map(|o| o.js)
 }
 
@@ -253,6 +254,11 @@ fn over_spec(spec: &mut Value, own: &Value) {
     {
         spec.insert("legendPosition".into(), json!(place.to_ascii_lowercase()));
     }
+    if let Some(align) = at("legend", "align").and_then(Value::as_str)
+        && bicraft_render::look::ALIGNS.contains(&align)
+    {
+        spec.insert("legendAlign".into(), json!(align));
+    }
 }
 
 /// The cards BIcraft's own Format pane draws for the Spec visual, as the chart pack's
@@ -296,6 +302,9 @@ pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
                                     x.as_str().is_some_and(|s| list.contains(&s))
                                 }
                                 crate::bvis::PropKind::Bool => x.is_boolean(),
+                                crate::bvis::PropKind::Text => {
+                                    x.as_str().is_some_and(|s| !s.chars().any(char::is_control))
+                                }
                                 _ => false,
                             });
                         if ok {

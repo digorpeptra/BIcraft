@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftBoxPlot2E7B4D9A1F6C3E8B5D0A",
     name: "bicraftBoxPlot",
     display_name: "BIcraft Box Plot",
-    version: "1.14.0.0",
+    version: "2.1.0.0",
     description: "Quartiles, whiskers at 1.5 IQR and outliers of a measure over a column's items (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -35,6 +35,12 @@ pub(super) const DEF: Def = Def {
     required: &["sample", "value"],
     one_column: Some("sample"),
     props: &[
+        Prop {
+            object: "box",
+            property: "shape",
+            kind: PropKind::Enum(&bicraft_render::bvis::box_plot::SHAPES),
+            display: "Shape",
+        },
         Prop {
             object: "box",
             property: "mean",
@@ -66,6 +72,18 @@ pub(super) const DEF: Def = Def {
             display: "Violins",
         },
         Prop {
+            object: "box",
+            property: "center",
+            kind: PropKind::Enum(&bicraft_render::bvis::box_plot::CENTERS),
+            display: "Value marked in the middle",
+        },
+        Prop {
+            object: "box",
+            property: "key",
+            kind: PropKind::Bool,
+            display: "Explain the marks",
+        },
+        Prop {
             object: "colors",
             property: "fill",
             kind: PropKind::Color,
@@ -88,6 +106,24 @@ pub(super) const DEF: Def = Def {
             property: "outliers",
             kind: PropKind::Color,
             display: "Outliers",
+        },
+        Prop {
+            object: "colors",
+            property: "low",
+            kind: PropKind::Color,
+            display: "Lowest value",
+        },
+        Prop {
+            object: "colors",
+            property: "middle",
+            kind: PropKind::Color,
+            display: "Middle of the scale",
+        },
+        Prop {
+            object: "colors",
+            property: "high",
+            kind: PropKind::Color,
+            display: "Highest value",
         },
         Prop {
             object: "colors",
@@ -136,6 +172,7 @@ pub(super) const DEF: Def = Def {
     mappings,
     layout_ts: include_str!("bvis/box_plot.ts"),
     visual_ts: include_str!("bvis/box_plot_visual.ts"),
+    parts_ts: &[("box_spread.ts", include_str!("bvis/box_spread.ts"))],
     text: &["labels", "x", "xTitle", "y", "yTitle"],
 };
 

@@ -18,18 +18,22 @@ compare them.
 |---|---|---|
 | `preset` | `modern`, `minimal`, `bold` | `modern` |
 | `palette` | `theme` (the report theme's data colours), `bicraft` (BIcraft's own) | `theme` |
-| `rounded`, `gradient`, `shadow`, `animation`, `card` | true / false | true, except under `minimal` (false) |
-| `pills` (value chips) | true / false | true under `bold`, else false |
+| `rounded`, `animation` | true / false | true, except under `minimal` (false) |
+| `gradient`, `shadow`, `card`, `pills` (value chips) | true / false | false since 2.0.0.0 ("Plain by default") |
+| `focus` (since 2.0.0.0) | a series' name, at most 200 characters | none: Bold puts the first series in colour |
 | `direction` (reading direction) | `ltr`, `rtl`, `auto` (the host's language) | `ltr` ([community-visuals.md](../community-visuals.md#reading-direction)) |
+
+Where a visual has a legend, `legend.align` (`start`, `center`, `end`) says where it stands along its side
+("Legends").
 
 Where they live:
 
 - The chart visuals: format object `style` (`preset`, `palette`, `rounded`, `gradient`, `card`, `pills`,
-  `shadow`, `animation`, `direction`), the same object as the bullet's `vertical` and the dumbbell's `slope`.
+  `shadow`, `animation`, `direction`, `focus`), the same object as the bullet's `vertical` and the dumbbell's `slope`.
   The layout reads `options.style`.
 - The chart pack: format object `style` with the same properties; the layout reads them as flat
   options `stylePreset`, `stylePalette`, `styleRounded`, `styleGradient`, `styleShadow`,
-  `styleAnimation`, `styleCard`, `stylePills`, `styleDirection`.
+  `styleAnimation`, `styleCard`, `stylePills`, `styleDirection`, `styleFocus`, and `legendAlign`.
 - The Spec visual: the spec's `style` object with the same keys (checked like every spec key:
   an unknown key or value is an error naming it), and since 1.3.0.0 the format object `style`
   of its Style card, whose settings win over the spec's (`snapshot_fields` merges the valid ones
@@ -37,7 +41,47 @@ Where they live:
 
 The format pane shows them in the Style card (group "Look" / "Apparence", EN and FR): three
 drop-down lists (enumeration properties) and six switches ("Card background" / "Fond en carte",
-"Value chips" / "Pastilles de valeur" besides the four first ones).
+"Value chips" / "Pastilles de valeur" besides the four first ones), and since 2.0.0.0 a text, "Series in
+color (Bold)" / "Série en couleur (Audacieux)".
+
+Over these options, a visual identity ([visual-identity.md](visual-identity.md)) gives a report's visuals a style of its own; without one
+nothing here changes.
+
+## Plain by default
+
+Since 2.0.0.0 of BIcraft's visuals (2026-12-30, G1212) nothing decorates a mark unless it is asked for:
+no card behind the plot, no gradient, no shadow, no value chip, on a light page as on a dark one. The
+switches are where they were and draw what they drew, but for the card, which is neutral
+(`#F5F7FA`, edge `#E1E5EB`; it was `#F7F6F3` and `#E9E8E3`). A bar's free end keeps small corners (3 px), its baseline none; the inside of a
+stack, Marimekko's tiles and the calendar's cells are square or nearly (2 px at most). The rows of a
+multi-row card are parted by a light line where they had a box.
+
+## Presets
+
+- **Modern**, the default: the marks in the palette's colours, plain.
+- **Minimal**: the earlier flat drawing, smaller texts, no marker, thin lines.
+- **Bold** ("Audacieux" in French, "Affirmé" before 2.0.0.0), for a presentation: one series in colour and
+  the others in greys, value labels 15 px at 700, lines 4 px, ticks 12 px and names 13 px, no edge, shadow or
+  chip. The series in colour is the one `focus` names (capitals and the spaces around it do not
+  count), else the first; a colour set by hand on a series wins over both. The greys are seven, neighbours
+  far apart in lightness, each 3:1 at least on its page; the lines take dashes besides, and the legend or the
+  names at the lines' ends say which is which, so no series is told by its grey alone.
+  What has no series has its own Bold: the gauge a fuller ring over grey bands and a larger value, the
+  matrix a header row in the palette's colour and a heavy line over its total, the list slicer larger boxes
+  and the chosen rows in a band, the card a coloured band under its name and an accent bar, the calendar one
+  shade from grey to a deep colour with 3 px lines between months, the waterfall its rises in colour, its
+  falls and totals in greys.
+
+## Reports saved with an earlier version
+
+Every option left alone follows the version of the visual in the file, because Power BI draws a visual with
+the package the report holds. A visual whose package is older than 2.0.0.0 keeps the drawing it had
+(card, gradient, Bold's shadow and edges, its legends): the snapshot says `earlier_look: true` for it, and
+BIcraft's renderer then takes the earlier values (`Look::earlier`, in Rust only: the older package is
+its own TypeScript). What the report sets always wins. Updating the visual in the report, which adding or setting a visual of the same kind does,
+raises the package and brings the new look. The hashes of 561 golden
+cases, drawn as given, in Bold and on a dark page by the code before the change, hold the earlier
+drawing (`crates/engine/tests/report/look_earlier_tests.rs`).
 
 ## Colours
 
@@ -55,10 +99,17 @@ drop-down lists (enumeration properties) and six switches ("Card background" / "
   `#E23D4F`. Checked on white and on `#1F1F1F`: every check of our palette validator passes
   (lightness band, chroma floor, contrast as a mark), adjacent colours stay apart for the three
   common colour-vision deficiencies (worst adjacent ΔE 8.6, OKLab × 100), and the first three
-  are apart in every pair. Single-series charts keep the first colour with its gradient.
+  are apart in every pair. Single-series charts keep the first colour.
+- The built-in light theme BIcraft (`crates/visuals/themes/bicraft.json`) starts with a blue since
+  2026-12-30: `#315DB5 #B45309 #117568 #774DB2 #1F9D55 #7C2D12 #14213D #D6408E` (its first colour was the
+  orange of BIcraft's own window). Measured: contrast on white 3.5 to 16.0; the closest neighbours are at ΔE 10.3
+  (OKLab × 100) over normal vision and the three deficiencies (6.7 before), any pair at 10.0 or more
+  in normal vision. A report holds its own copy of its theme, so one already saved keeps its
+  colours, and the window's own colours do not change.
 - `minimal` without a theme keeps the earlier palette (`#1F6F8B #E07A1F …`) and the earlier
   tokens, so Minimal draws exactly what the visuals drew before the look (the golden cases check
-  it, `crates/engine/tests/report/look_minimal_tests.rs`); it keeps a stock theme's colours.
+  it, `crates/engine/tests/report/look_minimal_tests.rs`, which lists each later change made on purpose, the last the
+  legends and the dark ink of 2.0.0.0); it keeps a stock theme's colours.
   Since the second pass two deliberate changes are listed there: Sankey links that skip a column
   (routed through waypoints under every preset) and `palette: bicraft` (the new palette).
 
@@ -68,25 +119,51 @@ gridlines `#3B3A37`, axis lines `#5E5D58`, empty cells `#34332F`, bands from `#6
 surface (rings, gaps, tints) is the background, or the card's fill. Both texts stay at 4.5:1 or
 more on every such background, card or not (`look.rs` test `dark_backgrounds_get_night_text`).
 
-Card and value chips: the card is a rect behind the plot (`role: card`, inset 1 px, corners 12 px,
-14 in Bold, square when `rounded` is off; light fill `#F7F6F3` with a `#E9E8E3` hairline, on a
+Card and value chips, both only when asked for since 2.0.0.0: the card is a rect behind the plot (`role: card`, inset 1 px, corners 12 px,
+14 in Bold, square when `rounded` is off; light fill `#F5F7FA` with a `#E1E5EB` hairline, on a
 dark background the background mixed 6 % with white and an 8 % edge), drawn when the visual is
 at least 24 px each way; it becomes the surface. A value chip is a rounded rect of the label ink
 (`role: pill`, text width + 10 by size + 6) under the value, whose text takes the ink that reads
 on it. High contrast draws the card and the chips in the background colour with a foreground
 edge (Power BI) or leaves them out (the renderer).
 
-Text sizes (Minimal / Modern / Bold): axis ticks 10 / 11 / 11, names and legends 11 / 12 / 12,
-value labels 10 / 11 / 12; value labels sit further from their mark as they grow and, outside
+Text sizes (Minimal / Modern / Bold): axis ticks 10 / 11 / 12, names and legends 11 / 12 / 13,
+value labels 10 / 11 / 15; value labels sit further from their mark as they grow and, outside
 Minimal, stay inside the visual's top.
 
 Tokens (Modern and Bold / Minimal): axis and category text `#5F5E5A` / `#555555` (6.5:1 and
 7.5:1 on white), values and names `#1F1E1C` / `#333333`, gridlines `#E8E7E2` / `#E5E5E5`, axis
 lines `#C8C7C0` / `#B3B3B3`, empty cells `#F0EFEB` / `#EFEFEF`, bullet bands five warm greys
 from `#C4C3BC` / five greys from `#9E9E9E`. Text inside a fill is white or the dark ink
-(`#000000` / `#252423`), whichever contrasts more with both ends of the fill's gradient, so it
-is always at least 4.5:1. Identity is never colour alone: each series keeps its legend or direct
+(`#000000`; Minimal's was `#252423` before 2.0.0.0), whichever contrasts more with what is under it, so it
+is always at least 4.5:1 ("Texts and chips over marks"). Identity is never colour alone: each series keeps its legend or direct
 label, and every value keeps its text.
+
+## Texts and chips over marks
+
+Once a visual is laid out, one pass looks at its texts and chips as they lie (`crates/render/src/readable.rs`,
+`visual_runtime/readable.ts`, since 2.0.0.0):
+
+- A text the look inks, over a fill, is measured against the colour really there, translucent fills
+  and gradients counted: under 4.5:1 it takes white or black, whichever contrasts more. A colour set for a text stays as set.
+- A value chip that covers a line or a point moves up or down, 32 px at most, to where it covers
+  none; where there is no such place the value is written without its chip.
+
+A test measures every such text of every golden case under the three presets, light and dark
+(`every_text_reads_on_what_is_under_it`).
+
+## Legends
+
+Every visual with a legend (Spec, dumbbell, Venn, Marimekko, calendar, Scatter+, Line / Area+, Waterfall+, Map) takes
+`legend.position`, the four sides, and since 2.0.0.0 `legend.align` ("Alignment" / "Alignement"): at the `start`,
+the `center` or the `end` of that side. Unset, it stands at the start, the calendar's at the end, as before. From right to
+left the start is at the right.
+
+- 11 px at least part a legend from what follows it, on each side.
+- A swatch has its mark's shape: a square for a bar or an area, a disc for a point or a set, a stroke with its marker and dashes
+  for a line. A legend of both kinds has both.
+- The Waterfall+ says what its colours are, by default above the plot: increase, decrease, total, in the
+  reader's language, only for the kinds of bar it has; none where colours follow the category or a rule.
 
 ## Marks
 
@@ -104,22 +181,23 @@ What a primitive may carry besides its plain drawing (written in the golden form
 
 | | Minimal | Modern | Bold |
 |---|---|---|---|
-| bar and box corner radius | 0 | 4 | 6 |
-| gradient top | none | fill mixed 22 % with white | 32 % |
-| bars | flat | rounded except the baseline side, gradient | also an edge (fill mixed 22 % with black) and a 3 px shadow |
-| value labels | 400 | 600 | 700 |
-| dumbbell stem / slope line | 2 / 2 px lines | 4 / 2.5 px round-capped paths | 5 / 3 px |
+| bar and box corner radius | 0 | 3 (4 before 2.0.0.0) | 3 (6 before) |
+| gradient top, when `gradient` is on | fill mixed 22 % with white | the same | 32 % |
+| bars | flat | rounded except the baseline side | the same; with `shadow` a 3 px one (an edge too before 2.0.0.0) |
+| value labels | 10 px, 400 | 11 px, 600 | 15 px, 700 |
+| dumbbell stem / line | 2 / 2 px | 4 / 2.5 px, round caps | 6 / 4 px (5 / 3 before) |
+| a target's marker | 2 px | 3 px | 5 px (3 before) |
 | dots | plain | a 1.5 px surface ring | the same |
-| org chart nodes | solid boxes, white text | tinted cards (fill mixed 88 % with white), an accent strip, a 6 px shadow | solid shaded cards, an 8 px shadow |
-| Venn sets | translucent discs | gradient, edge in the set's colour, a 4 px shadow | 5 px shadow |
-| Marimekko | 1 px column gaps | 2 px surface gaps between columns and segments, 3 px corners | the same |
-| calendar | the earlier blue ramp and layout | the palette's first colour and its 86 % tint (of the surface on a dark background); cells sized to fill the visual (up to 48 px, rounded), month labels and separators, weekday names, a five-step legend ([chart-pack.md](chart-pack.md)) | the same |
-| Sankey nodes | flat bars, 11 px labels | rounded bars (all four corners), gradient, 12 px labels | also the bar's edge and shadow; 13 px node labels at 600 |
+| org chart nodes | solid boxes, text in the ink that reads | tinted cards (fill mixed 88 % with white), an accent strip | solid cards, thicker links |
+| Venn sets | translucent discs | an edge in the set's colour | a 3 px edge |
+| Marimekko | 1 px column gaps | 2 px surface gaps between columns and segments, square tiles | the same |
+| calendar | the theme's first colour and its tint (without a theme the earlier blue ramp), square cells of at most 24 px | the palette's first colour and its 86 % tint (of the surface on a dark background); cells sized to fill the visual (up to 48 px, corners 2 px), month labels and separators, weekday names, a five-step legend ([chart-pack.md](chart-pack.md)) | from grey to a deep shade, 3 px between months |
+| Sankey nodes | flat bars, 11 px labels | square bars, 12 px labels | 13 px labels at 600 |
 | org chart colours | one colour | without a node colour set: the root in the first palette colour, each top-level branch (and its subtree) in the next ones | the same |
-| Spec combo lines | 2 px | 2.5 px with a ringed 3.5 px marker on each point (up to 40) | the same |
+| Spec combo lines | 2 px | 2.5 px with a ringed 3.5 px marker on each point (up to 40) | 4 px |
 
 The Spec visual's bars use the bar mark, its `rect` marks the tile (half the radius), its points
-the dot; legends use rounded swatches.
+the dot; legends use their marks' shapes ("Legends").
 
 ## Drawing
 
@@ -149,7 +227,8 @@ part of the golden files. A test holds the marks of both drawers equal.
 | `shape` n | disc, square, triangle, diamond, each full then hollow | Scatter+, Spec points |
 | `hollow` | a ring | a dumbbell's start |
 | `size` t | a square of 30 to 100 % of its cell | calendar days, Spec tiles by value, density cells |
-| `empty` | an outline | the full mark behind its highlighted part, an org chart's card |
+| `rise` t | a stripe 12 to 100 % of its band high, from its foot | a calendar's stripes |
+| `empty` | an outline; a line: the page's colour | the full mark behind its highlighted part, an org chart's card; the edge under a histogram's curve |
 
 A legend's swatch takes the mark of its series. In Power BI everything is in the host's foreground and
 background, texts with an edge of the background colour; BIcraft's renderer keeps its bright colours by
@@ -166,6 +245,9 @@ fade in). Hovering a data point dims the other points to 40 % (120 ms). Neither 
 `prefers-reduced-motion: reduce` or in high contrast.
 
 ## Seen in Desktop
+
+What follows was seen with versions before 2.0.0.0. The look of 2.0.0.0 was drawn by both drawers and
+compared, and never opened in Power BI Desktop ([G1212](../gaps-open.md#g1212-bicrafts-visuals-a-plain-look-a-bold-for-a-presentation-legends-anywhere-2026-12-30)).
 
 Power BI Desktop 2.159.1231.0 (Store edition, French UI, 2026-11-24), from a PBIX `bicraft` wrote
 with the ten visuals on three pages (Modern, Bold and Minimal through each visual's `style`

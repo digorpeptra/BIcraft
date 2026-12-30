@@ -180,6 +180,7 @@ fn code_point(key: &str) -> String {
         "Enter" => '\u{e007}',
         "Escape" => '\u{e00c}',
         "ArrowRight" => '\u{e014}',
+        "ArrowDown" => '\u{e015}',
         "F6" => '\u{e036}',
         "F10" => '\u{e03a}',
         k if k.chars().count() == 1 => return k.to_string(),
@@ -217,6 +218,17 @@ impl Page for Session {
         } else {
             self.send("POST", "/actions", steps);
         }
+    }
+
+    fn click_in_frame(&mut self, x: f64, y: f64) {
+        let mouse = json!([
+            {"type": "pointerMove", "duration": 0, "origin": "viewport", "x": x.round(), "y": y.round()},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pointerUp", "button": 0},
+        ]);
+        let steps = json!({"actions": [{"type": "pointer", "id": "mouse",
+                                        "parameters": {"pointerType": "mouse"}, "actions": mouse}]});
+        self.framed(|s| s.ask("POST", "/actions", &steps)).unwrap();
     }
 
     fn accessibility(&mut self) -> Vec<String> {

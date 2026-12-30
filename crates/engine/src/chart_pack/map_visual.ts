@@ -1,0 +1,206 @@
+// BIcraft Map (docs/formats/chart-pack.md "Map"): the `IVisual` class. A location, or a latitude and
+// a longitude, a destination, a legend and a value give the marks ./map lays out in the style set;
+// ./map_moves moves the map. A mark selects its rows. The outlines and the places are inside the
+// visual: it asks for no web access.
+"use strict";
+
+import powerbi from "powerbi-visuals-api";
+import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
+import IVisual = powerbi.extensibility.visual.IVisual;
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, namesOfColumns, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
+import { Hit, Out, optNum } from "./kit";
+import { STYLES, layoutMap } from "./map";
+import { MapMoves } from "./map_moves";
+import { boundRoles, objectValue } from "./runtime/data";
+import { formatValue } from "./runtime/format";
+import { card, color, dropdown, group, number, toggle } from "./runtime/formatting";
+import { word } from "./runtime/strings";
+import { Look, color as colorOf, mix } from "./runtime/style";
+import { TextShown } from "./runtime/textsettings";
+import { TooltipItem } from "./runtime/tooltips";
+
+const ROLES = ["location", "latitude", "longitude", "destination", "legend", "value"];
+const STYLE_NAMES = ["Light", "Flows", "Colored areas", "Density"];
+/** Most rows a click selects at once. */
+const MAX_IDS = 1000;
+
+/** What a column's texts name, from its data category (the API's `ValueTypeDescriptor.geography`). */
+function categoryOf(c: RoleColumn | null): string {
+    const src = c && c.source ? c.source.source : null;
+    const g = src && src.type ? src.type.geography : null;
+    const l = [["country", "Country"], ["stateOrProvince", "StateOrProvince"], ["county", "County"], ["region", "Country"], ["city", "City"], ["continent", "Continent"], ["address", "Address"], ["postalCode", "PostalCode"]];
+    const found = g ? l.filter((x) => g[x[0]] === true)[0] : undefined;
+    return found ? found[1] : "";
+}
+
+export class Visual extends PackVisual implements IVisual {
+    private cols: (RoleColumn | null)[] = [];
+    private tips: RoleColumn[] = [];
+    private readonly moves: MapMoves;
+
+    constructor(options: VisualConstructorOptions) {
+        super(options, "bicraft-map");
+        this.moves = new MapMoves(this.root, this.locale, () => this.draw());
+    }
+
+    protected measureRole(): string | null {
+        return "value";
+    }
+
+    protected title(): string {
+        return "BIcraft Map";
+    }
+
+    protected required() {
+        const bound = boundRoles(this.dataView);
+        const has = (r: string) => bound.indexOf(r) >= 0;
+        const place = { role: "location", label: "Location" };
+        if (has("latitude") !== has("longitude") && !has("location")) {
+            return has("latitude") ? [{ role: "longitude", label: "Longitude" }] : [{ role: "latitude", label: "Latitude" }];
+        }
+        return has("latitude") && has("longitude") ? [] : [place];
+    }
+
+    private styleNow(): string {
+        const v = String(objectValue(this.dataView, "map", "style", STYLES[0]));
+        return STYLES.indexOf(v) >= 0 ? v : STYLES[0];
+    }
+
+    protected input(dv: any): any {
+        this.cols = ROLES.map((r) => roleColumn(dv, r));
+        this.tips = tooltipColumns(dv);
+        const O = (object: string, property: string, def: any) => objectValue(dv, object, property, def);
+        return {
+            rows: rowsOf(this.cols),
+            formats: formatsOf(this.cols),
+            names: namesOfColumns(this.cols).map((n, i) => (this.cols[i] && n === "" ? " " : n)),
+            meanings: this.cols.map(categoryOf),
+            view: this.moves.at,
+            options: {
+                mapStyle: this.styleNow(),
+                // no colour set: the layout takes the look's
+                markColor: O("map", "color", ""),
+                landColor: O("map", "landColor", ""),
+                borderColor: O("map", "borderColor", ""),
+                seaColor: O("map", "seaColor", ""),
+                zoomButtons: O("map", "buttons", true),
+                bubbleSize: O("bubbles", "size", NaN),
+                bubbleOpacity: O("bubbles", "opacity", NaN),
+                originColor: O("flows", "origin", ""),
+                destinationColor: O("flows", "destination", ""),
+                flowWidth: O("flows", "width", NaN),
+                hexSize: O("density", "size", NaN),
+                densityBy: O("density", "by", "sum"),
+                showLabels: O("labels", "show", true),
+                fontSize: O("labels", "fontSize", NaN),
+                showValues: O("labels", "values", true),
+                labelCount: O("labels", "count", NaN),
+                legendPosition: O("legend", "position", "Top"),
+                legendAlign: O("legend", "align", ""),
+                legendTitleShow: O("legend", "showTitle", false),
+                legendTitle: O("legend", "titleText", ""),
+            },
+        };
+    }
+
+    protected layout(input: any, w: number, h: number): Out {
+        return layoutMap(input, w, h);
+    }
+
+    protected point(hit: Hit): Point | null {
+        if (!Array.isArray(hit.rows) || hit.rows.length === 0) {
+            return null;
+        }
+        const [location, latitude, longitude, destination, legend, value] = this.cols;
+        const row = hit.rows[0];
+        let tip: TooltipItem[] = [];
+        if (typeof hit.n === "number") {
+            tip.push({ displayName: word(this.locale, "Points"), value: formatValue(hit.n, "#,0", this.locale) });
+        } else {
+            for (const c of [location, destination, legend]) {
+                tip = tip.concat(tipLine(c, row, this.locale));
+            }
+            // (a position is said where nothing names it)
+            for (const c of tip.length === 0 ? [latitude, longitude] : []) {
+                tip = tip.concat(tipLine(c, row, this.locale));
+            }
+        }
+        if (value) {
+            tip = tip.concat(hit.rows.length === 1 ? tipLine(value, row, this.locale) : [{ displayName: value.name, value: formatValue(hit.value, value.format, this.locale) }]);
+        }
+        if (hit.rows.length === 1) {
+            tip = tip.concat(tooltipLines(this.tips, row, this.locale));
+        }
+        const cols = this.cols.slice(0, 5);
+        const ids = hit.rows.slice(0, MAX_IDS).map((r: number) => idOf(this.host, cols, r)).filter((id: any) => id !== undefined);
+        return { id: ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids, tip };
+    }
+
+    protected wired(svg: Element, out: Out, drawn: (Element | null)[]): void {
+        this.moves.drawn(svg, out.view, out.hits, drawn);
+    }
+
+    public destroy(): void {
+        this.moves.destroy();
+    }
+
+    protected textShown(text: any, k: Look): { [part: string]: TextShown } {
+        const o = this.input(this.dataView).options;
+        return {
+            labels: this.shownText(text, "labels", optNum(o, "fontSize", 8, 24, k.value), k.label, o.showLabels !== false),
+            legend: this.shownText(text, "legend", k.name, k.label, true),
+        };
+    }
+
+    public getFormattingModel(): powerbi.visuals.FormattingModel {
+        const dv = this.dataView;
+        const L = (text: string) => word(this.locale, text);
+        const O = (object: string, property: string, def: any) => objectValue(dv, object, property, def);
+        const k = this.look();
+        const style = this.styleNow();
+        const map = card("map", L("Map"), [
+            group("map_group", L("Map"), [
+                dropdown("map", "style", L("Map style"), style, STYLES.map((s, i) => ({ value: s, displayName: L(STYLE_NAMES[i]) }))),
+                color("map", "color", L("Color"), O("map", "color", colorOf(k, 0))),
+                color("map", "landColor", L("Land color"), O("map", "landColor", mix(k.surface, k.text, k.night ? 0.14 : 0.13))),
+                color("map", "borderColor", L("Border color"), O("map", "borderColor", k.surface)),
+                color("map", "seaColor", L("Sea color"), O("map", "seaColor", k.surface)),
+                toggle("map", "buttons", L("Zoom buttons"), O("map", "buttons", true)),
+            ]),
+        ]);
+        const bubbles = card("bubbles", L("Bubbles"), [
+            group("bubbles_group", L("Bubbles"), [
+                number("bubbles", "size", L("Size (%)"), O("bubbles", "size", 100), 10, 400),
+                number("bubbles", "opacity", L("Opacity (%)"), O("bubbles", "opacity", k.night ? 45 : 30), 0, 100),
+            ]),
+        ]);
+        const flows = card("flows", L("Flows"), [
+            group("flows_group", L("Flows"), [
+                color("flows", "origin", L("Origin color"), O("flows", "origin", colorOf(k, 0))),
+                color("flows", "destination", L("Destination color"), O("flows", "destination", colorOf(k, 1))),
+                number("flows", "width", L("Largest width"), O("flows", "width", 7), 1, 40),
+            ]),
+        ]);
+        const density = card("density", L("Density"), [
+            group("density_group", L("Density"), [
+                number("density", "size", L("Hexagon size"), O("density", "size", 12), 4, 60),
+                dropdown("density", "by", L("Color by"), O("density", "by", "sum") === "count" ? "count" : "sum", [
+                    { value: "sum", displayName: L("Sum of the values") },
+                    { value: "count", displayName: L("Number of points") },
+                ]),
+            ]),
+        ]);
+        const labels = card("labels", L("Labels"), [
+            group("labels_group", L("Labels"), [
+                toggle("labels", "show", L("Show"), O("labels", "show", true)),
+                number("labels", "fontSize", L("Text size"), O("labels", "fontSize", k.value), 8, 24),
+                toggle("labels", "values", L("Show values"), O("labels", "values", true)),
+                number("labels", "count", L("Most labels"), O("labels", "count", 16), 0, 200),
+            ]),
+        ]);
+        const legend = card("legend", L("Legend"), [group("legend_group", L("Legend"), [...this.legendRows()])]);
+        // the cards of the style shown
+        const own = style === "light" ? [bubbles] : style === "flows" ? [flows] : style === "density" ? [density] : [];
+        return this.pane([map, ...own, labels, legend]) as any;
+    }
+}

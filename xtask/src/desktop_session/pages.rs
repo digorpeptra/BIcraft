@@ -388,6 +388,10 @@ const OWN_VISUALS: &[(&str, &[(&str, &str)])] = &[
         "bicraftMatrix",
         &[("Rows", "Bars[Item]"), ("Values", "[Even value]")],
     ),
+    (
+        "bicraftMap",
+        &[("location", "Bars[Town]"), ("value", "[Even value]")],
+    ),
 ];
 
 /// The commands that make the report of the project.

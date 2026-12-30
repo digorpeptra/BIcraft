@@ -1,15 +1,18 @@
 // BIcraft Gauge / KPI+ (docs/formats/chart-pack.md "Gauge / KPI+"): one value against its range
 // (minimum, up to three thresholds, maximum, each from a role or the format pane), the range
 // drawn as free colour bands, a target marker and the variance from the target or the previous
-// value, in three styles: a radial arc, a linear bullet, or a KPI card. With a trend field the
+// value, in four styles: a radial arc, a linear bullet, a KPI card, or the trend over its usual
+// range (bounds given, or found from the earlier values). With a trend field the
 // value is the latest point's and a sparkline of every point runs along the foot. Values are
 // written with their field's format string. Drawn with BIcraft's look
 // (docs/formats/visual-look.md). The TypeScript twin of crates/render/src/chart_pack/gauge.rs.
 "use strict";
 
-import { Out, PAD, Prim, axisInk, cellLabel, cellNum, circle, dressed, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, langOf, ownFormat, lookOfInput, optBool, optColor, optNum, optionsOf, poly, r2, rowsOf, shownOr, text, textIn, turn, turnedInput, unitText } from "./kit";
+import { Out, PAD, Prim, axisInk, cellLabel, cellNum, circle, dressed, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, langOf, ownFormat, lookOfInput, optBool, optColor, optNum, optionsOf, poly, r2, rect, rowsOf, shownOr, styledLine, text, textIn, turn, turnedInput, unitText } from "./kit";
 import { TextOpts, domain, inside, localNum, percentText, textOpts } from "./spec";
-import { Look, band, bar, color, dim, dot, lineWidth, minimal, mix, part, pushCard, textW } from "./runtime/style";
+import { Look, band, bar, bold, color, dim, dot, lineWidth, mix, part, pushCard, targetWidth, textW, minimal } from "./runtime/style";
+import { marked } from "./runtime/marks";
+import { inked } from "./runtime/contrast";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { nameIn } from "./runtime/room";
 import { BAR, Bar, LEFT_MULTIPLES, SEEN_MULTIPLES, View, mirrorBar } from "./runtime/scroll";
@@ -36,6 +39,11 @@ export const BAND_BASES = ["#D64545", "#E0A100", "#2E9E5B", "#1C7A45"];
 const BAND_PICKS = [[0], [0, 2], [0, 1, 2], [0, 1, 2, 3]];
 const GOOD = ["#137A3F", "#5BD08A"];
 const BAD = ["#C0392B", "#FF7B6E"];
+/** The fewest earlier values a usual range is found from, and how many standard deviations it reaches on each side of their average. */
+const EARLIER = 5;
+const DEVIATIONS = 2;
+const NO_TREND = "The usual range needs a field in Trend.";
+const TOO_FEW = "Too few earlier values to find a usual range: give its bounds.";
 
 interface Pt {
     row: number;
@@ -137,6 +145,10 @@ interface G {
     lit: boolean;
     /** The thresholds inside the range (the bands' inner edges) and their texts. */
     ticks: [number, string][];
+    /** The value's format string, for the scale and the usual range. */
+    scaleF: string;
+    /** The inks of better and of worse than the reference. */
+    judged: string[];
     /** The sparkline's lowest and highest values and their texts (its axis). */
     sparkLo: [number, string];
     sparkHi: [number, string];
@@ -149,6 +161,17 @@ function labelOpts(o: any, prefix: string, size: number, ink: string): TextOpts 
 
 function frac(g: G, v: number): number {
     return Math.min(Math.max((v - g.min) / (g.max - g.min), 0), 1);
+}
+
+/** The difference `diff` of two percentages in points (`-8 pts`): in percent it would read as the relative change; null when format `f` writes no percentage. */
+export function pointsText(diff: number, f: string, lang: string): string | null {
+    const s = signed(diff, fmtNum(diff, f, lang)).trim();
+    return s.charAt(s.length - 1) === "%" ? word(lang, "{0} pts", s.slice(0, -1).trim()) : null;
+}
+
+/** Bold's bands behind the one colour: greys from the lowest band up, lighter one by one. */
+function stagedBand(k: Look, j: number): string {
+    return mix(k.label, k.surface, 0.76 + 0.06 * Math.min(j, 3));
 }
 
 function prepare(input: any, k: Look, keep: number[]): G | null {
@@ -214,7 +237,7 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
     for (let j = 0; j < nb; j++) {
         bases.push(BAND_BASES[picks[lower ? nb - 1 - j : j]]);
     }
-    const bands = bases.map((b, j) => optColor(o, "band" + (j + 1), nb === 1 ? k.empty : mix(b, k.surface, 0.62)));
+    const bands = bases.map((b, j) => optColor(o, "band" + (j + 1), nb === 1 ? k.empty : bold(k) ? stagedBand(k, j) : mix(b, k.surface, 0.62)));
     // a colour from a measure on the gauge's row, else the option's
     let valueFill = rowColorIn(input ? input.fills : undefined, "colors.value", cur.row) || optColor(o, "valueFill", color(k, 0));
     if (optBool(o, "valueByBand", false) && nb > 1) {
@@ -257,9 +280,10 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
     let varTexts: string[] = [];
     if (ref !== null) {
         const diff = val - ref;
-        const diffText = signed(diff, fmtNum(diff, scaleF, lang));
+        const points = pointsText(diff, scaleF, lang);
+        const diffText = points !== null ? points : signed(diff, fmtNum(diff, scaleF, lang));
         varText = diffText;
-        if (ref !== 0) {
+        if (ref !== 0 && points === null) {
             varText += " (" + pctText(diff / Math.abs(ref), lang) + ")";
         }
         const bare = varText;
@@ -282,6 +306,8 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
     const scaleInk = optColor(o, "scaleColor", k.text);
     return {
         ticks,
+        scaleF,
+        judged: [optColor(o, "goodColor", GOOD[k.night ? 1 : 0]), optColor(o, "badColor", BAD[k.night ? 1 : 0])],
         sparkLo: [sLo, fmtNum(sLo, scaleF, lang)],
         sparkHi: [sHi, fmtNum(sHi, scaleF, lang)],
         pts,
@@ -294,7 +320,7 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
         bands,
         valueFill,
         targetFill: optColor(o, "targetFill", k.label),
-        targetW: optNum(o, "targetWidth", 1, 10, minimal(k) ? 2 : 3),
+        targetW: optNum(o, "targetWidth", 1, 10, targetWidth(k)),
         needleInk: optColor(o, "needleColor", k.label),
         tickInk: optColor(o, "tickColor", k.text),
         scaleInk,
@@ -417,17 +443,19 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     const dial = p.length;
     const cx = w / 2;
     const cy = PAD + 4 + (tickTexts ? top : 0) + R;
-    const thick = R * 0.26;
+    // for a presentation the value fills the whole ring
+    const thick = R * (bold(k) ? 0.36 : 0.26);
+    const margin = bold(k) ? 0 : 0.2;
     for (let j = 0; j < g.bands.length; j++) {
         (out.hollow = out.hollow || []).push(p.length);
         p.push(arc(cx, cy, R - thick, R, frac(g, g.edges[j]), frac(g, g.edges[j + 1]), g.bands[j]));
     }
     const fv = frac(g, g.val);
-    const r0 = R - thick * 0.8;
-    const r1 = R - thick * 0.2;
+    const r0 = R - thick * (1 - margin);
+    const r1 = R - thick * margin;
     if (fv > 0) {
         out.hits.push(valueHit(g, p.length));
-        const a = arc(cx, cy, r0, r1, 0, fv, g.valueFill);
+        const a = marked(arc(cx, cy, r0, r1, 0, fv, g.valueFill), "block");
         // high contrast: the value filled over the outlined bands (highlighted, its part alone)
         (out.solid = out.solid || []).push(...(g.lit ? [] : [p.length]));
         p.push(g.lit ? dim(a) : a);
@@ -436,7 +464,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
             if (fh > 0) {
                 out.hits.push(valueHit(g, p.length));
                 out.solid.push(p.length);
-                p.push(arc(cx, cy, r0, r1, 0, fh, g.valueFill));
+                p.push(marked(arc(cx, cy, r0, r1, 0, fh, g.valueFill), "block"));
             }
         }
     }
@@ -474,7 +502,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     const minX = inside(cx - R + thick / 2, g.minText, ss, w);
     const maxX = inside(cx + R - thick / 2, g.maxText, ss, w);
     const inner = R - thick;
-    const vs = wholeSize(g, Math.min(Math.max(R * 0.3, 12), 40), 2 * inner - 8);
+    const vs = wholeSize(g, Math.min(Math.max(R * (bold(k) ? 0.38 : 0.3), 12), bold(k) ? 64 : 40), 2 * inner - 8);
     const vy = cy - inner * 0.35;
     const s = wholeText(g, vs, 2 * inner - 8);
     // the variance under the value: the most of it that fits whole inside the ring, and between
@@ -527,6 +555,10 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
         out.hits.push(valueHit(g, p.length));
         p.push(dressed(textW(cx, vy, s, vs, k.label, "middle", 0, 700), g.tl));
     }
+    // the target's number between the minimum and the maximum
+    if (g.refKind === "target" && est(g.refText, ss) <= 2 * gap - 12 && (pick === null || varY(pick[1]) + pick[1] / 2 + 1 <= ly - ss / 2)) {
+        p.push(dressed(text(cx, ly, g.refText, ss, g.scaleInk, "middle"), g.rt));
+    }
     if (pick !== null) {
         p.push(textW(cx, varY(pick[1]), pick[0], pick[1], g.varInk, "middle", 0, 600));
     }
@@ -539,8 +571,13 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
 function bulletStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number, h: number): void {
     const p = out.prims;
     const ss = g.st.set.size;
-    const vs = wholeSize(g, Math.min(Math.max(h * 0.2, 12), 30), (w - 2 * PAD) * 0.6);
-    const hy = PAD + vs / 2 + 2;
+    const vs = wholeSize(g, Math.min(Math.max(h * (bold(k) ? 0.28 : 0.2), 12), bold(k) ? 44 : 30), (w - 2 * PAD) * 0.6);
+    const trendH = trend && h >= 120 ? Math.min(36, h * 0.22) : 0;
+    const avail = h - (PAD + vs + 10) - PAD - (ss + 8) - (trendH > 0 ? trendH + 6 : 0);
+    const bh = Math.min(Math.max(avail, 0), 40);
+    // the bar and its texts in the middle of a visual higher than they are
+    const over = trendH > 0 ? 0 : Math.max((avail - bh) / 2, 0);
+    const hy = over + PAD + vs / 2 + 2;
     const s = wholeText(g, vs, (w - 2 * PAD) * 0.6);
     if (s !== "") {
         out.hits.push(valueHit(g, p.length));
@@ -551,10 +588,7 @@ function bulletStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: num
     if (v !== "") {
         p.push(textW(w - PAD - 2, hy, v, k.name, g.varInk, "end", 0, 600));
     }
-    const trendH = trend && h >= 120 ? Math.min(36, h * 0.22) : 0;
-    const by0 = PAD + vs + 10;
-    const avail = h - by0 - PAD - (ss + 8) - (trendH > 0 ? trendH + 6 : 0);
-    const bh = Math.min(Math.max(avail, 0), 40);
+    const by0 = over + PAD + vs + 10;
     const bx0 = PAD + 2;
     const bx1 = w - PAD - 2;
     const bw = bx1 - bx0;
@@ -563,11 +597,10 @@ function bulletStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: num
         const nb = g.bands.length;
         for (let j = 0; j < nb; j++) {
             const a = xOf(g.edges[j]);
-            const sq = nb === 1 ? "" : j === 0 ? "r" : j === nb - 1 ? "l" : "x";
             (out.hollow = out.hollow || []).push(p.length);
-            p.push(band(k, a, by0, xOf(g.edges[j + 1]) - a, bh, g.bands[j], sq));
+            p.push(band(a, by0, xOf(g.edges[j + 1]) - a, bh, g.bands[j]));
         }
-        const vh = bh * 0.42;
+        const vh = bh * (bold(k) ? 0.6 : 0.42);
         const vy = by0 + (bh - vh) / 2;
         const fv = frac(g, g.val);
         if (fv > 0) {
@@ -598,7 +631,7 @@ function kpiStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     const rs = g.rt.set.size;
     let trendH = trend && h >= 80 ? Math.min(h * 0.3, 60) : 0;
     const areaOf = (t: number) => h - 2 * PAD - (t > 0 ? t + 6 : 0);
-    const vs = wholeSize(g, Math.min(Math.max(Math.min(areaOf(trendH) * 0.42, w * 0.16), 12), 48), w - 2 * PAD);
+    const vs = wholeSize(g, Math.min(Math.max(Math.min(areaOf(trendH) * (bold(k) ? 0.55 : 0.42), w * (bold(k) ? 0.22 : 0.16)), 12), bold(k) ? 72 : 48), w - 2 * PAD);
     let showVar = g.varText !== "";
     let showRef = g.refText !== "";
     const blockOf = (v: boolean, r: boolean) => vs + (v ? k.name + 6 : 0) + (r ? rs + 4 : 0);
@@ -641,6 +674,193 @@ function kpiStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     }
 }
 
+/** The usual range of a trend: its bounds (null: open on that side) and whether they were found from the earlier values, rather than given (`zoneLow`, `zoneHigh`). */
+interface Zone {
+    lo: number | null;
+    hi: number | null;
+    found: boolean;
+}
+
+/** The usual range: as given, else the average of the values before the latest, DEVIATIONS standard deviations on each side; null when they are too few. */
+function zoneOf(o: any, pts: Pt[]): Zone | null {
+    const a = optVal(o, "zoneLow");
+    const b = optVal(o, "zoneHigh");
+    if (a !== null || b !== null) {
+        return a !== null && b !== null ? { lo: Math.min(a, b), hi: Math.max(a, b), found: false } : { lo: a, hi: b, found: false };
+    }
+    const n = pts.length - 1;
+    if (n < EARLIER) {
+        return null;
+    }
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        sum += pts[i].v;
+    }
+    const mean = sum / n;
+    let squares = 0;
+    for (let i = 0; i < n; i++) {
+        squares += (pts[i].v - mean) * (pts[i].v - mean);
+    }
+    const reach = DEVIATIONS * Math.sqrt(squares / n);
+    return { lo: mean - reach, hi: mean + reach, found: true };
+}
+
+/** A usual range's bounds in words, each written by `write`. */
+export function zoneText(lo: number | null, hi: number | null, lang: string, write: (v: number) => string): string {
+    if (lo !== null && hi !== null) {
+        return write(lo) + " – " + write(hi);
+    }
+    return lo !== null ? word(lang, "From {0}", write(lo)) : hi !== null ? word(lang, "Up to {0}", write(hi)) : "";
+}
+
+/** The trend over its usual range: the value, a sentence saying where it stands and since when, the range as a band behind the line, and a ring on each point out of it. */
+function zoneStyle(out: Out, k: Look, g: G, input: any, w: number, h: number): void {
+    const p = out.prims;
+    const o = optionsOf(input);
+    const lang = langOf(input);
+    const n = g.pts.length;
+    const cuts = (out.cuts = out.cuts || []);
+    if (n < 2) {
+        cut(cuts, NO_TREND, 1);
+        kpiStyle(out, k, g, input, false, w, h);
+        return;
+    }
+    const zone = zoneOf(o, g.pts);
+    if (zone === null) {
+        cut(cuts, TOO_FEW, 1);
+    }
+    const side = (v: number) => (zone !== null && zone.lo !== null && v < zone.lo ? -1 : zone !== null && zone.hi !== null && v > zone.hi ? 1 : 0);
+    const inner = w - 2 * PAD - 4;
+    const left = PAD + 2;
+    const vs = wholeSize(g, Math.min(Math.max(h * 0.16, 14), 30), inner * 0.6);
+    const s = wholeText(g, vs, inner * 0.6);
+    let y = PAD + vs + 4;
+    const wide = est(s, vs);
+    const hy = PAD + vs / 2 + 2;
+    if (s !== "") {
+        out.hits.push(valueHit(g, p.length));
+        p.push(dressed(textW(left, hy, s, vs, k.label, "start", 0, 700), g.tl));
+    }
+    // where the value stands, and since which point (clear of large figures, wider than estimated)
+    const gap = wide > 0 ? vs * 0.4 + 6 : 0;
+    const now = side(g.val);
+    const lower = optBool(o, "lowerIsBetter", false);
+    const inkOf = (side: number) => (side === 0 ? g.trendInk : side < 0 === lower ? g.judged[0] : g.judged[1]);
+    if (zone !== null) {
+        let from = n - 1;
+        while (from > 0 && side(g.pts[from - 1].v) === now) {
+            from--;
+        }
+        const since = g.pts[from].label;
+        const said = [word(lang, now === 0 ? "In the usual range" : now < 0 ? "Below the usual range" : "Above the usual range")];
+        if (now !== 0 && since !== "") {
+            said.unshift(word(lang, now < 0 ? "Below the usual range since {0}" : "Above the usual range since {0}", since));
+        }
+        const ink = now === 0 ? k.text : inkOf(now);
+        const fits = (room: number) => said.filter((x) => est(x, k.name) <= room)[0];
+        const beside = fits(inner - wide - gap);
+        const under = h >= 96 ? fits(inner) : undefined;
+        if (beside !== undefined) {
+            p.push(textW(left + wide + gap, hy, beside, k.name, ink, "start", 0, 600));
+        } else if (under !== undefined) {
+            p.push(textW(left, y + k.name / 2 + 2, under, k.name, ink, "start", 0, 600));
+            y += k.name + 5;
+        }
+    }
+    // the range in numbers, and the difference from the target
+    if (h - PAD - y >= 70) {
+        let used = 0;
+        const row = y + k.tick / 2 + 2;
+        if (zone !== null) {
+            const bounds = zoneText(zone.lo, zone.hi, lang, (v) => fmtNum(v, g.scaleF, lang));
+            const said = [word(lang, zone.found ? "Usual range, from the past: {0}" : "Usual range: {0}", bounds), bounds].filter((x) => est(x, k.tick) <= inner)[0];
+            if (said !== undefined) {
+                used = est(said, k.tick) + 14;
+                p.push(text(left, row, said, k.tick, g.scaleInk, "start"));
+            }
+        }
+        const v = g.refKind === "target" ? wholeVariance(g, k.tick, inner - used) : "";
+        if (v !== "") {
+            used = Math.max(used, 1);
+            p.push(textW(w - PAD - 2, row, v, k.tick, g.varInk, "end", 0, 600));
+        }
+        if (used > 0) {
+            y += k.tick + 5;
+        }
+    }
+    const x0 = PAD + 6;
+    const x1 = w - PAD - 6;
+    const y0 = y + 6;
+    const named = h - PAD - y0 >= 50;
+    const y1 = h - PAD - (named ? k.tick + 8 : 4);
+    if (y1 - y0 < 12 || x1 - x0 < 20) {
+        return;
+    }
+    let lo = g.sparkLo[0];
+    let hi = g.sparkHi[0];
+    for (const v of [zone ? zone.lo : null, zone ? zone.hi : null, g.target]) {
+        if (v !== null) {
+            lo = Math.min(lo, v);
+            hi = Math.max(hi, v);
+        }
+    }
+    const air = hi > lo ? (hi - lo) * 0.08 : 1;
+    lo -= air;
+    hi += air;
+    const xs = (i: number) => x0 + ((x1 - x0) * i) / (n - 1);
+    const ys = (v: number) => y1 - ((v - lo) / (hi - lo)) * (y1 - y0);
+    if (zone !== null) {
+        const a = zone.hi !== null ? ys(zone.hi) : y0;
+        const b = zone.lo !== null ? ys(zone.lo) : y1;
+        const edge = optColor(o, "zoneColor", BAND_BASES[2]);
+        out.hits.push({ row: -1, prim: p.length, part: "zone", lo: zone.lo, hi: zone.hi, found: zone.found });
+        p.push(inked(rect(x0 - 6, a, x1 - x0 + 12, Math.max(b - a, 1), mix(edge, k.surface, 0.82), 1), "empty"));
+        for (const v of [zone.lo, zone.hi]) {
+            if (v !== null) {
+                p.push(line(x0 - 6, ys(v), x1 + 6, ys(v), edge, 1));
+            }
+        }
+    }
+    if (g.target !== null) {
+        out.hits.push({ row: g.row, prim: p.length, part: "target", value: g.target });
+        styledLine(p, [x0 - 6, ys(g.target)], [x1 + 6, ys(g.target)], g.targetFill, Math.min(g.targetW, 2), "dashed");
+    }
+    p.push({ t: "path", points: g.pts.map((q, i) => [r2(xs(i)), r2(ys(q.v))]), stroke: g.trendInk, width: lineWidth(k) });
+    const away = g.pts.filter((q) => side(q.v) !== 0).length;
+    for (let i = 0; i < n; i++) {
+        const q = g.pts[i];
+        const at = side(q.v);
+        const last = i === n - 1;
+        if (!last && n > MAX_DOTS && (at === 0 || away > MAX_DOTS)) {
+            continue;
+        }
+        out.hits.push({ row: q.row, prim: p.length, part: "point", value: q.v, label: q.label });
+        const faded = (d: Prim) => (g.lit && part(q.v, hlNum(input, q.row)) === null ? dim(d) : d);
+        if (at === 0) {
+            p.push(faded(dot(k, xs(i), ys(q.v), last ? 4 : 2.5, g.trendInk, 1)));
+            continue;
+        }
+        // out of the range: a ring, the latest with its middle
+        const ring = circle(xs(i), ys(q.v), last ? 6 : 4, k.surface, 1);
+        ring.stroke = inkOf(at);
+        ring.sw = 2;
+        p.push(faded(inked(ring, "hollow")));
+        if (last) {
+            p.push(faded(circle(xs(i), ys(q.v), 3, inkOf(at), 1)));
+        }
+    }
+    if (named) {
+        const label = (i: number, x: number, anchor: string) => {
+            const t = fit(g.pts[i].label, k.tick, (x1 - x0) / 2 - 6);
+            if (t !== "") {
+                p.push(text(x, y1 + 6 + k.tick / 2, t, k.tick, g.scaleInk, anchor));
+            }
+        };
+        label(0, x0 - 4, "start");
+        label(n - 1, x1 + 4, "end");
+    }
+}
+
 /** The most of the variance that is whole in `room` pixels at `size`, else nothing. */
 function wholeVariance(g: G, size: number, room: number): string {
     const whole = g.varTexts.filter((t) => t !== "" && est(t, size) <= room);
@@ -670,7 +890,9 @@ function drawOne(out: Out, k: Look, g: G, input: any, w: number, h: number): voi
     const o = optionsOf(input);
     const trend = g.pts.length >= 2 && optBool(o, "showTrend", true);
     const style = o.gaugeStyle === "bullet" || o.gaugeStyle === "kpi" ? o.gaugeStyle : "arc";
-    if (style === "bullet") {
+    if (o.gaugeStyle === "zone") {
+        zoneStyle(out, k, g, input, w, h);
+    } else if (style === "bullet") {
         bulletStyle(out, k, g, input, trend, w, h);
     } else if (style === "kpi") {
         kpiStyle(out, k, g, input, trend, w, h);
@@ -779,7 +1001,7 @@ export function layoutGauge(input: any, w: number, h: number): GaugeOut {
     // as many as have the room for a dial with its scale (a number needs less of it, a bar more)
     const band = k.name + 6;
     const style = optionsOf(input).gaugeStyle;
-    const least = band + (style === "kpi" ? 40 : style === "bullet" ? 64 : 56);
+    const least = band + (style === "kpi" ? 40 : style === "bullet" ? 64 : style === "zone" ? 90 : 56);
     if (!rows.some((r) => numOf(r[1]) !== null)) {
         nothing(cuts, false);
         return out;
@@ -821,6 +1043,10 @@ export function layoutGauge(input: any, w: number, h: number): GaugeOut {
         }
         const one: Out = { prims: [], hits: [] };
         drawOne(one, k, g, input, cw, ch - band);
+        // what the option lacks is said once
+        for (const c of j === 0 ? one.cuts || [] : []) {
+            cuts.push(c);
+        }
         const base = out.prims.length;
         for (const x of one.kept || []) {
             kept.push({ from: x.from + base, to: x.to + base, cx: x.cx + ox });

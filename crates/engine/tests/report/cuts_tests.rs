@@ -351,6 +351,18 @@ fn cases() -> Vec<Case> {
         size,
         "Outliers not drawn: 100",
     );
+    let values = (0..4000).map(|i| json!((i * 37) % 997)).collect();
+    add(
+        "box_values_sampled",
+        Bvis,
+        "box_plot",
+        chart(
+            json!({"columns": [column("value", values)]}),
+            json!({"box": {"shape": "values"}}),
+        ),
+        size,
+        "Values without a point, a sample is drawn: 1,000",
+    );
     let values = (0..1000).map(|i| json!(i)).collect();
     add(
         "histogram_bins",

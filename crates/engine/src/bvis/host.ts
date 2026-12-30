@@ -19,9 +19,10 @@ import { formatValue } from "./runtime/format";
 import { Card, card, color, dropdown, group, model, number, toggle, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
+import { Framed, autoTitle } from "./runtime/frame";
 import { LegendScroll } from "./runtime/legend";
 import { ItemScroll, ScrollPoint } from "./runtime/scroll";
-import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
+import { HostTheme, decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
 import { Look, lookOf } from "./runtime/style";
 import { TextShown, textOf, withText } from "./runtime/textsettings";
 import { joinNames, word } from "./runtime/strings";
@@ -195,7 +196,8 @@ export class BVisual implements IVisual {
     private readonly def: Def;
     private readonly unchanged = new Unchanged();
     private options: any = {};
-    private theme: { colors: string[] } = { colors: [] };
+    private readonly frame: Framed;
+    private theme: HostTheme = { colors: [] };
 
     constructor(options: VisualConstructorOptions, def: Def) {
         this.def = def;
@@ -204,6 +206,7 @@ export class BVisual implements IVisual {
         this.root = document.createElement("div");
         this.root.className = "bicraft-bvis";
         options.element.appendChild(this.root);
+        this.frame = new Framed(options.element, this.root);
         this.interactions = new Interactions(this.host, this.root);
         const again = () => this.draw(Object.assign({}, this.last, { type: 0 }));
         this.legend = new LegendScroll(this.root, this.locale, again);
@@ -221,7 +224,7 @@ export class BVisual implements IVisual {
         // the text cards' settings, which the layout reads as `$text`
         this.options.$text = textOf(dataView && dataView.metadata ? dataView.metadata.objects : undefined);
         // the report theme's colours, which BIcraft's look follows by default
-        const theme = hostTheme(this.host);
+        const theme = hostTheme(this.host, dataView && dataView.metadata ? dataView.metadata.objects : undefined);
         this.theme = theme;
         const contrast = contrastOf(this.host);
         this.root.classList.toggle("bicraft-hc", contrast !== null);
@@ -229,6 +232,7 @@ export class BVisual implements IVisual {
         this.root.style.setProperty("--bicraft-fg", contrast ? contrast.foreground : "");
         this.root.style.setProperty("--bicraft-focus", contrast ? contrast.selected : "");
         clear(this.root);
+        this.frame.none();
         const rtl = turnedOptions(this.options, this.locale);
         turnRoot(this.root, rtl);
         const roleName = (n: string) => {
@@ -245,8 +249,8 @@ export class BVisual implements IVisual {
             showMessage(this.root, word(this.locale, NEEDS, joinNames(this.locale, missing.map(roleName))));
             return;
         }
-        const w = options.viewport ? options.viewport.width : 0;
-        const h = options.viewport ? options.viewport.height : 0;
+        const view = options.viewport ? options.viewport : { width: 0, height: 0 };
+        const { w, h } = this.frame.fit(lookOf(this.options.style, theme), autoTitle(dataView, this.locale), view.width, view.height, rtl);
         const data = dataOf(dataView, this.locale);
         const out: Out = { units: [], hits: [] };
         const outline: { [p: number]: boolean } = {};

@@ -6,8 +6,9 @@
 "use strict";
 
 import { Cut, MAX_ROWS, nothing } from "./runtime/cuts";
-import { PAD, dressed, fit, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, outlined, ownFormat, rowsOf, shownOr, text, textIn } from "./kit";
-import { accent, card, cardOf, color, mix, textW, widthUnits } from "./runtime/style";
+import { PAD, dressed, fit, line, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, outlined, ownFormat, rect, rowsOf, shownOr, text, textIn } from "./kit";
+import { CARD_EDGE, accent, bold, card, cardOf, color, minimal, mix, onColor, textW, widthUnits } from "./runtime/style";
+import { layoutRanking, noCategory } from "./ranking";
 import { BAR, Drawn, anchored, clear, firstOf, heading, namesIn, optsOf, scrollBar, valueText, whole } from "./parts";
 
 /** Most cards and most fields read. */
@@ -44,7 +45,7 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
     // the texts: the value's card (its size -1 when not set), the labels, the cards' names
     const tl = textIn(input, "labels", -1, k.label);
     const values = shownOr(tl, true);
-    const lt = optsOf(o, "label", k.name, k.text);
+    const lt = optsOf(o, "label", bold(k) ? k.tick : k.name, k.text);
     let labels = optBool(o, "labelShow", true);
     const above = optEnum(o, "labelPosition", ["below", "above"], "below") === "above";
     const ct = optsOf(o, "cardTitle", k.name + 1, k.label);
@@ -52,21 +53,29 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
     const tint = optColor(o, "cardFill", "");
     const gap = optNum(o, "cardGap", 0, 40, GAP);
     const margin = optNum(o, "cardPadding", 0, 60, PAD);
-    const strip = optBool(o, "accentShow", false) ? optColor(o, "accentColor", color(k, 0)) : "";
+    // for a presentation: a card's name on a band of the colour, a bar of it beside one without a name
+    const banded = bold(k) && cats && !optBool(o, "accentShow", false);
+    const strip = optBool(o, "accentShow", bold(k) && !cats) ? optColor(o, "accentColor", color(k, 0)) : "";
     const back = n <= 1 ? cardOf(k, w, h) : null;
     if (back) {
         back.fill = tint !== "" ? tint : back.fill;
         out.prims.push(outlined(back, o, k));
     }
     const top = heading(out, k, o, align, w);
+    // the cards as a ranking: a row each, from the first to the last
+    const ranked = optBool(o, "rankShow", false);
+    if (ranked && cats) {
+        layoutRanking(out, k, input, o, rows, names[0], { values: tl, names: ct, labels: lt, labelled: labels }, w, h, top);
+        return out;
+    }
     // the cards' shadow stays inside the visual
-    const room = h - top - (n > 1 && k.card && k.shadow ? 4 : 0);
+    const room = h - (ranked ? noCategory(out, k, input, w, h) : 0) - top - (n > 1 && k.card && k.shadow ? 4 : 0);
     if (n === 0 || !(room >= 12)) {
         return out;
     }
     const ls = lt.set.size;
     const own = tl.set.size > 0 ? tl.set.size : 0;
-    const titleH = cats ? ct.set.size + 6 : 0;
+    const titleH = cats ? ct.set.size + (banded ? 8 : 6) : 0;
     const perLine = (cw: number) => Math.min(Math.max(Math.floor((cw - 2 * margin + GAP) / (FIELD_W + GAP)), 1), nf);
     // the least height of a card `cw` wide
     const need = (cw: number) => {
@@ -122,17 +131,33 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
     // the texts keep clear of the accent bar
     const side = strip !== "" ? Math.max(pad, BAR_W + 4) : pad;
     const fw = (cw - side - pad - GAP * (per - 1)) / per;
-    const lineH = (ch - 2 * pad - titleH - GAP * (lines - 1)) / lines;
+    // (a name's band stands at the card's edge)
+    const lineH = (ch - pad * (banded ? 1.5 : 2) - titleH - GAP * (lines - 1)) / lines;
     labels = labels && (!values || lineH >= (own || 10) + ls + 4);
     let vs = own;
     if (own === 0) {
         const long = drawn.reduce((a, d) => d.texts.reduce((b, s) => Math.max(b, widthUnits(s)), a), 1);
-        vs = Math.min((lineH - (labels ? ls + 4 : 0)) * 0.8, fw * 0.3, n === 1 ? 60 : 32);
+        vs = Math.min((lineH - (labels ? ls + 4 : 0)) * (bold(k) ? 0.95 : 0.8), fw * (bold(k) ? 0.36 : 0.3), n === 1 ? (bold(k) ? 84 : 60) : bold(k) ? 44 : 32);
         vs = Math.max(Math.min(vs, Math.max(fw / (long * 0.55) - 0.01, 9)), 8);
     }
     const one = (values ? vs : 0) + (labels ? ls + (values ? 4 : 0) : 0);
     const block = titleH + lines * one + (lines - 1) * GAP;
-    const edge = k.night ? mix(k.surface, "#FFFFFF", 0.08) : "#E9E8E3";
+    const edge = k.night ? mix(k.surface, "#FFFFFF", 0.08) : CARD_EDGE;
+    // cards without a card behind them: a light line between two of them
+    const parted = !minimal(k) && !k.card && !banded && tint === "" && !optBool(o, "outlineShow", false);
+    for (let i = 0; i < drawn.length && parted; i++) {
+        const col = i % c;
+        const ox = col * (cw + gap);
+        const oy = top + Math.floor(i / c) * (ch + gap);
+        if (i >= c) {
+            const y = oy - gap / 2;
+            out.prims.push(line(col > 0 ? ox - gap : pad, y, col + 1 === c ? ox + cw - pad : ox + cw, y, k.grid, 1));
+        }
+        if (col > 0) {
+            const x = ox - gap / 2;
+            out.prims.push(line(x, oy + pad, x, oy + ch - pad, k.grid, 1));
+        }
+    }
     for (let i = 0; i < drawn.length; i++) {
         const d = drawn[i];
         const ox = (i % c) * (cw + gap);
@@ -157,14 +182,26 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
             more.push(out.prims.length);
             out.prims.push(accent(k, ox + 1, oy + 1, BAR_W, ch - 2, strip));
         }
-        let y = oy + Math.max((ch - block) / 2, pad);
+        let y = banded ? oy : oy + Math.max((ch - block) / 2, pad);
+        let titleInk = k.label;
+        if (banded) {
+            const ink = optColor(o, "accentColor", color(k, 0));
+            const b = rect(ox, oy, cw, titleH - 2, ink, 1);
+            b.role = "band";
+            more.push(out.prims.length);
+            out.prims.push(b);
+            titleInk = onColor(k, ink, ink);
+        }
         const name = fit(d.title, ct.set.size, cw - side - pad);
         if (name !== "" && inside(y, ct.set.size)) {
             const [x, a] = anchored(align, ox + side, ox + cw - pad);
             more.push(out.prims.length);
-            out.prims.push(dressed(textW(x, y + ct.set.size / 2, name, ct.set.size, k.label, a, 0, 600), ct));
+            out.prims.push(dressed(textW(x, y + (banded ? (titleH - 2) / 2 : ct.set.size / 2), name, ct.set.size, titleInk, a, 0, 600), ct));
         }
         y += titleH;
+        if (banded) {
+            y += Math.max((oy + ch - y - (block - titleH)) / 2, 0);
+        }
         for (let f = 0; f < d.fields.length; f++) {
             const x0 = ox + side + (f % per) * (fw + GAP);
             const y0 = y + Math.floor(f / per) * (one + GAP);

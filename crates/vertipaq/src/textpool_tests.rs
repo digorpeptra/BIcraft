@@ -53,6 +53,40 @@ fn a_pool_holds_the_new_texts_of_each_buffer() {
     assert!(stayed > 3 && copied > 3, "{stayed} {copied}");
     assert!(pool.iter().eq(want.iter().map(String::as_str)));
     assert_eq!(pool.get(want.len()), None);
+    // in capitals, each at its place
+    let capitals = |t: &mut [u8]| t.make_ascii_uppercase();
+    let recased = pool
+        .recased(capitals, |t, out| out.push_str(&t.to_uppercase()))
+        .unwrap();
+    assert!(
+        recased.iter().eq(want
+            .iter()
+            .map(|t| t.to_uppercase())
+            .collect::<Vec<_>>()
+            .iter()
+            .map(String::as_str))
+    );
+    // the same, where they are, from any place to any other
+    for (from, to) in [
+        (0, want.len()),
+        (7, 8),
+        (13, 1_000),
+        (want.len() - 3, usize::MAX),
+        (9, 9),
+        (usize::MAX, 3),
+    ] {
+        let mut some = Vec::new();
+        for block in pool.blocks(from..to) {
+            let mut start = block.start;
+            for end in block.ends {
+                let text = &block.all[(start + block.gap) as usize..*end as usize];
+                some.push(std::str::from_utf8(text).unwrap());
+                start = *end;
+            }
+        }
+        let to = to.min(want.len());
+        assert_eq!(some, want.get(from.min(to)..to).unwrap(), "{from}..{to}");
+    }
     assert_eq!(pool.text_bytes(), want.iter().map(String::len).sum::<usize>());
     assert!(
         tags.iter()

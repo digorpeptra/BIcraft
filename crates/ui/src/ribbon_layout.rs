@@ -58,6 +58,8 @@ pub enum Own {
     ShowAsTable,
     Drill,
     DataGroups,
+    /// Record macro, Stop recording while one is recorded.
+    RecordMacro,
     MeasureName,
     MeasureFormat,
 }
@@ -282,6 +284,13 @@ const DESIGN: &[Group] = &[
             Item::Big("theme.customize"),
         ],
     ),
+    g(
+        "Identity",
+        &[
+            Item::Big("identity.apply"),
+            Item::Small(&["identity.save", "identity.import", "identity.export"]),
+        ],
+    ),
     g("Customize page", &[Item::Big("page.format")]),
 ];
 
@@ -325,7 +334,7 @@ const VIEW: &[Group] = &[
     g("Page options", &[Item::Own(Own::PageOptions, &[])]).folds(Icon::Page),
     g("Show panes", &[Item::Own(Own::ShowPanes, &[])]).folds(Icon::Layers),
     g("Display", &[Item::Own(Own::Contrast, &[])]),
-    g("Reading", &[Item::Own(Own::Reading, &[])]),
+    g("Reading", &[Item::Own(Own::Reading, &[])]).folds(Icon::Eye),
     g(
         "Language",
         &[Item::Menu(&MenuButton {
@@ -346,6 +355,14 @@ const VIEW: &[Group] = &[
             ids: &["view.set_as_of", "view.set_direct_query"],
         })],
     ),
+    g(
+        "Macros",
+        &[
+            Item::Own(Own::RecordMacro, &["macro.record", "macro.stop"]),
+            Item::Big("macro.list"),
+        ],
+    )
+    .folds(Icon::Play),
 ];
 
 const OPTIMIZE: &[Group] = &[

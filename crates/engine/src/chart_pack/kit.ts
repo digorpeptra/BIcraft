@@ -8,14 +8,18 @@
 
 import { compact, GRID_STYLES, TextOpts, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText } from "./spec";
 import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unplaced, unread, whyEmpty, withRows } from "./runtime/cuts";
-import { Look, clipTo, lookFlat, mix, swatch, widthUnits } from "./runtime/style";
+import { LEGEND_GAP, Look, clipTo, gridOf, lookFlat, mix, widthUnits, minimal, swatch } from "./runtime/style";
+import { rowColorIn } from "./runtime/fills";
+import { ACCENT_RULE, rowsDrawn, standOut } from "./runtime/identity";
+import { owned } from "./runtime/marks";
 import { Kept, mirror, shift, turned } from "./runtime/direction";
 import { dateLabel, formatNumber } from "./runtime/format";
-import { Ink, inked } from "./runtime/contrast";
+import { Ink } from "./runtime/contrast";
 import { PLACES, aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
+import { settle } from "./runtime/readable";
 import { legendIn } from "./runtime/room";
 import { langOf as langOfTag, word } from "./runtime/strings";
-import { LegendView, SWATCH, legendFirst, legendRowOf, legendTitleBefore, mirrorLegend } from "./runtime/legend";
+import { Key, LegendView, keyOf, legendFirst, legendRowOf, legendTitleBefore, mirrorLegend, pushKey, reach, settleRow } from "./runtime/legend";
 
 export { GRID_STYLES, compact, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText };
 
@@ -27,6 +31,16 @@ export function textIn(input: any, part: string, size: number, color: string): T
 /** The height a legend row of text `t` takes beyond the look's (larger text only). */
 export function legendExtra(k: Look, t: TextOpts): number {
     return Math.max(t.set.size - k.name, 0);
+}
+
+/** The height of a legend's row of text `t`, what follows it 11 px away. */
+export function legendRow(k: Look, t: TextOpts): number {
+    return 20 + LEGEND_GAP + legendExtra(k, t);
+}
+
+/** Where the legend's row at the foot of a visual `h` tall starts (`legend`'s `y`). */
+export function legendFoot(k: Look, t: TextOpts, h: number): number {
+    return h - PAD - 16 - legendExtra(k, t);
 }
 
 /** A drawing primitive (`t`: rect, line, poly, circle, text), in the visual's pixels. */
@@ -47,6 +61,8 @@ export interface Out {
     legend?: LegendView;
     /** The primitives from `from` on stand `by` pixels further right (a legend at the left). */
     moved?: { from: number; by: number };
+    /** What part of the world a map shows, which its reader moves (./map `View`). */
+    view?: any;
     /** What the layout leaves out past its limits. */
     cuts?: Cut[];
     /** What is said of it on the line under the drawing, `h` the visual's height; `bare`: a visual without a drawing says nothing. */
@@ -63,18 +79,24 @@ export function said<T extends Out>(input: any, h: number, max: number, lay: (h:
     const rows = unread(input, max);
     // Scatter+ names the points it draws, of how many, in its own note
     const own = max < MAX_ROWS && rows !== null && rows.length > 1;
-    const l = laidOver(lay, h, (o: T) => withRows(o.cuts, own ? null : rows), (o: T) => o.prims);
+    // (the line is not worth the data it would take the room of)
+    const l = laidOver(lay, h, (o: T) => withRows(o.cuts, own ? null : rows), (o: T) => o.hits);
     l.out.said = { cuts: l.cuts, h, bare: !!bare };
     return l.out;
 }
 
-/** Draws the line of `said`, or why there is no drawing, once the drawing is in place. */
+/** Makes the drawing readable (`settle`), then draws the line of `said`, or why there is no drawing, once the drawing is in place. */
 export function drawSaid(input: any, out: Out, w: number): void {
+    const k = lookOfInput(input);
+    if (k.id) {
+        const cells = rowsOf(input, MAX_ROWS);
+        standOut(out.prims, k, rowsDrawn(out.hits, (r) => ({ names: (cells[r] || []).map(cellText), rule: rowColorIn(input.fills, ACCENT_RULE, r) })));
+    }
+    settle(out.prims, k, out.said ? out.said.h : Infinity);
     if (!out.said) {
         return;
     }
     const { cuts, h, bare } = out.said;
-    const k = lookOfInput(input);
     const why = whyEmpty(out.cuts);
     const given = input ? input.rows || input.body : null;
     const items = Array.isArray(given) ? given.length : 0;
@@ -86,7 +108,7 @@ export function drawSaid(input: any, out: Out, w: number): void {
         // (a table's scroll bars are a list, a gauge has one)
         const bars = (out as any).scroll;
         (out as any).scroll = Array.isArray(bars) ? [] : null;
-        out.hollow = out.solid = out.legend = undefined;
+        out.hollow = out.solid = out.legend = out.view = undefined;
     } else if (cuts.length > 0) {
         sayCuts(cuts, out.prims, k, langOf(input), w, h);
     }
@@ -116,6 +138,11 @@ export function otherInk(k: Look): string {
     return mix(k.text, k.surface, 0.5);
 }
 
+/** The ink of a line between two marks that belong together (a waterfall's steps, a parent and its children): grey, and read at 3:1 at least (chart_pack.rs `link_ink`). */
+export function linkInk(k: Look): string {
+    return minimal(k) ? k.axis : mix(k.text, k.surface, 0.25);
+}
+
 /** Whether the input's visual is read from right to left (the Style card's `direction` and the host's `locale`). */
 export function turnedInput(input: any): boolean {
     return turned(optionsOf(input).styleDirection, input ? input.locale : undefined);
@@ -128,7 +155,11 @@ export function turn(input: any, out: Out, w: number): Out {
     }
     drawSaid(input, out, w);
     const rtl = turnedInput(input);
-    return { prims: rtl ? mirror(out.prims, w, out.kept) : out.prims, hits: out.hits, hollow: out.hollow, solid: out.solid, legend: rtl && out.legend ? mirrorLegend(out.legend, w) : out.legend };
+    if (rtl && out.view) {
+        const a = out.view.area;
+        out.view = Object.assign({}, out.view, { area: [r2(w - a[0] - a[2]), a[1], a[2], a[3]] });
+    }
+    return { prims: rtl ? mirror(out.prims, w, out.kept) : out.prims, hits: out.hits, hollow: out.hollow, solid: out.solid, legend: rtl && out.legend ? mirrorLegend(out.legend, w) : out.legend, view: out.view };
 }
 
 export const PAD = 8;
@@ -152,6 +183,23 @@ export function fit(s: string, size: number, width: number): string {
     return n < 2 ? "" : clipTo(s, n);
 }
 
+/** `s` whole in `width` pixels, on two lines cut at a space when one is too short and `high` pixels hold them, the last shortened when they are too short too (chart_pack.rs `two_lines`). */
+export function twoLines(s: string, size: number, width: number, high: number): string[] {
+    if (est(s, size) > width && high >= 2 * size + 1) {
+        // the last space the first line holds
+        let cut = -1;
+        for (let i = s.indexOf(" "); i >= 0 && est(s.slice(0, i), size) <= width; i = s.indexOf(" ", i + 1)) {
+            cut = i;
+        }
+        const b = cut >= 0 && s.slice(0, cut).trim() !== "" ? fit(s.slice(cut).replace(/^\s+/, ""), size, width) : "";
+        if (b !== "") {
+            return [s.slice(0, cut), b];
+        }
+    }
+    const one = fit(s, size, width);
+    return one === "" ? [] : [one];
+}
+
 /** A cell as text: numbers as BIcraft writes them, booleans as true / false, else "". */
 export function cellText(v: any): string {
     if (typeof v === "string") {
@@ -167,7 +215,7 @@ export function cellText(v: any): string {
 }
 
 /** Whether the input names the field of cell `k` (its `names`, or `categoryName` for the first cell when the names are those of a role of several fields). */
-function named(input: any, k: number): boolean {
+export function named(input: any, k: number): boolean {
     const some = (v: any) => typeof v === "string" && v !== "";
     if (input && input.categoryName !== undefined) {
         return k === 0 && some(input.categoryName);
@@ -369,24 +417,27 @@ export function civilFromDays(z: number): number[] {
 }
 
 /**
- * A legend row at `y` (swatch 10×10 and name in the legend's text `t`), from `x0`, after the
+ * A legend row at `y` (swatch in the shape `key`, by default its ink's, and name in the legend's text `t`), from `x0`, after the
  * legend's `title` (""), from the entry the reader scrolled to (the input's `legendFirst`) with
  * how many are out of view when they do not all fit; `ink` what tells the items apart in high
  * contrast, the first being `from`.
  */
-export function legend(out: Out, input: any, k: Look, title: string, names: string[], colors: string[], x0: number, y: number, right: number, t: TextOpts, ink: Ink["kind"], from?: number): void {
+export function legend(out: Out, input: any, k: Look, title: string, names: string[], colors: string[], x0: number, y: number, right: number, t: TextOpts, ink: Ink["kind"], from?: number, key?: Key, inks?: number[]): void {
+    const shape = key || keyOf(ink);
+    const start = out.prims.length;
     const size = t.set.size;
     const extra = legendExtra(k, t);
     const cy = y + 5 + extra / 2;
-    const at = { x0: titleBefore(out.prims, k, title, x0, cy, right, t), right, top: y - 4, height: 20 + extra, bar: y + 12 + extra, gap: 14, size };
+    const at = { x0: titleBefore(out.prims, k, title, x0, cy, right, t), right, top: y - 4, height: 20 + extra, bar: y + 12 + extra, gap: 14, size, key: reach(shape) };
     const row = legendRowOf(names, (s) => fit(s, size, 140), at, legendFirst(input ? input.legendFirst : 0), k.text);
     for (const e of row.entries) {
-        out.prims.push(inked(swatch(k, e.x, cy - 5, 10, colors[e.i]), ink, e.i + (from || 0)));
-        out.prims.push(dressed(text(e.x + SWATCH, cy, e.name, size, k.label, "start"), t));
+        pushKey(out.prims, k, shape, e.x, cy, colors[e.i], ink, inks ? inks[e.i] : e.i + (from || 0));
+        out.prims.push(dressed(text(e.x + at.key, cy, e.name, size, k.label, "start"), t));
     }
     if (row.mark) {
         out.prims.push(dressed(text(row.mark.x, cy, row.mark.name, size, k.label, "start"), t));
     }
+    settleRow(out.prims, start, row.end, right, k);
     if (row.view) {
         out.legend = row.view;
     }
@@ -413,10 +464,11 @@ export function legendTitle(input: any, field: number): string {
 }
 
 /** Draws the legend at the left or right (`place`) of a visual `w` by `h` and moves over what is drawn after it; the width it takes (0: at the top or bottom, or no room). */
-export function legendAside(out: Out, k: Look, place: string, title: string, names: string[], colors: string[], w: number, h: number, t: TextOpts, ink: Ink["kind"], from?: number): number {
-    const wide = aside(place) ? sideWidth(title, names, t.set.size, w) : 0;
+export function legendAside(out: Out, k: Look, place: string, title: string, names: string[], colors: string[], w: number, h: number, t: TextOpts, ink: Ink["kind"], from?: number, key?: Key, inks?: number[]): number {
+    const shape = key || keyOf(ink);
+    const wide = aside(place) ? sideWidth(title, names, shape, t.set.size, w) : 0;
     if (wide > 0) {
-        sideLegend(out.prims, k, place, wide, title, names, colors, t.set.size, k.label, w, h, (p) => dressed(p, t), (p, i) => inked(p, ink, i + (from || 0)));
+        sideLegend(out.prims, k, place, wide, title, names, colors, shape, t.set.size, k.label, w, h, (p) => dressed(p, t), (i) => ({ kind: ink, n: inks ? inks[i] : i + (from || 0) }));
         beside(out, place, wide);
     }
     return wide;
@@ -448,15 +500,17 @@ export function pctLabel(v: number, d: number, lang: string): string {
 
 /**
  * A gridline from (x1, y1) to (x2, y2) as the options draw it (`gridShow`, `gridColor`,
- * `gridWidth`, `gridStyle`: solid, dashed or dotted), else as the look does (solid, 1 px).
+ * `gridWidth`, `gridStyle`: solid, dashed or dotted), else as the look does (solid, 1 px, or as its
+ * identity says).
  */
 export function gridLine(out: Prim[], o: any, k: Look, x1: number, y1: number, x2: number, y2: number): void {
-    if (!optBool(o, "gridShow", true)) {
+    const g = gridOf(k);
+    if (!optBool(o, "gridShow", g.show)) {
         return;
     }
     const c = optColor(o, "gridColor", k.grid);
-    const w = optNum(o, "gridWidth", 0.5, 10, 1);
-    styledLine(out, [x1, y1], [x2, y2], c, w, optEnum(o, "gridStyle", GRID_STYLES, "solid"));
+    const w = optNum(o, "gridWidth", 0.5, 10, g.width);
+    styledLine(out, [x1, y1], [x2, y2], c, w, optEnum(o, "gridStyle", GRID_STYLES, g.style));
 }
 
 /** The ink of an axis or zero line (`axisColor`, else the look's). */
@@ -517,6 +571,7 @@ export function outlined(p: Prim, o: any, k: Look): Prim {
     if (optBool(o, "outlineShow", false) && (p.t === "rect" || p.t === "circle")) {
         p.stroke = optColor(o, "outlineColor", k.label);
         p.sw = r2(optNum(o, "outlineWidth", 0.5, 10, 1));
+        owned(p);
     }
     return p;
 }

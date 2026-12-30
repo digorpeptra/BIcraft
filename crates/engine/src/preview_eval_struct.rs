@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_pbix::structural::EncodedTable;
+use bicraft_scan::pool::Looking as _;
 use bicraft_vertipaq::{CellValue, CodedColumn};
 
 use super::super::store::{
@@ -440,6 +441,7 @@ pub(crate) fn calculated_table(ctx: &mut Ctx<'_>, expression: &str) -> Result<Ev
             // (in the place of the values)
             .into_iter()
             .enumerate()
+            .looking()
             .map(|(row, v)| held(&v, row))
             .collect::<Result<_, String>>()
             .map_err(|e| format!("column [{name}], {e}"))?;

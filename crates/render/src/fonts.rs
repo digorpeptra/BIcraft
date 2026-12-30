@@ -23,6 +23,7 @@ use tiny_skia::{Path as SkPath, PathBuilder};
 
 use crate::bidi;
 use crate::fallback::Fallback;
+use crate::runs::Runs;
 
 /// The bundled Selawik faces (SIL OFL 1.1, `crates/render/fonts/OFL-Selawik.txt`), shared with the
 /// app's own text (`crates/ui/src/fonts.rs`) so both use one copy.
@@ -242,7 +243,7 @@ impl LoadedFace {
         };
         g != 0
             && self
-                .shape(c.encode_utf8(&mut [0; 4]), None)
+                .shape(c.encode_utf8(&mut [0; 4]), None, "")
                 .is_some_and(|s| !s.is_empty())
             && (c.is_whitespace() || self.outline(g).is_some())
     }
@@ -309,7 +310,12 @@ impl LoadedFace {
     /// applies them. Glyph ids with their advance and offsets, in ems, and cluster (byte offset in
     /// `text`), from left to right; `None` when the face's layout tables cannot be read.
     /// `right_to_left` is the direction the text is written in (`None`: that of its script).
-    fn shape(&self, text: &str, right_to_left: Option<bool>) -> Option<Vec<(u16, f32, f32, f32, usize)>> {
+    fn shape(
+        &self,
+        text: &str,
+        right_to_left: Option<bool>,
+        figures: &str,
+    ) -> Option<Vec<(u16, f32, f32, f32, usize)>> {
         let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = self.data.clone();
         let font = harfrust::Font::new(harfrust::font::Blob::from(blob), self.index)?;
         let shaper = harfrust::ShaperFont::new(&font);
@@ -323,7 +329,13 @@ impl LoadedFace {
             });
         }
         out.guess_segment_properties();
-        harfrust::shape(&shaper, &mut out, harfrust::ShapeOptions::new()).ok()?;
+        let feature: Vec<harfrust::Feature> = match figures {
+            "old" => vec![harfrust::Feature::new(harfrust::Tag::new(b"onum"), 1, ..)],
+            "lining" => vec![harfrust::Feature::new(harfrust::Tag::new(b"lnum"), 1, ..)],
+            _ => Vec::new(),
+        };
+        let options = harfrust::ShapeOptions::new().features(&feature);
+        harfrust::shape(&shaper, &mut out, options).ok()?;
         let k = 1.0 / self.upem;
         Some(
             out.glyph_infos()
@@ -494,6 +506,11 @@ pub struct Font {
     pub size: f32,
     pub weight: u16,
     pub italic: bool,
+    /// Pixels between two letters besides the font's own.
+    pub spacing: f32,
+    /// The figures asked of the font: `old` (old style), `lining`, or empty for its own. A font
+    /// without them keeps those it has.
+    pub figures: &'static str,
 }
 
 impl Font {
@@ -503,7 +520,17 @@ impl Font {
             size,
             weight: 400,
             italic: false,
+            spacing: 0.0,
+            figures: "",
         }
+    }
+    pub fn spaced(mut self, pixels: f32) -> Self {
+        self.spacing = pixels;
+        self
+    }
+    pub fn figures(mut self, figures: &'static str) -> Self {
+        self.figures = figures;
+        self
     }
     pub fn weight(mut self, w: u16) -> Self {
         self.weight = w;
@@ -606,6 +633,8 @@ pub struct FontBook {
     /// The answers there were for the app's parts when text was last shaped (`None`: no face of
     /// the book is one, [`FaceSource::Part`]).
     parts_at: std::cell::Cell<Option<usize>>,
+    /// The coverage of the runs drawn last ([`crate::runs`]).
+    runs: RefCell<Runs>,
     /// Characters drawn as a box because no face has them (see [`FontBook::missing_glyphs`]).
     missing: RefCell<std::collections::BTreeSet<char>>,
     /// Whether a real DIN face is present (else Segoe UI stands in, see [`DIN_STAND_IN`]).
@@ -622,7 +651,7 @@ pub struct FontBook {
 const DIN_STAND_IN: f32 = 0.92;
 
 /// A shaping cache key: family list, weight, italic, text.
-type ShapeKey = (String, u16, bool, String);
+type ShapeKey = (String, u16, bool, String, (u32, &'static str));
 
 /// One glyph of a shaped line: its face (index in the book), glyph id, pen position and vertical
 /// offset (ems, y up).
@@ -652,6 +681,39 @@ pub(crate) fn stands_for(text: &str, clusters: &[usize], at: usize) -> [char; 2]
 struct Shaped {
     glyphs: Vec<ShapedGlyph>,
     width: f32,
+}
+
+/// A shaped line told apart from others by its place in memory, which it keeps while it is held: a
+/// line shaped again, with other faces, is another one.
+#[derive(Clone)]
+struct Line(Arc<Shaped>);
+
+impl PartialEq for Line {
+    fn eq(&self, other: &Line) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Line {}
+
+impl std::hash::Hash for Line {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        Arc::as_ptr(&self.0).hash(h);
+    }
+}
+
+/// What the coverage of a run depends on ([`FontBook::run_key`]): its line, and the size, scale and
+/// place across it is drawn at, to the bit.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RunKey {
+    shaped: Line,
+    size: u32,
+    device: u32,
+    x: u32,
+    oblique: bool,
+    hinted: bool,
+    /// Three values a pixel, for subpixel text.
+    pub subpixel: bool,
 }
 
 /// How far a face of weight `have` is from the `want`ed weight, in CSS Fonts' matching order:
@@ -1147,6 +1209,7 @@ impl FontBook {
             fallback: None,
             found: RefCell::new(Vec::new()),
             found_at: std::cell::Cell::new(0),
+            runs: RefCell::new(Runs::default()),
             missing: RefCell::new(std::collections::BTreeSet::new()),
             hinting: std::cell::Cell::new(true),
         }
@@ -1331,6 +1394,23 @@ impl FontBook {
     }
 
     /// Whether italic text must be slanted by hand (the face found is upright).
+    /// The first family of the CSS list `families` and the one drawn instead, when no face of this
+    /// book has the first.
+    pub fn stand_in(&self, families: &str) -> Option<(String, String)> {
+        let first = families
+            .split(',')
+            .next()?
+            .trim()
+            .trim_matches(['\'', '"'])
+            .to_string();
+        if first.is_empty() || self.has_family(&first) {
+            return None;
+        }
+        let font = Font::new(families, 12.0);
+        let drawn = self.chain(&font).into_iter().find(|i| self.load(*i).is_some())?;
+        Some((first, self.entries.get(drawn)?.families.first()?.clone()))
+    }
+
     pub fn needs_oblique(&self, font: &Font) -> bool {
         font.italic
             && self
@@ -1377,11 +1457,23 @@ impl FontBook {
         self.follow_fallback();
         self.follow_parts();
         let cacheable = text.len() <= MAX_CACHED_TEXT;
-        let key = (font.family.clone(), font.weight, font.italic, text.to_string());
+        // (in ems, as the line is shaped)
+        let spacing = if font.spacing == 0.0 {
+            0.0
+        } else {
+            font.spacing / self.size_px(font).max(1.0)
+        };
+        let key = (
+            font.family.clone(),
+            font.weight,
+            font.italic,
+            text.to_string(),
+            (spacing.to_bits(), font.figures),
+        );
         if cacheable && let Some(s) = self.shapes.borrow().get(&key) {
             return Arc::clone(s);
         }
-        let s = Arc::new(self.shape_line(font, text));
+        let s = Arc::new(self.shape_line(font, text, spacing));
         if cacheable {
             let mut m = self.shapes.borrow_mut();
             if m.len() >= MAX_SHAPES {
@@ -1390,6 +1482,36 @@ impl FontBook {
             m.insert(key, Arc::clone(&s));
         }
         s
+    }
+
+    /// What the coverage of `text` drawn at `device` pixels per logical pixel from `x` (device
+    /// pixels) depends on, and the run's advance width (pixels).
+    pub(crate) fn run_key(
+        &self,
+        font: &Font,
+        text: &str,
+        device: f32,
+        x: f32,
+        subpixel: bool,
+    ) -> (RunKey, f32) {
+        let size = self.size_px(font);
+        let shaped = self.shaped(font, text);
+        let width = shaped.width * size;
+        let key = RunKey {
+            size: size.to_bits(),
+            device: device.to_bits(),
+            x: x.to_bits(),
+            oblique: self.needs_oblique(font),
+            hinted: self.hinting.get(),
+            subpixel,
+            shaped: Line(shaped),
+        };
+        (key, width)
+    }
+
+    /// The runs whose coverage is kept.
+    pub(crate) fn runs(&self) -> &RefCell<Runs> {
+        &self.runs
     }
 
     /// Splits `text` into runs of one face each (per-character fallback along the font's chain:
@@ -1455,7 +1577,7 @@ impl FontBook {
 
     /// Shapes `text`, run of one face by run of one face. With text written from right to left in
     /// it, the runs are put in the order they are drawn first ([`bidi`]).
-    fn shape_line(&self, font: &Font, text: &str) -> Shaped {
+    fn shape_line(&self, font: &Font, text: &str, spacing: f32) -> Shaped {
         let chain = self.chain(font);
         let mut runs: Vec<(Option<usize>, String, Option<bool>)> = Vec::new();
         if bidi::reorders(text) {
@@ -1493,7 +1615,11 @@ impl FontBook {
             }
         };
         for (face, s, rtl) in runs {
-            let shaped = face.and_then(|i| self.load(i).and_then(|f| f.shape(&s, rtl)).map(|g| (i, g)));
+            let shaped = face.and_then(|i| {
+                self.load(i)
+                    .and_then(|f| f.shape(&s, rtl, font.figures))
+                    .map(|g| (i, g))
+            });
             match shaped {
                 Some((i, glyphs)) => {
                     let mut clusters: Vec<usize> = match rtl {
@@ -1524,7 +1650,7 @@ impl FontBook {
                                 None => ['\0'; 2],
                             },
                         });
-                        x += adv;
+                        x += if adv > 0.0 { adv + spacing } else { adv };
                     }
                 }
                 // no face has these characters: a box each

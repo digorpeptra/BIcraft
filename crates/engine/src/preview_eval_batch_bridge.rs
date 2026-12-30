@@ -297,13 +297,12 @@ impl Run<'_, '_, '_> {
                 }
             };
             let blank = of_rows(&ctx, &l) || self.holds_blank(l.col)?;
-            let (_, places) = self.ordered(l.col)?;
             let k = own.len();
             self.step(k, k)?;
             let (l, cells) = (l.as_ref(), &cell);
             let kept = pool::table(k, |i| {
                 let code = own.get(i).copied().filter(|c| *c != 0 || blank);
-                l.holds(of.get(place(cells, i)).copied(), code, &places)
+                l.holds(of.get(place(cells, i)).copied(), code)
             });
             let (picked, _) = self.kept(&Column::of(Data::Flags(Arc::new(kept))), k)?;
             row = match (&row, &picked) {
@@ -704,9 +703,8 @@ impl Run<'_, '_, '_> {
         let listed = self.lists_reaching(f, t)?;
         for (l, of) in listed.iter().filter(|(l, _)| !several.contains(&l.col)) {
             let holds = of_rows(&ctx, l) || self.holds_blank(l.col)?;
-            let (_, places) = self.ordered(l.col)?;
             for (o, k) in out.iter_mut().zip(of.iter()) {
-                *o &= holds && l.holds(Some(*k), Some(0), &places);
+                *o &= holds && l.holds(Some(*k), Some(0));
             }
         }
         for fan in fans.iter().flat_map(|f| f.iter()) {
@@ -749,13 +747,9 @@ impl Run<'_, '_, '_> {
             let (cells, under) = repeated(f.n, own);
             self.step(cells.len(), cells.len().saturating_mul(8))?;
             let mut kept = vec![true; cells.len()];
-            for (i, l, of, places) in &lists_of {
+            for (i, l, of, ..) in &lists_of {
                 for ((k, c), m) in kept.iter_mut().zip(&cells).zip(&under) {
-                    *k &= l.holds(
-                        of.get(*c as usize).copied(),
-                        fan.member(*m).get(*i).copied(),
-                        places,
-                    );
+                    *k &= l.holds(of.get(*c as usize).copied(), fan.member(*m).get(*i).copied());
                 }
             }
             let cells = Some(Arc::new(cells));

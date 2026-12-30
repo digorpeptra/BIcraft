@@ -59,6 +59,8 @@ pub struct WriteOptions {
 
 /// The piece size of [`WriteOptions::parallel`].
 const PIECE: usize = 1 << 20;
+/// What is written between two looks at what ends the work ([`bicraft_env::deadline`]).
+const WRITTEN: usize = 8 << 20;
 
 /// One entry as written, kept for the central directory.
 struct Entry {
@@ -129,7 +131,10 @@ fn slot32(v: u64, in_zip64: bool) -> u32 {
 
 fn deflate(data: &[u8]) -> Result<Vec<u8>> {
     let mut enc = DeflateEncoder::new(Vec::with_capacity(data.len() / 2 + 64), Compression::default());
-    enc.write_all(data)?;
+    for piece in data.chunks(PIECE) {
+        bicraft_env::deadline::check()?;
+        enc.write_all(piece)?;
+    }
     Ok(enc.finish()?)
 }
 
@@ -164,13 +169,16 @@ fn deflate_pieces(data: &[u8]) -> Result<Vec<u8>> {
         .min(pieces.len());
     let last = pieces.len().saturating_sub(1);
     let pieces = &pieces;
+    let ends = &bicraft_env::deadline::here();
     // worker `t` deflates pieces t, t + threads, …
     let done: Vec<Result<Pieces>> = std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
             .map(|t| {
                 s.spawn(move || {
+                    let _ends = bicraft_env::deadline::enter(ends.clone());
                     let mut out = Vec::new();
                     for (i, piece) in pieces.iter().enumerate().skip(t).step_by(threads) {
+                        bicraft_env::deadline::check()?;
                         out.push((i, deflate_piece(piece, i == last)?));
                     }
                     Ok(out)
@@ -326,7 +334,12 @@ pub(crate) fn write_parts<W: Write>(parts: &[Part], writer: W, opts: &WriteOptio
         h.extend_from_slice(&extra);
         out.put(&h)?;
         match body {
-            Body::Bytes(b) => out.put(b)?,
+            Body::Bytes(b) => {
+                for piece in b.chunks(WRITTEN) {
+                    bicraft_env::deadline::check()?;
+                    out.put(piece)?;
+                }
+            }
             Body::Deferred(d, stored) => copy_deferred(&mut out, d, stored, &part.name)?,
         }
         entries.push(entry);

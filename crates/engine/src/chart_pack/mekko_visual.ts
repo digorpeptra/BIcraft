@@ -52,6 +52,7 @@ export class Visual extends PackVisual implements IVisual {
             fontSize: objectValue(dv, "labels", "fontSize", NaN),
             showLegend: objectValue(dv, "legend", "show", true),
             legendPosition: objectValue(dv, "legend", "position", "Top"),
+            legendAlign: objectValue(dv, "legend", "align", ""),
             legendTitleShow: objectValue(dv, "legend", "showTitle", false),
             legendTitle: objectValue(dv, "legend", "titleText", ""),
             sortColumns: objectValue(dv, "columns", "sort", false),

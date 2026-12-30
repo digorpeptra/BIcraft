@@ -61,6 +61,9 @@ pub struct Ctx<'a> {
     /// The colours bound to a measure (the snapshot's `chart_pack.rules`: `{"object.property":
     /// "[Measure]"}`).
     pub rules: Option<&'a Value>,
+    /// The settings of the drawing with the theme's (the snapshot's `identity`): what a control of
+    /// theirs shows when the visual sets nothing.
+    pub drawing: Option<&'a Value>,
 }
 
 /// Most measures the fx picker lists.
@@ -244,7 +247,48 @@ fn current(cx: &Ctx<'_>, object: &str, prop: &str) -> Value {
         })
         .and_then(|i| i.get("value"))
         .map(plain)
+        .or_else(|| {
+            let (_, set) = cx.drawing?.as_object()?.iter().find(|(section, _)| {
+                object
+                    .strip_prefix("id")
+                    .is_some_and(|o| o.eq_ignore_ascii_case(section))
+            })?;
+            set.get(prop).cloned()
+        })
         .unwrap_or(Value::Null)
+}
+
+/// `cards` as the pane lists them: a setting that another says too only where the visual sets it, one
+/// title (the visual's own, or the drawing's when it is switched on), the look last.
+fn listed(cx: &Ctx<'_>, cards: &[Value]) -> Vec<Value> {
+    let titled = current(cx, "idTitle", "show") == json!(true);
+    let heads = cards.iter().any(|c| s(c, "object") == "heading");
+    let mut out: Vec<Value> = cards
+        .iter()
+        .take(MAX_CARDS)
+        .filter(|c| match s(c, "object") {
+            "heading" => !titled,
+            "idTitle" => !heads || titled,
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    for c in &mut out {
+        let object = s(c, "object").to_string();
+        if let Some(rows) = c.get_mut("props").and_then(Value::as_array_mut) {
+            rows.retain(|r| r.get("said").is_none() || !current(cx, &object, s(r, "name")).is_null());
+        }
+    }
+    out.retain(|c| !rows(c).is_empty());
+    // the visual's first card, then its drawing, the rest and the look
+    let first = out.first().map(|c| s(c, "object").to_string());
+    out.sort_by_key(|c| match s(c, "object") {
+        o if Some(o) == first.as_deref() => 0,
+        "style" => 3,
+        o if o.starts_with("id") => 1,
+        _ => 2,
+    });
+    out
 }
 
 /// The `visual.format` parameters writing `v` (null removes the property; a colour is `{color}`).
@@ -278,7 +322,8 @@ pub fn ui(
     let mut out = Vec::new();
     let l = cx.l;
     let mut shown = 0;
-    for card in cards.iter().take(MAX_CARDS) {
+    let cards = listed(cx, cards);
+    for card in &cards {
         if !query.is_empty() && !matches(card, query, l) {
             continue;
         }
@@ -467,6 +512,37 @@ fn control_ui(
         "color" => {
             crate::format_pane::pick_color(ui, l, cx.swatches, cx.drafts, cx.visual, key, name, cur, name)
                 .map(|c| json!(c))
+        }
+        "percent" => {
+            let now = cur.as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
+            let mut x = cx
+                .drafts
+                .get(key)
+                .filter(|d| d.0 == cx.visual)
+                .and_then(|d| d.1.parse::<f64>().ok())
+                .unwrap_or(now);
+            ui.spacing_mut().slider_width = 70.0;
+            // (a rail to be seen on the card)
+            let t = Tokens::get(ui.ctx());
+            ui.visuals_mut().widgets.inactive.bg_fill = t.border;
+            let resp = ui.add(
+                egui::Slider::new(&mut x, 0.0..=100.0)
+                    .step_by(1.0)
+                    .max_decimals(0)
+                    .trailing_fill(true)
+                    .suffix(" %"),
+            );
+            resp.widget_info(|| egui::WidgetInfo::slider(true, x, name));
+            let busy = resp.dragged() || (resp.has_focus() && !resp.changed());
+            if busy && (x - now).abs() > f64::EPSILON {
+                cx.drafts.insert(key.into(), (cx.visual.into(), x.to_string()));
+                return None;
+            }
+            if resp.dragged() {
+                return None;
+            }
+            cx.drafts.remove(key);
+            ((x - now).abs() > f64::EPSILON).then(|| json!(x.round()))
         }
         "bool" => {
             let items = [

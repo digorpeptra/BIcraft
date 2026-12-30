@@ -32,6 +32,7 @@
     clippy::indexing_slicing
 )]
 
+mod dec_cells;
 mod dec_fast;
 mod dec_heads;
 mod dec_huffman;
@@ -97,8 +98,8 @@ pub enum Error {
     /// The sink of a streamed decode refused the bytes ([`decompress_datamodel_into`]).
     #[error("writing the decompressed DataModel failed: {0}")]
     Write(String),
-    /// [`compress_datamodel_until`]'s time is over.
-    #[error("the time for the compression is over")]
+    /// [`compress_datamodel_until`] was to end before it was done.
+    #[error("the compression was stopped")]
     OutOfTime,
 }
 
