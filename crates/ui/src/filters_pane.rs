@@ -1731,6 +1731,8 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
         ..*cx
     };
     let cx = if cx.reader { &reader_cx } else { cx };
+    // in the sheet of a phone the header and its eraser are as large as a thumb
+    let thumb = widgets::thumb(ui);
     let key = cx.target.key(&c.field);
     let open = st.open.contains(&key);
     let label = card_label(c, l);
@@ -1761,7 +1763,10 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
             ui.set_width(ui.available_width());
             // header: chevron, name and condition; the eraser and ×
             let (head, resp) = ui.allocate_exact_size(
-                vec2(ui.available_width(), 34.0),
+                vec2(
+                    ui.available_width(),
+                    if thumb { crate::phone::THUMB } else { 34.0 },
+                ),
                 if draggable {
                     Sense::click_and_drag()
                 } else {
@@ -1800,7 +1805,8 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
             let name_font = crate::filter_pane_ui::font(cs.family.as_deref(), size, true);
             let sum_font = crate::filter_pane_ui::font(cs.family.as_deref(), (size - 1.0).max(6.0), false);
             let name = crate::pq_deps::fit_text(ui, &label, name_font.clone(), head.max.x - 94.0 - text_min);
-            let cond = crate::pq_deps::fit_text(ui, &sum, sum_font.clone(), head.max.x - 4.0 - text_min);
+            let side = if thumb { crate::phone::THUMB } else { 4.0 };
+            let cond = crate::pq_deps::fit_text(ui, &sum, sum_font.clone(), head.max.x - side - text_min);
             let cut = name != label || cond != sum;
             p.with_clip_rect(head).text(
                 pos2(text_min, head.min.y + 9.0),
@@ -1810,7 +1816,7 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
                 fg,
             );
             p.with_clip_rect(head).text(
-                pos2(text_min, head.min.y + 25.0),
+                pos2(text_min, head.min.y + if thumb { 29.0 } else { 25.0 }),
                 Align2::LEFT_CENTER,
                 cond,
                 sum_font,
@@ -1837,7 +1843,11 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
             // none: they are removed, not cleared)
             if c.kind != "points" {
                 let has_cond = c.ty != "none";
-                let er = Rect::from_center_size(pos2(head.max.x - 34.0, head.min.y + 10.0), vec2(18.0, 18.0));
+                let er = if thumb {
+                    Rect::from_min_max(pos2(head.max.x - crate::phone::THUMB, head.min.y), head.max)
+                } else {
+                    Rect::from_center_size(pos2(head.max.x - 34.0, head.min.y + 10.0), vec2(18.0, 18.0))
+                };
                 let clear_tip = crate::tr!(
                     l,
                     "Clear filter on {label}",
@@ -1853,7 +1863,13 @@ fn card_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, st: &mut FiltersUi, acts: 
                 if err.hovered() && can_clear {
                     ui.painter().rect_filled(er, CornerRadius::same(4), t.pressed);
                 }
-                icons::paint(ui.painter(), er.shrink(3.0), Icon::Undo, fg_dim, !can_clear);
+                icons::paint(
+                    ui.painter(),
+                    er.shrink(if thumb { 14.0 } else { 3.0 }),
+                    Icon::Undo,
+                    fg_dim,
+                    !can_clear,
+                );
                 err.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can_clear, &clear_tip));
                 let err = err.on_hover_text(&clear_tip);
                 let err = if has_cond {

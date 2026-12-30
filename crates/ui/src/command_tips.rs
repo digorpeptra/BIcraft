@@ -14,6 +14,9 @@ pub fn of(id: &str, l: Lang) -> Option<&'static str> {
 /// (command id, English, French).
 #[rustfmt::skip]
 const TIPS: &[(&str, &str, &str)] = &[
+    ("macro.record", "Note what you do from now on, to play it again on this report or another", "Noter ce que vous faites maintenant, pour le rejouer sur ce rapport ou un autre"),
+    ("macro.stop", "End the recording and see its steps", "Terminer l'enregistrement et voir ses étapes"),
+    ("macro.list", "Play, change and keep recorded steps", "Exécuter, modifier et garder des étapes enregistrées"),
     ("file.open", "Open a report, a project or a model", "Ouvrir un rapport, un projet ou un modèle"),
     ("file.inspect", "Show what the open file contains", "Afficher le contenu du fichier ouvert"),
     ("file.take_changes", "Bring in what another program changed in the file, beside your unsaved changes", "Intégrer ce qu'un autre programme a modifié dans le fichier, à côté de vos modifications non enregistrées"),
@@ -132,6 +135,8 @@ const TIPS: &[(&str, &str, &str)] = &[
     ("icon.add", "Insert an icon", "Insérer une icône"),
     ("icon.set", "Change this icon or its colour", "Changer cette icône ou sa couleur"),
     ("visual.set_action", "Set what a button, shape or picture does", "Définir ce que fait un bouton, une forme ou une image"),
+    ("visual.set_events", "Show the events of a table over the curve", "Afficher les événements d'une table au-dessus de la courbe"),
+    ("visual.add_event", "Note what happened that day on the chart", "Noter sur le graphique ce qui s'est passé ce jour-là"),
     ("page.format", "Set the page's background, wallpaper and size", "Régler l'arrière-plan, le papier peint et la taille de la page"),
     ("visual.filter", "Filter the data of this visual", "Filtrer les données de ce visuel"),
     ("visual.clear_filters", "Clear this visual's filters", "Effacer les filtres de ce visuel"),

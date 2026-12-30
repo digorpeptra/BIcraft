@@ -7,6 +7,8 @@
 //! controls too: each named by the text it shows, selected while it is the one drilled into, and
 //! Enter or Space drills into it (`key_influencers_select`), the change said in the status bar.
 
+use std::collections::HashMap;
+
 use egui::{Pos2, Rect, Sense, Ui, Vec2};
 use serde_json::Value;
 
@@ -225,12 +227,17 @@ pub fn buttons(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
     let to_screen = |r: Rect| Rect::from_min_size(page_rect.min + r.min.to_vec2() * zoom, r.size() * zoom);
     let mut on = false;
     let mut clicked: Option<(HitAction, Pos2, Option<String>)> = None;
-    for (k, c) in controls(app).into_iter().enumerate() {
+    // known by its words, not by its place among the others: a tree drawn with more of them between
+    // a press and its release has the same ones still
+    let mut same: HashMap<(String, String), usize> = HashMap::new();
+    for c in controls(app) {
+        let k = same.entry((c.visual.clone(), c.label.clone())).or_default();
+        *k += 1;
         let screen = to_screen(c.rect);
         if !page_rect.intersects(screen) {
             continue;
         }
-        let id = ui.scope_id().with(("bicraft-decomp", &c.visual, k));
+        let id = ui.scope_id().with(("bicraft-decomp", &c.visual, &c.label, *k));
         let resp = ui.interact(screen, id, Sense::click());
         let label = c.label.clone();
         let selected = c.selected;

@@ -465,7 +465,7 @@ fn held_text(used: usize) -> String {
 fn evict_own(store: &mut Option<super::storage::Store>, st: &mut super::super::State, want: usize) -> usize {
     let mut freed = 0usize;
     if let Some(s) = store {
-        freed = s.drop_caches();
+        freed = s.give_way(want);
     }
     if freed < want {
         freed = freed.saturating_add(st.evict_kept(want.saturating_sub(freed)));

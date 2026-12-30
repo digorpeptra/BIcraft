@@ -178,7 +178,11 @@ impl Session {
         let _within = self.within_limits(commands.iter().map(String::as_str));
         let mut out = Vec::with_capacity(steps.len());
         for (i, (id, mut params)) in steps.into_iter().enumerate() {
-            let ran = fix(&mut params, &out).and_then(|()| self.execute(&id, &params));
+            let ran = match fix(&mut params, &out) {
+                Ok(()) if self.is_cancelled() => Err(crate::CANCELLED.to_string()),
+                Ok(()) => self.execute(&id, &params),
+                Err(e) => Err(e),
+            };
             match ran {
                 Ok(v) => out.push(v),
                 Err(e) => return Err((i, e, out)),

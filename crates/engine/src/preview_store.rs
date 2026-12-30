@@ -58,8 +58,10 @@ pub(crate) use part::StoredPart;
 pub(crate) use sought::MOST as MOST_SOUGHT;
 #[cfg(test)]
 pub(crate) use values::SIZED;
-pub(crate) use values::{ById, Decoded, Held, Kinds, Values};
-pub(crate) use waiting::{WaitingColumn, make_ready};
+pub(crate) use values::{ById, Decoded, Held, Kinds, Stated, Values};
+#[cfg(test)]
+pub(crate) use waiting::ALWAYS_BY_ROW;
+pub(crate) use waiting::{ByRow, WaitingColumn, make_ready};
 
 /// Why a column has no data.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,6 +276,18 @@ fn admitted(bytes: usize, what: &str) -> bool {
 }
 
 impl Codes {
+    /// One code per row, in a list of its own.
+    fn copied(&self) -> Vec<u32> {
+        match self {
+            Codes::Plain(v) => v.clone(),
+            Codes::Packed { packed, plain, .. } => plain.get().cloned().unwrap_or_else(|| {
+                let mut v = vec![0u32; packed.rows()];
+                packed.fill(0, &mut v);
+                v
+            }),
+        }
+    }
+
     /// The same codes kept compressed as VertiPaq would (data id = code + 3, blank 2): segments of
     /// `seg` rows, alternately bit-packed and hybrid RLE (runs of 8 equal codes and more), for
     /// tests and micro-benchmarks of the packed paths on synthetic data.
@@ -593,7 +607,9 @@ impl Derived {
             adds_up: OnceLock::new(),
             sums: OnceLock::new(),
             by_value: OnceLock::new(),
+            ends_by_row: OnceLock::new(),
             reals: OnceLock::new(),
+            units: OnceLock::new(),
             flat: OnceLock::new(),
             cuts: Arc::default(),
             tells: Arc::default(),
@@ -732,9 +748,13 @@ pub(crate) struct DerivedSet {
     pub sums: OnceLock<bicraft_scan::ValueTable>,
     /// The same numbers, one a row, for a column of nearly as many values as rows; `None`: too far apart.
     pub by_value: OnceLock<Option<Arc<bicraft_scan::ByValue>>>,
+    /// A question looked for the least or the greatest of its cells among the numbers of the rows: the next one has their order.
+    pub ends_by_row: OnceLock<()>,
     /// The numbers of a column of doubles as its sums add them, by code or by row; `None`: they are too far
     /// apart for it.
     pub reals: OnceLock<Option<Arc<bicraft_scan::RealValues>>>,
+    /// The units of a column of amounts as the sums of their squares read them ([`Derived::reals`]).
+    pub units: OnceLock<Option<Arc<bicraft_scan::RealValues>>>,
     /// The values of a column of numbers as the vectors of row expressions read them.
     pub flat: OnceLock<Option<Arc<Flat>>>,
     /// Its values in parts, each with its own numbers by row, beside those of the whole.
@@ -1100,17 +1120,41 @@ impl ColData {
         Self::build(values, stored_key)
     }
 
-    /// [`ColData::from_stored`] of rows that hold `values`, which are in the order the rows meet them, each at the
-    /// place `of` gives.
-    pub fn from_met(values: Vec<CellValue>, of: &[u32]) -> Result<Self, Miss> {
+    /// The column of the rows of the codes `codes` of `values`, the blank's first.
+    pub fn of_codes(codes: Vec<u32>, values: Values) -> Self {
+        ColData {
+            codes: Codes::Plain(codes),
+            values,
+            derived: Derived::default(),
+        }
+    }
+
+    /// [`ColData::from_stored`] of rows that hold `values`, which are in the order the rows meet them: that of a row of the
+    /// code `k` is at `place[k]`.
+    pub fn from_met(values: Vec<CellValue>, codes: Arc<Vec<u32>>, place: &[u32]) -> Result<Self, Miss> {
         let each = Self::from_stored(values)?;
         let to = each.codes.plain();
-        let code = |i: usize| of.get(i).and_then(|k| to.get(*k as usize)).copied().unwrap_or(0);
-        Ok(ColData {
-            codes: Codes::Plain(bicraft_scan::pool::table(of.len(), code)),
-            values: each.values,
-            derived: Derived::default(),
-        })
+        let of = |at: &u32| to.get(*at as usize).copied().unwrap_or(0);
+        let to: Vec<u32> = place.iter().map(of).collect();
+        // (rows numbered so already are not numbered again)
+        let same = (0u32..)
+            .zip(&to)
+            .zip(place)
+            .all(|((k, to), at)| k == *to || *at == u32::MAX);
+        let mut codes = Arc::unwrap_or_clone(codes);
+        if !same {
+            // (where they are: a second list of as many rows costs more than the numbers)
+            const PART: usize = 1 << 16;
+            let all = bicraft_scan::pool::each(codes.chunks_mut(PART).collect(), |_, codes| {
+                for k in codes {
+                    *k = to.get(*k as usize).copied().unwrap_or(0);
+                }
+            });
+            if !all {
+                return Err(Miss::Error("internal: a column could not be numbered".into()));
+            }
+        }
+        Ok(Self::of_codes(codes, each.values))
     }
 
     /// [`ColData::from_stored`] of the rows of `c` with each value replaced through `stored`
@@ -1243,6 +1287,18 @@ impl ColData {
         Self::moved(c, |codes, _| flat(codes))
     }
 
+    /// The column it was loaded from ([`ColData::of_loaded`]), as far as it tells its values apart.
+    pub(in crate::preview) fn to_coded(
+        &self,
+    ) -> Result<bicraft_vertipaq::CodedColumn, bicraft_vertipaq::Error> {
+        let values = match self.values.held() {
+            Held::Texts(texts) => Parts::Texts(Arc::new(texts.clone())),
+            Held::Numbers(numbers) => Parts::Numbers(numbers.clone()),
+            Held::Cells => Parts::Cells(self.values.to_vec()),
+        };
+        bicraft_vertipaq::CodedColumn::of_parts(values, self.codes.copied())
+    }
+
     fn moved(
         c: bicraft_vertipaq::CodedColumn,
         held: impl FnOnce(bicraft_vertipaq::Codes, usize) -> Codes,
@@ -1298,6 +1354,11 @@ fn plain(codes: &bicraft_vertipaq::Codes) -> Codes {
     Codes::Plain(bicraft_scan::pool::filled(codes.len(), |from, out| {
         codes.copy_to(from, out);
     }))
+}
+
+/// Whether [`ColData::of_loaded`] surely keeps every distinct value of `column` as one of its own.
+fn kept_apart(column: &bicraft_vertipaq::CodedColumn) -> bool {
+    column.pool().is_some() || apart(column)
 }
 
 /// Whether the distinct values of a coded column (each once by kind and bits, the blank first) surely
@@ -3246,6 +3307,74 @@ impl LateColumn {
     }
 }
 
+/// How many rows each row of a table stands for, the source having sent its different rows and their number.
+pub(crate) struct Repeats {
+    /// Where the rows of each start, then how many there are.
+    starts: Vec<usize>,
+}
+
+impl Repeats {
+    /// Each count of `counts`, at least one; `None`: more than `most` rows in all.
+    pub fn of(counts: impl Iterator<Item = usize>, most: usize) -> Option<Self> {
+        let mut starts = vec![0usize];
+        let mut end = 0usize;
+        for n in counts {
+            end = end.checked_add(n.max(1)).filter(|end| *end <= most)?;
+            starts.push(end);
+        }
+        Some(Repeats { starts })
+    }
+
+    pub fn rows(&self) -> usize {
+        self.starts.last().copied().unwrap_or(0)
+    }
+
+    /// Writes to `out` what `code` gives each row from row `from` on (the row it stands for, whether it is the first).
+    fn read(&self, from: usize, out: &mut [u32], code: impl Fn(usize, bool) -> u32) {
+        // the last start at or before `from`
+        let mut at = self.starts.partition_point(|s| *s <= from).saturating_sub(1);
+        let mut row = from;
+        let mut rest = out;
+        while !rest.is_empty() {
+            let (Some(start), Some(end)) = (self.starts.get(at), self.starts.get(at.saturating_add(1)))
+            else {
+                return;
+            };
+            let n = end.saturating_sub(row).min(rest.len());
+            let (now, later) = rest.split_at_mut(n);
+            now.fill(code(at, false));
+            if row == *start
+                && let Some(first) = now.first_mut()
+            {
+                *first = code(at, true);
+            }
+            (rest, row, at) = (later, *end, at.saturating_add(1));
+        }
+    }
+}
+
+impl ColData {
+    /// The column with each row as many times as `by` says; `once`: blank but the first time.
+    pub fn repeated(&self, by: &Repeats, once: bool) -> ColData {
+        let read = |from: usize, out: &mut [u32]| {
+            by.read(from, out, |row, first| match once && !first {
+                true => 0,
+                false => self.codes.get(row).unwrap_or(0),
+            });
+        };
+        let codes = Codes::packed_by(by.rows(), self.values.len(), read).unwrap_or_else(|| {
+            let mut codes = vec![0; by.rows()];
+            read(0, &mut codes);
+            Codes::Plain(codes)
+        });
+        ColData {
+            codes,
+            values: self.values.clone(),
+            derived: Derived::default(),
+        }
+    }
+}
+
 /// A table loaded from literal partitions.
 #[derive(Debug)]
 pub(crate) struct LiteralTable {
@@ -3283,6 +3412,20 @@ impl LiteralTable {
     pub fn ready(&self) -> impl Iterator<Item = &Arc<ColData>> {
         let waiting = self.waiting.values().filter_map(|c| c.ready());
         self.columns.values().chain(waiting)
+    }
+
+    /// The table of columns that are held elsewhere, and counted there.
+    pub fn shared(
+        rows: usize,
+        waiting: HashMap<String, Arc<WaitingColumn>>,
+        pool: &'static bicraft_mem::Pool,
+    ) -> Self {
+        let table = LiteralTable {
+            waiting,
+            ..Self::of(rows, HashMap::new())
+        };
+        table.held.once(|| pool.empty(bicraft_mem::Class::Kept));
+        table
     }
 
     /// The same table, every column ready.

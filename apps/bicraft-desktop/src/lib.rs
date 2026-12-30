@@ -6,6 +6,7 @@
 //!   ([`local`], re-read when it changes on disk) and the blocking client of a BIcraft server
 //!   ([`remote`]);
 //! - the file dialogs, without a modal loop ([`dialogs`]), the settings file ([`prefs`]), `BICRAFT_SERVER_TOKEN`, the OS language;
+//! - the screen kept on while a report's pages turn by themselves ([`awake`]);
 //! - what draws the window, its graphics card opened ahead ([`graphics`]);
 //! - Windows integration (`--register`: [`register`], [`lnk`]) and the icon.
 //!
@@ -26,6 +27,7 @@ use bicraft_ui::i18n::Lang;
 use bicraft_ui::shell::{Caps, PrefsStore, Shell};
 use bicraft_ui::source::{self, Origin};
 
+pub mod awake;
 pub mod contrast;
 pub mod control;
 pub mod dialogs;
@@ -40,9 +42,6 @@ pub mod remote;
 pub mod window_libs;
 
 pub use bicraft_ui::App;
-
-/// The app icon (256 px PNG), drawn from `assets/logo/bicraft-icon.svg` by `build.rs`.
-pub const ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon-256.png"));
 
 /// File extensions the app opens (also the Open-with registrations of `--register`).
 pub const EXTENSIONS: [&str; 4] = ["pbix", "pbit", "pbip", "bim"];
@@ -89,6 +88,7 @@ pub fn shell_with(prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> Shell {
         find: Box::new(find_faces),
         on_server: false,
     });
+    s.keep_awake = Some(awake::keep_awake());
     s.now = Some(Box::new(now));
     s.local_offset = Some(Box::new(bicraft_locale::calendar::machine_offset_minutes));
     s.prefs = prefs.map(|p| Box::new(prefs::FileStore(p)) as Box<dyn PrefsStore>);

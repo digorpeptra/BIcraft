@@ -39,47 +39,112 @@ const NEAR: Seam = Seam::new("vertipaq::firsts::NEAR", if cfg!(test) { 8 } else 
 /// The rows looked at to tell whether they have few numbers.
 const SAMPLE: Seam = Seam::new("vertipaq::firsts::SAMPLE", if cfg!(test) { 64 } else { 1 << 15 }).or(1 << 15);
 
-/// The rows of a chunk while their places are found.
-struct Places<'a> {
-    firsts: &'a [AtomicU32],
-    /// The place of each row.
-    out: std::slice::IterMut<'a, u32>,
-    row: u32,
-    /// The places this chunk may have the first row of, with that row.
-    new: Vec<(u32, u32)>,
+/// The places that some row has, numbered in their order: where most have none, the first row of each is then held for those that do.
+/// A bit a place, and for each word how many are before it.
+struct Held {
+    words: Vec<AtomicU64>,
+    before: Vec<u32>,
+    count: usize,
 }
 
-impl Places<'_> {
+/// The places for each row from which those that some row has are numbered first, and the fewest places.
+const SPARSE: usize = 2;
+const SPARSE_PLACES: Seam = Seam::new(
+    "vertipaq::firsts::SPARSE_PLACES",
+    if cfg!(test) { 1 << 9 } else { 1 << 20 },
+)
+.or(1 << 20);
+
+impl Held {
+    /// The places, among `places`, that `each` gives for the chunks `0..chunks`; `None`: a thread did not end.
+    fn of(
+        chunks: usize,
+        places: usize,
+        each: &(impl Fn(usize, &mut dyn FnMut(&[u32])) + Sync),
+        run: Runner<'_>,
+    ) -> Option<Held> {
+        let words: Vec<AtomicU64> = (0..places.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+        let done = run(chunks, &|i| {
+            each(i, &mut |some| {
+                for place in some {
+                    // (a blank's is past them; nearly every row finds its bit there, and writes nothing)
+                    let bit = 1u64 << (place % 64);
+                    if let Some(word) = words.get(*place as usize / 64)
+                        && word.load(Relaxed) & bit == 0
+                    {
+                        word.fetch_or(bit, Relaxed);
+                    }
+                }
+            });
+        });
+        let mut count = 0usize;
+        let before = words.iter().map(|word| {
+            let before = count as u32;
+            count = count.saturating_add(word.load(Relaxed).count_ones() as usize);
+            before
+        });
+        let before = before.collect();
+        done.then_some(Held { words, before, count })
+    }
+
+    /// The number of `place`, that some row has; [`FREE`] for a blank's.
+    #[inline]
+    fn number(&self, place: u32) -> u32 {
+        let at = place as usize / 64;
+        match (self.words.get(at), self.before.get(at)) {
+            (Some(word), Some(before)) => {
+                let lower = word.load(Relaxed) & ((1u64 << (place % 64)) - 1);
+                before.wrapping_add(lower.count_ones())
+            }
+            _ => FREE,
+        }
+    }
+}
+
+/// The rows of a chunk while their places are found.
+struct Places<'a, N> {
+    firsts: &'a [AtomicU32],
+    /// Where the first row of a place is held.
+    slot: N,
+    /// The slot of each row.
+    out: std::slice::IterMut<'a, u32>,
+    row: u32,
+    /// The places this chunk may have the first row of.
+    new: Vec<u32>,
+}
+
+impl<N: Fn(u32) -> u32> Places<'_, N> {
     /// The next row has the number at `place`, or none.
     #[inline]
     fn add(&mut self, place: u32) {
+        let slot = (self.slot)(place);
         if let Some(out) = self.out.next() {
-            *out = place;
+            *out = slot;
         }
         // (nearly every row finds one before it, and writes nothing)
-        if let Some(first) = self.firsts.get(place as usize)
+        if let Some(first) = self.firsts.get(slot as usize)
             && first.load(Relaxed) > self.row
             && first.fetch_min(self.row, Relaxed) > self.row
         {
-            self.new.push((place, self.row));
+            self.new.push(place);
         }
         self.row = self.row.wrapping_add(1);
     }
 }
 
 /// The column of chunks of `lens` rows, the numbers of chunk `i` having the places that `place(i, ..)` finds among
-/// `places` (`false`: there is no room), and the number at a place the bits `bits` gives. `loose`: with
-/// [`CodedColumn::hold_loose`].
-fn number(
+/// `slots` at most (`false`: there is no room), and the number at a place the bits `bits` gives; `slot`: which of the `slots` a place
+/// has. `loose`: with [`CodedColumn::hold_loose`].
+fn number<N: Fn(u32) -> u32 + Copy + Sync>(
     lens: &[usize],
-    places: usize,
-    place: impl Fn(usize, &mut Places<'_>) -> bool + Sync,
+    (slots, slot): (usize, N),
+    place: impl Fn(usize, &mut Places<'_, N>) -> bool + Sync,
     (bits, cell): (impl Fn(u32) -> u64 + Sync, Cell),
     loose: bool,
     run: Runner<'_>,
 ) -> Result<Option<CodedColumn>, Error> {
     let rows = lens.iter().sum();
-    let firsts: Vec<AtomicU32> = (0..places).map(|_| AtomicU32::new(FREE)).collect();
+    let firsts: Vec<AtomicU32> = (0..slots).map(|_| AtomicU32::new(FREE)).collect();
     // (memory the system gives zeroed: the threads that fill it are the first to touch it)
     let mut codes = vec![0u32; rows];
     let mut parts: Vec<Mutex<(u32, &mut [u32])>> = Vec::with_capacity(lens.len());
@@ -94,6 +159,7 @@ fn number(
         let row = part.0;
         let mut places = Places {
             firsts: &firsts,
+            slot,
             out: part.1.iter_mut(),
             row,
             new: Vec::new(),
@@ -103,15 +169,27 @@ fn number(
     let Some(new) = new.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
-    // those no other thread found before
-    let new = gather(new.len(), run, |i| {
-        let new = new.get(i).into_iter().flatten();
-        let first = |(place, row): &(u32, u32)| {
-            let first = firsts.get(*place as usize)?.load(Relaxed);
-            (first == *row).then_some(*place)
+    // those no other thread found before: their first row is in the chunk (none is there twice)
+    let new: Vec<Mutex<Vec<u32>>> = new.into_iter().map(Mutex::new).collect();
+    let kept = run(new.len(), &|i| {
+        let (Some(new), Some(part)) = (new.get(i), parts.get(i)) else {
+            return;
         };
-        new.filter_map(first).collect::<Vec<u32>>()
-    })?;
+        let part = part.lock().unwrap_or_else(PoisonError::into_inner);
+        let rows = part.0 as usize..(part.0 as usize).saturating_add(part.1.len());
+        let mut new = new.lock().unwrap_or_else(PoisonError::into_inner);
+        new.retain(|place| {
+            let first = firsts.get(slot(*place) as usize);
+            first.is_some_and(|first| rows.contains(&(first.load(Relaxed) as usize)))
+        });
+    });
+    if !kept {
+        return Err(unfinished());
+    }
+    let new: Vec<Vec<u32>> = new
+        .into_iter()
+        .map(|new| new.into_inner().unwrap_or_else(PoisonError::into_inner))
+        .collect();
     let counts: Vec<usize> = new.iter().map(Vec::len).collect();
     let mut next = 1u32;
     let mut starts = Vec::with_capacity(counts.len());
@@ -122,7 +200,7 @@ fn number(
     let coded = run(new.len(), &|i| {
         let start = starts.get(i).copied().unwrap_or(0);
         for (code, place) in (start..).zip(new.get(i).into_iter().flatten()) {
-            if let Some(first) = firsts.get(*place as usize) {
+            if let Some(first) = firsts.get(slot(*place) as usize) {
                 first.store(code, Relaxed);
             }
         }
@@ -167,11 +245,23 @@ pub(crate) fn by_place(
     loose: bool,
     run: Runner<'_>,
 ) -> Result<Option<CodedColumn>, Error> {
-    let place = |i: usize, places: &mut Places<'_>| {
+    let rows = lens.iter().fold(0usize, |rows, len| rows.saturating_add(*len));
+    if places >= SPARSE_PLACES.get() && places / SPARSE >= rows {
+        let held = Held::of(lens.len(), places, &each, run).ok_or_else(unfinished)?;
+        let slot = |place: u32| held.number(place);
+        return number(lens, (held.count, slot), in_turn(&each), of, loose, run);
+    }
+    number(lens, (places, |place| place), in_turn(&each), of, loose, run)
+}
+
+/// What gives [`number`] the places that `each` has of a chunk.
+fn in_turn<N: Fn(u32) -> u32>(
+    each: &(impl Fn(usize, &mut dyn FnMut(&[u32])) + Sync),
+) -> impl Fn(usize, &mut Places<'_, N>) -> bool + Sync {
+    move |i, places| {
         each(i, &mut |some| some.iter().for_each(|place| places.add(*place)));
         true
-    };
-    number(lens, places, place, of, loose, run)
+    }
 }
 
 /// The column of `all`, numbers of one kind; `None`: they are not few. (The rows of many numbers would wait for
@@ -209,7 +299,7 @@ pub(crate) fn by_hash<N: Numbers>(
         }
         None
     };
-    let place = |i: usize, places: &mut Places<'_>| {
+    let place = |i: usize, places: &mut Places<'_, _>| {
         let mut found = true;
         let Some(rows) = all.get(i) else { return false };
         rows.each_bits(|bits| {
@@ -225,7 +315,14 @@ pub(crate) fn by_hash<N: Numbers>(
         found
     };
     let bits = |place: u32| keys.get(place as usize).map_or(NO_KEY, |key| key.load(Relaxed));
-    number(&lens, SMALL.get() + 1, place, (bits, cell), loose, run)
+    number(
+        &lens,
+        (SMALL.get() + 1, |place| place),
+        place,
+        (bits, cell),
+        loose,
+        run,
+    )
 }
 
 /// Whether some rows, taken from everywhere among `all`, have half as many numbers or less.

@@ -43,6 +43,7 @@ fn frame(a: SocketAddr, roles: &[&str]) -> (String, Page) {
         user: None,
         custom_data: None,
         exports: Default::default(),
+        lang: None,
         ttl_secs: 600,
     };
     let token = embed::issue(&EmbedKey::new(SECRET).unwrap(), &r).unwrap().token;

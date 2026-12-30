@@ -106,7 +106,7 @@ by its commit ([ci.md](ci.md#assets-and-dependencies)); listed in `SHA256SUMS` t
 | `bin/bicraft-cli` | the CLI and MCP server |
 | `install.sh` | from `packaging/linux/`: copies `bin/` and `share/` under a prefix (default `~/.local`, or its first argument), writes the menu entry with the app's absolute path, refreshes that prefix's MIME and menu caches when `update-mime-database` and `update-desktop-database` are installed, runs `bicraft-cli --version`, and prints how to add `PREFIX/bin` to `PATH` and register the MCP server. It never changes `PATH`, shell profiles, default applications or client configurations. |
 | `share/applications/io.github.digorpeptra.bicraft.desktop` | the menu entry (`packaging/linux/bicraft.desktop`): `Exec=bicraft %f`, the three file types below |
-| `share/icons/hicolor/<size>/apps/io.github.digorpeptra.bicraft.png` | the app icon at 16, 24, 32, 48, 64, 128 and 256 px, drawn by `dist` from `assets/logo/bicraft-icon.svg` (the icon the Windows executable embeds); `scalable/apps/io.github.digorpeptra.bicraft.svg` is that file |
+| `share/icons/hicolor/<size>/apps/io.github.digorpeptra.bicraft.png` | the app icon at 16, 24, 32, 48, 64, 128 and 256 px, drawn by `dist` from `assets/logo/bicraft-icon.svg`, at 16 and 24 px from `bicraft-icon-small.svg` (as the icon the Windows executable embeds); `scalable/apps/io.github.digorpeptra.bicraft.svg` is the first file |
 | `share/mime/packages/io.github.digorpeptra.bicraft.xml` | the file types the app opens (`packaging/linux/bicraft-mime.xml`): `application/x-pbix` (`*.pbix`, a ZIP), `application/x-pbit` (`*.pbit`, a ZIP), `application/x-pbip` (`*.pbip`, JSON) |
 | `share/metainfo/io.github.digorpeptra.bicraft.metainfo.xml` | the AppStream metadata (`packaging/linux/bicraft.metainfo.xml`, the release version filled in by `dist`) |
 | `share/doc/bicraft/` | `README.md` (generated, as on Windows), `mcp.md` (the MCP reference), `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `licenses/`, `THIRD_PARTY_CRATES.md` |
@@ -141,7 +141,7 @@ folder, or System Settings › Privacy & Security › Open Anyway).
 
 Common to all:
 
-- **Visuals.** BIcraft's seventeen Power BI visuals as `.pbiviz` files (ROADMAP M12.5), written
+- **Visuals.** BIcraft's eighteen Power BI visuals as `.pbiviz` files (ROADMAP M12.5), written
   by the release `bicraft-cli visual export --all` while the archive is made, for Desktop's
   Import a visual from a file and for organizational visuals; their README lists them and says
   where their TypeScript sources are in this repository (`crates/engine/src/spec_visual/`,
@@ -263,7 +263,7 @@ Changelog form. Changes land under `[Unreleased]`. A release moves that section 
 `[X.Y.Z] - YYYY-MM-DD` section (the tag's version and the day it is published), starts an empty
 `[Unreleased]` above it, updates the compare links at the bottom, and takes the GitHub release
 notes from that section, after the ten lines and the situations of `docs/releases/X.Y.Z.md` when there is one
-([0.16.0](releases/0.16.0.md)). Figures there are BIcraft's own, never Desktop's.
+([0.16.0](releases/0.16.0.md), [0.16.1](releases/0.16.1.md)). Figures there are BIcraft's own, never Desktop's.
 
 ## Version and commit
 

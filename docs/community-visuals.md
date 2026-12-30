@@ -192,6 +192,7 @@ the visual imports it with relative imports and `bicraft_tsbuild` bundles it in 
 |---|---|
 | `data.ts` | the categorical data view as rows (`tableOf`: the category, the value columns with display name, format string and roles), the roles that have fields (`boundRoles`, `missingRoles`), a format object's value (`objectValue`) |
 | `format.ts` | values written with the column's format string: custom number formats (`0`, `#`, `,` grouping or ÷1000, `.`, `%`, `‰`, `E+0`, `positive;negative;zero` sections, quoted and `\` literals, rounding half away from zero), date and time tokens (`yyyy`, `MMMM`, `MMM`, `dd`, `dddd`, `HH`, `hh`, `mm`, `ss`, `tt`), named formats (General Number, Fixed, Standard, Percent, Short and Long Date, General Date); English or French separators and names (`fr`: no-break space and `,`); blanks as `(Blank)` / `(Vide)`, the texts Desktop draws for a blank ([locales.md](formats/locales.md)) |
+| `readable.ts` | the texts of a finished layout given an ink that reads on what is under them, its value chips moved off lines and points (`crates/render/src/readable.rs` draws the same) |
 | `side_legend.ts` | a legend at the left or right of a visual: the width of its column, its title and its items, one a row (`crates/render/src/side_legend.rs` draws the same) |
 | `tooltips.ts` | the hovered point's lines (category, then each value, formatted) shown, moved and hidden through `host.tooltipService` (only when it is `enabled()`) |
 | `selection.ts` | one selection id per category value (`createSelectionIdBuilder().withCategory(column, i)`), `select` (Ctrl or ⌘ adds or removes), clicking the only selected point clears, `clear`, the host's selection kept across updates (`getSelectionIds`) and restored by bookmarks (`registerOnSelectCallback`), `showContextMenu`; nothing is selectable when `hostCapabilities.allowInteractions` is false |
@@ -494,10 +495,10 @@ BIcraft's visuals are listed in one registry, `crates/engine/src/builtin_visuals
 report), display name, version, data roles (name, kind, most fields), a function that builds its
 package once per process (`build_once` over its `visual_project::Project`) and its icon
 (`builtin_visuals::icon_png`).
-Registered today, seventeen visuals: the Spec visual (`spec_visual::SPEC`); the first pack's part A
+Registered today, eighteen visuals: the Spec visual (`spec_visual::SPEC`); the first pack's part A
 (`bicraftHistogram`, `bicraftBullet`, `bicraftBoxPlot`, `bicraftDumbbell`), each through
 `chart(bvis::DEFS[i])`; its part B (`bicraftOrgChart`, `bicraftVenn`, `bicraftMarimekko`,
-`bicraftCalendarHeatmap`, `bicraftSankey`, `bicraftScatterPlus`, `bicraftLineAreaPlus`, `bicraftWaterfallPlus`, `bicraftGaugeKpi`), each through `pack(&chart_pack::VISUALS[i])`; the table pack (`bicraftCard`, `bicraftListSlicer`, `bicraftMatrix`,
+`bicraftCalendarHeatmap`, `bicraftSankey`, `bicraftScatterPlus`, `bicraftLineAreaPlus`, `bicraftWaterfallPlus`, `bicraftGaugeKpi`, `bicraftMap`), each through `pack(&chart_pack::VISUALS[i])`; the table pack (`bicraftCard`, `bicraftListSlicer`, `bicraftMatrix`,
 [formats/table-pack.md](formats/table-pack.md)), registered with it. Every package is still
 built by its own module (`spec_visual`, `bvis`, `chart_pack`); `visual.set_spec`,
 `visual.set_bicraft_visual` and `chart_pack::install` embed it through the registry's `ensure`,

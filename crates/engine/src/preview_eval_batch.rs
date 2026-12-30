@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use bicraft_dax::ast::{Define, Expr, OrderKey, Query};
 use bicraft_vertipaq::CellValue;
+use bicraft_vertipaq::system::TextStorage;
 
 use super::super::store::{Codes, ColData, Values};
 use super::topn::Lazy;
@@ -55,6 +56,9 @@ mod conditions_tests;
 #[path = "preview_eval_batch_coverage_tests.rs"]
 mod coverage_tests;
 #[cfg(test)]
+#[path = "preview_eval_batch_defined_tests.rs"]
+pub(super) mod defined_tests;
+#[cfg(test)]
 #[path = "preview_eval_batch_documented_tests.rs"]
 mod documented_tests;
 #[cfg(test)]
@@ -84,6 +88,11 @@ mod hostile_tests;
 mod lasting_tests;
 #[cfg(test)]
 pub(in crate::preview) use beside_tests::{beside, slower};
+#[cfg(test)]
+#[path = "preview_eval_batch_between_tests.rs"]
+mod between_tests;
+#[cfg(test)]
+pub(super) use between_tests::{members, pairs};
 #[cfg(test)]
 #[path = "preview_eval_batch_joined_tests.rs"]
 mod joined_tests;
@@ -163,6 +172,23 @@ pub(super) struct Answered {
     /// The values of its one column, each once, and that of each row, where they are held so and the rows were not asked
     /// for: `tab` is then empty.
     coded: Option<(cols::Dict, cols::Codes)>,
+}
+
+impl Answered {
+    /// The one column of `cols` alone, each of its values once and that of each row.
+    fn numbered(cols: Vec<super::TCol>, coded: (cols::Dict, cols::Codes)) -> Answered {
+        Answered {
+            tab: Tab::Tuples {
+                cols: Arc::new(cols),
+                rows: Tuples::of_cols(vec![Held::Vals(Arc::default())]),
+                levels: None,
+            },
+            keys: Vec::new(),
+            start: Vec::new(),
+            all: None,
+            coded: Some(coded),
+        }
+    }
 }
 
 /// A table asked for, and what orders its rows.
@@ -283,6 +309,12 @@ pub(in crate::preview) fn read_again() -> usize {
     READ_AGAIN.with(std::cell::Cell::get)
 }
 
+/// The things noted one by one of what questions of this thread held.
+#[cfg(test)]
+pub(super) fn noted() -> usize {
+    run::NOTED.with(std::cell::Cell::get)
+}
+
 /// Until it is dropped the evaluator answers this thread's questions, whatever `BICRAFT_BATCH` says: for the tests of the
 /// evaluator itself (which of its ways answers, what each reads).
 #[cfg(test)]
@@ -311,7 +343,8 @@ fn named<R>((at, all): (usize, usize), made: Out<R>) -> Out<Result<R, Failure>> 
 
 /// Whether there was no room for it: fewer rows at a time may do with less.
 fn wants_memory(f: &Fail) -> bool {
-    matches!(f, Fail::Miss(super::super::store::Miss::Error(why)) if why.contains("memory"))
+    matches!(f, Fail::Miss(super::super::store::Miss::Error(why))
+        if why.contains("memory") && !super::stack::is_of_the_stack(why))
 }
 
 /// Has this thread's questions refused with an error once so many were answered, or no longer: gives how many of the last
@@ -518,6 +551,7 @@ impl Engine<'_, '_> {
             lang: self.lang,
             culture: self.culture(None).ok(),
             convert: convert_locale(),
+            int: func::int(convert_locale()),
             keys: Arc::new(self.text_keys()),
         }
     }
@@ -579,11 +613,16 @@ impl Engine<'_, '_> {
         };
         Ok(made.and_then(|made| {
             // (values that come again are read once each, not written out for every row)
-            if let Some((dict, codes)) = &made.coded {
+            if let Some((dict, codes)) = made.coded {
                 let bytes = codes.len().saturating_mul(12);
                 let _writing = self.charge_bytes(&|| format!("the values of the column [{name}]"), bytes)?;
-                let (values, of) = met(dict, codes)?;
-                return super::query::close_column(self, &opened, values, Some(&of));
+                // (different texts numbered as the rows meet them are the column already)
+                if let Some(texts) = texts_in_order(&dict, &codes) {
+                    super::query::close_texts(self, &opened, Arc::unwrap_or_clone(codes), texts);
+                    return Ok(());
+                }
+                let (values, place) = met(&dict, &codes)?;
+                return super::query::close_column(self, &opened, values, Some((codes, &place)));
             }
             let bytes = made
                 .tab
@@ -720,6 +759,12 @@ impl Engine<'_, '_> {
         }
         let mut out = Vec::with_capacity(made.len());
         for (i, m) in made.into_iter().enumerate() {
+            if m.column
+                && let Some(coded) = run.numbered_column(&m.table, &top)?
+            {
+                out.push(Ok(Answered::numbered(m.shape.cols, coded)));
+                continue;
+            }
             let asked = match &m.shown {
                 Some((by, most)) => run.answer_shown(&m.table, (by, *most), &top),
                 None => run.answer(&m.table, &top).map(|r| r.map(|rel| (rel, None))),
@@ -738,19 +783,9 @@ impl Engine<'_, '_> {
             let n = rel.n;
             if m.column
                 && let [one] = rel.cols.as_slice()
-                && let (cols::Data::Coded(dict, codes), None) = (&one.data, &one.err)
+                && let Some(coded) = numbered(one, n, &run.known().keys)
             {
-                out.push(Ok(Answered {
-                    tab: Tab::Tuples {
-                        cols: Arc::new(m.shape.cols),
-                        rows: Tuples::of_cols(vec![Held::Vals(Arc::default())]),
-                        levels: None,
-                    },
-                    keys: Vec::new(),
-                    start: Vec::new(),
-                    all: None,
-                    coded: Some((dict.clone(), Arc::clone(codes))),
-                }));
+                out.push(Ok(Answered::numbered(m.shape.cols, coded)));
                 continue;
             }
             let bytes = listed_bytes(&rel);
@@ -785,24 +820,118 @@ impl Engine<'_, '_> {
     }
 }
 
-/// The different values of rows of the codes `codes` of `dict`, in the order the rows meet them, and the place of each
-/// row's among them.
+/// The different values of the `n` rows of `c`, and which one each row has; `None`: one of them is an error.
+fn numbered(c: &cols::Column, n: usize, keys: &TextStorage) -> Option<(cols::Dict, cols::Codes)> {
+    use cols::Data;
+    if c.err.is_some() {
+        return None;
+    }
+    if let Data::Coded(dict, codes) = &c.data {
+        return Some((dict.clone(), Arc::clone(codes)));
+    }
+    let (codes, card) = match &c.data {
+        Data::Const(_) => (Arc::new(vec![0; n]), 1),
+        _ => cols::numbers(c, n, keys)?,
+    };
+    let mut values: Vec<Option<V>> = vec![None; card];
+    for (i, k) in codes.iter().looking().enumerate() {
+        if let Some(v) = values.get_mut(*k as usize).filter(|v| v.is_none()) {
+            *v = Some(c.get(i).into_owned());
+        }
+    }
+    // (one that no row has is read by none)
+    let values = values.into_iter().map(|v| v.unwrap_or(V::Blank)).collect();
+    let values = cols::Column::of(Data::Vals(Arc::new(values)));
+    Some((cols::Dict::Own(Arc::new(values), card, false), codes))
+}
+
+/// Rows looked at by one thread for the values they are the first to have, and most values that are then told by bits.
+const LOOKED: usize = super::super::limit(1 << 15, 16);
+const IN_BITS: usize = 64;
+
+/// The different values of rows of the codes `codes` of `dict`, in the order the rows meet them, and the place among them
+/// of each code that a row has.
 fn met(dict: &cols::Dict, codes: &[u32]) -> Result<(Vec<CellValue>, Vec<u32>), Fail> {
     let mut place = vec![u32::MAX; dict.len()];
     let mut values = Vec::new();
-    for k in codes.iter().looking() {
-        if let Some(at) = place.get_mut(*k as usize)
+    let mut meet = |k: u32| -> Result<(), Fail> {
+        if let Some(at) = place.get_mut(k as usize)
             && *at == u32::MAX
         {
             *at = u32::try_from(values.len()).unwrap_or(u32::MAX);
-            values.push(dict.get(*k).stored()?);
+            values.push(dict.get(k).stored()?);
         }
+        Ok(())
+    };
+    if dict.len() <= IN_BITS {
+        // (few values are nearly all met by the first rows of a part: what its others have is told by one bit each)
+        let part = |p: usize| -> Vec<u32> {
+            let from = p.saturating_mul(LOOKED);
+            let rows = codes.get(from..from.saturating_add(LOOKED).min(codes.len()));
+            let (mut seen, mut own) = (0u64, Vec::new());
+            for rows in rows.unwrap_or(&[]).chunks(1 << 10) {
+                let bits = rows.iter().fold(0u64, |all, k| all | 1u64.wrapping_shl(*k));
+                if bits & !seen == 0 {
+                    continue;
+                }
+                for k in rows {
+                    let bit = 1u64.wrapping_shl(*k);
+                    if seen & bit == 0 {
+                        seen |= bit;
+                        own.push(*k);
+                    }
+                }
+            }
+            own
+        };
+        let parts = codes.len().div_ceil(LOOKED);
+        let parts = pool::map(parts, part).unwrap_or_else(|| (0..parts).map(part).collect());
+        parts.into_iter().flatten().try_for_each(&mut meet)?;
+    } else {
+        codes.iter().looking().copied().try_for_each(&mut meet)?;
     }
-    let of = pool::table(codes.len(), |i| {
-        let k = codes.get(i).map_or(usize::MAX, |k| *k as usize);
-        place.get(k).copied().unwrap_or(u32::MAX)
+    Ok((values, place))
+}
+
+/// The values of `dict`, when they are texts of which no two are one value and the rows of the codes `codes` are numbered
+/// as they meet them: nothing is left to tell apart.
+fn texts_in_order(dict: &cols::Dict, codes: &[u32]) -> Option<Values> {
+    match dict {
+        cols::Dict::Own(texts, len, true) => match &texts.data {
+            cols::Data::Texts(texts) if in_order(codes, *len) => Some(Values::pooled(texts)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether the rows of the codes `codes`, below `len`, meet each of them but 0, the blank's, for the first time in their own
+/// order: they are numbered as a column that is read row by row.
+fn in_order(codes: &[u32], len: usize) -> bool {
+    let part = |p: usize| {
+        let from = p.saturating_mul(LOOKED);
+        codes
+            .get(from..from.saturating_add(LOOKED).min(codes.len()))
+            .unwrap_or(&[])
+    };
+    let parts = codes.len().div_ceil(LOOKED);
+    let most = |p: usize| part(p).iter().copied().max().unwrap_or(0);
+    let most = pool::map(parts, most).unwrap_or_else(|| (0..parts).map(most).collect());
+    let mut before = Vec::with_capacity(parts);
+    let last = most.iter().fold(0u32, |all, m| {
+        before.push(all);
+        all.max(*m)
     });
-    Ok((values, of))
+    let fine = |p: usize| {
+        let mut last = before.get(p).copied().unwrap_or(0);
+        part(p).iter().fold(true, |fine, k| {
+            let next = *k <= last.saturating_add(1);
+            last = last.max(*k);
+            fine & next
+        })
+    };
+    let fine = pool::map(parts, fine).unwrap_or_else(|| (0..parts).map(fine).collect());
+    (last as usize).saturating_add(1) == len && fine.into_iter().all(|f| f)
 }
 
 /// An order by columns of an answer: which, from the largest where `true`, and whether it is a column of the model.

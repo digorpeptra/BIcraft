@@ -182,6 +182,9 @@ pub(crate) struct ServeOptions {
     /// `--read-only`: every workspace served read-only, every caller as a reader, nothing written
     /// under the root (read replicas of one folder).
     pub read_only: bool,
+    /// `--lang TAG`: the language of the words BIcraft writes in a report for a reader who gives none
+    /// (docs/server-mode.md, "The reader's language").
+    pub ui_language: Option<bicraft_engine::UiLanguage>,
     /// `--tls-client-crl FILE`, repeatable (PEM or DER, with `--tls-client-ca`): revocation
     /// lists a client certificate is checked against.
     pub tls_client_crls: Vec<PathBuf>,
@@ -218,6 +221,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
     let (mut max_command_secs, mut max_refresh_secs, mut workspace_quota) = (None, None, None);
     let (mut tls_cert, mut tls_key, mut tls_client_ca, mut metrics_tls) = (None, None, None, false);
     let mut read_only = false;
+    let mut ui_language = None;
     let mut tls_client_crls = Vec::new();
     let mut tls_require_client_cert = false;
     let mut tls_client_ocsp = bicraft_http::OcspMode::Off;
@@ -286,6 +290,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
             "--recovery-dir" => recovery_dir = Some(PathBuf::from(value(&mut it, a)?)),
             "--allow-autosave" => allow_autosave = true,
             "--read-only" => read_only = true,
+            "--lang" => ui_language = Some(crate::view_cmd::parse_lang(value(&mut it, a)?)?),
             "--rate-limit" => rate_limit = Some(rate(a, value(&mut it, a)?)?),
             "--auth-failure-limit" => auth_failure_limit = Some(rate(a, value(&mut it, a)?)?),
             "--viewer-logins-dir" => viewer_logins_dir = Some(PathBuf::from(value(&mut it, a)?)),
@@ -492,6 +497,7 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
         tls,
         tls_client_ca,
         read_only,
+        ui_language,
         tls_client_crls,
         tls_require_client_cert,
         tls_client_ocsp,
@@ -999,6 +1005,7 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     config.viewer = !o.no_viewer;
     let (html, ui_note) = o.ui.html(bicraft_view::webui::available())?;
     config.viewer_html = html;
+    config.ui_language = o.ui_language;
     config.faces = crate::view_cmd::faces(o.font_dirs);
     if let Some(n) = o.viewer_copies {
         config.viewer_copies = n;
@@ -1363,11 +1370,11 @@ fn drain_summary(r: &DrainReport) -> String {
 }
 
 /// The arguments of `serve token embed --secret-file F --workspace W --file PATH [--ttl SECS]
-/// [--role R]... [--user U] [--custom-data TEXT] [--allow-export pdf|data]...`: the secret's file
-/// and the token's contents.
+/// [--role R]... [--user U] [--custom-data TEXT] [--allow-export pdf|data]...
+/// [--lang TAG]`: the secret's file and the token's contents.
 fn embed_request(args: &[String]) -> Result<(PathBuf, bicraft_auth::embed::EmbedRequest), Failure> {
     let (mut secret, mut workspace, mut file, mut ttl, mut user) = (None, None, None, None, None);
-    let mut custom_data = None;
+    let (mut custom_data, mut lang) = (None, None);
     let mut roles = Vec::new();
     let mut exports = Vec::new();
     let mut it = args.iter();
@@ -1387,6 +1394,13 @@ fn embed_request(args: &[String]) -> Result<(PathBuf, bicraft_auth::embed::Embed
             "--role" => roles.push(value(&mut it, flag)?.to_string()),
             "--user" => user = Some(value(&mut it, flag)?.to_string()),
             "--custom-data" => custom_data = Some(value(&mut it, flag)?.to_string()),
+            "--lang" => {
+                lang = Some(
+                    crate::view_cmd::parse_lang(value(&mut it, flag)?)?
+                        .tag()
+                        .to_string(),
+                );
+            }
             "--allow-export" => exports.push(value(&mut it, flag)?),
             other => return Err(usage(format!("serve token embed: unexpected argument `{other}`"))),
         }
@@ -1401,6 +1415,7 @@ fn embed_request(args: &[String]) -> Result<(PathBuf, bicraft_auth::embed::Embed
         user,
         custom_data,
         exports,
+        lang,
         ttl_secs: ttl.unwrap_or(bicraft_auth::embed::DEFAULT_TTL_SECS),
     };
     let secret = secret
@@ -1716,6 +1731,14 @@ mod tests {
     }
 
     #[test]
+    fn the_language_of_the_reports_is_a_flag() {
+        let lang = |v: &str| parse(&args(&["--root", "r", "--lang", v])).map(|o| o.ui_language);
+        assert_eq!(lang("fr").unwrap().unwrap().tag(), "fr");
+        assert!(lang("no such tag").unwrap_err().1.contains("--lang"));
+        assert_eq!(parse(&args(&["--root", "r"])).unwrap().ui_language, None);
+    }
+
+    #[test]
     fn read_only_refuses_what_writes() {
         assert!(parse(&args(&["--root", "r", "--read-only"])).unwrap().read_only);
         assert!(!parse(&args(&["--root", "r"])).unwrap().read_only);
@@ -1964,6 +1987,13 @@ mod tests {
             "all",
         ];
         assert!(embed_request(&args(&all)).is_err(), "an unknown export");
+        let in_language = |tag: &str| {
+            let mut a = args(&all[..6]);
+            a.extend(args(&["--lang", tag]));
+            embed_request(&a).map(|(_, r)| r.lang)
+        };
+        assert_eq!(in_language("ja_jp").unwrap().as_deref(), Some("ja-JP"));
+        assert!(in_language("no such tag").is_err());
         for bad in [
             vec!["--secret-file", secret, "--file", "a.pbip"],
             vec![

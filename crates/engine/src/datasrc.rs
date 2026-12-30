@@ -204,6 +204,7 @@ pub(crate) fn source_options(
         clock_local_offset_minutes: Some(crate::clock::offset_at_serial_ms(now)),
         local_zone: crate::clock::local_clock().zone(),
         stored_text: false,
+        wider_text: false,
         // the privacy firewall, with the user's levels; the file's option to ignore them only
         // once the user confirmed it
         privacy: crate::source_settings::privacy_of(model, privacy, table),
@@ -213,6 +214,7 @@ pub(crate) fn source_options(
         requests: None,
         by_rows: false,
         later: false,
+        moments: false,
     }
 }
 

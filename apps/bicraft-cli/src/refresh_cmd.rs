@@ -131,5 +131,7 @@ pub(crate) fn say_how_far(session: &mut Session) {
         Writing::Loading(table) => eprintln!("loading {table}…"),
         Writing::Table(table, rows) => eprintln!("writing {table}, rows: {rows}…"),
         Writing::File => eprintln!("putting the file together…"),
+        // (a refresh draws nothing)
+        Writing::Drawing(..) => {}
     });
 }

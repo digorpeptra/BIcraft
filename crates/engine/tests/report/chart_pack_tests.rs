@@ -31,6 +31,52 @@ pub(crate) fn has_node() -> bool {
 // Golden layouts
 // ---------------------------------------------------------------------------------------------
 
+/// Three levels of departments with names of one to three words: [id, parent, label, headcount].
+fn org_departments() -> Value {
+    json!([
+        ["d", null, "Direction", 96],
+        ["s", "d", "Sales and marketing", 38],
+        ["o", "d", "Operations", 41],
+        ["f", "d", "Finance", 12],
+        ["s1", "s", "Stores of the north", 22],
+        ["s2", "s", "Online", 14],
+        ["o1", "o", "Workshops", 24],
+        ["o2", "o", "Logistics", 15],
+        ["f1", "f", "Payroll", 4],
+        ["f2", "f", "Accounting", 7]
+    ])
+}
+
+/// An organization chart keeps its names whole where it can: it grows across by itself when more of
+/// them are whole that way, and a direction the report sets wins.
+#[test]
+fn an_org_chart_chooses_the_way_its_names_are_whole() {
+    let out = |options: Value, w: f64, h: f64| {
+        let input = json!({"rows": org_departments(), "options": options});
+        let o = chart_pack::layout("org", &input, w, h).json();
+        let prims = o["prims"].as_array().unwrap();
+        let hits = o["hits"].as_array().unwrap();
+        let x = |id: &str| {
+            let h = hits.iter().find(|h| h["id"] == id).unwrap();
+            prims[h["prim"].as_u64().unwrap() as usize]["x"].as_f64().unwrap()
+        };
+        let cut = prims
+            .iter()
+            .filter(|p| p["text"].as_str().is_some_and(|t| t.contains('…')))
+            .count();
+        // across, the children stand right of their parent, all at one place
+        (x("s") == x("o") && x("s") > x("d"), cut)
+    };
+    assert_eq!(out(json!({}), 460.0, 320.0), (true, 0));
+    let (across, cut) = out(json!({"treeDirection": "down"}), 460.0, 320.0);
+    assert!(!across && cut > 0);
+    let (across, cut) = out(json!({"leftToRight": false}), 460.0, 320.0);
+    assert!(!across && cut > 0, "the switch of an earlier build holds");
+    assert_eq!(out(json!({}), 1300.0, 360.0), (false, 0));
+    // on two lines where the box is high enough
+    assert_eq!(out(json!({"treeDirection": "down"}), 760.0, 360.0), (false, 0));
+}
+
 fn org_rows() -> Value {
     json!([
         ["ceo", null, "Ada Lovelace", 120],
@@ -187,6 +233,9 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     all.extend(legend_cases());
     let placed = placed_legend_cases(&all);
     all.extend(placed);
+    all.extend(crate::story_tests::line_cases());
+    all.extend(crate::events_tests::cases());
+    all.extend(crate::story_tests::pack_cases());
     all
 }
 
@@ -943,6 +992,22 @@ fn base_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             240.0,
         ),
         ("org_basic", "org", json!({"rows": org_rows()}), 640.0, 320.0),
+        // names too long for the boxes of a tree that grows down: it grows across by itself, or
+        // writes them on two lines
+        (
+            "org_auto_across",
+            "org",
+            json!({"rows": org_departments()}),
+            460.0,
+            320.0,
+        ),
+        (
+            "org_two_lines",
+            "org",
+            json!({"rows": org_departments(), "options": {"treeDirection": "down"}}),
+            760.0,
+            360.0,
+        ),
         ("org_compact", "org", json!({"rows": uneven}), 420.0, 260.0),
         (
             "org_slots",
@@ -1203,6 +1268,36 @@ fn base_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             json!({"rows": [["A", "x", 0], ["B", "x", null]]}),
             300.0,
             200.0,
+        ),
+        // the year as stripes (G1218), and a year alone on several rows (G1219)
+        (
+            "calendar_stripes",
+            "calendar",
+            json!({"rows": year, "names": ["Date", "Visits"], "options": {"stripes": true, "legendTitleShow": true},
+                   "theme": {"colors": ["#8BBAFF", "#FFBD59"], "background": "#1F2430"}}),
+            480.0,
+            320.0,
+        ),
+        (
+            "calendar_stripes_two_years_fr",
+            "calendar",
+            json!({"rows": two, "lang": "fr", "options": {"stripes": true, "fiscalStart": 7, "legendPosition": "Right", "stylePreset": "minimal"}}),
+            480.0,
+            320.0,
+        ),
+        (
+            "calendar_rows",
+            "calendar",
+            json!({"rows": year, "theme": {"colors": ["#315DB5", "#B45309"]}}),
+            450.0,
+            255.0,
+        ),
+        (
+            "calendar_rows_minimal",
+            "calendar",
+            json!({"rows": year, "options": {"stylePreset": "minimal"}, "theme": {"colors": ["#315DB5", "#B45309"]}}),
+            180.0,
+            400.0,
         ),
         ("calendar_year", "calendar", json!({"rows": year}), 900.0, 200.0),
         (
@@ -2291,7 +2386,8 @@ fn the_text_cards_reach_every_visual() {
     let all = cases()
         .into_iter()
         .chain(crate::waterfall_gauge_tests::cases())
-        .chain(crate::table_pack_tests::cases());
+        .chain(crate::table_pack_tests::cases())
+        .chain(crate::map_tests::text_cases());
     for (name, kind, input, w, h) in all.filter(|c| c.0.starts_with("text_")) {
         let mut plain = input.clone();
         plain.as_object_mut().unwrap().remove("text");
@@ -3070,7 +3166,10 @@ fn sankey_label_errors(out: &Value, w: f64, h: f64, who: &str, strict: bool) -> 
         .collect();
     let is_label = |s: &str| {
         names.iter().any(|l| {
+            // (a long name is on two lines)
             l == s
+                || l.starts_with(&format!("{s} "))
+                || l.ends_with(&format!(" {s}"))
                 || s.strip_suffix('…')
                     .is_some_and(|p| !p.is_empty() && l.starts_with(p))
         })
@@ -3111,13 +3210,22 @@ fn sankey_label_errors(out: &Value, w: f64, h: f64, who: &str, strict: bool) -> 
                 "{who}: the label `{s}` ({r:?}) is outside 0..{w} × 0..{h}"
             ));
         }
-        let halo = i
-            .checked_sub(1)
-            .and_then(|j| prims.get(j))
+        // the ground before the name's first line: of the words' own width (G1216), which is some
+        // nine tenths of the safe one, from the side the text starts at
+        let near = 0.8 * wd;
+        let (from, to) = if p["anchor"] == "end" {
+            (r.2 - near, r.2)
+        } else {
+            (r.0, r.0 + near)
+        };
+        let halo = prims[..i]
+            .iter()
+            .rev()
+            .find(|q| q["t"] != "text")
             .filter(|q| q["t"] == "rect")
             .is_some_and(|q| {
-                f(q, "x") <= r.0 + 0.011
-                    && f(q, "x") + f(q, "w") >= r.2 - 0.011
+                f(q, "x") <= from + 0.011
+                    && f(q, "x") + f(q, "w") >= to - 0.011
                     && f(q, "y") <= r.1 + 0.011
                     && f(q, "y") + f(q, "h") >= r.3 - 0.011
             });
@@ -3320,9 +3428,9 @@ fn the_packaged_visuals_run_under_node() {
         "org": {
             "landing": "BIcraft Org Chart|Add fields to Id and Parent id to draw this visual.",
             "missing": "Ajoutez des champs dans Id du parent pour dessiner ce visuel.",
-            "rects": 5, "targets": 4, "role": "listbox", "label": "Label: B, Id: b, Parent: a, Value: 2",
+            "rects": 4, "targets": 4, "role": "listbox", "label": "Label: B, Id: b, Parent: a, Value: 2",
             "tip": ["show", 4], "selected": ["b|a|B"], "dimmed": 3, "menu": "b|a|B",
-            "toggle": ["button", "true", "Collapse A"], "persisted": "[\"a\"]", "after_toggle": 2,
+            "toggle": ["button", "true", "Collapse A"], "persisted": "[\"a\"]", "after_toggle": 1,
             "contrast": "#FFFF00", "cards": ["nodes", "tree", "links", "labels", "outline", "style"],
             "images": [["data:image/png;base64,iVBORw0KGgo=", "circle(50%)", "true"]], "avatars": 3,
             // a tree larger than the visual: two labelled bars, no button at the start
@@ -3339,7 +3447,7 @@ fn the_packaged_visuals_run_under_node() {
         "venn": {
             "landing": "BIcraft Venn|Add fields to Item and Set to draw this visual.",
             "missing": "Ajoutez des champs dans Ensemble pour dessiner ce visuel.",
-            "rects": 3, "targets": 5, "role": "listbox", "label": "Set: Q, Items: 2",
+            "rects": 0, "targets": 5, "role": "listbox", "label": "Set: Q, Items: 2",
             "tip": ["show", 2], "selected": ["2|Q", "3|Q"], "dimmed": 4, "menu": "2|Q",
             "region": "Region: P ∩ Q, Items: 1",
             "contrast": "#FFFF00", "cards": ["sets", "labels", "legend", "outline", "style"]
@@ -3347,7 +3455,7 @@ fn the_packaged_visuals_run_under_node() {
         "mekko": {
             "landing": "BIcraft Marimekko|Add fields to Category and Value to draw this visual.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
-            "rects": 6, "targets": 3, "role": "listbox", "label": "Region: N, Kind: y, Amount: 3.0, Share of the category: 75.0%",
+            "rects": 5, "targets": 3, "role": "listbox", "label": "Region: N, Kind: y, Amount: 3.0, Share of the category: 75.0%",
             "tooltips": "Region: N, Kind: y, Amount: 3.0, Share of the category: 75.0%, Units: 42",
             "tip": ["show", 4], "selected": ["N|y"], "dimmed": 2, "menu": "N|y",
             "contrast": "#FFFF00", "cards": ["colors", "labels", "legend", "columns", "valueAxis", "categoryAxis", "plotArea", "outline", "style"]
@@ -3355,14 +3463,14 @@ fn the_packaged_visuals_run_under_node() {
         "calendar": {
             "landing": "BIcraft Calendar Heatmap|Add fields to Date and Value to draw this visual.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
-            "rects": 372, "targets": 2, "role": "listbox", "label": "Day: 2024-01-03, Count: 9",
+            "rects": 371, "targets": 2, "role": "listbox", "label": "Day: 2024-01-03, Count: 9",
             "tip": ["show", 2], "selected": ["2024-01-03"], "dimmed": 1, "menu": "2024-01-03",
             "contrast": "#FFFF00", "cards": ["colors", "legend", "range", "labels", "categoryAxis", "style"]
         },
         "sankey": {
             "landing": "BIcraft Sankey|Add fields to Source, Destination and Weight to draw this visual.",
             "missing": "Ajoutez des champs dans Destination et Poids pour dessiner ce visuel.",
-            "rects": 4, "targets": 6, "role": "listbox", "label": "Node: b, Incoming: 1, Outgoing: 3",
+            "rects": 3, "targets": 6, "role": "listbox", "label": "Node: b, Incoming: 1, Outgoing: 3",
             "tip": ["show", 3], "selected": ["a|b", "b|c"], "dimmed": 3, "menu": "a|b",
             "link": ["From: a, To: b, Flow: 1", 34], "link_selected": ["a|b"],
             "swatches": [["a", "sourceFill", "a|b"], ["b", "destinationFill", "a|b"], ["c", "destinationFill", "a|c"]],
@@ -3387,7 +3495,7 @@ fn the_packaged_visuals_run_under_node() {
             "tooltips": "Day: 2024-01-02, Sales: 7, Units: 42",
             "tip": ["show", 2], "selected": ["2024-01-02"], "dimmed": 2, "menu": "2024-01-02",
             "lines": 1, "contrast": "#FFFF00",
-            "cards": ["lines", "seriesColors", "area", "band", "threshold", "threshold2", "threshold3", "rule", "rule2", "rule3", "forecast", "labels", "axes", "legend", "valueAxis", "categoryAxis", "plotArea", "style"]
+            "cards": ["lines", "seriesColors", "notes", "events", "area", "band", "threshold", "threshold2", "threshold3", "rule", "rule2", "rule3", "forecast", "labels", "axes", "legend", "valueAxis", "categoryAxis", "plotArea", "style"]
         }
     });
     let mut errors = Vec::new();
@@ -3430,6 +3538,19 @@ fn the_packaged_visuals_run_under_node() {
         if got[k]["pane_size"] != json!(size) {
             errors.push(format!("{k}: the pane shows {} for {size}", got[k]["pane_size"]));
         }
+    }
+    let event = &got["linearea"]["event"];
+    let open = json!(["open", "https://example.com/fair"]);
+    if !event[0]
+        .as_str()
+        .is_some_and(|l| l.contains("Fair") && l.contains("2024-01-02"))
+        || event[1]
+            .as_array()
+            .map(|l| l.iter().filter(|x| **x == open).count())
+            != Some(2)
+        || event[2] != 0
+    {
+        errors.push(format!("linearea: a mark of events: {event}"));
     }
     assert!(errors.is_empty(), "{}\nall: {got}", errors.join("\n"));
 }
@@ -3597,6 +3718,13 @@ Object.keys(CASES).forEach(function (kind) {
   }
   if (kind === "linearea") {
     r.lines = svg.all("polyline").length;
+    // a mark of events: said by the tooltip and the keyboard, its link opened, nothing selected
+    var gEl = new El("div"); var gh = makeHost("en-US"); gh.cats = c.cats; gh.launchUrl = function (u) { gh.log.push(["open", u]); };
+    var gv = PLUGINS[kind].create({ element: gEl, host: gh });
+    gv.update({ dataViews: [dataView(c.cats, c.vals.concat([col("What", "events", ["Fair\t2024-01-02\t\t\t\thttps://example.com/fair", null, null], "")]))], viewport: { width: 600, height: 300 } });
+    var mark = gEl.all("polygon").filter(function (e) { return e.attrs.tabindex === "0"; })[0];
+    fire(mark, "mousemove"); fire(mark, "click"); fire(mark, "keydown", { key: "Enter" });
+    r.event = [mark.attrs["aria-label"], gh.log, gh.sel.length];
   }
   if (kind === "org") {
     var btn = svg.all("circle").filter(function (e) { return e.attrs.role === "button"; })[0];
@@ -3842,7 +3970,15 @@ fn rendered(s: &mut Session) -> Value {
 /// there, and the renderer shows them after a point's own tooltip lines; the others have none.
 #[test]
 fn the_tooltips_well_adds_its_fields_to_the_tooltips() {
-    let with_well = ["mekko", "scatter", "linearea", "waterfall", "gauge", "card"];
+    let with_well = [
+        "mekko",
+        "scatter",
+        "linearea",
+        "waterfall",
+        "gauge",
+        "card",
+        "map",
+    ];
     for d in VISUALS {
         let caps = bicraft_engine::chart_pack::capabilities(d);
         let has = caps["dataRoles"]
@@ -3950,6 +4086,10 @@ fn the_snapshot_carries_a_card_for_every_format_property() {
                     assert!(r.is_none(), "{kind} {}.{} is kept by clicks", o.name, p.name);
                     continue;
                 }
+                if (*kind, p.name) == ("org", "leftToRight") {
+                    assert!(r.is_none(), "the Tree direction row says it (G1214)");
+                    continue;
+                }
                 let r = r.unwrap_or_else(|| panic!("{kind}: no row for {}.{}: {cards}", o.name, p.name));
                 assert!(r["control"].is_string(), "{kind}: {r}");
                 assert!(!r["en"].as_str().unwrap().is_empty(), "{kind}: {r}");
@@ -4029,6 +4169,39 @@ fn the_visuals_install_and_the_renderer_draws_them_with_their_data() {
         assert_eq!(v["status"], "drawn", "pdf {kind}: {v}");
     }
     assert!(std::fs::metadata(&pdf).unwrap().len() > 1000);
+}
+
+/// A color given as a bare text (`"#D9820B"`, not `{"color": …}`) is a color on a color property of
+/// BIcraft's visuals and their container; a text that is no color is refused, and a text property
+/// keeps its text.
+#[test]
+fn a_bare_color_is_a_color() {
+    let mut s = session();
+    let added = add_all(&mut s);
+    let p = page(&s);
+    let org = added[0].0.clone();
+    let set = |s: &mut Session, object: &str, property: &str, value: &str| {
+        s.execute(
+            "visual.format",
+            &json!({"page": p, "visual": org,
+                "objects": [{"object": object, "property": property, "value": value}]}),
+        )
+    };
+    set(&mut s, "nodes", "fill", "#D9820B").unwrap();
+    assert_eq!(snap_visual(&s, &org)["chart_pack"]["options"]["color"], "#D9820B");
+    set(&mut s, "background", "color", "#D9820B").unwrap();
+    let bare = snap_visual(&s, &org);
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": org, "background": {"color": "#D9820B"}}),
+    );
+    assert_eq!(snap_visual(&s, &org), bare);
+    let refused = set(&mut s, "nodes", "fill", "orange").unwrap_err().to_string();
+    assert!(
+        refused.contains("nodes.fill") && refused.contains("#RRGGBB"),
+        "{refused}"
+    );
 }
 
 #[test]

@@ -273,7 +273,8 @@ pub enum HitAction {
     /// `slRelativePopup`, `slTextPopup`).
     Popup(Value),
     /// No click action of its own; a right click opens a menu about it: `{"kind": "matrix_row",
-    /// "page", "visual", "path": [values], "open": bool|null}` (a matrix row header).
+    /// "page", "visual", "path": [values], "open": bool|null}` (a matrix row header); `"kind":
+    /// "event", "link": string}`: a mark of events over a line chart and the web address it opens.
     Menu(Value),
 }
 
@@ -445,6 +446,9 @@ impl Hit {
             HitAction::Send { action, ctrl } => (action.clone(), *ctrl),
             HitAction::None if !self.tip.is_empty() => (Value::Null, false),
             HitAction::Popup(_) => (Value::Null, false),
+            HitAction::Menu(m) if m.get("kind").and_then(Value::as_str) == Some("event") => {
+                (Value::Null, false)
+            }
             HitAction::Menu(m) if m.get("kind").and_then(Value::as_str) == Some("scroll_view") => {
                 return Some(json!({"shape": self.shape_json(), "scroll": m}));
             }
@@ -821,6 +825,12 @@ impl ScrollView {
 /// column shown, beside its first row under the visual's name).
 pub fn across_key(visual: &str) -> String {
     format!("{visual}\u{1f}across")
+}
+
+/// The keys of a map's view in `RenderOptions::scroll`: its centre across and down
+/// ([`crate::chart_pack::map::UNIT`]) and the world's side in pixels, whole numbers.
+pub fn map_keys(visual: &str) -> [String; 3] {
+    ["x", "y", "side"].map(|part| format!("{visual}\u{1f}map-{part}"))
 }
 
 /// The key of a chart legend's scroll position in `RenderOptions::scroll` (the first entry shown),

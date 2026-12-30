@@ -553,7 +553,10 @@ pub(crate) fn older(s: &Session) -> Vec<Older> {
         // a PBIX: its rows stay those of the parameters it was refreshed with
         let saved =
             crate::history::saved_model(s).filter(|_| matches!(s.source, Some(Source::Package { .. })));
-        let names = saved.map_or_else(Vec::new, |h| asked_otherwise(h.get(), model));
+        let mut names = saved.map_or_else(Vec::new, |h| asked_otherwise(h.get(), model));
+        if !names.is_empty() && crate::history::back_to_a_saved_model(s) {
+            names.clear();
+        }
         return model
             .tables
             .iter()

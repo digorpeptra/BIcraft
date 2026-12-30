@@ -7,11 +7,51 @@
 "use strict";
 
 import { word } from "./strings";
-import { Look, clipTo, estW, r2, textW } from "./style";
+import { Ink, inked } from "./contrast";
+import { shift } from "./direction";
+import { Look, clipTo, dot, estW, lineWidth, minimal, r2, swatch, textW } from "./style";
 
 const SVG = "http://www.w3.org/2000/svg";
-/** From an entry's swatch to its name. */
-export const SWATCH = 14;
+/** From an entry's swatch to its name, and from a line's. */
+const SWATCH = 14;
+const STROKE = 20;
+
+/** The shape of a legend's swatch, its mark's: a bar, a disc, a line, a line with a point on it. */
+export type Key = "bar" | "disc" | "line" | "dotted";
+
+/** The shape of the mark that ink `kind` tells apart in high contrast. */
+export function keyOf(kind: Ink["kind"]): Key {
+    return kind === "dash" ? "dotted" : kind === "shape" || kind === "hollow" ? "disc" : "bar";
+}
+
+/** From a swatch's left to the name. */
+export function reach(key: Key): number {
+    return key === "line" || key === "dotted" ? STROKE : SWATCH;
+}
+
+/** Draws the swatch from `x`, its middle at `cy`; `ink` and `n` tell it from the others in high contrast ("": nothing does). */
+export function pushKey(out: any[], k: Look, key: Key, x: number, cy: number, color: string, ink: Ink["kind"] | "", n: number): void {
+    const mark = (p: any) => out.push(ink === "" ? p : inked(p, ink, n));
+    if (key === "bar") {
+        mark(swatch(k, x, cy - 5, 10, color));
+    } else if (key === "disc") {
+        mark({ t: "circle", cx: r2(x + 5), cy: r2(cy), r: 5, fill: color, opacity: 1 });
+    } else {
+        mark({ t: "path", points: [[r2(x), r2(cy)], [r2(x + STROKE - 4), r2(cy)]], stroke: color, width: r2(lineWidth(k)) });
+        if (key === "dotted" && !minimal(k)) {
+            out.push(dot(k, x + (STROKE - 4) / 2, cy, 3.5, color, 1));
+        }
+    }
+}
+
+/** Moves a legend's row, drawn from primitive `from` on and ending at `end`, along its side: where the look says, up to `right`. */
+export function settleRow(out: any[], from: number, end: number, right: number, k: Look): void {
+    const dx = (right - end) * (k.align || 0);
+    if (dx > 0) {
+        shift(out, from, dx);
+    }
+}
+
 /** The scroll bar's thickness, and the shortest strip one is laid on. */
 const BAR = 4;
 const BAR_LEAST = 24;
@@ -21,7 +61,7 @@ const TIP_CHARS = 200;
 /** The furthest entry a layout's input may ask for. */
 const MAX_FIRST = 1000000;
 
-/** Where a legend's row is: from `x0` to `right`, `top` and `height` its band (where the wheel scrolls it), its scroll bar from `bar` down; `gap` between two entries, `size` its text's. */
+/** Where a legend's row is: from `x0` to `right`, `top` and `height` its band (where the wheel scrolls it), its scroll bar from `bar` down; `gap` between two entries, `size` its text's, `key` from an entry's swatch to its name. */
 export interface Place {
     x0: number;
     right: number;
@@ -30,6 +70,7 @@ export interface Place {
     bar: number;
     gap: number;
     size: number;
+    key: number;
 }
 
 /** A legend whose entries overflow its row: what the reader scrolls, and the entries out of view. */
@@ -57,8 +98,8 @@ export interface LegendView {
 /** An entry a row draws: its index, its swatch's left and its name as it fits. */
 export interface Entry { i: number; x: number; name: string; }
 
-/** What a row draws: the entries, the "+7" and its left, and the view of a row that overflows. */
-export interface Row { entries: Entry[]; mark: { x: number; name: string } | null; view: LegendView | null; }
+/** What a row draws: the entries, the "+7" and its left, the view of a row that overflows, and where its last entry ends. */
+export interface Row { entries: Entry[]; mark: { x: number; name: string } | null; view: LegendView | null; end: number; }
 
 function clip(s: string, n: number): string {
     const a = Array.from(s);
@@ -94,7 +135,7 @@ export function legendFirst(v: any): number {
 export function legendRowOf(names: string[], short: (s: string) => string, at: Place, want: number, ink: string): Row {
     const n = names.length;
     let labels = names.map(short);
-    const wide = (s: string) => SWATCH + estW(s, at.size);
+    const wide = (s: string) => at.key + estW(s, at.size);
     // the entries from `from` that fit before `end`
     const fitted = (from: number, end: number): Entry[] => {
         let x = at.x0;
@@ -110,18 +151,19 @@ export function legendRowOf(names: string[], short: (s: string) => string, at: P
     };
     const all = fitted(0, at.right);
     if (all.length === n) {
-        return { entries: all, mark: null, view: null };
+        const tail = all[n - 1];
+        return { entries: all, mark: null, view: null, end: tail ? tail.x + wide(tail.name) : at.x0 };
     }
     const end = at.right - estW("+" + n, at.size) - at.gap;
     const cut = (to: number): boolean => {
-        labels = labels.map((s) => fit(s, at.size, to - at.x0 - SWATCH));
+        labels = labels.map((s) => fit(s, at.size, to - at.x0 - at.key));
         // a series without a name keeps its swatch
         return labels.every((s, i) => s !== "" || names[i] === "");
     };
     if (n === 1 || !cut(end)) {
         // one entry, or no room for one and the mark: the first, cut
         labels = names.slice(0, 1).map(short);
-        return { entries: cut(at.right) ? fitted(0, at.right) : [], mark: null, view: null };
+        return { entries: cut(at.right) ? fitted(0, at.right) : [], mark: null, view: null, end: at.right };
     }
     let last = n;
     let x = at.x0;
@@ -157,7 +199,7 @@ export function legendRowOf(names: string[], short: (s: string) => string, at: P
         rest: names.slice(0, first).concat(names.slice(first + shown)).slice(0, TIP).map((s) => clip(s, TIP_CHARS)),
         reversed: false,
     };
-    return { entries, mark: { x: mx, name: mark }, view };
+    return { entries, mark: { x: mx, name: mark }, view, end: at.right };
 }
 
 /** The legend on the other side of a visual `w` pixels wide. */

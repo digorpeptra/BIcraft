@@ -146,8 +146,8 @@ fn visual_export_writes_bicraft_visuals() {
     let all = dir.join("all");
     let (code, v) = exit_code(&["visual", "export", "--all", "--out", all.to_str().unwrap()]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!(v["count"], 17);
-    assert_eq!(std::fs::read_dir(&all).unwrap().count(), 17);
+    assert_eq!(v["count"], 18);
+    assert_eq!(std::fs::read_dir(&all).unwrap().count(), 18);
     // an unknown visual: exit 1; usage errors: exit 2
     assert_eq!(
         exit_code(&["visual", "export", "nope", "--out", all.to_str().unwrap()]).0,

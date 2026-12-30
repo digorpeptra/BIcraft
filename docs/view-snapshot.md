@@ -171,7 +171,7 @@ reads as doubles: `[row, column, "digits"]` each, `null` for the row of `data.to
   PBIT); `unsupported` = a measure or visual BIcraft cannot evaluate yet. `error` = the question
   failed; `pending` = not read yet, as is `data: null` on a visual with fields. Whatever draws the
   snapshot shows no value then, and says why from `data.cause` (absent where only `reason` tells):
-  `reading`, `paused`, `no_data`, `memory`, `time`, `cancelled`, `roles`, `field`, `source`,
+  `reading`, `paused`, `no_data`, `memory`, `memory_machine` (the limit follows the machine), `time`, `cancelled`, `roles`, `field`, `source`,
   `unsupported` or `fault`, worded by `ui.strings.cause_<code>` (`crates/engine/src/preview_no_values.rs`,
   `crates/render/src/without.rs`).
 - `data_state` (every visual): `{"state": "ok | no_rows | blank_values | partial_blank |
@@ -740,6 +740,9 @@ carries `bicraft_visual: {kind, options, text?, cards, rules?}`: `cards` in the 
 "[Measure]"}`), which the app's Format tab draws as the chart pack's. **Producer**:
 `crates/engine/src/bvis.rs` (`snapshot_fields`).
 
+Any of BIcraft's visuals carries `earlier_look: true` when the report holds a version of it before 2.0.0.0, whose
+look the renderer then keeps (docs/formats/visual-look.md, "Reports saved with an earlier version").
+
 **BIcraft visuals and maps** (2026-11-24, docs/gaps.md G29; maps since 2026-12-23, G92). The page does
 not draw BIcraft's own visuals nor the maps (`map`, `filledMap`, `shapeMap`, `azureMap`)
 itself: the publisher of `bicraft-cli view` adds to each one whose `data.status` is `ok` (at most 64
@@ -897,6 +900,7 @@ session's UI language, so the viewer and the PNG renderer only draw it.
                        "search": "Rechercher", "other": "Autre", "increase": "Augmenter", "decrease": "Diminuer", "goal": "Objectif",
                        "empty_visual": "Ajoutez des champs pour afficher des données dans ce visuel", "no_filters_applied": "Aucun filtre actif", "negatives_not_drawn": "Valeurs négatives non dessinées", "first_rows_only": "Premières lignes seulement",
                        "year": "Année", "quarter": "Trimestre", "month": "Mois", "day": "Jour", "today": "Aujourd'hui",
+                       "sort": "Trier", "filter": "Filtrer", "relative_last": "Dernier", "period_months": "Mois", "this_months": "Mois", "…": "a slicer's other words and periods",
                        "aggregations": { "sum": "Somme de {0}", "avg": "Moyenne de {0}", "min": "Min de {0}",
                                          "max": "Max de {0}", "countnonnull": "Nombre de {0}", "count": "Nombre de {0}",
                                          "median": "Médiane de {0}", "standarddeviation": "Écart type de {0}",
@@ -928,6 +932,8 @@ session's UI language, so the viewer and the PNG renderer only draw it.
 - `year`/`quarter`/`month`/`day` are for consumers that name date parts themselves. The levels of
   Desktop's own date hierarchies are model names (Desktop creates the auto date table's columns in
   its language at the time), so `label` keeps them as written.
+- `ui.numbers` is `"report"` in the snapshot of a server's reader: the report's culture, not the language, writes the
+  numbers and dates of BIcraft's own visuals too ([server-mode.md](server-mode.md#the-readers-language-2026-12-30)).
 - The strings are our own short wording per language. The texts Desktop also draws on a visual
   were **checked against Power BI Desktop 2.158.1304.0 (Store), French UI** on PBIX files written
   by BIcraft: the auto titles ("Somme de Amount par Region et
@@ -956,7 +962,7 @@ session's UI language, so the viewer and the PNG renderer only draw it.
 
 **Producer**: `crates/engine/src/ui_lang.rs`. **Viewer**: the visual's text (`auto_title`,
 field `label`, and/blank/total/all/multiple selections/search) comes from the snapshot; its own
-chrome (buttons, badges) still follows the browser language. Exception: the header's "Open in Power BI Desktop" button
+chrome (buttons, badges) follows the language the server opened the page in, else the browser's. Exception: the header's "Open in Power BI Desktop" button
 is labelled with `ui.strings.open_in_desktop` (all eight languages).
 
 ### Visuals read from right to left (2026-12-24)

@@ -66,6 +66,7 @@ pub const BICRAFT_VISUAL_ICONS: &[&str] = &[
     "bicraftCard",
     "bicraftListSlicer",
     "bicraftMatrix",
+    "bicraftMap",
 ];
 
 /// The drawing of BIcraft's visual named `name` (its `pbiviz.json` name, ignoring case), `None`
@@ -92,7 +93,8 @@ pub fn bicraft_visual_icon(name: &str) -> Option<Vec<Mark>> {
         "bicraftGaugeKpi" => gauge(),
         "bicraftCard" => card(),
         "bicraftListSlicer" => list_slicer(),
-        _ => matrix(),
+        "bicraftMatrix" => matrix(),
+        _ => map(),
     })
 }
 
@@ -297,6 +299,30 @@ fn s_curve(a: Pt, b: Pt, n: usize) -> Vec<Pt> {
             )
         })
         .collect()
+}
+
+/// Map: a globe's outline with its meridian and two parallels, and a bubble on it.
+fn map() -> Vec<Mark> {
+    let centre = (11.0, 13.0);
+    let mut meridian = s_curve((11.0, 4.5), (15.0, 13.0), 8);
+    meridian.extend(s_curve((15.0, 13.0), (11.0, 21.5), 8));
+    vec![
+        Mark::Circle {
+            center: centre,
+            radius: 8.5,
+            fill: None,
+            stroke: Some(Tone::Ink(0.7)),
+        },
+        line(&meridian, 1.0, INK_AXIS),
+        line(&[(3.6, 9.5), (18.4, 9.5)], 1.0, INK_AXIS),
+        line(&[(3.6, 16.5), (18.4, 16.5)], 1.0, INK_AXIS),
+        Mark::Circle {
+            center: (17.0, 7.5),
+            radius: 4.0,
+            fill: Some(ACC),
+            stroke: None,
+        },
+    ]
 }
 
 /// Sankey: two sources and two destinations joined by crossing flows.

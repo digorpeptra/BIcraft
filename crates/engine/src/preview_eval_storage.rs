@@ -96,7 +96,8 @@ use super::trace;
 use super::tuples::{Held, Tuples};
 use super::{
     Agg, ColId, Combos, Dir, Engine, Env, FCtx, FKind, Fail, Filter, MAX_FILTER_HOPS, MeasureDef, NONE,
-    RelOverride, Scope, Tab, TabId, V, agg_function, as_num, currency, deviation, internal, whole,
+    RelOverride, Scale, Scope, Tab, TabId, V, agg_function, as_num, currency, deviation, held_codes,
+    internal, whole,
 };
 
 /// Values of a column per row that make ranking only the values the rows hold worth it
@@ -581,6 +582,15 @@ fn coarsen(acc: &Acc, map: &[usize], coarse_n: usize) -> Option<Acc> {
         Acc::Cur(v) => Acc::Cur(sums(v)),
         Acc::Int(v) => Acc::Int(sums(v)),
         Acc::Real(grid, v) => Acc::Real(*grid, sums(v)),
+        Acc::Moments(grid, v) => {
+            let mut all = vec![scan::Moments::default(); coarse_n];
+            for (g, m) in map.iter().zip(v) {
+                if let Some(a) = all.get_mut(*g) {
+                    a.merge(m);
+                }
+            }
+            Acc::Moments(*grid, all)
+        }
         Acc::Ranks {
             min,
             max,
@@ -708,7 +718,7 @@ impl Lut {
         self.ids.is_some() || self.fp != 0
     }
 
-    /// Whether its codes are numbers made for the rows, which no column's codes tell.
+    /// Whether its codes are numbers made for the rows, which no column's codes tell: they are not read through a column.
     pub(super) fn has_ids(&self) -> bool {
         self.ids.is_some()
     }
@@ -845,6 +855,9 @@ enum Acc {
     Int(scan::Sums),
     /// Exact sums of real numbers, as multiples of the last bit of their column's values, and their counts.
     Real(scan::Grid, scan::Sums),
+    /// How many numbers each group has, their exact sum and that of their squares, in the
+    /// units of their column's grid.
+    Moments(Scale, Vec<scan::Moments>),
     /// The rows of each code, and what the aggregations read from them gave.
     Hist(scan::Histogram, Found),
     /// The same as lists of the codes met, where groups and codes are too many for a histogram, or
@@ -1188,6 +1201,7 @@ impl VecPlan {
             Acc::Rows(v) => Some(at(v)),
             Acc::Blanks(b) => Some(at(&b.nonblank)),
             Acc::Cur(sums) | Acc::Int(sums) | Acc::Real(_, sums) => Some(sums.get(g).1),
+            Acc::Moments(_, v) => Some(v.get(g).map_or(0, scan::Moments::count)),
             _ => None,
         }
     }
@@ -1591,6 +1605,15 @@ impl Store {
     /// lookup tables and the rest go last. Returns the bytes left.
     pub(in crate::preview) fn shrink_to(&mut self, most: usize) -> usize {
         if self.approx_bytes() > most {
+            self.shrink_to_in_place(most);
+            self.res.set(self.approx_bytes().saturating_sub(self.lent));
+        }
+        self.approx_bytes()
+    }
+
+    /// [`Store::shrink_to`], its reservation left as it is but where everything goes.
+    fn shrink_to_in_place(&mut self, most: usize) {
+        if self.approx_bytes() > most {
             let rest = |s: &Store| s.approx_bytes().saturating_sub(s.bytes);
             if rest(self) > most / 2 {
                 self.tables.clear();
@@ -1604,9 +1627,7 @@ impl Store {
             if self.approx_bytes() > most {
                 self.drop_caches();
             }
-            self.res.set(self.approx_bytes().saturating_sub(self.lent));
         }
-        self.approx_bytes()
     }
 
     /// The store a new evaluation starts from: the kept one when it is for the same model and
@@ -1661,6 +1682,21 @@ impl Store {
         self.condition_bytes = 0;
         let left = self.approx_bytes().saturating_sub(self.lent);
         self.res.set(left.min(self.res.bytes()));
+    }
+
+    /// Frees about `want` bytes of its reservation: the largest results first, those that took as long to compute as small
+    /// ones for more room, and a quarter of what it holds at least, so that many small wants do not each go through them all.
+    /// All goes where that is not enough, or where another state counts a part of it. Returns the bytes released.
+    pub(in crate::preview) fn give_way(&mut self, want: usize) -> usize {
+        let held = self.res.bytes();
+        let less = want.max(held / 4);
+        if self.lent > 0 || less > held / 2 {
+            return self.drop_caches();
+        }
+        // (what the evaluation that runs added is held by reservations of its own: it is never counted twice here)
+        self.shrink_to_in_place(held.saturating_sub(less));
+        self.res.shrink_to(self.approx_bytes());
+        held.saturating_sub(self.res.bytes())
     }
 
     /// Drops the cached results (what `dax.clear_cache` drops), for memory: they are computed
@@ -3887,7 +3923,7 @@ impl Engine<'_, '_> {
         }
         let mut sorted = fps.clone();
         sorted.sort_unstable();
-        // (one scan for the median, the percentiles and the deviations: the rows of each value)
+        // (one scan for the median and the percentiles, the rows of each value, and one for the deviations)
         let asked = agg;
         let alone = std::mem::take(&mut self.each_alone);
         let mut agg = if keys.is_empty() { agg } else { agg.state() };
@@ -3900,14 +3936,17 @@ impl Engine<'_, '_> {
             wanted: self.wanted_fps(keys),
             terms: Vec::new(),
         };
-        // (a deviation alone, where that scan would list the values)
-        if self.group_a_cell && asked.is_deviation() && !self.store_mut()?.entries.contains_key(&key) {
-            let groups = keys
-                .iter()
-                .fold(1usize, |g, (_, l)| g.saturating_mul(l.card.max(1)));
-            if self.lists_values(groups, d, n) && (d.kinds().1 || self.spread_nums(asked, c, d)?.is_some()) {
-                agg = asked;
-                key.agg = asked;
+        // (few values are counted for all of them at once, and a deviation reads what a median counted)
+        if asked.is_deviation() && key.agg == Agg::VarP && !self.store_mut()?.entries.contains_key(&key) {
+            key.agg = Agg::Median;
+            let counted = self.store_mut()?.entries.contains_key(&key) || {
+                let cards = keys.iter().map(|(_, l)| l.card.max(1));
+                !self.lists_values(cards.fold(1usize, usize::saturating_mul), d, n)
+            };
+            if !keys.is_empty() && counted {
+                agg = Agg::Median;
+            } else {
+                key.agg = Agg::VarP;
             }
         }
         // (over all the rows they are kept apart: a sum and an average then read the same sums, unless their
@@ -4213,6 +4252,7 @@ impl Engine<'_, '_> {
             // a bitmap per group up to `MAX_DENSE_DISTINCT_BYTES`, else sorted lists whose size
             // follows the rows, not the groups
             Agg::Distinct | Agg::DistinctNoBlank => card.div_ceil(8).clamp(1, 16),
+            _ if agg.is_deviation() => size_of::<scan::Moments>(),
             // (a histogram up to `MAX_HISTOGRAM`, else lists too)
             _ if agg.reads_every_value() => card.saturating_mul(8).clamp(1, 64),
             _ => 24,
@@ -4309,7 +4349,9 @@ impl Engine<'_, '_> {
                     }
                     let t = self.table_id(name)?;
                     let c = self.counted_col(t)?;
-                    return self.col(c).is_ok().then_some((Agg::CountRows, c));
+                    // (its rows are there while they wait for their codes: nobody numbers them to know it)
+                    let there = self.has_rows_waiting(c) || self.col(c).is_ok();
+                    return there.then_some((Agg::CountRows, c));
                 }
                 let percentile = up.starts_with("PERCENTILE.") && args.len() == 2;
                 let agg = match percentile {
@@ -4665,9 +4707,9 @@ impl Engine<'_, '_> {
             return self.fanned_plan((agg, c), t, base, &keys, &pos, &fanned, false);
         }
         let base = base.filters;
-        (self.each_alone, self.group_a_cell) = (apart, apart);
+        self.each_alone = apart;
         let entry = self.entry(agg, c, &d, t, n, fc, base, &keys);
-        (self.each_alone, self.group_a_cell) = (false, false);
+        self.each_alone = false;
         let Some(entry) = entry? else {
             return Ok(None);
         };
@@ -4706,7 +4748,15 @@ impl Engine<'_, '_> {
             wanted: self.wanted_fps(&through.keys),
             terms: Vec::new(),
         };
-        Ok(self.store_mut()?.entries.contains_key(&key))
+        if self.store_mut()?.entries.contains_key(&key) {
+            return Ok(true);
+        }
+        // (a deviation may be read from the rows of each value)
+        let key = EntryKey {
+            agg: Agg::Median,
+            ..key
+        };
+        Ok(agg.is_deviation() && self.store_mut()?.entries.contains_key(&key))
     }
 
     /// The values of `plan` for `count` rows (see [`Engine::vector_rows`]).
@@ -6750,14 +6800,8 @@ impl Engine<'_, '_> {
         // when they are already counted or the aggregation needs them (a scan is faster
         // otherwise)
         let needs_counts = match agg {
-            // (a deviation of many different values: two scans of the rows, `Engine::squares`)
-            _ if agg.is_deviation() => {
-                !self.lists_values(1, d, n)
-                    || match self.spread_nums(agg, c, d)? {
-                        Some(nums) => self.real_values(d, &nums, n)?.is_none(),
-                        None => true,
-                    }
-            }
+            // (a deviation of many different values: a scan of the rows, `Engine::moments`)
+            _ if agg.is_deviation() => !self.lists_values(1, d, n) || self.squared(c, d, n)?.is_none(),
             _ => agg.reads_every_value(),
         };
         // (or the column is mostly runs of one value: counting is one step per run)
@@ -6973,8 +7017,20 @@ impl Engine<'_, '_> {
         if let Some(v) = derived.reals.get() {
             return Ok(v.clone());
         }
+        let made = self.values_on_grid(d, nums, n)?;
+        Ok(derived.reals.once(|| made).clone())
+    }
+
+    /// The numbers `nums` of the codes of `d` as a scan reads them, by code or by row. `None`: no sum of them holds in
+    /// 128 bits.
+    fn values_on_grid(
+        &mut self,
+        d: &ColData,
+        nums: &[Option<f64>],
+        n: usize,
+    ) -> Result<Option<Arc<scan::RealValues>>, Fail> {
         let Some(grid) = scan::RealValues::grid(nums, n) else {
-            return Ok(derived.reals.once(|| None).clone());
+            return Ok(None);
         };
         let by_row = scan::RealValues::by_row(n, nums.len())
             && self.keep_soft(&|| "a column's numbers by row".into(), n.saturating_mul(8));
@@ -6989,7 +7045,7 @@ impl Engine<'_, '_> {
                 scan::RealValues::of_codes(grid, nums)
             }
         };
-        Ok(derived.reals.once(|| Some(Arc::new(made))).clone())
+        Ok(Some(Arc::new(made)))
     }
 
     /// The numbers of the column `c`, whose data are `d`, as its sums add them ([`Engine::real_values`]), where they can be cut in whole
@@ -7016,99 +7072,104 @@ impl Engine<'_, '_> {
         hist_card(groups, d.values.len()).is_none() || found::lists_cost_less(groups, d.values.len(), n)
     }
 
-    /// The deviation `agg(c)` of each group of `key`, from two scans: the average of each, then the squares of
-    /// what the values are from it. Both sums are exact, so it is what [`spread`] gives. `None`: a column of
-    /// values too far apart, or too many groups.
-    fn squares(
+    /// The numbers of the column `c` as the sum of their squares is made, and what they are: amounts
+    /// are in units. `None`: they are too far apart, or more than a double holds.
+    #[allow(clippy::type_complexity)]
+    fn squared(
         &mut self,
-        agg: Agg,
-        (sel, key): (&scan::Selection<'_>, &scan::Key<'_>),
-        (c, d): (ColId, &ColData),
-        n: usize,
-    ) -> Result<Option<Vec<V>>, Fail> {
-        if !self.lists_values(key.groups(), d, n) || !scan::squares_fit(sel, key) {
-            return Ok(None);
-        }
-        // (the average of Currency values is that of their units: what [`super::currency_aggregate`] takes)
-        let units = match self.spread_nums(agg, c, d)? {
-            Some(_) => None,
-            None if d.kinds().1 => match self.unit_sums((sel, key), d, n)? {
-                Some(sums) => Some(sums),
-                None => return Ok(None),
-            },
-            None => return Ok(None),
-        };
-        let nums = self.nums(c)?;
-        let Some(values) = self.real_values(d, &nums, n)? else {
-            return Ok(None);
-        };
-        let groups = key.groups();
-        let _states = self.charge_bytes(
-            &move || format!("the deviations of {groups} groups"),
-            scan::squares_bytes(sel, key),
-        )?;
-        let failed = || Fail::Unsupported("a storage scan failed".into());
-        let grid = values.grid_of();
-        let currency = units.is_some();
-        let sums = match units {
-            Some(sums) => sums,
-            None => scan::real_sums(sel, key, d.codes.col(), &values, usize::MAX, None).ok_or_else(failed)?,
-        };
-        let mean = |(sum, count): (i128, u64)| match count {
-            0 => 0.0,
-            n if currency => sum as f64 / super::currency::SCALE / n as f64,
-            n => grid.value(sum) / n as f64,
-        };
-        let means: Vec<f64> = sums.iter().map(mean).collect();
-        self.tick_scan(n)?;
-        let squares = scan::real_squares(sel, key, d.codes.col(), &values, &means).ok_or_else(failed)?;
-        let each = sums.iter().zip(squares);
-        if currency {
-            // (one that Currency does not hold: the way that says so)
-            let of = |v: V| match v {
-                V::Num(x) => super::currency::from_f64(x).map(V::Cur),
-                v => Some(v),
-            };
-            return Ok(each.map(|((_, count), s)| of(deviation(agg, count, s))).collect());
-        }
-        Ok(Some(
-            each.map(|((_, count), s)| deviation(agg, count, s)).collect(),
-        ))
-    }
-
-    /// The sum of the units of the Currency column `d` in each group, and how many rows have a value. `None`: its
-    /// values are not read by the data ids of its rows.
-    fn unit_sums(
-        &mut self,
-        (sel, key): (&scan::Selection<'_>, &scan::Key<'_>),
+        c: ColId,
         d: &ColData,
         n: usize,
-    ) -> Result<Option<scan::Sums>, Fail> {
-        let Some(packed) = d.codes.col_packed() else {
-            return Ok(None);
+    ) -> Result<Option<(Arc<scan::RealValues>, Scale)>, Fail> {
+        let amounts = d.kinds().0;
+        let scaled = |v: Arc<scan::RealValues>| {
+            let unit = v.grid_of().unit();
+            (v, Scale { unit, amounts })
         };
-        if let Some((_, base, step)) = d.codes.affine() {
-            let first = bicraft_vertipaq::FIRST_DATA_ID;
-            let vals = scan::IdValues::Affine { first, base, step };
-            return Ok(self.grouped_sums(sel, key, &[(packed, vals)])?.pop());
+        if !amounts {
+            return Ok(self.reals_of(c, d, n)?.map(scaled));
+        }
+        let derived = d.derived.get();
+        if let Some(v) = derived.units.get() {
+            return Ok(v.clone().map(scaled));
         }
         let Some(per_code) = self.cur_codes(d) else {
             return Ok(None);
         };
-        let held = self.held_by_value(d, &per_code, key.groups());
-        if let Some(by_value) = by_value_serves(&held, key.groups()) {
-            return Ok(self.grouped_sums(sel, key, &[by_value.summed()])?.pop());
+        let held = |x: &i64| x.unsigned_abs() <= 1 << f64::MANTISSA_DIGITS;
+        if !per_code.iter().flatten().all(held) {
+            return Ok(derived.units.once(|| None).clone().map(scaled));
         }
-        if packed.is_far() || packed.places() > bound(MANY_CODES.max(n), 0) {
+        let nums = scan::pool::table(per_code.len(), |i| {
+            per_code.get(i).copied().flatten().map(|x| x as f64)
+        });
+        let made = self.values_on_grid(d, &nums, n)?;
+        Ok(derived.units.once(|| made).clone().map(scaled))
+    }
+
+    /// The moments of the column `c` in each group of `key` ([`Acc::Moments`]), in one scan. `None`: its values are too far apart,
+    /// or no memory is left for so many groups.
+    fn moments(
+        &mut self,
+        (sel, key): (&scan::Selection<'_>, &scan::Key<'_>),
+        (c, d): (ColId, &ColData),
+        (n, max_states): (usize, usize),
+    ) -> Result<Option<Acc>, Fail> {
+        let groups = key.groups();
+        if groups.saturating_mul(scan::MOMENTS_BYTES) > MAX_ENTRY_BYTES {
             return Ok(None);
         }
-        let held = self.sum_values(d, packed, &per_code)?;
-        let Some(table) = held.sums.get() else {
+        let Some((values, grid)) = self.squared(c, d, n)? else {
             return Ok(None);
         };
-        Ok(self
-            .grouped_sums(sel, key, &[(packed, scan::IdValues::Kept(table))])?
-            .pop())
+        let what = move || format!("the squares of {groups} groups");
+        let Some(_states) = self.room_for(&what, scan::moments_bytes(sel, key)) else {
+            return Ok(None);
+        };
+        let (_rows, routed) =
+            self.grouped_scan_charge_in(&what(), n, groups, scan::MOMENTS_BYTES, max_states)?;
+        let made = scan::real_moments(sel, key, d.codes.col(), &values, routed);
+        let made = made.ok_or_else(|| Fail::Unsupported("a storage scan failed".into()))?;
+        #[cfg(test)]
+        SQUARED.with(|c| c.set(c.get().saturating_add(1)));
+        Ok(Some(Acc::Moments(grid, made)))
+    }
+
+    /// The moments of the groups of `acc`, the rows of each value of the column `c` in every one. `None`: of something else, or
+    /// values too far apart.
+    fn moments_of(&mut self, acc: &Acc, (c, d): (ColId, &ColData), n: usize) -> Result<Option<Acc>, Fail> {
+        let (groups, held) = match acc {
+            Acc::Hist(h, _) => (h.counts.len() / h.card.max(1), h.counts.len()),
+            Acc::Counts(k, _) => (k.groups(), k.len()),
+            _ => return Ok(None),
+        };
+        let Some((values, scale)) = self.squared(c, d, n)? else {
+            return Ok(None);
+        };
+        let Some(of) = values.by_codes() else {
+            return Ok(None);
+        };
+        self.tick(held)?;
+        let grid = values.grid_of();
+        let one = |g: usize| {
+            scan::pool::read(held / groups.max(1));
+            let mut all = scan::Moments::default();
+            let mut add = |(code, rows): (u32, u64)| {
+                let x = of.get(code as usize).copied().and_then(scan::RealValues::present);
+                if let Some(x) = x {
+                    all.add_times(grid.whole(x), rows);
+                }
+            };
+            match acc {
+                Acc::Hist(h, _) => held_codes(h.group(g)).for_each(&mut add),
+                Acc::Counts(k, _) => k.group(g).for_each(&mut add),
+                _ => {}
+            }
+            all
+        };
+        let made = scan::pool::map(groups, one);
+        let made = made.ok_or_else(|| Fail::Unsupported("a storage scan failed".into()))?;
+        Ok(Some(Acc::Moments(scale, made)))
     }
 
     /// The rows of each value in every group, which a sum of doubles that [`Engine::real_values`] cannot add is
@@ -7593,16 +7654,11 @@ impl Engine<'_, '_> {
                 }
             }
             Agg::Median | Agg::Percentile(_) | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP => {
-                if (self.group_a_cell || keys.is_empty())
-                    && agg.is_deviation()
+                if agg.is_deviation()
                     && range.is_none()
-                    && let Some(found) = self.squares(agg, (&sel, &key), (c, d), n)?
+                    && let Some(acc) = self.moments((&sel, &key), (c, d), (n, max_states))?
                 {
-                    return Ok(Some(Entry {
-                        cards,
-                        by: None,
-                        acc: Acc::Values(found),
-                    }));
+                    return Ok(Some(Entry { cards, by: None, acc }));
                 }
                 let table = hist_card(whole, card);
                 let many = range.is_none() && (table.is_none() || found::lists_cost_less(whole, card, n));
@@ -7703,6 +7759,9 @@ impl Engine<'_, '_> {
                     _ => V::Num(total),
                 }
             }
+            Acc::Moments(grid, v) => {
+                return v.get(g).map_or(Ok(V::Blank), |m| deviation(agg, m, *grid));
+            }
             Acc::Hist(..) | Acc::Counts(..) | Acc::Numbers(..) => return self.found_value(agg, c, d, e, g),
             Acc::Value(v) => v.clone(),
             Acc::Values(v) => v.get(g).cloned().unwrap_or(V::Blank),
@@ -7793,6 +7852,8 @@ fn histogram_limit() -> usize {
 thread_local! {
     /// The scans that gave lists of values ([`Acc::Counts`]), for the tests.
     pub(super) static COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The scans that gave the count, the sum and the sum of the squares of each group ([`Acc::Moments`]), for the tests.
+    pub(super) static SQUARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The scans that gave the numbers of each group ([`Acc::Numbers`]), for the tests.
     pub(super) static NUMBERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The lists of values read from a scan of several cells ([`Engine::values_by_cell`]), for the
@@ -7814,6 +7875,12 @@ pub(super) fn set_histogram_limit(slots: usize) {
 #[cfg(test)]
 pub(super) fn counts_hits() -> usize {
     COUNTS.with(std::cell::Cell::get)
+}
+
+/// Scans that gave the squares of each group so far on this thread.
+#[cfg(test)]
+pub(super) fn squares_hits() -> usize {
+    SQUARED.with(std::cell::Cell::get)
 }
 
 /// Scans that gave the numbers of each group so far on this thread.
@@ -7839,6 +7906,7 @@ fn entry_bytes(e: &Entry) -> usize {
         Acc::Sparse(s) => s.bytes(),
         Acc::Ranks { min, order, .. } => min.len() * 9 + order.as_ref().map_or(0, |o| o.len() * 4),
         Acc::Cur(sums) | Acc::Int(sums) | Acc::Real(_, sums) => sums.bytes(),
+        Acc::Moments(_, v) => std::mem::size_of_val(v.as_slice()),
         Acc::Hist(h, _) => h.counts.len() * 8,
         Acc::Counts(k, _) => k.bytes(),
         Acc::Numbers(x, _) => x.bytes(),
