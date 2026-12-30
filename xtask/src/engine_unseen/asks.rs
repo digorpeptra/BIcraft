@@ -8,7 +8,7 @@
 //!
 //! Role: create query (test)
 
-use super::models::Rng;
+use super::models::{FEW_ROWS, Rng};
 
 /// Where a column is, from the facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,7 +24,7 @@ pub enum Reach {
 }
 
 /// A column to group or filter by, or to count the values of.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Field {
     /// As a query names it.
     pub name: String,
@@ -37,6 +37,8 @@ pub struct Field {
     /// Letters that some of its texts hold.
     pub piece: Option<String>,
     pub blanks: bool,
+    /// Each row has a value no other row has.
+    pub unique: bool,
 }
 
 /// A column of numbers of the facts.
@@ -47,6 +49,10 @@ pub struct Num {
     pub measure: Option<String>,
     /// A value about the middle of its range.
     pub middle: String,
+    /// One that few rows reach.
+    pub high: String,
+    /// Floating-point: an average of them depends on the order they are added in.
+    pub real: bool,
 }
 
 impl Num {
@@ -94,6 +100,16 @@ pub struct Tree {
     pub member: u64,
 }
 
+/// A dimension the facts reach by a second relationship, an inactive one.
+#[derive(Debug, Clone, Default)]
+pub struct Role {
+    /// What both ways group by.
+    pub by: Field,
+    /// The columns of the inactive relationship.
+    pub from: String,
+    pub to: String,
+}
+
 /// What queries over one table of facts may read.
 #[derive(Debug, Clone, Default)]
 pub struct View {
@@ -108,6 +124,10 @@ pub struct View {
     pub other: Option<Other>,
     pub crossed: Option<Crossed>,
     pub tree: Option<Tree>,
+    /// Two numbers of the facts that place them on a map.
+    pub area: Option<(Field, Field)>,
+    /// Read by the added forms alone ([`super::forms`]).
+    pub roles: Vec<Role>,
 }
 
 /// What a visual asks.
@@ -155,6 +175,22 @@ pub enum Kind {
     Crossed,
     Through,
     Tree,
+    /// The rows of the facts with the largest numbers.
+    TopRows,
+    /// The same under a slicer.
+    TopRowsOf,
+    /// The rows of the facts past a number, by `FILTER` over the whole table.
+    RowsOver,
+    /// A rank among the members that pass a condition.
+    RankAmong,
+    /// A measure that calls a measure that calls a measure.
+    Deep,
+    /// A running total by month and its share of the whole.
+    RunningMonths,
+    /// A range on each of two numbers.
+    Area,
+    /// A piece of a text with a value for each row.
+    Search,
     /// A measure over other days than the visual's; drawn apart ([`dated`]).
     Dated(Dated),
 }
@@ -243,7 +279,7 @@ pub enum Grain {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 42] = [
+    pub const ALL: [Kind; 50] = [
         Kind::Card,
         Kind::By1,
         Kind::By2,
@@ -286,6 +322,14 @@ impl Kind {
         Kind::Crossed,
         Kind::Through,
         Kind::Tree,
+        Kind::TopRows,
+        Kind::TopRowsOf,
+        Kind::RowsOver,
+        Kind::RankAmong,
+        Kind::Deep,
+        Kind::RunningMonths,
+        Kind::Area,
+        Kind::Search,
     ];
 
     /// For the reader of a report.
@@ -333,6 +377,14 @@ impl Kind {
             Kind::Crossed => "members through both directions",
             Kind::Through => "many to many",
             Kind::Tree => "under a parent",
+            Kind::TopRows => "largest rows",
+            Kind::TopRowsOf => "largest rows under a slicer",
+            Kind::RowsOver => "rows past a number",
+            Kind::RankAmong => "rank among some members",
+            Kind::Deep => "measures three deep",
+            Kind::RunningMonths => "running total by month and its share",
+            Kind::Area => "two ranges, a box on a map",
+            Kind::Search => "text looked for in an identifier",
             Kind::Dated(d) => d.title(),
         }
     }
@@ -341,7 +393,13 @@ impl Kind {
     fn special(self) -> bool {
         matches!(
             self,
-            Kind::Inactive | Kind::TwoFacts | Kind::Crossed | Kind::Through | Kind::Tree
+            Kind::Inactive
+                | Kind::TwoFacts
+                | Kind::Crossed
+                | Kind::Through
+                | Kind::Tree
+                | Kind::Area
+                | Kind::Search
         )
     }
 
@@ -369,6 +427,12 @@ impl Kind {
             Kind::Crossed => v.crossed.is_some(),
             Kind::Through => v.by.iter().any(|f| f.reach == Reach::Many),
             Kind::Tree => v.tree.is_some(),
+            Kind::TopRows | Kind::TopRowsOf | Kind::RowsOver => {
+                !shown_with(v, 0).is_empty() && v.nums.iter().all(|n| !n.high.is_empty())
+            }
+            Kind::RunningMonths => days,
+            Kind::Area => v.area.is_some(),
+            Kind::Search => v.ids.iter().any(|f| f.piece.is_some()),
             _ => v.by.len() >= 2,
         }
     }
@@ -411,8 +475,30 @@ fn places(v: &View, of: impl Fn(&Field) -> bool) -> Vec<usize> {
     all.filter(|(_, f)| of(f)).map(|(i, _)| i).collect()
 }
 
+/// Rows of a list of the largest.
+pub const LARGEST: usize = 100;
+
+/// The columns of the facts a list of rows shows beside the number, four at most: identifiers first, from
+/// the place `id` on. Those that are no texts come first: they settle the order of equal numbers.
+pub fn shown_with(v: &View, id: usize) -> Vec<&Field> {
+    let ids = v
+        .ids
+        .iter()
+        .cycle()
+        .skip(id % v.ids.len().max(1))
+        .take(v.ids.len().min(3));
+    let own = v.by.iter().filter(|f| f.reach == Reach::Fact);
+    let mut all: Vec<&Field> = ids.chain(own).take(4).collect();
+    all.sort_by_key(|f| is_text(f));
+    all
+}
+
+fn is_text(f: &Field) -> bool {
+    f.samples.first().is_some_and(|s| s.starts_with('"'))
+}
+
 /// Queries drawn for each model, and those that cross columns of many values after them.
-pub const QUERIES: usize = 24;
+pub const QUERIES: usize = 28;
 pub const CROSSINGS: usize = 2;
 
 /// The queries of the model of a kind, over its `views`: (the place of the view, the query). The
@@ -457,7 +543,7 @@ fn draw(r: &mut Rng, v: &View, want: usize) -> Vec<Ask> {
     asks
 }
 
-fn ask(r: &mut Rng, v: &View, kind: Kind) -> Ask {
+pub(super) fn ask(r: &mut Rng, v: &View, kind: Kind) -> Ask {
     let choose = |r: &mut Rng, of: &[usize]| of.get(place(r, of.len())).copied();
     let distinct = |i: usize| v.by.get(i).map_or(1, |f| f.distinct);
     // columns a chart or a table groups by, the blanks and the many-to-many ones included
@@ -469,7 +555,7 @@ fn ask(r: &mut Rng, v: &View, kind: Kind) -> Ask {
             let many = places(v, |f| f.distinct >= most.min(1_000));
             choose(r, &many)
         }
-        Kind::Rank | Kind::BestOf | Kind::Share => {
+        Kind::Rank | Kind::RankAmong | Kind::BestOf | Kind::Share => {
             let some = places(v, |f| (3..=3_000).contains(&f.distinct));
             choose(r, &some).or_else(|| choose(r, &few))
         }
@@ -512,10 +598,21 @@ fn ask(r: &mut Rng, v: &View, kind: Kind) -> Ask {
             to: from + 1 + place(r, n - 1 - from),
         }
     };
+    // one part in eight of each side of the map
+    let side = |r: &mut Rng, on: usize| {
+        let from = 2 + place(r, 4);
+        Where {
+            on,
+            from,
+            to: from + 1,
+        }
+    };
     let main = match kind {
         Kind::Between => filter(r, &|f| f.ordered),
         Kind::Contains => filter(r, &|f| f.piece.is_some()),
         Kind::Filled | Kind::Blanks => filter(r, &|f| f.blanks),
+        Kind::RowsOver => filter(r, &|f| f.reach == Reach::Fact),
+        Kind::Area => side(r, 0),
         _ => filter(r, &|_| true),
     };
     let num = place(r, v.nums.len());
@@ -524,10 +621,21 @@ fn ask(r: &mut Rng, v: &View, kind: Kind) -> Ask {
         by,
         num,
         second: num + 1 + place(r, v.nums.len().saturating_sub(1)),
-        id: place(r, v.ids.len()),
+        id: match kind {
+            Kind::Search => {
+                let able = v.ids.iter().enumerate().filter(|(_, f)| f.piece.is_some());
+                let able: Vec<usize> = able.map(|(i, _)| i).collect();
+                choose(r, &able).unwrap_or(0)
+            }
+            _ => place(r, v.ids.len()),
+        },
         price: place(r, v.prices.len()),
         filter: main,
-        also: filter(r, &|f| f.ordered),
+        also: if kind == Kind::Area {
+            side(r, 1)
+        } else {
+            filter(r, &|f| f.ordered)
+        },
         grain: Grain::Day,
     }
 }
@@ -541,8 +649,11 @@ pub fn dated(kind: &str, views: &[View], seed: u64) -> Vec<(usize, Ask)> {
     };
     let table = |name: &str| name.split('[').next().map(str::to_string);
     let own = table(&days.date.name);
+    // (over few rows, few members for each day: most of the cells would be empty, and the general
+    // evaluator visits every row for each)
+    let most = if v.rows < FEW_ROWS { 25 } else { 300 };
     let seconds = places(v, |f| {
-        (2..=300).contains(&f.distinct) && f.reach != Reach::Many && table(&f.name) != own
+        (2..=most).contains(&f.distinct) && f.reach != Reach::Many && table(&f.name) != own
     });
     let mut all = Vec::new();
     for turn in 0..2 {
@@ -624,11 +735,17 @@ pub fn like(a: &Ask, from: &View, to: &View) -> Ask {
         },
         price: a.price,
         filter: match a.kind {
+            Kind::Area => a.filter,
+            Kind::RowsOver => filter(a.filter, &|f| f.reach == Reach::Fact),
             Kind::Between => filter(a.filter, &|f| f.ordered),
             Kind::Contains => filter(a.filter, &|f| f.piece.is_some()),
             _ => filter(a.filter, &|_| true),
         },
-        also: filter(a.also, &|f| f.ordered),
+        also: if a.kind == Kind::Area {
+            a.also
+        } else {
+            filter(a.also, &|f| f.ordered)
+        },
         grain: a.grain,
     }
 }
@@ -642,13 +759,13 @@ pub fn rows_read(a: &Ask, v: &View) -> u64 {
 }
 
 /// The DAX of a filter table over `f`.
-fn table_of(kind: Kind, w: Where, f: &Field) -> String {
+pub(super) fn table_of(kind: Kind, w: Where, f: &Field) -> String {
     let name = &f.name;
     let at = |i: usize| f.samples.get(i).map_or("BLANK()", String::as_str);
     let where_ = |test: String| format!("FILTER(KEEPFILTERS(VALUES({name})), {test})");
     match kind {
-        Kind::Between => where_(format!("AND({name} >= {}, {name} < {})", at(w.from), at(w.to))),
-        Kind::Contains => where_(format!(
+        Kind::Between | Kind::Area => where_(format!("AND({name} >= {}, {name} < {})", at(w.from), at(w.to))),
+        Kind::Contains | Kind::Search => where_(format!(
             "SEARCH(\"{}\", {name}, 1, 0) >= 1",
             f.piece.as_deref().unwrap_or("1")
         )),
@@ -666,6 +783,42 @@ pub fn least_rows(a: &Ask, v: &View) -> u64 {
     v.rows / groups
 }
 
+/// The DAX of a list of rows of the facts.
+fn rows_text(a: &Ask, v: &View, num: &Num) -> String {
+    let (fact, x) = (&v.fact, &num.column);
+    let no_field = Field::default();
+    let on = v.by.get(a.filter.on).unwrap_or(&no_field);
+    let at = |i: usize| on.samples.get(i).map_or("BLANK()", String::as_str);
+    let some = format!("{} IN {{{}, {}}}", on.name, at(a.filter.from), at(a.filter.to));
+    let (rows, count) = match a.kind {
+        Kind::TopRowsOf => (format!("CALCULATETABLE({fact}, {some})"), LARGEST),
+        Kind::RowsOver => {
+            let slicer = if on.reach == Reach::Fact {
+                format!(" && {some}")
+            } else {
+                String::new()
+            };
+            (format!("FILTER({fact}, {x} >= {}{slicer})", num.high), 502)
+        }
+        _ => (fact.clone(), LARGEST),
+    };
+    let shown = shown_with(v, a.id);
+    let columns = shown
+        .iter()
+        .enumerate()
+        .map(|(i, f)| format!("\"g{i}\", {}, ", f.name));
+    let columns: String = columns.collect();
+    let order = |between: &str| {
+        let keys = (0..shown.len()).map(|i| format!(", [g{i}]{between}ASC"));
+        format!("[a0]{between}DESC{}", keys.collect::<String>())
+    };
+    format!(
+        "EVALUATE TOPN({count}, SELECTCOLUMNS({rows}, {columns}\"a0\", {x}), {}) ORDER BY {}",
+        order(", "),
+        order(" ")
+    )
+}
+
 /// The DAX of a query, as a visual sends it: its filters as tables, one `SUMMARIZECOLUMNS`, the
 /// first 502 rows in order.
 pub fn text(a: &Ask, v: &View) -> String {
@@ -679,6 +832,9 @@ pub fn text(a: &Ask, v: &View) -> String {
     let field = |i: usize| v.by.get(i).unwrap_or(&no_field);
     let mut by: Vec<&str> = a.by.iter().map(|i| field(*i).name.as_str()).collect();
     let first = by.first().copied().unwrap_or("");
+    if matches!(a.kind, Kind::TopRows | Kind::TopRowsOf | Kind::RowsOver) {
+        return rows_text(a, v, num);
+    }
     let sum = num.sum();
     let (x, y) = (&num.column, &second.column);
     let no_days = Days::default();
@@ -687,6 +843,7 @@ pub fn text(a: &Ask, v: &View) -> String {
     let rows = format!("COUNTROWS({fact})");
     let mut defined: Vec<String> = Vec::new();
     let mut values: Vec<String> = vec![sum.clone()];
+    let mut measures = String::new();
     match a.kind {
         Kind::Card => {
             by.clear();
@@ -817,11 +974,59 @@ pub fn text(a: &Ask, v: &View) -> String {
                 values.push(format!("CALCULATE({sum}, FILTER({}, {}))", t.table, t.condition));
             }
         }
+        // answered above
+        Kind::TopRows | Kind::TopRowsOf | Kind::RowsOver => {}
+        Kind::RankAmong => {
+            let least = least_rows(a, v);
+            values = vec![
+                format!("AVERAGE({x})"),
+                format!(
+                    "IF({rows} > {least}, RANKX(FILTER(ALLSELECTED({first}), CALCULATE({rows}) > {least}), \
+                     CALCULATE(AVERAGE({x}))))"
+                ),
+            ];
+        }
+        Kind::Deep => {
+            measures = format!(
+                "MEASURE {fact}[Own mean] = DIVIDE({sum}, {rows}) \
+                 MEASURE {fact}[Mean of all] = CALCULATE([Own mean], ALLSELECTED({first})) \
+                 MEASURE {fact}[Beside all] = VAR __all = [Mean of all] RETURN \
+                 IF(NOT ISBLANK([Own mean]), DIVIDE([Own mean] - __all, __all)) "
+            );
+            values = vec!["[Own mean]".into(), "[Beside all]".into()];
+        }
+        Kind::RunningMonths => {
+            by = vec![days.month.name.as_str()];
+            let table = date.split('[').next().unwrap_or("");
+            let so_far = format!(
+                "VAR __last = MAX({date}) RETURN CALCULATE({sum}, FILTER(ALL({table}), {date} <= __last))"
+            );
+            measures = format!(
+                "MEASURE {fact}[So far] = {so_far} \
+                 MEASURE {fact}[Of the whole] = DIVIDE([So far], CALCULATE({sum}, ALL({table}))) "
+            );
+            values.extend(["[So far]".into(), "[Of the whole]".into()]);
+        }
+        Kind::Area => {
+            if let Some((one, other)) = &v.area {
+                defined.push(table_of(a.kind, a.filter, one));
+                defined.push(table_of(a.kind, a.also, other));
+            }
+            values.push(rows);
+        }
+        Kind::Search => {
+            defined.push(table_of(a.kind, a.filter, id));
+            values.push(rows);
+        }
     }
 
-    let mut q = String::new();
+    let mut q = if defined.is_empty() && measures.is_empty() {
+        String::new()
+    } else {
+        format!("DEFINE {measures}")
+    };
     for (i, f) in defined.iter().enumerate() {
-        q += &format!("{}VAR __F{i} = {f} ", if i == 0 { "DEFINE " } else { "" });
+        q += &format!("VAR __F{i} = {f} ");
     }
     let mut args: Vec<String> = Vec::new();
     let (mut order, mut last) = (Vec::new(), Vec::new());

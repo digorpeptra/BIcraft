@@ -14,6 +14,7 @@
 //! operators and pure functions. A part whose `CALCULATE` leaves only some of the row's filters is
 //! its value by key ([`Engine::by_key`]). It gives up on anything else, and the general path runs.
 
+use bicraft_env::seams::Seam;
 use std::sync::Arc;
 
 use bicraft_dax::Span;
@@ -26,10 +27,10 @@ use super::storage::{pure_function, word_argument};
 use super::{Agg, Bind, ColId, Engine, Env, Fail, MAX_EXPR_DEPTH, Scope, Tab, TabId};
 
 /// Rows hashed by a task.
-const CHUNK: usize = 1 << 16;
+const CHUNK: Seam = Seam::new("rowmeasure::CHUNK", 1 << 16);
 
 /// Parts the hashes of the rows are sorted by.
-const PARTS: usize = 256;
+const PARTS: Seam = Seam::new("rowmeasure::PARTS", 256);
 
 /// Most different numbers of equal rows a condition is evaluated for.
 const MAX_TIMES: usize = 8;
@@ -459,8 +460,8 @@ impl Engine<'_, '_> {
         let _held = self.charge_bytes(&move || format!("the hashes of {n} rows"), n.saturating_mul(24))?;
         // the rows of each task by the part of their hash
         let hashed = |task: usize| -> Vec<Vec<(u64, u32)>> {
-            let from = task.saturating_mul(CHUNK);
-            let len = CHUNK.min(n.saturating_sub(from));
+            let from = task.saturating_mul(CHUNK.get());
+            let len = CHUNK.get().min(n.saturating_sub(from));
             let mut hashes = vec![0u64; len];
             let mut unpacked = Vec::new();
             for d in &datas {
@@ -469,7 +470,7 @@ impl Engine<'_, '_> {
                     *h = mix(*h ^ u64::from(*code));
                 }
             }
-            let mut parts = vec![Vec::new(); PARTS];
+            let mut parts = vec![Vec::new(); PARTS.get()];
             for (i, h) in hashes.into_iter().enumerate() {
                 let row = u32::try_from(from.saturating_add(i)).unwrap_or(u32::MAX);
                 if let Some(p) = parts.get_mut((h >> 56) as usize) {
@@ -478,7 +479,7 @@ impl Engine<'_, '_> {
             }
             parts
         };
-        let Some(tasks) = bicraft_scan::pool::map(n.div_ceil(CHUNK), hashed) else {
+        let Some(tasks) = bicraft_scan::pool::map(n.div_ceil(CHUNK.get()), hashed) else {
             return super::internal();
         };
         self.tick(n)?;
@@ -487,7 +488,7 @@ impl Engine<'_, '_> {
                 .iter()
                 .all(|d| d.codes.get(a as usize) == d.codes.get(b as usize))
         };
-        let found = bicraft_scan::pool::map(PARTS, |part| -> Option<Vec<(u32, u32)>> {
+        let found = bicraft_scan::pool::map(PARTS.get(), |part| -> Option<Vec<(u32, u32)>> {
             let mut of: Vec<(u64, u32)> = Vec::new();
             for t in &tasks {
                 of.extend(t.get(part).into_iter().flatten());

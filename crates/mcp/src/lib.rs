@@ -434,19 +434,17 @@ pub fn serve_with_idle<R: BufRead + Send + 'static, W: Write>(
 ) -> std::io::Result<()> {
     // at most a few lines read ahead of the server
     let (tx, rx) = mpsc::sync_channel::<std::io::Result<(Line, Vec<u8>)>>(4);
-    std::thread::Builder::new()
-        .name("mcp-stdin".into())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            loop {
-                let item =
-                    read_line_capped(&mut input, &mut buf, max_line).map(|l| (l, std::mem::take(&mut buf)));
-                let stop = !matches!(item, Ok((Line::Complete | Line::TooLong, _)));
-                if tx.send(item).is_err() || stop {
-                    return;
-                }
+    bicraft_env::threads::let_go(std::thread::Builder::new().name("mcp-stdin".into()), move || {
+        let mut buf = Vec::new();
+        loop {
+            let item =
+                read_line_capped(&mut input, &mut buf, max_line).map(|l| (l, std::mem::take(&mut buf)));
+            let stop = !matches!(item, Ok((Line::Complete | Line::TooLong, _)));
+            if tx.send(item).is_err() || stop {
+                return;
             }
-        })?;
+        }
+    })?;
     loop {
         let item = if server.idle_pending() {
             match rx.recv_timeout(poll) {

@@ -309,6 +309,32 @@ fn set_type_moves_the_fields_to_the_new_roles() {
     assert_eq!(bindings(&s, &visual).len(), 3);
 }
 
+/// A visual given another type lists its fields as the saved file gives them back, role by role (G716).
+#[test]
+fn set_type_lists_the_fields_as_the_file_does() {
+    let (mut s, page, _) = session();
+    let v = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 400, "height": 300,
+               "fields": [{"role": "Values", "field": "Sum(Sales[Amount])"}, {"role": "Values", "field": "Sales[Product]"},
+                          {"role": "Values", "field": "[Total]"}]}),
+    );
+    let visual = v["visual"].as_str().unwrap().to_string();
+    run(
+        &mut s,
+        "visual.set_type",
+        json!({"page": page, "visual": visual, "visual_type": "lineClusteredColumnComboChart"}),
+    );
+    let dir = crate::tempdir::TempDir::new("set-type-order");
+    let path = dir.join("Shop.pbip");
+    let shown = bindings(&s, &visual);
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut again = Session::new();
+    run(&mut again, "file.open", json!({"path": path}));
+    assert_eq!(shown, bindings(&again, &visual));
+}
+
 /// The Build pane shows a well per data role of each of BIcraft's own visuals (they are custom
 /// visuals, absent from the built-in catalog): the snapshot carries their roles.
 #[test]

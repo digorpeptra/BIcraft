@@ -2,11 +2,16 @@
 //! ([`Codes`]): what a load builds while it reads a table, so that a table of many rows never
 //! needs one [`CellValue`] per cell (24 bytes and its text) before it is encoded.
 
+use bicraft_env::seams::Seam;
 use std::hash::Hasher;
+use std::sync::{Arc, OnceLock};
 
 use crate::codes::Codes;
 use crate::column::CellValue;
+use crate::distinct::Distinct;
+use crate::numpool::{NumberKind, NumberPool};
 use crate::system::TextStorage;
+use crate::textpool::TextPool;
 use crate::texts::TextRows;
 
 /// The rows of one column: its distinct values in first-occurrence order and the code of each
@@ -16,17 +21,37 @@ use crate::texts::TextRows;
 /// values pushed. Every distinct value but the blank occurs in some row.
 #[derive(Debug, Clone)]
 pub struct CodedColumn {
-    /// Distinct values; `values[0]` is `Null`.
-    values: Vec<CellValue>,
+    /// Distinct values, the first of them the blank. None at all while they are in `pool`.
+    values: Distinct,
+    /// The distinct values of a column of many texts, where they were read. Adding a value writes them out
+    /// first ([`CodedColumn::write_out`]).
+    pool: Option<Box<Pooled>>,
     /// Bytes of the texts among them.
     text: usize,
     codes: Codes,
     index: Index,
-    numbers: NumberIndex,
+    numbers: Box<NumberIndex>,
     near: Box<NearIndex>,
     /// The storage [`CodedColumn::canonicalize`] made the texts canonical for; lost when a value
     /// is added ([`CodedColumn::insert`]).
     canonical: Option<TextStorage>,
+}
+
+/// The distinct values of a column taken apart ([`CodedColumn::into_parts`]).
+#[derive(Debug, Clone)]
+pub enum Parts {
+    /// The blank's first.
+    Cells(Vec<CellValue>),
+    /// That of code `c` at place `c - 1`.
+    Texts(Arc<TextPool>),
+    Numbers(NumberPool),
+}
+
+/// The texts of a column, with the cells made for what reads them so ([`CodedColumn::distinct`]).
+#[derive(Debug, Clone)]
+struct Pooled {
+    texts: Arc<TextPool>,
+    cells: OnceLock<Vec<CellValue>>,
 }
 
 /// Distinct values by hash, in open addressing: a slot holds the high half of a value's hash (its
@@ -46,16 +71,24 @@ const NONE: u32 = u32::MAX;
 
 /// The slots from which an index takes more room than the processor's own caches: it then fills more of
 /// them, a table of many such columns being mostly their indexes.
-const LARGE: usize = if cfg!(test) { 1 << 11 } else { 1 << 16 };
+pub(crate) const LARGE: Seam = Seam::new(
+    "vertipaq::coded::LARGE",
+    if cfg!(test) { 1 << 11 } else { 1 << 16 },
+)
+.or(1 << 16);
 
 /// The values `slots` slots hold before there are twice as many: half, or three quarters of a large table.
 fn most_held(slots: usize) -> usize {
-    if slots < LARGE { slots / 2 } else { slots / 4 * 3 }
+    if slots < LARGE.get() {
+        slots / 2
+    } else {
+        slots / 4 * 3
+    }
 }
 
 /// Makes room for one more value: twice as much as long as they are few, then a quarter more.
-fn room_for_one<T>(values: &mut Vec<T>) {
-    if values.len() == values.capacity() && values.len() >= LARGE {
+pub(crate) fn room_for_one<T>(values: &mut Vec<T>) {
+    if values.len() == values.capacity() && values.len() >= LARGE.get() {
         values.reserve_exact(values.len() / 4);
     }
 }
@@ -72,8 +105,20 @@ impl Index {
         (u64::from(tag) >> 32u32.saturating_sub(bits)) as usize
     }
 
+    /// No value, with slots for `values`.
+    pub(crate) fn with_room(values: usize) -> Self {
+        let mut slots = 32usize;
+        while most_held(slots) < values {
+            slots = slots.saturating_mul(2);
+        }
+        Self {
+            slots: vec![(0, NONE); slots],
+            ..Self::default()
+        }
+    }
+
     /// The code in the first slot looked at, when it has the tag `tag`, else `NONE`.
-    fn first(&self, tag: u32) -> u32 {
+    pub(crate) fn first(&self, tag: u32) -> u32 {
         match self.slots.get(self.start(tag)) {
             Some((t, code)) if *t == tag => *code,
             _ => NONE,
@@ -183,15 +228,15 @@ pub(crate) fn mixed(bits: u64) -> u64 {
 
 impl NumberIndex {
     /// Holds every number of `kind` among `values`.
-    fn cover(&mut self, kind: u64, values: &[CellValue]) {
+    fn cover(&mut self, kind: u64, values: &Distinct) {
         if self.kind != kind {
             *self = NumberIndex {
                 kind,
                 ..NumberIndex::default()
             };
         }
-        for (code, v) in (0u32..).zip(values).skip(self.seen) {
-            if let Some((k, bits)) = number_of(v.into())
+        for (code, v) in (self.seen as u32..).zip(values.iter_from(self.seen)) {
+            if let Some((k, bits)) = number_of(v)
                 && k == kind
             {
                 self.add(bits, code);
@@ -268,6 +313,10 @@ struct NearIndex {
     codes: Vec<u32>,
     /// The last numbers appended were looked for here.
     used: bool,
+    /// The distinct values whose ends are known, whether they have a place here or not, and those ends: numbers too
+    /// far apart are not gone through again for each chunk of rows.
+    met: usize,
+    ends: Option<(i64, i64)>,
 }
 
 /// The places a [`NearIndex`] has at most for each value and row to come, and in all.
@@ -277,7 +326,7 @@ const MOST_NEAR: usize = 1 << 24;
 impl NearIndex {
     /// Makes a place for every number from `least` to `most`, `rows` rows being looked for among them in a
     /// column of `values`; `false` when the numbers are too far apart.
-    fn cover(&mut self, kind: u64, (least, most): (i64, i64), values: &[CellValue], rows: usize) -> bool {
+    fn cover(&mut self, kind: u64, (least, most): (i64, i64), values: &Distinct, rows: usize) -> bool {
         if self.kind != kind {
             *self = NearIndex {
                 kind,
@@ -290,15 +339,19 @@ impl NearIndex {
             .saturating_add(rows)
             .saturating_mul(NEAR)
             .min(MOST_NEAR);
-        let (mut from, mut to) = (least, most);
-        // the numbers of the column that are not here yet
-        for v in values.iter().skip(self.seen) {
-            if let Some((k, bits)) = number_of(v.into())
+        // the numbers of the column not looked at yet
+        for v in values.iter_from(self.met) {
+            if let Some((k, bits)) = number_of(v)
                 && k == kind
             {
-                (from, to) = (from.min(bits as i64), to.max(bits as i64));
+                let n = bits as i64;
+                let (low, high) = self.ends.unwrap_or((n, n));
+                self.ends = Some((low.min(n), high.max(n)));
             }
         }
+        self.met = values.len();
+        let (low, high) = self.ends.unwrap_or((least, most));
+        let (mut from, mut to) = (least.min(low), most.max(high));
         let end = i64::try_from(self.codes.len())
             .ok()
             .and_then(|n| self.least.checked_add(n - 1));
@@ -320,8 +373,8 @@ impl NearIndex {
             }
             (self.codes, self.least) = (codes, from);
         }
-        for (code, v) in (0u32..).zip(values).skip(self.seen) {
-            if let Some((k, bits)) = number_of(v.into())
+        for (code, v) in (self.seen as u32..).zip(values.iter_from(self.seen)) {
+            if let Some((k, bits)) = number_of(v)
                 && k == kind
                 && let Some(slot) = self.place(bits as i64)
             {
@@ -347,8 +400,11 @@ pub enum Numbers<'n> {
     DateTime(&'n [f64]),
 }
 
+/// The rows of a column put after another at once ([`CodedColumn::append_numbers`]).
+const ROWS: Seam = Seam::new("vertipaq::coded::ROWS", if cfg!(test) { 40 } else { 1 << 16 }).or(1 << 16);
+
 /// The distinct values, the blank included, that are compared one after the other instead of looked up.
-const FEW: usize = 5;
+const FEW: Seam = Seam::new("vertipaq::coded::FEW", 5);
 
 /// The rows [`CodedColumn::extend_numbers`] looks up at once.
 const TOGETHER: usize = 64;
@@ -455,7 +511,8 @@ pub const MAX_CODED_DISTINCT: usize = (u32::MAX - 1) as usize;
 impl Default for CodedColumn {
     fn default() -> Self {
         CodedColumn {
-            values: vec![CellValue::Null],
+            values: Distinct::Cells(vec![CellValue::Null]),
+            pool: None,
             text: 0,
             codes: Codes::default(),
             // the blank is never looked up
@@ -463,7 +520,7 @@ impl Default for CodedColumn {
                 seen: 1,
                 ..Index::default()
             },
-            numbers: NumberIndex::default(),
+            numbers: Box::default(),
             near: Box::default(),
             canonical: None,
         }
@@ -512,7 +569,7 @@ impl CodedColumn {
         for v in values {
             let code = match last {
                 Some((l, code)) if same(l, v) => code,
-                _ => c.code_of_ref(v)?,
+                _ => c.code_of_ref(v.into())?,
             };
             c.codes.push(code);
             last = Some((v, code));
@@ -522,17 +579,21 @@ impl CodedColumn {
 
     /// Appends a row.
     pub fn push(&mut self, v: CellValue) -> Result<(), crate::Error> {
+        self.write_out();
         // A run of equal values (sorted or repeated data) skips the index.
         if let Some(code) = self.codes.last()
-            && self.values.get(code as usize).is_some_and(|l| same(l, &v))
+            && self
+                .values
+                .get(code as usize)
+                .is_some_and(|l| same_ref(l, (&v).into()))
         {
             self.codes.push(code);
             return Ok(());
         }
         // so does a column of a few values: true and false, a state
-        let few = self.values.len() <= FEW;
+        let few = self.values.len() <= FEW.get();
         if let Some(code) = few
-            .then(|| self.values.iter().position(|x| same(x, &v)))
+            .then(|| self.values.iter_from(0).position(|x| same_ref(x, (&v).into())))
             .flatten()
         {
             self.codes.push(code as u32);
@@ -555,14 +616,15 @@ impl CodedColumn {
     /// Appends a text row given by reference: the text is copied only when the column does not
     /// hold it yet (the same column as pushing `CellValue::Text(t.to_string())`).
     pub fn push_str(&mut self, t: &str) -> Result<(), crate::Error> {
-        let text = |v: Option<&CellValue>| matches!(v, Some(CellValue::Text(s)) if same_text(s, t));
+        self.write_out();
+        let text = |v: Option<CellRef<'_>>| matches!(v, Some(CellRef::Text(s)) if same_text(s, t));
         if let Some(code) = self.codes.last()
             && text(self.values.get(code as usize))
         {
             self.codes.push(code);
             return Ok(());
         }
-        let tag = tag_of(hash_text(t.as_bytes()));
+        let tag = text_tag(t.as_bytes());
         let code = match self.find(tag, CellRef::Text(t)) {
             Some(code) => code,
             None => self.insert(tag, CellValue::Text(t.to_string()))?,
@@ -573,6 +635,7 @@ impl CodedColumn {
 
     /// Appends the rows of `block`: the column pushing each of them makes.
     pub fn append_block(&mut self, block: &CodedBlock<'_>) -> Result<(), crate::Error> {
+        self.write_out();
         let mut codes: Vec<u32> = Vec::with_capacity(block.values.len().saturating_add(1));
         codes.push(0);
         for (tag, v) in &block.values {
@@ -589,6 +652,15 @@ impl CodedColumn {
 
     /// Appends the rows of `rows`: the column pushing each of them makes.
     pub fn append_texts(&mut self, rows: &TextRows) -> Result<(), crate::Error> {
+        let codes = self.codes_of_texts(rows)?;
+        let of = |c: u32| codes.get(c as usize).copied().unwrap_or(0);
+        self.codes.extend_mapped(rows.codes().iter().copied(), of);
+        Ok(())
+    }
+
+    /// The code of each text kept in `rows`, after 0, the blank's: those not met yet are added, in their order.
+    pub(crate) fn codes_of_texts(&mut self, rows: &TextRows) -> Result<Vec<u32>, crate::Error> {
+        self.write_out();
         self.index_all();
         let tags = rows.tags();
         let mut codes: Vec<u32> = Vec::with_capacity(tags.len().saturating_add(1));
@@ -604,7 +676,7 @@ impl CodedColumn {
             for (i, code) in near.iter_mut().enumerate().take(tags.len()) {
                 let t = rows.text(from.saturating_add(i)).unwrap_or_default().as_bytes();
                 let held = match self.values.get(*code as usize) {
-                    Some(CellValue::Text(held)) => held.as_bytes(),
+                    Some(CellRef::Text(held)) => held.as_bytes(),
                     _ => &[],
                 };
                 if held.len() != t.len() || held.last() != t.last() {
@@ -614,7 +686,7 @@ impl CodedColumn {
             for (i, (near, tag)) in near.iter().zip(tags).enumerate() {
                 let t = rows.text(from.saturating_add(i)).unwrap_or_default();
                 let held = self.values.get(*near as usize);
-                let code = if matches!(held, Some(CellValue::Text(held)) if same_text(held, t)) {
+                let code = if matches!(held, Some(CellRef::Text(held)) if same_text(held, t)) {
                     *near
                 } else if let Some(code) = self.find(*tag, CellRef::Text(t)) {
                     code
@@ -624,9 +696,7 @@ impl CodedColumn {
                 codes.push(code);
             }
         }
-        let of = |c: u32| codes.get(c as usize).copied().unwrap_or(0);
-        self.codes.extend_mapped(rows.codes().iter().copied(), of);
-        Ok(())
+        Ok(codes)
     }
 
     /// Appends every row of `values`.
@@ -640,6 +710,7 @@ impl CodedColumn {
     /// Appends rows of numbers, those `blank` flags (none when it is empty) as blanks: the column
     /// pushing each of them makes.
     pub fn extend_numbers(&mut self, values: Numbers<'_>, blank: &[bool]) -> Result<(), crate::Error> {
+        self.write_out();
         match values {
             Numbers::Int(v) => self.extend_bits(v, blank, |n| n as u64, CellValue::Int),
             Numbers::Decimal(v) => self.extend_bits(v, blank, |n| n as u64, CellValue::Decimal),
@@ -709,7 +780,7 @@ impl CodedColumn {
     ) -> Result<bool, crate::Error> {
         self.near.used = false;
         // integers and fixed decimals
-        if !matches!(kind, 1 | 6) {
+        if !matches!(kind, INT | DECIMAL) {
             return Ok(false);
         }
         let ends = |(least, most): (i64, i64), n: i64| (least.min(n), most.max(n));
@@ -726,6 +797,24 @@ impl CodedColumn {
         let mut codes = [0u32; 256];
         for (block, rows) in values.chunks(codes.len()).enumerate() {
             let blank = blank.get(block.saturating_mul(256)..).unwrap_or_default();
+            // most often every number is there already: found first with nothing decided row by row
+            let mut new = false;
+            let (held, least) = (&self.near.codes, self.near.least);
+            for (v, slot) in rows.iter().zip(&mut codes) {
+                let place = (bits(*v) as i64).wrapping_sub(least) as u64;
+                *slot = held.get(place as usize).copied().unwrap_or(NONE);
+            }
+            for (blank, slot) in blank.iter().zip(&mut codes) {
+                *slot = if *blank { 0 } else { *slot };
+            }
+            let found = codes.get_mut(..rows.len()).unwrap_or_default();
+            for code in found.iter() {
+                new |= *code == NONE;
+            }
+            if !new {
+                self.codes.extend_from_slice(found);
+                continue;
+            }
             for (row, (v, slot)) in rows.iter().zip(&mut codes).enumerate() {
                 if blank.get(row).copied().unwrap_or(false) {
                     *slot = 0;
@@ -747,6 +836,10 @@ impl CodedColumn {
                 .extend_from_slice(codes.get(..rows.len()).unwrap_or_default());
         }
         self.near.seen = self.values.len();
+        // (the new ones are between the ends of these rows: none is looked at again)
+        self.near.met = self.near.seen;
+        let ends = self.near.ends.unwrap_or(span);
+        self.near.ends = Some((ends.0.min(span.0), ends.1.max(span.1)));
         self.near.used = true;
         Ok(true)
     }
@@ -754,7 +847,8 @@ impl CodedColumn {
     /// Whether whole numbers of `kind`, `rows` of them between `ends`, are near enough to be found each at its
     /// place ([`NearIndex`]): the places are then made for all of them.
     pub(crate) fn nears(&mut self, kind: u64, ends: (i64, i64), rows: usize) -> bool {
-        matches!(kind, 1 | 6) && self.near.cover(kind, ends, &self.values, rows)
+        self.write_out();
+        matches!(kind, INT | DECIMAL) && self.near.cover(kind, ends, &self.values, rows)
     }
 
     /// Whether the last rows were numbers near one another, found with no index larger than they are.
@@ -774,7 +868,7 @@ impl CodedColumn {
         cell: &impl Fn(T) -> CellValue,
     ) -> Result<usize, crate::Error> {
         if self.values.len() == 1 {
-            self.numbers = NumberIndex {
+            *self.numbers = NumberIndex {
                 kind,
                 rising: true,
                 ..NumberIndex::default()
@@ -791,7 +885,7 @@ impl CodedColumn {
                 self.codes.push(0);
                 continue;
             }
-            let last = self.values.last().map(CellRef::from);
+            let last = self.values.last();
             let again = match top {
                 Some(top) => bits(top) == bits(*v),
                 None => last.is_some_and(|last| same_ref(last, (&cell(*v)).into())),
@@ -815,26 +909,38 @@ impl CodedColumn {
 
     /// Puts in the index the distinct values not there yet.
     fn index_all(&mut self) {
-        for v in self.values.iter().skip(self.index.seen) {
+        for v in self.values.iter_from(self.index.seen) {
             let code = u32::try_from(self.index.seen).unwrap_or(NONE);
-            self.index.add(tag_of(hash_of(v)), code);
+            self.index.add(tag_of(hash_ref(v)), code);
         }
     }
 
-    fn code_of_ref(&mut self, v: &CellValue) -> Result<u32, crate::Error> {
-        if matches!(v, CellValue::Null) {
+    /// Adds to `out` the code of each of `values`, numbers of one kind, those the column does not have added.
+    pub(crate) fn codes_of(&mut self, values: &crate::Rows, out: &mut Vec<u32>) -> Result<(), crate::Error> {
+        // (looked up as rows are, which it has none of meanwhile)
+        let rows = std::mem::take(&mut self.codes);
+        let done = values.append_to(self);
+        let codes = std::mem::replace(&mut self.codes, rows);
+        out.extend(codes.iter());
+        done
+    }
+
+    /// The code of `v`, added if the column does not have it.
+    pub(crate) fn code_of_ref(&mut self, v: CellRef<'_>) -> Result<u32, crate::Error> {
+        self.write_out();
+        if matches!(v, CellRef::Null) {
             return Ok(0);
         }
-        let tag = tag_of(hash_of(v));
-        match self.find(tag, v.into()) {
+        let tag = tag_of(hash_ref(v));
+        match self.find(tag, v) {
             Some(code) => Ok(code),
-            None => self.insert(tag, v.clone()),
+            None => self.insert(tag, v.into()),
         }
     }
 
     fn find(&mut self, tag: u32, v: CellRef<'_>) -> Option<u32> {
         self.index_all();
-        let same = |x: &CellValue| same_ref(x.into(), v);
+        let same = |x: CellRef<'_>| same_ref(x, v);
         self.index
             .find(tag, |at| self.values.get(at as usize).is_some_and(same))
     }
@@ -856,33 +962,34 @@ impl CodedColumn {
         if let CellValue::Text(s) = &v {
             self.text = self.text.saturating_add(s.capacity());
         }
-        room_for_one(&mut self.values);
         self.values.push(v);
         self.canonical = None;
         self.numbers.rising = false;
         Ok(code)
     }
 
-    /// Makes room for `more` distinct values, numbered elsewhere ([`CodedColumn::add_numbered`]); the indexes
-    /// are made again if a value is looked for.
-    pub(crate) fn renumbered(&mut self, more: usize) -> Result<(), crate::Error> {
+    /// Makes ready for `more` numbers of `kind`, numbered elsewhere, after the distinct values; the indexes are
+    /// made again if a value is looked for. The pool to add them to; `None` when the column holds other values
+    /// too, or few: they are added one by one ([`CodedColumn::add_numbered`]).
+    pub(crate) fn renumbered(
+        &mut self,
+        kind: u64,
+        more: usize,
+    ) -> Result<Option<&mut NumberPool>, crate::Error> {
+        self.write_out();
         if self.values.len().saturating_add(more) > MAX_CODED_DISTINCT.saturating_add(1) {
             return Err(too_many());
         }
-        self.values.reserve_exact(more);
         self.forget_indexes();
         self.numbers.rising = false;
         if more > 0 {
             self.canonical = None;
         }
-        Ok(())
+        Ok(NumberKind::told(kind).and_then(|kind| self.values.numbers_for(kind, more)))
     }
 
-    /// Adds a distinct value the column does not have.
+    /// Adds a distinct number the column does not have.
     pub(crate) fn add_numbered(&mut self, v: CellValue) {
-        if let CellValue::Text(s) = &v {
-            self.text = self.text.saturating_add(s.capacity());
-        }
         self.values.push(v);
     }
 
@@ -891,9 +998,134 @@ impl CodedColumn {
         self.codes.extend_from_slice(codes);
     }
 
+    /// See [`Codes::hold_loose`].
+    pub(crate) fn hold_loose(&mut self, rows: usize) -> bool {
+        self.codes.hold_loose(rows)
+    }
+
+    /// Gives the column, which has its distinct values and no row, the codes of its rows ([`Codes::set`]).
+    pub(crate) fn set_codes(
+        &mut self,
+        codes: Vec<u32>,
+        loose: bool,
+        run: crate::encode::Runner<'_>,
+    ) -> Result<(), crate::Error> {
+        self.codes.set(codes, self.distinct_len(), loose, run)
+    }
+
+    /// [`CodedColumn::add_codes`] of `blocks`, one after the other, on the threads of `run`.
+    pub(crate) fn add_code_blocks(
+        &mut self,
+        blocks: &[Vec<u32>],
+        run: crate::encode::Runner<'_>,
+    ) -> Result<(), crate::Error> {
+        self.codes.extend_from_blocks(blocks, self.distinct_len(), run)
+    }
+
+    /// Appends rows whose texts come after `held` others: 0 for a blank, else 1 + the place among them.
+    pub(crate) fn add_codes_from(&mut self, codes: &[u32], held: u32) {
+        let of = |code: u32| if code == 0 { 0 } else { code.saturating_add(held) };
+        let mut room = [0u32; 256];
+        for rows in codes.chunks(room.len()) {
+            let now = room.get_mut(..rows.len()).unwrap_or_default();
+            now.iter_mut()
+                .zip(rows)
+                .for_each(|(slot, code)| *slot = of(*code));
+            self.codes.extend_from_slice(now);
+        }
+    }
+
+    /// Appends the rows of `part`, whose texts come after `held` others.
+    pub(crate) fn add_part(&mut self, part: &CodedColumn, held: u32) {
+        let of = |code: u32| if code == 0 { 0 } else { code.saturating_add(held) };
+        self.codes.extend_mapped(part.codes.iter(), of);
+    }
+
+    /// Whether every distinct value but the blank is a text.
+    pub(crate) fn is_of_texts(&self) -> bool {
+        let texts = |v: CellRef<'_>| matches!(v, CellRef::Text(_));
+        self.pool.is_some() || self.values.iter_from(1).all(texts)
+    }
+
     /// Whether every distinct value is a number of `kind` ([`number_of`]) greater than those before it.
     pub(crate) fn is_rising(&self, kind: u64) -> bool {
         self.values.len() == 1 || (self.numbers.rising && self.numbers.kind == kind)
+    }
+
+    /// The distinct values taken out to be put back as a pool of texts ([`CodedColumn::set_pool`]): those
+    /// after the blank, with the tag of each; `None` when some value is no text.
+    pub(crate) fn take_pool(&mut self) -> Option<(TextPool, Option<Vec<Vec<u32>>>)> {
+        if let Some(pool) = self.pool.take() {
+            return Some((Arc::unwrap_or_clone(pool.texts), None));
+        }
+        let Distinct::Cells(cells) = &self.values else {
+            return None;
+        };
+        let (pool, tags) = TextPool::of_cells(cells.get(1..)?)?;
+        self.values = Distinct::Cells(Vec::new());
+        Some((pool, Some(tags)))
+    }
+
+    /// Makes `pool` the distinct values, those there were first.
+    pub(crate) fn set_pool(&mut self, pool: TextPool) {
+        self.forget_indexes();
+        self.numbers.rising = false;
+        self.canonical = None;
+        self.values = Distinct::Cells(Vec::new());
+        self.text = pool.text_bytes();
+        self.pool = Some(Box::new(Pooled {
+            texts: Arc::new(pool),
+            cells: OnceLock::new(),
+        }));
+    }
+
+    /// Makes the distinct values cells, to add one: the texts of a pool are copied out of it.
+    fn write_out(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let texts = pool.texts;
+            self.values = Distinct::Cells(pool.cells.into_inner().unwrap_or_else(|| texts.cells()));
+            self.forget_indexes();
+        }
+    }
+
+    /// The distinct texts where they were read, that of code `c` at place `c - 1`; `None` when the distinct
+    /// values are held as cells.
+    pub fn pool(&self) -> Option<&Arc<TextPool>> {
+        self.pool.as_ref().map(|p| &p.texts)
+    }
+
+    /// The distinct numbers of a column of many of one kind, that of code `c` at place `c - 1`; `None` when the
+    /// distinct values are held another way.
+    pub fn numbers(&self) -> Option<&NumberPool> {
+        match &self.values {
+            Distinct::Numbers(p) => Some(&p.numbers),
+            Distinct::Cells(_) => None,
+        }
+    }
+
+    /// How many [`CodedColumn::distinct`] values there are, none written out.
+    pub fn distinct_len(&self) -> usize {
+        match &self.pool {
+            Some(p) => p.texts.len().saturating_add(1),
+            None => self.values.len(),
+        }
+    }
+
+    /// The distinct values by code, the blank's first, none written out.
+    pub fn values(&self) -> impl Iterator<Item = CellRef<'_>> + '_ {
+        (0..self.distinct_len()).filter_map(|code| self.value(u32::try_from(code).ok()?))
+    }
+
+    /// The distinct value of `code`, not written out.
+    #[inline]
+    pub fn value(&self, code: u32) -> Option<CellRef<'_>> {
+        match &self.pool {
+            Some(p) => match code.checked_sub(1) {
+                Some(place) => p.texts.get(place as usize).map(CellRef::Text),
+                None => Some(CellRef::Null),
+            },
+            None => self.values.get(code as usize),
+        }
     }
 
     /// Rows.
@@ -907,14 +1139,15 @@ impl CodedColumn {
 
     /// The value of row `row`.
     pub fn get(&self, row: usize) -> Option<&CellValue> {
-        self.codes.get(row).and_then(|c| self.values.get(c as usize))
+        self.codes.get(row).and_then(|c| self.distinct().get(c as usize))
     }
 
     /// The values row by row.
     pub fn iter(&self) -> impl Iterator<Item = &CellValue> + '_ {
+        let values = self.distinct();
         self.codes
             .iter()
-            .map(|c| self.values.get(c as usize).unwrap_or(&CellValue::Null))
+            .map(|c| values.get(c as usize).unwrap_or(&CellValue::Null))
     }
 
     /// The values row by row, as one `CellValue` each.
@@ -922,9 +1155,24 @@ impl CodedColumn {
         self.iter().cloned().collect()
     }
 
-    /// Distinct values in first-occurrence order; index 0 is blank (whether or not a row is).
+    /// Distinct values in first-occurrence order; index 0 is blank (whether or not a row is). Those of a
+    /// [`CodedColumn::pool`] or of [`CodedColumn::numbers`] are written out, all of them, and kept: [`CodedColumn::value`] and
+    /// [`CodedColumn::distinct_len`] do not.
     pub fn distinct(&self) -> &[CellValue] {
-        &self.values
+        match &self.pool {
+            Some(p) => p.cells.get_or_init(|| p.texts.cells()),
+            None => self.values.cells(),
+        }
+    }
+
+    /// Its distinct values, moved out of it in the form it holds them, and the code of each row.
+    pub fn into_parts(self) -> (Parts, Codes) {
+        let values = match (self.pool, self.values) {
+            (Some(pool), _) => Parts::Texts(pool.texts),
+            (None, Distinct::Numbers(p)) => Parts::Numbers(p.numbers),
+            (None, Distinct::Cells(cells)) => Parts::Cells(cells),
+        };
+        (values, self.codes)
     }
 
     /// The code of each row (an index into [`CodedColumn::distinct`]).
@@ -939,15 +1187,14 @@ impl CodedColumn {
 
     /// Appends the rows of `other`.
     pub fn append(&mut self, other: &CodedColumn) -> Result<(), crate::Error> {
-        let mut remap: Vec<u32> = vec![NONE; other.values.len()];
+        let mut remap: Vec<u32> = vec![NONE; other.distinct_len()];
         for c in &other.codes {
             let Some(slot) = remap.get_mut(c as usize) else {
                 return Err(crate::Error::LimitExceeded("a code out of range".into()));
             };
             if *slot == NONE {
                 let v = other
-                    .values
-                    .get(c as usize)
+                    .value(c)
                     .ok_or_else(|| crate::Error::LimitExceeded("a code out of range".into()))?;
                 *slot = self.code_of_ref(v)?;
             }
@@ -958,14 +1205,61 @@ impl CodedColumn {
 
     /// [`CodedColumn::append`] of a column that is not kept: its values are moved.
     pub fn append_owned(&mut self, other: CodedColumn) -> Result<(), crate::Error> {
-        if self.is_empty() && self.values.len() == 1 {
+        if self.is_empty() && self.distinct_len() == 1 {
             *self = other;
             return Ok(());
         }
+        if let Some(numbers) = other.numbers() {
+            return self.append_numbers(numbers, &other.codes);
+        }
+        let mut other = other;
+        other.write_out();
+        self.write_out();
         let CodedColumn { values, codes, .. } = other;
-        // (the blank has the code 0 in every column)
-        let codes = codes.iter().map(|c| c.checked_sub(1));
-        self.extend_dictionary(values.into_iter().skip(1).collect(), codes)
+        let Distinct::Cells(cells) = values else {
+            return Ok(());
+        };
+        // the values are in the order the rows first have them, and some row has each: their codes here are given
+        // in that order, then those of the rows, all at once (the blank has the code 0 in every column)
+        let mut places: Vec<u32> = Vec::with_capacity(cells.len());
+        places.push(0);
+        for v in cells.into_iter().skip(1) {
+            let tag = tag_of(hash_of(&v));
+            places.push(match self.find(tag, (&v).into()) {
+                Some(code) => code,
+                None => self.insert(tag, v)?,
+            });
+        }
+        self.codes.extend_placed(&codes, &places);
+        Ok(())
+    }
+
+    /// Appends rows by their codes among `numbers`, 0 for a blank: the column pushing each of them makes.
+    fn append_numbers(&mut self, numbers: &NumberPool, codes: &Codes) -> Result<(), crate::Error> {
+        fn rows<T: Default>(of: &NumberPool, codes: &[u32], read: impl Fn([u8; 8]) -> T) -> Vec<T> {
+            let at = |c: &u32| of.numbers().get((*c as usize).checked_sub(1)?);
+            let number = |c: &u32| at(c).map_or_else(T::default, |bytes| read(*bytes));
+            codes.iter().map(number).collect()
+        }
+        let (mut from, mut some) = (0usize, vec![0u32; ROWS.get()]);
+        while from < codes.len() {
+            some.truncate(codes.len().saturating_sub(from));
+            codes.copy_to(from, &mut some);
+            from = from.saturating_add(some.len());
+            let blank: Vec<bool> = match some.contains(&0) {
+                true => some.iter().map(|c| *c == 0).collect(),
+                false => Vec::new(),
+            };
+            let whole = || rows(numbers, &some, i64::from_le_bytes);
+            let double = || rows(numbers, &some, f64::from_le_bytes);
+            match numbers.kind() {
+                NumberKind::Int => self.extend_numbers(Numbers::Int(&whole()), &blank)?,
+                NumberKind::Decimal => self.extend_numbers(Numbers::Decimal(&whole()), &blank)?,
+                NumberKind::Real => self.extend_numbers(Numbers::Real(&double()), &blank)?,
+                NumberKind::DateTime => self.extend_numbers(Numbers::DateTime(&double()), &blank)?,
+            }
+        }
+        Ok(())
     }
 
     /// Appends rows given by their codes into `entries` (a dictionary), `None` for a blank row.
@@ -977,6 +1271,7 @@ impl CodedColumn {
         mut entries: Vec<CellValue>,
         codes: impl IntoIterator<Item = Option<u32>>,
     ) -> Result<(), crate::Error> {
+        self.write_out();
         let mut remap: Vec<u32> = vec![NONE; entries.len()];
         for c in codes {
             let code = match c {
@@ -1052,14 +1347,15 @@ impl CodedColumn {
                 *code = places.get(*code as usize).copied().unwrap_or(0);
             }
         }
-        column.codes = codes.into();
+        // (they are mapped onto those of a longer column, most often, and let go of)
+        column.codes = Codes::of_flat(codes);
         Ok(column)
     }
 
     /// Rows `start..end`, as a column of their own (its distinct values those of these rows).
     pub fn range(&self, start: usize, end: usize) -> Option<CodedColumn> {
         let codes = self.codes.range(start, end)?;
-        let mut remap: Vec<u32> = vec![NONE; self.values.len()];
+        let mut remap: Vec<u32> = vec![NONE; self.distinct_len()];
         if let Some(r) = remap.first_mut() {
             *r = 0;
         }
@@ -1067,7 +1363,7 @@ impl CodedColumn {
         for c in codes {
             let slot = remap.get_mut(c as usize)?;
             if *slot == NONE {
-                let v = self.values.get(c as usize)?;
+                let v = self.value(c)?;
                 *slot = out.code_of_ref(v).ok()?;
             }
             out.codes.push(*slot);
@@ -1084,8 +1380,12 @@ impl CodedColumn {
         &self,
         f: impl FnOnce(&[CellValue]) -> Vec<CellValue>,
     ) -> Result<CodedColumn, crate::Error> {
-        let mapped = f(&self.values);
-        if mapped.len() != self.values.len() {
+        self.with_values(&f(self.distinct()))
+    }
+
+    /// [`CodedColumn::map_distinct`] to `mapped`.
+    fn with_values(&self, mapped: &[CellValue]) -> Result<CodedColumn, crate::Error> {
+        if mapped.len() != self.distinct_len() {
             return Err(crate::Error::LimitExceeded(
                 "a mapping of distinct values changed their count".into(),
             ));
@@ -1100,7 +1400,7 @@ impl CodedColumn {
                 let v = mapped
                     .get(c as usize)
                     .ok_or_else(|| crate::Error::LimitExceeded("a code out of range".into()))?;
-                *slot = out.code_of_ref(v)?;
+                *slot = out.code_of_ref(v.into())?;
             }
             out.codes.push(*slot);
         }
@@ -1114,9 +1414,15 @@ impl CodedColumn {
         if self.is_canonical(storage) {
             return Ok(self);
         }
-        let mut out = match storage.changed(&self.values) {
+        let changed = match self.pool() {
+            Some(pool) => storage.changed_pool(pool),
+            // no text but maybe an empty one, which is stored as it is
+            None if self.text == 0 => None,
+            None => storage.changed(self.values.cells()),
+        };
+        let mut out = match changed {
             None => self,
-            Some(values) => self.map_distinct(|_| values)?,
+            Some(values) => self.with_values(&values)?,
         };
         out.canonical = Some(*storage);
         Ok(out)
@@ -1134,12 +1440,28 @@ impl CodedColumn {
         self.text
     }
 
+    /// Bytes its texts take: those of a pool with what is held beside them, and written out too if they were.
+    fn texts_bytes(&self) -> usize {
+        let Some(pool) = &self.pool else {
+            return self.text;
+        };
+        let cells = pool.cells.get().map_or(0, |cells| {
+            let each = cells.capacity().saturating_mul(size_of::<CellValue>());
+            each.saturating_add(self.text)
+        });
+        pool.texts.heap_bytes().saturating_add(cells)
+    }
+
+    /// Bytes its distinct values take, about, without what they are looked for in.
+    pub fn values_bytes(&self) -> usize {
+        self.values.heap_bytes().saturating_add(self.texts_bytes())
+    }
+
     /// Bytes this column holds in memory, about (codes, values, their text, the index).
     pub fn heap_bytes(&self) -> usize {
         self.codes
             .bytes()
-            .saturating_add(self.values.capacity().saturating_mul(size_of::<CellValue>()))
-            .saturating_add(self.text)
+            .saturating_add(self.values_bytes())
             .saturating_add(self.index.heap_bytes())
             .saturating_add(self.numbers.slots.capacity().saturating_mul(size_of::<Slot>()))
             .saturating_add(self.near.codes.capacity().saturating_mul(4))
@@ -1154,7 +1476,7 @@ impl CodedColumn {
 
     /// The indexes are made again if more values come.
     fn forget_indexes(&mut self) {
-        self.numbers = NumberIndex {
+        *self.numbers = NumberIndex {
             kind: self.numbers.kind,
             rising: self.numbers.rising,
             ..NumberIndex::default()
@@ -1217,22 +1539,28 @@ fn is_greater(a: CellRef<'_>, b: CellRef<'_>) -> bool {
     }
 }
 
+/// The kinds [`number_of`] tells of numbers.
+pub(crate) const INT: u64 = 1;
+pub(crate) const REAL: u64 = 2;
+pub(crate) const DATE_TIME: u64 = 5;
+pub(crate) const DECIMAL: u64 = 6;
+
 /// The kind and bits of a value of fixed size: two values are the same when both are.
-fn number_of(v: CellRef<'_>) -> Option<(u64, u64)> {
+pub(crate) fn number_of(v: CellRef<'_>) -> Option<(u64, u64)> {
     Some(match v {
         CellRef::Null | CellRef::Text(_) => return None,
-        CellRef::Int(n) => (1, n as u64),
-        CellRef::Real(x) => (2, x.to_bits()),
+        CellRef::Int(n) => (INT, n as u64),
+        CellRef::Real(x) => (REAL, x.to_bits()),
         CellRef::Bool(b) => (4, u64::from(b)),
-        CellRef::DateTime(x) => (5, x.to_bits()),
-        CellRef::Decimal(n) => (6, n as u64),
+        CellRef::DateTime(x) => (DATE_TIME, x.to_bits()),
+        CellRef::Decimal(n) => (DECIMAL, n as u64),
     })
 }
 
 fn hash_ref(v: CellRef<'_>) -> u64 {
     let Some((kind, bits)) = number_of(v) else {
         if let CellRef::Text(s) = v {
-            return hash_text(s.as_bytes());
+            return hash_folded(s.as_bytes());
         }
         let mut h = Fx(0);
         h.add(0);
@@ -1244,44 +1572,116 @@ fn hash_ref(v: CellRef<'_>) -> u64 {
     h.finish()
 }
 
-/// [`hash_of`] of the bytes of a text value: its words, the last ones from its end, over some of those before
-/// them. How many there are takes few branches: texts of a column differ in length, which no processor
-/// can predict.
+/// The bytes of `w` from A to Z made small letters, the others as they are.
+#[inline]
+pub(crate) fn lowered(w: u64) -> u64 {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x80 * LOW;
+    // (without a carry from one byte into the next)
+    let low = w & !HIGH;
+    let from_a = low.wrapping_add((0x80 - 0x41) * LOW);
+    let past_z = low.wrapping_add((0x80 - 0x5b) * LOW);
+    w | ((from_a & !past_z & !w & HIGH) >> 2)
+}
+
+/// The tag by which a text is looked up: the same for texts that differ by the case of ASCII letters alone,
+/// so that texts of different tags are known to be different values of a column (en-US).
+pub fn text_tag(text: &[u8]) -> u32 {
+    tag_of(hash_folded(text))
+}
+
+/// Some character of a text is no ASCII one ([`text_marks`]).
+pub(crate) const BEYOND_ASCII: u8 = 1;
+/// A character below the space, one that starts as U+FFFE and U+FFFF do, or a space at the end: the text may lose it when it is
+/// stored.
+pub(crate) const MAY_LOSE: u8 = 2;
+
+/// What the bytes of a text say of it, for [`TextRows::of_pages`]: these two, or neither.
+pub fn text_marks(text: &[u8]) -> u8 {
+    let (mut beyond, mut low) = (0u64, 0u64);
+    if let Some(last) = text.last_chunk::<8>() {
+        let mut word = |b: &[u8; 8]| {
+            let w = u64::from_le_bytes(*b);
+            beyond |= w;
+            // a byte with none of the three high bits is below the space
+            low |= !(w | w << 1 | w >> 1) & (0x40 * EACH);
+            // and one that is 0xef starts U+FFFE and U+FFFF, as others (a byte that is 0 here gives its high bit)
+            let other = w ^ (0xef * EACH);
+            low |= other.wrapping_sub(EACH) & !other & (0x80 * EACH);
+        };
+        text.as_chunks::<8>().0.iter().for_each(&mut word);
+        // (the end, some of its bytes twice)
+        word(last);
+    } else {
+        for b in text {
+            beyond |= u64::from(*b);
+            low |= u64::from((*b < b' ') | (*b == 0xef));
+        }
+    }
+    let lost = low != 0 || text.last() == Some(&b' ');
+    let beyond = beyond & (0x80 * EACH) != 0;
+    (u8::from(beyond) * BEYOND_ASCII) | (u8::from(lost) * MAY_LOSE)
+}
+
+/// [`hash_of`] of a text value: [`hash_text`] of its bytes but for the case of ASCII letters.
+#[inline]
+pub(crate) fn hash_folded(b: &[u8]) -> u64 {
+    hash_words(b, without_case)
+}
+
+const EACH: u64 = 0x0101_0101_0101_0101;
+
+/// `w` with one bit less in the bytes that may be letters: the same for a capital and its small letter, and
+/// for few other bytes (`_` and U+007F), which only have the same tag then.
+#[inline]
+fn without_case(w: u64) -> u64 {
+    w | (w & (0x40 * EACH)) >> 1
+}
+
+/// Whether two texts are the same but for the case of ASCII letters.
+pub(crate) fn same_folded(a: &[u8], b: &[u8]) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// The hash of the bytes of a text.
 #[inline]
 pub(crate) fn hash_text(b: &[u8]) -> u64 {
-    let mut h = Fx(3 ^ (b.len() as u64).rotate_left(56));
-    if let Some(end) = b.last_chunk::<32>() {
-        // a long text is taken by four words at once, which do not wait for one another
-        let mut lanes = [1, 2, 3, 4].map(|k: u64| Fx(h.0 ^ k));
-        for four in b.as_chunks::<32>().0.iter().chain([end]) {
-            for (lane, w) in lanes.iter_mut().zip(four.as_chunks::<8>().0) {
-                lane.add(u64::from_le_bytes(*w));
-            }
-        }
-        lanes.into_iter().for_each(|lane| h.add(lane.0));
-        return h.finish();
+    hash_words(b, |w| w)
+}
+
+/// A hash of the words of a text, `of` each, two at a time: the last ones from its end, over some of those
+/// before them. How many there are takes few branches: texts of a column differ in length, which no processor
+/// can predict.
+#[inline]
+fn hash_words(b: &[u8], of: impl Fn(u64) -> u64) -> u64 {
+    const FIRST: u64 = 0x9e37_79b9_7f4a_7c15;
+    const SECOND: u64 = 0x517c_c1b7_2722_0a95;
+    let two = |h: u64, first: u64, second: u64| {
+        let both = u128::from(of(first) ^ h) * u128::from(of(second) ^ SECOND);
+        (both >> 64) as u64 ^ both as u64
+    };
+    let h = (b.len() as u64 ^ FIRST).wrapping_mul(FIRST);
+    let word = |b: &[u8; 8]| u64::from_le_bytes(*b);
+    if let Some(end) = b.last_chunk::<16>() {
+        let before = b.get(..b.len() - 1).unwrap_or_default().as_chunks::<16>().0;
+        return before.iter().chain([end]).fold(h, |h, words| {
+            let [first, second] = words.as_chunks::<8>().0 else {
+                return h;
+            };
+            two(h, word(first), word(second))
+        });
     }
-    if let (Some(start), Some(end)) = (b.first_chunk::<16>(), b.last_chunk::<16>()) {
-        for w in start.as_chunks::<8>().0.iter().chain(end.as_chunks::<8>().0) {
-            h.add(u64::from_le_bytes(*w));
-        }
-        return h.finish();
+    if let (Some(first), Some(last)) = (b.first_chunk::<8>(), b.last_chunk::<8>()) {
+        return two(h, word(first), word(last));
     }
-    let last = match (b.last_chunk::<8>(), b.first_chunk::<4>(), b.last_chunk::<4>()) {
-        (Some(end), ..) => {
-            if let Some(start) = b.first_chunk::<8>() {
-                h.add(u64::from_le_bytes(*start));
-            }
-            u64::from_le_bytes(*end)
-        }
-        (None, Some(start), Some(end)) => {
-            u64::from(u32::from_le_bytes(*start)) | u64::from(u32::from_le_bytes(*end)) << 32
+    let only = match (b.first_chunk::<4>(), b.last_chunk::<4>()) {
+        (Some(first), Some(last)) => {
+            u64::from(u32::from_le_bytes(*first)) | u64::from(u32::from_le_bytes(*last)) << 32
         }
         // fewer than four bytes
         _ => b.iter().fold(0, |w, c| w << 8 | u64::from(*c)),
     };
-    h.add(last);
-    h.finish()
+    two(h, only, only)
 }
 
 /// A small multiplicative hash (the values are ours, not an attacker's choice of collisions

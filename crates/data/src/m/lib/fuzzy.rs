@@ -295,7 +295,7 @@ fn fuzzy_group(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         return unsupported("`Table.FuzzyGroup` with SimilarityColumnName");
     }
     let (groups, key_values, _) = clusters(interp, &t, &kc, &o)?;
-    aggregate(interp, &t, &kc, &aggs, &groups, key_values)
+    aggregate(interp, arg(a, 0), &kc, &aggs, &groups, key_values)
 }
 
 /// The groups of `Table.FuzzyGroup`: the rows of each, its key values, and the row they come from.

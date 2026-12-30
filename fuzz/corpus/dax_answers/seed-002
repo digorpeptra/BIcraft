@@ -1,0 +1,1 @@
+EVALUATE GROUPBY(SELECTCOLUMNS(S, "g", LEFT(S[Tag], 1), "v", S[Qty] * S[Weight]), [g], "s", SUMX(CURRENTGROUP(), [v]))

@@ -14,7 +14,7 @@ use std::rc::Rc;
 use super::list::{eq_ci, ignore_case};
 use super::{conv_err, func};
 use crate::m::eval::{Interp, compare_values};
-use crate::m::value::{Func, Native, Record, Res, Table, Value, expr_err};
+use crate::m::value::{Func, Native, Record, Res, Table, Value, expr_err, missing_field};
 
 /// Whether a function given as a criterion takes one value (a key selector) rather than two (a
 /// comparer). A library function with optional parameters (`Text.Lower`) is a key selector.
@@ -97,11 +97,11 @@ impl Equation {
         self.ignore_case
     }
 
-    /// The value compared for `x`.
+    /// The value compared for `x`, without its metadata.
     pub(crate) fn key(&self, interp: &mut Interp, x: &Value) -> Res<Value> {
         match &self.key {
             Some(f) => interp.call(f, vec![x.clone()]),
-            None => Ok(x.clone()),
+            None => Ok(x.plain().clone()),
         }
     }
 
@@ -169,11 +169,11 @@ impl Comparison {
         Ok(())
     }
 
-    /// The value compared for `x`.
+    /// The value compared for `x`, without its metadata.
     pub(crate) fn key(&self, interp: &mut Interp, x: &Value) -> Res<Value> {
         match &self.key {
             Some(f) => interp.call(f, vec![x.clone()]),
-            None => Ok(x.clone()),
+            None => Ok(x.plain().clone()),
         }
     }
 
@@ -324,7 +324,7 @@ impl RowEquation {
         rec: &Rc<Record>,
         exact: bool,
     ) -> Res<bool> {
-        let missing = |n: &str| expr_err(format!("The field '{n}' of the record wasn't found."));
+        let missing = |n: &str| missing_field(n, &Value::Record(rec.clone()));
         match self {
             Self::Columns(cols) => {
                 for (n, by) in cols {

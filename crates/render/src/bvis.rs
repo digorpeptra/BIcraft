@@ -463,10 +463,10 @@ impl Opts<'_> {
         }
     }
 
-    /// Bar `p` with the border the options set (`outline`).
+    /// Bar or point `p` with the border the options set (`outline`).
     pub(crate) fn outlined(&self, mut p: Prim, k: &Look) -> Prim {
         if self.flag("outline", "show", false)
-            && let Prim::Rect { deco, .. } = &mut p
+            && let Prim::Rect { deco, .. } | Prim::Circle { deco, .. } = &mut p
         {
             deco.stroke = self.color("outline", "color", k.label);
             deco.sw = r2(self.num("outline", "width", 1.0, 0.5, 10.0));
@@ -527,6 +527,15 @@ pub(crate) struct Title {
 }
 
 impl Title {
+    /// The title in a visual `h` high: none in a low one (`crate::room`).
+    pub(crate) fn within(mut self, h: f64) -> Self {
+        if !crate::room::titled(h) {
+            self.s.clear();
+            self.h = 0.0;
+        }
+        self
+    }
+
     /// Draws the title along the bottom, its row ending at `foot`.
     pub(crate) fn below(&self, out: &mut Vec<Prim>, k: &Look, left: f64, right: f64, foot: f64) {
         if !self.s.is_empty() {
@@ -776,7 +785,8 @@ pub(crate) fn y_labels(
     if !t.shown(true) {
         return;
     }
-    for v in &d.ticks {
+    let every = crate::room::ticks(d, bottom - top, t.set.size);
+    for v in d.ticks.iter().step_by(every) {
         out.push(dressed(
             text(
                 x,
@@ -982,6 +992,8 @@ pub struct Units {
     pub faded: Vec<usize>,
     /// The legend whose entries overflow its row.
     pub legend: Option<crate::legends::LegendView>,
+    /// The scroll bar of the items without room.
+    pub scroll: Option<crate::chart_pack::table::Scroll>,
     /// What the layout leaves out past its limits.
     pub cuts: crate::cuts::Cuts,
 }
@@ -1022,15 +1034,26 @@ pub fn layout_units(
             u.cuts.say(&mut out, &o.look(), lang_in(data), w, h);
         }
     }
-    if u.cuts.empty() {
+    let items = data.cols.iter().map(|c| c.cells.len()).max().unwrap_or(0);
+    let unplaced = u.cuts.unplaced(!u.hits.is_empty(), items, w, h);
+    if u.cuts.empty() || unplaced {
         out.clear();
+        u.scroll = None;
+        if unplaced {
+            u.units.clear();
+            u.legend = None;
+        }
     }
-    u.cuts.say_empty(&mut out, &o.look(), lang_in(data), w, h);
+    u.cuts
+        .say_empty(&mut out, &o.look(), lang_in(data), (w, h), items);
     // from right to left when the Style card says so (`crate::direction`)
     if data.turned(o) {
         crate::direction::mirror(&mut out, w, &[]);
         if let Some(l) = &mut u.legend {
             l.mirror(w);
+        }
+        if let Some(s) = &mut u.scroll {
+            s.mirror(w);
         }
     }
     Ok((out, u))
@@ -1105,6 +1128,7 @@ pub(crate) fn body(
             o.insert("$text".into(), t.clone());
         }
     }
+    crate::item_scroll::Reader::add(&mut opts, ctx);
     if crate::reads_rtl(v) {
         crate::direction::set(&mut opts["style"], "direction");
     }
@@ -1131,6 +1155,7 @@ pub(crate) fn body(
     let ids = own_hits::id_cols(ds, &[id_role]);
     own_hits::draw(cv, &prims, &targets, v, ds, &ids, ctx);
     crate::legends::regions(cv, units.legend.as_ref(), ctx);
+    crate::chart_pack::table::scroll_regions(cv, ctx, units.scroll.as_slice(), 0);
     Ok(units.cuts.note())
 }
 

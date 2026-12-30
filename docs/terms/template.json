@@ -95,6 +95,14 @@
     {"en": "warning", "note": "", "to": "", "source": ""},
     {"en": "bug report", "note": "no report of Power BI", "to": "", "source": ""},
     {"en": "data bar", "note": "in the cells of a table", "to": "", "source": ""},
-    {"en": "trend line", "note": "", "to": "", "source": ""}
+    {"en": "trend line", "note": "", "to": "", "source": ""},
+    {"en": "annotation", "note": "of a model, a table or a column", "to": "", "source": ""},
+    {"en": "cache", "note": "what is kept to answer sooner", "to": "", "source": ""},
+    {"en": "custom visual", "note": "a visual that does not come with Power BI", "to": "", "source": ""},
+    {"en": "environment variable", "note": "of the system", "to": "", "source": ""},
+    {"en": "identifier", "note": "of an object or a document", "to": "", "source": ""},
+    {"en": "lineage", "note": "what an object is made from", "to": "", "source": ""},
+    {"en": "placeholder", "note": "what stands in place of a value or a visual", "to": "", "source": ""},
+    {"en": "synonym", "note": "of a name, for questions in natural language", "to": "", "source": ""}
   ]
 }

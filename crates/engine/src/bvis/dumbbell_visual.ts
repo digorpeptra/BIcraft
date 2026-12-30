@@ -9,7 +9,7 @@ import { Unit, optColor, optFlag, textAt } from "./common";
 import { paneText } from "./spec";
 import { Look, color as colorOf, lookOf } from "./runtime/style";
 import { colorsOf, layout, legendAt, legendTitleText } from "./dumbbell";
-import { BVisual, Def, axisCard, plotCard, rowTooltip, titlePane } from "./host";
+import { BVisual, Def, axisCard, outlineCard, plotCard, rowTooltip, titlePane } from "./host";
 import { card, color, colorRule, dropdown, group, textInput, toggle } from "./runtime/formatting";
 import { word } from "./runtime/strings";
 
@@ -54,6 +54,7 @@ const DEF: Def = {
             ]),
             axisCard(o, locale),
             plotCard(o, locale),
+            outlineCard(o, locale),
             card("legend", word(locale, "Legend"), [
                 group("legend_group", word(locale, "Legend"), [
                     dropdown("legend", "position", word(locale, "Position"), legendAt(o), [

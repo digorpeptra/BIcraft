@@ -2766,6 +2766,8 @@ fn write_data_model(
     }
     let out = editor
         .into_refreshed(&g.model, g.data, &g.partitions, &refresh, None)
+        .map_err(|e| e.to_string())?
+        .into_vec()
         .map_err(|e| e.to_string())?;
     Ok((out, r.data.len(), kept))
 }

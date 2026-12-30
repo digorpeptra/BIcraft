@@ -1,5 +1,5 @@
 //! The render context (theme, culture, model formats), each visual's format and its data set:
-//! the snapshot's evaluated rows, or deterministic made-up values when there are none. Ported
+//! the snapshot's evaluated rows, and nothing when there are none. Ported
 //! from the live viewer (`crates/view/src/page.html`: `renderCtx`, `visFormat`, `dataset`,
 //! `chartData`).
 
@@ -16,9 +16,6 @@ use crate::fonts::FontBook;
 use crate::places::Meaning;
 
 pub const PT: f32 = 4.0 / 3.0;
-/// The viewer's placeholder phase range (kept as written there, not 2π).
-#[allow(clippy::approx_constant)]
-const PHASE_SPAN: f64 = 6.28;
 
 /// The data colours of the snapshot's report theme `t` (`report.theme`), in series order: the
 /// theme's own, else the classic palette for a report without a theme collection (as Desktop
@@ -139,6 +136,10 @@ pub fn nk(v: &Value, k: &str, d: f64) -> f64 {
 pub fn fin(v: &Value) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite())
 }
+/// The number a value is, an infinite one too ([`crate::fmt::infinite`]).
+pub fn amount(v: &Value) -> Option<f64> {
+    fin(v).or_else(|| crate::fmt::infinite(v))
+}
 pub fn clip(s: &str, n: usize) -> String {
     if s.chars().count() > n {
         let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
@@ -187,7 +188,7 @@ pub fn cmp_raw(lang: TextOrder, a: &Value, b: &Value) -> std::cmp::Ordering {
         (false, true) => return Ordering::Greater,
         _ => {}
     }
-    if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
+    if let (Some(x), Some(y)) = (amount(a), amount(b)) {
         return x.partial_cmp(&y).unwrap_or(Ordering::Equal);
     }
     lang.compare(&st(a), &st(b))
@@ -793,11 +794,17 @@ impl<'a> Ctx<'a> {
             ) * PT,
             text_px: clampf(nk(t, "font_size", 10.0) as f32, 6.0, 40.0) * PT,
             chart_px: if classic { CLASSIC_LABEL_PT as f32 } else { 9.0 } * PT,
-            loc: Locale::new(
-                culture
-                    .or_else(|| get(model, "culture").as_str())
-                    .unwrap_or("en-US"),
-            ),
+            loc: Locale {
+                infinity: match sk(get(get(snap, "ui"), "strings"), "infinity") {
+                    "" => "Infinity".into(),
+                    t => clip(t, 40),
+                },
+                ..Locale::new(
+                    culture
+                        .or_else(|| get(model, "culture").as_str())
+                        .unwrap_or("en-US"),
+                )
+            },
             order: TextOrder::for_culture(get(model, "culture").as_str()),
             identity: TextIdentity::for_culture(get(model, "culture").as_str()),
             fmts,
@@ -940,6 +947,12 @@ pub struct Col {
     pub image: bool,
     /// What its texts name, from the column's data category.
     pub place: Meaning,
+    /// The levels of totals that were not computed and that its rows do not add up to, as
+    /// [`Level`] counts them; (0, 0) is the grand total (`total_missing`).
+    pub untotalled: Vec<(usize, usize)>,
+    /// Whether it is the secondary axis' value that the legend of a line chart splits, having no other
+    /// ([`second_axis_alone`]).
+    pub second_axis: bool,
 }
 
 /// The formats of a column whose values have their own ([`CellFormats`]).
@@ -952,6 +965,11 @@ pub struct OwnFmts {
 }
 
 impl Col {
+    /// Whether the total of the level of `rows` row fields and `cols` column fields was not computed.
+    pub fn untotalled_at(&self, rows: usize, cols: usize) -> bool {
+        self.untotalled.contains(&(rows, cols))
+    }
+
     pub fn cf(&self) -> ColFmt {
         ColFmt {
             fmt: self.fmt.clone(),
@@ -1001,6 +1019,7 @@ pub fn is_num_col(c: &Col, rows: &[Vec<Value>], i: usize) -> bool {
             .take(20)
             .filter_map(|r| r.get(i))
             .find(|x| !x.is_null())
+            .filter(|x| crate::fmt::infinite(x).is_none())
             .and_then(Value::as_str)
             .is_some_and(|s| !crate::fmt::is_iso_date(s))
     };
@@ -1013,7 +1032,7 @@ pub fn is_num_col(c: &Col, rows: &[Vec<Value>], i: usize) -> bool {
     for r in rows.iter().take(20) {
         match r.get(i) {
             Some(Value::Null) | None => continue,
-            Some(x) => return x.is_number(),
+            Some(x) => return amount(x).is_some(),
         }
     }
     false
@@ -1136,6 +1155,8 @@ fn field_col(f: &Value, ctx: &Ctx<'_>) -> Col {
             .get(&(t.to_string(), n.to_string()))
             .copied()
             .unwrap_or_default(),
+        untotalled: Vec::new(),
+        second_axis: false,
     }
 }
 
@@ -1171,6 +1192,8 @@ fn data_col(c: &Value, fields: &[Value], ctx: &Ctx<'_>) -> Col {
             sort_keys: None,
             image: false,
             place: Meaning::Any,
+            untotalled: Vec::new(),
+            second_axis: false,
         },
     };
     let rc = match role_class(role) {
@@ -1229,7 +1252,19 @@ fn data_col(c: &Value, fields: &[Value], ctx: &Ctx<'_>) -> Col {
             ..SparkStyle::of(get(c, "sparkline"))
         }),
         sort_keys: sort_keys_of(c).map(std::sync::Arc::new),
+        untotalled: untotalled(c),
+        second_axis: false,
     }
+}
+
+/// The levels at which column `c` of the data has no total (`total_missing`), at most 81.
+fn untotalled(c: &Value) -> Vec<(usize, usize)> {
+    let at = |l: &Value, i: usize| l.get(i)?.as_u64().and_then(|n| usize::try_from(n).ok());
+    arr(get(c, "total_missing"))
+        .iter()
+        .take(81)
+        .filter_map(|l| Some((at(l, 0)?, at(l, 1)?)))
+        .collect()
 }
 
 /// A sparkline column's look (`data.columns[].sparkline`, from the visual's
@@ -1437,7 +1472,7 @@ fn formats(
 
 #[derive(Debug, Clone, Default)]
 pub struct Dataset {
-    pub fake: bool,
+    /// No field, or no values for them.
     pub empty: bool,
     pub cols: Vec<Col>,
     pub rows: Vec<Vec<Value>>,
@@ -1449,10 +1484,9 @@ pub struct Dataset {
     pub unformatted_values: Option<String>,
     /// Filters were ignored (the reason).
     pub note: Option<String>,
-    /// Why the values are made up.
-    pub reason: Option<String>,
     /// The engine's total row (one cell per column, evaluated in the grand-total filter
-    /// context); `None`: the renderer adds the additive columns up.
+    /// context); `None`: the renderer adds the additive columns up, but for those that say they
+    /// have none ([`Col::untotalled_at`]).
     pub totals: Option<Vec<Value>>,
     /// Why conditional formatting that reads measures was not applied.
     pub unformatted: Option<String>,
@@ -1491,6 +1525,8 @@ pub struct Dataset {
     pub legend: Vec<Value>,
     /// `data.highlights`: the highlighted part of each row (a selection in another visual).
     pub hl: Option<Vec<Vec<Value>>>,
+    /// `data.line_highlights`: the lit values of a line beside a legend, a row for each category.
+    pub line_hl: Option<Vec<Vec<Value>>>,
     /// `data.row_colors`: colours a conditional format sets row by row on a property of
     /// BIcraft's own visuals (`object.property` to one `#RRGGBB` or `None` per row).
     pub row_colors: std::collections::BTreeMap<String, Vec<Option<String>>>,
@@ -1512,6 +1548,18 @@ pub struct GradientLegend {
 }
 
 impl Dataset {
+    /// What a chart draws for a wider group than its rows, as the engine evaluated it (a combo's line
+    /// beside a legend, a donut's number, a waterfall's columns with a breakdown: G1170); `None`:
+    /// its rows add up to it.
+    pub fn wider(&self) -> Option<&Level> {
+        self.subtotals.first().filter(|l| l.cols == 0)
+    }
+
+    /// Whether [`Dataset::wider`] could not be computed for column `c`, whose rows do not add up to it.
+    pub fn no_wider(&self, c: usize) -> bool {
+        self.cols.get(c).is_some_and(|c| !c.untotalled.is_empty())
+    }
+
     /// How the value of row `row`, column `col` displays.
     pub fn cf(&self, row: usize, col: usize) -> Option<ColFmt> {
         Some(self.cols.get(col)?.cf_as(self.fmts.get(row, col)))
@@ -1648,7 +1696,7 @@ fn err_rows(d: &Value) -> Vec<ErrRows> {
         arr(x)
             .iter()
             .take(MAX_ROWS)
-            .map(|n| fin(n).map(|n| n.clamp(-1e15, 1e15)))
+            .map(|n| fin(n).map(|n| n.clamp(-MOST_DRAWN, MOST_DRAWN)))
             .collect()
     };
     arr(get(d, "error_bars"))
@@ -1665,7 +1713,8 @@ fn err_rows(d: &Value) -> Vec<ErrRows> {
 }
 
 /// One subtotal level of a matrix: the leading `rows` row fields and `cols` column fields kept,
-/// one row per member combination (a cell per column, null under the dropped fields).
+/// one row per member combination (a cell per column, null under the dropped fields). A chart's
+/// one level is what it draws without its legend, its slices or its breakdown ([`Dataset::wider`]).
 #[derive(Debug, Clone, Default)]
 pub struct Level {
     pub rows: usize,
@@ -1673,6 +1722,8 @@ pub struct Level {
     pub data: Vec<Vec<Value>>,
     /// The formats of its values.
     pub fmts: CellFormats,
+    /// The bounds of the error bars of its rows.
+    pub errs: Vec<ErrRows>,
 }
 
 /// `data.subtotals` (at most 64 levels).
@@ -1692,6 +1743,7 @@ fn levels(d: &Value, fmts: &[CellFormats]) -> Vec<Level> {
                     .cloned()
                     .collect(),
                 fmts: fmts.get(i).cloned().unwrap_or_default(),
+                errs: err_rows(l),
             })
         })
         .collect()
@@ -1892,7 +1944,7 @@ pub fn fields_left(v: &Value) -> usize {
         .count()
 }
 
-pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
+pub fn dataset(v: &Value, ctx: &Ctx<'_>) -> Dataset {
     let fields: Vec<Value> = arr(get(v, "fields"))
         .iter()
         .filter(|f| f.is_object())
@@ -1979,14 +2031,12 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                     .filter(|r| !r.is_empty())
                     .map(|r| clip(r, 600)),
                 legend: Vec::new(),
-                fake: false,
                 empty: false,
                 cols,
                 rows,
                 truncated: get(d, "truncated") == &Value::Bool(true),
                 styles,
                 note,
-                reason: None,
                 totals: get(d, "totals").as_array().cloned(),
                 unformatted: Some(sk(d, "formatting_ignored_reason"))
                     .filter(|r| !r.is_empty())
@@ -2012,16 +2062,8 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                 analytics: Analytics::of(d),
                 gradient: gradient_legend(get(d, "gradient_legend")),
                 row_colors: crate::bvis::fills_of(get(d, "row_colors")),
-                hl: get(d, "highlights").as_array().map(|a| {
-                    a.iter()
-                        .take(MAX_ROWS)
-                        .map(|x| {
-                            x.as_array()
-                                .map(|r| r.iter().take(MAX_FIELDS).cloned().collect())
-                                .unwrap_or_default()
-                        })
-                        .collect()
-                }),
+                hl: lit(get(d, "highlights")),
+                line_hl: lit(get(d, "line_highlights")),
             };
             for i in 0..ds.cols.len() {
                 if ds.cols.get(i).is_some_and(|c| c.spark.is_some()) {
@@ -2042,33 +2084,35 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
             if hidden.iter().any(|h| *h) {
                 drop_hidden(&mut ds, &hidden);
             }
+            if sk(v, "type").eq_ignore_ascii_case("lineChart") {
+                second_axis_alone(&mut ds.cols);
+            }
             return ds;
         }
     }
-    if fields.is_empty() {
-        return Dataset {
-            empty: true,
-            ..Dataset::default()
-        };
+    // no values: none is made up ([`crate::without`] says why)
+    Dataset {
+        empty: true,
+        ..Dataset::default()
     }
-    let why = if d.is_object() {
-        let mut parts = vec![if sk(d, "status").is_empty() {
-            "?".to_string()
-        } else {
-            sk(d, "status").to_string()
-        }];
-        let r = clip(sk(d, "reason"), 400);
-        if !r.is_empty() {
-            parts.push(r);
-        }
-        parts.join(": ")
-    } else {
-        "no data in the snapshot".to_string()
-    };
-    let mut ds = fake_data(v, kind, &fields, ctx);
-    ds.fake = true;
-    ds.reason = Some(format!("made-up values: {why}"));
-    ds
+}
+
+/// The rows of a highlight, as many cells of each as columns are read.
+fn lit(rows: &Value) -> Option<Vec<Vec<Value>>> {
+    let cells = |x: &Value| -> Vec<Value> { arr(x).iter().take(MAX_FIELDS).cloned().collect() };
+    Some(rows.as_array()?.iter().take(MAX_ROWS).map(cells).collect())
+}
+
+/// A line chart with a legend whose only values are on the secondary axis draws a line for each member of
+/// the legend, its axis on the right (Power BI Desktop 2.161.851.0, G1180): those values are the ones split.
+fn second_axis_alone(cols: &mut [Col]) {
+    let has = |rc: Rc| cols.iter().any(|c| c.rc == rc);
+    if !has(Rc::Leg) || has(Rc::Val) || has(Rc::None) {
+        return;
+    }
+    for c in cols.iter_mut().filter(|c| c.rc == Rc::Y2) {
+        (c.rc, c.second_axis) = (Rc::Val, true);
+    }
 }
 
 /// `ds` without the columns `hidden` flags (their cells, totals, subtotals, styles, highlights
@@ -2087,6 +2131,17 @@ fn drop_hidden(ds: &mut Dataset, hidden: &[bool]) {
         }
     }
     let moved = |c: usize| new_of.get(c).copied().flatten();
+    let bars = |e: &mut Vec<ErrRows>| {
+        *e = std::mem::take(e)
+            .into_iter()
+            .filter_map(|e| {
+                Some(ErrRows {
+                    column: moved(e.column)?,
+                    ..e
+                })
+            })
+            .collect();
+    };
     let keep_row = |r: &[Value]| -> Vec<Value> {
         r.iter()
             .enumerate()
@@ -2111,9 +2166,10 @@ fn drop_hidden(ds: &mut Dataset, hidden: &[bool]) {
             *r = keep_row(r);
         }
         l.fmts = l.fmts.moved(moved);
+        bars(&mut l.errs);
     }
     ds.fmts = ds.fmts.moved(moved);
-    if let Some(h) = &mut ds.hl {
+    for h in [&mut ds.hl, &mut ds.line_hl].into_iter().flatten() {
         for r in h.iter_mut() {
             *r = keep_row(r);
         }
@@ -2122,13 +2178,7 @@ fn drop_hidden(ds: &mut Dataset, hidden: &[bool]) {
         .into_iter()
         .filter_map(|((r, c), st)| new_of.get(c).copied().flatten().map(|c| ((r, c), st)))
         .collect();
-    ds.errs = std::mem::take(&mut ds.errs)
-        .into_iter()
-        .filter_map(|mut e| {
-            e.column = new_of.get(e.column).copied().flatten()?;
-            Some(e)
-        })
-        .collect();
+    bars(&mut ds.errs);
     ds.analytics.anomalies =
         std::mem::take(&mut ds.analytics.anomalies).and_then(|(c, rows)| Some((moved(c)?, rows)));
     ds.analytics.forecast = std::mem::take(&mut ds.analytics.forecast).and_then(|f| {
@@ -2144,201 +2194,6 @@ fn drop_hidden(ds: &mut Dataset, hidden: &[bool]) {
             Some(l)
         })
         .collect();
-}
-
-// --- placeholder values (the viewer's deterministic PRNG) ------------------------------------
-
-fn hash32(s: &str) -> u32 {
-    let mut x: u32 = 2_166_136_261;
-    for c in s.encode_utf16() {
-        x ^= u32::from(c);
-        x = x.wrapping_mul(16_777_619);
-    }
-    x
-}
-
-/// mulberry32, seeded like the viewer.
-struct Rng(u32);
-impl Rng {
-    fn new(seed: &str) -> Rng {
-        let h = hash32(seed);
-        Rng(if h == 0 { 1 } else { h })
-    }
-    fn next(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x6D2B_79F5);
-        let a = self.0;
-        let mut t = (a ^ (a >> 15)).wrapping_mul(1 | a);
-        t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t)) ^ t;
-        f64::from(t ^ (t >> 14)) / 4_294_967_296.0
-    }
-}
-
-fn domain_size(kind: &str, rc: Rc) -> usize {
-    if rc == Rc::Leg || rc == Rc::Col {
-        return 3;
-    }
-    match kind {
-        "line" | "area" | "combo" | "comboS" | "kpi" => 12,
-        "pie" | "donut" => 5,
-        "table" => 10,
-        "matrix" => 4,
-        "slicer" | "slicerList" | "slicerTiles" | "slicerText" => 6,
-        "multiRow" => 3,
-        "card" | "cardNew" | "gauge" => 1,
-        _ => 6,
-    }
-}
-
-fn fake_domain(c: &Col, n: usize, ctx: &Ctx<'_>) -> Vec<Value> {
-    let nm = c.name.to_lowercase();
-    let t = c.typ.to_lowercase();
-    (0..n)
-        .map(|i| {
-            if t.contains("date") || t.contains("time") {
-                Value::from(format!("2025-{:02}-01", i % 12 + 1))
-            } else if ["année", "annee", "year", "jahr", "año", "anno"]
-                .iter()
-                .any(|k| nm.contains(k))
-            {
-                Value::from(2026 - n as i64 + i as i64)
-            } else if c.is_num_type() {
-                Value::from(i as i64 + 1)
-            } else if t.contains("bool") {
-                Value::from(i % 2 == 0)
-            } else if ["mois", "month", "monat", "mes"].iter().any(|k| nm.contains(k)) {
-                Value::from(month_name(i, &ctx.loc))
-            } else {
-                let letter = char::from(b'A' + (i % 26) as u8);
-                let suffix = if i >= 26 {
-                    (i / 26).to_string()
-                } else {
-                    String::new()
-                };
-                Value::from(format!("{} {letter}{suffix}", clip(&c.name, 14)))
-            }
-        })
-        .collect()
-}
-
-const ZIP: [&str; 6] = [
-    "table",
-    "slicer",
-    "slicerList",
-    "slicerTiles",
-    "slicerText",
-    "multiRow",
-];
-
-fn fake_data(v: &Value, kind: &str, fields: &[Value], ctx: &Ctx<'_>) -> Dataset {
-    let seed = if sk(v, "name").is_empty() {
-        if sk(v, "type").is_empty() {
-            "visual"
-        } else {
-            sk(v, "type")
-        }
-    } else {
-        sk(v, "name")
-    };
-    let mut rng = Rng::new(seed);
-    let cols: Vec<Col> = fields.iter().map(|f| field_col(f, ctx)).collect();
-    let is_n: Vec<bool> = cols.iter().map(Col::is_num_type).collect();
-    let dims: Vec<usize> = cols
-        .iter()
-        .zip(&is_n)
-        .map(|(c, n)| if *n { 0 } else { domain_size(kind, c.rc) })
-        .collect();
-    let domains: Vec<Vec<Value>> = cols
-        .iter()
-        .zip(&dims)
-        .map(|(c, d)| fake_domain(c, *d, ctx))
-        .collect();
-    const BASES: [f64; 7] = [
-        900.0,
-        4200.0,
-        12500.0,
-        86000.0,
-        240_000.0,
-        1_350_000.0,
-        4_700_000.0,
-    ];
-    let bases: Vec<f64> = cols
-        .iter()
-        .map(|c| {
-            if fmt_parts(&c.fmt).pct {
-                0.15 + rng.next() * 0.5
-            } else {
-                BASES.get((rng.next() * 7.0) as usize).copied().unwrap_or(900.0)
-            }
-        })
-        .collect();
-    let phases: Vec<f64> = cols.iter().map(|_| rng.next() * PHASE_SPAN).collect();
-    let dim_idx: Vec<usize> = (0..cols.len())
-        .filter(|i| !is_n.get(*i).copied().unwrap_or(true))
-        .collect();
-    let mut combos: Vec<Vec<usize>> = vec![Vec::new()];
-    if !dim_idx.is_empty() && ZIP.contains(&kind) {
-        let m = dim_idx
-            .iter()
-            .map(|i| dims.get(*i).copied().unwrap_or(1))
-            .max()
-            .unwrap_or(1);
-        combos = (0..m)
-            .map(|r| {
-                dim_idx
-                    .iter()
-                    .map(|i| r % dims.get(*i).copied().unwrap_or(1).max(1))
-                    .collect()
-            })
-            .collect();
-    } else {
-        for i in &dim_idx {
-            let mut next = Vec::new();
-            for c in &combos {
-                for k in 0..dims.get(*i).copied().unwrap_or(0) {
-                    if next.len() >= 240 {
-                        break;
-                    }
-                    let mut c2 = c.clone();
-                    c2.push(k);
-                    next.push(c2);
-                }
-            }
-            combos = next;
-        }
-    }
-    let rows = combos
-        .iter()
-        .enumerate()
-        .map(|(r, c)| {
-            cols.iter()
-                .enumerate()
-                .map(|(i, col)| {
-                    if !is_n.get(i).copied().unwrap_or(false) {
-                        let pos = dim_idx.iter().position(|d| *d == i).unwrap_or(0);
-                        let k = c.get(pos).copied().unwrap_or(0);
-                        return domains
-                            .get(i)
-                            .and_then(|d| d.get(k))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                    }
-                    let base = bases.get(i).copied().unwrap_or(1.0);
-                    let ph = phases.get(i).copied().unwrap_or(0.0);
-                    let x = base * (0.62 + 0.25 * (r as f64 * 0.7 + ph).sin() + 0.22 * rng.next());
-                    if fmt_parts(&col.fmt).pct {
-                        Value::from((x * 1000.0).round() / 1000.0)
-                    } else {
-                        Value::from(x.round())
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    Dataset {
-        cols,
-        rows,
-        ..Dataset::default()
-    }
 }
 
 // --- visual format ---------------------------------------------------------------------------
@@ -3047,6 +2902,17 @@ pub struct ChartData {
     pub among: Option<(usize, usize)>,
 }
 
+impl ChartData {
+    /// Leaves out the infinite values: no share of a whole is told with one.
+    pub(crate) fn only_finite(&mut self) {
+        let finite = |x: &mut Option<f64>| *x = x.filter(|x| x.is_finite());
+        for s in &mut self.series {
+            s.vals.iter_mut().for_each(finite);
+            s.hvals.iter_mut().flatten().for_each(finite);
+        }
+    }
+}
+
 pub const BLANK: &str = "(Blank)";
 
 /// Items laid out from the reader's first one at least (a chart shows fewer).
@@ -3074,11 +2940,15 @@ pub(crate) fn laid_out(held: std::ops::Range<usize>, all: usize, want: usize) ->
 
 /// Most series a chart draws: a stack that left some out would be too low without a word.
 /// BIcraft's limit.
-const MAX_SERIES: usize = 60;
+pub(crate) const MAX_SERIES: usize = 60;
 
-/// How many series past [`MAX_SERIES`] a chart of `ds` leaves out: the legend's values, over the
+/// Most members of the Details well that a pie or a donut draws, a slice each: as many as the rows a visual is given
+/// at first, since the shares are of what is drawn (G1193). BIcraft's limit.
+pub(crate) const MAX_DETAILS: usize = 1000;
+
+/// How many series past the `most` it draws a chart of `ds` leaves out: the legend's values, over the
 /// whole result when a window says them, else the value fields.
-pub(crate) fn series_left(ds: &Dataset) -> usize {
+pub(crate) fn series_left(ds: &Dataset, most: usize) -> usize {
     let legend = ds.cols.iter().position(|c| c.rc == Rc::Leg);
     let n = match legend {
         Some(l) => {
@@ -3089,15 +2959,25 @@ pub(crate) fn series_left(ds: &Dataset) -> usize {
         }
         None => ds.cols.iter().filter(|c| c.rc == Rc::Val).count(),
     };
-    n.saturating_sub(MAX_SERIES)
+    n.saturating_sub(most)
 }
+
+/// The largest value a chart draws: far past any amount, and near enough for the arithmetic of an axis.
+const MOST_DRAWN: f64 = 1e21;
 
 fn add_to(a: &mut Vec<Option<f64>>, i: usize, x: &Value) {
     if a.len() <= i {
         a.resize(i + 1, None);
     }
-    if let (Some(x), Some(slot)) = (fin(x), a.get_mut(i)) {
-        *slot = Some(slot.unwrap_or(0.0) + x.clamp(-1e15, 1e15));
+    let drawn = |x: f64| {
+        if x.is_infinite() {
+            x
+        } else {
+            x.clamp(-MOST_DRAWN, MOST_DRAWN)
+        }
+    };
+    if let (Some(x), Some(slot)) = (amount(x), a.get_mut(i)) {
+        *slot = Some(slot.unwrap_or(0.0) + drawn(x));
     }
 }
 
@@ -3105,14 +2985,18 @@ fn add_to(a: &mut Vec<Option<f64>>, i: usize, x: &Value) {
 /// categories read past the snapshot's (`data.categories`, #35) gives those it holds and, blank
 /// and without values, those not read yet around the reader's position, not every one of the
 /// whole result ([`ChartData::among`]).
-pub fn chart_data(
-    ds: &Dataset,
-    ctx: &Ctx<'_>,
-    f: Option<&Fmt>,
-    sort_desc: bool,
-    max_cats: usize,
-) -> ChartData {
-    chart_data_of(ds, ctx, f, sort_desc, max_cats, ds.cats.as_ref())
+///
+/// An infinite value is none here: a share, an area or a place of it cannot be told. What draws on
+/// an axis reads [`plot_data`].
+pub fn chart_data(ds: &Dataset, ctx: &Ctx<'_>, f: Option<&Fmt>, max_cats: usize) -> ChartData {
+    let mut cd = plot_data(ds, ctx, f, max_cats);
+    cd.only_finite();
+    cd
+}
+
+/// [`chart_data`] with the infinite values, which a scale takes to the end of its axis.
+pub(crate) fn plot_data(ds: &Dataset, ctx: &Ctx<'_>, f: Option<&Fmt>, max_cats: usize) -> ChartData {
+    chart_data_of(ds, ctx, f, max_cats, ds.cats.as_ref())
 }
 
 /// [`chart_data`] with the categories of window `window` placed among all of them; `None`: the
@@ -3121,8 +3005,25 @@ pub(crate) fn chart_data_of(
     ds: &Dataset,
     ctx: &Ctx<'_>,
     f: Option<&Fmt>,
-    sort_desc: bool,
     max_cats: usize,
+    window: Option<&CatWindow>,
+) -> ChartData {
+    chart_data_within(ds, ctx, f, (max_cats, MAX_SERIES), window)
+}
+
+/// [`chart_data`] of a pie or a donut: a series for each of its details.
+pub(crate) fn pie_data(ds: &Dataset, ctx: &Ctx<'_>, f: Option<&Fmt>, max_cats: usize) -> ChartData {
+    let mut cd = chart_data_within(ds, ctx, f, (max_cats, MAX_DETAILS), ds.cats.as_ref());
+    cd.only_finite();
+    cd
+}
+
+/// [`chart_data_of`], of so many categories and series at most.
+fn chart_data_within(
+    ds: &Dataset,
+    ctx: &Ctx<'_>,
+    f: Option<&Fmt>,
+    (max_cats, max_series): (usize, usize),
     window: Option<&CatWindow>,
 ) -> ChartData {
     let (cols, rows) = (&ds.cols, &ds.rows);
@@ -3154,7 +3055,6 @@ pub(crate) fn chart_data_of(
             .enumerate()
             .filter(|(i, c)| *i != c0 && c.rc == Rc::Cat)
             .map(|(i, _)| i)
-            .take(3)
             .collect(),
         _ => Vec::new(),
     };
@@ -3180,21 +3080,19 @@ pub(crate) fn chart_data_of(
         cd.raw_more = vec![Vec::new(); before];
     }
     let ci_col = ci.and_then(|i| cols.get(i));
+    let cat_key = |r: &[Value]| -> String {
+        let of = |i: &usize| key_of(r.get(*i).unwrap_or(&Value::Null));
+        let first = ci.map_or_else(|| key_of(&Value::Null), |i| of(&i));
+        let keys = std::iter::once(first).chain(more.iter().map(of));
+        keys.collect::<Vec<_>>().join("{1}")
+    };
     let mut cat_of = |r: &Vec<Value>, cd: &mut ChartData| -> Option<usize> {
         let x = ci.and_then(|i| r.get(i)).cloned().unwrap_or(Value::Null);
         let xs: Vec<Value> = more
             .iter()
             .map(|j| r.get(*j).cloned().unwrap_or(Value::Null))
             .collect();
-        let k = if xs.is_empty() {
-            key_of(&x)
-        } else {
-            std::iter::once(&x)
-                .chain(xs.iter())
-                .map(key_of)
-                .collect::<Vec<_>>()
-                .join("{1}")
-        };
+        let k = cat_key(r);
         if let Some(i) = at.get(&k) {
             return Some(*i);
         }
@@ -3279,7 +3177,7 @@ pub(crate) fn chart_data_of(
             if let Some(s) = s_at.get(&k) {
                 return Some(*s);
             }
-            if s_at.len() >= MAX_SERIES {
+            if s_at.len() >= max_series {
                 over = true;
                 return None;
             }
@@ -3337,16 +3235,20 @@ pub(crate) fn chart_data_of(
         for j in extra {
             let Some(c) = cols.get(j) else { continue };
             let mut s = mk(c.name.clone(), c, true, Value::Null, Some(j));
+            // on the axis alone: the engine's value of each category, not its rows' (below)
+            if ds.wider().is_some() || ds.no_wider(j) {
+                series.push(s);
+                continue;
+            }
             let mut n: Vec<usize> = Vec::new();
             // the line's error bars: its bounds summed over the legend's rows, as its value is
-            // (BIcraft's reading: exact for bounds that add up like the line's measure)
             let bounds = ds.errs.iter().find(|e| e.column == j);
             // per category: (sum, rows) of the upper and the lower bounds
             let mut sums: Vec<[(f64, usize); 2]> = Vec::new();
             for (ri, r) in rows.iter().enumerate() {
                 let Some(i) = cat_of(r, &mut cd) else { continue };
                 let x = r.get(j).unwrap_or(&Value::Null);
-                if fin(x).is_some() {
+                if amount(x).is_some() {
                     s.set_format(i, ds.fmts.get(ri, j));
                     add_to(&mut s.vals, i, x);
                     if n.len() <= i {
@@ -3396,7 +3298,7 @@ pub(crate) fn chart_data_of(
     } else {
         series = vi
             .iter()
-            .take(MAX_SERIES)
+            .take(max_series)
             .filter_map(|&j| {
                 cols.get(j)
                     .map(|c| mk(c.name.clone(), c, c.rc == Rc::Y2, Value::Null, Some(j)))
@@ -3450,6 +3352,44 @@ pub(crate) fn chart_data_of(
             }
         }
     }
+    // what the engine evaluated for the whole category: a line beside a legend, a waterfall's columns
+    // with a breakdown
+    let broken = cols.iter().any(|c| c.role.eq_ignore_ascii_case("breakdown"));
+    for s in series
+        .iter_mut()
+        .filter(|s| if li.is_some() { s.y2 } else { broken })
+    {
+        let Some(j) = s.j else { continue };
+        for r in ds.line_hl.iter().flatten().filter(|_| s.y2) {
+            if let Some(i) = at.get(&cat_key(r)).copied() {
+                let lit = s.hvals.get_or_insert_with(Vec::new);
+                add_to(lit, i, r.get(j).unwrap_or(&Value::Null));
+            }
+        }
+        if ds.no_wider(j) {
+            s.vals.clear();
+            s.err.clear();
+        } else if let Some(l) = ds.wider() {
+            (s.vals, s.fmts, s.err) = (Vec::new(), Vec::new(), Vec::new());
+            let bars = l.errs.iter().find(|e| e.column == j);
+            for (k, r) in l.data.iter().enumerate() {
+                let Some(i) = at.get(&cat_key(r)).copied() else {
+                    continue;
+                };
+                s.set_format(i, l.fmts.get(k, j));
+                add_to(&mut s.vals, i, r.get(j).unwrap_or(&Value::Null));
+                if let Some(e) = bars {
+                    if s.err.len() <= i {
+                        s.err.resize(i + 1, (None, None));
+                    }
+                    if let Some(slot) = s.err.get_mut(i) {
+                        let bound = |b: &[Option<f64>]| b.get(k).copied().flatten();
+                        *slot = (bound(&e.upper), bound(&e.lower));
+                    }
+                }
+            }
+        }
+    }
     // a window: the categories laid out after it are blank too
     if max_cats > cd.cats.len() && laid.is_some() {
         cd.cats.resize(max_cats, String::new());
@@ -3457,67 +3397,17 @@ pub(crate) fn chart_data_of(
         cd.raw_more.resize(max_cats, Vec::new());
     }
     let n = cd.cats.len();
+    // (infinities of both signs have no sum)
+    let told = |x: &mut Option<f64>| *x = x.filter(|x| !x.is_nan());
     for s in &mut series {
+        s.vals.iter_mut().for_each(told);
+        s.hvals.iter_mut().flatten().for_each(told);
         s.vals.resize(n, None);
         if !s.err.is_empty() {
             s.err.resize(n, (None, None));
         }
         if ds.hl.is_some() {
             s.hvals.get_or_insert_with(Vec::new).resize(n, None);
-        }
-    }
-    // Desktop sorts text categories by the measure, descending; dates and numbers keep their order.
-    if sort_desc
-        && ds.fake
-        && ci.is_some_and(|i| !isn(i) && !cols.get(i).is_some_and(Col::is_date))
-        && !series.is_empty()
-        && n > 1
-    {
-        let weight = |i: usize| -> f64 {
-            if li.is_some() {
-                series
-                    .iter()
-                    .map(|s| s.vals.get(i).copied().flatten().unwrap_or(0.0))
-                    .sum()
-            } else {
-                series
-                    .first()
-                    .and_then(|s| s.vals.get(i).copied().flatten())
-                    .unwrap_or(0.0)
-            }
-        };
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|a, b| {
-            weight(*b)
-                .partial_cmp(&weight(*a))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.cmp(b))
-        });
-        cd.cats = order.iter().filter_map(|i| cd.cats.get(*i).cloned()).collect();
-        cd.raw = order.iter().filter_map(|i| cd.raw.get(*i).cloned()).collect();
-        if !cd.raw_more.is_empty() {
-            cd.raw_more = order
-                .iter()
-                .filter_map(|i| cd.raw_more.get(*i).cloned())
-                .collect();
-        }
-        for s in &mut series {
-            s.vals = order.iter().map(|i| s.vals.get(*i).copied().flatten()).collect();
-            if !s.pts.is_empty() {
-                s.pts = order.iter().map(|i| s.pts.get(*i).copied().flatten()).collect();
-            }
-            if !s.fmts.is_empty() {
-                s.fmts = order.iter().map(|i| s.fmts.get(*i).cloned().flatten()).collect();
-            }
-            if !s.lpts.is_empty() {
-                s.lpts = order.iter().map(|i| s.lpts.get(*i).copied().flatten()).collect();
-            }
-            if !s.err.is_empty() {
-                s.err = order
-                    .iter()
-                    .map(|i| s.err.get(*i).copied().unwrap_or((None, None)))
-                    .collect();
-            }
         }
     }
     let colors = f.map(|f| &f.colors);
@@ -3594,16 +3484,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn rng_matches_the_viewer() {
-        // mulberry32 seeded with FNV-1a("visual"), as in page.html
-        let mut r = Rng::new("visual");
-        let a = r.next();
-        assert!((0.0..1.0).contains(&a));
-        let mut r2 = Rng::new("visual");
-        assert_eq!(a, r2.next());
-    }
-
-    #[test]
     fn chart_data_groups_by_legend() {
         let fonts = FontBook::bundled_only();
         let snap = json!({});
@@ -3613,8 +3493,8 @@ mod tests {
                         {"name": "Leg", "role": "Series", "data_type": "string"},
                         {"name": "Val", "role": "Y", "kind": "measure"}],
             "rows": [["a", "x", 1], ["a", "y", 2], ["b", "x", 3]]}});
-        let ds = dataset(&v, "col", &ctx);
-        let cd = chart_data(&ds, &ctx, None, true, 60);
+        let ds = dataset(&v, &ctx);
+        let cd = chart_data(&ds, &ctx, None, 60);
         assert_eq!(cd.cats, vec!["a", "b"]);
         assert_eq!(cd.series.len(), 2);
         assert_eq!(cd.series[0].vals, vec![Some(1.0), Some(3.0)]);
@@ -3638,7 +3518,7 @@ mod tests {
                             {"name": "Leg", "role": "Series", "data_type": "string"},
                             {"name": "Val", "role": "Y", "kind": "measure"}],
                 "rows": [["a", "coté", 1], ["a", "côte", 2], ["b", "cote", 3]]}});
-            let cd = chart_data(&dataset(&v, "col", &ctx), &ctx, None, true, 60);
+            let cd = chart_data(&dataset(&v, &ctx), &ctx, None, 60);
             let got: Vec<&str> = cd.series.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(got, want, "{culture:?}");
         }
@@ -3656,28 +3536,15 @@ mod tests {
                         {"name": "Run", "role": "Y", "kind": "visual_calculation"}],
             "rows": [["a", 1, 1], ["b", 3, 4]],
             "totals": [null, 4, 4]}});
-        let ds = dataset(&v, "col", &ctx);
+        let ds = dataset(&v, &ctx);
         assert_eq!(ds.cols.len(), 2);
         assert_eq!(
             ds.rows,
             vec![vec![json!("a"), json!(1)], vec![json!("b"), json!(4)]]
         );
         assert_eq!(ds.totals, Some(vec![Value::Null, json!(4)]));
-        let cd = chart_data(&ds, &ctx, None, true, 60);
+        let cd = chart_data(&ds, &ctx, None, 60);
         assert_eq!(cd.series.len(), 1);
         assert_eq!(cd.series[0].vals, vec![Some(1.0), Some(4.0)]);
-    }
-
-    #[test]
-    fn fake_data_is_deterministic() {
-        let fonts = FontBook::bundled_only();
-        let snap = json!({});
-        let ctx = Ctx::new(&snap, &fonts, None);
-        let v = json!({"name": "abc", "fields": [{"role": "Category", "kind": "column", "name": "Region"},
-                                                 {"role": "Y", "kind": "measure", "name": "Sales"}]});
-        let a = dataset(&v, "col", &ctx);
-        let b = dataset(&v, "col", &ctx);
-        assert!(a.fake && a.rows.len() == 6);
-        assert_eq!(a.rows, b.rows);
     }
 }

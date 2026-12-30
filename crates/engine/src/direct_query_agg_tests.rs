@@ -2548,3 +2548,6 @@ pub(crate) mod fold_tests;
 
 #[path = "direct_query_live_tests.rs"]
 mod live_tests;
+
+#[path = "direct_query_pages_tests.rs"]
+mod pages_tests;

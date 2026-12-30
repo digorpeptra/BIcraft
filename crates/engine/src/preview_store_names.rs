@@ -225,6 +225,8 @@ impl VertipaqStore {
             columns: columns.into_iter().map(|(k, c)| (k, c.loc.clone())).collect(),
             tables,
             unread: Arc::clone(&self.unread),
+            given: Arc::clone(&self.given),
+            joins: Arc::clone(&self.joins),
             compatibility_level: self.compatibility_level,
             names: Names {
                 tables: Arc::clone(stored),

@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 
+use super::storage::blocks::vectors::set_vectors_off;
 use super::storage::blocks::{blocks_hits, set_blocks_off};
 use super::storage_fuzz::{Rng, Spec, big_spec, model, spec};
 use super::storage_tests::evaluate;
@@ -169,6 +170,7 @@ fn cleared(s: &mut crate::Session, q: &str) -> Result<Value, String> {
 
 #[test]
 fn row_expressions_by_blocks_give_the_bits_of_the_evaluation_row_by_row() {
+    let _evaluator = crate::preview::by_evaluator();
     let cases = setting("BICRAFT_FUZZ_CASES", 300);
     let start = setting("BICRAFT_FUZZ_SEED", 0xB10C_0001);
     let (mut answered, mut fast) = (0u64, 0u64);
@@ -184,17 +186,22 @@ fn row_expressions_by_blocks_give_the_bits_of_the_evaluation_row_by_row() {
         for _ in 0..25 {
             let q = query(&mut r);
             let reference = evaluate(&mut s, &q, false);
+            failures.extend(super::batch::plan_differs(&s, &q, &reference, 1e3));
             set_blocks_off(true);
             let off = cleared(&mut s, &q);
             set_blocks_off(false);
+            // (as arrays of numbers or tagged values, then on vectors)
+            set_vectors_off(true);
             let before = blocks_hits();
             let got = cleared(&mut s, &q);
             fast += u64::from(blocks_hits().1 > before.1);
             let warm = evaluate(&mut s, &q, true);
+            set_vectors_off(false);
+            let on = cleared(&mut s, &q);
             answered += u64::from(reference.is_ok());
-            if reference != got || off != got || got != warm {
+            if reference != got || off != got || got != warm || on != got {
                 failures.push(format!(
-                    "seed {seed} {sp:?}\n  {q}\n  reference {reference:?}\n  off       {off:?}\n  got       {got:?}\n  warm      {warm:?}"
+                    "seed {seed} {sp:?}\n  {q}\n  reference {reference:?}\n  off       {off:?}\n  got       {got:?}\n  warm      {warm:?}\n  vectors   {on:?}"
                 ));
             }
         }
@@ -263,6 +270,7 @@ fn an_aggregation_in_the_body_reads_the_rows_of_the_cell() {
 
 #[test]
 fn sums_of_doubles_by_blocks_are_the_same_bits_on_any_number_of_threads() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = model(&big_spec(), 5);
     let q = "EVALUATE SUMMARIZECOLUMNS(Produit[Categorie], \"v\", \
              SUMX(Ventes, VAR p = Ventes[Poids] / 3 RETURN DIVIDE(p, RELATED(Produit[Prix])))) \
@@ -278,10 +286,12 @@ fn sums_of_doubles_by_blocks_are_the_same_bits_on_any_number_of_threads() {
     assert!(answers.iter().all(|a| *a == answers[0]));
 }
 
-/// The average of equal values is that value, not what their sum divided rounds to, also where some of the
-/// tasks have no row of the cell: few cells, whose sums each task makes, over the rows of a few days.
+/// The average of equal values is their exact sum, rounded once, by their count (Power BI Desktop's may differ from the value by
+/// the last bit too), also where some of the tasks have no row of the cell: few cells, whose sums each task makes, over the rows
+/// of a few days.
 #[test]
-fn an_average_of_equal_values_by_blocks_is_that_value() {
+fn an_average_of_equal_values_by_blocks_is_their_sum_by_their_count() {
+    let _evaluator = crate::preview::by_evaluator();
     let sp = Spec {
         rows: 6_000,
         days: 240,
@@ -289,6 +299,7 @@ fn an_average_of_equal_values_by_blocks_is_that_value() {
     };
     let mut s = model(&sp, 5);
     // (n times one of these, divided by n, is another double for one n in three from 12 to 39)
+    let mut moved = 0usize;
     for x in [7.99, 7.93, 7.82, 7.94, 7.83] {
         let q = format!(
             "EVALUATE SUMMARIZECOLUMNS(Ventes[Quantite], \"v\", \
@@ -300,11 +311,15 @@ fn an_average_of_equal_values_by_blocks_is_that_value() {
         let got = cleared(&mut s, &q).unwrap();
         assert!(blocks_hits().1 > before);
         let rows = got["results"][0]["rows"].as_array().unwrap();
-        assert!(
-            rows.len() > 5 && rows.iter().all(|r| r["[v]"] == json!(x)),
-            "{rows:?}"
-        );
+        assert!(rows.len() > 5, "{rows:?}");
+        for r in rows {
+            let n = r["[n]"].as_f64().unwrap();
+            // (one product is rounded once, as the exact sum of the `n` values is)
+            assert_eq!(r["[v]"], json!(x * n / n), "{r}");
+            moved += usize::from(r["[v]"] != json!(x));
+        }
     }
+    assert!(moved > 0);
 }
 
 /// An iterator over few rows that a condition on several columns keeps adds them one by one, whichever
@@ -341,6 +356,7 @@ fn few_rows_kept_are_added_one_by_one() {
 /// row's of those that compare equal; a text beside a number is refused as by the evaluator.
 #[test]
 fn the_least_and_greatest_text_of_each_cell_by_blocks() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = model(&big_spec(), 5);
     let mut wrong = Vec::new();
     for body in [
@@ -398,6 +414,7 @@ fn whole_numbers_a_double_may_not_hold_keep_their_digits() {
 /// rows go from one to the other, for a few of them or often, have the sums of the evaluator.
 #[test]
 fn cells_whose_values_change_kind_add_up_as_row_by_row() {
+    let _evaluator = crate::preview::by_evaluator();
     let sp = Spec {
         rows: 6_000,
         ..big_spec()

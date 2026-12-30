@@ -178,7 +178,12 @@ impl Pivot {
                         (_, true) => row.clone(),
                         _ => format!("{row}\u{1}{col}"),
                     };
-                    let at = cube.get(p.len(), c.len(), key).zip(v_i.get(*v));
+                    let hit = cube.get(p.len(), c.len(), key);
+                    let col = v_i.get(*v).and_then(|i| ds.cols.get(*i));
+                    if Cube::untotalled(ds, col, (p.len(), c.len()), hit) {
+                        return (json!(crate::tables::not_computed(ctx)), Value::Null);
+                    }
+                    let at = hit.zip(v_i.get(*v));
                     let value = at.and_then(|(r, i)| r.cells.get(*i)).cloned();
                     let own = at.and_then(|(r, i)| {
                         let f = r.cf(ds, *i)?.fmt;

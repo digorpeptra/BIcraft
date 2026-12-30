@@ -19,6 +19,7 @@ mod tempdir;
 mod text;
 mod zipwrite;
 
+pub use bicraft_env::aside::FileBytes;
 pub use deferred::{ArchiveSource, Deferred, FileSource, MemorySource, ReadAt, ReadSeek, Window};
 pub use extract::{
     Entry as ZipEntry, ExtractError, Extracted, ZipLimits, for_each_entry as for_each_zip_entry,

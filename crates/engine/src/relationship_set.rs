@@ -207,16 +207,26 @@ pub(crate) fn ambiguous_pairs(m: &SemanticModel) -> Option<Vec<(String, String)>
     Some(out)
 }
 
+/// What makes row `row` (from 0) unfit for a "one" side: it is blank, or a row before it has its value.
+pub(crate) fn not_unique(row: usize, blank: bool) -> String {
+    let what = if blank {
+        "a blank value"
+    } else {
+        "duplicate values"
+    };
+    format!("has {what} (row {})", row.saturating_add(1))
+}
+
 /// Unique, non-blank values ("one" side), told apart as a relationship matches them
 /// ([`Key::related`]). `Err` names the first problem.
 pub(crate) fn check_unique(values: &[CellValue], keys: &TextStorage) -> Result<(), String> {
     let mut seen = std::collections::HashSet::with_capacity(values.len());
     for (i, v) in values.iter().enumerate() {
         let Some(key) = Key::related(v, keys) else {
-            return Err(format!("has a blank value (row {})", i.saturating_add(1)));
+            return Err(not_unique(i, true));
         };
         if !seen.insert(key) {
-            return Err(format!("has duplicate values (row {})", i.saturating_add(1)));
+            return Err(not_unique(i, false));
         }
     }
     Ok(())

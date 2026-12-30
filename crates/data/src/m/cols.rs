@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use bicraft_scan::pool;
 
 use super::decimal::Dec;
+use super::held::let_go;
 use super::value::{Kind, Num, Table, Value};
 
 /// What the 64 bits of a cell are.
@@ -45,7 +46,8 @@ const MAX_TEXT: usize = (1 << 24) - 1;
 
 /// The bits of a text of `len` bytes at `at`; `None` when they do not fit.
 pub(crate) fn span(at: usize, len: usize) -> Option<u64> {
-    (len <= MAX_TEXT && at < (1 << 40)).then_some(((at as u64) << 24) | len as u64)
+    let at = at as u64;
+    (len <= MAX_TEXT && at < (1 << 40)).then_some((at << 24) | len as u64)
 }
 
 /// `bits` of a text whose buffer moved `by` bytes further.
@@ -1033,6 +1035,12 @@ pub(crate) struct Rows {
     len: usize,
     values: OnceCell<Rc<Vec<Vec<Value>>>>,
     cols: OnceCell<Cols>,
+}
+
+impl Drop for Rows {
+    fn drop(&mut self) {
+        let_go((self.values.take(), self.cols.take()));
+    }
 }
 
 impl From<Vec<Vec<Value>>> for Rows {

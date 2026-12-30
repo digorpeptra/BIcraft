@@ -20,18 +20,18 @@
 //!   in 59 of its 64 cultures); a culture whose language bicraft has no data for is refused, not guessed;
 //! - `VALUE` reads numbers with the model culture's separators and currency symbol.
 
+use std::borrow::Cow;
+
 use bicraft_dax::ast::Expr;
 use bicraft_locale::{Locale, parse, vb};
 
 use super::super::Fail;
 use super::super::whole::Round;
-use super::{Engine, Scope, V, arg, currency, dax_error, need, num, text_of, unsupported, ymd};
+use super::values::Reads;
+use super::{Engine, Scope, V, arg, currency, dax_error, need, num, pieces, text_of, unsupported, ymd};
 
 /// Longest text a function builds.
 pub(super) const MAX_TEXT: usize = 1 << 20;
-
-/// Longest text `REPT` gives, in characters.
-const MAX_REPEATED: usize = 32_767;
 
 /// Functions this module evaluates.
 pub(super) fn handles(up: &str) -> bool {
@@ -79,13 +79,6 @@ pub(super) fn from_units(u: &[u16]) -> String {
     String::from_utf16_lossy(u)
 }
 
-fn capped(s: String) -> Result<V, Fail> {
-    if s.len() > MAX_TEXT {
-        return dax_error(format!("a text value longer than {MAX_TEXT} bytes"));
-    }
-    Ok(V::Text(s))
-}
-
 /// One element of a `SEARCH`/`CONTAINSSTRING` pattern.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Pat {
@@ -123,8 +116,42 @@ fn is_xml(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | ' '..='\u{FFFD}' | '\u{10000}'..)
 }
 
-/// A character as `SEARCH` compares it: of any case, width and kana. (A half-width voiced kana is two
-/// characters, its full-width one: they are not matched.)
+/// Whether `c` is a half-width voicing mark, which makes one full-width kana with the character before it.
+fn is_voicing(c: u16) -> bool {
+    matches!(c, 0xFF9E | 0xFF9F)
+}
+
+/// Whether `s` holds a half-width voicing mark ([`voiced`]).
+pub(super) fn has_voicing(s: &[u16]) -> bool {
+    s.iter().any(|c| is_voicing(*c))
+}
+
+/// `s` with each half-width kana and its voicing mark (`ｶﾞ`) as the full-width one character they write
+/// (`ガ`), and where each character of it starts in `s`.
+fn voiced(s: &[u16]) -> (Vec<u16>, Vec<usize>) {
+    let (mut out, mut starts) = (Vec::with_capacity(s.len()), Vec::with_capacity(s.len()));
+    let mut i = 0usize;
+    while let Some(&c) = s.get(i) {
+        let mark = s.get(i.saturating_add(1)).copied().filter(|m| is_voicing(*m));
+        let full = matches!(c, 0xFF66..=0xFF9D).then(|| half_width_kana(c));
+        let one = match (full, mark) {
+            (Some(0x30A6), Some(0xFF9E)) => Some(0x30F4),
+            // カ to ト, and ハ to ホ, whose voiced form is the next character
+            (Some(k), Some(0xFF9E)) if matches!(k, 0x30AB..=0x30C8 | 0x30CF..=0x30DB) => k.checked_add(1),
+            (Some(k), Some(0xFF9F)) if matches!(k, 0x30CF..=0x30DB) => k.checked_add(2),
+            _ => None,
+        };
+        // (a small ッ takes none)
+        let one = one.filter(|_| full != Some(0x30C3));
+        out.push(one.unwrap_or(c));
+        starts.push(i);
+        i = i.saturating_add(if one.is_some() { 2 } else { 1 });
+    }
+    (out, starts)
+}
+
+/// A character as `SEARCH` compares it: of any case, width and kana. A half-width voiced kana is two
+/// characters, matched with its full-width one by [`voiced`].
 pub(super) fn fold_unit(c: u16, fold: bool) -> u16 {
     if !fold {
         return c;
@@ -212,6 +239,23 @@ pub(super) fn wild_position(
     if start > within.len() {
         return Ok(None);
     }
+    if fold && (has_voicing(within) || has_voicing(find)) {
+        let ((within, starts), (find, _)) = (voiced(within), voiced(find));
+        let from = starts.partition_point(|s| *s < start);
+        let at = wild_position_in(&within, &find, from, fold, work)?;
+        return Ok(at.map(|i| starts.get(i).copied().unwrap_or(start)));
+    }
+    wild_position_in(within, find, start, fold, work)
+}
+
+/// [`wild_position`] of texts without half-width voicing marks.
+fn wild_position_in(
+    within: &[u16],
+    find: &[u16],
+    start: usize,
+    fold: bool,
+    work: &mut dyn FnMut(usize) -> Result<(), Fail>,
+) -> Result<Option<usize>, Fail> {
     let pat = pattern(find);
     let mut segs = pat.split(|p| *p == Pat::Any);
     let first = segs.next().unwrap_or_default();
@@ -267,10 +311,37 @@ pub(super) fn value_of(v: &V, loc: &'static Locale) -> Result<V, Fail> {
     }
 }
 
-/// Seconds of the day of a date/time serial, rounded to the second.
-fn seconds_of_day(x: f64) -> i64 {
-    let frac = x - x.floor();
-    ((frac * 86_400.0).round() as i64).clamp(0, 86_399)
+/// The last millisecond of a day.
+pub(super) const LAST_MS: i64 = 86_399_999;
+
+/// Milliseconds of the day of a date/time serial: the nearest one, which a moment written to the millisecond is, though the
+/// double that holds it may lie under it.
+#[inline]
+pub(super) fn millis_into(x: f64) -> i64 {
+    // (from day 0 on, without a call: its fraction is exact)
+    let day = if (0.0..1.0e9).contains(&x) {
+        (x as i64) as f64
+    } else {
+        x.floor()
+    };
+    let ms = (x - day) * 86_400_000.0;
+    let whole = ms as i64;
+    (whole + i64::from(ms - whole as f64 >= 0.5)).clamp(0, LAST_MS)
+}
+
+/// Seconds of the day of a date/time serial, the fraction of the last one cut off, as `HOUR`, `MINUTE` and `SECOND` read them
+/// (docs/formats/dax-functions.md, "Moments with a fraction of a second").
+#[inline]
+pub(super) fn seconds_into(x: f64) -> i64 {
+    millis_into(x) / 1000
+}
+
+/// The moment `x` to the nearest second, as `FORMAT` writes it: that of the next day in the last half second of one.
+fn to_the_second(x: f64) -> f64 {
+    if !(-1.0e9..1.0e9).contains(&x) {
+        return x;
+    }
+    x.floor() + ((millis_into(x) + 500) / 1000) as f64 / 86_400.0
 }
 
 /// Weekday index of a day serial, 0 = Sunday (1899-12-30 was a Saturday).
@@ -295,291 +366,218 @@ impl Engine<'_, '_> {
             n => self.tick(n),
         }
     }
+}
 
-    fn text_arg(&mut self, e: &Expr, s: &Scope) -> Result<String, Fail> {
-        let t = text_of(&self.scalar(e, s)?);
-        self.tick_text(t.len())?;
-        Ok(t)
+fn text_arg<'c, 'a: 'c>(r: &mut impl Reads<'c, 'a>, e: &Expr, s: &Scope) -> Result<String, Fail> {
+    let t = text_of(&r.scalar(e, s)?);
+    r.eng().tick_text(t.len())?;
+    Ok(t)
+}
+
+fn count_arg<'c, 'a: 'c>(
+    r: &mut impl Reads<'c, 'a>,
+    args: &[Option<Expr>],
+    i: usize,
+    default: i64,
+    s: &Scope,
+) -> Result<i64, Fail> {
+    let Some(e) = arg(args, i) else {
+        return Ok(default);
+    };
+    let x = num(&r.scalar(e, s)?)?.unwrap_or(0.0);
+    if !x.is_finite() || x.abs() > 1.0e9 {
+        return dax_error("a number out of range");
     }
+    Ok(x.trunc() as i64)
+}
 
-    fn count_arg(&mut self, args: &[Option<Expr>], i: usize, default: i64, s: &Scope) -> Result<i64, Fail> {
-        let Some(e) = arg(args, i) else {
-            return Ok(default);
-        };
-        let x = num(&self.scalar(e, s)?)?.unwrap_or(0.0);
-        if !x.is_finite() || x.abs() > 1.0e9 {
-            return dax_error("a number out of range");
+/// Evaluates a function [`handles`] accepts.
+pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
+    r: &mut R,
+    up: &str,
+    args: &[Option<Expr>],
+    s: &Scope,
+) -> Result<V, Fail> {
+    // A blank text gives blank, not "" (Desktop 2.158); "" stays "".
+    let mut first = None;
+    if matches!(
+        up,
+        "UPPER" | "LOWER" | "LEN" | "LEFT" | "RIGHT" | "MID" | "TRIM" | "SUBSTITUTE" | "REPT"
+    ) && let Some(e) = arg(args, 0)
+    {
+        match r.scalar(e, s)? {
+            V::Blank => return Ok(V::Blank),
+            v => first = Some(v),
         }
-        Ok(x.trunc() as i64)
     }
-
-    /// Evaluates a function [`handles`] accepts.
-    pub(super) fn text_function(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
-        // A blank text gives blank, not "" (Desktop 2.158); "" stays "".
-        let mut first = None;
-        if matches!(
-            up,
-            "UPPER" | "LOWER" | "LEN" | "LEFT" | "RIGHT" | "MID" | "TRIM" | "SUBSTITUTE" | "REPT"
-        ) && let Some(e) = arg(args, 0)
-        {
-            match self.scalar(e, s)? {
-                V::Blank => return Ok(V::Blank),
-                v => first = Some(v),
+    // (evaluated once: functions of functions would take twice as long at each level)
+    let mut text = |r: &mut R| match first.take() {
+        Some(v) => {
+            let t = text_of(&v);
+            r.eng().tick_text(t.len())?;
+            Ok(t)
+        }
+        None => text_arg(r, need(args, 0, up)?, s),
+    };
+    match up {
+        "UPPER" | "LOWER" => Ok(V::Text(pieces::cased(up == "UPPER", &text(r)?))),
+        "LEN" => Ok(V::Num(pieces::length(&text(r)?) as f64)),
+        "LEFT" | "RIGHT" => {
+            let t = Cow::Owned(text(r)?);
+            let n = count_arg(r, args, 1, 1, s)?;
+            let cut = if up == "LEFT" { pieces::left } else { pieces::right };
+            Ok(V::Text(cut(t, n)?.into_owned()))
+        }
+        "MID" => {
+            let t = Cow::Owned(text(r)?);
+            let start = count_arg(r, args, 1, 1, s)?;
+            let n = count_arg(r, args, 2, 0, s)?;
+            Ok(V::Text(pieces::mid(t, start, n)?.into_owned()))
+        }
+        "TRIM" => Ok(V::Text(pieces::trimmed(Cow::Owned(text(r)?)).into_owned())),
+        "SUBSTITUTE" => {
+            let t: Cow<'_, str> = Cow::Owned(text(r)?);
+            let old = text_arg(r, need(args, 1, up)?, s)?;
+            let new = text_arg(r, need(args, 2, up)?, s)?;
+            if old.is_empty() {
+                return Ok(V::Text(t.into_owned()));
+            }
+            let made = match arg(args, 3) {
+                None => pieces::substituted(t, &old, &new)?,
+                Some(_) => pieces::substituted_at(t, &old, &new, count_arg(r, args, 3, 1, s)?)?,
+            };
+            Ok(V::Text(made.into_owned()))
+        }
+        "REPLACE" => {
+            let t = text_arg(r, need(args, 0, up)?, s)?;
+            let start = count_arg(r, args, 1, 1, s)?;
+            let n = count_arg(r, args, 2, 0, s)?;
+            let new = text_arg(r, need(args, 3, up)?, s)?;
+            Ok(V::Text(pieces::replaced(&t, start, n, &new)?))
+        }
+        "REPT" => {
+            let t = text(r)?;
+            let n = count_arg(r, args, 1, 0, s)?;
+            let made = pieces::repeated(&t, n)?;
+            r.eng().tick_text(made.as_ref().map_or(0, String::len))?;
+            Ok(made.map_or(V::Blank, V::Text))
+        }
+        "CONCATENATE" => {
+            let a = r.scalar(need(args, 0, up)?, s)?;
+            let b = r.scalar(need(args, 1, up)?, s)?;
+            if matches!((&a, &b), (V::Blank, V::Blank)) {
+                return Ok(V::Blank);
+            }
+            Ok(V::Text(pieces::capped(text_of(&a) + &text_of(&b))?))
+        }
+        "EXACT" => {
+            let a = text_arg(r, need(args, 0, up)?, s)?;
+            let b = text_arg(r, need(args, 1, up)?, s)?;
+            Ok(V::Bool(a == b))
+        }
+        "FIND" | "SEARCH" => {
+            let find = text_arg(r, need(args, 0, up)?, s)?;
+            let within = text_arg(r, need(args, 1, up)?, s)?;
+            let fold = up == "SEARCH";
+            let start = count_arg(r, args, 2, 1, s)?;
+            let w = units(&within);
+            let from = usize::try_from(start.saturating_sub(1))
+                .ok()
+                .filter(|_| start >= 1);
+            let mut work = |n| r.eng().tick(n);
+            let found = match from {
+                None => None,
+                Some(st) if fold => wild_position(&w, &units(&find), st, true, &mut work)?,
+                Some(st) => position(&w, &units(&find), st, &mut work)?,
+            };
+            match found {
+                Some(i) => Ok(V::Num(i.saturating_add(1) as f64)),
+                None => match arg(args, 3) {
+                    Some(e) => r.scalar(e, s),
+                    None => dax_error(format!("{up}(): the text was not found")),
+                },
             }
         }
-        // (evaluated once: functions of functions would take twice as long at each level)
-        let mut text = |eng: &mut Self| match first.take() {
-            Some(v) => {
-                let t = text_of(&v);
-                eng.tick_text(t.len())?;
-                Ok(t)
-            }
-            None => eng.text_arg(need(args, 0, up)?, s),
-        };
-        match up {
-            "UPPER" | "LOWER" => {
-                let t = text(self)?;
-                Ok(V::Text(if up == "UPPER" {
-                    t.to_uppercase()
-                } else {
-                    t.to_lowercase()
-                }))
-            }
-            "LEN" => {
-                let t = text(self)?;
-                Ok(V::Num(t.encode_utf16().count() as f64))
-            }
-            "LEFT" | "RIGHT" => {
-                let t = units(&text(self)?);
-                let n = self.count_arg(args, 1, 1, s)?;
-                let Ok(n) = usize::try_from(n) else {
-                    return dax_error(format!("{up}(): the number of characters must not be negative"));
-                };
-                let n = n.min(t.len());
-                let part = if up == "LEFT" {
-                    t.get(..n)
-                } else {
-                    t.get(t.len().saturating_sub(n)..)
-                };
-                Ok(V::Text(from_units(part.unwrap_or(&[]))))
-            }
-            "MID" => {
-                let t = units(&text(self)?);
-                let start = self.count_arg(args, 1, 1, s)?;
-                let n = self.count_arg(args, 2, 0, s)?;
-                if start < 1 || n < 0 {
-                    return dax_error("MID(): the start must be at least 1 and the length not negative");
-                }
-                let from = usize::try_from(start.saturating_sub(1))
-                    .unwrap_or(usize::MAX)
-                    .min(t.len());
-                let to = from.saturating_add(usize::try_from(n).unwrap_or(0)).min(t.len());
-                Ok(V::Text(from_units(t.get(from..to).unwrap_or(&[]))))
-            }
-            "TRIM" => {
-                let t = text(self)?;
-                Ok(V::Text(
-                    t.split(' ')
-                        .filter(|w| !w.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ))
-            }
-            "SUBSTITUTE" => {
-                let t = text(self)?;
-                let old = self.text_arg(need(args, 1, up)?, s)?;
-                let new = self.text_arg(need(args, 2, up)?, s)?;
-                if old.is_empty() {
-                    return Ok(V::Text(t));
-                }
-                match arg(args, 3) {
-                    None => {
-                        // checked before it is made: each instance may bring a text as long
-                        let n = t.matches(&old).count();
-                        let len = t
-                            .len()
-                            .saturating_sub(n.saturating_mul(old.len()))
-                            .saturating_add(n.saturating_mul(new.len()));
-                        if len > MAX_TEXT {
-                            return dax_error(format!("a text value longer than {MAX_TEXT} bytes"));
-                        }
-                        Ok(V::Text(t.replace(&old, &new)))
-                    }
-                    Some(_) => {
-                        let k = self.count_arg(args, 3, 1, s)?;
-                        if k < 1 {
-                            return dax_error("SUBSTITUTE(): the instance must be at least 1");
-                        }
-                        let Some((at, _)) = t.match_indices(&old).nth(usize::try_from(k - 1).unwrap_or(0))
-                        else {
-                            return Ok(V::Text(t));
-                        };
-                        let mut out = String::with_capacity(t.len());
-                        out.push_str(t.get(..at).unwrap_or(""));
-                        out.push_str(&new);
-                        out.push_str(t.get(at.saturating_add(old.len())..).unwrap_or(""));
-                        capped(out)
-                    }
-                }
-            }
-            "REPLACE" => {
-                let t = units(&self.text_arg(need(args, 0, up)?, s)?);
-                let start = self.count_arg(args, 1, 1, s)?;
-                let n = self.count_arg(args, 2, 0, s)?;
-                let new = units(&self.text_arg(need(args, 3, up)?, s)?);
-                if start < 1 || n < 0 {
-                    return dax_error("REPLACE(): the start must be at least 1 and the length not negative");
-                }
-                let from = usize::try_from(start - 1).unwrap_or(usize::MAX).min(t.len());
-                let to = from.saturating_add(usize::try_from(n).unwrap_or(0)).min(t.len());
-                let mut out: Vec<u16> = t.get(..from).unwrap_or(&[]).to_vec();
-                out.extend_from_slice(&new);
-                out.extend_from_slice(t.get(to..).unwrap_or(&[]));
-                capped(from_units(&out))
-            }
-            "REPT" => {
-                let t = text(self)?;
-                let n = self.count_arg(args, 1, 0, s)?;
-                let Ok(n) = usize::try_from(n) else {
-                    return dax_error("REPT(): the count must not be negative");
-                };
-                if n == 0 {
-                    return Ok(V::Blank);
-                }
-                if t.encode_utf16().count().saturating_mul(n) > MAX_REPEATED {
-                    return dax_error(format!("REPT(): a text longer than {MAX_REPEATED} characters"));
-                }
-                self.tick_text(t.len().saturating_mul(n))?;
-                Ok(V::Text(t.repeat(n)))
-            }
-            "CONCATENATE" => {
-                let a = self.scalar(need(args, 0, up)?, s)?;
-                let b = self.scalar(need(args, 1, up)?, s)?;
-                if matches!((&a, &b), (V::Blank, V::Blank)) {
-                    return Ok(V::Blank);
-                }
-                capped(text_of(&a) + &text_of(&b))
-            }
-            "EXACT" => {
-                let a = self.text_arg(need(args, 0, up)?, s)?;
-                let b = self.text_arg(need(args, 1, up)?, s)?;
-                Ok(V::Bool(a == b))
-            }
-            "FIND" | "SEARCH" => {
-                let find = self.text_arg(need(args, 0, up)?, s)?;
-                let within = self.text_arg(need(args, 1, up)?, s)?;
-                let fold = up == "SEARCH";
-                let start = self.count_arg(args, 2, 1, s)?;
-                let w = units(&within);
-                let from = usize::try_from(start.saturating_sub(1))
-                    .ok()
-                    .filter(|_| start >= 1);
-                let mut work = |n| self.tick(n);
-                let found = match from {
-                    None => None,
-                    Some(st) if fold => wild_position(&w, &units(&find), st, true, &mut work)?,
-                    Some(st) => position(&w, &units(&find), st, &mut work)?,
-                };
-                match found {
-                    Some(i) => Ok(V::Num(i.saturating_add(1) as f64)),
-                    None => match arg(args, 3) {
-                        Some(e) => self.scalar(e, s),
-                        None => dax_error(format!("{up}(): the text was not found")),
-                    },
-                }
-            }
-            "CONTAINSSTRING" | "CONTAINSSTRINGEXACT" => {
-                let within = self.text_arg(need(args, 0, up)?, s)?;
-                let find = self.text_arg(need(args, 1, up)?, s)?;
-                let (w, f) = (units(&within), units(&find));
-                let mut work = |n| self.tick(n);
-                Ok(V::Bool(if up == "CONTAINSSTRING" {
-                    wild_position(&w, &f, 0, true, &mut work)?.is_some()
-                } else {
-                    position(&w, &f, 0, &mut work)?.is_some()
-                }))
-            }
-            "UNICHAR" => {
-                let n = self.count_arg(args, 0, 0, s)?;
-                match u32::try_from(n)
-                    .ok()
-                    .and_then(char::from_u32)
-                    .filter(|c| is_xml(*c))
-                {
-                    Some(c) => Ok(V::Text(c.to_string())),
-                    None => dax_error("UNICHAR(): not a character code"),
-                }
-            }
-            "UNICODE" => {
-                let t = self.text_arg(need(args, 0, up)?, s)?;
-                match t.chars().next() {
-                    Some(c) => Ok(V::Num(f64::from(u32::from(c)))),
-                    None => dax_error("UNICODE(): the text is empty"),
-                }
-            }
-            "VALUE" => {
-                let v = self.scalar(need(args, 0, up)?, s)?;
-                match v {
-                    V::Text(_) => value_of(&v, self.culture(None)?),
-                    v => value_of(&v, Locale::en_us()),
-                }
-            }
-            "FORMAT" => {
-                let v = self.scalar(need(args, 0, up)?, s)?;
-                let f = self.text_arg(need(args, 1, up)?, s)?;
-                let locale = match arg(args, 2) {
-                    Some(e) => Some(self.text_arg(e, s)?),
-                    None => None,
-                };
-                let loc = self.culture(locale.as_deref())?;
-                match format_value(&v, &f, loc) {
-                    Some(t) => capped(t),
-                    None => unsupported(format!("FORMAT() with the format string \"{f}\"")),
-                }
-            }
-            "WEEKDAY" | "WEEKNUM" => {
-                let Some(x) = num(&self.scalar(need(args, 0, up)?, s)?)? else {
-                    return Ok(V::Blank);
-                };
-                if !x.is_finite() || x.abs() > 3.0e6 {
-                    return dax_error("date out of range");
-                }
-                let day = x.floor() as i64;
-                let kind = self.count_arg(args, 1, 1, s)?;
-                if up == "WEEKDAY" {
-                    let w = weekday0(day);
-                    return Ok(V::Num(match kind {
-                        1 => w + 1,
-                        2 => (w + 6).rem_euclid(7) + 1,
-                        3 => (w + 6).rem_euclid(7),
-                        _ => return dax_error("WEEKDAY(): the return type must be 1, 2 or 3"),
-                    } as f64));
-                }
-                Ok(V::Num(weeknum(day, kind)? as f64))
-            }
-            "HOUR" | "MINUTE" | "SECOND" => time_part(up, &self.scalar(need(args, 0, up)?, s)?),
-            "TRUNC" | "ROUNDUP" | "ROUNDDOWN" => {
-                let v = self.scalar(need(args, 0, up)?, s)?;
-                num(&v)?;
-                let digits = match arg(args, 1) {
-                    Some(d) => self.scalar(d, s)?,
-                    None => V::Blank,
-                };
-                round_towards(up, &v, &digits)
-            }
-            "SQRT" => sqrt(&self.scalar(need(args, 0, up)?, s)?),
-            "POWER" => {
-                let a = self.scalar(need(args, 0, up)?, s)?;
-                power(&a, &self.scalar(need(args, 1, up)?, s)?)
-            }
-            "MOD" => {
-                let a = self.scalar(need(args, 0, up)?, s)?;
-                let b = self.scalar(need(args, 1, up)?, s)?;
-                let whole = self.whole_args(&a, &b, args, s);
-                modulo(&a, &b, whole)
-            }
-            _ => unsupported(format!("{up}() is not evaluated by the preview")),
+        "CONTAINSSTRING" | "CONTAINSSTRINGEXACT" => {
+            let within = text_arg(r, need(args, 0, up)?, s)?;
+            let find = text_arg(r, need(args, 1, up)?, s)?;
+            let (w, f) = (units(&within), units(&find));
+            let mut work = |n| r.eng().tick(n);
+            Ok(V::Bool(if up == "CONTAINSSTRING" {
+                wild_position(&w, &f, 0, true, &mut work)?.is_some()
+            } else {
+                position(&w, &f, 0, &mut work)?.is_some()
+            }))
         }
+        "UNICHAR" => {
+            let n = count_arg(r, args, 0, 0, s)?;
+            match u32::try_from(n)
+                .ok()
+                .and_then(char::from_u32)
+                .filter(|c| is_xml(*c))
+            {
+                Some(c) => Ok(V::Text(c.to_string())),
+                None => dax_error("UNICHAR(): not a character code"),
+            }
+        }
+        "UNICODE" => {
+            let t = text_arg(r, need(args, 0, up)?, s)?;
+            match t.chars().next() {
+                Some(c) => Ok(V::Num(f64::from(u32::from(c)))),
+                None => dax_error("UNICODE(): the text is empty"),
+            }
+        }
+        "VALUE" => {
+            let v = r.scalar(need(args, 0, up)?, s)?;
+            match v {
+                V::Text(_) => value_of(&v, r.eng().culture(None)?),
+                v => value_of(&v, Locale::en_us()),
+            }
+        }
+        "FORMAT" => {
+            let v = r.scalar(need(args, 0, up)?, s)?;
+            let f = text_arg(r, need(args, 1, up)?, s)?;
+            let locale = match arg(args, 2) {
+                Some(e) => Some(text_arg(r, e, s)?),
+                None => None,
+            };
+            let loc = r.eng().culture(locale.as_deref())?;
+            match format_value(&v, &f, loc) {
+                Some(t) => Ok(V::Text(pieces::capped(t)?)),
+                None => unsupported(format!("FORMAT() with the format string \"{f}\"")),
+            }
+        }
+        "WEEKDAY" | "WEEKNUM" => {
+            let Some(x) = num(&r.scalar(need(args, 0, up)?, s)?)? else {
+                return Ok(V::Blank);
+            };
+            if !x.is_finite() || x.abs() > 3.0e6 {
+                return dax_error("date out of range");
+            }
+            week_part(up, x.floor() as i64, count_arg(r, args, 1, 1, s)?)
+        }
+        "HOUR" | "MINUTE" | "SECOND" => time_part(up, &r.scalar(need(args, 0, up)?, s)?),
+        "TRUNC" | "ROUNDUP" | "ROUNDDOWN" => {
+            let v = r.scalar(need(args, 0, up)?, s)?;
+            num(&v)?;
+            let digits = match arg(args, 1) {
+                Some(d) => r.scalar(d, s)?,
+                None => V::Blank,
+            };
+            round_towards(up, &v, &digits)
+        }
+        "SQRT" => sqrt(&r.scalar(need(args, 0, up)?, s)?),
+        "POWER" => {
+            let a = r.scalar(need(args, 0, up)?, s)?;
+            power(&a, &r.scalar(need(args, 1, up)?, s)?)
+        }
+        "MOD" => {
+            let a = r.scalar(need(args, 0, up)?, s)?;
+            let b = r.scalar(need(args, 1, up)?, s)?;
+            let whole = r.eng().whole_args(&a, &b, args, s);
+            modulo(&a, &b, whole)
+        }
+        _ => unsupported(format!("{up}() is not evaluated by the preview")),
     }
 }
 
@@ -622,12 +620,34 @@ pub(super) fn modulo(a: &V, b: &V, whole: Option<(i64, i64)>) -> Result<V, Fail>
         let over = r != 0 && (r < 0) != (y < 0);
         return Ok(V::whole_result(if over { r.saturating_add(y) } else { r }));
     }
+    // (an amount no double holds)
+    if let Some(n) = a.units().filter(|n| !currency::is_exact(*n))
+        && let Some(by) = super::side_of(b).and_then(currency::Side::wide_units)
+        && let Some(r) = n.checked_rem(by)
+    {
+        let over = r != 0 && (r < 0) != (by < 0);
+        return Ok(V::amount(if over { r.saturating_add(by) } else { r }));
+    }
     let r = x - y * (x / y).floor();
     // (Currency stays Currency)
     Ok(match a {
-        V::Cur(_) => currency::from_f64(r).map_or(V::Num(r), V::Cur),
+        V::Cur(_) | V::Large(_) => currency::wide_from_f64(r).map_or(V::Num(r), V::amount),
         _ => V::Num(r),
     })
+}
+
+/// `WEEKDAY(day, kind)` or `WEEKNUM(day, kind)`, as `up` says.
+pub(super) fn week_part(up: &str, day: i64, kind: i64) -> Result<V, Fail> {
+    if up == "WEEKDAY" {
+        let w = weekday0(day);
+        return Ok(V::Num(match kind {
+            1 => w + 1,
+            2 => (w + 6).rem_euclid(7) + 1,
+            3 => (w + 6).rem_euclid(7),
+            _ => return dax_error("WEEKDAY(): the return type must be 1, 2 or 3"),
+        } as f64));
+    }
+    Ok(V::Num(weeknum(day, kind)? as f64))
 }
 
 /// `HOUR(v)`, `MINUTE(v)` or `SECOND(v)`, as `up` says.
@@ -635,7 +655,7 @@ pub(super) fn time_part(up: &str, v: &V) -> Result<V, Fail> {
     let Some(x) = num(v)? else {
         return Ok(V::Blank);
     };
-    let secs = seconds_of_day(x);
+    let secs = seconds_into(x);
     Ok(V::Num(match up {
         "HOUR" => secs / 3600,
         "MINUTE" => secs / 60 % 60,
@@ -673,16 +693,29 @@ fn weeknum(day: i64, kind: i64) -> Result<i64, Fail> {
     Ok((day - jan1 + offset) / 7 + 1)
 }
 
-/// `FORMAT(value, format)` in culture `loc`; `None` for a format string this does not cover.
+/// `FORMAT(value, format)` in culture `loc`, a moment to the nearest second; `None` for a format string this does not
+/// cover.
 pub(super) fn format_value(v: &V, f: &str, loc: &Locale) -> Option<String> {
     let value = match v {
         V::Blank => vb::Value::Blank,
         V::Text(t) => vb::Value::Text(t),
         V::Bool(b) => vb::Value::Bool(*b),
         V::Cur(n) => vb::Value::Number(currency::to_f64(*n)),
+        V::Large(n) => vb::Value::Number(currency::wide_to_f64(**n)),
         V::Num(x) => vb::Value::Number(*x),
         V::Whole(n) => vb::Value::Whole(*n),
         V::Date(x) => vb::Value::Date(*x),
+    };
+    // (as a visual writes it: a deviation of one row has this value)
+    if matches!(v, V::Num(x) if x.is_nan()) {
+        return Some("NaN".into());
+    }
+    let value = match value {
+        vb::Value::Date(x) if f.trim().is_empty() || vb::writes_moment(f) => {
+            vb::Value::Date(to_the_second(x))
+        }
+        vb::Value::Number(x) if vb::writes_moment(f) => vb::Value::Number(to_the_second(x)),
+        other => other,
     };
     vb::format(value, f, loc)
 }

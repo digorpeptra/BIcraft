@@ -8,15 +8,19 @@
 //!
 //! Role: evaluate text function (fast-path)
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::LazyLock;
 
 use super::super::Fail;
-use super::text::{Pat, fold_unit, from_units, pattern, units};
-use super::{V, num, text_of};
+use super::text::{Pat, fold_unit, has_voicing, pattern, units, wild_position};
+use super::{V, num, pieces, text_of};
 
 /// Longest text looked for: a search takes its length times the text's.
 const MAX_FIND: usize = 64;
+
+/// Characters of the texts searched together that tell which one is rare.
+const SAMPLED: usize = 1 << 12;
 
 /// Largest text whose memory a thread keeps for the next one.
 const KEPT_UNITS: usize = 1 << 12;
@@ -60,15 +64,19 @@ pub(super) struct Finder {
     /// Whether some part holds a character no ASCII text has.
     beyond_ascii: bool,
     fold: bool,
+    /// What is looked for, as written: a half-width kana and its voicing mark are looked for as one
+    /// character.
+    find: Vec<u16>,
 }
 
 impl Finder {
     /// `None`: a text too long to be looked for without counting the work.
-    fn new(find: &str, fold: bool) -> Option<Finder> {
+    pub(super) fn new(find: &str, fold: bool) -> Option<Finder> {
         let find = units(find);
         if find.len() > MAX_FIND {
             return None;
         }
+        let written = find.clone();
         let all: Vec<Pat> = if fold {
             let one = |p| match p {
                 Pat::Unit(c) => Pat::Unit(folded(c)),
@@ -94,11 +102,12 @@ impl Finder {
             beyond_ascii: all.iter().any(|p| matches!(p, Pat::Unit(c) if *c > 0x7f)),
             parts: all.split(|p| *p == Pat::Any).map(<[Pat]>::to_vec).collect(),
             fold,
+            find: written,
         })
     }
 
     /// The position (from 0, in UTF-16 units) from which it is in `within`, not before `start`.
-    fn position(&self, within: &str, start: usize) -> Option<usize> {
+    pub(super) fn position(&self, within: &str, start: usize) -> Option<usize> {
         if within.is_ascii() {
             if self.beyond_ascii {
                 return None;
@@ -106,6 +115,11 @@ impl Finder {
             if let Some(find) = &self.bytes {
                 return self.byte_position(within.as_bytes(), find, start);
             }
+        }
+        // a half-width kana and its voicing mark: rare, and searched as one character
+        if self.fold && (has_voicing(&self.find) || within.contains(['\u{FF9E}', '\u{FF9F}'])) {
+            let at = wild_position(&units(within), &self.find, start, true, &mut |_| Ok(()));
+            return at.ok().flatten();
         }
         if let Some((first, rest)) = self.chars.split_first() {
             return match self.fold {
@@ -128,6 +142,78 @@ impl Finder {
             let _ = UNITS.try_with(|t| t.set(text));
         }
         at
+    }
+
+    /// The one ASCII character it is, and its other case where that is the same; `None`: something else.
+    pub(super) fn one(&self) -> Option<(u8, Option<u8>)> {
+        let [c] = self.bytes.as_deref()? else {
+            return None;
+        };
+        let other = (self.fold && c.is_ascii_alphabetic()).then(|| c.to_ascii_uppercase());
+        Some((*c, other))
+    }
+
+    /// Whether [`Finder::in_texts`] looks for it.
+    pub(super) fn plain(&self) -> bool {
+        self.bytes.as_ref().is_some_and(|f| !f.is_empty())
+    }
+
+    /// Whether it is in a text or not whichever way the letters of the text are written, small or capital.
+    pub(super) fn in_any_case(&self) -> bool {
+        let letters = |f: &Vec<u8>| f.iter().any(u8::is_ascii_alphabetic);
+        self.fold || self.bytes.as_ref().is_some_and(|f| !letters(f))
+    }
+
+    /// `mark` of each text of `all`, ASCII texts one after the other that end at `ends`, that holds it, by its
+    /// place. The whole of `all` is searched at once: which text an occurrence is in matters where there is
+    /// one. `false`: it is no plain ASCII text itself, and they are to be searched one by one.
+    pub(super) fn in_texts(&self, all: &[u8], ends: &[u32], mut mark: impl FnMut(usize)) -> bool {
+        let Some(find) = self.bytes.as_ref().filter(|f| !f.is_empty()) else {
+            return false;
+        };
+        let cased = self.fold && find.iter().any(u8::is_ascii_alphabetic);
+        // the character of it that is met least often, by the first texts
+        let some = all.get(..all.len().min(SAMPLED)).unwrap_or(all);
+        let often = |c: u8| match cased {
+            true => memchr::memchr2_iter(c, c.to_ascii_uppercase(), some).count(),
+            false => 0,
+        };
+        let Some((rare, c)) = find.iter().copied().enumerate().min_by_key(|(_, c)| often(*c)) else {
+            return false;
+        };
+        let plain = memchr::memmem::Finder::new(find);
+        let next = |from: usize| -> Option<usize> {
+            let rest = all.get(from..)?;
+            if !cased {
+                return plain.find(rest).map(|at| at + from);
+            }
+            memchr::memchr2_iter(c, c.to_ascii_uppercase(), rest)
+                .filter_map(|at| at.checked_sub(rare))
+                .find(|at| {
+                    let here = rest.get(*at..at.saturating_add(find.len()));
+                    here.is_some_and(|w| w.eq_ignore_ascii_case(find))
+                })
+                .map(|at| at + from)
+        };
+        let (mut from, mut text) = (0usize, 0usize);
+        while let Some(at) = next(from) {
+            // the text it starts in: the first one that ends after it
+            text += ends
+                .get(text..)
+                .unwrap_or(&[])
+                .partition_point(|e| *e as usize <= at);
+            let Some(end) = ends.get(text).map(|e| *e as usize) else {
+                break;
+            };
+            if at.saturating_add(find.len()) <= end {
+                mark(text);
+                from = end;
+            } else {
+                // (over the end of its text)
+                from = at.saturating_add(1);
+            }
+        }
+        true
     }
 
     fn byte_position(&self, within: &[u8], find: &[u8], start: usize) -> Option<usize> {
@@ -285,18 +371,7 @@ impl TextOf {
 
     /// The function of the text `t`.
     pub(super) fn of_text(&self, t: &str) -> Result<V, Fail> {
-        // the characters `from..to` of the text, which one byte each has before the first other one
-        let part = |from: usize, to: usize| -> String {
-            let bytes = t.as_bytes();
-            if let (Some(before), Some(p)) = (bytes.get(..to.min(bytes.len())), t.get(from..to.min(t.len())))
-                && before.is_ascii()
-            {
-                return p.to_string();
-            }
-            let t = units(t);
-            let to = to.min(t.len());
-            from_units(t.get(from.min(to)..to).unwrap_or(&[]))
-        };
+        let part = |from: usize, to: usize| pieces::part(Cow::Borrowed(t), from, to).into_owned();
         Ok(match self {
             TextOf::Contains(find) => V::Bool(find.position(t, 0).is_some()),
             TextOf::Position(find, start, other) => {
@@ -309,17 +384,13 @@ impl TextOf {
             }
             TextOf::Left(n) => V::Text(part(0, *n)),
             TextOf::Right(n) => {
-                let len = if t.is_ascii() {
-                    t.len()
-                } else {
-                    t.encode_utf16().count()
-                };
+                let len = pieces::length(t);
                 V::Text(part(len.saturating_sub(*n), len))
             }
             TextOf::Mid(from, n) => V::Text(part(*from, from.saturating_add(*n))),
-            TextOf::Len => V::Num(t.encode_utf16().count() as f64),
-            TextOf::Upper => V::Text(t.to_uppercase()),
-            TextOf::Lower => V::Text(t.to_lowercase()),
+            TextOf::Len => V::Num(pieces::length(t) as f64),
+            TextOf::Upper => V::Text(pieces::cased(true, t)),
+            TextOf::Lower => V::Text(pieces::cased(false, t)),
         })
     }
 }

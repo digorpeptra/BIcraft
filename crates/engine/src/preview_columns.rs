@@ -80,6 +80,8 @@ pub(super) struct Numbers {
     blank: Vec<bool>,
     /// The whole numbers a double may not hold, by row.
     wholes: Vec<(usize, i64)>,
+    /// The units of the amounts a double may not hold, by row; those past a Currency too.
+    amounts: Vec<(usize, i128)>,
     /// Whether a number without a fraction is written with a decimal point.
     float: bool,
 }
@@ -97,15 +99,31 @@ impl Numbers {
         self.push(Some(n as f64));
     }
 
+    fn push_amount(&mut self, units: i128) {
+        self.amounts.push((self.numbers.len(), units));
+        self.push(Some(super::currency::wide_to_f64(units)));
+    }
+
+    /// Whether some value is past what a Currency holds.
+    fn past_currency(&self) -> bool {
+        self.amounts.iter().any(|(_, n)| i64::try_from(*n).is_err())
+    }
+
     /// The whole number of `row`, when a double may not hold it.
     fn whole(&self, row: usize) -> Option<i64> {
         let i = self.wholes.binary_search_by_key(&row, |(r, _)| *r).ok()?;
         self.wholes.get(i).map(|(_, n)| *n)
     }
 
+    /// The units of the amount of `row`, when a double may not hold it.
+    fn amount(&self, row: usize) -> Option<i128> {
+        let i = self.amounts.binary_search_by_key(&row, |(r, _)| *r).ok()?;
+        self.amounts.get(i).map(|(_, n)| *n)
+    }
+
     /// The values of a place ([`Numbers::place`]).
     fn span(&self) -> u128 {
-        if self.wholes.is_empty() {
+        if self.wholes.is_empty() && self.amounts.is_empty() {
             NUMBERS
         } else {
             NUMBERS * NEAR
@@ -113,16 +131,27 @@ impl Numbers {
     }
 
     /// The place of `row`'s value among blanks and numbers, whole numbers that share a double each
-    /// at its own; `None` for a NaN.
+    /// at its own, and amounts; `None` for a NaN, and for what one place does not tell apart.
     fn place(&self, row: usize) -> Option<u128> {
         let x = self.get(row);
         let p = place(x)?;
-        if self.wholes.is_empty() {
-            return Some(p);
-        }
-        let from = match (self.whole(row), x) {
-            (Some(n), Some(x)) => i128::from(n).checked_sub(x as i128)?,
-            _ => 0,
+        let from = match (self.wholes.is_empty(), self.amounts.is_empty()) {
+            (true, true) => return Some(p),
+            // (one is counted in units, the other in ten-thousandths)
+            (false, false) => return None,
+            (false, true) => match (self.whole(row), x) {
+                (Some(n), Some(x)) => i128::from(n).checked_sub(x as i128)?,
+                _ => 0,
+            },
+            (true, false) => {
+                let units = self.amount(row);
+                let from = units.map_or(0, |n| i128::from(super::currency::wide_place(n).1));
+                // (far past the largest amount a double stands for more of them)
+                if from.unsigned_abs() >= NEAR.checked_div(2)? {
+                    return None;
+                }
+                from
+            }
         };
         let from = u128::try_from(from.checked_add(NEAR.checked_div(2)?.try_into().ok()?)?).ok()?;
         p.checked_mul(NEAR)?.checked_add(from)
@@ -137,6 +166,10 @@ impl Numbers {
     fn out(&self, row: usize) -> Out {
         match self.get(row) {
             None => Out::Blank,
+            Some(x) if !self.amounts.is_empty() => match self.amount(row) {
+                Some(n) => super::amount_or_wrong(Some(n)),
+                None => Out::Num(x),
+            },
             Some(x) if whole::is_past(x) => match self.whole(row) {
                 Some(n) => Out::Cell(CellValue::Int(n)),
                 None => Out::Num(x),
@@ -149,7 +182,14 @@ impl Numbers {
         size_of_val(self.numbers.as_slice())
             .saturating_add(self.blank.len())
             .saturating_add(size_of_val(self.wholes.as_slice()))
+            .saturating_add(size_of_val(self.amounts.as_slice()))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The values looked up among those met before to number rows, on this thread.
+    pub(crate) static LOOKED_UP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What tells a cell apart: what is written of it (two dates of one second are written alike).
@@ -166,8 +206,10 @@ enum Ident<'a> {
 
 impl Ident<'_> {
     fn number(x: f64) -> Ident<'static> {
-        // (`num_json`)
-        if !x.is_finite() {
+        // (`value_json`)
+        if let Some(t) = bicraft_render::infinite_name(x) {
+            Ident::Text(Cow::Borrowed(t))
+        } else if !x.is_finite() {
             Ident::Blank
         } else if x.fract() == 0.0 && x.abs() < 9.0e15 {
             Ident::Whole(x as i64)
@@ -203,11 +245,41 @@ impl Ident<'_> {
         }
     }
 
+    /// Whether `next` comes past this one, blanks first, then numbers or dates by size: in a run where each is
+    /// past the one before, no value comes twice. `false` for what has no such order here (a text).
+    fn is_before(&self, next: &Ident<'_>) -> bool {
+        let number = |i: &Ident<'_>| match i {
+            // (a double holds these whole numbers)
+            Ident::Whole(n) if n.unsigned_abs() < 1 << 53 => Some(*n as f64),
+            Ident::Real(bits) => Some(f64::from_bits(*bits)),
+            _ => None,
+        };
+        match (self, next) {
+            (Ident::Blank, n) => *n != Ident::Blank && !matches!(n, Ident::Text(_)),
+            (Ident::Whole(a), Ident::Whole(b)) | (Ident::Date(a), Ident::Date(b)) => a < b,
+            (a, b) => number(a).zip(number(b)).is_some_and(|(a, b)| a < b),
+        }
+    }
+
+    /// The value's place on a continuous axis, when it is a number or a date (`bicraft_render::place_of` what is
+    /// written of it; a date's in days).
+    fn place(&self) -> Option<f64> {
+        match self {
+            Ident::Whole(n) => Some(*n as f64),
+            Ident::Real(bits) => Some(f64::from_bits(*bits)).filter(|x| x.is_finite()),
+            Ident::Date(half) => Some(half.div_euclid(2) as f64 / 86_400.0),
+            // (a text may be a date's)
+            Ident::Text(t) => bicraft_render::place_of(&Value::String(t.to_string())),
+            Ident::Blank | Ident::Bool(_) => None,
+        }
+    }
+
     fn out(o: &Out) -> Ident<'_> {
         match o {
             Out::Blank | Out::Wrong(_) => Ident::Blank,
             Out::Num(x) => Ident::number(*x),
             Out::Cell(c) => Ident::cell(c),
+            Out::Large(n) => Ident::number(super::currency::wide_to_f64(**n)),
         }
     }
 }
@@ -249,7 +321,8 @@ impl Numbered {
 /// Values of a number's place in an order: a blank, then the numbers.
 const NUMBERS: u128 = 1 << 65;
 
-/// Whole numbers of 64 bits that may share a double: no more than 1,025, 512 on each side.
+/// Whole numbers of 64 bits that may share a double: no more than 1,025, 512 on each side. The
+/// ten-thousandths of an amount are counted so too, where they are as near.
 const NEAR: u128 = 1 << 11;
 
 /// The place of `x` among blanks and numbers, as [`super::compare`] orders them; `None` for a NaN,
@@ -307,6 +380,15 @@ impl ColumnRows {
     pub(super) fn texts_only(&self, f: usize) -> bool {
         match self.fields.get(f) {
             Some(Cells::Values(_, values)) => super::texts_only(values.iter()),
+            _ => false,
+        }
+    }
+
+    /// Whether some value of field `f` is an amount past what a Currency holds.
+    pub(super) fn past_currency(&self, f: usize) -> bool {
+        match self.fields.get(f) {
+            Some(Cells::Numbers(n)) => n.past_currency(),
+            Some(Cells::Values(_, values)) => values.iter().any(|v| matches!(v, Out::Large(_))),
             _ => false,
         }
     }
@@ -492,7 +574,7 @@ impl ColumnRows {
                 Out::Num(x) if n.float && x.is_finite() => Ident::Real(x.to_bits()),
                 Out::Num(x) => Ident::number(x),
                 Out::Cell(CellValue::Int(x)) => Ident::Whole(x),
-                _ => Ident::Blank,
+                o => super::out_num(&o).map_or(Ident::Blank, Ident::number),
             },
             None => Ident::Blank,
         }
@@ -528,6 +610,17 @@ impl ColumnRows {
         match (self.met(i), self.field(column)) {
             (Some(r), Some(f)) => self.cell(r, f),
             _ => Out::Blank,
+        }
+    }
+
+    /// [`ColumnRows::value`] as a number, when it is one.
+    pub(crate) fn number(&self, i: usize, column: usize) -> Option<f64> {
+        match (self.met(i), self.field(column).and_then(|f| self.fields.get(f))) {
+            // (without a value written for it)
+            (Some(row), Some(Cells::Numbers(n))) if n.amounts.is_empty() => {
+                n.get(row).filter(|x| x.is_finite())
+            }
+            _ => self.value(i, column).as_f64(),
         }
     }
 
@@ -579,7 +672,7 @@ impl ColumnRows {
 
     /// The rows numbered by the values of `columns` of the data.
     pub(crate) fn numbered(&self, columns: &[usize]) -> Numbered {
-        let mut made = columns.iter().map(|c| self.numbered_by(*c));
+        let mut made = columns.iter().map(|c| self.numbered_by(*c, |_| ()));
         let Some(first) = made.next() else {
             return Numbered {
                 of: vec![0; self.len()],
@@ -589,12 +682,24 @@ impl ColumnRows {
         made.fold(first, |a, b| a.and(&b))
     }
 
-    fn numbered_by(&self, column: usize) -> Numbered {
+    /// The rows numbered by the values of `column`, a continuous axis, and the place of each number's value there.
+    pub(crate) fn axis(&self, column: usize) -> (Numbered, Vec<Option<f64>>) {
+        let mut places = Vec::new();
+        let numbered = self.numbered_by(column, |value| places.push(value.place()));
+        (numbered, places)
+    }
+
+    /// The rows numbered by the values of `column`, each value met told to `new` the first time.
+    fn numbered_by(&self, column: usize, mut new: impl FnMut(&Ident<'_>)) -> Numbered {
         let f = self.field(column).unwrap_or(usize::MAX);
         let ident = |i: u32| {
             self.met(i as usize)
                 .map_or(Ident::Blank, |row| self.ident(row, f))
         };
+        // a sorted column (a chart's axis) is a run where each value is past the one before, so a value is the
+        // last or a new one: nothing is looked up before the run ends
+        let mut last: Option<Ident<'_>> = None;
+        let mut run = true;
         let mut slots = Slots::default();
         // the number of each code met: two codes may be written alike
         let mut known: Vec<u32> = Vec::new();
@@ -610,9 +715,38 @@ impl ColumnRows {
             }
             let next = u32::try_from(out.first.len()).unwrap_or(u32::MAX);
             let first = &out.first;
-            let n = slots.find_or_add(&ident(i), next, |n| {
-                first.get(n as usize).map_or(Ident::Blank, |i| ident(*i))
-            });
+            let of = |n: u32| first.get(n as usize).map_or(Ident::Blank, |i| ident(*i));
+            let here = ident(i);
+            let in_run = match &last {
+                _ if !run => None,
+                None => Some(next),
+                Some(l) if l.is_before(&here) => Some(next),
+                Some(l) if *l == here => Some(next.saturating_sub(1)),
+                Some(_) => None,
+            };
+            if in_run == Some(next) {
+                new(&here);
+            }
+            let n = match in_run {
+                Some(n) => {
+                    last = Some(here);
+                    n
+                }
+                None => {
+                    if std::mem::take(&mut run) {
+                        for n in 0..next {
+                            slots.find_or_add(&of(n), n, of);
+                        }
+                    }
+                    #[cfg(test)]
+                    LOOKED_UP.with(|n| n.set(n.get() + 1));
+                    let n = slots.find_or_add(&here, next, of);
+                    if n == next {
+                        new(&here);
+                    }
+                    n
+                }
+            };
             if n == next {
                 out.first.push(i);
             }
@@ -704,6 +838,7 @@ impl ColumnRows {
                     numbers: vec![0.0; met],
                     blank: vec![true; met],
                     wholes: Vec::with_capacity(n.wholes.len()),
+                    amounts: Vec::with_capacity(n.amounts.len()),
                     float,
                 };
                 for (i, r) in self.order.iter().enumerate() {
@@ -718,6 +853,10 @@ impl ColumnRows {
                     out.wholes.extend(self.met(*i).map(|r| (r, *whole)));
                 }
                 out.wholes.sort_unstable();
+                for (i, units) in &n.amounts {
+                    out.amounts.extend(self.met(*i).map(|r| (r, *units)));
+                }
+                out.amounts.sort_unstable();
                 Cells::Numbers(out)
             }
             Cells::Values(of, values) => {
@@ -772,6 +911,7 @@ struct Made {
 enum Exact<'a> {
     Blank,
     Bits(u8, u64),
+    Amount(i128),
     Text(&'a str),
 }
 
@@ -780,6 +920,7 @@ impl Exact<'_> {
         match o {
             None | Some(Out::Blank | Out::Wrong(_) | Out::Cell(CellValue::Null)) => Exact::Blank,
             Some(Out::Num(x)) => Exact::Bits(0, x.to_bits()),
+            Some(Out::Large(n)) => Exact::Amount(**n),
             Some(Out::Cell(c)) => match c {
                 CellValue::Null => Exact::Blank,
                 CellValue::Int(n) => Exact::Bits(1, n.cast_unsigned()),
@@ -803,8 +944,12 @@ impl Made {
                 Out::Num(x) | Out::Cell(CellValue::Real(x)) => return self.numbers.push(Some(*x)),
                 Out::Cell(CellValue::Int(n)) => return self.numbers.push_whole(*n),
                 Out::Cell(CellValue::Decimal(n)) => {
-                    return self.numbers.push(Some(*n as f64 / 10_000.0));
+                    return match super::currency::is_small(*n) {
+                        true => self.numbers.push(Some(*n as f64 / 10_000.0)),
+                        false => self.numbers.push_amount(i128::from(*n)),
+                    };
                 }
+                Out::Large(n) => return self.numbers.push_amount(**n),
                 Out::Cell(_) => {
                     let numbers = std::mem::take(&mut self.numbers);
                     self.values = Some(Default::default());
@@ -851,20 +996,21 @@ impl lines::Rows for ColumnRows {
         };
         let code = || self.code(row, f).map(|c| c as usize);
         match self.fields.get(f) {
-            // (a text is borrowed: the values are then written out)
-            Some(Cells::Group(_, data)) if data.values.texts() => code()
-                .and_then(|c| data.values.get(c))
-                .map_or(lines::Cell::Blank, super::analytics::line_cell),
+            // (a text is borrowed: the values are written out when it is not where it was read)
+            Some(Cells::Group(_, data)) if data.values.texts() => code().map_or(lines::Cell::Blank, |c| {
+                super::analytics::line_text(&data.values, c)
+            }),
             Some(Cells::Group(_, data)) => code().map_or(lines::Cell::Blank, |c| {
                 super::analytics::line_plain(&data.values.cell(c))
             }),
             Some(Cells::Values(_, values)) => match code().and_then(|c| values.get(c)) {
-                Some(Out::Num(x)) if x.is_finite() => lines::Cell::Num(*x),
+                Some(Out::Num(x)) => lines::Cell::Num(*x),
+                Some(o @ Out::Large(_)) => super::out_num(o).map_or(lines::Cell::Blank, lines::Cell::Num),
                 Some(Out::Cell(c)) => super::analytics::line_cell(c),
                 _ => lines::Cell::Blank,
             },
             Some(Cells::Numbers(n)) => match n.get(row) {
-                Some(x) if x.is_finite() => lines::Cell::Num(x),
+                Some(x) => lines::Cell::Num(x),
                 _ => lines::Cell::Blank,
             },
             None => lines::Cell::Blank,
@@ -1124,6 +1270,98 @@ impl AsColumns {
                 Some(c)
             }
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows numbered by one column of `values`, and how many values were looked up.
+    fn numbered(values: &[Out]) -> (Numbered, u64) {
+        let rows = values.iter().map(|v| vec![v.clone()]).collect();
+        let made = ColumnRows::of_rows(rows, 1, 1).unwrap();
+        LOOKED_UP.with(|n| n.set(0));
+        (made.numbered(&[0]), LOOKED_UP.with(std::cell::Cell::get))
+    }
+
+    #[test]
+    fn a_value_is_placed_on_an_axis_where_what_is_written_of_it_is() {
+        let cells = [
+            CellValue::Int(-7),
+            CellValue::Real(2.5),
+            CellValue::Real(f64::NAN),
+            CellValue::Decimal(12_345),
+            CellValue::DateTime(45_000.0),
+            CellValue::DateTime(45_000.000_017),
+            CellValue::DateTime(-3.25),
+            CellValue::Bool(true),
+            CellValue::Text("2026-01-15".into()),
+            CellValue::Text(" 12 ".into()),
+            CellValue::Text("x".into()),
+            CellValue::Null,
+        ];
+        let values = cells.map(Out::Cell).into_iter();
+        for v in values.chain([Out::Blank, Out::Num(1e300), Out::Num(f64::INFINITY)]) {
+            let written = bicraft_render::place_of(&out_json(&v));
+            let made = ColumnRows::of_rows(vec![vec![v.clone()]], 1, 1).unwrap();
+            match (made.axis(0).1[0], written) {
+                (Some(a), Some(b)) => assert!((a - b).abs() <= 1e-6 * b.abs().max(1.0), "{v:?}: {a}, {b}"),
+                (a, b) => assert_eq!(a, b, "{v:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_of_rising_values_is_numbered_without_a_lookup_and_others_the_same() {
+        let whole = |n: i64| Out::Cell(CellValue::Int(n));
+        let date = |x: f64| Out::Cell(CellValue::DateTime(x));
+        let text = |t: &str| Out::Cell(CellValue::Text(t.into()));
+        let rising: Vec<Out> = [Out::Blank, Out::Blank]
+            .into_iter()
+            .chain((-500..500).flat_map(|n| [whole(n), whole(n)]))
+            .collect();
+        let past_a_double = (0..100).map(|n| whole((1 << 60) + n)).collect();
+        let halves = (0..500).map(|n| Out::Num(f64::from(n) / 2.0)).collect();
+        let days = (0..500).map(|n| date(40_000.0 + f64::from(n))).collect();
+        // (value lists that rise and then do not: an early value comes back, a blank, a text)
+        let mut back = rising.clone();
+        back.extend([whole(7), whole(900), Out::Blank, whole(-500), Out::Num(0.5)]);
+        let falling = rising.iter().rev().cloned().collect();
+        let mixed = vec![
+            date(3.0),
+            whole(3),
+            Out::Num(3.0),
+            Out::Num(2.5),
+            date(3.0),
+            date(4.0),
+        ];
+        let texts = vec![Out::Blank, text("b"), text("a"), text("b"), Out::Blank];
+        for (name, values, runs) in [
+            ("rising", rising, true),
+            ("past a double", past_a_double, true),
+            ("halves", halves, true),
+            ("days", days, true),
+            ("back", back, false),
+            ("falling", falling, false),
+            ("mixed", mixed, false),
+            ("texts", texts, false),
+        ] {
+            let mut met: Vec<String> = Vec::new();
+            let (mut of, mut first) = (Vec::new(), Vec::new());
+            for (i, v) in (0u32..).zip(&values) {
+                let written = out_json(v).to_string();
+                let n = met.iter().position(|m| *m == written).unwrap_or_else(|| {
+                    met.push(written);
+                    first.push(i);
+                    met.len() - 1
+                });
+                of.push(n as u32);
+            }
+            let (got, looked_up) = numbered(&values);
+            assert_eq!((got.of, got.first), (of, first), "{name}");
+            assert_eq!(looked_up == 0, runs, "{name}: {looked_up} values looked up");
         }
     }
 }

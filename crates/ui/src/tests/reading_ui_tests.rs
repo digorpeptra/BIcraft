@@ -645,3 +645,34 @@ fn a_reader_picks_a_slicers_item_from_the_keyboard() {
         assert!(!h.ctx.memory(|m| m.has_focus(on_slicer)), "then on the page");
     }
 }
+
+/// What a page writes under a visual of its amounts past the largest one is in its description too, after its alt text,
+/// and in the page's words.
+#[test]
+fn an_amount_past_the_largest_one_is_in_the_visuals_description() {
+    let mut h = open_as_reader();
+    let fonts = crate::pages::font_book();
+    let loaded = h.state_mut().loaded.as_mut().unwrap();
+    let mut snap = (*loaded.snap).clone();
+    let visuals = snap["report"]["pages"][0]["visuals"].as_array_mut().unwrap();
+    let slicer = visuals.iter_mut().find(|v| v["type"] == "slicer").unwrap();
+    slicer["alt_text"] = json!("Sales by region");
+    slicer["data"]["past_currency"] = json!(["Total"]);
+    let name = slicer["name"].as_str().unwrap().to_string();
+    loaded.snap = std::sync::Arc::new(snap);
+    let words = crate::outline::outline(h.state(), &fonts).visuals;
+    let said: Vec<String> = words.into_iter().filter_map(|v| v.alt).collect();
+    assert!(
+        matches!(said.as_slice(), [one] if one.starts_with("Sales by region. Total — Past the largest amount")),
+        "{said:?}"
+    );
+    steps(&mut h, 3);
+    let id = crate::visual_focus::id(&name);
+    h.ctx.memory_mut(|m| m.request_focus(id));
+    steps(&mut h, 3);
+    let described = |n: &egui_kittest::Node<'_>| {
+        let d = n.accesskit_node().data().description().map(str::to_string);
+        d.is_some_and(|d| d.contains("Past the largest amount"))
+    };
+    assert_eq!(h.root().children_recursive().filter(described).count(), 1);
+}

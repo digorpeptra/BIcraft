@@ -222,16 +222,20 @@ pub fn decode_segment(
                     "RLE entries cover {covered} of {records} rows"
                 )));
             }
+            // rows without a long run, most of the time: one entry, their ids straight from their words
+            if let InnerCompression::NoSplit(width) = inner
+                && let Some(RleEntry::BitPacked { offset: 0, count }) = rle_entries(block.primary).next()
+                && usize::try_from(count).is_ok_and(|n| n >= records)
+                && packed_count == records
+                && bitpack::unpack_over(block.sub.unwrap_or(&[]), width, records, packed_base(seg), out)
+            {
+                return Ok(());
+            }
             out.reserve(records);
             let mut packed = Vec::new();
             match inner {
                 InnerCompression::NoSplit(width) => {
-                    // A segment holding blanks packs relative to the null id.
-                    let base = if seg.stats.has_nulls != 0 {
-                        NULL_DATA_ID
-                    } else {
-                        seg.stats.min_data_id
-                    };
+                    let base = packed_base(seg);
                     let sub = block.sub.unwrap_or(&[]);
                     let raw = bitpack::unpack(sub, width, packed_count).ok_or_else(|| {
                         malformed("bit-packed sub-segment is shorter than its record count")
@@ -278,6 +282,15 @@ pub fn decode_segment(
         }
     }
     Ok(())
+}
+
+/// The id a hybrid segment's packed ids are relative to: a segment holding blanks packs relative to the null id.
+pub(crate) fn packed_base(seg: &SegmentMeta) -> u32 {
+    if seg.stats.has_nulls != 0 {
+        NULL_DATA_ID
+    } else {
+        seg.stats.min_data_id
+    }
 }
 
 /// Rows the RLE entries of `primary` describe, counted up to `records`.

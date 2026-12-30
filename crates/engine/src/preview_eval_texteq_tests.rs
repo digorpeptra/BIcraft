@@ -1038,3 +1038,91 @@ fn operators_of_letters_are_read_in_any_case() {
         assert_eq!(v["results"][0]["rows"][0]["[v]"], json!(want), "{test}: {v}");
     }
 }
+
+/// An identifier, a text or a number, asked for by `=`, `==` or `IN`, once its texts were read often enough to be
+/// written out and once another question made the index of the values: the rows are the evaluator's.
+#[test]
+fn an_identifier_of_a_file_is_found_however_it_is_asked_for() {
+    for culture in ["en-US", "fr-FR"] {
+        let dir = crate::tempdir::TempDir::new("text-ids");
+        // (numbers with others between them that no row has, some of them blank)
+        let line = |i: u64| {
+            let number = match i % 11 {
+                0 => String::new(),
+                _ => (7_000_000_000 + 3 * (i % 2_000)).to_string(),
+            };
+            match i % 7 {
+                0 => format!("{i},{number},\n"),
+                1 => format!("{i},{number},é{i}\n"),
+                _ => format!("{i},{number},Id-{:05}\n", i % 900),
+            }
+        };
+        let csv = dir.path().join("t.csv");
+        let rows: String = (0..3_000).map(line).collect();
+        std::fs::write(&csv, format!("N,Number,Key\n{rows}")).unwrap();
+        let m = format!(
+            "let Source = Csv.Document(File.Contents(\"{}\"), [Delimiter = \",\", Encoding = 65001]), \
+             Headers = Table.PromoteHeaders(Source), \
+             Typed = Table.TransformColumnTypes(Headers, {{{{\"N\", Int64.Type}}, {{\"Number\", Int64.Type}}, {{\"Key\", type text}}}}) in Typed",
+            csv.to_string_lossy().replace('\\', "/")
+        );
+        let root = dir.path().to_string_lossy().into_owned();
+        let file = dir.path().join("t.pbix").to_string_lossy().into_owned();
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Ids", "culture": culture}));
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "T", "m": m, "data_root": root.clone()}),
+        );
+        run(&mut s, "file.save_as", json!({"path": file, "data_root": root}));
+        run(&mut s, "file.open", json!({"path": file}));
+        let asked = [
+            "T[Key] = \"id-00036\"",
+            "T[Key] == \"ID-00036\"",
+            "T[Key] IN {\"Id-00037\", \"É15\", \"none\"}",
+            "T[Key] = \"É15\"",
+            "T[Key] = \"\"",
+            "T[Key] = \"id-0003\"",
+            "T[Number] = 7000000303",
+            "T[Number] == 7000000306",
+            "T[Number] = 7000000304",
+            "T[Number] = 7000000303.5",
+            "T[Number] = 0",
+            "T[Number] IN {7000000303, 7000000304, 7000000306, 12}",
+            "T[Number] IN {7000000303, 0}",
+            "T[Number] >= 7000000303 && T[Number] <= 7000000303",
+        ];
+        let rows = |s: &mut Session, storage: bool, what: &str| {
+            s.execute("dax.clear_cache", &json!({})).unwrap();
+            let q = format!(
+                "EVALUATE SELECTCOLUMNS(CALCULATETABLE(T, {what}), \"n\", T[N], \"k\", T[Key]) ORDER BY [n]"
+            );
+            evaluate(s, &q, storage).unwrap()["results"][0]["rows"].clone()
+        };
+        let want: Vec<Value> = asked.iter().map(|w| rows(&mut s, false, w)).collect();
+        assert!(want[0].as_array().unwrap().len() >= 2, "{}", want[0]);
+        let by_scale = super::pred::told_by_a_scale();
+        for turn in 0..3 {
+            if turn == 1 {
+                let d = {
+                    let st = s.preview.lock();
+                    let key = st.columns.iter().find(|((_, c), _)| c == "key");
+                    key.and_then(|(_, d)| d.as_ref().ok().cloned()).unwrap()
+                };
+                d.values.decoded_often();
+                rows(&mut s, true, asked[0]);
+                assert!(d.values.texts_kept());
+            }
+            // (then the index is there)
+            if turn == 2 {
+                let q = "EVALUATE CALCULATETABLE(T, TREATAS({\"Id-00036\"}, T[Key]))";
+                evaluate(&mut s, q, true).unwrap();
+            }
+            for (w, want) in asked.iter().zip(&want) {
+                assert_eq!(&rows(&mut s, true, w), want, "{culture}, turn {turn}: {w}");
+            }
+        }
+        assert!(super::pred::told_by_a_scale() > by_scale);
+    }
+}

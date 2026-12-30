@@ -212,6 +212,7 @@ pub(crate) fn source_options(
         cancel: None,
         requests: None,
         by_rows: false,
+        later: false,
     }
 }
 
@@ -248,7 +249,8 @@ pub(crate) fn stored_values(model: &SemanticModel, imported: bool, values: &[Cel
     if !values.iter().any(|v| matches!(v, CellValue::Text(_))) {
         return values.to_vec();
     }
-    text_storage(model, imported).canonicalize(values)
+    let looks = bicraft_scan::pool::Looks::default();
+    text_storage(model, imported).canonicalize_by(values, || looks.step())
 }
 
 /// How a column of `model` stores its texts; `imported`: they come from an import partition.

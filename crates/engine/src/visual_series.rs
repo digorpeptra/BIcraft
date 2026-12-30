@@ -464,6 +464,12 @@ pub(crate) fn projections(v: &Visual) -> Vec<(FieldRef, String)> {
             }
         }
     }
+    // a value shown as a percentage of a total is its field over that total: its series is the field's
+    if out.len() == v.fields.len() {
+        for ((f, _), b) in out.iter_mut().zip(&v.fields).filter(|(_, b)| b.show_as.is_some()) {
+            *f = b.field.clone();
+        }
+    }
     out
 }
 

@@ -19,7 +19,7 @@
 //! ```
 //!
 //! Each table of the list is read by the fast path of its file (`fastcsv`, `fastparquet`), one after the
-//! other, into the same sink. The steps after `Table.Combine` that choose or type columns give each row
+//! other, into the same sink. The steps after `Table.Combine` on whole columns alone give each row
 //! what they would give it in its own table, so they are made there. When the tables have not the same
 //! columns, in one order and of the same types, the evaluator puts them together, as it runs any other
 //! query.
@@ -52,6 +52,8 @@ fn parts(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Option<Vec<E
             "Table.TransformColumnTypes",
             "Table.SelectColumns",
             "Table.RemoveColumns",
+            "Table.RenameColumns",
+            "Table.ReorderColumns",
         ]
         .into_iter()
         .find_map(|name| steps.call(interp, e, name))?;

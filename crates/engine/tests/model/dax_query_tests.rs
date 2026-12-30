@@ -443,7 +443,50 @@ fn query_oracle_matches_the_engine() {
         "column types that differ:\n{}",
         type_diffs.join("\n")
     );
-    assert!(agree * 100 >= n * 95, "agreement below 95%: {agree}/{n}");
+    assert!(refused.is_empty(), "queries refused:\n{}", refused.join("\n"));
+    assert_eq!(agree, n);
+}
+
+/// A measure that a query redefines is the query's for what the query says, the model's for what the model says, however far
+/// the one is read from the other.
+#[test]
+fn a_measure_redefined_by_a_query_stays_the_models_for_the_model() {
+    let dir = TempDir::new("engine-dax-query-redefined");
+    let mut s = oracle_pbix(&dir);
+    let mut one = |q: &str| {
+        let v = eval(&mut s, q);
+        v["results"][0]["rows"][0].clone()
+    };
+    let model = one(
+        "EVALUATE ROW(\"total\", [Total Sales], \"web\", [Web Sales], \"yoy\", [Sales YoY %], \"units\", [Units])",
+    );
+    // one that a query gives as the model has it reads what the query redefines beside it; one it does not name, the model's
+    let v = one("DEFINE MEASURE Sales[Total Sales] = SUM(Sales[Qty]) \
+         MEASURE Sales[Web Sales] = CALCULATE([Total Sales], Sales[Channel] = \"Web\") \
+         EVALUATE ROW(\"total\", [Total Sales], \"web\", [Web Sales], \"yoy\", [Sales YoY %], \"share\", [Share of All])");
+    assert_eq!(v["[total]"], model["[units]"]);
+    let web = one("EVALUATE ROW(\"q\", CALCULATE([Units], Sales[Channel] = \"Web\"))");
+    assert_eq!(v["[web]"], web["[q]"]);
+    assert_eq!(v["[yoy]"], model["[yoy]"]);
+    // the query's own may read the model's, which reads what it replaces
+    let v = one("DEFINE MEASURE Sales[Total Sales] = [Web Sales] + 1 \
+         EVALUATE ROW(\"total\", [Total Sales], \"web\", [Web Sales])");
+    assert_eq!(v["[web]"], model["[web]"]);
+    assert_eq!(v["[total]"].as_f64(), model["[web]"].as_f64().map(|x| x + 1.0));
+    // what fails in the model's is told by the name a person knows
+    s.execute(
+        "measure.add",
+        &json!({"table": "Sales", "name": "Bad", "expression": "ERROR(\"no such figure\")"}),
+    )
+    .unwrap();
+    s.execute(
+        "measure.add",
+        &json!({"table": "Sales", "name": "Reads Bad", "expression": "[Bad] + 1"}),
+    )
+    .unwrap();
+    let q = "DEFINE MEASURE Sales[Bad] = 1 EVALUATE ROW(\"x\", [Bad] + [Reads Bad])";
+    let e = s.execute("dax.evaluate", &json!({"query": q})).unwrap_err();
+    assert!(e.contains("no such figure") && !e.contains('\u{1}'), "{e:?}");
 }
 
 /// Function coverage (`tests/dax_coverage`, Desktop 2.159): math, information, conversion,
@@ -451,28 +494,8 @@ fn query_oracle_matches_the_engine() {
 /// counted, never wrong; `KNOWN` are the remaining value or type differences, with their reason.
 #[test]
 fn coverage_oracle_matches_the_engine() {
-    const KNOWN: &[(&str, &str)] = &[
-        (
-            "fn-abs-blank",
-            "a blank of an integer expression is typed int64 by the engine",
-        ),
-        (
-            "fn-coalesce-blank",
-            "a blank of an integer expression is typed int64 by the engine",
-        ),
-        (
-            "fn-blank-times",
-            "a blank of an integer expression is typed int64 by the engine",
-        ),
-        (
-            "fn-blank-plus",
-            "bicraft has one number type for integers and doubles",
-        ),
-        (
-            "fn-averagex-blank",
-            "AVERAGEX over Currency values is typed decimal by the engine",
-        ),
-    ];
+    // (none left)
+    const KNOWN: &[(&str, &str)] = &[];
     let doc: Value = serde_json::from_str(include_str!("../dax_coverage/expected.json")).unwrap();
     let dir = TempDir::new("engine-dax-coverage-oracle");
     let bim = dir.path().join("model.bim");
@@ -534,14 +557,7 @@ fn coverage_oracle_matches_the_engine() {
         "results that differ from the engine:\n{}",
         wrong.join("\n")
     );
-    // the window, balance, GROUPBY and natural-join queries are evaluated (lot 20), then
-    // ADDMISSINGITEMS, SUBSTITUTEWITHINDEX, SAMPLE and TOPNSKIP: no more refusals than the two
-    // functions still left out
-    assert!(
-        refused.len() <= 2,
-        "more queries refused than before:\n{}",
-        refused.join("\n")
-    );
+    assert!(refused.is_empty(), "queries refused:\n{}", refused.join("\n"));
 }
 
 /// The 2026-11-25 cases of gap G30 (`tests/dax_leftovers`, recorded on Desktop 2.160): every
@@ -1358,8 +1374,9 @@ fn a_raised_cancel_flag_stops_the_evaluation() {
     flag.store(false, Ordering::SeqCst);
     assert_eq!(eval(&mut s, small)["results"][0]["rows"][0]["[x]"], 500500.0);
     // raised from another thread while a long evaluation runs
-    let long =
-        "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), SUMX(GENERATESERIES(1, 100000), [Value])))";
+    // (each row of the inner table reads the outer one: no part of it is told once for all)
+    let long = "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), VAR a = [Value] RETURN \
+                SUMX(GENERATESERIES(1, 100000), MOD([Value] * a, 7))))";
     let raiser = {
         let flag = Arc::clone(&flag);
         std::thread::spawn(move || {

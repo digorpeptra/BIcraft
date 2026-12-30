@@ -2,7 +2,7 @@
 //! (`docs/ci.md`, "The engine's work, counted"): a change that makes the engine slower is seen
 //! before it is merged, on machines too busy to time anything.
 //!
-//! `counts.txt` holds some sixty questions, over the sales star of the engine bench and three models
+//! `counts_by_blocks.txt`, and `counts.txt` for the old evaluator (`BICRAFT_BATCH=0`), holds some sixty questions, over the sales star of the engine bench and three models
 //! drawn from a seed (`xtask/src/engine_unseen/models.rs`), with the scans, passes over a column, blocks
 //! and values read, rows scanned, steps of the evaluator, rows it took one by one and bytes allocated of
 //! each. More than a tenth over one of them fails; `cargo xtask work-counts --accept` writes the new counts, for a
@@ -15,15 +15,22 @@
 //!
 //! A binary of its own: `allocation-counter` puts its allocator in place of the system's.
 
-/// The file of the counts.
-const COUNTS: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../engine/tests/work_counts/counts.txt"
-);
+/// The file of the counts: that of the engine that is asked, for they do not read the same rows as often.
+fn counts() -> String {
+    let file = match std::env::var("BICRAFT_BATCH").as_deref() {
+        Ok("0") => "counts.txt",
+        _ => "counts_by_blocks.txt",
+    };
+    format!(
+        "{}/../engine/tests/work_counts/{file}",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
 
 #[path = "../../../../xtask/src/engine_unseen/asks.rs"]
 #[allow(dead_code)]
 mod asks;
+mod held;
 #[path = "../../../../xtask/src/engine_unseen/models.rs"]
 #[allow(dead_code)]
 mod models;
@@ -258,7 +265,7 @@ fn costs_more(was: &Cost, now: &Cost) -> Vec<String> {
 
 #[test]
 fn no_question_costs_a_tenth_more_than_the_reviewed_counts() {
-    let text = std::fs::read_to_string(COUNTS).unwrap();
+    let text = std::fs::read_to_string(counts()).unwrap();
     let (head, mut models) = parsed(&text);
     let mode = std::env::var("BICRAFT_WORK_COUNTS").unwrap_or_default();
     if mode == "instructions" {
@@ -298,7 +305,7 @@ fn no_question_costs_a_tenth_more_than_the_reviewed_counts() {
         }
     }
     if mode == "accept" {
-        std::fs::write(COUNTS, written(&head, &models)).unwrap();
+        std::fs::write(counts(), written(&head, &models)).unwrap();
         return;
     }
     if less > 0 {
@@ -306,10 +313,11 @@ fn no_question_costs_a_tenth_more_than_the_reviewed_counts() {
     }
     assert!(
         red.is_empty(),
-        "{} questions cost the engine over a tenth more than crates/engine/tests/work_counts/counts.txt \
+        "{} questions cost the engine over a tenth more than {} \
          says:\n\n{}\n\nIf the change is worth it, `cargo xtask work-counts --accept` writes the new counts; \
          say why in the commit.",
         red.len(),
+        counts(),
         red.join("\n\n")
     );
 }

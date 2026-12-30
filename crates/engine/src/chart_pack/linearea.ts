@@ -12,6 +12,7 @@ import { MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, 
 import { Domain, domain, inside, tickDecimals } from "./spec";
 import { color, dim, dot, lineWidth, mix, pushCard, textW, valueLabel } from "./runtime/style";
 import { inked } from "./runtime/contrast";
+import { everyTick, meets, nameIn, titled } from "./runtime/room";
 import { cultureOf, word } from "./runtime/strings";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { dateLabel } from "./runtime/format";
@@ -20,11 +21,8 @@ import { dateLabel } from "./runtime/format";
 export const MAX_SERIES = 12;
 /** Most points of one series (distinct axis values; of all of them together when stacked). */
 export const MAX_POINTS = 2000;
-/** Whether two boxes (`[x0, y0, x1, y1]`) come within 1 px of each other (scatter.ts `meets`). */
-function meets(a: number[], b: number[]): boolean {
-    return a[0] < b[2] + 1 && b[0] < a[2] + 1 && a[1] < b[3] + 1 && b[1] < a[3] + 1;
-}
-
+/** The least width of a visual whose series are named at their lines' ends. */
+const ENDS = 150;
 /** The width a category's name is given at least, in its text size: some 14 letters. */
 const LONG_NAME = 7.7;
 /** Most points with their own hit target (above it, each line is one target). */
@@ -525,10 +523,11 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 20, k.value), k.label);
     const fontSize = tl.set.size;
     const showLabels = labelMode !== "none" && shownOr(tl, true);
-    const endLabels = optBool(o, "endLabels", true);
+    // the names at the lines' ends leave most of a narrow visual to the lines: the legend names them there
+    const endLabels = optBool(o, "endLabels", true) && w >= ENDS;
     const tg = textIn(input, "legend", k.name, k.label);
-    const showLegend = shownOr(tg, optBool(o, "showLegend", true));
-    const place = legendPlace(input, "Top");
+    const place = legendPlace(input, "Top", w, h);
+    const showLegend = shownOr(tg, optBool(o, "showLegend", true)) && (endLabels || place !== "");
     const legendTop = place !== "Bottom";
     const lgTitle = legendTitle(input, 1);
     const tx = textIn(input, "x", k.tick, k.text);
@@ -536,8 +535,8 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     // the axis titles, drawn when their card's Title switch is on: the fields' names
     const txt = textIn(input, "xTitle", k.tick, k.text);
     const tyt = textIn(input, "yTitle", k.tick, k.text);
-    const xTitle = shownOr(txt, false) ? namesOf(input, [0]) : "";
-    const yTitle = shownOr(tyt, false) ? namesOf(input, [2, 3]) : "";
+    const xTitle = shownOr(txt, false) && titled(h) ? namesOf(input, [0]) : "";
+    const yTitle = shownOr(tyt, false) && titled(h) ? namesOf(input, [2, 3]) : "";
     const showX = shownOr(tx, true);
     const showY = shownOr(ty, true);
     const band = optBool(o, "band", true);
@@ -585,7 +584,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     }
     const x0 = PAD + Math.max(lw, 10) + 6;
     // the end labels' room
-    const ends: string[] = series.map((s) => fit(s, tg.set.size, 110));
+    const ends: string[] = series.map((s) => nameIn(s, tg.set.size, Math.min(110, w * 0.3)));
     let endW = 0;
     if (named && endLabels && showLegend) {
         for (const s of ends) {
@@ -652,10 +651,11 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     // grid, y ticks, x ticks
     plotBack(p, o, x0, y0, x1 - x0, y1 - y0);
     const axis = axisInk(o, k);
+    const everyY = everyTick(yd, y1 - y0, ty.set.size);
     for (let i = 0; i < yd.ticks.length; i++) {
         const yy = sy(yd.ticks[i]);
         gridLine(p, o, k, x0, yy, x1, yy);
-        if (showY) {
+        if (showY && i % everyY === 0) {
             p.push(dressed(text(x0 - 4, yy, yLabels[i], ty.set.size, k.text, "end"), ty));
         }
     }
@@ -686,11 +686,11 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             continue;
         }
         const long = Math.min(Math.max(LONG_NAME * tx.set.size, room * every - 4), x1 - x0);
-        const s = kind === "category" ? fit(xt[i][1], tx.set.size, Math.max(long, 0)) : xt[i][1];
+        const s = kind === "category" ? nameIn(xt[i][1], tx.set.size, Math.max(long, 0)) : xt[i][1];
         // (the first name, moved inside the visual, can reach the second)
         const mid = inside(xt[i][0], s, tx.set.size, w);
         const half = est(s, tx.set.size) / 2;
-        if (s === "" || mid - half < end) {
+        if (s === "" || mid - half < end + 2) {
             continue;
         }
         end = mid + half;
@@ -947,6 +947,16 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     // point, or is left out
     if (showLabels) {
         const boxes: number[][] = [];
+        // the lines' ends: no label lies over another line's
+        const dots = pts.map((l, si) => {
+            for (let i = l.length - 1; i >= 0; i--) {
+                const v = l[i].v;
+                if (v !== null) {
+                    return [xs[si][i] - 2, sy(v) - 2, xs[si][i] + 2, sy(v) + 2];
+                }
+            }
+            return null;
+        });
         for (let si = 0; si < pts.length; si++) {
             const l = pts[si];
             const at: [number, string][] = [];
@@ -992,14 +1002,15 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
                 const half = est(s, fontSize) / 2 + (k.pills ? 5 : 0);
                 // clear of the names at the lines' ends
                 const edge = endW > 0 ? x1 + 3 : w;
-                const x = Math.max(Math.min(xs[si][i], edge - half), half);
+                const from = showY ? x0 - 3 : 0;
+                const x = Math.max(Math.min(xs[si][i], edge - half), from + half);
                 const tall = fontSize / 2 + (k.pills ? 3 : 0);
                 const away = 7 + tall - 5;
                 const top = sy(l[i].v as number);
                 const boxAt = (sd: string): number[] | null => {
                     const y = top + (sd === "n" ? -away : away);
                     const b = [x - half, y - tall, x + half, y + tall];
-                    return !boxes.some((q) => meets(b, q)) && (sd === "n" || b[3] <= y1) ? b : null;
+                    return !boxes.some((q) => meets(b, q)) && !dots.some((q, o) => o !== si && q !== null && meets(b, q)) && (sd === "n" || b[3] <= y1) ? b : null;
                 };
                 const other = side === "n" ? "s" : "n";
                 let on = side;

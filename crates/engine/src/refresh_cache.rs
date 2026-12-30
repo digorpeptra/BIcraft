@@ -73,7 +73,7 @@ fn key(definition: u64, options: &[String], stamps: &[(SourceKind, &Path, u64)])
 
 /// What a refresh says of the values of `table` that did not read as their column's type: the load leaves
 /// them blank, so a source that changed would lose them without a word.
-pub(crate) fn unread_remark(table: &str, trace: &Trace) -> Option<String> {
+fn unread_remark(table: &str, trace: &Trace) -> Option<String> {
     const MOST: usize = 10;
     let columns = trace.unread_columns();
     let mut said: Vec<String> = columns
@@ -91,6 +91,35 @@ pub(crate) fn unread_remark(table: &str, trace: &Trace) -> Option<String> {
             said.join(", ")
         )
     })
+}
+
+/// What a load says of the numbers of `table` that a type of whole numbers rounded, which raises no error: a
+/// type found from the first rows of a source loses the decimals of the later ones without a word.
+pub(crate) fn rounded_remark(table: &str, trace: &Trace) -> Option<String> {
+    const MOST: usize = 10;
+    let columns = trace.rounded_columns();
+    let mut said: Vec<String> = columns
+        .iter()
+        .take(MOST)
+        .map(|(column, x)| format!("`{column}` ({x} is one)"))
+        .collect();
+    if columns.len() > MOST {
+        said.push(format!("{} more columns", columns.len() - MOST));
+    }
+    (!said.is_empty()).then(|| {
+        format!(
+            "table '{table}': numbers with decimals are rounded to whole ones by their column's type, in {}: \
+             give the column a decimal type in the query to keep them",
+            said.join(", ")
+        )
+    })
+}
+
+/// [`unread_remark`] and [`rounded_remark`].
+pub(crate) fn remarks(table: &str, trace: &Trace) -> impl Iterator<Item = String> {
+    unread_remark(table, trace)
+        .into_iter()
+        .chain(rounded_remark(table, trace))
 }
 
 impl Entry {

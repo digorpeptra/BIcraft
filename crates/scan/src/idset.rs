@@ -6,13 +6,14 @@
 //!
 //! Role: index column (fast-path)
 
+use bicraft_env::seams::Seam;
 use std::hash::BuildHasher as _;
 
 /// Bits a set always takes, met or not (1 MB).
-const NEAR_BITS: usize = 1 << 23;
+const NEAR_BITS: Seam = Seam::new("scan::idset::NEAR_BITS", 1 << 23);
 
 /// Bits for each row from which the ids are hashed: an id takes two to four slots of 32 bits.
-const FAR: usize = 16;
+const FAR: Seam = Seam::new("scan::idset::FAR", 16);
 
 /// A slot that holds no id (data ids are below 2^31).
 const EMPTY: u32 = u32::MAX;
@@ -86,7 +87,7 @@ impl IdSet {
     /// An empty set for the ids of `rows` rows, `max_id` at most.
     pub fn new(max_id: u32, rows: usize) -> IdSet {
         let ids = (max_id as usize).saturating_add(1);
-        IdSet(if ids <= NEAR_BITS || ids / FAR <= rows {
+        IdSet(if ids <= NEAR_BITS.get() || ids / FAR.get() <= rows {
             Held::Bits(vec![0; ids.div_ceil(64)])
         } else {
             Held::Hashed(Hashed::new())
