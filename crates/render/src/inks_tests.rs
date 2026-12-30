@@ -88,6 +88,38 @@ fn a_value_is_the_size_of_its_square() {
     assert!(sizes[0] > 0 && sizes.windows(2).all(|w| w[0] < w[1]), "{sizes:?}");
 }
 
+/// A larger value is a higher stripe, standing on the foot of its band.
+#[test]
+fn a_value_is_the_height_of_its_stripe() {
+    let stripes: Vec<Vec<u8>> = [0.0, 0.5, 1.0]
+        .iter()
+        .map(|t| pixels(&square(Ink::Rise(*t))))
+        .collect();
+    let sizes: Vec<usize> = stripes.iter().map(|s| drawn(s)).collect();
+    assert!(sizes[0] > 0 && sizes.windows(2).all(|w| w[0] < w[1]), "{sizes:?}");
+    // all of the lowest one is in the highest one's lower half
+    let half = stripes[0].len() / 2;
+    assert_eq!(drawn(&stripes[0][..half]), 0);
+}
+
+/// The edge under a line is drawn in the page's colour: it parts the line from the mark it crosses.
+#[test]
+fn an_edge_under_a_line_takes_the_page_s_colour() {
+    let edge = Prim::Path {
+        points: vec![(2.0, 30.0), (58.0, 30.0)],
+        stroke: "#FF0000".into(),
+        width: 6.0,
+        ink: Ink::Empty,
+    };
+    let line = Prim::Path {
+        points: vec![(2.0, 30.0), (58.0, 30.0)],
+        stroke: "#FF0000".into(),
+        width: 6.0,
+        ink: Ink::Dash(0),
+    };
+    assert!(drawn(&pixels(&edge)) == 0 && drawn(&pixels(&line)) > 0);
+}
+
 /// A line of the data stays on the page whatever its colour: a light grey, which the palette
 /// turns into the page's black, is drawn white.
 #[test]
@@ -144,13 +176,18 @@ fn lines_stay_inside_their_shape() {
     assert!(lines_in(&[vec![(f64::NAN, 0.0), (1.0, f64::INFINITY)]], 45.0, 6.0, None).is_empty());
 }
 
-/// The inks of the marks of a layout, and of its legend's swatches (10 px squares).
+/// The inks of the marks of a layout, and of its legend's swatches (10 px squares and discs, 16 px
+/// lines).
 fn inks(kind: &str, input: &Value) -> (Vec<Ink>, Vec<Ink>) {
     let out = layout(kind, input, 600.0, 400.0);
     let (mut marks, mut legend) = (Vec::new(), Vec::new());
     for p in out.prims.iter().filter(|p| p.ink() != Ink::Plain) {
         match p {
             Prim::Rect { w, h, .. } if *w == 10.0 && *h == 10.0 => legend.push(p.ink()),
+            Prim::Circle { r, .. } if *r == 5.0 => legend.push(p.ink()),
+            Prim::Path { points, .. } if matches!(points[..], [a, b] if (b.0 - a.0 - 16.0).abs() < 0.02) => {
+                legend.push(p.ink());
+            }
             _ => marks.push(p.ink()),
         }
     }

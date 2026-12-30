@@ -23,7 +23,7 @@ use bicraft_model::{Column, DataType, SemanticModel, Table};
 use bicraft_report::{FieldBinding, FieldRef, Visual};
 
 use super::super::super::filters::{Applied, CmpOp, Cond, Item, Operand, TopN, Val};
-use super::super::super::general::{CCond, V};
+use super::super::super::general::{CCond, Matched, V};
 use super::super::super::store::model_table;
 use super::super::super::{State, operand_field, plan, untotalled};
 use super::super::{MAX_EXACT, MAX_LISTED, Pushed, conjuncts, m_text, pushable, single_column, texts};
@@ -163,17 +163,6 @@ fn one_spelling(s: &Session, model: &SemanticModel, t: &Table, c: &Column) -> bo
     }
 }
 
-/// Whether no two texts of column `c` of `t` are equal to a condition: `é` and `É`, or `fi` and its ligature, are two values of the
-/// model that `=` takes for one.
-fn no_equal_texts(s: &Session, model: &SemanticModel, t: &Table, c: &Column) -> bool {
-    let source = c.source_column.clone().unwrap_or_else(|| c.name.clone());
-    let mut seen = std::collections::HashSet::new();
-    texts(s, model, t, &source).is_some_and(|values| {
-        let mut keys = values.iter().map(|v| bicraft_locale::collation::equality_key(v));
-        keys.all(|k| seen.insert(k))
-    })
-}
-
 /// Whether `c` keeps one value that no blank equals.
 fn pins(c: &Cond) -> bool {
     let one = |v: &Val| match v {
@@ -274,7 +263,7 @@ fn single_groups(
 /// Whether `c` holds where every value it reads is blank.
 fn holds_blank(model: &SemanticModel, c: &Cond) -> bool {
     let lang = TextOrder::for_culture(model.culture.as_deref());
-    CCond::compile(c, &|_| Some(0), &|_| None, lang).is_none_or(|cc| cc.holds(&[V::Blank]))
+    CCond::compile(c, &|_| Some(0), &|_| Matched::default(), lang).is_none_or(|cc| cc.holds(&[V::Blank]))
 }
 
 /// Whether the conditions `values` (on measures and aggregations) keep a row that has no value: one
@@ -416,10 +405,6 @@ fn top_values(
     if joined && column.data_type == DataType::String && runs_on(s, g.table, SLOW_JOINS) {
         return None;
     }
-    // (a list of the texts kept would keep those equal to them too)
-    if column.data_type == DataType::String && !no_equal_texts(s, model, table, column) {
-        return None;
-    }
     let counts = joins(s, model, &mut g, &mut why)?;
     // few values: the visual's groups hold them all, and one query is better than two
     if let Some(j) = g.dims.iter().position(|d| std::ptr::eq(d.table, table))
@@ -480,10 +465,16 @@ fn top_values(
             return None;
         }
     }
+    // (its texts as the column holds them, which the list is compared with)
+    let storage = crate::datasrc::text_storage(model, true);
+    let member = |v: CellValue| match v {
+        CellValue::Text(t) => value(CellValue::Text(storage.stored(&t).into_owned())),
+        v => value(v),
+    };
     let rows = (0..kept)
         .map(|r| {
             number(&cell(by, r))?;
-            value(cell(names, r)).map(|v| vec![v])
+            member(cell(names, r)).map(|v| vec![v])
         })
         .collect::<Option<Vec<_>>>()?;
     let kept = Cond::In {

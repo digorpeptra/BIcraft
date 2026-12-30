@@ -36,6 +36,11 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         2,
         "an empty folder of a fixed name and one for the process: libFuzzer ends without destructors",
     ),
+    (
+        "crates/engine/examples/cancel_bench.rs",
+        1,
+        "makes nothing there: it lists what a cancelled command left",
+    ),
     ("xtask/src/bench.rs", 1, "its own guard removes it"),
     ("xtask/src/conc_bench.rs", 1, "removed at the end of the command"),
     ("xtask/src/load.rs", 1, "removed at the end of the command"),

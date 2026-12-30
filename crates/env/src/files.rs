@@ -16,6 +16,8 @@ use crate::quota;
 
 /// Suffix of the temporary sibling a file is written to before it takes its place.
 pub const TMP_SUFFIX: &str = ".bicraft-tmp";
+/// What is written between two looks at what ends the work.
+const PIECE: usize = 8 << 20;
 /// How long a writer waits for another one on the same path.
 pub const WAIT: Duration = Duration::from_secs(30);
 
@@ -112,7 +114,10 @@ fn take(path: &Path, wait: Duration, shared: bool) -> io::Result<Lock> {
                     "another BIcraft process is writing it; try again once it is done",
                 ));
             }
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            Err(TryLockError::WouldBlock) => {
+                crate::deadline::check()?;
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }
@@ -128,6 +133,26 @@ pub fn lock_shared(path: &Path, wait: Duration) -> io::Result<Lock> {
     take(path, wait, true)
 }
 
+/// Waits until what `file` holds is on the disk, so that a power cut does not lose it.
+pub fn sync(file: &File) -> io::Result<()> {
+    if unsynced() {
+        return Ok(());
+    }
+    file.sync_all()
+}
+
+/// Whether the files written need not survive a power cut: those of the tests. Nothing that is shipped has
+/// the feature; a build that has it (`--all-targets`) needs the variable too.
+fn unsynced() -> bool {
+    #[cfg(feature = "unsynced-tests")]
+    {
+        static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SET.get_or_init(|| crate::var_os("BICRAFT_TEST_UNSYNCED").is_some())
+    }
+    #[cfg(not(feature = "unsynced-tests"))]
+    false
+}
+
 /// Makes the names in `dir` survive a power cut (Unix; elsewhere the file system does it alone).
 pub(crate) fn sync_dir(dir: &Path) {
     #[cfg(unix)]
@@ -136,7 +161,7 @@ pub(crate) fn sync_dir(dir: &Path) {
     } else {
         dir
     }) {
-        let _ = d.sync_all();
+        let _ = sync(&d);
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -237,7 +262,9 @@ impl Replacement {
         let gone = len(backup.filter(|_| self.target.exists()).unwrap_or(&self.target));
         crate::deadline::check()?;
         let _permit = quota::permit(&[&self.target], len(&self.tmp), gone, &self.tmp)?;
-        self.file()?.sync_all()?;
+        sync(self.file()?)?;
+        // (the disk may have taken a while)
+        crate::deadline::check()?;
         self.file = None;
         if let Some(bak) = backup.filter(|_| self.target.exists()) {
             keep_backup(&self.target, bak)?;
@@ -267,7 +294,7 @@ fn keep_backup(path: &Path, bak: &Path) -> io::Result<()> {
     let r = std::fs::hard_link(path, &tmp)
         .or_else(|_| {
             std::fs::copy(path, &tmp)?;
-            File::options().write(true).open(&tmp)?.sync_all()
+            sync(&File::options().write(true).open(&tmp)?)
         })
         .and_then(|()| rename(&tmp, bak));
     // a rename between two names of one file does nothing, and leaves the first
@@ -275,18 +302,44 @@ fn keep_backup(path: &Path, bak: &Path) -> io::Result<()> {
     r
 }
 
-/// Makes `dir` and the folders above it that are missing, which count against a workspace's quota as
-/// files do.
-pub fn create_dirs(dir: &Path) -> io::Result<()> {
-    if dir.is_dir() {
-        return Ok(());
+/// The folders [`create_dirs`] made, the deepest first. Dropped, those that nothing was put in go again: what
+/// was to be written there was refused, or cancelled.
+#[derive(Debug, Default)]
+#[must_use = "the folders go again when it is dropped while they are empty"]
+pub struct MadeDirs(Vec<PathBuf>);
+
+impl Drop for MadeDirs {
+    fn drop(&mut self) {
+        // (one that holds something is not removed)
+        let _ = self.0.iter().try_for_each(std::fs::remove_dir);
     }
-    let missing = dir
+}
+
+/// Makes `dir` and the folders above it that are missing, which count against a workspace's quota as
+/// files do; they stay once something is in them ([`MadeDirs`]).
+pub fn create_dirs(dir: &Path) -> io::Result<MadeDirs> {
+    if dir.is_dir() {
+        return Ok(MadeDirs::default());
+    }
+    let missing: Vec<PathBuf> = dir
         .ancestors()
         .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
-        .fold(0u64, |n, _| n.saturating_add(quota::BLOCK));
-    let _permit = quota::permit(&[dir], missing, 0, Path::new(""))?;
-    std::fs::create_dir_all(dir)
+        .map(Path::to_path_buf)
+        .collect();
+    let room = missing.iter().fold(0u64, |n, _| n.saturating_add(quota::BLOCK));
+    let _permit = quota::permit(&[dir], room, 0, Path::new(""))?;
+    let made = MadeDirs(missing);
+    std::fs::create_dir_all(dir)?;
+    Ok(made)
+}
+
+/// Writes `bytes` to `file`, a piece at a time: an error once the work is to end ([`crate::deadline`]).
+pub fn write_whole(mut file: &File, bytes: &[u8]) -> io::Result<()> {
+    for piece in bytes.chunks(PIECE) {
+        crate::deadline::check()?;
+        file.write_all(piece)?;
+    }
+    Ok(())
 }
 
 /// Replaces (or creates) the file at `path` with `bytes`, whole or not at all. What is not a
@@ -296,7 +349,7 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return std::fs::write(path, bytes);
     }
     let r = Replacement::begin(path)?;
-    r.file()?.write_all(bytes)?;
+    write_whole(r.file()?, bytes)?;
     r.commit(None)
 }
 
@@ -310,7 +363,7 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
 /// [`replace`] for a file only its owner may read (0600 on Linux and macOS, the one it replaces
 /// too; on Windows the folder's permissions apply).
 pub fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    replace_private_by(path, |file| file.write_all(bytes))
+    replace_private_by(path, |file| write_whole(file, bytes))
 }
 
 /// [`replace_private`] of a file that `write` writes.
@@ -327,7 +380,7 @@ pub fn replace_private_by(path: &Path, write: impl FnOnce(&mut &File) -> io::Res
 }
 
 /// Removes the temporary siblings a killed process left next to `path` (its own and its
-/// backup's), unless a process is writing it now. Whether there were any.
+/// backup's), unless a process is writing it now. Whether any went.
 pub fn remove_left(path: &Path) -> bool {
     let mut left = Vec::new();
     for suffix in [TMP_SUFFIX, ".bak.bicraft-tmp"] {
@@ -337,7 +390,13 @@ pub fn remove_left(path: &Path) -> bool {
             left.push(p);
         }
     }
-    if left.is_empty() || !lock(path, Duration::ZERO).is_ok_and(|l| l.held()) {
+    // Windows frees the locks of a killed process a moment after its end
+    let wait = if cfg!(windows) {
+        Duration::from_secs(1)
+    } else {
+        Duration::ZERO
+    };
+    if left.is_empty() || !lock(path, wait).is_ok_and(|l| l.held()) {
         return false;
     }
     let mut any = false;
@@ -486,6 +545,37 @@ mod tests {
         v
     }
 
+    /// A file whose command is cancelled is the one of before, at any piece of its writing, and the folders made
+    /// for a new one go again; those of a file that came stay.
+    #[test]
+    fn a_cancelled_file_leaves_the_old_one_and_no_folder() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = TempDir::new("env-cancelled");
+        let old = dir.join("a.txt");
+        replace(&old, b"old").unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let new = dir.join("b").join("c").join("d.txt");
+        {
+            let _ends = crate::deadline::stop_with(vec![Arc::clone(&flag)]);
+            let made = create_dirs(new.parent().unwrap()).unwrap();
+            let r = Replacement::begin(&old).unwrap();
+            write_whole(r.file().unwrap(), b"new").unwrap();
+            flag.store(true, Ordering::SeqCst);
+            let why = write_whole(r.file().unwrap(), b"er").unwrap_err().to_string();
+            assert_eq!(why, crate::deadline::CANCELLED);
+            assert!(r.commit(None).is_err());
+            assert!(replace(&new, b"new").is_err());
+            drop(made);
+        }
+        assert_eq!(names(&dir), ["a.txt"]);
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        let made = create_dirs(new.parent().unwrap()).unwrap();
+        replace(&new, b"new").unwrap();
+        drop(made);
+        assert_eq!(std::fs::read(&new).unwrap(), b"new");
+    }
+
     #[test]
     fn a_systems_error_is_said_in_words() {
         let gone = std::fs::read(TempDir::new("env-plain").join("x")).unwrap_err();
@@ -593,6 +683,25 @@ mod tests {
                 drop(held);
             });
             remove_left(&dir.join("a.txt"))
+        });
+        assert!(removed && !tmp.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_a_killed_save_left_goes_once_its_lock_is_free() {
+        let dir = TempDir::new("env-killed");
+        let f = dir.join("a.txt");
+        let tmp = dir.join("a.txt.bicraft-tmp");
+        std::fs::write(&tmp, "half").unwrap();
+        let held = lock(&f, Duration::ZERO).unwrap();
+        assert!(held.held());
+        let removed = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                drop(held);
+            });
+            remove_left(&f)
         });
         assert!(removed && !tmp.exists());
     }

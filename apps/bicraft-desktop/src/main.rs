@@ -36,7 +36,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use bicraft_desktop::prefs::FileStore;
 use bicraft_env::timings;
+use bicraft_ui::prefs::Prefs;
+use bicraft_ui::shell::PrefsStore;
 use bicraft_ui::source::Server;
 
 /// Gives back to the system the memory queries free, which the system's allocator keeps
@@ -344,7 +347,11 @@ fn main() -> ExitCode {
         .with_inner_size([1366.0, 860.0])
         .with_min_inner_size([640.0, 420.0])
         .with_drag_and_drop(true);
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(bicraft_desktop::ICON_PNG) {
+    // the logo the user chose, from the first frame on (the taskbar and the Dock take it here only)
+    let logo = bicraft_desktop::prefs::default_path()
+        .map(|p| Prefs::from_json(&FileStore(p).load()).logo)
+        .unwrap_or_default();
+    if let Some(icon) = logo.window_icon(bicraft_ui::logo::WINDOW_PX) {
         viewport = viewport.with_icon(icon);
     }
     let mut options = eframe::NativeOptions {

@@ -91,7 +91,7 @@ POST {root}api/interact[?v=VIEW]       view.interact, X-Bicraft-Token from the p
   as with the HTML page. `POST …/api/session` (bearer only) is for native clients and is not used
   here: the page load mints the view, with the same checks as the HTML page.
 - **Browser storage** (decision of 2026-11-04): the app keeps **UI preferences only** in
-  `localStorage`, as page.html keeps its tab and display mode: the theme, the ribbon collapsed or not, the remembered tab, the palette's recent commands (ids
+  `localStorage`, as page.html keeps its tab and display mode: the theme, the logo's style, the ribbon collapsed or not, the remembered tab, the palette's recent commands (ids
   only), the Report view's panes open or collapsed and their widths, the language chosen. Never a token, a disk path, a server URL,
   report data or anything from the snapshot; nothing in `sessionStorage` or IndexedDB. The store
   is the web shell's `PrefsStore`; every access is wrapped, so storage that is blocked, absent or
