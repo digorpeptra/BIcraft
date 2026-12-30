@@ -78,7 +78,7 @@ pub(in crate::preview::general) mod vectors;
 mod held;
 use held::Held;
 #[cfg(test)]
-pub(in crate::preview::general) use held::held_hits;
+pub(in crate::preview::general) use held::{AS_READ, held_hits};
 #[path = "preview_eval_blocks_placed.rs"]
 mod placed;
 #[path = "preview_eval_blocks_typed.rs"]
@@ -1635,6 +1635,9 @@ impl Engine<'_, '_> {
             return Ok(v.and_then(|v| push(p, Op::Const(v))));
         }
         if let Some(c) = self.own_column(e, t) {
+            if let Some(vals) = self.numbers_as_read(c) {
+                return Ok(rows_leaf(p, vals));
+            }
             let d = self.col(c)?;
             return Ok(self.column_leaf(p, &d, None, &d));
         }
@@ -2540,6 +2543,10 @@ impl Engine<'_, '_> {
         let mut deps = Vec::new();
         if !self.row_deps(s.fc, body, t, s.env, &mut deps, 0)? {
             return Ok(None);
+        }
+        // (a column with a number of its own on nearly each row: as many as the rows, and nobody counts them)
+        if self.are_read_by_row(&deps) {
+            return Ok(Some(usize::MAX));
         }
         let mut groups = 1usize;
         for (_, d, l) in self.body_parts(s.fc, t, body, s.env, &deps)? {

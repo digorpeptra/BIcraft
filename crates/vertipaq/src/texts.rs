@@ -598,6 +598,22 @@ impl TextRows {
             .get(from.saturating_add(self.gap) as usize..to as usize)
     }
 
+    /// Whether each row has the text of its place, and none is blank.
+    pub(crate) fn has_one_each(&self) -> bool {
+        self.codes.each > 0
+    }
+
+    /// The places of the texts whose bytes `is` says so of, in their order.
+    pub(crate) fn places_where(&self, is: impl Fn(&[u8]) -> bool) -> impl Iterator<Item = u32> {
+        let all = self.bytes.as_bytes();
+        let mut before = self.start;
+        (0u32..).zip(&self.ends).filter_map(move |(place, &to)| {
+            let from = before.saturating_add(self.gap) as usize;
+            before = to;
+            all.get(from..to as usize).filter(|text| is(text)).map(|_| place)
+        })
+    }
+
     /// The bytes of the text at `place`, not checked to be whole characters.
     #[inline]
     pub(crate) fn text_bytes_at(&self, place: usize) -> Option<&[u8]> {

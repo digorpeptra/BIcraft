@@ -1872,7 +1872,7 @@ every edit is an engine command, one undo step.
 
 ## Performance analyzer (review lot 14)
 
-**Analyze › Performance › Performance analyzer** (`perf.results`) opens or closes a pane left of
+**Optimize › Performance › Performance analyzer** (`perf.results`) opens or closes a pane left of
 the other panes, as Desktop's: *Start recording* (`perf.start`), *Refresh visuals*
 (`perf.refresh`, the page shown), *Stop* (`perf.stop`), *Clear* (`perf.clear`), *Export*
 (`perf.export`, a JSON file through the Save dialog). One row per visual evaluated, the latest
@@ -2042,7 +2042,7 @@ bicraft-cli ui ui.screenshot --out window.png
 | Method | Params | What it does |
 |---|---|---|
 | `methods` | | the list |
-| `ui.inspect` | | the window's state: view, ribbon tab and the tabs shown, File view page, documents, pages and the page shown, the selected visual and model object, palette (query, first rows), form (fields, required, running, result), answer window, title, error, status, revision, unsaved state, pending commands, `idle` |
+| `ui.inspect` | | the window's state: view, ribbon tab and the tabs shown, File view page, documents, pages, the page shown and where it is (`pageAt`: its corner in the window, in points, and its zoom), the selected visual and model object, palette (query, first rows), form (fields, required, running, result), answer window, title, error, status, revision, unsaved state, pending commands, `idle` |
 | `ui.commands` | `{query?}` | the palette's rows: id, label, place, shortcut, enabled or the reason |
 | `command` | `{command, params?}` | with every required value in `params`, runs the command as the form's Run does; without `params`, clicks its button (`ribbon::invoke`: the selection's values, the File view's flow, the form when values are missing; `measure.add` without an expression opens the formula bar: `{command, opened: "formula_bar", text}`); waits for the engine's answer: `{command, result}` or its error. `file.open` takes a `path` and never opens a dialog |
 | `app.open` | `{path}` | opens a file or project in a document tab, as Open does; waits for its first snapshot, its data and its page drawn |

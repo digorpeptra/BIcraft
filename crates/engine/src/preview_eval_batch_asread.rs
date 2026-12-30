@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bicraft_dax::{Token, TokenKind};
-use bicraft_vertipaq::{AsRead, CellValue, GrowingColumn, NumberKind};
+use bicraft_vertipaq::{AsRead, CellValue, GrowingColumn, NumberKind, TextWanted};
 
 use super::super::super::super::store::WaitingColumn;
 use super::super::super::trace::Kind;
@@ -27,7 +27,13 @@ const MOST_CELLS: Seam = Seam::new("batch::asread::MOST_CELLS", 1 << 20).of(16);
 pub(in crate::preview::general) type Holds<'f> = dyn Fn(&[u8], &[u32], &mut [bool]) -> bool + Sync + 'f;
 
 /// Numbers compared at once.
-const AT_ONCE: usize = 1 << 10;
+const AT_ONCE: usize = 1 << 14;
+
+/// Words looked at before a column's name for the function it is given to.
+const MOST_AROUND: usize = 64;
+
+/// Values looked for among the rows of a column, most: past them its codes tell sooner.
+const MOST_WANTED: usize = 16;
 
 #[cfg(test)]
 thread_local! {
@@ -44,8 +50,14 @@ pub(super) fn by_values(agg: Agg) -> bool {
 }
 
 impl Engine<'_, '_> {
-    /// The column `c` while its rows wait to be numbered, with these; `None`: it is ready.
+    /// The column `c` while its rows wait to be numbered, with these; `None`: it is ready, or nearly: most rows have their codes.
     pub(super) fn as_imported(&mut self, c: ColId) -> Option<(Arc<WaitingColumn>, Arc<GrowingColumn>)> {
+        self.while_it_waits(c)
+            .filter(|(_, rows)| !rows.is_mostly_numbered())
+    }
+
+    /// The same, whatever its rows have.
+    fn while_it_waits(&mut self, c: ColId) -> Option<(Arc<WaitingColumn>, Arc<GrowingColumn>)> {
         let info = self.cols.get(c)?;
         // (a role may hide a column, or some of its rows: who reads the codes knows)
         if info.data.is_some() || info.row_number || self.ctx.st.security.is_some() {
@@ -59,7 +71,8 @@ impl Engine<'_, '_> {
             Some(_) => waiting.as_kept()?,
             None => waiting.as_read()?,
         };
-        (rows.len() >= LEAST_READ.get() && Some(rows.len()) == self.rows(t).ok()).then_some((waiting, rows))
+        let whole = Some(rows.len()) == self.rows(t).ok();
+        (rows.len() >= LEAST_READ.get() && whole).then_some((waiting, rows))
     }
 
     /// Notes that the question reads `c`, whose rows are `waiting`, so.
@@ -78,7 +91,9 @@ impl Engine<'_, '_> {
     /// The columns that `texts`, a question and its measures, only add up, compare with numbers or look for a text in, by the names they write: each time
     /// they name one, what reads it needs no code. A word missed costs a column made ready before it is asked for.
     pub(in crate::preview) fn only_added(&mut self, texts: &[String]) -> HashSet<ColId> {
-        let mut met: HashMap<ColId, bool> = HashMap::new();
+        // (whether nothing needs its codes, whether nothing does but expressions over the rows, and whether all that is asked is
+        // which rows are blank; last, whether no value of it is looked for)
+        let mut met: HashMap<ColId, [bool; 4]> = HashMap::new();
         for text in texts {
             let tokens = bicraft_dax::tokenize(text);
             let named = self.columns_named(&tokens);
@@ -89,17 +104,35 @@ impl Engine<'_, '_> {
             for (i, c) in &named {
                 // (compared where the values of the column are filtered, it is compared by row)
                 let filtered = || named.iter().any(|(k, of_k)| of_k == c && of(*k).is_filtered());
+                let blank = of(*i).is_asked_blank();
+                let looked_for = of(*i).is_named_among()
+                    || blank
+                    || of(*i).is_looked_for() && (of(*i).is_within(&["CALCULATE"]) || filtered());
                 let by_value = of(*i).is_added()
                     || of(*i).is_filtered()
+                    || looked_for
                     || (of(*i).is_compared() || of(*i).is_searched()) && filtered();
-                *met.entry(*c).or_insert(true) &= by_value;
+                let now = [by_value, by_value || of(*i).is_computed(), blank, !looked_for];
+                let all = met.entry(*c).or_insert([true; 4]);
+                all.iter_mut().zip(now).for_each(|(all, now)| *all &= now);
             }
         }
-        let added: Vec<ColId> = met.into_iter().filter(|(_, a)| *a).map(|(c, _)| c).collect();
+        let added = met.into_iter().filter(|(_, [_, by_row, ..])| *by_row);
         let related: HashSet<ColId> = self.rels.iter().flat_map(|r| [r.from, r.to]).collect();
         let mut out = HashSet::new();
-        for c in added {
-            if !related.contains(&c) && (self.adds_as_read(c) || self.is_text_as_read(c)) {
+        let added: Vec<(ColId, [bool; 4])> = added.collect();
+        let computed = added.iter().filter(|(_, [by_value, ..])| !by_value);
+        let computed: Vec<ColId> = computed.map(|(c, _)| *c).collect();
+        let by_row = self.are_read_by_row(&computed);
+        for (c, [by_value, _, blank, compared]) in added {
+            let kept = match by_value {
+                true => {
+                    (compared || !self.has_few_values(c))
+                        && (self.adds_as_read(c) || self.is_kept_so(c, blank))
+                }
+                false => by_row && self.is_read_by_row(c),
+            };
+            if kept && !related.contains(&c) {
                 out.insert(c);
             }
         }
@@ -122,9 +155,18 @@ impl Engine<'_, '_> {
             .is_some_and(|kind| self.is_of_its_type(c, kind))
     }
 
-    fn is_text_as_read(&mut self, c: ColId) -> bool {
+    /// Whether each chunk of the rows of `c` has its values told apart: its codes are made in little more time than one value is
+    /// looked for among the rows, and beside those of other columns.
+    fn has_few_values(&mut self, c: ColId) -> bool {
         self.as_imported(c)
-            .is_some_and(|(_, rows)| rows.texts_as_read().is_some())
+            .is_some_and(|(_, rows)| rows.told_apart() && !rows.has_waiting())
+    }
+
+    /// Whether the rows of `c` are texts to be read as they are; `blank`: or anything, asked for its blanks alone.
+    fn is_kept_so(&mut self, c: ColId, blank: bool) -> bool {
+        self.as_imported(c).is_some_and(|(_, rows)| {
+            blank && (rows.has_waiting() || !rows.told_apart()) || rows.texts_as_stored().is_some()
+        })
     }
 
     /// Whether the sums of any rows of `c`, read as they are, are no error; `None`: it is not read so.
@@ -209,13 +251,67 @@ impl Around<'_> {
             || self.calls(3, &["CONTAINSSTRING"]) && comma(self.after(1)) && text(self.after(2))
     }
 
+    /// Whether it is a part of an expression over the rows of its table: beside an operator, or given to a function of such.
+    fn is_computed(&self) -> bool {
+        let op = |k: Option<&TokenKind>| matches!(k, Some(TokenKind::Op(_)));
+        if op(self.before(2)) || op(self.after(1)) {
+            return true;
+        }
+        self.is_within(&[
+            "IF", "SUMX", "AVERAGEX", "MINX", "MAXX", "COUNTX", "DIVIDE", "ABS", "ROUND", "INT", "COALESCE",
+        ])
+    }
+
+    /// Whether the call it is an argument of, or a part of one, is of one of the functions `of`.
+    fn is_within(&self, of: &[&str]) -> bool {
+        let mut open = 0usize;
+        for k in 2..MOST_AROUND {
+            match self.before(k) {
+                Some(TokenKind::RParen) => open = open.saturating_add(1),
+                Some(TokenKind::LParen) if open == 0 => return self.calls(k.saturating_add(1), of),
+                Some(TokenKind::LParen) => open = open.saturating_sub(1),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        false
+    }
+
+    /// Whether it is to be a text written out, or one of a list.
+    fn is_looked_for(&self) -> bool {
+        match self.after(1) {
+            Some(TokenKind::Op("=" | "==")) => matches!(self.after(2), Some(TokenKind::Str(_))),
+            Some(TokenKind::Ident(word)) if word.eq_ignore_ascii_case("IN") => {
+                matches!(self.after(2), Some(TokenKind::LBrace))
+            }
+            _ => false,
+        }
+    }
+
     fn is_added(&self) -> bool {
         self.is_given_to(&["SUM", "AVERAGE", "MIN", "MAX", "COUNT"])
     }
 
+    /// Whether values written out are given to it, `TREATAS({…}, T[c])`.
+    fn is_named_among(&self) -> bool {
+        matches!(
+            (self.before(3), self.before(2), self.after(1)),
+            (
+                Some(TokenKind::RBrace),
+                Some(TokenKind::Comma),
+                Some(TokenKind::RParen)
+            )
+        )
+    }
+
+    /// Whether a condition of its own, after another argument, asks whether it is blank.
+    fn is_asked_blank(&self) -> bool {
+        self.is_given_to(&["ISBLANK"])
+    }
+
     /// Whether its values are what a `FILTER` goes through.
     fn is_filtered(&self) -> bool {
-        self.is_given_to(&["VALUES"])
+        self.is_given_to(&["VALUES", "ALL"])
             && (self.calls(5, &["FILTER"]) || self.calls(5, &["KEEPFILTERS"]) && self.calls(7, &["FILTER"]))
     }
 
@@ -255,57 +351,24 @@ impl Engine<'_, '_> {
         let n = read.len();
         let (low, high) = between;
         let (blanks, strange) = (AtomicBool::new(false), AtomicBool::new(false));
-        let mut kept = match read.kind() {
-            NumberKind::Real => {
-                // (what stands for a blank is no number, and compares with none; another that is no number is a value,
-                // which its comparisons tell)
-                pool::filled(n, |from, out: &mut [bool]| {
-                    let mut some = [0f64; AT_ONCE];
-                    for (from, out) in (from..).step_by(AT_ONCE).zip(out.chunks_mut(AT_ONCE)) {
-                        let some = some.get_mut(..out.len()).unwrap_or_default();
-                        read.reals(from, f64::from_bits(Added::NO_REAL), some);
-                        for (o, x) in out.iter_mut().zip(some.iter()) {
-                            *o = *x >= low && *x <= high;
-                        }
-                        if some.iter().any(|x| x.is_nan()) {
-                            for (o, x) in out.iter_mut().zip(some.iter()) {
-                                if x.to_bits() == Added::NO_REAL {
-                                    blanks.store(true, Ordering::Relaxed);
-                                    *o = blank;
-                                } else if x.is_nan() {
-                                    strange.store(true, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                    }
-                })
+        if read.is_whole() {
+            let (least, most) = read.ends();
+            if !whole::is_small(least) || !whole::is_small(most) {
+                return Ok(None);
             }
-            NumberKind::Int => {
-                let (least, most) = read.ends();
-                if !whole::is_small(least) || !whole::is_small(most) {
-                    return Ok(None);
+        }
+        // (what is no number is a value, which its comparisons tell)
+        let mut kept = pool::filled(n, |from, out: &mut [bool]| {
+            for (from, out) in (from..).step_by(AT_ONCE).zip(out.chunks_mut(AT_ONCE)) {
+                let (none, odd) = read.within(from, (low, high), blank, out);
+                if none {
+                    blanks.store(true, Ordering::Relaxed);
                 }
-                pool::filled(n, |from, out: &mut [bool]| {
-                    let mut some = [0i64; AT_ONCE];
-                    for (from, out) in (from..).step_by(AT_ONCE).zip(out.chunks_mut(AT_ONCE)) {
-                        let some = some.get_mut(..out.len()).unwrap_or_default();
-                        read.wholes(from, Added::NO_WHOLE, some);
-                        for (o, x) in out.iter_mut().zip(some.iter()) {
-                            *o = *x as f64 >= low && *x as f64 <= high;
-                        }
-                        if some.contains(&Added::NO_WHOLE) {
-                            blanks.store(true, Ordering::Relaxed);
-                            for (o, x) in out.iter_mut().zip(some.iter()) {
-                                if *x == Added::NO_WHOLE {
-                                    *o = blank;
-                                }
-                            }
-                        }
-                    }
-                })
+                if odd {
+                    strange.store(true, Ordering::Relaxed);
+                }
             }
-            _ => return Ok(None),
-        };
+        });
         self.tick_scan(n)?;
         if strange.into_inner() {
             return Ok(None);
@@ -316,8 +379,141 @@ impl Engine<'_, '_> {
         self.kept_as_read(c, kept, &waiting).map(Some)
     }
 
-    /// The filter on `c` that keeps the texts `holds` marks among some, one after the other in a buffer, each ending where
-    /// told, where it says so of the text alone, and the blank as [`Engine::between_as_read`] does. `None`: its codes are there, or tell.
+    /// The filter on `c` that keeps its blanks, or its values and not them; `with_row` as for [`Engine::between_as_read`].
+    pub(in crate::preview::general) fn blanks_as_read(
+        &mut self,
+        c: ColId,
+        blank: bool,
+        with_row: bool,
+    ) -> Result<Option<Filter>, Fail> {
+        if self.is_date_key(c) {
+            return Ok(None);
+        }
+        // (rows that have codes, or chunks that do, are numbered in no more time, beside the other columns)
+        let Some((waiting, rows)) = self
+            .as_imported(c)
+            .filter(|(_, rows)| rows.has_waiting() || !rows.told_apart())
+        else {
+            return Ok(None);
+        };
+        let n = rows.len();
+        self.tick_scan(n)?;
+        let read = rows.blanks_as_read();
+        let mut starts = Vec::with_capacity(read.len());
+        let mut all = 0usize;
+        for piece in &read {
+            starts.push(all);
+            all = all.saturating_add(piece.len());
+        }
+        let blanks = AtomicBool::new(false);
+        let mut kept = pool::filled(n, |from, out: &mut [bool]| {
+            let mut k = starts.partition_point(|start| *start <= from).saturating_sub(1);
+            let (mut rest, mut row) = (out, from);
+            while !rest.is_empty()
+                && let Some((start, piece)) = starts.get(k).zip(read.get(k))
+            {
+                k = k.saturating_add(1);
+                let at = row.saturating_sub(*start);
+                let (now, after) = rest.split_at_mut(piece.len().saturating_sub(at).min(rest.len()));
+                row = row.saturating_add(now.len());
+                rest = after;
+                if piece.has_none() {
+                    now.fill(!blank);
+                    continue;
+                }
+                piece.fill(at, now);
+                if now.contains(&true) {
+                    blanks.store(true, Ordering::Relaxed);
+                }
+                if !blank {
+                    now.iter_mut().for_each(|o| *o = !*o);
+                }
+            }
+        });
+        let held = blanks.into_inner() || with_row && self.has_blank_row(self.col_table(c)?)?;
+        kept.push(blank && held);
+        self.kept_as_read(c, kept, &waiting).map(Some)
+    }
+
+    /// The filter on `c` that keeps the values `wanted`, looked for among its rows; `None`: its codes are there, or tell.
+    pub(in crate::preview::general) fn among_as_read<'v>(
+        &mut self,
+        c: ColId,
+        wanted: impl Iterator<Item = &'v V>,
+    ) -> Result<Option<Filter>, Fail> {
+        let mut texts: Vec<&str> = Vec::new();
+        let mut number = None;
+        for v in wanted {
+            match v {
+                // (an empty text may be a blank to who asks)
+                V::Text(t) if !t.is_empty() && number.is_none() => {
+                    if !texts.contains(&t.as_str()) {
+                        texts.push(t);
+                    }
+                    if texts.len() > MOST_WANTED {
+                        return Ok(None);
+                    }
+                }
+                V::Num(x) if texts.is_empty() && x.is_finite() && number.is_none_or(|n| n == *x) => {
+                    number = Some(*x);
+                }
+                _ => return Ok(None),
+            }
+        }
+        if !self.is_waiting(c) || self.has_few_values(c) {
+            return Ok(None);
+        }
+        if let Some(x) = number {
+            use bicraft_model::DataType;
+            return match self.col_type(c) {
+                Some(DataType::Int64 | DataType::Double) => self.between_as_read(c, (x, x), (false, false)),
+                _ => Ok(None),
+            };
+        }
+        let Some(alike) = self.text_keys().by_bytes().filter(|_| !texts.is_empty()) else {
+            return Ok(None);
+        };
+        let Some((waiting, rows)) = self.as_imported(c) else {
+            return Ok(None);
+        };
+        let n = rows.len();
+        let found = match waiting.found(&texts) {
+            Some(found) => found,
+            None => {
+                let Some(read) = rows.texts_as_stored() else {
+                    return Ok(None);
+                };
+                self.tick_scan(n)?;
+                let wanted: Vec<TextWanted<'_>> = texts.iter().map(|t| TextWanted::new(t, !alike)).collect();
+                let of = |i: usize| read.get(i).map(|piece| piece.rows_of(&wanted));
+                let Some(own) = pool::map(read.len(), of) else {
+                    return Ok(None);
+                };
+                let (mut found, mut from) = (Vec::new(), 0usize);
+                for (piece, own) in read.iter().zip(own) {
+                    found.extend(
+                        own.unwrap_or_default()
+                            .into_iter()
+                            .map(|row| from.saturating_add(row)),
+                    );
+                    from = from.saturating_add(piece.len());
+                }
+                let found = Arc::new(found);
+                waiting.keep_found(&texts, &found);
+                found
+            }
+        };
+        let mut kept = vec![false; n.saturating_add(1)];
+        for row in found.iter() {
+            if let Some(kept) = kept.get_mut(*row) {
+                *kept = true;
+            }
+        }
+        self.kept_as_read(c, kept, &waiting).map(Some)
+    }
+
+    /// The filter on `c` that keeps the texts `holds` marks among some in ASCII, one after the other in a buffer, each ending
+    /// where told (any others may be marked), where `alone` says so of the text by itself, and the blank as [`Engine::between_as_read`] does. `None`: its codes are there, or tell.
     pub(in crate::preview::general) fn holding_as_read(
         &mut self,
         c: ColId,
@@ -327,7 +523,13 @@ impl Engine<'_, '_> {
         let Some((waiting, rows)) = self.as_imported(c) else {
             return Ok(None);
         };
-        let Some(read) = rows.texts_as_read() else {
+        // (of two texts that a column takes for one, only the case of a letter in ASCII differs, or a language says it)
+        let by_bytes = self.text_keys().by_bytes().is_some();
+        let read = match by_bytes {
+            true => rows.texts_as_stored(),
+            false => rows.texts_as_read(),
+        };
+        let Some(read) = read else {
             return Ok(None);
         };
         let n = rows.len();
@@ -352,6 +554,8 @@ impl Engine<'_, '_> {
             match piece.bytes() {
                 None => texts.fill(true),
                 Some((all, ends)) if all.is_ascii() && holds(all, ends, texts) => {}
+                // (each is looked at by itself)
+                Some(_) if by_bytes => texts.fill(true),
                 Some(_) => return other.store(true, Ordering::Relaxed),
             }
             // (what is found may be among the bytes between two texts)
@@ -395,7 +599,7 @@ impl Run<'_, '_, '_> {
     /// The rows of the table of `c`, while `c` waits, for each of `count` groups of `cols` under `base`, when neither reaches the
     /// table: they are known without a column. `None`: counted by codes.
     fn rows_as_read(&mut self, c: ColId, base: &FCtx, cols: &[ColId], count: usize) -> Out<Option<Column>> {
-        if self.eng.as_imported(c).is_none() {
+        if self.eng.while_it_waits(c).is_none() {
             return Ok(None);
         }
         let t = self.eng.col_table(c)?;

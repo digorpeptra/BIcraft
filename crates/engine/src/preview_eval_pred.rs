@@ -1273,11 +1273,12 @@ impl Engine<'_, '_> {
             && let Some(p) = self.compile(pred, &on, s, 0)?
             && let Ok(blank) = p.holds(0, &BLANK)
         {
-            let made = match (&p, p.between().or_else(|| p.of_blanks())) {
+            let blanks_alone = p.of_blanks().is_some();
+            let wanted = p.texts_wanted().map(|(texts, _)| texts);
+            let made = match (&p, p.between()) {
+                _ if blanks_alone => self.blanks_as_read(c, blank, blank_row)?,
                 (_, Some(between)) => self.between_as_read(c, between, (blank, blank_row))?,
-                (P::Text(TextOf::Contains(find), of), _)
-                    if matches!(**of, P::Col) && find.plain() && find.in_any_case() =>
-                {
+                (P::Text(TextOf::Contains(find), of), _) if matches!(**of, P::Col) && find.in_any_case() => {
                     let holds = |all: &[u8], ends: &[u32], out: &mut [bool]| {
                         find.in_texts(all, ends, |i| {
                             if let Some(o) = out.get_mut(i) {
@@ -1291,7 +1292,13 @@ impl Engine<'_, '_> {
                         (blank, blank_row),
                     )?
                 }
-                _ => None,
+                _ => match wanted {
+                    Some(texts) if texts.len() <= FEW_WANTED.get() => {
+                        let texts: Vec<V> = texts.into_iter().map(|t| V::Text(t.to_string())).collect();
+                        self.among_as_read(c, texts.iter())?
+                    }
+                    _ => None,
+                },
             };
             if made.is_some() {
                 return Ok(made);
@@ -1564,6 +1571,10 @@ impl Engine<'_, '_> {
         let dv = d.derived.get();
         if let Some(n) = dv.index.get().map(|i| i.len()).or(dv.keys.get().copied()) {
             return Ok(n);
+        }
+        // (numbers told apart when they were read, or texts that surely are, have a key each)
+        if d.values.are_keys(&self.text_keys()) {
+            return Ok(*dv.keys.once(|| d.values.present()));
         }
         let _hashes = self.charge_bytes(
             &|| "the keys of a column's values".into(),

@@ -1,6 +1,6 @@
 //! The values of a column still being read, by row, whether each has a code yet or not ([`GrowingColumn::as_read`],
-//! [`GrowingColumn::texts_as_read`]): what adds numbers up or compares them, or looks for a text in others, needs no more, and
-//! telling ten million values apart takes longer than reading them.
+//! [`GrowingColumn::texts_as_read`], [`GrowingColumn::blanks_as_read`]): what adds numbers up or compares them, looks for a text
+//! in others or for the rows that have none, needs no more, and telling ten million values apart takes longer than reading them.
 //!
 //! Role: read column value (streaming)
 
@@ -30,6 +30,16 @@ enum Piece<'a> {
 enum Codes<'a> {
     Of(&'a CodedColumn),
     Few(&'a Narrow),
+}
+
+impl Codes<'_> {
+    /// The codes of the rows from `from` on.
+    fn fill(&self, from: usize, out: &mut [u32]) {
+        match self {
+            Codes::Of(column) => column.codes().copy_to(from, out),
+            Codes::Few(n) => n.fill(from, out, |code| code as u32),
+        }
+    }
 }
 
 /// See [`GrowingColumn::as_read`].
@@ -72,33 +82,52 @@ impl GrowingColumn {
     /// table of its values is then longer than the processor's caches, and adding the rows up by their codes, once they have some, is
     /// no faster than reading them as they are.
     pub fn has_many_numbers(&self) -> bool {
+        let some = self.some_numbers();
+        let different = some.chunk_by(|a, b| a == b).count();
+        !some.is_empty() && different >= some.len().saturating_sub(some.len() / 50)
+    }
+
+    /// Whether its rows have so many different numbers, by some taken from everywhere, that most rows would wait for their own
+    /// in a table of them. A few may be on many rows. `false` too: few rows, or others than numbers kept for later.
+    pub fn has_spread_numbers(&self) -> bool {
+        const MANY: usize = 1 << 16;
+        let some = self.some_numbers();
+        let (mut once, mut twice) = (0usize, 0usize);
+        for same in some.chunk_by(|a, b| a == b) {
+            match same.len() {
+                1 => once = once.saturating_add(1),
+                2 => twice = twice.saturating_add(1),
+                _ => {}
+            }
+        }
+        // (as many rows as those whose number was met once would show one that nobody met: Good and Turing. How many numbers there
+        // are, at least, is told by those met once beside those met twice: A. Chao, 1984)
+        let least = once.saturating_mul(once.saturating_sub(1)) / twice.saturating_add(1).saturating_mul(2);
+        once >= some.len() / 4 * 3 && least >= MANY
+    }
+
+    /// The bits of the numbers of some rows taken from everywhere, in order; none when the rows are few or some are numbered.
+    fn some_numbers(&self) -> Vec<u64> {
         const SOME: usize = 1 << 13;
         let later = self.kept_for_later();
         let rows = later.iter().map(Later::len).fold(0, usize::saturating_add);
         let step = (rows / SOME).max(1);
         if later.is_empty() || rows != self.len() || rows < SOME.saturating_mul(16) {
-            return false;
+            return Vec::new();
         }
         let mut some: Vec<u64> = Vec::with_capacity(SOME.saturating_mul(2));
-        let mut read = 0usize;
         // (where the next one is, from the first row of a chunk on)
         let mut next = 0usize;
         for rows in later {
             while next < rows.len() {
-                read = read.saturating_add(1);
-                some.extend(
-                    rows.cell(next)
-                        .as_ref()
-                        .and_then(bits_and_kind)
-                        .map(|(_, bits)| bits),
-                );
+                let cell = rows.cell(next);
+                some.extend(cell.as_ref().and_then(bits_and_kind).map(|(_, bits)| bits));
                 next = next.saturating_add(step);
             }
             next = next.saturating_sub(rows.len());
         }
         some.sort_unstable();
-        some.dedup();
-        some.len() >= read.saturating_sub(read / 50)
+        some
     }
 
     /// Its rows by their values, when they are numbers of one kind, the values that chunks have of their own read on the
@@ -171,6 +200,17 @@ impl GrowingColumn {
     /// are: of two that a column takes for one, only the case of a letter then differs (whether those as they came are ASCII is
     /// for the reader to look at). `None`: they are something else.
     pub fn texts_as_read(&self) -> Option<Vec<TextsRead<'_>>> {
+        let ascii = |rows: &TextsRead<'_>| match rows.0 {
+            Texts::Coded(column) => {
+                (column.values().skip(1)).all(|v| matches!(v, CellRef::Text(t) if t.is_ascii()))
+            }
+            Texts::AsTheyCame(_) => true,
+        };
+        self.texts_as_stored().filter(|all| all.iter().all(ascii))
+    }
+
+    /// The same whatever their letters are.
+    pub fn texts_as_stored(&self) -> Option<Vec<TextsRead<'_>>> {
         let kept = self.kept_for_later().iter().map(|rows| match rows {
             Later::Rows(rows) => Some(rows),
             _ => None,
@@ -188,13 +228,191 @@ impl GrowingColumn {
         }
         let coded = self.numbered();
         if !coded.is_empty() {
-            let whole = |v| matches!(v, CellRef::Text(t) if t.is_ascii() && is_kept_whole(t.as_bytes()));
+            let whole = |v| matches!(v, CellRef::Text(t) if is_kept_whole(t.as_bytes()));
             if !coded.values().skip(1).all(whole) {
                 return None;
             }
             all.insert(0, TextsRead(Texts::Coded(coded)));
         }
         Some(all)
+    }
+}
+
+/// Consecutive rows, of which some may be blank ([`GrowingColumn::blanks_as_read`]).
+#[derive(Debug, Clone, Copy)]
+pub struct BlanksRead<'a> {
+    rows: usize,
+    of: Blanks<'a>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Blanks<'a> {
+    None,
+    Flagged(&'a [bool]),
+    /// Those of code 0.
+    Coded(&'a CodedColumn),
+    Few(&'a Narrow),
+    Texts(&'a [u32]),
+}
+
+impl GrowingColumn {
+    /// Which of its rows are blank, whatever their values are: none of these is read.
+    pub fn blanks_as_read(&self) -> Vec<BlanksRead<'_>> {
+        fn flagged(blank: &[bool]) -> Blanks<'_> {
+            match blank {
+                [] => Blanks::None,
+                flags => Blanks::Flagged(flags),
+            }
+        }
+        fn of_rows(rows: &Rows) -> Blanks<'_> {
+            match rows {
+                Rows::Int(_, blank) | Rows::Decimal(_, blank) => flagged(blank),
+                Rows::Real(_, blank) | Rows::DateTime(_, blank) => flagged(blank),
+                Rows::Texts(t) if t.has_one_each() => Blanks::None,
+                Rows::Texts(t) => Blanks::Texts(t.codes()),
+            }
+        }
+        let numbered = self.numbered();
+        let first = (!numbered.is_empty()).then_some((numbered.len(), Blanks::Coded(numbered)));
+        let waiting = self.unnumbered().iter().map(|rows| (rows.len(), of_rows(rows)));
+        let later = self.kept_for_later().iter().map(|later| {
+            let of = match later {
+                Later::Int(_, blank) | Later::Decimal(_, blank) => flagged(blank),
+                Later::Real(.., blank) | Later::DateTime(.., blank) => flagged(blank),
+                Later::Texts(_, codes) | Later::Coded(_, codes) => Blanks::Few(codes),
+                Later::Rows(rows) => of_rows(rows),
+            };
+            (later.len(), of)
+        });
+        let all = first.into_iter().chain(waiting).chain(later);
+        all.map(|(rows, of)| BlanksRead { rows, of }).collect()
+    }
+}
+
+impl BlanksRead<'_> {
+    /// Rows.
+    pub fn len(&self) -> usize {
+        self.rows
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows == 0
+    }
+
+    /// Whether no row is surely blank: nothing says that one is.
+    pub fn has_none(&self) -> bool {
+        matches!(self.of, Blanks::None)
+    }
+
+    /// Says in `out` which of the rows from `from` on are blank.
+    pub fn fill(&self, from: usize, out: &mut [bool]) {
+        out.fill(false);
+        match self.of {
+            Blanks::None => {}
+            // (a row past the flags has none)
+            Blanks::Flagged(flags) => {
+                let flags = flags.get(from..).unwrap_or_default();
+                out.iter_mut().zip(flags).for_each(|(o, flag)| *o = *flag);
+            }
+            Blanks::Few(codes) => codes.fill(from, out, |code| code == 0),
+            Blanks::Texts(codes) => {
+                let codes = codes.get(from..).unwrap_or_default();
+                out.iter_mut().zip(codes).for_each(|(o, code)| *o = *code == 0);
+            }
+            Blanks::Coded(column) => {
+                for (from, out) in (from..).step_by(SOME).zip(out.chunks_mut(SOME)) {
+                    let mut some = [0u32; SOME];
+                    let some = some.get_mut(..out.len()).unwrap_or_default();
+                    column.codes().copy_to(from, some);
+                    out.iter_mut().zip(some).for_each(|(o, code)| *o = *code == 0);
+                }
+            }
+        }
+    }
+}
+
+/// A text looked for among others, the case of ASCII letters left out or not.
+#[derive(Debug)]
+pub struct TextWanted<'t> {
+    text: &'t [u8],
+    cased: bool,
+    /// Its last eight bytes, small letters, and the bits that a capital one of them lacks.
+    last: Option<(u64, u64)>,
+}
+
+impl<'t> TextWanted<'t> {
+    /// `cased`: a small letter and its capital are two.
+    pub fn new(text: &'t str, cased: bool) -> Self {
+        const SMALL: u8 = b'a' - b'A';
+        let text = text.as_bytes();
+        let last = text.last_chunk::<8>().map(|last| {
+            let bits = last.map(|c| {
+                if !cased && c.is_ascii_alphabetic() {
+                    SMALL
+                } else {
+                    0
+                }
+            });
+            let bits = u64::from_le_bytes(bits);
+            (u64::from_le_bytes(*last) | bits, bits)
+        });
+        TextWanted { text, cased, last }
+    }
+
+    /// Whether the bytes of `other` are it.
+    #[inline]
+    pub fn is(&self, other: &[u8]) -> bool {
+        // (the end of an id is what tells it from others most often)
+        if other.len() != self.text.len()
+            || self.last.is_some_and(|(last, bits)| {
+                other
+                    .last_chunk::<8>()
+                    .is_none_or(|own| u64::from_le_bytes(*own) | bits != last)
+            })
+        {
+            return false;
+        }
+        match self.cased {
+            true => other == self.text,
+            false => other.eq_ignore_ascii_case(self.text),
+        }
+    }
+}
+
+impl TextsRead<'_> {
+    /// The rows that have one of `wanted`, by their number among these.
+    pub fn rows_of(&self, wanted: &[TextWanted<'_>]) -> Vec<usize> {
+        let is = |text: &[u8]| wanted.iter().any(|w| w.is(text));
+        let mut places: Vec<u32> = Vec::new();
+        match self.0 {
+            Texts::AsTheyCame(texts) => places.extend(texts.places_where(is)),
+            Texts::Coded(column) => {
+                let met = (0u32..).zip(column.values().skip(1));
+                let met = met.filter(|(_, v)| matches!(v, CellRef::Text(t) if is(t.as_bytes())));
+                places.extend(met.map(|(place, _)| place));
+            }
+        }
+        if places.is_empty() {
+            return Vec::new();
+        }
+        if matches!(self.0, Texts::AsTheyCame(texts) if texts.has_one_each()) {
+            return places.into_iter().map(|place| place as usize).collect();
+        }
+        // (they are in order)
+        let mut rows = Vec::new();
+        let mut from = 0usize;
+        self.each_codes(|codes| {
+            for (row, code) in (from..).zip(codes) {
+                if code
+                    .checked_sub(1)
+                    .is_some_and(|place| places.binary_search(&place).is_ok())
+                {
+                    rows.push(row);
+                }
+            }
+            from = from.saturating_add(codes.len());
+        });
+        rows
     }
 }
 
@@ -362,6 +580,77 @@ impl<'a> AsRead<'a> {
         });
     }
 
+    /// Says in `out` whether the number of each of the rows from `from` on is from `low` to `high`, amounts as the numbers of their
+    /// units, and `blank` of a blank. What it met: a blank, and a double that is no number.
+    pub fn within(
+        &self,
+        from: usize,
+        (low, high): (f64, f64),
+        blank: bool,
+        out: &mut [bool],
+    ) -> (bool, bool) {
+        let parts_of_whole = match self.kind {
+            NumberKind::Decimal => 10_000.0,
+            _ => 1.0,
+        };
+        let is = |x: f64| x >= low && x <= high;
+        let met = std::cell::Cell::new((false, false));
+        let blanks = |flags: &[bool], at: usize, out: &mut [bool]| {
+            let flags = flags.get(at..).unwrap_or_default();
+            let mut any = false;
+            for (o, flag) in out.iter_mut().zip(flags) {
+                any |= *flag;
+                *o = if *flag { blank } else { *o };
+            }
+            met.set((met.get().0 | any, met.get().1));
+        };
+        self.each(from, out, |piece, at, out| match piece {
+            Piece::Narrow(n, parts, flags) => {
+                let parts = parts * parts_of_whole;
+                n.within(at, out, (low, high), |n| n as f64 / parts);
+                blanks(flags, at, out);
+            }
+            Piece::Whole(v, flags) => {
+                let v = v.get(at..).unwrap_or_default();
+                (out.iter_mut().zip(v)).for_each(|(o, v)| *o = is(*v as f64 / parts_of_whole));
+                blanks(flags, at, out);
+            }
+            Piece::Real(v, flags) => {
+                let v = v.get(at..).unwrap_or_default();
+                let mut odd = false;
+                for (row, (o, v)) in out.iter_mut().zip(v).enumerate() {
+                    odd |= v.is_nan() && !flags.get(at.saturating_add(row)).copied().unwrap_or(false);
+                    *o = is(*v);
+                }
+                blanks(flags, at, out);
+                met.set((met.get().0, met.get().1 | odd));
+            }
+            Piece::Coded(values, codes) => {
+                let whole = matches!(self.kind, NumberKind::Int | NumberKind::Decimal);
+                let number = |bits: &u64| match whole {
+                    true => *bits as i64 as f64 / parts_of_whole,
+                    false => f64::from_bits(*bits),
+                };
+                let numbers = || values.iter().skip(1).map(number);
+                let mut held: Vec<bool> = vec![blank];
+                held.extend(numbers().map(is));
+                let odd = !whole && numbers().any(f64::is_nan);
+                let mut none = false;
+                for (from, out) in (at..).step_by(SOME).zip(out.chunks_mut(SOME)) {
+                    let mut some = [0u32; SOME];
+                    let some = some.get_mut(..out.len()).unwrap_or_default();
+                    codes.fill(from, some);
+                    for (o, code) in out.iter_mut().zip(some.iter()) {
+                        none |= *code == 0;
+                        *o = held.get(*code as usize).copied().unwrap_or(false);
+                    }
+                }
+                met.set((met.get().0 | none, met.get().1 | odd));
+            }
+        });
+        met.get()
+    }
+
     /// `fill` of each piece the rows from `from` on are in, from its row `at` on.
     fn each<T>(&self, from: usize, out: &mut [T], fill: impl Fn(&Piece<'_>, usize, &mut [T])) {
         let mut k = self
@@ -412,10 +701,7 @@ fn looked_up<T: Copy>(
     for (from, out) in (at..).step_by(SOME).zip(out.chunks_mut(SOME)) {
         let mut some = [0u32; SOME];
         let some = some.get_mut(..out.len()).unwrap_or_default();
-        match codes {
-            Codes::Of(column) => column.codes().copy_to(from, some),
-            Codes::Few(n) => n.fill(from, some, |code| code as u32),
-        }
+        codes.fill(from, some);
         for (o, code) in out.iter_mut().zip(some.iter()) {
             let x = of(values.get(*code as usize).copied().unwrap_or(0));
             *o = if *code == 0 { none } else { x };

@@ -9,7 +9,7 @@ use std::collections::hash_map::{Entry, HashMap};
 use std::hash::BuildHasherDefault;
 
 use crate::CellValue;
-use crate::coded::{Prehashed, lowered};
+use crate::coded::{Prehashed, ascii_lowered};
 use crate::encode::on_threads;
 use crate::textpool::TextPool;
 use crate::texts::is_kept_whole;
@@ -402,7 +402,7 @@ fn all_apart<V: Values + ?Sized>(distinct: &V, hashes: &[u64]) -> bool {
 /// are easy to make: it only tells texts apart, never finds one in a table.
 fn ascii_case_hash(text: &[u8]) -> u64 {
     let mix = |h: u64, w: u64| {
-        let h = (h ^ lowered(w)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let h = (h ^ ascii_lowered(w)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         h ^ (h >> 32)
     };
     let (words, rest) = text.as_chunks::<8>();

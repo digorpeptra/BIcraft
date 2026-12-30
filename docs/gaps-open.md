@@ -12696,7 +12696,8 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
     whole templates of `template.new`. For a refused command, most of the time is the history's comparison of
     the live model and report with the last snapshot, before and after it.
   - The report templates' two tests (14 templates in two languages) take 36 and 41 s each, on one core.
-  - **The workflows (a proposal; no workflow changed).** The Linux and macOS test jobs of `ci.yml` keep line
+  - **The workflows** (done on 2026-12-29 but for the split said not to pay, which does when each part builds its own crates:
+    [G1162](#g1162-the-full-tests-in-parts-and-in-half-the-time-2026-12-29)). The Linux and macOS test jobs of `ci.yml` kept line
     tables, the Windows one does not (`CARGO_PROFILE_DEV_DEBUG=0`). Without them everywhere, the engine's test
     build takes 440 to 520 s of processor time instead of 597 and 5.5 GB of memory at its peak instead of
     6.7, its library 290 to 360 s instead of 340 to 370 and 3.9 GB instead of 4.8 (each measured twice; both
@@ -19211,12 +19212,13 @@ Left of [G706](history/gaps-done.md#g706-the-rows-a-project-keeps-outside-a-save
   5. **A piece looked for in texts with accents** is searched a character at a time: 639 ms for a digit in the names of the members. A digit or a mark has one ASCII form and one full-width: both can be looked for in the bytes of a block. M.
   6. **An `IF` of an amount and a decimal number** 133 ms (3.8 for one branch alone; [G946](#g946-what-the-plan-by-blocks-still-spends-on-numbers-of-many-values-and-on-members-2026-12-28), left 1), and a product of three amounts by row, 134 ms at 1 M rows. M.
   7. **Pairs told apart by a sort**: a median of members 203 ms, their row numbers 211. M. The first rows of a grouping by several columns, 1.1 to 1.5 s, are of the branch `claude/first-rows-plan`.
-  8. **A first question makes a whole column ready to read little of it**: a count of blanks in long texts 740 ms, then 9; one identifier among 10 M 471, then 6. M.
+  8. **A first question makes a whole column ready to read little of it**: done on 2026-12-29 ([G1128](#g1128-the-first-question-of-a-column-does-not-make-all-of-it-ready-what-is-left-2026-12-29)); the count of blanks waited for the texts of a relationship, not for its column.
   9. A list read from a `.pbix` takes 375 ms with the file in memory and 414 without: decoding is what is left ([G852](#g852-a-file-opened-cold-what-is-left-2026-12-26)). L.
 - **Not measured.** 100 M rows; the forms added to the bench at 10 M rows on one thread; composed questions past 1 M rows; Windows and macOS.
 - **Found on the way**, in the bench: the composer of questions lets through one whose SQL keeps groups with nothing but blanks, which `SUMMARIZECOLUMNS` leaves out (`zones` C16); `numbers_questions.py` still names three columns that the model does not load (G946, 6).
 - **Where.** `crates/engine/src/preview_eval_batch_onepass.rs` (1), `preview_eval.rs` (`spread`) (2), `preview_eval_batch_blocks.rs` (4), `preview_eval_textof.rs` (5), `crates/scan/src/combined.rs` (7); `oracles/open-bench/stand.py`.
 - **Priority.** P2.
+
 ### G1106. The files BIcraft writes, opened by other programs (2026-12-29)
 
 - **What.** An export to Excel of more than 1 MiB of sheet could be a file that nothing opens, since 0.5.0, and was found by chance ([G1080](#g1080-every-way-a-reader-is-told-something-judged-with-a-twin-2026-12-29)). The tests read BIcraft's files with BIcraft's readers, small: a fault that both sides share, or that only size shows, is seen by nobody.
@@ -19258,13 +19260,16 @@ Left of [G706](history/gaps-done.md#g706-the-rows-a-project-keeps-outside-a-save
 ### G1091. The window by gesture: what is left (2026-12-29)
 
 - **What.** Seen while comparing 0.16.0 with 0.15.2 ([figures](ui-perf.md#the-window-by-gesture-0152-and-0160-2026-12-29), [G1090](history/gaps-done.md#g1090-a-line-over-a-million-rows-was-three-times-slower-in-the-tree-of-0160-2026-12-29-closed-2026-12-29)), under the bounds of that lot, so not corrected:
-  - **The browser app: a frame of the wheel over a table of 100,000 rows takes 33 ms**, in both versions, in a Chromium that draws on the processor: over a frame of 60 a second. Where it goes was not looked at. The frames of the pointer take 4.
-  - **Memory.** At the end of the report of 1,000,000 rows the process holds 216 MiB, 181 in 0.15.2; what holds it was not looked at.
   - **The slowest of three page tabs over 1,000,000 rows** takes 53 ms (37–60), 37 before; the median tab does not change.
     Seen again on 2026-12-30: 72 ms for 55 (five runs each, the ranges overlap), one frame of 7 ms while it waits, for 2.3. Not profiled.
   - **A frame of the Report view takes 0.2 to 0.3 ms more** (100 visuals: 1.76 ms for 1.49; 5 visuals: 1.69 for 1.50; five runs each, the ranges apart; 2026-12-30), under the pointer and at rest, whenever something is drawn. A profile of both versions puts four fifths of the difference in `visual_focus::order`
     (`crates/ui/src/visual_focus.rs`), the order of the keyboard, made again several times a frame (`draw`, `slicer_items`, `visual_scroll`, `outline`): since G1092 and G820 it asks for each visual why it has no values (`without::said`) and looks up `/ui/strings` in the snapshot. To keep for each snapshot, or to ask only where a note is read. The rest is `last_state::paint` and `data_pending`.
   - **The thread that prepares aggregations** hashes a list for each value of a column to number them (`class_map`, `preview_eval_aggs.rs`), about 19 % of the processor's time while the line was read; no gesture waits for it.
+- **Done (2026-12-29).** The frames of the wheel, of a resize and of a zoom in the browser app, and what the 36 MiB more at the end of a million rows are ([G1140](history/gaps-done.md#g1140-the-browser-app-drew-the-whole-page-at-every-frame-of-the-wheel-2026-12-29-closed-2026-12-29)).
+- **Left in the browser**, a machine without a graphics card, by the figures of [ui-perf.md](ui-perf.md#the-browser-app-at-the-screens-rate-2026-12-29):
+  - One frame in twenty of the wheel passes 16 ms (22), as does one that lays a page of 20 visuals out again in a resize (31). Every cell a table holds, up to 1,000 rows, is still formatted at each frame, and every visual of the page drawn, changed or not.
+  - In the window the slowest frame while a visual is scrolled takes 1.5 ms more (3 to 4 in all), and a frame of the Data view in Japanese 3.9 for 1.6 in three runs: not looked at.
+  - A page zoomed is drawn whole, whatever part is in view: 100 to 200 ms in these runs when the zoom rests, and several layers of its size in the module's memory, which a browser never takes back.
 - **Not measured:** Windows, macOS, a graphics card, Firefox and WebKit; a gesture in the browser in Arabic and in Japanese; a page left open for more than an hour.
 - **Priority.** P3: S each to look at (estimated).
 
@@ -19716,3 +19721,48 @@ Left of [G706](history/gaps-done.md#g706-the-rows-a-project-keeps-outside-a-save
 - **To do.** One part for the whole of what an evaluation looks at there, or what an expression depends on kept with it. S (estimated).
 - **Priority.** P3: time lost by a question that is refused anyway.
 
+### G1128. The first question of a column does not make all of it ready: what is left (2026-12-29)
+
+- **What.** The first time a question read a column just imported, every value of it was told apart, on one thread for a part, though a count of blanks, one identifier or a product needs the rows alone ([G1036](#g1036-what-takes-the-plan-by-blocks-the-longest-on-every-question-of-the-bench-at-once-2026-12-29), left 8).
+- **Done (2026-12-29, branch `claude/first-question-of-a-column`, [how](storage-engine.md#columns-of-an-import-made-ready-when-they-are-read-2026-12-27-g927)).** With the plan by blocks:
+  - A few texts given (`TREATAS`, `=`, `IN`) and the blanks of a column are looked for among its rows as the import kept them; the rows found are kept for the next question. A piece of text is looked for so in texts beyond ASCII too.
+  - A range compares the few bytes a number was kept in, not a double made of them.
+  - An expression over the rows (`SUMX(T, T[a] * T[b])`, an `IF`) reads the number of each row, made on every thread, where a column has many different ones.
+  - A column whose rows have most of their codes from the import is numbered to its end at once: its packed codes were read back up to four times as slowly as that takes, for each aggregation.
+  - The texts that relate two tables are matched by their bytes, on every thread. That, not the count of blanks, was most of the 740 ms of `members` 05.
+  - Once a column is ready, a text is looked for among those in memory; the table of all of them was made first, by one thread. A range no longer hashes and sorts every number to know that each is itself.
+- **Measured** (4 cores of a cloud machine, release builds by turns, a process for each question, 10 M rows, seventeen models of seed 551547 drawn after the build; medians of two). First runs 126.3 → 113.8 s, second ones 45.1 → 44.8, third ones 38.3 → 38.9, within what the machine varies by; the largest memory of each model level. Every answer the same.
+  One identifier 569 → 41 ms, 594 → 58, 601 → 42, 646 → 51; a product or an `IF` of two columns 440 → 121 and 353 → 90. On one thread, four models, 88.3 → 81.7 s.
+  After six seconds of rest, when the columns are ready: one identifier 356 to 533 ms → 42 to 96, two ranges on a map 197 → 93.
+  Two real sets, whole: 9.6 M rows of satellite scenes 4.72 → 2.90 s of first runs, flights 0.25 → 0.20.
+  An earlier seed (941888) has the case of the columns nearly numbered: `wide`, first runs 27.4 → 5.2 s, the slowest question 13.9 → 0.63.
+- **A second question that takes longer.** Where the first one now leaves a column as it was kept, the next one may make its codes: `sensors` of that seed, 5 to 20 ms → 29 to 44 for the second run, 190 to 205 → 47 to 65 for the first; the third is level.
+- **Left.**
+  1. The first question by columns of many values, once ready, still makes their order or their numbers by row (`meters` 03, a rolling sum, 100 ms, then 5). Making these behind would cost 4 to 8 bytes a row for columns that nobody may ask for: not done for the memory. S to M.
+  2. A piece of text in a column whose chunks have their texts told apart (`survey` 03, 80 ms of codes) and an amount times a column of few values make codes at the first question: read as kept, they would cost the second one more. A sum by groups of an amount read as kept, for each value of the other column, would serve both. M.
+  3. A least, a greatest or an average through a many-to-many relationship ([G927](#g927-an-imported-column-made-ready-when-a-question-reads-it-what-is-left-2026-12-27), left 2) needs the codes. M.
+  4. Texts of a language that tells them by more than the case of ASCII letters (`TextStorage::by_bytes` says none) are still looked for by their keys. M.
+  5. A file opened cold: nothing was done here for the ids noted and the processors that wait ([G852](#g852-a-file-opened-cold-what-is-left-2026-12-26)). L.
+- **Not measured.** Windows, macOS, more than four cores, 100 M rows, the real set `weather`, the seventeen models on one thread.
+- **Where.** `crates/vertipaq/src/asread.rs`, `crates/engine/src/preview_eval_batch_asread.rs`, `preview_eval_blocks_held.rs`, `preview_eval_rels_texts.rs`, `preview_store_waiting.rs`, `preview_store_sought.rs`; `oracles/open-bench/first.py`.
+- **Priority.** P3.
+### G1162. The full tests in parts, and in half the time (2026-12-29)
+
+- **What.** The full tests answered after 41 minutes on GitHub's Linux machines, 75 to 89 on Windows and 142 on macOS (2026-12-29): 32 minutes of building, then
+  54 of tests on Windows. The aim is some 35 on each, the first failure sooner, with no test taken away.
+- **Done (2026-12-29, branch `claude/shorter-tests`).** The figures are in [ci.md](ci.md#half-the-time-2026-12-29), measured on one cloud machine.
+  - [Five parts](ci.md#the-tests-in-parts) for each system and for the oldest Rust, each building its own crates only: the longest takes 13 minutes, where everything on that
+    machine took 50. The same 10,389 tests by name, none twice. The checks that protect `main` keep their names and are green only when every part passed.
+  - A computer [starts with the tests of what changed](ci.md#what-changed-first).
+  - A PBIX's stored metadata is read once for all the questions about its columns (`DataModelEditor`), not once for each: the longest test of all, 138 s, takes 64. A calculated column
+    added to a table, or a save that keeps many columns, reads it once too.
+  - A test that waited a minute for a visual to run out of time waits the five seconds that users have. The tests' saves do not wait for the disk.
+  - On macOS the window test uses the build of the tests, where it built the engine again. No debug info on Linux and macOS either: a backtrace there no longer gives lines, a panic still does.
+- **Left.**
+  - **A run on GitHub's machines**, step by step in [ci.md](ci.md#half-the-time-2026-12-29): no session can start them. The 25 to 35 minutes said for Windows are an estimate, macOS has none; nor is it known what the disk not waited for gains there,
+    or whether the twelve entries of the caches fit in the 10 GB of a repository.
+  - On one computer the whole suite is no shorter (28:01 of tests instead of 26:54, one run each): the tests touched take half their time, the others took 8 % more in that run, for a reason not looked into.
+  - The backup's own list of files is still read for each question about a column (`Stored::original`).
+  - The comparisons with the reference evaluator (90 to 100 s for the longest two) cost what that evaluator costs.
+- **Where.** `xtask/src/parts.rs`, `xtask/src/first.rs`, `.github/workflows/tests.yml`, `ci.yml`, `crates/pbix/src/structural.rs`, `crates/env/src/files.rs`, `.config/nextest.toml`.
+- **Effort.** S. **Priority.** P3.

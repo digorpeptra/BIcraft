@@ -1278,6 +1278,7 @@ pub fn inspect(app: &App, ctx: &egui::Context) -> Value {
         "dirty": snap.and_then(|s| s.get("dirty")).cloned(),
         "pages": pages.iter().map(|(n, l, h)| json!({"name": n, "label": l, "hidden": h})).collect::<Vec<_>>(),
         "page": pages.get(app.active_page()).map(|p| p.0.clone()),
+        "pageAt": app.placed.map(|p| json!({"x": p.rect.min.x, "y": p.rect.min.y, "zoom": p.zoom})),
         "visual": app.cmd.visual.as_ref().map(|v| json!({"page": v.page, "visual": v.visual})),
         "model": model_sel,
         "palette": app.palette.as_ref().map(|p| json!({

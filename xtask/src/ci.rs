@@ -10,11 +10,12 @@
 //!   the doctests; the heavy tests of [`crate::heavy`] are left out;
 //! - `webui`: the wasm32 check of the browser app.
 //!
-//! `cargo xtask ci` alone runs all three. Every step prints its duration in the summary.
+//! `cargo xtask ci` alone runs all three. Every step prints its duration in the summary. The tests of
+//! what changed run first ([`crate::first`]); GitHub's machines share them out ([`crate::parts`]).
 
 use std::time::{Duration, Instant};
 
-use crate::{cargo, heavy, run, work_counts};
+use crate::{cargo, first, heavy, parts, run, work_counts};
 
 /// The cargo-nextest version CI installs (`.config/nextest.toml` recommends the same).
 pub const NEXTEST_VERSION: &str = "0.9.150";
@@ -35,6 +36,12 @@ pub struct Options {
     webui: bool,
     /// Force `cargo test` even when cargo-nextest is installed.
     no_nextest: bool,
+    /// One machine's share of the tests, instead of all.
+    part: Option<&'static parts::Part>,
+    /// The branch that what changed is measured from ([`first`]).
+    since: Option<String>,
+    /// Only the tests of this nextest filter, and no doctest.
+    only: Option<String>,
 }
 
 const STEPS: &[(&str, Group, StepFn)] = &[
@@ -72,15 +79,23 @@ const STEPS: &[(&str, Group, StepFn)] = &[
             "--locked",
         ])
     }),
-    ("test", Group::Test, |o| test(o.no_nextest)),
-    ("doctests", Group::Test, |o| doctests(o.no_nextest)),
+    ("test", Group::Test, test),
+    ("doctests", Group::Test, doctests),
     ("webui", Group::Webui, |_| crate::webui::check()),
 ];
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut o = Options::default();
-    for a in args {
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        let mut value = || {
+            let v = args.next().cloned();
+            v.ok_or_else(|| format!("ci: `{a}` needs a value"))
+        };
         match a.as_str() {
+            "--part" => o.part = Some(parts::find(&value()?)?),
+            "--only" => o.only = Some(value()?),
+            "--since" => o.since = Some(value()?),
             "lint" => o.lint = true,
             "test" => o.test = true,
             "webui" => o.webui = true,
@@ -88,13 +103,16 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--no-nextest" => o.no_nextest = true,
             other => {
                 return Err(format!(
-                    "ci: unknown argument `{other}` (expected lint, test, webui, all or --no-nextest)"
+                    "ci: unknown argument `{other}` (expected lint, test, webui, all, --part NAME, --only FILTER, --since BRANCH or --no-nextest)"
                 ));
             }
         }
     }
     if !(o.lint || o.test || o.webui) {
         (o.lint, o.test, o.webui) = (true, true, true);
+    }
+    if o.no_nextest && (o.part.is_some() || o.only.is_some()) {
+        return Err("ci: --part and --only need cargo-nextest".into());
     }
     Ok(o)
 }
@@ -182,18 +200,54 @@ fn test_cargo() -> std::process::Command {
         c.env(cache, "off");
     }
     c.env("BICRAFT_VISUAL_SECONDS", "60");
+    // thousands of projects are written, which no power cut concerns: a save does not wait for the disk
+    c.env("BICRAFT_TEST_UNSYNCED", "1");
     c
 }
 
-/// The workspace tests without the heavy ones.
-fn test(no_nextest: bool) -> Result<(), String> {
-    if use_nextest(no_nextest) {
-        let filter = heavy::exclude_filter();
+/// The workspace tests without the heavy ones, or one part of them.
+fn test(o: &Options) -> Result<(), String> {
+    let nextest = use_nextest(o.no_nextest);
+    if !nextest && (o.part.is_some() || o.only.is_some()) {
+        return Err("--part and --only need cargo-nextest".into());
+    }
+    if nextest {
+        let mut filter = heavy::exclude_filter();
+        let mut what = "<not heavy>".to_string();
+        if let Some(only) = &o.only {
+            filter = format!("({filter}) & ({only})");
+            what = format!("{what} & {only}");
+        }
         let mut c = test_cargo();
-        c.args(["nextest", "run", "--workspace"]);
-        c.args(TEST_TARGETS);
+        c.args(["nextest", "run"]);
+        let selection = match o.part {
+            Some(p) => {
+                // (`--lib` is refused where no package has a library; `--tests` is every target with tests)
+                c.arg("--tests");
+                parts::arguments(p)?
+            }
+            None => {
+                c.args(TEST_TARGETS);
+                vec!["--workspace".to_string()]
+            }
+        };
+        c.args(&selection);
         c.args(["--profile", "ci", "--no-tests", "warn", "-E", &filter]);
-        run(c, "cargo nextest run --workspace --profile ci -E <not heavy>")
+        match o.part {
+            Some(parts::Part {
+                slice: Some((n, of)), ..
+            }) => {
+                c.args(["--partition", &format!("slice:{n}/{of}")]);
+            }
+            Some(_) => {}
+            None => {
+                if let Some(order) = first::config(o.since.as_deref())? {
+                    c.arg("--config-file").arg(order);
+                }
+            }
+        }
+        let what = format!("cargo nextest run {} --profile ci -E {what}", selection.join(" "));
+        run(c, &what)
     } else {
         let mut args: Vec<String> = ["test", "--workspace", "--", "--quiet"]
             .map(String::from)
@@ -206,9 +260,17 @@ fn test(no_nextest: bool) -> Result<(), String> {
 }
 
 /// nextest does not run doctests; `cargo test` (the fallback) already did.
-fn doctests(no_nextest: bool) -> Result<(), String> {
-    if !use_nextest(no_nextest) {
+fn doctests(o: &Options) -> Result<(), String> {
+    if !use_nextest(o.no_nextest) {
         eprintln!("doctests: run by cargo test above");
+        return Ok(());
+    }
+    if o.only.is_some() {
+        eprintln!("doctests: none with --only");
+        return Ok(());
+    }
+    if o.part.is_some_and(|p| !parts::holds_doctests(p)) {
+        eprintln!("doctests: in another part");
         return Ok(());
     }
     crate::run_cargo(&["test", "--workspace", "--doc", "--", "--quiet"])
@@ -395,11 +457,36 @@ mod tests {
     fn unknown_arguments_are_errors() {
         assert!(parse(&args(&["--heavy"])).is_err());
         assert!(parse(&args(&["tests"])).is_err());
+        assert!(parse(&args(&["test", "--part"])).is_err());
+        assert!(parse(&args(&["test", "--part", "none"])).is_err());
     }
 
     #[test]
     fn durations_read_well() {
         assert_eq!(secs(Duration::from_millis(1500)), "1.5s");
         assert_eq!(secs(Duration::from_secs(125)), "2m05s");
+    }
+
+    /// A save of a published program waits for the disk: only tests ask for the feature that lets it not.
+    #[test]
+    fn only_tests_may_leave_their_files_to_the_system() {
+        let metadata = crate::metadata().unwrap();
+        let mut asked = Vec::new();
+        for p in metadata["packages"].as_array().unwrap() {
+            for d in p["dependencies"].as_array().unwrap() {
+                let on = d["features"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f == "unsynced-tests");
+                if on {
+                    asked.push(p["name"].as_str().unwrap());
+                    assert_eq!(d["kind"], "dev", "{}", p["name"]);
+                }
+            }
+            let through = p["features"].to_string().contains("unsynced-tests");
+            assert!(!through || p["name"] == "bicraft-env", "{}", p["name"]);
+        }
+        assert!(!asked.is_empty(), "no test asks for it");
     }
 }

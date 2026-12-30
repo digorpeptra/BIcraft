@@ -60,8 +60,10 @@ pub mod system;
 mod textpool;
 mod texts;
 
-pub use asread::{AsRead, TextsRead};
-pub use coded::{CellRef, CodedBlock, CodedColumn, MAX_CODED_DISTINCT, Numbers, Parts, text_marks, text_tag};
+pub use asread::{AsRead, BlanksRead, TextWanted, TextsRead};
+pub use coded::{
+    CellRef, CodedBlock, CodedColumn, MAX_CODED_DISTINCT, Numbers, Parts, ascii_lowered, text_marks, text_tag,
+};
 pub use codes::Codes;
 pub use column::{
     CellValue, ColumnEncoding, EncodingKind, LogicalType, StorageType, convert, decode_column,

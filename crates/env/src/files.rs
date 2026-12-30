@@ -128,6 +128,26 @@ pub fn lock_shared(path: &Path, wait: Duration) -> io::Result<Lock> {
     take(path, wait, true)
 }
 
+/// Waits until what `file` holds is on the disk, so that a power cut does not lose it.
+pub fn sync(file: &File) -> io::Result<()> {
+    if unsynced() {
+        return Ok(());
+    }
+    file.sync_all()
+}
+
+/// Whether the files written need not survive a power cut: those of the tests. Nothing that is shipped has
+/// the feature; a build that has it (`--all-targets`) needs the variable too.
+fn unsynced() -> bool {
+    #[cfg(feature = "unsynced-tests")]
+    {
+        static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SET.get_or_init(|| crate::var_os("BICRAFT_TEST_UNSYNCED").is_some())
+    }
+    #[cfg(not(feature = "unsynced-tests"))]
+    false
+}
+
 /// Makes the names in `dir` survive a power cut (Unix; elsewhere the file system does it alone).
 pub(crate) fn sync_dir(dir: &Path) {
     #[cfg(unix)]
@@ -136,7 +156,7 @@ pub(crate) fn sync_dir(dir: &Path) {
     } else {
         dir
     }) {
-        let _ = d.sync_all();
+        let _ = sync(&d);
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -237,7 +257,7 @@ impl Replacement {
         let gone = len(backup.filter(|_| self.target.exists()).unwrap_or(&self.target));
         crate::deadline::check()?;
         let _permit = quota::permit(&[&self.target], len(&self.tmp), gone, &self.tmp)?;
-        self.file()?.sync_all()?;
+        sync(self.file()?)?;
         self.file = None;
         if let Some(bak) = backup.filter(|_| self.target.exists()) {
             keep_backup(&self.target, bak)?;
@@ -267,7 +287,7 @@ fn keep_backup(path: &Path, bak: &Path) -> io::Result<()> {
     let r = std::fs::hard_link(path, &tmp)
         .or_else(|_| {
             std::fs::copy(path, &tmp)?;
-            File::options().write(true).open(&tmp)?.sync_all()
+            sync(&File::options().write(true).open(&tmp)?)
         })
         .and_then(|()| rename(&tmp, bak));
     // a rename between two names of one file does nothing, and leaves the first

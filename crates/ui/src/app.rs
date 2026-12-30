@@ -4001,12 +4001,18 @@ impl App {
             ));
         let gantt = self.gantt.clone();
         let scroll = self.scroll.clone();
-        let got = self
-            .pages
-            .as_mut()
-            .and_then(|p| p.get_at(loaded, key, pointer.as_ref(), &gantt, &scroll, &further));
+        let now = ui.input(|i| i.time);
+        let got = self.pages.as_mut().and_then(|p| {
+            p.now = now;
+            p.get_at(loaded, key, pointer.as_ref(), &gantt, &scroll, &further)
+        });
         if let Some(r) = got {
             self.shown = Some(r);
+        }
+        // a page being zoomed is drawn once it rests
+        if let Some(wait) = self.pages.as_ref().and_then(Pages::easing) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
         // a map asked for its details while it was drawn: the next frame fetches them
         if bicraft_parts::wanted() {
@@ -4022,16 +4028,18 @@ impl App {
         match r {
             Ok(img) => {
                 if self.texture.as_ref().map(|t| t.0) != Some(k) {
-                    let ci = egui::ColorImage::from_rgba_premultiplied(
-                        [img.width as usize, img.height as usize],
-                        &img.rgba,
-                    );
                     match &mut self.texture {
                         Some((tk, t)) => {
-                            t.set(ci, TextureOptions::LINEAR);
+                            let before = self.pages.as_ref().and_then(|p| p.picture(*tk));
+                            crate::pages::show_in(t, before.as_deref(), &img);
                             *tk = k;
                         }
                         None => {
+                            let ci = crate::pages::pixels_of(
+                                &img,
+                                [0, 0],
+                                [img.width as usize, img.height as usize],
+                            );
                             let t = ui.ctx().load_texture("bicraft-page", ci, TextureOptions::LINEAR);
                             self.texture = Some((k, t));
                         }
