@@ -1205,11 +1205,26 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
             Kind::Task { row } => ds.rows.get(row).map(|r| (r, &ds.fmts, row)),
             Kind::Category { level, .. } => category_row(ds, &lay.roles, level, &l.path, ctx.identity),
         };
+        let untotalled = |c: &Col| match l.kind {
+            Kind::Category { level, .. } => c.untotalled_at(level + 1, 0),
+            Kind::Task { .. } => false,
+        };
+        let none = (Vec::new(), CellFormats::default());
+        let values = values.or_else(|| {
+            let missing = lay
+                .roles
+                .details
+                .iter()
+                .filter_map(|c| ds.cols.get(*c))
+                .any(&untotalled);
+            missing.then_some((&none.0, &none.1, 0))
+        });
         if let Some((values, fmts, row)) = values {
             let mut dx = lay.task_w;
             for (c, cw) in lay.roles.details.iter().zip(&lay.detail_w) {
                 let x = values.get(*c).unwrap_or(&Value::Null);
                 let s = match ds.cols.get(*c) {
+                    Some(col) if untotalled(col) => crate::tables::not_computed(ctx),
                     _ if x.is_null() => String::new(),
                     Some(col) => hits::cell_as(x, &col.cf_as(fmts.get(row, *c)), ctx),
                     None => String::new(),

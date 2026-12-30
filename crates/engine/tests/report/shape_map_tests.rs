@@ -595,8 +595,11 @@ fn data_categories_and_drilling_place_the_locations_of_a_map() {
         let note = img.visuals.last().and_then(|v| v.note.clone());
         (x, note.unwrap_or_default())
     };
-    // a new map shows both levels: each Córdoba in its country; Georgia is no city, whatever
-    // country has the name
+    // a new map shows its first level, the countries
+    assert_eq!(drawn(&s).0.len(), 2);
+    let expand = json!({"action": "drill_expand", "page": page, "visual": v});
+    run(&mut s, "view.interact", expand.clone());
+    // both levels: each Córdoba in its country; Georgia is no city, whatever country has the name
     let (cities, note) = drawn(&s);
     assert_eq!(cities.len(), 2, "{note}");
     assert!((cities[0] - cities[1]).abs() > 50.0, "{cities:?}");
@@ -613,11 +616,7 @@ fn data_categories_and_drilling_place_the_locations_of_a_map() {
     let (countries, note) = drawn(&s);
     assert_eq!(countries.len(), 2, "{note}");
     assert!(!note.contains("not found"), "{note}");
-    run(
-        &mut s,
-        "view.interact",
-        json!({"action": "drill_expand", "page": page, "visual": v}),
-    );
+    run(&mut s, "view.interact", expand);
     assert_eq!(drawn(&s).0, cities);
     // the cities without their countries: only the column's category says Georgia is no country
     add(

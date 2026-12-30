@@ -63,6 +63,11 @@ without being told, and nobody is asked for nothing.**
 People who edit one workspace of `serve` together share one session, which is another matter:
 [web-deployment.md](web-deployment.md#concurrency-on-one-workspace).
 
+## Two versions at once (2026-12-28, G1050)
+
+0.15.2 and this version, one window each on the same `.pbix`, one home folder: three saves and a refresh by turns, each taken in by the other, both sides' edits in the file, the same figures. In turn on one project and one server folder: the same.
+What each keeps on the computer has its own names; this version removes what 0.15.2 kept (no version of now reads it), which makes it again.
+
 ## What is assumed or left
 
 - **Windows was not tried.** Assumed there: a file another program holds open without sharing refuses to be read or

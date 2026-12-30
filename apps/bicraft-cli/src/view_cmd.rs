@@ -29,22 +29,57 @@
 //! click only; bicraft itself never needs Desktop.
 //!
 //! The viewer listens on 127.0.0.1 only. Its URL goes to stderr (stdout is the MCP channel).
-//! Neither command holds anything that needs flushing, so Ctrl+C (the default handler) is a
-//! clean exit.
+//! Ctrl+C ends `view` once what the report shows was kept for its next opening, a second at the most; `mcp` holds
+//! nothing that needs flushing (the default handler).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bicraft_engine::watch::{POLL, Watcher, data_pending};
-use bicraft_engine::{Session, UiLanguage};
+use bicraft_engine::{Session, SnapshotLimits, UiLanguage};
 use bicraft_view::ViewHandle;
 use serde_json::{Value, json};
 
 use super::{Failure, OK, USAGE_ERROR, usage};
+
+/// How long the reader does nothing before what the report shows is kept for its next opening.
+const IDLE: Duration = Duration::from_secs(2);
+
+/// The most the program waits, asked to stop, to keep what the report shows.
+const LEAVING: Duration = Duration::from_secs(1);
+
+/// How often it looks whether it was asked to, while it waits for the reader.
+const LOOK: Duration = Duration::from_millis(200);
+
+/// Raised by Ctrl+C, or by what else asks the program to stop: `view` keeps what the report shows and ends. A second
+/// one ends it at once, as does [`LEAVING`] when a source does not answer.
+fn asked_to_stop() -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let raised = Arc::clone(&stop);
+    let handler = move || {
+        if raised.swap(true, Ordering::SeqCst) {
+            std::process::exit(STOPPED);
+        }
+        let end = || {
+            std::thread::sleep(LEAVING);
+            std::process::exit(STOPPED);
+        };
+        if std::thread::Builder::new().spawn(end).is_err() {
+            std::process::exit(STOPPED);
+        }
+    };
+    if let Err(e) = ctrlc::set_handler(handler) {
+        errln!("bicraft: warning: no signal handler ({e}): stopped, it keeps nothing of what was just shown");
+    }
+    stop
+}
+
+/// The exit code of a program Ctrl+C stopped.
+const STOPPED: i32 = 130;
 
 fn parse_port(text: &str, flag: &str) -> Result<u16, Failure> {
     text.parse()
@@ -102,7 +137,7 @@ impl Ui {
             (Ui::Html, _) => Ok((
                 true,
                 Some(
-                    "--ui html: this page goes in the next version; the browser app replaces it (docs/webui.md)",
+                    "--ui html: this page will be removed in a later version; the browser app replaces it (docs/webui.md)",
                 ),
             )),
             (Ui::Default | Ui::App, true) => Ok((false, None)),
@@ -208,9 +243,10 @@ fn open_browser(url: &str) {
     match spawned {
         // Reap it in the background so it does not linger as a zombie.
         Ok(mut child) => {
-            let _ = std::thread::Builder::new()
-                .name("open-browser".into())
-                .spawn(move || child.wait());
+            let _ = bicraft_env::threads::let_go(
+                std::thread::Builder::new().name("open-browser".into()),
+                move || child.wait(),
+            );
         }
         Err(e) => errln!("bicraft: cannot open a browser ({e}); open the URL above"),
     }
@@ -220,8 +256,16 @@ fn open_browser(url: &str) {
 /// at `/api/asset/<id>`). Returns whether visuals still wait for their data: a snapshot computes
 /// data within a time budget and leaves the rest `null` for the next snapshot.
 fn publish(handle: &ViewHandle, session: &Session) -> bool {
+    publish_with(handle, session, &SnapshotLimits::default())
+}
+
+fn publish_with(handle: &ViewHandle, session: &Session, limits: &SnapshotLimits) -> bool {
     let images = session.snapshot_assets();
-    let mut snap = session.snapshot();
+    // (of a session that keeps it: `view`'s, never an agent's)
+    let mut snap = session.snapshot_with(&SnapshotLimits {
+        last_state: true,
+        ..*limits
+    });
     let pending = data_pending(&snap);
     // BIcraft's own visuals: the renderer's drawing and hit map (the page has no drawing of them)
     let by_id = images.iter().map(|a| (a.id.clone(), a.bytes.clone())).collect();
@@ -385,6 +429,11 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     }
     let mut session = Session::new();
     session.ui_language = lang;
+    // what is being evaluated stops too
+    let stop = asked_to_stop();
+    session.set_cancel(Some(Arc::clone(&stop)));
+    // the page opens on what the report last showed, while its data loads (docs/webui.md)
+    session.set_last_state();
     // `--culture`: captions in that model culture (M10.4); kept across re-reads.
     session.display_culture = culture;
     // `--as-of`: the date TODAY()/NOW() return (reproducible previews).
@@ -431,19 +480,38 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         control_file.as_deref(),
         font_dirs,
     )?;
+    if session.restore_last_state() {
+        let layout = SnapshotLimits {
+            data_budget_ms: 0,
+            validate: false,
+            ..SnapshotLimits::default()
+        };
+        publish_with(&handle, &session, &layout);
+    }
     // republished until every visual has its data (each snapshot computes for a bounded time)
     let mut data_left = publish(&handle, &session);
+    // when what the report shows is to be kept: some time after the reader's last action
+    let mut keep = Instant::now().checked_add(IDLE);
     errln!("bicraft: watching {} (Ctrl+C to stop)", path.display());
 
     let mut follow = Follow {
         data_root: data_root.map(str::to_string),
         ..Follow::default()
     };
-    loop {
+    while !stop.load(Ordering::SeqCst) {
         // waits for the next poll, answering the page's reader actions meanwhile
         let wait = if data_left { POLL } else { watcher.wait() };
-        if let Some(left) = serve_interactions(&handle, &mut session, wait, Some(&mut follow)) {
+        let until = Instant::now() + wait;
+        let served = loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let served = serve_interactions(&handle, &mut session, left.min(LOOK), Some(&mut follow));
+            if served.is_some() || left <= LOOK || stop.load(Ordering::SeqCst) {
+                break served;
+            }
+        };
+        if let Some(left) = served {
             watcher.used();
+            keep = Instant::now().checked_add(IDLE);
             // a cross-report drillthrough opened another report: watch that one now
             if let Some(other) = follow.opened.take() {
                 errln!("bicraft: drilled through to {}", other.display());
@@ -457,6 +525,9 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         if !watcher.poll() {
             if data_left {
                 data_left = publish(&handle, &session);
+            } else if keep.is_some_and(|at| Instant::now() >= at) {
+                session.keep_last_state();
+                keep = None;
             }
             continue;
         }
@@ -474,7 +545,15 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         }
         data_left = publish(&handle, &session);
         watcher.reloaded(&path, &session);
+        // (the file is another one: so are the values to keep)
+        keep = Instant::now().checked_add(IDLE);
     }
+    if keep.is_some() {
+        session.keep_last_state();
+    }
+    // (waits for what is being written)
+    drop(session);
+    std::process::exit(STOPPED)
 }
 
 /// How `view` follows a reader's cross-report drillthrough (docs/view-snapshot.md, "Cross-report
@@ -666,7 +745,7 @@ mod tests {
         assert_eq!(Ui::Default.html(true).unwrap(), (false, None));
         assert_eq!(Ui::App.html(true).unwrap(), (false, None));
         let (html, note) = Ui::Html.html(true).unwrap();
-        assert!(html && note.unwrap().contains("next version"), "{note:?}");
+        assert!(html && note.unwrap().contains("later version"), "{note:?}");
         // without the app: the page, and why; asked for the app, an error
         let (html, note) = Ui::Default.html(false).unwrap();
         assert!(

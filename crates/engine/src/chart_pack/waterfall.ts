@@ -14,6 +14,7 @@ import { GRID_STYLES, Out, PAD, axisInk, cellLabel, cellNum, cellText, compact, 
 import { TextOpts, domain, localNum, percentText, tickDecimals } from "./spec";
 import { Look, bar, color, dim, minimal, mix, part, pushCard, valueLabel } from "./runtime/style";
 import { inked } from "./runtime/contrast";
+import { bandNames, every, everyTick, meets, titled } from "./runtime/room";
 import { word } from "./runtime/strings";
 import { formatNumber } from "./runtime/format";
 import { rowColorIn } from "./runtime/fills";
@@ -21,6 +22,8 @@ import { Cut, MAX_ROWS, cut, nothing, unread } from "./runtime/cuts";
 
 /** Most bars drawn (steps, subtotals and the total); the steps past them are one step, Other. */
 export const MAX_STEPS = 200;
+/** The least width of a bar's place: past those it leaves room for, the steps are one, Other. */
+const LEAST = 2.5;
 /** Most measures in the value role. */
 export const MAX_MEASURES = 8;
 /** Values beyond this size are not read (they would make the scale meaningless). */
@@ -47,7 +50,7 @@ interface Item {
     index: number;
     /** The highlighted part of a step's change (null: none). */
     hl: number | null;
-    /** The step that adds up those past MAX_STEPS. */
+    /** The step that adds up those past the last place. */
     other?: boolean;
 }
 
@@ -152,7 +155,7 @@ function grouped(items: Item[], most: number, lang: string): number {
 }
 
 /** The steps, subtotals and total of the input. Without every row (the input's `unread`) there is no total: it would be the total of a part. */
-function itemsOf(input: any, o: any, lang: string, cuts: Cut[]): Item[] {
+function itemsOf(input: any, o: any, lang: string, most: number, cuts: Cut[]): Item[] {
     const rows = rowsOf(input, MAX_ROWS);
     let nm = 0;
     for (const r of rows) {
@@ -250,7 +253,7 @@ function itemsOf(input: any, o: any, lang: string, cuts: Cut[]): Item[] {
     if (total && items[items.length - 1].kind === "sub") {
         items.pop();
     }
-    cut(cuts, "Steps grouped as Other: {0}", grouped(items, total ? MAX_STEPS - 1 : MAX_STEPS, lang));
+    cut(cuts, "Steps grouped as Other: {0}", grouped(items, total ? most - 1 : most, lang));
     cut(cuts, "Values too large to draw: {0}", large);
     if (total) {
         items.push({ kind: "total", label: word(lang, "Total"), value: run, start: 0, end: run, row: -1, measure: 0, index: -1, hl: null });
@@ -354,7 +357,10 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     const lang = langOf(input);
     const cuts: Cut[] = [];
     const out: Out = { prims: [], hits: [], cuts };
-    const items = itemsOf(input, o, lang, cuts);
+    // as many bars as the plot has the room to tell apart
+    const horizontal = o.orientation === "horizontal";
+    const most = Math.min(Math.floor(Math.max((horizontal ? h - 48 : w - 60) / LEAST, 8)), MAX_STEPS);
+    const items = itemsOf(input, o, lang, most, cuts);
     if (items.length === 0) {
         nothing(cuts, false);
         return out;
@@ -379,13 +385,12 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     // the measures' names
     const txt = textIn(input, "xTitle", k.tick, k.text);
     const tyt = textIn(input, "yTitle", k.tick, k.text);
-    const catTitle = shownOr(txt, false) ? titleText(input ? input.categoryName : undefined) : "";
-    const valTitle = shownOr(tyt, false) ? measureTitle(input) : "";
+    const catTitle = shownOr(txt, false) && titled(h) ? titleText(input ? input.categoryName : undefined) : "";
+    const valTitle = shownOr(tyt, false) && titled(h) ? measureTitle(input) : "";
     const size = tl.set.size;
     const modeSet = o.labelMode === "percent" || o.labelMode === "both" || o.labelMode === "none" ? o.labelMode : "value";
     // the Data labels switch: off draws none, on draws the values when the mode is none
     const mode = !shownOr(tl, modeSet !== "none") ? "none" : modeSet === "none" ? "value" : modeSet;
-    const horizontal = o.orientation === "horizontal";
     // a target stands across the total: neither is drawn of a part of the rows
     hasTarget = hasTarget && unread(input, MAX_ROWS) === null;
     const connectors = optBool(o, "showConnectors", true);
@@ -463,8 +468,10 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         }
         const x0 = PAD + gutter + 6;
         const x1 = w - PAD;
-        const y0 = top + (mode === "none" ? 4 : size + 8);
         const y1 = h - PAD - (showX ? tx.set.size : 0) - 6 - downRow;
+        // in a low place the bars come before their labels
+        const room = mode !== "none" && y1 - top - size - 8 >= 24;
+        const y0 = top + (room ? size + 8 : 4);
         const pw = x1 - x0;
         const ph = y1 - y0;
         if (!(pw >= 20 && ph >= 20)) {
@@ -473,10 +480,11 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         downText(x0, x1);
         const yOf = (v: number) => y1 - ((v - dom.lo) / span) * ph;
         plotBack(p, o, x0, y0, pw, ph);
+        const every = everyTick(dom, ph, ty.set.size);
         for (let i = 0; i < dom.ticks.length; i++) {
             const y = yOf(dom.ticks[i]);
             gridLine(p, o, k, x0, y, x1, y);
-            if (showY) {
+            if (showY && i % every === 0) {
                 p.push(dressed(text(x0 - 4, y, ticks[i], ty.set.size, k.text, "end"), ty));
             }
         }
@@ -490,6 +498,9 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
                 labels[i] = it.kind === "step" ? signed(it.value, short) : short;
             }
         }
+        const nameAt = bandNames(items.map((it) => it.label), tx.set.size, slot, w);
+        // the places of the labels drawn: one that would lie over another is left out
+        const placed: number[][] = [];
         for (let i = 0; i < n; i++) {
             const it = items[i];
             const cx = x0 + slot * (i + 0.5);
@@ -514,16 +525,23 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
                 p.push(line(cx + bw / 2, ly, cx + slot - bw / 2, ly, connector, 1));
             }
             const s = labels[i];
-            if (s !== "" && lw(s) <= slot) {
-                const at = it.value >= 0 ? valueLabel(p, k, cx, y, s, "n", 7, size) : valueLabel(p, k, cx, y + bh, s, "s", 7, size);
+            const half = lw(s) / 2;
+            // a fall's label is under its bar, over it when it would reach the names
+            const up = it.value >= 0 || y + bh + 7 + size / 2 > y1 + 4;
+            const ly = up ? y - 7 : y + bh + 7;
+            const place = [cx - half - 1, ly - size / 2, cx + half + 1, ly + size / 2];
+            const clear = place[0] >= -1 && place[2] <= w + 1 && !placed.some((b) => meets(b, place));
+            if (room && s !== "" && lw(s) <= slot + 6 && clear) {
+                placed.push(place);
+                const at = up ? valueLabel(p, k, cx, y, s, "n", 7, size) : valueLabel(p, k, cx, y + bh, s, "s", 7, size);
                 p[at] = dressed(p[at], tl);
                 if (back !== null) {
                     backLabel(p, at, back);
                 }
             }
-            const name = showX ? fit(it.label, tx.set.size, slot - 2) : "";
-            if (name !== "") {
-                p.push(dressed(text(cx, y1 + 4 + tx.set.size / 2, name, tx.set.size, k.text, "middle"), tx));
+            const name = nameAt(i, cx, it.label);
+            if (showX && name !== null) {
+                p.push(dressed(text(name.x, y1 + 4 + tx.set.size / 2, name.s, tx.set.size, k.text, "middle"), tx));
             }
             if (hasTarget && i === n - 1) {
                 const ty = yOf(target);
@@ -558,12 +576,14 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     downText(x0, x1);
     const xOf = (v: number) => x0 + ((v - dom.lo) / span) * pw;
     plotBack(p, o, x0, y0, pw, ph);
+    const widest = ticks.reduce((a, s) => Math.max(a, est(s, ty.set.size)), 0);
+    const apart = every(ticks.length, (dom.step / span) * pw, widest + 6);
     for (let i = 0; i < dom.ticks.length; i++) {
         const x = xOf(dom.ticks[i]);
         gridLine(p, o, k, x, y0, x, y1);
         const t = ticks[i];
         const half = est(t, ty.set.size) / 2;
-        if (showY) {
+        if (showY && i % apart === 0) {
             p.push(dressed(text(Math.min(Math.max(x, half), w - half), y1 + 4 + ty.set.size / 2, t, ty.set.size, k.text, "middle"), ty));
         }
     }

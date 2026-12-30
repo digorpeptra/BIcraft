@@ -169,8 +169,8 @@ mod tests {
         assert!(after.aggregation_builds_done > before.aggregation_builds_done);
         assert!(after.aggregation_builds_stopped > before.aggregation_builds_stopped);
         // a length change moves the spill bytes by the difference (other tests may spill too)
-        spill_bytes_changed(0, 1 << 40);
-        assert!(SPILL_BYTES.load(Ordering::Relaxed) >= 1 << 40);
-        spill_bytes_changed(1 << 40, 0);
+        spill_bytes_changed(0, 1 << 30);
+        assert!(SPILL_BYTES.load(Ordering::Relaxed) >= 1 << 30);
+        spill_bytes_changed(1 << 30, 0);
     }
 }

@@ -237,9 +237,11 @@ pub(super) struct Metrics {
     pub(super) waiting: AtomicUsize,
     /// The viewer's reads, and readers' calls, waiting for their session.
     pub(super) readers_waiting: AtomicUsize,
-    pub(super) running: AtomicUsize,
+    running: AtomicUsize,
     /// Read-only calls (and viewer reads) running side by side on a shared session.
-    pub(super) reads: AtomicUsize,
+    reads: AtomicUsize,
+    /// How many of both have begun ([`super::rest`]).
+    pub(super) begun: AtomicU64,
     /// Time a call that may change the session waited for its exclusive lock (`rwgate.rs`).
     pub(super) write_wait: Histogram,
     /// Calls refused because their `expected_revision` did not match.
@@ -273,6 +275,23 @@ pub(super) struct Metrics {
 }
 
 impl Metrics {
+    /// Counts a tool call as running until dropped.
+    pub(super) fn calling(&self) -> super::ops::Active<'_> {
+        self.begun.fetch_add(1, Ordering::Relaxed);
+        super::ops::Active::enter(&self.running)
+    }
+
+    /// Counts a read of a shared session as running until dropped.
+    pub(super) fn reading(&self) -> super::ops::Active<'_> {
+        self.begun.fetch_add(1, Ordering::Relaxed);
+        super::ops::Active::enter(&self.reads)
+    }
+
+    /// Whether a call or a read runs now.
+    pub(super) fn at_work(&self) -> bool {
+        self.running.load(Ordering::SeqCst) > 0 || self.reads.load(Ordering::SeqCst) > 0
+    }
+
     pub(super) fn new(workspace_label: bool) -> Self {
         let labels = tools::command_labels();
         let index: HashMap<&'static str, usize> = labels.iter().enumerate().map(|(i, l)| (*l, i)).collect();
@@ -297,6 +316,7 @@ impl Metrics {
             readers_waiting: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
+            begun: AtomicU64::new(0),
             write_wait: Histogram::default(),
             conflicts: AtomicU64::new(0),
             busy: AtomicU64::new(0),

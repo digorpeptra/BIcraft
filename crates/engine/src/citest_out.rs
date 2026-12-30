@@ -178,7 +178,13 @@ pub(crate) fn text(run: &Run) -> String {
     out
 }
 
-/// XML text and attribute escaping; characters XML 1.0 cannot hold are dropped.
+/// [`xml`] of an attribute's value, whose ends of line and tabs a reader would take for spaces
+/// (XML 1.0 §3.3.3).
+fn xml_attr(s: &str) -> String {
+    xml(s).replace('\t', "&#9;").replace('\n', "&#10;")
+}
+
+/// XML text escaping; characters XML 1.0 cannot hold are dropped.
 fn xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -188,7 +194,9 @@ fn xml(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            '\t' | '\n' | '\r' => out.push(c),
+            '\t' | '\n' => out.push(c),
+            // as it is, it would be read as a line feed (XML 1.0 §2.11)
+            '\r' => out.push_str("&#13;"),
             c if (c as u32) < 0x20 || c == '\u{fffe}' || c == '\u{ffff}' => {}
             c => out.push(c),
         }
@@ -226,7 +234,7 @@ pub(crate) fn junit(run: &Run) -> String {
     let _ = writeln!(
         out,
         "<testsuites name=\"{}\" tests=\"{}\" failures=\"{}\" errors=\"{}\" skipped=\"{}\" time=\"{}\">",
-        xml(run.spec_name.as_deref().unwrap_or("bicraft test")),
+        xml_attr(run.spec_name.as_deref().unwrap_or("bicraft test")),
         all.len(),
         count(&all, &fails),
         count(&all, &errors),
@@ -249,12 +257,12 @@ pub(crate) fn junit(run: &Run) -> String {
             let _ = write!(
                 out,
                 "    <testcase name=\"{}\" classname=\"bicraft.{suite}\" time=\"{}\"",
-                xml(&format!("{}: {}", c.id, c.name)),
+                xml_attr(&format!("{}: {}", c.id, c.name)),
                 seconds(c.elapsed_ms)
             );
             let body = match c.status {
                 Status::Passed => None,
-                Status::Skipped => Some(format!("      <skipped message=\"{}\"/>\n", xml(&c.message))),
+                Status::Skipped => Some(format!("      <skipped message=\"{}\"/>\n", xml_attr(&c.message))),
                 _ if !c.gates(run.fail_on) => Some(format!(
                     "      <system-out>{}</system-out>\n",
                     xml(&format!(
@@ -272,7 +280,7 @@ pub(crate) fn junit(run: &Run) -> String {
                     };
                     Some(format!(
                         "      <{tag} message=\"{}\" type=\"{}\">{}</{tag}>\n",
-                        xml(&c.message),
+                        xml_attr(&c.message),
                         c.level.name(),
                         xml(&finding_lines(c))
                     ))

@@ -1,5 +1,5 @@
 //! Fuzz smoke test: mutated Databricks Statement Execution API answers (the statement's answer
-//! with its manifest and first chunk, further chunks, external links' result files) must give
+//! with its manifest and first chunk, further chunks, external links' result files, JSON and Arrow) must give
 //! `Err` or rows, never a panic, a hang or an unbounded allocation. Mirrors the
 //! `databricks_answers` cargo-fuzz target (docs/fuzzing.md).
 
@@ -18,8 +18,22 @@ const LINKS: &[u8] = br#"{"chunk_index":1,"external_links":[{"chunk_index":1,"ro
 const FILE: &[u8] = br#"[["\u00e9","FALSE","0","0","0","0","NaN","1e308","0.1","0001-01-01","9999-12-31 23:59:59.9999999Z","","x","{}"]]"#;
 const LAST: &[u8] = br#"{"chunk_index":2,"data_array":[["","false","1","2","3","-4","inf","5","+6","1970-01-01","1969-12-31T23:59-14:00","QQ",null,"[1,2]"]]}"#;
 
+/// The same reader over Arrow files: two chunks, each a file of the types it maps.
+fn arrow_seed() -> Vec<u8> {
+    let types: serde_json::Value = serde_json::from_slice(include_bytes!("../testdata/types.json")).unwrap();
+    let answer = serde_json::json!({
+        "status": {"state": "SUCCEEDED"},
+        "manifest": {"format": "ARROW_STREAM", "schema": types["manifest"]["schema"], "total_chunk_count": 2, "total_row_count": 10},
+        "result": {"external_links": [{"chunk_index": 0, "next_chunk_index": 1}]},
+    });
+    let file = include_bytes!("../testdata/types.arrow");
+    let next = br#"{"external_links":[{"chunk_index":1}]}"#;
+    smoke::frame(&[answer.to_string().as_bytes(), file, next, file])
+}
+
 fn seeds() -> Vec<Vec<u8>> {
     vec![
+        arrow_seed(),
         smoke::frame(&[ANSWER, LINKS, FILE, LAST]),
         smoke::frame(&[
             br#"{"statement_id":"x","status":{"state":"SUCCEEDED"},"manifest":{"truncated":true}}"#,
@@ -42,10 +56,50 @@ fn seeds() -> Vec<Vec<u8>> {
     ]
 }
 
+/// An amount has 38 digits at most: a file whose decimals have thousands after the point is not read, or each of its
+/// rows of four bytes would be written as a text of ten thousand.
+#[test]
+fn decimals_of_too_many_places_are_not_read() {
+    use bicraft_data::arrow::{ArrowType, Batch, Cell, Field, write_stream};
+    let rows = |places: u32| {
+        let ty = ArrowType::Decimal {
+            precision: 38,
+            scale: places as i32,
+            bits: 128,
+        };
+        let amount = Cell::Decimal {
+            unscaled: -125,
+            scale: places,
+        };
+        let batch = Batch {
+            fields: vec![Field { name: "m".into(), ty }],
+            columns: vec![vec![amount, Cell::Null]],
+        };
+        let answer = serde_json::json!({
+            "status": {"state": "SUCCEEDED"},
+            "manifest": {
+                "format": "ARROW_STREAM",
+                "schema": {"columns": [{"name": "m", "type_name": "DECIMAL", "type_text": "decimal(38,38)"}]},
+                "total_chunk_count": 1,
+                "total_row_count": 2,
+            },
+            "result": {"external_links": [{"chunk_index": 0}]},
+        });
+        let file = write_stream(&batch).unwrap();
+        bicraft_databricks::read_answer(&[answer.to_string().as_bytes(), &file], 10).map(|r| r.rows.len())
+    };
+    assert_eq!(rows(38).unwrap(), 2);
+    for places in [39, 10_000, i32::MAX as u32] {
+        assert!(rows(places).is_err(), "{places}");
+    }
+}
+
 #[test]
 fn databricks_answers() {
     let seeds = seeds();
     let rows = bicraft_databricks::read_answer(&smoke::frames(&seeds[0], 4), 10_000).unwrap();
+    assert_eq!((rows.columns.len(), rows.rows.len()), (17, 10));
+    let rows = bicraft_databricks::read_answer(&smoke::frames(&seeds[1], 4), 10_000).unwrap();
     assert_eq!(rows.columns.len(), 14);
     assert_eq!(rows.rows.len(), 4);
     let dict: &[&[u8]] = &[
@@ -56,6 +110,9 @@ fn databricks_answers() {
         b"\"external_links\":[{}]",
         b"\"data_array\":[[",
         b"\"truncated\":true",
+        b"\"format\":\"ARROW_STREAM\"",
+        b"\"total_chunk_count\":",
+        b"\xff\xff\xff\xff",
         b"\"position\":-1",
         b"\"9999-12-31T23:59:59-23:59\"",
         b"\"0000-00-00\"",

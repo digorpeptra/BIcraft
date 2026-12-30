@@ -344,7 +344,8 @@ fn display(v: &Value, fmt: Option<&str>, loc: &bicraft_locale::Locale) -> String
         Value::Bool(b) => vb::format(vb::Value::Bool(*b), f, loc).unwrap_or_else(|| b.to_string()),
         Value::Number(n) => {
             let x = n.as_f64().unwrap_or(0.0);
-            vb::format(vb::Value::Number(x), f, loc)
+            // (commas after the decimals scale it too, as in every value the page draws)
+            vb::format(vb::Value::Number(x), &bicraft_render::scale_commas(f), loc)
                 .unwrap_or_else(|| bicraft_locale::number::general(x, '.'))
         }
         Value::String(s) if !f.is_empty() && vb::is_date_format(f) => {
@@ -375,6 +376,10 @@ pub(crate) fn apply(
     if data.is_none() {
         // left to a later snapshot (`watch::data_pending`)
         o.insert("bound_pending".into(), json!(true));
+    }
+    if data.is_some_and(|d| d.get("kept").is_some()) {
+        // from an earlier session, until this one evaluates them
+        o.insert("bound_kept".into(), json!(true));
     }
     let row = data
         .filter(|d| d.get("status").and_then(Value::as_str) == Some("ok"))

@@ -52,6 +52,10 @@ result on screen. Scenarios:
 | Sort by text | `visual.set_sort` of the large table by a text column to the sorted rows drawn | 10 s / 60 s |
 | 20 visuals | click on the page to its 20 visuals drawn; then `report.export_pdf` of that page | 10 s / 60 s |
 
+`day_speed_ui_tests.rs` (since 2026-12-29) times what these leave out: each built-in template opened, a report of twenty visuals opened,
+its pages turned, a visual dragged and the move undone, a table of every row turned by the wheel, the searches of the fields and of the commands; it
+counts the pages rendered for each.
+
 The last four lines run on a second report over the same data (`speed_scroll.rs`: a column of one
 value per row, one large visual a page, then the page of 20), so the first report, and the
 measures made on it, stay as they were.
@@ -74,7 +78,7 @@ table of every measure.
 Run it before each release, on an idle machine ([releasing.md](releasing.md)):
 
 ```text
-cargo xtask ui-speed --base REV [--runs 3]
+cargo xtask ui-speed --base REV [--runs 3] [--same-suite]
 cargo xtask ui-speed --clean
 ```
 
@@ -83,7 +87,8 @@ It builds the suite in release for `REV` and for the working tree, each in its o
 turns, and prints for each measure the median and range on both sides and the ratio of the
 medians. A measure is marked `SLOWER` or `faster` only when the two ranges do not overlap and the
 medians are more than 10 % apart; with one run nothing is marked. A measure `REV` lacks is `new`,
-one only it has is `gone`. The table and every run's output are kept in
+one only it has is `gone`. With `--same-suite`, `REV`'s window is driven by the working tree's tests, so gestures it had
+no test for are compared too; it holds as long as those tests build there. The table and every run's output are kept in
 `<target>/ui-speed/runs`. A comparison is meaningful for the measures the two suites make the same
 way. With some 200 measures, a few marks can come from chance alone: confirm one with `--runs 5`.
 
@@ -643,6 +648,57 @@ six files open, the process woke 109 times a second, and 75 since they are looke
 The browser app has the same day in a real browser (`browser_control/day.rs`, [ci.md](ci.md#the-browser-tests)): in Chromium,
 over six rounds, the module's memory stayed at 20 to 21 MiB and the scripts' at 4 to 5, with one event stream open.
 
+## Measured on 2026-12-29: the window of 0.16.0 beside that of 0.15.2 (Linux)
+
+**Measured**, BIcraft's own numbers, on a Linux container of 4 cores and 15 GB: 0.15.2 (`af10cd9cb`) and the tree of branch
+`claude/window-as-quick-016`, release builds, the same test files in both, seven runs of each in strict turns, nothing else running.
+Milliseconds: the median, the range in brackets. The searches and the templates were timed in seven earlier turns of the same day, before
+the change below, which they do not use.
+
+| What you wait for | 0.15.2 | 0.16.0 | |
+|---|---:|---:|---|
+| Report of 20 visuals: opened to drawn | 459 (422–560) | 458 (419–474) | level |
+| Its page turned, first time | 54 (53–58) | 56 (53–59) | level |
+| Its page turned, again | 56 (54–59) | 56 (53–67) | level |
+| A visual of it dragged: a frame | 1.56 (1.53–1.58) | 1.59 (1.54–1.84) | level |
+| The same, released to drawn | 55 (54–57) | 55 (53–61) | level |
+| The move undone | 55 (54–57) | 57 (54–61) | level |
+| Table of 100,000 rows, a notch of the wheel: a frame | 1.20 (1.12–1.24) | 1.14 (1.10–1.22) | level |
+| Search of the fields (1,800), a letter: a frame | 5.8 (5.0–6.4) | 5.7 (5.3–6.4) | level |
+| Search of the commands, a letter: a frame | 5.8 (4.9–8.0) | 5.4 (5.2–6.1) | level |
+| The 14 templates, each to its first page | 180–604 | 184–607 | level |
+| Model view of 300 tables, panned: a frame | 7.0 (6.5–7.2) | 7.3 (6.3–7.4) | level |
+| Data view of 1,000,000 rows, to its first rows | 235 (214–253) | 104 (101–144) | faster |
+| Table of 1,000,000 rows, the thumb dragged far | 378 (355–397) | 179 (169–210) | faster |
+| The same sorted by a text | 414 (378–534) | 212 (198–226) | faster |
+| Line over 1,000,000 rows | 345 (331–389) | 361 (317–405) | level, 982 (921–1,145) before the change |
+| Page turned just after opening 1,000,000 rows, the slowest of three | 59 (50–66) | 63 (60–80) | see below |
+| The slowest frame meanwhile | 2.6 (2.3–3.8) | 6.4 (2.8–10.2) | see below |
+
+Every other measure of the suites is level, at 100,000 and at 1,000,000 rows: typing in the formula bar, dragging a field, the Format pane,
+the Power Query editor, scrolling a matrix, a chart and a slicer, the export to PDF. The pages rendered for a gesture are as many in both
+versions: 2 to open, 5 for four pages turned and 8 for the same again,
+1 for a move and 1 for its undoing.
+
+**The browser app**, a built-in template in Chromium 1600 x 960, WebGL in software, a fresh context each time, 12 openings of 0.15.2 and 9 of 0.16.0
+in turns (the server a development build): first drawing 398 ms (339–436) and 392 (370–470), the page settled at 2.88 s (2.66–3.09) and 2.90
+(2.74–3.05). Its module, without `wasm-opt`: 22.68 MB (7.85 in gzip) and 22.86 (7.91).
+
+**What was slower, and why.** The points of a line over a continuous axis were chosen from the store's codes, which the plan by blocks no
+longer does: every row was numbered through a table of its values, then read again for each number of bins tried. Two lots corrected it on the
+same day. The figures above are those of the branch measured; the tree of 0.16.0 has the correction of
+[G1090](history/gaps-done.md#g1090-a-line-over-a-million-rows-was-three-times-slower-in-the-tree-of-0160-2026-12-29-closed-2026-12-29), with its own figures.
+
+**What stays.** After a report is opened the engine makes, in the first quiet moment, what it knows of each column (its sum, its median, G952).
+A page turned right then shares the processor with it: one frame of about 6 ms at a million rows, within the 16.7 of a screen. With one, two
+or four threads it is the same, and without that work (`BICRAFT_FACTS=0`) it is 2.4.
+
+**Memory.** Its own (`RssAnon`), the file of a million rows: 62 MiB once opened (78 in 0.15.2), 140 after the views (114), the rows' codes
+being kept for the Data view, and 595 after the large visuals (539). Clicks, drags, keys and wheel drawn at random, over 20,000 rows: ten minutes on one
+seed, twenty on two others, the suites' checks of accessibility set aside. It goes up and comes back, up to 832 MiB (855 in 0.15.2);
+the medians of twenty minutes are of one size. On one seed of the three it rises for a quarter of an hour in both versions; on another it
+is level. Threads (8 or 9) and open files (3) do not move.
+
 ## Where the time of a frame goes
 
 `crates/ui/src/tests/frame_cost_tests.rs` (since 2026-12-24) times the two parts of a frame, the pass and the tessellation,
@@ -664,8 +720,133 @@ cargo test --release -p bicraft-ui --lib frames_of_six -- --nocapture --test-thr
 The page in Arabic is drawn with the bundled fonts, which lack its letters: they are laid out as boxes, so the cost of
 shaping real Arabic letters is not in the figures.
 
+## The window by gesture: 0.15.2 and 0.16.0 (2026-12-29)
+
+**Measured** on Linux (4 cores, 16 GB, no graphics card), release builds, nothing else running, 0.15.2 (`af10cd9cb`) and the tree of 0.16.0
+with the correction below by turns, five runs each: `cargo xtask ui-speed --base af10cd9cb --runs 5 --same-suite`. Medians in
+milliseconds, the range in brackets. BIcraft's own numbers only. The gestures are `crates/ui/src/tests/gesture_speed.rs`: a frame is
+the pass and the tessellation, without a graphics card; the times go from the gesture to its result drawn.
+
+| | 0.15.2 | 0.16.0 |
+|---|---:|---:|
+| The start screen, its first frame | 11.5 (11.2–11.8) | 11.3 (11.0–11.6) |
+| A report opened, its page of 5 visuals | 137 (135–141) | 136 (135–141) |
+| To a page of 5 visuals | 32.8 (31.8–35.0) | 35.4 (33.5–35.7) |
+| To a page of 30 visuals | 45.5 (45.0–48.9) | 46.7 (45.9–47.7) |
+| To a page of 100 visuals | 64.6 (63.4–66.8) | 64.6 (63.1–65.4) |
+| The pointer over 100 visuals, a frame | 1.1 (1.1–1.1) | 1.2 (1.2–1.2) |
+| The Format pane opened | 3.8 (3.8–3.9) | 4.0 (4.0–4.5) |
+| The dark theme | 5.3 (5.2–5.5) | 5.6 (5.3–5.9) |
+| The interface in French | 3.3 (3.2–3.4) | 3.5 (3.4–3.5) |
+| The interface in German | 4.3 (4.3–4.5) | 4.6 (4.4–4.7) |
+| A table of 100,000 rows under the wheel, a frame | 0.6 (0.6–0.6) | 0.6 (0.6–0.6) |
+| Its slowest frame | 1.6 (1.5–1.8) | 1.9 (1.6–2.0) |
+| A turn of the wheel, to the rows drawn | 30.5 (30.2–32.1) | 33.2 (32.3–34.6) |
+| A matrix of 100,000 rows under the wheel, a frame | 0.6 (0.6–0.6) | 0.6 (0.6–0.8) |
+| A turn of the wheel, to the rows drawn | 28.5 (26.6–30.1) | 27.3 (26.7–28.2) |
+| The pointer over a line of 100,000 points, a frame | 1.1 (1.1–1.1) | 1.1 (1.1–1.1) |
+| To a slicer of 50,000 members | 16.5 (16.4–18.1) | 16.6 (16.3–18.1) |
+| A turn of its wheel, to the members drawn | 22.0 (21.9–22.6) | 22.1 (22.0–22.7) |
+| A member picked, to the page drawn | 20.9 (20.5–22.5) | 22.6 (22.3–23.4) |
+| A formula typed beside 200 tables, a frame | 1.2 (1.2–1.3) | 1.2 (1.2–1.3) |
+| Its slowest frame | 5.4 (5.4–5.5) | 5.5 (5.3–5.6) |
+| The Model view of 200 tables | 11.8 (11.5–16.6) | 11.7 (11.4–11.8) |
+| The same panned, a frame | 2.6 (2.5–2.6) | 2.5 (2.5–2.6) |
+| French: a report opened | 55.2 (52.9–56.7) | 55.0 (54.6–57.2) |
+| French: the pointer over the page, a frame | 0.7 (0.7–0.7) | 0.7 (0.7–0.7) |
+| French: the dark theme | 5.3 (5.2–5.4) | 5.3 (5.1–5.4) |
+| French: the Data view | 4.2 (4.1–4.3) | 4.3 (4.1–4.4) |
+| Arabic: a report opened | 52.0 (50.3–55.2) | 55.1 (50.0–56.1) |
+| Arabic: the pointer over the page, a frame | 0.7 (0.7–0.7) | 0.7 (0.7–0.7) |
+| Arabic: the dark theme | 5.7 (5.6–5.9) | 5.7 (5.7–5.7) |
+| Arabic: the Data view | 5.6 (5.4–5.7) | 5.4 (5.4–5.5) |
+| Japanese: a report opened | 40.5 (39.5–55.1) | 44.0 (39.9–52.4) |
+| Japanese: the pointer over the page, a frame | 0.7 (0.7–0.8) | 0.8 (0.8–0.8) |
+| Japanese: the dark theme | 4.1 (3.9–4.2) | 4.1 (4.0–4.2) |
+| Japanese: the Data view | 4.4 (4.2–4.5) | 4.4 (4.3–4.5) |
+
+The Arabic page is a report written in Arabic, read from the right, under an English interface: there is no Arabic catalogue.
+The letters of Arabic and Japanese come from the system's fonts, as on the desktop.
+
+With 1,000,000 rows (`a_million_row_report_stays_responsive`):
+
+| | 0.15.2 | 0.16.0 |
+|---|---:|---:|
+| **A line over every row, to drawn** | 249 (241–257) | 259 (255–262) |
+| A page tab, the median and | 34.7 (34.4–36.4) | 37.0 (36.2–41.8) |
+| the slowest of three | 36.6 (36.3–38.5) | 52.8 (37.1–59.6) |
+| Data view, to its first rows | 183 (176–186) | 82.4 (80.1–84.7) |
+| A table's thumb dragged far, to the rows drawn | 280 (270–289) | 126 (117–153) |
+| A table sorted by a text, to drawn | 295 (283–318) | 146 (142–149) |
+| Memory at the end (MiB) | 181 (180–478) | 216 (214–602) |
+
+**Combo charts with a legend, donuts and waterfalls** (`combos_donuts_and_waterfalls_are_drawn_and_drawn_again`, 2026-12-30, 100,000 rows, a page of eight; `af10cd9cb` and f3f5de412, three runs each by turns, `--same-suite`):
+
+| | 0.15.2 | 0.16.0 |
+|---|---:|---:|
+| The page opened, to drawn | 59.4 (51.4–65.5) | 125 (115–144) |
+| Opened again | 45.5 (42.8–59.7) | 75.8 (70.2–116) |
+| Its data changed (the middle of three changes) | 63.5 (60.8–84.4) | 153 (136–161) |
+| The pointer over it, a frame | 0.9 (0.9–1.0) | 1.1 (1.0–1.2) |
+
+The difference is the donuts': 0.16.0 draws a slice for each detail (up to 1,000 here), 0.15.2 one for each member of the legend. Pages of one kind of chart, four on each, turned with their data at hand, median of three runs: combos 24 and 27 ms, of 500 products 40 and 41;
+waterfalls 20 and 20, 37 and 37; donuts without details 20 and 21, 83 and 85; **donuts with details 21 and 28, of 500 products 47 and 166**. The window's frames do not wait for it: the page is made on its own thread. The pointer's 0.2 ms are in [G1091](gaps-open.md#g1091-the-window-by-gesture-what-is-left-2026-12-29).
+
+**What was slower, and is not.** A line over 1,000,000 rows took 280 ms (275–347) in 0.15.2 and **769 ms (720–1,047)** in the tree of
+0.16.0, in a first comparison of five runs each; no other gesture passed a tenth and 2 ms a frame, or 50 ms. The plan by blocks chooses the points
+of a continuous axis from the rows it evaluated, held as columns, where the evaluator before it took them from the codes of the column.
+A profile gave 6 % of the time to the DAX and 65 % to that choice. Each step was then measured alone, reading the line's rows
+(`visual.rows`, warm, builds without link-time optimization; 0.15.2: 108 ms):
+
+| | ms |
+|---|---:|
+| Before | 640 |
+| The values of an axis whose rows rise are told apart from the one before, no longer looked up among a million | 330 |
+| A point is read once, not again for each number of bins tried (12 times) | 265 |
+| The place of a value on the axis is taken from the value, no longer from what is written of it | 220 |
+| It is taken as the value is numbered, and places that rise already are not sorted | 150 |
+
+The answer is the same as those of 0.15.2 and of 0.16.0 before, and the page drawn the same to the pixel. The tests count work: values looked up
+(`the_values_of_a_sorted_continuous_axis_are_not_looked_up`), points read (`a_point_is_read_once_however_many_bins_are_tried`).
+
+**The desktop app itself**, under Xvfb with OpenGL in software, a page of 8 visuals over 1,000,000 rows, 4 starts of 0.15.2 and 5 of 0.16.0: the page with
+its data 124 ms (121–130) and 121 ms (119–139) after the start; left alone for five seconds, no frame and at most 10 ms of processor in both; 230 and 239 MiB.
+In the window's tests too, no gesture leaves a frame asked for without a reason.
+
+### The browser app by gesture
+
+The same machine and the same turns, headless Chromium drawn on the processor, through the control channel
+(`the_page_by_gesture`, [ci.md](ci.md#the-browser-tests)), on 0.16.0 before the correction above. The times go from the request to the page at rest, the
+channel's own time included.
+
+| | 0.15.2 | 0.16.0 |
+|---|---:|---:|
+| Start: the browser opened to an answer | 581 (539–620) | 601 (589–688) |
+| Start: the page at rest | 772 (734–841) | 803 (784–842) |
+| A report opened, its page of 5 visuals | 1785 (1681–1983) | 1802 (1755–1950) |
+| 30 visuals: the first time | 287 (285–345) | 311 (295–329) |
+| 100 visuals: the first time | 379 (327–451) | 352 (330–418) |
+| Rows: the first time | 252 (207–279) | 279 (260–313) |
+| 5 visuals: again | 241 (221–257) | 242 (237–351) |
+| 30 visuals: again | 286 (262–308) | 286 (266–333) |
+| 100 visuals: again | 313 (301–329) | 331 (305–365) |
+| Rows: again | 266 (243–304) | 274 (259–336) |
+| The Data view | 95.8 (89.8–102) | 100.0 (93.5–110) |
+| The Model view | 105 (90.2–111) | 105 (94.6–107) |
+| The dark theme | 106 (95.9–111) | 115 (104–121) |
+| A table of 100,000 rows: a frame of the wheel | 32.4 (30.4–32.8) | 33.0 (31.2–34.1) |
+| 30 visuals: a frame of the pointer | 4.0 (3.7–4.7) | 4.3 (3.5–4.6) |
+| 100 visuals: a frame of the pointer | 4.4 (4.1–5.2) | 4.5 (4.2–4.8) |
+| The module's memory (MiB) | 44.1 (42.4–45.0) | 42.4 (41.6–43.8) |
+| The scripts' memory (MiB) | 6.4 (4.6–16.8) | 6.4 (2.8–15.4) |
+
+- **Its size:** 7.49 MB in gzip in 0.15.2 and 7.55 MB in 0.16.0, for a budget of 8.
+- **An hour of these gestures**, once each, the two side by side: the module held 53.6 and 53.1 MiB after 30 minutes and as much after 60; the scripts 4 to 7.
+  When they stop the page draws nothing.
+- A frame of the wheel over the table takes 33 ms of the page's thread in both versions
+  ([G1091](gaps-open.md#g1091-the-window-by-gesture-what-is-left-2026-12-29)).
+
 ## Not covered
 
-See [gaps.md](gaps.md) G70: the GPU and the OS event loop (kittest has neither), the browser
-shell (wasm32), the row-by-row fallback's groups without a memory limit and View as's
+See [gaps.md](gaps.md) G70: the GPU and the OS event loop (kittest has neither), the row-by-row fallback's groups without a memory limit and View as's
 2,000,000-row cap.

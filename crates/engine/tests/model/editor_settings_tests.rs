@@ -384,3 +384,64 @@ fn parallel_loading_one_turns_parallel_query_loading_off_as_desktop_writes() {
     run(&mut again, "file.open", json!({"path": path.to_string_lossy()}));
     assert_eq!(again.snapshot()["model"]["parallel_loading"], 4);
 }
+
+/// A project's options go into the PBIX and the PBIT it is saved as, beside what the part must hold for Desktop
+/// to open the file, and stay there after an undo past the conversion.
+#[test]
+fn a_project_saved_as_a_pbix_keeps_its_load_options() {
+    let dir = TempDir::new("editor-settings-convert");
+    let (mut s, path) = shop(&dir);
+    run(
+        &mut s,
+        "model.set",
+        json!({"autodetect_relationships": false, "relationship_refresh": true, "relationship_import": false}),
+    );
+    run(&mut s, "file.save", json!({}));
+    for name in ["Shop.pbit", "Shop.pbix"] {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": path.to_string_lossy()}));
+        let out = dir.path().join(name);
+        run(&mut s, "file.save_as", json!({"path": out.to_string_lossy()}));
+        let check = |part: &Value| {
+            assert_eq!(
+                part["ReportSettings"]["IsRelationshipAutodetectionEnabled"], false,
+                "{part}"
+            );
+            assert_eq!(
+                part["QueriesSettings"]["RelationshipRefreshEnabled"], true,
+                "{part}"
+            );
+            assert_eq!(
+                part["QueriesSettings"]["RelationshipImportEnabled"], false,
+                "{part}"
+            );
+            assert!(part["QueriesSettings"]["Version"].is_string(), "{part}");
+        };
+        check(&settings_part(&out));
+        assert_eq!(option(&s, "autodetect_relationships"), json!(false));
+        // the next save of the PBIX keeps them, and changes one alone
+        if name == "Shop.pbix" {
+            run(&mut s, "model.set", json!({"relationship_import": true}));
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "file.save", json!({}));
+            check(&settings_part(&out));
+        }
+    }
+}
+
+/// A `model.bim` has no place for the options: the save says that those set are lost.
+#[test]
+fn a_model_bim_says_that_it_holds_no_load_options() {
+    let dir = TempDir::new("editor-settings-bim");
+    let (mut s, _) = shop(&dir);
+    let out = dir.path().join("plain.bim");
+    let said = |r: &Value| r["warnings"].to_string().contains("data-load options");
+    let r = run(&mut s, "file.save_as", json!({"path": out.to_string_lossy()}));
+    assert!(!said(&r), "{r}");
+    run(&mut s, "model.set", json!({"relationship_refresh": true}));
+    let r = run(&mut s, "file.save", json!({}));
+    assert!(said(&r), "{r}");
+    let out = dir.path().join("other.bim");
+    let r = run(&mut s, "file.save_as", json!({"path": out.to_string_lossy()}));
+    assert!(said(&r), "{r}");
+}

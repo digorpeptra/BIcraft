@@ -98,6 +98,30 @@ pub fn xpress9_datamodel(data: &[u8]) {
     if let Ok(out) = bicraft_xpress9::decompress_datamodel(data, MAX_DATAMODEL) {
         assert!(out.len() <= MAX_DATAMODEL);
     }
+    // read by ranges, as a file is opened
+    if let Ok(ranged) = bicraft_xpress9::RangedDataModel::new(data)
+        && ranged.len() <= MAX_DATAMODEL
+        && let Ok(all) = ranged.read(0..ranged.len())
+    {
+        let whole = bicraft_xpress9::decompress_datamodel(data, MAX_DATAMODEL);
+        assert!(whole == Ok(all), "a range is not the bytes decoded whole");
+    }
+}
+
+#[path = "../../testsupport/xpress9_blocks.rs"]
+pub mod blocks;
+
+/// A `DataModel` part whose blocks have headers that pass their CRC-32, whatever they say.
+pub fn xpress9_blocks(data: &[u8]) {
+    blocks::exercise(data);
+}
+
+#[path = "../../testsupport/waiting_columns.rs"]
+pub mod waiting;
+
+/// Chunks of rows of a column an import keeps to be numbered later.
+pub fn waiting_columns(data: &[u8]) {
+    waiting::exercise(data);
 }
 
 /// Plain LZ77 (Excel's xpress8): `bicraft_xpress8::fuzz` (chunked, then a single block).
@@ -1891,6 +1915,29 @@ pub fn model_files(data: &[u8]) {
     ] {
         no_panic(id, s.execute(id, &p));
     }
+}
+
+use bicraft_engine::Session;
+#[path = "../../testsupport/kept_report.rs"]
+mod kept_report;
+
+/// A file BIcraft keeps between sessions (`bicraft_engine::fuzz::kept_files`): the first byte says which.
+pub fn kept_files(data: &[u8]) {
+    thread_local! {
+        static REPORT: Session = kept_report::report();
+    }
+    REPORT.with(|report| bicraft_engine::fuzz::kept_files(data, report));
+}
+
+#[path = "../../testsupport/asked_model.rs"]
+pub mod asked_model;
+
+/// A DAX query asked of a small model (`testsupport/asked_model.rs`).
+pub fn dax_answers(data: &[u8]) {
+    thread_local! {
+        static ASKED: std::cell::RefCell<Session> = std::cell::RefCell::new(asked_model::model());
+    }
+    ASKED.with(|s| asked_model::ask(&mut s.borrow_mut(), data));
 }
 
 pub fn session_texts(data: &[u8]) {

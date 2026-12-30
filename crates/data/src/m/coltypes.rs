@@ -33,7 +33,9 @@ fn type_expr(t: &TypeExpr) -> Declared {
             TypeExpr::Prim(m) => return Some(m.date_kind()),
             TypeExpr::Nullable(x) => t = x,
             TypeExpr::Expr(e) => return type_value(e),
-            TypeExpr::List(_) | TypeExpr::Record(..) | TypeExpr::Table(_) => return Some(None),
+            TypeExpr::List(_) | TypeExpr::Record(..) | TypeExpr::Table(_) | TypeExpr::Function(..) => {
+                return Some(None);
+            }
         }
     }
     None

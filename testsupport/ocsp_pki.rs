@@ -434,7 +434,9 @@ impl Responder {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let (r, h) = (Arc::clone(&r), Arc::clone(&h));
-                std::thread::spawn(move || serve_one(stream, &r, &h));
+                let _ = bicraft_env::threads::let_go(std::thread::Builder::new(), move || {
+                    serve_one(stream, &r, &h)
+                });
             }
         });
         Responder { addr, routes, hits }

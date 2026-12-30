@@ -119,6 +119,7 @@ pub(crate) const NOT_UNDONE: &[(&str, &[&str])] = &[
             "source.sign_in",
             "source.sign_out",
             "source.proxy",
+            "view.kept",
             "source.privacy",
             "view.set_language",
             "view.set_culture",

@@ -69,6 +69,7 @@ const AVERAGES: &str = "DEFINE MEASURE Mark[Average] = DIVIDE(SUMX(Mark, Mark[Po
 
 #[test]
 fn an_average_of_averages_reads_the_facts_a_few_times() {
+    let _evaluator = crate::preview::by_evaluator();
     let dir = TempDir::new("engine-itershared");
     let mut s = school(4_000, &dir);
     for by in ["Pupil[Class]", "Pupil[Class], Mark[Term]"] {
@@ -104,6 +105,7 @@ fn an_average_of_averages_reads_the_facts_a_few_times() {
 /// it.
 #[test]
 fn a_shared_iterator_tells_its_contexts_apart() {
+    let _evaluator = crate::preview::by_evaluator();
     let dir = TempDir::new("engine-itershared");
     let mut s = school(2_000, &dir);
     // few values and products that are not exact: the blocks and the exact sums leave them to this path
@@ -133,6 +135,7 @@ fn a_shared_iterator_tells_its_contexts_apart() {
 /// each value, not for each cell.
 #[test]
 fn a_function_of_one_column_is_evaluated_once_for_each_value() {
+    let _evaluator = crate::preview::by_evaluator();
     let dir = TempDir::new("engine-itershared");
     let digits = "VAR D = VALUES(Digit[Digit]) RETURN COUNTROWS(FILTER(Mark, NOT ISBLANK(Mark[Paid]) && VALUE(LEFT(Mark[Paid] & \"\", 1)) IN D))";
     let lengths = "VAR h = MAX(Digit[Digit]) RETURN SUMX(FILTER(Mark, LEN(Mark[At] & \"\") < h + 4 && Mark[Points] > 3), Mark[Weight])";
@@ -212,6 +215,7 @@ fn a_list_in_a_condition_matches_as_in_does() {
 /// at one by one.
 #[test]
 fn passes_over_the_codes_are_not_counted_as_rows_visited() {
+    let _evaluator = crate::preview::by_evaluator();
     let dir = TempDir::new("engine-itershared");
     let mut s = school(4_000, &dir);
     for (name, m) in [

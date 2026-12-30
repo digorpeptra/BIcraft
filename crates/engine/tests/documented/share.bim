@@ -1,0 +1,321 @@
+{
+ "name": "share",
+ "compatibilityLevel": 1605,
+ "model": {
+  "culture": "en-US",
+  "discourageImplicitMeasures": true,
+  "tables": [
+   {
+    "name": "Sales",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Shop",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Shop]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Day",
+      "dataType": "dateTime",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Day]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Amount",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Amount]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Sales",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Shop\", STRING, \"Day\", DATETIME, \"Amount\", INTEGER, {{\"Paris\", \"2023-06-15\", 10}, {\"Lyon\", \"2023-06-15\", 20}, {\"Paris\", \"2024-06-15\", 30}, {\"Lyon\", \"2024-06-15\", 40}, {\"Berlin\", \"2023-06-15\", 5}, {\"Berlin\", \"2024-06-15\", 50}, {\"Madrid\", \"2024-06-15\", 45}})"
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Total",
+      "expression": "SUM(Sales[Amount])",
+      "formatString": "#,0"
+     },
+     {
+      "name": "Part",
+      "expression": "DIVIDE([Total], CALCULATE([Total], ALLSELECTED()))"
+     }
+    ]
+   },
+   {
+    "name": "Town",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Shop",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Shop]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Land",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Land]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Town",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Shop\", STRING, \"Land\", STRING, {{\"Paris\", \"FR\"}, {\"Lyon\", \"FR\"}, {\"Berlin\", \"DE\"}, {\"Madrid\", \"ES\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Cal",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Day",
+      "dataType": "dateTime",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Day]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Year",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Year]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Cal",
+      "source": {
+       "type": "calculated",
+       "expression": "SELECTCOLUMNS(CALENDAR(DATE(2023, 1, 1), DATE(2024, 12, 31)), \"Day\", [Date], \"Year\", YEAR([Date]))"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Show",
+    "calculationGroup": {
+     "precedence": 10,
+     "calculationItems": [
+      {
+       "name": "value",
+       "ordinal": 0,
+       "expression": "SELECTEDMEASURE()"
+      },
+      {
+       "name": "share",
+       "ordinal": 1,
+       "expression": "DIVIDE(SELECTEDMEASURE(), CALCULATE(SELECTEDMEASURE(), ALLSELECTED()))",
+       "formatStringDefinition": {
+        "expression": "\"0.0%\""
+       }
+      },
+      {
+       "name": "of all",
+       "ordinal": 2,
+       "expression": "DIVIDE(SELECTEDMEASURE(), CALCULATE(SELECTEDMEASURE(), ALL()))"
+      },
+      {
+       "name": "of removed",
+       "ordinal": 3,
+       "expression": "DIVIDE(SELECTEDMEASURE(), CALCULATE(SELECTEDMEASURE(), REMOVEFILTERS()))"
+      },
+      {
+       "name": "of towns",
+       "ordinal": 4,
+       "expression": "DIVIDE(SELECTEDMEASURE(), CALCULATE(SELECTEDMEASURE(), ALLSELECTED(Town)))"
+      },
+      {
+       "name": "of lands",
+       "ordinal": 5,
+       "expression": "DIVIDE(SELECTEDMEASURE(), CALCULATE(SELECTEDMEASURE(), ALLSELECTED(Town[Land])))"
+      },
+      {
+       "name": "in the land",
+       "ordinal": 6,
+       "expression": "DIVIDE(SELECTEDMEASURE(), CALCULATE(SELECTEDMEASURE(), ALLEXCEPT(Town, Town[Land])))"
+      },
+      {
+       "name": "of the group",
+       "ordinal": 7,
+       "expression": "DIVIDE(SELECTEDMEASURE(), CALCULATE(SELECTEDMEASURE(), ALLSELECTED(Show)))"
+      },
+      {
+       "name": "filtered",
+       "ordinal": 8,
+       "expression": "IF(ISFILTERED(Show[Item]), 1, 0) + 10 * CALCULATE(IF(ISFILTERED(Show[Item]), 1, 0), ALLSELECTED()) + 100 * CALCULATE(IF(ISFILTERED(Show[Item]), 1, 0), REMOVEFILTERS())"
+      },
+      {
+       "name": "named",
+       "ordinal": 9,
+       "expression": "SELECTEDVALUE(Show[Item], \"several\") & \", \" & CALCULATE(SELECTEDVALUE(Show[Item], \"several\"), ALLSELECTED())"
+      },
+      {
+       "name": "sized",
+       "ordinal": 10,
+       "expression": "SELECTEDMEASURE()",
+       "formatStringDefinition": {
+        "expression": "IF(CALCULATE(SELECTEDMEASURE(), ALLSELECTED()) > 180, \"0 \\b\\i\\g\", \"0\")"
+       }
+      },
+      {
+       "name": "total",
+       "ordinal": 11,
+       "expression": "CALCULATE(SELECTEDMEASURE(), ALLSELECTED())"
+      },
+      {
+       "name": "round",
+       "ordinal": 12,
+       "expression": "CALCULATE(SELECTEDMEASURE(), Show[Item] = \"total\")"
+      }
+     ]
+    },
+    "columns": [
+     {
+      "name": "Item",
+      "dataType": "string",
+      "sourceColumn": "Name",
+      "sortByColumn": "Ordinal"
+     },
+     {
+      "name": "Ordinal",
+      "dataType": "int64",
+      "isHidden": true,
+      "sourceColumn": "Ordinal"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Show",
+      "source": {
+       "type": "calculationGroup"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Early",
+    "calculationGroup": {
+     "precedence": 5,
+     "calculationItems": [
+      {
+       "name": "before",
+       "ordinal": 0,
+       "expression": "CALCULATE(SELECTEDMEASURE(), SAMEPERIODLASTYEAR(Cal[Day]))"
+      },
+      {
+       "name": "plus",
+       "ordinal": 1,
+       "expression": "SELECTEDMEASURE() + 100"
+      }
+     ]
+    },
+    "columns": [
+     {
+      "name": "Item",
+      "dataType": "string",
+      "sourceColumn": "Name",
+      "sortByColumn": "Ordinal"
+     },
+     {
+      "name": "Ordinal",
+      "dataType": "int64",
+      "isHidden": true,
+      "sourceColumn": "Ordinal"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Early",
+      "source": {
+       "type": "calculationGroup"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Late",
+    "calculationGroup": {
+     "precedence": 20,
+     "calculationItems": [
+      {
+       "name": "before",
+       "ordinal": 0,
+       "expression": "CALCULATE(SELECTEDMEASURE(), SAMEPERIODLASTYEAR(Cal[Day]))"
+      },
+      {
+       "name": "plus",
+       "ordinal": 1,
+       "expression": "SELECTEDMEASURE() + 100"
+      },
+      {
+       "name": "change",
+       "ordinal": 2,
+       "expression": "SELECTEDMEASURE() - CALCULATE(SELECTEDMEASURE(), Late[Item] = \"before\")"
+      }
+     ]
+    },
+    "columns": [
+     {
+      "name": "Item",
+      "dataType": "string",
+      "sourceColumn": "Name",
+      "sortByColumn": "Ordinal"
+     },
+     {
+      "name": "Ordinal",
+      "dataType": "int64",
+      "isHidden": true,
+      "sourceColumn": "Ordinal"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Late",
+      "source": {
+       "type": "calculationGroup"
+      }
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "r1",
+    "fromTable": "Sales",
+    "fromColumn": "Shop",
+    "toTable": "Town",
+    "toColumn": "Shop"
+   },
+   {
+    "name": "r2",
+    "fromTable": "Sales",
+    "fromColumn": "Day",
+    "toTable": "Cal",
+    "toColumn": "Day"
+   }
+  ]
+ }
+}

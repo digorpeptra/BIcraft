@@ -244,8 +244,9 @@ impl<'a> P<'a> {
         };
         Ok(Value::Record(Rc::new(Record {
             names,
-            values,
+            values: values.into(),
             view_error: false,
+            ty: None,
         })))
     }
 

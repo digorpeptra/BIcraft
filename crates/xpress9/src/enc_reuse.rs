@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use crate::datamodel::{
     Appended, BANNER_SIZE, CHUNK_HEADER_SIZE, ChunkInfo, ChunkWork, CompressionMode, DataModelInfo,
-    FramingPlan, Input, Layout, ReadRange, over, renumber_blocks, session_seed,
+    FramingPlan, Input, Layout, PartSink, ReadRange, over, renumber_blocks, session_seed,
 };
 use crate::dec_ranges::{PartReader, PartSource};
 use crate::{BLOCK_HEADER_SIZE, BlockHeader, Error, xpress9_crc32};
@@ -51,6 +51,22 @@ pub fn recompress_datamodel(
     same: &[Range<usize>],
     until: Option<Instant>,
 ) -> Result<(Vec<u8>, (usize, usize)), Error> {
+    let mut out = Vec::new();
+    let copied = recompress_datamodel_to(old, info, new, same, until, &mut out)?;
+    // (what was reserved for the chunks compressed again)
+    out.shrink_to_fit();
+    Ok((out, copied))
+}
+
+/// [`recompress_datamodel`], the part given to `out` as it is made.
+pub fn recompress_datamodel_to(
+    old: &dyn PartSource,
+    info: &DataModelInfo,
+    new: NewBackup<'_>,
+    same: &[Range<usize>],
+    until: Option<Instant>,
+    out: &mut dyn PartSink,
+) -> Result<(usize, usize), Error> {
     if info.layout == Layout::Uncompressed {
         return Err(Error::Framing("the part is not compressed"));
     }
@@ -87,11 +103,14 @@ pub fn recompress_datamodel(
         let bytes = k.map_or_else(|| work.chunk(i).len(), |c| c.compressed_size as usize);
         size = size.saturating_add(bytes).saturating_add(CHUNK_HEADER_SIZE);
     }
-    let mut out = Vec::new();
-    out.try_reserve_exact(size)
-        .map_err(|_| Error::LimitExceeded(size))?;
-    out.extend_from_slice(&plan.banner);
-    let mut to = Appended { out, blocks: 0 };
+    out.reserve(size)?;
+    out.put(&plan.banner)?;
+    let mut blocks = 0;
+    let mut to = Appended {
+        out,
+        blocks: &mut blocks,
+    };
+    let mut held = Vec::new();
     let signature = xpress9_crc32(&seed.to_le_bytes(), 0);
     let reader = old.reader()?;
     let mut at = 0usize;
@@ -102,18 +121,15 @@ pub fn recompress_datamodel(
                 if over(until) {
                     return Err(Error::OutOfTime);
                 }
-                copy_chunk(&*reader, chunk, signature, &mut to)?;
+                copy_chunk(&*reader, chunk, signature, &mut held, &mut to)?;
             }
         } else {
-            to = work.append(at..end, to)?;
+            work.append(at..end, &mut to)?;
         }
         at = end;
         work.done_before(at);
     }
-    // (what was reserved for the chunks compressed again)
-    to.out.shrink_to_fit();
-    let copied = kept.iter().flatten().count();
-    Ok((to.out, (copied, chunks)))
+    Ok((kept.iter().flatten().count(), chunks))
 }
 
 /// The stored chunk to copy for each of the `chunks` of the new part.
@@ -160,18 +176,19 @@ fn kept_chunks<'i>(
     kept
 }
 
-/// Appends a stored chunk, its blocks numbered on in the session of `signature`.
+/// Appends a stored chunk, its blocks numbered on in the session of `signature`; `bytes`: room to read it in.
 fn copy_chunk(
     reader: &dyn PartReader,
     chunk: &ChunkInfo,
     signature: u32,
-    to: &mut Appended,
+    bytes: &mut Vec<u8>,
+    to: &mut Appended<'_>,
 ) -> Result<(), Error> {
     let size = CHUNK_HEADER_SIZE.saturating_add(chunk.compressed_size as usize);
-    let from = to.out.len();
-    to.out.try_reserve(size).map_err(|_| Error::LimitExceeded(size))?;
-    to.out.resize(from.saturating_add(size), 0);
-    let bytes = to.out.get_mut(from..).ok_or(Error::Internal("chunk range"))?;
+    bytes
+        .try_reserve(size.saturating_sub(bytes.len()))
+        .map_err(|_| Error::LimitExceeded(size))?;
+    bytes.resize(size, 0);
     let mut at = chunk.offset;
     for piece in bytes.chunks_mut(PIECE) {
         reader.read(at, piece)?;
@@ -193,5 +210,6 @@ fn copy_chunk(
     if envelope != sizes.concat() || next != payload.len() {
         return Err(changed);
     }
-    renumber_blocks(payload, &mut to.blocks, Some(signature))
+    renumber_blocks(payload, to.blocks, Some(signature))?;
+    to.out.put(bytes)
 }

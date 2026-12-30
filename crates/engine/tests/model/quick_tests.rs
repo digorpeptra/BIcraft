@@ -83,6 +83,16 @@ fn on(s: &mut Session, measure: &str, from: &str, to: &str) -> Value {
     )
 }
 
+/// The value of `measure` in the row of `product` of a visual by product.
+fn of_product(s: &mut Session, measure: &str, product: &str) -> Value {
+    let q = format!("EVALUATE SUMMARIZECOLUMNS(Sales[Product], \"v\", [{measure}])");
+    let rows = run(s, "dax.evaluate", json!({ "query": q }))["results"][0]["rows"].clone();
+    let row = rows
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["Sales[Product]"] == product));
+    row.map(|r| r["[v]"].clone()).unwrap_or_default()
+}
+
 fn close(v: &Value, want: f64) -> bool {
     v.as_f64().is_some_and(|x| (x - want).abs() < 1e-9)
 }
@@ -229,22 +239,16 @@ fn totals_and_arithmetic() {
     );
     assert_eq!(run_total, "Total running total in Product");
     // Ball 5, Bike 150, Car 1000, Doll 18, Kite 42: up to Car, 1155
-    assert!(close(
-        &value(
-            &mut s,
-            &format!("CALCULATE([{run_total}], Sales[Product] = \"Car\")")
-        ),
-        1155.0
-    ));
+    assert!(close(&of_product(&mut s, &run_total, "Car"), 1155.0));
+    // (a product that a CALCULATE sets is not one of a visual's rows: ALLSELECTED leaves it alone, as in Power BI Desktop)
+    let set = format!("CALCULATE([{run_total}], Sales[Product] = \"Car\")");
+    assert!(close(&value(&mut s, &set), 1000.0));
     let down = quick(
         &mut s,
         "running_total",
         json!({"base": "[Total]", "field": "Sales[Product]", "descending": true}),
     );
-    assert!(close(
-        &value(&mut s, &format!("CALCULATE([{down}], Sales[Product] = \"Doll\")")),
-        60.0
-    ));
+    assert!(close(&of_product(&mut s, &down, "Doll"), 60.0));
     let all = quick(
         &mut s,
         "total_for_category_unfiltered",

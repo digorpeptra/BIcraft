@@ -17,6 +17,7 @@ mod corpus;
 mod csv_bench;
 mod deny;
 mod deploy;
+mod desktop_session;
 mod dist;
 mod doc_commands;
 mod docs_check;
@@ -128,7 +129,7 @@ commands:
                   the built-in report templates (crates/templates/templates/; docs/templates.md): import
                   the design batches, render the thumbnails or every English page for the docs
                   gallery, replay and validate every template
-  ui-speed --base REV [--runs 3] [--clean]
+  ui-speed --base REV [--runs 3] [--same-suite] [--clean]
                   the UI speed tests of REV and of the working tree, built in release under
                   <target>/ui-speed and run in turns: medians, ranges and ratios, marked when
                   the ranges part and the medians are 10 % apart (docs/ui-perf.md); --clean
@@ -171,6 +172,9 @@ commands:
                   BIcraft against DuckDB, Polars, DataFusion, pandas and PBIXRay on the engine
                   bench's data: loads, queries, a table read from a .pbix, peak memory (Linux;
                   oracles/open-bench/RESULTS.md)
+  open-bench set --work DIR --set SEED|weather|scenes|flights, open-bench join DIR/sets/...
+                  one set of data whole beside DuckDB, Polars and DataFusion, loading and memory
+                  counted; then one table of the sets of several machines
   concurrency-bench --bin BICRAFT --data FILE.pbix [--base-bin B] [--parallel N] [--rounds R]
                   N identical queries at once on one workspace of `bicraft-cli serve`, reads
                   serialized against side by side, answers compared (docs/benchmarks.md)
@@ -194,6 +198,10 @@ commands:
   geo-bundle SRC.geojson | --basemap DIR | --regions DIR | --places DIR
                   the country outlines of the offline maps, or the 1:50m layers of the open
                   basemap, from Natural Earth (docs/formats/maps.md)
+  desktop-session make|again|check DIR [--bin BICRAFT]
+                  everything that waits for Power BI Desktop, in one sitting: the files, the
+                  questions and the form; file 3, from the one Desktop saved; the answers against
+                  BIcraft's (docs/desktop-session.md)
   dax-corpus [--check]
                   write (or check) crates/dax/tests/oracle/corpus.json (docs/dax-oracle.md)
   metadata-edit EDIT IN.json OUT.json
@@ -268,6 +276,7 @@ fn main() -> ExitCode {
         Some("dist") => dist::cmd(args.get(1..).unwrap_or(&[])),
         Some("doc-commands") => doc_commands::cmd(args.get(1..).unwrap_or(&[])),
         Some("docs") => docs_check::cmd(),
+        Some("desktop-session") => desktop_session::cmd(args.get(1..).unwrap_or(&[])),
         Some("dax-corpus") => oracles::cmd_dax_corpus(args.get(1..).unwrap_or(&[])),
         Some("metadata-edit") => oracles::cmd_metadata_edit(args.get(1..).unwrap_or(&[])),
         #[cfg(target_os = "linux")]

@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::commands::model;
 use crate::edit::{Edit, apply};
-use crate::export_data::{Col, Sheet, ViewExport, deliver, out_param, xlsx};
+use crate::export_data::{Col, Sheet, ViewExport, cell_cut, cut_note, deliver, out_param, xlsx};
 use crate::params::{allow, opt_bool, opt_str};
 use crate::translations::{
     Captions, PROPERTIES, culture_index, cultures, hierarchies_of, name_of, resolve, set_translation,
@@ -313,6 +313,11 @@ fn unguard(v: &str) -> &str {
     }
 }
 
+/// Whether `cell` is what a workbook's cell kept of the longer `text`.
+fn is_cut_of(cell: &str, text: &str) -> bool {
+    text.len() > cell.len() && cell.ends_with('…') && cell_cut(text).as_deref() == Some(cell)
+}
+
 fn csv_line(out: &mut String, cells: &[String]) {
     for (i, c) in cells.iter().enumerate() {
         if i > 0 {
@@ -417,11 +422,12 @@ pub(crate) fn translations_export(s: &Session, p: &Value) -> Result<Value, Strin
         line.extend(values);
         lines.push(line);
     }
+    let mut cut = 0;
     let bytes = match format {
         "xlsx" => {
             let cols: Vec<Col> = header.iter().map(|h| Col::text(h)).collect();
             let data: Vec<Value> = lines.iter().map(|l| json!(l)).collect();
-            xlsx(&Sheet {
+            let book = xlsx(&Sheet {
                 note: None,
                 head: &[header.clone()],
                 cols: &cols,
@@ -431,8 +437,9 @@ pub(crate) fn translations_export(s: &Session, p: &Value) -> Result<Value, Strin
                 rtl: false,
                 loc: bicraft_locale::Locale::en_us(),
                 own: &|_, _| None,
-            })?
-            .bytes
+            })?;
+            cut = book.cut;
+            book.bytes
         }
         _ => {
             let mut text = String::from("\u{feff}");
@@ -443,13 +450,16 @@ pub(crate) fn translations_export(s: &Session, p: &Value) -> Result<Value, Strin
             text.into_bytes()
         }
     };
-    let result = json!({
+    let mut result = json!({
         "format": format,
         "cultures": names,
         "rows": lines.len(),
         "missing_only": missing_only,
         "bytes": bytes.len(),
     });
+    if cut > 0 {
+        result["warnings"] = json!([cut_note(cut)]);
+    }
     deliver(
         ViewExport {
             result,
@@ -551,13 +561,6 @@ fn grid(bytes: &[u8], format: &str) -> Result<Vec<Vec<String>>, String> {
         out.push(
             cols.iter()
                 .map(|c| c.values.get(i).map(cell_text).unwrap_or_default())
-                .map(|t| {
-                    if format == "xlsx" {
-                        crate::export_data::unescape_cell(&t)
-                    } else {
-                        t
-                    }
-                })
                 .collect(),
         );
     }
@@ -817,7 +820,7 @@ pub(crate) fn translations_import(s: &mut Session, p: &Value) -> Result<Value, S
                 file_default
             };
             let model_default = default_of(&defaults, &path, &property);
-            if file_default != model_default {
+            if file_default != model_default && !is_cut_of(file_default, &model_default) {
                 n_stale += 1;
                 push_capped(
                     &mut stale,
@@ -870,7 +873,10 @@ pub(crate) fn translations_import(s: &mut Session, p: &Value) -> Result<Value, S
                 let p: Vec<(&str, &str)> = path.iter().map(|(k, n)| (*k, n.as_str())).collect();
                 c.get(&p, &property).map(str::to_string)
             });
-            if set_translation(&mut next, ci, &steps, key, Some(value))? {
+            // the export cut it to what a cell holds: the whole text stays
+            if old.as_deref().is_some_and(|old| is_cut_of(value, old)) {
+                unchanged += 1;
+            } else if set_translation(&mut next, ci, &steps, key, Some(value))? {
                 changed += 1;
                 push_capped(
                     &mut changes,

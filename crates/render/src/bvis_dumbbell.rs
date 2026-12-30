@@ -4,18 +4,22 @@
 //! vertical axes (start on the left, end on the right) with a line per category. The same
 //! layout is in `crates/engine/src/bvis/dumbbell.ts`.
 
+use super::bullet::{LEFT, SEEN};
 use super::{
     Axis, Data, Lines, Opts, PAD, Title, Units, axis_domain, fit, label_width, lang_in, legend, legend_row,
     names_of, path, plot_back, room_for, row_extra, scale, text_at, value_text, x_axis, x_grid,
 };
 use crate::chart_pack::table::whole;
 use crate::inks::Ink;
+use crate::item_scroll::{Reader, SIDE, View};
 use crate::look::{Look, clip_to, mix};
+use crate::room::{self, SCALE};
 use crate::side_legend;
 use crate::spec::{Prim, TextOpts, dressed, est, inside, line, text, unit_text};
 use serde_json::Value;
 
-/// Most rows drawn, and the least pixels each one takes: those without room are left out.
+/// Most rows in view, and the least pixels each one takes: the others scroll. A slope chart, whose
+/// lines share one room, draws the first of them.
 pub const MAX_ROWS: usize = 200;
 pub const LEAST: f64 = 3.0;
 /// The line joining the two values.
@@ -26,6 +30,7 @@ const VALUES: &[&str] = &["start", "end"];
 struct Rows<'a> {
     d: &'a Data,
     n: usize,
+    o: &'a Opts<'a>,
 }
 
 impl Rows<'_> {
@@ -80,7 +85,12 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let slope_mode = o.flag("style", "slope", false);
     let r = Rows {
         d,
-        n: d.rows().min(MAX_ROWS),
+        n: if slope_mode {
+            d.rows().min(MAX_ROWS)
+        } else {
+            d.rows()
+        },
+        o: &o,
     };
     if r.values().is_empty() {
         u.cuts.nothing(false);
@@ -113,9 +123,11 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         lang: lang_in(d).to_string(),
         axis: o.axis(true),
         lines: o.lines(&k),
-        xt: o.title("xTitle", "x", &k, names_of(d, &["category"]), false),
-        yt: o.title("yTitle", "y", &k, names_of(d, VALUES), false),
-        at: side_legend::placed(place, d.turned(o)),
+        xt: o
+            .title("xTitle", "x", &k, names_of(d, &["category"]), false)
+            .within(h),
+        yt: o.title("yTitle", "y", &k, names_of(d, VALUES), false).within(h),
+        at: room::legend(side_legend::placed(place, d.turned(o)), w, h),
         title: if o.flag("legend", "showTitle", false) {
             let s = o.get("legend", "titleText").and_then(Value::as_str).unwrap_or("");
             s.chars().take(200).collect::<String>().trim().to_string()
@@ -125,7 +137,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         first: whole(o.0.get("$legendFirst"), 1_000_000, 0),
     };
     if slope_mode {
-        u.cuts.add("Categories not drawn: {0}", d.rows() - r.n);
+        u.cuts.add(LEFT, d.rows() - r.n);
         slope(&r, &c, &k, labels, &tt, w, h, out, u);
     } else {
         dumbbell(&r, &c, &k, labels, &tt, w, h, out, u);
@@ -185,7 +197,7 @@ fn dumbbell(
     let names: Vec<String> = (0..r.n).map(|i| r.name(i)).collect();
     let has_cat = r.d.col("category", 0).is_some();
     let show_x = has_cat && tt.x.shown(true);
-    let show_g = tt.g.shown(true);
+    let show_g = tt.g.shown(true) && !tt.at.is_empty();
     // the legend at the left or right takes its column from the plot
     let keys = [
         (r.field("start", "Start"), c.start.clone()),
@@ -213,14 +225,16 @@ fn dumbbell(
     if bottom - top < 8.0 {
         return;
     }
-    // the rows that have the room to be read; the others are counted
+    // the rows that have the room to be read; the others scroll, or are counted. The scale, the
+    // names' column and the labels' margins are those of every row, in view or not
     let least = if show_x { tt.x.set.size * 0.9 } else { LEAST };
-    let r = &Rows {
-        d: r.d,
-        n: r.n.min(room_for(bottom - top, least)),
-    };
-    let rh = (bottom - top) / r.n as f64;
-    u.cuts.add("Categories not drawn: {0}", r.d.rows() - r.n);
+    let n = r.n.min(MAX_ROWS).min(room_for(bottom - top, least));
+    let view = View::new(Reader::of(r.o.0), r.n, n, 1);
+    let rh = (bottom - top) / n as f64;
+    view.count_in(&mut u.cuts, LEFT, SEEN);
+    let mid = |i: usize| top + rh * (i.saturating_sub(view.first) as f64 + 0.5);
+    // the bar's room, at the right
+    let edge = if view.bar { w - SIDE } else { w };
     let rad = (rh * 0.3).clamp(2.0, if k.minimal() { 6.0 } else { 7.0 });
     let stem = k.stem_width().min(rad * 1.2);
     let gap = rad + 4.0;
@@ -265,8 +279,14 @@ fn dumbbell(
         }
     };
     let name_x = PAD + tt.xt.h + lw;
-    let left = name_x + margin(w_lo);
-    let right = w - PAD - margin(w_hi);
+    let (mut left, mut right) = (name_x + margin(w_lo), edge - PAD - margin(w_hi));
+    // the dots come before their labels where there is no room for both
+    let crowded = labels && right - left < SCALE;
+    let labels = labels && !crowded;
+    if crowded {
+        left = name_x + rad;
+        right = edge - PAD - rad;
+    }
     if right - left < 8.0 {
         return;
     }
@@ -293,11 +313,12 @@ fn dumbbell(
     // the other side where a margin capped at 30% leaves it no room, left out where neither side
     // has room), moved apart where they would overlap (`spread_boxes`, kept above the axis),
     // those that cannot fit in the plot left out (`fit_inside`)
-    let (lo_x, hi_x) = (name_x, w - 2.0);
+    let (lo_x, hi_x) = (name_x, if view.bar { edge - PAD } else { w - 2.0 });
     let mut tags: Vec<Tag> = Vec::new();
     if labels {
-        for (i, [lo_text, hi_text]) in tag_texts.into_iter().enumerate() {
-            let y = top + rh * (i as f64 + 0.5);
+        let texts = tag_texts.into_iter().enumerate();
+        for (i, [lo_text, hi_text]) in texts.skip(view.first).take(n) {
+            let y = mid(i);
             let (lo, hi) = ends(i);
             for (v, s, side) in [(lo, lo_text, 'w'), (hi, hi_text, 'e')] {
                 let (Some(v), Some(s)) = (v, s) else {
@@ -347,8 +368,23 @@ fn dumbbell(
             .collect();
         spread_boxes(&sub, &spans, gap_y, hi)
     });
-    for i in 0..r.n {
-        let y = top + rh * (i as f64 + 0.5);
+    // a label over the dots or the line of a row is left out
+    let over = |ty: f64, span: (f64, f64)| {
+        view.range().any(|i| {
+            let y = mid(i);
+            let x: Vec<f64> = r.start(i).into_iter().chain(r.end(i)).map(xs).collect();
+            let (a, b) = (
+                x.iter().copied().fold(f64::INFINITY, f64::min),
+                x.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            );
+            (y - ty).abs() < ls * 0.35 + stem / 2.0 && a - rad < span.1 && b + rad > span.0
+        })
+    };
+    let at: Vec<Option<f64>> = (at.into_iter().zip(&spans))
+        .map(|(y, span)| y.filter(|y| !over(*y, *span)))
+        .collect();
+    for i in view.range() {
+        let y = mid(i);
         let (a, b) = (r.start(i), r.end(i));
         let (mut dots, mut marks) = (Vec::new(), Vec::new());
         if let (Some(a), Some(b)) = (a, b) {
@@ -358,24 +394,30 @@ fn dumbbell(
         if let Some(a) = a {
             dots.push(out.len());
             out.push(
-                k.dot(
-                    xs(a),
-                    y,
-                    rad,
-                    r.d.row_color("colors.start", i).unwrap_or(&c.start),
-                    1.0,
+                r.o.outlined(
+                    k.dot(
+                        xs(a),
+                        y,
+                        rad,
+                        r.d.row_color("colors.start", i).unwrap_or(&c.start),
+                        1.0,
+                    ),
+                    k,
                 )
                 .inked(Ink::Hollow),
             );
         }
         if let Some(b) = b {
             dots.push(out.len());
-            out.push(k.dot(
-                xs(b),
-                y,
-                rad,
-                r.d.row_color("colors.end", i).unwrap_or(&c.end),
-                1.0,
+            out.push(r.o.outlined(
+                k.dot(
+                    xs(b),
+                    y,
+                    rad,
+                    r.d.row_color("colors.end", i).unwrap_or(&c.end),
+                    1.0,
+                ),
+                k,
             ));
         }
         for (t, ty) in tags.iter().zip(&at).filter(|(t, _)| t.row == i) {
@@ -422,9 +464,15 @@ fn dumbbell(
     }
     tt.yt.below(out, k, left, right, foot);
     tt.xt.beside(out, k, top, bottom);
+    let start = PAD + if rowed && !below { row } else { 0.0 };
+    let area = [0.0, start, w, foot - start];
+    u.scroll = view.down(out, k, "categories", rh, [w, top, bottom], area);
     if side > 0.0 && tt.at == "Left" {
         for p in out.iter_mut().skip(plot) {
             p.shift_x(side);
+        }
+        if let Some(s) = &mut u.scroll {
+            s.shift_x(side);
         }
     }
 }
@@ -551,15 +599,27 @@ fn slope(
     let ls = tt.l.set.size;
     let dom = axis_domain(&tt.axis, &r.values(), false);
     let most = dom.lo.abs().max(dom.hi.abs());
-    let left_text = |i: usize| r.start_text(i, tt, most).map(|s| format!("{} {s}", r.name(i)));
-    let right_text = |i: usize| r.end_text(i, tt, most).map(|s| format!("{s} {}", r.name(i)));
+    let left_text = |i: usize| r.start_text(i, tt, most).map(|s| (r.name(i), s));
+    let right_text = |i: usize| r.end_text(i, tt, most).map(|s| (r.name(i), s));
     let lw = if labels {
         let texts: Vec<String> = (0..r.n)
             .flat_map(|i| left_text(i).into_iter().chain(right_text(i)))
+            .map(|(name, s)| format!("{name} {s}"))
             .collect();
         label_width(&texts, ls, (w - 2.0 * PAD) * 0.3)
     } else {
         0.0
+    };
+    // a row's name and value in the room of a side: the name is cut, never the value
+    let beside = |(name, s): (String, String), before: bool| {
+        let name = room::name(&name, ls, lw - 8.0 - est(&s, ls) - ls * 0.55);
+        match (name.is_empty(), before) {
+            // no room for the value either: a value cut short is another value
+            (true, _) if est(&s, ls) > lw - 4.0 => String::new(),
+            (true, _) => s,
+            (false, true) => format!("{name} {s}"),
+            (false, false) => format!("{s} {name}"),
+        }
     };
     let show_g = tt.g.shown(true);
     let x0 = PAD + lw.max(4.0);
@@ -603,10 +663,17 @@ fn slope(
         }
     }
     for (x, role, def) in [(x0, "start", "Start"), (x1, "end", "End")] {
-        let name = clip_to(&r.field(role, def), 30);
         let gs = tt.g.set.size;
+        let name = room::name(&clip_to(&r.field(role, def), 30), gs, w / 2.0 - 4.0);
         if show_g {
-            let cx = inside(x, &name, gs, w);
+            // each on its own half
+            let (half, mid) = (est(&name, gs) / 2.0, w / 2.0);
+            let cx = if role == "start" {
+                x.min(mid - 2.0 - half)
+            } else {
+                x.max(mid + 2.0 + half)
+            };
+            let cx = inside(cx, &name, gs, w);
             let cy = PAD + 7.0 + (gs - k.name).max(0.0) / 2.0;
             out.push(dressed(text(cx, cy, name, gs, k.text, "middle", 0.0), &tt.g));
         }
@@ -623,46 +690,56 @@ fn slope(
         if let Some(a) = a {
             dots.push(out.len());
             out.push(
-                k.dot(
-                    x0,
-                    ys(a),
-                    dot_r,
-                    r.d.row_color("colors.start", i).unwrap_or(&c.start),
-                    1.0,
+                r.o.outlined(
+                    k.dot(
+                        x0,
+                        ys(a),
+                        dot_r,
+                        r.d.row_color("colors.start", i).unwrap_or(&c.start),
+                        1.0,
+                    ),
+                    k,
                 )
                 .inked(Ink::Hollow),
             );
             if let Some(s) = left_text(i).filter(|_| labels)
                 && let Some(y) = at[0].get(i).copied().flatten()
             {
-                let s = fit(&s, lw - 8.0, ls);
-                if (y - ys(a)).abs() > 1.0 {
+                let s = beside(s, true);
+                if (y - ys(a)).abs() > 1.0 && !s.is_empty() {
                     marks.push(out.len());
                     out.push(leader(k, x0, ys(a), dot_r, x0 - 8.0, y));
                 }
-                marks.push(out.len());
-                out.push(dressed(text(x0 - 8.0, y, s, ls, k.label, "end", 0.0), &tt.l));
+                if !s.is_empty() {
+                    marks.push(out.len());
+                    out.push(dressed(text(x0 - 8.0, y, s, ls, k.label, "end", 0.0), &tt.l));
+                }
             }
         }
         if let Some(b) = b {
             dots.push(out.len());
-            out.push(k.dot(
-                x1,
-                ys(b),
-                dot_r,
-                r.d.row_color("colors.end", i).unwrap_or(&c.end),
-                1.0,
+            out.push(r.o.outlined(
+                k.dot(
+                    x1,
+                    ys(b),
+                    dot_r,
+                    r.d.row_color("colors.end", i).unwrap_or(&c.end),
+                    1.0,
+                ),
+                k,
             ));
             if let Some(s) = right_text(i).filter(|_| labels)
                 && let Some(y) = at[1].get(i).copied().flatten()
             {
-                let s = fit(&s, lw - 8.0, ls);
-                if (y - ys(b)).abs() > 1.0 {
+                let s = beside(s, false);
+                if (y - ys(b)).abs() > 1.0 && !s.is_empty() {
                     marks.push(out.len());
                     out.push(leader(k, x1, ys(b), dot_r, x1 + 8.0, y));
                 }
-                marks.push(out.len());
-                out.push(dressed(text(x1 + 8.0, y, s, ls, k.label, "start", 0.0), &tt.l));
+                if !s.is_empty() {
+                    marks.push(out.len());
+                    out.push(dressed(text(x1 + 8.0, y, s, ls, k.label, "start", 0.0), &tt.l));
+                }
             }
         }
         dots.extend(marks);

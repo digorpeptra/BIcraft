@@ -313,6 +313,7 @@ mod tests {
                 declared: None,
                 to: None,
                 kind: None,
+                losing: None,
             };
             let conv = std::slice::from_ref(&conv);
             let want = table(conv, vec![rows.clone()]).unwrap();

@@ -113,10 +113,10 @@ undo or redo of a step made before it writes a new copy.
 
 | `replay` | Commands | Journal |
 |---|---|---|
-| `Exact` | model, report, theme, translation and role edits, `edit.undo`, `edit.redo` (86 commands) | one line |
-| `Copy` | `objects.import`, `table.import`, `table.set_data`, `model.remove_unused`, `env.apply`, `theme.import`, `model.refresh`: outside inputs (a file, a CSV, a folder, the network) | a recovery copy after it |
-| `Skip` | read-only commands; `view.set_language`, `view.set_culture`, `view.set_as_of`, `view.set_direct_query` (never journaled: it opens network connections), `dax.clear_cache`, `dax.aggregations`, `dax.memory`, `file.set_cache_abf` (view settings and caches, not the file) | nothing (the view settings and the reader's page: a `view` line when a journal exists) |
-| `Base` | `file.open`, `file.save`, `file.save_as`, `project.new`, `model.new`, `recovery.apply`, `recovery.discard` | a new base (below) |
+| `Exact` | model, report, theme, translation and role edits, `edit.undo`, `edit.redo`  | one line |
+| `Copy` | `objects.import`, `table.import`, `table.set_data`, `source.load`, `query.apply`, `query.set_load`, `model.remove_unused`, `model.refresh`, `model.refresh_schema`, `env.apply`, `theme.import`, `translations.import` (outside inputs: a file, a CSV, a folder, the network); `visual.group_points`, `visual.include`, `visual.exclude`, `visual.add_analysis`, `view.keep_drill` | a recovery copy after it |
+| `Skip` | read-only commands; `view.set_language`, `view.set_culture`, `view.set_as_of`, `view.set_direct_query` (never journaled: it opens network connections), `dax.clear_cache`, `dax.aggregations`, `dax.memory`, `view.kept`, `file.set_cache_abf` (view settings and caches, not the file) | nothing (the view settings and the reader's page: a `view` line when a journal exists) |
+| `Base` | `file.open`, `file.save`, `file.save_as`, `project.new`, `model.new`, `template.new`, `file.take_changes`, `recovery.apply`, `recovery.discard` | a new base (below) |
 
 - **Undo and redo** are lines too, so a replay runs them in the same order. An undo or redo that
   would move a step made before the journal started (before the last save) cannot replay from the
@@ -179,8 +179,9 @@ locked) as **offers**: the snapshot's `recovery.offers` and `recovery.list`. Eac
   the offers ("Open in another running BIcraft (process N, started DATE)", or "Open in another
   tab of this window"), with no Open or Recover.
 - The open file must have no unsaved edits. Only `Exact` commands replay: a tampered journal
-  cannot run a file, network or recovery command. The applied journal is deleted; the recovered
-  edits are journaled again in the new session's own journal.
+  cannot run a file, network or recovery command. The applied journal is deleted once every edit
+  applied; when the replay stopped it stays (`kept` in the answer, its id) and is still offered: the edits after the
+  refused one are nowhere else. The recovered edits are journaled again in the new session's own journal.
 
 ### Rebasing onto a new file
 

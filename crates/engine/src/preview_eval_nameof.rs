@@ -12,7 +12,9 @@
 //!   table of a column or measure); `COLUMN` (columns only); `MEASURE` (measures only); a
 //!   table accepts `FULL`, `SELF` and `TABLE`;
 //! - `UNESCAPED` gives the bare names; the full name of a column cannot be unescaped (error),
-//!   the full name of a measure is then the table and measure names run together.
+//!   the full name of a measure is then the table and measure names run together;
+//! - `MINIMALLYESCAPED` escapes the names that hold something else than letters, digits and `_`; the second part of a full name
+//!   keeps its brackets (<https://learn.microsoft.com/dax/nameof-function-dax>, not in the recorded answers).
 //!
 //! Calendar references are not evaluated.
 
@@ -21,6 +23,18 @@ use bicraft_daxlang::{bracket, quote_table};
 
 use super::super::Fail;
 use super::{Engine, Scope, V, arg, dax_error, keyword, need, unsupported};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Escaping {
+    Whole,
+    Least,
+    None,
+}
+
+/// Whether `name` is letters, digits and `_` alone.
+fn is_simple(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
 
 /// What a `NAMEOF` argument names.
 enum Object {
@@ -40,14 +54,18 @@ impl Engine<'_, '_> {
                 None => return dax_error("NAMEOF() component must be a keyword"),
             },
         };
-        let escaped = match arg(args, 2).map(keyword) {
-            None => true,
-            Some(Some(k)) if k == "ESCAPED" => true,
-            Some(Some(k)) if k == "UNESCAPED" => false,
-            Some(_) => return dax_error("NAMEOF() escaping must be ESCAPED or UNESCAPED"),
+        let escaping = match arg(args, 2).map(keyword) {
+            None => Escaping::Whole,
+            Some(Some(k)) if k == "ESCAPED" => Escaping::Whole,
+            Some(Some(k)) if k == "UNESCAPED" => Escaping::None,
+            Some(Some(k)) if k == "MINIMALLYESCAPED" => Escaping::Least,
+            Some(_) => {
+                return dax_error("NAMEOF() escaping must be ESCAPED, UNESCAPED or MINIMALLYESCAPED");
+            }
         };
-        let table_text = |t: &str| if escaped { quote_table(t) } else { t.to_string() };
-        let self_text = |n: &str| if escaped { bracket(n) } else { n.to_string() };
+        let bare = |n: &str| escaping == Escaping::None || (escaping == Escaping::Least && is_simple(n));
+        let table_text = |t: &str| if bare(t) { t.to_string() } else { quote_table(t) };
+        let self_text = |n: &str| if bare(n) { n.to_string() } else { bracket(n) };
         let invalid = || {
             dax_error(format!(
                 "NAMEOF() component {component} is not valid for this object"
@@ -62,13 +80,18 @@ impl Engine<'_, '_> {
             (Object::Column { name, .. }, "SELF" | "COLUMN")
             | (Object::Measure { name, .. }, "SELF" | "MEASURE") => self_text(name),
             (Object::Column { table, name }, "FULL") => {
-                if !escaped {
+                if escaping == Escaping::None {
                     return dax_error("NAMEOF(): a fully qualified column name cannot be unescaped");
                 }
-                format!("{}{}", quote_table(table), bracket(name))
+                format!("{}{}", table_text(table), bracket(name))
             }
             (Object::Measure { table, name }, "FULL") => {
-                format!("{}{}", table_text(table), self_text(name))
+                let own = if escaping == Escaping::None {
+                    name.clone()
+                } else {
+                    bracket(name)
+                };
+                format!("{}{own}", table_text(table))
             }
             (_, "CALENDAR") | (Object::Column { .. } | Object::Measure { .. }, _) => return invalid(),
         };
@@ -106,7 +129,7 @@ impl Engine<'_, '_> {
                     return match home {
                         Some(table) => Ok(Object::Measure {
                             table,
-                            name: def.name.clone(),
+                            name: crate::dax_rename::without_models_mark(&def.name).into(),
                         }),
                         None => unsupported(format!("NAMEOF() of [{name}]: its table is unknown")),
                     };

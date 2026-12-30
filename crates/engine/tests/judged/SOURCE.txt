@@ -1,0 +1,7 @@
+questions.json: questions as reports ask them, over a small model of random rows, with the answers that DuckDB and PostgreSQL
+give to SQL written from the meaning of each question; both agree on every one. Made by us (2026-12-28) with
+`oracles/judge-outside/judge.py --keep`, which shares no code with BIcraft. No question was asked of Power BI's engine for this file.
+The first six are the smallest questions of what the judge found, or of what the public documentation had to settle.
+
+model      the commands that make the model and its rows
+questions  the query, the names of its columns, its rows in any order (texts in small letters), how many columns name a row

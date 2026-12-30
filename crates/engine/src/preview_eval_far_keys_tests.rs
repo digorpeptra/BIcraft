@@ -26,7 +26,7 @@ impl Rng {
 }
 
 /// How the keys of a table lie.
-const SPREADS: [(&str, i64, i64); 6] = [
+const SPREADS: [(&str, i64, i64); 7] = [
     // (what, first, step at most)
     ("near", 1, 2),
     ("some way apart", -500, 300),
@@ -34,6 +34,7 @@ const SPREADS: [(&str, i64, i64); 6] = [
     ("negative and far", -900_000_000, 12_000_000),
     ("huge", 4_000_000_000_000_000, 90_000_000_000_000),
     ("up to the last offset", 0, 32_000_000),
+    ("offsets past thirty bits", 500_000, 66_000_000),
 ];
 
 /// `n` distinct keys of a spread, ascending, the last as far as the spread goes.
@@ -123,6 +124,9 @@ fn queries(r: &mut Rng, keys: &[i64]) -> Vec<String> {
             "EVALUATE SUMMARIZECOLUMNS(Fact[Ref], TREATAS({{{a}, {b}, {c}, 5}}, Fact[Key]), \"n\", \
              COUNTROWS(Fact))"
         ),
+        "EVALUATE TOPN(9, SELECTCOLUMNS(Fact, \"r\", Fact[Ref], \"q\", Fact[Qty], \"k\", Fact[Key]), [r], DESC, [q])".into(),
+        "EVALUATE TOPN(70, FILTER(Fact, Fact[Qty] > 3), Fact[Ref], ASC, RELATED(Dim[Weight]), DESC)".into(),
+        format!("EVALUATE FILTER(Fact, Fact[Ref] > {low} && Fact[Ref] <= {high})"),
         "EVALUATE ROW(\"n\", COUNTROWS(Fact), \"q\", SUM(Fact[Qty]), \"a\", AVERAGE(Fact[Ref]), \
          \"b\", COUNTBLANK(Fact[Key]), \"d\", DISTINCTCOUNT(Fact[Ref]))"
             .into(),
@@ -222,6 +226,46 @@ fn keys_of_every_spread_save_refresh_and_answer() {
         run(&mut s, "model.refresh", json!({}));
         check(&path, &mut r, &second, told, &what);
     }
+}
+
+/// The least and the greatest of numbers far apart: where each row's is among them is kept from the first
+/// time every row was read, not looked for by each question.
+#[test]
+fn extremes_of_far_numbers_look_for_their_places_once() {
+    let mut r = Rng(801);
+    let dir = TempDir::new("far-extremes");
+    let keys = keys(&mut r, SPREADS[6], 45);
+    write_files(&dir, &mut r, &keys, 900);
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Keys", "culture": "en-US"}));
+    let types = "{\"Key\", Int64.Type}, {\"Ref\", Int64.Type}, {\"Qty\", Int64.Type}";
+    import(&mut s, &dir, "Fact", types);
+    run(&mut s, "report.new", json!({}));
+    let path = dir.join("extremes.pbix");
+    run(&mut s, "file.save_as", json!({"path": path, "data_root": &*dir}));
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path}));
+    let q = "EVALUATE SUMMARIZECOLUMNS(Fact[Qty], \"l\", MIN(Fact[Ref]), \"m\", MAX(Fact[Ref]))";
+    let numbered = |s: &Session| {
+        let model = s.model.as_ref().unwrap();
+        let d = super::super::with_ctx(s, model, 100_000, |c| c.column_raw("Fact", "Ref")).unwrap();
+        let ids = d.codes.col_packed().unwrap();
+        assert!(ids.is_far());
+        ids.is_numbered()
+    };
+    // (a sum reads the ids as they are)
+    ask(
+        &mut s,
+        "EVALUATE SUMMARIZECOLUMNS(Fact[Qty], \"s\", SUM(Fact[Ref]))",
+        true,
+    )
+    .unwrap();
+    assert!(!numbered(&s));
+    let got = ask(&mut s, q, true);
+    assert!(numbered(&s));
+    // (the general evaluator last: it unpacks the column)
+    run(&mut s, "dax.clear_cache", json!({}));
+    assert!(agree(&ask(&mut s, q, false), &got, false, EXACT));
 }
 
 /// How long the relationship's index is in the file, and whether the fact's key has a dictionary.

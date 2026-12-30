@@ -199,6 +199,7 @@ fn query(r: &mut Rng) -> String {
 
 #[test]
 fn a_filter_on_a_dimension_larger_than_its_facts_matches_the_reference() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut r = Rng(env("BICRAFT_FUZZ_SEED", 0x490));
     let cases = env("BICRAFT_FUZZ_CASES", 400);
     let (keys, heads) = (
@@ -232,6 +233,7 @@ fn a_filter_on_a_dimension_larger_than_its_facts_matches_the_reference() {
 /// direction asked or the number of rows; other values than texts keep none.
 #[test]
 fn a_small_columns_texts_are_ordered_once() {
+    let _evaluator = crate::preview::by_evaluator();
     let mut s = club(&mut Rng(7), "en-US", false);
     let mut heads = |q: &str| {
         let before = super::super::ranks::heads_read();
