@@ -7,9 +7,10 @@
 
 use std::collections::hash_map::{Entry, HashMap};
 use std::hash::BuildHasherDefault;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::CellValue;
-use crate::coded::{Prehashed, lowered};
+use crate::coded::{Prehashed, ascii_lowered};
 use crate::encode::on_threads;
 use crate::textpool::TextPool;
 use crate::texts::is_kept_whole;
@@ -213,7 +214,15 @@ impl TextStorage {
         // the usual column first, of texts stored as they are and apart: equal hashes prove nothing, so
         // where case alone counts a quick one does
         let ascii = self.identity == TextIdentity::AsciiCase;
-        let (mut hashes, kept) = if ascii {
+        // (in a language too, texts of letters that tell by themselves: no key is made of them)
+        let by_letters = match self.identity {
+            TextIdentity::Collation(c) => self.letters(distinct, &c),
+            _ => None,
+        };
+        let quick = by_letters.is_some();
+        let (mut hashes, kept) = if let Some(told) = by_letters {
+            told
+        } else if ascii {
             self.hashes(distinct, |s, _| ascii_case_hash(s.as_bytes()))
         } else {
             self.hashes(distinct, keyed)
@@ -221,7 +230,7 @@ impl TextStorage {
         if kept && all_apart(distinct, &hashes) {
             return None;
         }
-        if ascii {
+        if ascii || quick {
             hashes = self.hashes(distinct, keyed).0;
         }
         let mut changed = !kept;
@@ -245,6 +254,22 @@ impl TextStorage {
                 })
                 .collect()
         })
+    }
+
+    /// [`TextStorage::hashes`] by [`Collation::letters_hash`]; `None`: some text has none.
+    fn letters<V: Values + ?Sized>(&self, distinct: &V, c: &Collation) -> Option<(Vec<u64>, bool)> {
+        let lost = AtomicBool::new(false);
+        let made = self.hashes(distinct, |s, _| {
+            // (once one has none, the others are not read)
+            if lost.load(Relaxed) {
+                return 0;
+            }
+            c.letters_hash(s).unwrap_or_else(|| {
+                lost.store(true, Relaxed);
+                0
+            })
+        });
+        (!lost.into_inner()).then_some(made)
     }
 
     /// `hash` of each text of `distinct` (0 of another value), given room to work in, and whether they
@@ -402,7 +427,7 @@ fn all_apart<V: Values + ?Sized>(distinct: &V, hashes: &[u64]) -> bool {
 /// are easy to make: it only tells texts apart, never finds one in a table.
 fn ascii_case_hash(text: &[u8]) -> u64 {
     let mix = |h: u64, w: u64| {
-        let h = (h ^ lowered(w)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let h = (h ^ ascii_lowered(w)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         h ^ (h >> 32)
     };
     let (words, rest) = text.as_chunks::<8>();
@@ -442,6 +467,58 @@ mod tests {
             }
         }
         assert!(plain > 300, "{plain}");
+    }
+
+    /// The texts of a language are told apart, by their letters or by their keys, as those that are one say one by one: drawn in
+    /// nine languages.
+    #[test]
+    fn the_texts_of_a_language_are_told_apart_as_their_keys_do() {
+        let mut x = 23u64;
+        let mut next = |n: usize| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) as usize % n
+        };
+        let letters = [
+            &["a", "A", "b", "B", "-", " ", "1"][..],
+            &["é", "É", "e", "E", "œ", "Œ", "oe"],
+            &["I", "i", "ı", "İ", "x"],
+            &["ß", "ss", "ﬁ", "fi", "Ａ", "a"],
+            &["ア", "ｱ", "あ", "Ω", "ω", "n"],
+            &["s", "ş", "ș", "ŋ", "ń", "Ń"],
+        ];
+        let cultures = [
+            "fr-FR", "de-DE", "es-ES", "it-IT", "pl-PL", "tr-TR", "ro-RO", "ja-JP", "da-DK",
+        ];
+        let (mut apart, mut same, mut quick) = (0, 0, 0);
+        for round in 0..9_000 {
+            let storage = TextStorage::for_culture(cultures[round % 9], false);
+            let some = letters[next(letters.len())];
+            let mut all: Vec<String> = (0..6)
+                .map(|_| (0..1 + next(3)).map(|_| some[next(some.len())]).collect())
+                .collect();
+            all.sort();
+            all.dedup();
+            let cells: Vec<CellValue> = all.iter().map(|t| CellValue::Text(t.clone())).collect();
+            let keys: std::collections::HashSet<_> = all.iter().map(|t| storage.equivalence_key(t)).collect();
+            let want = keys.len() == all.len();
+            assert_eq!(
+                storage.tells_cells_apart(&cells),
+                want,
+                "{} {all:?}",
+                cultures[round % 9]
+            );
+            apart += usize::from(want);
+            same += usize::from(!want);
+            if let TextIdentity::Collation(c) = storage.identity {
+                quick += usize::from(storage.letters(&cells[..], &c).is_some());
+            }
+        }
+        assert!(
+            apart > 1_000 && same > 1_000 && quick > 1_000,
+            "{apart} apart, {same} not, {quick} by their letters"
+        );
     }
 
     /// The stored values Power BI Desktop 2.158 returned for our probe strings, loaded through

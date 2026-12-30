@@ -381,7 +381,7 @@ unmodified: egui, eframe, egui-wgpu, egui-winit, epaint, emath, ecolor and wgpu 
 Apache-2.0), eframe's OpenGL renderer: egui_glow (MIT OR Apache-2.0), glow (MIT OR Apache-2.0
 OR Zlib), glutin and its platform crates (Apache-2.0, MIT OR Apache-2.0) and glutin-winit (MIT),
 winit and its platform crates (Apache-2.0 and MIT), accesskit (MIT OR Apache-2.0),
-rfd (MIT), sys-locale (MIT OR Apache-2.0), windows-registry (MIT OR Apache-2.0, Windows only),
+rfd (MIT), sys-locale (MIT OR Apache-2.0), keepawake (MIT), windows-registry (MIT OR Apache-2.0, Windows only),
 zbus (MIT, Linux only: the desktop portal's contrast setting; already linked through accesskit),
 the same HTTPS client as the Databricks connector (below), and at build time resvg, tiny-skia and
 winresource (MIT) for its icon. egui embeds its default fonts (`epaint_default_fonts`): Ubuntu
@@ -510,6 +510,9 @@ copied; [docs/sign-in.md](docs/sign-in.md)):
 | `byteorder` | Unlicense OR MIT |
 | `keyring-core`, `windows-native-keyring-store` (Windows only) | MIT OR Apache-2.0 |
 | `memory-stats` (Windows and macOS only) | MIT OR Apache-2.0 |
+| `winsafe` (Windows only: the machine's memory) | MIT |
+| `sysinfo`, `objc2-io-kit` (macOS only: the machine's memory) | MIT; Zlib OR Apache-2.0 OR MIT |
+| `rustix` (Linux and macOS only) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 
 ## TypeScript compiler of custom visual projects (swc)
 

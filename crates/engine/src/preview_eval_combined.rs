@@ -233,6 +233,19 @@ impl Engine<'_, '_> {
         })
     }
 
+    /// How many combinations of `cols` the rows of `t` hold under `base`, whose filters all reach them. `None`: as
+    /// [`Engine::combinations`].
+    pub(in crate::preview::general) fn combinations_alone(
+        &mut self,
+        cols: &[Read],
+        t: TabId,
+        base: &FCtx,
+    ) -> Result<Option<u64>, Fail> {
+        let n = self.rows(t)?;
+        let made = self.combinations(cols, (t, n), base, base.filters.clone(), &[])?;
+        Ok(made.and_then(|e| counted(&e, 0)))
+    }
+
     /// The combinations of `cols` the rows of `t` (`n` of them) hold in each group of `keys`: a bitmap of
     /// them per group, or their number alone. `None`: they do not fit in 64 bits, or in memory.
     pub(super) fn combinations(

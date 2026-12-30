@@ -1,4 +1,4 @@
-use crate::CellRef;
+use crate::{CellRef, OverLeast, TextWanted};
 
 use super::*;
 
@@ -198,6 +198,48 @@ fn rows_numbered_together_make_the_pushed_column() {
     assert!(cases < 400 || read > 200, "{read}");
 }
 
+/// The blank rows of `column`, some at a time, and the rows that have a text, in any case or in its own, are those of `pushed`.
+fn blanks_and_texts_as_pushed(column: &GrowingColumn, pushed: &CodedColumn, seed: &mut u64, what: &str) {
+    let of = |row: usize| pushed.value(pushed.codes().get(row).unwrap()).unwrap();
+    let mut start = 0;
+    for rows in column.blanks_as_read() {
+        let from = next(seed, rows.len());
+        let mut blank = vec![true; rows.len() - from];
+        rows.fill(from, &mut blank);
+        assert!(!rows.has_none() || !blank.contains(&true), "{what}");
+        for (i, blank) in blank.into_iter().enumerate() {
+            let row = start + from + i;
+            assert_eq!(blank, matches!(of(row), CellRef::Null), "{what}, row {row}");
+        }
+        start += rows.len();
+    }
+    assert_eq!(start, pushed.len(), "{what}");
+    let Some(texts) = column.texts_as_stored().filter(|_| start > 0) else {
+        return;
+    };
+    let some: Vec<String> = (0..3)
+        .filter_map(|_| match of(next(seed, start)) {
+            CellRef::Text(t) => Some(t.to_uppercase()),
+            _ => None,
+        })
+        .collect();
+    for cased in [false, true] {
+        let wanted: Vec<TextWanted<'_>> = some.iter().map(|t| TextWanted::new(t, cased)).collect();
+        let (mut got, mut from) = (Vec::new(), 0);
+        for rows in &texts {
+            got.extend(rows.rows_of(&wanted).into_iter().map(|row| from + row));
+            from += rows.len();
+        }
+        let is = |row: &usize| {
+            matches!(of(*row), CellRef::Text(t) if some.iter().any(|w| match cased {
+                true => w == t,
+                false => w.eq_ignore_ascii_case(t),
+            }))
+        };
+        assert_eq!(got, (0..start).filter(is).collect::<Vec<_>>(), "{what}, {some:?}");
+    }
+}
+
 /// The rows of `column` read by their values, some at a time, are those of `pushed`, to the bit.
 fn read_as_pushed(
     column: &GrowingColumn,
@@ -206,12 +248,34 @@ fn read_as_pushed(
     read: &mut usize,
     what: &str,
 ) {
+    blanks_and_texts_as_pushed(column, pushed, seed, what);
     let Some(rows) = column.as_read(&threads) else {
         return;
     };
     *read += 1;
     assert_eq!(rows.len(), pushed.len(), "{what}");
     let (least, most) = rows.ends();
+    // (between two of its numbers, the ends among them, and none)
+    let number = |row: usize| match pushed.value(pushed.codes().get(row).unwrap()).unwrap() {
+        CellRef::Int(x) => Some(x as f64),
+        CellRef::Decimal(x) => Some(x as f64 / 10_000.0),
+        CellRef::Real(x) | CellRef::DateTime(x) => Some(x),
+        _ => None,
+    };
+    if !rows.is_empty() {
+        let mut end = || number(next(seed, rows.len())).unwrap_or(0.5);
+        let (low, high) = (end(), end());
+        let at = next(seed, rows.len());
+        for blank in [false, true] {
+            let mut out = vec![false; rows.len() - at];
+            let (blanks, odd) = rows.within(at, (low, high), blank, &mut out);
+            let numbers = || (at..rows.len()).map(number);
+            assert_eq!(blanks, numbers().any(|x| x.is_none()), "{what}");
+            assert!(odd || !numbers().flatten().any(f64::is_nan), "{what}");
+            let want = numbers().map(|x| x.map_or(blank, |x| x >= low && x <= high));
+            assert_eq!(out, want.collect::<Vec<_>>(), "{what}, from {low} to {high}");
+        }
+    }
     let (mut from, mut wholes, mut reals) = (0, vec![0i64; 700], vec![0f64; 700]);
     while from < rows.len() {
         let n = (1 + next(seed, 700)).min(rows.len() - from);
@@ -369,7 +433,11 @@ fn rows_by_a_dictionary_make_the_pushed_column() {
                 };
                 later.append_later(rows, &threads).unwrap();
             } else if chunk % 3 == 0 {
-                let kept = KeptRows::of_indexed(rows, codes.clone()).unwrap();
+                let few = || OverLeast::One(codes.iter().map(|code| *code as u8).collect());
+                let kept = match chunk % 2 {
+                    0 => KeptRows::of_indexed(rows, codes.clone()).unwrap(),
+                    _ => KeptRows::of_few_indexed(rows, few()).unwrap(),
+                };
                 let got: Vec<_> = (0..kept.len()).map(|at| kept.get(at).unwrap()).collect();
                 assert_eq!(got, codes.iter().map(cell).collect::<Vec<_>>());
                 later.append_kept(kept, &threads).unwrap();
@@ -386,6 +454,30 @@ fn rows_by_a_dictionary_make_the_pushed_column() {
         GrowingColumn::default().append_indexed_later(Rows::Int(vec![1], vec![]), vec![1, 2], &threads);
     assert!(past.is_err());
     assert!(KeptRows::of_indexed(Rows::Int(vec![1], vec![]), vec![1, 2]).is_err());
+    assert!(KeptRows::of_few_indexed(Rows::Int(vec![1], vec![]), OverLeast::Two(vec![1, 2])).is_none());
+}
+
+/// Numbers with more places between them than rows make the column of their rows, whoever has the first row of each: some on many
+/// rows, one only on the last, blanks.
+#[test]
+fn numbers_far_from_one_another_make_the_pushed_column() {
+    for case in 0..30u64 {
+        let mut seed = case;
+        let (mut pushed, mut later) = (CodedColumn::default(), GrowingColumn::default());
+        for chunk in 0..8 {
+            let mut values: Vec<i64> = (0..100).map(|_| next(&mut seed, 600) as i64 * 7 - 900).collect();
+            values[99] = if chunk == 7 { 4_000 } else { values[0] };
+            let blank = match case % 2 {
+                0 => Vec::new(),
+                _ => (0..100).map(|_| next(&mut seed, 5) == 0).collect(),
+            };
+            let rows = Rows::Int(values, blank);
+            push(&rows, &mut pushed);
+            later.append_later(rows, &threads).unwrap();
+        }
+        assert!(later.numbered().is_empty());
+        same_columns(&later.finish(&threads).unwrap(), &pushed, &format!("case {case}"));
+    }
 }
 
 /// Texts that come back from one chunk to the next, but not in a chunk, are not held once for each of them until
@@ -410,4 +502,124 @@ fn texts_that_come_back_in_every_chunk_are_held_once() {
         "{} bytes for {all}",
         later.heap_bytes()
     );
+}
+
+/// Whether each row has a number of its own is seen on the rows as they were kept, as reading them one by one says: ids in
+/// order, in any order, over several chunks, with one met twice in a chunk or in two, a blank, and numbers too far apart to
+/// be looked at so.
+#[test]
+fn rows_kept_say_whether_they_are_keys() {
+    let kept = |chunks: &[Vec<i64>], blank: Option<usize>| {
+        let mut column = GrowingColumn::default();
+        for (at, chunk) in chunks.iter().enumerate() {
+            let flags = match blank {
+                Some(row) if at == 1 => (0..chunk.len()).map(|i| i == row).collect(),
+                _ => Vec::new(),
+            };
+            column
+                .append_later(Rows::Int(chunk.clone(), flags), &threads)
+                .unwrap();
+        }
+        assert!(
+            !column.kept_for_later().is_empty(),
+            "the rows are kept as they came"
+        );
+        column.has_keys_as_read(&threads)
+    };
+    let rows = 40_000i64;
+    let of = |value: &dyn Fn(i64) -> i64| -> Vec<Vec<i64>> {
+        let chunk = |k: i64| (k * rows..(k + 1) * rows).map(value).collect();
+        (0..3).map(chunk).collect()
+    };
+    let orders: [&dyn Fn(i64) -> i64; 4] = [
+        &|i| i,
+        &|i| i * 7919 % 120_011 - 60_000,
+        &|i| i64::MAX - i * 3,
+        &|i| i64::MIN + (i ^ 1),
+    ];
+    for (k, order) in orders.iter().enumerate() {
+        let ids = of(order);
+        assert!(kept(&ids, None), "order {k}");
+        assert!(!kept(&ids, Some(7)), "order {k}: a blank");
+        for (chunk, row) in [(0, 9_999), (2, 39_999), (1, 0)] {
+            let mut twice = ids.clone();
+            twice[chunk][row] = ids[1][20_000];
+            assert!(!kept(&twice, None), "order {k}: row {row} of chunk {chunk}");
+        }
+    }
+    // the last chunk of a file is short, and waits for others as it came
+    let mut short = of(&|i| i);
+    short.push((1..9).map(|i| i * -5).collect());
+    assert!(kept(&short, None));
+    short[3][4] = 11;
+    assert!(!kept(&short, None));
+    // (not known, which is said as it is of rows that are none)
+    assert!(!kept(&of(&|i| i * 1_000), None));
+}
+
+/// Whole numbers near the first one, at each limit of what four bytes hold and at the ends of 64 bits, blank or not, come
+/// back as they were.
+#[test]
+fn numbers_near_the_first_come_back() {
+    const FAR: i64 = 1 << 31;
+    let starts = [
+        0,
+        5,
+        -FAR,
+        i64::MAX,
+        i64::MIN,
+        i64::MAX - 3,
+        i64::MIN + FAR - 1,
+        1 << 53,
+    ];
+    let steps = [
+        0,
+        1,
+        -1,
+        255,
+        256,
+        -65_536,
+        FAR - 1,
+        FAR,
+        FAR + 1,
+        -FAR,
+        -FAR - 1,
+        i64::MAX,
+        i64::MIN,
+    ];
+    for start in starts {
+        for step in steps {
+            for blank in [None, Some(0), Some(2_000)] {
+                let mut v: Vec<i64> = (0..3_000).map(|i| start.wrapping_add(i % 2)).collect();
+                v[1_500] = start.wrapping_add(step);
+                let flags: Vec<bool> = match blank {
+                    Some(at) => (0..v.len()).map(|i| i == at).collect(),
+                    None => Vec::new(),
+                };
+                if let Some(at) = blank {
+                    // (what a blank row holds is nothing)
+                    v[at] = i64::MIN / 3;
+                }
+                let mut column = GrowingColumn::default();
+                column
+                    .append_later(Rows::Int(v.clone(), flags), &threads)
+                    .unwrap();
+                let (least, most) = column.as_read(&threads).unwrap().ends();
+                let mut given = v.iter().enumerate().filter(|(i, _)| blank != Some(*i));
+                assert!(
+                    given.all(|(_, v)| (least..=most).contains(v)),
+                    "{start} {step}: {least} {most}"
+                );
+                let got = column.finish(&threads).unwrap();
+                let want = v.iter().enumerate().map(|(i, v)| match blank == Some(i) {
+                    true => CellValue::Null,
+                    false => CellValue::Int(*v),
+                });
+                assert!(
+                    got.iter().eq(want.collect::<Vec<_>>().iter()),
+                    "{start} {step} {blank:?}"
+                );
+            }
+        }
+    }
 }

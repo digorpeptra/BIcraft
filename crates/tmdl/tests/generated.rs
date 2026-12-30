@@ -26,6 +26,21 @@ fn generated_models_read_back_equal() {
     });
 }
 
+/// Documents by the names a disk tells apart: on a Mac, a file written over one whose name differs
+/// by letter case or by how its accents are written may keep the name it had.
+fn on_disk(docs: &[(String, String)]) -> Vec<(String, &str)> {
+    let name = |n: &str| {
+        if cfg!(target_os = "macos") {
+            bicraft_env::names::key(n)
+        } else {
+            n.to_string()
+        }
+    };
+    let mut all: Vec<_> = docs.iter().map(|(n, text)| (name(n), text.as_str())).collect();
+    all.sort();
+    all
+}
+
 /// A folder written over the one of another model holds the second model alone, whatever the
 /// names of their objects.
 #[test]
@@ -41,8 +56,14 @@ fn generated_folders_read_back_equal() {
             gen_model::same(&gen_model::as_tmdl(m), &gen_model::as_tmdl(&back))?;
         }
         let files = bicraft_tmdl::read_folder_documents(&dir).map_err(|e| e.to_string())?;
-        if files != bicraft_tmdl::write_documents(model) {
-            return Err("the folder holds other files than the model's documents".into());
+        let docs = bicraft_tmdl::write_documents(model);
+        if on_disk(&files) != on_disk(&docs) {
+            let names = |d: &[(String, String)]| d.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+            return Err(format!(
+                "the folder holds other files than the model's documents: {:?}, not {:?}",
+                names(&files),
+                names(&docs)
+            ));
         }
         mac_names::check(&dir)
     });

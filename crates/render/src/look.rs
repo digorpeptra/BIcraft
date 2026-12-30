@@ -10,8 +10,11 @@
 //! primitives, which the engine's golden tests compare. Animation is the TypeScript's alone: the
 //! renderer draws the last frame.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
+use crate::identity::{Identity, Mark};
 use crate::spec::{Deco, Prim, r2};
 
 /// BIcraft's own categorical palette (no theme of the report's own, or `palette: bicraft`), in
@@ -33,10 +36,24 @@ const STOCK_THEMES: [[&str; 8]; 2] = [
         "#01B8AA", "#374649", "#FD625E", "#F2C80F", "#5F6B6D", "#8AD4EB", "#FE9666", "#A66999",
     ],
 ];
-/// The light card's fill behind the plot (5.9:1 under the axis text).
-const CARD: &str = "#F7F6F3";
+/// The light card's fill and edge behind the plot, when it is asked (6.1:1 under the axis text).
+const CARD: &str = "#F5F7FA";
+pub(crate) const CARD_EDGE: &str = "#E1E5EB";
+/// The same before version 2.0.0.0 of the visuals, which drew the card by default.
+const EARLIER_CARD: &str = "#F7F6F3";
+pub(crate) const EARLIER_EDGE: &str = "#E9E8E3";
 /// The palette of the 1.x visuals: the Minimal preset's when the report gives no theme.
 pub const LEGACY_PALETTE: [&str; 8] = crate::spec::DEFAULT_PALETTE;
+/// The greys of the series that are not the one in colour (Bold), neighbours far apart, each 3:1 at
+/// least on white, and on a dark surface.
+const GREYS: [&str; 7] = [
+    "#8A9099", "#4C525B", "#6A7079", "#2E343D", "#7A8089", "#3D434C", "#5A6069",
+];
+const NIGHT_GREYS: [&str; 7] = [
+    "#7B7F87", "#C9CDD5", "#9FA3AB", "#E1E5ED", "#8C9098", "#B3B7BF", "#6C7078",
+];
+/// How many colours Bold's palette holds before it repeats: more than a legend names.
+const BOLD_COLORS: usize = 64;
 /// The presets, the first the default.
 pub const PRESETS: [&str; 3] = ["modern", "minimal", "bold"];
 /// Where the colours come from, the first the default.
@@ -66,29 +83,74 @@ pub struct Look {
     /// The categorical colours, in order (the theme's or BIcraft's).
     pub palette: Vec<String>,
     /// Axis tick and category text (at least 4.5:1 on white).
-    pub text: &'static str,
+    pub text: Tint,
     /// Values and names.
-    pub label: &'static str,
-    pub grid: &'static str,
-    pub axis: &'static str,
+    pub label: Tint,
+    pub grid: Tint,
+    pub axis: Tint,
     /// The surface the marks sit on (gaps and rings): the card's, else the report's.
     pub surface: String,
+    /// The report's surface under the visual.
+    pub back: String,
     /// The dark ink of a label inside a fill.
     pub dark: &'static str,
     /// A cell without data.
-    pub empty: &'static str,
+    pub empty: Tint,
     /// Qualitative bands, darkest first.
-    pub shades: [&'static str; 5],
+    pub shades: [Tint; 5],
     /// The report's surface is dark (a dark theme): light inks on dark greys.
     pub night: bool,
     /// A rounded card behind the plot.
     pub card: bool,
     /// Value labels on a rounded chip.
     pub pills: bool,
+    /// The report holds a version of the visual before 2.0.0.0, the plainer look: drawn as that
+    /// version draws in Power BI (docs/formats/visual-look.md "Reports saved with an earlier
+    /// version"). The TypeScript has no such drawing: the older package is its own.
+    pub earlier: bool,
+    /// Where the legend stands along its side, from its start (0) to its end (1), when it is set
+    /// (`legend.align`).
+    pub align: Option<f64>,
+    /// The name of the series in colour among the grey ones under Bold ("": the first).
+    pub focus: String,
     /// Sizes: axis ticks, names (categories, legends), value labels.
     pub tick: f64,
     pub name: f64,
     pub value: f64,
+    /// The visual identity it is drawn in (docs/formats/visual-identity.md), none by default.
+    pub id: Option<Arc<Identity>>,
+    /// The first colour of the palette, whose marks take the identity's own ink and paper.
+    pub lead: String,
+}
+
+/// A colour `#RRGGBB`, read as its text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Tint([u8; 7]);
+
+impl Tint {
+    /// `c`, black for what is no `#RRGGBB`.
+    pub(crate) fn new(c: &str) -> Tint {
+        Tint(c.as_bytes().try_into().unwrap_or(*b"#000000"))
+    }
+}
+
+impl std::ops::Deref for Tint {
+    type Target = str;
+    fn deref(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or(BLACK)
+    }
+}
+
+impl std::fmt::Display for Tint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl std::fmt::Debug for Tint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
 }
 
 fn is_color(c: &str) -> bool {
@@ -122,6 +184,16 @@ pub fn theme_json_bg(colors: &[String], background: &str) -> Value {
     serde_json::json!({"colors": colors, "background": background})
 }
 
+/// Where a legend may stand along its side (`legend.align`).
+pub const ALIGNS: [&str; 3] = ["start", "center", "end"];
+
+/// The place along its side the option `v` (one of [`ALIGNS`]) gives a legend, 0 to 1.
+pub(crate) fn along(v: Option<&Value>) -> Option<f64> {
+    let v = v?.as_str()?;
+    let i = ALIGNS.iter().position(|a| *a == v)?;
+    Some(i as f64 / 2.0)
+}
+
 /// Whether `colors` start with a stock Power BI theme's data colours.
 fn is_stock(colors: &[String]) -> bool {
     STOCK_THEMES
@@ -147,6 +219,7 @@ pub struct Options<'a> {
     pub motion: Option<&'a Value>,
     pub card: Option<&'a Value>,
     pub pills: Option<&'a Value>,
+    pub focus: Option<&'a Value>,
 }
 
 impl Look {
@@ -172,29 +245,41 @@ impl Look {
             colors
         };
         let flag = |v: Option<&Value>, def: bool| v.and_then(Value::as_bool).unwrap_or(def);
-        let card = flag(o.card, !minimal);
+        let earlier = theme
+            .and_then(|t| t.get("earlier"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // the card, the gradients and the shadows are drawn when they are asked
+        let dressed = earlier && !minimal;
+        let card = flag(o.card, dressed);
         let bg = dark_background(theme);
         let night = bg.is_some();
+        let back = bg.clone().unwrap_or_else(|| WHITE.to_string());
         let surface = match (card, bg) {
             (true, Some(b)) => mix(&b, WHITE, 0.06),
-            (true, None) => CARD.to_string(),
+            (true, None) => if earlier { EARLIER_CARD } else { CARD }.to_string(),
             (false, Some(b)) => b,
             (false, None) => WHITE.to_string(),
         };
         let pick = |n: &'static str, m: &'static str, d: &'static str| {
-            if night {
+            Tint::new(if night {
                 n
             } else if minimal {
                 m
             } else {
                 d
-            }
+            })
         };
-        Look {
+        let focus: String = o
+            .focus
+            .and_then(Value::as_str)
+            .map(|s| s.trim().chars().take(200).collect())
+            .unwrap_or_default();
+        let mut look = Look {
             preset: p,
             rounded: flag(o.rounded, !minimal),
-            gradient: flag(o.gradient, !minimal),
-            shadow: flag(o.shadow, !minimal),
+            gradient: flag(o.gradient, dressed),
+            shadow: flag(o.shadow, dressed),
             motion: flag(o.motion, !minimal),
             palette: pal,
             text: pick("#CFCEC4", "#555555", "#5F5E5A"),
@@ -202,7 +287,8 @@ impl Look {
             grid: pick("#3B3A37", "#E5E5E5", "#E8E7E2"),
             axis: pick("#5E5D58", "#B3B3B3", "#C8C7C0"),
             surface,
-            dark: if minimal { "#252423" } else { BLACK },
+            back,
+            dark: if minimal && earlier { "#252423" } else { BLACK },
             empty: pick("#34332F", "#EFEFEF", "#F0EFEB"),
             shades: if night {
                 ["#6E6D68", "#5E5D59", "#4F4E4A", "#43423F", "#393835"]
@@ -210,17 +296,44 @@ impl Look {
                 ["#9E9E9E", "#BDBDBD", "#D3D3D3", "#E4E4E4", "#F0F0F0"]
             } else {
                 ["#C4C3BC", "#D5D4CE", "#E2E1DC", "#ECEBE7", "#F5F4F1"]
-            },
+            }
+            .map(Tint::new),
             night,
             card,
-            pills: flag(o.pills, p == Preset::Bold),
-            tick: if minimal { 10.0 } else { 11.0 },
-            name: if minimal { 11.0 } else { 12.0 },
+            pills: flag(o.pills, earlier && p == Preset::Bold),
+            earlier,
+            align: None,
+            focus,
+            id: None,
+            lead: String::new(),
+            tick: match p {
+                Preset::Minimal => 10.0,
+                Preset::Bold if !earlier => 12.0,
+                _ => 11.0,
+            },
+            name: match p {
+                Preset::Minimal => 11.0,
+                Preset::Bold if !earlier => 13.0,
+                _ => 12.0,
+            },
             value: match p {
                 Preset::Minimal => 10.0,
                 Preset::Modern => 11.0,
-                Preset::Bold => 12.0,
+                Preset::Bold => {
+                    if earlier {
+                        12.0
+                    } else {
+                        15.0
+                    }
+                }
             },
+        };
+        if look.staged() {
+            look.palette = look.one_in_color(0, true);
+        }
+        match Identity::of(theme.and_then(|t| t.get("identity"))) {
+            Some(id) => crate::identity::wear(look, id),
+            None => look,
         }
     }
 
@@ -238,6 +351,7 @@ impl Look {
                 motion: g("animation"),
                 card: g("card"),
                 pills: g("pills"),
+                focus: g("focus"),
             },
             theme,
         )
@@ -245,7 +359,7 @@ impl Look {
 
     /// The look of a chart pack visual, whose options are flat (`stylePreset`, `styleRounded`…).
     pub fn flat(o: &Value, theme: Option<&Value>) -> Look {
-        Look::new(
+        let mut k = Look::new(
             Options {
                 preset: o.get("stylePreset"),
                 palette: o.get("stylePalette"),
@@ -255,9 +369,68 @@ impl Look {
                 motion: o.get("styleAnimation"),
                 card: o.get("styleCard"),
                 pills: o.get("stylePills"),
+                focus: o.get("styleFocus"),
             },
             theme,
-        )
+        );
+        k.align = along(o.get("legendAlign"));
+        k
+    }
+
+    /// `now`, or `then` for a visual whose report holds an earlier version of it.
+    pub(crate) fn since<T>(&self, now: T, then: T) -> T {
+        if self.earlier { then } else { now }
+    }
+
+    /// Whether the visual is drawn for a presentation (Bold): large figures, thick strokes, one
+    /// series in colour among grey ones.
+    pub(crate) fn staged(&self) -> bool {
+        self.bold() && !self.earlier
+    }
+
+    /// The palette with its first colour at place `at` and greys elsewhere.
+    fn one_in_color(&self, at: usize, apart: bool) -> Vec<String> {
+        let greys = if self.night { NIGHT_GREYS } else { GREYS };
+        let lead = self.palette.iter().find(|c| !greys.contains(&c.as_str()));
+        let lead = lead.cloned().unwrap_or_else(|| self.color(0));
+        let mut greys = greys.iter().take(if apart { greys.len() } else { 1 }).cycle();
+        (0..BOLD_COLORS)
+            .map(|i| {
+                if i == at {
+                    lead.clone()
+                } else {
+                    greys.next().map_or_else(String::new, |g| (*g).to_string())
+                }
+            })
+            .collect()
+    }
+
+    /// The look for the series `names`: under Bold the one its `focus` names is in colour, the first
+    /// without one of that name.
+    pub(crate) fn led_by<'a>(self, names: impl IntoIterator<Item = &'a str>) -> Look {
+        if self.staged() && !self.focus.is_empty() {
+            let want = self.focus.to_lowercase();
+            let at = names
+                .into_iter()
+                .take(BOLD_COLORS)
+                .position(|n| n.trim().to_lowercase() == want);
+            if let Some(at) = at {
+                return self.led_at(at, true);
+            }
+        }
+        self
+    }
+
+    /// The look, whatever its preset, with the series at `at` in colour and the others in greys;
+    /// `apart`: neighbours in greys far apart, else one grey for all (they are named at their marks).
+    pub(crate) fn led_at(mut self, at: usize, apart: bool) -> Look {
+        self.palette = self.one_in_color(at, apart);
+        self
+    }
+
+    /// The height a legend's row takes besides its items, so that what follows stays 11 px away.
+    pub(crate) fn legend_gap(&self) -> f64 {
+        self.since(9.0, 0.0)
     }
 
     pub fn minimal(&self) -> bool {
@@ -281,8 +454,16 @@ impl Look {
     pub fn radius(&self) -> f64 {
         match (self.rounded, self.bold()) {
             (false, _) => 0.0,
-            (true, true) => 6.0,
-            (true, false) => 4.0,
+            (true, bold) => self.since(3.0, if bold { 6.0 } else { 4.0 }),
+        }
+    }
+
+    /// The width of a target's marker.
+    pub(crate) fn target_width(&self) -> f64 {
+        match self.preset {
+            Preset::Minimal => 2.0,
+            Preset::Bold => self.since(5.0, 3.0),
+            Preset::Modern => 3.0,
         }
     }
 
@@ -299,7 +480,7 @@ impl Look {
     pub fn stem_width(&self) -> f64 {
         match self.preset {
             Preset::Minimal => 2.0,
-            Preset::Bold => 5.0,
+            Preset::Bold => self.since(6.0, 5.0),
             Preset::Modern => 4.0,
         }
     }
@@ -308,7 +489,7 @@ impl Look {
     pub fn line_width(&self) -> f64 {
         match self.preset {
             Preset::Minimal => 2.0,
-            Preset::Bold => 3.0,
+            Preset::Bold => self.since(4.0, 3.0),
             Preset::Modern => 2.5,
         }
     }
@@ -330,8 +511,20 @@ impl Look {
         }
     }
 
+    /// A block between two others (a Sankey's node): a [`Look::bar`] with square corners.
+    pub fn block(&self, x: f64, y: f64, w: f64, h: f64, fill: &str) -> Prim {
+        let mut p = self.bar(x, y, w, h, fill, "");
+        if let Prim::Rect { deco, .. } = &mut p
+            && !self.earlier
+        {
+            deco.rx = 0.0;
+        }
+        p.marked(Mark::Block)
+    }
+
     /// A bar from a baseline: its corners rounded except on the side `sq` (`b`, `t`, `l`, `r`:
-    /// the baseline's; empty rounds all four), a gradient, Bold's crisp edge and shadow.
+    /// the baseline's; empty rounds all four), a gradient, Bold's shadow (an earlier version: and its
+    /// crisp edge).
     pub fn bar(&self, x: f64, y: f64, w: f64, h: f64, fill: &str, sq: &'static str) -> Prim {
         let r = self.radius().min(w / 2.0).min(h / 2.0);
         let bold = self.bold();
@@ -346,23 +539,23 @@ impl Look {
                 rx: if r >= 0.5 { r } else { 0.0 },
                 sq,
                 grad: self.grad_top(fill),
-                stroke: if bold {
+                stroke: if bold && self.earlier {
                     mix(fill, BLACK, 0.22)
                 } else {
                     String::new()
                 },
                 sw: 1.0,
                 shadow: if bold && self.shadow { 3.0 } else { 0.0 },
-                role: "",
-                ink: crate::inks::Ink::Plain,
+                ..Deco::default()
             },
         )
+        .marked(Mark::Bar(sq))
     }
 
-    /// A band behind a bar (a bullet's): no gradient, its corners rounded except on side `sq`
-    /// (`x`: none rounded).
+    /// A band behind a bar (a bullet's): square, no gradient (an earlier version: its corners rounded
+    /// except on side `sq`, `x` rounding none).
     pub fn band(&self, x: f64, y: f64, w: f64, h: f64, fill: &str, sq: &'static str) -> Prim {
-        let r = if sq == "x" {
+        let r = if sq == "x" || !self.earlier {
             0.0
         } else {
             self.radius().min(w / 2.0).min(h / 2.0)
@@ -386,9 +579,12 @@ impl Look {
     /// its edge in its colour (Minimal draws the edge as a separate path).
     pub fn boxed(&self, x: f64, y: f64, w: f64, h: f64, fill: &str) -> Prim {
         if self.minimal() && !self.rounded && !self.gradient {
-            return rect_d(x, y, w, h, fill, 0.3, Deco::default());
+            return rect_d(x, y, w, h, fill, 0.3, Deco::default()).marked(Mark::Area);
         }
-        let r = self.radius().min(w / 2.0).min(h / 2.0);
+        let r = self
+            .since(self.radius().min(2.0), self.radius())
+            .min(w / 2.0)
+            .min(h / 2.0);
         rect_d(
             x,
             y,
@@ -400,10 +596,15 @@ impl Look {
                 rx: if r >= 0.5 { r } else { 0.0 },
                 grad: self.grad_top(fill),
                 stroke: fill.to_string(),
-                sw: if self.bold() { 2.0 } else { 1.5 },
+                sw: match (self.bold(), self.earlier) {
+                    (true, false) => 3.0,
+                    (true, true) => 2.0,
+                    _ => 1.5,
+                },
                 ..Deco::default()
             },
         )
+        .marked(Mark::Area)
     }
 
     /// A tile of a grid or a mosaic: all corners rounded up to `max`, a softer gradient when
@@ -435,7 +636,7 @@ impl Look {
     }
 
     fn card_radius(&self) -> f64 {
-        if self.bold() { 10.0 } else { 8.0 }
+        self.since(6.0, if self.bold() { 10.0 } else { 8.0 })
     }
 
     /// A card (an organization chart's node): rounded, its hairline edge, a gentle shadow.
@@ -465,6 +666,7 @@ impl Look {
                 ..Deco::default()
             },
         )
+        .marked(Mark::Plate)
     }
 
     /// An accent strip down a card's left edge, its left corners rounded as the card's.
@@ -504,6 +706,7 @@ impl Look {
                 ..Deco::default()
             },
         )
+        .marked(Mark::Dot)
     }
 
     /// A large translucent disc (a Venn set): a gradient, its edge in its colour, a gentle shadow.
@@ -518,7 +721,11 @@ impl Look {
             Deco {
                 grad: self.grad_top(fill),
                 stroke: if m { String::new() } else { fill.to_string() },
-                sw: if self.bold() { 2.0 } else { 1.5 },
+                sw: match (self.bold(), self.earlier) {
+                    (true, false) => 3.0,
+                    (true, true) => 2.0,
+                    _ => 1.5,
+                },
                 shadow: match (self.shadow, self.bold()) {
                     (false, _) => 0.0,
                     (true, true) => 5.0,
@@ -527,6 +734,7 @@ impl Look {
                 ..Deco::default()
             },
         )
+        .marked(Mark::Area)
     }
 
     /// A legend swatch.
@@ -539,10 +747,15 @@ impl Look {
             fill,
             1.0,
             Deco {
-                rx: if self.rounded { s / 2.0 - 2.0 } else { 0.0 },
+                rx: if self.rounded {
+                    self.since(2.0, s / 2.0 - 2.0)
+                } else {
+                    0.0
+                },
                 ..Deco::default()
             },
         )
+        .marked(Mark::Swatch)
     }
 
     /// The card behind a `w`×`h` visual's plot (`None` without one): a rounded surface with a
@@ -554,12 +767,11 @@ impl Look {
         let edge = if self.night {
             mix(&self.surface, WHITE, 0.08)
         } else {
-            "#E9E8E3".to_string()
+            self.since(CARD_EDGE, EARLIER_EDGE).to_string()
         };
         let rx = match (self.rounded, self.bold()) {
             (false, _) => 0.0,
-            (true, true) => 14.0,
-            (true, false) => 12.0,
+            (true, bold) => self.since(8.0, if bold { 14.0 } else { 12.0 }),
         };
         Some(rect_d(
             1.0,
@@ -641,7 +853,7 @@ impl Look {
                 ty - ht / 2.0,
                 wd,
                 ht,
-                self.label,
+                &self.label,
                 1.0,
                 Deco {
                     rx: ht / 2.0,
@@ -649,9 +861,13 @@ impl Look {
                     ..Deco::default()
                 },
             ));
-            ink = self.on(self.label, self.label);
+            ink = self.on(&self.label, &self.label);
         }
-        out.push(text_w(tx, ty, s, size, &ink, anchor, 0.0, self.value_weight()));
+        let mut t = text_w(tx, ty, s, size, &ink, anchor, 0.0, self.value_weight());
+        if let Prim::Text { font, .. } = &mut t {
+            font.value = true;
+        }
+        out.push(t);
         out.len() - 1
     }
 }
@@ -833,7 +1049,11 @@ mod tests {
     fn presets_and_switches() {
         let m = Look::of(None, None);
         assert_eq!(m.preset, Preset::Modern);
-        assert!(m.rounded && m.gradient && m.shadow && m.motion);
+        // plain, until the card, the gradients or the shadows are asked
+        assert!(m.rounded && m.motion && !m.gradient && !m.shadow && !m.card);
+        let asked = json!({"gradient": true, "shadow": true, "card": true});
+        let asked = Look::of(Some(&asked), None);
+        assert!(asked.gradient && asked.shadow && asked.card);
         assert_eq!(m.palette[0], BICRAFT_PALETTE[0]);
         let min = Look::of(Some(&json!({"preset": "minimal"})), None);
         assert!(!min.rounded && !min.gradient && !min.shadow && !min.motion);
@@ -865,8 +1085,8 @@ mod tests {
             Look::of(None, None),
             Look::of(Some(&json!({"preset": "minimal"})), None),
         ] {
-            assert!(contrast(k.text, WHITE) >= 4.5, "{}", k.text);
-            assert!(contrast(k.label, WHITE) >= 4.5, "{}", k.label);
+            assert!(contrast(&k.text, WHITE) >= 4.5, "{}", k.text);
+            assert!(contrast(&k.label, WHITE) >= 4.5, "{}", k.label);
         }
         let k = Look::of(None, None);
         for c in BICRAFT_PALETTE
@@ -888,9 +1108,14 @@ mod tests {
             for style in [json!({}), json!({"card": false}), json!({"preset": "bold"})] {
                 let k = Look::of(Some(&style), Some(&theme));
                 assert!(k.night, "{bg}");
-                assert!(contrast(k.text, &k.surface) >= 4.5, "{} on {}", k.text, k.surface);
                 assert!(
-                    contrast(k.label, &k.surface) >= 4.5,
+                    contrast(&k.text, &k.surface) >= 4.5,
+                    "{} on {}",
+                    k.text,
+                    k.surface
+                );
+                assert!(
+                    contrast(&k.label, &k.surface) >= 4.5,
                     "{} on {}",
                     k.label,
                     k.surface
@@ -913,12 +1138,16 @@ mod tests {
         assert_eq!(min.palette[0], STOCK_THEMES[0][0]);
         assert!(!min.card && !min.pills);
         let m = Look::of(None, None);
-        assert!(m.card && !m.pills);
-        let b = Look::of(Some(&json!({"preset": "bold"})), None);
-        assert!(b.card && b.pills);
+        assert!(!m.card && !m.pills);
+        let b = Look::of(Some(&json!({"preset": "bold", "pills": true})), None);
+        assert!(!b.card && b.pills);
+        // a visual of an earlier version had them, unless its report says otherwise
+        let then = json!({"earlier": true});
+        let bold = Look::of(Some(&json!({"preset": "bold"})), Some(&then));
+        assert!(bold.card && bold.pills && bold.gradient && bold.shadow);
         let off = Look::of(
             Some(&json!({"preset": "bold", "card": false, "pills": false})),
-            None,
+            Some(&then),
         );
         assert!(!off.card && !off.pills);
         // the chip's ink reads on the chip
@@ -938,9 +1167,12 @@ mod tests {
         );
         let m = Look::of(None, None);
         let b = m.bar(0.0, 0.0, 20.0, 50.0, "#2A78D6", "b").json();
-        assert_eq!(b["rx"], json!(4.0));
+        assert!(b["rx"].as_f64().is_some_and(|r| r > 0.0 && r <= 4.0));
         assert_eq!(b["sq"], json!("b"));
-        assert_eq!(b["grad"], json!(mix("#2A78D6", WHITE, 0.22)));
+        assert!(b.get("grad").is_none());
+        let shaded = Look::of(Some(&json!({"gradient": true})), None);
+        let shaded = shaded.bar(0.0, 0.0, 20.0, 50.0, "#2A78D6", "b").json();
+        assert_eq!(shaded["grad"], json!(mix("#2A78D6", WHITE, 0.22)));
         assert!(b.get("stroke").is_none() && b.get("shadow").is_none());
         // a bar thinner than its radius is rounded to half its width
         assert_eq!(

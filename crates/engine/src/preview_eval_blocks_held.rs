@@ -8,16 +8,18 @@
 use bicraft_env::seams::Seam;
 use std::sync::Arc;
 
+use bicraft_dax::ast::Expr;
+use bicraft_model::DataType;
 use bicraft_scan as scan;
 use bicraft_scan::ByValue;
 use bicraft_scan::pool::Once as _;
 use bicraft_vertipaq::CellValue;
 
-use super::super::super::super::store::ColData;
-use super::super::super::{currency, whole};
-use super::super::Engine;
-use super::P;
+use super::super::super::super::store::{ByRow, ColData, WaitingColumn};
+use super::super::super::{batch, currency, whole};
+use super::super::{ColId, Engine, Fail, Scope, TabId};
 use super::vectors::Rel;
+use super::{P, Table};
 use crate::preview::seam;
 
 /// Fewest values of a column held so: their table is past the second-level cache of a core.
@@ -160,6 +162,76 @@ impl Within {
 }
 
 impl Engine<'_, '_> {
+    /// The column `c` of a table just imported, when it waits with a number of its own on nearly each row.
+    fn waits_by_row(&mut self, c: ColId) -> Option<Arc<WaitingColumn>> {
+        let info = self.cols.get(c)?;
+        // (a role may hide a column, or some of its rows: who reads the codes knows)
+        if !batch::on() || info.data.is_some() || info.row_number || self.ctx.st.security.is_some() {
+            return None;
+        }
+        let (t, name) = (info.table, info.name.to_lowercase());
+        let waiting = Arc::clone(self.waiting(t)?.waiting.get(&name)?);
+        waiting.is_by_row().then_some(waiting)
+    }
+
+    /// Whether an expression reads the number of each row of `c` without a code of it ([`Engine::numbers_as_read`]).
+    pub(in crate::preview::general) fn is_read_by_row(&mut self, c: ColId) -> bool {
+        self.waits_by_row(c).is_some_and(|w| match w.by_row_made() {
+            Some(made) => made.is_some(),
+            None => matches!(
+                self.col_type(c),
+                Some(DataType::Int64 | DataType::Decimal | DataType::Double)
+            ),
+        })
+    }
+
+    /// Whether the row expression `body` over `t` reads such a column.
+    pub(in crate::preview::general) fn reads_rows_as_kept(
+        &mut self,
+        body: &Expr,
+        t: TabId,
+        s: &Scope,
+    ) -> Result<bool, Fail> {
+        let mut deps = Vec::new();
+        let told = self.waiting(t).is_some() && self.row_deps(s.fc, body, t, s.env, &mut deps, 0)?;
+        Ok(told && self.are_read_by_row(&deps))
+    }
+
+    /// Whether an expression over the columns `cols` is to read some of them by row. One of whole numbers or amounts alone, beside
+    /// columns of few values, is added up by the codes of the others several times faster, once and for all its codes are there.
+    pub(in crate::preview::general) fn are_read_by_row(&mut self, cols: &[ColId]) -> bool {
+        let by_row: Vec<ColId> = cols.iter().copied().filter(|c| self.is_read_by_row(*c)).collect();
+        let exact = |c: &ColId| self.col_type(*c) != Some(DataType::Double);
+        by_row.len() > 1 || !by_row.iter().all(exact)
+    }
+
+    /// The numbers of a column just imported, one for each row, made from its rows as they were read: it has one of its own on
+    /// nearly each, and their codes would take several times longer to make and tell an expression nothing. `None`: another column.
+    pub(super) fn numbers_as_read(&mut self, c: ColId) -> Option<Table> {
+        let waiting = self.waits_by_row(c)?;
+        let ty = self.col_type(c)?;
+        if waiting.by_row_made().is_none() {
+            let n = waiting.as_kept()?.len();
+            if !self.keep_soft(&|| "a column's numbers by row".into(), n.saturating_mul(8)) {
+                return None;
+            }
+        }
+        let made = match (waiting.by_row()?, ty) {
+            // (a whole number under 2^52 is one a double holds)
+            (ByRow::Reals(v, blank), DataType::Double) if v.keeps_every_row() => Table::Rows(v, blank),
+            (ByRow::Wholes(of, cur), DataType::Int64 | DataType::Decimal) => {
+                let held = Held { of, cur };
+                let own = cur == (ty == DataType::Decimal);
+                let exact = own && (cur || held.most() < whole::FROM as f64);
+                Table::Held(exact.then_some(held)?)
+            }
+            _ => return None,
+        };
+        #[cfg(test)]
+        AS_READ.with(|h| h.set(h.get().saturating_add(1)));
+        Some(made)
+    }
+
     /// The numbers of `d` one for each row, made once and kept with it while there is room. `None`: another column than one
     /// of whole numbers or amounts with nearly as many values as rows, numbers too far apart, or ones a double may
     /// not hold; or its stored ids say its values already.
@@ -201,6 +273,8 @@ impl Engine<'_, '_> {
 #[cfg(test)]
 thread_local! {
     static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Columns given to expressions as they were read.
+    pub(in crate::preview::general) static AS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How many times an expression was given a column so.

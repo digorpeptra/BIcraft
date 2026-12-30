@@ -29,6 +29,7 @@ const SHARED: &[(&str, &str)] = &[
 const LAYOUTS: &[(&str, &str)] = &[
     ("layouts.ts", include_str!("table_pack/layouts.ts")),
     card::LAYOUT,
+    card::RANKING,
     slicer::LAYOUT,
     matrix::LAYOUT,
 ];
@@ -74,7 +75,7 @@ pub fn layout_script() -> Result<String, String> {
     add_sources(&mut files);
     files.insert("src/kit.ts".to_string(), crate::chart_pack::KIT_TS.to_string());
     files.insert("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string());
-    crate::visual_runtime::add_sources(&mut files);
+    crate::visual_runtime::add_sources(&mut files, "");
     bicraft_tsbuild::bundle(&files, "src/layouts.ts").map(|o| o.js)
 }
 

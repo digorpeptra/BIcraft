@@ -519,8 +519,19 @@ impl Conn {
             .ok_or_else(|| self.protocol("a reply without its operation"))
     }
 
-    /// Waits for the operation `op` to finish, polling its status.
+    /// Waits for the operation `op` to finish, polling its status; one nobody waits for any more is cancelled.
     fn wait(&mut self, op: &Fields) -> Result<(), ConnectError> {
+        let done = self.wait_for(op);
+        // (over TCP, a call whose answer was not read leaves the connection in the middle of it)
+        if done.is_err() && matches!(self.wire, Wire::Http { .. }) {
+            bicraft_env::deadline::tell_stopped(|| {
+                let _ = self.call(method::CANCEL_OPERATION, cli::on_operation(op));
+            });
+        }
+        done
+    }
+
+    fn wait_for(&mut self, op: &Fields) -> Result<(), ConnectError> {
         let deadline = Instant::now() + self.command_timeout;
         let mut delay = Duration::from_millis(10);
         loop {
@@ -555,7 +566,7 @@ impl Conn {
                     ),
                 ));
             }
-            std::thread::sleep(delay);
+            bicraft_env::deadline::sleep(delay);
             delay = (delay * 2).min(Duration::from_secs(1));
         }
     }

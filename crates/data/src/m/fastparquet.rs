@@ -33,8 +33,8 @@
 //! the evaluator runs the query.
 
 use bicraft_parquet::{
-    Budget, ColumnType, ColumnValues, FileSource, Reader, TextPart, TextValues, Texts, Validity,
-    Value as PqValue,
+    Budget, ColumnType, ColumnValues, Few, FileSource, Of, Over, Reader, TextPart, TextValues, Texts,
+    Validity, Value as PqValue, Wholes,
 };
 
 use super::convert::CultureInfo;
@@ -49,7 +49,7 @@ use crate::csvscan;
 use crate::stamp::Losing;
 use crate::value as cv;
 use crate::{CellValue, Chunk, DataType, DateKind, Error, Indexed, SourceOptions, TableData, Values};
-use bicraft_vertipaq::{KeptRows, TextRows};
+use bicraft_vertipaq::{KeptRows, NumberKind, OverLeast, TextRows, Utf8};
 
 /// The columns `main` gives when it has the shape of a query read here and a load leaves none of them out.
 pub(super) fn columns(main: &super::ast::Expr, interp: &mut Interp, opts: &SourceOptions) -> Option<Columns> {
@@ -171,7 +171,7 @@ fn load(
         tys.push(ty);
     }
     if packed && sink.is_some() {
-        reader.mark_texts(bicraft_vertipaq::text_marks, opts.later);
+        reader.mark_texts(bicraft_vertipaq::page_marks, opts.later);
     }
     // the type of an untyped column comes from all its values, not from those of some rows: with a
     // sink, the evaluator reads the file
@@ -198,6 +198,9 @@ fn load(
             losing: c.losing.clone(),
             ty: *ty,
         });
+    }
+    if packed && sink.is_some() && opts.later {
+        reader.keep_few(cols.iter().zip(&tys).map(|(c, ty)| few_of(c, *ty)).collect());
     }
     let culture = query.shaping.culture_or(&interp.culture);
     let caps = pq::caps(&interp.limits);
@@ -433,7 +436,7 @@ fn convert_column(
     if let ColumnValues::Coded { entries, codes } = &column
         && packed
         && let Some(Ok((values, 0))) = convert_column((**entries).clone(), ty, c, (culture, nulls, false))
-        && let Ok(coded) = bicraft_vertipaq::CodedColumn::from_codes(values.into_cells(), codes.clone())
+        && let Ok(coded) = bicraft_vertipaq::CodedColumn::from_codes(values.into_cells(), codes.to_wide())
     {
         // each entry converted once; with one that is an error, or the evaluator's to report, by
         // the rows, which may not use it
@@ -458,7 +461,7 @@ fn convert_column(
     let dates = c.declared == Some(DataType::DateTime) && c.to.is_none();
     let done = match column {
         // decoded above
-        ColumnValues::Coded { .. } => None,
+        ColumnValues::Coded { .. } | ColumnValues::Few { .. } => None,
         ColumnValues::Null { .. } => {
             for _ in 0..rows {
                 cells.blank();
@@ -572,7 +575,7 @@ fn convert_column(
                 valid,
             } => plain_text(&mut cells, &offsets, &bytes, &valid, rows, texts),
             // put in the form above
-            TextValues::Pages { .. } => None,
+            TextValues::Pages { .. } | TextValues::Few { .. } => None,
         },
     };
     done?;
@@ -742,8 +745,20 @@ fn pack(column: ColumnValues, c: &Conv, later: bool) -> Result<Result<Values, Er
     // the compact values are enough for the valid rows (else the general path reports it)
     let enough = |len: usize, valid: &Validity| len >= rows.saturating_sub(valid.nulls());
     match column {
+        ColumnValues::Few { numbers, of, valid } => {
+            match few_kind(of, &numbers, c, rows).filter(|_| enough(numbers.len(), &valid)) {
+                Some((kind, data_type)) => {
+                    Ok(kept_few(numbers, kind, &valid).map(|rows| Values::of_kept(rows, data_type)))
+                }
+                None => pack(ColumnValues::Few { numbers, of, valid }.decode(), c, later),
+            }
+        }
         ColumnValues::Coded { entries, codes } => match pack(*entries, c, false) {
-            Ok(Ok(entries)) => Ok(Ok(Values::Indexed(Box::new(Indexed::new(entries, codes))))),
+            Ok(Ok(entries)) if later && !entries.is_empty() => Ok(few_indexed(entries, codes, c.declared)),
+            Ok(Ok(entries)) => Ok(Ok(Values::Indexed(Box::new(Indexed::new(
+                entries,
+                codes.to_wide(),
+            ))))),
             Ok(Err(e)) => Ok(Err(e)),
             Err(entries) => Err(ColumnValues::Coded {
                 entries: Box::new(entries),
@@ -857,6 +872,32 @@ fn pack(column: ColumnValues, c: &Conv, later: bool) -> Result<Result<Values, Er
                 }),
             }
         }
+        ColumnValues::Text(TextValues::Few {
+            entries,
+            used,
+            codes,
+            valid,
+        }) => {
+            // (blanks alone are of any type)
+            let own = later && plain(DataType::String) && !used.is_empty();
+            let texts: Option<Vec<&str>> = used.iter().map(|at| entries.get(*at as usize)).collect();
+            let kept = texts
+                .filter(|_| own)
+                .and_then(|texts| KeptRows::of_few_texts(texts.into_iter(), over_least(codes.clone())));
+            if let Some(kept) = kept {
+                return Ok(Ok(Values::of_kept(kept, DataType::String)));
+            }
+            let few = TextValues::Few {
+                entries,
+                used,
+                codes,
+                valid,
+            };
+            match few.clone().without_gaps() {
+                Ok(text) => pack(ColumnValues::Text(text), c, later),
+                Err(_) => Err(ColumnValues::Text(few)),
+            }
+        }
         ColumnValues::Text(TextValues::Pages { parts, valid }) if later && plain(DataType::String) => {
             match parted_rows(parts, &valid) {
                 Ok(rows) => Ok(Ok(Values::of_kept(KeptRows::of_texts(rows), DataType::String))),
@@ -870,6 +911,105 @@ fn pack(column: ColumnValues, c: &Conv, later: bool) -> Result<Result<Values, Er
         },
         other => Err(other),
     }
+}
+
+/// The most digits after the point of the decimals kept in few bytes: those of a currency.
+const FEW_DECIMALS: u32 = 4;
+
+/// What the reader is asked of a column that may never be read, of type `ty`: the numbers that load as they are in few bytes, those of
+/// a currency with its four decimals.
+fn few_of(c: &Conv, ty: ColumnType) -> Option<Few> {
+    let few = |scale| Few {
+        scale,
+        most_scale: FEW_DECIMALS,
+        parts: &bicraft_vertipaq::PARTS,
+    };
+    let decimals = ty == ColumnType::Decimal;
+    match c.declared? {
+        DataType::Decimal if decimals && currency(c.to.as_ref()) => Some(few(Some(FEW_DECIMALS))),
+        DataType::Int64 | DataType::Double | DataType::DateTime if c.to.is_none() => Some(few(None)),
+        _ => None,
+    }
+}
+
+/// The kind of numbers, and how many of them make one, that numbers in few bytes load as, with the column's type; `None`: they do not
+/// load as they are.
+fn few_kind(of: Of, numbers: &Wholes, c: &Conv, rows: usize) -> Option<((NumberKind, f64, i64), DataType)> {
+    let plain = c.to.is_none();
+    let (kind, parts, from) = match (of, c.declared?) {
+        (Of::Whole, DataType::Int64) if plain => (NumberKind::Int, 1.0, 0),
+        (Of::Part(parts), DataType::Double) if plain => (NumberKind::Real, parts, 0),
+        // (what a decimal is as a double: its mantissa divided by this power)
+        (Of::Decimal { scale, .. }, DataType::Double) if plain && scale <= FEW_DECIMALS => {
+            (NumberKind::Real, 10f64.powi(i32::try_from(scale).ok()?), 0)
+        }
+        (Of::Decimal { scale, .. }, DataType::Decimal)
+            if currency(c.to.as_ref()) && scale == FEW_DECIMALS =>
+        {
+            (NumberKind::Decimal, 1.0, 0)
+        }
+        (Of::Day, DataType::DateTime) if plain => (NumberKind::DateTime, 1.0, pq::UNIX_DAY),
+        (Of::Moment(unit), DataType::DateTime) if plain => {
+            let a_day = cv::MS_PER_DAY.checked_div(unit)?;
+            (
+                NumberKind::DateTime,
+                a_day as f64,
+                pq::UNIX_DAY.checked_mul(a_day)?,
+            )
+        }
+        _ => return None,
+    };
+    let ends = (numbers.least.checked_add(from)?, numbers.most.checked_add(from)?);
+    // (those of the first day and of the last there may be)
+    let days = |n: i64| (n as f64 / parts).floor() as i64;
+    if kind == NumberKind::DateTime && (days(ends.0) < MIN_DAY || days(ends.1) > MAX_DAY) {
+        return None;
+    }
+    KeptRows::takes_wholes(kind, parts, ends, rows).then_some(((kind, parts, from), c.declared?))
+}
+
+/// Codes as the column takes them.
+fn over_least(codes: Over) -> OverLeast {
+    match codes {
+        Over::One(o) => OverLeast::One(o),
+        Over::Two(o) => OverLeast::Two(o),
+        Over::Four(o) => OverLeast::Four(o),
+    }
+}
+
+/// The rows that `codes` give among `entries`, numbers of a column of type `declared`, the codes as they are.
+fn few_indexed(entries: Values, codes: Over, declared: Option<DataType>) -> Result<Values, Error> {
+    let refused = || Error::LimitExceeded("a code out of range".into());
+    match (entries.into_rows(), declared) {
+        (Ok(entries), Some(data_type)) => {
+            let kept = KeptRows::of_few_indexed(entries, over_least(codes)).ok_or_else(refused)?;
+            Ok(Values::of_kept(kept, data_type))
+        }
+        (Ok(entries), None) => Ok(Values::Indexed(Box::new(Indexed::new(
+            entries.into(),
+            codes.to_wide(),
+        )))),
+        (Err(entries), _) => Ok(Values::Indexed(Box::new(Indexed::new(*entries, codes.to_wide())))),
+    }
+}
+
+/// Compact numbers in few bytes as the rows of a column, those that `valid` says hold none being blank.
+fn kept_few(
+    numbers: Wholes,
+    (kind, parts, from): (NumberKind, f64, i64),
+    valid: &Validity,
+) -> Result<KeptRows, Error> {
+    let rows = valid.rows();
+    let ends = (
+        numbers.least.saturating_add(from),
+        numbers.most.saturating_add(from),
+    );
+    let (over, blank) = match numbers.over {
+        Over::One(o) => spread(o, valid, rows).map(|(o, blank)| (OverLeast::One(o), blank)),
+        Over::Two(o) => spread(o, valid, rows).map(|(o, blank)| (OverLeast::Two(o), blank)),
+        Over::Four(o) => spread(o, valid, rows).map(|(o, blank)| (OverLeast::Four(o), blank)),
+    }?;
+    Ok(KeptRows::of_wholes((kind, parts), ends, over, blank))
 }
 
 /// A text column's rows ([`TextRows`]): each distinct text once, or the column's own buffer when most rows
@@ -897,17 +1037,20 @@ fn text_rows(text: TextValues, rows: usize) -> Result<TextRows, TextValues> {
         Ok(text) => looked_up((Some(text), text.as_bytes()), &offsets, &valid, rows),
         Err(e) => looked_up((None, e.as_bytes()), &offsets, &valid, rows),
     };
-    let (offsets, whole) = match (looked, whole) {
-        (Looked::Up(out), _) => return Ok(out),
-        (Looked::Apart, Ok(text)) => match TextRows::of_buffer(text, offsets, |row| valid.is_valid(row)) {
-            Ok(out) => return Ok(out),
-            Err((text, offsets)) => (offsets, Ok(text)),
-        },
-        (_, whole) => (offsets, whole),
+    let (offsets, bytes) = match (looked, whole) {
+        (Looked::Up(out), _) => return Ok(*out),
+        (Looked::Apart, Ok(text)) => {
+            match TextRows::of_buffer(text.into(), offsets, |row| valid.is_valid(row)) {
+                Ok(out) => return Ok(out),
+                Err((text, offsets)) => (offsets, text.into_bytes()),
+            }
+        }
+        (_, Ok(text)) => (offsets, text.into_bytes()),
+        (_, Err(e)) => (offsets, e.into_bytes()),
     };
     Err(TextValues::Plain {
         offsets,
-        bytes: whole.map_or_else(std::string::FromUtf8Error::into_bytes, String::into_bytes),
+        bytes,
         valid,
     })
 }
@@ -963,7 +1106,9 @@ fn paged_rows(pages: TextValues, rows: usize) -> Result<TextRows, TextValues> {
     if out.len() == rows {
         return Ok(out);
     }
-    match TextRows::of_pages(text, (ends, marks), (start, GAP), rows, |row| valid.is_valid(row)) {
+    match TextRows::of_pages(text.into(), (ends, marks), (start, GAP), rows, |row| {
+        valid.is_valid(row)
+    }) {
         Ok(out) => Ok(out),
         Err((text, ends)) => back(TextPart {
             start,
@@ -982,18 +1127,20 @@ fn parted_rows(parts: Vec<TextPart>, valid: &Validity) -> Result<Vec<TextRows>, 
     if texts != valid.rows().saturating_sub(valid.nulls()) {
         return Err(parts);
     }
-    // (texts that come again, before the bytes of all of them are checked)
+    // (texts that come again)
     let pages: Vec<(&[u8], u32, &[u32])> = parts.iter().map(|p| (&*p.bytes, p.start, &*p.ends)).collect();
-    if let Some(rows) = TextRows::shared_pages(&pages, GAP, valid.rows(), |row| valid.is_valid(row)) {
+    let marks = parts.iter().fold(0, |all, p| all | p.marks);
+    let all = (&*pages, marks);
+    if let Some(rows) = TextRows::shared_pages(all, GAP, valid.rows(), |row| valid.is_valid(row)) {
         return Ok(vec![rows]);
     }
-    let mut all: Vec<(String, TextPart)> = Vec::with_capacity(parts.len());
+    let mut all: Vec<(Utf8, TextPart)> = Vec::with_capacity(parts.len());
     let mut parts = parts.into_iter();
     while let Some(mut part) = parts.next() {
-        match String::from_utf8(std::mem::take(&mut part.bytes)) {
+        match Utf8::marked(std::mem::take(&mut part.bytes), part.marks) {
             Ok(text) => all.push((text, part)),
-            Err(e) => {
-                part.bytes = e.into_bytes();
+            Err(bytes) => {
+                part.bytes = bytes;
                 let read = all.into_iter().map(|(text, mut part)| {
                     part.bytes = text.into_bytes();
                     part
@@ -1028,7 +1175,7 @@ fn parted_rows(parts: Vec<TextPart>, valid: &Validity) -> Result<Vec<TextRows>, 
 
 /// What looking a column's texts up gave.
 enum Looked {
-    Up(TextRows),
+    Up(Box<TextRows>),
     /// Among the first rows, most have a text of their own.
     Apart,
     /// A row is out of the buffer, or the texts are too long.
@@ -1067,7 +1214,7 @@ fn looked_up(
         }
     }
     if out.len() == rows {
-        Looked::Up(out)
+        Looked::Up(Box::new(out))
     } else {
         Looked::Refused
     }

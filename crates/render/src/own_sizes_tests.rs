@@ -235,7 +235,11 @@ fn own_visuals_draw_their_data_and_readable_texts_at_every_size() {
                 errors.push(format!("{name}: `{}` lies over `{}`", t.s, u.s));
             }
             for k in [0.1, 0.5, 0.9] {
-                let under = seen(&o.prims[..t.at], page, l + (r - l) * k, (top + foot) / 2.0);
+                // (a word over a map has the colour of its halo around it)
+                let under = match &o.prims[t.at] {
+                    Prim::Text { font, .. } if !font.halo.is_empty() => font.halo.clone(),
+                    _ => seen(&o.prims[..t.at], page, l + (r - l) * k, (top + foot) / 2.0),
+                };
                 if look::contrast(t.fill, &under) < 4.5 {
                     errors.push(format!("{name}: `{}` in {} on {under}", t.s, t.fill));
                     break;
@@ -338,6 +342,14 @@ fn own_visuals_count_the_items_without_room() {
             "calendar" => of("day") + left("Days not drawn"),
             "mekko" => of("category") + left("Categories grouped as Other"),
             "org" => of("id"),
+            // a density cell holds several rows
+            "scatter" if c.name.contains("density") => {
+                let rows = c.out.hits.iter().filter_map(|(h, _)| h["rows"].as_array());
+                rows.flatten()
+                    .map(Value::to_string)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+            }
             "scatter" | "linearea" | "card" | "slicer" | "matrix" | "spec" => of("row"),
             // a node a link's end; a set, a bin: each sums its rows
             _ => continue,
@@ -558,6 +570,10 @@ fn the_line_follows_the_scroll() {
     let mut errors = Vec::new();
     for kind in SCROLLED {
         for (way, mut v) in ways(kind) {
+            if way == "usual range" {
+                // (these gauges have no trend, which the line says beside)
+                continue;
+            }
             scroll_to(kind, &mut v, 120);
             for [w, h] in SIZES {
                 let o = draw(kind, &v, w, h);

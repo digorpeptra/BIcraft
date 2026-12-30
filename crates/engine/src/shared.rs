@@ -189,6 +189,7 @@ static SHARED: &[Entry] = &[
     ),
     ("visual.copy", crate::canvas_edit::visual_copy, &[]),
     ("theme.get", crate::theme_edit::theme_get, &[]),
+    ("identity.list", crate::identity::identity_list, &[]),
     ("dax.validate_query", crate::commands::dax_validate_query, &[]),
     ("dax.queries", crate::dax_queries::dax_queries, &[]),
     ("dax.format", crate::dax_queries::dax_format, &[]),
@@ -259,6 +260,8 @@ impl Session {
         };
         let _cancel = crate::call_scope::cancel(cancel);
         let _within = self.within_limits([id]);
+        let _scripts = crate::call_scope::scripts_kept();
+        let _question = crate::call_scope::question();
         let result = match crate::sandbox::prepare(self.server.as_ref(), cmd, params) {
             Err(e) => Err(e),
             Ok(params) => {

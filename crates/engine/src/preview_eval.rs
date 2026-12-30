@@ -1352,6 +1352,20 @@ impl Combos {
         }
     }
 
+    /// `n` combinations from the `from`-th on, or those there are.
+    fn part(&self, from: usize, n: usize) -> Combos {
+        let len = n.min(self.len.saturating_sub(from));
+        let at = from.saturating_mul(self.width);
+        let codes = self
+            .codes
+            .get(at..at.saturating_add(len.saturating_mul(self.width)));
+        Combos {
+            len,
+            codes: ListCodes::Own(codes.unwrap_or(&[]).to_vec()),
+            ..Combos::new(self.width)
+        }
+    }
+
     /// Appends one combination (missing codes are 0, extra ones ignored).
     fn push(&mut self, c: &[u32]) {
         let codes = self.codes.own();
@@ -1963,13 +1977,14 @@ struct Engine<'c, 'a> {
     /// The query has one value ([`Engine::one_cell`]): a filter on a column is read with the rows, not
     /// made a grouping of a scan that no other cell reads ([`Engine::filters_alone`]).
     alone: bool,
-    /// Each cell reads one group of the scan being asked for: a deviation is then made from the values of the
-    /// rows, not from the rows of each value ([`Engine::squares`]).
-    group_a_cell: bool,
     /// The columns that the list asked for shows and reads nowhere else (`preview_eval_shownrows.rs`).
     listed: BTreeSet<ColId>,
+    /// What orders that list first, a column of the same table.
+    listed_by: Option<ColId>,
     /// Those it read so, and how many times (`preview_eval_batch_asread.rs`).
     served: Vec<(ColId, usize)>,
+    /// The keys of relationships with tables that the question does not name.
+    unled: HashSet<ColId>,
     /// The different filters met on the rows of each small table, and on each column of many codes
     /// (content hashes, at most [`storage::ROW_FILTERS`]): once they are more, a grouped scan by the
     /// table's key or the column serves them all ([`Engine::many_filters`]).
@@ -2019,8 +2034,9 @@ struct Engine<'c, 'a> {
     shared: Vec<shared::Shared>,
     /// The values of the measures read deep below others, by what their filter context holds.
     met: HashMap<shared::Met, (Rc<MeasureDef>, V)>,
-    /// How many parts of the stack the evaluation took (`preview_eval_stack.rs`).
-    stack_parts: usize,
+    /// How many times the evaluation went on in another part of the stack, and the bytes of these (`preview_eval_stack.rs`).
+    stack_levels: usize,
+    stack_bytes: usize,
     /// The last periods whose distinct values or median were found (`preview_eval_running.rs`).
     running: Vec<storage::running::Running>,
     /// Who asked the old evaluator (`preview_eval_entered.rs`).
@@ -2452,9 +2468,10 @@ impl<'c, 'a> Engine<'c, 'a> {
             each_alone: false,
             one_filter: false,
             alone: false,
-            group_a_cell: false,
             listed: BTreeSet::new(),
+            listed_by: None,
             served: Vec::new(),
+            unled: HashSet::new(),
             row_filters: HashMap::new(),
             tuple_rows: Vec::new(),
             searched: HashMap::new(),
@@ -2474,7 +2491,8 @@ impl<'c, 'a> Engine<'c, 'a> {
             drawn: 0,
             shared: Vec::new(),
             met: HashMap::new(),
-            stack_parts: 0,
+            stack_levels: 0,
+            stack_bytes: 0,
             running: Vec::new(),
             entered: entered::Entered::default(),
         }
@@ -2770,7 +2788,11 @@ impl<'c, 'a> Engine<'c, 'a> {
     fn waiting(&mut self, t: TabId) -> Option<&super::store::LiteralTable> {
         // (the rows an import read are the table's from the first question on)
         let name = &self.tabs.get(t)?.name;
-        if self.ctx.s.read_rows.hold_more_than(0, name) {
+        let fetched = &self.ctx.s.read_rows.fetched;
+        let held = |name| {
+            super::store::model_table(self.ctx.model, name).is_some_and(|t| fetched.has(self.ctx.model, t))
+        };
+        if self.ctx.s.read_rows.hold_more_than(0, name) || (!fetched.is_empty() && held(name)) {
             self.rows(t).ok()?;
         }
         let (_, table) = self.ctx.st.literal.get(&self.tabs.get(t)?.lower)?;
@@ -3995,6 +4017,10 @@ impl<'c, 'a> Engine<'c, 'a> {
                     }
                 }
                 if lineage.len() == 1 {
+                    // (a few values looked for in a column that nobody numbered yet)
+                    if let Some(f) = self.among_as_read(first, rows.iter().filter_map(|r| r.first()))? {
+                        return Ok(vec![f]);
+                    }
                     let mut codes = Vec::with_capacity(rows.len());
                     let texts = rows.iter().filter_map(|r| match r.first() {
                         Some(V::Text(text)) => Some(text),
@@ -6000,7 +6026,7 @@ impl<'c, 'a> Engine<'c, 'a> {
         c: ColId,
         d: &ColData,
     ) -> Result<Option<Arc<Vec<Option<f64>>>>, Fail> {
-        if d.kinds().0 && !matches!(agg, Agg::Var | Agg::VarP | Agg::Percentile(_)) {
+        if d.kinds().0 && !matches!(agg, Agg::Percentile(_)) {
             return Ok(None);
         }
         self.nums(c).map(Some)
@@ -7506,6 +7532,10 @@ fn spread(
         let of = |(code, n): (u32, u64)| Some((nums.get(code as usize).copied().flatten()?, n));
         held.clone().filter_map(of)
     };
+    if agg.is_deviation() {
+        let var = bicraft_scan::variance_of(items(), agg.of_a_sample());
+        return Ok(more::deviated(agg.is_root(), var));
+    }
     // (one pass, and no list of the values: they are as many as the column's)
     let (mut count, mut sum) = (0u64, bicraft_scan::RealSum::NEW);
     items().for_each(|(x, n)| {
@@ -7537,28 +7567,35 @@ fn spread(
             let (a, b) = percentiles::two_from(&mut items, count.saturating_sub(1) / 2).unwrap_or((0.0, 0.0));
             V::Num(if count % 2 == 1 { a } else { (a + b) / 2.0 })
         }
-        _ => {
-            let mean = total / nf;
-            let squares = real_sum(items().map(|(x, n)| ((x - mean) * (x - mean), n)));
-            deviation(agg, count, squares)
-        }
+        // (a deviation is told above, a percentile before it)
+        _ => V::Blank,
     })
 }
 
-/// A standard deviation or a variance of `count` numbers, from the sum of the squares of what each is from
-/// their average. That of a sample of one is not a number (zero by zero), as Desktop's is (2.161.851.0).
-fn deviation(agg: Agg, count: u64, squares: f64) -> V {
-    let population = matches!(agg, Agg::StdDevP | Agg::VarP);
-    if count == 0 {
-        return V::Blank;
+/// What the numbers of some [`bicraft_scan::Moments`] are: whole multiples of 2^`unit`, of a ten-thousandth where they are
+/// amounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Scale {
+    unit: i32,
+    amounts: bool,
+}
+
+/// A standard deviation or a variance from the `moments` of the values. That of a sample of one is not a number (zero by
+/// zero), as Desktop's is (2.161.851.0), and an error for the deviation of an amount, which is one too: no Currency holds it.
+fn deviation(agg: Agg, moments: &bicraft_scan::Moments, scale: Scale) -> Result<V, Fail> {
+    if moments.count() == 0 {
+        return Ok(V::Blank);
     }
-    let n = count as f64;
-    let var = squares / if population { n } else { n - 1.0 };
-    V::Num(if matches!(agg, Agg::StdDev | Agg::StdDevP) {
-        var.sqrt()
-    } else {
-        var
-    })
+    let var = moments.variance_in(scale.unit, agg.of_a_sample());
+    if !scale.amounts {
+        return Ok(more::deviated(agg.is_root(), Some(var)));
+    }
+    let var = currency::of_squares(var);
+    match agg {
+        Agg::StdDev if moments.count() == 1 => Err(currency::Wrong::ByZero.into()),
+        Agg::StdDev | Agg::StdDevP => Ok(V::amount_of(currency::wide_from_f64(var.sqrt()))?),
+        _ => Ok(V::Num(var)),
+    }
 }
 
 /// The codes met and the visible rows of each, from the rows per code.
@@ -7571,7 +7608,7 @@ fn held_codes(counts: &[u64]) -> impl Iterator<Item = (u32, u64)> + Clone + '_ {
 
 /// `SUM`, `AVERAGE`, `MEDIAN`, `STDEV.S` of a Currency column (`held`: the codes met
 /// and the visible rows of each): Currency results, exact sums, rounded half away from zero to 4 decimals as the engine
-/// does. `VAR.S` is a double and takes the double path.
+/// does. `VAR.S` is a double.
 fn currency_aggregate(
     agg: Agg,
     values: &super::store::Values,
@@ -7619,19 +7656,15 @@ fn currency_aggregate(
             }
         }
         _ => {
-            let population = agg == Agg::StdDevP;
-            // (of a sample of one: zero divided by zero, which no Currency holds)
-            if count < 2 && !population {
-                return Err(currency::Wrong::ByZero.into());
-            }
-            let nf = count as f64;
-            // (the sum may not fit a Currency where the deviation does)
-            let mean = total as f64 / currency::SCALE / nf;
-            let ss = real_sum(items.iter().map(|(x, n)| {
-                let d = currency::to_f64(*x) - mean;
-                (d * d, *n)
-            }));
-            currency::wide_from_f64((ss / if population { nf } else { nf - 1.0 }).sqrt())
+            let mut moments = bicraft_scan::Moments::default();
+            items
+                .iter()
+                .for_each(|(x, n)| moments.add_times(i128::from(*x), *n));
+            let units = Scale {
+                unit: 0,
+                amounts: true,
+            };
+            return deviation(agg, &moments, units);
         }
     };
     Ok(V::amount_of(r)?)
@@ -7652,10 +7685,19 @@ fn val_v(v: &Val) -> V {
     }
 }
 
-/// How the texts of a filter's operand match the ones the filter lists: as its column stores
-/// texts (an imported column against a constant, [`same_value`]), or by `=` for `None` (a
-/// measure's value, a DirectQuery column).
+/// How the texts of a filter's operand match the filter's: as its column stores texts (an imported
+/// column against a constant, [`same_value`]), or by `=` for `None` (a measure's value).
 pub(super) type Texts = Option<bicraft_vertipaq::system::TextStorage>;
+
+/// [`Texts`] by the form of the condition.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Matched {
+    /// Those a list holds. A filter's are members of the column (groups a visual has, items picked): two that the column
+    /// keeps apart are two in the list, whichever way its table is read.
+    pub(super) listed: Texts,
+    /// The one a comparison has.
+    pub(super) compared: Texts,
+}
 
 /// What tells most texts apart from the ones a filter lists without their keys: a culture's keys
 /// cost more than the rest of a filter over a column of millions of texts.
@@ -7744,7 +7786,7 @@ impl CCond {
     pub(super) fn compile(
         c: &Cond,
         pos: &dyn Fn(&Operand) -> Option<usize>,
-        texts: &dyn Fn(&Operand) -> Texts,
+        texts: &dyn Fn(&Operand) -> Matched,
         lang: TextOrder,
     ) -> Option<CCond> {
         let both = |a: &Cond, b: &Cond| {
@@ -7756,7 +7798,11 @@ impl CCond {
         Some(match c {
             Cond::In { exprs, rows } => {
                 let at = exprs.iter().map(pos).collect::<Option<Vec<_>>>()?;
-                let texts = exprs.iter().map(texts).reduce(Option::and).flatten();
+                let texts = exprs
+                    .iter()
+                    .map(|o| texts(o).listed)
+                    .reduce(Option::and)
+                    .flatten();
                 let rows: Vec<Vec<V>> = rows.iter().map(|r| r.iter().map(val_v).collect()).collect();
                 let near = match texts {
                     Some(_) => (0..at.len())
@@ -7777,7 +7823,7 @@ impl CCond {
                     op: *op,
                     near: Near::to(std::iter::once(&right)),
                     right,
-                    texts: texts(left),
+                    texts: texts(left).compared,
                     lang,
                 }
             }
@@ -7865,7 +7911,7 @@ fn text_key(v: &V, texts: &Texts) -> Option<Key> {
     }
 }
 
-/// How the texts of the model column `c` of table `t` match a filter's ([`Texts`]).
+/// How the texts of a column of table `t` match a constant ([`Texts`]): by `=` where the table is DirectQuery.
 pub(super) fn column_texts(model: &SemanticModel, t: &str) -> Texts {
     let direct = model
         .tables
@@ -8167,8 +8213,11 @@ impl Engine<'_, '_> {
         let t = self.col_table(first)?;
         let model = self.model;
         let texts = |o: &Operand| match o {
-            Operand::Col { table, .. } => column_texts(model, table),
-            _ => None,
+            Operand::Col { table, .. } => Matched {
+                listed: Some(crate::datasrc::relationship_keys(model)),
+                compared: column_texts(model, table),
+            },
+            _ => Matched::default(),
         };
         let Some(cc) = CCond::compile(c, &|o| ops.iter().position(|x| *x == o), &texts, self.lang) else {
             return internal();
@@ -8756,6 +8805,11 @@ fn evaluate_assuming(
 ) -> Result<Option<Grid>, Fail> {
     let wide = most.is_some();
     let mut eng = Engine::of_visual(ctx);
+    if eng.ctx.limits.top_rows && batch::on() {
+        // (an export has its own time, from the listing of its combinations on: 10 million take some 5 s on one thread)
+        let most = first::deadline(eng.ctx.limits.budget).saturating_add(visual_time());
+        eng.max_time = eng.max_time.max(most);
+    }
     let (fields, columns_json, group_names) = visual_fields(&mut eng, v, q)?;
     let mut named = String::new();
     let mut read = eng.group_cols.clone();
@@ -8824,6 +8878,33 @@ fn evaluate_assuming(
     let is_group: Vec<bool> = fields.iter().map(|f| matches!(f, Field::Group(_))).collect();
     let order = (v, is_group.as_slice(), group_names.as_slice());
     let mut total = super::Total::All;
+    // (an export writes the first rows alone, of many times as many)
+    let first = match valued && q.extra.is_empty() && !q.conditions {
+        true => {
+            let cells = (&base, groups.as_slice(), &candidates);
+            chosen::first_of(&mut eng, &fields, cells, (order, &named))
+        }
+        false => Ok(None),
+    };
+    if !eng.blank_untold.is_empty() && !matches!(first, Ok(None)) {
+        return Ok(None);
+    }
+    if let Some(chosen::First { rows, total, mixed }) = first? {
+        let mut columns_json = columns_json;
+        for f in mixed {
+            if let Some(c) = columns_json.get_mut(f).and_then(Value::as_object_mut) {
+                c.insert(super::MIXED.into(), Value::Bool(true));
+            }
+        }
+        return Ok(Some(Grid {
+            columns: columns_json,
+            is_group,
+            groups: group_names,
+            rows,
+            total,
+            reduced: None,
+        }));
+    }
     let made = column_rows(
         &mut eng,
         &fields,
@@ -8913,6 +8994,12 @@ fn candidate_row(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The cells of which a row was made on this thread.
+    pub(in crate::preview) static ROWS_MADE: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The row of candidate `cand`, `value` giving each value field (by its place); `None` when every
 /// visible value is blank.
 fn row_of(
@@ -8923,6 +9010,8 @@ fn row_of(
     cand: &[u32],
     mut value: impl FnMut(&mut Engine<'_, '_>, usize, &Field) -> Result<V, Fail>,
 ) -> Result<Option<Vec<Out>>, Fail> {
+    #[cfg(test)]
+    ROWS_MADE.with(|n| n.set(n.get().saturating_add(1)));
     let has_values = fields.iter().take(shown).any(|f| !matches!(f, Field::Group(_)));
     let mut row = Vec::with_capacity(fields.len());
     let mut any_value = false;
@@ -9001,11 +9090,16 @@ fn column_rows(
             },
         });
     }
-    if eng.ctx.st.as_columns.wants(candidates.len())
-        && let Some((made, n)) = kept_as_columns(eng, (fields, shown), groups, candidates, &columns, order)?
-    {
-        eng.ctx.st.as_columns = AsColumns::Made(made);
-        return Ok(Some((Vec::new(), super::Total::Counted(n))));
+    if eng.ctx.st.as_columns.wants(candidates.len()) {
+        let values = |c: &Option<Charged>| {
+            let (values, _) = c.as_ref()?;
+            Some(super::columns::column(values.iter().map(|x| x.clone().out())))
+        };
+        let cells = columns.iter().map(values).collect();
+        if let Some((made, n)) = kept_as_columns(eng, (fields, shown), groups, candidates, cells, order)? {
+            eng.ctx.st.as_columns = AsColumns::Made(made);
+            return Ok(Some((Vec::new(), super::Total::Counted(n))));
+        }
     }
     let mut rows = Vec::new();
     let mut charges = Vec::new();
@@ -9046,7 +9140,13 @@ fn planned_rows(
     let made = planned_columns(eng, fields, base, groups, candidates);
     if !untold.is_empty() {
         let sure = match &made {
-            Some(Ok(made)) => !doubted(eng, made, (fields, shown), &untold, groups, candidates)?,
+            Some(Ok(made)) => {
+                let values = || {
+                    (0..fields.len().min(shown)).filter(|f| fields.get(*f).and_then(Field::item).is_some())
+                };
+                let shows = |i: usize| values().any(|f| made.at(f, i).map_or(true, |v| !v.is_blank()));
+                !doubted(eng, &shows, &untold, groups, candidates)?
+            }
             _ => false,
         };
         if !sure {
@@ -9059,8 +9159,9 @@ fn planned_rows(
     };
     let made = made?;
     if eng.ctx.st.as_columns.wants(candidates.len()) {
-        let columns = made.columns(fields, named)?;
-        if let Some((made, n)) = kept_as_columns(eng, (fields, shown), groups, candidates, &columns, order)? {
+        made.told(fields, named)?;
+        let cells = (0..fields.len()).map(|f| made.cells(f)).collect();
+        if let Some((made, n)) = kept_as_columns(eng, (fields, shown), groups, candidates, cells, order)? {
             eng.ctx.st.as_columns = AsColumns::Made(made);
             return Ok(Some((Vec::new(), super::Total::Counted(n))));
         }
@@ -9079,10 +9180,10 @@ fn planned_rows(
 }
 
 /// Whether a member of `candidates` that is the blank one of a table of `untold`, taken to be there, shows a value and is not.
+/// `shows`: whether the member of a place shows one.
 fn doubted(
     eng: &mut Engine<'_, '_>,
-    made: &Planned,
-    (fields, shown): (&[Field], usize),
+    shows: &dyn Fn(usize) -> bool,
     untold: &[TabId],
     groups: &[ColId],
     candidates: &Combos,
@@ -9093,9 +9194,6 @@ fn doubted(
             own.push(eng.col_table(*g)? == *t);
         }
         let blank = |cand: &[u32]| cand.iter().zip(&own).all(|(code, own)| !own || *code == 0);
-        let values =
-            || (0..fields.len().min(shown)).filter(|f| fields.get(*f).and_then(Field::item).is_some());
-        let shows = |i: usize| values().any(|f| made.at(f, i).map_or(true, |v| !v.is_blank()));
         let some = (candidates.iter().enumerate()).any(|(i, cand)| blank(cand) && shows(i));
         if some && !eng.has_blank_row(*t)? {
             return Ok(true);
@@ -9107,42 +9205,83 @@ fn doubted(
 /// Values, and the memory counted for them.
 type Charged = (Vec<V>, mem::Charge);
 
-/// The values of a visual's fields in cells, and which column of them each field has.
+/// The values of a visual's fields in cells, and which column of them each field has; past them all, one that is not
+/// a value or was not asked for.
 struct Planned {
-    values: Vec<batch::callers::Values>,
+    values: batch::callers::InCells,
     places: Vec<usize>,
 }
 
 impl Planned {
-    /// The values of each of `fields` that is one, or the error of the first row that has one.
-    fn columns(&self, fields: &[Field], named: Named<'_>) -> Result<Vec<Option<Charged>>, Fail> {
-        let failing = |k: &usize| self.values.get(*k)?.iter().position(Result::is_err);
-        let of = |f: usize| {
-            self.places
-                .get(f)
-                .filter(|_| fields.get(f).and_then(Field::item).is_some())
-        };
+    /// Whether each row shows a value; `None`: all do.
+    fn shown(&self) -> Option<Vec<bool>> {
+        self.values.shown()
+    }
+
+    /// The error of the first row that has one, and of its first field that does.
+    fn told(&self, fields: &[Field], named: Named<'_>) -> Result<(), Fail> {
         let first = (0..fields.len())
-            .filter_map(|f| Some((of(f).and_then(failing)?, f)))
+            .filter_map(|f| Some((self.values.first_error(*self.places.get(f)?)?, f)))
             .min();
         if let Some((i, f)) = first {
             self.at(f, i).map_err(|e| named(f, e))?;
         }
-        let column = |f: usize| {
-            let values = self.values.get(*of(f)?)?;
-            let values = values.iter().map(|v| v.as_ref().map_or(V::Blank, V::clone));
-            Some((values.collect(), mem::Charge::default()))
-        };
-        Ok((0..fields.len()).map(column).collect())
+        Ok(())
+    }
+
+    /// The values of the field `f`, as rows held as columns have them; `None`: it is not one.
+    fn cells(&self, f: usize) -> Option<Cells> {
+        self.values.cells(*self.places.get(f)?)
+    }
+
+    /// Whether the field `f` has a value that is neither a text nor a blank.
+    fn has_others(&self, f: usize) -> bool {
+        self.places.get(f).is_some_and(|k| self.values.has_others(*k))
     }
 
     /// The value of the field `f` in the cell `i`.
     fn at(&self, f: usize, i: usize) -> Result<V, Fail> {
-        match self.places.get(f).and_then(|k| self.values.get(*k)?.get(i)) {
-            Some(Ok(v)) => Ok(v.clone()),
-            Some(Err(e)) => Err(Fail::clone(e)),
+        match self.places.get(f).and_then(|k| self.values.at(*k, i)) {
+            Some(v) => v,
             None => internal(),
         }
+    }
+}
+
+impl Planned {
+    /// The values of those of `fields` that `wanted` names, in the cells `cells`; `None`: the plan by blocks is off, leaves one of
+    /// them, or there is none.
+    fn of(
+        eng: &mut Engine<'_, '_>,
+        fields: &[Field],
+        wanted: &dyn Fn(usize) -> bool,
+        base: &FCtx,
+        groups: &[ColId],
+        cells: &Combos,
+    ) -> Option<Result<Planned, Fail>> {
+        let mut items = Vec::new();
+        let mut places = Vec::with_capacity(fields.len());
+        for (i, f) in fields.iter().enumerate() {
+            let item = match f {
+                Field::Measure(def) if wanted(i) => Some(batch::callers::Item::Measure(Rc::clone(def))),
+                Field::Agg(agg, c) if wanted(i) => Some(batch::callers::Item::Agg(*agg, *c)),
+                _ => None,
+            };
+            places.push(item.as_ref().map_or(usize::MAX, |_| items.len()));
+            items.extend(item);
+        }
+        if items.is_empty() {
+            return None;
+        }
+        let n = cells.len();
+        let bytes = n.saturating_mul(items.len()).saturating_mul(size_of::<V>());
+        if batch::on()
+            && let Err(e) = eng.charge_bytes(&|| format!("the values of a visual in {n} cells"), bytes)
+        {
+            return Some(Err(e));
+        }
+        let made = eng.held_by_plan(&items, base, groups, cells)?;
+        Some(made.map(|values| Planned { values, places }))
     }
 }
 
@@ -9154,28 +9293,7 @@ fn planned_columns(
     groups: &[ColId],
     cells: &Combos,
 ) -> Option<Result<Planned, Fail>> {
-    let mut items = Vec::new();
-    let mut places = Vec::with_capacity(fields.len());
-    for f in fields {
-        places.push(items.len());
-        items.extend(match f {
-            Field::Group(_) => None,
-            Field::Measure(def) => Some(batch::callers::Item::Measure(Rc::clone(def))),
-            Field::Agg(agg, c) => Some(batch::callers::Item::Agg(*agg, *c)),
-        });
-    }
-    if items.is_empty() {
-        return None;
-    }
-    let n = cells.len();
-    let bytes = n.saturating_mul(items.len()).saturating_mul(size_of::<V>());
-    if batch::on()
-        && let Err(e) = eng.charge_bytes(&|| format!("the values of a visual in {n} cells"), bytes)
-    {
-        return Some(Err(e));
-    }
-    let made = eng.cells_by_plan(&items, base, groups, cells)?;
-    Some(made.map(|values| Planned { values, places }))
+    Planned::of(eng, fields, &|_| true, base, groups, cells)
 }
 
 /// The error of a field, by its place ([`super::in_field`]).
@@ -9191,7 +9309,7 @@ fn kept_as_columns(
     (fields, shown): (&[Field], usize),
     groups: &[ColId],
     candidates: &Combos,
-    columns: &[Option<(Vec<V>, mem::Charge)>],
+    columns: Vec<Option<Cells>>,
     order: Ordered<'_>,
 ) -> Result<Option<(ColumnRows, usize)>, Fail> {
     let cap = eng.ctx.st.as_columns.most(eng.ctx.limits);
@@ -9202,7 +9320,7 @@ fn kept_as_columns(
                 Some(c) => Cells::Group(*g, eng.col(*c)?),
                 None => return internal(),
             },
-            (_, Some((values, _))) => super::columns::column(values.iter().map(|x| x.clone().out())),
+            (_, Some(values)) => values,
             _ => return internal(),
         });
     }
@@ -9490,6 +9608,9 @@ pub(super) mod first;
 #[path = "preview_eval_adds.rs"]
 pub(super) mod adds;
 
+#[path = "preview_eval_chosen.rs"]
+mod chosen;
+
 #[path = "preview_eval_formats.rs"]
 pub(super) mod formats;
 
@@ -9684,6 +9805,8 @@ mod sets;
 #[path = "preview_eval_manyrows.rs"]
 mod manyrows;
 
+#[path = "preview_eval_rel_texts.rs"]
+mod rel_texts;
 #[path = "preview_eval_rels.rs"]
 pub(super) mod rels;
 
@@ -9699,6 +9822,9 @@ mod storage_tests;
 #[path = "preview_eval_factrows_tests.rs"]
 mod factrows_tests;
 
+#[cfg(test)]
+#[path = "preview_eval_little_memory_tests.rs"]
+mod little_memory_tests;
 #[cfg(test)]
 #[path = "preview_eval_made_tests.rs"]
 mod made_tests;

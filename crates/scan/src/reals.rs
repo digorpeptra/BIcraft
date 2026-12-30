@@ -7,13 +7,18 @@
 //!
 //! Role: aggregate number (fast-path)
 
-use crate::exact::{Cut, Grid, RealSum};
+use crate::exact::{Cut, Grid};
 use crate::wide::wide;
 use crate::{
-    BLOCK, Col, Histogram, Key, Plan, Ranged, Scratch, Selection, Sink, Sums, configured_threads, fold, join,
-    list_rows, morsels, per_worker, pool, scan_groups_range, scan_groups_within, threads_for, too_small,
+    Added, BLOCK, Col, Histogram, Key, Plan, Ranged, Scratch, Selection, Sink, Sums, configured_threads,
+    fold, join, list_rows, morsels, per_worker, pool, scan_groups_range, scan_groups_within, threads_for,
+    too_small,
 };
 use bicraft_env::seams::Seam;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// Values whose grid a task finds.
+const SHARE: Seam = Seam::new("scan::reals::SHARE", 1 << 14).of(2048);
 
 /// A row without a value: the zero a sum does not see. A value of -0 is held as 0.
 const BLANK: f64 = -0.0;
@@ -22,11 +27,11 @@ const BLANK: f64 = -0.0;
 #[derive(Debug, Clone)]
 pub struct RealValues {
     grid: Grid,
-    held: Held,
+    pub(crate) held: Held,
 }
 
 #[derive(Debug, Clone)]
-enum Held {
+pub(crate) enum Held {
     /// By code.
     Codes(Vec<f64>),
     /// By row; `false`: some -0 was made 0.
@@ -40,7 +45,6 @@ impl RealValues {
     /// The grid of a column of `rows` rows whose values are `by_code` (`None`: a blank), when the sum of all of
     /// them holds on it.
     pub fn grid(by_code: &[Option<f64>], rows: usize) -> Option<Grid> {
-        const SHARE: Seam = Seam::new("scan::reals::SHARE", 1 << 14).of(2048);
         let shares = pool::map(by_code.len().div_ceil(SHARE.get()), |i| {
             let from = i.saturating_mul(SHARE.get());
             let of = by_code.get(from..from.saturating_add(SHARE.get()).min(by_code.len()));
@@ -62,6 +66,22 @@ impl RealValues {
             grid,
             held: Held::Codes(pool::table(by_code.len(), |code| held(by_code, code))),
         }
+    }
+
+    /// The number that `of` gives each of `rows` rows. `None`: one is infinite or no number, or their sum does not hold on
+    /// one grid.
+    pub fn of_numbers(rows: usize, of: impl Fn(usize) -> Option<f64> + Sync) -> Option<RealValues> {
+        let numbers = pool::table(rows, |i| of(i).map_or(BLANK, |x| x + 0.0));
+        let shares = pool::map(rows.div_ceil(SHARE.get()), |i| {
+            let from = i.saturating_mul(SHARE.get());
+            let of = numbers.get(from..from.saturating_add(SHARE.get()).min(rows));
+            Grid::of(of.unwrap_or(&[]).iter().copied())
+        })?;
+        let grid = shares.into_iter().try_fold(Grid::NONE, |a, b| Some(a.with(b?)))?;
+        grid.holds(rows).then_some(RealValues {
+            grid,
+            held: Held::Rows(numbers, false),
+        })
     }
 
     /// The value of each of the rows of `codes`. `None`: a worker failed.
@@ -86,6 +106,49 @@ impl RealValues {
             grid,
             held: Held::Rows(rows, same),
         })
+    }
+
+    /// The values of `rows` rows, those from a row on put in a block by `read`, [`Added::NO_REAL`] for a blank, and whether some
+    /// row has none. `None`: one is infinite or no number, their sum holds on no grid, or a worker failed.
+    pub fn of_read(rows: usize, read: impl Fn(usize, &mut [f64]) + Sync) -> Option<(RealValues, bool)> {
+        const SHARE: Seam = Seam::new("scan::reals::SHARE", 1 << 16).of(2048);
+        let mut held = vec![BLANK; rows];
+        let mut grids = vec![Some(Grid::NONE); rows.div_ceil(SHARE.get())];
+        let (minus, blank) = (AtomicBool::new(false), AtomicBool::new(false));
+        let shares: Vec<_> = held.chunks_mut(SHARE.get()).zip(&mut grids).collect();
+        let done = pool::each(shares, |i, (out, grid): (&mut [f64], &mut Option<Grid>)| {
+            for (k, out) in out.chunks_mut(BLOCK).enumerate() {
+                pool::read(BLOCK);
+                let from = i
+                    .saturating_mul(SHARE.get())
+                    .saturating_add(k.saturating_mul(BLOCK));
+                read(from, out);
+                let (mut none, mut less) = (false, false);
+                for x in out.iter_mut() {
+                    let bits = x.to_bits();
+                    (none, less) = (none | (bits == Added::NO_REAL), less | (bits == BLANK.to_bits()));
+                    // (-0 + 0 is 0)
+                    *x = if bits == Added::NO_REAL { BLANK } else { *x + 0.0 };
+                }
+                if none {
+                    blank.store(true, Relaxed);
+                }
+                if less {
+                    minus.store(true, Relaxed);
+                }
+                let own = Grid::of(out.iter().copied());
+                *grid = grid.zip(own).map(|(a, b)| a.with(b));
+                if grid.is_none() {
+                    return;
+                }
+            }
+        });
+        let grid = grids
+            .into_iter()
+            .try_fold(Grid::NONE, |all, own| Some(all.with(own?)))?;
+        let same = !minus.into_inner();
+        let held = Held::Rows(held, same);
+        (done && grid.holds(rows)).then_some((RealValues { grid, held }, blank.into_inner()))
     }
 
     pub fn grid_of(&self) -> Grid {
@@ -246,15 +309,10 @@ pub fn real_sums(
     let alone = configured_threads() <= 1 || too_small(sel.rows) || scarce;
     if range.is_none() && (per_worker(sel.rows, bytes, usize::MAX) || alone) {
         let one = key.groups() == 1;
-        if let Held::Codes(of) = &values.held {
-            let places = key.groups().saturating_mul(of.len());
-            let (threads, rows) = match one {
-                true => (1, ROWS_A_VALUE.get()),
-                false => (configured_threads(), ROWS_A_PLACE.get()),
-            };
-            if places <= COUNTED.get() && places.saturating_mul(threads) <= sel.rows / rows {
-                return by_counts(sel, key, codes, of, values.grid);
-            }
+        if let Held::Codes(of) = &values.held
+            && counted_first(sel, key, of.len())
+        {
+            return by_counts(sel, key, codes, of, values.grid);
         }
         if one {
             return one_sum(sel, codes, values);
@@ -371,7 +429,7 @@ const LISTED: Seam = Seam::new("scan::reals::LISTED", 3);
 
 /// Runs `each` over the blocks of the selected rows on the pool, with a state of `bytes` bytes for each worker:
 /// the block's values and, when there are several, the group of each.
-fn blocks<S: Send>(
+pub(crate) fn blocks<S: Send>(
     sel: &Selection<'_>,
     key: &Key<'_>,
     (codes, values): (Col<'_>, &RealValues),
@@ -432,6 +490,16 @@ const COUNTED: Seam = Seam::new("scan::reals::COUNTED", 1 << 18);
 const ROWS_A_PLACE: Seam = Seam::new("scan::reals::ROWS_A_PLACE", 6);
 /// Rows for each value of a column added in one group, whose blocks cost less.
 const ROWS_A_VALUE: Seam = Seam::new("scan::reals::ROWS_A_VALUE", 64);
+
+/// Whether the rows of each of `values` values in every group are best counted first.
+pub(crate) fn counted_first(sel: &Selection<'_>, key: &Key<'_>, values: usize) -> bool {
+    let places = key.groups().saturating_mul(values);
+    let (threads, rows) = match key.groups() {
+        1 => (1, ROWS_A_VALUE.get()),
+        _ => (configured_threads(), ROWS_A_PLACE.get()),
+    };
+    places <= COUNTED.get() && places.saturating_mul(threads) <= sel.rows / rows
+}
 
 /// The sums by group from the rows of each value.
 fn by_counts(sel: &Selection<'_>, key: &Key<'_>, codes: Col<'_>, of: &[f64], grid: Grid) -> Option<Sums> {
@@ -518,8 +586,8 @@ impl Words {
 
 /// Groups up to which each takes its rows in [`TURNS`] places in turn: rows that follow each other are often of one group, and
 /// a sum waits for the one before.
-const FEW_GROUPS: Seam = Seam::new("scan::reals::FEW_GROUPS", 256);
-const TURNS: usize = 4;
+pub(crate) const FEW_GROUPS: Seam = Seam::new("scan::reals::FEW_GROUPS", 256);
+pub(crate) const TURNS: usize = 4;
 
 /// Adds the values of a block, cut, to the words of their groups, each of which has `N` places.
 #[inline(always)]
@@ -593,57 +661,6 @@ fn by_blocks(
     }
     let (sums, counts) = all.into_iter().unzip();
     Some(Sums::new(sums, counts))
-}
-
-/// Bytes [`real_squares`] holds.
-pub fn squares_bytes(sel: &Selection<'_>, key: &Key<'_>) -> usize {
-    let bytes = key.groups().saturating_mul(std::mem::size_of::<RealSum>());
-    bytes.saturating_mul(threads_for(sel.rows, bytes))
-}
-
-/// Whether each worker of [`real_squares`] can hold a sum for every group.
-pub fn squares_fit(sel: &Selection<'_>, key: &Key<'_>) -> bool {
-    let bytes = key.groups().saturating_mul(std::mem::size_of::<RealSum>());
-    per_worker(sel.rows, bytes, usize::MAX)
-}
-
-/// For each group, the sum of the squares of what the values of the selected rows are from its number of
-/// `means`. `None`: a worker failed.
-pub fn real_squares(
-    sel: &Selection<'_>,
-    key: &Key<'_>,
-    codes: Col<'_>,
-    values: &RealValues,
-    means: &[f64],
-) -> Option<Vec<f64>> {
-    let groups = key.groups();
-    let square = |x: f64, mean: f64| (x - mean) * (x - mean);
-    let states = blocks(
-        sel,
-        key,
-        (codes, values),
-        groups.saturating_mul(std::mem::size_of::<RealSum>()),
-        || (vec![RealSum::NEW; groups], Vec::with_capacity(BLOCK)),
-        |(sums, squares), values, of| {
-            let held = |x: &f64| x.to_bits() != BLANK.to_bits();
-            if let ([sum], [mean]) = (sums.as_mut_slice(), means) {
-                squares.clear();
-                squares.extend(values.iter().filter(|x| held(x)).map(|x| square(*x, *mean)));
-                sum.add_all(squares);
-                return;
-            }
-            for (x, g) in values.iter().zip(of).filter(|(x, _)| held(x)) {
-                if let (Some(sum), Some(mean)) = (sums.get_mut(*g as usize), means.get(*g as usize)) {
-                    sum.add(square(*x, *mean));
-                }
-            }
-        },
-    )?;
-    let mut all = vec![RealSum::NEW; groups];
-    for (sums, _) in &states {
-        all.iter_mut().zip(sums).for_each(|(a, b)| a.merge(b));
-    }
-    Some(all.iter().map(RealSum::value).collect())
 }
 
 #[cfg(test)]

@@ -6,11 +6,13 @@ use serde_json::{Value, json};
 
 use super::{
     Out, PAD, axis_ink, cell_label, cell_num, cell_text, est, grid_line, highlighted, hl_num, lang_of,
-    legend, legend_aside, legend_extra, legend_place, legend_title, line, look_of, names_of, opt_bool,
-    opt_color, opt_num, options_of, other_ink, outlined, pct_label, places_of, plot_back, rows_of, text,
-    text_in, title_above, title_below, title_row,
+    legend, legend_aside, legend_foot, legend_place, legend_row, legend_title, line, look_of, names_of,
+    opt_bool, opt_color, opt_num, options_of, other_ink, outlined, pct_label, places_of, plot_back, rows_of,
+    text, text_in, title_above, title_below, title_row,
 };
+use crate::clear::wrapped;
 use crate::inks::Ink;
+use crate::legends::Key;
 use crate::look::text_w;
 use crate::room;
 use crate::spec::{Prim, TextOpts, dressed};
@@ -32,19 +34,19 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         input,
         "labels",
         opt_num(o, "fontSize", 8.0, 20.0, k.value),
-        k.label,
+        &k.label,
     );
-    let tg = text_in(input, "legend", k.name, k.label);
-    let tx = text_in(input, "x", k.tick, k.text);
-    let ty = text_in(input, "y", k.tick, k.text);
+    let tg = text_in(input, "legend", k.name, &k.label);
+    let tx = text_in(input, "x", k.tick, &k.text);
+    let ty = text_in(input, "y", k.tick, &k.text);
     let show_labels = tl.shown(opt_bool(o, "showLabels", true));
     let show_legend = tg.shown(opt_bool(o, "showLegend", true));
     let place = legend_place(input, "Top", w, h);
     let legend_top = place != "Bottom";
     let lg_title = legend_title(input, 1);
     // the axis titles, drawn when their card's Title switch is on: the fields' names
-    let txt = text_in(input, "xTitle", k.tick, k.text);
-    let tyt = text_in(input, "yTitle", k.tick, k.text);
+    let txt = text_in(input, "xTitle", k.tick, &k.text);
+    let tyt = text_in(input, "yTitle", k.tick, &k.text);
     let titled = |t: &TextOpts, f: usize| {
         if t.shown(false) && room::titled(h) {
             names_of(input, &[f])
@@ -123,6 +125,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         out.cuts.nothing(any);
         return out;
     }
+    let k = k.led_by(series.iter().map(String::as_str));
     // a series takes the look's palette colour (the theme's or BIcraft's), or its colour option
     // when one is set
     // over them, the default colour when set
@@ -142,6 +145,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     k.push_card(&mut out.prims, w, h);
     // Modern and Bold part the columns and the segments with a surface gap
     let gap = if k.minimal() { 0.0 } else { 2.0 };
+    // segments that touch have square corners
+    let corner = k.since(0.0, 3.0);
     let named = show_legend
         && !place.is_empty()
         && !(series.len() == 1 && series.first().is_some_and(String::is_empty));
@@ -157,6 +162,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &colors,
             size,
             &tg,
+            Key::Bar,
             &Ink::Hatch,
         )
     } else {
@@ -165,11 +171,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let w = w - side;
     let with_legend = named && side == 0.0;
     // the legend's row: at the top, or at the bottom under the category names
-    let legend_row = if with_legend {
-        20.0 + legend_extra(&k, &tg)
-    } else {
-        0.0
-    };
+    let legend_row = if with_legend { legend_row(&k, &tg) } else { 0.0 };
     if with_legend && legend_top {
         legend(
             &mut out,
@@ -182,6 +184,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             PAD + 4.0,
             w - PAD,
             &tg,
+            Key::Bar,
             &Ink::Hatch,
         );
     }
@@ -204,8 +207,31 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         PAD + 6.0
     } + above
         + if width_axis { 14.0 } else { 0.0 };
+    let value = |ci: usize, si: usize| cell.get(ci).and_then(|r| r.get(si)).copied().flatten();
+    let totals: Vec<f64> = (0..cats.len())
+        .map(|ci| {
+            let mut t = 0.0;
+            for si in 0..series.len() {
+                t += value(ci, si).map_or(0.0, |v| v.0);
+            }
+            t
+        })
+        .collect();
+    let mut grand = 0.0;
+    for t in &totals {
+        grand += t;
+    }
+    // a name wider than its column is written on two lines when more of it is read so
+    let name_of = |name: &str, cw: f64, most: usize| wrapped(name, tx.set.size, cw - 2.0, most);
+    let two = !k.earlier
+        && show_x
+        && room::titled(h)
+        && cats.iter().zip(&totals).any(|(name, t)| {
+            let cw = ((x1 - x0) * t) / grand;
+            *t > 0.0 && name_of(name, cw, 2).len() > 1
+        });
     let x_row = if show_x {
-        18.0 + (tx.set.size - k.tick).max(0.0)
+        18.0 + (tx.set.size - k.tick).max(0.0) + if two { tx.set.size + 2.0 } else { 0.0 }
     } else {
         4.0
     };
@@ -220,9 +246,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &series,
             &colors,
             PAD,
-            h - PAD - legend_row + 4.0,
+            legend_foot(&k, &tg, h),
             w - PAD,
             &tg,
+            Key::Bar,
             &Ink::Hatch,
         );
     }
@@ -239,7 +266,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         grid_line(&mut out.prims, o, &k, x0, y, x1, y);
         if show_y && i % every == 0 {
             out.prims.push(dressed(
-                text(x0 - 4.0, y, pct_label(t, 0, lang), ty.set.size, k.text, "end"),
+                text(x0 - 4.0, y, pct_label(t, 0, lang), ty.set.size, &k.text, "end"),
                 &ty,
             ));
         }
@@ -265,24 +292,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 y0 - 9.0,
                 pct_label(t, 0, lang),
                 k.tick - 1.0,
-                k.text,
+                &k.text,
                 anchor,
             ));
         }
-    }
-    let value = |ci: usize, si: usize| cell.get(ci).and_then(|r| r.get(si)).copied().flatten();
-    let totals: Vec<f64> = (0..cats.len())
-        .map(|ci| {
-            let mut t = 0.0;
-            for si in 0..series.len() {
-                t += value(ci, si).map_or(0.0, |v| v.0);
-            }
-            t
-        })
-        .collect();
-    let mut grand = 0.0;
-    for t in &totals {
-        grand += t;
     }
     // the columns in row order, or widest first (ties in row order)
     let mut order: Vec<usize> = (0..cats.len()).collect();
@@ -335,7 +348,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     .unwrap_or_else(|| k.color(0));
                 // the gap under every segment but the lowest, when the segment keeps 2 px
                 let g = if !lowest && sh - gap >= 2.0 { gap } else { 0.0 };
-                let tile = outlined(k.tile(x, base - sh, inner, sh - g, &color, 3.0, true), o, &k);
+                let tile = k
+                    .tile(x, base - sh, inner, sh - g, &color, corner, true)
+                    .marked(crate::identity::Mark::Tile);
+                let tile = outlined(tile, o, &k);
                 let top = match &tile {
                     Prim::Rect { deco, .. } if !deco.grad.is_empty() => deco.grad.clone(),
                     _ => color.clone(),
@@ -350,7 +366,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     let hp = ((sh - g) * hv) / v;
                     out.hit(row, extra);
                     out.prims.push(
-                        k.tile(x, base - g - hp, inner, hp, &color, 3.0, true)
+                        k.tile(x, base - g - hp, inner, hp, &color, corner, true)
+                            .marked(crate::identity::Mark::Tile)
                             .inked(Ink::Hatch(si)),
                     );
                 }
@@ -376,19 +393,19 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 base -= sh;
                 lowest = false;
             }
-            let name = if show_x {
-                room::name(name, tx.set.size, cw - 2.0)
+            let lines = if show_x {
+                name_of(name, cw, if two { 2 } else { 1 })
             } else {
-                String::new()
+                Vec::new()
             };
-            if !name.is_empty() {
+            for (n, line) in lines.into_iter().enumerate() {
                 out.prims.push(dressed(
                     text(
                         x + cw / 2.0,
-                        y1 + 9.0 + (tx.set.size - k.tick) / 2.0,
-                        name,
+                        y1 + 9.0 + (tx.set.size - k.tick) / 2.0 + n as f64 * (tx.set.size + 2.0),
+                        line,
                         tx.set.size,
-                        k.text,
+                        &k.text,
                         "middle",
                     ),
                     &tx,

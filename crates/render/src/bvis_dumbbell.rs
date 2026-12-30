@@ -12,6 +12,7 @@ use super::{
 use crate::chart_pack::table::whole;
 use crate::inks::Ink;
 use crate::item_scroll::{Reader, SIDE, View};
+use crate::legends::Key;
 use crate::look::{Look, clip_to, mix};
 use crate::room::{self, SCALE};
 use crate::side_legend;
@@ -22,6 +23,8 @@ use serde_json::Value;
 /// lines share one room, draws the first of them.
 pub const MAX_ROWS: usize = 200;
 pub const LEAST: f64 = 3.0;
+/// The least radius of two dots side by side.
+const LEAST_DOT: f64 = 3.5;
 /// The line joining the two values.
 const LINE: &str = "#A6A6A6";
 /// The roles whose format string writes the values' labels.
@@ -97,6 +100,8 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         return;
     }
     let k = o.look();
+    let ends = [r.field("start", "Start"), r.field("end", "End")];
+    let k = k.led_by(ends.iter().map(String::as_str));
     // the line: Minimal's grey, else the two colours' mixed hue lightened towards the surface
     let start = o.color("colors", "start", &k.color(0));
     let end = o.color("colors", "end", &k.color(1));
@@ -110,16 +115,16 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         start,
         end,
     };
-    let tl = text_at(o.0, "labels", if slope_mode { k.tick } else { k.value }, k.label);
+    let tl = text_at(o.0, "labels", if slope_mode { k.tick } else { k.value }, &k.label);
     let labels = tl.shown(o.flag("labels", "show", true));
     let place = o.get("legend", "position").and_then(Value::as_str);
     let mut places = side_legend::PLACES.iter().copied();
     let place = places.find(|p| Some(*p) == place).unwrap_or("Top");
     let tt = Texts {
         l: tl,
-        x: text_at(o.0, "x", k.name, k.label),
-        y: text_at(o.0, "y", k.tick, k.text),
-        g: text_at(o.0, "legend", k.name, k.text),
+        x: text_at(o.0, "x", k.name, &k.label),
+        y: text_at(o.0, "y", k.tick, &k.text),
+        g: text_at(o.0, "legend", k.name, &k.text),
         lang: lang_in(d).to_string(),
         axis: o.axis(true),
         lines: o.lines(&k),
@@ -204,7 +209,14 @@ fn dumbbell(
         (r.field("end", "End"), c.end.clone()),
     ];
     let side = if show_g && side_legend::aside(tt.at) {
-        side_legend::width(&tt.title, keys.iter().map(|(n, _)| n.as_str()), tt.g.set.size, w)
+        side_legend::width(
+            k,
+            &tt.title,
+            keys.iter().map(|(n, _)| n.as_str()),
+            Key::Disc,
+            tt.g.set.size,
+            w,
+        )
     } else {
         0.0
     };
@@ -235,7 +247,16 @@ fn dumbbell(
     let mid = |i: usize| top + rh * (i.saturating_sub(view.first) as f64 + 0.5);
     // the bar's room, at the right
     let edge = if view.bar { w - SIDE } else { w };
-    let rad = (rh * 0.3).clamp(2.0, if k.minimal() { 6.0 } else { 7.0 });
+    let rad = (rh * 0.3).clamp(
+        2.0,
+        if k.minimal() {
+            6.0
+        } else if k.staged() {
+            10.0
+        } else {
+            7.0
+        },
+    );
     let stem = k.stem_width().min(rad * 1.2);
     let gap = rad + 4.0;
     let pad_x = if k.pills { 5.0 } else { 0.0 };
@@ -296,11 +317,12 @@ fn dumbbell(
             place: tt.at,
             wide: side,
             title: &tt.title,
-            ink: k.text,
+            ink: &k.text,
+            key: Key::Disc,
         };
         let items = keys.iter().map(|(n, c)| (n.as_str(), c.as_str()));
-        side_legend::draw(out, k, &s, items, &tt.g, (full, h), &|p, i| {
-            if i == 0 { p.inked(Ink::Hollow) } else { p }
+        side_legend::draw(out, k, &s, items, &tt.g, (full, h), &|i| {
+            if i == 0 { Ink::Hollow } else { Ink::Plain }
         });
     }
     let plot = out.len();
@@ -386,6 +408,10 @@ fn dumbbell(
     for i in view.range() {
         let y = mid(i);
         let (a, b) = (r.start(i), r.end(i));
+        let (ra, rb) = match (a, b) {
+            (Some(a), Some(b)) if !k.earlier => radii(rad, (xs(a) - xs(b)).abs()),
+            _ => (rad, rad),
+        };
         let (mut dots, mut marks) = (Vec::new(), Vec::new());
         if let (Some(a), Some(b)) = (a, b) {
             marks.push(out.len());
@@ -398,7 +424,7 @@ fn dumbbell(
                     k.dot(
                         xs(a),
                         y,
-                        rad,
+                        ra,
                         r.d.row_color("colors.start", i).unwrap_or(&c.start),
                         1.0,
                     ),
@@ -413,7 +439,7 @@ fn dumbbell(
                 k.dot(
                     xs(b),
                     y,
-                    rad,
+                    rb,
                     r.d.row_color("colors.end", i).unwrap_or(&c.end),
                     1.0,
                 ),
@@ -439,7 +465,10 @@ fn dumbbell(
         if show_x {
             let xs2 = tt.x.set.size;
             let s = names.get(i).map(|s| fit(s, lw - 6.0, xs2)).unwrap_or_default();
-            out.push(dressed(text(name_x - 6.0, y, s, xs2, k.label, "end", 0.0), &tt.x));
+            out.push(dressed(
+                text(name_x - 6.0, y, s, xs2, &k.label, "end", 0.0),
+                &tt.x,
+            ));
         }
         // a dot first: it takes the keyboard focus
         dots.extend(marks);
@@ -459,7 +488,7 @@ fn dumbbell(
         "",
     );
     if rowed {
-        let at = if below { foot } else { PAD };
+        let at = if below { foot + k.legend_gap() } else { PAD };
         u.legend = legend(out, k, &tt.title, &keys, at, w, &tt.g, Some(0), tt.first);
     }
     tt.yt.below(out, k, left, right, foot);
@@ -474,6 +503,19 @@ fn dumbbell(
         if let Some(s) = &mut u.scroll {
             s.shift_x(side);
         }
+    }
+}
+
+/// The radii of a row's start and end dots, `apart` pixels from each other: smaller where they
+/// would touch; where even small ones would, the end's lies on the start's, both seen.
+fn radii(rad: f64, apart: f64) -> (f64, f64) {
+    let r = (apart - 2.0) / 2.0;
+    if r >= rad {
+        (rad, rad)
+    } else if r >= LEAST_DOT.min(rad) {
+        (r, r)
+    } else {
+        (rad, rad * 0.5)
     }
 }
 
@@ -492,7 +534,7 @@ pub(crate) fn leader(k: &Look, cx: f64, cy: f64, rad: f64, x: f64, y: f64) -> Pr
     let (dx, dy) = (x - cx, y - cy);
     let len = (dx * dx + dy * dy).sqrt();
     let f = if len > rad { rad / len } else { 0.0 };
-    line(cx + dx * f, cy + dy * f, x, y, k.axis, 0.75)
+    line(cx + dx * f, cy + dy * f, x, y, &k.axis, 0.75)
 }
 
 /// Label positions `ys` (any order) moved apart as [`spread`] moves them, but only between
@@ -675,11 +717,17 @@ fn slope(
             };
             let cx = inside(cx, &name, gs, w);
             let cy = PAD + 7.0 + (gs - k.name).max(0.0) / 2.0;
-            out.push(dressed(text(cx, cy, name, gs, k.text, "middle", 0.0), &tt.g));
+            out.push(dressed(text(cx, cy, name, gs, &k.text, "middle", 0.0), &tt.g));
         }
         out.push(line(x, top, x, bottom, &tt.lines.axis, 1.0));
     }
-    let dot_r = if k.minimal() { 4.0 } else { 4.5 };
+    let dot_r = if k.minimal() {
+        4.0
+    } else if k.staged() {
+        7.0
+    } else {
+        4.5
+    };
     for i in 0..r.n {
         let (a, b) = (r.start(i), r.end(i));
         let (mut dots, mut marks) = (Vec::new(), Vec::new());
@@ -712,7 +760,7 @@ fn slope(
                 }
                 if !s.is_empty() {
                     marks.push(out.len());
-                    out.push(dressed(text(x0 - 8.0, y, s, ls, k.label, "end", 0.0), &tt.l));
+                    out.push(dressed(text(x0 - 8.0, y, s, ls, &k.label, "end", 0.0), &tt.l));
                 }
             }
         }
@@ -738,7 +786,7 @@ fn slope(
                 }
                 if !s.is_empty() {
                     marks.push(out.len());
-                    out.push(dressed(text(x1 + 8.0, y, s, ls, k.label, "start", 0.0), &tt.l));
+                    out.push(dressed(text(x1 + 8.0, y, s, ls, &k.label, "start", 0.0), &tt.l));
                 }
             }
         }

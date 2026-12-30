@@ -60,6 +60,7 @@ export class Visual extends PackVisual implements IVisual {
                 emptyDotColor: objectValue(dv, "sets", "emptyDotColor", ""),
                 showCounts: objectValue(dv, "labels", "show", true),
                 legendPosition: objectValue(dv, "legend", "position", "Top"),
+                legendAlign: objectValue(dv, "legend", "align", ""),
                 legendTitleShow: objectValue(dv, "legend", "showTitle", false),
                 legendTitle: objectValue(dv, "legend", "titleText", ""),
                 // unset: the look's text size, as report.render draws it

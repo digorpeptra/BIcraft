@@ -6,8 +6,9 @@
 // crates/render/src/chart_pack/venn.rs.
 "use strict";
 
-import { Out, PAD, Prim, cellLabel, cellText, circle, dressed, est, fit, fmtFixed, legend, legendAside, legendExtra, legendPlace, legendTitle, line, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, outlined, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
-import { Look, bar, blob, bold, color, dot, minimal, pushCard, valueLabel } from "./runtime/style";
+import { Out, PAD, Prim, cellLabel, cellText, circle, dressed, est, fit, fmtFixed, legend, legendAside, legendFoot, legendRow, legendPlace, legendTitle, line, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, outlined, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { Look, bar, blob, bold, color, dot, minimal, pushCard, valueLabel, ledBy } from "./runtime/style";
+import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { word } from "./runtime/strings";
@@ -215,11 +216,61 @@ function pathP(points: number[][], stroke: string, width: number): Prim {
     return { t: "path", points: points.map((q) => [r2(q[0]), r2(q[1])]), stroke, width: r2(width) };
 }
 
+/** Where the sets are drawn: the circles' radii and centres, or the ellipses' outlines, and the counts' points by region (bit j: drawn set j). */
+interface Shapes {
+    rs: number[];
+    cs: number[][];
+    at: number[][];
+    ellipses: number[][][];
+}
+
+/** The leftmost and the rightmost point. */
+function sidesOf(s: Shapes): number[] {
+    let a = Infinity;
+    let b = -Infinity;
+    s.cs.forEach((c, i) => {
+        a = Math.min(a, c[0] - s.rs[i]);
+        b = Math.max(b, c[0] + s.rs[i]);
+    });
+    for (const pts of s.ellipses) {
+        for (const q of pts) {
+            a = Math.min(a, q[0]);
+            b = Math.max(b, q[0]);
+        }
+    }
+    return [a, b];
+}
+
+/** The sets as far right as they must go to leave the box `row` free; null when that is past `right`. */
+function besideRow(s: Shapes, row: number[], right: number): Shapes | null {
+    const slack = right - sidesOf(s)[1];
+    const near = (x: number, y: number) => [Math.min(Math.max(x, row[0]), row[2]) - x, Math.min(Math.max(y, row[1]), row[3]) - y];
+    const free = (by: number) =>
+        s.cs.every((c, i) => {
+            const [dx, dy] = near(c[0] + by, c[1]);
+            return dx * dx + dy * dy >= s.rs[i] * s.rs[i];
+        }) &&
+        s.ellipses.every((pts) =>
+            pts.every((q) => {
+                const [dx, dy] = near(q[0] + by, q[1]);
+                return dx !== 0 || dy !== 0;
+            })
+        );
+    for (let i = 0; i < 500 && i * 4 <= slack; i++) {
+        const by = i * 4;
+        if (free(by)) {
+            const moved = (q: number[]) => (q.length === 2 ? [q[0] + by, q[1]] : q);
+            return { rs: s.rs, cs: s.cs.map(moved), at: s.at.map(moved), ellipses: s.ellipses.map((pts) => pts.map(moved)) };
+        }
+    }
+    return null;
+}
+
 /** Lays out `{rows: [[item, set]], options, lang}` in a `w`×`h` visual. */
 export function layoutVenn(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
-    const lk = lookOfInput(input);
-    const colors = [optColor(o, "color1", color(lk, 0)), optColor(o, "color2", color(lk, 1)), optColor(o, "color3", color(lk, 2)), optColor(o, "color4", color(lk, 3))];
+    let lk = lookOfInput(input);
+    const colorsOf = () => [1, 2, 3, 4].map((i) => optColor(o, "color" + i, color(lk, i - 1)));
     const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 24, 12 + lk.value - 10), lk.label);
     const tg = textIn(input, "legend", lk.name, lk.label);
     const showCounts = shownOr(tl, optBool(o, "showCounts", true));
@@ -254,7 +305,8 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     }
     // five sets or more: the combination matrix, unless the four largest are asked for
     if (sets.length >= 5 && optEnum(o, "manySets", ["matrix", "largest"], "matrix") === "matrix") {
-        return matrix(sets, colors, lk, o, tl, tg, showCounts, lang, w, h);
+        lk = ledBy(lk, sets.map((s) => s.name));
+        return matrix(sets, colorsOf(), lk, o, tl, tg, showCounts, lang, w, h);
     }
     // the four largest sets (ties: the first seen), in the order they were seen
     const ranked = sets.map((s, i) => i);
@@ -273,18 +325,20 @@ export function layoutVenn(input: any, w: number, h: number): Out {
         counts[m] += 1;
     });
     const p = out.prims;
-    pushCard(p, lk, w, h);
     const names = drawn.map((i) => sets[i].name);
+    lk = ledBy(lk, names);
+    const colors = colorsOf();
+    pushCard(p, lk, w, h);
     const lgTitle = legendTitle(input, 1);
     // the legend (the sets' names) at the left or right takes its column from the diagram
-    const side = showLegend ? legendAside(out, lk, place, lgTitle, names, colors, w, h, tg, "veil", 1) : 0;
+    const side = showLegend ? legendAside(out, lk, place, lgTitle, names, colors, w, h, tg, "veil", 1, "disc") : 0;
     w -= side;
     // else its row: at the top, or at the bottom
     const rowed = showLegend && side === 0;
-    const legendRow = rowed ? 20 + legendExtra(lk, tg) : 0;
-    const bottom = legendTop ? 0 : legendRow;
+    const rowH = rowed ? legendRow(lk, tg) : 0;
+    const bottom = legendTop ? 0 : rowH;
     if (rowed) {
-        legend(out, input, lk, lgTitle, names, colors, PAD, legendTop ? PAD + 4 : h - PAD - legendRow + 4, w - PAD, tg, "veil", 1);
+        legend(out, input, lk, lgTitle, names, colors, PAD, legendTop ? PAD + 4 : legendFoot(lk, tg, h), w - PAD, tg, "veil", 1, "disc");
     }
     if (more > 0) {
         const note = leftOut(more, 0, lang);
@@ -292,97 +346,115 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     }
     const ax = PAD;
     const aw = w - 2 * PAD;
-    const ay = PAD + (legendTop ? legendRow : 0) + 2;
+    const ay = PAD + (legendTop ? rowH : 0) + 2;
     const ah = h - ay - PAD - (more > 0 ? 14 : 0) - bottom;
     if (aw < 16 || ah < 16) {
         return out;
     }
-    const cx = ax + aw / 2;
-    const cy = ay + ah / 2;
-    const s3 = Math.sqrt(3);
-    const rs: number[] = [];
-    const cs: number[][] = [];
-    // region label points by mask (bit j: drawn set j)
-    const at: number[][] = [];
-    for (let m = 0; m < 16; m++) {
-        at.push([]);
-    }
-    // four sets: the ellipses scaled to fit the area, centred
-    const ellipses: number[][][] = [];
-    if (k === 4) {
-        const e = Math.sqrt((ELLIPSE_A * ELLIPSE_A + ELLIPSE_B * ELLIPSE_B) / 2);
-        const f = Math.min(aw / (2 * (ELLIPSE_U + e)), ah / (ELLIPSE_V + 2 * e));
-        const to = (x: number, y: number) => [cx + x * f, cy + (y - ELLIPSE_V / 2) * f];
-        const r = Math.SQRT1_2;
-        for (const el of ELLIPSES) {
-            const pts: number[][] = [];
-            for (let i = 0; i < 72; i++) {
-                const t = (Math.PI * i) / 36;
-                const u = ELLIPSE_A * Math.cos(t);
-                const v = ELLIPSE_B * Math.sin(t);
-                pts.push(to(el[0] + (u - el[2] * v) * r, el[1] + (el[2] * u + v) * r));
+    const drawnIn = (cx: number, cy: number, aw: number, ah: number): Shapes => {
+        const s3 = Math.sqrt(3);
+        const rs: number[] = [];
+        const cs: number[][] = [];
+        // region label points by mask (bit j: drawn set j)
+        const at: number[][] = [];
+        for (let m = 0; m < 16; m++) {
+            at.push([]);
+        }
+        // four sets: the ellipses scaled to fit the area, centred
+        const ellipses: number[][][] = [];
+        if (k === 4) {
+            const e = Math.sqrt((ELLIPSE_A * ELLIPSE_A + ELLIPSE_B * ELLIPSE_B) / 2);
+            const f = Math.min(aw / (2 * (ELLIPSE_U + e)), ah / (ELLIPSE_V + 2 * e));
+            const to = (x: number, y: number) => [cx + x * f, cy + (y - ELLIPSE_V / 2) * f];
+            const r = Math.SQRT1_2;
+            for (const el of ELLIPSES) {
+                const pts: number[][] = [];
+                for (let i = 0; i < 72; i++) {
+                    const t = (Math.PI * i) / 36;
+                    const u = ELLIPSE_A * Math.cos(t);
+                    const v = ELLIPSE_B * Math.sin(t);
+                    pts.push(to(el[0] + (u - el[2] * v) * r, el[1] + (el[2] * u + v) * r));
+                }
+                ellipses.push(pts);
             }
-            ellipses.push(pts);
+            for (let m = 1; m < 16; m++) {
+                at[m] = to(REGION_POINTS[m][0], REGION_POINTS[m][1]);
+            }
+        } else if (k === 1) {
+            rs.push(Math.min(aw, ah) / 2);
+            cs.push([cx, cy]);
+            at[1] = [cx, cy];
+        } else if (k === 2 && proportional) {
+            // areas as the counts: radii √n, the overlap's area the shared items', scaled to fit
+            const a = Math.sqrt(sets[drawn[0]].items.size);
+            const b = Math.sqrt(sets[drawn[1]].items.size);
+            const d = apart(a, b, counts[3]);
+            const lo = Math.min(-a, d - b);
+            const hi = Math.max(a, d + b);
+            const f = Math.min(aw / (hi - lo), ah / (2 * Math.max(a, b)));
+            const xa = cx - ((lo + hi) / 2) * f;
+            const xb = xa + d * f;
+            rs.push(a * f, b * f);
+            cs.push([xa, cy], [xb, cy]);
+            const al = xa - a * f;
+            const ar = xa + a * f;
+            const bl = xb - b * f;
+            const br = xb + b * f;
+            at[1] = [(al + Math.max(al, Math.min(bl, ar))) / 2, cy];
+            at[2] = [(br + Math.min(br, Math.max(ar, bl))) / 2, cy];
+            at[3] = [(Math.max(al, bl) + Math.min(ar, br)) / 2, cy];
+        } else if (k === 2) {
+            const r = Math.min(aw / 3, ah / 2);
+            rs.push(r, r);
+            cs.push([cx - r / 2, cy], [cx + r / 2, cy]);
+            at[1] = [cx - r, cy];
+            at[2] = [cx + r, cy];
+            at[3] = [cx, cy];
+        } else {
+            const r = Math.min(aw / 3, ah / (2 + s3 / 2));
+            rs.push(r, r, r);
+            const gy = cy - (r * s3) / 12;
+            cs.push([cx - r / 2, gy - r / (2 * s3)], [cx + r / 2, gy - r / (2 * s3)], [cx, gy + r / s3]);
+            // the point of each region farthest from every edge
+            for (let j = 0; j < 3; j++) {
+                at[1 << j] = [cs[j][0] + (cs[j][0] - cx) * 0.906, cs[j][1] + (cs[j][1] - gy) * 0.906];
+            }
+            const pairs = [[0, 1], [0, 2], [1, 2]];
+            for (const pr of pairs) {
+                const mx = (cs[pr[0]][0] + cs[pr[1]][0]) / 2;
+                const my = (cs[pr[0]][1] + cs[pr[1]][1]) / 2;
+                at[(1 << pr[0]) | (1 << pr[1])] = [mx + (mx - cx) * 1.583, my + (my - gy) * 1.583];
+            }
+            at[7] = [cx, gy];
         }
-        for (let m = 1; m < 16; m++) {
-            at[m] = to(REGION_POINTS[m][0], REGION_POINTS[m][1]);
+        return { rs, cs, at, ellipses };
+    };
+    let shapes = drawnIn(ax + aw / 2, ay + ah / 2, aw, ah);
+    if (rowed && !out.legend) {
+        // the legend is short: larger sets, the whole height theirs, beside it
+        const high = ah + rowH;
+        const taller = drawnIn(ax + aw / 2, PAD + 2 + high / 2, aw, high);
+        let end = 0;
+        for (const q of p) {
+            end = q.t === "text" ? Math.max(end, q.x + est(q.text, q.size)) : end;
         }
-    } else if (k === 1) {
-        rs.push(Math.min(aw, ah) / 2);
-        cs.push([cx, cy]);
-        at[1] = [cx, cy];
-    } else if (k === 2 && proportional) {
-        // areas as the counts: radii √n, the overlap's area the shared items', scaled to fit
-        const a = Math.sqrt(sets[drawn[0]].items.size);
-        const b = Math.sqrt(sets[drawn[1]].items.size);
-        const d = apart(a, b, counts[3]);
-        const lo = Math.min(-a, d - b);
-        const hi = Math.max(a, d + b);
-        const f = Math.min(aw / (hi - lo), ah / (2 * Math.max(a, b)));
-        const xa = cx - ((lo + hi) / 2) * f;
-        const xb = xa + d * f;
-        rs.push(a * f, b * f);
-        cs.push([xa, cy], [xb, cy]);
-        const al = xa - a * f;
-        const ar = xa + a * f;
-        const bl = xb - b * f;
-        const br = xb + b * f;
-        at[1] = [(al + Math.max(al, Math.min(bl, ar))) / 2, cy];
-        at[2] = [(br + Math.min(br, Math.max(ar, bl))) / 2, cy];
-        at[3] = [(Math.max(al, bl) + Math.min(ar, br)) / 2, cy];
-    } else if (k === 2) {
-        const r = Math.min(aw / 3, ah / 2);
-        rs.push(r, r);
-        cs.push([cx - r / 2, cy], [cx + r / 2, cy]);
-        at[1] = [cx - r, cy];
-        at[2] = [cx + r, cy];
-        at[3] = [cx, cy];
-    } else {
-        const r = Math.min(aw / 3, ah / (2 + s3 / 2));
-        rs.push(r, r, r);
-        const gy = cy - (r * s3) / 12;
-        cs.push([cx - r / 2, gy - r / (2 * s3)], [cx + r / 2, gy - r / (2 * s3)], [cx, gy + r / s3]);
-        for (let j = 0; j < 3; j++) {
-            at[1 << j] = [cs[j][0] + (cs[j][0] - cx) * s3 * 0.45, cs[j][1] + (cs[j][1] - gy) * s3 * 0.45];
+        const row = legendTop ? [0, 0, end + 6, PAD + rowH] : [0, h - PAD - rowH, end + 6, h];
+        const size = (q: Shapes) => sidesOf(q)[1] - sidesOf(q)[0];
+        if (size(taller) > size(shapes) * 1.03) {
+            shapes = besideRow(taller, row, w - PAD) || shapes;
         }
-        const pairs = [[0, 1], [0, 2], [1, 2]];
-        for (const pr of pairs) {
-            const mx = (cs[pr[0]][0] + cs[pr[1]][0]) / 2;
-            const my = (cs[pr[0]][1] + cs[pr[1]][1]) / 2;
-            at[(1 << pr[0]) | (1 << pr[1])] = [mx + (mx - cx) * s3 * 0.5, my + (my - gy) * s3 * 0.5];
-        }
-        at[7] = [cx, gy];
     }
+    const { rs, cs, at, ellipses } = shapes;
     for (let j = 0; j < cs.length; j++) {
         out.hits.push({ row: sets[drawn[j]].first, prim: p.length, set: j, n: sets[drawn[j]].items.size });
-        p.push(inked(outlined(blob(lk, cs[j][0], cs[j][1], rs[j], colors[j], 0.35), o, lk), "veil", j + 1));
+        p.push(inked(outlined(blob(lk, cs[j][0], cs[j][1], rs[j], colors[j], minimal(lk) ? 0.35 : 0.28), o, lk), "veil", j + 1));
     }
     for (let j = 0; j < ellipses.length && j < k; j++) {
         out.hits.push({ row: sets[drawn[j]].first, prim: p.length, set: j, n: sets[drawn[j]].items.size });
         const m = minimal(lk);
-        p.push(inked(poly(ellipses[j], colors[j], m ? 0.35 : 0.28), "veil", j + 1));
+        p.push(marked(inked(poly(ellipses[j], colors[j], m ? 0.35 : 0.28), "veil", j + 1), "area"));
         if (!m) {
-            p.push(pathP(ellipses[j].concat([ellipses[j][0]]), colors[j], bold(lk) ? 2 : 1.5));
+            p.push(pathP(ellipses[j].concat([ellipses[j][0]]), colors[j], bold(lk) ? 3 : 1.5));
         }
     }
     if (showCounts) {

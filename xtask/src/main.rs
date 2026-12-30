@@ -25,12 +25,14 @@ mod engine_bench;
 mod engine_unseen;
 mod engine_variants;
 mod fake_serve;
+mod first;
 mod font_subset;
 mod geo_bundle;
 mod geo_places;
 mod geo_regions;
 mod heavy;
 mod idp_check;
+mod inspiration;
 mod lang;
 mod layers;
 mod load;
@@ -38,6 +40,7 @@ mod messages;
 mod open_bench;
 mod oracles;
 mod parity;
+mod parts;
 mod pkg_oracle;
 mod plan_check;
 mod profiles;
@@ -125,7 +128,7 @@ commands:
                   history/gaps-done.md, every relative Markdown link and anchor, ROADMAP.md's
                   open-gap counts (--write rewrites them), a new progress-log line when gaps.md changed
                   since the merge base with main (docs/ci.md)
-  templates import --from DIR [--from DIR]... | thumbs | gallery | check
+  templates import --from DIR [--from DIR]... | inspiration | thumbs | gallery | check
                   the built-in report templates (crates/templates/templates/; docs/templates.md): import
                   the design batches, render the thumbnails or every English page for the docs
                   gallery, replay and validate every template

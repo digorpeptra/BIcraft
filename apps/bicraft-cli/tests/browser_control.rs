@@ -40,12 +40,16 @@ use tempdir::TempDir;
 
 #[path = "browser_control/cdp.rs"]
 mod cdp;
+#[path = "browser_control/clicks.rs"]
+mod clicks;
 #[path = "browser_control/day.rs"]
 mod day;
 #[path = "browser_control/editors.rs"]
 mod editors;
 #[path = "browser_control/embedding.rs"]
 mod embedding;
+#[path = "browser_control/figures.rs"]
+mod figures;
 #[path = "browser_control/gestures.rs"]
 mod gestures;
 #[path = "browser_control/webdriver.rs"]
@@ -83,10 +87,14 @@ in_each_browser!(chromium Chromium, firefox Firefox, webkit WebKit; {
     text_goes_through_the_clipboard_both_ways,
     two_editors_for_a_day,
     a_page_open_for_days,
-    the_page_by_gesture;
+    the_page_by_gesture,
+    a_frames_figures_are_the_engines_under_each_role,
+    the_first_click_counts;
     the_guides_page_embeds_a_report,
     a_site_that_is_not_allowed_shows_nothing,
     two_replicas_show_each_reader_its_rows,
+    two_readers_in_two_languages_read_one_report,
+    the_pages_of_a_server_speak_their_readers_language,
     a_frame_exports_what_its_token_allows,
     a_frame_waits_for_room_on_the_server,
     a_frame_is_worked_by_keyboard_alone,
@@ -110,6 +118,9 @@ trait Page {
     /// its `keyCode`; `modifiers`: [`ALT`], [`CTRL`], [`SHIFT`].
     fn press(&mut self, key: &str, code: u32, modifiers: u8);
 
+    /// Clicks the left button of the mouse at a point of the page's frame, in the frame's pixels.
+    fn click_in_frame(&mut self, x: f64, y: f64);
+
     /// What the frame gives a screen reader, as `role "name"` lines.
     fn accessibility(&mut self) -> Vec<String>;
 
@@ -118,6 +129,12 @@ trait Page {
 
     /// Closes the tabs the browser opened beside the page's, as a person does to come back to it.
     fn close_others(&mut self) {}
+
+    /// The page as a mouse and a finger work it, where the protocol sends them without waiting for
+    /// the page to answer; `None` elsewhere.
+    fn hand(&mut self) -> Option<&mut cdp::Tab> {
+        None
+    }
 
     /// Lets the page run for `time`.
     fn listen(&mut self, time: Duration);
@@ -919,6 +936,15 @@ fn a_page_open_for_days(which: Which) {
 /// What the hand waits for in the page ([`gestures`]).
 fn the_page_by_gesture(which: Which) {
     gestures::the_page_by_gesture(which);
+}
+
+/// An embedded report's figures beside the engine's, and what its roles hide ([`figures`]).
+fn a_frames_figures_are_the_engines_under_each_role(which: Which) {
+    figures::a_frames_figures_are_the_engines_under_each_role(which);
+}
+
+fn the_first_click_counts(which: Which) {
+    clicks::the_first_click_counts(which);
 }
 
 /// Two people edit one report at once for a day while five read it ([`editors`]).

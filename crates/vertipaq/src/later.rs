@@ -27,6 +27,25 @@ enum Over {
     Four(Vec<u32>),
 }
 
+/// What each row's number is over the least of them, 0 for a blank ([`KeptRows::of_wholes`]), or its code
+/// ([`KeptRows::of_few_indexed`]).
+#[derive(Debug, Clone)]
+pub enum OverLeast {
+    One(Vec<u8>),
+    Two(Vec<u16>),
+    Four(Vec<u32>),
+}
+
+impl From<OverLeast> for Over {
+    fn from(over: OverLeast) -> Over {
+        match over {
+            OverLeast::One(o) => Over::One(o),
+            OverLeast::Two(o) => Over::Two(o),
+            OverLeast::Four(o) => Over::Four(o),
+        }
+    }
+}
+
 /// `$body` with `$o` the numbers of `$over`, whatever their bytes.
 macro_rules! each_width {
     ($over:expr, $o:ident => $body:expr) => {
@@ -46,7 +65,10 @@ fn wide(over: impl Into<u32>) -> u32 {
 
 impl Narrow {
     /// Whole numbers, those that `blank` flags left out; `None`: they are too far apart for four bytes.
-    fn of(v: &[i64], blank: &[bool]) -> Option<Narrow> {
+    pub(crate) fn of(v: &[i64], blank: &[bool]) -> Option<Narrow> {
+        if let Some((low, ends)) = near_one(v, blank) {
+            return Some(Narrow::of_low(low, ends, blank));
+        }
         // (those near zero in steps the processor does several of at once)
         if let Some(narrow) = in_wholes(v, blank, real, |v, _| is_near(v)) {
             return Some(narrow);
@@ -85,6 +107,21 @@ impl Narrow {
         Narrow::of_low(codes, (0, i64::from(most)), &[])
     }
 
+    /// Codes in few bytes already.
+    fn of_few(codes: OverLeast) -> Narrow {
+        let over = Over::from(codes);
+        let most = match &over {
+            Over::One(o) => o.iter().fold(0, |most, code| most.max(*code)).into(),
+            Over::Two(o) => o.iter().fold(0, |most, code| most.max(*code)).into(),
+            Over::Four(o) => greatest(o),
+        };
+        Narrow {
+            least: 0,
+            most: i64::from(most),
+            over,
+        }
+    }
+
     /// The numbers from the least to the greatest of `ends`, not four bytes apart, given by their low four bytes.
     fn of_low(mut low: Vec<u32>, (least, most): (i64, i64), blank: &[bool]) -> Narrow {
         let first = least as u32;
@@ -115,6 +152,59 @@ impl Narrow {
                 *out = of(least.wrapping_add(i64::from(*o)));
             }
         });
+    }
+
+    /// Says in `out` of the rows from `from` on whether `number` of each is from `low` to `high`; `number` never goes down where
+    /// its argument goes up.
+    pub(crate) fn within(
+        &self,
+        from: usize,
+        out: &mut [bool],
+        ends: (f64, f64),
+        number: impl Fn(i64) -> f64,
+    ) {
+        let span = self.most.abs_diff(self.least);
+        // (the first of all there may be that is not `below`)
+        let first = |below: &dyn Fn(f64) -> bool| {
+            let (mut from, mut to) = (0u64, span.saturating_add(1));
+            while from < to {
+                let mid = from.midpoint(to);
+                match below(number(self.least.wrapping_add_unsigned(mid))) {
+                    true => from = mid.saturating_add(1),
+                    false => to = mid,
+                }
+            }
+            from
+        };
+        let (start, end) = (first(&|x| x < ends.0), first(&|x| x <= ends.1));
+        let Some(last) = end.checked_sub(1).filter(|last| *last >= start) else {
+            return out.fill(false);
+        };
+        let len = last.saturating_sub(start);
+        // (each in its own few bytes: the processor compares many at once)
+        fn all<T: Copy>(v: &[T], out: &mut [bool], is: impl Fn(T) -> bool) {
+            out.iter_mut().zip(v).for_each(|(o, v)| *o = is(*v));
+        }
+        match &self.over {
+            Over::One(v) => {
+                let (start, len) = (start as u8, len as u8);
+                all(v.get(from..).unwrap_or_default(), out, |v| {
+                    v.wrapping_sub(start) <= len
+                });
+            }
+            Over::Two(v) => {
+                let (start, len) = (start as u16, len as u16);
+                all(v.get(from..).unwrap_or_default(), out, |v| {
+                    v.wrapping_sub(start) <= len
+                });
+            }
+            Over::Four(v) => {
+                let (start, len) = (start as u32, len as u32);
+                all(v.get(from..).unwrap_or_default(), out, |v| {
+                    v.wrapping_sub(start) <= len
+                });
+            }
+        }
     }
 
     /// Whether some code is 0.
@@ -160,7 +250,7 @@ fn held<'a, T: Copy>(v: &'a [T], blank: &'a [bool]) -> impl Iterator<Item = Opti
 
 /// The parts of one that doubles are looked at as whole numbers of: units, hundredths, ten-thousandths, millionths (the
 /// degrees of a map).
-const PARTS: [f64; 4] = [1.0, 100.0, 10_000.0, 1_000_000.0];
+pub const PARTS: [f64; 4] = [1.0, 100.0, 10_000.0, 1_000_000.0];
 /// Those of moments, a day being one: days, minutes, seconds and thousandths of them, then those of any double.
 const PARTS_OF_DAY: [f64; 7] = [1.0, 1_440.0, 86_400.0, 86_400_000.0, 100.0, 10_000.0, 1_000_000.0];
 /// The greatest whole number of parts looked at: each is a double of its own, and so is what [`TO_WHOLE`] makes of it.
@@ -179,6 +269,40 @@ fn in_parts(v: &[f64], blank: &[bool], parts: &[f64]) -> Option<(Narrow, f64)> {
     let parts = (parts.iter().copied()).find(|parts| v.iter().take(64).all(|x| one(*x, *parts)))?;
     let narrow = in_wholes(v, blank, |x| whole(x, parts), |x, n| same(x, n, parts))?;
     Some((narrow, parts))
+}
+
+/// The low four bytes of whole numbers that are all less than 2^31 from the first of them, the least and the greatest; those that
+/// `blank` flags are left out. Sums and comparisons of four bytes alone: the processor does several at once.
+fn near_one(v: &[i64], blank: &[bool]) -> Option<(Vec<u32>, (i64, i64))> {
+    const HALF: u64 = 1 << 31;
+    let first = held(v, blank).flatten().next()?;
+    let mut low: Vec<u32> = Vec::with_capacity(v.len());
+    let (mut least, mut most) = (0i32, 0i32);
+    let mut from_first = [0i64; BLOCK];
+    for (k, v) in v.chunks(BLOCK).enumerate() {
+        let some = from_first.get_mut(..v.len()).unwrap_or_default();
+        some.iter_mut()
+            .zip(v)
+            .for_each(|(d, v)| *d = v.wrapping_sub(first));
+        let blank = blank.get(k.saturating_mul(BLOCK)..).unwrap_or_default();
+        for (d, blank) in some.iter_mut().zip(blank) {
+            // (a blank is as near as the first is)
+            *d &= i64::from(*blank) - 1;
+        }
+        let far = |d: &i64| (*d as u64).wrapping_add(HALF) >> 32;
+        if some.iter().fold(0, |all, d| all | far(d)) != 0 {
+            return None;
+        }
+        for d in some.iter() {
+            let d = *d as i32;
+            least = if d < least { d } else { least };
+            most = if d > most { d } else { most };
+        }
+        low.extend(v.iter().map(|v| *v as u32));
+    }
+    // (numbers at the two ends of what 64 bits hold are near one another by their bits alone)
+    let end = |d: i32| first.checked_add(i64::from(d));
+    Some((low, (end(least)?, end(most)?)))
 }
 
 /// Whether a whole number is nearer to zero than [`MOST`], of which every one is a double.
@@ -372,6 +496,15 @@ impl KeptRows {
         KeptRows(parts.into_iter().map(|t| Later::of(Rows::Texts(t))).collect())
     }
 
+    /// Rows of texts given by their codes among `texts`, 0 for a blank, else one more than the place of the text: each once, in the order
+    /// the rows first have them. `None`: they are few rows, not few texts, or a code has no text.
+    pub fn of_few_texts<'t>(texts: impl Iterator<Item = &'t str>, codes: OverLeast) -> Option<KeptRows> {
+        let codes = Narrow::of_few(codes);
+        let kept = TextRows::of_distinct(texts)?;
+        let fine = codes.most <= kept.kept() as i64 && few(kept.kept(), codes.len());
+        (fine && codes.len() >= crate::growing::SHORT.get()).then(|| Later::Texts(kept, codes).into())
+    }
+
     /// Rows given by their codes among `values`, 0 for a blank, else one more than the place of the value; the values are in
     /// the order the rows first have them. `None`: a code has no value.
     pub fn of_few(mut values: Vec<CellValue>, codes: Vec<u8>) -> Option<KeptRows> {
@@ -393,6 +526,38 @@ impl KeptRows {
         }
         let kept = in_wholes(wholes, blank, real, |n, _| is_near(n))?;
         Some(Later::Real(kept, f64::from(parts), blank.to_vec()).into())
+    }
+
+    /// Whether [`KeptRows::of_wholes`] takes `rows` rows of numbers of `kind` whose ends are `ends`, `parts` of which make one:
+    /// they are enough for a piece of memory of their own, and each is that number divided by `parts` to the bit.
+    pub fn takes_wholes(kind: NumberKind, parts: f64, (least, most): (i64, i64), rows: usize) -> bool {
+        // (a moment of whole seconds is that double from this day on: see [`KeptRows::of_moments`])
+        const FIRST: f64 = 512.0;
+        let near = is_near(least) && is_near(most);
+        rows >= crate::growing::SHORT.get()
+            && match kind {
+                NumberKind::Int | NumberKind::Decimal => parts == 1.0,
+                NumberKind::Real => near,
+                NumberKind::DateTime => near && (parts == 1.0 || least as f64 / parts >= FIRST),
+            }
+    }
+
+    /// Numbers of `kind`, each `least` and what `over` says of its row, divided by `parts`, the greatest `most`; the rows that `blank`
+    /// flags have none. For those that [`KeptRows::takes_wholes`].
+    pub fn of_wholes(
+        (kind, parts): (NumberKind, f64),
+        (least, most): (i64, i64),
+        over: OverLeast,
+        blank: Vec<bool>,
+    ) -> KeptRows {
+        let over = Over::from(over);
+        let numbers = Narrow { least, most, over };
+        KeptRows::from(match kind {
+            NumberKind::Int => Later::Int(numbers, blank),
+            NumberKind::Decimal => Later::Decimal(numbers, blank),
+            NumberKind::Real => Later::Real(numbers, parts, blank),
+            NumberKind::DateTime => Later::DateTime(numbers, parts, blank),
+        })
     }
 
     /// Moments given in thousandths of a second since `from`, itself so many since the day 0, those that `blank` flags left
@@ -435,6 +600,18 @@ impl KeptRows {
             return Err(Box::new((entries, codes)));
         }
         Ok(Later::of_indexed(entries, codes).into())
+    }
+
+    /// [`KeptRows::of_indexed`] of codes in few bytes already; `None`: a code has no entry.
+    pub fn of_few_indexed(mut entries: Rows, codes: OverLeast) -> Option<KeptRows> {
+        let codes = Narrow::of_few(codes);
+        let most = usize::try_from(codes.most).unwrap_or(usize::MAX);
+        if most > entries.len() {
+            return None;
+        }
+        // (no row has those after them)
+        entries.truncate(most);
+        Some(Later::Coded(Entries::Numbers(Box::new(Later::of(entries))), codes).into())
     }
 
     /// Rows.

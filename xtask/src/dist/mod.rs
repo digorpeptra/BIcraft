@@ -527,13 +527,16 @@ pub(crate) const APP_ID: &str = "io.github.digorpeptra.bicraft";
 /// The hicolor icon sizes drawn from the app icon (those the desktop app embeds on Windows).
 const ICON_SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
 
-/// The app icon, the same file the desktop app's build draws its window icon from.
+/// The app icon, the files the desktop app's build draws the Windows icon from.
 const ICON_SVG: &str = "assets/logo/bicraft-icon.svg";
+/// Its plainer drawing, for 24 pixels and less.
+const SMALL_ICON_SVG: &str = "assets/logo/bicraft-icon-small.svg";
 
 /// The Linux desktop integration under `share/`: the menu entry, the icons (drawn from the app
 /// icon at packaging time, no committed PNG), the file types and the AppStream metadata.
 fn linux_integration(version: &str) -> Result<Vec<Entry>, String> {
-    let svg = std::fs::read(super::root().join(ICON_SVG)).map_err(|e| format!("dist: {ICON_SVG}: {e}"))?;
+    let read = |svg: &str| std::fs::read(super::root().join(svg)).map_err(|e| format!("dist: {svg}: {e}"));
+    let (svg, small) = (read(ICON_SVG)?, read(SMALL_ICON_SVG)?);
     let file = |path: String, data: Vec<u8>| Entry {
         path,
         data,
@@ -558,7 +561,7 @@ fn linux_integration(version: &str) -> Result<Vec<Entry>, String> {
     for size in ICON_SIZES {
         entries.push(file(
             format!("share/icons/hicolor/{size}x{size}/apps/{APP_ID}.png"),
-            icon_png(&svg, size)?,
+            icon_png(if size <= 24 { &small } else { &svg }, size)?,
         ));
     }
     entries.push(file(
@@ -663,7 +666,7 @@ fn visuals_readme(rows: &[(String, String, String)]) -> String {
          Their TypeScript sources are in the BIcraft repository, under bicraft's license (MIT OR \
          Apache-2.0, at your option): `crates/engine/src/spec_visual/` (the Spec visual), \
          `crates/engine/src/bvis/` (histogram, bullet chart, box plot, dumbbell), \
-         `crates/engine/src/chart_pack/` (organization chart, Venn, Marimekko, calendar heatmap, Sankey, Scatter+, Line / Area+, Waterfall+, Gauge / KPI+), \
+         `crates/engine/src/chart_pack/` (organization chart, Venn, Marimekko, calendar heatmap, Sankey, Scatter+, Line / Area+, Waterfall+, Gauge / KPI+, Map), \
          `crates/engine/src/table_pack/` (card, list slicer, matrix) and \
          the runtime they share, `crates/engine/src/visual_runtime/`. bicraft compiles them itself \
          (`bicraft-cli visual export NAME` writes one again).\n"
@@ -1152,6 +1155,12 @@ Icon={APP_ID}
                 .unwrap();
             let pm = tiny_skia::Pixmap::decode_png(&png.data).unwrap();
             assert_eq!((pm.width(), pm.height()), (size, size));
+            // the plainer drawing, without the frame along its edge, at 24 pixels and less
+            let frame = (0..size / 8).any(|x| {
+                pm.pixel(x, size / 2)
+                    .is_some_and(|c| c.red() > 160 && c.blue() < 120)
+            });
+            assert_eq!(frame, size > 24, "{size}");
         }
         assert!(
             get(&format!("share/icons/hicolor/scalable/apps/{APP_ID}.svg"))

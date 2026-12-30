@@ -27,6 +27,41 @@ pub(crate) struct Moments {
 /// The functions that read the time of day.
 const THE_MOMENT: &[&str] = &["NOW", "UTCNOW"];
 
+/// The function that reads the reader's language.
+const THE_LANGUAGE: &[&str] = &["USERCULTURE"];
+
+/// Whether some value of the session's model or report may differ from one reader's language to another's:
+/// when none does, what was evaluated for one reader answers the others.
+pub(super) fn by_language(s: &Session) -> bool {
+    let mut kept = s
+        .preview
+        .by_language
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, found)) = kept.filter(|(r, _)| *r == s.revision) {
+        return found;
+    }
+    let calling = s
+        .model
+        .as_ref()
+        .map(|m| Moments::of_model(m, THE_LANGUAGE, true))
+        .unwrap_or_default();
+    let found = calling.every
+        || !calling.measures.is_empty()
+        || s.report.as_ref().is_some_and(|r| {
+            let own = serde_json::to_string(&r.extra).map_or(true, |text| calls(&text, THE_LANGUAGE));
+            own || r.pages.iter().flat_map(|p| &p.visuals).any(|v| {
+                Moments {
+                    functions: THE_LANGUAGE,
+                    ..Moments::default()
+                }
+                .reads(v)
+            })
+        });
+    *kept = Some((s.revision, found));
+    found
+}
+
 /// Whether DAX `text` calls one of `functions`. A name in a comment or a text counts: the values are then
 /// evaluated more often than they need.
 fn calls(text: &str, functions: &[&str]) -> bool {

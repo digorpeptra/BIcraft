@@ -353,7 +353,7 @@ impl<'s> StoredModel<'s> {
         let writer = AbfWriter::of_index(&self.index, &documents, self.ranged.len())?;
         let document = self.index.database_entry().zip(self.document.as_deref());
         let new = edits.into_backup(writer, &self.sqlitedb, document)?;
-        new.check(&stored)?;
+        let files = new.check(&stored)?;
         let same = new.unchanged(self.ranged.len(), &stored)?;
         if new.len() == self.ranged.len() && same.first() == Some(&(0..new.len())) {
             return Ok(None);
@@ -373,7 +373,8 @@ impl<'s> StoredModel<'s> {
                 done: &|at| new.written_before(at),
             },
             &same,
-            bicraft_env::deadline::until(),
+            crate::cuts::of(&files, |r| bytes(r).ok()),
+            &bicraft_env::deadline::here(),
             &mut part,
         )?;
         part.0.finish().map(Some).map_err(unread)

@@ -82,7 +82,7 @@ impl Throttle {
     pub fn wait(&mut self, named: Option<Duration>) -> bool {
         match self.next(named) {
             Some(w) => {
-                std::thread::sleep(w);
+                bicraft_env::deadline::sleep(w);
                 true
             }
             None => false,

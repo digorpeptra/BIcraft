@@ -70,10 +70,11 @@ use super::super::{
     Ctx, Fail, GROUP_BLOCK, Grid, Out, PreviewLimits, Query, Ranked, Reach, Sorter, Total, each_once,
     order_spec, rank_classes, rank_keys, row_by_row,
 };
+use super::held::Shift;
 use super::storage::Wanted;
 use super::{
-    ColId, Combos, Engine, Env, FCtx, Field, Narrowed, TabId, candidate_row, out_v, planned_columns, row_of,
-    visible, visual_fields, visual_time,
+    ColId, Combos, Engine, Env, FCtx, Field, Narrowed, Scope, TabId, candidate_row, out_v, planned_columns,
+    row_of, visible, visual_fields, visual_time,
 };
 
 #[cfg(test)]
@@ -101,7 +102,7 @@ pub(in crate::preview) fn set_deadline(d: Option<Duration>) {
 }
 
 /// How long an export evaluates its groups: its time budget (less in tests).
-fn deadline(budget: Duration) -> Duration {
+pub(super) fn deadline(budget: Duration) -> Duration {
     #[cfg(test)]
     {
         DEADLINE
@@ -117,11 +118,11 @@ fn deadline(budget: Duration) -> Duration {
 /// How many combinations the first pass reads for `n` rows: a quarter more, for groups whose
 /// values are blank (a few in tests, so the tests cross several passes).
 #[cfg(not(test))]
-fn first_batch(n: usize) -> usize {
+pub(super) fn first_batch(n: usize) -> usize {
     n.saturating_add(1).saturating_add(n / 4).max(64)
 }
 #[cfg(test)]
-fn first_batch(_n: usize) -> usize {
+pub(super) fn first_batch(_n: usize) -> usize {
     4
 }
 
@@ -209,6 +210,8 @@ fn rows_in_order(
         _ => None,
     };
     let mut eng = Engine::of_visual(ctx);
+    // (its combinations are listed in that time too; an evaluation begun before the deadline has the preview's to finish)
+    eng.max_time = until.saturating_add(visual_time());
     let (fields, columns, group_names) = visual_fields(&mut eng, v, q)?;
     let shown = v.fields.len();
     let groups = eng.group_cols.clone();
@@ -287,14 +290,25 @@ fn rows_in_order(
             false => Ok(()),
         }
     };
+    let begun = |eng: &mut Engine<'_, '_>| -> Result<Option<Walk>, Fail> {
+        too_long(eng)?;
+        let mut walk = eng.listing(valued, |eng| {
+            Walk::new(eng, &base, &groups, &order, (n, narrowed))
+        })?;
+        // (measures of other days than the cell's: the rows of those days)
+        if let Some(walk) = &mut walk
+            && valued
+            && super::batch::on()
+        {
+            let shown_values = fields.iter().take(shown).filter_map(Field::item);
+            let led = eng.rows_shifted(shown_values, &base, &groups);
+            walk.led = led.and_then(|led| walk.led_by(eng, led, &base, &groups));
+        }
+        Ok(walk)
+    };
     let mut walk = match met {
         Some(_) => None,
-        None => {
-            too_long(&mut eng)?;
-            eng.listing(valued, |eng| {
-                Walk::new(eng, &base, &groups, &order, (n, narrowed))
-            })?
-        }
+        None => begun(&mut eng)?,
     };
     if walk.is_none() && met.is_none() {
         return Ok(None);
@@ -306,8 +320,6 @@ fn rows_in_order(
         .take(order.len().saturating_sub(1))
         .filter_map(|(g, _)| groups.get(*g).copied())
         .collect();
-    // an evaluation begun before the deadline has the preview's time to finish
-    eng.max_time = until.saturating_add(visual_time());
     eng.group_values = true;
     let named = |i: usize, e: Fail| super::super::in_field(v, q, i, e);
     let mut made = Made {
@@ -331,12 +343,7 @@ fn rows_in_order(
         made.again();
         walk = match counted {
             true => None,
-            false => {
-                too_long(&mut eng)?;
-                eng.listing(valued, |eng| {
-                    Walk::new(eng, &base, &groups, &order, (n, narrowed))
-                })?
-            }
+            false => begun(&mut eng)?,
         };
         if walk.is_none() {
             return Ok(None);
@@ -1183,11 +1190,40 @@ struct Walk {
     ties: Vec<usize>,
     width: usize,
     n: usize,
+    /// The rows of the last level that may have a value, by what the levels before it picked.
+    led: Option<Led>,
 }
+
+/// The filters under which a value may read a row of the last level's table: those of the levels before it, as they
+/// are and shifted ([`Shift`]). Of a day crossed with every sale, the sales of that day and of the same day a month
+/// before are the cells to evaluate: at 30,000 sales, 60 of 30,000 (G1114). A condition on a column of the level
+/// (`Sales[Channel] = "Web"`) is met by the rows that have, in its other columns, what a row that meets it has.
+struct Led {
+    /// Each with the rows told apart by the columns of the level it does not replace; `None`: by the row itself.
+    shifts: Vec<(Shift, Option<Classes>)>,
+    base: FCtx,
+    groups: Vec<ColId>,
+}
+
+/// The class of each row: rows of the same values share one. A few others may share it too, which are looked at for
+/// nothing: telling them apart takes a table of the values, 0.6 GB for 9 million rows.
+struct Classes {
+    of: Vec<u32>,
+    /// A power of two that the classes are under.
+    n: usize,
+    _held: super::mem::Charge,
+}
+
+/// Classes for each row, at least: with four, under a quarter of the rows to leave out are looked at for nothing.
+const CLASSES: usize = 4;
+
+/// Most combinations of the levels before the last one, for each of which its rows are read.
+const MOST_LED: u128 = 20_000;
 
 /// One table's combinations of its grouping columns, among the rows that the whole table's candidates come from
 /// ([`Engine::narrowed_to`]).
 struct Level {
+    table: TabId,
     /// The grouping columns (indexes into the visual's), in the visual's order.
     cols: Vec<usize>,
     reaches: Vec<Reach>,
@@ -1316,6 +1352,7 @@ impl Walk {
             let mask = eng.mask(within, t)?;
             let blank = visible(mask.as_ref(), rows) && eng.has_blank_row(t)?;
             levels.push(Level {
+                table: t,
                 cols: cols.into_iter().map(|(g, _)| g).collect(),
                 reaches,
                 ranked,
@@ -1339,7 +1376,129 @@ impl Walk {
             ties,
             width: groups.len(),
             n,
+            led: None,
         }))
+    }
+
+    /// Its last level led by the rows of `t`; `None`: that is not its table, or it is not worth it.
+    fn led_by(
+        &self,
+        eng: &mut Engine<'_, '_>,
+        (t, shifts): (TabId, Vec<Shift>),
+        base: &FCtx,
+        groups: &[ColId],
+    ) -> Option<Led> {
+        let (last, others) = self.levels.split_last()?;
+        let own = others.iter().all(|l| l.table != t);
+        let crossed = others.iter().fold(1u128, |n, l| {
+            let codes = l.cards.iter().fold(1u128, |n, c| n.saturating_mul(*c));
+            n.saturating_mul(codes.min(l.rows as u128 + 1))
+        });
+        if last.table != t || !own || others.is_empty() || crossed > MOST_LED {
+            return None;
+        }
+        let mut told: Vec<(Shift, Option<Classes>)> = Vec::with_capacity(shifts.len());
+        for shift in shifts {
+            let kept = |g: &usize| groups.get(*g).is_some_and(|c| !shift.replaced.contains(c));
+            let kept: Vec<bool> = last.cols.iter().map(kept).collect();
+            let classes = match kept.iter().all(|k| *k) {
+                true => None,
+                false => Some(last.classes(eng, &kept)?),
+            };
+            told.push((shift, classes));
+        }
+        Some(Led {
+            shifts: told,
+            base: base.child(),
+            groups: groups.to_vec(),
+        })
+    }
+
+    /// The rows of the last level where some value may have one, under the combinations `picked` before it.
+    fn led_rows(&self, eng: &mut Engine<'_, '_>, picked: &[Block]) -> Result<Option<Arc<Vec<bool>>>, Fail> {
+        let (Some(led), Some(last)) = (&self.led, self.levels.last()) else {
+            return Ok(None);
+        };
+        let mut rows = vec![false; last.rows];
+        let mut each = |eng: &mut Engine<'_, '_>, codes: &[u32]| -> Result<bool, Fail> {
+            let mut fc = led.base.child();
+            for g in self.levels.iter().rev().skip(1).flat_map(|l| &l.cols) {
+                if let (Some(c), Some(code)) = (led.groups.get(*g), codes.get(*g)) {
+                    fc.filters.push(eng.codes_filter(*c, &[*code])?);
+                }
+            }
+            let env = Env::new();
+            let scope = Scope {
+                fc: &fc,
+                rc: &[],
+                env: &env,
+                depth: 0,
+                mdepth: 0,
+            };
+            let mut all = vec![(fc.child(), None)];
+            for (shift, classes) in &led.shifts {
+                match eng.calc_ctx(&shift.args, &scope) {
+                    Ok(fc) => all.push((fc, classes.as_ref())),
+                    // (a branch that is not taken may hide the error: the cells tell)
+                    Err(Fail::Dax(_)) => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+            for (fc, classes) in &all {
+                let own = match eng.pred(fc, last.table)? {
+                    Some(p) => eng.materialize(&p)?,
+                    None => vec![true; last.rows],
+                };
+                let Some(Classes { of, n, .. }) = classes else {
+                    for (row, own) in rows.iter_mut().zip(own) {
+                        *row |= own;
+                    }
+                    continue;
+                };
+                let mut met = vec![0u64; n.div_ceil(64)];
+                for (class, _) in of.iter().zip(own).filter(|(_, own)| *own) {
+                    if let Some(met) = met.get_mut(*class as usize / 64) {
+                        *met |= 1 << (class % 64);
+                    }
+                }
+                for (row, class) in rows.iter_mut().zip(of) {
+                    let met = met.get(*class as usize / 64).copied().unwrap_or(0);
+                    *row |= met >> (class % 64) & 1 == 1;
+                }
+            }
+            Ok(true)
+        };
+        // (combinations that tie are walked together)
+        let mut codes = vec![0u32; self.width];
+        let before = self.levels.len().saturating_sub(1);
+        let mut at = vec![0usize; before];
+        loop {
+            for ((level, (_, block)), i) in self.levels.iter().zip(picked).zip(&at) {
+                if let Some((_, key)) = block.get(*i) {
+                    level.put_codes(*key, &mut codes);
+                }
+            }
+            if !each(eng, &codes)? {
+                return Ok(None);
+            }
+            let more = (at.iter_mut().zip(picked)).any(|(i, (_, block))| {
+                *i = i.saturating_add(1);
+                let more = *i < block.len();
+                if !more {
+                    *i = 0;
+                }
+                more
+            });
+            if !more {
+                break;
+            }
+        }
+        if let Some(own) = &last.mask {
+            for (row, own) in rows.iter_mut().zip(own.iter()) {
+                *row &= *own;
+            }
+        }
+        Ok(Some(Arc::new(rows)))
     }
 
     /// No two values of a grouping column tie.
@@ -1384,10 +1543,20 @@ impl Walk {
             },
             None => None,
         };
+        let led = match li.saturating_add(1) == self.levels.len() {
+            true => self.led_rows(eng, picked)?,
+            false => None,
+        };
+        if let Some(rows) = &led
+            && !rows.contains(&true)
+            && !self.levels.last().is_some_and(|l| l.blank)
+        {
+            return Ok(true);
+        }
         let mut after = None;
         let mut m = first_batch(self.n);
         loop {
-            let (blocks, more) = self.blocks(eng, li, after, m, within)?;
+            let (blocks, more) = self.blocks(eng, li, after, m, within, led.as_ref())?;
             for block in blocks.iter() {
                 picked.push(block.clone());
                 let go = self.level(eng, li.saturating_add(1), picked, f)?;
@@ -1404,7 +1573,7 @@ impl Walk {
         }
     }
 
-    /// Level `li`'s first blocks after rank key `after` holding at least `m` combinations (within
+    /// Among the rows `led` alone when given, level `li`'s first blocks after rank key `after` holding at least `m` combinations (within
     /// the combination of rank key `within` of its earlier columns), and whether blocks were left
     /// out (one pass over its rows, kept when it read them all).
     fn blocks(
@@ -1414,10 +1583,18 @@ impl Walk {
         after: Option<u128>,
         m: usize,
         within: Option<u128>,
+        led: Option<&Arc<Vec<bool>>>,
     ) -> Result<(Arc<Vec<Block>>, bool), Fail> {
         let Some(level) = self.levels.get_mut(li) else {
             return Ok((Arc::default(), false));
         };
+        if let Some(rows) = led {
+            eng.tick(level.rows)?;
+            let own = level.mask.replace(Arc::clone(rows));
+            let (blocks, more) = level.first_blocks(after, m, within);
+            level.mask = own;
+            return Ok((Arc::new(blocks), more));
+        }
         if after.is_none()
             && within.is_none()
             && let Some(all) = &level.all
@@ -1494,6 +1671,33 @@ impl Walk {
 }
 
 impl Level {
+    /// The rows told apart by those of the level's columns that are `kept`; `None`: too many, or no memory for them.
+    fn classes(&self, eng: &mut Engine<'_, '_>, kept: &[bool]) -> Option<Classes> {
+        let n = self.rows.checked_mul(CLASSES)?.checked_next_power_of_two()?;
+        let last = u32::try_from(n.checked_sub(1)?).ok()?;
+        let bytes = self.rows.saturating_mul(size_of::<u32>());
+        let what = || format!("the classes of {} rows", self.rows);
+        let held = eng.charge_bytes(&what, bytes).ok()?;
+        let mut of = Vec::with_capacity(self.rows);
+        let block = GROUP_BLOCK.min(self.rows);
+        let (mut keys, mut codes, mut buf) = (vec![0u64; block], vec![0u32; block], Vec::new());
+        while of.len() < self.rows {
+            let (start, len) = (of.len(), block.min(self.rows - of.len()));
+            let (keys, codes) = (keys.get_mut(..len)?, codes.get_mut(..len)?);
+            keys.fill(0);
+            for (reach, _) in self.reaches.iter().zip(kept).filter(|(_, kept)| **kept) {
+                reach.fill(start, codes, &mut buf);
+                for (k, c) in keys.iter_mut().zip(codes.iter()) {
+                    // (the bits of the codes before are spread over those that tell the class)
+                    let mixed = (*k ^ u64::from(*c)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    *k = mixed ^ (mixed >> 32);
+                }
+            }
+            of.extend(keys.iter().map(|k| (*k as u32) & last));
+        }
+        Some(Classes { of, n, _held: held })
+    }
+
     /// The keys of rows `start..start + keys.len()` (`codes` as long, a scratch): each row's
     /// codes of the level's columns in mixed radix.
     fn code_keys(&self, start: usize, keys: &mut [u128], codes: &mut [u32], buf: &mut Vec<u32>) {
@@ -1535,6 +1739,11 @@ impl Level {
         let mut start = 0usize;
         while start < self.rows {
             let len = block.min(self.rows - start);
+            let seen = |m: &Arc<Vec<bool>>| m.get(start..start + len).is_none_or(|m| m.contains(&true));
+            if !self.mask.as_ref().is_none_or(seen) {
+                start += len;
+                continue;
+            }
             let (Some(rk), Some(ks), Some(cs)) =
                 (ranks.get_mut(..len), keys.get_mut(..len), codes.get_mut(..len))
             else {

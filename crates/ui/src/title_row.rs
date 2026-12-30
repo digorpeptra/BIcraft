@@ -208,7 +208,8 @@ fn no_download(l: Lang, why: &str) -> String {
 /// The saved file's button, with a dot when the session has changes the file does not hold; its
 /// words when the window has room. True when clicked.
 fn file_button(ui: &mut Ui, app: &App, icon: Icon, label: &str, tip: &str, on: bool, unsaved: bool) -> bool {
-    let r = if ui.ctx().content_rect().width() >= WORDS_FROM {
+    // (its words also in the menu of a narrow window)
+    let r = if ui.ctx().content_rect().width() >= WORDS_FROM || crate::phone::narrow(ui.ctx()) {
         widgets::small_button(ui, icon, label, on, false)
     } else {
         widgets::icon_toggle(ui, icon, label, on, false)
@@ -261,7 +262,7 @@ fn opened(app: &mut App, ui: &Ui) {
 }
 
 /// The three themes, in the menu's order.
-fn themes(l: Lang) -> [(Brightness, &'static str); 3] {
+pub(crate) fn themes(l: Lang) -> [(Brightness, &'static str); 3] {
     [
         (Brightness::Light, l.t("Light", "Clair")),
         (Brightness::Dark, l.t("Dark", "Sombre")),
@@ -284,10 +285,18 @@ pub fn theme_and_settings(app: &mut App, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 0.0;
         let arrow = widgets::split_arrow(ui, l.t("Theme options", "Options de thème"), ARROW_H);
         let mut picked = None;
+        let mut logo = false;
         egui::Popup::menu(&arrow).show(|ui| {
             for (b, label) in themes(l) {
                 if ui.selectable_label(now == b, label).clicked() {
                     picked = Some(b);
+                    ui.close();
+                }
+            }
+            if !app.chrome.reading() {
+                ui.separator();
+                if ui.button(l.t("Logo…", "Logo…")).clicked() {
+                    logo = true;
                     ui.close();
                 }
             }
@@ -302,6 +311,9 @@ pub fn theme_and_settings(app: &mut App, ui: &mut Ui) {
         }
         if let Some(b) = picked {
             app.set_theme(b);
+        }
+        if logo {
+            crate::options_dialog::open(app, crate::options_dialog::Page::Appearance);
         }
     });
 }

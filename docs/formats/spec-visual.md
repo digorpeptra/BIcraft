@@ -27,7 +27,7 @@ every `bicraft-cli` binary. The layout exists twice, in `crates/render/src/spec.
 |---|---|
 | guid (visual type) | `bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D` |
 | display name | BIcraft Spec |
-| version | 1.16.0.0 (1.16.0.0, small multiples without room are counted, "Small multiples" below, G1016, 2026-12-28, and a visual without a value or without room for one says so, G1065, 2026-12-29; 1.15.0.0, how it gives way in a small place, and its marks' values: "Values and small places" below, G1016, 2026-12-28; 1.14.0.0, how the gridlines and the axis line are drawn, the plot area, the marks' border, the legend's title and sides, G151, 2026-12-28; 1.13.0.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.12.0.0, each value's own dynamic format string (G345), 2026-12-23; 1.11.0.0, G315, a legend that scrolls and says how many entries are out of view; stacked areas and lines, G105, a broken spec explained in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.10.0.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.9.0.0 adds the Y axis card's range and gridlines and the legend's position, G151, 2026-12-23; 1.8.0.0 adds the reading direction, `style.direction`, G274, 2026-12-23; raised with every change of its TypeScript, of the runtime it bundles or of its package icon; 1.4.1.0 changed only the icon, G111; 1.5.0.0 adds the text cards, a series for every bound measure and numbers in the report's language, G119; 1.5.1.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.5.2.0, 2026-12-02, only the runtime it bundles, whose text cards now join a visual's own cards, G119; 1.6.0.0, 2026-12-02, stacked bars and sorted bands, G105; 1.7.0.0, 2026-12-02, small multiples, the right axis, 100 % stacks and sorting by the stack, G105) |
+| version | 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.16.0.0 (1.16.0.0, small multiples without room are counted, "Small multiples" below, G1016, 2026-12-28, and a visual without a value or without room for one says so, G1065, 2026-12-29; 1.15.0.0, how it gives way in a small place, and its marks' values: "Values and small places" below, G1016, 2026-12-28; 1.14.0.0, how the gridlines and the axis line are drawn, the plot area, the marks' border, the legend's title and sides, G151, 2026-12-28; 1.13.0.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.12.0.0, each value's own dynamic format string (G345), 2026-12-23; 1.11.0.0, G315, a legend that scrolls and says how many entries are out of view; stacked areas and lines, G105, a broken spec explained in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.10.0.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.9.0.0 adds the Y axis card's range and gridlines and the legend's position, G151, 2026-12-23; 1.8.0.0 adds the reading direction, `style.direction`, G274, 2026-12-23; raised with every change of its TypeScript, of the runtime it bundles or of its package icon; 1.4.1.0 changed only the icon, G111; 1.5.0.0 adds the text cards, a series for every bound measure and numbers in the report's language, G119; 1.5.1.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.5.2.0, 2026-12-02, only the runtime it bundles, whose text cards now join a visual's own cards, G119; 1.6.0.0, 2026-12-02, stacked bars and sorted bands, G105; 1.7.0.0, 2026-12-02, small multiples, the right axis, 100 % stacks and sorting by the stack, G105) |
 | data roles | `category` (Grouping, at most 1), `values` (Measure, at most 16) and, since 1.7.0.0, `facet` (Grouping, at most 1; Small multiples, Petits multiples) |
 | data view | categorical: categories from `category` and `facet` (one `select`, top 1,000 rows; since 1.13.0.0 a line under the drawing says when there are more, [drawing-limits.md](../drawing-limits.md)), values bound to `values`; the visual finds each categories column by its role |
 | format objects | `spec`, property `json` (text): the spec; since 1.5.0.0 the text cards `labels`, `categoryAxis`, `valueAxis`, `legend` ("Text" below); `style` (the look) |
@@ -73,13 +73,14 @@ Unknown keys are refused, with their place (`marks[1].colour: unknown key`). Top
 | `$schema` | any text (ignored) | |
 | `padding` | 0–64 px around the chart | 8 |
 | `palette` | 1–32 colours `#RRGGBB` | the report theme's data colours, else BIcraft's palette ([visual-look.md](visual-look.md)); under the Minimal preset without a theme the earlier eight (`#1F6F8B`, `#E07A1F`, `#5A9E3A`, `#C23B5A`, `#7A5BA8`, `#2E9C9C`, `#B08A1E`, `#6B6B6B`) |
-| `style` | `preset` `modern` \| `minimal` \| `bold`, `palette` `theme` \| `bicraft`, `rounded`, `gradient`, `shadow`, `animation` ([visual-look.md](visual-look.md)) | Modern: rounded bars from their baseline, gradients, ringed points, bold value labels, the entry animation |
+| `style` | `preset` `modern` \| `minimal` \| `bold`, `palette` `theme` \| `bicraft`, `rounded`, `gradient`, `shadow`, `card`, `pills`, `animation`, `direction`, since 2.0.0.0 `focus` (the series Bold draws in colour) ([visual-look.md](visual-look.md)) | Modern: plain bars rounded at their free end, ringed points, bold value labels, the entry animation |
 | `x` | axis object: `scale` `band` \| `linear` \| `time`, `axis`, `title`, `grid`, `min`, `max`, `zero`, `padding` (band, 0–0.9), `sort` (band, "Sorting" below) | band, axis, no grid, no zero, padding 0.2, the data view's order |
 | `y` | axis object: `scale` `linear`, `axis`, `title`, `grid`, `min`, `max`, `zero` | axis, grid, zero |
 | `y2` | the right axis ("Right axis" below), keys as `y` | axis, no grid, zero |
 | `facet` | `columns` 1–12, `scales` `shared` \| `independent` ("Small multiples" below) | about a square grid, shared |
 | `legend` | `true` / `false`; a row too long for the visual scrolls, "+7" saying how many are out of view (since 1.11.0.0) | shown when a mark has a `name` (else the categories of a mark coloured by category) |
 | `legendPosition` | `top` / `bottom` (since 1.9.0.0): the legend's row above the plot (or the grid of small multiples) or under it; `left` / `right` (since 1.14.0.0): a column beside it, at most 154 px and 40 % of the visual, the side named also when the visual reads from right to left; without room for both, the row above | `top` |
+| `legendAlign` | `start` / `center` / `end` (since 2.0.0.0): along the legend's side | `start` |
 | `legendTitle` | `show`, `text` (since 1.14.0.0): before the items of a row, over those of a column; without a text the category field's name where the legend names categories, nothing where it names measures | not shown |
 | `grid` | `color`, `width` 0.5–10 px, `style` `solid` \| `dashed` \| `dotted` (since 1.14.0.0): how the gridlines `x`, `y` and `y2` turn on are drawn | the look's ink, 1, solid |
 | `axisColor` | `#RRGGBB`: the X axis's line (since 1.14.0.0) | the look's |
@@ -321,7 +322,7 @@ and `y` (the axes' tick labels), `xTitle`, `yTitle`, `legend`. Each takes:
 | Key | Value | Default |
 |---|---|---|
 | `show` | `true` / `false`, over the spec's `axis`, `title`, `legend` and the marks' `label` | the spec's |
-| `size` | 6–60 px | the look's: ticks 11, names and titles 12, values 11 (Minimal 10 / 11 / 10, Bold values 12) |
+| `size` | 6–60 px | the look's: ticks 11, names and titles 12, values 11 (Minimal 10 / 11 / 10, Bold 12 / 13 / 15) |
 | `family` | a CSS family list (at most 200 characters) | the visual's own |
 | `color` | `#RRGGBB` | the look's text ink (value labels: their ink, or the ink on their chip) |
 | `bold`, `italic`, `underline` | `true` / `false` | the look's weight, upright, plain |
@@ -371,7 +372,7 @@ spec's own key; a number out of range is brought into it and any other value the
 |---|---|---|---|
 | Y axis | `valueAxis` | `start`, `end`, `gridlineShow` | `y.min`, `y.max`, `y.grid` |
 | Y axis | `valueAxis` | `gridlineColor`, `gridlineThickness`, `gridlineStyle`, `axisColor` | `grid.color`, `grid.width`, `grid.style`, `axisColor` |
-| Legend | `legend` | `position` (`Top`, `Bottom`, `Left`, `Right`), `showTitle`, `titleText` | `legendPosition`, `legendTitle` |
+| Legend | `legend` | `position` (`Top`, `Bottom`, `Left`, `Right`), `align`, `showTitle`, `titleText` | `legendPosition`, `legendAlign`, `legendTitle` |
 | Plot area | `plotArea` | `color`, `transparency` | `plotArea` |
 | Outline | `outline` | `show`, `color`, `width` | `outline` |
 

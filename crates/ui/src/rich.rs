@@ -821,9 +821,11 @@ pub fn click_needs_ctrl(app: &App, action: &Value, ctrl: bool) -> bool {
         action.get("action").and_then(Value::as_str),
         Some("page" | "bookmark" | "bookmark_deselect")
     ) && action.get("visual").is_some();
-    (action.get("action").and_then(Value::as_str) == Some("button") || from_navigator)
-        && !ctrl
-        && app.access.as_deref() != Some("reader")
+    let acts = matches!(
+        action.get("action").and_then(Value::as_str),
+        Some("button" | crate::point_keys::OPEN_LINK)
+    );
+    (acts || from_navigator) && !ctrl && app.access.as_deref() != Some("reader")
 }
 
 /// Where the pointer is for Desktop's button states (`bicraft_render::states`): the topmost

@@ -6,7 +6,7 @@ use serde_json::json;
 use super::super::super::super::same_tests::{EXACT, apart, reference, var};
 use super::super::super::super::storage_fuzz::Rng;
 use super::super::super::tests::{as_the_reference, by_blocks, ways_are_counted};
-use super::PASSES;
+use super::{OF_BLANKS, PASSES};
 use crate::Session;
 use crate::tempdir::TempDir;
 
@@ -108,11 +108,31 @@ fn key(r: &mut Rng) -> String {
     }
 }
 
+/// The rows of `T` that have a value, or none, in some of its columns: those a key is made of, and others.
+fn filtered(r: &mut Rng) -> String {
+    let mut test = || {
+        let c = *r.pick::<&str>(&["At", "Code", "At", "Code", "X", "Price", "Far"]);
+        match r.below(8) {
+            0 => format!("ISBLANK(T[{c}])"),
+            1 => format!("IF(ISBLANK(T[{c}]), T[A] > 2, T[A] < 5)"),
+            2 => format!("ISBLANK(T[{c}]) || T[Size] < 60000"),
+            _ => format!("NOT(ISBLANK(T[{c}]))"),
+        }
+    };
+    let (a, b) = (test(), test());
+    match r.below(3) {
+        0 => format!("FILTER(FILTER(T, {a}), {b})"),
+        1 => format!("FILTER(T, {a} && {b})"),
+        _ => format!("FILTER(T, {a})"),
+    }
+}
+
 #[test]
 fn stored_columns_read_in_one_pass_answer_as_the_general_evaluator() {
     let folder = TempDir::new("one-pass");
     let mut s = stored(&folder);
     PASSES.with(|p| p.set(0));
+    OF_BLANKS.with(|p| p.set(0));
     let (mut wrong, asked) = (Vec::new(), var("BICRAFT_FUZZ_CASES", 160) as usize);
     let mut r = Rng(var("BICRAFT_FUZZ_SEED", 0x0901_0001));
     for _ in 0..asked {
@@ -128,12 +148,17 @@ fn stored_columns_read_in_one_pass_answer_as_the_general_evaluator() {
             "T[Size] * 2",
             "T[X] + T[A]",
         ]);
-        let rows = *r.pick(&[
-            "T",
-            "T",
-            "FILTER(T, T[X] < 300)",
-            "FILTER(T, LEFT(T[Code], 2) = \"LC\")",
-        ]);
+        let of = if r.chance(50) {
+            filtered(&mut r)
+        } else {
+            (*r.pick(&[
+                "T",
+                "FILTER(T, T[X] < 300)",
+                "FILTER(T, LEFT(T[Code], 2) = \"LC\")",
+            ]))
+            .into()
+        };
+        let rows = of.as_str();
         let fold = *r.pick(&["SUMX", "SUMX", "AVERAGEX", "MINX", "MAXX", "COUNTX"]);
         let q = format!(
             "DEFINE VAR p = SELECTCOLUMNS({rows}, \"g0\", {g0}, \"g1\", {g1}, \"n\", 1, \"v\", {v}) EVALUATE \
@@ -156,4 +181,66 @@ fn stored_columns_read_in_one_pass_answer_as_the_general_evaluator() {
     let made = PASSES.with(std::cell::Cell::get);
     println!("made in one pass: {made} of {asked}");
     assert!(made * 2 > asked || !ways_are_counted(), "{made}");
+    let of_blanks = OF_BLANKS.with(std::cell::Cell::get);
+    assert!(of_blanks * 8 > asked || !ways_are_counted(), "{of_blanks}");
+}
+
+/// Deviations of columns and of expressions, amounts among them, by every way that makes them.
+#[test]
+fn deviations_are_those_of_the_general_evaluator() {
+    let folder = TempDir::new("deviations");
+    let mut s = stored(&folder);
+    let mut wrong = Vec::new();
+    for x in [
+        "T[Price]",
+        "T[X]",
+        "T[Size]",
+        "T[Far]",
+        "T[Price] * T[X]",
+        "T[Price] * T[Price]",
+        "T[Price] * 500000000",
+        "IF(T[A] > 2, T[Price] * 500000000, T[X])",
+        "T[X] * 1.1",
+        "IF(T[A] > 2, T[Price], T[X])",
+        "IF(T[A] > 2, T[Price])",
+        "T[X] / 3E30 + T[A]",
+        "BLANK()",
+        "7.5",
+    ] {
+        for f in ["STDEVX.P", "STDEVX.S", "VARX.P", "VARX.S"] {
+            for q in [
+                format!("EVALUATE ROW(\"v\", {f}(T, {x}))"),
+                format!("EVALUATE SUMMARIZECOLUMNS(T[A], \"v\", {f}(T, {x})) ORDER BY T[A]"),
+                format!(
+                    "EVALUATE SUMMARIZECOLUMNS(T[Code], \"v\", {f}(FILTER(T, T[X] > 90), {x})) ORDER BY T[Code]"
+                ),
+            ] {
+                s.execute("dax.clear_cache", &json!({})).unwrap();
+                let (got, why) = by_blocks(&mut s, &q);
+                let want = reference(&mut s, &q);
+                if why.is_some() || !as_the_reference(&want, &got, false) {
+                    wrong.push(format!("{q}\n  {why:?} {:?}", apart(&want, &got, EXACT)));
+                }
+            }
+        }
+    }
+    let first = &wrong[..wrong.len().min(3)];
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), first.join("\n\n"));
+}
+
+/// Numbers whose mean no double holds: a hundred that follow one another have the variance 833.25.
+#[test]
+fn a_variance_has_no_error_beside_a_large_mean() {
+    let mut s = Session::new();
+    let m =
+        "Table.FromColumns({List.Transform({1..100}, each 9000000000000000 + _)}, type table [N = number])";
+    s.execute("model.new", &json!({"name": "M", "culture": "en-US"}))
+        .unwrap();
+    s.execute("table.import", &json!({"name": "T", "m": m})).unwrap();
+    for x in ["VAR.P(T[N])", "VARX.P(T, T[N])", "VARX.P(T, T[N] + 0)"] {
+        let q = format!("EVALUATE ROW(\"v\", {x} = 833.25)");
+        for got in [by_blocks(&mut s, &q).0, reference(&mut s, &q)] {
+            assert!(format!("{got:?}").contains("true"), "{x}: {got:?}");
+        }
+    }
 }

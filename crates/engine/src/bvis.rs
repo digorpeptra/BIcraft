@@ -119,6 +119,12 @@ pub const STYLE_PROPS: &[Prop] = &[
         kind: PropKind::Enum(&bicraft_render::direction::DIRECTIONS),
         display: "Reading direction",
     },
+    Prop {
+        object: "style",
+        property: "focus",
+        kind: PropKind::Text,
+        display: "Series in color (Bold)",
+    },
 ];
 
 /// The gridlines' width and style and the axis line's colour (the `axis` card).
@@ -207,6 +213,22 @@ pub(crate) const PLACE_ITEMS: &[(&str, &str)] = &[
     ("Left", "Left"),
     ("Right", "Right"),
 ];
+/// Where a legend stands along its side ([`bicraft_render::look::ALIGNS`]).
+pub(crate) const ALIGN_ITEMS: &[(&str, &str)] = &[("start", "Start"), ("center", "Center"), ("end", "End")];
+pub(crate) const LEGEND_ALIGN: Prop = Prop {
+    object: "legend",
+    property: "align",
+    kind: PropKind::Enum(&bicraft_render::look::ALIGNS),
+    display: "Alignment",
+};
+
+/// The box plot's shapes and what the dot or the stroke of the last two marks, with their names.
+const SHAPE_ITEMS: &[(&str, &str)] = &[
+    ("boxes", "Boxes"),
+    ("ranges", "Lowest and highest"),
+    ("values", "Each value"),
+];
+const CENTER_ITEMS: &[(&str, &str)] = &[("median", "Median"), ("mean", "Mean")];
 
 /// The display name of a value of a drop-down list.
 fn enum_display(v: &str) -> &'static str {
@@ -216,6 +238,9 @@ fn enum_display(v: &str) -> &'static str {
         .chain(DIRECTION_ITEMS)
         .chain(LINE_ITEMS)
         .chain(PLACE_ITEMS)
+        .chain(SHAPE_ITEMS)
+        .chain(CENTER_ITEMS)
+        .chain(ALIGN_ITEMS)
         .find(|(value, _)| *value == v)
         .map_or("", |(_, name)| *name)
 }
@@ -278,6 +303,7 @@ pub(crate) const SPEC_PROPS: &[Prop] = &[
         kind: PropKind::Enum(&["Top", "Bottom", "Left", "Right"]),
         display: "Position",
     },
+    LEGEND_ALIGN,
     Prop {
         object: "legend",
         property: "showTitle",
@@ -335,6 +361,8 @@ pub struct Def {
     /// The layout module (`src/<kind>.ts`) and the visual's entry (`src/visual.ts`).
     pub layout_ts: &'static str,
     pub visual_ts: &'static str,
+    /// The other modules its layout imports (`src/<name>`).
+    pub parts_ts: &'static [(&'static str, &'static str)],
     /// The text elements whose text cards it has (`crate::visual_runtime::TEXT_PROPS`'s parts).
     pub text: &'static [&'static str],
 }
@@ -362,6 +390,7 @@ fn kinds() -> String {
 pub(crate) fn capabilities(d: &Def) -> Value {
     let mut objects = objects_of(props(d));
     crate::visual_runtime::add_text_objects(&mut objects, d.text);
+    crate::identity::add_objects(&mut objects, d.kind);
     let roles: Vec<Value> = d
         .roles
         .iter()
@@ -433,11 +462,14 @@ fn sources(d: &Def) -> BTreeMap<String, String> {
     let mut s = BTreeMap::new();
     s.insert("src/visual.ts".to_string(), d.visual_ts.to_string());
     s.insert(format!("src/{}.ts", d.kind), d.layout_ts.to_string());
+    for (name, ts) in d.parts_ts {
+        s.insert(format!("src/{name}"), (*ts).to_string());
+    }
     s.insert("src/common.ts".to_string(), COMMON_TS.to_string());
     s.insert("src/host.ts".to_string(), HOST_TS.to_string());
     s.insert("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string());
     crate::visual_runtime::add_scroll(&mut s);
-    crate::visual_runtime::add_sources(&mut s);
+    crate::visual_runtime::add_sources(&mut s, d.kind);
     s
 }
 
@@ -517,6 +549,9 @@ pub fn layout_script(kind: &str) -> Result<String, String> {
     let d = def(kind).ok_or_else(|| format!("unknown BIcraft visual `{kind}`"))?;
     let mut files = BTreeMap::new();
     files.insert(format!("src/{kind}.ts"), d.layout_ts.to_string());
+    for (name, ts) in d.parts_ts {
+        files.insert(format!("src/{name}"), (*ts).to_string());
+    }
     files.insert("src/common.ts".to_string(), COMMON_TS.to_string());
     files.insert("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string());
     files.insert(
@@ -526,7 +561,7 @@ pub fn layout_script(kind: &str) -> Result<String, String> {
         ),
     );
     crate::visual_runtime::add_scroll(&mut files);
-    crate::visual_runtime::add_sources(&mut files);
+    crate::visual_runtime::add_sources(&mut files, "");
     bicraft_tsbuild::bundle(&files, "src/golden.ts").map(|o| o.js)
 }
 
@@ -577,6 +612,12 @@ pub const ROW_COLORS: &[(&str, &str, &str)] = &[
     ("gauge", "colors", "value"),
     ("gauge", "colors", "good"),
     ("gauge", "colors", "bad"),
+    // what stands out in a visual identity, by a measure's rule (`identity::RULED`)
+    ("bullet", "idAccent", "color"),
+    ("dumbbell", "idAccent", "color"),
+    ("waterfall", "idAccent", "color"),
+    ("mekko", "idAccent", "color"),
+    ("scatter", "idAccent", "color"),
 ];
 
 /// The colour properties a measure may set for the whole visual, evaluated once without its

@@ -398,7 +398,7 @@ flag (security item 3 of `docs/web-deployment.md`):
 
 | Cap | Default | Flag | Over it |
 |---|---|---|---|
-| Memory: the process-wide limit of what BIcraft reserves (`bicraft_mem::set_limit`, docs/beyond-ram.md) | `BICRAFT_MEMORY_LIMIT` when set; else two thirds, but for 256 MiB, of the memory the system gives the process (the cgroup's `memory.max` in a container, else the machine's); else 4 GiB | `--memory-limit SIZE` (`6G`, `512M`) | a reservation past it fails as on any memory-limited run; `none` or `unlimited` are refused: a server always has a limit |
+| Memory: the process-wide limit of what BIcraft reserves (`bicraft_mem::set_limit`, docs/beyond-ram.md) | `BICRAFT_MEMORY_LIMIT` when set; else two thirds, but for 256 MiB, of the memory the system gives the process (the cgroup's `memory.max` in a container, else the machine's, on Windows and macOS too); else 4 GiB | `--memory-limit SIZE` (`6G`, `512M`) | a reservation past it fails as on any memory-limited run; `none` or `unlimited` are refused: a server always has a limit |
 | DAX query timeout: the longest `timeout_ms` of `dax.evaluate` (and the tools over it) | 120 s | `--max-dax-timeout SECS` (1 to 600) | ``"`timeout_ms` 600000 is over this server's cap of 120000 ms (bicraft-cli serve --max-dax-timeout); ask for 120000 or less"``; without `timeout_ms` a query gets the engine's default or the cap, whichever is shorter |
 | Batch length: the commands of one `batch` tool call | 500 | `--max-batch N` | the whole batch is refused before any step runs (`nothing ran: split it`) |
 | Time of a call: one command, or a whole `batch`, over MCP, or an export or an interaction of a viewer (2026-12-24) | 600 s | `--max-command-time SECS` (1 to 86400) | the call is stopped and fails, naming the flag; the files are as they were, and the workspace answers the next caller ("The time of a call") |
@@ -506,6 +506,60 @@ read-only servers, one with authentication and one without, on one folder answer
 refuse edits, saves and uploads, and leave every file's size and modification time unchanged, an
 upload temp folder included). The Helm chart's `server.readOnly` and `replicaCount`
 ([kubernetes.md](kubernetes.md), "Read replicas") run such servers as replicas.
+
+## The reader's language (2026-12-30)
+
+The words BIcraft writes in a report (automatic titles, "(Blank)", "Total", a slicer's words, notes and errors
+inside a visual) are each reader's, not the server's: two readers of one report at the same time read each
+their own. The first of these that gives a language decides:
+
+| | Who | Its name |
+|---|---|---|
+| 1 | the site that shows the report | `lang` in the embed token ([embedding.md](embedding.md#issuing-a-token), `serve token embed --lang TAG`); else `?lang=TAG` in the address of the page (`/w/<id>/view/`, `…/view/app/`, `…/view/embed/`) |
+| 2 | the reader, in the page | the language of the window (start screen, or File › Options), kept in the browser |
+| 3 | the browser | `Accept-Language`: the first of its languages BIcraft has the phrases of |
+| 4 | the server | `bicraft-cli serve --lang TAG` |
+| 5 | nobody | English |
+
+- The page says its reader's language on every request, in the header `X-Bicraft-Language`. A client of its own may
+  send it too; the embed token's goes before it. A language chosen in the page after an address gave one holds until
+  the page is loaded again.
+- **A tag that is not a language tag** is an error in a token (400 when it is asked for, 401 when a signed one holds it),
+  and gives English in an address or in the header. **A language without phrases** (`sv-SE`) gives English words: `--lang`
+  says so on stderr, the answer of `embed-token` in `note`, and the snapshot by `ui.fallback`. A browser that names no
+  language with phrases leaves the choice to `--lang`.
+- **Numbers and dates** stay as the report's culture writes them, in every visual, BIcraft's own included (`ui.numbers:
+  "report"` in the snapshot; `render --lang` and `view --lang` write those of BIcraft's own visuals in the language, as
+  Power BI gives them its own).
+- `USERCULTURE()` is the reader's language, with its usual country when the tag has none (`fr`: `fr-FR`). Only a model or
+  a report that calls it has its visuals evaluated again for each language: every other answer is shared.
+- The language is in the key of what a view's snapshot is kept under; a page drawn for a view and its exports are made for
+  the request that asks, and given to that view only. The language is not in the token's scope: a renewed token may
+  change it, and the frame goes on with its page and slicers.
+- An agent's call over MCP answers in the session's language (`--lang`, `view.set_language`); its `Accept-Language` decides
+  nothing.
+
+Code: `crates/mcp/src/http/readerlang.rs`, `bicraft_engine::reader_language`. Tests: `crates/mcp/tests/http_viewer/language.rs`,
+and in a browser `two_readers_in_two_languages_read_one_report`.
+
+## A report on a wall screen (2026-12-30)
+
+`?play=20s` on the browser app's address (`/w/<id>/view/app/?play=20s`), or `&play=20s` on the embed page's, turns the
+report's pages by themselves in a loop ([desktop.md](desktop.md#pages-that-turn-by-themselves-2026-12-30)).
+
+| Parameter | Values | Default |
+|---|---|---|
+| `play` | the time of each page: `20s`, `2m`, `1h`, brought between 5 s and 1 h; `0` for no loop | the reader's own choice, else 20 s |
+| `pages` | the pages, by name or display name, separated by commas (`%2C` for a comma of a name) | the reader's own choice, else every page shown |
+
+- **Rights are those of the session.** The address picks among the pages the server gave this caller and shows them: a hidden, tooltip or
+  drillthrough page it names is left out, and model roles apply as in any view.
+- **What the server sees**: one view with its event stream open, which is a use of the view, so that it is not closed as idle. The pages turn in the browser, on
+  the figures of the last snapshot: a turn sends no request. A pause sends the page shown, as a click on its tab.
+- **Full screen**: a browser grants it to a click or a key only. For a loop started by the address, start the browser full screen (F11, or its own
+  kiosk mode), or press Ctrl+Shift+F in the page instead.
+- **The screen kept on** needs an address in `https`, or of the computer itself: browsers give the wake lock to those only.
+- **The sign-in** ends when the login or the embed token does; the page then says that the access has ended.
 
 ## Left for later lots
 

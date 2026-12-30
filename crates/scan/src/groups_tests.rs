@@ -57,21 +57,36 @@ fn check_combined(columns: &[Column], keep: &[bool]) {
             ..Selection::default()
         };
         let kept = keep.iter().filter(|k| **k).count();
-        let got = Combined::of(&sel, &parts, kept).expect("fits");
+        let got = Combined::of(&sel, &parts).expect("fits");
         let code = |r: usize| -> Vec<u32> {
             columns
                 .iter()
                 .map(|(c, lut, _)| lut.as_ref().map_or(c[r], |l| l[c[r] as usize]))
                 .collect()
         };
+        // (each with its number, in the order of the first rows, and how many rows hold it)
         let mut want: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
-        (0..n).filter(|r| keep[*r]).for_each(|r| {
-            want.insert(code(r), 0);
-        });
-        for (i, v) in want.values_mut().enumerate() {
-            *v = i;
+        let mut held: Vec<u32> = Vec::new();
+        for r in (0..n).filter(|r| keep[*r]) {
+            let next = want.len();
+            let i = *want.entry(code(r)).or_insert(next);
+            held.resize(want.len(), 0);
+            held[i] += 1;
+        }
+        // (the same in the order of the codes, where there may be a bit for each: a number leads to the first row's)
+        let other = Combined::numbered(&sel, &parts, kept).expect("fits");
+        assert_eq!((other.len(), other.rows()), (want.len(), kept));
+        for (at, (k, first)) in want.iter().enumerate() {
+            let own = if other.by_codes() { at } else { *first };
+            assert_eq!(other.id(k.iter().copied()), Some(own));
+        }
+        let order = other.first_rows(&sel);
+        assert_eq!(order.is_some(), other.by_codes());
+        for (at, (row, own)) in order.into_iter().flatten().enumerate() {
+            assert_eq!((want[&code(row as usize)], other.ids()[row as usize]), (at, own));
         }
         assert_eq!((got.len(), got.rows()), (want.len(), kept));
+        assert_eq!(got.counts(), Some(held.as_slice()));
         let mut own = Vec::new();
         for (k, i) in &want {
             assert_eq!(got.id(k.iter().copied()), Some(*i));
@@ -92,7 +107,7 @@ fn check_combined(columns: &[Column], keep: &[bool]) {
 }
 
 #[test]
-pub(super) fn combinations_are_numbered_in_the_order_of_their_codes() {
+pub(super) fn combinations_are_numbered_in_the_order_of_their_first_rows() {
     for case in 0..12u64 {
         let r = |k: u64| splitmix(case * 31 + k);
         // (past 128 Ki rows the ranges go to the workers)
@@ -301,9 +316,9 @@ fn groups_edges_micro() {
             })
             .collect();
         let ms = time(&|| {
-            Combined::of(&sel, &parts, n).unwrap();
+            Combined::of(&sel, &parts).unwrap();
         });
-        let of = Combined::of(&sel, &parts, n).unwrap();
+        let of = Combined::of(&sel, &parts).unwrap();
         println!("{a} x {b} x {c}: {} combinations in {ms:.0} ms", of.len());
     }
 }

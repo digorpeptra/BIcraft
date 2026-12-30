@@ -27,8 +27,9 @@
 //! phone format (`visuals[].mobile`, docs/view-snapshot.md), which the renderer draws as any page
 //! and the canvas's helpers read while it is drawn.
 //!
-//! **Narrow windows** (View › Phone layout when narrow, a preference): a page with a mobile
-//! layout is read on its phone canvas when the report area is narrower than [`NARROW`] points,
+//! **Narrow windows** (in the reading views, and with View › Phone layout when narrow, a preference,
+//! in the editor): a page with a mobile layout is read on its phone canvas when the report area is
+//! narrower than [`NARROW`] points,
 //! as the Power BI mobile apps show it in portrait (Microsoft Learn, "Mobile-optimized Power BI
 //! reports overview"). Nothing can be edited there.
 //!
@@ -69,7 +70,7 @@ pub const PHONE_H: f32 = 568.0;
 const EDIT_ROOM: f32 = 160.0;
 /// Under this width (points) of the report area, a page with a mobile layout is read on its
 /// phone canvas when the preference is on.
-pub const NARROW: f32 = 600.0;
+pub const NARROW: f32 = crate::phone::NARROW;
 /// Most visuals of a page considered.
 const MAX_VISUALS: usize = 2000;
 /// Height of a row of the Page visuals pane.
@@ -149,6 +150,13 @@ fn has_layout(snap: &Value, page: usize) -> bool {
         })
 }
 
+/// Whether the page shown has a phone layout.
+pub fn offered(app: &App) -> bool {
+    app.loaded
+        .as_ref()
+        .is_some_and(|l| has_layout(&l.snap, app.active_page()))
+}
+
 /// The phone canvas to draw in a report area `width` points wide: the derived snapshot, or
 /// `None` (the page itself). Sets what [`drawn`] answers.
 pub fn loaded(app: &mut App, width: f32) -> Option<Loaded> {
@@ -156,7 +164,13 @@ pub fn loaded(app: &mut App, width: f32) -> Option<Loaded> {
     let l = app.loaded.as_ref()?;
     let page = app.active_page();
     let edit = editing(app);
-    let shown = app.mobile.on || (app.prefs.mobile_narrow && width < NARROW && has_layout(&l.snap, page));
+    // a reader has it by itself, unless they chose the page of the computer (crate::phone)
+    let wanted = if app.chrome.reading() {
+        !app.phone.computer
+    } else {
+        app.prefs.mobile_narrow
+    };
+    let shown = app.mobile.on || (wanted && width < NARROW && has_layout(&l.snap, page));
     if !shown || crate::focus::active(app) {
         return None;
     }

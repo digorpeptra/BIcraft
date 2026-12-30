@@ -5,7 +5,7 @@
 import { Prim, TextOpts, dressed, est, inside, line, shownOr, text, unitText } from "./spec";
 import { Axis, Data, Lines, Out, Title, axisDomain, axisOf, fade, PAD, col, fit, labelOf, labelWidth, langIn, legend, legendRow, linesOf, namesOf, num, optColor, optFlag, outlined, path, plotBack, rowColor, rowExtra, roomFor, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, turnedOptions, valueText, xAxis, xGrid, ownText } from "./common";
 import { legendFirst } from "./runtime/legend";
-import { Look, clipTo, color, dot, lineWidth, lookOf, minimal, mix, pushCard, stemWidth, valueLabel } from "./runtime/style";
+import { LEGEND_GAP, Look, along, bold, clipTo, color, dot, ledBy, lineWidth, lookOf, minimal, mix, pushCard, stemWidth, valueLabel } from "./runtime/style";
 import { inked } from "./runtime/contrast";
 import { cut, nothing } from "./runtime/cuts";
 import { shift } from "./runtime/direction";
@@ -129,7 +129,8 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         nothing((out && out.cuts) || [], false);
         return prims;
     }
-    const k = lookOf(o && o.style, o && o.$theme);
+    const k = ledBy(lookOf(o && o.style, o && o.$theme), [r.field("start", "Start"), r.field("end", "End")]);
+    k.align = along(o && o.legend ? o.legend.align : undefined);
     const c = colorsOf(o, k);
     const tl = textAt(o, "labels", slopeMode ? k.tick : k.value, k.label);
     const labels = shownOr(tl, optFlag(o, "labels", "show", true));
@@ -171,7 +172,7 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     const showG = shownOr(tt.g, true) && tt.at !== "";
     // the legend at the left or right takes its column from the plot
     const keys = [r.field("start", "Start"), r.field("end", "End")];
-    const side = showG && aside(tt.at) ? sideWidth(tt.title, keys, tt.g.set.size, w) : 0;
+    const side = showG && aside(tt.at) ? sideWidth(tt.title, keys, "disc", tt.g.set.size, w) : 0;
     const full = w;
     w -= side;
     const rowed = showG && side === 0;
@@ -193,7 +194,7 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     const mid = (i: number) => top + rh * (i - view.first + 0.5);
     // the bar's room, at the right
     const edge = view.bar ? w - SIDE : w;
-    const rad = Math.min(Math.max(rh * 0.3, 2), minimal(k) ? 6 : 7);
+    const rad = Math.min(Math.max(rh * 0.3, 2), minimal(k) ? 6 : bold(k) ? 10 : 7);
     const stem = Math.min(stemWidth(k), rad * 1.2);
     const gap = rad + 4;
     const padX = k.pills ? 5 : 0;
@@ -250,7 +251,7 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     }
     pushCard(prims, k, full, h);
     if (side > 0) {
-        sideLegend(prims, k, tt.at, side, tt.title, keys, [c.start, c.end], tt.g.set.size, k.text, full, h, (p) => dressed(p, tt.g), (p, i) => (i === 0 ? inked(p, "hollow") : p));
+        sideLegend(prims, k, tt.at, side, tt.title, keys, [c.start, c.end], "disc", tt.g.set.size, k.text, full, h, (p) => dressed(p, tt.g), (i) => ({ kind: i === 0 ? "hollow" : "", n: 0 }));
     }
     const plot = prims.length;
     const xs = (v: number) => scale(dom, left, right, v);
@@ -321,6 +322,7 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
         const y = mid(i);
         const a = r.start(i);
         const b = r.end(i);
+        const [ra, rb] = a !== null && b !== null ? radii(rad, Math.abs(xs(a) - xs(b))) : [rad, rad];
         const marks: number[] = [];
         const dots: number[] = [];
         if (a !== null && b !== null) {
@@ -329,11 +331,11 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
         }
         if (a !== null) {
             dots.push(prims.length);
-            prims.push(inked(outlined(dot(k, xs(a), y, rad, rowColor(r.d, "colors.start", i) || c.start, 1), r.o, k), "hollow"));
+            prims.push(inked(outlined(dot(k, xs(a), y, ra, rowColor(r.d, "colors.start", i) || c.start, 1), r.o, k), "hollow"));
         }
         if (b !== null) {
             dots.push(prims.length);
-            prims.push(outlined(dot(k, xs(b), y, rad, rowColor(r.d, "colors.end", i) || c.end, 1), r.o, k));
+            prims.push(outlined(dot(k, xs(b), y, rb, rowColor(r.d, "colors.end", i) || c.end, 1), r.o, k));
         }
         for (let j = 0; j < tags.length; j++) {
             const t = tags[j];
@@ -358,7 +360,7 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     }
     xAxis(prims, k, tt.lines.axis, dom, left, right, bottom, w, tt.y, tt.lang);
     if (rowed) {
-        const view = legend(prims, k, tt.title, [[keys[0], c.start], [keys[1], c.end]], below ? h - PAD - row : PAD, w, tt.g, 0, tt.first);
+        const view = legend(prims, k, tt.title, [[keys[0], c.start], [keys[1], c.end]], below ? h - PAD - row + LEGEND_GAP : PAD, w, tt.g, 0, tt.first);
         if (out) {
             out.legend = view;
         }
@@ -384,6 +386,12 @@ interface Tag {
     y: number;
     s: string;
     side: string;
+}
+
+/** The radii of a row's start and end dots, `apart` pixels from each other: smaller where they would touch; where even small ones would, the end's lies on the start's, both seen. */
+function radii(rad: number, apart: number): number[] {
+    const r = (apart - 2) / 2;
+    return r >= rad ? [rad, rad] : r >= Math.min(3.5, rad) ? [r, r] : [rad, rad * 0.5];
 }
 
 /** A thin line from the edge of the dot at (`cx`, `cy`) of radius `rad` to a label moved away from it, at (`x`, `y`). */
@@ -540,7 +548,7 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: numbe
         }
         prims.push(line(x, top, x, bottom, tt.lines.axis, 1));
     }
-    const dotR = minimal(k) ? 4 : 4.5;
+    const dotR = minimal(k) ? 4 : bold(k) ? 7 : 4.5;
     for (let i = 0; i < r.n; i++) {
         const a = r.start(i);
         const b = r.end(i);

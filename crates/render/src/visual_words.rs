@@ -6,7 +6,7 @@
 //! Role: read text locale
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// The languages: the short tag the layouts take (`lang`), the culture its numbers and dates
 /// follow, and its phrases (none for English, which is the key).
@@ -31,7 +31,43 @@ pub fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
 /// `zh`), `en` for one it does not have; Chinese in traditional characters is not `zh`, whose
 /// phrases are in simplified ones. The TypeScript twin is `langOf` in
 /// `crates/engine/src/visual_runtime/strings.ts`.
+///
+/// A reader's language with the culture of the report's numbers and dates ([`reader_lang`]) stays so.
 pub fn lang_of(tag: &str) -> &'static str {
+    match tag.split_once(NUMBERS) {
+        Some((words, culture)) => pair(words_of(words), culture),
+        None => words_of(tag),
+    }
+}
+
+/// Between a reader's language and the culture of the report's numbers and dates.
+const NUMBERS: char = '+';
+
+/// Language `lang` for the words, and `culture` for the numbers and the dates: a visual of BIcraft's shown
+/// by a server to a reader of another language than the report's.
+pub(crate) fn reader_lang(lang: &str, culture: &str) -> String {
+    format!("{}{NUMBERS}{culture}", words_of(lang))
+}
+
+/// The language of the words in a [`reader_lang`]; `None` for a language alone.
+pub(crate) fn reader_words(lang: &str) -> Option<&'static str> {
+    lang.contains(NUMBERS).then(|| words_of(lang))
+}
+
+/// The one text of language `words` with the culture `culture` gives: as many are kept as there are
+/// languages and cultures in the tables.
+fn pair(words: &'static str, culture: &str) -> &'static str {
+    static PAIRS: Mutex<BTreeMap<(&str, &str), &'static str>> = Mutex::new(BTreeMap::new());
+    let culture = bicraft_locale::Locale::get(culture).name;
+    let mut pairs = PAIRS.lock().unwrap_or_else(PoisonError::into_inner);
+    pairs
+        .entry((words, culture))
+        .or_insert_with(|| Box::leak(format!("{words}{NUMBERS}{culture}").into_boxed_str()))
+}
+
+/// The catalogue's language of the words in `tag` ([`lang_of`]).
+fn words_of(tag: &str) -> &'static str {
+    let tag = tag.split(NUMBERS).next().unwrap_or_default();
     let t = tag.trim().to_ascii_lowercase().replace('_', "-");
     let mut parts = t.split('-');
     let first = parts.next().unwrap_or("");
@@ -43,7 +79,10 @@ pub fn lang_of(tag: &str) -> &'static str {
 
 /// The culture of the numbers and dates written in language `lang` ([`lang_of`]).
 pub fn culture_of(lang: &str) -> &'static bicraft_locale::Locale {
-    let l = lang_of(lang);
+    if let Some((_, culture)) = lang.split_once(NUMBERS) {
+        return bicraft_locale::Locale::get(culture);
+    }
+    let l = words_of(lang);
     let name = languages().find(|(x, _)| *x == l).map_or("en-US", |(_, c)| c);
     bicraft_locale::Locale::get(name)
 }
@@ -60,7 +99,7 @@ fn all() -> &'static BTreeMap<&'static str, Phrases> {
 
 /// The phrases of language `lang` by their English key; none for English.
 pub fn phrases(lang: &str) -> Option<&'static BTreeMap<String, String>> {
-    all().get(lang_of(lang)).filter(|p| !p.is_empty())
+    all().get(words_of(lang)).filter(|p| !p.is_empty())
 }
 
 /// The English text of a key: what is before its context (`Range|axis` is "Range").
@@ -108,7 +147,7 @@ fn filled(text: &str, args: &[&str]) -> String {
 /// A display name of a visual's capabilities in language `lang`: its phrase, or the phrase of
 /// its numbered form (`Series 3` is `Series {0}`); `None` when the catalogue lacks it.
 pub fn display_name(lang: &str, name: &str) -> Option<String> {
-    let l = lang_of(lang);
+    let l = words_of(lang);
     let Some(p) = phrases(l) else {
         return (l == "en").then(|| english(name).to_string());
     };
@@ -140,7 +179,7 @@ pub fn month_names(lang: &str) -> &'static [&'static str; 12] {
 /// How language `lang` writes a month and its year, and a month and its day: `{m}` the month's
 /// short name, `{y}` the year, `{d}` the day.
 pub fn month_patterns(lang: &str) -> (&'static str, &'static str) {
-    match lang_of(lang) {
+    match words_of(culture_of(lang).name) {
         "en" => ("{m} {y}", "{m} {d}"),
         "de" => ("{m} {y}", "{d}. {m}"),
         "ja" | "zh" => ("{y}年{m}", "{m}{d}日"),

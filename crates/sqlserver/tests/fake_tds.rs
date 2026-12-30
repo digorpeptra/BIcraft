@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{Arg, ConnectErrorKind, Connector, Connectors, RemoteQuery};
 use bicraft_data::m::load_m_with;
+use bicraft_data::wire::fake::cancelled_after;
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
 use bicraft_sqlserver::fake::{self, FakeServer, Script, tok};
 use bicraft_sqlserver::{Credential, Password, Pool, Settings, SqlServerConnector, sql, tls};
@@ -572,6 +573,48 @@ fn a_slow_drip_answer_stops_at_the_command_timeout() {
     assert!(e.message.contains("the statement did not finish within"), "{e:?}");
 }
 
+/// A batch whose command is cancelled is cancelled on its server; one that ends by itself is not.
+#[test]
+fn a_cancelled_batch_is_cancelled_on_its_server() {
+    let srv = fake::start(Script {
+        endless: Some("WAITFOR".into()),
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let c = SqlServerConnector::new(
+        Arc::new(|_| {
+            Ok(Credential::Sql {
+                user: USER.into(),
+                password: Password::new(PASSWORD),
+            })
+        }),
+        Settings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..Settings::default()
+        },
+    );
+    let fetch = |sql: &str| {
+        let args = [
+            Arg::Text(srv.server()),
+            Arg::Text("Sales".into()),
+            Arg::Record(vec![("Query".into(), Arg::Text(sql.into()))]),
+        ];
+        c.open("Sql.Database", &args)?.fetch(&RemoteQuery::default(), 10)
+    };
+    assert!(fetch("SELECT 42 AS n, N'é' AS t").is_ok());
+    let (r, on) = cancelled_after(Duration::from_millis(300), || {
+        fetch("WAITFOR DELAY '01:00:00'; SELECT 1 AS n")
+    });
+    assert!(r.unwrap_err().message.contains("cancelled by the client"));
+    assert!(on < Duration::from_secs(2), "{on:?}");
+    // (the server's thread hears it a moment later)
+    let begun = std::time::Instant::now();
+    while srv.seen().attentions == 0 && begun.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(srv.seen().attentions, 1);
+}
+
 #[test]
 fn server_errors_are_catchable_m_errors() {
     let srv = server();
@@ -852,6 +895,48 @@ fn sources_sharing_a_pool_sign_in_once() {
         assert_eq!(open(&c, &closing, None).fetch(&q, 10).unwrap().rows.len(), 3);
     }
     assert_eq!(closing.seen().logins.len(), 2);
+}
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them; another
+/// account asks for itself.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+    let told = bicraft_data::told::Told::default();
+    let read = |password: &str, told: Option<&bicraft_data::told::Told>, table: &str| {
+        let c = Credential::Sql {
+            user: USER.into(),
+            password: Password::new(password),
+        };
+        let c = SqlServerConnector::new(
+            Arc::new(move |_| Ok(c.clone())),
+            Settings {
+                extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+                ..Settings::default()
+            },
+        )
+        .with_told(told.cloned());
+        let args = [Arg::Text(srv.server()), Arg::Text("Sales".into())];
+        let mut source = c.open("Sql.Database", &args).unwrap();
+        let q = RemoteQuery {
+            table: vec![table.into()],
+            ..RemoteQuery::default()
+        };
+        source.fetch(&q, 10).map(|r| r.rows.len())
+    };
+    let sent = |f: &dyn Fn()| {
+        let before = srv.seen().batches.len();
+        f();
+        srv.seen().batches.len() - before
+    };
+    let rows = read(PASSWORD, None, "Orders").unwrap();
+    let alone = sent(&|| assert_eq!(read(PASSWORD, None, "Orders").unwrap(), rows));
+    let first = sent(&|| assert_eq!(read(PASSWORD, Some(&told), "Orders").unwrap(), rows));
+    assert_eq!(first, alone);
+    let next = sent(&|| assert_eq!(read(PASSWORD, Some(&told), "Orders").unwrap(), rows));
+    assert_eq!(next, 1, "the rows alone");
+    let e = read("not-the-password", Some(&told), "Orders").unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials);
 }
 
 /// A pooled connection whose server stopped answering without closing it (its liveness check
@@ -1863,4 +1948,82 @@ fn synapse_refuses_paused_pools_foreign_links_and_endpoints() {
     let e = load_m_with(builtin, &synapse_options(&c)).unwrap_err();
     assert!(e.to_string().contains("not under sql.azuresynapse.net"), "{e}");
     assert!(srv.seen().logins.is_empty());
+}
+
+/// An answer of many rows is handed over as it comes, each row once and in order; the cap, an error the server says after
+/// them and a receiver that refuses them end it, never with half a table.
+#[test]
+fn many_rows_are_handed_over_as_they_come() {
+    use bicraft_data::connect::{CHUNK_ROWS, ColumnChunks, ConnectError, Handed};
+    const N: usize = CHUNK_ROWS * 3 + 9;
+    let many = |sql: &str| {
+        let fails = match sql {
+            "SELECT many" => false,
+            "SELECT late" => true,
+            other => return answer(other),
+        };
+        let mut t = tok::columns(&[("n", tok::INT), ("name", tok::NVARCHAR), ("amount", tok::DECIMAL)]);
+        for i in 0..N as i32 {
+            let name = (i % 7 != 0).then(|| format!("é{}", i % 1000));
+            t.extend_from_slice(&tok::row(&[
+                &tok::int(Some(i)),
+                &tok::nvarchar(name.as_deref()),
+                &tok::decimal(i64::from(i) * 3),
+            ]));
+        }
+        if fails {
+            t.extend_from_slice(&tok::error(8134, 16, "Divide by zero error encountered."));
+        }
+        Some(t)
+    };
+    let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(many))).unwrap();
+    let c = connector(USER, PASSWORD, true);
+    let m = |q: &str| format!("Sql.Database(\"{}\", \"Sales\", [Query=\"{q}\"])", srv.server());
+    let whole = load_m_with(&m("SELECT many"), &options(&c)).unwrap();
+    assert!(col(&whole, "n") == (0..N as i64).map(CellValue::Int).collect::<Vec<_>>());
+    let names = col(&whole, "name").iter().enumerate();
+    for (i, name) in names {
+        let want = (i % 7 != 0).then(|| CellValue::Text(format!("é{}", i % 1000)));
+        assert_eq!(*name, want.unwrap_or(CellValue::Null), "row {i}");
+    }
+    let said = load_m_with(&m("SELECT late"), &options(&c))
+        .unwrap_err()
+        .to_string();
+    assert!(said.contains("Divide by zero"), "{said}");
+    let open = |q: &str| {
+        let query = Arg::Record(vec![("Query".into(), Arg::Text(q.into()))]);
+        let args = [Arg::Text(srv.server()), Arg::Text("Sales".into()), query];
+        c.open("Sql.Database", &args).unwrap()
+    };
+    let all = RemoteQuery::default();
+    let mut s = open("SELECT many");
+    let (mut seen, mut chunks) = (0usize, 0usize);
+    let mut take = |h: Handed| {
+        if let Handed::Columns(c) = h {
+            seen += c.row_count();
+            chunks += 1;
+        }
+        match seen > CHUNK_ROWS * 2 {
+            true => Err(ConnectError::new(ConnectErrorKind::Network, "no")),
+            false => Ok(()),
+        }
+    };
+    let refused = s
+        .fetch_columns(&all, N, &mut ColumnChunks::new(1 << 20, &mut take))
+        .unwrap_err();
+    assert_eq!(refused.message, "no");
+    assert!(
+        seen < N && chunks > 1,
+        "{seen} rows in {chunks} chunks: not all of them first"
+    );
+    let mut ignore = |_: Handed| Ok(());
+    let cap = s
+        .fetch_columns(&all, N - 1, &mut ColumnChunks::new(1 << 20, &mut ignore))
+        .unwrap_err();
+    assert_eq!(cap.kind, ConnectErrorKind::Limit);
+    assert_eq!(
+        s.fetch(&all, N).unwrap().rows.len(),
+        N,
+        "it is asked again on another connection"
+    );
 }

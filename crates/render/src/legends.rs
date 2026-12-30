@@ -11,10 +11,13 @@ use crate::canvas::Canvas;
 use crate::chart_pack::{est, fit};
 use crate::data::Ctx;
 use crate::hits::{HitAction, HitShape, ScrollView};
+use crate::inks::Ink;
+use crate::look::Look;
 use crate::spec::{Prim, r2};
 
-/// From an entry's swatch to its name.
-pub(crate) const SWATCH: f64 = 14.0;
+/// From an entry's swatch to its name, and from a line's.
+const SWATCH: f64 = 14.0;
+const STROKE: f64 = 20.0;
 /// The scroll bar's thickness, and the shortest strip one is laid on.
 const BAR: f64 = 4.0;
 const BAR_LEAST: f64 = 24.0;
@@ -22,8 +25,73 @@ const BAR_LEAST: f64 = 24.0;
 const TIP: usize = 30;
 const TIP_CHARS: usize = 200;
 
+/// The shape of a legend's swatch: its mark's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Key {
+    Bar,
+    Disc,
+    /// A line, with a point on it when its series has them.
+    Line(bool),
+}
+
+impl Key {
+    /// The shape of the mark `ink` tells apart in high contrast.
+    pub fn of(ink: Ink) -> Key {
+        match ink {
+            Ink::Dash(_) => Key::Line(true),
+            Ink::Shape(_) | Ink::Hollow => Key::Disc,
+            _ => Key::Bar,
+        }
+    }
+
+    /// From the swatch's left to the name.
+    pub fn reach(self, k: &Look) -> f64 {
+        match self {
+            Key::Line(_) if !k.earlier => STROKE,
+            _ => SWATCH,
+        }
+    }
+
+    /// Draws the swatch from `x`, its middle at `cy`; `ink` tells it from the others in high
+    /// contrast.
+    pub fn push(self, out: &mut Vec<Prim>, k: &Look, x: f64, cy: f64, color: &str, ink: Ink) {
+        match self {
+            Key::Disc if !k.earlier => {
+                out.push(crate::chart_pack::circle(x + 5.0, cy, 5.0, color, 1.0).inked(ink));
+            }
+            Key::Line(dotted) if !k.earlier => {
+                out.push(
+                    Prim::Path {
+                        points: vec![(r2(x), r2(cy)), (r2(x + STROKE - 4.0), r2(cy))],
+                        stroke: color.to_string(),
+                        width: r2(k.line_width()),
+                        ink: Ink::Plain,
+                    }
+                    .inked(ink),
+                );
+                if dotted && !k.minimal() {
+                    out.push(k.dot(x + (STROKE - 4.0) / 2.0, cy, 3.5, color, 1.0));
+                }
+            }
+            _ => out.push(k.swatch(x, cy - 5.0, 10.0, color).inked(ink)),
+        }
+    }
+}
+
+/// Moves a legend's row, drawn from primitive `from` on and ending at `end`, along its side: where
+/// the look says, up to `right`.
+pub(crate) fn settle(out: &mut [Prim], from: usize, end: f64, right: f64, k: &Look) {
+    let dx = (right - end) * k.align.unwrap_or(0.0);
+    if dx > 0.0 {
+        for p in out.iter_mut().skip(from) {
+            p.shift_x(dx);
+        }
+    }
+}
+
 /// Where a legend's row is: from `x0` to `right`, `top` and `height` its band (where the wheel
-/// scrolls it), its scroll bar from `bar` down; `gap` between two entries, `size` its text's.
+/// scrolls it), its scroll bar from `bar` down; `gap` between two entries, `size` its text's, `key`
+/// from an entry's swatch to its name.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Place {
     pub x0: f64,
@@ -33,6 +101,7 @@ pub(crate) struct Place {
     pub bar: f64,
     pub gap: f64,
     pub size: f64,
+    pub key: f64,
 }
 
 /// A legend whose entries overflow its row: what the reader scrolls, and the entries out of view.
@@ -65,6 +134,8 @@ pub(crate) struct Row {
     pub entries: Vec<(usize, f64, String)>,
     pub mark: Option<(f64, String)>,
     pub view: Option<LegendView>,
+    /// Where its last entry ends.
+    pub end: f64,
 }
 
 /// Lays the entries `names` in the row `at`, each named `short` when it has the room, from entry
@@ -79,7 +150,7 @@ pub(crate) fn row(
     let n = names.len();
     let mut out = Row::default();
     let mut labels: Vec<String> = names.iter().map(|s| short(s)).collect();
-    let wide = |s: &String| SWATCH + est(s, at.size);
+    let wide = |s: &String| at.key + est(s, at.size);
     // the entries from `from` that fit before `end`
     let fitted = |labels: &[String], from: usize, end: f64| -> Vec<(usize, f64, String)> {
         let mut x = at.x0;
@@ -94,7 +165,9 @@ pub(crate) fn row(
         l
     };
     let all = fitted(&labels, 0, at.right);
+    out.end = at.right;
     if all.len() == n {
+        out.end = all.last().map_or(at.x0, |(_, x, s)| x + wide(s));
         out.entries = all;
         return out;
     }
@@ -102,7 +175,7 @@ pub(crate) fn row(
     let end = at.right - est(&mark, at.size) - at.gap;
     let cut = |labels: &mut Vec<String>, end: f64| {
         for s in labels.iter_mut() {
-            *s = fit(s, at.size, end - at.x0 - SWATCH);
+            *s = fit(s, at.size, end - at.x0 - at.key);
         }
         // a series without a name keeps its swatch
         labels
@@ -249,6 +322,7 @@ mod tests {
                 bar: 14.0,
                 gap: 12.0,
                 size: 11.0,
+                key: SWATCH,
             };
             let lay = |want| row(&names, &|s| s.to_string(), at, want, "#000000");
             let Some(view) = lay(0).view else {
