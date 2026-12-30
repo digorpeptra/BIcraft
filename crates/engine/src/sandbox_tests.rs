@@ -153,6 +153,7 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("query.native", "data_root", PathKind::Clearable),
     ("query.diagnose", "data_root", PathKind::Clearable),
     ("query.column_from_examples", "data_root", PathKind::Clearable),
+    ("query.combine_files", "data_root", PathKind::Clearable),
     ("source.navigate", "path", PathKind::One),
     ("source.navigate", "data_root", PathKind::Clearable),
     ("source.load", "data_root", PathKind::Clearable),
@@ -216,7 +217,8 @@ fn only_the_desktop_launch_credentials_and_sign_ins_are_denied_and_only_refresh_
             "source.credentials",
             "source.sign_in",
             "source.sign_out",
-            "source.proxy"
+            "source.proxy",
+            "view.kept"
         ]
     );
     let network: Vec<&str> = COMMANDS
@@ -244,7 +246,7 @@ fn denied_commands_are_not_available_in_server_mode_only() {
         s.available_commands(f).iter().map(|c| c.id).collect()
     };
     assert_eq!(ids(&local, None).len(), COMMANDS.len());
-    assert_eq!(ids(&server, None).len(), COMMANDS.len() - 5);
+    assert_eq!(ids(&server, None).len(), COMMANDS.len() - 6);
     assert!(!server.command_available("source.credentials"));
     assert!(!ids(&server, None).contains(&"file.open_in_desktop"));
     assert!(ids(&local, Some("desktop")).contains(&"file.open_in_desktop"));

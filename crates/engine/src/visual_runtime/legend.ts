@@ -7,7 +7,7 @@
 "use strict";
 
 import { word } from "./strings";
-import { clipTo, estW, r2 } from "./style";
+import { Look, clipTo, estW, r2, textW } from "./style";
 
 const SVG = "http://www.w3.org/2000/svg";
 /** From an entry's swatch to its name. */
@@ -72,6 +72,17 @@ function fit(s: string, size: number, width: number): string {
     }
     const n = Math.floor(width / (size * 0.55));
     return n < 2 ? "" : clipTo(s, n);
+}
+
+/** A legend's title before its items, its middle at `cy`, when it fits; where the items start. `dress` gives a text its settings. */
+export function legendTitleBefore(out: any[], k: Look, title: string, x0: number, cy: number, right: number, size: number, dress: (p: any) => any): number {
+    const s = title === "" ? "" : fit(title, size, 140);
+    const wd = estW(s, size);
+    if (s === "" || x0 + wd > right) {
+        return x0;
+    }
+    out.push(dress(textW(x0, cy, s, size, k.label, "start", 0, 600)));
+    return x0 + wd + 14;
 }
 
 /** The first entry a layout is asked for, as a whole number. */

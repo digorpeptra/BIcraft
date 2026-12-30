@@ -8,12 +8,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use bicraft_engine::watch::{POLL, Watcher, data_pending, visuals_waiting};
-use bicraft_engine::{RecoveryConfig, Session, SnapshotLimits, Source, UiLanguage};
+use bicraft_engine::{RecoveryConfig, Session, SnapshotLimits, Source, UiLanguage, Writing};
 use bicraft_env::timings;
 use serde_json::json;
 
@@ -24,6 +24,36 @@ use bicraft_ui::source::{Link, Loaded, Request, Update};
 /// The longest a snapshot computes the shown page's visuals before it is sent with those that are
 /// ready, in milliseconds (a visual once started is finished).
 const SLICE_MS: u64 = 100;
+
+/// How long nobody asks for anything before what the report shows is kept for its next opening.
+const IDLE: Duration = Duration::from_secs(2);
+
+/// The sessions open in this process.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+/// A session in [`OPEN`].
+struct Counted;
+
+impl Counted {
+    fn new() -> Self {
+        OPEN.fetch_add(1, Ordering::SeqCst);
+        Counted
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The window is closed: waits, `most` at the longest, for the sessions to keep what their reports showed.
+pub fn finish(most: Duration) {
+    let start = Instant::now();
+    while OPEN.load(Ordering::SeqCst) > 0 && start.elapsed() < most {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 /// What a snapshot brings to the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,16 +76,32 @@ pub struct Left {
 /// Sends the session's snapshot and images, with the data of `part` that is ready or takes one
 /// slice; returns what is left.
 pub fn publish(session: &Session, part: Part, seq: &mut u64, link: &Link) -> Option<Left> {
+    published(session, part, seq, link, false)
+}
+
+/// [`publish`]; `behind`: nothing is sent once the session was stopped.
+fn published(session: &Session, part: Part, seq: &mut u64, link: &Link, behind: bool) -> Option<Left> {
     let limits = match part {
         Part::Opened | Part::Shown => SnapshotLimits {
             shown_page_only: true,
             data_budget_ms: SLICE_MS,
             validate: part == Part::Shown,
+            last_state: true,
             ..SnapshotLimits::default()
         },
-        Part::Rest => SnapshotLimits::default(),
+        Part::Rest => SnapshotLimits {
+            last_state: true,
+            ..SnapshotLimits::default()
+        },
     };
     let snap = session.snapshot_with(&limits);
+    if behind && session.is_cancelled() {
+        // the window asked for something meanwhile: that goes first
+        return Some(Left {
+            part,
+            waiting: usize::MAX,
+        });
+    }
     let (shown, waiting) = visuals_waiting(&snap);
     let part = if shown > 0 { part } else { Part::Rest };
     let left = data_pending(&snap).then_some(Left { part, waiting });
@@ -65,21 +111,34 @@ pub fn publish(session: &Session, part: Part, seq: &mut u64, link: &Link) -> Opt
     left
 }
 
+/// [`publish`] of what nobody waits for: it stops when the window asks for something, and what is computed so
+/// far is not computed again.
+pub fn publish_behind(session: &mut Session, part: Part, seq: &mut u64, link: &Link) -> Option<Left> {
+    session.set_cancel(Some(Arc::clone(&link.asked)));
+    let left = published(session, part, seq, link, true);
+    session.set_cancel(Some(Arc::clone(&link.cancel)));
+    left
+}
+
 /// A file just opened: its pages without their visuals' data nor what its checks find (a snapshot
-/// that runs no query; results already cached are kept), so the window draws the report while the
-/// next one runs the shown page's queries, instead of a blank page until they are all done.
+/// that runs no query; results already cached are kept, and what an earlier session kept stands in for the
+/// others), so the window draws the report while the next ones run the shown page's queries, instead of a
+/// blank page until they are all done.
 pub fn publish_opened(session: &Session, seq: &mut u64, link: &Link) -> Option<Left> {
     let layout = SnapshotLimits {
         data_budget_ms: 0,
         validate: false,
+        last_state: true,
         ..SnapshotLimits::default()
     };
     let snap = session.snapshot_with(&layout);
-    let pending = data_pending(&snap);
+    let (_, waiting) = visuals_waiting(&snap);
+    let left = data_pending(&snap).then_some(Left {
+        part: Part::Opened,
+        waiting,
+    });
     send(session, snap, seq, link);
-    pending
-        .then(|| publish(session, Part::Opened, seq, link))
-        .flatten()
+    left
 }
 
 /// Sends `snap` with the session's images.
@@ -320,12 +379,14 @@ fn recover(session: &mut Session, id: &str, link: &Link) {
 }
 
 fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryConfig>, link: &Link) {
+    let _open = Counted::new();
     let mut session = Session::new();
     session.ui_language = UiLanguage::parse(lang).unwrap_or_default();
+    session.set_last_state();
     // a test's own folder, not the user's: a slow load kept there would answer the next test
     #[cfg(test)]
     if let Some(dir) = path.parent().filter(|d| d.is_absolute()) {
-        session.set_table_cache(dir.join("kept-tables"));
+        session.set_kept_folder(dir.join("kept"));
     }
     // unsaved edits are journaled in the per-user recovery folder (docs/recovery.md)
     session.set_recovery(journal);
@@ -337,6 +398,16 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
     session.set_loading(move |table| {
         told.store(true, Ordering::SeqCst);
         say(Update::Loading(table.to_string()));
+    });
+    // a save or a refresh: how far it is
+    let (told, say) = (Arc::clone(&loading), link.updates());
+    session.set_writing(move |now| {
+        told.store(true, Ordering::SeqCst);
+        say(match now {
+            Writing::Loading(table) => Update::Loading(table.to_string()),
+            Writing::Table(table, rows) => Update::Writing(Some((table.to_string(), rows))),
+            Writing::File => Update::Writing(None),
+        });
     });
     let mut watcher = Watcher::new(&path, &session);
     match &start {
@@ -364,6 +435,9 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
         }
     }
     session.revision = 0;
+    if matches!(start, Start::Open) && session.restore_last_state() {
+        timings::mark("last state read");
+    }
     let mut seq = 0u64;
     let mut left = publish_opened(&session, &mut seq, link);
     link.send(Update::Status(String::new()));
@@ -375,15 +449,23 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
     let mut retry = Retry::default();
     // the revision the last read of the file left
     let mut read = session.revision;
+    // when what the report shows is to be kept: some time after the last request
+    let mut keep = Instant::now().checked_add(IDLE);
     loop {
         if loading.swap(false, Ordering::SeqCst) {
             link.send(Update::Status(String::new()));
         }
         // the window's requests go first; with none, what is left to publish does not wait
-        let wait = if left.is_some() { pause } else { watcher.wait() };
+        let wait = match (left, keep) {
+            (Some(_), _) => pause,
+            (None, Some(at)) => watcher.wait().min(at.saturating_duration_since(Instant::now())),
+            (None, None) => watcher.wait(),
+        };
+        link.asked.store(false, Ordering::SeqCst);
         let asked = link.requests.recv_timeout(wait);
         if asked.is_ok() {
             watcher.used();
+            keep = Instant::now().checked_add(IDLE);
         }
         match asked {
             Ok(Request::Interact(action)) => {
@@ -459,14 +541,22 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
                         }
                     }
                     read = if untouched { session.revision } else { read };
+                    // (the file is another one: so are the values to keep)
+                    keep = Instant::now().checked_add(IDLE);
                     watcher.reloaded(&path, &session);
                 } else if let Some(l) = left {
-                    let next = publish(&session, l.part, &mut seq, link);
+                    let next = publish_behind(&mut session, l.part, &mut seq, link);
                     // a visual that stays without data is asked for again, but not in a tight loop
                     pause = if next == left { POLL } else { Duration::ZERO };
                     left = next;
+                } else if keep.is_some_and(|at| Instant::now() >= at) {
+                    session.keep_last_state();
+                    keep = None;
                 }
             }
         }
+    }
+    if keep.is_some() {
+        session.keep_last_state();
     }
 }

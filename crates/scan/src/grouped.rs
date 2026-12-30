@@ -9,19 +9,20 @@
 //!
 //! Role: group value (fast-path)
 
+use bicraft_env::seams::Seam;
 use std::sync::Mutex;
 
 use super::{BLOCK, Col, Key, Plan, Scratch, Selection, configured_threads, each_selected, morsels, pool};
 
 /// Parts the rows are written to: few enough for a worker to write to all of them at once.
-const PARTS: usize = 256;
+const PARTS: Seam = Seam::new("scan::grouped::PARTS", 256);
 
 /// Numbers of a group from which a sample says where to look.
-const SAMPLED_FROM: usize = 1 << 12;
+const SAMPLED_FROM: Seam = Seam::new("scan::grouped::SAMPLED_FROM", 1 << 12);
 /// Numbers of a sample, and how many of them are left on each side of the one looked for: a place among
 /// `SAMPLE` drawn ones is within `sqrt(SAMPLE)` of its own, twice in three.
-const SAMPLE: usize = 1 << 10;
-const MARGIN: usize = 80;
+const SAMPLE: Seam = Seam::new("scan::grouped::SAMPLE", 1 << 10);
+const MARGIN: Seam = Seam::new("scan::grouped::MARGIN", 80);
 
 /// The numbers of each group, group after group.
 #[derive(Debug, Clone)]
@@ -71,7 +72,7 @@ pub fn grouped_values(
     of: impl Fn(u32) -> Option<i64> + Sync,
 ) -> Option<GroupedValues> {
     let groups = key.groups().max(1);
-    let per = groups.div_ceil(PARTS).next_power_of_two().trailing_zeros();
+    let per = groups.div_ceil(PARTS.get()).next_power_of_two().trailing_zeros();
     let size = 1usize.checked_shl(per)?;
     let count = groups.div_ceil(size);
     let low = size.wrapping_sub(1);
@@ -94,6 +95,7 @@ pub fn grouped_values(
         },
         |(out, scr): &mut (Vec<Written>, Scratch), start, end| {
             for at in (start..end).step_by(BLOCK) {
+                pool::read(BLOCK);
                 let len = BLOCK.min(end.saturating_sub(at));
                 each_selected(&plan, Some(values), at, len, scr, |_, g, v| {
                     if let Some(x) = of(v)
@@ -183,21 +185,22 @@ pub fn nth(values: &[i64], k: usize) -> Option<(i64, i64)> {
     if k >= values.len() {
         return None;
     }
-    if values.len() < SAMPLED_FROM {
+    if values.len() < SAMPLED_FROM.get() {
         return selected(values.to_vec(), k);
     }
     // the two numbers looked for lie between two of a sample, but for bad luck
-    let step = (values.len() / SAMPLE).max(1);
+    let step = (values.len() / SAMPLE.get()).max(1);
     let mut sample: Vec<i64> = values.iter().step_by(step).copied().collect();
     sample.sort_unstable();
     let at = k / step;
-    let least = at.checked_sub(MARGIN).and_then(|i| sample.get(i)).copied();
-    let most = sample.get(at.saturating_add(MARGIN)).copied();
+    let least = at.checked_sub(MARGIN.get()).and_then(|i| sample.get(i)).copied();
+    let most = sample.get(at.saturating_add(MARGIN.get())).copied();
     let (low, high) = (least.unwrap_or(i64::MIN), most.unwrap_or(i64::MAX));
     let mut below = 0usize;
-    let mut between = Vec::with_capacity(values.len() / SAMPLE * MARGIN * 3);
+    let mut between = Vec::with_capacity(values.len() / SAMPLE.get() * MARGIN.get() * 3);
     let mut kept = [0i64; BLOCK];
     for part in values.chunks(BLOCK) {
+        pool::read(BLOCK);
         let mut n = 0usize;
         for x in part {
             below = below.wrapping_add(usize::from(*x < low));

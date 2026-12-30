@@ -199,15 +199,15 @@ underline.
 | Value axis title: show, font | yes | **new** | **new** | show; font **new** | **new** | – | – | **new** | – | – | yes | **new** | yes | – |
 | Value axis range | **new** | yes | **new** | yes | yes | – | – | – (0 to 100 %) | – | – | yes (both) | yes | yes | yes |
 | Gridlines: show | **new** | yes | **new** (off) | yes | yes | – | – | yes | – | – | yes | yes | yes | – |
-| Gridlines: colour | no | yes | **new** | yes | yes | – | – | yes | – | – | yes | yes | yes | – |
-| Gridlines: width, style | no | **new** | **new** | **new** | **new** | – | – | yes | – | – | yes | yes | yes | – |
-| Axis line colour | no | **new** | **new** | **new** | **new** | – | – | yes | – | – | yes | yes | yes | yes (trend) |
-| Plot area background | no | **new** | **new** | **new** | **new** (dumbbell) | – | – | yes | – | – | yes | yes | yes | – |
-| Border of the marks | no | **new** | **new** | – (a box is its outline) | – | – | – | yes | – | – | yes | – | yes | – |
+| Gridlines: colour | **3rd** | yes | **new** | yes | yes | – | – | yes | – | – | yes | yes | yes | – |
+| Gridlines: width, style | **3rd** | **new** | **new** | **new** | **new** | – | – | yes | – | – | yes | yes | yes | – |
+| Axis line colour | **3rd** | **new** | **new** | **new** | **new** | – | – | yes | – | – | yes | yes | yes | yes (trend) |
+| Plot area background | **3rd** | **new** | **new** | **new** | **new** (dumbbell) | – | – | yes | – | – | yes | yes | yes | – |
+| Border of the marks | **3rd** | **new** | **new** | – (a box is its outline) | **3rd** | **3rd** | **3rd** | yes | – (the days are the grid) | **3rd** (nodes) | yes | – | yes | – |
 | Legend: show, font | yes | – | – | – | yes | – | yes | yes | yes | – | yes | yes | – | – |
 | Legend: position | **new** | – | – | – | **new** | – | yes | yes | **new** | – | yes | yes | – | – |
-| Legend: at the left or right | no | – | – | – | **2nd** | – | **2nd** | **2nd** | **2nd** | – | **2nd** | **2nd** | – | – |
-| Legend: title | no | – | – | – | **2nd** | – | **2nd** | **2nd** | **2nd** | – | **2nd** | **2nd** | – | – |
+| Legend: at the left or right | **3rd** | – | – | – | **2nd** | – | **2nd** | **2nd** | **2nd** | – | **2nd** | **2nd** | – | – |
+| Legend: title | **3rd** | – | – | – | **2nd** | – | **2nd** | **2nd** | **2nd** | – | **2nd** | **2nd** | – | – |
 | Colours from a measure (fx) | no | no | value | no | start, end | no | no | default | no | no | markers | no | rise, fall; total, subtotal **2nd** | good, bad; value **2nd** |
 
 All fourteen share the runtime for the rest: tooltips, selection by the keyboard, no motion when
@@ -223,9 +223,8 @@ the system asks for less of it, the host's colours in high contrast
   next one. **Calendar labels** write a day's value where it fits its cell, not while the visual is
   highlighted.
 - **2nd**: added the same day by the second step, below.
-- **Still missing.** Gridline, axis line, plot area and border options, a legend title and a legend at the
-  left or right on the Spec visual; one colour per series, group or category chosen by its name (the
-  Sankey's nodes alone have it).
+- **3rd**: added on 2026-12-28 by the third step, below.
+- **Still missing.** One colour per series, group or category chosen by its name (the Sankey's nodes alone have it).
 
 ### Legends, and the card, the slicer and the matrix (second step)
 
@@ -239,6 +238,17 @@ the system asks for less of it, the host's colours in high contrast
   The Line / Area+ still writes its series' names at their ends unless that option is off.
 - **Card, list slicer and matrix** had no column in the table: what the built-in card, slicer and matrix
   offer and they did not is in [table-pack.md](table-pack.md#format-options-g151).
+
+### The Spec visual at the level of the others, and borders (third step, 2026-12-28)
+
+- **Spec visual** (1.14.0.0): the gridlines' colour, width and style, the axis line's colour, the plot area, the
+  marks' border, and the legend's title and sides, in its format pane, in its spec's JSON and in both drawers
+  ([spec-visual.md](spec-visual.md#format-pane-11400-2026-12-28-g151)). BIcraft's own Format pane, which had no card
+  for this visual, has them all.
+- **Borders** (`outline.show`, `color`, `width`; off by default) on the org chart's boxes, the Venn's sets, the
+  Sankey's nodes and the points of the dumbbell and slope chart.
+- **Unset, nothing moves**: the only earlier golden layouts that changed are the dumbbell's and slope chart's framed ones, which
+  already set the option, read by nothing until then.
 
 ## Kept on purpose
 

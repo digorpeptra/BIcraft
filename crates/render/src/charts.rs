@@ -5,13 +5,14 @@
 use serde_json::Value;
 
 use crate::canvas::{Anchor, Base, Canvas, Dash, Rgb, Text, poly};
-use crate::data::{BAD, ChartData, Ctx, Dataset, Fmt, Rc, Series, chart_data, clampf, fin, key_of, nk, sk};
+use crate::data::{BAD, ChartData, Ctx, Dataset, Fmt, Rc, Series, clampf, fin, key_of, nk, plot_data, sk};
 use crate::error_text::BoundFormat;
 use crate::fmt::{ColFmt, fmt_cell, fmt_val};
 use crate::fonts::Font;
 use crate::hits;
 use crate::inks::{self, Kind, tell_apart, tell_values_apart};
 use crate::lines::Values;
+use crate::nothing::{self, Why};
 use crate::timeaxis::TimeAxis;
 
 /// A data label with the report's label display units and precision (`format.labels`).
@@ -951,9 +952,16 @@ pub(crate) fn want_legend(f: &Fmt, cd: &ChartData) -> bool {
     f.legend_show != Some(false) && (cd.series.len() > 1 || !cd.legend_name.is_empty())
 }
 
-/// The visual-type icon drawn when a visual has nothing to show.
+/// The visual-type icon drawn when a visual holds no field, where the prompt leaves it a place.
 pub fn blank_visual(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, icon: &[&str]) {
-    let m = b.w.min(b.h) * 0.42;
+    if b.w < 200.0 && b.h < 90.0 {
+        return;
+    }
+    icon_in(cv, ctx, b, icon, b.w.min(b.h) * 0.42);
+}
+
+/// `icon`, `m` px high, in the middle of `b`.
+pub(crate) fn icon_in(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, icon: &[&str], m: f32) {
     if m < 6.0 {
         return;
     }
@@ -1714,11 +1722,14 @@ pub(crate) const MAX_SCROLLED_CATEGORIES: usize = 1000;
 
 pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: BarOpts) {
     use crate::axes::{self, Bands, Label, LabelPos, line_h};
-    let mut cd = chart_data(ds, ctx, Some(f), true, MAX_SCROLLED_CATEGORIES);
+    let mut cd = plot_data(ds, ctx, Some(f), MAX_SCROLLED_CATEGORIES);
+    if o.pct {
+        cd.only_finite();
+    }
     crate::timeaxis::clip_to_range(&mut cd, &ds.cols, f);
     let (ser, n, m) = (&cd.series, cd.cats.len(), cd.series.len());
     if m == 0 || n == 0 {
-        return blank_visual(cv, ctx, b, ICON_BAR);
+        return nothing::draw(cv, ctx, b, "col", Why::of(m));
     }
     let px = ctx.chart_px;
     let cpx = f.x.px.unwrap_or(px);
@@ -1762,7 +1773,10 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
     for i in 0..n {
         let (mut p, mut q) = (0.0, 0.0);
         for j in 0..m {
-            let Some(x) = val(j, i) else { continue };
+            // an infinite value goes to the end of the axis, which the others give
+            let Some(x) = val(j, i).filter(|x| x.is_finite()) else {
+                continue;
+            };
             if o.stacked {
                 if x >= 0.0 { p += x } else { q += x }
             } else {
@@ -2826,13 +2840,7 @@ pub(crate) fn panel_range(ds: &Dataset, f: &Fmt, ctx: &Ctx<'_>, k: &str) -> Opti
         "areaS" => (false, true),
         _ => return None,
     };
-    let cd = chart_data(
-        ds,
-        ctx,
-        Some(f),
-        bars,
-        if bars { MAX_SCROLLED_CATEGORIES } else { 400 },
-    );
+    let cd = plot_data(ds, ctx, Some(f), if bars { MAX_SCROLLED_CATEGORIES } else { 400 });
     let list: Vec<&Series> = cd.series.iter().filter(|s| !s.y2).collect();
     if list.is_empty() || cd.cats.is_empty() {
         return None;
@@ -2854,7 +2862,8 @@ fn range(list: &[&Series], n: usize, stacked: bool, zero: bool) -> (f64, f64) {
     for i in 0..n {
         let (mut p, mut q) = (0.0, 0.0);
         for se in list {
-            let Some(x) = se.vals.get(i).copied().flatten() else {
+            // (an infinite value goes to the end of the axis, which the others give)
+            let Some(x) = se.vals.get(i).copied().flatten().filter(|x| x.is_finite()) else {
                 continue;
             };
             if stacked {
@@ -2898,17 +2907,35 @@ fn merge_axes(f: &Fmt, l: (f64, f64), r: (f64, f64)) -> bool {
 /// (`data.categories.sampled`, `bicraft_render::continuous_keep`) up to
 /// [`crate::sampling::MAX_POINTS`], the whole axis' range.
 fn line_data(ds: &Dataset, f: &Fmt, ctx: &Ctx<'_>) -> ChartData {
-    let mut cd = chart_data(ds, ctx, Some(f), false, MAX_SCROLLED_CATEGORIES);
+    let mut cd = plot_data(ds, ctx, Some(f), MAX_SCROLLED_CATEGORIES);
     crate::timeaxis::clip_to_range(&mut cd, &ds.cols, f);
     cd
 }
 
 pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: LineOpts) {
+    // its lines on the secondary axis alone: the one axis is that one, on the right
+    let on_right = ds.cols.iter().any(|c| c.second_axis);
+    let second = on_right.then(|| {
+        let mut f = f.clone();
+        let y = std::mem::replace(&mut f.y, f.y2.clone());
+        f.y.gridlines = y.gridlines;
+        (f.y.grid_color, f.y.grid_width, f.y.grid_style) = (y.grid_color, y.grid_width, y.grid_style);
+        (f.y.shared, f.y.bare) = (y.shared, y.bare);
+        f
+    });
+    lines_in(cv, ds, b, second.as_ref().unwrap_or(f), ctx, o, on_right);
+}
+
+/// [`line_chart`], the ticks and the title of its value axis on the right when `on_right`.
+fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: LineOpts, on_right: bool) {
     use crate::axes::{self, Bands, Label, LabelPos, line_h};
     let mut cd = line_data(ds, f, ctx);
+    if o.pct || (o.area && o.stacked) {
+        cd.only_finite();
+    }
     let n = cd.cats.len();
     if cd.series.is_empty() || n == 0 {
-        return blank_visual(cv, ctx, b, ICON_LINE);
+        return nothing::draw(cv, ctx, b, "line", Why::of(cd.series.len()));
     }
     // which series are columns (combo) and which are lines
     let mut is_col: Vec<bool> = vec![false; cd.series.len()];
@@ -2950,7 +2977,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
             &cd.legend_name,
             b,
             false,
-            |cv, b, f| line_chart(cv, ds, b, f, ctx, o),
+            |cv, b, f| lines_in(cv, ds, b, f, ctx, o, on_right),
         )
     {
         return;
@@ -3268,10 +3295,11 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
     let mut bands = Bands::new(n, 1.0, ip, minw);
     let mut cl = None;
     for _ in 0..2 {
-        l = y_tw
+        let ticks_w = || axes::value_room(ctx, tl_l.iter().map(|t| tw(ctx, t, vpx)).fold(0.0f32, f32::max));
+        l = if on_right { 0.0 } else { y_tw }
             + if end_left { end_w } else { 0.0 }
-            + if f.y.show {
-                axes::value_room(ctx, tl_l.iter().map(|t| tw(ctx, t, vpx)).fold(0.0f32, f32::max))
+            + if f.y.show && !on_right {
+                ticks_w()
             } else {
                 axes::bare_room(ctx)
             };
@@ -3279,6 +3307,8 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
             b.w - if show_r {
                 axes::value_room(ctx, tl_r.iter().map(|t| tw(ctx, t, rpx)).fold(0.0f32, f32::max))
                     + axes::right_room(ctx)
+            } else if on_right && f.y.show {
+                ticks_w() + y_tw
             } else if ta.is_some() {
                 // a continuous date axis keeps 13 px on the right (Desktop 2.158)
                 13.0
@@ -3330,7 +3360,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
     if (high < axes::CRAMPED || wide < axes::CRAMPED)
         && let Some(f2) = axes::lighter(f, high < axes::CRAMPED, wide < axes::CRAMPED, false)
     {
-        return line_chart(cv, ds, b, &f2, ctx, o);
+        return lines_in(cv, ds, b, &f2, ctx, o, on_right);
     }
     if wide < 8.0 || high < 8.0 {
         return;
@@ -3363,7 +3393,12 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
             .get(k)
             .filter(|s| !s.is_empty() && !f.y.bare && k % every_t == 0)
         {
-            tx(cv, ctx, l - 10.0, yl(*t), s, vpx, vcolor, Anchor::End);
+            let (x, anchor) = if on_right {
+                (r + 9.0, Anchor::Start)
+            } else {
+                (l - 10.0, Anchor::End)
+            };
+            tx(cv, ctx, x, yl(*t), s, vpx, vcolor, anchor);
         }
     }
     let rf: Box<dyn Fn(f64) -> String> = if o.pct {
@@ -3898,7 +3933,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
         tx_rot(
             cv,
             ctx,
-            px * 0.7,
+            if on_right { b.w - px * 0.7 } else { px * 0.7 },
             (t0 + bb) / 2.0,
             &t,
             px,
@@ -3926,6 +3961,19 @@ type BreakdownStep = (String, f64, bool);
 /// Each breakdown item's value per category: by the item's index (the items in order of first
 /// appearance, at most [`MAX_BREAKDOWN_ITEMS`]), and the value of the items past the cap.
 type ItemSums = (std::collections::HashMap<usize, f64>, f64);
+
+/// The step that takes the rest of a change of the whole category, `was` to `now`, after the `steps` drawn: with a
+/// measure that does not add up, it is not the sum of the changes of the items left out (Power BI Desktop
+/// 2.161.851.0, G1180). `None` when nothing is left but the error of the sums.
+fn rest(was: Option<f64>, now: Option<f64>, steps: &[(usize, f64)]) -> Option<f64> {
+    let (was, now) = (was.unwrap_or(0.0), now.unwrap_or(0.0));
+    let size = steps
+        .iter()
+        .map(|e| e.1.abs())
+        .fold(was.abs().max(now.abs()), f64::max);
+    let left = steps.iter().fold(now - was, |left, e| left - e.1);
+    (left.abs() > size * 1e-9).then_some(left)
+}
 
 /// The breakdown's items (their values, in order of first appearance) and their sums per
 /// category: rows `rows`, each category's index from its value in column `ci` by `cat`, item in
@@ -3963,9 +4011,16 @@ fn item_sums(
 }
 
 /// The changes from category `was` to category `now` of each of `n` items (by index), largest
-/// first by size, items without a change left out; the change of the items past the cap; and
-/// whether the `max` largest leave an "Other" step.
-fn item_changes(was: &ItemSums, now: &ItemSums, n: usize, max: usize) -> (Vec<(usize, f64)>, f64, bool) {
+/// first by size, of equal ones the first by `rank` (an item's place in the field's order), items without a change left
+/// out; the change of the items past the cap; whether the `max` largest leave an "Other" step; and whether they leave an
+/// item out, changed or not.
+fn item_changes(
+    was: &ItemSums,
+    now: &ItemSums,
+    n: usize,
+    max: usize,
+    rank: &dyn Fn(usize) -> usize,
+) -> (Vec<(usize, f64)>, f64, bool, bool) {
     let v = |m: &std::collections::HashMap<usize, f64>, k: usize| m.get(&k).copied().unwrap_or(0.0);
     // only the items of either category change, taken in their order
     let mut held: Vec<usize> = was
@@ -3975,8 +4030,9 @@ fn item_changes(was: &ItemSums, now: &ItemSums, n: usize, max: usize) -> (Vec<(u
         .copied()
         .filter(|k| *k < n)
         .collect();
-    held.sort_unstable();
+    held.sort_unstable_by_key(|k| (rank(*k), *k));
     held.dedup();
+    let more = held.len() > max;
     let mut changes: Vec<(usize, f64)> = held
         .into_iter()
         .map(|k| (k, v(&now.0, k) - v(&was.0, k)))
@@ -3985,7 +4041,7 @@ fn item_changes(was: &ItemSums, now: &ItemSums, n: usize, max: usize) -> (Vec<(u
     changes.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
     let over = now.1 - was.1;
     let many = changes.len() > max || over != 0.0;
-    (changes, over, many)
+    (changes, over, many, more || many)
 }
 
 /// The breakdown's largest items a waterfall steps by (`waterfall.max_breakdowns`, the format's
@@ -4000,12 +4056,14 @@ fn max_breakdowns(waterfall: &Value) -> usize {
 /// breakdown: its items' changes from the previous category (the largest `max_breakdowns`, and an
 /// "Other" step for the rest) and its own column; the categories in order of first appearance in
 /// the visual's `rows` rows, `value(row, column)` a cell of theirs, whose `columns` hold its
-/// `Category`, `Breakdown` and first value; `waterfall` the visual's `format.waterfall`. `None`
-/// without those columns. `visual.rows` cuts a waterfall's windows of steps with it (#35).
+/// `Category`, `Breakdown` and first value; `whole` the engine's value of a category, when its items
+/// do not add up to it; `waterfall` the visual's `format.waterfall`. `None` without those columns.
+/// `visual.rows` cuts a waterfall's windows of steps with it (#35).
 pub fn waterfall_steps(
     columns: &[Value],
     rows: usize,
     value: &dyn Fn(usize, usize) -> Value,
+    whole: Option<&dyn Fn(&Value) -> Option<f64>>,
     waterfall: &Value,
 ) -> Option<Vec<usize>> {
     let role = |c: &Value| crate::data::role_class(crate::data::sk(c, "role"));
@@ -4015,9 +4073,13 @@ pub fn waterfall_steps(
         .position(|c| crate::data::sk(c, "role").eq_ignore_ascii_case("breakdown"))?;
     let vi = columns.iter().position(|c| role(c) == crate::data::Rc::Val)?;
     let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut wholes: Vec<Option<f64>> = Vec::new();
     for r in 0..rows {
-        let n = at.len();
-        at.entry(key_of(&value(r, ci))).or_insert(n);
+        let (n, category) = (at.len(), value(r, ci));
+        at.entry(key_of(&category)).or_insert_with(|| {
+            wholes.push(whole.and_then(|whole| whole(&category)));
+            n
+        });
     }
     let n = at.len();
     let (items, per) = item_sums(
@@ -4032,10 +4094,16 @@ pub fn waterfall_steps(
     );
     let max = max_breakdowns(waterfall);
     let mut out = vec![1];
-    for w in per.windows(2) {
-        let [was, now] = w else { continue };
-        let (changes, _, many) = item_changes(was, now, items.len(), max);
-        out.push(changes.len().min(max) + usize::from(many) + 1);
+    for (w, ends) in per.windows(2).zip(wholes.windows(2)) {
+        let ([was, now], [from, to]) = (w, ends) else {
+            continue;
+        };
+        let (mut changes, _, mut many, left) = item_changes(was, now, items.len(), max, &|k| k);
+        changes.truncate(max);
+        if whole.is_some() {
+            many = left && (many || rest(*from, *to, &changes).is_some());
+        }
+        out.push(changes.len() + usize::from(many) + 1);
     }
     out.truncate(n);
     Some(out)
@@ -4044,7 +4112,7 @@ pub fn waterfall_steps(
 /// A waterfall's breakdown (its `Breakdown` well), as Desktop 2.161.732.0 draws it: for each
 /// category after the first, the change of each breakdown item (the value column `vcol` summed
 /// over the category's rows of that item) from the previous category, items without a change
-/// left out, the `max` largest by size and the rest summed into one "Other" step, these steps in
+/// left out, the `max` largest by size and one "Other" step for the rest of the category's change, these steps in
 /// decreasing order of their change (Other among them by its own). The first category has no
 /// steps. `None` without a breakdown column.
 fn waterfall_breakdown(
@@ -4053,6 +4121,7 @@ fn waterfall_breakdown(
     vcol: Option<usize>,
     ctx: &Ctx<'_>,
     max: usize,
+    wholes: &[Option<f64>],
 ) -> Option<Vec<Vec<BreakdownStep>>> {
     let bi = ds
         .cols
@@ -4084,20 +4153,39 @@ fn waterfall_breakdown(
         })
         .collect();
     let other = ctx.t("other", "Other");
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|a, b| {
+        let of = |k: &usize| items.get(*k).unwrap_or(&Value::Null);
+        crate::data::cmp_col(ctx.order, ds.cols.get(bi), of(a), of(b))
+    });
+    let mut ranks = vec![0usize; items.len()];
+    for (place, k) in order.iter().enumerate() {
+        if let Some(r) = ranks.get_mut(*k) {
+            *r = place;
+        }
+    }
+    let rank = |k: usize| ranks.get(k).copied().unwrap_or(k);
     let mut out = vec![Vec::new()];
-    for w in per.windows(2) {
+    for (k, w) in per.windows(2).enumerate() {
         let [was, now] = w else {
             continue;
         };
-        let (changes, over, many) = item_changes(was, now, names.len(), max);
-        let rest: f64 = changes.iter().skip(max).map(|e| e.1).sum::<f64>() + over;
+        let (changes, over, mut many, left) = item_changes(was, now, names.len(), max, &rank);
+        let mut other_change: f64 = changes.iter().skip(max).map(|e| e.1).sum::<f64>() + over;
+        if ds.wider().is_some() {
+            let whole = |k: usize| wholes.get(k).copied().flatten();
+            let drawn = changes.get(..max.min(changes.len())).unwrap_or_default();
+            let after = rest(whole(k), whole(k.saturating_add(1)), drawn);
+            many = left && (many || after.is_some());
+            other_change = after.unwrap_or(0.0);
+        }
         let mut steps: Vec<BreakdownStep> = changes
             .into_iter()
             .take(max)
             .map(|(k, d)| (names.get(k).cloned().unwrap_or_default(), d, false))
             .collect();
         if many {
-            steps.push((other.clone(), rest, true));
+            steps.push((other.clone(), other_change, true));
         }
         steps.sort_by(|a, b| b.1.total_cmp(&a.1));
         out.push(steps);
@@ -4155,22 +4243,23 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
     // first steps change from, and where its steps lie among every step
     let window = ds.cats.as_ref().filter(|_| scrolls);
     let held = window.and_then(|w| w.steps.map(|(all, before)| (all, before, w.lead)));
-    let cd = crate::data::chart_data_of(
+    let mut cd = crate::data::chart_data_of(
         ds,
         ctx,
         Some(f),
-        false,
         match window {
             Some(w) => w.lead.saturating_add(w.count),
             None => MAX_SCROLLED_CATEGORIES,
         },
         None,
     );
+    // no step can start from an infinite one
+    cd.only_finite();
     let Some(se) = cd.series.first().filter(|_| !cd.cats.is_empty()) else {
-        return blank_visual(cv, ctx, b, ICON_BAR);
+        return nothing::draw(cv, ctx, b, "waterfall", Why::of(cd.series.len()));
     };
     let max = max_breakdowns(crate::data::get(&f.raw, "waterfall"));
-    let parts = waterfall_breakdown(ds, &cd, se.src, ctx, max);
+    let parts = waterfall_breakdown(ds, &cd, se.src, ctx, max, &se.vals);
     let broken = parts.is_some();
     // the steps before the window's (none drawn), and the categories above it (its first steps'
     // previous category, not drawn)
@@ -4480,6 +4569,7 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
             let own = match kind {
                 _ if total => se.col.total_cf(),
                 WaterfallStep::Change | WaterfallStep::Column if !broken => se.cf(*cat),
+                WaterfallStep::Column if ds.wider().is_some() => se.cf(*cat),
                 _ => se.col.cf(),
             };
             // each in its own unit: a small change beside a large total is not "0.0K"
@@ -4583,7 +4673,7 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     let (cols, rows) = (&ds.cols, &ds.rows);
     let at = |r: &str| cols.iter().position(|c| c.role.to_lowercase() == r);
     let (Some(xi), Some(yi)) = (at("x"), at("y")) else {
-        return blank_visual(cv, ctx, b, ICON_SCATTER);
+        return nothing::draw(cv, ctx, b, "scatter", Why::Fields);
     };
     let si = at("size");
     let li = cols.iter().position(|c| c.rc == Rc::Leg);
@@ -4602,7 +4692,7 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         }
     }
     if pts.is_empty() {
-        return blank_visual(cv, ctx, b, ICON_SCATTER);
+        return nothing::draw(cv, ctx, b, "scatter", Why::Values);
     }
     let px = ctx.chart_px;
     let mut legs: Vec<Value> = Vec::new();

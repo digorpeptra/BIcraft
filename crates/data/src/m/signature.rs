@@ -25,6 +25,11 @@ pub struct FunctionParameter {
 /// says, or not M.
 pub fn function_parameters(text: &str, limits: &Limits) -> Option<Vec<FunctionParameter>> {
     limits.check_bytes(text.len(), "M expression").ok()?;
+    super::with_room(text, || Ok(parameters_of(text, limits))).ok()?
+}
+
+/// [`function_parameters`], on a stack with room for the tree of `text`.
+fn parameters_of(text: &str, limits: &Limits) -> Option<Vec<FunctionParameter>> {
     let tree = parse(text, limits).ok()?;
     let mut scopes = Vec::new();
     let mut e = &tree;

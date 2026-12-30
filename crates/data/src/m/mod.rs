@@ -41,6 +41,7 @@ mod fastremote;
 mod firewall;
 pub mod folding;
 mod format;
+mod held;
 mod hijri;
 mod json;
 mod lexer;
@@ -294,14 +295,22 @@ fn chunked(
                     return Ok(Chunked::Streamed { columns, rows });
                 }
                 drop(interp);
-                // a connector's folded query streams too
-                let mut interp = eval::Interp::new(&opts, shared);
+                // a connector's folded query streams too, and one a type step ends
+                let mut interp = eval::Interp::new(&opts, shared.clone());
                 let mut errors = Vec::new();
                 let mut counted = |t: crate::Chunk, more: &[usize]| {
                     crate::tally(&mut errors, more);
                     sink(t)
                 };
-                match fastremote::evaluate(&main, &mut interp, !opts.strict_errors, Some(&mut counted))? {
+                let typed = fastremote::typed(&main, &mut interp, &opts, Some(&mut counted));
+                let read = match typed {
+                    Some(r) => r?,
+                    None => {
+                        let mut interp = eval::Interp::new(&opts, shared);
+                        fastremote::evaluate(&main, &mut interp, !opts.strict_errors, Some(&mut counted))?
+                    }
+                };
+                match read {
                     fastremote::Outcome::Streamed(columns, rows) => {
                         told(&columns, &errors);
                         Ok(Chunked::Streamed { columns, rows })
@@ -534,26 +543,55 @@ fn try_fast(
     })
 }
 
+/// The longest text, in bytes, whose tree any thread has the stack for: `1+1+1` is half as high as it is long.
+const SHORT: usize = 4096;
+
+/// Runs `f`, which parses the expression `text` and goes through its tree: here when the text is short, as nearly all are, else on
+/// a thread with a large stack.
+fn with_room<T: Send>(text: &str, f: impl FnOnce() -> Result<T, Error> + Send) -> Result<T, Error> {
+    if text.len() <= SHORT {
+        return f();
+    }
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("bicraft-m-text".into())
+            .stack_size(EVAL_STACK);
+        let failed = |why: String| Err(Error::LimitExceeded(why));
+        match thread.spawn_scoped(scope, f) {
+            Ok(h) => h
+                .join()
+                .unwrap_or_else(|_| failed("reading the M expression was aborted".into())),
+            Err(e) => failed(format!(
+                "could not start the thread that reads the M expression: {e}"
+            )),
+        }
+    })
+}
+
 /// Runs `f` on a dedicated evaluation thread with a large stack (a panic there is an error).
 fn on_eval_thread<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     let until = bicraft_env::deadline::until();
+    let failed = std::sync::Arc::new(crate::connect::FailureRelay::default());
+    let relay = std::sync::Arc::clone(&failed);
     let handle = std::thread::Builder::new()
         .name("bicraft-m".into())
         .stack_size(EVAL_STACK)
         .spawn(move || {
             let _until = bicraft_env::deadline::set(until);
-            f()
+            relay.within(f)
         });
-    match handle {
+    let made = match handle {
         Ok(h) => h
             .join()
             .unwrap_or_else(|_| Err(Error::LimitExceeded("M evaluation aborted".into()))),
         Err(e) => Err(Error::LimitExceeded(format!(
             "could not start the M evaluation thread: {e}"
         ))),
-    }
+    };
+    failed.arrived();
+    made
 }
 
 fn evaluate(expression: &str, opts: &SourceOptions) -> Result<TableData, Error> {
@@ -1111,6 +1149,8 @@ mod tests_criteria;
 #[cfg(test)]
 mod tests_cube_connect;
 #[cfg(test)]
+mod tests_deep;
+#[cfg(test)]
 mod tests_delta;
 #[cfg(test)]
 mod tests_desktop;
@@ -1118,6 +1158,8 @@ mod tests_desktop;
 mod tests_duckdb;
 #[cfg(test)]
 mod tests_edges;
+#[cfg(test)]
+mod tests_error_details;
 #[cfg(test)]
 mod tests_fastcsv;
 #[cfg(test)]

@@ -1392,6 +1392,29 @@ pub(crate) fn apply_facet(n: Num, facet: Facet) -> Res<Num> {
     })
 }
 
+/// Whether a conversion to `t` rounds numbers to whole ones.
+pub(super) fn rounds(t: &MType) -> bool {
+    let whole = matches!(
+        t.facet,
+        Facet::Int64 | Facet::Int32 | Facet::Int16 | Facet::Int8 | Facet::Byte
+    );
+    t.kind == Kind::Number && whole
+}
+
+/// The number `v` is read as, when it has decimals that [`convert_to`] a type that [`rounds`] drops.
+pub(super) fn with_decimals(v: &Value, c: &CultureInfo) -> Option<f64> {
+    let n = match v {
+        Value::Number(n) => *n,
+        Value::Text(t) => number_from_text(t, c)?,
+        _ => return None,
+    };
+    if n.f().fract() == 0.0 && matches!(n, Num::F(_)) {
+        return None;
+    }
+    let d = n.dec()?.normalize();
+    (d.scale() > 0).then(|| n.f())
+}
+
 /// Whether an empty text is a null once converted to `kind`, not an error: an empty cell of a CSV file
 /// (docs/formats/data-sources.md, *Everyday queries*).
 pub(super) fn empty_is_null(kind: Kind) -> bool {

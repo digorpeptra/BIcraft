@@ -10,8 +10,13 @@ use bicraft_dax::ast::Expr;
 use bicraft_model::DataType;
 
 use super::currency::Kind;
+use super::more::of_listed;
 use super::tables::ChainType;
-use super::{Bind, Ctx, Engine, Env, FCtx, Fail, MAX_EXPR_DEPTH, Scope, TCol, Tab, V};
+use super::values::{Given, Reads, of_given};
+use super::{
+    Ctx, Engine, Env, FCtx, Fail, MAX_EXPR_DEPTH, Scope, TCol, V, arg, joined_order, need, num, text_of,
+    unsupported,
+};
 
 /// The types of the expressions of one calculation, by their place in memory.
 #[derive(Debug, Default)]
@@ -129,35 +134,87 @@ impl Evaluator for Engine<'_, '_> {
         cells: Option<(String, Cells)>,
     ) -> Result<V, Fail> {
         let noted = self.noted_types();
-        let mut env = Env::with_capacity(values.len().saturating_add(1));
-        for (name, ty, v) in values {
-            self.type_tables.push((name.clone(), None, ty));
-            env.push((name, Bind::S(v)));
-        }
-        if let Some((name, cells)) = cells {
-            let cols: Vec<TCol> = cells
-                .columns
-                .into_iter()
-                .map(|(n, t)| TCol::named(n, t))
-                .collect();
-            self.type_tables.push((name.clone(), Some(cols.clone()), None));
-            env.push((name, Bind::T(Tab::tuples(cols, cells.rows))));
-        }
-        let fc = FCtx::default();
-        let scope = Scope {
-            fc: &fc,
-            rc: &[],
-            env: &env,
-            depth: 0,
-            mdepth: 0,
+        self.type_tables
+            .extend(values.iter().map(|(name, ty, _)| (name.clone(), None, *ty)));
+        let given: Vec<(&str, Result<V, Fail>)> = values
+            .iter()
+            .map(|(name, _, v)| (name.as_str(), Ok(v.clone())))
+            .collect();
+        let v = match cells {
+            None => of_given(self, call, &given),
+            Some((_, cells)) => self.over_cells(call, &given, &cells),
         };
-        let v = self.scalar(call, &scope);
         self.forget_types(noted);
         v
     }
 }
 
 impl Engine<'_, '_> {
+    /// The value of `call`, an iterator over `cells` whose expressions are columns of them.
+    fn over_cells(
+        &mut self,
+        call: &Expr,
+        given: &[(&str, Result<V, Fail>)],
+        cells: &Cells,
+    ) -> Result<V, Fail> {
+        let Expr::Call { name, args, .. } = call else {
+            return unsupported("a call that is not one");
+        };
+        let up = name.to_ascii_uppercase();
+        let (fc, env) = (FCtx::default(), Env::new());
+        let s = Scope {
+            fc: &fc,
+            rc: &[],
+            env: &env,
+            depth: 0,
+            mdepth: 0,
+        };
+        let column = |e: Option<&Expr>| -> Result<Vec<V>, Fail> {
+            let named = match e {
+                Some(Expr::Column { name, .. }) => cells.columns.iter().position(|(n, _)| n == name),
+                _ => None,
+            };
+            let Some(at) = named else {
+                return unsupported(format!(
+                    "{up}() over the cells of a visual without its expression"
+                ));
+            };
+            Ok(cells
+                .rows
+                .iter()
+                .map(|r| r.get(at).cloned().unwrap_or(V::Blank))
+                .collect())
+        };
+        self.tick(cells.rows.len())?;
+        let values = column(arg(args, 1))?;
+        let mut told = Given {
+            eng: self,
+            values: given,
+        };
+        if up != "CONCATENATEX" {
+            return of_listed(&up, &values, true, || {
+                Ok(num(&told.scalar(need(args, 2, &up)?, &s)?)?.unwrap_or(0.0))
+            });
+        }
+        let between = match arg(args, 2) {
+            Some(e) => text_of(&told.scalar(e, &s)?),
+            None => String::new(),
+        };
+        let by = joined_order(args);
+        let keys = by
+            .iter()
+            .map(|(k, _)| column(Some(k)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let descending: Vec<bool> = by.iter().map(|(_, desc)| *desc).collect();
+        let of = |i: usize| {
+            keys.iter()
+                .map(|k| k.get(i).cloned().unwrap_or(V::Blank))
+                .collect()
+        };
+        let rows: Vec<(V, Vec<V>)> = values.into_iter().enumerate().map(|(i, v)| (v, of(i))).collect();
+        self.joined(&rows, &descending, &between)
+    }
+
     /// [`Evaluator::types`] of `e`, which stands `depth` deep.
     fn tell_types(&mut self, e: &Expr, out: &mut Types, depth: usize) {
         if depth > MAX_EXPR_DEPTH {

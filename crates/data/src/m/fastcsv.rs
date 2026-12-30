@@ -11,9 +11,10 @@
 //!     #"Changed Type"
 //! ```
 //!
-//! (also without the last step or the last two, and as nested calls; with `Table.ReplaceValue` steps
-//! before the last one that make a mark such as `NA` null or rewrite a separator of its columns of
-//! numbers, and before or after it, that make a text null or rewrite a part of the texts of its columns of
+//! (also without the last step or the last two, and as nested calls; with steps that choose, order, rename
+//! or type columns, [`Shaping`], one after the other; with `Table.ReplaceValue` steps
+//! before the types that make a mark such as `NA` null or rewrite a separator of its columns of
+//! numbers, and before or after them, that make a text null or rewrite a part of the texts of its columns of
 //! texts, [`Edit`]; of a file unpacked by `Binary.Decompress(…, Compression.GZip)`; and of a file the
 //! query takes out of an archive, [`archived`]). Instead of building an M
 //! value per cell, the file is read in blocks that end at a line break, each parsed on a worker
@@ -41,11 +42,12 @@ use super::ast::{Bindings, Expr, ListItem};
 use super::convert::{self, CultureInfo};
 use super::csvrows::{Edit, Part, Shape};
 use super::eval::{Env, Interp};
-use super::fastload::{Chosen, Columns, choices};
+use super::fastload::{Columns, Shaped, Shaping};
 use super::lib::{self, opt_number, text};
 use super::value::{Facet, Flow, Func, Kind, LazyFile, MType, Packing, Value};
 use super::written::{self, Moment};
 use crate::csvscan::{self, Budget, Dialect, Quoting, Rec, Scan, Stop};
+use crate::stamp::Losing;
 use crate::value::{self as cv, Coercion};
 use crate::{
     CellValue, Chunk, ChunkColumn, ColumnData, DataType, DateKind, Error, SourceOptions, TableData, Values,
@@ -71,12 +73,13 @@ struct Plan {
     /// `ExtraValues.Error`: a record wider than the table falls back to the evaluator.
     extra_error: bool,
     promote: bool,
-    /// The `Table.ReplaceValue` steps before the types, and those after them, in order: the columns and
-    /// what each does.
+    /// The `Table.ReplaceValue` steps made first, in order: the columns and what each does.
     edits: Vec<Replaced>,
+    /// The steps on whole columns after them.
+    first: Shaping,
+    /// The replacements after those, then the steps on whole columns that end the query.
     edits_after: Vec<Replaced>,
-    ops: Vec<(String, MType)>,
-    chosen: Chosen,
+    last: Shaping,
     culture: CultureInfo,
 }
 
@@ -191,7 +194,7 @@ impl<'e> Steps<'e> {
         (steps, body)
     }
 
-    fn bound(&self, name: &str) -> bool {
+    pub(super) fn bound(&self, name: &str) -> bool {
         self.bindings.is_some_and(|b| b.iter().any(|(n, _)| &**n == name))
             || self.shared.iter().any(|n| &**n == name)
     }
@@ -404,24 +407,12 @@ fn separator(old: &str) -> bool {
 fn plan(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Result<Plan, Outcome> {
     use Outcome::Fallback;
     let (steps, body) = Steps::of(main, interp, opts);
-    let (last, top) = choices(&steps, interp, steps.resolve(body)).ok_or(Fallback)?;
-    let (mut edits_after, top) = replaced(&steps, interp, top)?;
-    let (types_args, after_types) = match steps.call(interp, top, "Table.TransformColumnTypes") {
-        Some(a) => (Some(a), steps.resolve(a.first().ok_or(Fallback)?)),
-        None => (None, top),
-    };
-    let (first, after_types) = choices(&steps, interp, after_types).ok_or(Fallback)?;
-    // (one of a column that is not there any more is the evaluator's to report)
-    let there = |name| first.iter().all(|(keep, names)| names.contains(name) == *keep);
-    if !edits_after.iter().flat_map(|(names, _)| names).all(there) {
-        return Err(Fallback);
-    }
-    // (columns chosen before replacements are the evaluator's)
-    let (edits, after_edits) = match types_args {
-        Some(_) => replaced(&steps, interp, after_types)?,
-        // no types: every column is one of texts
-        None => (std::mem::take(&mut edits_after), after_types),
-    };
+    let top = steps.resolve(body);
+    let (last, top) = Shaping::of_steps(&steps, interp, top).ok_or(Fallback)?;
+    let (edits_after, top) = replaced(&steps, interp, top)?;
+    let (first, top) = Shaping::of_steps(&steps, interp, top).ok_or(Fallback)?;
+    let (edits, after_edits) = replaced(&steps, interp, top)?;
+    let culture = first.culture_with(&last, &interp.culture).ok_or(Fallback)?;
     let (promote_args, after_promote) = match steps.call(interp, after_edits, "Table.PromoteHeaders") {
         Some(a) => (Some(a), steps.resolve(a.first().ok_or(Fallback)?)),
         None => (None, after_edits),
@@ -501,24 +492,6 @@ fn plan(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Result<Plan, 
         let o = steps.eval(interp, pa.get(1))?;
         lib::culture_arg(interp, &o).map_err(|_| Fallback)?;
     }
-    let mut ops = Vec::new();
-    let mut named = HashSet::new();
-    let mut culture = interp.culture.clone();
-    if let Some(ta) = types_args {
-        let list = steps.eval(interp, ta.get(1))?;
-        let c = steps.eval(interp, ta.get(2))?;
-        culture = lib::culture_arg(interp, &c).map_err(|_| Fallback)?;
-        for p in lib::table::pairs(&list).map_err(|_| Fallback)? {
-            let name = text(p.first().unwrap_or(&Value::Null))
-                .map_err(|_| Fallback)?
-                .to_string();
-            let ty = lib::mtype(p.get(1).unwrap_or(&Value::Null)).map_err(|_| Fallback)?;
-            if !supported(&ty) || !named.insert(name.clone()) {
-                return Err(Fallback);
-            }
-            ops.push((name, ty));
-        }
-    }
     let (path, file, size) = match path {
         Ok(path) => {
             let (full, size) = lib::files::file_to_stream(interp, &path).map_err(|_| Fallback)?;
@@ -560,9 +533,9 @@ fn plan(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Result<Plan, 
         extra_error: extra == Some(1),
         promote: promote_args.is_some(),
         edits,
+        first,
         edits_after,
-        ops,
-        chosen: Chosen { first, last },
+        last,
         culture,
     })
 }
@@ -795,6 +768,7 @@ pub(super) fn plain(s: &str, spec: &Spec, c: &CultureInfo) -> Option<CellValue> 
 /// The table being loaded.
 struct Loader<'p, 's> {
     plan: &'p Plan,
+    opts: &'p SourceOptions,
     /// Where each block's rows go (`None`: kept in `cols`).
     sink: Option<CountSink<'s>>,
     packed: bool,
@@ -830,6 +804,8 @@ struct Header {
     edits: Vec<Vec<Edit>>,
     /// The M date type each column is declared with.
     kinds: Vec<Option<DateKind>>,
+    /// [`Shape::losing`].
+    losing: Vec<Option<Losing>>,
 }
 
 impl<'p> Loader<'p, '_> {
@@ -886,40 +862,48 @@ impl<'p> Loader<'p, '_> {
         }
         let mut specs = vec![Spec::text(); width];
         let mut kinds = vec![None; width];
-        let mut places: HashMap<&str, usize> = HashMap::with_capacity(width);
-        for (i, n) in names.iter().enumerate() {
-            places.entry(n).or_insert(i);
-        }
-        for (name, ty) in &self.plan.ops {
-            let i = *places.get(name.as_str()).ok_or(Outcome::Fallback)?;
-            if let (Some(s), Some(k)) = (specs.get_mut(i), kinds.get_mut(i)) {
+        let mut losing = vec![None; width];
+        let all = names.into_iter().enumerate();
+        let all: Vec<Shaped<usize>> = all.map(|(i, n)| Shaped::new(n.to_string(), i)).collect();
+        // the columns as the first replacements find them, then as the others do, then as they are loaded
+        let first = self.plan.first.of(all.clone()).ok_or(Outcome::Fallback)?;
+        let last = self.plan.last.of(first.clone()).ok_or(Outcome::Fallback)?;
+        for c in &last {
+            if let (Some(ty), Some(s), Some(k)) = (&c.to, specs.get_mut(c.column), kinds.get_mut(c.column)) {
                 *s = Spec::of(ty)?;
                 *k = ty.date_kind();
+            }
+            if let Some(l) = losing.get_mut(c.column) {
+                *l = super::fastload::losing(self.opts, &c.name, c.to.as_ref());
             }
         }
         let mut edits = Vec::new();
         if !self.plan.edits.is_empty() || !self.plan.edits_after.is_empty() {
             edits = vec![Vec::new(); width];
         }
-        let before = self.plan.edits.iter().map(|e| (e, false));
-        for ((names, e), after) in before.chain(self.plan.edits_after.iter().map(|e| (e, true))) {
-            for name in names {
-                let i = *places.get(name.as_str()).ok_or(Outcome::Fallback)?;
-                let fast = specs.get(i).ok_or(Outcome::Fallback)?.fast;
-                let taken = match (after, fast, e) {
-                    // (a number or a date is no text)
-                    (true, Fast::Int | Fast::Number | Fast::Currency, Edit::Blank(_))
-                    | (true, Fast::Date | Fast::Time | Fast::Logical, Edit::Blank(_)) => continue,
-                    (true, fast, _) => fast == Fast::Text,
-                    (false, fast, e) => before_types(e, fast),
-                };
-                let of = edits.get_mut(i).filter(|_| taken).ok_or(Outcome::Fallback)?;
-                of.push(e.clone());
+        for (replaced, columns) in [(&self.plan.edits, &all), (&self.plan.edits_after, &first)] {
+            let mut places: HashMap<&str, &Shaped<usize>> = HashMap::with_capacity(columns.len());
+            for c in columns {
+                places.entry(&c.name).or_insert(c);
+            }
+            for (names, e) in replaced {
+                for name in names {
+                    let c = places.get(name.as_str()).ok_or(Outcome::Fallback)?;
+                    let fast = specs.get(c.column).ok_or(Outcome::Fallback)?.fast;
+                    let taken = match (c.to.is_some(), fast, e) {
+                        // (a number or a date is no text)
+                        (true, Fast::Int | Fast::Number | Fast::Currency, Edit::Blank(_))
+                        | (true, Fast::Date | Fast::Time | Fast::Logical, Edit::Blank(_)) => continue,
+                        (true, fast, _) => fast == Fast::Text,
+                        (false, fast, e) => before_types(e, fast),
+                    };
+                    let of = edits.get_mut(c.column).filter(|_| taken);
+                    of.ok_or(Outcome::Fallback)?.push(e.clone());
+                }
             }
         }
-        let all: Vec<(usize, Rc<str>)> = names.into_iter().enumerate().collect();
-        let chosen = self.plan.chosen.of(all, &self.plan.ops, |(_, name)| name);
-        let (kept, names): (Vec<usize>, Vec<_>) = chosen.ok_or(Outcome::Fallback)?.into_iter().unzip();
+        let (kept, names): (Vec<usize>, Vec<Rc<str>>) =
+            last.into_iter().map(|c| (c.column, Rc::from(c.name))).unzip();
         let mut fields = specs.clone();
         let mut skipped = vec![true; width];
         for at in &kept {
@@ -942,6 +926,7 @@ impl<'p> Loader<'p, '_> {
             kept,
             edits,
             kinds,
+            losing,
         });
         Ok(Some(if self.plan.promote { next } else { 0 }))
     }
@@ -960,6 +945,7 @@ impl<'p> Loader<'p, '_> {
             extra_error: self.plan.extra_error,
             packed: self.packed && self.sink.is_some(),
             edits: h.edits.clone(),
+            losing: h.losing.clone(),
         })
     }
 
@@ -989,7 +975,7 @@ impl<'p> Loader<'p, '_> {
         if let Stop::Bad(_) = stop {
             return Err(Self::too_long(interp));
         }
-        let ops = self.plan.ops.len() as u64;
+        let ops = self.plan.first.typed().saturating_add(self.plan.last.typed()) as u64;
         interp
             .tick((part.records as u64).saturating_mul(2 + ops))
             .map_err(Outcome::from)?;
@@ -1466,10 +1452,8 @@ fn stream(
                     }
                 }
             };
-            std::thread::Builder::new()
-                .name("bicraft-csv".into())
-                .spawn_scoped(scope, work)
-                .map_err(|_| Outcome::Fallback)?;
+            let thread = std::thread::Builder::new().name("bicraft-csv".into());
+            bicraft_env::threads::let_go_in(scope, thread, work).map_err(|_| Outcome::Fallback)?;
         }
         drop(done);
         // blocks given to the workers and not taken back yet: one each, and a few ahead of them
@@ -1535,13 +1519,14 @@ fn load(
 fn open<'p, 's>(
     plan: &'p Plan,
     interp: &Interp,
-    opts: &SourceOptions,
+    opts: &'p SourceOptions,
     sink: Option<CountSink<'s>>,
     packed: bool,
 ) -> Result<(Loader<'p, 's>, Blocks<'p>), Outcome> {
     let limits = interp.limits;
     let loader = Loader {
         plan,
+        opts,
         sink,
         packed,
         nulls: !opts.strict_errors,

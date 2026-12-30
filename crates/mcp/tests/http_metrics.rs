@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 const MODEL: &str = include_str!("../../engine/tests/table_functions/model.bim");
 /// Minutes of evaluation: only a cancel ends it.
 const LONG: &str =
-    "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), SUMX(GENERATESERIES(1, 100000), [Value])))";
+    "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), SUMX(GENERATESERIES(1, 100000), [Value] * RAND())))";
 /// The distinctive literal: it must never reach the log or the metrics.
 const SECRET: &str = "ZQX7731secret";
 

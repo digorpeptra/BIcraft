@@ -13,7 +13,7 @@ use super::super::{Compiler, Env as RowEnv};
 use crate::Session;
 
 /// Functions refused, and why (`docs/formats/dax-functions.md`, "Functions refused").
-const REFUSED: &[(&str, &str)] = &[
+pub(super) const REFUSED: &[(&str, &str)] = &[
     (
         "AMORDEGRC",
         "its page does not say how the amounts of its periods are rounded",
@@ -148,7 +148,7 @@ const ROW_BY_ROW: &[&str] = &[
 ];
 
 /// The table a visual calculation's sample adds its column to.
-const SHAPE: &str = "DEFINE VAR c = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Cal[Quarter], \"T\"), \"S\", [Q]) \
+pub(super) const SHAPE: &str = "DEFINE VAR c = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Cal[Quarter], \"T\"), \"S\", [Q]) \
      VAR i = SELECTCOLUMNS(c, \"Quarter\", Cal[Quarter], \"T\", [T], \"S\", [S]) \
      TABLE 'V' = i WITH VISUAL SHAPE AXIS ROWS GROUP [Quarter] TOTAL [T] ORDER BY [Quarter] ASC \
      DENSIFY \"D\" COLUMN 'V'[x] = ";
@@ -561,7 +561,7 @@ const CALLS: &[(&str, &str)] = &[
 
 /// `Cal`, `Stock` and `Biz` of the calendar corpus, employees and their bosses, cash flows, and a
 /// calculation group.
-fn session() -> Session {
+pub(super) fn session() -> Session {
     let mut m: Value =
         serde_json::from_str(include_str!("../tests/dax_leftovers/calendar.bim")).expect("the model");
     let table = |name: &str, cols: &[(&str, &str)], source: &str| {
@@ -627,7 +627,7 @@ fn query_of(name: &str, call: &str) -> String {
     }
 }
 
-fn calls() -> BTreeMap<&'static str, &'static str> {
+pub(super) fn calls() -> BTreeMap<&'static str, &'static str> {
     let mut m: BTreeMap<&str, &str> = BTreeMap::new();
     for (n, c) in CALLS {
         assert!(m.insert(n, c).is_none(), "{n} has two calls");
@@ -781,14 +781,6 @@ const APART: &[(&str, &str)] = &[
     ("USEROBJECTID/none", "refused"),
     ("USERPRINCIPALNAME/none", "no user in the test"),
     ("XNPV/min", "the first row is not the first date"),
-    (
-        "MATCHBY/max",
-        "the engine refuses a relation its columns do not tell apart",
-    ),
-    (
-        "NETWORKDAYS/max",
-        "the engine refuses holidays of several columns",
-    ),
 ];
 
 /// The calls of the signature corpus (`crates/dax/tests/oracle/signatures.json`: the shortest and the

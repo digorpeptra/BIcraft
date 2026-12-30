@@ -70,6 +70,24 @@ priority = 50
 filter = 'package(bicraft-engine-tests) & (test(/^templates_(checks_)?tests::every_te/) | binary(hostile_params) | binary(fuzz_smoke))'
 priority = 50
 
+# The pages drawn by both engines (docs/ci.md "Every page, by both engines"): two processes of two threads each on four
+# cores, 45 s alone. They take the place of four tests and start first; half an hour for each gesture on every visual.
+[[profile.default.overrides]]
+filter = '(package(bicraft-engine-tests) & test(/^pages_both_ways_tests::/)) | (package(bicraft-engine) & test(/::pages_tests::/))'
+threads-required = 4
+priority = 60
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[[profile.ci.overrides]]
+filter = '(package(bicraft-engine-tests) & test(/^pages_both_ways_tests::/)) | (package(bicraft-engine) & test(/::pages_tests::/))'
+threads-required = 4
+priority = 60
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[[profile.heavy.overrides]]
+filter = '(package(bicraft-engine-tests) & test(/^pages_both_ways_tests::/)) | (package(bicraft-engine) & test(/::pages_tests::/))'
+slow-timeout = { period = "300s", terminate-after = 12 }
+
 # The UI speed tests (crates/ui/src/tests/speed_ui_tests.rs and frame_cost_tests.rs, docs/ui-perf.md) time the window's
 # frames: they run alone, every other test waiting, so their budgets measure the UI and not the
 # builds and tests around them.

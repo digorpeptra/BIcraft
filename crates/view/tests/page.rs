@@ -59,7 +59,7 @@ fn storage_is_wrapped() {
 fn has_the_rendering_mode() {
     let js = script();
     // render / wireframe toggle, remembered per viewer
-    for needle in ["Rendu", "Maquette", "store.set('mode'", "aperçu sans données"] {
+    for needle in ["Rendu", "Maquette", "store.set('mode'", "cause_no_data"] {
         assert!(js.contains(needle), "missing {needle}");
     }
     // the visual types the M8.2 rendering covers
@@ -253,7 +253,7 @@ fn slicers_and_buttons_follow_the_renderer() {
     assert!(function(js, "buttonFallback").contains("'#666666', 2"));
     assert!(js.contains("body = isObj(v.button) ? buttonBody(v, box, ctx) : buttonFallback(v, box, ctx);"));
     // the empty-visual prompt sits where the renderer puts it in the visual
-    assert!(function(js, "blankVisual").contains("tx(34 - ox, 22 - oy,"));
+    assert!(function(js, "blankVisual").contains("tx(34 - ox, 22 - oy "));
 }
 
 /// G64: a what-if parameter's slicer (`mode: single`) is drawn as the renderer's single-value
@@ -2056,6 +2056,36 @@ fn the_page_says_what_its_limits_leave_out() {
     );
 }
 
+/// `data.cut_short`: what a visual lacks for want of time, rows or memory, on a line under it; what is not
+/// known is left out, and a visual that lacks nothing says nothing.
+#[test]
+fn the_page_says_what_a_visual_lacks() {
+    let none = serde_json::json!({});
+    let rows = serde_json::json!([["a", 2], ["b", 1]]);
+    let mut lacking = small_case("pieChart", (600, 220), false, rows.clone(), none.clone());
+    let why = "the measures take longer than the preview allows";
+    lacking["data"]["cut_short"] = serde_json::json!([
+        {"what": "order", "why": why}, {"what": "totals", "why": why}, {"what": "constructor", "why": why}, 7
+    ]);
+    let whole = small_case("pieChart", (300, 220), false, rows, none);
+    // (narrower than the words: cut, never the sign alone)
+    let mut narrow = lacking.clone();
+    narrow["width"] = serde_json::json!(200);
+    let cases = [lacking, whole, narrow].map(|v| serde_json::json!({"kind": "pie", "visual": v}));
+    let Some(out) = draw_with_node(&serde_json::json!(cases)) else {
+        return;
+    };
+    let said = "⚠ Not sorted as asked · Totals not computed";
+    assert!(texts(&out[0]).contains(&said), "{:?}", texts(&out[0]));
+    assert!(
+        !texts(&out[1]).iter().any(|t| t.contains('⚠')),
+        "{:?}",
+        texts(&out[1])
+    );
+    let cut = |t: &&str| t.starts_with("⚠ Not sorted") && t.ends_with('…');
+    assert!(texts(&out[2]).iter().any(cut), "{:?}", texts(&out[2]));
+}
+
 #[test]
 fn a_funnel_of_many_stages_scrolls_in_the_page() {
     let rows: Vec<serde_json::Value> = (0..90)
@@ -3193,6 +3223,34 @@ fn a_hidden_field_is_not_drawn() {
     }
 }
 
+/// A total that was not computed says so in its place, in a table and in a matrix: the page adds the rows up only for
+/// the columns that do not say so (`total_missing`).
+#[test]
+fn a_total_not_computed_is_said_in_its_place() {
+    let table = serde_json::json!({"name": "t", "type": "tableEx", "width": 400, "height": 240, "data": {"status": "ok",
+        "rows": [["a", 7.5, 1], ["b", 3.25, 2], ["c", 9, 4]], "columns": [
+            {"name": "K", "role": "Values", "kind": "column", "data_type": "string"},
+            {"name": "Average", "role": "Values", "kind": "measure", "data_type": "double", "total_missing": [[0, 0]]},
+            {"name": "Units", "role": "Values", "kind": "measure", "data_type": "double"}]}});
+    let matrix = serde_json::json!({"name": "m", "type": "pivotTable", "width": 500, "height": 240, "data": {"status": "ok",
+        "rows": [["a", "x", 7.5], ["a", "y", 3.25], ["b", "x", 9]], "columns": [
+            {"name": "K", "role": "Rows", "kind": "column", "data_type": "string"},
+            {"name": "C", "role": "Columns", "kind": "column", "data_type": "string"},
+            {"name": "Average", "role": "Values", "kind": "measure", "data_type": "double",
+             "total_missing": [[0, 0], [0, 1], [1, 0]]}]}});
+    let Some(out) = draw_with_node(&serde_json::json!([
+        {"kind": "table", "visual": table}, {"kind": "matrix", "visual": matrix}]))
+    else {
+        return;
+    };
+    let not = |d: &serde_json::Value| texts(d).iter().filter(|t| **t == "Not computed").count();
+    assert_eq!((not(&out[0]), not(&out[1])), (1, 5), "{out:?}");
+    assert!(texts(&out[0]).contains(&"7"), "{:?}", texts(&out[0]));
+    for t in ["19.75", "10.75", "16.5", "9.00"] {
+        assert!(!out.iter().any(|d| texts(d).contains(&t)), "{t}: {out:?}");
+    }
+}
+
 /// The parts of a whole, the ribbon's columns, the trends and the KPI read every category or series,
 /// as the renderer's.
 #[test]
@@ -3537,4 +3595,99 @@ fn a_charts_analysis_is_in_its_description_and_table() {
         said.contains("Too few values to forecast") && !said.contains("estimate"),
         "{said}"
     );
+}
+
+#[path = "../../../testsupport/empty_cases.rs"]
+mod empty_cases;
+
+/// No visual of the page is an empty box without a word, in the cases the renderer's
+/// `empty_box_tests` draw: it shows a value, or says why it does not in the same words.
+#[test]
+fn every_visual_of_the_page_draws_or_says_something_in_every_case() {
+    let kinds = [
+        ("card", "card"),
+        ("cardVisual", "cardNew"),
+        ("multiRowCard", "multiRow"),
+        ("clusteredColumnChart", "col"),
+        ("columnChart", "colS"),
+        ("hundredPercentStackedColumnChart", "colP"),
+        ("clusteredBarChart", "bar"),
+        ("barChart", "barS"),
+        ("hundredPercentStackedBarChart", "barP"),
+        ("lineChart", "line"),
+        ("areaChart", "area"),
+        ("stackedAreaChart", "areaS"),
+        ("hundredPercentStackedAreaChart", "areaP"),
+        ("lineClusteredColumnComboChart", "combo"),
+        ("lineStackedColumnComboChart", "comboS"),
+        ("ribbonChart", "ribbon"),
+        ("waterfallChart", "waterfall"),
+        ("funnel", "funnel"),
+        ("scatterChart", "scatter"),
+        ("pieChart", "pie"),
+        ("donutChart", "donut"),
+        ("treemap", "treemap"),
+        ("gauge", "gauge"),
+        ("kpi", "kpi"),
+        ("tableEx", "table"),
+        ("pivotTable", "matrix"),
+        ("slicer", "slicer"),
+        ("listSlicer", "slicerList"),
+        ("advancedSlicerVisual", "slicerTiles"),
+    ];
+    let mut names = Vec::new();
+    let mut cases = Vec::new();
+    for (ty, kind) in kinds {
+        for case in empty_cases::CASES {
+            for (w, h) in [(240.0, 160.0), (120.0, 80.0)] {
+                let v = empty_cases::visual(ty, false, case, w, h);
+                names.push((ty, case, format!("{ty} {w}x{h}, {case}")));
+                cases.push(serde_json::json!({"kind": kind, "visual": v}));
+            }
+        }
+    }
+    let Some(drawn) = draw_with_node(&serde_json::json!(cases)) else {
+        return;
+    };
+    let fields = "Add fields to show data in this visual";
+    let words = [
+        "No values to draw.",
+        "No value above zero to draw.",
+        "No item",
+        "(Blank)",
+        fields,
+        "This visual can't show its data",
+    ];
+    let mut errors = Vec::new();
+    for ((ty, case, name), d) in names.iter().zip(&drawn) {
+        let all = texts(d).join(" ");
+        // (nothing measures the texts here: a small visual may cut its last words)
+        let said: Vec<&str> = words
+            .into_iter()
+            .filter(|w| all.contains(w) || (all.contains('…') && all.contains(&w[..5])))
+            .collect();
+        let marks = d["tips"].as_array().map_or(0, Vec::len);
+        let valued = ["40", "-40", "-66", "51", "0", "Item"]
+            .iter()
+            .any(|x| all.split(' ').any(|t| t == *x))
+            || *case == "infinite" && all.contains("Infin");
+        let good = match *case {
+            "no field" => said == [fields],
+            "field gone" | "refused" | "in error" | "hidden by a role" => {
+                said == ["This visual can't show its data"]
+            }
+            "no row" => said.len() == 1,
+            "only blanks" if ty.ends_with("Chart") || *ty == "treemap" => said == ["No values to draw."],
+            // (over the line that counts them)
+            "all negative" if matches!(*ty, "pieChart" | "donutChart" | "treemap") => {
+                said == ["No value above zero to draw."]
+                    && (all.contains("not drawn: 5") || all.contains("< 0: 5"))
+            }
+            _ => !said.is_empty() || marks > 0 || valued,
+        };
+        if !good {
+            errors.push(format!("{name}: {marks} marks, `{all}`"));
+        }
+    }
+    assert!(errors.is_empty(), "{} errors: {errors:#?}", errors.len());
 }

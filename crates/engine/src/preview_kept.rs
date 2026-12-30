@@ -16,40 +16,36 @@
 //!   or just before; a load that failed; a load that costs about as much as reading the rows back
 //!   ([`worth_it`]); anything in server mode.
 //! - **Where, and who reads it.** Never the project's folder. The user's own cache folder
-//!   ([`folder`]), the files readable by their owner only; not under a Git repository nor in a
-//!   portable copy's folder unless `BICRAFT_TABLE_CACHE` names a folder. The file holds the rows and
+//!   ([`crate::kept_here`]), the files readable by their owner only. The file holds the rows and
 //!   the paths of the sources, never the text of a query.
 //!
-//! The file is read as hostile input: every count is checked against the bytes left before
-//! anything is allocated, every code must be in its dictionary, and a CRC-32 of the whole must
-//! match. A file that does not match is removed and the query runs.
+//! The file holds each column as the store does ([`columns`]): read back, a table is what its load gave. It is
+//! read as hostile input: every count is checked against the bytes left before anything is allocated, every code
+//! must be in its dictionary, and a CRC-32 of the whole must match. A file that does not match, or of an older
+//! form, is removed and the query runs.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use aws_lc_rs::digest::{Context, SHA256};
 use bicraft_data::stamp::{SourceKind, Trace, stamp};
 use bicraft_model::{SemanticModel, Table};
-use bicraft_vertipaq::CellValue;
+use bicraft_scan::pool::Once as _;
 
 use super::crc_file::{In, Out};
-use super::store::{Codes, ColData, Derived, LiteralTable};
+use super::store::LiteralTable;
 use crate::Session;
+use crate::kept_here::{Home, Kind, owner_only, private, used};
+
+#[path = "preview_kept_columns.rs"]
+mod columns;
 
 /// The file's first bytes.
-const MAGIC: &[u8; 8] = b"BCTABLE\x01";
-/// The files' extension.
-const EXT: &str = "rows";
-/// Most bytes of the folder, and of one file; the least recently used files go first beyond it.
-const DEFAULT_MAX_BYTES: u64 = 4 << 30;
-/// A file no session read for this long is removed.
-const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
-/// A temporary file older than this was left by a writer that stopped.
-const TMP_AGE: Duration = Duration::from_secs(24 * 3600);
+const MAGIC: &[u8; 8] = b"BCTABLE\x02";
 /// A source modified less than this before its load started may be written again under the same
 /// time: the coarsest file times step by two seconds.
 const SETTLED: Duration = Duration::from_secs(2);
@@ -69,26 +65,17 @@ const MAX_COLUMNS: u64 = 1 << 16;
 
 type Digest = [u8; 32];
 
-/// Where a session keeps tables, and its writes under way.
+/// A session's writes of tables under way.
 #[derive(Debug, Default)]
 pub(crate) struct KeptTables {
-    pub place: Place,
+    /// Tests: every load is worth keeping.
+    #[cfg(test)]
+    pub always: bool,
     /// The files being written; the session waits for them when it is dropped, so that a command
     /// that ends right after its answer keeps the rows too.
     writes: Mutex<Vec<std::thread::JoinHandle<()>>>,
-}
-
-/// See [`KeptTables`].
-#[derive(Debug, Clone, Default)]
-pub(crate) enum Place {
-    /// [`folder`]; nothing in this crate's tests, which give their own.
-    #[default]
-    User,
-    /// A folder of the caller's ([`Session::set_table_cache`]).
-    Named(PathBuf),
-    /// Tests: this folder, every load worth keeping.
-    #[cfg(test)]
-    Folder(PathBuf),
+    /// It waits for them now: they do not wait for it to be idle.
+    ends: Arc<AtomicBool>,
 }
 
 impl Drop for KeptTables {
@@ -107,83 +94,12 @@ impl KeptTables {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *g)
         };
+        self.ends.store(true, Ordering::Release);
         for w in writes {
             let _ = w.join();
         }
+        self.ends.store(false, Ordering::Release);
     }
-
-    /// Empties the folder of the tables kept and of what a stopped writer left: the folder, the
-    /// files removed and their bytes.
-    pub(crate) fn clear(&self) -> (Option<PathBuf>, usize, u64) {
-        self.finish();
-        let (mut files, mut bytes) = (0usize, 0u64);
-        let dir = self.dir().map(|(d, _)| d);
-        for e in dir
-            .iter()
-            .filter_map(|d| std::fs::read_dir(d).ok())
-            .flatten()
-            .flatten()
-        {
-            let path = e.path();
-            // a folder the variable names may hold other files
-            let named = path
-                .file_stem()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()));
-            let ours = path
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(|x| x == EXT || x.starts_with("tmp"));
-            let len = e.metadata().map_or(0, |m| m.len());
-            if named && ours && std::fs::remove_file(&path).is_ok() {
-                files = files.saturating_add(1);
-                bytes = bytes.saturating_add(len);
-            }
-        }
-        (dir, files, bytes)
-    }
-
-    /// The folder, and whether every load is worth keeping.
-    fn dir(&self) -> Option<(PathBuf, bool)> {
-        match &self.place {
-            Place::User if cfg!(test) => None,
-            Place::User => folder().map(|d| (d, false)),
-            Place::Named(d) => Some((d.clone(), false)),
-            #[cfg(test)]
-            Place::Folder(d) => Some((d.clone(), true)),
-        }
-    }
-}
-
-/// The folder: `BICRAFT_TABLE_CACHE` (`off` / `0`: none), else `tables` in this user's own cache
-/// folder ([`bicraft_env::app_dir_for`]), unless BIcraft runs as a portable copy (a removable or
-/// shared drive may not keep owner-only permissions) or that folder is inside a Git repository.
-fn folder() -> Option<PathBuf> {
-    if let Some(v) = bicraft_env::var_os("BICRAFT_TABLE_CACHE").filter(|v| !v.is_empty()) {
-        let off = v
-            .to_str()
-            .is_some_and(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
-        return (!off).then(|| PathBuf::from(v));
-    }
-    if matches!(bicraft_env::placement(), bicraft_env::Placement::Portable { .. }) {
-        return None;
-    }
-    bicraft_env::app_dir(bicraft_env::Folder::Cache)
-        .map(|b| b.join("tables"))
-        .filter(|d| !in_git(d))
-}
-
-/// Whether `dir` is inside a Git repository (a home folder kept under Git).
-fn in_git(dir: &Path) -> bool {
-    dir.ancestors().any(|d| d.join(".git").exists())
-}
-
-/// Most bytes of the folder (`BICRAFT_TABLE_CACHE_MAX_MB`, default 4 GiB).
-fn max_bytes() -> u64 {
-    bicraft_env::var("BICRAFT_TABLE_CACHE_MAX_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(DEFAULT_MAX_BYTES, |mb| mb.saturating_mul(1 << 20))
 }
 
 /// Whether a load that took `load` is worth keeping, when reading it back reads `bytes` (the
@@ -195,6 +111,7 @@ fn worth_it(load: Duration, bytes: u64) -> bool {
 /// One table's place in the folder.
 pub(super) struct Slot {
     path: PathBuf,
+    home: Home,
     /// Tests: keep whatever the load cost.
     always: bool,
 }
@@ -211,7 +128,8 @@ pub(super) fn slot(s: &Session, model: &SemanticModel, t: &Table, root: Option<&
     {
         return None;
     }
-    let (dir, always) = s.kept_tables.dir()?;
+    let home = s.kept_home();
+    let dir = home.dir(Kind::Tables)?;
     let mut h = Context::new(&SHA256);
     let mut part = |b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
@@ -236,15 +154,19 @@ pub(super) fn slot(s: &Session, model: &SemanticModel, t: &Table, root: Option<&
     }
     let name: String = h.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
     Some(Slot {
-        path: dir.join(name).with_extension(EXT),
-        always,
+        path: Kind::Tables.file(&dir, &name),
+        home,
+        #[cfg(test)]
+        always: s.kept_tables.always,
+        #[cfg(not(test))]
+        always: false,
     })
 }
 
 /// This program's own stamp: another build may evaluate a query otherwise under the same version.
-fn build() -> u64 {
+pub(super) fn build() -> u64 {
     static BUILD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *BUILD.get_or_init(|| {
+    *BUILD.once(|| {
         std::env::current_exe()
             .ok()
             .and_then(|e| stamp(SourceKind::File, &e))
@@ -269,7 +191,8 @@ impl Slot {
         let len = f.metadata().ok()?.len();
         let mut r = In::new(std::io::BufReader::with_capacity(1 << 20, f), len, MAX_STR);
         let got = match read_file(&mut r, max_rows) {
-            Kept::Table(t) => r.ends_well().then_some(t),
+            // (nothing is made of what was read before the whole is known to be what was written)
+            Kept::Table(t) => r.ends_well().then(|| t.made()).flatten(),
             Kept::TooManyRows => return None,
             Kept::Stale => None,
         };
@@ -277,29 +200,32 @@ impl Slot {
             let _ = std::fs::remove_file(&self.path);
             return None;
         }
-        // used now: the folder's trimming keeps it longest
-        if let Ok(f) = std::fs::File::options().append(true).open(&self.path) {
-            let _ = f.set_modified(SystemTime::now());
-        }
+        used(&self.path);
         got
     }
 
     /// Keeps `data`, loaded from `started` on in `took`, whose queries read what `trace` says:
-    /// written by a thread of `kept`, so that the visuals do not wait for it.
+    /// written by a thread of `kept`, so that the visuals do not wait for it. The columns no question read yet
+    /// are made ready first, while `idle` says that no question runs.
     pub(super) fn keep(
         self,
         kept: &KeptTables,
         data: &Arc<LiteralTable>,
         trace: Trace,
-        started: SystemTime,
-        took: Duration,
+        (started, took): (SystemTime, Duration),
+        idle: impl Fn() -> bool + Send + Sync + 'static,
     ) {
         if trace.is_volatile() || (!self.always && took < MIN_LOAD) {
             return;
         }
         let data = Arc::clone(data);
+        let ends = Arc::clone(&kept.ends);
         let run = move || {
-            let _ = self.write(&data, &trace, started, took);
+            let idle = || ends.load(Ordering::Acquire) || idle();
+            super::store::make_ready(vec![Arc::downgrade(&data)], idle);
+            if let Ok(data) = data.whole() {
+                let _ = self.write(&data, &trace, started, took);
+            }
         };
         // without a thread the rows are loaded again by the next session
         if let Ok(h) = std::thread::Builder::new().name("keep-table".into()).spawn(run) {
@@ -307,20 +233,20 @@ impl Slot {
                 .writes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.retain(|w| !w.is_finished());
+            bicraft_env::threads::join_ended(&mut g);
             g.push(h);
         }
     }
 
     fn write(&self, data: &LiteralTable, trace: &Trace, started: SystemTime, took: Duration) -> Option<()> {
-        let max = max_bytes();
+        let max = self.home.most(Kind::Tables);
         let settled = started.checked_sub(SETTLED)?;
         let read = trace.sources();
         let mut found = Vec::with_capacity(read.len());
         let mut bytes = data
             .columns
             .values()
-            .map(|c| (c.codes.len() as u64).saturating_mul(width(c.values.len()) as u64))
+            .map(|c| columns::bytes(c))
             .fold(0u64, u64::saturating_add);
         if bytes > max {
             return None;
@@ -347,8 +273,7 @@ impl Slot {
         {
             return None;
         }
-        let dir = self.path.parent()?;
-        create_private(dir)?;
+        self.home.ready(Kind::Tables, self.path.parent()?)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let tmp = self.path.with_extension(format!(
             "tmp{}-{}",
@@ -363,47 +288,8 @@ impl Slot {
             let _ = std::fs::remove_file(&tmp);
         }
         done.ok()?;
-        trim(dir, &self.path, max, SystemTime::now());
+        self.home.tidy(Kind::Tables, &self.path);
         Some(())
-    }
-}
-
-/// How a new file is opened: never an existing one, readable by its owner only (on Windows, what
-/// the user's own `%LOCALAPPDATA%` gives its files).
-fn owner_only() -> std::fs::OpenOptions {
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        o.mode(0o600);
-    }
-    o
-}
-
-/// Creates `dir`, for its owner only; `None` when it cannot be, or others may write in it.
-fn create_private(dir: &Path) -> Option<()> {
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        b.mode(0o700);
-    }
-    b.create(dir).ok()?;
-    private(dir).then_some(())
-}
-
-/// Whether only its owner may write in `dir` (always true on Windows, where nothing is read).
-fn private(dir: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o022 == 0)
-    }
-    #[cfg(not(unix))]
-    {
-        dir.is_dir()
     }
 }
 
@@ -510,15 +396,6 @@ fn digest(files: &[Found]) -> Option<Digest> {
     h.finish().as_ref().try_into().ok()
 }
 
-/// Bytes of one code of a column of `values` values.
-fn width(values: usize) -> usize {
-    match values {
-        0..=0x100 => 1,
-        0x101..=0x1_0000 => 2,
-        _ => 4,
-    }
-}
-
 fn kind_code(k: SourceKind) -> u8 {
     match k {
         SourceKind::File => 0,
@@ -527,7 +404,7 @@ fn kind_code(k: SourceKind) -> u8 {
 }
 
 fn write_file(
-    f: std::fs::File,
+    f: impl Write,
     data: &LiteralTable,
     sources: &[(SourceKind, &str, Digest)],
     max: u64,
@@ -547,52 +424,109 @@ fn write_file(
     for name in names {
         let Some(c) = data.columns.get(name) else { continue };
         w.str(name)?;
-        w.u64(c.values.len() as u64)?;
-        for v in c.values.cells() {
-            match v.as_ref() {
-                CellValue::Null => w.bytes(&[0])?,
-                CellValue::Int(n) => w.tagged(1, &n.to_le_bytes())?,
-                CellValue::Real(x) => w.tagged(2, &x.to_bits().to_le_bytes())?,
-                CellValue::Decimal(n) => w.tagged(3, &n.to_le_bytes())?,
-                CellValue::DateTime(x) => w.tagged(4, &x.to_bits().to_le_bytes())?,
-                CellValue::Bool(b) => w.tagged(5, &[u8::from(*b)])?,
-                CellValue::Text(s) => {
-                    w.bytes(&[6])?;
-                    w.str(s)?;
-                }
-            }
-        }
-        let codes = c.codes.plain();
-        if codes.len() != data.rows {
-            return Err(std::io::Error::other("a column without its rows"));
-        }
-        let width = width(c.values.len());
-        let mut buf = Vec::with_capacity(1 << 18);
-        for chunk in codes.chunks(1 << 16) {
-            buf.clear();
-            for x in chunk {
-                buf.extend(x.to_le_bytes().iter().take(width));
-            }
-            w.bytes(&buf)?;
-        }
+        columns::write(&mut w, c, data.rows)?;
     }
     w.finish()?.flush()
 }
 
-impl<W: Write> Out<W> {
-    fn tagged(&mut self, tag: u8, b: &[u8]) -> std::io::Result<()> {
-        self.bytes(&[tag])?;
-        self.bytes(b)
+/// The fuzzers' entry ([`crate::fuzz`]): `data` as the number of rows, the columns and the CRC-32 of a file, as they
+/// are and with the CRC-32 they should have. The sources, whose paths would be read, are left out.
+pub(crate) fn fuzz(data: &[u8]) {
+    for bytes in [data, &super::crc_file::with_its_crc(data)] {
+        let mut r = In::new(bytes, bytes.len() as u64, MAX_STR);
+        let rows = r.u64().and_then(|n| usize::try_from(n).ok());
+        let Some(rows) = rows.filter(|n| *n <= FUZZED_ROWS) else {
+            continue;
+        };
+        let Some(columns) = read_columns(&mut r, rows).filter(|_| r.ends_well()) else {
+            continue;
+        };
+        let Some(table) = (Raw { rows, columns }).made() else {
+            continue;
+        };
+        for column in table.columns.values() {
+            let values = column.values.len();
+            assert_eq!(column.codes.len(), rows);
+            assert!(column.codes.iter().all(|code| (*code as usize) < values));
+        }
+        // written, it reads back as itself
+        let again = read_back(&table).map(|t| t.columns);
+        assert!(again.is_some_and(|again| {
+            let same = |(name, c): (&String, &Arc<super::store::ColData>)| {
+                again
+                    .get(name)
+                    .is_some_and(|a| a.codes == c.codes && a.values.len() == c.values.len())
+            };
+            again.len() == table.columns.len() && table.columns.iter().all(same)
+        }));
+    }
+}
+
+/// Most rows of a table [`fuzz`] reads.
+const FUZZED_ROWS: usize = 1 << 16;
+
+/// Whether every table a session loads is written, then read back and used so (`BICRAFT_TABLE_READ_BACK=1`):
+/// what the tests run with to go over the tables of a second session (`docs/ci.md`).
+fn reads_back() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.once(|| bicraft_env::var("BICRAFT_TABLE_READ_BACK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `data` as it is to be used: itself, or read back from what a file of it holds ([`reads_back`]).
+pub(super) fn as_asked(data: Arc<LiteralTable>) -> Arc<LiteralTable> {
+    if !reads_back() {
+        return data;
+    }
+    let data = data.whole().map_or(data, Arc::new);
+    // (a table that is not itself any more is one no query can answer from)
+    read_back(&data).map_or_else(|| Arc::new(LiteralTable::of(data.rows, HashMap::new())), Arc::new)
+}
+
+/// `data` written as a file is, then read.
+fn read_back(data: &LiteralTable) -> Option<LiteralTable> {
+    let mut file = Vec::new();
+    write_file(&mut file, data, &[], u64::MAX).ok()?;
+    let mut r = In::new(&file[..], file.len() as u64, MAX_STR);
+    match read_file(&mut r, usize::MAX) {
+        Kept::Table(t) if r.ends_well() => t.made(),
+        _ => None,
     }
 }
 
 /// What a kept file gave.
 enum Kept {
-    Table(LiteralTable),
+    Table(Raw),
     /// Valid so far, more rows than the caller reads.
     TooManyRows,
     /// A source changed, or the file is damaged.
     Stale,
+}
+
+/// The rows of a file, and its columns by lower-case name.
+struct Raw {
+    rows: usize,
+    columns: Vec<(String, columns::Raw)>,
+}
+
+impl Raw {
+    /// The table, its columns made side by side.
+    fn made(self) -> Option<LiteralTable> {
+        let given: Vec<_> = self
+            .columns
+            .into_iter()
+            .map(|(name, raw)| Mutex::new(Some((name, raw))))
+            .collect();
+        let made = bicraft_scan::pool::map(given.len(), |i| {
+            let mut one = given
+                .get(i)?
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (name, raw) = one.take()?;
+            Some((name, Arc::new(raw.made()?)))
+        })?;
+        let columns = made.into_iter().collect::<Option<HashMap<_, _>>>()?;
+        (columns.len() == given.len()).then(|| LiteralTable::of(self.rows, columns))
+    }
 }
 
 fn read_file(r: &mut In<impl Read>, max_rows: usize) -> Kept {
@@ -602,7 +536,25 @@ fn read_file(r: &mut In<impl Read>, max_rows: usize) -> Kept {
     if rows > max_rows {
         return Kept::TooManyRows;
     }
-    read_columns(r, rows).map_or(Kept::Stale, |columns| Kept::Table(LiteralTable { rows, columns }))
+    read_columns(r, rows).map_or(Kept::Stale, |columns| Kept::Table(Raw { rows, columns }))
+}
+
+/// The files and folders the rows of the file at `path` were read from; `None` when it is not one of this form.
+pub(crate) fn sources_of(path: &Path) -> Option<Vec<String>> {
+    let f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut r = In::new(std::io::BufReader::new(f), len, MAX_STR);
+    if r.array::<8>()? != *MAGIC {
+        return None;
+    }
+    (0..r.count(41)?)
+        .map(|_| {
+            r.array::<1>()?;
+            let path = r.str()?;
+            r.array::<32>()?;
+            Some(path)
+        })
+        .collect()
 }
 
 /// Checks the sources, before any row is read; the number of rows.
@@ -624,94 +576,13 @@ fn read_head(r: &mut In<impl Read>) -> Option<usize> {
     usize::try_from(r.u64()?).ok()
 }
 
-fn read_columns(r: &mut In<impl Read>, rows: usize) -> Option<HashMap<String, Arc<ColData>>> {
+fn read_columns(r: &mut In<impl Read>, rows: usize) -> Option<Vec<(String, columns::Raw)>> {
     let n = r.u64().filter(|n| *n <= MAX_COLUMNS)?;
-    let mut columns = HashMap::new();
-    for _ in 0..n {
-        let name = r.str()?;
-        let count = r.count(1)?;
-        // a value takes more room in memory than its byte in a damaged file: grown as it is read
-        let mut values = Vec::with_capacity(count.min(1 << 16));
-        for i in 0..count {
-            let [tag] = r.array::<1>()?;
-            let v = match tag {
-                0 => CellValue::Null,
-                1 => CellValue::Int(i64::from_le_bytes(r.array()?)),
-                2 => CellValue::Real(f64::from_bits(r.u64()?)),
-                3 => CellValue::Decimal(i64::from_le_bytes(r.array()?)),
-                4 => CellValue::DateTime(f64::from_bits(r.u64()?)),
-                5 => CellValue::Bool(r.array::<1>()? != [0]),
-                6 => CellValue::Text(r.str()?),
-                _ => return None,
-            };
-            // code 0 is the blank, and only it
-            if (i == 0) != (v == CellValue::Null) {
-                return None;
-            }
-            values.push(v);
-        }
-        let width = width(count);
-        let mut left = rows.checked_mul(width)?;
-        if count == 0 || left as u64 > r.left() {
-            return None;
-        }
-        let mut codes: Vec<u32> = Vec::new();
-        codes.try_reserve_exact(rows).ok()?;
-        let mut buf = vec![0u8; left.min(1 << 18)];
-        while left > 0 {
-            let b = buf.get_mut(..left.min(1 << 18))?;
-            r.bytes(b)?;
-            left = left.saturating_sub(b.len());
-            codes.extend(
-                b.chunks_exact(width)
-                    .map(|c| c.iter().rev().fold(0u32, |x, byte| (x << 8) | u32::from(*byte))),
-            );
-        }
-        if codes.iter().any(|c| *c as usize >= count) {
-            return None;
-        }
-        let column = ColData {
-            codes: Codes::Plain(codes),
-            values: values.into(),
-            derived: Derived::default(),
-        };
-        if columns.insert(name, Arc::new(column)).is_some() {
-            return None;
-        }
-    }
-    Some(columns)
-}
-
-/// Keeps the folder within `max` bytes, the least recently used files going first (never `keep`),
-/// and removes what no session read for [`MAX_AGE`] and what a stopped writer left.
-fn trim(folder: &Path, keep: &Path, max: u64, now: SystemTime) {
-    let Ok(rd) = std::fs::read_dir(folder) else {
-        return;
-    };
-    let mut files: Vec<(SystemTime, u64, bool, PathBuf)> = rd
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let path = e.path();
-            let m = e.metadata().ok().filter(std::fs::Metadata::is_file)?;
-            let ext = path.extension()?.to_str()?;
-            let tmp = ext.starts_with("tmp");
-            (tmp || ext == EXT).then(|| {
-                let t = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                (t, m.len(), tmp, path.clone())
-            })
-        })
-        .collect();
-    files.sort();
-    let mut total = files.iter().map(|f| f.1).fold(0, u64::saturating_add);
-    for (used, len, tmp, path) in files {
-        let age = now.duration_since(used).unwrap_or_default();
-        let old = age > if tmp { TMP_AGE } else { MAX_AGE };
-        if path != keep && (old || (total > max && !tmp)) && std::fs::remove_file(&path).is_ok() {
-            total = total.saturating_sub(len);
-        }
-    }
+    (0..n)
+        .map(|_| Some((r.str()?, columns::read(r, rows)?)))
+        .collect()
 }
 
 #[cfg(test)]
 #[path = "preview_kept_tests.rs"]
-mod tests;
+pub(super) mod tests;

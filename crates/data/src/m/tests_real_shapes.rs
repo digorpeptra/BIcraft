@@ -493,6 +493,22 @@ fn a_file_of_fixed_width_has_its_columns() {
     assert_eq!(names(&t[0]), ["STATION", "LAT", "ELEV", "NAME", "N"]);
 }
 
+/// A line of dashes under the names, as database tools write their listings, says where the columns are
+/// however few the lines, and is not a row.
+#[test]
+fn a_line_of_dashes_under_the_names_draws_the_columns() {
+    let text = "id    city             amount\n----- ---------------- -------\n    1 NORTH PIER          12.5\n   12 BAY                1003\n";
+    let (_, t) = listed("listing.txt", text.as_bytes());
+    assert_eq!(names(&t[0]), ["id", "city", "amount"]);
+    let values = |c: &str| t[0].column(c).unwrap().values.clone();
+    assert_eq!(values("id"), [CellValue::Int(1), CellValue::Int(12)]);
+    assert_eq!(values("city")[0], CellValue::Text("NORTH PIER".into()));
+    assert_eq!(values("amount"), [CellValue::Real(12.5), CellValue::Real(1003.0)]);
+    // dashes that draw no column the lines keep to are texts
+    let (_, t) = listed("notes.txt", b"a note on it\n---- -------\nof several words\n");
+    assert_eq!(t[0].columns().len(), 1);
+}
+
 #[test]
 fn lists_deep_in_a_json_document_are_items() {
     let (l, t) = listed(

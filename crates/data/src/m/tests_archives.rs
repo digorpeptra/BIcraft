@@ -9,7 +9,7 @@ use crate::connect::{
     RemoteRows, RemoteType, RemoteValue, Source,
 };
 use crate::tempdir::TempDir;
-use crate::{Limits, SourceOptions, TableData};
+use crate::{CellValue, Limits, SourceOptions, TableData};
 
 /// A file as the archive holds it.
 struct File<'a> {
@@ -744,7 +744,12 @@ fn an_archive_behind_a_url_is_asked_for_once_and_read_as_a_file_is() {
         ("download", pair()),
         ("cut.zip", pair()[..90].to_vec()),
         ("day.csv.gz", gzip(SALES)),
-        ("book.xlsx", book),
+        ("book.xlsx", book.clone()),
+        ("export", book),
+        (
+            "paper",
+            crate::pdf::testpdf::simple(&[&crate::pdf::testpdf::table_page()]),
+        ),
     ]);
     let web = |url: &str| navigate::web_list(url, &opts, &NavOptions::default());
     for (url, name) in [
@@ -772,9 +777,149 @@ fn an_archive_behind_a_url_is_asked_for_once_and_read_as_a_file_is() {
     let l = web("https://w.example/day.csv.gz").unwrap();
     assert_eq!(names(&l), ["day"]);
     assert_eq!(super::load_m_with(&l.items[0].m, &opts).unwrap().row_count(), 2);
-    // a workbook is an archive too, and not listed as one
-    let l = web("https://w.example/book.xlsx");
-    assert!(l.is_err() || l.is_ok_and(|l| l.items.iter().all(|i| !i.m.contains("Extracted File"))));
+    // a workbook is an archive too, and listed as a workbook whatever its address says
+    for url in ["https://w.example/book.xlsx", "https://w.example/export?id=7"] {
+        let l = web(url).unwrap();
+        assert_eq!(names(&l), ["One"]);
+        let m = &l.items[0].m;
+        assert!(
+            m.contains(&format!("Excel.Workbook(Web.Contents(\"{url}\"), null, true)")),
+            "{m}"
+        );
+        let t = super::load_m_with(m, &opts).unwrap();
+        assert_eq!(t.columns()[0].values, [CellValue::Int(1)]);
+    }
+    let l = web("https://w.example/paper").unwrap();
+    assert!(
+        l.items[0].m.contains("Pdf.Tables(Web.Contents("),
+        "{}",
+        l.items[0].m
+    );
+}
+
+/// The rows of a source behind a connector say the types past the 200 first ones too, read once.
+#[test]
+fn the_later_rows_behind_a_url_say_the_types_too() {
+    let last = |r: usize| r == 450;
+    let mut csv = String::from("n,code\n");
+    let mut html = String::from("<html><body><table><tr><th>n</th><th>code</th></tr>");
+    let mut json = Vec::new();
+    for r in 0..500 {
+        let n = if last(r) { "599.5".into() } else { r.to_string() };
+        let code = if last(r) { "2A".into() } else { r.to_string() };
+        csv.push_str(&format!("{n},{code}\n"));
+        html.push_str(&format!("<tr><td>{n}</td><td>{code}</td></tr>"));
+        json.push(format!("{{\"n\":{n},\"code\":\"{code}\"}}"));
+    }
+    html.push_str("</table></body></html>");
+    let (opts, asked) = service(vec![
+        ("late.csv", csv.into_bytes()),
+        ("late.json", format!("[{}]", json.join(",")).into_bytes()),
+        ("late.html", html.into_bytes()),
+    ]);
+    for f in ["late.csv", "late.json", "late.html"] {
+        asked.lock().unwrap().clear();
+        let l = navigate::web_list(&format!("https://w.example/{f}"), &opts, &NavOptions::default()).unwrap();
+        println!("{f}: asked {} times", asked.lock().unwrap().len());
+        let m = &l.items[0].m;
+        let t = super::load_m_with(m, &opts).unwrap();
+        let at = |c: usize| t.columns()[c].values[450].clone();
+        assert_eq!(at(0), CellValue::Real(599.5), "{f}: {m}");
+        assert_eq!(at(1), CellValue::Text("2A".into()), "{f}: {m}");
+    }
+}
+
+/// However far the first decimal of a column is, its type is not the whole numbers' that would round it.
+#[test]
+fn a_decimal_far_down_a_source_makes_its_column_decimal() {
+    let (fetched, local) = (25_001, 100_500);
+    let of = |rows: usize, line: &dyn Fn(&str, usize) -> String| -> Vec<String> {
+        let at = |r: usize| {
+            if r + 100 == rows {
+                "599.5".into()
+            } else {
+                r.to_string()
+            }
+        };
+        (0..rows).map(|r| line(&at(r), r)).collect()
+    };
+    let csv = |rows| format!("n,k\n{}\n", of(rows, &|n, r| format!("{n},{r}")).join("\n"));
+    let json = |rows| {
+        format!(
+            "[{}]",
+            of(rows, &|n, r| format!("{{\"n\":{n},\"k\":{r}}}")).join(",")
+        )
+    };
+    let html = of(fetched, &|n, r| format!("<tr><td>{n}</td><td>{r}</td></tr>")).join("");
+    let html = format!("<html><body><table><tr><th>n</th><th>k</th></tr>{html}</table></body></html>");
+    let whole = |m: &str, opts: &SourceOptions, rows: usize| {
+        let t = super::load_m_with(m, opts).unwrap();
+        assert_eq!(t.columns()[0].values[rows - 100], CellValue::Real(599.5), "{m}");
+        assert_eq!(t.columns()[1].data_type, crate::DataType::Int64, "{m}");
+    };
+    let (opts, _) = service(vec![
+        ("far.csv", csv(fetched).into_bytes()),
+        ("far.json", json(fetched).into_bytes()),
+        ("far.html", html.into_bytes()),
+    ]);
+    for f in ["far.csv", "far.json", "far.html"] {
+        let l = navigate::web_list(&format!("https://w.example/{f}"), &opts, &NavOptions::default()).unwrap();
+        whole(&l.items[0].m, &opts, fetched);
+    }
+    let r = Read::new();
+    r.put("far.csv", csv(local).as_bytes());
+    r.put("far.json", json(local).as_bytes());
+    for (f, kind) in [("far.csv", NavKind::Csv), ("far.json", NavKind::Json)] {
+        let l = list(
+            kind,
+            r.dir.join(f).to_str().unwrap(),
+            &r.opts,
+            &NavOptions::default(),
+        )
+        .unwrap();
+        whole(&l.items[0].m, &r.opts, local);
+    }
+    let folder = r.dir.join("files");
+    std::fs::create_dir_all(&folder).unwrap();
+    r.put("files/a.csv", csv(fetched).as_bytes());
+    let l = list(
+        NavKind::Folder,
+        folder.to_str().unwrap(),
+        &r.opts,
+        &NavOptions::default(),
+    )
+    .unwrap();
+    whole(&l.items[1].m, &r.opts, fetched);
+}
+
+/// A type step of whole numbers says which columns it took decimals from, on every way a query is loaded.
+#[test]
+fn a_type_step_says_which_columns_lose_decimals() {
+    let r = Read::new();
+    r.put("a.csv", b"n,k\n1,2\n2.5,3\n-0.25,4\n");
+    r.put("a.json", br#"[{"n":1,"k":2},{"n":2.5,"k":3},{"n":-0.25,"k":4}]"#);
+    let csv = format!(
+        "Table.PromoteHeaders(Csv.Document(File.Contents(\"{}\")))",
+        r.dir.join("a.csv").display()
+    );
+    let json = format!(
+        "Table.FromRecords(Json.Document(File.Contents(\"{}\")))",
+        r.dir.join("a.json").display()
+    );
+    let literal = "#table({\"n\", \"k\"}, {{1, 2}, {2.5, 3}, {-0.25, 4}})";
+    let buffered = format!("Table.Buffer({csv})");
+    for source in [csv.as_str(), json.as_str(), literal, buffered.as_str()] {
+        let m = format!(
+            "Table.TransformColumnTypes({source}, {{{{\"n\", Int64.Type}}, {{\"k\", Int64.Type}}}}, \"en-US\")"
+        );
+        let trace = crate::stamp::Trace::new();
+        let opts = SourceOptions {
+            trace: Some(trace.clone()),
+            ..r.opts.clone()
+        };
+        super::load_m_chunks(&m, &opts, &mut |_| Ok(())).unwrap();
+        assert_eq!(trace.rounded_columns(), [("n".to_string(), -0.25)], "{m}");
+    }
 }
 
 #[test]

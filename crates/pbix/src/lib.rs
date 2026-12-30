@@ -393,7 +393,7 @@ pub fn inventory(pkg: &Package) -> Inventory {
 }
 
 /// Largest decompressed `DataModel` accepted. Input is hostile: the XPress9 framing declares sizes.
-pub const MAX_DATA_MODEL_BYTES: usize = 4 << 30;
+pub const MAX_DATA_MODEL_BYTES: usize = if usize::BITS > 32 { 4 << 30 } else { usize::MAX };
 
 /// Default [`DataModelLimits::max_ratio`]. Desktop's `DataModel` parts expand about 7×; XPress9
 /// can reach ~43 000× on zeros.
@@ -682,6 +682,10 @@ pub fn read_report(pkg: &Package) -> Result<Report, Error> {
     report.resources.extend(visuals);
     Ok(report)
 }
+
+#[cfg(test)]
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
 
 pub mod fresh;
 pub mod large;

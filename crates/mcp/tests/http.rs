@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 const MODEL: &str = include_str!("../../engine/tests/table_functions/model.bim");
 /// Minutes of evaluation without a budget (1e10 row visits): only a cancel or a timeout ends it.
 const LONG: &str =
-    "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), SUMX(GENERATESERIES(1, 100000), [Value])))";
+    "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), SUMX(GENERATESERIES(1, 100000), [Value] * RAND())))";
 const SMALL: &str = "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 1000), [Value]))";
 
 struct Fixture {

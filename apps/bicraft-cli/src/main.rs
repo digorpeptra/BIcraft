@@ -91,6 +91,20 @@ fn hint(args: &[String], msg: &str) -> String {
     format!("\nbicraft: see `bicraft-cli {name} --help`")
 }
 
+/// Has the allocator of a server give back what is freed sooner than a program of one user needs: a second after, not four, and
+/// by pages of 4 KiB, not of 2 MiB alone (docs/beyond-ram.md, "What the allocator keeps").
+fn keep_little() {
+    #[cfg(target_os = "linux")]
+    {
+        use mimalloc::{option_get, option_set, sys};
+        // (2, kept whole, is what it does when nobody says: the operator's `MIMALLOC_ALLOW_THP` stands)
+        if option_get(sys::mi_option_allow_thp) == 2 {
+            option_set(sys::mi_option_allow_thp, 1);
+        }
+        option_set(sys::mi_option_arena_purge_mult, 1);
+    }
+}
+
 fn main() -> ExitCode {
     bicraft_http::install_crypto_provider();
     // what does not fit in this machine's or container's memory is refused, not killed
@@ -419,6 +433,7 @@ fn run(args: &[String]) -> Result<u8, Failure> {
         return Err((INVALID, format!("command {i} (`{id}`): {e}; no command ran")));
     }
     let mut session = Session::new();
+    refresh_cmd::say_how_far(&mut session);
     let opened = open_path.is_some();
     if let Some(path) = open_path {
         open(&mut session, path)?;
@@ -656,6 +671,7 @@ fn convert(args: &[String]) -> Result<u8, Failure> {
     params.insert("from".into(), json!(from));
     params.insert("to".into(), json!(to));
     let mut session = Session::new();
+    refresh_cmd::say_how_far(&mut session);
     let v = session
         .execute("file.convert", &Value::Object(params))
         .map_err(|e| (INVALID, files::explain(&[from, to], e)))?;

@@ -119,6 +119,11 @@ static SHARED: &[Entry] = &[
         crate::query_by_example::query_column_from_examples,
         &[],
     ),
+    (
+        "query.combine_files",
+        crate::query_combine::query_combine_files,
+        &[],
+    ),
     ("query.rename", crate::query_steps::query_rename, &[]),
     ("source.navigate", crate::get_data::source_navigate, &[]),
     ("source.settings", crate::source_settings::source_settings, &[]),

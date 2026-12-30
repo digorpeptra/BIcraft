@@ -1,4 +1,4 @@
-//! `cargo xtask ui-speed --base REV [--runs N] [--clean]`: the UI speed suite
+//! `cargo xtask ui-speed --base REV [--runs N] [--same-suite] [--clean]`: the UI speed suite
 //! (`crates/ui/src/tests/speed_ui_tests.rs`, docs/ui-perf.md) of an earlier commit against the
 //! working tree's.
 //! Role: compare number (cli)
@@ -10,7 +10,8 @@
 //! its measures (`BICRAFT_UI_BENCH_OUT`). The table gives each measure's median and range on
 //! both sides and the ratio of the medians; a measure is marked only when the two ranges do not
 //! overlap and the medians are more than [`APART`] apart. A measure only the working tree has is
-//! "new", one only the commit has is "gone". `--clean` removes `<target>/ui-speed`.
+//! "new", one only the commit has is "gone". With `--same-suite` the commit's window is driven by the
+//! working tree's tests ([`SUITE_FILES`]), so a gesture it had no test for is compared too. `--clean` removes `<target>/ui-speed`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,15 @@ const APART: f64 = 0.10;
 const RUNS: usize = 3;
 /// The tests of the suite in the library's test binary.
 const SUITE: &str = "speed_ui_tests::";
+
+/// The files of the suite in `crates/ui/src/tests`, which `--same-suite` gives the base. They name few
+/// of the app's own items, so they build over a release or two.
+const SUITE_FILES: [&str; 4] = [
+    "speed_ui_tests.rs",
+    "speed_scroll.rs",
+    "frame_cost_tests.rs",
+    "gesture_speed.rs",
+];
 
 /// The measures of one side's runs, by "run | name".
 type Measures = BTreeMap<String, Vec<f64>>;
@@ -177,6 +187,7 @@ fn add_saved(all: &mut Measures, saved: &Value) {
 struct Args {
     base: Option<String>,
     runs: usize,
+    same_suite: bool,
     clean: bool,
 }
 
@@ -184,6 +195,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut a = Args {
         base: None,
         runs: RUNS,
+        same_suite: false,
         clean: false,
     };
     let mut it = args.iter();
@@ -197,12 +209,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     .filter(|n| (1..=50).contains(n))
                     .ok_or("--runs needs a number from 1 to 50")?;
             }
+            "--same-suite" => a.same_suite = true,
             "--clean" => a.clean = true,
             other => return Err(format!("ui-speed: unknown argument `{other}`")),
         }
     }
     if a.base.is_none() && !a.clean {
-        return Err("usage: cargo xtask ui-speed --base REV [--runs 3] [--clean]".into());
+        return Err("usage: cargo xtask ui-speed --base REV [--runs 3] [--same-suite] [--clean]".into());
     }
     Ok(a)
 }
@@ -222,7 +235,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     let Some(base) = a.base else {
         return Ok(());
     };
-    run(&dir, &base, a.runs)
+    run(&dir, &base, a.runs, a.same_suite)
 }
 
 /// One build of the suite: its sources, its test binary and the tests in it.
@@ -233,10 +246,14 @@ struct Side {
     tests: Vec<String>,
 }
 
-fn run(dir: &Path, base: &str, runs: usize) -> Result<(), String> {
+fn run(dir: &Path, base: &str, runs: usize, same_suite: bool) -> Result<(), String> {
     let source = dir.join("base-source");
     let sha = check_out(dir, &source, base)?;
     println!("base {base} is {sha}");
+    if same_suite {
+        give_suite(&crate::root(), &source)?;
+        println!("base driven by the working tree's suite");
+    }
     let sides = [
         build("base", &source, &dir.join("base"))?,
         build("head", &crate::root(), &dir.join("head"))?,
@@ -313,7 +330,21 @@ fn check_out(dir: &Path, source: &Path, rev: &str) -> Result<String, String> {
         &[&tree, "read-tree", "--reset", "-u", &sha],
         Some(&dir.join("base.index")),
     )?;
+    // (a file `give_suite` replaced in an earlier run is the commit's again)
+    git(
+        &[&tree, "checkout-index", "--force", "--all"],
+        Some(&dir.join("base.index")),
+    )?;
     Ok(sha)
+}
+
+/// The suite of the sources in `from`, given to those in `to`.
+fn give_suite(from: &Path, to: &Path) -> Result<(), String> {
+    for name in SUITE_FILES {
+        let file = Path::new("crates/ui/src/tests").join(name);
+        std::fs::copy(from.join(&file), to.join(&file)).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    Ok(())
 }
 
 /// `bicraft-ui`'s library tests of the sources in `source`, built in release into `target`.
@@ -431,6 +462,21 @@ mod tests {
             &measures(&[("m", &[3.0, 4.0])]),
         ));
         assert!(!text.contains("inf") && !text.contains("NaN"), "{text}");
+    }
+
+    #[test]
+    fn the_suite_given_to_an_earlier_commit_is_whole() {
+        // a file of the suite renamed or added would leave the base without its tests, or unbuilt
+        let tests = crate::root().join("crates/ui/src/tests");
+        let read = |name: &str| std::fs::read_to_string(tests.join(name)).unwrap();
+        for name in SUITE_FILES {
+            for of in read(name).lines().filter_map(|l| l.strip_prefix("#[path = \"")) {
+                let file = of.trim_end_matches("\"]");
+                assert!(SUITE_FILES.contains(&file), "{name} brings {file}");
+            }
+        }
+        let asked = ["--base", "v1", "--same-suite"].map(String::from);
+        assert!(parse(&asked).is_ok_and(|a| a.same_suite));
     }
 
     #[test]

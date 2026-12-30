@@ -43,7 +43,7 @@ use super::convert::CultureInfo;
 use super::decimal::Dec;
 use super::eval::{Interp, MAX_DAY, MIN_DAY};
 use super::fastcsv::{CountSink, Steps};
-use super::fastload::{Conv, Step, Types, chosen_step, chunk, fail, table};
+use super::fastload::{Conv, Shaped, Shaping, Step, chunk, fail, table};
 use super::fastparquet::cents;
 use super::lib::parquet::UNIX_DAY;
 use super::lib::{duckdb, odbc};
@@ -51,6 +51,7 @@ use super::local_sql::exec::m_value;
 use super::local_sql::val::{Val, int64};
 use super::value::{Facet, Kind, MType, Num, Stored, Value};
 use crate::csvscan;
+use crate::stamp::Losing;
 use crate::value::{self as cv, Coercion};
 use crate::{CellValue, Chunk, DataType, DateKind, Error, SourceOptions, TableData, Values};
 
@@ -64,46 +65,49 @@ pub(super) fn try_load_into(
 ) -> Option<Result<(TableData, usize), Error>> {
     let (steps, body) = Steps::of(main, interp, opts);
     let top = steps.resolve(body);
-    let (chosen, types, table) = chosen_step(&steps, interp, top)?;
+    let (shaping, table) = Shaping::of_steps(&steps, interp, top)?;
     if !navigates(&steps, interp, table) {
         return None;
     }
     let Value::Lazy(lazy) = steps.value(interp, Some(table))? else {
         return None;
     };
-    let types = types.as_ref();
     match lazy.stored()? {
         Stored::Duckdb { db, schema, name } => {
             let t = db.table(schema, name).ok()?;
-            let columns = t.columns.iter().enumerate().map(|(at, c)| Source {
-                at,
-                name: c.name.clone(),
-                ty: duckdb::m_type(&c.ty),
-                unread: c.unsupported.is_some(),
+            let columns = t.columns.iter().enumerate().map(|(at, c)| {
+                let ty = duckdb::m_type(&c.ty);
+                let unread = c.unsupported.is_some();
+                Shaped::new(c.name.clone(), Source { at, ty, unread })
             });
-            let columns = chosen.of(columns.collect(), Types::ops(types), |c: &Source| c.name.as_str())?;
-            let wanted: Vec<usize> = columns.iter().filter(|c| !c.unread).map(|c| c.at).collect();
+            let columns = shaping.of(columns.collect())?;
+            let wanted: Vec<usize> = columns
+                .iter()
+                .map(|c| &c.column)
+                .filter(|c| !c.unread)
+                .map(|c| c.at)
+                .collect();
             // the rows are counted by a column that is read
             if wanted.is_empty() {
                 return None;
             }
-            load(interp, opts, columns, types, sink, || db.groups(t, &wanted).ok())
+            load(interp, opts, columns, &shaping, sink, || {
+                db.groups(t, &wanted).ok()
+            })
         }
         Stored::Sqlite { db, name } => {
             let t = db.table(name)?;
-            let columns = t.columns.iter().enumerate().map(|(at, c)| Source {
-                at,
-                name: c.name.clone(),
-                ty: odbc::m_type(c),
-                unread: false,
+            let columns = t.columns.iter().enumerate().map(|(at, c)| {
+                let (ty, unread) = (odbc::m_type(c), false);
+                Shaped::new(c.name.clone(), Source { at, ty, unread })
             });
-            let columns = chosen.of(columns.collect(), Types::ops(types), |c: &Source| c.name.as_str())?;
-            let computed = |c: &Source| {
-                let info = t.columns.get(c.at);
+            let columns = shaping.of(columns.collect())?;
+            let computed = |c: &Shaped<Source>| {
+                let info = t.columns.get(c.column.at);
                 info.is_some_and(|c| c.generated == Some(bicraft_sqlite::Generated::Virtual))
             };
             if columns.iter().any(computed) {
-                return load(interp, opts, columns, types, sink, || {
+                return load(interp, opts, columns, &shaping, sink, || {
                     let blocks = db.blocks(name).ok()??;
                     Some(Computed {
                         blocks,
@@ -113,7 +117,7 @@ pub(super) fn try_load_into(
                     })
                 });
             }
-            load(interp, opts, columns, types, sink, || db.blocks(name).ok()?)
+            load(interp, opts, columns, &shaping, sink, || db.blocks(name).ok()?)
         }
     }
 }
@@ -122,7 +126,6 @@ pub(super) fn try_load_into(
 struct Source {
     /// Its place in the table.
     at: usize,
-    name: String,
     ty: MType,
     /// BIcraft does not read it: each of its cells is an error.
     unread: bool,
@@ -177,6 +180,8 @@ struct Col {
     inferred: bool,
     step: Option<Step>,
     kind: Option<DateKind>,
+    /// [`Conv::losing`].
+    losing: Option<Losing>,
 }
 
 impl Col {
@@ -187,6 +192,7 @@ impl Col {
             declared: self.declared.filter(|_| !self.inferred),
             to: self.step.map(Step::mtype),
             kind: self.kind,
+            losing: self.losing.clone(),
         }
     }
 
@@ -211,19 +217,19 @@ const ROUND: usize = 2;
 fn load<T: Table>(
     interp: &mut Interp,
     opts: &SourceOptions,
-    columns: Vec<Source>,
-    types: Option<&Types>,
+    columns: Vec<Shaped<Source>>,
+    shaping: &Shaping,
     mut sink: Option<CountSink<'_>>,
     open: impl Fn() -> Option<T>,
 ) -> Option<Result<(TableData, usize), Error>> {
     let mut cols = Vec::with_capacity(columns.len());
-    for Source { at, name, ty, unread } in columns {
-        let to = Types::of(types, &name);
+    for Shaped { column, name, to } in columns {
+        let Source { at, ty, unread } = column;
         let step = match &to {
             None => None,
             Some(t) => Some(Step::of(t)?),
         };
-        let c = Conv::new(name, &ty, to)?;
+        let c = Conv::new(name, &ty, to)?.noted(opts);
         // (a step to the type the column has changes nothing)
         let step = step.filter(|_| c.to.is_some());
         cols.push(Col {
@@ -234,9 +240,10 @@ fn load<T: Table>(
             inferred: false,
             step,
             kind: c.kind,
+            losing: c.losing,
         });
     }
-    let culture = types.map_or_else(|| interp.culture.clone(), |t| t.culture.clone());
+    let culture = shaping.culture_or(&interp.culture);
     let nulls = !opts.strict_errors;
     infer(interp, &open, &mut cols, &culture, nulls)?;
     let source = open()?;

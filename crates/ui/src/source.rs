@@ -11,8 +11,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-#[cfg(not(target_arch = "wasm32"))]
-use std::thread::JoinHandle;
 
 use serde_json::Value;
 
@@ -195,6 +193,9 @@ pub enum Update {
     Status(String),
     /// The rows of this table are loading from their source, for the visuals (a status-bar message).
     Loading(String),
+    /// A save or a refresh writes the rows of this table, so many of them; `None`: it puts the file together (a
+    /// status-bar message).
+    Writing(Option<(String, usize)>),
     Snapshot(Loaded),
     /// An error to show; the last snapshot stays.
     Error(String),
@@ -328,6 +329,9 @@ pub struct Link {
     /// engine on its thread hands it to the session (`Session::set_cancel`) so the running query
     /// stops before the command's turn comes, and lowers it after each command.
     pub cancel: Arc<AtomicBool>,
+    /// Raised by the window once it has sent a request: a worker that loads what nobody waits for stops there,
+    /// and lowers it before it goes on.
+    pub asked: Arc<AtomicBool>,
     /// The cancel flags of the commands that may be stopped one by one ([`CallFlags`]).
     pub calls: CallFlags,
     updates: Sender<Update>,
@@ -367,7 +371,7 @@ pub trait Driver {
 pub enum Running {
     /// A worker thread reading [`Link::requests`] (native shells).
     #[cfg(not(target_arch = "wasm32"))]
-    Thread(JoinHandle<()>),
+    Thread,
     /// A source the shell drives.
     Driven(Box<dyn Driver>),
     /// The source could not start (it said why through its link).
@@ -381,21 +385,20 @@ pub type StartSource = Box<dyn Fn(Origin, Link) -> Running>;
 /// becomes an error in the window instead of taking it down.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn spawn(link: Link, run: impl FnOnce(&Link) + Send + 'static) -> Running {
-    let spawned = std::thread::Builder::new()
-        .name("bicraft-source".into())
-        .spawn(move || {
-            let updates = link.updates.clone();
-            let notify = Arc::clone(&link.notify);
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&link)));
-            if r.is_err() {
-                let _ = updates.send(Update::Error("internal error: a fault of BIcraft stopped the reading of this document; save it, close it and open \
+    let thread = std::thread::Builder::new().name("bicraft-source".into());
+    let spawned = bicraft_env::threads::let_go(thread, move || {
+        let updates = link.updates.clone();
+        let notify = Arc::clone(&link.notify);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&link)));
+        if r.is_err() {
+            let _ = updates.send(Update::Error("internal error: a fault of BIcraft stopped the reading of this document; save it, close it and open \
                      it again"
                         .into()));
-                notify();
-            }
-        });
+            notify();
+        }
+    });
     match spawned {
-        Ok(h) => Running::Thread(h),
+        Ok(()) => Running::Thread,
         Err(_) => Running::Failed,
     }
 }
@@ -404,6 +407,7 @@ pub fn spawn(link: Link, run: impl FnOnce(&Link) + Send + 'static) -> Running {
 pub struct Worker {
     tx: Sender<Request>,
     cancel: Arc<AtomicBool>,
+    asked: Arc<AtomicBool>,
     calls: CallFlags,
     rx: Receiver<Update>,
     running: Running,
@@ -417,11 +421,13 @@ impl Worker {
         let (tx, requests) = channel();
         let (updates, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicBool::new(false));
         let calls = CallFlags::default();
         let link = Link {
             requests,
             requests_tx: tx.clone(),
             cancel: Arc::clone(&cancel),
+            asked: Arc::clone(&asked),
             calls: calls.clone(),
             updates,
             notify,
@@ -430,6 +436,7 @@ impl Worker {
         Worker {
             tx,
             cancel,
+            asked,
             calls,
             rx,
             running,
@@ -445,6 +452,7 @@ impl Worker {
     }
 
     pub fn send(&self, r: Request) {
+        let waits = !matches!(r, Request::Shown(_));
         if let Request::Command { id, tag, .. } = &r {
             if id == CANCEL {
                 self.cancel.store(true, Ordering::SeqCst);
@@ -457,6 +465,10 @@ impl Worker {
             Running::Driven(d) => d.request(r),
             _ => {
                 let _ = self.tx.send(r);
+                // (after the request: whoever sees the flag finds it)
+                if waits {
+                    self.asked.store(true, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -487,6 +499,7 @@ impl Drop for Worker {
         }
         // a worker thread stuck in a long evaluation or a network call ends on its own (detached)
         let _ = self.tx.send(Request::Stop);
+        self.asked.store(true, Ordering::SeqCst);
     }
 }
 #[cfg(test)]

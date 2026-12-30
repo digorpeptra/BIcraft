@@ -13,6 +13,9 @@ use super::{
     Backing, Codes, ColData, Derived, Miss, VertipaqStore, first_seen_ids, parse_segment, read_backing,
 };
 
+/// Bytes a different id takes, about: in the list of those met, which doubles as it grows, then its code.
+const MET: usize = 12;
+
 /// One segment's place in the backup: its `.idfmeta` entry, its primary block and its
 /// sub-segment (hybrid RLE).
 type SegPlace = (bicraft_vertipaq::SegmentMeta, Range<usize>, Option<Range<usize>>);
@@ -170,6 +173,12 @@ impl VertipaqStore {
             most.min(super::MAX_DATA_ID),
             usize::try_from(rows_total).unwrap_or(usize::MAX),
         );
+        // (the ids met, then their codes: counted while they are made, so that others leave them room; refused, the column is
+        // read all the same, for this is what is done where there is little)
+        let ids = usize::try_from(rows_total)
+            .unwrap_or(usize::MAX)
+            .min(most as usize);
+        let _passing = bicraft_mem::passing(ids.saturating_mul(MET), !bicraft_scan::pool::is_inside());
         let mut fresh = Vec::new();
         let mut i = 0usize;
         while i < n {
@@ -193,7 +202,7 @@ impl VertipaqStore {
                     .collect::<Result<Vec<_>, Miss>>()?
             };
             let mut segs = read;
-            let Some(ids) = first_seen_ids(&mut segs)? else {
+            let Some((ids, _)) = first_seen_ids(&mut segs)? else {
                 return Err(Miss::Error(format!(
                     "column '{table}'[{column}] cannot be read segment by segment (data ids outside its \
                      segments' statistics)"
@@ -214,7 +223,10 @@ impl VertipaqStore {
             i = j;
         }
         drop(seen);
-        let (values, lut, blank, affine) = self.codes(loc, distinct)?;
+        let (values, lut, blank, affine) = self.codes(loc, super::Met::Each(distinct, None))?;
+        let super::CodeTable::Made(lut) = lut else {
+            return Err(Miss::Error("a column's codes were not found".into()));
+        };
         let packed = Packed::new_lazy(placeholders, lut, stats, lazy)
             .ok_or_else(|| Miss::Error("a column reader failed".into()))?;
         Ok(ColData {

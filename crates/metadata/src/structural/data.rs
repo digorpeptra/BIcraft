@@ -5,8 +5,9 @@
 //! Field names follow the `metadata.sqlitedb` columns they end up in (see
 //! `docs/formats/metadata-sqlitedb.md`, "Structural writing").
 
-/// The bytes of a storage file, held once from their encoding to the backup they are written in.
-pub type FileBytes = std::sync::Arc<Vec<u8>>;
+/// The bytes of a storage file, held once from their encoding to the backup they are written in, in memory
+/// or set aside on the disk.
+pub use bicraft_env::aside::FileBytes;
 
 /// A file the structural writer wants stored in the ABF backup.
 #[derive(Debug, Clone, PartialEq, Eq)]

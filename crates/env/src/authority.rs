@@ -34,7 +34,7 @@ use ureq::config::Config;
 use ureq::unversioned::resolver::Resolver;
 use ureq::unversioned::transport::{Connector, NextTimeout, Transport};
 
-pub use route::Names;
+pub use route::{Lookup, Names};
 
 /// The variable that names the PEM file of the organization's authorities.
 pub const CA_FILE: &str = "BICRAFT_CA_FILE";
@@ -299,11 +299,7 @@ pub fn http_agent(config: Config) -> ureq::Agent {
 /// [`http_agent`] that never goes through a proxy: the cluster a controller runs in.
 pub fn direct_agent(config: Config) -> ureq::Agent {
     let route = route::Route::of(&config, true);
-    ureq::Agent::with_parts(
-        config,
-        route,
-        ureq::unversioned::resolver::DefaultResolver::default(),
-    )
+    ureq::Agent::with_parts(config, route, Lookup::default())
 }
 
 /// [`http_agent`] whose names `resolver` resolves and whose connections go through `last`. The resolver

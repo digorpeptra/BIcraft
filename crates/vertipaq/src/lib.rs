@@ -30,6 +30,11 @@
     clippy::unreachable
 )]
 
+#[cfg(test)]
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+
+mod asread;
 pub mod bitpack;
 mod coded;
 mod codes;
@@ -37,17 +42,26 @@ mod column;
 pub mod compression;
 mod cursor;
 pub mod dictionary;
+mod distinct;
 pub mod encode;
+mod firsts;
 mod growing;
 pub mod hidx;
 pub mod huffman;
 pub mod idf;
 pub mod idfmeta;
+mod joined;
+mod later;
+mod numpool;
+mod rowids;
+mod some;
 mod stored;
 pub mod system;
+mod textpool;
 mod texts;
 
-pub use coded::{CellRef, CodedBlock, CodedColumn, MAX_CODED_DISTINCT, Numbers};
+pub use asread::{AsRead, TextsRead};
+pub use coded::{CellRef, CodedBlock, CodedColumn, MAX_CODED_DISTINCT, Numbers, Parts, text_marks, text_tag};
 pub use codes::Codes;
 pub use column::{
     CellValue, ColumnEncoding, EncodingKind, LogicalType, StorageType, convert, decode_column,
@@ -58,17 +72,28 @@ pub use dictionary::{Dictionary, DictionaryValues, parse_dictionary};
 pub use encode::{
     ColumnStats, EncodeOptions, EncodedColumn, EncodingRequest, Runner, SegmentStatsOut, StringCompression,
     ValueParams, encode_coded, encode_coded_on, encode_column, encode_row_number, encode_row_number_from,
+    encode_texts_on,
 };
-pub use growing::{GrowingColumn, Rows};
+pub use growing::{ByChunks, GrowingColumn, Rows};
 pub use hidx::{HashIndex, parse_hash_index};
+pub use huffman::FEW as FEW_CHARACTERS;
 pub use idf::{FIRST_DATA_ID, NULL_DATA_ID, decode_data_ids, split_idf};
 pub use idfmeta::{ColumnMeta, SegmentMeta, parse_idfmeta};
-pub use stored::{DICTIONARY_HEAD_BYTES, DictionaryHead, IdDecoder, StoredDictionary, dictionary_head};
-pub use system::{
-    AttributeHierarchy, Collation, RelationshipIndex, SystemTableData, SystemTableError, UserHierarchy,
-    build_attribute_hierarchy, build_relationship_index, build_user_hierarchy,
+pub use joined::JoinedColumn;
+pub use later::KeptRows;
+pub use numpool::{NumberKind, NumberPool};
+pub use rowids::{row_ids, wanted as wanted_of_rows};
+pub use some::{NumberPlaces, ReadSome, some_values};
+pub use stored::{
+    Beginnings, DICTIONARY_HEAD_BYTES, DictionaryHead, IdDecoder, StoredDictionary, dictionary_head,
+    dictionary_holds,
 };
-pub use texts::{TextRows, text_tag};
+pub use system::{
+    AttributeHierarchy, Collation, FromKeys, RelationshipIndex, SystemTableData, SystemTableError, ToRows,
+    UserHierarchy, build_attribute_hierarchy, build_index_of, build_relationship_index, build_user_hierarchy,
+};
+pub use textpool::TextPool;
+pub use texts::TextRows;
 
 /// Default cap on the rows of one decoded column: 2^24, sixteen Power BI Desktop segments
 /// (2^20 rows each) or two Analysis Services ones (2^23). Callers that know the table's row

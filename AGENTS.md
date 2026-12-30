@@ -324,6 +324,9 @@ run nightly (`cargo xtask heavy`, [docs/ci.md](docs/ci.md)).
 `cargo xtask plan-check` (planning docs: gaps rows and entries, links, ROADMAP counters, the progress
 log) runs at each merge and in its own CI job, apart from the code gate.
 
+- **Engine speed.** Any change that affects the engine's speed follows `oracles/open-bench/METHOD.md` (kept by the
+  maintainers, not in the public repository): right answers first, a gain shown on at least three unlike data sets, no
+  code written for a bench's data. Without that file, say in the PR which data sets you measured, before and after.
 - `cargo test -p <crate> [<test>]`: one crate or one test.
 - `cargo xtask deny`: `cargo deny check` over `deny.toml` (licences, sources, advisories); skipped
   with a note when cargo-deny is not installed, run by CI on every push.
@@ -408,6 +411,10 @@ log) runs at each merge and in its own CI job, apart from the code gate.
   browser, use `bicraft-cli view FILE --ui egui --control` and `bicraft-cli ui --view …`.
 - **The UI is thin.** Panels read the engine's snapshot and act through commands, never on the
   files directly. Colours, sizes and fonts come from the theme tokens, never literals.
+- **A visual asks for its totals, it does not compute them.** A value of a wider group (a total, a line without
+  the legend, the centre of a donut) is asked of the engine: adding up or averaging the rows of a visual is wrong
+  for a distinct count, an average or a ratio. The only exceptions are those where Desktop adds up too, each
+  with that reason beside it in the code.
 - **Accessible.** Text contrast at least 4.5:1 in light and dark, never colour alone (an icon and
   a word too), every control labelled for the accessibility tree the UI tests read.
 - **Strings** go through the UI catalogue (EN, FR). BIcraft's own strings are translated from

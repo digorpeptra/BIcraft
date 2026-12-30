@@ -1,0 +1,52 @@
+name: again
+on:
+  push:
+    branches: ["ci/again*"]
+permissions:
+  contents: read
+  actions: read
+env:
+  RUST_BACKTRACE: "1"
+jobs:
+  again:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The program built before
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 52662959623 -R digorpeptra/BIcraft -n engine-tests -D kept && ls -la kept
+      - name: Beside its neighbours, a dump of each end
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path kept/engine_tests.exe).Path; $kept = (Resolve-Path kept).Path
+          $w = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
+          Set-ItemProperty $w Disabled 0 -Type DWord; Set-ItemProperty $w DontShowUI 1 -Type DWord
+          New-Item "$w\LocalDumps" -Force | Out-Null; $d = (New-Item dumps -ItemType Directory -Force).FullName
+          Set-ItemProperty "$w\LocalDumps" DumpFolder $d -Type ExpandString
+          Set-ItemProperty "$w\LocalDumps" DumpType 2 -Type DWord; Set-ItemProperty "$w\LocalDumps" DumpCount 4 -Type DWord
+          Set-Service WerSvc -StartupType Manual -ErrorAction Continue; Start-Service WerSvc -ErrorAction Continue
+          Add-Type -Namespace K -Name E -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint m); [DllImport("kernel32.dll")] public static extern uint GetErrorMode();'
+          "error mode was $([K.E]::GetErrorMode())"; [void][K.E]::SetErrorMode(0); "is $([K.E]::GetErrorMode())"
+          Push-Location crates/engine
+          $h = 'preview::general::batch::hostile_tests::an_item_within_itself_ends_in_words'
+          $all = (& $exe --list 2>$null) -match '^preview::general::batch::(hostile|functions|fold|iterated|hidden_members)_tests::.*: test$' -replace ': test$', ''
+          $mix = foreach ($t in $all) { $t; $h }
+          $r = 1..900 | ForEach-Object -ThrottleLimit 5 -Parallel {
+            $ts = $using:mix; $t = $ts[$_ % $ts.Count]
+            $o = & $using:exe --exact $t --nocapture 2>&1 | Out-String
+            [pscustomobject]@{ n = $_; mine = $t -eq $using:h; code = $LASTEXITCODE; o = $o }
+          }
+          Pop-Location
+          $r | Group-Object mine, code | ForEach-Object { "this test, code: $($_.Name): $($_.Count) runs" }
+          Get-ChildItem dumps | Format-Table Name, Length
+          Set-Content cmds.txt '.lines -e', '.echo ==DUMP==', '.exr -1', '.ecxr', 'r', '!teb', '!address @rsp', '!address @rip', 'kn 90', '.echo ==ALL==', '~*kn 25', '.echo ==END==', 'q'
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          Get-ChildItem dumps -Filter *.dmp | Select-Object -First 4 | ForEach-Object {
+            "######## $($_.Name)"; & $cdb -y "$kept;srv*sym*https://msdl.microsoft.com/download/symbols" -z $_.FullName -cf cmds.txt 2>&1 | Out-String
+          }
+          exit 0

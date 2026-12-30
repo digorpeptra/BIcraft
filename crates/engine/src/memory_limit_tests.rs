@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::memory_budget_tests::{QUERIES, answers, build, files_in, memory, run, with_spill_dir};
+use super::memory_budget_tests::{AMOUNTS, QUERIES, answers, build, files_in, memory, run, with_spill_dir};
 use crate::Session;
 use crate::tempdir::TempDir;
 
@@ -28,7 +28,7 @@ fn open_in(path: &Path, p: &'static bicraft_mem::Pool) -> Session {
     s
 }
 
-/// What the unlimited session reads: its answers and its largest column's bytes.
+/// What the unlimited session reads: its answers, the bytes of its largest column ([`AMOUNTS`] with them) and those of all.
 fn reference(path: &Path) -> (Vec<Value>, u64, u64) {
     let mut free = Session::new();
     free.preview.lock().memory.pool = Some(pool(None));
@@ -37,7 +37,7 @@ fn reference(path: &Path) -> (Vec<Value>, u64, u64) {
     let m = memory(&mut free, json!({}));
     (
         r,
-        m["largest_column_bytes"].as_u64().unwrap(),
+        m["largest_column_bytes"].as_u64().unwrap() + AMOUNTS,
         m["column_bytes"].as_u64().unwrap(),
     )
 }
@@ -178,8 +178,9 @@ fn two_sessions_share_one_limit() {
     let path = dir.join("limit.pbix");
     build(&path);
     let (reference, _, total) = reference(&path);
-    // what both sessions keep, and as much again for one of them
-    let limit = usize::try_from(total * 3).unwrap();
+    // what both sessions keep, and as much again for one of them, with the numbers of each amount that a free
+    // session does not make
+    let limit = usize::try_from((total + AMOUNTS) * 3).unwrap();
     let p = pool(Some(limit));
     let spill = TempDir::new("limit-two-spill");
     let spill_path = spill.path().to_path_buf();
@@ -231,13 +232,13 @@ fn one_session_frees_what_it_keeps_for_another() {
     let held = memory(&mut a, json!({}))["columns"].as_u64().unwrap();
     assert!(held > 1);
     // then a limit just over what A keeps, half of which is what one query may take (the columns no
-    // longer keep their codes unpacked: that half, too, shrank with them): B's columns need A's
-    // to go
+    // longer keep their codes unpacked, nor a sum's its numbers one by one: that half, too, shrank with
+    // them): B's columns need A's to go
     p.set_limit(Some(usize::MAX / 2));
     memory(&mut a, json!({}));
     let kept = p.stats().used;
     assert!(kept as u64 >= total, "{:?}", p.stats());
-    let limit = kept + kept / 5;
+    let limit = kept + kept / 3;
     p.set_limit(Some(limit));
     let mut b = open_in(&path, p);
     assert_eq!(answers(&mut b), reference);
@@ -308,6 +309,57 @@ fn a_column_refused_whole_under_the_limit_is_read_segment_by_segment() {
         assert_eq!(p.stats().used, 0);
     });
     assert_eq!(files_in(spill.path()), 0);
+}
+
+/// A question refused because others held the memory is answered once it is served first: it waits for what they hold,
+/// where they had only its share left to it (G961). Its columns are not read yet: once they are, it lets go of its own and
+/// may do with that.
+#[test]
+fn a_question_refused_among_others_is_answered_in_its_turn() {
+    let dir = TempDir::new("limit-first");
+    let path = dir.join("limit.pbix");
+    build(&path);
+    let (_, _, total) = reference(&path);
+    let limit = usize::try_from(total * 4).unwrap();
+    let p = pool(Some(limit));
+    let mut turns = 0;
+    for q in QUERIES {
+        let mut s = open_in(&path, p);
+        let (alone, left) = super::general::batch::by_plan(|| evaluate(&mut s, q));
+        assert_eq!(left, None, "{q}");
+        drop(s);
+        let mut s = open_in(&path, p);
+        let (tell, told) = std::sync::mpsc::channel();
+        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answered = Arc::clone(&over);
+        let other = std::thread::spawn(move || {
+            let ticket = p.enter_query();
+            let mut held = p.empty(bicraft_mem::Class::Query);
+            // (all of it: what the session lets go of for a question of a few kilobytes leaves it no room)
+            held.set(limit);
+            tell.send(()).unwrap();
+            // (it ends once the question has given up its first try, has the first place and lacks room there too, or had enough: a
+            // column that did not wait would be refused for good, G1154)
+            while !p.first_lacks_room() && !answered.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            let waited = p.first_lacks_room();
+            // (nor is it back at once: a column that asked for it once more only would be refused)
+            if waited {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            drop((held, ticket));
+            waited
+        });
+        told.recv().unwrap();
+        let (among, _) = super::general::batch::by_plan(|| evaluate(&mut s, q));
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+        turns += usize::from(other.join().unwrap());
+        assert_eq!(among, alone, "{q}");
+    }
+    assert_eq!(turns, QUERIES.len(), "a question was not refused among others");
+    assert_eq!(p.stats().class(bicraft_mem::Class::Query), 0);
+    assert_eq!(p.stats().active_queries, 0);
 }
 
 #[test]

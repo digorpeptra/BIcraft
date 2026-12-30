@@ -32,10 +32,11 @@ use super::viscalc::is_stand_in;
 use super::{Out, out_num};
 use crate::refs::{field_text, resolve_field};
 
-/// Most rules evaluated per visual.
-const MAX_RULES: usize = 50;
+/// Most rules evaluated per visual, more than `visual.set` writes ([`crate::visual_conditional`]): a table of
+/// twenty columns may have sixty.
+const MAX_RULES: usize = 500;
 /// Most cases per rule.
-const MAX_CASES: usize = 50;
+const MAX_CASES: usize = 500;
 
 /// What a rule styles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

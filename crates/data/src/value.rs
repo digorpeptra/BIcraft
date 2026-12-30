@@ -175,6 +175,7 @@ pub(crate) fn time_ms(h: i64, mi: i64, s: i64, ms: i64) -> Result<i64, String> {
 /// OLE day number + milliseconds of day → the `CellValue::DateTime` payload.
 /// The representation is continuous (`-1.25` is 1899-12-28 18:00), not the
 /// sign-split legacy OLE form.
+#[inline]
 pub(crate) fn ole_value(days: i64, ms: i64) -> f64 {
     days as f64 + ms as f64 / MS_PER_DAY as f64
 }

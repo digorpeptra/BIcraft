@@ -1422,3 +1422,52 @@ fn single_selects_first_item_is_drawn_selected() {
         "the first item is not drawn selected: {not_drawn:?}"
     );
 }
+
+/// G646: an identifier past 2^53 that the HTML page gives as its digits, since a number of the page is
+/// the nearest double, selects its own row and not the one that shares that double.
+#[test]
+fn a_long_identifier_given_as_its_digits_selects_its_row() {
+    let mut s = Session::new();
+    let ids = r#"#table(type table [Id = Int64.Type, Amount = Int64.Type], {{9007199254740992, 1}, {9007199254740993, 20}, {9007199254740994, 300}})"#;
+    for (id, p) in [
+        ("model.new", json!({"name": "Ids"})),
+        (
+            "table.add",
+            json!({"name": "T", "partition": {"source_type": "m", "expression": ids}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "T", "name": "Id", "data_type": "int64", "summarize_by": "none"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "T", "name": "Amount", "data_type": "int64"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "T", "name": "Total", "expression": "SUM(T[Amount])"}),
+        ),
+        ("report.new", json!({})),
+        ("page.add", json!({"display_name": "Main"})),
+    ] {
+        run(&mut s, id, p);
+    }
+    let main = page_name(&s, "Main");
+    let table = add_visual(
+        &mut s,
+        "Main",
+        "tableEx",
+        json!([{"role": "Values", "field": "T[Id]"}, {"role": "Values", "field": "[Total]"}]),
+    );
+    let card = add_visual(
+        &mut s,
+        "Main",
+        "card",
+        json!([{"role": "Values", "field": "[Total]"}]),
+    );
+    act(
+        &mut s,
+        json!({"action": "select", "page": main, "visual": table, "point": [{"c": 0, "v": "9007199254740993"}]}),
+    );
+    assert_eq!(rows(&s, &card), vec![json!([20])]);
+}

@@ -3,7 +3,7 @@
 
 use super::steps::{self, insert_step};
 use super::transform::{FilterOp, Literal, Transform};
-use super::transform_more::{Argument, Arithmetic, COLUMN_OPS, ColumnOp, More, OpArgs, Rule};
+use super::transform_more::{Argument, Arithmetic, COLUMN_OPS, ColumnOp, More, OpArgs, Rule, Transition};
 use super::*;
 use CellValue::{Int, Null, Real, Text};
 
@@ -752,6 +752,99 @@ fn counting_listing_and_splitting_by_length() {
         v,
         serde_json::json!({"kind": "split_length", "column": "Code", "length": 2, "parts": 3})
     );
+}
+
+#[test]
+fn splitting_by_positions_and_where_characters_change_kind() {
+    let read_back = |x: &More, expected: serde_json::Value| {
+        let m = Transform::More(x.clone()).m("Source").unwrap();
+        let (_, v) = super::transform_parse::settings(&m, &lim()).unwrap_or_else(|| panic!("{m}"));
+        assert_eq!(v, expected);
+    };
+    // the example of Microsoft Learn's page: a name, a day, the units
+    let q = "let Source = #table({\"C\"}, {{\"AA123420240131500\"}, {\"AA12\"}, {\"\"}, {null}}) in Source";
+    let split = More::SplitPositions {
+        column: "C".into(),
+        positions: vec![0, 6, 14],
+    };
+    let t = apply(q, split.clone());
+    assert_eq!(names(&t), ["C.1", "C.2", "C.3"]);
+    assert_eq!(col(&t, "C.1"), [s("AA1234"), s("AA12"), s(""), Null]);
+    assert_eq!(col(&t, "C.2").first(), Some(&s("20240131")));
+    assert_eq!(col(&t, "C.3").first(), Some(&s("500")));
+    read_back(
+        &split,
+        serde_json::json!({"kind": "split_positions", "column": "C", "positions": [0, 6, 14]}),
+    );
+
+    let q = "let Source = #table({\"C\"}, {{\"redGreen12Blue\"}, {\"ABc34\"}, {\"x\"}, {null}}) in Source";
+    let cut = |transition, parts, first: [&str; 3]| {
+        let x = More::SplitTransition {
+            column: "C".into(),
+            transition,
+            parts,
+        };
+        let t = apply(q, x.clone());
+        let row = |i: usize| -> Vec<CellValue> {
+            (1..=parts)
+                .map(|p| col(&t, &format!("C.{p}")).get(i).cloned().expect("a row"))
+                .collect()
+        };
+        let given = |cells: Vec<CellValue>| -> String {
+            let texts = cells.into_iter().map(|c| match c {
+                Text(t) => t,
+                Null => "-".into(),
+                other => panic!("{other:?}"),
+            });
+            texts.collect::<Vec<_>>().join("|")
+        };
+        assert_eq!(
+            [given(row(0)), given(row(1)), given(row(2))],
+            first,
+            "{transition:?}"
+        );
+        assert!(row(3).iter().all(|c| *c == Null));
+        read_back(
+            &x,
+            serde_json::json!({"kind": "split_transition", "column": "C",
+                "transition": transition.name(), "parts": parts}),
+        );
+    };
+    cut(Transition::LowerToUpper, 2, ["red|Green12Blue", "ABc34|-", "x|-"]);
+    cut(
+        Transition::UpperToLower,
+        3,
+        ["redG|reen12B|lue", "AB|c34|-", "x|-|-"],
+    );
+    cut(
+        Transition::DigitToNonDigit,
+        2,
+        ["redGreen12|Blue", "ABc34|-", "x|-"],
+    );
+    cut(
+        Transition::NonDigitToDigit,
+        2,
+        ["redGreen|12Blue", "ABc|34", "x|-"],
+    );
+}
+
+/// The function that says what is no digit is asked once for each character, not for each row.
+#[test]
+fn a_split_where_digits_end_asks_its_function_once_for_each_character() {
+    let q = "let Source = Table.FromColumns({List.Transform(List.Numbers(1, 5000), each \"abcdef\" & Text.From(_) & \"ghijkl\")}, {\"C\"}) in Source";
+    let m = add(
+        q,
+        More::SplitTransition {
+            column: "C".into(),
+            transition: Transition::NonDigitToDigit,
+            parts: 2,
+        },
+    );
+    let mut opts = SourceOptions::default();
+    // less than three steps for each character of the column
+    opts.limits.max_steps = 5_000 * 16 * 3;
+    let t = load_m_with(&m, &opts).unwrap();
+    assert_eq!(col(&t, "C.2").last(), Some(&s("5000ghijkl")));
 }
 
 #[test]

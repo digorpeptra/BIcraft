@@ -229,16 +229,18 @@ impl Client {
             let (_answered, answered) = channel::<()>();
             let watched = own.clone();
             // without a thread (none left), the command still runs; it cannot be stopped
-            let _ = std::thread::Builder::new()
-                .name("bicraft-cancel".into())
-                .spawn_scoped(scope, move || {
+            let _ = bicraft_env::threads::let_go_in(
+                scope,
+                std::thread::Builder::new().name("bicraft-cancel".into()),
+                move || {
                     while let Err(RecvTimeoutError::Timeout) = answered.recv_timeout(CANCEL_POLL) {
                         if stop.load(Ordering::SeqCst) {
                             watched.close();
                             return;
                         }
                     }
-                });
+                },
+            );
             self.command_on(&own.agent, id, params)
         });
         match result {
@@ -634,9 +636,10 @@ pub fn run(server: &Server, link: &Link) {
         );
         let auth = client.auth.clone();
         let updates = link.updates();
-        let _ = std::thread::Builder::new()
-            .name("bicraft-feed".into())
-            .spawn(move || feed(events, auth, tx, updates, &heard));
+        let _ = bicraft_env::threads::let_go(
+            std::thread::Builder::new().name("bicraft-feed".into()),
+            move || feed(events, auth, tx, updates, &heard),
+        );
     }
     loop {
         feeding.0.hang_up_after(SILENT);
