@@ -37,6 +37,7 @@
 mod codec;
 mod column;
 mod encoding;
+mod few;
 mod inflate;
 mod meta;
 pub mod metadata;
@@ -61,6 +62,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use encoding::{Phys, PhysType};
+pub use few::{Few, Of, Over, Wholes};
 use meta::FileMeta;
 pub use typed::{ColumnValues, GAP, Marks, TextPart, TextValues, Texts, Validity, plain_at};
 
@@ -435,6 +437,8 @@ pub struct Reader<S> {
     chunks: Pages,
     pages: Pages,
     marked: Option<(Marks, bool)>,
+    /// By column read, what is asked of its numbers.
+    few: Vec<Option<Few>>,
 }
 
 /// A column of a row group, read and ready to be decoded ([`Reader::open_column`]).
@@ -575,6 +579,7 @@ impl<S: Source> Reader<S> {
             chunks: Pages::default(),
             pages: Pages::default(),
             marked: None,
+            few: Vec::new(),
         })
     }
 
@@ -602,6 +607,7 @@ impl<S: Source> Reader<S> {
             .collect();
         self.leaves = leaves;
         self.left.clear();
+        self.few.clear();
     }
 
     /// [`Reader::read_piece`] may give the texts of plain pages as they are in them
@@ -609,6 +615,12 @@ impl<S: Source> Reader<S> {
     /// of its own, so that what it holds is not copied.
     pub fn mark_texts(&mut self, marked: Marks, several: bool) {
         self.marked = Some((marked, several));
+    }
+
+    /// [`Reader::read_piece`] may give the numbers of the columns it says so of, by their places in [`Reader::columns`], in few bytes
+    /// ([`ColumnValues::Few`]).
+    pub fn keep_few(&mut self, few: Vec<Option<Few>>) {
+        self.few = few;
     }
 
     /// The names of the columns [`Reader::open_some`] leaves unread, in schema order.
@@ -869,9 +881,10 @@ impl<S: Source> Reader<S> {
         let leaf = self.leaves.get(chunk.column);
         let leaf = leaf.ok_or_else(|| malformed("no such column"))?;
         let with = (&self.caps, (&self.chunks, &self.pages));
+        let few = self.few.get(chunk.column).copied().flatten();
         let values = chunk
             .pieces
-            .read(src, leaf, rows, with, budget, (coded, self.marked));
+            .read(src, leaf, rows, with, budget, (coded, self.marked, few));
         values.map_err(|e| column::name_error(e, &leaf.name))
     }
 

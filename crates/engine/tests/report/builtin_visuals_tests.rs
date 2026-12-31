@@ -698,3 +698,49 @@ fn the_spec_visual_takes_the_data_label_text_size_from_the_format_pane() {
         );
     }
 }
+
+/// Power BI draws a visual with the package its report holds: one saved before the plainer look
+/// (2.0.0.0) keeps the look it had, for each of the three families, until the package is replaced;
+/// one that holds this build has the new look (docs/formats/visual-look.md).
+#[test]
+fn a_report_that_holds_an_earlier_version_keeps_its_look() {
+    for (name, fields) in [
+        (
+            "bicraftSpec",
+            json!([{"role": "category", "field": "T[K]"}, {"role": "values", "field": "[Total]"}]),
+        ),
+        (
+            "bicraftBullet",
+            json!([{"role": "category", "field": "T[K]"}, {"role": "value", "field": "[Total]"}]),
+        ),
+        ("bicraftGaugeKpi", json!([{"role": "value", "field": "[Total]"}])),
+    ] {
+        let mut s = session();
+        let guid = add(&mut s, name, fields)["visual_type"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let p = page(&s);
+        let flag = |s: &Session| s.snapshot()["report"]["pages"][0]["visuals"][0]["earlier_look"].clone();
+        let picture = |s: &mut Session| {
+            run(s, "report.render", json!({"page": p}))["pages"][0]["image"]["base64"].clone()
+        };
+        assert_eq!(flag(&s), Value::Null, "{name}");
+        let now = picture(&mut s);
+        assert!(now.is_string(), "{name}");
+        let path = format!("CustomVisuals/{guid}/resources/{guid}.pbiviz.json");
+        let res = s.report.as_mut().unwrap().resources.iter_mut();
+        let res = res.into_iter().find(|x| x.path == path).unwrap();
+        let mut doc: Value = serde_json::from_slice(&res.bytes).unwrap();
+        doc["visual"]["version"] = json!("1.20.0.0");
+        res.bytes = doc.to_string().into_bytes();
+        assert_eq!(flag(&s), json!(true), "{name}");
+        let earlier = picture(&mut s);
+        assert_ne!(now, earlier, "{name}: drawn as the earlier version draws");
+        // another visual of the kind brings this build, and its look
+        let second = add(&mut s, name, json!([]))["visual"].clone();
+        assert_eq!(flag(&s), Value::Null, "{name}");
+        run(&mut s, "visual.remove", json!({"page": p, "visual": second}));
+        assert_eq!(picture(&mut s), now, "{name}");
+    }
+}

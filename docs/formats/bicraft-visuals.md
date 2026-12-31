@@ -52,7 +52,8 @@ bundle moved to the runtime, for the chart pack's fx (G151); nothing they draw c
 On 2026-12-23 the dumbbell is 1.10.0.0: a legend too long for its row scrolls and says how many entries
 are out of view (G315); the histogram and box plot 1.9.0.0 and the bullet chart 1.10.0.0 change only the
 shared code they bundle.
-The bullet chart is version 1.3.5.0, the histogram and box plot 1.3.6.0, the dumbbell 1.3.8.0
+Since 2026-12-30 the four are 2.0.0.0: plain by default, a drawing of its own for Bold ([visual-look.md](visual-look.md), G1212).
+The bullet chart was version 1.3.5.0, the histogram and box plot 1.3.6.0, the dumbbell 1.3.8.0
 (2026-12-02: every number in French marks, below; the histogram and box plot's 1.3.5.0, 2026-12-02: the
 histogram's density bars and curve, the box plot's notches and violins, G110; raised with every change of its TypeScript or of what it
 bundles; 1.3.1.0 and 1.3.3.0 changed only the package icon, G111; 1.3.4.0, 2026-11-25, bundles the runtime's text settings and the
@@ -60,7 +61,7 @@ Spec layout's series and numbers, G119, and changes nothing these visuals draw; 
 inside the visual, "Dumbbell and slope chart"; 1.3.3.0 and the dumbbell's 1.3.6.0 only the runtime they bundle, whose number
 formatting reads commas right after the last decimal placeholder as scaling commas, 2026-11-27; 1.3.4.0 and the dumbbell's 1.3.7.0, 2026-12-02, take the Format pane's text cards, G119,
 [bicraft-visuals-format-gaps.md](bicraft-visuals-format-gaps.md) "Added on 2026-12-02"). Since 1.1.0.0 they draw with BIcraft's look ([visual-look.md](visual-look.md)): the
-format object `style` also holds `preset`, `palette`, `rounded`, `gradient`, `shadow`, `card` (since 1.2.0.0), `pills` (since 1.2.0.0) and
+format object `style` also holds `focus` (since 2.0.0.0), `preset`, `palette`, `rounded`, `gradient`, `shadow`, `card` (since 1.2.0.0), `pills` (since 1.2.0.0) and
 `animation` (the Style card), and the colours follow the report theme; the Minimal preset draws
 what 1.0.3.0 drew. Since 1.2.0.0 (the look's second pass): the card and value chips, larger
 tick, name and value text, dark-background tokens, histogram and bullet labels on the look's
@@ -109,6 +110,10 @@ checked: an unknown option or a value out of range is refused):
 | | `box.horizontal` | bool: the boxes as rows | false |
 | | `box.notch` | bool: notched boxes | false |
 | | `box.violin` | bool: a violin behind each box | false |
+| | `box.shape` | `boxes`, `ranges`, `values` ("Ranges and each value" below) | `boxes` |
+| | `box.center` | `median`, `mean`: what the dot of a range or the stroke of a shape marks | `median` |
+| | `box.key` | bool: a key says what the marks of these two shapes stand for | true |
+| | `colors.low`, `colors.middle`, `colors.high` | colours of the ranges' scale | from the boxes' colour |
 | | `colors.fill` | colour | `#1F6F8B` |
 | `dumbbell` | `style.slope` | bool: a slope chart instead of dumbbells | false |
 | | `colors.start`, `colors.end`, `colors.line` | colour | `#1F6F8B`, `#E07A1F`, `#A6A6A6` |
@@ -129,6 +134,7 @@ as before:
 | `colors.grid` | colour | the look's | all four (new on the bullet) |
 | `plotArea.color`, `plotArea.transparency` | colour, 0–100 % | none, 0 | all four (not the slope chart) |
 | `outline.show`, `outline.color`, `outline.width` | bool, colour, 0.5–10 px: the bars' border, the points' on the dumbbell and slope chart (since 1.13.0.0) | false, the look's label ink, 1 | histogram, bullet, dumbbell |
+| `legend.align` | `start`, `center`, `end`: along its side (since 2.0.0.0) | `start` | dumbbell (not the slope chart) |
 | `legend.position` | `Top`, `Bottom`, `Left`, `Right` (the sides since 1.11.0.0) | `Top` | dumbbell (not the slope chart) |
 | `legend.showTitle`, `legend.titleText` | bool, text of at most 200 characters (since 1.11.0.0) | false, none | dumbbell (not the slope chart) |
 
@@ -218,6 +224,9 @@ over the bars as a line (2 px, Minimal 1.5 px, the bars' colour mixed with 35 % 
 density when `bins.density` is on, else multiplied by the total weight and the bin width (the
 count a bin of that width would hold); the y scale covers it.
 
+Since 2026-12-30 (G1219) the curve has an edge of the page's colour under it, which parts it from the bars (in high
+contrast too), and on a dark page it is light; the X axis of a wide histogram has up to ten marks rather than five.
+
 ### Bullet chart
 
 One row per category (at most 100, and as many as get 3 px of height; since 1.12.0.0 the others are counted under
@@ -254,6 +263,9 @@ the scale's start up to each threshold, the value as a bar `bar.thickness` of th
 from 0, the target as a tick over `target.length` of the width (a hidden value axis leaves no
 left margin), value labels 7 px above the bar's end (below it for a
 negative value), category names (10 px, cut to the column's width less 4 px) under the axis.
+
+Since 2026-12-30 (G1219) the values of lying bullets stand in one column past the bands, aligned at its end, whatever the
+bars and the targets; upright ones keep theirs at the bars' ends.
 
 ### Colours of the four chart visuals (1.4.0.0, G146)
 
@@ -320,6 +332,41 @@ at opacity 0.16 (Minimal 0.2) with an edge of the box's colour. The box is then 
 the violin's width, and the value scale covers every value. A box of a single value or of
 equal values has no violin.
 
+With a notch the mean's dot stands beside the waist, at its own value, rather than over it (G1219). On a dark
+page the median is lighter than the box, not darker.
+
+### Ranges and each value
+
+These shapes, and every correction of G1219 on this page, are of version 2.0.0.0 of the visuals: BIcraft draws a report that holds an
+earlier version without them, as Power BI does.
+
+Two other shapes of the box plot (G1218, 2026-12-30; `crates/render/src/bvis_spread.rs`, `bvis/box_spread.ts`), off
+unless `box.shape` asks for one. Both draw one lying row per category, scroll and count their categories as the
+boxes do, and give each category the same unit: its tooltip, selection, highlight and place for the keyboard.
+`box.horizontal`, `box.notch`, `box.violin`, `box.mean` and `box.outliers` have no effect on them.
+
+- **`ranges`**: a pale track over the whole scale and on it a bar from the lowest to the highest value, at most
+  8 px thick; a ring at the median or the mean; both ends in figures, in a column at each side of the scale
+  (the Data labels card). The bar is coloured by value over the range of all the categories, in pieces of
+  3.4 px (at most 4,000 pieces a visual): from `colors.low` to `colors.high`, through `colors.middle` when it is
+  set. Unset, they are shades of `colors.fill`: the lightest one that has 3:1 on the page, and one 40 % towards
+  black, or towards white on a dark page. The scale's own numbers and gridlines come only when asked for
+  (`valueAxis.show`, `axis.gridlines`): the figures say the values. The figures give way where the scale would
+  have less than 48 px. A category of one value is a mark as wide as it is high.
+- **`values`**: the density of the values ("Density" below, at 64 points, from 15 % of the range before the
+  lowest value to 15 % after the highest, within the scale), each category's highest point as high as the
+  others'; under it a point per value; a stroke across both at the median or the mean, its value over it.
+  The points are spread down their strip by the golden ratio, so a point's height means nothing. A row takes
+  at least 26 px.
+- **At most 3,000 points** a visual, shared between the categories in view (30 each at least). Past its share a
+  category draws a sample: values taken evenly from the sorted ones, the lowest and the highest among them; the
+  density and the median are those of every value. The line under the drawing says how many have no point.
+  Why 3,000: Chromium 27 ms to make and draw 3,000 circles, 105 ms for 12,000, 306 ms for 30,000 (measured
+  2026-12-30, 4 cores, no graphics card), and in a row 400 px wide some 800 points already cover the strip.
+- **The key** stands over the rows in a visual at least 110 px high.
+- **The histogram has no such shape**: its rows are distinct values with a frequency, so a point per row would
+  show a value met forty times as one. A box plot without a category draws one row for the whole.
+
 ### Density
 
 The density curve and the violins share one estimate, written the same in both drawers: a
@@ -362,6 +409,9 @@ plot beside the category names); where a margin capped at 30% still leaves a lab
 goes on the other side of its dot, and is left out when neither side has room. 1.3.4.0 kept a
 fixed margin, so a wide value at the scale's end ran past the visual's right edge and was cut
 (`2,435,57`), and a wide smaller value at its start ran over the category names.
+
+Since 2026-12-30 (G1219) two dots of a row never touch: they get smaller together, down to a radius of 3.5 px, and where
+even those would touch the end's dot lies, half as wide, on the start's, so that two equal values are both seen.
 
 ## Runtime
 

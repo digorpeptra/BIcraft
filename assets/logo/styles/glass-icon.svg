@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="BIcraft">
+<defs><linearGradient id="slate" x2="1" y2="1"><stop offset="0.000" stop-color="#2b3950"/><stop offset="0.500" stop-color="#10192a"/><stop offset="1.000" stop-color="#293950"/></linearGradient></defs>
+<rect x="0" y="0" width="100" height="100" rx="21" fill="url(#slate)" />
+<rect x="1" y="1" width="98" height="98" rx="20" fill="none" stroke="#8398ac" stroke-width="1"/>
+<defs><linearGradient id="rim" x2="1" y2="1"><stop offset="0.000" stop-color="#ffe6ab"/><stop offset="0.500" stop-color="#bf883c"/><stop offset="1.000" stop-color="#ffe3a3"/></linearGradient></defs>
+<rect x="9" y="9" width="82" height="82" rx="14" fill="#ffffff" fill-opacity=".04" stroke="url(#rim)" stroke-width="2"/>
+<path d="M11 45V23Q11 11 23 11H77Q89 11 89 23V26Q43 30 11 45Z" fill="#fff" opacity=".08"/>
+<defs><linearGradient id="pane0" x2="1" y2="1"><stop offset="0.000" stop-color="#a4fff3"/><stop offset="0.333" stop-color="#39d6c3"/><stop offset="0.667" stop-color="#32caba"/><stop offset="1.000" stop-color="#73f3e3"/></linearGradient></defs>
+<rect x="21" y="52" width="15" height="25" rx="4" fill="url(#pane0)" fill-opacity=".91" stroke="#a4fff3" stroke-width="1.5"/>
+<path d="M22 57q0 -4 4 -4h5q4 0 4 4v8l-13 6Z" fill="#fff" opacity=".24"/>
+<defs><linearGradient id="pane1" x2="1" y2="1"><stop offset="0.000" stop-color="#fff1ad"/><stop offset="0.333" stop-color="#ffd162"/><stop offset="0.667" stop-color="#efa62d"/><stop offset="1.000" stop-color="#ffdb71"/></linearGradient></defs>
+<rect x="42" y="37" width="15" height="40" rx="4" fill="url(#pane1)" fill-opacity=".91" stroke="#fff1ad" stroke-width="1.5"/>
+<path d="M43 42q0 -4 4 -4h5q4 0 4 4v13l-13 6Z" fill="#fff" opacity=".24"/>
+<defs><linearGradient id="pane2" x2="1" y2="1"><stop offset="0.000" stop-color="#ffcf98"/><stop offset="0.333" stop-color="#ffa451"/><stop offset="0.667" stop-color="#ff964a"/><stop offset="1.000" stop-color="#ffad63"/></linearGradient></defs>
+<rect x="63" y="22" width="15" height="55" rx="4" fill="url(#pane2)" fill-opacity=".91" stroke="#ffcf98" stroke-width="1.5"/>
+<path d="M64 27q0 -4 4 -4h5q4 0 4 4v18l-13 6Z" fill="#fff" opacity=".24"/>
+</svg>

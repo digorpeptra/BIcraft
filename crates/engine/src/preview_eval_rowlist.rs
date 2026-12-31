@@ -1398,11 +1398,21 @@ impl Engine<'_, '_> {
         if off() || self.store.is_none() || n < MIN_ROWS || !part.worth(n) {
             return Ok(None);
         }
+        // (what orders the rows of a table just imported is read as it came; the other keys decide among those that tie)
+        if let (Some(key), None, 0) = (keys.first(), rows, skip)
+            && self.col_table(key.0)? == t
+            && self.pred(fc, t)?.is_none()
+            && let Some(found) = self.first_as_read(*key, take)?
+        {
+            hit();
+            return Ok(Some((found, 0, false)));
+        }
         let mut order = Vec::with_capacity(keys.len());
         for (c, desc) in keys {
             let related = self.col_table(*c)? != t;
             // (nobody read it yet: in the rows that tie alone)
-            if !order.is_empty() && !related && part.plain() && !part.deep() && self.unread_column(*c) {
+            let few = !order.is_empty() && !related && part.plain() && !part.deep();
+            if few && (self.unread_column(*c) || self.may_be_shown_as_read(*c)) {
                 order.push(OrderBy::Unread(*c, *desc));
                 continue;
             }

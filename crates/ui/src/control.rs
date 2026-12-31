@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::{App, Tab as View};
 use crate::backstage::{self, Backstage};
+use crate::logo::Logo;
 use crate::model_view::Sel;
 use crate::registry::{self, Kind, Tab as RTab};
 use crate::ribbon::{self, VisualSel};
@@ -837,9 +838,10 @@ fn page_shown(app: &App, name: &str) -> bool {
 
 // --- ui.set ---------------------------------------------------------------------------------
 
-const SET_KEYS: [&str; 9] = [
+const SET_KEYS: [&str; 10] = [
     "doc",
     "theme",
+    "logo",
     "view",
     "backstage",
     "page",
@@ -851,7 +853,7 @@ const SET_KEYS: [&str; 9] = [
 
 /// `ui.set`: applies each key as its click does, in a fixed order. Returns the page asked for
 /// (the reply waits until it is shown).
-fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, String> {
+pub(crate) fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, String> {
     let Some(o) = p.as_object() else {
         return Err("params must be an object".into());
     };
@@ -879,6 +881,13 @@ fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, String> {
             _ => return Err("`theme` is light, dark or high-contrast".into()),
         };
         app.set_theme(b);
+    }
+    if let Some(v) = o.get("logo") {
+        let logo = v.as_str().and_then(Logo::find).ok_or_else(|| {
+            let names = Logo::ALL.map(Logo::name);
+            format!("`logo` is one of {}", names.join(", "))
+        })?;
+        app.set_logo(logo);
     }
     if let Some(v) = o.get("view") {
         let tab = match v.as_str() {
@@ -1265,6 +1274,7 @@ pub fn inspect(app: &App, ctx: &egui::Context) -> Value {
         "shell": if app.caps().open_files { "desktop" } else { "browser" },
         "lang": app.lang.tag(),
         "theme": app.prefs.theme.name(),
+        "logo": app.prefs.logo.name(),
         "window": {"width": rect.width(), "height": rect.height(), "pixelsPerPoint": ctx.pixels_per_point()},
         "view": app.tab.name(),
         "ribbonTab": tab_name(app.ribbon_tab),
@@ -1278,6 +1288,7 @@ pub fn inspect(app: &App, ctx: &egui::Context) -> Value {
         "dirty": snap.and_then(|s| s.get("dirty")).cloned(),
         "pages": pages.iter().map(|(n, l, h)| json!({"name": n, "label": l, "hidden": h})).collect::<Vec<_>>(),
         "page": pages.get(app.active_page()).map(|p| p.0.clone()),
+        "pageAt": app.placed.map(|p| json!({"x": p.rect.min.x, "y": p.rect.min.y, "zoom": p.zoom})),
         "visual": app.cmd.visual.as_ref().map(|v| json!({"page": v.page, "visual": v.visual})),
         "model": model_sel,
         "palette": app.palette.as_ref().map(|p| json!({

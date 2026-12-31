@@ -9,8 +9,8 @@ use bicraft_env::seams::Seam;
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-use bicraft_vertipaq::FEW_CHARACTERS;
 use bicraft_vertipaq::system::TextStorage;
+use bicraft_vertipaq::{FEW_CHARACTERS, TextWanted};
 
 use super::{ColData, Key};
 
@@ -19,6 +19,9 @@ const FROM: Seam = Seam::new("store::sought::FROM", if cfg!(test) { 1 << 6 } els
 
 /// Different texts looked for in a column, most: the table takes the time of some twenty.
 pub(crate) const MOST: usize = 16;
+
+/// The same of texts held in memory, a pass over which takes a fortieth of the table's time.
+const MOST_IN_PLACE: usize = 40;
 
 /// Texts a thread looks through at a time.
 const SHARE: Seam = Seam::new("store::sought::SHARE", if cfg!(test) { 1 << 5 } else { 1 << 14 }).or(1 << 14);
@@ -37,12 +40,60 @@ impl ColData {
         held.get(text).copied()
     }
 
+    /// [`ColData::look_for`] among texts held in memory: their bytes are compared where they are, on every thread; `fold`: the
+    /// case of ASCII letters left out.
+    fn look_in_place(&self, texts: &[&str], fold: bool) -> Option<()> {
+        let derived = self.derived.get();
+        let held = || derived.sought.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut wanted: Vec<&str> = Vec::new();
+        {
+            let held = held();
+            for text in texts {
+                if !held.contains_key(*text) && !wanted.contains(text) {
+                    wanted.push(text);
+                }
+            }
+            if held.len().saturating_add(wanted.len()) > MOST_IN_PLACE {
+                return None;
+            }
+        }
+        if wanted.is_empty() {
+            return Some(());
+        }
+        let find: Vec<TextWanted<'_>> = wanted.iter().map(|t| TextWanted::new(t, !fold)).collect();
+        let n = self.values.len();
+        // (the first code of each among these)
+        let shares = bicraft_scan::pool::map(n.div_ceil(SHARE.get()), |i| {
+            let from = i.saturating_mul(SHARE.get());
+            let mut found = vec![None; find.len()];
+            for code in from..from.saturating_add(SHARE.get()).min(n) {
+                let Some(text) = self.values.text_in_place(code) else {
+                    continue;
+                };
+                for (find, found) in find.iter().zip(&mut found) {
+                    if found.is_none() && find.is(text.as_bytes()) {
+                        *found = Some(code);
+                    }
+                }
+            }
+            found
+        })?;
+        let first = |at: usize| shares.iter().find_map(|s| s.get(at).copied().flatten());
+        let told = (wanted.iter().enumerate())
+            .map(|(at, text)| Some((text.to_string(), first(at).map(u32::try_from).transpose().ok()?)));
+        let told = told.collect::<Option<Vec<_>>>()?;
+        held().extend(told);
+        bicraft_env::timings::mark("column: texts looked for in memory");
+        Some(())
+    }
+
     /// Looks for the codes of `texts` in one pass over the column, for [`ColData::code_of_text`] to give. `None`: not
     /// looked for so.
     pub fn look_for(&self, texts: &[&str], keys: &TextStorage) -> Option<()> {
         let n = self.values.len_at_most();
-        if n < FROM.get() || keys.by_bytes().is_none() {
-            return None;
+        let fold = keys.by_bytes().filter(|_| n >= FROM.get())?;
+        if self.values.in_place() && self.values.texts() {
+            return self.look_in_place(texts, fold);
         }
         let derived = self.derived.get();
         let sought = || derived.sought.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -117,5 +168,61 @@ impl ColData {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bicraft_vertipaq::{CellValue, GrowingColumn, Rows, TextRows};
+
+    use super::super::CodeIndex;
+    use super::*;
+
+    /// A text looked for among those in memory has the code that the table of all of them gives, however its letters are written,
+    /// in a language that tells a case apart or not; past enough different ones the table is asked.
+    #[test]
+    fn a_text_in_memory_has_the_code_of_the_table() {
+        let mut rows = TextRows::with_capacity(3_000);
+        for i in 0..3_000 {
+            match i % 5 {
+                0 => rows.push_blank(),
+                1 => assert!(rows.push(&format!("É{i}"))),
+                2 if i < 10 => assert!(rows.push("")),
+                _ => assert!(rows.push(&format!("Order n° {i}"))),
+            }
+        }
+        let run = &crate::pbix_struct::on_pool;
+        let mut column = GrowingColumn::default();
+        column.append_later(Rows::Texts(rows), run).unwrap();
+        let column = column.finish(run).unwrap();
+        for keys in [TextStorage::for_culture("en-US", false), TextStorage::exact()] {
+            let data = ColData::of_loaded(column.clone()).unwrap();
+            assert!(data.values.in_place());
+            let key = |v: &CellValue| Key::related(v, &keys);
+            let index = CodeIndex::new(&data.values, key);
+            let texts = [
+                "ORDER N° 2998",
+                "Order n° 2998",
+                "É11",
+                "é11",
+                "",
+                "Order n°",
+                "none",
+            ];
+            let mut found = 0;
+            for text in texts {
+                let wanted = key(&CellValue::Text(text.into())).unwrap();
+                let want = index.code(&data.values, &wanted, key);
+                assert_eq!(data.code_of_text(text, &keys), Some(want), "{text}");
+                found += usize::from(want.is_some());
+            }
+            assert!(found >= 3, "{found}");
+            let many = (0..60).map(|i| data.code_of_text(&format!("another {i}"), &keys));
+            assert!(many.last().unwrap().is_none());
+            assert!(
+                data.code_of_text("Order n° 2998", &keys).is_some(),
+                "what was found is kept"
+            );
+        }
     }
 }

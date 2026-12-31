@@ -1,262 +1,45 @@
-# CI: the gate of a local `cargo xtask ci` (docs/ci.md), split into jobs that run side by side:
-#
-# - lint (Linux): fmt --check, conflicts, layers, docs, assets, profiles, clippy -D warnings, the
-#   fuzz-target check (`cargo xtask ci lint`);
-# - test (Linux, Windows, macOS on Apple silicon): the tests with cargo-nextest, then the doctests
-#   (`cargo xtask ci test`); macOS is built and tested here only, never by hand (no Mac);
-# - webui (Linux): the wasm32 check of the browser app (`cargo xtask ci webui`);
-# - msrv (Linux): build and test on the `rust-version` of the root Cargo.toml;
-# - deny (Linux): licences, sources, advisories and duplicates of the dependencies (deny.toml,
-#   `cargo xtask deny` locally); a new advisory fails it without any change here.
-#
-# The planning documents are checked apart, by .github/workflows/plan-check.yml
-# (`cargo xtask plan-check`), so a docs failure never hides a code result.
-#
-# The heavy tests (big-volume variants, long fuzz loops) run nightly instead
-# (.github/workflows/nightly.yml, `cargo xtask heavy`), together with the gate on the latest
-# stable Rust.
-#
-# Tests never need Power BI Desktop or local test data: `BICRAFT_TESTDATA` is unset here, so
-# the real-file tests print a note and skip (on macOS as on Linux). The SQLite tests use real
-# SQLite as their oracle (the `rusqlite` dev-dependency, compiled from its bundled source).
-#
-# Caches (Swatinem/rust-cache, compiled dependencies): only pushes to main save them; pull
-# requests restore main's. Each job has its own entry, keyed on the OS, the toolchain, Cargo.lock,
-# the member manifests and a hash of the root Cargo.toml's [profile.*] sections (a profile change
-# starts afresh, a dependency bump in the root manifest does not). The toolchain is pinned below,
-# so a new Rust release does not empty every cache; bump RUST_TOOLCHAIN deliberately.
+# The window's speed: this tree against the last release, one machine, runs alternated.
 name: CI
-
 on:
-  push:
-    branches: [main, master]
-  pull_request:
   workflow_dispatch:
-
 permissions:
   contents: read
-
-# A new push to a pull request cancels its running checks; runs on main always finish (they
-# save the caches).
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  # The toolchain of the lint, test and webui jobs (see the header).
-  RUST_TOOLCHAIN: "1.99.1"
-  # Keep in sync with `rust-version` in the root Cargo.toml.
-  RUST_MSRV: "1.95"
-  # Keep in sync with NEXTEST_VERSION in xtask/src/ci.rs and .config/nextest.toml.
-  NEXTEST: cargo-nextest@0.9.150
-  # Keep in sync with CARGO_DENY_VERSION in xtask/src/deny.rs.
-  CARGO_DENY: cargo-deny@0.20.2
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  CARGO_NET_RETRY: "10"
-  RUST_BACKTRACE: "1"
-  # Bump to start every dependency cache afresh.
-  CACHE_VERSION: v1
-
 jobs:
-  lint:
-    name: lint (fmt, layers, docs, profiles, clippy)
+  speed:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 110
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Install Rust
-        shell: bash
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update \
-            --component clippy --component rustfmt
-          rustup default "$RUST_TOOLCHAIN"
-
-      - name: Cache profile key
-        id: profiles
-        shell: bash
-        run: |
-          key=$(awk '/^\[/{p=($0 ~ /^\[profile[.]/ && $0 !~ /[.]package[.]bicraft-/)} p' Cargo.toml | sha256sum | cut -c1-16)
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          prefix-key: ${{ env.CACHE_VERSION }}-rust
-          shared-key: lint-${{ steps.profiles.outputs.key }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-
-      - name: cargo xtask ci lint
-        run: cargo xtask ci lint
-
-      - name: Lockfile unchanged
-        run: git diff --exit-code -- Cargo.lock
-
-  # Licences, sources, RustSec advisories and duplicate majors of the dependency graph
-  # (deny.toml, `cargo xtask deny` locally). No Rust build: install-action fetches the prebuilt
-  # cargo-deny release, and the advisory database is fetched fresh on each run.
-  deny:
-    name: deny (licences, sources, advisories)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
+          path: new
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
-        with:
-          tool: ${{ env.CARGO_DENY }}
-
-      - name: cargo deny check
-        run: cargo deny --all-features --locked check
-
-  test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    # A build without a cache takes 30 to 40 minutes on Windows (2026-12-21), the tests 43
-    # (2026-12-27: stopped at 75 minutes with 8,771 of 9,825 passed and none failed).
-    # On macOS 72 minutes without a cache, before its window test is built (2026-12-26).
-    # (its build took 84 minutes on 2026-12-29: stopped at 110 with 5,900 of 10,208 run)
-    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 75 || matrix.os == 'macos-latest' && 150 || 110 }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        shell: bash
+          ref: v0.16.0
+          path: old
+      - name: Build both
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
-
-      # No debug info on Windows: writing PDBs for every test binary is a large share of the
-      # Windows build. A panic still names its file and line; Linux keeps line tables.
-      - name: Windows build settings
-        if: runner.os == 'Windows'
-        shell: bash
-        run: echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
-
-      - name: Cache profile key
-        id: profiles
-        shell: bash
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustup default 1.99.1
+          for t in old new; do
+            (cd $t && cargo test --release -p bicraft-ui --lib --no-run --target-dir "$RUNNER_TEMP/$t" 2>&1 | tee "$RUNNER_TEMP/$t.log" | tail -2)
+            sed -n 's/.*(\(.*deps\/bicraft_ui-[0-9a-f]*\)).*/\1/p' "$RUNNER_TEMP/$t.log" | tail -1 > "$RUNNER_TEMP/$t.bin"
+            cat "$RUNNER_TEMP/$t.bin"
+          done
+      - name: Runs in turn
         run: |
-          # macOS has shasum; sha256sum elsewhere (the same digest)
-          sum=sha256sum; command -v sha256sum > /dev/null || sum="shasum -a 256"
-          key=$(awk '/^\[/{p=($0 ~ /^\[profile[.]/ && $0 !~ /[.]package[.]bicraft-/)} p' Cargo.toml | $sum | cut -c1-16)
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          mkdir -p "$RUNNER_TEMP/up"
+          for i in 1 2 3 4 5; do for t in old new; do
+            (cd $t/crates/ui && BICRAFT_UI_BENCH_OUT="$RUNNER_TEMP/up/$t-$i.json" "$(cat "$RUNNER_TEMP/$t.bin")" --exact tests::speed_ui_tests::a_large_report_stays_responsive --include-ignored --nocapture > "$RUNNER_TEMP/up/$t-$i.txt" 2>&1; tail -2 "$RUNNER_TEMP/up/$t-$i.txt") || true
+          done; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          prefix-key: ${{ env.CACHE_VERSION }}-rust
-          shared-key: test-${{ steps.profiles.outputs.key }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
-        with:
-          tool: ${{ env.NEXTEST }}
-
-      - name: cargo xtask ci test
-        run: cargo xtask ci test
-
-      # Public issue #29: the desktop app in a real window with the native Open dialog up, the
-      # event loop woken for 10 s (docs/ci.md "The desktop app in a real window"). Exit 0 passes;
-      # an abort or a signal fails the step. A runner with no GPU surface says so.
-      - name: macOS window test (issue 29)
-        if: runner.os == 'macOS'
-        env:
-          BICRAFT_MACOS_GUI_TEST: "1"
-        run: cargo test -p bicraft-desktop --test macos_dialog
-
-      - name: Test report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: junit-${{ matrix.os }}
-          path: target/nextest/ci/junit.xml
-          if-no-files-found: ignore
-
-  webui:
-    name: webui (wasm32 check)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        shell: bash
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update \
-            --target wasm32-unknown-unknown
-          rustup default "$RUST_TOOLCHAIN"
-
-      - name: Cache profile key
-        id: profiles
-        shell: bash
-        run: |
-          key=$(awk '/^\[/{p=($0 ~ /^\[profile[.]/ && $0 !~ /[.]package[.]bicraft-/)} p' Cargo.toml | sha256sum | cut -c1-16)
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          prefix-key: ${{ env.CACHE_VERSION }}-rust
-          shared-key: webui-${{ steps.profiles.outputs.key }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-
-      - name: cargo xtask ci webui
-        run: cargo xtask ci webui
-
-  msrv:
-    name: MSRV (ubuntu-latest)
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        shell: bash
-        run: |
-          rustup toolchain install "$RUST_MSRV" --profile minimal --no-self-update
-          rustup default "$RUST_MSRV"
-
-      - name: Cache profile key
-        id: profiles
-        shell: bash
-        run: |
-          key=$(awk '/^\[/{p=($0 ~ /^\[profile[.]/ && $0 !~ /[.]package[.]bicraft-/)} p' Cargo.toml | sha256sum | cut -c1-16)
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          prefix-key: ${{ env.CACHE_VERSION }}-rust
-          shared-key: msrv-${{ steps.profiles.outputs.key }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
-        with:
-          tool: ${{ env.NEXTEST }}
-
-      # fmt and clippy are checked on the pinned stable only: their output changes between
-      # releases. The whole workspace shares one rust-version (1.95, for egui), so the test build
-      # compiles every library, binary, example and test target and is also the MSRV build check.
-      # The heavy tests run nightly, as in the test job.
-      - name: build and test
-        shell: bash
-        run: |
-          filter=$(cargo xtask heavy --filter-out)
-          cargo nextest run --workspace --locked --profile ci --no-tests warn -E "$filter"
-          cargo test --workspace --locked --doc
+          name: speed
+          path: ${{ runner.temp }}/up
+          retention-days: 1

@@ -373,7 +373,7 @@ impl<'s> StoredModel<'s> {
                 done: &|at| new.written_before(at),
             },
             &same,
-            bicraft_env::deadline::until(),
+            &bicraft_env::deadline::here(),
             &mut part,
         )?;
         part.0.finish().map(Some).map_err(unread)

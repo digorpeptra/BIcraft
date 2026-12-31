@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn};
+use bicraft_env::deadline::{TELL_FOR, TellStopped};
 use serde_json::{Value, json};
 
 use crate::reply::{self, Answer, RowSink};
@@ -349,6 +350,30 @@ impl Client {
         let mut answer = Answer::default();
         let mut poll = self.settings.poll_initial;
         let job = page.job.clone();
+        // (a job nobody waits for is not run to its end)
+        let _stopped = TellStopped::new(|| {
+            let Some(job) = &job else { return };
+            let mut p = format!(
+                "projects/{}/jobs/{}/cancel",
+                encode(if job.project.is_empty() {
+                    project
+                } else {
+                    &job.project
+                }),
+                encode(&job.id)
+            );
+            if let Some(l) = &job.location {
+                p.push_str("?location=");
+                p.push_str(&encode(l));
+            }
+            let mut budget = Budget {
+                deadline: Instant::now() + TELL_FOR,
+                pages: 1,
+                bytes: 1 << 20,
+                timeout: TELL_FOR,
+            };
+            let _ = self.call(Method::Post(&json!({})), &p, &mut budget);
+        });
         loop {
             let mut token = None;
             if page.complete {
@@ -359,7 +384,7 @@ impl Client {
                 }
             } else {
                 // not complete yet: wait a little, within the deadline
-                std::thread::sleep(poll.min(budget.left()?));
+                bicraft_env::deadline::sleep(poll.min(budget.left()?));
                 poll = poll.saturating_mul(2).min(self.settings.poll_max);
             }
             let job = job

@@ -387,7 +387,7 @@ fn protocol_errors() {
 
 #[test]
 fn serve_over_streams() {
-    let input = concat!(
+    let input: &str = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
         "\n",
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
@@ -418,7 +418,7 @@ fn over_long_and_non_utf8_lines_are_rejected() {
     input.push(b'\n');
     let mut out = Vec::new();
     // A small buffer forces the line to span several reads.
-    let reader = std::io::BufReader::with_capacity(16, input.as_slice());
+    let reader = std::io::BufReader::with_capacity(16, std::io::Cursor::new(input));
     serve_with_limit(&mut Server::new(), reader, &mut out, 1024).unwrap();
     let lines: Vec<Value> = std::str::from_utf8(&out)
         .unwrap()

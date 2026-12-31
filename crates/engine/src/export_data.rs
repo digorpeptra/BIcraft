@@ -92,6 +92,8 @@ fn csv_rows() -> usize {
 
 /// Most rows written to an XLSX file (Power BI's limit).
 pub(crate) const XLSX_ROWS: usize = 150_000;
+/// The rows written between two looks at what ends the command.
+const ROWS_AT_ONCE: usize = 4_096;
 /// Most columns written.
 const MAX_COLUMNS: usize = 1_000;
 /// Most columns of a worksheet, most characters (UTF-16 units) of a cell and most digits of a number
@@ -358,6 +360,7 @@ pub(crate) fn export_data_on(
         underlying,
         limit,
     ));
+    crate::server_limits::still_time()?;
     if d.get("status").and_then(Value::as_str) != Some("ok") {
         let why = d
             .get("reason")
@@ -903,11 +906,11 @@ impl Col {
 }
 
 pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent()
-        && !dir.as_os_str().is_empty()
-    {
-        bicraft_env::files::create_dirs(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
+    // (gone again when nothing comes to be in it)
+    let made = path.parent().filter(|d| !d.as_os_str().is_empty()).map(|dir| {
+        bicraft_env::files::create_dirs(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
+    });
+    let _made = made.transpose()?;
     bicraft_env::files::replace(path, bytes).map_err(|e| {
         format!(
             "cannot write {}: {}",
@@ -1066,6 +1069,10 @@ fn csv<'f>(
     }
     out.push_str("\r\n");
     for (k, r) in rows.iter().enumerate() {
+        // (what is cut so is not given: the caller asks as well)
+        if k.is_multiple_of(ROWS_AT_ONCE) && bicraft_env::deadline::passed() {
+            break;
+        }
         let cells = r.as_array().map_or(&[][..], Vec::as_slice);
         for (i, c) in cols.iter().enumerate() {
             if i > 0 {
@@ -1464,6 +1471,9 @@ pub(crate) fn xlsx(data: &Sheet<'_>) -> Result<Book, String> {
         sheet.push_str("</row>");
     }
     for (k, r) in rows.iter().enumerate() {
+        if k.is_multiple_of(ROWS_AT_ONCE) {
+            crate::server_limits::still_time()?;
+        }
         n += 1;
         let _ = write!(sheet, "<row r=\"{n}\">");
         let cells = r.as_array().map_or(&[][..], Vec::as_slice);

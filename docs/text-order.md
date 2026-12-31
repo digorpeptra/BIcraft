@@ -13,7 +13,7 @@ none is en-US). What was seen in Power BI Desktop is in
 | Order of a column's values, everywhere they are listed | `TextOrder::compare`, `sort_key` | accents and `-` next to their letters, the language's own letters in their places; two different texts never tie |
 | `<`, `<=`, `>`, `>=`, a sort by a computed text | `TextOrder::compare_without_case`, `sort_key_without_case` | the same, texts that differ by case (or a ligature) tie |
 | `=`, `<>`, `IN` between two computed texts | `collation::equal`, `equality_key` | those ties in the default order, the same in every language |
-| What is one value: groups, `DISTINCTCOUNT`, relationships, a column against a constant, filters, sort-by values, members of a visual | `TextStorage::equivalence_key` (`datasrc::relationship_keys`); above the engine, `TextIdentity` | as the column is stored: ASCII case in en-US, the language's collation elsewhere |
+| What is one value: groups, `DISTINCTCOUNT`, relationships, a column against a constant, the lists of filters (over DirectQuery too, where a constant goes by `=`), sort-by values, members of a visual | `TextStorage::equivalence_key` (`datasrc::relationship_keys`); above the engine, `TextIdentity` | as the column is stored: ASCII case in en-US, the language's collation elsewhere |
 
 One value always ties in the order, and so in `<=`. The reverse does not hold, in Desktop either: in en-US
 `Ωmega` and `ωmega` are equal under `=` and two values of a column.

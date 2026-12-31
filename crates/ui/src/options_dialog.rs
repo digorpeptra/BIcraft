@@ -23,6 +23,7 @@ use crate::app::Then;
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
 use crate::language;
+use crate::logo::{self, Logo};
 use crate::prefs::{AUTOSAVE_EVERY_SECS, AUTOSAVE_IDLE_SECS, AUTOSAVE_MAX_SECS, AUTOSAVE_MIN_SECS, Autosave};
 use crate::theme::{self, Tokens};
 use crate::widgets;
@@ -51,7 +52,7 @@ const MIN_H: f32 = 320.0;
 const NAV_W: f32 = 236.0;
 /// A page narrower than this may not hold its lists.
 const PAGE_NARROW: f32 = 520.0;
-const ROW_H: f32 = 25.0;
+const ROW_H: f32 = 24.0;
 const HEAD_H: f32 = 46.0;
 const FOOT_H: f32 = 52.0;
 /// Helper text starts under a check box's label, not under its box.
@@ -103,6 +104,7 @@ pub enum Page {
     Network,
     GlobalPrivacy,
     GlobalRegional,
+    Appearance,
     Updates,
     UsageData,
     Diagnostics,
@@ -120,7 +122,7 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 24] = [
+    pub const ALL: [Page; 25] = [
         Page::GlobalDataLoad,
         Page::Kept,
         Page::PowerQueryEditor,
@@ -131,6 +133,7 @@ impl Page {
         Page::Network,
         Page::GlobalPrivacy,
         Page::GlobalRegional,
+        Page::Appearance,
         Page::Updates,
         Page::UsageData,
         Page::Diagnostics,
@@ -177,6 +180,7 @@ impl Page {
             Page::Network => ("Network", "Réseau"),
             Page::GlobalPrivacy | Page::FilePrivacy => ("Privacy", "Confidentialité"),
             Page::GlobalRegional | Page::FileRegional => ("Regional settings", "Paramètres régionaux"),
+            Page::Appearance => ("Appearance", "Apparence"),
             Page::Updates => ("Updates", "Mises à jour"),
             Page::UsageData => ("Usage data", "Données d'utilisation"),
             Page::Diagnostics => ("Diagnostics", "Diagnostics"),
@@ -289,6 +293,8 @@ pub enum Control {
     ParallelCount,
     /// The interface's language (a window preference).
     Language,
+    /// The logo's style (a window preference), shown on the window while it is being chosen.
+    Logo,
     /// Save automatically (a window preference).
     Autosave,
     /// What the auto-recovery journal holds for this file.
@@ -371,6 +377,7 @@ const RELATIONSHIPS: EnFr = ("Relationships", "Relations");
 const TIME_INTEL: EnFr = ("Time intelligence", "Intelligence temporelle");
 const PARALLEL: EnFr = ("Parallel loading of tables", "Chargement parallèle des tables");
 const LANGUAGE: EnFr = ("Application language", "Langue de l'application");
+const LOGO: EnFr = ("Logo", "Logo");
 const NOT_HERE: EnFr = (
     "Options BIcraft does not apply",
     "Options que BIcraft n'applique pas",
@@ -634,6 +641,16 @@ pub const ITEMS: &[Item] = &[
             "Les menus, les volets et les boîtes de dialogue, et le texte que Power BI génère dans les visuels. Enregistré dans les paramètres de BIcraft ; l'option --lang en nomme une autre pour une seule fenêtre.",
         )),
         Control::Language,
+    ),
+    it(
+        P::Appearance,
+        LOGO,
+        LOGO,
+        Some((
+            "Shown in the app and as the icon of its window or browser tab. The taskbar or the Dock may take it at the next start; shortcuts and menus keep the Modern logo.",
+            "Affiché dans l'application et comme icône de sa fenêtre ou de l'onglet du navigateur. La barre des tâches ou le Dock peuvent ne le prendre qu'au prochain démarrage ; les raccourcis et les menus gardent le logo Moderne.",
+        )),
+        Control::Logo,
     ),
     note(
         P::GlobalRegional,
@@ -1336,6 +1353,8 @@ pub struct Dialog {
     pub autosave: Option<Autosave>,
     /// The interface's language, when changed: its tag, empty for the system's.
     pub language: Option<String>,
+    /// The logo's style, when changed: shown at once, kept by OK.
+    pub logo: Option<Logo>,
     /// The search box's words.
     pub query: String,
     /// The setting to scroll to and focus at the next frame (an index of [`ITEMS`]).
@@ -1355,7 +1374,10 @@ pub struct Dialog {
 impl Dialog {
     /// How many changes OK applies.
     pub fn changes(&self) -> usize {
-        self.pending.len() + usize::from(self.autosave.is_some()) + usize::from(self.language.is_some())
+        self.pending.len()
+            + usize::from(self.autosave.is_some())
+            + usize::from(self.language.is_some())
+            + usize::from(self.logo.is_some())
     }
 }
 
@@ -1504,6 +1526,9 @@ fn apply(app: &mut App, d: &Dialog) {
     }
     if let Some(tag) = &d.language {
         app.set_language(tag);
+    }
+    if let Some(logo) = d.logo {
+        app.set_logo(logo);
     }
     for c in calls(d) {
         app.run(c, Then::Nothing);
@@ -1858,7 +1883,7 @@ fn nav(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, results: &[usize], has_
                 &[Scope::Global][..]
             };
             for &scope in scopes {
-                ui.add_space(if scope == Scope::Global { 2.0 } else { 12.0 });
+                ui.add_space(if scope == Scope::Global { 2.0 } else { 11.0 });
                 ui.label(
                     RichText::new(scope.heading(l))
                         .font(theme::bold(SMALL_PT))
@@ -2219,6 +2244,14 @@ fn item_ui(
                 d.language = (tag != kept).then_some(tag);
             }
             Some(r)
+        }
+        Control::Logo => {
+            let kept = app.prefs.logo;
+            let (r, picked) = logo::picker(ui, label, d.logo.unwrap_or(kept), l);
+            if let Some(logo) = picked {
+                d.logo = (logo != kept).then_some(logo);
+            }
+            r
         }
         Control::Autosave => Some(autosave(app, ui, d, l, t, label)),
         Control::RecoveryStatus => {

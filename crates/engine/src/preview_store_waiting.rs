@@ -12,11 +12,24 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use bicraft_scan::pool::{self, Once as _};
+use bicraft_scan::{Added, ByValue, RealValues};
 use bicraft_vertipaq::system::TextStorage;
-use bicraft_vertipaq::{GrowingColumn, encode::Runner};
+use bicraft_vertipaq::{CodedColumn, GrowingColumn, NumberKind, encode::Runner};
 
 use super::super::facts::Facts;
 use super::{ColData, LiteralTable, Miss};
+
+/// The number of each row of a column, for the expressions that read several columns.
+#[derive(Debug, Clone)]
+pub(crate) enum ByRow {
+    /// Doubles, and whether some row has none.
+    Reals(Arc<RealValues>, bool),
+    /// Whole numbers, or units of Currency.
+    Wholes(Arc<ByValue>, bool),
+}
+
+/// Some texts, and the rows that have one of them.
+type Found = (Vec<String>, Arc<Vec<usize>>);
 
 /// A column whose rows were read and wait to be numbered.
 #[derive(Debug)]
@@ -25,8 +38,15 @@ pub(crate) struct WaitingColumn {
     rows: Mutex<Option<Arc<GrowingColumn>>>,
     /// The questions that read them so.
     served: AtomicUsize,
-    /// Whether codes would make no question that adds them up faster ([`GrowingColumn::has_many_numbers`]).
+    /// Whether codes would make no question that adds them up, or looks for some of them, faster
+    /// ([`GrowingColumn::has_many_numbers`]).
     many: OnceLock<bool>,
+    /// Whether an expression over them reads the number of each row.
+    spread: OnceLock<bool>,
+    /// The number of each row, once an expression read them.
+    by_row: OnceLock<Option<ByRow>>,
+    /// The rows that have one of some texts, as questions asked: the visuals of a page ask the same.
+    found: Mutex<Vec<Found>>,
     /// The bytes they take, about.
     bytes: usize,
     storage: TextStorage,
@@ -37,6 +57,17 @@ pub(crate) struct WaitingColumn {
     ready_bytes: OnceLock<usize>,
     /// What questions found of all its rows, then the ready column's too.
     facts: Arc<Facts>,
+    /// Of rows only this session has: a save is to write them as they were read ([`WaitingColumn::stored`]).
+    only_here: bool,
+    /// Its rows with every value, when the ready column has one value for two of them.
+    exact: Mutex<Option<Exact>>,
+}
+
+/// The rows of a column whose ready form tells fewer values apart.
+#[derive(Debug)]
+enum Exact {
+    Rows(Arc<GrowingColumn>),
+    Column(CodedColumn),
 }
 
 impl WaitingColumn {
@@ -46,12 +77,46 @@ impl WaitingColumn {
             rows: Mutex::new(Some(Arc::new(rows))),
             served: AtomicUsize::new(0),
             many: OnceLock::new(),
+            spread: OnceLock::new(),
+            by_row: OnceLock::new(),
+            found: Mutex::default(),
             storage,
             wanted: AtomicBool::new(false),
             data: OnceLock::new(),
             ready_bytes: OnceLock::new(),
             facts: Arc::default(),
+            only_here: false,
+            exact: Mutex::default(),
         }
+    }
+
+    /// [`WaitingColumn::new`] of rows nothing gives again but their source: a save asks them of it.
+    pub fn only_here(rows: GrowingColumn, storage: TextStorage) -> Self {
+        WaitingColumn {
+            only_here: true,
+            ..Self::new(rows, storage)
+        }
+    }
+
+    /// The rows as they were read, numbered as loading the table for a save numbers them: they stay here too.
+    pub fn stored(&self) -> Result<CodedColumn, String> {
+        let run = &crate::pbix_struct::on_pool;
+        let finished = |rows: Arc<GrowingColumn>| Arc::unwrap_or_clone(rows).finish(run);
+        // (they are taken before it is looked whether the column is ready: it is once they are gone)
+        let rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(rows) = rows {
+            return finished(rows).map_err(|e| e.to_string());
+        }
+        let ready = self.data().map_err(|m| match m {
+            Miss::Unavailable(why) | Miss::Error(why) => why,
+        })?;
+        let exact = self.exact.lock().unwrap_or_else(PoisonError::into_inner);
+        let made = match exact.as_ref() {
+            Some(Exact::Rows(rows)) => finished(Arc::clone(rows)),
+            Some(Exact::Column(column)) => Ok(column.clone()),
+            None => ready.to_coded(),
+        };
+        made.map_err(|e| e.to_string())
     }
 
     /// What is known of the whole column.
@@ -82,7 +147,74 @@ impl WaitingColumn {
             true => MOST_SERVED,
             false => MOST_SERVED_APART,
         };
-        (served < most || *self.many.once(|| rows.has_many_numbers())).then_some(rows)
+        (served < most || self.has_many(&rows)).then_some(rows)
+    }
+
+    fn has_many(&self, rows: &GrowingColumn) -> bool {
+        // (a text of its own on nearly each row: what is looked for among them is looked for in as many texts either way)
+        *(self.many).once(|| rows.has_many_numbers() || rows.texts_as_stored().is_some())
+    }
+
+    /// The rows that have one of `texts`, if they were looked for lately.
+    pub fn found(&self, texts: &[&str]) -> Option<Arc<Vec<usize>>> {
+        let found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        found
+            .iter()
+            .find(|(of, _)| of == texts)
+            .map(|(_, rows)| Arc::clone(rows))
+    }
+
+    /// Keeps the rows that have one of `texts`, when they are few.
+    pub fn keep_found(&self, texts: &[&str], rows: &Arc<Vec<usize>>) {
+        if rows.len() > MOST_ROWS_FOUND {
+            return;
+        }
+        let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        if found.len() >= MOST_FOUND {
+            found.remove(0);
+        }
+        found.push((texts.iter().map(|t| t.to_string()).collect(), Arc::clone(rows)));
+    }
+
+    /// Whether its rows wait and are numbers of so many values that an expression over them would read the number of each
+    /// row, not a table of the values, once they have codes ([`ByValue`], [`RealValues::by_row`]): it needs none of these.
+    pub fn is_by_row(&self) -> bool {
+        let Some(rows) = self.as_kept() else { return false };
+        let many = || rows.kind_as_read().is_some() && rows.has_spread_numbers();
+        *self.spread.once(many) || always_by_row() && rows.kind_as_read().is_some()
+    }
+
+    /// [`WaitingColumn::by_row`], if somebody asked for it.
+    pub fn by_row_made(&self) -> Option<&Option<ByRow>> {
+        self.by_row.get()
+    }
+
+    /// The number of each row of such a column, made once; `None`: dates, or numbers that cannot be held so.
+    pub fn by_row(&self) -> Option<ByRow> {
+        if !self.is_by_row() {
+            return None;
+        }
+        let made = self.by_row.once(|| {
+            let rows = self.as_kept()?;
+            let read = rows.as_read(&crate::pbix_struct::on_pool)?;
+            let made = match read.kind() {
+                NumberKind::Real => {
+                    let of =
+                        |from: usize, out: &mut [f64]| read.reals(from, f64::from_bits(Added::NO_REAL), out);
+                    let (made, blank) = RealValues::of_read(read.len(), of)?;
+                    ByRow::Reals(Arc::new(made), blank)
+                }
+                kind @ (NumberKind::Int | NumberKind::Decimal) => {
+                    let of = |from: usize, out: &mut [i64]| read.wholes(from, Added::NO_WHOLE, out);
+                    let made = ByValue::of_read(read.len(), read.ends(), of)?;
+                    ByRow::Wholes(Arc::new(made), kind == NumberKind::Decimal)
+                }
+                NumberKind::DateTime => return None,
+            };
+            bicraft_env::timings::mark("imported column: a number for each row");
+            Some(made)
+        });
+        made.clone()
     }
 
     /// The same however many questions read them.
@@ -100,15 +232,30 @@ impl WaitingColumn {
 
     /// The bytes held for it, about.
     pub fn bytes(&self) -> usize {
-        self.ready().map_or(self.bytes, |c| {
+        let by_row = match self.by_row.get() {
+            Some(Some(ByRow::Reals(v, _))) => v.bytes(),
+            Some(Some(ByRow::Wholes(v, _))) => v.bytes(),
+            _ => 0,
+        };
+        self.ready().map_or(self.bytes.saturating_add(by_row), |c| {
             *self.ready_bytes.once(|| super::super::memory::base_bytes(c))
         })
+    }
+
+    fn keep_exact(&self, exact: Exact) {
+        *self.exact.lock().unwrap_or_else(PoisonError::into_inner) = Some(exact);
     }
 
     /// Numbers its rows on the threads of `run`.
     fn make(&self, run: Runner<'_>) -> Result<Arc<ColData>, Miss> {
         let made = self.numbered(run)?;
         made.derived.set_facts(self.facts());
+        // (the number of each row is the same once it has a code)
+        match self.by_row.get() {
+            Some(Some(ByRow::Reals(v, _))) => drop(made.derived.get().reals.set(Some(Arc::clone(v)))),
+            Some(Some(ByRow::Wholes(v, _))) => drop(made.derived.get().by_value.set(Some(Arc::clone(v)))),
+            _ => {}
+        }
         Ok(made)
     }
 
@@ -124,28 +271,40 @@ impl WaitingColumn {
         };
         let failed = |e: bicraft_vertipaq::Error| Miss::Error(e.to_string());
         if let Some(chunks) = rows.by_chunks(run).map_err(failed)? {
+            let values = chunks.distinct_len();
             let made = ColData::of_chunks(chunks, &self.storage)?;
+            // (texts stored as one are made one by the save too, which takes no time to speak of)
+            if self.only_here && made.values.len() != values {
+                self.keep_exact(Exact::Rows(Arc::clone(&rows)));
+            }
             drop(rows);
             *held() = None;
             ready();
             return Ok(Arc::new(made));
         }
         // (numbers that are near one another, or few: a question may read them until the codes are there)
-        let column = match rows.numbered_apart(run) {
-            Ok(None) => {
-                *held() = None;
-                // (whoever reads them now goes on with them: a copy of what is kept in few bytes is numbered)
-                Arc::unwrap_or_clone(rows).finish_loose(run)
-            }
-            made => {
-                drop(rows);
-                *held() = None;
-                made.map(Option::unwrap_or_default)
-            }
-        };
-        let column = column.and_then(|c| c.canonicalize(&self.storage));
+        let apart = rows.numbered_apart(run);
+        // (from here on the rows are held nowhere else: a question stopped before the column is made would lose them, G1258)
+        let column = pool::unstopped(|| {
+            let column = match apart {
+                Ok(None) => {
+                    *held() = None;
+                    // (whoever reads them now goes on with them: a copy of what is kept in few bytes is numbered)
+                    Arc::unwrap_or_clone(rows).finish_loose(run)
+                }
+                made => {
+                    drop(rows);
+                    *held() = None;
+                    made.map(Option::unwrap_or_default)
+                }
+            };
+            column.and_then(|c| c.canonicalize(&self.storage))
+        });
         let column = column.map_err(|e| Miss::Error(e.to_string()))?;
-        let made = ColData::of_loaded(column).map(Arc::new);
+        if self.only_here && !super::kept_apart(&column) {
+            self.keep_exact(Exact::Column(column.clone()));
+        }
+        let made = pool::unstopped(|| ColData::of_loaded(column)).map(Arc::new);
         ready();
         made
     }
@@ -194,6 +353,26 @@ pub(crate) fn make_ready(tables: Vec<Weak<LiteralTable>>, idle: impl Fn() -> boo
 /// codes make no sum faster.
 const MOST_SERVED: usize = 1;
 const MOST_SERVED_APART: usize = 4;
+
+/// The lists of texts whose rows a column keeps, most, and the rows of one.
+const MOST_FOUND: usize = 32;
+const MOST_ROWS_FOUND: usize = 1 << 10;
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread's expressions read every column of numbers by row, whatever its values are.
+    pub(crate) static ALWAYS_BY_ROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn always_by_row() -> bool {
+    ALWAYS_BY_ROW.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn always_by_row() -> bool {
+    false
+}
 
 /// How long the background waits before it looks again whether the session is idle.
 const PAUSE: Duration = Duration::from_millis(2);
@@ -249,10 +428,35 @@ mod tests {
         assert_eq!(of(&|i| i * 7_919, false), 20);
     }
 
+    /// Numbers of many values are given to expressions by row though a fifth of the rows have the same one; few values, however
+    /// spread among the rows, are left to their codes.
+    #[test]
+    fn numbers_of_many_values_are_read_by_row() {
+        let of = |value: &dyn Fn(i64) -> i64| {
+            let mut kept = GrowingColumn::default();
+            for from in 0..8i64 {
+                let rows: Vec<i64> = (0..100_000).map(|i| value(from * 100_000 + i)).collect();
+                kept.append_later(Rows::Int(rows, Vec::new()), &crate::pbix_struct::on_pool)
+                    .unwrap();
+            }
+            let column = WaitingColumn::new(kept, TextStorage::default());
+            (column.is_by_row(), column.by_row().is_some())
+        };
+        // (in no order)
+        let mixed = |i: i64| ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as i64;
+        assert_eq!(of(&|i| mixed(i) % 700_000), (true, true));
+        assert_eq!(
+            of(&|i| if i % 5 == 0 { 0 } else { mixed(i) % 700_000 }),
+            (true, true)
+        );
+        assert_eq!(of(&|i| mixed(i) % 20_000), (false, false));
+        assert_eq!(of(&|i| i % 5), (false, false));
+    }
+
     /// Chunks that told their own values apart, some of them stored as one, make the column that numbering each row does.
     #[test]
     fn chunks_with_values_of_their_own_make_the_column_of_their_rows() {
-        use bicraft_vertipaq::{CellValue, CodedColumn};
+        use bicraft_vertipaq::CellValue;
         let storage = TextStorage::for_culture("en-US", true);
         let spelled = ["Ab", "ab", "x ", "x", "", "Zz", "ab ", "é"];
         let text = |i: usize| match i * 7919 % 13 {
@@ -283,6 +487,22 @@ mod tests {
             let made = WaitingColumn::new(kept, storage).data().unwrap();
             let want = ColData::of_loaded(pushed.canonicalize(&storage).unwrap()).unwrap();
             assert_eq!(*made, want);
+        }
+    }
+
+    /// G1258: a question stopped while it numbered a column nobody had read left it without its rows, and every later one was
+    /// refused. Stopped at each of its first looks, it leaves a column that the next one reads whole.
+    #[test]
+    fn a_question_stopped_while_it_numbers_a_column_leaves_it_whole() {
+        let whole = numbers(1 << 19).finish(&crate::pbix_struct::on_pool).unwrap();
+        let want = ColData::of_loaded(whole).unwrap();
+        for at in 0..4 {
+            let column = WaitingColumn::new(numbers(1 << 19), TextStorage::default());
+            let asked = AtomicUsize::new(0);
+            let stop = pool::Stop::when(move || asked.fetch_add(1, Ordering::Relaxed) >= at);
+            // (stopped or not: what it leaves is what counts)
+            let _ = pool::stoppable(stop, || column.data().is_ok());
+            assert_eq!(*column.data().unwrap(), want, "stopped at look {at}");
         }
     }
 
