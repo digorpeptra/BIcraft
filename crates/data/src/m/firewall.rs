@@ -4,7 +4,10 @@
 //! sources without a privacy level goes, step by step. Each step it evaluates (a binding of a `let`, a record field, a shared query)
 //! is a partition: it records the protected sources it read itself (`own`) and those whose data
 //! came with the steps and queries it referenced (`inherited`), and passes both on to the step
-//! that references it, also when the step's value is reused. A connector value (a remote table)
+//! that references it, also when the step's value is reused. The steps of one query that reference no
+//! other query are one partition together (Learn, *Behind the scenes of the Data Privacy Firewall*): the sources
+//! with a level that they read, in one step or in several, must be ones that may exchange data
+//! ([`Firewall::groups`]), whether any goes from one to the other or not. A connector value (a remote table)
 //! keeps what its query may carry: the data the step that called the connector or folded a
 //! step into its query held then.
 //!
@@ -16,6 +19,8 @@
 //! *privacy levels which cannot be used together* when the step read the other source itself,
 //! *references other queries or steps* when that data came from a referenced step or query. See `docs/formats/data-sources.md`, *Privacy levels and the firewall*.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::eval::Interp;
@@ -24,13 +29,21 @@ use crate::Error;
 use crate::privacy::{Level, Privacy, followed, may_send};
 
 /// Most protected sources one evaluation follows.
-const MAX_TRACKED: usize = 63;
+const MAX_TRACKED: usize = 61;
 
 /// The bit of the public sources a step read itself. One step may read two sources only when
 /// data may go both ways between them (Learn, *Behind the scenes of the Data Privacy Firewall*:
 /// both public or both organizational), whichever is read first; what a referenced step or query
 /// read from a public source goes anywhere, so the bit never passes to another step.
 const OPEN: u64 = 1 << 63;
+
+/// The bit of what came from another query that reads a source: such a step is a partition that references
+/// others, apart from the one that reads this query's own sources.
+const OTHER: u64 = 1 << 62;
+
+/// The bit of a public source that a step of the same query read: nothing is refused for it, but a step kept from an
+/// earlier evaluation tells it to the partition ([`Firewall::regroup`]).
+const PUBLIC: u64 = 1 << 61;
 
 /// A data source a request goes to, with its level.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +63,8 @@ struct Mark {
     own: u64,
     /// Bits of the protected sources whose data reached this step through its references.
     inherited: u64,
+    /// Whether it, or what it references, read any source.
+    any: bool,
 }
 
 #[derive(Debug)]
@@ -59,6 +74,11 @@ pub(crate) struct Firewall {
     tracked: Vec<Rc<Target>>,
     /// The steps being evaluated, outermost first; the first is the query itself.
     stack: Vec<Mark>,
+    /// By query, the bits of the sources its own steps read, but those that reference another query.
+    groups: HashMap<Rc<str>, u64>,
+    /// The first source refused beside those of its partition. The evaluation ends with it, though what tried to fold a
+    /// step went on without the value that was not read.
+    refused: RefCell<Option<Error>>,
 }
 
 impl Firewall {
@@ -80,8 +100,20 @@ impl Firewall {
                 query,
                 own: 0,
                 inherited: 0,
+                any: false,
             }],
+            groups: HashMap::new(),
+            refused: RefCell::new(None),
         }))
+    }
+
+    /// Whether the sources read are one, as the files of one place are when no level is set for a file: no step
+    /// may then send the data of one to another.
+    pub fn one_place(&self) -> bool {
+        let file = |kind: &str| matches!(kind, "file" | "folder");
+        self.tracked.len() <= 1
+            && self.tracked.iter().all(|t| file(&t.kind))
+            && !self.privacy.levels.iter().any(|l| file(&l.kind))
     }
 
     /// The source `name` of kind `kind`.
@@ -108,6 +140,7 @@ impl Firewall {
             step: Rc::clone(step),
             own: 0,
             inherited: 0,
+            any: false,
         });
     }
 
@@ -120,9 +153,19 @@ impl Firewall {
         let Some(done) = self.stack.pop() else {
             return 0;
         };
-        let t = (done.own & !OPEN) | done.inherited;
+        let mut t = (done.own & !OPEN) | done.inherited;
         let back_at_root = self.stack.len() == 1;
         if let Some(m) = self.stack.last_mut() {
+            if done.own & OPEN != 0 {
+                t |= PUBLIC;
+            }
+            if m.query != done.query {
+                t &= !PUBLIC;
+                if done.any {
+                    t |= OTHER;
+                }
+            }
+            m.any |= done.any;
             m.inherited |= t;
             // what the query does with its result (a remote table read at the end) is named
             // after the last of its own steps it evaluated
@@ -150,6 +193,10 @@ impl Firewall {
         let Some(m) = self.stack.last() else {
             return Ok(());
         };
+        if let Some(e) = self.refused() {
+            return Err(e);
+        }
+        self.with_the_others(m, to)?;
         if carried & OPEN != 0 && matches!(to.level, Some(Level::Organizational | Level::Private)) {
             return Err(together(m));
         }
@@ -178,21 +225,68 @@ impl Firewall {
         Ok(())
     }
 
-    /// The current step read data of `from`.
-    pub fn read(&mut self, from: &Rc<Target>) -> Result<(), Error> {
-        if !followed(from.level) {
-            if from.level == Some(Level::Public)
-                && let Some(m) = self.stack.last_mut()
-            {
-                m.own |= OPEN;
-            }
+    /// Checks a request of step `m` to `to` beside the sources that the other steps of its partition read. A source
+    /// without a level, or whose level is None, is judged by where the data goes alone.
+    fn with_the_others(&self, m: &Mark, to: &Target) -> Result<(), Error> {
+        if (m.own | m.inherited) & OTHER != 0 || matches!(to.level, None | Some(Level::None)) {
             return Ok(());
         }
-        let bit = self.track(from)?;
-        if let Some(m) = self.stack.last_mut() {
-            m.own |= bit;
+        let group = self.groups.get(&m.query).copied().unwrap_or(0);
+        let protected = matches!(to.level, Some(Level::Organizational | Level::Private));
+        let apart = self.tracked.iter().enumerate().any(|(i, from)| {
+            group & (1u64 << i) != 0
+                && from.level.is_some()
+                && !(from.kind == to.kind && from.key == to.key)
+                && !(may_send(from.level, to.level) && may_send(to.level, from.level))
+        });
+        if apart || (group & OPEN != 0 && protected) {
+            let e = together(m);
+            *self.refused.borrow_mut() = Some(e.clone());
+            return Err(e);
         }
         Ok(())
+    }
+
+    /// The refusal the evaluation ends with, once there is one.
+    pub fn refused(&self) -> Option<Error> {
+        self.refused.borrow().clone()
+    }
+
+    /// The current step read data of `from`.
+    pub fn read(&mut self, from: &Rc<Target>) -> Result<(), Error> {
+        let bit = if followed(from.level) {
+            self.track(from)?
+        } else if from.level == Some(Level::Public) {
+            OPEN
+        } else {
+            0
+        };
+        if let Some(m) = self.stack.last_mut() {
+            m.own |= bit;
+            m.any = true;
+            if m.inherited & OTHER == 0 {
+                *self.groups.entry(Rc::clone(&m.query)).or_insert(0) |= bit;
+            }
+        }
+        Ok(())
+    }
+
+    /// What `carried` says besides its sources ([`Firewall::targets`]), for a step kept with both.
+    pub fn marks(carried: u64) -> u64 {
+        carried & (OTHER | PUBLIC)
+    }
+
+    /// The current step uses a step kept from an earlier evaluation, that carries `t`: it stands for the reads it
+    /// spares, in the partition of its query too.
+    pub fn regroup(&mut self, t: u64) {
+        self.inherit(t);
+        if let Some(m) = self.stack.last_mut() {
+            m.any |= t != 0;
+            if t & OTHER == 0 {
+                let open = if t & PUBLIC != 0 { OPEN } else { 0 };
+                *self.groups.entry(Rc::clone(&m.query)).or_insert(0) |= (t & !PUBLIC) | open;
+            }
+        }
     }
 
     /// The bit of the protected source `from` (followed from now on).

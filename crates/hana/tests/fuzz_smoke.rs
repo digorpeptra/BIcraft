@@ -2,7 +2,7 @@
 //! hang or an unbounded allocation. Every message is read with the size cap the connection uses,
 //! then each part through its parser: result-set metadata, rows of the columns described so far
 //! (every value decoder), errors, field lists, the server's sign-in data and its proof, option
-//! lists. Mirrors the `hana_replies` cargo-fuzz target (docs/fuzzing.md).
+//! lists. Mirrors the `hana_replies` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 use bicraft_hana::auth::{self, SCRAMPBKDF2SHA256, SCRAMSHA256, ServerData};
 use bicraft_hana::fake::{Col, metadata_part, rows_part};

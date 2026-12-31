@@ -165,6 +165,11 @@ impl Dialect for Tsql {
         }
     }
 
+    /// (`operand` is under a `BIN2` collation, whose ranges are of code units)
+    fn beyond_ascii(&self, operand: &str) -> Option<String> {
+        Some(format!("({operand}) LIKE N'%[^ -~]%'"))
+    }
+
     fn never(&self) -> &'static str {
         "1 = 0"
     }
@@ -367,6 +372,8 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
                     function: &|f| f,
                     text: &text,
                     text_column: &|c: &RemoteColumn| sql_text::key(&Tsql, c),
+                    nan: "",
+                    wide_int: "",
                 };
                 let f = match f {
                     ListFn::Count => "COUNT_BIG",
@@ -899,5 +906,23 @@ mod join_tests {
                 assert_eq!(list.matches(name).count(), 1, "{name} in {sql}");
             }
         }
+    }
+
+    /// A text in any case, whatever is beyond ASCII with it, and the rows a condition does not keep.
+    #[test]
+    fn texts_in_any_case_and_contraries() {
+        let bin = "Latin1_General_100_BIN2";
+        let p = Pred::Not(Box::new(Pred::AnyCase {
+            column: "c".into(),
+            values: vec!["O'Neil".into()],
+            collation: Some(bin),
+        }));
+        assert_eq!(
+            sql_text::predicate(&mut Tsql, &p).unwrap(),
+            format!(
+                "CASE WHEN (UPPER(RTRIM([c] COLLATE {bin})) COLLATE {bin} IN (N'O''NEIL') OR ([c] COLLATE {bin}) LIKE \
+                 N'%[^ -~]%') THEN 0 ELSE 1 END = 1"
+            )
+        );
     }
 }

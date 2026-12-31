@@ -1,7 +1,7 @@
 //! File › New's report templates (`template_gallery.rs`): the gallery lists every built-in
 //! template, a category narrows it, the arrow keys move the focus from card to card, and picking
-//! a card replaces the document with the template (`template.new`), after asking when it has
-//! unsaved changes. The source is an engine session run in the test, so the command is the real
+//! a card opens the template in a tab of its own on the desktop; in the browser it replaces the
+//! document (`template.new`), after asking when it has unsaved changes. The source is an engine session run in the test, so the command is the real
 //! one.
 
 use std::path::Path;
@@ -11,10 +11,11 @@ use egui::Key;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
-use super::backstage_tests::{engine_shell, report_session, steps};
+use super::backstage_tests::{engine_shell, engine_shell_for, report_session, steps};
 use super::harness;
 use crate::App;
 use crate::shell::Caps;
+use crate::source::Origin;
 
 fn app(make: impl Fn() -> Session + 'static) -> Harness<'static, App> {
     let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make));
@@ -43,7 +44,7 @@ fn file_new_lists_the_templates_and_creates_one() {
     let mut h = app(|| report_session(1));
     h.get_by_label("Report templates");
     let all = english();
-    assert_eq!(all.len(), 14);
+    assert_eq!(all.len(), 15);
     for t in &all {
         assert!(shows(&h, t), "{} missing", t.name);
     }
@@ -108,6 +109,47 @@ fn a_template_asks_before_replacing_unsaved_changes() {
     let pages: Vec<String> = h.state().page_names().into_iter().map(|p| p.1).collect();
     assert_eq!(pages, retail.pages);
     assert!(h.state().backstage.is_none(), "the new report is shown");
+}
+
+/// On the desktop a template never takes the open report's tab: the report stays in its own, with
+/// its unsaved changes, and the same template picked again is another report.
+#[test]
+fn a_template_opens_in_its_own_tab_beside_the_open_report() {
+    let mut shell = engine_shell_for(Caps::DESKTOP, |o| match o {
+        Origin::Template { id, .. } => {
+            let mut s = Session::new();
+            s.execute("template.new", &serde_json::json!({"id": id})).unwrap();
+            s
+        }
+        _ => {
+            let mut s = report_session(1);
+            s.dirty = true;
+            s
+        }
+    });
+    shell.pick_folder = Some(Box::new(|_, _| {}));
+    let mut app = App::new("en-US", shell);
+    app.open_path(Path::new("r.pbip"));
+    let mut h = harness(app, (1280.0, 2000.0));
+    steps(&mut h, 6);
+    let retail = template("retail");
+    for tabs in [2, 3] {
+        h.get_by_label("File").click();
+        steps(&mut h, 3);
+        h.get_by_label_contains(&format!("{}. ", retail.name)).click();
+        steps(&mut h, 8);
+        assert!(h.state().confirm.is_none(), "nothing is replaced, nothing to ask");
+        assert!(h.state().backstage.is_none(), "the new report is shown");
+        assert_eq!(h.state().doc_tabs().0.len(), tabs);
+        let pages: Vec<String> = h.state().page_names().into_iter().map(|p| p.1).collect();
+        assert_eq!(pages, retail.pages);
+    }
+    let names: Vec<String> = h.state().doc_tabs().0.into_iter().map(|t| t.0).collect();
+    assert_ne!(names[1], names[2], "the two reports have the same name");
+    h.state_mut().switch_doc(0);
+    steps(&mut h, 4);
+    assert_eq!(h.state().page_names().len(), 1);
+    assert!(h.state().doc_tabs().0[0].1, "the unsaved changes are gone");
 }
 
 /// The start screen reads the pictures of the cards in view only: the others wait to be scrolled

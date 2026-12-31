@@ -28,6 +28,8 @@ pub struct ExportData {
     pub kind: &'static str,
     /// `xlsx` or `csv`.
     pub format: &'static str,
+    /// The formatted numbers of a .csv are written in the window's language, not in the report's.
+    pub own_numbers: bool,
     /// The workspace-relative name typed (the browser).
     pub target: String,
     /// The export ran (its answer is shown).
@@ -49,9 +51,19 @@ pub fn open(app: &mut App) {
         visual: sel.visual,
         kind: "summarized",
         format: "xlsx",
+        own_numbers: false,
         target: String::new(),
         ran: false,
     });
+}
+
+/// The report's language and the window's, when they write numbers otherwise: `1,234.50` or `1 234,50`.
+fn languages(app: &App) -> Option<(String, String)> {
+    let model = app.loaded.as_ref()?.snap.pointer("/model/culture")?.as_str()?;
+    let of = bicraft_locale::Locale::find;
+    let (report, window) = (of(model)?, of(&app.ui_tag)?);
+    let marks = |l: &bicraft_locale::Locale| (l.decimal, l.group);
+    (marks(report) != marks(window)).then(|| (model.to_string(), app.ui_tag.clone()))
 }
 
 /// The report's export setting from the snapshot (`AllowSummarized` when unknown).
@@ -164,6 +176,9 @@ fn footer(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang, close: &mut 
         "This report does not allow exporting data.",
         "Ce rapport n'autorise pas l'export des données.",
     );
+    let culture = languages(app)
+        .filter(|_| st.own_numbers && st.format == "csv")
+        .map(|(_, window)| window);
     let view = app.shell.view_exports;
     let dialog = !view && app.shell.pick_save.is_some();
     let name = st.target.trim().to_string();
@@ -190,7 +205,10 @@ fn footer(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang, close: &mut 
     // the browser on a server: the server exports this view's data, the browser downloads it
     if view {
         if footer.ok() {
-            let action = actions::view_export_data(&st.page, &st.visual, st.kind, st.format);
+            let mut action = actions::view_export_data(&st.page, &st.visual, st.kind, st.format);
+            if let Some(c) = culture {
+                action["format_culture"] = serde_json::json!(c);
+            }
             app.export_view("visual.export_data", action, OUTPUT);
             st.ran = true;
         }
@@ -211,7 +229,10 @@ fn footer(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang, close: &mut 
         footer.ok().then_some(name)
     };
     if let Some(to) = go {
-        let c = actions::visual_export_data(&st.page, &st.visual, st.kind, &to);
+        let mut c = actions::visual_export_data(&st.page, &st.visual, st.kind, &to);
+        if let Some(culture) = culture {
+            c.params["format_culture"] = serde_json::json!(culture);
+        }
         let then = if app.shell.download.is_some() {
             Then::Download(OUTPUT, to)
         } else {
@@ -308,6 +329,36 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang) {
     );
     if r.clicked() {
         st.format = "csv";
+    }
+    // (a workbook's numbers are numbers: the spreadsheet writes them in its own language)
+    if st.format == "csv"
+        && let Some((report, window)) = languages(app)
+    {
+        ui.add_space(6.0);
+        ui.label(l.t(
+            "Formatted numbers as written in",
+            "Nombres mis en forme, écrits comme en",
+        ));
+        ui.radio_value(
+            &mut st.own_numbers,
+            false,
+            crate::tr!(
+                l,
+                "the report's language ({language})",
+                "la langue du rapport ({language})",
+                language = report
+            ),
+        );
+        ui.radio_value(
+            &mut st.own_numbers,
+            true,
+            crate::tr!(
+                l,
+                "this window's language ({language})",
+                "la langue de cette fenêtre ({language})",
+                language = window
+            ),
+        );
     }
     if !app.shell.view_exports && app.shell.pick_save.is_none() {
         ui.add_space(10.0);

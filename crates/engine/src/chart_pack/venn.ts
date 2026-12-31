@@ -8,6 +8,7 @@
 
 import { Out, PAD, Prim, cellLabel, cellText, circle, dressed, est, fit, fmtFixed, legend, legendAside, legendFoot, legendRow, legendPlace, legendTitle, line, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, outlined, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
 import { Look, bar, blob, bold, color, dot, minimal, pushCard, valueLabel, ledBy } from "./runtime/style";
+import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { word } from "./runtime/strings";
@@ -24,7 +25,7 @@ export const MATRIX_COMBOS = 40;
 function leftOut(more: number, cut: number, lang: string): string {
     const parts: string[] = [];
     if (more > 0) {
-        parts.push(more === 1 ? word(lang, "1 more set not drawn") : word(lang, "{0} more sets not drawn", more));
+        parts.push(more === 1 ? word(lang, "1 more set not drawn") : word(lang, "{0} more sets not drawn", localNum(fmtFixed(more, 0), lang)));
     }
     if (cut > 0) {
         parts.push(cut === 1 ? word(lang, "1 more combination not drawn") : word(lang, "{0} more combinations not drawn", cut));
@@ -132,6 +133,11 @@ function matrix(sets: VennSet[], colors: string[], lk: Look, o: any, tl: TextOpt
             p.push(m & (1 << j) ? dot(lk, xc, rowY(j), r, colorOf(j), 1) : circle(xc, rowY(j), r, emptyDot, 1));
         }
     }
+    // the names in the height of their rows: smaller, then one row in two, in three…
+    const row = rh / 1.15;
+    const small = row < ns;
+    const nameSize = small ? Math.max(row, SMALLEST) : ns;
+    const every = small ? Math.max(Math.ceil(SMALLEST / row), 1) : 1;
     // a row per set: its name and a bar of its size, which select the set
     let biggest = 1;
     for (const d of drawn) {
@@ -140,7 +146,9 @@ function matrix(sets: VennSet[], colors: string[], lk: Look, o: any, tl: TextOpt
     for (let j = 0; j < n; j++) {
         const s = sets[drawn[j]];
         const y = rowY(j);
-        p.push(dressed(text(ax + lw - 4, y, fit(s.name, ns, lw - 5.5), ns, lk.text, "end"), tg));
+        if (j % every === 0) {
+            p.push(dressed(text(ax + lw - 4, y, fit(s.name, nameSize, lw - 5.5), nameSize, lk.text, "end"), tg));
+        }
         const bw = (s.items.size / biggest) * (sw - 4);
         out.hits.push({ row: s.first, prim: p.length, set: j, n: s.items.size });
         p.push(outlined(bar(lk, ax + lw, y - rh * 0.3, bw, rh * 0.6, colorOf(j), "l"), o, lk));
@@ -451,7 +459,7 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     for (let j = 0; j < ellipses.length && j < k; j++) {
         out.hits.push({ row: sets[drawn[j]].first, prim: p.length, set: j, n: sets[drawn[j]].items.size });
         const m = minimal(lk);
-        p.push(inked(poly(ellipses[j], colors[j], m ? 0.35 : 0.28), "veil", j + 1));
+        p.push(marked(inked(poly(ellipses[j], colors[j], m ? 0.35 : 0.28), "veil", j + 1), "area"));
         if (!m) {
             p.push(pathP(ellipses[j].concat([ellipses[j][0]]), colors[j], bold(lk) ? 3 : 1.5));
         }

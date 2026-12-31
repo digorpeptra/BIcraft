@@ -1,5 +1,5 @@
-//! Tables iterated in the cells of a grouping (`docs/storage-engine.md`, "Tables iterated in the
-//! cells"): `AVERAGEX(VALUES(Store[Name]), [Price])` by product, `RANKX(ALLSELECTED(…), [Price])`,
+//! Tables iterated in the cells of a grouping (`docs/dev/engine.md`, "Measures computed for all the cells"):
+//! `AVERAGEX(VALUES(Store[Name]), [Price])` by product, `RANKX(ALLSELECTED(…), [Price])`,
 //! and the same measures over the rows of a table (`ADDCOLUMNS`, `TOPN`).
 //! Role: evaluate measure row (fast-path)
 //!

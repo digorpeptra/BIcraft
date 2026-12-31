@@ -1,5 +1,5 @@
-//! Data the browser app leaves out of its first download (docs/webui.md, "Parts loaded when asked
-//! for"): the icon gallery, the templates' pictures, the interface's languages,
+//! Data the browser app leaves out of its first download (docs/dev/interface.md, "Parts loaded when asked for"): the
+//! icon gallery, the templates' pictures, the interface's languages,
 //! the maps' detailed layers, the faces that stand in for Calibri. A native build
 //! holds each part as it always did ([`embedded!`]); in the browser the first use of a part asks
 //! for it, the shell fetches it from the page's server and gives it here ([`provide`]).

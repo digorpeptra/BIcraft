@@ -13,7 +13,7 @@
 //! ```
 //! Pages Titles, Widths, Filters, Cross, PageF, Single, Radio. The queries run on the opened
 //! report's engine (`oracles/interaction-oracle/replay.ps1 -Queries DIR/queries.json`). What Desktop
-//! drew is in docs/render.md ("Line shapes, tables and slicers"), what its engine answered in
+//! drew is in docs/dev/render.md ("Line shapes, tables and slicers under Fluent 2"), what its engine answered in
 //! docs/formats/export-data.md ("Text order").
 
 use std::path::Path;

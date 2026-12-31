@@ -1,7 +1,7 @@
 //! Part-of-whole and indicator charts: pie, donut, gauge, KPI, funnel and treemap, laid out like
-//! Power BI Desktop 2.158 (measured with `cargo xtask oracle-gen parts`; docs/render.md).
+//! Power BI Desktop 2.158 (measured with `cargo xtask oracle-gen parts`; docs/dev/render.md, "The other visuals").
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, annulus};
 use crate::charts::{Bx, fit, font, lbl, place_legend, tx, tx_w};
@@ -18,7 +18,7 @@ use crate::nothing::{self, Why};
 /// label in the theme's font.
 const LABEL_PX: f32 = 12.0;
 /// Pie and donut labels under the Fluent 2 base theme: 9.5 pt (12.67 px; Power BI Desktop
-/// 2.161.732.0, docs/render.md "Pie and donut labels").
+/// 2.161.732.0, docs/dev/render.md "Pie and donut, and their labels").
 const FLUENT2_LABEL_PT: f32 = 9.5;
 
 fn label_face(ctx: &Ctx<'_>, px: f32) -> crate::fonts::Font {
@@ -123,7 +123,7 @@ fn slice_text(
 
 /// The total in a donut's hole under a Fluent 2 base theme: Power BI Desktop 2.161.732.0 wrote
 /// it in the labels' units ("910K"), 28 px Segoe UI Semibold in the theme's foreground, centred
-/// in the hole (docs/render.md "Donut total and legends"). Left out when the hole is too narrow
+/// in the hole (docs/dev/render.md "Pie and donut, and their labels"). Left out when the hole is too narrow
 /// for it.
 const DONUT_TOTAL_PX: f32 = 28.0;
 
@@ -256,7 +256,8 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     let vh = (vy0 + vh0 - lb - vy).max(1.0);
     let show_lab = f.labels != Some(false) && vw > 40.0 && vh > 30.0;
     // radius: 80 % of min(w, h) / 2, or with labels / (2 + a logistic of the aspect): BIcraft's
-    // empirical formula, checked against the parts render oracle's pie captures (docs/render.md)
+    // empirical formula, checked against the parts render oracle's pie captures (docs/dev/render.md, "Pie and donut,
+    // and their labels")
     let small = vw.min(vh);
     let denom = if show_lab {
         let hw = vh / vw.max(1.0);
@@ -319,7 +320,16 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
                     a1: a + da + q,
                 };
                 let tip = hits::cd_tip(&cd, s.i.unwrap_or(0), s.j.unwrap_or(0), ctx);
-                cv.hit(ctx.ix.hit(shape, ctx.ix.select(&pt), tip));
+                // (a slice of a value among several is of its measure)
+                let measure = s.j.and_then(|j| cd.series.get(j)).and_then(|x| x.src);
+                let action = match measure.filter(|_| pt.is_empty()) {
+                    // (a slice of a value of the whole visual selects nothing: its menu is about it)
+                    Some(m) if ctx.ix.scope.borrow().panel.is_none() => {
+                        ctx.ix.menu("value", json!({"measure": m}))
+                    }
+                    _ => ctx.ix.select_value(&pt, measure),
+                };
+                cv.hit(ctx.ix.hit(shape, action, tip));
             }
         }
         mids.push(a + da / 2.0);
@@ -396,8 +406,8 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         bottom: vy + vh,
     };
     // the value a label shows: under a highlight its highlighted part (blank: none) and that
-    // part's share of the whole pie (Power BI Desktop 2.161.851.0, 2026-12-18, docs/render.md
-    // "Highlights in ribbon charts, combo lines and pies")
+    // part's share of the whole pie (Power BI Desktop 2.161.851.0, 2026-12-18, docs/dev/render.md
+    // "Highlights and selections")
     let shown = |s: &Slice| -> (Option<f64>, f64) {
         match s.i.and_then(|i| hits::hv(&cd, i, s.j.unwrap_or(0))) {
             Some(h) => {
@@ -727,7 +737,7 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     };
     let half = vw / 2.0;
     // under a Fluent 2 base theme Desktop 2.161.732.0 writes the ends and the target in 16.8 px
-    // and the callout in a light face in its secondary text colour (docs/render.md "Gauge")
+    // and the callout in a light face in its secondary text colour (docs/dev/render.md "Gauge")
     let fluent2 = crate::charts::fluent2_bars(ctx);
     let spx = if fluent2 { FLUENT2_GAUGE_PX } else { 10.67 * 0.92 };
     let lab = get(&f.raw, "labels");
@@ -773,7 +783,8 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     if ang(value) > pi + 1e-3
         && let Some(p) = annulus(cx, cy, inner, r, pi, ang(value))
     {
-        cv.fill_path(&p, ctx.color(0), 1.0);
+        let fill = Rgb::from_value(get(g, "fill_color")).unwrap_or(ctx.color(0));
+        cv.fill_path(&p, fill, 1.0);
     }
     let lcolor = Rgb::from_value(get(lab, "color")).unwrap_or(ctx.muted);
     // the target label's box: an end's label under it is left out
@@ -875,9 +886,13 @@ pub fn gauge_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
 
 /// A classic KPI's value size without `indicator.fontSize` (page px).
 const KPI_VALUE_PX: f32 = 59.7;
+/// Narrower (page px, inside its margins) than any classic KPI seen in Power BI Desktop, which keeps that size
+/// at 200 px and lets a long value overflow: there the value is made as small as it takes to be whole, as
+/// `253.46K` cut on both sides reads `53.46` (G1087).
+const KPI_SEEN_W: f32 = 180.0;
 
-/// A KPI under a Fluent 2 base theme (Power BI Desktop 2.161.732.0, docs/render.md "KPI and
-/// treemap"): the value 28 px Segoe UI Semibold, the goal and distance 16.8 px regular, their
+/// A KPI under a Fluent 2 base theme (Power BI Desktop 2.161.732.0, docs/dev/render.md "KPI"): the value 28 px Segoe
+/// UI Semibold, the goal and distance 16.8 px regular, their
 /// centre 23 px under the value's.
 const KPI_FLUENT2_VALUE_PX: f32 = 28.0;
 const KPI_FLUENT2_GOAL_PX: f32 = 16.8;
@@ -949,7 +964,7 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
             }
         };
         let line: Vec<(f32, f32)> = pts.iter().map(|p| (x(p.0), y(p.1))).collect();
-        let mut area = line.clone();
+        let mut area = crate::sampling::in_pixels(line, cv.scale);
         if let (Some(l), Some(fp)) = (pts.last(), pts.first()) {
             area.push((x(l.0), b.h));
             area.push((x(fp.0), b.h));
@@ -979,6 +994,10 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         .filter(|x| x.is_finite());
     let vpx = match size_pt {
         Some(pt) => clampf(pt as f32 * crate::data::PT, 6.0, 200.0),
+        None if ctx.classic && b.w < KPI_SEEN_W => {
+            let aside = if status.is_some() { 0.194 } else { 0.0 };
+            KPI_VALUE_PX.min(b.w / (per_px + aside)).max(6.0)
+        }
         None if ctx.classic => KPI_VALUE_PX,
         None if fluent2 => KPI_FLUENT2_VALUE_PX.min(b.w * 0.8 / per_px).max(6.0),
         None => clampf((vh * 0.19).min(b.w * 0.8 / per_px), 6.0, 72.0),
@@ -1432,10 +1451,10 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
 /// largest first), which matches the parts render oracle's treemap captures; colours follow the
 /// data's order.
 /// A treemap's tile labels under a Fluent 2 base theme: 14 px regular (Power BI Desktop
-/// 2.161.732.0, docs/render.md "KPI and treemap").
+/// 2.161.732.0, docs/dev/render.md "Funnel and treemap").
 const TREEMAP_FLUENT2_PX: f32 = 14.0;
 /// The name of a treemap's detail at its tile's bottom left under a Fluent 2 base theme: 12.67 px
-/// (Power BI Desktop 2.161.732.0, docs/render.md "Second reading").
+/// (Power BI Desktop 2.161.732.0, docs/dev/render.md "Funnel and treemap").
 const TREEMAP_DETAIL_FLUENT2_PX: f32 = 12.67;
 
 pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
@@ -1468,13 +1487,25 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     // with details (a second category column), each tile sits in its group's block, coloured by
     // its group, the groups in descending order of their totals and the legend listing them
-    // (Power BI Desktop 2.161.732.0, docs/render.md "Second reading")
+    // (Power BI Desktop 2.161.732.0, docs/dev/render.md "Funnel and treemap")
     let groups = treemap_groups(ds, &cd, &items, ctx);
+    // a group's colour: the one the report gives it, else the theme's
+    let group_colors: Vec<Rgb> = groups
+        .iter()
+        .flatten()
+        .enumerate()
+        .map(|(gi, g)| {
+            let own = g.2.first().and_then(|k| items.get(*k));
+            own.and_then(|it| se.pts.get(it.4).copied().flatten())
+                .unwrap_or_else(|| ctx.color(gi))
+        })
+        .collect();
+    let group_color = |gi: usize| group_colors.get(gi).copied().unwrap_or_else(|| ctx.color(gi));
     if let Some(gs) = &groups {
         for (gi, g) in gs.iter().enumerate() {
             for k in &g.2 {
                 if let Some(it) = items.get_mut(*k) {
-                    it.2 = ctx.color(gi);
+                    it.2 = group_color(gi);
                 }
             }
         }
@@ -1484,7 +1515,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         Some(gs) => gs
             .iter()
             .enumerate()
-            .map(|(gi, g)| (g.0.clone(), ctx.color(gi)))
+            .map(|(gi, g)| (g.0.clone(), group_color(gi)))
             .collect(),
         None => items.iter().map(|it| (it.0.clone(), it.2)).collect(),
     };
@@ -1541,9 +1572,13 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         }
     }
     let fluent2 = crate::charts::fluent2_bars(ctx);
-    let px = if fluent2 { TREEMAP_FLUENT2_PX } else { 12.0 };
-    let dpx = if fluent2 { TREEMAP_DETAIL_FLUENT2_PX } else { px };
     let lab = get(&f.raw, "labels");
+    let size = |of: &Value| fin(get(of, "font_size")).map(|s| s.clamp(5.0, 72.0) as f32 * PT);
+    // the names' size and the values', each the report's own when it sets one
+    let own = size(get(&f.raw, "category_labels"));
+    let px = own.unwrap_or(if fluent2 { TREEMAP_FLUENT2_PX } else { 12.0 });
+    let dpx = own.unwrap_or(if fluent2 { TREEMAP_DETAIL_FLUENT2_PX } else { px });
+    let vsize = size(lab);
     let vcolor = Rgb::from_value(get(lab, "color"));
     // the theme's background colour, as the inside labels of bars (`axes::inside_color`)
     let fg = ctx.bg;
@@ -1590,7 +1625,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 let base = ry + rh - dpx * 0.9;
                 tx(cv, ctx, rx + px * 0.55, base, &t, dpx, fg, Anchor::Start);
                 if room > dpx * 4.0 && f.labels == Some(true) {
-                    let vpx = dpx * 0.85;
+                    let vpx = vsize.unwrap_or(dpx * 0.85);
                     let t = fit(ctx, &lbl(it.1, Some(&se.cf(it.4)), f, ctx), rw - dpx * 1.1, vpx);
                     tx(
                         cv,
@@ -1620,13 +1655,14 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 lw,
             );
             if rh > px * 3.0 && f.labels == Some(true) {
-                let vpx = px * 0.85;
+                let vpx = vsize.unwrap_or(px * 0.85);
                 let t = fit(ctx, &lbl(it.1, Some(&se.cf(it.4)), f, ctx), rw - px * 1.1, vpx);
                 tx(
                     cv,
                     ctx,
                     rx + px * 0.55,
-                    ry + rh - 9.0,
+                    // whole over the tile's foot, whatever its size
+                    ry + rh - (vpx * 0.7).max(9.0),
                     &t,
                     vpx,
                     vcolor.unwrap_or(fg),
@@ -1636,7 +1672,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         }
     }
     // each group's name at its block's top left; under Fluent 2 where Desktop 2.161.732.0 put it
-    // (docs/render.md "Third reading"): its line box 5 px in and 3.66 px down, the line box 4/3
+    // (docs/dev/render.md "Funnel and treemap"): its line box 5 px in and 3.66 px down, the line box 4/3
     // of the size tall
     let fluent2 = crate::charts::fluent2_bars(ctx);
     let (dx, dy) = if fluent2 {

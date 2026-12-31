@@ -1,5 +1,5 @@
 //! `cargo xtask corpus verify|fetch|stage`: the pinned corpus of files we author ourselves
-//! (ROADMAP M11.8, docs/corpus.md).
+//! (ROADMAP M11.8, docs/dev/corpus.md).
 //!
 //! `corpus/manifest.json` lists every file with its size and SHA-256. The files live outside the
 //! repository, in the folder named by `BICRAFT_CORPUS` (or `--dir`). `verify` checks each file
@@ -271,7 +271,7 @@ pub fn release_command(owner: &str, repo: &str, tag: &str, out: &Path, m: &Manif
     let mut cmd = format!(
         "gh release create {tag} --repo {owner}/{repo} --title \"Pinned corpus ({tag})\" \
          --notes \"Synthetic Power BI files authored by the BIcraft project, pinned by SHA-256 in \
-         corpus/manifest.json (docs/corpus.md). No client material.\""
+         corpus/manifest.json (docs/dev/corpus.md). No client material.\""
     );
     for f in &m.files {
         if let Ok(a) = asset_name(&f.path) {
@@ -310,7 +310,7 @@ pub fn stage(dir: &Path, out: &Path, m: &Manifest) -> Result<(), String> {
         }
         None => println!(
             "note: the manifest's base_url is not a GitHub release URL; upload the folder where the \
-             corpus is hosted (docs/corpus.md)"
+             corpus is hosted (docs/dev/corpus.md)"
         ),
     }
     Ok(())
@@ -334,7 +334,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
                 println!(
                     "note: no corpus URL configured (set {URL_VAR}, pass --url, or fill the \
                      manifest's base_url); nothing fetched. The corpus is hosted as the \
-                     maintainers decide (docs/corpus.md)."
+                     maintainers decide (docs/dev/corpus.md)."
                 );
                 return Ok(());
             };

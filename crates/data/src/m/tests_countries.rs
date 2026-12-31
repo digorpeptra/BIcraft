@@ -2,8 +2,9 @@
 //! `navigate.rs`): the types detected, the values loaded, and what is remarked when the same texts
 //! read otherwise in another culture. All files are made here.
 
-use super::navigate::{Listed, NavKind, NavOptions, list, navigate};
-use crate::csv::{CsvOptions, read_csv, read_csv_remarked};
+use super::entered::m_literal;
+use super::navigate::{CHECKED_ROWS, Listed, NavKind, NavOptions, list, navigate};
+use crate::csv::{CsvOptions, read_csv, read_csv_of, read_csv_remarked};
 use crate::tempdir::TempDir;
 use crate::value::ole_date;
 use crate::{CellValue, Culture, DataType, Doubt, DoubtKind, SourceOptions, TableData};
@@ -31,6 +32,15 @@ fn listed(bytes: &[u8], model: &str, told: Option<&str>) -> (Listed, TableData) 
     (l, data)
 }
 
+fn texts(t: &TableData, name: &str) -> Vec<String> {
+    let c = t.columns().iter().find(|c| c.name == name).expect("a column");
+    let text = |v: &CellValue| match v {
+        CellValue::Text(t) => t.clone(),
+        v => panic!("{v:?} is no text"),
+    };
+    c.values.iter().map(text).collect()
+}
+
 /// The numbers of a column; a date/time as days.
 fn numbers(t: &TableData, name: &str) -> Vec<f64> {
     let c = t.column(name).unwrap_or_else(|| panic!("no column {name}"));
@@ -53,7 +63,7 @@ fn remark(doubts: &[(usize, Doubt)], column: &str) -> Option<Doubt> {
     doubts
         .iter()
         .map(|(_, d)| d)
-        .find(|d| d.column == column)
+        .find(|d| d.column == column || d.also.iter().any(|c| c == column))
         .cloned()
 }
 
@@ -442,6 +452,136 @@ fn an_import_without_a_culture_says_what_may_read_otherwise() {
     let (t, doubts) = read_csv_remarked(file, &german, true).unwrap();
     assert!(doubts.is_empty(), "{doubts:?}");
     assert_eq!(numbers(&t, "Units"), [1234.0, 12500.0]);
+}
+
+/// A column of numbers or dates that marks for a missing value make text says so; a column of texts, one
+/// given a type and one whose other texts are not numbers do not.
+#[test]
+fn an_import_says_which_columns_are_text_for_their_marks_alone() {
+    let file = b"N,Day,Name,Code,Mixed\n1,2026-01-05,NA,NA,NA\n-,n/a,Ann,7,8\n3.5,2026-02-06,Bob,8,x\n";
+    let mut opts = CsvOptions::new();
+    opts.column_types = vec![("Code".into(), DataType::String)];
+    let (t, doubts) = read_csv_remarked(file, &opts, false).unwrap();
+    assert!(t.columns().iter().all(|c| c.data_type == DataType::String));
+    let told: Vec<_> = doubts
+        .iter()
+        .map(|d| (d.column.as_str(), d.kind, d.text.as_str(), d.row, d.read.as_str()))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("N", DoubtKind::Marks, "-", 2, "double"),
+            ("Day", DoubtKind::Marks, "n/a", 2, "dateTime"),
+        ]
+    );
+}
+
+/// A file that is not Unicode, read by someone of its country and by someone else, with and without a last
+/// line end: its letters, or a remark.
+#[test]
+fn an_import_reads_the_encoding_of_the_readers_country() {
+    let cp1252 = b"Ville;Prix\nN\xeemes;1,5\nOrl\xe9ans;2,5\n";
+    let found = read_csv_of(cp1252, &CsvOptions::new(), "fr-FR", false).unwrap();
+    assert_eq!(texts(&found.data, "Ville"), ["Nîmes", "Orléans"]);
+    assert_eq!(numbers(&found.data, "Prix"), [1.5, 2.5]);
+    assert_eq!((found.code_page, found.doubts), (Some(1252), vec![]));
+    let end = read_csv_of(b"Ville\nLyon\nSarl\xe9", &CsvOptions::new(), "fr-FR", false).unwrap();
+    assert_eq!(texts(&end.data, "Ville"), ["Lyon", "Sarlé"]);
+    let polish = b"Miasto\nGda\xf1sk\n";
+    let found = read_csv_of(polish, &CsvOptions::new(), "pl-PL", false).unwrap();
+    assert_eq!(texts(&found.data, "Miasto"), ["Gdańsk"]);
+    let found = read_csv_of(polish, &CsvOptions::new(), "fr-FR", false).unwrap();
+    assert_eq!(found.doubts[0].kind, DoubtKind::Characters);
+    let given = CsvOptions {
+        code_page: Some(1250),
+        ..CsvOptions::new()
+    };
+    let found = read_csv_of(polish, &given, "fr-FR", false).unwrap();
+    assert_eq!(texts(&found.data, "Miasto"), ["Gdańsk"]);
+    assert_eq!((found.code_page, found.doubts), (None, vec![]));
+    let wide: Vec<u8> = "a\té\n1\t2\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let found = read_csv_of(&wide, &CsvOptions::new(), "", false).unwrap();
+    assert_eq!(numbers(&found.data, "é"), [2.0]);
+}
+
+/// Without a culture, the reader's reads a file it reads whole; one that programs wrote keeps its values.
+#[test]
+fn an_import_takes_the_readers_culture_where_it_reads_as_much() {
+    let read = |file: &str, name: &str| {
+        read_csv_of(file.as_bytes(), &CsvOptions::new(), name, false)
+            .unwrap()
+            .data
+    };
+    let own = read("Day;Units\n05/01/2026;1,5\n06/02/2026;1.234,5\n", "de-DE");
+    assert_eq!(numbers(&own, "Units"), [1.5, 1234.5]);
+    assert_eq!(own.columns()[0].values[0], CellValue::DateTime(46_027.0));
+    // points for decimals, which German would leave as text; commas between the fields
+    for file in [
+        "Day;Units\n2026-01-05;1.5\n2026-02-06;2.25\n",
+        "Day,Units\n2026-01-05,1.500\n2026-02-06,2.250\n",
+    ] {
+        let t = read(file, "de-DE");
+        assert_eq!(numbers(&t, "Units").first(), Some(&1.5), "{file}");
+    }
+}
+
+/// A number read past a separator that is not between thousands is told by the load, wherever its row is
+/// and whichever way the table is read.
+#[test]
+fn a_load_says_which_numbers_have_a_separator_out_of_place() {
+    let dir = TempDir::new("countries-misgrouped");
+    let mut text = String::from("n,m,t\n");
+    for i in 0..CHECKED_ROWS + 50_000 {
+        text.push_str(&format!("{i}.5,\"1,234\",\"x,1\"\n"));
+    }
+    text.push_str("\"1,5\",\"12,345.6\",\"1,5\"\n");
+    std::fs::write(dir.join("late.csv"), text).unwrap();
+    let typed = "{{\"n\", type number}, {\"m\", type number}, {\"t\", type text}}, \"en-US\")";
+    let file = m_literal(&dir.join("late.csv").display().to_string());
+    let tables = [
+        format!("Table.PromoteHeaders(Csv.Document(File.Contents({file}), [Delimiter=\",\"]))"),
+        "#table({\"n\", \"m\", \"t\"}, {{\"0.5\", \"1,234\", \"1,5\"}, {\"1,5\", \"1,234\", \"\"}})"
+            .to_string(),
+    ];
+    for t in tables {
+        let trace = crate::stamp::Trace::new();
+        let opts = SourceOptions {
+            trace: Some(trace.clone()),
+            file_roots: vec![dir.path().to_path_buf()],
+            ..SourceOptions::default()
+        };
+        let m = format!("Table.TransformColumnTypes({t}, {typed}");
+        crate::m::load_m_with(&m, &opts).unwrap();
+        assert_eq!(trace.misgrouped_columns(), [("n".to_string(), 15.0)], "{t}");
+        assert!(trace.rounded_columns().is_empty());
+    }
+}
+
+/// Persian, Urdu and Pashto files: their digits and separators, the year first in Persian. Dates of the solar
+/// calendar, which are not converted, are told, unless one of the column is of our years.
+#[test]
+fn persian_urdu_and_pashto_files_are_read() {
+    let read =
+        |file: &str, name: &str| read_csv_of(file.as_bytes(), &CsvOptions::new(), name, false).unwrap();
+    let persian = read("روز;مقدار\n۲۰۲۶/۰۳/۰۱;۱٬۲۳۴٫۵\n2026/12/31;7.25\n", "fa-IR");
+    assert_eq!(numbers(&persian.data, "روز"), [46_082.0, 46_387.0]);
+    assert_eq!(numbers(&persian.data, "مقدار"), [1234.5, 7.25]);
+    assert!(persian.doubts.is_empty(), "{:?}", persian.doubts);
+    let urdu = read("دن;رقم\n01/03/2026;1,234.5\n31/12/2026;2.5\n", "ur-PK");
+    assert_eq!(numbers(&urdu.data, "دن"), [46_082.0, 46_387.0]);
+    let pashto = read("a;b\n2026/3/1;1.234,5\n2026/12/31;2,5\n", "ps-AF");
+    assert_eq!(numbers(&pashto.data, "b"), [1234.5, 2.5]);
+
+    let solar = read(
+        "d;e;n\n1404/10/10;1404/01/02;1\n1403/12/29;2026/01/02;2\n",
+        "fa-IR",
+    );
+    let told: Vec<_> = solar
+        .doubts
+        .iter()
+        .map(|d| (d.column.as_str(), d.kind, d.text.as_str()))
+        .collect();
+    assert_eq!(told, [("d", DoubtKind::Calendar, "1404/10/10")]);
 }
 
 /// Any text, in any culture: no panic, and a number read is the plain parser's.

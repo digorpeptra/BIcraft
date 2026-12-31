@@ -1,4 +1,4 @@
-//! `--render`: the window drawn with no window, no GPU and no display (docs/desktop.md,
+//! `--render`: the window drawn with no window, no GPU and no display (docs/dev/interface.md,
 //! "Headless render"; docs/gaps.md G39). Runs everywhere (`cargo test`, no `gpu-tests`).
 //! `BICRAFT_DESKTOP_SHOTS=DIR` keeps the PNGs (`headless-*.png`).
 

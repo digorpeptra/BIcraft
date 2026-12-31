@@ -1,5 +1,6 @@
 //! What a screen reader is told in the browser, where eframe drops the accessibility tree egui
-//! builds (docs/webui.md, "Screen readers"): the control the keyboard moved to (its name, what it
+//! builds (docs/dev/interface.md, "Screen readers in the browser"): the control the keyboard moved to (its name,
+//! what it
 //! is, its state and value, its place, the dialog it is in when that is a new one), the state a
 //! key changed there, and the live regions whose text changed. [`Speaker`] reads it from each
 //! frame's accessibility tree, so every pane, dialog and grid is told as the desktop app gives it

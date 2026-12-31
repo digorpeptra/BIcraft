@@ -1,5 +1,5 @@
-//! The BIcraft app's UI, one for every shell (docs/webui.md, "One UI for the desktop and the
-//! browser"): the window ([`App`]), its report pages drawn by `bicraft-render` at the window's
+//! The BIcraft app's UI, one for every shell (docs/dev/interface.md, "One interface, two shells"): the window
+//! ([`App`]), its report pages drawn by `bicraft-render` at the window's
 //! size and DPI with their hit maps, the Model view, the ribbon built from the
 //! engine's command registry (`registry`, `ribbon`, `menus`), the fonts, the chrome's language.
 //! The native window (`apps/bicraft-desktop`) and the browser page (`apps/bicraft-web`) are thin
@@ -8,7 +8,8 @@
 //!
 //! Clicks on a page are mapped with the renderer's hit map to the same `view.interact` actions
 //! the viewer sends, so a slicer click or a cross-filter gives the viewer's result
-//! (`docs/desktop.md`, "Interactions"). No file, thread or socket is needed here: the crate builds
+//! (`docs/dev/interface.md`, "Clicks and scrolling on a page"). No file, thread or socket is needed here: the crate
+//! builds
 //! for wasm32 (`cargo xtask webui check`).
 #![deny(
     clippy::unwrap_used,
@@ -36,6 +37,7 @@ pub mod canvas;
 mod caret;
 pub mod cell_select;
 pub mod chord_label;
+mod colour_picker;
 mod command_tips;
 pub mod conditional_dialog;
 pub mod control;
@@ -68,6 +70,7 @@ mod engine_words;
 pub mod enter_data;
 pub mod export_dialog;
 pub mod faces;
+pub mod fields_dialog;
 pub mod file_access;
 pub mod filter_pane_ui;
 pub mod filters_pane;
@@ -78,27 +81,33 @@ pub mod folder_menu;
 mod follow;
 pub mod fonts;
 pub mod form;
+pub mod form_current;
 mod form_labels;
 pub mod format_pane;
 pub mod formula;
 pub mod gantt_ui;
 pub mod get_data;
 pub mod group_dialog;
+pub mod heat_grid_ui;
 pub mod i18n;
 mod icon_cache;
 pub mod icon_gallery;
 pub mod icons;
+pub mod identity_ui;
 pub mod import_notes;
 pub mod interactions;
 pub mod kept_page;
 pub mod key_tips;
 pub mod keyboard;
 pub mod language;
+pub mod large_results;
 pub mod last_state;
 pub mod lineage_ui;
 pub mod logo;
 pub mod m_box;
+pub mod macros_dialog;
 pub mod map_keys;
+pub mod map_moves;
 pub mod measure_tools;
 pub mod menus;
 pub mod mobile;
@@ -121,8 +130,18 @@ pub mod param_dialog;
 pub mod param_edit;
 pub mod parts;
 pub mod past_currency;
+pub mod pattern_ui;
 pub mod perf_pane;
 pub mod perspective_dialog;
+pub mod phone;
+pub mod phone_choices;
+pub mod phone_filters;
+pub mod phone_foot;
+pub mod phone_home;
+pub mod phone_sheet;
+pub mod phone_tiles;
+pub mod phone_visual;
+pub mod play;
 pub mod plural_rules;
 pub mod point_keys;
 pub mod pq_cache;
@@ -147,6 +166,7 @@ pub mod refresh_policy_dialog;
 pub mod registry;
 pub mod relationships_dialog;
 pub mod remote;
+pub mod repair_banner;
 pub mod ribbon;
 pub mod ribbon_layout;
 pub mod rich;
@@ -175,6 +195,7 @@ pub mod title_row;
 pub mod tmdl_text;
 pub mod tmdl_view;
 pub mod translations_dialog;
+pub mod value_icons_ui;
 pub mod value_slider;
 pub mod value_styles_dialog;
 pub mod view_as;
@@ -186,8 +207,10 @@ pub mod visual_scroll;
 pub mod visual_table;
 pub mod widgets;
 pub mod window_words;
+mod zones_ui;
 
 pub use app::App;
+pub(crate) use bicraft_render::recompose;
 pub(crate) use i18n::{tr, trn};
 
 #[cfg(test)]

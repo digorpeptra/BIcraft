@@ -69,11 +69,7 @@ fn read(s: &Session, p: &Value, step: &str, limit: usize) -> Result<Read, String
 
 impl Read {
     fn cell(&self, column: usize, row: usize) -> Value {
-        self.data
-            .columns()
-            .get(column)
-            .and_then(|c| c.values.get(row))
-            .map_or(Value::Null, crate::preview::cell_json)
+        crate::query_preview::shown_cell(&self.data, column, row)
     }
 
     /// Row `row`'s values over `columns`, as one comparable text.

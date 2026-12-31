@@ -1,4 +1,4 @@
-//! `cargo xtask ci`: the gate (docs/ci.md), and `cargo xtask heavy`, its nightly complement.
+//! `cargo xtask ci`: the gate (docs/dev/checks.md, "The gate"), and `cargo xtask heavy`, its nightly complement.
 //!
 //! The gate runs in groups so the GitHub jobs can run them side by side:
 //!
@@ -69,7 +69,7 @@ const STEPS: &[(&str, Group, StepFn)] = &[
         ])
     }),
     // `fuzz/` is its own workspace, outside the clippy step: check that its targets still compile
-    // against the crates and that its lock file still matches them (docs/fuzzing.md).
+    // against the crates and that its lock file still matches them (docs/dev/checks.md, "The cargo-fuzz targets").
     ("fuzz", Group::Lint, |_| {
         crate::run_cargo(&[
             "check",
@@ -276,9 +276,10 @@ fn doctests(o: &Options) -> Result<(), String> {
     crate::run_cargo(&["test", "--workspace", "--doc", "--", "--quiet"])
 }
 
-/// `cargo xtask heavy [--list | --filter-out]`: the heavy tests only, then the desktop's
-/// screenshot tests when a GPU adapter is there (docs/ci.md, nightly workflow). `--list` prints
-/// them; `--filter-out` prints the nextest filter of every other test (the MSRV job of ci.yml
+/// `cargo xtask heavy [--list | --filter-out | --part N/M]`: the heavy tests only, then the desktop's
+/// screenshot tests when a GPU adapter is there (docs/dev/checks.md, "The nightly run", nightly workflow). `--part`
+/// runs one
+/// share of it ([`heavy::share`]). `--list` prints them; `--filter-out` prints the nextest filter of every other test (the MSRV job of ci.yml
 /// runs nextest itself).
 pub fn cmd_heavy(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--filter-out") {
@@ -298,18 +299,28 @@ pub fn cmd_heavy(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    if let Some(a) = args.first() {
-        return Err(format!(
-            "heavy: unknown argument `{a}` (expected --list or --filter-out)"
-        ));
-    }
+    let (runs, rest) = match args {
+        [] => heavy::share(1, 1),
+        [flag, part] if flag == "--part" => part
+            .split_once('/')
+            .and_then(|(n, of)| Some((n.parse().ok()?, of.parse().ok()?)))
+            .filter(|&(n, of)| (1..=of).contains(&n))
+            .map(|(n, of)| heavy::share(n, of))
+            .ok_or_else(|| format!("heavy: `{part}` is no part (expected N/M, as 1/3)"))?,
+        _ => {
+            return Err(format!(
+                "heavy: unknown arguments `{}` (expected --list, --filter-out or --part N/M)",
+                args.join(" ")
+            ));
+        }
+    };
     if !nextest_installed() {
         return Err(format!(
             "heavy: needs cargo-nextest (cargo install cargo-nextest --version {NEXTEST_VERSION} --locked)"
         ));
     }
     let mut failed = Vec::new();
-    if !heavy::HEAVY.is_empty() {
+    if rest && !heavy::HEAVY.is_empty() {
         let mut c = test_cargo();
         c.args(["nextest", "run", "--workspace"]);
         c.args(TEST_TARGETS);
@@ -318,7 +329,7 @@ pub fn cmd_heavy(args: &[String]) -> Result<(), String> {
             failed.push(e);
         }
     }
-    for r in heavy::LONG_RUNS {
+    for r in &runs {
         let mut c = test_cargo();
         c.envs(r.env.iter().copied());
         // `--workspace` with a package filter, not `-p`: the build is the gate's (same features),
@@ -332,6 +343,10 @@ pub fn cmd_heavy(args: &[String]) -> Result<(), String> {
         if let Err(e) = run(c, &what) {
             failed.push(e);
         }
+    }
+    if !rest {
+        println!("heavy: {} long run(s) asked, {} failed", runs.len(), failed.len());
+        return told(&failed);
     }
     // (after the tests: a build of its own)
     let instructions = work_counts::counted_instructions(false).unwrap_or_else(|e| {
@@ -350,16 +365,22 @@ pub fn cmd_heavy(args: &[String]) -> Result<(), String> {
         println!(
             "heavy: {} heavy test(s) and {} long run(s) passed; {instructions}; {gpu}",
             heavy::HEAVY.len(),
-            heavy::LONG_RUNS.len()
+            runs.len()
         );
-        Ok(())
-    } else {
-        Err(format!(
-            "heavy: {} run(s) failed:\n  {}",
-            failed.len(),
-            failed.join("\n  ")
-        ))
     }
+    told(&failed)
+}
+
+/// An error that names the runs that failed, if any.
+fn told(failed: &[String]) -> Result<(), String> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "heavy: {} run(s) failed:\n  {}",
+        failed.len(),
+        failed.join("\n  ")
+    ))
 }
 
 /// What `gpu-shots` did.

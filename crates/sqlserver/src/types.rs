@@ -199,6 +199,15 @@ impl TypeInfo {
             && info & (0b11 << 24) != 0
     }
 
+    /// Whether the collation is of a language whose capital of `i` is `İ`: Turkish or Azeri, by the
+    /// primary language of its LCID ([MS-LCID] 2.2).
+    fn dotted_i(&self) -> bool {
+        let Some([a, b, ..]) = self.collation else {
+            return false;
+        };
+        matches!(u16::from_le_bytes([a, b]) & 0x3FF, 0x1F | 0x2C)
+    }
+
     /// The binary collation under which the server compares this column's values exactly (up
     /// to trailing spaces), for character data under a collation that does not (`_CI_AS`, a SQL
     /// collation, …): `Latin1_General_100_BIN2`, whose comparison is by code point for Unicode
@@ -216,9 +225,10 @@ impl TypeInfo {
     /// sequences may decode to one character; a code page BIcraft does not know) are compared as
     /// the Unicode text they are read as, `CAST(… AS nvarchar(max))` under
     /// `Latin1_General_100_BIN2` ([`UNICODE_BIN2`]). `None` for a binary collation
-    /// ([`Self::padded_text`]) and for other types.
+    /// ([`Self::padded_text`]), but for a Turkish or Azeri one, under which `UPPER` of `i` is `İ`
+    /// too, and for other types.
     pub fn binary_twin(&self) -> Option<&'static str> {
-        if self.padded_text() {
+        if self.padded_text() && !self.dotted_i() {
             return None;
         }
         self.collation?;
@@ -803,6 +813,9 @@ mod tests {
         }
         // Cyrillic_General_BIN2 (fBinary2): padded, compared as it is
         assert_eq!(twin([0x19, 0x04], [0x00, 0x02]), None);
+        // Turkish_BIN2, Azeri_Latin_100_BIN2: `UPPER` of `i` is `İ` there too
+        assert_eq!(twin([0x1F, 0x04], [0x00, 0x02]), Some(UNICODE_BIN2));
+        assert_eq!(twin([0x2C, 0x04], [0x00, 0x02]), Some(UNICODE_BIN2));
     }
 
     #[test]

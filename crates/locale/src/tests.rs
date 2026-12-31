@@ -415,6 +415,34 @@ fn the_cldr_only_cultures_write_cldrs_formats() {
             "יום חמישי, 29 בפברואר 2024",
             "1.2M",
         ),
+        // (CLDR's, not compared with Desktop)
+        (
+            "fa-IR",
+            "-1,234,567.89",
+            "-ریال\u{a0}1,234,568",
+            "25.6%",
+            "2024/2/29",
+            "پنجشنبه 29 فوریه 2024",
+            "1.2\u{a0}میلیون",
+        ),
+        (
+            "ur-PK",
+            "-1,234,567.89",
+            "-Rs\u{a0}1,234,568",
+            "25.6%",
+            "29/2/2024",
+            "جمعرات، 29 فروری، 2024",
+            "1.2M",
+        ),
+        (
+            "ps-AF",
+            "-1.234.567,89",
+            "-؋\u{a0}1.234.568",
+            "25,6%",
+            "2024/2/29",
+            "پينځنۍ د 2024 د فېبروري 29",
+            "1,2M",
+        ),
     ] {
         let l = Locale::get(culture);
         assert_eq!(l.name, culture);
@@ -431,6 +459,19 @@ fn the_cldr_only_cultures_write_cldrs_formats() {
             [number, currency, pct, short, long, million],
             "{culture}"
         );
+    }
+}
+
+/// The words beside a number shown in millions are worth a million: those of a language that counts by hundreds of
+/// thousands (`15 लाख` for 1.5 million) are not taken for them.
+#[test]
+fn a_count_by_lakhs_gives_no_word_for_a_million() {
+    use display::{Unit, with_unit};
+    for culture in ["hi-IN", "ur-PK"] {
+        let l = Locale::get(culture);
+        let shown = |x: f64, u: Unit| with_unit(x, u, 1, l);
+        assert_eq!(shown(1_200_000.0, Unit::Millions), "1.2M", "{culture}");
+        assert_eq!(shown(1.5e12, Unit::Trillions), "1.5T", "{culture}");
     }
 }
 
@@ -462,12 +503,15 @@ fn thai_years_are_of_the_buddhist_era() {
 
 /// An Arabic country without data of its own takes the first Arabic culture, not English.
 #[test]
-fn arabic_and_hebrew_are_found_by_their_language() {
+fn arabic_hebrew_and_persian_are_found_by_their_language() {
     for (name, want, lcid) in [
         ("ar", "ar-SA", 1025),
         ("ar-KW", "ar-SA", 1025),
         ("ar-EG", "ar-EG", 3073),
         ("he", "he-IL", 1037),
+        ("fa", "fa-IR", 1065),
+        ("ur-IN", "ur-PK", 1056),
+        ("ps", "ps-AF", 1123),
     ] {
         assert_eq!(Locale::get(name).name, want, "{name}");
         assert_eq!(lcid::lcid(name), Some(lcid), "{name}");

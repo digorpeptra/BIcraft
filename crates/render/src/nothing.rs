@@ -1,6 +1,7 @@
 //! What an ordinary visual without anything to draw says: that it has no value, none above zero where
 //! only those are drawn, no item, no room, or not the fields it needs, in its middle
-//! (docs/drawing-limits.md). BIcraft's own visuals say it from their layouts (`cuts.rs`), in the
+//! (docs/dev/render.md, "A visual with nothing to draw"). BIcraft's own visuals say it from their layouts
+//! (`cuts.rs`), in the
 //! same words; the HTML viewer's page as here (`page.html`, `whyNothing`).
 //! Role: format visual warning
 

@@ -1,5 +1,5 @@
-//! The table beside a visual shown as a table (`crate::focus`, docs/desktop.md "Focus mode, Show
-//! as a table, Sort and Spotlight"): its column headers and rows as accessible widgets laid over
+//! The table beside a visual shown as a table (`crate::focus`, docs/dev/interface.md "The visual header, focus mode
+//! and drill"): its column headers and rows as accessible widgets laid over
 //! the drawing. A click on a header sorts the visual by that column, a second one turns the
 //! direction, Shift+click adds the column to the sort; a click on a row selects its data point
 //! as a click on the visual does, Ctrl+click adds it. From the keyboard, Tab goes through the
@@ -132,7 +132,7 @@ fn drawn(app: &App) -> (Vec<Head>, Vec<Row>) {
                 action: match &h.action {
                     HitAction::Send { action, .. } => {
                         // the row itself, not the value of one of its cells
-                        let mut a = action.clone();
+                        let mut a = Value::clone(action);
                         if let Some(o) = a.as_object_mut() {
                             o.remove("measure");
                         }

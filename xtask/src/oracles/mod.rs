@@ -79,9 +79,9 @@ usage: cargo xtask oracle-gen <set> ARGS   (tools/render-oracle/README.md)
   kpis DIR [patch]                       KPI display units per format and magnitude (set `kpis`)
   states DIR [check [CAPTURE_DIR]]       state-selector check (docs/formats/visual-options.md)
   interactions DIR [patch | collect [OUT]]
-                                         interaction oracle (docs/interaction-oracle.md)
-  decomp DIR [patch | collect [OUT]]     decomposition tree oracle (docs/render.md)
-  rendertest DIR [canon]                 the render test report (docs/render.md, G146)
+                                         interaction oracle (docs/dev/interaction-oracle.md)
+  decomp DIR [patch | collect [OUT]]     decomposition tree oracle (docs/dev/render.md)
+  rendertest DIR [canon]                 the render test report (docs/dev/render.md, G146)
 ";
 
 /// `cargo xtask oracle-gen`.

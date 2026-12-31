@@ -1,5 +1,5 @@
-//! Tables loaded by Power Query kept for the next session (`docs/storage-engine.md`, "Tables kept
-//! between sessions", gap G270): the rows of a table a session loaded from its query are written
+//! Tables loaded by Power Query kept for the next session (`docs/dev/memory-and-files.md`, "Tables kept between
+//! sessions", gap G270): the rows of a table a session loaded from its query are written
 //! to one file of a cache folder of this user, and a later session reads them back instead of
 //! running the query, when nothing they came from has changed.
 //!
@@ -466,7 +466,8 @@ pub(crate) fn fuzz(data: &[u8]) {
 const FUZZED_ROWS: usize = 1 << 16;
 
 /// Whether every table a session loads is written, then read back and used so (`BICRAFT_TABLE_READ_BACK=1`):
-/// what the tests run with to go over the tables of a second session (`docs/ci.md`).
+/// what the tests run with to go over the tables of a second session (`docs/dev/checks.md`, "The tables of a second
+/// session").
 fn reads_back() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ASKED.once(|| bicraft_env::var("BICRAFT_TABLE_READ_BACK").is_ok_and(|v| v.trim() == "1"))

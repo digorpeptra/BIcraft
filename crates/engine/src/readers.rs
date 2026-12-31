@@ -20,8 +20,9 @@
 //! the JSON parser (128 levels), M nesting by `bicraft_data::Limits`; nothing here parses XML,
 //! so DTDs and entities are never expanded.
 
+use crate::cdm_manifest::MAX_FILES;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bicraft_model::{Column, DataType, NamedExpression, Partition, Relationship, SemanticModel, Table};
 use serde_json::{Map, Value, json};
@@ -39,6 +40,10 @@ const ZIP_LIMITS: bicraft_opc::ReadLimits = bicraft_opc::ReadLimits {
     max_part_bytes: 512 << 20,
     max_total_bytes: 1 << 30,
 };
+/// [`ZIP_LIMITS`], and on a server a quarter of its memory limit at most.
+fn zip_limits() -> bicraft_opc::ReadLimits {
+    crate::sandbox::zip_limits(ZIP_LIMITS, bicraft_mem::served_limit())
+}
 /// Most connections, queries, entities or tables read from one file.
 pub const MAX_OBJECTS: usize = 10_000;
 
@@ -204,10 +209,16 @@ pub fn read_path(path: &Path) -> Result<Imported, String> {
             let v = parse_json(&bytes, "the JSON file")?;
             if crate::cdm_manifest::is_manifest(&v) {
                 let folder = path.parent().unwrap_or(Path::new(""));
-                let mut total = 0u64;
-                return crate::cdm::read_manifest(&name, &v, folder, &mut |rel| {
-                    schema_document(folder, rel, &mut total)
-                });
+                return crate::cdm::read_manifest(
+                    &name,
+                    &v,
+                    folder,
+                    &mut LakeFolder {
+                        folder,
+                        own: path.file_name().map(PathBuf::from).unwrap_or_default(),
+                        total: 0,
+                    },
+                );
             }
             if v.get("entities").is_some() {
                 return read_bytes(Kind::Cdm, &name, &bytes, None);
@@ -249,12 +260,75 @@ fn schema_document(folder: &Path, rel: &Path, total: &mut u64) -> Result<Value, 
     parse_json(&read_capped(&file, MAX_TEXT_BYTES)?, "the document")
 }
 
-/// Reads a manifest whose schema documents are all `doc` (the readers' fuzz tests).
+/// A manifest's folder on the disk.
+struct LakeFolder<'a> {
+    folder: &'a Path,
+    own: PathBuf,
+    /// What the documents read so far weigh.
+    total: u64,
+}
+
+impl crate::cdm_manifest::Lake for LakeFolder<'_> {
+    fn own(&self) -> PathBuf {
+        self.own.clone()
+    }
+
+    fn document(&mut self, rel: &Path) -> Result<Value, String> {
+        schema_document(self.folder, rel, &mut self.total)
+    }
+
+    fn files(&mut self, rel: &Path) -> Result<Vec<String>, String> {
+        let short = |e: std::io::Error| e.kind().to_string();
+        let root = match self.folder.as_os_str().is_empty() {
+            true => Path::new("."),
+            false => self.folder,
+        };
+        let root = root.canonicalize().map_err(short)?;
+        let from = root.join(rel).canonicalize().map_err(short)?;
+        if !from.starts_with(&root) {
+            return Err("it is outside the folder".into());
+        }
+        let (mut out, mut looked) = (Vec::new(), 0usize);
+        let mut left = vec![(from, String::new())];
+        while let Some((folder, under)) = left.pop() {
+            for entry in std::fs::read_dir(&folder).map_err(short)? {
+                let entry = entry.map_err(short)?;
+                looked = looked.saturating_add(1);
+                if looked > 10 * MAX_FILES || out.len() >= MAX_FILES {
+                    return Err(format!("the folder holds more than {MAX_FILES} files"));
+                }
+                // (a name that is no text is no part of a pattern's path)
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let kind = entry.file_type().map_err(short)?;
+                if kind.is_dir() {
+                    left.push((entry.path(), format!("{under}{name}/")));
+                } else if kind.is_file() {
+                    out.push(format!("{under}{name}"));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Reads a manifest whose documents are all `doc`, over a folder of two files (the readers' fuzz tests).
 pub fn read_manifest_bytes(name: &str, bytes: &[u8], doc: &[u8]) -> Result<Imported, String> {
     let v = parse_json(bytes, "the manifest")?;
-    crate::cdm::read_manifest(name, &v, Path::new("folder"), &mut |_| {
-        parse_json(doc, "the document")
-    })
+    struct Same<'a>(&'a [u8]);
+    impl crate::cdm_manifest::Lake for Same<'_> {
+        fn own(&self) -> PathBuf {
+            PathBuf::from("default.manifest.cdm.json")
+        }
+        fn document(&mut self, _: &Path) -> Result<Value, String> {
+            parse_json(self.0, "the document")
+        }
+        fn files(&mut self, _: &Path) -> Result<Vec<String>, String> {
+            Ok(vec!["2026/01/a.csv".into(), "b.csv".into()])
+        }
+    }
+    crate::cdm::read_manifest(name, &v, Path::new("folder"), &mut Same(doc))
 }
 
 fn dataflow_name(meta: &[u8], fallback: &str) -> String {
@@ -293,6 +367,7 @@ pub fn read_bytes(kind: Kind, name: &str, bytes: &[u8], doc: Option<&[u8]>) -> R
 }
 
 pub(crate) fn parse_json(bytes: &[u8], what: &str) -> Result<Value, String> {
+    crate::sandbox::check_text(bytes).map_err(|e| format!("{what}: {e}"))?;
     let text = text_of(bytes, what)?;
     serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{what}: {e}"))
 }
@@ -684,7 +759,7 @@ fn attribute_text(out: &mut Imported, attributes: &str) -> Option<String> {
 }
 
 fn read_pqt(name: &str, bytes: &[u8]) -> Result<Imported, String> {
-    let pkg = bicraft_opc::Package::read_bytes_with(bytes, &ZIP_LIMITS)
+    let pkg = bicraft_opc::Package::read_bytes_with(bytes, &zip_limits())
         .map_err(|e| format!("the Power Query template cannot be read: {e}"))?;
     let pq = pkg
         .parts
@@ -1034,13 +1109,14 @@ fn num(v: Option<&Value>) -> u64 {
 }
 
 fn read_vpax(name: &str, bytes: &[u8]) -> Result<Imported, String> {
-    let pkg = bicraft_opc::Package::read_bytes_with(bytes, &ZIP_LIMITS)
+    let pkg = bicraft_opc::Package::read_bytes_with(bytes, &zip_limits())
         .map_err(|e| format!("the VPAX file cannot be read: {e}"))?;
     let part = |n: &str| pkg.parts.iter().find(|p| p.name.eq_ignore_ascii_case(n));
     let dax = part("DaxModel.json").ok_or("the VPAX file has no DaxModel.json")?;
     let doc = parse_json(&dax.data, "DaxModel.json")?;
     let bim = match part("Model.bim") {
         Some(p) => {
+            crate::sandbox::check_text(&p.data).map_err(|e| format!("Model.bim: {e}"))?;
             let t = text_of(&p.data, "Model.bim")?;
             Some(
                 bicraft_tmsl::read(t.trim_start_matches('\u{feff}'))

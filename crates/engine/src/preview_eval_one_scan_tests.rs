@@ -1,5 +1,5 @@
-//! Sums that one scan of the facts holds are not read by two (`docs/storage-engine.md`, "One scan for what a visual
-//! shows together", G824): each shape beside the general evaluator, and the scans it made counted.
+//! Sums that one scan of the facts holds are not read by two (`docs/dev/engine.md`, "A kept scan that answers
+//! another question", G824): each shape beside the general evaluator, and the scans it made counted.
 //! Role: check query (test)
 
 use serde_json::{Value, json};

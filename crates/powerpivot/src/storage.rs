@@ -275,6 +275,12 @@ fn column(
         } else {
             values.extend(cells);
         }
+        if values.len() as u64 > backup.limits.max_cells {
+            return Err(Error::Limit(format!(
+                "more than {} cells in the model",
+                backup.limits.max_cells
+            )));
+        }
     }
     Ok((values, storage))
 }

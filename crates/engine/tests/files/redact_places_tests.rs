@@ -129,9 +129,13 @@ fn dry_run_says_the_same(path: &Path, done: &Value, secrets: &[&str]) {
     let dry = run(
         &mut Session::new(),
         "file.redact",
-        json!({"path": path, "dry_run": true}),
+        // (under the name the copy has: the places of a project's files begin with it)
+        json!({"path": path, "out": done["out"], "dry_run": true}),
     );
     assert_eq!(count(), before, "a dry run writes nothing");
+    assert!(dry["check"]["kept_count"].as_u64().unwrap() > 0, "{dry}");
+    assert_eq!(dry["check"], done["check"]);
+    assert_eq!(dry["verified"], false);
     assert_eq!(dry["placeholders"], done["placeholders"]);
     assert_eq!(dry["removed_parts"], done["removed_parts"]);
     assert_eq!(dry["left_out"], done["left_out"]);
@@ -798,22 +802,27 @@ fn native_queries_are_gone() {
     assert_eq!(s.model.as_ref().unwrap().tables.len(), 2);
 }
 
-/// A model's documentation keeps the shape of its queries (`m_source: "redact"`): the names a native SQL
-/// text reads from go where the navigated ones go; the columns, the text's own names and the model's stay.
+/// A model's documentation keeps the shape of its queries (`m_source: "redact"`): the functions, the options' names
+/// and the model's own; no text, native SQL and its literals included, no other name, number or comment.
 #[test]
-fn the_names_of_a_native_query_are_replaced_in_a_models_documentation() {
+fn a_models_documentation_keeps_the_shape_of_its_queries_alone() {
     let dir = TempDir::new("redact-sql-doc");
     let src = dir.join("model.bim");
-    let m = r#"let
-    Source = Sql.Database("h.corp", "Main", [Query = "select Orders.City from [CrmBase].[crm_s].Orders"]),
+    let m = r#"let // asked by Marguerite
+    Source = Sql.Database("h.corp", "Main", [Query = "select Orders.City from [CrmBase].[crm_s].Orders where Customer = 'Hush & Sons'"]),
     Db = Source{[Schema = "navigated_s", Item = "NavigatedOrders", Kind = "Table"]}[Data],
     Text = "with r as (select * from hr_s.Payroll) select City " & "from r join PayrollLines on 1 = 1",
+    MargueritesRows = Table.SelectRows(Db, each [City] = "Quiet Town" and [Margin] > 48151),
     Out = Value.NativeQuery(Source, Text)
 in
     Out"#;
     let doc = json!({"name": "S", "compatibilityLevel": 1567, "model": {"tables": [{"name": "Orders",
         "columns": [{"name": "City", "dataType": "string", "sourceColumn": "City"}],
-        "partitions": [{"name": "Orders", "source": {"type": "m", "expression": m}}]}]}});
+        "partitions": [{"name": "Orders", "source": {"type": "m", "expression": m}}]},
+        {"name": "Older", "columns": [{"name": "City", "dataType": "string", "sourceColumn": "City"}],
+         "partitions": [{"name": "Older", "source": {"type": "query", "dataSource": "Old", "query":
+             "select City from T where Customer = 'Hush & Sons'"}}]}],
+        "dataSources": [{"name": "Old", "connectionString": "Data Source=h.corp"}]}});
     std::fs::write(&src, doc.to_string()).unwrap();
     let out = dir.join("doc.md");
     let mut s = Session::new();
@@ -832,16 +841,88 @@ in
         "Payroll",
         "navigated_s",
         "NavigatedOrders",
+        "Hush",
+        "Marguerite",
+        "Quiet",
+        "Margin",
+        "48151",
     ] {
         assert!(!new.contains(gone), "`{gone}` survives: {new}");
     }
     for kept in [
-        ".City from [",
-        "with r as (",
-        "from r join ",
-        "Kind = ",
-        "schema_",
+        "Sql.Database(\"",
+        "[Query = \"",
+        "Kind = \"Table\"",
+        "each [City] = \"",
+        "[Schema = \"item_",
+        "Value.NativeQuery(",
+        "only the shape is shown",
     ] {
         assert!(new.contains(kept), "`{kept}` changed: {new}");
     }
+}
+
+/// The rows that a deleted table left in the stored data are not in the copy; those of the model's tables stay.
+#[test]
+fn the_stored_files_of_no_table_are_taken_out() {
+    let dir = TempDir::new("redact-old-files");
+    let src = dir.join("shop.pbix");
+    let shop = Path::new(crate::ENGINE).join("tests/vectors/older-versions/0.14.0/Shop.pbix");
+    let mut package = bicraft_opc::Package::read_bytes(&std::fs::read(shop).unwrap()).unwrap();
+    let part = &package.require("DataModel").unwrap().data;
+    let abf = bicraft_xpress9::decompress_datamodel(part, 1 << 28).unwrap();
+    let abf = bicraft_abf::Abf::parse(&abf).unwrap();
+    let files = abf.files().len();
+    let mut w = abf.to_writer().unwrap();
+    for (name, bytes) in [
+        ("1.Payroll (990).Name (991).0.idf", "Ann of Payroll"),
+        ("1.Payroll (990).Name (991).0.idfmeta", "Bob of Payroll"),
+        ("1.Payroll (990).Name (991).dictionary", "Cyd of Payroll"),
+    ] {
+        w.add(
+            &format!("Payroll (990).tbl/992.prt/{name}"),
+            bytes.as_bytes().to_vec(),
+        )
+        .unwrap();
+    }
+    let bytes = w.finish().unwrap();
+    package.put("DataModel", bytes, true);
+    std::fs::write(&src, package.to_bytes().unwrap()).unwrap();
+    let held = |p: &Path| {
+        let package = bicraft_opc::Package::read_bytes(&std::fs::read(p).unwrap()).unwrap();
+        let part = &package.require("DataModel").unwrap().data;
+        bicraft_xpress9::decompress_datamodel(part, 1 << 28).unwrap()
+    };
+    let says = |abf: &[u8]| abf.windows(7).any(|w| w == b"Payroll");
+    assert!(says(&held(&src)));
+    let out = dir.join("red.pbix");
+    let r = redact(&src, &out);
+    let abf = held(&out);
+    assert!(!says(&abf), "{r}");
+    assert_eq!(bicraft_abf::Abf::parse(&abf).unwrap().files().len(), files);
+    let doubts = r["check"]["unchecked"].as_array().unwrap();
+    assert!(doubts.iter().all(|d| d["code"] != "old_files"), "{r}");
+    let rows = |p: &Path| {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": p}));
+        let tables: Vec<String> = s
+            .model
+            .as_ref()
+            .unwrap()
+            .tables
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        // (the copy may list the tables in another order)
+        tables
+            .into_iter()
+            .map(|t| {
+                let rows = run(&mut s, "table.rows", json!({"table": t}))["rows"].clone();
+                (t, rows)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (was, now) = (rows(&src), rows(&out));
+    assert!(was.values().any(|r| !r.as_array().unwrap().is_empty()));
+    assert_eq!(was, now);
 }

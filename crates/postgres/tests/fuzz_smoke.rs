@@ -1,7 +1,7 @@
 //! Fuzz smoke test: mutated backend message streams must give `Err` or messages, never a panic,
 //! a hang or an unbounded allocation, read as PostgreSQL's and as Vertica's (its row
 //! descriptions in both layouts). Mirrors the `pg_messages` cargo-fuzz target
-//! (docs/fuzzing.md). IBM Netezza's messages are read as its connection reads them
+//! (docs/dev/checks.md, "The smoke tests"). IBM Netezza's messages are read as its connection reads them
 //! (`netezza_messages`).
 
 use bicraft_postgres::auth::Scram;

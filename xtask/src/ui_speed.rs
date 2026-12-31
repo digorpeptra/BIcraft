@@ -1,5 +1,6 @@
 //! `cargo xtask ui-speed --base REV [--runs N] [--same-suite] [--clean]`: the UI speed suite
-//! (`crates/ui/src/tests/speed_ui_tests.rs`, docs/ui-perf.md) of an earlier commit against the
+//! (`crates/ui/src/tests/speed_ui_tests.rs`, docs/dev/checks.md, "Comparing two builds") of an earlier commit
+//! against the
 //! working tree's.
 //! Role: compare number (cli)
 //!

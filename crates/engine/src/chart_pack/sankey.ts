@@ -14,7 +14,7 @@
 
 import { Out, PAD, cellLabel, cellNum, cellText, dressed, fit, highlighted, hlNum, langOf, lookOfInput, optBool, optColor, optNum, optionsOf, outlined, poly, rect, rowsOf, shownOr, text, textIn, est } from "./kit";
 import { block, bold, color as colorOf, dim, part, pushCard, textW, ledBy } from "./runtime/style";
-import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
+import { Cut, MAX_ROWS, cut, nothing, sums } from "./runtime/cuts";
 import { snug, wholeOrCut, wide, wrapped } from "./runtime/clear";
 import { nameIn } from "./runtime/room";
 import { word } from "./runtime/strings";
@@ -428,6 +428,7 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     cut(cuts, "Nodes not drawn: {0}", leftNodes.size + bare);
     cut(cuts, "Links not drawn: {0}", leftLinks.size);
     cut(cuts, "Negative values not drawn: {0}", negative);
+    sums(cuts, input, rows.length > 1);
     if (drawn.length === 0) {
         nothing(cuts, any);
         return out;

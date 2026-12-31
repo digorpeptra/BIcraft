@@ -739,3 +739,89 @@ fn what_a_visual_shape_does_not_allow_is_said() {
         let _ = check(&q[..end]);
     }
 }
+
+/// A query of many expressions is not checked past the time its caller has.
+#[test]
+fn a_query_is_not_checked_past_its_time() {
+    let q = "DEFINE MEASURE Sales[a] = NOPE() MEASURE Sales[b] = NOPE() EVALUATE {[a] + [b]}";
+    let codes = |v: &Validation| {
+        v.diagnostics
+            .iter()
+            .map(|d| d.code.to_string())
+            .collect::<Vec<_>>()
+    };
+    let whole = codes(&check(q));
+    assert_eq!(whole, ["unknown-function", "unknown-function"]);
+    let _ends = bicraft_env::deadline::set(Some(std::time::Instant::now()));
+    let late = check(q);
+    assert!(!late.valid);
+    assert_eq!(codes(&late), ["out-of-time"]);
+}
+
+/// "The expression can use any of the defined entities" (<https://learn.microsoft.com/dax/define-statement-dax>): each
+/// definition is evaluated after those it reads, and those that read nothing later stay where they are.
+#[test]
+fn definitions_come_after_those_they_read() {
+    let names = |text: &str| -> Vec<String> {
+        let (q, _) = crate::parse_query(text);
+        let mut q = q.unwrap();
+        crate::put_definitions_in_order(&mut q, &model());
+        q.defines.iter().map(|d| d.name().to_string()).collect()
+    };
+    let first = "TABLE A = FILTER(B, B[Value] > c)";
+    let of = |defines: &str| names(&format!("DEFINE {defines} EVALUATE A"));
+    assert_eq!(
+        of(&format!("{first} VAR d = 1 TABLE B = {{1, 2}} VAR c = 1")),
+        ["B", "c", "A", "d"]
+    );
+    // through a measure, and a column of a table by another of it
+    assert_eq!(
+        of("VAR A = {[m]} VAR c = 1 MEASURE Sales[m] = c + 1"),
+        ["c", "m", "A"]
+    );
+    assert_eq!(
+        of("COLUMN Sales[A] = Sales[b] + 1 COLUMN Sales[b] = 2"),
+        ["b", "A"]
+    );
+    // before a table of the query named like one of the model, the name is the model's
+    assert_eq!(of("VAR A = COUNTROWS(Sales) TABLE Sales = {1}"), ["A", "Sales"]);
+    // a circle stays as it is written
+    assert_eq!(of("VAR A = b VAR b = A"), ["A", "b"]);
+}
+
+/// In its own expression, a table of the query named like one of the model is the model's.
+#[test]
+fn a_query_table_reads_the_model_table_it_hides() {
+    let m = model();
+    let ctx = crate::Context {
+        model: Some(&m),
+        table: None,
+    };
+    let codes = |text: &str| -> Vec<String> {
+        let v = crate::validate_query(text, &ctx);
+        let errors = v
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == crate::Severity::Error);
+        errors.map(|d| d.code.to_string()).collect()
+    };
+    let define = |column: &str| format!("DEFINE TABLE Sales = SELECTCOLUMNS(Sales, \"a\", Sales[{column}])");
+    assert_eq!(
+        codes(&format!(
+            "{} EVALUATE FILTER(Sales, Sales[a] > 1)",
+            define("Amount")
+        )),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        codes(&format!("{} EVALUATE Sales", define("nothing"))),
+        ["unknown-column"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{} EVALUATE FILTER(Sales, Sales[Amount] > 1)",
+            define("Amount")
+        )),
+        ["unknown-column"]
+    );
+}

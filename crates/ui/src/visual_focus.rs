@@ -1,5 +1,5 @@
-//! Keyboard focus on the report canvas's visuals (docs/desktop.md "Keyboard navigation and
-//! screen readers"): each visual of the page shown is a focusable widget, visited in the
+//! Keyboard focus on the report canvas's visuals (docs/dev/interface.md "Moving the focus"): each visual of the page
+//! shown is a focusable widget, visited in the
 //! report's tab order (`tabOrder`, the Selection pane's Tab order view), then in reading order
 //! (top to bottom, left to right). Tab and Shift+Tab move between them (egui's own focus); the
 //! focused visual is selected, as a click selects it, so the canvas keys act on it: the arrows
@@ -61,6 +61,11 @@ pub fn order(app: &App) -> Option<(String, Vec<Stop>)> {
     let mut stops: Vec<(Option<i64>, Stop)> = items
         .iter()
         .filter(|i| i.pickable)
+        // (the ground of a page laid out for a phone is nothing to stop on)
+        .filter(|i| {
+            let v = visuals.get(i.name.as_str());
+            v.is_none_or(|v| v.get(crate::recompose::PANEL).is_none())
+        })
         .map(|i| {
             let v = visuals.get(i.name.as_str());
             let ty = v.and_then(|v| v.get("type")).and_then(Value::as_str);
@@ -109,6 +114,16 @@ pub fn order(app: &App) -> Option<(String, Vec<Stop>)> {
             .then(a.rect.min.x.total_cmp(&b.rect.min.x))
     });
     Some((page, stops.into_iter().map(|(_, s)| s).collect()))
+}
+
+/// [`order`] as the page is drawn: on a phone, that of its layout there.
+pub fn order_drawn(app: &App) -> Option<(String, Vec<Stop>)> {
+    let (page, mut stops) = order(app)?;
+    if let Some(names) = crate::mobile::names(app) {
+        let place = |s: &Stop| names.iter().position(|n| *n == s.name).unwrap_or(usize::MAX);
+        stops.sort_by_key(place);
+    }
+    Some((page, stops))
 }
 
 /// The canvas visual that has the keyboard focus (drawn in the last frame).

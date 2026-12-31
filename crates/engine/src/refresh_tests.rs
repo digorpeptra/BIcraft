@@ -322,7 +322,8 @@ fn partial_refresh_keeps_the_other_tables() {
     let r = run(
         &mut s,
         "model.refresh",
-        json!({"tables": ["Catégorie"], "allow_connectors": "databricks"}),
+        // (in the workspace's answers: this fake makes no result files, and refuses them first)
+        json!({"tables": ["Catégorie"], "allow_connectors": "databricks", "external_links": false}),
     );
     assert_eq!(r["tables"].as_array().unwrap().len(), 1);
     assert_eq!(r["kept"], json!(3), "{r}");
@@ -649,10 +650,45 @@ fn a_refresh_says_which_values_no_longer_read_as_their_type() {
         let r = run(&mut s, "model.refresh", data.clone());
         assert_eq!(r["warnings"], json!([]), "{r}");
         std::fs::write(&file, "Qty,Ref\n2,a\nsoon,b\nn/a,c\n4,d\n").unwrap();
+        // said again as long as the file stays so, though its rows are not read again
+        for reused in [false, true] {
+            let r = run(&mut s, "model.refresh", data.clone());
+            assert_eq!(r["tables"][0]["reused"] == true, reused, "{r}");
+            let said = r["warnings"][0].as_str().unwrap_or_default();
+            assert!(said.contains("'Sales'") && said.contains("`Qty` (2)"), "{r}");
+            assert_eq!(r["tables"][0]["rows"], 4);
+        }
+    }
+}
+
+/// G518: a source that comes back with its header alone empties the table, in a project as in a PBIX, and the
+/// refresh says so once, with the rows there were.
+#[test]
+fn a_refresh_that_empties_a_table_says_so() {
+    let dir = TempDir::new("engine-refresh-emptied");
+    let file = dir.join("sales.csv");
+    let m = format!(
+        "Table.PromoteHeaders(Csv.Document(File.Contents(\"{}\")))",
+        file.display()
+    );
+    for pbix in [false, true] {
+        std::fs::write(&file, "Qty,Ref\n2,a\n3,b\n").unwrap();
+        let project = TempDir::new(&format!("engine-refresh-emptied-{pbix}"));
+        let mut s = project_with_query(&project, &["Qty", "Ref"], &m);
+        let data = json!({"data_root": dir.path()});
+        run(&mut s, "model.refresh", data.clone());
+        if pbix {
+            let path = project.join("s.pbix").display().to_string();
+            run(&mut s, "file.save_as", json!({"path": path}));
+        }
+        std::fs::write(&file, "Qty,Ref\n").unwrap();
+        let r = run(&mut s, "model.refresh", data.clone());
+        assert_eq!(r["tables"][0]["rows"], 0, "{r}");
+        let said = r["warnings"].to_string();
+        assert!(said.contains("'Sales'") && said.contains("it had 2 rows"), "{r}");
+        std::fs::write(&file, "Ref,Qty\n").unwrap();
         let r = run(&mut s, "model.refresh", data);
-        let said = r["warnings"][0].as_str().unwrap_or_default();
-        assert!(said.contains("'Sales'") && said.contains("`Qty` (2)"), "{r}");
-        assert_eq!(r["tables"][0]["rows"], 4);
+        assert!(!r["warnings"].to_string().contains("it had"), "{r}");
     }
 }
 
