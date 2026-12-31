@@ -32,12 +32,14 @@ mod geo_places;
 mod geo_regions;
 mod heavy;
 mod idp_check;
+mod inspiration;
 mod lang;
 mod layers;
 mod load;
 mod messages;
 mod open_bench;
 mod oracles;
+mod page_length;
 mod parity;
 mod parts;
 mod pkg_oracle;
@@ -69,7 +71,7 @@ usage: cargo xtask <command>
 
 commands:
   ci [lint] [test] [webui] [--no-nextest]
-                  the gate (docs/ci.md): lint = fmt --check, conflicts, layers, docs,
+                  the gate (docs/dev/ci.md): lint = fmt --check, conflicts, layers, docs,
                   module-docs, temp-dirs, messages, assets, lang, profiles, clippy -D warnings,
                   fuzz-target check;
                   test = the tests
@@ -78,12 +80,12 @@ commands:
                   wasm32 check.
                   No group runs all three; stops at the first failure
   heavy [--list|--filter-out]
-                  the heavy tests only, with their long loops (nightly; docs/ci.md)
+                  the heavy tests only, with their long loops (nightly; docs/dev/ci.md)
   work-counts [--instructions] [--accept]
                   what some sixty questions cost the DAX evaluator (rows, blocks, passes, steps,
                   bytes) against the reviewed counts, a test of the ordinary suite; --accept
                   writes the new ones; --instructions counts the processor's, under valgrind
-                  (Linux; nightly; docs/ci.md)
+                  (Linux; nightly; docs/dev/ci.md)
   assets          every file under assets/, the bundled fonts and the UI's icons have a row in
                   ATTRIBUTION.md, and no script is outside its places (part of ci lint)
   deny [ARGS]     cargo deny check (licences, sources, advisories, bans; deny.toml) when
@@ -91,18 +93,18 @@ commands:
   corpus verify|fetch [--dir DIR] [--url BASE] | stage --out DIR [--dir DIR]
                   check the corpus files (BICRAFT_CORPUS) against corpus/manifest.json, or
                   download them first (the GitHub release, authenticated by GITHUB_TOKEN or
-                  `gh auth token`; network; docs/corpus.md); stage copies them under their
+                  `gh auth token`; network; docs/dev/corpus.md); stage copies them under their
                   release asset names and prints the upload command (never runs it)
   layers          enforce the crate dependency layering (AGENTS.md layer table)
   map [--out DIR] [--dupes]
                   the code map: per crate and module, lines, roles, public items, commands,
                   fan-in/fan-out and hubs, longest and deepest functions, to target/code-map.md
                   and .json (derived, not committed); --dupes adds near-duplicates, same-purpose
-                  pairs and unused items, ranked with git churn (docs/architecture.md)
+                  pairs and unused items, ranked with git churn (docs/dev/architecture.md)
   lang [--check | --prune | --new TAG NAME]
                   the interface's phrases in the catalogue files of crates/ui/lang/: the template,
                   the French, the missing phrases of each language and what it lacks; --check
-                  writes nothing (part of ci lint; docs/translating.md)
+                  writes nothing (part of ci lint; docs/dev/translating.md)
   messages        errors' texts can be read: no run of spaces, no value as the program writes it;
                   --list prints them all
   temp-dirs       temporary folders come from the guards that remove them, not from a direct
@@ -112,12 +114,12 @@ commands:
                   of xtask/vocabulary.toml, except xtask/map-undocumented.txt (part of ci lint);
                   --list prints today's list of the modules without them
   docs            committed Markdown checks: no Power BI Desktop timing or speed-up
-                  (docs/interoperability.md); parity summaries up to date
+                  (docs/dev/interoperability.md); parity summaries up to date
   doc-commands [--bin PATH] [--only TEXT] [--list]
                   run the bicraft-cli lines and MCP calls of the README, docs/ and skills/ on
-                  synthetic files, and check the options and parameters they name (docs/ci.md)
+                  synthetic files, and check the options and parameters they name (docs/dev/ci.md)
   commands-ui [--check]
-                  write docs/commands-ui.md, the placement table of every engine command (ribbon
+                  write docs/agents/commands-ui.md, the placement table of every engine command (ribbon
                   tab and group, menu or palette, label, icon, shortcut, needs) from commands.rs
   parity [--check]
                   recompute the parity summary of docs/parity-checklist.md and the headline of
@@ -126,23 +128,23 @@ commands:
                   planning docs (not part of ci): gaps.md rows against gaps-open.md entries and
                   history/gaps-done.md, every relative Markdown link and anchor, ROADMAP.md's
                   open-gap counts (--write rewrites them), a new progress-log line when gaps.md changed
-                  since the merge base with main (docs/ci.md)
-  templates import --from DIR [--from DIR]... | thumbs | gallery | check
-                  the built-in report templates (crates/templates/templates/; docs/templates.md): import
+                  since the merge base with main (docs/dev/ci.md)
+  templates import --from DIR [--from DIR]... | inspiration | thumbs | gallery | visuals | check
+                  the built-in report templates (crates/templates/templates/; docs/dev/templates.md): import
                   the design batches, render the thumbnails or every English page for the docs
                   gallery, replay and validate every template
   ui-speed --base REV [--runs 3] [--same-suite] [--clean]
                   the UI speed tests of REV and of the working tree, built in release under
                   <target>/ui-speed and run in turns: medians, ranges and ratios, marked when
-                  the ranges part and the medians are 10 % apart (docs/ui-perf.md); --clean
+                  the ranges part and the medians are 10 % apart (docs/dev/ui-perf.md); --clean
                   removes those builds
   test            cargo test --workspace
   webui [--out DIR] [--wasm-opt]
-                  the browser app bundle (apps/bicraft-web for wasm32 + wasm-bindgen; docs/webui.md)
+                  the browser app bundle (apps/bicraft-web for wasm32 + wasm-bindgen; docs/dev/webui.md)
   webui check     cargo check of the browser app for wasm32 (skipped without the target)
   webcheck record|check [--dir DIR] [--bicraft PATH] [--only WALK] [--tolerance N] [--max-diff F]
                   web viewer walkthroughs and screenshot comparisons with Craft Anything, a
-                  local development aid; skipped without it; not part of ci (docs/webcheck.md)
+                  local development aid; skipped without it; not part of ci (docs/dev/webcheck.md)
   bench [--quick] [--real] [--real-file PATH] [--filter TEXT] [--json PATH]
                   [--no-build] [--cli-only] [--keep]
                   performance benchmarks, in-process and through the release CLI
@@ -163,7 +165,7 @@ commands:
   idp-check [--keycloak DIR] [--dex FILE] [--oauth2-proxy FILE] [--bin BICRAFT]
                   `bicraft-cli serve` and BIcraft's own sign-in against real identity providers
                   run on loopback; skipped with a note without one (re-runs xtask with --features
-                  idp; docs/auth.md, Checked against real providers)
+                  idp; docs/server/auth.md, Checked against real providers)
   csv-bench --csv FILE [--reader m|csv] [--runs N]
                   time and peak memory of the CSV ingestion over the engine bench's Ventes.csv
                   (re-runs xtask in release with --features bench; docs/benchmarks.md)
@@ -183,29 +185,29 @@ commands:
   load --bin BICRAFT [--clients 1,8,32,128] [--duration SECS] [--mix KIND=W,...] [--json OUT]
                   N clients with API tokens on one workspace of `bicraft-cli serve`: viewer reads
                   and MCP calls; throughput, latency percentiles, errors, peak memory
-                  (docs/web-deployment.md, Load tests)
+                  (docs/server/web-deployment.md, Load tests)
   readers gen --rows N --out DIR --bin B | run --bin B --data FILE.pbix [--readers 1,10,50]
                   [--duration SECS] [--slow DAX] [--json OUT]
                   readers of one report on `bicraft-cli serve`, some held to model roles, some gone in
                   the middle: response times, memory, threads, refusals, answers compared with a lone
-                  reader's (docs/web-deployment.md, Many readers)
+                  reader's (docs/server/web-deployment.md, Many readers)
   render-compare DESKTOP_DIR OURS_DIR LAYOUT.json [--json] [--diff DIR]
                   [--min-sim X] [--floors FILE]
                   per-visual scores of `bicraft-cli render` against Power BI Desktop
-                  captures (tools/render-oracle/README.md; docs/render.md)
+                  captures (tools/render-oracle/README.md; docs/dev/render.md)
   oracle-gen synth|grids|parts|slicers|expand|kpis|states|interactions ARGS
                   synthetic reports of the render oracle (tools/render-oracle/README.md)
   font-subset IN.ttf OUT.ttf CHARS
-                  a glyph subset of a TrueType font (the UI's symbol face; docs/design.md)
+                  a glyph subset of a TrueType font (the UI's symbol face; docs/dev/design.md)
   geo-bundle SRC.geojson | --basemap DIR | --regions DIR | --places DIR
                   the country outlines of the offline maps, or the 1:50m layers of the open
                   basemap, from Natural Earth (docs/formats/maps.md)
   desktop-session make|again|check DIR [--bin BICRAFT]
                   everything that waits for Power BI Desktop, in one sitting: the files, the
                   questions and the form; file 3, from the one Desktop saved; the answers against
-                  BIcraft's (docs/desktop-session.md)
+                  BIcraft's (docs/dev/desktop-session.md)
   dax-corpus [--check]
-                  write (or check) crates/dax/tests/oracle/corpus.json (docs/dax-oracle.md)
+                  write (or check) crates/dax/tests/oracle/corpus.json (docs/dev/dax-oracle.md)
   metadata-edit EDIT IN.json OUT.json
                   one TMSL edit of the metadata oracle (docs/formats/metadata-sqlitedb.md)
   storage-compare CASE.dmv.json CASE.stats.json [--verbose]
@@ -225,20 +227,20 @@ commands:
   schema-watch [--json] [--no-diff]
                   compare the $schema versions bicraft writes and vendors with the ones
                   Microsoft publishes (network; exit 0 ok, 1 action needed, 2 failure;
-                  docs/schema-watch.md)
+                  docs/dev/schema-watch.md)
   deploy check|smoke|kind-smoke|controller-smoke [ARGS]
                   Kubernetes packaging of `bicraft-cli serve`: static checks of deploy/, a
                   container-free smoke test, the kind/Helm flow, the workspace controller in
-                  kind (docs/kubernetes.md)
+                  kind (docs/server/kubernetes.md)
   sbom [--out FILE]
                   CycloneDX 1.5 JSON bill of materials of bicraft and bicraft-cli: every crate of
                   their graphs for the release targets, with licence, purl and Cargo.lock checksum;
                   same bytes every run (a timestamp only from SOURCE_DATE_EPOCH); stdout by
-                  default (docs/ci.md)
+                  default (docs/dev/ci.md)
   dist [--out DIR] [--only windows|linux] [--no-build] [--no-smoke]
                   release archives (zip, tar.gz, SHA256SUMS) of the bicraft-cli binary in a
                   folder outside the repo (default ~/bicraft-dist); Linux built in WSL;
-                  smoke-tested from the extracted archives (docs/releasing.md)
+                  smoke-tested from the extracted archives (docs/dev/releasing.md)
   wsl [ci|test|layers|heavy] [ARGS]
                   run that xtask command (default: ci) inside WSL Ubuntu with a
                   Linux-side target dir (~/target/bicraft, or $BICRAFT_WSL_TARGET_DIR);

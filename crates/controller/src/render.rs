@@ -16,7 +16,7 @@ pub const ROOT: &str = "/srv/bicraft";
 /// Where the recovery journals' volume is mounted (`--recovery-dir`; the server writes
 /// `<dir>/<workspace>/`): outside [`ROOT`], so no file listing or download reaches them.
 pub const RECOVERY_DIR: &str = "/var/lib/bicraft/recovery";
-/// Where the embed tokens' secret is mounted (`<dir>/secret`, docs/embedding.md), as in the
+/// Where the embed tokens' secret is mounted (`<dir>/secret`, docs/server/embedding.md), as in the
 /// `bicraft` chart.
 pub const EMBED_DIR: &str = "/etc/bicraft/embed";
 
@@ -153,7 +153,7 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
         p.shutdown_grace_seconds.to_string(),
         "--max-upload-bytes".into(),
         p.max_upload_bytes.clone(),
-        // One JSON line per request, without model data or user ids (docs/kubernetes.md, "Observability").
+        // One JSON line per request, without model data or user ids (docs/server/kubernetes.md, "Observability").
         "--log-format".into(),
         "json".into(),
         "--proxy-user-header".into(),
@@ -210,7 +210,7 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
         args.push("--local-offset".into());
         args.push(p.local_offset.clone());
     }
-    // embedding (docs/embedding.md): the origins that may frame the embed page
+    // embedding (docs/server/embedding.md): the origins that may frame the embed page
     for o in &p.embed_origins {
         args.push("--embed-origin".into());
         args.push(o.clone());
@@ -238,7 +238,7 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
     envs.push(env("BICRAFT_TRUSTED_PROXIES", trusted.join(",")));
     // The gateway has already checked the workspace's grants and says which access it granted in
     // a group; only it can reach the pod (NetworkPolicy) and only its address may send the identity
-    // headers. Readers get the read-only command set (docs/auth.md "Roles").
+    // headers. Readers get the read-only command set (docs/server/auth.md "Roles").
     if main {
         envs.push(env(
             "BICRAFT_AUTH_GRANTS",

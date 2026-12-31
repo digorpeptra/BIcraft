@@ -1,4 +1,4 @@
-//! Compiles the interface's catalogue files (`lang/<tag>.json`, docs/translating.md) into the
+//! Compiles the interface's catalogue files (`lang/<tag>.json`, docs/dev/translating.md) into the
 //! crate: the header of each and, in a file of its own (`lang-<tag>.txt`), its translated phrases,
 //! without the empty ones and the
 //! translators' notes. A new file in the folder is a new language, with no code to change.
@@ -96,7 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
             }
         }
-        // a file of its own: the browser app loads the language chosen (docs/webui.md)
+        // a file of its own: the browser app loads the language chosen (docs/dev/webui.md)
         let part = format!("lang-{}.txt", s(&v, "language"));
         std::fs::write(to.join(&part), &phrases)?;
         writeln!(

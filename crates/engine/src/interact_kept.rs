@@ -1,4 +1,4 @@
-//! What a reader's view keeps between two visits (docs/view-snapshot.md, "Kept between visits"):
+//! What a reader's view keeps between two visits (docs/dev/view-snapshot.md, "Kept between visits"):
 //! the page, the slicers and the filter cards the reader changed, as JSON a server stores for that
 //! reader and gives back to a later view of the same report.
 //!

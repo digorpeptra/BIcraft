@@ -401,7 +401,7 @@ impl Drop for Xvfb {
 }
 
 /// Set to `1` where a window can be shown (the macOS release jobs): the smoke test then starts
-/// the desktop app in a real window (docs/ci.md "macOS").
+/// the desktop app in a real window (docs/dev/ci.md "macOS").
 const WINDOW_VAR: &str = "BICRAFT_SMOKE_WINDOW";
 /// How long the app may take to write its control file.
 const WINDOW_START: Duration = Duration::from_secs(60);

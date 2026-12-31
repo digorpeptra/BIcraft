@@ -1,6 +1,6 @@
 // BIcraft Scatter+ (docs/formats/chart-pack.md "Scatter+"): the `IVisual` class. The roles
-// details, legend, x, y and size; ./scatter lays out the points (or the density cells), the
-// marginal strips, the trend line, the quadrants and the labels. A point selects its row, a
+// details, legend, x, y, size and the measures of thresholds; ./scatter lays out the points (or
+// the density cells), the marginal strips, the trend line, the quadrants, the zones and the labels. A point selects its row, a
 // density cell every row in it. With labels on the selected points, a selection redraws the
 // visual with their labels.
 "use strict";
@@ -8,14 +8,15 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, lineOptions, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
+import { Bands, KINDS, MAX_THRESHOLDS, MAX_ZONES } from "./bands";
+import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, lineOptions, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, optNum } from "./kit";
 import { Look, bold, color as colorOf, mix } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
 import { MAX_LABELS, MAX_POINTS, layoutScatter } from "./scatter";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { card, color, colorRule, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
+import { Card, Slice, card, color, colorRule, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
 import { fillsOfView } from "./runtime/fills";
 import { word } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
@@ -24,6 +25,15 @@ const DETAILS = "Details";
 const X = "X axis";
 const Y = "Y axis";
 const POINTS = "Points";
+const ZONE = "Zone";
+/** The threshold a point on it does not cross: said in the format pane. */
+const RULE = "A point on a threshold belongs to the zone to its right, or above it.";
+const ZONE_COLORS: [string, string][] = [["scale", "From bad to good"], ["tone", "From pale to strong"], ["one", "One zone stands out"]];
+const ZONE_NAMES: [string, string][] = [["inside", "In the zones"], ["legend", "In a legend"], ["none", "None"]];
+const ZONE_COUNTS: [string, string][] = [["share", "Share"], ["count", "Count"], ["none", "None"]];
+const THRESHOLDS: [string, string][] = [["none", "None"], ["value", "Given value"], ["average", "Average of the points"], ["median", "Median of the points"], ["percentile", "Percentile of the points"]];
+/** The format objects of the thresholds, and the letter of their options. */
+const AXES: [string, string][] = [["zonesX", "x"], ["zonesY", "y"]];
 
 function choice(dv: any, object: string, prop: string, items: string[], def: string): string {
     const v = objectValue(dv, object, prop, def);
@@ -38,6 +48,49 @@ function numberOrNull(dv: any, object: string, prop: string): number | null {
 
 function items(list: [string, string][], locale: string): { value: string; displayName: string }[] {
     return list.map(([value, name]) => ({ value, displayName: word(locale, name) }));
+}
+
+/** The values, row by row, of each measure of `role`. */
+function measuresOf(dv: any, role: string): any[][] {
+    const cat = dv && dv.categorical ? dv.categorical : null;
+    const vals: any[] = cat && cat.values && typeof cat.values.length === "number" ? cat.values : [];
+    const out: any[][] = [];
+    for (let i = 0; i < vals.length && i < 64 && out.length < MAX_THRESHOLDS; i++) {
+        const c = vals[i];
+        if (c && c.source && c.source.roles && c.source.roles[role] && Array.isArray(c.values)) {
+            out.push(c.values.slice(0, MAX_POINTS).map(cellOf));
+        }
+    }
+    return out;
+}
+
+/** The settings of the zones as the layout's options. */
+function zoneOptions(dv: any): { [k: string]: any } {
+    const values = (l: [string, string][]) => l.map((x) => x[0]);
+    const out: { [k: string]: any } = {
+        zones: objectValue(dv, "zones", "show", false),
+        zoneColors: choice(dv, "zones", "colors", values(ZONE_COLORS), "scale"),
+        zoneColor: objectValue(dv, "zones", "color", ""),
+        zonePick: objectValue(dv, "zones", "pick", 0),
+        zoneOpacity: objectValue(dv, "zones", "opacity", 20),
+        zoneNames: choice(dv, "zones", "names", values(ZONE_NAMES), "inside"),
+        zoneCount: choice(dv, "zones", "count", values(ZONE_COUNTS), "share"),
+        zonePoints: objectValue(dv, "zones", "points", false),
+        zoneLine: objectValue(dv, "zones", "lineColor", ""),
+    };
+    for (const [object, axis] of AXES) {
+        out[`${axis}LowGood`] = objectValue(dv, object, "lowGood", false);
+        for (let i = 1; i <= MAX_THRESHOLDS; i++) {
+            out[`${axis}At${i}`] = choice(dv, object, `at${i}`, KINDS, "none");
+            out[`${axis}Value${i}`] = objectValue(dv, object, `value${i}`, NaN);
+        }
+    }
+    for (let i = 1; i <= MAX_ZONES; i++) {
+        out[`zoneName${i}`] = objectValue(dv, "zoneList", `name${i}`, "");
+        out[`zoneColor${i}`] = objectValue(dv, "zoneList", `color${i}`, "");
+        out[`zoneOpacity${i}`] = objectValue(dv, "zoneList", `opacity${i}`, NaN);
+    }
+    return out;
 }
 
 export class Visual extends PackVisual implements IVisual {
@@ -116,7 +169,8 @@ export class Visual extends PackVisual implements IVisual {
             formats: formatsOf(this.cols),
             names: this.cols.map((c) => (c ? c.name : "")),
             selected,
-            options: Object.assign(lineOptions(dv), {
+            limits: { x: measuresOf(dv, "xThresholds"), y: measuresOf(dv, "yThresholds") },
+            options: Object.assign(lineOptions(dv), zoneOptions(dv), {
                 markerSize: objectValue(dv, "markers", "size", NaN),
                 markerFill: objectValue(dv, "markers", "fill", true),
                 markerBorder: objectValue(dv, "markers", "border", true),
@@ -171,19 +225,78 @@ export class Visual extends PackVisual implements IVisual {
         let rows: number[];
         if (Array.isArray(hit.rows)) {
             rows = hit.rows.filter((r: any) => typeof r === "number" && r >= 0 && r < MAX_POINTS);
-            tip = [{ displayName: word(this.locale, POINTS), value: formatValue(hit.n, "", this.locale) }];
+            tip = this.zoneLine(hit).concat({ displayName: word(this.locale, POINTS), value: formatValue(hit.n, "", this.locale) });
         } else {
             rows = [hit.row];
             tip = [];
             for (const c of this.cols) {
                 tip = tip.concat(tipLine(c, hit.row, this.locale));
             }
-            tip = tip.concat(tooltipLines(this.tips, hit.row, this.locale));
+            tip = tip.concat(this.zoneLine(hit), tooltipLines(this.tips, hit.row, this.locale));
         }
         this.targetRows.push(typeof hit.row === "number" ? hit.row : -1);
         const ids = rows.map((r) => idOf(this.host, [details, legend], r)).filter((id) => id !== undefined);
         const id = ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids;
         return { id, tip };
+    }
+
+    /** The tooltip's line that says the zone of a point, of a cell or of a name. */
+    private zoneLine(hit: Hit): TooltipItem[] {
+        return typeof hit.zone === "string" ? [{ displayName: word(this.locale, ZONE), value: hit.zone }] : [];
+    }
+
+    /** The cards of the zones: what colours them, the thresholds of each axis and, for each zone there is, its name, colour and opacity. */
+    private zoneCards(k: Look): Card[] {
+        const dv = this.dataView;
+        const L = (text: string, ...args: number[]) => word(this.locale, text, ...args);
+        const o = zoneOptions(dv);
+        const set = AXES.map(([, axis]) => {
+            const kinds = [1, 2, 3, 4].map((i) => o[`${axis}At${i}`]).filter((v) => v !== "none");
+            return Math.min(kinds.length + measuresOf(dv, `${axis}Thresholds`).length, MAX_THRESHOLDS);
+        });
+        const [nx, ny] = set[0] + set[1] === 0 && objectValue(dv, "quadrants", "show", false) ? [1, 1] : set;
+        const list = (n: number) => Array.from({ length: n }, () => 0);
+        const zones = new Bands(o, k, this.locale, list(nx), list(ny), [], null).zones;
+        const show: any = toggle("zones", "show", L("Show"), o.zones);
+        show.description = L(RULE);
+        const cards = [
+            card("zones", L("Threshold zones"), [
+                group("zones_group", L("Threshold zones"), [
+                    show,
+                    dropdown("zones", "colors", L("Zone colors"), o.zoneColors, items(ZONE_COLORS, this.locale)),
+                    color("zones", "color", L("Color"), o.zoneColor || colorOf(k, 0)),
+                    number("zones", "pick", L("Zone that stands out"), o.zonePick, 0, MAX_ZONES),
+                    number("zones", "opacity", L("Opacity (%)"), o.zoneOpacity, 0, 100),
+                    dropdown("zones", "names", L("Zone names"), o.zoneNames, items(ZONE_NAMES, this.locale)),
+                    dropdown("zones", "count", L("Points of each zone"), o.zoneCount, items(ZONE_COUNTS, this.locale)),
+                    toggle("zones", "points", L("Points take the color of their zone"), o.zonePoints),
+                    color("zones", "lineColor", L("Line color"), o.zoneLine || k.text),
+                ]),
+            ]),
+        ];
+        for (const [object, axis] of AXES) {
+            const rows: Slice[] = [];
+            for (let i = 1; i <= MAX_THRESHOLDS; i++) {
+                const v = o[`${axis}Value${i}`];
+                const kind = o[`${axis}At${i}`];
+                rows.push(dropdown(object, `at${i}`, L("Threshold {0}", i), kind, items(THRESHOLDS, this.locale)));
+                rows.push(number(object, `value${i}`, L("Threshold {0}: value or percentile", i), isFinite(v) ? v : kind === "percentile" ? 50 : 0));
+            }
+            rows.push(toggle(object, "lowGood", L("Low values are good"), o[`${axis}LowGood`]));
+            const title = L(axis === "x" ? "X thresholds" : "Y thresholds");
+            cards.push(card(object, title, [group(`${object}_group`, title, rows)]));
+        }
+        if (zones.length > 1) {
+            const rows: Slice[] = [];
+            zones.forEach((z, i) => {
+                const n = i + 1;
+                rows.push(textInput("zoneList", `name${n}`, L("Zone {0}: name", n), o[`zoneName${n}`]));
+                rows.push(color("zoneList", `color${n}`, L("Zone {0}: color", n), z.color));
+                rows.push(number("zoneList", `opacity${n}`, L("Zone {0}: opacity (%)", n), Math.round(z.opacity * 100), 0, 100));
+            });
+            cards.push(card("zoneList", L("Each zone"), [group("zoneList_group", L("Each zone"), rows)]));
+        }
+        return cards;
     }
 
     protected textShown(text: any, k: Look): { [part: string]: TextShown } {
@@ -261,6 +374,6 @@ export class Visual extends PackVisual implements IVisual {
             group("valueAxis_grid", L("Gridlines"), this.gridRows()),
         ]);
         const categoryAxis = card("categoryAxis", L("X axis"), [group("categoryAxis_range", L("Range|axis"), this.rangeRows("categoryAxis"))]);
-        return this.pane([markers, density, marginals, trend, quadrants, labels, legend, valueAxis, categoryAxis], [this.plotAreaCard()]) as any;
+        return this.pane([markers, density, marginals, trend, quadrants, ...this.zoneCards(k), labels, legend, valueAxis, categoryAxis], [this.plotAreaCard()]) as any;
     }
 }

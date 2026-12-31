@@ -1,5 +1,5 @@
 //! Columns whose rows wait to be numbered until a question reads them: the body of the `waiting_columns` cargo-fuzz
-//! target and of its smoke test (docs/fuzzing.md), and its seeds.
+//! target and of its smoke test (docs/dev/fuzzing.md), and its seeds.
 //!
 //! Input: chunks of rows, 14 bytes each: what they are and how they are given, how many rows, the first number, and the
 //! step, the range and the blanks of those after it. So a few bytes stand for tens of thousands of rows, whose numbers

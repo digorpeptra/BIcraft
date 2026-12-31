@@ -1,4 +1,4 @@
-//! The field wells of a visual, as the app's Build pane edits them (docs/design.md §12):
+//! The field wells of a visual, as the app's Build pane edits them (docs/dev/design.md §12):
 //! `visual.move_field` (reorder inside a role, or move to another role), `visual.set_aggregation`
 //! (how a column is summarized) and `visual.set_type` (change the visual's type, its fields moved
 //! to the new type's roles). `visual.bind` and `visual.unbind` are in `report.rs`.

@@ -1,5 +1,5 @@
 //! The server's tests over real sockets, in one binary: each one links
-//! everything the crate uses again (docs/ci.md, "Fewer test binaries"). A test is named after its
+//! everything the crate uses again (docs/dev/ci.md, "Fewer test binaries"). A test is named after its
 //! file (`http_tls::…`). `cargo test` runs them all in one process: a file that changes something
 //! of the whole process (its clock, its memory limit) is a binary of its own, named in `Cargo.toml`.
 

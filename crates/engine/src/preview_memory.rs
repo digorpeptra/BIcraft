@@ -1,4 +1,4 @@
-//! The session's memory budget (`docs/beyond-ram.md`, lot 1): what the session keeps between
+//! The session's memory budget (`docs/dev/beyond-ram.md`, lot 1): what the session keeps between
 //! queries (decoded columns, storage-engine caches) is held under `BICRAFT_MEMORY_BUDGET` or the
 //! session's `dax.memory {budget}`. Without a budget (the default) nothing here does any work.
 
@@ -400,6 +400,8 @@ fn values_bytes(c: &ColData) -> usize {
         .saturating_add(c.values.len_at_most().saturating_mul(each))
         .saturating_add(d.sums.get().map_or(0, bicraft_scan::ValueTable::bytes))
         .saturating_add(d.reals.get().map_or(0, |r| r.as_ref().map_or(0, |v| v.bytes())))
+        .saturating_add(d.units.get().map_or(0, |r| r.as_ref().map_or(0, |v| v.bytes())))
+        .saturating_add(c.derived.rows_bytes())
         .saturating_add(
             d.by_value
                 .get()
@@ -589,6 +591,18 @@ pub(crate) fn enforce(m: &mut Memory, k: Kept<'_>, target: Option<usize>) -> usi
         return cols.saturating_add(cache);
     }
     let order = m.eviction_order();
+    // the numbers by row of the columns that have them by code too: they only save time
+    for key in &order {
+        if cols <= room {
+            return cols.saturating_add(cache);
+        }
+        let of = |c: &ColData| c.derived.rows_bytes();
+        if let Some(freed) = lighten(k.columns, key, of, |c| c.derived.clear_rows()) {
+            cols = cols.saturating_sub(freed);
+            #[cfg(test)]
+            m.evicted_log.push(format!("rows {}.{}", key.0, key.1));
+        }
+    }
     // unpacked codes of columns nobody else holds
     for key in &order {
         if cols <= room {

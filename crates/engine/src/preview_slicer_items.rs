@@ -1,6 +1,6 @@
 //! The blank item of a slicer: the member of a dimension that rows of a related table fall under
 //! when their key matches none of its rows. Power BI Desktop lists a slicer's items with
-//! `CALCULATETABLE(VALUES(column), KEEPFILTERS(…))` (docs/interaction-oracle.md, rule 3), and
+//! `CALCULATETABLE(VALUES(column), KEEPFILTERS(…))` (docs/dev/interaction-oracle.md, rule 3), and
 //! `VALUES` holds that member, so the slicer offers "(Blank)" and selecting it keeps those rows. A
 //! DirectQuery source is asked for the distinct keys of the relationships, not for the related rows.
 //!
@@ -77,10 +77,12 @@ fn told(answer: Result<bool, Fail>) -> Result<bool, String> {
     }
 }
 
-/// [`general::has_blank_member`] in the session's model: the copy a visual is answered over from a source's
+/// [`general::has_blank_member`] in the session's model, as the caller's roles leave it: the copy a visual is answered over from a source's
 /// groups leaves out the relationships of the tables it does not read (`preview_dq_others.rs`).
 fn has_blank_member(ctx: &mut Ctx<'_>, table: &str) -> Result<bool, Fail> {
-    let Some(model) = ctx.st.dq_model.as_ref().and(ctx.s.model.as_ref()) else {
+    let seen = ctx.st.dq_seen.clone();
+    let whole = seen.as_deref().or(ctx.s.model.as_ref());
+    let Some(model) = ctx.st.dq_model.as_ref().and(whole) else {
         return general::has_blank_member(ctx, table);
     };
     let mut st = dq::isolated(ctx.st);
@@ -123,7 +125,9 @@ fn tables_of<'v>(ctx: &Ctx<'_>, v: &'v Visual) -> Vec<&'v str> {
     }
     // (the copy a visual is answered over lacks some relationships: [`has_blank_member`])
     let model = match ctx.st.dq_model {
-        Some(_) => ctx.s.model.as_ref().unwrap_or(ctx.model),
+        Some(_) => (ctx.st.dq_seen.as_deref())
+            .or(ctx.s.model.as_ref())
+            .unwrap_or(ctx.model),
         None => ctx.model,
     };
     let mut ends = model

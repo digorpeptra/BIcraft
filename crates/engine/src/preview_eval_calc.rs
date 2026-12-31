@@ -4,7 +4,7 @@
 //! references of Power BI's visual queries.
 //!
 //! Observed on the Analysis Services engine of Power BI Desktop 2.159 (corpus
-//! `tests/dax_coverage`, see `docs/dax-oracle.md`):
+//! `tests/dax_coverage`, see `docs/dev/dax-oracle.md`):
 //! - a calculation group table has one row per item, in ordinal order: the item column (TMSL
 //!   `sourceColumn` `Name`) and the ordinal column (`Ordinal`);
 //! - an item applies to a **measure reference** evaluated in a filter context where the item

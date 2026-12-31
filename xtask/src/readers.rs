@@ -1,5 +1,5 @@
 //! `cargo xtask readers`: many readers at once on one workspace of `bicraft-cli serve`
-//! (docs/web-deployment.md, "Many readers").
+//! (docs/server/web-deployment.md, "Many readers").
 //! Role: measure http session memory (cli)
 //!
 //! - `gen --rows N --out DIR --bin BICRAFT`: the engine bench's star schema (`Ventes` N rows) with

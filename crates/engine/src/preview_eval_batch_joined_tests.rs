@@ -1,4 +1,4 @@
-//! What the other comparisons of the plan by blocks draw apart, drawn together (`docs/batch-evaluation.md`): variables that hold
+//! What the other comparisons of the plan by blocks draw apart, drawn together (`docs/dev/batch-evaluation.md`): variables that hold
 //! tables, rows as filters, inactive and many-to-many relationships, calculation groups, roles, blanks, amounts beside decimal
 //! numbers and texts of several cases, one in another to any depth, over models that have all of them.
 //!
@@ -544,6 +544,12 @@ fn scalar(r: &mut Draw, depth: u32, vars: &Around) -> String {
             )
         }
     }
+}
+
+/// A measure of any kind.
+pub(super) fn measure(r: &mut Draw) -> String {
+    let depth = 1 + r.below(2) as u32;
+    scalar(r, depth, &Around::default())
 }
 
 pub(super) fn together(r: &mut Draw) -> String {

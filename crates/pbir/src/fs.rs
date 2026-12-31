@@ -54,6 +54,9 @@ pub(crate) fn collect(root: &Path) -> Result<Vec<(String, Vec<u8>)>, Error> {
             });
         }
         let mut next = Vec::new();
+        if depth == 2 {
+            bicraft_env::pause::here("the pages are listed, to be read");
+        }
         for listed in parallel_map(&level, |(dir, rel)| read_folder(dir, rel, &count)) {
             let listed = listed?;
             out.extend(listed.files);
@@ -192,6 +195,7 @@ fn walk_names(dir: &Path, rel: &str, depth: usize, out: &mut Vec<String>) -> Res
         let child = format!("{rel}/{name}");
         let ty = entry.file_type().map_err(|e| io(&entry.path(), e))?;
         if ty.is_dir() {
+            bicraft_env::pause::here("a folder is listed, to be replaced");
             walk_names(&entry.path(), &child, depth + 1, out)?;
         } else if ty.is_file() {
             out.push(child);

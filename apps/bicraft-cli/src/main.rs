@@ -4,7 +4,7 @@
 //! `bicraft-cli help`, of the argument check and of the shell completions.
 //!
 //! JSON goes to stdout, errors to stderr. Exit codes: 0 success / valid, 1 invalid or a command
-//! failed, 2 usage or I/O error (docs/cli.md).
+//! failed, 2 usage or I/O error (docs/agents/cli.md).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -21,7 +21,7 @@ use bicraft_engine::{Session, batch_refs};
 use serde_json::{Map, Value, json};
 
 /// Gives back to the system the memory queries free, which the system's allocator keeps
-/// (docs/beyond-ram.md, "What the allocator keeps").
+/// (docs/dev/beyond-ram.md, "What the allocator keeps").
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -92,7 +92,7 @@ fn hint(args: &[String], msg: &str) -> String {
 }
 
 /// Has the allocator of a server give back what is freed sooner than a program of one user needs: a second after, not four, and
-/// by pages of 4 KiB, not of 2 MiB alone (docs/beyond-ram.md, "What the allocator keeps").
+/// by pages of 4 KiB, not of 2 MiB alone (docs/dev/beyond-ram.md, "What the allocator keeps").
 fn keep_little() {
     #[cfg(target_os = "linux")]
     {
@@ -377,15 +377,16 @@ fn execute_open(session: &mut Session, params: &Value) -> Result<Value, Failure>
         let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
         (USAGE_ERROR, files::explain(&[path], e))
     })?;
-    for w in out
-        .get("warnings")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    say_warnings(&out);
+    Ok(out)
+}
+
+/// What a command's answer warns of, on stderr.
+fn say_warnings(out: &Value) {
+    let list = out.get("warnings").and_then(Value::as_array);
+    for w in list.into_iter().flatten() {
         errln!("bicraft: warning: {}", w.as_str().unwrap_or_default());
     }
-    Ok(out)
 }
 
 fn run(args: &[String]) -> Result<u8, Failure> {
@@ -1265,7 +1266,7 @@ fn mcp(args: &[String]) -> Result<u8, Failure> {
     Ok(OK)
 }
 
-/// `bicraft-cli lsp [--model PATH]`: the language server on stdio (docs/lsp.md).
+/// `bicraft-cli lsp [--model PATH]`: the language server on stdio (docs/agents/lsp.md).
 fn lsp(args: &[String]) -> Result<u8, Failure> {
     let mut options = bicraft_lsp::Options::default();
     let mut it = args.iter();

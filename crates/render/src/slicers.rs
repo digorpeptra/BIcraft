@@ -5,7 +5,7 @@
 //! (`advancedSlicerVisual`) and the text slicer (`textSlicer`).
 //!
 //! Geometry and colours were measured on Desktop's own rendering (`oracles/render-oracle`, the
-//! slicer pages of `docs/render.md`); positions are in body pixels, the body being the visual
+//! slicer pages of `docs/dev/render.md`); positions are in body pixels, the body being the visual
 //! inside its container padding (5 px for slicers).
 
 use std::collections::HashSet;
@@ -41,7 +41,7 @@ const SLIDER_VALUES: usize = 1000;
 const HEADER_C: Rgb = Rgb(0, 0, 0);
 const ITEM_C: Rgb = Rgb(0x66, 0x66, 0x66);
 const BOX_ON_C: Rgb = Rgb(0x21, 0x21, 0x21);
-/// A Fluent 2 slicer's unselected box or ring (Desktop 2.160.1233.0, docs/render.md).
+/// A Fluent 2 slicer's unselected box or ring (Desktop 2.160.1233.0, docs/dev/render.md).
 const FLUENT_BOX_C: Rgb = Rgb(0x79, 0x77, 0x75);
 const PARTIAL_C: Rgb = Rgb(0xc8, 0xc8, 0xc8);
 const INPUT_BORDER_C: Rgb = Rgb(0xea, 0xea, 0xea);
@@ -154,7 +154,7 @@ fn base_text(cv: &mut Canvas, ctx: &Ctx<'_>, s: &str, f: Font, c: Rgb, x: f32, y
     )
 }
 
-/// The slicer state the snapshot gives (`docs/view-snapshot.md`, "slicer").
+/// The slicer state the snapshot gives (`docs/dev/view-snapshot.md`, "slicer").
 struct State {
     mode: String,
     /// The mode was given by the snapshot (else guessed from the type, data and size).
@@ -1053,7 +1053,7 @@ fn range(
 }
 
 /// A range slicer's slider under a Fluent 2 base theme (Power BI Desktop 2.161.732.0, a 300 px
-/// "between" slicer; docs/render.md "Matrices, slicers and dividers"): round handles 24 px across
+/// "between" slicer; docs/dev/render.md "Matrices, slicers and dividers"): round handles 24 px across
 /// with a 2 px outline in the text colour over the background, centred 23.5 px from the
 /// slicer's left and 15.7 px from its right, joined by a 3.5 px track in the text colour.
 const FLUENT2_RANGE_HANDLE: f32 = 24.0;

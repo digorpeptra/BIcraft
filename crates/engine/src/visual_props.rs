@@ -3105,7 +3105,7 @@ pub(crate) fn extract_filters(cfg: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// One filter card of a `filterConfig` as the snapshot lists it (docs/view-snapshot.md, "Filters
+/// One filter card of a `filterConfig` as the snapshot lists it (docs/dev/view-snapshot.md, "Filters
 /// pane"): `{name, field, kind, table, column | measure, function, type, condition, how_created,
 /// hidden, locked}`. `type` is `basic`, `advanced`, `topn` or `relative` for a condition BIcraft reads,
 /// `include` or `exclude` for an Include or Exclude card (`kind: points`, the condition
@@ -3675,7 +3675,7 @@ pub(crate) fn visual_format(s: &mut Session, p: &Value) -> Result<Value, String>
     if !format.is_empty() {
         props.insert("format".into(), Value::Object(format));
     }
-    edit_visual(s, p, |_, _| Ok(Value::Object(props)))
+    crate::identity::format(s, p, |s, p| edit_visual(s, p, |_, _| Ok(Value::Object(props))))
 }
 
 pub(crate) fn visual_props(s: &Session, p: &Value) -> Result<Value, String> {

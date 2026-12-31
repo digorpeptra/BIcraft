@@ -2,10 +2,10 @@
 //! a check box per role of the model, OK) and, while it is on, the banner "Now viewing as: …"
 //! with Stop viewing. Both run `view.interact {action: "view_as"}`: view state, so the model,
 //! the report, the revision and the files never change; the engine applies the roles' row
-//! filters to every evaluation (`docs/view-snapshot.md`, "View as"). On a server each viewer has
+//! filters to every evaluation (`docs/dev/view-snapshot.md`, "View as"). On a server each viewer has
 //! its own View as, which only narrows what that viewer already reads.
 //!
-//! A reader whose server grant names model roles (`view.model_roles`, docs/auth.md "Model
+//! A reader whose server grant names model roles (`view.model_roles`, docs/server/auth.md "Model
 //! roles") sees a second banner, [`served_banner`]: the report is shown under the roles the
 //! server applies, with nothing that turns them off.
 
@@ -297,7 +297,7 @@ pub fn served_roles(app: &App) -> usize {
 }
 
 /// The served-roles banner's words: a count, not the names, as the reader's model part lists no
-/// role (docs/auth.md, "Model roles").
+/// role (docs/server/auth.md, "Model roles").
 pub fn served_text(l: Lang, n: usize) -> String {
     crate::tr!(
         l,

@@ -1,5 +1,5 @@
 //! A filter table over columns of several tables whose rows are not every combination of their values
-//! (`docs/storage-engine.md`, "Values kept together"; G491): the ranges and years a visual
+//! (`docs/dev/storage-engine.md`, "Values kept together"; G491): the ranges and years a visual
 //! filtered by a measure keeps, `TREATAS({("A", 2024), ("B", 2025)}, Product[Range], 'Date'[Year])`.
 //! Role: filter table column
 //!

@@ -893,11 +893,8 @@ fn scatter_switches_to_density_cells_above_the_threshold() {
     );
     let n: u64 = cells.iter().map(|h| h["n"].as_u64().unwrap()).sum();
     assert_eq!(n, 2500, "every point counted in one cell");
-    assert!(
-        cells
-            .iter()
-            .all(|h| h["rows"].as_array().unwrap().len() <= scatter::MAX_CELL_ROWS)
-    );
+    let rows: usize = cells.iter().map(|h| h["rows"].as_array().unwrap().len()).sum();
+    assert_eq!(rows, 2500, "a click on a cell selects every point of it");
     assert!(texts(&above).iter().any(|t| t.contains("density view")));
     // forced off: points again; a lower threshold: cells
     let off = layout(
