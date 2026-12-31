@@ -238,3 +238,44 @@ fn counts_ring_each_bubble_by_its_share_of_the_rows() {
     // against the largest influencer, which holds every row here, the shares are the same
     assert_eq!(relative, absolute);
 }
+
+/// G1227: a key influencers visual speaks the snapshot's language whole, its estimate and its
+/// placeholder; a language that writes no space is broken between its letters, none of it cut.
+#[test]
+fn it_speaks_the_languages_of_the_snapshot() {
+    let english = [
+        "Key influencers",
+        "Top segments",
+        "What drives",
+        "Segments where",
+        "Increase",
+        "BIcraft estimate",
+        "goes up",
+        "tends to",
+        "Average",
+        "Influencers only",
+        "rises by",
+        "rows",
+        "Analyze",
+        "Explain by",
+        "Target",
+        "Computed by",
+        "can draw",
+    ];
+    for lang in ["fr", "de", "es", "it", "nl", "pt", "ja", "zh"] {
+        for (analysis, mode) in [
+            ("key_influencers", "estimate"),
+            ("top_segments", "estimate"),
+            ("key_influencers", "placeholder"),
+        ] {
+            let ki = json!({"analysis": analysis, "target": 0, "explain_by": [1, 2], "goal": "increase",
+                            "mode": mode, "estimate": estimate()});
+            let mut s = page(visual(ki));
+            s["ui"] = json!({"strings_language": lang});
+            let t = all_text(&run(&s));
+            for e in english {
+                assert!(!t.contains(e), "{lang}, {analysis}, {mode}: {e} in\n{t}");
+            }
+        }
+    }
+}

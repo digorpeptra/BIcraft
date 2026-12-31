@@ -1,4 +1,4 @@
-//! Relationship indexes kept by the session between evaluations (`docs/storage-engine.md`,
+//! Relationship indexes kept by the session between evaluations (`docs/dev/engine.md`,
 //! "Relationship indexes").
 //!
 //! A relationship's code map (each code of one end → the code of the other end holding the same

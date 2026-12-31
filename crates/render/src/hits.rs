@@ -2,10 +2,11 @@
 //! does, so a native front end (`apps/bicraft-desktop`) behaves like the live viewer. The
 //! regions and their actions are the ones `crates/view/src/page.html` registers (`ixHit`,
 //! `ixMark`, `ixRect`, `slActs`): the same `view.interact` actions
-//! (`docs/view-snapshot.md`, "Interactions"), the same tooltip rows. Rules stay in the engine:
+//! (`docs/dev/interface.md`, "Selecting data points"), the same tooltip rows. Rules stay in the engine:
 //! a hit only says what was clicked.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use bicraft_locale::collation::TextIdentity;
 use serde_json::{Value, json};
@@ -45,6 +46,21 @@ pub enum HitShape {
     Polygon {
         rings: Vec<Vec<(f32, f32)>>,
     },
+    /// A line of any number of points: what is within `half` of it. One region for the whole line, so what its
+    /// click selects is kept once, not once a segment.
+    Band {
+        points: Vec<(f32, f32)>,
+        half: f32,
+    },
+}
+
+/// How far `p` is from the line through `points`.
+fn to_line(p: (f32, f32), points: &[(f32, f32)]) -> f32 {
+    let alone = points.first().map_or(f32::MAX, |a| to_segment(p, *a, *a));
+    points.windows(2).fold(alone, |best, w| match w {
+        [a, b] => best.min(to_segment(p, *a, *b)),
+        _ => best,
+    })
 }
 
 /// Whether `(px, py)` is inside `rings` (even-odd rule).
@@ -86,8 +102,14 @@ impl HitShape {
                     .collect(),
             };
         }
+        if let HitShape::Band { points, half } = self {
+            return HitShape::Band {
+                points: points.iter().map(|(x, y)| (x + dx, y + dy)).collect(),
+                half: *half,
+            };
+        }
         match *self {
-            HitShape::Polygon { .. } => self.clone(),
+            HitShape::Polygon { .. } | HitShape::Band { .. } => self.clone(),
             HitShape::Rect { x, y, w, h } => HitShape::Rect {
                 x: x + dx,
                 y: y + dy,
@@ -120,6 +142,10 @@ impl HitShape {
     /// The shape as in a mirror: what was at `x` is at `axis - x`.
     fn mirrored(&self, axis: f32) -> HitShape {
         match *self {
+            HitShape::Band { ref points, half } => HitShape::Band {
+                points: points.iter().map(|(x, y)| (axis - x, *y)).collect(),
+                half,
+            },
             HitShape::Polygon { ref rings } => HitShape::Polygon {
                 rings: rings
                     .iter()
@@ -156,6 +182,7 @@ impl HitShape {
     pub fn contains(&self, px: f32, py: f32) -> bool {
         match *self {
             HitShape::Polygon { ref rings } => in_rings(rings, px, py),
+            HitShape::Band { ref points, half } => to_line((px, py), points) <= half,
             HitShape::Rect { x, y, w, h } => px >= x && px <= x + w && py >= y && py <= y + h,
             HitShape::Circle { cx, cy, r } => (px - cx).powi(2) + (py - cy).powi(2) <= r * r,
             HitShape::Sector {
@@ -187,6 +214,7 @@ impl HitShape {
             return 0.0;
         }
         match *self {
+            HitShape::Band { ref points, half } => to_line((px, py), points) - half,
             HitShape::Polygon { ref rings } => {
                 let mut best = f32::MAX;
                 for r in rings {
@@ -238,21 +266,23 @@ impl HitShape {
 
     /// The bounding box `(x, y, w, h)`.
     pub fn bounds(&self) -> (f32, f32, f32, f32) {
-        match *self {
-            HitShape::Polygon { ref rings } => {
-                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                for &(x, y) in rings.iter().flatten() {
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x);
-                    y1 = y1.max(y);
-                }
-                if x1 < x0 {
-                    (0.0, 0.0, 0.0, 0.0)
-                } else {
-                    (x0, y0, x1 - x0, y1 - y0)
-                }
+        let around = |points: &mut dyn Iterator<Item = &(f32, f32)>, half: f32| {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(x, y) in points {
+                x0 = x0.min(x - half);
+                y0 = y0.min(y - half);
+                x1 = x1.max(x + half);
+                y1 = y1.max(y + half);
             }
+            if x1 < x0 {
+                (0.0, 0.0, 0.0, 0.0)
+            } else {
+                (x0, y0, x1 - x0, y1 - y0)
+            }
+        };
+        match *self {
+            HitShape::Polygon { ref rings } => around(&mut rings.iter().flatten(), 0.0),
+            HitShape::Band { ref points, half } => around(&mut points.iter(), half),
             HitShape::Rect { x, y, w, h } => (x, y, w, h),
             HitShape::Circle { cx, cy, r } => (cx - r, cy - r, 2.0 * r, 2.0 * r),
             HitShape::Sector { cx, cy, r1, .. } => (cx - r1, cy - r1, 2.0 * r1, 2.0 * r1),
@@ -266,14 +296,16 @@ pub enum HitAction {
     /// Nothing (a tooltip only).
     None,
     /// A `view.interact` action; `ctrl`: the front end adds `"ctrl": true|false` from the
-    /// click's modifier (slicer items, data points).
-    Send { action: Value, ctrl: bool },
+    /// click's modifier (slicer items, data points). The regions of one mark share the action, which
+    /// names every point it stands for.
+    Send { action: Arc<Value>, ctrl: bool },
     /// The front end asks for more first: `{"kind": "dropdown" | "range" | "relative" |
     /// "text", "page", "visual", …}` (the viewer's popups: `slDropPopup`, `slRangePopup`,
     /// `slRelativePopup`, `slTextPopup`).
     Popup(Value),
     /// No click action of its own; a right click opens a menu about it: `{"kind": "matrix_row",
-    /// "page", "visual", "path": [values], "open": bool|null}` (a matrix row header).
+    /// "page", "visual", "path": [values], "open": bool|null}` (a matrix row header); `"kind":
+    /// "event", "link": string}`: a mark of events over a line chart and the web address it opens.
     Menu(Value),
 }
 
@@ -369,10 +401,10 @@ impl Hit {
         }
     }
 
-    pub(crate) fn moved(&self, dx: f32, dy: f32) -> Hit {
+    pub(crate) fn moved(self, dx: f32, dy: f32) -> Hit {
         Hit {
             shape: self.shape.moved(dx, dy),
-            ..self.clone()
+            ..self
         }
     }
 
@@ -422,19 +454,19 @@ impl Hit {
     pub fn action_for(&self, ctrl: bool) -> Option<Value> {
         match &self.action {
             HitAction::Send { action, ctrl: true } => {
-                let mut a = action.clone();
+                let mut a = Value::clone(action);
                 if let Some(o) = a.as_object_mut() {
                     o.insert("ctrl".into(), Value::Bool(ctrl));
                 }
                 Some(a)
             }
-            HitAction::Send { action, .. } => Some(action.clone()),
+            HitAction::Send { action, .. } => Some(Value::clone(action)),
             _ => None,
         }
     }
 
-    /// The hit as the live viewer's page reads it (`drawing.hits`, docs/view-snapshot.md
-    /// "BIcraft visuals"): its shape (`rect`, `circle` or `poly`; a sector as its bounds), the
+    /// The hit as the live viewer's page reads it (`drawing.hits`, docs/dev/interface.md
+    /// "The older HTML page"): its shape (`rect`, `circle` or `poly`; a sector as its bounds), the
     /// `view.interact` action of a click and whether Ctrl adds, the tooltip rows, and a slicer
     /// item's `check` (G175). A `scroll_view` region (#35) comes as its shape and its `scroll`
     /// data, where the page lays its scroll bar, and a slicer's box as its `popup`, which the page
@@ -442,9 +474,12 @@ impl Hit {
     /// a popup, a tooltip nor a scroll bar.
     pub fn to_json(&self) -> Option<Value> {
         let (action, ctrl) = match &self.action {
-            HitAction::Send { action, ctrl } => (action.clone(), *ctrl),
+            HitAction::Send { action, ctrl } => (Value::clone(action), *ctrl),
             HitAction::None if !self.tip.is_empty() => (Value::Null, false),
             HitAction::Popup(_) => (Value::Null, false),
+            HitAction::Menu(m) if m.get("kind").and_then(Value::as_str) == Some("event") => {
+                (Value::Null, false)
+            }
             HitAction::Menu(m) if m.get("kind").and_then(Value::as_str) == Some("scroll_view") => {
                 return Some(json!({"shape": self.shape_json(), "scroll": m}));
             }
@@ -474,8 +509,19 @@ impl Hit {
         Some(out)
     }
 
-    /// The shape as the page reads it: `rect`, `circle` or `poly` (with its other `rings`); a
-    /// sector as its bounds.
+    /// Whether a click here selects what a click on `other` does, kept once: one more piece of its mark, or its name.
+    fn same_action(&self, other: &Hit) -> bool {
+        let one = match (&self.action, &other.action) {
+            (HitAction::Send { action: a, ctrl: c }, HitAction::Send { action: b, ctrl: d }) => {
+                Arc::ptr_eq(a, b) && c == d
+            }
+            _ => false,
+        };
+        one && self.check.is_none() && other.check.is_none() && self.visual == other.visual
+    }
+
+    /// The shape as the page reads it: `rect`, `circle`, `poly` (with its other `rings`) or
+    /// `line` (what is within `half` of it); a sector as its bounds.
     fn shape_json(&self) -> Value {
         match &self.shape {
             HitShape::Rect { x, y, w, h } => json!({"rect": [x, y, w, h]}),
@@ -491,12 +537,39 @@ impl Hit {
                 }
                 out
             }
+            HitShape::Band { points, half } => {
+                json!({"line": points.iter().map(|(x, y)| json!([x, y])).collect::<Vec<_>>(), "half": half})
+            }
             s @ HitShape::Sector { .. } => {
                 let (x, y, w, h) = s.bounds();
                 json!({"rect": [x, y, w, h]})
             }
         }
     }
+}
+
+/// The hits as the live viewer's page reads them ([`Hit::to_json`]), each with its hit. A region that selects what
+/// the one before does is its shape and `"same": true`, with its `tip` and `stop` when they differ: what a mark
+/// selects may be thousands of points, written once.
+pub fn list_json(hits: &[Hit]) -> impl Iterator<Item = (Value, &Hit)> {
+    let mut before: Option<&Hit> = None;
+    hits.iter().filter_map(move |h| {
+        let out = match before {
+            Some(b) if h.same_action(b) => {
+                let mut out = json!({"shape": h.shape_json(), "same": true});
+                if h.tip != b.tip {
+                    out["tip"] = h.tip.iter().map(|(k, v)| json!([k, v])).collect();
+                }
+                if h.stop.is_some() != b.stop.is_some() {
+                    out["stop"] = json!(h.stop.is_some());
+                }
+                out
+            }
+            _ => h.to_json()?,
+        };
+        before = Some(h);
+        Some((out, h))
+    })
 }
 
 /// The topmost hit under a point (hits are recorded back to front).
@@ -525,6 +598,10 @@ pub struct Scope {
     pub selected: Vec<Point>,
     /// The keys of their values ([`sel_key`], by `identity`).
     selected_keys: Vec<Vec<(usize, SelKey)>>,
+    /// The data rows they match, and the parts of a heat map they came from (`interaction.selected`): a
+    /// scatter chart's points and cells are told by them. `None` without a selection.
+    pub(crate) selected_rows: Option<std::sync::Arc<std::collections::HashSet<usize>>>,
+    pub(crate) selected_parts: Option<Vec<Value>>,
     /// Which texts are one value in the model's language.
     identity: TextIdentity,
     /// The small-multiple panel being drawn: the visual's split data column and the panel's
@@ -591,6 +668,15 @@ impl Ix {
                     .collect()
             })
             .collect();
+        let selected = get(get(v, "interaction"), "selected");
+        s.selected_rows = get(selected, "rows")
+            .as_array()
+            .filter(|_| !s.selected.is_empty())
+            .map(|l| {
+                let of = |r: &Value| r.as_u64().and_then(|r| usize::try_from(r).ok());
+                std::sync::Arc::new(l.iter().filter_map(of).collect())
+            });
+        s.selected_parts = (!s.selected.is_empty()).then(|| arr(get(selected, "parts")).to_vec());
         s.identity = identity;
         s.selected_keys = s.selected.iter().map(|p| keys_of(identity, p)).collect();
     }
@@ -678,7 +764,10 @@ impl Ix {
             };
             o.insert("measure".into(), json!(m));
         }
-        HitAction::Send { action, ctrl: true }
+        HitAction::Send {
+            action: Arc::new(action),
+            ctrl: true,
+        }
     }
 
     /// A slicer action (`slicer_toggle` with `value`, `slicer_select_all`, …).
@@ -693,7 +782,7 @@ impl Ix {
             a["value"] = value.cloned().unwrap_or(Value::Null);
         }
         HitAction::Send {
-            action: a,
+            action: Arc::new(a),
             ctrl: toggle,
         }
     }
@@ -729,7 +818,10 @@ impl Ix {
         if !self.on() {
             return HitAction::None;
         }
-        HitAction::Send { action, ctrl: false }
+        HitAction::Send {
+            action: Arc::new(action),
+            ctrl: false,
+        }
     }
 
     pub fn hit(&self, shape: HitShape, action: HitAction, tip: Vec<(String, String)>) -> Option<Hit> {
@@ -821,6 +913,12 @@ impl ScrollView {
 /// column shown, beside its first row under the visual's name).
 pub fn across_key(visual: &str) -> String {
     format!("{visual}\u{1f}across")
+}
+
+/// The keys of a map's view in `RenderOptions::scroll`: its centre across and down
+/// ([`crate::chart_pack::map::UNIT`]) and the world's side in pixels, whole numbers.
+pub fn map_keys(visual: &str) -> [String; 3] {
+    ["x", "y", "side"].map(|part| format!("{visual}\u{1f}map-{part}"))
 }
 
 /// The key of a chart legend's scroll position in `RenderOptions::scroll` (the first entry shown),
@@ -979,7 +1077,7 @@ pub fn cd_tip(cd: &ChartData, i: usize, j: usize, ctx: &Ctx<'_>) -> Vec<(String,
     };
     rows.push((label, fmt(se.vals.get(i).copied().flatten())));
     if let Some(h) = se.hvals.as_ref().map(|h| h.get(i).copied().flatten()) {
-        rows.push((highlighted(ctx), fmt(h)));
+        rows.push((ctx.own("highlighted"), fmt(h)));
     }
     rows.extend(err_tip(se, i, ctx));
     rows
@@ -998,18 +1096,11 @@ fn err_tip(se: &crate::data::Series, i: usize, ctx: &Ctx<'_>) -> Vec<(String, St
     let (up, down) = crate::error_text::texts(how, v, u, l, &|x| cell_as(&json!(x), &se.cf(i), ctx), &|x| {
         ctx.loc.percent(x, 0, 1)
     });
-    let fr = ctx.ui_lang == "fr";
     let ranged = how == crate::error_text::BoundFormat::Range && u.is_some() && l.is_some();
-    let upper = match (ranged, fr) {
-        (true, false) => "Error range",
-        (true, true) => "Plage d'erreur",
-        (false, false) => "Upper bound",
-        (false, true) => "Borne supérieure",
-    };
-    let lower = if fr { "Borne inférieure" } else { "Lower bound" };
-    [(upper, up), (lower, down)]
+    let upper = if ranged { "error_range" } else { "error_upper" };
+    [(upper, up), ("error_lower", down)]
         .into_iter()
-        .filter_map(|(name, t)| Some((name.to_string(), t?)))
+        .filter_map(|(name, t)| Some((ctx.own(name), t?)))
         .collect()
 }
 
@@ -1047,21 +1138,11 @@ pub fn line_tip(
             && rows.len() < max
         {
             let part = h.map_or_else(|| ctx.blank(), |h| cell_as(&json!(h), &se.cf(i), ctx));
-            rows.push((highlighted(ctx), part));
+            rows.push((ctx.own("highlighted"), part));
             marks.push(None);
         }
     }
     (head, rows, marks)
-}
-
-/// The label of a tooltip's highlighted part.
-fn highlighted(ctx: &Ctx<'_>) -> String {
-    if ctx.ui_lang == "fr" {
-        "Surligné"
-    } else {
-        "Highlighted"
-    }
-    .to_string()
 }
 
 /// A cell as the viewer's `fmtCell` writes it.
@@ -1214,6 +1295,51 @@ mod tests {
         );
     }
 
+    /// The pieces of one mark are sent with what it selects written once; another mark has its own, though it
+    /// selects the same.
+    #[test]
+    fn a_mark_of_many_pieces_is_sent_its_action_once() {
+        let action = |v: &str| Arc::new(json!({"action": "select", "point": [{"c": 0, "v": v}]}));
+        let (a, b) = (action("a"), action("a"));
+        let hit = |x: f32, action: &Arc<Value>, tip: &str| Hit {
+            visual: "V".into(),
+            shape: HitShape::Circle {
+                cx: x,
+                cy: 0.0,
+                r: 4.0,
+            },
+            action: HitAction::Send {
+                action: action.clone(),
+                ctrl: true,
+            },
+            tip: vec![("K".into(), tip.into())],
+            tip_head: None,
+            tip_marks: Vec::new(),
+            item: None,
+            check: None,
+            cell: None,
+            stop: None,
+        };
+        let hits = [
+            hit(0.0, &a, "a"),
+            hit(9.0, &a, "a"),
+            hit(12.0, &a, "name"),
+            hit(18.0, &b, "a"),
+        ];
+        let sent: Vec<Value> = list_json(&hits).map(|(j, _)| j).collect();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[0]["action"], *a);
+        assert_eq!(
+            sent[1],
+            json!({"shape": {"circle": [9.0, 0.0, 4.0]}, "same": true})
+        );
+        assert_eq!(
+            sent[2],
+            json!({"shape": {"circle": [12.0, 0.0, 4.0]}, "same": true, "tip": [["K", "name"]]})
+        );
+        assert_eq!(sent[3]["action"], *b);
+    }
+
     /// Moved from the engine's viewer drawings with `Hit::to_json` (the viewer's high-contrast
     /// pages use it too).
     #[test]
@@ -1224,7 +1350,7 @@ mod tests {
                 rings: vec![vec![(0.0, 0.0), (4.0, 0.0), (4.0, 3.0)]],
             },
             action: HitAction::Send {
-                action: json!({"action": "select", "point": [{"c": 0, "v": "a"}]}),
+                action: Arc::new(json!({"action": "select", "point": [{"c": 0, "v": "a"}]})),
                 ctrl: true,
             },
             tip: vec![("K".into(), "a".into())],

@@ -1,5 +1,5 @@
 //! The numbers of each group side by side, in no order, for what is selected among them: a median, a
-//! percentile (`docs/storage-engine.md`, "Medians and percentiles by group").
+//! percentile (`docs/dev/engine.md`, "Rows per value, medians and percentiles").
 //!
 //! [`value_counts`](crate::value_counts) sorts the rows of each group to count its values; a
 //! number at a given place needs no order. The workers write each row's group and number to the

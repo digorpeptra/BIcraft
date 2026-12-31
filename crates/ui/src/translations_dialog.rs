@@ -325,8 +325,8 @@ fn export_footer(app: &mut App, ui: &mut Ui, d: &mut Export, l: Lang, close: &mu
 fn export_body(app: &mut App, ui: &mut Ui, d: &mut Export, l: Lang) {
     let t = Tokens::get(ui.ctx());
     ui.label(l.t(
-        "A spreadsheet for translators: one row per caption, description and display folder, one column per culture. Nothing is translated automatically.",
-        "Un classeur pour les traducteurs : une ligne par légende, description et dossier d'affichage, une colonne par culture. Rien n'est traduit automatiquement.",
+        "A spreadsheet for translators: one row per caption, description and display folder, one column per culture.",
+        "Un classeur pour les traducteurs : une ligne par légende, description et dossier d'affichage, une colonne par culture.",
     ));
     ui.add_space(6.0);
     ui.label(RichText::new(l.t("Cultures", "Cultures")).font(theme::bold(13.0)));
@@ -509,8 +509,8 @@ fn import_body(
 ) {
     let t = Tokens::get(ui.ctx());
     ui.label(l.t(
-        "A file in the layout Export translations writes (.xlsx or .csv). Empty cells change nothing; nothing is translated automatically.",
-        "Un fichier au format qu'écrit Exporter les traductions (.xlsx ou .csv). Les cellules vides ne changent rien ; rien n'est traduit automatiquement.",
+        "A file in the layout Export translations writes (.xlsx or .csv). Empty cells change nothing.",
+        "Un fichier au format qu'écrit Exporter les traductions (.xlsx ou .csv). Les cellules vides ne changent rien.",
     ));
     ui.add_space(6.0);
     let mut preview_now = false;

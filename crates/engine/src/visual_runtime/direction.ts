@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Reading direction"): the setting every
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Reading direction"): the setting every
 // visual has (`style.direction`: left to right, right to left, or as the host's language is
 // written) and the one mirror that turns a finished layout from right to left: its primitives
 // and hit points move to the other side of the visual, texts change the side they are anchored
@@ -68,8 +68,17 @@ function mirrored(p: any, w: number): any {
         case "poly":
             q.points = p.points.map((pt: number[]) => [flip(pt[0]), pt[1]]);
             break;
+        case "bands":
+            return eachPoint(p, (pt) => [flip(pt[0]), pt[1]]);
         case "circle":
             q.cx = flip(p.cx);
+            break;
+        case "icon":
+            // (its drawing is not reversed)
+            q.x = r2(w - (p.x + p.side));
+            if (p.cut) {
+                q.cut = [p.cut[0] === "l" ? "r" : p.cut[0] === "r" ? "l" : p.cut[0], p.cut[1]];
+            }
             break;
         case "text":
             q.x = flip(p.x);
@@ -80,8 +89,17 @@ function mirrored(p: any, w: number): any {
     return q;
 }
 
+/** Shapes of many outlines (`t: "bands"`) with each of their points `to` another place. */
+function eachPoint(p: any, to: (pt: number[]) => number[]): any {
+    const rings = (l: number[][][]) => l.map((r) => r.map(to));
+    return Object.assign({}, p, { bands: p.bands.map((b: any) => ({ fill: b.fill, rings: rings(b.rings) })), clip: rings(p.clip) });
+}
+
 /** A primitive moved by `dx`. */
 function moved(p: any, dx: number): any {
+    if (p.t === "bands") {
+        return eachPoint(p, (pt) => [r2(pt[0] + dx), pt[1]]);
+    }
     const q: any = Object.assign({}, p);
     for (const k of ["x", "x1", "x2", "cx"]) {
         if (typeof p[k] === "number") {
@@ -103,6 +121,9 @@ export function shift(prims: any[], from: number, dx: number): void {
 
 /** `p` moved down by `dy`. */
 function lowered(p: any, dy: number): any {
+    if (p.t === "bands") {
+        return eachPoint(p, (pt) => [pt[0], r2(pt[1] + dy)]);
+    }
     const q = Object.assign({}, p);
     for (const k of ["y", "cy", "y1", "y2"]) {
         if (typeof q[k] === "number") {

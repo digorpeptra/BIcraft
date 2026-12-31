@@ -530,10 +530,9 @@ impl Shape<'_> {
             (Scalar::Null, _) => Some(CellValue::Null),
             (Scalar::Num(t), Fast::Int) => cv::fast_int(t)
                 .or_else(|| {
-                    if let Some(l) = &conv.losing
-                        && let Some(x) = convert::with_decimals(&Value::Number(Num::parse(t)?), &self.culture)
-                    {
-                        l.note(x);
+                    if conv.losing.is_some() {
+                        let v = Value::Number(Num::parse(t)?);
+                        convert::note_changed(conv.losing.as_ref(), &v, &self.culture);
                     }
                     written(t)?.int()
                 })

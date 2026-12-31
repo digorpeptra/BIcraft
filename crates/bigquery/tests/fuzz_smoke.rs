@@ -1,7 +1,7 @@
 //! Fuzz smoke test: mutated BigQuery REST answers (a `jobs.query` response, then the
 //! `jobs.getQueryResults` polls and pages that follow it) must give `Err` or rows, never a
 //! panic, a hang or an unbounded allocation. Mirrors the `bigquery_answers` cargo-fuzz target
-//! (docs/fuzzing.md).
+//! (docs/dev/checks.md, "The smoke tests").
 
 /// The reader over one input (shared logic with the fuzz target): three frames, at most
 /// 10 000 rows.

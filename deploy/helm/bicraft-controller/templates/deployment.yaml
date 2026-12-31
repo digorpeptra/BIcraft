@@ -7,7 +7,7 @@ metadata:
     {{- include "bicraft-controller.labels" . | nindent 4 }}
 spec:
   {{- if gt (int .Values.controller.replicas) 1 }}
-  # One leads, the others stand by, never Ready (docs/kubernetes.md, "Two controllers"): an update
+  # One leads, the others stand by, never Ready (docs/dev/kubernetes.md, "Two controllers"): an update
   # that waited for a new pod to be Ready would wait for ever, so it replaces them all.
   replicas: {{ int .Values.controller.replicas }}
   strategy:
@@ -130,6 +130,10 @@ spec:
             - name: BICRAFT_AUTH_READER_GRANTS
               value: {{ join ";" . | quote }}
             {{- end }}
+            {{- with .Values.auth.ownerGrants }}
+            - name: BICRAFT_AUTH_OWNER_GRANTS
+              value: {{ join ";" . | quote }}
+            {{- end }}
             {{- with .Values.auth.oidc.issuers }}
             - name: BICRAFT_OIDC_ISSUERS
               value: {{ join "," . | quote }}
@@ -156,7 +160,7 @@ spec:
             {{- end }}
             {{- if .Values.workspaces.pod.embed.existingSecret }}
             # the embed tokens' signing secret, as a file (never in the environment): the gateway
-            # checks each embed token before it wakes a workspace (docs/embedding.md)
+            # checks each embed token before it wakes a workspace (docs/dev/embedding.md)
             - name: BICRAFT_EMBED_SECRET_FILE
               value: /etc/bicraft/embed/secret
             {{- end }}

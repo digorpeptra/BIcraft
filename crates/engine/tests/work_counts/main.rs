@@ -1,5 +1,5 @@
 //! What a question costs the DAX evaluator, counted and compared with a reviewed file
-//! (`docs/ci.md`, "The engine's work, counted"): a change that makes the engine slower is seen
+//! (`docs/dev/checks.md`, "The engine's work, counted"): a change that makes the engine slower is seen
 //! before it is merged, on machines too busy to time anything.
 //!
 //! `counts_by_blocks.txt`, and `counts.txt` for the old evaluator (`BICRAFT_BATCH=0`), holds some sixty questions, over the sales star of the engine bench and three models
@@ -34,6 +34,7 @@ mod held;
 #[path = "../../../../xtask/src/engine_unseen/models.rs"]
 #[allow(dead_code)]
 mod models;
+mod report_steps;
 mod star;
 #[path = "../../../../testsupport/tempdir.rs"]
 mod tempdir;

@@ -193,10 +193,10 @@ fn settle(h: &mut Harness<'_, App>) {
 }
 
 /// Selects `sel` and shows the Format visual tab on `group`, by clicks.
-fn format_tab(h: &mut Harness<'_, App>, sel: &VisualSel, group: &str) {
+pub(super) fn format_tab(h: &mut Harness<'_, App>, sel: &VisualSel, group: &str) {
     h.state_mut().cmd.visual = Some(sel.clone());
     steps(h, 3);
-    h.get_by_role_and_label(Role::Button, "Format visual").click();
+    h.get_by_role_and_label(Role::Tab, "Format visual").click();
     steps(h, 3);
     assert_eq!(h.state().panes.format.tab, Tab::Format);
     h.get_by_label(group).click();
@@ -204,7 +204,10 @@ fn format_tab(h: &mut Harness<'_, App>, sel: &VisualSel, group: &str) {
 }
 
 /// Opens card `title` (its header).
-fn open_card(h: &mut Harness<'_, App>, title: &str) {
+pub(super) fn open_card(h: &mut Harness<'_, App>, title: &str) {
+    // (a click on a header below the pane's viewport is not delivered)
+    h.get_by_role_and_label(Role::Button, title).scroll_to_me();
+    steps(h, 3);
     h.get_by_role_and_label(Role::Button, title).click();
     steps(h, 3);
 }
@@ -274,7 +277,7 @@ fn the_format_tab_edits_a_visual_with_one_command_per_edit() {
     // the tabs: Build visual, then Format visual
     h.state_mut().cmd.visual = Some(chart.clone());
     steps(&mut h, 3);
-    h.get_by_role_and_label(Role::Button, "Build visual");
+    h.get_by_role_and_label(Role::Tab, "Build visual");
     assert!(
         h.query_by_label("Clustered column chart").is_some(),
         "Build visual shows the gallery cell of the selected type"
@@ -1843,17 +1846,17 @@ fn the_pane_name_keeps_clear_of_the_tab_icons_in_a_narrow_french_pane() {
     let chart = visual_of(&h, "clusteredColumnChart");
     h.state_mut().cmd.visual = Some(chart);
     steps(&mut h, 3);
-    h.get_by_role_and_label(Role::Button, "Mettre en forme le visuel")
+    h.get_by_role_and_label(Role::Tab, "Mettre en forme le visuel")
         .click();
     steps(&mut h, 3);
     assert_eq!(h.state().panes.format.tab, Tab::Format);
     let icons_left = ["Générer un visuel", "Mettre en forme le visuel", "Analyse"]
         .iter()
-        .map(|l| h.get_by_role_and_label(Role::Button, l).rect().min.x)
+        .map(|l| h.get_by_role_and_label(Role::Tab, l).rect().min.x)
         .fold(f32::INFINITY, f32::min);
     let name = h
         .get_all_by_label("Mettre en forme le visuel")
-        .find(|n| n.accesskit_node().role() != Role::Button)
+        .find(|n| n.accesskit_node().role() != Role::Tab)
         .expect("the pane's name is drawn");
     assert!(
         name.rect().max.x <= icons_left + 0.5,
@@ -1938,6 +1941,9 @@ fn a_pack_visual_has_its_format_cards() {
     );
     assert_eq!(snap_visual(&h, &mekko)["chart_pack"]["options"]["fontSize"], 14.0);
     // Default removes the property again
+    h.get_by_role_and_label(Role::ComboBox, "Legend Show")
+        .scroll_to_me();
+    steps(&mut h, 3);
     h.get_by_role_and_label(Role::ComboBox, "Legend Show").click();
     steps(&mut h, 2);
     h.get_by_label("Default").click();
@@ -2004,6 +2010,8 @@ fn bind_a_colour(
     open_card(&mut h, "Colors");
     let list = format!("Colors {row} Bind to a measure");
     let list = list.as_str();
+    h.get_by_role_and_label(Role::ComboBox, list).scroll_to_me();
+    steps(&mut h, 3);
     h.get_by_role_and_label(Role::ComboBox, list).focus();
     steps(&mut h, 1);
     h.get_by_role_and_label(Role::ComboBox, list).click();

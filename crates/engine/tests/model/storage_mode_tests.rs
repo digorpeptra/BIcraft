@@ -142,6 +142,56 @@ fn rules_refuse_what_desktop_does_not_allow() {
     );
 }
 
+/// Two tables queried live from two sources are related by a limited relationship; those of one source are not, however its
+/// server is spelt or named.
+#[test]
+fn a_relationship_between_two_live_sources_is_limited() {
+    let of = |server: &str, database: &str| {
+        format!(
+            "let Source = Sql.Database({server}, \"{database}\"), T = Source{{[Schema=\"dbo\",Item=\"P\"]}}[Data] in T"
+        )
+    };
+    for (query, limited) in [
+        (of("\"srv.example\"", "db"), false),
+        (of("\"SRV.example\"", "db"), false),
+        (of("Server", "db"), false),
+        (of("\"other.example\"", "db"), true),
+        (of("\"srv.example\"", "other"), true),
+        (of("OtherServer", "db"), true),
+        // (not told by the text: taken for the same)
+        (of("Text.From(1)", "db"), false),
+    ] {
+        let mut s = composite();
+        for (name, value) in [("Server", "srv.example"), ("OtherServer", "other.example")] {
+            let e = format!(
+                "\"{value}\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]"
+            );
+            run(&mut s, "expression.add", json!({"name": name, "expression": e}));
+        }
+        run(
+            &mut s,
+            "partition.set",
+            json!({"table": "Product", "expression": query}),
+        );
+        let out = run(
+            &mut s,
+            "table.set_storage_mode",
+            json!({"table": "Sales", "mode": "directQuery"}),
+        );
+        let want = if limited {
+            json!(["Sales[ProductKey] → Product[ProductKey]"])
+        } else {
+            json!([])
+        };
+        assert_eq!(out["limited_relationships"], want, "{query}");
+        assert_eq!(
+            out["warnings"].to_string().contains("different sources"),
+            limited,
+            "{out}"
+        );
+    }
+}
+
 #[test]
 fn switching_to_import_reports_limited_relationships_and_offers_dual() {
     let mut s = composite();
@@ -158,7 +208,7 @@ fn switching_to_import_reports_limited_relationships_and_offers_dual() {
     assert_eq!(out["dual_candidates"], json!(["Product", "Category"]));
     let told = out["warnings"].to_string();
     assert!(
-        told.contains("limited") && told.contains("a blank member"),
+        told.contains("limited") && told.contains("no blank member"),
         "{out}"
     );
     run(&mut s, "edit.undo", json!({}));

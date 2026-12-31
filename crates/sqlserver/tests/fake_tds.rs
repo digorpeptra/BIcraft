@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{Arg, ConnectErrorKind, Connector, Connectors, RemoteQuery};
+use bicraft_data::m::folding::{Folding, probe};
 use bicraft_data::m::load_m_with;
 use bicraft_data::wire::fake::cancelled_after;
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
@@ -101,6 +102,13 @@ fn answer(sql: &str) -> Option<Vec<u8>> {
     Some(match sql {
         s if s == sql::objects(None) => objects(),
         s if s == sql::foreign_keys(None) || s == sql::foreign_keys(Some("Sales")) => foreign_keys(),
+        s if s == sql::table_keys(None, "dbo", "Orders") => {
+            let mut t = tok::columns(&[("k", tok::NVARCHAR), ("c", tok::NVARCHAR)]);
+            for k in [None, Some("1")] {
+                t.extend_from_slice(&tok::row(&[&tok::nvarchar(k), &tok::nvarchar(Some("id"))]));
+            }
+            t
+        }
         ORDERS_COLUMNS => orders_meta(tok::VARCHAR),
         s if s == all => orders_rows(),
         "SELECT TOP (0) * FROM [dbo].[Recent]" => tok::columns(&[("id", tok::INT), ("raw", VARBINARY)]),
@@ -270,6 +278,88 @@ fn common_steps_fold_into_one_select() {
         seen.batches.last().unwrap(),
         "SELECT TOP (2) [id], [qty] FROM [dbo].[Orders] WHERE [qty] >= 2 AND [day] >= DATEFROMPARTS(2026, 1, 1) ORDER BY [qty] DESC, [id] ASC"
     );
+}
+
+/// The steps over the rows of a query, and those over groups, are one statement in T-SQL's own words; the
+/// live test says that they give the same rows (`tests/real_server.rs`).
+#[test]
+fn steps_over_the_rows_of_a_query_are_one_statement() {
+    let srv = server();
+    let sent = |steps: &str| {
+        let m = format!(
+            "let S = Sql.Database(\"{}\", \"Sales\"), T = S{{[Schema=\"dbo\",Item=\"Orders\"]}}[Data], \
+             P = Table.SelectColumns(T, {{\"id\", \"qty\"}}) in {steps}",
+            srv.server()
+        );
+        probe(&m, &options(&connector(USER, PASSWORD, true))).unwrap()
+    };
+    let sorted = "Table.Sort(P, {{\"id\", Order.Ascending}})";
+    let by_qty = "Table.Group(P, {\"qty\"}, {{\"n\", each Table.RowCount(_), Int64.Type}})";
+    for (steps, want) in [
+        (format!("Table.Skip({sorted}, 2)"), vec![" ORDER BY [id] ASC OFFSET 2 ROWS"]),
+        (
+            format!("Table.Range({sorted}, 2, 3)"),
+            vec![" ORDER BY [id] ASC OFFSET 2 ROWS FETCH NEXT 3 ROWS ONLY"],
+        ),
+        // the last rows, then their order
+        (
+            format!("Table.LastN({sorted}, 3)"),
+            vec!["(SELECT TOP (3) [id], [qty] FROM ", " ORDER BY [id] DESC) AS [bicraft_rows] ORDER BY [id] ASC"],
+        ),
+        (
+            "Table.Distinct(Table.SelectColumns(P, {\"qty\"}))".into(),
+            vec!["SELECT [qty] FROM [dbo].[Orders] GROUP BY [qty]"],
+        ),
+        (
+            format!("Table.FirstN(Table.Sort(Table.SelectRows({by_qty}, each [n] > 1), {{{{\"n\", Order.Descending}}}}), 5)"),
+            vec![
+                "SELECT TOP (5) [qty], [n] FROM (SELECT [qty], COUNT_BIG(*) AS [n] ",
+                " AS [bicraft_groups] WHERE [n] > 1 ORDER BY [n] DESC",
+            ],
+        ),
+        // a constant past 32 bits stays a whole number, as its column
+        (
+            "Table.ReplaceValue(P, null, 2147483648, Replacer.ReplaceValue, {\"qty\"})".into(),
+            vec!["CASE WHEN [qty] IS NULL THEN CAST(2147483648 AS bigint) ELSE [qty] END AS [qty]"],
+        ),
+        // code-page text is Unicode once in the derived table: it is converted once
+        (
+            "Table.Unpivot(Table.SelectColumns(T, {\"status\", \"id\", \"qty\"}), {\"id\", \"qty\"}, \"a\", \"v\")".into(),
+            vec!["SELECT [status], [a], [v] FROM (SELECT [status], ", "CAST([status] AS nvarchar(50)) AS [status]"],
+        ),
+    ] {
+        let p = sent(&steps);
+        assert_eq!(p.folding, Folding::Folded, "{steps}: {p:?}");
+        let native = p.native.unwrap();
+        for w in want {
+            assert!(native.contains(w), "{w}\n{native}");
+        }
+    }
+    // several decimals in one column: SQL Server gives them one scale, which rounds
+    let p = sent("Table.Unpivot(Table.AddColumn(T, \"b\", each 1), {\"amount\", \"b\"}, \"a\", \"v\")");
+    assert_ne!(p.folding, Folding::Folded);
+    let p = sent("Table.Unpivot(Table.SelectColumns(T, {\"id\", \"amount\"}), {\"amount\"}, \"a\", \"v\")");
+    assert_eq!(p.folding, Folding::Folded);
+}
+
+/// Endpoints that take a part of T-SQL are sent one `SELECT` over their tables, as before.
+#[test]
+fn warehouses_are_sent_no_rows_as_a_table() {
+    let c = connector(USER, PASSWORD, true);
+    let folds = |host: &str| {
+        let s = c
+            .open("Sql.Database", &[Arg::Text(host.into()), Arg::Text("d".into())])
+            .unwrap();
+        (s.folds_rows().is_some(), s.folds_having())
+    };
+    assert_eq!(folds("srv.database.windows.net"), (true, true));
+    for host in [
+        "ws.sql.azuresynapse.net",
+        "x.datawarehouse.fabric.microsoft.com",
+        "abc.x-datamart.pbidedicated.windows.net",
+    ] {
+        assert_eq!(folds(host), (false, false), "{host}");
+    }
 }
 
 #[test]
@@ -895,6 +985,48 @@ fn sources_sharing_a_pool_sign_in_once() {
         assert_eq!(open(&c, &closing, None).fetch(&q, 10).unwrap().rows.len(), 3);
     }
     assert_eq!(closing.seen().logins.len(), 2);
+}
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them; another
+/// account asks for itself.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+    let told = bicraft_data::told::Told::default();
+    let read = |password: &str, told: Option<&bicraft_data::told::Told>, table: &str| {
+        let c = Credential::Sql {
+            user: USER.into(),
+            password: Password::new(password),
+        };
+        let c = SqlServerConnector::new(
+            Arc::new(move |_| Ok(c.clone())),
+            Settings {
+                extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+                ..Settings::default()
+            },
+        )
+        .with_told(told.cloned());
+        let args = [Arg::Text(srv.server()), Arg::Text("Sales".into())];
+        let mut source = c.open("Sql.Database", &args).unwrap();
+        let q = RemoteQuery {
+            table: vec![table.into()],
+            ..RemoteQuery::default()
+        };
+        source.fetch(&q, 10).map(|r| r.rows.len())
+    };
+    let sent = |f: &dyn Fn()| {
+        let before = srv.seen().batches.len();
+        f();
+        srv.seen().batches.len() - before
+    };
+    let rows = read(PASSWORD, None, "Orders").unwrap();
+    let alone = sent(&|| assert_eq!(read(PASSWORD, None, "Orders").unwrap(), rows));
+    let first = sent(&|| assert_eq!(read(PASSWORD, Some(&told), "Orders").unwrap(), rows));
+    assert_eq!(first, alone);
+    let next = sent(&|| assert_eq!(read(PASSWORD, Some(&told), "Orders").unwrap(), rows));
+    assert_eq!(next, 1, "the rows alone");
+    let e = read("not-the-password", Some(&told), "Orders").unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials);
 }
 
 /// A pooled connection whose server stopped answering without closing it (its liveness check

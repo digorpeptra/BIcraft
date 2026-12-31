@@ -3105,8 +3105,8 @@ pub(crate) fn extract_filters(cfg: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// One filter card of a `filterConfig` as the snapshot lists it (docs/view-snapshot.md, "Filters
-/// pane"): `{name, field, kind, table, column | measure, function, type, condition, how_created,
+/// One filter card of a `filterConfig` as the snapshot lists it (docs/dev/interface.md, "Filter cards"): `{name,
+/// field, kind, table, column | measure, function, type, condition, how_created,
 /// hidden, locked}`. `type` is `basic`, `advanced`, `topn` or `relative` for a condition BIcraft reads,
 /// `include` or `exclude` for an Include or Exclude card (`kind: points`, the condition
 /// `{points: [[{field, value}]]}`, docs/formats/pbir.md "Include and Exclude"), `none` for a card
@@ -3662,6 +3662,13 @@ pub(crate) fn visual_format(s: &mut Session, p: &Value) -> Result<Value, String>
     let mut format = p.as_object().cloned().ok_or("parameters must be a JSON object")?;
     format.shift_remove("page");
     format.shift_remove("visual");
+    let drawing = format.shift_remove("drawing");
+    if let Some(d) = &drawing {
+        crate::preview::scatter::set_drawing(s, p, d)?;
+        if format.is_empty() {
+            return Ok(json!({"page": p.get("page"), "visual": p.get("visual"), "drawing": d}));
+        }
+    }
     if format.is_empty() {
         return Err("nothing to format: pass background, border, padding, shadow, header, alt_text, subtitle, data_labels, legend, x_axis, y_axis, objects, series, colors or conditional".into());
     }
@@ -3675,7 +3682,7 @@ pub(crate) fn visual_format(s: &mut Session, p: &Value) -> Result<Value, String>
     if !format.is_empty() {
         props.insert("format".into(), Value::Object(format));
     }
-    edit_visual(s, p, |_, _| Ok(Value::Object(props)))
+    crate::identity::format(s, p, |s, p| edit_visual(s, p, |_, _| Ok(Value::Object(props))))
 }
 
 pub(crate) fn visual_props(s: &Session, p: &Value) -> Result<Value, String> {

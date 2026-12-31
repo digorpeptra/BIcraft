@@ -1,5 +1,5 @@
 //! The order of the gate's tests on a computer: those of the crates that changed first, then those of the
-//! crates above them, then the others (`cargo xtask ci`, docs/ci.md "What changed first").
+//! crates above them, then the others (`cargo xtask ci`, docs/dev/checks.md "What changed first").
 //!
 //! Role: order command (test)
 //!
@@ -75,7 +75,7 @@ fn git(args: &[&str]) -> Option<String> {
 
 /// The files that differ from `since`, or from the nearest of [`BASES`], those not committed yet among them. `None` without
 /// git or without any of these branches (a machine of GitHub has one commit).
-fn changed_files(since: Option<&str>) -> Option<Vec<String>> {
+pub(crate) fn changed_files(since: Option<&str>) -> Option<Vec<String>> {
     let bases = since.map_or(BASES.to_vec(), |b| vec![b]);
     let near = bases
         .iter()

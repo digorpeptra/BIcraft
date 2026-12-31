@@ -1,9 +1,10 @@
 //! Query diagnostics over a session (the Power Query editor's Tools › Start diagnostics and Stop
-//! diagnostics, docs/mcp.md "Power Query editor"): between the two, every evaluation of a query
+//! diagnostics, docs/dev/mcp.md "Power Query editor"): between the two, every evaluation of a query
 //! the editor or an agent asks for (`query.preview`, `query.profile`, `query.step_diff`,
 //! `query.expand_columns`, `query.export`, `query.column_from_examples`…) is recorded with
 //! BIcraft's own time, its rows or its error, the steps read from kept tables and the requests
-//! sent to its sources.
+//! sent to its sources. So is every query a refresh of the model runs, one record for each partition
+//! read, and every table read when a page asks for its rows.
 //!
 //! - `query.start_diagnostics` starts a recording (an earlier one is dropped);
 //! - `query.stop_diagnostics` stops it and returns it;
@@ -11,14 +12,15 @@
 //!
 //! Recording changes no evaluation: the same steps are read from kept tables, the same rows from
 //! the sources. `query.diagnose` evaluates one step afresh and answers by itself: it is not
-//! recorded, nor is a model refresh. The recording belongs to the session, like the Performance
+//! recorded, nor are the tables a refresh keeps as they are. The recording belongs to the session, like the Performance
 //! analyzer's (`perf.rs`): no revision, no undo step, and on a server for editors only.
 //!
 //! Role: log m-expression session
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use bicraft_data::SourceOptions;
 use bicraft_data::m::StepReport;
 use bicraft_data::m::folding::RequestLog;
 use serde_json::{Value, json};
@@ -43,9 +45,31 @@ struct Inner {
     requests: usize,
 }
 
-/// The session's recording (interior mutability: queries are evaluated from `&Session`).
-#[derive(Debug, Default)]
-pub(crate) struct Diagnostics(Mutex<Inner>);
+/// The session's recording (interior mutability: queries are evaluated from `&Session`, and by the
+/// threads of a refresh). Clones share it.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Diagnostics(Arc<Mutex<Inner>>);
+
+/// Why a query is evaluated, as a record says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum For {
+    /// The editor, or an agent, asked for its rows.
+    Preview,
+    /// A refresh of the model.
+    Refresh,
+    /// A page asked for the rows of a table not read yet.
+    Page,
+}
+
+impl For {
+    fn word(self) -> &'static str {
+        match self {
+            For::Preview => "preview",
+            For::Refresh => "refresh",
+            For::Page => "page",
+        }
+    }
+}
 
 /// An evaluation being recorded.
 pub(crate) struct Running {
@@ -75,11 +99,43 @@ impl Diagnostics {
         })
     }
 
-    /// The evaluation `run` of query `name` at `step` ended with this many rows, or an error.
+    /// Runs `load`, the query of `partition` of `table`, recorded when a recording runs: its requests are
+    /// written in the options it is given.
+    pub(crate) fn load<T, E: std::fmt::Display>(
+        &self,
+        why: For,
+        (table, partition): (&str, Option<&str>),
+        opts: &SourceOptions,
+        rows: impl FnOnce(&T) -> usize,
+        load: impl FnOnce(&SourceOptions) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let Some(run) = self.begin() else {
+            return load(opts);
+        };
+        let recorded = SourceOptions {
+            requests: Some(run.log.clone()),
+            ..opts.clone()
+        };
+        let out = load(&recorded);
+        let result = out.as_ref().map(rows).map_err(ToString::to_string);
+        self.end(
+            &run,
+            why,
+            (table, partition),
+            None,
+            result,
+            &StepReport::default(),
+        );
+        out
+    }
+
+    /// The evaluation `run` of query `name` (a table's `partition`, when it has several) at `step` ended with this
+    /// many rows, or an error.
     pub(crate) fn end(
         &self,
         run: &Running,
-        name: &str,
+        why: For,
+        (name, partition): (&str, Option<&str>),
         step: Option<&str>,
         result: Result<usize, String>,
         report: &StepReport,
@@ -107,7 +163,9 @@ impl Diagnostics {
         g.events.push(json!({
             "seq": seq,
             "at_ms": run.at_ms,
+            "for": why.word(),
             "query": name,
+            "partition": partition,
             "step": step,
             "elapsed_ms": elapsed,
             "rows": rows,

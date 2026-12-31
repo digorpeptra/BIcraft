@@ -1,4 +1,4 @@
-//! Read views: what readers see (docs/auth.md, "Roles"; docs/kubernetes.md, "Viewer").
+//! Read views: what readers see (docs/dev/auth.md, "What readers read"; docs/dev/web-deployment.md, "What readers read").
 //!
 //! A workspace has one editor session (its MCP calls, unsaved edits included). Readers must not
 //! see those edits, and a reader opening a file must not replace the editor's file (and its undo
@@ -67,6 +67,25 @@ pub(super) struct Revision {
     rows: u64,
 }
 
+/// When the workspace's files were last written, in disk generations.
+#[derive(Default)]
+struct Written {
+    files: HashMap<String, u64>,
+    /// The last write of a file that is not known, or not kept here.
+    anywhere: u64,
+}
+
+impl Written {
+    fn add(&mut self, path: Option<String>, generation: u64) {
+        match path.filter(|p| self.files.len() < MAX_FILE_REVISIONS || self.files.contains_key(p)) {
+            Some(path) => {
+                self.files.insert(path, generation);
+            }
+            None => self.anywhere = generation,
+        }
+    }
+}
+
 /// The file a session has open and the revision it read.
 pub(super) type Seen = Mutex<Option<(Reopen, Revision)>>;
 
@@ -98,6 +117,8 @@ pub(super) struct Views {
     /// Bumped by every write to the workspace's files through the server (saves, uploads,
     /// deletions): copies loaded before are stale.
     disk_generation: AtomicU64,
+    /// The disk generation of each file's last write ([`Views::disk_changed`]).
+    written: Mutex<Written>,
     copies: Mutex<Vec<Arc<Copy>>>,
     /// The file each reader opened (`file.open` of a reader), by identity key.
     readers: Mutex<HashMap<String, (Reopen, u64)>>,
@@ -116,8 +137,10 @@ pub(super) struct Views {
     pub(super) drawn: Mutex<Vec<super::viewer::Drawing>>,
     /// The revision of each workspace file, by workspace-relative path: bumped by every save
     /// through a session of this server, so a session that read an older revision cannot save
-    /// over it (`file_conflict`, docs/mcp.md, "Document views") and is not what readers see.
+    /// over it (`file_conflict`, docs/dev/mcp.md, "Document views") and is not what readers see.
     files: Mutex<HashMap<String, Revision>>,
+    /// The reports looked at for the lists readers ask for ([`super::reports`]).
+    pub(super) looks: super::reports::Looks,
     /// The UI control channel's relay to this workspace's app pages (`--viewer-control`,
     /// [`super::viewer`]), made on first use.
     pub(super) control: std::sync::OnceLock<bicraft_view::control::Relay>,
@@ -130,6 +153,7 @@ impl Views {
             seq: Mutex::new(0),
             changed: Condvar::new(),
             disk_generation: AtomicU64::new(0),
+            written: Mutex::new(Written::default()),
             copies: Mutex::new(Vec::new()),
             readers: Mutex::new(HashMap::new()),
             viewers: Mutex::new(HashMap::new()),
@@ -139,6 +163,7 @@ impl Views {
             downloads: Mutex::new(Vec::new()),
             drawn: Mutex::new(Vec::new()),
             files: Mutex::new(HashMap::new()),
+            looks: super::reports::Looks::default(),
         }
     }
 
@@ -149,10 +174,24 @@ impl Views {
         self.changed.notify_all();
     }
 
-    /// The workspace's files changed through the server: copies are stale, viewers refresh.
-    pub(super) fn disk_changed(&self) {
-        self.disk_generation.fetch_add(1, Ordering::SeqCst);
+    /// The workspace's files changed through the server, in the file `path` (`None`: it is not known
+    /// which): copies are stale, viewers refresh.
+    pub(super) fn disk_changed(&self, path: Option<String>) {
+        {
+            let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+            let generation = self
+                .disk_generation
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            written.add(path, generation);
+        }
         self.bump();
+    }
+
+    /// Whether the workspace file `path` may have been written since disk generation `since`.
+    pub(super) fn written_since(&self, path: &str, since: u64) -> bool {
+        let written = self.written.lock().unwrap_or_else(|e| e.into_inner());
+        written.anywhere > since || written.files.get(path).is_some_and(|at| *at > since)
     }
 
     /// The disk generation (bumped by [`Views::disk_changed`]).

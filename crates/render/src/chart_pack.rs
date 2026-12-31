@@ -21,20 +21,28 @@ use crate::charts::Bx;
 use crate::cuts::{self, Cuts};
 use crate::data::{Ctx, Dataset, arr, get, sk};
 use crate::inks::Ink;
-use crate::legends::{Key, Place};
+use crate::legends::{Key, LegendView, Place};
 use crate::look::{Look, clip_to, width_units};
 use crate::side_legend;
 use crate::spec::{Prim, TextOpts, dressed, fmt_auto, r2, text_opts};
+use crate::zones::{self, Described, Drawing, Pass, Zones};
 
+pub mod bands;
 pub mod calendar;
 pub mod card;
+pub mod events;
 pub mod gauge;
 pub mod linearea;
+pub mod map;
+pub mod map_data;
+pub mod map_density;
+pub mod map_plan;
 pub mod matrix;
 pub mod mekko;
 pub mod org;
 mod pivot;
 mod ranking;
+pub mod ring;
 pub mod sankey;
 pub mod scatter;
 pub mod slicer;
@@ -60,6 +68,8 @@ pub const KINDS: &[&str] = &[
     "card",
     "slicer",
     "matrix",
+    "map",
+    "ring",
 ];
 
 /// The data roles each kind reads, in the order of its input's cells.
@@ -71,7 +81,7 @@ pub fn roles(kind: &str) -> &'static [&'static str] {
         "calendar" => &["date", "value"],
         "sankey" => &["source", "destination", "weight", "steps"],
         "scatter" => &["details", "legend", "x", "y", "size"],
-        "linearea" => &["axis", "series", "value", "value2", "note"],
+        "linearea" => &["axis", "series", "value", "value2", "note", "events"],
         "waterfall" => &["category", "group", "subtotal", "target", "values"],
         "gauge" => &[
             "trend",
@@ -86,11 +96,23 @@ pub fn roles(kind: &str) -> &'static [&'static str] {
             "multiples",
         ],
         "card" => &["category", "values"],
+        "ring" => &["category", "value"],
         "slicer" => &["field"],
         "matrix" => &["Rows", "Columns", "Values"],
+        "map" => &[
+            "location",
+            "latitude",
+            "longitude",
+            "destination",
+            "legend",
+            "value",
+        ],
         _ => &[],
     }
 }
+
+/// The roles whose values a visual of the pack may add up (`SUMMED` of base.ts).
+const SUMMED: &[&str] = &["value", "values", "weight"];
 
 /// The role of a kind that takes several fields, the last of [`roles`] (each of its fields one
 /// cell from there on, its fields' names the input's `names`), and the most fields it takes.
@@ -126,6 +148,9 @@ pub struct Out {
     pub prims: Vec<Prim>,
     /// `{row, prim, …}`: `prim` indexes `prims`, `row` the input row (or -1).
     pub hits: Vec<Value>,
+    /// The points of thousands that others hide from the pointer: their primitive, their row and whether they
+    /// are faded. A selection dims them as the others.
+    pub(crate) under: Vec<(usize, usize, bool)>,
     /// The primitives a visual read from right to left keeps as they are (a dial).
     pub kept: Vec<crate::direction::Kept>,
     /// A line chart's plot area (x, y, w, h), its points among the hits (`series`, `point`).
@@ -140,6 +165,51 @@ pub struct Out {
     pub(crate) moved: Option<(usize, f64)>,
     /// What the layout leaves out past its limits.
     pub cuts: Cuts,
+    /// What part of the world a map shows, which its reader moves.
+    pub view: Option<map::View>,
+    /// The plot area of a visual with axes (x, y, w, h).
+    pub(crate) chart: Option<[f64; 4]>,
+    /// Its legend, for a layout run for it (`crate::zones`).
+    pub(crate) key: Option<Described>,
+    /// Where its zones stand, when one is set.
+    pub zones: Option<Zones>,
+}
+
+impl Drawing for Out {
+    fn prims(&mut self) -> &mut Vec<Prim> {
+        &mut self.prims
+    }
+
+    fn plot(&self) -> Option<[f64; 4]> {
+        self.chart
+    }
+
+    fn take_key(&mut self) -> Option<Described> {
+        self.key.take()
+    }
+
+    fn move_rest(&mut self, dx: f64, dy: f64) {
+        for s in &mut self.scroll {
+            s.shift_x(dx);
+            s.shift_y(dy);
+        }
+        if let Some(v) = &mut self.view {
+            v.area[0] = r2(v.area[0] + dx);
+            v.area[1] = r2(v.area[1] + dy);
+        }
+        for k in &mut self.kept {
+            k.cx += dx;
+        }
+        if let Some((x, y, _, _)) = &mut self.plot {
+            *x += dx;
+            *y += dy;
+        }
+    }
+
+    fn put(&mut self, legend: Option<LegendView>, zones: Zones) {
+        self.legend = legend;
+        self.zones = Some(zones);
+    }
 }
 
 impl Out {
@@ -152,6 +222,12 @@ impl Out {
         if let Some(l) = &self.legend {
             o["legend"] = l.json();
         }
+        if let Some(v) = &self.view {
+            o["view"] = v.json();
+        }
+        if let Some(z) = &self.zones {
+            o["zones"] = z.json();
+        }
         o
     }
 
@@ -160,6 +236,35 @@ impl Out {
         let mut o = self.json();
         o["scroll"] = self.scroll.iter().map(table::Scroll::json).collect();
         o
+    }
+
+    /// Notes the legend `title` over `names`, at `place`, for a layout run for it.
+    #[allow(clippy::too_many_arguments)]
+    fn describe(
+        &mut self,
+        k: &Look,
+        place: &'static str,
+        title: &str,
+        names: &[String],
+        colors: &[String],
+        text: &TextOpts,
+        key: Key,
+        ink: &dyn Fn(usize) -> Ink,
+    ) {
+        if k.pass != Pass::Key || self.key.is_some() {
+            return;
+        }
+        let items = names.iter().zip(colors).enumerate();
+        self.key = Some(Described {
+            title: title.to_string(),
+            items: items.map(|(i, (n, c))| (n.clone(), c.clone(), ink(i))).collect(),
+            key,
+            text: text.clone(),
+            ink: k.label.to_string(),
+            place,
+            tails: Vec::new(),
+            round: false,
+        });
     }
 
     pub(crate) fn hit(&mut self, row: i64, extra: Value) {
@@ -204,32 +309,69 @@ pub(crate) fn fill_at(input: &Value, key: &str, row: i64) -> Option<String> {
 /// right to left as its Style card says for the input's `locale` ([`crate::direction`]; kit.ts
 /// `turn`).
 pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
-    let mut out = laid_out(kind, input, w, h);
-    // what it leaves out is said on a line under it: laid out again a line lower
-    let room = out.cuts.room(h);
-    let mut said = room < h;
-    if said {
-        let lower = laid_out(kind, input, w, room);
-        // (the line is not worth the data it would take the room of)
-        said = if look_of(input).earlier {
-            !lower.prims.is_empty() || out.prims.is_empty()
-        } else {
-            !lower.hits.is_empty() || out.hits.is_empty()
+    let k = look_of(input);
+    let icons = icons_of(input, &k);
+    let plain = laid(kind, input, &k, w, h);
+    let (mut out, room) = match &icons {
+        Some(t) => {
+            let mut own = input.clone();
+            own["$icons"] = t.json();
+            let with = laid(kind, &own, &k, w, h);
+            // a name goes before its icon does
+            if t.keeps_names(&with.0.prims, &plain.0.prims) {
+                with
+            } else {
+                plain
+            }
+        }
+        None => plain,
+    };
+    let said = room < h;
+    let notice = zones::Notice::of(&k, w, h);
+    let lang = lang_of(input);
+    let mut drawn_rows = Vec::new();
+    if k.id.is_some() || icons.is_some() {
+        let cells = rows_of(input, most_rows(kind));
+        let drawn: Vec<(usize, usize)> = out
+            .hits
+            .iter()
+            .filter_map(|h| {
+                let at = |key: &str| usize::try_from(h.get(key)?.as_i64()?).ok();
+                Some((at("row")?, at("prim")?))
+            })
+            .collect();
+        let mut rows = crate::identity::rows_drawn(drawn.into_iter(), |r| {
+            let names = cells
+                .get(r)
+                .map(|c| c.iter().map(|x| cell_text(Some(x))).collect());
+            let rule = fill_at(input, crate::identity::ACCENT_RULE, r as i64);
+            (names.unwrap_or_default(), rule)
+        });
+        if kind == "map" {
+            map::rows_of_marks(&out, &mut rows);
+        }
+        if kind == "ring" {
+            ring::rows_of_parts(&out, &mut rows);
+        }
+        if icons.is_some() {
+            drawn_rows.clone_from(&rows);
+        }
+        crate::identity::stand_out(&mut out.prims, &k, rows);
+    }
+    crate::readable::settle(&mut out.prims, &k, w, h);
+    if let Some(t) = &icons {
+        let scene = crate::value_icons::Scene {
+            w,
+            h,
+            rows: &drawn_rows,
+            kept: &mut out.kept,
         };
-        if said {
-            out = lower;
+        crate::value_icons::put(&mut out.prims, &k, t, scene);
+        out.hits.iter_mut().for_each(crate::value_icons::untag);
+        if let Some(l) = &mut out.legend {
+            l.untag();
         }
     }
-    if let Some((from, by)) = out.moved.take() {
-        for p in out.prims.iter_mut().skip(from) {
-            p.shift_x(by);
-        }
-        if let Some((x, ..)) = &mut out.plot {
-            *x += by;
-        }
-    }
-    let (k, lang) = (look_of(input), lang_of(input));
-    crate::readable::settle(&mut out.prims, &k, h);
     let given = input.get("rows").or_else(|| input.get("body"));
     let items = given.and_then(Value::as_array).map_or(0, Vec::len);
     // (a matrix's headers are not its data)
@@ -241,11 +383,14 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
     if out.cuts.empty() || unplaced {
         out.prims.clear();
         out.hits.clear();
+        out.under.clear();
         out.scroll.clear();
         out.legend = None;
         out.plot = None;
+        out.view = None;
+        out.zones = None;
     } else if said {
-        out.cuts.say(&mut out.prims, &k, lang, w, h);
+        out.cuts.say(&mut out.prims, &k, lang, (w, h), notice.as_ref());
     }
     // (a slicer without an item is a slicer)
     if unplaced || (kind != "slicer" && KINDS.contains(&kind)) {
@@ -262,8 +407,96 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         if let Some(l) = &mut out.legend {
             l.mirror(w);
         }
+        if let Some(v) = &mut out.view {
+            v.area[0] = r2(w - v.area[0] - v.area[2]);
+        }
+        if let Some(z) = &mut out.zones {
+            z.mirror(w);
+        }
     }
     out
+}
+
+/// The layout of `input` with what it leaves out counted, and the height it was given: less than `h` when a
+/// line under it says so.
+fn laid(kind: &str, input: &Value, k: &Look, w: f64, h: f64) -> (Out, f64) {
+    let notice = zones::Notice::of(k, w, h);
+    let mut out = laid_out(kind, input, k, (w, h), h);
+    // what it leaves out is said on a line under it: laid out again a line lower
+    let room = out.cuts.room(h, notice.as_ref());
+    let mut said = room < h;
+    if said {
+        let lower = laid_out(kind, input, k, (w, h), room);
+        // (the line is not worth the data it would take the room of)
+        said = if k.earlier {
+            !lower.prims.is_empty() || out.prims.is_empty()
+        } else {
+            !lower.hits.is_empty() || out.hits.is_empty()
+        };
+        if said {
+            out = lower;
+        }
+    }
+    settle_beside(&mut out);
+    (out, if said { room } else { h })
+}
+
+/// The icons of the values of `input`, when look `k` has some: each row's names are its texts, its figure
+/// its one number.
+fn icons_of(input: &Value, k: &Look) -> Option<crate::value_icons::Table> {
+    use crate::value_icons::{Given, Table};
+    k.icons.as_ref()?;
+    let given: Vec<Given> = match input.get("body").and_then(Value::as_array) {
+        // a matrix's lines, with their labels
+        Some(l) => l
+            .iter()
+            .take(cuts::MAX_ROWS)
+            .filter(|r| r.get("total") != Some(&Value::Bool(true)))
+            .filter_map(|r| r.get("label")?.as_str())
+            .map(|s| Given {
+                names: vec![s.to_string()],
+                figure: None,
+                target: None,
+            })
+            .collect(),
+        None => rows_of(input, cuts::MAX_ROWS)
+            .iter()
+            .map(|r| Given {
+                names: r
+                    .iter()
+                    .filter(|c| c.is_string())
+                    .map(|c| cell_text(Some(c)))
+                    .collect(),
+                // (of several numbers, which one would it be?)
+                figure: match r
+                    .iter()
+                    .filter_map(|c| cell_num(Some(c)))
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
+                    [one] => Some(*one),
+                    _ => None,
+                },
+                target: None,
+            })
+            .collect(),
+    };
+    Table::of(k, given.into_iter())
+}
+
+/// Moves what stands beside a legend at the left over.
+fn settle_beside(out: &mut Out) {
+    if let Some((from, by)) = out.moved.take() {
+        for p in out.prims.iter_mut().skip(from) {
+            p.shift_x(by);
+        }
+        if let Some((x, ..)) = &mut out.plot {
+            *x += by;
+        }
+        if let Some([x, ..]) = &mut out.chart {
+            *x += by;
+        }
+    }
 }
 
 /// Whether the input's visual is read from right to left (the Style card's `direction` and the
@@ -274,14 +507,30 @@ fn turned_input(input: &Value) -> bool {
     crate::direction::turned(direction, locale)
 }
 
-fn laid_out(kind: &str, input: &Value, w: f64, h: f64) -> Out {
-    let mut out = layout_of(kind, input, w, h);
-    let most = if kind == "scatter" {
-        scatter::MAX_POINTS
+/// The most rows read by the visuals of `kind`.
+fn most_rows(kind: &str) -> usize {
+    match kind {
+        "scatter" => scatter::MAX_POINTS,
+        _ => cuts::MAX_ROWS,
+    }
+}
+
+/// The layout of a `w`×`h` visual whose notice leaves `room` of its height, each part in its zone
+/// when one is set (`crate::zones`).
+fn laid_out(kind: &str, input: &Value, k: &Look, (w, h): (f64, f64), room: f64) -> Out {
+    let mut out = if zones::inside(k) {
+        let mut own = input.clone();
+        let first = table::whole(input.get("legendFirst"), 1_000_000, 0);
+        zones::arrange(k, turned_input(input), first, (w, h), room, &mut |pass, w, h| {
+            pass.put(&mut own["theme"]);
+            let mut out = layout_of(kind, &own, w, h);
+            settle_beside(&mut out);
+            out
+        })
     } else {
-        cuts::MAX_ROWS
+        layout_of(kind, input, w, room)
     };
-    match cuts::unread(input, most) {
+    match cuts::unread(input, most_rows(kind)) {
         // Scatter+ names its points in its own note
         Some((_, Some(_))) if kind == "scatter" => {}
         Some((read, all)) => out.cuts.rows(read, all),
@@ -304,6 +553,8 @@ fn layout_of(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         "card" => card::layout(input, w, h),
         "slicer" => slicer::layout(input, w, h),
         "matrix" => matrix::layout(input, w, h),
+        "map" => map::layout(input, w, h),
+        "ring" => ring::layout(input, w, h),
         _ => Out::default(),
     }
 }
@@ -390,13 +641,13 @@ pub(crate) fn link_ink(k: &Look) -> String {
     if k.minimal() || k.earlier {
         k.axis.to_string()
     } else {
-        crate::look::mix(k.text, &k.surface, 0.25)
+        crate::look::mix(&k.text, &k.surface, 0.25)
     }
 }
 
 /// The colour of what is grouped as Other: a grey of the look (kit.ts `otherInk`).
 pub(crate) fn other_ink(k: &Look) -> String {
-    crate::look::mix(k.text, &k.surface, 0.5)
+    crate::look::mix(&k.text, &k.surface, 0.5)
 }
 
 /// A cell as text: numbers as BIcraft writes them, booleans as true / false, else "".
@@ -447,6 +698,7 @@ pub(crate) fn cell_label(input: &Value, k: usize, v: Option<&Value>) -> String {
             crate::visual_words::word(lang_of(input), "(Blank)").to_string()
         }
         Some(Value::Number(_)) => crate::spec::local_num(&cell_text(v), lang_of(input)),
+        Some(Value::String(s)) => crate::value_icons::tagged(input, s, cell_text(v)),
         _ => cell_text(v),
     }
 }
@@ -484,7 +736,7 @@ pub(crate) fn hl_num(input: &Value, i: usize) -> Option<f64> {
 /// diagram, which has no measure).
 pub fn measure_role(kind: &str) -> Option<&'static str> {
     match kind {
-        "org" | "mekko" | "calendar" | "linearea" | "gauge" => Some("value"),
+        "org" | "mekko" | "calendar" | "linearea" | "gauge" | "map" | "ring" => Some("value"),
         "scatter" => Some("y"),
         "sankey" => Some("weight"),
         "waterfall" => Some("values"),
@@ -623,7 +875,7 @@ fn join_spellings(input: &mut Value, kind: &str, same: TextIdentity) {
 
 /// Writes the values the options of `input` name (a Sankey's node colours, an organization
 /// chart's toggled nodes, a line's emphasized series, a slicer's choice) as its rows spell them:
-/// two texts are one value when the model stores them as one (`same`, docs/text-order.md).
+/// two texts are one value when the model stores them as one (`same`, docs/dev/text-order.md).
 /// `input.spelled` tells the layouts that no other spelling is one.
 fn spell(input: &mut Value, kind: &str, same: TextIdentity) {
     let (path, cells): (&str, &[usize]) = match kind {
@@ -748,6 +1000,7 @@ pub(crate) fn line(x1: f64, y1: f64, x2: f64, y2: f64, stroke: &str, width: f64)
         stroke: stroke.to_string(),
         width: r2(width),
         ink: Ink::Plain,
+        dash: None,
     }
 }
 
@@ -758,6 +1011,7 @@ pub(crate) fn poly(points: &[(f64, f64)], fill: &str, opacity: f64) -> Prim {
         fill: fill.to_string(),
         opacity,
         ink: Ink::Plain,
+        deco: crate::spec::Deco::default(),
     }
 }
 
@@ -841,6 +1095,10 @@ pub(crate) fn legend(
     key: Key,
     ink: &dyn Fn(usize) -> Ink,
 ) {
+    // (a layout run for its legend alone: the row's own place)
+    let below = opt_enum(options_of(input), "legendPosition", side_legend::PLACES, "Top") == "Bottom";
+    let place = if below { "Bottom" } else { "Top" };
+    out.describe(k, place, title, names, colors, t, key, ink);
     let from = out.prims.len();
     let size = t.set.size;
     let extra = legend_extra(k, t);
@@ -856,15 +1114,16 @@ pub(crate) fn legend(
         key: key.reach(k),
     };
     let want = table::whole(input.get("legendFirst"), 1_000_000, 0);
-    let row = crate::legends::row(names, &|s| fit(s, size, 140.0), at, want, k.text);
+    let row = crate::legends::row(names, &|s| fit(s, size, 140.0), at, want, &k.text);
     for (i, x, name) in row.entries {
         let color = colors.get(i).map_or("", String::as_str);
         key.push(&mut out.prims, k, x, cy, color, ink(i));
         out.prims
-            .push(dressed(text(x + at.key, cy, name, size, k.label, "start"), t));
+            .push(dressed(text(x + at.key, cy, name, size, &k.label, "start"), t));
     }
     if let Some((x, s)) = row.mark {
-        out.prims.push(dressed(text(x, cy, s, size, k.label, "start"), t));
+        out.prims
+            .push(dressed(text(x, cy, s, size, &k.label, "start"), t));
     }
     crate::legends::settle(&mut out.prims, from, row.end, right, k);
     out.legend = row.view;
@@ -886,7 +1145,7 @@ pub(crate) fn title_before(
     if s.is_empty() || x0 + wd > right {
         return x0;
     }
-    let p = crate::look::text_w(x0, cy, s, size, k.label, "start", 0.0, 600);
+    let p = crate::look::text_w(x0, cy, s, size, &k.label, "start", 0.0, 600);
     out.push(dressed(p, t));
     x0 + wd + 14.0
 }
@@ -895,6 +1154,10 @@ pub(crate) fn title_before(
 /// turned, in a `w`×`h` visual ("": it has no room, [`crate::room::legend`]).
 pub(crate) fn legend_place(input: &Value, def: &'static str, w: f64, h: f64) -> &'static str {
     let place = opt_enum(options_of(input), "legendPosition", side_legend::PLACES, def);
+    if Pass::of(input.get("theme")) == Pass::Chart {
+        // (the legend stands in its own zone)
+        return "";
+    }
     crate::room::legend(side_legend::placed(place, turned_input(input)), w, h)
 }
 
@@ -930,13 +1193,14 @@ pub(crate) fn legend_aside(
     if !side_legend::aside(place) {
         return 0.0;
     }
+    out.describe(k, place, title, names, colors, t, key, ink);
     let wide = side_legend::width(k, title, names.iter().map(String::as_str), key, t.set.size, w);
     if wide > 0.0 {
         let side = side_legend::Side {
             place,
             wide,
             title,
-            ink: k.label,
+            ink: &k.label,
             key,
         };
         let items = names
@@ -1049,12 +1313,13 @@ pub(crate) const GRID_STYLES: &[&str] = &["solid", "dashed", "dotted"];
 /// (kit.ts `gridLine`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn grid_line(out: &mut Vec<Prim>, o: &Value, k: &Look, x1: f64, y1: f64, x2: f64, y2: f64) {
-    if !opt_bool(o, "gridShow", true) {
+    let (show, width, style) = crate::identity::grid_of(k);
+    if !opt_bool(o, "gridShow", show) {
         return;
     }
-    let c = opt_color(o, "gridColor", k.grid);
-    let w = opt_num(o, "gridWidth", 0.5, 10.0, 1.0);
-    let s = opt_enum(o, "gridStyle", GRID_STYLES, "solid");
+    let c = opt_color(o, "gridColor", &k.grid);
+    let w = opt_num(o, "gridWidth", 0.5, 10.0, width);
+    let s = opt_enum(o, "gridStyle", GRID_STYLES, style);
     styled_line(out, (x1, y1), (x2, y2), &c, w, s);
 }
 
@@ -1069,7 +1334,7 @@ pub(crate) fn styled_line(out: &mut Vec<Prim>, a: (f64, f64), b: (f64, f64), c: 
 
 /// The ink of an axis or zero line (`axisColor`, else the look's).
 pub(crate) fn axis_ink(o: &Value, k: &Look) -> String {
-    opt_color(o, "axisColor", k.axis)
+    opt_color(o, "axisColor", &k.axis)
 }
 
 /// The plot area's background (`plotColor` with `plotTransparency` in percent), when one is set.
@@ -1112,7 +1377,7 @@ pub(crate) fn title_above(out: &mut Vec<Prim>, k: &Look, s: &str, t: &TextOpts, 
     let f = fit(s, size, w - 2.0 * PAD);
     if !f.is_empty() {
         out.push(dressed(
-            text(PAD, top + 6.0 + grow / 2.0, f, size, k.text, "start"),
+            text(PAD, top + 6.0 + grow / 2.0, f, size, &k.text, "start"),
             t,
         ));
     }
@@ -1134,7 +1399,7 @@ pub(crate) fn title_below(out: &mut Vec<Prim>, k: &Look, s: &str, t: &TextOpts, 
     let f = fit(s, size, x1 - x0);
     if !f.is_empty() {
         let y = foot - 5.0 - (size - k.tick).max(0.0) / 2.0;
-        out.push(dressed(text(x1, y, f, size, k.text, "end"), t));
+        out.push(dressed(text(x1, y, f, size, &k.text, "end"), t));
     }
 }
 
@@ -1143,8 +1408,9 @@ pub(crate) fn outlined(mut p: Prim, o: &Value, k: &Look) -> Prim {
     if opt_bool(o, "outlineShow", false)
         && let Prim::Rect { deco, .. } | Prim::Circle { deco, .. } = &mut p
     {
-        deco.stroke = opt_color(o, "outlineColor", k.label);
+        deco.stroke = opt_color(o, "outlineColor", &k.label);
         deco.sw = r2(opt_num(o, "outlineWidth", 0.5, 10.0, 1.0));
+        deco.own = true;
     }
     p
 }
@@ -1207,6 +1473,17 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
         "options": get(cp, "options"),
         "lang": crate::visual_words::lang_of(lang),
     });
+    // the measures whose rows do not add up to their total (`Cuts::sums`)
+    let mut not_adding: Vec<String> = Vec::new();
+    for c in ds.cols.iter().filter(|c| c.not_adding) {
+        let name: String = c.name.chars().take(80).collect();
+        if SUMMED.iter().any(|r| c.role.eq_ignore_ascii_case(r)) && !not_adding.contains(&name) {
+            not_adding.push(name);
+        }
+    }
+    if !not_adding.is_empty() {
+        input["notAdding"] = json!(not_adding);
+    }
     // the format strings of the values whose measure has a dynamic one, row by row
     let own: Vec<Option<Vec<String>>> = cols
         .iter()
@@ -1250,6 +1527,31 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
     // today, as the snapshot resolved it (Line / Area+'s forecast from today)
     if let Some(t) = cp.get("today").and_then(Value::as_f64).filter(|t| t.is_finite()) {
         input["today"] = json!(t);
+    }
+    // what the engine says of all of a Scatter+'s points, when it gives some of them (`crate::crowd`)
+    let crowd = &get(v, "data")[crate::crowd::KEY];
+    if kind == "scatter" && crowd.is_object() {
+        input["crowd"] = crowd.clone();
+        input["figures"] = get(crowd, "figures").clone();
+    }
+    // the measures of Scatter+'s thresholds, each its values row by row (`bands::thresholds`)
+    if kind == "scatter" && !ds.empty {
+        let of = |role: &str| -> Vec<Value> {
+            let own = ds.cols.iter().enumerate();
+            own.filter(|(_, c)| c.role.eq_ignore_ascii_case(role))
+                .take(bands::MAX_THRESHOLDS)
+                .map(|(i, _)| {
+                    ds.rows
+                        .iter()
+                        .map(|r| r.get(i).cloned().unwrap_or(Value::Null))
+                        .collect()
+                })
+                .collect()
+        };
+        let (x, y) = (of("xThresholds"), of("yThresholds"));
+        if !(x.is_empty() && y.is_empty()) {
+            input["limits"] = json!({"x": x, "y": y});
+        }
     }
     // the value a ranking of cards compares with
     let previous = ds
@@ -1301,6 +1603,26 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
     input
 }
 
+/// Which totals BIcraft Matrix `v` draws, and their name, for its report in words.
+pub(crate) fn matrix_totals_shown(v: &Value, ctx: &Ctx<'_>) -> crate::tables::TotalsShown {
+    let input = json!({"options": get(get(v, "chart_pack"), "options"), "lang": ctx.own_lang});
+    let o = options_of(&input);
+    crate::tables::TotalsShown::of_ours(
+        opt_bool(o, "rowSubtotals", true),
+        opt_bool(o, "columnSubtotals", true),
+        pivot::total_name(&input),
+    )
+}
+
+/// The first figure BIcraft Card `v` shows, as it is written there; `None`: it makes a card for each value of a
+/// category.
+pub(crate) fn card_figure(v: &Value, ds: &Dataset, ctx: &Ctx<'_>) -> Option<String> {
+    let mut input = input_of(v, ds, &ctx.own_lang);
+    input["theme"] = crate::spec::theme_value(v, ctx);
+    input["locale"] = json!(ctx.locale);
+    card::figure(&input)
+}
+
 /// The body of a visual of the pack: its layout over its data, drawn as its TypeScript draws
 /// it in Power BI (unselected, every node as its saved collapse state says); what it leaves out
 /// past its limits, in English.
@@ -1334,6 +1656,7 @@ pub(crate) fn body(
         let out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
         pivot.draw(cv, &input, &out, v, ds, ctx);
         table::scroll_regions(cv, ctx, &out.scroll, 0);
+        cv.zones = out.zones;
         return Ok(out.cuts.note());
     }
     if kind == "slicer" {
@@ -1342,6 +1665,7 @@ pub(crate) fn body(
         crate::own_hits::draw(cv, &out.prims, &[], v, ds, &[], ctx);
         slicer::hits(cv, &input, &out, ds, ctx);
         table::scroll_regions(cv, ctx, &out.scroll, 0);
+        cv.zones = out.zones;
         return Ok(out.cuts.note());
     }
     if kind == "org" {
@@ -1360,8 +1684,14 @@ pub(crate) fn body(
         // a file has no button to press
         input["options"]["still"] = json!(!ctx.ix.on());
     }
+    if kind == "scatter" {
+        input["asks"] = json!(ctx.ix.on());
+    }
     if kind == "gauge" {
         crate::item_scroll::Reader::add(&mut input, ctx);
+    }
+    if kind == "map" {
+        map::add_input(&mut input, ds, ctx);
     }
     let mut out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
     crate::legends::push_bar(&mut out.prims, out.legend.as_ref(), ctx);
@@ -1379,7 +1709,8 @@ pub(crate) fn body(
         "linearea" => &["axis", "series"],
         "waterfall" => &["category", "group", "subtotal"],
         "gauge" => &["trend", "multiples"],
-        "card" => &["category"],
+        "card" | "ring" => &["category"],
+        "map" => &["location", "latitude", "longitude", "destination", "legend"],
         _ => &["source", "destination", "steps"],
     };
     let ids = crate::own_hits::id_cols(ds, id_roles);
@@ -1388,8 +1719,12 @@ pub(crate) fn body(
         pictures(cv, &input, &out);
         reset_region(cv, &out, ctx);
     }
+    if kind == "map" {
+        map::region(cv, &out, ctx);
+    }
     crate::legends::regions(cv, out.legend.as_ref(), ctx);
     table::scroll_regions(cv, ctx, &out.scroll, 0);
+    cv.zones = out.zones;
     Ok(out.cuts.note())
 }
 
@@ -1471,13 +1806,30 @@ fn targets(
     ds: &Dataset,
     ctx: &Ctx<'_>,
 ) -> Vec<crate::own_hits::Target> {
-    use crate::own_hits::{Target, num_text, role_col, tip_line, word};
-    match kind {
-        "waterfall" => return waterfall::targets(input, out, ds, ctx),
-        "gauge" => return gauge::targets(out, ds, ctx),
-        "card" => return card::targets(out, ds, ctx),
-        _ => {}
+    let mut list = match kind {
+        "waterfall" => waterfall::targets(input, out, ds, ctx),
+        "gauge" => gauge::targets(out, ds, ctx),
+        "card" => card::targets(out, ds, ctx),
+        "map" => map::targets(out, ds, ctx),
+        "ring" => ring::targets(out, ds, ctx),
+        _ => row_targets(kind, input, out, ds, ctx),
+    };
+    let measure = measure_role(kind).and_then(|r| crate::own_hits::role_col(ds, r));
+    for t in list.iter_mut().filter(|t| t.measure.is_none()) {
+        t.measure = measure;
     }
+    list
+}
+
+/// [`targets`] of the kinds without their own.
+fn row_targets(
+    kind: &str,
+    input: &Value,
+    out: &Out,
+    ds: &Dataset,
+    ctx: &Ctx<'_>,
+) -> Vec<crate::own_hits::Target> {
+    use crate::own_hits::{Target, num_text, role_col, tip_line, word};
     let rows = rows_of(input, 100_000);
     let col = |role: &str| role_col(ds, role);
     let text_at = |r: usize, k: usize| cell_text(rows.get(r).and_then(|x| x.get(k)));
@@ -1513,6 +1865,11 @@ fn targets(
         sankey::Paths::of(&rows)
     } else {
         sankey::Paths::default()
+    };
+    let days = if kind == "calendar" {
+        calendar::rows_by_day(&rows)
+    } else {
+        HashMap::new()
     };
     let mut list = Vec::new();
     for h in &out.hits {
@@ -1634,16 +1991,74 @@ fn targets(
                         .and_then(|r| crate::own_hits::cell_text(ds, vc, r, ctx));
                     tip.push((name, own.unwrap_or_else(|| num_text(ds, Some(vc), v, ctx))));
                 }
-                (one(row), tip)
+                // every row of the day: a date may have its hours
+                let day = h.get("day").and_then(Value::as_i64);
+                let sel = day.and_then(|z| days.get(&z)).cloned();
+                (sel.unwrap_or_else(|| one(row)), tip)
+            }
+            // the words that draw the points the other way
+            "scatter" if h.get("drawing").is_some() => {
+                let what = match sk(h, "drawing") {
+                    "points" => "Show the points",
+                    _ => "Show the heat map",
+                };
+                list.push(Target {
+                    prims: vec![prim],
+                    tip: vec![(String::new(), word(ctx, what))],
+                    send: Some(json!({"action": "scatter_drawing", "drawing": sk(h, "drawing")})),
+                    ..Target::default()
+                });
+                continue;
             }
             "scatter" => match h.get("rows").and_then(Value::as_array) {
                 // a density cell: its rows, and how many points it holds
-                Some(list) => {
-                    let sel = list
+                Some(all) => {
+                    let sel: Vec<usize> = all
                         .iter()
                         .filter_map(|r| r.as_u64().and_then(|r| usize::try_from(r).ok()))
                         .collect();
-                    let tip = vec![(word(ctx, "Points"), num_text(ds, None, num(h, "n"), ctx))];
+                    let mut tip = Vec::new();
+                    if h.get("zone").is_some() {
+                        tip.push((word(ctx, "Zone"), s(h, "zone")));
+                    }
+                    tip.push((word(ctx, "Points"), num_text(ds, None, num(h, "n"), ctx)));
+                    let lead = get(h, "lead");
+                    if let (Some(name), Some(n)) = (lead.get(0).and_then(Value::as_str), lead.get(1)) {
+                        let n = num_text(ds, None, n.as_f64().unwrap_or(0.0), ctx);
+                        tip.push((word(ctx, "Most of them"), format!("{name} ({n})")));
+                    }
+                    for (role, key) in [("x", "x"), ("y", "y")] {
+                        let ends = get(h, key);
+                        let of = |i: usize| ends.get(i).and_then(Value::as_f64);
+                        if let (Some(c), Some(a), Some(b)) = (col(role), of(0), of(1)) {
+                            let name = ds.cols.get(c).map(|c| c.name.clone()).unwrap_or_default();
+                            let (a, b) = (num_text(ds, Some(c), a, ctx), num_text(ds, Some(c), b, ctx));
+                            tip.push((name, if a == b { a } else { format!("{a} – {b}") }));
+                        }
+                    }
+                    let part = h.get("part").filter(|p| p.is_object()).cloned();
+                    if let Some(more) = h.get("more").and_then(Value::as_array) {
+                        // a zone's name: its swatch, its words and its number in the zone
+                        let more = more.iter().filter_map(|p| usize::try_from(p.as_u64()?).ok());
+                        list.push(Target {
+                            rows: sel,
+                            prims: std::iter::once(prim).chain(more).collect(),
+                            tip,
+                            part,
+                            ..Target::default()
+                        });
+                        continue;
+                    }
+                    if part.is_some() {
+                        list.push(Target {
+                            prims: vec![prim],
+                            tip,
+                            part,
+                            faded: h.get("fade").and_then(Value::as_bool) == Some(true),
+                            ..Target::default()
+                        });
+                        continue;
+                    }
                     (sel, tip)
                 }
                 None => {
@@ -1651,11 +2066,27 @@ fn targets(
                     for role in ["legend", "x", "y", "size"] {
                         tip.extend(at(col(role)));
                     }
+                    if h.get("zone").is_some() {
+                        tip.push((word(ctx, "Zone"), s(h, "zone")));
+                    }
                     tip.extend(extra(row));
                     (one(row), tip)
                 }
             },
             "linearea" => {
+                if let Some(tip) = h.get("tip").and_then(Value::as_array) {
+                    // a mark of events: nothing to select, its own words
+                    let part = |l: &Value, i: usize| {
+                        l.get(i).and_then(Value::as_str).unwrap_or_default().to_string()
+                    };
+                    list.push(Target {
+                        prims: vec![prim],
+                        tip: tip.iter().map(|l| (part(l, 0), part(l, 1))).collect(),
+                        event: Some(s(h, "link")),
+                        ..Target::default()
+                    });
+                    continue;
+                }
                 if h.get("line").is_some() {
                     // a whole line (too many points for one target each): its series' rows
                     let name = row.map(|r| text_at(r, 1)).unwrap_or_default();
@@ -1712,10 +2143,16 @@ fn targets(
             at: Vec::new(),
             tip,
             faded: h.get("fade").and_then(Value::as_bool) == Some(true),
-            send: None,
-            stop: None,
+            ..Target::default()
         });
     }
+    list.extend(out.under.iter().map(|(prim, row, faded)| Target {
+        rows: vec![*row],
+        prims: vec![*prim],
+        faded: *faded,
+        under: true,
+        ..Target::default()
+    }));
     list
 }
 

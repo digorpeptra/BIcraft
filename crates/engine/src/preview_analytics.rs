@@ -31,7 +31,7 @@ pub(super) enum Sorted<'a> {
 pub(super) fn add(
     o: &mut Map<String, Value>,
     v: &Visual,
-    model: &SemanticModel,
+    (model, ends): (&SemanticModel, &[(&'static str, f64)]),
     (columns, sorted): (&[Value], Sorted<'_>),
     whole: bool,
     cap: usize,
@@ -73,13 +73,14 @@ pub(super) fn add(
             limits.extend(Limit::of("forecast_rows"));
         }
     }
-    if whole && let Some(asked) = asked(v, Some(model)) {
+    if whole && let Some(asked) = asked(v, Some(model), ends) {
         let leave = shown_as(v);
         let l = match sorted {
             Sorted::Rows(rows) => lines::of_rows(&asked, columns, &leave, &Evaluated(rows)),
             Sorted::Columns(c) => lines::of_rows(&asked, columns, &leave, c),
         };
         if let Some(l) = l {
+            limits.extend(cut(&asked, columns.len(), &l));
             o.insert(LINES.into(), l);
         }
     }
@@ -104,14 +105,55 @@ fn put_limits(o: &mut Map<String, Value>, limits: Vec<Limit>) {
 /// The key of the lines' values in `visual.data`.
 pub(super) const LINES: &str = "lines";
 
+/// What says that the lines `l` are not all there: those left out follow the points drawn.
+fn cut(asked: &Asked, columns: usize, l: &Value) -> Vec<Limit> {
+    if !lines::is_cut(l) {
+        return Vec::new();
+    }
+    let every: Vec<usize> = (0..columns).collect();
+    let kinds = asked.kinds_of(&every);
+    kinds.into_iter().filter_map(Limit::of_rows).collect()
+}
+
+/// Whether `v` has analysis lines that read its values.
+fn has_lines(v: &Visual) -> bool {
+    let objects = v.visual_extra.get("objects");
+    objects.is_some_and(|o| {
+        ["referenceLine", "trend", "ratioLine"]
+            .iter()
+            .any(|k| o.get(k).is_some())
+    })
+}
+
+/// The ends of the X axis of `v` that a measure gives, under the visual's outer `filters`, for a visual with
+/// lines: the renderer leaves out the points past them ([`crate::bound_values`]).
+pub(super) fn ends(ctx: &mut Ctx<'_>, v: &Visual, filters: &[Item]) -> Vec<(&'static str, f64)> {
+    if !has_lines(v) {
+        return Vec::new();
+    }
+    let bound = crate::bound_values::x_ends(v);
+    if bound.is_empty() {
+        return Vec::new();
+    }
+    let fields: Vec<FieldRef> = bound.iter().map(|(_, f)| f.clone()).collect();
+    // (an end that cannot be computed is not on the axis either)
+    let Ok(values) = general::values_in(ctx, &fields, filters) else {
+        return Vec::new();
+    };
+    let end = |((key, _), x): ((&'static str, FieldRef), Out)| {
+        Some((key, out_json(&x).as_f64().filter(|x| x.is_finite())?))
+    };
+    bound.into_iter().zip(values).filter_map(end).collect()
+}
+
 /// The lines of `v` that read its values, as its format gives them to the renderer; `None`
-/// without any.
-pub(super) fn asked(v: &Visual, model: Option<&SemanticModel>) -> Option<Asked> {
-    let objects = v.visual_extra.get("objects")?;
-    if !["referenceLine", "trend", "ratioLine"]
-        .iter()
-        .any(|k| objects.get(k).is_some())
-    {
+/// without any. `ends`: those of its axis that a measure gives ([`ends`]).
+pub(super) fn asked(
+    v: &Visual,
+    model: Option<&SemanticModel>,
+    ends: &[(&'static str, f64)],
+) -> Option<Asked> {
+    if !has_lines(v) {
         return None;
     }
     let props = crate::visual_props::extract_props(v);
@@ -124,6 +166,12 @@ pub(super) fn asked(v: &Visual, model: Option<&SemanticModel>) -> Option<Asked> 
         f.insert("reference_lines".into(), Value::Array(l));
         if let Some(sm) = crate::snapshot::small_multiples(v, &props, model) {
             f.insert("small_multiples".into(), sm);
+        }
+        for (key, x) in ends {
+            let axis = f.entry("x_axis").or_insert_with(|| json!({}));
+            if let Some(axis) = axis.as_object_mut() {
+                axis.insert((*key).into(), json!(x));
+            }
         }
     }
     Asked::of(&format)
@@ -161,14 +209,15 @@ pub(super) fn line_plain(c: &CellValue) -> Cell<'static> {
         CellValue::Real(x) => Cell::Num(*x),
         CellValue::Decimal(n) => Cell::Num(*n as f64 / 10_000.0),
         CellValue::Bool(b) => Cell::Bool(*b),
-        // the milliseconds rounded, then the second written (`ole_to_iso`)
-        CellValue::DateTime(x) if x.is_finite() && x.abs() <= 3_000_000.0 => {
-            let days = x.floor();
-            let ms = ((x - days) * 86_400_000.0).round();
-            Cell::Date((days * 86_400.0 + (ms / 1000.0).floor()) as i64)
-        }
-        CellValue::DateTime(_) => Cell::Blank,
+        // the moment written (`ole_to_iso`)
+        CellValue::DateTime(x) => micros(*x).map_or(Cell::Blank, Cell::Date),
     }
+}
+
+/// The microseconds from serial 0 to the date serial `x`, as it is written.
+fn micros(x: f64) -> Option<i64> {
+    let (day, us) = bicraft_locale::calendar::moment_of_serial(x)?;
+    Some(day * 86_400_000_000 + us)
 }
 
 /// Evaluated rows.
@@ -214,8 +263,8 @@ impl lines::Rows for Written<'_> {
             Some(Value::Bool(b)) => Cell::Bool(*b),
             Some(x @ Value::String(t)) => {
                 let date = self.dates.get(column) == Some(&true);
-                match forecast::axis_value(x).filter(|_| date) {
-                    Some(d) => Cell::Date((d * 86_400.0).round() as i64),
+                match forecast::axis_value(x).filter(|_| date).and_then(micros) {
+                    Some(us) => Cell::Date(us),
                     None => Cell::Text(t),
                 }
             }
@@ -238,10 +287,10 @@ impl lines::Rows for Written<'_> {
 pub(super) fn add_changed(
     d: &mut Value,
     v: &Visual,
-    model: Option<&SemanticModel>,
+    (model, ends): (Option<&SemanticModel>, &[(&'static str, f64)]),
     every: Option<&ColumnRows>,
 ) {
-    let (Some(asked), Some(o)) = (asked(v, model), d.as_object_mut()) else {
+    let (Some(asked), Some(o)) = (asked(v, model, ends), d.as_object_mut()) else {
         return;
     };
     let columns: Vec<Value> = o
@@ -289,10 +338,12 @@ pub(super) fn add_changed(
         Some(e) => lines::of_rows(&asked, &columns, &[], e),
         None => lines::of_rows(&asked, &columns, &[], &Written { rows, dates }),
     };
-    match made {
-        Some(l) => o.insert(LINES.into(), l),
-        None => o.remove(LINES),
+    let Some(l) = made else {
+        o.remove(LINES);
+        return;
     };
+    put_limits(o, cut(&asked, columns.len(), &l));
+    o.insert(LINES.into(), l);
 }
 
 /// `data.anomalies`: `{column, sensitivity, estimate: "bicraft", expected, low, high, anomaly}`,

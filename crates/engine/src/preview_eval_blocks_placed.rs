@@ -1,5 +1,6 @@
 //! The number at a place (a median, a percentile) among the values of a row expression in each cell of a grouping, in one
-//! pass over the rows (`docs/storage-engine.md`, "Row expressions by blocks"): the values of some rows, taken all over the
+//! pass over the rows (`docs/dev/engine.md`, "Expressions computed by blocks"): the values of some rows, taken all
+//! over the
 //! table, say between which two numbers it surely is; the pass counts what is before the first, keeps what is between the two,
 //! and the number is selected there. A cell whose number is not between them is read once more, whole.
 //!

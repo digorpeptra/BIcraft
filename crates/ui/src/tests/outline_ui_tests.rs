@@ -269,3 +269,177 @@ fn a_relative_date_is_chosen_in_the_words_and_a_text_that_is_no_number_is_refuse
     let said = outline(h.state(), &fonts).message;
     assert!(said.contains("number"), "{said}");
 }
+
+/// G1206: the total under a table is in the words, and a row is one data point however many columns it has.
+#[test]
+fn a_tables_total_is_said_and_its_rows_are_one_point_each() {
+    let mut h = reader(|| {
+        let fields = json!([{"role": "Values", "field": "Big[N]"},
+            {"role": "Values", "field": "Sum(Big[R])"},
+            {"role": "Values", "field": "Average(Big[R])"}]);
+        session_of(10, &[("t", "tableEx", fields)])
+    });
+    let t = words(&h, "t");
+    let values = t.values.as_ref().unwrap();
+    assert_eq!((values.rows.len(), values.totals.len()), (10, 1), "{values:?}");
+    assert_eq!(values.totals[0][0], "Total", "{values:?}");
+    assert!(!values.totals[0][2].is_empty(), "{values:?}");
+    // (the rows in view)
+    let mut once = labels(&t.points);
+    once.dedup();
+    assert!(
+        once.len() > 3 && once.len() == t.points.len(),
+        "{:?}",
+        labels(&t.points)
+    );
+    let label = &t.points[3].label;
+    for c in &values.columns {
+        assert!(label.contains(c.as_str()), "{c}: {label}");
+    }
+    use_it(&mut h, &t.points[3].action);
+    let on = words(&h, "t").points;
+    assert!(on[3].on && on.iter().filter(|p| p.on).count() == 1);
+}
+
+/// G84: the lists of the relative date slicer's box, opened, in every language of the window.
+#[test]
+fn the_relative_date_box_speaks_the_windows_language() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let mut h = typed("slicer", "Day", Some("Relative"));
+    let spec = {
+        let (_, Ok(img)) = h.state().shown.as_ref().unwrap() else {
+            panic!("the page is not drawn")
+        };
+        let popups = img.hits.iter().find_map(|h| match &h.action {
+            bicraft_render::hits::HitAction::Popup(s) if h.visual == "s" => Some(s.clone()),
+            _ => None,
+        });
+        popups.expect("a box to open")
+    };
+    for tag in ["fr", "de", "es", "pt-BR", "ja", "zh-Hans"] {
+        let l = crate::i18n::Lang::from_tag(tag);
+        assert_ne!(l, crate::i18n::Lang::En, "{tag}");
+        let words = |r: &str| {
+            [
+                crate::outline::range(l, r).to_string(),
+                crate::outline::period(l, r).to_string(),
+            ]
+        };
+        for raw in crate::app::RANGES.iter().chain(&crate::app::PERIODS) {
+            assert!(words(raw).iter().any(|w| w != raw), "{tag}: {raw}");
+        }
+        // (the test window has no letters for the others)
+        if l.needs_face() {
+            continue;
+        }
+        h.state_mut().lang = l;
+        for name in [
+            l.t("Before or after today", "Avant ou après aujourd'hui"),
+            l.t("Unit of time", "Unité de temps"),
+        ] {
+            let p = crate::app::Popup::new(spec.clone(), egui::pos2(300.0, 200.0));
+            h.state_mut().popup = Some(p);
+            steps(&mut h, 3);
+            h.get_by_label(name).click();
+            steps(&mut h, 3);
+            let raw = crate::app::RANGES.iter().chain(&crate::app::PERIODS);
+            for raw in raw {
+                assert!(h.query_by_label(raw).is_none(), "{tag}: {raw}");
+                let shown = h.get_by_label(name).accesskit_node().value();
+                assert_ne!(shown.as_deref(), Some(*raw), "{tag}");
+            }
+            h.state_mut().popup = None;
+            steps(&mut h, 3);
+        }
+    }
+}
+
+/// G162: a parameter's slider is set from the words, on one of its steps; a value past its ends says why.
+#[test]
+fn a_parameters_slider_is_set_from_the_words() {
+    let mut h = reader(|| {
+        let mut s = session_of(5, &[]);
+        let p =
+            json!({"name": "Rate", "min": 0, "max": 100, "increment": 10, "default": 20, "add_slicer": true});
+        s.execute("parameter.what_if", &p).unwrap();
+        s
+    });
+    let snap = h.state().loaded.as_ref().unwrap().snap.clone();
+    let page = snap["report"]["pages"][h.state().active_page()]["visuals"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let slicer = page.iter().find(|v| v["type"] == "slicer").unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let e = words(&h, &slicer).entry.expect("a box for the value");
+    assert_eq!(
+        (e.fields[0].kind.clone(), e.fields[0].value.as_str()),
+        (FieldKind::Number, "20")
+    );
+    use_it(&mut h, &e.action(&["70".into()]));
+    let now = |h: &Harness<'_, App>| words(h, &slicer).entry.unwrap().fields[0].value.clone();
+    assert_eq!(now(&h), "70");
+    let e = words(&h, &slicer).entry.unwrap();
+    use_it(&mut h, &e.action(&["700".into()]));
+    assert_eq!(now(&h), "70");
+    let said = outline(h.state(), &crate::pages::font_book()).message;
+    assert!(said.contains("0 to 100"), "{said}");
+}
+
+/// G162: one row of a matrix is expanded and collapsed from the words.
+#[test]
+fn a_row_of_a_matrix_is_expanded_from_the_words() {
+    let mut h = reader(drill_session);
+    let open = |h: &Harness<'_, App>| of(h, "matrix", "/data/row_expansion/toggled");
+    let expand = find(&words(&h, "matrix").levels, "Expand Wheels");
+    use_it(&mut h, &expand.action);
+    assert_eq!(open(&h), json!([["Wheels"]]));
+    let read = words(&h, "matrix").values.unwrap();
+    assert!(
+        read.rows.iter().any(|r| r.contains(&"Bike".to_string())),
+        "{read:?}"
+    );
+    let collapse = find(&words(&h, "matrix").levels, "Collapse Wheels");
+    use_it(&mut h, &collapse.action);
+    assert_eq!(open(&h), json!([]));
+    find(&words(&h, "matrix").levels, "Expand Wheels");
+}
+
+/// G162: the points a chart has scrolled out of view are reached from the words, and those before them again.
+#[test]
+fn points_out_of_view_are_scrolled_to_from_the_words() {
+    let mut h = reader(|| {
+        let mut s = session_of(200, &[]);
+        let name = json!({"table": "Big", "name": "Name", "data_type": "string",
+                          "expression": "\"n\" & Big[N]"});
+        s.execute("column.add", &name).unwrap();
+        let page = s.report.as_ref().unwrap().pages[0].name.clone();
+        let fields =
+            json!([{"role": "Category", "field": "Big[Name]"}, {"role": "Y", "field": "Sum(Big[R])"}]);
+        let chart = json!({"page": page, "visual_type": "clusteredBarChart", "x": 20, "y": 60, "width": 400,
+                           "height": 250, "fields": fields});
+        s.execute("visual.add", &chart).unwrap();
+        s.report.as_mut().unwrap().pages[0].visuals[0].name = "c".into();
+        s
+    });
+    let points =
+        |h: &Harness<'_, App>| -> Vec<String> { words(h, "c").points.into_iter().map(|p| p.label).collect() };
+    let first = points(&h);
+    let further = find(&words(&h, "c").points_more, ", further");
+    assert!(
+        !labels(&words(&h, "c").points_more)
+            .iter()
+            .any(|l| l.ends_with(", back"))
+    );
+    use_it(&mut h, &further.action);
+    let next = points(&h);
+    assert!(
+        !next.is_empty() && next.iter().all(|p| !first.contains(p)),
+        "{first:?} {next:?}"
+    );
+    let back = find(&words(&h, "c").points_more, ", back");
+    use_it(&mut h, &back.action);
+    assert_eq!(points(&h), first);
+}

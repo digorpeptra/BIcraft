@@ -1,4 +1,4 @@
-//! The mobile (phone) layout of a page (docs/formats/pbir.md "Mobile layout"): `visual.mobile`
+//! The mobile (phone) layout of a page (docs/formats/pbir.md "Chart specifics, page types, interactions, mobile layout"): `visual.mobile`
 //! places, moves, resizes or removes visuals on it, `visual.mobile_format` sets their mobile
 //! formatting, `visual.mobile_auto` lays the page out on it by BIcraft's own rule and
 //! `visual.mobile_remove_all` empties it; pasted visuals go on it with [`place_pasted`].
@@ -38,9 +38,17 @@ fn mobile_path(page: &str, visual: &str) -> String {
 }
 
 fn mobile_index(r: &Report, path: &str) -> Option<usize> {
-    r.resources
-        .iter()
-        .position(|x| x.path.replace('\\', "/").eq_ignore_ascii_case(path))
+    r.resources.iter().position(|x| same_path(&x.path, path))
+}
+
+/// Whether `a` names the file `b` (`/` between folders): either separator, any case. Without a copy, as
+/// every command of a phone layout looks through every file of the report.
+fn same_path(a: &str, b: &str) -> bool {
+    let slash = |c: u8| if c == b'\\' { b'/' } else { c };
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(x, y)| slash(x).eq_ignore_ascii_case(&y))
 }
 
 /// The phone layout a legacy layout's visual carries (see the module documentation).
@@ -244,8 +252,55 @@ fn schema_url(r: &Report) -> String {
         .unwrap_or_else(|| format!("{SCHEMA_PREFIX}visualContainerMobileState/{MOBILE_VERSION}/schema.json"))
 }
 
-/// One item of `visual.mobile` on page `pi`: (changed, its answer).
-fn mobile_one(r: &mut Report, pi: usize, row: &Value, snap: bool) -> Result<(bool, Value), String> {
+/// What [`mobile_one`] may change of one visual, as it was.
+struct Before {
+    /// Its place on the page, and what it carries (a legacy layout's phone place).
+    visual: usize,
+    extra: bicraft_report::Properties,
+    /// Its `mobile.json`: where it was among the report's files, and the file; none.
+    file: Option<(usize, Resource)>,
+    path: String,
+}
+
+impl Before {
+    /// `None`: `row` names no visual of the page, which [`mobile_one`] refuses.
+    fn of(r: &Report, pi: usize, row: &Value) -> Option<Self> {
+        let page = r.pages.get(pi)?;
+        let visual = visual_index(page, row.get("visual")?.as_str()?).ok()?;
+        let v = page.visuals.get(visual)?;
+        let path = mobile_path(&page.name, &v.name);
+        Some(Self {
+            visual,
+            extra: v.extra.clone(),
+            file: mobile_index(r, &path).and_then(|i| Some((i, r.resources.get(i)?.clone()))),
+            path,
+        })
+    }
+
+    /// Undoes the last change made to the page's phone layout, which was this visual's.
+    fn put_back(self, r: &mut Report, pi: usize) {
+        let page = r.pages.get_mut(pi);
+        if let Some(v) = page.and_then(|p| p.visuals.get_mut(self.visual)) {
+            v.extra = self.extra;
+        }
+        if let Some(i) = mobile_index(r, &self.path) {
+            r.resources.remove(i);
+        }
+        if let Some((i, file)) = self.file {
+            r.resources.insert(i.min(r.resources.len()), file);
+        }
+    }
+}
+
+/// One item of `visual.mobile` on page `pi`: (changed, its answer). `top`: the page's [`top_z`] once an item asked
+/// for it, kept for the next ones.
+fn mobile_one(
+    r: &mut Report,
+    pi: usize,
+    row: &Value,
+    snap: bool,
+    top: &mut Option<Option<f64>>,
+) -> Result<(bool, Value), String> {
     allow(row, &["visual", "x", "y", "width", "height", "layout"])?;
     let visual_key = str_param(row, "visual")?;
     let remove = match row.get("layout") {
@@ -280,6 +335,7 @@ fn mobile_one(r: &mut Report, pi: usize, row: &Value, snap: bool) -> Result<(boo
     let (page_name, visual_name) = (page.name.clone(), visual.name.clone());
     let path = mobile_path(&page_name, &visual_name);
     let changed = if remove {
+        *top = None;
         store(r, pi, vi, None)?
     } else {
         let current: Option<Value> = match mobile_index(r, &path) {
@@ -332,7 +388,9 @@ fn mobile_one(r: &mut Report, pi: usize, row: &Value, snap: bool) -> Result<(boo
         if !pos.contains_key("z") {
             // a visual placed on the phone canvas goes on its own layer, on top (Microsoft Learn,
             // "Create an initial layout")
-            let z = top_z(r, pi).map_or(0.0, |z| (z + 1.0).floor());
+            let above = *top.get_or_insert_with(|| top_z(r, pi));
+            let z = above.map_or(0.0, |z| (z + 1.0).floor());
+            *top = Some(Some(z));
             pos.insert("z".into(), num_json(z));
         }
         doc.insert("position".into(), sorted_position(pos));
@@ -397,25 +455,33 @@ pub(crate) fn visual_mobile(s: &mut Session, p: &Value) -> Result<Value, String>
             let mut row = p.as_object().cloned().unwrap_or_default();
             row.shift_remove("page");
             row.shift_remove("snap");
-            mobile_one(r, pi, &Value::Object(row), snap)?
+            mobile_one(r, pi, &Value::Object(row), snap, &mut None)?
         }
         Some(rows) => {
-            // every item is checked before anything changes
-            let mut work = r.clone();
             let mut seen = HashSet::new();
             let mut outs = Vec::new();
             let mut changed = false;
+            let mut before = Vec::new();
+            let mut top = None;
             for row in &rows {
-                let (c, o) = mobile_one(&mut work, pi, row, snap)?;
-                let name = o.get("visual").and_then(Value::as_str).unwrap_or("").to_string();
-                if !seen.insert(name.clone()) {
-                    return Err(format!("`visuals` lists `{name}` twice"));
+                before.extend(Before::of(r, pi, row));
+                let placed = mobile_one(r, pi, row, snap, &mut top).and_then(|(c, o)| {
+                    let name = o.get("visual").and_then(Value::as_str).unwrap_or("").to_string();
+                    if seen.contains(&name) {
+                        return Err(format!("`visuals` lists `{name}` twice"));
+                    }
+                    seen.insert(name);
+                    changed |= c;
+                    outs.push(o);
+                    Ok(())
+                });
+                if let Err(e) = placed {
+                    // all or nothing: those before it go back, the last one first
+                    for b in before.into_iter().rev() {
+                        b.put_back(r, pi);
+                    }
+                    return Err(e);
                 }
-                changed |= c;
-                outs.push(o);
-            }
-            if changed {
-                *r = work;
             }
             let page = r.pages.get(pi).map(|p| p.name.clone());
             (
@@ -441,10 +507,16 @@ pub(crate) fn visual_mobile_format(s: &mut Session, p: &Value) -> Result<Value, 
         Some(Value::Bool(b)) => b,
         Some(_) => return Err("`clear` must be true or false".into()),
     };
-    if clear && !body.is_empty() {
+    // a text box's words as the phone writes them: smaller, or fewer
+    let mut warnings = Vec::new();
+    let words = match body.shift_remove("paragraphs").filter(|x| !x.is_null()) {
+        Some(x) => Some(crate::rich::paragraphs_of(s, &x, &mut warnings)?),
+        None => None,
+    };
+    if clear && (!body.is_empty() || words.is_some()) {
         return Err("`clear: true` removes every mobile format: give no other setting with it".into());
     }
-    if !clear && body.is_empty() {
+    if !clear && body.is_empty() && words.is_none() {
         return Err(
             "nothing to format: pass visual.format's settings (background, border, title, objects…), \
                     or clear: true"
@@ -483,6 +555,16 @@ pub(crate) fn visual_mobile_format(s: &mut Session, p: &Value) -> Result<Value, 
             scratch.visual_extra.insert(k.into(), x.clone());
         }
     }
+    if let Some(words) = &words {
+        if !v
+            .visual_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("textbox"))
+        {
+            return Err(format!("`paragraphs` is for a text box; `{visual_name}` is none"));
+        }
+        crate::rich::set_text(&mut scratch, words)?;
+    }
     let mut changes: Vec<String> = Vec::new();
     if clear {
         for k in FORMAT_KEYS {
@@ -492,6 +574,9 @@ pub(crate) fn visual_mobile_format(s: &mut Session, p: &Value) -> Result<Value, 
         }
     } else {
         changes = crate::visual_props::apply_props(&mut scratch, &Value::Object(props), model)?;
+        if words.is_some() {
+            changes.push("mobile paragraphs".into());
+        }
         let strip = |x: &Visual| {
             let mut y = x.clone();
             for k in FORMAT_KEYS {
@@ -525,7 +610,7 @@ pub(crate) fn visual_mobile_format(s: &mut Session, p: &Value) -> Result<Value, 
         .filter_map(|k| new_doc.get(*k).and_then(Value::as_object))
         .flat_map(|o| o.keys().cloned())
         .collect();
-    let out = json!({
+    let mut out = json!({
         "page": page_name,
         "visual": visual_name,
         "changed": changed,
@@ -533,6 +618,9 @@ pub(crate) fn visual_mobile_format(s: &mut Session, p: &Value) -> Result<Value, 
         "props": crate::visual_props::extract_props(&merged),
         "mobile_objects": objects,
     });
+    if let Some(o) = out.as_object_mut().filter(|_| !warnings.is_empty()) {
+        o.insert("warnings".into(), json!(warnings));
+    }
     if changed {
         s.report_dirty = true;
     }
@@ -562,7 +650,7 @@ const FULL_HEIGHT: (f64, f64) = (120.0, 480.0);
 const HALF_HEIGHT: (f64, f64) = (60.0, 240.0);
 /// The space between an auto-created layout's rows and between the two visuals of a row: Power
 /// BI Desktop 2.160.1151.0's Auto-create leaves 8 points (black-box observation, 2026-12-01;
-/// docs/desktop.md "Mobile layout").
+/// docs/dev/interface.md "Mobile layout").
 const AUTO_GAP: f64 = 8.0;
 /// Most grid steps a pasted visual moves on the phone canvas while its copied place is taken.
 const MAX_OFFSET_STEPS: usize = 50;
@@ -582,7 +670,7 @@ fn ratio_height(w: f64, h: f64, width: f64, limits: (f64, f64)) -> f64 {
 /// A visual's name and phone rectangle (x, y, width, height).
 type Placed = (String, (f64, f64, f64, f64));
 
-/// BIcraft's Auto-create rule (docs/desktop.md "Mobile layout"): the visuals in the desktop
+/// BIcraft's Auto-create rule (docs/dev/interface.md "Mobile layout"): the visuals in the desktop
 /// layout's reading order (top to bottom, then left to right), stacked from the phone canvas's
 /// top with [`AUTO_GAP`] between rows. Each takes the phone's full width with its desktop ratio
 /// kept within [`FULL_HEIGHT`]; two cards or slicers next in that order share a row, half its

@@ -48,6 +48,11 @@ pub struct Options {
     pub timeout: Option<Duration>,
     /// `MoreColumns = true`: the [`MORE`] column of the entity sets of open types.
     pub more_columns: bool,
+    /// `FunctionOverloads`: whether each overload of a function import is an entry of its own, or all of
+    /// them one; `None`: the first for v4, the second for v3 (Learn).
+    pub function_overloads: Option<bool>,
+    /// `OmitValues = ODataOmitValues.Nulls`: the service may leave the nulls out of its answers.
+    pub omit_nulls: bool,
 }
 
 /// The column of the fields an entity set's type does not declare (Learn, *OData.Feed*,
@@ -87,6 +92,8 @@ pub fn options(args: &[Arg]) -> Result<Options, ConnectError> {
         query: Vec::new(),
         timeout: None,
         more_columns: false,
+        function_overloads: None,
+        omit_nulls: false,
     };
     match args.get(1) {
         None | Some(Arg::Null) => {}
@@ -101,8 +108,23 @@ pub fn options(args: &[Arg]) -> Result<Options, ConnectError> {
                 }
                 match name.as_str() {
                     // both implementations read the same service the same way here
-                    "Implementation" | "ODataVersion" | "EnableBatch" | "Concurrent"
-                    | "FunctionOverloads" => {}
+                    "Implementation" | "ODataVersion" | "EnableBatch" | "Concurrent" => {}
+                    "FunctionOverloads" => match v {
+                        Arg::Logical(b) => out.function_overloads = Some(*b),
+                        _ => {
+                            return Err(unsupported(
+                                "OData.Feed: `FunctionOverloads` must be true or false",
+                            ));
+                        }
+                    },
+                    "OmitValues" => match v {
+                        Arg::Text(t) if t == "nulls" => out.omit_nulls = true,
+                        _ => {
+                            return Err(unsupported(
+                                "OData.Feed: `OmitValues` must be ODataOmitValues.Nulls",
+                            ));
+                        }
+                    },
                     "Headers" => out.headers.extend(texts(v, "Headers")?),
                     "Query" => out.query = texts(v, "Query")?,
                     "Timeout" => match v {
@@ -649,6 +671,10 @@ fn json_request(opts: &Options, url: &str) -> Request {
     let mut headers = with_header(&opts.headers, "Accept", ACCEPT_JSON);
     headers.push(("OData-MaxVersion".into(), "4.0".into()));
     headers.push(("MaxDataServiceVersion".into(), "3.0".into()));
+    if opts.omit_nulls {
+        // (a property that is not there reads as null, whether the service follows or not)
+        headers.push(("Prefer".into(), "omit-values=nulls".into()));
+    }
     Request {
         url: url.to_string(),
         headers,
@@ -820,6 +846,8 @@ pub(crate) fn literal(l: &Literal, legacy: bool) -> String {
         }
         // v4 only: a v2 or v3 `Edm.Time` property is a duration
         Literal::Time(ms) => clock(*ms),
+        // (never built for OData: `Source::folds_fractions` is not said)
+        Literal::Fraction { digits, .. } => digits.clone(),
         Literal::Duration(ms) if legacy => format!("time'{}'", iso_duration(*ms)),
         Literal::Duration(ms) => format!("duration'{}'", iso_duration(*ms)),
     }
@@ -881,7 +909,8 @@ fn compares_local_datetime(p: &Pred) -> bool {
         Pred::In { values, .. } => values.iter().any(local),
         Pred::And(v) | Pred::Or(v) => v.iter().any(compares_local_datetime),
         Pred::Collated { pred, .. } => compares_local_datetime(pred),
-        Pred::IsNull(_) | Pred::NotNull(_) => false,
+        Pred::Not(p) => compares_local_datetime(p),
+        Pred::IsNull(_) | Pred::NotNull(_) | Pred::AnyCase { .. } | Pred::Among { .. } => false,
     }
 }
 
@@ -919,6 +948,9 @@ pub fn filter_for(p: &Pred, legacy: bool) -> String {
         }
         // never built for OData: its columns carry no binary collation
         Pred::Collated { pred, .. } => filter_for(pred, legacy),
+        // never built either: `Source::folds_any_case` and `Source::folds_not` are not said
+        Pred::AnyCase { .. } | Pred::Among { .. } => "false".into(),
+        Pred::Not(p) => format!("not ({})", filter_for(p, legacy)),
         Pred::And(parts) => parts
             .iter()
             .map(|p| format!("({})", filter_for(p, legacy)))
@@ -938,8 +970,8 @@ fn tests_null(p: &Pred, of: &impl Fn(&str) -> bool) -> bool {
     match p {
         Pred::IsNull(c) | Pred::NotNull(c) => of(c),
         Pred::And(v) | Pred::Or(v) => v.iter().any(|p| tests_null(p, of)),
-        Pred::Collated { pred, .. } => tests_null(pred, of),
-        Pred::Compare { .. } | Pred::In { .. } => false,
+        Pred::Collated { pred, .. } | Pred::Not(pred) => tests_null(pred, of),
+        Pred::Compare { .. } | Pred::In { .. } | Pred::AnyCase { .. } | Pred::Among { .. } => false,
     }
 }
 
@@ -951,7 +983,14 @@ fn accepted(p: &Pred, properties: &[&str]) -> bool {
             !matches!(op, CmpOp::Ne) && properties.iter().any(|n| n.eq_ignore_ascii_case(column))
         }
         Pred::And(parts) => parts.iter().all(|p| accepted(p, properties)),
-        Pred::IsNull(_) | Pred::NotNull(_) | Pred::In { .. } | Pred::Or(_) | Pred::Collated { .. } => false,
+        Pred::IsNull(_)
+        | Pred::NotNull(_)
+        | Pred::In { .. }
+        | Pred::Or(_)
+        | Pred::Not(_)
+        | Pred::AnyCase { .. }
+        | Pred::Among { .. }
+        | Pred::Collated { .. } => false,
     }
 }
 
@@ -1042,6 +1081,31 @@ impl Feed {
     }
 }
 
+impl Feed {
+    /// The function imports as the navigation table lists them: each overload, or one function for all those
+    /// of a name (`FunctionOverloads`).
+    fn functions(&mut self) -> Result<Vec<csdl::FunctionImport>, ConnectError> {
+        let apart = self.opts.function_overloads.unwrap_or(!self.legacy);
+        let all = &self.metadata()?.functions;
+        if apart {
+            return Ok(all.clone());
+        }
+        let mut names: Vec<&str> = Vec::new();
+        let mut of: HashMap<&str, Vec<&csdl::FunctionImport>> = HashMap::new();
+        for f in all {
+            let same = of.entry(&f.name).or_default();
+            if same.is_empty() {
+                names.push(&f.name);
+            }
+            same.push(f);
+        }
+        Ok(names
+            .into_iter()
+            .filter_map(|n| odata_nav::union(of.get(n)?))
+            .collect())
+    }
+}
+
 /// The `Signature` of a function import's navigation entry: its M function type
 /// (`function (Rating as number, optional Name as nullable text) as table`).
 fn signature(f: &csdl::FunctionImport) -> String {
@@ -1126,9 +1190,8 @@ impl Source for Feed {
             out.push(entry(&name, RECORD, false, "record".into()));
         }
         // the function imports come from `$metadata`
-        let functions = self.metadata()?.functions.clone();
-        for f in &functions {
-            out.push(entry(&f.name, FUNCTION, false, signature(f)));
+        for f in self.functions()? {
+            out.push(entry(&f.name, FUNCTION, false, signature(&f)));
         }
         out.truncate(bicraft_data::m::navigate::MAX_ITEMS);
         Ok(out)
@@ -1149,13 +1212,8 @@ impl Source for Feed {
             }
             FUNCTION => {
                 let sig = entry.fields.first().map(|(_, v)| v.as_str());
-                let Some(f) = self
-                    .metadata()?
-                    .functions
-                    .iter()
-                    .find(|f| f.name == entry.name && Some(signature(f).as_str()) == sig)
-                    .cloned()
-                else {
+                let mut all = self.functions()?.into_iter();
+                let Some(f) = all.find(|f| f.name == entry.name && Some(signature(f).as_str()) == sig) else {
                     return Ok(None);
                 };
                 let svc = self.service()?;

@@ -8,7 +8,7 @@
 //!
 //! And it makes the temporary folders BIcraft works in ([`scratch`]), and writes files so that a
 //! crash or a full disk leaves the old ones ([`files`], [`changes`]), what they hold set aside on the disk
-//! while they are made ([`aside`]), within the time ([`deadline`])
+//! while they are made ([`aside`]), noted as they were written ([`placed`]), within the time ([`deadline`])
 //! and the room ([`quota`]) a server gives. [`names`] says which names are one file, and which are none.
 //! It starts the threads nobody waits for ([`threads`]), and holds the sizes that cut the loops of the crates above
 //! ([`seams`]).
@@ -25,6 +25,8 @@ pub mod changes;
 pub mod deadline;
 pub mod files;
 pub mod names;
+pub mod pause;
+pub mod placed;
 pub mod proxy;
 pub mod quota;
 pub mod scratch;
@@ -133,10 +135,9 @@ impl Placement {
     pub fn note(&self) -> Option<String> {
         match self {
             Placement::PerUser => None,
-            Placement::Portable { root } => Some(format!(
-                "portable mode: settings, state and cache in {}",
-                root.display()
-            )),
+            Placement::Portable { root } => {
+                Some(format!("portable mode: settings and state in {}", root.display()))
+            }
             Placement::PortableUnwritable { root } => Some(format!(
                 "portable mode is off: {} cannot be created or written; using this user's folders",
                 root.display()
