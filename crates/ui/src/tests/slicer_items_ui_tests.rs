@@ -24,9 +24,7 @@ type Node = (Role, String, Option<Toggled>);
 
 /// The group of slicer `visual`'s items: its role, its name and its items (role, name, state).
 fn group(h: &Harness<'_, App>, visual: &str) -> (Role, String, Vec<Node>) {
-    let label = crate::visual_focus::order(h.state())
-        .and_then(|(_, stops)| stops.into_iter().find(|s| s.name == visual))
-        .map(|s| s.label)
+    let label = crate::visual_focus::label_of(h.state(), visual)
         .unwrap_or_else(|| panic!("{visual} is not on the page"));
     let g = h
         .root()
@@ -232,10 +230,7 @@ fn ctrl_right_opens_a_dropdown_slicers_list_of_radio_buttons() {
     enter(&mut h, "drop");
     assert!(h.state().popup.is_some(), "the list is open");
     // a radio group named after the slicer, its first item focused
-    let label = crate::visual_focus::order(h.state())
-        .and_then(|(_, stops)| stops.into_iter().find(|s| s.name == "drop"))
-        .map(|s| s.label)
-        .unwrap();
+    let label = crate::visual_focus::label_of(h.state(), "drop").unwrap();
     let g = h
         .root()
         .children_recursive()

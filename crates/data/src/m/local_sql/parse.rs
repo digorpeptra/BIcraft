@@ -7,8 +7,8 @@
 use std::rc::Rc;
 
 use super::ast::{
-    AggMods, BinOp, Cte, Expr, Frame, FrameBound, From, IntervalUnit, Item, Join, OrderItem, Query, Select,
-    SetOp, TableRef, TypeName, Window,
+    AggMods, BinOp, Cte, Expr, Frame, FrameBound, FrameExclude, FrameUnit, From, IntervalUnit, Item, Join,
+    OrderItem, Query, Select, SetOp, TableRef, TypeName, Window,
 };
 use super::collate::Coll;
 use super::lex::{Tok, Token, tokens};
@@ -143,6 +143,9 @@ struct Parser<'a> {
     nodes: usize,
     /// The `expr` calls under way: the outermost one checks its tree's depth.
     open: usize,
+    /// The windows that the query being read names in its `WINDOW` clause.
+    /// Beside each, how many nodes its expressions have.
+    windows: Vec<(String, Window, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -155,6 +158,7 @@ impl<'a> Parser<'a> {
             depth: 0,
             nodes: 0,
             open: 0,
+            windows: Vec::new(),
         })
     }
 
@@ -295,6 +299,8 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        // (the last `SELECT`'s windows are those of the `ORDER BY` too)
+        let outer = std::mem::take(&mut self.windows);
         let mut parts = vec![self.part()?];
         let mut ops = Vec::new();
         while let Some(op) = [SetOp::Union, SetOp::Intersect, SetOp::Except]
@@ -346,6 +352,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             offset = Some(self.expr(0)?);
         }
+        self.windows = outer;
         self.depth -= 1;
         Ok(Query {
             ctes,
@@ -504,6 +511,7 @@ impl<'a> Parser<'a> {
                 qualify: None,
             });
         }
+        self.windows_ahead()?;
         let mut from = None;
         if self.leads_with_from() {
             self.pos += 1;
@@ -584,7 +592,9 @@ impl<'a> Parser<'a> {
             None
         };
         if self.word_is("WINDOW") {
-            return Err(refused("WINDOW"));
+            // (read already, as the windows are named before)
+            self.pos += 1;
+            self.named_windows()?;
         }
         let qualify = if self.dialect == Dialect::Duckdb && self.word_is("QUALIFY") {
             self.pos += 1;
@@ -701,44 +711,49 @@ impl<'a> Parser<'a> {
                 }
                 joins.push(Join {
                     left: false,
+                    right: false,
+                    natural: false,
                     table,
                     on: Expr::Bool(true),
                     using: Vec::new(),
                 });
                 continue;
             }
-            let left = if self.word_is("LEFT") {
+            let natural = self.word_is("NATURAL");
+            self.pos += usize::from(natural);
+            let kinds = [
+                ("LEFT", (true, false)),
+                ("RIGHT", (false, true)),
+                ("FULL", (true, true)),
+            ];
+            let (left, right) = if let Some((_, kind)) = kinds.into_iter().find(|(w, _)| self.word_is(w)) {
                 self.pos += 1;
                 if self.word_is("OUTER") {
                     self.pos += 1;
                 }
-                true
+                kind
             } else if self.word_is("INNER") {
                 self.pos += 1;
-                false
+                (false, false)
             } else if self.word_is("JOIN") {
-                false
+                (false, false)
             } else {
-                for w in [
-                    "RIGHT",
-                    "FULL",
-                    "CROSS",
-                    "NATURAL",
-                    "SEMI",
-                    "ANTI",
-                    "ASOF",
-                    "POSITIONAL",
-                ] {
+                for w in ["CROSS", "SEMI", "ANTI", "ASOF", "POSITIONAL"] {
                     if self.word_is(w) {
                         return Err(refused(format!("{w} JOIN")));
                     }
+                }
+                if natural {
+                    return self.unexpected();
                 }
                 break;
             };
             self.expect_word("JOIN")?;
             let table = self.table_ref()?;
             let mut using: Vec<String> = Vec::new();
-            let on = if self.word_is("USING") {
+            let on = if natural {
+                Expr::Bool(true)
+            } else if self.word_is("USING") {
                 self.pos += 1;
                 self.expect_op("(")?;
                 loop {
@@ -759,6 +774,8 @@ impl<'a> Parser<'a> {
             };
             joins.push(Join {
                 left,
+                right,
+                natural,
                 table,
                 on,
                 using,
@@ -1269,16 +1286,24 @@ impl<'a> Parser<'a> {
     /// `(…)` after `OVER`: `PARTITION BY`, `ORDER BY` and a frame.
     fn window(&mut self) -> Result<Window, SqlError> {
         if !self.op_is("(") {
-            return Err(refused("a named window (OVER name)"));
+            return self.named_window();
         }
         self.pos += 1;
+        let mut base = None;
         if matches!(self.peek(), Some(Tok::Word(w)) if !reserved(w) && !w.eq_ignore_ascii_case("PARTITION") && !w.eq_ignore_ascii_case("ROWS") && !w.eq_ignore_ascii_case("RANGE") && !w.eq_ignore_ascii_case("GROUPS"))
             || matches!(self.peek(), Some(Tok::Quoted(_)))
         {
-            return Err(refused("a named window (OVER (name …))"));
+            let w = self.named_window()?;
+            if w.frame.is_some() {
+                return Err(refused("a window made from a named one that has a frame"));
+            }
+            base = Some(w);
         }
         let mut partition = Vec::new();
         if self.word_is("PARTITION") {
+            if base.is_some() {
+                return Err(refused("PARTITION BY over a named window"));
+            }
             self.pos += 1;
             self.expect_word("BY")?;
             loop {
@@ -1296,8 +1321,19 @@ impl<'a> Parser<'a> {
             self.expect_word("BY")?;
             order = self.order_items()?;
         }
-        let frame = if self.word_is("ROWS") || self.word_is("RANGE") {
-            let rows = self.word_is("ROWS");
+        if let Some(base) = base {
+            if !order.is_empty() && !base.order.is_empty() {
+                return Err(refused("ORDER BY over a named window that has one"));
+            }
+            partition = base.partition;
+            order = if order.is_empty() { base.order } else { order };
+        }
+        let units = [
+            ("ROWS", FrameUnit::Rows),
+            ("RANGE", FrameUnit::Range),
+            ("GROUPS", FrameUnit::Groups),
+        ];
+        let frame = if let Some((_, unit)) = units.into_iter().find(|(w, _)| self.word_is(w)) {
             self.pos += 1;
             let (start, end) = if self.word_is("BETWEEN") {
                 self.pos += 1;
@@ -1307,7 +1343,7 @@ impl<'a> Parser<'a> {
             } else {
                 (self.frame_bound()?, FrameBound::CurrentRow)
             };
-            if !rows
+            if unit == FrameUnit::Range
                 && (matches!(start, FrameBound::Preceding(_) | FrameBound::Following(_))
                     || matches!(end, FrameBound::Preceding(_) | FrameBound::Following(_)))
             {
@@ -1316,21 +1352,121 @@ impl<'a> Parser<'a> {
             if start == FrameBound::UnboundedFollowing || end == FrameBound::UnboundedPreceding {
                 return self.unexpected();
             }
-            Some(Frame { rows, start, end })
-        } else if self.word_is("GROUPS") {
-            return Err(refused("GROUPS frames"));
+            if unit == FrameUnit::Groups && order.is_empty() {
+                return Err(refused("GROUPS frames without ORDER BY"));
+            }
+            let exclude = self.frame_exclude()?;
+            Some(Frame {
+                unit,
+                start,
+                end,
+                exclude,
+            })
         } else {
             None
         };
-        if self.word_is("EXCLUDE") {
-            return Err(refused("EXCLUDE in a window frame"));
-        }
         self.expect_op(")")?;
         Ok(Window {
             partition,
             order,
             frame,
         })
+    }
+
+    /// `EXCLUDE NO OTHERS | CURRENT ROW | GROUP | TIES` after a frame.
+    fn frame_exclude(&mut self) -> Result<FrameExclude, SqlError> {
+        if !self.word_is("EXCLUDE") {
+            return Ok(FrameExclude::NoOthers);
+        }
+        self.pos += 1;
+        let (words, exclude): (&[&str], _) = if self.word_is("NO") {
+            (&["NO", "OTHERS"], FrameExclude::NoOthers)
+        } else if self.word_is("CURRENT") {
+            (&["CURRENT", "ROW"], FrameExclude::CurrentRow)
+        } else if self.word_is("GROUP") {
+            (&["GROUP"], FrameExclude::Group)
+        } else {
+            (&["TIES"], FrameExclude::Ties)
+        };
+        for w in words {
+            self.expect_word(w)?;
+        }
+        Ok(exclude)
+    }
+
+    /// The window that the name that comes next stands for.
+    fn named_window(&mut self) -> Result<Window, SqlError> {
+        let name = self.name()?;
+        let known = self.windows.iter().find(|(n, ..)| n.eq_ignore_ascii_case(&name));
+        let Some((_, window, nodes)) = known else {
+            return Err(refused(format!(
+                "the window `{name}`, which no WINDOW clause names"
+            )));
+        };
+        // (its expressions count as if they were written here)
+        self.nodes = self.nodes.saturating_add(*nodes);
+        if self.nodes > MAX_NODES {
+            return Err(refused(format!(
+                "a statement of more than {MAX_NODES} expression nodes"
+            )));
+        }
+        Ok(window.clone())
+    }
+
+    /// The windows of a `WINDOW` clause, after the word: each may be made from one before it.
+    fn named_windows(&mut self) -> Result<(), SqlError> {
+        self.windows.clear();
+        loop {
+            let name = self.name()?;
+            self.expect_word("AS")?;
+            if !self.op_is("(") {
+                return self.unexpected();
+            }
+            let before = self.nodes;
+            let window = self.window()?;
+            let nodes = self.nodes.saturating_sub(before);
+            if self.windows.iter().any(|(n, ..)| n.eq_ignore_ascii_case(&name)) {
+                return Err(refused(format!("two windows named `{name}`")));
+            }
+            self.windows.push((name, window, nodes));
+            if !self.op_is(",") {
+                return Ok(());
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// Reads the `WINDOW` clause of the `SELECT` that starts here, before what uses its names.
+    fn windows_ahead(&mut self) -> Result<(), SqlError> {
+        let (mut depth, mut at) = (0usize, self.pos);
+        let clause = loop {
+            match self.toks.get(at).map(|t| &t.tok) {
+                Some(Tok::Op("(")) => depth += 1,
+                Some(Tok::Op(")")) => match depth.checked_sub(1) {
+                    Some(d) => depth = d,
+                    None => break None,
+                },
+                Some(Tok::Word(w)) if depth == 0 => {
+                    let is = |x: &str| w.eq_ignore_ascii_case(x);
+                    if is("WINDOW") {
+                        break Some(at + 1);
+                    }
+                    if is("UNION") || is("INTERSECT") || is("EXCEPT") {
+                        break None;
+                    }
+                }
+                None => break None,
+                _ => {}
+            }
+            at += 1;
+        };
+        self.windows.clear();
+        if let Some(clause) = clause {
+            let from = std::mem::replace(&mut self.pos, clause);
+            self.named_windows()?;
+            self.pos = from;
+        }
+        Ok(())
     }
 
     /// A frame bound: `UNBOUNDED PRECEDING|FOLLOWING`, `CURRENT ROW`, `n PRECEDING|FOLLOWING`.

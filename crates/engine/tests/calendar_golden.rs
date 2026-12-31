@@ -1,4 +1,4 @@
-//! Differential test of BIcraft's calendar math (ROADMAP M11.9, docs/method.md decision 3).
+//! Differential test of BIcraft's calendar math (ROADMAP M11.9, docs/dev/method.md decision 3).
 //!
 //! A generated corpus of dates (leap years, the 1899-12-30 serial epoch and the days around it,
 //! month ends, ISO week edges, negative serials, years 100 and 9999 and beyond, fractions of a
@@ -12,7 +12,7 @@
 //! The golden file was recorded from the hand-written calendar code before it moved to `chrono`
 //! (M11.9), so the port is held to the same answers; the move from `chrono` to `jiff` (M11.43)
 //! is held to them too. `BICRAFT_BLESS=1` rewrites it: only do that for a
-//! change you mean, and say why in the commit (docs/formats/dax.md, "Calendar").
+//! change you mean, and say why in the commit (docs/formats/dax-functions.md, "Calendar").
 
 use std::fmt::Write as _;
 use std::path::PathBuf;

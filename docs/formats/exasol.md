@@ -94,7 +94,7 @@ written; parameters and `EnableFolding = true` are refused (`execute` binds none
 6. **Errors.** `{"status":"error","exception":{"text","sqlCode"}}` becomes `DataSource.Error`
    "Exasol: SQL error 42000: …"; `08004` and class `28` are credentials errors.
 
-**Bounds** ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)): each message
+**Bounds** ([checks.md](../dev/checks.md#servers-that-never-stop)): each message
 at most 256 MiB over all its fragments (a frame announcing more is refused before any read), a
 text value at most 64 MiB, at most 100 000 control frames while one message is awaited, the
 whole statement (every fetch included) within the command timeout (10 minutes) however slowly

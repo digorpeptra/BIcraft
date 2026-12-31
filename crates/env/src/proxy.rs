@@ -1,4 +1,4 @@
-//! The proxy a company's network sends its web requests through (docs/proxy.md; G636): which one an
+//! The proxy a company's network sends its web requests through (docs/dev/proxy.md; G636): which one an
 //! address goes to, and the sign-in on it. Databases' own protocols do not go through one
 //! ([`not_for`]).
 //!
@@ -261,7 +261,7 @@ pub struct Settings {
     /// The list as it was written.
     list: String,
     /// A server's proxy finds the names by itself, and refuses the addresses the server's connectors keep
-    /// off (docs/proxy.md, "On a server"): its operator says so.
+    /// off (docs/dev/proxy.md, "On a server"): its operator says so.
     pub resolves: bool,
 }
 

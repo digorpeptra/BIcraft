@@ -23,7 +23,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftCard6B1E9D3A7C5F2084E1D6A9B3C7F",
     name: "bicraftCard",
     display_name: "BIcraft Card",
-    version: "2.0.0.0",
+    version: "2.5.0.0",
     description: "A value with its label, or a card per field, or one per category value with its fields side by side, read from left to right or from right to left (BIcraft, docs/formats/table-pack.md)",
     roles: &[
         Role {

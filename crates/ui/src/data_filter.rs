@@ -1,4 +1,4 @@
-//! The Data view's text, number and date filters (docs/desktop.md "Data view"): the section of a
+//! The Data view's text, number and date filters (docs/dev/interface.md "Data view"): the section of a
 //! column header's menu named after the column's type (Text filters, Number filters, Date
 //! filters) lists the tests (Equals, Begins with, Greater than, Between…); each opens the
 //! **Custom filter** window with that test, a second test joined by And or Or, OK and Cancel.

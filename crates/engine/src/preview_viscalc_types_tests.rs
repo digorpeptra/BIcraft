@@ -1288,6 +1288,8 @@ fn a_calculation_reads_the_type_its_measure_has_under_the_calculation_items() {
             "DIVIDE(SELECTEDMEASURE(), CALCULATE(SELECTEDMEASURE(), ALL(T)))",
         ),
         ("Twice", "SELECTEDMEASURE() * 2"),
+        // (an item that selects another one has its type, not that of the measure)
+        ("Chosen", "CALCULATE(SELECTEDMEASURE(), Show[As] = \"Share\")"),
     ] {
         run(
             &mut s,
@@ -1296,7 +1298,7 @@ fn a_calculation_reads_the_type_its_measure_has_under_the_calculation_items() {
         );
     }
     fill(&s, &rows);
-    let mut table = |fields: Value| {
+    let mut table = |fields: Value, of: &str| {
         let v = run(
             &mut s,
             "visual.add",
@@ -1306,7 +1308,7 @@ fn a_calculation_reads_the_type_its_measure_has_under_the_calculation_items() {
             .as_str()
             .unwrap()
             .to_string();
-        let item = json!({"visual": v, "page": "Main", "field": "Show[As]", "in": ["Share"]});
+        let item = json!({"visual": v, "page": "Main", "field": "Show[As]", "in": [of]});
         run(&mut s, "visual.filter", item);
         calc(&mut s, &v, "Third", "[SC] / 3");
         let d = data(&s, &v);
@@ -1321,7 +1323,9 @@ fn a_calculation_reads_the_type_its_measure_has_under_the_calculation_items() {
     let amount = json!({"role": "Values", "field": "T[SC]"});
     let item = json!({"role": "Values", "field": "Show[As]"});
     for fields in [json!([id, amount]), json!([item, id, amount])] {
-        let got = table(fields.clone());
-        assert!((got - 1.0 / 21.0).abs() < 1e-12, "{fields}: {got}");
+        for of in ["Share", "Chosen"] {
+            let got = table(fields.clone(), of);
+            assert!((got - 1.0 / 21.0).abs() < 1e-12, "{fields} {of}: {got}");
+        }
     }
 }

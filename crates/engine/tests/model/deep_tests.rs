@@ -398,3 +398,33 @@ fn a_measure_read_deep_sees_what_it_sees_at_the_top() {
         assert_eq!(rows(&mut s, q)[0]["[x]"], json!("57|57"));
     });
 }
+
+/// Functions that call one another: as deep as an expression may nest once their calls are replaced, then refused in words
+/// that say so; and measures through them.
+#[test]
+fn functions_nest_as_deep_as_an_expression() {
+    on_a_small_stack(|| {
+        let mut s = nested("name", 0);
+        run(
+            &mut s,
+            "function.add",
+            json!({"name": "F0", "expression": "(x) => x + 1"}),
+        );
+        for i in 1..200 {
+            let of = format!("(x) => F{}(x) + 1", i - 1);
+            run(
+                &mut s,
+                "function.add",
+                json!({"name": format!("F{i}"), "expression": of}),
+            );
+        }
+        for deep in [31, 40] {
+            let got = rows(&mut s, &format!("EVALUATE ROW(\"x\", F{deep}(1))"));
+            assert_eq!(got[0]["[x]"], deep + 2, "{deep}");
+        }
+        let e = s
+            .execute("dax.evaluate", &json!({"query": "EVALUATE ROW(\"x\", F199(1))"}))
+            .unwrap_err();
+        assert!(e.contains("functions") && e.contains("deep"), "{e}");
+    });
+}

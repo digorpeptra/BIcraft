@@ -4,7 +4,7 @@
 //! one edit built on the plan of `sources.rebase` (`sources.rs`), so it rewrites literals only.
 //!
 //! The file is read by the bounded YAML reader of `bicraft.tests.yaml` (`citest_yaml.rs`): size,
-//! depth and node caps, no anchors or aliases, no duplicate keys. Format: `docs/sources-env.md`.
+//! depth and node caps, no anchors or aliases, no duplicate keys. Format: `docs/dev/sources-env.md`.
 //!
 //! ```yaml
 //! version: 1

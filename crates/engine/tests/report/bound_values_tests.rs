@@ -803,3 +803,34 @@ fn new_card_reference_labels_are_evaluated() {
         "{snap}"
     );
 }
+
+/// G1134: a text box and a title that a measure gives, on a page with a filter that cannot be read, say that it was
+/// left out, as the visuals beside them do.
+#[test]
+fn a_bound_text_says_that_a_filter_was_left_out() {
+    let mut s = model();
+    let runs = json!([{"textRuns": [{"value": {"propertyIdentifier": {"objectName": "values", "propertyName": "expr"},
+        "selector": {"id": "a"}}}]}]);
+    let text = json!({"general": [{"properties": {"paragraphs": runs}}],
+        "values": [{"properties": {"expr": measure("Spend")}, "selector": {"id": "a"}}]});
+    add_raw(&mut s, "words", "textbox", text);
+    let shown = |s: &mut Session| {
+        let v = visual(s, "words");
+        let r = run(s, "report.render", json!({"page": "Main", "system_fonts": false}));
+        (v["filters_ignored"].clone(), r["visuals_filters_ignored"].clone())
+    };
+    assert_eq!(shown(&mut s), (Value::Null, Value::Null));
+    let unread =
+        json!({"In": {"Expressions": [{"HierarchyLevel": {}}], "Values": [[{"Literal": {"Value": "1L"}}]]}});
+    let filter = json!({"Version": 2, "From": [], "Where": [{"Condition": unread}]});
+    let report = s.report.as_mut().unwrap();
+    let page = report
+        .pages
+        .iter_mut()
+        .find(|p| p.display_name == "Main")
+        .unwrap();
+    page.filter_config =
+        Some(json!({"filters": [{"name": "f1", "field": {}, "type": "Categorical", "filter": filter}]}));
+    s.revision += 1;
+    assert_eq!(shown(&mut s), (json!(true), json!(1)));
+}

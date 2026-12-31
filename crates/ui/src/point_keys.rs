@@ -1,4 +1,4 @@
-//! Data points from the keyboard (docs/desktop.md "Keyboard"): with a visual selected on the
+//! Data points from the keyboard (docs/dev/interface.md "Moving the focus"): with a visual selected on the
 //! canvas, Ctrl+Right enters its data points; the arrows move between them (in the order the hit
 //! map records them), Enter or Space selects the focused one, Ctrl+Space adds it to the
 //! selection, Escape clears the visual's selection and leaves. The focused point has a ring in the
@@ -7,8 +7,12 @@
 //! live region, says the point reached (its tooltip's rows and its place) and, once the page
 //! shows it, how many points are selected: once each, when a key changed them.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
+
+use bicraft_render::PageImage;
 use egui::{Context, Id, Key, Modifiers, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::App;
 use crate::i18n::Lang;
@@ -41,7 +45,7 @@ fn set_focus(ctx: &Context, f: Option<(String, usize)>) {
 /// pixels) and its tooltip.
 #[derive(Debug, Clone)]
 pub struct Target {
-    pub action: Value,
+    pub action: Arc<Value>,
     pub ctrl: bool,
     pub bounds: (f32, f32, f32, f32),
     pub tip: Vec<(String, String)>,
@@ -52,22 +56,71 @@ pub struct Target {
     pub stop: Option<(u32, u32)>,
 }
 
-/// The distinct `select` actions of `visual` on the page shown (a point, not the background).
-pub fn targets(app: &App, visual: &str) -> Vec<Target> {
+/// The distinct `select` actions of `visual` on the page shown (a point, not the background), and the
+/// marks of events over a line chart, which select nothing (`open_link`: Enter opens the event's link).
+///
+/// Listed once for a drawing of the page: the keys, the ring and the tooltip of a focused point ask at every
+/// frame, for thousands of points in one chart.
+pub fn targets(app: &App, visual: &str) -> Arc<[Target]> {
     if app.shell.view_only {
-        return Vec::new();
+        return Arc::default();
     }
     let Some((_, Ok(img))) = app.shown.as_ref() else {
-        return Vec::new();
+        return Arc::default();
     };
+    let is_of = |of: &Weak<PageImage>| std::ptr::eq(of.as_ptr(), Arc::as_ptr(img));
+    if let Ok(kept) = app.points.try_borrow()
+        && kept.of.as_ref().is_some_and(is_of)
+        && let Some(list) = kept.lists.get(visual)
+    {
+        return Arc::clone(list);
+    }
+    let list: Arc<[Target]> = listed(img, visual).into();
+    if let Ok(mut kept) = app.points.try_borrow_mut() {
+        if !kept.of.as_ref().is_some_and(is_of) {
+            *kept = KeptTargets {
+                of: Some(Arc::downgrade(img)),
+                lists: HashMap::new(),
+            };
+        }
+        kept.lists.insert(visual.to_string(), Arc::clone(&list));
+    }
+    list
+}
+
+/// The lists already made ([`targets`]), by visual, and the drawing they are of, not kept for them.
+#[derive(Default)]
+pub(crate) struct KeptTargets {
+    of: Option<Weak<PageImage>>,
+    lists: HashMap<String, Arc<[Target]>>,
+}
+
+/// [`targets`], listed from the drawing.
+fn listed(img: &PageImage, visual: &str) -> Vec<Target> {
     let mut out: Vec<Target> = Vec::new();
+    let mut seen: HashSet<&Value> = HashSet::new();
     for h in img.hits.iter().filter(|h| h.visual == visual) {
-        let bicraft_render::hits::HitAction::Send { action, ctrl } = &h.action else {
-            continue;
+        let (action, ctrl) = match &h.action {
+            bicraft_render::hits::HitAction::Send { action, ctrl } => (action, ctrl),
+            bicraft_render::hits::HitAction::Menu(m) => {
+                if let Some(url) = event_link(m) {
+                    out.push(Target {
+                        action: Arc::new(json!({"action": OPEN_LINK, "url": url})),
+                        ctrl: false,
+                        bounds: h.shape.bounds(),
+                        tip: h.tip.clone(),
+                        tip_head: None,
+                        tip_marks: Vec::new(),
+                        stop: None,
+                    });
+                }
+                continue;
+            }
+            _ => continue,
         };
         if action.get("action").and_then(Value::as_str) != Some("select")
             || action.get("point").is_none_or(Value::is_null)
-            || out.iter().any(|t| &t.action == action)
+            || !seen.insert(action)
         {
             continue;
         }
@@ -87,9 +140,23 @@ pub fn targets(app: &App, visual: &str) -> Vec<Target> {
     out
 }
 
+/// The app's own action of a mark of events: it opens the event's link, if it has one.
+pub(crate) const OPEN_LINK: &str = "open_link";
+
+/// The link of a mark of events (empty: none), `None` for another region.
+pub(crate) fn event_link(menu: &Value) -> Option<&str> {
+    let event = menu.get("kind").and_then(Value::as_str) == Some("event");
+    event.then(|| menu.get("link").and_then(Value::as_str).unwrap_or(""))
+}
+
+/// Whether `t` selects data (a mark of events does not).
+fn selects(t: &Target) -> bool {
+    t.action.get("action").and_then(Value::as_str) == Some("select")
+}
+
 /// The action that selects `t`, with Ctrl or not.
 fn action_of(t: &Target, ctrl: bool) -> Value {
-    let mut a = t.action.clone();
+    let mut a = Value::clone(&t.action);
     if t.ctrl
         && let Some(o) = a.as_object_mut()
     {
@@ -177,9 +244,13 @@ pub(crate) fn announce(app: &mut App, ctx: &Context) {
                 .as_array()?
                 .iter()
                 .find(|v| v.get("name").and_then(Value::as_str) == Some(visual.as_str()))?
-                .pointer("/interaction/selected/points")?
-                .as_array()
-                .map(Vec::len)
+                .pointer("/interaction/selected")
+                .and_then(|x| {
+                    // (past a thousand the snapshot lists the first ones and says how many)
+                    let count = x.get("count").and_then(Value::as_u64);
+                    let count = count.and_then(|n| usize::try_from(n).ok());
+                    count.or_else(|| x.get("points")?.as_array().map(Vec::len))
+                })
         })
         .unwrap_or(0);
     app.status = crate::tr!(app.lang, "Selected points: {n}", "Points sélectionnés : {n}", n);
@@ -252,14 +323,16 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
     if let Some(t) = list.get(to)
         && (add || pick)
     {
-        let said = Said(visual.clone(), shown_seq(app));
-        ctx.data_mut(|d| d.insert_temp(said_id(), said));
+        if selects(t) {
+            let said = Said(visual.clone(), shown_seq(app));
+            ctx.data_mut(|d| d.insert_temp(said_id(), said));
+        }
         app.interact(action_of(t, add));
         taken = true;
     }
     if leave {
-        if let Some(t) = list.first() {
-            let mut a = t.action.clone();
+        if let Some(t) = list.iter().find(|t| selects(t)) {
+            let mut a = Value::clone(&t.action);
             if let Some(o) = a.as_object_mut() {
                 o.insert("point".into(), Value::Null);
                 o.remove("points");

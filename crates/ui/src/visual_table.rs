@@ -1,8 +1,8 @@
 //! The values of the visual the keyboard is on, as a table in the accessibility tree: what a
-//! chart draws, read cell by cell (docs/desktop.md "Keyboard navigation and screen readers").
+//! chart draws, read cell by cell (docs/dev/interface.md "What a screen reader is told").
 //! Under the node of the focused visual (`crate::visual_focus`), and under the page's in focus
 //! mode (`crate::focus`; Show as a table draws them, `crate::focus_table`), a table named after the visual holds a row of
-//! column headers and the first [`MAX_ROWS`] rows, each cell as the visual writes it
+//! column headers, the first [`MAX_ROWS`] rows and the totals drawn, each cell as the visual writes it
 //! (`bicraft_render::words`, as the browser's report in words, `crate::outline`). Made when a
 //! screen reader is listening, and again only when the snapshot or the page changes. It takes
 //! neither the pointer nor the focus, and draws nothing.
@@ -82,7 +82,7 @@ pub fn show(app: &mut App, ui: &Ui, owner: Id, page: Rect, zoom: f32) {
         }
     };
     let Some(stop) =
-        crate::visual_focus::order(app).and_then(|(_, stops)| stops.into_iter().find(|s| s.name == name))
+        crate::visual_focus::order(app).and_then(|(_, stops)| stops.iter().find(|s| s.name == name).cloned())
     else {
         return;
     };
@@ -133,10 +133,18 @@ pub fn show(app: &mut App, ui: &Ui, owner: Id, page: Rect, zoom: f32) {
     ctx.accesskit_node_builder(table.unique_id(), |n| {
         n.set_label(label);
         n.set_read_only();
-        n.set_row_count(t.total.saturating_add(1));
+        n.set_row_count(t.total.saturating_add(t.totals.len()).saturating_add(1));
         n.set_column_count(t.columns.len());
     });
-    for (i, cells) in std::iter::once(&t.columns).chain(&t.rows).enumerate() {
+    // the totals after the last row of the result, read or not
+    let after = t.total.max(t.rows.len()).saturating_add(1);
+    let rows = std::iter::once(&t.columns).chain(&t.rows).enumerate();
+    for (i, cells) in rows.chain(
+        t.totals
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (after.saturating_add(i), r)),
+    ) {
         let role = if i == 0 { Role::ColumnHeader } else { Role::Cell };
         let row = part(base.with(i), table.unique_id(), Role::Row);
         ctx.accesskit_node_builder(row.unique_id(), |n| n.set_row_index(i));

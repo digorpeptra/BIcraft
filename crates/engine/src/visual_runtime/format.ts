@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): values written with the format
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): values written with the format
 // strings of the data view's columns (`source.format`), for tooltips and labels. Our own code for
 // the common custom number and date formats of Power BI's format strings (Microsoft Learn's
 // "Custom format strings" page): digit placeholders `0` and `#`, `.`, `,` (grouping, or ÷1000
@@ -182,7 +182,7 @@ export function roundDigits(x: number, d: number): [string, string] {
     const scaled = x * Math.pow(10, dec);
     if (scaled < 9e15) {
         // toPrecision(15) drops the binary noise of x·10^d (1.005 × 100 = 100.49999…)
-        const n = Math.round(Number(scaled.toPrecision(15)));
+        const n = scaled < 1e15 && Math.floor(scaled) === scaled ? scaled : Math.round(Number(scaled.toPrecision(15)));
         text = String(n);
         while (text.length <= dec) {
             text = "0" + text;

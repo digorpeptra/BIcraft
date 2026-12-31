@@ -69,7 +69,7 @@ pub enum Item {
     DataSource(String),
 }
 
-/// The diagram's colours, from the design tokens (docs/design.md §2: `bg` is `canvas`,
+/// The diagram's colours, from the design tokens (docs/dev/interface.md, "Colour tokens": `bg` is `canvas`,
 /// `surface` `card`, `surface2` `hover`, `muted` `text_dim`, `faint` `text_faint`, `accent` the
 /// selection `ring`, `accent_ink` the accent-coloured text).
 #[derive(Debug, Clone, Copy)]
@@ -336,6 +336,22 @@ fn layout_model(model: &Value, name: &str) -> Option<Value> {
     Some(m)
 }
 
+/// The keyboard's widget of the card of table `name`.
+pub(crate) fn card_id(name: &str) -> egui::Id {
+    egui::Id::unique("bicraft-diagram-card").with(name)
+}
+
+/// The cards but `name`'s that the file has no place for, where they are: saved with a move, so that the diagram
+/// does not rearrange.
+fn unplaced(model: &Value, d: &Diagram, name: &str) -> Vec<(String, Pos2)> {
+    let saved = diagram::saved_positions(model);
+    d.cards
+        .iter()
+        .filter(|o| o.name != name && !saved.contains_key(&o.name))
+        .map(|o| (o.name.clone(), o.rect.min - d.shift))
+        .collect()
+}
+
 /// A drag on the diagram.
 #[derive(Debug, Clone)]
 enum Drag {
@@ -572,20 +588,13 @@ impl ModelView {
         match d.hit(p, tol)? {
             Hit::Table(k) => {
                 let c = d.cards.get(k)?;
-                let saved = diagram::saved_positions(model);
-                let rest = d
-                    .cards
-                    .iter()
-                    .filter(|o| o.name != c.name && !saved.contains_key(&o.name))
-                    .map(|o| (o.name.clone(), o.rect.min - d.shift))
-                    .collect();
                 Some(Drag::Card {
                     name: c.name.clone(),
                     grab: p - c.rect.min,
                     start: c.rect.min - d.shift,
                     at: c.rect.min - d.shift,
                     shift: d.shift,
-                    rest,
+                    rest: unplaced(model, d, &c.name),
                 })
             }
             Hit::Column { card, index } => {
@@ -609,6 +618,129 @@ impl ModelView {
             }
             _ => None,
         }
+    }
+
+    /// The menu of what is selected on the diagram (nothing: the model itself).
+    fn menu(&mut self, ui: &mut egui::Ui, model: &Value, l: Lang) {
+        if let Some(p) = crate::menus::model_menu(ui, l, self.sel.as_ref(), &self.menu_states, model) {
+            self.picked = Some(p);
+        }
+        if let Some(p) = crate::object_menus::model_menu(ui, l, self.sel.as_ref(), &self.menu_states, model) {
+            self.picked = Some(p);
+        }
+        if let Some(x) = crate::object_menus::model_extras(ui, l, self.sel.as_ref(), &self.menu_states, model)
+        {
+            self.extra = Some(x);
+        }
+        if self.sel.is_none() {
+            ui.separator();
+            self.card_options_ui(ui, model, l);
+        }
+    }
+
+    /// Card `name` is now at `at`, in the file's coordinates: one step for it and `rest`, the cards the file had
+    /// no place for yet.
+    fn put_card(&mut self, name: String, at: Pos2, rest: Vec<(String, Pos2)>) {
+        let r = |x: f32| (f64::from(x) * 10.0).round() / 10.0;
+        let mut list = rest;
+        list.push((name, at));
+        let tables: Vec<Value> = list
+            .iter()
+            .map(|(t, p)| serde_json::json!({"table": t, "x": r(p.x), "y": r(p.y)}))
+            .collect();
+        let mut p = serde_json::json!({ "tables": tables });
+        if let (Some(o), Some(n)) = (p.as_object_mut(), &self.shown_layout) {
+            o.insert("diagram".into(), Value::String(n.clone()));
+        }
+        self.run = Some(("diagram.move", p));
+        self.moved = Some((self.seq, list));
+    }
+
+    /// The cards for the keyboard: Tab goes from the diagram to each, top to bottom and left to right, which
+    /// selects its table; the arrows move it (Shift: further), as a drag of its header does.
+    fn card_keys(&mut self, ui: &egui::Ui, model: &Value, d: &Diagram, l: Lang) {
+        let ctx = ui.ctx().clone();
+        let mut order: Vec<&diagram::Card> = d.cards.iter().collect();
+        order.sort_by(|a, b| {
+            let (a, b) = (a.rect.min, b.rect.min);
+            a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))
+        });
+        let n = order.len();
+        for (k, card) in order.into_iter().enumerate() {
+            let id = card_id(&card.name);
+            let at = self.xf().r(card.rect);
+            let resp = ui.interact(at, id, Sense::focusable_noninteractive());
+            let on = self.sel == Some(Sel::Table(card.name.clone()));
+            // (a table of a damaged file may have no name)
+            let name = if card.name.trim().is_empty() {
+                l.t("Table", "Table")
+            } else {
+                card.name.as_str()
+            };
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Figure, true, name));
+            ctx.accesskit_node_builder(id, |node| {
+                node.set_selected(on);
+                if !self.editable {
+                    node.set_read_only();
+                }
+            });
+            crate::keyboard::place(&ctx, ui.unique_id(), id, k, n);
+            crate::keyboard::context_menu(&resp, |ui| self.menu(ui, model, l));
+            if !resp.has_focus() {
+                continue;
+            }
+            ctx.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter {
+                        tab: false,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: false,
+                    },
+                );
+            });
+            if resp.gained_focus() {
+                if !on {
+                    self.select(Some(Sel::Table(card.name.clone())));
+                }
+                self.show_card(at);
+            }
+            let by = ui.input_mut(|i| {
+                let mut by = Vec2::ZERO;
+                for (shift, step) in [(egui::Modifiers::SHIFT, 50.0), (egui::Modifiers::NONE, 10.0)] {
+                    for (key, to) in [
+                        (egui::Key::ArrowLeft, vec2(-1.0, 0.0)),
+                        (egui::Key::ArrowRight, vec2(1.0, 0.0)),
+                        (egui::Key::ArrowUp, vec2(0.0, -1.0)),
+                        (egui::Key::ArrowDown, vec2(0.0, 1.0)),
+                    ] {
+                        by += to * step * i.count_and_consume_key(shift, key) as f32;
+                    }
+                }
+                by
+            });
+            if by != Vec2::ZERO && self.editable {
+                let to = card.rect.min - d.shift + by;
+                self.put_card(card.name.clone(), to, unplaced(model, d, &card.name));
+            }
+        }
+    }
+
+    /// Pans to a card out of the diagram's window, at `at` on screen.
+    fn show_card(&mut self, at: Rect) {
+        let into = |lo: f32, hi: f32, min: f32, max: f32| {
+            if lo < min {
+                min - lo
+            } else if hi > max {
+                (max - hi).max(min - lo)
+            } else {
+                0.0
+            }
+        };
+        let room = self.canvas.shrink(8.0);
+        self.pan.x += into(at.min.x, at.max.x, room.min.x, room.max.x);
+        self.pan.y += into(at.min.y, at.max.y, room.min.y, room.max.y);
     }
 
     /// The revision of the model whose tables' databases are to be read, when the layout shown
@@ -1229,20 +1361,7 @@ impl ModelView {
                 }) => {
                     let at = drop.map_or(at, |p| p - grab - shift);
                     if (start - at).length() > 0.5 {
-                        // one step: the card, and the cards the file had no place for yet
-                        let r = |x: f32| (f64::from(x) * 10.0).round() / 10.0;
-                        let mut list = rest;
-                        list.push((name, at));
-                        let tables: Vec<Value> = list
-                            .iter()
-                            .map(|(t, p)| serde_json::json!({"table": t, "x": r(p.x), "y": r(p.y)}))
-                            .collect();
-                        let mut p = serde_json::json!({ "tables": tables });
-                        if let (Some(o), Some(n)) = (p.as_object_mut(), &self.shown_layout) {
-                            o.insert("diagram".into(), Value::String(n.clone()));
-                        }
-                        self.run = Some(("diagram.move", p));
-                        self.moved = Some((self.seq, list));
+                        self.put_card(name, at, rest);
                     }
                 }
                 Some(Drag::Column { table, column, .. }) => {
@@ -1269,6 +1388,7 @@ impl ModelView {
                 _ => {}
             }
         }
+        self.card_keys(ui, model, d, l);
         // Delete removes the selected relationship (not from behind a dialog)
         if self.editable
             && ui.memory(|m| m.top_modal_layer().is_none())
@@ -1323,25 +1443,7 @@ impl ModelView {
                 self.select(hit);
             }
         }
-        crate::keyboard::context_menu(&resp, |ui| {
-            if let Some(p) = crate::menus::model_menu(ui, l, self.sel.as_ref(), &self.menu_states, model) {
-                self.picked = Some(p);
-            }
-            if let Some(p) =
-                crate::object_menus::model_menu(ui, l, self.sel.as_ref(), &self.menu_states, model)
-            {
-                self.picked = Some(p);
-            }
-            if let Some(x) =
-                crate::object_menus::model_extras(ui, l, self.sel.as_ref(), &self.menu_states, model)
-            {
-                self.extra = Some(x);
-            }
-            if self.sel.is_none() {
-                ui.separator();
-                self.card_options_ui(ui, model, l);
-            }
-        });
+        crate::keyboard::context_menu(&resp, |ui| self.menu(ui, model, l));
         // a double click's first click selected the object (the formula bar may have moved the
         // diagram under the second one)
         let sel_before = self.sel.clone();
@@ -2970,8 +3072,8 @@ pub fn thin_note(snap: &Value, l: Lang) -> Option<String> {
     };
     Some(crate::tr!(
         l,
-        "A thin report: its semantic model is published in the Power BI service, reached through a live connection{via}. BIcraft reads and edits the report but does not sign in to Power BI, so the model is not opened. This is a known limitation, not pursued by the maintainers' decision.",
-        "Un rapport léger : son modèle sémantique est publié dans le service Power BI, atteint par une connexion active{via}. BIcraft lit et modifie le rapport mais ne se connecte pas à Power BI : le modèle n'est donc pas ouvert. C'est une limite connue, non traitée par décision des mainteneurs.",
+        "A thin report: its semantic model is published in the Power BI service, reached through a live connection{via}. BIcraft reads and edits the report but does not sign in to Power BI, so the model is not opened.",
+        "Un rapport léger : son modèle sémantique est publié dans le service Power BI, atteint par une connexion active{via}. BIcraft lit et modifie le rapport mais ne se connecte pas à Power BI : le modèle n'est donc pas ouvert.",
         via
     ))
 }
