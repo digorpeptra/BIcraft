@@ -106,6 +106,8 @@ regex = "1.13"
 yaml-rust2 = { version = "0.13", default-features = false }
 # file.redact checks that no redacted string survives in the written bytes (substring search)
 memchr = "2.8"
+# texts looked for under each of their spellings at once (preview_eval_sought.rs); already in the tree through regex
+aho-corasick = "1.1"
 
 [dev-dependencies]
 # the cuts of the loops drawn at random (src/preview_eval_seams_tests.rs)

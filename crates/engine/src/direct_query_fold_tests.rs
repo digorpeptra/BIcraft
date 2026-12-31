@@ -514,6 +514,8 @@ enum E {
     /// under an explicit collation, PostgreSQL's `COLLATE "C"`) or `RTRIM` (trailing spaces) of a
     /// text, under its operand's collation.
     Text(String, Box<E>),
+    /// Whether a text holds a character that is not printable ASCII (PostgreSQL's `x ~ '[^ -~]'`).
+    Odd(Box<E>),
     Agg(String, Option<Box<E>>),
 }
 
@@ -903,6 +905,11 @@ impl Sql {
             }
             return self.sym(")").then(|| E::In(Box::new(a), list));
         }
+        if self.sym("~") {
+            let odd = matches!(self.peek(), Some(Tok::Str(t)) if t == "[^ -~]");
+            self.at += 1;
+            return odd.then(|| E::Odd(Box::new(a)));
+        }
         for op in ["=", "<>", "<=", ">=", "<", ">"] {
             if self.sym(op) {
                 return Some(E::Cmp(op.into(), Box::new(a), Box::new(self.additive()?)));
@@ -991,6 +998,14 @@ impl Sql {
             // a text, or SQL Server's `N'…'`
             Tok::Str(t) => E::Lit(V::T(text_id(&t))),
             Tok::Word(w) if w == "N" && matches!(self.peek(), Some(Tok::Str(_))) => return self.primary(),
+            // PostgreSQL's `E'…'`, whose only escape here is a backslash's own
+            Tok::Word(w) if w == "E" && matches!(self.peek(), Some(Tok::Str(_))) => {
+                let Some(Tok::Str(t)) = self.peek().cloned() else {
+                    return None;
+                };
+                self.at += 1;
+                E::Lit(V::T(text_id(&t.replace("\\\\", "\\"))))
+            }
             // MySQL's `_utf8mb4 X'…'`: the text's UTF-8 bytes in hexadecimal
             Tok::Word(w) if w == "_UTF8MB4" => {
                 if !self.word("X") {
@@ -1376,6 +1391,16 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
                 })
             }
         },
+        E::Odd(x) => match eval(x, env, group, d)? {
+            V::Null => V::Null,
+            V::T(i) => V::B(
+                text_at(i)
+                    .ok_or("no such text")?
+                    .chars()
+                    .any(|c| !(' '..='~').contains(&c)),
+            ),
+            _ => return Err("~ of a value that is not a text".into()),
+        },
         E::Text(f, x) => match eval(x, env, group, d)? {
             V::Null => V::Null,
             V::T(i) => {
@@ -1478,6 +1503,7 @@ fn ty_of(e: &E, cols: &[(String, Ty)]) -> Option<Ty> {
         E::Cast(_, ty) => Some(*ty),
         E::Fn(..) => Some(Ty::F),
         E::Text(..) => Some(Ty::T),
+        E::Odd(..) => Some(Ty::B),
         E::Agg(f, Some(x)) if f != "COUNT" && f != "COUNT_BIG" => t(x),
         _ => Some(Ty::I),
     }
@@ -5163,11 +5189,14 @@ pub(crate) mod postgres {
     /// A column of a table given to a [`Source`]: its name, its type in the model, its values.
     pub(crate) type Given<'a> = (&'a str, &'a str, &'a [CellValue]);
 
+    /// A statement a [`Source`] answered: the connection that sent it (each has its thread), its text, its rows.
+    type Received = (std::thread::ThreadId, String, usize);
+
     /// A fake PostgreSQL server of the tables given to it, for the comparisons of random models.
     pub(crate) struct Source {
         server: fake::FakeServer,
         tables: Arc<std::sync::Mutex<Arc<Served>>>,
-        asked: Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+        asked: Arc<std::sync::Mutex<Vec<Received>>>,
         /// The network to it.
         pub(crate) network: fake::Network,
     }
@@ -5176,7 +5205,7 @@ pub(crate) mod postgres {
         pub(crate) fn start() -> Source {
             let tables: Arc<std::sync::Mutex<Arc<Served>>> = Arc::default();
             let held = Arc::clone(&tables);
-            let asked: Arc<std::sync::Mutex<Vec<(String, usize)>>> = Arc::default();
+            let asked: Arc<std::sync::Mutex<Vec<Received>>> = Arc::default();
             let told = Arc::clone(&asked);
             let answer = move |q: &str| {
                 let now = Arc::clone(&held.lock().unwrap());
@@ -5201,7 +5230,8 @@ pub(crate) mod postgres {
                     Reply::Rows { rows, .. } => rows.len(),
                     _ => 0,
                 };
-                told.lock().unwrap().push((q.to_string(), rows));
+                let by = std::thread::current().id();
+                told.lock().unwrap().push((by, q.to_string(), rows));
                 r
             };
             let script = Script::new(USER, PASSWORD, Arc::new(answer));
@@ -5216,7 +5246,20 @@ pub(crate) mod postgres {
 
         /// The statements it answered since this was last asked, each with its number of rows.
         pub(crate) fn asked(&self) -> Vec<(String, usize)> {
-            std::mem::take(&mut *self.asked.lock().unwrap())
+            let asked = std::mem::take(&mut *self.asked.lock().unwrap());
+            asked.into_iter().map(|(_, q, n)| (q, n)).collect()
+        }
+
+        /// [`Source::asked`], a statement described then run told once. Several connections are answered at once: what
+        /// follows a statement is what follows it on its own.
+        pub(crate) fn sent(&self) -> Vec<(String, usize)> {
+            let mut asked = std::mem::take(&mut *self.asked.lock().unwrap());
+            let mut last = std::collections::HashMap::new();
+            asked.retain(|(by, q, n)| {
+                let now = Some((q.clone(), *n));
+                last.insert(*by, now.clone()) != Some(now)
+            });
+            asked.into_iter().map(|(_, q, n)| (q, n)).collect()
         }
 
         /// `host:port`.

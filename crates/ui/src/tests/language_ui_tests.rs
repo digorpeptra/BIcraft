@@ -154,3 +154,54 @@ fn a_language_without_a_font_gives_way_to_english() {
     steps(&mut h, 3);
     assert_eq!(h.state().lang, Lang::En);
 }
+
+/// In the page of a server's reader, whose words the server writes: a language chosen is told to the
+/// server and the report asked again; one the site gives is used without being kept as the reader's.
+#[test]
+fn a_servers_reader_tells_the_server_the_language_chosen() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::source::{Driver, Request, Running, Server};
+
+    struct Asked(Rc<RefCell<Vec<String>>>);
+    impl Driver for Asked {
+        fn request(&self, r: Request) {
+            let said = match r {
+                Request::Command { id, .. } => id,
+                Request::Reload => "asked again".into(),
+                _ => return,
+            };
+            self.0.borrow_mut().push(said);
+        }
+    }
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let (asked, told) = (Rc::clone(&log), Rc::clone(&log));
+    let shell = Shell::new(Caps::BROWSER, move |_, _| {
+        Running::Driven(Box::new(Asked(Rc::clone(&asked))))
+    });
+    let (mut shell, store) = kept(shell, json!({}));
+    shell.tell_language = Some(Box::new(move |tag| told.borrow_mut().push(format!("told {tag}"))));
+    let mut app = App::new("en-US", shell);
+    app.open_server(Server {
+        url: "http://127.0.0.1:1".into(),
+        workspace: "w".into(),
+        token: String::new(),
+    });
+    let mut h = harness(app, (1000.0, 700.0));
+    steps(&mut h, 3);
+    log.borrow_mut().clear();
+    h.state_mut().set_language("fr");
+    assert_eq!(*log.borrow(), ["told fr", "asked again"]);
+    assert_eq!(
+        (h.state().lang, store.0.borrow()["language"].as_str()),
+        (Lang::Fr, Some("fr"))
+    );
+    log.borrow_mut().clear();
+    h.state_mut().speak("en-GB");
+    assert_eq!(*log.borrow(), ["told en-GB", "asked again"]);
+    assert_eq!(
+        (h.state().lang, store.0.borrow()["language"].as_str()),
+        (Lang::En, Some("fr"))
+    );
+}

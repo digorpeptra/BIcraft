@@ -1,0 +1,69 @@
+{
+  "bicraft_macro": 1,
+  "name": "Five measures",
+  "description": "Adds a total, an average, a share, a total since January and a change on last year for one column",
+  "ask": [
+    {
+      "id": "sales",
+      "kind": "table",
+      "default": "Sales"
+    },
+    {
+      "id": "sales_amount",
+      "kind": "column",
+      "default": "Sales[Amount]"
+    },
+    {
+      "id": "sales_day",
+      "kind": "column",
+      "default": "Sales[Day]"
+    }
+  ],
+  "steps": [
+    {
+      "command": "measure.add",
+      "params": {
+        "table": "{{sales}}",
+        "name": "Total amount",
+        "expression": "SUM ( {{sales_amount:dax}} )",
+        "format_string": "#,0"
+      }
+    },
+    {
+      "command": "measure.add",
+      "params": {
+        "table": "{{sales}}",
+        "name": "Average amount",
+        "expression": "AVERAGE ( {{sales_amount:dax}} )",
+        "format_string": "#,0.00"
+      }
+    },
+    {
+      "command": "measure.add",
+      "params": {
+        "table": "{{sales}}",
+        "name": "Share of the total",
+        "expression": "DIVIDE ( [Total amount], CALCULATE ( [Total amount], ALLSELECTED ( {{sales:dax}} ) ) )",
+        "format_string": "0.0%"
+      }
+    },
+    {
+      "command": "measure.add",
+      "params": {
+        "table": "{{sales}}",
+        "name": "Amount since January",
+        "expression": "TOTALYTD ( [Total amount], {{sales_day:dax}} )",
+        "format_string": "#,0"
+      }
+    },
+    {
+      "command": "measure.add",
+      "params": {
+        "table": "{{sales}}",
+        "name": "Change on last year",
+        "expression": "VAR LastYear = CALCULATE ( [Total amount], SAMEPERIODLASTYEAR ( {{sales_day:dax}} ) ) RETURN DIVIDE ( [Total amount] - LastYear, LastYear )",
+        "format_string": "+0.0%;-0.0%;0.0%"
+      }
+    }
+  ]
+}

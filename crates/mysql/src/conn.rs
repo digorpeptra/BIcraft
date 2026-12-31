@@ -98,6 +98,8 @@ pub struct Conn {
     /// nothing was sent since: the connection waits for a statement and may be reused
     /// (`bicraft_data::pool`).
     idle: bool,
+    /// The server's number of this connection, which `KILL CONNECTION` names.
+    id: u32,
 }
 
 /// The first result set of a statement.
@@ -221,6 +223,7 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         command_timeout: t.command_timeout,
         buf: Vec::new(),
         idle: false,
+        id: hs.connection_id,
     };
     let plugin = if hs.plugin.is_empty() {
         auth::NATIVE.to_string()
@@ -265,6 +268,11 @@ pub struct Reading<'a> {
 }
 
 impl Conn {
+    /// The server's number of this connection while it runs a statement given up; `None`: it runs none.
+    pub fn given_up(&mut self) -> Option<u32> {
+        (!self.idle && self.io.get_mut().timed().is_over()).then_some(self.id)
+    }
+
     fn send(&mut self, payload: &[u8]) -> Result<(), ConnectError> {
         self.idle = false;
         let bytes = proto::frame(payload, &mut self.seq);

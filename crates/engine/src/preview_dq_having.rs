@@ -23,13 +23,13 @@ use bicraft_model::{Column, DataType, SemanticModel, Table};
 use bicraft_report::{FieldBinding, FieldRef, Visual};
 
 use super::super::super::filters::{Applied, CmpOp, Cond, Item, Operand, TopN, Val};
-use super::super::super::general::{CCond, V};
+use super::super::super::general::{CCond, Matched, V};
 use super::super::super::store::model_table;
 use super::super::super::{State, operand_field, plan, untotalled};
 use super::super::{MAX_EXACT, MAX_LISTED, Pushed, conjuncts, m_text, pushable, single_column, texts};
 use super::{
-    Agg, Func, Grouped, MAX_READ_WHOLE, SLOW_JOINS, answer, cell, data_column, dax_ref, dim_col, dim_key,
-    grouped, joins, others, runs_on, shows_all, slim,
+    Agg, Func, Grouped, MAX_READ_WHOLE, Reading, SLOW_JOINS, Way, answer, cell, data_column, dax_ref,
+    dim_col, dim_key, grouped, joins, others, runs_on, shows_all, slim,
 };
 use crate::Session;
 
@@ -43,6 +43,9 @@ const MANY_VALUES: usize = 1_000;
 /// Most values of a column only a top N filter reads for which the groups are keyed by it (fewer
 /// in the tests, whose fake servers hold no such table).
 const MANY_KEPT: usize = if cfg!(test) { 1_000 } else { 10_000 };
+
+/// The step that sorts the groups of a query: what comes back is in its order, which is read.
+pub(in super::super) const SORTED: &str = "bicraft_dq_sorted";
 
 /// How many values past N a top N query asks for, to see where the values tied for the last place
 /// end.
@@ -74,8 +77,8 @@ impl After {
         }
         if let Some((column, desc, n)) = &self.first {
             out.push_str(&format!(
-                "    bicraft_dq_sorted = Table.Sort({last}, {{{{{}, {}}}}}),\n    \
-                 bicraft_dq_first = Table.FirstN(bicraft_dq_sorted, {n}),\n",
+                "    {SORTED} = Table.Sort({last}, {{{{{}, {}}}}}),\n    \
+                 bicraft_dq_first = Table.FirstN({SORTED}, {n}),\n",
                 m_text(column),
                 if *desc {
                     "Order.Descending"
@@ -141,7 +144,7 @@ fn value_of<'g>(g: &'g Grouped<'_>, o: &Operand) -> Option<&'g Agg> {
 /// Whether two values of column `c` of `t` the source tells apart are two values of the model: a
 /// whole number, a logical, a date without a time of day, or a text no other value is spelt like
 /// (`East` and `east`) nor is empty.
-fn one_spelling(s: &Session, model: &SemanticModel, t: &Table, c: &Column) -> bool {
+pub(super) fn one_spelling(s: &Session, model: &SemanticModel, t: &Table, c: &Column) -> bool {
     let source = c.source_column.clone().unwrap_or_else(|| c.name.clone());
     if c.data_type == DataType::String {
         let culture = model.culture.as_deref().unwrap_or("en-US");
@@ -161,17 +164,6 @@ fn one_spelling(s: &Session, model: &SemanticModel, t: &Table, c: &Column) -> bo
         DataType::DateTime => src.ty == DataType::DateTime && src.date,
         _ => false,
     }
-}
-
-/// Whether no two texts of column `c` of `t` are equal to a condition: `é` and `É`, or `fi` and its ligature, are two values of the
-/// model that `=` takes for one.
-fn no_equal_texts(s: &Session, model: &SemanticModel, t: &Table, c: &Column) -> bool {
-    let source = c.source_column.clone().unwrap_or_else(|| c.name.clone());
-    let mut seen = std::collections::HashSet::new();
-    texts(s, model, t, &source).is_some_and(|values| {
-        let mut keys = values.iter().map(|v| bicraft_locale::collation::equality_key(v));
-        keys.all(|k| seen.insert(k))
-    })
 }
 
 /// Whether `c` keeps one value that no blank equals.
@@ -274,7 +266,7 @@ fn single_groups(
 /// Whether `c` holds where every value it reads is blank.
 fn holds_blank(model: &SemanticModel, c: &Cond) -> bool {
     let lang = TextOrder::for_culture(model.culture.as_deref());
-    CCond::compile(c, &|_| Some(0), &|_| None, lang).is_none_or(|cc| cc.holds(&[V::Blank]))
+    CCond::compile(c, &|_| Some(0), &|_| Matched::default(), lang).is_none_or(|cc| cc.holds(&[V::Blank]))
 }
 
 /// Whether the conditions `values` (on measures and aggregations) keep a row that has no value: one
@@ -407,17 +399,21 @@ fn top_values(
         ..Visual::default()
     };
     let mut why = None;
-    let mut g = grouped(s, st, model, &by_value, under, 0, &mut why)?;
+    let mut g = grouped(
+        s,
+        st,
+        model,
+        &by_value,
+        under,
+        (Way::Joined(Reading::Groups), 0),
+        &mut why,
+    )?;
     if !runs_on(s, g.table, CONNECTORS) {
         return None;
     }
     // such a server groups by a joined table's texts far slower than it sends the rows
     let joined = g.dims.iter().any(|d| std::ptr::eq(d.table, table));
     if joined && column.data_type == DataType::String && runs_on(s, g.table, SLOW_JOINS) {
-        return None;
-    }
-    // (a list of the texts kept would keep those equal to them too)
-    if column.data_type == DataType::String && !no_equal_texts(s, model, table, column) {
         return None;
     }
     let counts = joins(s, model, &mut g, &mut why)?;
@@ -480,10 +476,16 @@ fn top_values(
             return None;
         }
     }
+    // (its texts as the column holds them, which the list is compared with)
+    let storage = crate::datasrc::text_storage(model, true);
+    let member = |v: CellValue| match v {
+        CellValue::Text(t) => value(CellValue::Text(storage.stored(&t).into_owned())),
+        v => value(v),
+    };
     let rows = (0..kept)
         .map(|r| {
             number(&cell(by, r))?;
-            value(cell(names, r)).map(|v| vec![v])
+            member(cell(names, r)).map(|v| vec![v])
         })
         .collect::<Option<Vec<_>>>()?;
     let kept = Cond::In {

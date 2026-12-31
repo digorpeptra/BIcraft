@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use bicraft_engine::Session;
+use bicraft_render::hits::HitAction;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
@@ -237,4 +238,50 @@ fn the_controls_are_labelled_in_french() {
     settle(&mut h);
     assert!(h.query_by_label("Faire défiler Region vers le bas").is_some());
     assert!(h.query_by_label("Retirer le niveau Region").is_some());
+}
+
+/// The tree is drawn with more controls between the press and the release (an agent adds a level):
+/// the arrow pressed is the one that acts (G1224).
+#[test]
+fn a_control_pressed_acts_even_when_the_tree_gets_others_meanwhile() {
+    let mut h = app("en-US");
+    h.get_by_label("Add a level").click();
+    settle(&mut h);
+    h.get_by_label("Region").click();
+    settle(&mut h);
+    let at = h.get_by_label("Scroll Region down").rect().center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.hover_at(at);
+    h.step();
+    h.event(button(true));
+    h.step();
+    let start = levels(&h)[0]["start"].clone();
+    // what "Category" of the popup of a member's "+" does
+    let more = {
+        let (_, Ok(img)) = h.state().shown.as_ref().unwrap() else {
+            panic!("no page drawn")
+        };
+        let mut items = img.hits.iter().flat_map(|x| match &x.action {
+            HitAction::Popup(p) => p["items"].as_array().cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        });
+        items
+            .find(|i| i["action"]["value"].is_string() && i["action"]["ai"].is_null())
+            .unwrap()["action"]
+            .clone()
+    };
+    h.state_mut().interact(more);
+    h.step();
+    assert_eq!(levels(&h).len(), 2, "{}", decomp(&h));
+    h.event(button(false));
+    settle(&mut h);
+    let last = h.state().last_action.clone().unwrap();
+    assert_eq!(last["action"], "decomp_scroll", "{last}");
+    assert!(last["shift"].is_null(), "{last}");
+    assert_ne!(levels(&h)[0]["start"], start);
 }

@@ -1115,12 +1115,17 @@ fn periods_of_a_long_calendar_share_a_scan() {
 /// sales are listed from the sales.
 #[test]
 fn a_grouping_past_any_crossing_lists_what_the_facts_hold() {
+    use bicraft_env::seams::{Draw, with};
+    use std::sync::Arc;
     let mut sh = shape("base", 500);
     (sh.products, sh.customers) = (8_000, 8_000);
     let mut s = retail(&sh);
     let listed = LISTED.with(std::cell::Cell::get);
+    // (not with the sums, in one reading of the facts)
+    let listed_first = Arc::new(Draw::one("batch::firsts::LEAST", usize::MAX));
     let one = |s: &mut Session, q: &str| -> Value {
-        evaluate(s, q, true).unwrap()["results"][0]["rows"][0].clone()
+        let made = with(Some(Arc::clone(&listed_first)), || evaluate(s, q, true));
+        made.unwrap()["results"][0]["rows"][0].clone()
     };
     let got = one(
         &mut s,
@@ -1133,6 +1138,12 @@ fn a_grouping_past_any_crossing_lists_what_the_facts_hold() {
         "EVALUATE ROW(\"n\", COUNTROWS(SUMMARIZE(Sales, Customer[Customer], Product[Product])), \"v\", [Sum])",
     );
     assert_eq!(got, want);
+    // (what counts and adds up its rows may do without the list; the table has it)
+    one(
+        &mut s,
+        "EVALUATE SUMMARIZECOLUMNS(Customer[Customer], Customer[City], Product[Product], \
+         \"v\", [Sum], \"w\", [Avg price])",
+    );
     assert!(LISTED.with(std::cell::Cell::get) > listed);
 }
 

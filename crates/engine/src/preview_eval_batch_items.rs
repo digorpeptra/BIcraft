@@ -132,12 +132,15 @@ impl Run<'_, '_, '_> {
         }
         // (one within itself, under another item meanwhile, writes over the variables and the rows the outer one reads)
         let again = self.inside.contains(&(k, which));
-        let outer = again.then(|| (self.slots.clone(), self.rows.clone(), self.written.clone()));
+        let outer = again.then(|| {
+            let slots = (self.slots.clone(), self.since.clone());
+            (slots, self.rows.clone(), self.written.clone())
+        });
         self.inside.push((k, which));
         let made = self.scalar(x, f);
         self.inside.pop();
         if let Some((slots, rows, written)) = outer {
-            (self.slots, self.rows, self.written) = (slots, rows, written);
+            ((self.slots, self.since), self.rows, self.written) = (slots, rows, written);
         }
         made
     }
@@ -206,6 +209,7 @@ impl Run<'_, '_, '_> {
             parts.push(self.told_by(k, which, &inner)?);
         }
         let made = self.put_together(parts, &of, f.n)?;
+        self.remembers(f);
         remember(&mut self.measures, (Rc::clone(f), k, made.clone()));
         if let Some(deep) = deep.filter(|_| self.eng.drawn == drawn && !made.fails()) {
             if self.deep.len() >= MOST_KEPT.get() {

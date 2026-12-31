@@ -1758,6 +1758,7 @@ mod tests {
                 roles: Vec::new(),
                 user: None,
                 custom_data: None,
+                lang: None,
                 exports: Default::default(),
                 ttl_secs: 600,
             };
@@ -1902,6 +1903,7 @@ mod tests {
             roles: Vec::new(),
             user: None,
             custom_data: None,
+            lang: None,
             exports: Default::default(),
             ttl_secs: 600,
         };

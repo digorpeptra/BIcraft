@@ -354,3 +354,22 @@ fn a_reader_under_the_servers_model_roles_sees_and_hears_the_banner() {
     let h = served("en-US", None);
     assert!(h.query_by_label_contains("Model roles applied").is_none());
 }
+
+/// A frame of another site is often narrow: the band's words go on another line, whole.
+#[test]
+fn the_servers_banner_is_whole_in_a_narrow_window() {
+    let mut h = served("en-US", Some(&["East"]));
+    h.state_mut().chrome = crate::reading::Chrome::Report {
+        tabs: true,
+        fixed: true,
+    };
+    h.set_size(egui::vec2(420.0, 640.0));
+    steps(&mut h, 4);
+    let band = h
+        .get_all_by_label_contains("cannot be turned off")
+        .find(|n| n.accesskit_node().role() != egui::accesskit::Role::Status)
+        .expect("the band")
+        .rect();
+    let window = h.ctx.content_rect();
+    assert!(window.contains_rect(band), "{band:?} in {window:?}");
+}

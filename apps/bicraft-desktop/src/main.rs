@@ -6,6 +6,7 @@
 //! bicraft --register | --unregister                         Windows: per-user Start menu entry and Open with
 //! bicraft [FILE] --control PORT [--control-file F]          the UI control channel (docs/desktop.md)
 //! bicraft [FILE] --renderer wgpu|gl                         the window's renderer (default wgpu)
+//! bicraft [FILE] --play 20s                                 full screen, the pages one after the other in a loop
 //! bicraft [FILE] --render OUT.png [--size WxH] [--scale N] [--set JSON]
 //!                                                           the window drawn with no window
 //! bicraft --help | --version
@@ -36,7 +37,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use bicraft_desktop::prefs::FileStore;
 use bicraft_env::timings;
+use bicraft_ui::prefs::Prefs;
+use bicraft_ui::shell::PrefsStore;
 use bicraft_ui::source::Server;
 
 /// Gives back to the system the memory queries free, which the system's allocator keeps
@@ -64,6 +68,8 @@ Usage: bicraft [FILE] [--lang TAG]
   --renderer R      how the window is drawn: wgpu (the default: Direct3D 12, Metal or Vulkan) or
                     gl (OpenGL; also BICRAFT_RENDERER). When wgpu cannot open the window, the app
                     starts again once with gl by itself
+  --play TIME       full screen, the report's pages one after the other in a loop, TIME each: 20s, 2m
+                    or 1h (5s to 1h); Space pauses, Escape ends (docs/desktop.md)
   --render OUT.png  draws the window with no window, no GPU and no display, once the file is
                     open, its data computed and its page drawn, then quits (docs/desktop.md)
   --size WxH        the window's size in points for --render (default 1366x860)
@@ -91,6 +97,8 @@ enum Startup {
         control_file: Option<PathBuf>,
         /// `--renderer` (else `BICRAFT_RENDERER`, else wgpu).
         renderer: Option<Renderer>,
+        /// `--play`: the seconds each page stays.
+        play: Option<u32>,
     },
     /// `--render OUT`: the window drawn offscreen.
     Render {
@@ -158,6 +166,7 @@ fn startup(args: impl IntoIterator<Item = String>) -> Result<Startup, String> {
     let mut control = None;
     let mut control_file = None;
     let mut renderer = None;
+    let mut play = None;
     let mut render = None;
     let mut opts = bicraft_desktop::headless::Options::default();
     let mut render_opt = false;
@@ -177,6 +186,11 @@ fn startup(args: impl IntoIterator<Item = String>) -> Result<Startup, String> {
             "--renderer" => {
                 renderer =
                     Some(Renderer::parse(&value("--renderer")?).map_err(|e| format!("--renderer: {e}"))?)
+            }
+            "--play" => {
+                let v = value("--play")?;
+                let secs = bicraft_ui::play::duration(&v);
+                play = Some(secs.ok_or_else(|| format!("--play needs a time (20s, 2m, 1h), not `{v}`"))?);
             }
             "--render" => render = Some(PathBuf::from(value("--render")?)),
             "--size" => {
@@ -218,8 +232,13 @@ fn startup(args: impl IntoIterator<Item = String>) -> Result<Startup, String> {
         return Err("give a FILE or a --server, not both".into());
     }
     if let Some(out) = render {
-        if server.is_some() || control.is_some() || control_file.is_some() || renderer.is_some() {
-            return Err("--render draws a FILE: no --server, --control or --renderer".into());
+        if server.is_some()
+            || control.is_some()
+            || control_file.is_some()
+            || renderer.is_some()
+            || play.is_some()
+        {
+            return Err("--render draws a FILE: no --server, --control, --renderer or --play".into());
         }
         return Ok(Startup::Render {
             file,
@@ -238,6 +257,7 @@ fn startup(args: impl IntoIterator<Item = String>) -> Result<Startup, String> {
         control,
         control_file,
         renderer,
+        play,
     })
 }
 
@@ -263,7 +283,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let (file, server, lang, control, control_file, renderer) = match start {
+    let (file, server, lang, control, control_file, renderer, play) = match start {
         Startup::Help => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -293,7 +313,8 @@ fn main() -> ExitCode {
             control,
             control_file,
             renderer,
-        } => (file, server, lang, control, control_file, renderer),
+            play,
+        } => (file, server, lang, control, control_file, renderer, play),
     };
     let renderer = match Renderer::chosen(renderer, bicraft_env::var("BICRAFT_RENDERER").ok().as_deref()) {
         Ok(r) => r,
@@ -344,7 +365,11 @@ fn main() -> ExitCode {
         .with_inner_size([1366.0, 860.0])
         .with_min_inner_size([640.0, 420.0])
         .with_drag_and_drop(true);
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(bicraft_desktop::ICON_PNG) {
+    // the logo the user chose, from the first frame on (the taskbar and the Dock take it here only)
+    let logo = bicraft_desktop::prefs::default_path()
+        .map(|p| Prefs::from_json(&FileStore(p).load()).logo)
+        .unwrap_or_default();
+    if let Some(icon) = logo.window_icon(bicraft_ui::logo::WINDOW_PX) {
         viewport = viewport.with_icon(icon);
     }
     let mut options = eframe::NativeOptions {
@@ -369,6 +394,10 @@ fn main() -> ExitCode {
     // again with OpenGL, has bound no port, and drops the app, which stops reading
     let window: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let mut app = new_app((&lang, lang_given), file, server, &window);
+    app.play.asked = play.map(|secs| bicraft_ui::play::Asked {
+        secs: Some(secs),
+        ..Default::default()
+    });
     app.start(&wake(&window));
     timings::mark("window asked for");
     let created = Arc::new(AtomicBool::new(false));
@@ -596,8 +625,15 @@ mod tests {
                 control: None,
                 control_file: None,
                 renderer: None,
+                play: None,
             })
         );
+        assert!(matches!(
+            args(&["x.pbix", "--play", "2m"]),
+            Ok(Startup::Run { play: Some(120), .. })
+        ));
+        assert!(args(&["x.pbix", "--play", "soon"]).is_err());
+        assert!(args(&["x.pbix", "--play"]).is_err());
         assert!(matches!(
             args(&["x.pbix", "--control", "0", "--control-file", "c.json"]),
             Ok(Startup::Run {

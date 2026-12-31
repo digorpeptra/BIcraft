@@ -1,7 +1,8 @@
 //! BIcraft Gauge / KPI+ (docs/formats/chart-pack.md "Gauge / KPI+"): one value against its
 //! range (minimum, up to three thresholds, maximum, each from a role or the format pane), the
 //! range drawn as free colour bands, a target marker and the variance from the target or the
-//! previous value, in three styles: a radial arc, a linear bullet, or a KPI card. With a trend
+//! previous value, in four styles: a radial arc, a linear bullet, a KPI card, or the trend over its
+//! usual range (bounds given, or found from the earlier values). With a trend
 //! field the value is the latest point's and a sparkline of every point runs along the foot.
 //! Values are written with their field's format string. Drawn with BIcraft's look
 //! (docs/formats/visual-look.md). The Rust twin of `crates/engine/src/chart_pack/gauge.ts`.
@@ -14,10 +15,11 @@ use super::table::BAR;
 use super::waterfall::{fmt_num, format_at, pct_text, signed};
 use super::{
     Out, PAD, axis_ink, cell_label, cell_num, circle, est, fit, highlighted, hl_num, lang_of, line, look_of,
-    opt_bool, opt_color, opt_num, options_of, poly, rows_of, text, text_in,
+    opt_bool, opt_color, opt_num, options_of, poly, rect, rows_of, styled_line, text, text_in,
 };
 use crate::data::{Ctx, Dataset};
 use crate::direction::Kept;
+use crate::inks::Ink;
 use crate::item_scroll::{Reader, View};
 use crate::look::{Look, dim, mix, part, text_w};
 use crate::own_hits::{Target, num_text, role_col, tip_line, word};
@@ -44,6 +46,12 @@ pub const BAND_BASES: [&str; 4] = ["#D64545", "#E0A100", "#2E9E5B", "#1C7A45"];
 const BAND_PICKS: [&[usize]; 4] = [&[0], &[0, 2], &[0, 1, 2], &[0, 1, 2, 3]];
 const GOOD: [&str; 2] = ["#137A3F", "#5BD08A"];
 const BAD: [&str; 2] = ["#C0392B", "#FF7B6E"];
+/// The fewest earlier values a usual range is found from, and how many standard deviations it
+/// reaches on each side of their average.
+const EARLIER: usize = 5;
+const DEVIATIONS: f64 = 2.0;
+const NO_TREND: &str = "The usual range needs a field in Trend.";
+const TOO_FEW: &str = "Too few earlier values to find a usual range: give its bounds.";
 
 struct Pt {
     row: usize,
@@ -231,6 +239,10 @@ struct G {
     lit: bool,
     /// The thresholds inside the range (the bands' inner edges) and their texts.
     ticks: Vec<(f64, String)>,
+    /// The value's format string, for the scale and the usual range.
+    scale_f: String,
+    /// The inks of better and of worse than the reference.
+    judged: [String; 2],
     /// The sparkline's lowest and highest values and their texts (its axis).
     spark_lo: (f64, String),
     spark_hi: (f64, String),
@@ -247,6 +259,12 @@ impl G {
     }
 }
 
+/// Bold's bands behind the one colour: greys from the lowest band up, lighter one by one.
+fn staged_band(k: &Look, j: usize) -> Option<String> {
+    k.staged()
+        .then(|| mix(&k.label, &k.surface, 0.76 + 0.06 * j.min(3) as f64))
+}
+
 /// A text card of the gauge's (`<prefix>Family`, `<prefix>Size`, `<prefix>Color`) over `size`
 /// and `ink`.
 fn label_opts(o: &Value, prefix: &str, size: f64, ink: &str) -> TextOpts {
@@ -255,11 +273,19 @@ fn label_opts(o: &Value, prefix: &str, size: f64, ink: &str) -> TextOpts {
     crate::spec::text_opts(&t, "t", size, ink)
 }
 
+/// The difference `diff` of two percentages in points (`-8 pts`): in percent it would read as the
+/// relative change. `None` when format `f` writes no percentage.
+fn points_text(diff: f64, f: &str, lang: &str) -> Option<String> {
+    let s = signed(diff, fmt_value(diff, f, lang));
+    let n = s.trim_end().strip_suffix('%')?.trim_end();
+    Some(visual_words::fill(lang, "{0} pts", &[n]))
+}
+
 fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
     let o = options_of(input);
     let lang = lang_of(input);
     // the value's text: the Data labels card (its size -1 when not set)
-    let tl = text_in(input, "labels", -1.0, k.label);
+    let tl = text_in(input, "labels", -1.0, &k.label);
     let rows = rows_of(input, MAX_ROWS);
     let pts: Vec<Pt> = keep
         .iter()
@@ -332,7 +358,7 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
             let def = if nb == 1 {
                 k.empty.to_string()
             } else {
-                mix(b, &k.surface, 0.62)
+                staged_band(k, j).unwrap_or_else(|| mix(b, &k.surface, 0.62))
             };
             opt_color(o, &format!("band{}", j + 1), &def)
         })
@@ -377,9 +403,11 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
     let mut var_texts = Vec::new();
     if let Some(rf) = reference {
         let diff = val - rf;
-        let diff_text = signed(diff, fmt_value(diff, &scale_f, lang));
+        let points = points_text(diff, &scale_f, lang).filter(|_| !k.earlier);
+        let in_points = points.is_some();
+        let diff_text = points.unwrap_or_else(|| signed(diff, fmt_value(diff, &scale_f, lang)));
         var_text = diff_text.clone();
-        if rf != 0.0 {
+        if rf != 0.0 && !in_points {
             var_text.push_str(&format!(" ({})", pct_text(diff / rf.abs(), lang)));
         }
         let bare = var_text.clone();
@@ -420,7 +448,12 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
     let lo = pts.iter().map(|p| p.v).fold(f64::INFINITY, f64::min);
     let hi = pts.iter().map(|p| p.v).fold(f64::NEG_INFINITY, f64::max);
     let trend_ink = opt_color(o, "trendColor", &value_fill);
-    let scale_ink = opt_color(o, "scaleColor", k.text);
+    let i = usize::from(k.night);
+    let judged = [
+        opt_color(o, "goodColor", GOOD[i]),
+        opt_color(o, "badColor", BAD[i]),
+    ];
+    let scale_ink = opt_color(o, "scaleColor", &k.text);
     Some(G {
         ticks,
         spark_lo: (lo, fmt_value(lo, &scale_f, lang)),
@@ -433,10 +466,10 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         edges,
         bands,
         value_fill,
-        target_fill: opt_color(o, "targetFill", k.label),
-        target_w: opt_num(o, "targetWidth", 1.0, 10.0, if k.minimal() { 2.0 } else { 3.0 }),
-        needle_ink: opt_color(o, "needleColor", k.label),
-        tick_ink: opt_color(o, "tickColor", k.text),
+        target_fill: opt_color(o, "targetFill", &k.label),
+        target_w: opt_num(o, "targetWidth", 1.0, 10.0, k.target_width()),
+        needle_ink: opt_color(o, "needleColor", &k.label),
+        tick_ink: opt_color(o, "tickColor", &k.text),
         st: label_opts(o, "scaleLabel", k.tick, &scale_ink),
         rt: label_opts(o, "targetLabel", k.tick, &scale_ink),
         scale_ink,
@@ -451,6 +484,8 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         tl,
         min_text: fmt_value(min, &scale_f, lang),
         max_text: fmt_value(max, &scale_f, lang),
+        scale_f,
+        judged,
         var_text,
         var_texts,
         var_ink,
@@ -591,7 +626,7 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         if !s.is_empty() {
             out.hit(g.row as i64, g.value_hit());
             out.prims.push(dressed(
-                text_w(w / 2.0, h / 2.0, s, vs, k.label, "middle", 0.0, 700),
+                text_w(w / 2.0, h / 2.0, s, vs, &k.label, "middle", 0.0, 700),
                 &g.tl,
             ));
         }
@@ -601,7 +636,9 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     let dial = out.prims.len();
     let cx = w / 2.0;
     let cy = PAD + 4.0 + if tick_texts { top } else { 0.0 } + big_r;
-    let thick = big_r * 0.26;
+    // for a presentation the value fills the whole ring
+    let thick = big_r * if k.staged() { 0.36 } else { 0.26 };
+    let margin = if k.staged() { 0.0 } else { 0.2 };
     for (j, fill) in g.bands.iter().enumerate() {
         let (Some(a), Some(b)) = (g.edges.get(j), g.edges.get(j + 1)) else {
             continue;
@@ -610,17 +647,18 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
             .push(arc(cx, cy, big_r - thick, big_r, g.frac(*a), g.frac(*b), fill));
     }
     let fv = g.frac(g.val);
-    let r0 = big_r - thick * 0.8;
-    let r1 = big_r - thick * 0.2;
+    let r0 = big_r - thick * (1.0 - margin);
+    let r1 = big_r - thick * margin;
     if fv > 0.0 {
         out.hit(g.row as i64, g.value_hit());
-        let a = arc(cx, cy, r0, r1, 0.0, fv, &g.value_fill);
+        let a = arc(cx, cy, r0, r1, 0.0, fv, &g.value_fill).marked(crate::identity::Mark::Block);
         out.prims.push(if g.lit { dim(a) } else { a });
         if let Some(hv) = g.hv {
             let fh = g.frac(hv);
             if fh > 0.0 {
                 out.hit(g.row as i64, g.value_hit());
-                out.prims.push(arc(cx, cy, r0, r1, 0.0, fh, &g.value_fill));
+                out.prims
+                    .push(arc(cx, cy, r0, r1, 0.0, fh, &g.value_fill).marked(crate::identity::Mark::Block));
             }
         }
     }
@@ -677,7 +715,13 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     let min_x = inside(cx - big_r + thick / 2.0, &g.min_text, ss, w);
     let max_x = inside(cx + big_r - thick / 2.0, &g.max_text, ss, w);
     let inner = big_r - thick;
-    let vs = g.vs_own.unwrap_or_else(|| (big_r * 0.3).clamp(12.0, 40.0));
+    let vs = g.vs_own.unwrap_or_else(|| {
+        if k.staged() {
+            (big_r * 0.38).clamp(12.0, 64.0)
+        } else {
+            (big_r * 0.3).clamp(12.0, 40.0)
+        }
+    });
     let vs = whole_size(g, vs, 2.0 * inner - 8.0);
     let vy = cy - inner * 0.35;
     let s = whole_text(g, vs, 2.0 * inner - 8.0);
@@ -740,8 +784,21 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     ));
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
-        out.prims
-            .push(dressed(text_w(cx, vy, s, vs, k.label, "middle", 0.0, 700), &g.tl));
+        out.prims.push(dressed(
+            text_w(cx, vy, s, vs, &k.label, "middle", 0.0, 700),
+            &g.tl,
+        ));
+    }
+    // the target's number between the minimum and the maximum
+    let reads = !k.earlier
+        && g.ref_kind == "target"
+        && est(&g.ref_text, ss) <= 2.0 * gap - 12.0
+        && pick.is_none_or(|(_, size)| var_y(size) + size / 2.0 + 1.0 <= ly - ss / 2.0);
+    if reads {
+        out.prims.push(dressed(
+            text(cx, ly, g.ref_text.clone(), ss, &g.scale_ink, "middle"),
+            &g.rt,
+        ));
     }
     if let Some((v, size)) = pick {
         out.prims.push(text_w(
@@ -776,15 +833,34 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
 
 fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64, h: f64) {
     let ss = g.st.set.size;
-    let vs = g.vs_own.unwrap_or_else(|| (h * 0.2).clamp(12.0, 30.0));
+    let vs = g.vs_own.unwrap_or_else(|| {
+        if k.staged() {
+            (h * 0.28).clamp(12.0, 44.0)
+        } else {
+            (h * 0.2).clamp(12.0, 30.0)
+        }
+    });
     let vs = whole_size(g, vs, (w - 2.0 * PAD) * 0.6);
-    let hy = PAD + vs / 2.0 + 2.0;
+    let trend_h = if trend && h >= 120.0 {
+        (h * 0.22).min(36.0)
+    } else {
+        0.0
+    };
+    let avail = h - (PAD + vs + 10.0) - PAD - (ss + 8.0) - if trend_h > 0.0 { trend_h + 6.0 } else { 0.0 };
+    let bh = avail.clamp(0.0, 40.0);
+    // the bar and its texts in the middle of a visual higher than they are
+    let over = if trend_h > 0.0 || k.earlier {
+        0.0
+    } else {
+        ((avail - bh) / 2.0).max(0.0)
+    };
+    let hy = over + PAD + vs / 2.0 + 2.0;
     let s = whole_text(g, vs, (w - 2.0 * PAD) * 0.6);
     let room = w - 2.0 * PAD - est(&s, vs) - 12.0;
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
         out.prims.push(dressed(
-            text_w(PAD + 2.0, hy, s, vs, k.label, "start", 0.0, 700),
+            text_w(PAD + 2.0, hy, s, vs, &k.label, "start", 0.0, 700),
             &g.tl,
         ));
     }
@@ -793,14 +869,7 @@ fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f
         out.prims
             .push(text_w(w - PAD - 2.0, hy, v, k.name, &g.var_ink, "end", 0.0, 600));
     }
-    let trend_h = if trend && h >= 120.0 {
-        (h * 0.22).min(36.0)
-    } else {
-        0.0
-    };
-    let by0 = PAD + vs + 10.0;
-    let avail = h - by0 - PAD - (ss + 8.0) - if trend_h > 0.0 { trend_h + 6.0 } else { 0.0 };
-    let bh = avail.clamp(0.0, 40.0);
+    let by0 = over + PAD + vs + 10.0;
     let bx0 = PAD + 2.0;
     let bx1 = w - PAD - 2.0;
     let bw = bx1 - bx0;
@@ -823,7 +892,7 @@ fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f
             };
             out.prims.push(k.band(a, by0, x_of(*e1) - a, bh, fill, sq));
         }
-        let vh = bh * 0.42;
+        let vh = bh * if k.staged() { 0.6 } else { 0.42 };
         let vy = by0 + (bh - vh) / 2.0;
         let fv = g.frac(g.val);
         if fv > 0.0 {
@@ -896,9 +965,14 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         0.0
     };
     let area_of = |t: f64| h - 2.0 * PAD - if t > 0.0 { t + 6.0 } else { 0.0 };
-    let vs = g
-        .vs_own
-        .unwrap_or_else(|| (area_of(trend_h) * 0.42).min(w * 0.16).clamp(12.0, 48.0));
+    let vs = g.vs_own.unwrap_or_else(|| {
+        let area = area_of(trend_h);
+        if k.staged() {
+            (area * 0.55).min(w * 0.22).clamp(12.0, 72.0)
+        } else {
+            (area * 0.42).min(w * 0.16).clamp(12.0, 48.0)
+        }
+    });
     let vs = whole_size(g, vs, w - 2.0 * PAD);
     let mut show_var = !g.var_text.is_empty();
     let mut show_ref = !g.ref_text.is_empty();
@@ -926,7 +1000,7 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
         let ink = if g.lit && g.hv.is_none() {
-            mix(k.label, &k.surface, 0.6)
+            mix(&k.label, &k.surface, 0.6)
         } else {
             k.label.to_string()
         };
@@ -972,6 +1046,283 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     }
 }
 
+/// The usual range of a trend: its bounds (`None`: open on that side) and whether they were found
+/// from the earlier values, rather than given (`zoneLow`, `zoneHigh`).
+#[derive(Clone, Copy)]
+struct Zone {
+    lo: Option<f64>,
+    hi: Option<f64>,
+    found: bool,
+}
+
+impl Zone {
+    /// The average of the values before the latest, [`DEVIATIONS`] standard deviations on each side.
+    fn of(o: &Value, pts: &[Pt]) -> Option<Zone> {
+        let given = |k: &str| num_of(o.get(k));
+        match (given("zoneLow"), given("zoneHigh")) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                let (lo, hi) = (Some(a.min(b)), Some(a.max(b)));
+                return Some(Zone { lo, hi, found: false });
+            }
+            (lo, hi) => return Some(Zone { lo, hi, found: false }),
+        }
+        let earlier = pts.get(..pts.len().saturating_sub(1))?;
+        if earlier.len() < EARLIER {
+            return None;
+        }
+        let n = earlier.len() as f64;
+        let mut sum = 0.0;
+        for p in earlier {
+            sum += p.v;
+        }
+        let mean = sum / n;
+        let mut squares = 0.0;
+        for p in earlier {
+            squares += (p.v - mean) * (p.v - mean);
+        }
+        let reach = DEVIATIONS * (squares / n).sqrt();
+        Some(Zone {
+            lo: Some(mean - reach),
+            hi: Some(mean + reach),
+            found: true,
+        })
+    }
+
+    /// -1 under it, 1 over it, 0 in it.
+    fn side(&self, v: f64) -> i32 {
+        if self.lo.is_some_and(|lo| v < lo) {
+            -1
+        } else {
+            i32::from(self.hi.is_some_and(|hi| v > hi))
+        }
+    }
+}
+
+/// A usual range's bounds in words, each written by `write`.
+fn zone_text(lo: Option<f64>, hi: Option<f64>, lang: &str, write: impl Fn(f64) -> String) -> String {
+    match (lo, hi) {
+        (Some(a), Some(b)) => format!("{} – {}", write(a), write(b)),
+        (Some(a), None) => visual_words::fill(lang, "From {0}", &[&write(a)]),
+        (None, Some(b)) => visual_words::fill(lang, "Up to {0}", &[&write(b)]),
+        _ => String::new(),
+    }
+}
+
+/// The trend over its usual range: the value, a sentence saying where it stands and since when, the
+/// range as a band behind the line, and a ring on each point out of it.
+fn zone_style(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
+    let o = options_of(input);
+    let lang = lang_of(input);
+    let n = g.pts.len();
+    if n < 2 {
+        out.cuts.add(NO_TREND, 1);
+        kpi_style(out, k, g, input, false, w, h);
+        return;
+    }
+    let zone = Zone::of(o, &g.pts);
+    if zone.is_none() {
+        out.cuts.add(TOO_FEW, 1);
+    }
+    let side = |v: f64| zone.map_or(0, |z| z.side(v));
+    let inner = w - 2.0 * PAD - 4.0;
+    let left = PAD + 2.0;
+    let vs = whole_size(
+        g,
+        g.vs_own.unwrap_or_else(|| (h * 0.16).clamp(14.0, 30.0)),
+        inner * 0.6,
+    );
+    let s = whole_text(g, vs, inner * 0.6);
+    let mut y = PAD + vs + 4.0;
+    let wide = est(&s, vs);
+    let hy = PAD + vs / 2.0 + 2.0;
+    if !s.is_empty() {
+        out.hit(g.row as i64, g.value_hit());
+        out.prims.push(dressed(
+            text_w(left, hy, s, vs, &k.label, "start", 0.0, 700),
+            &g.tl,
+        ));
+    }
+    // where the value stands, and since which point (clear of large figures, wider than estimated)
+    let beside = if wide > 0.0 { vs * 0.4 + 6.0 } else { 0.0 };
+    let now = side(g.val);
+    let lower = opt_bool(o, "lowerIsBetter", false);
+    let ink_of = |side: i32| match side {
+        0 => &g.trend_ink,
+        s if (s < 0) == lower => &g.judged[0],
+        _ => &g.judged[1],
+    };
+    if zone.is_some() {
+        let before = g.pts.iter().rposition(|p| side(p.v) != now);
+        let since = g
+            .pts
+            .get(before.map_or(0, |i| i + 1))
+            .map_or("", |p| p.label.as_str());
+        let (long, short) = match now {
+            0 => ("", "In the usual range"),
+            -1 => ("Below the usual range since {0}", "Below the usual range"),
+            _ => ("Above the usual range since {0}", "Above the usual range"),
+        };
+        let mut said = vec![visual_words::word(lang, short).to_string()];
+        if !long.is_empty() && !since.is_empty() {
+            said.insert(0, visual_words::fill(lang, long, &[since]));
+        }
+        let ink = if now == 0 { &*k.text } else { ink_of(now) };
+        let fits = |room: f64| said.iter().find(|s| est(s, k.name) <= room).cloned();
+        if let Some(s) = fits(inner - wide - beside) {
+            out.prims.push(text_w(
+                left + wide + beside,
+                hy,
+                s,
+                k.name,
+                ink,
+                "start",
+                0.0,
+                600,
+            ));
+        } else if let Some(s) = fits(inner).filter(|_| h >= 96.0) {
+            out.prims.push(text_w(
+                left,
+                y + k.name / 2.0 + 2.0,
+                s,
+                k.name,
+                ink,
+                "start",
+                0.0,
+                600,
+            ));
+            y += k.name + 5.0;
+        }
+    }
+    // the range in numbers, and the difference from the target
+    let room = h - PAD - y;
+    if room >= 70.0 {
+        let mut used = 0.0;
+        let row = y + k.tick / 2.0 + 2.0;
+        if let Some(z) = zone {
+            let bounds = zone_text(z.lo, z.hi, lang, |v| fmt_value(v, &g.scale_f, lang));
+            let named = if z.found {
+                "Usual range, from the past: {0}"
+            } else {
+                "Usual range: {0}"
+            };
+            let named = visual_words::fill(lang, named, &[&bounds]);
+            if let Some(s) = [named, bounds].into_iter().find(|s| est(s, k.tick) <= inner) {
+                used = est(&s, k.tick) + 14.0;
+                out.prims.push(text(left, row, s, k.tick, &g.scale_ink, "start"));
+            }
+        }
+        if g.ref_kind == "target" {
+            let v = whole_variance(g, k.tick, inner - used);
+            if !v.is_empty() {
+                used = used.max(1.0);
+                out.prims
+                    .push(text_w(w - PAD - 2.0, row, v, k.tick, &g.var_ink, "end", 0.0, 600));
+            }
+        }
+        if used > 0.0 {
+            y += k.tick + 5.0;
+        }
+    }
+    let (x0, x1) = (PAD + 6.0, w - PAD - 6.0);
+    let y0 = y + 6.0;
+    let named = h - PAD - y0 >= 50.0;
+    let y1 = h - PAD - if named { k.tick + 8.0 } else { 4.0 };
+    if y1 - y0 < 12.0 || x1 - x0 < 20.0 {
+        return;
+    }
+    let (mut lo, mut hi) = (g.spark_lo.0, g.spark_hi.0);
+    let others = [zone.and_then(|z| z.lo), zone.and_then(|z| z.hi), g.target];
+    for v in others.into_iter().flatten() {
+        (lo, hi) = (lo.min(v), hi.max(v));
+    }
+    let air = if hi > lo { (hi - lo) * 0.08 } else { 1.0 };
+    (lo, hi) = (lo - air, hi + air);
+    let xs = |i: usize| x0 + (x1 - x0) * i as f64 / (n - 1) as f64;
+    let ys = |v: f64| y1 - (v - lo) / (hi - lo) * (y1 - y0);
+    if let Some(z) = zone {
+        let (a, b) = (z.hi.map_or(y0, ys), z.lo.map_or(y1, ys));
+        let edge = opt_color(o, "zoneColor", BAND_BASES[2]);
+        out.hit(
+            -1,
+            json!({"part": "zone", "lo": z.lo, "hi": z.hi, "found": z.found}),
+        );
+        let fill = mix(&edge, &k.surface, 0.82);
+        let band = rect(x0 - 6.0, a, x1 - x0 + 12.0, (b - a).max(1.0), &fill, 1.0);
+        out.prims.push(band.inked(Ink::Empty));
+        for v in [z.lo, z.hi].into_iter().flatten() {
+            out.prims.push(line(x0 - 6.0, ys(v), x1 + 6.0, ys(v), &edge, 1.0));
+        }
+    }
+    if let Some(t) = g.target {
+        out.hit(g.row as i64, json!({"part": "target", "value": t}));
+        styled_line(
+            &mut out.prims,
+            (x0 - 6.0, ys(t)),
+            (x1 + 6.0, ys(t)),
+            &g.target_fill,
+            g.target_w.min(2.0),
+            "dashed",
+        );
+    }
+    out.prims.push(Prim::Path {
+        points: g
+            .pts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (r2(xs(i)), r2(ys(p.v))))
+            .collect(),
+        stroke: g.trend_ink.clone(),
+        width: k.line_width(),
+        ink: Ink::Plain,
+    });
+    let away = g.pts.iter().filter(|p| side(p.v) != 0).count();
+    for (i, q) in g.pts.iter().enumerate() {
+        let (at, last) = (side(q.v), i == n - 1);
+        if !(last || n <= MAX_DOTS || (at != 0 && away <= MAX_DOTS)) {
+            continue;
+        }
+        out.hit(
+            q.row as i64,
+            json!({"part": "point", "value": q.v, "label": q.label}),
+        );
+        let faded = |p: Prim| {
+            if g.lit && part(q.v, hl_num(input, q.row)).is_none() {
+                dim(p)
+            } else {
+                p
+            }
+        };
+        let (x, y) = (xs(i), ys(q.v));
+        if at == 0 {
+            let r = if last { 4.0 } else { 2.5 };
+            out.prims.push(faded(k.dot(x, y, r, &g.trend_ink, 1.0)));
+            continue;
+        }
+        // out of the range: a ring, the latest with its middle
+        let mut ring = circle(x, y, if last { 6.0 } else { 4.0 }, &k.surface, 1.0);
+        if let Prim::Circle { deco, .. } = &mut ring {
+            deco.stroke.clone_from(ink_of(at));
+            deco.sw = 2.0;
+        }
+        out.prims.push(faded(ring.inked(Ink::Hollow)));
+        if last {
+            out.prims.push(faded(circle(x, y, 3.0, ink_of(at), 1.0)));
+        }
+    }
+    if named {
+        let ends = [(0, x0 - 4.0, "start"), (n - 1, x1 + 4.0, "end")];
+        for (i, x, anchor) in ends {
+            let label = g.pts.get(i).map_or("", |p| p.label.as_str());
+            let s = fit(label, k.tick, (x1 - x0) / 2.0 - 6.0);
+            if !s.is_empty() {
+                let y = y1 + 6.0 + k.tick / 2.0;
+                out.prims.push(text(x, y, s, k.tick, &g.scale_ink, anchor));
+            }
+        }
+    }
+}
+
 /// The size the value is written at: `size`, less when it takes more than `room` pixels and no
 /// size was set (a number cut short is another number).
 fn whole_size(g: &G, size: f64, room: f64) -> f64 {
@@ -1007,6 +1358,7 @@ fn draw_one(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
     match o.get("gaugeStyle").and_then(Value::as_str) {
         Some("bullet") => bullet_style(out, k, g, input, trend, w, h),
         Some("kpi") => kpi_style(out, k, g, input, trend, w, h),
+        Some("zone") => zone_style(out, k, g, input, w, h),
         _ => arc_style(out, k, g, input, trend, w, h),
     }
 }
@@ -1119,6 +1471,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         + match style {
             Some("kpi") => 40.0,
             Some("bullet") => 64.0,
+            Some("zone") => 90.0,
             _ => 56.0,
         };
     if !rows.iter().any(|r| num_of(r.get(1)).is_some()) {
@@ -1173,7 +1526,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 oy + 3.0 + k.name / 2.0,
                 s,
                 k.name,
-                k.label,
+                &k.label,
                 "middle",
                 0.0,
                 600,
@@ -1187,6 +1540,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         let mut one = Out::default();
         draw_one(&mut one, &k, g, input, cw, ch - band);
+        // what the option lacks is said once
+        if j == 0 {
+            for need in [NO_TREND, TOO_FEW] {
+                out.cuts.add(need, usize::from(one.cuts.has(need)));
+            }
+        }
         let base = out.prims.len();
         out.kept.extend(one.kept.iter().map(|x| Kept {
             from: x.from + base,
@@ -1212,7 +1571,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
 /// What each hit selects and shows, as `gauge_visual.ts` `point` does: the value, its target
 /// and a sparkline point their row (the latest for the value).
 pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
-    let lang = visual_words::lang_of(&ctx.ui_lang);
+    let lang = visual_words::lang_of(&ctx.own_lang);
     let vc = role_col(ds, "value");
     let field_f = |c: Option<usize>| {
         c.and_then(|c| ds.cols.get(c))
@@ -1273,8 +1632,10 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
                 }
                 if let Some(rf) = num(h, "ref") {
                     let diff = v - rf;
-                    let mut s = signed(diff, write(diff, field_f(vc)));
-                    if rf != 0.0 {
+                    let points = points_text(diff, &field_f(vc), lang);
+                    let relative = rf != 0.0 && points.is_none();
+                    let mut s = points.unwrap_or_else(|| signed(diff, write(diff, field_f(vc))));
+                    if relative {
                         s.push_str(&format!(" ({})", pct_text(diff / rf.abs(), lang)));
                     }
                     let name = if h.get("refKind").and_then(Value::as_str) == Some("previous") {
@@ -1293,6 +1654,15 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
                     tip.extend(tip_line(ds, role_col(ds, "multiples"), r, ctx));
                 }
                 tip.push((word(ctx, "Target"), target(num(h, "value").unwrap_or(f64::NAN))));
+            }
+            Some("zone") => {
+                let f = field_f(vc);
+                let bounds = zone_text(num(h, "lo"), num(h, "hi"), lang, |x| write(x, f.clone()));
+                tip.push((word(ctx, "Usual range"), bounds));
+                if h.get("found") == Some(&Value::Bool(true)) {
+                    let rule = "Average of the earlier values, two standard deviations on each side";
+                    tip.push((word(ctx, "How it is found"), word(ctx, rule)));
+                }
             }
             Some("point") => {
                 if let Some(r) = row {
@@ -1314,6 +1684,7 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
             faded: false,
             send: None,
             stop: None,
+            event: None,
         });
     }
     list
@@ -1450,9 +1821,41 @@ mod tests {
                 texts_fit(&out, w, h, &at);
                 let boxes = text_boxes(&out);
                 assert!(
-                    boxes.iter().any(|b| b.4.starts_with("-0.5%")),
+                    boxes.iter().any(|b| b.4.starts_with("-0.5 pts")),
                     "{at}: no variance in {boxes:?}"
                 );
+            }
+        }
+    }
+
+    /// The usual range holds at every size, over a few points and a thousand, with blanks, negative
+    /// values and long names: its texts are inside, clear of one another, and its value is there.
+    #[test]
+    fn the_usual_range_holds_at_every_size() {
+        let long = "The closing of the second quarter of the year";
+        for n in [2, 7, 40, 1000] {
+            for name in ["Q2", long] {
+                let v = |i: i32| match i % 6 {
+                    3 if i + 1 < n => Value::Null,
+                    k => json!((k * 37 - 60) * if i + 1 == n { 5 } else { 1 }),
+                };
+                let rows: Vec<Value> = (0..n).map(|i| json!([format!("{name} {i}"), v(i), 40])).collect();
+                let input = json!({"rows": rows, "options": {"gaugeStyle": "zone"}});
+                for w in [120.0, 200.0, 300.0, 640.0] {
+                    for h in [80.0, 100.0, 140.0, 200.0, 360.0] {
+                        let out = layout(&input, w, h);
+                        let at = format!("{w}x{h}, {n} {name}");
+                        for (i, a) in text_boxes(&out).iter().enumerate() {
+                            assert!(a.0 >= 0.0 && a.1 >= 0.0 && a.2 <= w && a.3 <= h, "{at}: {a:?}");
+                            for b in text_boxes(&out).iter().skip(i + 1) {
+                                assert!(!overlap(a, (b.0, b.1, b.2, b.3)), "{at}: {a:?} over {b:?}");
+                            }
+                        }
+                        let part = |p: &str| out.hits.iter().filter(|h| h["part"] == p).count();
+                        assert_eq!(part("value"), 1, "{at}");
+                        assert!(part("point") <= MAX_DOTS + 1, "{at}");
+                    }
+                }
             }
         }
     }

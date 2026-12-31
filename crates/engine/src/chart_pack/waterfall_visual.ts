@@ -9,10 +9,10 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, ownFormatsOf, lineOptions, lineStyleItems, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
-import { Hit, Out, optNum } from "./kit";
-import { Look, minimal, mix } from "./runtime/style";
+import { Hit, Out, optNum, linkInk } from "./kit";
+import { Look, bold, color as colorOf, minimal, mix, seen, targetWidth } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
-import { MAX_MEASURES, fmtNum, layoutWaterfall, pctText, signed } from "./waterfall";
+import { DECREASE, INCREASE, MAX_MEASURES, fmtNum, layoutWaterfall, pctText, signed } from "./waterfall";
 import { objectValue, rowFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Slice, card, color, colorMeasure, colorRule, group, number, toggle } from "./runtime/formatting";
@@ -29,8 +29,10 @@ const SUBTOTAL = "Subtotal";
 const TARGET = "Target";
 const VARIANCE = "Variance";
 const ORIENTATIONS = [
+    { value: "auto", name: "Automatic" },
     { value: "vertical", name: "Vertical" },
     { value: "horizontal", name: "Horizontal" },
+    { value: "statement", name: "Income statement" },
 ];
 const COLOR_BY = [
     { value: "sign", name: "By sign" },
@@ -172,6 +174,10 @@ export class Visual extends PackVisual implements IVisual {
                 subtotalFill: objectValue(dv, "colors", "subtotal", ""),
                 connectorColor: objectValue(dv, "waterfall", "connectorColor", ""),
                 barWidth: objectValue(dv, "waterfall", "barWidth", NaN),
+                legendPosition: objectValue(dv, "legend", "position", "Top"),
+                legendAlign: objectValue(dv, "legend", "align", ""),
+                legendTitleShow: objectValue(dv, "legend", "showTitle", false),
+                legendTitle: objectValue(dv, "legend", "titleText", ""),
             }),
         };
         // another visual's selection highlighting this one: each row's highlighted parts of the measures
@@ -252,11 +258,14 @@ export class Visual extends PackVisual implements IVisual {
             // the axis titles: hidden until their Title switch is on
             xTitle: this.shownText(text, "xTitle", k.tick, k.text, false, false),
             yTitle: this.shownText(text, "yTitle", k.tick, k.text, false, false),
+            legend: this.shownText(text, "legend", k.name, k.label, o.orientation !== "statement", false),
         };
     }
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
+        const k = this.look();
+        const total = objectValue(dv, "colors", "total", colorOf(k, bold(k) ? 2 : 0));
         const L = (text: string) => word(this.locale, text);
         const items = (l: { value: string; name: string }[]) => l.map((c) => ({ value: c.value, displayName: L(c.name) }));
         const waterfall = card("waterfall", L("Waterfall"), [
@@ -266,17 +275,17 @@ export class Visual extends PackVisual implements IVisual {
                 number("waterfall", "subtotalEvery", L("Subtotal every N steps (0: none)"), objectValue(dv, "waterfall", "subtotalEvery", 0), 0, 100),
                 toggle("waterfall", "connectors", L("Connectors"), objectValue(dv, "waterfall", "connectors", true)),
                 toggle("waterfall", "breakdown", L("Break each measure down by category"), objectValue(dv, "waterfall", "breakdown", false)),
-                color("waterfall", "connectorColor", L("Connector color"), objectValue(dv, "waterfall", "connectorColor", this.look().axis)),
+                color("waterfall", "connectorColor", L("Connector color"), objectValue(dv, "waterfall", "connectorColor", linkInk(this.look()))),
                 number("waterfall", "barWidth", L("Bar width (% of the slot)"), objectValue(dv, "waterfall", "barWidth", minimal(this.look()) ? 60 : 68), 10, 100),
             ]),
         ]);
         const colors = card("colors", L("Colors"), [
             group("colors_group", L("Colors"), [
                 dropdown("colors", "colorBy", L("Color by"), choice(dv, "colors", "colorBy", COLOR_BY), items(COLOR_BY)),
-                colorRule("colors", "increase", L("Increase"), objectValue(dv, "colors", "increase", "#1F9D55")),
-                colorRule("colors", "decrease", L("Decrease"), objectValue(dv, "colors", "decrease", "#D64545")),
-                colorMeasure("colors", "total", L("Total"), objectValue(dv, "colors", "total", this.look().palette[0] || "#4A5BE8")),
-                colorMeasure("colors", "subtotal", L("Subtotal"), objectValue(dv, "colors", "subtotal", mix(objectValue(dv, "colors", "total", this.look().palette[0] || "#4A5BE8"), "#FFFFFF", 0.35))),
+                colorRule("colors", "increase", L("Increase"), objectValue(dv, "colors", "increase", bold(k) ? colorOf(k, 0) : seen(k, INCREASE))),
+                colorRule("colors", "decrease", L("Decrease"), objectValue(dv, "colors", "decrease", bold(k) ? colorOf(k, 1) : seen(k, DECREASE))),
+                colorMeasure("colors", "total", L("Total"), total),
+                colorMeasure("colors", "subtotal", L("Subtotal"), objectValue(dv, "colors", "subtotal", mix(total, "#FFFFFF", 0.35))),
                 number("colors", "ruleValue", L("Rule threshold"), objectValue(dv, "colors", "ruleValue", 0)),
                 color("colors", "ruleAbove", L("At or above the threshold"), objectValue(dv, "colors", "ruleAbove", "#1C8FCC")),
                 color("colors", "ruleBelow", L("Below the threshold"), objectValue(dv, "colors", "ruleBelow", "#BF8700")),
@@ -294,7 +303,7 @@ export class Visual extends PackVisual implements IVisual {
         const target = card("target", L("Target"), [
             group("target_group", L("Target"), [
                 color("target", "fill", L("Target color"), objectValue(dv, "target", "fill", this.look().label)),
-                number("target", "width", L("Target width"), objectValue(dv, "target", "width", minimal(this.look()) ? 2 : 3), 1, 10),
+                number("target", "width", L("Target width"), objectValue(dv, "target", "width", targetWidth(k)), 1, 10),
                 dropdown("target", "style", L("Target style"), choice(dv, "target", "style", lineStyleItems(this.locale)), lineStyleItems(this.locale)),
                 color("target", "varianceColor", L("Variance text color"), objectValue(dv, "target", "varianceColor", this.look().label)),
             ]),
@@ -303,7 +312,8 @@ export class Visual extends PackVisual implements IVisual {
             group("valueAxis_range", L("Range|axis"), this.rangeRows("valueAxis")),
             group("valueAxis_grid", L("Gridlines"), this.gridRows()),
         ]);
-        return this.pane([waterfall, colors, labels, target, valueAxis], [this.plotAreaCard(), this.outlineCard()]) as any;
+        const legend = card("legend", L("Legend"), [group("legend_group", L("Legend"), [...this.legendRows()])]);
+        return this.pane([waterfall, colors, labels, target, valueAxis, legend], [this.plotAreaCard(), this.outlineCard()]) as any;
     }
 }
 

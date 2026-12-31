@@ -22,7 +22,7 @@ pub(crate) const DEF: Def = Def {
     guid: GUID,
     name: "bicraftMatrix",
     display_name: "BIcraft Matrix",
-    version: "1.0.6.0",
+    version: "2.1.0.0",
     description: "Row and column members with their values where they meet, expanded and collapsed, with subtotals and headers that stay in place, read from left to right or from right to left (BIcraft, docs/formats/table-pack.md)",
     roles: &[
         Role {
@@ -104,8 +104,32 @@ pub(crate) const DEF: Def = Def {
             name: "widths",
             display: "Column widths",
             props: &[
+                switch("fill", "Fill the width", "fillWidth"),
                 numeric("rowHead", "Row headers (0: automatic)", "rowHeadWidth"),
                 numeric("column", "Value columns (0: automatic)", "columnWidth"),
+            ],
+        },
+        Object {
+            name: "bars",
+            display: "Bars in the cells",
+            props: &[
+                switch("show", "Show", "barsShow"),
+                Prop {
+                    name: "value",
+                    display: "Value (its name)",
+                    kind: PropKind::Text,
+                    key: "barsValue",
+                },
+                fill("color", "Color", "barsColor"),
+                fill("negative", "Color under zero", "barsNegative"),
+            ],
+        },
+        Object {
+            name: "rowLine",
+            display: "Line for each row",
+            props: &[
+                switch("show", "In place of the dates in Columns", "lineShow"),
+                fill("color", "Color", "lineColor"),
             ],
         },
         Object {

@@ -14,6 +14,26 @@ another one is opened. Logs go to stderr; stdout carries only the protocol. For 
 }
 ```
 
+### Cancelling, ping and progress
+
+The messages are read while a call runs (2026-12-29); the calls run one at a time, in the order they came.
+
+- `notifications/cancelled {requestId}` stops the call that runs, or takes one that waits out of the line: it is never answered, as the
+  protocol asks. A question (`evaluate_dax_query`, a visual's rows, a page), a refresh, a save, a render and an export stop within a second or
+  two ([G1103](gaps-open.md#g1103-what-a-cancellation-does-not-stop-2026-12-29)), and leave the files, the model, its rows and the undo steps as they were. One whose file is in its place already is done.
+  A batch stops too, and is rolled back when it is atomic.
+  An id that is not known, has ended, or was cancelled already changes nothing; `1` and `"1"` are two ids.
+- `ping` is answered at once.
+- A call with a `_meta.progressToken` (a text or a whole number) gets `notifications/progress` each second while it runs: `progress` is the
+  seconds it has run, `message` says so and what is being done: the table that loads or is written, the file being put together, the pages drawn. No `total` is given: it is not known.
+- **The end of the input** means that the client left. What it had sent is still run, but one second later the questions, whose answer nobody
+  reads, stop; what may write (an edit, a refresh, a save) is finished, so that a script that writes its messages and closes its end
+  loses no file. A script that asks a long question keeps its end open until the answer.
+- Messages that wait take 64 MiB at most; past that the input is read as the calls end.
+
+Over HTTP, closing the response stream cancels its call, and a stream whose request has a `progressToken` tells the progress the same way
+([web-deployment.md](web-deployment.md)).
+
 Use the full path to the binary if `bicraft-cli` is not on `PATH`
 (`target/release/bicraft-cli` after `cargo build --release -p bicraft-cli`). `bicraft-cli setup`
 writes this entry for you.
@@ -198,7 +218,7 @@ Other editing commands, through `run_command` or `batch`:
 
 | Command | Params |
 |---|---|
-| `table.import` | `{name, csv? (file path or text), m? (a Power Query query), dax? (a DAX table expression: literals, or `SUMMARIZECOLUMNS`, `ADDCOLUMNS`, `FILTER`… over the model's data), culture?, delimiter?, types?: {column: type}, replace?, hidden?, description?, data_root?, allow_connectors?}`: a table with data (CSV is stored as an M `#table` literal partition, `m` is kept as written, `dax` makes a calculated table); `replace` gives an existing table new data. On a PBIX, `file.save` writes the data into the `DataModel`. See *Power Query sources* below |
+| `table.import` | `{name, csv? (file path or text), m? (a Power Query query), dax? (a DAX table expression: literals, or `SUMMARIZECOLUMNS`, `ADDCOLUMNS`, `FILTER`… over the model's data), culture?, delimiter?, types?: {column: type}, replace?, hidden?, description?, data_root?, allow_connectors?, load?}`: a table with data (CSV is stored as an M `#table` literal partition, `m` is kept as written, `dax` makes a calculated table); `replace` gives an existing table new data. On a PBIX, `file.save` writes the data into the `DataModel`. With `allow_connectors`, `load: true` reads the rows too and holds them in memory (*Rows held in memory* below); without it only the columns are read. See *Power Query sources* below |
 | `table.set_data` | `{name, csv?\|m?\|dax?, culture?, delimiter?, types?, data_root?}`: new data for an existing table (its relationships are rebuilt on a PBIX save) |
 | `table.remove` | `{name, force?}`: also removes the table's relationships and row filters; refused while other DAX uses the table (see *Editing rules*) |
 | `table.rename` | `{name, new_name, update_dax?}`: relationships, roles and every DAX reference follow |
@@ -268,14 +288,14 @@ Other editing commands, through `run_command` or `batch`:
 | `report.render` | `{page?, out?, scale?, format?: "png", font_dirs?, system_fonts?, badges?, ui_language?, culture?, format_culture?, as_of?, text_dump?, lcd_text?, high_contrast?, fail_on_empty?, key_influencers?, scroll?}`: read-only; pages to PNG without Power BI Desktop (every page without `page`; `out` a `.png` for one page, a folder or `name.png` → `name-<n>.png` for several; without `out` the PNGs come back as base64, which the MCP tools turn into image blocks). Fonts: the system's (Segoe UI…), `font_dirs`, `BICRAFT_FONT_DIRS`, then the bundled Selawik. `ui_language` (e.g. `fr-FR`) sets the language of the generated text for this call only (see `view.set_language`); `format_culture` the culture of numbers and dates (default the model's); `culture` only the model translation whose captions name fields (a culture without translations, or the model's own, draws the stored names and adds `warnings`; only a malformed name is refused); `as_of` the date `TODAY()`/`NOW()` return. `text_dump: true` also lists every drawn text run (string, font, px size, weight, colour, box in report pixels, `clipped: true` when the edge of the box it is drawn in cuts it; with `out`, a `.json` beside each PNG) for the render oracle's text check. `lcd_text: true` draws upright text with subpixel (ClearType-like) antialiasing, as the app draws its pages on screens under 175 % (default grayscale; [render.md](render.md) "Subpixel text"). `high_contrast: true` draws the pages with the app's high-contrast palette (View › High-contrast colours: black page, white text, bright series colours; [render.md](render.md) "High contrast"); the file does not change. Result: `pages[]` with `visuals[]` = `{name, type, status, note, data, rows?, value_cells?, blank_cells?}` (`status` = what was drawn; `data` = what the evaluated dataset holds: `ok`, `no_rows`, `blank_values`, `partial_blank`, `not_bound`, `not_evaluated`; counts only with a dataset) and `visuals_without_data` (visuals whose `data` is `no_rows`, `blank_values` or `not_evaluated`); before them, `visuals_not_shown` (how many visuals say why they show no value) and `visuals_filters_ignored` (how many show their figures without a filter that could not be read), when there are some, `warnings` naming them; `fail_on_empty: true` returns an error naming them instead (see [render.md](render.md) "Data states"). `key_influencers: "estimate"` draws key influencers visuals from BIcraft's own estimate, badged, instead of the placeholder ([key-influencers.md](key-influencers.md)). Each visual is drawn as on screen: from `scroll` (`{visual name: first item shown}`, the app's positions; default the first item), its rows past the snapshot's read as `visual.rows` reads them, so a chart over a continuous axis draws its whole range reduced ([render.md](render.md#exports-drawn-as-on-screen-2026-12-21-35)). Also `bicraft-cli render FILE [--page P] [--out F] [--lang TAG] [--culture NAME] [--format-culture NAME] [--as-of DATE] [--text-json] [--lcd-text] [--high-contrast] [--fail-on-empty] [--key-influencers estimate]` (exit 1 when a visual has no data, after writing). See [render.md](render.md) |
 | `report.export_pdf` | `{out?, pages?: "all"\|"current"\|"2-4"\|name\|index\|[…], hidden?, title?, scale?, font_dirs?, system_fonts?, ui_language?, format_culture?, as_of?, pdf_ua?, pdf_a?, data_tables?, high_contrast?, scroll?}`: report pages to one PDF file, as Desktop's Export to PDF: one PDF page per report page at its size (0.75 pt per report pixel), drawn as `report.render` draws it, shapes as vector paths, text as real text with embedded font subsets and a ToUnicode map (selectable, searchable), a bookmark per page and a tagged structure (a section per page and visual in reading order, paragraphs, a figure with the visual's alt text or a chart's title, table visuals as tables of header and data cells); `pdf_ua` (default true) identifies the file as PDF/UA-1 in its XMP metadata, `pdf_a` (default false) as PDF/A-2b with an sRGB output intent; `data_tables` (default true) gives a chart's first 100 rows as a table for screen readers, nothing drawn, never when the report does not allow exporting data; a CFF face (`.otf`) is embedded whole; a face whose licence (`fsType`) forbids embedding is drawn as outlines with invisible searchable text. Every page not hidden by default; `hidden: true` adds hidden ones to `"all"` and ranges; pages named one by one are exported even when hidden. `out` is a workspace path in server mode; without it nothing is written and the answer carries the file (`name`, `media_type`, `data` in base64, at most 64 MB). Result: `{path, bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals, raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: "2b"\|null}, skipped_hidden, warnings?}`, after `visuals_not_shown?` and `visuals_filters_ignored?` as `report.render`. Writes a file only: no revision, no undo step. Also `bicraft-cli export-pdf FILE [--out F.pdf] [--pages P] [--hidden]`, and the viewer page's Export to PDF ([view-snapshot.md](view-snapshot.md) "Exports"). A matrix is tagged as a table with spanning column headers and row headers per level. See [render.md](render.md) "PDF" `high_contrast: true` draws the pages with the high-contrast palette, as `report.render {high_contrast}` (black page, white text, bright series colours; the file does not change; `bicraft-cli export-pdf --high-contrast`). |
 | `report.print` | `{pages?, hidden?, title?, out?, dry_run?, ui_language?, scroll?}`: the pages as `report.export_pdf` writes them, to `out` (default `bicraft-print/<title>.pdf` in the temporary folder; required in server mode), then handed to the OS's default application for `.pdf` files to print (`explorer.exe`, `open` or `xdg-open`, no shell); nothing is opened in server mode or with `dry_run: true`. Result: `report.export_pdf`'s and `{opened}`. See [render.md](render.md) "Print" |
-| `visual.export_data` | `{visual, page?, out?, format?: "csv"\|"xlsx", kind?: "summarized"\|"underlying"\|"current_layout", format_culture?}`: a visual's data to a file (without `out`, in the answer, as `report.export_pdf`), as its More options › Export data. Summarized (default): the visual's fields in their order, aggregated as the visual aggregates them, of a hierarchy the levels the visual shows, under its filters, slicers and cross-filters. Underlying: aggregated columns grouped instead, then flattened as Microsoft Learn describes the underlying export (BIcraft's reading): the other visible columns of each table that holds an aggregated column or a measure of the visual, and the visible measures of each table that holds one of its measures, a row per distinct combination, measures on each row; only when the report allows it. Current layout (XLSX only): the summarized data in the visual's shape, a matrix with column fields as a cross table (a header row per column field, each label merged over its values, then the row fields' and values' names, a row per row key), other visuals as the summarized table; at most 150,000 cells of values, no subtotals. At most 30,000 rows to CSV and 150,000 to XLSX (Power BI's limits; past them the first rows, `truncated: true` and a warning). A visual of columns only (no measure or aggregation, no measure filter, visual calculation or "Show value as") is read for its first rows in its order while the rows stream by, without grouping the others, at any table size; `total_rows` is then null past 2,000,000 distinct rows, which are not counted further. With measures too, the first rows are found without computing the others where the order allows it, at any table size. The export stops at its time budget (120 s) and writes the rows made, `truncated: true` and a warning. CSV, as Power BI Desktop 2.160 writes it ([formats/export-data.md](formats/export-data.md)): UTF-8 with a BOM, CRLF, RFC 4180 quoting, a `'` before text starting with `=`, `+`, `-`, `@`, `true`/`false`, dates and date-times as `yyyy-mm-dd hh:mm:ss` whatever their format string, a number with a format string formatted by it without group separators in `format_culture` (default the model's culture; Desktop uses its display culture), one without as its exact text with a `.`. XLSX: one sheet `Data`, numbers as numbers and dates as dates, shown by their format strings (as text where a cell would change them: [formats/export-data.md](formats/export-data.md#xlsx-read-by-other-programs-2026-12-24)), and a first row `Applied filters: …` naming the filters, slicers and selection that apply to the visual, in BIcraft's words (none when nothing applies; CSV files have no such row). Refused when the report's `exportDataMode` forbids it. Result: `{path, bytes, format, kind, page, visual, columns, rows, total_rows, limit, truncated, export_data_mode, applied_filters, warnings?}`. The viewer page of `bicraft-cli view` runs it from a visual's More options (⋯) ([view-snapshot.md](view-snapshot.md) "Exports") |
+| `visual.export_data` | `{visual, page?, out?, format?: "csv"\|"xlsx", kind?: "summarized"\|"underlying"\|"current_layout", format_culture?}`: a visual's data to a file (without `out`, in the answer, as `report.export_pdf`), as its More options › Export data. Summarized (default): the visual's fields in their order, aggregated as the visual aggregates them, of a hierarchy the levels the visual shows, under its filters, slicers and cross-filters. Underlying: aggregated columns grouped instead, then flattened as Microsoft Learn describes the underlying export (BIcraft's reading): the other visible columns of each table that holds an aggregated column or a measure of the visual, and the visible measures of each table that holds one of its measures, a row per distinct combination, measures on each row; only when the report allows it. Current layout (XLSX only): the summarized data in the visual's shape, a matrix with column fields as a cross table (a header row per column field, each label merged over its values, then the row fields' and values' names, a row per row key), other visuals as the summarized table; at most 150,000 cells of values, no subtotals. At most 30,000 rows to CSV and 150,000 to XLSX (Power BI's limits; past them the first rows, `truncated: true` and a warning). A visual of columns only (no measure or aggregation, no measure filter, visual calculation or "Show value as") is read for its first rows in its order while the rows stream by, without grouping the others, at any table size; `total_rows` is then null past 2,000,000 distinct rows, which are not counted further. With measures too, the first rows are found without computing the others where the order allows it, at any table size; the others are counted, and `total_rows` is null where that takes too much work. The export stops at its time budget (120 s) and writes the rows made, `truncated: true` and a warning. CSV, as Power BI Desktop 2.160 writes it ([formats/export-data.md](formats/export-data.md)): UTF-8 with a BOM, CRLF, RFC 4180 quoting, a `'` before text starting with `=`, `+`, `-`, `@`, `true`/`false`, dates and date-times as `yyyy-mm-dd hh:mm:ss` whatever their format string, a number with a format string formatted by it without group separators in `format_culture` (default the model's culture; Desktop uses its display culture), one without as its exact text with a `.`. XLSX: one sheet `Data`, numbers as numbers and dates as dates, shown by their format strings (as text where a cell would change them: [formats/export-data.md](formats/export-data.md#xlsx-read-by-other-programs-2026-12-24)), and a first row `Applied filters: …` naming the filters, slicers and selection that apply to the visual, in BIcraft's words (none when nothing applies; CSV files have no such row). Refused when the report's `exportDataMode` forbids it. Result: `{path, bytes, format, kind, page, visual, columns, rows, total_rows, limit, truncated, export_data_mode, applied_filters, warnings?}`. The viewer page of `bicraft-cli view` runs it from a visual's More options (⋯) ([view-snapshot.md](view-snapshot.md) "Exports") |
 | `report.custom_visuals` | `{}`: read-only; embedded custom visuals (`CustomVisuals/<guid>/` files with their `report.json` package: name, version, API version, data roles, files, issues), with `roles` (`{name, kind, max, drill, display_name, description?}`, named in the window's language) and `role_conditions` as the package's capabilities declare them, AppSource (`publicCustomVisuals`) and organization visuals, each with the visuals that use it; `bicraft`: BIcraft's own visuals (name, guid, version, `embedded`, `embedded_version`, `current`, roles, `used_by`), which `visual.add` and `visual.set_type` take by name and embed on first use, and whose unused packages a save drops (docs/community-visuals.md "Built in by default") |
 | `visual.import_custom` | `{path \| data}`: imports a `.pbiviz` (at most 32 MB, read as hostile input: capped sizes and entries, ZIP-bomb guard, plain names only) into `CustomVisuals/<guid>/` with its `CustomVisual` resource package; the same guid replaces it; PBIR reports only. Its JavaScript is never run: the visual is drawn as a placeholder with its icon and name (docs/formats/pbiviz.md) |
 | `visual.remove_custom` | `{name, force?}`: removes a custom visual's package, files and AppSource reference; refused while visuals use it unless `force` (they stay as placeholders) |
 | `visual.scaffold` | `{folder, name, display_name?, guid?, description?, author?, data_roles?, format_options?, overwrite?, template?}`: writes a custom visual project (`template: spec`: the BIcraft Spec visual's own sources, docs/formats/spec-visual.md) (`pbiviz.json`, `capabilities.json` with the roles `name:Grouping\|Measure\|GroupingOrMeasure` and format options `object.property:bool\|color\|numeric\|text` chosen, `src/visual.ts`, `style/visual.css`, an icon); no session change (docs/formats/pbiviz.md "Visual projects") |
 | `visual.build` | `{folder, out?, minify?, source_map?}`: compiles the project's TypeScript and bundles it into one script with swc, no Node (`dist/visual.js`), after the project's own scripts `pbiviz.json` `externalJS` names; npm packages, web addresses, import cycles, LESS and `.tsx` are refused with their file and line; types are not checked. `minify`: shorter local names, no comments (licences stay) or spaces; `source_map`: the script ends with its source map, sources included |
 | `visual.pack` | `{folder, out?, minify?, source_map?}`: builds the project and writes `dist/<guid>.<version>.pbiviz`, which `visual.import_custom` reads (`bicraft-cli visual new\|build\|pack` on the command line; `--minify`, `--source-map`); it carries the texts of the `.resjson` files and of those `pbiviz.json` `stringResources` names ([formats/pbiviz.md](formats/pbiviz.md) "Visual projects") |
-| `visual.export_bicraft_visual` | `{name, out}`: writes the `.pbiviz` of one of BIcraft's seventeen visuals (`name`: its name or guid, a list, or `all`; `out`: the `.pbiviz` file for one visual, else a folder of `<guid>.<version>.pbiviz` files), the package BIcraft embeds, for Desktop's Import a visual from a file and for organizational visuals; needs no open file and leaves the session as it is (`bicraft-cli visual export NAME... \| --all [--out F\|DIR]`) |
+| `visual.export_bicraft_visual` | `{name, out}`: writes the `.pbiviz` of one of BIcraft's nineteen visuals (`name`: its name or guid, a list, or `all`; `out`: the `.pbiviz` file for one visual, else a folder of `<guid>.<version>.pbiviz` files), the package BIcraft embeds, for Desktop's Import a visual from a file and for organizational visuals; needs no open file and leaves the session as it is (`bicraft-cli visual export NAME... \| --all [--out F\|DIR]`) |
 | `visual.set_spec` | `{page, visual, spec}`: draws the visual from a declarative chart spec (an object or its JSON text, at most 32 KB): marks `bar`, `line`, `point`, `area`, `text`, `rule`, `rect` whose `x`, `y`, `x2`, `y2`, `color`, `size` and `label` read `category` and `value` / `value.N` (the visual's measures in order), band, linear and time scales, axes, gridlines, palette, legend; every error names its place. Embeds the BIcraft Spec custom visual (built from BIcraft's TypeScript by its own bundler) when missing or older, turns the visual into one (its first column to `category`, the second to `facet`, the small multiples, measures to `values`) and stores the spec in its `spec.json` property: Power BI draws it with the visual's script, `report.render`, PDF export and the app with the same layout (docs/formats/spec-visual.md) |
 | `visual.spec_template` | `{kind?}`: read-only; a starting spec (`bar`, `line`, `area`, `point`, `scatter`, `combo`, `text`, `rule`) with the roles and fields a spec reads |
 | `visual.set_bicraft_visual` | `{page, visual, kind, options?}`: turns the visual into one of BIcraft's own chart visuals, `histogram` (roles `values`, `frequency`), `bullet` (`category`, `value`, `target`, `bands` up to 4, `maximum`, `tooltips`), `box_plot` (`category`, `sample`, `value`: quartiles, whiskers at 1.5 IQR, outliers) or `dumbbell` (`category`, `start`, `end`, `tooltips`; `style.slope` draws a slope chart); embeds its package (built from BIcraft's TypeScript by its own bundler) when missing or older, moves columns to its grouping roles and measures to its measure roles (`dropped`: the rest) and sets its checked format options (`{bins: {count: 20}}`, null removes one). Power BI draws it with the visual's script, `report.render`, PDF export and the app with the same layout (docs/formats/bicraft-visuals.md) |
@@ -300,6 +320,7 @@ Other editing commands, through `run_command` or `batch`:
 | `visual.props` | `{page, visual, layout?: "desktop"\|"mobile"}`: read-only; the visual's `props` (title, sort, filters, format, series, conditional), as the phone layout draws them with `"mobile"` |
 | `visual.copy_format` | `{page, from, to: name \| [names], to_page?}`: the format painter, in one undo step: each target gets the source's formatting objects its type has, but the title and subtitle text, data label display units and decimals, axis start and end, the legend's title text, its fields, filters, size, position, alt text and action; colours and labels set for one field's values only when the target binds that field ([formats/format-painter.md](formats/format-painter.md)). Returns `{page, from, changed, changes: [{visual, objects}]}` |
 | `visual.series` | `{page, visual, target, color?, labels?, line?, objects?, clear?}` or `{page, visual, series?, colors?}`: per-series / per-category formatting (see "Series and conditional formatting") |
+| `visual.heat_grid` | `{page, rows, columns, measure, x?, y?, width?, height?, title?, scale?: auto\|one\|two, low?, middle?, high?, middle_value?, figures?: auto\|shown\|hidden, totals?: false, order?: auto\|keep, week_start?: auto\|monday\|sunday\|saturday}`, or `{page, visual, …}` on a visual of two columns and one value: a matrix coloured by its values (see "A heat grid") |
 | `visual.conditional` | `{page, visual, target?, series?, occurrence?, apply_to?, rule}` (`rule: null` removes) or `{page, visual, conditional: [...]}` |
 | `visual.set_data_format` | `{page, visual, role, field? \| index?, type?: auto\|general\|whole\|decimal\|percentage\|currency\|scientific\|date\|custom, format?, decimals?, thousands?, currency_symbol?, date_format?}`: Format pane › General › Data format, a format string for this visual only, written as the projection's `format` (the model is not changed; `auto` or `format: null` removes it); the preview's data column takes it as `format_string` ([formats/sparklines.md](formats/sparklines.md)) |
 | `visual.add_sparkline` | `{page, visual, y, summarization?, x, chart_type?: line\|column, color?, width?, markers?: [highest, lowest, first, last, negative, isolated, all], marker_color?, marker_shape?, marker_size?, apply_calculation_group_to?: point\|sparkline}`: a sparkline in a table or matrix (at most 5), a `SparklineData` projection in Values and an `objects.sparklines` entry selected by its queryRef; the preview gives each row `{"sparkline": [[x, y], …]}` (at most 52 points) ([formats/sparklines.md](formats/sparklines.md)) |
@@ -322,6 +343,12 @@ Other editing commands, through `run_command` or `batch`:
 | `visual.expand` | `{page, visual, role?, path? \| level? \| all? \| step?, collapse?}`: expands or collapses an authored matrix (Selection, Entire level, All, or the header steps `expand_all`, `next`, `up`) and writes its `active` flags and `expansionStates` as Desktop saves them; undoable |
 | `visual.order` | `{page, visuals: [front to back]}` or `{page, visual, to: "front"\|"back"\|"forward"\|"backward"}` |
 | `visual.mobile` | `{page, visual, x, y, width, height, snap?}` or `{page, visual, layout: null}` or `{page, visuals: [{visual, x?, y?, width?, height?, layout?}]}`, several in one step (`snap: true`: on the phone grid of Power BI Desktop, 18 × 20 cells inside its 324 width) |
+| `identity.list` | `{}`: read-only; the visual identities (the ready ones, those the report keeps), the report's `current` one, and every setting with what it takes ([formats/visual-identity.md](formats/visual-identity.md)) |
+| `identity.apply` | `{name? \| settings?, page?, visual?, others?}`: draws every BIcraft visual of the report in an identity, by its theme, or one visual alone; `others` (default true) gives the other visuals the colours, fonts and background a report theme has; `Plain` takes it back. Returns the packages brought up to date and the `fonts_missing` with the one drawn instead |
+| `identity.save` | `{name, settings? \| page?, visual?}`: keeps an identity in the report under a name: settings, a visual's, or the current one |
+| `identity.delete` | `{name}`: one the report keeps |
+| `identity.import` | `{path, name?}`: keeps the identity of a JSON file (at most 64 KB); what is no setting is in `ignored` |
+| `identity.export` | `{name, path, overwrite?}`: writes one to a JSON file |
 | `theme.get` | `{}`: read-only; the custom theme (file, JSON, schema `issues`), the base theme reference, and the `resolved` colors and fonts the viewer uses (see "Report themes") |
 | `theme.set` | `{theme \| builtin, force?}`: install a custom theme (a theme JSON object or its text, or `builtin`, the id of one of BIcraft's own that `theme.get` lists), replacing the current one |
 | `theme.import` | `{path, force?}`: the same from a theme JSON file (at most 4 MB; BOM and CRLF accepted) |
@@ -379,8 +406,12 @@ take `update_report: true` (see below).
 | `visual.set_hidden` | `{page, visual? \| visuals?, hidden}`: a group hides its members with it |
 | `visual.tab_order` | `{page, visuals}`: the keyboard's order; visuals not listed keep theirs |
 | `visual.cut` | `{page, visual? \| visuals?}`: `visual.copy`, then the visuals are removed |
+| `visual.paste` | `{page, clip, x?, y?, mobile?, fields?}`: a clip of `visual.copy`. `fields: [{from, to}]` shows this report's fields instead of the clip's (`clip.fields` lists them; `to: null` takes one out). Answers `replaced`, `filters_removed`, `missing` (the fields this model lacks, with their type and one of the same name if there is one) and `installed` (BIcraft visuals whose package came along) |
+| `visual.replace_fields` | `{page, visual, fields: [{from, to}]}`: a visual already on a page shows other fields and keeps its look: labels, sort, reference lines, colours ([inspiration.md](inspiration.md)) |
 | `shape.add` | `{page, shape, x?, y?, width?, height?}`: a shape (`rectangle`, `oval`, `line`, `arrow`…), its fill and outline through `visual.format` |
 | `visual.mobile_format` | `{page, visual, …}`: the settings of `visual.format` for the phone layout only; `clear: true` removes them |
+| `visual.set_events` | `{page, visual, table, date?, title?, end?, kind?, detail?, link?, calendar?}`: the events of a table over the curve of a BIcraft Line / Area+, through a hidden text measure it writes in the table; columns named Date, Title, End, Kind, Detail and Link are found by themselves; `visual.unbind {role: "events"}` takes them away |
+| `visual.add_event` | `{page, visual, date, title, end?, kind?, detail?, link?, calendar?, table?}`: one event more, a row of the visual's table entered as data, made on the first use; one undo step |
 | `visual.toggle_node` | `{page, visual, id}`: folds or unfolds a node of a BIcraft Org Chart, saved in the report |
 
 **Fields of a visual.** `field` or `index` (its place in the role) says which one.
@@ -482,7 +513,7 @@ it, name the file explicitly:
 
 ## Refreshing data with BIcraft (`model.refresh`)
 
-`model.refresh {tables?, schema?, allow_connectors?, external_links?, data_root?, force?, backup?, full?, apply_refresh_policy?, effective_date?, partitions?}` (MCP
+`model.refresh {tables?, schema?, allow_connectors?, external_links?, data_root?, force?, backup?, full?, apply_refresh_policy?, effective_date?, partitions?, hold?}` (MCP
 `refresh_model`, CLI `bicraft-cli refresh PATH [--allow-connector databricks]... [--table T]...
 [--external-links] [--data-root DIR] [--backup] [--full] [--apply-refresh-policy]
 [--effective-date YYYY-MM-DD] [--partition NAME]...`; the ribbon's Home › Refresh and F5, a table's
@@ -500,6 +531,13 @@ way for both; where the rows go differs (*On a PBIX* below):
   not change since the last refresh keeps its rows and is listed in `reused`; a query that reads
   a connector or the clock always runs. `full: true` (CLI `--full`; the `full` box of Refresh's form,
   command palette, Shift+Enter on Refresh) runs every query again.
+- **Rows held in memory** (2026-12-29, G854). A model in no file has no place for the rows of a database: `model.refresh` reads them
+  and the session holds them (`held: true`, `written: false`), as `table.import` with `load: true` does. Questions read them where they are, no
+  file is written before the first answer. A save writes them as a refresh of the file would, without asking the database again. In a PBIP project, `hold: true` with `tables` does the same for tables it has no rows of
+  yet (Get data's Load asks for it): `file.save` writes them into `.pbi/bicraft-data.bin`, and `model.data_state` says `held` until then. A project that keeps values computed from its rows, or takes
+  its relationships from the sources, is refreshed in its file whatever `hold` says. The rows follow a new name of the table or of a column; another query or
+  type leaves them out. They count against `BICRAFT_MEMORY_LIMIT` and never give way: a table that needs more than three quarters of it is refused, with the way through a file
+  (`file.save_as` with `empty_tables: true`, then `model.refresh`). A session that ends without a save loses them. Not in server mode.
 - **Incremental refresh policies** ([formats/model-objects.md](formats/model-objects.md#the-policy-applied)).
   `apply_refresh_policy: true`, once, gives a table with a policy its partitions by period; from then on
   each refresh reads its refresh period only (all of it, or what detect changes finds), merges the periods that closed
@@ -538,7 +576,8 @@ way for both; where the rows go differs (*On a PBIX* below):
   the PATH; [formats/scripts.md](formats/scripts.md)), for `model.refresh` and every command that
   takes `allow_connectors`. It is never inferred from the query (`query.folding`'s and
   `query.steps`' `connectors` never list it, so the editor never allows it unasked) and always
-  refused in server mode.
+  refused in server mode. A command starts a script once; at its limit, or cancelled, it stops the
+  script with the programs it started.
 - **Snowflake.** `allow_connectors: ["snowflake"]` runs `Snowflake.Databases(server, warehouse
   [, [Role = …]])` through Snowflake's SQL API on `https://<account>.snowflakecomputing.com` only,
   with a programmatic access token `source.credentials {kind: "snowflake", server, token}` keeps
@@ -1412,7 +1451,8 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   others from when it reads several, following the measures it calls when it reads none; else
   its home table; else its first aggregated or grouping column's table) under the point's
   values, through the model's relationships, computed by the DAX evaluator
-  (`EVALUATE CALCULATETABLE('Sales', 'Product'[Category] = "Toys")`, in `query`). When that
+  (`EVALUATE CALCULATETABLE('Sales', 'Product'[Category] = "Toys")`, in `query`; a text of a table read live from its
+  source, and a list of texts over several tables, by `TREATAS`: `=` would take `É` for `é`). When that
   measure has a detail rows expression, its rows are those of the expression instead
   (`CALCULATETABLE(<the expression>, …)`, `detail_rows: true`; one that fails falls back to the
   table, named in `not_applied`).
@@ -2300,6 +2340,8 @@ are refused with the reason unless the command takes `allow_connectors` and the 
   refuses a load cleanly ([formats/data-sources.md](formats/data-sources.md), *Fast CSV
   loading*). `table.import {csv}` keeps its 256 MiB cap, because its data is written into the
   model as an M `#table` literal; load a larger file with `m`.
+  Any other steps over large CSV or Parquet files, folders of files, queries put together, merges and groups are read a piece at a time, their tables not held
+  (*Tables read in pieces* there); an error in one file of several names it.
 - **Text as Analysis Services stores it.** Imported text loses the control characters XML does
   not allow and its trailing spaces, tabs and line breaks; values equal for the engine are stored
   once, spelled as the first one (en-US: ASCII case variants; other cultures: case variants per
@@ -2489,7 +2531,10 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   `queries: [{name, expression}]` passes the editor's drafts of the other queries, read in place
   of the model's (a merge or a reference sees them as the editor has them; `query.profile` takes
   them too). A date/time or duration column says its M type (`date_kind`: `date`, `datetime`,
-  `duration`…); the filter menu's value list writes `#date` or `#datetime` literals, and a
+  `duration`…), and its values are written as the query has them: a `time` without a date
+  (`08:30:00`), a `datetimezone` with its offset (`2024-01-31T08:30:00+02:00`), in a column of no type
+  too; `query.export` and `query.step_diff` write them so, `query.check` accepts them with or without. A
+  loaded table keeps no offset, as in Desktop. The filter menu's value list writes `#date` or `#datetime` literals, and a
   duration (loaded as a number of days) is compared with `#duration` literals.
 - **`query.expand_columns {name? | expression?, partition?, step?, column, limit?, queries?}`**
   (read): the columns Expand can offer for a column of nested values, read from the data as the
@@ -2991,6 +3036,12 @@ refuses them all. One edit; the tables load the new values at their next refresh
   `"atomic": false` to keep the steps before a failure applied (each its own undo step).
   `bicraft-cli run` behaves the same (also with `--file commands.json`); `--no-atomic` turns it off.
 
+### Macros
+
+`macro.record` / `macro.stop {name}` note the commands a session runs, from a button or from an agent, as a macro to play on
+another report: `macro.check {name, visuals, values}` says what it would change, `macro.run` plays it as one undo step, all or
+nothing. The commands a macro may hold, its targets and its questions: [macros.md](macros.md).
+
 ### Steps that use earlier results
 
 A step of `batch` (or of a `bicraft-cli run --file` commands file) can use a value an earlier step
@@ -3315,6 +3366,22 @@ without selector (a card's `overFlow`, a shape's `shape` and `rotation`, …) fo
 `default` state entry. The list of stateful objects per visual type is
 in `docs/formats/visual-options.md`, "State selectors".
 
+### A heat grid
+
+For days across, hours down and the colour by the value, call `visual.heat_grid` once: do not add a
+matrix, then its conditional format, its totals and its widths.
+
+```json
+{"page": "Overview", "rows": "Visits[Hour]", "columns": "Visits[Day]", "measure": "[Visits]", "width": 900, "height": 520}
+```
+
+What it writes is a `pivotTable` like any other: `visual.format`, `visual.conditional` and Power BI
+Desktop's own dialogs edit it. Read the answer: `scale_reason` says why it took one colour direction or two,
+`notes` why figures were hidden or columns scroll, and **`model_changes` what it changed in the model** (a text
+column of days, months or hours given its calendar order, by a column that says it or two hidden ones it adds):
+tell the person, or pass `order: "keep"` to leave the model alone. Sizes follow the visual when the
+command runs: after a resize, call it again on the visual. Called again it also sets again the options it is not given.
+
 ### Series and conditional formatting
 
 `series`, `colors` and `conditional` format one series (a measure of a chart, a column of a
@@ -3501,6 +3568,9 @@ the catalog when the visual type is built in:
 Values a visual already has are not re-checked, so re-applying a visual's own `props` always
 works, and `null` (removal) is always allowed. Custom visual types are not checked: the edit is
 applied and `warnings` says so.
+
+On BIcraft's own visuals a colour may be written alone, `"value": "#D9820B"`, as well as `{"color": "#D9820B"}` (since 2026-12-30);
+another text for a colour is refused.
 
 ### Chart specifics
 

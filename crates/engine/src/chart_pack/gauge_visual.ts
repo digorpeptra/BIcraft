@@ -9,9 +9,9 @@ import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructor
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, ownFormatsOf, roleColumn, rowsOf, styleOptions, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, turnedInput } from "./kit";
-import { Look, minimal } from "./runtime/style";
+import { Look, targetWidth } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
-import { GaugeOut, fmtNum, layoutGauge, turnGauge, pctText, signed } from "./gauge";
+import { BAND_BASES, GaugeOut, fmtNum, layoutGauge, turnGauge, pctText, pointsText, signed, zoneText } from "./gauge";
 import { objectValue, rowFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Slice, card, color, colorMeasure, colorRule, group, number, toggle } from "./runtime/formatting";
@@ -30,6 +30,7 @@ const STYLES = [
     { value: "arc", name: "Radial arc" },
     { value: "bullet", name: "Linear bullet" },
     { value: "kpi", name: "KPI card" },
+    { value: "zone", name: "Trend over its usual range" },
 ];
 const COMPARE = [
     { value: "target", name: "Target" },
@@ -127,6 +128,9 @@ export class Visual extends PackVisual implements IVisual {
                 min: objectValue(dv, "range", "min", NaN),
                 max: objectValue(dv, "range", "max", NaN),
                 target: objectValue(dv, "range", "target", NaN),
+                zoneLow: objectValue(dv, "range", "zoneLow", NaN),
+                zoneHigh: objectValue(dv, "range", "zoneHigh", NaN),
+                zoneColor: objectValue(dv, "colors", "zone", ""),
                 threshold1: objectValue(dv, "range", "threshold1", NaN),
                 threshold2: objectValue(dv, "range", "threshold2", NaN),
                 threshold3: objectValue(dv, "range", "threshold3", NaN),
@@ -201,13 +205,20 @@ export class Visual extends PackVisual implements IVisual {
             }
             if (typeof hit.ref === "number") {
                 const diff = hit.value - hit.ref;
-                let s = signed(diff, write(diff, field));
-                if (hit.ref !== 0) {
+                const points = pointsText(diff, field, lang);
+                let s = points !== null ? points : signed(diff, write(diff, field));
+                if (hit.ref !== 0 && points === null) {
                     s += " (" + pctText(diff / Math.abs(hit.ref), this.locale) + ")";
                 }
                 tip.push({ displayName: word(this.locale, hit.refKind === "previous" ? VS_PREVIOUS : VS_TARGET), value: s });
             }
             tip = tip.concat(tooltipLines(this.tips, hit.row, this.locale));
+        } else if (hit.part === "zone") {
+            tip.push({ displayName: word(this.locale, "Usual range"), value: zoneText(hit.lo, hit.hi, lang, (v) => write(v, field)) });
+            if (hit.found) {
+                tip.push({ displayName: word(this.locale, "How it is found"), value: word(this.locale, "Average of the earlier values, two standard deviations on each side") });
+            }
+            return { id: undefined, tip };
         } else if (hit.part === "target") {
             tip = tip.concat(tipLine(multiple, hit.row, this.locale));
             tip.push({ displayName: word(this.locale, TARGET), value: write(hit.value, targetF) });
@@ -246,7 +257,11 @@ export class Visual extends PackVisual implements IVisual {
                 number("range", "min", L("Minimum"), objectValue(dv, "range", "min", 0)),
                 number("range", "max", L("Maximum"), objectValue(dv, "range", "max", 0)),
                 number("range", "target", L(TARGET), objectValue(dv, "range", "target", 0)),
-            ].concat(THRESHOLDS.map((t, j) => number("range", "threshold" + (j + 1), L(t), objectValue(dv, "range", "threshold" + (j + 1), 0))))),
+            ].concat(THRESHOLDS.map((t, j) => number("range", "threshold" + (j + 1), L(t), objectValue(dv, "range", "threshold" + (j + 1), 0)))).concat([
+                // no bound set: found from the earlier values
+                number("range", "zoneLow", L("Usual range from"), objectValue(dv, "range", "zoneLow", 0)),
+                number("range", "zoneHigh", L("Usual range to"), objectValue(dv, "range", "zoneHigh", 0)),
+            ])),
         ]);
         // a measure sets a colour gauge by gauge where the visual has rows, else for the one gauge
         const fx = roleColumn(dv, "trend") || roleColumn(dv, "multiples") ? colorRule : colorMeasure;
@@ -256,13 +271,14 @@ export class Visual extends PackVisual implements IVisual {
                 toggle("colors", "valueByBand", L("Value in its band's color"), objectValue(dv, "colors", "valueByBand", false)),
             ].concat(BANDS.map((b, j) => color("colors", "band" + (j + 1), L(b), objectValue(dv, "colors", "band" + (j + 1), look.empty))), [
                 color("colors", "target", L("Target color"), objectValue(dv, "colors", "target", look.label)),
-                number("colors", "targetWidth", L("Target width"), objectValue(dv, "colors", "targetWidth", minimal(look) ? 2 : 3), 1, 10),
+                number("colors", "targetWidth", L("Target width"), objectValue(dv, "colors", "targetWidth", targetWidth(look)), 1, 10),
                 color("colors", "needle", L("Needle color"), objectValue(dv, "colors", "needle", look.label)),
                 color("colors", "ticks", L("Threshold tick color"), objectValue(dv, "colors", "ticks", look.text)),
                 color("colors", "scale", L("Secondary text color"), objectValue(dv, "colors", "scale", look.text)),
                 fx("colors", "good", L("Better than the reference"), objectValue(dv, "colors", "good", look.night ? "#5BD08A" : "#137A3F")),
                 fx("colors", "bad", L("Worse than the reference"), objectValue(dv, "colors", "bad", look.night ? "#FF7B6E" : "#C0392B")),
                 color("colors", "trend", L("Trend line color"), objectValue(dv, "colors", "trend", objectValue(dv, "colors", "value", look.palette[0] || "#4A5BE8"))),
+                color("colors", "zone", L("Usual range color"), objectValue(dv, "colors", "zone", BAND_BASES[2])),
                 color("colors", "axisColor", L("Axis line color"), objectValue(dv, "colors", "axisColor", look.axis)),
             ])),
         ]);

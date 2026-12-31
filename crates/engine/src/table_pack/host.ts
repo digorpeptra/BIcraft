@@ -19,7 +19,8 @@ import { Card, Slice, card, color, group, model, withLook } from "./runtime/form
 import { Interactions, Target } from "./runtime/interactions";
 import { keyAction } from "./runtime/keys";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
-import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
+import { Framed, autoTitle } from "./runtime/frame";
+import { HostTheme, decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
 import { langOf, word } from "./runtime/strings";
 import { Look, lookFlat } from "./runtime/style";
 import { TextShown, textOf, withText } from "./runtime/textsettings";
@@ -67,6 +68,9 @@ export abstract class TableVisual {
     protected w = 0;
     protected h = 0;
     private fresh = true;
+    private readonly frame: Framed;
+    /** The whole visual, its frame included. */
+    private full = { w: 0, h: 0 };
     /** The first item in view, down and across, as the reader scrolled. */
     protected first = { down: 0, across: 0 };
     private bars: Scroll[] = [];
@@ -93,6 +97,7 @@ export abstract class TableVisual {
             const p = this.pointOf(e.target);
             this.focusKey = p ? p.key : null;
         });
+        this.frame = new Framed(options.element, this.root);
         this.interactions = new Interactions(this.host, this.root);
     }
 
@@ -149,13 +154,20 @@ export abstract class TableVisual {
         this.dataView = options && options.dataViews ? options.dataViews[0] : null;
         this.w = options && options.viewport ? options.viewport.width : 0;
         this.h = options && options.viewport ? options.viewport.height : 0;
+        this.full = { w: this.w, h: this.h };
         this.fresh = freshData(options);
         this.changed(options);
         this.draw();
     }
 
     protected look(): Look {
-        return lookFlat(styleOptions(this.dataView), hostTheme(this.host));
+        return lookFlat(styleOptions(this.dataView), this.theme());
+    }
+
+    /** The report's theme, and the identity the visual is drawn in. */
+    private theme(): HostTheme {
+        const dv = this.dataView;
+        return hostTheme(this.host, dv && dv.metadata ? dv.metadata.objects : undefined);
     }
 
     protected text(): any {
@@ -217,6 +229,7 @@ export abstract class TableVisual {
         const doc: any = document;
         const had = focused !== null && doc.activeElement && typeof this.box.contains === "function" && this.box.contains(doc.activeElement);
         clear(this.box);
+        this.frame.none();
         this.points = [];
         this.bars = [];
         const style = styleOptions(this.dataView);
@@ -236,7 +249,10 @@ export abstract class TableVisual {
         input.lang = langOf(this.locale);
         input.locale = this.locale;
         input.options = Object.assign({}, input.options, style);
-        input.theme = hostTheme(this.host);
+        input.theme = this.theme();
+        const box = this.frame.fit(lookFlat(input.options, input.theme), autoTitle(this.dataView, this.locale), this.full.w, this.full.h, rtl);
+        this.w = box.w;
+        this.h = box.h;
         input.text = this.text();
         input.first = this.first.down;
         input.firstAcross = this.first.across;

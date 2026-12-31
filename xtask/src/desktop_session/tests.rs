@@ -79,6 +79,33 @@ fn the_pages_are_valid() {
     assert!(v["valid"] == true && v["issues"] == json!([]), "{v}");
 }
 
+/// Each of BIcraft's visuals is on its page, a new one too, and the map is given towns it finds:
+/// on names that are no places it would draw nothing to look at.
+#[test]
+fn every_own_visual_has_something_to_draw() {
+    let mut s = session();
+    let own = run(&mut s, "report.custom_visuals", &json!({}));
+    let mut pages = s.report.as_ref().unwrap().pages.iter();
+    let page = pages.find(|p| p.display_name == super::pages::OWN).unwrap();
+    let shown: BTreeSet<&str> = page
+        .visuals
+        .iter()
+        .filter_map(|v| v.visual_type.as_deref())
+        .collect();
+    for v in own["bicraft"].as_array().unwrap() {
+        assert!(shown.contains(v["guid"].as_str().unwrap()), "{}", v["name"]);
+    }
+    let r = run(
+        &mut s,
+        "report.render",
+        &json!({"page": super::pages::OWN, "system_fonts": false, "text_dump": true}),
+    );
+    let texts = r["pages"][0]["texts"].as_array().unwrap();
+    let texts: Vec<&str> = texts.iter().filter_map(|t| t["t"].as_str()).collect();
+    assert!(texts.iter().any(|t| t.contains("Vienna")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("not found")), "{texts:?}");
+}
+
 /// Answers copied from a grid, exported, refused, without a row or given by a letter are found
 /// under the ids of their questions.
 #[test]

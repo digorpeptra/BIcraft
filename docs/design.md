@@ -14,19 +14,36 @@ module and its neighbours (below). Source read: DeckCraft `crates/ui-egui/src/` 
 
 ## 1. Brand
 
+The accent colours, those of the first logo ("Classic", 2026-10-26):
+
 | Element | Value | Use |
 |---|---|---|
 | Amber | `#f2a516` | the accent: tab underline, primary button, selected ring, slider, focus |
-| Dark amber | `#d9820b` | pressed primary, third logo bar (the selection ring on white is a darker `#c87609`) |
-| Teal | `#1f9e8f` | first logo bar; the "live" connection dot |
-| Slate | `#2b3445` | logo square; text on amber fills |
+| Dark amber | `#d9820b` | pressed primary (the selection ring on white is a darker `#c87609`) |
+| Teal | `#1f9e8f` | the "live" connection dot |
+| Slate | `#2b3445` | text on amber fills |
 
-The logo is `assets/logo/bicraft-icon.svg`: a slate square (corner radius 18 % of its side), an
-amber frame inset 10 % (stroke 3 %, radius 11 %), three bars rising left to right in teal, amber
-and dark amber. In the UI it is **painted in code** from those proportions
-(`theme::paint_logo(painter, rect)`, the counterpart of DeckCraft's `dialogs::paint_logo`), so no
-image is decoded and it is sharp at any DPI. Sizes: 18 px in the title row, 40 px on the start
-screen, 64 px in About.
+The main logo, "Modern" since 2026-12-30, has its own colours. They are the drawing's, not
+tokens: no widget uses them.
+
+| Part | Value |
+|---|---|
+| Square (corner radius 27 % of its side) | `#20293b` |
+| Frame (stroke 5 %, its middle 5 % from the edge) | `#ffb331` |
+| Bars, left to right: 31, 48 and 65 % high, 20 % wide | `#38c8b4`, `#ffc24c`, `#fa9039` |
+| One-colour drawing | `#1d2430`, the bars cut out, no frame |
+
+`assets/logo/bicraft-icon.svg` is the icon and `bicraft-icon-small.svg` the plainer drawing, without
+a frame, for 24 pixels and less; `bicraft-icon-mono.svg`, `bicraft-logo-light.svg` and
+`bicraft-logo-dark.svg` are the one-colour drawing and the logos with the name. Eight other styles
+are in `assets/logo/styles/` (`<style>-icon.svg`, `<style>-small.svg`; Classic is drawn whole at every
+size): Retro, Glass, Paper, Pixel, Blueprint, Relief, Bevel and Classic. The user picks one in
+Options › Appearance ([desktop.md](desktop.md#the-logos-style)).
+
+The UI draws them from pictures made of these files when it is built (`crates/ui/build.rs`: 256 px
+on the desktop, 128 px in the browser, 48 px for the small drawing). `crates/ui/src/logo.rs` makes each
+size shown once, at the screen's own pixels, and `theme::paint_logo(painter, rect)` paints the style
+chosen. Sizes: 20 points in the title row, 40 on the start screen, 48 in the setting.
 
 Text on an amber fill is **slate, never white**: white on `#f2a516` is 2.1:1, slate is 6.0:1
 (DeckCraft's orange takes white text; amber does not).

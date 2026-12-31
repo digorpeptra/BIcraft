@@ -44,7 +44,7 @@
 ## What it does
 
 - **Reports**: pages, visuals, themes, filters, conditional formatting, bookmarks, drillthrough,
-  PNG and PDF export, and seventeen visuals of its own (org chart, Sankey,
+  PNG and PDF export, and nineteen visuals of its own (org chart, Sankey,
   Waterfall+, box plot…) that also work in Power BI: [see and download them](docs/visuals.md).
 - **Models**: tables, measures, relationships, roles, calculation groups and translations, with DAX
   checked as you type and [bulk edits](docs/bulk-editing.md) in one undo step.
@@ -66,14 +66,14 @@ The full list is in [FEATURES.md](docs/FEATURES.md).
 ## Install
 
 Download the archive of your system from the
-[releases page](https://github.com/digorpeptra/BIcraft/releases) (current: **v0.16.0**), extract it
+[releases page](https://github.com/digorpeptra/BIcraft/releases) (current: **v0.16.1**), extract it
 and run `bicraft`. No installation is needed.
 
 | System | File |
 |---|---|
-| Windows 10 or later, x64 | `bicraft-0.16.0-windows-x64.zip`, or `-portable.zip` to keep the settings beside the app |
-| Linux x64 | `bicraft-0.16.0-x86_64.AppImage`, or `bicraft-0.16.0-linux-x64.tar.gz` |
-| macOS 11 or later | `bicraft-0.16.0-macos-arm64.tar.gz` (Apple silicon) or `-macos-x64.tar.gz` (Intel); they can come a few days after the others |
+| Windows 10 or later, x64 | `bicraft-0.16.1-windows-x64.zip`, or `-portable.zip` to keep the settings beside the app |
+| Linux x64 | `bicraft-0.16.1-x86_64.AppImage`, or `bicraft-0.16.1-linux-x64.tar.gz` |
+| macOS 11 or later | `bicraft-0.16.1-macos-arm64.tar.gz` (Apple silicon) or `-macos-x64.tar.gz` (Intel); they can come a few days after the others |
 
 The programs are not signed yet: Windows may warn on the first run, and macOS asks you to
 [allow them once](docs/install.md). [Installing](docs/install.md) has the details for each system.
@@ -118,7 +118,8 @@ this dashboard from nothing with `bicraft-cli run --file`:
 ## Templates
 
 Fourteen finished reports with synthetic data, in English and French: File › New in the app, or
-`template.new`. Every page is in the [gallery](docs/templates.md#gallery).
+`template.new`. Every page is in the [gallery](docs/templates.md#gallery). And a report to take ideas from, [Inspiration](docs/inspiration.md): every
+visual in its variants, by the question it answers, to copy into your own.
 
 <table>
   <tr>

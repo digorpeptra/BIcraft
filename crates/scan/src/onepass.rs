@@ -279,6 +279,73 @@ impl<'a> Added<'a> {
         }))
     }
 
+    /// Whether they are whole numbers.
+    pub(crate) fn is_whole(&self) -> bool {
+        matches!(self, Added::Whole(..) | Added::MadeWhole(..) | Added::Even { .. })
+    }
+
+    /// Whether [`Added::bits`] reads them, and 64 bits hold the sum of any of `rows` rows.
+    pub(crate) fn read_by_blocks(&self, rows: usize) -> bool {
+        match self {
+            Added::Whole(_, _, (least, most)) | Added::MadeWhole(_, (least, most)) => {
+                let size = i128::from(*least).abs().max(i128::from(*most).abs());
+                size.saturating_mul(rows as i128) < i128::from(i64::MAX)
+            }
+            Added::Real(..) | Added::Rows(_) | Added::Made(_) => true,
+            Added::Even { .. } | Added::Stored { .. } | Added::OnGrid(_) => false,
+        }
+    }
+
+    /// Adds to `out` the bits of the numbers of the rows `from + r` for each `r` of `rows`, ascending, below `len`.
+    pub(crate) fn bits(
+        &self,
+        from: usize,
+        len: usize,
+        rows: &[u32],
+        places: &mut Vec<u32>,
+        out: &mut Vec<u64>,
+    ) {
+        match self {
+            Added::Whole(col, table, _) => {
+                Reads::Places(*col).pick(from, len, rows, places);
+                let of = |p: &u32| table.get(*p as usize).copied().unwrap_or(Added::NO_WHOLE) as u64;
+                out.extend(places.iter().map(of));
+            }
+            Added::Real(col, table) => {
+                Reads::Places(*col).pick(from, len, rows, places);
+                let of = |p: &u32| table.get(*p as usize).map_or(Added::NO_REAL, |x| x.to_bits());
+                out.extend(places.iter().map(of));
+            }
+            Added::Rows(v) => {
+                let own = v.get(from..).unwrap_or(&[]);
+                out.extend(
+                    rows.iter()
+                        .map(|r| own.get(*r as usize).map_or(Added::NO_REAL, |x| x.to_bits())),
+                );
+            }
+            Added::MadeWhole(fill, _) => {
+                let mut some = [Added::NO_WHOLE; BLOCK];
+                fill(from, some.get_mut(..len).unwrap_or(&mut []));
+                out.extend(
+                    rows.iter()
+                        .map(|r| some.get(*r as usize).copied().unwrap_or(Added::NO_WHOLE) as u64),
+                );
+            }
+            Added::Made(fill) => {
+                let mut some = [0f64; BLOCK];
+                fill(from, some.get_mut(..len).unwrap_or(&mut []));
+                out.extend(
+                    rows.iter()
+                        .map(|r| some.get(*r as usize).map_or(Added::NO_REAL, |x| x.to_bits())),
+                );
+            }
+            // ([`Added::read_by_blocks`])
+            Added::Even { .. } | Added::Stored { .. } | Added::OnGrid(_) => {
+                out.extend(rows.iter().map(|_| Added::NO_REAL));
+            }
+        }
+    }
+
     fn reads(&self) -> Option<Reads<'a>> {
         match self {
             Added::OnGrid(g) => g.of.as_ref().map(|(c, _)| Reads::Places(*c)),
