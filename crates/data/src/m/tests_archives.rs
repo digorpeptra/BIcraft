@@ -917,7 +917,7 @@ fn a_type_step_says_which_columns_lose_decimals() {
             trace: Some(trace.clone()),
             ..r.opts.clone()
         };
-        super::load_m_chunks(&m, &opts, &mut |_| Ok(())).unwrap();
+        super::fast_chunks(&m, &opts, &mut |_| Ok(())).unwrap();
         assert_eq!(trace.rounded_columns(), [("n".to_string(), -0.25)], "{m}");
     }
 }
@@ -988,4 +988,72 @@ fn the_archives_of_a_sharepoint_folder_are_read_once_each() {
             i.m
         );
     }
+}
+
+/// G905: however far the first time of day of a column of dates is, its type is not the one that drops it.
+#[test]
+fn a_time_far_down_a_column_of_dates_is_kept() {
+    let of = |at: usize, rows: usize, line: &dyn Fn(&str) -> String| -> Vec<String> {
+        let text = |r: usize| match r == at {
+            true => "2024-01-05 13:45:00".into(),
+            false => format!("2024-01-{:02}", 1 + r % 28),
+        };
+        (0..rows).map(|r| line(&text(r))).collect()
+    };
+    let csv = |at, rows| format!("d,k\n{}\n", of(at, rows, &|d| format!("{d},1")).join("\n")).into_bytes();
+    let json = |at, rows| {
+        format!(
+            "[{}]",
+            of(at, rows, &|d| format!("{{\"d\":\"{d}\",\"k\":1}}")).join(",")
+        )
+    };
+    let kept = |m: &str, opts: &SourceOptions, at: usize| {
+        let t = super::load_m_with(m, opts).unwrap();
+        // 5 January 2024, a quarter to two
+        let want = CellValue::DateTime(45_296.0 + 13.75 / 24.0);
+        assert_eq!(t.columns()[0].values[at], want, "{m}");
+    };
+    let (near, far) = (5_000, 25_000);
+    let (opts, _) = service(vec![
+        ("near.csv", csv(near, 6_000)),
+        ("far.csv", csv(far, 25_100)),
+        ("far.json", json(far, 25_100).into_bytes()),
+    ]);
+    for (f, at) in [("near.csv", near), ("far.csv", far), ("far.json", far)] {
+        let l = navigate::web_list(&format!("https://w.example/{f}"), &opts, &NavOptions::default()).unwrap();
+        kept(&l.items[0].m, &opts, at);
+    }
+    // a workbook, whose dates are numbers: read from a file and from an address
+    let cells = |r: usize| {
+        let time = if r == far { ".5729166666666666" } else { "" };
+        let day = if r == far { 45_296 } else { 45_000 + r % 28 };
+        format!(
+            "<row r=\"{0}\"><c r=\"A{0}\" s=\"1\"><v>{day}{time}</v></c></row>",
+            r + 2
+        )
+    };
+    let head = "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>d</t></is></c></row>";
+    let rows: String = (0..25_100).map(cells).collect();
+    let mut book = bicraft_opc::Package::read_bytes(&super::tests_navigate::workbook(&[(
+        "S",
+        format!("{head}{rows}"),
+    )]))
+    .unwrap();
+    let styles = "<styleSheet><cellXfs><xf numFmtId=\"0\"/><xf numFmtId=\"14\"/></cellXfs></styleSheet>";
+    book.put("xl/styles.xml", styles.as_bytes().to_vec(), false);
+    let book = book.to_bytes().unwrap();
+    let r = Read::new();
+    r.put("far.xlsx", &book);
+    let path = r.dir.join("far.xlsx");
+    let l = list(
+        NavKind::Excel,
+        path.to_str().unwrap(),
+        &r.opts,
+        &NavOptions::default(),
+    )
+    .unwrap();
+    kept(&l.items[0].m, &r.opts, far);
+    let (opts, _) = service(vec![("far.xlsx", book)]);
+    let l = navigate::web_list("https://w.example/far.xlsx", &opts, &NavOptions::default()).unwrap();
+    kept(&l.items[0].m, &opts, far);
 }

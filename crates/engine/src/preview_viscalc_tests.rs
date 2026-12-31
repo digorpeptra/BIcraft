@@ -4,7 +4,7 @@
 //!
 //! The expected values are computed by hand from the semantics Microsoft Learn documents
 //! ("Visual calculations overview" and the function pages), except `calculations_match_the_engine`,
-//! which reads the engine's recorded answers (docs/dax-oracle.md).
+//! which reads the engine's recorded answers (docs/dev/dax-oracle.md).
 
 use serde_json::{Value, json};
 
@@ -678,6 +678,57 @@ fn table_values(d: &Value, name: &str) -> (Vec<(String, Value)>, Value) {
         .cloned()
         .unwrap_or(Value::Null);
     (cells(&d["rows"], 1, at), total)
+}
+
+#[test]
+fn rankx_ranks_the_cells_of_a_window() {
+    let mut s = shop();
+    let t = table(&mut s);
+    // Ball 50, Bike 150, Car 300 along the rows; the window from the second row leaves Ball out
+    for (name, expr) in [
+        ("Down", "RANKX(WINDOW(1, ABS, -1, ABS, ROWS), [Sum of Amount])"),
+        (
+            "Up",
+            "RANKX(WINDOW(1, ABS, -1, ABS, ROWS), [Sum of Amount], , ASC, DENSE)",
+        ),
+        (
+            "Of a value",
+            "RANKX(WINDOW(1, ABS, -1, ABS, ROWS), [Sum of Amount], 200)",
+        ),
+        (
+            "Big",
+            "RANKX(WINDOW(1, ABS, -1, ABS, ROWS), IF([Sum of Amount] > 100, 1, 0), , ASC, SKIP)",
+        ),
+        (
+            "Big dense",
+            "RANKX(WINDOW(1, ABS, -1, ABS, ROWS), IF([Sum of Amount] > 100, 1, 0), , DESC, DENSE)",
+        ),
+        (
+            "From second",
+            "RANKX(WINDOW(2, ABS, -1, ABS, ROWS), [Sum of Amount])",
+        ),
+    ] {
+        calc(&mut s, &t, name, expr);
+    }
+    let d = data(&s, &t);
+    for (name, w) in [
+        ("Down", [3.0, 2.0, 1.0]),
+        ("Up", [1.0, 2.0, 3.0]),
+        ("Of a value", [2.0, 2.0, 2.0]),
+        ("Big", [1.0, 2.0, 2.0]),
+        ("Big dense", [2.0, 1.0, 1.0]),
+        ("From second", [3.0, 2.0, 1.0]),
+    ] {
+        let reason = d["columns"][col(&d, name)].get("reason");
+        assert!(reason.is_none_or(Value::is_null), "{name}: {reason:?}");
+        let (rows, _) = table_values(&d, name);
+        let want = [
+            ("Ball", w.first().copied()),
+            ("Bike", w.get(1).copied()),
+            ("Car", w.get(2).copied()),
+        ];
+        assert_cells(&rows, &want, name);
+    }
 }
 
 #[test]
@@ -1364,7 +1415,7 @@ fn a_preview_evaluates_the_calculation_without_changing_the_report() {
 
 /// The engine's values for the calculations of tables, matrices and charts with a legend and
 /// small multiples (`tests/visual_calculations`, Power BI Desktop 2.160.1151.0 and 2.160.1233.0,
-/// docs/dax-oracle.md "Visual calculations"): every cell the visual shows (rows, subtotals,
+/// docs/dev/dax-oracle.md "Visual calculations"): every cell the visual shows (rows, subtotals,
 /// total) agrees with the engine's row of the same members, and a calculation the engine refuses
 /// has no value and a reason. The engine also returns its densified cells (member combinations
 /// without data) and the levels a collapsed matrix or a chart does not show; the visual has no

@@ -218,6 +218,7 @@ fn secured(s: &Session, roles: &[&Role], by_row: bool) -> Result<Secured, String
             limits: &limits,
         },
         roles,
+        &HashMap::new(),
     );
     ROW_BY_ROW.with(|b| b.set(false));
     out

@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use super::filters::{self, Applied, CmpOp, Cond, Item, Operand, TextOp, Val};
 use super::general::trace::Trace;
-use super::{PreviewLimits, agg_label, at_drill_level, compute, status};
+use super::{PreviewLimits, State, agg_label, at_drill_level, compute, status};
 use crate::Session;
 
 /// Longest query text written; a longer one is left out with a note.
@@ -63,7 +63,8 @@ pub(crate) fn evaluate_page(
     only: Option<&str>,
     limits: &PreviewLimits,
 ) -> Vec<Timed> {
-    let mut st = s.preview.acquire(s);
+    // (taken before anything is timed, unless the sources may answer without it)
+    let mut st = (!super::rls::groups::may(s)).then(|| s.preview.acquire(s));
     let now = limits.now.floor();
     let mut out = Vec::new();
     for v in &page.visuals {
@@ -73,14 +74,23 @@ pub(crate) fn evaluate_page(
         let applied = filters::collect(report, page, v, now);
         let drilled = at_drill_level(v);
         let v = drilled.as_ref().unwrap_or(v);
-        st.trace = Some(Trace::capped(MAX_REQUESTS));
+        let mut trace = None;
+        let mut run = |st: &mut State| {
+            st.trace = Some(Trace::capped(MAX_REQUESTS));
+            let d = compute(s, st, v, &applied, limits);
+            trace = st.trace.take();
+            d
+        };
         let start = Instant::now();
-        let data = match catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, v, &applied, limits))) {
+        let data = match catch_unwind(AssertUnwindSafe(|| {
+            super::rls::groups::answer(s, v, &applied, &mut run)
+                .unwrap_or_else(|| run(st.get_or_insert_with(|| s.preview.acquire(s))))
+        })) {
             Ok(d) => d,
             Err(_) => status("error", crate::refusal::FAULT_IN_VIEW),
         };
         let elapsed = start.elapsed();
-        let detail = st.trace.take().map(|t| t.to_json(Some(elapsed)));
+        let detail = trace.map(|t| t.to_json(Some(elapsed)));
         let detail = super::user_aggs::into_detail(detail, &data);
         out.push(Timed {
             visual: v.name.clone(),

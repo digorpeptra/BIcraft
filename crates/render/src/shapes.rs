@@ -1,6 +1,6 @@
 //! The shape visual's body (Insert â€º Shapes): the tile shapes of Microsoft's public report theme
 //! schema (`visual-shape`, `shape.tileShape`) with their fill, outline and rotation, from the
-//! snapshot's `shape` object (`docs/view-snapshot.md`, "Visual details"). The geometry and the
+//! snapshot's `shape` object (`docs/dev/view-snapshot.md`, "Visual details"). The geometry and the
 //! defaults of the adjustments (slants, snips, roundings, arrowheads) are BIcraft's own reading
 //! of the property names, not measured against Desktop (`docs/gaps.md` G54).
 
@@ -255,7 +255,7 @@ pub fn shape_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
     let show_fill = get(sh, "show_fill").as_bool().unwrap_or(true);
     let is_line = tile == "line";
     // the outline: the fill darkened, by a quarter under a Fluent 2 base theme (Power BI Desktop
-    // 2.161.732.0 drew #0D6ABF round #118DFF, docs/render.md "Desktop capture of the render test
+    // 2.161.732.0 drew #0D6ABF round #118DFF, docs/dev/render.md "Desktop capture of the render test
     // report")
     let line_default = if is_line {
         base

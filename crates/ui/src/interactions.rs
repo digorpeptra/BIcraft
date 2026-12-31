@@ -1,4 +1,4 @@
-//! Power BI Desktop's "Edit interactions" mode (ROADMAP M11.15, docs/design.md "Edit
+//! Power BI Desktop's "Edit interactions" mode (ROADMAP M11.15, docs/dev/design.md "Edit
 //! interactions"). The ribbon's Edit interactions button (Visual tab, Interactions group) turns
 //! it on and off, Escape turns it off; readers cannot enter it. While it is on, the visual
 //! selected on the canvas is the *source*, and every other visual of the page that takes part in
@@ -12,7 +12,7 @@
 //! group as the source (`page.interactions` writes one rule per visual of it).
 //!
 //! The modes offered and the default come from the snapshot, so they never disagree with what
-//! the viewer does (`crates/engine/src/interact.rs`, docs/interaction-oracle.md rules 7, 9 and
+//! the viewer does (`crates/engine/src/interact.rs`, docs/dev/interaction-oracle.md rules 7, 9 and
 //! 14): each visual's `interactivity` (`target`, `highlight` from the engine's table
 //! of the types that highlight, `slicer`), the page's `interactions` and the report's
 //! `settings.default_interaction`. A slicer's selection only filters (Filter, None); a target that

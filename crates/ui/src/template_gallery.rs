@@ -1,4 +1,4 @@
-//! File › New's report templates (docs/templates.md): a gallery of cards, one per built-in
+//! File › New's report templates (docs/dev/templates.md): a gallery of cards, one per built-in
 //! template (`bicraft_templates`, read here so it shows with no file open), with its first page,
 //! its name and a short description, in the window's language; the category buttons above it
 //! narrow it. Tab reaches the cards, the arrow keys move between them (the focus moves, with
@@ -36,6 +36,7 @@ const NAMES: &[(&str, &str, &str)] = &[
     ("charity", "Donations and grants", "Dons et subventions"),
     ("energy", "Energy and utilities", "Énergie et fluides"),
     ("finance-pnl", "Finance P&L", "Compte de résultat"),
+    ("inspiration", "Inspiration", "Inspiration"),
     (
         "marketing-campaigns",
         "Marketing campaigns",
@@ -79,6 +80,11 @@ const DESCRIPTIONS: &[(&str, &str, &str)] = &[
         "finance-pnl",
         "Profit and loss by account and department, with budget against actual to date.",
         "Compte de résultat par compte et service, avec le budget face au réalisé à date.",
+    ),
+    (
+        "inspiration",
+        "Every visual in its variants, by the question it answers: copy the one you like into your report.",
+        "Chaque visuel et ses variantes, selon la question posée : copiez celle qui vous plaît dans votre rapport.",
     ),
     (
         "marketing-campaigns",
@@ -133,6 +139,7 @@ const CATEGORIES: &[(&str, &str, &str)] = &[
     ("operations", "Operations", "Opérations"),
     ("people", "People", "Ressources humaines"),
     ("public", "Public and non-profit", "Public et associatif"),
+    ("ideas", "Ideas", "Idées"),
 ];
 
 /// The text of `id` in one of the lists above.

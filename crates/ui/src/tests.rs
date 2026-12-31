@@ -293,7 +293,7 @@ fn every_character_the_ui_uses_has_a_glyph() {
         .iter()
         .flat_map(|s| s.lines())
         .filter(|l| !l.trim_start().starts_with("//"))
-        // and every letter of the languages offered (docs/translating.md)
+        // and every letter of the languages offered (docs/dev/translating.md)
         // but those whose letters come from a font found
         .chain(
             crate::i18n::Lang::all()
@@ -960,6 +960,7 @@ mod empty_state_ui_tests;
 mod engine_words_ui_tests;
 mod every_surface_ui_tests;
 mod export_tests;
+mod fields_dialog_ui_tests;
 mod file_access_ui_tests;
 mod filter_order_ui_tests;
 mod filter_pane_format_ui_tests;
@@ -983,7 +984,9 @@ mod get_data_storage_ui_tests;
 mod get_data_ui_tests;
 pub(crate) mod greyed;
 mod group_ui_tests;
+mod heat_grid_ui_tests;
 mod icon_gallery_ui_tests;
+mod identity_ui_tests;
 mod import_notes_ui_tests;
 mod interactions_ui_tests;
 mod kept_page_ui_tests;
@@ -995,6 +998,8 @@ mod last_state_ui_tests;
 mod lineage_ui_tests;
 mod logo_ui_tests;
 mod long_text_ui_tests;
+mod macros_ui_tests;
+mod map_moves_ui_tests;
 mod maps_ui_tests;
 mod mark_date_ui_tests;
 mod matrix_ui_tests;
@@ -1014,6 +1019,11 @@ mod panes_ui_tests;
 mod param_edit_ui_tests;
 mod param_ui_tests;
 mod perf_ui_tests;
+mod phone_filters_ui_tests;
+mod phone_home_ui_tests;
+mod phone_ui_tests;
+mod phone_visual_ui_tests;
+mod play_ui_tests;
 mod pq_columns_ui_tests;
 mod pq_editor_ui_tests;
 mod pq_folding_ui_tests;
@@ -1032,6 +1042,7 @@ mod refresh_policy_ui_tests;
 mod refresh_ui_tests;
 mod relationships_ui_tests;
 mod report_settings_ui_tests;
+mod resize_ui_tests;
 mod ribbon_tests;
 mod rich_ui_tests;
 mod roles_ui_tests;
@@ -1057,6 +1068,7 @@ mod themes_ui_tests;
 mod tmdl_view_ui_tests;
 mod translations_ui_tests;
 mod tree_move_ui_tests;
+mod value_icons_ui_tests;
 mod value_styles_ui_tests;
 mod view_as_ui_tests;
 mod view_rail_ui_tests;
@@ -1065,3 +1077,4 @@ mod viscalc_ui_tests;
 mod visual_rows_ui_tests;
 mod visual_scroll_ui_tests;
 mod window_words_ui_tests;
+mod zones_ui_tests;

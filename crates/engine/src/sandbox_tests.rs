@@ -1,4 +1,4 @@
-//! Server mode: path sandbox and command policy (`sandbox.rs`, `docs/server-mode.md`).
+//! Server mode: path sandbox and command policy (`sandbox.rs`, `docs/dev/server-mode.md`).
 
 use std::path::{Path, PathBuf};
 
@@ -83,7 +83,7 @@ fn assert_not_sandbox_error(r: Result<Value, String>, what: &str) {
 
 // ---- the path-parameter audit -------------------------------------------------------------
 
-/// Every path parameter of every command (the audit in `docs/server-mode.md`). A new path
+/// Every path parameter of every command (the audit in `docs/dev/server-mode.md`). A new path
 /// parameter must be declared on its command and listed here.
 const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("file.open", "path", PathKind::One),
@@ -127,6 +127,8 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("model.document", "reports", PathKind::Many),
     ("theme.import", "path", PathKind::One),
     ("theme.export", "path", PathKind::One),
+    ("identity.import", "path", PathKind::One),
+    ("identity.export", "path", PathKind::One),
     ("file.diff", "a", PathKind::Clearable),
     ("file.diff", "b", PathKind::Clearable),
     ("file.textconv", "file", PathKind::One),
@@ -176,7 +178,12 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("visual.export_bicraft_visual", "out", PathKind::One),
     ("page.format", "background_image_path", PathKind::Clearable),
     ("page.format", "wallpaper_image_path", PathKind::Clearable),
+    ("visual.format", "images", PathKind::Many),
+    ("identity.apply", "images", PathKind::Many),
+    ("visual.icons", "images", PathKind::Many),
     ("view.interact", "report", PathKind::Delegated),
+    // read whole and checked before anything is kept (`macro_tests.rs`: refused outside the root)
+    ("macro.save", "path", PathKind::Clearable),
 ];
 
 #[test]

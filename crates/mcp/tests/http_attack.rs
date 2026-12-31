@@ -2,7 +2,7 @@
 //! themselves or dribble in, answers never taken, thousands of connections, paths outside the root in
 //! every spelling, hostile names, files that swell, expressions that never end or fill the memory,
 //! logins fixed or guessed, and requests another site makes. What each attack is met by, here or in
-//! an older test: docs/server-attacks.md.
+//! an older test: docs/dev/server-attacks.md.
 
 #[path = "http_attack/limits.rs"]
 mod limits;
@@ -276,7 +276,16 @@ fn thousands_of_connections_are_let_go() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(f.server.open_connections(), 0, "heads that never end held on");
-    assert_eq!(request(f.addr, "GET", "/w/a/files/", "", b"").status, 200);
+    // (on a slow machine, connections the server has not taken yet are still waiting at its door: they
+    // count, and are let go, only once it takes them)
+    let mut status = 0;
+    while status != 200 && started.elapsed() < Duration::from_secs(20) {
+        status = request(f.addr, "GET", "/w/a/files/", "", b"").status;
+        if status != 200 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    assert_eq!(status, 200);
 }
 
 /// Paths that leave the workspace, however they are spelled, reach nothing on any route.

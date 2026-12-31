@@ -1,4 +1,4 @@
-//! What a reader's view keeps between two visits (docs/view-snapshot.md, "Kept between visits"):
+//! What a reader's view keeps between two visits (docs/dev/view-snapshot.md, "Kept between visits"):
 //! the page, the slicers and the filter cards the reader changed, as JSON a server stores for that
 //! reader and gives back to a later view of the same report.
 //!
@@ -10,6 +10,8 @@
 //! the model no longer has or whose type changed, a card the author has since locked or hidden
 //! is dropped, the rest applies. So a kept state never lifts a filter the author put out of the
 //! readers' reach. A relative date slicer keeps its words ("last 7 days"), not its dates.
+//! A report whose author does not let readers save their filters (`report.settings
+//! {persistent_filters: false}`) keeps nothing, and gives nothing back.
 //! Selections, drills, sorts, bookmarks' visibility, focus and View as end with the visit.
 
 use bicraft_model::SemanticModel;
@@ -31,11 +33,21 @@ const MAX_KEPT: usize = 1_000;
 const MAX_KEPT_BYTES: usize = 256 * 1024;
 
 impl Session {
+    /// Whether the open report lets a reader find their page, slicers and filters again on their next visit.
+    pub fn keeps_reader_state(&self) -> bool {
+        self.report
+            .as_ref()
+            .is_some_and(crate::report_settings::keeps_reader_state)
+    }
+
     /// What of `view` differs from the report's own page, slicers and filters, to give back to
     /// [`Session::restore_kept`] on the reader's next visit; `None` when nothing does, or when it
     /// is too long to keep.
     pub fn kept_state(&self, view: &Interactions) -> Option<Value> {
-        let r = self.report.as_ref()?;
+        let r = self
+            .report
+            .as_ref()
+            .filter(|r| crate::report_settings::keeps_reader_state(r))?;
         let model = self.model.as_ref();
         let page = view
             .page
@@ -85,7 +97,9 @@ impl Session {
         let Some(r) = self.report.as_ref() else {
             return false;
         };
-        if kept.get("version").and_then(Value::as_u64) != Some(1) {
+        if !crate::report_settings::keeps_reader_state(r)
+            || kept.get("version").and_then(Value::as_u64) != Some(1)
+        {
             return false;
         }
         let model = self.model.as_ref();

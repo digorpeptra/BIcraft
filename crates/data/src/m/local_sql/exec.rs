@@ -49,6 +49,8 @@ pub(crate) struct ColMeta {
     pub fam: Fam,
     /// A DuckDB integer column's declared type, which holds even where the column is NULL.
     pub int: Option<IntTy>,
+    /// The digits after the point of a DuckDB `DECIMAL` column, where they are known.
+    pub dec: Option<u8>,
     /// A DuckDB expression without `AS` whose name BIcraft does not reproduce: the construct
     /// that keeps it from it (`Odbc.Query` refuses it; a view names it).
     pub unnamed: Option<Rc<str>>,
@@ -378,6 +380,8 @@ enum B {
     In(Box<B>, Vec<(B, Coerce)>, bool),
     Between(Box<B>, Box<B>, Box<B>, Coerce, Coerce, bool),
     Like(Box<B>, Box<B>, Fold, bool),
+    /// A DuckDB `DECIMAL` at the scale all its values have (a CASE's, a COALESCE's).
+    Scaled(Box<B>, u8),
     Case(Option<Box<B>>, Vec<(B, B, Coerce)>, Option<Box<B>>, Fam),
     Cast(Box<B>, String, Vec<u32>),
     /// A text as its collation compares it (sorting and grouping).
@@ -556,6 +560,8 @@ struct Bound {
     aff: char,
     /// A DuckDB integer column's declared type.
     int: Option<IntTy>,
+    /// The digits after the point of a DuckDB `DECIMAL`, where they are known.
+    dec: Option<u8>,
     /// The collation it gives a comparison, and whether by a `COLLATE` of the statement, which
     /// comes before a column's own.
     coll: Option<(Coll, bool)>,
@@ -569,6 +575,7 @@ impl Bound {
             fam: c.fam,
             aff: c.aff,
             int: c.int,
+            dec: c.dec,
             coll: Some((c.coll.unwrap_or(Coll::Binary), false)),
         }
     }
@@ -1004,6 +1011,7 @@ impl Cx<'_> {
                         }
                     }
                 }
+                x.dec = one_scale(fam, [(x.fam, x.dec), (y.fam, y.dec)].into_iter());
                 x.fam = fam;
                 x.int = x.int.zip(y.int).map(|(s, t)| IntTy::combine(s, t));
             }
@@ -1371,6 +1379,7 @@ impl Cx<'_> {
                             aff: ' ',
                             fam: Fam::Any,
                             int: None,
+                            dec: None,
                             unnamed,
                             coll: None,
                             merged: false,
@@ -1464,6 +1473,7 @@ impl Cx<'_> {
                 (Some(e), None) => {
                     let b = self.bind(e, &sc, &mut specs, &mode)?;
                     meta.fam = b.fam;
+                    meta.dec = b.dec;
                     meta.aff = b.aff;
                     meta.coll = b.collation();
                     if let Expr::Column { qualifier, name } = e {
@@ -2052,11 +2062,16 @@ impl Cx<'_> {
 
     fn bound(&self, b: B, fam: Fam, aff: char) -> Bound {
         let fam = if self.d == Dialect::Sqlite { Fam::Any } else { fam };
+        let dec = match &b {
+            B::Lit(Val::Dec(_, s)) | B::Scaled(_, s) => Some(*s),
+            _ => None,
+        };
         Bound {
             b,
             fam,
             aff,
             int: None,
+            dec,
             coll: None,
         }
     }
@@ -2232,6 +2247,7 @@ impl Cx<'_> {
                     fam: g.map_or(Fam::Any, |g| g.fam),
                     aff: g.map_or(' ', |g| g.aff),
                     int: g.and_then(|g| g.int),
+                    dec: g.and_then(|g| g.dec),
                     coll: g.and_then(|g| g.coll),
                 });
             }
@@ -2443,7 +2459,7 @@ impl Cx<'_> {
                     None => None,
                 };
                 let mut arms = Vec::with_capacity(whens.len());
-                let mut fams = Vec::new();
+                let (mut fams, mut scales) = (Vec::new(), Vec::new());
                 for (w, t) in whens {
                     let mut w = self.bind(w, sc, specs, mode)?;
                     let c = match &mut op {
@@ -2455,18 +2471,22 @@ impl Cx<'_> {
                     };
                     let t = self.bind(t, sc, specs, mode)?;
                     fams.push(t.fam);
+                    scales.push((t.fam, t.dec));
                     arms.push((w.b, t.b, c));
                 }
                 let otherwise = match otherwise {
                     Some(o) => {
                         let o = self.bind(o, sc, specs, mode)?;
                         fams.push(o.fam);
+                        scales.push((o.fam, o.dec));
                         Some(bx(o.b))
                     }
                     None => None,
                 };
                 let fam = self.common(&fams, "CASE")?;
-                self.bound(B::Case(op.map(|o| bx(o.b)), arms, otherwise, fam), fam, ' ')
+                let made = B::Case(op.map(|o| bx(o.b)), arms, otherwise, fam);
+                let scale = one_scale(fam, scales.into_iter());
+                self.bound(scaled(made, scale), fam, ' ')
             }
             Expr::Cast(x, ty) => {
                 let x = self.bind(x, sc, specs, mode)?;
@@ -2490,6 +2510,10 @@ impl Cx<'_> {
                     fam,
                     aff,
                     int: None,
+                    dec: match val::duck_type(&ty.name, &ty.args) {
+                        Some(val::DuckTy::Dec(_, s)) if d == Dialect::Duckdb => Some(s),
+                        _ => None,
+                    },
                     coll: x.coll,
                 }
             }
@@ -3097,7 +3121,10 @@ impl Cx<'_> {
             }
             _ => return refuse(format!("the function {upper}()")),
         };
-        let b = B::Func(f, bound.into_iter().map(|b| b.b).collect(), fam);
+        let scale = matches!(f, Func::Coalesce | Func::Extreme(..))
+            .then(|| one_scale(fam, bound.iter().map(|b| (b.fam, b.dec))))
+            .flatten();
+        let b = scaled(B::Func(f, bound.into_iter().map(|b| b.b).collect(), fam), scale);
         Ok(self.bound(b, fam, ' '))
     }
 
@@ -3283,6 +3310,14 @@ impl Cx<'_> {
             B::Fold(x, c) => c.fold(self.eval(x, row, g)?),
             B::Cast(x, name, args) => v(val::cast(&self.eval(x, row, g)?, name, args, d))?,
             B::Func(f, args, fam) => self.func(*f, args, *fam, row, g)?,
+            B::Scaled(x, scale) => match self.eval(x, row, g)? {
+                Val::Dec(x, s) if s < *scale => {
+                    let k = val::pow10(u32::from(scale.saturating_sub(s)));
+                    let x = k.and_then(|k| x.checked_mul(k));
+                    Val::Dec(v(x.ok_or("a DECIMAL out of its range".to_string()))?, *scale)
+                }
+                x => x,
+            },
             B::Sub(p) => self.sub(p, row, g)?,
             B::Calendar(op, a, c) => {
                 let (a, c) = (self.eval(a, row, g)?, self.eval(c, row, g)?);
@@ -3692,6 +3727,24 @@ fn common_fam(fams: &[Fam]) -> Option<Fam> {
     } else {
         Fam::Null
     }))
+}
+
+/// The digits after the point that the values of `parts` have together as a DuckDB `DECIMAL`: the most of any, a
+/// whole number having none; `None` where one is not known, or for another type.
+fn one_scale(fam: Fam, parts: impl Iterator<Item = (Fam, Option<u8>)>) -> Option<u8> {
+    if fam != Fam::Dec {
+        return None;
+    }
+    let of = |(f, s): (Fam, Option<u8>)| if f == Fam::Dec { s } else { Some(0) };
+    parts.map(of).try_fold(0, |most, s| Some(most.max(s?)))
+}
+
+/// `b` with its decimals at `scale`, when that is known.
+fn scaled(b: B, scale: Option<u8>) -> B {
+    match scale {
+        Some(s) => B::Scaled(Box::new(b), s),
+        None => b,
+    }
 }
 
 /// A DuckDB number cast to the common family of its CASE, COALESCE or UNION ALL.

@@ -9,7 +9,7 @@ use super::{
     Builtin, arg, b, columns, conv_err, count, func, items, list, mtype, name_taken, names, opt_number,
     out_of_range, position, record, reshape, tbl, text, unfold,
 };
-use crate::m::cols::{Col, Joined, Rows};
+use crate::m::cols::{Cells, Col, Joined, Rows};
 use crate::m::convert;
 use crate::m::eval::{Interp, TICKS_PER_MINUTE, compare_values, row_record, values_equal};
 use crate::m::value::{
@@ -309,6 +309,28 @@ pub(crate) fn with_rows(t: &Table, rows: Rows) -> Table {
         rows,
         keys: t.keys.clone(),
         partition: t.partition.clone(),
+        cube: None,
+    }
+}
+
+/// Whether some cell of `t` is an error.
+pub(crate) fn has_error(t: &Table) -> bool {
+    let is = |v: &Value| matches!(v, Value::Error(_));
+    match t.rows.held_cols() {
+        Some(cols) => cols
+            .iter()
+            .any(|c| c.has_odd() && c.cells().is_none_or(|c| c.odd().iter().any(is))),
+        None => t.rows.iter().flatten().any(is),
+    }
+}
+
+/// A table without rows whose columns have these names.
+pub(crate) fn of_names(names: &[Rc<str>]) -> Table {
+    Table {
+        columns: names.iter().map(|n| col(Rc::clone(n), MType::any())).collect(),
+        rows: Vec::new().into(),
+        keys: Vec::new(),
+        partition: None,
         cube: None,
     }
 }
@@ -620,6 +642,19 @@ fn to_columns(_: &mut Interp, a: &[Value]) -> Res<Value> {
 fn transform_rows(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0).plain())?;
     let f = func(arg(a, 1))?.clone();
+    let counted = interp.counted();
+    if !arg(a, 0).has_described_items()
+        && !(interp.describes && may_describe(interp, &f))
+        && let Some(made) = columns::transform_rows(interp, t, &f)?
+    {
+        if !(interp.describes && may_describe(interp, &f)) {
+            return Ok(Value::list(
+                (0..t.rows.len()).map(|row| made.value(row)).collect(),
+            ));
+        }
+        // a name it was the first to read has metadata, as in `add_column`
+        interp.set_counted(counted);
+    }
     let mut out = Vec::with_capacity(t.rows.len());
     map_rows(interp, arg(a, 0), &f, |_, _, r| {
         out.push(Value::store(r)?);
@@ -1107,21 +1142,32 @@ fn prefix_columns(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 // Rows.
 
 fn select_rows(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let t = tbl(arg(a, 0).plain())?.clone();
+    let mut t = tbl(arg(a, 0).plain())?.clone();
     let f = func(arg(a, 1))?.clone();
-    if !arg(a, 0).has_described_items()
-        && let Some(rows) = columns::filter(interp, &t, &f)?
-    {
-        return Ok(Value::table(with_rows(&t, rows)));
+    let mut source = arg(a, 0);
+    let tried;
+    if !source.has_described_items() {
+        if let Some((rows, whole)) = interp.rows_to_try(&t, &f)? {
+            interp.tick((rows.len() as u64).saturating_add(1))?;
+            t = Rc::new(sub_table(&t, &rows));
+            if whole {
+                return Ok(Value::Table(t));
+            }
+            tried = Value::Table(t.clone());
+            source = &tried;
+        }
+        if let Some(rows) = columns::filter(interp, &t, &f)? {
+            return Ok(Value::table(with_rows(&t, rows)));
+        }
     }
     let mut keep = Vec::new();
-    map_rows(interp, arg(a, 0), &f, |_, i, r| {
+    map_rows(interp, source, &f, |_, i, r| {
         if truthy(r.map(Value::bare))? {
             keep.push(i);
         }
         Ok(())
     })?;
-    Ok(arg(a, 0).describing_rows(Value::table(sub_table(&t, &keep)), keep))
+    Ok(source.describing_rows(Value::table(sub_table(&t, &keep)), keep))
 }
 
 fn add_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -1258,7 +1304,7 @@ fn sort(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 /// The rows of `t` in the order of `Table.Sort(t, v)`.
-fn sorted(interp: &mut Interp, t: &Table, v: &Value) -> Res<Vec<usize>> {
+pub(crate) fn sorted(interp: &mut Interp, t: &Table, v: &Value) -> Res<Vec<usize>> {
     let crit = criteria(t, v)?;
     match columns::order(interp, t, &crit)? {
         Some(order) => Ok(order),
@@ -1281,7 +1327,7 @@ pub(crate) fn top_rows(interp: &mut Interp, t: &Table, v: &Value, n: usize) -> R
     if let Some(rows) = columns::first_rows(interp, t, &crit, n)? {
         return Ok(Some(Value::table(sub_table(t, &rows))));
     }
-    let Some(mut heap) = TopRows::new(t, v, n, false)? else {
+    let Some(mut heap) = TopRows::new(t, v, n)? else {
         return Ok(None);
     };
     heap.push(interp, &t.rows)?;
@@ -1289,10 +1335,9 @@ pub(crate) fn top_rows(interp: &mut Interp, t: &Table, v: &Value, n: usize) -> R
 }
 
 /// The best `n` rows of a table by the criteria of `Table.Sort(t, v)`, found while the rows go
-/// by ([`top_rows`], and a CSV file read region by region: `eval::stream`): the keys of every
-/// row are read (raising what the sort raises) and only the best `n` rows are kept, ties in
-/// their input order as the stable sort keeps them.
-pub(crate) struct TopRows {
+/// by ([`top_rows`]): the keys of every row are read (raising what the sort raises) and only the best `n` are
+/// kept, ties in their input order as the stable sort keeps them.
+struct TopRows {
     crit: Vec<(Key, bool)>,
     /// The criteria's orders, descending or not.
     desc: Rc<[bool]>,
@@ -1302,13 +1347,11 @@ pub(crate) struct TopRows {
     /// The rows offered so far.
     seen: usize,
     heap: std::collections::BinaryHeap<Ranked>,
-    /// Keep the rows themselves (they are not all in memory), not only their keys.
-    keep: bool,
 }
 
 impl TopRows {
     /// The criteria `v` of `Table.Sort(t, v)`; `None` when it is a comparer (the caller sorts).
-    pub(crate) fn new(t: &Table, v: &Value, n: usize, keep: bool) -> Res<Option<Self>> {
+    fn new(t: &Table, v: &Value, n: usize) -> Res<Option<Self>> {
         if row_comparer(v).is_some() {
             return Ok(None);
         }
@@ -1321,12 +1364,11 @@ impl TopRows {
             n,
             seen: 0,
             heap: std::collections::BinaryHeap::new(),
-            keep,
         }))
     }
 
-    /// Offers the next rows of the table (after the rows already offered).
-    pub(crate) fn push(&mut self, interp: &mut Interp, rows: &Rows) -> Res<()> {
+    /// Offers the rows of the table.
+    fn push(&mut self, interp: &mut Interp, rows: &Rows) -> Res<()> {
         let log = 64 - (self.n as u64).leading_zeros() as u64;
         let names = Rc::clone(&self.names);
         for r in 0..rows.len() {
@@ -1348,18 +1390,14 @@ impl TopRows {
             }
             let index = self.seen;
             self.seen = self.seen.saturating_add(1);
-            let mut row = Ranked {
+            let row = Ranked {
                 key,
                 index,
                 desc: Rc::clone(&self.desc),
-                values: None,
             };
-            // the row is copied only when it is kept
             if self.heap.len() < self.n {
-                row.values = self.keep.then(|| rows.row(r));
                 self.heap.push(row);
             } else if self.heap.peek().is_some_and(|worst| row.cmp(worst).is_lt()) {
-                row.values = self.keep.then(|| rows.row(r));
                 self.heap.pop();
                 self.heap.push(row);
             }
@@ -1367,21 +1405,11 @@ impl TopRows {
         Ok(())
     }
 
-    /// How many rows were offered.
-    pub(crate) fn seen(&self) -> usize {
-        self.seen
-    }
-
-    /// The table `t`'s best rows, in order (the rows themselves when they were kept).
-    pub(crate) fn finish(self, t: &Table) -> Table {
-        let keep = self.keep;
+    /// The table `t`'s best rows, in order.
+    fn finish(self, t: &Table) -> Table {
         let best = self.heap.into_sorted_vec();
-        if !keep {
-            let order: Vec<usize> = best.iter().map(|r| r.index).collect();
-            return sub_table(t, &order);
-        }
-        let rows: Vec<Vec<Value>> = best.into_iter().filter_map(|r| r.values).collect();
-        with_rows(t, rows.into())
+        let order: Vec<usize> = best.iter().map(|r| r.index).collect();
+        sub_table(t, &order)
     }
 }
 
@@ -1390,8 +1418,6 @@ struct Ranked {
     key: Vec<Value>,
     index: usize,
     desc: Rc<[bool]>,
-    /// The row's values, when they are not all in memory (a streamed table).
-    values: Option<Vec<Value>>,
 }
 
 impl Ord for Ranked {
@@ -1423,7 +1449,7 @@ impl Eq for Ranked {}
 
 /// The criterion of `Table.Sort` when it is a two-argument comparer, alone (`f`) or with an
 /// order (`{f, Order.Descending}`): the comparer and whether the order is descending.
-fn row_comparer(v: &Value) -> Option<(Value, bool)> {
+pub(crate) fn row_comparer(v: &Value) -> Option<(Value, bool)> {
     let is_comparer = |f: &Value| matches!(f, Value::Function(_)) && Interp::arity(f) == 2;
     match v {
         f if is_comparer(f) => Some((f.clone(), false)),
@@ -1496,6 +1522,14 @@ fn plain_equation(t: &Table, by: &RowEquation) -> Res<Option<(Vec<usize>, bool)>
         Some((None, ci)) => Some(((0..t.columns.len()).collect(), ci)),
         Some((Some(names), ci)) => Some((names.iter().map(|n| index_of(t, n)).collect::<Res<_>>()?, ci)),
     })
+}
+
+/// The columns whose values `Table.Distinct(t, v)` compares as they are; `None` when it does something else.
+pub(crate) fn distinct_on(t: &Table, v: &Value) -> Option<Vec<usize>> {
+    match plain_equation(t, &RowEquation::parse(v).ok()?) {
+        Ok(Some((cols, false))) => Some(cols),
+        _ => None,
+    }
 }
 
 /// The first row of each set of rows the equation criterion `v` matches.
@@ -2000,7 +2034,11 @@ pub(crate) fn aggregate(
 
 /// The columns of a `Table.Group` by `key_cols` and the function of each aggregation
 /// `{name, function, type}`.
-fn aggregated(t: &Table, key_cols: &[usize], aggs: &[Vec<Value>]) -> Res<(Vec<Column>, Vec<Value>)> {
+pub(super) fn aggregated(
+    t: &Table,
+    key_cols: &[usize],
+    aggs: &[Vec<Value>],
+) -> Res<(Vec<Column>, Vec<Value>)> {
     let mut cols: Vec<Column> = key_cols
         .iter()
         .filter_map(|&c| t.columns.get(c).cloned())
@@ -2691,13 +2729,17 @@ fn split_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         Some(e) if [0.0, 1.0, 2.0].contains(&e) => e,
         Some(_) => return expr_err("The specified ExtraValues is invalid."),
     };
-    let split = if extra == 2.0 {
+    let split = if extra == 2.0 || (default.is_null() && !arg(a, 3).is_null()) {
         reshape::split(interp, &t, c, arg(a, 2), false)?
     } else {
         None
     };
+    let mut called = None;
+    if split.is_none() && extra == 2.0 && default.is_null() {
+        called = reshape::split_by(interp, &t, c, &splitter)?;
+    }
     let mut parts: Vec<Vec<Value>> = Vec::new();
-    if split.is_none() {
+    if split.is_none() && called.is_none() {
         for r in &t.rows {
             interp.tick(1)?;
             let cell = r.get(c).cloned().unwrap_or(Value::Null).check()?;
@@ -2714,7 +2756,13 @@ fn split_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let new_names: Vec<Rc<str>> = match arg(a, 3) {
         Value::Null => {
             let most = parts.iter().map(Vec::len).max().unwrap_or(1);
-            let n = split.as_ref().map_or(most, |s| s.most).max(1);
+            let by_function = called.as_ref().map(Vec::len);
+            let n = split
+                .as_ref()
+                .map(|s| s.most)
+                .or(by_function)
+                .unwrap_or(most)
+                .max(1);
             (1..=n).map(|i| Rc::from(format!("{name}.{i}"))).collect()
         }
         Value::Number(_) => (1..=column_count_arg(interp, arg(a, 3))?)
@@ -2734,8 +2782,30 @@ fn split_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     if let Some(split) = split
         && let Some(held) = t.rows.held_cols()
     {
+        if extra == 1.0 && split.most > w {
+            return expr_err("There were more columns in the result than expected.");
+        }
         let mut made = held.to_vec();
-        made.splice(c..=c, split.columns(w, &default));
+        made.splice(
+            c..=c,
+            match w.checked_sub(1).filter(|_| extra == 0.0) {
+                Some(last) => {
+                    let mut firsts = split.columns(last, &default);
+                    firsts.push(Rc::new(Col::Lists(split.rest(last))));
+                    firsts
+                }
+                None => split.columns(w, &default),
+            },
+        );
+        return make_rows(interp, cols, Rows::of_cols(t.rows.len(), made));
+    }
+    if let Some(mut called) = called
+        && let Some(held) = t.rows.held_cols()
+    {
+        let nulls = Rc::new(Col::Cells(Cells::nulls(t.rows.len())));
+        called.resize(w, nulls);
+        let mut made = held.to_vec();
+        made.splice(c..=c, called);
         return make_rows(interp, cols, Rows::of_cols(t.rows.len(), made));
     }
     let mut rows = Vec::with_capacity(t.rows.len());

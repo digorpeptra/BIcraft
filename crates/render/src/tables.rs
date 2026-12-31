@@ -971,7 +971,7 @@ pub fn grid_table(
     // Desktop 2.158: a report without a theme gets compact tables (columns sized to their
     // content, accent rules); themed reports get taller rows, a shaded header and banded rows
     let classic = ctx.classic;
-    // Fluent 2 (Power BI Desktop 2.160.1233.0, docs/render.md "Fluent 2 base theme"): rows of the
+    // Fluent 2 (Power BI Desktop 2.160.1233.0, docs/dev/render.md "Fluent 2 base theme"): rows of the
     // text's line and 4 px above and below, a header with 14 px below its text and a rule under
     // it, a total row 1 px taller under a rule, columns at their natural width
     let fluent = ctx.fluent2 && !classic;
@@ -1937,6 +1937,53 @@ pub(crate) fn not_computed(ctx: &Ctx<'_>) -> String {
     ctx.t("not_computed", "Not computed")
 }
 
+/// The total row under a table, as it is drawn: the engine's, else the sum of the rows where they add up to it, or
+/// that it was not computed. `table` is the visual's `format.table`; `None`: no total row.
+pub(crate) fn table_total(ds: &Dataset, table: &Value, ctx: &Ctx<'_>) -> Option<Vec<Cell>> {
+    let rows = &ds.rows;
+    // the visual's Totals switch (`total.totals`)
+    if rows.len() < 2 || table.get("totals").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let first = |i: usize| {
+        Cell::text(if i == 0 {
+            ctx.t("total", "Total")
+        } else {
+            String::new()
+        })
+    };
+    let cols = ds.cols.iter().enumerate();
+    // the engine's total row (evaluated like Desktop's, not added up) when it has one
+    if let Some(t) = ds.totals.as_ref().filter(|t| t.iter().any(|x| !x.is_null())) {
+        return Some(
+            cols.map(|(i, c)| match (t.get(i).filter(|x| !x.is_null()), &c.spark) {
+                // the total row's sparkline (Desktop draws one there)
+                (Some(x), Some(st)) => spark_cell(x, st, ctx),
+                (Some(x), None) if c.image => image_cell(x),
+                (Some(x), None) => Cell::text(fmt_cell(x, Some(&c.total_cf()), &ctx.loc, false)),
+                (None, _) => first(i),
+            })
+            .collect(),
+        );
+    }
+    let sums = |(i, c): (usize, &Col)| is_num_col(c, rows, i) && additive(c, ds) && !c.untotalled_at(0, 0);
+    if !cols.clone().any(|(i, c)| c.untotalled_at(0, 0) || sums((i, c))) {
+        return None;
+    }
+    Some(
+        cols.map(|(i, c)| {
+            if c.untotalled_at(0, 0) {
+                Cell::text(not_computed(ctx))
+            } else if sums((i, c)) {
+                Cell::text(fmt_val(sum_col(rows, i), Some(&c.total_cf()), &ctx.loc, false))
+            } else {
+                first(i)
+            }
+        })
+        .collect(),
+    )
+}
+
 pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     let cols: Vec<&Col> = ds.cols.iter().collect();
     let rows = &ds.rows;
@@ -1981,56 +2028,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                 .collect()
         })
         .collect();
-    let sums: Vec<bool> = cols
-        .iter()
-        .enumerate()
-        .map(|(i, c)| is_n.get(i).copied().unwrap_or(false) && additive(c, ds) && !c.untotalled_at(0, 0))
-        .collect();
-    let none_computed = cols.iter().any(|c| c.untotalled_at(0, 0));
-    // the engine's total row (evaluated like Desktop's, not added up) when it has one
-    let engine_total = ds.totals.as_ref().filter(|t| t.iter().any(|x| !x.is_null()));
-    let total: Option<Vec<Cell>> = if let Some(t) = engine_total {
-        (rows.len() > 1).then(|| {
-            cols.iter()
-                .enumerate()
-                .map(|(i, c)| match (t.get(i).filter(|x| !x.is_null()), &c.spark) {
-                    // the total row's sparkline (Desktop draws one there)
-                    (Some(x), Some(st)) => spark_cell(x, st, ctx),
-                    (Some(x), None) if c.image => image_cell(x),
-                    (Some(x), None) => Cell::text(fmt_cell(x, Some(&c.total_cf()), &ctx.loc, false)),
-                    (None, _) if i == 0 => Cell::text(ctx.t("total", "Total")),
-                    (None, _) => Cell::text(String::new()),
-                })
-                .collect()
-        })
-    } else {
-        (rows.len() > 1 && (none_computed || sums.iter().any(|x| *x))).then(|| {
-            cols.iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    if c.untotalled_at(0, 0) {
-                        Cell::text(not_computed(ctx))
-                    } else if sums.get(i).copied().unwrap_or(false) {
-                        Cell::text(fmt_val(sum_col(rows, i), Some(&c.total_cf()), &ctx.loc, false))
-                    } else {
-                        Cell::text(if i == 0 {
-                            ctx.t("total", "Total")
-                        } else {
-                            String::new()
-                        })
-                    }
-                })
-                .collect()
-        })
-    };
-    // the visual's Totals switch off (`total.totals`): no total row
-    let total = total.filter(|_| {
-        f.raw
-            .get("table")
-            .and_then(|t| t.get("totals"))
-            .and_then(Value::as_bool)
-            != Some(false)
-    });
+    let total = table_total(ds, f.raw.get("table").unwrap_or(&Value::Null), ctx);
     let n = cols.len();
     let mut lay = Layout::of(f, &|c| (c < n).then_some(c));
     lay.rows = ds.total_rows;
@@ -2105,7 +2103,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
 }
 
 /// The action buttons Power BI Desktop drew over a table or matrix visual in the Fluent 2 base
-/// theme (docs/render.md, "Line shapes, tables and slicers"): at the right of a 40 px band, each
+/// theme (docs/dev/render.md, "Line shapes, tables and slicers"): at the right of a 40 px band, each
 /// a 24 px button 8.7 px down (a 1 px #C7C7C7 outline, 4 px corners, a 16 px icon and 12 px
 /// text, 8.7 px inside; filled with the theme's `background` class, as Learn ties button fills:
 /// white in Fluent 2), 8 px apart: "Filter (n)", n the visual's own filters that hold a
@@ -2595,6 +2593,140 @@ pub(crate) fn prefix(row: &[Value], r_i: &[usize], d: usize) -> Vec<Value> {
         .collect()
 }
 
+/// Which totals of a matrix are drawn, and what they are called.
+pub(crate) struct TotalsShown {
+    rows: bool,
+    cols: bool,
+    row_label: Option<String>,
+    col_label: Option<String>,
+}
+
+impl TotalsShown {
+    /// The built-in matrix's, from its `format.table`.
+    pub(crate) fn of_table(table: &Value) -> TotalsShown {
+        let o = TotalsOpt::of_table(table);
+        TotalsShown {
+            rows: o.rows,
+            cols: o.cols,
+            row_label: o.row_label,
+            col_label: o.col_label,
+        }
+    }
+
+    /// Those of BIcraft Matrix, both called `label`.
+    pub(crate) fn of_ours(rows: bool, cols: bool, label: String) -> TotalsShown {
+        TotalsShown {
+            rows,
+            cols,
+            row_label: Some(label.clone()),
+            col_label: Some(label),
+        }
+    }
+}
+
+/// The subtotals and totals that a matrix draws for the members of rows `given` of its data, and its grand total
+/// last, as rows of texts beside those of `ds`: the total's name stands in the first column it adds up.
+pub(crate) fn matrix_totals(
+    ds: &Dataset,
+    shown: &TotalsShown,
+    given: &[Vec<Value>],
+    ctx: &Ctx<'_>,
+) -> Vec<Vec<String>> {
+    let of = |rc: &dyn Fn(Rc) -> bool| -> Vec<usize> {
+        let all = ds.cols.iter().enumerate();
+        all.filter(|(_, c)| rc(c.rc)).map(|(i, _)| i).collect()
+    };
+    let mut r_i = of(&|c| c == Rc::Cat);
+    let mut c_i = of(&|c| c == Rc::Col);
+    r_i.truncate(MAX_MATRIX_LEVELS);
+    c_i.truncate(MAX_MATRIX_LEVELS);
+    let v_i = of(&|c| !matches!(c, Rc::Cat | Rc::Col | Rc::Tip));
+    let (nr, nc) = (r_i.len(), c_i.len());
+    if v_i.is_empty() || ds.rows.is_empty() {
+        return Vec::new();
+    }
+    let cube = Cube::new(ds, &r_i, &c_i, &v_i, (nr, nc));
+    let word = |own: &Option<String>, per: &[LevelTotal], d: usize| {
+        let level = per.get(d).and_then(|l| l.label.clone());
+        level
+            .or_else(|| own.clone())
+            .unwrap_or_else(|| ctx.t("total", "Total"))
+    };
+    let on = |per: &[LevelTotal], d: usize| per.get(d).is_none_or(|l| l.show);
+    let mut out = Vec::new();
+    // a member whose own members are not shown has its values in their place, whatever the switches say
+    let row_shut = |row: &[Value], r: usize| {
+        r > 0 && !row_open(ds.row_exp.as_ref(), ds.row_levels, nr, &prefix(row, &r_i, r))
+    };
+    let col_shut = |row: &[Value], c: usize| {
+        c > 0
+            && !ds
+                .col_exp
+                .as_ref()
+                .is_some_and(|e| e.expanded(&prefix(row, &c_i, c), nc))
+    };
+    for r in (0..=nr).rev() {
+        let rows_on = r == nr || (shown.rows && on(&ds.row_level_totals, r));
+        for c in (0..=nc).rev() {
+            let cols_on = c == nc || (shown.cols && on(&ds.col_level_totals, c));
+            if (r, c) == (nr, nc) {
+                continue;
+            }
+            let mut seen = std::collections::HashSet::new();
+            for row in given {
+                if !(rows_on || row_shut(row, r)) || !(cols_on || col_shut(row, c)) {
+                    continue;
+                }
+                let at: Vec<usize> = r_i.iter().take(r).chain(c_i.iter().take(c)).copied().collect();
+                let key = path_key(at.iter().map(|i| row.get(*i).unwrap_or(&Value::Null)));
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let hit = cube.get(r, c, key);
+                let mut texts = vec![String::new(); ds.cols.len()];
+                let mut told = false;
+                for i in &v_i {
+                    let Some(col) = ds.cols.get(*i) else { continue };
+                    let text = if Cube::untotalled(ds, Some(col), (r, c), hit) {
+                        not_computed(ctx)
+                    } else if col.image || col.spark.is_some() {
+                        String::new()
+                    } else {
+                        hit.and_then(|h| Some((h.cells.get(*i).filter(|x| !x.is_null())?, h.cf(ds, *i))))
+                            .map(|(x, cf)| fmt_cell(x, cf.as_ref(), &ctx.loc, false))
+                            .unwrap_or_default()
+                    };
+                    told |= !text.is_empty();
+                    if let Some(t) = texts.get_mut(*i) {
+                        *t = text;
+                    }
+                }
+                if !told {
+                    continue;
+                }
+                for i in at {
+                    let x = row.get(i).unwrap_or(&Value::Null);
+                    let cf = ds.cols.get(i).map(Col::cf);
+                    if let Some(t) = texts.get_mut(i) {
+                        *t = fmt_cell(x, cf.as_ref(), &ctx.loc, false);
+                    }
+                }
+                let names = [
+                    (r_i.get(r), word(&shown.row_label, &ds.row_level_totals, r)),
+                    (c_i.get(c), word(&shown.col_label, &ds.col_level_totals, c)),
+                ];
+                for (i, name) in names {
+                    if let Some(t) = i.and_then(|i| texts.get_mut(*i)) {
+                        *t = name;
+                    }
+                }
+                out.push(texts);
+            }
+        }
+    }
+    out
+}
+
 pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     let (cols, rows) = (&ds.cols, &ds.rows);
     let is_n: Vec<bool> = cols
@@ -3043,9 +3175,19 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     // the row headers are grid column 0; a value field's width goes to each of its columns
     let first_row = r_i.first().copied();
     let mut lay = Layout::of(f, &|c| (Some(c) == first_row).then_some(0));
-    let by_data = Layout::of(f, &|c| (c < cols.len()).then_some(c)).widths;
+    let by_data = Layout::of(f, &|c| (c < cols.len()).then_some(c));
+    // (its alignment too)
+    for (dc, al) in by_data.align {
+        let columns = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, sj))| v_i.get(*sj) == Some(&dc));
+        for (g, _) in columns {
+            lay.align.insert(g.saturating_add(1), al);
+        }
+    }
     lay.widths.clear();
-    for (dc, w) in by_data {
+    for (dc, w) in by_data.widths {
         if Some(dc) == first_row {
             lay.widths.insert(0, w);
         } else if let Some(j) = v_i.iter().position(|x| *x == dc) {

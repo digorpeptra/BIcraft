@@ -1,6 +1,6 @@
 //! Matrix cells, scatter points and table rows of numbers and dates against what Power BI
 //! Desktop 2.161.851.0 saved and drew (`tests/desktop/highlights_g29.json`,
-//! docs/interaction-oracle.md "Matrix cells, scatter points, bookmark options"): the bookmark a
+//! docs/dev/interaction-oracle.md "Matrix cells, scatter points, bookmark options"): the bookmark a
 //! selection gives (its `highlight`, `options` and `explorationState.version`), Desktop's own
 //! bookmarks applied back, and how a highlight from another visual draws a ribbon chart, a
 //! combo's line and a pie's labels. Desktop is never needed: the corpus is our recorded data.
@@ -316,7 +316,7 @@ fn highlighted_ribbons_combo_lines_and_pie_labels_draw_as_desktop() {
             }
         }
         // the ribbon chart's value axis, drawn as a column chart's: its last tick 2K over a
-        // tallest column of 2 020, as Desktop drew it on this page (G196, docs/render.md
+        // tallest column of 2 020, as Desktop drew it on this page (G196, docs/dev/render.md
         // "Highlights in ribbon charts, combo lines and pies")
         let top_tick = img
             .texts

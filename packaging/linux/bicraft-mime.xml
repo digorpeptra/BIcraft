@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- The file types the BIcraft desktop app opens, for the shared MIME database
-     (installed as share/mime/packages/io.github.digorpeptra.bicraft.xml; docs/releasing.md). -->
+     (installed as share/mime/packages/io.github.digorpeptra.bicraft.xml; docs/dev/releasing.md). -->
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-pbix">
     <comment>Power BI report</comment>

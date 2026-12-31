@@ -1,4 +1,4 @@
-//! Report-derived aggregations kept between sessions (`docs/storage-engine.md`, "Kept between
+//! Report-derived aggregations kept between sessions (`docs/dev/storage-engine.md`, "Kept between
 //! sessions"): the aggregations built for one fact are written to one file of a per-user cache
 //! folder, named by the identity of the data (the `DataModel` part's size and CRC-32, or the
 //! project's data files), the model's structure (tables, columns, relationships: not its
@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::super::super::crc_file::{In, Out, with_its_crc};
 use super::super::super::super::store::ColData;
@@ -122,8 +123,13 @@ impl Place {
         path.parent()
             .and_then(|dir| self.home.ready(Kind::Aggregations, dir))
             .ok_or_else(|| std::io::Error::other("no folder"))?;
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
+        // (a name of its own: two threads may keep the same file at once)
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let tmp = path.with_extension(format!(
+            "tmp{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let r = write(&tmp).and_then(|()| std::fs::rename(&tmp, path));
         if r.is_err() {
             let _ = std::fs::remove_file(&tmp);

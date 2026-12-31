@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the colours a conditional
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): the colours a conditional
 // format sets row by row (the format pane's fx: a rule on a data view wildcard selector, the
 // public API's ConstantOrRule). Power BI evaluates the rule for every category and gives each its
 // colour in the first category's `objects`; read here as `{"object.property": ["#RRGGBB" | null,

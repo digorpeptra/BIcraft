@@ -1,0 +1,14 @@
+{
+  "bicraft_identity": 1,
+  "name": "Comic",
+  "settings": {
+    "fills": {"kind": "dotted", "color1": "#1545B8", "color2": "#C4281A", "color3": "#0B7A4B", "color4": "#8A2BB0", "paper": "#FFFFFF"},
+    "edges": {"color": "#111111", "width": 3},
+    "bars": {"round": 0},
+    "title": {"show": true, "family": "'Arial Black', 'Segoe UI Black', Impact, sans-serif", "weight": 900, "size": 30, "capitals": true, "color": "#111111"},
+    "values": {"family": "'Arial Black', 'Segoe UI Black', Impact, sans-serif", "weight": 900, "size": 15, "color": "#111111"},
+    "names": {"family": "'Segoe UI', Arial, sans-serif", "weight": 700, "size": 13, "capitals": true, "color": "#111111"},
+    "ground": {"color": "#FFFFFF", "margin": 14, "edgeColor": "#111111", "edgeWidth": 3, "shadow": "hard", "shadowColor": "#111111", "shadowSize": 6, "page": "#FFE36B", "grid": "none", "axisColor": "#111111", "axisWidth": 3},
+    "accent": {"on": "largest", "color": "#F0442E"}
+  }
+}

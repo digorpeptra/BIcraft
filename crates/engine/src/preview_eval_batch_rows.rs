@@ -1,4 +1,4 @@
-//! Rows of a table as filters in the plan by blocks (`docs/batch-evaluation.md`, "Rows as filters"): a row filters its table and
+//! Rows of a table as filters in the plan by blocks (`docs/dev/batch-evaluation.md`, "Rows as filters"): a row filters its table and
 //! each table it leads to, by the key of each; where a table has no key, its rows are held as they are, and what reads the table
 //! starts from them.
 //!
@@ -528,18 +528,23 @@ impl Run<'_, '_, '_> {
         Ok(made)
     }
 
-    /// The rows of `home` in the tables `t` of `f`, as filters: on it and on the tables they lead to but `spared` ([`Run::spared`]).
+    /// The rows of `home` in the tables `t` of `f`, as filters: on it and on the tables they lead to but `spared` ([`Run::spared`]),
+    /// by the relationships `rels` (`None`: those in use in `f`).
     pub(super) fn rows_filters(
         &mut self,
         t: &Tables,
         home: TabId,
         spared: &HashSet<TabId>,
+        rels: Option<&[RelOverride]>,
         f: &Rc<Frame>,
     ) -> Out<(Vec<Among>, Option<Rowed>)> {
         let Some((_, rows)) = &t.rel.model else {
             return refuse("rows of a table that are not its own as a filter");
         };
-        let base = f.ctx.base.child();
+        let mut base = f.ctx.base.child();
+        if let Some(rels) = rels {
+            base.rels = rels.to_vec();
+        }
         let from = self.origin(home, &base.rels);
         let odd = match spared.is_empty() {
             true => self.unmatched(&base, home, rows)?,
@@ -894,11 +899,10 @@ impl Run<'_, '_, '_> {
                 continue;
             }
             let led = self.led_once(&ctx.base, t, l.col, &None)?;
-            let (_, place) = self.ordered(l.col)?;
             let held = |i: &usize| {
                 let k = cell.get(*i).and_then(|c| of.get(*c as usize)).copied();
                 let code = rows.get(*i).and_then(|r| led.get(*r as usize)).copied();
-                l.holds(k, code, &place)
+                l.holds(k, code)
             };
             let kept: Vec<usize> = (0..rows.len()).filter(held).collect();
             (rows, cell) = picked(&rows, &cell, &kept);

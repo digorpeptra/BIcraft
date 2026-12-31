@@ -462,6 +462,27 @@ fn the_search_button_opens_the_palette() {
     assert!(h.state().palette.is_none());
 }
 
+/// What a server serves to its editors alone is not in a reader's palette, asked by its name or not.
+#[test]
+fn a_readers_palette_has_no_command_of_the_editors() {
+    let mut h = app(Caps::DESKTOP);
+    let listed = |app: &App| -> Vec<&'static str> {
+        ["", "history", "recoverable", "reader state"]
+            .iter()
+            .flat_map(|q| crate::palette::rows(app, q))
+            .map(|r| r.id)
+            .collect()
+    };
+    let all = listed(h.state());
+    h.state_mut().access = Some("reader".into());
+    let readers = listed(h.state());
+    for id in registry::EDITORS {
+        assert!(all.contains(id), "{id}");
+        assert!(!readers.contains(id), "{id}");
+    }
+    assert!(readers.contains(&"model.summary"));
+}
+
 /// The model diagram's menus list the objects their commands act on: a table's hierarchies,
 /// the background's queries, roles and cultures; a pick runs the command on that object.
 #[test]

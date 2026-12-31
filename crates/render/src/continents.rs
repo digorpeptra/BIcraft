@@ -163,15 +163,25 @@ pub fn view(c: usize) -> Option<Bounds> {
 
 /// Whether the piece of country `n` around `at` is of continent `c`: French Guiana is of South
 /// America and Réunion of Africa, though France is of Europe.
-pub fn holds(c: usize, n: &Nation, (lon, lat): (f64, f64)) -> bool {
-    let own = match towns().continent(&n.adm0) {
+pub fn holds(c: usize, n: &Nation, at: (f64, f64)) -> bool {
+    let own = own(n, at);
+    CONTINENTS.get(c).is_some_and(|c| c.of.contains(&own))
+}
+
+/// The bundle's number of the continent the piece of country `n` around (`lon`, `lat`) is of (0: none).
+pub(crate) fn own(n: &Nation, (lon, lat): (f64, f64)) -> u8 {
+    match towns().continent(&n.adm0) {
         EUROPE if lat >= 27.0 => EUROPE,
         EUROPE if lon > -30.0 => 1,
         EUROPE if lat < 10.0 => 7,
         EUROPE => 5,
         own => own,
-    };
-    CONTINENTS.get(c).is_some_and(|c| c.of.contains(&own))
+    }
+}
+
+/// What the packaged map is given of each continent: the numbers it holds, its names and its code.
+pub(crate) fn table() -> impl Iterator<Item = (&'static [u8], &'static [&'static str], &'static str)> {
+    CONTINENTS.iter().map(|c| (c.of, c.names, c.code))
 }
 
 /// The middle of some bounds.
