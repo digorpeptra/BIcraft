@@ -2,7 +2,7 @@
 //! and the MCP calls of the README, `docs/` and `skills/` are run on synthetic files in a temporary
 //! folder, and the commands, options and parameters named in the text, in `bicraft-cli help` and in
 //! each command's own documentation are checked against what the program accepts, and the buttons
-//! named in the user guide against the interface (docs/ci.md, "The documented commands").
+//! named in the user guide against the interface (docs/dev/checks.md, "The documented commands").
 //!
 //! Role: validate command (cli, mcp)
 
@@ -49,6 +49,12 @@ const KINDS: &[&str] = &["kind", "action"];
 /// Commands that serve until they are stopped.
 const SERVES: &[&str] = &["view", "serve", "controller", "lsp"];
 
+/// The table that holds every option of `bicraft-cli serve`.
+const SETTINGS: &str = "docs/server/settings.md";
+
+/// Pages a program writes from the registry.
+const GENERATED: &[&str] = &["docs/agents/commands-ui.md", crate::command_reference::DOC];
+
 /// Commands whose exit code 1 is an answer ("some are unused", "conflicts are left"), not a failure.
 const VERDICTS: &[&str] = &["unused", "merge"];
 
@@ -87,7 +93,10 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     }
     for doc in documents(&root)?.iter().filter(|d| d.contains(&only)) {
         let text = std::fs::read_to_string(root.join(doc)).map_err(|e| format!("{doc}: {e}"))?;
-        check.document(doc, &text)?;
+        // (the parameters page is the commands' own text, which `own_docs` checks)
+        if doc != crate::command_reference::DOC {
+            check.document(doc, &text)?;
+        }
         if doc.starts_with(guide::PAGES) {
             for (line, name) in guide::unknown(&text, &phrases) {
                 check
@@ -95,8 +104,11 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
                     .push(format!("{doc}:{line}: the interface has no `{name}`"));
             }
         }
-        // the generated table names every command and explains none
-        if doc != "docs/commands-ui.md" {
+        if doc == SETTINGS {
+            check.settings(&text);
+        }
+        // the generated pages hold every command by themselves
+        if !GENERATED.contains(&doc.as_str()) {
             all += &text;
         }
     }
@@ -245,6 +257,14 @@ impl<'a> Check<'a> {
             if !has_word(all, &name) {
                 self.problems.push(format!("`{name}` is in no document"));
             }
+        }
+    }
+
+    /// Every option of `bicraft-cli serve` is in the table of the settings.
+    fn settings(&mut self, text: &str) {
+        for o in missing_settings(&self.help, text) {
+            self.problems
+                .push(format!("{SETTINGS}: `{o}` of `bicraft-cli serve` is not there"));
         }
     }
 
@@ -679,6 +699,21 @@ fn missing(shown: &str, printed: &str) -> Vec<String> {
         true => (words(shown), words(printed)),
     };
     shown.difference(&printed).cloned().collect()
+}
+
+/// The options `help` gives `bicraft-cli serve` that no row of the table in `text` names.
+fn missing_settings(help: &str, text: &str) -> Vec<String> {
+    let rows: String = text
+        .lines()
+        .filter(|l| l.starts_with('|'))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    help_options(help)
+        .into_iter()
+        .filter(|(cmd, _)| *cmd == ["serve"])
+        .flat_map(|(_, options)| options)
+        .filter(|o| !has_word(&rows, o))
+        .collect()
 }
 
 /// Whether `text` holds `word` on its own.

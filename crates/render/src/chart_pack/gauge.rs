@@ -1,4 +1,4 @@
-//! BIcraft Gauge / KPI+ (docs/formats/chart-pack.md "Gauge / KPI+"): one value against its
+//! BIcraft Gauge / KPI+ (docs/formats/waterfall-gauge.md "Gauge / KPI+"): one value against its
 //! range (minimum, up to three thresholds, maximum, each from a role or the format pane), the
 //! range drawn as free colour bands, a target marker and the variance from the target or the
 //! previous value, in four styles: a radial arc, a linear bullet, a KPI card, or the trend over its
@@ -262,7 +262,7 @@ impl G {
 /// Bold's bands behind the one colour: greys from the lowest band up, lighter one by one.
 fn staged_band(k: &Look, j: usize) -> Option<String> {
     k.staged()
-        .then(|| mix(k.label, &k.surface, 0.76 + 0.06 * j.min(3) as f64))
+        .then(|| mix(&k.label, &k.surface, 0.76 + 0.06 * j.min(3) as f64))
 }
 
 /// A text card of the gauge's (`<prefix>Family`, `<prefix>Size`, `<prefix>Color`) over `size`
@@ -285,7 +285,7 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
     let o = options_of(input);
     let lang = lang_of(input);
     // the value's text: the Data labels card (its size -1 when not set)
-    let tl = text_in(input, "labels", -1.0, k.label);
+    let tl = text_in(input, "labels", -1.0, &k.label);
     let rows = rows_of(input, MAX_ROWS);
     let pts: Vec<Pt> = keep
         .iter()
@@ -453,7 +453,7 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         opt_color(o, "goodColor", GOOD[i]),
         opt_color(o, "badColor", BAD[i]),
     ];
-    let scale_ink = opt_color(o, "scaleColor", k.text);
+    let scale_ink = opt_color(o, "scaleColor", &k.text);
     Some(G {
         ticks,
         spark_lo: (lo, fmt_value(lo, &scale_f, lang)),
@@ -466,10 +466,10 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         edges,
         bands,
         value_fill,
-        target_fill: opt_color(o, "targetFill", k.label),
+        target_fill: opt_color(o, "targetFill", &k.label),
         target_w: opt_num(o, "targetWidth", 1.0, 10.0, k.target_width()),
-        needle_ink: opt_color(o, "needleColor", k.label),
-        tick_ink: opt_color(o, "tickColor", k.text),
+        needle_ink: opt_color(o, "needleColor", &k.label),
+        tick_ink: opt_color(o, "tickColor", &k.text),
         st: label_opts(o, "scaleLabel", k.tick, &scale_ink),
         rt: label_opts(o, "targetLabel", k.tick, &scale_ink),
         scale_ink,
@@ -626,7 +626,7 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         if !s.is_empty() {
             out.hit(g.row as i64, g.value_hit());
             out.prims.push(dressed(
-                text_w(w / 2.0, h / 2.0, s, vs, k.label, "middle", 0.0, 700),
+                text_w(w / 2.0, h / 2.0, s, vs, &k.label, "middle", 0.0, 700),
                 &g.tl,
             ));
         }
@@ -651,13 +651,14 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     let r1 = big_r - thick * margin;
     if fv > 0.0 {
         out.hit(g.row as i64, g.value_hit());
-        let a = arc(cx, cy, r0, r1, 0.0, fv, &g.value_fill);
+        let a = arc(cx, cy, r0, r1, 0.0, fv, &g.value_fill).marked(crate::identity::Mark::Block);
         out.prims.push(if g.lit { dim(a) } else { a });
         if let Some(hv) = g.hv {
             let fh = g.frac(hv);
             if fh > 0.0 {
                 out.hit(g.row as i64, g.value_hit());
-                out.prims.push(arc(cx, cy, r0, r1, 0.0, fh, &g.value_fill));
+                out.prims
+                    .push(arc(cx, cy, r0, r1, 0.0, fh, &g.value_fill).marked(crate::identity::Mark::Block));
             }
         }
     }
@@ -783,8 +784,10 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     ));
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
-        out.prims
-            .push(dressed(text_w(cx, vy, s, vs, k.label, "middle", 0.0, 700), &g.tl));
+        out.prims.push(dressed(
+            text_w(cx, vy, s, vs, &k.label, "middle", 0.0, 700),
+            &g.tl,
+        ));
     }
     // the target's number between the minimum and the maximum
     let reads = !k.earlier
@@ -857,7 +860,7 @@ fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
         out.prims.push(dressed(
-            text_w(PAD + 2.0, hy, s, vs, k.label, "start", 0.0, 700),
+            text_w(PAD + 2.0, hy, s, vs, &k.label, "start", 0.0, 700),
             &g.tl,
         ));
     }
@@ -997,7 +1000,7 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
         let ink = if g.lit && g.hv.is_none() {
-            mix(k.label, &k.surface, 0.6)
+            mix(&k.label, &k.surface, 0.6)
         } else {
             k.label.to_string()
         };
@@ -1136,7 +1139,7 @@ fn zone_style(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
         out.prims.push(dressed(
-            text_w(left, hy, s, vs, k.label, "start", 0.0, 700),
+            text_w(left, hy, s, vs, &k.label, "start", 0.0, 700),
             &g.tl,
         ));
     }
@@ -1164,7 +1167,7 @@ fn zone_style(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
         if !long.is_empty() && !since.is_empty() {
             said.insert(0, visual_words::fill(lang, long, &[since]));
         }
-        let ink = if now == 0 { k.text } else { ink_of(now) };
+        let ink = if now == 0 { &*k.text } else { ink_of(now) };
         let fits = |room: f64| said.iter().find(|s| est(s, k.name) <= room).cloned();
         if let Some(s) = fits(inner - wide - beside) {
             out.prims.push(text_w(
@@ -1414,6 +1417,8 @@ fn grid(n: usize, w: f64, h: f64) -> (usize, f64, f64) {
 fn shifted(mut p: Prim, dx: f64, dy: f64) -> Prim {
     let mv = |x: &mut f64, d: f64| *x = r2(*x + d);
     match &mut p {
+        // (a gauge draws none)
+        Prim::Bands { .. } | Prim::Icon { .. } => {}
         Prim::Rect { x, y, .. } | Prim::Text { x, y, .. } => {
             mv(x, dx);
             mv(y, dy);
@@ -1523,7 +1528,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 oy + 3.0 + k.name / 2.0,
                 s,
                 k.name,
-                k.label,
+                &k.label,
                 "middle",
                 0.0,
                 600,
@@ -1676,11 +1681,8 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
         list.push(Target {
             rows: row.map(|r| vec![r]).unwrap_or_default(),
             prims: vec![prim],
-            at: Vec::new(),
             tip,
-            faded: false,
-            send: None,
-            stop: None,
+            ..Target::default()
         });
     }
     list

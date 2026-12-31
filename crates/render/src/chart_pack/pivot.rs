@@ -33,6 +33,11 @@ pub(crate) struct Pivot {
     total: String,
 }
 
+/// The key of the first `d` members of row `r` in the columns `c_i` ([`prefix`]).
+fn at_key(r: &[Value], c_i: &[usize], d: usize) -> String {
+    path_key(c_i.iter().take(d).map(|i| r.get(*i).unwrap_or(&Value::Null)))
+}
+
 /// The column member paths in the data, `d` deep, in the order the rows give them once sorted by
 /// the columns' own order.
 fn members(ds: &Dataset, c_i: &[usize], d: usize, ctx: &Ctx<'_>) -> Vec<Vec<Value>> {
@@ -40,8 +45,8 @@ fn members(ds: &Dataset, c_i: &[usize], d: usize, ctx: &Ctx<'_>) -> Vec<Vec<Valu
     let mut out: Vec<Vec<Value>> = ds
         .rows
         .iter()
+        .filter(|r| seen.insert(at_key(r, c_i, d)))
         .map(|r| prefix(r, c_i, d))
-        .filter(|p| seen.insert(path_key(p.iter())))
         .take(MAX_COLS)
         .collect();
     out.sort_by(|a, b| {
@@ -57,6 +62,15 @@ fn members(ds: &Dataset, c_i: &[usize], d: usize, ctx: &Ctx<'_>) -> Vec<Vec<Valu
     out
 }
 
+/// The totals' name: the reader's own word, else Total.
+pub(crate) fn total_name(input: &Value) -> String {
+    let own = options_of(input).get("totalLabel").and_then(Value::as_str);
+    match super::table::line_of(own.unwrap_or(""), 200).trim() {
+        "" => word(lang_of(input), "Total").to_string(),
+        t => t.to_string(),
+    }
+}
+
 impl Pivot {
     /// Adds the layout's `body`, `cols`, `names`, `formats` and `rowName` to `input`, from `ds`.
     pub(crate) fn read(input: &mut Value, ds: &Dataset, ctx: &Ctx<'_>) -> Pivot {
@@ -66,24 +80,21 @@ impl Pivot {
         let (nr, nc) = (r_i.len(), c_i.len());
         let o = options_of(input).clone();
         let lang = lang_of(input);
-        // the totals' name: the reader's own word, else Total
-        let total = o.get("totalLabel").and_then(Value::as_str).unwrap_or("");
-        let total = match super::table::line_of(total, 200).trim() {
-            "" => word(lang, "Total").to_string(),
-            t => t.to_string(),
-        };
+        let total = total_name(input);
         let cube = Cube::new(ds, &r_i, &c_i, &v_i, (nr, nc));
         // a member's name, written with its column's format
-        let name = |c: &[usize], l: usize, x: &Value| {
-            let f = c
-                .get(l)
-                .and_then(|i| ds.cols.get(*i))
-                .map_or("", |c| c.fmt.as_str());
-            let one = json!({"formats": [f], "lang": lang});
+        let written = |c: &[usize]| -> Vec<Value> {
+            c.iter()
+                .map(|i| ds.cols.get(*i).map_or("", |c| c.fmt.as_str()))
+                .map(|f| json!({"formats": [f], "lang": lang}))
+                .collect()
+        };
+        let (row_formats, col_formats) = (written(&r_i), written(&c_i));
+        let name = |formats: &[Value], l: usize, x: &Value| {
             if x.is_null() {
                 word(lang, "(Blank)").to_string()
             } else {
-                value_text(&one, 0, Some(x), None)
+                value_text(formats.get(l).unwrap_or(&Value::Null), 0, Some(x), None)
             }
         };
         // the columns: every member with its own members, then its subtotal, the grand total last
@@ -122,18 +133,18 @@ impl Pivot {
             stack.extend(below.into_iter().rev().map(|p| (p, false)));
         }
         // the columns past the limit, a value each
-        let deepest: HashSet<String> = ds
-            .rows
-            .iter()
-            .map(|r| path_key(prefix(r, &c_i, nc).iter()))
-            .collect();
+        let deepest: HashSet<String> = ds.rows.iter().map(|r| at_key(r, &c_i, nc)).collect();
         let drawn = slots.iter().filter(|(_, closing)| !closing).count();
         let cols_left = deepest.len().saturating_sub(drawn).saturating_mul(v_i.len());
         let mut numbers: HashMap<String, usize> = HashMap::new();
         let mut cols = Vec::new();
         let mut heads: Vec<Value> = Vec::new();
         for (p, closing) in slots {
-            let mut path: Vec<String> = p.iter().enumerate().map(|(l, x)| name(&c_i, l, x)).collect();
+            let mut path: Vec<String> = p
+                .iter()
+                .enumerate()
+                .map(|(l, x)| name(&col_formats, l, x))
+                .collect();
             let mut ids: Vec<usize> = Vec::new();
             for d in 1..=p.len() {
                 let next = numbers.len();
@@ -222,7 +233,7 @@ impl Pivot {
                     Some(false) => "closed",
                     None => "",
                 };
-                let label = p.last().map(|x| name(&r_i, l, x)).unwrap_or_default();
+                let label = p.last().map(|x| name(&row_formats, l, x)).unwrap_or_default();
                 line(l, &label, state, false, p)
             })
             .collect();
@@ -339,7 +350,7 @@ impl Pivot {
                 ("row", Some((path, state))) if !path.is_empty() => {
                     let mut info = json!({"path": path, "open": state});
                     if let HitAction::Send { action, .. } = ctx.ix.select(&point) {
-                        info["select"] = action;
+                        info["select"] = Value::clone(&action);
                     }
                     ctx.ix.menu("matrix_row", info)
                 }

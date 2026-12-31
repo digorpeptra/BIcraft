@@ -5,7 +5,9 @@
 "use strict";
 
 import { MAX_ROWS } from "./runtime/cuts";
-import { PAD, circle, dressed, est, fit, line, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, r2, rect, respelled, rowsOf, text } from "./kit";
+import { PAD, cellText, circle, dressed, est, fit, line, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, r2, rect, respelled, rowsOf, text } from "./kit";
+import { bare } from "./runtime/icon_list";
+import { marked } from "./runtime/marks";
 import { Kept } from "./runtime/direction";
 import { Look, bold, color, onColor, pushCard, textW, tile } from "./runtime/style";
 import { BAR, Drawn, firstOf, heading, lineOf, optsOf, say, scrollBar, valueText, whole, zone } from "./parts";
@@ -31,6 +33,8 @@ export interface Item {
     row: number;
     key: string;
     label: string;
+    /** What a search looks in. */
+    find: string;
 }
 
 export function itemsOf(input: any): Item[] {
@@ -41,7 +45,9 @@ export function itemsOf(input: any): Item[] {
         const key = itemKey(rows[i][0]);
         if (!seen.has(key)) {
             seen.add(key);
-            out.push({ row: i, key, label: valueText(input, 0, rows[i][0], null) });
+            const label = valueText(input, 0, rows[i][0], null);
+            // (an icon may stand in the place of the name)
+            out.push({ row: i, key, label, find: (bare(label) || lineOf(cellText(rows[i][0]), 200)).toLowerCase() });
         }
     }
     return out;
@@ -142,7 +148,7 @@ export function layoutSlicer(input: any, w: number, h: number): Drawn {
         y += bh + 6;
     }
     const q = query.toLowerCase();
-    const items = q === "" ? all : all.filter((i) => i.label.toLowerCase().indexOf(q) >= 0);
+    const items = q === "" ? all : all.filter((i) => i.find.indexOf(q) >= 0);
     // "Select all" first, over every value
     const lead = optBool(o, "selectAll", false) && !single && q === "" ? 1 : 0;
     const on = lead > 0 ? all.filter(isOn).length : 0;
@@ -202,7 +208,7 @@ export function layoutSlicer(input: any, w: number, h: number): Drawn {
             if (!(bw >= 6)) {
                 return out;
             }
-            const p = tile(k, PAD + (i % c) * (bw + gap), y + row * pitch, bw, pitch - gap, e.state === 1 ? ink : back !== "" ? back : k.surface, 6, false);
+            const p = marked(tile(k, PAD + (i % c) * (bw + gap), y + row * pitch, bw, pitch - gap, e.state === 1 ? ink : back !== "" ? back : k.surface, 6, false), "plate");
             p.stroke = e.state === 0 ? edge : ink;
             p.sw = e.state === 2 ? 2 : 1;
             out.prims.push(p);

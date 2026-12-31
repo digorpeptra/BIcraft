@@ -1002,7 +1002,7 @@ pub(super) fn compute(
     }
     // columns alone whose combinations are the detail table's rows: they stay related to it, and it stays
     // filtered by what the aggregation table's Group by columns would replace
-    let listed = super::listed_table(model, v, applied).is_some_and(|t| detail_of(&t));
+    let listed = super::listed_table(model, v).is_some_and(|t| detail_of(&t));
     let replaced = |f: &FieldRef| match f {
         FieldRef::Column { table, column } => p
             .swaps

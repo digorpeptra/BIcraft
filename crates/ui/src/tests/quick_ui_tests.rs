@@ -53,7 +53,13 @@ fn session() -> Session {
 }
 
 fn app(lang: &str) -> Harness<'static, App> {
-    let mut app = App::new(lang, engine_shell(Caps::DESKTOP, session)).with_sync_render();
+    app_of(session(), lang)
+}
+
+fn app_of(s: Session, lang: &str) -> Harness<'static, App> {
+    let s = std::cell::RefCell::new(Some(s));
+    let given = move || s.borrow_mut().take().unwrap_or_else(session);
+    let mut app = App::new(lang, engine_shell(Caps::DESKTOP, given)).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
     let mut h = harness(app, (1400.0, 900.0));
     for _ in 0..200 {
@@ -224,6 +230,7 @@ fn new_customers_correlation_and_fiscal_year_send_their_inputs() {
         picked: Vec::new(),
         name: String::new(),
         problem: None,
+        compares: None,
     };
     let c = call(
         &dialog(
@@ -264,4 +271,54 @@ fn new_customers_correlation_and_fiscal_year_send_their_inputs() {
     )
     .unwrap();
     assert_eq!(c.params["params"]["year_end_month"], json!(6.0));
+}
+
+/// A ranking without a previous value offers to make one: the measure of the year before, bound where
+/// the ranking reads it.
+#[test]
+fn a_ranking_makes_its_previous_period() {
+    let mut s = session();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let card = s
+        .execute(
+            "visual.add",
+            &json!({"page": page, "visual_type": "bicraftCard", "x": 10, "y": 10, "width": 400, "height": 300,
+                    "fields": [{"role": "category", "field": "Sales[Product]"}, {"role": "values", "field": "[Total]"}]}),
+        )
+        .unwrap()["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.execute(
+        "visual.format",
+        &json!({"page": page, "visual": card, "objects": [{"object": "ranking", "property": "show", "value": true}]}),
+    )
+    .unwrap();
+    let mut h = app_of(s, "en-US");
+    h.state_mut().cmd.visual = Some(crate::ribbon::VisualSel {
+        page: page.clone(),
+        visual: card.clone(),
+    });
+    crate::format_pane::open_format(h.state_mut());
+    steps(&mut h, 4);
+    let label = "Compare with a previous period…";
+    h.get_by_label(label).scroll_to_me();
+    steps(&mut h, 3);
+    click(&mut h, label);
+    click(&mut h, "Date");
+    click(&mut h, "Sales · Date");
+    click(&mut h, "OK");
+    steps(&mut h, 8);
+    let p = last_sent(&h, "measure.quick").unwrap();
+    assert_eq!(
+        p,
+        json!({"kind": "previous_period", "params": {"base": "[Total]", "date": "Sales[Date]", "period": "year"}})
+    );
+    let bound = last_sent(&h, "visual.bind").unwrap();
+    assert_eq!(
+        (&bound["visual"], &bound["role"]),
+        (&json!(card), &json!("previous"))
+    );
+    assert!(h.state().error.is_none(), "{:?}", h.state().error);
+    assert!(h.query_by_label(label).is_none(), "it has one now");
 }

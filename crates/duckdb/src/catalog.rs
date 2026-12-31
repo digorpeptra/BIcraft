@@ -1,5 +1,5 @@
 //! The catalog of a DuckDB database: its schemas, its tables with their columns, and its views
-//! (docs/formats/duckdb.md, *Catalog*). A view whose query is `SELECT * FROM` one table is
+//! (docs/formats/duckdb.md, *Serialization*). A view whose query is `SELECT * FROM` one table is
 //! read as that table; other views are listed but BIcraft does not run their SQL.
 //!
 //! Role: parse duckdb table column

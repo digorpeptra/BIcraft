@@ -182,7 +182,8 @@ mod tests {
     }
 
     /// The page says the visuals make no network call: no privilege asked for, and nothing in
-    /// their scripts that could make one.
+    /// their scripts that could make one. One visual opens a link its reader clicks, through Power
+    /// BI, which asks first: the page says that too.
     #[test]
     fn no_visual_can_reach_the_network() {
         for v in exported("network") {
@@ -195,10 +196,12 @@ mod tests {
                 "EventSource",
                 "sendBeacon",
                 "importScripts",
-                "launchUrl",
             ] {
                 assert!(!js.contains(call), "{}: {call}", v.display);
             }
+            // (the look whether the host has it, and the call in the handler of a click)
+            let links = if v.display == "BIcraft Line / Area+" { 2 } else { 0 };
+            assert_eq!(js.matches("launchUrl").count(), links, "{}: launchUrl", v.display);
         }
     }
 }

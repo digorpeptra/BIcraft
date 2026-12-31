@@ -1,5 +1,5 @@
 //! A filter table over columns of several tables whose rows are not every combination of their values
-//! (`docs/storage-engine.md`, "Values kept together"; G491): the ranges and years a visual
+//! (`docs/dev/engine.md`, "Filters on several columns together"; G491): the ranges and years a visual
 //! filtered by a measure keeps, `TREATAS({("A", 2024), ("B", 2025)}, Product[Range], 'Date'[Year])`.
 //! Role: filter table column
 //!
@@ -11,9 +11,12 @@
 //! applies the selections of a page.
 //!
 //! Where no table leads to all of them (respondents in several panels, through a bridge), each is filtered by its part, and
-//! `SUMMARIZECOLUMNS` by these columns gives no group that the filter does not hold (Power BI Desktop 2.161.851.0, G771).
+//! `SUMMARIZECOLUMNS` by these columns gives no group that the filter does not hold (Power BI Desktop 2.161.851.0, G771). A
+//! table that the filters of several of them reach sees a row where one row of the filter shows it: a respondent of two panels
+//! meets a pair by one of them (the same, G986). It is what any of its rows shows, each a filter of its own
+//! ([`Engine::across_mask`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 
@@ -21,6 +24,15 @@ use super::comboset::{ComboSet, Read};
 use super::tuples::{Held, Tuples};
 use super::{ColId, Combos, Engine, FCtx, FKind, Fail, Filter, TCol, Tab, TabId, V, hops_to, lineage_at};
 use crate::preview::limit;
+
+/// Most different values of one side of a filter across a bridge: the filters around are read once for each.
+const MOST_ACROSS: usize = 4096;
+
+/// Fewest rows of a filter across a bridge that are looked for in one pass: a scan for each is less work for a few.
+const FEWEST_AT_ONCE: usize = limit(8, 2);
+
+/// Most masks kept of the filters across a bridge.
+const MASKS_KEPT: usize = 4;
 
 /// Fewest rows of a table held as codes whose filters are made from them.
 const MIN_CODED: usize = limit(64, 2);
@@ -95,7 +107,12 @@ impl Together {
         }
     }
 
-    fn holds(&self, combo: &Vec<u32>) -> bool {
+    /// The columns whose values it keeps together.
+    pub(super) fn columns(&self) -> &[ColId] {
+        &self.cols
+    }
+
+    pub(super) fn holds(&self, combo: &Vec<u32>) -> bool {
         match &self.kept {
             Kept::Listed(kept) => kept.contains(combo),
             Kept::Numbered(kept) => kept.holds(combo.iter().copied()),
@@ -104,6 +121,244 @@ impl Together {
 }
 
 impl Engine<'_, '_> {
+    /// The tables of the columns that the filter `f` of `fc` keeps together, where no table leads to all of them: they are related
+    /// through a bridge. `None`: another filter.
+    pub(super) fn bridged_by(&self, fc: &FCtx, f: &Filter) -> Result<Option<Vec<TabId>>, Fail> {
+        let FKind::Together(k) = &f.kind else {
+            return Ok(None);
+        };
+        let mut tables: Vec<TabId> = Vec::new();
+        for c in &k.cols {
+            let home = self.col_table(*c)?;
+            if !tables.contains(&home) {
+                tables.push(home);
+            }
+        }
+        let path = self.expanded_in(fc, f.table);
+        let led = tables.iter().all(|x| path.iter().any(|(d, _)| d == x));
+        Ok((!led).then_some(tables))
+    }
+
+    /// Whether a filter of `fc` is on tables that a bridge relates.
+    pub(super) fn holds_across(&self, fc: &FCtx) -> Result<bool, Fail> {
+        for f in &fc.filters {
+            if self.bridged_by(fc, f)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The filters of `fc` on the columns of `t` alone, which narrow the values it gives a grouping. Of a filter across a bridge that is the
+    /// part on `t`: which of its rows another table's show is told of the groups, not of the values they are made of.
+    pub(super) fn on_its_own(&self, fc: &FCtx, t: TabId) -> FCtx {
+        let mut own = fc.on_table(t);
+        own.filters
+            .retain(|f| !matches!(self.bridged_by(fc, f), Ok(Some(_))));
+        own
+    }
+
+    /// `fc` without the filters across a bridge all of whose columns are among `groups`: the groups listed are then held to these filters
+    /// by [`Engine::combos_together`], and which rows they show need not be told before. `None`: there is none.
+    pub(super) fn without_listed(&self, fc: &FCtx, groups: &[ColId]) -> Result<Option<FCtx>, Fail> {
+        let mut kept = Vec::with_capacity(fc.filters.len());
+        for f in &fc.filters {
+            let told = f.cols.iter().all(|c| groups.contains(c)) && self.bridged_by(fc, f)?.is_some();
+            if !told {
+                kept.push(f.clone());
+            }
+        }
+        Ok((kept.len() < fc.filters.len()).then(|| FCtx {
+            filters: kept,
+            ..fc.child()
+        }))
+    }
+
+    /// The filters of `fc` on tables that a bridge relates, of which two or more reach `t`, by place.
+    pub(super) fn across(&mut self, fc: &FCtx, t: TabId) -> Result<Vec<usize>, Fail> {
+        let mut out = Vec::new();
+        for (i, f) in fc.filters.iter().enumerate() {
+            let Some(tables) = self.bridged_by(fc, f)? else {
+                continue;
+            };
+            let reach = self.reached_by(fc, t)?;
+            let met = (tables.iter()).filter(|x| **x == t || reach.get(**x) == Some(&true));
+            if met.count() > 1 {
+                out.push(i);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The tables whose filters reach `t` in `fc`.
+    fn reached_by(&mut self, fc: &FCtx, t: TabId) -> Result<Arc<Vec<bool>>, Fail> {
+        if self.store.is_some() {
+            return self.reach(fc, t);
+        }
+        let (mut seen, mut visited) = (vec![false; self.tabs.len()], vec![false; self.tabs.len()]);
+        self.walk(
+            fc,
+            t,
+            None,
+            &mut visited,
+            0,
+            None,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut seen,
+        );
+        Ok(Arc::new(seen))
+    }
+
+    /// Which rows of `t` the filters of `fc` across a bridge show: those that one row of each shows, with the other filters that reach
+    /// `t` through a bridge too. A filter on a table that a row of `t` leads to one row of says the same of the row whichever row of the
+    /// filter shows it: it is read apart, with the others of `t`. `None`: there is no such filter.
+    pub(super) fn across_mask(&mut self, fc: &FCtx, t: TabId) -> Result<Option<Arc<Vec<bool>>>, Fail> {
+        let across = self.across(fc, t)?;
+        if across.is_empty() {
+            return Ok(None);
+        }
+        let led = self.expanded_in(fc, t);
+        let mut own = fc.child();
+        let mut at = 0usize;
+        own.filters.retain(|f| {
+            let place = at;
+            at = at.saturating_add(1);
+            across.contains(&place) || !led.iter().any(|(d, _)| *d == f.table)
+        });
+        // (the same for every scan of the question; the general evaluator, the judge of the tests, keeps nothing)
+        let keeps = self.store.is_some();
+        let mut h = std::hash::DefaultHasher::new();
+        (t, super::storage::rel_key(&own)).hash(&mut h);
+        for f in own.filters.iter().filter(|_| keeps) {
+            (f.table, self.filter_fp(f)?).hash(&mut h);
+        }
+        let key = h.finish();
+        if let Some((_, m)) = self.across_masks.iter().find(|(k, _)| keeps && *k == key) {
+            return Ok(Some(Arc::clone(m)));
+        }
+        let mut all: Option<Vec<bool>> = None;
+        for i in self.across(&own, t)? {
+            let Some(FKind::Together(k)) = own.filters.get(i).map(|f| f.kind.clone()) else {
+                continue;
+            };
+            let m = self.shown_across(&own, t, i, &k)?;
+            super::and_into(&mut all, m);
+        }
+        let Some(all) = all else { return Ok(None) };
+        let n = all.len();
+        let m = Arc::new(all);
+        self.hold_mask(&m, &move || {
+            format!("the {n} rows that a filter across a bridge shows")
+        })?;
+        if self.across_masks.len() >= MASKS_KEPT {
+            self.across_masks.remove(0);
+        }
+        if keeps {
+            self.across_masks.push((key, Arc::clone(&m)));
+        }
+        Ok(Some(m))
+    }
+
+    /// The rows of `t` that a row of `k`, the filter of `fc` at the place `i`, shows.
+    fn shown_across(&mut self, fc: &FCtx, t: TabId, i: usize, k: &Together) -> Result<Vec<bool>, Fail> {
+        // (the table of the fewest values: a filter is made for each of them)
+        let mut of: Vec<(TabId, Vec<usize>)> = Vec::new();
+        for (at, c) in k.cols.iter().enumerate() {
+            let home = self.col_table(*c)?;
+            match of.iter_mut().find(|(x, _)| *x == home) {
+                Some((_, places)) => places.push(at),
+                None => of.push((home, vec![at])),
+            }
+        }
+        let mut combos = k.combos();
+        // (those that the filters on one of these columns alone leave: a cell of one member asks for its own)
+        for (at, c) in k.cols.iter().enumerate() {
+            for f in fc.filters.iter().filter(|f| f.cols.as_slice() == [*c]) {
+                let kept = |code: u32| match &f.kind {
+                    FKind::Code(x) => code == *x,
+                    FKind::Codes(all) => all.get(code as usize) == Some(&true),
+                    _ => true,
+                };
+                combos.retain(|combo| combo.get(at).is_none_or(|code| kept(*code)));
+            }
+        }
+        self.tick(combos.len().saturating_mul(k.cols.len()))?;
+        let pick = |combo: &Vec<u32>, at: &[usize]| -> Vec<u32> {
+            at.iter().filter_map(|i| combo.get(*i).copied()).collect()
+        };
+        let different = |at: &[usize]| combos.iter().map(|c| pick(c, at)).collect::<HashSet<_>>().len();
+        let Some((least, (_, own))) = of
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, at))| different(at.as_slice()))
+        else {
+            return super::internal();
+        };
+        let mut parts: HashMap<Vec<u32>, Vec<&Vec<u32>>> = HashMap::new();
+        for combo in &combos {
+            parts.entry(pick(combo, own)).or_default().push(combo);
+        }
+        if parts.len() > MOST_ACROSS {
+            return super::unsupported(format!(
+                "a filter of more than {MOST_ACROSS} values of tables that a bridge relates: filter one of the two tables"
+            ));
+        }
+        let mut all = Vec::with_capacity(parts.len());
+        for (value, combos) in parts {
+            let mut each = fc.child();
+            if i < each.filters.len() {
+                each.filters.remove(i);
+            }
+            for (j, (home, at)) in of.iter().enumerate() {
+                let cols: Vec<ColId> = at.iter().filter_map(|i| k.cols.get(*i).copied()).collect();
+                let kept = match j == least {
+                    true => HashSet::from([value.clone()]),
+                    false => combos.iter().map(|c| pick(c, at)).collect(),
+                };
+                each.filters.push(Filter {
+                    table: *home,
+                    cols: Arc::new(cols.clone()),
+                    kind: FKind::Together(Arc::new(Together::new(cols, kept))),
+                });
+            }
+            // (three tables or more: the values of the others go together still)
+            if of.len() > 2 {
+                let rest: Vec<usize> = (0..k.cols.len()).filter(|i| !own.contains(i)).collect();
+                let cols: Vec<ColId> = rest.iter().filter_map(|i| k.cols.get(*i).copied()).collect();
+                let kept = combos.iter().map(|c| pick(c, &rest)).collect();
+                let table = of
+                    .iter()
+                    .enumerate()
+                    .find(|(j, _)| *j != least)
+                    .map(|(_, (x, _))| *x);
+                each.filters.extend(table.map(|table| Filter {
+                    table,
+                    cols: Arc::new(cols.clone()),
+                    kind: FKind::Together(Arc::new(Together::new(cols, kept))),
+                }));
+            }
+            all.push(each);
+        }
+        if self.store.is_some() && all.len() >= FEWEST_AT_ONCE {
+            return self.shown_in_any(&all, t);
+        }
+        let n = self.rows(t)?;
+        let mut any = vec![false; n.saturating_add(1)];
+        for each in &all {
+            match self.mask(each, t)? {
+                None => any.fill(true),
+                Some(m) => {
+                    self.tick(n)?;
+                    for (a, b) in any.iter_mut().zip(m.iter()) {
+                        *a |= *b;
+                    }
+                }
+            }
+        }
+        Ok(any)
+    }
+
     /// The filters of `rows` over the columns `lineage` of several tables (see the module's notes).
     pub(super) fn together_filters(
         &mut self,

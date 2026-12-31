@@ -1,4 +1,4 @@
-//! Where a server's connectors go (docs/server-mode.md, "Where the connectors connect"): the network
+//! Where a server's connectors go (docs/dev/server-mode.md, "Where the connectors connect"): the network
 //! the operator allows, never the machine that serves nor its link, whatever name, redirect or
 //! protocol leads there. A process has one such rule, so these tests are a binary of their own.
 

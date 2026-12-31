@@ -1,8 +1,9 @@
-//! The UI control channel (ROADMAP M11.6, docs/desktop.md "Control channel", docs/webui.md): an
+//! The UI control channel (ROADMAP M11.6, docs/dev/interface.md "The control channel", docs/dev/interface.md,
+//! "Control channel in the browser"): an
 //! agent drives the running app and looks at it, through the same code as a person's clicks.
 //! Opt-in in every shell, never OS-level synthetic input.
 //!
-//! The protocol is the Crafting Apps' JSON-lines shape (DeckCraft's `docs/control-protocol.md`):
+//! The protocol is the Crafting Apps' JSON-lines shape (DeckCraft's `control-protocol.md`):
 //! one request object `{"id", "method", "params", "token"}`, one reply
 //! `{"id", "ok": true, "result"}` or `{"id", "ok": false, "error"}`. This module is the part both
 //! shells share: [`parse`] checks a request, [`Job`] carries it to the window, and [`pump`] runs
@@ -52,7 +53,7 @@ const SHOT_SECS: f64 = 10.0;
 const WAIT_SECS: f64 = 55.0;
 
 /// The methods, their parameters and what they do (`methods` returns this list;
-/// docs/desktop.md has the same table).
+/// docs/dev/interface.md, "The control channel" has the same table).
 pub const METHODS: &[(&str, &str, &str)] = &[
     ("methods", "", "this list"),
     (
@@ -811,17 +812,20 @@ fn data_pending(snap: &Value) -> bool {
         return true;
     }
     let pages = snap.pointer("/report/pages").and_then(Value::as_array);
-    pages.into_iter().flatten().any(|p| {
-        let visuals = p.get("visuals").and_then(Value::as_array);
-        visuals.into_iter().flatten().any(|v| {
-            let bound = v
-                .get("fields")
-                .and_then(Value::as_array)
-                .is_some_and(|f| !f.is_empty());
-            (bound && v.get("data").is_none_or(Value::is_null))
-                || v.get("bound_pending").is_some()
-                || crate::last_state::kept(v)
-        })
+    pages.into_iter().flatten().any(page_waits)
+}
+
+/// The same, of a page of a snapshot.
+pub(crate) fn page_waits(page: &Value) -> bool {
+    let visuals = page.get("visuals").and_then(Value::as_array);
+    visuals.into_iter().flatten().any(|v| {
+        let bound = v
+            .get("fields")
+            .and_then(Value::as_array)
+            .is_some_and(|f| !f.is_empty());
+        (bound && v.get("data").is_none_or(Value::is_null))
+            || v.get("bound_pending").is_some()
+            || crate::last_state::kept(v)
     })
 }
 
@@ -838,7 +842,7 @@ fn page_shown(app: &App, name: &str) -> bool {
 
 // --- ui.set ---------------------------------------------------------------------------------
 
-const SET_KEYS: [&str; 10] = [
+const SET_KEYS: [&str; 11] = [
     "doc",
     "theme",
     "logo",
@@ -849,6 +853,7 @@ const SET_KEYS: [&str; 10] = [
     "model",
     "ribbonTab",
     "buildTab",
+    "play",
 ];
 
 /// `ui.set`: applies each key as its click does, in a fixed order. Returns the page asked for
@@ -952,7 +957,7 @@ pub(crate) fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, S
             // the selection belongs to the page shown: the rest waits for the new one
             let rest: Map<String, Value> = o
                 .iter()
-                .filter(|(k, _)| ["visual", "model", "ribbonTab", "buildTab"].contains(&k.as_str()))
+                .filter(|(k, _)| ["visual", "model", "ribbonTab", "buildTab", "play"].contains(&k.as_str()))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             return Ok(Some((name, Value::Object(rest))));
@@ -1041,6 +1046,9 @@ pub(crate) fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, S
                 );
             }
         }
+    }
+    if let Some(p) = o.get("play") {
+        crate::play::set(app, p)?;
     }
     Ok(wait_page.map(|p| (p, json!({}))))
 }
@@ -1303,6 +1311,7 @@ pub fn inspect(app: &App, ctx: &egui::Context) -> Value {
         })),
         "confirm": app.confirm.is_some(),
         "popup": app.popup.is_some(),
+        "play": crate::play::inspect(app),
         "access": app.access,
         "error": app.error,
         "status": app.status,

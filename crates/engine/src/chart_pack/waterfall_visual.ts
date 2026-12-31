@@ -1,4 +1,4 @@
-// BIcraft Waterfall+ (docs/formats/chart-pack.md "Waterfall+"): the `IVisual` class. The roles
+// BIcraft Waterfall+ (docs/formats/waterfall-gauge.md "Waterfall+"): the `IVisual` class. The roles
 // category, group, subtotal, target and values (up to eight measures); ./waterfall lays out the
 // steps, subtotals, total and target. A step selects its row; with several measures, its measure
 // (`withMeasure`), and broken down by category, its row and its measure. Subtotals, the total and
@@ -10,7 +10,7 @@ import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructor
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, ownFormatsOf, lineOptions, lineStyleItems, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, optNum, linkInk } from "./kit";
-import { Look, bold, color as colorOf, minimal, mix, targetWidth } from "./runtime/style";
+import { Look, bold, color as colorOf, minimal, mix, seen, targetWidth } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
 import { DECREASE, INCREASE, MAX_MEASURES, fmtNum, layoutWaterfall, pctText, signed } from "./waterfall";
 import { objectValue, rowFormat } from "./runtime/data";
@@ -282,8 +282,8 @@ export class Visual extends PackVisual implements IVisual {
         const colors = card("colors", L("Colors"), [
             group("colors_group", L("Colors"), [
                 dropdown("colors", "colorBy", L("Color by"), choice(dv, "colors", "colorBy", COLOR_BY), items(COLOR_BY)),
-                colorRule("colors", "increase", L("Increase"), objectValue(dv, "colors", "increase", bold(k) ? colorOf(k, 0) : INCREASE)),
-                colorRule("colors", "decrease", L("Decrease"), objectValue(dv, "colors", "decrease", bold(k) ? colorOf(k, 1) : DECREASE)),
+                colorRule("colors", "increase", L("Increase"), objectValue(dv, "colors", "increase", bold(k) ? colorOf(k, 0) : seen(k, INCREASE))),
+                colorRule("colors", "decrease", L("Decrease"), objectValue(dv, "colors", "decrease", bold(k) ? colorOf(k, 1) : seen(k, DECREASE))),
                 colorMeasure("colors", "total", L("Total"), total),
                 colorMeasure("colors", "subtotal", L("Subtotal"), objectValue(dv, "colors", "subtotal", mix(total, "#FFFFFF", 0.35))),
                 number("colors", "ruleValue", L("Rule threshold"), objectValue(dv, "colors", "ruleValue", 0)),

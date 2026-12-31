@@ -560,3 +560,105 @@ fn a_packed_file_is_listed_from_its_start_and_loaded_past_the_cap_of_one_held_wh
     o.limits = crate::Limits::default();
     assert!(super::load_m_with(&l.items[0].m, &o).is_err());
 }
+
+/// A web page saved on the disk lists its tables, whether it says what it is or has a workbook's name, as the
+/// exports of many programs do.
+#[test]
+fn a_page_saved_on_the_disk_lists_its_tables() {
+    let page = "<html><head><meta charset=\"utf-8\"></head><body><h1>Relevé</h1><table><caption>Dépôts</caption>\
+                <tr><th>Ville</th><th>Unités</th></tr><tr><td>Nîmes</td><td>12</td></tr>\
+                <tr><td>Metz</td><td>7</td></tr></table></body></html>";
+    for name in ["page.html", "page.HTM", "export.xls"] {
+        let (l, t) = listed(name, page.as_bytes());
+        assert_eq!(l.items[0].name, "Dépôts", "{name}");
+        assert_eq!(
+            t[0].columns()[0].values[0],
+            CellValue::Text("Nîmes".into()),
+            "{name}"
+        );
+        assert_eq!(t[0].columns()[1].values[1], CellValue::Int(7), "{name}");
+    }
+}
+
+/// What a file's numbers may be in another culture is asked once, with the columns it is about.
+#[test]
+fn a_files_culture_is_asked_once() {
+    let rows = "a;b;c;d\n1.234;2.345;x;05/01/2026\n3.456;4.567;y;06/02/2026\n";
+    let (l, _) = listed("measures.csv", rows.as_bytes());
+    let told: Vec<_> = l
+        .doubts
+        .iter()
+        .map(|(_, d)| (d.column.as_str(), d.kind, d.also.clone()))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("a", DoubtKind::Separator, vec!["b".to_string()]),
+            ("d", DoubtKind::DayMonth, vec![]),
+        ]
+    );
+    assert!(l.doubts[0].1.message().starts_with("`a`, `b`: `1.234`"));
+}
+
+/// Columns that touch have no space to be found by: their places are given. A later line whose value goes over
+/// a cut is told, with its number.
+#[test]
+fn the_places_of_columns_are_given_or_checked_to_the_end() {
+    let dir = TempDir::new("real_shapes_places");
+    let path = dir.join("touching.txt");
+    std::fs::write(&path, "IDQTYNAME \nA1012Lyon  \nB2 7 Nice  \n").unwrap();
+    let o = SourceOptions {
+        file_roots: vec![dir.path().to_path_buf()],
+        culture: Some("en-US".into()),
+        ..SourceOptions::default()
+    };
+    let nav = NavOptions {
+        starts: Some(vec![0, 2, 5]),
+        ..NavOptions::default()
+    };
+    let l = list(NavKind::Csv, path.to_str().unwrap(), &o, &nav).unwrap();
+    let t = super::load_m_with(&l.items[0].m, &o).unwrap();
+    assert_eq!(names(&t), ["ID", "QTY", "NAME"]);
+    assert_eq!(t.columns()[1].values, [CellValue::Int(12), CellValue::Int(7)]);
+    assert_eq!(t.columns()[2].values[1], CellValue::Text("Nice".into()));
+
+    let line = |i: usize| format!("AB{i:07}  {:<12} {:>9}\n", ["NORTH PIER", "BAY"][i % 2], i % 977);
+    let mut text: String = (0..30_000).map(line).collect();
+    text.push_str("AB0030000  THE VERY LONG VALLEY 12\n");
+    let (l, _) = listed("stations.txt", text.as_bytes());
+    let d = &l.doubts[0].1;
+    assert_eq!((d.kind, d.row, d.count), (DoubtKind::Crossed, 30_001, 1), "{d:?}");
+}
+
+/// Files of old programs: lines that end with a carriage return alone, a first line that names the delimiter
+/// over any number of columns, and numbers with decimal commas lined up with spaces.
+#[test]
+fn files_of_old_programs_keep_their_headers_and_columns() {
+    let (l, t) = listed("mac.csv", b"id,note,units\r1,\"two\rlines\",3\r2,b,4\r");
+    assert_eq!(names(&t[0]), ["id", "note", "units"], "{}", l.items[0].m);
+    assert_eq!((t[0].row_count(), blanks(&t[0], "units")), (2, 0));
+    assert_eq!(t[0].columns()[1].values[0], CellValue::Text("two\rlines".into()));
+    let (_, t) = listed("title.csv", b"The year\r\rid,units,note\r1,3,a\r2,4,b\r3,5,c\r");
+    assert_eq!((names(&t[0]), t[0].row_count()), (vec!["id", "units", "note"], 3));
+
+    let (l, t) = listed("told.csv", b"sep=;\na;b;c;d\n1;2;3;x\n4;5;6;y\n");
+    assert_eq!(names(&t[0]), ["a", "b", "c", "d"], "{}", l.items[0].m);
+    assert_eq!(t[0].columns()[3].values[1], CellValue::Text("y".into()));
+
+    let place = ["LYON", "NICE", "METZ"];
+    let line = |i: usize| format!("{:<4}{:<8}{:>9},{:02}  {}\n", i, place[i % 3], i * 37, i, i * 2);
+    let text: String = (1..9).map(line).collect();
+    let (l, t) = listed("lined.txt", text.as_bytes());
+    assert_eq!(
+        (t[0].columns().len(), t[0].row_count()),
+        (4, 8),
+        "{}",
+        l.items[0].m
+    );
+    // an empty line is a row, as in Power Query, and is told
+    let (l, t) = listed("end.csv", b"a,b\n1,2\n\n3,4\n\n\n");
+    let told: Vec<_> = l.doubts.iter().map(|(_, d)| (d.kind, d.row, d.count)).collect();
+    assert_eq!((t[0].row_count(), told), (5, vec![(DoubtKind::Blank, 2, 3)]));
+    let (_, t) = listed("commas.csv", b"1,2\n3,4\n5,6\n");
+    assert_eq!(t[0].columns().len(), 2);
+}

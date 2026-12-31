@@ -1,4 +1,4 @@
-//! Key tips on the ribbon (docs/desktop.md, "Keyboard navigation"): Alt pressed and released
+//! Key tips on the ribbon (docs/dev/interface.md, "Moving the focus"): Alt pressed and released
 //! alone (or F10) shows a letter over each ribbon tab; typing a tab's letter selects it and shows
 //! a letter over each of its buttons; typing a button's letter runs what a click on it runs (the
 //! same command id, its menu for a menu button). Escape backs out one level, Alt, F10 or a click

@@ -1,4 +1,4 @@
-//! BIcraft's seventeen own visuals at twelve sizes, from 120 x 80 to a whole page, over the data
+//! BIcraft's nineteen own visuals at twelve sizes, from 120 x 80 to a whole page, over the data
 //! that makes room scarce: 1, 3, 30 and 300 items, short names and very long ones, negative values
 //! and blanks. The renderer's tests check what is drawn; the engine's, that the packaged TypeScript
 //! draws the same.
@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 
 /// Every kind: the chart pack's, the table pack's, the statistical ones and the Spec visual.
-pub const KINDS: [&str; 17] = [
+pub const KINDS: [&str; 19] = [
     "org",
     "venn",
     "mekko",
@@ -19,6 +19,8 @@ pub const KINDS: [&str; 17] = [
     "card",
     "slicer",
     "matrix",
+    "map",
+    "ring",
     "histogram",
     "bullet",
     "dumbbell",
@@ -70,6 +72,22 @@ pub fn modes(kind: &str) -> Vec<(&'static str, Value)> {
             ),
         ],
         "sankey" => vec![("bold", json!({"stylePreset": "bold"}))],
+        "map" => vec![
+            ("flows", json!({"mapStyle": "flows"})),
+            ("areas", json!({"mapStyle": "areas"})),
+            ("density", json!({"mapStyle": "density"})),
+        ],
+        "ring" => vec![
+            (
+                "pie",
+                json!({"innerRadius": 0, "labelPlace": "inside", "sort": "data"}),
+            ),
+            ("legend", json!({"labelPlace": "legend", "corner": 100, "gap": 6})),
+            (
+                "values",
+                json!({"labelFigures": "both", "maxParts": 24, "middleFigure": "largest"}),
+            ),
+        ],
         "scatter" => vec![
             (
                 "marginals",
@@ -305,6 +323,27 @@ pub fn input(kind: &str, d: Data, night: bool, rtl: bool) -> Value {
                           "names": ["Item", "Region", "Amount"]}),
         "sankey" => json!({"rows": rows(&|i| json!([d.name(i), d.series(i), d.value(i)])),
                            "names": ["Item", "Region", "Amount"]}),
+        "map" => {
+            let places = [
+                "France",
+                "Japan",
+                "United States",
+                "Chile",
+                "Kenya",
+                "Fiji",
+                "Norway",
+                "Texas",
+                "Bretagne",
+                "Lyon",
+                "Sydney",
+            ];
+            json!({"rows": rows(&|i| {
+                let from = if d.long && i % 3 == 1 { d.name(i) } else { json!(places[i % places.len()]) };
+                json!([from, null, null, places[(i * 7 + 3) % places.len()], d.series(i), d.value(i)])
+            }), "names": ["Item", "", "", "To", "Region", "Amount"]})
+        }
+        "ring" => json!({"rows": rows(&|i| json!([d.name(i), d.value(i)])), "names": ["Item", "Amount"],
+                         "formats": ["", "#,0"]}),
         "calendar" => json!({"rows": rows(&|i| json!([day(i), d.value(i)])), "names": ["Day", "Amount"]}),
         "scatter" => json!({"rows": rows(&|i| json!([d.name(i), d.series(i), i, d.value(i), null])),
                             "names": ["Item", "Region", "Rank", "Amount", ""], "options": {"labelMode": "top"}}),

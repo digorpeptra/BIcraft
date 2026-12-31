@@ -1,4 +1,4 @@
-//! Authentication of `bicraft-cli serve` and the workspace ACL (docs/auth.md).
+//! Authentication of `bicraft-cli serve` and the workspace ACL (docs/dev/auth.md).
 //!
 //! Three modes, any combination:
 //!
@@ -22,7 +22,7 @@
 //!
 //! It also holds the client side of OAuth 2.0 the data source connectors sign in with
 //! ([`signin`]: authorization code with PKCE in the browser, device code, refresh) and where
-//! those sign-ins are remembered ([`signin_store`]; docs/sign-in.md).
+//! those sign-ins are remembered ([`signin_store`]; docs/dev/sign-in.md).
 //!
 //! L0: no workspace dependency but `bicraft-env`, no async runtime (discovery, JWKS and the
 //! token endpoints use a blocking client).
@@ -203,7 +203,7 @@ pub struct AuthConfig {
     /// The server's own TLS verifies client certificates (`--tls-client-ca`): a source of
     /// certificates for bound tokens besides the proxy's header.
     pub tls_client_certs: bool,
-    /// The origins allowed to frame the embed page (`--embed-origin`, docs/embedding.md), checked
+    /// The origins allowed to frame the embed page (`--embed-origin`, docs/dev/embedding.md), checked
     /// by [`check_embed_origin`].
     pub embed_origins: Vec<String>,
     /// The secret embed tokens are signed with (`--embed-secret-file`).
@@ -216,7 +216,7 @@ impl AuthConfig {
         !self.issuers.is_empty() || self.proxy.is_some() || !self.tokens.is_empty()
     }
 
-    /// Reads a configuration file (JSON, docs/auth.md). Relative file names inside it
+    /// Reads a configuration file (JSON, docs/dev/auth.md). Relative file names inside it
     /// (`tokens_file`, `hmac_secret_file`) are relative to the file's folder.
     pub fn from_file(path: &Path) -> Result<AuthConfig, String> {
         let doc = read_json(path)?;
@@ -614,7 +614,7 @@ fn valid_origin(u: &str) -> bool {
         && rest.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// An origin allowed to frame the embed page (`--embed-origin`, docs/embedding.md), as the
+/// An origin allowed to frame the embed page (`--embed-origin`, docs/dev/embedding.md), as the
 /// `frame-ancestors` source it becomes: `https://` or `http://`, a host name (letters, digits,
 /// `-`, `.`) or a bracketed IPv6 address, an optional port 1 to 65535, nothing else (no path, no
 /// `*`: a wildcard would let any site under a domain frame the reports). Returned lowercased,
@@ -781,7 +781,7 @@ impl Authenticator {
         })
     }
 
-    /// The origins allowed to frame the embed page (docs/embedding.md).
+    /// The origins allowed to frame the embed page (docs/dev/embedding.md).
     pub fn embed_origins(&self) -> &[String] {
         &self.embed_origins
     }
@@ -1067,7 +1067,35 @@ impl Authenticator {
         taken.map_err(|e| e.description())
     }
 
-    /// Whether the session `s` ended at its provider since the server started.
+    /// The sessions their providers ended lately, to be kept in a file and shared with other
+    /// servers: names of sessions and people at their issuers, never a token.
+    pub fn ended_to_json(&self) -> Value {
+        let list: Vec<Value> = self
+            .issuers
+            .iter()
+            .flat_map(|i| i.ended.all())
+            .map(|e| e.to_json())
+            .collect();
+        serde_json::json!({"version": 1, "ended": list})
+    }
+
+    /// Adds the ended sessions [`Authenticator::ended_to_json`] wrote, here or on another server; an
+    /// entry that is malformed or of an issuer that is not configured is left out. `false` when
+    /// `doc` is not such a list.
+    pub fn merge_ended(&self, doc: &Value) -> bool {
+        let Some(list) = doc.get("ended").and_then(Value::as_array) else {
+            return false;
+        };
+        let most = logout::MAX_ENDED.saturating_mul(self.issuers.len());
+        let list: Vec<Ended> = list.iter().take(most).filter_map(Ended::from_json).collect();
+        for i in &self.issuers {
+            let own = list.iter().filter(|e| e.issuer() == i.config.issuer);
+            i.ended.merge(own.cloned());
+        }
+        true
+    }
+
+    /// Whether the session `s` ended at its provider, as far as this server was told.
     pub fn has_ended(&self, s: &ProviderSession) -> bool {
         self.issuers
             .iter()

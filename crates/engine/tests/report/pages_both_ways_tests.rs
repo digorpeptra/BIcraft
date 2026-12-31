@@ -1,5 +1,6 @@
 //! Every report of the repository, drawn by the evaluator and by the plan by blocks
-//! (docs/batch-evaluation.md): the built-in templates, the recipes of the corpus, the reports of the guide
+//! (docs/dev/engine.md, "Counts, pages and entries"): the built-in templates, the recipes of the corpus, the reports
+//! of the guide
 //! and of the examples, the projects of the fixtures, the pages worked out by SQL, the twelve
 //! businesses, and pages drawn from a seed over the models of them all; as opened, saved and opened
 //! again, refreshed, and after each kind of gesture of a reader and of an author

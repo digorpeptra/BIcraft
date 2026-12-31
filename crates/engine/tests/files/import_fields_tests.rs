@@ -579,20 +579,127 @@ fn a_cdm_manifest_reads_with_its_schema_documents() {
     assert!(
         said.contains("entity `Mail`")
             && said.contains("not in the folder")
-            && said.contains("entity `Pairs` is left out"),
+            && said.contains("entity `Pairs` is left out")
+            && said.contains("pattern `p` finds no file")
+            && said.contains("manifest `Net` (`other/Net.manifest.cdm.json`) is not read"),
         "{said}"
     );
     let left = places(&out);
     for p in [
         "schema: hasAttributes[].maximumLength",
-        "entities[].dataPartitionPatterns",
         "entities[].dataPartitions[].location in another storage",
         "entities[].dataPartitions[].exhibitsTraits: is.x",
-        "subManifests",
     ] {
         assert!(left.iter().any(|l| l == p), "{p}: {left:?}");
     }
     // the folder opens as its manifest
     let (s, _) = open(&folder);
     assert_eq!(s.model.as_ref().unwrap().name, "Lake");
+}
+
+/// Files that a manifest does not name: those its patterns find, those that add rows, and the entities of the
+/// manifests in it, with a name that two of them have. Changed rows, which are not applied, are told.
+#[test]
+fn a_cdm_manifest_reads_its_patterns_its_changes_and_its_sub_manifests() {
+    let dir = TempDir::new("import-manifest-more");
+    let folder = dir.join("lake");
+    for d in ["Sales/2025/01", "Sales/2026", "Sales/new", "people"] {
+        std::fs::create_dir_all(folder.join(d)).unwrap();
+    }
+    for (name, rows) in [
+        ("Sales/2025/01/a.csv", "1,10\n"),
+        ("Sales/2025/01/skip.txt", "9,9\n"),
+        ("Sales/2026/b.csv", "2,20\n"),
+        ("Sales/new/c.csv", "3,30\n"),
+        ("Sales/new/d.csv", "1,11\n"),
+        ("people/p.csv", "1,Ann\n"),
+    ] {
+        write(&folder, name, rows);
+    }
+    let entity = |name: &str, columns: &str| {
+        format!(r#"{{"definitions": [{{"entityName": "{name}", "hasAttributes": [{columns}]}}]}}"#)
+    };
+    write(
+        &folder,
+        "Sales.cdm.json",
+        &entity(
+            "Sales",
+            r#"{"name": "Id", "dataFormat": "Int64"}, {"name": "Units", "dataFormat": "Int64"}"#,
+        ),
+    );
+    write(
+        &folder,
+        "people/Person.cdm.json",
+        &entity(
+            "Person",
+            r#"{"name": "Id", "dataFormat": "Int64"}, {"name": "Name"}"#,
+        ),
+    );
+    write(
+        &folder,
+        "people/people.manifest.cdm.json",
+        r#"{"manifestName": "People", "entities": [
+          {"entityName": "Person", "entityPath": "Person.cdm.json/Person", "dataPartitions": [{"location": "p.csv"}]},
+          {"entityName": "Sales", "entityPath": "../Sales.cdm.json/Sales", "dataPartitions": [{"location": "/Sales/2026/b.csv"}]}],
+          "subManifests": [{"manifestName": "Top", "definition": "../default.manifest.cdm.json"}, {"definition": "../../out.manifest.cdm.json"}],
+          "relationships": [{"fromEntity": "../Sales.cdm.json/Sales", "fromEntityAttribute": "Id", "toEntity": "Person.cdm.json/Person", "toEntityAttribute": "Id"}]}"#,
+    );
+    let change = |kind: &str, file: &str| {
+        format!(
+            r#"{{"location": "Sales/new/{file}.csv", "exhibitsTraits": [{{"traitReference": "is.partition.incremental",
+            "arguments": [{{"name": "type", "value": "{kind}"}}]}}]}}"#
+        )
+    };
+    let manifest = |pattern: &str| {
+        write(
+            &folder,
+            "default.manifest.cdm.json",
+            &format!(
+                r#"{{"manifestName": "Lake", "entities": [
+                  {{"entityName": "Sales", "entityPath": "Sales.cdm.json/Sales",
+                   "dataPartitions": [{{"location": "Sales/2026/b.csv"}}],
+                   "dataPartitionPatterns": [{{"name": "years", "rootLocation": "/Sales/", {pattern}}}],
+                   "incrementalPartitions": [{}, {}]}},
+                  {{"entityName": "Buyer", "entityPath": "people/people.manifest.cdm.json/Person"}}],
+                  "subManifests": [{{"manifestName": "People", "definition": "people/people.manifest.cdm.json"}}]}}"#,
+                change("Insert", "c"),
+                change("Upsert", "d"),
+            ),
+        )
+    };
+    for pattern in [
+        r#""globPattern": "/20*/**/*.csv""#,
+        r#""regularExpression": "\\d{4}/(.+/)?[a-z]\\.csv""#,
+        r#""regularExpression": "/\\d+/.*csv""#,
+    ] {
+        let (s, out) = open(&manifest(pattern));
+        let m = s.model.as_ref().unwrap();
+        let mut names: Vec<&str> = m.tables.iter().map(|t| t.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Person", "Sales", "Sales (People)"], "{pattern}");
+        let q = m_of(&s, "Sales");
+        for (file, times) in [
+            ("a.csv", 1),
+            ("b.csv", 1),
+            ("c.csv", 1),
+            ("d.csv", 0),
+            ("skip.txt", 0),
+        ] {
+            assert_eq!(q.matches(file).count(), times, "{pattern} {file}: {q}");
+        }
+        let r = &m.relationships[0];
+        assert_eq!(
+            (r.from_table.as_str(), r.to_table.as_str()),
+            ("Sales (People)", "Person")
+        );
+        let said = out["notes"].to_string();
+        for text in [
+            "pattern `years` stands for the 2 files there now",
+            "1 files of changed or deleted rows are not applied",
+            "`../../out.manifest.cdm.json`) is not read (its path is not in the folder)",
+        ] {
+            assert!(said.contains(text), "{pattern} {text}: {said}");
+        }
+        assert!(!said.contains("Buyer"), "{said}");
+    }
 }

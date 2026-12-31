@@ -1,4 +1,4 @@
-//! The three-way merge of a whole PBIP project (`file.merge` on project folders, `docs/diff.md`,
+//! The three-way merge of a whole PBIP project (`file.merge` on project folders, `docs/dev/diff.md`,
 //! "Merging a project"): every file of the model and the report, a renamed table followed to its
 //! new file, a deleted page or visual taken as one object, and the result checked.
 //! Role: merge pbip tmdl tmsl report

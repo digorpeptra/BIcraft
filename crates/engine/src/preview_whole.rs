@@ -6,7 +6,7 @@
 //! The evaluator holds a number as a double, which is exact for whole numbers up to 2^53. From
 //! [`FROM`] on, a whole number is held as such ([`super::general`]'s `V::Whole`), so a double of
 //! that size is always a decimal number, and one below it that has no fraction may be either:
-//! its expression's type tells, where it matters (docs/storage-engine.md, "Whole numbers").
+//! its expression's type tells, where it matters (docs/dev/engine.md, "Whole numbers past a double").
 
 use bicraft_model::DataType;
 use bicraft_vertipaq::CellValue;

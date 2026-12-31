@@ -676,3 +676,51 @@ fn write_files_for_another_program() {
         put(format!("{i}.ods"), files::ods(&b));
     }
 }
+
+/// Workbooks encrypted though no password is asked, in each of the ways of Excel 97 to 2003, and one that
+/// asks for its password.
+#[test]
+fn a_workbook_whose_structure_alone_is_protected_opens() {
+    let f = Files::new();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xls");
+    let whole = f.read(dir.join("rc4.xls").to_str().unwrap());
+    // (read under the folder of the session only)
+    assert!(whole.is_err());
+    let read = |name: &str| {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        (f.read(&f.put(name, &bytes)), bytes)
+    };
+    for name in ["rc4.xls", "rc4-api.xls", "rc4-api-40.xls"] {
+        let (items, bytes) = read(name);
+        let items = items.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(items.len(), 2, "{name}");
+        let rows = &items[0].1;
+        assert_eq!(rows.len(), 61, "{name}");
+        assert!(
+            rows[1].contains("t Item") && rows[1].contains("t Day"),
+            "{name}: {}",
+            rows[1]
+        );
+        let last = &rows[60];
+        for v in [
+            "t Écrou 59 long enough",
+            "n 59",
+            "n 14.75",
+            "d 2026-03-01 00:00:00",
+        ] {
+            assert!(last.contains(v), "{name} {v}: {last}");
+        }
+        assert!(
+            items[1].0.contains("Été") && items[1].1[2].contains("n 7"),
+            "{name}: {:?}",
+            items[1]
+        );
+        for at in (0..bytes.len()).step_by(97) {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 0x41;
+            let _ = f.read(&f.put("damaged.xls", &damaged));
+        }
+    }
+    let why = read("password.xls").0.unwrap_err().to_string();
+    assert!(why.contains("protected by a password"), "{why}");
+}
