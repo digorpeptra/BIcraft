@@ -11,12 +11,14 @@
 import { Out, PAD, Prim, axisInk, cellLabel, cellNum, circle, dressed, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, langOf, ownFormat, lookOfInput, optBool, optColor, optNum, optionsOf, poly, r2, rect, rowsOf, shownOr, styledLine, text, textIn, turn, turnedInput, unitText } from "./kit";
 import { TextOpts, domain, inside, localNum, percentText, textOpts } from "./spec";
 import { Look, band, bar, bold, color, dim, dot, lineWidth, mix, part, pushCard, targetWidth, textW, minimal } from "./runtime/style";
+import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { nameIn } from "./runtime/room";
 import { BAR, Bar, LEFT_MULTIPLES, SEEN_MULTIPLES, View, mirrorBar } from "./runtime/scroll";
 import { word } from "./runtime/strings";
 import { Kept } from "./runtime/direction";
+import { sinCos } from "./arcs";
 import { formatNumber } from "./runtime/format";
 import { rowColorIn } from "./runtime/fills";
 
@@ -72,20 +74,6 @@ export function signed(v: number, s: string): string {
 export function pctText(p: number, lang?: string): string {
     const l = lang || "";
     return signed(p, percentText(localNum(fmtFixed(p * 100, 1), l), l));
-}
-
-/** sin and cos of `t` in [0, π] by their series (the same arithmetic in the Rust, so both drawers agree to the last bit). */
-export function sinCos(t: number): number[] {
-    let x = t;
-    let flip = false;
-    if (x > Math.PI / 2) {
-        x = Math.PI - x;
-        flip = true;
-    }
-    const x2 = x * x;
-    const s = x * (1 - (x2 / 6) * (1 - (x2 / 20) * (1 - (x2 / 42) * (1 - (x2 / 72) * (1 - (x2 / 110) * (1 - (x2 / 156) * (1 - x2 / 210)))))));
-    const c = 1 - (x2 / 2) * (1 - (x2 / 12) * (1 - (x2 / 30) * (1 - (x2 / 56) * (1 - (x2 / 90) * (1 - (x2 / 132) * (1 - x2 / 182))))));
-    return [s, flip ? -c : c];
 }
 
 /** A ring sector of the half-circle gauge from fraction `f0` to `f1` (0 at the left end, 1 at the right), between radii `r0` and `r1`. */
@@ -454,7 +442,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     const r1 = R - thick * margin;
     if (fv > 0) {
         out.hits.push(valueHit(g, p.length));
-        const a = arc(cx, cy, r0, r1, 0, fv, g.valueFill);
+        const a = marked(arc(cx, cy, r0, r1, 0, fv, g.valueFill), "block");
         // high contrast: the value filled over the outlined bands (highlighted, its part alone)
         (out.solid = out.solid || []).push(...(g.lit ? [] : [p.length]));
         p.push(g.lit ? dim(a) : a);
@@ -463,7 +451,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
             if (fh > 0) {
                 out.hits.push(valueHit(g, p.length));
                 out.solid.push(p.length);
-                p.push(arc(cx, cy, r0, r1, 0, fh, g.valueFill));
+                p.push(marked(arc(cx, cy, r0, r1, 0, fh, g.valueFill), "block"));
             }
         }
     }

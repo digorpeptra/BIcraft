@@ -93,7 +93,7 @@ auth.allowedHosts (the public URL's host is added by the controller itself). */}
 {{- $tokens := or $a.apiTokens.existingSecret $a.apiTokens.tokensJson -}}
 {{- $config := or $a.config.existingSecret $a.config.json -}}
 {{- if not (or $tokens $config $a.oidc.issuers $a.trustedProxy.cidrs) -}}
-{{- fail "the gateway listens on every interface of the pod and needs authentication: set auth.apiTokens, auth.oidc.issuers, auth.trustedProxy.cidrs or auth.config (docs/auth.md)" -}}
+{{- fail "the gateway listens on every interface of the pod and needs authentication: set auth.apiTokens, auth.oidc.issuers, auth.trustedProxy.cidrs or auth.config (docs/server/auth.md)" -}}
 {{- end -}}
 {{- if and (not .Values.controller.admins) (not $a.grants) (not $a.readerGrants) (not $config) -}}
 {{- fail "set controller.admins (who creates workspaces), auth.grants or auth.readerGrants" -}}
@@ -119,7 +119,7 @@ auth.allowedHosts (the public URL's host is added by the controller itself). */}
 {{- end -}}
 
 {{/*
-The variables of the network's proxy and of the organization's authorities (`network`; docs/proxy.md), as a
+The variables of the network's proxy and of the organization's authorities (`network`; docs/dev/proxy.md), as a
 list of EnvVar objects: {"env": [...]}. The authorities' file is mounted by the pod's own template.
 */}}
 {{- define "bicraft-controller.proxyEnv" -}}

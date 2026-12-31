@@ -1,4 +1,4 @@
-//! The page a frame shows while its workspace sleeps (docs/embedding.md, "Behind the workspace
+//! The page a frame shows while its workspace sleeps (docs/server/embedding.md, "Behind the workspace
 //! controller"): the gateway answers the embed page of a workspace that is not running with it, so
 //! asking for that page without credentials wakes nothing.
 //! Role: serve page (server)

@@ -1,6 +1,7 @@
 //! The M interpreter: environments, lazy `let`/record bindings, operators,
 //! function invocation and the evaluation caps.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -15,7 +16,7 @@ use super::held::let_go;
 use super::lib;
 use super::value::{
     Flow, Func, Kind, MError, MType, Num, Packing, Record, Res, Table, Value, err, err_about, expr_err,
-    fatal, missing_column, missing_field, not_enough, unsupported,
+    fatal, matched_twice, missing_column, missing_field, not_enough, unsupported,
 };
 use crate::Error;
 
@@ -26,6 +27,7 @@ const LARGE_TEXT: usize = 1 << 16;
 
 pub(crate) mod blocks;
 pub(crate) mod carried;
+pub(crate) mod pieces;
 mod prefix;
 pub(crate) mod reuse;
 mod shared;
@@ -79,6 +81,8 @@ pub(crate) struct Interp {
     pub culture: CultureInfo,
     pub file_roots: Vec<std::path::PathBuf>,
     pub limits: crate::Limits,
+    /// [`SourceOptions::moments`](crate::SourceOptions).
+    pub moments: bool,
     /// The connectors the caller allowed (`crate::connect`); read through [`Self::connector`],
     /// which marks the evaluation volatile.
     connectors: crate::connect::Connectors,
@@ -96,6 +100,12 @@ pub(crate) struct Interp {
     pub probe_hit: Option<&'static str>,
     /// [`crate::SourceOptions::stored_text`].
     pub stored_text: bool,
+    /// [`crate::SourceOptions::wider_text`].
+    pub wider_text: bool,
+    /// While a filter folds: whether its source may keep the texts of a list in any case.
+    pub any_case: bool,
+    /// While a filter folds: whether its source runs [`crate::connect::Pred::Not`].
+    pub folds_not: bool,
     /// While a step folds: whether its source orders the texts it compares exactly
     /// ([`crate::connect::Source::folds_text_order`]).
     pub text_order: bool,
@@ -125,6 +135,12 @@ pub(crate) struct Interp {
     whole_of: Option<(*const Expr, Option<Value>)>,
     /// [`SourceOptions::by_rows`].
     pub(crate) by_rows: bool,
+    /// Whether it runs a carried function on a worker (`carried`), which starts no other.
+    worker: bool,
+    /// Whether the functions of a step's rows are being called: what they look up is looked up again.
+    in_rows: bool,
+    /// The indexes of the tables joined, kept while the other side comes in pieces (`pieces`).
+    pub(crate) indexed: Option<RefCell<Vec<Rc<lib::columns::Index>>>>,
     steps: u64,
     deadline: Option<Instant>,
     /// What the evaluation makes a server grow by.
@@ -212,6 +228,16 @@ impl Interp {
         self.deadline.map(|d| d.saturating_duration_since(Instant::now()))
     }
 
+    /// Whether rows are found by the values of a column (`lib::lookup`) rather than one after the other.
+    pub(crate) fn looks_up(&self) -> bool {
+        self.worker || (self.in_rows && !self.by_rows)
+    }
+
+    /// Whether it is a worker's evaluator.
+    pub(crate) fn is_worker(&self) -> bool {
+        self.worker
+    }
+
     /// The library function `name` itself.
     pub(crate) fn builtin(&self, name: &str) -> Option<&'static lib::Builtin> {
         self.lib.get(name).copied()
@@ -242,6 +268,7 @@ impl Interp {
             },
             file_roots: opts.file_roots.clone(),
             limits: opts.limits,
+            moments: opts.moments,
             connectors: opts.connectors.clone(),
             clock_utc_ms: opts.clock_utc_ms,
             clock_local_offset_minutes: opts.clock_local_offset_minutes,
@@ -253,6 +280,9 @@ impl Interp {
             probe: false,
             probe_hit: None,
             stored_text: opts.stored_text,
+            wider_text: opts.wider_text,
+            any_case: false,
+            folds_not: false,
             text_order: false,
             random_draws: 0,
             row_hint: None,
@@ -269,6 +299,9 @@ impl Interp {
             ),
             whole_of: None,
             by_rows: opts.by_rows,
+            worker: false,
+            in_rows: false,
+            indexed: None,
             steps: 0,
             watch: RefCell::new(bicraft_mem::Watch::start(bicraft_mem::Class::Io)),
             deadline: (millis > 0)
@@ -1134,7 +1167,7 @@ impl Interp {
                     ));
                 }
                 args.resize(b.max, Value::Null);
-                if super::remote::has_remote(&args) {
+                if super::remote::has_remote(b.name, &args) {
                     if let Some(v) = super::remote::fold(self, b.name, &args)? {
                         return Ok(v);
                     }
@@ -1313,6 +1346,30 @@ impl Interp {
                 None => return missing_column(n),
             }
         }
+        // the column whose value the fewest rows have
+        let mut few = None;
+        for (c, v) in cols.iter().zip(&key.values) {
+            let Some(rows) = self.rows_equal(t, *c, v)? else {
+                few = None;
+                break;
+            };
+            if few.as_ref().is_none_or(|f: &Cow<'_, [u32]>| rows.len() < f.len()) {
+                few = Some(rows);
+            }
+        }
+        if let Some(rows) = few {
+            self.tick((rows.len() as u64).saturating_add(1))?;
+            let is = |row: usize| {
+                let mut on = cols.iter().zip(&key.values);
+                on.all(|(c, v)| values_equal(&t.rows.value(row, *c), v))
+            };
+            let mut hits = rows.iter().map(|&row| row as usize).filter(|&row| is(row));
+            let hit = hits.next();
+            if hits.next().is_some() {
+                return matched_twice(t, key);
+            }
+            return Ok(hit);
+        }
         let mut hit = None;
         for (i, r) in t.rows.iter().enumerate() {
             self.tick(1)?;
@@ -1321,12 +1378,7 @@ impl Interp {
                 .zip(key.values.iter())
                 .all(|(c, kv)| r.get(*c).is_some_and(|cell| values_equal(cell, kv)));
             if matches && hit.replace(i).is_some() {
-                let detail = Value::record(vec![
-                    ("Key", Value::Record(Rc::new(key.clone()))),
-                    ("Table", Value::Table(Rc::new(t.clone()))),
-                ]);
-                let message = "The key matched more than one row in the table.";
-                return err_about("Expression.Error", message, detail);
+                return matched_twice(t, key);
             }
         }
         Ok(hit)

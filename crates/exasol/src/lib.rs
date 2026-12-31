@@ -460,6 +460,10 @@ impl Source for ExasolSource {
         true
     }
 
+    fn folds_not(&self) -> bool {
+        self.folds_group()
+    }
+
     fn folds_products(&self) -> bool {
         true
     }

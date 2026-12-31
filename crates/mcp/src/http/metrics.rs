@@ -1,4 +1,4 @@
-//! Prometheus metrics of `bicraft-cli serve` (docs/kubernetes.md, "Observability").
+//! Prometheus metrics of `bicraft-cli serve` (docs/server/kubernetes.md, "Observability").
 //!
 //! Counters and histograms are plain atomics updated on the request path (no lock, no
 //! allocation); everything else (open workspaces, memory, spill files, aggregation builds,
@@ -798,7 +798,7 @@ pub(super) fn render(state: &State) -> String {
         m.control_errors.load(Ordering::Relaxed),
     );
 
-    // Document views (browser tabs on their own file, docs/mcp.md "Document views")
+    // Document views (browser tabs on their own file, docs/agents/mcp.md "Document views")
     let docs = super::viewer::doc_view_counts(state);
     let (edit, read) = docs.iter().fold((0usize, 0usize), |(e, r), (_, de, dr)| {
         (e.saturating_add(*de), r.saturating_add(*dr))
@@ -818,7 +818,7 @@ pub(super) fn render(state: &State) -> String {
         state.config.max_views_per_workspace.max(1),
     );
 
-    // Recovery journals (docs/recovery.md): read from --recovery-dir when scraped
+    // Recovery journals (docs/dev/recovery.md): read from --recovery-dir when scraped
     let journals = recovery_journals(state.config.recovery_dir.as_deref());
     gauge(
         &mut out,
@@ -917,7 +917,7 @@ pub(super) fn render(state: &State) -> String {
         }
     }
 
-    // Memory (docs/beyond-ram.md, lot 5: counted only under BICRAFT_MEMORY_LIMIT)
+    // Memory (docs/dev/beyond-ram.md, lot 5: counted only under BICRAFT_MEMORY_LIMIT)
     let s = bicraft_mem::stats();
     gauge(
         &mut out,
@@ -1012,7 +1012,7 @@ pub(super) fn render(state: &State) -> String {
         "bicraft_aggregation_builds_total{{result=\"stopped\"}} {}",
         e.aggregation_builds_stopped
     );
-    // Secured states (docs/auth.md "Model roles"): every session of the process, editors',
+    // Secured states (docs/server/auth.md "Model roles"): every session of the process, editors',
     // read-only copies and document views alike
     gauge(
         &mut out,

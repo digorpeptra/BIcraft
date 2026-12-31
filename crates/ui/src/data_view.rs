@@ -1,4 +1,4 @@
-//! The Data view (Power BI Desktop's table view; docs/design.md §5 and §12, docs/desktop.md "Data
+//! The Data view (Power BI Desktop's table view; docs/dev/design.md §5 and §12, docs/dev/desktop.md "Data
 //! view"): a table's rows in a virtualized grid next to Report and Model, the same in both shells.
 //!
 //! - The **Data** pane at the right lists the model's tables (a click shows its rows; its columns
@@ -187,7 +187,7 @@ pub(crate) fn text_order(app: &App) -> TextOrder {
     TextOrder::for_culture(culture(app))
 }
 
-/// Which texts the open model stores as one value, as the engine does (docs/text-order.md).
+/// Which texts the open model stores as one value, as the engine does (docs/dev/text-order.md).
 pub(crate) fn text_identity(app: &App) -> TextIdentity {
     TextIdentity::for_culture(culture(app))
 }

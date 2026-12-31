@@ -1,6 +1,6 @@
 # What the old modules know
 
-Step 1 of the engine that answers every question by blocks ([batch-evaluation.md](batch-evaluation.md#what-to-do), gap
+Step 1 of the engine that answers every question by blocks ([batch-evaluation.md](dev/batch-evaluation.md#what-to-do), gap
 [G868](gaps-open.md#g868-a-general-way-of-evaluating-by-blocks-2026-12-26)): each module that answers questions today, its idea, and the operator or the rule of the plan that takes it. A trick
 that serves one wording is not taken; the general rule that covers its questions is named instead.
 
@@ -8,7 +8,7 @@ that serves one wording is not taken; the general rule that covers its questions
 surrounds them; the 6 of the columns (`preview_store*.rs`); the 22 of `crates/scan`. Each was read against its code, by helper agents, one for each group; a sample of the claims the plan leans on (nothing calls `ordered`, `fan` may say no, what `vector_agg` reaches, the bounds of `upto`) was then checked again by hand. Where a header said
 something else than its code, the code is what is told here ([the differences](#headers-that-do-not-say-what-the-code-does)).
 
-How to read the tables, brought up to date with step 6. *Italics* are the operators of [the design](batch-evaluation.md#operators). **Have**: the plan does it already, or the store does beneath it. The last column is one question for each idea, as the engine answers it now
+How to read the tables, brought up to date with step 6. *Italics* are the operators of [the design](dev/batch-evaluation.md#operators). **Have**: the plan does it already, or the store does beneath it. The last column is one question for each idea, as the engine answers it now
 and by the plan: medians of three, caches emptied before each, on the [bench star](benchmarks.md) with 200,000 customers at 1 M rows, 4 threads. "left": the plan refuses it. A dash: not measured.
 
 ## What comes out of it

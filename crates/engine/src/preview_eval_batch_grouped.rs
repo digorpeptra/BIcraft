@@ -1,4 +1,4 @@
-//! `SUMMARIZE` in the plan by blocks (`docs/batch-evaluation.md`, "Subtotals"): the groups of a table's rows are its columns'
+//! `SUMMARIZE` in the plan by blocks (`docs/dev/batch-evaluation.md`, "Subtotals"): the groups of a table's rows are its columns'
 //! different values, and what is made of each group is evaluated where these values are filters; with `ROLLUP`, each level is
 //! such a grouping by fewer columns, one after the other.
 //!

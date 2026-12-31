@@ -1,5 +1,5 @@
-//! Document views of `bicraft-cli serve` over real sockets (docs/mcp.md, "Document views";
-//! docs/webui.md, "Document tabs"): each browser tab's private session on its own workspace
+//! Document views of `bicraft-cli serve` over real sockets (docs/agents/mcp.md, "Document views";
+//! docs/dev/webui.md, "Document tabs"): each browser tab's private session on its own workspace
 //! file, edited side by side; the per-file save check; the caps per user and per workspace, the
 //! memory check, idle expiry, closing; readers' read-only views; the workspace's own session
 //! unchanged for existing MCP clients.
@@ -647,7 +647,7 @@ fn idle_document_views_expire() {
     drop(es);
 }
 
-/// A page that goes away releases its tabs' views (the browser app's `pagehide`, docs/webui.md):
+/// A page that goes away releases its tabs' views (the browser app's `pagehide`, docs/dev/webui.md):
 /// the release, sent as the browser sends it while the tab's event stream is still open, drops
 /// the view at once, long before the idle time, and ends its stream; only the view's own
 /// identity, with its token, can release it.

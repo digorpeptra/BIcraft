@@ -1,5 +1,5 @@
 //! A chart's whole range over a continuous axis, its points chosen straight from the column
-//! store's codes (G212, docs/render.md "Continuous axes past their points"): each row of the
+//! store's codes (G212, docs/dev/render.md "Continuous axes past their points"): each row of the
 //! aggregated tables reaches its axis code (and legend code), its values are accumulated in a
 //! slot per code instead of a group found by key, and the axis' values, sorted once each, cut
 //! into the stretches `bicraft_render::keep_points` cuts the evaluated rows into; only the rows

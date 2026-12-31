@@ -1,6 +1,6 @@
 //! The authorities every TLS client of BIcraft trusts, and the way its HTTP clients go: the bundled Mozilla
 //! roots, the system's own certificate store, and the user's organization's in one PEM file named by
-//! [`CA_FILE`] (docs/auth.md, "An organization's own authority"; G434, G636). A company whose proxy opens
+//! [`CA_FILE`] (docs/server/auth.md, "An organization's own authority"; G434, G636). A company whose proxy opens
 //! TLS, or whose servers have certificates of its own authority, needs them for the connectors, the
 //! sign-ins and the clients of `serve`.
 //!

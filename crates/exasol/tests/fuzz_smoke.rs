@@ -4,7 +4,7 @@
 //! message through the JSON reader and the reply parsers: the status and error, the public key of
 //! the sign-in and the RSA key built from it, an execute answer's result set (every value decoded
 //! by its column's type), a fetch answer against the columns read so far. Mirrors the
-//! `exasol_replies` cargo-fuzz target (docs/fuzzing.md).
+//! `exasol_replies` cargo-fuzz target (docs/dev/fuzzing.md).
 
 use std::io::{Read, Write};
 

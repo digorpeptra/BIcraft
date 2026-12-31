@@ -1,4 +1,4 @@
-//! The stdio transport (docs/mcp.md, "Cancelling, ping and progress"): the messages are read while a call
+//! The stdio transport (docs/agents/mcp.md, "Cancelling, ping and progress"): the messages are read while a call
 //! runs, so that `notifications/cancelled` stops it, `ping` is answered at once and the end of the input
 //! stops a question nobody waits for any more. The calls themselves run one at a time, in the order they
 //! came: the session is one.

@@ -17,7 +17,7 @@ import { MAX_COLS, MAX_LEVELS, MAX_VALUES, NEGATIVE, TOTAL, layoutMatrix } from 
 import { Drawn, lineOf, valueText } from "./parts";
 import { Contrast } from "./runtime/contrast";
 import { Card, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
-import { ownFormat } from "./runtime/data";
+import { flagOf, ownFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { langOf } from "./runtime/strings";
 import { Look, bold, color as colorOf, mix } from "./runtime/style";
@@ -220,10 +220,10 @@ export class Visual extends TableVisual implements IVisual {
                 rowHeadFill: this.value("rowHeaders", "background", ""),
                 rowIndent: this.value("rowHeaders", "indent", NaN),
                 totalColor: this.value("subTotals", "color", ""),
-                gridShow: this.value("grid", "gridlineShow", true),
+                gridShow: flagOf(this.dataView, "grid", "gridlineShow"),
                 gridColor: this.value("grid", "gridlineColor", ""),
                 gridWidth: this.value("grid", "gridlineThickness", NaN),
-                gridStyle: this.value("grid", "gridlineStyle", "solid"),
+                gridStyle: this.value("grid", "gridlineStyle", ""),
                 axisColor: this.value("grid", "axisColor", ""),
                 ...this.font("colHead", "columnHeaders"),
                 colHeadFill: this.value("columnHeaders", "background", ""),

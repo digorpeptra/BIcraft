@@ -1,5 +1,5 @@
 //! `visual.records`: "See records" of a data point, as Power BI Desktop's right-click on a point
-//! shows the rows behind it (docs/mcp.md "See records"). The point is what the renderer's hit
+//! shows the rows behind it (docs/agents/mcp.md "See records"). The point is what the renderer's hit
 //! map gives a click (`[{c, v}]`: a data column of the visual and its value, as `view.interact`
 //! `select` takes it); the rows are those of the table the visual summarizes (the table its first
 //! measure's expression reads, [`measure_table`], else that measure's home table; else the table

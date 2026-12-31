@@ -1,4 +1,4 @@
-//! `project.test`: CI quality gates for a Power BI project (`docs/ci-tests.md`).
+//! `project.test`: CI quality gates for a Power BI project (`docs/agents/ci-tests.md`).
 //!
 //! A declarative test file (`bicraft.tests.yaml`, `.yml` or `.json` next to the project; schema
 //! in `citest_spec.rs`) lists DAX assertions evaluated over the model's data by bicraft's own

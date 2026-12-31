@@ -1,4 +1,4 @@
-//! `cargo xtask ci`: the gate (docs/ci.md), and `cargo xtask heavy`, its nightly complement.
+//! `cargo xtask ci`: the gate (docs/dev/ci.md), and `cargo xtask heavy`, its nightly complement.
 //!
 //! The gate runs in groups so the GitHub jobs can run them side by side:
 //!
@@ -69,7 +69,7 @@ const STEPS: &[(&str, Group, StepFn)] = &[
         ])
     }),
     // `fuzz/` is its own workspace, outside the clippy step: check that its targets still compile
-    // against the crates and that its lock file still matches them (docs/fuzzing.md).
+    // against the crates and that its lock file still matches them (docs/dev/fuzzing.md).
     ("fuzz", Group::Lint, |_| {
         crate::run_cargo(&[
             "check",
@@ -277,7 +277,7 @@ fn doctests(o: &Options) -> Result<(), String> {
 }
 
 /// `cargo xtask heavy [--list | --filter-out]`: the heavy tests only, then the desktop's
-/// screenshot tests when a GPU adapter is there (docs/ci.md, nightly workflow). `--list` prints
+/// screenshot tests when a GPU adapter is there (docs/dev/ci.md, nightly workflow). `--list` prints
 /// them; `--filter-out` prints the nextest filter of every other test (the MSRV job of ci.yml
 /// runs nextest itself).
 pub fn cmd_heavy(args: &[String]) -> Result<(), String> {

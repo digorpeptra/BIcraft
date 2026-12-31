@@ -1,4 +1,4 @@
-//! The mobile layout view (docs/desktop.md, "Mobile layout"), as Power BI Desktop's View ›
+//! The mobile layout view (docs/dev/desktop.md, "Mobile layout"), as Power BI Desktop's View ›
 //! Mobile layout: the page's phone canvas, portrait, 324 points wide and 3600 high with a grid of
 //! 18 × 20 cells, as Power BI Desktop 2.159.1231.0 draws it (docs/gaps.md G72), and the
 //! **Page visuals** pane in the Data pane's place, listing the page's visuals with their
@@ -24,11 +24,12 @@
 //!
 //! The phone canvas is drawn as focus mode draws its page ([`crate::focus`]): a derived snapshot,
 //! the page 324 wide with only the visuals placed on it, at their phone positions and with their
-//! phone format (`visuals[].mobile`, docs/view-snapshot.md), which the renderer draws as any page
+//! phone format (`visuals[].mobile`, docs/dev/view-snapshot.md), which the renderer draws as any page
 //! and the canvas's helpers read while it is drawn.
 //!
-//! **Narrow windows** (View › Phone layout when narrow, a preference): a page with a mobile
-//! layout is read on its phone canvas when the report area is narrower than [`NARROW`] points,
+//! **Narrow windows** (in the reading views, and with View › Phone layout when narrow, a preference,
+//! in the editor): a page with a mobile layout is read on its phone canvas when the report area is
+//! narrower than [`NARROW`] points,
 //! as the Power BI mobile apps show it in portrait (Microsoft Learn, "Mobile-optimized Power BI
 //! reports overview"). Nothing can be edited there.
 //!
@@ -69,7 +70,7 @@ pub const PHONE_H: f32 = 568.0;
 const EDIT_ROOM: f32 = 160.0;
 /// Under this width (points) of the report area, a page with a mobile layout is read on its
 /// phone canvas when the preference is on.
-pub const NARROW: f32 = 600.0;
+pub const NARROW: f32 = crate::phone::NARROW;
 /// Most visuals of a page considered.
 const MAX_VISUALS: usize = 2000;
 /// Height of a row of the Page visuals pane.
@@ -77,6 +78,7 @@ const ROW_H: f32 = 26.0;
 /// The render cache's view keys of the phone canvas (never 0, the page, nor odd, focus mode).
 const VIEW_EDIT: u64 = 2;
 const VIEW_READ: u64 = 4;
+const VIEW_AGAIN: u64 = 6;
 
 /// The commands the mobile layout view runs (the coverage test reads it).
 pub const COMMANDS: &[&str] = &[
@@ -91,8 +93,8 @@ pub const COMMANDS: &[&str] = &[
 pub struct MobileUi {
     /// View › Mobile layout is on.
     pub on: bool,
-    /// The derived snapshot last built: (snapshot seq, page, editing) and the snapshot.
-    built: Option<((u64, usize, bool), Loaded)>,
+    /// The derived snapshot last built: (snapshot seq, page, editing, with a row of pills) and the snapshot.
+    built: Option<((u64, usize, bool, bool), Loaded)>,
     /// The phone canvas drawn this frame (its render view key), else `None`.
     pub(crate) drawn: Option<u64>,
     /// The visual just placed on the phone canvas and selected, until a snapshot holds it there.
@@ -133,6 +135,65 @@ pub fn drawn(app: &App) -> bool {
     app.mobile.drawn.is_some()
 }
 
+/// The snapshot of the phone canvas last drawn.
+#[cfg(test)]
+pub(crate) fn built(app: &App) -> Option<&Value> {
+    app.mobile.built.as_ref().map(|(_, l)| l.snap.as_ref())
+}
+
+/// The title written over visual `name` on the phone canvas last drawn.
+pub(crate) fn title_over(app: &App, name: &str) -> Option<String> {
+    let (key, l) = app.mobile.built.as_ref()?;
+    let all = l
+        .snap
+        .pointer(&format!("/report/pages/{}/visuals", key.1))?
+        .as_array()?;
+    let v = all
+        .iter()
+        .find(|v| v.get("name").and_then(Value::as_str) == Some(name))?;
+    v.get(crate::recompose::TITLE)?.as_str().map(str::to_string)
+}
+
+/// The visuals of the phone canvas drawn now, in the order they are read.
+pub(crate) fn names(app: &App) -> Option<Vec<&str>> {
+    app.mobile.drawn?;
+    let (key, l) = app.mobile.built.as_ref()?;
+    let all = l
+        .snap
+        .pointer(&format!("/report/pages/{}/visuals", key.1))?
+        .as_array()?;
+    let mut all: Vec<&Value> = all.iter().take(MAX_VISUALS).collect();
+    let at = |v: &Value| (num(v, "y").unwrap_or(0.0), num(v, "x").unwrap_or(0.0));
+    if app.mobile.drawn != Some(VIEW_AGAIN) {
+        all.sort_by(|a, b| {
+            let (a, b) = (at(a), at(b));
+            a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+        });
+    }
+    Some(all.into_iter().filter_map(|v| v.get("name")?.as_str()).collect())
+}
+
+/// The page of the phone canvas drawn now.
+fn page_drawn(app: &App) -> Option<&Value> {
+    app.mobile.drawn?;
+    let (key, l) = app.mobile.built.as_ref()?;
+    l.snap.pointer(&format!("/report/pages/{}", key.1))
+}
+
+/// Where the middle of the row of pills is on the page drawn (report pixels), when it has one.
+pub(crate) fn pills_at(app: &App) -> Option<f64> {
+    page_drawn(app)?.get(crate::recompose::PILLS)?.as_f64()
+}
+
+/// Whether the page drawn is read from right to left.
+pub(crate) fn reads_rtl(app: &App) -> bool {
+    let all = page_drawn(app).and_then(|p| p.get("visuals")?.as_array());
+    all.into_iter()
+        .flatten()
+        .take(MAX_VISUALS)
+        .any(|v| v.get("rtl").and_then(Value::as_bool) == Some(true))
+}
+
 /// The view key of the phone canvas drawn now (render cache).
 pub fn view_key(app: &App) -> Option<u64> {
     app.mobile.drawn
@@ -149,6 +210,12 @@ fn has_layout(snap: &Value, page: usize) -> bool {
         })
 }
 
+/// Whether the page shown is drawn for a phone, its own layout or [`crate::recompose`]'s, or was before
+/// the reader chose the page of the computer.
+pub fn offered(app: &App) -> bool {
+    app.mobile.drawn.is_some() || app.phone.computer
+}
+
 /// The phone canvas to draw in a report area `width` points wide: the derived snapshot, or
 /// `None` (the page itself). Sets what [`drawn`] answers.
 pub fn loaded(app: &mut App, width: f32) -> Option<Loaded> {
@@ -156,14 +223,55 @@ pub fn loaded(app: &mut App, width: f32) -> Option<Loaded> {
     let l = app.loaded.as_ref()?;
     let page = app.active_page();
     let edit = editing(app);
-    let shown = app.mobile.on || (app.prefs.mobile_narrow && width < NARROW && has_layout(&l.snap, page));
-    if !shown || crate::focus::active(app) {
+    // a reader has it by itself, unless they chose the page of the computer (crate::phone)
+    let wanted = if app.chrome.reading() {
+        !app.phone.computer
+    } else {
+        app.prefs.mobile_narrow
+    };
+    let narrow = wanted && width < NARROW;
+    let own = app.mobile.on || (narrow && has_layout(&l.snap, page));
+    // a page without a mobile layout is laid out again for its reader
+    let again = !own && narrow && app.chrome.reading() && !app.playing();
+    if !(own || again) || crate::focus::active(app) {
         return None;
     }
-    let key = (l.seq, page, edit);
+    // (a reader's filters are pills on it, and its slicers with them where the page is laid out again)
+    let pills = app.chrome.reading() && !app.phone.filters.choices.is_empty();
+    let slicers = crate::phone_filters::slicers(app);
+    let key = (l.seq, page, edit, pills);
+    let faces = app.faces.shared();
     let built = match &app.mobile.built {
         Some((k, b)) if *k == key => Some(b.clone()),
-        _ => snapshot(&l.snap, page, edit).map(|s| Loaded {
+        _ => if again {
+            let fonts = app
+                .phone
+                .fonts
+                .get_or_insert_with(|| crate::pages::font_book_with(faces));
+            crate::recompose::snapshot(&l.snap, page, l.assets.as_ref(), fonts, &slicers)
+        } else {
+            let mut s = snapshot(&l.snap, page, edit);
+            if let Some(s) = s.as_mut().filter(|_| app.chrome.reading()) {
+                let fonts = app
+                    .phone
+                    .fonts
+                    .get_or_insert_with(|| crate::pages::font_book_with(faces));
+                crate::recompose::grounded(s, &l.snap, page, l.assets.as_ref(), fonts);
+                let culture = crate::recompose::culture(&l.snap);
+                let all = s.pointer_mut(&format!("/report/pages/{page}/visuals"));
+                for v in all.and_then(Value::as_array_mut).into_iter().flatten() {
+                    crate::recompose::flat_names(v, &culture);
+                }
+            }
+            s
+        }
+        .map(|mut s| {
+            if pills {
+                crate::recompose::make_room(&mut s, page);
+            }
+            s
+        })
+        .map(|s| Loaded {
             snap: Arc::new(s),
             assets: Arc::clone(&l.assets),
             seq: l.seq,
@@ -174,7 +282,11 @@ pub fn loaded(app: &mut App, width: f32) -> Option<Loaded> {
         None => app.mobile.built = None,
     }
     if built.is_some() {
-        app.mobile.drawn = Some(if edit { VIEW_EDIT } else { VIEW_READ });
+        app.mobile.drawn = Some(match (edit, again) {
+            (true, _) => VIEW_EDIT,
+            (_, true) => VIEW_AGAIN,
+            _ => VIEW_READ,
+        });
     }
     built
 }

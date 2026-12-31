@@ -4,7 +4,7 @@
 //!
 //! The expected values are computed by hand from the semantics Microsoft Learn documents
 //! ("Visual calculations overview" and the function pages), except `calculations_match_the_engine`,
-//! which reads the engine's recorded answers (docs/dax-oracle.md).
+//! which reads the engine's recorded answers (docs/dev/dax-oracle.md).
 
 use serde_json::{Value, json};
 
@@ -1364,7 +1364,7 @@ fn a_preview_evaluates_the_calculation_without_changing_the_report() {
 
 /// The engine's values for the calculations of tables, matrices and charts with a legend and
 /// small multiples (`tests/visual_calculations`, Power BI Desktop 2.160.1151.0 and 2.160.1233.0,
-/// docs/dax-oracle.md "Visual calculations"): every cell the visual shows (rows, subtotals,
+/// docs/dev/dax-oracle.md "Visual calculations"): every cell the visual shows (rows, subtotals,
 /// total) agrees with the engine's row of the same members, and a calculation the engine refuses
 /// has no value and a reason. The engine also returns its densified cells (member combinations
 /// without data) and the levels a collapsed matrix or a chart does not show; the visual has no

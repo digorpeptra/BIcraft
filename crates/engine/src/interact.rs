@@ -1,4 +1,4 @@
-//! Report interactions of the live viewer (`docs/view-snapshot.md`, "Interactions").
+//! Report interactions of the live viewer (`docs/dev/view-snapshot.md`, "Interactions").
 //!
 //! The viewer is a report reader: a click on a slicer item, a data point, a page tab or a button
 //! changes the *interaction state* held here, in the session, and the next snapshot shows the
@@ -18,7 +18,7 @@
 //! - the **display report**, which the snapshot describes: the data report, except that a slicer
 //!   shows its *pending* selection on a page with an "Apply all slicers" button.
 //!
-//! Desktop's rules reproduced here (the interaction oracle, docs/interaction-oracle.md, rule
+//! Desktop's rules reproduced here (the interaction oracle, docs/dev/interaction-oracle.md, rule
 //! numbers in parentheses):
 //! - slicer items (8): a plain click selects that item alone, or clears the selection when it was
 //!   the only one selected; Ctrl+click adds or removes the item; "Select all" clears the
@@ -696,7 +696,51 @@ pub(crate) const ACTION_PARAMS: &[&str] = &[
     "relative",
     "top",
     "by",
+    "after",
+    "bound",
 ];
+
+/// The choices a read may be asked under before they are made (`after` of `visual.rows`): a reader's slicers
+/// and filter cards.
+const AHEAD: [&str; 12] = [
+    "slicer_toggle",
+    "slicer_select_all",
+    "slicer_set",
+    "slicer_clear",
+    "slicer_range",
+    "slicer_text",
+    "slicer_relative",
+    "slicer_apply",
+    "apply_slicers",
+    "clear_slicers",
+    "filter",
+    "filter_clear",
+];
+/// Most choices of one read.
+const MAX_AHEAD: usize = 200;
+
+/// `view` as the reader actions `list` would leave it, each held to the rules it has when it is made; `view`
+/// itself does not change.
+pub(crate) fn ahead(s: &Session, view: &Interactions, list: &Value) -> Result<Interactions, String> {
+    let all = list
+        .as_array()
+        .filter(|a| a.len() <= MAX_AHEAD)
+        .ok_or_else(|| format!("`after` must be an array of at most {MAX_AHEAD} view.interact actions"))?;
+    let mut next = view.clone();
+    for a in all {
+        let name = a.get("action").and_then(Value::as_str).unwrap_or("");
+        if !AHEAD.contains(&name) {
+            return Err(format!(
+                "`after` takes a reader's slicers and filters ({}), not `{}`",
+                AHEAD.join(", "),
+                name.chars().take(80).collect::<String>()
+            ));
+        }
+        let given = s.given_back(a);
+        interact_on(s, &mut next, given.as_ref().unwrap_or(a))?;
+    }
+    Ok(next)
+}
 
 fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Value, String> {
     let action = p
@@ -1856,7 +1900,7 @@ impl Mode {
 }
 
 /// Built-in visual types that highlight: the ones Desktop 2.160 highlighted in the highlight probe
-/// (testsupport/interaction_oracle/highlight_types.json, docs/interaction-oracle.md rule 9). Types
+/// (testsupport/interaction_oracle/highlight_types.json, docs/dev/interaction-oracle.md rule 9). Types
 /// the probe did not settle (Q&A, maps) are filtered.
 const HIGHLIGHT_TYPES: [&str; 14] = [
     "barChart",
@@ -1930,7 +1974,7 @@ pub(crate) fn drill_filters_default(r: &Report) -> bool {
 }
 
 /// What the Edit interactions mode offers for a visual (`interactivity` in the snapshot,
-/// docs/view-snapshot.md "Interactions"): whether it takes part (`target`: a visual with fields,
+/// docs/dev/view-snapshot.md "Interactions"): whether it takes part (`target`: a visual with fields,
 /// so a source or a target), whether it can highlight (`highlight`, the same table as
 /// [`mode_of`]), and whether it is a slicer (a slicer's selection only filters or does nothing).
 pub(crate) fn interactivity(v: &Visual) -> Value {
@@ -2262,7 +2306,7 @@ const MAX_FIRST_ITEMS: usize = 256;
 /// [`Interactions::effective`] with single select's automatic item: in Power BI Desktop
 /// 2.161.732.0 a slicer set to single select (`selection.strictSingleSelect`) with nothing
 /// selected selects its first item, and the other visuals of the page show only that item's rows
-/// (docs/render.md, "Titles, line width, action buttons and single select"). Every path that
+/// (docs/dev/render.md, "Titles, line width, action buttons and single select"). Every path that
 /// evaluates or shows the report as the reader sees it goes through here, so they agree. A
 /// selection (saved, or clicked by the reader) wins; a slicer showing no item filters nothing.
 /// The item is a viewing state: it is written into the derived reports, never into the

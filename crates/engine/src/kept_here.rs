@@ -1,4 +1,4 @@
-//! What BIcraft keeps on this computer for this user between two sessions, in one place (`docs/storage-engine.md`,
+//! What BIcraft keeps on this computer for this user between two sessions, in one place (`docs/dev/storage-engine.md`,
 //! "What is kept on this computer"): the tables loaded, the aggregations, what reports last showed and which files
 //! were checked. Each kind has its folder, its writer and its reader (`preview_kept.rs`, `preview_eval_aggs_disk.rs`,
 //! `preview_last.rs`, `preview_store_known.rs`); this module says for all of them where that folder is and whether

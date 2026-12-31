@@ -1,4 +1,4 @@
-//! Map visuals drawn offline (docs/formats/maps.md, docs/render.md "Maps"): no tiles; an open
+//! Map visuals drawn offline (docs/formats/maps.md, docs/dev/render.md "Maps"): no tiles; an open
 //! basemap of Natural Earth's vector data (public domain, [`crate::geo`]). Drawing only: nothing
 //! here writes to the file.
 //!
@@ -139,7 +139,8 @@ fn row_fill(ds: &Dataset, row: usize) -> Option<Rgb> {
 }
 
 /// Legend values in their order, and each row's colour index.
-fn legend(ds: &Dataset, li: Option<usize>, ctx: &Ctx<'_>) -> (Vec<(String, Rgb)>, Vec<usize>) {
+/// A value's colour is the one the report gives it (`dataPoint.fill`), else the theme's in legend order.
+fn legend(ds: &Dataset, li: Option<usize>, f: &Fmt, ctx: &Ctx<'_>) -> (Vec<(String, Rgb)>, Vec<usize>) {
     let Some(li) = li else {
         return (Vec::new(), vec![0; rows(ds).len()]);
     };
@@ -159,7 +160,11 @@ fn legend(ds: &Dataset, li: Option<usize>, ctx: &Ctx<'_>) -> (Vec<(String, Rgb)>
         .enumerate()
         .map(|(i, v)| {
             let t = col.map(|c| hits::cell(v, c, ctx)).unwrap_or_default();
-            (if t.is_empty() { ctx.blank() } else { t }, ctx.color(i))
+            let own = f.colors.of_value(ctx.identity, v);
+            (
+                if t.is_empty() { ctx.blank() } else { t },
+                own.unwrap_or(ctx.color(i)),
+            )
         })
         .collect();
     let idx = rows(ds)
@@ -829,7 +834,7 @@ impl Location {
 
 /// Why the detailed maps are not here: the browser app is still waiting for them, or its server
 /// could not give them.
-fn details_missing(fr: bool) -> Option<&'static str> {
+pub(crate) fn details_missing(fr: bool) -> Option<&'static str> {
     #[cfg(target_arch = "wasm32")]
     {
         let states = [
@@ -936,7 +941,13 @@ pub(crate) fn bubble_map(
         doubts.mark(cv, ctx, b);
         return out;
     }
-    let (items, leg_idx) = legend(ds, li, ctx);
+    let (items, leg_idx) = legend(ds, li, f, ctx);
+    // without a legend: the report's colour for every point, else the theme's first
+    let one = f.colors.def.unwrap_or(ctx.color(0));
+    let color_of = |row: usize| {
+        let of_legend = leg_idx.get(row).and_then(|i| items.get(*i)).map(|x| x.1);
+        row_fill(ds, row).or(of_legend).unwrap_or(one)
+    };
     tell_apart(
         items.iter().map(|x| x.1),
         if filled { Kind::Fill } else { Kind::Point },
@@ -1042,7 +1053,7 @@ pub(crate) fn bubble_map(
             continue;
         }
         firsts.push((p, i));
-        let col = row_fill(ds, i).unwrap_or_else(|| ctx.color(leg_idx.get(i).copied().unwrap_or(0)));
+        let col = color_of(i);
         let look = (col, 0.9 * ctx.ix.alpha(&point(r, &groups)));
         match p {
             Place::Country(n) => {
@@ -1130,7 +1141,7 @@ pub(crate) fn bubble_map(
         };
         let Some(r) = rows(ds).get(ri) else { continue };
         let rad = radius(z);
-        let c = row_fill(ds, ri).unwrap_or_else(|| ctx.color(leg_idx.get(ri).copied().unwrap_or(0)));
+        let c = color_of(ri);
         let pt = point(r, &groups);
         let alpha = ctx.ix.alpha(&pt);
         let (x, y) = (view.px(x), view.py(y));
@@ -1294,7 +1305,8 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
             }
         }
     }
-    let (items, leg_idx) = legend(ds, li, ctx);
+    let (items, leg_idx) = legend(ds, li, f, ctx);
+    let one = f.colors.def.unwrap_or(ctx.color(0));
     tell_apart(items.iter().map(|x| x.1), Kind::Fill);
     // Color saturation alone does not shade the areas: Desktop 2.159.1231.0 fills every matched
     // area with the one location colour (docs/formats/maps.md, "Checked in Desktop")
@@ -1421,7 +1433,7 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
         let (fill, alpha, pt) = match row.and_then(|i| rows(ds).get(i).map(|r| (i, r))) {
             Some((i, r)) => {
                 matched += 1;
-                let c = ctx.color(leg_idx.get(i).copied().unwrap_or(0));
+                let c = leg_idx.get(i).and_then(|i| items.get(*i)).map_or(one, |x| x.1);
                 let pt = point(r, &groups);
                 (c, ctx.ix.alpha(&pt), Some((pt, r)))
             }

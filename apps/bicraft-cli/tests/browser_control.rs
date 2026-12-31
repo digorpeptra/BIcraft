@@ -1,13 +1,13 @@
-//! The UI control channel in a real browser (docs/webui.md, "Control channel in the browser"):
+//! The UI control channel in a real browser (docs/dev/webui.md, "Control channel in the browser"):
 //! a headless browser loads the browser app from `bicraft-cli view --control` and from
 //! `bicraft-cli serve --viewer-control`, and `bicraft-cli ui` drives the page through the server's relay:
 //! open a file, run a command, switch the page and the ribbon tab, the palette and a form, and a
 //! screenshot of the canvas as the GPU drew it. Others press keys in the page, and one frames a report in a page of another
-//! origin (docs/embedding.md) and renews its token there.
+//! origin (docs/server/embedding.md) and renews its token there.
 //!
 //! Ignored by default: it needs a `bicraft-cli` built with the browser app embedded
 //! (`cargo xtask webui`, then `BICRAFT_WEBUI_DIR` at build time) and a browser: Chromium, Firefox or
-//! WebKit, each test once in each (docs/ci.md, "The browser tests"). No GPU, and no display but for
+//! WebKit, each test once in each (docs/dev/ci.md, "The browser tests"). No GPU, and no display but for
 //! WebKit. Run it with
 //!
 //! ```text

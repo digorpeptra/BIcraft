@@ -1,4 +1,4 @@
-//! BIcraft's own visuals, built in by default (ROADMAP M12.4, docs/community-visuals.md "Built in
+//! BIcraft's own visuals, built in by default (ROADMAP M12.4, docs/dev/community-visuals.md "Built in
 //! by default"): the registry of the custom visuals whose TypeScript BIcraft ships and packages
 //! itself (`bicraft_tsbuild`, `crate::visual_project`). The Visualizations pane lists them next to
 //! the built-in types (the snapshot's `report.bicraft_visuals`); `visual.add` and `visual.set_type`
@@ -90,6 +90,8 @@ pub(crate) const VISUALS: &[BuiltinVisual] = &[
     pack(&crate::chart_pack::VISUALS[9]),
     pack(&crate::chart_pack::VISUALS[10]),
     pack(&crate::chart_pack::VISUALS[11]),
+    pack(&crate::chart_pack::VISUALS[12]),
+    pack(&crate::chart_pack::VISUALS[13]),
 ];
 
 /// The registry entry of a chart visual of the first pack's part A.
@@ -221,13 +223,7 @@ pub(crate) fn build_once(
     cell.once(|| {
         let p = project()?;
         let out = crate::visual_project::build(&p)?;
-        let files = crate::visual_project::package_files(&p, &out.js)?;
-        let body = files
-            .iter()
-            .find(|(n, _)| n.ends_with(".pbiviz.json"))
-            .map(|(_, b)| b.clone())
-            .ok_or("internal: the package has no .pbiviz.json")?;
-        Ok((crate::visual_project::package(&p, &out.js)?, body))
+        crate::visual_project::package_and_body(&p, &out.js)
     })
     .as_ref()
     .map_err(|e| format!("cannot build the {display_name} visual: {e}"))
@@ -283,6 +279,21 @@ pub(crate) fn draws_earlier(r: &Report, b: &BuiltinVisual) -> bool {
         .is_some_and(|o| o == Ordering::Less)
 }
 
+/// The first version of the visuals that draws a visual identity (docs/formats/visual-identity.md).
+const IDENTITY: &str = "2.1.0.0";
+/// The same for the Line / Area+, whose 2.1.0.0 is its events.
+const IDENTITY_LINES: &str = "2.2.0.0";
+
+/// Whether the version of `b` the report holds draws an identity: Power BI draws the visual with that
+/// package, so BIcraft's renderer shows none that the package would not.
+pub(crate) fn draws_identity(r: &Report, b: &BuiltinVisual) -> bool {
+    let lines = crate::chart_pack::linearea::DEF.guid;
+    let first = if b.guid == lines { IDENTITY_LINES } else { IDENTITY };
+    embedded_version(r, b)
+        .and_then(|v| compare(&v, first))
+        .is_none_or(|o| o != Ordering::Less)
+}
+
 /// `a.b.c.d` versions compared part by part; `None` when one does not read.
 fn compare(a: &str, b: &str) -> Option<Ordering> {
     let parts = |v: &str| {
@@ -299,6 +310,22 @@ fn compare(a: &str, b: &str) -> Option<Ordering> {
     Some(a.cmp(&b))
 }
 
+/// Builds the packages of BIcraft's visuals among `types` (names or guids) side by side, for what is about
+/// to add several: each takes some tenths of a second, once per process. An error is left to [`ensure`], which says it.
+pub(crate) fn make_ready<'a>(types: impl Iterator<Item = &'a str>) {
+    let mut wanted: Vec<&'static BuiltinVisual> = Vec::new();
+    for b in types.filter_map(find) {
+        if !wanted.iter().any(|x| x.guid == b.guid) {
+            wanted.push(b);
+        }
+    }
+    bicraft_scan::pool::run(wanted.len(), |i| {
+        if let Some(b) = wanted.get(i) {
+            let _ = (b.package)(b.guid);
+        }
+    });
+}
+
 /// Embeds `b`'s package in the session's report unless it holds this build or a newer version;
 /// returns whether it did. Refused (before any change) on a legacy report, as
 /// `visual.import_custom` is.
@@ -310,11 +337,15 @@ pub(crate) fn ensure(s: &mut Session, b: &BuiltinVisual) -> Result<bool, String>
             let same = r
                 .resources
                 .iter()
-                .any(|x| x.path.replace('\\', "/") == b.metadata_path() && x.bytes == *body);
+                .any(|x| x.bytes == *body && x.path.replace('\\', "/") == b.metadata_path());
+            // (its version is read, a large file to parse, only when it is another build's)
+            if same {
+                return Ok(false);
+            }
             let newer = embedded_version(r, b)
                 .and_then(|v| compare(&v, b.version))
                 .is_some_and(|o| o == Ordering::Greater);
-            if same || newer {
+            if newer {
                 return Ok(false);
             }
         }
@@ -411,6 +442,8 @@ pub(crate) const EXPORT_NAMES: &[&str] = &[
     "bicraftCard",
     "bicraftListSlicer",
     "bicraftMatrix",
+    "bicraftMap",
+    "bicraftRing",
 ];
 
 /// Most names `visual.export_bicraft_visual` takes in one list.
@@ -563,7 +596,9 @@ mod tests {
             assert_eq!(b.role_names(), names, "{}", d.name);
             assert!((b.icon)(b.guid).is_ok());
         }
-        assert_eq!(VISUALS.len(), 17);
+        // (and the Spec visual)
+        let made = crate::chart_pack::VISUALS.len() + crate::bvis::DEFS.len();
+        assert_eq!(VISUALS.len(), made + 1);
     }
 
     /// Every visual has its own icon (ROADMAP M12.4): a 20×20 PNG drawn from its drawing in
