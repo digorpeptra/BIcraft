@@ -4,33 +4,32 @@
 //!
 //! A [`Key`](crate::Key) has a group for every combination its columns could make: 100,000
 //! customers by 2,000 products are 200 million, of which a million sales hold at most a million.
-//! [`Combined`] lists those the selected rows hold, in the order of their codes, and gives each
+//! [`Combined`] lists those the selected rows hold, in the order of the first rows that hold them, and gives each
 //! row the number of its own: a column of numbers like any other, by which every kernel groups.
 //!
-//! The rows are routed by ranges of combinations drawn from a sample of them, so the ranges are
-//! about as long whatever the data; each range is sorted by one task, and the ranges follow one
-//! another.
+//! Columns that could make few combinations beside the rows are numbered in the order of their codes instead
+//! ([`Combined::numbered`]): a list of a crossing asks for its groups in that order, and finds them one after the other.
+//!
+//! The rows are dealt by a hash of what they hold to parts that a core's own cache holds, where they are told apart
+//! and counted (`firsts.rs`); a combination's number is how many first rows are before its own.
 
 use bicraft_env::seams::Seam;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::pool::Once as _;
 use crate::{
-    BLOCK, Col, FirstRow, Key, KeyPart, MORSEL, MORSEL_ROWS, MOST, Packed, Plan, Scratch, Selection,
-    configured_threads, list_rows, pool, scan_groups, too_small,
+    BLOCK, Col, FirstRow, Key, KeyPart, MORSEL, MOST, Packed, Plan, Scratch, Selection, configured_threads,
+    firsts, list_rows, pool, scan_groups, too_small,
 };
 
-/// Rows a range holds, about.
-const RANGE_ROWS: Seam = Seam::new("scan::combined::RANGE_ROWS", 1 << 14);
-/// Most ranges.
-const MAX_RANGES: Seam = Seam::new("scan::combined::MAX_RANGES", 1 << 10);
-/// Rows of the sample per range.
-const SAMPLED: Seam = Seam::new("scan::combined::SAMPLED", 32);
 /// Combinations the columns could make, for each row kept, up to which a bit for each tells those the rows
 /// meet ([`Combined::met`]), and most of them: 32 MB.
 const PLACES_PER_ROW: Seam = Seam::new("scan::combined::PLACES_PER_ROW", 8);
 const MOST_PLACES: usize = 1 << 28;
-/// Bytes a routed row takes: its combination, and its place in its morsel.
-const ROW_BYTES: usize = 10;
+/// The same where a core's own cache holds the bits: a filter that leaves few rows.
+const NEAR_PER_ROW: Seam = Seam::new("scan::combined::NEAR_PER_ROW", 128);
+const NEAR_PLACES: usize = 1 << 22;
 
 /// Most groups 32 bits number.
 pub(super) const GROUPS_32: usize = u32::MAX as usize;
@@ -40,16 +39,31 @@ pub(super) const GROUPS_32: usize = u32::MAX as usize;
 pub struct Combined {
     /// The number of each row's combination; 0 for a row the selection leaves out.
     ids: Vec<u32>,
-    /// The combinations, ascending: the sum of each code times its column's stride.
+    /// The combinations, in the order of the first rows that hold them, or their own (`by_codes`): the sum of each code times
+    /// its column's stride.
     keys: Vec<u64>,
+    by_codes: bool,
+    /// The rows of each, where they were counted: not by codes.
+    counts: Vec<u32>,
     /// Codes of each column, and its stride.
     parts: Vec<(usize, u64)>,
-    /// Where the combinations `k >> shift` start.
-    starts: Vec<u32>,
-    shift: u32,
+    /// The number of each ([`Combined::id`]), made when one is first looked for.
+    places: OnceLock<Numbers>,
     /// Rows the selection keeps.
     rows: usize,
 }
+
+/// The number of each combination, from 1 on; 0: no row holds it.
+#[derive(Debug, Clone)]
+enum Numbers {
+    /// At the combination itself: a list that asks for them in their order reads the places one after the other.
+    Own(Vec<u32>),
+    /// At the first place that was free from that of its hash.
+    Hashed(Vec<u32>),
+}
+
+/// Combinations the columns could make, for each that rows hold, up to which there is a place for each.
+const PLACES_EACH: usize = 8;
 
 /// The strides of columns of `cards` codes, the first varying slowest; `None`: more combinations
 /// than 64 bits count.
@@ -103,6 +117,59 @@ fn shares(cards: &[usize]) -> Option<Vec<usize>> {
     Some(out)
 }
 
+/// How the code of a column is read off what a row holds.
+enum Told<'a> {
+    /// What a division, then another, leave of its lowest bits.
+    Digit { below: u64, card: u64, mask: u64 },
+    /// By the column's data id: a shift, and the bits it takes.
+    Id {
+        column: &'a Packed,
+        shift: u32,
+        mask: u64,
+    },
+    /// By the column's code itself: the same.
+    Code { shift: u32, mask: u64 },
+}
+
+/// The codes of several columns, read off what a row holds ([`Reader::with_codes`]).
+pub(crate) struct Decoder<'a>(Vec<Told<'a>>);
+
+impl Decoder<'_> {
+    /// The code of the column `at` in what `key` holds.
+    #[inline]
+    pub(crate) fn code(&self, at: usize, key: u64) -> u32 {
+        match self.0.get(at) {
+            Some(Told::Digit { below, card, mask }) => {
+                ((key & mask) / (*below).max(1) % (*card).max(1)) as u32
+            }
+            Some(Told::Id { column, shift, mask }) => column.code_of((key >> shift & mask) as u32),
+            Some(Told::Code { shift, mask }) => (key >> shift & mask) as u32,
+            None => 0,
+        }
+    }
+
+    /// Puts the code of the column `at` in each of `keys` at its place `to` in `out`.
+    pub(crate) fn codes(&self, at: usize, keys: &[u64], to: &[u32], out: &mut [u32]) {
+        let mut put = |to: &u32, code: u32| {
+            if let Some(slot) = out.get_mut(*to as usize) {
+                *slot = code;
+            }
+        };
+        match self.0.get(at) {
+            Some(Told::Id { column, shift, mask }) if !column.is_far() => {
+                let lut = column.lut();
+                for (key, to) in keys.iter().zip(to) {
+                    put(to, lut.get((key >> shift & mask) as usize).copied().unwrap_or(0));
+                }
+            }
+            Some(Told::Code { shift, mask }) => {
+                (keys.iter().zip(to)).for_each(|(key, to)| put(to, (key >> shift & mask) as u32));
+            }
+            _ => (keys.iter().zip(to)).for_each(|(key, to)| put(to, self.code(at, *key))),
+        }
+    }
+}
+
 impl Combined {
     /// Whether [`Combined::of`] numbers the combinations of columns of `cards` codes.
     pub fn fits(cards: &[usize]) -> bool {
@@ -111,111 +178,41 @@ impl Combined {
 
     /// Bytes [`Combined::of`] holds at once for `kept` of `rows` rows.
     pub fn bytes_for(rows: usize, kept: usize) -> usize {
-        // (the combinations of each range, then all of them together, or the rows' combinations)
-        rows.saturating_mul(4)
-            .saturating_add(kept.saturating_mul((ROW_BYTES + 8).max(16 + 2)))
+        firsts::numbered_bytes(rows, kept)
     }
 
-    /// The combinations of `parts` the `kept` rows `sel` selects hold (`kept`: about how many, to
-    /// size the ranges). `None`: they do not fit in 64 bits ([`Combined::fits`]), or a worker
-    /// failed.
-    pub fn of(sel: &Selection<'_>, parts: &[KeyPart<'_>], kept: usize) -> Option<Combined> {
+    /// The combinations of `parts` the rows `sel` selects hold. `None`: they do not fit in 64 bits
+    /// ([`Combined::fits`]), or a worker failed.
+    pub fn of(sel: &Selection<'_>, parts: &[KeyPart<'_>]) -> Option<Combined> {
         let cards: Vec<usize> = parts.iter().map(|p| p.card).collect();
-        let read = Reader::new(sel, parts)?;
-        // (a row is told by 32 bits)
-        u32::try_from(sel.rows).ok()?;
-        let every = cards.iter().try_fold(1usize, |a, c| a.checked_mul((*c).max(1)));
-        if let Some(every) =
-            every.filter(|n| *n <= kept.saturating_mul(PLACES_PER_ROW.get()).min(MOST_PLACES))
-        {
-            return Combined::met(sel.rows, &read, every, &cards);
-        }
-        let morsels = sel.rows.div_ceil(MORSEL.get());
-        let splits = read.splits(sel.rows, kept);
-        let ranges = splits.len().saturating_add(1);
-        let mut routed = pool_or_one(sel.rows, morsels, |m| {
-            let start = m.saturating_mul(MORSEL.get());
-            read.routed(start, start.saturating_add(MORSEL.get()).min(sel.rows), &splits)
-        })?;
-        // each range's combinations; each of its rows is given the place of its own among them
-        let ids: Vec<AtomicU32> = (0..sel.rows).map(|_| AtomicU32::new(0)).collect();
-        let sorted = pool_or_one(sel.rows, ranges, |r| {
-            let of = || routed.iter().enumerate().map(|(m, t)| (m, t.range(r)));
-            let held = of().map(|(_, t)| t.clone().count()).sum();
-            let rows = of().flat_map(|(m, t)| {
-                let start = m.wrapping_mul(MORSEL.get()) as u32;
-                t.map(move |(k, at)| (*k, start.wrapping_add(u32::from(*at))))
-            });
-            let all = || of().flat_map(|(_, t)| t.map(|(k, _)| *k));
-            let (low, high) = all().fold((u64::MAX, 0), |(l, h), k| (l.min(k), h.max(k)));
-            let mut keys = Vec::new();
-            let mut number = |k: u64, row: u32| {
-                if keys.last() != Some(&k) {
-                    keys.push(k);
-                }
-                if let Some(id) = ids.get(row as usize) {
-                    id.store(keys.len().saturating_sub(1) as u32, Ordering::Relaxed);
-                }
-            };
-            if high.wrapping_sub(low) <= u64::from(u32::MAX) {
-                // a combination and its row in one number, which sorts twice as fast
-                let mut both: Vec<u64> = Vec::with_capacity(held);
-                both.extend(rows.map(|(k, row)| (k.wrapping_sub(low) << 32) | u64::from(row)));
-                both.sort_unstable();
-                for x in both {
-                    number(low.wrapping_add(x >> 32), x as u32);
-                }
-            } else {
-                let mut both: Vec<(u64, u32)> = Vec::with_capacity(held);
-                both.extend(rows);
-                both.sort_unstable_by_key(|(k, _)| *k);
-                for (k, row) in both {
-                    number(k, row);
-                }
-            }
-            keys.shrink_to_fit();
-            keys
-        })?;
-        // (let go of before the combinations are put together)
-        for t in &mut routed {
-            t.keys = Vec::new();
-        }
-        let count: usize = sorted.iter().map(Vec::len).sum();
-        u32::try_from(count).ok()?;
-        let mut from = Vec::with_capacity(ranges);
-        let mut keys = Vec::with_capacity(count);
-        for k in sorted {
-            from.push(keys.len() as u32);
-            keys.extend_from_slice(&k);
-        }
-        // the place in a range becomes the number among all
-        pool_or_one(sel.rows, morsels, |m| {
-            let (Some(t), Some(ids)) = (routed.get(m), ids.get(m.saturating_mul(MORSEL.get())..)) else {
-                return;
-            };
-            for (r, from) in from.iter().enumerate().skip(1) {
-                for at in t.rows_of(r) {
-                    if let Some(id) = ids.get(usize::from(*at)) {
-                        id.store(id.load(Ordering::Relaxed).wrapping_add(*from), Ordering::Relaxed);
-                    }
-                }
-            }
-        })?;
-        let rows = routed.iter().map(|t| t.rows.len()).sum();
-        let shift = shift_for(keys.last().copied().unwrap_or(0), keys.len());
-        let mut out = Combined {
-            ids: ids.into_iter().map(AtomicU32::into_inner).collect(),
-            keys,
+        let made = firsts::numbered(sel, &Reader::new(sel, parts)?, |_, k| k)?;
+        Some(Combined {
+            ids: made.ids,
+            keys: made.first,
+            by_codes: false,
+            counts: made.counts,
             parts: strides(&cards)?,
-            starts: Vec::new(),
-            shift,
-            rows,
-        };
-        out.starts = out.index();
-        Some(out)
+            places: OnceLock::new(),
+            rows: made.rows,
+        })
     }
 
-    /// [`Combined::of`] columns that could make few combinations beside the rows, `every` of them: a bit for each
+    /// [`Combined::of`], in the order of the codes where the columns could make few combinations beside the `kept` rows (about).
+    pub fn numbered(sel: &Selection<'_>, parts: &[KeyPart<'_>], kept: usize) -> Option<Combined> {
+        let cards: Vec<usize> = parts.iter().map(|p| p.card).collect();
+        let every = cards.iter().try_fold(1usize, |a, c| a.checked_mul((*c).max(1)));
+        let most = kept.saturating_mul(PLACES_PER_ROW.get()).min(MOST_PLACES);
+        let most = most.max(kept.saturating_mul(NEAR_PER_ROW.get()).min(NEAR_PLACES));
+        match every.filter(|n| *n <= most) {
+            // (a row is told by 32 bits)
+            Some(every) if u32::try_from(sel.rows).is_ok() => {
+                Combined::met(sel.rows, &Reader::new(sel, parts)?, every, &cards)
+            }
+            _ => Combined::of(sel, parts),
+        }
+    }
+
+    /// [`Combined::numbered`] for columns that could make few combinations beside the rows, `every` of them: a bit for each
     /// tells those the rows meet, and how many are met before it gives its number. No row is sorted.
     fn met(rows: usize, read: &Reader<'_>, every: usize, cards: &[usize]) -> Option<Combined> {
         let met: Vec<AtomicU64> = std::iter::repeat_with(AtomicU64::default)
@@ -274,34 +271,40 @@ impl Combined {
                 });
             }
         })?;
-        let shift = shift_for(keys.last().copied().unwrap_or(0), keys.len());
-        let mut out = Combined {
+        Some(Combined {
             ids: ids.into_iter().map(AtomicU32::into_inner).collect(),
             keys,
+            by_codes: true,
+            counts: Vec::new(),
             parts: strides(cards)?,
-            starts: Vec::new(),
-            shift,
+            places: OnceLock::new(),
             rows: kept.iter().sum(),
-        };
-        out.starts = out.index();
-        Some(out)
+        })
     }
 
-    /// Where the combinations of each `k >> shift` start.
-    fn index(&self) -> Vec<u32> {
-        let last = self.keys.last().map_or(0, |k| (k >> self.shift) as usize);
-        let mut starts = vec![0u32; last.saturating_add(2)];
-        for k in &self.keys {
-            if let Some(n) = starts.get_mut((k >> self.shift) as usize + 1) {
-                *n += 1;
-            }
-        }
-        let mut n = 0u32;
-        for s in &mut starts {
-            n = n.wrapping_add(*s);
-            *s = n;
-        }
-        starts
+    /// The first row of each combination among those of `sel`, the rows they were numbered for, with its number, in the order of the
+    /// rows; `None`: they are numbered so ([`Combined::of`]), or a worker failed.
+    pub fn first_rows(&self, sel: &Selection<'_>) -> Option<Vec<(u32, u32)>> {
+        let ids = KeyPart {
+            codes: Col::Plain(&self.ids),
+            lut: None,
+            card: self.len(),
+        };
+        let key = self.by_codes.then(|| Key::within(vec![ids], GROUPS_32))??;
+        let first = scan_groups(sel, &key, None, 4, FirstRow::new)?;
+        let mut met: Vec<(u32, u32)> = first
+            .0
+            .into_iter()
+            .zip(0u32..)
+            .filter(|(r, _)| *r != u32::MAX)
+            .collect();
+        pool::sort(&mut met);
+        Some(met)
+    }
+
+    /// Whether they are numbered in the order of their codes.
+    pub fn by_codes(&self) -> bool {
+        self.by_codes
     }
 
     /// How many combinations there are.
@@ -323,20 +326,9 @@ impl Combined {
         &self.ids
     }
 
-    /// The first row of each combination among those of `sel`, the rows it was made for, with the
-    /// combinations' numbers. `None`: a worker failed.
-    pub fn first_rows(&self, sel: &Selection<'_>) -> Option<(Vec<u32>, Vec<u32>)> {
-        let key = Key::within(
-            vec![KeyPart {
-                codes: Col::Plain(&self.ids),
-                lut: None,
-                card: self.len(),
-            }],
-            GROUPS_32,
-        )?;
-        let first = scan_groups(sel, &key, None, 4, FirstRow::new)?;
-        let met = |(_, row): &(u32, u32)| *row != u32::MAX;
-        Some((0u32..).zip(first.0).filter(met).map(|(i, row)| (row, i)).unzip())
+    /// The rows of each combination; `None`: they were not counted.
+    pub fn counts(&self) -> Option<&[u32]> {
+        (!self.by_codes).then_some(self.counts.as_slice())
     }
 
     /// The combinations alone, without the rows' numbers.
@@ -358,11 +350,57 @@ impl Combined {
             }
             k = k.checked_add(u64::from(c).checked_mul(*stride)?)?;
         }
-        let at = usize::try_from(k >> self.shift).ok()?;
-        let from = *self.starts.get(at)? as usize;
-        let to = *self.starts.get(at.checked_add(1)?)? as usize;
-        let i = self.keys.get(from..to)?.binary_search(&k).ok()?;
-        from.checked_add(i)
+        let places = match self.places.once(|| self.placed()) {
+            Numbers::Own(places) => {
+                let number = places.get(usize::try_from(k).ok()?)?;
+                return number.checked_sub(1).map(|i| i as usize);
+            }
+            Numbers::Hashed(places) => places,
+        };
+        let mask = places.len().wrapping_sub(1);
+        let mut at = (firsts::mixed(k) >> 32) as usize;
+        loop {
+            // (free places are left: there are twice as many as combinations)
+            let i = (*places.get(at & mask)?).checked_sub(1)? as usize;
+            if self.keys.get(i) == Some(&k) {
+                return Some(i);
+            }
+            at = at.wrapping_add(1);
+        }
+    }
+
+    /// How many places there are where each combination has its own.
+    fn own_places(&self) -> Option<usize> {
+        let mut cards = self.parts.iter().map(|(card, _)| (*card).max(1));
+        let every = cards.try_fold(1usize, usize::checked_mul)?;
+        (every <= self.keys.len().saturating_mul(PLACES_EACH)).then_some(every)
+    }
+
+    /// The number of each combination where it is looked for.
+    fn placed(&self) -> Numbers {
+        if let Some(every) = self.own_places() {
+            let mut places = vec![0u32; every];
+            for (k, i) in self.keys.iter().zip(1u32..) {
+                if let Some(slot) = places.get_mut(*k as usize) {
+                    *slot = i;
+                }
+            }
+            return Numbers::Own(places);
+        }
+        let len = self.keys.len().saturating_mul(2).next_power_of_two();
+        let mask = len.wrapping_sub(1);
+        let mut places = vec![0u32; len];
+        for (k, i) in self.keys.iter().zip(1u32..) {
+            let mut at = (firsts::mixed(*k) >> 32) as usize;
+            while let Some(slot) = places.get_mut(at & mask) {
+                if *slot == 0 {
+                    *slot = i;
+                    break;
+                }
+                at = at.wrapping_add(1);
+            }
+        }
+        Numbers::Hashed(places)
     }
 
     /// The codes of combination `i`, one per column, into `out`.
@@ -376,7 +414,8 @@ impl Combined {
     pub fn codes_into(&self, i: usize, out: &mut [u32]) {
         let mut k = self.keys.get(i).copied().unwrap_or(0);
         for (o, (_, stride)) in out.iter_mut().zip(&self.parts) {
-            let c = k / (*stride).max(1);
+            // (the last column's is what is left: no division)
+            let c = if *stride == 1 { k } else { k / (*stride).max(1) };
             k -= c * stride;
             *o = u32::try_from(c).unwrap_or(u32::MAX);
         }
@@ -405,24 +444,22 @@ impl Combined {
     }
 
     pub fn bytes(&self) -> usize {
-        self.ids
-            .len()
-            .saturating_add(self.starts.len())
+        // (the places are made when a combination is first looked for)
+        let places = self.own_places().unwrap_or(self.keys.len().saturating_mul(4));
+        let of_rows = self.ids.len().saturating_add(self.counts.len());
+        of_rows
+            .saturating_add(places)
             .saturating_mul(4)
             .saturating_add(self.keys.len().saturating_mul(8))
     }
 }
 
-/// The shift that leaves about two combinations per start, `last` being the greatest of `n`.
-fn shift_for(last: u64, n: usize) -> u32 {
-    let starts = (n as u64 / 2).max(1).next_power_of_two();
-    let bits = u64::BITS - last.leading_zeros();
-    // (a few combinations of which one is numbered 2^63 or more: a number is moved by fewer bits than it has)
-    bits.saturating_sub(starts.trailing_zeros()).min(u64::BITS - 1)
-}
-
 /// `task(i)` for `i` in `0..n`: on this thread when `rows` are few.
-fn pool_or_one<T: Send>(rows: usize, n: usize, task: impl Fn(usize) -> T + Sync) -> Option<Vec<T>> {
+pub(super) fn pool_or_one<T: Send>(
+    rows: usize,
+    n: usize,
+    task: impl Fn(usize) -> T + Sync,
+) -> Option<Vec<T>> {
     if too_small(rows) || configured_threads() <= 1 {
         return Some((0..n).map(task).collect());
     }
@@ -436,39 +473,6 @@ fn pool_or_one<T: Send>(rows: usize, n: usize, task: impl Fn(usize) -> T + Sync)
             .collect::<Vec<T>>()
     })?;
     Some(parts.into_iter().flatten().collect())
-}
-
-/// The selected rows of a morsel by range of combinations, in their order: millions of rows hold no
-/// more than they need, in two lists for each morsel.
-struct Routed {
-    /// Each row's combination.
-    keys: Vec<u64>,
-    /// Each row's place in the morsel.
-    rows: Vec<u16>,
-    /// Where each range starts, and where the last one ends.
-    starts: Vec<u32>,
-}
-
-// (a row's place in its morsel fits)
-const _: () = assert!(MORSEL_ROWS <= 1 << 16);
-
-impl Routed {
-    /// Where the rows of range `r` are.
-    fn at(&self, r: usize) -> std::ops::Range<usize> {
-        let start = |r: usize| self.starts.get(r).map_or(0, |s| *s as usize);
-        start(r)..start(r.saturating_add(1))
-    }
-
-    /// The combination and the place of each row of range `r`.
-    fn range(&self, r: usize) -> impl Iterator<Item = (&u64, &u16)> + Clone {
-        let keys = self.keys.get(self.at(r)).unwrap_or_default();
-        keys.iter().zip(self.rows_of(r))
-    }
-
-    /// The place of each row of range `r`.
-    fn rows_of(&self, r: usize) -> &[u16] {
-        self.rows.get(self.at(r)).unwrap_or_default()
-    }
 }
 
 #[derive(Default)]
@@ -500,7 +504,7 @@ pub(super) struct Reader<'a> {
 /// are many, would only number them again.
 #[derive(Clone, Copy)]
 struct Own<'a> {
-    column: &'a Packed,
+    column: Col<'a>,
     /// The largest id that holds no value: such ids are the blank, and below the others.
     blank: u32,
     /// Bits below the column's in a combination.
@@ -510,8 +514,23 @@ struct Own<'a> {
 impl<'a> Own<'a> {
     /// The column of `p` read so, and the bits it takes.
     fn of(p: &KeyPart<'a>, shift: u32) -> Option<(Own<'a>, u32)> {
-        let (Col::Packed(column), None) = (p.codes, p.lut) else {
-            return None;
+        let column = match (p.codes, p.lut) {
+            (Col::Packed(column), None) => column,
+            // (codes as they are: a table would give each itself)
+            (Col::Plain(codes), None) if p.card >= OWN_PLACES.get() => {
+                let most = u32::try_from(p.card.saturating_sub(1)).ok()?;
+                let column = Col::Plain(codes);
+                let bits = u32::BITS - most.leading_zeros();
+                return Some((
+                    Own {
+                        column,
+                        blank: 0,
+                        shift,
+                    },
+                    bits,
+                ));
+            }
+            _ => return None,
         };
         let places = column.places();
         if places < OWN_PLACES.get() || !column.knows_ids() {
@@ -527,17 +546,43 @@ impl<'a> Own<'a> {
         // (ids far apart are told apart as they are: their places would be looked up row by row)
         let blank = column.last_blank_id();
         let bits = u32::BITS - column.max_id().max(blank).leading_zeros();
+        let column = Col::Packed(column);
         Some((Own { column, blank, shift }, bits))
+    }
+
+    /// Whether it is the column of `p`.
+    fn is(&self, p: &KeyPart<'_>) -> bool {
+        match (self.column, p.codes) {
+            (Col::Packed(a), Col::Packed(b)) => std::ptr::eq(a, b),
+            (Col::Plain(a), Col::Plain(b)) => std::ptr::eq(a, b),
+            _ => false,
+        }
     }
 
     /// Adds the column's part to the combinations of the rows `rows` of `start..start + len` (every one
     /// when `None`).
     fn add(&self, (start, len): (usize, usize), rows: Option<&[u32]>, buf: &mut Vec<u32>, to: &mut [u64]) {
+        let column = match self.column {
+            Col::Packed(column) => column,
+            Col::Plain(codes) => {
+                let codes = codes.get(start..).unwrap_or(&[]);
+                let add = |k: &mut u64, code: u32| *k |= u64::from(code) << self.shift;
+                match rows {
+                    Some(rows) => {
+                        for (k, r) in to.iter_mut().zip(rows) {
+                            add(k, codes.get(*r as usize).copied().unwrap_or(0));
+                        }
+                    }
+                    None => to.iter_mut().zip(codes).for_each(|(k, code)| add(k, *code)),
+                }
+                return;
+            }
+        };
         match rows {
-            Some(rows) => self.column.gather_ids(start, len, rows, buf),
+            Some(rows) => column.gather_ids(start, len, rows, buf),
             None => {
                 buf.resize(len, 0);
-                self.column.fill_ids(start, buf);
+                column.fill_ids(start, buf);
             }
         }
         for (k, id) in to.iter_mut().zip(buf.iter()) {
@@ -580,6 +625,94 @@ impl<'a> Reader<'a> {
             step,
             own: Vec::new(),
         })
+    }
+
+    /// A reader of `parts`, and how their codes are read off what it gives. A column of many values is read by its data ids
+    /// where each is a value of its own: no table of their codes is made, nor looked up for each row. `None`: 64 bits do not
+    /// number them.
+    pub(super) fn with_codes(
+        sel: &Selection<'a>,
+        parts: &[KeyPart<'a>],
+    ) -> Option<(Reader<'a>, Decoder<'a>)> {
+        match Reader::with_ids(sel, parts) {
+            Some(made) => Some(made),
+            None => Reader::with_strides(sel, parts),
+        }
+    }
+
+    /// [`Reader::with_codes`], each column's codes read by a table.
+    pub(super) fn with_strides(
+        sel: &Selection<'a>,
+        parts: &[KeyPart<'a>],
+    ) -> Option<(Reader<'a>, Decoder<'a>)> {
+        let mut below = 1u64;
+        let mut told = Vec::with_capacity(parts.len());
+        for p in parts.iter().rev() {
+            let card = p.card.max(1) as u64;
+            told.push(Told::Digit {
+                below,
+                card,
+                mask: u64::MAX,
+            });
+            below = below.saturating_mul(card);
+        }
+        told.reverse();
+        Some((Reader::new(sel, parts)?, Decoder(told)))
+    }
+
+    /// [`Reader::with_codes`] where some column is read by its data ids and all fit 63 bits so.
+    fn with_ids(sel: &Selection<'a>, parts: &[KeyPart<'a>]) -> Option<(Reader<'a>, Decoder<'a>)> {
+        let (read, _) = Reader::by_groups(sel, &[], parts)?;
+        let mut own = read.own.iter();
+        let mut next = own.next();
+        let mut told = Vec::with_capacity(parts.len());
+        let mut below = 1u64;
+        // (the columns read by a table keep their order, the last one varying fastest)
+        for p in parts {
+            let here = next.filter(|o| p.lut.is_none() && o.is(p));
+            told.push(match (here, p.codes) {
+                (Some(o), Col::Plain(_)) => {
+                    next = own.next();
+                    let bits = usize::BITS - p.card.saturating_sub(1).leading_zeros();
+                    Told::Code {
+                        shift: o.shift,
+                        mask: (1u64 << bits) - 1,
+                    }
+                }
+                (Some(o), Col::Packed(c)) => {
+                    next = own.next();
+                    let bits = u32::BITS - c.max_id().max(o.blank).leading_zeros();
+                    Told::Id {
+                        column: c,
+                        shift: o.shift,
+                        mask: (1u64 << bits) - 1,
+                    }
+                }
+                _ => Told::Digit {
+                    below: 0,
+                    card: p.card.max(1) as u64,
+                    mask: 0,
+                },
+            });
+        }
+        if read.own.is_empty() || next.is_some() {
+            return None;
+        }
+        // (what lies above the table's digits is the ids')
+        let lowest = read.own.iter().map(|o| o.shift).min().unwrap_or(0);
+        for t in told.iter_mut().rev() {
+            if let Told::Digit {
+                below: own,
+                card,
+                mask,
+            } = t
+            {
+                *own = below;
+                *mask = (1u64 << lowest) - 1;
+                below = below.saturating_mul(*card);
+            }
+        }
+        Some((read, Decoder(told)))
     }
 
     /// The combinations of `values` in the groups of `by`: the group above the lowest bits, whose number
@@ -695,66 +828,5 @@ impl<'a> Reader<'a> {
                 f(start.wrapping_add(i), of(a, b).wrapping_add(*own));
             }
         }
-    }
-
-    /// The selected rows of `start..end`, a morsel's, by the ranges `splits` part.
-    fn routed(&self, start: usize, end: usize, splits: &[u64]) -> Routed {
-        let mut scr = Scratches::default();
-        let mut met: Vec<(u64, u16, u16)> = Vec::with_capacity(end.saturating_sub(start));
-        let mut starts = vec![0u32; splits.len().saturating_add(2)];
-        for at in (start..end).step_by(BLOCK) {
-            pool::read(BLOCK);
-            self.each(at, BLOCK.min(end - at), &mut scr, |row, k| {
-                // (at most `MAX_RANGES`)
-                let r = splits.partition_point(|s| *s <= k);
-                if let Some(n) = starts.get_mut(r.saturating_add(1)) {
-                    *n = n.wrapping_add(1);
-                }
-                met.push((k, row.wrapping_sub(start) as u16, r as u16));
-            });
-        }
-        let mut n = 0u32;
-        for s in &mut starts {
-            n = n.wrapping_add(*s);
-            *s = n;
-        }
-        let mut next = starts.clone();
-        let (mut keys, mut rows) = (vec![0u64; met.len()], vec![0u16; met.len()]);
-        for (k, row, r) in met {
-            let Some(at) = next.get_mut(usize::from(r)) else {
-                continue;
-            };
-            if let (Some(key), Some(slot)) = (keys.get_mut(*at as usize), rows.get_mut(*at as usize)) {
-                (*key, *slot) = (k, row);
-            }
-            *at = at.wrapping_add(1);
-        }
-        Routed { keys, rows, starts }
-    }
-
-    /// The first combination of each range but the first, from the combinations of blocks spread
-    /// over the rows.
-    fn splits(&self, rows: usize, kept: usize) -> Vec<u64> {
-        let ranges = kept.div_ceil(RANGE_ROWS.get()).clamp(1, MAX_RANGES.get());
-        if ranges == 1 {
-            return Vec::new();
-        }
-        // as many rows as `ranges * SAMPLED` selected ones need
-        let read = (ranges * SAMPLED.get())
-            .saturating_mul(rows.div_ceil(kept.max(1)))
-            .min(rows);
-        let blocks = read.div_ceil(BLOCK).max(ranges.min(rows.div_ceil(BLOCK)));
-        let every = rows.div_ceil(BLOCK).div_ceil(blocks).max(1);
-        let mut scr = Scratches::default();
-        let mut sample = Vec::new();
-        for at in (0..rows).step_by(BLOCK.saturating_mul(every)) {
-            self.each(at, BLOCK.min(rows - at), &mut scr, |_, k| sample.push(k));
-        }
-        sample.sort_unstable();
-        let mut out: Vec<u64> = (1..ranges)
-            .filter_map(|r| sample.get(r.saturating_mul(sample.len()) / ranges).copied())
-            .collect();
-        out.dedup();
-        out
     }
 }

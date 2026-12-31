@@ -1,4 +1,4 @@
-//! Server mode (web stage 1, lot 1; `docs/server-mode.md`): a workspace root that every
+//! Server mode (web stage 1, lot 1; `docs/dev/server-mode.md`): a workspace root that every
 //! client-supplied filesystem path is resolved under, and the per-command policy
 //! ([`ServerPolicy`]) that refuses what a server must not do (launch OS processes) and gates what
 //! needs a deployment setting (network access).
@@ -124,7 +124,7 @@ pub struct ServerPolicy {
 }
 
 /// What a command does, as read-only callers (`reader` grants of `bicraft-cli serve`,
-/// `docs/auth.md` "Roles") see it.
+/// `docs/dev/auth.md` "Roles") see it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
     /// Changes the model, the report, the session's settings or view state, writes or deletes
@@ -304,7 +304,7 @@ impl ServerConfig {
     }
 
     /// Caps the `timeout_ms` of DAX queries (`dax.evaluate`): a longer one is refused, and the
-    /// default timeout is never above the cap (docs/server-mode.md, "Caps").
+    /// default timeout is never above the cap (docs/dev/server-mode.md, "Caps").
     #[must_use]
     pub fn max_dax_timeout_ms(mut self, ms: u64) -> Self {
         self.max_dax_timeout_ms = Some(ms.max(1));
@@ -544,7 +544,7 @@ impl ServerConfig {
         for dir in [&project.semantic_model, &project.report].into_iter().flatten() {
             self.check_tree(dir)?;
         }
-        let Some(limit) = bicraft_mem::watched_limit() else {
+        let Some(limit) = bicraft_mem::served_limit() else {
             return Ok(());
         };
         let mut weight = Weight::default();
@@ -757,11 +757,38 @@ pub(crate) fn csv_file(s: &Session, text: &str) -> Result<Option<PathBuf>, Strin
 /// limit at most, whatever a small file declares they decompress to (the `DataModel` stays in the
 /// file, and is counted as it is read).
 pub(crate) fn package_limits() -> bicraft_opc::ReadLimits {
-    let all = bicraft_opc::ReadLimits::default();
+    zip_limits(bicraft_opc::ReadLimits::default(), bicraft_mem::served_limit())
+}
+
+/// `all`, a quarter of the memory limit of a server at most.
+pub(crate) fn zip_limits(all: bicraft_opc::ReadLimits, served: Option<usize>) -> bicraft_opc::ReadLimits {
+    let most = quarter(served).unwrap_or(u64::MAX);
     bicraft_opc::ReadLimits {
-        max_total_bytes: bicraft_mem::watched_limit()
-            .and_then(|l| u64::try_from(l / 4).ok())
-            .map_or(all.max_total_bytes, |l| l.min(all.max_total_bytes)),
+        max_total_bytes: all.max_total_bytes.min(most),
+        ..all
+    }
+}
+
+fn quarter(limit: Option<usize>) -> Option<u64> {
+    limit.and_then(|l| u64::try_from(l / 4).ok())
+}
+
+/// The caps an Excel workbook's data model is read under. Its values are all held at once, as cells, then beside the file
+/// made of them: they take a quarter of the memory limit at most, and so does its backup.
+pub(crate) fn workbook_limits(limit: Option<usize>) -> bicraft_powerpivot::Limits {
+    let all = bicraft_powerpivot::Limits::default();
+    let Some(most) = quarter(limit) else {
+        return all;
+    };
+    let cell = u64::try_from(size_of::<bicraft_vertipaq::CellValue>()).unwrap_or(u64::MAX);
+    bicraft_powerpivot::Limits {
+        max_backup_bytes: all.max_backup_bytes.min(most),
+        max_file_bytes: all.max_file_bytes.min(most),
+        max_cells: all.max_cells.min(most / cell.max(1)),
+        vertipaq: bicraft_vertipaq::Limits {
+            max_bytes: all.vertipaq.max_bytes.min(most),
+            ..all.vertipaq
+        },
         ..all
     }
 }
@@ -813,7 +840,7 @@ impl Weight {
     fn fits(&self, limit: usize) -> Result<(), String> {
         if self.0 > u64::try_from(limit / 2).unwrap_or(u64::MAX) {
             return Err(format!(
-                "server mode: the model and the report would take more than half of this server's memory \
+                "server mode: what this file holds would take more than half of this server's memory \
                  limit of {} once read (bicraft-cli serve --memory-limit)",
                 bicraft_mem::size_text(limit)
             ));
@@ -824,7 +851,7 @@ impl Weight {
 
 /// On a server, refuses a `model.bim` whose text would not fit once read.
 pub(crate) fn check_bim(path: &Path) -> Result<(), String> {
-    let Some(limit) = bicraft_mem::watched_limit() else {
+    let Some(limit) = bicraft_mem::served_limit() else {
         return Ok(());
     };
     let mut weight = Weight::default();
@@ -834,9 +861,19 @@ pub(crate) fn check_bim(path: &Path) -> Result<(), String> {
     weight.fits(limit)
 }
 
+/// On a server, refuses a document of values that would not fit once read.
+pub(crate) fn check_text(text: &[u8]) -> Result<(), String> {
+    let Some(limit) = bicraft_mem::served_limit() else {
+        return Ok(());
+    };
+    let mut weight = Weight::default();
+    weight.add(text);
+    weight.fits(limit)
+}
+
 /// On a server, refuses a package whose texts in memory would not fit once read.
 pub(crate) fn check_package(package: &bicraft_opc::Package) -> Result<(), String> {
-    let Some(limit) = bicraft_mem::watched_limit() else {
+    let Some(limit) = bicraft_mem::served_limit() else {
         return Ok(());
     };
     let mut weight = Weight::default();
@@ -868,7 +905,7 @@ pub fn server_policy(id: &str) -> Option<ServerPolicy> {
 
 impl Session {
     /// A session in server mode: every path parameter is resolved under `config`'s root and
-    /// commands denied in server mode are refused (`docs/server-mode.md`).
+    /// commands denied in server mode are refused (`docs/dev/server-mode.md`).
     pub fn server(config: ServerConfig) -> Self {
         Self {
             server: Some(config),

@@ -376,7 +376,7 @@ fn view_answer(v: bicraft_data::m::navigate::CubeView, key: (&str, &str, &str), 
 
 /// The options a cube Navigator's queries run with: the connector `name` alone.
 fn cube_opts(s: &Session, name: &str) -> Result<bicraft_data::SourceOptions, String> {
-    let (connectors, _) = crate::refresh::connectors(s, &[name.to_string()], false)?;
+    let (connectors, _) = crate::refresh::connectors(s, &[name.to_string()], None)?;
     Ok(bicraft_data::SourceOptions {
         limits: bicraft_data::Limits::default(),
         culture: Some(crate::get_data::culture_name(s)),

@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the words its visuals show and
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): the words its visuals show and
 // the marks and names of the culture they follow, chosen from the host's locale (`host.locale`, a
 // BCP 47 tag such as "fr-FR"). A phrase is asked for by its English text; its translations are in
 // the catalogue `./catalog`, which BIcraft writes from the one its own renderer reads

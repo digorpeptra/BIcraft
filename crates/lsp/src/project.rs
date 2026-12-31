@@ -87,13 +87,27 @@ pub fn project_model(file: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
         if !roots.is_empty() && !roots.iter().any(|r| a.starts_with(r)) {
             return None;
         }
-        if let Ok(p) = bicraft_pbip::locate(a)
+        let found = bicraft_pbip::locate(a);
+        tell_finished();
+        if let Ok(p) = found
             && let Some(m) = p.semantic_model
         {
             return Some(m);
         }
     }
     None
+}
+
+/// Says in the log what became of a save that was interrupted in the project found (standard error: an editor
+/// shows it as the server's output).
+fn tell_finished() {
+    for (root, done) in bicraft_pbip::finished_meanwhile() {
+        eprintln!(
+            "bicraft: {}: the last save of this project was interrupted; {}",
+            root.display(),
+            done.became()
+        );
+    }
 }
 
 /// The model folder (or `model.bim`) that `--model PATH` names: a `*.SemanticModel` folder, a
@@ -104,6 +118,7 @@ pub fn model_arg(path: &Path) -> Result<PathBuf, String> {
         return Ok(path.to_path_buf());
     }
     let p = bicraft_pbip::locate(path).map_err(|e| format!("--model {}: {e}", path.display()))?;
+    tell_finished();
     p.semantic_model
         .ok_or_else(|| format!("--model {}: no `*.SemanticModel` folder there", path.display()))
 }

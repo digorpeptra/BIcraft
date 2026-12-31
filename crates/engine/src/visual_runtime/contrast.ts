@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): high contrast. When the host's
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): high contrast. When the host's
 // palette says `isHighContrast` (`host.colorPalette`, the API's `ISandboxExtendedColorPalette`),
 // a visual draws with its foreground and background colours only, clear strokes instead of
 // transparency, and `foregroundSelected` for what is selected. With one ink, series and values are
@@ -89,6 +89,11 @@ export function contrastPrim(p: { [k: string]: any }, c: Contrast, as?: "hollow"
     } else if (ink && ink.kind !== "hollow" && (p.t !== "circle" || p.opacity !== 0 || p.stroke)) {
         return inkPrim(q, ink, c);
     }
+    if (p.role === "disc") {
+        // (what an icon stands on)
+        q.fill = c.background;
+        return q;
+    }
     if (p.role === "plot") {
         q.fill = c.background;
         q.opacity = 1;
@@ -106,6 +111,11 @@ export function contrastPrim(p: { [k: string]: any }, c: Contrast, as?: "hollow"
         return q;
     }
     switch (p.t) {
+        case "bands":
+            // the tiles that hold nothing are outlines; what is cut at a coast says its values by its cells
+            q.bands = p.clip.length > 0 ? [] : p.bands.map((b: any) => ({ fill: "none", rings: b.rings }));
+            q.stroke = c.foreground;
+            break;
         case "rect":
         case "circle":
             if (p.t === "circle" && p.opacity === 0) {
@@ -134,9 +144,18 @@ export function contrastPrim(p: { [k: string]: any }, c: Contrast, as?: "hollow"
             }
             break;
         case "poly":
+            if (p.opacity === 0) {
+                // what only takes the pointer stays unseen
+                break;
+            }
             q.fill = as === "solid" ? c.foreground : c.background;
             q.opacity = 1;
             q.stroke = c.foreground;
+            break;
+        case "icon":
+            q.stroke = c.foreground;
+            // it reads over a filled or hatched mark
+            q.halo = c.background;
             break;
         case "line":
         case "path":

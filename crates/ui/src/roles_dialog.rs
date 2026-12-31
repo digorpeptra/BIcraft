@@ -10,7 +10,7 @@
 //! (nothing saved) and lists the errors and warnings with an icon and words; Revert goes back to
 //! the saved filter; Save runs `role.set_filter`. The table's object-level security stays here
 //! (`role.set_permission`: Hide table, and Hide per column). The dialog reads the snapshot's
-//! `model.security` (docs/view-snapshot.md), so it shows what the engine holds.
+//! `model.security` (docs/dev/view-snapshot.md), so it shows what the engine holds.
 
 use std::sync::Arc;
 

@@ -260,7 +260,7 @@ fn days_from_jan_1(n: u32) -> Vec<String> {
 #[test]
 fn date_ticks_follow_desktop() {
     // Ticks Power BI Desktop 2.159.1231.0 drew on synthetic data (French UI, 2026-11-24,
-    // docs/render.md "Continuous date axes"): every tick of an axis whose dates carry times
+    // docs/dev/render.md "Continuous date axes"): every tick of an axis whose dates carry times
     // writes the day and the time ("1 mars 00:00"), midnight included; day ticks are "4 janv."
     // whatever the column's format; at most eight labels.
     let hours: Vec<String> = (0..48)

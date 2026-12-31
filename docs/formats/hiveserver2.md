@@ -1,9 +1,7 @@
 # Spark, Impala and Hive LLAP connectors (HiveServer2 protocol, as implemented in `crates/hive`)
 
-Status: implemented 2026-12-13 (G21), **not yet tried against a real cluster**: no Spark, Impala
-or Hive server was available, so the protocol is implemented from the public Thrift IDL and
-specifications below and tested against a scripted server of our own (`crates/hive/src/fake.rs`)
-only. `ApacheSpark.Tables(server, protocol [, options])`, `Impala.Database(server [, options])`,
+Status: implemented 2026-12-13 (G21) from the public Thrift IDL and specifications below, tested against a scripted
+server of our own (`crates/hive/src/fake.rs`), and tried on real servers since 2026-12-31 (G1307, *Tested*). `ApacheSpark.Tables(server, protocol [, options])`, `Impala.Database(server [, options])`,
 `ApacheHiveLLAP.Database(server, database, thriftTransport [, options])` (2026-12-13) and
 `AzureHiveLLAP.Database(server, database [, options])` (2026-12-13) in BIcraft's Power Query
 evaluator, over the HiveServer2 `TCLIService` Thrift protocol. Opt-in like the other database
@@ -190,7 +188,10 @@ name and password, or Impala's anonymous access.
    row sets (`TRowSet.columns`) came with V6; an older server is refused.
 2. **ExecuteStatement** with `runAsync = true`, then **GetOperationStatus** until
    `FINISHED_STATE` (2), waiting 10 ms doubling to 1 s between polls, at most `CommandTimeout`
-   (then **CancelOperation**). `ERROR_STATE`, `CANCELED_STATE`, `CLOSED_STATE` or
+   (then **CancelOperation**). Spark 4.3.0 and Hive 4.2.1 hold each status answer back for up to 5 s while the
+   statement runs (observed on 2026-12-31), so its time is mostly over in the middle of one: over HTTP the statement
+   is then cancelled by a request of its own; over TCP, where the answer is still to come, the connection is
+   closed, which ends the session and what it runs on both servers. The error says the time that has passed. `ERROR_STATE`, `CANCELED_STATE`, `CLOSED_STATE` or
    `TIMEDOUT_STATE` fail with the server's message.
 3. **GetResultSetMetadata**: the columns (`TColumnDesc`: name, the first `TTypeEntry`, the
    precision and scale qualifiers of a decimal).
@@ -202,11 +203,11 @@ name and password, or Impala's anonymous access.
 
 On TCP a statement's calls must be answered within `CommandTimeout` however slowly the server
 sends, and the sign-in within the connect and command timeouts; over HTTP each request is bounded
-by `CommandTimeout`, and the fetches by the row cap ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)).
+by `CommandTimeout`, and the fetches by the row cap ([fuzzing.md](../dev/fuzzing.md#servers-that-never-stop-database-clients)).
 
 A `TStatus` of `ERROR_STATUS` (3) or `INVALID_HANDLE_STATUS` (4) becomes the M error
 `DataSource.Error` "Spark: error 10001 (42S02): Table not found: …" (the product, the
-`errorCode`, the `sqlState`, the `errorMessage`); `SQLSTATE` class 28 or a refused SASL
+`errorCode`, the `sqlState`, the `errorMessage` without the Java stack trace Spark puts after it); `SQLSTATE` class 28 or a refused SASL
 negotiation or HTTP 401 is a credentials error.
 
 ## Types
@@ -242,7 +243,21 @@ in string literals), dates `DATE 'yyyy-mm-dd'`, `TRUE`/`FALSE`, a row limit `LIM
 an outer `WHERE 1 = 0`), sorts `ASC NULLS FIRST` / `DESC NULLS LAST` (M's order), left joins of
 subqueries, `GROUP BY` with `SUM`, `MIN`, `MAX`, `COUNT`; sums of small integers are cast to
 `BIGINT`, a row expression computes in `BIGINT`, `DOUBLE` or exact decimals as the other
-dialects do. A table's columns are read with `SELECT * FROM t LIMIT 0` and
+dialects do.
+
+What the servers do otherwise than M over the same rows (observed on 2026-12-31 on Spark 4.3.0 and Hive 4.2.1, tables in
+Parquet), and what is written:
+
+| Point | Spark | Hive | Written |
+|---|---|---|---|
+| Names given with `AS` | as written | in lower case in the answer | the answer's columns take back the names of the query |
+| A `BIGINT` constant beside a `DOUBLE` | compared | an error (`hive.strict.checks.type.safety`) | `CAST(n AS DOUBLE)` for one past an `INT` |
+| `x > 5` or `>=` where `x` is `NaN` | true | true | `(x > 5 AND NOT isnan(x))`; `CAST(x AS STRING) = 'NaN'` on Hive, which has no such function; `is_nan` on Impala |
+| `x = 0`, `<=`, `>=`, `IN (0, …)` where `x` is `-0.0` | false where a part of the file has no other zero | false | `CASE WHEN ABS(x) = 0 THEN CAST(0 AS DOUBLE) ELSE x END` in place of `x` (Hive takes `x + 0` for `x`) |
+| `ORDER BY` and `GROUP BY` of a `DOUBLE` | one zero | `-0.0` before `0.0`, two groups | the same expression, on Hive |
+| `MIN` and `MAX` with `NaN` | `NaN` the largest, as M | passed over or kept, by the way they are computed | an explicit `CASE`, on Hive |
+
+A table's columns are read with `SELECT * FROM t LIMIT 0` and
 `GetResultSetMetadata`. DirectQuery visuals send the same grouped query (G141).
 
 ## Credentials
@@ -292,7 +307,20 @@ Since 2026-12-13 (`crates/engine/src/hive.rs`; Hive LLAP the same day, later):
 
 ## Tested
 
-Against the fake server only (`crates/hive/tests/fake_hive.rs`,
+**On real servers** (2026-12-31, G1307; the scripts of `oracles/real-servers/` start them, tests in
+`crates/hive/tests/fake_hive/real_server.rs`): a Spark Thrift server 4.3.0 and a HiveServer2 4.2.1 (through
+`ApacheHiveLLAP.Database`, without an LLAP daemon), each over TCP (SASL `PLAIN`) and over HTTP, with TLS and a user and
+password that the server checks. On each transport: the certificate checked, and refused when unknown; a wrong password, a
+mistake in a statement and a table that is not there told; the lists of tables and views; every type at its edges
+(`-128`, `-2^63`, 38 digits, `NaN`, `0001-01-01`, `9999-12-31`, a moment of 1850, accents, an emoji, empty and null texts, `CHAR` padded, a text of 600 KB; on Spark also
+arrays, maps, structs, intervals, `TIMESTAMP_NTZ`, `VOID`, as `beeline` shows them); a million rows; native queries. On Spark a statement past its time, and one given up by its user, are
+gone from the server's list of running jobs. Random folded queries of seeds drawn that day, and a fixed list of steps on `NaN`, the infinities and `-0`, give what they give over the rows
+imported. On Spark, random DirectQuery visuals give those of the tables imported.
+
+An **Impala 4.5.3** (daemon, catalogue, state store and Hive metastore), over TLS and TCP without SASL, its anonymous access: the same but for a cancel, HTTP, DirectQuery and a password, which
+needs an LDAP directory. It sorts `NaN` before every number and takes it for the smallest and the largest, so there a sort is `ORDER BY is_nan(x), x` and the extremes are written as on Hive.
+
+Against the fake server (`crates/hive/tests/fake_hive.rs`,
 `crates/hive/tests/fuzz_smoke.rs`; in the engine `crates/engine/tests/model/hive_tests.rs` and
 `direct_query_fold_tests::hive`, a DirectQuery visual of each connector equal to the row path;
 in the app `get_data_spark_over_http_signs_in_lists_and_previews`,

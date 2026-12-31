@@ -1,7 +1,7 @@
 //! `GET /api/contrast/<page>`: a page of the latest snapshot drawn in high contrast by the
 //! renderer (`RenderOptions::high_contrast`, the palette of `report.render {high_contrast}`, the
 //! app's View › High-contrast colours and the PDF export), for the page's high-contrast option
-//! (docs/view-snapshot.md, "High contrast"). The answer is JSON
+//! (docs/dev/view-snapshot.md, "High contrast"). The answer is JSON
 //! `{seq, page, asset, width, height, hits}`: the image is served at `/api/asset/<asset>` and the
 //! hit map (the renderer's, in report pixels) carries the `view.interact` action of a click and
 //! the tooltip rows, as a BIcraft visual's `drawing` does. A page is drawn once per snapshot; the
@@ -9,8 +9,8 @@
 //!
 //! `GET /api/drawn/<page>` answers the same for the page drawn in its own colours: page.html
 //! shows a report-page tooltip with it (the tooltip page under the hovered point, as the
-//! snapshot evaluated it after `view.interact {action: "tooltip"}`, docs/view-snapshot.md), and
-//! each visual that reads from right to left with its part of it (docs/right-to-left.md): every hit
+//! snapshot evaluated it after `view.interact {action: "tooltip"}`, docs/dev/view-snapshot.md), and
+//! each visual that reads from right to left with its part of it (docs/dev/right-to-left.md): every hit
 //! and plot names its `visual`.
 //!
 //! Both take the reader's scroll positions (#35) as the query's `s` ([`scroll_of`]): the page is
@@ -211,6 +211,28 @@ pub(crate) fn draw(
         "plots": plots,
     });
     Ok((body, img.png))
+}
+
+/// Page `page` of `snap` in its own colours, at most `width` pixels wide ([`crate::page_picture`]).
+pub(crate) fn picture(
+    snap: &Value,
+    assets: &HashMap<String, Arc<[u8]>>,
+    page: usize,
+    width: u32,
+) -> Option<Vec<u8>> {
+    let own = snap
+        .pointer(&format!("/report/pages/{page}/width"))
+        .and_then(Value::as_f64)
+        .filter(|w| *w >= 1.0)?;
+    let opts = RenderOptions {
+        scale: (f64::from(width) / own).min(1.0) as f32,
+        system_fonts: true,
+        still: true,
+        ..RenderOptions::default()
+    };
+    let fonts = FontBook::with(Vec::new(), true);
+    let img = bicraft_render::render_page(snap, page, assets, &fonts, &opts).ok()?;
+    (!img.png.is_empty()).then_some(img.png)
 }
 
 /// `region` (a hit or a plot) with the name of its visual, by which the page shows one visual of the

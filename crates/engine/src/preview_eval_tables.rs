@@ -852,7 +852,13 @@ impl Engine<'_, '_> {
                     marked |= m;
                     keys.extend(ids.into_iter().map(|id| vec![k as u64, id]));
                 }
-                for t in &tabs {
+                // (one type for each column, that of the values of every table)
+                let own: Vec<Vec<Option<DataType>>> = tabs
+                    .iter()
+                    .map(|t| self.tab_cols(t).iter().map(|c| self.tcol_type(c)).collect())
+                    .collect();
+                let types = types_of_union(args, &own);
+                for (t, own) in tabs.iter().zip(&own) {
                     let c = self.tab_cols(t);
                     if c.len() != cols.len() {
                         return dax_error("UNION(): the tables have different numbers of columns");
@@ -867,8 +873,21 @@ impl Engine<'_, '_> {
                             mine.lin = None;
                         }
                     }
+                    let from = rows.len();
                     rows.extend(self.tab_values(t)?.iter().cloned());
                     cap_rows(rows.len(), f)?;
+                    for (i, (own, to)) in own.iter().zip(&types).enumerate() {
+                        if let Some((own, to)) = own.zip(*to).filter(|(a, b)| turns(*a, *b)) {
+                            for v in rows.iter_mut().skip(from).filter_map(|r| r.get_mut(i)) {
+                                *v = in_a_column(v, own, to);
+                            }
+                        }
+                    }
+                }
+                for (c, ty) in cols.iter_mut().zip(&types) {
+                    if c.lin.is_none() && ty.is_some() {
+                        c.ty = *ty;
+                    }
                 }
                 // a column without lineage holds one spelling per stored value, the first met
                 // (Desktop 2.161.732.0: `UNION({"apple"}, {"APPLE"})` gave `apple` twice)
@@ -2679,8 +2698,17 @@ impl Engine<'_, '_> {
         (rc, fc): (&[RowB], Option<&FCtx>),
         env: &Env,
     ) -> Option<currency::Kind> {
+        self.type_among(e, (rc, fc), env).map(number_kind)
+    }
+
+    /// The type that [`Engine::kind_in`] tells the kind of.
+    pub(super) fn type_among(
+        &mut self,
+        e: &Expr,
+        (rc, fc): (&[RowB], Option<&FCtx>),
+        env: &Env,
+    ) -> Option<DataType> {
         self.typing(env, true, (rc, fc), |eng| eng.type_in(e, &row_scope(rc)))
-            .map(number_kind)
     }
 
     /// [`Engine::kind_in`] of the first `n` operands of a chain, joined by its operators.
@@ -2763,7 +2791,7 @@ impl Engine<'_, '_> {
     /// (Desktop 2.161.851.0), else the type of all.
     fn branch_type(&mut self, results: &[&Expr], depth: usize) -> Option<DataType> {
         let mut types = Vec::new();
-        for r in results.iter().filter(|e| !is_blank_call(e)) {
+        for r in results.iter().filter(|e| !says_nothing(e)) {
             types.push(self.static_type(r, depth));
         }
         if types.contains(&Some(DataType::Double)) {
@@ -2890,7 +2918,11 @@ impl Engine<'_, '_> {
     /// Whether `body` over `src` is an amount by its type ([`is_amount`]).
     pub(super) fn iterated_amount(&mut self, src: &Expr, body: &Expr, env: &Env) -> bool {
         let told = self.iterated_type_among(src, body, env);
-        is_amount(told, self.iterated_by_branches(src, body, env))
+        let by_branches = self.iterated_by_branches(src, body, env);
+        let whole = Some(DataType::Int64);
+        is_amount(told, by_branches)
+            || by_branches == Some(DataType::Decimal)
+                && alternate(body).is_some_and(|x| self.iterated_type_among(src, x, env) == whole)
     }
 
     /// [`Engine::iterated_type_among`] by the types of the branches and of the quotients.
@@ -3256,7 +3288,9 @@ impl Engine<'_, '_> {
         self.under_items.told.insert(key.clone(), None);
         let left = std::mem::replace(&mut self.under_items.left, rest);
         let selected = self.under_items.selected.replace(Rc::clone(m));
+        let outer = self.under_items.within(Some(Rc::clone(&item)));
         let t = self.type_apart(&item);
+        self.under_items.within(outer);
         self.under_items.selected = selected;
         self.under_items.left = left;
         self.under_items.told.insert(key, t);
@@ -3542,6 +3576,13 @@ impl Engine<'_, '_> {
                     }
                     // (nothing but blanks: `fn-abs-blank`, `fn-coalesce-blank` of `tests/dax_coverage`)
                     "ABS" | "COALESCE" if args.iter().flatten().all(is_blank_call) => Some(D::Int64),
+                    // (https://learn.microsoft.com/dax/selectedvalue-function-dax: an `IF` of the column and the other)
+                    "SELECTEDVALUE" if self.type_branches && args.len() > 1 => {
+                        let other = arg(args, 1).filter(|x| !is_blank_call(x));
+                        let other = other.and_then(|x| self.static_type(x, d));
+                        widen(first(self), other)
+                    }
+                    "CALCULATE" if !self.groups.is_empty() => self.type_calculated(args, d),
                     // rounding keeps the type: ROUND(5, 2) and TRUNC(5) are integers (Desktop 2.159)
                     "SUM" | "MIN" | "MAX" | "FIRSTNONBLANK" | "LASTNONBLANK" | "ABS" | "CALCULATE"
                     | "COALESCE" | "SELECTEDVALUE" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" => first(self),
@@ -3666,6 +3707,229 @@ pub(super) fn is_amount(told: Option<DataType>, by_branches: Option<DataType>) -
         Some(_) => false,
         None => by_branches == Some(DataType::Decimal),
     }
+}
+
+/// Whether the function `name` gives one of the values of several expressions.
+pub(super) fn chooses(name: &str) -> bool {
+    let all = [
+        "IF",
+        "IF.EAGER",
+        "SWITCH",
+        "COALESCE",
+        "IFERROR",
+        "DIVIDE",
+        "SELECTEDVALUE",
+    ];
+    all.iter().any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// Whether a function that [`chooses`] gives one type that holds the numbers of all its results.
+pub(super) fn merges(name: &str) -> bool {
+    !["COALESCE", "DIVIDE"]
+        .iter()
+        .any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// The one type of what the function `up` gives, `of` being those of its results: known before a value is computed, and that of
+/// each value, whichever is taken. `None`: it varies, or is not known, and each value keeps its own (docs/formats/dax-functions.md,
+/// "One type for an expression").
+pub(super) fn given_type(up: &str, of: impl Iterator<Item = Option<DataType>>) -> Option<DataType> {
+    use DataType as D;
+    let of = of.collect::<Option<Vec<_>>>()?;
+    let first = *of.first()?;
+    if of.iter().all(|t| *t == first) {
+        return Some(first);
+    }
+    let amounts = of.iter().all(|t| matches!(t, D::Int64 | D::Decimal));
+    // (what an amount or a decimal number after another type makes of them is not known: docs/gaps-open.md, G1056)
+    if !merges(up) {
+        return (first == D::Decimal && amounts).then_some(D::Decimal);
+    }
+    let numbers = of.iter().all(|t| matches!(t, D::Int64 | D::Decimal | D::Double));
+    match amounts {
+        true => Some(D::Decimal),
+        false => numbers.then_some(D::Double),
+    }
+}
+
+/// The type of a column that holds the values of two: that wide enough for both numbers. `None`: one of the two is not known, or
+/// they are no two types of numbers.
+pub(super) fn one_type(a: Option<DataType>, b: Option<DataType>) -> Option<DataType> {
+    let number = |t: DataType| matches!(t, DataType::Int64 | DataType::Decimal | DataType::Double);
+    let (a, b) = a.zip(b)?;
+    match a == b {
+        true => Some(a),
+        false => (number(a) && number(b)).then(|| widen(Some(a), Some(b)))?,
+    }
+}
+
+/// The types of the columns of `UNION(tables)`, where those of each table are `own`. A column written as `BLANK()` has none, and leaves the
+/// others theirs, as in a list.
+pub(super) fn types_of_union(
+    tables: &[Option<Expr>],
+    own: &[Vec<Option<DataType>>],
+) -> Vec<Option<DataType>> {
+    let width = own.first().map_or(0, Vec::len);
+    let of = |i: usize| {
+        let mut told = (tables.iter().flatten().zip(own))
+            .filter(|(t, _)| !blank_column(t, i))
+            .map(|(_, types)| types.get(i).copied().flatten());
+        let first = told.next()?;
+        told.fold(first, one_type)
+    };
+    (0..width).map(of).collect()
+}
+
+/// Whether the column `i` of the table written `t` is `BLANK()`: of `ROW`, or of a list of one row.
+fn blank_column(t: &Expr, i: usize) -> bool {
+    let of = match t {
+        Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("ROW") => {
+            (args.get(i.saturating_mul(2).saturating_add(1))).and_then(Option::as_ref)
+        }
+        Expr::TableCtor { rows, .. } => match rows.as_slice() {
+            [Expr::Tuple { items, .. }] => items.get(i),
+            [one] if i == 0 => Some(one),
+            _ => None,
+        },
+        _ => None,
+    };
+    of.is_some_and(is_blank_call)
+}
+
+/// Whether [`as_type`] may change a value of the type `own` that is given as one of the type `to`.
+pub(super) fn turns(own: DataType, to: DataType) -> bool {
+    use DataType as D;
+    matches!(
+        (own, to),
+        (D::Int64, D::Decimal) | (D::Int64 | D::Decimal, D::Double)
+    )
+}
+
+/// `v`, of an expression of the type `own`, as a value of the type `to` where it [`turns`] into one. A whole number a double
+/// holds is one ([`V::Num`]).
+pub(super) fn as_type(v: &V, own: DataType, to: DataType) -> V {
+    if !turns(own, to) {
+        return v.clone();
+    }
+    match (v, to) {
+        (V::Num(_) | V::Whole(_), DataType::Decimal) => match v.as_whole() {
+            Some(n) => V::amount(super::whole::units_of(n)),
+            None => v.clone(),
+        },
+        (V::Whole(n), DataType::Double) => V::Num(*n as f64),
+        (V::Cur(n), DataType::Double) => V::Num(currency::to_f64(*n)),
+        (V::Large(n), DataType::Double) => V::Num(currency::wide_to_f64(**n)),
+        _ => v.clone(),
+    }
+}
+
+/// `v`, of the type `own`, as a value of a column of the type `to` ([`as_type`]): a whole number past what an amount holds stays one.
+pub(super) fn in_a_column(v: &V, own: DataType, to: DataType) -> V {
+    match as_type(v, own, to) {
+        V::Large(_) => v.clone(),
+        made => made,
+    }
+}
+
+/// `v`, the value of the result `e` of the function `up` over `args`, of the one type it gives ([`given_type`]); `of`: the type of
+/// an expression, when it is known.
+pub(in super::super) fn chosen_as(
+    up: &str,
+    args: &[Option<Expr>],
+    (e, v): (&Expr, V),
+    of: impl Fn(&Expr) -> Option<DataType>,
+) -> V {
+    match of(e).zip(type_given(up, args, &of)) {
+        Some((own, to)) => as_type(&v, own, to),
+        None => v,
+    }
+}
+
+/// [`given_type`] of the function `up` over `args`, `of` telling the type of an expression.
+fn type_given(
+    up: &str,
+    args: &[Option<Expr>],
+    mut of: impl FnMut(&Expr) -> Option<DataType>,
+) -> Option<DataType> {
+    let results: Vec<&Expr> = match up {
+        "IF" | "IF.EAGER" => args.iter().skip(1).flatten().collect(),
+        "SWITCH" => {
+            let n = args.len();
+            let result = |i: &usize| i.is_multiple_of(2) || i.saturating_add(1) == n;
+            (2..n).filter(result).filter_map(|i| arg(args, i)).collect()
+        }
+        "DIVIDE" => arg(args, 2).into_iter().collect(),
+        _ => args.iter().flatten().collect(),
+    };
+    let mut types = Vec::with_capacity(results.len().saturating_add(1));
+    if let ("DIVIDE", Some(a), Some(b)) = (up, arg(args, 0), arg(args, 1)) {
+        types.push(of(a).zip(of(b)).map(|(a, b)| arithmetic_type("/", a, b)));
+    }
+    types.extend(results.into_iter().filter(|e| !says_nothing(e)).map(&mut of));
+    given_type(up, types.into_iter())
+}
+
+/// Whether `e`, or a variable of `env` it names that is not computed yet, holds a function that [`chooses`].
+pub(super) fn chooses_within(e: &Expr, env: &Env, depth: usize) -> bool {
+    let Some(d) = depth.checked_add(1).filter(|d| *d <= super::MAX_EXPR_DEPTH) else {
+        return true;
+    };
+    match e {
+        Expr::Name { name, .. } => {
+            let held = env.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name));
+            matches!(held, Some((_, Bind::L(l))) if chooses_within(&l.expr, env, d))
+        }
+        // (a quotient alone chooses nothing)
+        Expr::Call { name, args, .. }
+            if chooses(name) && (args.len() > 2 || !name.eq_ignore_ascii_case("DIVIDE")) =>
+        {
+            true
+        }
+        e => super::once::inside(e)
+            .into_iter()
+            .any(|x| chooses_within(x, env, d)),
+    }
+}
+
+impl Engine<'_, '_> {
+    /// The one type of what the function `up` gives over `args` in the scope `s`, by [`Engine::type_among`]; `None`: that of a result
+    /// is not known.
+    pub(super) fn type_chosen(
+        &mut self,
+        up: &str,
+        args: &[Option<Expr>],
+        s: &Scope,
+    ) -> Option<Option<DataType>> {
+        let mut known = true;
+        let to = type_given(up, args, |e| {
+            let t = self.type_among(e, (s.rc, Some(s.fc)), s.env);
+            known &= t.is_some();
+            t
+        });
+        known.then_some(to)
+    }
+}
+
+/// Whether `e` is a result that has no type of its own: `BLANK()`, or an error.
+pub(super) fn says_nothing(e: &Expr) -> bool {
+    is_blank_call(e) || matches!(e, Expr::Call { name, .. } if name.eq_ignore_ascii_case("ERROR"))
+}
+
+/// The alternate result of `e`, a `DIVIDE`: a whole number there is an amount where the quotient is one ([`given_type`]).
+pub(super) fn alternate(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("DIVIDE") => arg(args, 2),
+        _ => None,
+    }
+}
+
+/// `DIVIDE` as `e` is written, without its alternate result.
+pub(super) fn quotient_of(e: &Expr) -> Expr {
+    let mut e = e.clone();
+    if let Expr::Call { args, .. } = &mut e {
+        args.truncate(2);
+    }
+    e
 }
 
 /// Whether `e` is `BLANK()`.

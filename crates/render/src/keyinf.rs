@@ -1,4 +1,4 @@
-//! The key influencers visual (`keyDriversVisual`, `docs/key-influencers.md`). Power BI computes
+//! The key influencers visual (`keyDriversVisual`, `docs/dev/key-influencers.md`). Power BI computes
 //! it with its own models, which BIcraft does not reproduce, so by default the body is a
 //! placeholder laid out like Desktop's visual (the "Key influencers" / "Top segments" tabs, the
 //! question line naming the target and the goal, the grey analysis panel with its white detail

@@ -5,9 +5,11 @@
 import { Out, said, turn } from "./kit";
 import { layoutCalendar } from "./calendar";
 import { layoutLineArea } from "./linearea";
+import { layoutMap } from "./map";
 import { layoutMekko } from "./mekko";
 import { layoutOrg } from "./org";
 import { turnTable } from "./parts";
+import { layoutRing } from "./ring";
 import { layoutSankey } from "./sankey";
 import { MAX_POINTS, layoutScatter } from "./scatter";
 import { layoutVenn } from "./venn";
@@ -15,7 +17,7 @@ import { layoutWaterfall } from "./waterfall";
 import { MAX_ROWS } from "./runtime/cuts";
 import { layoutGauge, turnGauge } from "./gauge";
 
-export { layoutCalendar, layoutGauge, layoutLineArea, layoutMekko, layoutOrg, layoutSankey, layoutScatter, layoutVenn, layoutWaterfall };
+export { layoutCalendar, layoutGauge, layoutLineArea, layoutMap, layoutMekko, layoutOrg, layoutRing, layoutSankey, layoutScatter, layoutVenn, layoutWaterfall };
 
 export { inkOf } from "./runtime/contrast";
 
@@ -23,14 +25,14 @@ export { inkOf } from "./runtime/contrast";
 export function layout(kind: string, input: any, w: number, h: number): Out {
     // a tree larger than the visual has scroll bars, which turn with it
     if (kind === "org") {
-        return turnTable(input, said(input, h, MAX_ROWS, (room) => layoutOrg(input, w, room)), w);
+        return turnTable(input, said(input, w, h, MAX_ROWS, (i, bw, bh) => layoutOrg(i, bw, bh)), w);
     }
     // a gauge's small multiples too
     if (kind === "gauge") {
-        return turnGauge(input, said(input, h, MAX_ROWS, (room) => layoutGauge(input, w, room)), w);
+        return turnGauge(input, said(input, w, h, MAX_ROWS, (i, bw, bh) => layoutGauge(i, bw, bh)), w);
     }
     const max = kind === "scatter" ? MAX_POINTS : MAX_ROWS;
-    return turn(input, said(input, h, max, (room) => laidOut(kind, input, w, room)), w);
+    return turn(input, said(input, w, h, max, (i, bw, bh) => laidOut(kind, i, bw, bh)), w);
 }
 
 function laidOut(kind: string, input: any, w: number, h: number): Out {
@@ -53,6 +55,10 @@ function laidOut(kind: string, input: any, w: number, h: number): Out {
             return layoutWaterfall(input, w, h);
         case "gauge":
             return layoutGauge(input, w, h);
+        case "map":
+            return layoutMap(input, w, h);
+        case "ring":
+            return layoutRing(input, w, h);
         default:
             return { prims: [], hits: [] };
     }

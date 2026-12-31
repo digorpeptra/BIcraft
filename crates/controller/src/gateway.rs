@@ -14,12 +14,12 @@
 //! the identity the gateway checked is sent in the `X-Bicraft-Gateway-*` headers, which the pod
 //! accepts from the gateway's address only.
 //!
-//! **Model roles** (docs/auth.md, "Model roles"). A reader goes with its scope: the model roles,
+//! **Model roles** (docs/dev/auth.md, "Model roles"). A reader goes with its scope: the model roles,
 //! user name and custom data of the grants that match it ([`bicraft_auth::scope`]), computed for each
 //! request. A reader held by roles is sent only to a pod whose `/readyz` says it applies them, and in
 //! no access group, so a pod too old to read the scope opens nothing even if it answers in between.
 //!
-//! **Embedding** (docs/embedding.md), when the workspace pods take it (`pod.embedOrigins` or
+//! **Embedding** (docs/dev/embedding.md), when the workspace pods take it (`pod.embedOrigins` or
 //! `pod.embedSecret`): the embed page `/w/<id>/view/embed/` and its files go to a running pod
 //! without credentials (they wake none and count as no activity: a workspace that does not run is
 //! answered with the page of [`crate::waiting`]), and a view request carrying an embed token (`Authorization: Bearer bce_…`) goes
@@ -422,7 +422,7 @@ enum EmbedRequest {
     Token,
 }
 
-/// Whether the workspace pods take embedding (docs/embedding.md).
+/// Whether the workspace pods take embedding (docs/dev/embedding.md).
 fn embedding(ctx: &Ctx) -> bool {
     let p = &ctx.ctl.cfg.pod;
     p.embed_secret.is_some() || !p.embed_origins.is_empty()
@@ -899,7 +899,7 @@ fn upstream_head(ctx: &Ctx, raw: &[u8], who: &Who<'_>, host: &str) -> Vec<u8> {
             out.push_str("\r\n");
             return out.into_bytes();
         }
-        // an owner issues and revokes embed tokens on the pod (docs/embedding.md)
+        // an owner issues and revokes embed tokens on the pod (docs/dev/embedding.md)
         Who::Editor(id, Access::Owner) if ctx.ctl.cfg.pod.embed_secret.is_some() => (id, Some(OWNER_GROUP)),
         // otherwise the pod behind the gateway sees no browser login to manage: an owner is
         // an editor there
@@ -1744,7 +1744,7 @@ mod tests {
         }
     }
 
-    /// Embedding (docs/embedding.md): the embed page reaches the pod without credentials, an embed
+    /// Embedding (docs/dev/embedding.md): the embed page reaches the pod without credentials, an embed
     /// token reaches it once the gateway checked it, a forged one never wakes the pod, and owners
     /// reach the pod as owners.
     #[test]

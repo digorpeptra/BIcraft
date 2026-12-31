@@ -1,5 +1,5 @@
 //! Sign-in to data sources with an organizational account (`source.sign_in`, `source.sign_out`;
-//! docs/sign-in.md) through `Session::execute`, against a local OAuth 2.0 provider
+//! docs/dev/sign-in.md) through `Session::execute`, against a local OAuth 2.0 provider
 //! (`bicraft_auth::fake_provider`), the scripted TDS server taking `FEDAUTH` tokens and the test
 //! HTTP server of `bicraft-webdata`. No real provider, tenant or service is involved; sign-ins
 //! are remembered in a memory store, never in the user's credential store.

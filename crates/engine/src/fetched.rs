@@ -97,6 +97,12 @@ impl Fetched {
         self.version.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// How many rows of the table `t` is read again from are held.
+    fn rows(&self, t: &Rows) -> usize {
+        let same = |h: &&Rows| h.name == t.name || same_tag(&t.of, &h.of);
+        self.with(|held| held.iter().find(same).map_or(0, |h| h.rows))
+    }
+
     /// Holds `tables` instead of the rows of theirs there were.
     fn put(&self, tables: Vec<Rows>) {
         let gone = self.with(|held| {
@@ -140,12 +146,7 @@ impl Fetched {
                 .iter()
                 .find(named)
                 .or_else(|| held.iter().find(|h| same(&h.of, t)))?;
-            // (what the rows depend on has the name the table had)
-            let then = Table {
-                name: h.name.clone(),
-                ..t.clone()
-            };
-            let (names, _) = crate::kept_rows::columns_of(&h.of, model, &then)?;
+            let (names, _) = crate::kept_rows::columns_of(&h.of, &h.name, model, t)?;
             let columns = names.into_iter().map(|(name, from)| {
                 let (_, c) = h.columns.iter().find(|(n, _)| *n == from)?;
                 Some((name, Arc::clone(c)))
@@ -567,6 +568,12 @@ fn hold(s: &Session, done: Vec<Read>) -> (Vec<Value>, Vec<String>) {
             "partitions": r.table.parts.len().max(1), "ms": r.millis,
         }));
         warnings.extend(r.remarks);
+        let before = s.read_rows.fetched.rows(&r.table);
+        warnings.extend(crate::refresh_cache::emptied_remark(
+            &r.table.name,
+            before,
+            r.table.rows,
+        ));
         tables.push(r.table);
     }
     if let Some(model) = &s.model {
@@ -590,7 +597,7 @@ pub(crate) fn refresh(s: &mut Session, p: &Value, offset_minutes: Option<i32>) -
     let started = Instant::now();
     let wanted = crate::refresh::string_list(p, "tables")?;
     let allowed = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-    let links = opt_bool(p, "external_links")?.unwrap_or(false);
+    let links = opt_bool(p, "external_links")?;
     let given_root = crate::datasrc::data_root_param(p)?;
     let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
     let (connectors, _) = crate::refresh::connectors(s, &allowed, links)?;
@@ -651,7 +658,7 @@ pub(crate) fn refresh(s: &mut Session, p: &Value, offset_minutes: Option<i32>) -
 pub(crate) fn load(s: &mut Session, p: &Value, out: &mut Value) -> Result<(), String> {
     let name = opt_str(p, "name")?.unwrap_or_default();
     let allowed = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-    let (connectors, _) = crate::refresh::connectors(s, &allowed, false)?;
+    let (connectors, _) = crate::refresh::connectors(s, &allowed, opt_bool(p, "external_links")?)?;
     let (clock, at) = crate::refresh::now();
     let model = crate::commands::model(s)?;
     let table = model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name));

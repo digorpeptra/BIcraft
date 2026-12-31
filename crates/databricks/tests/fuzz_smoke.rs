@@ -1,7 +1,7 @@
 //! Fuzz smoke test: mutated Databricks Statement Execution API answers (the statement's answer
 //! with its manifest and first chunk, further chunks, external links' result files, JSON and Arrow) must give
 //! `Err` or rows, never a panic, a hang or an unbounded allocation. Mirrors the
-//! `databricks_answers` cargo-fuzz target (docs/fuzzing.md).
+//! `databricks_answers` cargo-fuzz target (docs/dev/fuzzing.md).
 
 /// The reader over one input (shared logic with the fuzz target): four frames, read in the order
 /// a query asks for them (the statement's answer, then each chunk and external link's file), at

@@ -1,4 +1,4 @@
-//! Nothing BIcraft's own visuals leave out goes unsaid (docs/drawing-limits.md, G462, G110): each layout
+//! Nothing BIcraft's own visuals leave out goes unsaid (docs/dev/drawing-limits.md, G462, G110): each layout
 //! past its limits says on its last line what is not drawn, its totals and shares are of all the
 //! data, and the visuals' TypeScript (run with Node when Node is on the PATH) draws the same. Then
 //! through the engine: the rows a visual is given, and the note of `report.render`.

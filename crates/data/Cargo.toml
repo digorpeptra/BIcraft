@@ -52,6 +52,12 @@ thiserror.workspace = true
 # the East Asian code pages of text files (`codepage`), of the WHATWG Encoding Standard. Licence:
 # (Apache-2.0 OR MIT) AND BSD-3-Clause; THIRD_PARTY_NOTICES.md.
 encoding_rs = "0.8"
+# PDF files and workbooks encrypted without a password to ask (`crypt`). Licence: MIT OR Apache-2.0;
+# THIRD_PARTY_NOTICES.md. All but `sha2` are already in the dependency tree.
+aes = "0.8"
+md5 = "0.6"
+sha1 = "0.10"
+sha2 = "0.10"
 # `Xml.Tables` and `Xml.Document` (`m::lib::xmldoc`): no DTD, a node cap; already in the
 # dependency tree through `bicraft-engine` and `bicraft-webdata`
 roxmltree = "0.21"

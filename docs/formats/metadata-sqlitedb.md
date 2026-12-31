@@ -482,15 +482,21 @@ is written if there is any.
 - **Untouched rows stay equal**, every column and the `ID`. `apply_model(base,
   build_model(base))` returns `base` exactly (checked on the synthetic fixture and the local
   real file). Only columns whose model value differs are written.
-- **Collections come back in `ID` order** (creation order); new objects are appended, so a
-  reordering in the model is not stored.
+- **Collections come back in `ID` order** (creation order), so a reordering of kept objects in the
+  model is not stored. A new object at the end is appended. One that stands before others (removed,
+  saved, then given back by an undo) takes the ID it had, when the session knows it and it is free, else a free one between its neighbours', if there is one:
+  expressions, query groups, measures, roles, table permissions, perspectives, cultures, functions,
+  annotations and the other nested lists. Tables, columns, relationships and hierarchies, whose
+  files carry the ID in their names, are still appended.
 - **Removing an object** removes its rows that hang off it by (`ObjectType`, `ObjectID`):
   `Annotation`, `ExtendedProperty`, `ChangedProperty`, `ObjectTranslation`,
   `ExcludedArtifact`. A removed role also loses its `TablePermission`, `ColumnPermission` and
   `RoleMembership` rows; a removed table permission its `ColumnPermission` rows.
 - **IDs are global.** Observed: the 1526 IDs across all tables of the real file are unique and
   their maximum equals `DBPROPERTIES.MAXID`. New rows take `max(MAXID, every loaded ID) + 1, +2,
-  …`, and `DBPROPERTIES.MAXID` is raised to the last one. The base must have unique IDs (else
+  …`, and `DBPROPERTIES.MAXID` is raised to the last one; the free ID of an object put between
+  others is one that no row of the whole file has, storage tables included, nor a row the same save
+  deletes (whether Power BI Desktop minds an ID used again was not observed). The base must have unique IDs (else
   `Error::Invalid`); running out of IDs is `Error::Invalid`.
 - **Times.** `ModifiedTime`, `StructureModifiedTime` and `RefreshedTime` are Windows FILETIME
   ticks (100 ns since 1601-01-01 UTC); decoding the real file's values gives dates in the week
@@ -1032,7 +1038,7 @@ answers and the TOM structure with the engine's own deployment of the target:
 `Table.ModifiedTime` / `StructureModifiedTime`, `Model.ModifiedTime` / `StructureModifiedTime`
 and the `DBPROPERTIES` entries `LASTCUBEDATACHANGE` / `LASTCUBESCHEMACHANGE` are the engine's
 record of when data was last loaded. BIcraft reads them (`model.storage_stats`,
-`model.get {detail:"full"}`, `table.get`; see `docs/mcp.md`) and never edits existing values.
+`model.get {detail:"full"}`, `table.get`; see `docs/dev/mcp.md`) and never edits existing values.
 
 Engine check (a private instance of the engine of Desktop 2.158.1304.0, 2026-10-14, our own synthetic models):
 a database of three calculated tables deployed with TMSL `createOrReplace`, one refreshed

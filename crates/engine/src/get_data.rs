@@ -1,6 +1,6 @@
 //! Get data and Enter data (G58, G59): the Navigator's read of a local source
 //! (`source.navigate`), its Load of the checked items as one edit (`source.load`), and typed-in
-//! tables (`table.enter_data`, read back by `table.entered_data`), docs/mcp.md "Get data".
+//! tables (`table.enter_data`, read back by `table.entered_data`), docs/dev/mcp.md "Get data".
 //!
 //! The queries come from `bicraft_data::m::navigate` and `bicraft_data::m::entered`; the tables
 //! are made by `table.import`'s code (`pbix_struct::import`), so they get the same columns,
@@ -33,7 +33,7 @@ pub(crate) fn item_rows(items: Vec<bicraft_data::m::navigate::NavItem>) -> Vec<V
 /// The options a navigation query is evaluated with: the connector `kind` of the session, and the
 /// culture.
 pub(crate) fn connector_opts(s: &Session, kind: &str) -> Result<SourceOptions, String> {
-    let (connectors, _) = crate::refresh::connectors(s, &[kind.to_string()], false)?;
+    let (connectors, _) = crate::refresh::connectors(s, &[kind.to_string()], None)?;
     Ok(SourceOptions {
         limits: Limits::default(),
         culture: Some(culture_name(s)),
@@ -64,6 +64,39 @@ fn delimiter(p: &Value) -> Result<Option<char>, String> {
     }
 }
 
+/// Where the columns of a text file start, when `delimiter` is a list of places in place of a sign: `0, 4, 12`,
+/// counted from 0.
+fn starts(p: &Value) -> Result<Option<Vec<usize>>, String> {
+    const MOST: usize = 1_000;
+    let listed = match p.get("delimiter") {
+        Some(Value::Array(a)) => a.iter().map(Value::to_string).collect::<Vec<_>>(),
+        Some(Value::String(t)) if t.contains(',') && t.contains(|c: char| c.is_ascii_digit()) => {
+            t.split(',').map(str::to_string).collect()
+        }
+        _ => return Ok(None),
+    };
+    let mut out: Vec<usize> = Vec::with_capacity(listed.len() + 1);
+    for t in &listed {
+        let n = t.trim().parse::<usize>().ok().filter(|n| *n <= 1 << 20);
+        match n {
+            Some(n) if out.last().is_none_or(|last| n > *last) => out.push(n),
+            _ => {
+                return Err(
+                    "`delimiter`: the places where columns start are numbers that grow (e.g. 0, 4, 12)"
+                        .into(),
+                );
+            }
+        }
+    }
+    if out.first() != Some(&0) {
+        out.insert(0, 0);
+    }
+    match out.len() {
+        2..=MOST => Ok(Some(out)),
+        _ => Err(format!("`delimiter`: 2 to {MOST} columns are read")),
+    }
+}
+
 /// How `source.navigate` reads texts: `delimiter`, `encoding`, `culture` and `detect_types`.
 pub(crate) fn nav_options(p: &Value) -> Result<NavOptions, String> {
     let culture = match opt_str(p, "culture")?.map(str::trim) {
@@ -77,24 +110,52 @@ pub(crate) fn nav_options(p: &Value) -> Result<NavOptions, String> {
             }
         },
     };
-    let code_page = match p.get("encoding") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let name = v.as_str().map_or_else(|| v.to_string(), str::to_string);
-            Some(bicraft_data::codepage::named(&name).ok_or_else(|| {
-                format!(
-                    "`encoding`: `{name}` is not a code page BIcraft reads (e.g. 65001 or utf-8, 1200 or utf-16, \
-                     1250, 1252, 932 or shift_jis)"
-                )
-            })?)
-        }
-    };
+    let starts = starts(p)?;
     Ok(NavOptions {
-        delimiter: delimiter(p)?,
+        delimiter: if starts.is_some() { None } else { delimiter(p)? },
+        starts,
         no_types: !opt_bool(p, "detect_types")?.unwrap_or(true),
         culture,
-        code_page,
+        code_page: code_page(p)?,
+        pages: pages(p)?,
     })
+}
+
+/// The pages of a PDF file that `pages` asks for: `3`, `3-7`, or `3-` to the end.
+fn pages(p: &Value) -> Result<Option<(u32, Option<u32>)>, String> {
+    let given = match p.get("pages") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v.as_str().map_or_else(|| v.to_string(), str::to_string),
+    };
+    let given = given.trim();
+    let page = |t: &str| t.trim().parse::<u32>().ok().filter(|n| *n > 0);
+    let read = match given.split_once('-') {
+        None => page(given).map(|n| (n, Some(n))),
+        Some((first, "")) => page(first).map(|n| (n, None)),
+        Some((first, last)) => page(first).zip(page(last)).map(|(a, b)| (a, Some(b))),
+    };
+    match read {
+        _ if given.is_empty() => Ok(None),
+        Some((first, last)) if last.is_none_or(|l| l >= first) => Ok(Some((first, last))),
+        _ => Err(format!(
+            "`pages`: `{given}` is no page or range of pages (e.g. 3, 3-7 or 3-)"
+        )),
+    }
+}
+
+/// The code page `encoding` names, by number or by name.
+pub(crate) fn code_page(p: &Value) -> Result<Option<i64>, String> {
+    let name = match p.get("encoding") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v.as_str().map_or_else(|| v.to_string(), str::to_string),
+    };
+    let page = bicraft_data::codepage::named(&name).ok_or_else(|| {
+        format!(
+            "`encoding`: `{name}` is not a code page BIcraft reads (e.g. 65001 or utf-8, 1200 or utf-16, \
+             1250, 1252, 932 or shift_jis)"
+        )
+    })?;
+    Ok(Some(page))
 }
 
 /// A remark on a column of a text file, as commands answer it.
@@ -107,6 +168,9 @@ pub(crate) fn doubt_json(d: &Doubt) -> Value {
         "count": d.count,
         "message": d.message(),
     });
+    if !d.also.is_empty() {
+        v["also"] = json!(d.also);
+    }
     for (key, value) in [("read", &d.read), ("other", &d.other)] {
         if !value.is_empty() {
             v[key] = json!(value);
@@ -219,6 +283,7 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
             "detect_types",
             "culture",
             "encoding",
+            "pages",
             "server",
             "database",
             "query",
@@ -664,7 +729,14 @@ fn navigate_pbids(s: &Session, p: &Value, path: &Path) -> Result<Value, String> 
     }
     if let Some(o) = params.as_object_mut() {
         o.insert("path".into(), json!(inner.display().to_string()));
-        for k in ["delimiter", "data_root", "detect_types", "culture", "encoding"] {
+        for k in [
+            "delimiter",
+            "data_root",
+            "detect_types",
+            "culture",
+            "encoding",
+            "pages",
+        ] {
             if let Some(x) = p.get(k) {
                 o.insert(k.into(), x.clone());
             }
@@ -1645,7 +1717,7 @@ fn navigate_az_tables(s: &Session, p: &Value) -> Result<Value, String> {
 
 /// The evaluation options of a Navigator listing through the OData connector.
 fn odata_listing(s: &Session) -> Result<SourceOptions, String> {
-    let (connectors, _) = crate::refresh::connectors(s, &["odata".to_string()], false)?;
+    let (connectors, _) = crate::refresh::connectors(s, &["odata".to_string()], None)?;
     Ok(SourceOptions {
         limits: Limits::default(),
         culture: Some(culture_name(s)),
@@ -2331,7 +2403,7 @@ fn navigate_url(s: &Session, p: &Value, kind: &str) -> Result<Value, String> {
 
 /// `source.load`: one import table per item, as one edit (all or nothing).
 pub(crate) fn source_load(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["tables", "data_root", "allow_connectors"])?;
+    allow(p, &["tables", "data_root", "allow_connectors", "external_links"])?;
     let list = p
         .get("tables")
         .and_then(Value::as_array)
@@ -2354,7 +2426,7 @@ pub(crate) fn source_load(s: &mut Session, p: &Value) -> Result<Value, String> {
             return Err(format!("two tables are named `{name}`"));
         }
         let mut c = json!({"name": name, "m": m});
-        for k in ["data_root", "allow_connectors"] {
+        for k in ["data_root", "allow_connectors", "external_links"] {
             if let Some(v) = p.get(k) {
                 c[k] = v.clone();
             }

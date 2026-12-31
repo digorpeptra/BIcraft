@@ -3,8 +3,8 @@
 //! within the level, member and value labels, the connector lines from each level's parent (the
 //! selected path in the accent colour), the scroll arrows of a level longer than the bars that
 //! fit, and the "+" of the last level. Geometry and colours: Power BI Desktop observed as a black
-//! box (the decomposition tree oracle, docs/render.md; 2.161.732.0's geometry since 2026-12-17,
-//! first measured on 2.159); data: `data.decomp` of the snapshot (docs/view-snapshot.md).
+//! box (the decomposition tree oracle, docs/dev/render.md; 2.161.732.0's geometry since 2026-12-17,
+//! first measured on 2.159); data: `data.decomp` of the snapshot (docs/dev/view-snapshot.md).
 
 use serde_json::{Value, json};
 use tiny_skia::PathBuilder;
