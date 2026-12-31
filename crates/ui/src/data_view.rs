@@ -1,4 +1,4 @@
-//! The Data view (Power BI Desktop's table view; docs/design.md §5 and §12, docs/desktop.md "Data
+//! The Data view (Power BI Desktop's table view; docs/dev/design.md §5 and §12, docs/dev/desktop.md "Data
 //! view"): a table's rows in a virtualized grid next to Report and Model, the same in both shells.
 //!
 //! - The **Data** pane at the right lists the model's tables (a click shows its rows; its columns
@@ -187,7 +187,7 @@ pub(crate) fn text_order(app: &App) -> TextOrder {
     TextOrder::for_culture(culture(app))
 }
 
-/// Which texts the open model stores as one value, as the engine does (docs/text-order.md).
+/// Which texts the open model stores as one value, as the engine does (docs/dev/text-order.md).
 pub(crate) fn text_identity(app: &App) -> TextIdentity {
     TextIdentity::for_culture(culture(app))
 }
@@ -783,9 +783,12 @@ pub fn invoke(app: &mut App, id: &str, params: &Value) -> bool {
                 if let Some(pts) = app.cmd.points.clone() {
                     o.insert("points".into(), pts);
                 }
-                if let Some(m) = app.cmd.measure.clone() {
-                    o.insert("measure".into(), m);
-                }
+            }
+            if params.get("point").is_none()
+                && params.get("measure").is_none()
+                && let (Some(o), Some(m)) = (p.as_object_mut(), app.cmd.measure.clone())
+            {
+                o.insert("measure".into(), m);
             }
             records(app, p);
             true
@@ -2439,10 +2442,8 @@ pub fn column_tools(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Where the hit map says a right click on the page landed: the data point's `select` action
-/// point and, for a mark that stands for several (a histogram bin, a Venn set), all its `points`,
-/// kept for See records.
-pub fn point_at(app: &App, pos: egui::Pos2) -> Option<(Value, Option<Value>, Option<Value>)> {
+/// The hit of the page at `pos`, on the screen.
+fn hit_under(app: &App, pos: egui::Pos2) -> Option<&bicraft_render::hits::Hit> {
     let (_, Ok(img)) = app.shown.as_ref()? else {
         return None;
     };
@@ -2451,15 +2452,34 @@ pub fn point_at(app: &App, pos: egui::Pos2) -> Option<(Value, Option<Value>, Opt
         (pos.x - placed.rect.min.x) / placed.zoom,
         (pos.y - placed.rect.min.y) / placed.zoom,
     );
-    let hit = bicraft_render::hits::hit_at(&img.hits, x, y)?;
-    let a = hit.action_for(false)?;
+    bicraft_render::hits::hit_at(&img.hits, x, y)
+}
+
+/// The data column of the measure whose slice of a pie is at `pos`, when the slice is no data point.
+pub fn measure_at(app: &App, pos: egui::Pos2) -> Option<Value> {
+    let bicraft_render::hits::HitAction::Menu(m) = &hit_under(app, pos)?.action else {
+        return None;
+    };
+    let value = m.get("kind").and_then(Value::as_str) == Some("value");
+    m.get("measure").cloned().filter(|_| value)
+}
+
+/// Where the hit map says a right click on the page landed: the data point's `select` action
+/// point and, for a mark that stands for several (a histogram bin, a Venn set), all its `points`,
+/// kept for See records.
+pub fn point_at(app: &App, pos: egui::Pos2) -> Option<(Value, Option<Value>, Option<Value>)> {
+    let a = hit_under(app, pos)?.action_for(false)?;
     if a.get("action").and_then(Value::as_str) != Some("select") {
         return None;
     }
-    let point = a.get("point").cloned().filter(|p| !p.is_null())?;
+    // (none: the mark of a measure alone)
+    let point = a
+        .get("point")
+        .cloned()
+        .filter(|p| p.as_array().is_some_and(|p| !p.is_empty()))?;
     Some((
         point,
-        a.get("points").cloned().filter(Value::is_array),
+        a.get("points").cloned().filter(|x| x.is_array() || x.is_object()),
         a.get("measure").cloned().filter(Value::is_u64),
     ))
 }

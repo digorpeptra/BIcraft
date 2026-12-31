@@ -191,7 +191,7 @@ fn engine(file: &Path, products: &[&str]) -> Figures {
 /// The figures the page says in words, as [`engine`] names them.
 fn shown(p: &mut dyn Page) -> Figures {
     let read = "[...document.querySelectorAll('#bicraft_words section')].map(s => [s.querySelector('h2').textContent, \
-                [...s.querySelectorAll('tbody tr')].map(r => [...r.children].map(c => c.textContent))])";
+                [...s.querySelectorAll('tbody tr, tfoot tr')].map(r => [...r.children].map(c => c.textContent))])";
     let mut figures = Figures::new();
     for part in p.in_frame(read).as_array().into_iter().flatten() {
         let heading = part[0].as_str().unwrap();
@@ -231,11 +231,8 @@ fn beside(shown: &Figures, engine: &Figures) -> String {
 }
 
 /// Waits until the page shows the figures of `engine`: all of them and no other. A figure is
-/// written with three decimals. The words leave the total of a table out (G1206): the PDF has it.
+/// written with three decimals.
 fn agree(p: &mut dyn Page, what: &str, engine: &Figures) {
-    let mut engine = engine.clone();
-    engine.remove("table Total");
-    let engine = &engine;
     let same = |a: &Figures| {
         a.len() == engine.len()
             && a.iter().all(|(k, v)| {

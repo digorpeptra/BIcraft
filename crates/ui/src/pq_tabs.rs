@@ -408,7 +408,7 @@ pub fn reduce_rows(ui: &mut Ui, e: &Editor, ready: bool, l: Lang, acts: &mut Vec
 
 /// The Transform tab.
 pub fn transform_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>) {
-    let ready = !e.busy && e.step.is_some() && e.advanced.is_none();
+    let ready = !e.busy && !e.live.shown && e.step.is_some() && e.advanced.is_none();
     let col_ok = ready && !e.columns.is_empty();
     let not_ready = crate::pq_editor::not_ready(e, l);
     let (pick1, pick2) = if ready {
@@ -882,7 +882,7 @@ fn text_number_date(
 
 /// The Add column tab.
 pub fn add_column_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>) {
-    let ready = !e.busy && e.step.is_some() && e.advanced.is_none();
+    let ready = !e.busy && !e.live.shown && e.step.is_some() && e.advanced.is_none();
     let col_ok = ready && !e.columns.is_empty();
     let not_ready = crate::pq_editor::not_ready(e, l);
     let (pick1, pick2) = if ready {

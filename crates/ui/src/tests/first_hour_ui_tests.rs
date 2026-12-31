@@ -165,7 +165,7 @@ fn the_query_editor_asks_for_the_files_and_close_reads_what_changed() {
     crate::ribbon::invoke(h.state_mut(), "model.refresh", json!({}));
     steps(&mut h, 8);
     assert!(h.state().cmd.file_access.is_none());
-    assert!(matches!(h.state_mut().cmd.result.take(), Some((_, Some(Ok(_))))));
+    assert!(h.state().cmd.result.is_none() && h.state().cmd.told.is_some());
     let e = h.state_mut().cmd.pq.as_mut().unwrap();
     e.queries[0].draft = e.queries[0].draft.replace("Int64.Type", "type text");
     crate::pq_editor::close_and_apply(h.state_mut());
@@ -258,10 +258,10 @@ fn a_refresh_without_a_sign_in_asks_for_it_and_goes_on() {
     h.key_press(Key::Enter);
     steps(&mut h, 14);
     assert!(h.state().cmd.source_settings.is_none());
-    let (_, r) = h.state().cmd.result.clone().expect("the refresh went on");
-    assert_eq!(r.unwrap().unwrap()["tables"][0]["rows"], 1);
+    assert!(h.state().cmd.result.is_none(), "no window to close");
+    let (_, v) = h.state().cmd.told.clone().expect("the refresh went on");
+    assert_eq!(v["tables"][0]["rows"], 1);
     // and Close & Apply reads a changed query from the database again
-    h.state_mut().cmd.result = None;
     crate::pq_editor::open(h.state_mut(), Vec::new(), None);
     steps(&mut h, 12);
     let e = h.state_mut().cmd.pq.as_mut().unwrap();

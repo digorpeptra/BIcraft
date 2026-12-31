@@ -1,4 +1,4 @@
-//! The browser page's Sign out (docs/auth.md, "Signing out") through the accessibility tree
+//! The browser page's Sign out (docs/dev/auth.md, "Signing out") through the accessibility tree
 //! (egui_kittest, no GPU): offered beside the role only when the shell can sign out; a click asks
 //! the shell once and its answer becomes the status.
 

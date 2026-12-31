@@ -10,6 +10,7 @@ use std::sync::Arc;
 use bicraft_dax::ast::Expr;
 use bicraft_model::DataType;
 
+use super::tables::{in_a_column, turns};
 use super::{
     ArgEff, ColId, Dir, Engine, FCtx, FKind, Fail, Filter, RelOverride, RowB, Tab, TabId, V, arg, dax_error,
     keyword, need, one_spelling, text_of, unsupported, visible,
@@ -363,6 +364,22 @@ impl Engine<'_, '_> {
             return dax_error("table constructor rows of different widths");
         }
         let cols = self.ctor_cols(rows, width, 0);
+        // (each value is of the type of its column: "numbers widen", docs/formats/dax-functions.md)
+        for (i, c) in cols.iter().enumerate() {
+            let Some(to) = c.ty else { continue };
+            for (row, values) in rows.iter().zip(&mut out) {
+                let item = match row {
+                    Expr::Tuple { items, .. } => items.get(i),
+                    other => Some(other),
+                };
+                if let Some(own) = item.and_then(|e| self.static_type(e, 0))
+                    && let Some(v) = values.get_mut(i)
+                    && turns(own, to)
+                {
+                    *v = in_a_column(v, own, to);
+                }
+            }
+        }
         let keys = self.text_keys();
         for (i, c) in cols.iter().enumerate() {
             if c.ty == Some(DataType::String) {

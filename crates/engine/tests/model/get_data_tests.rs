@@ -827,6 +827,18 @@ fn a_file_of_another_country_is_remarked_then_read_in_its_culture() {
     }
 }
 
+/// The first load of a table names the columns whose values do not read as their type, as a refresh does.
+#[test]
+fn a_first_load_says_which_values_it_leaves_blank() {
+    let mut s = Session::new();
+    s.execute("model.new", &json!({"name": "M"})).unwrap();
+    let m = "let S = #table({\"Day\", \"Units\"}, {{\"2026-01-05\", \"12\"}, {\"soon\", \"n/a\"}, {\"2026-01-07\", \"?\"}}) \
+             in Table.TransformColumnTypes(S, {{\"Day\", type date}, {\"Units\", Int64.Type}})";
+    let v = s.execute("table.import", &json!({"name": "T", "m": m})).unwrap();
+    let said = v["warnings"].to_string();
+    assert!(said.contains("`Day` (1)") && said.contains("`Units` (2)"), "{v}");
+}
+
 #[test]
 fn an_import_of_text_without_a_culture_warns_of_the_values_that_read_otherwise() {
     let mut s = model(None);

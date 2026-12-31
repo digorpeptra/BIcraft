@@ -42,6 +42,12 @@ fn state(app: &App) -> Option<&Value> {
     v.is_object().then_some(v)
 }
 
+/// Whether the open PBIX shows rows older than its model: read by another value of a parameter, say.
+fn older(app: &App) -> bool {
+    let snap = app.loaded.as_ref().map(|l| &l.snap);
+    snap.is_some_and(|s| s.pointer("/model/older_rows") == Some(&Value::Bool(true)))
+}
+
 fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
@@ -94,10 +100,13 @@ pub(crate) fn when(iso: &str) -> String {
     }
 }
 
-/// What the status bar says of the open project's rows: nothing when no refresh kept any and no
+/// What the status bar says of the open file's rows: nothing when no refresh kept any and no
 /// table needs one.
 pub fn label(app: &App) -> Option<String> {
     let l = app.lang;
+    if older(app) {
+        return Some(l.t("Data out of date", "Données périmées").to_string());
+    }
     let s = state(app)?;
     if !list(s, "missing").is_empty() {
         return Some(l.t("Data not loaded", "Données non chargées").to_string());
@@ -119,6 +128,19 @@ pub fn label(app: &App) -> Option<String> {
 pub fn button(app: &mut App, ui: &mut Ui) {
     let Some(label) = label(app) else { return };
     let l = app.lang;
+    // a PBIX keeps one set of rows, in itself: there is only to read them again
+    if older(app) {
+        let r = ui.button(label).on_hover_text(l.t(
+            "Some rows were read before a parameter or a query changed: refresh the data",
+            "Des lignes ont été lues avant qu'un paramètre ou une requête change : actualiser les données",
+        ));
+        if r.clicked()
+            && let Some(c) = crate::registry::find(REFRESH)
+        {
+            crate::ribbon::send(app, c, json!({}));
+        }
+        return;
+    }
     let on = app.cmd.data_age.open;
     let r = ui.add(egui::Button::selectable(on, label)).on_hover_text(l.t(
         "When this project's data was read from its sources; refresh it or remove it",

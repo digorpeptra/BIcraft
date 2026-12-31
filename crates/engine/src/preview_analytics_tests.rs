@@ -434,3 +434,39 @@ fn lines_follow_the_values_shown_not_those_evaluated() {
     close(slope, statistics(&shares)[3], "the whole result");
     assert!(w.get("analytics_limits").is_none(), "{}", w["analytics_limits"]);
 }
+
+/// The ends of an axis that two measures give (G309): the lines are of the points between them, as with the same
+/// ends written as numbers, and follow the measures when they change.
+#[test]
+fn the_lines_stop_at_the_ends_that_measures_give() {
+    let n = 10_000;
+    let mut s = session(n);
+    for (name, dax) in [("First", "40"), ("Last", "MAX(T[N]) - 100")] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "T", "name": name, "expression": dax}),
+        );
+    }
+    let v = chart(
+        &mut s,
+        "lineChart",
+        &[("Category", "T[N]"), ("Y", "[Total]")],
+        every_line(),
+    );
+    run(
+        &mut s,
+        "visual.axis",
+        json!({"page": "Main", "visual": v, "axis": "x", "min_measure": "[First]", "max_measure": "[Last]"}),
+    );
+    let ys: Vec<f64> = (40..=n - 101).map(y).collect();
+    check(&window(&mut s, &v)["lines"][0], "axis", &ys, "ends of measures");
+    assert_eq!(window(&mut s, &v)["lines"][0]["clipped"], true);
+    run(
+        &mut s,
+        "measure.set",
+        json!({"name": "First", "expression": "5000"}),
+    );
+    let ys: Vec<f64> = (5000..=n - 101).map(y).collect();
+    check(&window(&mut s, &v)["lines"][0], "axis", &ys, "another end");
+}

@@ -173,7 +173,7 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   while they are under 64 MiB in all. Text entries of a dictionary are shared by the ranges, each
   keeping those its rows use; a range whose rows mostly have a text of their own keeps the decoded
   buffer itself, with the hash of each text (`TextRows::of_buffer`).
-- **Kept as the file has them** (2026-12-28, G927; [storage-engine.md](../storage-engine.md)). An import asks for its rows to be kept
+- **Kept as the file has them** (2026-12-28, G927; [storage-engine.md](../dev/storage-engine.md)). An import asks for its rows to be kept
   rather than coded (`SourceOptions::later`). A plain page of texts of 128 KB or more once decompressed is then a buffer of the column
   (`TextValues::Pages`), nothing copied and nothing hashed; shorter pages, or those cut between two ranges, are copied one after the other. A
   chunk whose writer gave its dictionary up (dictionary pages first, plain ones after: `dictionary_given_up`, seen in the encodings of its pages)
@@ -305,7 +305,7 @@ make test files: every type, encoding, codec and page version read back to the s
 (`crates/parquet/src/tests.rs`) and to the same typed buffers as the `Value` decode
 (`every_encoding_codec_and_page_version_decodes_to_the_same_typed_columns`), the hostile-input
 sweep (`crates/parquet/tests/fuzz_smoke.rs`)
-and the `parquet_read` fuzz target ([fuzzing.md](../fuzzing.md)); the M side in
+and the `parquet_read` fuzz target ([fuzzing.md](../dev/fuzzing.md)); the M side in
 `crates/data/src/m/tests_parquet.rs`, `Parquet.Metadata` in `crates/data/src/m/tests_library_lot8.rs`, the fast path's values against the evaluator's and its row
 order across row groups in `crates/data/src/m/tests_large.rs`. No third-party Parquet file is in
 the repository.

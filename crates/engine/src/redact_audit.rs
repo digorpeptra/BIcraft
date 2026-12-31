@@ -442,6 +442,10 @@ impl<'a> Audit<'a> {
             self.doubt("part_unknown", name);
             return;
         };
+        // the images of one's own a theme holds (`crate::patterns`)
+        if text.contains("data:image/") {
+            self.doubt("picture", name);
+        }
         if is_packaging(name) {
             self.packaging(name, &text);
             return;

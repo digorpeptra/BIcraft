@@ -406,8 +406,33 @@ fn a_cancelled_refresh_stops_and_leaves_the_file() {
     up_to(60_000);
     let saved = std::fs::read(&file).unwrap();
     let refresh = json!({"full": true, "data_root": &*dir});
-    run("6", "model.refresh", refresh);
+    let args = json!({"command": "model.refresh", "params": refresh});
+    let asked = json!({"name": "run_command", "arguments": args, "_meta": {"progressToken": "r"}});
+    t.send(&json!({"jsonrpc": "2.0", "id": "6", "method": "tools/call", "params": asked}));
     running();
+    // who asked is told which table it is at, in words and for a program
+    let begun = Instant::now();
+    let told = loop {
+        let mut said = t.said().into_iter();
+        if let Some(m) = said.find(|m| m["method"] == "notifications/progress") {
+            break m;
+        }
+        assert!(begun.elapsed() < SOON, "{:?}", t.said());
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let of = &told["params"]["_meta"]["bicraft/doing"];
+    assert_eq!(
+        (&of["what"], &of["table"]),
+        (&json!("loading"), &json!("T")),
+        "{told}"
+    );
+    assert!(
+        told["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("loading `T`"),
+        "{told}"
+    );
     t.cancel("6");
     t.call(
         7,

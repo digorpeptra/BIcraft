@@ -1,5 +1,5 @@
 //! Who still enters the old evaluator from the product's code where questions are evaluated by blocks
-//! (`docs/batch-evaluation.md`, "Who asks"): counted by the place in the source that does, in builds with debug
+//! (`docs/dev/batch-evaluation.md`, "Who asks"): counted by the place in the source that does, in builds with debug
 //! assertions, which every test has. What the evaluator asks of itself is not counted.
 //!
 //! `BICRAFT_OLD_CALLERS=FILE` adds a line to `FILE` for each such place that an evaluation met, with how many times and

@@ -32,8 +32,11 @@ pub(crate) fn pointless(
             matches!(measure_type().as_deref(), Some("String" | "Boolean"))
         }
         ("INTEGER_FORMATTING", Obj::Measure(..)) => {
-            measure(view, o).is_some_and(|x| thousands(x.format_string.as_deref().unwrap_or_default()))
-                || measure_type().is_some_and(|t| t != "Int64")
+            measure(view, o).is_some_and(|x| {
+                let format = x.format_string.as_deref().unwrap_or_default();
+                // `0` is a choice: a year, a number of days
+                thousands(format) || first_section(format).trim() == "0"
+            }) || measure_type().is_some_and(|t| t != "Int64")
         }
         ("PERCENTAGE_FORMATTING", Obj::Measure(..)) => {
             measure(view, o).is_some_and(|x| percentage(x.format_string.as_deref().unwrap_or_default()))

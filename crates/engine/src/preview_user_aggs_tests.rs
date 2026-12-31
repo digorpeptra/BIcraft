@@ -624,6 +624,40 @@ fn a_query_is_answered_from_the_aggregation_table() {
     }
 }
 
+/// A calculated table that no refresh has computed reads the model's measure, not the one the query gives its name to, where an
+/// aggregation table answers the query too (G596).
+#[test]
+fn a_calculated_table_beside_an_aggregation_table_reads_the_models_measure() {
+    let dir = TempDir::new("engine-user-aggs-calculated");
+    let (mut s, _) = session(&dir, &[]);
+    aggregate(&mut s, "Agg", 0, &[]);
+    let regions =
+        json!({"table": "Regions", "name": "Regions listed", "expression": "COUNTROWS(ALL(Regions))"});
+    run(&mut s, "measure.add", regions);
+    let zones = "ADDCOLUMNS(DATATABLE(\"Zone\", STRING, {{\"North\"}, {\"South\"}, {\"East\"}}), \"Of\", [Regions listed])";
+    let made = json!({"source_type": "calculated", "expression": zones});
+    run(&mut s, "table.add", json!({"name": "Zones", "partition": made}));
+    for (name, ty) in [("Zone", "string"), ("Of", "int64")] {
+        let c =
+            json!({"table": "Zones", "name": name, "data_type": ty, "source_column": format!("[{name}]")});
+        run(&mut s, "column.add", c);
+    }
+    for from in ["Orders[REGION]", "Agg[AggRegion]"] {
+        run(
+            &mut s,
+            "relationship.add",
+            json!({"from": from, "to": "Zones[Zone]"}),
+        );
+    }
+    let q = "DEFINE MEASURE Regions[Regions listed] = 100 \
+             EVALUATE SUMMARIZECOLUMNS(Zones[Of], \"t\", [Total])";
+    let got = ask(&mut s, q).unwrap();
+    assert_eq!(got["aggregations"]["hit"], true, "{got}");
+    let rows = got["results"][0]["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["Zones[Of]"] == 3), "{got}");
+    assert!(rows.iter().all(|r| r["Zones[Of]"] != 100), "{got}");
+}
+
 /// A query's answer as [`Session::execute_text`] writes it, checked against the text of the value
 /// [`Session::execute`] gives (but the time each took).
 fn ask_text(s: &mut Session, q: &str) -> Value {

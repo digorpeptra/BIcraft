@@ -1,4 +1,4 @@
-//! Stable-Rust fuzz smoke test of the Power Pivot reader (docs/fuzzing.md): mutations of a
+//! Stable-Rust fuzz smoke test of the Power Pivot reader (docs/dev/fuzzing.md): mutations of a
 //! synthetic backup and workbook never panic, with small caps.
 
 fn xorshift(state: &mut u64) -> u64 {

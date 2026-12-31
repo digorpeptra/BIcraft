@@ -1,5 +1,5 @@
 //! The fuzzers' entry to the workbook readers: a file is opened as `Excel.Workbook` opens it and
-//! its sheets are walked, tables listed (docs/fuzzing.md, `xls_read`, `xlsb_read`, `ods_read`).
+//! its sheets are walked, tables listed (docs/dev/fuzzing.md, `xls_read`, `xlsb_read`, `ods_read`).
 //!
 //! Role: test excel
 

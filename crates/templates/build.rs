@@ -1,4 +1,4 @@
-//! Packs the built-in report templates (`templates/<id>/`, docs/templates.md) into two
+//! Packs the built-in report templates (`templates/<id>/`, docs/dev/templates.md) into two
 //! catalogues in `OUT_DIR`: `index.bin` (each template's `meta.json` and thumbnails, what a
 //! gallery shows) and `data.bin` (its command batches and images, what `template.new` replays).
 //! Each file is deflated on its own, so reading one inflates only that one; the format is

@@ -1,5 +1,5 @@
 //! Data preview for the live viewer (M8.2): a small evaluated result per visual
-//! (`visual.data` in `docs/view-snapshot.md`).
+//! (`visual.data` in `docs/dev/view-snapshot.md`).
 //!
 //! For each visual: group by the bound columns, aggregate the bound aggregations, and evaluate
 //! the bound measures when their expression is a simple aggregation of a column (`SUM`,
@@ -58,6 +58,8 @@ mod currency;
 
 #[path = "preview_whole.rs"]
 pub(crate) mod whole;
+#[path = "preview_window_rows.rs"]
+mod window_rows;
 
 #[path = "preview_filters.rs"]
 pub(crate) mod filters;
@@ -101,7 +103,7 @@ pub(crate) use fork::FORK_AFTER;
 #[path = "preview_rls.rs"]
 mod rls;
 pub(crate) use matrix::literal as literal_value;
-pub(crate) use rls::{Seen, number_bits, object_security};
+pub(crate) use rls::{Seen, is_unread_said_in, number_bits, object_security};
 
 #[path = "preview_key_influencers.rs"]
 pub(crate) mod key_influencers;
@@ -135,6 +137,8 @@ mod axis_codes;
 mod axis_order;
 #[path = "preview_said.rs"]
 pub(crate) mod said;
+#[path = "preview_sums.rs"]
+mod sums;
 #[path = "preview_untotalled.rs"]
 pub(crate) mod untotalled;
 
@@ -160,6 +164,7 @@ mod sort;
 pub(crate) use general::answer::{Answer, text_of};
 #[cfg(test)]
 pub(crate) use general::batch::{by_blocks, by_evaluator};
+pub(crate) use general::most_rows;
 pub(crate) use general::query::{DATA_UNAVAILABLE, NOT_VALID, dax_evaluate, dax_evaluate_text};
 pub(crate) use general::stack::ample;
 pub(crate) use general::structural::{EvalTable, StructEval};
@@ -206,7 +211,7 @@ const MAX_DEPTH: usize = 48;
 pub(crate) const MAX_BACKUP_BYTES: usize = if usize::BITS > 32 { 8 << 30 } else { usize::MAX };
 /// Largest table (rows) the storage engine reads for the viewer's visuals, as for `dax.evaluate`
 /// (codes and row numbers are 32-bit); memory is bounded by the session's memory limit
-/// (`docs/beyond-ram.md`), not by a row count.
+/// (`docs/dev/beyond-ram.md`), not by a row count.
 pub(crate) const STORAGE_TABLE_ROWS: usize = 2_000_000_000;
 /// Most rows a calculated column the data does not hold is computed over ([`Ctx::computed`]),
 /// and the longest time it may take.
@@ -252,7 +257,7 @@ pub(crate) struct PreviewLimits {
 impl PreviewLimits {
     /// The limits of visual `v`: one of BIcraft's own reads as many rows as Power BI gives it
     /// (its counts and shares are of them all, and it says what it leaves out:
-    /// docs/drawing-limits.md), and so does a KPI, whose value is that of its last step; the others read
+    /// docs/dev/drawing-limits.md), and so does a KPI, whose value is that of its last step; the others read
     /// theirs in windows past the first (`visual.rows`).
     fn for_visual(&self, v: &Visual) -> PreviewLimits {
         let kind = v.visual_type.as_deref();
@@ -430,7 +435,7 @@ impl PreviewCache {
     }
 
     /// Hands over the store `file.open` opened under a memory budget: its backup already in a
-    /// temporary file, decompressed there as a stream (`docs/beyond-ram.md`, lot 2).
+    /// temporary file, decompressed there as a stream (`docs/dev/beyond-ram.md`, lot 2).
     pub(crate) fn seed_store(&self, part: &bicraft_opc::Part, store: VertipaqStore) {
         self.lock().seeded = Some((part_identity(part), Seed::Store(store)));
     }
@@ -590,6 +595,8 @@ struct State {
     revision: Option<u64>,
     /// Fingerprint of the source's stored data (DataModel / cache.abf).
     source_fp: Option<u64>,
+    /// [`source_marks`] when `source_fp` was taken.
+    source_marks: Option<u64>,
     /// [`data_identity`] of the data of `source_fp`: (source fingerprint, identity).
     identity: Option<(u64, u64)>,
     /// Bumped whenever the stored data changes.
@@ -674,7 +681,7 @@ struct State {
     /// Evaluations in flight and the end of the last one: background aggregation jobs wait for
     /// the session to be idle.
     activity: Arc<general::storage::aggs::Activity>,
-    /// The memory budget's accounting (`docs/beyond-ram.md`).
+    /// The memory budget's accounting (`docs/dev/beyond-ram.md`).
     memory: memory::Memory,
     /// Segments of the columns read segment by segment under the budget (lot 3), kept within a
     /// quarter of it.
@@ -727,6 +734,11 @@ struct State {
     /// The model a visual is evaluated against instead of the session's: a DirectQuery table
     /// read as the groups its source sent back (`preview_dq_agg.rs`), on a state of its own.
     dq_model: Option<Arc<SemanticModel>>,
+    /// The model that calculated tables and columns are computed from where `dq_model` has the measures a query defines.
+    own_measures: Option<Arc<SemanticModel>>,
+    /// The session's model as the roles of the caller leave it (`preview_rls_groups.rs`), which `dq_model` is made from:
+    /// what is asked of the session's own model is asked of it.
+    dq_seen: Option<Arc<SemanticModel>>,
     /// Whether the cells of a visual over `dq_model` may be computed all at once, though that may
     /// read a DirectQuery table it does not hold (`preview_dq_agg.rs`).
     dq_groups: bool,
@@ -749,8 +761,17 @@ struct State {
     past_currency: Vec<String>,
     /// What the answer of the visual being evaluated lacks, and why (`data.cut_short`).
     lacks: Vec<(said::Lacks, String)>,
+    /// The ends of the X axis of the visual being evaluated that a measure gives, which its analysis lines stop at
+    /// ([`analytics::ends`]).
+    axis_ends: Vec<(&'static str, f64)>,
     /// The groups that the measure filters of the visual being evaluated keep, as a condition on its columns.
     kept_groups: Option<filters::Cond>,
+    /// What the rows of the visual whose window is asked for depend on, and where the parts of the last one's begin
+    /// (`preview_window_rows.rs`).
+    window_of: Option<u64>,
+    marks: Option<window_rows::Marks>,
+    /// The levels a matrix's cells are answered with, and their values (`preview_eval_level_values.rs`).
+    level_values: general::level_values::LevelValues,
     /// Asks the next evaluation of a visual for every row, kept apart, instead of its first ones
     /// written ([`Keep::Only`]).
     whole: bool,
@@ -824,7 +845,7 @@ fn cache_abf(s: &Session) -> Option<PathBuf> {
 }
 
 /// A store whose backup is decompressed as a stream from what `open` reads to a temporary file
-/// in the spill folder, and the backup's `metadata.sqlitedb` (`docs/beyond-ram.md`, lot 2).
+/// in the spill folder, and the backup's `metadata.sqlitedb` (`docs/dev/beyond-ram.md`, lot 2).
 pub(crate) fn open_streamed<'a>(
     open: &mut dyn FnMut() -> Result<Box<dyn std::io::Read + Send + 'a>, String>,
 ) -> Result<(VertipaqStore, Vec<u8>), String> {
@@ -1082,7 +1103,6 @@ pub(crate) fn distinct_values(
     let Some(model) = s.model.as_ref() else {
         return Ok(None);
     };
-    let mut st = s.preview.acquire(s);
     let limits = PreviewLimits {
         rows_per_visual: 0,
         top_rows: false,
@@ -1094,13 +1114,7 @@ pub(crate) fn distinct_values(
         now: filters::clock(s),
         utc_offset: filters::utc_offset(s),
     };
-    let mut ctx = Ctx {
-        s,
-        st: &mut st,
-        model,
-        limits: &limits,
-    };
-    let c = match ctx.column(table, column) {
+    let c = match column_now(s, model, table, column, &limits) {
         Ok(c) => c,
         Err(Miss::Unavailable(_)) => return Ok(None),
         Err(Miss::Error(e)) => return Err(e),
@@ -1134,6 +1148,27 @@ pub(crate) fn distinct_values(
     Ok(Some(out))
 }
 
+/// A column of the open model in the rows the current caller sees.
+fn column_now(
+    s: &Session,
+    model: &SemanticModel,
+    table: &str,
+    column: &str,
+    limits: &PreviewLimits,
+) -> Result<Arc<ColData>, Miss> {
+    if let Some((data, _)) = rls::groups::column(s, table, column, limits) {
+        return Ok(data);
+    }
+    let mut st = s.preview.acquire(s);
+    Ctx {
+        s,
+        st: &mut st,
+        model,
+        limits,
+    }
+    .column(table, column)
+}
+
 /// Most rows read for a range slicer's exact domain.
 const MAX_DOMAIN_ROWS: usize = 50_000_000;
 
@@ -1156,7 +1191,6 @@ pub(crate) fn column_domain(s: &Session, table: &str, column: &str) -> Option<Va
 /// dates; `None` as [`column_domain`].
 pub(crate) fn column_bounds(s: &Session, table: &str, column: &str) -> Option<(f64, f64, bool)> {
     let model = s.model.as_ref()?;
-    let mut st = s.preview.acquire(s);
     let limits = PreviewLimits {
         rows_per_visual: 0,
         top_rows: false,
@@ -1168,13 +1202,7 @@ pub(crate) fn column_bounds(s: &Session, table: &str, column: &str) -> Option<(f
         now: filters::clock(s),
         utc_offset: filters::utc_offset(s),
     };
-    let mut ctx = Ctx {
-        s,
-        st: &mut st,
-        model,
-        limits: &limits,
-    };
-    let c = ctx.column(table, column).ok()?;
+    let c = column_now(s, model, table, column, &limits).ok()?;
     // only the dictionary values some row uses
     let mut used = vec![false; c.values.len()];
     for &k in c.codes.iter() {
@@ -1417,7 +1445,7 @@ pub(crate) fn set_aggregation_config(s: &Session, config: general::storage::aggs
     s.preview.lock().aggs_config = config;
 }
 
-/// `dax.aggregations`: the report-derived aggregations (`docs/storage-engine.md`, "Aggregations"):
+/// `dax.aggregations`: the report-derived aggregations (`docs/dev/storage-engine.md`, "Aggregations"):
 /// turns them on or off for the session, builds them now, and reports what was derived and built.
 pub(crate) fn dax_aggregations(s: &Session, p: &Value) -> Result<Value, String> {
     crate::params::allow(p, &["enabled", "build"])?;
@@ -1480,9 +1508,8 @@ fn source_fingerprint(s: &Session) -> u64 {
         Some(Source::Package { package, .. }) => {
             package.get(bicraft_pbix::DATA_MODEL).map_or(0, part_fingerprint)
         }
-        Some(Source::Project { project, .. }) => cache_abf(s)
+        Some(Source::Project { .. }) => project_files(s)
             .into_iter()
-            .chain(crate::refresh::readable_snapshot_path(project))
             .map(|p| {
                 let m = std::fs::metadata(&p).ok()?;
                 let modified = m
@@ -1501,10 +1528,31 @@ fn source_fingerprint(s: &Session) -> u64 {
     }
 }
 
+/// The files a project's rows are read from.
+fn project_files(s: &Session) -> Vec<PathBuf> {
+    match &s.source {
+        Some(Source::Project { project, .. }) => cache_abf(s)
+            .into_iter()
+            .chain(crate::refresh::readable_snapshot_path(project))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The system's own marks ([`last::mark`]) of the files a project's rows are read from; `None` when one is not there.
+fn source_marks(s: &Session) -> Option<u64> {
+    let marks: Vec<Vec<u8>> = project_files(s)
+        .iter()
+        .map(|f| last::mark(f))
+        .collect::<Option<_>>()?;
+    let parts: Vec<&[u8]> = marks.iter().map(Vec::as_slice).collect();
+    Some(hash_of(&parts))
+}
+
 /// The identity of the session's stored data, for what is kept between sessions (report-derived
 /// aggregations, `preview_eval_aggs_disk.rs`): the size and CRC-32 of the PBIX's `DataModel`
 /// part (the ZIP's own for a part left in the file, computed once otherwise), or the paths,
-/// sizes and modification times of a project's `cache.abf` and data snapshot. `None` when the
+/// sizes, modification times and marks of the system's own ([`source_marks`]) of a project's `cache.abf` and data snapshot. `None` when the
 /// data has none: no source, or tables loaded from their partitions or given rows in memory.
 fn data_identity(s: &Session, st: &mut State) -> Option<u64> {
     #[cfg(test)]
@@ -1533,7 +1581,14 @@ fn data_identity(s: &Session, st: &mut State) -> Option<u64> {
             };
             hash_of(&[b"datamodel", &size.to_le_bytes(), &crc.to_le_bytes()])
         }
-        Some(Source::Project { .. }) => fp,
+        Some(Source::Project { .. }) => {
+            let marks = source_marks(s)?;
+            // a file written again since the rows were read, under the size and the time it had
+            if st.source_marks.is_some_and(|m| m != marks) {
+                return None;
+            }
+            hash_of(&[b"project", &fp.to_le_bytes(), &marks.to_le_bytes()])
+        }
         _ => return None,
     };
     st.identity = Some((fp, id));
@@ -1631,6 +1686,7 @@ impl State {
         let before = self.generation;
         if self.source_fp != Some(fp) {
             self.source_fp = Some(fp);
+            self.source_marks = source_marks(s);
             self.drop_facts();
             if self
                 .seeded
@@ -2140,9 +2196,16 @@ impl State {
         if rows >= want {
             return rows;
         }
+        // (and the numbers by row of imported columns, which are made beside those by code)
+        for (_, t) in self.literal.values() {
+            let columns = t.as_ref().ok().into_iter().flat_map(|t| t.ready());
+            for c in columns.filter(|c| c.derived.rows_bytes() > 0) {
+                c.derived.clear_rows();
+            }
+        }
         self.lent.end();
         if let Some(s) = &mut self.storage {
-            s.drop_caches();
+            s.give_way(want.saturating_sub(rows));
         }
         if self.reserved_bytes().saturating_add(want) > before {
             let maps = self.rel_indexes.bytes();
@@ -2242,7 +2305,7 @@ impl State {
     }
 }
 
-/// `dax.memory`: sets the session's memory budget (`docs/beyond-ram.md`) and reports what the
+/// `dax.memory`: sets the session's memory budget (`docs/dev/beyond-ram.md`) and reports what the
 /// session keeps.
 pub(crate) fn dax_memory(s: &Session, p: &Value) -> Result<Value, String> {
     crate::params::allow(p, &["budget", "query_budget"])?;
@@ -2539,6 +2602,8 @@ pub(crate) fn report_data(
 ) -> HashMap<(String, String), Value> {
     let start = Instant::now();
     let until = start.checked_add(limits.budget).unwrap_or(start);
+    // (its visuals are one question to the databases read live)
+    let _question = crate::call_scope::part_of_question();
     let mut out = HashMap::new();
     let mut st = answers::Asker::new(s);
 
@@ -2684,14 +2749,18 @@ pub(crate) fn report_data(
                     let v = drilled.as_ref().unwrap_or(v);
                     // the Performance analyzer records the page the viewer shows, with its detail
                     let recorded = i == active && s.perf.recording();
-                    let state = st.state();
-                    if recorded {
-                        state.trace = Some(general::trace::Trace::capped(perf::MAX_REQUESTS));
-                    }
+                    let mut trace = None;
                     let t0 = Instant::now();
-                    let d = match catch_unwind(AssertUnwindSafe(|| {
-                        compute(s, state, v, &applied, &limits.for_visual(v))
-                    })) {
+                    let run = |state: &mut State| {
+                        if recorded {
+                            state.trace = Some(general::trace::Trace::capped(perf::MAX_REQUESTS));
+                        }
+                        let d = compute(s, state, v, &applied, &limits.for_visual(v));
+                        trace = state.trace.take();
+                        d
+                    };
+                    let d = match catch_unwind(AssertUnwindSafe(|| st.evaluate(Some(key), v, &applied, run)))
+                    {
                         Ok(d) => d,
                         Err(_) => status("error", crate::refusal::FAULT_IN_VIEW),
                     };
@@ -2700,7 +2769,11 @@ pub(crate) fn report_data(
                         let ty = v.visual_type.as_deref().unwrap_or("visual");
                         bicraft_env::timings::mark(&format!("page {i}: {ty} evaluated in {elapsed:.1?}"));
                     }
-                    let detail = state.trace.take().map(|t| t.to_json(Some(elapsed)));
+                    // (a panic can leave it)
+                    if let Some(state) = st.held() {
+                        state.trace = None;
+                    }
+                    let detail = trace.map(|t| t.to_json(Some(elapsed)));
                     if recorded {
                         perf::viewed(
                             s,
@@ -2739,7 +2812,7 @@ pub(crate) fn report_data(
             {
                 let drilled = at_drill_level(v);
                 let vd = drilled.as_ref().unwrap_or(v);
-                kept_matrix_rows(s, &mut st, report, vd, &applied, clock, limits).unwrap_or(data)
+                kept_matrix_rows(&mut st, report, vd, &applied, clock, limits).unwrap_or(data)
             } else {
                 data
             };
@@ -2805,11 +2878,7 @@ pub(crate) fn export_rows(
         utc_offset: filters::utc_offset(s),
     };
     let applied = filters::collect(report, page, v, now);
-    let mut st = s.preview.acquire(s);
-    let mut run = |v: &Visual| {
-        catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, v, &applied, &limits)))
-            .unwrap_or_else(|_| status("error", crate::refusal::FAULT_IN_VIEW))
-    };
+    let run = |v: &Visual| evaluated(s, v, &applied, &limits);
     let d = run(&flat);
     if !shape || d.get("status").and_then(Value::as_str) == Some("ok") || reads_its_axes(v) {
         return d;
@@ -2987,11 +3056,51 @@ pub(crate) fn visual_data(s: &Session, page: &str, v: &Visual) -> Value {
     let drilled = at_drill_level(v);
     let v = drilled.as_ref().unwrap_or(v);
     let limits = limits.for_visual(v);
-    let mut st = s.preview.acquire(s);
-    match catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, v, &applied, &limits))) {
-        Ok(d) => d,
-        Err(_) => status("error", crate::refusal::FAULT_IN_VIEW),
-    }
+    evaluated(s, v, &applied, &limits)
+}
+
+/// The data that a snapshot shows of visual `v` of page `page` of `report`, a reader's effective report:
+/// the answer kept for it, else evaluated again under the same limits.
+pub(crate) fn shown_data(
+    s: &Session,
+    report: &Report,
+    page: &bicraft_report::Page,
+    v: &Visual,
+) -> Arc<Value> {
+    let now = filters::clock(s);
+    let defaults = crate::SnapshotLimits::default();
+    let limits = PreviewLimits {
+        rows_per_visual: defaults.data_rows_per_visual,
+        top_rows: false,
+        offset: 0,
+        reduce: false,
+        table_rows: STORAGE_TABLE_ROWS,
+        fallback_rows: defaults.data_table_rows,
+        budget: Duration::from_millis(defaults.data_budget_ms),
+        now,
+        utc_offset: filters::utc_offset(s),
+    };
+    let applied = filters::collect(report, page, v, now);
+    let mut st = answers::Asker::new(s);
+    let (generation, model_hash) = st.data();
+    let clock = moment::Moments::of(s).clock(s, v, clock_key(s, &limits), &limits);
+    // (the key of [`report_data`])
+    let key = hash_of(&[
+        &generation.to_le_bytes(),
+        &model_hash.to_le_bytes(),
+        &visual_hash(v).to_le_bytes(),
+        &limits.rows_per_visual.to_le_bytes(),
+        &applied.hash.to_le_bytes(),
+        &clock.to_le_bytes(),
+        &[evaluator_key()],
+    ]);
+    let drilled = at_drill_level(v);
+    let v = drilled.as_ref().unwrap_or(v);
+    let limits = limits.for_visual(v);
+    st.answer(key, v, &applied, |st| {
+        catch_unwind(AssertUnwindSafe(|| compute(s, st, v, &applied, &limits)))
+            .unwrap_or_else(|_| status("error", crate::refusal::FAULT_IN_VIEW))
+    })
 }
 
 /// Rows `offset` to `offset + rows` of visual `v` of page `page` of `report`, in the visual's
@@ -3145,7 +3254,9 @@ pub(crate) fn visual_window(
     };
     let d = catch_unwind(AssertUnwindSafe(|| {
         if !(by_rows || matrix.is_some() || chart.is_some()) {
-            return compute(s, st.state(), v, &applied, &window_limits);
+            return st.evaluate(None, v, &applied, |st| {
+                compute(s, st, v, &applied, &window_limits)
+            });
         }
         // a plain table's result that could not be kept: each window on its own
         if alone {
@@ -3156,7 +3267,10 @@ pub(crate) fn visual_window(
                 );
             }
             answer.wholes().count();
-            return own_window(s, st.state(), v, &applied, &window_limits);
+            return st.evaluate(None, v, &applied, |st| {
+                st.window_of = Some(whole_key);
+                own_window(s, st, v, &applied, &window_limits)
+            });
         }
         let held = match st.whole(whole_key) {
             Some(kept) => {
@@ -3166,16 +3280,20 @@ pub(crate) fn visual_window(
             None => {
                 // the Performance analyzer records it, with its detail
                 let recorded = s.perf.recording();
-                let state = st.state();
-                if recorded {
-                    state.trace = Some(general::trace::Trace::capped(perf::MAX_REQUESTS));
-                }
+                let (mut trace, mut every) = (None, None);
                 let t0 = Instant::now();
-                // its rows as columns (a sparkline's points are joined to rows written)
-                state.whole = columns::on() && sparks::split(v).is_none();
-                let mut d = compute_values(s, state, v, &applied, &whole_limits);
-                state.whole = false;
-                let mut every = state.every.take();
+                let mut d = st.evaluate(None, v, &applied, |state| {
+                    if recorded {
+                        state.trace = Some(general::trace::Trace::capped(perf::MAX_REQUESTS));
+                    }
+                    // its rows as columns (a sparkline's points are joined to rows written)
+                    state.whole = columns::on() && sparks::split(v).is_none();
+                    let d = compute_values(s, state, v, &applied, &whole_limits);
+                    state.whole = false;
+                    every = state.every.take();
+                    trace = state.trace.take();
+                    d
+                });
                 // as a table: the rows alone, not what the visual draws with them
                 if as_table {
                     if let Some(o) = d.as_object_mut() {
@@ -3187,7 +3305,7 @@ pub(crate) fn visual_window(
                 }
                 if recorded {
                     let elapsed = t0.elapsed();
-                    let detail = state.trace.take().map(|t| t.to_json(Some(elapsed)));
+                    let detail = trace.map(|t| t.to_json(Some(elapsed)));
                     perf::viewed(s, (page, crate::perf::Cause::Window), v, &applied, &d, elapsed, detail);
                 }
                 answer.wholes().count();
@@ -3209,7 +3327,7 @@ pub(crate) fn visual_window(
                     (None, None) => Cut::Rows,
                 };
                 let held = Arc::new(Held::of(d, how, every));
-                let pool = st.state().memory.pool();
+                let pool = st.pool();
                 let owner = (st.rows(), whole_key);
                 cut = whole && answer.wholes().insert(owner, Arc::clone(&held), pool);
                 held
@@ -3220,20 +3338,23 @@ pub(crate) fn visual_window(
         match held.window(offset, rows, exact, search.zip(labels.as_ref())) {
             // the formats of the window's own values
             Some(mut d) => {
-                general::formats::add(s, st.state(), v, &applied, &window_limits, &mut d);
+                st.formats(v, &applied, &window_limits, &mut d);
                 d
             }
             None => {
                 cut = false;
                 answer.wholes().count();
-                own_window(s, st.state(), v, &applied, &window_limits)
+                st.evaluate(None, v, &applied, |st| {
+                    st.window_of = Some(whole_key);
+                own_window(s, st, v, &applied, &window_limits)
+                })
             }
         }
     }))
     .unwrap_or_else(|_| status("error", crate::refusal::FAULT_IN_VIEW));
     // (a panic can leave them)
     if let Some(state) = st.held() {
-        (state.whole, state.every) = (false, None);
+        (state.whole, state.every, state.window_of) = (false, None, None);
     }
     // (cut again from the result kept, faster than it would be kept twice; its formats are not)
     if !cut || formatted(&d) {
@@ -3346,7 +3467,6 @@ fn window_key(whole_key: u64, offset: usize, rows: usize, search: Option<&str>) 
 /// the first screen shows the matrix's own rows and subtotals before any scroll. Kept, when its
 /// values have formats to evaluate, under the key of `visual.rows`'s first window of as many rows.
 fn kept_matrix_rows(
-    s: &Session,
     st: &mut answers::Asker<'_>,
     report: &Report,
     v: &Visual,
@@ -3363,7 +3483,7 @@ fn kept_matrix_rows(
         return Some(d).filter(|d| ok(d));
     }
     let mut d = st.whole(whole)?.window(0, rows, false, None)?;
-    general::formats::add(s, st.state(), v, applied, limits, &mut d);
+    st.formats(v, applied, limits, &mut d);
     if formatted(&d) {
         st.keep(key, &d);
     }
@@ -3376,6 +3496,19 @@ fn kept_matrix_rows(
 pub(crate) fn window_counters(s: &Session) -> (u64, usize, usize) {
     let w = s.preview.answers.wholes();
     (w.evaluated, w.len(), w.bytes())
+}
+
+/// How long the first item of a slicer, refused for want of time or memory, is not asked again.
+const ASK_AGAIN: Duration = Duration::from_secs(30);
+
+/// A number that changes every [`ASK_AGAIN`] (in the tests, each time).
+fn again() -> u64 {
+    if cfg!(test) {
+        return crate::next_seq();
+    }
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let since = START.once(Instant::now).elapsed();
+    since.as_secs() / ASK_AGAIN.as_secs().max(1)
 }
 
 /// The first item slicer `v` of page `page` of `report` shows, in its own order, under its
@@ -3416,10 +3549,18 @@ pub(crate) fn slicer_first_item(
         &clock.to_le_bytes(),
         &[evaluator_key()],
     ]);
-    let d = st.answer(key, |st| {
-        catch_unwind(AssertUnwindSafe(|| compute_values(s, st, v, &applied, &limits)))
-            .unwrap_or_else(|_| status("error", crate::refusal::FAULT_IN_VIEW))
-    });
+    let mut ask = |key: u64| {
+        st.answer(key, v, &applied, |st| {
+            catch_unwind(AssertUnwindSafe(|| compute_values(s, st, v, &applied, &limits)))
+                .unwrap_or_else(|_| status("error", crate::refusal::FAULT_IN_VIEW))
+        })
+    };
+    let short = |d: &Value| d.get("reason").and_then(Value::as_str).is_some_and(short_of);
+    let mut d = ask(key);
+    // a refusal for want of time or memory is not kept as an answer is: asked again now and then
+    if short(&d) {
+        d = ask(hash_of(&[b"again", &key.to_le_bytes(), &again().to_le_bytes()]));
+    }
     if d.get("status").and_then(Value::as_str) != Some("ok") {
         let why = d.get("reason").and_then(Value::as_str).unwrap_or_default();
         return if short_of(why) {
@@ -3480,11 +3621,7 @@ pub(crate) fn grouped_rows(
         utc_offset: filters::utc_offset(s),
     };
     let applied = filters::collect(report, page, v, now);
-    let mut st = s.preview.acquire(s);
-    match catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, &flat, &applied, &limits))) {
-        Ok(d) => d,
-        Err(_) => status("error", crate::refusal::FAULT_IN_VIEW),
-    }
+    evaluated(s, &flat, &applied, &limits)
 }
 
 /// Whether what the visuals show now may be shown to the session's other callers later: never what a
@@ -3618,7 +3755,8 @@ pub(crate) fn report_bound(
                 Err(turn) if start.elapsed() < limits.budget && !s.is_cancelled() => {
                     let t0 = Instant::now();
                     let d = match catch_unwind(AssertUnwindSafe(|| {
-                        compute(s, st.state(), &sv, &applied, limits)
+                        let run = |state: &mut State| compute(s, state, &sv, &applied, limits);
+                        st.evaluate(Some(key), &sv, &applied, run)
                     })) {
                         Ok(d) => d,
                         Err(_) => status("error", crate::refusal::FAULT_IN_VIEW),
@@ -3734,7 +3872,9 @@ fn kept_groups(
         &clock.to_le_bytes(),
         &[evaluator_key()],
     ]);
-    let d = st.answer(key, |st| compute_values(s, st, &gv, &applied, limits));
+    let d = st.answer(key, &gv, &applied, |st| {
+        compute_values(s, st, &gv, &applied, limits)
+    });
     members(&d, cols)
 }
 
@@ -3971,12 +4111,15 @@ struct Grid {
 }
 
 /// How many rows a visual has against the rows its [`Grid`] holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Total {
     /// The grid holds every row.
+    #[default]
     All,
     /// The grid holds the first rows of this many.
     Counted(usize),
+    /// The grid holds the rows after the first `before`, of `all`.
+    Window { before: usize, all: usize },
     /// The grid holds the first rows of more than this many (counting stopped there).
     Over(usize),
     /// The grid holds the first rows only: computing them stopped after this long (an export's
@@ -4137,6 +4280,16 @@ fn first_told(
     }
     st.whole = whole;
     Ok(Some(out))
+}
+
+/// [`compute`] for the current caller: over the groups a source sends of the rows their roles keep where it can
+/// (`preview_rls_groups.rs`), else on the state [`PreviewCache::acquire`] gives.
+fn evaluated(s: &Session, v: &Visual, applied: &Applied, limits: &PreviewLimits) -> Value {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut run = |st: &mut State| compute(s, st, v, applied, limits);
+        rls::groups::answer(s, v, applied, &mut run).unwrap_or_else(|| run(&mut s.preview.acquire(s)))
+    }))
+    .unwrap_or_else(|_| status("error", crate::refusal::FAULT_IN_VIEW))
 }
 
 /// The own format of the value of row `row`, column `col` of the data `d` (`d.formats`): what its
@@ -4314,13 +4467,14 @@ fn compute_once(s: &Session, st: &mut State, v: &Visual, applied: &Applied, limi
         Some(sp) => compute_inner(s, st, &sp.base, applied, limits, Some(sp)),
         None => compute_inner(s, st, v, applied, limits, None),
     };
+    st.level_values = general::level_values::LevelValues::default();
     // the analysis lines of values made after the evaluation
     let every = st.every.take();
     if split.as_ref().is_some_and(viscalc::Split::has_calculations)
         || v.fields.iter().any(|b| b.show_as.is_some())
     {
         let rows = every.as_ref().map(|e| &e.main.rows);
-        analytics::add_changed(&mut d, v, s.model.as_ref(), rows);
+        analytics::add_changed(&mut d, v, (s.model.as_ref(), &st.axis_ends), rows);
     }
     st.every = every.filter(|_| d.get(every::EVERY).is_some());
     drop(settling);
@@ -4470,6 +4624,7 @@ fn compute_data(
         Ok(None) => plan,
         Err(f) => return failed(f),
     };
+    ctx.st.axis_ends = analytics::ends(&mut ctx, v, &plan.items);
     let rules = format::Rules::of(v, Some(model));
     // those that read or format a visual calculation dress the rows once it is evaluated
     let calculated_rules = calcs
@@ -4568,6 +4723,9 @@ fn compute_data(
     } else {
         None
     };
+    if plan.values.is_empty() && is_matrix(v) {
+        ctx.st.level_values = general::level_values::LevelValues::of(matrix::kept_by_level(v));
+    }
     let mut result = match axis_codes::first(&mut ctx, v, &full, row_reader) {
         Some(g) => Ok(g),
         None => run(&mut ctx, &full, row_reader),
@@ -4782,6 +4940,14 @@ fn compute_data(
                     }
                 }
             }
+            // whether the rows of a visual of BIcraft's add up, as some of them add their rows
+            if grouped
+                && refused.is_none()
+                && !in_part
+                && let Some(o) = d.as_object_mut()
+            {
+                sums::mark(&mut ctx, v, &is_group, &total_filters, o);
+            }
             // "Show value as": percentages of the totals, in the rows, total and subtotals
             if v.fields.iter().any(|b| b.show_as.is_some()) {
                 let made = match &refused {
@@ -4836,7 +5002,7 @@ fn compute_data(
             ctx.st.every = every;
             d
         }
-        Err(f) => failed(f),
+        Err(f) => failed(said::everywhere(&mut ctx, v, &plan.items, f)),
     }
 }
 
@@ -5222,6 +5388,11 @@ impl Ctx<'_> {
         {
             return data.clone();
         }
+        // the rows the roles keep are places in this read of it
+        if let Some(read) = self.st.security.as_ref().and_then(|x| x.read_of(&lower)) {
+            self.st.literal.insert(lower, (key, Ok(Arc::clone(&read))));
+            return Ok(read);
+        }
         // an error under a cap below the storage engine's is not kept: it may be that cap's, and
         // the storage engine reads the table whole
         let keep_errors = self.limits.table_rows >= STORAGE_TABLE_ROWS;
@@ -5475,7 +5646,8 @@ impl Ctx<'_> {
         }
         self.s.tell_loading(&t.name);
         self.st.computing.insert(key.clone());
-        let model = self.calculated_model();
+        let own = self.st.own_measures.clone();
+        let model = own.as_deref().unwrap_or(self.calculated_model());
         let limits = PreviewLimits {
             rows_per_visual: MAX_COMPUTED_ROWS,
             top_rows: false,
@@ -5893,16 +6065,21 @@ impl Ctx<'_> {
                  its table has {n}"
             )));
         }
-        let rows: Vec<u32> = (0..n).filter_map(|r| u32::try_from(r).ok()).collect();
-        let model = self.calculated_model();
+        let own = self.st.own_measures.clone();
+        let model = own.as_deref().unwrap_or(self.calculated_model());
         let mut over = Ctx {
             s: self.s,
             st: &mut *self.st,
             model,
             limits: self.limits,
         };
+        let told = |e: String| Miss::Unavailable(format!("calculated column '{table}'[{column}]: {e}"));
+        if let Some(made) = general::rows_calc::calc_column(&mut over, table, expression, ty) {
+            return made.map_err(told);
+        }
+        let rows: Vec<u32> = (0..n).filter_map(|r| u32::try_from(r).ok()).collect();
         let values = general::rows_calc::calc_rows(&mut over, table, expression, &rows, COMPUTED_BUDGET)
-            .map_err(|e| Miss::Unavailable(format!("calculated column '{table}'[{column}]: {e}")))?;
+            .map_err(told)?;
         // stored as the engine stores a column: equal texts take the first spelling
         let values = general::rows_calc::as_declared(values, ty);
         ColData::from_kept(crate::datasrc::stored_values(self.model, false, &values))
@@ -6062,15 +6239,27 @@ impl Agg {
         )
     }
 
+    /// Whether it is the deviation or the variance of a sample.
+    fn of_a_sample(self) -> bool {
+        matches!(self, Agg::StdDev | Agg::Var)
+    }
+
+    /// Whether it is a standard deviation, the root of a variance.
+    fn is_root(self) -> bool {
+        matches!(self, Agg::StdDev | Agg::StdDevP)
+    }
+
     /// Whether it is a standard deviation or a variance.
     fn is_deviation(self) -> bool {
         matches!(self, Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP)
     }
 
-    /// The aggregation whose grouped scan gives this one: the same for all that read the rows of each
-    /// value.
+    /// The aggregation whose grouped scan gives this one: the same for the deviations, whose count, sum and sum of squares
+    /// are one state, and for all that read the rows of each value.
     fn state(self) -> Agg {
-        if self.reads_every_value() {
+        if self.is_deviation() {
+            Agg::VarP
+        } else if self.reads_every_value() {
             Agg::Median
         } else {
             self
@@ -7494,6 +7683,37 @@ pub(crate) fn cell_json(v: &CellValue) -> Value {
     }
 }
 
+/// The cells of which this thread made a row since this was last asked (tests).
+#[cfg(test)]
+pub(crate) fn rows_made() -> usize {
+    general::ROWS_MADE.with(std::cell::Cell::take)
+}
+
+/// What an evaluation says of a column of a [`Grid`] of which it made the first rows alone: another row has a value that
+/// is no text.
+const MIXED: &str = "mixed";
+
+/// The name under which a measure's column has those of its texts that write a date, where it holds other values too: a date's
+/// cell is written the same (G611).
+pub(crate) const DATED_TEXTS: &str = "texts_like_dates";
+
+/// The texts of `values` that write a date.
+fn dated_texts<'a>(values: impl Iterator<Item = &'a Out>) -> std::collections::BTreeSet<&'a str> {
+    let like = |s: &&str| {
+        let day = s.as_bytes().get(..10).unwrap_or_default();
+        let digit = |(i, b): (usize, &u8)| match i {
+            4 | 7 => *b == b'-',
+            _ => b.is_ascii_digit(),
+        };
+        day.len() == 10 && day.iter().enumerate().all(digit)
+    };
+    let texts = values.filter_map(|v| match v {
+        Out::Cell(CellValue::Text(s)) => Some(&**s),
+        _ => None,
+    });
+    texts.filter(like).collect()
+}
+
 /// Whether some of `values` are not blank, and those are all texts.
 fn texts_only<'a>(values: impl Iterator<Item = &'a Out>) -> bool {
     let mut any = false;
@@ -7939,7 +8159,7 @@ fn finish(acc: Acc, agg: Agg, view: Option<&ColView>, kind: Kind, whole: bool) -
             if xs.is_empty() {
                 return Out::Blank;
             }
-            let n = xs.len() as f64;
+
             match agg {
                 Agg::Percentile(nth) => {
                     xs.sort_by(|a, b| number_order(*a, *b));
@@ -7974,14 +8194,16 @@ fn finish(acc: Acc, agg: Agg, view: Option<&ColView>, kind: Kind, whole: bool) -
                     if xs.len() == 1 && currency && agg == Agg::StdDev {
                         return Out::Wrong(currency::Wrong::ByZero);
                     }
-                    let total = |xs: &mut dyn Iterator<Item = f64>| {
-                        let mut sum = bicraft_scan::RealSum::NEW;
-                        xs.for_each(|x| sum.add(x));
-                        sum.value()
+                    // (amounts in units, small enough for a double to hold them: `leaf_read`)
+                    let units = |x: f64| currency::from_f64(x).map_or(x, |n| n as f64);
+                    let var = match currency {
+                        true => {
+                            let units = xs.iter().map(|x| (units(*x), 1));
+                            bicraft_scan::variance_of(units, !population).map(currency::of_squares)
+                        }
+                        false => bicraft_scan::variance_of(xs.iter().map(|x| (*x, 1)), !population),
                     };
-                    let mean = total(&mut xs.iter().copied()) / n;
-                    let div = if population { n } else { n - 1.0 };
-                    let var = total(&mut xs.iter().map(|x| (x - mean) * (x - mean))) / div;
+                    let var = var.unwrap_or(0.0);
                     Out::Num(match agg {
                         // STDEV.S of Currency is Currency; VAR.S is a double
                         Agg::StdDev | Agg::StdDevP if currency => {
@@ -8269,7 +8491,7 @@ const GROUP_BLOCK: usize = limit(1 << 16, 1000);
 /// Most groups the row-by-row evaluator makes for one visual without a memory limit: what it
 /// keeps per group (the key, the values of each cell, the row shown) is what grows with the
 /// data, not the rows read, which are streamed a block at a time (fewer in tests, over the
-/// general evaluator's 20,000). Under a memory limit (`BICRAFT_MEMORY_LIMIT`, docs/beyond-ram.md)
+/// general evaluator's 20,000). Under a memory limit (`BICRAFT_MEMORY_LIMIT`, docs/dev/beyond-ram.md)
 /// the groups are counted against it instead ([`GROUP_BYTES`] each), as many as it admits.
 const MAX_FALLBACK_GROUPS: usize = limit(2_000_000, 50_000);
 /// How the error of a visual over [`MAX_FALLBACK_GROUPS`] ends.
@@ -9578,7 +9800,7 @@ fn agg_of_pbir(function: &str) -> Option<Agg> {
         "CountNonNull" => Agg::Count,
         "Median" => Agg::Median,
         // Desktop 2.158's implicit "Standard deviation" / "Variance" are the population forms
-        // (checked against a visual's values, docs/view-snapshot.md)
+        // (checked against a visual's values, docs/dev/view-snapshot.md)
         "StandardDeviation" => Agg::StdDevP,
         "Variance" => Agg::VarP,
         _ => return None,
@@ -9607,7 +9829,7 @@ fn is_gantt(v: &Visual) -> bool {
 /// Visual types whose default order is by the first value, descending: none. Without a
 /// `sortDefinition`, Desktop 2.158 queries bar, column, pie, funnel, waterfall charts and treemaps
 /// in category order (a treemap lays its tiles out by size but colours them in that order;
-/// render oracle, docs/render.md).
+/// render oracle, docs/dev/render.md).
 fn sorts_by_value(_visual_type: &str) -> bool {
     false
 }
@@ -9980,6 +10202,8 @@ fn grid(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
 /// blank where they have no value. The values have no say in what is listed (Desktop 2.161.851.0): a member without one is there
 /// when the condition holds for a blank (G355), the member that stands for rows without a match is not, whatever its value (G778).
 fn listed_with_values(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
+    // (rows made as columns would be those of the values, every combination of them, and stand for the ones listed: G986)
+    ctx.st.as_columns = columns::AsColumns::wanted(false);
     let Grid {
         is_group,
         groups,
@@ -10172,7 +10396,12 @@ fn first_rows(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail
         true => most,
         false => ctx.limits.offset.saturating_add(ctx.limits.rows_per_visual),
     };
-    let past = !whole && wanted > crate::visual_rows::written_rows();
+    let columns = v
+        .fields
+        .iter()
+        .all(|b| matches!(b.field, FieldRef::Column { .. }));
+    // (a window of a table of columns is found wherever it is)
+    let past = !whole && !columns && wanted > crate::visual_rows::written_rows();
     if ctx.limits.top_rows || !q.extra.is_empty() || past {
         return grid(ctx, v, q);
     }
@@ -10190,7 +10419,12 @@ fn first_rows(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail
     // `refused`: the whole was, for its size: its first rows are asked for by themselves, and listed only where that has no way
     let first = |ctx: &mut Ctx<'_>, wanted: usize, refused: Option<&Fail>| -> Result<Option<Grid>, Fail> {
         let mut charge = ctx.st.memory.pool().empty(bicraft_mem::Class::Query);
-        if charge.try_grow(wanted.saturating_mul(GROUP_BYTES)).is_err() {
+        // (the rows before a window of columns are not held)
+        let held = match columns {
+            true => wanted.min(ctx.limits.rows_per_visual),
+            false => wanted,
+        };
+        if charge.try_grow(held.saturating_mul(GROUP_BYTES)).is_err() {
             return Ok(None);
         }
         let limits = PreviewLimits {
@@ -10206,10 +10440,6 @@ fn first_rows(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail
             model: ctx.model,
             limits: &limits,
         };
-        let columns = v
-            .fields
-            .iter()
-            .all(|b| matches!(b.field, FieldRef::Column { .. }));
         // (refused for its number of groups already: the first ones are asked for at once)
         let mut made = match refused.filter(|_| general::by_blocks()) {
             Some(why) => general::first::first_rows(&mut c, v, q, why).transpose(),
@@ -10227,10 +10457,6 @@ fn first_rows(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail
             Err(_) => Ok(None),
         }
     };
-    let columns = v
-        .fields
-        .iter()
-        .all(|b| matches!(b.field, FieldRef::Column { .. }));
     if (columns || always)
         && let Some(g) = first(ctx, held, None)?
     {
@@ -10631,9 +10857,19 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>, codes: bool) -> Result
             }
         }
         let n = ev.ctx.limits.rows_per_visual;
-        if ev.ctx.limits.top_rows
-            && let Some((kept, total)) = ev.top_rows(base, &spec, n)?
-        {
+        let skip = ev.ctx.limits.offset;
+        let mut found = None;
+        if ev.ctx.limits.top_rows && skip > 0 {
+            let window = ev.window_rows(base, &spec, (skip, n.saturating_sub(skip)))?;
+            found = window.map(|(kept, before, all)| (kept, Total::Window { before, all }));
+            if found.is_none() && n > crate::visual_rows::written_rows() {
+                return unsupported(format!("more than {n} {ROW_CAP}"));
+            }
+        }
+        if ev.ctx.limits.top_rows && found.is_none() {
+            found = ev.top_rows(base, &spec, n)?;
+        }
+        if let Some((kept, total)) = found {
             let rows = kept
                 .into_iter()
                 .map(|vals| {
@@ -11130,12 +11366,18 @@ fn finish_data(
     let total = match grid.total {
         Total::All => Some(held),
         Total::Counted(n) => Some(n.max(held)),
+        Total::Window { all, .. } => Some(all),
         Total::Over(_) | Total::Stopped(_) => None,
     };
     // a window (`visual.rows`): the rows before it left out, once the whole result is sorted
-    let skip = skip.min(grid.rows.len());
-    grid.rows.drain(..skip);
-    let held = held.saturating_sub(skip);
+    let before = match grid.total {
+        Total::Window { before, .. } => before,
+        _ => 0,
+    };
+    let left = skip.saturating_sub(before).min(grid.rows.len());
+    grid.rows.drain(..left);
+    let held = held.saturating_sub(left);
+    let skip = before.saturating_add(left);
     let truncated = total.is_none_or(|t| t > skip.saturating_add(cap));
     // the analytics' estimates read every row, before those drawn are chosen
     let evaluated = bars
@@ -11152,7 +11394,7 @@ fn finish_data(
         analytics::add(
             &mut estimates,
             v,
-            ctx.model,
+            (ctx.model, &ctx.st.axis_ends),
             (&grid.columns, rows),
             whole,
             cap,
@@ -11167,13 +11409,23 @@ fn finish_data(
     // a measure's type is known by its values: `2024-01-31` written by `FORMAT` is a text, not a date
     for (i, col) in grid.columns.iter_mut().enumerate().take(shown) {
         let measure = col.get("kind").and_then(Value::as_str) == Some("measure");
+        let mixed = col.as_object_mut().is_some_and(|c| c.remove(MIXED).is_some());
         let texts = measure
+            && !mixed
             && match &made {
                 Some(c) => c.texts_only(i),
                 None => texts_only(grid.rows.iter().filter_map(|r| r.get(i))),
             };
         if texts {
             col["data_type"] = json!("string");
+        } else if measure {
+            let dated = match &made {
+                Some(c) => c.dated_texts(i),
+                None => dated_texts(grid.rows.iter().filter_map(|r| r.get(i))),
+            };
+            if !dated.is_empty() {
+                col[DATED_TEXTS] = json!(dated);
+            }
         }
     }
     let nth = |f: &FieldRef, k: usize| {
@@ -11397,6 +11649,9 @@ mod memory_budget_tests;
 #[cfg(test)]
 #[path = "memory_limit_tests.rs"]
 mod memory_limit_tests;
+#[cfg(test)]
+#[path = "memory_reals_tests.rs"]
+mod memory_reals_tests;
 #[cfg(test)]
 #[path = "memory_values_tests.rs"]
 mod memory_values_tests;

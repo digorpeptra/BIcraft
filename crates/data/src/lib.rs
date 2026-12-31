@@ -34,6 +34,7 @@ pub mod arrow;
 mod chunk;
 pub mod codepage;
 pub mod connect;
+mod crypt;
 pub mod csv;
 mod csvscan;
 pub mod dax;
@@ -46,12 +47,14 @@ pub mod pool;
 pub mod privacy;
 pub mod reach;
 pub mod remote_sql;
+pub mod replay;
 pub mod retry;
 pub mod sql_params;
 pub mod sql_text;
 pub mod stamp;
 pub mod store;
 mod textforms;
+pub mod told;
 mod value;
 pub mod wire;
 mod zone;
@@ -125,6 +128,9 @@ pub enum Error {
     Evaluation { reason: String, message: String },
 }
 
+/// How the error of a query over a file or a folder that is not there begins; its path follows.
+pub const NO_SUCH_FILE: &str = "Could not find '";
+
 /// Caps applied to hostile input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -153,6 +159,19 @@ pub struct Limits {
     /// it is refused ([`Error::LimitExceeded`]). The bytes are also reserved against the
     /// process-wide memory limit (`BICRAFT_MEMORY_LIMIT`, `bicraft-mem`) while loading.
     pub max_load_bytes: usize,
+    /// Bytes a step of a query that needs every row of its table (a sort, a pivot, a merge) holds in memory; past
+    /// them the rows wait in a temporary file (docs/formats/data-sources.md, *Rows set aside on the disk*).
+    pub held_bytes: usize,
+}
+
+/// [`Limits::held_bytes`]: a sixteenth of the process' memory limit, and a sixth of what it has over 3 GiB: a step
+/// makes up to four times what it holds, beside the rows given to the load, and the disk is slower.
+fn held_bytes(memory: Option<usize>) -> usize {
+    const SMALL: usize = 3 << 30;
+    memory.map_or(2 << 30, |m| {
+        let share = (m / 16).max(m.saturating_sub(SMALL) / 6);
+        share.clamp(16 << 20, SMALL)
+    })
 }
 
 /// [`Limits::max_bytes`] with memory to spare.
@@ -187,6 +206,7 @@ impl Default for Limits {
             max_millis: 120_000,
             max_file_bytes: 64 << 30,
             max_load_bytes: usize::try_from(16u64 << 30).unwrap_or(usize::MAX),
+            held_bytes: held_bytes(bicraft_mem::limit()),
         }
     }
 }
@@ -217,6 +237,62 @@ impl Limits {
             )));
         }
         Ok(())
+    }
+}
+
+/// Who is told how many rows a query has read of its sources ([`SourceOptions::rows_read`]): of all its files and
+/// tables together, so more than it gives when its steps keep some. Told from the threads that evaluate, at most every
+/// [`RowsRead::EVERY`].
+#[derive(Clone)]
+pub struct RowsRead(std::sync::Arc<Telling>);
+
+struct Telling {
+    rows: std::sync::atomic::AtomicU64,
+    last: std::sync::Mutex<std::time::Instant>,
+    told: Box<dyn Fn(u64) + Send + Sync>,
+}
+
+impl RowsRead {
+    pub const EVERY: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 0 } else { 250 });
+
+    pub fn new(told: impl Fn(u64) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(Telling {
+            rows: std::sync::atomic::AtomicU64::new(0),
+            last: std::sync::Mutex::new(std::time::Instant::now()),
+            told: Box::new(told),
+        }))
+    }
+
+    /// `rows` more were read.
+    pub fn add(&self, rows: usize) {
+        let rows = rows as u64;
+        let before = self.0.rows.fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+        // (a thread that finds another telling goes on)
+        let Ok(mut last) = self.0.last.try_lock() else {
+            return;
+        };
+        if last.elapsed() >= Self::EVERY {
+            *last = std::time::Instant::now();
+            (self.0.told)(before.saturating_add(rows));
+        }
+    }
+
+    /// The rows read are void: the query starts again.
+    pub fn restart(&self) {
+        self.0.rows.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl std::fmt::Debug for RowsRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowsRead")
+    }
+}
+
+/// (Two are the same when they tell the same.)
+impl PartialEq for RowsRead {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -265,6 +341,11 @@ pub struct SourceOptions {
     /// one value where M does not. Off (the default) for every query but DirectQuery
     /// evaluation's.
     pub stored_text: bool,
+    /// The caller filters the rows again, and a source may send it more than its text conditions keep:
+    /// `List.Contains({…}, Text.TrimEnd([c], " "), Comparer.OrdinalIgnoreCase)` then folds, every text
+    /// beyond ASCII coming with it ([`connect::Pred::AnyCase`]). Off (the default) but for the rows a role keeps
+    /// over DirectQuery.
+    pub wider_text: bool,
     /// The data privacy firewall ([`privacy`]): off by default (levels ignored).
     pub privacy: privacy::Privacy,
     /// Where the evaluation records the local files and folders it read and whether it read
@@ -276,6 +357,9 @@ pub struct SourceOptions {
     /// What stops the evaluation where it checks its time budget ([`m::Cancel`]): it then fails
     /// with [`m::CANCELLED`]. `None` (the default): it runs to its end or its time budget.
     pub cancel: Option<m::Cancel>,
+    /// Told how many rows were read of the query's sources so far, as they are ([`RowsRead`]); `None` (the default):
+    /// nobody is.
+    pub rows_read: Option<RowsRead>,
     /// Where the evaluation records the requests it sends to its sources
     /// ([`m::folding::RequestLog`]); `None` (the default): they are not kept.
     pub requests: Option<m::folding::RequestLog>,
@@ -286,6 +370,10 @@ pub struct SourceOptions {
     /// The columns may never be read: a chunked load gives them in as few bytes as their values need
     /// ([`Values::Kept`]) where the thread that read them can. Off (the default) for what reads every column.
     pub later: bool,
+    /// The caller shows the values: the table says which moments had an offset, and which were times
+    /// of the day in a column of no type ([`TableData::moment`]). Off (the default): a load drops both, as
+    /// Desktop does.
+    pub moments: bool,
 }
 
 /// One typed column.
@@ -320,6 +408,21 @@ pub struct TableData {
     /// The error values each column of an M load held, loaded as blanks; empty: none. Not part
     /// of equality either.
     errors: Vec<usize>,
+    /// What [`TableData::moment`] says, when asked. Not part of equality either.
+    moments: Option<Box<Moments>>,
+}
+
+/// What [`TableData::moment`] says, by column then row; an empty column: nothing.
+#[derive(Debug, Clone)]
+struct Moments(Vec<Vec<Option<Moment>>>);
+
+/// What a moment was in the query, when its number in the table does not say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    /// A `datetimezone`, this many minutes from UTC.
+    Offset(i32),
+    /// A `time`.
+    Time,
 }
 
 /// Adds the error values `more` of each column to those counted.
@@ -405,6 +508,7 @@ impl TableData {
             date_kinds: Vec::new(),
             left_out: Vec::new(),
             errors: Vec::new(),
+            moments: None,
         })
     }
 
@@ -413,8 +517,31 @@ impl TableData {
         self.date_kinds.get(i).copied().flatten()
     }
 
+    /// What the moment at `row` of column `i` was in the query: its offset, when the load was
+    /// asked for it ([`SourceOptions::moments`]), or a time of the day.
+    pub fn moment(&self, i: usize, row: usize) -> Option<Moment> {
+        let said = self.moments.as_ref().and_then(|m| m.0.get(i));
+        match said.and_then(|c| c.get(row)) {
+            Some(Some(m)) => Some(*m),
+            _ => (self.date_kind(i) == Some(DateKind::Time)).then_some(Moment::Time),
+        }
+    }
+
+    pub(crate) fn set_moments(&mut self, moments: Vec<Vec<Option<Moment>>>) {
+        self.moments = Some(Box::new(Moments(moments)));
+    }
+
     pub(crate) fn set_date_kinds(&mut self, kinds: Vec<Option<DateKind>>) {
         self.date_kinds = kinds;
+    }
+
+    /// Gives these columns, which have no row, other types.
+    pub(crate) fn retype(&mut self, types: &[(usize, DataType)]) {
+        for (i, t) in types {
+            if let Some(c) = self.columns.get_mut(*i).filter(|c| c.values.is_empty()) {
+                c.data_type = *t;
+            }
+        }
     }
 
     /// The columns of the query an M load left out without reading them: a connector's

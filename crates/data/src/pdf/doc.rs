@@ -1,7 +1,7 @@
 //! A PDF file's structure (ISO 32000-1 §7.5): the cross-reference tables and streams with their
 //! `/Prev` chain, object streams, the trailer, indirect objects resolved on demand and streams
 //! decoded. A file whose cross-reference does not read is rebuilt by scanning for `n g obj`
-//! headers. Encrypted files are refused.
+//! headers. Files encrypted with an empty password are decrypted as they are read ([`Crypt`]).
 //!
 //! Role: parse pdf
 
@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
+use super::crypt::Crypt;
 use super::filter;
 use super::object::{Dict, Lexer, Obj, Tok, get, next_object};
 use super::{Caps, PdfError, R, bad};
@@ -39,6 +40,9 @@ pub(crate) struct Doc<'a> {
     work: u64,
     decoded: usize,
     depth: usize,
+    crypt: Option<Crypt>,
+    /// The numbers of the streams met in an encrypted file, by where their data starts.
+    numbers: HashMap<usize, (u32, u16)>,
 }
 
 impl<'a> Doc<'a> {
@@ -56,8 +60,11 @@ impl<'a> Doc<'a> {
             work: 0,
             decoded: 0,
             depth: 0,
+            crypt: None,
+            numbers: HashMap::new(),
         };
         let read = doc.read_xref();
+        doc.decrypted()?;
         let root = get(&doc.trailer, b"Root").cloned();
         // offsets that do not lead to the catalog (an edited file) are rebuilt too
         let has_root = match (&read, root) {
@@ -73,12 +80,31 @@ impl<'a> Doc<'a> {
             doc.objstm.clear();
             doc.scan()?;
         }
-        if get(&doc.trailer, b"Encrypt").is_some_and(|e| *e != Obj::Null) {
-            return Err(PdfError::Unsupported(
-                "encrypted PDF files are not supported (even with an empty password)".into(),
-            ));
-        }
         Ok(doc)
+    }
+
+    /// Reads how the file is encrypted, when its trailer says that it is.
+    fn decrypted(&mut self) -> R<()> {
+        self.crypt = None;
+        self.numbers.clear();
+        let Some(mut d) = self.dict(get(&self.trailer.clone(), b"Encrypt"))? else {
+            return Ok(());
+        };
+        for (_, v) in &mut d {
+            *v = self.resolve(v)?;
+        }
+        let id = match get(&self.trailer, b"ID").cloned() {
+            Some(o) => match self.resolve(&o)? {
+                Obj::Array(a) => match a.first().map(|o| self.resolve(o)).transpose()? {
+                    Some(Obj::Str(s)) => s,
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        self.crypt = Some(Crypt::open(&d, &id)?);
+        Ok(())
     }
 
     /// Counts work against the cap, and looks at the clock now and then.
@@ -282,6 +308,19 @@ impl<'a> Doc<'a> {
         }
         let mut nums: Vec<u32> = self.xref.keys().copied().collect();
         nums.sort_unstable();
+        // a file without a trailer says that it is encrypted in a cross-reference stream
+        if get(&self.trailer, b"Root").is_none() {
+            for num in &nums {
+                self.tick(1)?;
+                if let Ok(Obj::Stream(d, _, _)) = self.get(*num)
+                    && get(&d, b"Type").and_then(Obj::name) == Some(b"XRef")
+                    && get(&d, b"Encrypt").is_some()
+                {
+                    self.trailer = d;
+                }
+            }
+        }
+        self.decrypted()?;
         let mut catalog = None;
         for num in nums {
             self.tick(1)?;
@@ -371,11 +410,15 @@ impl<'a> Doc<'a> {
     /// The indirect object `n g obj … endobj` at `off`.
     fn parse_at(&mut self, off: usize) -> R<Obj> {
         let mut lex = Lexer::new(self.data, off);
-        match (lex.token()?, lex.token()?, lex.token()?) {
-            (Some(Tok::Int(_)), Some(Tok::Int(_)), Some(Tok::Word(b"obj"))) => {}
+        let (num, gen_) = match (lex.token()?, lex.token()?, lex.token()?) {
+            (Some(Tok::Int(n)), Some(Tok::Int(g)), Some(Tok::Word(b"obj"))) => (n, g),
             _ => return bad(format!("no object at offset {off}")),
+        };
+        let number = (u32::try_from(num).unwrap_or(0), u16::try_from(gen_).unwrap_or(0));
+        let mut obj = next_object(&mut lex, true)?;
+        if let Some(c) = &self.crypt {
+            c.object(&mut obj, number);
         }
-        let obj = next_object(&mut lex, true)?;
         let Obj::Dict(dict) = obj else {
             return Ok(obj);
         };
@@ -420,7 +463,12 @@ impl<'a> Doc<'a> {
                 })
             });
         match end {
-            Some(end) if end >= start => Ok(Obj::Stream(dict, start, end)),
+            Some(end) if end >= start => {
+                if self.crypt.is_some() {
+                    self.numbers.insert(start, number);
+                }
+                Ok(Obj::Stream(dict, start, end))
+            }
             _ => bad(format!("a stream without its end at offset {off}")),
         }
     }
@@ -473,7 +521,19 @@ impl<'a> Doc<'a> {
                 _ => Vec::new(),
             };
         let max = self.caps.max_stream_bytes;
-        let out = filter::decode(raw.to_vec(), &names, &params, max)?;
+        // a cross-reference stream is never encrypted, nor one that names a filter of its own for it
+        let filter = params
+            .first()
+            .and_then(Option::as_ref)
+            .and_then(|p| get(p, b"Name"));
+        let plain = filter.is_none_or(|n| n.name() == Some(b"Identity"));
+        let own = (plain && names.first().is_some_and(|n| n == b"Crypt"))
+            || get(&dict, b"Type").and_then(Obj::name) == Some(b"XRef");
+        let raw = match (&self.crypt, self.numbers.get(&start)) {
+            (Some(c), Some(number)) if !own => c.stream(raw, *number)?,
+            _ => raw.to_vec(),
+        };
+        let out = filter::decode(raw, &names, &params, max)?;
         self.decoded = self.decoded.saturating_add(out.len());
         if self.decoded > self.caps.max_total_bytes {
             return Err(PdfError::Limit(format!(

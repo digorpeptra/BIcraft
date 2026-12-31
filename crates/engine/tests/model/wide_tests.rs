@@ -108,6 +108,20 @@ fn an_edited_pbix_is_saved_reading_names_in_proportion_to_the_model() {
     });
 }
 
+/// Under a memory budget the file's data is opened with it, and what the first page reads is looked for then: its measures
+/// name their columns without going through the model for each.
+#[test]
+fn a_pbix_opened_under_a_budget_reads_names_in_proportion_to_the_model() {
+    follows("open under a budget", |s| {
+        let dir = TempDir::new("wide-budget");
+        let path = dir.path().join("wide.pbix");
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        let mut back = Session::new();
+        back.execute("dax.memory", &json!({"budget": "256M"})).unwrap();
+        back.execute("file.open", &json!({"path": path})).unwrap();
+    });
+}
+
 /// The check of the labels' contrast draws the charts that show labels: a report without one is
 /// checked without loading a table.
 #[test]
