@@ -282,7 +282,12 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, u64, u64)>
     if depth > MAX_DEPTH || out.len() >= MAX_WALK {
         return Ok(());
     }
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // gone since its folder was listed: its files are not among those there now
+        Err(e) if depth > 0 && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
     for e in entries.flatten() {
         if out.len() >= MAX_WALK {
             break;
@@ -293,6 +298,10 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, u64, u64)>
         }
         let p = e.path();
         if ft.is_dir() {
+            // (a page's folder)
+            if depth == 2 {
+                bicraft_env::pause::here("a folder is listed, to be compared");
+            }
             walk(root, &p, depth.saturating_add(1), out)?;
         } else if ft.is_file()
             && let Ok(m) = e.metadata()

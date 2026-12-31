@@ -45,6 +45,16 @@ impl By {
         }
     }
 
+    /// A value for each number, by its code, where they are those of one part of the column `d`: a blank has its own.
+    pub(super) fn part_of(&self, d: &ColData) -> Option<&[u32]> {
+        match self {
+            By::Part(cuts, which) if Arc::ptr_eq(cuts, &d.derived.get().cuts) => {
+                cuts.held(*which).map(CutPart::of)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         match self {
             By::Column(d) => d.values.len(),
@@ -161,6 +171,17 @@ fn told_by(shapes: &[Shape<'_>], marked: &[bool], of: &BTreeSet<usize>) -> bool 
         }
     }
     true
+}
+
+/// Whether `one` reads of its column only which of its values are blank: it is the same for all the others.
+pub(super) fn reads_blanks_alone(u: &Under<'_>, one: &One<'_>) -> bool {
+    let (Read::Own(c), Some(x)) = (one.of, one.x) else {
+        return false;
+    };
+    let mut reading = Reading::default();
+    let whole = !reads(u, c, x, one.layer, &Vec::new(), &mut reading, MAX_DEPTH);
+    let more = reading.day || reading.second || reading.sized || reading.mark.is_some();
+    !whole && !more && reading.pieces.is_empty() && reading.lengths.is_empty()
 }
 
 impl Run<'_, '_, '_> {

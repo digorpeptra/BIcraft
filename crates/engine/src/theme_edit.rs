@@ -690,9 +690,14 @@ fn seed(r: &Report) -> Map<String, Value> {
     m
 }
 
+/// Whether the report has a custom theme.
+pub(crate) fn has_custom(r: &Report) -> bool {
+    custom(r).is_some()
+}
+
 /// Runs an edit on the custom theme (started from [`seed`] when the report has none) and
 /// installs the result.
-fn edit(
+pub(crate) fn edit(
     s: &mut Session,
     force: bool,
     f: impl FnOnce(&mut Map<String, Value>, &mut Vec<String>) -> Result<(), String>,

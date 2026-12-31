@@ -88,6 +88,8 @@ pub(crate) struct Facts {
     known: Mutex<Vec<(Agg, V)>>,
     /// Those made behind are, or cannot be.
     filled: AtomicBool,
+    /// Whether a row has the blank code, once it was seen that rows have all the others.
+    pub(crate) listed: std::sync::OnceLock<bool>,
 }
 
 impl Facts {

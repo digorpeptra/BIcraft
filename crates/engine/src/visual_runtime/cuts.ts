@@ -6,6 +6,7 @@
 
 import { cultureOf, word } from "./strings";
 import { Look, Prim, clipTo, estW, pushCard, r2, textW } from "./style";
+import { Notice, noticeBand } from "./zones";
 
 /** Most rows a visual reads: the most Power BI gives it in one data view. */
 export const MAX_ROWS = 30000;
@@ -29,7 +30,12 @@ const NO_ROOM = "Not enough room to draw.";
 export interface Cut {
     key: string;
     counts: number[];
+    /** The first of the things left out by their names, written after their number. */
+    names?: string[];
 }
+
+/** Most of the things left out named on the line. */
+const NAMED = 3;
 
 /** A whole number with the culture's marks. */
 function whole(n: number, lang: string): string {
@@ -64,6 +70,13 @@ function linesOf(s: string, size: number, room: number): string[] | null {
 export function cut(cuts: Cut[], key: string, n: number): void {
     if (n > 0) {
         cuts.push({ key, counts: key.indexOf("{0}") < 0 ? [] : [n] });
+    }
+}
+
+/** The things named are left out, in the words of phrase `key` (its `{0}` their number). */
+export function namedCut(cuts: Cut[], key: string, names: string[]): void {
+    if (names.length > 0) {
+        cuts.push({ key, counts: [names.length], names: names.slice(0, NAMED + 1).map((s) => clipTo(s, 40)) });
     }
 }
 
@@ -132,20 +145,24 @@ export function unreadOf(dataView: any): any {
     return dataView && dataView.metadata && dataView.metadata.segment ? { all: null } : undefined;
 }
 
-/** The height left to the drawing in a visual `h` high. */
-export function roomOver(cuts: Cut[], h: number): number {
-    return h >= LEAST && cuts.length > 0 && whyEmpty(cuts) === null ? h - ROW : h;
+/** The height left to the drawing in a visual `h` high; `zone` its notice's, when it has one (./zones). */
+export function roomOver(cuts: Cut[], h: number, zone?: Notice | null): number {
+    const high = zone ? zone.area[3] : h;
+    return high >= LEAST && cuts.length > 0 && whyEmpty(cuts) === null ? h - (zone ? zone.row : ROW) : h;
 }
 
 /** Says what is left out under the drawing `prims`, laid out `roomOver` high in a `w`×`h` visual, whose card it lengthens. */
-export function sayCuts(cuts: Cut[], prims: Prim[], k: Look, lang: string, w: number, h: number): void {
-    if (prims.length > 0 && prims[0].role === "card" && prims[0].w === r2(w - 2) && prims[0].h === r2(h - ROW - 2)) {
+export function sayCuts(cuts: Cut[], prims: Prim[], k: Look, lang: string, w: number, h: number, zone?: Notice | null): void {
+    if (!zone && prims.length > 0 && prims[0].role === "card" && prims[0].w === r2(w - 2) && prims[0].h === r2(h - ROW - 2)) {
         prims[0].h += ROW;
     }
     const counts = (c: Cut) => c.counts.map((n) => whole(n, lang)).join(" / ");
-    const room = w - 2 * PAD;
-    let s = cuts.map((c) => word(lang, c.key, counts(c))).join(" · ");
-    if (estW(s, k.tick) > room) {
+    const room = zone ? zone.area[2] - 2 * zone.margin : w - 2 * PAD;
+    const names = (c: Cut) => (c.names ? ` (${c.names.slice(0, NAMED).join(", ")}${c.names.length > NAMED ? ", …" : ""})` : "");
+    const bare = cuts.map((c) => word(lang, c.key, counts(c))).join(" · ");
+    let s = cuts.map((c) => word(lang, c.key, counts(c)) + names(c)).join(" · ");
+    // (names are cut before a number is)
+    if (estW(s, k.tick) > room && !(cuts.some((c) => !!c.names) && estW(bare, k.tick) <= room)) {
         // too narrow for the words, which would lose the numbers (what an option lacks has none)
         s = cuts.map((c) => (c.counts.length === 0 ? word(lang, c.key) : (c.key === FIRST_ROWS ? "" : "+") + counts(c))).join(" · ");
     }
@@ -153,9 +170,12 @@ export function sayCuts(cuts: Cut[], prims: Prim[], k: Look, lang: string, w: nu
         const n = Math.max(Math.floor(room / (k.tick * 0.55)), 0);
         s = n < 2 ? "" : clipTo(s, n);
     }
-    if (s !== "") {
-        prims.push(textW(PAD, h - PAD - 1, s, k.tick, k.text, "start", 0, 400));
+    if (s === "") {
+        return;
     }
+    const b = zone ? noticeBand(zone) : null;
+    const x = zone && b ? b[0] + zone.margin + Math.max(room - estW(s, k.tick), 0) * zone.align : PAD;
+    prims.push(textW(x, b ? b[1] + b[3] / 2 : h - PAD - 1, s, k.tick, k.text, "start", 0, 400));
 }
 
 /**
@@ -163,9 +183,9 @@ export function sayCuts(cuts: Cut[], prims: Prim[], k: Look, lang: string, w: nu
  * line lower when it leaves something out (`cuts` what one leaves out, `prims` its
  * primitives). The line is drawn by `sayCuts` once the drawing is in place.
  */
-export function laidOver<T>(lay: (h: number) => T, h: number, cuts: (out: T) => Cut[], prims: (out: T) => Prim[]): { out: T; cuts: Cut[] } {
+export function laidOver<T>(lay: (h: number) => T, h: number, cuts: (out: T) => Cut[], prims: (out: T) => Prim[], zone?: Notice | null): { out: T; cuts: Cut[] } {
     const whole = lay(h);
-    const room = roomOver(cuts(whole), h);
+    const room = roomOver(cuts(whole), h, zone);
     if (room === h) {
         return { out: whole, cuts: [] };
     }

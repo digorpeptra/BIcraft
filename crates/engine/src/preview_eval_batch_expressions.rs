@@ -231,7 +231,11 @@ impl Run<'_, '_, '_> {
             depth: 0,
             mdepth: 0,
         };
-        let key = match count <= MOST_KEPT {
+        #[cfg(not(test))]
+        let one_type = true;
+        #[cfg(test)]
+        let one_type = !super::super::OWN_TYPES.with(std::cell::Cell::get);
+        let key = match count <= MOST_KEPT && one_type {
             true => self.eng.table_cache_key(cells, &[Some(e.clone())], &scope)?,
             false => None,
         };
@@ -245,7 +249,11 @@ impl Run<'_, '_, '_> {
             let first = rows.iter().map(|r| r.first().cloned().unwrap_or(V::Blank));
             return Ok(Some(first.collect()));
         }
-        let made = make(self, &scope)?;
+        // (what the plan asks has the type of its expression, whichever result it takes)
+        let around = std::mem::replace(&mut self.eng.one_type, one_type);
+        let made = make(self, &scope);
+        self.eng.one_type = around;
+        let made = made?;
         if let (Some(key), Some(made)) = (key, &made) {
             let rows = made.iter().map(|v| vec![v.clone()]).collect();
             self.eng.keep_table(key, &Tab::tuples(Vec::new(), rows))?;

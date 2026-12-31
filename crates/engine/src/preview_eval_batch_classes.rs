@@ -49,7 +49,7 @@ const PLACES: usize = 1 << 10;
 pub(in super::super) struct Classes {
     /// Those of a task's values, and what each is among all.
     parts: Vec<(Vec<u16>, Vec<u32>)>,
-    /// Values of a task.
+    /// Values of a task, a power of two ([`task_of`]).
     task: usize,
     pub(in super::super) card: usize,
     /// What the numbers stand for, from 0 on.
@@ -57,14 +57,16 @@ pub(in super::super) struct Classes {
 }
 
 impl Classes {
+    /// What the numbers stand for.
+    pub(in super::super) fn values(&self) -> &Column {
+        &self.values
+    }
+
     pub(in super::super) fn get(&self, code: usize) -> u32 {
-        let Some((own, all)) = self.parts.get(code.checked_div(self.task).unwrap_or(0)) else {
+        let Some((own, all)) = self.parts.get(code.wrapping_shr(self.task.trailing_zeros())) else {
             return 0;
         };
-        let k = own
-            .get(code.checked_rem(self.task).unwrap_or(0))
-            .copied()
-            .unwrap_or(0);
+        let k = own.get(code & self.task.wrapping_sub(1)).copied().unwrap_or(0);
         all.get(usize::from(k)).copied().unwrap_or(0)
     }
 
@@ -93,6 +95,11 @@ impl Classes {
         }
         codes.iter_mut().for_each(|c| *c = self.get(*c as usize));
     }
+}
+
+/// How many of `n` values a task numbers: a place among them is a shift and a mask, not two divisions for each row.
+fn task_of(n: usize) -> usize {
+    (n / WAVE).clamp(LEAST.get(), TASK).next_power_of_two()
 }
 
 /// What the values of a task are, blanks apart.
@@ -790,7 +797,7 @@ impl Run<'_, '_, '_> {
         match self.in_rows(x, f, marked)? {
             // (half as many values as rows in the first task: they are too many, and the last one would say so)
             Some(whole) => {
-                let most = (n / WAVE).clamp(LEAST.get(), TASK) / 2;
+                let most = task_of(n) / 2;
                 self.classes_whole(whole, (n, most), STARTS.len().saturating_sub(1))
             }
             None => Ok(None),
@@ -830,6 +837,9 @@ impl Run<'_, '_, '_> {
     ) -> Out<Option<Classes>> {
         if operations(x, MAX_DEPTH) == 0 || !self.fits(x, &mut Vec::new(), MAX_DEPTH) {
             return Ok(None);
+        }
+        if let Some(told) = self.bands(x, f, (data, one))? {
+            return Ok(Some(told));
         }
         // (first by what the column is read through, then by the whole when that has many values itself)
         for inner in [true, false] {
@@ -956,7 +966,7 @@ impl Run<'_, '_, '_> {
         (n, most): (usize, usize),
         first: usize,
     ) -> Out<Option<Classes>> {
-        let task = (n / WAVE).clamp(LEAST.get(), TASK);
+        let task = task_of(n);
         let beginnings = std::sync::atomic::AtomicBool::new(true);
         let level = AtomicU8::new(u8::try_from(first).unwrap_or(0));
         let one = |t: usize| -> Option<Own> {
@@ -1028,6 +1038,9 @@ fn numbers_as_doubles(d: &ColData) -> Option<bool> {
     let one_type = !matches!(d.values.held(), Held::Cells) || d.values.doubles(0, &mut [0.0]).is_some();
     (one_type || d.values.cells().all(|v| date(&v))).then_some(true)
 }
+
+#[path = "preview_eval_batch_bands.rs"]
+pub(in super::super) mod bands;
 
 #[cfg(test)]
 #[path = "preview_eval_batch_classes_tests.rs"]

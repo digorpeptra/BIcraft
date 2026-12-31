@@ -754,6 +754,8 @@ pub struct Editor {
     /// The generation of the step edit that changes no evaluation (a step renamed): its answer
     /// carries the previews and folding indicators over to the new names.
     pub carry: Option<u64>,
+    /// The rows of the formula being typed ([`crate::pq_live`]).
+    pub live: crate::pq_live::Live,
 }
 
 /// A query's Properties: its name, description, Enable load and Include in report refresh, sent
@@ -869,6 +871,10 @@ pub enum Step {
     StepDiff(u64, usize, String),
     /// The formatted text for the Advanced editor (`true`) or the formula bar.
     Format(u64, bool),
+    /// The query with the formula being typed ([`crate::pq_live`]), question `n`.
+    LiveText(u64),
+    /// The rows of the formula being typed, question `n`.
+    LiveRows(u64),
     /// Expand's nested columns of (query, column).
     ExpandNames(u64, usize, String),
     /// Column from examples' formula for query `n` and what was typed.
@@ -1021,6 +1027,7 @@ pub fn open(app: &mut App, new: Vec<(String, String)>, data_root: Option<String>
         queued: false,
         refresh_kept: false,
         carry: None,
+        live: crate::pq_live::Live::default(),
     });
     app.run(
         Call {
@@ -1630,6 +1637,8 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         {
             e.diffed = Some(r.map_err(|err| clip(&err, 600)));
         }
+        Step::LiveText(n) => crate::pq_live::text_answer(app, n, r),
+        Step::LiveRows(n) => crate::pq_live::rows_answer(app, n, r),
         Step::Format(g, advanced) if g == e.generation => {
             e.busy = false;
             match r {
@@ -3052,7 +3061,7 @@ fn carry_previews(e: &mut Editor, before: &[Vec<u64>]) {
 }
 
 /// Shows a `query.preview` answer of the step shown.
-fn show_preview(e: &mut Editor, r: Result<Value, String>, l: Lang) {
+pub(crate) fn show_preview(e: &mut Editor, r: Result<Value, String>, l: Lang) {
     e.said = None;
     e.date_kinds = r.as_ref().map(date_kinds).unwrap_or_default();
     let (preview, context, counts) = explained_preview(r, l);
@@ -3077,7 +3086,7 @@ pub fn allow_folder(app: &mut App, folder: String) {
 
 /// Shows the preview of the step shown: the one already read when its key is kept, else read,
 /// once the preview being read answers ([`Editor::queued`]).
-fn read_preview(app: &mut App) {
+pub(crate) fn read_preview(app: &mut App) {
     let l = app.lang;
     let Some(e) = app.cmd.pq.as_mut() else { return };
     let (Some(qi), Some(name)) = (e.selected, e.step.clone()) else {
@@ -3125,6 +3134,15 @@ fn read_preview(app: &mut App) {
         e.reading = sent;
         e.reading_call = sent.then_some((tag, qi, name));
     }
+}
+
+/// The preview of query `qi` at `step` with the formula being typed: the query's text is that of
+/// `answer` (`query.edit_step`), the rest as for the step's own preview.
+pub(crate) fn live_params(e: &Editor, qi: usize, step: &str, answer: &Value) -> Option<Value> {
+    let q = e.queries.get(qi)?;
+    let asked = json!({"expression": s(answer, "expression"), "step": step, "limit": PREVIEW_ROWS,
+        "scalar": true, "explain": true});
+    Some(with_drafts(e, qi, eval_params(e, q, asked)))
 }
 
 /// Home › Refresh preview: the previews kept are forgotten and the step shown read again from
@@ -3202,6 +3220,7 @@ pub fn select_step(app: &mut App, name: &str) {
         .unwrap_or_default();
     e.step = Some(name.to_string());
     e.formula = formula;
+    e.live.shown = false;
     e.preview = None;
     e.error_context = None;
     e.error_counts.clear();
@@ -3856,6 +3875,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
             if e.advanced.is_none() && e.look.formula_bar {
                 formula_bar(ui, &mut e, l, &t, &mut acts);
+                crate::pq_live::line(ui, &e, l, &t);
             }
             // the questions, forms and messages scroll rather than push the panes out of the window
             let keep = if e.advanced.is_some() { 220.0 } else { PANES_MIN };
@@ -4153,6 +4173,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     export_results(app, export);
     poll_paste(app);
+    crate::pq_live::tick(app, ctx);
     if app.cmd.pq.as_ref().is_some_and(|e| e.paste_read.is_some()) {
         // the browser's clipboard answers later
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -4705,6 +4726,8 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
         .collect();
     let changed = e.has_changes();
     let ready = ready && e.advanced.is_none();
+    // the columns of a formula not applied yet are not the step's
+    let ready = ready && !e.live.shown;
     let col_ok = ready && cols > 0;
     let not = not_ready(e, l);
     let pick1 = if ready {
@@ -6029,6 +6052,16 @@ pub(crate) fn busy_text(l: Lang) -> &'static str {
     l.t("The window is busy", "La fenêtre est occupée")
 }
 
+/// Why the commands on the preview's columns are greyed: the window's work, or rows of a formula
+/// that is not applied yet.
+fn columns_wait(e: &Editor, l: Lang) -> &'static str {
+    if e.live.shown && !e.busy {
+        crate::pq_live::not_applied(l)
+    } else {
+        busy_text(l)
+    }
+}
+
 fn empty_text(l: Lang) -> &'static str {
     l.t("Nothing is written.", "Rien n'est écrit.")
 }
@@ -6037,6 +6070,8 @@ fn empty_text(l: Lang) -> &'static str {
 pub(crate) fn not_ready(e: &Editor, l: Lang) -> &'static str {
     if e.busy {
         busy_text(l)
+    } else if e.live.shown {
+        crate::pq_live::not_applied(l)
     } else {
         l.t("Select a query first.", "Sélectionnez d'abord une requête.")
     }
@@ -7503,10 +7538,10 @@ fn menu_item(ui: &mut Ui, label: &str, ok: bool, why: &str) -> bool {
 /// columns, in click order), each adding the step its ribbon button adds. The commands that read
 /// one column are disabled when several are picked.
 fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec<Act>) {
-    let ready = !e.busy && e.step.is_some() && e.advanced.is_none() && !cols.is_empty();
+    let ready = !e.busy && !e.live.shown && e.step.is_some() && e.advanced.is_none() && !cols.is_empty();
     let one = ready && cols.len() == 1;
     let first = cols.first().cloned().unwrap_or_default();
-    let busy = busy_text(l);
+    let busy = columns_wait(e, l);
     let why_one = if ready {
         l.t(
             "Works on one column: pick only one.",
@@ -7708,8 +7743,8 @@ pub(crate) fn value_text(v: &Value) -> String {
 /// column's filter menu (the step the filter form adds once that value is typed; a date or
 /// date/time as the value list writes it), or open Replace values with it.
 fn cell_menu(ui: &mut Ui, e: &Editor, (column, ty): (&str, &str), v: &Value, l: Lang, acts: &mut Vec<Act>) {
-    let ready = !e.busy && e.step.is_some() && e.advanced.is_none();
-    let busy = busy_text(l);
+    let ready = !e.busy && !e.live.shown && e.step.is_some() && e.advanced.is_none();
+    let busy = columns_wait(e, l);
     let text = value_text(v);
     if ui.button(l.t("Copy", "Copier")).clicked() {
         ui.ctx().copy_text(text.clone());
@@ -7789,7 +7824,9 @@ fn cell_menu(ui: &mut Ui, e: &Editor, (column, ty): (&str, &str), v: &Value, l: 
 }
 
 fn preview_ui(ui: &mut Ui, e: &mut Editor, can_allow: bool, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
-    let busy = e.busy;
+    // the columns of a formula not applied yet are not the step's: no command on them
+    let busy = e.busy || e.live.shown;
+    let why = columns_wait(e, l);
     let filtering = e.filter.as_ref().map(|f| f.column.clone());
     let Some(name) = e.step.clone() else {
         if e.busy {
@@ -7927,7 +7964,7 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, can_allow: bool, l: Lang, t: &Tokens,
                                                         &label,
                                                     )
                                                 });
-                                            r.response.why(!busy, busy_text(l));
+                                            r.response.why(!busy, why);
                                             let r = ui
                                                 .selectable_label(
                                                     on,
@@ -7960,7 +7997,7 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, can_allow: bool, l: Lang, t: &Tokens,
                                             let open = filtering.as_deref() == Some(n.as_str());
                                             let r =
                                                 widgets::small_button(ui, Icon::ChevronDown, "", !busy, open)
-                                                    .why(!busy, busy_text(l))
+                                                    .why(!busy, why)
                                                     .on_hover_text(&label);
                                             r.widget_info(|| {
                                                 egui::WidgetInfo::labeled(egui::Role::Button, !busy, &label)

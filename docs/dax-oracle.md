@@ -620,7 +620,8 @@ worked out a second time by DuckDB 2.0.1 from the same raw files, cleaning inclu
 - `crates/engine/tests/businesses/` holds the small size (about 600 rows a business, 180 questions, 6,649 cells).
 - `crates/engine/tests/model/businesses_tests.rs` loads the files, saves the PBIX and opens it, then asks each question three
   ways: as a visual of a page (chart, matrix or table), as a query with its subtotals, and row by row.
-  `BICRAFT_BUSINESSES=FOLDER` reads another size and prints the times, and `BICRAFT_BUSINESSES_ONLY=NAME` asks one question.
+  `BICRAFT_BUSINESSES=FOLDER` reads another size and prints the times, and `BICRAFT_BUSINESSES_ONLY=NAME,…` asks some of them.
+  `BICRAFT_BUSINESSES_ALONE=0` leaves out *row by row*; the files of a folder are loaded once, the PBIX made of them stays beside them; `BICRAFT_BATCH=1` asks the plan by blocks.
 
 **Three sizes.** At about 600, 100,000 and 1,000,000 rows (the largest file of each), every answer given is DuckDB's.
 On a page, all are answered at the first two sizes and all but one at the third.
@@ -687,7 +688,7 @@ The functions of one value are in `tests/dax_edges` and `dax_functions_tests.rs`
 - `PATHITEM(path, 2, INTEGER)`, answered by the engine as it is, was refused by the plan by blocks; the test of `tests/dax_coverage` allowed two refusals and said nothing. It allows none now.
 - The type of an `AVERAGEX` of amounts, and of `ABS` or `COALESCE` of blanks alone, is that of the recorded results: `tests/dax_coverage` has no known difference left.
 
-Not corrected: an `IF` whose results are a Currency and a whole number, one type by [its page](https://learn.microsoft.com/dax/if-function-dax) and none here ([G656](gaps-open.md#g656-a-branch-of-another-number-type-than-its-expression-keeps-its-own-2026-12-24)). The page of `WINDOW` writes `KEEP` in an example and does not list it among the values of that argument: refused, and in the
+An `IF` whose results are a Currency and a whole number has one type, by [its page](https://learn.microsoft.com/dax/if-function-dax) and by Power BI Desktop, since ([G656](history/gaps-done.md#g656-a-branch-of-another-number-type-than-its-expression-keeps-its-own-2026-12-24-closed-2026-12-29)). Not corrected: the page of `WINDOW` writes `KEEP` in an example and does not list it among the values of that argument: refused, and in the
 [questions for Desktop](gaps-open.md#g942-what-only-power-bi-desktop-can-say-of-the-answers-of-the-engine-2026-12-28).
 
 ## Leftovers and calendars: `tests/dax_leftovers` (G30, 2026-12-01)

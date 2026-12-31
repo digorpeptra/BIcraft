@@ -166,6 +166,9 @@ GitHub's machines share the tests of each system out (`.github/workflows/tests.y
 
 - **Each part compiles its own crates** and those below them. One build archived for all would have every machine wait for the whole build
   first, which is the longer half on Windows and macOS. No part compiles the engine twice at once, which took more than 15 GB here.
+- **Quick** (2026-12-31): a pull request has the lint, wasm and Linux jobs only, 8 machines for 23 and about 20 minutes; so has a run started
+  by hand with `quick` (`gh workflow run ci.yml -f quick=true`). They are the same tests. Windows, macOS and the MSRV run for what becomes a version: the pull request of a
+  `publish/...` branch, a push to `main`, a run by hand without `quick`. A change that touches files, windows, installation or another matter of one system is run whole by a maintainer before it is merged.
 - **The same tests.** `cargo` turns on the features that the packages it builds ask for, so a part alone would compile its crates with fewer
   and lose the tests behind them unseen. The step asks `cargo tree` what the whole workspace turns on and names what is missing; it fails when it cannot.
   Tests of `xtask` hold the rest: no package in two parts, one part of everything else, all the slices, the workflow's list equal to `PARTS`.
