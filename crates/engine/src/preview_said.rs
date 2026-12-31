@@ -1,7 +1,7 @@
 //! What the answer of a visual lacks for want of time, rows or memory, when it is given all the same
 //! (`data.cut_short`): `[{what, why}]`, `what` the thing that is missing or in another order and `why` the
 //! reason, in English. The renderer and the viewer's page say it under the drawing in the reader's
-//! language, an export and `visual.rows` give it to their caller (docs/drawing-limits.md "What was cut
+//! language, an export and `visual.rows` give it to their caller (docs/dev/drawing-limits.md "What was cut
 //! short").
 //!
 //! Role: format visual warning

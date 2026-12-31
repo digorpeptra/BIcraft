@@ -1,5 +1,5 @@
 //! A visual whose answer is a part of what was asked, or in another order, for want of time, rows or
-//! memory says so (docs/drawing-limits.md "What was cut short"): each question that a visual asks beside
+//! memory says so (docs/dev/drawing-limits.md "What was cut short"): each question that a visual asks beside
 //! its rows is refused in its turn, and what the visual then gives is its whole answer, a refusal, or an
 //! answer that says what it lacks.
 

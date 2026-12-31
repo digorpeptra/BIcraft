@@ -5,16 +5,18 @@
 
 use std::time::{Duration, Instant};
 
+use bicraft_model::DataType;
 use bicraft_vertipaq::CellValue;
 
+use super::super::store::ColData;
 use super::super::{Ctx, Fail};
 use super::{Engine, Env, FCtx, RowB, Scope};
 
 /// `values` as a column of type `ty` holds them: a number in a date/time column is the date it
 /// stands for (Desktop's day, hour, minute and second bins compute serial numbers into a
 /// date/time column, docs/formats/groups.md).
-pub(crate) fn as_declared(mut values: Vec<CellValue>, ty: bicraft_model::DataType) -> Vec<CellValue> {
-    if ty == bicraft_model::DataType::DateTime {
+pub(crate) fn as_declared(mut values: Vec<CellValue>, ty: DataType) -> Vec<CellValue> {
+    if ty == DataType::DateTime {
         for v in &mut values {
             match *v {
                 CellValue::Int(n) => *v = CellValue::DateTime(n as f64),
@@ -39,6 +41,37 @@ pub(crate) fn calc_rows(
     let values = rows_of(ctx, table, expression, rows, budget);
     ctx.st.defining = ctx.st.defining.saturating_sub(1);
     values
+}
+
+/// The calculated column `expression` of `table` in every row, declared `ty`, each different value made and stored once;
+/// `None`: it is made of the values of its rows ([`calc_rows`]), or an error is told with its row.
+pub(crate) fn calc_column(
+    ctx: &mut Ctx<'_>,
+    table: &str,
+    expression: &str,
+    ty: DataType,
+) -> Option<Result<ColData, String>> {
+    let expression = crate::udf::expand_calls(ctx.model, expression);
+    let (expr, diags) = bicraft_dax::parse_expression(&expression);
+    if diags.iter().any(|d| d.severity == bicraft_dax::Severity::Error) {
+        return None;
+    }
+    let mut expr = expr?;
+    bicraft_dax::name_home_table(&mut expr, table);
+    ctx.st.defining = ctx.st.defining.saturating_add(1);
+    let model = ctx.model;
+    let made = {
+        let mut eng = Engine::new(ctx);
+        let expr = eng.with_variables(expr);
+        eng.table_id(table).and_then(|t| {
+            eng.column_by_plan(t, &expr, |mut values| {
+                super::super::whole::one_kind(&mut values);
+                crate::datasrc::stored_values(model, false, &as_declared(values, ty))
+            })
+        })
+    };
+    ctx.st.defining = ctx.st.defining.saturating_sub(1);
+    made.map(|c| c.map(ColData::into_loaded).map_err(Fail::told))
 }
 
 fn rows_of(

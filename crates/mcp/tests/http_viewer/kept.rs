@@ -1,4 +1,4 @@
-//! What a reader left in a report is there on their next visit (docs/auth.md, "The viewer in a
+//! What a reader left in a report is there on their next visit (docs/server/auth.md, "The viewer in a
 //! browser"): per reader, per report and per set of model roles, never for a frame or on a server
 //! without authentication, across a restart only with `--viewer-logins-dir`, and gone once the
 //! reader goes back to the report's own state.

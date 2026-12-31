@@ -1,13 +1,13 @@
-//! The UI control channel in a real browser (docs/webui.md, "Control channel in the browser"):
+//! The UI control channel in a real browser (docs/dev/webui.md, "Control channel in the browser"):
 //! a headless browser loads the browser app from `bicraft-cli view --control` and from
 //! `bicraft-cli serve --viewer-control`, and `bicraft-cli ui` drives the page through the server's relay:
 //! open a file, run a command, switch the page and the ribbon tab, the palette and a form, and a
 //! screenshot of the canvas as the GPU drew it. Others press keys in the page, and one frames a report in a page of another
-//! origin (docs/embedding.md) and renews its token there.
+//! origin (docs/server/embedding.md) and renews its token there.
 //!
 //! Ignored by default: it needs a `bicraft-cli` built with the browser app embedded
 //! (`cargo xtask webui`, then `BICRAFT_WEBUI_DIR` at build time) and a browser: Chromium, Firefox or
-//! WebKit, each test once in each (docs/ci.md, "The browser tests"). No GPU, and no display but for
+//! WebKit, each test once in each (docs/dev/ci.md, "The browser tests"). No GPU, and no display but for
 //! WebKit. Run it with
 //!
 //! ```text
@@ -52,6 +52,8 @@ mod embedding;
 mod figures;
 #[path = "browser_control/gestures.rs"]
 mod gestures;
+#[path = "browser_control/phone_opens.rs"]
+mod phone_opens;
 #[path = "browser_control/webdriver.rs"]
 mod webdriver;
 
@@ -89,7 +91,8 @@ in_each_browser!(chromium Chromium, firefox Firefox, webkit WebKit; {
     a_page_open_for_days,
     the_page_by_gesture,
     a_frames_figures_are_the_engines_under_each_role,
-    the_first_click_counts;
+    the_first_click_counts,
+    a_phone_reads_the_page_before_the_app_is_there;
     the_guides_page_embeds_a_report,
     a_site_that_is_not_allowed_shows_nothing,
     two_replicas_show_each_reader_its_rows,
@@ -941,6 +944,10 @@ fn the_page_by_gesture(which: Which) {
 /// An embedded report's figures beside the engine's, and what its roles hide ([`figures`]).
 fn a_frames_figures_are_the_engines_under_each_role(which: Which) {
     figures::a_frames_figures_are_the_engines_under_each_role(which);
+}
+
+fn a_phone_reads_the_page_before_the_app_is_there(which: Which) {
+    phone_opens::a_phone_reads_the_page_before_the_app_is_there(which);
 }
 
 fn the_first_click_counts(which: Which) {

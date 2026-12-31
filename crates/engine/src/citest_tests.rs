@@ -861,7 +861,7 @@ fn junit_output_has_the_junit_structure() {
     assert!(xml.contains("WARNING (warning)"));
 }
 
-/// SARIF 2.1.0 checked structurally (the OASIS schema is not vendored, see docs/ci-tests.md):
+/// SARIF 2.1.0 checked structurally (the OASIS schema is not vendored, see docs/agents/ci-tests.md):
 /// required properties, levels, rule indexes, relative URIs.
 #[test]
 fn sarif_output_has_the_sarif_structure() {

@@ -61,7 +61,7 @@ const SCRIPT_PLACES: &[(&str, &[&str])] = &[
     ("crates/engine/src/visual_runtime/", &["ts", "css"]),
     ("crates/view/src/page.html", &[]),
     ("crates/view/src/webui/", &["html", "js", "css"]),
-    // the workspace controller's page for a frame whose workspace sleeps (docs/embedding.md)
+    // the workspace controller's page for a frame whose workspace sleeps (docs/server/embedding.md)
     ("crates/controller/src/waiting.html", &[]),
     ("crates/scripts/src/wrapper.py", &[]),
 ];
@@ -461,7 +461,7 @@ Prose mentioning `assets/prose.svg` is not a row.
             "crates/view/src/webui/boot.js",
             "crates/scripts/src/wrapper.py",
             "xtask/src/main.rs",
-            "docs/ci.md",
+            "docs/dev/ci.md",
         ]);
         assert_eq!(stray_scripts(&placed), Vec::<String>::new());
     }

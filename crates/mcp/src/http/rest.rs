@@ -1,4 +1,4 @@
-//! A server that nobody asks any more gives back the memory it no longer uses (docs/web-deployment.md,
+//! A server that nobody asks any more gives back the memory it no longer uses (docs/server/web-deployment.md,
 //! "Many readers"): what questions free stays with the allocator, for each thread that worked, and a pod
 //! would go on being counted for it.
 //!

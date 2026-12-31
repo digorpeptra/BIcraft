@@ -1,6 +1,6 @@
 //! Opening the session's saved file with the operating system's default application (Power BI
 //! Desktop on a machine that has it): the `file.open_in_desktop` command and the live viewer's
-//! "Open in Power BI Desktop" button (`docs/view-snapshot.md`, "Open in Power BI Desktop").
+//! "Open in Power BI Desktop" button (`docs/dev/view-snapshot.md`, "Open in Power BI Desktop").
 //!
 //! A development convenience run only on an explicit request. bicraft never needs Desktop: the
 //! file is handed to the OS (`explorer.exe` on Windows, `open` on macOS, `xdg-open` elsewhere),

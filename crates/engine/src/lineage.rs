@@ -1,5 +1,5 @@
 //! `model.lineage` (G123): where a visual's field, a measure or a column comes from, as a tree
-//! back to the data source (docs/mcp.md "Column lineage").
+//! back to the data source (docs/agents/mcp.md "Column lineage").
 //!
 //! Role: find column measure visual connector
 //!

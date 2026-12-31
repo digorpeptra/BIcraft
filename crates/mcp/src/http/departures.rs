@@ -1,4 +1,4 @@
-//! Readers who leave before their answer (docs/web-deployment.md, "Many readers"): one thread looks
+//! Readers who leave before their answer (docs/server/web-deployment.md, "Many readers"): one thread looks
 //! at the connections of the viewer's requests being answered, and raises the flag of those their
 //! client closed, so that nobody waits in line for them and no visual is evaluated for them.
 //!

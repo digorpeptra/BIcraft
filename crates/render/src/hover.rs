@@ -116,7 +116,7 @@ impl Plot {
     }
 }
 
-/// A page's plots as the live viewer's page reads them (`plots`, docs/view-snapshot.md "BIcraft
+/// A page's plots as the live viewer's page reads them (`plots`, docs/dev/view-snapshot.md "BIcraft
 /// visuals"), up to [`MAX_JSON_STOPS`] categories.
 pub fn plots_json(plots: &[Plot]) -> Vec<Value> {
     let mut left = MAX_JSON_STOPS;
@@ -331,6 +331,7 @@ fn small(h: &Hit) -> bool {
         }
         // a mark with no field to select by; a rectangle may be a text cut short, not a mark
         HitAction::None => !matches!(h.shape, HitShape::Rect { .. }),
+        HitAction::Menu(m) => m.get("kind").and_then(Value::as_str) == Some("event"),
         _ => false,
     };
     mark && h.shape.thickness() < SMALL

@@ -1,4 +1,4 @@
-//! What a report last showed, kept for its next opening (`docs/storage-engine.md`, "The last state of a
+//! What a report last showed, kept for its next opening (`docs/dev/storage-engine.md`, "The last state of a
 //! report"): the page, the slicers and the filters of the reader ([`Session::kept_state`]) and the answers of
 //! the visuals of the pages seen, in one file per report of a cache folder of this user. The next session draws
 //! them at once, then evaluates each visual and replaces what was kept.

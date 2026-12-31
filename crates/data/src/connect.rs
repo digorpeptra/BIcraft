@@ -132,6 +132,12 @@ pub trait Source {
     ) -> Result<Option<NavEntry>, ConnectError>;
     /// The children of the node at `path`.
     fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError>;
+    /// The names of the entries' own fields ([`NavEntry::fields`]) at `path`, for a list that holds none:
+    /// a step that looks for a key finds no row, not a column missing. By default, none.
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        let _ = path;
+        &[]
+    }
     /// The columns of the table at `path` (for folding decisions), in table order.
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError>;
     /// The columns of the table at `path` that hold the source's structured values and that a
@@ -270,6 +276,14 @@ pub trait Source {
     /// dialect's `UPPER` and `RTRIM`: `crate::sql_text::Dialect::upper`), for a caller that
     /// stores text as a model does ([`crate::SourceOptions::stored_text`]).
     fn folds_upper_key(&self) -> bool {
+        false
+    }
+    /// Whether the source runs [`Pred::AnyCase`] (`crate::sql_text::Dialect::beyond_ascii` written).
+    fn folds_any_case(&self) -> bool {
+        false
+    }
+    /// Whether the source runs [`Pred::Not`]: `CASE WHEN p THEN 0 ELSE 1 END = 1`.
+    fn folds_not(&self) -> bool {
         false
     }
     /// Whether [`RemoteQuery::union`] may be set: the evaluator folds a `Table.Combine` of
@@ -947,6 +961,18 @@ pub enum Pred {
         collation: &'static str,
         pred: Box<Pred>,
     },
+    /// The text cell is one of `values` (printable ASCII) but for the case of its letters and its
+    /// trailing spaces, or holds a character that is not printable ASCII: more than
+    /// `List.Contains({values}, Text.TrimEnd([column], " "), Comparer.OrdinalIgnoreCase)` keeps, for a
+    /// caller that filters the rows again ([`crate::SourceOptions::wider_text`]); compared under
+    /// `collation` when the column has one ([`RemoteColumn::binary_collation`]).
+    AnyCase {
+        column: String,
+        values: Vec<String>,
+        collation: Option<&'static str>,
+    },
+    /// The rows the predicate does not keep, those it is null for among them: M's `p <> true`.
+    Not(Box<Pred>),
 }
 
 impl Pred {
@@ -957,7 +983,8 @@ impl Pred {
             Pred::In { values, .. } => values.iter().any(such),
             Pred::And(v) | Pred::Or(v) => v.iter().any(|p| p.compares(such)),
             Pred::Collated { pred, .. } => pred.compares(such),
-            Pred::IsNull(_) | Pred::NotNull(_) => false,
+            Pred::Not(p) => p.compares(such),
+            Pred::IsNull(_) | Pred::NotNull(_) | Pred::AnyCase { .. } => false,
         }
     }
 
@@ -995,7 +1022,8 @@ impl Pred {
                 }
                 any
             }
-            Pred::Collated { .. } => return None,
+            Pred::Collated { .. } | Pred::AnyCase { .. } => return None,
+            Pred::Not(p) => !p.holds(cell)?,
             Pred::Compare { column, op, value } => {
                 let v = cell(column)?;
                 if v == RemoteValue::Null {

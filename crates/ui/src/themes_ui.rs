@@ -30,7 +30,7 @@ pub struct Swatch {
 }
 
 /// `#RRGGBB` (or `#RGB`) as a colour.
-fn hex(s: &str) -> Option<Color32> {
+pub(crate) fn hex(s: &str) -> Option<Color32> {
     let h = s.trim().strip_prefix('#')?;
     let full: String = match h.len() {
         3 => h.chars().flat_map(|c| [c, c]).collect(),

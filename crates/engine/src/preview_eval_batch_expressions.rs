@@ -1,5 +1,5 @@
 //! An aggregation of an expression over the rows of a table (`SUMX(Sales, Sales[Qty] * RELATED(Prod[Price]))`), in the
-//! plan by blocks (`docs/batch-evaluation.md`): asked of the store whole, as that of a column is, for every cell at once.
+//! plan by blocks (`docs/dev/batch-evaluation.md`): asked of the store whole, as that of a column is, for every cell at once.
 //! Filter, value, cell and sum are then one pass over blocks, and nothing as long as the table is made between them.
 //!
 //! Role: aggregate row value (fast-path)
@@ -231,7 +231,11 @@ impl Run<'_, '_, '_> {
             depth: 0,
             mdepth: 0,
         };
-        let key = match count <= MOST_KEPT {
+        #[cfg(not(test))]
+        let one_type = true;
+        #[cfg(test)]
+        let one_type = !super::super::OWN_TYPES.with(std::cell::Cell::get);
+        let key = match count <= MOST_KEPT && one_type {
             true => self.eng.table_cache_key(cells, &[Some(e.clone())], &scope)?,
             false => None,
         };
@@ -245,7 +249,11 @@ impl Run<'_, '_, '_> {
             let first = rows.iter().map(|r| r.first().cloned().unwrap_or(V::Blank));
             return Ok(Some(first.collect()));
         }
-        let made = make(self, &scope)?;
+        // (what the plan asks has the type of its expression, whichever result it takes)
+        let around = std::mem::replace(&mut self.eng.one_type, one_type);
+        let made = make(self, &scope);
+        self.eng.one_type = around;
+        let made = made?;
         if let (Some(key), Some(made)) = (key, &made) {
             let rows = made.iter().map(|v| vec![v.clone()]).collect();
             self.eng.keep_table(key, &Tab::tuples(Vec::new(), rows))?;

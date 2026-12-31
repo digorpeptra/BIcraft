@@ -22,7 +22,7 @@ const OUTER: f32 = 0.4;
 /// The same for a continuous (date) axis.
 const OUTER_DATE: f32 = 0.25;
 /// Under the Fluent 2 base theme, Power BI Desktop 2.161.732.0 laid a ribbon chart's columns as
-/// a column chart's with an inner padding of 60 % (docs/render.md "Third reading"): the centres
+/// a column chart's with an inner padding of 60 % (docs/dev/render.md "Third reading"): the centres
 /// `plot / (n + 2 · OUTER − 0.6)` apart, each column `0.4 · plot / (n + 2 · OUTER)` wide, the
 /// first column's left edge `OUTER` step into the plot.
 const FLUENT2_INNER: f32 = 0.6;
@@ -226,7 +226,10 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         return crate::nothing::draw(cv, ctx, b, "ribbon", crate::nothing::Why::of(m));
     }
     let px = ctx.chart_px;
-    let lpx = px * 0.92;
+    let labels_at = |k: &str| fin(get(get(&f.raw, "labels"), k));
+    let lpx = labels_at("font_size").map_or(px * 0.92, |s| s.clamp(5.0, 72.0) as f32 * crate::data::PT);
+    // the names under the columns
+    let cpx = f.x.px.unwrap_or(px);
     crate::charts::tell_series_apart(ds, ser);
     if want_legend(f, &cd)
         && side_legend(cv, ctx, f, &items(ser), &cd.legend_name, b, false, |cv, b, f| {
@@ -261,7 +264,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         .fold(0.0f64, f64::max);
     let gap = tallest * rf.gap;
     let cols: Vec<Vec<(usize, f64, f64)>> = vals.iter().map(|v| stack_gap(v, gap)).collect();
-    // Highlighted by another visual (Power BI Desktop 2.161.851.0, 2026-12-18, docs/render.md
+    // Highlighted by another visual (Power BI Desktop 2.161.851.0, 2026-12-18, docs/dev/render.md
     // "Highlights in ribbon charts, combo lines and pies"): each segment fades and its highlighted
     // part is drawn opaque from the segment's axis side; ribbons join only the highlighted parts
     // of consecutive columns (both not blank), the full ribbons are not drawn.
@@ -284,13 +287,13 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     let nt = ((span / (px * 6.0)).floor() as usize).clamp(2, 8);
     // Desktop 2.158 hid the value axis of a ribbon chart (the plot spans the whole body); under
     // a Fluent 2 base theme Desktop 2.161.732.0 draws it, with its gridlines, as a column
-    // chart's (docs/render.md "Desktop capture of the render test report")
+    // chart's (docs/dev/render.md "Desktop capture of the render test report")
     let vpx = f.y.px.unwrap_or(px);
     let axis = crate::charts::fluent2_bars(ctx) && f.y.show;
     // Desktop rounds the hidden axis up to the next nice tick (156K -> 200K), without the
     // column chart's tightening; explicit bounds and log scales go through the shared scale.
     // The drawn axis is a column chart's: Power BI Desktop 2.161.851.0 ended it at 2K over a
-    // tallest column of 2 020 (2026-12-18, docs/render.md "Highlights in ribbon charts, combo
+    // tallest column of 2 020 (2026-12-18, docs/dev/render.md "Highlights in ribbon charts, combo
     // lines and pies")
     let tk = if f.y.min.is_some() || f.y.max.is_some() || f.y.log {
         value_scale(lo, hi, nt, Some(&f.y))
@@ -332,7 +335,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         let band = if n > 1 { centre_span / (n - 1) as f32 } else { step };
         let ax =
             f.x.show
-                .then(|| cat_axis(ctx, &cd.cats, band, px, span * 0.35, continuous));
+                .then(|| cat_axis(ctx, &cd.cats, band, cpx, span * 0.35, continuous));
         (cw, l + first, centre_span, band, ax)
     };
     let (mut cw, mut first, mut centre_span, mut band, mut ax) = lay(l);
@@ -341,7 +344,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         let name = cd.cats.first().map_or("", String::as_str);
         let over = ax
             .as_ref()
-            .map_or(0.0, |a| first_name_over(ctx, a, name, px, first));
+            .map_or(0.0, |a| first_name_over(ctx, a, name, cpx, first));
         if over <= 0.0 {
             break;
         }
@@ -474,7 +477,13 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             if show_lab && hgt > lpx * 1.2 {
                 // the segment's own value (negative below the axis)
                 let x = if *e <= 0.0 { a - e } else { e - a };
-                let t = crate::fmt::fmt_val(x, s.map(|s| s.cf(i)).as_ref(), &ctx.loc, true);
+                let cf = s.map(|s| s.cf(i));
+                // in the units and decimals the report asks for, else shortened by itself
+                let t = if labels_at("display_units").is_some() || labels_at("precision").is_some() {
+                    crate::charts::lbl(x, cf.as_ref(), f, ctx)
+                } else {
+                    crate::fmt::fmt_val(x, cf.as_ref(), &ctx.loc, true)
+                };
                 // the label is in the segment's contrast colour: it must lie on it whole
                 if tw(ctx, &t, lpx) <= cw {
                     labels.push((cx(i), (ya + ye) / 2.0, t, col.on()));
@@ -511,7 +520,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         }
     }
     if let Some(ax) = &ax {
-        draw_cat_axis(cv, ctx, ax, &cd.cats, band, px, &cx, bb);
+        draw_cat_axis(cv, ctx, ax, &cd.cats, band, cpx, &cx, bb);
     }
     if x_th > 0.0 {
         let t = fit(ctx, &ctitle, r - l, px);

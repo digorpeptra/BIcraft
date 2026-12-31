@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::hash::BuildHasher as _;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use bicraft_scan::pool;
 
@@ -20,7 +21,7 @@ use super::table::Key;
 use crate::m::cols::{Builder, Cell, Cells, Col, Cols, Joined, NONE, Nested, Rows, View, gather, ready, tag};
 use crate::m::convert::{self, CultureInfo};
 use crate::m::eval::Interp;
-use crate::m::eval::blocks::{BLOCK, Input, Stop, Worker, fields_read, row_of};
+use crate::m::eval::blocks::{BLOCK, ByField, ByRow, Input, Stop, Want, Worker, fields_read, row_of};
 use crate::m::eval::{TICKS_PER_DAY, cmp_text};
 use crate::m::value::{Facet, Func, Kind, MType, Res, Table, Value};
 use crate::stamp::Losing;
@@ -54,7 +55,7 @@ pub(super) fn push(interp: &Interp, t: &Table, at: impl Fn(usize) -> Value) -> O
 
 /// `Table.SelectRows(t, f)`.
 pub(super) fn filter(interp: &mut Interp, t: &Table, f: &Value) -> Res<Option<Rows>> {
-    let Some(cols) = interp.cols(t) else {
+    let Some(cols) = interp.cols(t).or_else(|| interp.cols_here(t)) else {
         return Ok(None);
     };
     let (names, used) = (t.names(), fields_read(f, t));
@@ -78,6 +79,16 @@ pub(super) fn filter(interp: &mut Interp, t: &Table, f: &Value) -> Res<Option<Ro
 
 /// `Table.AddColumn(t, _, f)`.
 pub(super) fn add(interp: &mut Interp, t: &Table, f: &Value) -> Res<Option<Rows>> {
+    let Some(made) = transform_rows(interp, t, f)? else {
+        return Ok(None);
+    };
+    let mut out = interp.cols(t).map_or_else(Vec::new, |c| c.to_vec());
+    out.push(Rc::new(made));
+    Ok(Some(Rows::of_cols(t.rows.len(), out)))
+}
+
+/// What `f` gives of each row of `t`, as `Table.TransformRows(t, f)` lists it.
+pub(super) fn transform_rows(interp: &mut Interp, t: &Table, f: &Value) -> Res<Option<Col>> {
     let Some(cols) = interp.cols(t) else {
         return Ok(None);
     };
@@ -87,10 +98,25 @@ pub(super) fn add(interp: &mut Interp, t: &Table, f: &Value) -> Res<Option<Rows>
         Value::store(i.call(f, vec![row_of(t, &names, used.as_deref(), row)]))
     };
     let of: Vec<&Col> = cols.iter().map(|c| &**c).collect();
-    let made = interp.each_column(f, Input::Row(t), &of, t.rows.len(), false, &mut slow)?;
-    let mut out = cols.to_vec();
-    out.push(Rc::new(Col::Cells(made)));
-    Ok(Some(Rows::of_cols(t.rows.len(), out)))
+    values_of(interp, f, Input::Row(t), &of, t.rows.len(), &mut slow).map(Some)
+}
+
+/// The column of the values of `f` over the `rows` rows of `input`, held by field when they are records or
+/// lists written in `f`.
+pub(super) fn values_of(
+    interp: &mut Interp,
+    f: &Value,
+    input: Input<'_>,
+    cols: &[&Col],
+    rows: usize,
+    slow: ByRow<'_>,
+) -> Res<Col> {
+    let first = match interp.each_fields(f, input, cols, rows, slow)? {
+        ByField::Made(fields) => return Ok(Col::Fields(fields)),
+        ByField::Not(first) => first,
+    };
+    let made = interp.each_wanted(Want::Values(first), f, input, cols, rows, slow)?;
+    Ok(Col::Cells(made))
 }
 
 /// `Table.TransformColumns` of the columns `ops` names, by their functions, and of the others by
@@ -300,6 +326,22 @@ pub(super) fn convert(
     Ok(Some(Rows::of_cols(rows, out)))
 }
 
+/// What a `Table.ReplaceValue` looks for, or puts in its place: the same for every row, or a function of
+/// the row.
+enum Given<'v> {
+    One(Cell<'v>),
+    Each(Cells),
+}
+
+impl Given<'_> {
+    fn view(&self) -> Result<View<'_>, &Cell<'_>> {
+        match self {
+            Given::One(c) => Err(c),
+            Given::Each(c) => Ok(c.view()),
+        }
+    }
+}
+
 /// `Table.ReplaceValue` of `old` by `new` in the columns `at`, by a replacer of the library.
 pub(super) fn replace(
     interp: &mut Interp,
@@ -313,9 +355,11 @@ pub(super) fn replace(
         return Ok(None);
     };
     let Func::Builtin(b) = **f else { return Ok(None) };
-    let (Some(o), Some(n)) = (Cell::of(old), Cell::of(new)) else {
+    let of_row = |v: &Value| matches!(v, Value::Function(_));
+    let given = |v: &Value| of_row(v) || Cell::of(v).is_some();
+    if !given(old) || !given(new) {
         return Ok(None);
-    };
+    }
     let Some(cols) = interp.cols(t).filter(|_| b.name.starts_with("Replacer.")) else {
         return Ok(None);
     };
@@ -329,24 +373,71 @@ pub(super) fn replace(
     {
         return Ok(None);
     }
+    // two functions called for a row, one after the other: those the workers do not run stay so
+    if of_row(old) && of_row(new) && !(interp.runs_on_rows(old, t) && interp.runs_on_rows(new, t)) {
+        return Ok(None);
+    }
     let before = interp.steps();
     let mut out = cols.to_vec();
+    let mut both = Vec::with_capacity(2);
+    for v in [old, new] {
+        if let Some(c) = Cell::of(v) {
+            both.push(Given::One(c));
+            continue;
+        }
+        let (names, used) = (t.names(), fields_read(v, t));
+        let mut slow = |i: &mut Interp, row: usize| {
+            i.tick(1)?;
+            i.call(v, vec![row_of(t, &names, used.as_deref(), row)])
+        };
+        let of: Vec<&Col> = cols.iter().map(|c| &**c).collect();
+        match interp.each_column(v, Input::Row(t), &of, t.rows.len(), false, &mut slow) {
+            Ok(made) => {
+                // the calls are counted, not the rows
+                interp.uncount(t.rows.len());
+                both.push(Given::Each(made));
+            }
+            Err(e) => return interp.back_to_rows(before, e).map(|()| None),
+        }
+    }
+    let [o, n] = both.as_slice() else { return Ok(None) };
+    let (of_old, of_new) = (o.view(), n.view());
+    let whole = b.name == "Replacer.ReplaceValue";
     for &c in at {
         let (Some(cells), Some(made)) = (cols.get(c).and_then(|c| c.cells()), out.get_mut(c)) else {
             continue;
         };
         let view = cells.view();
+        let of = |v: &Result<View<'_>, &Cell<'_>>, row: usize| match v {
+            Ok(v) => v.cell(row).map(|c| c.value()),
+            Err(c) => Some(c.value()),
+        };
         let kernel = |w: &mut Worker<'_>, row: usize| {
             // the cell, and calling the replacer
             w.steps += 2;
-            let args = [view.cell(row).ok_or(Stop::Slow)?.value(), o.value(), n.value()];
-            w.general(|i| (b.f)(i, &args))
+            let cell = view.cell(row).ok_or(Stop::Slow)?;
+            if whole && let Ok(old) = &of_old {
+                let old = old.cell(row).ok_or(Stop::Slow)?;
+                if !cell.equals(&old) {
+                    return Ok(cell);
+                }
+            }
+            let old = of(&of_old, row).ok_or(Stop::Slow)?;
+            let args = [cell.value(), old, of(&of_new, row).ok_or(Stop::Slow)?];
+            w.general(|i| {
+                super::check_args(b, &args)?;
+                (b.f)(i, &args)
+            })
+        };
+        let given = |v: &Given<'_>, row: usize| match v {
+            Given::One(c) => c.value(),
+            Given::Each(c) => c.value(row),
         };
         let mut slow = |interp: &mut Interp, row: usize| {
             interp.tick(1)?;
             match cells.value(row) {
                 e @ Value::Error(_) => Ok(e),
-                v => Value::store(interp.call(replacer, vec![v, old.clone(), new.clone()])),
+                v => Value::store(interp.call(replacer, vec![v, given(o, row), given(n, row)])),
             }
         };
         match interp.column_by_blocks(t.rows.len(), &kernel, &mut slow) {
@@ -423,6 +514,41 @@ pub(super) fn compare(v: View<'_>, x: usize, y: usize) -> Ordering {
     }
 }
 
+/// The 64 bits of a value that is no text nor number, as its column holds them.
+fn raw(c: &Cell<'_>) -> i64 {
+    match c {
+        Cell::Logical(b) => i64::from(*b),
+        Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) => *x,
+        Cell::Null | Cell::Double(_) | Cell::Decimal(..) | Cell::Text(_) => 0,
+    }
+}
+
+/// [`compare`] of two cells, of one column or not.
+pub(super) fn compare_cells(a: &Cell<'_>, b: &Cell<'_>) -> Ordering {
+    if let (Cell::Text(a), Cell::Text(b)) = (a, b) {
+        return cmp_text(a, b, false);
+    }
+    match (a.double(), b.double()) {
+        (Some(a), Some(b)) => crate::m::eval::cmp_number(a, b),
+        _ if a.kind() != b.kind() => {
+            (!matches!(a, Cell::Null), a.kind() as u8).cmp(&(!matches!(b, Cell::Null), b.kind() as u8))
+        }
+        _ => raw(a).cmp(&raw(b)),
+    }
+}
+
+/// Whether two cells are the same key, as [`same_key`] tells it.
+pub(super) fn same_cell(a: &Cell<'_>, b: &Cell<'_>) -> bool {
+    match (a, b) {
+        (Cell::Text(a), Cell::Text(b)) => a == b,
+        (a, b) => match (number_bits(a), number_bits(b)) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => a.kind() == b.kind() && !matches!(a, Cell::Text(_)) && raw(a) == raw(b),
+            _ => false,
+        },
+    }
+}
+
 /// The key columns of the sort criteria `crit`, each descending or not; `None` when one is a function or
 /// holds a value only the evaluator compares.
 fn sort_keys<'t>(interp: &Interp, t: &'t Table, crit: &[(Key, bool)]) -> Option<Keys<'t>> {
@@ -485,11 +611,11 @@ pub(super) fn first_rows(
 // Keys: grouping, joins and sorting.
 
 /// The key columns of a table; the classes of equal keys are those of [`super::table::hash_key`].
-struct Keys<'a>(Vec<Cow<'a, Cells>>);
+pub(super) struct Keys<'a>(Vec<Cow<'a, Cells>>);
 
 impl<'a> Keys<'a> {
     /// `None` when a key may be a value only the evaluator compares.
-    fn of(cols: &'a [Rc<Col>], keys: &[usize]) -> Option<Self> {
+    pub fn of(cols: &'a [Rc<Col>], keys: &[usize]) -> Option<Self> {
         ready(keys.iter().filter_map(|&c| cols.get(c)));
         let cells = keys
             .iter()
@@ -497,7 +623,7 @@ impl<'a> Keys<'a> {
         cells.collect::<Option<Vec<_>>>().map(Keys)
     }
 
-    fn views(&self) -> Vec<View<'_>> {
+    pub fn views(&self) -> Vec<View<'_>> {
         self.0.iter().map(|c| c.view()).collect()
     }
 
@@ -544,7 +670,7 @@ fn number_bits(c: &Cell<'_>) -> Option<u64> {
 /// The secret the hashes of keys start from: another each time, so that no file can choose keys that all
 /// meet in one place.
 #[derive(Clone, Copy)]
-pub(super) struct Seed(u64, u64);
+pub(crate) struct Seed(u64, u64);
 
 impl Seed {
     pub fn new() -> Self {
@@ -558,6 +684,24 @@ impl Seed {
         (wide as u64 ^ (wide >> 64) as u64)
             .wrapping_add(self.0)
             .rotate_left(23)
+    }
+
+    /// The hash of `c`: that of every value equal to it.
+    pub fn cell(&self, c: &Cell<'_>) -> u64 {
+        let h = match c {
+            Cell::Text(t) => self.text(self.0, t.as_bytes()),
+            Cell::Logical(b) => self.mix(self.0, u64::from(*b)),
+            Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) => {
+                self.mix(self.mix(self.0, c.kind() as u64), *x as u64)
+            }
+            c => self.mix(self.0, number_bits(c).unwrap_or(1)),
+        };
+        self.mix(h, 0)
+    }
+
+    /// `h` with `more` mixed in.
+    pub fn with(&self, h: u64, more: u64) -> u64 {
+        self.mix(h, more)
     }
 
     fn text(&self, mut h: u64, t: &[u8]) -> u64 {
@@ -586,6 +730,38 @@ pub(super) fn hash(keys: &[View<'_>], row: usize, by: &Seed) -> u64 {
     by.mix(h, 0)
 }
 
+/// The rows of `t` shared among `parts` by the hash of the columns `keys`, each part's in their order; `None` when
+/// only the evaluator compares some key.
+pub(crate) fn shared_out(
+    interp: &Interp,
+    t: &Table,
+    keys: &[usize],
+    by: &Seed,
+    parts: usize,
+) -> Option<Vec<Vec<usize>>> {
+    let keys = Keys::of(interp.all_cols(t)?, keys)?;
+    let keys = keys.views();
+    let part = |row: usize| {
+        (hash(&keys, row, by) >> 48)
+            .checked_rem(parts as u64)
+            .unwrap_or(0) as usize
+    };
+    let mut out = vec![Vec::new(); parts];
+    for (row, p) in by_blocks(t.rows.len(), part).into_iter().enumerate() {
+        out.get_mut(p)?.push(row);
+    }
+    Some(out)
+}
+
+/// The first row of the last run of `t`: rows one after the other whose columns `keys` equal those of the first of
+/// them ([`runs`]). `None` when only the evaluator tells, or there is no row.
+pub(crate) fn last_run(interp: &Interp, t: &Table, keys: &[usize]) -> Option<usize> {
+    interp.all_cols(t)?;
+    let runs = runs(interp, t, keys, false)?;
+    let last = runs.len().checked_sub(1)?;
+    runs.rows(last).first().map(|r| *r as usize)
+}
+
 /// Whether row `i` of `a` and row `j` of `b` have equal keys.
 pub(super) fn same_key(a: &[View<'_>], i: usize, b: &[View<'_>], j: usize) -> bool {
     a.iter().zip(b).all(|(a, b)| match (a.cell(i), b.cell(j)) {
@@ -603,7 +779,7 @@ pub(super) fn same_key(a: &[View<'_>], i: usize, b: &[View<'_>], j: usize) -> bo
 const SLOTS: usize = if cfg!(test) { 4 } else { 1 << 12 };
 
 /// The distinct keys of a table, each a group numbered by first appearance.
-pub(super) struct Dict {
+pub(crate) struct Dict {
     /// Group numbers by hash, open addressing; [`NONE`] is free.
     slots: Vec<u32>,
     /// Each group's hash and first row.
@@ -639,7 +815,7 @@ impl Dict {
 
     /// The group of a key of hash `hash`, `same(first row)` telling an equal key; or the free slot
     /// where it goes.
-    fn find(&self, hash: u64, same: impl Fn(usize) -> bool) -> Result<u32, usize> {
+    pub fn find(&self, hash: u64, same: impl Fn(usize) -> bool) -> Result<u32, usize> {
         let mask = self.slots.len().saturating_sub(1);
         let mut at = hash as usize & mask;
         loop {
@@ -684,10 +860,11 @@ impl Dict {
 }
 
 /// The rows of a table by group of equal keys, the groups by first appearance.
-pub(super) struct Groups {
+#[derive(Debug, Clone)]
+pub(crate) struct Groups {
     /// Group `g` is `rows[starts[g]..starts[g + 1]]`, in row order.
-    starts: Vec<u32>,
-    rows: Vec<u32>,
+    starts: Arc<Vec<u32>>,
+    rows: Arc<Vec<u32>>,
 }
 
 /// `make(i)` for every `i` in `0..n`, on the workers (here when one of them failed).
@@ -707,11 +884,17 @@ pub(super) fn by_blocks<T: Send + Copy>(rows: usize, make: impl Fn(usize) -> T +
 
 fn dictionary(keys: &[View<'_>], rows: usize, by: &Seed) -> (Dict, Groups) {
     let hashes = by_blocks(rows, |row| hash(keys, row, by));
+    grouped(&hashes, |a, b| same_key(keys, a, keys, b))
+}
+
+/// Rows of these hashes by group of the same key, `same` telling whether two rows have it.
+pub(super) fn grouped(hashes: &[u64], same: impl Fn(usize, usize) -> bool) -> (Dict, Groups) {
+    let rows = hashes.len();
     let mut dict = Dict::new(rows);
     let mut of_row = Vec::with_capacity(rows);
     let mut sizes: Vec<u32> = Vec::new();
     for (row, &h) in hashes.iter().enumerate() {
-        let g = dict.number(h, row as u32, |first| same_key(keys, first, keys, row));
+        let g = dict.number(h, row as u32, |first| same(first, row));
         if g as usize == sizes.len() {
             sizes.push(0);
         }
@@ -737,7 +920,8 @@ fn dictionary(keys: &[View<'_>], rows: usize, by: &Seed) -> (Dict, Groups) {
             *n = n.saturating_add(1);
         }
     }
-    (dict, Groups { starts, rows: out })
+    let (starts, rows) = (Arc::new(starts), Arc::new(out));
+    (dict, Groups { starts, rows })
 }
 
 /// The rows of `t` grouped by the columns `keys` ([`super::table::group_rows`]).
@@ -783,8 +967,8 @@ pub(super) fn runs(interp: &Interp, t: &Table, keys: &[usize], ignore_case: bool
         starts.push(rows as u32);
     }
     Some(Groups {
-        starts,
-        rows: (0..rows as u32).collect(),
+        starts: Arc::new(starts),
+        rows: Arc::new((0..rows as u32).collect()),
     })
 }
 
@@ -855,21 +1039,111 @@ pub(super) fn matched(
     if lk.len() != rk.len() {
         return None;
     }
-    let (cols, right_cols) = (interp.cols(left)?, interp.all_cols(right)?);
-    let (l, r) = (Keys::of(cols, lk)?, Keys::of(right_cols, rk)?);
-    let (l, r) = (l.views(), r.views());
-    let by = Seed::new();
-    let (dict, groups) = dictionary(&r, right.rows.len(), &by);
+    let right_cols = interp.all_cols(right)?;
+    // the rows of a large table are never gone through for the few of the other
+    let many = !right_cols.is_empty() && interp.cols(right).is_some();
+    let cols = match interp.cols(left) {
+        Some(cols) => cols,
+        None if many => interp.all_cols(left)?,
+        None => return None,
+    };
+    let l = Keys::of(cols, lk)?;
+    let l = l.views();
+    let index = Index::of(interp, right_cols, right.rows.len(), rk)?;
+    let r = index.views();
+    let (dict, by) = (&index.dict, &index.by);
     let group = by_blocks(left.rows.len(), |row| {
-        dict.find(hash(&l, row, &by), |first| same_key(&r, first, &l, row))
+        dict.find(hash(&l, row, by), |first| same_key(&r, first, &l, row))
             .unwrap_or(NONE)
     });
     Some(Matched {
         group,
-        groups,
+        groups: index.groups.clone(),
         cols: Rc::clone(cols),
         right: Rc::clone(right_cols),
     })
+}
+
+/// The rows of a join's right table by key.
+pub(crate) struct Index {
+    /// The key columns, kept: they tell the index from another's.
+    of: Vec<Rc<Col>>,
+    keys: Vec<Cells>,
+    by: Seed,
+    dict: Dict,
+    groups: Groups,
+}
+
+impl std::fmt::Debug for Index {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Index").finish_non_exhaustive()
+    }
+}
+
+impl Index {
+    /// That of the columns `keys` of a table of `rows` rows: the one of the step before when the tables
+    /// joined come in pieces ([`Interp::indexed`]).
+    fn of(interp: &Interp, cols: &[Rc<Col>], rows: usize, keys: &[usize]) -> Option<Rc<Self>> {
+        let of: Vec<Rc<Col>> = keys
+            .iter()
+            .map(|&k| cols.get(k).cloned())
+            .collect::<Option<_>>()?;
+        let mut kept = interp.indexed.as_ref().map(|k| k.borrow_mut());
+        if let Some(kept) = &kept {
+            let same =
+                |i: &&Rc<Self>| i.of.len() == of.len() && i.of.iter().zip(&of).all(|(a, b)| Rc::ptr_eq(a, b));
+            if let Some(i) = kept.iter().find(same) {
+                return Some(Rc::clone(i));
+            }
+        }
+        let cells: Vec<Cells> = Keys::of(cols, keys)?.0.into_iter().map(Cow::into_owned).collect();
+        let by = Seed::new();
+        let views: Vec<View<'_>> = cells.iter().map(Cells::view).collect();
+        let (dict, groups) = dictionary(&views, rows, &by);
+        let made = Rc::new(Self {
+            of,
+            keys: cells,
+            by,
+            dict,
+            groups,
+        });
+        if let Some(kept) = &mut kept {
+            kept.push(Rc::clone(&made));
+        }
+        Some(made)
+    }
+
+    fn views(&self) -> Vec<View<'_>> {
+        self.keys.iter().map(Cells::view).collect()
+    }
+}
+
+/// Which rows of `t` have the keys `keys` of some row of `other` by its columns `others`: the numbers of
+/// those rows; `None` when only the evaluator compares them.
+pub(crate) fn rows_matched(
+    interp: &Interp,
+    t: &Table,
+    keys: &[usize],
+    other: &Table,
+    others: &[usize],
+) -> Option<Vec<u32>> {
+    let (cols, other_cols) = (interp.all_cols(t)?, interp.all_cols(other)?);
+    let l = Keys::of(cols, keys)?;
+    let l = l.views();
+    let index = Index::of(interp, other_cols, other.rows.len(), others)?;
+    let r = index.views();
+    let (dict, by) = (&index.dict, &index.by);
+    let is = by_blocks(t.rows.len(), |row| {
+        dict.find(hash(&l, row, by), |first| same_key(&r, first, &l, row))
+            .is_ok()
+    });
+    Some(
+        (0u32..)
+            .zip(is)
+            .filter(|(_, is)| *is)
+            .map(|(row, _)| row)
+            .collect(),
+    )
 }
 
 /// The steps the evaluator counts to match the rows of `left` and `right`.
@@ -878,7 +1152,7 @@ pub(super) fn match_steps(left: &Table, right: &Table) -> u64 {
 }
 
 /// Which of `n` groups some row of `group` has.
-pub(super) fn seen(group: &[u32], n: usize) -> Vec<bool> {
+pub(crate) fn seen(group: &[u32], n: usize) -> Vec<bool> {
     let mut seen = vec![false; n];
     for &g in group {
         if let Some(s) = seen.get_mut(g as usize) {
@@ -949,8 +1223,8 @@ pub(super) fn nested_join(
     out.push(Rc::new(Col::Nested(Nested {
         right: Rc::clone(right),
         group,
-        starts: Rc::new(m.groups.starts),
-        rows: Rc::new(m.groups.rows),
+        starts: m.groups.starts,
+        rows: m.groups.rows,
     })));
     Ok(Some(Rows::of_cols(rows, out)))
 }

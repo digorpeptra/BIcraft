@@ -1,4 +1,4 @@
-//! Three-way merge of one TMDL document by object (`docs/diff.md`, "Merging branches"): entries
+//! Three-way merge of one TMDL document by object (`docs/dev/diff.md`, "Merging branches"): entries
 //! are matched by kind and name, then by `lineageTag`, and merged one property at a time; ours'
 //! text and order are kept for everything theirs did not change.
 //! Role: merge tmdl

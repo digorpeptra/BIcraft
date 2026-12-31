@@ -117,7 +117,7 @@ pub const DEFAULT_MAX_BYTES: u64 = 1 << 30;
 ///
 /// RLE runs legitimately describe many rows in a few bytes (a constant column of any length
 /// is a single 8-byte run), so the input size cannot bound the output. These caps do, and
-/// they are checked before the memory is allocated (docs/fuzzing.md, F2).
+/// they are checked before the memory is allocated (docs/dev/fuzzing.md, F2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Maximum rows of one column.

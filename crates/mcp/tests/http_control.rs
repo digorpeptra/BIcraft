@@ -1,5 +1,5 @@
-//! The UI control channel relayed by `bicraft-cli serve --viewer-control` (docs/web-deployment.md,
-//! "UI control channel"; docs/webui.md): an editor's agent sends a request with its credential
+//! The UI control channel relayed by `bicraft-cli serve --viewer-control` (docs/server/web-deployment.md,
+//! "UI control channel"; docs/dev/webui.md): an editor's agent sends a request with its credential
 //! and the control token, the server hands it to that identity's app page over the page's event
 //! stream, and the page's reply is the agent's answer. The page is played by raw HTTP, as the
 //! browser shell (`apps/bicraft-web`) talks to the server.

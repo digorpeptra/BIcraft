@@ -1,10 +1,10 @@
-//! The operators of the plan by blocks (`docs/batch-evaluation.md`): a scalar is computed for every row of a
+//! The operators of the plan by blocks (`docs/dev/batch-evaluation.md`): a scalar is computed for every row of a
 //! frame at once, a table for every row of one that asks, each different thing asked for being done once.
 //!
 //! Role: evaluate dax-expression row
 
 use bicraft_env::seams::Seam;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem::take;
 use std::rc::Rc;
@@ -44,15 +44,25 @@ const MAX_PAIRS: usize = 1 << 27;
 const IN_ORDER: Seam = Seam::new("batch::run::IN_ORDER", 1 << 12);
 /// Most rows of a join whose cells can be dealt with a part at a time: some 400 MB with what is made of them.
 const MOST_AT_ONCE: Seam = crate::preview::seam("batch::run::MOST_AT_ONCE", 1 << 24, 1 << 11);
+/// Times that each row of a table is seen, on average, from which what is computed for it is computed once.
+const SEEN: Seam = crate::preview::seam("batch::run::SEEN", 2, 1);
 /// Most rows read again because the memory of the query holds the cells of a question in parts only, some seconds of
 /// scans, or [`READS_AGAIN`] of the whole table. Hundreds of thousands of cells asked one by one would take hours to say
 /// what one refusal does.
 const MOST_READ_AGAIN: usize = crate::preview::limit(1 << 29, 1 << 23);
 const READS_AGAIN: usize = 64;
+/// Most times that a row alone is refused memory before what holds it is no longer asked again: each level of measures
+/// nested in one another would ask all those under it again.
+const ALONE_REFUSED: usize = 64;
 /// Most rows that those of `f` see together: a row alone is in no smaller parts.
 fn most_seen(f: &Frame) -> usize {
     if f.n > 1 { MOST_AT_ONCE.get() } else { MAX_PAIRS }
 }
+/// Combinations of the values of a filter's columns that one number tells apart: past them the filter looks each row's up by its
+/// values, and what it keeps is added up from a scan by its columns.
+const NUMBERED: Seam = crate::preview::seam("batch::run::NUMBERED", usize::MAX >> 1, 1 << 9);
+/// Rows of such a filter from which that is worth a scan.
+const PAIRED: Seam = crate::preview::seam("batch::run::PAIRED", 1 << 10, 1);
 /// Why a join is not made whole.
 const TOO_MANY: &str = "more than 134217728 rows made by the query itself (CROSSJOIN, GENERATE, a join): \
                          filter its tables before they are put together";
@@ -145,6 +155,8 @@ pub(super) struct Frame {
     maps: RefCell<Vec<(Rc<Frame>, Map)>>,
     /// One row whose filters are all common ones (`preview_eval_batch_single.rs`).
     single: bool,
+    /// The moment ([`Run::moment`]) from which something is remembered for it; 0: nothing is.
+    remembered: Cell<u64>,
 }
 
 impl Ctx {
@@ -232,6 +244,7 @@ impl Frame {
             root: false,
             maps: RefCell::default(),
             single: false,
+            remembered: Cell::new(0),
         })
     }
 
@@ -263,6 +276,7 @@ impl Frame {
             root: false,
             maps: RefCell::default(),
             single: true,
+            remembered: Cell::new(0),
         })
     }
 
@@ -335,6 +349,9 @@ struct Needs {
     /// filtered.
     freed: HashSet<ColId>,
     loose: bool,
+    /// It asks which filters there are, or by what the cells are told: one answer for the rows of a frame, another for those
+    /// of another level.
+    framed: bool,
     /// What it defines itself.
     own_rows: HashSet<Rows>,
     own_slots: HashSet<Slot>,
@@ -352,6 +369,11 @@ pub(super) struct Run<'r, 'c, 'a> {
     filters: Vec<Filtering>,
     rows: Vec<Option<(Rc<Frame>, Rel)>>,
     slots: Vec<Option<Held>>,
+    /// From when each slot is of its frame, and from when it is made ([`Run::moment`]).
+    since: Vec<(u64, u64)>,
+    /// How many things were remembered or defined so far: what is there before something is told by it alone, whatever
+    /// there is ([`Run::holding`]).
+    moment: u64,
     /// Table variables as a filter reads them where roles hide a blank member ([`Run::listed_in_a_filter`]).
     filled: Vec<(Slot, Rc<Frame>, Tables)>,
     /// The columns of the model read, and their codes by row.
@@ -381,10 +403,16 @@ pub(super) struct Run<'r, 'c, 'a> {
     whole: HashSet<Rows>,
     /// The iterators over a table's rows that the store may be asked for whole, and the conditions on them.
     asked: HashMap<Rows, Rc<Expr>>,
+    /// Relationships may be turned on or off: which tables a row leads to is not one thing for the whole question.
+    turns: bool,
     /// The value of each iterator over the rows of a group, by where its expression is, in the frame of the groups.
     folded: Vec<(usize, Rc<Frame>, Column)>,
     /// What a column that rows lead to is, in the rows of a frame that are its values.
     led_to: Option<(Rc<Frame>, ColId, Column)>,
+    /// What leaves out cells of the grouping that is about to be made, as their values are.
+    sieve: Option<plain::Sieve>,
+    /// Whether the place of a row among those that tie is seen: a list is then in the order the store gives it.
+    in_turn: bool,
     /// The columns summed, and whether their sums are exact however they are added.
     summed: Vec<(ColId, bool)>,
     orders: Vec<(ColId, lists::Order)>,
@@ -404,8 +432,12 @@ pub(super) struct Run<'r, 'c, 'a> {
     measures: Vec<(Rc<Frame>, usize, Column)>,
     /// Those that the measures deep in others gave, by what their frame holds: the same filters come back by many paths.
     deep: HashMap<Deep, Column>,
-    /// The bytes of these.
+    /// The bytes of these, and in how many rows they are together.
     deep_bytes: usize,
+    deep_rows: usize,
+    /// The filters that `ALLSELECTED` goes back to, each a number, and that of each row of the last frames it was asked in.
+    back_numbers: HashMap<(Vec<u64>, RelKey), u32>,
+    back_at: Vec<(Rc<Frame>, Codes)>,
     named: Vec<NamedBefore>,
     /// Most pairs of a row and a cell that may be made now: fewer where the cells can be taken a part at a time.
     most: usize,
@@ -424,10 +456,24 @@ pub(super) struct Run<'r, 'c, 'a> {
     in_part: bool,
     /// The values of the columns of the next grouping made that it is asked for alone.
     within: regions::Region,
+    /// How many times a row alone was refused memory ([`ALONE_REFUSED`]).
+    alone_refused: usize,
     /// The tables that filter the rows asked one by one, made for all of them (`preview_eval_batch_single.rs`).
     given: Vec<single::Given>,
     /// What the cells being made are of a grouping's: the filters that list them (`preview_eval_batch_leading.rs`).
     some: Vec<Filter>,
+    /// While the levels of a grouping are made one after the other: what the finer ones gave (`preview_eval_batch_finer.rs`).
+    finer: Option<finer::Finer>,
+    /// The rows whose own filters say more than their columns, while what an expression reads is looked for.
+    goes_within: Option<finer::Within>,
+    /// What the aggregation made last added up in each cell, before it was rounded, where levels are to come.
+    partial: Option<finer::Partial>,
+    /// The body of the iterator over these rows in each row of its table, while the question is halved.
+    in_rows: Option<(Rows, Column)>,
+    /// The iterator whose rows are not added in a pass by their own values, while the question is halved.
+    no_pass: Option<Rows>,
+    /// Whether half of a question is being asked.
+    halved: bool,
 }
 
 /// The value of a measure in the rows of a frame, the row contexts around it being filters.
@@ -442,10 +488,9 @@ struct NamedBefore {
 struct Holding {
     reserved: usize,
     read: HashSet<ColId>,
-    /// The frames that something is remembered for.
-    frames: HashSet<*const Frame>,
-    /// The frame of each variable that has a value, and whether it is made.
-    slots: Vec<Option<(*const Frame, bool)>>,
+    /// What was remembered for a frame, and the variables that had a value: those of this moment and before. (One is taken for
+    /// each expression inside of another: a copy of them all would cost the square of how deep measures are nested.)
+    moment: u64,
     /// The combinations listed, and the tables whose equal rows are numbered.
     listed: HashSet<*const Combos>,
     classes: HashSet<TabId>,
@@ -499,17 +544,35 @@ struct Combined {
 
 /// Most things remembered of each kind.
 const REMEMBERED: Seam = Seam::new("batch::run::REMEMBERED", 32);
+/// In how many rows together what the deep measures gave is still held once the rows of a part are done with.
+const DEEP_LEFT: Seam = Seam::new("batch::run::DEEP_LEFT", 1 << 16);
 
-/// Keeps `what`, in the place of the oldest when they are many.
 /// A measure, and all that its values in a frame depend on: the filters common to its rows, and the codes each has in the
 /// columns that tell them apart.
 #[derive(PartialEq, Eq, Hash)]
 struct Deep {
+    /// Its place among those referred to: it is written once for the rows of an iterator, once for the others.
+    at: usize,
     of: super::super::shared::Met,
     rows: usize,
-    by: Vec<(ColId, Vec<u32>)>,
+    by: Vec<(ColId, RowsOf)>,
+    /// What `ALLSELECTED` goes back to in each row, where it is read among filters of rows or groups ([`Run::back_numbers`]).
+    back: Option<RowsOf>,
 }
 
+/// A number for each row, hashed by one pass over them.
+#[derive(PartialEq, Eq)]
+struct RowsOf(Arc<Vec<u32>>);
+
+impl std::hash::Hash for RowsOf {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        const ODD: u64 = 0x9E37_79B9_7F4A_7C15;
+        let of = |h: u64, x: &u32| (h.rotate_left(5) ^ u64::from(*x)).wrapping_mul(ODD);
+        state.write_u64(self.0.iter().fold(ODD, of));
+    }
+}
+
+/// Keeps `what`, in the place of the oldest when they are many.
 fn remember<R>(of: &mut Vec<R>, what: R) {
     if of.len() >= REMEMBERED.get() {
         of.remove(0);
@@ -542,6 +605,8 @@ const TEXT_ROW: usize = 256;
 thread_local! {
     /// The bytes of decoded values that questions of this thread reserved.
     pub(super) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The things noted one by one of what was held ([`Run::holding`]) on this thread.
+    pub(super) static NOTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Bytes of a set such as `_of` that has room for `n` values: its places are a power of two, an eighth of them free at least, each
@@ -625,7 +690,7 @@ fn through(outer: &Map, inner: &Map) -> Map {
 }
 
 /// Whether the argument `e` of `CALCULATE` turns relationships on or off.
-fn changes_relationships(e: &Expr) -> bool {
+pub(super) fn changes_relationships(e: &Expr) -> bool {
     matches!(e, Expr::Call { name, .. }
         if name.eq_ignore_ascii_case("USERELATIONSHIP") || name.eq_ignore_ascii_case("CROSSFILTER"))
 }
@@ -720,7 +785,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         eng: &'r mut Engine<'c, 'a>,
         known: Known,
         env: Env,
-        (slots, whole, asked): super::plan::Numbered,
+        (slots, whole, asked, turns): super::plan::Numbered,
         items: Rc<Vec<super::plan::Referred>>,
         (iterated, items_shown): (Vec<(Rows, super::plan::Shape)>, bool),
     ) -> Self {
@@ -730,6 +795,8 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             env,
             rows: vec![None; slots],
             slots: vec![None; slots],
+            since: vec![(0, 0); slots],
+            moment: 0,
             filled: Vec::new(),
             dicts: HashMap::new(),
             decoded: HashMap::new(),
@@ -746,8 +813,11 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             in_ranges: false,
             whole,
             asked,
+            turns,
             folded: Vec::new(),
             led_to: None,
+            sieve: None,
+            in_turn: false,
             summed: Vec::new(),
             orders: Vec::new(),
             items,
@@ -761,6 +831,9 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             measures: Vec::new(),
             deep: HashMap::new(),
             deep_bytes: 0,
+            deep_rows: 0,
+            back_numbers: HashMap::new(),
+            back_at: Vec::new(),
             named: Vec::new(),
             most: MAX_PAIRS,
             written: vec![None; slots],
@@ -770,7 +843,14 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             halves_beneath: false,
             in_part: false,
             within: Vec::new(),
+            alone_refused: 0,
             given: Vec::new(),
+            finer: None,
+            goes_within: None,
+            partial: None,
+            in_rows: None,
+            no_pass: None,
+            halved: false,
             top: Self::outermost(),
             filters: Vec::new(),
             some: Vec::new(),
@@ -820,8 +900,29 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
     }
 
     fn hold(&mut self, slot: Slot, held: Held) {
-        if let Some(s) = self.slots.get_mut(slot) {
+        self.moment = self.moment.saturating_add(1);
+        let now = self.moment;
+        if let (Some(s), Some((from, made))) = (self.slots.get_mut(slot), self.since.get_mut(slot)) {
+            let (at, is_made) = held.made_for();
+            let (same, was_made) = match s.as_ref().map(Held::made_for) {
+                Some((was, was_made)) => (was == at, was_made),
+                None => (false, false),
+            };
+            if !same {
+                *from = now;
+            }
+            if !same || (is_made && !was_made) {
+                *made = now;
+            }
             *s = Some(held);
+        }
+    }
+
+    /// Something is remembered for `f` from now on.
+    fn remembers(&mut self, f: &Frame) {
+        self.moment = self.moment.saturating_add(1);
+        if f.remembered.get() == 0 {
+            f.remembered.set(self.moment);
         }
     }
 
@@ -830,6 +931,11 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         if let Some(s) = self.written.get_mut(slot) {
             *s = Some((Rc::clone(f), Rc::clone(t)));
         }
+    }
+
+    /// Notes that a question is asked where `fc` turns relationships on or off, when it does.
+    pub(super) fn under_relationships(&mut self, fc: &FCtx) {
+        self.turns |= !fc.rels.is_empty();
     }
 
     /// The frame of a question asked under the filters `fc`.
@@ -1026,18 +1132,21 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
 
     /// What is reserved, which columns are read and what is remembered so far, for [`Run::let_go`].
     fn holding(&self) -> Holding {
-        let frames = (self.aggs.iter().map(|(f, ..)| f))
-            .chain(self.lists.iter().map(|(f, ..)| f))
-            .chain(self.turned.iter().map(|(f, ..)| f))
-            .chain(self.measures.iter().map(|(f, ..)| f))
-            .chain(self.named.iter().map(|m| &m.at));
+        #[cfg(test)]
+        NOTED.with(|n| {
+            let each = [
+                self.codes.len(),
+                self.listed.len(),
+                self.classes.len(),
+                self.few.len(),
+                self.shown.len(),
+            ];
+            n.set(n.get() + each.iter().sum::<usize>());
+        });
         Holding {
             reserved: self.held.len(),
             read: self.codes.keys().copied().collect(),
-            frames: frames.map(Rc::as_ptr).collect(),
-            slots: (self.slots.iter())
-                .map(|s| s.as_ref().map(Held::made_for))
-                .collect(),
+            moment: self.moment,
             listed: self.listed.iter().map(|l| Rc::as_ptr(&l.combos)).collect(),
             classes: self.classes.keys().copied().collect(),
             few: (self.few.iter().map(|(_, r, _)| r))
@@ -1053,33 +1162,45 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
     /// the variables defined before: what is left of these is reserved as it is, with nothing else.
     fn let_go(&mut self, before: Holding) -> Out<()> {
         self.moved.clear();
-        let there = |f: &Rc<Frame>| before.frames.contains(&Rc::as_ptr(f));
+        let since = |f: &Frame| f.remembered.get() > before.moment;
+        let there = |f: &Rc<Frame>| !since(f);
+        let frames = (self.aggs.iter().map(|(f, ..)| f))
+            .chain(self.lists.iter().map(|(f, ..)| f))
+            .chain(self.turned.iter().map(|(f, ..)| f))
+            .chain(self.measures.iter().map(|(f, ..)| f))
+            .chain(self.named.iter().map(|m| &m.at))
+            .chain(self.back_at.iter().map(|(f, _)| f));
+        let gone: Vec<Rc<Frame>> = frames.filter(|f| since(f)).map(Rc::clone).collect();
         self.aggs.retain(|(f, ..)| there(f));
         self.lists.retain(|(f, ..)| there(f));
         self.turned.retain(|(f, ..)| there(f));
         self.measures.retain(|(f, ..)| there(f));
         self.named.retain(|m| there(&m.at));
+        gone.iter().for_each(|f| f.remembered.set(0));
         self.listed
             .retain(|l| before.listed.contains(&Rc::as_ptr(&l.combos)));
         self.few.retain(|(_, r, _)| before.few.contains(&Arc::as_ptr(r)));
         self.shown
             .retain(|(_, r, _)| before.few.contains(&Arc::as_ptr(r)));
+        self.back_at.retain(|(f, _)| there(f));
+        // (what deep measures gave in many rows is made again)
+        if self.deep_rows > DEEP_LEFT.get() {
+            self.deep.clear();
+            self.deep_rows = 0;
+            self.deep_bytes = 0;
+        }
         let filled = self.filled.iter().skip(before.filled);
         let mut bytes = filled.fold(self.deep_bytes.saturating_sub(before.deep), |s, (.., t)| {
             s.saturating_add(t.bytes())
         });
-        for (i, slot) in self.slots.iter_mut().enumerate() {
+        for (slot, (from, made)) in self.slots.iter_mut().zip(&self.since) {
             let Some(held) = slot else { continue };
-            let (now, made) = held.made_for();
-            match before.slots.get(i).copied().flatten() {
-                // (one that was to be made when read, and was)
-                Some((was, there)) if was == now => {
-                    if made && !there {
-                        bytes = bytes.saturating_add(held.bytes());
-                    }
-                }
+            if *from > before.moment {
                 // (one of the rows let go of, which nothing else reads)
-                _ => *slot = None,
+                *slot = None;
+            } else if *made > before.moment {
+                // (one that was to be made when read, and was: one that is not made takes nothing)
+                bytes = bytes.saturating_add(held.bytes());
             }
         }
         self.held.truncate(before.reserved);
@@ -1346,19 +1467,25 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
 
     fn needs_of_x(&mut self, x: &X, gone: &HashSet<ColId>, n: &mut Needs) {
         match x {
+            X::Const(_) | X::Raised(_) => {}
             // (what is filtered, and by what the cells are told, is the same for the rows of a frame)
-            X::Const(_) | X::Raised(_) | X::Scoped(_) => {}
-            X::Filtered(_) | X::Crossed(_) => n.loose = true,
+            X::Scoped(_) => n.framed = true,
+            X::Filtered(_) | X::Crossed(_) => {
+                n.framed = true;
+                n.loose = true;
+            }
             // (each row has its own)
             X::Random => (n.shown, n.drawn) = (true, true),
             X::Over(o) => self.needs_over(o, gone, n),
             // (it sees the filter context alone)
             X::Referred(_) | X::Format(_) => {
+                n.framed = true;
                 n.reads(None, gone);
                 n.turns = true;
                 n.shown |= self.items_shown;
             }
             X::Under(t, xs) => {
+                n.framed = true;
                 xs.iter().for_each(|x| self.needs_x(x, gone, n));
                 let gone = self.needs_calc(&t.at, gone, n);
                 n.reads(None, &gone);
@@ -1452,6 +1579,68 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         own || depth > MAX_EXPR_DEPTH || inside(e).into_iter().any(|x| self.may_turn(x, d))
     }
 
+    /// The columns that the rows of `t` filter: its own, and those of the tables they lead to where that is one thing for the whole question.
+    fn filtered_by_rows(&self, t: TabId) -> HashSet<ColId> {
+        match self.turns {
+            true => self.eng.table_cols(t).into_iter().collect(),
+            false => self.eng.expanded_cols(t),
+        }
+    }
+
+    /// The columns whose filters the arguments of `c` that depend on a row replace.
+    fn replaced_by_arguments(&self, c: &Calc) -> HashSet<ColId> {
+        let mut gone: HashSet<ColId> = HashSet::new();
+        gone.extend(c.set.iter().filter(|(.., keep)| !keep).map(|(c, ..)| *c));
+        gone.extend(c.when.iter().filter(|(.., keep)| !keep).map(|(c, ..)| *c));
+        for k in c.kept.iter().filter(|k| !k.keep) {
+            match &k.keeps {
+                Keeps::Nothing => {}
+                Keeps::Column(_, c) => gone.extend([*c]),
+                Keeps::Rows(t) => gone.extend(self.filtered_by_rows(*t)),
+                Keeps::Several(_, of) | Keeps::Across(of) => {
+                    let cols: HashSet<ColId> = of.iter().map(|(_, c)| *c).collect();
+                    // (one column twice is a filter of another kind)
+                    if cols.len() > 1 {
+                        gone.extend(cols);
+                    }
+                }
+            }
+        }
+        gone
+    }
+
+    /// The row contexts of `c` that filter something in the end: the columns of the others are all replaced by a filter argument, or
+    /// by a row further in (`RANKX(ALL(T[Key]), [M])` in the rows of `T[Key]`).
+    fn left_as_filters<'x>(&self, c: &'x Calc) -> Vec<&'x super::plan::Turned> {
+        if c.of_group || !c.selected.is_empty() {
+            return c.rows.iter().collect();
+        }
+        let of_rows = |t: TabId| self.filtered_by_rows(t);
+        let mut gone = self.replaced_by_arguments(c);
+        let mut whole: Vec<TabId> = Vec::new();
+        let mut left = Vec::with_capacity(c.rows.len());
+        for r in c.rows.iter().rev() {
+            let replaced = match r.model {
+                Some(t) => {
+                    let replaced = whole.contains(&t) || !self.turns && of_rows(t).is_subset(&gone);
+                    whole.push(t);
+                    gone.extend(of_rows(t));
+                    replaced
+                }
+                None => {
+                    let replaced = r.cols.iter().all(|(_, c)| gone.contains(c));
+                    gone.extend(r.cols.iter().map(|(_, c)| *c));
+                    replaced
+                }
+            };
+            if !replaced {
+                left.push(r);
+            }
+        }
+        left.reverse();
+        left
+    }
+
     /// The columns whose filters `CALCULATE` replaces, with those already replaced.
     fn needs_calc(&mut self, c: &Calc, gone: &HashSet<ColId>, n: &mut Needs) -> HashSet<ColId> {
         let mut now = gone.clone();
@@ -1463,7 +1652,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         for e in &c.same {
             now.extend(self.freed_by(&e.written));
         }
-        for r in &c.rows {
+        for r in self.left_as_filters(c) {
             match r.model {
                 Some(_) => {
                     n.whole.insert(r.rows);
@@ -1473,23 +1662,23 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             // (a filter on more columns than those of a group is there still)
             if !c.of_group {
                 now.extend(r.cols.iter().map(|(_, c)| *c));
+                // (a row of a table filters those it leads to as well)
+                now.extend(r.model.iter().flat_map(|t| self.filtered_by_rows(*t)));
+            }
+            if let Some(w) = self.goes_within.as_ref().filter(|w| w.is(r)) {
+                now.extend(&w.implied);
             }
         }
-        for (c, _, x, keep) in &c.set {
+        for (_, _, x, _) in &c.set {
             self.needs_x(x, gone, n);
-            if !keep {
-                now.insert(*c);
-            }
         }
         for (_, _, x, _) in &c.when {
             self.needs_x(x, gone, n);
         }
         for k in &c.kept {
             self.needs_t(&k.table, gone, n);
-            if let (Keeps::Column(_, c), false) = (&k.keeps, k.keep) {
-                now.insert(*c);
-            }
         }
+        now.extend(self.replaced_by_arguments(c));
         now
     }
 
@@ -1541,6 +1730,24 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         let Expr::Call { name, args, .. } = e else {
             return Vec::new();
         };
+        // (every column of the table and of those its rows lead to, but those named)
+        if name.eq_ignore_ascii_case("ALLEXCEPT") {
+            let mut args = args.iter();
+            let Some(Some(Expr::Name { name, .. })) = args.next() else {
+                return Vec::new();
+            };
+            let kept = args.map(|a| match a {
+                Some(Expr::Column {
+                    table: Some(t), name, ..
+                }) => self.eng.col_id(t, name),
+                _ => None,
+            });
+            let (Some(t), Some(kept)) = (self.eng.table_id(name), kept.collect::<Option<HashSet<_>>>())
+            else {
+                return Vec::new();
+            };
+            return self.eng.expanded_cols(t).difference(&kept).copied().collect();
+        }
         if !["ALL", "REMOVEFILTERS"]
             .iter()
             .any(|n| name.eq_ignore_ascii_case(n))
@@ -1668,6 +1875,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
     }
 
     fn needs_over(&mut self, o: &super::plan::Over, gone: &HashSet<ColId>, n: &mut Needs) {
+        n.framed = true;
         for w in &o.tables {
             n.own_rows.insert(w.rows);
             self.needs_t(&w.table, gone, n);
@@ -1702,6 +1910,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             turns: needs.turns,
             shown: needs.shown,
             drawn: needs.drawn,
+            framed: needs.framed,
             ..Needs::default()
         };
         let mut left: Vec<Slot> = needs.slots.iter().copied().collect();
@@ -1719,6 +1928,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             all.whole.extend(own.whole);
             all.shown |= own.shown;
             all.drawn |= own.drawn;
+            all.framed |= own.framed;
             all.turns |= own.turns;
             if let Some(gone) = &own.context {
                 own.tabs.iter().for_each(|t| all.reads(Some(*t), gone));
@@ -1978,6 +2188,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             return Ok((Rc::clone(made), None));
         }
         let (made, err) = self.filtered_by(c, None, f)?;
+        self.remembers(f);
         remember(&mut self.turned, (Rc::clone(f), rows, Rc::clone(&made)));
         Ok((made, err))
     }
@@ -2102,6 +2313,16 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         // (one for all the rows, where they are no lists)
         let mut same: Vec<(Vec<Filter>, bool)> = Vec::new();
         for (i, (k, at)) in c.kept.iter().zip(&c.places.kept).enumerate() {
+            if f.n > 1 && !self.is_given(c) {
+                let less = match &k.keeps {
+                    Keeps::Rows(home) => spared.get(home),
+                    _ => None,
+                };
+                if let Some(own) = self.kept_between(k, less, f)? {
+                    kept.push((own, k.keep));
+                    continue;
+                }
+            }
             let t = self.kept_table(c, i, f)?;
             // (what `ALLSELECTED` gives, the same for all the rows, is a filter of the store)
             if matches!(k.table, T::Shown(_))
@@ -2134,7 +2355,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         base.filters.extend(f.ctx.links.iter().cloned());
         let (mut by, mut tests) = (f.ctx.by.clone(), f.ctx.when.clone());
         let (mut among, mut rowed) = (f.ctx.among.clone(), f.ctx.rowed.clone());
-        for r in &c.rows {
+        for r in self.left_as_filters(c) {
             let mut cols: HashSet<ColId> = r.cols.iter().map(|(_, c)| *c).collect();
             let mut turned_rows: Option<Rowed> = None;
             let turned: Vec<By> = match r.model {
@@ -2921,14 +3142,18 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 let had = (f.n > 0 && !f.single && self.eng.mem.on()).then(|| self.holding());
                 match (roomy_in(self, |r| &mut *r.eng, |r| r.scalar_at_once(x, f)), had) {
                     (Err(Stop::Failed(e)), Some(had)) if super::wants_memory(&e) => {
-                        if !self.may_halve(x) {
+                        if self.alone_refused >= ALONE_REFUSED || !self.may_halve(x) {
                             return Err(Stop::Failed(e));
                         }
                         self.goes_one_by_one(TOO_MANY, f, before);
                         self.let_go(had)?;
                         if f.n == 1 {
                             let alone = self.alone(f, 0)?;
-                            return self.scalar(x, &alone);
+                            let made = self.scalar(x, &alone);
+                            if matches!(&made, Err(Stop::Failed(e)) if super::wants_memory(e)) {
+                                self.alone_refused = self.alone_refused.saturating_add(1);
+                            }
+                            return made;
                         }
                         let halves = self.halves_for_room(f, true, |run, part| run.scalar(x, part))?;
                         return self.halves_joined(halves, f.n);
@@ -2957,7 +3182,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
     }
 
     fn scalar_at_once(&mut self, x: &X, f: &Rc<Frame>) -> Out<Column> {
-        let n = f.n;
+        let (n, asked) = (f.n, x);
         // (a part that no cell takes, `IF`'s other side: nothing is read for it, from a DirectQuery table's source least of all)
         if n == 0 {
             return Ok(Column::constant(V::Blank));
@@ -3027,6 +3252,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 }
                 let made = self.in_named(name, |run| run.scalar(x, f));
                 let made = made?.of_measure(name);
+                self.remembers(f);
                 remember(
                     &mut self.named,
                     NamedBefore {
@@ -3135,10 +3361,23 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 if let Some(inner) = self.under_rows(c, x, f)? {
                     return self.scalar(x, &inner);
                 }
+                // (rows that differ in nothing it reads are one: a filter may replace all that tells them apart)
+                if f.n > 1 && !f.single && !c.kept.is_empty() {
+                    let needs = self.needs(|r, n| r.needs_x(asked, &HashSet::new(), n));
+                    if needs.rows.is_empty() && needs.whole.is_empty() && needs.slots.is_empty() {
+                        let (g, map) = self.narrowed(f, &needs)?;
+                        if g.n.saturating_mul(2) <= f.n {
+                            let made = self.scalar(asked, &g)?;
+                            return self.at(&made, &map);
+                        }
+                    }
+                }
+                let given = self.given.len();
                 if let Some(made) = self.by_pair(c, f)? {
                     return Ok(made);
                 }
                 let (inner, err) = self.calculated_x(c, x, f)?;
+                self.given.truncate(given);
                 self.scalar(x, &inner)?.after(err)
             }
             // (of one table a value is looked for once whatever rows repeat it: they are not told apart first)
@@ -3155,24 +3394,43 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             _ => {
                 // over tables: once for each different thing they depend on
                 let needs = self.needs(|r, n| r.needs_x(x, &HashSet::new(), n));
-                let (g, map) = self.narrowed(f, &needs)?;
-                let made = self.over_in_parts(x, &g)?;
-                self.at(&made, &map)?
+                self.beside_finer(
+                    finer::Of::At(std::ptr::from_ref(x).addr()),
+                    Some(x),
+                    &needs,
+                    f,
+                    |run| {
+                        let (g, map) = run.narrowed(f, &needs)?;
+                        let made = run.over_in_parts(x, &g)?;
+                        run.partial_at(&map);
+                        run.at(&made, &map)
+                    },
+                )?
             }
         })
     }
 
-    /// [`ByPair`], where the table that filters differs by row and each of its columns has one value in a row of the table
+    /// [`ByPair`], where the table that filters differs by row, or has more columns than a number tells apart, and each of its columns has one value in a row of the table
     /// aggregated; `None`: it does not, or the pairs are too many to be made at once.
     fn by_pair(&mut self, c: &Calc, f: &Rc<Frame>) -> Out<Option<Column>> {
-        let (Some(by), [kept], true) = (&c.by_pair, c.kept.as_slice(), f.n > 1 && !f.single) else {
+        let (Some(by), [kept], true) = (&c.by_pair, c.kept.as_slice(), !f.single) else {
             return Ok(None);
         };
-        if self
-            .needs(|r, n| r.needs_t(&kept.table, &HashSet::new(), n))
-            .none()
-        {
-            return Ok(None);
+        let alike = f.n <= 1
+            || self
+                .needs(|r, n| r.needs_t(&kept.table, &HashSet::new(), n))
+                .none();
+        // (one table for all is a filter, whose rows are kept here for it)
+        if alike {
+            let t = self.as_an_argument(f, |run, f| run.table(&kept.table, f))?;
+            let mut all = 1usize;
+            for c in &by.cols {
+                all = all.saturating_mul(self.dict(*c)?.len().max(1));
+            }
+            if all <= NUMBERED.get() || t.rel.n < PAIRED.get() || t.err.is_some() {
+                self.give(c, f, t);
+                return Ok(None);
+            }
         }
         for col in &by.cols {
             // (rows without a match are let in by a filter, even an empty one, where a role hides the blank they lead to)
@@ -3286,6 +3544,14 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
     /// [`Run::over`], half of the rows of `f` after the other where their tables have too many rows together, each half
     /// letting go of them.
     fn over_in_parts(&mut self, x: &X, f: &Rc<Frame>) -> Out<Column> {
+        let was = (self.in_rows.take(), self.no_pass.take(), self.halved);
+        self.halved = false;
+        let made = self.over_or_halves(x, f);
+        (self.in_rows, self.no_pass, self.halved) = was;
+        made
+    }
+
+    fn over_or_halves(&mut self, x: &X, f: &Rc<Frame>) -> Out<Column> {
         let was = std::mem::replace(&mut self.most, most_seen(f));
         let before = self.holding();
         let made = self.over(x, f);
@@ -3294,8 +3560,13 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             Err(Stop::Refused(TOO_MANY)) if f.n > 1 => self.let_go(before)?,
             made => return made,
         }
-        let halves = self.halves(f, |run, part| run.over_in_parts(x, part))?;
-        self.halves_joined(halves, f.n)
+        self.halved = true;
+        let [(first, a), (second, b)] = self.halves(f, |run, part| {
+            let made = run.over_or_halves(x, part)?;
+            Ok((made, run.partial.take()))
+        })?;
+        self.partial = a.zip(b).and_then(|(a, b)| a.then(b));
+        self.halves_joined([first, second], f.n)
     }
 
     /// The scalars made of tables, in each row of `f`.
@@ -3315,6 +3586,9 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 if let Some(made) = self.counted_cells(t, f)? {
                     return Ok(made);
                 }
+                if let Some(made) = self.counted_groups(t, f)? {
+                    return Ok(made);
+                }
                 if let Some(made) = self.counted_in_sets(t, f)? {
                     return Ok(made);
                 }
@@ -3332,6 +3606,9 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                     return Ok(made);
                 }
                 if let Some(made) = self.counted_values(t, f)? {
+                    return Ok(made);
+                }
+                if let Some(made) = self.folded_between(("COUNTX", false), t, (usize::MAX, &one), f)? {
                     return Ok(made);
                 }
                 let t = self.table(t, f)?;
@@ -3475,25 +3752,11 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 Column::of(Data::Flags(Arc::new(pool::table(f.n, there)))).after(err)
             }
             X::Iter(of, t, rows, body) => {
-                if let Some(made) = self.expression(*rows, t, f)? {
-                    return Ok(made);
-                }
-                if let Some(made) = self.folds(of, t, Some((*rows, body)), f)? {
-                    return Ok(made);
-                }
-                if let Some(made) = self.of_conditions(of, t, Some((*rows, body)), f)? {
-                    return Ok(made);
-                }
-                if let Some(made) = self.folded_members_within(of, t, (*rows, body), f)? {
+                if let Some(made) = self.iterated_at_once(x, (of, t, *rows, body), f)? {
+                    self.partial = None;
                     return Ok(made);
                 }
                 let whole = self.whole.contains(rows);
-                if let Some(made) = self.running((*of, whole), t, *rows, body, f)? {
-                    return Ok(made);
-                }
-                if let Some(made) = self.folded_at_once(x, f)? {
-                    return Ok(made);
-                }
                 if let Some(made) = self.expressed_in_a_pass((*of, whole), t, (*rows, body), f)? {
                     return Ok(made);
                 }
@@ -3505,10 +3768,18 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
                 }
                 .map_or_else(|| self.table(t, f), Ok)?;
                 let needs = self.outer(*rows, |r, n| r.needs_x(body, &HashSet::new(), n));
-                let (inner, t) = self.opened(t, *rows, f, &needs)?;
-                let c = self.scalar(body, &inner)?;
-                let whole = self.whole.contains(rows);
+                let (c, t) = match self.in_each_row(&t, (*rows, body), &needs, f)? {
+                    Some(c) => (c, t),
+                    None => {
+                        let (inner, t) = self.opened(t, *rows, f, &needs)?;
+                        (self.scalar(body, &inner)?, t)
+                    }
+                };
                 let made = self.gathered_by((*of, whole), &c, (t.rel.n, &t.order), &t.cell, t.count)?;
+                match t.count == 1 && f.n != 1 {
+                    true => self.partial_at(&Some(Arc::new(vec![0; f.n]))),
+                    false => self.partial_at(&t.of),
+                }
                 self.told(&made, &t, f)?
             }
             X::Rank(k) => {
@@ -3575,6 +3846,86 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         } else {
             V::Num(found as f64)
         })))
+    }
+
+    /// `body` in the rows of `t`, computed once for each row of the table of the model they are of. `None`: it reads more than that row, or they
+    /// are few beside that table's.
+    fn in_each_row(
+        &mut self,
+        t: &Tables,
+        (rows, body): (Rows, &X),
+        needs: &Needs,
+        f: &Rc<Frame>,
+    ) -> Out<Option<Column>> {
+        let Some((home, Some(picked))) = &t.rel.model else {
+            return Ok(None);
+        };
+        let n = self.eng.rows(*home)?;
+        let plain = needs.none() && t.rel.cols.is_empty() && !matches!(body, X::Row(..) | X::Const(_));
+        // (the blank row is past the others)
+        let least = if self.halved {
+            n
+        } else {
+            n.saturating_mul(SEEN.get())
+        };
+        if !plain || t.rel.n <= least || n == 0 || picked.iter().any(|r| *r as usize >= n) {
+            return Ok(None);
+        }
+        // (one half of the question after the other asks for the same)
+        let had = self.in_rows.as_ref().filter(|(of, _)| *of == rows);
+        let made = match had.map(|(_, made)| made.clone()) {
+            Some(made) => made,
+            None => {
+                let one = Frame::new(
+                    1,
+                    Some((Rc::clone(f), Some(Arc::new(vec![0])))),
+                    Rc::clone(&f.ctx),
+                );
+                let all = Tables::one(Rel {
+                    n,
+                    cols: Vec::new(),
+                    model: Some((*home, None)),
+                });
+                let (inner, _) = self.opened(all, rows, &one, needs)?;
+                let made = self.scalar(body, &inner)?;
+                self.in_rows = Some((rows, made.clone()));
+                made
+            }
+        };
+        self.at(&made, &t.rel.model.as_ref().and_then(|(_, rows)| rows.clone()))
+            .map(Some)
+    }
+
+    /// The iterator `x` by one of the ways that make no row for each it goes through.
+    fn iterated_at_once(
+        &mut self,
+        x: &X,
+        (of, t, rows, body): (&&'static str, &T, Rows, &X),
+        f: &Rc<Frame>,
+    ) -> Out<Option<Column>> {
+        if let Some(made) = self.end_of_first(of, t, (rows, body), f)? {
+            return Ok(Some(made));
+        }
+        if let Some(made) = self.expression(rows, t, f)? {
+            return Ok(Some(made));
+        }
+        if let Some(made) = self.folds(of, t, Some((rows, body)), f)? {
+            return Ok(Some(made));
+        }
+        if let Some(made) = self.of_conditions(of, t, Some((rows, body)), f)? {
+            return Ok(Some(made));
+        }
+        if let Some(made) = self.folded_members_within(of, t, (rows, body), f)? {
+            return Ok(Some(made));
+        }
+        let whole = self.whole.contains(&rows);
+        if let Some(made) = self.running((*of, whole), t, rows, body, f)? {
+            return Ok(Some(made));
+        }
+        if let Some(made) = self.folded_between((*of, whole), t, (rows, body), f)? {
+            return Ok(Some(made));
+        }
+        self.folded_at_once(x, f)
     }
 
     /// What the body of an iterator over `rows` reads of the frame around it.
@@ -4048,6 +4399,11 @@ pub(super) mod asread;
 #[path = "preview_eval_batch_back.rs"]
 mod back;
 
+#[path = "preview_eval_batch_between.rs"]
+mod between;
+#[cfg(test)]
+pub(super) use between::between_hits;
+
 #[path = "preview_eval_batch_bridge.rs"]
 pub(super) mod bridge;
 
@@ -4072,6 +4428,8 @@ mod filters;
 
 #[cfg(test)]
 pub(super) use filters::way_hits;
+#[cfg(test)]
+pub(super) use group::{greatest_asked, pass_first};
 
 #[path = "preview_eval_batch_dates.rs"]
 mod dates;
@@ -4081,8 +4439,14 @@ mod early;
 
 #[path = "preview_eval_batch_expressions.rs"]
 pub(super) mod expressions;
+#[path = "preview_eval_batch_finer.rs"]
+pub(super) mod finer;
+#[path = "preview_eval_batch_firsts.rs"]
+pub(super) mod firsts;
 #[path = "preview_eval_batch_fold.rs"]
 mod fold;
+#[path = "preview_eval_batch_plain.rs"]
+mod plain;
 #[cfg(test)]
 pub(super) use fold::{folded_hits, left_at};
 

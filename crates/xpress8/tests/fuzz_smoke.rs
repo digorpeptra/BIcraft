@@ -1,4 +1,4 @@
-//! Stable-Rust fuzz smoke test of the Plain LZ77 decoder (docs/fuzzing.md): random and mutated
+//! Stable-Rust fuzz smoke test of the Plain LZ77 decoder (docs/dev/fuzzing.md): random and mutated
 //! inputs never panic, and every output stays within the caps.
 
 fn xorshift(state: &mut u64) -> u64 {

@@ -171,6 +171,16 @@ pub(crate) fn err<T>(reason: &str, message: impl Into<String>) -> Res<T> {
     err_about(reason, message, Value::Null)
 }
 
+/// The error of a key several rows of `t` have.
+pub(crate) fn matched_twice<T>(t: &Table, key: &Record) -> Res<T> {
+    let detail = Value::record(vec![
+        ("Key", Value::Record(Rc::new(key.clone()))),
+        ("Table", Value::Table(Rc::new(t.clone()))),
+    ]);
+    let message = "The key matched more than one row in the table.";
+    err_about("Expression.Error", message, detail)
+}
+
 /// [`err`] about `detail`, the value its record's `Detail` gives.
 pub(crate) fn err_about<T>(reason: &str, message: impl Into<String>, detail: Value) -> Res<T> {
     Err(Flow::Err(Rc::new(MError {
@@ -979,6 +989,11 @@ impl LazyTable {
 
     pub fn stored(&self) -> Option<&Stored> {
         self.stored.as_ref()
+    }
+
+    /// The table, once it was read.
+    pub fn read(&self) -> Option<&Rc<Table>> {
+        self.done.get()?.as_ref().ok()
     }
 
     /// The table, read on the first call.
