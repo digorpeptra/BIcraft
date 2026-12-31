@@ -1,5 +1,5 @@
 //! `visual.records`: "See records" of a data point, as Power BI Desktop's right-click on a point
-//! shows the rows behind it (docs/mcp.md "See records"). The point is what the renderer's hit
+//! shows the rows behind it (docs/agents/mcp.md "See records"). The point is what the renderer's hit
 //! map gives a click (`[{c, v}]`: a data column of the visual and its value, as `view.interact`
 //! `select` takes it); the rows are those of the table the visual summarizes (the table its first
 //! measure's expression reads, [`measure_table`], else that measure's home table; else the table
@@ -34,7 +34,9 @@ const DEFAULT_LIMIT: u64 = 1_000;
 /// Most rows returned.
 const MAX_LIMIT: u64 = 10_000;
 /// Most points of one mark (the cap of a `view.interact` selection).
-const MAX_POINTS: usize = 1_000;
+const MAX_POINTS: usize = 100_000;
+/// Most points asked for one by one, each in its own `CALCULATETABLE`; past them, as a list of values.
+const MAX_APART: usize = 200;
 /// Most levels of measures followed to find the table a measure reads.
 const MAX_MEASURE_DEPTH: usize = 8;
 /// Most measures followed to find it.
@@ -46,6 +48,8 @@ fn literal(v: &Value, ty: DataType) -> Result<Option<String>, String> {
         Value::Null => return Ok(None),
         Value::Bool(b) => if *b { "TRUE()" } else { "FALSE()" }.to_string(),
         Value::Number(n) if ty == DataType::String => format!("\"{n}\""),
+        // (every digit of a long identifier: a double keeps 15)
+        Value::Number(n) if n.is_i64() => n.to_string(),
         Value::Number(n) => {
             let x = n
                 .as_f64()
@@ -75,6 +79,44 @@ fn literal(v: &Value, ty: DataType) -> Result<Option<String>, String> {
         Value::String(s) => format!("\"{}\"", s.replace('"', "\"\"")),
         _ => return Err("a point value must be text, a number, true/false or null".into()),
     }))
+}
+
+/// A selected point.
+type Point = Vec<crate::interact::Pv>;
+
+/// `points` in two: those asked for together as a list of values, when there are many, and those asked for
+/// one by one (a list of values does not find a blank).
+fn apart(points: &[Point]) -> (Vec<&Point>, Vec<&Point>) {
+    let columns = |p: &Point| p.iter().map(|x| x.c).collect::<Vec<_>>();
+    let first = points.first().map(columns).unwrap_or_default();
+    let many = points.len() > MAX_APART;
+    points
+        .iter()
+        .partition(|p| many && columns(p) == first && p.iter().all(|x| !x.value.is_null()))
+}
+
+/// The filter that keeps the values of `points`, all of the same columns.
+fn values_of(points: &[&Point]) -> Result<Option<String>, String> {
+    let Some(first) = points.first() else {
+        return Ok(None);
+    };
+    let mut rows = Vec::with_capacity(points.len());
+    for p in points {
+        let of: Vec<String> = p
+            .iter()
+            .map(|x| Ok(literal(&x.value, x.ty)?.unwrap_or_else(|| "BLANK()".into())))
+            .collect::<Result<_, String>>()?;
+        rows.push(match of.as_slice() {
+            [one] => one.clone(),
+            _ => format!("({})", of.join(", ")),
+        });
+    }
+    let columns: Vec<String> = first.iter().map(|x| column_ref(&x.table, &x.column)).collect();
+    Ok(Some(format!(
+        "TREATAS({{{}}}, {})",
+        rows.join(", "),
+        columns.join(", ")
+    )))
 }
 
 /// The table a measure's rows come from: of the tables its expression reads (columns, tables;
@@ -144,8 +186,12 @@ fn measure_table(model: &SemanticModel, measure: &str) -> Option<String> {
 /// visual's first measure.
 fn value_field<'a>(v: &'a bicraft_report::Visual, chosen: Option<&'a FieldRef>) -> Option<&'a FieldRef> {
     chosen.or_else(|| {
-        v.fields
+        let drawn = v
+            .fields
             .iter()
+            .filter(|b| !b.role.eq_ignore_ascii_case("Tooltips"));
+        drawn
+            .chain(&v.fields)
             .map(|b| &b.field)
             .find(|f| matches!(f, FieldRef::Measure { .. }))
     })
@@ -304,6 +350,8 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
     // a mark standing for several points (a histogram bin, a Venn set, a Sankey node of
     // BIcraft's visuals) sends them all as `points`, `point` the first: the rows of every one
     let mut points: Vec<Vec<crate::interact::Pv>> = Vec::new();
+    let listed = crate::interact::points::listed(s, view, p)?;
+    let p = listed.as_ref().unwrap_or(p);
     match p.get("points") {
         None | Some(Value::Null) => {}
         Some(list) => {
@@ -313,9 +361,12 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
             if list.len() > MAX_POINTS {
                 return Err(format!("`points` holds at most {MAX_POINTS} points"));
             }
-            for x in list {
-                let pv = crate::interact::resolve_point(v, x, Some(model))?;
-                if !points.contains(&pv) {
+            let mut seen = HashSet::new();
+            for (x, pv) in list
+                .iter()
+                .zip(crate::interact::resolve_points(v, list, Some(model))?)
+            {
+                if seen.insert(x.to_string()) {
                     points.push(pv);
                 }
             }
@@ -338,7 +389,14 @@ pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> 
     // each point's conditions, ANDed in its own CALCULATETABLE; several points: their union
     // (their rows are distinct, since two points differ on a column)
     let mut by_point: Vec<Vec<String>> = Vec::new();
-    for pt in &points {
+    let (together, apart) = apart(&points);
+    by_point.extend(values_of(&together)?.map(|x| vec![x]));
+    if apart.len() > MAX_APART {
+        return Err(format!(
+            "the mark stands for more than {MAX_APART} points with a blank value: their records cannot be listed"
+        ));
+    }
+    for pt in apart {
         let mut conds = Vec::new();
         for pv in pt {
             let col = column_ref(&pv.table, &pv.column);

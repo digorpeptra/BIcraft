@@ -521,6 +521,62 @@ fn the_first_rows_of_many_groups_are_made_where_all_of_them_do_not_fit() {
     }
 }
 
+/// A window anywhere in a table of columns alone, of more rows than are kept whole, has the rows the whole result has there, and how many there
+/// are in all: rows that several rows of the table share are one. The rows are gone through whole once for all the windows.
+#[test]
+fn a_window_deep_in_a_table_of_columns_is_the_one_of_the_whole_result() {
+    let sorted = |by: &str| ("visual.set_sort", json!({"field": by, "direction": "desc"}));
+    let filter = (
+        "visual.filter",
+        json!({"field": "Sales[Qty]", "op": ">", "value": 1}),
+    );
+    let shared: &[_] = &[
+        ("Values", "Product[Category]"),
+        ("Values", "Sales[Qty]"),
+        ("Values", "Sales[Region]"),
+    ];
+    let each: &[_] = &[
+        ("Values", "Sales[Region]"),
+        ("Values", "Sales[Qty]"),
+        ("Values", "Sales[Key]"),
+    ];
+    for (fields, steps) in [
+        (each, vec![]),
+        (each, vec![sorted("Sales[Qty]"), filter]),
+        (shared, vec![sorted("Sales[Region]")]),
+    ] {
+        let c = case("tableEx", fields, steps);
+        let mut s = sales();
+        let v = made(&mut s, &c);
+        let whole: Vec<Value> = (0..3)
+            .flat_map(|k| {
+                window(&mut s, &v, k * 1_000, 1_000)["rows"]
+                    .as_array()
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        let all = whole.len();
+        let mut s = sales();
+        let v = made(&mut s, &c);
+        let before = super::window_rows::COUNTED.with(std::cell::Cell::get);
+        let most = all / 4;
+        set_caps(Some(most), Some(most));
+        let at = [most + 1, all / 2, all - 7, all / 3, all + 5];
+        let got = at.map(|offset| window(&mut s, &v, offset, 20));
+        set_caps(None, None);
+        for (offset, d) in at.iter().zip(&got) {
+            assert_eq!(d["status"], "ok", "{d}");
+            let want = whole.iter().skip(*offset).take(20).cloned().collect::<Vec<_>>();
+            assert_eq!(d["rows"], json!(want), "{fields:?} {offset}");
+            assert_eq!(d["total_rows"], all, "{fields:?} {offset}");
+            assert!(d["unread"].is_null(), "{d}");
+        }
+        let counted = super::window_rows::COUNTED.with(std::cell::Cell::get) - before;
+        assert_eq!(counted, 1, "{fields:?}");
+    }
+}
+
 /// A matrix window's subtotals keep the dynamic formats of their own rows: the first row of a window
 /// is not the first of the result.
 #[test]
@@ -663,6 +719,61 @@ fn nothing_a_visual_shows_asks_the_evaluator_by_blocks() {
         }
     }
     assert!(other.is_empty(), "{}", other.join("\n"));
+}
+
+/// By blocks, the values of every level of a matrix are made with those of its cells, whatever the measures: they are the ones each level
+/// has when it is asked by itself.
+#[test]
+fn the_levels_of_a_matrix_are_made_with_its_cells() {
+    let more = |s: &mut Session| {
+        for (name, dax) in [
+            ("Weighed", "SUMX(Sales, Sales[Qty] * 0.1)"),
+            ("Different", "DISTINCTCOUNT(Sales[Qty])"),
+            ("Scoped", "IF(ISINSCOPE(Product[Category]), [Total], -1)"),
+            ("Most", "MAXX(FILTER(Sales, Sales[Qty] > 1), Sales[Qty] / 3)"),
+        ] {
+            run(
+                s,
+                "measure.add",
+                json!({"table": "Sales", "name": name, "expression": dax}),
+            );
+        }
+    };
+    let fields: &[_] = &[
+        ("Rows", "Sales[Region]"),
+        ("Rows", "Sales[Key]"),
+        ("Columns", "Product[Category]"),
+        ("Columns", "Sales[Qty]"),
+        ("Values", "[Weighed]"),
+        ("Values", "[Different]"),
+        ("Values", "[Scoped]"),
+        ("Values", "[Most]"),
+    ];
+    let filter = (
+        "visual.filter",
+        json!({"field": "Sales[Qty]", "op": ">", "value": 1}),
+    );
+    for with in [vec![], vec![filter]] {
+        let c = case("pivotTable", fields, with);
+        let read = || {
+            let mut s = sales();
+            more(&mut s);
+            let v = made(&mut s, &c);
+            for role in ["Rows", "Columns"] {
+                let all = json!({"page": "Main", "visual": v, "role": role, "all": true});
+                run(&mut s, "visual.expand", all);
+            }
+            [(0, 40), (400, 60)].map(|(offset, limit)| window(&mut s, &v, offset, limit))
+        };
+        let before = read();
+        let taken = super::general::level_values::taken();
+        let (now, why) = super::general::batch::by_plan(read);
+        assert!(why.is_none(), "{why:?}");
+        // (each of three levels of rows by three of columns, but the cells)
+        assert!(super::general::level_values::taken() >= taken + 8);
+        assert!(!before[0]["subtotals"].is_null(), "{}", before[0]);
+        assert_eq!(before, now);
+    }
 }
 
 /// With questions evaluated by blocks, nothing else that evaluates DAX asks the evaluator either: a query's order by an

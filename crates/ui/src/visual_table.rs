@@ -1,5 +1,5 @@
 //! The values of the visual the keyboard is on, as a table in the accessibility tree: what a
-//! chart draws, read cell by cell (docs/desktop.md "Keyboard navigation and screen readers").
+//! chart draws, read cell by cell (docs/dev/desktop.md "Keyboard navigation and screen readers").
 //! Under the node of the focused visual (`crate::visual_focus`), and under the page's in focus
 //! mode (`crate::focus`; Show as a table draws them, `crate::focus_table`), a table named after the visual holds a row of
 //! column headers and the first [`MAX_ROWS`] rows, each cell as the visual writes it

@@ -249,7 +249,7 @@ fn unpacked(from: &mut (impl Read + Seek), e: &Entry, left: &mut u64) -> Result<
     Ok(head)
 }
 
-/// Reads an archive's directory and unpacks its files, at most `most` bytes in all (docs/fuzzing.md,
+/// Reads an archive's directory and unpacks its files, at most `most` bytes in all (docs/dev/fuzzing.md,
 /// `zip_read`).
 pub fn exercise(bytes: &[u8], most: usize) {
     let mut from = Cursor::new(bytes);

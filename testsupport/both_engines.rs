@@ -1,5 +1,5 @@
 //! Test-only: every page of a report drawn by the evaluator and by the plan by blocks
-//! (docs/batch-evaluation.md), as it opens and after what a reader and an author do to it, and
+//! (docs/dev/batch-evaluation.md), as it opens and after what a reader and an author do to it, and
 //! compared: values, order, formats, colours, bars, totals, errors.
 //!
 //! Not a crate: a test module includes this file with a `#[path]` attribute (as

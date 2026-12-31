@@ -7,14 +7,17 @@ import { Domain, GRID_STYLES, Prim, TextOpts, dateText, domain, dressed, est, fm
 import { mirror, turned } from "./runtime/direction";
 import { dateLabel, formatNumber, isDateFormat } from "./runtime/format";
 import { } from "./runtime/contrast";
-import { LegendView, legendRowOf, mirrorLegend, pushKey, reach, settleRow } from "./runtime/legend";
-import { rowFormat } from "./runtime/data";
+import { legendFirst, LegendView, legendRowOf, mirrorLegend, pushKey, reach, settleRow } from "./runtime/legend";
+import { Described, Drawing, Pass, Zones, arrange, insideOf, mirrorZones, noticeOf } from "./runtime/zones";
+import { mayNotAdd, rowFormat } from "./runtime/data";
 import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unplaced, unread, unreadOf, whyEmpty, withRows } from "./runtime/cuts";
 import { everyTick, titled } from "./runtime/room";
 import { langOf, word } from "./runtime/strings";
 import { Bar, mirrorBar } from "./runtime/scroll";
 import { settle } from "./runtime/readable";
-import { LEGEND_GAP, Look, clipTo, lookOf, textW } from "./runtime/style";
+import { LEGEND_GAP, Look, clipTo, gridOf, lookOf, textW } from "./runtime/style";
+import { ACCENT_RULE, rowsDrawn, standOut } from "./runtime/identity";
+import { owned } from "./runtime/marks";
 import { Fills, fillsFromJson, fillsOf, rowColorIn } from "./runtime/fills";
 
 export const MAX_COLUMNS = 16;
@@ -40,6 +43,8 @@ export interface Column {
     own: (string | null)[] | null;
     /** The data view's column (for selection ids); null in the golden tests. */
     source: any;
+    /** Whether its rows may not add up to its total (`mayNotAdd`): a visual that adds them says so. */
+    notAdding?: boolean;
 }
 
 export interface Data {
@@ -83,6 +88,10 @@ export interface Out {
     scroll?: Bar | null;
     /** What the layout leaves out past its limits. */
     cuts?: Cut[];
+    /** The plot area (x, y, w, h), its legend, for a layout run for it, and where its zones stand, when one is set (./runtime/zones). */
+    chart?: number[];
+    key?: Described;
+    zones?: Zones;
 }
 
 /** A visual's layout (`layout` of each visual's module). */
@@ -90,27 +99,62 @@ export type Layout = (d: Data, o: any, w: number, h: number, out: Out) => Prim[]
 
 /** The layout `lay` of `d`, what it leaves out said on a line under it: laid out again a line lower (bvis.rs `layout_units`). */
 export function layoutSaid(lay: Layout, d: Data, o: any, w: number, h: number, out: Out): Prim[] {
-    const one = (room: number) => {
-        const u: Out = { units: [], hits: [], cuts: [] };
-        const prims = lay(d, o, w, room, u);
-        return { u, prims };
-    };
-    const l = laidOver(one, h, (x) => withRows(x.u.cuts, d.unread), (x) => x.prims);
     const k = lookOf(o && o.style, o && o.$theme);
-    settle(l.out.prims, k, h);
+    const run = (given: any, bw: number, bh: number) => {
+        const u: Out = { units: [], hits: [], cuts: [] };
+        const prims = lay(d, given, bw, bh, u);
+        return { u, prims, chart: u.chart, key: u.key } as { u: Out; prims: Prim[] } & Drawing;
+    };
+    // each part in its zone, when one is set
+    const pass = (p: Pass, bw: number, bh: number) => run(Object.assign({}, o, { $theme: Object.assign({}, o.$theme, { pass: p }) }), bw, bh);
+    const rest = (x: { u: Out }, dx: number, dy: number) => {
+        const s = x.u.scroll;
+        const by = (b: number[]) => [r2(b[0] + dx), r2(b[1] + dy), b[2], b[3]];
+        x.u.scroll = s ? Object.assign({}, s, { area: by(s.area), bar: by(s.bar) }) : s;
+    };
+    const one = (room: number) => {
+        if (!insideOf(k)) {
+            return run(o, w, room);
+        }
+        const x = arrange(k, turnedOptions(o, d.locale), legendFirst(o.$legendFirst), w, h, room, pass, rest);
+        x.u.legend = x.legend || null;
+        x.u.zones = x.zones;
+        return x;
+    };
+    const zone = noticeOf(k, w, h);
+    const l = laidOver(one, h, (x) => withRows(x.u.cuts, d.unread), (x) => x.prims, zone);
+    if (k.id) {
+        const { units, hits } = l.out.u;
+        const drawn = rowsDrawn(hits.map((x) => ({ row: x.unit, prim: x.prim })), (u) => {
+            const r = units[u].rows.length > 0 ? units[u].rows[0] : -1;
+            return { names: d.cols.map((c) => (typeof c.cells[r] === "string" ? (c.cells[r] as string) : "")), rule: rowColor(d, ACCENT_RULE, r) };
+        });
+        for (const x of drawn) {
+            // a box's median, the end of a pair: the marks' size does not say them
+            const s = units[x.row].stats;
+            if (s.length === 8) {
+                x.value = s[3];
+            } else if (l.out.prims[x.prims[0]].t === "circle") {
+                x.value = s[1];
+            }
+        }
+        standOut(l.out.prims, k, drawn);
+    }
+    settle(l.out.prims, k, w, h);
     const why = whyEmpty(l.out.u.cuts);
     const items = d.cols.reduce((n, c) => Math.max(n, c.cells.length), 0);
     const none = unplaced(l.out.u.cuts, l.out.u.hits.length > 0, items, w, h);
     if (why !== null || none) {
         l.out.prims = [];
         l.out.u.scroll = null;
+        l.out.u.zones = undefined;
         if (none) {
             l.out.u.units = [];
             l.out.u.legend = null;
             l.out.u.outline = [];
         }
     } else if (l.cuts.length > 0) {
-        sayCuts(l.cuts, l.out.prims, k, langIn(d), w, h);
+        sayCuts(l.cuts, l.out.prims, k, langIn(d), w, h, zone);
     }
     sayEmpty(why, l.out.prims, k, langIn(d), w, h, items);
     Object.assign(out, l.out.u);
@@ -168,6 +212,7 @@ export function dataFromJson(v: any): Data {
             hl: c && Array.isArray(c.highlights) ? c.highlights.slice(0, MAX_ROWS).map(cellOf) : null,
             own: c && Array.isArray(c.formats) ? c.formats.slice(0, MAX_ROWS).map((f: any) => (typeof f === "string" ? formatOf(f) : null)) : null,
             source: null,
+            notAdding: !!c && c.notAdding === true,
         })),
         fills: fillsFromJson(v ? v.fills : undefined, MAX_ROWS),
         locale: v && typeof v.locale === "string" ? v.locale : "",
@@ -197,6 +242,7 @@ export function dataOf(dataView: any, locale?: string): Data {
                     hl: hl ? hl.map(cellOf) : null,
                     own: value && c && Array.isArray(c.objects) ? values.map((_, i) => rowFormat(c, i)) : null,
                     source: c,
+                    notAdding: value && mayNotAdd(c),
                 });
             }
         }
@@ -421,6 +467,9 @@ export function turn(prims: Prim[], o: any, locale: string, w: number, out?: Out
     if (out && out.scroll) {
         out.scroll = mirrorBar(out.scroll, w);
     }
+    if (out && out.zones) {
+        out.zones = mirrorZones(out.zones, w);
+    }
     return mirror(prims, w);
 }
 
@@ -429,6 +478,8 @@ export const TITLE_H = 16;
 
 /** The lines and plot area around the data (the options `axis`, `colors.grid`, `plotArea`), by default the look's. */
 export interface Lines {
+    /** The identity draws no gridlines, and the visual does not ask for them. */
+    hide: boolean;
     grid: string;
     gridWidth: number;
     gridStyle: string;
@@ -440,10 +491,12 @@ export interface Lines {
 
 export function linesOf(o: any, k: Look): Lines {
     const style = optGet(o, "axis", "gridStyle");
+    const g = gridOf(k);
     return {
+        hide: !g.show && optGet(o, "axis", "gridlines") !== true,
         grid: optColor(o, "colors", "grid", k.grid),
-        gridWidth: optNum(o, "axis", "gridWidth", 1, 0.5, 10),
-        gridStyle: typeof style === "string" && GRID_STYLES.indexOf(style) >= 0 ? style : "solid",
+        gridWidth: optNum(o, "axis", "gridWidth", g.width, 0.5, 10),
+        gridStyle: typeof style === "string" && GRID_STYLES.indexOf(style) >= 0 ? style : g.style,
         axis: optColor(o, "axis", "color", k.axis),
         plot: optColor(o, "plotArea", "color", ""),
         plotOpacity: r2(1 - optNum(o, "plotArea", "transparency", 0, 0, 100) / 100),
@@ -464,6 +517,7 @@ export function outlined(p: Prim, o: any, k: Look): Prim {
     if (optFlag(o, "outline", "show", false)) {
         p.stroke = optColor(o, "outline", "color", k.label);
         p.sw = r2(optNum(o, "outline", "width", 1, 0.5, 10));
+        owned(p);
     }
     return p;
 }
@@ -651,7 +705,7 @@ export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number,
 
 /** Horizontal gridlines at the ticks of `d`. */
 export function yGrid(out: Prim[], l: Lines, d: Domain, left: number, right: number, top: number, bottom: number): void {
-    for (const t of d.ticks) {
+    for (const t of l.hide ? [] : d.ticks) {
         const y = scale(d, bottom, top, t);
         styledLine(out, [left, y], [right, y], l.grid, l.gridWidth, l.gridStyle);
     }
@@ -659,7 +713,7 @@ export function yGrid(out: Prim[], l: Lines, d: Domain, left: number, right: num
 
 /** Vertical gridlines at the ticks of `d`. */
 export function xGrid(out: Prim[], l: Lines, d: Domain, left: number, right: number, top: number, bottom: number): void {
-    for (const t of d.ticks) {
+    for (const t of l.hide ? [] : d.ticks) {
         const x = scale(d, left, right, t);
         styledLine(out, [x, top], [x, bottom], l.grid, l.gridWidth, l.gridStyle);
     }

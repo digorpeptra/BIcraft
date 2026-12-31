@@ -5,7 +5,7 @@
 //! whose `metadata` lists the visual's measures (`Table.Measure`).
 //!
 //! The shape is the one Power BI Desktop 2.161.851.0 (Store) wrote on 2026-12-18 for our
-//! synthetic report (docs/interaction-oracle.md, "Selections over several tables", point 4;
+//! synthetic report (docs/dev/interaction-oracle.md, "Selections over several tables", point 4;
 //! `tests/desktop/interactions_g29.json`): a chart's point has one key per grouping column
 //! (`Table.Column`), each scope that column's `Comparison`; a table row has one key, its first
 //! column, whose scope is the left-nested `And` of every column's `Comparison`;
@@ -13,7 +13,7 @@
 //! values (`cachedValueItems`).
 //!
 //! A matrix's value cell and a scatter chart's point (Desktop 2.161.851.0, 2026-12-18,
-//! docs/interaction-oracle.md "Matrix cells, scatter points, bookmark options", corpus
+//! docs/dev/interaction-oracle.md "Matrix cells, scatter points, bookmark options", corpus
 //! `tests/desktop/highlights_g29.json`) take the chart's shape: one key per grouping column (a
 //! cell's row and column members, a point's details and legend). A matrix cell's `metadata` names
 //! only the measure of the cell clicked; a scatter point's every measure (X and Y). `valueMap`

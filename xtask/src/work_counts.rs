@@ -1,5 +1,5 @@
 //! `cargo xtask work-counts`: what some sixty questions cost the DAX evaluator, against the reviewed
-//! counts (docs/ci.md, "The engine's work, counted").
+//! counts (docs/dev/ci.md, "The engine's work, counted").
 //!
 //! - without option: the test of the ordinary suite, `work_counts` of `bicraft-engine-tests`;
 //! - `--accept`: writes what the questions cost now in `counts.txt`, for a reviewer to read;
@@ -174,7 +174,7 @@ fn dumped(dir: &Path, n: usize) -> Result<Vec<u64>, String> {
 fn written(by: &str, names: &[String], now: &[u64]) -> String {
     let mut out = format!(
         "# The processor's instructions for each question of counts.txt, by cargo xtask work-counts\n\
-         # --instructions --accept (docs/ci.md, \"The engine's work, counted\").\nby {by}\n\n"
+         # --instructions --accept (docs/dev/ci.md, \"The engine's work, counted\").\nby {by}\n\n"
     );
     for (name, n) in names.iter().zip(now) {
         out.push_str(&format!("{name}: {n}\n"));

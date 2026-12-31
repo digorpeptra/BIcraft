@@ -856,6 +856,10 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
             if let Some(si) = sign_in {
                 v["sign_in"] = si;
             }
+            if kind == "databricks" {
+                let own = s.cloud_tokens.links(&shown);
+                v["external_links"] = json!(own.unwrap_or_else(|| crate::cloud_tokens::links_by_default(s)));
+            }
             v
         })
         .collect();

@@ -390,6 +390,7 @@ fn kinds() -> String {
 pub(crate) fn capabilities(d: &Def) -> Value {
     let mut objects = objects_of(props(d));
     crate::visual_runtime::add_text_objects(&mut objects, d.text);
+    crate::identity::add_objects(&mut objects, d.kind);
     let roles: Vec<Value> = d
         .roles
         .iter()
@@ -468,12 +469,12 @@ fn sources(d: &Def) -> BTreeMap<String, String> {
     s.insert("src/host.ts".to_string(), HOST_TS.to_string());
     s.insert("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string());
     crate::visual_runtime::add_scroll(&mut s);
-    crate::visual_runtime::add_sources(&mut s);
+    crate::visual_runtime::add_sources(&mut s, d.kind);
     s
 }
 
 /// The visual as a project in memory.
-fn project(d: &Def) -> Result<Project, String> {
+pub(crate) fn project(d: &Def) -> Result<Project, String> {
     BuiltinProject {
         name: d.name,
         guid: d.guid,
@@ -497,17 +498,7 @@ fn built(d: &Def) -> Result<&'static Built, String> {
     BUILT
         .get(i)
         .ok_or("internal: chart visual index out of range")?
-        .once(|| {
-            let p = project(d)?;
-            let out = crate::visual_project::build(&p)?;
-            let files = crate::visual_project::package_files(&p, &out.js)?;
-            let body = files
-                .iter()
-                .find(|(n, _)| n.ends_with(".pbiviz.json"))
-                .map(|(_, b)| b.clone())
-                .ok_or("internal: the package has no .pbiviz.json")?;
-            Ok((crate::visual_project::package(&p, &out.js)?, body))
-        })
+        .once(|| Built::of(d.kind, &project(d)?))
         .as_ref()
         .map_err(|e| format!("cannot build the {}: {e}", d.display_name))
 }
@@ -515,7 +506,7 @@ fn built(d: &Def) -> Result<&'static Built, String> {
 /// The `.pbiviz` bytes of the visual of `kind`.
 pub fn package_bytes(kind: &str) -> Result<Vec<u8>, String> {
     let d = def(kind).ok_or_else(|| format!("unknown BIcraft visual `{kind}` (one of {})", kinds()))?;
-    built(d).map(|(p, _)| p.clone())
+    built(d)?.pbiviz().map(<[u8]>::to_vec)
 }
 
 /// The data roles of the visual with guid `guid`, for BIcraft's visual registry
@@ -560,7 +551,7 @@ pub fn layout_script(kind: &str) -> Result<String, String> {
         ),
     );
     crate::visual_runtime::add_scroll(&mut files);
-    crate::visual_runtime::add_sources(&mut files);
+    crate::visual_runtime::add_sources(&mut files, "");
     bicraft_tsbuild::bundle(&files, "src/golden.ts").map(|o| o.js)
 }
 
@@ -611,6 +602,12 @@ pub const ROW_COLORS: &[(&str, &str, &str)] = &[
     ("gauge", "colors", "value"),
     ("gauge", "colors", "good"),
     ("gauge", "colors", "bad"),
+    // what stands out in a visual identity, by a measure's rule (`identity::RULED`)
+    ("bullet", "idAccent", "color"),
+    ("dumbbell", "idAccent", "color"),
+    ("waterfall", "idAccent", "color"),
+    ("mekko", "idAccent", "color"),
+    ("scatter", "idAccent", "color"),
 ];
 
 /// The colour properties a measure may set for the whole visual, evaluated once without its

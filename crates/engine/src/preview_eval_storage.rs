@@ -1,4 +1,4 @@
-//! The storage engine side of the evaluator (`docs/storage-engine.md`): what the formula engine
+//! The storage engine side of the evaluator (`docs/dev/storage-engine.md`): what the formula engine
 //! ([`super`]) asks of the decoded columns, answered by the kernels of `bicraft-scan` over
 //! dictionary codes, in parallel, and kept in a data cache.
 //!
@@ -21,7 +21,7 @@
 //!
 //! Every result is the one the reference path (each filter context scanned on its own) gives;
 //! where an aggregation cannot be split exactly (real-number sums over large groupings use
-//! compensated sums, see `docs/storage-engine.md`) or a cache would not fit, the reference path
+//! compensated sums, see `docs/dev/storage-engine.md`) or a cache would not fit, the reference path
 //! runs.
 
 use bicraft_env::seams::Seam;
@@ -47,6 +47,8 @@ pub(in crate::preview) mod aggs;
 pub(in crate::preview::general) mod batch_lists;
 #[path = "preview_eval_blocks.rs"]
 pub(super) mod blocks;
+#[path = "preview_eval_brought.rs"]
+pub(super) mod brought;
 #[path = "preview_eval_cells.rs"]
 pub(in crate::preview) mod cells;
 #[path = "preview_eval_codemap.rs"]
@@ -96,12 +98,15 @@ use super::trace;
 use super::tuples::{Held, Tuples};
 use super::{
     Agg, ColId, Combos, Dir, Engine, Env, FCtx, FKind, Fail, Filter, MAX_FILTER_HOPS, MeasureDef, NONE,
-    RelOverride, Scope, Tab, TabId, V, agg_function, as_num, currency, deviation, internal, whole,
+    RelOverride, Scale, Scope, Tab, TabId, V, agg_function, as_num, currency, deviation, held_codes,
+    internal, whole,
 };
 
 /// Values of a column per row that make ranking only the values the rows hold worth it
 /// ([`Engine::few_ranks`]).
 const FEW_ROWS: u64 = 4;
+/// Values of a column of doubles from which on its numbers are made by row for the questions that come back to it.
+const MANY_REALS: usize = crate::preview::limit(scan::RealValues::MANY, 200);
 
 /// The rank of each code of a column that some rows hold, and those codes by rank.
 type FewRanks = (Arc<Vec<u32>>, Arc<Vec<u32>>);
@@ -320,7 +325,7 @@ pub(super) struct PredSet {
 }
 
 impl PredSet {
-    fn all(rows: usize) -> PredSet {
+    pub(in crate::preview::general) fn all(rows: usize) -> PredSet {
         PredSet {
             rows,
             codes: Vec::new(),
@@ -393,7 +398,7 @@ impl PredSet {
             .collect()
     }
 
-    fn selection(&self) -> scan::Selection<'_> {
+    pub(in crate::preview::general) fn selection(&self) -> scan::Selection<'_> {
         // (a few of the codes of a large column: the others are passed over together)
         let any = |a: &[bool]| a.chunks(256).any(|c| c.iter().fold(false, |any, x| any | x));
         let mut none = self.codes.iter().any(|(_, a)| !any(a));
@@ -581,6 +586,15 @@ fn coarsen(acc: &Acc, map: &[usize], coarse_n: usize) -> Option<Acc> {
         Acc::Cur(v) => Acc::Cur(sums(v)),
         Acc::Int(v) => Acc::Int(sums(v)),
         Acc::Real(grid, v) => Acc::Real(*grid, sums(v)),
+        Acc::Moments(grid, v) => {
+            let mut all = vec![scan::Moments::default(); coarse_n];
+            for (g, m) in map.iter().zip(v) {
+                if let Some(a) = all.get_mut(*g) {
+                    a.merge(m);
+                }
+            }
+            Acc::Moments(*grid, all)
+        }
         Acc::Ranks {
             min,
             max,
@@ -845,6 +859,9 @@ enum Acc {
     Int(scan::Sums),
     /// Exact sums of real numbers, as multiples of the last bit of their column's values, and their counts.
     Real(scan::Grid, scan::Sums),
+    /// How many numbers each group has, their exact sum and that of their squares, in the
+    /// units of their column's grid.
+    Moments(Scale, Vec<scan::Moments>),
     /// The rows of each code, and what the aggregations read from them gave.
     Hist(scan::Histogram, Found),
     /// The same as lists of the codes met, where groups and codes are too many for a histogram, or
@@ -1037,7 +1054,7 @@ fn hist_card(groups: usize, card: usize) -> Option<usize> {
 const GROUPS_PER_ROW_LEFT: Seam = Seam::new("storage::GROUPS_PER_ROW_LEFT", 8);
 
 /// What the grouped scan of [`Engine::vector_plan`] needs to be computed a range of groups at a
-/// time ([`Engine::range_entry`]; `docs/beyond-ram.md`, "Groupings by ranges"), when its states
+/// time ([`Engine::range_entry`]; `docs/dev/beyond-ram.md`, "Groupings by ranges"), when its states
 /// for every group do not fit in what the query may use.
 pub(super) struct RangePlan {
     agg: Agg,
@@ -1188,6 +1205,7 @@ impl VecPlan {
             Acc::Rows(v) => Some(at(v)),
             Acc::Blanks(b) => Some(at(&b.nonblank)),
             Acc::Cur(sums) | Acc::Int(sums) | Acc::Real(_, sums) => Some(sums.get(g).1),
+            Acc::Moments(_, v) => Some(v.get(g).map_or(0, scan::Moments::count)),
             _ => None,
         }
     }
@@ -1412,7 +1430,7 @@ pub(in crate::preview) struct Store {
     /// The rows of a table that have equal rows ([`Engine::equal_rows`]).
     equal: HashMap<TabId, Option<Arc<super::rowmeasure::EqualRows>>>,
     /// Bytes of cached aggregations before the cache is emptied (0: [`MAX_CACHE_BYTES`]); a
-    /// memory budget sets a quarter of it (`docs/beyond-ram.md`).
+    /// memory budget sets a quarter of it (`docs/dev/beyond-ram.md`).
     pub(super) cap: usize,
     /// Content hashes of the bitmaps of filters, by address (the bitmap is kept alive).
     fps: HashMap<usize, (Arc<Vec<bool>>, u64)>,
@@ -1591,6 +1609,15 @@ impl Store {
     /// lookup tables and the rest go last. Returns the bytes left.
     pub(in crate::preview) fn shrink_to(&mut self, most: usize) -> usize {
         if self.approx_bytes() > most {
+            self.shrink_to_in_place(most);
+            self.res.set(self.approx_bytes().saturating_sub(self.lent));
+        }
+        self.approx_bytes()
+    }
+
+    /// [`Store::shrink_to`], its reservation left as it is but where everything goes.
+    fn shrink_to_in_place(&mut self, most: usize) {
+        if self.approx_bytes() > most {
             let rest = |s: &Store| s.approx_bytes().saturating_sub(s.bytes);
             if rest(self) > most / 2 {
                 self.tables.clear();
@@ -1604,9 +1631,7 @@ impl Store {
             if self.approx_bytes() > most {
                 self.drop_caches();
             }
-            self.res.set(self.approx_bytes().saturating_sub(self.lent));
         }
-        self.approx_bytes()
     }
 
     /// The store a new evaluation starts from: the kept one when it is for the same model and
@@ -1661,6 +1686,21 @@ impl Store {
         self.condition_bytes = 0;
         let left = self.approx_bytes().saturating_sub(self.lent);
         self.res.set(left.min(self.res.bytes()));
+    }
+
+    /// Frees about `want` bytes of its reservation: the largest results first, those that took as long to compute as small
+    /// ones for more room, and a quarter of what it holds at least, so that many small wants do not each go through them all.
+    /// All goes where that is not enough, or where another state counts a part of it. Returns the bytes released.
+    pub(in crate::preview) fn give_way(&mut self, want: usize) -> usize {
+        let held = self.res.bytes();
+        let less = want.max(held / 4);
+        if self.lent > 0 || less > held / 2 {
+            return self.drop_caches();
+        }
+        // (what the evaluation that runs added is held by reservations of its own: it is never counted twice here)
+        self.shrink_to_in_place(held.saturating_sub(less));
+        self.res.shrink_to(self.approx_bytes());
+        held.saturating_sub(self.res.bytes())
     }
 
     /// Drops the cached results (what `dax.clear_cache` drops), for memory: they are computed
@@ -1848,6 +1888,11 @@ impl Engine<'_, '_> {
             let d = self.col(tc)?;
             p.codes.push((d, Arc::new(t_ok)));
         }
+        if let Some(m) = self.across_mask(fc, t)? {
+            any = true;
+            p.blank &= m.last().copied().unwrap_or(false);
+            p.masks.push(m);
+        }
         if any && n >= SHARED_ROWS_MIN.get() {
             self.shared_rows(fc, t, &mut p)?;
         }
@@ -1955,6 +2000,74 @@ impl Engine<'_, '_> {
         let mut m = scan::mask(&sel, scan::threads_for(p.rows, 0));
         m.push(p.blank);
         Ok(m)
+    }
+
+    /// The rows of `t` that some of the filter contexts `all` shows, the last one its blank row: in one pass for 64 of them, a bit each in
+    /// the values that a column allows.
+    pub(super) fn shown_in_any(&mut self, all: &[FCtx], t: TabId) -> Result<Vec<bool>, Fail> {
+        let n = self.rows(t)?;
+        let mut any = vec![false; n.saturating_add(1)];
+        for some in all.chunks(u64::BITS as usize) {
+            let mut columns: Vec<(Arc<ColData>, Vec<u64>)> = Vec::new();
+            let (mut told, mut blank) = (0u64, false);
+            for (j, fc) in some.iter().enumerate() {
+                let Some(p) = self.pred(fc, t)? else {
+                    any.fill(true);
+                    return Ok(any);
+                };
+                blank |= p.blank;
+                if !p.masks.is_empty() || !p.limits.is_empty() {
+                    // (told by more than the values of its columns)
+                    for (a, b) in any.iter_mut().zip(self.materialize(&p)?) {
+                        *a |= b;
+                    }
+                    continue;
+                }
+                let bit = 1u64
+                    .checked_shl(u32::try_from(j).unwrap_or(u32::MAX))
+                    .unwrap_or(0);
+                told |= bit;
+                for (d, allowed) in &p.codes {
+                    let at = match columns.iter().position(|(x, _)| Arc::ptr_eq(x, d)) {
+                        Some(at) => at,
+                        None => {
+                            self.tick(d.values.len())?;
+                            columns.push((Arc::clone(d), vec![u64::MAX; d.values.len().max(1)]));
+                            columns.len().saturating_sub(1)
+                        }
+                    };
+                    let Some((_, bits)) = columns.get_mut(at) else {
+                        continue;
+                    };
+                    for (code, b) in bits.iter_mut().enumerate() {
+                        if allowed.get(code) != Some(&true) {
+                            *b &= !bit;
+                        }
+                    }
+                }
+            }
+            if let Some(last) = any.last_mut() {
+                *last |= blank;
+            }
+            if told == 0 {
+                continue;
+            }
+            self.tick_scan(n)?;
+            let rows = any.get_mut(..n).unwrap_or_default();
+            let done = bicraft_scan::pool::parts(rows, columns.len(), |from, part| {
+                for (o, row) in part.iter_mut().zip(from..) {
+                    let left = columns.iter().fold(told, |left, (d, bits)| {
+                        let code = d.codes.get(row).unwrap_or(0) as usize;
+                        left & bits.get(code).copied().unwrap_or(0)
+                    });
+                    *o |= left != 0;
+                }
+            });
+            if done.is_none() {
+                return super::internal();
+            }
+        }
+        Ok(any)
     }
 
     /// [`Engine::visible_rows`] by one parallel scan.
@@ -2151,8 +2264,9 @@ impl Engine<'_, '_> {
         // no filter reaches the table: the codes some row holds, from the dictionary (every code
         // of a value is held by a row of a compressed column, code 0 when a row is blank)
         let pred = self.pred(fc, t)?;
+        let facts = d.derived.facts();
         if pred.is_none()
-            && let Some(blank) = d.codes.known_blank()
+            && let Some(blank) = d.codes.known_blank().or_else(|| facts.listed.get().copied())
         {
             self.tick(card)?;
             let mut out: Vec<u32> = Vec::with_capacity(card);
@@ -2180,6 +2294,7 @@ impl Engine<'_, '_> {
         };
         self.tick_scan(n)?;
         self.trace_scanned(n);
+        let whole = pred.is_none();
         let p = pred.unwrap_or_else(|| PredSet::all(n));
         let sel = p.selection();
         let (threads, _sinks) = self.scan_threads(n, card / 8, &move || {
@@ -2191,7 +2306,12 @@ impl Engine<'_, '_> {
             return internal();
         };
         let mut out = codes_in(&seen.bits);
-        if blank_row && p.blank && out.first() != Some(&0) && self.has_blank_row(t)? {
+        // (a fact of the column, as how many values it has: the next question reads no row for it)
+        let blank = out.first() == Some(&0);
+        if whole && out.len().saturating_sub(usize::from(blank)) == d.nonblank() {
+            let _ = facts.listed.set(blank);
+        }
+        if blank_row && p.blank && !blank && self.has_blank_row(t)? {
             out.insert(0, 0);
         }
         Ok(Some(out))
@@ -2555,51 +2675,37 @@ impl Engine<'_, '_> {
                 let all = PredSet::all(n);
                 let mut first = p.as_ref().unwrap_or(&all).selection();
                 first.rows = read;
-                if scan::Combined::of(&first, &parts, read).is_some_and(|c| c.len() > most) {
+                if scan::Combined::of(&first, &parts).is_some_and(|c| c.len() > most) {
                     return super::unsupported(format!("more than {most} {}", super::CANDIDATES_CAP));
                 }
             }
-            let more = if steps { n.saturating_mul(8) } else { 0 };
-            let _held = self.charge_bytes(
-                &move || format!("the combinations {kept} rows hold"),
-                scan::Combined::bytes_for(n, kept).saturating_add(more),
-            )?;
-            self.tick_scan(n)?;
-            self.trace_scanned(n);
-            let blank = p.as_ref().is_none_or(|p| p.blank);
-            let all = PredSet::all(n);
-            let sel = p.as_ref().unwrap_or(&all).selection();
-            let held = match steps {
-                true => Numbered::of_rows(&sel, &parts, kept)?,
-                false => {
-                    scan::Combined::of(&sel, &parts, kept).map(|held| Numbered::of_combinations(held, &cards))
+            // (numbered as the scans of these groups will have them, which then find each group told)
+            let by = match self.read_from(t, fc, cols)? {
+                Some((base, keys)) => self.numbered((t, n), &base, p.as_ref(), &keys, (4, true))?,
+                None => None,
+            };
+            let by = match by {
+                Some((_, by)) => by,
+                None => {
+                    let more = if steps { n.saturating_mul(8) } else { 0 };
+                    let _held = self.charge_bytes(
+                        &move || format!("the combinations {kept} rows hold"),
+                        scan::Combined::bytes_for(n, kept).saturating_add(more),
+                    )?;
+                    self.tick_scan(n)?;
+                    self.trace_scanned(n);
+                    let all = PredSet::all(n);
+                    let sel = p.as_ref().unwrap_or(&all).selection();
+                    let Some(held) = Numbered::of_rows(&sel, &parts, kept)? else {
+                        return internal();
+                    };
+                    Arc::new(held)
                 }
             };
-            let Some(held) = held else {
-                return internal();
-            };
-            let Some((first, own)) = held.first_of_each(&sel) else {
-                return internal();
-            };
-            let c = self.charge_bytes(
-                &|| {
-                    format!(
-                        "the {} combinations of {} grouping columns",
-                        own.len(),
-                        cols.len()
-                    )
-                },
-                Combos::bytes_for(cols.len(), own.len()),
-            )?;
-            let mut present: Vec<(u32, u32)> = first.into_iter().zip(own).collect();
-            scan::pool::sort(&mut present);
-            let mut tuples = Combos::filled(cols.len(), present.len(), |at, codes| {
-                let i = present.get(at).map_or(usize::MAX, |(_, i)| *i as usize);
-                held.codes_into(i, codes);
-            })
-            .charged(c);
-            let zero = held.group(|_| Some(0)).is_some();
-            if blank && !zero && self.has_blank_row(t)? {
+            let blank = p.as_ref().is_none_or(|p| p.blank);
+            let mut tuples = self.combos_numbered(&by, (n, p.as_ref()))?;
+            // (looked for among the groups only where a row may be missing: their places are made for that)
+            if blank && self.has_blank_row(t)? && by.group(|_| Some(0)).is_none() {
                 tuples.push(&[]);
             }
             self.keep_listed(key, &mut tuples, n)?;
@@ -3887,7 +3993,7 @@ impl Engine<'_, '_> {
         }
         let mut sorted = fps.clone();
         sorted.sort_unstable();
-        // (one scan for the median, the percentiles and the deviations: the rows of each value)
+        // (one scan for the median and the percentiles, the rows of each value, and one for the deviations)
         let asked = agg;
         let alone = std::mem::take(&mut self.each_alone);
         let mut agg = if keys.is_empty() { agg } else { agg.state() };
@@ -3900,14 +4006,17 @@ impl Engine<'_, '_> {
             wanted: self.wanted_fps(keys),
             terms: Vec::new(),
         };
-        // (a deviation alone, where that scan would list the values)
-        if self.group_a_cell && asked.is_deviation() && !self.store_mut()?.entries.contains_key(&key) {
-            let groups = keys
-                .iter()
-                .fold(1usize, |g, (_, l)| g.saturating_mul(l.card.max(1)));
-            if self.lists_values(groups, d, n) && (d.kinds().1 || self.spread_nums(asked, c, d)?.is_some()) {
-                agg = asked;
-                key.agg = asked;
+        // (few values are counted for all of them at once, and a deviation reads what a median counted)
+        if asked.is_deviation() && key.agg == Agg::VarP && !self.store_mut()?.entries.contains_key(&key) {
+            key.agg = Agg::Median;
+            let counted = self.store_mut()?.entries.contains_key(&key) || {
+                let cards = keys.iter().map(|(_, l)| l.card.max(1));
+                !self.lists_values(cards.fold(1usize, usize::saturating_mul), d, n)
+            };
+            if !keys.is_empty() && counted {
+                agg = Agg::Median;
+            } else {
+                key.agg = Agg::VarP;
             }
         }
         // (over all the rows they are kept apart: a sum and an average then read the same sums, unless their
@@ -4213,6 +4322,7 @@ impl Engine<'_, '_> {
             // a bitmap per group up to `MAX_DENSE_DISTINCT_BYTES`, else sorted lists whose size
             // follows the rows, not the groups
             Agg::Distinct | Agg::DistinctNoBlank => card.div_ceil(8).clamp(1, 16),
+            _ if agg.is_deviation() => size_of::<scan::Moments>(),
             // (a histogram up to `MAX_HISTOGRAM`, else lists too)
             _ if agg.reads_every_value() => card.saturating_mul(8).clamp(1, 64),
             _ => 24,
@@ -4667,9 +4777,9 @@ impl Engine<'_, '_> {
             return self.fanned_plan((agg, c), t, base, &keys, &pos, &fanned, false);
         }
         let base = base.filters;
-        (self.each_alone, self.group_a_cell) = (apart, apart);
+        self.each_alone = apart;
         let entry = self.entry(agg, c, &d, t, n, fc, base, &keys);
-        (self.each_alone, self.group_a_cell) = (false, false);
+        self.each_alone = false;
         let Some(entry) = entry? else {
             return Ok(None);
         };
@@ -4708,7 +4818,15 @@ impl Engine<'_, '_> {
             wanted: self.wanted_fps(&through.keys),
             terms: Vec::new(),
         };
-        Ok(self.store_mut()?.entries.contains_key(&key))
+        if self.store_mut()?.entries.contains_key(&key) {
+            return Ok(true);
+        }
+        // (a deviation may be read from the rows of each value)
+        let key = EntryKey {
+            agg: Agg::Median,
+            ..key
+        };
+        Ok(agg.is_deviation() && self.store_mut()?.entries.contains_key(&key))
     }
 
     /// The values of `plan` for `count` rows (see [`Engine::vector_rows`]).
@@ -4741,6 +4859,47 @@ impl Engine<'_, '_> {
             None => Ok(V::Blank),
             Some(g) => self.value_of(plan.agg, plan.c, &plan.d, &plan.entry, g),
         }
+    }
+
+    /// The code that the least or the greatest value of each of `combos` has among those of its column ([`NONE`]: no row, a blank), read on
+    /// every thread. `None`: the plan is of something else.
+    pub(super) fn codes_of_ends(&self, plan: &VecPlan, combos: &Combos) -> Option<(Arc<ColData>, Vec<u32>)> {
+        let Acc::Ranks {
+            min,
+            max,
+            seen,
+            order,
+        } = &plan.entry.acc
+        else {
+            return None;
+        };
+        let ends = match plan.agg {
+            Agg::Min => min,
+            Agg::Max => max,
+            _ => return None,
+        };
+        // (NaN is the greatest number, as the scan has ranked it)
+        let ranked = order.is_none().then(|| self.end_table(&plan.d));
+        let of_rank: &[u32] = match (order, &ranked) {
+            (Some(o), _) => o,
+            (None, Some(r)) => &r.1,
+            (None, None) => return None,
+        };
+        let (width, own): (usize, &[u32]) = (combos.width, &combos.codes);
+        let listed = plan.listed(combos.numbers.as_ref());
+        let group = |i: usize| match listed {
+            Some(groups) => groups.get(i).map(|g| *g as usize),
+            None => {
+                let from = i.checked_mul(width)?;
+                plan.group_of(own.get(from..from.checked_add(width)?)?)
+            }
+        };
+        let code = |i: usize| {
+            let g = group(i).filter(|g| seen.get(*g) == Some(&true))?;
+            of_rank.get(*ends.get(g)? as usize).copied()
+        };
+        let codes = scan::pool::table(combos.len(), |i| code(i).unwrap_or(NONE));
+        Some((Arc::clone(&plan.d), codes))
     }
 
     /// [`Engine::vector_plan`] without its scan: what [`Engine::range_entry`] needs to compute it
@@ -6669,6 +6828,15 @@ impl Engine<'_, '_> {
                 return Ok(Some(e));
             }
             if let Some((own, by)) = self.numbered((t, n), base, p.as_ref(), keys, (bytes, known))? {
+                // (counted as they were told apart)
+                if let (Agg::CountRows, Some(counts)) = (agg, by.counts()) {
+                    let acc = Acc::Rows(scan::pool::table(counts.len(), |g| {
+                        counts.get(g).copied().map_or(0, u64::from)
+                    }));
+                    let cards = vec![counts.len()];
+                    let by = Some(by);
+                    return Ok(Some(Entry { cards, by, acc }));
+                }
                 let p = p.unwrap_or_else(|| PredSet::all(n));
                 let e = self.scan_entry(agg, c, d, n, p, &own)?;
                 return Ok(e.map(|e| Entry { by: Some(by), ..e }));
@@ -6752,14 +6920,8 @@ impl Engine<'_, '_> {
         // when they are already counted or the aggregation needs them (a scan is faster
         // otherwise)
         let needs_counts = match agg {
-            // (a deviation of many different values: two scans of the rows, `Engine::squares`)
-            _ if agg.is_deviation() => {
-                !self.lists_values(1, d, n)
-                    || match self.spread_nums(agg, c, d)? {
-                        Some(nums) => self.real_values(d, &nums, n)?.is_none(),
-                        None => true,
-                    }
-            }
+            // (a deviation of many different values: a scan of the rows, `Engine::moments`)
+            _ if agg.is_deviation() => !self.lists_values(1, d, n) || self.squared(c, d, n)?.is_none(),
             _ => agg.reads_every_value(),
         };
         // (or the column is mostly runs of one value: counting is one step per run)
@@ -6973,10 +7135,30 @@ impl Engine<'_, '_> {
     ) -> Result<Option<Arc<scan::RealValues>>, Fail> {
         let derived = d.derived.get();
         if let Some(v) = derived.reals.get() {
-            return Ok(v.clone());
+            return Ok(match v {
+                Some(v) if !v.in_rows() && scan::RealValues::worth_rows(n, nums.len(), MANY_REALS) => {
+                    Some(self.reals_by_row(d, v, nums, n)?)
+                }
+                v => v.clone(),
+            });
         }
+        let made = self.values_on_grid(d, nums, n)?;
+        if made.is_some() {
+            derived.asked_by(self.question);
+        }
+        Ok(derived.reals.once(|| made).clone())
+    }
+
+    /// The numbers `nums` of the codes of `d` as a scan reads them, by code or by row. `None`: no sum of them holds in
+    /// 128 bits.
+    fn values_on_grid(
+        &mut self,
+        d: &ColData,
+        nums: &[Option<f64>],
+        n: usize,
+    ) -> Result<Option<Arc<scan::RealValues>>, Fail> {
         let Some(grid) = scan::RealValues::grid(nums, n) else {
-            return Ok(derived.reals.once(|| None).clone());
+            return Ok(None);
         };
         let by_row = scan::RealValues::by_row(n, nums.len())
             && self.keep_soft(&|| "a column's numbers by row".into(), n.saturating_mul(8));
@@ -6991,7 +7173,41 @@ impl Engine<'_, '_> {
                 scan::RealValues::of_codes(grid, nums)
             }
         };
-        Ok(derived.reals.once(|| Some(Arc::new(made))).clone())
+        Ok(Some(Arc::new(made)))
+    }
+
+    /// The numbers `held` by code as one a row, once questions come back to them: the first is not to wait for them, and a column
+    /// asked once does not hold them. In four bytes they take no longer to make than the rows to add up by code, and serve
+    /// from the second question on; in eight they take what they spare some four questions. Those by code where the
+    /// memory has no room for them.
+    fn reals_by_row(
+        &mut self,
+        d: &ColData,
+        held: &Arc<scan::RealValues>,
+        nums: &[Option<f64>],
+        n: usize,
+    ) -> Result<Arc<scan::RealValues>, Fail> {
+        let derived = d.derived.get();
+        if let Some(rows) = derived.real_rows.get() {
+            return Ok(Arc::clone(rows.as_ref().unwrap_or(held)));
+        }
+        let asked = derived.asked_by(self.question);
+        if asked < 2 {
+            return Ok(Arc::clone(held));
+        }
+        let each = scan::RealValues::row_bytes(nums);
+        if each > 4 && asked < 4 {
+            return Ok(Arc::clone(held));
+        }
+        // (without room now there may be some for a later question)
+        if !self.keep_soft(&|| "a column's numbers by row".into(), n.saturating_mul(each)) {
+            return Ok(Arc::clone(held));
+        }
+        self.tick_scan(n)?;
+        let made = scan::RealValues::beside(held.grid_of(), nums, d.codes.col(), each)
+            .ok_or_else(|| Fail::Unsupported("a storage scan failed".into()))?;
+        let rows = derived.real_rows.once(|| Some(Arc::new(made))).clone();
+        Ok(rows.unwrap_or_else(|| Arc::clone(held)))
     }
 
     /// The numbers of the column `c`, whose data are `d`, as its sums add them ([`Engine::real_values`]), where they can be cut in whole
@@ -7003,9 +7219,10 @@ impl Engine<'_, '_> {
         n: usize,
     ) -> Result<Option<Arc<scan::RealValues>>, Fail> {
         let held = d.derived.get().reals.get().cloned();
+        let by_code = |v: &Arc<scan::RealValues>| !v.in_rows();
         let made = match held {
-            Some(made) => made,
-            None => {
+            Some(made) if !made.as_ref().is_some_and(by_code) => made,
+            _ => {
                 let nums = self.nums(c)?;
                 self.real_values(d, &nums, n)?
             }
@@ -7018,99 +7235,110 @@ impl Engine<'_, '_> {
         hist_card(groups, d.values.len()).is_none() || found::lists_cost_less(groups, d.values.len(), n)
     }
 
-    /// The deviation `agg(c)` of each group of `key`, from two scans: the average of each, then the squares of
-    /// what the values are from it. Both sums are exact, so it is what [`spread`] gives. `None`: a column of
-    /// values too far apart, or too many groups.
-    fn squares(
+    /// The numbers of the column `c` as the sum of their squares is made, and what they are: amounts
+    /// are in units. `None`: they are too far apart, or more than a double holds.
+    #[allow(clippy::type_complexity)]
+    fn squared(
         &mut self,
-        agg: Agg,
-        (sel, key): (&scan::Selection<'_>, &scan::Key<'_>),
-        (c, d): (ColId, &ColData),
-        n: usize,
-    ) -> Result<Option<Vec<V>>, Fail> {
-        if !self.lists_values(key.groups(), d, n) || !scan::squares_fit(sel, key) {
-            return Ok(None);
-        }
-        // (the average of Currency values is that of their units: what [`super::currency_aggregate`] takes)
-        let units = match self.spread_nums(agg, c, d)? {
-            Some(_) => None,
-            None if d.kinds().1 => match self.unit_sums((sel, key), d, n)? {
-                Some(sums) => Some(sums),
-                None => return Ok(None),
-            },
-            None => return Ok(None),
-        };
-        let nums = self.nums(c)?;
-        let Some(values) = self.real_values(d, &nums, n)? else {
-            return Ok(None);
-        };
-        let groups = key.groups();
-        let _states = self.charge_bytes(
-            &move || format!("the deviations of {groups} groups"),
-            scan::squares_bytes(sel, key),
-        )?;
-        let failed = || Fail::Unsupported("a storage scan failed".into());
-        let grid = values.grid_of();
-        let currency = units.is_some();
-        let sums = match units {
-            Some(sums) => sums,
-            None => scan::real_sums(sel, key, d.codes.col(), &values, usize::MAX, None).ok_or_else(failed)?,
-        };
-        let mean = |(sum, count): (i128, u64)| match count {
-            0 => 0.0,
-            n if currency => sum as f64 / super::currency::SCALE / n as f64,
-            n => grid.value(sum) / n as f64,
-        };
-        let means: Vec<f64> = sums.iter().map(mean).collect();
-        self.tick_scan(n)?;
-        let squares = scan::real_squares(sel, key, d.codes.col(), &values, &means).ok_or_else(failed)?;
-        let each = sums.iter().zip(squares);
-        if currency {
-            // (one that Currency does not hold: the way that says so)
-            let of = |v: V| match v {
-                V::Num(x) => super::currency::from_f64(x).map(V::Cur),
-                v => Some(v),
-            };
-            return Ok(each.map(|((_, count), s)| of(deviation(agg, count, s))).collect());
-        }
-        Ok(Some(
-            each.map(|((_, count), s)| deviation(agg, count, s)).collect(),
-        ))
-    }
-
-    /// The sum of the units of the Currency column `d` in each group, and how many rows have a value. `None`: its
-    /// values are not read by the data ids of its rows.
-    fn unit_sums(
-        &mut self,
-        (sel, key): (&scan::Selection<'_>, &scan::Key<'_>),
+        c: ColId,
         d: &ColData,
         n: usize,
-    ) -> Result<Option<scan::Sums>, Fail> {
-        let Some(packed) = d.codes.col_packed() else {
-            return Ok(None);
+    ) -> Result<Option<(Arc<scan::RealValues>, Scale)>, Fail> {
+        let amounts = d.kinds().0;
+        let scaled = |v: Arc<scan::RealValues>| {
+            let unit = v.grid_of().unit();
+            (v, Scale { unit, amounts })
         };
-        if let Some((_, base, step)) = d.codes.affine() {
-            let first = bicraft_vertipaq::FIRST_DATA_ID;
-            let vals = scan::IdValues::Affine { first, base, step };
-            return Ok(self.grouped_sums(sel, key, &[(packed, vals)])?.pop());
+        if !amounts {
+            return Ok(self.reals_of(c, d, n)?.map(scaled));
+        }
+        let derived = d.derived.get();
+        if let Some(v) = derived.units.get() {
+            return Ok(v.clone().map(scaled));
         }
         let Some(per_code) = self.cur_codes(d) else {
             return Ok(None);
         };
-        let held = self.held_by_value(d, &per_code, key.groups());
-        if let Some(by_value) = by_value_serves(&held, key.groups()) {
-            return Ok(self.grouped_sums(sel, key, &[by_value.summed()])?.pop());
+        let held = |x: &i64| x.unsigned_abs() <= 1 << f64::MANTISSA_DIGITS;
+        if !per_code.iter().flatten().all(held) {
+            return Ok(derived.units.once(|| None).clone().map(scaled));
         }
-        if packed.is_far() || packed.places() > bound(MANY_CODES.max(n), 0) {
+        let nums = scan::pool::table(per_code.len(), |i| {
+            per_code.get(i).copied().flatten().map(|x| x as f64)
+        });
+        let made = self.values_on_grid(d, &nums, n)?;
+        Ok(derived.units.once(|| made).clone().map(scaled))
+    }
+
+    /// The moments of the column `c` in each group of `key` ([`Acc::Moments`]), in one scan. `None`: its values are too far apart,
+    /// or no memory is left for so many groups.
+    fn moments(
+        &mut self,
+        (sel, key): (&scan::Selection<'_>, &scan::Key<'_>),
+        (c, d): (ColId, &ColData),
+        (n, max_states): (usize, usize),
+    ) -> Result<Option<Acc>, Fail> {
+        let groups = key.groups();
+        if groups.saturating_mul(scan::MOMENTS_BYTES) > MAX_ENTRY_BYTES {
             return Ok(None);
         }
-        let held = self.sum_values(d, packed, &per_code)?;
-        let Some(table) = held.sums.get() else {
+        let Some((values, grid)) = self.squared(c, d, n)? else {
             return Ok(None);
         };
-        Ok(self
-            .grouped_sums(sel, key, &[(packed, scan::IdValues::Kept(table))])?
-            .pop())
+        let what = move || format!("the squares of {groups} groups");
+        let Some(_states) = self.room_for(&what, scan::moments_bytes(sel, key)) else {
+            return Ok(None);
+        };
+        let (_rows, routed) =
+            self.grouped_scan_charge_in(&what(), n, groups, scan::MOMENTS_BYTES, max_states)?;
+        let made = scan::real_moments(sel, key, d.codes.col(), &values, routed);
+        let made = made.ok_or_else(|| Fail::Unsupported("a storage scan failed".into()))?;
+        #[cfg(test)]
+        SQUARED.with(|c| c.set(c.get().saturating_add(1)));
+        Ok(Some(Acc::Moments(grid, made)))
+    }
+
+    /// The moments of the groups of `acc`, the rows of each value of the column `c` in every one. `None`: of something else, or
+    /// values too far apart.
+    fn moments_of(&mut self, acc: &Acc, (c, d): (ColId, &ColData), n: usize) -> Result<Option<Acc>, Fail> {
+        let (groups, held) = match acc {
+            Acc::Hist(h, _) => (h.counts.len() / h.card.max(1), h.counts.len()),
+            Acc::Counts(k, _) => (k.groups(), k.len()),
+            _ => return Ok(None),
+        };
+        let Some((values, scale)) = self.squared(c, d, n)? else {
+            return Ok(None);
+        };
+        // (numbers made by row for the questions that come back are there by code too)
+        let coded = match values.in_rows() && !scale.amounts {
+            true => d.derived.get().reals.get().cloned().flatten(),
+            false => None,
+        };
+        let values = coded.unwrap_or(values);
+        let Some(of) = values.by_codes() else {
+            return Ok(None);
+        };
+        self.tick(held)?;
+        let grid = values.grid_of();
+        let one = |g: usize| {
+            scan::pool::read(held / groups.max(1));
+            let mut all = scan::Moments::default();
+            let mut add = |(code, rows): (u32, u64)| {
+                let x = of.get(code as usize).copied().and_then(scan::RealValues::present);
+                if let Some(x) = x {
+                    all.add_times(grid.whole(x), rows);
+                }
+            };
+            match acc {
+                Acc::Hist(h, _) => held_codes(h.group(g)).for_each(&mut add),
+                Acc::Counts(k, _) => k.group(g).for_each(&mut add),
+                _ => {}
+            }
+            all
+        };
+        let made = scan::pool::map(groups, one);
+        let made = made.ok_or_else(|| Fail::Unsupported("a storage scan failed".into()))?;
+        Ok(Some(Acc::Moments(scale, made)))
     }
 
     /// The rows of each value in every group, which a sum of doubles that [`Engine::real_values`] cannot add is
@@ -7195,7 +7423,7 @@ impl Engine<'_, '_> {
     }
 
     /// [`Engine::scan_entry`], over the groups `lo..lo + len` only when `range` is
-    /// `Some((lo, len))` (`docs/beyond-ram.md`, "Groupings by ranges"): the entry then holds those
+    /// `Some((lo, len))` (`docs/dev/beyond-ram.md`, "Groupings by ranges"): the entry then holds those
     /// groups, numbered from 0, each with the state the whole scan gives it. The kernel is chosen
     /// from the whole grouping, as without a range, so the values are the same: integer sums,
     /// counts, ranks, bitmaps and histograms do not depend on the order of the rows, and double
@@ -7595,16 +7823,11 @@ impl Engine<'_, '_> {
                 }
             }
             Agg::Median | Agg::Percentile(_) | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP => {
-                if (self.group_a_cell || keys.is_empty())
-                    && agg.is_deviation()
+                if agg.is_deviation()
                     && range.is_none()
-                    && let Some(found) = self.squares(agg, (&sel, &key), (c, d), n)?
+                    && let Some(acc) = self.moments((&sel, &key), (c, d), (n, max_states))?
                 {
-                    return Ok(Some(Entry {
-                        cards,
-                        by: None,
-                        acc: Acc::Values(found),
-                    }));
+                    return Ok(Some(Entry { cards, by: None, acc }));
                 }
                 let table = hist_card(whole, card);
                 let many = range.is_none() && (table.is_none() || found::lists_cost_less(whole, card, n));
@@ -7705,6 +7928,9 @@ impl Engine<'_, '_> {
                     _ => V::Num(total),
                 }
             }
+            Acc::Moments(grid, v) => {
+                return v.get(g).map_or(Ok(V::Blank), |m| deviation(agg, m, *grid));
+            }
             Acc::Hist(..) | Acc::Counts(..) | Acc::Numbers(..) => return self.found_value(agg, c, d, e, g),
             Acc::Value(v) => v.clone(),
             Acc::Values(v) => v.get(g).cloned().unwrap_or(V::Blank),
@@ -7795,6 +8021,8 @@ fn histogram_limit() -> usize {
 thread_local! {
     /// The scans that gave lists of values ([`Acc::Counts`]), for the tests.
     pub(super) static COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The scans that gave the count, the sum and the sum of the squares of each group ([`Acc::Moments`]), for the tests.
+    pub(super) static SQUARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The scans that gave the numbers of each group ([`Acc::Numbers`]), for the tests.
     pub(super) static NUMBERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The lists of values read from a scan of several cells ([`Engine::values_by_cell`]), for the
@@ -7816,6 +8044,12 @@ pub(super) fn set_histogram_limit(slots: usize) {
 #[cfg(test)]
 pub(super) fn counts_hits() -> usize {
     COUNTS.with(std::cell::Cell::get)
+}
+
+/// Scans that gave the squares of each group so far on this thread.
+#[cfg(test)]
+pub(super) fn squares_hits() -> usize {
+    SQUARED.with(std::cell::Cell::get)
 }
 
 /// Scans that gave the numbers of each group so far on this thread.
@@ -7841,6 +8075,7 @@ fn entry_bytes(e: &Entry) -> usize {
         Acc::Sparse(s) => s.bytes(),
         Acc::Ranks { min, order, .. } => min.len() * 9 + order.as_ref().map_or(0, |o| o.len() * 4),
         Acc::Cur(sums) | Acc::Int(sums) | Acc::Real(_, sums) => sums.bytes(),
+        Acc::Moments(_, v) => std::mem::size_of_val(v.as_slice()),
         Acc::Hist(h, _) => h.counts.len() * 8,
         Acc::Counts(k, _) => k.bytes(),
         Acc::Numbers(x, _) => x.bytes(),

@@ -1,5 +1,5 @@
 //! What a caller held to one report or to model roles reads through the viewer's routes beyond
-//! its own view (docs/auth.md, "Model roles"; docs/embedding.md, "Security model"): the texts of
+//! its own view (docs/server/auth.md, "Model roles"; docs/server/embedding.md, "Security model"): the texts of
 //! the model that hold rows or name other tenants, and what other callers of the same session did.
 
 use super::*;

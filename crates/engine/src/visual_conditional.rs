@@ -81,8 +81,8 @@ use crate::visual_series::{Check, Ctx, EntryOp, color_value, literal};
 
 /// Most `conditional` items.
 const MAX_ITEMS: usize = 200;
-/// Most cases of one rule.
-const MAX_CASES: usize = 50;
+/// Most cases of one rule: as many as a visual draws (`preview_format.rs`). A file made elsewhere may hold more than a dialog writes.
+const MAX_CASES: usize = 5_000;
 /// Longest icon name.
 const MAX_ICON: usize = 100;
 

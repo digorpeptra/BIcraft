@@ -580,11 +580,13 @@ fn civil(z: i64) -> (i64, i64, i64) {
     bicraft_locale::calendar::civil_from_days(z)
 }
 
-/// The connectors `allow` names, and those whose statements the refresh reports.
+/// The connectors `allow` names, and those whose statements the refresh reports. `external_links`: what the
+/// command says of Databricks' large results; else the workspace's own setting, else
+/// [`crate::cloud_tokens::links_by_default`].
 pub(crate) fn connectors(
     s: &Session,
     allow: &[String],
-    external_links: bool,
+    external_links: Option<bool>,
 ) -> Result<(Connectors, StatementLogs), String> {
     let mut out = Connectors::new();
     let mut logs = StatementLogs::default();
@@ -596,6 +598,8 @@ pub(crate) fn connectors(
                     Some(TokenSource(p)) => Arc::clone(p),
                     None => Arc::new(token_from_env),
                 };
+                let given = external_links;
+                let external_links = given.unwrap_or_else(|| crate::cloud_tokens::links_by_default(s));
                 #[allow(unused_mut)]
                 let mut settings = bicraft_databricks::Settings {
                     external_links,
@@ -608,9 +612,11 @@ pub(crate) fn connectors(
                         ..t.settings.clone()
                     };
                 }
-                #[allow(unused_mut)]
                 let mut c = bicraft_databricks::DatabricksConnector::new(provider, settings)
                     .with_host_tokens(s.cloud_tokens.databricks_hosts());
+                if given.is_none() {
+                    c = c.with_host_links(s.cloud_tokens.databricks_links());
+                }
                 #[cfg(any(test, feature = "fake-endpoints"))]
                 if let Some(t) = &s.test_endpoint {
                     c = c.with_test_endpoint(&t.host, &t.base)?;
@@ -877,7 +883,7 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
         // a PBIX: the new rows go into its DataModel (refresh_pbix.rs)
         let wanted = string_list(p, "tables")?;
         let allow_list = string_list(p, "allow_connectors")?.unwrap_or_default();
-        let external_links = opt_bool(p, "external_links")?.unwrap_or(false);
+        let external_links = opt_bool(p, "external_links")?;
         let given_root = crate::datasrc::data_root_param(p)?;
         let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
         let (conns, logs) = connectors(s, &allow_list, external_links)?;
@@ -937,7 +943,7 @@ pub(crate) fn refresh_project(
     let model = crate::commands::model(s)?;
     let wanted = string_list(p, "tables")?;
     let allow_list = string_list(p, "allow_connectors")?.unwrap_or_default();
-    let external_links = opt_bool(p, "external_links")?.unwrap_or(false);
+    let external_links = opt_bool(p, "external_links")?;
     let given_root = crate::datasrc::data_root_param(p)?;
     let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
     if let Some(w) = &wanted {
@@ -1168,6 +1174,7 @@ pub(crate) fn refresh_project(
         root: root.as_deref(),
         halt: &halt,
         pool,
+        told: s.writing.as_ref(),
     };
     // the rows of the last refresh that a table keeps beside those it reads
     let ranged: Vec<&str> = queries
@@ -1233,6 +1240,7 @@ pub(crate) fn refresh_project(
     for slot in slots {
         match slot {
             Slot::Reused(l, e) => {
+                unread.extend(e.said.iter().cloned());
                 entries.push(e);
                 loaded.push(*l);
             }
@@ -1368,7 +1376,7 @@ pub(crate) fn refresh_project(
             "not_computed": [],
             "connectors": conns.names(),
             "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "warnings": policy_warnings,
+            "warnings": ([policy_warnings, unread].concat()),
         }));
     }
 

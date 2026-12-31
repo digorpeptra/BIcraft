@@ -1,4 +1,4 @@
-//! The plan by blocks under hostile questions, on models as hostile (docs/fuzzing.md, "Hostile questions"): each is an
+//! The plan by blocks under hostile questions, on models as hostile (docs/dev/fuzzing.md, "Hostile questions"): each is an
 //! answer or an error in words, within its limit. A panic is a fault whichever thread it is on and whoever caught it: a hook
 //! writes them all down, since a loop whose task panicked may only say that it gave nothing.
 //!
@@ -792,7 +792,7 @@ fn called(r: &mut Rng, all: &[(&'static str, &'static str)]) -> String {
 // the count
 // ---------------------------------------------------------------------------------------------
 
-/// What the plan refuses in words of its own: the pairs of rows past its limit, a function of dates over what is no date.
+/// What the plan refuses in words of its own: the pairs of rows and the rows a query makes past its limit, a function of dates over what is no date.
 const TOLD: &[&str] = &[
     "million",
     "rows made by the query itself",

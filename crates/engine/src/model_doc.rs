@@ -19,8 +19,8 @@
 //! (`model_get::model_full`). The output depends only on the model, the report and the
 //! parameters: no time, file path or user name is written, lines end with `\n`, and the XLSX
 //! package has fixed timestamps, so the same model gives the same bytes on every platform.
-//! `m_source: "redact"` replaces connection values in the model first, as `file.redact` does
-//! (`redact::redact_model`); `"omit"` leaves the Power Query text out. Long texts are cut
+//! `m_source: "redact"` shows of each query its shape alone, and replaces the connection values recognised
+//! in the rest of the model (`redact::redact_model`); `"omit"` leaves the Power Query text out. Long texts are cut
 //! ([`MAX_TEXT`], [`XLSX_CELL`]) and an object lists at most [`MAX_USAGES`] usages.
 
 use std::collections::HashMap;
@@ -336,7 +336,8 @@ pub(crate) fn build(s: &Session, o: &Options) -> Result<(Doc, Vec<String>), Stri
             .iter()
             .map(|p| {
                 let source_type = field(p, "source_type");
-                let is_m = crate::mquery::is_m(&source_type);
+                // (a query in the source's own language too)
+                let is_m = crate::mquery::is_m(&source_type) || source_type.eq_ignore_ascii_case("query");
                 let body = field(p, "expression");
                 Source {
                     name: field(p, "name"),
@@ -561,7 +562,7 @@ pub(crate) fn build(s: &Session, o: &Options) -> Result<(Doc, Vec<String>), Stri
     match o.m_source {
         "omit" => notes.push("Power Query (M) text is left out.".to_string()),
         "redact" => notes.push(
-            "Connection strings, credentials, server and database names, file paths and URLs are replaced by placeholders."
+            "Of the Power Query (M) text only the shape is shown: its functions and the names of the model's objects. Its other texts, numbers and names are replaced, its comments left out. Formulas, descriptions and names are as their author wrote them, but for the connection strings, credentials, servers, databases, paths and URLs recognised in them."
                 .to_string(),
         ),
         _ => {}

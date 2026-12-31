@@ -97,7 +97,7 @@ The tests check that:
 
 Regenerating the vectors (development machine, WSL with gcc, from this folder; the driver,
 `oracles/xpress9/` from the repository root, is one of the maintainers' scripts,
-`docs/interoperability.md`):
+`docs/dev/interoperability.md`):
 
 ```bash
 # fetch dev/ese/src/_xpress9 at the commit above into $SRC (outside the repository), then:

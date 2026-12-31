@@ -1,4 +1,4 @@
-//! The first rows of a grouping in the order of its own columns, in the plan by blocks (`docs/batch-evaluation.md`, "The first
+//! The first rows of a grouping in the order of its own columns, in the plan by blocks (`docs/dev/batch-evaluation.md`, "The first
 //! rows of many groups"): the cells of the first values of these columns are made alone, then those of more of them while fewer
 //! cells than asked have a value. Which values, and how many at a time, is the rule the evaluator has (`preview_eval_leading.rs`).
 //!

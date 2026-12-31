@@ -1,4 +1,4 @@
-//! Report-deried aggregations, engine half (`docs/storage-engine.md`, "Aggregations"): the
+//! Report-deried aggregations, engine half (`docs/dev/storage-engine.md`, "Aggregations"): the
 //! requirements read from the report ([`crate::aggs_derive`]) mapped onto each fact table, the
 //! aggregations chosen under the size rule and built from the data, and the planner that answers
 //! a grouped scan of the storage engine ([`Engine::compute_with`]) from the smallest aggregation
@@ -243,7 +243,7 @@ fn whens_of(distinct: &[(ColId, Option<ColId>)]) -> BTreeSet<(ColId, ColId)> {
 
 /// Whether an aggregated column keeps its rows per code: asked for (`MEDIAN`, `STDEV`, `VAR`), or
 /// a column of real numbers (no exact sums: the storage engine sums them from a histogram when
-/// it fits, `docs/storage-engine.md`).
+/// it fits, `docs/dev/storage-engine.md`).
 fn wants_hist(spread: &BTreeSet<ColId>, c: ColId, d: &ColData, exact_sums: bool) -> bool {
     spread.contains(&c)
         || (!exact_sums && {
@@ -1414,7 +1414,7 @@ impl Engine<'_, '_> {
     }
 
     /// Most bytes of the aggregations of one fact: 1 GiB, and a quarter of the session's memory
-    /// budget under one (`docs/beyond-ram.md`); no limit for the tests on small facts.
+    /// budget under one (`docs/dev/beyond-ram.md`); no limit for the tests on small facts.
     fn agg_byte_budget(&self) -> usize {
         if TEST_LOOSE.with(std::cell::Cell::get) {
             return usize::MAX / 2;
@@ -1861,6 +1861,29 @@ impl Engine<'_, '_> {
             build_ms: 0.0,
             id: 0,
         }))
+    }
+
+    /// Whether an aggregation of `t`, of `n` rows, has the columns `keys` read: it may answer without the rows. Asked too, as a scan
+    /// does, so that those the report wants are built.
+    pub(in crate::preview::general) fn aggregation_by(
+        &mut self,
+        t: TabId,
+        n: usize,
+        keys: &[(ColId, Arc<Lut>)],
+    ) -> bool {
+        if !self.aggs_on(n) {
+            return false;
+        }
+        let Some(fact) = self.fact_ready(t, n) else {
+            return false;
+        };
+        let facts = self.ctx.st.aggs.as_ref().and_then(|a| a.facts.get(&fact));
+        facts.is_some_and(|f| {
+            f.slots.iter().any(|s| {
+                let has = |c: ColId| s.grain.iter().any(|g| g.col == c);
+                s.failed.is_none() && keys.iter().all(|(_, l)| has(l.reads()))
+            })
+        })
     }
 
     /// The entry of a grouped scan (`agg` of `c` over the rows `p` selects, grouped by `keys`)
@@ -2384,7 +2407,7 @@ struct JobIn {
     kept: Option<disk::Place>,
     cancel: Arc<AtomicBool>,
     activity: Arc<Activity>,
-    /// The session's memory budget setting (`docs/beyond-ram.md`): the job's own columns and its
+    /// The session's memory budget setting (`docs/dev/beyond-ram.md`): the job's own columns and its
     /// aggregations stay under it.
     memory: Option<Option<u64>>,
     /// The session's memory pool (lot 5): the job's reservations are background work there, and it

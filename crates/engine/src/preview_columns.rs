@@ -384,6 +384,14 @@ impl ColumnRows {
         }
     }
 
+    /// The texts among the values of field `f` that write a date.
+    pub(super) fn dated_texts(&self, f: usize) -> std::collections::BTreeSet<&str> {
+        match self.fields.get(f) {
+            Some(Cells::Values(_, values)) => super::dated_texts(values.iter()),
+            _ => Default::default(),
+        }
+    }
+
     /// Whether some value of field `f` is an amount past what a Currency holds.
     pub(super) fn past_currency(&self, f: usize) -> bool {
         match self.fields.get(f) {
@@ -1190,6 +1198,42 @@ pub(super) fn column(values: impl Iterator<Item = Out>) -> Cells {
     let mut made = Made::default();
     values.for_each(|o| made.push(o));
     made.cells()
+}
+
+/// [`column`] of `n` rows whose values are those of `codes` different ones, `code` telling which each row has and
+/// `value` what it is: a text that rows share is made once.
+pub(super) fn coded(
+    n: usize,
+    codes: usize,
+    code: impl Fn(usize) -> u32,
+    value: impl Fn(u32) -> Out,
+) -> Cells {
+    let mut known = vec![u32::MAX; codes];
+    let (mut first, mut of) = (Vec::new(), Vec::with_capacity(n));
+    for i in 0..n {
+        let c = code(i);
+        let next = u32::try_from(first.len()).unwrap_or(u32::MAX);
+        let at = match known.get_mut(c as usize) {
+            Some(at) if *at != u32::MAX => *at,
+            Some(at) => {
+                *at = next;
+                first.push(c);
+                next
+            }
+            None => {
+                first.push(c);
+                next
+            }
+        };
+        of.push(at);
+    }
+    match column(first.iter().map(|c| value(*c))) {
+        Cells::Values(own, values) => {
+            let place = |at: &u32| own.get(*at as usize).copied().unwrap_or(u32::MAX);
+            Cells::Values(of.iter().map(place).collect(), values)
+        }
+        _ => column((0..n).map(|i| value(code(i)))),
+    }
 }
 
 #[cfg(test)]

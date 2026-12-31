@@ -207,6 +207,7 @@ fn cleared(s: &mut Session, q: &str) -> Result<Value, String> {
 
 #[test]
 fn products_of_columns_have_the_digits_of_the_evaluation_row_by_row() {
+    let _own = super::batch::own_types();
     let cases = setting("BICRAFT_FUZZ_CASES", 300);
     let start = setting("BICRAFT_FUZZ_SEED", 0x9A0D_0001);
     let mut failures = Vec::new();

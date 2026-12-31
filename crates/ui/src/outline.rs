@@ -2,7 +2,7 @@
 //! accessibility tree: the browser's, where eframe drops the one egui builds. The browser shell
 //! (`apps/bicraft-web`) keeps a visually hidden HTML copy of this outline beside the canvas:
 //! the page's name, its visuals in keyboard order with their names, alt texts, texts and values,
-//! and the window's message in a live region (docs/webui.md, "Screen readers"). It says what the
+//! and the window's message in a live region (docs/dev/webui.md, "Screen readers"). It says what the
 //! page draws and no more, and what a reader can do there in words too ([`Operable`]: the page
 //! tabs, the items of a slicer, a visual's data points and levels; [`Entry`]: a range, a date or a
 //! text to type), which the shell gives back to [`operate`]: nothing once the reader's access has
@@ -166,6 +166,8 @@ struct Source {
     /// The visuals whose rows past the snapshot's were refused.
     refused: usize,
     places: Places,
+    /// The home of a phone.
+    home: Option<(Vec<crate::phone_home::Report>, String, Vec<crate::prefs::Recent>)>,
 }
 
 impl Source {
@@ -180,6 +182,7 @@ impl Source {
             drawn: app.shown.as_ref().map(|(k, _)| (k.seq, k.page, k.rows)),
             refused: app.rows.refusals(),
             places: app.words.clone(),
+            home: crate::phone_home::state(app),
         }
     }
 
@@ -197,13 +200,17 @@ impl Source {
             && self.drawn == o.drawn
             && self.refused == o.refused
             && self.places == o.places
+            && self.home == o.home
     }
 }
 
-/// The window's message: what went wrong, else what became of a frame's last export.
+/// The window's message: what the loop of the pages says ([`crate::play`]), else what went wrong, else what became of
+/// a frame's last export.
 fn message(app: &App) -> Option<String> {
     let said = || crate::reading::frame_said(app).map(str::to_string);
-    app.error.clone().or_else(said)
+    crate::play::message(app)
+        .or_else(|| app.error.clone())
+        .or_else(said)
 }
 
 /// Follows the window: gives its outline each time it changes.
@@ -247,6 +254,9 @@ pub fn outline(app: &App, fonts: &FontBook) -> Outline {
         return out;
     }
     out.message = message(app).unwrap_or_default();
+    if crate::phone_home::outline(app, &mut out) {
+        return out;
+    }
     let Some(loaded) = &app.loaded else {
         return out;
     };
@@ -272,6 +282,7 @@ pub fn outline(app: &App, fonts: &FontBook) -> Outline {
         if out.pages.len() < 2 {
             out.pages.clear();
         }
+        out.pages.extend(crate::phone_home::way(app));
     }
     let windows: HashMap<String, Window> = app
         .words
@@ -287,7 +298,7 @@ pub fn outline(app: &App, fonts: &FontBook) -> Outline {
         })
         .collect();
     let mut tables = text_tables(&loaded.snap, page, fonts, None, MAX_ROWS, &windows);
-    let (_, stops) = crate::visual_focus::order(app).unwrap_or_default();
+    let (_, stops) = crate::visual_focus::order_drawn(app).unwrap_or_default();
     for s in stops.into_iter().take(MAX_VISUALS) {
         let v = visual(&loaded.snap, page, &s.name);
         let mut values = tables.remove(&s.name);
@@ -496,7 +507,12 @@ fn point(l: Lang, name: &str, i: usize, t: &crate::point_keys::Target, selected:
         .any(|p| !p.is_empty() && p.len() == here.len() && p.iter().all(|x| here.iter().any(|y| same(x, y))));
     let what = |k: &str| action.get(k).map(Value::to_string).unwrap_or_default();
     Operable {
-        key: format!("point/{name}/{}/{}", what("point"), what("measure")),
+        key: if action.get("point").is_some() {
+            format!("point/{name}/{}/{}", what("point"), what("measure"))
+        } else {
+            // a mark of events
+            format!("event/{name}/{label}")
+        },
         label: if label.is_empty() {
             crate::tr!(
                 l,
@@ -614,7 +630,7 @@ fn period(l: Lang, p: &'static str) -> &'static str {
 /// stands for. One that reads on moves the words only, and the visual's rows with them: those past
 /// the snapshot's are read as when it is scrolled there (`crate::visual_rows`).
 pub fn operate(app: &mut App, action: Value) {
-    if app.ended || !app.chrome.reading() {
+    if app.ended || !app.chrome.reading() || crate::phone_home::operate(app, &action) {
         return;
     }
     let text = |k: &str| {

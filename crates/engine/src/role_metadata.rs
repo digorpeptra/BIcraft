@@ -1,4 +1,4 @@
-//! The model's metadata as a caller under roles may see it (`docs/auth.md`, "Model roles"): the
+//! The model's metadata as a caller under roles may see it (`docs/server/auth.md`, "Model roles"): the
 //! viewer snapshot's model and report parts under a server's model roles, and the DAX `INFO`
 //! functions under those roles or View as.
 //!
@@ -689,6 +689,21 @@ impl Session {
         let _view_as = crate::call_scope::view_as(view.view_as().cloned());
         if let Some(hidden) = self.served_hidden() {
             conceal_state_json(state, self.report.as_ref(), &hidden);
+        }
+    }
+
+    /// Under a server's model roles, takes out of `handoff`, what a drillthrough gives another report
+    /// (`interact_cross.rs`), the filters that name an object the roles hide: the caller carries it from one report to
+    /// the other, and could read them. The other report is read through its own roles all the same.
+    pub(crate) fn conceal_handoff(&self, view: &Interactions, handoff: &mut Value) {
+        let _view_as = crate::call_scope::view_as(view.view_as().cloned());
+        let Some(hidden) = self.served_hidden() else {
+            return;
+        };
+        for key in ["values", "point", "context"] {
+            if let Some(Value::Array(list)) = handoff.get_mut(key) {
+                list.retain(|x| !state_entry_leaks(x, None, &hidden));
+            }
         }
     }
 

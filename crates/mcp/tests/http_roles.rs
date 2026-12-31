@@ -1,4 +1,4 @@
-//! Reader and editor access over real sockets (docs/auth.md, "Roles"): what a reader sees in
+//! Reader and editor access over real sockets (docs/server/auth.md, "Roles"): what a reader sees in
 //! `tools/list` and `list_commands`, every refusal path (convenience tools, `run_command`,
 //! `batch`, writing parameters, the file routes), a reader's private `file.open`, reads that
 //! still work (after a restart and after an idle close too), and an editor still doing
@@ -333,7 +333,7 @@ fn readers_see_and_run_only_read_only_commands() {
     files.sort();
     assert_eq!(files, ["model.bim"]);
 
-    // a reader's file.open is private (docs/auth.md, "Roles"): while the editor holds unsaved
+    // a reader's file.open is private (docs/server/auth.md, "Roles"): while the editor holds unsaved
     // changes it is allowed, the reader reads the saved file, and the editor's draft survives
     ok(a, ed, "open_file", json!({"path": "model.bim"}));
     ok(
@@ -610,7 +610,7 @@ fn listing(dir: &std::path::Path) -> Vec<(String, u64, std::time::SystemTime)> {
     out
 }
 
-/// Read replicas (`bicraft-cli serve --read-only`, docs/server-mode.md "Read-only servers"): two
+/// Read replicas (`bicraft-cli serve --read-only`, docs/server/server-mode.md "Read-only servers"): two
 /// read-only servers on one folder, one with authentication and one without, answer the same
 /// summary of the saved file; editors are served as readers (the refusal says why, the viewer
 /// says so); saves and uploads are refused; and neither server writes a byte under the root,
