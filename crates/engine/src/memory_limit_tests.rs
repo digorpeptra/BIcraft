@@ -634,3 +634,18 @@ fn the_machines_limit_counts_the_models_that_could_reach_it() {
         assert!(p.stats().class(bicraft_mem::Class::Kept) > 0);
     }
 }
+
+/// A visual refused under the limit that follows the machine says what it follows; under a limit someone set, closing other
+/// programs would give it nothing.
+#[test]
+fn a_visual_says_whether_the_other_programs_leave_too_little() {
+    let machine = pool(None);
+    machine.follow_environment();
+    machine.set_fallback(Some(1000));
+    for (p, cause) in [(machine, "memory_machine"), (pool(Some(1000)), "memory")] {
+        let refused = p.reserve(bicraft_mem::Class::Query, 2000).unwrap_err();
+        let mut d = json!({"status": "error", "reason": format!("Sales: {refused}")});
+        super::no_values::tell(&mut d);
+        assert_eq!(d["cause"], cause, "{d}");
+    }
+}

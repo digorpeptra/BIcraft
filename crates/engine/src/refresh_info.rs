@@ -246,6 +246,13 @@ impl RefreshInfo {
     }
 }
 
+impl Session {
+    /// When the newest rows the open file shows were read, as ISO text; `None` when it does not say.
+    pub fn data_read_at(&self) -> Option<String> {
+        shown(self)?.last_read()
+    }
+}
+
 /// The refresh state recorded in a `metadata.sqlitedb`. Missing tables read as empty; system
 /// tables (`SystemFlags` bit 0) are left out.
 pub(crate) fn from_db(db: &bicraft_sqlite::Database) -> Result<RefreshInfo, String> {

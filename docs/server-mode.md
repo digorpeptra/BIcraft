@@ -398,7 +398,7 @@ flag (security item 3 of `docs/web-deployment.md`):
 
 | Cap | Default | Flag | Over it |
 |---|---|---|---|
-| Memory: the process-wide limit of what BIcraft reserves (`bicraft_mem::set_limit`, docs/beyond-ram.md) | `BICRAFT_MEMORY_LIMIT` when set; else two thirds, but for 256 MiB, of the memory the system gives the process (the cgroup's `memory.max` in a container, else the machine's); else 4 GiB | `--memory-limit SIZE` (`6G`, `512M`) | a reservation past it fails as on any memory-limited run; `none` or `unlimited` are refused: a server always has a limit |
+| Memory: the process-wide limit of what BIcraft reserves (`bicraft_mem::set_limit`, docs/beyond-ram.md) | `BICRAFT_MEMORY_LIMIT` when set; else two thirds, but for 256 MiB, of the memory the system gives the process (the cgroup's `memory.max` in a container, else the machine's, on Windows and macOS too); else 4 GiB | `--memory-limit SIZE` (`6G`, `512M`) | a reservation past it fails as on any memory-limited run; `none` or `unlimited` are refused: a server always has a limit |
 | DAX query timeout: the longest `timeout_ms` of `dax.evaluate` (and the tools over it) | 120 s | `--max-dax-timeout SECS` (1 to 600) | ``"`timeout_ms` 600000 is over this server's cap of 120000 ms (bicraft-cli serve --max-dax-timeout); ask for 120000 or less"``; without `timeout_ms` a query gets the engine's default or the cap, whichever is shorter |
 | Batch length: the commands of one `batch` tool call | 500 | `--max-batch N` | the whole batch is refused before any step runs (`nothing ran: split it`) |
 | Time of a call: one command, or a whole `batch`, over MCP, or an export or an interaction of a viewer (2026-12-24) | 600 s | `--max-command-time SECS` (1 to 86400) | the call is stopped and fails, naming the flag; the files are as they were, and the workspace answers the next caller ("The time of a call") |
@@ -541,6 +541,55 @@ their own. The first of these that gives a language decides:
 
 Code: `crates/mcp/src/http/readerlang.rs`, `bicraft_engine::reader_language`. Tests: `crates/mcp/tests/http_viewer/language.rs`,
 and in a browser `two_readers_in_two_languages_read_one_report`.
+
+## A report on a wall screen (2026-12-30)
+
+`?play=20s` on the browser app's address (`/w/<id>/view/app/?play=20s`), or `&play=20s` on the embed page's, turns the
+report's pages by themselves in a loop ([desktop.md](desktop.md#pages-that-turn-by-themselves-2026-12-30)).
+
+| Parameter | Values | Default |
+|---|---|---|
+| `play` | the time of each page: `20s`, `2m`, `1h`, brought between 5 s and 1 h; `0` for no loop | the reader's own choice, else 20 s |
+| `pages` | the pages, by name or display name, separated by commas (`%2C` for a comma of a name) | the reader's own choice, else every page shown |
+
+- **Rights are those of the session.** The address picks among the pages the server gave this caller and shows them: a hidden, tooltip or
+  drillthrough page it names is left out, and model roles apply as in any view.
+- **What the server sees**: one view with its event stream open, which is a use of the view, so that it is not closed as idle. The pages turn in the browser, on
+  the figures of the last snapshot: a turn sends no request. A pause sends the page shown, as a click on its tab.
+- **Full screen**: a browser grants it to a click or a key only. For a loop started by the address, start the browser full screen (F11, or its own
+  kiosk mode), or press Ctrl+Shift+F in the page instead.
+- **The screen kept on** needs an address in `https`, or of the computer itself: browsers give the wake lock to those only.
+- **The sign-in** ends when the login or the embed token does; the page then says that the access has ended.
+
+## The reports of a workspace (2026-12-31)
+
+`crates/mcp/src/http/reports.rs` (G1311): what a reader may go to from the home of a phone
+([desktop.md](desktop.md#the-reports-of-a-server-2026-12-31)). For readers only, every caller of a `--read-only` server among them: an
+editor and an embed token are refused (403).
+
+| Request, under `/w/<id>/view/` | Answer |
+|---|---|
+| `GET api/reports?v=<view>` | `{version, reports: [{id, name, folder, refreshed, picture, known}], more, truncated}`: the `.pbix` and `.pbip` files of the workspace, 500 at most, links and folders starting with a dot left out. `more`: some are still to be looked at, ask again |
+| `GET api/reports?v=<view>&names=1` | the same without opening any file, for a reader without model roles |
+| `GET api/reports/picture/<name>?v=<view>` | the picture of one, a PNG 640 pixels wide at most |
+| `POST api/interact?v=<view>` with `{"action": "open_report", "report": "<id>"}` | the page's own view reads that report from now on; 404 with one same sentence for a report that is not there and one the reader may not open |
+
+- **Whose reports.** A reader without model roles may read every file of the workspace, so each report is listed. A reader held to
+  roles is told of a report once it was opened under those roles and they hold there: a report whose model lacks one of them, whose
+  filter fails or that does not open is not listed, and its name is refused as a name that does not exist. While reports are looked at, `more`
+  says that there is work left, not what it is about. The list is of one workspace: another one of the same server has its own address and its own sign-in.
+- **The picture** is the page the report opens on, as its author saved it, drawn under the reader's own roles, user, custom data and
+  language, and kept under them, whole: a reader held to others is not given it, by its name either. None when the visuals take more than
+  2 s, or the file is over 256 MB.
+- **What it costs.** One report is looked at at a time on a server, in a session of its own that goes at once, so the copies readers read
+  (`--viewer-copies`) stay in place; none while the memory is nearly full. An answer comes after 0.7 s or so, or after the report being looked
+  at. What was seen is kept until the file changes (2,000 reports and 32 MB of pictures at most per workspace; ten minutes for one that did not open).
+- **The view.** The report chosen is the page's alone: the reader's other pages and their MCP calls keep theirs. The page takes no place among the
+  document views (`--max-views-per-user`). What a signed-in reader left in each report comes back ([auth.md](auth.md#the-viewer-in-a-browser)); on a
+  server without sign-in, the page keeps it while it is open. A report that does not open leaves the view where it was.
+- **The login cookie.** The list and `open_report` take it, as every request of the page's own view: the second with the page's
+  interaction token and from the same origin. `POST api/session`, which makes a view, still takes none.
+- **The address** names the report (`?report=<id>`), so a page opened again shows the same one. It gives no right: the server answers as above.
 
 ## Left for later lots
 

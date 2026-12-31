@@ -44,7 +44,7 @@
 ## What it does
 
 - **Reports**: pages, visuals, themes, filters, conditional formatting, bookmarks, drillthrough,
-  PNG and PDF export, and seventeen visuals of its own (org chart, Sankey,
+  PNG and PDF export, and nineteen visuals of its own (org chart, Sankey,
   Waterfall+, box plot…) that also work in Power BI: [see and download them](docs/visuals.md).
 - **Models**: tables, measures, relationships, roles, calculation groups and translations, with DAX
   checked as you type and [bulk edits](docs/bulk-editing.md) in one undo step.
@@ -120,7 +120,8 @@ this dashboard from nothing with `bicraft-cli run --file`:
 ## Templates
 
 Fourteen finished reports with synthetic data, in English and French: File › New in the app, or
-`template.new`. Every page is in the [gallery](docs/templates.md#gallery).
+`template.new`. Every page is in the [gallery](docs/templates.md#gallery). And a report to take ideas from, [Inspiration](docs/inspiration.md): every
+visual in its variants, by the question it answers, to copy into your own.
 
 <table>
   <tr>

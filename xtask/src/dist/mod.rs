@@ -666,7 +666,7 @@ fn visuals_readme(rows: &[(String, String, String)]) -> String {
          Their TypeScript sources are in the BIcraft repository, under bicraft's license (MIT OR \
          Apache-2.0, at your option): `crates/engine/src/spec_visual/` (the Spec visual), \
          `crates/engine/src/bvis/` (histogram, bullet chart, box plot, dumbbell), \
-         `crates/engine/src/chart_pack/` (organization chart, Venn, Marimekko, calendar heatmap, Sankey, Scatter+, Line / Area+, Waterfall+, Gauge / KPI+), \
+         `crates/engine/src/chart_pack/` (organization chart, Venn, Marimekko, calendar heatmap, Sankey, Scatter+, Line / Area+, Waterfall+, Gauge / KPI+, Map, Ring), \
          `crates/engine/src/table_pack/` (card, list slicer, matrix) and \
          the runtime they share, `crates/engine/src/visual_runtime/`. bicraft compiles them itself \
          (`bicraft-cli visual export NAME` writes one again).\n"

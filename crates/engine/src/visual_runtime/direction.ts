@@ -68,6 +68,8 @@ function mirrored(p: any, w: number): any {
         case "poly":
             q.points = p.points.map((pt: number[]) => [flip(pt[0]), pt[1]]);
             break;
+        case "bands":
+            return eachPoint(p, (pt) => [flip(pt[0]), pt[1]]);
         case "circle":
             q.cx = flip(p.cx);
             break;
@@ -80,8 +82,17 @@ function mirrored(p: any, w: number): any {
     return q;
 }
 
+/** Shapes of many outlines (`t: "bands"`) with each of their points `to` another place. */
+function eachPoint(p: any, to: (pt: number[]) => number[]): any {
+    const rings = (l: number[][][]) => l.map((r) => r.map(to));
+    return Object.assign({}, p, { bands: p.bands.map((b: any) => ({ fill: b.fill, rings: rings(b.rings) })), clip: rings(p.clip) });
+}
+
 /** A primitive moved by `dx`. */
 function moved(p: any, dx: number): any {
+    if (p.t === "bands") {
+        return eachPoint(p, (pt) => [r2(pt[0] + dx), pt[1]]);
+    }
     const q: any = Object.assign({}, p);
     for (const k of ["x", "x1", "x2", "cx"]) {
         if (typeof p[k] === "number") {
@@ -103,6 +114,9 @@ export function shift(prims: any[], from: number, dx: number): void {
 
 /** `p` moved down by `dy`. */
 function lowered(p: any, dy: number): any {
+    if (p.t === "bands") {
+        return eachPoint(p, (pt) => [pt[0], r2(pt[1] + dy)]);
+    }
     const q = Object.assign({}, p);
     for (const k of ["y", "cy", "y1", "y2"]) {
         if (typeof q[k] === "number") {

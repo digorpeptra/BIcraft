@@ -25,6 +25,7 @@ pub mod changes;
 pub mod deadline;
 pub mod files;
 pub mod names;
+pub mod pause;
 pub mod proxy;
 pub mod quota;
 pub mod scratch;

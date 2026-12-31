@@ -127,6 +127,8 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("model.document", "reports", PathKind::Many),
     ("theme.import", "path", PathKind::One),
     ("theme.export", "path", PathKind::One),
+    ("identity.import", "path", PathKind::One),
+    ("identity.export", "path", PathKind::One),
     ("file.diff", "a", PathKind::Clearable),
     ("file.diff", "b", PathKind::Clearable),
     ("file.textconv", "file", PathKind::One),
@@ -177,6 +179,8 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("page.format", "background_image_path", PathKind::Clearable),
     ("page.format", "wallpaper_image_path", PathKind::Clearable),
     ("view.interact", "report", PathKind::Delegated),
+    // read whole and checked before anything is kept (`macro_tests.rs`: refused outside the root)
+    ("macro.save", "path", PathKind::Clearable),
 ];
 
 #[test]

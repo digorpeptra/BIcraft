@@ -90,6 +90,11 @@ impl<S> Timed<S> {
         &self.inner
     }
 
+    /// Whether nobody waits for the answer any more: its time or the command's is over, or it was cancelled.
+    pub fn is_over(&self) -> bool {
+        self.check().is_err()
+    }
+
     fn check(&self) -> std::io::Result<()> {
         bicraft_env::deadline::check()?;
         match self.deadline {

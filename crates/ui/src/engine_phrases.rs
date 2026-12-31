@@ -74,6 +74,19 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     ),
     // The system's errors, as `bicraft_env::files` words them.
     ("no such file or folder", "ce fichier ou ce dossier n'existe pas"),
+    // The reports of a server (crates/mcp/src/http/reports.rs).
+    (
+        "no such report in this workspace",
+        "aucun rapport de ce nom dans cet espace de travail",
+    ),
+    (
+        "the file of this report cannot be read",
+        "le fichier de ce rapport ne peut pas être lu",
+    ),
+    (
+        "the reports of this workspace cannot be read",
+        "les rapports de cet espace de travail ne peuvent pas être lus",
+    ),
     ("it already exists", "il existe déjà"),
     ("it is a folder, not a file", "c'est un dossier, pas un fichier"),
     (

@@ -44,6 +44,9 @@ pub struct Target {
     pub send: Option<Value>,
     /// Its category in a line chart's plot ([`crate::hits::Hit::stop`]).
     pub stop: Option<(u32, u32)>,
+    /// A mark of events over a line chart: it selects nothing, the keyboard reaches it, and the web
+    /// address it opens (empty: none).
+    pub event: Option<String>,
 }
 
 /// The dataset columns of the visual's identity roles that can be selected (grouping columns:
@@ -129,6 +132,21 @@ pub(crate) fn draw(
         }
     }
     crate::spec::draw_with(cv, prims, ctx, &|i| alpha.get(i).copied().unwrap_or(1.0));
+    // (a cell that is not drawn has its outline when it is chosen)
+    for t in targets
+        .iter()
+        .filter(|t| sel.is_some() && !dimmed(t, sel.as_ref()))
+    {
+        if let ([i], false) = (&t.prims[..], t.rows.is_empty())
+            && let Some(Prim::Poly { points, opacity, .. }) = prims.get(*i)
+            && *opacity <= 0.0
+        {
+            let l: Vec<(f32, f32)> = points.iter().map(|p| (p.0 as f32, p.1 as f32)).collect();
+            if let Some(p) = crate::canvas::poly(&l, true) {
+                cv.stroke_plain(&p, ctx.fg, 1.0, 2.0, None);
+            }
+        }
+    }
     if !ctx.ix.on() {
         return;
     }
@@ -149,6 +167,9 @@ pub(crate) fn draw(
                 }
             }
             (_, Some(_)) => HitAction::None,
+            _ if t.event.is_some() => {
+                HitAction::Menu(json!({"kind": "event", "page": page, "visual": visual, "link": t.event}))
+            }
             (Some(first), None) if !off => {
                 let mut a = json!({"action": "select", "page": page, "visual": visual, "point": first});
                 if pts.len() > 1 {
@@ -212,7 +233,7 @@ pub(crate) fn shapes_of(p: &Prim) -> Vec<HitShape> {
         Prim::Poly { points, .. } if points.len() >= 3 => vec![HitShape::Polygon {
             rings: vec![points.iter().map(|(x, y)| (f(*x), f(*y))).collect()],
         }],
-        Prim::Poly { .. } => Vec::new(),
+        Prim::Poly { .. } | Prim::Bands { .. } => Vec::new(),
         Prim::Line {
             x1,
             y1,

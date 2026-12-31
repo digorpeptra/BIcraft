@@ -1382,6 +1382,26 @@ fn matrix_keeps_its_column_widths() {
     assert!(m2.x > 350.0 && m2.x < 365.0, "{}", m2.x);
 }
 
+/// A matrix's figures stand where the value's column formatting puts them, in each of its columns.
+#[test]
+fn matrix_values_follow_their_alignment() {
+    let at = |align: Value| {
+        let mut m = matrix();
+        m["format"]["column_styles"] = json!([{"column": 2, "align": align}]);
+        m["format"]["table"]["column_widths"] = json!([{"column": 2, "width": 80}]);
+        let t = texts(m, theme());
+        let head = run_of(&t, "F03").x;
+        // the figure of the first row in that column
+        let cell = t.iter().filter(|r| r.text == "1" && r.x > head - 40.0);
+        cell.map(|r| r.x).fold(f32::MAX, f32::min)
+    };
+    let (left, center, right) = (at(json!("Left")), at(json!("Center")), at(json!("Right")));
+    assert!(
+        left + 10.0 < center && center + 10.0 < right,
+        "{left} {center} {right}"
+    );
+}
+
 /// R27: neighbouring cells filled by conditional formatting meet without a pale seam.
 #[test]
 fn neighbouring_cell_fills_leave_no_seam() {

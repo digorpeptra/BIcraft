@@ -252,7 +252,8 @@ fn connector_of(s: &Session, flavor: Flavor) -> Result<Arc<PostgresConnector>, S
             )
         }
     };
-    Ok(Arc::new(c.with_pool(s.pg_pool.clone())))
+    let c = c.with_pool(s.pg_pool.clone());
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: postgresql | vertica | datavirtuality, server, user, password?,

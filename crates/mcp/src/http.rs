@@ -49,6 +49,7 @@ mod paths;
 mod ratelimit;
 mod readerlang;
 mod readview;
+mod reports;
 mod reqlog;
 mod rest;
 mod rwgate;
@@ -549,6 +550,8 @@ struct State {
     embed_lists: embedlists::EmbedLists,
     /// Their folder failed last time (logged once).
     embed_lists_failed: AtomicBool,
+    /// Held while a report is looked at for a reader's list, one at a time ([`reports`]).
+    looking: Mutex<()>,
     /// What each signed-in reader left in a report ([`keptviews`]).
     kept_views: keptviews::KeptViews,
     /// Viewer event streams open now.
@@ -683,6 +686,7 @@ impl HttpServer {
             logins: Mutex::new(logins),
             embed_lists,
             embed_lists_failed: AtomicBool::new(false),
+            looking: Mutex::new(()),
             kept_views: keptviews::KeptViews::restore(config.logins_dir.as_deref()),
             rate: config.rate_limit.map(ratelimit::Buckets::new),
             failures: config.auth_failure_limit.map(ratelimit::Buckets::new),
@@ -2520,6 +2524,7 @@ const WRITING_LABELS: &[&str] = &[
     "project.new",
     "model.export_vpax",
     "theme.export",
+    "identity.export",
     "batch",
 ];
 

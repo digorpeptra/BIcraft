@@ -175,11 +175,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         input,
         "labels",
         k.name + if k.staged() { 2.0 } else { 0.0 },
-        k.label,
+        &k.label,
     );
     let values = vt.shown(true);
-    let ct = opts_of(o, "colHead", k.name, k.label);
-    let rt = opts_of(o, "rowHead", k.name, k.label);
+    let ct = opts_of(o, "colHead", k.name, &k.label);
+    let rt = opts_of(o, "rowHead", k.name, &k.label);
     let (vs, cs, rs) = (vt.set.size, ct.set.size, rt.set.size);
     let (x0, x1, y1) = (PAD, w - PAD, h - PAD);
     let mut row_h = vs.max(rs) + opt_num(o, "rowPadding", 0.0, 40.0, if k.staged() { 14.0 } else { 10.0 });
@@ -366,8 +366,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         out.prims.push(p);
     };
-    let soft = mix(&k.surface, k.label, 0.06);
-    let axis = opt_color(o, "axisColor", k.axis);
+    let soft = mix(&k.surface, &k.label, 0.06);
+    let axis = opt_color(o, "axisColor", &k.axis);
     // the column headers: a member over all its columns in view
     let head_align = opt_enum(o, "colHeadAlign", ALIGNS, "auto");
     let value_align = opt_enum(o, "valueAlign", ALIGNS, "auto");
@@ -468,7 +468,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 }
                 if l + 1 < heads {
                     out.prims
-                        .push(line(xa + 4.0, y + head_h, xb - 4.0, y + head_h, k.grid, 1.0));
+                        .push(line(xa + 4.0, y + head_h, xb - 4.0, y + head_h, &k.grid, 1.0));
                 }
             }
             i = j;
@@ -479,7 +479,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let bands = opt_bool(o, "bands", false);
     let total_fill = opt_color(o, "totalFill", if k.earlier { &soft } else { "" });
     let bar_fill = opt_color(o, "barsColor", &k.color(0));
-    let low_fill = opt_color(o, "barsNegative", DECREASE);
+    let low_fill = opt_color(o, "barsNegative", &crate::identity::seen(&k, DECREASE));
     let line_fill = opt_color(o, "lineColor", &k.color(0));
     let band_fill = opt_color(o, "bandColor", &soft);
     let row_fill = opt_color(o, "rowHeadFill", "");
@@ -528,7 +528,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     (true, true) => 700,
                 };
                 more.push(out.prims.len());
-                let name = text_w(x0 + inset(r), cy, s, rs, k.label, "start", 0.0, weight);
+                let name = text_w(x0 + inset(r), cy, s, rs, &k.label, "start", 0.0, weight);
                 out.prims.push(totalled(name, &rt, r.total));
             }
             let what = |part: &str, more: Vec<usize>| {
@@ -587,7 +587,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     let (a, b) = (x_of(0.0).min(x_of(v)), x_of(0.0).max(x_of(v)));
                     let high = (row_h - 8.0).clamp(4.0, 16.0);
                     let fill = if v < 0.0 { &low_fill } else { &bar_fill };
-                    let mut p = rect(a, cy - high / 2.0, b - a, high, fill, 1.0);
+                    let side = if v < 0.0 { "r" } else { "l" };
+                    let mut p = rect(a, cy - high / 2.0, b - a, high, fill, 1.0)
+                        .marked(crate::identity::Mark::Bar(side));
                     if let Prim::Rect { deco, .. } = &mut p {
                         deco.rx = if k.rounded { 2.0 } else { 0.0 };
                     }
@@ -599,7 +601,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
             with.push(out.prims.len());
             let (vx, va) = anchored(align, x + 8.0, x + cw - 8.0);
-            let value = text_w(vx, cy, s, vs, k.label, va, 0.0, weight);
+            let value = text_w(vx, cy, s, vs, &k.label, va, 0.0, weight);
             out.prims.push(totalled(value, &vt, r.total || summed));
             out.hit_at(
                 at as i64,
@@ -620,7 +622,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         draw(&mut out, r, m, foot);
         // the total stands under a stroke
         let (ink, width) = if k.staged() {
-            (opt_color(o, "axisColor", k.label), 3.0)
+            (opt_color(o, "axisColor", &k.label), 3.0)
         } else if total_fill.is_empty() {
             (opt_color(o, "axisColor", &link_ink(&k)), 2.0)
         } else {
@@ -636,7 +638,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             } else {
                 0.0
             };
-        let c = opt_color(o, "gridColor", k.grid);
+        let c = opt_color(o, "gridColor", &k.grid);
         let width = opt_num(o, "gridWidth", 0.5, 10.0, 1.0);
         let style = opt_enum(o, "gridStyle", GRID_STYLES, "solid");
         for (_, _, x, _) in &view {

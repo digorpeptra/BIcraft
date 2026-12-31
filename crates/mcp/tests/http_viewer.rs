@@ -18,6 +18,8 @@ mod held;
 mod kept;
 #[path = "http_viewer/language.rs"]
 mod language;
+#[path = "http_viewer/reports.rs"]
+mod reports;
 #[path = "http_viewer/rights.rs"]
 mod rights;
 #[path = "http_viewer/signed_out.rs"]

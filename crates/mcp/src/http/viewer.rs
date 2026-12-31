@@ -18,6 +18,7 @@
 //! | `GET …/api/contrast/<page>?v=<view>[&s=<scroll>]` | page `<page>` (0-based) of the view's snapshot drawn in high contrast by the renderer from the reader's scroll positions `s` (#35), with its hit map (`bicraft_view::draw_page`) |
 //! | `GET …/api/drawn/<page>?v=<view>` | the same in the page's own colours (report-page tooltips) |
 //! | `POST …/api/interact?v=<view>` | a slicer click, a selection, a page change on this view only; a read under its state (`records`, `rows`: See records, a window of a visual's rows) that changes nothing; an export (`export_data`, `export_pdf`) of this view |
+//! | `GET …/api/reports?v=<view>` | the reports this reader may open, and no other ([`super::reports`]; `names=1`: without looking at them); `…/api/reports/picture/<name>?v=<view>`: the picture of one |
 //! | `GET …/api/download/<id>?v=<view>` | the file an export of this view made (the view's token) |
 //! | `POST /w/<id>/view/login` | with a bearer credential: a one-time login URL for a browser |
 //! | `GET /w/<id>/view/login/<code>` | sets the viewer's login cookie, then 303 to the page |
@@ -279,6 +280,12 @@ pub(super) struct Viewer {
     /// the control channel addresses it, and the workspace file it opened (its tab's).
     parent: Option<String>,
     file: Option<String>,
+    /// The report its reader went to from the home of a phone, in place of the workspace's
+    /// ([`super::reports`]).
+    report: Option<Reopen>,
+    /// How the reports it showed before were left, by path, where the server keeps none of it
+    /// ([`keeps_view`]).
+    left: HashMap<String, Interactions>,
     /// The view takes back, then keeps, what its reader left in the report
     /// ([`super::keptviews`]); `None`: it does neither ([`keeps_view`]).
     kept: Option<Return>,
@@ -1560,7 +1567,34 @@ pub(super) fn serve(
             if let Some(r) = only(stream, "POST") {
                 return r;
             }
-            interact(stream, state, &views, &caller, head, body, host, id, &dir)
+            interact(
+                stream, state, &views, &caller, head, body, host, id, &dir, language,
+            )
+        }
+        REPORTS_ROUTE => {
+            super::reqlog::view("reports");
+            if let Some(r) = only(stream, "GET") {
+                return r;
+            }
+            reports(stream, state, &views, &caller, head, id, &dir, language, None)
+        }
+        r if r.starts_with(PICTURE_ROUTE) => {
+            super::reqlog::view("report-picture");
+            if let Some(r) = only(stream, "GET") {
+                return r;
+            }
+            let name = r.trim_start_matches(PICTURE_ROUTE);
+            reports(
+                stream,
+                state,
+                &views,
+                &caller,
+                head,
+                id,
+                &dir,
+                language,
+                Some(name),
+            )
         }
         CONTROL_ROUTE | CONTROL_EVENTS_ROUTE | CONTROL_REPLY_ROUTE => {
             control(stream, state, &views, &caller, head, body, host, id, rest)
@@ -1751,7 +1785,7 @@ fn view_of(views: &Views, caller: &Caller, head: &Head, now: u64) -> Result<Foun
         seq: v.seq,
         turn: Arc::clone(&v.turn),
         token: v.token.clone(),
-        doc: v.doc.clone(),
+        doc: v.doc.clone().or_else(|| v.report.clone().map(DocView::Read)),
         kept: v.kept,
         rest: v.first_sent == Some(v.seq),
     })
@@ -1787,6 +1821,8 @@ impl Viewer {
             streams: 0,
             parent: None,
             file: None,
+            report: None,
+            left: HashMap::new(),
             kept: keeps_view(caller).then_some(Return::Awaited),
             scope: caller.embed_scope.clone(),
         }
@@ -1809,16 +1845,26 @@ enum Answer {
 }
 
 /// The view's snapshot, computed on the session it reads; also the session's assets.
-struct Built {
-    snap: Value,
+pub(super) struct Built {
+    pub(super) snap: Value,
     assets: AssetMap,
     pending: bool,
     /// It may be kept: nothing in it is over by itself.
     lasts: bool,
 }
 
+impl Built {
+    /// The images of the snapshot, for the renderer.
+    pub(super) fn images(&self) -> HashMap<String, Arc<[u8]>> {
+        self.assets
+            .iter()
+            .map(|(k, (_, bytes))| (k.clone(), Arc::clone(bytes)))
+            .collect()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build(
+pub(super) fn build(
     id: &str,
     s: &Session,
     ix: &Interactions,
@@ -2604,11 +2650,7 @@ fn contrast(
         return Ok(Done::Cancelled);
     }
     drop(reader);
-    let assets: HashMap<String, Arc<[u8]>> = built
-        .assets
-        .iter()
-        .map(|(k, (_, bytes))| (k.clone(), Arc::clone(bytes)))
-        .collect();
+    let assets = built.images();
     let seq = DRAWINGS.fetch_add(1, Ordering::Relaxed);
     let scroll = head.query_param("s");
     let (status, body) = match bicraft_view::draw_page(&built.snap, &assets, seq, page, high_contrast, scroll)
@@ -2724,6 +2766,7 @@ fn interact(
     host: &str,
     id: &str,
     dir: &Path,
+    language: Option<UiLanguage>,
 ) -> Result<Done, Reject> {
     let reply = |stream: &mut Conn, status: Status, body: Value| {
         let _ = bicraft_http::write_response(
@@ -2794,6 +2837,16 @@ fn interact(
             Status::Forbidden,
             json!({"ok": false, "error": "an embed token opens its own report only"}),
         );
+    }
+    if action.get("action").and_then(Value::as_str) == Some("open_report") {
+        let body = match go_to_report(state, views, caller, stream, head, id, dir, language, &action) {
+            Ok(v) => json!({"ok": true, "result": v}),
+            Err(why) => {
+                super::reqlog::error("no_report");
+                return reply(stream, Status::NotFound, json!({"ok": false, "error": why}));
+            }
+        };
+        return reply(stream, Status::Ok, body);
     }
     if bicraft_engine::is_view_export(&action) {
         // a frame exports only what its token allows, whatever the page shows
@@ -2918,6 +2971,142 @@ fn interact(
             reply(stream, Status::BadRequest, body)
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The reports of the workspace
+
+/// The list of reports of a reader, under `/w/<id>/view`, and the picture of one.
+const REPORTS_ROUTE: &str = "/api/reports";
+const PICTURE_ROUTE: &str = "/api/reports/picture/";
+/// Reports whose state a view keeps itself at most.
+const MAX_LEFT: usize = 32;
+
+/// `GET …/api/reports?v=<view>` and, with `picture`, `GET …/api/reports/picture/<name>?v=<view>`: what the
+/// view's reader may open ([`super::reports`]).
+#[allow(clippy::too_many_arguments)]
+fn reports(
+    stream: &mut Conn,
+    state: &State,
+    views: &Views,
+    caller: &Caller,
+    head: &Head,
+    id: &str,
+    dir: &Path,
+    language: Option<UiLanguage>,
+    picture: Option<&str>,
+) -> Result<Done, Reject> {
+    view_of(views, caller, head, state.now_ms())?;
+    if !super::reports::offered(caller) {
+        return Err(err(
+            Status::Forbidden,
+            "the list of reports is for the readers of the workspace",
+        ));
+    }
+    let reader = Attended::new(state, caller, stream);
+    let all = super::reports::Reports {
+        state,
+        looks: &views.looks,
+        caller,
+        id,
+        dir,
+        language: language.map(|l| l.tag().to_string()),
+        left: &|| reader.left(),
+    };
+    let (mime, cache, body) = match picture {
+        Some(name) => {
+            let png = all.picture(name).filter(|_| hex32(name));
+            let png = png.ok_or_else(|| err(Status::NotFound, "no such picture"))?;
+            ("image/png", bicraft_view::ASSET_CACHE_CONTROL, png.to_vec())
+        }
+        None => {
+            let list = all
+                .list(head.query_param("names") == Some("1"))
+                .map_err(|why| err(Status::InternalError, &why))?;
+            let body = serde_json::to_vec(&list).unwrap_or_default();
+            ("application/json; charset=utf-8", "no-store", body)
+        }
+    };
+    if reader.left() {
+        return Ok(Done::Cancelled);
+    }
+    let headers = [
+        ("Cache-Control", cache),
+        (
+            "Content-Security-Policy",
+            bicraft_view::ASSET_CONTENT_SECURITY_POLICY,
+        ),
+        ("Cross-Origin-Resource-Policy", "same-origin"),
+    ];
+    let _ = bicraft_http::write_response(stream, Status::Ok, mime, &headers, &body);
+    Ok(Done::Answered)
+}
+
+/// `{"action": "open_report", "report": <id>}`: the page's view reads that report from now on, as its reader
+/// left it. A report that is not there and one they may not open are refused alike.
+#[allow(clippy::too_many_arguments)]
+fn go_to_report(
+    state: &State,
+    views: &Views,
+    caller: &Caller,
+    stream: &Conn,
+    head: &Head,
+    id: &str,
+    dir: &Path,
+    language: Option<UiLanguage>,
+    action: &Value,
+) -> Result<Value, String> {
+    let gone = || super::reports::NO_REPORT.to_string();
+    if !super::reports::offered(caller) {
+        return Err(gone());
+    }
+    let path = action.get("report").and_then(Value::as_str).ok_or_else(gone)?;
+    let reader = Attended::new(state, caller, stream);
+    let all = super::reports::Reports {
+        state,
+        looks: &views.looks,
+        caller,
+        id,
+        dir,
+        language: language.map(|l| l.tag().to_string()),
+        left: &|| reader.left(),
+    };
+    let spec = all.open(path).ok_or_else(gone)?;
+    let Found { vid, doc, turn, .. } = view_of(views, caller, head, state.now_ms()).map_err(|_| gone())?;
+    // a report that does not open leaves the view where it is
+    let there = Some(DocView::Read(spec.clone()));
+    let opens = on_view(state, views, caller, id, dir, &there, |s, _| s.report.is_some());
+    if !matches!(opens, Ok((true, _))) {
+        return Err(match opens {
+            Err(ViewError::Busy(why)) => why.to_string(),
+            _ => super::reports::NOT_READ.to_string(),
+        });
+    }
+    let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+    let now = on_view(state, views, caller, id, dir, &doc, |s, _| source_file(s))
+        .ok()
+        .and_then(|(file, _)| file);
+    let mut map = views.viewers.lock().unwrap_or_else(|e| e.into_inner());
+    // (a document view shows the file it was opened on)
+    let view = map.get_mut(&vid).filter(|v| v.doc.is_none()).ok_or_else(gone)?;
+    if now.as_deref() != Some(spec.path()) {
+        let left = std::mem::take(&mut view.ix);
+        if view.kept.is_some() {
+            view.kept = Some(Return::Awaited);
+        } else {
+            if let Some(now) = now.filter(|_| view.left.len() < MAX_LEFT) {
+                view.left.insert(now, left);
+            }
+            view.ix = view.left.remove(spec.path()).unwrap_or_default();
+        }
+    }
+    let file = spec.path().to_string();
+    view.report = Some(spec);
+    view.seq = view.seq.wrapping_add(1);
+    view.first_sent = None;
+    drop(map);
+    views.wake();
+    Ok(json!({"report": file}))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3230,7 +3419,7 @@ fn views_elsewhere(state: &State, here: &Views, caller: &Caller) -> usize {
 
 /// Refused while BIcraft's reserved memory is at [`super::HttpConfig::ready_memory_percent`]
 /// (90 % by default) of `BICRAFT_MEMORY_LIMIT`: a new session would not fit.
-fn memory_left(state: &State) -> Result<(), Reject> {
+pub(super) fn memory_left(state: &State) -> Result<(), Reject> {
     let stats = bicraft_mem::stats();
     let Some(limit) = stats.limit else {
         return Ok(());

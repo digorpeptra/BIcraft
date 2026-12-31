@@ -230,6 +230,17 @@ pub struct Shell {
     /// `POST /w/<id>/view/api/logout`, docs/auth.md, "Signing out"), offered beside the role in
     /// the status bar; none: no sign-out (the desktop's token is its own to drop).
     pub sign_out: Option<SignOut>,
+    /// The screen is touched with a finger, not pointed at with a mouse (a phone, a tablet): a window
+    /// too low folds its bars into one line for a reader ([`crate::phone`]).
+    pub touch: bool,
+    /// Whether the system asks for less motion, looked at while something moves; none: nothing moves
+    /// ([`crate::phone_visual`]).
+    pub less_motion: Option<Box<dyn Fn() -> bool>>,
+    /// The browser's back button, which closes a visual open over a phone's screen; none: no such button.
+    pub back: Option<crate::phone_visual::Back>,
+    /// The reports the page's server lets its reader open, for the home of a phone; none: no home
+    /// (the desktop, a frame, a server without workspaces).
+    pub reports: Option<crate::phone_home::Server>,
     /// Asks the viewer the page came from to open the session's saved file with this computer's
     /// default application, Power BI Desktop (the page of `bicraft-cli view`, whose launch gave
     /// it a token for that alone); none: the window has a command for it, or no right to.
@@ -259,6 +270,11 @@ pub struct Shell {
     /// Windows' contrast themes and, on Linux, the desktop portal's contrast preference at start
     /// (`bicraft_desktop::contrast`).
     pub system_high_contrast: bool,
+    /// The window's full screen, for the pages that turn by themselves ([`crate::play`]); none: egui's
+    /// viewport does it.
+    pub full_screen: Option<crate::play::FullScreen>,
+    /// Keeps the screen on while they do, by the system's public way; none: nothing is asked of it.
+    pub keep_awake: Option<crate::play::KeepAwake>,
     /// The system's high-contrast setting as it changes while the app runs: called each frame, it
     /// gives the new setting once after a change (`None`: no change). The desktop watches the
     /// same settings as at start (`bicraft_desktop::contrast::watch`); none: not followed.
@@ -297,6 +313,10 @@ impl Shell {
             print: None,
             view_exports: false,
             sign_out: None,
+            touch: false,
+            less_motion: None,
+            back: None,
+            reports: None,
             open_in_desktop: None,
             no_commands: false,
             view_only: false,
@@ -306,6 +326,8 @@ impl Shell {
             load_part: None,
             system_high_contrast: false,
             system_contrast: None,
+            full_screen: None,
+            keep_awake: None,
             placement: bicraft_env::Placement::PerUser,
         }
     }

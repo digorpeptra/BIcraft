@@ -118,13 +118,20 @@ fn compare_pages(
             if v.status == "skipped" || (v.texts.is_empty() && page.is_null()) {
                 continue;
             }
+            // BIcraft's own visuals run in frames of their own, which this drawing has not
+            // (`chart_pack_tests` and `table_pack_tests` compare them)
+            if page.is_null() && v.visual_type.starts_with("bicraft") {
+                continue;
+            }
             n += 1;
             if page == "picture" {
                 continue;
             }
             let ours = words(img.texts[v.texts.clone()].iter().map(|r| {
                 let c = format!("#{:02x}{:02x}{:02x}", r.color.0, r.color.1, r.color.2);
-                (r.text.clone(), f64::from(r.size), c, u64::from(r.weight))
+                // Segoe UI has no 500 face: the renderer draws semibold, which the page asks for
+                let w = if r.weight == 500 { 600 } else { r.weight };
+                (r.text.clone(), f64::from(r.size), c, u64::from(w))
             }));
             let theirs = words(page.as_array().into_iter().flatten().map(|t| {
                 (

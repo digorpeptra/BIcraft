@@ -95,7 +95,7 @@ use super::firewall::Target;
 use super::folding::{Folding, Probe, SourceRequest};
 use super::lib::table::MANY_RECORDS;
 use super::value::{
-    Bin, Column, Facet, Flow, Func, Kind, MError, MType, Num, Record, Res, Table, Value, err, fatal,
+    Bin, Column, Facet, Flow, Func, Kind, MError, MType, Native, Num, Record, Res, Table, Value, err, fatal,
 };
 use super::wire::{Made, Stepped, Untyped};
 use crate::connect::{
@@ -541,10 +541,21 @@ fn deferred(v: &Value) -> bool {
     matches!(v, Value::Remote(_) | Value::Lazy(_))
 }
 
-/// Whether a call's arguments hold a connector value or a lazy table (directly or as a list
-/// item).
-pub(crate) fn has_remote(args: &[Value]) -> bool {
+/// The library functions that count the items of a list or hand some on, whatever they are: a function
+/// called for each row must not go through a list of a million values to take one.
+const PASS_ON: &[&str] = &[
+    "List.Count",
+    "List.First",
+    "List.IsEmpty",
+    "List.Last",
+    "List.Range",
+];
+
+/// Whether the arguments of a call of `name` hold a connector value or a lazy table (directly or as a
+/// list item the function reads).
+pub(crate) fn has_remote(name: &str, args: &[Value]) -> bool {
     args.iter().any(|a| match a {
+        Value::List(_) if PASS_ON.contains(&name) => false,
         Value::List(l) => l.iter().any(deferred),
         other => deferred(other),
     })
@@ -1649,6 +1660,15 @@ pub(crate) fn plain_columns(r: &Rc<Remote>) -> Option<Vec<RemoteColumn>> {
     all.then_some(shown)
 }
 
+/// Whether a column of the [`streamable`] table `r` may hold date-times with an offset: one is
+/// typed so, or the query makes the columns.
+pub(crate) fn may_be_zoned(r: &Rc<Remote>) -> bool {
+    plain_columns(r).is_none_or(|all| {
+        all.iter()
+            .any(|c| matches!(c.ty, RemoteType::DateTimeZone | RemoteType::Any))
+    })
+}
+
 /// The streamable table `r` without the columns a model load leaves out (the source's
 /// [`Source::structured`] ones, and the binary ones), and their names: the source is not asked
 /// for them. `r` itself when it has none, or when its query is sent as it is (a grouping, a
@@ -1827,7 +1847,7 @@ fn fold_step(interp: &mut Interp, r: &Remote, plan: &Plan, name: &str, args: &[V
         "Table.Group" => fold_group(interp, r, plan, args)?,
         "Table.NestedJoin" => fold_nested_join(r, plan, args, interp.stored_text)?,
         "Table.AddColumn" => fold_add_column(interp, r, plan, args)?,
-        "Table.Distinct" => fold_distinct(r, plan, args.get(1))?,
+        "Table.Distinct" => fold_distinct(r, plan, args.get(1), false)?,
         "Table.Skip" | "Table.RemoveFirstN" | "Table.Range" | "Table.LastN" | "Table.RemoveLastN" => {
             fold_cut(r, plan, name, args)?
         }
@@ -2020,8 +2040,8 @@ fn total_order(r: &Remote, plan: &Plan) -> Res<bool> {
 }
 
 /// `Table.Distinct` of the rows, by every column (`by`: none, or all of their names): their groups
-/// by every column, which the source compares as M does.
-fn fold_distinct(r: &Remote, plan: &Plan, by: Option<&Value>) -> Res<Option<Plan>> {
+/// by every column, which the source compares as M does (`stored_text`: as [`groupable`] takes them).
+fn fold_distinct(r: &Remote, plan: &Plan, by: Option<&Value>, stored_text: bool) -> Res<Option<Plan>> {
     if r.source.borrow().folds_rows().is_none() || plan.is_cut() || keeps_rows(plan) {
         return Ok(None);
     }
@@ -2033,7 +2053,7 @@ fn fold_distinct(r: &Remote, plan: &Plan, by: Option<&Value>) -> Res<Option<Plan
     };
     if !every
         || keys.is_empty()
-        || !columns.iter().all(|c| groupable(c, false))
+        || !columns.iter().all(|c| groupable(c, stored_text))
         || !plan.sort.iter().all(|k| keys.contains(&k.column))
     {
         return Ok(None);
@@ -3186,7 +3206,8 @@ fn fold_distinct_rows(
             function: AggFn::Rows,
         });
     }
-    let Some(distinct) = fold_distinct(r, plan, None)? else {
+    // (DirectQuery evaluation counts texts of an exact collation of the source's, or up to trailing spaces)
+    let Some(distinct) = fold_distinct(r, plan, None, interp.stored_text)? else {
         return Ok(None);
     };
     let Some(rows) = over(r, &distinct)? else {
@@ -3620,8 +3641,14 @@ fn rows_pred(
     };
     let columns = columns()?;
     let saved = std::mem::replace(&mut interp.text_order, r.source.borrow().folds_text_order());
+    let any_case = interp.wider_text && r.source.borrow().folds_any_case();
+    let any_case = std::mem::replace(&mut interp.any_case, any_case);
+    let not = interp.stored_text && r.source.borrow().folds_not();
+    let not = std::mem::replace(&mut interp.folds_not, not);
     let pred = predicate(interp, body, &param.name, env, &columns, clock_tests);
     interp.text_order = saved;
+    interp.any_case = any_case;
+    interp.folds_not = not;
     Ok(pred.filter(|p| !p.compares(&Literal::is_datetime) || r.source.borrow().folds_datetime()))
 }
 
@@ -3672,6 +3699,15 @@ fn predicate(
             }
             Some(Pred::Or(parts))
         }
+        // `p <> true`: the rows `p` does not keep, those it is null for among them
+        Expr::Binary(BinOp::Ne, p, t)
+            if interp.folds_not
+                && matches!(&**t, Expr::Const(Value::Logical(true)))
+                && field_of(p, param).is_none() =>
+        {
+            let p = predicate(interp, p, param, env, columns, clock_tests)?;
+            Some(Pred::Not(Box::new(p)))
+        }
         Expr::Binary(op, a, b) => {
             let op = cmp_op(*op)?;
             let (column, other, op) = match (field_of(a, param), field_of(b, param)) {
@@ -3690,6 +3726,9 @@ fn predicate(
         Expr::Call(callee, call_args) => {
             if clock_tests && let Some(p) = clock_test(interp, callee, call_args, param, env, columns) {
                 return Some(p);
+            }
+            if interp.any_case && call_args.len() == 3 {
+                return any_case(interp, callee, call_args, param, env, columns);
             }
             let [list, field] = call_args.as_slice() else {
                 return None;
@@ -3742,6 +3781,75 @@ fn predicate(
         }
         _ => None,
     }
+}
+
+/// Whether `e` is the library's `Comparer.OrdinalIgnoreCase`.
+fn ignores_case(interp: &mut Interp, e: &Expr, param: &str, env: &Env) -> bool {
+    if mentions(e, param) {
+        return false;
+    }
+    let Ok(Value::Function(f)) = interp.eval(e, env) else {
+        return false;
+    };
+    matches!(
+        &*f,
+        Func::Native(Native::Comparer {
+            ignore_case: true,
+            culture: None
+        })
+    )
+}
+
+/// `List.Contains({texts}, Text.TrimEnd([column], " "), Comparer.OrdinalIgnoreCase)`, the library
+/// functions themselves, of a text column the source compares exactly: [`Pred::AnyCase`], which keeps
+/// every text beyond ASCII, those of the list among them.
+fn any_case(
+    interp: &mut Interp,
+    callee: &Expr,
+    args: &[Expr],
+    param: &str,
+    env: &Env,
+    columns: &[RemoteColumn],
+) -> Option<Pred> {
+    let [list, Expr::Call(trim, of), comparer] = args else {
+        return None;
+    };
+    let [field, Expr::Const(Value::Text(chars))] = of.as_slice() else {
+        return None;
+    };
+    if &**chars != " "
+        || builtin(interp, callee, param, env) != Some("List.Contains")
+        || builtin(interp, trim, param, env) != Some("Text.TrimEnd")
+        || mentions(list, param)
+        || !ignores_case(interp, comparer, param, env)
+    {
+        return None;
+    }
+    let column = field_of(field, param)?;
+    let col = columns.iter().find(|c| c.name == column)?;
+    if col.ty != RemoteType::Text || !groupable(col, true) {
+        return None;
+    }
+    let Ok(Value::List(items)) = interp.eval(list, env) else {
+        return None;
+    };
+    if items.len() > MAX_IN_VALUES {
+        return None;
+    }
+    let mut values = Vec::with_capacity(items.len());
+    for v in items.iter() {
+        let Value::Text(t) = v.clone().check().ok()? else {
+            return None;
+        };
+        if t.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            values.push(t.trim_end_matches(' ').to_string());
+        }
+    }
+    Some(Pred::AnyCase {
+        column: column.to_string(),
+        values,
+        collation: col.binary_collation.filter(|_| !col.comparable),
+    })
 }
 
 /// `Date.IsInPreviousNDays([column], n)` and the library's other clock tests

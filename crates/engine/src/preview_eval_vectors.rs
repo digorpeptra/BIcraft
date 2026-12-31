@@ -657,6 +657,10 @@ impl Typed {
             Op::Case(v, c) => {
                 let (v, c) = (reg(v)?, reg(c)?);
                 let (tv, tc) = (self.ty(v)?, self.ty(c)?);
+                // (a condition is the truth it is compared with)
+                if matches!(self.ops.get(v), Some((Do::Flag(true), _))) && tc.kd == Kd::Bool && !tc.st {
+                    return Some(c);
+                }
                 // (a blank is a case of its own)
                 if tc.st || tv.kd == Kd::Null {
                     return None;
@@ -706,6 +710,18 @@ impl Typed {
                     kd => Do::If(c, a, b, kd.units()),
                 };
                 self.push(of, Ty { st, ..ty })
+            }
+            Op::As(amount, a) => {
+                let a = reg(a)?;
+                let ty = self.ty(a)?;
+                match (ty.kd, amount) {
+                    (Kd::Null, _) | (Kd::Cur, true) | (Kd::Num, false) => a,
+                    (Kd::Num, true) if ty.whole && ty.most * currency::SCALE < HELD => {
+                        self.push(Do::Units(a), Ty::cur(ty.most * currency::SCALE, ty.st))
+                    }
+                    (Kd::Cur, false) => self.double(a)?,
+                    _ => return None,
+                }
             }
             Op::Coalesce(a, b) => {
                 let (a, b, ty) = self.alike(reg(a)?, reg(b)?)?;
