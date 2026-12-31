@@ -30,6 +30,8 @@ pub(in crate::preview::general) struct Lists {
     pub(in crate::preview::general) order: Arc<Vec<u32>>,
     count: usize,
     runs: OnceLock<Runs>,
+    /// The place of each code, once asked for.
+    place: OnceLock<Vec<u32>>,
     later: Option<Box<dyn Fn() -> Runs + Send + Sync>>,
 }
 
@@ -40,6 +42,7 @@ impl Lists {
             order,
             count: runs.0.len().saturating_sub(1),
             runs: OnceLock::from(runs),
+            place: OnceLock::new(),
             later: None,
         }
     }
@@ -54,6 +57,7 @@ impl Lists {
             order,
             count,
             runs: OnceLock::new(),
+            place: OnceLock::new(),
             later: Some(Box::new(make)),
         }
     }
@@ -82,9 +86,23 @@ impl Lists {
         self.runs_of(k).iter().flat_map(of).copied()
     }
 
-    /// Whether list `k` has the code `c`, whose place in the order `place` tells; without one of them it has not.
-    pub(in crate::preview::general) fn holds(&self, k: Option<u32>, c: Option<u32>, place: &[u32]) -> bool {
-        let (Some(k), Some(p)) = (k, c.and_then(|c| place.get(c as usize))) else {
+    /// The place of each code in the order.
+    fn places(&self) -> &[u32] {
+        self.place.once(|| {
+            let most = self.order.iter().max().map_or(0, |c| *c as usize);
+            let mut place = vec![u32::MAX; most.saturating_add(1)];
+            for (p, code) in (0u32..).zip(self.order.iter()).looking() {
+                if let Some(slot) = place.get_mut(*code as usize) {
+                    *slot = p;
+                }
+            }
+            place
+        })
+    }
+
+    /// Whether list `k` has the code `c`; without one of them it has not.
+    pub(in crate::preview::general) fn holds(&self, k: Option<u32>, c: Option<u32>) -> bool {
+        let (Some(k), Some(p)) = (k, c.and_then(|c| self.places().get(c as usize))) else {
             return false;
         };
         let runs = self.runs_of(k as usize);
@@ -238,23 +256,16 @@ impl ByPlace {
         let mut numbers: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
         let mut number_of = Vec::with_capacity(cells.combos.len());
         // (cells that no column tells apart are of one combination, which is not listed)
-        for i in 0..cells.combos.len().max(1) {
+        for i in (0..cells.combos.len().max(1)).looking() {
             let combo = cells.combos.get(i).unwrap_or_default();
             let next = u32::try_from(numbers.len()).ok()?;
             let key = key(&|_, p| combo.get(p).copied().unwrap_or(0));
             number_of.push(*numbers.entry(key).or_insert(next));
         }
-        // (the codes of stretches start from one)
-        let most = last.order.iter().max().map_or(0, |c| *c as usize);
-        let mut place = vec![u32::MAX; most.saturating_add(1)];
-        for (p, code) in (0u32..).zip(last.order.iter()).looking() {
-            if let Some(slot) = place.get_mut(*code as usize) {
-                *slot = p;
-            }
-        }
+        let place = last.places();
         let mut held: Vec<(u32, u32, u32)> = Vec::new();
         let (mut work, mut codes) = (super::numbered::Work::default(), vec![0u32; by.columns()]);
-        for g in 0..by.groups() {
+        for g in (0..by.groups()).looking() {
             by.codes(g, &mut work, &mut codes);
             let at = codes.get(listed).and_then(|c| place.get(*c as usize)).copied();
             let key = key(&|k, _| codes.get(k).copied().unwrap_or(0));
@@ -266,6 +277,7 @@ impl ByPlace {
         let from = |k: u32| u32::try_from(held.partition_point(|x| x.0 < k)).unwrap_or(u32::MAX);
         let of = number_of
             .into_iter()
+            .looking()
             .map(|k| (from(k), from(k.saturating_add(1))));
         Some(ByPlace {
             of: of.collect(),
@@ -299,6 +311,69 @@ impl super::Lut {
             fp: std::hash::Hasher::finish(&h) | 1,
             one_each: Default::default(),
         })
+    }
+}
+
+/// Groups gone through for the lists of a combination, for each group there is, from which these are put in a tree.
+const TREE: Seam = crate::preview::seam("batch::lists_store::TREE", 4, 1);
+
+/// The least or the greatest rank of any run of groups: a tree of the best of two, whose root is at 1.
+struct Ends {
+    least: bool,
+    /// Ranks turned so that the best is the least; [`Ends::NONE`]: no row.
+    nodes: Vec<u64>,
+    leaves: usize,
+}
+
+impl Ends {
+    const NONE: u64 = u64::MAX;
+
+    /// `None`: groups that have no ranks.
+    fn of(agg: Agg, acc: &Acc, groups: &[(u32, usize)]) -> Option<Ends> {
+        if !matches!(acc, Acc::Ranks { .. }) {
+            return None;
+        }
+        let least = agg == Agg::Min;
+        let leaves = groups.len().max(1).next_power_of_two();
+        let mut nodes = vec![Ends::NONE; leaves.saturating_mul(2)];
+        for ((_, g), slot) in groups.iter().zip(nodes.iter_mut().skip(leaves)) {
+            let mut own = Total::new(acc);
+            own.add(agg, acc, *g);
+            if let Total::Rank(Some(r)) = own {
+                *slot = u64::from(if least { r } else { !r });
+            }
+        }
+        for i in (1..leaves).rev() {
+            let two = i.saturating_mul(2);
+            let best = nodes.get(two..two.saturating_add(2)).and_then(|n| n.iter().min());
+            if let (Some(best), Some(slot)) = (best.copied(), nodes.get_mut(i)) {
+                *slot = best;
+            }
+        }
+        Some(Ends { least, nodes, leaves })
+    }
+
+    /// The best of the groups from `a` up to `b`, or `best`.
+    fn over(&self, (a, b): (usize, usize), mut best: u64) -> u64 {
+        let (mut l, mut r) = (a.saturating_add(self.leaves), b.saturating_add(self.leaves));
+        let at = |i: usize| self.nodes.get(i).copied().unwrap_or(Ends::NONE);
+        while l < r {
+            if l & 1 == 1 {
+                best = best.min(at(l));
+                l = l.saturating_add(1);
+            }
+            if r & 1 == 1 {
+                r = r.saturating_sub(1);
+                best = best.min(at(r));
+            }
+            (l, r) = (l >> 1, r >> 1);
+        }
+        best
+    }
+
+    fn total(&self, best: u64) -> Total {
+        let rank = u32::try_from(best).ok();
+        Total::Rank(rank.map(|r| if self.least { r } else { !r }))
     }
 }
 
@@ -369,18 +444,20 @@ impl Engine<'_, '_> {
         let n = cells.own.len();
         let _held = self.charge_bytes(
             &|| format!("the lists of values of {n} cells"),
-            n.saturating_mul(std::mem::size_of::<V>().saturating_add(12)),
+            n.saturating_mul(std::mem::size_of::<V>().saturating_add(12))
+                .saturating_add(super::scan::pool::sort_bytes::<(u32, Run, u32)>(n)),
         )?;
         let at = |v: &[u32], i: usize| v.get(i).copied().unwrap_or(0);
         // the cells of one combination together, those that start alike and go further next to one another
         let mut order: Vec<(u32, Run, u32)> = (0..n)
+            .looking()
             .map(|i| {
                 let runs = last.runs_of(at(of, i) as usize);
                 let run = runs.first().copied().unwrap_or((0, 0));
                 (at(&cells.own, i), run, u32::try_from(i).unwrap_or(u32::MAX))
             })
             .collect();
-        order.sort_unstable();
+        super::scan::pool::sort(&mut order);
         let mut out = vec![V::Blank; n];
         let mut combo: Vec<u32> = Vec::with_capacity(cols.len());
         let by_place = match more.is_empty() {
@@ -408,11 +485,13 @@ impl Engine<'_, '_> {
             let runs_of = |i: u32| last.runs_of(at(of, i as usize) as usize);
             let from = of_one
                 .iter()
+                .looking()
                 .filter_map(|x| runs_of(x.2).first())
                 .map(|r| r.0)
                 .min();
             let to = of_one
                 .iter()
+                .looking()
                 .filter_map(|x| runs_of(x.2).last())
                 .map(|r| r.1)
                 .max();
@@ -464,7 +543,7 @@ impl Engine<'_, '_> {
                 None => {
                     self.tick(codes.len())?;
                     combo.push(0);
-                    for (p, code) in (from..).zip(codes) {
+                    for (p, code) in (from..).zip(codes).looking() {
                         if let Some(x) = combo.last_mut() {
                             *x = *code;
                         }
@@ -482,14 +561,31 @@ impl Engine<'_, '_> {
                 sums.clear();
                 let mut sum = Total::new(acc);
                 sums.push(sum.clone());
-                for (_, g) in &groups {
+                for (_, g) in groups.iter().looking() {
                     sum.add(agg, acc, *g);
                     sums.push(sum.clone());
                 }
             }
+            // (what a list goes on from is not read again; the others would read theirs whole)
+            let mut read = 0usize;
+            let mut before: Option<Run> = None;
+            let others = if exact { &[][..] } else { of_one };
+            for r in others.iter().flat_map(|(.., i)| runs_of(*i)).looking() {
+                let on = before.filter(|b| b.0 == r.0 && b.1 <= r.1).map_or(r.0, |b| b.1);
+                read = read.saturating_add(r.1.saturating_sub(on) as usize);
+                before = Some(*r);
+            }
+            let ends = match read > groups.len().saturating_mul(TREE.get()) {
+                true => Ends::of(agg, acc, &groups),
+                false => None,
+            };
+            let _tree = self.charge_bytes(
+                &|| "the least or greatest of the groups of a scan".to_string(),
+                ends.as_ref().map_or(0, |e| e.nodes.len().saturating_mul(8)),
+            )?;
             let mut last_made: Option<(Run, V)> = None;
             let mut grown: Option<(Run, Total)> = None;
-            for (.., i) in of_one {
+            for (.., i) in of_one.iter().looking() {
                 let runs = runs_of(*i);
                 if let ([r], Some((run, v))) = (runs, &last_made)
                     && r == run
@@ -507,6 +603,14 @@ impl Engine<'_, '_> {
                         }
                     }
                     self.total_value(&sum, agg, c, &plan.d, acc)?
+                } else if let Some(ends) = &ends {
+                    #[cfg(test)]
+                    TREES.with(|n| n.set(n.get().saturating_add(1)));
+                    self.tick(1)?;
+                    let best = runs
+                        .iter()
+                        .fold(Ends::NONE, |best, r| ends.over((place(r.0), place(r.1)), best));
+                    self.total_value(&ends.total(best), agg, c, &plan.d, acc)?
                 } else if let ([r], true) = (runs, carried) {
                     let (start, mut sum) = match grown.take() {
                         Some((run, sum)) if run.0 == r.0 && run.1 <= r.1 => (run.1, sum),
@@ -690,6 +794,8 @@ impl Engine<'_, '_> {
 thread_local! {
     /// How many times lists were answered from a grouping made before.
     pub(in crate::preview::general) static READ_BEFORE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many cells had their least or greatest from a tree.
+    pub(in crate::preview::general) static TREES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times values that no list tells apart were put together.
     pub(in crate::preview::general) static STRETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

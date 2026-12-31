@@ -409,7 +409,9 @@ fn save_package(
     let now = parts_of_the_file_now(package, path)?;
     let (m, r) = pending(s, now.is_some());
     let mut built = crate::server_limits::stoppable(|| {
-        build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        crate::history::numbered(s, || {
+            build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        })
     })?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
     crate::editor_settings::put_in_package(s, &mut built.package)?;
@@ -496,7 +498,9 @@ fn save_package_as(s: &mut Session, path: PathBuf, ext: &str, overwrite: bool) -
     let now = parts_of_the_file_now(package, from)?;
     let (m, r) = pending(s, now.is_some());
     let mut built = crate::server_limits::stoppable(|| {
-        build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        crate::history::numbered(s, || {
+            build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        })
     })?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
     crate::editor_settings::put_in_package(s, &mut built.package)?;

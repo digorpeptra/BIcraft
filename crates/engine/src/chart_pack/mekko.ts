@@ -5,6 +5,7 @@
 
 import { Out, PAD, axisInk, cellLabel, cellNum, cellText, dressed, est, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendAside, legendFoot, legendRow, legendPlace, legendTitle, line, lookOfInput, namesOf, pctLabel, optBool, optColor, optEnum, optNum, optionsOf, otherInk, outlined, placesOf, plotBack, rowsOf, shownOr, text, textIn, titleAbove, titleBelow, titleRow } from "./kit";
 import { color, dim, ledBy, minimal, onColor, part, pushCard, textW, tile, valueWeight } from "./runtime/style";
+import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { rowColorIn } from "./runtime/fills";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
@@ -209,7 +210,7 @@ export function layoutMekko(input: any, w: number, h: number): Out {
                 // a colour from a measure on the segment's first row, else its series'
                 const fx = rowColorIn(fills, "colors.default", row);
                 const ink = fx !== null ? fx : colors[si];
-                const seg = outlined(tile(k, x, base - sh, inner, sh - g, ink, 0, true), o, k);
+                const seg = outlined(marked(tile(k, x, base - sh, inner, sh - g, ink, 0, true), "tile"), o, k);
                 const top = seg.grad ? seg.grad : ink;
                 p.push(lit ? inked(dim(seg), "empty") : inked(seg, "hatch", si));
                 // its highlighted part from its foot, over the dimmed segment
@@ -217,7 +218,7 @@ export function layoutMekko(input: any, w: number, h: number): Out {
                 if (hv !== null) {
                     const hp = ((sh - g) * hv) / v;
                     out.hits.push(Object.assign({ row, prim: p.length, category: ci, series: si, share }, more));
-                    p.push(inked(tile(k, x, base - g - hp, inner, hp, ink, 0, true), "hatch", si));
+                    p.push(inked(marked(tile(k, x, base - g - hp, inner, hp, ink, 0, true), "tile"), "hatch", si));
                 }
                 if (showLabels) {
                     const label = pctLabel(share * 100, dec, lang);

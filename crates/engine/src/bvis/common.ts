@@ -14,7 +14,9 @@ import { everyTick, titled } from "./runtime/room";
 import { langOf, word } from "./runtime/strings";
 import { Bar, mirrorBar } from "./runtime/scroll";
 import { settle } from "./runtime/readable";
-import { LEGEND_GAP, Look, clipTo, lookOf, textW } from "./runtime/style";
+import { LEGEND_GAP, Look, clipTo, gridOf, lookOf, textW } from "./runtime/style";
+import { ACCENT_RULE, rowsDrawn, standOut } from "./runtime/identity";
+import { owned } from "./runtime/marks";
 import { Fills, fillsFromJson, fillsOf, rowColorIn } from "./runtime/fills";
 
 export const MAX_COLUMNS = 16;
@@ -97,7 +99,24 @@ export function layoutSaid(lay: Layout, d: Data, o: any, w: number, h: number, o
     };
     const l = laidOver(one, h, (x) => withRows(x.u.cuts, d.unread), (x) => x.prims);
     const k = lookOf(o && o.style, o && o.$theme);
-    settle(l.out.prims, k, h);
+    if (k.id) {
+        const { units, hits } = l.out.u;
+        const drawn = rowsDrawn(hits.map((x) => ({ row: x.unit, prim: x.prim })), (u) => {
+            const r = units[u].rows.length > 0 ? units[u].rows[0] : -1;
+            return { names: d.cols.map((c) => (typeof c.cells[r] === "string" ? (c.cells[r] as string) : "")), rule: rowColor(d, ACCENT_RULE, r) };
+        });
+        for (const x of drawn) {
+            // a box's median, the end of a pair: the marks' size does not say them
+            const s = units[x.row].stats;
+            if (s.length === 8) {
+                x.value = s[3];
+            } else if (l.out.prims[x.prims[0]].t === "circle") {
+                x.value = s[1];
+            }
+        }
+        standOut(l.out.prims, k, drawn);
+    }
+    settle(l.out.prims, k, w, h);
     const why = whyEmpty(l.out.u.cuts);
     const items = d.cols.reduce((n, c) => Math.max(n, c.cells.length), 0);
     const none = unplaced(l.out.u.cuts, l.out.u.hits.length > 0, items, w, h);
@@ -429,6 +448,8 @@ export const TITLE_H = 16;
 
 /** The lines and plot area around the data (the options `axis`, `colors.grid`, `plotArea`), by default the look's. */
 export interface Lines {
+    /** The identity draws no gridlines, and the visual does not ask for them. */
+    hide: boolean;
     grid: string;
     gridWidth: number;
     gridStyle: string;
@@ -440,10 +461,12 @@ export interface Lines {
 
 export function linesOf(o: any, k: Look): Lines {
     const style = optGet(o, "axis", "gridStyle");
+    const g = gridOf(k);
     return {
+        hide: !g.show && optGet(o, "axis", "gridlines") !== true,
         grid: optColor(o, "colors", "grid", k.grid),
-        gridWidth: optNum(o, "axis", "gridWidth", 1, 0.5, 10),
-        gridStyle: typeof style === "string" && GRID_STYLES.indexOf(style) >= 0 ? style : "solid",
+        gridWidth: optNum(o, "axis", "gridWidth", g.width, 0.5, 10),
+        gridStyle: typeof style === "string" && GRID_STYLES.indexOf(style) >= 0 ? style : g.style,
         axis: optColor(o, "axis", "color", k.axis),
         plot: optColor(o, "plotArea", "color", ""),
         plotOpacity: r2(1 - optNum(o, "plotArea", "transparency", 0, 0, 100) / 100),
@@ -464,6 +487,7 @@ export function outlined(p: Prim, o: any, k: Look): Prim {
     if (optFlag(o, "outline", "show", false)) {
         p.stroke = optColor(o, "outline", "color", k.label);
         p.sw = r2(optNum(o, "outline", "width", 1, 0.5, 10));
+        owned(p);
     }
     return p;
 }
@@ -651,7 +675,7 @@ export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number,
 
 /** Horizontal gridlines at the ticks of `d`. */
 export function yGrid(out: Prim[], l: Lines, d: Domain, left: number, right: number, top: number, bottom: number): void {
-    for (const t of d.ticks) {
+    for (const t of l.hide ? [] : d.ticks) {
         const y = scale(d, bottom, top, t);
         styledLine(out, [left, y], [right, y], l.grid, l.gridWidth, l.gridStyle);
     }
@@ -659,7 +683,7 @@ export function yGrid(out: Prim[], l: Lines, d: Domain, left: number, right: num
 
 /** Vertical gridlines at the ticks of `d`. */
 export function xGrid(out: Prim[], l: Lines, d: Domain, left: number, right: number, top: number, bottom: number): void {
-    for (const t of d.ticks) {
+    for (const t of l.hide ? [] : d.ticks) {
         const x = scale(d, left, right, t);
         styledLine(out, [x, top], [x, bottom], l.grid, l.gridWidth, l.gridStyle);
     }

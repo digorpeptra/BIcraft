@@ -28,13 +28,18 @@ use crate::spec::{Prim, TextOpts, dressed, fmt_auto, r2, text_opts};
 
 pub mod calendar;
 pub mod card;
+pub mod events;
 pub mod gauge;
 pub mod linearea;
+pub mod map;
+pub mod map_data;
+pub mod map_plan;
 pub mod matrix;
 pub mod mekko;
 pub mod org;
 mod pivot;
 mod ranking;
+pub mod ring;
 pub mod sankey;
 pub mod scatter;
 pub mod slicer;
@@ -60,6 +65,8 @@ pub const KINDS: &[&str] = &[
     "card",
     "slicer",
     "matrix",
+    "map",
+    "ring",
 ];
 
 /// The data roles each kind reads, in the order of its input's cells.
@@ -71,7 +78,7 @@ pub fn roles(kind: &str) -> &'static [&'static str] {
         "calendar" => &["date", "value"],
         "sankey" => &["source", "destination", "weight", "steps"],
         "scatter" => &["details", "legend", "x", "y", "size"],
-        "linearea" => &["axis", "series", "value", "value2", "note"],
+        "linearea" => &["axis", "series", "value", "value2", "note", "events"],
         "waterfall" => &["category", "group", "subtotal", "target", "values"],
         "gauge" => &[
             "trend",
@@ -86,8 +93,17 @@ pub fn roles(kind: &str) -> &'static [&'static str] {
             "multiples",
         ],
         "card" => &["category", "values"],
+        "ring" => &["category", "value"],
         "slicer" => &["field"],
         "matrix" => &["Rows", "Columns", "Values"],
+        "map" => &[
+            "location",
+            "latitude",
+            "longitude",
+            "destination",
+            "legend",
+            "value",
+        ],
         _ => &[],
     }
 }
@@ -140,6 +156,8 @@ pub struct Out {
     pub(crate) moved: Option<(usize, f64)>,
     /// What the layout leaves out past its limits.
     pub cuts: Cuts,
+    /// What part of the world a map shows, which its reader moves.
+    pub view: Option<map::View>,
 }
 
 impl Out {
@@ -151,6 +169,9 @@ impl Out {
         });
         if let Some(l) = &self.legend {
             o["legend"] = l.json();
+        }
+        if let Some(v) = &self.view {
+            o["view"] = v.json();
         }
         o
     }
@@ -229,7 +250,32 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         }
     }
     let (k, lang) = (look_of(input), lang_of(input));
-    crate::readable::settle(&mut out.prims, &k, h);
+    if k.id.is_some() {
+        let cells = rows_of(input, cuts::MAX_ROWS);
+        let drawn: Vec<(usize, usize)> = out
+            .hits
+            .iter()
+            .filter_map(|h| {
+                let at = |key: &str| usize::try_from(h.get(key)?.as_i64()?).ok();
+                Some((at("row")?, at("prim")?))
+            })
+            .collect();
+        let mut rows = crate::identity::rows_drawn(drawn.into_iter(), |r| {
+            let names = cells
+                .get(r)
+                .map(|c| c.iter().map(|x| cell_text(Some(x))).collect());
+            let rule = fill_at(input, crate::identity::ACCENT_RULE, r as i64);
+            (names.unwrap_or_default(), rule)
+        });
+        if kind == "map" {
+            map::rows_of_marks(&out, &mut rows);
+        }
+        if kind == "ring" {
+            ring::rows_of_parts(&out, &mut rows);
+        }
+        crate::identity::stand_out(&mut out.prims, &k, rows);
+    }
+    crate::readable::settle(&mut out.prims, &k, w, h);
     let given = input.get("rows").or_else(|| input.get("body"));
     let items = given.and_then(Value::as_array).map_or(0, Vec::len);
     // (a matrix's headers are not its data)
@@ -244,6 +290,7 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         out.scroll.clear();
         out.legend = None;
         out.plot = None;
+        out.view = None;
     } else if said {
         out.cuts.say(&mut out.prims, &k, lang, w, h);
     }
@@ -261,6 +308,9 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         }
         if let Some(l) = &mut out.legend {
             l.mirror(w);
+        }
+        if let Some(v) = &mut out.view {
+            v.area[0] = r2(w - v.area[0] - v.area[2]);
         }
     }
     out
@@ -304,6 +354,8 @@ fn layout_of(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         "card" => card::layout(input, w, h),
         "slicer" => slicer::layout(input, w, h),
         "matrix" => matrix::layout(input, w, h),
+        "map" => map::layout(input, w, h),
+        "ring" => ring::layout(input, w, h),
         _ => Out::default(),
     }
 }
@@ -390,13 +442,13 @@ pub(crate) fn link_ink(k: &Look) -> String {
     if k.minimal() || k.earlier {
         k.axis.to_string()
     } else {
-        crate::look::mix(k.text, &k.surface, 0.25)
+        crate::look::mix(&k.text, &k.surface, 0.25)
     }
 }
 
 /// The colour of what is grouped as Other: a grey of the look (kit.ts `otherInk`).
 pub(crate) fn other_ink(k: &Look) -> String {
-    crate::look::mix(k.text, &k.surface, 0.5)
+    crate::look::mix(&k.text, &k.surface, 0.5)
 }
 
 /// A cell as text: numbers as BIcraft writes them, booleans as true / false, else "".
@@ -484,7 +536,7 @@ pub(crate) fn hl_num(input: &Value, i: usize) -> Option<f64> {
 /// diagram, which has no measure).
 pub fn measure_role(kind: &str) -> Option<&'static str> {
     match kind {
-        "org" | "mekko" | "calendar" | "linearea" | "gauge" => Some("value"),
+        "org" | "mekko" | "calendar" | "linearea" | "gauge" | "map" | "ring" => Some("value"),
         "scatter" => Some("y"),
         "sankey" => Some("weight"),
         "waterfall" => Some("values"),
@@ -748,6 +800,7 @@ pub(crate) fn line(x1: f64, y1: f64, x2: f64, y2: f64, stroke: &str, width: f64)
         stroke: stroke.to_string(),
         width: r2(width),
         ink: Ink::Plain,
+        dash: None,
     }
 }
 
@@ -758,6 +811,7 @@ pub(crate) fn poly(points: &[(f64, f64)], fill: &str, opacity: f64) -> Prim {
         fill: fill.to_string(),
         opacity,
         ink: Ink::Plain,
+        deco: crate::spec::Deco::default(),
     }
 }
 
@@ -856,15 +910,16 @@ pub(crate) fn legend(
         key: key.reach(k),
     };
     let want = table::whole(input.get("legendFirst"), 1_000_000, 0);
-    let row = crate::legends::row(names, &|s| fit(s, size, 140.0), at, want, k.text);
+    let row = crate::legends::row(names, &|s| fit(s, size, 140.0), at, want, &k.text);
     for (i, x, name) in row.entries {
         let color = colors.get(i).map_or("", String::as_str);
         key.push(&mut out.prims, k, x, cy, color, ink(i));
         out.prims
-            .push(dressed(text(x + at.key, cy, name, size, k.label, "start"), t));
+            .push(dressed(text(x + at.key, cy, name, size, &k.label, "start"), t));
     }
     if let Some((x, s)) = row.mark {
-        out.prims.push(dressed(text(x, cy, s, size, k.label, "start"), t));
+        out.prims
+            .push(dressed(text(x, cy, s, size, &k.label, "start"), t));
     }
     crate::legends::settle(&mut out.prims, from, row.end, right, k);
     out.legend = row.view;
@@ -886,7 +941,7 @@ pub(crate) fn title_before(
     if s.is_empty() || x0 + wd > right {
         return x0;
     }
-    let p = crate::look::text_w(x0, cy, s, size, k.label, "start", 0.0, 600);
+    let p = crate::look::text_w(x0, cy, s, size, &k.label, "start", 0.0, 600);
     out.push(dressed(p, t));
     x0 + wd + 14.0
 }
@@ -936,7 +991,7 @@ pub(crate) fn legend_aside(
             place,
             wide,
             title,
-            ink: k.label,
+            ink: &k.label,
             key,
         };
         let items = names
@@ -1049,12 +1104,13 @@ pub(crate) const GRID_STYLES: &[&str] = &["solid", "dashed", "dotted"];
 /// (kit.ts `gridLine`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn grid_line(out: &mut Vec<Prim>, o: &Value, k: &Look, x1: f64, y1: f64, x2: f64, y2: f64) {
-    if !opt_bool(o, "gridShow", true) {
+    let (show, width, style) = crate::identity::grid_of(k);
+    if !opt_bool(o, "gridShow", show) {
         return;
     }
-    let c = opt_color(o, "gridColor", k.grid);
-    let w = opt_num(o, "gridWidth", 0.5, 10.0, 1.0);
-    let s = opt_enum(o, "gridStyle", GRID_STYLES, "solid");
+    let c = opt_color(o, "gridColor", &k.grid);
+    let w = opt_num(o, "gridWidth", 0.5, 10.0, width);
+    let s = opt_enum(o, "gridStyle", GRID_STYLES, style);
     styled_line(out, (x1, y1), (x2, y2), &c, w, s);
 }
 
@@ -1069,7 +1125,7 @@ pub(crate) fn styled_line(out: &mut Vec<Prim>, a: (f64, f64), b: (f64, f64), c: 
 
 /// The ink of an axis or zero line (`axisColor`, else the look's).
 pub(crate) fn axis_ink(o: &Value, k: &Look) -> String {
-    opt_color(o, "axisColor", k.axis)
+    opt_color(o, "axisColor", &k.axis)
 }
 
 /// The plot area's background (`plotColor` with `plotTransparency` in percent), when one is set.
@@ -1112,7 +1168,7 @@ pub(crate) fn title_above(out: &mut Vec<Prim>, k: &Look, s: &str, t: &TextOpts, 
     let f = fit(s, size, w - 2.0 * PAD);
     if !f.is_empty() {
         out.push(dressed(
-            text(PAD, top + 6.0 + grow / 2.0, f, size, k.text, "start"),
+            text(PAD, top + 6.0 + grow / 2.0, f, size, &k.text, "start"),
             t,
         ));
     }
@@ -1134,7 +1190,7 @@ pub(crate) fn title_below(out: &mut Vec<Prim>, k: &Look, s: &str, t: &TextOpts, 
     let f = fit(s, size, x1 - x0);
     if !f.is_empty() {
         let y = foot - 5.0 - (size - k.tick).max(0.0) / 2.0;
-        out.push(dressed(text(x1, y, f, size, k.text, "end"), t));
+        out.push(dressed(text(x1, y, f, size, &k.text, "end"), t));
     }
 }
 
@@ -1143,8 +1199,9 @@ pub(crate) fn outlined(mut p: Prim, o: &Value, k: &Look) -> Prim {
     if opt_bool(o, "outlineShow", false)
         && let Prim::Rect { deco, .. } | Prim::Circle { deco, .. } = &mut p
     {
-        deco.stroke = opt_color(o, "outlineColor", k.label);
+        deco.stroke = opt_color(o, "outlineColor", &k.label);
         deco.sw = r2(opt_num(o, "outlineWidth", 0.5, 10.0, 1.0));
+        deco.own = true;
     }
     p
 }
@@ -1363,6 +1420,9 @@ pub(crate) fn body(
     if kind == "gauge" {
         crate::item_scroll::Reader::add(&mut input, ctx);
     }
+    if kind == "map" {
+        map::add_input(&mut input, ds, ctx);
+    }
     let mut out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
     crate::legends::push_bar(&mut out.prims, out.legend.as_ref(), ctx);
     let mut targets = targets(kind, &input, &out, ds, ctx);
@@ -1379,7 +1439,8 @@ pub(crate) fn body(
         "linearea" => &["axis", "series"],
         "waterfall" => &["category", "group", "subtotal"],
         "gauge" => &["trend", "multiples"],
-        "card" => &["category"],
+        "card" | "ring" => &["category"],
+        "map" => &["location", "latitude", "longitude", "destination", "legend"],
         _ => &["source", "destination", "steps"],
     };
     let ids = crate::own_hits::id_cols(ds, id_roles);
@@ -1387,6 +1448,9 @@ pub(crate) fn body(
     if kind == "org" {
         pictures(cv, &input, &out);
         reset_region(cv, &out, ctx);
+    }
+    if kind == "map" {
+        map::region(cv, &out, ctx);
     }
     crate::legends::regions(cv, out.legend.as_ref(), ctx);
     table::scroll_regions(cv, ctx, &out.scroll, 0);
@@ -1476,6 +1540,8 @@ fn targets(
         "waterfall" => return waterfall::targets(input, out, ds, ctx),
         "gauge" => return gauge::targets(out, ds, ctx),
         "card" => return card::targets(out, ds, ctx),
+        "map" => return map::targets(out, ds, ctx),
+        "ring" => return ring::targets(out, ds, ctx),
         _ => {}
     }
     let rows = rows_of(input, 100_000);
@@ -1656,6 +1722,19 @@ fn targets(
                 }
             },
             "linearea" => {
+                if let Some(tip) = h.get("tip").and_then(Value::as_array) {
+                    // a mark of events: nothing to select, its own words
+                    let part = |l: &Value, i: usize| {
+                        l.get(i).and_then(Value::as_str).unwrap_or_default().to_string()
+                    };
+                    list.push(Target {
+                        prims: vec![prim],
+                        tip: tip.iter().map(|l| (part(l, 0), part(l, 1))).collect(),
+                        event: Some(s(h, "link")),
+                        ..Target::default()
+                    });
+                    continue;
+                }
                 if h.get("line").is_some() {
                     // a whole line (too many points for one target each): its series' rows
                     let name = row.map(|r| text_at(r, 1)).unwrap_or_default();
@@ -1714,6 +1793,7 @@ fn targets(
             faded: h.get("fade").and_then(Value::as_bool) == Some(true),
             send: None,
             stop: None,
+            event: None,
         });
     }
     list

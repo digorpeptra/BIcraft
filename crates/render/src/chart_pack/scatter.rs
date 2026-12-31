@@ -212,7 +212,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         input,
         "labels",
         opt_num(o, "fontSize", 8.0, 20.0, k.tick),
-        k.label,
+        &k.label,
     );
     let mode_set = opt_enum(o, "labelMode", &["none", "top", "selected"], "none");
     // the Data labels switch: off draws none, on draws the top points when no mode is set
@@ -224,16 +224,16 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         mode_set
     };
     let label_count = opt_num(o, "labelCount", 1.0, MAX_LABELS as f64, 5.0).floor() as usize;
-    let tg = text_in(input, "legend", k.name, k.label);
+    let tg = text_in(input, "legend", k.name, &k.label);
     let show_legend = tg.shown(opt_bool(o, "showLegend", true));
     let place = legend_place(input, "Top", w, h);
     let legend_top = place != "Bottom";
     let lg_title = legend_title(input, 1);
     let font_size = tl.set.size;
-    let tx = text_in(input, "x", k.tick, k.text);
-    let ty = text_in(input, "y", k.tick, k.text);
-    let txt = text_in(input, "xTitle", k.tick, k.text);
-    let tyt = text_in(input, "yTitle", k.tick, k.text);
+    let tx = text_in(input, "x", k.tick, &k.text);
+    let ty = text_in(input, "y", k.tick, &k.text);
+    let txt = text_in(input, "xTitle", k.tick, &k.text);
+    let tyt = text_in(input, "yTitle", k.tick, &k.text);
     let (show_x, show_y) = (tx.shown(true), ty.shown(true));
     let (mut mx, mut my) = (0.0, 0.0);
     for q in &pts {
@@ -357,7 +357,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         let s = fit(&y_title, tyt.set.size, w - 2.0 * PAD);
         if !s.is_empty() {
             out.prims.push(dressed(
-                text(PAD, top + 6.0 + grow / 2.0, s, tyt.set.size, k.text, "start"),
+                text(PAD, top + 6.0 + grow / 2.0, s, tyt.set.size, &k.text, "start"),
                 &tyt,
             ));
         }
@@ -414,7 +414,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         grid_line(&mut out.prims, o, &k, x0, yy, x1, yy);
         if show_y && i % every_y == 0 {
             out.prims.push(dressed(
-                text(x0 - 4.0, yy, l.clone(), ty.set.size, k.text, "end"),
+                text(x0 - 4.0, yy, l.clone(), ty.set.size, &k.text, "end"),
                 &ty,
             ));
         }
@@ -441,7 +441,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
                     y1 + 9.0 + (tx.set.size - k.tick) / 2.0,
                     l.clone(),
                     tx.set.size,
-                    k.text,
+                    &k.text,
                     "middle",
                 ),
                 &tx,
@@ -490,7 +490,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         let s = fit(&notes.join(" · "), k.tick, room);
         if !s.is_empty() {
             out.prims
-                .push(text(x0, h - PAD - 5.0 - bottom, s, k.tick, k.text, "start"));
+                .push(text(x0, h - PAD - 5.0 - bottom, s, k.tick, &k.text, "start"));
         }
     }
     if !x_title.is_empty() {
@@ -503,7 +503,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
         if !s.is_empty() {
             let y = h - PAD - 5.0 - bottom - (txt.set.size - k.tick).max(0.0) / 2.0;
             out.prims
-                .push(dressed(text(x1, y, s, txt.set.size, k.text, "end"), &txt));
+                .push(dressed(text(x1, y, s, txt.set.size, &k.text, "end"), &txt));
         }
     }
     if quadrants {
@@ -588,6 +588,7 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
                         String::new()
                     },
                     sw: 1.25,
+                    mark: crate::identity::Mark::Dot,
                     ..Deco::default()
                 },
             };
@@ -753,7 +754,16 @@ fn laid(input: &Value, w: f64, h: f64, row: bool, full: &mut bool) -> Out {
             out.prims.push(plate(t.boxed));
         }
         out.prims.push(dressed(
-            text_w(t.x, t.y, t.s, font_size, k.label, t.anchor, 0.0, k.value_weight()),
+            text_w(
+                t.x,
+                t.y,
+                t.s,
+                font_size,
+                &k.label,
+                t.anchor,
+                0.0,
+                k.value_weight(),
+            ),
             &tl,
         ));
     }
@@ -811,7 +821,7 @@ fn density_scale(
         return;
     }
     let word =
-        |x: f64, s: String, weight: u16| dressed(text_w(x, cy, s, size, k.label, "start", 0.0, weight), t);
+        |x: f64, s: String, weight: u16| dressed(text_w(x, cy, s, size, &k.label, "start", 0.0, weight), t);
     p.push(word(PAD, title, 600));
     p.push(word(a, one, 400));
     let low = (1.0 / most.max(1) as f64).sqrt();
@@ -830,7 +840,7 @@ fn density_tone(k: &Look, o: &Value, t: f64) -> String {
 }
 
 fn quadrant_lines(p: &mut Vec<Prim>, k: &Look, o: &Value, qx: f64, qy: f64, f: &Frame) {
-    let ink = opt_color(o, "quadrantColor", k.axis);
+    let ink = opt_color(o, "quadrantColor", &k.axis);
     if qx >= f.xd.lo && qx <= f.xd.hi {
         dashes(p, &[(f.sx(qx), f.y0), (f.sx(qx), f.y1)], &ink, 1.0, 4.0, 3.0);
     }
@@ -937,7 +947,7 @@ fn quadrant_names(
             *crowded = *crowded || (upper && over.is_none() && f.y1 - f.y0 >= 100.0);
             p.push(plate_of(k, b));
         }
-        p.push(text_w(tx, ty, s, k.tick, k.text, anchor, 0.0, 600));
+        p.push(text_w(tx, ty, s, k.tick, &k.text, anchor, 0.0, 600));
         held.push(b);
     }
     held
@@ -1153,7 +1163,7 @@ fn trend_marks(
     let ay = f.sy(ya + dyv * t0);
     let bx = f.sx(xa + (xb - xa) * t1);
     let by = f.sy(ya + dyv * t1);
-    let ink = opt_color(o, "trendColor", k.label);
+    let ink = opt_color(o, "trendColor", &k.label);
     p.push(line(ax, ay, bx, by, &ink, 1.5));
     let r2v = if syy > 0.0 { (sxy * sxy) / (sxx * syy) } else { 1.0 };
     let s = format!("R² = {}", local_num(&fmt_fixed(r2v, 2), f.lang));

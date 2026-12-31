@@ -73,6 +73,8 @@ gives it in its `warnings`. A question refused for the visual's own rows is a re
 | Line / Area+, lines | 12 series | the later ones are not drawn (their sum would be no line of the data) | "Series not drawn: 8" | silent |
 | Line / Area+ | 2,000 points a series (2,000 axis values when stacked, the same for every series) | the later ones are not drawn | "Points not drawn: 100" | silent; stacked series could each stop elsewhere |
 | Line / Area+, names at the lines' ends | as many as stand one under the other | the series in colour, then the largest last values keep theirs; the tooltips name the others | "Names not written: 4" | one over another |
+| Line / Area+, events over the curve | 1,000 events | the later ones are not drawn | "Events not drawn: 103"; one given at a category the lines do not have: "Events outside the data: 1" (one of another year than a date axis shows is not counted) | a crowd of lines |
+| Line / Area+, events close together | one mark each 18 px or so | one mark with their number; its tooltip names the first 10 and counts the others | "and 6 more" | marks one over another |
 | Line / Area+, notes on the curve | 12 notes, and the room for each | the later ones, and those without a place, are not written | "Notes not written: 3"; a date that is not in the data: "Notes outside the data: 1" | no notes |
 | Scatter+ | 10,000 points | the later rows are not drawn | "First 10,000 of 12,000 points" (its own note) | said, up to the 1,000 rows it was given |
 | Scatter+ | 12 legend values | the 12th is Other, grey | "Series grouped as Other: 4" | the later ones took the 12th one's colour and name |
@@ -84,6 +86,12 @@ gives it in its `warnings`. A question refused for the visual's own rows is a re
 | Sankey | 100 nodes, 1,000 links | the later ones are not drawn; a node's incoming and outgoing totals (its tooltip) count every link | "Nodes not drawn: 35", "Links not drawn: 35" | silent, the totals of the links drawn |
 | Sankey | negative values | no link: a flow has no negative width | "Negative values not drawn: 1" | silent |
 | Sankey | links that close a cycle | not drawn, counted in the nodes' totals | "2 links in cycles not drawn" (its own note) | said; not in the totals |
+| BIcraft Map | 2,000 bubbles, 500 flows | the smallest are not drawn | "Smallest bubbles not drawn: 35", "Smallest flows not drawn: 35" | new (G1263) |
+| BIcraft Map | locations on no place, or that could be another | no mark (another place could be meant: the likeliest) | "Places not found: 2 (Atlantis, Utopia)", "Places to check: 1 (Georgia)" | new (G1263) |
+| BIcraft Ring | 8 parts, 2 to 24 by its setting | the smallest are added up | "Other (5)" among the parts | new (G1287) |
+| BIcraft Ring | negative values | not drawn, the shares are of the others | "Negative values not drawn: 1" | new (G1287) |
+| BIcraft Map | places on the far side of a globe | not drawn until the globe is turned | "On the far side of the globe: 7" | new (G1279) |
+| BIcraft Map | negative values, as bubbles or flows | not drawn; the coloured areas and the density take them | "Negative values not drawn: 1" | new (G1263) |
 | Org chart | 1,000 nodes | the later ones are not drawn | "Nodes not drawn: 3" | silent |
 | Gauge / KPI+ | 36 small multiples in view, or as many as have the room for a dial (64 x 74 px with its name) | the others scroll, by rows; where no one can scroll they are not drawn | "Small multiples 9–16 of 40"; "Small multiples not drawn: 4" | silent |
 | Matrix | 1,000 columns | the later ones are not drawn | "Columns not drawn: 1,200" | silent |
@@ -144,7 +152,7 @@ Since 2026-12-28 (G1017; `crates/render/src/item_scroll.rs`, `crates/engine/src/
   the items from the reader's place, or the first ones, and "Categories not drawn: 25". The HTML viewer's pages in high
   contrast and read from right to left are drawn again as one scrolls: they have the bar.
 
-Every one of the seventeen is drawn at twelve sizes from 120 x 80 px to 1280 x 720 px, with 1, 3, 30 and 300 items, short
+Every one of the nineteen is drawn at twelve sizes from 120 x 80 px to 1280 x 720 px, with 1, 3, 30 and 300 items, short
 and very long names, negative values and blanks, light and dark, both reading directions and its other modes:
 `crates/render/src/own_sizes_tests.rs` checks that it draws its data, that no text leaves it, lies over another or has a
 contrast under 4.5:1, and that no item is missing without a word; `crates/engine/tests/report/own_sizes_tests.rs` that the
@@ -209,7 +217,7 @@ What shows by itself, without a line:
 |---|---|
 | Rows of a snapshot's visual: 1,000, or what one of BIcraft's visuals reads | `data.truncated`, `data.total_rows` (or `total_rows_over`); the visual says it as above |
 | Gantt tasks: 1,000 | the same |
-| Rows of a result kept whole for windows: 5,000,000; written one by one: 1,000,000 | `data.unread` with the reason; "First rows only" |
+| Rows of a result kept whole for windows: 5,000,000, or 16,000,000 with the plan by blocks (a table of columns alone has no such limit); written one by one: 1,000,000 | `data.unread` with the reason; "First rows only" |
 | Groups, candidates, work and time of one evaluation (`preview_eval*.rs`, 2 M to 1 G) | the evaluation is not cut: another plan is tried, or the visual's `status` is not `ok` and it says that it can't show its data, and why |
 | Filter conditions: 200, values of one: 100,000 | the filter is not read: the visual says "filters ignored", with the reason in the note |
 | Values a top N filter ranks one by one: 20,000; combinations a selection over unrelated tables is tested on: 1,000,000 | no figure: the visual says that it can't show its data, and why |

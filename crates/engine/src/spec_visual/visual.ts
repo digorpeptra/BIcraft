@@ -22,8 +22,9 @@ import { formatValue } from "./runtime/format";
 import { alignment, card, color, dropdown, group, model, number, textArea, textInput, toggle, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
+import { Framed, autoTitle } from "./runtime/frame";
 import { LegendScroll } from "./runtime/legend";
-import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
+import { HostTheme, decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
 import { categoryIds } from "./runtime/selection";
 import { PLACES, aside } from "./runtime/side_legend";
 import { ALIGNS, along, lookOf, valueWeight } from "./runtime/style";
@@ -137,7 +138,8 @@ export class Visual implements IVisual {
     private specText = "";
     /** The look's settings drawn with (the spec's, under the Style card's) and the host theme. */
     private style: any = {};
-    private theme: { colors: string[]; background?: string } = { colors: [] };
+    private readonly frame: Framed;
+    private theme: HostTheme = { colors: [] };
     /** The text elements as drawn (the format pane's Data labels, X axis, Y axis and Legend cards). */
     private shown: { [part: string]: TextShown } = {};
     /** The spec as drawn, the format pane's cards over its own keys (null: none yet). */
@@ -149,6 +151,7 @@ export class Visual implements IVisual {
         this.root = document.createElement("div");
         this.root.className = "bicraft-spec";
         options.element.appendChild(this.root);
+        this.frame = new Framed(options.element, this.root);
         this.interactions = new Interactions(this.host, this.root);
         this.legend = new LegendScroll(this.root, this.locale, () => this.draw(Object.assign({}, this.last, { type: 0 })));
     }
@@ -169,11 +172,12 @@ export class Visual implements IVisual {
         this.root.style.setProperty("--bicraft-fg", contrast ? contrast.foreground : "");
         this.root.style.setProperty("--bicraft-focus", contrast ? contrast.selected : "");
         clear(this.root);
+        this.frame.none();
         const own = objects && objects.style && typeof objects.style === "object" ? objects.style : {};
         let rtl = turned(own.direction, this.locale);
         turnRoot(this.root, rtl);
-        const w = options.viewport ? options.viewport.width : 0;
-        const h = options.viewport ? options.viewport.height : 0;
+        let w = options.viewport ? options.viewport.width : 0;
+        let h = options.viewport ? options.viewport.height : 0;
         if (boundRoles(dataView).length === 0) {
             const roles = [word(this.locale, "Category"), word(this.locale, "Values")];
             showLanding(this.root, "BIcraft Spec", landingText(this.locale, roles));
@@ -211,10 +215,13 @@ export class Visual implements IVisual {
             // the text cards' settings over the spec's own `text`
             spec.text = mergeText(spec.text, textOf(objects));
             this.style = spec.style;
-            const theme = hostTheme(this.host);
+            const theme = hostTheme(this.host, objects);
             this.theme = theme;
             const look = lookOf(spec.style, theme);
             motion = look.motion;
+            const box = this.frame.fit(look, autoTitle(dataView, this.locale), w, h, rtl);
+            w = box.w;
+            h = box.h;
             const data = this.data(dataView, category, facet);
             this.shown = this.textShown(spec, data, look);
             data.legendFirst = this.legend.first;

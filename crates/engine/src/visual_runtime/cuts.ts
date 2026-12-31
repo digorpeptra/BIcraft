@@ -29,7 +29,12 @@ const NO_ROOM = "Not enough room to draw.";
 export interface Cut {
     key: string;
     counts: number[];
+    /** The first of the things left out by their names, written after their number. */
+    names?: string[];
 }
+
+/** Most of the things left out named on the line. */
+const NAMED = 3;
 
 /** A whole number with the culture's marks. */
 function whole(n: number, lang: string): string {
@@ -64,6 +69,13 @@ function linesOf(s: string, size: number, room: number): string[] | null {
 export function cut(cuts: Cut[], key: string, n: number): void {
     if (n > 0) {
         cuts.push({ key, counts: key.indexOf("{0}") < 0 ? [] : [n] });
+    }
+}
+
+/** The things named are left out, in the words of phrase `key` (its `{0}` their number). */
+export function namedCut(cuts: Cut[], key: string, names: string[]): void {
+    if (names.length > 0) {
+        cuts.push({ key, counts: [names.length], names: names.slice(0, NAMED + 1).map((s) => clipTo(s, 40)) });
     }
 }
 
@@ -144,8 +156,11 @@ export function sayCuts(cuts: Cut[], prims: Prim[], k: Look, lang: string, w: nu
     }
     const counts = (c: Cut) => c.counts.map((n) => whole(n, lang)).join(" / ");
     const room = w - 2 * PAD;
-    let s = cuts.map((c) => word(lang, c.key, counts(c))).join(" · ");
-    if (estW(s, k.tick) > room) {
+    const names = (c: Cut) => (c.names ? ` (${c.names.slice(0, NAMED).join(", ")}${c.names.length > NAMED ? ", …" : ""})` : "");
+    const bare = cuts.map((c) => word(lang, c.key, counts(c))).join(" · ");
+    let s = cuts.map((c) => word(lang, c.key, counts(c)) + names(c)).join(" · ");
+    // (names are cut before a number is)
+    if (estW(s, k.tick) > room && !(cuts.some((c) => !!c.names) && estW(bare, k.tick) <= room)) {
         // too narrow for the words, which would lose the numbers (what an option lacks has none)
         s = cuts.map((c) => (c.counts.length === 0 ? word(lang, c.key) : (c.key === FIRST_ROWS ? "" : "+") + counts(c))).join(" · ");
     }

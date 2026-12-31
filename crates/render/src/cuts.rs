@@ -44,7 +44,13 @@ struct Cut {
     /// The items in view of a visual that scrolls: the first, the last and how many there are
     /// (then `counts` are those out of view).
     seen: Option<[usize; 3]>,
+    /// The first of the things left out by their names, written after their number.
+    names: Vec<String>,
 }
+
+/// Most of the things left out named on the line, and in the note.
+const NAMED: usize = 3;
+const NOTED: usize = 10;
 
 /// What a layout left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -93,7 +99,8 @@ impl Cut {
         self.counts.iter().map(|n| whole(*n, lang)).collect()
     }
 
-    fn text(&self, lang: &str) -> String {
+    /// Its words, with the first `names` names of what is left out.
+    fn text(&self, lang: &str, names: usize) -> String {
         if let Some(seen) = self.seen {
             return fill(
                 lang,
@@ -105,14 +112,24 @@ impl Cut {
         if self.drawn {
             return fill(lang, self.key, &c.iter().map(String::as_str).collect::<Vec<_>>());
         }
-        fill(lang, self.key, &[&c.join(" / ")])
+        self.with_names(fill(lang, self.key, &[&c.join(" / ")]), names)
+    }
+
+    /// `s` and the first `n` names in brackets ("Places not found: 2 (Atlantis, Utopia)").
+    fn with_names(&self, s: String, n: usize) -> String {
+        if self.names.is_empty() || n == 0 {
+            return s;
+        }
+        let more = if self.names.len() > n { ", …" } else { "" };
+        let l: Vec<&str> = self.names.iter().take(n).map(String::as_str).collect();
+        format!("{s} ({}{more})", l.join(", "))
     }
 
     /// Its numbers alone, for a visual too narrow for the words (cut words would lose them).
     fn short(&self, lang: &str) -> String {
         let c = self.counts(lang).join(" / ");
         if self.need() {
-            self.text(lang)
+            self.text(lang, 0)
         } else if self.key == FIRST_ROWS {
             c
         } else {
@@ -131,7 +148,26 @@ impl Cuts {
                 counts: vec![n],
                 drawn: false,
                 seen: None,
+                names: Vec::new(),
             });
+        }
+    }
+
+    /// [`Cuts::add`], said before the rest: names at the end of the line are cut first.
+    pub(crate) fn first(&mut self, key: &'static str, n: usize) {
+        let before = self.0.len();
+        self.add(key, n);
+        if self.0.len() > before {
+            self.0.rotate_right(1);
+        }
+    }
+
+    /// The things named are left out, in the words of phrase `key` (its `{0}` their number).
+    pub(crate) fn named(&mut self, key: &'static str, names: Vec<String>) {
+        self.add(key, names.len());
+        if let (false, Some(c)) = (names.is_empty(), self.0.last_mut()) {
+            let short = |s: &String| clip_to(s, 40);
+            c.names = names.iter().take(NOTED + 1).map(short).collect();
         }
     }
 
@@ -143,6 +179,7 @@ impl Cuts {
             counts: vec![all.saturating_sub(last.saturating_sub(first) + 1)],
             drawn: false,
             seen: Some([first, last, all]),
+            names: Vec::new(),
         });
     }
 
@@ -153,6 +190,7 @@ impl Cuts {
             counts: counts.to_vec(),
             drawn: true,
             seen: None,
+            names: Vec::new(),
         });
     }
 
@@ -226,7 +264,7 @@ impl Cuts {
         let mid = (l.len() as f64 - 1.0) / 2.0;
         for (i, s) in l.into_iter().enumerate() {
             let y = h / 2.0 + (i as f64 - mid) * size * LINE;
-            prims.push(text(w / 2.0, y, s, size, k.text, "middle", 0.0));
+            prims.push(text(w / 2.0, y, s, size, &k.text, "middle", 0.0));
         }
     }
 
@@ -239,6 +277,7 @@ impl Cuts {
                 counts: std::iter::once(read).chain(all).collect(),
                 drawn: false,
                 seen: None,
+                names: Vec::new(),
             },
         );
     }
@@ -276,8 +315,11 @@ impl Cuts {
         };
         let wide = |s: &str| width_units(s) as f64 * k.tick * 0.55;
         let room = w - 2.0 * PAD;
-        let mut s = join(&|c| c.text(lang));
-        if wide(&s) > room {
+        let mut s = join(&|c| c.text(lang, NAMED));
+        // (names are cut before a number is)
+        if wide(&s) > room
+            && !(self.0.iter().any(|c| !c.names.is_empty()) && wide(&join(&|c| c.text(lang, 0))) <= room)
+        {
             s = join(&|c| c.short(lang));
         }
         if wide(&s) > room {
@@ -285,13 +327,13 @@ impl Cuts {
             s = if n < 2 { String::new() } else { clip_to(&s, n) };
         }
         if !s.is_empty() {
-            prims.push(text(PAD, h - PAD - 1.0, s, k.tick, k.text, "start", 0.0));
+            prims.push(text(PAD, h - PAD - 1.0, s, k.tick, &k.text, "start", 0.0));
         }
     }
 
     /// What is left out, in English, for the visual's note; `None` when nothing is.
     pub fn note(&self) -> Option<String> {
-        let l: Vec<String> = self.0.iter().map(|c| c.text("en")).collect();
+        let l: Vec<String> = self.0.iter().map(|c| c.text("en", NOTED)).collect();
         (!l.is_empty()).then(|| l.join("; "))
     }
 }

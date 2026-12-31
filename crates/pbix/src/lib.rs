@@ -687,6 +687,7 @@ pub fn read_report(pkg: &Package) -> Result<Report, Error> {
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
 
+mod cuts;
 pub mod fresh;
 pub mod large;
 pub mod mashup;
@@ -696,6 +697,7 @@ pub mod storage;
 pub mod structural;
 
 mod report;
+pub use bicraft_metadata::{FormerIds, with_former_ids};
 pub use large::{
     MAX_STREAMED_FILE_BYTES, backup_index_at, read_data_model_bytes_streamed, read_data_model_streamed,
 };

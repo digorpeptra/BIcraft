@@ -53,6 +53,19 @@ const OWN: &[(&str, &str, &str, &str)] = &[
     ("shape_map.set_map", "key", "Property to match", "Propriété à faire correspondre"),
     ("shape_map.set_map", "level", "Level of the regions", "Niveau des régions"),
     ("shape_map.set_map", "remove", "Remove the map", "Supprimer la carte"),
+    ("visual.add_event", "calendar", "Days of the axis", "Jours de l'axe"),
+    ("visual.add_event", "date", "Date (2025-03-10)", "Date (2025-03-10)"),
+    ("visual.add_event", "detail", "Detail", "Détail"),
+    ("visual.add_event", "end", "End, if it lasts", "Fin, s'il dure"),
+    ("visual.add_event", "link", "Link", "Lien"),
+    ("visual.add_event", "table", "Table made on the first use", "Table créée la première fois"),
+    ("visual.set_events", "calendar", "Days of the axis", "Jours de l'axe"),
+    ("visual.set_events", "date", "Column of the dates", "Colonne des dates"),
+    ("visual.set_events", "detail", "Column of the details", "Colonne des détails"),
+    ("visual.set_events", "end", "Column of the ends", "Colonne des fins"),
+    ("visual.set_events", "kind", "Column of the kinds", "Colonne des types"),
+    ("visual.set_events", "link", "Column of the links", "Colonne des liens"),
+    ("visual.set_events", "title", "Column of the titles", "Colonne des titres"),
 ];
 
 /// (parameter, English, French).
@@ -230,6 +243,7 @@ const LABELS: &[(&str, &str, &str)] = &[
     ("options", "Options", "Options"),
     ("ordinal", "Ordinal", "Ordinal"),
     ("out", "Save to", "Enregistrer dans"),
+    ("others", "Other visuals too (colors, fonts, background)", "Aussi les autres visuels (couleurs, polices, fond)"),
     ("overwrite", "Replace the file", "Remplacer le fichier"),
     ("padding", "Padding", "Marge intérieure"),
     ("page", "Page", "Page"),

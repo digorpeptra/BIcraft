@@ -10,8 +10,11 @@
 //! primitives, which the engine's golden tests compare. Animation is the TypeScript's alone: the
 //! renderer draws the last frame.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
+use crate::identity::{Identity, Mark};
 use crate::spec::{Deco, Prim, r2};
 
 /// BIcraft's own categorical palette (no theme of the report's own, or `palette: bicraft`), in
@@ -80,11 +83,11 @@ pub struct Look {
     /// The categorical colours, in order (the theme's or BIcraft's).
     pub palette: Vec<String>,
     /// Axis tick and category text (at least 4.5:1 on white).
-    pub text: &'static str,
+    pub text: Tint,
     /// Values and names.
-    pub label: &'static str,
-    pub grid: &'static str,
-    pub axis: &'static str,
+    pub label: Tint,
+    pub grid: Tint,
+    pub axis: Tint,
     /// The surface the marks sit on (gaps and rings): the card's, else the report's.
     pub surface: String,
     /// The report's surface under the visual.
@@ -92,9 +95,9 @@ pub struct Look {
     /// The dark ink of a label inside a fill.
     pub dark: &'static str,
     /// A cell without data.
-    pub empty: &'static str,
+    pub empty: Tint,
     /// Qualitative bands, darkest first.
-    pub shades: [&'static str; 5],
+    pub shades: [Tint; 5],
     /// The report's surface is dark (a dark theme): light inks on dark greys.
     pub night: bool,
     /// A rounded card behind the plot.
@@ -114,6 +117,40 @@ pub struct Look {
     pub tick: f64,
     pub name: f64,
     pub value: f64,
+    /// The visual identity it is drawn in (docs/formats/visual-identity.md), none by default.
+    pub id: Option<Arc<Identity>>,
+    /// The first colour of the palette, whose marks take the identity's own ink and paper.
+    pub lead: String,
+}
+
+/// A colour `#RRGGBB`, read as its text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Tint([u8; 7]);
+
+impl Tint {
+    /// `c`, black for what is no `#RRGGBB`.
+    pub(crate) fn new(c: &str) -> Tint {
+        Tint(c.as_bytes().try_into().unwrap_or(*b"#000000"))
+    }
+}
+
+impl std::ops::Deref for Tint {
+    type Target = str;
+    fn deref(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or(BLACK)
+    }
+}
+
+impl std::fmt::Display for Tint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl std::fmt::Debug for Tint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
 }
 
 fn is_color(c: &str) -> bool {
@@ -225,13 +262,13 @@ impl Look {
             (false, None) => WHITE.to_string(),
         };
         let pick = |n: &'static str, m: &'static str, d: &'static str| {
-            if night {
+            Tint::new(if night {
                 n
             } else if minimal {
                 m
             } else {
                 d
-            }
+            })
         };
         let focus: String = o
             .focus
@@ -259,13 +296,16 @@ impl Look {
                 ["#9E9E9E", "#BDBDBD", "#D3D3D3", "#E4E4E4", "#F0F0F0"]
             } else {
                 ["#C4C3BC", "#D5D4CE", "#E2E1DC", "#ECEBE7", "#F5F4F1"]
-            },
+            }
+            .map(Tint::new),
             night,
             card,
             pills: flag(o.pills, earlier && p == Preset::Bold),
             earlier,
             align: None,
             focus,
+            id: None,
+            lead: String::new(),
             tick: match p {
                 Preset::Minimal => 10.0,
                 Preset::Bold if !earlier => 12.0,
@@ -291,7 +331,10 @@ impl Look {
         if look.staged() {
             look.palette = look.one_in_color(0, true);
         }
-        look
+        match Identity::of(theme.and_then(|t| t.get("identity"))) {
+            Some(id) => crate::identity::wear(look, id),
+            None => look,
+        }
     }
 
     /// The look of a visual whose Style options are an object `{preset, palette, rounded,
@@ -476,7 +519,7 @@ impl Look {
         {
             deco.rx = 0.0;
         }
-        p
+        p.marked(Mark::Block)
     }
 
     /// A bar from a baseline: its corners rounded except on the side `sq` (`b`, `t`, `l`, `r`:
@@ -503,10 +546,10 @@ impl Look {
                 },
                 sw: 1.0,
                 shadow: if bold && self.shadow { 3.0 } else { 0.0 },
-                role: "",
-                ink: crate::inks::Ink::Plain,
+                ..Deco::default()
             },
         )
+        .marked(Mark::Bar(sq))
     }
 
     /// A band behind a bar (a bullet's): square, no gradient (an earlier version: its corners rounded
@@ -536,7 +579,7 @@ impl Look {
     /// its edge in its colour (Minimal draws the edge as a separate path).
     pub fn boxed(&self, x: f64, y: f64, w: f64, h: f64, fill: &str) -> Prim {
         if self.minimal() && !self.rounded && !self.gradient {
-            return rect_d(x, y, w, h, fill, 0.3, Deco::default());
+            return rect_d(x, y, w, h, fill, 0.3, Deco::default()).marked(Mark::Area);
         }
         let r = self
             .since(self.radius().min(2.0), self.radius())
@@ -561,6 +604,7 @@ impl Look {
                 ..Deco::default()
             },
         )
+        .marked(Mark::Area)
     }
 
     /// A tile of a grid or a mosaic: all corners rounded up to `max`, a softer gradient when
@@ -622,6 +666,7 @@ impl Look {
                 ..Deco::default()
             },
         )
+        .marked(Mark::Plate)
     }
 
     /// An accent strip down a card's left edge, its left corners rounded as the card's.
@@ -661,6 +706,7 @@ impl Look {
                 ..Deco::default()
             },
         )
+        .marked(Mark::Dot)
     }
 
     /// A large translucent disc (a Venn set): a gradient, its edge in its colour, a gentle shadow.
@@ -688,6 +734,7 @@ impl Look {
                 ..Deco::default()
             },
         )
+        .marked(Mark::Area)
     }
 
     /// A legend swatch.
@@ -708,6 +755,7 @@ impl Look {
                 ..Deco::default()
             },
         )
+        .marked(Mark::Swatch)
     }
 
     /// The card behind a `w`×`h` visual's plot (`None` without one): a rounded surface with a
@@ -805,7 +853,7 @@ impl Look {
                 ty - ht / 2.0,
                 wd,
                 ht,
-                self.label,
+                &self.label,
                 1.0,
                 Deco {
                     rx: ht / 2.0,
@@ -813,9 +861,13 @@ impl Look {
                     ..Deco::default()
                 },
             ));
-            ink = self.on(self.label, self.label);
+            ink = self.on(&self.label, &self.label);
         }
-        out.push(text_w(tx, ty, s, size, &ink, anchor, 0.0, self.value_weight()));
+        let mut t = text_w(tx, ty, s, size, &ink, anchor, 0.0, self.value_weight());
+        if let Prim::Text { font, .. } = &mut t {
+            font.value = true;
+        }
+        out.push(t);
         out.len() - 1
     }
 }
@@ -1033,8 +1085,8 @@ mod tests {
             Look::of(None, None),
             Look::of(Some(&json!({"preset": "minimal"})), None),
         ] {
-            assert!(contrast(k.text, WHITE) >= 4.5, "{}", k.text);
-            assert!(contrast(k.label, WHITE) >= 4.5, "{}", k.label);
+            assert!(contrast(&k.text, WHITE) >= 4.5, "{}", k.text);
+            assert!(contrast(&k.label, WHITE) >= 4.5, "{}", k.label);
         }
         let k = Look::of(None, None);
         for c in BICRAFT_PALETTE
@@ -1056,9 +1108,14 @@ mod tests {
             for style in [json!({}), json!({"card": false}), json!({"preset": "bold"})] {
                 let k = Look::of(Some(&style), Some(&theme));
                 assert!(k.night, "{bg}");
-                assert!(contrast(k.text, &k.surface) >= 4.5, "{} on {}", k.text, k.surface);
                 assert!(
-                    contrast(k.label, &k.surface) >= 4.5,
+                    contrast(&k.text, &k.surface) >= 4.5,
+                    "{} on {}",
+                    k.text,
+                    k.surface
+                );
+                assert!(
+                    contrast(&k.label, &k.surface) >= 4.5,
                     "{} on {}",
                     k.label,
                     k.surface

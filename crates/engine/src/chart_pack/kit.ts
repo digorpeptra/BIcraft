@@ -8,7 +8,10 @@
 
 import { compact, GRID_STYLES, TextOpts, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText } from "./spec";
 import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unplaced, unread, whyEmpty, withRows } from "./runtime/cuts";
-import { LEGEND_GAP, Look, clipTo, lookFlat, mix, widthUnits, minimal, swatch } from "./runtime/style";
+import { LEGEND_GAP, Look, clipTo, gridOf, lookFlat, mix, widthUnits, minimal, swatch } from "./runtime/style";
+import { rowColorIn } from "./runtime/fills";
+import { ACCENT_RULE, Row, rowsDrawn, standOut } from "./runtime/identity";
+import { owned } from "./runtime/marks";
 import { Kept, mirror, shift, turned } from "./runtime/direction";
 import { dateLabel, formatNumber } from "./runtime/format";
 import { Ink } from "./runtime/contrast";
@@ -58,6 +61,10 @@ export interface Out {
     legend?: LegendView;
     /** The primitives from `from` on stand `by` pixels further right (a legend at the left). */
     moved?: { from: number; by: number };
+    /** What a map's marks have besides their first primitive, for the one that stands out. */
+    rows?: (l: Row[]) => Row[];
+    /** What part of the world a map shows, which its reader moves (./map `View`). */
+    view?: any;
     /** What the layout leaves out past its limits. */
     cuts?: Cut[];
     /** What is said of it on the line under the drawing, `h` the visual's height; `bare`: a visual without a drawing says nothing. */
@@ -83,7 +90,12 @@ export function said<T extends Out>(input: any, h: number, max: number, lay: (h:
 /** Makes the drawing readable (`settle`), then draws the line of `said`, or why there is no drawing, once the drawing is in place. */
 export function drawSaid(input: any, out: Out, w: number): void {
     const k = lookOfInput(input);
-    settle(out.prims, k, out.said ? out.said.h : Infinity);
+    if (k.id) {
+        const cells = rowsOf(input, MAX_ROWS);
+        const rows = rowsDrawn(out.hits, (r) => ({ names: (cells[r] || []).map(cellText), rule: rowColorIn(input.fills, ACCENT_RULE, r) }));
+        standOut(out.prims, k, out.rows ? out.rows(rows) : rows);
+    }
+    settle(out.prims, k, w, out.said ? out.said.h : Infinity);
     if (!out.said) {
         return;
     }
@@ -99,7 +111,7 @@ export function drawSaid(input: any, out: Out, w: number): void {
         // (a table's scroll bars are a list, a gauge has one)
         const bars = (out as any).scroll;
         (out as any).scroll = Array.isArray(bars) ? [] : null;
-        out.hollow = out.solid = out.legend = undefined;
+        out.hollow = out.solid = out.legend = out.view = undefined;
     } else if (cuts.length > 0) {
         sayCuts(cuts, out.prims, k, langOf(input), w, h);
     }
@@ -146,7 +158,11 @@ export function turn(input: any, out: Out, w: number): Out {
     }
     drawSaid(input, out, w);
     const rtl = turnedInput(input);
-    return { prims: rtl ? mirror(out.prims, w, out.kept) : out.prims, hits: out.hits, hollow: out.hollow, solid: out.solid, legend: rtl && out.legend ? mirrorLegend(out.legend, w) : out.legend };
+    if (rtl && out.view) {
+        const a = out.view.area;
+        out.view = Object.assign({}, out.view, { area: [r2(w - a[0] - a[2]), a[1], a[2], a[3]] });
+    }
+    return { prims: rtl ? mirror(out.prims, w, out.kept) : out.prims, hits: out.hits, hollow: out.hollow, solid: out.solid, legend: rtl && out.legend ? mirrorLegend(out.legend, w) : out.legend, view: out.view };
 }
 
 export const PAD = 8;
@@ -202,7 +218,7 @@ export function cellText(v: any): string {
 }
 
 /** Whether the input names the field of cell `k` (its `names`, or `categoryName` for the first cell when the names are those of a role of several fields). */
-function named(input: any, k: number): boolean {
+export function named(input: any, k: number): boolean {
     const some = (v: any) => typeof v === "string" && v !== "";
     if (input && input.categoryName !== undefined) {
         return k === 0 && some(input.categoryName);
@@ -487,15 +503,17 @@ export function pctLabel(v: number, d: number, lang: string): string {
 
 /**
  * A gridline from (x1, y1) to (x2, y2) as the options draw it (`gridShow`, `gridColor`,
- * `gridWidth`, `gridStyle`: solid, dashed or dotted), else as the look does (solid, 1 px).
+ * `gridWidth`, `gridStyle`: solid, dashed or dotted), else as the look does (solid, 1 px, or as its
+ * identity says).
  */
 export function gridLine(out: Prim[], o: any, k: Look, x1: number, y1: number, x2: number, y2: number): void {
-    if (!optBool(o, "gridShow", true)) {
+    const g = gridOf(k);
+    if (!optBool(o, "gridShow", g.show)) {
         return;
     }
     const c = optColor(o, "gridColor", k.grid);
-    const w = optNum(o, "gridWidth", 0.5, 10, 1);
-    styledLine(out, [x1, y1], [x2, y2], c, w, optEnum(o, "gridStyle", GRID_STYLES, "solid"));
+    const w = optNum(o, "gridWidth", 0.5, 10, g.width);
+    styledLine(out, [x1, y1], [x2, y2], c, w, optEnum(o, "gridStyle", GRID_STYLES, g.style));
 }
 
 /** The ink of an axis or zero line (`axisColor`, else the look's). */
@@ -556,6 +574,7 @@ export function outlined(p: Prim, o: any, k: Look): Prim {
     if (optBool(o, "outlineShow", false) && (p.t === "rect" || p.t === "circle")) {
         p.stroke = optColor(o, "outlineColor", k.label);
         p.sw = r2(optNum(o, "outlineWidth", 0.5, 10, 1));
+        owned(p);
     }
     return p;
 }

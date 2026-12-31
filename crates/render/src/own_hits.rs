@@ -44,6 +44,9 @@ pub struct Target {
     pub send: Option<Value>,
     /// Its category in a line chart's plot ([`crate::hits::Hit::stop`]).
     pub stop: Option<(u32, u32)>,
+    /// A mark of events over a line chart: it selects nothing, the keyboard reaches it, and the web
+    /// address it opens (empty: none).
+    pub event: Option<String>,
 }
 
 /// The dataset columns of the visual's identity roles that can be selected (grouping columns:
@@ -149,6 +152,9 @@ pub(crate) fn draw(
                 }
             }
             (_, Some(_)) => HitAction::None,
+            _ if t.event.is_some() => {
+                HitAction::Menu(json!({"kind": "event", "page": page, "visual": visual, "link": t.event}))
+            }
             (Some(first), None) if !off => {
                 let mut a = json!({"action": "select", "page": page, "visual": visual, "point": first});
                 if pts.len() > 1 {

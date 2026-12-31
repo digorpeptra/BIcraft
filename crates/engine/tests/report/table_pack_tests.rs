@@ -1242,9 +1242,8 @@ hostile(make("en-US"), dataView(cats, vals));
         "before": "Region 1", "wheeled": "Region 9", "arrow": 1, "end": "Region 40", "home": "Region 1",
         "bar": ["0", "Scroll", true], "own": ["A", "1.5k€", "Sales", "B", "20", "Sales"], "one": ["1,234.5", "Sales"], "none": 0,
         "rtl": [true, "rtl", true], "contrast": "#FFFF00",
-        "cards": [["layout", "Layout"], ["cards", "Cards"], ["ranking", "Ranking"], ["outline", "Outline"], ["heading", "Title"], ["cardTitle", "Card titles"], ["labels", "Value"],
-                  ["categoryLabels", "Labels"], ["style", "Style"]],
-        "fr": ["Disposition", "Cartes", "Classement", "Contour", "Titre", "Titres des cartes", "Valeur", "Étiquettes", "Style"]
+        "cards": [["layout", "Layout"], ["idFills", "Fill"], ["idEdges", "Outline and shadow"], ["idValues", "All values"], ["idNames", "All names"], ["idGround", "Background and lines"], ["cards", "Cards"], ["ranking", "Ranking"], ["outline", "Outline"], ["heading", "Title"], ["cardTitle", "Card titles"], ["labels", "Value"], ["categoryLabels", "Labels"], ["style", "Style"]],
+        "fr": ["Disposition", "Remplissage", "Contour et ombre", "Toutes les valeurs", "Tous les noms", "Fond et lignes", "Cartes", "Classement", "Contour", "Titre", "Titres des cartes", "Valeur", "Étiquettes", "Style"]
     });
     check(&got, &want);
 }
@@ -1313,7 +1312,7 @@ h.update(view(all), 200, 260).points().forEach(function (x) { fire(x, "click"); 
         "left_out": "Item 1", "cleared": 0, "spelled": ["Item 0", "Item 1", ["Item 1"]], "found": ["Item 3", "Item 30"], "entered": "Item 3", "emptied": "",
         "box": ["block", "none"], "one": [["Item 2"], "radiogroup", "radio", "Item 0"], "added": ["Item 0", "Item 1"],
         "fixed": 0, "rtl": true, "contrast": ["#00FFFF", "#000000", "#FFFF00"],
-        "cards": [["selection", "Sélection"], ["items", "Éléments"], ["search", "Zone de recherche"], ["heading", "Titre"], ["style", "Style"]]
+        "cards": [["selection", "Sélection"], ["idFills", "Remplissage"], ["idEdges", "Contour et ombre"], ["idValues", "Toutes les valeurs"], ["idNames", "Tous les noms"], ["idGround", "Fond et lignes"], ["items", "Éléments"], ["search", "Zone de recherche"], ["heading", "Titre"], ["style", "Style"]]
     });
     check(&got, &want);
 }
@@ -1400,9 +1399,7 @@ hostile(make("en-US"), view());
         "right": "cell|0|North\u{1f}Oslo", "past_blank": "cell|0|South", "foot": "cell|0|=total", "widened": true,
         "rtl": [true, "cell|0|North\u{1f}Oslo"], "named": 2, "no_totals": -1, "alone": ["Area", "Sales", "South", "15"], "scrolls": ["vertical", true], "scrolled": true,
         "own": ["1.007", "2.013,0 mixed", "3.020"], "own_tip": "2.013,0 mixed", "contrast": "#FFFF00",
-        "cards": [["heading", "Titre"], ["columnHeaders", "En-têtes de colonnes"], ["rowHeaders", "En-têtes de lignes"], ["labels", "Valeurs"],
-                  ["subTotals", "Sous-totaux et totaux"], ["widths", "Largeurs des colonnes"],
-                  ["bars", "Barres dans les cellules"], ["rowLine", "Une courbe par ligne"], ["grid", "Grille"], ["style", "Style"]]
+        "cards": [["heading", "Titre"], ["idBars", "Barres"], ["idFills", "Remplissage"], ["idEdges", "Contour et ombre"], ["idValues", "Toutes les valeurs"], ["idNames", "Tous les noms"], ["idGround", "Fond et lignes"], ["columnHeaders", "En-têtes de colonnes"], ["rowHeaders", "En-têtes de lignes"], ["labels", "Valeurs"], ["subTotals", "Sous-totaux et totaux"], ["widths", "Largeurs des colonnes"], ["bars", "Barres dans les cellules"], ["rowLine", "Une courbe par ligne"], ["grid", "Grille"], ["style", "Style"]]
     });
     check(&got, &want);
 }

@@ -690,6 +690,8 @@ pub(crate) struct CatLabels {
     /// Longest label (turned labels).
     pub len: f32,
     pub px: f32,
+    /// One label in how many is drawn (upright ones are left out by their own rule).
+    pub every: usize,
 }
 
 impl CatLabels {
@@ -706,6 +708,17 @@ impl CatLabels {
         };
         let half = (wide / 2.0).min(w / 2.0);
         x.min(w - half).max(half)
+    }
+}
+
+impl CatLabels {
+    /// Where the label `text` is centred, `x` being its category's middle: one that stands for its neighbours
+    /// too may be wider than the room beside it in a visual `w` px wide.
+    pub(crate) fn apart(&self, ctx: &Ctx<'_>, i: usize, text: &str, x: f32, w: f32) -> f32 {
+        match self.every {
+            0 | 1 => x,
+            _ => self.within(ctx, i, text, x, w),
+        }
     }
 }
 
@@ -735,6 +748,9 @@ pub(crate) fn words_wrap(ctx: &Ctx<'_>, s: &str, w: f32, px: f32) -> Option<Vec<
     }
     Some(lines)
 }
+
+/// The most names of an axis one stands for before they are turned ([`crate::data::Axis::fewer`]).
+const MOST_APART: usize = 3;
 
 /// How Desktop lays out category labels under columns: flat when every label fits its
 /// category, else word-wrapped when every word fits (within the label room), else turned 35°
@@ -768,6 +784,7 @@ pub(crate) fn cat_labels(
             h: flat_h,
             len: widest,
             px,
+            every: 1,
         };
     }
     let max_lines = ((room / lh).floor() as usize).clamp(1, 4);
@@ -785,6 +802,18 @@ pub(crate) fn cat_labels(
             h: flat_h + (lines - 1) as f32 * (lh + 5.0),
             len: widest,
             px,
+            every: 1,
+        };
+    }
+    if f.x.fewer
+        && let Some(every) = (2..=MOST_APART).find(|k| widest <= step * *k as f32 - px * 0.4)
+    {
+        return CatLabels {
+            mode: CatMode::Flat,
+            h: flat_h,
+            len: widest,
+            px,
+            every,
         };
     }
     // 90° on 20 px categories at 8 pt, still 35° on 24.2 px ones at 9 pt (Desktop 2.158): the
@@ -812,6 +841,7 @@ pub(crate) fn cat_labels(
         h: room + if deg >= 90.0 { 14.5 } else { 2.5 },
         len,
         px,
+        every: 1,
     }
 }
 
@@ -841,6 +871,7 @@ pub(crate) fn step_labels(
             h: 2.8 + lh + 5.7,
             len: widest,
             px,
+            every: 1,
         };
     }
     let len = widest.min((chart_h * 0.5).max(lh));
@@ -850,6 +881,7 @@ pub(crate) fn step_labels(
             h: 6.0 + len + 12.0,
             len,
             px,
+            every: 1,
         };
     }
     let (s, c) = 35f32.to_radians().sin_cos();
@@ -858,6 +890,7 @@ pub(crate) fn step_labels(
         h: 1.6 + len * s + lh * c + 15.5,
         len,
         px,
+        every: 1,
     }
 }
 
@@ -868,6 +901,7 @@ pub(crate) fn tick_labels(px: f32, widest: f32) -> CatLabels {
         h: 2.8 + line_h(px) + 5.7,
         len: widest,
         px,
+        every: 1,
     }
 }
 
@@ -902,14 +936,14 @@ pub(crate) fn draw_cat_labels(
     // upright labels closer than their height: one in every few
     let every = match cl.mode {
         CatMode::Turn(deg) if deg >= 90.0 => ((px * 0.95 / step.max(0.1)).ceil() as usize).max(1),
-        _ => 1,
+        _ => cl.every.max(1),
     };
     for i in (shown.start..shown.end.min(cats.len())).step_by(every) {
         let c = cats.get(i).map(String::as_str).unwrap_or("");
         let x = x_of(i);
         match &cl.mode {
             CatMode::Flat => {
-                let t = fit(ctx, c, step.max(px), px);
+                let t = fit(ctx, c, (step * every as f32).max(px), px);
                 tx(cv, ctx, x, row + lh / 2.0, &t, px, color, Anchor::Middle);
             }
             CatMode::Wrap(all) => {

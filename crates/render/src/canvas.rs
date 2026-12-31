@@ -152,15 +152,15 @@ pub(crate) enum Op {
         dash: Dash,
         round: bool,
     },
-    /// A path filled after `tf` with a vertical gradient: `top` at `y0`, `bottom` at `y1` (the
+    /// A path filled after `tf` with a gradient: `top` at the point `from`, `bottom` at `to` (in the
     /// path's space), padded beyond.
     Gradient {
         path: tiny_skia::Path,
         tf: Transform,
         top: Rgb,
         bottom: Rgb,
-        y0: f32,
-        y1: f32,
+        from: (f32, f32),
+        to: (f32, f32),
         alpha: f32,
     },
     /// A shaped run of text.
@@ -440,6 +440,9 @@ pub enum Base {
     Central,
 }
 
+/// The width of the edge around the letters of a text over a map (paint.ts).
+const HALO: f32 = 3.0;
+
 /// A text drawing request.
 #[derive(Debug, Clone)]
 pub struct Text<'a> {
@@ -451,6 +454,8 @@ pub struct Text<'a> {
     /// Rotation in degrees around the anchor point.
     pub rotate: f32,
     pub underline: bool,
+    /// The colour drawn around the letters, on a map (none in high contrast).
+    pub halo: Option<Rgb>,
     pub text: &'a str,
     /// The text before it was cut to fit ([`Text::cut_from`]).
     pub whole: Option<&'a str>,
@@ -466,9 +471,14 @@ impl<'a> Text<'a> {
             base: Base::Central,
             rotate: 0.0,
             underline: false,
+            halo: None,
             text,
             whole: None,
         }
+    }
+    pub fn halo(mut self, color: Option<Rgb>) -> Self {
+        self.halo = color;
+        self
     }
     /// What is drawn was cut from `whole` to fit: a PDF says it whole.
     pub fn cut_from(mut self, whole: &'a str) -> Self {
@@ -1077,11 +1087,23 @@ impl Canvas {
         y1: f32,
         alpha: f32,
     ) {
-        let (y0, y1) = (finite(y0), finite(y1));
+        self.fill_gradient_between(p, (top, bottom), (0.0, y0), (0.0, y1), alpha);
+    }
+
+    /// Fills `p` with a gradient of two colours between two points ([`Canvas::fill_gradient`]).
+    pub(crate) fn fill_gradient_between(
+        &mut self,
+        p: &tiny_skia::Path,
+        (top, bottom): (Rgb, Rgb),
+        from: (f32, f32),
+        to: (f32, f32),
+        alpha: f32,
+    ) {
+        let ((x0, y0), (x1, y1)) = ((finite(from.0), finite(from.1)), (finite(to.0), finite(to.1)));
         if alpha <= 0.0 {
             return;
         }
-        if high_contrast_on() || top == bottom || (y1 - y0).abs() < 0.01 {
+        if high_contrast_on() || top == bottom || (y1 - y0).abs().max((x1 - x0).abs()) < 0.01 {
             self.fill_path(p, bottom, alpha);
             return;
         }
@@ -1092,8 +1114,8 @@ impl Canvas {
                     tf: self.placing(),
                     top,
                     bottom,
-                    y0,
-                    y1,
+                    from: (x0, y0),
+                    to: (x1, y1),
                     alpha: alpha.clamp(0.0, 1.0),
                 },
                 1,
@@ -1107,8 +1129,8 @@ impl Canvas {
             tiny_skia::GradientStop::new(at, tiny_skia::Color::from_rgba8(c.0, c.1, c.2, a))
         };
         let shader = tiny_skia::LinearGradient::new(
-            tiny_skia::Point::from_xy(0.0, y0),
-            tiny_skia::Point::from_xy(0.0, y1),
+            tiny_skia::Point::from_xy(x0, y0),
+            tiny_skia::Point::from_xy(x1, y1),
             vec![stop(top, 0.0), stop(bottom, 1.0)],
             tiny_skia::SpreadMode::Pad,
             Transform::identity(),
@@ -1274,6 +1296,12 @@ impl Canvas {
         let paint = color.paint_raw(t.alpha);
         // synthetic oblique (x' = x + 0.2·y in font units, y up)
         let italic = if fonts.needs_oblique(&t.font) { 0.2 } else { 0.0 };
+        if let Some(c) = t.halo.filter(|_| !high_contrast_on()) {
+            let placed = Transform::from_translate(finite(x), finite(y))
+                .pre_concat(Transform::from_rotate(finite(t.rotate)))
+                .pre_translate(dx, dy);
+            self.halo(fonts, t, c, base, placed, italic);
+        }
         if self.recording() {
             let lbase = Transform::from_translate(finite(x), finite(y))
                 .pre_concat(Transform::from_rotate(finite(t.rotate)))
@@ -1325,6 +1353,50 @@ impl Canvas {
             self.pm.fill_rect(r, &paint, base, None);
         }
         width
+    }
+
+    /// Draws the edge around the letters of `t` in colour `c`, before they are: `base` where they are
+    /// painted, `placed` where they are recorded.
+    fn halo(
+        &mut self,
+        fonts: &FontBook,
+        t: &Text<'_>,
+        c: Rgb,
+        base: Transform,
+        placed: Transform,
+        italic: f32,
+    ) {
+        for g in fonts.layout_at(&t.font, t.text, None).0 {
+            if g.scale <= 0.0 {
+                continue;
+            }
+            let slant = Transform::from_row(g.scale, 0.0, italic * g.scale, -g.scale, 0.0, 0.0);
+            let at = |tf: Transform| tf.pre_translate(g.x, -g.y).pre_concat(slant);
+            let st = Stroke {
+                width: HALO / g.scale,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            if self.recording() {
+                self.push(
+                    Op::Stroke {
+                        path: g.path.clone(),
+                        tf: at(placed),
+                        color: c.shown(),
+                        alpha: t.alpha.clamp(0.0, 1.0),
+                        width: st.width,
+                        dash: None,
+                        round: true,
+                    },
+                    1,
+                );
+            }
+            if self.painted {
+                self.pm
+                    .stroke_path(&g.path, &c.paint(t.alpha), &st, at(base), None);
+            }
+        }
     }
 
     /// Clears the page under a run of text (laid out as for [`Canvas::contrast_text`]) that lands on

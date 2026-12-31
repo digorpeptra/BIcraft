@@ -34,10 +34,12 @@ mod builtin_visuals;
 pub mod bvis;
 mod cache_abf;
 mod calc_group;
+mod calendar_order;
 mod call_scope;
 mod canvas_edit;
 mod cdm;
 mod cdm_manifest;
+mod chart_events;
 pub mod chart_pack;
 mod citest;
 mod citest_dax;
@@ -84,6 +86,7 @@ mod export_pdf;
 mod export_windows;
 mod fhir;
 mod field_param_queries;
+mod field_swap;
 mod file_advice;
 mod filter_edit;
 mod filter_pane_format;
@@ -94,6 +97,7 @@ mod google_analytics;
 mod google_sheets;
 mod groups;
 mod hana;
+mod heat_grid;
 mod hierarchy;
 mod hierarchy_set;
 mod history;
@@ -101,6 +105,7 @@ mod history_merge;
 mod history_parts;
 mod hive;
 mod icons;
+mod identity;
 mod images;
 mod import;
 mod interact;
@@ -114,6 +119,10 @@ mod lineage;
 mod m_assist;
 mod m_error_context;
 mod m_export;
+mod macro_file;
+mod macro_record;
+mod macro_run;
+mod macros;
 mod measure_template;
 mod merge;
 mod merge_check;
@@ -817,6 +826,8 @@ pub struct Session {
     pub(crate) dax_queries: dax_queries::State,
     /// The TMDL view's script tabs of the open file (`dax_queries.rs`).
     pub(crate) tmdl_scripts: dax_queries::State,
+    /// The macros being recorded (`macro_record.rs`).
+    pub(crate) recordings: macro_record::Recordings,
     /// What `dax.cancel` moves on to stop the running `dax.evaluate` runs (`dax_queries.rs`).
     dax_cancel: dax_queries::Cancel,
     /// The order of [`Session::last_command`] among the session's runs (shared runs included).
@@ -953,6 +964,8 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "visual.copy",
     "theme.get",
     "theme.export",
+    "identity.list",
+    "identity.export",
     // custom visual projects: files in a project folder, never the session
     "visual.scaffold",
     "visual.build",
@@ -1000,6 +1013,15 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "visual.refresh",
     // this user's settings and caches: nothing of the open file
     "view.kept",
+    // this user's macros (their files, the recording): only `macro.run` edits the open file
+    "macro.record",
+    "macro.stop",
+    "macro.list",
+    "macro.get",
+    "macro.check",
+    "macro.save",
+    "macro.edit",
+    "macro.remove",
 ];
 
 /// Whether `id` may change the session (every command but [`READ_ONLY_COMMANDS`]).
@@ -1323,8 +1345,11 @@ impl Session {
         // `recovery.apply` replays commands through this function: each is its own history step
         // and journal line, so the apply itself is neither
         // and so does `template.new`, whose steps run as one batch (one undo step, one journal
-        // batch)
-        let replaying = id == "recovery.apply" || id == "template.new";
+        // batch), and `macro.run`
+        let replaying = matches!(id, "recovery.apply" | "template.new" | "macro.run");
+        // what another document is made of is no part of the macro being recorded
+        let aside =
+            matches!(id, "recovery.apply" | "template.new").then(|| std::mem::take(&mut self.recordings));
         // the relationship dialogs' review (`check: true`) changes nothing: no undo step, no
         // journal line, no new revision (the preview's caches stay)
         // and so does `m.format` without `apply` (it only returns the formatted text), and the
@@ -1351,6 +1376,11 @@ impl Session {
             recovery::before(self, id, params)
         };
         let queries = mquery::before(self, id);
+        let recorded = if probe || is_dry(params) {
+            None
+        } else {
+            macro_record::before(self, id)
+        };
         // (what is shown from another reading of the sources follows, as after a refresh)
         if direct_query::renew(self) {
             self.revision = self.revision.saturating_add(1);
@@ -1358,6 +1388,8 @@ impl Session {
         }
         let kept = history::keeps_others(self, id);
         let within = self.within_limits([id]);
+        let _scripts = call_scope::scripts_kept();
+        let _question = call_scope::question();
         // (what opens or refreshes loads the tables itself, and needs the memory; a save takes the rows as they
         // were read)
         let forgets = ["file.", "project."].iter().any(|p| id.starts_with(p))
@@ -1456,6 +1488,12 @@ impl Session {
             disk::note_rows(self);
         }
         recovery::after(self, id, params, journal, result.is_ok());
+        if result.is_ok() {
+            macro_record::after(self, id, params, recorded);
+        }
+        if let Some(recordings) = aside {
+            self.recordings = recordings;
+        }
         server_limits::tell_storage(&mut result);
         drop(unhurried);
         drop(within);

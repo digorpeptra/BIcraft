@@ -189,7 +189,9 @@ fn value_typed(
     errors_as_null: bool,
     sink: Option<CountSink<'_>>,
 ) -> Result<Outcome, Error> {
-    let Some(r) = remote::streamable(&v) else {
+    // (the values of the stream's columns say no offset: whoever shows them asks for the rows)
+    let shown = |r: &Rc<Remote>| interp.moments && remote::may_be_zoned(r);
+    let Some(r) = remote::streamable(&v).filter(|r| !shown(r)) else {
         let forced = remote::force_value(interp, v);
         return super::finish_table(forced).map(Outcome::Whole);
     };

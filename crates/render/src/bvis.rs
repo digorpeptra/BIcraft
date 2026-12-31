@@ -460,15 +460,17 @@ impl Opts<'_> {
     /// the look's.
     pub fn lines(&self, k: &Look) -> Lines {
         let style = self.get("axis", "gridStyle").and_then(Value::as_str);
+        let (show, width, own) = crate::identity::grid_of(k);
         Lines {
-            grid: self.color("colors", "grid", k.grid),
-            grid_width: self.num("axis", "gridWidth", 1.0, 0.5, 10.0),
+            hide: !show && !self.flag("axis", "gridlines", false),
+            grid: self.color("colors", "grid", &k.grid),
+            grid_width: self.num("axis", "gridWidth", width, 0.5, 10.0),
             grid_style: crate::chart_pack::GRID_STYLES
                 .iter()
                 .copied()
                 .find(|s| Some(*s) == style)
-                .unwrap_or("solid"),
-            axis: self.color("axis", "color", k.axis),
+                .unwrap_or(own),
+            axis: self.color("axis", "color", &k.axis),
             plot: self.color("plotArea", "color", ""),
             plot_opacity: r2(1.0 - self.num("plotArea", "transparency", 0.0, 0.0, 100.0) / 100.0),
         }
@@ -479,8 +481,9 @@ impl Opts<'_> {
         if self.flag("outline", "show", false)
             && let Prim::Rect { deco, .. } | Prim::Circle { deco, .. } = &mut p
         {
-            deco.stroke = self.color("outline", "color", k.label);
+            deco.stroke = self.color("outline", "color", &k.label);
             deco.sw = r2(self.num("outline", "width", 1.0, 0.5, 10.0));
+            deco.own = true;
         }
         p
     }
@@ -501,10 +504,10 @@ impl Opts<'_> {
         let mut all = of(axis);
         all.remove("show");
         all.extend(own.clone());
-        let t = text_opts(&json!({"t": all}), "t", k.tick, k.text);
+        let t = text_opts(&json!({"t": all}), "t", k.tick, &k.text);
         let s = if t.shown(show) { name } else { String::new() };
         // a size of its own takes the room it needs, the labels' keeps the row
-        let sized = text_opts(&json!({"t": own}), "t", 0.0, k.text).set.size;
+        let sized = text_opts(&json!({"t": own}), "t", 0.0, &k.text).set.size;
         Title {
             h: if s.is_empty() {
                 0.0
@@ -521,6 +524,8 @@ impl Opts<'_> {
 #[derive(Clone, Debug)]
 pub struct Lines {
     pub grid: String,
+    /// The identity draws no gridlines, and the visual does not ask for them.
+    pub hide: bool,
     pub grid_width: f64,
     pub grid_style: &'static str,
     pub axis: String,
@@ -657,7 +662,7 @@ pub(crate) fn axis_title(
             y,
             fit(s, room, t.set.size),
             t.set.size,
-            k.text,
+            &k.text,
             "middle",
             rotate,
         ),
@@ -690,6 +695,7 @@ pub(crate) fn poly(points: &[(f64, f64)], fill: &str, opacity: f64) -> Prim {
         fill: fill.to_string(),
         opacity,
         ink: Ink::Plain,
+        deco: crate::spec::Deco::default(),
     }
 }
 
@@ -804,7 +810,7 @@ pub(crate) fn y_labels(
                 scale(d, bottom, top, *v),
                 tick_text(t, d, *v, lang, sfx),
                 t.set.size,
-                k.text,
+                &k.text,
                 "end",
                 0.0,
             ),
@@ -823,7 +829,7 @@ pub(crate) fn y_grid(
     top: f64,
     bottom: f64,
 ) {
-    for t in &d.ticks {
+    for t in d.ticks.iter().filter(|_| !l.hide) {
         let y = scale(d, bottom, top, *t);
         crate::chart_pack::styled_line(out, (left, y), (right, y), &l.grid, l.grid_width, l.grid_style);
     }
@@ -839,7 +845,7 @@ pub(crate) fn x_grid(
     top: f64,
     bottom: f64,
 ) {
-    for t in &d.ticks {
+    for t in d.ticks.iter().filter(|_| !l.hide) {
         let x = scale(d, left, right, *t);
         crate::chart_pack::styled_line(out, (x, top), (x, bottom), &l.grid, l.grid_width, l.grid_style);
     }
@@ -882,7 +888,7 @@ pub(crate) fn x_axis(
                 bottom + 9.0 + (size - k.tick) / 2.0,
                 s,
                 size,
-                k.text,
+                &k.text,
                 "middle",
                 0.0,
             ),
@@ -929,7 +935,7 @@ pub(crate) fn legend(
         let s = fit(title, 140.0, size);
         let wd = est(&s, size);
         if PAD + wd <= w - PAD {
-            let p = crate::look::text_w(PAD, cy, s, size, k.label, "start", 0.0, 600);
+            let p = crate::look::text_w(PAD, cy, s, size, &k.label, "start", 0.0, 600);
             out.push(dressed(p, t));
             x0 += wd + 14.0;
         }
@@ -946,7 +952,7 @@ pub(crate) fn legend(
         size,
         key: Key::Disc.reach(k),
     };
-    let row = crate::legends::row(&names, &|s| crate::look::clip_to(s, 30), at, first, k.text);
+    let row = crate::legends::row(&names, &|s| crate::look::clip_to(s, 30), at, first, &k.text);
     for (j, x, name) in row.entries {
         let c = items.get(j).map_or("", |(_, c)| c.as_str());
         let ink = if hollow == Some(j) {
@@ -955,10 +961,13 @@ pub(crate) fn legend(
             Ink::Plain
         };
         Key::Disc.push(out, k, x, cy, c, ink);
-        out.push(dressed(text(x + at.key, cy, name, size, k.text, "start", 0.0), t));
+        out.push(dressed(
+            text(x + at.key, cy, name, size, &k.text, "start", 0.0),
+            t,
+        ));
     }
     if let Some((x, s)) = row.mark {
-        out.push(dressed(text(x, cy, s, size, k.text, "start", 0.0), t));
+        out.push(dressed(text(x, cy, s, size, &k.text, "start", 0.0), t));
     }
     crate::legends::settle(out, from, row.end, w - PAD, k);
     row.view
@@ -1050,7 +1059,29 @@ pub fn layout_units(
         }
     }
     let k = o.look();
-    crate::readable::settle(&mut out, &k, h);
+    if k.id.is_some() {
+        let mut rows = crate::identity::rows_drawn(u.hits.iter().copied(), |i| {
+            let r = u.units.get(i).and_then(|x| x.rows.first()).copied();
+            let name = |c: &Column| match r.and_then(|r| c.cells.get(r)) {
+                Some(Cell::Text(t)) => t.clone(),
+                _ => String::new(),
+            };
+            let rule = r.and_then(|r| data.row_color(crate::identity::ACCENT_RULE, r));
+            (data.cols.iter().map(name).collect(), rule.map(str::to_string))
+        });
+        for x in &mut rows {
+            // a box's median, the end of a pair: the marks' size does not say them
+            let s = u.units.get(x.row).map_or(&[][..], |u| u.stats.as_slice());
+            let first = x.prims.first().and_then(|i| out.get(*i));
+            if s.len() == 8 {
+                x.value = s.get(3).copied();
+            } else if matches!(first, Some(Prim::Circle { .. })) {
+                x.value = Some(s.get(1).copied().unwrap_or(f64::NAN));
+            }
+        }
+        crate::identity::stand_out(&mut out, &k, rows);
+    }
+    crate::readable::settle(&mut out, &k, w, h);
     if said {
         u.cuts.say(&mut out, &k, lang_in(data), w, h);
     }

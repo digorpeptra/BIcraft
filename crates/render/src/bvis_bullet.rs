@@ -300,7 +300,7 @@ fn columns(
                     bottom + 9.0 + (xsz - lk.tick) / 2.0,
                     s,
                     xsz,
-                    lk.label,
+                    &lk.label,
                     "middle",
                     0.0,
                 ),
@@ -356,20 +356,20 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     ];
     let lk = o.look();
     let vcolor = o.color("colors", "value", &lk.color(0));
-    let tcolor = o.color("colors", "target", lk.label);
+    let tcolor = o.color("colors", "target", &lk.label);
     // the bands: one colour (the value's by default), translucent, lighter band by band
     let bcolor = o.color(
         "bands",
         "color",
         &if lk.staged() { lk.color(1) } else { vcolor.clone() },
     );
-    let tl = text_at(o.0, "labels", lk.value, lk.label);
+    let tl = text_at(o.0, "labels", lk.value, &lk.label);
     let labels = tl.shown(o.flag("labels", "show", false));
     let vertical = o.flag("style", "vertical", false);
     // the category names are the X axis's text, the value scale the Y axis's (whatever the
     // orientation)
-    let tx = text_at(o.0, "x", if vertical { lk.tick } else { lk.name }, lk.label);
-    let ty = text_at(o.0, "y", lk.tick, lk.text);
+    let tx = text_at(o.0, "x", if vertical { lk.tick } else { lk.name }, &lk.label);
+    let ty = text_at(o.0, "y", lk.tick, &lk.text);
     let all = d.rows();
     let has = |r: &str| (0..all).any(|i| d.col(r, 0).is_some_and(|c| c.num(i).is_some()));
     if !has("value") && !has("target") {
@@ -590,7 +590,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                     mid,
                     fit(name, lw - 6.0, xsz),
                     xsz,
-                    lk.label,
+                    &lk.label,
                     "end",
                     0.0,
                 ),

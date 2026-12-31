@@ -16,7 +16,9 @@ import { Clear } from "./runtime/clear";
 import { Taken, everyTick, legendIn, nameIn, titled } from "./runtime/room";
 import { settle } from "./runtime/readable";
 import { aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
-import { ALIGNS, LEGEND_GAP, Look, PALETTES, PRESETS, along, bar, bold, clipTo, dim, dot, estW, ledBy, lineWidth, lookOf, minimal, onColor, part, pushCard, radius, tile, valueLabel, widthUnits } from "./runtime/style";
+import { ALIGNS, LEGEND_GAP, Look, PALETTES, PRESETS, along, bar, bold, clipTo, dim, dot, estW, gridOf, ledBy, lineWidth, lookOf, minimal, onColor, part, pushCard, radius, tile, valueLabel, widthUnits } from "./runtime/style";
+import { rowsDrawn, standOut } from "./runtime/identity";
+import { marked, ownInk, owned } from "./runtime/marks";
 
 export const SPEC_VERSION = 1;
 export const MAX_SPEC_BYTES = 32 * 1024;
@@ -1509,7 +1511,7 @@ export function styledLine(out: Prim[], a: number[], b: number[], c: string, w: 
 }
 
 /** A text element's drawing settings: the spec's `text` over the look's defaults. */
-export interface TextSet { size: number; family: string; color: string; bold: boolean | null; italic: boolean; underline: boolean; }
+export interface TextSet { size: number; family: string; color: string; bold: boolean | null; italic: boolean; underline: boolean; /** It writes the values. */ value: boolean; }
 
 /** The settings of text element `part` (`labels`, `x`, `y`, `xTitle`, `yTitle`, `legend`), `size` and `color` by default. */
 export function textSet(spec: Spec, part: string, size: number, color: string): TextSet {
@@ -1521,11 +1523,16 @@ export function textSet(spec: Spec, part: string, size: number, color: string): 
         bold: typeof o.bold === "boolean" ? o.bold : null,
         italic: o.italic === true,
         underline: o.underline === true,
+        value: part === "labels",
     };
 }
 
 /** `p` (a text primitive) with the font of `t`: its weight when bold is set, its family, italic and underline when set. */
 export function styled(p: Prim, t: TextSet): Prim {
+    marked(p, t.value ? "value" : "name");
+    if (t.bold !== null) {
+        owned(p);
+    }
     if (t.bold === true) {
         p.weight = 700;
     } else if (t.bold === false) {
@@ -1565,6 +1572,7 @@ export function textOpts(text: any, part: string, size: number, color: string): 
             bold: typeof o.bold === "boolean" ? o.bold : null,
             italic: o.italic === true,
             underline: o.underline === true,
+            value: part === "labels",
         },
         inked: ink !== null,
         show: typeof o.show === "boolean" ? o.show : null,
@@ -1587,6 +1595,7 @@ export function paneText(t: TextOpts, show: boolean, bold: boolean): any {
 export function dressed(p: Prim, t: TextOpts): Prim {
     if (t.inked) {
         p.fill = t.set.color;
+        ownInk(p);
     }
     return styled(p, t.set);
 }
@@ -1734,7 +1743,10 @@ export function layout(given: Spec, data: SpecData, w: number, h: number, hits?:
     const room = roomOver(cuts, h);
     const out = laidOut(given, data, w, room, points, theme, more);
     const k = lookFor(given, data, theme);
-    settle(out, k, h);
+    if (k.id) {
+        standOut(out, k, rowsDrawn(points, (r) => ({ names: [catLabel(data, r)] })));
+    }
+    settle(out, k, w, h);
     if (room < h) {
         sayCuts(cuts, out, k, data.lang, w, h);
     }
@@ -2150,6 +2162,14 @@ export function percentText(s: string, lang: string): string {
 /** The gridlines `lines` ([x1, y1, x2, y2] each) of one of `count` panels, as the spec's `grid` draws them. */
 function pushGrid(out: Prim[], g: GridLook, look: Look, lines: number[][], count: number): void {
     const ink = g.color !== null ? g.color : look.grid;
+    if (look.id && g.color === null && g.width === 1 && g.style === "solid") {
+        // the spec says nothing of them: as the identity draws them
+        const own = gridOf(look);
+        if (!own.show) {
+            return;
+        }
+        g = Object.assign({}, g, own);
+    }
     const [on, off] = g.style === "dashed" ? [4 * g.width, 3 * g.width] : [g.width, 2 * g.width];
     let long = 0;
     for (const l of lines) {
@@ -2764,7 +2784,7 @@ function stackedArea(f: Frame, m: Mark, mi: number, r: number[][], c: string, ou
             const ends = !near || k + 1 === side.length || !(there(k) || there(k + 1));
             if (ends && piece.length > 0) {
                 const points = piece.map((q) => [q[0], q[1]]).concat(piece.slice().reverse().map((q) => [q[0], q[2]]));
-                out.push(inked({ t: "poly", points, fill: c, opacity: m.opacity }, ink.kind, ink.n));
+                out.push(marked(inked({ t: "poly", points, fill: c, opacity: m.opacity }, ink.kind, ink.n), "area"));
                 piece = [];
             }
         }
@@ -2777,6 +2797,7 @@ function bordered(f: Frame, p: Prim): Prim {
     if (o.show) {
         p.stroke = o.color !== null ? o.color : f.look.label;
         p.sw = r2(o.width);
+        owned(p);
     }
     return p;
 }
@@ -2826,7 +2847,7 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits: 
             const ps: Prim[] = [];
             const t = valueLabel(ps, f.look, x, y, s, side, gap, tl.size);
             if (tl.color !== "") {
-                ps[t].fill = tl.color;
+                ownInk(ps[t]).fill = tl.color;
             } else if (ink !== null && !f.look.pills) {
                 ps[t].fill = ink;
             }
@@ -2959,7 +2980,7 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits: 
                 for (let k = r.length - 1; k >= 0; k--) {
                     pts.push([r[k][0], r2(f.base(m, r[k][2]))]);
                 }
-                out.push(inked({ t: "poly", points: pts, fill: c, opacity: m.opacity }, "veil", mi));
+                out.push(marked(inked({ t: "poly", points: pts, fill: c, opacity: m.opacity }, "veil", mi), "area"));
             }
             for (const q of r) {
                 if (hits) {

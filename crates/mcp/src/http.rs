@@ -2520,6 +2520,7 @@ const WRITING_LABELS: &[&str] = &[
     "project.new",
     "model.export_vpax",
     "theme.export",
+    "identity.export",
     "batch",
 ];
 

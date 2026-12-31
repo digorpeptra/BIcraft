@@ -331,6 +331,7 @@ fn small(h: &Hit) -> bool {
         }
         // a mark with no field to select by; a rectangle may be a text cut short, not a mark
         HitAction::None => !matches!(h.shape, HitShape::Rect { .. }),
+        HitAction::Menu(m) => m.get("kind").and_then(Value::as_str) == Some("event"),
         _ => false,
     };
     mark && h.shape.thickness() < SMALL

@@ -18,6 +18,7 @@ use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, corner_rect_path};
 use crate::chart_pack::{GRID_STYLES, dashes, styled_line};
 use crate::charts::{Bx, font};
 use crate::data::{Ctx, Dataset};
+use crate::identity::{self, Worn};
 use crate::inks::Ink;
 use crate::legends::{Key, LegendView, Place};
 use crate::look::clip_to;
@@ -1775,6 +1776,8 @@ pub enum Prim {
         stroke: String,
         width: f64,
         ink: Ink,
+        /// The dashes an identity draws an axis with: drawn, left out.
+        dash: Option<(f64, f64)>,
     },
     Path {
         points: Vec<(f64, f64)>,
@@ -1788,6 +1791,8 @@ pub enum Prim {
         fill: String,
         opacity: f64,
         ink: Ink,
+        /// What it is, and what an identity adds to it.
+        deco: Deco,
     },
     Circle {
         cx: f64,
@@ -1822,6 +1827,20 @@ pub struct TextFont {
     pub family: String,
     pub italic: bool,
     pub underline: bool,
+    /// The colour drawn around the letters, for a text over a map (empty: none).
+    pub halo: String,
+    /// Pixels between two letters besides the font's own, and its figures (`old`, `lining`; empty:
+    /// the font's own): a visual identity's (`crate::identity`).
+    pub spacing: f64,
+    pub figures: &'static str,
+    /// The colour of the plate that parts it from the pattern under it (empty: none).
+    pub plate: String,
+    /// It writes a value (no part of the golden form).
+    pub value: bool,
+    /// Its weight is the visual's own setting (no part of the golden form).
+    pub own: bool,
+    /// Its colour is the visual's own setting (no part of the golden form).
+    pub inked: bool,
 }
 
 /// What BIcraft's look adds to a rectangle or a circle (docs/formats/visual-look.md); the
@@ -1845,6 +1864,13 @@ pub struct Deco {
     pub role: &'static str,
     /// What the mark stands for in high contrast (no part of the golden form).
     pub ink: Ink,
+    /// What the shape is to a visual identity (`crate::identity`), whether its outline is the
+    /// visual's own setting, and whether it stands out (no part of the golden form).
+    pub mark: identity::Mark,
+    pub own: bool,
+    pub lit: bool,
+    /// What an identity adds.
+    pub worn: Option<Box<Worn>>,
 }
 
 impl Deco {
@@ -1853,6 +1879,9 @@ impl Deco {
         *self
             == Deco {
                 ink: self.ink,
+                mark: self.mark,
+                own: self.own,
+                lit: self.lit,
                 ..Deco::default()
             }
     }
@@ -1861,8 +1890,11 @@ impl Deco {
         let Some(m) = o.as_object_mut() else {
             return;
         };
-        if self.rx > 0.0 {
-            m.insert("rx".into(), json!(self.rx));
+        let slant = self.worn.as_ref().is_some_and(|w| w.slant > 0.0);
+        if self.rx > 0.0 || slant {
+            if self.rx > 0.0 {
+                m.insert("rx".into(), json!(self.rx));
+            }
             if !self.sq.is_empty() {
                 m.insert("sq".into(), json!(self.sq));
             }
@@ -1879,6 +1911,9 @@ impl Deco {
         }
         if !self.role.is_empty() {
             m.insert("role".into(), json!(self.role));
+        }
+        if let Some(w) = &self.worn {
+            w.add_to(m);
         }
     }
 }
@@ -1971,9 +2006,14 @@ impl Prim {
                 y2,
                 stroke,
                 width,
+                dash,
                 ..
             } => {
-                json!({"t": "line", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "stroke": stroke, "width": width})
+                let mut o = json!({"t": "line", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "stroke": stroke, "width": width});
+                if let Some((on, off)) = dash {
+                    o["dash"] = json!(format!("{on} {off}"));
+                }
+                o
             }
             Prim::Path {
                 points,
@@ -1987,9 +2027,12 @@ impl Prim {
                 points,
                 fill,
                 opacity,
+                deco,
                 ..
             } => {
-                json!({"t": "poly", "points": pts(points), "fill": fill, "opacity": opacity})
+                let mut o = json!({"t": "poly", "points": pts(points), "fill": fill, "opacity": opacity});
+                deco.add_to(&mut o);
+                o
             }
             Prim::Circle {
                 cx,
@@ -2028,6 +2071,18 @@ impl Prim {
                     }
                     if font.underline {
                         m.insert("underline".into(), json!(true));
+                    }
+                    if !font.halo.is_empty() {
+                        m.insert("halo".into(), json!(font.halo));
+                    }
+                    if font.spacing != 0.0 {
+                        m.insert("spacing".into(), json!(font.spacing));
+                    }
+                    if !font.figures.is_empty() {
+                        m.insert("figures".into(), json!(font.figures));
+                    }
+                    if !font.plate.is_empty() {
+                        m.insert("plate".into(), json!(font.plate));
                     }
                 }
                 o
@@ -2361,6 +2416,7 @@ pub(crate) fn line(x1: f64, y1: f64, x2: f64, y2: f64, stroke: &str, width: f64)
         stroke: stroke.to_string(),
         width: r2(width),
         ink: Ink::Plain,
+        dash: None,
     }
 }
 
@@ -2401,6 +2457,8 @@ pub(crate) struct TextSet {
     pub(crate) bold: Option<bool>,
     pub(crate) italic: bool,
     pub(crate) underline: bool,
+    /// It writes the values.
+    pub(crate) value: bool,
 }
 
 /// The settings of text element `part` (`labels`, `x`, `y`, `xTitle`, `yTitle`, `legend`),
@@ -2415,6 +2473,7 @@ pub(crate) fn text_set(spec: &Spec, part: &str, size: f64, color: &str) -> TextS
         bold: get("bold").and_then(Value::as_bool),
         italic: get("italic").and_then(Value::as_bool) == Some(true),
         underline: get("underline").and_then(Value::as_bool) == Some(true),
+        value: part == "labels",
     }
 }
 
@@ -2422,6 +2481,8 @@ pub(crate) fn text_set(spec: &Spec, part: &str, size: f64, color: &str) -> TextS
 /// and underline when set.
 pub(crate) fn styled(mut p: Prim, t: &TextSet) -> Prim {
     if let Prim::Text { weight, font, .. } = &mut p {
+        font.value = t.value;
+        font.own = t.bold.is_some();
         match t.bold {
             Some(true) => *weight = 700,
             Some(false) => *weight = 400,
@@ -2487,6 +2548,7 @@ pub(crate) fn text_opts(text: &Value, part: &str, size: f64, color: &str) -> Tex
             bold: get("bold").and_then(Value::as_bool),
             italic: get("italic").and_then(Value::as_bool) == Some(true),
             underline: get("underline").and_then(Value::as_bool) == Some(true),
+            value: part == "labels",
         },
         show: get("show").and_then(Value::as_bool),
         units: get("units").and_then(Value::as_f64).filter(|u| UNITS.contains(u)),
@@ -2500,8 +2562,9 @@ pub(crate) fn text_opts(text: &Value, part: &str, size: f64, color: &str) -> Tex
 /// Text primitive `p` in the element's colour (when set) and font (`spec.ts` `dressed`).
 pub(crate) fn dressed(mut p: Prim, t: &TextOpts) -> Prim {
     if t.inked
-        && let Prim::Text { fill, .. } = &mut p
+        && let Prim::Text { fill, font, .. } = &mut p
     {
+        font.inked = true;
         fill.clone_from(&t.set.color);
     }
     styled(p, &t.set)
@@ -2815,7 +2878,12 @@ pub(crate) fn laid_out(
         layout_facets(given, data, (w, room), theme, false, &mut view, &mut left)
     };
     let look = given.look(theme, data);
-    crate::readable::settle(&mut prims, &look, h);
+    if look.id.is_some() {
+        let drawn = hits.iter().filter_map(|h| Some((h.row, h.prim?)));
+        let rows = identity::rows_drawn(drawn, |r| (vec![cat_label(data, r)], None));
+        identity::stand_out(&mut prims, &look, rows);
+    }
+    crate::readable::settle(&mut prims, &look, w, h);
     if room < h {
         cuts.say(&mut prims, &look, &data.lang, w, h);
     }
@@ -3079,7 +3147,7 @@ fn with_side(
         spec.legend_side,
         crate::direction::turned(direction, &data.locale),
     );
-    let t = text_opts(&spec.text, "legend", look.name, look.text);
+    let t = text_opts(&spec.text, "legend", look.name, &look.text);
     let title = legend_title_of(spec, data);
     let wide = side_legend::width(
         look,
@@ -3104,7 +3172,7 @@ fn with_side(
         place,
         wide,
         title: &title,
-        ink: look.text,
+        ink: &look.text,
         key: key_of(items),
     };
     let pairs = items.iter().map(|(n, c, _)| (n.as_str(), c.as_str()));
@@ -3147,7 +3215,7 @@ fn push_legend(
     let names: Vec<String> = items.iter().map(|(n, _, _)| n.clone()).collect();
     let before = out.len();
     let t = TextOpts {
-        inked: tl.color != look.text,
+        inked: tl.color != *look.text,
         set: tl.clone(),
         show: None,
         units: None,
@@ -3163,7 +3231,7 @@ fn push_legend(
         size: tl.size,
         key: key_of(items).reach(look),
     };
-    let row = crate::legends::row(&names, &|s| clip_to(s, 30), at, first, look.text);
+    let row = crate::legends::row(&names, &|s| clip_to(s, 30), at, first, &look.text);
     if row.entries.is_empty() && !title.is_empty() {
         // the title left no room for an entry: the entries alone
         out.truncate(before);
@@ -3192,7 +3260,7 @@ fn push_notice(out: &mut Vec<Prim>, look: &crate::look::Look, s: &str, pad: f64,
         pad + 6.0,
         clip_to(s, fit),
         look.tick,
-        look.text,
+        &look.text,
         "start",
         0.0,
     ));
@@ -3208,7 +3276,16 @@ type GridLine = ((f64, f64), (f64, f64));
 
 /// The gridlines `lines` of one of `count` panels, as the spec's `grid` draws them.
 fn push_grid(out: &mut Vec<Prim>, g: &GridLook, look: &crate::look::Look, lines: &[GridLine], count: usize) {
-    let ink = g.color.as_deref().unwrap_or(look.grid);
+    let ink = g.color.as_deref().unwrap_or(&look.grid);
+    let mut g = g.clone();
+    if look.id.is_some() && g.color.is_none() && g.width == 1.0 && g.style == "solid" {
+        // the spec says nothing of them: as the identity draws them
+        let (show, width, style) = identity::grid_of(look);
+        if !show {
+            return;
+        }
+        (g.width, g.style) = (width, style);
+    }
     let (on, off) = if g.style == "dashed" {
         (4.0 * g.width, 3.0 * g.width)
     } else {
@@ -3250,11 +3327,11 @@ fn layout_rows(
     let (mut spec, hidden) = resolve(given, data, &pal);
     let legend_at = give_way(&mut spec, panel, w, h);
     let spec = &spec;
-    let tx = text_set(spec, "x", tick, look.text);
-    let ty = text_set(spec, "y", tick, look.text);
-    let txt = text_set(spec, "xTitle", size, look.text);
-    let tyt = text_set(spec, "yTitle", size, look.text);
-    let tl = text_set(spec, "legend", size, look.text);
+    let tx = text_set(spec, "x", tick, &look.text);
+    let ty = text_set(spec, "y", tick, &look.text);
+    let txt = text_set(spec, "xTitle", size, &look.text);
+    let tyt = text_set(spec, "yTitle", size, &look.text);
+    let tl = text_set(spec, "legend", size, &look.text);
     let n = data.rows();
     let pad = spec.padding;
     // the legend (none in a small multiple: the grid has it)
@@ -3581,7 +3658,7 @@ fn layout_rows(
         }
     }
     if spec.x.axis {
-        let ink = spec.axis_color.as_deref().unwrap_or(f.look.axis);
+        let ink = spec.axis_color.as_deref().unwrap_or(&f.look.axis);
         out.push(line(left, bottom, right, bottom, ink, 1.0));
         let ly = bottom + 9.0 + (tx.size - tick) / 2.0;
         match &f.x {
@@ -3680,7 +3757,7 @@ fn layout_rows(
                 pad + 7.0,
                 clip_to(s, fit),
                 size,
-                f.look.text,
+                &f.look.text,
                 "middle",
                 0.0,
             ));
@@ -3802,7 +3879,7 @@ fn layout_facets(
         look.palette.clone()
     };
     let (spec, hidden) = resolve(given, data, &pal);
-    let tl = text_set(&spec, "legend", size, look.text);
+    let tl = text_set(&spec, "legend", size, &look.text);
     let pad = spec.padding;
     // the categories every panel shares: each once, in the data's order, sorted by their totals
     let mut union: Vec<Cat> = Vec::new();
@@ -4091,6 +4168,10 @@ fn stacked_area(f: &Frame<'_>, m: &Mark, mi: usize, r: &[(f64, f64, usize)], c: 
                     fill: c.to_string(),
                     opacity: m.opacity,
                     ink: ink_of(m, mi),
+                    deco: Deco {
+                        mark: identity::Mark::Area,
+                        ..Deco::default()
+                    },
                 });
                 piece.clear();
             }
@@ -4130,6 +4211,7 @@ fn bordered(f: &Frame<'_>, mut p: Prim) -> Prim {
     {
         deco.stroke = o.color.clone().unwrap_or_else(|| f.look.label.to_string());
         deco.sw = r2(o.width);
+        deco.own = true;
     }
     p
 }
@@ -4178,8 +4260,9 @@ fn mark(
                 let t = f.look.value_label(&mut drawn, x, y, s, side, gap, tl.size);
                 let mut at = [0.0; 4];
                 if let Some(p) = drawn.get_mut(t) {
-                    if let Prim::Text { fill, x, y, .. } = p {
+                    if let Prim::Text { fill, x, y, font, .. } = p {
                         if !tl.color.is_empty() {
+                            font.inked = true;
                             fill.clone_from(&tl.color);
                         } else if let Some(ink) = ink.filter(|_| !f.look.pills) {
                             *fill = ink;
@@ -4350,6 +4433,10 @@ fn mark(
                         fill: c.clone(),
                         opacity: m.opacity,
                         ink: Ink::Veil(mi),
+                        deco: Deco {
+                            mark: identity::Mark::Area,
+                            ..Deco::default()
+                        },
                     });
                 }
                 for (x, y, i) in r {
@@ -4470,6 +4557,9 @@ pub(crate) fn theme_value(v: &Value, ctx: &Ctx<'_>) -> Value {
     if crate::data::get(v, "earlier_look").as_bool() == Some(true) {
         theme["earlier"] = json!(true);
     }
+    if let Some(id) = identity::of_visual(v) {
+        theme["identity"] = id.clone();
+    }
     theme
 }
 
@@ -4497,6 +4587,19 @@ fn decorated(
     alpha: f32,
     deco: &Deco,
 ) {
+    let worn = deco.worn.as_deref();
+    if let Some(c) = worn.and_then(|w| w.cast.as_ref())
+        && let Some(ink) = Rgb::parse(&c.color)
+    {
+        let (dx, dy, blur) = (c.x as f32, c.y as f32, c.blur as f32);
+        let steps = if blur > 0.0 { 8 } else { 1 };
+        for k in 1..=steps {
+            let grow = if blur > 0.0 { blur * k as f32 / 8.0 } else { 0.0 };
+            if let Some(p) = shape(dx, dy, grow) {
+                cv.fill_path(&p, ink, c.opacity as f32 / steps as f32 * alpha);
+            }
+        }
+    }
     let s = (deco.shadow as f32).clamp(0.0, 24.0);
     if s > 0.0 && !crate::canvas::high_contrast_on() {
         for k in 1..=3 {
@@ -4510,15 +4613,34 @@ fn decorated(
         return;
     };
     let base = rgb(fill);
-    match Rgb::parse(&deco.grad) {
-        Some(t) => cv.fill_gradient(&p, t, base, top, bottom, opacity),
-        None => cv.fill_path(&p, base, opacity),
+    let across = worn.is_some_and(|w| w.turned);
+    match (worn.and_then(|w| w.pat.as_ref()), Rgb::parse(&deco.grad)) {
+        (Some(t), _) => crate::inks::pattern(cv, &p, t, opacity),
+        (None, Some(t)) if across => {
+            let b = p.bounds();
+            cv.fill_gradient_between(&p, (t, base), (b.left(), 0.0), (b.right(), 0.0), opacity);
+        }
+        (None, Some(t)) => cv.fill_gradient(&p, t, base, top, bottom, opacity),
+        (None, None) => cv.fill_path(&p, base, opacity),
     }
     if let Some(c) = Rgb::parse(&deco.stroke)
         && deco.sw > 0.0
     {
         cv.stroke(&p, c, alpha, deco.sw as f32, None);
     }
+}
+
+/// A bar whose free end leans by `s` pixels, all of them before the value: its furthest point is at
+/// the value (paint.ts `slantPath`).
+fn slant_path(x: f32, y: f32, w: f32, h: f32, s: f32, sq: &str) -> Option<tiny_skia::Path> {
+    let (r, b) = (x + w, y + h);
+    let pts = match sq {
+        "b" => [(x, y + s), (r, y), (r, b), (x, b)],
+        "t" => [(x, y), (r, y), (r, b), (x, b - s)],
+        "l" => [(x, y), (r, y), (r - s, b), (x, b)],
+        _ => [(x, y), (r, y), (r, b), (x + s, b)],
+    };
+    crate::canvas::poly(&pts, true)
 }
 
 /// `c` faded towards white to opacity `a`.
@@ -4564,7 +4686,12 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                 if deco.plain() {
                     cv.rect(x, y, w, h, rgb(fill), (*opacity * a) as f32);
                 } else {
+                    let slant = deco.worn.as_ref().map_or(0.0, |w| w.slant as f32);
                     let shape = |dx: f32, dy: f32, grow: f32| {
+                        if slant > 0.0 {
+                            let (x, y) = (x - grow + dx, y - grow + dy);
+                            return slant_path(x, y, w + 2.0 * grow, h + 2.0 * grow, slant, deco.sq);
+                        }
                         corner_rect_path(
                             x - grow + dx,
                             y - grow + dy,
@@ -4584,18 +4711,24 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                 y2,
                 stroke,
                 width,
+                dash,
                 ..
-            } => cv.line_a(
-                *x1 as f32,
-                *y1 as f32,
-                *x2 as f32,
-                *y2 as f32,
-                rgb(stroke),
-                a as f32,
-                *width as f32,
-                None,
-                false,
-            ),
+            } => {
+                // (an identity may draw no axis)
+                if *width > 0.0 {
+                    cv.line_a(
+                        *x1 as f32,
+                        *y1 as f32,
+                        *x2 as f32,
+                        *y2 as f32,
+                        rgb(stroke),
+                        a as f32,
+                        *width as f32,
+                        dash.map(|(on, off)| (on as f32, off as f32)),
+                        false,
+                    );
+                }
+            }
             Prim::Path {
                 points,
                 stroke,
@@ -4608,8 +4741,31 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                 points,
                 fill,
                 opacity,
+                deco,
                 ..
-            } => cv.polygon(&pt(points), rgb(fill), (*opacity * a) as f32),
+            } => {
+                if deco.plain() {
+                    cv.polygon(&pt(points), rgb(fill), (*opacity * a) as f32);
+                } else if let Some(b) = crate::canvas::poly(&pt(points), true).map(|p| p.bounds()) {
+                    let shape = |dx: f32, dy: f32, _: f32| {
+                        let moved: Vec<(f32, f32)> = points
+                            .iter()
+                            .map(|(x, y)| (*x as f32 + dx, *y as f32 + dy))
+                            .collect();
+                        crate::canvas::poly(&moved, true)
+                    };
+                    decorated(
+                        cv,
+                        &shape,
+                        b.top(),
+                        b.bottom(),
+                        fill,
+                        (*opacity * a) as f32,
+                        a as f32,
+                        deco,
+                    );
+                }
+            }
             Prim::Circle {
                 cx,
                 cy,
@@ -4669,6 +4825,17 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                     let (left, top) = (left as f32, (y - size / 2.0 - 1.0) as f32);
                     cv.rect(left, top, wide as f32, (*size + 2.0) as f32, Rgb::WHITE, 1.0);
                 }
+                if !tf.plate.is_empty() && !hc && !text.is_empty() {
+                    let wide = est(text, *size) + 6.0;
+                    let left = match *anchor {
+                        "middle" => x - wide / 2.0,
+                        "end" => x - wide + 3.0,
+                        _ => x - 3.0,
+                    };
+                    let (left, top) = (left as f32, (y - size / 2.0 - 2.0) as f32);
+                    let (wide, high) = (wide as f32, (*size + 4.0) as f32);
+                    cv.round_rect(left, top, wide, high, 3.0, Some((rgb(&tf.plate), a as f32)), None);
+                }
                 let a = match *anchor {
                     "middle" => Anchor::Middle,
                     "end" => Anchor::End,
@@ -4686,10 +4853,13 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                             },
                             *weight,
                         )
-                        .italic(tf.italic),
+                        .italic(tf.italic)
+                        .spaced(tf.spacing as f32)
+                        .figures(tf.figures),
                         faded(rgb(fill), alpha(i).clamp(0.0, 1.0)),
                     )
                     .underline(tf.underline)
+                    .halo((!tf.halo.is_empty()).then(|| rgb(&tf.halo)))
                     .anchor(a)
                     .base(Base::Central)
                     .rotate(*rotate as f32),

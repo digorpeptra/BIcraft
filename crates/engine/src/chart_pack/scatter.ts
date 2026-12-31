@@ -11,6 +11,7 @@ import { Clear } from "./runtime/clear";
 import { rowColorIn } from "./runtime/fills";
 import { Domain, TextOpts, domain, inside, tickDecimals } from "./spec";
 import { Look, bar, boxed, color, dim, mix, pushCard, textW, valueWeight, bold, ledBy } from "./runtime/style";
+import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { Cut, cut, nothing, unread } from "./runtime/cuts";
 import { everyTick, meets, nameIn, titled } from "./runtime/room";
@@ -325,7 +326,7 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
             // a colour from a measure on the point's row, else its group's
             const fx = rowColorIn(input ? input.fills : undefined, "markers.color", q.row);
             const c = fx !== null ? fx : colors[q.g];
-            const m = circle(sx(q.x), sy(q.y), radius[i], c, fill ? fillOpacity : 0);
+            const m = marked(circle(sx(q.x), sy(q.y), radius[i], c, fill ? fillOpacity : 0), "dot");
             if (border) {
                 m.stroke = optColor(o, "markerBorderColor", mix(c, "#000000", 0.3));
                 m.sw = 1.25;

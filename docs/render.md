@@ -62,7 +62,7 @@ package's icon above its display name, the title and a line per data role that h
 JavaScript. The BIcraft Spec visual (the snapshot's `spec`) is drawn from its spec by `spec.rs`, the
 layout its own TypeScript computes in Power BI (docs/formats/spec-visual.md); the visuals of
 BIcraft's chart pack (the snapshot's `chart_pack`: organization chart, Venn, Marimekko, calendar
-heatmap, Sankey, Scatter+, Line / Area+) by `chart_pack/*.rs`, the twins of their TypeScript layouts (docs/formats/chart-pack.md). The key influencers
+heatmap, Sankey, Scatter+, Line / Area+, Waterfall+, Gauge / KPI+, Map, Ring) by `chart_pack/*.rs`, the twins of their TypeScript layouts (docs/formats/chart-pack.md). The key influencers
 visual (`keyDriversVisual`) has its own placeholder laid out like Desktop's (tabs, question line,
 the analysed fields, "Computed by Power BI — not reproduced by BIcraft"), or, with
 `key_influencers: "estimate"`, BIcraft's own badged estimate (status `estimate`):
@@ -1330,7 +1330,7 @@ every visual read in windows is left that way, with everything it needs from its
 *The bounds.* A whole result has as many rows as the evaluators give: 5,000,000 for one grouping
 column, or for several whose numbers of values, multiplied, stay under some 20,000,000 (a category
 and a short legend), their values computed over every combination at once
-(`MAX_COLUMN_CANDIDATES`); else 2,000,000 groups, made row by row (`MAX_FALLBACK_GROUPS`; under
+(`MAX_COLUMN_CANDIDATES`; 16,000,000 by the plan by blocks, whose values stay columns, 2026-12-28); else 2,000,000 groups, made row by row (`MAX_FALLBACK_GROUPS`; under
 `BICRAFT_MEMORY_LIMIT` as many as it admits), as for a matrix of regions and their thousands of
 items. The results kept for windows take 256 MiB together, as before; a larger one is kept alone,
 up to 1 GiB: its evaluation held it whole anyway, so keeping the last one adds nothing to the peak.
@@ -1345,7 +1345,8 @@ others are only counted, for the scroll bar (`ChartData::among`, `Bands::among`)
 
 *What is still not read* is said, never drawn as if complete:
 
-- a result past those rows. A plain table (no visual calculation nor "Show value as") is then read
+- a result past those rows. A table of columns alone has every window, wherever it is, and the number of its rows (2026-12-28,
+  [storage-engine.md](storage-engine.md)). A plain table with values (no visual calculation nor "Show value as") is read
   up to its row 1,000,000, each window evaluated on its own: the data of the window says so
   (`unread`: `from`, the first row not read, and `why`) and the scroll range ends on that row,
   wherever the reader scrolls. A matrix, a chart or a table with calculations is refused, in the

@@ -285,6 +285,7 @@ report-only view for a person signed in to BIcraft; that page is never framed):
 | `page` | the page to open, by its name or its display name (any case) | the report's active page |
 | `tabs` | `0` or `false` hides the page tabs | shown |
 | `lang` | the language of the report's words, a language tag, unless the token gives one | the reader's |
+| `play`, `pages` | the pages turn by themselves: `play=20s` ([server-mode.md](server-mode.md#a-report-on-a-wall-screen-2026-12-30)) | off |
 
 **Keyboard.** Tab enters the frame from the page around it and goes through the report: the export
 buttons when there are any, the page, each visual, then the page tabs, and out of the frame on the

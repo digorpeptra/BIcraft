@@ -509,6 +509,8 @@ pub struct Ctx<'a> {
     pub read_further: std::collections::HashSet<String>,
     /// Not drawn again as the reader scrolls (`RenderOptions::still`).
     pub still: bool,
+    /// The report is drawn in a visual identity (`crate::identity`).
+    pub styled: bool,
     /// The visuals whose rows past those given cannot be read, with why (`RenderOptions::unread`).
     pub unread: HashMap<String, String>,
     /// The reader's today, a serial day (`RenderOptions::today`).
@@ -757,6 +759,7 @@ impl<'a> Ctx<'a> {
             whole_trees: false,
             read_further: std::collections::HashSet::new(),
             still: false,
+            styled: false,
             unread: HashMap::new(),
             today: None,
             theme_good: Rgb::from_value(get(t, "good")),
@@ -2288,6 +2291,9 @@ pub struct Axis {
     /// A small multiple's category axis whose labels, when they turn, stand upright (−90°) in
     /// every panel, as Desktop draws column panels under Fluent 2.
     pub upright: bool,
+    /// Names that follow one another (months, days, years) are left out, one in two or in three kept, before
+    /// any is turned: what a phone asks (`fewer_labels`).
+    pub fewer: bool,
 }
 
 /// A date bound of a continuous category axis as an OLE serial.
@@ -2338,6 +2344,7 @@ fn axis_of(a: &Value) -> Axis {
         shared: None,
         bare: false,
         upright: false,
+        fewer: get(a, "fewer_labels") == &Value::Bool(true),
     }
 }
 
@@ -2409,6 +2416,10 @@ pub struct Fmt {
     pub bg_img: Option<ImgRef>,
     pub bg_fit: &'static str,
     pub border: (bool, Rgb, f32),
+    /// The border's width, and the container's shadow, drawn in a report that has a visual
+    /// identity ([`crate::identity`]): its offset across and down, its blur, colour and opacity.
+    pub border_width: f32,
+    pub shadow: Option<(f32, f32, f32, Rgb, f32)>,
     pub labels: Option<bool>,
     pub legend_show: Option<bool>,
     pub legend_pos: String,
@@ -2613,6 +2624,24 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
             Rgb::from_value(get(bo, "color")).unwrap_or(ctx.grid),
             clampf(nk(bo, "radius", 0.0) as f32, 0.0, 400.0),
         ),
+        border_width: clampf(nk(bo, "width", 1.0) as f32, 0.0, 20.0),
+        shadow: Some(get(f, "shadow"))
+            .filter(|s| ctx.styled && get(s, "show") == &Value::Bool(true))
+            .map(|s| {
+                let (far, turn) = (nk(s, "distance", 0.0), nk(s, "angle", 45.0).to_radians());
+                let far = if far.is_finite() {
+                    far.clamp(0.0, 60.0)
+                } else {
+                    0.0
+                };
+                (
+                    (far * turn.cos()) as f32,
+                    (far * turn.sin()) as f32,
+                    clampf(nk(s, "blur", 0.0) as f32, 0.0, 60.0),
+                    Rgb::from_value(get(s, "color")).unwrap_or(Rgb(0, 0, 0)),
+                    1.0 - clampf(nk(s, "transparency", 0.0) as f32, 0.0, 100.0) / 100.0,
+                )
+            }),
         labels: match dl {
             Value::Bool(x) => Some(*x),
             Value::Object(o) => o.get("show").and_then(Value::as_bool),
