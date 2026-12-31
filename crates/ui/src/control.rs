@@ -811,17 +811,20 @@ fn data_pending(snap: &Value) -> bool {
         return true;
     }
     let pages = snap.pointer("/report/pages").and_then(Value::as_array);
-    pages.into_iter().flatten().any(|p| {
-        let visuals = p.get("visuals").and_then(Value::as_array);
-        visuals.into_iter().flatten().any(|v| {
-            let bound = v
-                .get("fields")
-                .and_then(Value::as_array)
-                .is_some_and(|f| !f.is_empty());
-            (bound && v.get("data").is_none_or(Value::is_null))
-                || v.get("bound_pending").is_some()
-                || crate::last_state::kept(v)
-        })
+    pages.into_iter().flatten().any(page_waits)
+}
+
+/// The same, of a page of a snapshot.
+pub(crate) fn page_waits(page: &Value) -> bool {
+    let visuals = page.get("visuals").and_then(Value::as_array);
+    visuals.into_iter().flatten().any(|v| {
+        let bound = v
+            .get("fields")
+            .and_then(Value::as_array)
+            .is_some_and(|f| !f.is_empty());
+        (bound && v.get("data").is_none_or(Value::is_null))
+            || v.get("bound_pending").is_some()
+            || crate::last_state::kept(v)
     })
 }
 
@@ -838,7 +841,7 @@ fn page_shown(app: &App, name: &str) -> bool {
 
 // --- ui.set ---------------------------------------------------------------------------------
 
-const SET_KEYS: [&str; 10] = [
+const SET_KEYS: [&str; 11] = [
     "doc",
     "theme",
     "logo",
@@ -849,6 +852,7 @@ const SET_KEYS: [&str; 10] = [
     "model",
     "ribbonTab",
     "buildTab",
+    "play",
 ];
 
 /// `ui.set`: applies each key as its click does, in a fixed order. Returns the page asked for
@@ -952,7 +956,7 @@ pub(crate) fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, S
             // the selection belongs to the page shown: the rest waits for the new one
             let rest: Map<String, Value> = o
                 .iter()
-                .filter(|(k, _)| ["visual", "model", "ribbonTab", "buildTab"].contains(&k.as_str()))
+                .filter(|(k, _)| ["visual", "model", "ribbonTab", "buildTab", "play"].contains(&k.as_str()))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             return Ok(Some((name, Value::Object(rest))));
@@ -1041,6 +1045,9 @@ pub(crate) fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, S
                 );
             }
         }
+    }
+    if let Some(p) = o.get("play") {
+        crate::play::set(app, p)?;
     }
     Ok(wait_page.map(|p| (p, json!({}))))
 }
@@ -1303,6 +1310,7 @@ pub fn inspect(app: &App, ctx: &egui::Context) -> Value {
         })),
         "confirm": app.confirm.is_some(),
         "popup": app.popup.is_some(),
+        "play": crate::play::inspect(app),
         "access": app.access,
         "error": app.error,
         "status": app.status,

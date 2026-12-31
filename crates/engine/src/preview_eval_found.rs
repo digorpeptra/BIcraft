@@ -443,6 +443,10 @@ fn result(agg: Agg, d: &ColData, nums: Option<&[Option<f64>]>, acc: &Acc, g: usi
         }
     }
     match acc {
+        // (with the values that no row has, which add nothing: `variance_of`)
+        Acc::Hist(h, _) if agg.is_deviation() && nums.is_some() => {
+            spread(agg, d, nums, (0u32..).zip(h.group(g).iter().copied()))
+        }
         Acc::Hist(h, _) => spread(agg, d, nums, held_codes(h.group(g))),
         Acc::Counts(k, _) => spread(agg, d, nums, k.group(g)),
         Acc::Numbers(x, _) => x.result(agg, g),

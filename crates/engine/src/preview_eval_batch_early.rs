@@ -32,6 +32,9 @@ impl Run<'_, '_, '_> {
         if depth > DEPTH {
             return Ok(());
         }
+        if let Some(l) = &mut self.finer {
+            l.fixed.insert(std::ptr::from_ref(x).addr());
+        }
         let d = depth.saturating_add(1);
         match x {
             X::Const(_) | X::Raised(_) | X::Row(..) | X::Related(..) | X::Slot(_) | X::Agg(..) => Ok(()),

@@ -116,15 +116,20 @@ pub fn placed() {
 /// How long whoever does work for the command elsewhere is waited for, once told that it ends.
 pub const TELL_FOR: Duration = Duration::from_secs(1);
 
-/// `tell`, run now when the work of this thread is to end, within [`TELL_FOR`]: for whoever goes on with it
+/// `tell`, run now within [`TELL_FOR`], whatever ends the work of this thread: for whoever goes on with it
 /// elsewhere (a query on its server).
-pub fn tell_stopped(tell: impl FnOnce()) {
+pub fn tell(tell: impl FnOnce()) {
+    let _ends = enter(Ends {
+        until: Instant::now().checked_add(TELL_FOR),
+        ..finishing()
+    });
+    tell();
+}
+
+/// [`tell`] when the work of this thread is to end.
+pub fn tell_stopped(told: impl FnOnce()) {
     if passed() {
-        let _ends = enter(Ends {
-            until: Instant::now().checked_add(TELL_FOR),
-            ..finishing()
-        });
-        tell();
+        tell(told);
     }
 }
 
@@ -151,6 +156,14 @@ pub fn is_placed() -> bool {
 /// When the work of this thread is to end.
 pub fn until() -> Option<Instant> {
     ENDS.with(|e| e.borrow().until)
+}
+
+/// Whether anything may end the work of this thread before it is done.
+pub fn may_end() -> bool {
+    ENDS.with(|e| {
+        let e = e.borrow();
+        e.until.is_some() || e.flags.is_some()
+    })
 }
 
 /// Whether that time has come, or the work was cancelled.

@@ -15,7 +15,9 @@ use super::rows::{Origin, Rowed, made_of};
 use super::*;
 
 /// Groups of values gone through for several lists, whatever the rows.
-const FEW_GROUPS: Seam = Seam::new("batch::lists::FEW_GROUPS", 1 << 16);
+const FEW_GROUPS: Seam = crate::preview::seam("batch::lists::FEW_GROUPS", 1 << 16, 8);
+/// Sets of lists of several columns whose rows a scan for each reads sooner than a join of the rows with the cells.
+const FEW_SETS: Seam = Seam::new("batch::lists::FEW_SETS", 64);
 
 /// Most lists each given to the store as a filter of its own.
 const APART: Seam = Seam::new("batch::lists::APART", 512);
@@ -78,7 +80,7 @@ fn listed_once(col: ColId, order: &Arc<Vec<u32>>, places: impl Iterator<Item = V
     Listed::new(col, Arc::clone(order), one_after_another(places.map(runs)))
 }
 
-fn one_after_another(each: impl Iterator<Item = Vec<(u32, u32)>>) -> Runs {
+pub(super) fn one_after_another(each: impl Iterator<Item = Vec<(u32, u32)>>) -> Runs {
     let (mut first, mut runs) = (vec![0], Vec::new());
     for r in each {
         runs.extend(r);
@@ -338,7 +340,6 @@ impl Run<'_, '_, '_> {
             // the value there was, where the list has it
             let to = self.map(f, &b.at)?;
             let was = self.moved(&b.codes, &to)?;
-            let (_, places) = self.ordered(new.col)?;
             let had = b.none.clone();
             let same = match &b.cols {
                 None => new.cols.len() == 1 && new.cols.contains(&new.col),
@@ -350,7 +351,7 @@ impl Run<'_, '_, '_> {
             };
             let from = Origin::met(b.from.clone(), new.from);
             let (of, kept) = (Arc::clone(&new.of), new.lists.as_ref());
-            let held = |i: usize| kept.holds(of.get(i).copied(), was.get(i).copied(), &places);
+            let held = |i: usize| kept.holds(of.get(i).copied(), was.get(i).copied());
             let none = pool::table(f.n, |i| {
                 !held(i) || had.as_ref().is_some_and(|b| b.get(place(&to, i)) == Some(&true))
             });
@@ -782,7 +783,8 @@ impl Run<'_, '_, '_> {
         let home = self.eng.col_table(c)?;
         let (cells, told) = self.cells_listed(home, lists, f)?;
         let m = cells.first.len();
-        // several lists: every group of values of all of them, or the rows, whichever are fewer
+        // several lists: every group of values of all of them, or a scan for each of few sets of lists, or the rows
+        let mut each = false;
         if lists.len() > 1 {
             let groups = cells.first.iter().fold(0usize, |s, r| {
                 let one = lists.iter().map(|(l, of)| {
@@ -791,14 +793,23 @@ impl Run<'_, '_, '_> {
                 });
                 s.saturating_add(one.fold(1usize, usize::saturating_mul))
             });
-            if groups > FEW_GROUPS.get().max(self.eng.rows(home)?) {
+            each = groups > FEW_GROUPS.get().max(self.eng.rows(home)?);
+            let sets: Vec<_> = (lists.iter()).map(|(l, of)| (Arc::clone(of), l.len())).collect();
+            if each && self.combined(f.n, &sets)?.first.len() > FEW_SETS.get() {
                 let first = Some(Arc::new(cells.first));
                 let small = Frame::new(m, Some((Rc::clone(f), first)), Rc::clone(&f.ctx));
                 let made = self.aggregate_in_parts(agg, c, &small)?;
                 return Ok(made.at(&cells.of));
             }
         }
-        let together = match self.eng.listed_agg(agg, c, &ctx.base, &told) {
+        if each {
+            filters::took(filters::Taken::Sets);
+        }
+        let together = match each {
+            true => Ok(None),
+            false => self.eng.listed_agg(agg, c, &ctx.base, &told),
+        };
+        let together = match together {
             Ok(v) => v,
             // (which cell's it is, each asked by itself tells)
             Err(e) => {

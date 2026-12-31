@@ -4,7 +4,7 @@
 //! its line, labels on all, the last, or the lowest and highest points, line colours and widths
 //! by series or by rule, a dashed stretch from a forecast date on, and series named at the end
 //! of their line instead of in a legend, one series in colour among grey ones and notes on the curve
-//! ([`super::story`]). The Rust twin of
+//! ([`super::story`]), and what happened over it ([`super::events`]). The Rust twin of
 //! `crates/engine/src/chart_pack/linearea.ts`; its date ticks take the steps of
 //! [`crate::timeaxis`] (`steps_of`), labelled with estimated widths as the TypeScript does.
 
@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
+use super::events::{self, Events, Place};
 use super::story::{self, Note};
 use super::{
     MS_PER_DAY, Out, PAD, axis_ink, cell_label, cell_num, cell_text, circle, compact, dashes, est, fit,
@@ -356,7 +357,7 @@ const ENDS: f64 = 150.0;
 /// The width a category's name is given at least, in its text size: some 14 letters.
 const LONG_NAME: f64 = 7.7;
 
-/// Lays out `{rows: [[axis, series, value, value2]], formats, options, today?}` in a `w`×`h`
+/// Lays out `{rows: [[axis, series, value, value2, note, events]], formats, options, today?}` in a `w`×`h`
 /// visual.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let o = options_of(input);
@@ -408,8 +409,17 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let mut pts: Vec<Vec<Lp>> = Vec::new();
     let mut key_ix: Vec<HashMap<u64, usize>> = Vec::new();
     let lit = highlighted(input);
+    let mut events = Events::default();
     for (i, r) in rows.iter().enumerate() {
         let c = r.first();
+        let here = match kind {
+            Kind::Time => c.and_then(Value::as_str).and_then(parse_iso).map(Place::Key),
+            Kind::Number => cell_num(c).map(Place::Key),
+            Kind::Category => Some(Place::Category(cell_text(c))),
+        };
+        if here.is_some_and(|place| events.read(r, place)) {
+            continue;
+        }
         let key = match kind {
             Kind::Time => match c.and_then(Value::as_str).and_then(parse_iso) {
                 Some(ms) => ms + 0.0,
@@ -577,6 +587,27 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         out.cuts.nothing(false);
         return out;
     }
+    // the events, on the values the lines have
+    let axis_fmt: String = input
+        .get("formats")
+        .and_then(|l| l.get(0))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect();
+    let mut places: Vec<f64> = pts.iter().flatten().map(|q| q.key).collect();
+    places.sort_by(f64::total_cmp);
+    places.dedup();
+    let (unread, strays) = events.settle(
+        &places,
+        (kind == Kind::Category).then_some(&cat_ix),
+        kind == Kind::Time,
+        &axis_fmt,
+        lang,
+    );
+    out.cuts.add("Events not drawn: {0}", unread);
+    out.cuts.add("Events outside the data: {0}", strays);
     let area = opt_bool(o, "area", false);
     let area_opacity = opt_num(o, "areaOpacity", 0.0, 100.0, 25.0) / 100.0;
     let area_fill = opt_color(o, "areaFill", "");
@@ -588,22 +619,22 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         input,
         "labels",
         opt_num(o, "fontSize", 8.0, 20.0, k.value),
-        k.label,
+        &k.label,
     );
     let font_size = tl.set.size;
     let show_labels = label_mode != "none" && tl.shown(true);
     // the names at the lines' ends leave most of a narrow visual to the lines: the legend names them there
     let end_labels = opt_bool(o, "endLabels", true) && w >= ENDS;
-    let tg = text_in(input, "legend", k.name, k.label);
+    let tg = text_in(input, "legend", k.name, &k.label);
     let show_legend = tg.shown(opt_bool(o, "showLegend", true));
     let place = legend_place(input, "Top", w, h);
     let legend_top = place != "Bottom";
     let lg_title = legend_title(input, 1);
-    let tx = text_in(input, "x", k.tick, k.text);
-    let ty = text_in(input, "y", k.tick, k.text);
+    let tx = text_in(input, "x", k.tick, &k.text);
+    let ty = text_in(input, "y", k.tick, &k.text);
     // the axis titles, drawn when their card's Title switch is on: the fields' names
-    let txt = text_in(input, "xTitle", k.tick, k.text);
-    let tyt = text_in(input, "yTitle", k.tick, k.text);
+    let txt = text_in(input, "xTitle", k.tick, &k.text);
+    let tyt = text_in(input, "yTitle", k.tick, &k.text);
     let titled = |t: &TextOpts, f: &[usize]| {
         if t.shown(false) && room::titled(h) {
             names_of(input, f)
@@ -782,7 +813,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             top + k.name / 2.0 + 1.0,
             said,
             k.name,
-            k.label,
+            &k.label,
             "start",
             0.0,
             600,
@@ -829,6 +860,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         } else {
             0.0
         };
+    }
+    let mid = top + events::STRIP / 2.0;
+    // (in a low visual the marks stand over the plot's own top)
+    if events.any() && room::titled(h) {
+        top += events::STRIP;
     }
     top += if show_labels && !(label_mode == "last" && tails.iter().all(Option::is_some)) {
         font_size + 6.0
@@ -910,6 +946,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             _ => x0 + (key * (x1 - x0)) / (n - 1) as f64,
         }
     };
+    out.chart = Some([x0, y0, x1 - x0, y1 - y0]);
     let p = &mut out.prims;
     // grid, y ticks, x ticks
     plot_back(p, o, x0, y0, x1 - x0, y1 - y0);
@@ -920,23 +957,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         grid_line(p, o, &k, x0, yy, x1, yy);
         if show_y && i % every_y == 0 {
             p.push(dressed(
-                text(x0 - 4.0, yy, l.clone(), ty.set.size, k.text, "end"),
+                text(x0 - 4.0, yy, l.clone(), ty.set.size, &k.text, "end"),
                 &ty,
             ));
         }
     }
     let xt: Vec<(f64, String)> = match (kind, &xd) {
-        (Kind::Time, _) => {
-            let fmt: String = input
-                .get("formats")
-                .and_then(|l| l.get(0))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .chars()
-                .take(200)
-                .collect();
-            time_ticks(lo, hi, gap, x0, x1, tx.set.size, &fmt, lang)
-        }
+        (Kind::Time, _) => time_ticks(lo, hi, gap, x0, x1, tx.set.size, &axis_fmt, lang),
         (_, Some(d)) => d
             .ticks
             .iter()
@@ -993,7 +1020,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 y1 + 10.0 + (tx.set.size - k.tick) / 2.0,
                 s,
                 tx.set.size,
-                k.text,
+                &k.text,
                 "middle",
             ),
             &tx,
@@ -1068,6 +1095,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
         }
     }
+    // what happened, behind the lines
+    let mut hits: Vec<(i64, usize, Value)> = Vec::new();
+    events.draw(
+        p,
+        &mut hits,
+        &mut clear,
+        pts.len(),
+        (&k, input, lang),
+        &sx,
+        [x0, y0, x1, y1],
+        mid,
+    );
     // shading beyond the threshold and between the two measures
     for t in &thresholds {
         for (si, l) in pts.iter().enumerate() {
@@ -1124,7 +1163,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                         shape.push((last.0, base));
                         shape.push((first.0, base));
                     }
-                    let m = poly(&shape, &fill, area_opacity);
+                    let m = poly(&shape, &fill, area_opacity).marked(crate::identity::Mark::Area);
                     p.push(if lit { dim(m) } else { m }.inked(Ink::Veil(if pts.len() > 1 {
                         si % 4 + 1
                     } else {
@@ -1317,7 +1356,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             compact(t.v, None, lang)
         };
         if k.earlier {
-            p.push(text(x1 - 2.0, (ty - 8.0).max(y0 + 4.0), s, k.tick, k.text, "end"));
+            p.push(text(
+                x1 - 2.0,
+                (ty - 8.0).max(y0 + 4.0),
+                s,
+                k.tick,
+                &k.text,
+                "end",
+            ));
             continue;
         }
         // at the right over its line, else where no line crosses it
@@ -1334,15 +1380,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         // (on a plate: the shading may be under it)
         p.push(plate(&k, b));
         clear.mark(b);
-        p.push(text(x, y, s, k.tick, k.text, "end"));
+        p.push(text(x, y, s, k.tick, &k.text, "end"));
     }
     if let Some(cx) = cutoff {
-        let ink = opt_color(o, "forecastColor", k.axis);
+        let ink = opt_color(o, "forecastColor", &k.axis);
         dashes(p, &[(cx, y0), (cx, y1)], &ink, 1.0, 4.0, 3.0);
         if k.earlier {
             let s = fit(visual_words::word(lang, "Forecast"), k.tick, x1 - cx - 6.0);
             if !s.is_empty() {
-                p.push(text(cx + 4.0, y0 + 6.0, s, k.tick, k.text, "start"));
+                p.push(text(cx + 4.0, y0 + 6.0, s, k.tick, &k.text, "start"));
             }
         }
         // whole at the right of its line, else at the left, where no line crosses it when it can
@@ -1382,13 +1428,19 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             } else {
                 (cx - 4.0, "end")
             };
-            p.push(text(x, y, s.to_string(), k.tick, k.text, anchor));
+            p.push(text(x, y, s.to_string(), k.tick, &k.text, anchor));
         }
     }
     // the points' targets: markers (or invisible ones), else each line
     let hit_points = count <= MAX_HIT_POINTS;
+    // a curve alone shows the point its identity makes stand out
+    let spot = match pts.as_slice() {
+        [l] if !markers && hit_points => {
+            crate::identity::spot(&k, &l.iter().map(|q| q.v).collect::<Vec<_>>())
+        }
+        _ => None,
+    };
     out.plot = hit_points.then_some((x0, y0, x1 - x0, y1 - y0));
-    let mut hits: Vec<(i64, usize, Value)> = Vec::new();
     for (si, l) in pts.iter().enumerate() {
         if !hit_points {
             if let (Some(Some(fp)), Some(q)) = (first_prim.get(si), l.first()) {
@@ -1404,6 +1456,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             let c = color_of(si);
             let m = if markers {
                 k.dot(x, y, (width + 1.0).max(3.0), &c, 1.0)
+            } else if spot == Some(i) {
+                k.dot(x, y, (width + 2.0).max(5.0), &c, 1.0)
             } else {
                 circle(x, y, 4.0, &c, 0.0)
             };
@@ -1426,7 +1480,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     if show_labels {
         let mut boxes: Vec<[f64; 4]> = Vec::new();
         // from a point to its label
-        let gap = k.since(if markers { 12.0 } else { 9.0 }, 7.0);
+        let gap = k.since(
+            match (markers, spot) {
+                (true, _) => 12.0,
+                (_, Some(_)) => 15.0,
+                _ => 9.0,
+            },
+            7.0,
+        );
         // the lines' ends: no label lies over another line's
         let dots: Vec<(usize, [f64; 4])> = pts
             .iter()
@@ -1556,7 +1617,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         } else {
             tg.set.size
         } + 3.0;
-        let floor = if captioned { y0 } else { tg.set.size / 2.0 + 1.0 };
+        let floor = if captioned || events.any() {
+            y0
+        } else {
+            tg.set.size / 2.0 + 1.0
+        };
         let places = (((y1 - floor) / gap_y).floor().max(0.0) as usize) + 1;
         if ends2.len() > places && !k.earlier {
             // the series in colour first, then the largest last values
@@ -1617,7 +1682,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 (true, false) => (k.text.to_string(), 400),
             };
             let x = x1 + 15.0;
-            let wide = est(&s, tg.set.size);
+            let wide = est(&s, tg.set.size) * crate::identity::wider(&k, "names");
             if !s.is_empty() {
                 p.push(dressed(
                     text_w(x, yy, s, tg.set.size, &ink, "start", 0.0, weight),
@@ -1725,7 +1790,21 @@ pub(super) fn stops(
     let axis = role_col(ds, "axis");
     let named = role_col(ds, "series").is_some();
     let mut at: Vec<(f32, usize)> = Vec::new();
+    // (a mark of events is over the plot, not a point of a line)
+    let events: HashSet<u64> = out
+        .hits
+        .iter()
+        .filter(|h| h.get("events").is_some())
+        .filter_map(|h| h.get("prim").and_then(Value::as_u64))
+        .collect();
     for (t, target) in targets.iter().enumerate() {
+        if target
+            .prims
+            .first()
+            .is_some_and(|p| events.contains(&(*p as u64)))
+        {
+            continue;
+        }
         let point = target.prims.first().and_then(|p| out.prims.get(*p));
         if let Some((x, _, _)) = point.and_then(mark_at) {
             at.push((x, t));

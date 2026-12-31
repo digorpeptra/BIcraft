@@ -7,6 +7,8 @@
 // compare. Nothing here touches the browser, so the tests run it under Node.
 "use strict";
 
+import { Identity, based, endOf, identityOf, marked, parted, setting } from "./marks";
+
 export type Prim = { [key: string]: any };
 
 /**
@@ -75,6 +77,16 @@ export interface Look {
     align: number | null;
     /** The name of the series in colour among the grey ones under Bold ("": the first). */
     focus: string;
+    /** Where its parts are asked to stand (./zones), none by default; what its layout is run for (`Pass`), and the room its ground and title leave it (x, y, w, h). */
+    zones?: Identity | null;
+    pass?: string;
+    area?: number[] | null;
+    /** The visual identity it is drawn in (docs/formats/visual-identity.md), none by default. */
+    id?: Identity;
+    /** What the report sets, for the format pane. */
+    objects?: any;
+    /** The first colour of the palette, whose marks take the identity's own ink and paper. */
+    lead?: string;
 }
 
 export function r2(v: number): number {
@@ -128,7 +140,7 @@ export function makeLook(preset: any, palette: any, rounded: any, gradient: any,
     const bg = darkBackground(theme);
     const night = bg !== "";
     const base = night ? bg : WHITE;
-    return {
+    const look: Look = {
         preset: p,
         rounded: flag(rounded, !minimal),
         gradient: flag(gradient, false),
@@ -156,6 +168,85 @@ export function makeLook(preset: any, palette: any, rounded: any, gradient: any,
         value: minimal ? 10 : p === "bold" ? 15 : 11,
         align: null,
         focus: typeof focus === "string" ? Array.from(focus.trim()).slice(0, 200).join("") : "",
+    };
+    const all = identityOf(theme && typeof theme === "object" ? theme.identity : null);
+    const id = parted(all, false);
+    look.zones = parted(all, true);
+    look.pass = theme && typeof theme.pass === "string" ? theme.pass : "";
+    look.area = theme && Array.isArray(theme.area) ? theme.area : null;
+    if (theme && theme.objects) {
+        look.objects = theme.objects;
+    }
+    return id ? wear(look, id) : look;
+}
+
+/** The contrast a text keeps on its ground. */
+const READ = 4.5;
+
+/** Ink `c` where it reads on the ground from `a` to `b`, else black or white. */
+export function reads(k: Look, c: string, a: string, b: string): string {
+    return Math.min(contrast(c, a), contrast(c, b)) >= READ ? c : onColor(k, a, b);
+}
+
+/** `c` on `ground`, nearer to the ink `label` while it is lost there. */
+function standing(c: string, label: string, ground: string): string {
+    for (let t = 0; t < 5; t++) {
+        const m = mix(c, label, t * 0.2);
+        if (contrast(m, ground) >= 3) {
+            return m;
+        }
+    }
+    return label;
+}
+
+/** A visual's own colour `c` (a rise, a fall) as it stands on the identity's ground. */
+export function seen(k: Look, c: string): string {
+    return k.id && setting(k.id, "ground", "color") ? standing(c, k.label, k.back) : c;
+}
+
+/** Look `k` in the identity `id`: its colours, its sizes and the inks that read on its ground. */
+export function wear(k: Look, id: Identity): Look {
+    const o = Object.assign({}, k, { id });
+    const get = (s: string, key: string, def: any) => setting(id, s, key, def);
+    const ground: string = get("ground", "color", "");
+    const to: string = ground === "" ? "" : get("ground", "to", ground);
+    if (ground !== "") {
+        o.back = ground;
+        o.night = contrast("#FFFFFF", ground) >= contrast("#000000", ground);
+        const ink = o.night ? "#F0EFEC" : minimal(k) ? "#333333" : "#1F1E1C";
+        o.label = reads(k, get("values", "color", ink), ground, to);
+        o.text = reads(k, get("names", "color", mix(o.label, ground, 0.2)), ground, to);
+        o.surface = k.card ? mix(ground, o.label, 0.05) : ground;
+        o.grid = mix(ground, o.label, 0.16);
+        o.axis = mix(ground, o.label, 0.45);
+        o.empty = mix(ground, o.label, 0.08);
+        o.shades = [0.34, 0.26, 0.19, 0.13, 0.07].map((t) => mix(ground, o.label, t));
+        o.palette = k.palette.map((c) => standing(c, o.label, ground));
+    } else {
+        o.label = reads(k, get("values", "color", k.label), k.surface, k.surface);
+        o.text = reads(k, get("names", "color", k.text), k.surface, k.surface);
+        o.palette = k.palette.slice();
+    }
+    o.grid = get("ground", "gridColor", o.grid);
+    o.axis = get("ground", "axisColor", o.axis);
+    for (let i = 0; i < 4 && i < o.palette.length; i++) {
+        o.palette[i] = get("fills", "color" + (i + 1), o.palette[i]);
+    }
+    o.lead = o.palette[0];
+    o.value = get("values", "size", k.value);
+    o.name = get("names", "size", k.name);
+    o.tick = id.names && id.names.size !== undefined ? Math.max(o.name - 1, 6) : k.tick;
+    const end = endOf(id);
+    o.rounded = end ? end.kind !== "straight" : k.rounded;
+    return o;
+}
+
+/** Whether, how wide and in which style (`solid`, `dashed`, `dotted`) the identity draws the gridlines a visual does not set. */
+export function gridOf(k: Look): { show: boolean; width: number; style: string } {
+    return {
+        show: setting(k.id, "ground", "grid", "shown") !== "none",
+        width: setting(k.id, "ground", "gridWidth", 1),
+        style: setting(k.id, "ground", "gridStyle", "solid"),
     };
 }
 
@@ -350,7 +441,7 @@ function rectP(x: number, y: number, w: number, h: number, fill: string, opacity
  */
 export function bar(k: Look, x: number, y: number, w: number, h: number, fill: string, sq: string): Prim {
     const r = Math.min(radius(k), w / 2, h / 2);
-    return deco(rectP(x, y, w, h, fill, 1), r >= 0.5 ? r : 0, sq, gradTop(k, fill), "", 0, bold(k) && k.shadow ? 3 : 0);
+    return based(deco(rectP(x, y, w, h, fill, 1), r >= 0.5 ? r : 0, sq, gradTop(k, fill), "", 0, bold(k) && k.shadow ? 3 : 0), sq);
 }
 
 /** A band behind a bar (a bullet's): square, no gradient. */
@@ -362,16 +453,16 @@ export function band(x: number, y: number, w: number, h: number, fill: string): 
 export function block(k: Look, x: number, y: number, w: number, h: number, fill: string): Prim {
     const p = bar(k, x, y, w, h, fill, "");
     delete p.rx;
-    return p;
+    return marked(p, "block");
 }
 
 /** A box (a box plot's quartiles): translucent; Modern and Bold round it, shade it and draw its edge in its colour (Minimal draws the edge as a separate path). */
 export function boxed(k: Look, x: number, y: number, w: number, h: number, fill: string): Prim {
     if (boxPlain(k)) {
-        return rectP(x, y, w, h, fill, 0.3);
+        return marked(rectP(x, y, w, h, fill, 0.3), "area");
     }
     const r = Math.min(radius(k), 2, w / 2, h / 2);
-    return deco(rectP(x, y, w, h, fill, 0.22), r >= 0.5 ? r : 0, "", gradTop(k, fill), fill, bold(k) ? 3 : 1.5, 0);
+    return marked(deco(rectP(x, y, w, h, fill, 0.22), r >= 0.5 ? r : 0, "", gradTop(k, fill), fill, bold(k) ? 3 : 1.5, 0), "area");
 }
 
 /** Whether a box is drawn plain, its edge a separate path. */
@@ -388,7 +479,7 @@ export function tile(k: Look, x: number, y: number, w: number, h: number, fill: 
 /** A card (an organization chart's node): rounded, its hairline edge, a gentle shadow. */
 export function card(k: Look, x: number, y: number, w: number, h: number, fill: string, edge: string): Prim {
     const r = k.rounded ? Math.min(6, w / 2, h / 2) : 0;
-    return deco(rectP(x, y, w, h, fill, 1), r >= 0.5 ? r : 0, "", "", edge, 1, k.shadow ? (bold(k) ? 8 : 6) : 0);
+    return marked(deco(rectP(x, y, w, h, fill, 1), r >= 0.5 ? r : 0, "", "", edge, 1, k.shadow ? (bold(k) ? 8 : 6) : 0), "plate");
 }
 
 /** An accent strip down a card's left edge, its left corners rounded as the card's. */
@@ -403,18 +494,18 @@ function circleP(cx: number, cy: number, r: number, fill: string, opacity: numbe
 
 /** A dot: Modern and Bold ring it with the surface so it reads where it crosses other marks. */
 export function dot(k: Look, cx: number, cy: number, r: number, fill: string, opacity: number): Prim {
-    return deco(circleP(cx, cy, r, fill, opacity), 0, "", "", minimal(k) ? "" : k.surface, 1.5, 0);
+    return marked(deco(circleP(cx, cy, r, fill, opacity), 0, "", "", minimal(k) ? "" : k.surface, 1.5, 0), "dot");
 }
 
 /** A large translucent disc (a Venn set): a gradient, its edge in its colour, a gentle shadow. */
 export function blob(k: Look, cx: number, cy: number, r: number, fill: string, opacity: number): Prim {
     const m = minimal(k);
-    return deco(circleP(cx, cy, r, fill, m ? opacity : opacity * 0.8), 0, "", gradTop(k, fill), m ? "" : fill, bold(k) ? 3 : 1.5, k.shadow ? (bold(k) ? 5 : 4) : 0);
+    return marked(deco(circleP(cx, cy, r, fill, m ? opacity : opacity * 0.8), 0, "", gradTop(k, fill), m ? "" : fill, bold(k) ? 3 : 1.5, k.shadow ? (bold(k) ? 5 : 4) : 0), "area");
 }
 
 /** A legend swatch. */
 export function swatch(k: Look, x: number, y: number, s: number, fill: string): Prim {
-    return deco(rectP(x, y, s, s, fill, 1), k.rounded ? 2 : 0, "", "", "", 0, 0);
+    return marked(deco(rectP(x, y, s, s, fill, 1), k.rounded ? 2 : 0, "", "", "", 0, 0), "swatch");
 }
 
 /** A text primitive, its weight written when not regular. */
@@ -506,6 +597,6 @@ export function valueLabel(out: Prim[], k: Look, x: number, y: number, s: string
         out.push(pill);
         ink = onColor(k, k.label, k.label);
     }
-    out.push(textW(tx, ty, s, size, ink, anchor, 0, valueWeight(k)));
+    out.push(marked(textW(tx, ty, s, size, ink, anchor, 0, valueWeight(k)), "value"));
     return out.length - 1;
 }

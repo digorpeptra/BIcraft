@@ -90,6 +90,8 @@ pub(crate) const VISUALS: &[BuiltinVisual] = &[
     pack(&crate::chart_pack::VISUALS[9]),
     pack(&crate::chart_pack::VISUALS[10]),
     pack(&crate::chart_pack::VISUALS[11]),
+    pack(&crate::chart_pack::VISUALS[12]),
+    pack(&crate::chart_pack::VISUALS[13]),
 ];
 
 /// The registry entry of a chart visual of the first pack's part A.
@@ -283,6 +285,21 @@ pub(crate) fn draws_earlier(r: &Report, b: &BuiltinVisual) -> bool {
         .is_some_and(|o| o == Ordering::Less)
 }
 
+/// The first version of the visuals that draws a visual identity (docs/formats/visual-identity.md).
+const IDENTITY: &str = "2.1.0.0";
+/// The same for the Line / Area+, whose 2.1.0.0 is its events.
+const IDENTITY_LINES: &str = "2.2.0.0";
+
+/// Whether the version of `b` the report holds draws an identity: Power BI draws the visual with that
+/// package, so BIcraft's renderer shows none that the package would not.
+pub(crate) fn draws_identity(r: &Report, b: &BuiltinVisual) -> bool {
+    let lines = crate::chart_pack::linearea::DEF.guid;
+    let first = if b.guid == lines { IDENTITY_LINES } else { IDENTITY };
+    embedded_version(r, b)
+        .and_then(|v| compare(&v, first))
+        .is_none_or(|o| o != Ordering::Less)
+}
+
 /// `a.b.c.d` versions compared part by part; `None` when one does not read.
 fn compare(a: &str, b: &str) -> Option<Ordering> {
     let parts = |v: &str| {
@@ -411,6 +428,8 @@ pub(crate) const EXPORT_NAMES: &[&str] = &[
     "bicraftCard",
     "bicraftListSlicer",
     "bicraftMatrix",
+    "bicraftMap",
+    "bicraftRing",
 ];
 
 /// Most names `visual.export_bicraft_visual` takes in one list.
@@ -563,7 +582,9 @@ mod tests {
             assert_eq!(b.role_names(), names, "{}", d.name);
             assert!((b.icon)(b.guid).is_ok());
         }
-        assert_eq!(VISUALS.len(), 17);
+        // (and the Spec visual)
+        let made = crate::chart_pack::VISUALS.len() + crate::bvis::DEFS.len();
+        assert_eq!(VISUALS.len(), made + 1);
     }
 
     /// Every visual has its own icon (ROADMAP M12.4): a 20×20 PNG drawn from its drawing in

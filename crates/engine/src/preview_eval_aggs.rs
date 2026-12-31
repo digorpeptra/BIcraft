@@ -1863,6 +1863,29 @@ impl Engine<'_, '_> {
         }))
     }
 
+    /// Whether an aggregation of `t`, of `n` rows, has the columns `keys` read: it may answer without the rows. Asked too, as a scan
+    /// does, so that those the report wants are built.
+    pub(in crate::preview::general) fn aggregation_by(
+        &mut self,
+        t: TabId,
+        n: usize,
+        keys: &[(ColId, Arc<Lut>)],
+    ) -> bool {
+        if !self.aggs_on(n) {
+            return false;
+        }
+        let Some(fact) = self.fact_ready(t, n) else {
+            return false;
+        };
+        let facts = self.ctx.st.aggs.as_ref().and_then(|a| a.facts.get(&fact));
+        facts.is_some_and(|f| {
+            f.slots.iter().any(|s| {
+                let has = |c: ColId| s.grain.iter().any(|g| g.col == c);
+                s.failed.is_none() && keys.iter().all(|(_, l)| has(l.reads()))
+            })
+        })
+    }
+
     /// The entry of a grouped scan (`agg` of `c` over the rows `p` selects, grouped by `keys`)
     /// from the smallest aggregation that covers it; `None`: the fact is scanned.
     pub(super) fn agg_entry(

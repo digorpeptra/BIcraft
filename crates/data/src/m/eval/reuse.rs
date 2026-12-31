@@ -475,13 +475,13 @@ fn context(opts: &crate::SourceOptions) -> String {
     // the time budget changes no value
     limits.max_millis = 0;
     format!(
-        "bicraft-steps/2 {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        "bicraft-steps/3 {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         opts.culture,
         opts.file_roots,
         opts.shared,
         opts.connectors,
         opts.privacy,
-        opts.stored_text,
+        (opts.stored_text, opts.wider_text),
         opts.clock_local_offset_minutes,
         opts.local_zone,
         limits,
@@ -733,6 +733,12 @@ impl Interp {
                 *slot = Slot::Kept(kept);
             }
         }
+    }
+
+    /// The bytes the tables of the query's steps may take, kept for the next evaluations; `None`: none is.
+    pub(crate) fn kept_bytes(&self) -> Option<u64> {
+        let r = self.reusing.as_ref()?;
+        u64::try_from(r.reuse.store.budget).ok()
     }
 
     /// Binding `i` of `frame` is being evaluated (in full or for its first rows): noted when it

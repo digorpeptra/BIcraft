@@ -35,7 +35,7 @@ fn city(i: usize) -> Option<&'static City> {
 
 impl Place {
     /// Its country, an index of `regions().nations`.
-    fn nation(self) -> Option<usize> {
+    pub(crate) fn nation(self) -> Option<usize> {
         match self {
             Place::Country(i) => Some(i),
             Place::Region(i) => regions().regions.get(i).map(|r| r.nation),
@@ -133,6 +133,20 @@ impl Meaning {
             "address" | "postalcode" => Meaning::Address,
             "continent" => Meaning::Continent,
             _ => Meaning::Any,
+        }
+    }
+
+    /// The category that gives it.
+    pub(crate) fn category(self) -> &'static str {
+        match self {
+            Meaning::Any => "",
+            Meaning::Country => "Country",
+            Meaning::Region => "StateOrProvince",
+            Meaning::City => "City",
+            Meaning::Latitude => "Latitude",
+            Meaning::Longitude => "Longitude",
+            Meaning::Address => "Address",
+            Meaning::Continent => "Continent",
         }
     }
 }

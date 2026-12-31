@@ -683,12 +683,13 @@ fn the_first_rows_asked_alone_are_counted_before_the_whole_is_made() {
     inject(&s, &d);
     let report = s.report.clone().unwrap();
     let v = report.pages[0].visuals[0].clone();
-    let limits = super::super::PreviewLimits {
-        rows_per_visual: 5,
-        top_rows: true,
-        ..super::super::rls::unlimited(&s)
-    };
     let asked = |first: bool| {
+        // (the whole is every row: an export evaluates its first ones alone, G1114)
+        let limits = super::super::PreviewLimits {
+            rows_per_visual: 5,
+            top_rows: first,
+            ..super::super::rls::unlimited(&s)
+        };
         let model = s.model.as_ref().unwrap();
         let mut st = s.preview.acquire(&s);
         let mut ctx = super::super::Ctx {

@@ -135,7 +135,9 @@ fn a_total_that_could_not_be_computed_is_never_another_figure() {
             false => kept += 1,
         }
     };
-    for v in &all {
+    // (a matrix asks for its cells and its levels in one question, or for each level by itself)
+    for (v, alone) in all.iter().flat_map(|v| [(v, false), (v, true)]) {
+        general::level_values::set_levels_alone(alone);
         let whole = asked(&s, v);
         assert_eq!(whole["status"], "ok", "{whole}");
         let (texts, _) = drawn(&snap, v, &whole);
@@ -159,6 +161,7 @@ fn a_total_that_could_not_be_computed_is_never_another_figure() {
             check(v, &whole, (&texts, format!("look {n}")), &got);
         }
     }
+    general::level_values::set_levels_alone(false);
     assert!(
         wrong.is_empty(),
         "{} invented:\n{}",

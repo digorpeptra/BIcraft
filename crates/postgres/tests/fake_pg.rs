@@ -871,7 +871,12 @@ fn a_cancelled_statement_is_cancelled_on_its_server() {
         let (r, on) = cancelled_after(Duration::from_millis(300), || fetch("SELECT pg_sleep(3600)"));
         assert!(r.unwrap_err().message.contains("cancelled by the client"));
         assert!(on < Duration::from_secs(2), "{on:?}");
-        assert_eq!(srv.seen().cancels, [(vec![0, 0, 0, 1, 0, 0, 0, 2], tls)]);
+        // (asked again: this server says nothing of it)
+        let cancels = srv.seen().cancels;
+        assert!(!cancels.is_empty());
+        for c in cancels {
+            assert_eq!(c, (vec![0, 0, 0, 1, 0, 0, 0, 2], tls));
+        }
     }
 }
 
@@ -980,6 +985,53 @@ fn sources_sharing_a_pool_sign_in_once() {
     assert_eq!(e.kind, ConnectErrorKind::Credentials);
     assert_eq!(srv.seen().logins.len(), 4);
     assert_eq!(pool.idle_count(), 1);
+}
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them; an error is
+/// asked again, and another account asks for itself.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = start(Method::Scram, true);
+    let told = bicraft_data::told::Told::default();
+    let read = |password: &str, told: Option<&bicraft_data::told::Told>, table: &str| {
+        let p = password.to_string();
+        let c = PostgresConnector::new(
+            Arc::new(move |_| {
+                Ok(Credential {
+                    user: USER.into(),
+                    password: Password::new(&p),
+                })
+            }),
+            trusted(),
+        )
+        .with_told(told.cloned());
+        let args = [Arg::Text(srv.server()), Arg::Text("sales".into())];
+        let mut source = c.open("PostgreSQL.Database", &args).unwrap();
+        let q = RemoteQuery {
+            table: vec![table.into()],
+            ..RemoteQuery::default()
+        };
+        source.fetch(&q, 10).map(|r| r.rows.len())
+    };
+    let sent = |f: &dyn Fn()| {
+        let asked = || srv.seen().queries.len() + srv.seen().prepared.len();
+        let before = asked();
+        f();
+        asked() - before
+    };
+    let rows = read(PASSWORD, None, "public.orders").unwrap();
+    let alone = sent(&|| assert_eq!(read(PASSWORD, None, "public.orders").unwrap(), rows));
+    let first = sent(&|| assert_eq!(read(PASSWORD, Some(&told), "public.orders").unwrap(), rows));
+    assert_eq!(first, alone);
+    let next = sent(&|| assert_eq!(read(PASSWORD, Some(&told), "public.orders").unwrap(), rows));
+    assert_eq!(next, 1, "the rows alone");
+    // (the list of the tables is known, the columns are not there)
+    for _ in 0..2 {
+        let failed = sent(&|| assert!(read(PASSWORD, Some(&told), "public.recent").is_err()));
+        assert_eq!(failed, 1);
+    }
+    let e = read("not-the-password", Some(&told), "public.orders").unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials);
 }
 
 /// A pooled connection whose server stopped answering without closing it (its liveness check
@@ -2679,4 +2731,95 @@ fn parts_of_a_real_server_are_the_rows_one_connection_reads() {
     run("ALTER TABLE bicraft_parts.parted ENABLE ROW LEVEL SECURITY");
     assert_eq!(parted(&table("v", "T")).1, 0);
     run("DROP SCHEMA bicraft_parts CASCADE");
+}
+
+/// A statement whose caller leaves is given up at once, and the server is asked to stop it; one that ends by itself is not.
+#[test]
+fn a_statement_given_up_is_stopped_at_the_server() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let left = Arc::new(AtomicBool::new(false));
+    let raised = Arc::clone(&left);
+    let slow = move |q: &str| {
+        // (it runs until its caller leaves, and well after)
+        if q.contains("987") {
+            let began = Instant::now();
+            while !raised.load(Ordering::Relaxed) && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        answer(q)
+    };
+    let srv = fake::start(Script {
+        method: Method::Trust,
+        tls: true,
+        ..Script::new(USER, PASSWORD, Arc::new(slow))
+    })
+    .unwrap();
+    let stops = || srv.seen().cancels.len();
+    let _watch = bicraft_env::deadline::stop_with(vec![Arc::clone(&left)]);
+    load(&srv, "\nin\n    public_orders").unwrap();
+    assert_eq!(stops(), 0);
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            left.store(true, Ordering::Relaxed);
+        });
+        let steps = ",\n    F = Table.SelectRows(public_orders, each [qty] = 987)\nin\n    F";
+        let e = load(&srv, steps).unwrap_err();
+        assert!(!e.to_string().contains(PASSWORD), "{e}");
+    });
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "waited for the answer: {:?} {:?}",
+        began.elapsed(),
+        srv.seen().queries
+    );
+    // (asked again: this server says nothing of it)
+    assert!(stops() > 1, "{:?}", srv.seen());
+}
+
+/// Statements of a real server ([`real_server_opt_in`]) stopped at moments all along them, silent or sending rows: each
+/// ends at once, the server runs none of them any more, and the next statement of the same connector is answered.
+#[test]
+fn a_statement_of_a_real_server_stops_at_any_moment() {
+    let _alone = alone();
+    let var = |n: &str| std::env::var(n).ok();
+    let (Some(server), Some(user), Some(password)) = (
+        var("BICRAFT_POSTGRESQL_TEST_SERVER"),
+        var(bicraft_postgres::USER_ENV),
+        var(bicraft_postgres::PASSWORD_ENV),
+    ) else {
+        eprintln!("note: BICRAFT_POSTGRESQL_TEST_SERVER, _USER or _PASSWORD is unset; skipped");
+        return;
+    };
+    let db = var("BICRAFT_POSTGRESQL_TEST_DATABASE").unwrap_or_else(|| "postgres".into());
+    let c = connector_with(&user, &password, Settings::from_env().unwrap());
+    let ask = |sql: &str, most: usize| {
+        let query = Arg::Record(vec![("Query".into(), Arg::Text(sql.into()))]);
+        let args = [Arg::Text(server.clone()), Arg::Text(db.clone()), query];
+        let mut source = c.open("PostgreSQL.Database", &args)?;
+        source.fetch(&RemoteQuery::default(), most)
+    };
+    let running = "SELECT count(*) AS n FROM pg_stat_activity WHERE state = 'active' \
+                   AND query LIKE '%bicraft_stop%' AND pid <> pg_backend_pid()";
+    for sql in [
+        "SELECT 'bicraft_stop' AS t, pg_sleep(60)::text AS s",
+        "SELECT 'bicraft_stop' AS t, a, b FROM generate_series(1, 100000) a, generate_series(1, 100000) b",
+    ] {
+        for after in (0..24).map(|i| Duration::from_millis(i * i / 2)) {
+            let (r, on) = cancelled_after(after, || ask(sql, usize::MAX));
+            let e = r.map(|t| t.rows.len()).unwrap_err();
+            assert!(e.message.contains("cancelled by the client"), "{after:?}: {e:?}");
+            assert!(on < Duration::from_secs(2), "{after:?}: {on:?}");
+            assert_eq!(ask("SELECT 42 AS n", 10).unwrap().rows.len(), 1);
+        }
+        // (the server takes a moment to end what it was asked to)
+        let begun = Instant::now();
+        while ask(running, 10).unwrap().rows != [[RemoteValue::Int(0)]] {
+            assert!(begun.elapsed() < Duration::from_secs(5), "still running: {sql}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }

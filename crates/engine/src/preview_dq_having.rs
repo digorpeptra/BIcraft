@@ -28,8 +28,8 @@ use super::super::super::store::model_table;
 use super::super::super::{State, operand_field, plan, untotalled};
 use super::super::{MAX_EXACT, MAX_LISTED, Pushed, conjuncts, m_text, pushable, single_column, texts};
 use super::{
-    Agg, Func, Grouped, MAX_READ_WHOLE, SLOW_JOINS, answer, cell, data_column, dax_ref, dim_col, dim_key,
-    grouped, joins, others, runs_on, shows_all, slim,
+    Agg, Func, Grouped, MAX_READ_WHOLE, Reading, SLOW_JOINS, Way, answer, cell, data_column, dax_ref,
+    dim_col, dim_key, grouped, joins, others, runs_on, shows_all, slim,
 };
 use crate::Session;
 
@@ -43,6 +43,9 @@ const MANY_VALUES: usize = 1_000;
 /// Most values of a column only a top N filter reads for which the groups are keyed by it (fewer
 /// in the tests, whose fake servers hold no such table).
 const MANY_KEPT: usize = if cfg!(test) { 1_000 } else { 10_000 };
+
+/// The step that sorts the groups of a query: what comes back is in its order, which is read.
+pub(in super::super) const SORTED: &str = "bicraft_dq_sorted";
 
 /// How many values past N a top N query asks for, to see where the values tied for the last place
 /// end.
@@ -74,8 +77,8 @@ impl After {
         }
         if let Some((column, desc, n)) = &self.first {
             out.push_str(&format!(
-                "    bicraft_dq_sorted = Table.Sort({last}, {{{{{}, {}}}}}),\n    \
-                 bicraft_dq_first = Table.FirstN(bicraft_dq_sorted, {n}),\n",
+                "    {SORTED} = Table.Sort({last}, {{{{{}, {}}}}}),\n    \
+                 bicraft_dq_first = Table.FirstN({SORTED}, {n}),\n",
                 m_text(column),
                 if *desc {
                     "Order.Descending"
@@ -141,7 +144,7 @@ fn value_of<'g>(g: &'g Grouped<'_>, o: &Operand) -> Option<&'g Agg> {
 /// Whether two values of column `c` of `t` the source tells apart are two values of the model: a
 /// whole number, a logical, a date without a time of day, or a text no other value is spelt like
 /// (`East` and `east`) nor is empty.
-fn one_spelling(s: &Session, model: &SemanticModel, t: &Table, c: &Column) -> bool {
+pub(super) fn one_spelling(s: &Session, model: &SemanticModel, t: &Table, c: &Column) -> bool {
     let source = c.source_column.clone().unwrap_or_else(|| c.name.clone());
     if c.data_type == DataType::String {
         let culture = model.culture.as_deref().unwrap_or("en-US");
@@ -321,7 +324,9 @@ pub(super) fn of(
 ) -> After {
     let conds = conditions(model, g, &plan(applied).values);
     // (in a matrix with columns they are on the groups of its rows, not on each cell)
+    // (the total beside a table that no relationship ties to the fact is that of every group: the groups kept do not filter it)
     if conds.is_empty()
+        || !g.held.is_empty()
         || untotalled::across(v)
         || !runs_on(s, g.table, CONNECTORS)
         || single_groups(s, model, v, applied, g, &[], false).is_none()
@@ -396,7 +401,15 @@ fn top_values(
         ..Visual::default()
     };
     let mut why = None;
-    let mut g = grouped(s, st, model, &by_value, under, 0, &mut why)?;
+    let mut g = grouped(
+        s,
+        st,
+        model,
+        &by_value,
+        under,
+        (Way::Joined(Reading::Groups), 0),
+        &mut why,
+    )?;
     if !runs_on(s, g.table, CONNECTORS) {
         return None;
     }

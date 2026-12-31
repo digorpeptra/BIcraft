@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bicraft_data::m::{Cancel, StepReport, StepReuse, StepStore};
-use bicraft_data::{Limits, SourceOptions, TableData};
+use bicraft_data::{Limits, Moment, SourceOptions, TableData};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -133,6 +133,25 @@ pub(crate) struct Evaluated {
     pub report: StepReport,
 }
 
+/// The value at `row` of column `column` as the query gives it: a time of the day without a
+/// date, a date-time with its offset when it has one, any other as a table's value is written.
+pub(crate) fn shown_cell(data: &TableData, column: usize, row: usize) -> Value {
+    let v = data.columns().get(column).and_then(|c| c.values.get(row));
+    let plain = v.map_or(Value::Null, crate::preview::cell_json);
+    let (Some(moment), Value::String(text)) = (data.moment(column, row), &plain) else {
+        return plain;
+    };
+    let (date, time) = text.split_once('T').unwrap_or((text, "00:00:00"));
+    match moment {
+        Moment::Time => json!(time),
+        Moment::Offset(minutes) => {
+            let sign = if minutes < 0 { '-' } else { '+' };
+            let m = minutes.unsigned_abs();
+            json!(format!("{date}T{time}{sign}{:02}:{:02}", m / 60, m % 60))
+        }
+    }
+}
+
 /// `query.preview`; see the module docs.
 pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
     allow(
@@ -182,13 +201,7 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
         })
         .collect();
     let rows: Vec<Value> = (0..shown)
-        .map(|i| {
-            Value::Array(
-                cols.iter()
-                    .map(|c| c.values.get(i).map_or(Value::Null, crate::preview::cell_json))
-                    .collect(),
-            )
-        })
+        .map(|i| Value::Array((0..cols.len()).map(|c| shown_cell(&ev.data, c, i)).collect()))
         .collect();
     let mut answer = json!({
         "name": ev.name,
@@ -356,9 +369,13 @@ impl Prepared<'_> {
             self.root.as_deref(),
             self.limits,
         );
+        let clock = crate::call_scope::began();
+        o.clock_utc_ms = Some(clock);
+        o.clock_local_offset_minutes = Some(crate::clock::offset_at_serial_ms(clock));
         o.connectors = self.connectors.clone();
         o.reuse = Some(self.reuse.clone());
         o.cancel = Some(self.cancel.clone());
+        o.moments = true;
         o.requests = self.recording.as_ref().map(|r| r.log.clone());
         if !self.drafts.is_empty()
             && let Some(m) = self.s.model.as_ref()
@@ -745,3 +762,7 @@ fn evaluate_prepared(
         report: pr.reuse.report(),
     })
 }
+
+#[cfg(test)]
+#[path = "query_preview_moments_tests.rs"]
+mod moments_tests;

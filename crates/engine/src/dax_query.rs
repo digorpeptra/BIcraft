@@ -837,7 +837,15 @@ fn evaluate(
     }
     let used = std::mem::take(&mut ctx.st.dq_used);
     let mut value = Value::Object(o);
-    super::super::dq::note(s, model, &mut value, &used, &std::collections::HashMap::new());
+    let roles = ctx.st.security.as_deref();
+    super::super::dq::note(
+        s,
+        model,
+        &mut value,
+        &used,
+        &std::collections::HashMap::new(),
+        roles,
+    );
     crate::newest_rows::say(s, &mut value, &|| text.to_string());
     Ok(Answer { value, rows: texts })
 }
@@ -1242,13 +1250,30 @@ fn define_column(
     close_column(eng, &made, values, None)
 }
 
-/// Gives the column `of` its values, one a row; `rows`: the place of each row's value among them, when they are the
-/// different ones, in the order the rows meet them.
+/// Gives the column `of` the different texts `texts`, which the rows of the codes `codes` hold.
+pub(super) fn close_texts(
+    eng: &mut Engine<'_, '_>,
+    of: &Opened,
+    codes: Vec<u32>,
+    texts: crate::preview::store::Values,
+) {
+    let ty = eng.static_type(&of.expr, 0).unwrap_or(DataType::String);
+    eng.col_types.insert(of.col, ty);
+    eng.measure_types.clear();
+    eng.var_types.clear();
+    if let Some(info) = eng.cols.get_mut(of.col) {
+        info.data = Some(Arc::new(ColData::of_codes(codes, texts)));
+        info.date = false;
+    }
+}
+
+/// Gives the column `of` its values, one a row; `rows`: the code of each row and the place of each code's value among
+/// them, when they are the different ones, in the order the rows meet them.
 pub(super) fn close_column(
     eng: &mut Engine<'_, '_>,
     of: &Opened,
     mut values: Vec<CellValue>,
-    rows: Option<&[u32]>,
+    rows: Option<(Arc<Vec<u32>>, &[u32])>,
 ) -> Result<(), Fail> {
     let ci = of.col;
     let typed = eng.static_type(&of.expr, 0);
@@ -1287,7 +1312,7 @@ pub(super) fn close_column(
     let values = crate::datasrc::stored_values(eng.model, false, &values);
     let data = match rows {
         None => ColData::from_stored(values),
-        Some(rows) => ColData::from_met(values, rows),
+        Some((codes, place)) => ColData::from_met(values, codes, place),
     };
     let data = data.map_err(Fail::Miss)?;
     if let Some(info) = eng.cols.get_mut(ci) {

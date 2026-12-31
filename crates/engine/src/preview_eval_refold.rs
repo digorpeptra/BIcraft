@@ -155,6 +155,7 @@ impl Engine<'_, '_> {
                         | Acc::Cur(_)
                         | Acc::Int(_)
                         | Acc::Real(..)
+                        | Acc::Moments(..)
                         | Acc::Ranks { .. } => true,
                         // (the rows of each value in every group are read whole)
                         Acc::Hist(h, _) => h.counts.len().saturating_mul(ROWS_PER_GROUP) <= n,

@@ -68,6 +68,8 @@ var CASES = {
   dumbbell: { cats: [col("Kind", "category", K)], vals: [col("Before", "start", [10, 20, 30]), col("After", "end", [40, 50, 35])] },
   org: { cats: [col("Id", "id", ["a", "b", "c"]), col("Parent", "parent", [null, "a", "a"]), col("Label", "label", ["Root", "North", "South"])], vals: [col("Heads", "value", [1, 2, 3])] },
   venn: { cats: [col("Item", "item", ["1", "2", "2", "3"]), col("Set", "set", ["North", "North", "South", "South"])], vals: [] },
+  map: { cats: [col("Place", "location", ["Paris", "Lyon"]), col("Part", "legend", ["North", "South"])], vals: [col("Sales", "value", [1, 3])] },
+  ring: { cats: [col("Kind", "category", ["North", "South"])], vals: [col("Sales", "value", [3, 1])], objects: { labels: { place: "legend", figures: "none" } } },
   mekko: { cats: [col("Kind", "category", ["North", "North", "South"]), col("Part", "series", ["x1", "y1", "x1"])], vals: [col("Sales", "value", [1, 3, 2])] },
   calendar: { cats: [col("Day", "date", [new Date(2024, 0, 2), new Date(2024, 5, 3)], "yyyy-MM-dd")], vals: [col("Sales", "value", [7, 9])] },
   sankey: { cats: [col("From", "source", ["North", "North"]), col("To", "destination", ["South", "West"])], vals: [col("Flow", "weight", [1, 2])] },
@@ -251,6 +253,10 @@ const TURNED: &[(&str, &[(&str, &str)])] = &[
     ),
     ("org", &[("North", "South")]),
     ("venn", &[("North", "South")]),
+    // (its legend turns, the world does not)
+    ("map", &[("North", "South")]),
+    // (its legend too; the parts still go clockwise)
+    ("ring", &[("#North", "North")]),
     (
         "mekko",
         &[

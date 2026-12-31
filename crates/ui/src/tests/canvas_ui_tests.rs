@@ -515,6 +515,9 @@ fn copy_paste_and_duplicate_across_pages_and_documents() {
         "{}",
         h.state().status
     );
+    // it asks which of this document's fields to show; Cancel keeps it as it is
+    h.get_by_label("Cancel").click();
+    steps(&mut h, 4);
     // Ctrl+D duplicates it, moved off its place
     key(&mut h, Key::D, Modifiers::COMMAND);
     let there = visuals(h.state(), 0);

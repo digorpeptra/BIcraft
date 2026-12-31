@@ -656,6 +656,17 @@ pub fn redact_files(data: &[u8]) {
     }
 }
 
+#[path = "../../testsupport/macro_files.rs"]
+pub mod macros;
+
+/// A macro file, played on a small report and undone (as `crates/engine/tests/fuzz_smoke.rs`).
+pub fn macro_files(data: &[u8]) {
+    thread_local! {
+        static REPORT: std::cell::RefCell<bicraft_engine::Session> = std::cell::RefCell::new(macros::report());
+    }
+    REPORT.with_borrow_mut(|s| macros::exercise(data, s));
+}
+
 /// The engine's readers of `file.open` (M11.36): the first frame picks the reader, the second
 /// is the file, the third a Dataflow's M document or a CDM manifest's schema documents (as `crates/engine/tests/fuzz_smoke.rs`).
 pub fn import_readers(data: &[u8]) {

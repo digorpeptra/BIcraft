@@ -80,6 +80,12 @@ pub fn room(app: &App) -> f32 {
     }
 }
 
+/// Whether [`status`] has something to say.
+pub fn says(app: &App) -> bool {
+    let s = &app.cmd.last_state;
+    s.updating || s.done.is_some() || visuals(app).is_some_and(|v| v.iter().take(MAX_VISUALS).any(kept))
+}
+
 /// The status bar: the page is being updated, or has just been.
 pub fn status(app: &mut App, ui: &mut Ui) {
     let updating = visuals(app).is_some_and(|v| v.iter().take(MAX_VISUALS).any(kept));
