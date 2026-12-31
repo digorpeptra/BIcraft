@@ -200,6 +200,14 @@ fn time_intelligence() {
         &on(&mut s, &yoy, "2025, 1, 1", "2025, 12, 31"),
         (65.0 - 1150.0) / 1150.0
     ));
+    // the value itself, a year before unless another period is asked
+    let before = quick(&mut s, "previous_period", p.clone());
+    assert_eq!(before, "Total previous year");
+    assert!(close(&on(&mut s, &before, "2025, 1, 1", "2025, 12, 31"), 1150.0));
+    let mut by_month = p.clone();
+    by_month["period"] = json!("month");
+    let before = quick(&mut s, "previous_period", by_month);
+    assert!(close(&on(&mut s, &before, "2024, 2, 1", "2024, 2, 29"), 100.0));
     let mom = quick(&mut s, "month_over_month_change", p.clone());
     // February 2024 (50) against January (100)
     assert!(close(&on(&mut s, &mom, "2024, 2, 1", "2024, 2, 29"), -0.5));

@@ -1,4 +1,4 @@
-//! MCP over Streamable HTTP, revision `2026-07-28` only (docs/web-deployment.md, "MCP over HTTP").
+//! MCP over Streamable HTTP, revision `2026-07-28` only (docs/dev/web-deployment.md, "MCP over HTTP").
 //!
 //! One endpoint per workspace, `/w/<workspace-id>/mcp`, **POST only** (GET and DELETE answer 405:
 //! this revision has no GET stream and no protocol session). Each POST carries one JSON-RPC
@@ -20,7 +20,7 @@
 //!
 //! BIcraft is stateful, so the workspace is named by the URL: each workspace (a subfolder of the
 //! server root) has one engine [`Session`] in server mode rooted at that folder ([`HttpConfig::session`],
-//! `docs/server-mode.md`: tool paths are relative to the workspace and cannot leave it, commands
+//! `docs/dev/server-mode.md`: tool paths are relative to the workspace and cannot leave it, commands
 //! denied on a server are hidden from `tools/list` and `list_commands` and refused, network
 //! access only with [`HttpConfig::allow_network`]), and its tool calls run one at a time behind a mutex,
 //! with a bounded queue (503 beyond); different workspaces run in parallel. Closing the response
@@ -31,7 +31,7 @@
 //! server and per client address), plus a `Host` check (DNS rebinding), an `Origin` allow-list
 //! (403 otherwise) and a body cap (8 MiB by default, 413 beyond).
 //!
-//! Operations (`docs/web-deployment.md`, "Operating `bicraft-cli serve`"): file upload, download,
+//! Operations (`docs/dev/web-deployment.md`, "Operating `bicraft-cli serve`"): file upload, download,
 //! listing and deletion per workspace at `/w/<id>/files/…` ([`files`]), the probes `/healthz`
 //! and `/readyz`, a graceful drain ([`HttpServer::drain`]) and the idle close of workspaces
 //! ([`HttpConfig::idle_timeout`]) live in the child modules.
@@ -39,6 +39,7 @@
 mod departures;
 mod embedlists;
 mod files;
+mod folder;
 mod keptviews;
 mod logins;
 mod metrics;
@@ -49,9 +50,11 @@ mod paths;
 mod ratelimit;
 mod readerlang;
 mod readview;
+mod reports;
 mod reqlog;
 mod rest;
 mod rwgate;
+mod signedout;
 mod viewer;
 
 pub use ops::{DrainReport, ShutdownSignal};
@@ -108,8 +111,8 @@ pub(crate) const SERVER_FAULT: &str = "internal error: a fault of the server, no
 /// The protected resource metadata path (RFC 9728 §3), at the root or followed by the endpoint
 /// path.
 pub const RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
-/// Where an OIDC provider sends its logout tokens (docs/auth.md, "A sign-out at the provider").
-pub const BACKCHANNEL_LOGOUT_PATH: &str = "/oidc/backchannel-logout";
+/// Where an OIDC provider sends its logout tokens (docs/dev/auth.md, "A sign-out at the provider").
+pub const BACKCHANNEL_LOGOUT_PATH: &str = bicraft_auth::logout::PATH;
 
 /// `_meta` keys of the revision.
 pub const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
@@ -160,13 +163,13 @@ pub struct HttpConfig {
     /// SSE comment keepalive interval. Default 15 s.
     pub keepalive: Duration,
     /// Network access of the workspaces' sessions (the Databricks connector of `model.refresh`,
-    /// `docs/server-mode.md`). Default off; `bicraft-cli serve --allow-network` or
+    /// `docs/dev/server-mode.md`). Default off; `bicraft-cli serve --allow-network` or
     /// `BICRAFT_SERVER_NETWORK=1` turns it on.
     pub allow_network: bool,
     /// Addresses of this machine or of its link the connectors may reach all the same
-    /// (`--connect-near IP:PORT`, docs/server-mode.md, "Where the connectors connect"). Default none.
+    /// (`--connect-near IP:PORT`, docs/dev/server-mode.md, "Where the connectors connect"). Default none.
     pub connect_near: Vec<SocketAddr>,
-    /// Authentication and the workspace ACL (`docs/auth.md`). `None`: no authentication, and the
+    /// Authentication and the workspace ACL (`docs/dev/auth.md`). `None`: no authentication, and the
     /// server only listens on loopback addresses.
     pub auth: Option<Arc<Authenticator>>,
     /// Largest file upload (`PUT /w/<id>/files/…`, a zipped project too), 413 beyond. Default
@@ -211,7 +214,7 @@ pub struct HttpConfig {
     /// The viewer's address gives the HTML page (`--ui html`), not the browser app. Default off.
     pub viewer_html: bool,
     /// The language of the words BIcraft writes in a report for whoever gives none (`--lang`,
-    /// docs/server-mode.md, "The reader's language"), and of the workspaces' sessions. Default none:
+    /// docs/dev/server-mode.md, "The reader's language"), and of the workspaces' sessions. Default none:
     /// English.
     pub ui_language: Option<bicraft_engine::UiLanguage>,
     /// The fonts the browser app gets the characters it lacks from (`GET …/view/api/font/…`):
@@ -243,7 +246,7 @@ pub struct HttpConfig {
     /// The time [`HttpConfig::idle_timeout`] and [`HttpConfig::view_idle`] are measured by, when
     /// the caller moves it itself (tests). `None`, the default: the time since the server started.
     pub idle_clock: Option<IdleClock>,
-    /// Auto-recovery (`docs/recovery.md`): the folder where editor sessions journal their unsaved
+    /// Auto-recovery (`docs/dev/recovery.md`): the folder where editor sessions journal their unsaved
     /// edits, one subfolder per workspace (`--recovery-dir`). A view that expires, a session
     /// dropped with unsaved edits or a server restart then loses nothing: reopening the file offers
     /// them back. `None` (the default): no journal.
@@ -280,7 +283,7 @@ pub struct HttpConfig {
     /// The same for a call that refreshes the model (`--max-refresh-time`). Default 2 h.
     pub max_refresh_time: Duration,
     /// The disk a workspace may take, in bytes, its recovery journals included
-    /// (`--workspace-quota`, docs/server-mode.md, "Caps"). `None`, the default: what there is.
+    /// (`--workspace-quota`, docs/dev/server-mode.md, "Caps"). `None`, the default: what there is.
     pub workspace_quota: Option<u64>,
     /// TLS on the server's own port (`--tls-cert`, `--tls-key`, `--tls-client-ca`,
     /// `--tls-client-crl`, `--tls-require-client-cert`): every connection does its handshake on
@@ -291,11 +294,11 @@ pub struct HttpConfig {
     /// new connections use a changed certificate or revocation list. `None`, the default: plain
     /// HTTP.
     pub tls: Option<bicraft_http::TlsAcceptor>,
-    /// Every workspace served read-only (`bicraft-cli serve --read-only`, docs/server-mode.md,
+    /// Every workspace served read-only (`bicraft-cli serve --read-only`, docs/dev/server-mode.md,
     /// "Read-only servers"): every caller is served as a reader (editors and owners too), nothing
     /// is ever written under the root (no save, upload, deletion or upload temp folder cleanup),
     /// no recovery journal and no autosave, so several processes can serve the same folder at
-    /// once (read replicas, docs/web-deployment.md). Off by default.
+    /// once (read replicas, docs/dev/web-deployment.md). Off by default.
     pub read_only: bool,
 }
 
@@ -409,7 +412,7 @@ impl Default for HttpConfig {
 }
 
 impl HttpConfig {
-    /// A fresh server-mode session rooted at the workspace folder `dir` (`docs/server-mode.md`):
+    /// A fresh server-mode session rooted at the workspace folder `dir` (`docs/dev/server-mode.md`):
     /// every path parameter is resolved inside `dir` (absolute paths, `..` and links leaving it
     /// are refused), commands denied in server mode are refused, network access follows
     /// [`HttpConfig::allow_network`], the caps on DAX timeouts, batches and time apply, and what
@@ -543,12 +546,18 @@ struct State {
     /// The read views and browser views of each workspace ([`readview`], [`viewer`]).
     views: Mutex<HashMap<String, Arc<readview::Views>>>,
     /// The viewer's browser logins.
-    logins: Mutex<viewer::Logins>,
-    /// The embed tokens revoked and issued (docs/embedding.md), kept beside the logins when they
+    logins: Mutex<logins::Logins>,
+    /// The sessions their providers ended, as the shared folder has them.
+    signed_out: signedout::SignedOut,
+    /// The logins' folder failed last time (logged once).
+    logins_failed: AtomicBool,
+    /// The embed tokens revoked and issued (docs/dev/embedding.md), kept beside the logins when they
     /// are kept on disk.
     embed_lists: embedlists::EmbedLists,
     /// Their folder failed last time (logged once).
     embed_lists_failed: AtomicBool,
+    /// Held while a report is looked at for a reader's list, one at a time ([`reports`]).
+    looking: Mutex<()>,
     /// What each signed-in reader left in a report ([`keptviews`]).
     kept_views: keptviews::KeptViews,
     /// Viewer event streams open now.
@@ -674,15 +683,18 @@ impl HttpServer {
             ops::remove_temp_dirs(&root);
         }
         let metrics = metrics::Metrics::new(config.metrics_workspace_label);
-        let (logins, logins_error) = viewer::Logins::restore(config.logins_dir.clone());
+        let (logins, logins_error) = logins::Logins::restore(config.logins_dir.clone());
         let (embed_lists, lists_errors) = embedlists::EmbedLists::restore(config.logins_dir.clone());
         let state = Arc::new(State {
             metrics,
             metrics_stop: AtomicBool::new(false),
             views: Mutex::new(HashMap::new()),
             logins: Mutex::new(logins),
+            signed_out: signedout::SignedOut::new(),
+            logins_failed: AtomicBool::new(false),
             embed_lists,
             embed_lists_failed: AtomicBool::new(false),
+            looking: Mutex::new(()),
             kept_views: keptviews::KeptViews::restore(config.logins_dir.as_deref()),
             rate: config.rate_limit.map(ratelimit::Buckets::new),
             failures: config.auth_failure_limit.map(ratelimit::Buckets::new),
@@ -713,6 +725,15 @@ impl HttpServer {
                 &format!("bicraft serve: the kept viewer logins could not be read (starting with none): {e}"),
             );
         }
+        if let Some(auth) = &state.config.auth
+            && let Err(e) = state.signed_out.sync(state.config.logins_dir.as_deref(), auth)
+        {
+            state.log(
+                "warn",
+                "viewer",
+                &format!("bicraft serve: the sessions ended at their provider could not be read: {e}"),
+            );
+        }
         for e in lists_errors {
             state.log(
                 "warn",
@@ -741,14 +762,14 @@ impl HttpServer {
         } else {
             None
         };
-        let lists_watch = if state.embed_lists.shared() {
+        let lists_watch = if state.config.logins_dir.is_some() {
             let watch_state = Arc::clone(&state);
             Some(
                 thread::Builder::new()
                     .name("bicraft-embed".into())
                     .spawn(move || {
-                        every_until_stop(&watch_state, REVOKED_EVERY, || {
-                            viewer::sync_revoked(&watch_state);
+                        every_until_stop(&watch_state, FOLDER_EVERY, || {
+                            viewer::sync_folder(&watch_state);
                         })
                     })?,
             )
@@ -1016,13 +1037,13 @@ fn watch_kept_views(state: &State) {
 /// How often [`watch_kept_views`] writes.
 const KEPT_EVERY: Duration = Duration::from_secs(2);
 
-/// How often the tokens other replicas revoked are looked for, to close the frames open on them (a
-/// request is checked against them when it comes).
-const REVOKED_EVERY: Duration = Duration::from_secs(1);
+/// How often what other replicas wrote in the shared folder is taken in: tokens revoked (which every
+/// request looks for too), logins ended, sessions ended at their provider.
+const FOLDER_EVERY: Duration = Duration::from_secs(1);
 
 /// Reads the API tokens files again whenever they change, every `every`, until the server
 /// stops: a good file replaces the tokens at once (no restart), a bad one keeps the previous
-/// tokens and is logged (docs/auth.md, "API tokens").
+/// tokens and is logged (docs/dev/auth.md, "API tokens").
 fn watch_tokens(state: &State, every: Duration) {
     let Some(auth) = state.config.auth.as_ref() else {
         return;
@@ -1044,7 +1065,7 @@ fn watch_tokens(state: &State, every: Duration) {
 
 /// Reads the TLS certificate and revocation list files again whenever they change, every
 /// `every`, until the server stops: a good set serves new connections at once (no restart; open
-/// ones keep theirs), a bad one keeps the previous configuration and is logged (docs/auth.md, "Certificate renewal without a
+/// ones keep theirs), a bad one keeps the previous configuration and is logged (docs/dev/auth.md, "Certificate renewal without a
 /// restart").
 fn watch_tls(state: &State, every: Duration) {
     let Some(tls) = state.config.tls.as_ref() else {
@@ -1097,7 +1118,7 @@ fn route(path: &str) -> Option<&str> {
 }
 
 /// The workspace id and the document view of a view's endpoint `/w/<id>/mcp/view/<view>`
-/// (docs/mcp.md, "Document views"): the same MCP endpoint, on that view's own session.
+/// (docs/dev/mcp.md, "Document views"): the same MCP endpoint, on that view's own session.
 fn view_route(path: &str) -> Option<(&str, &str)> {
     let (id, vid) = path.strip_prefix("/w/")?.split_once("/mcp/view/")?;
     let hex = vid.len() == 32
@@ -1494,6 +1515,24 @@ fn complete(result: Value) -> Value {
     Value::Object(o)
 }
 
+/// Why a request from `origin` is refused, with what would let it in. Only an address is written back.
+fn origin_refused(origin: &str) -> String {
+    let origin = origin.trim();
+    let host = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"));
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']');
+    match host {
+        Some(h) if !h.is_empty() && h.len() <= 260 && h.chars().all(plain) => format!(
+            "this page is at {origin}, an address from which this server takes no change: whoever runs it adds \
+             --allow-origin {origin}"
+        ),
+        _ => {
+            "this request's Origin is no address this server takes changes from (--allow-origin)".to_string()
+        }
+    }
+}
+
 fn rpc_result(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": complete(result)})
 }
@@ -1689,7 +1728,7 @@ fn serve(stream: &mut Conn, peer: IpAddr, state: &State, head: &Head, rest: Vec<
     // no authentication: every caller is an editor (a reader on a read-only server)
     let caller = authorize(state, peer, head, host, id)?;
     let role = tools::Role::from(state.served_access(caller.as_ref().map_or(Access::Editor, |(a, _, _)| *a)));
-    // a reader's model roles hold for every command this request runs (docs/auth.md)
+    // a reader's model roles hold for every command this request runs (docs/dev/auth.md)
     let _served = bicraft_engine::served_roles(caller.as_ref().and_then(|(_, _, r)| r.clone()));
     // a command of the viewer's page answers in its reader's language
     let _language = bicraft_engine::reader_language(readerlang::of_page(head));
@@ -1707,7 +1746,7 @@ fn serve(stream: &mut Conn, peer: IpAddr, state: &State, head: &Head, rest: Vec<
             Status::Forbidden,
             None,
             INVALID_REQUEST,
-            "this Origin is not allowed",
+            &origin_refused(origin),
         ));
     }
     let Some(dir) = state.workspace_dir(id) else {
@@ -1882,7 +1921,7 @@ fn serve(stream: &mut Conn, peer: IpAddr, state: &State, head: &Head, rest: Vec<
 
 /// Authenticates a request to workspace `id` (MCP endpoint or files): `None` without
 /// authentication, else the identity's access level, its key ([`readview::identity_key`]) and
-/// the model roles the ACL gives it (docs/auth.md, "Model roles").
+/// the model roles the ACL gives it (docs/dev/auth.md, "Model roles").
 /// Authentication comes before anything that
 /// could tell whether the workspace exists; a workspace the identity may not open is answered
 /// exactly like a missing one (404). The accepted token audiences are the workspace's MCP
@@ -2180,7 +2219,7 @@ fn call(
         r
     };
     let reader = role == tools::Role::Reader && (state.config.auth.is_some() || state.config.read_only);
-    // a document view's endpoint runs on that view's own session (docs/mcp.md, "Document views")
+    // a document view's endpoint runs on that view's own session (docs/dev/mcp.md, "Document views")
     let mut bound: Option<&str> = None;
     let workspace = if let Some((vid, token)) = view {
         let views = state.views(id);
@@ -2360,7 +2399,7 @@ fn call(
                         files.note(&workspace.file_seen, session, true);
                     }
                     // a save over a file another session saved since this one read it: refused,
-                    // nothing written (docs/mcp.md, "Document views")
+                    // nothing written (docs/dev/mcp.md, "Document views")
                     // (a refresh of the open PBIX writes it in place too)
                     let refreshes = tools::refreshes_in_place(name, &args, session);
                     let conflict = (tools::saves_in_place(name, &args) || refreshes)
@@ -2520,10 +2559,11 @@ const WRITING_LABELS: &[&str] = &[
     "project.new",
     "model.export_vpax",
     "theme.export",
+    "identity.export",
     "batch",
 ];
 
-/// A reader's tool call (`docs/auth.md`, "Roles"): it runs on the reader's read view, the saved
+/// A reader's tool call (`docs/dev/auth.md`, "Roles"): it runs on the reader's read view, the saved
 /// state of its file ([`readview`]), never on the editor session's unsaved edits. A reader's
 /// `file.open` is private: it names the file this reader reads from now on (served from the
 /// shared read-only copy of that saved file) and never touches the editor session or its undo
@@ -2881,7 +2921,8 @@ fn fuzz_authenticator() -> Option<&'static Authenticator> {
 #[doc(hidden)]
 pub const FUZZ_TOKEN: &str = "bct_fuzz-token-0123456789abcdefghijklmnopqrstuv";
 
-/// The fuzz targets' entry point (docs/fuzzing.md, `http_request`): a request head through the
+/// The fuzz targets' entry point (docs/dev/checks.md, "The cargo-fuzz targets", `http_request`): a request head
+/// through the
 /// endpoint's own parsing, routing and authentication, without a socket. `parse_head` under the
 /// server's default limits and unique headers, every route parser on the path, the file routes'
 /// path decoding, the login cookie, `Accept`, the mirrored MCP headers against a `tools/call`

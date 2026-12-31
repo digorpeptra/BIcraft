@@ -16,9 +16,11 @@ pub const ROOT: &str = "/srv/bicraft";
 /// Where the recovery journals' volume is mounted (`--recovery-dir`; the server writes
 /// `<dir>/<workspace>/`): outside [`ROOT`], so no file listing or download reaches them.
 pub const RECOVERY_DIR: &str = "/var/lib/bicraft/recovery";
-/// Where the embed tokens' secret is mounted (`<dir>/secret`, docs/embedding.md), as in the
+/// Where the embed tokens' secret is mounted (`<dir>/secret`, docs/dev/embedding.md), as in the
 /// `bicraft` chart.
 pub const EMBED_DIR: &str = "/etc/bicraft/embed";
+/// Where the organization's authorities are mounted (`<dir>/ca.pem`), as in the `bicraft` chart.
+pub const NETWORK_CA_DIR: &str = "/etc/bicraft/network-ca";
 
 /// Where `pod.viewerLogins` keeps the viewer's logins: in the recovery volume, under a name no
 /// workspace id can have.
@@ -153,7 +155,7 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
         p.shutdown_grace_seconds.to_string(),
         "--max-upload-bytes".into(),
         p.max_upload_bytes.clone(),
-        // One JSON line per request, without model data or user ids (docs/kubernetes.md, "Observability").
+        // One JSON line per request, without model data or user ids (docs/dev/kubernetes.md, "Observability").
         "--log-format".into(),
         "json".into(),
         "--proxy-user-header".into(),
@@ -210,7 +212,11 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
         args.push("--local-offset".into());
         args.push(p.local_offset.clone());
     }
-    // embedding (docs/embedding.md): the origins that may frame the embed page
+    if !p.language.is_empty() {
+        args.push("--lang".into());
+        args.push(p.language.clone());
+    }
+    // embedding (docs/dev/embedding.md): the origins that may frame the embed page
     for o in &p.embed_origins {
         args.push("--embed-origin".into());
         args.push(o.clone());
@@ -238,7 +244,7 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
     envs.push(env("BICRAFT_TRUSTED_PROXIES", trusted.join(",")));
     // The gateway has already checked the workspace's grants and says which access it granted in
     // a group; only it can reach the pod (NetworkPolicy) and only its address may send the identity
-    // headers. Readers get the read-only command set (docs/auth.md "Roles").
+    // headers. Readers get the read-only command set (docs/dev/auth.md "Roles").
     if main {
         envs.push(env(
             "BICRAFT_AUTH_GRANTS",
@@ -273,6 +279,9 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
             "name": "BICRAFT_VIEWER_CONTROL_TOKEN",
             "valueFrom": {"secretKeyRef": {"name": s.name, "key": s.key}},
         }));
+    }
+    if p.network_ca.is_some() {
+        envs.push(env("BICRAFT_CA_FILE", format!("{NETWORK_CA_DIR}/ca.pem")));
     }
     envs.extend(p.extra_env.iter().cloned());
 
@@ -323,6 +332,16 @@ fn workload(cfg: &Config, w: &Workspace, part: Part, replicas: u32, trusted: &[S
         volumes.push(json!({"name": "embed-secret", "secret": {
             "secretName": s.name, "items": [{"key": s.key, "path": "secret"}],
         }}));
+    }
+    // the replicas too: their readers' queries go out the same way
+    if let Some(a) = &p.network_ca {
+        mounts.push(json!({"name": "network-ca", "mountPath": NETWORK_CA_DIR, "readOnly": true}));
+        let items = json!([{"key": a.key, "path": "ca.pem"}]);
+        volumes.push(if a.secret_name.is_empty() {
+            json!({"name": "network-ca", "configMap": {"name": a.config_map_name, "items": items}})
+        } else {
+            json!({"name": "network-ca", "secret": {"secretName": a.secret_name, "items": items}})
+        });
     }
     let container = json!({
         "name": "bicraft",
@@ -694,6 +713,7 @@ mod tests {
             "--viewer-control",
             "--allow-autosave",
             "--local-offset",
+            "--lang",
         ] {
             assert!(!args.iter().any(|a| a == flag), "{flag}");
         }
@@ -719,6 +739,7 @@ mod tests {
         cfg.pod.view_idle_seconds = 600;
         cfg.pod.allow_autosave = true;
         cfg.pod.local_offset = "+02:00".into();
+        cfg.pod.language = "fr-FR".into();
         cfg.pod.viewer_control = Some(crate::config::SecretKey {
             name: "ctl".into(),
             key: "token".into(),
@@ -730,6 +751,7 @@ mod tests {
             ["--max-views", "16"],
             ["--view-idle", "600"],
             ["--local-offset", "+02:00"],
+            ["--lang", "fr-FR"],
         ] {
             assert!(args.windows(2).any(|a| a == pair), "{pair:?}");
         }
@@ -749,6 +771,49 @@ mod tests {
             2
         );
         assert!(recovery_claim(&cfg, &w).is_none());
+    }
+
+    /// Behind a proxy that opens TLS, a workspace's queries need the organization's authority as much as
+    /// the controller's sign-ins do, its read replicas' included.
+    #[test]
+    fn every_pod_of_a_workspace_has_the_organizations_authorities() {
+        let w = ws(WorkspaceSpec {
+            read_replicas: Some(1),
+            ..WorkspaceSpec::default()
+        });
+        let pods = |cfg: &Config| [deployment(cfg, &w, 1, &[]), read_deployment(cfg, &w, 1, &[])];
+        for d in pods(&sample()) {
+            assert!(env_of(&d, "BICRAFT_CA_FILE").is_none());
+            assert!(!d.to_string().contains("network-ca"));
+        }
+        for (kind, name, field) in [
+            ("configMap", "configMapName", "name"),
+            ("secret", "secretName", "secretName"),
+        ] {
+            let mut cfg = sample();
+            let a = json!({name: "company-ca", "key": "root.crt"});
+            cfg.pod.network_ca = Some(serde_json::from_value(a).unwrap());
+            for d in pods(&cfg) {
+                let file = env_of(&d, "BICRAFT_CA_FILE").unwrap()["value"].to_string();
+                let pod = &d["spec"]["template"]["spec"];
+                let named = |list: &Value| -> Value {
+                    let list = list.as_array().unwrap();
+                    list.iter().find(|v| v["name"] == "network-ca").unwrap().clone()
+                };
+                let mount = named(&pod["containers"][0]["volumeMounts"]);
+                let source = named(&pod["volumes"])[kind].clone();
+                assert_eq!(source[field], "company-ca");
+                assert_eq!(source["items"][0]["key"], "root.crt");
+                assert_eq!(
+                    file.trim_matches('"'),
+                    format!(
+                        "{}/{}",
+                        mount["mountPath"].as_str().unwrap(),
+                        source["items"][0]["path"].as_str().unwrap()
+                    )
+                );
+            }
+        }
     }
 
     #[test]

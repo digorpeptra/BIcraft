@@ -1,4 +1,4 @@
-//! The field wells of a visual, as the app's Build pane edits them (docs/design.md §12):
+//! The field wells of a visual, as the app's Build pane edits them (docs/dev/interface.md, "The window's layout"):
 //! `visual.move_field` (reorder inside a role, or move to another role), `visual.set_aggregation`
 //! (how a column is summarized) and `visual.set_type` (change the visual's type, its fields moved
 //! to the new type's roles). `visual.bind` and `visual.unbind` are in `report.rs`.
@@ -279,6 +279,13 @@ fn fits(kind: RoleKind, field: &FieldRef) -> bool {
     }
 }
 
+/// Puts the fields of each role together, the roles by their first field: as the saved query lists them, so
+/// as whoever opens the file reads them back.
+pub(crate) fn role_by_role(fields: &mut [FieldBinding]) {
+    let firsts: Vec<String> = fields.iter().map(|b| b.role.clone()).collect();
+    fields.sort_by_key(|b| firsts.iter().position(|r| *r == b.role));
+}
+
 /// `visual.set_type {page, visual, visual_type}`: the visual's type changes; each field keeps its
 /// role when the new type has it, else goes to the first role of the new type that takes it (a
 /// column to a grouping role, a measure to a value role) and has room; a field no role takes is
@@ -405,9 +412,7 @@ pub(crate) fn visual_set_type(s: &mut Session, p: &Value) -> Result<Value, Strin
             }
         }
     }
-    // role by role, as the saved query lists them and gives them back
-    let firsts: Vec<String> = fields.iter().map(|b| b.role.clone()).collect();
-    fields.sort_by_key(|b| firsts.iter().position(|r| *r == b.role));
+    role_by_role(&mut fields);
     // what the new type still needs is a warning, never a refusal: the person changes it on
     let typed = Typed {
         name: Some(visual_type),

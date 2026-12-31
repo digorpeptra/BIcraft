@@ -56,7 +56,8 @@ fn a_deferred_data_model_is_read_streamed_and_kept_on_save() {
     let row = inv.parts.iter().find(|p| p.name == DATA_MODEL).unwrap();
     assert!(row.deferred);
     assert_eq!(row.bytes, pkg.get(DATA_MODEL).unwrap().data.len());
-    // a deferred part within the 4 GiB part cap is read for a model write (`docs/beyond-ram.md`)
+    // a deferred part within the 4 GiB part cap is read for a model write (`docs/dev/memory-and-files.md`, "The
+    // backup under a limit")
     let written = write_model(&open, &expected).unwrap();
     assert!(!written.get(DATA_MODEL).unwrap().is_deferred());
     assert_eq!(read_model(&written).unwrap(), expected);

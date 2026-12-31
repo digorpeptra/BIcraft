@@ -1,8 +1,8 @@
 //! Big values the window is done with (a snapshot, a page's picture, a visual's rows) are freed on
 //! a thread of their own. The source's and the render thread made them; freed on the window's
 //! thread they take the lock of the memory they came from, which on Linux those threads can hold
-//! for tens of milliseconds, and a snapshot is a tree of many small pieces (docs/ui-perf.md,
-//! "Long runs of the running app"). The C library also gives the window the small pieces it freed for
+//! for tens of milliseconds, and a snapshot is a tree of many small pieces (docs/dev/checks.md,
+//! "Where the time of a frame goes"). The C library also gives the window the small pieces it freed for
 //! its next values, which then grow under that same lock: so the window works on copies of the
 //! answers it takes apart ([`own`]) and frees none of the originals. Whichever pane lets go of such a value last, [`Kept`] holds it
 //! still, and hands it to that thread at the end of the frame. In the browser, which has one

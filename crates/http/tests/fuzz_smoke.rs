@@ -2,7 +2,7 @@
 //! together as the server checks a responder's answer, must give a status or an error, never a
 //! panic, a hang or an unbounded allocation. The seeds are signed answers of a test PKI made at
 //! run time (testsupport/ocsp_pki.rs): good, revoked, unknown, from a delegated responder, with a
-//! nonce. Mirrors the `ocsp_answer` cargo-fuzz target (docs/fuzzing.md).
+//! nonce. Mirrors the `ocsp_answer` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 #[path = "../../../testsupport/ocsp_pki.rs"]
 mod ocsp_pki;

@@ -1,14 +1,15 @@
-//! Embeds the browser build of the app (`apps/bicraft-web`, docs/webui.md) when
+//! Embeds the browser build of the app (`apps/bicraft-web`, docs/dev/interface.md, "Building and embedding") when
 //! `BICRAFT_WEBUI_DIR` names a folder holding `bicraft_web.js`, `bicraft_web_bg.wasm` and `parts/`,
 //! what the app loads when it is used
-//! (`cargo xtask webui` writes one and prints the variable to set). All are stored gzip-compressed
+//! (`cargo xtask webui` writes one and prints the variable to set). All are stored gzip-compressed (as the
+//! folder's `gz/` has them, where it does)
 //! with their entity tags, and served under `/app/`.
 //!
 //! Without the variable (or with an incomplete folder) the build embeds nothing: `cargo build`
 //! needs no wasm tools, and `/app/` answers that this build has no browser app. A folder that is
 //! set but incomplete is a warning, or an error with `BICRAFT_REQUIRE_WEBUI=1` (release archives).
 
-use std::io::Write;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 const FILES: [(&str, &str); 2] = [("JS", "bicraft_web.js"), ("WASM", "bicraft_web_bg.wasm")];
@@ -47,7 +48,7 @@ fn main() {
     if !embedded {
         for (name, _) in FILES {
             code.push_str(&format!(
-                "const {name}_GZ: &[u8] = &[];\nconst {name}_ETAG: &str = \"\";\nconst {name}_LEN: usize = 0;\n"
+                "const {name}: Packed = Packed {{ etag: \"\", len: 0, gz: &[], br: &[] }};\n"
             ));
         }
         code.push_str("const PARTS: &[Part] = &[];\n");
@@ -62,10 +63,18 @@ fn main() {
 fn embed(dir: &Path, out: &Path, code: &mut String) -> Result<(), String> {
     for (name, file) in FILES {
         let target = format!("{file}.gz");
-        let raw = compress(&dir.join(file), &out.join(&target))?;
+        let raw = compress(dir, &dir.join(file), &out.join(&target))?;
+        let br = match brotli(dir, file, &raw) {
+            Some(br) => {
+                let br_target = format!("{file}.br");
+                std::fs::write(out.join(&br_target), br).map_err(|e| format!("{br_target}: {e}"))?;
+                format!("include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{br_target}\"))")
+            }
+            None => "&[]".to_string(),
+        };
         code.push_str(&format!(
-            "const {name}_GZ: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{target}\"));\n\
-             const {name}_ETAG: &str = \"\\\"{:016x}\\\"\";\nconst {name}_LEN: usize = {};\n",
+            "const {name}: Packed = Packed {{ etag: \"\\\"{:016x}\\\"\", len: {}, \
+             gz: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{target}\")), br: {br} }};\n",
             fnv1a(&raw),
             raw.len()
         ));
@@ -85,7 +94,7 @@ fn embed(dir: &Path, out: &Path, code: &mut String) -> Result<(), String> {
     code.push_str("const PARTS: &[Part] = &[\n");
     for name in names {
         let target = format!("part-{name}.gz");
-        let raw = compress(&parts.join(&name), &out.join(&target))?;
+        let raw = compress(dir, &parts.join(&name), &out.join(&target))?;
         code.push_str(&format!(
             "    ({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), {:?})), \"\\\"{:016x}\\\"\", {}),\n",
             format!("/{target}"),
@@ -97,16 +106,49 @@ fn embed(dir: &Path, out: &Path, code: &mut String) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes file `from` gzip-compressed as `to`; gives its bytes.
-fn compress(from: &Path, to: &Path) -> Result<Vec<u8>, String> {
+/// The gzip of `file` that `cargo xtask webui` left in `dir`, smaller than one made here; `None` when there is
+/// none or it is not one of `raw`.
+fn ready(dir: &Path, file: &Path, raw: &[u8]) -> Option<Vec<u8>> {
+    let mut name = file.file_name()?.to_os_string();
+    name.push(".gz");
+    let path = dir.join("gz").join(name);
+    println!("cargo:rerun-if-changed={}", path.display());
+    let gz = std::fs::read(path).ok()?;
+    let mut back = Vec::with_capacity(raw.len());
+    let most = u64::try_from(raw.len()).ok()?.saturating_add(1);
+    let mut inflated = flate2::read::GzDecoder::new(gz.as_slice()).take(most);
+    inflated.read_to_end(&mut back).ok()?;
+    (back == raw).then_some(gz)
+}
+
+/// The Brotli of `file` that `cargo xtask webui` left in `dir`; `None` when there is none or it is not one of
+/// `raw`: the file is then served by gzip alone.
+fn brotli(dir: &Path, file: &str, raw: &[u8]) -> Option<Vec<u8>> {
+    let path = dir.join("br").join(format!("{file}.br"));
+    println!("cargo:rerun-if-changed={}", path.display());
+    let br = std::fs::read(path).ok()?;
+    let mut back = Vec::with_capacity(raw.len());
+    let most = u64::try_from(raw.len()).ok()?.saturating_add(1);
+    let read = brotli_decompressor::Decompressor::new(br.as_slice(), 4096);
+    read.take(most).read_to_end(&mut back).ok()?;
+    (back == raw).then_some(br)
+}
+
+/// Writes file `from` of `dir` gzip-compressed as `to`; gives its bytes.
+fn compress(dir: &Path, from: &Path, to: &Path) -> Result<Vec<u8>, String> {
     println!("cargo:rerun-if-changed={}", from.display());
     let raw = std::fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
     if raw.is_empty() {
         return Err(format!("{} is empty", from.display()));
     }
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    gz.write_all(&raw).map_err(|e| e.to_string())?;
-    let gz = gz.finish().map_err(|e| e.to_string())?;
+    let gz = match ready(dir, from, &raw) {
+        Some(gz) => gz,
+        None => {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            gz.write_all(&raw).map_err(|e| e.to_string())?;
+            gz.finish().map_err(|e| e.to_string())?
+        }
+    };
     std::fs::write(to, &gz).map_err(|e| format!("{}: {e}", to.display()))?;
     Ok(raw)
 }

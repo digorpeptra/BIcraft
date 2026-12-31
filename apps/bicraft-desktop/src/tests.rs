@@ -717,7 +717,7 @@ fn decode_base64(s: &str) -> Vec<u8> {
 }
 
 /// wgpu finds an adapter and draws a frame: `cargo xtask heavy` runs this test alone first and
-/// skips the screenshot tests when it fails (docs/ci.md, "The nightly path").
+/// skips the screenshot tests when it fails (docs/dev/checks.md, "Screenshots of the desktop app").
 #[cfg(feature = "gpu-tests")]
 #[test]
 fn gpu_adapter_probe() {

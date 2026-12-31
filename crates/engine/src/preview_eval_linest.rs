@@ -34,35 +34,39 @@ struct Line {
     freedom: f64,
 }
 
-/// Numbers of a task. A sum is that of each task's, whatever the threads.
+/// Numbers of a task.
 const TASK: usize = 1 << 16;
+/// Numbers computed, then added, at once.
+const BLOCK: usize = 512;
 
 fn part(a: &[f64], t: usize) -> &[f64] {
     let from = t.saturating_mul(TASK);
     a.get(from..from.saturating_add(TASK).min(a.len())).unwrap_or(&[])
 }
 
-/// The sum of `f(x, y)` over two columns.
+/// The sum of `f(x, y)` over two columns, rounded once.
 fn summed(a: &[f64], b: &[f64], f: impl Fn(f64, f64) -> f64 + Sync) -> f64 {
     let own = |t: usize| {
-        let (mut sum, mut lost) = (0.0f64, 0.0f64);
-        for (x, y) in part(a, t).iter().zip(part(b, t)) {
-            bicraft_scan::neumaier(&mut sum, &mut lost, f(*x, *y));
+        let mut sum = bicraft_scan::RealSum::NEW;
+        let mut made = [0.0f64; BLOCK];
+        for (xs, ys) in part(a, t).chunks(BLOCK).zip(part(b, t).chunks(BLOCK)) {
+            let mut n = 0usize;
+            for (to, (x, y)) in made.iter_mut().zip(xs.iter().zip(ys)) {
+                *to = f(*x, *y);
+                n = n.saturating_add(1);
+            }
+            sum.add_all(made.get(..n).unwrap_or(&[]));
         }
-        (sum, lost)
+        sum
     };
     let tasks = a.len().div_ceil(TASK);
     if tasks <= 1 {
-        let (sum, lost) = own(0);
-        return sum + lost;
+        return own(0).value();
     }
+    let mut sum = bicraft_scan::RealSum::NEW;
     let parts = pool::map(tasks, own).unwrap_or_else(|| (0..tasks).map(own).collect());
-    let (mut sum, mut lost) = (0.0f64, 0.0f64);
-    for (s, l) in parts {
-        bicraft_scan::neumaier(&mut sum, &mut lost, s);
-        lost += l;
-    }
-    sum + lost
+    parts.iter().for_each(|s| sum.merge(s));
+    sum.value()
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {

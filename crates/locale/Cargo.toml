@@ -15,9 +15,9 @@ jiff.workspace = true
 
 [features]
 # `calendar::machine_offset_minutes`: the machine's time zone through jiff's system time zone
-# (Windows: the system zone's IANA name resolved in jiff's bundled tzdb; Unix: TZ, then
-# /etc/localtime, names resolved in /usr/share/zoneinfo).
-clock = ["jiff/tz-system", "jiff/tzdb-bundle-platform", "jiff/tzdb-zoneinfo"]
+# (Windows: the system zone's IANA name; Unix: TZ, then
+# /etc/localtime), names resolved in /usr/share/zoneinfo, else in the bundled tz database (a container has no files).
+clock = ["jiff/tz-system", "jiff/tzdb-bundle-always", "jiff/tzdb-zoneinfo"]
 
 [dev-dependencies]
 # the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)

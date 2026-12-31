@@ -232,7 +232,7 @@ impl Task {
         }
     }
 
-    fn label(self, l: Lang) -> &'static str {
+    pub(crate) fn label(self, l: Lang) -> &'static str {
         match self {
             Task::SaveAs => l.t("Save a copy as", "Enregistrer sous"),
             Task::Convert => l.t("Convert to another format", "Convertir dans un autre format"),
@@ -486,7 +486,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .frame(egui::Frame::NONE.fill(t.card))
         .show(ui, |ui| {
             // in a narrow window what cannot wrap scrolls sideways
-            let page_w = ui.available_width();
+            // (beside its own bar down, which would alone make it wider than its place)
+            let page_w = ui.available_width() - ui.spacing().scroll.allocated_width();
             let narrow = page_w < PAGE_NARROW;
             egui::ScrollArea::new([narrow, true])
                 .id_salt("bicraft-backstage-page")
@@ -571,7 +572,11 @@ fn nav_item(
     let resp = ui.interact(rect, entry_id(index), Sense::click());
     let selected = nav == Nav::Page(bs.page);
     let label = nav.label(l);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    if matches!(nav, Nav::Page(_)) {
+        widgets::is_tab(&resp, selected, label);
+    } else {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    }
     let p = ui.painter();
     let row = rect.shrink2(vec2(6.0, 1.0));
     if resp.hovered() {
@@ -901,7 +906,7 @@ fn recent_list(app: &mut App, ui: &mut Ui, query: &str, limit: usize) {
 fn place_row(ui: &mut Ui, icon: Icon, label: &str, selected: bool, width: f32) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    widgets::is_tab(&resp, selected, label);
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, CornerRadius::same(4), t.selected);
@@ -1061,8 +1066,8 @@ pub(crate) fn placement_line(p: &bicraft_env::Placement, l: Lang) -> Option<Stri
         bicraft_env::Placement::PerUser => None,
         bicraft_env::Placement::Portable { root } => Some(crate::tr!(
             l,
-            "Portable mode: settings, state and cache are kept in {folder}.",
-            "Mode portable : paramètres, état et cache sont conservés dans {folder}.",
+            "Portable mode: settings and state are kept in {folder}.",
+            "Mode portable : paramètres et état sont conservés dans {folder}.",
             folder = root.display()
         )),
         bicraft_env::Placement::PortableUnwritable { root } => Some(crate::tr!(
@@ -1074,10 +1079,68 @@ pub(crate) fn placement_line(p: &bicraft_env::Placement, l: Lang) -> Option<Stri
     }
 }
 
-/// The room of what stands beside a page's list: in a narrow window it keeps enough to be read,
-/// and the page scrolls sideways.
-fn beside_list(ui: &mut Ui) {
-    ui.set_max_width(ui.available_width().max(320.0));
+/// A row of a page's own list: its icon, its words, whether what it opens is shown, and its tooltip.
+struct ListRow<'a> {
+    icon: Icon,
+    text: &'a str,
+    on: bool,
+    tip: Option<&'a str>,
+}
+
+/// The least room for what stands beside a page's list.
+const BESIDE_LIST: f32 = 320.0;
+
+/// A page's own list, named `name`, at the left of `body`; folded into one drop-down over it where both do
+/// not fit. The row picked.
+fn with_list(
+    ui: &mut Ui,
+    name: &str,
+    width: f32,
+    rows: &[ListRow<'_>],
+    body: impl FnOnce(&mut Ui),
+) -> Option<usize> {
+    let mut picked = None;
+    if ui.available_width() < width + 35.0 + BESIDE_LIST {
+        let now = rows.iter().find(|r| r.on).map_or(name, |r| r.text);
+        egui::ComboBox::from_id_salt("bicraft-backstage-list")
+            .selected_text(now)
+            .width((ui.available_width() - 8.0).clamp(60.0, width))
+            .show_ui(ui, |ui| {
+                for (i, r) in rows.iter().enumerate() {
+                    if ui.selectable_label(r.on, r.text).clicked() {
+                        picked = Some(i);
+                    }
+                }
+            })
+            .response
+            .accessible_name(name);
+        ui.add_space(16.0);
+        body(ui);
+        return picked;
+    }
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(width + 10.0);
+            for (i, r) in rows.iter().enumerate() {
+                let resp = place_row(ui, r.icon, r.text, r.on, width);
+                let resp = match r.tip {
+                    Some(tip) => resp.on_hover_text(tip),
+                    None => resp,
+                };
+                if resp.clicked() {
+                    picked = Some(i);
+                }
+            }
+        });
+        let h = ui.available_height().max(320.0);
+        let (r, _) = ui.allocate_exact_size(vec2(1.0, h), Sense::hover());
+        ui.painter()
+            .line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, t.separator));
+        ui.add_space(24.0);
+        ui.vertical(body);
+    });
+    picked
 }
 
 /// The interface's language: its name and the list ([`language::picker`]).
@@ -1221,92 +1284,78 @@ fn home(app: &mut App, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {
 /// Browse is the Open dialog; the browser's lists the files of the server workspace.
 fn open_page(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
     let l = app.lang;
-    let t = Tokens::of(app.prefs.theme);
     let caps = app.shell.caps;
     let workspace = app.workspace();
-    let list_w = 220.0;
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(list_w + 10.0);
-            if place_row(
-                ui,
-                Icon::File,
-                l.t("Recent", "Récents"),
-                bs.place == Place::Recent,
-                list_w,
-            )
-            .clicked()
-            {
-                bs.place = Place::Recent;
-            }
-            let browse_tip = if workspace.is_some() {
-                l.t(
-                    "The files of the server workspace",
-                    "Les fichiers de l'espace de travail du serveur",
-                )
-            } else {
-                l.t(
-                    "Open a file from a folder (Ctrl+O)",
-                    "Ouvrir un fichier d'un dossier (Ctrl+O)",
-                )
-            };
-            let browse_tip = crate::chord_label::label(browse_tip, ui.ctx().os());
-            if (caps.open_files || workspace.is_some())
-                && place_row(
+    let browse_tip = if workspace.is_some() {
+        l.t(
+            "The files of the server workspace",
+            "Les fichiers de l'espace de travail du serveur",
+        )
+    } else {
+        l.t(
+            "Open a file from a folder (Ctrl+O)",
+            "Ouvrir un fichier d'un dossier (Ctrl+O)",
+        )
+    };
+    let browse_tip = crate::chord_label::label(browse_tip, ui.ctx().os());
+    let places = [
+        (Place::Recent, Icon::File, l.t("Recent", "Récents"), None, true),
+        (
+            Place::Browse,
+            Icon::Folder,
+            l.t("Browse", "Parcourir"),
+            Some(browse_tip.as_str()),
+            caps.open_files || workspace.is_some(),
+        ),
+        (
+            Place::Servers,
+            Icon::Server,
+            l.t("Servers", "Serveurs"),
+            None,
+            caps.connect,
+        ),
+    ];
+    let places: Vec<_> = places.into_iter().filter(|p| p.4).collect();
+    let rows: Vec<ListRow<'_>> = places
+        .iter()
+        .map(|(place, icon, text, tip, _)| ListRow {
+            icon: *icon,
+            text,
+            on: bs.place == *place,
+            tip: *tip,
+        })
+        .collect();
+    let picked = with_list(
+        ui,
+        l.t("Where to open from", "D'où ouvrir"),
+        220.0,
+        &rows,
+        |ui| match bs.place {
+            Place::Recent => {
+                search(
                     ui,
-                    Icon::Folder,
-                    l.t("Browse", "Parcourir"),
-                    bs.place == Place::Browse,
-                    list_w,
-                )
-                .on_hover_text(browse_tip)
-                .clicked()
-            {
-                if workspace.is_some() {
-                    bs.place = Place::Browse;
-                    app.list_files();
-                } else {
-                    app.pick_and_open();
-                }
+                    &mut bs.query,
+                    l.t("Search for a file", "Rechercher un fichier"),
+                    380.0,
+                );
+                ui.add_space(12.0);
+                heading(ui, l.t("Recent files", "Fichiers récents"));
+                let q = bs.query.clone();
+                recent_list(app, ui, &q, MAX_LIST_ROWS);
             }
-            if caps.connect
-                && place_row(
-                    ui,
-                    Icon::Server,
-                    l.t("Servers", "Serveurs"),
-                    bs.place == Place::Servers,
-                    list_w,
-                )
-                .clicked()
-            {
-                bs.place = Place::Servers;
-            }
-        });
-        let h = ui.available_height().max(320.0);
-        let (r, _) = ui.allocate_exact_size(vec2(1.0, h), Sense::hover());
-        ui.painter()
-            .line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, t.separator));
-        ui.add_space(24.0);
-        ui.vertical(|ui| {
-            beside_list(ui);
-            match bs.place {
-                Place::Recent => {
-                    search(
-                        ui,
-                        &mut bs.query,
-                        l.t("Search for a file", "Rechercher un fichier"),
-                        380.0,
-                    );
-                    ui.add_space(12.0);
-                    heading(ui, l.t("Recent files", "Fichiers récents"));
-                    let q = bs.query.clone();
-                    recent_list(app, ui, &q, MAX_LIST_ROWS);
-                }
-                Place::Browse => browse(app, ui, bs),
-                Place::Servers => servers(app, ui),
-            }
-        });
-    });
+            Place::Browse => browse(app, ui, bs),
+            Place::Servers => servers(app, ui),
+        },
+    );
+    match picked.and_then(|i| places.get(i)).map(|p| p.0) {
+        Some(Place::Browse) if workspace.is_none() => app.pick_and_open(),
+        Some(Place::Browse) => {
+            bs.place = Place::Browse;
+            app.list_files();
+        }
+        Some(place) => bs.place = place,
+        None => {}
+    }
 }
 
 /// The reports of a workspace, for a reader whose view shows none yet (nobody has opened one on the
@@ -1793,13 +1842,13 @@ fn target(app: &App, bs: &mut Backstage, ui: &mut Ui, default: &str, exts: &[&st
         bs.target = default.to_string();
     }
     let mut go = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let name = ui.label(l.t("File name", "Nom du fichier")).id;
         let r = ui
             .add(
                 crate::text_box::TextEdit::singleline(&mut bs.target)
                     .char_limit(300)
-                    .desired_width(300.0),
+                    .desired_width(ui.available_width().clamp(120.0, 300.0)),
             )
             .labelled_by(name);
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -1843,158 +1892,220 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
             .iter()
             .any(|k| x.snap.pointer(&format!("/dirty/{k}")).and_then(Value::as_bool) == Some(true))
     });
-    let list_w = 280.0;
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(list_w + 10.0);
-            for task in Task::ALL {
-                if place_row(ui, task.icon(), task.label(l), bs.task == task, list_w).clicked() && bs.task != task {
-                    bs.task = task;
-                    bs.target.clear();
-                }
-            }
-            for id in EXPORT_COMMANDS {
-                if crate::ribbon::state(app, id).is_ok()
-                    && let Some(c) = crate::registry::find(id)
-                    && place_row(ui, c.icon(), c.text(l), false, list_w).clicked()
-                {
-                    let p = crate::ribbon::prefill(app, c, None);
-                    crate::ribbon::invoke(app, id, p);
-                    app.close_backstage_now = true;
-                }
-            }
-        });
-        let h = ui.available_height().max(320.0);
-        let (r, _) = ui.allocate_exact_size(vec2(1.0, h), Sense::hover());
-        ui.painter()
-            .line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, t.separator));
-        ui.add_space(24.0);
-        ui.vertical(|ui| {
-            beside_list(ui);
-            ui.label(RichText::new(bs.task.label(l)).font(theme::bold(16.0)));
-            ui.add_space(8.0);
-            match bs.task {
-                Task::SaveAs => {
-                    dim(ui, l.t(
+    let commands: Vec<_> = EXPORT_COMMANDS
+        .iter()
+        .filter(|id| crate::ribbon::state(app, id).is_ok())
+        .filter_map(|id| crate::registry::find(id))
+        .collect();
+    let tasks = Task::ALL.iter().map(|task| ListRow {
+        icon: task.icon(),
+        text: task.label(l),
+        on: bs.task == *task,
+        tip: None,
+    });
+    let rows: Vec<ListRow<'_>> = tasks
+        .chain(commands.iter().map(|c| ListRow {
+            icon: c.icon(),
+            text: c.text(l),
+            on: false,
+            tip: None,
+        }))
+        .collect();
+    let picked = with_list(ui, l.t("Export", "Exporter"), 280.0, &rows, |ui| {
+        ui.label(RichText::new(bs.task.label(l)).font(theme::bold(16.0)));
+        ui.add_space(8.0);
+        match bs.task {
+            Task::SaveAs => {
+                dim(ui, l.t(
                         "Saves the model and the report, unsaved edits included, as a .pbix, .pbit, .pbip or .bim file: the type you choose. The new file becomes the open one.",
                         "Enregistre le modèle et le rapport, modifications comprises, en fichier .pbix, .pbit, .pbip ou .bim : le type que vous choisissez. Le nouveau fichier devient le fichier ouvert.",
                     ));
-                    ui.add_space(8.0);
-                    let ext = path.rsplit_once('.').map_or("pbip", |(_, e)| e).to_ascii_lowercase();
-                    let ext = if ["pbix", "pbit", "pbip", "bim"].contains(&ext.as_str()) { ext } else { "pbip".into() };
-                    // a project is saved in one file to send it or to open it in Power BI Desktop
-                    let (ext, suffix) = if ext == "pbip" { ("pbix".to_string(), "") } else { (ext, " (copy)") };
-                    if let Some(to) = target(app, bs, ui, &default_name(&path, &ext, suffix), &["pbix", "pbit", "pbip", "bim"]) {
-                        app.run(actions::file_save_as(&to), Then::Output(Task::SaveAs.id()));
-                    }
+                ui.add_space(8.0);
+                let ext = path
+                    .rsplit_once('.')
+                    .map_or("pbip", |(_, e)| e)
+                    .to_ascii_lowercase();
+                let ext = if ["pbix", "pbit", "pbip", "bim"].contains(&ext.as_str()) {
+                    ext
+                } else {
+                    "pbip".into()
+                };
+                // a project is saved in one file to send it or to open it in Power BI Desktop
+                let (ext, suffix) = if ext == "pbip" {
+                    ("pbix".to_string(), "")
+                } else {
+                    (ext, " (copy)")
+                };
+                if let Some(to) = target(
+                    app,
+                    bs,
+                    ui,
+                    &default_name(&path, &ext, suffix),
+                    &["pbix", "pbit", "pbip", "bim"],
+                ) {
+                    app.run(actions::file_save_as(&to), Then::Output(Task::SaveAs.id()));
                 }
-                Task::Convert => {
-                    dim(ui, l.t(
+            }
+            Task::Convert => {
+                dim(ui, l.t(
                         "Writes the saved file in another format; the open file is not touched.",
                         "Écrit le fichier enregistré dans un autre format ; le fichier ouvert n'est pas modifié.",
                     ));
-                    if dirty {
-                        ui.label(RichText::new(l.t(
+                if dirty {
+                    ui.label(RichText::new(l.t(
                             "⚠ Unsaved edits are not in the saved file: save first.",
                             "⚠ Les modifications non enregistrées ne sont pas dans le fichier : enregistrez d'abord.",
                         )).color(t.warn));
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        for (id, _, label) in CONVERT_FORMATS {
-                            if ui.selectable_label(bs.format == id, label).clicked() && bs.format != id {
-                                bs.format = id;
-                                bs.target.clear();
-                            }
+                }
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (id, _, label) in CONVERT_FORMATS {
+                        if ui.selectable_label(bs.format == id, label).clicked() && bs.format != id {
+                            bs.format = id;
+                            bs.target.clear();
                         }
-                    });
-                    ui.add_space(6.0);
-                    let ext = CONVERT_FORMATS.iter().find(|f| f.0 == bs.format).map_or("pbix", |f| f.1);
-                    let can = !path.is_empty();
-                    if !can {
-                        dim(ui, l.t("Save the file first.", "Enregistrez d'abord le fichier."));
-                    } else if app.shell.view_exports {
-                        // the browser on a server: the server converts the saved file, the browser downloads it
-                        if download_button(app, ui, l.t(
+                    }
+                });
+                ui.add_space(6.0);
+                let ext = CONVERT_FORMATS
+                    .iter()
+                    .find(|f| f.0 == bs.format)
+                    .map_or("pbix", |f| f.1);
+                let can = !path.is_empty();
+                if !can {
+                    dim(ui, l.t("Save the file first.", "Enregistrez d'abord le fichier."));
+                } else if app.shell.view_exports {
+                    // the browser on a server: the server converts the saved file, the browser downloads it
+                    if download_button(app, ui, l.t(
                             "Converts the saved file and downloads it (a project as a ZIP of its folder)",
                             "Convertit le fichier enregistré et le télécharge (un projet en ZIP de son dossier)",
                         )) {
                             let action = actions::view_export_convert(bs.format);
                             app.export_view("file.convert", action, Task::Convert.id());
                         }
-                    } else if let Some(to) = target(app, bs, ui, &default_name(&path, ext, ""), &[ext]) {
-                        let fmt = bs.format;
-                        app.run(actions::file_convert(&path, &to, fmt), Then::Output(Task::Convert.id()));
-                    }
+                } else if let Some(to) = target(app, bs, ui, &default_name(&path, ext, ""), &[ext]) {
+                    let fmt = bs.format;
+                    app.run(
+                        actions::file_convert(&path, &to, fmt),
+                        Then::Output(Task::Convert.id()),
+                    );
                 }
-                Task::Redact => redact(app, ui, bs, &path, dirty),
-                Task::Document => document(app, ui, bs, &path),
-                Task::Render => {
-                    let names = app.page_names();
-                    let page = names.get(app.active_page()).cloned();
-                    match page {
-                        None => dim(ui, l.t("This file has no report page.", "Ce fichier n'a pas de page de rapport.")),
-                        Some((name, label, _)) => {
-                            dim(ui, &crate::tr!(l, "Draws the page shown: “{label}”.", "Dessine la page affichée : “{label}”.", label = clip(&label, 80)));
-                            ui.add_space(8.0);
-                            if app.shell.view_exports {
-                                // the browser on a server: the page as this view shows it, downloaded
-                                if download_button(app, ui, l.t(
+            }
+            Task::Redact => redact(app, ui, bs, &path, dirty),
+            Task::Document => document(app, ui, bs, &path),
+            Task::Render => {
+                let names = app.page_names();
+                let page = names.get(app.active_page()).cloned();
+                match page {
+                    None => dim(
+                        ui,
+                        l.t(
+                            "This file has no report page.",
+                            "Ce fichier n'a pas de page de rapport.",
+                        ),
+                    ),
+                    Some((name, label, _)) => {
+                        dim(
+                            ui,
+                            &crate::tr!(
+                                l,
+                                "Draws the page shown: “{label}”.",
+                                "Dessine la page affichée : “{label}”.",
+                                label = clip(&label, 80)
+                            ),
+                        );
+                        ui.add_space(8.0);
+                        if app.shell.view_exports {
+                            // the browser on a server: the page as this view shows it, downloaded
+                            if download_button(
+                                app,
+                                ui,
+                                l.t(
                                     "Draws the page as you see it and downloads the PNG",
                                     "Dessine la page telle que vous la voyez et télécharge le PNG",
-                                )) {
-                                    let mut a = actions::view_export_png(&name);
-                                    actions::put_scroll(&mut a, &app.scroll);
-                                    app.export_view("report.render", a, Task::Render.id());
+                                ),
+                            ) {
+                                let mut a = actions::view_export_png(&name);
+                                actions::put_scroll(&mut a, &app.scroll);
+                                app.export_view("report.render", a, Task::Render.id());
+                            }
+                        } else {
+                            let safe: String = label
+                                .chars()
+                                .map(|c| {
+                                    if c.is_alphanumeric() || c == ' ' || c == '-' {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .take(60)
+                                .collect();
+                            let def = format!(
+                                "{}.png",
+                                if safe.trim().is_empty() {
+                                    "page"
+                                } else {
+                                    safe.trim()
                                 }
-                            } else {
-                                let safe: String = label
-                                    .chars()
-                                    .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' })
-                                    .take(60)
-                                    .collect();
-                                let def = format!("{}.png", if safe.trim().is_empty() { "page" } else { safe.trim() });
-                                if let Some(to) = target(app, bs, ui, &def, &["png"]) {
-                                    let then = exported(app, Task::Render, &to);
-                                    let mut c = actions::report_render(&name, &to);
-                                    actions::put_scroll(&mut c.params, &app.scroll);
-                                    app.run(c, then);
-                                }
+                            );
+                            if let Some(to) = target(app, bs, ui, &def, &["png"]) {
+                                let then = exported(app, Task::Render, &to);
+                                let mut c = actions::report_render(&name, &to);
+                                actions::put_scroll(&mut c.params, &app.scroll);
+                                app.run(c, then);
                             }
                         }
                     }
                 }
-                Task::Pdf => export_pdf(app, ui, bs, &path),
-                Task::Print => print(app, ui, bs, &path),
-                Task::Data => data_setting(app, ui),
-                Task::Compare => {
-                    dim(ui, l.t(
+            }
+            Task::Pdf => export_pdf(app, ui, bs, &path),
+            Task::Print => print(app, ui, bs, &path),
+            Task::Data => data_setting(app, ui),
+            Task::Compare => {
+                dim(ui, l.t(
                         "Compares the saved file with another one through the model: tables, measures, pages, visuals.",
                         "Compare le fichier enregistré avec un autre à travers le modèle : tables, mesures, pages, visuels.",
                     ));
-                    dim(ui, l.t(
+                dim(ui, l.t(
                         "Open the older version and choose the newer one: + is what the newer one adds, - what it no longer has.",
                         "Ouvrez la version la plus ancienne et choisissez la plus récente : + est ce que la plus récente ajoute, - ce qu'elle n'a plus.",
                     ));
-                    ui.add_space(8.0);
-                    let other = if app.shell.pick_file.is_some() {
-                        let go = widgets::primary(ui, l.t("Choose a file…", "Choisir un fichier…"), !path.is_empty(), l.t("Save the file first.", "Enregistrez d'abord le fichier.")).clicked();
-                        app.pick_file_at(egui::Id::unique("backstage.compare"), go)
-                            .map(|p| p.display().to_string())
-                    } else {
-                        target(app, bs, ui, "", &[])
-                    };
-                    if let Some(b) = other
-                        && !path.is_empty()
-                    {
-                        app.run(actions::file_diff(&path, &b), Then::Output(Task::Compare.id()));
-                    }
+                ui.add_space(8.0);
+                let other = if app.shell.pick_file.is_some() {
+                    let go = widgets::primary(
+                        ui,
+                        l.t("Choose a file…", "Choisir un fichier…"),
+                        !path.is_empty(),
+                        l.t("Save the file first.", "Enregistrez d'abord le fichier."),
+                    )
+                    .clicked();
+                    app.pick_file_at(egui::Id::unique("backstage.compare"), go)
+                        .map(|p| p.display().to_string())
+                } else {
+                    target(app, bs, ui, "", &[])
+                };
+                if let Some(b) = other
+                    && !path.is_empty()
+                {
+                    app.run(actions::file_diff(&path, &b), Then::Output(Task::Compare.id()));
                 }
             }
-            ui.add_space(14.0);
-            output(app, ui, bs.task);
-        });
+        }
+        ui.add_space(14.0);
+        output(app, ui, bs.task);
     });
+    let Some(i) = picked else { return };
+    if let Some(task) = Task::ALL.get(i) {
+        if bs.task != *task {
+            bs.task = *task;
+            bs.target.clear();
+        }
+    } else if let Some(c) = i.checked_sub(Task::ALL.len()).and_then(|i| commands.get(i)) {
+        let p = crate::ribbon::prefill(app, c, None);
+        crate::ribbon::invoke(app, c.id, p);
+        app.close_backstage_now = true;
+    }
 }
 
 /// Redact a copy for sharing (`file.redact`): the saved file written without its queries, comments and
@@ -2158,8 +2269,8 @@ fn document(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
         &mut bs.doc_m,
         "redact",
         l.t(
-            "Servers, databases, paths and URLs replaced by placeholders",
-            "Serveurs, bases, chemins et URL remplacés par des valeurs de remplacement",
+            "Its shape alone: functions and the model's names, every other text, number and name replaced",
+            "Sa forme seule : les fonctions et les noms du modèle, tout autre texte, nombre ou nom étant remplacé",
         ),
     );
     ui.radio_value(&mut bs.doc_m, "omit", l.t("Left out", "Omis"));
@@ -2600,6 +2711,7 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                     let r = ui.label(RichText::new(&text).color(t.text));
                     crate::keyboard::live_region(ui.ctx(), r.id, &text);
                     redacted_left_out(ui, v, l);
+                    redacted_unchecked(ui, v, l);
                     redacted_places(ui, v, l);
                 } else {
                     // a view's export (the browser on a server) names the file downloaded

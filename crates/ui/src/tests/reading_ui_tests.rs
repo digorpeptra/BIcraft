@@ -612,8 +612,17 @@ fn a_reader_picks_a_slicers_item_from_the_keyboard() {
         h.state_mut().keyboard.keyboard = true;
         h.ctx.memory_mut(|m| m.request_focus(on_slicer));
         steps(&mut h, 3);
+        // the keys that go inside are said while the focus is on it, nothing else on the page tells them
+        let told = |h: &Harness<'_, App>| {
+            h.root().children_recursive().any(|n| {
+                let said = n.accesskit_node().description();
+                said.is_some_and(|d| d.contains("goes into this visual"))
+            })
+        };
+        assert!(told(&h), "{chrome:?}");
         key(&mut h, Key::ArrowRight, Modifiers::COMMAND);
         steps(&mut h, 3);
+        assert!(!told(&h), "{chrome:?}: inside already");
         let item = |h: &Harness<'_, App>| {
             h.root()
                 .children_recursive()
@@ -675,4 +684,40 @@ fn an_amount_past_the_largest_one_is_in_the_visuals_description() {
         d.is_some_and(|d| d.contains("Past the largest amount"))
     };
     assert_eq!(h.root().children_recursive().filter(described).count(), 1);
+}
+
+/// The point selected in a chart that a slicer then takes away still filters the page: the window says so in every
+/// view, and clears it (gap G618).
+#[test]
+fn a_selected_point_no_longer_shown_is_said_and_cleared() {
+    let session = || {
+        let mut s = reading_session();
+        let page = s.report.as_ref().unwrap().pages[0].name.clone();
+        let card = json!({"page": page, "field": "Sales[Category]"});
+        s.execute("page.filter", &card).unwrap();
+        let chart = json!({"page": page, "visual_type": "clusteredColumnChart", "x": 20, "y": 200, "width": 300,
+            "height": 200, "fields": [{"role": "Category", "field": "Sales[Category]"}, {"role": "Y", "field": "[Total]"}]});
+        let chart = s.execute("visual.add", &chart).unwrap()["visual"].clone();
+        let select =
+            json!({"action": "select", "page": page, "visual": chart, "point": [{"c": 0, "v": "Wheels"}]});
+        s.execute("view.interact", &select).unwrap();
+        s.dirty = false;
+        s.report_dirty = false;
+        s
+    };
+    for chrome in [Chrome::Full, Chrome::Viewer] {
+        let mut h = open_with(engine_shell(Caps::DESKTOP, session), |a| a.chrome = chrome);
+        let clear = "Clear the selection";
+        assert!(h.query_by_label(clear).is_none(), "its mark is lit");
+        // (the slicer lists the point's own category: the Filters pane changes it)
+        let page = pages(&h)[0].0.clone();
+        let toys = json!({"action": "filter", "page": page, "field": "Sales[Category]", "in": ["Toys"]});
+        h.state_mut().interact(toys);
+        wait(&mut h, "the banner", |h| h.query_by_label(clear).is_some());
+        assert!(h.query_by_label_contains("“Wheels”").is_some());
+        h.get_by_label(clear).click();
+        wait(&mut h, "the card of the slicer alone", |h| {
+            h.query_by_label(clear).is_none() && slicer_and_card(h).1 == json!([[5]])
+        });
+    }
 }

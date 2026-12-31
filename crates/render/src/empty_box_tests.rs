@@ -242,3 +242,44 @@ fn sheets() {
         }
     }
 }
+
+/// G1086: why a shape map has no map, whole in a visual of the usual size.
+#[test]
+fn a_shape_map_without_a_map_says_all_of_it() {
+    let o = RenderOptions {
+        system_fonts: false,
+        text_dump: true,
+        ..RenderOptions::default()
+    };
+    let (texts, _) = drawn(visual("shapeMap", false, "one row", 240.0, 160.0), &o);
+    let whole = "Choose World countries (Natural Earth) or add a custom map";
+    assert!(texts.contains(whole), "{texts}");
+}
+
+/// G1087: a value is whole however narrow the classic KPI, and keeps the size seen in Desktop at 200 px.
+#[test]
+fn a_narrow_kpi_shows_its_whole_value() {
+    let o = RenderOptions {
+        system_fonts: false,
+        text_dump: true,
+        ..RenderOptions::default()
+    };
+    let value = |w: f64, h: f64| {
+        let mut v = visual("kpi", false, "one row", w, h);
+        v["fields"] = json!([{"role": "Indicator", "kind": "measure", "table": "T", "name": "V"},
+            {"role": "TrendLine", "kind": "column", "table": "T", "name": "K"}]);
+        v["data"] = json!({"status": "ok", "rows": [["a", 253_460.0], ["b", 253_460.0]], "columns": [
+            {"name": "K", "role": "TrendLine", "kind": "column", "data_type": "string"},
+            {"name": "V", "role": "Indicator", "kind": "measure"}]});
+        let img = page(vec![v], w, h, &o);
+        let run = img.texts.iter().find(|t| t.text == "253.46K").cloned();
+        run.unwrap_or_else(|| panic!("{:?}", img.texts))
+    };
+    let narrow = value(120.0, 80.0);
+    assert!(
+        !narrow.clipped && narrow.x >= 0.0 && narrow.x + narrow.w <= 120.0,
+        "{narrow:?}"
+    );
+    let (seen, larger) = (value(200.0, 165.0), value(400.0, 330.0));
+    assert!(seen.size == larger.size && narrow.size < seen.size, "{seen:?}");
+}

@@ -339,7 +339,7 @@ fn packed(expr: &str, opts: &SourceOptions, columns: Option<&[Column]>, taken: &
                 Error::LimitExceeded("stopped".into())
             })
         };
-        load_m_chunks(expr, opts, &mut sink)
+        fast_chunks(expr, opts, &mut sink)
     };
     if let (Err(Error::LimitExceeded(stop)), Some(e)) = (&outcome, failed)
         && stop == "stopped"

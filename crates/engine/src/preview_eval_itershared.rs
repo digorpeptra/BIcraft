@@ -1,5 +1,5 @@
 //! Row iterators shared by the filter contexts that differ by the codes of a few columns
-//! (`docs/storage-engine.md`, "Iterators shared between contexts"; G643).
+//! (`docs/dev/engine.md`, "Expressions computed by blocks"; G643).
 //! Role: reuse table measure (fast-path)
 //!
 //! `SUMX(Mark, Mark[Mark of 20] * Mark[Weight])` for each subject of each pupil: the general

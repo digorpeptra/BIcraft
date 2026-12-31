@@ -26,6 +26,11 @@ pub(super) fn to_f64(n: i64) -> f64 {
     n as f64 / SCALE
 }
 
+/// The number that `x`, of units by units, stands for.
+pub(super) fn of_squares(x: f64) -> f64 {
+    x / (SCALE * SCALE)
+}
+
 /// The number of an amount of any size, in units.
 pub(super) fn wide_to_f64(n: i128) -> f64 {
     n as f64 / SCALE

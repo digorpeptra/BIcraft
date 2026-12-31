@@ -1,6 +1,6 @@
 //! Fuzz smoke test: mutated Trino answers (the JSON pages of the client protocol, an `error`
 //! among them) must give `Err` or rows, never a panic, a hang or an unbounded allocation.
-//! Mirrors the `trino_pages` cargo-fuzz target (docs/fuzzing.md).
+//! Mirrors the `trino_pages` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 /// The reader over one input (shared logic with the fuzz target), at most 10 000 rows.
 fn exercise(data: &[u8]) {

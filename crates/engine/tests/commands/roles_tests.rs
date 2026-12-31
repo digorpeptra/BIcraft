@@ -1,4 +1,4 @@
-//! Reader access (`docs/auth.md`, "Roles"): every command's [`Effect`] is pinned here, so a new
+//! Reader access (`docs/dev/auth.md`, "Roles"): every command's [`Effect`] is pinned here, so a new
 //! command (mutating by default) has to be classified on purpose, and the reader checks of
 //! [`Session::reader_check`] are exercised on real sessions.
 
@@ -29,6 +29,7 @@ const READ: &[&str] = &[
     "visual.records",
     "visual.rows",
     "visual.analyze",
+    "visual.propose_icons",
     "visual.explain_anomaly",
     "recovery.list",
     "file.inspect",
@@ -82,6 +83,7 @@ const READ: &[&str] = &[
     "visual.options",
     "visual.copy",
     "theme.get",
+    "identity.list",
     "edit.history",
     "view.interactions",
     "report_measure.list",
@@ -164,10 +166,12 @@ const MUTATING: &[&str] = &[
     "visual.rename_field", "visual.show_value_as", "visual.show_items_no_data", "visual.calculation.add", "visual.calculation.set",
     "visual.calculation.remove", "visual.bind_hierarchy",
     "textbox.add", "textbox.set", "image.add", "image.set", "shape_map.set_map", "visual.import_custom", "visual.remove_custom", "visual.scaffold", "visual.build", "visual.pack", "visual.export_bicraft_visual", "visual.set_spec", "visual.set_bicraft_visual", "visual.set_data_format", "visual.add_sparkline", "visual.edit_sparkline", "button.add", "shape.add", "icon.add", "icon.set", "visual.set_action", "page.format", "page.format_filter_pane",
-    "visual.format", "visual.axis", "visual.analytics", "visual.small_multiples",
-    "visual.tooltip_page", "page.set_type", "page.interactions", "report.settings", "report.pause_visuals", "report.refresh_visuals", "visual.refresh", "report.query_reduction", "report.add_apply_all_slicers", "visual.order", "visual.drill_filter", "view.keep_drill", "visual.expand", "visual.toggle_node",
-    "visual.cut", "visual.paste", "visual.copy_format", "visual.duplicate", "visual.move", "visual.align", "visual.group", "visual.ungroup",
-    "visual.mobile", "visual.mobile_format", "visual.mobile_auto", "visual.mobile_remove_all", "visual.series", "visual.conditional", "theme.set", "theme.import",
+    "visual.format", "visual.icons", "visual.axis", "visual.analytics", "visual.small_multiples",
+    "visual.tooltip_page", "page.set_type", "page.interactions", "report.settings", "report.pause_visuals", "report.refresh_visuals", "visual.refresh", "report.query_reduction", "report.add_apply_all_slicers", "visual.order", "visual.drill_filter", "view.keep_drill", "visual.expand", "visual.toggle_node", "visual.set_events", "visual.add_event",
+    "visual.cut", "visual.paste", "visual.replace_fields", "visual.copy_format", "visual.duplicate", "visual.move", "visual.align", "visual.group", "visual.ungroup",
+    "visual.mobile", "visual.mobile_format", "visual.mobile_auto", "visual.mobile_remove_all", "visual.series", "visual.conditional", "visual.heat_grid", "theme.set", "theme.import",
+    "zones.same", "zones.align", "visual.icons",
+    "identity.apply", "identity.save", "identity.delete", "identity.import", "identity.export",
     "theme.export", "theme.remove", "theme.set_colors", "theme.set_text_classes", "theme.customize",
     "report.print", "query.export", "query.export_template", "source.export_pbids",
     "theme.set_visual_style", "dax.clear_cache", "model.refresh", "edit.undo", "edit.redo",
@@ -185,6 +189,8 @@ const MUTATING: &[&str] = &[
     "view.set_direct_query",
     // this user's own setting and files, which a server refuses to all
     "view.kept",
+    // macros: an editor's edits, and files the workspace's editors share
+    "macro.record", "macro.stop", "macro.list", "macro.get", "macro.check", "macro.run", "macro.save", "macro.edit", "macro.remove",
 ];
 
 fn expected(id: &str) -> Option<Effect> {

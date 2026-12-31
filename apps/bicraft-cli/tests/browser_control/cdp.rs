@@ -268,6 +268,31 @@ impl Tab {
         self.send(&s, "Emulation.setDeviceMetricsOverride", size);
     }
 
+    /// Shows the page as a phone held upright does, worked with a finger, and runs `script` in each page
+    /// opened from now on, before its own.
+    pub fn as_a_phone(&mut self, (width, height): (f64, f64), density: f64, script: &str) {
+        let s = self.main.clone();
+        let size = json!({"width": width, "height": height, "deviceScaleFactor": density, "mobile": true});
+        self.send(&s, "Emulation.setDeviceMetricsOverride", size);
+        self.takes_a_finger(true);
+        self.send(&s, "Page.enable", json!({}));
+        let run = json!({"source": script});
+        self.send(&s, "Page.addScriptToEvaluateOnNewDocument", run);
+    }
+
+    /// Goes to `url`.
+    pub fn go(&mut self, url: &str) {
+        let s = self.main.clone();
+        self.send(&s, "Page.navigate", json!({"url": url}));
+    }
+
+    /// What is on screen, as a PNG in base64.
+    pub fn seen(&mut self) -> String {
+        let s = self.main.clone();
+        let r = self.send(&s, "Page.captureScreenshot", json!({"format": "png"}));
+        r["data"].as_str().unwrap().to_string()
+    }
+
     /// Works the page with a finger instead of a mouse from now on, or no longer.
     pub fn takes_a_finger(&mut self, on: bool) {
         let s = self.main.clone();
