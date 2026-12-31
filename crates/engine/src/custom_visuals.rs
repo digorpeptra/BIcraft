@@ -531,10 +531,8 @@ pub(crate) fn in_folder(path: &str, name: &str) -> bool {
         .is_some_and(|h| h.eq_ignore_ascii_case(&head))
 }
 
-/// `visual.import_custom {path | data}`: registers a `.pbiviz` package in the report.
-pub(crate) fn visual_import_custom(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["path", "data"])?;
-    let bytes = package_bytes(p)?;
+/// Refuses a report whose custom visuals cannot be written.
+fn takes_packages(s: &Session) -> Result<(), String> {
     report_ref(s)?;
     if crate::convert::source_is_legacy(s) {
         return Err(
@@ -543,28 +541,56 @@ pub(crate) fn visual_import_custom(s: &mut Session, p: &Value) -> Result<Value, 
                 .into(),
         );
     }
-    let viz = bicraft_pbix::pbiviz::read_pbiviz(&bytes)?;
-    let (_, r) = crate::report::parts(s)?;
+    Ok(())
+}
+
+/// Puts the package `guid` in the report in place of the one it has, its metadata in file `item` of its
+/// `resources/`; returns whether it had one.
+fn register(r: &mut Report, guid: &str, item: &str, files: Vec<(String, Vec<u8>)>) -> Result<bool, String> {
     let mut list = packages_of(r)?;
-    let guid = viz.guid.clone();
     let replaced =
-        list.iter().any(|x| is_package_of(x, &guid)) || r.resources.iter().any(|x| in_folder(&x.path, &guid));
-    list.retain(|x| !is_package_of(x, &guid));
+        list.iter().any(|x| is_package_of(x, guid)) || r.resources.iter().any(|x| in_folder(&x.path, guid));
+    list.retain(|x| !is_package_of(x, guid));
     // the item is named as its file: Desktop 2.159's save writes an item's name as its path
     // (pbix-package.md, "Custom visuals")
     list.push(json!({
         "name": guid,
         "type": "CustomVisual",
-        "items": [{"name": viz.metadata_item, "path": viz.metadata_item, "type": "CustomVisualMetadata"}],
+        "items": [{"name": item, "path": item, "type": "CustomVisualMetadata"}],
     }));
     crate::rich::set_packages(r, list);
-    r.resources.retain(|x| !in_folder(&x.path, &guid));
-    let mut files = Vec::new();
-    for (rel, data) in viz.files {
+    r.resources.retain(|x| !in_folder(&x.path, guid));
+    for (rel, bytes) in files {
         let path = format!("{PREFIX}{guid}/{rel}");
-        files.push(json!({"path": path, "bytes": data.len()}));
-        r.resources.push(bicraft_report::Resource { path, bytes: data });
+        r.resources.push(bicraft_report::Resource { path, bytes });
     }
+    Ok(replaced)
+}
+
+/// Registers in the session's report the package of one of BIcraft's visuals by its `files`, as importing the
+/// `.pbiviz` made of them does, without zipping them to read them again.
+pub(crate) fn embed(s: &mut Session, guid: &str, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    takes_packages(s)?;
+    let (_, r) = crate::report::parts(s)?;
+    register(r, guid, &format!("{guid}.pbiviz.json"), files.to_vec())?;
+    s.report_dirty = true;
+    Ok(())
+}
+
+/// `visual.import_custom {path | data}`: registers a `.pbiviz` package in the report.
+pub(crate) fn visual_import_custom(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["path", "data"])?;
+    let bytes = package_bytes(p)?;
+    takes_packages(s)?;
+    let viz = bicraft_pbix::pbiviz::read_pbiviz(&bytes)?;
+    let guid = viz.guid.clone();
+    let files: Vec<Value> = viz
+        .files
+        .iter()
+        .map(|(rel, data)| json!({"path": format!("{PREFIX}{guid}/{rel}"), "bytes": data.len()}))
+        .collect();
+    let (_, r) = crate::report::parts(s)?;
+    let replaced = register(r, &guid, &viz.metadata_item, viz.files)?;
     let mut warnings = viz.warnings;
     if replaced {
         warnings.push(format!(

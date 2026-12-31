@@ -1,5 +1,5 @@
 //! OIDC / OAuth 2.1 issuers: discovery, JWKS fetch and caching with key rotation, and the
-//! validation of one bearer JWT (docs/auth.md, "OIDC").
+//! validation of one bearer JWT (docs/dev/auth.md, "OIDC").
 
 use std::collections::HashMap;
 use std::sync::Mutex;

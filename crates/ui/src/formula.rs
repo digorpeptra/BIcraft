@@ -1,5 +1,5 @@
-//! The DAX formula bar under the ribbon, as Power BI Desktop has it (docs/design.md §13,
-//! docs/desktop.md "Formula bar"): it appears when a measure, a calculated column or a
+//! The DAX formula bar under the ribbon, as Power BI Desktop has it (docs/dev/design.md §13,
+//! docs/dev/desktop.md "Formula bar"): it appears when a measure, a calculated column or a
 //! calculated table is selected (the Data pane, a Build pane well, the model diagram), shows
 //! `Name = <DAX>` in a monospace editor with the DAX colours of the theme, one line or expanded
 //! (the chevron), and commits through the engine's commands: `measure.set` (expression and
@@ -1450,7 +1450,7 @@ fn find_ui(app: &mut App, ui: &mut Ui, read_only: bool, t: &Tokens) {
     } else {
         nothing
     };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add_space(56.0);
         let label = ui.label(RichText::new(l.t("Find", "Rechercher")).size(12.0).color(t.text));
         let r = ui.add(
@@ -1555,7 +1555,13 @@ fn find_ui(app: &mut App, ui: &mut Ui, read_only: bool, t: &Tokens) {
     }
 }
 
-/// The bar, under the ribbon (nothing when no object with a formula is selected).
+/// The width under which the bar has two rows, the formula over its table, format and buttons: it stands
+/// between the panes.
+const NARROW: f32 = 800.0;
+/// Height of a row of controls of the bar.
+const CONTROLS: f32 = 26.0;
+
+/// The bar, under the ribbon and beside the panes (nothing when no object with a formula is selected).
 pub fn show(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     follow(app, &ctx);
@@ -1576,8 +1582,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     };
     let note = !app.formula.diagnostics.is_empty() || app.formula.error.is_some();
     let editor_h = row * shown as f32 + 8.0;
-    let find = if app.formula.find.is_some() { 26.0 } else { 0.0 };
-    let h = editor_h + 10.0 + if note { 20.0 } else { 0.0 } + find;
+    let narrow = ui.available_width() < NARROW;
+    let rows = if narrow { 2.0 } else { 1.0 };
+    let find = if app.formula.find.is_some() {
+        CONTROLS * rows
+    } else {
+        0.0
+    };
+    let h = editor_h + 10.0 + if note { 20.0 } else { 0.0 } + find + CONTROLS * (rows - 1.0);
     let r = egui::Panel::top("bicraft-formula-bar")
         .exact_size(h)
         .frame(
@@ -1585,11 +1597,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .fill(t.chrome)
                 .inner_margin(egui::Margin::symmetric(8, 5)),
         )
-        .show(ui, |ui| bar_ui(app, ui, editor_h, &t));
+        .show(ui, |ui| bar_ui(app, ui, editor_h, narrow, &t));
     crate::keyboard::section(app, ui, crate::keyboard::Section::Formula, r.response.rect);
 }
 
-fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
+fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, narrow: bool, t: &Tokens) {
     let l = app.lang;
     let Some(target) = app.formula.target.clone() else {
         return;
@@ -1605,36 +1617,13 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
     let mut act_find = false;
     // the bar's own area: a click there (its buttons) does not commit on focus loss
     let bar_rect = ui.max_rect().expand(6.0);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let cancel_tip = l.t("Cancel (Esc)", "Annuler (Échap)");
-        if icon_button(ui, Icon::Close, cancel_tip, true).clicked() {
-            act_cancel = true;
-        }
-        let commit_tip = l.t("Commit (Enter)", "Valider (Entrée)");
-        // what a greyed button of the bar waits for
-        let locked = match &editable {
-            Err(why) => crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why),
-            Ok(()) => l.t("Loading…", "Chargement…").to_string(),
-        };
-        let can = !read_only && dirty;
-        let r = icon_button(ui, Icon::Check, commit_tip, can);
-        let why = if read_only {
-            locked.clone()
-        } else {
-            l.t("The formula has not changed.", "La formule n'a pas changé.")
-                .to_string()
-        };
-        if r.why(can, why).clicked() {
-            act_commit = true;
-        }
-        // the right side: home table and format, the properties, the chevron
-        let side = 296.0;
-        let w = (ui.available_width() - side).max(120.0);
-        let (c, p) = editor(app, ui, w, editor_h, read_only, t, bar_rect);
-        act_commit |= c;
-        act_cancel |= p;
-        ui.add_space(4.0);
+    // what a greyed button of the bar waits for
+    let locked = match &editable {
+        Err(why) => crate::tr!(l, "Unavailable: {why}", "Indisponible : {why}", why),
+        Ok(()) => l.t("Loading…", "Chargement…").to_string(),
+    };
+    // home table and format, the properties, the chevron: at the right, else under the formula
+    let mut side = |app: &mut App, ui: &mut Ui| {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 icons::paint(
@@ -1672,7 +1661,7 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
                     l.t("Format DAX", "Mettre en forme le DAX"),
                     !read_only,
                 )
-                .why(!read_only, locked)
+                .why(!read_only, locked.clone())
                 .clicked()
                 {
                     act_format = true;
@@ -1723,7 +1712,42 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
                 );
             }
         });
+    };
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let cancel_tip = l.t("Cancel (Esc)", "Annuler (Échap)");
+        if icon_button(ui, Icon::Close, cancel_tip, true).clicked() {
+            act_cancel = true;
+        }
+        let commit_tip = l.t("Commit (Enter)", "Valider (Entrée)");
+        let can = !read_only && dirty;
+        let r = icon_button(ui, Icon::Check, commit_tip, can);
+        let why = if read_only {
+            locked.clone()
+        } else {
+            l.t("The formula has not changed.", "La formule n'a pas changé.")
+                .to_string()
+        };
+        if r.why(can, why).clicked() {
+            act_commit = true;
+        }
+        let taken = if narrow { 12.0 } else { 296.0 };
+        let w = (ui.available_width() - taken).max(120.0);
+        let (c, p) = editor(app, ui, w, editor_h, read_only, t, bar_rect);
+        act_commit |= c;
+        act_cancel |= p;
+        if !narrow {
+            ui.add_space(4.0);
+            side(app, ui);
+        }
     });
+    if narrow {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add_space(56.0);
+            side(app, ui);
+        });
+    }
     if app.formula.find.is_some() {
         find_ui(app, ui, read_only, t);
     }
@@ -2079,6 +2103,7 @@ fn editor(
     // the name part (before the first =) gets no suggestions
     let in_name = |cb: usize| bar.expr_at().is_none_or(|at| cb < at);
     if (changed || explicit)
+        && !read_only
         && let Some(cb) = cursor_byte
     {
         let cx = if in_name(cb) {

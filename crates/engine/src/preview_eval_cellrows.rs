@@ -1,5 +1,5 @@
 //! A condition over the rows of a fact table that reads a value of the cell
-//! (`docs/storage-engine.md`, "Filters over the fact table"; G239): the sales above the month's
+//! (`docs/dev/storage-engine.md`, "Filters over the fact table"; G239): the sales above the month's
 //! average, `CALCULATE([Amount], FILTER(Sales, Sales[Amount] > AVERAGE(Sales[Amount])))` by month.
 //! Role: evaluate measure cell (fast-path)
 //!

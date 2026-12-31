@@ -1,6 +1,6 @@
 //! Sums of doubles without an error: the values are added as the whole multiples of a power of two they
 //! are, and the sum is rounded once, to the nearest double. It is then the same whatever the order of the
-//! values, the number of threads and the way they are grouped (`docs/storage-engine.md`, "Sums of
+//! values, the number of threads and the way they are grouped (`docs/dev/storage-engine.md`, "Sums of
 //! doubles"; G493, G772).
 //!
 //! - [`RealSum`] adds any doubles one at a time: in 128 bits beside the first one, which nearly every
@@ -38,7 +38,7 @@ const PART: i32 = 45;
 
 /// A finite double as `whole × 2^power`.
 #[inline(always)]
-fn parts(x: f64) -> (i64, i32) {
+pub(crate) fn parts(x: f64) -> (i64, i32) {
     let bits = x.to_bits();
     let exponent = ((bits >> 52) & 0x7FF) as i32;
     let fraction = (bits & ((1 << 52) - 1)) as i64;
@@ -157,6 +157,14 @@ impl Digits {
             *a = a.wrapping_add(b);
         }
         self.carry();
+    }
+
+    fn opposite(&self) -> Digits {
+        let mut d = self.clone();
+        d.carry();
+        d.digits.iter_mut().for_each(|x| *x = x.wrapping_neg());
+        d.carry();
+        d
     }
 
     /// The nearest double, the even one of two as near.
@@ -333,6 +341,21 @@ impl RealSum {
             all.digits.merge(&w.digits);
             all.other += w.other;
         }
+    }
+
+    /// Takes off every value `other` was given, all of them finite and given to this sum too: what is left is as
+    /// exact as if they had never been added.
+    pub fn take_off(&mut self, other: &RealSum) {
+        self.merge(&RealSum {
+            held: other.held.saturating_neg(),
+            unit: other.unit,
+            all: other.all.as_ref().map(|w| {
+                Box::new(Wider {
+                    digits: w.digits.opposite(),
+                    other: -w.other,
+                })
+            }),
+        });
     }
 
     /// The double nearest to the sum (the even one of two as near; 0 for a sum of nothing, or of zeros of any
@@ -777,6 +800,25 @@ impl Grid {
             }
         }
         Some(g)
+    }
+
+    /// [`Grid::of`], every value taken whatever the first ones are, and the largest looked at once.
+    pub(crate) fn of_all(values: impl Iterator<Item = f64>) -> Option<Grid> {
+        let (mut unit, mut most) = (i32::MAX, 0u64);
+        for x in values {
+            let bits = x.to_bits() & (u64::MAX >> 1);
+            most = most.max(bits);
+            if bits != 0 {
+                let (whole, power) = parts(f64::from_bits(bits));
+                unit = unit.min(power + whole.trailing_zeros() as i32);
+            }
+        }
+        let most = f64::from_bits(most);
+        if !most.is_finite() {
+            return None;
+        }
+        let top = Grid::of([most])?.top;
+        Some(Grid { unit, top })
     }
 
     /// The grid of the values of both.

@@ -68,7 +68,7 @@ pub mod flag {
 pub const BINARY_CHARSET: u16 = 63;
 
 /// How values are read, from the options of `MySQL.Database`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReadOptions {
     /// `TreatTinyAsBoolean` (default true): `TINYINT(1)` is `logical`.
     pub tiny_as_logical: bool,

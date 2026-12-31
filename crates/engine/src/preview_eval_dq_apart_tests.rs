@@ -3,6 +3,7 @@
 //! read live as imported, and where one of its columns is live beside an imported one (G1204).
 
 use super::*;
+use crate::preview::filters::{Applied, CmpOp, Cond, Item, Operand, Val};
 
 const TAGS: [(&str, i64); 6] = [
     ("É", 400),
@@ -13,9 +14,13 @@ const TAGS: [(&str, i64); 6] = [
     ("X", 3),
 ];
 
-/// A sale of each tag in 2020, of the product named as it, and one of 1 in 2022.
+/// A sale of each tag in 2020, of the product named as it, and one of 1 in 2022; two grades, tied to nothing.
 fn sales() -> Few {
     let mut d = Few::new();
+    for (id, grade) in [(1, 1), (2, 3)] {
+        let cells = [("Id", CellValue::Int(id)), ("Grade", CellValue::Int(grade))];
+        d.row("Info", &cells);
+    }
     for (day, year) in [(44_180.0, 2020), (44_562.0, 2022)] {
         let day = CellValue::DateTime(day);
         d.row("Cal", &[("Date", day), ("Year", CellValue::Int(year))]);
@@ -37,8 +42,9 @@ fn sales() -> Few {
     d
 }
 
-/// Asks `ask` of the tables imported, live, and live with the products imported, and gives what the first answers, the
-/// others' being the same.
+/// Asks `ask` of the tables imported, live, and live with the products or the sales imported, and gives what the first
+/// answers, the others' being the same. A relationship between an imported table and a live one is limited: those answer as
+/// the tables all imported whose relationship is many to many.
 fn everywhere(ask: &dyn Fn(&mut Session) -> Value) -> Value {
     let d = sales();
     let fake = Server::fake();
@@ -47,7 +53,8 @@ fn everywhere(ask: &dyn Fn(&mut Session) -> Value) -> Value {
     for modes in [vec![], vec![("Prod", "import")], vec![("Sales", "import")]] {
         let what = format!("{modes:?}");
         let mut p = over_with(&fake, &d.0, modes);
-        let right = want.get_or_insert_with(|| ask(&mut p.imported)).clone();
+        let right = ask(&mut p.imported);
+        want.get_or_insert_with(|| right.clone());
         // (its dimensions read whole, joined at the source, its first items asked of it, its rows)
         let ways = [
             (false, false, false),
@@ -142,6 +149,37 @@ fn a_total_filtered_by_a_measure_is_that_of_the_groups_shown() {
         shown(s, &v)
     });
     assert_eq!(got["totals"], json!([null, null, 44]));
+}
+
+/// No relationship leads from the grades to the sales, so that no grade kept, or none, filters them: the total is that of every
+/// sale, though the filter on the measure leaves no row. The source sent no group that the filter drops, and read live the
+/// total was missing.
+#[test]
+fn a_total_beside_a_table_tied_to_nothing_is_that_of_every_sale() {
+    let none = || {
+        (
+            "visual.filter",
+            json!({"field": "Sum(Sales[Qty])", "op": "=", "value": 5}),
+        )
+    };
+    let every: i64 = TAGS.iter().map(|(_, qty)| qty + 1).sum();
+    let asked = |kind: &str, by: (&str, &str)| {
+        let fields = [by, ("Values", "Sum(Sales[Qty])")];
+        everywhere(&|s| {
+            let v = add(s, kind, &fields, &[none()]);
+            shown(s, &v)
+        })
+    };
+    let got = asked("tableEx", ("Values", "Info[Grade]"));
+    assert_eq!(
+        (&got["rows"], &got["totals"]),
+        (&json!([]), &json!([null, every]))
+    );
+    let got = asked("pivotTable", ("Rows", "Info[Grade]"));
+    assert_eq!(got["levels"], json!([[0, 0, [[null, every]]]]));
+    // (a product filters its sales: without one there are none)
+    let got = asked("tableEx", ("Values", "Prod[Name]"));
+    assert_eq!((&got["rows"], &got["totals"]), (&json!([]), &json!([null, null])));
 }
 
 /// The groups kept are the filter of the whole visual where its rows do not say them: a matrix with columns, a measure that goes
@@ -336,4 +374,72 @@ fn the_rows_under_marks_of_two_tables_are_their_own() {
         json!(out)
     });
     assert_eq!(got, json!([[1, []], [2, []]]));
+}
+
+/// The conditions of See records and of the performance analyzer, written in DAX: a list of texts within an `Or`, all but
+/// one, with a blank, over columns of several tables, related or not. `IN` and `=` took the rows of `É` for `é` where the
+/// column is read live.
+#[test]
+fn a_list_of_texts_in_a_condition_written_in_dax_keeps_its_own() {
+    let on = |t: &str, c: &str| Operand::Col {
+        table: t.into(),
+        column: c.into(),
+    };
+    let of = |t: &str| Val::Text(t.into());
+    let tags = |v: Vec<Val>| Cond::In {
+        exprs: vec![on("Sales", "Tag")],
+        rows: v.into_iter().map(|v| vec![v]).collect(),
+    };
+    let cmp = |op: CmpOp, left: Operand, x: f64| Cond::Cmp {
+        op,
+        left,
+        right: Val::Num(x),
+    };
+    let or = |a: Cond, b: Cond| Cond::Or(Box::new(a), Box::new(b));
+    let not = |a: Cond| Cond::Not(Box::new(a));
+    let pairs = |a: Operand, b: Operand, x: f64| Cond::In {
+        exprs: vec![a, b],
+        rows: vec![vec![of("é"), Val::Num(x)], vec![of("straße"), Val::Num(x)]],
+    };
+    let several = pairs(on("Prod", "Name"), on("Cal", "Year"), 2020.0);
+    // (the rows of the sales that each keeps, of twelve)
+    for (cond, rows) in [
+        (tags(vec![of("é"), Val::Null]), 2),
+        (not(tags(vec![of("é"), Val::Null])), 10),
+        (
+            or(tags(vec![of("é")]), cmp(CmpOp::Gt, on("Sales", "Qty"), 800.0)),
+            3,
+        ),
+        (several.clone(), 2),
+        (not(several.clone()), 10),
+        (or(several, cmp(CmpOp::Gt, on("Sales", "Qty"), 800.0)), 3),
+        (pairs(on("Sales", "Tag"), on("Info", "Grade"), 1.0), 4),
+    ] {
+        let got = everywhere(&|s| {
+            let model = s.model.clone().unwrap();
+            let scope = crate::preview::records::RecordScope {
+                fact: "Sales",
+                groups: &[],
+                model: &model,
+            };
+            let arg = crate::preview::records::cond_arg(&cond, Some(&scope)).unwrap();
+            let q = format!("EVALUATE ROW(\"n\", COUNTROWS(CALCULATETABLE(Sales, {arg})))");
+            let records = run(s, "dax.evaluate", json!({"query": q}))["results"][0]["rows"].clone();
+            let v = json!({"name": "v", "visual_type": "card", "fields": [
+                {"role": "Values", "field": {"kind": "aggregation", "table": "Sales", "column": "Qty", "function": "CountNonNull"}}]});
+            let v = serde_json::from_value(v).unwrap();
+            let applied = Applied {
+                items: vec![Item::Cond(cond.clone())],
+                ..Applied::default()
+            };
+            let q = crate::preview::perf::query_text(&v, &applied, Some(&model));
+            let q = q.text.unwrap_or_else(|| panic!("{:?}", q.notes));
+            let analyzed = run(s, "dax.evaluate", json!({"query": q}))["results"][0]["rows"].clone();
+            json!([
+                records[0]["[n]"],
+                analyzed[0].as_object().unwrap().values().next()
+            ])
+        });
+        assert_eq!(got[0], json!(rows), "{cond:?}: {got}");
+    }
 }

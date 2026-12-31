@@ -21,9 +21,11 @@ use super::once::inside;
 
 /// Between a variable's name and the mark of its definition (not a character DAX names can have).
 const MARK: char = '\u{1}';
-/// Most nodes of a definition kept for its type; a variable of a larger one keeps its name, and its
-/// type is not known.
-const MAX_NODES: usize = 500;
+/// Nodes of a definition always kept for its type.
+const FEW_NODES: usize = 500;
+/// Most nodes of the larger definitions kept, all together (definitions one in another hold the same nodes again): past them, a
+/// variable of a larger one keeps its name, and its type is not known.
+const MAX_LARGE: usize = 200_000;
 /// Nesting limit of the expressions read (the parser's own is lower).
 const MAX_DEPTH: usize = 512;
 
@@ -149,8 +151,13 @@ impl Engine<'_, '_> {
     /// Keeps the definition `value` of the variable `name`, and gives the name it is kept under: the same
     /// for the same definition, so that what is cached by an expression's text stays so.
     pub(super) fn keep_definition(&mut self, name: &str, value: &Expr) -> Option<String> {
-        if self.is_table_expr(value, &super::Env::new()) || within(value, MAX_NODES, 0).is_none() {
+        if self.is_table_expr(value, &super::Env::new()) {
             return None;
+        }
+        if within(value, FEW_NODES, 0).is_none() {
+            let room = MAX_LARGE.saturating_sub(self.large_kept);
+            let left = within(value, room, 0)?;
+            self.large_kept = MAX_LARGE.saturating_sub(left);
         }
         let own = own_name(name, value);
         self.define(&own, value);

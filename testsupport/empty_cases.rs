@@ -1,7 +1,7 @@
 //! Every visual in every case that leaves it little or nothing to draw: no field, a field that is
 //! gone, no row, only blanks, one row, values all zero, negative or past any number, ten thousand
 //! items, a refused question, objects a role hides. Each as a visual of the snapshot
-//! (docs/view-snapshot.md), for the renderer's tests (`crates/render/src/empty_box_tests.rs`) and
+//! (docs/dev/view-snapshot.md), for the renderer's tests (`crates/render/src/empty_box_tests.rs`) and
 //! the HTML viewer's (`crates/view/tests/page.rs`).
 
 use serde_json::{Value, json};
@@ -58,8 +58,8 @@ pub const ORDINARY: [(&str, &[(&str, char)]); 35] = [
     ),
 ];
 
-/// BIcraft's own seventeen, as [`ORDINARY`].
-pub const OWN: [(&str, &[(&str, char)]); 17] = [
+/// BIcraft's own nineteen, as [`ORDINARY`].
+pub const OWN: [(&str, &[(&str, char)]); 19] = [
     (
         "org",
         &[("id", 'c'), ("parent", '-'), ("label", 'c'), ("value", 'n')],
@@ -78,6 +78,8 @@ pub const OWN: [(&str, &[(&str, char)]); 17] = [
     ("card", &[("category", 'c'), ("values", 'n')]),
     ("slicer", &[("field", 'c')]),
     ("matrix", &[("Rows", 'c'), ("Values", 'n')]),
+    ("map", &[("location", 'p'), ("value", 'n')]),
+    ("ring", &[("category", 'c'), ("value", 'n')]),
     ("histogram", &[("values", 'n')]),
     ("bullet", &[("category", 'c'), ("value", 'n')]),
     ("dumbbell", &[("category", 'c'), ("start", 'n'), ("end", 'n')]),

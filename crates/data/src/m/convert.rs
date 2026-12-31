@@ -8,6 +8,7 @@ use super::eval::{TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE, TICKS_PER_MS,
 use super::hijri;
 use super::value::{Facet, Kind, MType, Num, Res, Value, err, err_about};
 use super::written::{Forms, Written};
+use crate::stamp::{Losing, Trace};
 use crate::value::{self as cv, DateOrder};
 use bicraft_locale::Locale;
 use bicraft_locale::datefmt::{self, DateParts};
@@ -37,6 +38,8 @@ pub(crate) struct CultureInfo {
     pub hijri: bool,
     /// How plain numbers and dates are written.
     pub(super) forms: Forms,
+    /// How the files of the culture write their numbers.
+    pub(super) texts: cv::Culture,
 }
 
 const EN_MONTHS: [&str; 12] = [
@@ -80,6 +83,7 @@ impl CultureInfo {
             zone: None,
             hijri: name.trim().eq_ignore_ascii_case("ar-SA"),
             forms: Forms::of(loc, order),
+            texts: cv::Culture::from_name(name),
         }
     }
 
@@ -1399,6 +1403,63 @@ pub(super) fn rounds(t: &MType) -> bool {
         Facet::Int64 | Facet::Int32 | Facet::Int16 | Facet::Int8 | Facet::Byte
     );
     t.kind == Kind::Number && whole
+}
+
+/// Where the type step to `ty` of the column `name` notes what it changes, when it makes numbers or dates and the
+/// caller keeps what the evaluation meets.
+pub(super) fn losing(trace: Option<&Trace>, name: &str, ty: &MType) -> Option<Losing> {
+    match ty.kind {
+        Kind::Date => trace?.timed(name),
+        Kind::Number => Some(trace?.losing(name, rounds(ty))),
+        _ => None,
+    }
+}
+
+/// Notes `v` when the type step it goes through drops its decimals or its time of day, or reads it past separators
+/// that are not where thousands are.
+pub(super) fn note_changed(losing: Option<&Losing>, v: &Value, c: &CultureInfo) {
+    let Some(l) = losing else { return };
+    if l.times() {
+        if let Some(x) = with_time(v, c) {
+            l.note(x);
+        }
+        return;
+    }
+    if l.rounds()
+        && let Some(x) = with_decimals(v, c)
+    {
+        l.note(x);
+    }
+    if let Value::Text(t) = v
+        && let Some(x) = misgrouped(t, c)
+    {
+        l.note_grouped(x);
+    }
+}
+
+/// The moment `v` is read as, in days, when it has a time of day.
+fn with_time(v: &Value, c: &CultureInfo) -> Option<f64> {
+    let ticks = match v {
+        Value::DateTime(t) => *t,
+        Value::DateTimeZone(t, o) => c.local_ticks(*t, *o).unwrap_or(*t),
+        Value::Number(n) => return Some(n.f()).filter(|x| x.fract() != 0.0),
+        // (a type of dates takes no such text: the load says that it is blank)
+        Value::Text(s) if s.contains(':') => datetime_from_text(s, c)?.0,
+        _ => return None,
+    };
+    (split_ticks(ticks).1 != 0).then(|| ticks_to_days(ticks))
+}
+
+/// The number `t` is read as, when a separator between thousands is in it elsewhere (`1,5`: 15).
+fn misgrouped(t: &str, c: &CultureInfo) -> Option<f64> {
+    let grouped = |x: char| x == c.group && !x.is_whitespace();
+    if !t.contains(grouped) || crate::textforms::number(t, &c.texts).is_some() {
+        return None;
+    }
+    let x = number_from_text(t, c)?.f();
+    // an exponent, which that reader leaves, moves nothing
+    let bare: String = t.chars().filter(|x| !grouped(*x)).collect();
+    (!t.contains(['e', 'E']) || number_from_text(&bare, c)?.f() != x).then_some(x)
 }
 
 /// The number `v` is read as, when it has decimals that [`convert_to`] a type that [`rounds`] drops.

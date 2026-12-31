@@ -18,7 +18,7 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
 }
 
 /// One table whose columns feed every visual: five rows, each a distinct K.
-fn session() -> Session {
+pub(crate) fn session() -> Session {
     let mut s = Session::new();
     run(&mut s, "model.new", json!({"name": "Shop"}));
     let m = "#table(type table [K = text, G = text, Src = text, Dst = text, Set = text, Id = Int64.Type, \
@@ -54,7 +54,7 @@ fn page(s: &Session) -> String {
     s.report.as_ref().unwrap().pages[0].name.clone()
 }
 
-fn add(s: &mut Session, visual_type: &str, fields: Value, x: i64, y: i64) -> String {
+pub(crate) fn add(s: &mut Session, visual_type: &str, fields: Value, x: i64, y: i64) -> String {
     let p = page(s);
     run(
         s,
@@ -67,7 +67,7 @@ fn add(s: &mut Session, visual_type: &str, fields: Value, x: i64, y: i64) -> Str
 }
 
 /// The fourteen visuals, each with its fields: (name, kind, fields).
-fn visuals() -> Vec<(&'static str, Value)> {
+pub(crate) fn visuals() -> Vec<(&'static str, Value)> {
     vec![
         (
             "bicraftHistogram",
@@ -204,7 +204,7 @@ fn selects(s: &Session, v: &str) -> Vec<(Value, Vec<(String, String)>)> {
     out
 }
 
-/// The Style card's reading direction (docs/community-visuals.md "Reading direction", G274), saved
+/// The Style card's reading direction (docs/dev/community-visuals.md "Reading direction", G274), saved
 /// in the report by the format pane's command, turns every visual's drawing and hit zones: each
 /// goes to the place its reflection has (a gauge's dial alone stays as it is), and selects what it
 /// selected. `auto` follows the reader's language.
@@ -637,7 +637,7 @@ fn several_points_are_checked() {
         )
         .unwrap_err();
     assert!(bad.contains("no data column 9"), "{bad}");
-    let many: Vec<Value> = (0..1001)
+    let many: Vec<Value> = (0..100_001)
         .map(|i| json!([{"c": 1, "v": format!("S{i}")}]))
         .collect();
     let bad = s
@@ -646,7 +646,7 @@ fn several_points_are_checked() {
             &json!({"action": "select", "page": p, "visual": venn, "point": [{"c": 1, "v": "S1"}], "points": many}),
         )
         .unwrap_err();
-    assert!(bad.contains("at most 1000"), "{bad}");
+    assert!(bad.contains("at most 100000"), "{bad}");
 }
 
 /// The org chart's collapse buttons in the hit map (`tree_toggle` for their node).
@@ -809,4 +809,145 @@ fn the_viewer_gets_a_drawing_and_hits_for_each_bicraft_visual() {
         visual_json(&snap, &all).get("drawing").is_none(),
         "built-in visuals are the page's own"
     );
+}
+
+/// The zones of a Scatter+ between the thresholds of a measure (G1301), set by the format pane's command: a
+/// click on a zone's name selects its points and filters the page, and a point's tooltip says its zone. A
+/// measure that changes from point to point is no threshold, and the visual says so.
+#[test]
+fn a_zones_name_selects_its_points() {
+    let mut s = session();
+    let p = page(&s);
+    let fields = |threshold: &str| {
+        json!([{"role": "details", "field": "T[K]"}, {"role": "x", "field": "[Total]"}, {"role": "y", "field": "[Total]"},
+               {"role": "yThresholds", "field": threshold}])
+    };
+    let guid = bicraft_engine::chart_pack::find("scatter").unwrap().guid;
+    let zones = json!([{"object": "zones", "property": "show", "value": true},
+                       {"object": "zoneList", "property": "name1", "value": "Small"}]);
+    let mut made = |threshold: &str, x: i64| {
+        let v = add(&mut s, guid, fields(threshold), x, 0);
+        let format = json!({"page": p, "visual": v, "objects": zones});
+        run(&mut s, "visual.format", format);
+        v
+    };
+    let (v, varied) = (made("[Target]", 0), made("[Rows]", 500));
+    let moving = made("[Total]", 1000);
+    let all = add(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "T[K]"}, {"role": "Values", "field": "T[V]"}]),
+        0,
+        500,
+    );
+    let of_zone = |acts: &[(Value, Vec<(String, String)>)], name: &str| {
+        let zone = ("Zone".to_string(), name.to_string());
+        acts.iter()
+            .filter(|a| a.1.contains(&zone))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let acts = selects(&s, &v);
+    let small = of_zone(&acts, "Small");
+    assert_eq!(
+        small.len(),
+        4 + 1,
+        "four points under 100 and their zone's name: {small:?}"
+    );
+    assert_eq!(
+        of_zone(&acts, "2").len(),
+        1,
+        "one point, and a name that selects the same"
+    );
+    let (name, tip) = small.iter().max_by_key(|a| points_of(&a.0).len()).unwrap();
+    assert!(tip.contains(&("Points".to_string(), "4".to_string())), "{tip:?}");
+    run(&mut s, "view.interact", name.clone());
+    assert_eq!(selected_points(&s, &v).len(), 4);
+    assert_eq!(rows(&s, &all).len(), 4);
+    all_rows_match(&s, &v, &all, &points_of(name));
+    // one row for each point: a threshold at 1 for all; the totals differ
+    assert!(!of_zone(&selects(&s, &varied), "2").is_empty());
+    assert!(
+        selects(&s, &moving)
+            .iter()
+            .all(|a| a.1.iter().all(|t| t.0 != "Zone"))
+    );
+}
+
+/// A step of one measure among several is selected alone, as in Power BI Desktop
+/// (docs/formats/waterfall-gauge.md, "A measure in a selection"): the visual fades the other
+/// measure's step of the same category, the other visuals are given the category; a measure not
+/// broken down is selected and filters nothing.
+#[test]
+fn a_waterfalls_step_is_selected_with_its_measure() {
+    let mut s = session();
+    let fields = json!([{"role": "category", "field": "T[K]"}, {"role": "values", "field": "[Total]"}, {"role": "values", "field": "[Rows]"}]);
+    let steps = add(&mut s, "bicraftWaterfallPlus", fields.clone(), 10, 10);
+    let table = add(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "T[K]"}, {"role": "Values", "field": "[Total]"}]),
+        10,
+        300,
+    );
+    let p = page(&s);
+    let click = |s: &mut Session, a: &Value, ctrl: bool| {
+        let mut a = a.clone();
+        a["ctrl"] = json!(ctrl);
+        run(s, "view.interact", a);
+    };
+    let marks = |s: &Session| {
+        let v = visual_json(&s.snapshot(), &steps);
+        v["interaction"]["selected"]["marks"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    let all = rows(&s, &table).len();
+    // each measure is one step
+    let alone = selects(&s, &steps);
+    assert_eq!(alone.len(), 2, "{alone:?}");
+    click(&mut s, &alone[0].0, false);
+    assert_eq!((marks(&s), rows(&s, &table).len()), (1, all));
+    let other = visual_json(&s.snapshot(), &table);
+    assert!(other["interaction"].is_null(), "{}", other["interaction"]);
+    click(&mut s, &alone[0].0, false);
+    assert_eq!(marks(&s), 0);
+
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": steps, "objects": [{"object": "waterfall", "property": "breakdown", "value": true}]}),
+    );
+    let broken = selects(&s, &steps);
+    assert_eq!(broken.len(), 10, "{broken:?}");
+    let first = broken[0].0.clone();
+    let twin = broken
+        .iter()
+        .find(|(a, _)| a["point"] == first["point"] && a["measure"] != first["measure"])
+        .unwrap()
+        .0
+        .clone();
+    let picture = |s: &Session| {
+        let o = RenderOptions {
+            system_fonts: false,
+            raw: true,
+            ..RenderOptions::default()
+        };
+        let none = HashMap::<String, Vec<u8>>::new();
+        bicraft_render::render_page(&s.snapshot(), 0, &none, &FontBook::bundled_only(), &o)
+            .unwrap()
+            .rgba
+    };
+    click(&mut s, &first, false);
+    let one = picture(&s);
+    assert_eq!((marks(&s), rows(&s, &table).len()), (1, 1));
+    // the other measure's step of the same category is another selection, not the end of this one
+    click(&mut s, &twin, false);
+    assert_eq!((marks(&s), rows(&s, &table).len()), (1, 1));
+    assert!(one != picture(&s));
+    click(&mut s, &first, true);
+    assert_eq!((marks(&s), rows(&s, &table).len()), (2, 1));
+    click(&mut s, &first, true);
+    click(&mut s, &twin, false);
+    assert_eq!((marks(&s), rows(&s, &table).len()), (0, all));
 }

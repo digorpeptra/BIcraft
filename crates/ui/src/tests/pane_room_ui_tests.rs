@@ -73,11 +73,13 @@ fn drawn(h: &Harness<'_, App>) -> Vec<&'static str> {
 }
 
 /// Until the person opens or closes it, the Filters pane starts closed in a window narrower than
-/// 1280; then their choice wins.
+/// 1400, such as one of 1366 × 768; then their choice wins.
 #[test]
 fn a_narrow_window_starts_without_the_filters_pane() {
     let (rail, collapse) = PANES[5];
     let alone = |app: &mut App| (app.prefs.panes.data, app.prefs.panes.build) = (false, false);
+    let small = open((1366.0, 768.0), alone);
+    assert!(small.query_by_label(collapse).is_none(), "open on a small screen");
     let mut h = open((1100.0, 700.0), alone);
     assert!(h.query_by_label(collapse).is_none(), "open in a narrow window");
     h.get_by_label(rail).click();
@@ -93,7 +95,7 @@ fn a_narrow_window_starts_without_the_filters_pane() {
     });
     again.get_by_label(collapse);
     // a wide window shows it without a choice, and saves none
-    let wide = open((1300.0, 700.0), alone);
+    let wide = open((1440.0, 700.0), alone);
     wide.get_by_label(collapse);
     assert!(
         !Prefs::from_json(&wide.state().prefs.to_json())
@@ -132,8 +134,8 @@ fn the_page_keeps_its_share_whatever_the_panes_and_the_window() {
 }
 
 #[test]
-fn the_panes_open_by_default_stay_beside_the_page_from_1280() {
-    for w in [1280.0, 1440.0, 1920.0] {
+fn the_panes_open_by_default_stay_beside_the_page_from_1400() {
+    for w in [1400.0, 1440.0, 1920.0] {
         let h = open((w, 860.0), |_| {});
         assert_eq!(
             drawn(&h),

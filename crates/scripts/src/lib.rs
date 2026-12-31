@@ -22,9 +22,11 @@
 )]
 
 pub mod exchange;
+mod process;
 pub mod run;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bicraft_data::connect::{Arg, ConnectError, ConnectErrorKind, Connector, RemoteRows, ScriptRun, Source};
@@ -94,11 +96,21 @@ impl Default for Settings {
 pub struct ScriptConnector {
     language: Language,
     settings: Settings,
+    runs: Arc<run::Runs>,
 }
 
 impl ScriptConnector {
     pub fn new(language: Language, settings: Settings) -> Self {
-        Self { language, settings }
+        Self::keeping(language, settings, Arc::default())
+    }
+
+    /// A connector that starts no script `runs` holds, and keeps there what it runs.
+    pub fn keeping(language: Language, settings: Settings, runs: Arc<run::Runs>) -> Self {
+        Self {
+            language,
+            settings,
+            runs,
+        }
     }
 }
 
@@ -135,6 +147,6 @@ impl Connector for ScriptConnector {
                 format!("`{function}` is not {}", self.language.function()),
             ));
         }
-        run::run(self.language, &self.settings, script, inputs, caps)
+        run::run(&self.runs, self.language, &self.settings, script, inputs, caps)
     }
 }

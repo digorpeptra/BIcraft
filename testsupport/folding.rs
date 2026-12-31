@@ -29,6 +29,13 @@ pub enum Dialect {
     Trino,
     SqlServer,
     Db2,
+    /// Spark SQL.
+    Spark,
+    /// HiveQL.
+    Hive,
+    Impala,
+    Oracle,
+    Exasol,
     /// A database file BIcraft reads itself: nothing folds ([`dialogs`] alone).
     Sqlite,
     DuckDb,
@@ -340,7 +347,7 @@ impl Dialect {
             Trino => tr,
             SqlServer => ms,
             // of the same names
-            Db2 | Sqlite => tr,
+            Db2 | Sqlite | Spark | Hive | Impala | Oracle | Exasol => tr,
             DuckDb => pg,
         };
         // (at most 31 digits; a text's length is in bytes; `TIME` holds whole seconds)
@@ -364,12 +371,55 @@ impl Dialect {
             "at" => "datetime",
             _ => "",
         };
+        let spark = match name {
+            "id" | "n" | "s" | "big" | "m" | "w" | "h" | "d" | "x" | "day" | "ok" | "e" | "c" => ty,
+            "f" => "float",
+            "t" => "string",
+            "at" => "timestamp",
+            _ => "",
+        };
+        // (23ai; the names are quoted as the other servers', and an empty text is a NULL)
+        let oracle = match name {
+            "id" | "n" => "number(10)",
+            "s" => "number(5)",
+            "big" => "number(19)",
+            "d" | "x" => "binary_double",
+            "f" => "binary_float",
+            "m" => "number(19,4)",
+            "w" => "number(38,10)",
+            "h" => "number(38)",
+            "t" | "e" => "varchar2(800)",
+            "c" => "char(12 char)",
+            "day" => "date",
+            "at" => "timestamp(6)",
+            "az" => "timestamp(6) with time zone",
+            _ => "",
+        };
+        // (36 digits at most; an empty text is a NULL)
+        let exasol = match name {
+            "id" | "n" => "decimal(10,0)",
+            "s" => "decimal(5,0)",
+            "big" => "decimal(19,0)",
+            "d" | "x" => "double",
+            "m" => "decimal(19,4)",
+            "w" => "decimal(36,10)",
+            "h" => "decimal(36,0)",
+            "t" | "e" => "varchar(200) utf8",
+            "c" => "char(12) utf8",
+            "day" => "date",
+            "at" => "timestamp(6)",
+            "ok" => "boolean",
+            _ => "",
+        };
         // a type that keeps every code point as it is, compared as each server compares by default
         Some(match (self, name) {
             (MySql, "e") => "varchar(200) COLLATE utf8mb4_0900_bin",
             // `a` and `A` are equal there
             (Postgres, "e") => "varchar(200) COLLATE public.bicraft_fold_ci",
             (Db2, _) => db2,
+            (Spark | Hive | Impala, _) => spark,
+            (Oracle, _) => oracle,
+            (Exasol, _) => exasol,
             (Sqlite, _) => sqlite,
             (DuckDb, "t" | "e" | "c") => "varchar",
             _ => ty,
@@ -392,8 +442,14 @@ impl Dialect {
             Postgres | MySql | MariaDb | SqlServer => d.folds.map(|f| f && !d.but.contains(&self)),
             // its rows are read here
             Sqlite | DuckDb => Some(false),
-            ClickHouse | Trino | Db2 => None,
+            ClickHouse | Trino | Db2 | Spark | Hive | Impala | Oracle | Exasol => None,
         }
+    }
+
+    /// Whether the rows of a table come in another order each time it is read.
+    fn scatters(self) -> bool {
+        use Dialect::*;
+        matches!(self, ClickHouse | Trino | Spark | Hive | Impala)
     }
 
     /// Whether the column `name` of this dialect may hold `v`.
@@ -405,13 +461,19 @@ impl Dialect {
                 let digits = v.trim_start_matches('-').split('.').next().map_or(0, str::len);
                 digits <= if name == "w" { 21 } else { 31 }
             }
+            (Exasol, "w" | "h") => {
+                let digits = v.trim_start_matches('-').split('.').next().map_or(0, str::len);
+                digits <= if name == "w" { 26 } else { 36 }
+            }
             (Db2, "tm") => !v.contains('.'),
-            (MySql | MariaDb | SqlServer | Db2 | Sqlite, "d" | "x") => {
+            (MySql | MariaDb | SqlServer | Db2 | Sqlite | Exasol, "d" | "x") => {
                 !matches!(v, "NaN" | "Infinity" | "-Infinity" | "-0")
             }
             // `Date32` and `DateTime64` hold the years 1900 to 2299
             (ClickHouse, "day" | "at") => (1900..2300).contains(&year()),
             (MySql | MariaDb, "day" | "at") => year() >= 1000,
+            // its moments start there, its dates in the year 1
+            (Impala, "at") => year() >= 1400,
             _ => true,
         }
     }
@@ -431,8 +493,9 @@ impl Dialect {
                 }
                 ClickHouse => format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'")),
                 Trino => format!("'{}'", v.replace('\'', "''")),
+                Spark | Hive | Impala => format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'")),
                 SqlServer => format!("N'{}'", v.replace('\'', "''")),
-                Sqlite | DuckDb => format!("'{}'", v.replace('\'', "''")),
+                Sqlite | DuckDb | Oracle | Exasol => format!("'{}'", v.replace('\'', "''")),
                 // (its client reads a line break as a space)
                 Db2 if v.is_empty() => "''".into(),
                 Db2 => format!(
@@ -441,9 +504,9 @@ impl Dialect {
                 ),
             },
             Kind::Date | Kind::Stamp | Kind::Time | Kind::Zoned => match (self, kind) {
-                (Trino, Kind::Date) => format!("DATE '{v}'"),
+                (Trino | Spark | Hive | Oracle | Exasol, Kind::Date) => format!("DATE '{v}'"),
                 (Trino, Kind::Time) => format!("TIME '{v}'"),
-                (Trino, _) => format!("TIMESTAMP '{v}'"),
+                (Trino | Spark | Hive | Oracle | Exasol, _) => format!("TIMESTAMP '{v}'"),
                 (SqlServer, _) => format!("'{}'", v.replacen(' ', "T", 1).replace(' ', "")),
                 (DuckDb, Kind::Zoned) => format!("'{}'", v.replace(" +", "+").replace(" -", "-")),
                 _ => format!("'{v}'"),
@@ -454,6 +517,13 @@ impl Dialect {
             },
             Kind::Real | Kind::Odd => match self {
                 Postgres | DuckDb => format!("'{v}'::float8"),
+                Spark | Hive => format!("CAST('{v}' AS double)"),
+                Oracle => match v.as_str() {
+                    "NaN" => "binary_double_nan".into(),
+                    "Infinity" => "binary_double_infinity".into(),
+                    "-Infinity" => "-binary_double_infinity".into(),
+                    v => format!("{v}d"),
+                },
                 Trino => match v.as_str() {
                     "NaN" => "nan()".into(),
                     "Infinity" => "infinity()".into(),
@@ -467,6 +537,7 @@ impl Dialect {
             Kind::Decimal => match self {
                 Trino => format!("DECIMAL '{v}'"),
                 ClickHouse => format!("'{v}'"),
+                Spark | Hive => format!("{v}BD"),
                 _ => v.clone(),
             },
             Kind::Id | Kind::Whole => match (self, v.as_str()) {
@@ -617,14 +688,17 @@ pub fn create(server: &Server<'_>) {
         let defs: Vec<String> = cols
             .iter()
             .map(|c| match d {
-                // (names without quotes are upper case on Db2, `at` is a word of DuckDB)
-                Dialect::Db2 | Dialect::DuckDb => format!("\"{}\" {}", c.name, c.ty.unwrap()),
+                // (names without quotes are upper case on Db2, Oracle and Exasol, `at` is a word of DuckDB)
+                Dialect::Db2 | Dialect::DuckDb | Dialect::Oracle | Dialect::Exasol => {
+                    format!("\"{}\" {}", c.name, c.ty.unwrap())
+                }
                 // (a key the catalog tells: the order of `id` is whole, and it is never null)
                 Dialect::Postgres | Dialect::MySql | Dialect::MariaDb | Dialect::SqlServer
                     if c.kind == Kind::Id =>
                 {
                     format!("{} {} PRIMARY KEY", c.name, c.ty.unwrap())
                 }
+                Dialect::Spark | Dialect::Hive | Dialect::Impala => format!("`{}` {}", c.name, c.ty.unwrap()),
                 _ => format!("{} {}", c.name, c.ty.unwrap()),
             })
             .collect();
@@ -632,6 +706,8 @@ pub fn create(server: &Server<'_>) {
             Dialect::MySql => " CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
             Dialect::MariaDb => " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
             Dialect::ClickHouse => " ENGINE = MergeTree ORDER BY tuple()",
+            // (its own format of a table is text, where a line break ends a row)
+            Dialect::Hive | Dialect::Impala => " STORED AS PARQUET",
             _ => "",
         };
         (server.run)(&format!("CREATE TABLE {quoted} ({}){tail}", defs.join(", ")));
@@ -645,7 +721,14 @@ pub fn create(server: &Server<'_>) {
                             _ if c.pool.is_empty() || r.chance(12) => None,
                             _ => Some(r.pick(&c.pool)),
                         };
-                        d.constant(c.name, c.kind, &v)
+                        // (Impala takes no value of another type, a text for a `char` least of all)
+                        match (&v, d) {
+                            (Some(_), Dialect::Impala) if c.kind != Kind::Logical => {
+                                let text = d.constant(c.name, Kind::Text, &v);
+                                format!("CAST({text} AS {})", c.ty.unwrap())
+                            }
+                            _ => d.constant(c.name, c.kind, &v),
+                        }
                     })
                     .collect();
                 format!("({})", cells.join(", "))
@@ -1925,14 +2008,38 @@ const DIALOGS: &[Dialog] = &[
         Some(false),
         &["Table.Group(@, {\"n\"}, {{\"R\", each List.Sum([d]), Currency.Type}})"],
     ),
+    but(
+        &[Dialect::SqlServer],
+        apart(
+            &[("Mean", 1e-9), ("Mean m", 1e-2), ("Mean d", 1e-6)],
+            dialog(
+                "group by: average",
+                Some(true),
+                &[
+                    "Table.Group(@, {\"day\"}, {{\"Mean\", each List.Average([s]), type nullable number}, \
+                   {\"Mean m\", each List.Average([m]), type nullable number}, \
+                   {\"Mean d\", each List.Average([d]), type nullable number}})",
+                ],
+            ),
+        ),
+    ),
+    // its last digits are the source's, which a load to currency would round
+    apart(
+        &[("Mean", 1e-9)],
+        dialog(
+            "group by: an average a type would round",
+            Some(false),
+            &["Table.Group(@, {\"n\"}, {{\"Mean\", each List.Average([s]), Currency.Type}})"],
+        ),
+    ),
     apart(
         &[("Mean", 1e-6)],
         dialog(
-            "group by: average, median",
+            "group by: average, median of decimals",
             Some(false),
             &[
                 "Table.Group(@, {\"n\"}, {{\"Mean\", each List.Average([s]), type nullable number}, \
-               {\"Middle\", each List.Median([s]), type nullable number}})",
+               {\"Middle\", each List.Median([d]), type nullable number}})",
             ],
         ),
     ),
@@ -2258,8 +2365,13 @@ pub fn dialogs(server: &Server<'_>) -> Vec<String> {
             apart: *by,
             ..Col::new(name, Kind::Odd, None)
         });
+        let mut steps = strings(d.steps);
+        if server.dialect.scatters() && d.name.starts_with("pivot") {
+            // (the columns come in the order of the rows read)
+            steps.push("Table.ReorderColumns(@, List.Sort(Table.ColumnNames(@)))".into());
+        }
         let q = Query {
-            steps: strings(d.steps),
+            steps,
             cols: cols.collect(),
             unique: Vec::new(),
             sorted: d.ordered.then(|| (vec!["id".to_string()], true)),
@@ -2298,15 +2410,75 @@ pub fn dialogs(server: &Server<'_>) -> Vec<String> {
     failed
 }
 
+/// Steps on doubles that are no number, infinite or minus zero, which each server orders and compares its own
+/// way: what differs. The random queries seldom meet them.
+fn odd_doubles(server: &Server<'_>) -> Vec<String> {
+    let mut steps: Vec<(String, bool)> = Vec::new();
+    for op in COMPARISONS {
+        for k in ["0", "5", "-5", "8999999999999999"] {
+            steps.push((format!("Table.SelectRows(@, each [x] {op} {k})"), false));
+        }
+    }
+    steps.push((
+        "Table.SelectRows(@, each List.Contains({0, 5}, [x]))".into(),
+        false,
+    ));
+    for order in ["Ascending", "Descending"] {
+        steps.push((
+            format!("Table.Sort(@, {{{{\"x\", Order.{order}}}, {{\"id\", Order.Ascending}}}})"),
+            true,
+        ));
+    }
+    for keys in ["", "\"n\"", "\"x\""] {
+        steps.push((
+            format!(
+                "Table.Group(@, {{{keys}}}, {{{{\"Lo\", each List.Min([x])}}, {{\"Hi\", each List.Max([x])}}, \
+                 {{\"Rows\", each Table.RowCount(_), Int64.Type}}}})"
+            ),
+            false,
+        ));
+    }
+    let mut failed = Vec::new();
+    for (step, ordered) in steps {
+        let q = Query {
+            steps: vec![
+                "Table.SelectColumns(@, {\"id\", \"n\", \"x\"})".into(),
+                step.clone(),
+            ],
+            cols: Vec::new(),
+            unique: Vec::new(),
+            sorted: ordered.then(|| (vec!["x".to_string(), "id".to_string()], true)),
+            made: 0,
+            plain: true,
+            written: false,
+            dialect: server.dialect,
+        };
+        let (folded, imported) = (expression(server, &q, ""), expression(server, &q, "Table.Buffer"));
+        let load = |m: &str| load_m_with(m, &server.options).map_err(|e| e.to_string());
+        let (a, b) = (load(&folded), load(&imported));
+        let why = match &b {
+            Err(e) => Some(format!("fails: {e}")),
+            Ok(_) => difference(&q, &a, &b),
+        };
+        if let Some(why) = why {
+            let sent = probe(&folded, &server.options).map(|p| p.native.or(p.reason));
+            failed.push(format!("{step}\n  sent: {sent:?}\n  {why}"));
+        }
+    }
+    failed
+}
+
 /// Every random query gives, folded, what it gives over the rows imported; the source answers whole
-/// at least a quarter of those it can. So do the steps of the editor's windows ([`dialogs`]).
+/// at least a quarter of those it can (a twentieth on a server that folds fewer steps). So do the steps of the editor's windows ([`dialogs`]).
 pub fn check(server: &Server<'_>) {
     create(server);
     let count = var("BICRAFT_FOLD_TEST_CASES").unwrap_or(300);
     let seed = var("BICRAFT_FOLD_TEST_SEED").unwrap_or(20_261_223);
     let one = var("BICRAFT_FOLD_TEST_CASE");
     let windows = if one.is_none() {
-        dialogs(server)
+        let mut found = dialogs(server);
+        found.extend(odd_doubles(server));
+        found
     } else {
         Vec::new()
     };
@@ -2368,8 +2540,13 @@ pub fn check(server: &Server<'_>) {
         failed.len(),
         failed.join("\n\n")
     );
+    // (the steps that read the rows of a query as a table fold on the first four only)
+    let share = match server.dialect {
+        Dialect::Postgres | Dialect::MySql | Dialect::MariaDb | Dialect::SqlServer => 4,
+        _ => 20,
+    };
     assert!(
-        one.is_some() || whole * 4 > whole + part,
+        one.is_some() || whole * share > whole + part,
         "{whole} of {count} folded whole"
     );
 }

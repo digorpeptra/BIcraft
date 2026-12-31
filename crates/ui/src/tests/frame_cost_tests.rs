@@ -1,4 +1,4 @@
-//! What a frame of the window costs (docs/ui-perf.md, "Where the time of a frame goes"), on six
+//! What a frame of the window costs (docs/dev/ui-perf.md, "Where the time of a frame goes"), on six
 //! documents unlike each other: a page of sixty visuals, the Data view over a table of many rows,
 //! the Model view of hundreds of tables, a measure of ten thousand lines in the formula bar, a
 //! page and a model written in Arabic, and a report whose data keeps changing.
@@ -7,13 +7,13 @@
 //! the app's), as [`crate::offscreen`] does, the engine and the pages on their own threads. A
 //! frame is timed in two parts: the pass (layout, text and our code) and the tessellation of what
 //! it drew. Which part of the pass is text, egui's layout or ours, a sampling profiler says over
-//! the same test (`BICRAFT_FRAME_SECS`, docs/ui-perf.md).
+//! the same test (`BICRAFT_FRAME_SECS`, docs/dev/ui-perf.md).
 //!
 //! - `BICRAFT_FRAME_DOCS=sixty,rtl` runs these documents only;
-//! - `BICRAFT_FRAME_FULL=1` the sizes of docs/benchmarks.md (a million rows, five hundred tables, ten
+//! - `BICRAFT_FRAME_FULL=1` the sizes of docs/history/benchmarks-log.md (a million rows, five hundred tables, ten
 //!   thousand lines) instead of the gate's;
 //! - `BICRAFT_FRAME_FILE=PATH` times that file too, as the document `file`: the pointer over its page,
-//!   then its pages turned, each from the click to the page drawn with its data (docs/benchmarks.md,
+//!   then its pages turned, each from the click to the page drawn with its data (docs/history/benchmarks-log.md,
 //!   "A report of a hundred pages");
 //! - `BICRAFT_FRAME_SECS=S` repeats each document's activity for S seconds, for a profiler;
 //! - `BICRAFT_FRAME_SHOTS=DIR` writes what each document looks like, drawn in software, as PNG:
@@ -44,7 +44,7 @@ const SIZE: Vec2 = vec2(1600.0, 960.0);
 /// Rows of the reports.
 const ROWS: usize = 20_000;
 
-/// The size of a large document: the gate's, or docs/benchmarks.md's with `BICRAFT_FRAME_FULL`.
+/// The size of a large document: the gate's, or docs/history/benchmarks-log.md's with `BICRAFT_FRAME_FULL`.
 fn size(gate: usize, full: usize) -> usize {
     match bicraft_env::var("BICRAFT_FRAME_FULL") {
         Ok(_) => full,
@@ -568,7 +568,7 @@ fn timed(doc: &str, what: &str, n: usize, mut step: impl FnMut(usize) -> Cost) {
 /// Every document: a settled window asks for no frame and stays so, whatever it shows; the frames
 /// drawn all the same (another window passing over it), those under a moving pointer and those of
 /// the document's own work stay under a wide bound.
-/// The file `BICRAFT_FRAME_FILE` names, when it does (docs/benchmarks.md, "A report of a hundred pages").
+/// The file `BICRAFT_FRAME_FILE` names, when it does (docs/history/benchmarks-log.md, "A report of a hundred pages").
 #[test]
 fn frames_of_a_file() {
     let Ok(file) = bicraft_env::var("BICRAFT_FRAME_FILE") else {

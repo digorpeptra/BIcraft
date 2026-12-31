@@ -2,7 +2,7 @@
 //! scroll a continuous (date or number) axis: it draws the whole range with fewer points.
 //! Microsoft Learn's "High-density line sampling in Power BI" gives the bound, 3,500 points a
 //! visual, and the rule, the high and the low of each bin, binned series by series; it does not
-//! say how many bins or how they are laid. BIcraft's own choices (docs/render.md, "Continuous
+//! say how many bins or how they are laid. BIcraft's own choices (docs/dev/render.md, "Continuous
 //! axes past their points"): bins of equal numbers of categories in the axis' order, as many as
 //! the bound allows for every line (a series of a value field) at once (then more, as long as
 //! the categories kept stay within it), the categories that hold a line's low or high in a bin
@@ -10,7 +10,7 @@
 //! categories kept too, so the axis spans every category. The bound counts a category once per
 //! legend series, not per value field: Power BI Desktop 2.161.851.0 drew 3,500 points of one
 //! line, about 1,154 points of each of three legend series, and about 3,477 points of each of
-//! three value fields (docs/render.md, "What Desktop drew").
+//! three value fields (docs/dev/render.md, "What Desktop drew").
 //! Role: cap row visual
 
 use std::borrow::Borrow;
@@ -21,6 +21,39 @@ use serde_json::Value;
 
 /// Most points (categories × legend series) a chart over a continuous axis draws (Learn's bound).
 pub const MAX_POINTS: usize = 3_500;
+
+/// The points of a line or an area over a place of `x` from left to right, when there are more than [`MAX_POINTS`]: of
+/// those in one device pixel (`scale` of them in one of the page's) the first, the last, the lowest and
+/// the highest, in their order, so that the line covers what it covered. Fewer points stay as they are.
+pub(crate) fn in_pixels(points: Vec<(f32, f32)>, scale: f32) -> Vec<(f32, f32)> {
+    if points.len() <= MAX_POINTS {
+        return points;
+    }
+    let column = |p: &(f32, f32)| (p.0 * scale).floor();
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    for l in points.chunk_by(|a, b| column(a) == column(b)) {
+        let (mut low, mut high) = (0, 0);
+        let y = |i: usize| l.get(i).map_or(0.0, |p| p.1);
+        for i in 0..l.len() {
+            if y(i) < y(low) {
+                low = i;
+            }
+            if y(i) > y(high) {
+                high = i;
+            }
+        }
+        let mut kept = [0, low, high, l.len().saturating_sub(1)];
+        kept.sort_unstable();
+        let mut last = None;
+        for i in kept {
+            if last != Some(i) {
+                out.extend(l.get(i));
+                last = Some(i);
+            }
+        }
+    }
+    out
+}
 
 /// A category's place on a continuous axis: a number, or a date (an ISO text) as an OLE serial.
 fn axis_value(x: &Value) -> Option<f64> {
@@ -401,7 +434,34 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{Kept, MAX_POINTS, axis_value, keep_points};
+    use super::{Kept, MAX_POINTS, axis_value, in_pixels, keep_points};
+
+    #[test]
+    fn a_line_of_many_points_a_pixel_keeps_what_shows_of_it() {
+        let wave = |n: usize| -> Vec<(f32, f32)> {
+            (0..n)
+                .map(|i| (i as f32 / n as f32 * 300.0, ((i * 7_919) % 1_009) as f32))
+                .collect()
+        };
+        let few = wave(MAX_POINTS);
+        assert_eq!(in_pixels(few.clone(), 1.0), few);
+        let all = wave(30_000);
+        for scale in [1.0, 2.0] {
+            let kept = in_pixels(all.clone(), scale);
+            assert!(kept.len() <= 4 * 300 * scale as usize, "{}", kept.len());
+            assert_eq!((kept.first(), kept.last()), (all.first(), all.last()));
+            assert!(kept.windows(2).all(|w| w[0].0 < w[1].0), "in their order");
+            // each pixel goes from as low to as high as with every point
+            let reach = |l: &[(f32, f32)], c: f32| {
+                l.iter()
+                    .filter(|p| (p.0 * scale).floor() == c)
+                    .fold((f32::MAX, f32::MIN), |r, p| (r.0.min(p.1), r.1.max(p.1)))
+            };
+            for c in 0..(300.0 * scale) as usize {
+                assert_eq!(reach(&kept, c as f32), reach(&all, c as f32), "{c}");
+            }
+        }
+    }
 
     /// The rule written plainly, as `continuous_keep` wrote it before G212 (with the budget per
     /// legend series of Desktop 2.161.851.0, G165): every value told apart by its JSON text,

@@ -1,5 +1,5 @@
 //! An aggregation of an expression over the rows of a table (`SUMX(Sales, Sales[Qty] * RELATED(Prod[Price]))`), in the
-//! plan by blocks (`docs/batch-evaluation.md`): asked of the store whole, as that of a column is, for every cell at once.
+//! plan by blocks (`docs/dev/batch-evaluation.md`): asked of the store whole, as that of a column is, for every cell at once.
 //! Filter, value, cell and sum are then one pass over blocks, and nothing as long as the table is made between them.
 //!
 //! Role: aggregate row value (fast-path)
@@ -40,6 +40,8 @@ thread_local! {
     /// The aggregations of expressions whose values were kept.
     pub(in super::super) static AGAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes of the cells kept last, and how much more the question had reserved once they were.
+    pub(in super::super) static TOLD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// How many aggregations of expressions the store answered.
@@ -231,7 +233,11 @@ impl Run<'_, '_, '_> {
             depth: 0,
             mdepth: 0,
         };
-        let key = match count <= MOST_KEPT {
+        #[cfg(not(test))]
+        let one_type = true;
+        #[cfg(test)]
+        let one_type = !super::super::OWN_TYPES.with(std::cell::Cell::get);
+        let key = match count <= MOST_KEPT && one_type {
             true => self.eng.table_cache_key(cells, &[Some(e.clone())], &scope)?,
             false => None,
         };
@@ -242,13 +248,27 @@ impl Run<'_, '_, '_> {
         if let Some(Tab::Tuples { rows, .. }) = kept {
             #[cfg(test)]
             AGAIN.with(|n| n.set(n.get().saturating_add(1)));
-            let first = rows.iter().map(|r| r.first().cloned().unwrap_or(V::Blank));
-            return Ok(Some(first.collect()));
+            return Ok(rows.iter().next().map(|cells| cells.to_vec()));
         }
-        let made = make(self, &scope)?;
-        if let (Some(key), Some(made)) = (key, &made) {
-            let rows = made.iter().map(|v| vec![v.clone()]).collect();
-            self.eng.keep_table(key, &Tab::tuples(Vec::new(), rows))?;
+        // (what the plan asks has the type of its expression, whichever result it takes)
+        let around = std::mem::replace(&mut self.eng.one_type, one_type);
+        let made = make(self, &scope);
+        self.eng.one_type = around;
+        let made = made?;
+        // (a part of the groups has cells of its own, which nobody asks again: under a limit they would be held beside those of
+        // the parts after it)
+        let of_a_part = self.in_part || self.in_ranges;
+        if let (Some(key), Some(made)) = (key.filter(|_| !of_a_part), &made) {
+            let bytes = made.len().saturating_mul(size_of::<V>());
+            let what = || format!("the {} cells of an expression", made.len());
+            #[cfg(test)]
+            let before = self.eng.mem.used();
+            if self.eng.keep_soft(&what, bytes) {
+                self.eng
+                    .keep_table(key, &Tab::tuples(Vec::new(), vec![made.clone()]))?;
+                #[cfg(test)]
+                TOLD.with(|t| t.set((bytes, self.eng.mem.used().saturating_sub(before))));
+            }
         }
         Ok(made)
     }

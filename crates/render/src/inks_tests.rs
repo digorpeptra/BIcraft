@@ -254,6 +254,28 @@ fn page(visuals: Value, hc: bool, scale: f32) -> crate::PageImage {
     .unwrap()
 }
 
+/// A page's own colour, pale or strong, is left out of high contrast: its ground is black.
+#[test]
+fn a_coloured_page_is_black_in_high_contrast() {
+    let drawn = |hc: bool| {
+        let page = json!({"name": "p", "width": 320, "height": 240, "visuals": [],
+            "background": "#FFE08A", "background_transparency": 0, "wallpaper": {"color": "#118DFF"}});
+        let snap = json!({"version": 1, "model": {"culture": "en-US", "tables": []},
+            "report": {"theme": {}, "pages": [page]}});
+        let o = crate::RenderOptions {
+            system_fonts: false,
+            raw: true,
+            high_contrast: hc,
+            ..crate::RenderOptions::default()
+        };
+        let none = HashMap::<String, Vec<u8>>::new();
+        crate::render_page(&snap, 0, &none, &crate::FontBook::bundled_only(), &o).unwrap()
+    };
+    let ground = |img: &crate::PageImage| patch(img, 100.0, 100.0, 1);
+    assert_eq!(ground(&drawn(true)), [(0, 0, 0)]);
+    assert_ne!(ground(&drawn(false)), [(0, 0, 0)]);
+}
+
 /// Chart `t` of `n` series named `S0`… over three categories, with its legend.
 fn chart(t: &str, n: usize) -> Value {
     let rows: Vec<Value> = ["a", "b", "c"]
@@ -574,4 +596,57 @@ fn a_combos_columns_of_their_own_colour_are_seen() {
     assert!(grey.len() > 2_000, "{}", grey.len());
     let seen = grey.iter().filter(|i| hc.rgba[*i * 4] > 128).count();
     assert!(seen * 8 > grey.len(), "{seen} of {}", grey.len());
+}
+
+/// Shapes of many outlines: a hole stays empty, everything is cut at the outline that cuts, whose edge
+/// is as smooth under many shapes as under one, and high contrast draws outlines, or nothing of a cut.
+#[test]
+fn bands_have_holes_and_one_smooth_edge() {
+    let square = |a: f64, b: f64| vec![(a, a), (b, a), (b, b), (a, b)];
+    let bands = |n: usize, cut: bool| Prim::Bands {
+        bands: (0..n)
+            .map(|_| {
+                (
+                    "#204080".to_string(),
+                    vec![square(10.0, 90.0), square(40.0, 60.0)],
+                )
+            })
+            .collect(),
+        clip: if cut { vec![square(20.5, 80.0)] } else { Vec::new() },
+    };
+    let alpha = |p: Prim, hc: bool, x: u32, y: u32| {
+        let _on = ContrastScope::new(hc);
+        let mut cv = Canvas::new(100.0, 100.0, 1.0).unwrap();
+        let fonts = crate::FontBook::bundled_only();
+        let snap = json!({"report": {"theme": null, "pages": []}});
+        let ctx = crate::data::Ctx::new(&snap, &fonts, None);
+        crate::spec::draw_with(&mut cv, &[p], &ctx, &|_| 1.0);
+        cv.pm.pixel(x, y).unwrap().alpha()
+    };
+    assert_eq!(
+        [(15, 15), (50, 50)].map(|(x, y)| alpha(bands(1, false), false, x, y)),
+        [255, 0]
+    );
+    assert_eq!(
+        [(15, 50), (30, 50)].map(|(x, y)| alpha(bands(1, true), false, x, y)),
+        [0, 255]
+    );
+    let edge = |n: usize| i32::from(alpha(bands(n, true), false, 20, 30));
+    assert!(
+        edge(1) > 60 && (edge(20) - edge(1)).abs() < 3,
+        "{} {}",
+        edge(1),
+        edge(20)
+    );
+    let hc = |cut: bool| {
+        (0..100)
+            .filter(|x| alpha(bands(1, cut), true, *x, 30) > 0)
+            .count()
+    };
+    assert!(
+        (2..8).contains(&hc(false)) && hc(true) == 0,
+        "{} {}",
+        hc(false),
+        hc(true)
+    );
 }

@@ -1,4 +1,4 @@
-//! `oracle-gen rendertest`: the render test report (G146, docs/render.md "Render test report"):
+//! `oracle-gen rendertest`: the render test report (G146, docs/dev/render.md "Render test report"):
 //! one stable synthetic PBIP with a page per visual family BIcraft draws and pages for the
 //! cross-cutting features (titles, data labels, axes, legends, conditional formatting, small
 //! multiples, page sizes), each visual keyed and described by what it shows.
@@ -31,7 +31,7 @@ const CO: &str = "Sales[Country]";
 const QTY: &str = "Sales[Qty]";
 
 /// The single-select slicer. With nothing selected Desktop 2.161.732.0 selects its first item and
-/// the page shows only that item's rows (docs/render.md, "Titles, line width, action buttons and
+/// the page shows only that item's rows (docs/dev/render.md, "Titles, line width, action buttons and
 /// single select"), so its interactions with the other visuals of its page are off: they show
 /// all their items.
 const SINGLE_SELECT: &str = "Slicer single select, Category";

@@ -227,8 +227,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, l: Lang, d: &Value, salt: impl Hash + std::
     );
     ui.label(
         RichText::new(l.t(
-            "BIcraft's own measurements of its own engine",
-            "Mesures propres à BIcraft, sur son propre moteur",
+            "Measured while the query ran",
+            "Mesuré pendant l'exécution de la requête",
         ))
         .small()
         .color(t.text_dim),

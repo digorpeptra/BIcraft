@@ -1,5 +1,5 @@
 //! A chart's whole range over a continuous axis, its points chosen straight from the column
-//! store's codes (G212, docs/render.md "Continuous axes past their points"): each row of the
+//! store's codes (G212, docs/dev/render.md "Continuous axes past their points"): each row of the
 //! aggregated tables reaches its axis code (and legend code), its values are accumulated in a
 //! slot per code instead of a group found by key, and the axis' values, sorted once each, cut
 //! into the stretches `bicraft_render::keep_points` cuts the evaluated rows into; only the rows
@@ -683,7 +683,7 @@ pub(super) fn reduce(ev: &mut Eval<'_, '_>, v: &Visual, shape: Shape<'_>) -> Res
 
     // the analysis lines, from every row (once reduced, the caller sees the points kept only)
     let asked = reduced
-        .then(|| super::analytics::asked(v, Some(ev.ctx.model)))
+        .then(|| super::analytics::asked(v, Some(ev.ctx.model), &ev.ctx.st.axis_ends))
         .flatten();
     let lines = asked.and_then(|asked| {
         let at = |c: usize, s: usize| Some((u32::try_from(c).ok()?, u32::try_from(s).ok()?));

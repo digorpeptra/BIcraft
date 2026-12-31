@@ -4,6 +4,7 @@
 //! `chartData`).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use bicraft_locale::collation::{EquivalenceKey, TextIdentity, TextOrder};
@@ -65,7 +66,7 @@ pub const CLASSIC_TITLE_PX: f32 = 12.0;
 pub const CLASSIC_LABEL_PT: f64 = 8.0;
 
 /// A title's divider under a Fluent 2 base theme: Power BI Desktop 2.161.732.0 drew it 1 px,
-/// #848484, across the visual's whole width inside its border (docs/render.md "Matrices,
+/// #848484, across the visual's whole width inside its border (docs/dev/render.md "Matrices,
 /// slicers and dividers").
 pub const FLUENT2_DIVIDER: Rgb = Rgb(0x84, 0x84, 0x84);
 /// Desktop's palette for reports without a theme (Desktop 2.158).
@@ -170,13 +171,25 @@ pub fn sel_key(same: TextIdentity, x: &Value) -> SelKey {
     }
 }
 pub fn key_of(x: &Value) -> String {
-    match x {
-        Value::Null => "null".into(),
-        Value::String(s) => format!("string:{s}"),
-        Value::Number(n) => format!("number:{}", n.as_f64().unwrap_or(0.0)),
-        Value::Bool(b) => format!("boolean:{b}"),
-        other => format!("object:{}", clip(&other.to_string(), 200)),
-    }
+    let mut key = String::new();
+    put_key(&mut key, x);
+    key
+}
+
+/// Writes [`key_of`] `x` at the end of `key`.
+pub(crate) fn put_key(key: &mut String, x: &Value) {
+    // (a text takes what is written)
+    let _ = match x {
+        Value::Null => write!(key, "null"),
+        Value::String(s) => write!(key, "string:{s}"),
+        // (a long whole number by its digits: two of them may share the nearest double)
+        Value::Number(n) => match n.as_i64().filter(|n| n.unsigned_abs() > 1 << 53) {
+            Some(n) => write!(key, "number:{n}"),
+            None => write!(key, "number:{}", n.as_f64().unwrap_or(0.0)),
+        },
+        Value::Bool(b) => write!(key, "boolean:{b}"),
+        other => write!(key, "object:{}", clip(&other.to_string(), 200)),
+    };
 }
 /// Order of raw values: blanks first, numbers numerically, texts as the model's language lists
 /// them (`lang`: [`Ctx::order`]).
@@ -187,6 +200,9 @@ pub fn cmp_raw(lang: TextOrder, a: &Value, b: &Value) -> std::cmp::Ordering {
         (true, false) => return Ordering::Less,
         (false, true) => return Ordering::Greater,
         _ => {}
+    }
+    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+        return x.cmp(&y);
     }
     if let (Some(x), Some(y)) = (amount(a), amount(b)) {
         return x.partial_cmp(&y).unwrap_or(Ordering::Equal);
@@ -287,7 +303,7 @@ fn mark_spellings(visual: &mut Value, same: TextIdentity) {
 
 /// Tells the web page what it has no way to compute, the order and the identity of texts
 /// ([`mark_orders`]'s fields, and the values a selection or a colour names written as the rows
-/// spell them, docs/view-snapshot.md). `culture`: the model's language.
+/// spell them, docs/dev/view-snapshot.md). `culture`: the model's language.
 pub fn mark_texts(visual: &mut Value, culture: Option<&str>) {
     mark_spellings(visual, TextIdentity::for_culture(culture));
     mark_orders(visual, culture.unwrap_or_default());
@@ -344,7 +360,7 @@ fn mark_wholes(visual: &mut Value) {
 }
 
 /// Tells the web page the order this renderer lists a visual's values in, which a browser has no
-/// way to compute (docs/view-snapshot.md): `data.columns[].order` on the grouping columns of texts
+/// way to compute (docs/dev/view-snapshot.md): `data.columns[].order` on the grouping columns of texts
 /// (dates aside) or with a sort-by column, `"rows"` when the rows come in the order of the values,
 /// else the first row of each value in that order; and
 /// `slicer.missing`, the selected values no row holds, in order, each with how many of the rows'
@@ -418,6 +434,8 @@ fn mark_orders(visual: &mut Value, culture: &str) {
 /// Theme, culture and model formats, resolved once per render.
 pub struct Ctx<'a> {
     pub fonts: &'a FontBook,
+    /// The images the snapshot names.
+    pub assets: Option<&'a dyn crate::Assets>,
     pub colors: Vec<Rgb>,
     pub bg: Rgb,
     pub fg: Rgb,
@@ -443,7 +461,7 @@ pub struct Ctx<'a> {
     pub px: f32,
     /// Chart text size (px): axis labels, legends, data labels. Desktop 2.158 draws them at 9 pt
     /// whatever the theme's `textClasses.label` or `visualStyles` font sizes say (observed with
-    /// 10.5 pt in both, docs/render.md); 8 pt in the classic look. A visual's own font sizes win.
+    /// 10.5 pt in both, docs/dev/render.md); 8 pt in the classic look. A visual's own font sizes win.
     pub chart_px: f32,
     /// Text box font size (px).
     pub text_px: f32,
@@ -472,14 +490,14 @@ pub struct Ctx<'a> {
     /// No theme: Desktop's classic look (light grey regular titles).
     pub classic: bool,
     /// A Fluent 2 base theme (`theme.fluent2`): tables and list slicers take the geometry Power BI
-    /// Desktop 2.160.1233.0 drew for it (docs/render.md, "Fluent 2 base theme").
+    /// Desktop 2.160.1233.0 drew for it (docs/dev/render.md, "Fluent 2 base theme").
     pub fluent2: bool,
     /// The theme's `title` text class (`font_face`, `font_size` pt, `color`): visual titles
     /// that set none of these take them.
     pub title_class: Value,
     /// The structural colour classes the report's theme files set (`theme.color_classes`): the
     /// texts and grids Microsoft Learn ties to a class take it before a look's own colours
-    /// (docs/render.md, "Theme colour classes").
+    /// (docs/dev/render.md, "Theme colour classes").
     pub classes: Classes,
     /// The snapshot's UI phrases (`ui.strings`: blank, total, and, all…), in Desktop's UI
     /// language (M10.2).
@@ -502,6 +520,12 @@ pub struct Ctx<'a> {
     /// The first item the reader scrolled each visual to, by visual name
     /// (`RenderOptions::scroll`).
     pub scroll: HashMap<String, usize>,
+    /// The room the ground and the title leave a visual of ours with a zone set (`crate::zones`).
+    pub(crate) area: std::cell::Cell<Option<[f64; 4]>>,
+    /// The visuals whose zones are told ([`crate::PageImage::zones`]).
+    pub(crate) zones_of: Vec<String>,
+    /// Its layouts are run by zones though none is set, to tell where they are.
+    pub(crate) probe: std::cell::Cell<bool>,
     /// An organization chart's tree is drawn whole (`RenderOptions::whole_trees`).
     pub whole_trees: bool,
     /// The visuals whose rows past those given the app reads as the reader scrolls
@@ -509,6 +533,8 @@ pub struct Ctx<'a> {
     pub read_further: std::collections::HashSet<String>,
     /// Not drawn again as the reader scrolls (`RenderOptions::still`).
     pub still: bool,
+    /// The report is drawn in a visual identity (`crate::identity`).
+    pub styled: bool,
     /// The visuals whose rows past those given cannot be read, with why (`RenderOptions::unread`).
     pub unread: HashMap<String, String>,
     /// The reader's today, a serial day (`RenderOptions::today`).
@@ -750,13 +776,18 @@ impl<'a> Ctx<'a> {
             .unwrap_or(colors.first().copied().unwrap_or(DEFAULT_COLORS[0]));
         Ctx {
             fonts,
+            assets: None,
             ix: crate::hits::Ix::default(),
             pointer: None,
             gantt: HashMap::new(),
             scroll: HashMap::new(),
+            area: std::cell::Cell::new(None),
+            zones_of: Vec::new(),
+            probe: std::cell::Cell::new(false),
             whole_trees: false,
             read_further: std::collections::HashSet::new(),
             still: false,
+            styled: false,
             unread: HashMap::new(),
             today: None,
             theme_good: Rgb::from_value(get(t, "good")),
@@ -866,7 +897,7 @@ impl<'a> Ctx<'a> {
 
     /// The "good" sentiment colour (KPI met, waterfall increase): the theme's `good`, else
     /// Desktop's default. Power BI Desktop 2.161.732.0 drew a KPI's met value and a waterfall's
-    /// increases in the theme's `good`, its decreases in its `bad` (docs/render.md, "Desktop
+    /// increases in the theme's `good`, its decreases in its `bad` (docs/dev/render.md, "Desktop
     /// capture of the render test report").
     pub fn good(&self) -> Rgb {
         self.theme_good
@@ -958,6 +989,8 @@ pub struct Col {
     /// The levels of totals that were not computed and that its rows do not add up to, as
     /// [`Level`] counts them; (0, 0) is the grand total (`total_missing`).
     pub untotalled: Vec<(usize, usize)>,
+    /// Whether its rows were seen not to add up to its total (`not_adding`): a visual that adds them says so.
+    pub not_adding: bool,
     /// Whether it is the secondary axis' value that the legend of a line chart splits, having no other
     /// ([`second_axis_alone`]).
     pub second_axis: bool,
@@ -1164,6 +1197,7 @@ fn field_col(f: &Value, ctx: &Ctx<'_>) -> Col {
             .copied()
             .unwrap_or_default(),
         untotalled: Vec::new(),
+        not_adding: false,
         second_axis: false,
     }
 }
@@ -1201,6 +1235,7 @@ fn data_col(c: &Value, fields: &[Value], ctx: &Ctx<'_>) -> Col {
             image: false,
             place: Meaning::Any,
             untotalled: Vec::new(),
+            not_adding: false,
             second_axis: false,
         },
     };
@@ -1261,6 +1296,7 @@ fn data_col(c: &Value, fields: &[Value], ctx: &Ctx<'_>) -> Col {
         }),
         sort_keys: sort_keys_of(c).map(std::sync::Arc::new),
         untotalled: untotalled(c),
+        not_adding: get(c, "not_adding") == &Value::Bool(true),
         second_axis: false,
     }
 }
@@ -1566,6 +1602,11 @@ impl Dataset {
     /// Whether [`Dataset::wider`] could not be computed for column `c`, whose rows do not add up to it.
     pub fn no_wider(&self, c: usize) -> bool {
         self.cols.get(c).is_some_and(|c| !c.untotalled.is_empty())
+    }
+
+    /// The legend's values over the whole result, when its data is a window of it.
+    fn whole_series(&self) -> impl Iterator<Item = &Value> {
+        self.cats.iter().chain(&self.multiples).flat_map(|w| &w.series)
     }
 
     /// How the value of row `row`, column `col` displays.
@@ -2288,6 +2329,9 @@ pub struct Axis {
     /// A small multiple's category axis whose labels, when they turn, stand upright (−90°) in
     /// every panel, as Desktop draws column panels under Fluent 2.
     pub upright: bool,
+    /// Names that follow one another (months, days, years) are left out, one in two or in three kept, before
+    /// any is turned: what a phone asks (`fewer_labels`).
+    pub fewer: bool,
 }
 
 /// A date bound of a continuous category axis as an OLE serial.
@@ -2338,6 +2382,7 @@ fn axis_of(a: &Value) -> Axis {
         shared: None,
         bare: false,
         upright: false,
+        fewer: get(a, "fewer_labels") == &Value::Bool(true),
     }
 }
 
@@ -2409,6 +2454,10 @@ pub struct Fmt {
     pub bg_img: Option<ImgRef>,
     pub bg_fit: &'static str,
     pub border: (bool, Rgb, f32),
+    /// The border's width, and the container's shadow, drawn in a report that has a visual
+    /// identity ([`crate::identity`]): its offset across and down, its blur, colour and opacity.
+    pub border_width: f32,
+    pub shadow: Option<(f32, f32, f32, Rgb, f32)>,
     pub labels: Option<bool>,
     pub legend_show: Option<bool>,
     pub legend_pos: String,
@@ -2430,7 +2479,7 @@ pub struct Fmt {
     /// Container padding (top, bottom, left, right) when the report or theme sets it.
     pub padding: Option<(f32, f32, f32, f32)>,
     /// The snapshot `format` itself, for the renderer formatting keys (labels, lines, card,
-    /// gauge, pie: docs/view-snapshot.md "Renderer formatting").
+    /// gauge, pie: docs/dev/view-snapshot.md "Renderer formatting").
     pub raw: Value,
     /// The visual's drill hierarchy (`drill` in the snapshot, `Null` without one).
     pub drill: Value,
@@ -2613,6 +2662,24 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
             Rgb::from_value(get(bo, "color")).unwrap_or(ctx.grid),
             clampf(nk(bo, "radius", 0.0) as f32, 0.0, 400.0),
         ),
+        border_width: clampf(nk(bo, "width", 1.0) as f32, 0.0, 20.0),
+        shadow: Some(get(f, "shadow"))
+            .filter(|s| ctx.styled && get(s, "show") == &Value::Bool(true))
+            .map(|s| {
+                let (far, turn) = (nk(s, "distance", 0.0), nk(s, "angle", 45.0).to_radians());
+                let far = if far.is_finite() {
+                    far.clamp(0.0, 60.0)
+                } else {
+                    0.0
+                };
+                (
+                    (far * turn.cos()) as f32,
+                    (far * turn.sin()) as f32,
+                    clampf(nk(s, "blur", 0.0) as f32, 0.0, 60.0),
+                    Rgb::from_value(get(s, "color")).unwrap_or(Rgb(0, 0, 0)),
+                    1.0 - clampf(nk(s, "transparency", 0.0) as f32, 0.0, 100.0) / 100.0,
+                )
+            }),
         labels: match dl {
             Value::Bool(x) => Some(*x),
             Value::Object(o) => o.get("show").and_then(Value::as_bool),
@@ -2660,7 +2727,7 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
     };
     visual_styles(&mut fmt, get(get(v, "data"), "visual_styles"));
     // Fluent 2: no value-axis gridlines while that axis is off, unless the report turns them on
-    // (Power BI Desktop 2.161.732.0, docs/render.md "Axes, legends and small multiples")
+    // (Power BI Desktop 2.161.732.0, docs/dev/render.md "Axes, legends and small multiples")
     let grid = get(get(f, "y_axis"), "gridlines");
     let grid_on = grid == &Value::Bool(true) || get(grid, "show") == &Value::Bool(true);
     if ctx.fluent2 && !ctx.classic && !fmt.y.show && !grid_on {
@@ -2960,7 +3027,7 @@ pub(crate) fn series_left(ds: &Dataset, most: usize) -> usize {
     let legend = ds.cols.iter().position(|c| c.rc == Rc::Leg);
     let n = match legend {
         Some(l) => {
-            let named = ds.cats.iter().flat_map(|w| &w.series).chain(&ds.legend);
+            let named = ds.whole_series().chain(&ds.legend);
             let given = ds.rows.iter().filter_map(|r| r.get(l));
             let all: std::collections::HashSet<String> = named.chain(given).map(key_of).collect();
             all.len()
@@ -3202,7 +3269,7 @@ fn chart_data_within(
             Some(series.len() - 1)
         };
         // a window's series are the whole result's, in the same order whatever it holds
-        for lv in window.into_iter().flat_map(|w| &w.series).chain(&ds.legend) {
+        for lv in ds.whole_series().chain(&ds.legend) {
             add(lv, &mut series);
         }
         for (ri, r) in rows.iter().enumerate() {

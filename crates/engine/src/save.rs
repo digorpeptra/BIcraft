@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 
 use bicraft_env::changes::CommitError;
 use bicraft_env::files::{MadeDirs, Replacement};
+use bicraft_env::placed;
 use bicraft_model::SemanticModel;
 use bicraft_pbip::{ModelFormat, ReportFormat};
 use bicraft_report::Report;
@@ -62,7 +63,7 @@ fn extension(path: &Path) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-/// Writes `model` as TMSL to `path`, whole or not at all. `check` runs before the file is replaced.
+/// Writes `model` as TMSL to `path`, whole or not at all. `check` runs just before the file is replaced.
 fn write_bim(path: &Path, model: &SemanticModel, check: Check<'_>) -> Result<(), String> {
     let text = bicraft_tmsl::write(model);
     let fail = |e: std::io::Error| not_saved(path, &e);
@@ -70,8 +71,10 @@ fn write_bim(path: &Path, model: &SemanticModel, check: Check<'_>) -> Result<(),
     r.file()
         .and_then(|mut f| f.write_all(text.as_bytes()))
         .map_err(fail)?;
+    let r = r.ready(None).map_err(fail)?;
+    bicraft_env::pause::here("the file is written, to be replaced");
     check(r.temp_path())?;
-    r.commit(None).map_err(fail)?;
+    r.put().map_err(fail)?;
     bicraft_env::deadline::placed();
     Ok(())
 }
@@ -149,7 +152,7 @@ pub(crate) fn written_beside(
     }
 }
 
-/// [`replace_file`] with `check` run on the written temporary file before it replaces `path`
+/// [`replace_file`] with `check` run on the written temporary file just before it replaces `path`
 /// (`model.refresh` reopens it with bicraft's reader): an error there removes the temporary
 /// file and leaves `path` untouched.
 pub(crate) fn replace_file_checked(
@@ -163,13 +166,16 @@ pub(crate) fn replace_file_checked(
         bicraft_opc::Error::Io(e) => fail(e),
         e => format!("{}: {e}; nothing was saved", path.display()),
     })?;
+    let r = r.ready(backup).map_err(fail)?;
+    bicraft_env::pause::here("the file is written, to be replaced");
     if let Some(check) = check {
         check(r.temp_path())?;
     }
-    r.commit(backup).map_err(fail)?;
+    let written = bicraft_opc::FileSource::new(r.temp_path()).map_err(fail)?;
+    r.put().map_err(fail)?;
     bicraft_env::deadline::placed();
     if package.has_deferred() {
-        let source = bicraft_opc::FileSource::new(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let source = written.renamed(path);
         package
             .rebind_deferred(std::sync::Arc::new(source))
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -408,8 +414,12 @@ fn save_package(
     }
     let now = parts_of_the_file_now(package, path)?;
     let (m, r) = pending(s, now.is_some());
+    let marked = m.map(|m| crate::newest_rows::marked_for_file(s, m));
+    let m = marked.as_ref();
     let mut built = crate::server_limits::stoppable(|| {
-        build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        crate::history::numbered(s, || {
+            build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        })
     })?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
     crate::editor_settings::put_in_package(s, &mut built.package)?;
@@ -495,8 +505,12 @@ fn save_package_as(s: &mut Session, path: PathBuf, ext: &str, overwrite: bool) -
     };
     let now = parts_of_the_file_now(package, from)?;
     let (m, r) = pending(s, now.is_some());
+    let marked = m.map(|m| crate::newest_rows::marked_for_file(s, m));
+    let m = marked.as_ref();
     let mut built = crate::server_limits::stoppable(|| {
-        build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        crate::history::numbered(s, || {
+            build_package_with(now.as_ref().unwrap_or(package), m, r.as_deref(), &sources(s))
+        })
     })?;
     crate::diagram_layout::put_in_package(s, &mut built.package);
     crate::editor_settings::put_in_package(s, &mut built.package)?;
@@ -666,11 +680,19 @@ pub(crate) fn file_save(s: &mut Session, p: &Value) -> Result<Value, String> {
     // a BIcraft visual the edited report no longer uses leaves with its package (ROADMAP M12.4)
     let ends = bicraft_env::deadline::here();
     let before = crate::builtin_visuals::drop_unused(s);
-    let mut out = kept_unless_saved(s, before, |s| with_data_root(s, p, file_save_inner))?;
-    for w in crate::fetched::write_down(s, ends) {
+    let (saved, files) =
+        placed::during(|| kept_unless_saved(s, before, |s| with_data_root(s, p, file_save_inner)));
+    bicraft_env::pause::here("the project is let go, saved");
+    // (a save that wrote some of its files, and was refused the others, knows them for its own)
+    if saved.is_ok() || !files.is_empty() {
+        disk::wrote(s, &files);
+    }
+    let mut out = saved?;
+    let (rows, files) = placed::during(|| crate::fetched::write_down(s, ends));
+    for w in rows {
         push_warning(&mut out, w);
     }
-    disk::wrote(s);
+    disk::wrote(s, &files);
     warn_direction(s, &mut out);
     Ok(out)
 }
@@ -741,27 +763,42 @@ pub(crate) fn file_save_as(s: &mut Session, p: &Value) -> Result<Value, String> 
         _ => None,
     };
     let before = crate::builtin_visuals::drop_unused(s);
-    let mut out = kept_unless_saved(s, before, |s| with_data_root(s, p, file_save_as_inner))?;
-    disk::wrote(s);
+    let (saved, files) =
+        placed::during(|| kept_unless_saved(s, before, |s| with_data_root(s, p, file_save_as_inner)));
+    let mut out = saved?;
+    bicraft_env::pause::here("the project is let go, saved");
+    disk::wrote_new(s, &files);
+    let (_, files) = placed::during(|| rows_and_tabs(s, p, rows, ready, ends, &mut out));
+    disk::wrote(s, &files);
+    warn_direction(s, &mut out);
+    Ok(out)
+}
+
+/// What `file.save_as` with `p` writes beside the model and the report it has just saved.
+fn rows_and_tabs(
+    s: &mut Session,
+    p: &Value,
+    rows: Option<crate::kept_data::Carried>,
+    ready: Option<crate::kept_data::Ready>,
+    ends: bicraft_env::deadline::Ends,
+    out: &mut Value,
+) {
     if let Some(from) = rows {
         for w in crate::kept_data::carry(s, &from, ready) {
-            push_warning(&mut out, w);
+            push_warning(out, w);
         }
     }
     if p.get("cache") != Some(&Value::Bool(false)) {
         for w in crate::fetched::write_down(s, ends) {
-            push_warning(&mut out, w);
+            push_warning(out, w);
         }
     }
     // The new file holds its own data (or none): an explicit cache_abf belonged to the old one.
     s.cache_abf = None;
     // a new project gets the DAX query tabs (a project saved under another name included)
     for w in crate::dax_queries::into_new_project(s) {
-        push_warning(&mut out, w);
+        push_warning(out, w);
     }
-    disk::wrote(s);
-    warn_direction(s, &mut out);
-    Ok(out)
 }
 
 fn file_save_inner(s: &mut Session, p: &Value) -> Result<Value, String> {
@@ -780,7 +817,7 @@ fn file_save_noted(s: &mut Session, p: &Value, journal: &RefCell<Recovery>) -> R
         && !overwrite
     {
         // checked again when all is written, just before the file is replaced
-        disk::check(s.disk.as_ref(), source)?;
+        disk::check_between_saves(s.disk.as_ref(), source)?;
     }
     if matches!(s.source, Some(Source::Package { .. })) {
         return save_package(s, backup, journal, overwrite);
@@ -795,6 +832,8 @@ fn file_save_noted(s: &mut Session, p: &Value, journal: &RefCell<Recovery>) -> R
     let mut warnings = Vec::new();
     let mut report_saved = false;
     let mut converted = false;
+    // the project as it was just before it was written, where that is not what this session read last
+    let before = RefCell::new(None);
     let format = match source {
         Source::Package { .. } => return save_package(s, backup, journal, overwrite),
         Source::Project { project, .. } => {
@@ -828,12 +867,23 @@ fn file_save_noted(s: &mut Session, p: &Value, journal: &RefCell<Recovery>) -> R
                 if !overwrite {
                     disk::check(s.disk.as_ref(), source)?;
                 }
+                if overwrite || s.disk.is_none() {
+                    *before.borrow_mut() = disk::Seen::now(source);
+                }
                 crate::recovery::note_saving(&mut journal.borrow_mut(), disk::noted(files));
                 Ok(())
             })
             .map_err(|e| match e {
-                bicraft_pbip::Error::Write(CommitError::Io(..)) => format!("{e}; nothing was saved"),
-                e => e.to_string(),
+                bicraft_pbip::Error::Write(
+                    CommitError::Refused(_) | CommitError::Partly(..) | CommitError::Unfinished(..),
+                ) => e.to_string(),
+                // a file taken away by a program that waits for nobody (Git, Power BI Desktop) while its folder
+                // was read here: what is told is that the project changed
+                e => match disk::check_between_saves(s.disk.as_ref().filter(|_| !overwrite), source) {
+                    Err(changed) => changed,
+                    Ok(_) if matches!(e, bicraft_pbip::Error::Write(_)) => format!("{e}; nothing was saved"),
+                    Ok(_) => e.to_string(),
+                },
             })?;
             bicraft_env::deadline::placed();
             match project.model_format {
@@ -868,6 +918,9 @@ fn file_save_noted(s: &mut Session, p: &Value, journal: &RefCell<Recovery>) -> R
         }
     };
     let path = source_path(source).display().to_string();
+    if let Some(before) = before.into_inner() {
+        s.disk = Some(before);
+    }
     if converted && let Some(Source::Project { project, .. }) = s.source.as_mut() {
         project.report_format = ReportFormat::Pbir;
     }
@@ -1094,15 +1147,11 @@ pub(crate) fn project_new(s: &mut Session, p: &Value) -> Result<Value, String> {
     let report = s.report.as_ref().or(blank.as_ref());
     // A model read from a PBIX keeps engine spellings that TMSL/TMDL do not accept.
     let editor = editor_for_project(s)?;
-    let (source, mut report) = create_project(
-        &dir,
-        name,
-        &model,
-        format,
-        report,
-        s.diagram_layout.as_deref(),
-        editor.as_deref(),
-    )?;
+    let (made, files) = placed::during(|| {
+        let diagram = s.diagram_layout.as_deref();
+        create_project(&dir, name, &model, format, report, diagram, editor.as_deref())
+    });
+    let (source, mut report) = made?;
     if editor.is_some() {
         s.editor_settings = editor;
     }
@@ -1118,9 +1167,14 @@ pub(crate) fn project_new(s: &mut Session, p: &Value) -> Result<Value, String> {
     s.model_error = None;
     s.dirty = false;
     adopt_report(s, report);
-    let mut kept = rows.map_or_else(Vec::new, |from| crate::kept_data::carry(s, &from, None));
-    kept.extend(crate::dax_queries::into_new_project(s));
-    disk::wrote(s);
+    bicraft_env::pause::here("the project is let go, saved");
+    disk::wrote_new(s, &files);
+    let (kept, files) = placed::during(|| {
+        let mut kept = rows.map_or_else(Vec::new, |from| crate::kept_data::carry(s, &from, None));
+        kept.extend(crate::dax_queries::into_new_project(s));
+        kept
+    });
+    disk::wrote(s, &files);
     let mut out = file_inspect(s, &Value::Null)?;
     if let (Some((message, details)), Some(o)) = (path_warning, out.as_object_mut()) {
         o.insert("warnings".into(), json!([message]));

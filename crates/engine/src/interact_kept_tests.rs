@@ -205,3 +205,26 @@ fn a_broken_kept_state_changes_nothing() {
         assert!(view.is_empty(), "{bad}");
     }
 }
+
+/// The report's "Don't allow end users to save filters": nothing is kept, and what was kept before is not given back.
+#[test]
+fn a_report_that_keeps_no_filters_gives_nothing_back() {
+    let mut shop = shop();
+    let all = shop.total(&Interactions::default());
+    let view = shop.visit();
+    let kept = shop.s.kept_state(&view).unwrap();
+    assert_ne!(shop.total(&shop.back(&kept)), all);
+    run(
+        &mut shop.s,
+        "report.settings",
+        json!({"persistent_filters": false}),
+    );
+    assert_eq!(shop.s.kept_state(&view), None);
+    assert!(shop.back(&kept).is_empty());
+    run(
+        &mut shop.s,
+        "report.settings",
+        json!({"persistent_filters": true}),
+    );
+    assert_ne!(shop.total(&shop.back(&kept)), all);
+}

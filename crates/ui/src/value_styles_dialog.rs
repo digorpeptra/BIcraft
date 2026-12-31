@@ -688,8 +688,8 @@ pub fn image_url(bytes: &[u8], l: Lang) -> Result<String, String> {
     }
     Err(l
         .t(
-            "only PNG and SVG files can be used (the forms Power BI Desktop draws in a cell)",
-            "seuls les fichiers PNG et SVG conviennent (les formes que Power BI Desktop dessine dans une cellule)",
+            "only PNG and SVG files can be used",
+            "seuls les fichiers PNG et SVG conviennent",
         )
         .into())
 }

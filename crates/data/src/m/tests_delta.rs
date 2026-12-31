@@ -794,7 +794,10 @@ fn the_source_is_the_folder_that_lists_the_table() {
         };
         super::load_m_with(&m, &opts)
     };
-    let e = run(Level::Private).unwrap_err().to_string();
-    assert!(e.contains("Formula.Firewall"), "{e}");
-    assert!(run(Level::Public).is_ok());
+    // (the steps of one query are one partition: its sources must let data go both ways)
+    for other in [Level::Private, Level::Public] {
+        let e = run(other).unwrap_err().to_string();
+        assert!(e.contains("Formula.Firewall"), "{e}");
+    }
+    assert!(run(Level::Organizational).is_ok());
 }
