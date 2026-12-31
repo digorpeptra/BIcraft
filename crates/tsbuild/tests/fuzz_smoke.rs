@@ -1,6 +1,6 @@
 //! Fuzz smoke test: mutated TypeScript sources of a custom visual must give a script or an
 //! error, never a hang, a stack overflow or a panic that leaves `bundle`. Mirrors the
-//! `visual_sources` cargo-fuzz target (docs/fuzzing.md).
+//! `visual_sources` cargo-fuzz target (docs/dev/fuzzing.md).
 
 #[path = "../../../testsupport/smoke.rs"]
 mod smoke;

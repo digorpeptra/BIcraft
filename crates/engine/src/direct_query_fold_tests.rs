@@ -514,6 +514,8 @@ enum E {
     /// under an explicit collation, PostgreSQL's `COLLATE "C"`) or `RTRIM` (trailing spaces) of a
     /// text, under its operand's collation.
     Text(String, Box<E>),
+    /// Whether a text holds a character that is not printable ASCII (PostgreSQL's `x ~ '[^ -~]'`).
+    Odd(Box<E>),
     Agg(String, Option<Box<E>>),
 }
 
@@ -903,6 +905,11 @@ impl Sql {
             }
             return self.sym(")").then(|| E::In(Box::new(a), list));
         }
+        if self.sym("~") {
+            let odd = matches!(self.peek(), Some(Tok::Str(t)) if t == "[^ -~]");
+            self.at += 1;
+            return odd.then(|| E::Odd(Box::new(a)));
+        }
         for op in ["=", "<>", "<=", ">=", "<", ">"] {
             if self.sym(op) {
                 return Some(E::Cmp(op.into(), Box::new(a), Box::new(self.additive()?)));
@@ -991,6 +998,14 @@ impl Sql {
             // a text, or SQL Server's `N'…'`
             Tok::Str(t) => E::Lit(V::T(text_id(&t))),
             Tok::Word(w) if w == "N" && matches!(self.peek(), Some(Tok::Str(_))) => return self.primary(),
+            // PostgreSQL's `E'…'`, whose only escape here is a backslash's own
+            Tok::Word(w) if w == "E" && matches!(self.peek(), Some(Tok::Str(_))) => {
+                let Some(Tok::Str(t)) = self.peek().cloned() else {
+                    return None;
+                };
+                self.at += 1;
+                E::Lit(V::T(text_id(&t.replace("\\\\", "\\"))))
+            }
             // MySQL's `_utf8mb4 X'…'`: the text's UTF-8 bytes in hexadecimal
             Tok::Word(w) if w == "_UTF8MB4" => {
                 if !self.word("X") {
@@ -1050,6 +1065,9 @@ impl Sql {
                 let filled = self.floats && !nullable;
                 let ty = if self.word("BIGINT") || self.word("SIGNED") || self.word("INT64") {
                     Ty::I
+                } else if self.word("INT256") {
+                    // (its whole numbers past 64 bits are held as decimals are)
+                    Ty::D
                 } else if self.word("DOUBLE") {
                     self.word("PRECISION");
                     Ty::F
@@ -1376,6 +1394,16 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
                 })
             }
         },
+        E::Odd(x) => match eval(x, env, group, d)? {
+            V::Null => V::Null,
+            V::T(i) => V::B(
+                text_at(i)
+                    .ok_or("no such text")?
+                    .chars()
+                    .any(|c| !(' '..='~').contains(&c)),
+            ),
+            _ => return Err("~ of a value that is not a text".into()),
+        },
         E::Text(f, x) => match eval(x, env, group, d)? {
             V::Null => V::Null,
             V::T(i) => {
@@ -1478,6 +1506,7 @@ fn ty_of(e: &E, cols: &[(String, Ty)]) -> Option<Ty> {
         E::Cast(_, ty) => Some(*ty),
         E::Fn(..) => Some(Ty::F),
         E::Text(..) => Some(Ty::T),
+        E::Odd(..) => Some(Ty::B),
         E::Agg(f, Some(x)) if f != "COUNT" && f != "COUNT_BIG" => t(x),
         _ => Some(Ty::I),
     }
@@ -2098,6 +2127,11 @@ const MIXES: &[(&str, &str)] = &[
         "MixCount",
         "COUNTX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
     ),
+    // (one type, a decimal number, in every group: G656)
+    (
+        "MixLeast",
+        "MINX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
+    ),
 ];
 
 /// A grouped statement among `queries` with the Currency column's ten-thousandths as a double
@@ -2310,11 +2344,13 @@ fn third_joins(queries: &[String], open: char, close: char) {
 }
 
 /// The counts by sign of `Inf`'s rows divided by a blank or 0 (`price` the source's PRICE, `zero`
-/// its 0): positive, negative and 0 dividends.
+/// its 0): positive (a source that takes NaN for one is told not to), negative and 0 dividends.
 fn sent_signs(queries: &[String], price: &str, zero: &str) {
     for op in [">", "<", "="] {
         let want = format!("COALESCE({price}, {zero}) {op} {zero}) THEN ");
-        assert!(queries.iter().any(|x| x.contains(&want)), "{want}\n{queries:#?}");
+        let nan = format!("COALESCE({price}, {zero}) {op} {zero} AND (COALESCE({price}, {zero})) <> 'NaN')");
+        let sent = |x: &String| x.contains(&want) || op == ">" && x.contains(&nan);
+        assert!(queries.iter().any(sent), "{want}\n{queries:#?}");
     }
 }
 
@@ -2345,7 +2381,7 @@ const KEPT: &[(&str, &str)] = &[
     ),
     (
         "MixMin",
-        "MINX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
+        "MINX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[QTY]))",
     ),
     (
         "Halves",
@@ -5163,11 +5199,14 @@ pub(crate) mod postgres {
     /// A column of a table given to a [`Source`]: its name, its type in the model, its values.
     pub(crate) type Given<'a> = (&'a str, &'a str, &'a [CellValue]);
 
+    /// A statement a [`Source`] answered: the connection that sent it (each has its thread), its text, its rows.
+    type Received = (std::thread::ThreadId, String, usize);
+
     /// A fake PostgreSQL server of the tables given to it, for the comparisons of random models.
     pub(crate) struct Source {
         server: fake::FakeServer,
         tables: Arc<std::sync::Mutex<Arc<Served>>>,
-        asked: Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+        asked: Arc<std::sync::Mutex<Vec<Received>>>,
         /// The network to it.
         pub(crate) network: fake::Network,
     }
@@ -5176,7 +5215,7 @@ pub(crate) mod postgres {
         pub(crate) fn start() -> Source {
             let tables: Arc<std::sync::Mutex<Arc<Served>>> = Arc::default();
             let held = Arc::clone(&tables);
-            let asked: Arc<std::sync::Mutex<Vec<(String, usize)>>> = Arc::default();
+            let asked: Arc<std::sync::Mutex<Vec<Received>>> = Arc::default();
             let told = Arc::clone(&asked);
             let answer = move |q: &str| {
                 let now = Arc::clone(&held.lock().unwrap());
@@ -5201,7 +5240,8 @@ pub(crate) mod postgres {
                     Reply::Rows { rows, .. } => rows.len(),
                     _ => 0,
                 };
-                told.lock().unwrap().push((q.to_string(), rows));
+                let by = std::thread::current().id();
+                told.lock().unwrap().push((by, q.to_string(), rows));
                 r
             };
             let script = Script::new(USER, PASSWORD, Arc::new(answer));
@@ -5216,7 +5256,20 @@ pub(crate) mod postgres {
 
         /// The statements it answered since this was last asked, each with its number of rows.
         pub(crate) fn asked(&self) -> Vec<(String, usize)> {
-            std::mem::take(&mut *self.asked.lock().unwrap())
+            let asked = std::mem::take(&mut *self.asked.lock().unwrap());
+            asked.into_iter().map(|(_, q, n)| (q, n)).collect()
+        }
+
+        /// [`Source::asked`], a statement described then run told once. Several connections are answered at once: what
+        /// follows a statement is what follows it on its own.
+        pub(crate) fn sent(&self) -> Vec<(String, usize)> {
+            let mut asked = std::mem::take(&mut *self.asked.lock().unwrap());
+            let mut last = std::collections::HashMap::new();
+            asked.retain(|(by, q, n)| {
+                let now = Some((q.clone(), *n));
+                last.insert(*by, now.clone()) != Some(now)
+            });
+            asked.into_iter().map(|(_, q, n)| (q, n)).collect()
         }
 
         /// `host:port`.
@@ -5908,12 +5961,24 @@ pub(crate) mod postgres {
         );
     }
 
+    /// The relationship between tables of two databases is limited: the products are listed with their sales, those of no
+    /// product under none, and `RELATED` says that it does not follow it.
     #[test]
-    fn postgresql_related_columns_of_another_connection_read_the_rows() {
-        let (srv, _dir, s, visuals) = start("other", &PG, MEASURES);
+    fn postgresql_related_columns_of_another_connection_are_not_joined() {
+        let (srv, _dir, mut s, visuals) = start("other", &PG, MEASURES);
         let d = data(&s, &visuals[0]);
+        assert_eq!(d["status"], "error", "{d}");
+        assert!(
+            d["reason"].to_string().contains("the relationship is limited"),
+            "{d}"
+        );
+        let by_product = table_visual(&mut s, &["Product[PK]", "Sum(Sales[QTY])"]);
+        let d = data(&s, &by_product);
         assert_eq!(d["status"], "ok", "{d}");
-        assert_ne!(path(&d), "aggregate", "{d}");
+        assert!(
+            d["rows"].as_array().unwrap().iter().all(|r| !r[0].is_null()),
+            "{d}"
+        );
         assert!(srv.seen().prepared.iter().all(|q| !is_joined_group(q)));
     }
 
@@ -7356,6 +7421,8 @@ mod sqlserver {
     /// to `nvarchar`.
     const VC_CYRILLIC_CI_AS: &[u8] = &[0xA7, 200, 0, 0x19, 0x04, 0xD0, 0x00, 0x00];
     const VC_TURKISH_CI_AS: &[u8] = &[0xA7, 200, 0, 0x1F, 0x04, 0xD0, 0x00, 0x00];
+    /// `varchar` under `Turkish_BIN2`, whose `UPPER` of `i` is `İ` too.
+    const VC_TURKISH_BIN2: &[u8] = &[0xA7, 200, 0, 0x1F, 0x04, 0x00, 0x02, 0x00];
     /// `varchar` of a case-insensitive collation in the double-byte code pages 932
     /// (`Japanese_CI_AS`, LCID 0x0411) and 936 (`Chinese_PRC_CI_AS`, LCID 0x0804).
     const VC_JAPANESE_CI_AS: &[u8] = &[0xA7, 200, 0, 0x11, 0x04, 0xD0, 0x00, 0x00];
@@ -7419,12 +7486,15 @@ mod sqlserver {
         let code_pages = [
             (VC_CYRILLIC_CI_AS, "CYRILLIC"),
             (VC_TURKISH_CI_AS, "TURKISH"),
+            (VC_TURKISH_BIN2, "TURKISH"),
             (VC_JAPANESE_CI_AS, "JAPANESE"),
             (VC_CHINESE_CI_AS, "CHINESE"),
         ];
         let charset = code_pages.iter().find(|(t, _)| *t == text).map(|(_, cs)| *cs);
         let d = Dialect {
-            region: if text == NV_CI_AS || charset.is_some() {
+            region: if text == VC_TURKISH_BIN2 {
+                Coll::Exact
+            } else if text == NV_CI_AS || charset.is_some() {
                 Coll::Ci
             } else {
                 Coll::Exact
@@ -7661,6 +7731,13 @@ mod sqlserver {
         text_ascii_i(&mut s, "sqlserver");
         let (_srv, _dir, mut s, _) = start_with(MEASURES, VC_TURKISH_CI_AS);
         text_whole(&mut s, "sqlserver", true);
+    }
+
+    /// A binary Turkish collation compares exactly and upper-cases `i` to `İ` all the same: `izmir` met no `Izmir`.
+    #[test]
+    fn sql_server_keys_of_a_binary_turkish_collation_meet_whatever_the_case_of_i() {
+        let (_srv, _dir, mut s, _) = start_with(MEASURES, VC_TURKISH_BIN2);
+        text_ascii_i(&mut s, "sqlserver");
     }
 
     /// `varchar` in the double-byte code pages 932 (`Japanese_CI_AS`) and 936

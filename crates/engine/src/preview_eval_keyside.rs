@@ -1,5 +1,5 @@
 //! A filter on a dimension larger than the facts that read it, applied to the keys the facts hold
-//! (`docs/storage-engine.md`, "A dimension larger than its facts").
+//! (`docs/dev/storage-engine.md`, "A dimension larger than its facts").
 //!
 //! The usual way goes from the dimension: the rows its filters leave, the keys of those rows, then
 //! which of the facts' keys are among them. Each step reads every member, and all but the first on

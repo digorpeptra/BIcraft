@@ -240,7 +240,7 @@ pub const LEAN_BUFFER_BYTES: usize = (1 << crate::WINDOW_SIZE_LOG2_MAX) + (6 << 
 /// About the most bytes [`decompress_datamodel_into_with`] holds at once with `threads` workers
 /// (0: automatic) and pieces of `piece` compressed bytes: three pieces (one read ahead, one queued,
 /// one decoding), each with a chunk past it, two jobs per worker, the queued and written jobs, and
-/// the window. An estimate for memory limits (`docs/beyond-ram.md`, lot 5); a hostile part's chunks
+/// the window. An estimate for memory limits (`docs/dev/beyond-ram.md`, lot 5); a hostile part's chunks
 /// are bounded apart ([`MAX_STREAM_CHUNK`]).
 pub fn stream_buffer_bytes(threads: usize, piece: usize) -> usize {
     let t = crate::dec_par::thread_count(threads).max(1);
@@ -298,7 +298,7 @@ pub fn decompress_datamodel_into_with<R: Read + Send>(
 
 /// [`decompress_datamodel_into`] by the reference streaming decoder alone, on the calling thread:
 /// slower, but it holds only the decoder's window and one chunk in and out ([`LEAN_BUFFER_BYTES`]),
-/// for tight memory limits (`docs/beyond-ram.md`, lot 5). Same bytes and errors.
+/// for tight memory limits (`docs/dev/beyond-ram.md`, lot 5). Same bytes and errors.
 pub fn decompress_datamodel_into_lean<R: Read>(
     open: &mut dyn FnMut() -> Result<R, Error>,
     limit: u64,

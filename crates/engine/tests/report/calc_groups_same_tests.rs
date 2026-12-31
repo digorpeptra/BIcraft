@@ -744,6 +744,27 @@ fn shows(s: &mut Session, v: &Shown, picks: Option<(&Groups, &[Pick])>, dir: &st
         .collect();
     let p = json!({"page": on, "visual_type": v.kind, "x": 0, "y": 0, "width": 1000, "height": 640, "fields": fields});
     let name = run(s, "visual.add", p)["visual"].as_str().unwrap().to_string();
+    if v.kind == "keyDriversVisual" {
+        run(
+            s,
+            "view.interact",
+            json!({"action": "key_influencers", "mode": "estimate"}),
+        );
+    }
+    if v.kind == "decompositionTreeVisual" {
+        // (every level open)
+        let level = |(_, f): &(&str, String)| json!({"queryRefs": [f.replace('[', ".").replace(']', "")], "isPinned": true});
+        let levels: Vec<Value> = v
+            .fields
+            .iter()
+            .filter(|f| f.0 == "ExplainBy")
+            .map(level)
+            .collect();
+        let open = json!([{"roles": ["ExplainBy"], "levels": levels, "root": {}}]);
+        let visuals = &mut s.report.as_mut().unwrap().pages[0].visuals;
+        let visual = visuals.iter_mut().find(|x| x.name == name).unwrap();
+        visual.visual_extra.insert("expansionStates".into(), open);
+    }
     for (id, p) in &v.then {
         let mut p = p.clone();
         p["page"] = json!(on);
@@ -910,11 +931,60 @@ fn picked(r: &mut Rng, g: &Groups, seed: u64) -> (Vec<Pick>, Session) {
 
 const PER_MODEL: u64 = 5;
 
+/// A table or a matrix with a sparkline, a decomposition tree, or key influencers.
+fn random_other(r: &mut Rng) -> Shown {
+    let m = |r: &mut Rng| format!("[{}]", r.pick(MEASURES).0);
+    let mut dims = vec!["Sales[Region]", "Sales[Kind]", "Sales[Unit]"];
+    let mut dim = |r: &mut Rng| dims.remove(r.below(dims.len())).to_string();
+    let mut then: Vec<(&'static str, Value)> = Vec::new();
+    let (kind, fields) = match r.below(4) {
+        0 | 1 => {
+            let kind = r.pick(&["tableEx", "pivotTable"]);
+            let of = if kind == "tableEx" { "Values" } else { "Rows" };
+            let mut lines = vec![m(r), m(r)];
+            lines.dedup();
+            for y in lines.iter().take(1 + r.below(2)) {
+                then.push(("visual.add_sparkline", json!({"y": y, "x": "Dates[Month]"})));
+            }
+            (kind, vec![(of, dim(r)), ("Values", m(r))])
+        }
+        2 => {
+            let mut fields = vec![("Analyze", m(r)), ("ExplainBy", dim(r))];
+            if r.chance(60) {
+                fields.push(("ExplainBy", dim(r)));
+            }
+            ("decompositionTreeVisual", fields)
+        }
+        _ => {
+            let fields = vec![
+                ("Target", m(r)),
+                ("ExplainBy", dim(r)),
+                ("ExplainBy", dim(r)),
+                ("Details", "Dates[Month]".into()),
+            ];
+            ("keyDriversVisual", fields)
+        }
+    };
+    if r.chance(30) {
+        then.push(("visual.filter", json!({"field": "Sales[Kind]", "in": ["A", "C"]})));
+    }
+    Shown { kind, fields, then }
+}
+
 /// A visual under any selection of the groups shows what it shows over the measures rewritten.
 #[test]
 fn a_visual_under_calculation_groups_is_the_one_of_the_measures_rewritten() {
+    compare_visuals(var("BICRAFT_FUZZ_SEED", 0xCA1C_0001), random_visual);
+}
+
+/// The same of the lines in the cells, of the trees and of the influencers, whose questions are their own.
+#[test]
+fn sparklines_trees_and_influencers_under_calculation_groups_are_those_of_the_measures_rewritten() {
+    compare_visuals(var("BICRAFT_FUZZ_SEED", 0xCA1C_7001), random_other);
+}
+
+fn compare_visuals(start: u64, drawn: fn(&mut Rng) -> Shown) {
     let cases = var("BICRAFT_FUZZ_CASES", 40);
-    let start = var("BICRAFT_FUZZ_SEED", 0xCA1C_0001);
     let dir = crate::tempdir::TempDir::new("calc-groups-same");
     let mut failures = Vec::new();
     let mut seen = BTreeMap::<String, u64>::new();
@@ -925,10 +995,13 @@ fn a_visual_under_calculation_groups_is_the_one_of_the_measures_rewritten() {
         let mut with = grouped(&g, seed);
         let (picks, mut without) = picked(&mut r, &g, seed);
         for _ in 0..PER_MODEL {
-            let v = random_visual(&mut r);
+            let v = drawn(&mut r);
             let got = shows(&mut with, &v, Some((&g, &picks)), dir.path());
             let want = shows(&mut without, &v, None, dir.path());
-            let status = want["data"]["status"].as_str().unwrap_or("none").to_string();
+            // (key influencers have an answer of their own)
+            let own = &want["visual"]["key_influencers"]["estimate"]["status"];
+            let status = own.as_str().or(want["data"]["status"].as_str());
+            let status = status.unwrap_or("none").to_string();
             *seen.entry(status).or_default() += 1;
             if let Some(why) = unlike(&got, &want, "") {
                 let cut: String = why.chars().take(700).collect();

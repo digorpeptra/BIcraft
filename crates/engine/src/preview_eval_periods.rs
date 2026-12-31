@@ -1,4 +1,4 @@
-//! Measures over the days of another period (`docs/storage-engine.md`, "Periods in one pass"; G760):
+//! Measures over the days of another period (`docs/dev/storage-engine.md`, "Periods in one pass"; G760):
 //! `TOTALYTD`, `SAMEPERIODLASTYEAR`, `DATEADD`, moving averages, balances, the last day with rows, by day, week or
 //! month and by other columns.
 //! Role: evaluate measure cell (fast-path)

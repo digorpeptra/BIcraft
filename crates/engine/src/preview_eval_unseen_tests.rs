@@ -1,4 +1,4 @@
-//! The queries of the unseen-data bench against the general evaluator (docs/benchmarks.md, "Data
+//! The queries of the unseen-data bench against the general evaluator (docs/history/benchmarks-log.md, "Data
 //! nobody tuned for"): seventeen kinds of models drawn from a seed, written as CSV files, loaded,
 //! saved and opened again as a report is, and what its visuals ask. The bench times the same
 //! models and queries (`xtask/src/engine_unseen.rs`); only a test reaches the evaluator without

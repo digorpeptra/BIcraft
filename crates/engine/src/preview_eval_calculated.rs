@@ -14,8 +14,8 @@ use super::more::of_listed;
 use super::tables::ChainType;
 use super::values::{Given, Reads, of_given};
 use super::{
-    Ctx, Engine, Env, FCtx, Fail, MAX_EXPR_DEPTH, Scope, TCol, V, arg, joined_order, need, num, text_of,
-    unsupported,
+    Ctx, Engine, Env, FCtx, Fail, MAX_EXPR_DEPTH, Scope, TCol, V, arg, dense_ties, joined_order, keyword,
+    need, num, place_of, ranked_by_value, text_of, truth, unsupported,
 };
 
 /// The types of the expressions of one calculation, by their place in memory.
@@ -46,6 +46,18 @@ impl Types {
 
     pub(in super::super) fn kind(&self, e: &Expr) -> Option<Kind> {
         self.0.get(&place(e))?.kind
+    }
+
+    /// The type of `e`, that of an `IF` or a `SWITCH` of numbers of two types being the one they are given as.
+    pub(in super::super) fn number(&self, e: &Expr) -> Option<DataType> {
+        self.of(e).or_else(|| {
+            Some(match self.kind(e)? {
+                Kind::Int => DataType::Int64,
+                Kind::Currency => DataType::Decimal,
+                Kind::Real => DataType::Double,
+                Kind::Date => DataType::DateTime,
+            })
+        })
     }
 
     /// [`Types::kind`] of what stands before the operator `op` of a chain.
@@ -191,6 +203,18 @@ impl Engine<'_, '_> {
             eng: self,
             values: given,
         };
+        if up == "RANKX" {
+            let x = place_of(&told.scalar(need(args, 2, &up)?, &s)?)?;
+            let asc = match arg(args, 3) {
+                None => false,
+                Some(e) => match keyword(e).as_deref() {
+                    Some("ASC") => true,
+                    Some("DESC") => false,
+                    _ => truth(&told.scalar(e, &s)?)?,
+                },
+            };
+            return ranked_by_value(&values, x, asc, dense_ties(args)?);
+        }
         if up != "CONCATENATEX" {
             return of_listed(&up, &values, true, || {
                 Ok(num(&told.scalar(need(args, 2, &up)?, &s)?)?.unwrap_or(0.0))

@@ -1,4 +1,4 @@
-//! Report-derived aggregations kept between sessions (`docs/storage-engine.md`, "Kept between
+//! Report-derived aggregations kept between sessions (`docs/dev/storage-engine.md`, "Kept between
 //! sessions"): the aggregations built for one fact are written to one file of a per-user cache
 //! folder, named by the identity of the data (the `DataModel` part's size and CRC-32, or the
 //! project's data files), the model's structure (tables, columns, relationships: not its
@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::super::super::crc_file::{In, Out, with_its_crc};
 use super::super::super::super::store::ColData;
@@ -122,8 +123,13 @@ impl Place {
         path.parent()
             .and_then(|dir| self.home.ready(Kind::Aggregations, dir))
             .ok_or_else(|| std::io::Error::other("no folder"))?;
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
+        // (a name of its own: two threads may keep the same file at once)
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let tmp = path.with_extension(format!(
+            "tmp{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let r = write(&tmp).and_then(|()| std::fs::rename(&tmp, path));
         if r.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -255,7 +261,7 @@ fn write_to<W: Write>(
             for b in &g.by {
                 w.str(b)?;
             }
-            w.u64(g.data.values.len() as u64)?;
+            w.u64(g.card as u64)?;
             w.u64(g.classes as u64)?;
             w.u32s(&g.class)?;
             match &g.code_of {
@@ -274,7 +280,7 @@ fn write_to<W: Write>(
         for v in &t.values {
             w.names(&name(v.col)?)?;
             w.str(&v.label)?;
-            w.u64(v.data.values.len() as u64)?;
+            w.u64(v.card as u64)?;
             w.u64s(&v.nonblank)?;
             match &v.sums {
                 None => w.u64(0)?,
@@ -334,7 +340,7 @@ fn write_to<W: Write>(
                 None => w.u64(0)?,
             }
             w.str(&d.label)?;
-            w.u64(d.data.values.len() as u64)?;
+            w.u64(d.card as u64)?;
             w.u64(d.words as u64)?;
             w.u64s(&d.bits)?;
         }
@@ -464,7 +470,7 @@ fn read_file(
                 col: id,
                 label,
                 by,
-                data,
+                card,
                 class: Arc::new(class),
                 classes,
                 code_of,
@@ -560,7 +566,8 @@ fn read_file(
             values.push(ValAgg {
                 col: id,
                 label,
-                data,
+                card: data.values.len(),
+                reals: super::of_reals(&data),
                 nonblank,
                 sums,
                 min,
@@ -597,7 +604,7 @@ fn read_file(
                 col: id,
                 when,
                 label,
-                data,
+                card,
                 words,
                 bits,
             });
@@ -677,7 +684,7 @@ pub(crate) fn fuzz(data: &[u8]) {
         };
         let Some(tables) = read(bytes) else { continue };
         for (_, t) in &tables {
-            assert!(t.grain.iter().all(|g| g.classes <= g.data.values.len().max(1)));
+            assert!(t.grain.iter().all(|g| g.classes <= g.card.max(1)));
             assert!(t.keys.iter().all(|k| k.len() == t.rows()));
         }
         // written, it reads back as itself
@@ -778,7 +785,7 @@ pub(crate) mod tests {
             col: c,
             label: format!("'Fact'[{}]", columns[c].0),
             by: vec!["'Dim'[Group]".into()],
-            data: data(c),
+            card: data(c).values.len(),
             class: Arc::new((0..card(c)).map(|i| (i % classes) as u32).collect()),
             classes,
             code_of: (classes == card(c)).then(|| (0..classes as u32).collect()),
@@ -787,7 +794,8 @@ pub(crate) mod tests {
         let value = |wide: bool, hist: bool| ValAgg {
             col: 2,
             label: "'Fact'[amount]".into(),
-            data: data(2),
+            card: data(2).values.len(),
+            reals: super::super::of_reals(&data(2)),
             nonblank: vec![400, 299, 200, 0],
             sums: Some(Sums {
                 currency: wide,
@@ -811,7 +819,7 @@ pub(crate) mod tests {
                 col: 1,
                 when,
                 label: "'Fact'[many]".into(),
-                data: data(1),
+                card: data(1).values.len(),
                 words,
                 bits: vec![0x5a; 4 * words],
             }

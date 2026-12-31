@@ -7,7 +7,7 @@
 //! `model.bim` buffers in place, and reads it again when its files change outside the editor. It reads only that
 //! project's model folder (the opened files come from the client), writes no file (a rename or a
 //! quick fix is an edit the editor applies), opens no network connection, and never panics on what
-//! it reads. `docs/lsp.md` has the setup and the limits.
+//! it reads. `docs/dev/lsp.md` has the setup and the limits.
 //! Role: serve dax-expression m-expression tmdl (cli)
 #![deny(
     clippy::unwrap_used,

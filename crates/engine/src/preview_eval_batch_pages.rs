@@ -1,4 +1,4 @@
-//! Lists of the plan by blocks (`docs/batch-evaluation.md`, "Pages and lists"): the first rows of a table and its
+//! Lists of the plan by blocks (`docs/dev/batch-evaluation.md`, "Pages and lists"): the first rows of a table and its
 //! pages, found by the store before the table's columns are made; the order keys read one after the other, each for the
 //! rows that tie on those before; the columns of a few rows, read there alone; and the rows beside a value of
 //! their group.
@@ -15,6 +15,7 @@ use crate::preview::seam;
 use crate::preview::sort;
 use bicraft_collation::desktop::Bound;
 use bicraft_env::seams::Seam;
+use bicraft_model::DataType;
 
 /// Rows of a table for each one whose columns are read alone, fewest: past that, a column is read whole.
 const ROWS_PER_FEW: Seam = seam("batch::pages::ROWS_PER_FEW", 16, 2);
@@ -599,6 +600,55 @@ impl Run<'_, '_, '_> {
             cols: out,
             model: None,
         }))
+    }
+
+    /// The type of a column of the model.
+    pub(in super::super) fn type_of(&self, c: ColId) -> Option<DataType> {
+        self.eng.col_type(c)
+    }
+
+    /// The rows of `rel` among which are the first `take` by the columns `keys` (`true`: from the largest), in the order they have in it: what puts them
+    /// in the order of the answer leaves out those that tie past the last. `typed`: the columns whose type is known, not told by their values.
+    /// `None`: the type of another, or the order of these, may be told by the rows left out.
+    pub(in super::super) fn shown_of(
+        &mut self,
+        rel: &Rel,
+        keys: &[(usize, bool)],
+        take: usize,
+        typed: &[bool],
+    ) -> Out<Option<Rel>> {
+        if rel.model.is_some() || rel.cols.iter().any(Column::fails) {
+            return Ok(None);
+        }
+        let mut order = Vec::with_capacity(keys.len());
+        for (i, desc) in keys {
+            let Some(c) = rel.cols.get(*i) else {
+                return Ok(None);
+            };
+            let ordered = match &c.data {
+                Data::Coded(Dict::Model(..), _) | Data::Units(..) | Data::Wholes(..) => true,
+                Data::Nums(..) => !holds_nan(c),
+                _ => false,
+            };
+            if !ordered {
+                return Ok(None);
+            }
+            order.push((c.clone(), *desc));
+        }
+        let rows = match order.is_empty() {
+            true => (0..take.min(rel.n)).map(row_number).collect(),
+            false => self.first_of_all(&order, rel.n, take)?,
+        };
+        let few = self.rel_at(rel, &Some(Arc::new(rows)))?;
+        for (i, c) in few.cols.iter().enumerate() {
+            // (values of one type, of which one at least is shown, or none is anywhere)
+            let one = matches!(c.data, Data::Nums(..) | Data::Units(..) | Data::Flags(_));
+            let known = typed.get(i) == Some(&true) || matches!(c.data, Data::Const(_));
+            if !(known || one && (0..few.n).any(|r| !c.get(r).is_blank())) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(few))
     }
 
     /// The rows of `n` that are among the first `take` by `keys`, with those that tie with the last one: a key is read

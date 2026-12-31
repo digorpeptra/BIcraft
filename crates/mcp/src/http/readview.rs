@@ -1,4 +1,4 @@
-//! Read views: what readers see (docs/auth.md, "Roles"; docs/kubernetes.md, "Viewer").
+//! Read views: what readers see (docs/dev/auth.md, "Roles"; docs/dev/kubernetes.md, "Viewer").
 //!
 //! A workspace has one editor session (its MCP calls, unsaved edits included). Readers must not
 //! see those edits, and a reader opening a file must not replace the editor's file (and its undo
@@ -116,8 +116,10 @@ pub(super) struct Views {
     pub(super) drawn: Mutex<Vec<super::viewer::Drawing>>,
     /// The revision of each workspace file, by workspace-relative path: bumped by every save
     /// through a session of this server, so a session that read an older revision cannot save
-    /// over it (`file_conflict`, docs/mcp.md, "Document views") and is not what readers see.
+    /// over it (`file_conflict`, docs/dev/mcp.md, "Document views") and is not what readers see.
     files: Mutex<HashMap<String, Revision>>,
+    /// The reports looked at for the lists readers ask for ([`super::reports`]).
+    pub(super) looks: super::reports::Looks,
     /// The UI control channel's relay to this workspace's app pages (`--viewer-control`,
     /// [`super::viewer`]), made on first use.
     pub(super) control: std::sync::OnceLock<bicraft_view::control::Relay>,
@@ -139,6 +141,7 @@ impl Views {
             downloads: Mutex::new(Vec::new()),
             drawn: Mutex::new(Vec::new()),
             files: Mutex::new(HashMap::new()),
+            looks: super::reports::Looks::default(),
         }
     }
 

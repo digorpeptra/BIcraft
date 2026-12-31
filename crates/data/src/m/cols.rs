@@ -15,13 +15,18 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bicraft_scan::pool;
 
 use super::decimal::Dec;
+use super::fields::Fields;
 use super::held::let_go;
+use super::lib::lookup::KeyIndex;
 use super::value::{Kind, Num, Table, Value};
+
+pub(crate) mod bytes;
 
 /// What the 64 bits of a cell are.
 pub(crate) mod tag {
@@ -134,6 +139,25 @@ impl<'a> Cell<'a> {
         }
     }
 
+    /// Whether the two values are equal, as `=` compares them.
+    pub fn equals(&self, other: &Cell<'_>) -> bool {
+        match (self, other) {
+            (Cell::Text(x), Cell::Text(y)) => x == y,
+            (Cell::Null, Cell::Null) => true,
+            (Cell::Logical(x), Cell::Logical(y)) => x == y,
+            (Cell::Date(x), Cell::Date(y))
+            | (Cell::DateTime(x), Cell::DateTime(y))
+            | (Cell::Time(x), Cell::Time(y))
+            | (Cell::Duration(x), Cell::Duration(y)) => x == y,
+            (x, y) => x.double().is_some_and(|x| y.double() == Some(x)),
+        }
+    }
+
+    /// Whether it is a number equal to none.
+    pub fn is_nan(&self) -> bool {
+        matches!(self, Cell::Double(x) if x.is_nan())
+    }
+
     /// The same cell, its text its own.
     pub fn into_owned(self) -> Cell<'static> {
         match self {
@@ -164,6 +188,15 @@ pub(crate) struct Flat {
     tags: Tags,
     bits: Vec<u64>,
     text: Arc<String>,
+    looked: Looked,
+}
+
+/// What looking the column's values up again and again keeps (`lib::lookup`).
+#[derive(Debug, Default)]
+struct Looked {
+    /// How many times one was.
+    asked: AtomicU32,
+    index: OnceLock<Box<KeyIndex>>,
 }
 
 /// A column's cells.
@@ -189,29 +222,78 @@ impl<'a> View<'a> {
         }
     }
 
+    /// The tag of every row, when they have the same.
+    pub fn every(&self) -> Option<u8> {
+        match self.tags {
+            Tags::All(t) => Some(*t),
+            Tags::Each(_) => None,
+        }
+    }
+
     pub fn bits(&self, row: usize) -> u64 {
         self.bits.get(row).copied().unwrap_or(0)
     }
 
+    /// The text of `row`, whose tag is a text's.
+    pub fn text(&self, row: usize) -> &'a str {
+        text_at(self.text, self.bits(row))
+    }
+
     /// The cell of `row`; `None` for an odd value.
+    #[inline]
     pub fn cell(&self, row: usize) -> Option<Cell<'a>> {
-        let bits = self.bits(row);
-        Some(match self.tag(row) {
-            tag::NULL => Cell::Null,
-            tag::LOGICAL => Cell::Logical(bits != 0),
-            tag::DOUBLE => Cell::Double(f64::from_bits(bits)),
-            tag::TEXT => Cell::Text(Cow::Borrowed(text_at(self.text, bits))),
-            tag::DATE => Cell::Date(bits as i64),
-            tag::DATETIME => Cell::DateTime(bits as i64),
-            tag::TIME => Cell::Time(bits as i64),
-            tag::DURATION => Cell::Duration(bits as i64),
-            tag::ODD => return None,
-            t => Cell::Decimal(bits as i64, t.saturating_sub(tag::DECIMAL)),
-        })
+        cell_of(self.tag(row), self.bits(row), self.text)
     }
 }
 
+/// The cell of these bits, a text one of `text`'s; `None` for an odd value.
+#[inline]
+fn cell_of(tag: u8, bits: u64, text: &str) -> Option<Cell<'_>> {
+    Some(match tag {
+        tag::NULL => Cell::Null,
+        tag::LOGICAL => Cell::Logical(bits != 0),
+        tag::DOUBLE => Cell::Double(f64::from_bits(bits)),
+        tag::TEXT => Cell::Text(Cow::Borrowed(text_at(text, bits))),
+        tag::DATE => Cell::Date(bits as i64),
+        tag::DATETIME => Cell::DateTime(bits as i64),
+        tag::TIME => Cell::Time(bits as i64),
+        tag::DURATION => Cell::Duration(bits as i64),
+        tag::ODD => return None,
+        t => Cell::Decimal(bits as i64, t.saturating_sub(tag::DECIMAL)),
+    })
+}
+
 impl Flat {
+    fn new(tags: Tags, bits: Vec<u64>, text: Arc<String>) -> Self {
+        let looked = Looked::default();
+        Self {
+            tags,
+            bits,
+            text,
+            looked,
+        }
+    }
+
+    /// Notes that a value of the column is looked up; how many times one was before.
+    pub fn asked(&self) -> u32 {
+        // it need not be exact, and goes no further once it is large
+        match self.looked.asked.load(Ordering::Relaxed) {
+            n if n < 1000 => self.looked.asked.fetch_add(1, Ordering::Relaxed),
+            n => n,
+        }
+    }
+
+    /// Whether [`Self::index`] was made.
+    pub fn is_indexed(&self) -> bool {
+        self.looked.index.get().is_some()
+    }
+
+    /// The rows by value, made the first time; only of a column without an odd value.
+    pub fn index(&self) -> &KeyIndex {
+        let make = || Box::new(KeyIndex::of(self.view(), self.bits.len()));
+        self.looked.index.get_or_init(make)
+    }
+
     pub fn view(&self) -> View<'_> {
         View {
             tags: &self.tags,
@@ -286,11 +368,7 @@ impl Flat {
             })
             .collect();
         text.shrink_to_fit();
-        Self {
-            tags: self.tags.clone(),
-            bits,
-            text: Arc::new(text),
-        }
+        Self::new(self.tags.clone(), bits, Arc::new(text))
     }
 }
 
@@ -310,14 +388,14 @@ impl Cells {
     /// A column of texts that are slices of `text`, placed by `bits` ([`span`]).
     pub fn texts(text: Arc<String>, bits: Vec<u64>) -> Self {
         let tags = Tags::All(tag::TEXT);
-        Self::new(Arc::new(Flat { tags, bits, text }), Vec::new())
+        Self::new(Arc::new(Flat::new(tags, bits, text)), Vec::new())
     }
 
     /// `rows` nulls.
     pub fn nulls(rows: usize) -> Self {
         let (tags, bits) = (Tags::All(tag::NULL), vec![0; rows]);
         let text = Arc::default();
-        Self::new(Arc::new(Flat { tags, bits, text }), Vec::new())
+        Self::new(Arc::new(Flat::new(tags, bits, text)), Vec::new())
     }
 
     pub fn len(&self) -> usize {
@@ -330,6 +408,19 @@ impl Cells {
 
     pub fn odd(&self) -> &[Value] {
         &self.odd
+    }
+
+    /// The cells `flat` whose odd values are those of `self`.
+    pub fn with_flat(&self, flat: Flat) -> Self {
+        Self {
+            flat: Arc::new(flat),
+            odd: Rc::clone(&self.odd),
+        }
+    }
+
+    /// No cell, but the odd values: what is kept beside cells written as bytes.
+    pub fn odd_alone(&self) -> Self {
+        self.with_flat(Flat::new(Tags::All(tag::NULL), Vec::new(), Arc::default()))
     }
 
     /// How many rows hold each odd value: none, for one only rows since dropped held.
@@ -379,11 +470,7 @@ impl Cells {
     /// The column of rows [`View::gather`] or [`View::range`] took from this one.
     fn picked(&self, (tags, bits): (Tags, Vec<u64>)) -> Self {
         Self {
-            flat: Arc::new(Flat {
-                tags,
-                bits,
-                text: Arc::clone(&self.flat.text),
-            }),
+            flat: Arc::new(Flat::new(tags, bits, Arc::clone(&self.flat.text))),
             odd: Rc::clone(&self.odd),
         }
     }
@@ -481,6 +568,28 @@ impl Builder {
         true
     }
 
+    /// The bytes it takes.
+    pub fn bytes(&self) -> usize {
+        let bits = self.bits.len().saturating_mul(size_of::<u64>());
+        bits.saturating_add(self.tags.len())
+            .saturating_add(self.text.len())
+    }
+
+    /// The cell of `row`, one of those pushed; `None` for an odd value.
+    pub fn cell(&self, row: usize) -> Option<Cell<'_>> {
+        let tag = self.all.or_else(|| self.tags.get(row).copied());
+        cell_of(tag?, self.bits.get(row).copied()?, &self.text)
+    }
+
+    /// Drops the rows after the first `len`, but not their texts.
+    pub fn truncate(&mut self, len: usize) {
+        self.bits.truncate(len);
+        self.tags.truncate(len);
+        if len == 0 {
+            (self.all, self.tags) = (None, Vec::new());
+        }
+    }
+
     /// Puts `text` in the buffer without a row, for the rows [`Self::push_placed`] appends; `None` when a
     /// cell cannot place it.
     pub fn place(&mut self, text: &str) -> Option<u64> {
@@ -500,14 +609,11 @@ impl Builder {
     }
 
     fn finish(self) -> Flat {
-        Flat {
-            tags: match self.all {
-                Some(t) => Tags::All(t),
-                None => Tags::Each(self.tags),
-            },
-            bits: self.bits,
-            text: Arc::new(self.text),
-        }
+        let tags = match self.all {
+            Some(t) => Tags::All(t),
+            None => Tags::Each(self.tags),
+        };
+        Flat::new(tags, self.bits, Arc::new(self.text))
     }
 }
 
@@ -531,6 +637,10 @@ impl Joined {
             self.out.push_odd(self.odd.len());
             self.odd.push(v.clone());
         }
+    }
+
+    pub fn extend<'v>(&mut self, vs: impl Iterator<Item = &'v Value>) {
+        vs.for_each(|v| self.push(v));
     }
 
     /// Appends `cell`.
@@ -686,6 +796,60 @@ pub(crate) fn concat<'c>(columns: &[Vec<Option<&'c Cells>>], lens: &[usize]) -> 
         .collect()
 }
 
+/// The rows of `parts`, tables of the same `width` columns, one after the other; the texts of rows since
+/// dropped are let go, and a column's parts once it is made. `None` when a column holds what has no cells.
+pub(crate) fn stack(parts: Vec<Rows>, width: usize) -> Option<Rows> {
+    let lens: Vec<usize> = parts.iter().map(Rows::len).collect();
+    let rows = lens.iter().fold(0usize, |n, l| n.saturating_add(*l));
+    let held: Vec<Cols> = parts
+        .iter()
+        .map(|p| p.cols(width).map(Rc::clone))
+        .collect::<Option<_>>()?;
+    drop(parts);
+    let mut of: Vec<Vec<Option<Rc<Col>>>> = (0..width).map(|_| Vec::with_capacity(held.len())).collect();
+    for cols in held {
+        for (out, c) in of.iter_mut().zip(cols.iter()) {
+            out.push(Some(Rc::clone(c)));
+        }
+    }
+    let mut out = Vec::with_capacity(width);
+    // a few columns at a time: the parts of the others are not doubled meanwhile
+    for some in of.chunks_mut(STACKED) {
+        let cells: Vec<Vec<Cow<'_, Cells>>> = some
+            .iter()
+            .map(|parts| parts.iter().map(|c| c.as_ref()?.cells()).collect::<Option<_>>())
+            .collect::<Option<_>>()?;
+        let cells: Vec<Vec<Option<&Cells>>> = cells
+            .iter()
+            .map(|parts| parts.iter().map(|c| Some(&**c)).collect())
+            .collect();
+        let made = concat(&cells, &lens);
+        some.iter_mut().for_each(Vec::clear);
+        out.extend(made.into_iter().map(|c| Rc::new(Col::Cells(c))));
+    }
+    Some(Rows::of_cols(rows, out))
+}
+
+/// The rows of a table of `width` columns to hold after others are read: its cells alone, without the rows or
+/// the texts of the table they were picked from. `None` when a column holds what has no cells.
+pub(crate) fn own(rows: &Rows, width: usize) -> Option<Rows> {
+    let cols = rows.cols(width)?;
+    ready(cols.iter());
+    let one = |c: &Rc<Col>| {
+        let cells = c.cells()?;
+        let (all, used) = (cells.flat.text.len(), cells.flat.text_bytes());
+        if all / 2 > used {
+            return concat(&[vec![Some(&*cells)]], &[cells.len()]).pop();
+        }
+        Some(cells.into_owned())
+    };
+    let made = cols.iter().map(|c| Some(Rc::new(Col::Cells(one(c)?))));
+    Some(Rows::of_cols(rows.len(), made.collect::<Option<_>>()?))
+}
+
+/// Columns [`stack`] makes at a time.
+const STACKED: usize = 4;
+
 /// One column of a table held as columns.
 #[derive(Debug)]
 pub(crate) enum Col {
@@ -698,6 +862,8 @@ pub(crate) enum Col {
     Later(Later),
     Nested(Nested),
     Lists(Lists),
+    /// Records, or lists of one length, a column a field.
+    Fields(Fields),
 }
 
 /// The numbers of the rows a column takes of another, shared by the columns that take the same.
@@ -759,8 +925,8 @@ pub(crate) struct Nested {
     /// Each row's group of matching right rows; [`NONE`]: no match.
     pub group: Vec<u32>,
     /// Group `g` is `rows[starts[g]..starts[g + 1]]`.
-    pub starts: Rc<Vec<u32>>,
-    pub rows: Rc<Vec<u32>>,
+    pub starts: Arc<Vec<u32>>,
+    pub rows: Arc<Vec<u32>>,
 }
 
 /// The rows a [`Nested`] column matches, as the workers read them.
@@ -816,6 +982,7 @@ impl Col {
                 Value::table(super::lib::table::sub_table(&n.right, &hits))
             }
             Col::Lists(l) => l.value(row),
+            Col::Fields(f) => f.value(row),
         }
     }
 
@@ -837,6 +1004,24 @@ impl Col {
                 (0..l.list.len()).for_each(|row| out.push(&l.value(row)));
                 Some(Cow::Owned(out.finish()))
             }
+            Col::Fields(f) => {
+                let mut out = Joined::with_capacity(f.len());
+                (0..f.len()).for_each(|row| out.push(&f.value(row)));
+                Some(Cow::Owned(out.finish()))
+            }
+        }
+    }
+
+    /// The column's cells when it holds them, or will once they are made; `None` when each call would make
+    /// them again.
+    pub fn kept_cells(&self) -> Option<&Cells> {
+        match self {
+            Col::Cells(c) => Some(c),
+            Col::Later(l) => {
+                self.cells()?;
+                l.made.get()
+            }
+            _ => None,
         }
     }
 
@@ -854,14 +1039,22 @@ impl Col {
             Col::Cells(c) => !c.odd.is_empty(),
             Col::Pick(of, _) => of.has_odd(),
             Col::Later(l) => l.has_odd(),
-            Col::Nested(_) | Col::Lists(_) => true,
+            Col::Nested(_) | Col::Lists(_) | Col::Fields(_) => true,
+        }
+    }
+
+    /// The tables of a join, when the column holds them.
+    pub fn nested(&self) -> Option<&Nested> {
+        match self {
+            Col::Nested(n) => Some(n),
+            _ => None,
         }
     }
 
     /// Whether the column holds the tables of a join.
     pub fn is_nested(&self) -> bool {
         match self {
-            Col::Cells(_) | Col::Later(_) | Col::Lists(_) => false,
+            Col::Cells(_) | Col::Later(_) | Col::Lists(_) | Col::Fields(_) => false,
             Col::Pick(of, _) => of.is_nested(),
             Col::Nested(_) => true,
         }
@@ -886,8 +1079,8 @@ impl Col {
                     .iter()
                     .map(|&i| n.group.get(i as usize).copied().unwrap_or(NONE))
                     .collect(),
-                starts: Rc::clone(&n.starts),
-                rows: Rc::clone(&n.rows),
+                starts: Arc::clone(&n.starts),
+                rows: Arc::clone(&n.rows),
             }),
             Col::Lists(l) => Col::Lists(Lists {
                 items: Rc::clone(&l.items),
@@ -897,6 +1090,7 @@ impl Col {
                     .map(|&i| l.list.get(i as usize).copied().unwrap_or(NONE))
                     .collect(),
             }),
+            Col::Fields(f) => Col::Fields(f.gather(pick)),
         }
     }
 }
@@ -1099,6 +1293,16 @@ impl Rows {
     /// The columns, when the rows are held so already.
     pub fn held_cols(&self) -> Option<&Cols> {
         self.cols.get()
+    }
+
+    /// The bytes the cells of its columns take.
+    pub fn held_bytes(&self) -> usize {
+        let of = |c: &Rc<Col>| match &**c {
+            Col::Cells(c) => c.flat.bytes().saturating_add(c.flat.text.len()),
+            _ => 0,
+        };
+        let cols = self.held_cols().map(|c| c.as_slice()).unwrap_or_default();
+        cols.iter().map(of).fold(0, usize::saturating_add)
     }
 
     /// Makes the cells of every column that waits to be read: the table is read whole.

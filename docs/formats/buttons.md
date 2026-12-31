@@ -58,7 +58,7 @@ button's text; [visual-options.md](visual-options.md)):
 - **Unchecked:** that Desktop writes exactly this `expr` (no Desktop-saved file was read).
 
 The snapshot evaluates the field in the visual's filter context like any bound value
-(`docs/view-snapshot.md`, "Bound values"): `action.dynamic_destination`, `action.dynamic_tooltip`,
+(`docs/dev/view-snapshot.md`, "Bound values"): `action.dynamic_destination`, `action.dynamic_tooltip`,
 and `interaction.button.{conditional, destination}`. The reader's click sends the destination it
 shows (`view.interact {action: "button", destination}`); the engine accepts it only for a
 conditional action.

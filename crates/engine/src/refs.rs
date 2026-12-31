@@ -768,9 +768,9 @@ pub(crate) enum ModelChange {
         old: String,
         new: String,
     },
-    ColumnRemoved {
+    ColumnsRemoved {
         table: String,
-        column: String,
+        columns: Vec<String>,
     },
     MeasureRenamed {
         table: String,
@@ -828,9 +828,13 @@ impl ModelChange {
                 | FieldRef::Aggregation { table, .. },
             ) => eq(t, table),
             (
-                Self::ColumnRenamed { table: t, old: c, .. } | Self::ColumnRemoved { table: t, column: c },
+                Self::ColumnRenamed { table: t, old: c, .. },
                 FieldRef::Column { table, column } | FieldRef::Aggregation { table, column, .. },
             ) => eq(t, table) && eq(c, column),
+            (
+                Self::ColumnsRemoved { table: t, columns },
+                FieldRef::Column { table, column } | FieldRef::Aggregation { table, column, .. },
+            ) => eq(t, table) && columns.iter().any(|c| eq(c, column)),
             (
                 Self::MeasureRenamed { table: t, old: x, .. }
                 | Self::MeasureRemoved { table: t, measure: x }
@@ -902,8 +906,14 @@ impl ModelChange {
             Self::TableRenamed { old: t, .. } | Self::TableRemoved { table: t } => {
                 s.kind == SiteKind::Table && eq(t, s.entity)
             }
-            Self::ColumnRenamed { table, old: c, .. } | Self::ColumnRemoved { table, column: c } => {
+            Self::ColumnRenamed { table, old: c, .. } => {
                 s.kind == SiteKind::Column && !s.extension && eq(table, s.entity) && eq(c, s.property)
+            }
+            Self::ColumnsRemoved { table, columns } => {
+                s.kind == SiteKind::Column
+                    && !s.extension
+                    && eq(table, s.entity)
+                    && columns.iter().any(|c| eq(c, s.property))
             }
             Self::MeasureRenamed { table, old: x, .. }
             | Self::MeasureRemoved { table, measure: x }

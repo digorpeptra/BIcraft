@@ -1129,6 +1129,9 @@ pub(crate) fn check_culture(key: &str, c: &str) -> Result<(), String> {
     }
 }
 
+/// The values of the model's `selectionExpressionBehavior`, its default first (*TOM*).
+const SELECTION_BEHAVIORS: [&str; 3] = ["automatic", "visual", "nonVisual"];
+
 pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
@@ -1141,6 +1144,7 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
             "relationship_refresh",
             "autodetect_relationships",
             "parallel_loading",
+            "selection_expression_behavior",
             "force",
         ],
     )?;
@@ -1154,6 +1158,20 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
         check_culture("source_query_culture", c)?;
     }
     let auto_date = opt_bool(p, "auto_date_time")?;
+    let behavior = match opt_str(p, "selection_expression_behavior")? {
+        None => None,
+        Some(b) => Some(
+            *SELECTION_BEHAVIORS
+                .iter()
+                .find(|k| k.eq_ignore_ascii_case(b))
+                .ok_or_else(|| {
+                    format!(
+                        "`selection_expression_behavior` must be one of {}",
+                        SELECTION_BEHAVIORS.join(", ")
+                    )
+                })?,
+        ),
+    };
     // File › Options › Data load's relationship options: the editor settings (editor_settings.rs)
     let mut editor = Vec::new();
     for (param, property) in crate::editor_settings::OPTIONS {
@@ -1186,15 +1204,17 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
         && discourage.is_none()
         && source_culture.is_none()
         && auto_date.is_none()
+        && behavior.is_none()
         && (!s.dirty || unsaved_options_only(s));
     let model_change = culture.is_some()
         || discourage.is_some()
         || source_culture.is_some()
         || auto_date.is_some()
+        || behavior.is_some()
         || parallel.is_some();
     if !model_change && editor.is_empty() {
         return Err(
-            "model.set needs at least one of `culture`, `discourage_implicit_measures`, `source_query_culture`, `auto_date_time`, `relationship_import`, `relationship_refresh`, `autodetect_relationships`, `parallel_loading`"
+            "model.set needs at least one of `culture`, `discourage_implicit_measures`, `source_query_culture`, `auto_date_time`, `relationship_import`, `relationship_refresh`, `autodetect_relationships`, `parallel_loading`, `selection_expression_behavior`"
                 .into(),
         );
     }
@@ -1270,6 +1290,17 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
                 m.extra.shift_remove("discourageImplicitMeasures");
             }
         }
+        match behavior {
+            None => {}
+            // (the default is not written, as Desktop leaves the others out)
+            Some(b) if Some(&b) == SELECTION_BEHAVIORS.first() => {
+                m.extra.shift_remove("selectionExpressionBehavior");
+            }
+            Some(b) => {
+                m.extra
+                    .insert("selectionExpressionBehavior".into(), json!(b));
+            }
+        }
         if let Some(n) = parallel {
             if n == 0 {
                 m.extra.shift_remove(crate::refresh_parallel::PROPERTY);
@@ -1293,6 +1324,8 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
             "culture": m.culture,
             "discourage_implicit_measures": m.extra.get("discourageImplicitMeasures").and_then(Value::as_bool).unwrap_or(false),
             "source_query_culture": m.extra.get("sourceQueryCulture"),
+            "selection_expression_behavior": m.extra.get("selectionExpressionBehavior").and_then(Value::as_str)
+                .or(SELECTION_BEHAVIORS.first().copied()),
             "auto_date_time": crate::auto_date::is_on(m),
             "auto_date_tables": auto_date_tables,
             "parallel_loading": crate::refresh_parallel::setting(m).unwrap_or(0),

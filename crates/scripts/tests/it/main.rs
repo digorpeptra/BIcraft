@@ -1,6 +1,10 @@
 //! Scripts run by a real interpreter: Python with pandas when the machine has them (each test
 //! prints a note and passes without them, so CI machines without Python pass). No test runs R.
+//! How scripts are stopped is tested with a stand-in, everywhere (`stopped.rs`).
 
+#[path = "../../../../testsupport/script_stand_in.rs"]
+mod script_stand_in;
+mod stopped;
 #[path = "../../../../testsupport/tempdir.rs"]
 mod tempdir;
 

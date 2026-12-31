@@ -1,4 +1,4 @@
-//! One query's formula-engine memory (`docs/beyond-ram.md`, lot 4): the tables, groupings, value
+//! One query's formula-engine memory (`docs/dev/beyond-ram.md`, lot 4): the tables, groupings, value
 //! vectors, scan states, sort keys and answer rows an evaluation builds are counted against the
 //! query's cap, by bytes, so that a heavy query is refused cleanly instead of exhausting memory.
 //!
@@ -33,6 +33,34 @@ pub(super) const MIN_HELD: usize = 256 << 10;
 thread_local! {
     /// Tests: the smallest table counted on this thread (instead of [`MIN_HELD`]).
     pub(super) static TEST_MIN_HELD: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The reservations asked for on this thread, and those that find no room: from which one, and how many.
+    static ASKED: Cell<usize> = const { Cell::new(0) };
+    static REFUSED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// `f`, `count` reservations of this thread from the one numbered `from` on finding no room, as when others hold it for a moment;
+/// and how many were asked for.
+#[cfg(test)]
+pub(in crate::preview::general) fn refusing<R>(
+    (from, count): (usize, usize),
+    f: impl FnOnce() -> R,
+) -> (R, usize) {
+    ASKED.with(|a| a.set(0));
+    REFUSED.with(|r| r.set((from, count)));
+    let made = f();
+    REFUSED.with(|r| r.set((0, 0)));
+    (made, ASKED.with(Cell::get))
+}
+
+#[cfg(test)]
+fn is_refused() -> bool {
+    let (from, count) = REFUSED.with(Cell::get);
+    let at = ASKED.with(|a| a.replace(a.get().saturating_add(1)));
+    (from..from.saturating_add(count)).contains(&at)
 }
 
 fn min_held() -> usize {
@@ -465,7 +493,7 @@ fn held_text(used: usize) -> String {
 fn evict_own(store: &mut Option<super::storage::Store>, st: &mut super::super::State, want: usize) -> usize {
     let mut freed = 0usize;
     if let Some(s) = store {
-        freed = s.drop_caches();
+        freed = s.give_way(want);
     }
     if freed < want {
         freed = freed.saturating_add(st.evict_kept(want.saturating_sub(freed)));
@@ -478,6 +506,10 @@ impl super::Engine<'_, '_> {
     pub(super) fn charge_bytes(&mut self, what: &dyn Fn() -> String, bytes: usize) -> Result<Charge, Fail> {
         if !self.mem.on() {
             return Ok(Charge::default());
+        }
+        #[cfg(test)]
+        if is_refused() {
+            return Err(self.mem.no_room(&what(), bytes));
         }
         loop {
             // (looked at before: the last of the others may end between the refusal and a look after it)

@@ -38,7 +38,7 @@ use super::step_keys::{Outside, may_observe, step_keys};
 use super::{Frame, Interp, Slot};
 use crate::m::ast::{Bindings, Expr};
 use crate::m::cols::{Cells, Col, Flat, Rows};
-use crate::m::firewall::Target;
+use crate::m::firewall::{Firewall, Target};
 use crate::m::value::{Column, Facet, Kind, MError, MType, Num, Record, Res, Table, Value};
 use crate::stamp::SourceKind;
 
@@ -164,6 +164,8 @@ pub(crate) struct Kept {
     sources: Vec<(SourceKind, PathBuf, u64)>,
     /// The protected sources whose data the privacy firewall followed into it.
     carried: Vec<Target>,
+    /// What else it said ([`Firewall::marks`]).
+    marks: u64,
 }
 
 /// The memory of some columns, each buffer counted once however many columns hold it.
@@ -475,13 +477,13 @@ fn context(opts: &crate::SourceOptions) -> String {
     // the time budget changes no value
     limits.max_millis = 0;
     format!(
-        "bicraft-steps/2 {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        "bicraft-steps/3 {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         opts.culture,
         opts.file_roots,
         opts.shared,
         opts.connectors,
         opts.privacy,
-        opts.stored_text,
+        (opts.stored_text, opts.wider_text),
         opts.clock_local_offset_minutes,
         opts.local_zone,
         limits,
@@ -735,6 +737,12 @@ impl Interp {
         }
     }
 
+    /// The bytes the tables of the query's steps may take, kept for the next evaluations; `None`: none is.
+    pub(crate) fn kept_bytes(&self) -> Option<u64> {
+        let r = self.reusing.as_ref()?;
+        u64::try_from(r.reuse.store.budget).ok()
+    }
+
     /// Binding `i` of `frame` is being evaluated (in full or for its first rows): noted when it
     /// is a step of the query.
     pub(crate) fn note_step(&mut self, frame: &Rc<Frame>, i: usize) {
@@ -776,10 +784,11 @@ impl Interp {
         }
         let mut carried = 0u64;
         if let Some(fw) = self.firewall.as_mut() {
+            carried = kept.marks;
             for t in &kept.carried {
                 carried |= fw.track(t).or_else(crate::m::value::fatal)?;
             }
-            fw.inherit(carried);
+            fw.regroup(carried);
         }
         if let Some(cell) = frame.slots.get(i)
             && let Ok(mut slot) = cell.try_borrow_mut()
@@ -861,6 +870,7 @@ impl Interp {
             if store.contains(key) {
                 continue;
             }
+            let marks = Firewall::marks(carried);
             let carried = self
                 .firewall
                 .as_ref()
@@ -877,6 +887,7 @@ impl Interp {
                     own,
                     sources: sources.clone(),
                     carried,
+                    marks,
                 },
             );
         }

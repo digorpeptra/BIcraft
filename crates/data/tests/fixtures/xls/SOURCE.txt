@@ -1,0 +1,4 @@
+Our own synthetic workbook, written by xlwt (BSD) and encrypted by our script from the public
+[MS-XLS] and [MS-OFFCRYPTO], 2026-12-31, with the password that Excel gives a workbook of which only the
+structure is protected (rc4.xls, rc4-api.xls, rc4-api-40.xls), or "secret" (password.xls). Each was
+opened with msoffcrypto-tool and xlrd, which gave the values written. No file of Excel is here.

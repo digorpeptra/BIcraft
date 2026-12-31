@@ -696,3 +696,48 @@ fn customize_sets_everything_in_one_undo_step() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Whether a table has a total row can come from the theme, and with it whether the error of its total is the table's: the
+/// answer kept for the one is not given for the other, in the page as in its windows.
+#[test]
+fn a_theme_that_shows_the_totals_is_another_question() {
+    let mut s = Session::new();
+    for (id, p) in [
+        ("model.new", json!({"name": "Shop"})),
+        (
+            "table.import",
+            json!({"name": "T", "m": "#table(type table [k = text, n = number], {{\"a\", 1}, {\"b\", 2}})"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "T", "name": "One", "expression": "IF(HASONEVALUE(T[k]), SUM(T[n]), ERROR(\"no total\"))"}),
+        ),
+        ("report.new", json!({})),
+    ] {
+        run(&mut s, id, p);
+    }
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let fields = json!([{"role": "Values", "field": "T[k]"}, {"role": "Values", "field": "[One]"}]);
+    let v = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": fields}),
+    )["visual"]
+        .clone();
+    for (on, want) in [(false, "ok"), (true, "error"), (false, "ok")] {
+        run(
+            &mut s,
+            "theme.set_visual_style",
+            json!({"visual_type": "tableEx", "object": "total", "property": "totals", "value": on}),
+        );
+        let snap = s.snapshot();
+        let shown = &snap["report"]["pages"][0]["visuals"][0]["data"]["status"];
+        assert_eq!(*shown, want, "totals {on}");
+        let window = run(
+            &mut s,
+            "visual.rows",
+            json!({"page": page, "visual": v, "offset": 0, "limit": 10}),
+        );
+        assert_eq!(window["data"]["status"], want, "totals {on}: {window}");
+    }
+}

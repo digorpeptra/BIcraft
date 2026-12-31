@@ -1,0 +1,8 @@
+Built-in report `inspiration` (docs/inspiration.md). Our own work, written for BIcraft in 2026-12:
+synthetic data for a fictional chain of shops, its model, measures and pages, as BIcraft command
+batches (en.json, fr.json, one engine command per line) that `template.new` replays. Nothing comes
+from Power BI Desktop, its samples, themes or images, or from anyone else's report.
+
+The batches and meta.json are written from examples/inspiration.json by `cargo xtask templates
+inspiration`; thumb.png and thumb-fr.png are its Column chart page rendered by BIcraft's own renderer
+(`cargo xtask templates thumbs`).

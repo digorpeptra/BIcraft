@@ -2,7 +2,7 @@
 //! those of the tables it is related to, that its rows hold (the tasks of a job, the products of a
 //! customer): a bitmap of the combinations per group where they are few beside the rows, else the rows'
 //! combinations told apart by their hashes. One grouped scan serves every cell of a visual
-//! (`docs/storage-engine.md`, "Combinations counted").
+//! (`docs/dev/storage-engine.md`, "Combinations counted").
 //! Role: count table row (fast-path)
 
 use std::sync::Arc;
@@ -231,6 +231,19 @@ impl Engine<'_, '_> {
             Some(g) => counted(entry, g),
             None => Some(0),
         })
+    }
+
+    /// How many combinations of `cols` the rows of `t` hold under `base`, whose filters all reach them. `None`: as
+    /// [`Engine::combinations`].
+    pub(in crate::preview::general) fn combinations_alone(
+        &mut self,
+        cols: &[Read],
+        t: TabId,
+        base: &FCtx,
+    ) -> Result<Option<u64>, Fail> {
+        let n = self.rows(t)?;
+        let made = self.combinations(cols, (t, n), base, base.filters.clone(), &[])?;
+        Ok(made.and_then(|e| counted(&e, 0)))
     }
 
     /// The combinations of `cols` the rows of `t` (`n` of them) hold in each group of `keys`: a bitmap of

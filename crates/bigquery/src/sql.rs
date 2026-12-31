@@ -162,6 +162,8 @@ fn grouped(
                     function: &same,
                     text: &text_literal,
                     text_column: &|c: &RemoteColumn| ident(&c.name),
+                    nan: "",
+                    wide_int: "",
                 };
                 format!("{}({})", f.sql(), e.sql(kind, columns, &w)?)
             }

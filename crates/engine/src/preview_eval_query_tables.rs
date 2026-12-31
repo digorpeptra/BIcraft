@@ -22,7 +22,7 @@ use bicraft_vertipaq::CellValue;
 use super::super::Fail;
 use super::super::memory::base_bytes;
 use super::super::store::ColData;
-use super::{ColInfo, Engine, Tab, TabInfo, V, factrows, spell_once, storage, unsupported};
+use super::{ColInfo, Engine, Tab, TabInfo, V, factrows, spell_once, unsupported};
 
 impl Engine<'_, '_> {
     /// Adds the query table `name` with the rows of `tab`: from here on its name is this table's.
@@ -89,9 +89,9 @@ impl Engine<'_, '_> {
             added.push((info, ty));
         }
 
-        self.own_store();
         // a model table of the same name: its columns, and what was resolved to them, are hidden
         let hides = Arc::make_mut(&mut self.tab_ix).insert(lower.clone(), t).is_some();
+        self.own_store(hides);
         if hides {
             Arc::make_mut(&mut self.col_ix).retain(|(of, _), _| *of != lower);
             self.refs.clear();
@@ -149,8 +149,12 @@ impl Engine<'_, '_> {
     }
 
     /// The rest of this evaluation keeps its results apart: those of the query's tables are for this
-    /// query only, and the session gets back what it had kept for the next one.
-    fn own_store(&mut self) {
+    /// query only, and the session gets back what it had kept for the next one. It starts from what is kept of the model's
+    /// tables, unless one of the query `hides` a table of that name: a text that names it then means another.
+    fn own_store(&mut self, hides: bool) {
+        if !hides && self.store.as_ref().is_some_and(|s| s.private) {
+            return;
+        }
         let Some(mut kept) = self.store.take() else {
             return;
         };
@@ -158,10 +162,14 @@ impl Engine<'_, '_> {
             let m = &self.ctx.st.memory;
             (m.pool(), m.kept_class())
         };
-        let mut own = storage::Store::reuse(None, kept.key, pool, class);
+        let empty = pool.empty(class);
+        let mut own = match hides {
+            true => kept.like(empty),
+            false => kept.lent_beside(empty),
+        };
         own.measures = kept.measures;
-        own.cap = kept.cap;
         own.private = true;
+        own.beside = !hides;
         if !kept.private {
             kept.end_evaluation();
             kept.sync_res();
