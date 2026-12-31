@@ -1,4 +1,4 @@
-//! The decomposition tree oracle as tests (docs/render.md, "Decomposition tree"), on the
+//! The decomposition tree oracle as tests (docs/dev/render.md, "Decomposition tree"), on the
 //! committed corpus `testsupport/decomp_oracle/corpus.json`, read in Power BI Desktop 2.161.732.0
 //! (runs on Linux: no Desktop involved); `corpus-2.159.json`, the first recording (2.159.1231.0),
 //! is kept as history and checked on its values only.

@@ -18,6 +18,8 @@
     clippy::unreachable
 )]
 
+mod outline;
+
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::OnceLock;
@@ -177,10 +179,12 @@ pub fn fold(s: &str) -> String {
     for c in s.chars().flat_map(char::to_lowercase) {
         match c {
             'à' | 'â' | 'ä' | 'á' | 'ã' => out.push('a'),
+            'ñ' => out.push('n'),
+            'ß' => out.push_str("ss"),
             'ç' => out.push('c'),
             'é' | 'è' | 'ê' | 'ë' => out.push('e'),
             'î' | 'ï' | 'í' => out.push('i'),
-            'ô' | 'ö' | 'ó' => out.push('o'),
+            'ô' | 'ö' | 'ó' | 'õ' => out.push('o'),
             'ù' | 'û' | 'ü' | 'ú' => out.push('u'),
             'ÿ' => out.push('y'),
             'œ' => out.push_str("oe"),
@@ -248,11 +252,87 @@ pub fn search(query: &str) -> Vec<&'static Icon> {
     hits.into_iter().map(|h| h.1).collect()
 }
 
+/// The words of data's values with their icons (`src/values.txt`).
+static VALUES: &str = include_str!("values.txt");
+
+/// Whether `c` is of a script that writes no space between its words.
+fn unspaced(c: char) -> bool {
+    matches!(u32::from(c), 0x3040..=0x30FF | 0x3400..=0x9FFF | 0xF900..=0xFAFF)
+}
+
+/// The icon BIcraft proposes for a value called `name`, by its words in English, French, German, Spanish,
+/// Japanese, Portuguese or Chinese: the name as a whole first, then the longest of its words that is known;
+/// `None` for one that says nothing.
+pub fn propose(name: &str) -> Option<&'static Icon> {
+    static WORDS: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+    let words = WORDS.get_or_init(|| {
+        let mut out = HashMap::new();
+        for (icon, list) in VALUES
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once('='))
+        {
+            for w in list
+                .split(['|', ','])
+                .map(|w| fold(w.trim()))
+                .filter(|w| !w.is_empty())
+            {
+                out.entry(w).or_insert(icon.trim());
+            }
+        }
+        out
+    });
+    let whole = fold(name.trim());
+    let of = |w: &str| words.get(w).and_then(|i| get(i));
+    if let Some(i) = of(&whole) {
+        return Some(i);
+    }
+    // the name of an icon itself, in one word
+    if whole.chars().count() > 3
+        && let Some(i) = get(&whole).filter(|i| !i.deprecated && i.name == whole)
+    {
+        return Some(i);
+    }
+    let parts: Vec<&str> = whole
+        .split(|c: char| !(c.is_alphanumeric() || c == '&' || c == '\'' || c == '-'))
+        .filter(|w| !w.is_empty())
+        .take(12)
+        .collect();
+    let mut best: Option<(usize, &'static Icon)> = None;
+    let mut keep = |w: &str| {
+        let n = w.chars().count();
+        if best.is_none_or(|(b, _)| n > b)
+            && let Some(i) = of(w)
+        {
+            best = Some((n, i));
+        }
+    };
+    for from in 0..parts.len() {
+        for to in from + 1..=parts.len().min(from + 3) {
+            keep(&parts.get(from..to).unwrap_or_default().join(" "));
+        }
+    }
+    // (a run of characters has no words to split at)
+    let run: Vec<char> = whole.chars().filter(|c| unspaced(*c)).take(40).collect();
+    for from in 0..run.len() {
+        for to in from + 1..=run.len().min(from + 8) {
+            keep(&run.get(from..to).unwrap_or_default().iter().collect::<String>());
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
 impl Icon {
     /// The SVG as Lucide ships it (stroke `currentColor`, 24 × 24, stroke width 2).
     pub fn svg(&self) -> Option<&'static str> {
         let c = catalogue()?;
         std::str::from_utf8(c.svgs.get(self.svg.0..self.svg.1)?).ok()
+    }
+
+    /// Its drawing as one path of absolute `M`, `L`, `C` and `Z` on the 24-unit grid, to be stroked 2 wide
+    /// with round ends and joins: what a visual carries of an icon beside a value.
+    pub fn outline(&self) -> Option<String> {
+        outline::of(self.svg()?)
     }
 
     /// The SVG drawn in `color` (`#RRGGBB`, written as given), with stroke width `stroke` (in the
@@ -333,6 +413,62 @@ mod tests {
         assert!(names("graphique").iter().any(|n| n.starts_with("chart-")));
         assert!(names("zzzz-nothing").is_empty());
         assert!(search("").len() > 1000);
+    }
+
+    /// Every icon of the set has a drawing, inside its grid, of the four letters both drawers read.
+    #[test]
+    fn every_icon_has_its_outline() {
+        let mut longest = 0;
+        for i in icons() {
+            let d = i.outline().unwrap_or_else(|| panic!("{}", i.name));
+            assert!(d.starts_with("M "), "{}: {d}", i.name);
+            for w in d.split(' ') {
+                match w.parse::<f64>() {
+                    Ok(n) => assert!((-1.0..=25.0).contains(&n), "{}: {n}", i.name),
+                    Err(_) => assert!(["M", "L", "C", "Z"].contains(&w), "{}: {w}", i.name),
+                }
+            }
+            longest = longest.max(d.len());
+        }
+        assert!(longest < 6000, "{longest}");
+    }
+
+    /// A value has its icon by its words, in each language, alone or among others; a word that says nothing has
+    /// none.
+    #[test]
+    fn an_icon_is_proposed_in_seven_languages() {
+        let of = |s: &str| propose(s).map(|i| i.name.as_str());
+        for wind in [
+            "Wind",
+            "Éolien",
+            "éolienne",
+            "Windkraft",
+            "Eólica",
+            "風力",
+            "eólico",
+            "风电",
+            "Offshore wind",
+        ] {
+            assert_eq!(of(wind), Some("wind"), "{wind}");
+        }
+        for (name, icon) in [
+            ("Road Bikes", "person-cycling"),
+            ("Vêtements d'hiver", "shirt"),
+            ("Vente en ligne", "shopping-cart"),
+            ("飛行機の予約", "plane"),
+            ("Bücher", "book-open"),
+            ("Saúde", "heart-pulse"),
+        ] {
+            assert_eq!(of(name), Some(icon), "{name}");
+        }
+        for nothing in ["", "Contoso", "A-102", "2024", "Xyz", "North"] {
+            assert_eq!(of(nothing), None, "{nothing}");
+        }
+        for l in VALUES.lines().filter(|l| !l.starts_with('#')) {
+            let (icon, words) = l.split_once('=').unwrap();
+            assert!(get(icon.trim()).is_some_and(|i| i.outline().is_some()), "{l}");
+            assert_eq!(words.split('|').count(), 7, "{l}");
+        }
     }
 
     #[test]

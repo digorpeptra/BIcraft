@@ -1,5 +1,5 @@
 //! `cargo xtask readers`: many readers at once on one workspace of `bicraft-cli serve`
-//! (docs/web-deployment.md, "Many readers").
+//! (docs/dev/web-deployment.md, "Many readers").
 //! Role: measure http session memory (cli)
 //!
 //! - `gen --rows N --out DIR --bin BICRAFT`: the engine bench's star schema (`Ventes` N rows) with
@@ -222,6 +222,21 @@ fn report_commands() -> Vec<Value> {
     c
 }
 
+/// The commands that build `pbix`, this report over the engine bench's CSV files of `dir`.
+pub(crate) fn report_over(dir: &Path, pbix: &Path) -> Result<Vec<Value>, String> {
+    // the bench's model without its report (one page per query), then this one's
+    let Value::Array(mut list) = crate::engine_bench::build_commands(dir, pbix) else {
+        return Err("no build commands".into());
+    };
+    let save = list.pop().ok_or("no build commands")?;
+    let report = |c: &Value| c.get("command").and_then(Value::as_str) == Some("report.new");
+    let end = list.iter().position(report).map_or(list.len(), |i| i + 1);
+    list.truncate(end);
+    list.extend(report_commands());
+    list.push(save);
+    Ok(list)
+}
+
 fn generate(args: &[String]) -> Result<(), String> {
     let flag = |name: &str| {
         let i = args.iter().position(|a| a == name)?;
@@ -235,17 +250,10 @@ fn generate(args: &[String]) -> Result<(), String> {
     let out = crate::engine_bench::plain_dir(Path::new(out))?;
     let project = args.iter().any(|a| a == "--project");
     let pbix = out.join(if project { PROJECT } else { FILE });
-    // the bench's model without its report (one page per query), then this one's
-    let mut commands = crate::engine_bench::build_commands(&out, &pbix);
-    let list = commands.as_array_mut().ok_or("no build commands")?;
-    let save = list.pop().ok_or("no build commands")?;
-    let report = |c: &Value| c.get("command").and_then(Value::as_str) == Some("report.new");
-    let end = list.iter().position(report).map_or(list.len(), |i| i + 1);
-    list.truncate(end);
-    list.extend(report_commands());
-    list.push(save);
+    let commands = report_over(&out, &pbix)?;
     let file = out.join("readers.json");
-    std::fs::write(&file, commands.to_string()).map_err(|e| format!("{}: {e}", file.display()))?;
+    std::fs::write(&file, Value::Array(commands).to_string())
+        .map_err(|e| format!("{}: {e}", file.display()))?;
     let mut c = Command::new(bin);
     c.args(["run", "--file"]).arg(&file).stdout(Stdio::null());
     crate::run(c, "bicraft-cli run (the readers' report)")?;

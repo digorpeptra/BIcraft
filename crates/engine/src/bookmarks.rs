@@ -30,7 +30,7 @@
 //! `options` says what applying the bookmark changes, as Desktop's Data / Display / Current page
 //! checkboxes do: `suppressData`, `suppressDisplay`, `suppressActiveSection` (written only when
 //! true), and `applyOnlyToTargetVisuals` for a bookmark of some visuals ("Selected visuals").
-//! As Power BI Desktop 2.161.851.0 wrote them on 2026-12-18 (docs/interaction-oracle.md "Matrix
+//! As Power BI Desktop 2.161.851.0 wrote them on 2026-12-18 (docs/dev/interaction-oracle.md "Matrix
 //! cells, scatter points, bookmark options"), `targetVisualNames` names the visuals selected on
 //! the canvas when the bookmark was added (the visual whose data points are selected; `[]`
 //! without one, the visuals given for a bookmark of some visuals), `explorationState.version`

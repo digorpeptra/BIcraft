@@ -1,5 +1,5 @@
 //! `cargo xtask bench recent gen|run`: the speed of features that so far had only functional
-//! tests (docs/benchmarks.md, *Recent features (2026-12-02)*): PostgreSQL in DirectQuery and
+//! tests (docs/dev/benches.md, *Recent features*): PostgreSQL in DirectQuery and
 //! import, refresh per connector, the Power Query editor's step preview and column profile, and
 //! the PDF and data exports.
 //!
@@ -37,7 +37,7 @@ use bicraft_engine::{Session, SnapshotLimits};
 use serde_json::{Value, json};
 
 pub const USAGE: &str = "\
-usage: cargo xtask bench recent <step>   (docs/benchmarks.md, Recent features)
+usage: cargo xtask bench recent <step>   (docs/dev/benches.md, Recent features)
   gen --rows N --out DIR          star schema CSV files, Ventes.parquet, Ventes.json and
                                   Ventes.xlsx (up to 1,048,575 rows), postgres.sql (load with psql
                                   from DIR), mysql.sql (load with mysql --local-infile=1 from DIR)

@@ -189,3 +189,18 @@ fn a_workbook_without_a_model_is_a_clear_error() {
         .unwrap_err();
     assert!(!err.is_empty());
 }
+
+/// The values of a workbook's data model are all held at once: one that takes too much of the memory there is, a small file as it
+/// may be, is refused in words that say what to do.
+#[test]
+fn a_workbook_too_large_for_the_memory_is_refused() {
+    let dir = TempDir::new("engine-workbook-memory");
+    let path = workbook(dir.path());
+    let full = std::fs::metadata(&path).unwrap().len() as usize;
+    assert!(super::open_within(&path, Some(1 << 30)).is_ok());
+    // (its backup fits, then its cells do not; then not even its backup)
+    for limit in [64 << 10, full / 4] {
+        let e = super::open_within(&path, Some(limit)).err().unwrap();
+        assert!(e.contains("BICRAFT_MEMORY_LIMIT"), "{limit}: {e}");
+    }
+}

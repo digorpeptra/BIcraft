@@ -27,8 +27,10 @@ pub enum LocalClock {
     Utc,
     /// A fixed offset in minutes (`bicraft-cli serve --local-offset +02:00`).
     Fixed(i32),
-    /// A time zone: the offset at the evaluation's instant (daylight saving included).
+    /// The machine's time zone: the offset at the evaluation's instant (daylight saving included).
     Zone(OffsetFn),
+    /// The time zone of this name (`bicraft-cli serve --local-offset Europe/Paris`).
+    Named(String, OffsetFn),
 }
 
 impl std::fmt::Debug for LocalClock {
@@ -37,6 +39,7 @@ impl std::fmt::Debug for LocalClock {
             LocalClock::Utc => write!(f, "Utc"),
             LocalClock::Fixed(m) => write!(f, "Fixed({m})"),
             LocalClock::Zone(_) => write!(f, "Zone"),
+            LocalClock::Named(name, _) => write!(f, "Named({name})"),
         }
     }
 }
@@ -48,7 +51,7 @@ impl LocalClock {
         let off = match self {
             LocalClock::Utc => Some(0),
             LocalClock::Fixed(m) => Some(*m),
-            LocalClock::Zone(f) => f(unix_ms),
+            LocalClock::Zone(f) | LocalClock::Named(_, f) => f(unix_ms),
         };
         off.filter(|m| m.unsigned_abs() <= MAX_OFFSET_MINUTES.unsigned_abs())
             .unwrap_or(0)
@@ -66,16 +69,22 @@ impl LocalClock {
     /// The time zone, when the offset changes with the date.
     pub fn zone(&self) -> Option<LocalZone> {
         match self {
-            LocalClock::Zone(f) => Some(LocalZone::new(f.clone())),
+            LocalClock::Zone(f) | LocalClock::Named(_, f) => Some(LocalZone::new(f.clone())),
             LocalClock::Utc | LocalClock::Fixed(_) => None,
         }
     }
 
     /// Parses `--local-offset`: `±HH:MM` (`+02:00`), a whole number of minutes (`-300`), `UTC`
-    /// or `Z` (0), or `machine` (also `local`): the time zone `zone` reads.
+    /// or `Z` (0), or `machine` (also `local`): the time zone `zone` reads. (The caller, who has the
+    /// zones, looks for a name first.)
     pub fn parse(text: &str, zone: Option<OffsetFn>) -> Result<LocalClock, String> {
         let t = text.trim();
-        let bad = || format!("`{text}`: give ±HH:MM (e.g. +02:00), minutes (e.g. -300), UTC or machine");
+        let bad = || {
+            format!(
+                "`{text}`: give ±HH:MM (e.g. +02:00), minutes (e.g. -300), a time zone \
+                     (e.g. Europe/Paris), UTC or machine"
+            )
+        };
         if t.eq_ignore_ascii_case("z") || t.eq_ignore_ascii_case("utc") {
             return Ok(LocalClock::Utc);
         }
@@ -133,6 +142,7 @@ impl LocalClock {
                 )
             }
             LocalClock::Zone(_) => "the machine's time zone".into(),
+            LocalClock::Named(name, _) => format!("the time zone {name}"),
         }
     }
 }

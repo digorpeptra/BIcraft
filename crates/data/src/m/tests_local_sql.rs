@@ -209,6 +209,23 @@ const SQLITE_QUERIES: &[&str] = &[
     "SELECT id, iif(age > 18, 'adult', 'other') AS k, iif(score, 1, NULL) AS s FROM people ORDER BY id",
     "SELECT age FROM people ORDER BY age DESC",
     "SELECT id FROM people ORDER BY age NULLS LAST, id",
+    "SELECT p.name, o.id AS o, o.person FROM people p RIGHT JOIN orders o ON o.person = p.id AND p.age > 18",
+    "SELECT p.name, o.id AS o FROM people p FULL OUTER JOIN orders o ON o.person = p.id",
+    "SELECT * FROM people p FULL JOIN (SELECT id, person FROM orders) o USING (id)",
+    "SELECT id, name, o.id AS oid, o.person FROM people p RIGHT OUTER JOIN orders o USING (id) WHERE id > 2",
+    "SELECT * FROM (SELECT 1 AS a, 2 AS b UNION SELECT 3, 4) x RIGHT JOIN (SELECT 2 AS b, 9 AS c UNION SELECT 5, 8) y USING (b) FULL JOIN (SELECT 5 AS b, 7 AS d UNION SELECT 6, 0) z USING (b)",
+    "SELECT * FROM (SELECT 1 AS a, 2 AS b UNION SELECT 3, 4) x NATURAL JOIN (SELECT 2 AS b, 9 AS c, 1 AS a UNION SELECT 4, 8, 0) y",
+    "SELECT * FROM (SELECT 1 AS a, 2 AS b UNION SELECT 3, 4) NATURAL LEFT JOIN (SELECT 2 AS b, 9 AS c)",
+    "SELECT * FROM (SELECT 1 AS a, 2 AS b UNION SELECT 3, 4) NATURAL FULL OUTER JOIN (SELECT 2 AS b, 9 AS c UNION SELECT 7, 7)",
+    "SELECT * FROM (SELECT 1 AS a UNION SELECT 3) NATURAL JOIN (SELECT 2 AS b UNION SELECT 4)",
+    "SELECT a.id, b.id AS other FROM people a LEFT JOIN orders o ON o.person = a.id RIGHT JOIN people b ON b.id = o.id + 1",
+    "SELECT id, sum(id) OVER w AS s, rank() OVER w AS r FROM people WINDOW w AS (PARTITION BY city ORDER BY age) ORDER BY id",
+    "SELECT id, sum(id) OVER (w ORDER BY id DESC) AS s, count(*) OVER w AS n FROM people WINDOW w AS (PARTITION BY city), v AS (w ORDER BY id) ORDER BY rank() OVER v, id",
+    "SELECT id, last_value(id) OVER (w ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s FROM people WINDOW w AS (ORDER BY id) ORDER BY id",
+    "SELECT (SELECT max(n) FROM (SELECT count(*) OVER w AS n FROM orders WINDOW w AS (ORDER BY id))) AS m, sum(id) OVER w AS s FROM people WINDOW w AS (ORDER BY id DESC) ORDER BY s",
+    "SELECT id, sum(id) OVER (ORDER BY city ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS a, sum(id) OVER (ORDER BY city ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) AS b, sum(id) OVER (ORDER BY city ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES) AS c FROM people ORDER BY id",
+    "SELECT id, group_concat(id, '-') OVER (ORDER BY city, id ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW) AS a, first_value(id) OVER (ORDER BY city ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP) AS b, last_value(id) OVER (ORDER BY city RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES) AS c, min(id) OVER (ORDER BY id ROWS 2 PRECEDING EXCLUDE NO OTHERS) AS d FROM people ORDER BY id",
+    "SELECT id, sum(id) OVER (ORDER BY city GROUPS 1 PRECEDING) AS a, count(*) OVER (ORDER BY city GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS b, count(*) OVER (ORDER BY city GROUPS BETWEEN 3 PRECEDING AND 2 PRECEDING) AS c, max(id) OVER (ORDER BY city GROUPS BETWEEN CURRENT ROW AND 1 FOLLOWING EXCLUDE TIES) AS d, count(*) OVER (ORDER BY city GROUPS BETWEEN UNBOUNDED PRECEDING AND 0 PRECEDING) AS e FROM people ORDER BY id",
     "SELECT id FROM people ORDER BY age DESC NULLS FIRST, id",
     "SELECT id, age FROM people ORDER BY 2 DESC, 1 LIMIT 3 OFFSET 1",
     "SELECT id FROM people ORDER BY id LIMIT -1 OFFSET 4",
@@ -662,16 +679,21 @@ fn sqlite_constructs_outside_the_subset_are_refused_by_name() {
             "RANGE",
         ),
         (
-            "SELECT sum(id) OVER (ORDER BY id GROUPS 1 PRECEDING) AS s FROM people",
+            "SELECT sum(id) OVER (GROUPS 1 PRECEDING) AS s FROM people",
             "GROUPS",
         ),
+        ("SELECT sum(id) OVER w AS s FROM people", "the window `w`"),
         (
-            "SELECT sum(id) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW) AS s FROM people",
-            "EXCLUDE",
+            "SELECT sum(id) OVER (w ROWS 1 PRECEDING) AS s FROM people WINDOW w AS (ORDER BY id ROWS 2 PRECEDING)",
+            "has a frame",
         ),
         (
-            "SELECT sum(id) OVER w AS s FROM people WINDOW w AS (ORDER BY id)",
-            "named window",
+            "SELECT p.id FROM people p FULL JOIN orders o USING (id)",
+            "`p.id`",
+        ),
+        (
+            "SELECT o.*, p.* FROM people p RIGHT JOIN orders o USING (id)",
+            "`p.id`",
         ),
         (
             "SELECT sum(score) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM people",
@@ -708,7 +730,7 @@ fn sqlite_constructs_outside_the_subset_are_refused_by_name() {
         ),
         ("SELECT * FROM people, orders ON true", "comma"),
         ("SELECT * FROM people CROSS JOIN orders USING (id)", "CROSS"),
-        ("SELECT * FROM people RIGHT JOIN orders ON 1", "RIGHT"),
+        ("SELECT * FROM people NATURAL CROSS JOIN orders", "CROSS"),
         (
             "SELECT * FROM people p JOIN orders o USING (city)",
             "USING (city)",
@@ -915,7 +937,8 @@ fn duck_matches(v: &Val, json: &serde_json::Value, ty: &str) -> bool {
 /// (`localsql-answers4.json`), set operators, `USING`, `QUALIFY`, `EXCLUDE` and what an aggregate
 /// takes (`localsql-answers6.json`), `INTERVAL` results with typed literals
 /// (`localsql-answers7.json`), and decimals of several scales in an aggregate with `ROUND`'s extremes
-/// (`localsql-answers8.json`).
+/// (`localsql-answers8.json`), and `RIGHT`, `FULL` and `NATURAL` joins with named windows and `GROUPS`
+/// (`localsql-answers9.json`).
 fn duck_answers() -> Vec<serde_json::Value> {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duckdb/tests/fixtures");
     let mut all = Vec::new();
@@ -928,6 +951,7 @@ fn duck_answers() -> Vec<serde_json::Value> {
         ("localsql-answers6.json", 0),
         ("localsql-answers7.json", 0),
         ("localsql-answers8.json", 0),
+        ("localsql-answers9.json", 0),
     ] {
         let text = std::fs::read_to_string(fixtures.join(file)).unwrap();
         let answers: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
@@ -1151,8 +1175,8 @@ fn duckdb_constructs_outside_the_subset_are_refused_by_name() {
         ("SELECT name FROM people ORDER BY name COLLATE NOCASE", "COLLATE"),
         ("SELECT * FROM read_csv('x.csv')", "table function"),
         (
-            "SELECT * FROM people p FULL JOIN orders o ON o.person = p.id",
-            "FULL",
+            "SELECT * FROM people p ASOF JOIN orders o ON o.person = p.id",
+            "ASOF",
         ),
         ("SELECT id FROM people WHERE name SIMILAR TO 'A.*'", "SIMILAR"),
         ("SELECT id FROM people WHERE id IN ()", "IN ()"),
@@ -1240,5 +1264,39 @@ fn duckdb_columns_with_a_collation_are_not_compared_by_their_bytes() {
         ("SELECT upper(n) AS u FROM t", 3),
     ] {
         assert_eq!(bicraft_duck(&o, &path, sql).unwrap().rows.len(), rows, "{sql}");
+    }
+}
+
+/// G460: a `COALESCE`, a `CASE` and the greatest of values have one scale, whichever is taken. The answers are DuckDB
+/// 2.0.1's own, asked on 2026-12-31.
+#[test]
+fn a_decimal_among_whole_numbers_keeps_its_scale() {
+    let (_dir, o, path) = duck_file("duck-scales", "localsql");
+    let of = "FROM (SELECT CAST(NULL AS DECIMAL(9,2)) AS x UNION ALL SELECT 7.5) t ORDER BY 1";
+    for (what, want) in [
+        ("COALESCE(x, 0)", ["0.00", "7.50"]),
+        ("CASE WHEN x IS NULL THEN 1 ELSE x END", ["1.00", "7.50"]),
+        ("greatest(x, 3)", ["3.00", "7.50"]),
+        ("COALESCE(x, 1.5)", ["1.50", "7.50"]),
+        ("COALESCE(x, 1.123)", ["1.123", "7.500"]),
+        ("COALESCE(x, 0) * 2", ["0.00", "15.00"]),
+    ] {
+        for sql in [
+            format!("SELECT CAST({what} AS VARCHAR) AS a {of}"),
+            format!("SELECT CAST(y AS VARCHAR) AS a FROM (SELECT {what} AS y {of}) ORDER BY 1"),
+        ] {
+            let rel = bicraft_duck(&o, &path, &sql).unwrap();
+            let got: Vec<String> = rel
+                .rows
+                .iter()
+                .map(|r| match &r[0] {
+                    Val::Text(t) => t.to_string(),
+                    v => panic!("{sql}: {v:?}"),
+                })
+                .collect();
+            let mut want = want.map(String::from).to_vec();
+            want.sort();
+            assert_eq!(got, want, "{sql}");
+        }
     }
 }

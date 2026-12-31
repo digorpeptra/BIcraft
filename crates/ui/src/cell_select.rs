@@ -1,5 +1,5 @@
-//! A selection of cells on a table or matrix of the canvas (G190, docs/desktop.md "Right-click
-//! menus"): a click on a cell selects it, Ctrl+click adds or removes one, Shift+click selects
+//! A selection of cells on a table or matrix of the canvas (G190, docs/dev/interface.md "Right-click menus"): a
+//! click on a cell selects it, Ctrl+click adds or removes one, Shift+click selects
 //! the cells between the first one and it; from the keyboard, with a cell of the visual focused
 //! (`crate::point_keys`), Shift and the arrows extend the selection from it. The selected cells
 //! are outlined in the theme's `selection` token and named as selected cells in the

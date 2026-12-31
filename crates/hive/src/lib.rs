@@ -646,7 +646,7 @@ impl HiveSource {
             return Ok(c.clone());
         }
         let text = sql::columns(name);
-        let (cols, _) = self.with_conn(|c| c.query(&text, 0))?;
+        let (cols, _) = self.with_conn(|c| c.query(&text, &[], 0))?;
         self.tables.insert(name.to_string(), cols.clone());
         Ok(cols)
     }
@@ -673,7 +673,8 @@ impl HiveSource {
             let c = self.table_columns(&n)?;
             joined.push((n, c));
         }
-        sql::select(q, &name, &cols, &joined).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+        sql::select(self.flavor, q, &name, &cols, &joined)
+            .map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
     }
 }
 
@@ -767,6 +768,14 @@ impl Source for HiveSource {
         }
     }
 
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        if path.is_empty() && !self.hierarchical && self.database.is_none() {
+            &["Schema", "Item"]
+        } else {
+            &[]
+        }
+    }
+
     fn may_hold_binary(&self) -> bool {
         true
     }
@@ -778,7 +787,7 @@ impl Source for HiveSource {
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         let text = self.statement(q)?;
-        self.with_conn(|c| c.query(&text, max_rows))
+        self.with_conn(|c| c.query(&text, &sql::given(q), max_rows))
             .map(|(columns, rows)| RemoteRows { columns, rows })
     }
 
@@ -792,7 +801,9 @@ impl Source for HiveSource {
         let mut chunks = Chunks::new(chunk);
         let r = self
             .connect()?
-            .query_each(&text, max_rows, &mut |cols, row| chunks.row(cols, row));
+            .query_each(&text, &sql::given(q), max_rows, &mut |cols, row| {
+                chunks.row(cols, row)
+            });
         if r.is_err() || chunks.failed() {
             // stopped in the middle of an answer: the connection is not reused
             self.conn = None;
@@ -813,6 +824,10 @@ impl Source for HiveSource {
 
     fn folds_group(&self) -> bool {
         true
+    }
+
+    fn folds_not(&self) -> bool {
+        self.folds_group()
     }
 
     fn folds_products(&self) -> bool {

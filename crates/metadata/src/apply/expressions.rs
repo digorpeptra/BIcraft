@@ -121,10 +121,10 @@ impl Differ<'_> {
         let mut matched = vec![false; orig.expressions.len()];
         let mut rows: Vec<Option<At>> = Vec::with_capacity(model.expressions.len());
         // the row of each expression first: one can name another as its source
-        let mut ids: Vec<(String, i64)> = Vec::new();
+        let mut names: Vec<&str> = Vec::new();
         for (e, found) in model.expressions.iter().zip(self.expression_matches(model)) {
             let object = format!("expression '{}'", e.name);
-            let twice = ids.iter().any(|(n, _)| n.eq_ignore_ascii_case(&e.name))
+            let twice = names.iter().any(|n| n.eq_ignore_ascii_case(&e.name))
                 || found.is_some_and(|i| matched.get(i).copied().unwrap_or(true));
             if twice || e.name.trim().is_empty() {
                 let what = if twice {
@@ -138,14 +138,12 @@ impl Differ<'_> {
             if let Some(x) = found.and_then(|i| matched.get_mut(i)) {
                 *x = true;
             }
-            let at = found.and_then(|i| ix.expressions.get(i)).copied();
-            let id = match at.and_then(|a| a.id) {
-                Some(id) => id,
-                None => self.ed.alloc_id()?,
-            };
-            ids.push((e.name.clone(), id));
-            rows.push(at);
+            names.push(&e.name);
+            rows.push(found.and_then(|i| ix.expressions.get(i)).copied());
         }
+        let stored: Vec<Option<i64>> = rows.iter().map(|at| at.and_then(|a| a.id)).collect();
+        let ids = self.ed.places_of("Expression", &stored, &names)?;
+        let ids: Vec<(String, i64)> = names.into_iter().map(str::to_string).zip(ids).collect();
         for ((e, at), found) in model
             .expressions
             .iter()

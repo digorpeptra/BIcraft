@@ -136,7 +136,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         )
     };
     let median_c = o.color("colors", "median", &median_c);
-    let mean_c = o.color("colors", "mean", k.label);
+    let mean_c = o.color("colors", "mean", &k.label);
     let out_c = o.color("colors", "outliers", &fill);
     let ln = o.lines(&k);
     let show_mean = o.flag("box", "mean", true);
@@ -161,8 +161,8 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let has_cat = d.col("category", 0).is_some();
     let lang = lang_in(d);
     // the category names are the X axis's text, the values the Y axis's (whatever the orientation)
-    let tx = text_at(o.0, "x", k.tick, k.text);
-    let ty = text_at(o.0, "y", k.tick, k.text);
+    let tx = text_at(o.0, "x", k.tick, &k.text);
+    let ty = text_at(o.0, "y", k.tick, &k.text);
     let show_x = has_cat && tx.shown(true);
     // the boxes that have the room to be read; the others scroll, or are counted
     let (along, least) = if horizontal {
@@ -182,7 +182,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     }
     view.count_in(&mut u.cuts, LEFT, SEEN);
     // the medians' values, beside their boxes
-    let tl = text_at(o.0, "labels", k.value, k.label);
+    let tl = text_at(o.0, "labels", k.value, &k.label);
     let labels = tl.shown(false);
     // one scale for every box, in view or not
     let mut vals = Vec::new();
@@ -256,6 +256,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         line(a.0, a.1, b.0, b.1, &fill, width)
     };
     k.push_card(out, w, h);
+    u.chart = Some([left, top, right - left, bottom - top]);
     plot_back(out, &ln, left, right, top, bottom);
     if ax.gridlines && horizontal {
         x_grid(out, &ln, &dom, left, right, top, bottom);
@@ -284,7 +285,10 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                         .map(|(i, y)| pt(at(i), c - half(*y)))
                         .collect();
                     pts.extend(ds.iter().enumerate().rev().map(|(i, y)| pt(at(i), c + half(*y))));
-                    out.push(poly(&pts, &fill, if k.minimal() { 0.2 } else { 0.16 }));
+                    out.push(
+                        poly(&pts, &fill, if k.minimal() { 0.2 } else { 0.16 })
+                            .marked(crate::identity::Mark::Area),
+                    );
                     if let Some(p0) = pts.first().copied() {
                         pts.push(p0);
                     }
@@ -317,7 +321,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                 pt(n_lo, b),
                 pt(s.q1, b),
             ];
-            out.push(poly(&pts, &fill, if plain { 0.3 } else { 0.22 }));
+            out.push(poly(&pts, &fill, if plain { 0.3 } else { 0.22 }).marked(crate::identity::Mark::Area));
             pts.push(pt(s.q1, a));
             out.push(path(&pts, &fill, line_w));
         } else {
@@ -387,7 +391,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                 } else {
                     (at.0, at.1, "start")
                 };
-                out.push(dressed(text(x, y, s2, size, k.label, anchor, 0.0), &tl));
+                out.push(dressed(text(x, y, s2, size, &k.label, anchor, 0.0), &tl));
             }
         }
         // the box first: it takes the keyboard focus
@@ -406,7 +410,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             for (g, name) in names.iter().skip(view.first).take(n).enumerate() {
                 let y = top + step * (g as f64 + 0.5);
                 let s = super::fit(name, lw - 6.0, size);
-                out.push(dressed(text(left - 6.0, y, s, size, k.text, "end", 0.0), &tx));
+                out.push(dressed(text(left - 6.0, y, s, size, &k.text, "end", 0.0), &tx));
             }
         }
         u.scroll = view.down(out, &k, "categories", step, [w, top, bottom], area);
@@ -428,7 +432,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                     bottom + 9.0 + (size - k.tick) / 2.0,
                     s,
                     size,
-                    k.text,
+                    &k.text,
                     "middle",
                     0.0,
                 ),

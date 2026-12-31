@@ -2,7 +2,7 @@
 //! and error bodies), Elasticsearch SQL answers (JSON pages with columns, rows and cursor) and
 //! Elasticsearch search answers (an opened point in time, `hits.hits[]` with `_id`, `fields` and
 //! `sort`) must give `Err` or rows, never a panic, a hang or an unbounded allocation.
-//! Mirrors the `opensearch_answers` cargo-fuzz target (docs/fuzzing.md).
+//! Mirrors the `opensearch_answers` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 /// The readers over one input (shared logic with the fuzz target): a page of at most 10 000
 /// rows, each value converted by its schema's type, and an error body.

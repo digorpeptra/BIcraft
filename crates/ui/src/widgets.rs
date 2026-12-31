@@ -1,5 +1,5 @@
 //! The chrome's widgets: ribbon buttons and groups, icon toggles, the primary pill, pills, the
-//! tab row, pane sections, the error bar (docs/design.md §7).
+//! tab row, pane sections, the error bar (docs/dev/interface.md, "Widgets and dialogs").
 //!
 //! Ported from DeckCraft `crates/ui-egui/src/widgets.rs` and `status.rs` @ 0ec0cc5 (MIT OR
 //! Apache-2.0, © 2026 ArtCraft Team and the DeckCraft contributors): `bg`, `big_button`,
@@ -272,6 +272,20 @@ pub fn chevron(p: &egui::Painter, c: egui::Pos2, s: f32, col: Color32) {
     );
 }
 
+/// Whether the controls of `ui` are for a thumb ([`crate::phone::thumbs`]).
+pub fn thumb(ui: &Ui) -> bool {
+    ui.spacing().interact_size.y >= crate::phone::THUMB
+}
+
+/// The size of a control `size` large, for a thumb where its place asks for that.
+fn sized(ui: &Ui, size: egui::Vec2) -> egui::Vec2 {
+    if thumb(ui) {
+        size.max(egui::Vec2::splat(crate::phone::THUMB))
+    } else {
+        size
+    }
+}
+
 /// A small ribbon button: a 17 px icon and a 12 pt label in one row.
 pub fn small_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, selected: bool) -> Response {
     let t = Tokens::get(ui.ctx());
@@ -282,7 +296,12 @@ pub fn small_button(ui: &mut Ui, icon: Icon, label: &str, enabled: bool, selecte
         text_w(ui, label, font.clone()) + 5.0
     };
     let (rect, resp) = ui.allocate_exact_size(
-        vec2(24.0 + tw, 22.0),
+        // (an entry of a phone's menu is as wide as it)
+        if thumb(ui) && ui.layout().horizontal_justify() {
+            vec2(ui.available_width(), crate::phone::THUMB)
+        } else {
+            sized(ui, vec2(24.0 + tw, 22.0))
+        },
         if enabled { Sense::click() } else { Sense::hover() },
     );
     let painter = ui.painter_at(rect);
@@ -326,14 +345,21 @@ pub fn icon_toggle_tinted(
 ) -> Response {
     let t = Tokens::get(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(
-        vec2(24.0, 22.0),
+        sized(ui, vec2(24.0, 22.0)),
         if enabled { Sense::click() } else { Sense::hover() },
     );
     let painter = ui.painter_at(rect);
     if let Some(c) = bg(ui, &resp, on, &t) {
         painter.rect_filled(rect, CornerRadius::same(4), c);
     }
-    icons::paint(&painter, rect.shrink(3.0), icon, tint.unwrap_or(t.text), !enabled);
+    let drawn = if thumb(ui) { 11.0 } else { 3.0 };
+    icons::paint(
+        &painter,
+        rect.shrink(drawn),
+        icon,
+        tint.unwrap_or(t.text),
+        !enabled,
+    );
     resp.widget_info(|| button_info(enabled, on, tip));
     resp.on_hover_text(tip)
 }
@@ -782,7 +808,8 @@ impl Footer {
     }
 }
 
-/// The footer of every dialog (docs/design.md §7), under its [`dialog_body`]: `left`'s other
+/// The footer of every dialog (docs/dev/interface.md, "Widgets and dialogs"), under its [`dialog_body`]: `left`'s
+/// other
 /// actions at the left; at the right the primary button then Cancel (a manager's plain Close,
 /// with no primary). Drawn in reading order, so Tab walks it so.
 pub fn dialog_footer(

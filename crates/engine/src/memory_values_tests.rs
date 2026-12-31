@@ -1,5 +1,5 @@
-//! Columns that keep their values as the backup stores them (`docs/beyond-ram.md`, "Values read
-//! when a query needs them"), on a star of our own whose order numbers are nearly all distinct:
+//! Columns that keep their values as the backup stores them (`docs/dev/memory-and-files.md`, "Values read when a
+//! query needs them"), on a star of our own whose order numbers are nearly all distinct:
 //! what counts, groups or sums reads no value; what needs values reads them one at a time; a
 //! dictionary that cannot be read, or not within the limit, is an error of the query that needs
 //! it, and the session goes on.

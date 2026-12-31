@@ -116,15 +116,20 @@ pub fn placed() {
 /// How long whoever does work for the command elsewhere is waited for, once told that it ends.
 pub const TELL_FOR: Duration = Duration::from_secs(1);
 
-/// `tell`, run now when the work of this thread is to end, within [`TELL_FOR`]: for whoever goes on with it
+/// `tell`, run now within [`TELL_FOR`], whatever ends the work of this thread: for whoever goes on with it
 /// elsewhere (a query on its server).
-pub fn tell_stopped(tell: impl FnOnce()) {
+pub fn tell(tell: impl FnOnce()) {
+    let _ends = enter(Ends {
+        until: Instant::now().checked_add(TELL_FOR),
+        ..finishing()
+    });
+    tell();
+}
+
+/// [`tell`] when the work of this thread is to end.
+pub fn tell_stopped(told: impl FnOnce()) {
     if passed() {
-        let _ends = enter(Ends {
-            until: Instant::now().checked_add(TELL_FOR),
-            ..finishing()
-        });
-        tell();
+        tell(told);
     }
 }
 
@@ -151,6 +156,14 @@ pub fn is_placed() -> bool {
 /// When the work of this thread is to end.
 pub fn until() -> Option<Instant> {
     ENDS.with(|e| e.borrow().until)
+}
+
+/// Whether anything may end the work of this thread before it is done.
+pub fn may_end() -> bool {
+    ENDS.with(|e| {
+        let e = e.borrow();
+        e.until.is_some() || e.flags.is_some()
+    })
 }
 
 /// Whether that time has come, or the work was cancelled.
@@ -191,9 +204,9 @@ pub fn sleep(time: Duration) {
 }
 
 /// `work`, which waits for something that nothing interrupts (a connection, the lookup of a name): where the
-/// command may be cancelled, on a thread that is left to its wait once it is.
+/// command may be cancelled or has a time, on a thread that is left to its wait once it is over.
 pub fn leaving<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
-    if ENDS.with(|e| e.borrow().flags.is_none()) {
+    if ENDS.with(|e| e.borrow().flags.is_none()) && until().is_none() {
         return Ok(work());
     }
     let (tx, made) = std::sync::mpsc::sync_channel(1);
@@ -239,6 +252,16 @@ mod tests {
 
     /// A cancellation reaches a worker that was handed what ends the work, not what has to be finished; a
     /// time set inside keeps it, and the thread is as it was after.
+    /// A name server that does not answer holds nobody past the time, though nobody can cancel.
+    #[test]
+    fn a_wait_nothing_interrupts_is_left_at_the_time() {
+        let begun = Instant::now();
+        let _ends = set(begun.checked_add(Duration::from_millis(50)));
+        let waited = leaving(|| std::thread::sleep(Duration::from_secs(20)));
+        assert_eq!(waited.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(begun.elapsed() < Duration::from_secs(10));
+    }
+
     #[test]
     fn a_cancellation_follows_the_work() {
         let flag = Arc::new(AtomicBool::new(false));

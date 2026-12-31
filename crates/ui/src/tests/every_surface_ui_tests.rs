@@ -1,4 +1,5 @@
-//! Every surface of the app looked at (docs/design.md §7, "Every surface"): the window each command
+//! Every surface of the app looked at (docs/dev/interface.md, "What a change of the UI must respect", "Every
+//! surface"): the window each command
 //! of the registry opens and its form, the dialogs of [`super::dialog_footer_ui_tests::dialogs`],
 //! the views, the panes, the File view, the Options pages, the ribbon's tabs and their menus and
 //! drop-downs, at the smallest window, in a large one and on a screen at 150 %, in the three themes

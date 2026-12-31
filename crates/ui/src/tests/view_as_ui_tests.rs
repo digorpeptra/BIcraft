@@ -289,7 +289,7 @@ fn a_reader_may_view_as_a_role() {
     );
 }
 
-/// A reader's snapshot under the server's model roles (`view.model_roles`, docs/auth.md "Model
+/// A reader's snapshot under the server's model roles (`view.model_roles`, docs/dev/auth.md "Model
 /// roles"), or an editor's.
 fn served(lang: &str, roles: Option<&[&str]>) -> Harness<'static, App> {
     let mut s = (*super::shop_snapshot().snap).clone();

@@ -1,5 +1,5 @@
-//! A condition that keeps the numbers of a column between two (`docs/storage-engine.md`, "Limits on a column of many
-//! numbers"): told by its two ends, found by asking the condition of some thirty numbers, where a filter by codes asks it
+//! A condition that keeps the numbers of a column between two (`docs/dev/engine.md`, "Conditions on one column"):
+//! told by its two ends, found by asking the condition of some thirty numbers, where a filter by codes asks it
 //! of every value of the column and a scan then looks each row up. The scan compares the ids of the rows, which follow
 //! the numbers, and passes over the parts whose statistics leave them out.
 //!
