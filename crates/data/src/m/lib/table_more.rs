@@ -97,42 +97,67 @@ fn min_n(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     extreme_n(interp, a, false)
 }
 
+/// The ranks `Table.AddRankColumn` gives rows in their order.
+pub(crate) struct Ranks {
+    /// `RankKind.Competition` (0), `RankKind.Dense` (1) or `RankKind.Ordinal` (2).
+    kind: f64,
+    /// The rows ranked, and the last rank of each of the first two kinds.
+    rows: usize,
+    competition: usize,
+    dense: usize,
+}
+
+impl Ranks {
+    /// Those of the function's last argument.
+    pub(crate) fn of(options: &Value) -> Res<Self> {
+        let kind = match options {
+            Value::Null => 0.0,
+            v => match record(v)?.get("RankKind") {
+                None | Some(Value::Null) => 0.0,
+                Some(k) => opt_number(k)?.unwrap_or(0.0),
+            },
+        };
+        if ![0.0, 1.0, 2.0].contains(&kind) {
+            return expr_err("The specified RankKind is invalid.");
+        }
+        Ok(Self {
+            kind,
+            rows: 0,
+            competition: 0,
+            dense: 0,
+        })
+    }
+
+    /// The rank of the next row, which the criteria find equal to the one before or not (`tie`).
+    pub(crate) fn next(&mut self, tie: bool) -> f64 {
+        self.rows = self.rows.saturating_add(1);
+        if !tie {
+            self.competition = self.rows;
+            self.dense = self.dense.saturating_add(1);
+        }
+        (match self.kind {
+            1.0 => self.dense,
+            2.0 => self.rows,
+            _ => self.competition,
+        }) as f64
+    }
+}
+
 /// `Table.AddRankColumn(table, name, criteria, [RankKind])`: the rows in rank order with their
 /// rank, `RankKind.Competition` (0, the default: ties share a rank, the next one skips),
 /// `RankKind.Dense` (1: no gaps) or `RankKind.Ordinal` (2: every row its own rank).
 fn add_rank_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let name = text(arg(a, 1))?;
-    let kind = match arg(a, 3) {
-        Value::Null => 0.0,
-        v => match record(v)?.get("RankKind") {
-            None | Some(Value::Null) => 0.0,
-            Some(k) => opt_number(k)?.unwrap_or(0.0),
-        },
-    };
-    if ![0.0, 1.0, 2.0].contains(&kind) {
-        return expr_err("The specified RankKind is invalid.");
-    }
+    let mut ranks = Ranks::of(arg(a, 3))?;
     let (order, cmp) = sorted_rows(interp, &t, arg(a, 2))?;
     let mut rows = Vec::with_capacity(order.len());
-    let (mut competition, mut dense) = (0usize, 0usize);
     let mut prev: Option<usize> = None;
-    for (i, &r) in order.iter().enumerate() {
+    for &r in &order {
         interp.tick(1)?;
-        let tie = prev.is_some_and(|p| cmp(p, r).is_eq());
-        if !tie {
-            competition = i + 1;
-            dense += 1;
-        }
-        let rank = if kind == 1.0 {
-            dense
-        } else if kind == 2.0 {
-            i + 1
-        } else {
-            competition
-        };
+        let rank = ranks.next(prev.is_some_and(|p| cmp(p, r).is_eq()));
         let mut row = t.rows.get(r).cloned().unwrap_or_default();
-        row.push(Value::num(rank as f64));
+        row.push(Value::num(rank));
         rows.push(row);
         prev = Some(r);
     }

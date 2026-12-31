@@ -1,4 +1,4 @@
-//! The owner's embed tokens screen (docs/embedding.md, "The owner's screen", gap G162), in the
+//! The owner's embed tokens screen (docs/server/embedding.md, "The owner's screen", gap G162), in the
 //! app connected to a BIcraft server, desktop and browser: make a token for the report open
 //! (its lifetime, model roles, user name and custom data), shown once with a copy button and the
 //! HTML that frames it; the tokens this server process issued, and Revoke. Offered to an owner

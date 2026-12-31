@@ -174,7 +174,7 @@ fn matrix(
     left_cuts(&mut out.cuts, more, cut);
     if !note.is_empty() {
         out.prims
-            .push(text(PAD, h - PAD - 6.0, note, lk.tick, lk.text, "start"));
+            .push(text(PAD, h - PAD - 6.0, note, lk.tick, &lk.text, "start"));
     }
     let ah = h - ay - PAD - if more > 0 || cut > 0 { 14.0 } else { 0.0 };
     if shown == 0 || n == 0 || ah < 40.0 {
@@ -191,8 +191,8 @@ fn matrix(
     let cw = (avail / shown as f64).min(28.0);
     let most = combos.first().map_or(1, |c| c.1).max(1) as f64;
     let row_y = |j: usize| my + rh * (j as f64 + 0.5);
-    let combo = opt_color(o, "comboColor", lk.text);
-    let empty_dot = opt_color(o, "emptyDotColor", lk.grid);
+    let combo = opt_color(o, "comboColor", &lk.text);
+    let empty_dot = opt_color(o, "emptyDotColor", &lk.grid);
     for (c, (m, count)) in combos.iter().take(shown).enumerate() {
         let xc = mx + cw * (c as f64 + 0.5);
         let bw = cw * 0.6;
@@ -238,7 +238,7 @@ fn matrix(
         let y = row_y(j);
         let name = fit(&s.name, ns, lw - 5.5);
         out.prims
-            .push(dressed(text(ax + lw - 4.0, y, name, ns, lk.text, "end"), tg));
+            .push(dressed(text(ax + lw - 4.0, y, name, ns, &lk.text, "end"), tg));
         let bw = s.items.len() as f64 / biggest * (sw - 4.0);
         out.hit(d_first(s), json!({"set": j, "n": s.items.len()}));
         let bar = lk.bar(ax + lw, y - rh * 0.3, bw, rh * 0.6, &color(j), "l");
@@ -400,9 +400,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         input,
         "labels",
         opt_num(o, "fontSize", 8.0, 24.0, 12.0 + lk.value - 10.0),
-        lk.label,
+        &lk.label,
     );
-    let tg = text_in(input, "legend", lk.name, lk.label);
+    let tg = text_in(input, "legend", lk.name, &lk.label);
     let show_counts = tl.shown(opt_bool(o, "showCounts", true));
     let place = legend_place(input, "Top", w, h);
     let show_legend = tg.shown(true) && !place.is_empty();
@@ -531,8 +531,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     if more > 0 {
         let note = left_out(more, 0, lang);
         left_cuts(&mut out.cuts, more, 0);
-        out.prims
-            .push(text(PAD, h - PAD - 6.0 - bottom, note, lk.tick, lk.text, "start"));
+        out.prims.push(text(
+            PAD,
+            h - PAD - 6.0 - bottom,
+            note,
+            lk.tick,
+            &lk.text,
+            "start",
+        ));
     }
     let ax = PAD;
     let aw = w - 2.0 * PAD;
@@ -691,8 +697,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let Some(s) = sets.get(d) else { continue };
         out.hit(s.first as i64, json!({"set": j, "n": s.items.len()}));
         let m = lk.minimal();
-        out.prims
-            .push(poly(pts, color, if m { 0.35 } else { 0.28 }).inked(Ink::Veil(j + 1)));
+        out.prims.push(
+            poly(pts, color, if m { 0.35 } else { 0.28 })
+                .marked(crate::identity::Mark::Area)
+                .inked(Ink::Veil(j + 1)),
+        );
         if !m {
             let mut edge = pts.clone();
             edge.extend(pts.first().copied());

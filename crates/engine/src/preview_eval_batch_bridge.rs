@@ -1,4 +1,4 @@
-//! Rows that lead to several members, in the plan by blocks (`docs/batch-evaluation.md`, "Rows that lead to
+//! Rows that lead to several members, in the plan by blocks (`docs/dev/batch-evaluation.md`, "Rows that lead to
 //! several members"): the rows of a table with the rows of a frame that see them, where a filter reaches the
 //! table through a many-to-many relationship or one filtered both ways. The store's lists of members
 //! (`preview_eval_fan.rs`) are the bridge of a join; where it has none, each different filter context is asked.
@@ -59,6 +59,9 @@ pub(super) fn way_is_asked() -> bool {
 /// Different values of conditions that are each a scan rather than a join: a scan reads a row in about a nanosecond,
 /// the join takes some hundred for each row and cell that sees it.
 pub(super) const FEW_VALUES: Seam = crate::preview::seam("batch::bridge::FEW_VALUES", 64, 3);
+
+/// Rows whose values are looked at first.
+const SOME: usize = crate::preview::limit(1 << 10, 8);
 
 /// Those whose scans cost less than one that groups by the column compared too.
 pub(super) const FEWEST_VALUES: Seam = crate::preview::seam("batch::bridge::FEWEST_VALUES", 2, 1);
@@ -257,6 +260,31 @@ impl Run<'_, '_, '_> {
                     self.moved(&own, &row)?
                 }
             };
+            // (numbers within limits: compared as such, not one value after the other)
+            if let Some(xs) = self.numbers_of_codes(w.col)?
+                && let Some(limits) = self.limits(&[w], f)?
+            {
+                let k = own.len();
+                self.step(k, k.saturating_mul(4))?;
+                let within = |i: usize| {
+                    let x = own.get(i).and_then(|c| xs.get(*c as usize)).copied();
+                    match (x, limits.get(place(&cell, i))) {
+                        (Some(x), Some((a, b))) => (x >= *a) & (x <= *b),
+                        _ => false,
+                    }
+                };
+                let part = |t: usize| -> Vec<u32> {
+                    let from = t.saturating_mul(TASK.get());
+                    let to = from.saturating_add(TASK.get()).min(k);
+                    (from..to).filter(|i| within(*i)).map(row_number).collect()
+                };
+                let parts = k.div_ceil(TASK.get());
+                let kept = pool::map(parts, part).unwrap_or_else(|| (0..parts).map(part).collect());
+                let picked = Some(Arc::new(pool::joined(kept)));
+                row = through(&row, &picked);
+                cell = through(&cell, &picked);
+                continue;
+            }
             // (rows may lead to a blank that is not one of the column's values: a role hides that member)
             let hidden = match self.holds_blank(w.col)? {
                 true => None,
@@ -297,13 +325,12 @@ impl Run<'_, '_, '_> {
                 }
             };
             let blank = of_rows(&ctx, &l) || self.holds_blank(l.col)?;
-            let (_, places) = self.ordered(l.col)?;
             let k = own.len();
             self.step(k, k)?;
             let (l, cells) = (l.as_ref(), &cell);
             let kept = pool::table(k, |i| {
                 let code = own.get(i).copied().filter(|c| *c != 0 || blank);
-                l.holds(of.get(place(cells, i)).copied(), code, &places)
+                l.holds(of.get(place(cells, i)).copied(), code)
             });
             let (picked, _) = self.kept(&Column::of(Data::Flags(Arc::new(kept))), k)?;
             row = match (&row, &picked) {
@@ -546,6 +573,24 @@ impl Run<'_, '_, '_> {
         let t = self.eng.col_table(c)?;
         let tests = self.tests_on(f, t)?;
         let keys = self.keys();
+        // (some of the rows tell nearly always that the values are more, without a look at the others)
+        if f.n > SOME.saturating_mul(4) {
+            let each = f.n.div_ceil(SOME);
+            let some: Vec<u32> = (0..f.n).step_by(each).map(row_number).collect();
+            let mut parts: Vec<(Codes, usize)> = Vec::new();
+            for w in tests.iter().filter_map(|i| ctx.when.get(*i)) {
+                let map = self.map(f, &w.at)?;
+                let at = Some(Arc::new(
+                    some.iter()
+                        .map(|i| row_number(place(&map, *i as usize)))
+                        .collect(),
+                ));
+                parts.extend(numbers(&self.at(&w.value, &at)?, some.len(), &keys));
+            }
+            if combined(some.len(), &parts).first.len() > most {
+                return Ok(None);
+            }
+        }
         let mut parts: Vec<(Codes, usize)> = Vec::new();
         for w in tests.iter().filter_map(|i| ctx.when.get(*i)) {
             let map = self.map(f, &w.at)?;
@@ -704,9 +749,8 @@ impl Run<'_, '_, '_> {
         let listed = self.lists_reaching(f, t)?;
         for (l, of) in listed.iter().filter(|(l, _)| !several.contains(&l.col)) {
             let holds = of_rows(&ctx, l) || self.holds_blank(l.col)?;
-            let (_, places) = self.ordered(l.col)?;
             for (o, k) in out.iter_mut().zip(of.iter()) {
-                *o &= holds && l.holds(Some(*k), Some(0), &places);
+                *o &= holds && l.holds(Some(*k), Some(0));
             }
         }
         for fan in fans.iter().flat_map(|f| f.iter()) {
@@ -749,13 +793,9 @@ impl Run<'_, '_, '_> {
             let (cells, under) = repeated(f.n, own);
             self.step(cells.len(), cells.len().saturating_mul(8))?;
             let mut kept = vec![true; cells.len()];
-            for (i, l, of, places) in &lists_of {
+            for (i, l, of, ..) in &lists_of {
                 for ((k, c), m) in kept.iter_mut().zip(&cells).zip(&under) {
-                    *k &= l.holds(
-                        of.get(*c as usize).copied(),
-                        fan.member(*m).get(*i).copied(),
-                        places,
-                    );
+                    *k &= l.holds(of.get(*c as usize).copied(), fan.member(*m).get(*i).copied());
                 }
             }
             let cells = Some(Arc::new(cells));

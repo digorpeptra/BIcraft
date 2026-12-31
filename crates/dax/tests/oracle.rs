@@ -10,7 +10,7 @@
 //! [`AGREEMENT_FLOOR`].
 //!
 //! Set `BICRAFT_ORACLE_REPORT=<file>` to also write the disagreements as a Markdown table.
-//! See docs/dax-oracle.md.
+//! See docs/dev/dax-oracle.md.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -608,7 +608,7 @@ fn agreement_with_engine() {
     }
     if verdicts.is_empty() {
         eprintln!(
-            "note: oracle/verdicts.json has no recorded verdicts; they come from the maintainers' development oracles (docs/dax-oracle.md)"
+            "note: oracle/verdicts.json has no recorded verdicts; they come from the maintainers' development oracles (docs/dev/dax-oracle.md)"
         );
         return;
     }

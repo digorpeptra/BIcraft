@@ -1,9 +1,10 @@
-//! `cargo xtask webui`: builds the browser app (`apps/bicraft-web`, docs/webui.md) and
+//! `cargo xtask webui`: builds the browser app (`apps/bicraft-web`, docs/dev/webui.md) and
 //! `cargo xtask webui check`, the wasm32 check that `cargo xtask ci` runs.
 //!
 //! The bundle is the wasm-bindgen output of `bicraft-web` for wasm32-unknown-unknown:
 //! `bicraft_web.js` (the module glue) and `bicraft_web_bg.wasm`, and under `parts/` what the app
-//! asks its server for when it is used, as the build scripts of [`PARTS`] wrote it. Building bicraft with
+//! asks its server for when it is used, as the build scripts of [`PARTS`] wrote it. Each is under `gz/` too,
+//! compressed as it is served ([`squeeze`]), the module and its glue under `br/` by Brotli. Building bicraft with
 //! `BICRAFT_WEBUI_DIR` set to the output folder embeds it (`crates/view/build.rs`).
 //!
 //! Tools, Rust only: the `wasm32-unknown-unknown` target (`rustup target add`) and the
@@ -12,7 +13,6 @@
 //! `BICRAFT_WEBUI_TOOLS/bin` or on `PATH`. `wasm-opt` (binaryen, optional) makes the module smaller
 //! when `--wasm-opt` is given, or when `BICRAFT_WASM_OPT` names it (what `cargo xtask dist` goes by).
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -170,7 +170,7 @@ fn wasm_opt(bg: &Path) -> Result<(), String> {
     let mut c = Command::new(&exe);
     c.args(WASM_OPT).arg("-o").arg(&small).arg(bg);
     run(c, &format!("wasm-opt {}", WASM_OPT[0]))
-        .map_err(|e| format!("{e}: {} (binaryen, docs/webui.md)", exe.display()))?;
+        .map_err(|e| format!("{e}: {} (binaryen, docs/dev/webui.md)", exe.display()))?;
     std::fs::rename(&small, bg).map_err(|e| format!("{}: {e}", bg.display()))
 }
 
@@ -183,12 +183,44 @@ fn target_dir() -> PathBuf {
         .unwrap_or_else(|| root().join("target"))
 }
 
-fn gzip_len(bytes: &[u8]) -> u64 {
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    if gz.write_all(bytes).is_err() {
-        return 0;
-    }
-    gz.finish().map(|v| v.len() as u64).unwrap_or(0)
+/// `bytes` as a gzip that takes long to write (half a minute for the module) and is read as any other: 4 %
+/// smaller than flate2's best.
+fn squeeze(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let options = zopfli::Options {
+        iteration_count: std::num::NonZeroU64::MIN.saturating_add(4),
+        ..zopfli::Options::default()
+    };
+    zopfli::compress(options, zopfli::Format::Gzip, bytes, &mut out).map_err(|e| format!("gzip: {e}"))?;
+    Ok(out)
+}
+
+/// Writes `file` by Brotli into the folder `br` of `out` (two minutes for the module); its size. A browser takes
+/// it over HTTPS: a quarter less to download than the gzip.
+fn write_br(out: &Path, file: &Path) -> Result<u64, String> {
+    let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let params = brotli::enc::BrotliEncoderParams {
+        quality: 11,
+        lgwin: 24,
+        size_hint: bytes.len(),
+        ..Default::default()
+    };
+    let mut small = Vec::new();
+    brotli::BrotliCompress(&mut bytes.as_slice(), &mut small, &params).map_err(|e| format!("brotli: {e}"))?;
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let to = out.join("br").join(format!("{name}.br"));
+    std::fs::write(&to, &small).map_err(|e| format!("{}: {e}", to.display()))?;
+    Ok(small.len() as u64)
+}
+
+/// Writes `file` compressed into the folder `gz` of `out`; its size and the compressed one.
+fn write_gz(out: &Path, file: &Path) -> Result<(u64, u64), String> {
+    let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let small = squeeze(&bytes)?;
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let to = out.join("gz").join(format!("{name}.gz"));
+    std::fs::write(&to, &small).map_err(|e| format!("{}: {e}", to.display()))?;
+    Ok((bytes.len() as u64, small.len() as u64))
 }
 
 fn mb(n: u64) -> String {
@@ -339,16 +371,29 @@ pub fn binary_embeds(bin: &Path) -> Result<bool, String> {
     Ok(v.pointer("/webui/embedded").and_then(serde_json::Value::as_bool) == Some(true))
 }
 
-/// Prints the sizes against the budget.
+/// Compresses each file as it is served, and prints the sizes against the budget.
 fn report(out: &Path) -> Result<(), String> {
+    for to in [out.join("gz"), out.join("br")] {
+        std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
     let mut raw = 0u64;
     let mut gz = 0u64;
     println!("\nbrowser app bundle in {}:", out.display());
     for f in ["bicraft_web.js", "bicraft_web_bg.wasm"] {
-        let bytes = std::fs::read(out.join(f)).map_err(|e| format!("{f}: {e}"))?;
-        let g = gzip_len(&bytes);
-        println!("  {f:<22} {:>10}   gzip {:>10}", mb(bytes.len() as u64), mb(g));
-        raw += bytes.len() as u64;
+        let file = out.join(f);
+        let (by_gzip, by_brotli) = std::thread::scope(|s| {
+            let br = s.spawn(|| write_br(out, &file));
+            (write_gz(out, &file), br.join())
+        });
+        let (len, g) = by_gzip?;
+        let br = by_brotli.map_err(|_| "brotli: it stopped".to_string())??;
+        println!(
+            "  {f:<22} {:>10}   gzip {:>10}   brotli {:>10}",
+            mb(len),
+            mb(g),
+            mb(br)
+        );
+        raw += len;
         gz += g;
     }
     println!(
@@ -366,12 +411,12 @@ fn report(out: &Path) -> Result<(), String> {
         .collect();
     files.sort();
     for f in files {
-        let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        let (len, g) = write_gz(out, &f)?;
         println!(
             "  {:<22} {:>10}   gzip {:>10}",
             f.file_name().unwrap_or_default().to_string_lossy(),
-            mb(bytes.len() as u64),
-            mb(gzip_len(&bytes))
+            mb(len),
+            mb(g)
         );
     }
     Ok(())
@@ -380,6 +425,16 @@ fn report(out: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is served is read back by what reads any gzip.
+    #[test]
+    fn a_squeezed_file_is_a_gzip_of_it() {
+        let text = include_bytes!("webui.rs");
+        let small = squeeze(text).unwrap();
+        let mut back = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&*small), &mut back).unwrap();
+        assert!(back == text && small.len() < text.len());
+    }
 
     #[test]
     fn lock_versions() {

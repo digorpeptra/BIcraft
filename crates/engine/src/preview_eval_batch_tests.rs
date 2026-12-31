@@ -23,7 +23,7 @@ use super::run::bridge::{WAY, Way};
 use super::run::expressions::expression_hits;
 use super::run::onepass::{OFF, PASSES};
 use super::run::{single_hits, way_hits};
-use super::{LAST, LATE, ON};
+use super::{LAST, LATE, ON, own_types};
 use crate::Session;
 
 /// The answer of the plan, and why it was left to the evaluator when it was.
@@ -2054,6 +2054,15 @@ pub(super) fn as_the_reference(reference: &Answer, got: &Answer, ordered: bool) 
     }
 }
 
+/// Whether the plan differs from the evaluator on `q` by the types of what is chosen alone: the plan gives a branch the type of
+/// its expression, as Power BI Desktop does (G656), and the evaluator, which is not changed, its own. With each result left as it
+/// is, the plan is to have the evaluator's answer to the digit.
+pub(super) fn only_by_type(s: &mut Session, q: &str, reference: &Answer, ordered: bool) -> bool {
+    let names = ["IF", "SWITCH", "COALESCE", "IFERROR", "DIVIDE", "SELECTEDVALUE"];
+    let _own = own_types();
+    names.iter().any(|f| q.contains(f)) && as_the_reference(reference, &by_blocks(s, q).0, ordered)
+}
+
 /// A table given whole as a filter keeps its own rows, those that match no row across a one-to-one relationship too, by every
 /// way (G894).
 #[test]
@@ -2097,7 +2106,10 @@ fn faults_found_stay_corrected() {
         let failed = !taken && reference.is_err() && got.is_err();
         if why.is_none() != taken {
             wrong.push(format!("{seed} {q}\n  taken: {}, {why:?}", why.is_none()));
-        } else if !failed && !as_the_reference(&reference, &got, false) {
+        } else if !failed
+            && !as_the_reference(&reference, &got, false)
+            && !only_by_type(&mut s, q, &reference, false)
+        {
             wrong.push(format!("{seed} {q}\n  {:?}", apart(&reference, &got, EXACT)));
         }
     };
@@ -2412,7 +2424,7 @@ pub(super) fn compared(model: fn(&mut Rng) -> Data, families: &[Family]) {
     OFF.with(|o| o.set(var("BICRAFT_FUZZ_NO_PASS", 0) == 1));
     single_hits();
     let mut late = 0usize;
-    let mut unread = 0usize;
+    let (mut unread, mut typed) = (0usize, 0usize);
     let mut wrong: Vec<String> = Vec::new();
     let mut taken: BTreeMap<&str, [usize; 3]> = BTreeMap::new();
     let mut left: BTreeMap<String, usize> = BTreeMap::new();
@@ -2495,6 +2507,10 @@ pub(super) fn compared(model: fn(&mut Rng) -> Data, families: &[Family]) {
                     unread += 1;
                     continue;
                 }
+                if only_by_type(&mut s, &q, &reference, q.contains("ORDER BY")) {
+                    typed += 1;
+                    continue;
+                }
                 let (want, got) = apart(&reference, &got, EXACT);
                 wrong.push(format!(
                     "seed {seed} query {i} ({family})\n  {q}\n  reference {want}\n  got       {got}"
@@ -2515,7 +2531,7 @@ pub(super) fn compared(model: fn(&mut Rng) -> Data, families: &[Family]) {
     }
     println!(
         "drawn, taken, without a reference: {taken:?}\nleft: {left:#?}\nof which after reading data: {late}\n\
-         with an error in a variable nothing reads: {unread}\n\
+         with an error in a variable nothing reads: {unread}, apart by the type of what is chosen: {typed}\n\
          operators asked row by row: {:#?}",
         single_hits()
     );

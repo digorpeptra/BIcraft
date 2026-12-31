@@ -1,4 +1,4 @@
-//! Expressions of texts and dates in the plan by blocks (`docs/batch-evaluation.md`): the whole expression is
+//! Expressions of texts and dates in the plan by blocks (`docs/dev/batch-evaluation.md`): the whole expression is
 //! computed value by value, from the values where they are. A piece of a text is a place in the bytes of the
 //! dictionary, compared, joined and numbered there; no text is made of it. What is computed is chosen by what there
 //! is: each different value where these are few beside the rows, each different set of values where a sample of the

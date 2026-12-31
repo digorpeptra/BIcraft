@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="light dark">
 <meta name="referrer" content="no-referrer">
 <meta name="bicraft-interact-token" content="">
@@ -19,17 +19,57 @@
 <style>
 html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #f8f8f8; }
 @media (prefers-color-scheme: dark) { html, body { background: #1b1b1b; } }
-#bicraft_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; outline: none; }
+/* clear of a phone's notch and rounded corners, upright and on its side */
+#bicraft_canvas { position: absolute;
+  top: env(safe-area-inset-top, 0px); left: env(safe-area-inset-left, 0px);
+  width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  height: calc(100% - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  display: block; outline: none; }
 #bicraft_loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   color: #555; font: 14px system-ui, sans-serif; pointer-events: none; text-align: center; padding: 16px; }
 #bicraft_loading.failed { flex-direction: column; gap: 12px; pointer-events: auto; }
 #bicraft_loading p { margin: 0; }
 #bicraft_loading a { color: inherit; }
 @media (prefers-color-scheme: dark) { #bicraft_loading { color: #bbb; } }
-/* the report in words, for screen readers: the canvas gives them nothing (docs/webui.md) */
+/* the first page on a phone as the server drew it, until the app stands in its place: the app's bars
+   (crates/ui/src/phone.rs, phone_foot.rs) and colours (theme.rs) */
+#bicraft_first { position: absolute; display: flex; flex-direction: column; overflow: hidden;
+  top: env(safe-area-inset-top, 0px); left: env(safe-area-inset-left, 0px);
+  width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  height: calc(100% - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  --chrome: #f5f5f5; --text: #242424; --dim: #5c5c5c; --band: #f5e9d2; --line: #e1e1e1;
+  font: 13px/18px "Segoe UI", system-ui, sans-serif; color: var(--text); touch-action: pan-y;
+  -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+#bicraft_first[data-theme=dark] { --chrome: #262626; --text: #eee; --dim: #bbb; --band: #534222; --line: #484848; }
+#bicraft_first > * { flex: none; }
+#bicraft_first .bar { height: 48px; display: flex; align-items: center; gap: 12px; padding: 0 12px; background: var(--chrome); box-shadow: inset 0 -1px var(--line); }
+#bicraft_first .names { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#bicraft_first .names * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#bicraft_first b { font-size: 15px; font-weight: 600; }
+#bicraft_first .names span { font-size: 12px; line-height: 16px; color: var(--dim); }
+#bicraft_first .wait { display: flex; align-items: center; gap: 8px; color: var(--dim); }
+#bicraft_first .wait::before { content: ""; width: 14px; height: 14px; border: 2px solid; border-right-color: transparent;
+  border-radius: 50%; box-sizing: border-box; animation: bicraft-turn 1s linear infinite; }
+#bicraft_first .alone { position: absolute; z-index: 1; right: 8px; bottom: 9px; padding: 4px 10px; border-radius: 14px;
+  background: var(--chrome); }
+#bicraft_first .band { display: flex; gap: 8px; padding: 6px 12px; line-height: 15.75px; font-weight: 600; background: var(--band); box-shadow: inset 0 -1px var(--line); }
+#bicraft_first svg { flex: none; width: 16px; height: 16px; }
+#bicraft_first .page { flex: 1; min-height: 0; overflow: hidden auto; scrollbar-width: none; }
+#bicraft_first .sheet { position: relative; }
+#bicraft_first img { display: block; width: 100%; }
+#bicraft_first .foot { height: 58px; background: var(--chrome); box-shadow: inset 0 1px var(--line); }
+#bicraft_first .low { height: 48px; }
+#bicraft_first .touch { position: absolute; width: 44px; height: 44px; margin: -22px; border-radius: 50%;
+  border: 2px solid #d9820b; box-sizing: border-box; animation: bicraft-felt 1s ease-in-out infinite alternate; }
+@keyframes bicraft-turn { to { transform: rotate(1turn); } }
+@keyframes bicraft-felt { to { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { #bicraft_first * , #bicraft_first .wait::before { animation: none; } }
+/* the report in words, for screen readers: the canvas gives them nothing (docs/dev/webui.md) */
 #bicraft_words { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden;
   clip-path: inset(50%); white-space: pre-line; pointer-events: none; }
 </style>
+<link rel="modulepreload" href="bicraft_web.js">
+<link rel="preload" href="bicraft_web_bg.wasm" as="fetch" type="application/wasm" crossorigin>
 </head>
 <body>
 <canvas id="bicraft_canvas"></canvas>

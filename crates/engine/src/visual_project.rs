@@ -761,10 +761,16 @@ pub(crate) fn build_with(p: &Project, style: Style) -> Result<bicraft_tsbuild::O
     Ok(out)
 }
 
-/// The `.pbiviz` bytes of a built project: `package.json` and `resources/<guid>.pbiviz.json`
-/// (docs/formats/pbiviz.md "The file").
-pub(crate) fn package(p: &Project, js: &str) -> Result<Vec<u8>, String> {
-    zip(package_files(p, js)?)
+/// The `.pbiviz` bytes of a built project, `package.json` and `resources/<guid>.pbiviz.json`
+/// (docs/formats/pbiviz.md "The file"), and those of the second alone.
+pub(crate) fn package_and_body(p: &Project, js: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let files = package_files(p, js)?;
+    let body = files
+        .iter()
+        .find(|(n, _)| n.ends_with(".pbiviz.json"))
+        .map(|(_, b)| b.clone())
+        .ok_or("internal: the package has no .pbiviz.json")?;
+    Ok((zip(files)?, body))
 }
 
 fn zip(files: Vec<(String, Vec<u8>)>) -> Result<Vec<u8>, String> {
@@ -1711,7 +1717,7 @@ pub(crate) fn visual_scaffold(_s: &mut Session, p: &Value) -> Result<Value, Stri
             ),
             ("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string()),
         ]);
-        crate::visual_runtime::add_sources(&mut extra);
+        crate::visual_runtime::add_sources(&mut extra, "spec");
         extra.remove("src/visual.ts");
         let extra: Vec<(String, Vec<u8>)> = extra.into_iter().map(|(n, t)| (n, t.into_bytes())).collect();
         files.splice(5..5, extra);

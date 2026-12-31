@@ -1,5 +1,5 @@
 //! [`Session::snapshot`]: the whole session as one JSON document for the live viewer
-//! (`docs/view-snapshot.md`, version 1).
+//! (`docs/dev/view-snapshot.md`, version 1).
 //!
 //! A snapshot never fails: anything that cannot be computed becomes an `error` field. Lists are
 //! capped by [`SnapshotLimits`]; a capped list sets `"truncated": true` on its parent object.
@@ -24,7 +24,7 @@ use crate::theme::{self, Theme};
 use crate::ui_lang::{self, UiLanguage};
 use crate::{Session, Source};
 
-/// Version of the snapshot JSON (`docs/view-snapshot.md`).
+/// Version of the snapshot JSON (`docs/dev/view-snapshot.md`).
 pub const SNAPSHOT_VERSION: u32 = 1;
 
 /// Caps on the lists a snapshot carries, so a huge model or report cannot produce a huge page.
@@ -126,7 +126,7 @@ struct Validations {
 /// What a snapshot of a session reads, besides the view state and the last command
 /// ([`Session::snapshot_stamp`]): two snapshots of the same view state with equal stamps are
 /// equal but for `last_command`. A server keeps a view's serialized snapshot and answers from it
-/// while the stamp holds (docs/web-deployment.md, "Load tests").
+/// while the stamp holds (docs/server/web-deployment.md, "Load tests").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotStamp {
     instance: u64,
@@ -183,13 +183,13 @@ impl Session {
     }
 
     /// Work to run after a command's answer is sent, off the command's path: it starts the
-    /// background jobs that build report-derived aggregations (`docs/storage-engine.md`,
+    /// background jobs that build report-derived aggregations (`docs/dev/storage-engine.md`,
     /// "Aggregations"). Cheap when there is nothing to do; servers call it after each answer.
     pub fn background_work(&self) {
         crate::preview::background_work(self);
     }
 
-    /// The session as a version-1 viewer snapshot (`docs/view-snapshot.md`), with the default
+    /// The session as a version-1 viewer snapshot (`docs/dev/view-snapshot.md`), with the default
     /// [`SnapshotLimits`]. Never fails: errors become fields.
     pub fn snapshot(&self) -> Value {
         self.snapshot_with(&SnapshotLimits::default())
@@ -1411,7 +1411,7 @@ fn report_json(
         .map(|m| json!({"table": m.entity, "name": m.name}))
         .collect();
     o.insert("measures".into(), Value::Array(measures));
-    // the report settings the interactions follow (docs/view-snapshot.md, "Interactions")
+    // the report settings the interactions follow (docs/dev/view-snapshot.md, "Interactions")
     // and the other report settings (`report.settings`, report_settings.rs)
     let mut settings = crate::report_settings::settings_json(r);
     // what a visual's Export data may write (`visual.export_data`)
@@ -1430,7 +1430,7 @@ fn report_json(
     );
     // the Build pane's type picker: the built-in types that take fields
     o.insert("visual_types".into(), visual_types());
-    // and the report's own custom visuals, with their icons (docs/view-snapshot.md)
+    // and the report's own custom visuals, with their icons (docs/dev/view-snapshot.md)
     o.insert(
         "custom_visuals".into(),
         images::custom_visuals_json(extras.images.as_deref()),
@@ -1440,7 +1440,11 @@ fn report_json(
         "bicraft_visuals".into(),
         images::bicraft_visuals_json(extras.images.as_deref()),
     );
-    // the Filters pane: filters on all pages (docs/view-snapshot.md, "Filters pane")
+    // the visual identity it is drawn in and those it keeps (docs/formats/visual-identity.md)
+    if let Some(id) = crate::identity::report_json(r) {
+        o.insert("identity".into(), id);
+    }
+    // the Filters pane: filters on all pages (docs/dev/view-snapshot.md, "Filters pane")
     o.insert(
         "filters".into(),
         filter_cards(r.filter_config.as_ref(), extras.hidden),
@@ -1534,7 +1538,7 @@ fn page_json(
                 );
                 details::add_domain(o, v, extras.session);
                 // the phone layout's place and, when it formats the visual, its format
-                // (docs/view-snapshot.md, "Mobile layout")
+                // (docs/dev/view-snapshot.md, "Mobile layout")
                 if let Some((mut m, merged)) = crate::visual_extras::mobile_snapshot(r, &p.name, v) {
                     if let (Some(mv), Some(mo)) = (merged, m.as_object_mut()) {
                         let fv = preview::at_drill_level(&mv).unwrap_or(mv);
@@ -1613,7 +1617,7 @@ fn page_json(
         o.insert("filter_pane_format".into(), f);
     }
     o.insert("visuals".into(), Value::Array(visuals));
-    // the Edit interactions mode: the page's explicit rules (docs/view-snapshot.md, "Interactions")
+    // the Edit interactions mode: the page's explicit rules (docs/dev/view-snapshot.md, "Interactions")
     o.insert(
         "interactions".into(),
         crate::interact::page_rules(p, MAX_INTERACTION_RULES),
@@ -1993,6 +1997,7 @@ fn report_validation_json(v: Result<Value, String>, limits: &SnapshotLimits) -> 
 
 #[path = "snapshot_visual.rs"]
 mod details;
+pub(crate) use details::text as text_of;
 pub(crate) use details::{reference_lines, small_multiples};
 
 #[cfg(test)]

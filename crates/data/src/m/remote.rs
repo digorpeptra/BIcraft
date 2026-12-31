@@ -95,7 +95,7 @@ use super::firewall::Target;
 use super::folding::{Folding, Probe, SourceRequest};
 use super::lib::table::MANY_RECORDS;
 use super::value::{
-    Bin, Column, Facet, Flow, Func, Kind, MError, MType, Num, Record, Res, Table, Value, err, fatal,
+    Bin, Column, Facet, Flow, Func, Kind, MError, MType, Native, Num, Record, Res, Table, Value, err, fatal,
 };
 use super::wire::{Made, Stepped, Untyped};
 use crate::connect::{
@@ -541,10 +541,21 @@ fn deferred(v: &Value) -> bool {
     matches!(v, Value::Remote(_) | Value::Lazy(_))
 }
 
-/// Whether a call's arguments hold a connector value or a lazy table (directly or as a list
-/// item).
-pub(crate) fn has_remote(args: &[Value]) -> bool {
+/// The library functions that count the items of a list or hand some on, whatever they are: a function
+/// called for each row must not go through a list of a million values to take one.
+const PASS_ON: &[&str] = &[
+    "List.Count",
+    "List.First",
+    "List.IsEmpty",
+    "List.Last",
+    "List.Range",
+];
+
+/// Whether the arguments of a call of `name` hold a connector value or a lazy table (directly or as a
+/// list item the function reads).
+pub(crate) fn has_remote(name: &str, args: &[Value]) -> bool {
     args.iter().any(|a| match a {
+        Value::List(_) if PASS_ON.contains(&name) => false,
         Value::List(l) => l.iter().any(deferred),
         other => deferred(other),
     })
@@ -613,7 +624,15 @@ pub(crate) fn force(interp: &mut Interp, r: &Remote) -> Res<Rc<Table>> {
             }
             interp.check_rows(entries.len())?;
             interp.tick(entries.len() as u64)?;
-            let fields = entries.first().map(|e| e.fields.as_slice()).unwrap_or_default();
+            let none: Vec<(String, String)>;
+            let fields = match entries.first() {
+                Some(e) => e.fields.as_slice(),
+                None => {
+                    let names = r.source.borrow().fields(&r.path);
+                    none = names.iter().map(|n| ((*n).into(), String::new())).collect();
+                    none.as_slice()
+                }
+            };
             // the entries that are values or functions rather than tables
             let mut items = Vec::with_capacity(entries.len());
             for e in &entries {
@@ -1328,18 +1347,7 @@ fn fetch(interp: &mut Interp, r: &Remote, plan: &Plan) -> Res<Table> {
             made.resize_with(chunk.columns.len(), Joined::default);
         }
         count = count.saturating_add(chunk.rows.len());
-        for row in chunk.rows {
-            for (v, out) in row.into_iter().zip(&mut made) {
-                match v {
-                    RemoteValue::Text(t) => {
-                        interp.check_text(t.len())?;
-                        out.push_cell(&Cell::Text(t.into()));
-                    }
-                    v => out.push(&Value::store(m_value(interp, r.connector, v))?),
-                }
-            }
-        }
-        Ok(())
+        push_rows(interp, r, chunk.rows, &mut made)
     })?;
     let rows = Rows::of_joined(count, made);
     Ok(Table {
@@ -1600,6 +1608,25 @@ fn fetch_chunks(
     let Some(columns) = columns else {
         return fatal(Error::Connector("the source returned no columns".into()));
     };
+    let kinds = kinds_of(r, plan)?;
+    Ok(columns_as_read(r, &columns, &kinds))
+}
+
+/// The columns of a table of the source that no type of [`RemoteType`] tells: the structured ones, then the durations.
+type Kinds = (Vec<String>, Vec<String>);
+
+/// Asks the source for them; none for a table the query makes.
+fn kinds_of(r: &Remote, plan: &Plan) -> Res<Kinds> {
+    if plan.group.is_some() || !plan.joins.is_empty() || plan.rows.is_some() {
+        return Ok(Kinds::default());
+    }
+    let structured = r.source.borrow_mut().structured(&r.path).map_err(flow)?;
+    let durations = r.source.borrow_mut().durations(&r.path).map_err(flow)?;
+    Ok((structured, durations))
+}
+
+/// The columns `columns` of the answer to `r`'s query, typed.
+fn columns_as_read(r: &Remote, columns: &[RemoteColumn], (structured, durations): &Kinds) -> Vec<Column> {
     let mut out: Vec<Column> = columns.iter().map(column_of).collect();
     for (c, t) in out.iter_mut().zip(given(r)) {
         if let Some(t) = t {
@@ -1608,18 +1635,120 @@ fn fetch_chunks(
     }
     // the source's structured columns, marked so that a model load leaves them out; its
     // duration columns typed
-    if plan.group.is_none() && plan.joins.is_empty() && plan.rows.is_none() {
-        let structured = r.source.borrow_mut().structured(&r.path).map_err(flow)?;
-        let durations = r.source.borrow_mut().durations(&r.path).map_err(flow)?;
-        for (c, rc) in out.iter_mut().zip(&columns) {
-            if structured.iter().any(|s| *s == *c.name) {
-                c.ty = c.ty.clone().with_ext(|e| e.structured = true);
-            } else if rc.ty == RemoteType::Any && durations.iter().any(|d| *d == *c.name) {
-                c.ty = MType::prim(Kind::Duration).nullable();
+    for (c, rc) in out.iter_mut().zip(columns) {
+        if structured.iter().any(|s| *s == *c.name) {
+            c.ty = c.ty.clone().with_ext(|e| e.structured = true);
+        } else if rc.ty == RemoteType::Any && durations.iter().any(|d| *d == *c.name) {
+            c.ty = MType::prim(Kind::Duration).nullable();
+        }
+    }
+    out
+}
+
+/// Whether `v` is a table of a source, not a list of tables to choose from.
+pub(crate) fn is_table(v: &Value) -> bool {
+    matches!(v, Value::Remote(r) if matches!(&r.node, Node::Table(_)))
+}
+
+/// What the library function `f` gives of `args`, the first one a connector's table, when its source takes the step:
+/// a table not read yet. `None`: the step is made of its rows.
+pub(crate) fn taken(interp: &mut Interp, f: &Value, args: &[Value]) -> Res<Option<Value>> {
+    let Value::Function(f) = f else { return Ok(None) };
+    let super::value::Func::Builtin(b) = &**f else {
+        return Ok(None);
+    };
+    // (counting the rows is a request)
+    if b.name == "Table.RowCount" || args.len() < b.min || args.len() > b.max {
+        return Ok(None);
+    }
+    let mut args = args.to_vec();
+    args.resize(b.max, Value::Null);
+    Ok(fold(interp, b.name, &args)?.filter(is_table))
+}
+
+/// A remote table whose rows [`pieces`] can read: its query was not sent yet, and no join waits for its expansion.
+pub(crate) fn in_pieces(v: &Value) -> Option<Rc<Remote>> {
+    match v {
+        Value::Remote(r)
+            if r.forced.borrow().is_none() && matches!(&r.node, Node::Table(p) if p.pending.is_none()) =>
+        {
+            Some(Rc::clone(r))
+        }
+        _ => None,
+    }
+}
+
+/// The rows of an [`in_pieces`] table as [`force`] reads them, handed to `out` in tables of `rows` rows or a little
+/// more, one at least; the request is checked and logged as it does.
+pub(crate) fn pieces(
+    interp: &mut Interp,
+    r: &Remote,
+    rows: usize,
+    out: &mut dyn FnMut(&mut Interp, Rc<Table>) -> Res<()>,
+) -> Res<()> {
+    let Node::Table(plan) = &r.node else {
+        return fatal(Error::Connector("a navigation table has no rows to read".into()));
+    };
+    r.request(interp, 0)?;
+    // asked before the read: the source is busy while it hands the rows over
+    let kinds = kinds_of(r, plan)?;
+    let read = Plan {
+        computed: Vec::new(),
+        ..(**plan).clone()
+    };
+    let (mut columns, mut made, mut count): (Vec<Column>, Vec<Joined>, usize) = Default::default();
+    let mut given = false;
+    let mut give = |interp: &mut Interp, columns: &[Column], made: &mut Vec<Joined>, count: usize| {
+        let t = Table {
+            columns: columns.to_vec(),
+            rows: Rows::of_joined(count, std::mem::take(made)),
+            keys: Vec::new(),
+            partition: None,
+            cube: None,
+        };
+        let t = with_computed(interp, t, &plan.computed)?;
+        out(interp, Rc::new(t))
+    };
+    fetch_chunks(interp, r, &read, None, &mut |interp, got| {
+        let Handed::Rows(chunk) = got else {
+            return fatal(Error::Connector("the source handed columns over unasked".into()));
+        };
+        if columns.is_empty() {
+            columns = columns_as_read(r, &chunk.columns, &kinds);
+        }
+        if made.is_empty() {
+            made.resize_with(chunk.columns.len(), Joined::default);
+        }
+        interp.read_rows(chunk.rows.len());
+        count = count.saturating_add(chunk.rows.len());
+        push_rows(interp, r, chunk.rows, &mut made)?;
+        if count >= rows {
+            given = true;
+            give(interp, &columns, &mut made, std::mem::take(&mut count))?;
+        }
+        Ok(())
+    })?;
+    if count > 0 || !given {
+        made.resize_with(columns.len(), Joined::default);
+        give(interp, &columns, &mut made, count)?;
+    }
+    Ok(())
+}
+
+/// Appends rows of the source to the columns `made`, each value as M has it.
+fn push_rows(interp: &Interp, r: &Remote, rows: Vec<Vec<RemoteValue>>, made: &mut [Joined]) -> Res<()> {
+    for row in rows {
+        for (v, out) in row.into_iter().zip(made.iter_mut()) {
+            match v {
+                RemoteValue::Text(t) => {
+                    interp.check_text(t.len())?;
+                    out.push_cell(&Cell::Text(t.into()));
+                }
+                v => out.push(&Value::store(m_value(interp, r.connector, v))?),
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The error of a model load that leaves every column out.
@@ -1647,6 +1776,15 @@ pub(crate) fn plain_columns(r: &Rc<Remote>) -> Option<Vec<RemoteColumn>> {
         .as_ref()
         .is_none_or(|names| names.len() == shown.len());
     all.then_some(shown)
+}
+
+/// Whether a column of the [`streamable`] table `r` may hold date-times with an offset: one is
+/// typed so, or the query makes the columns.
+pub(crate) fn may_be_zoned(r: &Rc<Remote>) -> bool {
+    plain_columns(r).is_none_or(|all| {
+        all.iter()
+            .any(|c| matches!(c.ty, RemoteType::DateTimeZone | RemoteType::Any))
+    })
 }
 
 /// The streamable table `r` without the columns a model load leaves out (the source's
@@ -1827,7 +1965,7 @@ fn fold_step(interp: &mut Interp, r: &Remote, plan: &Plan, name: &str, args: &[V
         "Table.Group" => fold_group(interp, r, plan, args)?,
         "Table.NestedJoin" => fold_nested_join(r, plan, args, interp.stored_text)?,
         "Table.AddColumn" => fold_add_column(interp, r, plan, args)?,
-        "Table.Distinct" => fold_distinct(r, plan, args.get(1))?,
+        "Table.Distinct" => fold_distinct(r, plan, args.get(1), false)?,
         "Table.Skip" | "Table.RemoveFirstN" | "Table.Range" | "Table.LastN" | "Table.RemoveLastN" => {
             fold_cut(r, plan, name, args)?
         }
@@ -2020,8 +2158,8 @@ fn total_order(r: &Remote, plan: &Plan) -> Res<bool> {
 }
 
 /// `Table.Distinct` of the rows, by every column (`by`: none, or all of their names): their groups
-/// by every column, which the source compares as M does.
-fn fold_distinct(r: &Remote, plan: &Plan, by: Option<&Value>) -> Res<Option<Plan>> {
+/// by every column, which the source compares as M does (`stored_text`: as [`groupable`] takes them).
+fn fold_distinct(r: &Remote, plan: &Plan, by: Option<&Value>, stored_text: bool) -> Res<Option<Plan>> {
     if r.source.borrow().folds_rows().is_none() || plan.is_cut() || keeps_rows(plan) {
         return Ok(None);
     }
@@ -2033,7 +2171,7 @@ fn fold_distinct(r: &Remote, plan: &Plan, by: Option<&Value>) -> Res<Option<Plan
     };
     if !every
         || keys.is_empty()
-        || !columns.iter().all(|c| groupable(c, false))
+        || !columns.iter().all(|c| groupable(c, stored_text))
         || !plan.sort.iter().all(|k| keys.contains(&k.column))
     {
         return Ok(None);
@@ -3186,7 +3324,8 @@ fn fold_distinct_rows(
             function: AggFn::Rows,
         });
     }
-    let Some(distinct) = fold_distinct(r, plan, None)? else {
+    // (DirectQuery evaluation counts texts of an exact collation of the source's, or up to trailing spaces)
+    let Some(distinct) = fold_distinct(r, plan, None, interp.stored_text)? else {
         return Ok(None);
     };
     let Some(rows) = over(r, &distinct)? else {
@@ -3620,8 +3759,14 @@ fn rows_pred(
     };
     let columns = columns()?;
     let saved = std::mem::replace(&mut interp.text_order, r.source.borrow().folds_text_order());
+    let any_case = interp.wider_text && r.source.borrow().folds_any_case();
+    let any_case = std::mem::replace(&mut interp.any_case, any_case);
+    let not = interp.stored_text && r.source.borrow().folds_not();
+    let not = std::mem::replace(&mut interp.folds_not, not);
     let pred = predicate(interp, body, &param.name, env, &columns, clock_tests);
     interp.text_order = saved;
+    interp.any_case = any_case;
+    interp.folds_not = not;
     Ok(pred.filter(|p| !p.compares(&Literal::is_datetime) || r.source.borrow().folds_datetime()))
 }
 
@@ -3672,6 +3817,15 @@ fn predicate(
             }
             Some(Pred::Or(parts))
         }
+        // `p <> true`: the rows `p` does not keep, those it is null for among them
+        Expr::Binary(BinOp::Ne, p, t)
+            if interp.folds_not
+                && matches!(&**t, Expr::Const(Value::Logical(true)))
+                && field_of(p, param).is_none() =>
+        {
+            let p = predicate(interp, p, param, env, columns, clock_tests)?;
+            Some(Pred::Not(Box::new(p)))
+        }
         Expr::Binary(op, a, b) => {
             let op = cmp_op(*op)?;
             let (column, other, op) = match (field_of(a, param), field_of(b, param)) {
@@ -3690,6 +3844,9 @@ fn predicate(
         Expr::Call(callee, call_args) => {
             if clock_tests && let Some(p) = clock_test(interp, callee, call_args, param, env, columns) {
                 return Some(p);
+            }
+            if interp.any_case && call_args.len() == 3 {
+                return any_case(interp, callee, call_args, param, env, columns);
             }
             let [list, field] = call_args.as_slice() else {
                 return None;
@@ -3742,6 +3899,75 @@ fn predicate(
         }
         _ => None,
     }
+}
+
+/// Whether `e` is the library's `Comparer.OrdinalIgnoreCase`.
+fn ignores_case(interp: &mut Interp, e: &Expr, param: &str, env: &Env) -> bool {
+    if mentions(e, param) {
+        return false;
+    }
+    let Ok(Value::Function(f)) = interp.eval(e, env) else {
+        return false;
+    };
+    matches!(
+        &*f,
+        Func::Native(Native::Comparer {
+            ignore_case: true,
+            culture: None
+        })
+    )
+}
+
+/// `List.Contains({texts}, Text.TrimEnd([column], " "), Comparer.OrdinalIgnoreCase)`, the library
+/// functions themselves, of a text column the source compares exactly: [`Pred::AnyCase`], which keeps
+/// every text beyond ASCII, those of the list among them.
+fn any_case(
+    interp: &mut Interp,
+    callee: &Expr,
+    args: &[Expr],
+    param: &str,
+    env: &Env,
+    columns: &[RemoteColumn],
+) -> Option<Pred> {
+    let [list, Expr::Call(trim, of), comparer] = args else {
+        return None;
+    };
+    let [field, Expr::Const(Value::Text(chars))] = of.as_slice() else {
+        return None;
+    };
+    if &**chars != " "
+        || builtin(interp, callee, param, env) != Some("List.Contains")
+        || builtin(interp, trim, param, env) != Some("Text.TrimEnd")
+        || mentions(list, param)
+        || !ignores_case(interp, comparer, param, env)
+    {
+        return None;
+    }
+    let column = field_of(field, param)?;
+    let col = columns.iter().find(|c| c.name == column)?;
+    if col.ty != RemoteType::Text || !groupable(col, true) {
+        return None;
+    }
+    let Ok(Value::List(items)) = interp.eval(list, env) else {
+        return None;
+    };
+    if items.len() > MAX_IN_VALUES {
+        return None;
+    }
+    let mut values = Vec::with_capacity(items.len());
+    for v in items.iter() {
+        let Value::Text(t) = v.clone().check().ok()? else {
+            return None;
+        };
+        if t.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            values.push(t.trim_end_matches(' ').to_string());
+        }
+    }
+    Some(Pred::AnyCase {
+        column: column.to_string(),
+        values,
+        collation: col.binary_collation.filter(|_| !col.comparable),
+    })
 }
 
 /// `Date.IsInPreviousNDays([column], n)` and the library's other clock tests

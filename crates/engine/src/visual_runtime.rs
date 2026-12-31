@@ -1,4 +1,4 @@
-//! BIcraft's visual runtime (ROADMAP M12.2, docs/community-visuals.md "Runtime"): one TypeScript
+//! BIcraft's visual runtime (ROADMAP M12.2, docs/dev/community-visuals.md "Runtime"): one TypeScript
 //! library, written by us from Microsoft Learn's custom visual pages and the MIT
 //! `powerbi-visuals-api` 5.3.0 types, that BIcraft's own custom visuals import with relative
 //! imports (`./runtime/…`) and `bicraft_tsbuild` bundles into each of them: tooltips through
@@ -26,11 +26,14 @@ pub(crate) const FILES: &[(&str, &str)] = &[
     ("fills.ts", include_str!("visual_runtime/fills.ts")),
     ("format.ts", include_str!("visual_runtime/format.ts")),
     ("formatting.ts", include_str!("visual_runtime/formatting.ts")),
+    ("frame.ts", include_str!("visual_runtime/frame.ts")),
+    ("identity.ts", include_str!("visual_runtime/identity.ts")),
     ("index.ts", include_str!("visual_runtime/index.ts")),
     ("interactions.ts", include_str!("visual_runtime/interactions.ts")),
     ("keys.ts", include_str!("visual_runtime/keys.ts")),
     ("landing.ts", include_str!("visual_runtime/landing.ts")),
     ("legend.ts", include_str!("visual_runtime/legend.ts")),
+    ("marks.ts", include_str!("visual_runtime/marks.ts")),
     ("paint.ts", include_str!("visual_runtime/paint.ts")),
     ("readable.ts", include_str!("visual_runtime/readable.ts")),
     ("selection.ts", include_str!("visual_runtime/selection.ts")),
@@ -41,6 +44,7 @@ pub(crate) const FILES: &[(&str, &str)] = &[
     ("textsettings.ts", include_str!("visual_runtime/textsettings.ts")),
     ("tooltips.ts", include_str!("visual_runtime/tooltips.ts")),
     ("unchanged.ts", include_str!("visual_runtime/unchanged.ts")),
+    ("zones.ts", include_str!("visual_runtime/zones.ts")),
 ];
 
 /// The scroll of the items without room, a module only the visuals that have it take.
@@ -56,10 +60,14 @@ pub(crate) const CSS: &str = include_str!("visual_runtime/runtime.css");
 
 /// Adds the runtime's modules to a visual's sources, under [`FOLDER`], with the catalogue of the
 /// phrases they and the visual's own modules (already in `sources`) write.
-pub(crate) fn add_sources(sources: &mut BTreeMap<String, String>) {
+pub(crate) fn add_sources(sources: &mut BTreeMap<String, String>, kind: &str) {
     for (name, text) in FILES {
         sources.insert(format!("{FOLDER}/{name}"), (*text).to_string());
     }
+    sources.insert(
+        format!("{FOLDER}/identity_keys.ts"),
+        crate::identity::keys_ts(kind),
+    );
     let catalog = catalog_ts(sources);
     sources.insert(format!("{FOLDER}/catalog.ts"), catalog);
 }
@@ -597,7 +605,7 @@ pub(crate) fn localize(caps: &mut Value) -> Result<BTreeMap<String, Value>, Stri
 /// module's exports (BIcraft's tests run it under Node).
 pub fn helpers_script() -> Result<String, String> {
     let mut files = BTreeMap::new();
-    add_sources(&mut files);
+    add_sources(&mut files, "");
     bicraft_tsbuild::bundle(&files, &format!("{FOLDER}/index.ts")).map(|o| o.js)
 }
 
@@ -664,10 +672,14 @@ mod tests {
     #[test]
     fn the_runtime_compiles() {
         let mut files = BTreeMap::new();
-        add_sources(&mut files);
+        add_sources(&mut files, "");
         let index = bicraft_tsbuild::bundle(&files, "src/runtime/index.ts").unwrap();
         assert!(index.js.contains("formatValue"), "{}", index.js.len());
-        for name in FILES.iter().map(|(name, _)| *name).chain(["catalog.ts"]) {
+        for name in FILES
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["catalog.ts", "identity_keys.ts"])
+        {
             let m = format!("{FOLDER}/{name}");
             assert!(index.modules.contains(&m), "{m}: {:?}", index.modules);
         }

@@ -168,6 +168,9 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
         view.countIn((out && out.cuts) || [], LEFT, SEEN, lang);
         const bw = Math.min(cw * 0.7, 32);
         pushCard(prims, lk, w, h);
+        if (out) {
+            out.chart = [left, top, right - left, bottom - top];
+        }
         plotBack(prims, ln, left, right, top, bottom);
         if (ax.gridlines) {
             yGrid(prims, ln, dom, left, right, top, bottom);
@@ -273,6 +276,9 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     view.countIn((out && out.cuts) || [], LEFT, SEEN, lang);
     const bh = Math.min(rh * 0.7, 32);
     pushCard(prims, lk, w, h);
+    if (out) {
+        out.chart = [left, top, right - left, bottom - top];
+    }
     plotBack(prims, ln, left, right, top, bottom);
     if (ax.gridlines) {
         xGrid(prims, ln, dom, left, right, top, bottom);

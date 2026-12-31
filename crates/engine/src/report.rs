@@ -1498,7 +1498,7 @@ pub(crate) fn store_queries(r: &mut Report) {
     use bicraft_report::query;
     for v in r.pages.iter_mut().flat_map(|p| &mut p.visuals) {
         let raw = v.visual_extra.get("query");
-        if raw.is_none() || query::derive(raw) == v.fields || !query::duplicate_refs(raw).is_empty() {
+        if raw.is_none() || query::yields(raw, &v.fields) || !query::duplicate_refs(raw).is_empty() {
             continue;
         }
         match query::effective(v) {

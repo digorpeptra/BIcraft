@@ -5,7 +5,7 @@
 //! The thumbprint is the SHA-256 of the leaf certificate's DER bytes, base64url without padding
 //! (RFC 8705 §3.1). The server learns the client's certificate from the TLS-terminating proxy, in
 //! a header it accepts only from trusted proxy addresses, or from its own TLS when it verifies
-//! client certificates itself ([`ClientCert`]; docs/auth.md, "Certificate-bound tokens").
+//! client certificates itself ([`ClientCert`]; docs/server/auth.md, "Certificate-bound tokens").
 
 use serde_json::{Map, Value};
 

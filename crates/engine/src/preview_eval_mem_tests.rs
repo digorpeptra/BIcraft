@@ -1,4 +1,4 @@
-//! One query's formula-engine memory under a cap (`docs/beyond-ram.md`, lot 4): answers under a
+//! One query's formula-engine memory under a cap (`docs/dev/beyond-ram.md`, lot 4): answers under a
 //! cap are the answers without one (a `TOPN` over a large grouping and an `ORDER BY` cut by
 //! `max_rows` selected block by block), and a query over its cap is refused with an error naming
 //! the part and the cap, after which the session answers as before.
@@ -194,7 +194,7 @@ fn topn_over_a_grouping_under_small_caps_gives_the_same_rows() {
     );
 }
 
-/// Groupings by ranges (`docs/beyond-ram.md`): a `TOPN` or an `ORDER BY` cut by `max_rows` over a
+/// Groupings by ranges (`docs/dev/beyond-ram.md`): a `TOPN` or an `ORDER BY` cut by `max_rows` over a
 /// grouping whose scans' states do not fit is answered a range of groups at a time with the rows
 /// of the whole path: forced ranges of 1 to more than every group (blank customers, filters
 /// leaving ranges empty, every kind of state: sums, counts, blanks, distinct bitmaps, ranks,

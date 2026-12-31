@@ -1,0 +1,14 @@
+{
+  "bicraft_identity": 1,
+  "name": "Poster",
+  "settings": {
+    "fills": {"kind": "plain", "color1": "#141414", "color2": "#FFF3D6", "color3": "#5A0F08", "color4": "#FFC83D"},
+    "edges": {"width": 0},
+    "bars": {"slant": 18},
+    "title": {"show": true, "family": "'Arial Black', 'Segoe UI Black', 'Franklin Gothic Heavy', Impact, sans-serif", "weight": 900, "size": 44, "spacing": -1.5, "color": "#111111"},
+    "values": {"family": "'Arial Black', 'Segoe UI Black', 'Franklin Gothic Heavy', Impact, sans-serif", "weight": 900, "size": 22, "color": "#111111", "place": "inside"},
+    "names": {"family": "'Segoe UI Semibold', 'Segoe UI', Arial, sans-serif", "weight": 700, "size": 14, "color": "#111111"},
+    "ground": {"color": "#F2553D", "margin": 14, "page": "#F2553D", "grid": "none", "axisWidth": 0},
+    "accent": {"on": "largest", "color": "#FFFFFF"}
+  }
+}

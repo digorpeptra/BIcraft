@@ -1,5 +1,5 @@
 //! Rights that end while a browser is open, and what one identity may take of what a server shares
-//! between all of them (docs/auth.md, "The viewer in a browser").
+//! between all of them (docs/server/auth.md, "The viewer in a browser").
 
 use super::*;
 

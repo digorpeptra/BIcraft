@@ -2,7 +2,7 @@
 //! and the MCP calls of the README, `docs/` and `skills/` are run on synthetic files in a temporary
 //! folder, and the commands, options and parameters named in the text, in `bicraft-cli help` and in
 //! each command's own documentation are checked against what the program accepts, and the buttons
-//! named in the user guide against the interface (docs/ci.md, "The documented commands").
+//! named in the user guide against the interface (docs/dev/ci.md, "The documented commands").
 //!
 //! Role: validate command (cli, mcp)
 
@@ -96,7 +96,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             }
         }
         // the generated table names every command and explains none
-        if doc != "docs/commands-ui.md" {
+        if doc != "docs/agents/commands-ui.md" {
             all += &text;
         }
     }

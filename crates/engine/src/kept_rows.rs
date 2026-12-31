@@ -369,16 +369,23 @@ pub(crate) fn entry_of<'e>(entries: &'e Map<String, Value>, t: &Table) -> Option
 }
 
 /// The data columns of `t` by their names in the model and in the rows `e` tells of, when its query and its
-/// columns still give them; whether they were read by the ranges of its refresh policy.
+/// columns still give them; whether they were read by the ranges of its refresh policy. `name`: that of the
+/// table when its rows were read, which their print has in it.
 pub(crate) fn columns_of(
     e: &Value,
+    name: &str,
     model: &SemanticModel,
     t: &Table,
 ) -> Option<(Vec<(String, String)>, bool)> {
     let query = e.get("query")?.as_str()?;
-    let ranges = [false, true]
-        .into_iter()
-        .find(|r| query == query_print(model, t, *r))?;
+    let print = |ranges| match name == t.name {
+        true => query_print(model, t, ranges),
+        false => {
+            let name = name.to_string();
+            query_print(model, &Table { name, ..t.clone() }, ranges)
+        }
+    };
+    let ranges = [false, true].into_iter().find(|r| query == print(*r))?;
     let held: Vec<[&str; 3]> = e
         .get("columns")?
         .as_array()?
@@ -400,7 +407,7 @@ pub(crate) fn columns_of(
 fn rows_of(own: &OwnData, entries: &Map<String, Value>, model: &SemanticModel, t: &Table) -> Option<Rows> {
     let snap = &own.snapshot;
     let (stored, columns, entry) = match entry_of(entries, t) {
-        Some((name, e)) => (snap.table(name)?, columns_of(e, model, t)?.0, Some(e)),
+        Some((name, e)) => (snap.table(name)?, columns_of(e, name, model, t)?.0, Some(e)),
         // a file of before the note
         None => {
             let same = |c: &Column| (c.name.clone(), c.name.clone());

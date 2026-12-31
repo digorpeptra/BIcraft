@@ -1,4 +1,4 @@
-//! What a plan by blocks will refuse, told before any data is read (`docs/batch-evaluation.md`): its operators are
+//! What a plan by blocks will refuse, told before any data is read (`docs/dev/batch-evaluation.md`): its operators are
 //! followed with the columns that filter each of them. Where the filters cannot be told so, the operator refuses
 //! when it runs.
 //!
@@ -31,6 +31,9 @@ impl Run<'_, '_, '_> {
     fn early_x(&mut self, x: &X, c: &Filtered, depth: usize) -> Out<()> {
         if depth > DEPTH {
             return Ok(());
+        }
+        if let Some(l) = &mut self.finer {
+            l.fixed.insert(std::ptr::from_ref(x).addr());
         }
         let d = depth.saturating_add(1);
         match x {

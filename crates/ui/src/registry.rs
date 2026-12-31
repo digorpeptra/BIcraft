@@ -10,7 +10,7 @@
 //! same.
 //!
 //! Whether a button is enabled comes from the session: every snapshot carries the reasons the
-//! editor's disabled commands give (`commands.disabled`, `docs/view-snapshot.md`), computed by
+//! editor's disabled commands give (`commands.disabled`, `docs/dev/view-snapshot.md`), computed by
 //! `Session::command_enabled` where the session runs (the desktop's engine, the server), and the
 //! UI adds the read-only role on top ([`enabled`]).
 
@@ -317,7 +317,7 @@ impl Cmd {
 }
 
 /// The registry's chords a browser never hands to a page (Ctrl+N opens a browser window), with
-/// the chord the app takes instead there (docs/webui.md, "Keyboard in the browser"). F5 is not
+/// the chord the app takes instead there (docs/dev/webui.md, "Keyboard in the browser"). F5 is not
 /// here: the browser shell stops the browser's reload, so F5 stays F5.
 pub const BROWSER_CHORDS: &[(&str, &str)] = &[("Ctrl+N", "Alt+N")];
 
@@ -503,8 +503,12 @@ pub fn group_fr(group: &str) -> Option<&'static str> {
         "Tests" => "Tests",
         "Language" => "Langue",
         "Preview" => "Aperçu",
+        "Macros" => "Macros",
+        "Macros window" => "Fenêtre Macros",
         "Page view" => "Affichage de la page",
         "Themes" => "Thèmes",
+        "Identity" => "Identité",
+        "Zones" => "Zones",
         "Mobile layout" => "Disposition mobile",
         "Type" => "Type",
         "Arrange" => "Organiser",
@@ -580,6 +584,15 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "source.sign_out" => "Se déconnecter d'une source de données",
         "source.proxy" => "Proxy du réseau",
         "view.kept" => "Gardé sur cet ordinateur",
+        "macro.record" => "Enregistrer une macro",
+        "macro.stop" => "Arrêter l'enregistrement",
+        "macro.list" => "Macros",
+        "macro.get" => "Afficher une macro",
+        "macro.check" => "Aperçu d'une macro",
+        "macro.run" => "Exécuter une macro",
+        "macro.save" => "Ajouter un fichier de macro",
+        "macro.edit" => "Modifier une macro",
+        "macro.remove" => "Supprimer une macro",
         "table.enter_data" => "Entrer des données",
         "table.entered_data" => "Modifier les données",
         "table.import" => "Importer une table",
@@ -724,6 +737,14 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "view.set_as_of" => "Date de référence",
         "view.set_direct_query" => "Sources DirectQuery",
         "theme.get" => "Thème actuel",
+        "identity.list" => "Identités visuelles",
+        "identity.apply" => "Identité visuelle",
+        "zones.same" => "Mêmes zones que",
+        "zones.align" => "Même zone de graphique",
+        "identity.save" => "Enregistrer l'identité",
+        "identity.delete" => "Supprimer une identité",
+        "identity.import" => "Importer une identité",
+        "identity.export" => "Exporter une identité",
         "theme.import" => "Rechercher des thèmes",
         "theme.export" => "Enregistrer le thème actuel",
         "theme.remove" => "Réinitialiser le thème",
@@ -754,6 +775,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "visual.tooltip_page" => "Page d'info-bulle",
         "visual.series" => "Format des séries",
         "visual.conditional" => "Mise en forme conditionnelle",
+        "visual.heat_grid" => "Transformer en grille de chaleur",
         "visual.filter" => "Filtrer",
         "visual.clear_filters" => "Effacer les filtres",
         "page.filter" => "Filtre de page",
@@ -782,6 +804,8 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "icon.set" => "Changer l'icône",
         "icon.search" => "Rechercher des icônes",
         "visual.set_action" => "Action",
+        "visual.set_events" => "Événements d'une table",
+        "visual.add_event" => "Ajouter un événement",
         "page.format" => "Format de la page",
         "page.format_filter_pane" => "Mettre en forme le volet Filtres",
         "visual.bind_hierarchy" => "Ajouter une hiérarchie",
@@ -911,6 +935,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "recovery.discard" => "Abandonner les modifications récupérables",
         "visual.copy" => "Copier",
         "visual.paste" => "Coller",
+        "visual.replace_fields" => "Remplacer les champs",
         "visual.copy_format" => "Copier la mise en forme",
         "visual.cut" => "Couper",
         "visual.duplicate" => "Dupliquer",

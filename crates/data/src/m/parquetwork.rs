@@ -36,8 +36,9 @@ const EACH_COLUMNS: usize = 4;
 const NEAR_BYTES: u64 = 2 << 20;
 /// The rows of a range when there are enough for the threads.
 const NEAR_ROWS: usize = 1 << 17;
-/// The bytes of the row groups held at once, beside the two that always may be.
-const HELD: u64 = 64 << 20;
+/// The bytes of the row groups held at once, beside the two that always may be (few in tests, so that the threads wait
+/// for the rows to be taken).
+const HELD: u64 = if cfg!(test) { 1 << 14 } else { 64 << 20 };
 
 /// Why a file is not loaded here.
 #[derive(Debug)]
@@ -148,6 +149,8 @@ pub(super) fn each<B: Send>(work: &Work<'_, B>, mut take: impl FnMut(Rows<B>) ->
     };
     let shared = &shared;
     std::thread::scope(|scope| {
+        // on every way out, `take` panicking too: the scope waits for the threads
+        let _ends = Ends(shared);
         let mut done = Ok(());
         for _ in 0..work.threads.max(1) {
             let thread = std::thread::Builder::new().name("bicraft-parquet".into());
@@ -170,13 +173,21 @@ pub(super) fn each<B: Send>(work: &Work<'_, B>, mut take: impl FnMut(Rows<B>) ->
         if done.is_ok() {
             done = shared.hand_over(&mut take);
         }
-        let mut state = shared.lock();
+        done
+    })
+}
+
+/// Tells the threads that there is no work any more once dropped.
+struct Ends<'s, 'a, B: Send>(&'s Shared<'a, B>);
+
+impl<B: Send> Drop for Ends<'_, '_, B> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
         state.over = true;
         state.tasks.clear();
         drop(state);
-        shared.tasks.notify_all();
-        done
-    })
+        self.0.tasks.notify_all();
+    }
 }
 
 impl<B> Group<B> {
