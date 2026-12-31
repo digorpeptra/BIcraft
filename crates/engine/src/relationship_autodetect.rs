@@ -1,5 +1,5 @@
-//! `relationship.autodetect`: Manage relationships › Autodetect (docs/formats/relationships.md,
-//! "Autodetect"). Microsoft Learn ("Create and manage relationships in Power BI Desktop",
+//! `relationship.autodetect`: Manage relationships › Autodetect (docs/formats/model-objects.md,
+//! "Autodetect relationships"). Microsoft Learn ("Create and manage relationships in Power BI Desktop",
 //! Autodetect) describes the rules: Desktop looks at the column names of the tables, sets
 //! cardinality, cross filter direction and activity from the data, and creates nothing it cannot
 //! match with confidence. BIcraft's candidates, in model order:

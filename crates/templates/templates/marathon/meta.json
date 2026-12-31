@@ -1,0 +1,28 @@
+{
+  "id": "marathon",
+  "category": "showcase",
+  "as_of": "2026-11-29",
+  "dates": "weeks",
+  "name": {
+    "en": "Marathon",
+    "fr": "Marathon"
+  },
+  "description": {
+    "en": "Forty thousand runners in one morning: the finish minute by minute, the wall and the districts.",
+    "fr": "Quarante mille coureurs en une matinée : l’arrivée minute par minute, le mur et les quartiers."
+  },
+  "pages": {
+    "en": [
+      "The finish",
+      "The road",
+      "The city"
+    ],
+    "fr": [
+      "L’arrivée",
+      "La route",
+      "La ville"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}

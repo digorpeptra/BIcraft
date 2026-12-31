@@ -188,6 +188,11 @@ const LIMITS: &[(&str, &str, bool, &str, &str)] = &[
 ];
 
 impl Limit {
+    /// Every limit.
+    pub fn all() -> impl Iterator<Item = Limit> {
+        LIMITS.iter().filter_map(|l| Limit::of(l.1))
+    }
+
     /// The limit of a code; `None` for a code that is not one.
     pub fn of(code: &str) -> Option<Limit> {
         LIMITS

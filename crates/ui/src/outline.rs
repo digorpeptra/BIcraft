@@ -2,7 +2,7 @@
 //! accessibility tree: the browser's, where eframe drops the one egui builds. The browser shell
 //! (`apps/bicraft-web`) keeps a visually hidden HTML copy of this outline beside the canvas:
 //! the page's name, its visuals in keyboard order with their names, alt texts, texts and values,
-//! and the window's message in a live region (docs/webui.md, "Screen readers"). It says what the
+//! and the window's message in a live region (docs/dev/interface.md, "Screen readers in the browser"). It says what the
 //! page draws and no more, and what a reader can do there in words too ([`Operable`]: the page
 //! tabs, the items of a slicer, a visual's data points and levels; [`Entry`]: a range, a date or a
 //! text to type), which the shell gives back to [`operate`]: nothing once the reader's access has
@@ -135,6 +135,8 @@ impl Entry {
                 (p.range, p.duration, p.period) = (at(0), at(1), at(2));
                 p.relative_action()
             }
+            // checked against the parameter's ends and steps where it is applied ([`operate`])
+            "slider" => p.action(SET_VALUE, json!({"text": at(0)})),
             _ => p.action("slicer_text", json!({"text": at(0)})),
         }
     }
@@ -150,6 +152,8 @@ pub struct Places {
 
 /// The action of a control that reads on, which [`operate`] keeps for itself.
 const READ_ON: &str = "words_read_on";
+/// The action that gives a parameter's slider the value typed, kept for itself too.
+const SET_VALUE: &str = "words_set_value";
 
 /// What an outline is made from: made again only when one of these changes.
 #[derive(Clone)]
@@ -161,11 +165,13 @@ struct Source {
     reading: bool,
     message: Option<String>,
     /// The drawing its data points and slicers are read from: its snapshot, its page and the
-    /// windows of rows in it.
-    drawn: Option<(u64, usize, u64)>,
+    /// windows of rows in it, and where its visuals are scrolled to.
+    drawn: Option<(u64, usize, u64, u64)>,
     /// The visuals whose rows past the snapshot's were refused.
     refused: usize,
     places: Places,
+    /// The home of a phone.
+    home: Option<(Vec<crate::phone_home::Report>, String, Vec<crate::prefs::Recent>)>,
 }
 
 impl Source {
@@ -177,9 +183,10 @@ impl Source {
             ended: app.ended,
             reading: app.chrome.reading(),
             message: message(app),
-            drawn: app.shown.as_ref().map(|(k, _)| (k.seq, k.page, k.rows)),
+            drawn: app.shown.as_ref().map(|(k, _)| (k.seq, k.page, k.rows, k.scroll)),
             refused: app.rows.refusals(),
             places: app.words.clone(),
+            home: crate::phone_home::state(app),
         }
     }
 
@@ -197,13 +204,17 @@ impl Source {
             && self.drawn == o.drawn
             && self.refused == o.refused
             && self.places == o.places
+            && self.home == o.home
     }
 }
 
-/// The window's message: what went wrong, else what became of a frame's last export.
+/// The window's message: what the loop of the pages says ([`crate::play`]), else what went wrong, else what became of
+/// a frame's last export.
 fn message(app: &App) -> Option<String> {
     let said = || crate::reading::frame_said(app).map(str::to_string);
-    app.error.clone().or_else(said)
+    crate::play::message(app)
+        .or_else(|| app.error.clone())
+        .or_else(said)
 }
 
 /// Follows the window: gives its outline each time it changes.
@@ -247,6 +258,9 @@ pub fn outline(app: &App, fonts: &FontBook) -> Outline {
         return out;
     }
     out.message = message(app).unwrap_or_default();
+    if crate::phone_home::outline(app, &mut out) {
+        return out;
+    }
     let Some(loaded) = &app.loaded else {
         return out;
     };
@@ -272,6 +286,7 @@ pub fn outline(app: &App, fonts: &FontBook) -> Outline {
         if out.pages.len() < 2 {
             out.pages.clear();
         }
+        out.pages.extend(crate::phone_home::way(app));
     }
     let windows: HashMap<String, Window> = app
         .words
@@ -287,7 +302,7 @@ pub fn outline(app: &App, fonts: &FontBook) -> Outline {
         })
         .collect();
     let mut tables = text_tables(&loaded.snap, page, fonts, None, MAX_ROWS, &windows);
-    let (_, stops) = crate::visual_focus::order(app).unwrap_or_default();
+    let (_, stops) = crate::visual_focus::order_drawn(app).unwrap_or_default();
     for s in stops.into_iter().take(MAX_VISUALS) {
         let v = visual(&loaded.snap, page, &s.name);
         let mut values = tables.remove(&s.name);
@@ -338,7 +353,11 @@ pub fn outline(app: &App, fonts: &FontBook) -> Outline {
             }
         }
         if acts && drawn(app, page) {
-            let all = crate::point_keys::targets(app, &s.name);
+            let mut all = crate::point_keys::targets(app, &s.name).to_vec();
+            // a row of a table is one data point, whichever of its cells is used
+            if v.and_then(|v| v.get("type")).and_then(Value::as_str) == Some("tableEx") {
+                one_a_row(&mut all);
+            }
             let selected = v
                 .and_then(|v| v.pointer("/interaction/selected/points")?.as_array())
                 .map(Vec::as_slice)
@@ -357,11 +376,28 @@ pub fn outline(app: &App, fonts: &FontBook) -> Outline {
                 ));
             }
             d.points_more = read_on(l, "points", &s.name, from, all.len());
+            // what the drawing has scrolled out of view (a list read by rows has its own way, `more`)
+            if !v.is_some_and(by_rows) {
+                let ways = crate::visual_scroll::ways(app, &s.name).into_iter();
+                d.points_more
+                    .extend(ways.map(|(key, label, further, to)| Operable {
+                        key: format!("scroll/{key}/{further}"),
+                        label,
+                        on: false,
+                        action: json!({"action": READ_ON, "what": "scroll", "visual": key, "from": to}),
+                    }));
+            }
             d.entry = entry(app, l, &s.name);
         }
         if acts {
+            let rows = if drawn(app, page) {
+                crate::drill::rows_worded(app, &s.name)
+            } else {
+                Vec::new()
+            };
             d.levels = crate::drill::worded(app, &s.name)
                 .into_iter()
+                .chain(rows.into_iter().take(MAX_ROWS))
                 .map(|(name, label, action)| Operable {
                     key: format!("level/{}/{name}", s.name),
                     label,
@@ -478,6 +514,19 @@ fn read_on(l: Lang, what: &str, name: &str, from: usize, n: usize) -> Vec<Operab
     out
 }
 
+/// Keeps one target for each data point of `all`, without the value of the cell it was on.
+fn one_a_row(all: &mut Vec<crate::point_keys::Target>) {
+    let mut seen = std::collections::HashSet::new();
+    all.retain_mut(|t| {
+        if t.action.get("measure").is_some()
+            && let Some(a) = std::sync::Arc::make_mut(&mut t.action).as_object_mut()
+        {
+            a.remove("measure");
+        }
+        seen.insert(t.action.to_string())
+    });
+}
+
 /// Data point `t` of visual `name`, its `i`-th; `selected`: the points selected there.
 fn point(l: Lang, name: &str, i: usize, t: &crate::point_keys::Target, selected: &[Value]) -> Operable {
     let (label, action) = crate::point_keys::worded(t);
@@ -496,7 +545,12 @@ fn point(l: Lang, name: &str, i: usize, t: &crate::point_keys::Target, selected:
         .any(|p| !p.is_empty() && p.len() == here.len() && p.iter().all(|x| here.iter().any(|y| same(x, y))));
     let what = |k: &str| action.get(k).map(Value::to_string).unwrap_or_default();
     Operable {
-        key: format!("point/{name}/{}/{}", what("point"), what("measure")),
+        key: if action.get("point").is_some() {
+            format!("point/{name}/{}/{}", what("point"), what("measure"))
+        } else {
+            // a mark of events
+            format!("event/{name}/{label}")
+        },
         label: if label.is_empty() {
             crate::tr!(
                 l,
@@ -522,7 +576,9 @@ fn entry(app: &App, l: Lang, name: &str) -> Option<Entry> {
         return None;
     };
     let spec = img.hits.iter().find_map(|h| match &h.action {
-        HitAction::Popup(s) if h.visual == name && matches!(kind_of(s), "range" | "relative" | "text") => {
+        HitAction::Popup(s)
+            if h.visual == name && matches!(kind_of(s), "range" | "relative" | "text" | "slider") =>
+        {
             Some(s.clone())
         }
         _ => None,
@@ -543,12 +599,17 @@ fn entry(app: &App, l: Lang, name: &str) -> Option<Entry> {
                 field("to", l.t("To", "À##end of a range"), kind, &p.to),
             ]
         }
+        "slider" => {
+            let now = p.spec.get("value").filter(|v| !v.is_null());
+            vec![field(
+                "value",
+                l.t("Value", "Valeur"),
+                FieldKind::Number,
+                &now.map(Value::to_string).unwrap_or_default(),
+            )]
+        }
         "relative" => {
-            let ranges = vec![
-                ("last", l.t("Last", "Dernier")),
-                ("next", l.t("Next", "Suivant")),
-                ("this", l.t("This", "Ce")),
-            ];
+            let ranges = crate::app::RANGES.iter().map(|r| (*r, range(l, r))).collect();
             let periods = crate::app::PERIODS.iter().map(|p| (*p, period(l, p))).collect();
             vec![
                 field(
@@ -597,7 +658,9 @@ fn entry(app: &App, l: Lang, name: &str) -> Option<Entry> {
 }
 
 /// A relative date's period in words.
-fn period(l: Lang, p: &'static str) -> &'static str {
+///
+/// Told by the relative date slicer's box (`app.rs`) and by the words of the report.
+pub(crate) fn period(l: Lang, p: &str) -> &str {
     match p {
         "days" => l.t("days", "jours"),
         "weeks" => l.t("weeks", "semaines"),
@@ -610,11 +673,21 @@ fn period(l: Lang, p: &'static str) -> &'static str {
     }
 }
 
+/// The words of a relative date's side of today.
+pub(crate) fn range(l: Lang, r: &str) -> &str {
+    match r {
+        "last" => l.t("Last", "Dernier"),
+        "next" => l.t("Next", "Suivant"),
+        "this" => l.t("This", "Ce"),
+        _ => r,
+    }
+}
+
 /// The reader used a control of the words ([`Operable::action`]): the same as a click on what it
 /// stands for. One that reads on moves the words only, and the visual's rows with them: those past
 /// the snapshot's are read as when it is scrolled there (`crate::visual_rows`).
 pub fn operate(app: &mut App, action: Value) {
-    if app.ended || !app.chrome.reading() {
+    if app.ended || !app.chrome.reading() || crate::phone_home::operate(app, &action) {
         return;
     }
     let text = |k: &str| {
@@ -624,6 +697,10 @@ pub fn operate(app: &mut App, action: Value) {
             .unwrap_or_default()
             .to_string()
     };
+    if text("action") == SET_VALUE {
+        crate::value_slider::set(app, &text("visual"), &text("text"));
+        return;
+    }
     if text("action") != READ_ON {
         app.interact(action);
         return;
@@ -631,6 +708,11 @@ pub fn operate(app: &mut App, action: Value) {
     let from = action.get("from").and_then(Value::as_u64).unwrap_or(0);
     let from = usize::try_from(from).unwrap_or(0);
     let visual = text("visual");
+    if text("what") == "scroll" {
+        app.words.points.remove(&visual);
+        app.scroll.insert(visual, from);
+        return;
+    }
     if text("what") == "points" {
         app.words.points.insert(visual, from);
         return;

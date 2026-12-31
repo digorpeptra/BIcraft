@@ -15,11 +15,12 @@ use crate::options_dialog::Page;
 use crate::shell::Caps;
 use crate::tempdir::TempDir;
 
-const KINDS: [(&str, &str); 4] = [
+const KINDS: [(&str, &str); 5] = [
     ("Rows of loaded tables", "tables/#64.rows"),
     ("Sums and counts", "aggregations/#32.aggs"),
     ("What reports last showed", "last-state/#64.last"),
     ("Files already checked", "checked-files/#64.checked"),
+    ("What refreshes read", "refreshes/#64.reads"),
 ];
 
 fn file(home: &Path, pattern: &str) -> PathBuf {
@@ -57,7 +58,7 @@ fn show(h: &mut Harness<'_, App>) {
     steps(h, 6);
 }
 
-fn there(dir: &TempDir) -> [bool; 4] {
+fn there(dir: &TempDir) -> [bool; 5] {
     KINDS.map(|(_, p)| file(&dir.join("kept"), p).exists())
 }
 
@@ -72,19 +73,19 @@ fn sent(h: &Harness<'_, App>) -> Vec<Value> {
 fn each_kind_is_listed_with_its_size_and_removed_by_its_button() {
     let dir = TempDir::new("ui-kept");
     let mut h = open(&dir, "en-US");
-    assert_eq!(h.get_all_by_label("2.0 MB, 1 file").count(), 4);
-    h.get_by_label("8.0 MB, 4 files");
+    assert_eq!(h.get_all_by_label("2.0 MB, 1 file").count(), 5);
+    h.get_by_label("10.0 MB, 5 files");
     for (i, (label, _)) in KINDS.iter().enumerate() {
         h.get_by_label(&format!("Remove: {label}")).click();
         steps(&mut h, 6);
-        let left: Vec<bool> = (0..4).map(|k| k > i).collect();
+        let left: Vec<bool> = (0..5).map(|k| k > i).collect();
         assert_eq!(there(&dir).to_vec(), left, "{label}");
         assert_eq!(
             h.query_all_by_label("2.0 MB, 1 file").count(),
-            3 - i + usize::from(i == 2)
+            4 - i + usize::from(i == 3)
         );
     }
-    assert_eq!(h.get_all_by_label("Nothing kept").count(), 5);
+    assert_eq!(h.get_all_by_label("Nothing kept").count(), 6);
 }
 
 #[test]
@@ -93,24 +94,27 @@ fn a_choice_waits_for_ok_then_turns_a_kind_off() {
     let mut h = open(&dir, "en-US");
     h.get_by_label("What reports last showed").click();
     steps(&mut h, 3);
-    assert_eq!(there(&dir), [true; 4]);
+    assert_eq!(there(&dir), [true; 5]);
     h.get_by_label("OK").click();
     steps(&mut h, 6);
     assert_eq!(sent(&h), [json!({"kind": "last_state", "keep": false})]);
-    assert_eq!(there(&dir), [true, true, false, true]);
+    assert_eq!(there(&dir), [true, true, false, true, true]);
     // said when the dialog opens again
     show(&mut h);
     let on = |h: &Harness<'_, App>, label: &str| {
         h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
     };
-    assert_eq!(KINDS.map(|(label, _)| on(&h, label)), [true, true, false, true]);
+    assert_eq!(
+        KINDS.map(|(label, _)| on(&h, label)),
+        [true, true, false, true, true]
+    );
 }
 
 #[test]
 fn the_keyboard_reaches_the_choices_and_the_limit_is_kept_in_french_too() {
     let dir = TempDir::new("ui-kept-keys");
     let mut h = open(&dir, "fr-FR");
-    h.get_by_label("8,0 Mo, 4 fichiers");
+    h.get_by_label("10,0 Mo, 5 fichiers");
     h.get_by_label("Lignes des tables chargées").focus();
     steps(&mut h, 2);
     // the box, its button, the next box, its button
@@ -121,7 +125,7 @@ fn the_keyboard_reaches_the_choices_and_the_limit_is_kept_in_french_too() {
     assert!(h.get_by_label("Supprimer : Sommes et comptages").is_focused());
     h.key_press(Key::Enter);
     steps(&mut h, 6);
-    assert_eq!(there(&dir), [true, false, true, true]);
+    assert_eq!(there(&dir), [true, false, true, true, true]);
     assert!(h.get_by_label("Supprimer : Sommes et comptages").is_focused());
     h.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
     steps(&mut h, 2);

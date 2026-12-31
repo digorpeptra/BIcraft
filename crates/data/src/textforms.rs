@@ -64,7 +64,12 @@ pub(crate) fn number(text: &str, c: &Culture) -> Option<Written> {
     let (t, before) = unsigned(t);
     let t = bicraft_locale::parse::strip_symbol(t, c.currency_symbol).unwrap_or(t);
     let (t, after) = unsigned(t);
-    if u8::from(bracketed) + u8::from(before) + u8::from(after) > 1 {
+    // `12-`, as accounting programs write it
+    let (t, last) = match t.strip_suffix(['-', '\u{2212}']) {
+        Some(r) => (r.trim_end_matches(blank), true),
+        None => (t, false),
+    };
+    if u8::from(bracketed) + u8::from(before) + u8::from(after) + u8::from(last) > 1 {
         return None;
     }
     let (t, percent) = match t.strip_suffix('%') {
@@ -85,7 +90,7 @@ pub(crate) fn number(text: &str, c: &Culture) -> Option<Written> {
         return None;
     }
     let mut plain = String::with_capacity(t.len() + 4);
-    if bracketed || before || after {
+    if bracketed || before || after || last {
         plain.push('-');
     }
     plain.push_str(&whole);
@@ -101,7 +106,7 @@ pub(crate) fn number(text: &str, c: &Culture) -> Option<Written> {
 
 /// A number or a date written with the digits of Arabic (`١٦٣٤٫٣٢`), Persian or Urdu, with the digits
 /// 0 to 9 and the culture's decimal separator; invisible direction marks, which spreadsheets write
-/// into such dates, are left out. Power Query reads neither (.NET's parsers take the digits 0 to 9
+/// into such dates, are left out. The digits and signs of full width (`１２．５`) too. Power Query reads neither (.NET's parsers take the digits 0 to 9
 /// only), so only a file read by BIcraft goes through this. A text column keeps its texts.
 fn western<'a>(text: &'a str, culture: &Culture) -> Cow<'a, str> {
     if text.is_ascii() {
@@ -111,13 +116,20 @@ fn western<'a>(text: &'a str, culture: &Culture) -> Cow<'a, str> {
         let n = u32::from(c).checked_sub(u32::from(zero)).filter(|n| *n < 10)?;
         char::from_digit(n, 10)
     };
-    let known = |c: char| digit(c, '\u{660}').or_else(|| digit(c, '\u{6f0}'));
+    let known = |c: char| {
+        let arabic = digit(c, '\u{660}').or_else(|| digit(c, '\u{6f0}'));
+        arabic.or_else(|| digit(c, '\u{ff10}'))
+    };
     let mark = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}');
     if !text.chars().any(|c| mark(c) || known(c).is_some()) {
         return Cow::Borrowed(text);
     }
     let one = |c: char| match c {
         '\u{66b}' => culture.decimal_separator,
+        // `％` `，` `－` `．` `／` `：`, beside digits of full width
+        '\u{ff05}' | '\u{ff0c}'..='\u{ff0f}' | '\u{ff1a}' => {
+            char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c)
+        }
         _ => known(c).unwrap_or(c),
     };
     // `٬` groups thousands and nothing else, so it can go
@@ -158,7 +170,21 @@ fn forms(text: &str, c: &Culture) -> Option<String> {
     if let Some(w) = number(t, c) {
         return Some(w.plain);
     }
-    value::with_century(t, c).filter(|_| short_year(t))
+    if let Some(longer) = value::with_century(t, c).filter(|_| short_year(t)) {
+        return Some(longer);
+    }
+    if let Some(date) = value::signed_date(t) {
+        return Some(date);
+    }
+    // `p. m.` after a time, whatever the culture
+    value::half_day(t, "am", "pm").filter(|told| t.contains(':') && told != t)
+}
+
+/// The time of day alone that `text` is (`10:30`, `1:45 PM`, `1:45 p. m.`), as a part of a day.
+pub(crate) fn clock(text: &str) -> Option<f64> {
+    let t = western(text.trim(), &Culture::INVARIANT);
+    let read = value::time_of_day(&t).or_else(|| value::time_of_day(&value::half_day(&t, "am", "pm")?));
+    read.map(|ms| ms as f64 / 86_400_000.0)
 }
 
 /// Records looked at for a delimiter.
@@ -277,6 +303,30 @@ pub(crate) fn cuts(text: &str, d: char) -> bool {
         || common(&widths(text, d)).is_some()
 }
 
+/// `text` whose lines end with a carriage return alone, as old programs of the Mac write them, with line feeds:
+/// what looks for the lines of a file knows these.
+pub(crate) fn with_line_feeds(text: String) -> String {
+    if !text.contains('\r') || text.contains("\r\n") {
+        return text;
+    }
+    let mut quoted = false;
+    let one = |c: char| {
+        quoted ^= c == '"';
+        if c == '\r' && !quoted { '\n' } else { c }
+    };
+    text.chars().map(one).collect()
+}
+
+/// Whether every comma of the first records of `text` is between two digits.
+pub(crate) fn commas_in_numbers(text: &str) -> bool {
+    let (mut some, mut all) = (false, true);
+    outside_quotes(text, |_, a, c, b| {
+        some |= c == ',';
+        all &= c != ',' || (a.is_ascii_digit() && b.is_ascii_digit());
+    });
+    some && all
+}
+
 /// How a delimited text file starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Start {
@@ -370,10 +420,14 @@ pub(crate) fn start(text: &str, d: char) -> Start {
         skip: told,
         columns: None,
     };
+    // (the line that names the delimiter would be taken for the first record, whose fields are counted)
+    let named = rest.first().filter(|_| told > 0).copied();
     let (Some(first), Some((width, _))) = (rest.first(), common(rest)) else {
+        out.columns = named;
         return out;
     };
     if *first >= width {
+        out.columns = named;
         return out;
     }
     // a line of a title has few fields; a header may lack some (`a;b` over `1;2;`)
@@ -526,8 +580,15 @@ pub enum DoubtKind {
     Skipped,
     /// Marks for a missing value (`NA`, `-`, `..`) among numbers or dates, which make the column text.
     Marks,
+    /// Every date has a year of the solar or lunar Hijri calendars (1250 to 1500), read as one of the Gregorian
+    /// calendar.
+    Calendar,
+    /// Lines with nothing in them, each a row of blanks.
+    Blank,
     /// Texts lined up with spaces, cut where every line has some.
     Cut,
+    /// A value further in such a file that a cut goes through.
+    Crossed,
 }
 
 impl DoubtKind {
@@ -542,7 +603,10 @@ impl DoubtKind {
             DoubtKind::Nested => "nested",
             DoubtKind::Skipped => "skipped",
             DoubtKind::Marks => "marks",
+            DoubtKind::Calendar => "calendar",
+            DoubtKind::Blank => "blank",
             DoubtKind::Cut => "cut",
+            DoubtKind::Crossed => "crossed",
         }
     }
 }
@@ -561,6 +625,8 @@ pub struct Doubt {
     /// The row of `text` (1-based) and how many texts are concerned.
     pub row: usize,
     pub count: usize,
+    /// The other columns of which the same is to be said: a file's culture is asked for once.
+    pub also: Vec<String>,
 }
 
 impl Doubt {
@@ -592,6 +658,25 @@ impl Doubt {
         }
     }
 
+    /// The remark on the `count` lines whose value is cut in two, the first of which is the line `row`, `line`.
+    pub(crate) fn crossed(line: &str, row: usize, count: usize) -> Self {
+        Self {
+            text: value::truncate(line),
+            row,
+            count,
+            ..Self::empty(DoubtKind::Crossed)
+        }
+    }
+
+    /// The remark on `count` rows of blanks, the first of which is `row`.
+    pub(crate) fn blank(row: usize, count: usize) -> Self {
+        Self {
+            row,
+            count,
+            ..Self::empty(DoubtKind::Blank)
+        }
+    }
+
     fn empty(kind: DoubtKind) -> Self {
         Self {
             column: String::new(),
@@ -601,11 +686,26 @@ impl Doubt {
             other: String::new(),
             row: 0,
             count: 0,
+            also: Vec::new(),
         }
+    }
+
+    /// The columns it is about, as a sentence names them.
+    pub fn columns(&self) -> String {
+        const NAMED: usize = 5;
+        let mut out = format!("`{}`", self.column);
+        for name in self.also.iter().take(NAMED) {
+            out.push_str(&format!(", `{name}`"));
+        }
+        if self.also.len() > NAMED {
+            out.push_str(&format!(" and {} more", self.also.len() - NAMED));
+        }
+        out
     }
 
     /// The remark in English.
     pub fn message(&self) -> String {
+        let columns = self.columns();
         let Doubt {
             column,
             text,
@@ -617,11 +717,11 @@ impl Doubt {
         } = self;
         match self.kind {
             DoubtKind::DayMonth => format!(
-                "`{column}`: `{text}` is read as {read}, and every date of the column also reads with the day and \
+                "{columns}: `{text}` is read as {read}, and every date there also reads with the day and \
                  the month swapped ({other}): give the file's culture if it writes them so"
             ),
             DoubtKind::Separator => format!(
-                "`{column}`: `{text}` is read as {read}; in a file of another culture it is {other}: give the file's \
+                "{columns}: `{text}` is read as {read}; in a file of another culture it is {other}: give the file's \
                  culture if it writes its numbers so"
             ),
             DoubtKind::Groups => format!(
@@ -650,6 +750,18 @@ impl Doubt {
             DoubtKind::Cut => format!(
                 "the lines are cut into {count} columns where all of them have spaces: check them, or give the \
                  file's delimiter"
+            ),
+            DoubtKind::Calendar => format!(
+                "{columns}: `{text}` is read as {read}, in the Gregorian calendar, as every date there would be: if the \
+                 years are those of a Hijri calendar, make the column text, or convert its dates where they come from"
+            ),
+            DoubtKind::Blank => format!(
+                "{count} lines of the file are empty, from row {row}, and each is a row of blanks, which a count of \
+                 rows takes in: remove blank rows in the query if they are not wanted"
+            ),
+            DoubtKind::Crossed => format!(
+                "the lines are cut where the first ones have spaces, and {count} have a value there, which is cut \
+                 in two, from line {row}: `{text}`; give the file's delimiter, or where its columns start"
             ),
             DoubtKind::Skipped => {
                 format!("the first lines ({count}), above the table, are left out: `{text}`")
@@ -715,6 +827,9 @@ pub struct Watch {
     characters: First,
     zeros: First,
     marks: First,
+    /// Dates whose year may be of another calendar, and whether one is of the Gregorian calendar.
+    old: First,
+    recent: bool,
     /// The marks as they are written, a few.
     marked: Vec<String>,
     /// A date only the culture's order reads; a number only its separators do.
@@ -739,6 +854,8 @@ impl Watch {
             characters: First::default(),
             zeros: First::default(),
             marks: First::default(),
+            old: First::default(),
+            recent: false,
             marked: Vec::new(),
             order_proved: false,
             separators_proved: false,
@@ -780,6 +897,7 @@ impl Watch {
             other: String::new(),
             row: f.row,
             count: f.count,
+            also: Vec::new(),
         })
     }
 
@@ -826,6 +944,14 @@ impl Watch {
     }
 
     fn date(&mut self, t: &str, v: &CellValue) {
+        if let CellValue::DateTime(x) = v {
+            let from = |year: i64| value::ole_date(year, 1, 1).map_or(f64::MIN, |d| d as f64);
+            if (from(1250)..from(1501)).contains(x) {
+                self.old.add(self.rows, t, shown(v), String::new());
+            } else {
+                self.recent = true;
+            }
+        }
         let order = match self.culture.date_order {
             DateOrder::Dmy => DateOrder::Mdy,
             DateOrder::Mdy => DateOrder::Dmy,
@@ -1022,9 +1148,20 @@ pub fn doubts(columns: Vec<Watch>, told: bool) -> Vec<Doubt> {
             (DoubtKind::Unread, w.unread.and(w.marks), true),
             (DoubtKind::Characters, w.characters, true),
             (DoubtKind::Zeros, w.zeros, true),
+            (DoubtKind::Calendar, w.old, !w.recent),
         ];
         for (kind, f, asked) in all {
-            if asked && f.count > 0 {
+            if !asked || f.count == 0 {
+                continue;
+            }
+            let of_the_file = matches!(
+                kind,
+                DoubtKind::Separator | DoubtKind::DayMonth | DoubtKind::Calendar
+            );
+            let same = |d: &&mut Doubt| of_the_file && d.kind == kind;
+            if let Some(d) = out.iter_mut().find(same) {
+                d.also.push(w.column.clone());
+            } else {
                 out.push(Doubt {
                     column: w.column.clone(),
                     kind,
@@ -1033,6 +1170,7 @@ pub fn doubts(columns: Vec<Watch>, told: bool) -> Vec<Doubt> {
                     other: f.other,
                     row: f.row,
                     count: f.count,
+                    also: Vec::new(),
                 });
             }
         }

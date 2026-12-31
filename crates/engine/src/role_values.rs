@@ -1,6 +1,6 @@
 //! The values a report names, as a caller under a server's model roles may be told them
-//! (`docs/auth.md`, "Model roles"). A report's author writes values of the model into the report:
-//! a filter's items, a slicer's selection, a bookmark's, the points excluded, a member's colour,
+//! (`docs/dev/auth.md`, "Values and sizes they are not told"). A report's author writes values
+//! of the model into the report: a filter's items, a slicer's selection, a bookmark's, the points excluded, a member's colour,
 //! the members expanded. The roles filter the rows of the model, not the text of the report, so
 //! such a value may be one of a row the caller does not see.
 //!
@@ -72,6 +72,24 @@ impl<'a> Told<'a> {
         let seen = self.s.seen_values(&column.0, &column.1);
         self.seen.insert(key, seen.clone());
         seen
+    }
+
+    /// A value of `column`, one of numbers or of dates, that no row the caller sees holds; `None`: it holds texts.
+    fn of_no_row(&mut self, column: &Column) -> Option<Value> {
+        use bicraft_model::DataType as T;
+        // (within what a fixed decimal number holds)
+        const FAR: i64 = -922_337_203_685_477;
+        let t = self.s.model.as_ref()?.table(&column.0)?;
+        let c = t
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&column.1))?;
+        let make: fn(i64) -> Value = match c.data_type {
+            T::Int64 | T::Double | T::Decimal => |i| json!(FAR.saturating_add(i)),
+            T::DateTime => |i| json!(format!("{:04}-12-30", 9_000_i64.saturating_add(i))),
+            _ => return None,
+        };
+        (0..999).map(make).find(|v| !self.shows(column, v, Test::Equal))
     }
 
     /// Whether the caller sees `v`, a value a report compares with `column` by `test`.
@@ -629,19 +647,59 @@ impl Session {
     }
 
     /// Under a server's model roles, a filter `p` whose items are those the reader was told,
-    /// without the phrase that stands for the values it does not see: no row it sees has one.
-    /// `None`: as it is.
+    /// without the phrase that stands for the values it does not see: no row it sees has one. Where the
+    /// phrase is all there is, a column of numbers or dates, which no text can be compared with, is given one
+    /// that no row the reader sees holds ([`Told::of_no_row`]). `None`: as it is.
     pub(crate) fn given_back(&self, p: &Value) -> Option<Value> {
         if p.get("action").and_then(Value::as_str) != Some("filter") {
             return None;
         }
-        let phrase = json!(Told::of(self)?.phrase);
+        let mut told = Told::of(self)?;
+        let phrase = json!(told.phrase);
         let mut out = p.clone();
         for k in ["in", "not_in"] {
             if let Some(Value::Array(list)) = out.get_mut(k)
                 && list.iter().any(|x| *x != phrase)
             {
                 list.retain(|x| *x != phrase);
+            }
+        }
+        let conditions = out.get("conditions").and_then(Value::as_array);
+        let named = conditions
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("value"))
+            .chain(out.get("value"))
+            .chain(["in", "not_in"].iter().filter_map(|k| out.get(*k)?.get(0)))
+            .any(|x| *x == phrase);
+        if named
+            && let Some(field) = p.get("field").and_then(Value::as_str)
+            && let Ok(field) = crate::refs::resolve_field(self.model.as_ref(), field)
+            && let FieldRef::Column { table, column } = field.field
+            && let Some(other) = told.of_no_row(&(table, column))
+        {
+            let put = |x: &mut Value| {
+                if *x == phrase {
+                    *x = other.clone();
+                }
+            };
+            for k in ["in", "not_in"] {
+                if let Some(x) = out.get_mut(k).and_then(|l| l.get_mut(0)) {
+                    put(x);
+                }
+            }
+            if let Some(x) = out.get_mut("value") {
+                put(x);
+            }
+            for c in out
+                .get_mut("conditions")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(x) = c.get_mut("value") {
+                    put(x);
+                }
             }
         }
         Some(out)
@@ -663,3 +721,7 @@ impl Session {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "role_values_tests.rs"]
+mod tests;

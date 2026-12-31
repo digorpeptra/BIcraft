@@ -1,5 +1,5 @@
 //! Sign-in to data sources with an organizational account (`source.sign_in`, `source.sign_out`;
-//! docs/sign-in.md) through `Session::execute`, against a local OAuth 2.0 provider
+//! docs/dev/sign-in.md) through `Session::execute`, against a local OAuth 2.0 provider
 //! (`bicraft_auth::fake_provider`), the scripted TDS server taking `FEDAUTH` tokens and the test
 //! HTTP server of `bicraft-webdata`. No real provider, tenant or service is involved; sign-ins
 //! are remembered in a memory store, never in the user's credential store.
@@ -460,7 +460,7 @@ fn the_networks_proxy_is_kept_with_the_sign_ins() {
 
     for bad in [
         json!({"address": "http://jane:hunter2@proxy.example.test:3128"}),
-        json!({"address": "socks5://proxy.example.test:1080"}),
+        json!({"address": "socks4://proxy.example.test:1080"}),
         json!({"password": "hunter2"}),
         json!({"mode": "none", "address": "http://proxy.example.test:3128"}),
     ] {

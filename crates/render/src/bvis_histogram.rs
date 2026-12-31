@@ -14,8 +14,6 @@ use crate::spec::{Prim, domain, dressed, est, fmt_auto, local_num, unit_text};
 pub const MAX_BINS: usize = 200;
 /// Points of the density curve.
 const CURVE_POINTS: usize = 64;
-/// Most rows a cumulative bin selects.
-const MAX_UNIT_ROWS: usize = 5_000;
 
 /// The bins: their start, width, count and the counted weight of each.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,9 +130,9 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let curve_c = o.color("colors", "curve", &curve_ink(&k, &fill));
     let ln = o.lines(&k);
     let lang = lang_in(d);
-    let tl = text_at(o.0, "labels", k.value, k.label);
-    let tx = text_at(o.0, "x", k.tick, k.text);
-    let ty = text_at(o.0, "y", k.tick, k.text);
+    let tl = text_at(o.0, "labels", k.value, &k.label);
+    let tx = text_at(o.0, "x", k.tick, &k.text);
+    let ty = text_at(o.0, "y", k.tick, &k.text);
     let labels = tl.shown(o.flag("labels", "show", false));
     let cumulative = o.flag("bins", "cumulative", false);
     let dens = o.flag("bins", "density", false);
@@ -148,6 +146,10 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     if size > 0.0 && b.size > size {
         u.cuts.add("Bins widened: at most {0}", MAX_BINS);
     }
+    if let Some(c) = d.col("frequency", 0).filter(|c| c.not_adding) {
+        u.cuts
+            .sums(&serde_json::json!({"notAdding": [c.name]}), vals.len() > 1);
+    }
     let mut rows = members(&vals, &b);
     let total: f64 = b.counts.iter().sum();
     if cumulative {
@@ -159,8 +161,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         }
         let mut acc: Vec<usize> = Vec::new();
         for m in &mut rows {
-            let room = MAX_UNIT_ROWS.saturating_sub(acc.len());
-            acc.extend(m.iter().take(room));
+            acc.extend(m.iter());
             *m = acc.clone();
         }
     }
@@ -208,6 +209,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         return;
     }
     k.push_card(out, w, h);
+    u.chart = Some([left, top, right - left, bottom - top]);
     plot_back(out, &ln, left, right, top, bottom);
     if ax.gridlines {
         y_grid(out, &ln, &yd, left, right, top, bottom);

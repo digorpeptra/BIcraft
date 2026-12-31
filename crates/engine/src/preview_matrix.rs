@@ -519,6 +519,25 @@ pub(super) fn levels(
     Ok(out)
 }
 
+/// The grouping fields that each level of subtotals of the matrix `v` keeps ([`levels`]), by their places.
+pub(super) fn kept_by_level(v: &Visual) -> Vec<Vec<usize>> {
+    let is_group: Vec<bool> = (v.fields.iter())
+        .map(|b| matches!(b.field, bicraft_report::FieldRef::Column { .. }))
+        .collect();
+    let rows = group_fields(v, &is_group, "Rows");
+    let cols = group_fields(v, &is_group, "Columns");
+    let (dr, dc) = (reach(v, "Rows", rows.len()), reach(v, "Columns", cols.len()));
+    let mut out = Vec::new();
+    for r in 0..=dr {
+        for c in 0..=dc {
+            if r < rows.len() || c < cols.len() {
+                out.push(rows.iter().take(r).chain(cols.iter().take(c)).copied().collect());
+            }
+        }
+    }
+    out
+}
+
 /// Whether the matrix shows a level that totals over some of its rows (`rows`) or columns.
 fn level_shown(ctx: &Ctx<'_>, v: &Visual, rows: bool, columns: bool) -> bool {
     let shown = super::totals_shown(ctx, v);

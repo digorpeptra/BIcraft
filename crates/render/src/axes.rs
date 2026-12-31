@@ -1,5 +1,5 @@
 //! Cartesian layout fitted to what Power BI Desktop 2.158 draws (measured on its report view's SVG;
-//! docs/render.md "Cartesian charts"): value axis domains and ticks, category bands (inner and
+//! docs/dev/render.md "Charts with axes"): value axis domains and ticks, category bands (inner and
 //! outer padding, minimum category width, scrolling), category labels (flat, word-wrapped,
 //! turned 35° or 90°, cut to the label room), data labels (position, display units, background,
 //! per-series settings) and line styles per series.
@@ -25,16 +25,16 @@ pub(crate) const MIN_CATEGORY: f32 = 20.0;
 pub(crate) const MAX_MARGIN: f32 = 0.25;
 /// Thickness of the scroll bar of a chart with more categories than room.
 pub(crate) const SCROLL: f32 = 9.0;
-/// A column chart with both axes hidden (Power BI Desktop 2.160.1233.0, 2026-12-13, docs/render.md
-/// "Categories"): its scroll bar is 10 px thick, at the bottom of the visual's box; the plot's
+/// A column chart with both axes hidden (Power BI Desktop 2.160.1233.0, 2026-12-13, docs/dev/render.md
+/// "Bar width and category gap"): its scroll bar is 10 px thick, at the bottom of the visual's box; the plot's
 /// top is 9 px into the box (14 px below the visual's top with its 5 px padding) and its bottom
 /// 1 px above the box's bottom, or 6 px above the scroll bar.
 pub(crate) const SCROLL_BARE: f32 = 10.0;
 pub(crate) const BARE_TOP: f32 = 9.0;
 pub(crate) const BARE_BOTTOM: f32 = 1.0;
 pub(crate) const BARE_SCROLL_GAP: f32 = 6.0;
-/// A waterfall's steps under Fluent 2 (Power BI Desktop 2.161.732.0, 2026-12-17, docs/render.md
-/// "Waterfall breakdown labels"): an 8 px scroll bar, its track at 50 % and its thumb at 24 %.
+/// A waterfall's steps under Fluent 2 (Power BI Desktop 2.161.732.0, 2026-12-17, docs/dev/render.md
+/// "Waterfall"): an 8 px scroll bar, its track at 50 % and its thumb at 24 %.
 pub(crate) const SCROLL_STEPS: f32 = 8.0;
 const STEP_TRACK_ALPHA: f32 = 0.5;
 const STEP_THUMB_ALPHA: f32 = 0.24;
@@ -89,7 +89,7 @@ pub(crate) fn d3_increment(span: f64, m: f64) -> f64 {
 
 /// Desktop's value axis over the data range `lo..hi` drawn on `len` pixels.
 ///
-/// BIcraft's fit to 15 value axes captured in Desktop 2.158 (docs/render.md "Cartesian charts"):
+/// BIcraft's fit to 15 value axes captured in Desktop 2.158 (docs/dev/render.md "The value axis"):
 /// the domain is made nice with [`d3_step`] for 3, 5 or 8 intervals by
 /// axis length (a vertical axis under 150 / 300 px, a horizontal one under 300 / 500 px); the
 /// ticks are [`d3_increment`] for 3 or 5 intervals of that domain, and [`d3_step`] for 2 (the
@@ -230,7 +230,7 @@ fn at(t: Option<&f64>, d: f64, s: f64) -> bool {
 
 /// Desktop's secondary value axis (a combo chart's line values) over the data range `lo..hi`
 /// drawn on `len` pixels: BIcraft's fit to the ticks Power BI Desktop 2.161.851.0 drew on 281
-/// combo axes of our synthetic reports (2026-12-19, docs/render.md "Secondary value axis";
+/// combo axes of our synthetic reports (2026-12-19, docs/dev/render.md "The secondary value axis";
 /// corpus `crates/engine/tests/desktop/combo_secondary_g196.json`).
 ///
 /// The axis does not depend on the columns' axis. Its domain is the data range made nice twice
@@ -353,7 +353,7 @@ const PLOT_RIGHT: f32 = 2.0;
 /// 44 px and that rounded width of a chart's width outside its plot (the 32 px of padding, these
 /// 10 px and [`PLOT_RIGHT`]) on column and line charts of 240 and 300 px
 /// (`crates/engine/tests/desktop/overflow_g165.json`) and on waterfalls and columns of 250 to
-/// 1,240 px (`rendertest.json`), docs/render.md "The plot's margins under Fluent 2".
+/// 1,240 px (`rendertest.json`), docs/dev/render.md "The plot's margins under Fluent 2".
 pub(crate) fn value_room(ctx: &Ctx<'_>, widest: f32) -> f32 {
     10.0 + if crate::charts::fluent2_bars(ctx) {
         widest.ceil()
@@ -419,7 +419,7 @@ impl Bands {
     /// [`Bands::new`], with Fluent 2's bar width when `fluent2` is set: Power BI Desktop
     /// 2.161.732.0 drew a category's bars `(1 − inner) · len / (n + 2 · OUTER_PAD)` wide, left
     /// aligned in their band (`len` the plot's length, `n` the categories shown), on 3, 5 and 6
-    /// categories and plots from 236 to 1,203 px (docs/render.md "Bar width and category gap").
+    /// categories and plots from 236 to 1,203 px (docs/dev/render.md "Bar width and category gap").
     /// The classic look keeps [`BAR_SLOT`], the same width at five categories.
     pub(crate) fn laid(total: usize, len: f32, inner: f32, min_w: f32, fluent2: bool) -> Bands {
         let inner = clampf(inner, 0.0, 0.9);
@@ -457,8 +457,8 @@ impl Bands {
         }
     }
     /// A waterfall breakdown's steps, as Power BI Desktop 2.161.732.0 laid them (thirteen
-    /// waterfalls of 10 to 45 steps on 179 to 1,203 px plots, docs/render.md *Waterfall breakdown
-    /// labels*): all steps by [`Bands::laid`]'s rule when they fit, else the first
+    /// waterfalls of 10 to 45 steps on 179 to 1,203 px plots, docs/dev/render.md
+    /// *Waterfall*): all steps by [`Bands::laid`]'s rule when they fit, else the first
     /// `⌊len / min_w − 0.6⌋` (the outer padding less the default 20 % category gap, an empirical
     /// fit of the eight scrolling cases) with the plot's ends padded as `laid` pads them, each bar
     /// `min_w · (1 − inner)` wide (10 px), and a scroll bar.
@@ -690,6 +690,8 @@ pub(crate) struct CatLabels {
     /// Longest label (turned labels).
     pub len: f32,
     pub px: f32,
+    /// One label in how many is drawn (upright ones are left out by their own rule).
+    pub every: usize,
 }
 
 impl CatLabels {
@@ -706,6 +708,17 @@ impl CatLabels {
         };
         let half = (wide / 2.0).min(w / 2.0);
         x.min(w - half).max(half)
+    }
+}
+
+impl CatLabels {
+    /// Where the label `text` is centred, `x` being its category's middle: one that stands for its neighbours
+    /// too may be wider than the room beside it in a visual `w` px wide.
+    pub(crate) fn apart(&self, ctx: &Ctx<'_>, i: usize, text: &str, x: f32, w: f32) -> f32 {
+        match self.every {
+            0 | 1 => x,
+            _ => self.within(ctx, i, text, x, w),
+        }
     }
 }
 
@@ -735,6 +748,9 @@ pub(crate) fn words_wrap(ctx: &Ctx<'_>, s: &str, w: f32, px: f32) -> Option<Vec<
     }
     Some(lines)
 }
+
+/// The most names of an axis one stands for before they are turned ([`crate::data::Axis::fewer`]).
+const MOST_APART: usize = 3;
 
 /// How Desktop lays out category labels under columns: flat when every label fits its
 /// category, else word-wrapped when every word fits (within the label room), else turned 35°
@@ -768,6 +784,7 @@ pub(crate) fn cat_labels(
             h: flat_h,
             len: widest,
             px,
+            every: 1,
         };
     }
     let max_lines = ((room / lh).floor() as usize).clamp(1, 4);
@@ -785,6 +802,18 @@ pub(crate) fn cat_labels(
             h: flat_h + (lines - 1) as f32 * (lh + 5.0),
             len: widest,
             px,
+            every: 1,
+        };
+    }
+    if f.x.fewer
+        && let Some(every) = (2..=MOST_APART).find(|k| widest <= step * *k as f32 - px * 0.4)
+    {
+        return CatLabels {
+            mode: CatMode::Flat,
+            h: flat_h,
+            len: widest,
+            px,
+            every,
         };
     }
     // 90° on 20 px categories at 8 pt, still 35° on 24.2 px ones at 9 pt (Desktop 2.158): the
@@ -812,11 +841,12 @@ pub(crate) fn cat_labels(
         h: room + if deg >= 90.0 { 14.5 } else { 2.5 },
         len,
         px,
+        every: 1,
     }
 }
 
 /// The labels under a waterfall breakdown's steps (Power BI Desktop 2.161.732.0, thirteen
-/// waterfalls, docs/render.md *Waterfall breakdown labels*): flat when every label fits its step,
+/// waterfalls, docs/dev/render.md *Waterfall*): flat when every label fits its step,
 /// else turned, never wrapped: 90° when the steps scroll, 35° when they do not. A 90° label
 /// starts 6 px under the plot and the band holds the longest label and 12 px more before the
 /// scroll bar; a 35° band holds the longest label turned and 15.5 px more. Labels are cut to
@@ -841,6 +871,7 @@ pub(crate) fn step_labels(
             h: 2.8 + lh + 5.7,
             len: widest,
             px,
+            every: 1,
         };
     }
     let len = widest.min((chart_h * 0.5).max(lh));
@@ -850,6 +881,7 @@ pub(crate) fn step_labels(
             h: 6.0 + len + 12.0,
             len,
             px,
+            every: 1,
         };
     }
     let (s, c) = 35f32.to_radians().sin_cos();
@@ -858,6 +890,7 @@ pub(crate) fn step_labels(
         h: 1.6 + len * s + lh * c + 15.5,
         len,
         px,
+        every: 1,
     }
 }
 
@@ -868,6 +901,7 @@ pub(crate) fn tick_labels(px: f32, widest: f32) -> CatLabels {
         h: 2.8 + line_h(px) + 5.7,
         len: widest,
         px,
+        every: 1,
     }
 }
 
@@ -902,14 +936,14 @@ pub(crate) fn draw_cat_labels(
     // upright labels closer than their height: one in every few
     let every = match cl.mode {
         CatMode::Turn(deg) if deg >= 90.0 => ((px * 0.95 / step.max(0.1)).ceil() as usize).max(1),
-        _ => 1,
+        _ => cl.every.max(1),
     };
     for i in (shown.start..shown.end.min(cats.len())).step_by(every) {
         let c = cats.get(i).map(String::as_str).unwrap_or("");
         let x = x_of(i);
         match &cl.mode {
             CatMode::Flat => {
-                let t = fit(ctx, c, step.max(px), px);
+                let t = fit(ctx, c, (step * every as f32).max(px), px);
                 tx(cv, ctx, x, row + lh / 2.0, &t, px, color, Anchor::Middle);
             }
             CatMode::Wrap(all) => {
@@ -941,7 +975,7 @@ pub(crate) fn draw_cat_labels(
 /// left; Desktop moves the plot right so that it stays inside the visual). `margin` is the room
 /// kept beyond the label's end: 8 px beside a value axis, none when the value axis is hidden
 /// (Power BI Desktop 2.160.1151.0, 2026-12-04: the first column 23 px from the edge of a 200 px
-/// visual whose value axis is hidden, where the 8 px put it at 32 px; docs/render.md).
+/// visual whose value axis is hidden, where the 8 px put it at 32 px; docs/dev/render.md, "Category labels").
 pub(crate) fn first_label_reach(ctx: &Ctx<'_>, cl: &CatLabels, first: &str, margin: f32) -> f32 {
     match cl.mode {
         CatMode::Turn(deg) if deg < 90.0 => {
@@ -1376,7 +1410,7 @@ pub(crate) fn line_styles(f: &Fmt, ser: &[&Series], lines: &[Option<usize>]) -> 
 /// The tangents of a monotone cubic through `pts` (x increasing): at an inner point, 0 where
 /// the line turns, else the smallest of the two secants and half their weighted mean (Steffen's
 /// method, 1990); at an end, the one making the first or last piece a parabola, (3s − t) / 2. As
-/// Power BI Desktop 2.160.1233.0 drew `lineChartType` smooth (docs/render.md, "Line shapes").
+/// Power BI Desktop 2.160.1233.0 drew `lineChartType` smooth (docs/dev/render.md, "Lines and areas").
 pub(crate) fn monotone_tangents(pts: &[(f32, f32)]) -> Vec<f32> {
     let n = pts.len();
     let secant = |i: usize| -> (f32, f32) {

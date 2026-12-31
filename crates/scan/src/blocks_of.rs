@@ -9,6 +9,8 @@ use super::{BLOCK, Col, Key, Plan, Scratch, Selection, list_rows, morsels};
 
 /// Rows of a table next to one another.
 pub struct RowBlock<'b> {
+    /// The place of the first in the table.
+    pub from: usize,
     /// Those kept, by their place in the block, ascending.
     pub kept: &'b [u32],
     /// The group of each row of the block.
@@ -51,6 +53,7 @@ pub fn row_blocks<S: Send>(
                     out.extend_from_slice(c.block(from, len, &mut unpacked));
                 }
                 let block = RowBlock {
+                    from,
                     kept: &scr.rows,
                     groups: &scr.groups,
                     codes,

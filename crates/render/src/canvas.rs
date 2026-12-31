@@ -141,6 +141,14 @@ pub(crate) enum Op {
         color: Rgb,
         alpha: f32,
     },
+    /// Paths filled one over the other after `tf` (what an odd number of their outlines holds), cut
+    /// together at `clip` (non-zero rule).
+    Bands {
+        bands: Vec<(Rgb, tiny_skia::Path)>,
+        clip: Option<tiny_skia::Path>,
+        tf: Transform,
+        alpha: f32,
+    },
     /// A path stroked after `tf` (the width in the path's space); `round` caps and joins, else
     /// butt caps and miter joins.
     Stroke {
@@ -152,15 +160,25 @@ pub(crate) enum Op {
         dash: Dash,
         round: bool,
     },
-    /// A path filled after `tf` with a vertical gradient: `top` at `y0`, `bottom` at `y1` (the
+    /// A path filled after `tf` with a gradient: `top` at the point `from`, `bottom` at `to` (in the
     /// path's space), padded beyond.
     Gradient {
         path: tiny_skia::Path,
         tf: Transform,
         top: Rgb,
         bottom: Rgb,
-        y0: f32,
-        y1: f32,
+        from: (f32, f32),
+        to: (f32, f32),
+        alpha: f32,
+    },
+    /// A path filled after `tf` with an image (`place`: from its pixels to the path's space), side by
+    /// side without end when it repeats.
+    Picture {
+        path: tiny_skia::Path,
+        tf: Transform,
+        img: Arc<Pixmap>,
+        place: Transform,
+        repeat: bool,
         alpha: f32,
     },
     /// A shaped run of text.
@@ -410,7 +428,7 @@ impl Rgb {
     }
 
     /// A paint of exactly `self` (a colour already shown).
-    fn paint_raw(self, alpha: f32) -> Paint<'static> {
+    pub(crate) fn paint_raw(self, alpha: f32) -> Paint<'static> {
         let mut p = Paint::default();
         p.set_color_rgba8(
             self.0,
@@ -440,6 +458,9 @@ pub enum Base {
     Central,
 }
 
+/// The width of the edge around the letters of a text over a map (paint.ts).
+const HALO: f32 = 3.0;
+
 /// A text drawing request.
 #[derive(Debug, Clone)]
 pub struct Text<'a> {
@@ -451,6 +472,8 @@ pub struct Text<'a> {
     /// Rotation in degrees around the anchor point.
     pub rotate: f32,
     pub underline: bool,
+    /// The colour drawn around the letters, on a map (none in high contrast).
+    pub halo: Option<Rgb>,
     pub text: &'a str,
     /// The text before it was cut to fit ([`Text::cut_from`]).
     pub whole: Option<&'a str>,
@@ -466,9 +489,14 @@ impl<'a> Text<'a> {
             base: Base::Central,
             rotate: 0.0,
             underline: false,
+            halo: None,
             text,
             whole: None,
         }
+    }
+    pub fn halo(mut self, color: Option<Rgb>) -> Self {
+        self.halo = color;
+        self
     }
     /// What is drawn was cut from `whole` to fit: a PDF says it whole.
     pub fn cut_from(mut self, whole: &'a str) -> Self {
@@ -549,6 +577,10 @@ pub struct Canvas {
     /// The plot areas recorded on this canvas (and on canvases composited into it), which the
     /// hits' `stop` numbers.
     pub plots: Vec<crate::hover::Plot>,
+    /// The zones of the visual of ours drawn last.
+    pub(crate) zones: Option<crate::zones::Zones>,
+    /// The zones of the visuals asked for (`Ctx::zones_of`), at their place on the canvas.
+    pub(crate) told_zones: Vec<crate::zones::Zones>,
     /// The bottom of the plot a cartesian chart drew on this canvas (above its category
     /// labels), for the small multiples' rules.
     pub plot_bottom: Option<f32>,
@@ -563,6 +595,8 @@ pub struct Canvas {
     /// The LCD filter (tests compare it with others).
     lcd_taps: [u32; 5],
     place: Place,
+    /// Whether it is a visual that reads from left to right ([`Canvas::set_unturned`]).
+    unturned: bool,
     /// The contrast curve of the text colour drawn last ([`Canvas::lift`]).
     lifted: Option<(Rgb, [u8; 256])>,
     /// The boxes (device pixels) of the marks high contrast hatched, which a text keeps clear of.
@@ -616,6 +650,8 @@ impl Canvas {
             faint: Vec::new(),
             hits: Vec::new(),
             plots: Vec::new(),
+            zones: None,
+            told_zones: Vec::new(),
             plot_bottom: None,
             rec: RefCell::new(match VECTOR.with(Cell::get) {
                 0 => None,
@@ -628,12 +664,13 @@ impl Canvas {
             backdrop: None,
             lcd_taps: LCD_FILTER,
             place: Place::default(),
+            unturned: false,
             lifted: None,
             hatched: Vec::new(),
         })
     }
 
-    /// Turns the drawing for a visual that reads from right to left (docs/right-to-left.md), or
+    /// Turns the drawing for a visual that reads from right to left (docs/dev/right-to-left.md), or
     /// back: from then on everything is drawn, and every hit recorded, as in a mirror along the
     /// canvas's width, except that texts and images keep their own direction inside the mirrored
     /// place they take (a text's start is at its right, a slanted one leans the other way). The
@@ -648,6 +685,22 @@ impl Canvas {
         } else {
             Place::default()
         };
+    }
+
+    /// Whether it is drawn as in a mirror ([`Canvas::set_mirrored`]).
+    pub(crate) fn turned(&self) -> bool {
+        self.place.flip
+    }
+
+    /// Says that the visual reads from left to right: its texts do too, whatever their first letter
+    /// ([`bidi::in_unturned`]). Its layers are told so as well.
+    pub(crate) fn set_unturned(&mut self) {
+        self.unturned = true;
+    }
+
+    /// The direction a paragraph of several styles is laid out in, `own` being that of its first letter.
+    pub(crate) fn direction_of(&self, own: Option<bool>) -> Option<bool> {
+        own.map(|rtl| rtl && !self.unturned)
     }
 
     /// Draws what keeps its own direction in a turned visual (an arrow icon, a tick) in the box
@@ -690,7 +743,7 @@ impl Canvas {
     }
 
     /// Turns subpixel (LCD, RGB horizontal stripes) antialiasing of upright text on or off (off
-    /// by default): the on-screen pages only, never files (docs/render.md, "Subpixel text").
+    /// by default): the on-screen pages only, never files (docs/dev/render.md, "Subpixel text").
     /// Text gets it where it lands on opaque pixels (on a layer from [`Canvas::layer`], on the
     /// opaque pixels the layer will be composited over), else it is drawn in grayscale.
     pub fn set_lcd_text(&mut self, on: bool) {
@@ -708,6 +761,7 @@ impl Canvas {
     pub fn layer(&self, x: f32, y: f32, w: f32, h: f32) -> Option<Canvas> {
         let mut c = Canvas::new(w, h, self.scale)?;
         c.set_mirrored(self.place.flip);
+        c.unturned = self.unturned;
         if !self.lcd && !high_contrast_on() {
             return Some(c);
         }
@@ -776,6 +830,18 @@ impl Canvas {
     /// Whether this canvas records vector operations.
     pub(crate) fn recording(&self) -> bool {
         self.rec.borrow().is_some()
+    }
+
+    /// Whether what is drawn is pixels alone: nothing records it for a file.
+    pub(crate) fn only_pixels(&self) -> bool {
+        self.painted && !self.recording()
+    }
+
+    /// Where a point callers draw at is, in device pixels.
+    pub(crate) fn on_device(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let mut p = tiny_skia::Point::from_xy(finite(x), finite(y));
+        self.tf().map_point(&mut p);
+        (p.x, p.y)
     }
 
     /// Opens a part of the page for the PDF's structure tree ([`Op::Begin`]); nothing when the
@@ -982,7 +1048,8 @@ impl Canvas {
         }
         self.push_stroke(path, Transform::identity(), c, alpha, st.width, dash, round);
         if self.painted {
-            self.pm.stroke_path(path, &c.paint(alpha), &st, self.tf(), None);
+            let tf = self.tf();
+            crate::strips::stroke(&mut self.pm, path, &c.paint(alpha), &st, tf);
         }
     }
 
@@ -1065,6 +1132,55 @@ impl Canvas {
         }
     }
 
+    /// Fills `bands` one over the other, each what an odd number of its outlines holds, cut together at
+    /// `clip` (so that its edge is as smooth under twenty bands as under one).
+    pub(crate) fn bands(
+        &mut self,
+        bands: Vec<(Rgb, tiny_skia::Path)>,
+        clip: Option<tiny_skia::Path>,
+        alpha: f32,
+    ) {
+        if alpha <= 0.0 || bands.is_empty() {
+            return;
+        }
+        if self.painted {
+            let tf = self.tf();
+            let whole = clip.is_none() && alpha >= 1.0;
+            let mut over = if whole {
+                None
+            } else {
+                Pixmap::new(self.pm.width(), self.pm.height())
+            };
+            let to = over.as_mut().unwrap_or(&mut self.pm);
+            for (c, p) in &bands {
+                to.fill_path(p, &c.paint(1.0), FillRule::EvenOdd, tf, None);
+            }
+            if let Some(over) = over {
+                let mask = clip.as_ref().and_then(|c| {
+                    let mut m = tiny_skia::Mask::new(over.width(), over.height())?;
+                    m.fill_path(c, FillRule::Winding, true, tf);
+                    Some(m)
+                });
+                let paint = tiny_skia::PixmapPaint {
+                    opacity: alpha.min(1.0),
+                    ..Default::default()
+                };
+                self.pm
+                    .draw_pixmap(0, 0, over.as_ref(), &paint, Transform::identity(), mask.as_ref());
+            }
+        }
+        if self.recording() {
+            let n = bands.len();
+            let op = Op::Bands {
+                bands,
+                clip,
+                tf: self.placing(),
+                alpha: alpha.min(1.0),
+            };
+            self.push(op, n);
+        }
+    }
+
     /// Fills `p` with a vertical gradient from `top` (at `y0`) to `bottom` (at `y1`); in high
     /// contrast both ends take the same colour, so it is a plain fill.
     #[allow(clippy::too_many_arguments)]
@@ -1077,11 +1193,23 @@ impl Canvas {
         y1: f32,
         alpha: f32,
     ) {
-        let (y0, y1) = (finite(y0), finite(y1));
+        self.fill_gradient_between(p, (top, bottom), (0.0, y0), (0.0, y1), alpha);
+    }
+
+    /// Fills `p` with a gradient of two colours between two points ([`Canvas::fill_gradient`]).
+    pub(crate) fn fill_gradient_between(
+        &mut self,
+        p: &tiny_skia::Path,
+        (top, bottom): (Rgb, Rgb),
+        from: (f32, f32),
+        to: (f32, f32),
+        alpha: f32,
+    ) {
+        let ((x0, y0), (x1, y1)) = ((finite(from.0), finite(from.1)), (finite(to.0), finite(to.1)));
         if alpha <= 0.0 {
             return;
         }
-        if high_contrast_on() || top == bottom || (y1 - y0).abs() < 0.01 {
+        if high_contrast_on() || top == bottom || (y1 - y0).abs().max((x1 - x0).abs()) < 0.01 {
             self.fill_path(p, bottom, alpha);
             return;
         }
@@ -1092,8 +1220,8 @@ impl Canvas {
                     tf: self.placing(),
                     top,
                     bottom,
-                    y0,
-                    y1,
+                    from: (x0, y0),
+                    to: (x1, y1),
                     alpha: alpha.clamp(0.0, 1.0),
                 },
                 1,
@@ -1107,8 +1235,8 @@ impl Canvas {
             tiny_skia::GradientStop::new(at, tiny_skia::Color::from_rgba8(c.0, c.1, c.2, a))
         };
         let shader = tiny_skia::LinearGradient::new(
-            tiny_skia::Point::from_xy(0.0, y0),
-            tiny_skia::Point::from_xy(0.0, y1),
+            tiny_skia::Point::from_xy(x0, y0),
+            tiny_skia::Point::from_xy(x1, y1),
             vec![stop(top, 0.0), stop(bottom, 1.0)],
             tiny_skia::SpreadMode::Pad,
             Transform::identity(),
@@ -1127,6 +1255,57 @@ impl Canvas {
                     .fill_path(p, &bottom.paint(alpha), FillRule::Winding, self.tf(), None);
             }
         }
+    }
+
+    /// (`x`, `y`) moved to the nearest corner of a device pixel.
+    pub(crate) fn snapped(&self, x: f32, y: f32) -> (f32, f32) {
+        let (t, s) = (self.tf(), self.scale.max(1e-6));
+        let by = |at: f32| (at.round() - at) / s;
+        let (dx, dy) = (t.sx * x + t.tx, t.sy * y + t.ty);
+        let way = if t.sx < 0.0 { -1.0 } else { 1.0 };
+        (x + by(dx) * way, y + by(dy))
+    }
+
+    /// Fills `p` with `img`, whose pixels `place` puts in the space `p` is drawn in, side by side without
+    /// end when it repeats.
+    pub(crate) fn fill_picture(
+        &mut self,
+        p: &tiny_skia::Path,
+        img: &Arc<Pixmap>,
+        place: Transform,
+        repeat: bool,
+        alpha: f32,
+    ) {
+        let alpha = finite(alpha).clamp(0.0, 1.0);
+        if alpha <= 0.0 {
+            return;
+        }
+        if self.recording() {
+            let op = Op::Picture {
+                path: p.clone(),
+                tf: self.placing(),
+                img: Arc::clone(img),
+                place,
+                repeat,
+                alpha,
+            };
+            self.push(op, 1);
+        }
+        if !self.painted {
+            return;
+        }
+        let spread = if repeat {
+            tiny_skia::SpreadMode::Repeat
+        } else {
+            tiny_skia::SpreadMode::Pad
+        };
+        let quality = tiny_skia::FilterQuality::Bilinear;
+        let paint = Paint {
+            shader: tiny_skia::Pattern::new((**img).as_ref(), spread, quality, alpha, place),
+            anti_alias: true,
+            ..Paint::default()
+        };
+        self.pm.fill_path(p, &paint, FillRule::Winding, self.tf(), None);
     }
 
     pub fn fill_path_tf(&mut self, p: &tiny_skia::Path, c: Rgb, alpha: f32, t: Transform) {
@@ -1213,6 +1392,25 @@ impl Canvas {
         if t.text.is_empty() || t.alpha <= 0.0 {
             return 0.0;
         }
+        if self.unturned
+            && let Some(text) = bidi::in_unturned(t.text)
+        {
+            let before = self.texts.len();
+            let width = self.text(
+                fonts,
+                &Text {
+                    text: &text,
+                    ..t.clone()
+                },
+                x,
+                y,
+            );
+            // what is listed is the text itself, without the mark
+            if let Some(run) = self.texts.get_mut(before) {
+                run.text = t.text.to_string();
+            }
+            return width;
+        }
         let Place { flip, dx } = self.place;
         if flip {
             let text = bidi::in_turned(t.text);
@@ -1274,6 +1472,12 @@ impl Canvas {
         let paint = color.paint_raw(t.alpha);
         // synthetic oblique (x' = x + 0.2·y in font units, y up)
         let italic = if fonts.needs_oblique(&t.font) { 0.2 } else { 0.0 };
+        if let Some(c) = t.halo.filter(|_| !high_contrast_on()) {
+            let placed = Transform::from_translate(finite(x), finite(y))
+                .pre_concat(Transform::from_rotate(finite(t.rotate)))
+                .pre_translate(dx, dy);
+            self.halo(fonts, t, c, base, placed, italic);
+        }
         if self.recording() {
             let lbase = Transform::from_translate(finite(x), finite(y))
                 .pre_concat(Transform::from_rotate(finite(t.rotate)))
@@ -1325,6 +1529,50 @@ impl Canvas {
             self.pm.fill_rect(r, &paint, base, None);
         }
         width
+    }
+
+    /// Draws the edge around the letters of `t` in colour `c`, before they are: `base` where they are
+    /// painted, `placed` where they are recorded.
+    fn halo(
+        &mut self,
+        fonts: &FontBook,
+        t: &Text<'_>,
+        c: Rgb,
+        base: Transform,
+        placed: Transform,
+        italic: f32,
+    ) {
+        for g in fonts.layout_at(&t.font, t.text, None).0 {
+            if g.scale <= 0.0 {
+                continue;
+            }
+            let slant = Transform::from_row(g.scale, 0.0, italic * g.scale, -g.scale, 0.0, 0.0);
+            let at = |tf: Transform| tf.pre_translate(g.x, -g.y).pre_concat(slant);
+            let st = Stroke {
+                width: HALO / g.scale,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            if self.recording() {
+                self.push(
+                    Op::Stroke {
+                        path: g.path.clone(),
+                        tf: at(placed),
+                        color: c.shown(),
+                        alpha: t.alpha.clamp(0.0, 1.0),
+                        width: st.width,
+                        dash: None,
+                        round: true,
+                    },
+                    1,
+                );
+            }
+            if self.painted {
+                self.pm
+                    .stroke_path(&g.path, &c.paint(t.alpha), &st, at(base), None);
+            }
+        }
     }
 
     /// Clears the page under a run of text (laid out as for [`Canvas::contrast_text`]) that lands on
@@ -1752,6 +2000,10 @@ impl Canvas {
                 alpha: r.alpha * opacity.min(1.0),
                 ..r.clone()
             }));
+            for z in &other.told_zones {
+                self.told_zones
+                    .push(z.clone().moved(f64::from(ox), f64::from(oy)));
+            }
             let base = crate::hover::absorb(&mut self.plots, &other.plots, (ox, oy), (cw, ch));
             for (series, ratio) in &other.faint {
                 self.faint_label(series, *ratio);
@@ -1936,9 +2188,22 @@ fn text_coverage(color: Rgb) -> [u8; 256] {
 }
 
 /// Coverage boost of dark text (black) and of light text (white): with these the ink of table
-/// text matches Desktop 2.158's captures (render oracle, docs/render.md).
+/// text matches Desktop 2.158's captures (render oracle, docs/dev/render.md, "Shaping, hinting and ink").
 const TEXT_BOOST_DARK: f32 = 1.6;
 const TEXT_BOOST_LIGHT: f32 = 1.2;
+
+/// The path of closed outlines; `None` when none has three points.
+pub(crate) fn rings_path(rings: impl Iterator<Item = Vec<(f32, f32)>>) -> Option<tiny_skia::Path> {
+    let mut b = PathBuilder::new();
+    for ring in rings.filter(|r| r.len() > 2) {
+        for (i, (x, y)) in ring.into_iter().enumerate() {
+            let (x, y) = (finite(x), finite(y));
+            if i == 0 { b.move_to(x, y) } else { b.line_to(x, y) }
+        }
+        b.close();
+    }
+    b.finish()
+}
 
 pub fn poly(pts: &[(f32, f32)], close: bool) -> Option<tiny_skia::Path> {
     let mut pb = PathBuilder::new();

@@ -132,6 +132,35 @@ fn fact_dates(m: &SemanticModel, dax: &str) -> Vec<String> {
     out
 }
 
+/// Whether `table` only links others, as the table of a customer's several accounts does: each of its columns is an end
+/// of a relationship, it relates two tables or more, and it has nothing to add up. Values that repeat are what it is for.
+fn bridge(m: &SemanticModel, table: &str) -> bool {
+    let Some(t) = m.table(table) else { return false };
+    let ends: Vec<(&str, &str)> = m
+        .relationships
+        .iter()
+        .filter_map(|r| {
+            let from = (r.from_column.as_str(), r.to_table.as_str());
+            let to = (r.to_column.as_str(), r.from_table.as_str());
+            match (
+                r.from_table.eq_ignore_ascii_case(table),
+                r.to_table.eq_ignore_ascii_case(table),
+            ) {
+                (true, false) => Some(from),
+                (false, true) => Some(to),
+                _ => None,
+            }
+        })
+        .collect();
+    let mut others: Vec<String> = ends.iter().map(|(_, o)| o.to_lowercase()).collect();
+    others.sort();
+    others.dedup();
+    let mut columns = t.columns.iter().filter(|c| !c.is_row_number());
+    others.len() > 1
+        && t.measures.is_empty()
+        && columns.all(|c| ends.iter().any(|(e, _)| e.eq_ignore_ascii_case(&c.name)))
+}
+
 /// What is valid in the model but gives wrong totals, each with the way to repair it.
 pub(crate) fn model_warnings(m: &SemanticModel) -> Vec<Value> {
     let many = |c: &Option<String>| c.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("many"));
@@ -141,6 +170,7 @@ pub(crate) fn model_warnings(m: &SemanticModel) -> Vec<Value> {
         // without a `fromCardinality` the from side is the many side
         .filter(|r| r.is_active && many(&r.to_cardinality))
         .filter(|r| r.from_cardinality.is_none() || many(&r.from_cardinality))
+        .filter(|r| !bridge(m, &r.from_table) && !bridge(m, &r.to_table))
         .take(MAX_LISTED)
         .map(|r| {
             let (f, t) = (

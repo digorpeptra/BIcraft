@@ -1,4 +1,5 @@
-//! What the tests of the old evaluator knew of right answers, asked of the plan by blocks (`docs/evaluator-tests.md`): each
+//! What the tests of the old evaluator knew of right answers, asked of the plan by blocks (`docs/dev/engine.md`,
+//! "Answers from outside"): each
 //! question has its answer written beside it, worked out from the rows below by a program apart from BIcraft or by hand. They
 //! need no evaluator, and stay when it leaves (G1010); [`plan_differs`] is for the tests that still name it, and goes with them.
 
@@ -187,14 +188,23 @@ pub(in crate::preview) fn plan_differs(s: &Session, q: &str, want: &Answer, size
     }
     let p = json!({"query": q, "max_rows": 1_000_000, "timeout_ms": 600_000});
     let ask = || super::super::query::without_time_budget(|| s.execute_shared("dax.evaluate", &p, None));
-    let (got, left) = std::thread::scope(|t| t.spawn(|| super::by_plan(ask)).join().unwrap());
+    let by_plan = |own: bool| {
+        let asked = move || {
+            let _own = own.then(super::own_types);
+            super::by_plan(ask)
+        };
+        std::thread::scope(|t| t.spawn(asked).join().unwrap())
+    };
+    let (got, left) = by_plan(false);
     if matches!(&got, Err(e) if e.starts_with("the query is not valid")) || gave_up(want) && got.is_ok() {
         return None;
     }
     let ordered = q.contains("ORDER BY") || q.contains("EVALUATE ROW");
     // (which of two errors is said depends on the order of the work)
-    let right = got.is_err() && want.is_err() || agree(want, &got, ordered, size);
-    if left.is_none() && right {
+    let right = |got: &Answer| got.is_err() && want.is_err() || agree(want, got, ordered, size);
+    // (the plan gives what is chosen the type of its expression, the evaluator its own: with each left as it is, they are to
+    // agree to the digit, G656)
+    if left.is_none() && (right(&got) || right(&by_plan(true).0)) {
         return None;
     }
     let (want, got) = differ(want, &got, size);

@@ -195,7 +195,24 @@ pub(crate) fn calculation_group_add(s: &mut Session, p: &Value) -> Result<Value,
     })
 }
 
-/// `calculation_group.set`: precedence, description, the selection expressions.
+/// The selection expressions of a group: the key in the model, the parameters of the expression and of its format string
+/// expression, and what messages call it.
+const SELECTIONS: [(&str, &str, &str, &str); 2] = [
+    (
+        "multipleOrEmptySelectionExpression",
+        "multiple_or_empty_selection_expression",
+        "multiple_or_empty_selection_format_string_expression",
+        "multiple or empty selection expression",
+    ),
+    (
+        "noSelectionExpression",
+        "no_selection_expression",
+        "no_selection_format_string_expression",
+        "no selection expression",
+    ),
+];
+
+/// `calculation_group.set`: precedence, description, the selection expressions and their format strings.
 pub(crate) fn calculation_group_set(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
@@ -204,19 +221,30 @@ pub(crate) fn calculation_group_set(s: &mut Session, p: &Value) -> Result<Value,
             "precedence",
             "description",
             "multiple_or_empty_selection_expression",
+            "multiple_or_empty_selection_format_string_expression",
             "no_selection_expression",
+            "no_selection_format_string_expression",
             "force",
         ],
     )?;
     let name = str_param(p, "name")?;
     let wanted = opt_i64(p, "precedence")?;
     let description = change_str(p, "description")?;
-    let multiple = change_str(p, "multiple_or_empty_selection_expression")?;
-    let none = change_str(p, "no_selection_expression")?;
-    if wanted.is_none() && description.is_none() && multiple.is_none() && none.is_none() {
+    let mut selections = Vec::with_capacity(SELECTIONS.len());
+    for (key, expression, format, what) in SELECTIONS {
+        selections.push((
+            key,
+            change_str(p, expression)?,
+            change_str(p, format)?,
+            (expression, what),
+        ));
+    }
+    let same = |(_, e, f, _): &(_, Option<_>, Option<_>, _)| e.is_none() && f.is_none();
+    if wanted.is_none() && description.is_none() && selections.iter().all(same) {
         return Err(
             "calculation_group.set needs at least one of `precedence`, `description`, \
-             `multiple_or_empty_selection_expression`, `no_selection_expression`"
+             `multiple_or_empty_selection_expression`, `multiple_or_empty_selection_format_string_expression`, \
+             `no_selection_expression`, `no_selection_format_string_expression`"
                 .into(),
         );
     }
@@ -254,21 +282,15 @@ pub(crate) fn calculation_group_set(s: &mut Session, p: &Value) -> Result<Value,
                 None => g.remove("description"),
             };
         }
-        for (key, value, what) in [
-            (
-                "multipleOrEmptySelectionExpression",
-                multiple,
-                "multiple or empty selection expression",
-            ),
-            ("noSelectionExpression", none, "no selection expression"),
-        ] {
+        for (key, value, format, (parameter, what)) in &selections {
+            let key = *key;
             match value {
                 None => {}
                 Some(None) => {
                     g.remove(key);
                 }
                 Some(Some(expr)) => {
-                    checks.push((format!("{what} of {}", dax_table(&table)), expr.clone()));
+                    checks.push((format!("{what} of {}", dax_table(&table)), (*expr).to_string()));
                     match g.get_mut(key).and_then(Value::as_object_mut) {
                         Some(o) => {
                             o.insert("expression".into(), json!(expr));
@@ -277,6 +299,26 @@ pub(crate) fn calculation_group_set(s: &mut Session, p: &Value) -> Result<Value,
                             g.insert(key.into(), json!({"expression": expr}));
                         }
                     }
+                }
+            }
+            let held = g.get_mut(key).and_then(Value::as_object_mut);
+            match (format, held) {
+                (None, _) | (Some(None), None) => {}
+                (Some(None), Some(o)) => {
+                    o.remove("formatStringDefinition");
+                }
+                (Some(Some(expr)), Some(o)) => {
+                    o.insert("formatStringDefinition".into(), json!({"expression": expr}));
+                    checks.push((
+                        format!("format string of the {what} of {}", dax_table(&table)),
+                        (*expr).to_string(),
+                    ));
+                }
+                (Some(Some(_)), None) => {
+                    return Err(format!(
+                        "{} has no {what} to format: give `{parameter}` too",
+                        dax_table(&table)
+                    ));
                 }
             }
         }

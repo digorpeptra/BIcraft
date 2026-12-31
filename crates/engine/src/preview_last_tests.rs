@@ -501,6 +501,108 @@ fn two_windows_on_a_report_keep_what_both_saw() {
     assert!(kept(&snap, &shop.other).is_some());
 }
 
+/// Two windows that end at the same moment: the file is whole each time, with the page and the values of one of them.
+#[test]
+fn two_windows_that_end_together_leave_what_one_saw() {
+    let shop = build(300);
+    for round in 0..12 {
+        let [one, two] = [&shop.main, &shop.second].map(|page| {
+            let mut s = shop.window();
+            run(&mut s, "view.interact", json!({"action": "page", "page": page}));
+            whole(&s);
+            s
+        });
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|t| {
+            for s in [one, two] {
+                let gate = &gate;
+                t.spawn(move || {
+                    gate.wait();
+                    s.keep_last_state();
+                    drop(s);
+                });
+            }
+        });
+        let kept = read(&shop.file()).unwrap_or_else(|| panic!("round {round}: the file is not whole"));
+        let on = match kept["view"]["page"].as_str() {
+            Some(page) => page.to_string(),
+            None => shop.main.clone(),
+        };
+        let values: Vec<String> = listed(&kept).map(|((_, v, _), ..)| v).collect();
+        let theirs = if on == shop.second {
+            &shop.other
+        } else {
+            &shop.total
+        };
+        assert!(values.contains(theirs), "round {round}, {on}: {values:?}");
+        std::fs::remove_file(shop.file()).unwrap();
+    }
+}
+
+/// `BICRAFT_CHECK_LATER=1`: an answer waits for no check of the file, nor for one made before. It is kept only once the
+/// file was checked whole, and never when it is not right.
+#[test]
+fn an_answer_that_waits_for_no_check_is_kept_after_it_alone() {
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            crate::preview::store::part::set_check_later(None);
+            crate::preview::set_ranged_min(crate::preview::RANGED_FROM);
+        }
+    }
+    let _unset = Unset;
+    let shop = build(60_000);
+    let blocks = crate::preview::open_seed_tests::in_small_chunks(&shop.path);
+    std::fs::write(&shop.path, blocks).unwrap();
+    crate::preview::set_ranged_min(0);
+    crate::preview::store::part::set_check_later(Some("1"));
+    let s = shop.window();
+    whole(&s);
+    assert!(unchecked(&s), "answers come before the check");
+    s.keep_last_state();
+    let names = answers_within(&shop, std::time::Duration::from_secs(60));
+    assert!(!unchecked(&s), "kept before the check ended");
+    assert!(names.contains(&shop.total), "{names:?}");
+    drop(s);
+    std::fs::remove_file(shop.file()).unwrap();
+
+    // damaged where no answer reads: its visuals show what they read, and nothing of it is kept
+    let part = bicraft_opc::Package::open(&shop.path)
+        .unwrap()
+        .get("DataModel")
+        .unwrap()
+        .data
+        .clone();
+    let sound = std::fs::read(&shop.path).unwrap();
+    let head = part.len().min(200);
+    let at = sound.windows(head).position(|w| w == &part[..head]).unwrap();
+    let mut shown = 0;
+    for i in 1..16 {
+        let mut file = sound.clone();
+        file[at + part.len() * i / 16] ^= 0x04;
+        std::fs::write(&shop.path, &file).unwrap();
+        let mut s = Session::new();
+        s.set_kept_folder(shop.home());
+        s.set_last_state();
+        if s.execute("file.open", &json!({"path": shop.path})).is_err() || s.model.is_none() {
+            continue;
+        }
+        s.restore_last_state();
+        shown += usize::from(data(&whole(&s), &shop.total)["status"] == "ok");
+        s.keep_last_state();
+        drop(s);
+        assert_eq!(
+            answers_within(&shop, std::time::Duration::ZERO),
+            [""; 0],
+            "damage {i}"
+        );
+        for f in ours(&shop.kept()) {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+    assert!(shown > 0, "no damage was beside what the visuals read");
+}
+
 #[test]
 fn a_report_too_large_loses_its_largest_answer() {
     let dir = TempDir::new("last-large");
@@ -816,4 +918,60 @@ pub(crate) fn seeds(s: &Session) -> [Vec<u8>; 3] {
     std::io::Write::write_all(&mut packed, &text).unwrap();
     let packed = packed.finish().unwrap();
     [super::sealed(b"[]", &packed), packed, text]
+}
+
+/// A save that changes no figure leaves the visuals' answers (G1178): none is evaluated again, and what a further edit
+/// changes is. A save that loads rows evaluates them. What is shown is always what another session reads from the file.
+#[test]
+fn a_save_keeps_the_answers_of_the_visuals() {
+    let shop = build(60);
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": shop.path}));
+    let data = |snap: &Value| -> Vec<Value> {
+        let pages = snap["report"]["pages"].as_array().unwrap().iter();
+        let visuals = pages.flat_map(|p| p["visuals"].as_array().unwrap());
+        visuals.map(|v| v["data"].clone()).collect()
+    };
+    let read_again = |path: &std::path::Path| {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": path}));
+        data(&whole(&s))
+    };
+    let total = |dax: &str| json!({"table": "Sales", "name": "Total", "expression": dax});
+    run(&mut s, "measure.set", total("SUM(Sales[Amount]) * 2"));
+    let shown = data(&whole(&s));
+    assert!(shown.iter().all(|d| d["status"] == "ok"), "{shown:?}");
+    let asked = s.preview.turns();
+    let copy = shop.dir.join("copy.pbix");
+    for (id, params, path) in [
+        ("file.save", json!({}), &shop.path),
+        ("file.save_as", json!({"path": copy}), &copy),
+        ("file.save", json!({}), &copy),
+    ] {
+        run(&mut s, id, params);
+        assert_eq!(data(&whole(&s)), shown, "{id}");
+        assert_eq!(s.preview.turns(), asked, "{id}: evaluated again");
+        assert_eq!(read_again(path), shown, "{id}");
+    }
+    // an edit before anything is shown after the save, and one after
+    for dax in ["SUM(Sales[Amount]) * 3", "SUM(Sales[Amount]) * 4"] {
+        let before = s.preview.turns();
+        run(&mut s, "measure.set", total(dax));
+        let other = data(&whole(&s));
+        assert_ne!(other, shown);
+        assert!(s.preview.turns() > before);
+        run(&mut s, "file.save", json!({}));
+        run(&mut s, "measure.set", total("SUM(Sales[Amount]) * 2"));
+        assert_eq!(data(&whole(&s)), shown, "{dax}");
+        run(&mut s, "file.save", json!({}));
+        assert_eq!(read_again(&copy), shown);
+    }
+    // rows of the session's own
+    let column = json!({"table": "Sales", "name": "Twice", "expression": "Sales[Amount] * 2"});
+    run(&mut s, "column.add", column);
+    run(&mut s, "measure.set", total("SUM(Sales[Twice]) + 1"));
+    let other = data(&whole(&s));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(data(&whole(&s)), other);
+    assert_eq!(read_again(&copy), other);
 }

@@ -305,6 +305,20 @@ pub fn overlay(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
     on
 }
 
+/// Sets the slider of visual `visual` to the value typed as `text`, as its box does; a text refused leaves it as
+/// it is and says why.
+pub(crate) fn set(app: &mut App, visual: &str, text: &str) {
+    let Some(s) = sliders(app).into_iter().find(|s| s.visual == visual) else {
+        return;
+    };
+    match typed_value(&s, text) {
+        Ok(v) => {
+            app.interact(json!({"action": "slicer_set", "page": s.page, "visual": s.visual, "values": [v]}))
+        }
+        Err(why) => app.error = Some(refusal(&why, app.lang)),
+    }
+}
+
 /// What the value box gave this frame.
 enum Typed {
     Nothing,
