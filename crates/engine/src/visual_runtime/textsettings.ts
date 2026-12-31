@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the text settings of a visual's
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): the text settings of a visual's
 // text elements (data labels, the category and value axes and their titles, the legend): the
 // format objects that hold them (`labels`, `categoryAxis`, `valueAxis`, `legend`, with the
 // property names Power BI's own charts use), read into the `{part: {key: value}}` form the Spec

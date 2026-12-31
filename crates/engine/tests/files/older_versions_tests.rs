@@ -260,10 +260,16 @@ fn a_group_saved_shifted_by_an_older_version_is_said_and_put_back() {
         let was = drawn(s);
         let told = said(s).contains("report.repair");
         assert_eq!(told, was != now, "{version}");
+        // (what the app's banner offers to repair)
+        let offered = |s: &Session| s.snapshot()["report"]["shifted_groups"].as_u64();
+        assert_eq!(offered(s), told.then_some(1), "{version}");
         let fixed = run(s, "report.repair", json!({}));
         assert_eq!(fixed["count"], usize::from(told), "{version}: {fixed}");
         assert_eq!(drawn(s), now, "{version}");
-        assert!(!said(s).contains("report.repair"), "{version}");
+        assert!(
+            !said(s).contains("report.repair") && offered(s).is_none(),
+            "{version}"
+        );
         if told {
             shifted.push(version.clone());
         }

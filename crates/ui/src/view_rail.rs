@@ -1,4 +1,4 @@
-//! The view rail (docs/desktop.md "View rail", docs/design.md §5): a narrow strip at the window's
+//! The view rail (docs/dev/desktop.md "View rail", docs/dev/design.md §5): a narrow strip at the window's
 //! left edge, under the ribbon, with one icon button per view (Report, Data, Model, DAX query,
 //! TMDL, Validation). The view shown has the `selected` fill and an accent bar on its left edge;
 //! each button has its tooltip and an accessible name with its selected state, takes the focus

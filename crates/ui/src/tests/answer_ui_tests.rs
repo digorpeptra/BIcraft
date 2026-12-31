@@ -436,10 +436,20 @@ fn optional_booleans_show_their_default() {
     assert_eq!(h.query_all_by_label("(default)").count(), 2);
     // no fixed default: drawn mixed, "(not set)"
     h.state_mut().form = None;
-    form::open(h.state_mut(), "table.set", json!({"name": "Sales"}));
+    form::open(h.state_mut(), "table.set", json!({}));
     steps(&mut h, 3);
     assert_eq!(toggled(&h, "Hidden"), Some(egui::accesskit::Toggled::Mixed));
     h.get_by_label("(not set)");
+    // the object's own value once it is named, and nothing to send
+    h.state_mut().form = None;
+    form::open(h.state_mut(), "table.set", json!({"name": "Sales"}));
+    steps(&mut h, 3);
+    assert_eq!(toggled(&h, "Hidden"), Some(egui::accesskit::Toggled::False));
+    let f = h.state().form.as_ref().unwrap();
+    assert_eq!(
+        form::params(f, crate::i18n::Lang::En),
+        Ok(json!({"name": "Sales"}))
+    );
     // every optional boolean of the registry declares its default or none on purpose
     let declared = registry::COMMANDS
         .iter()
@@ -460,6 +470,27 @@ fn the_search_button_opens_the_palette() {
     h.key_press(Key::Escape);
     steps(&mut h, 2);
     assert!(h.state().palette.is_none());
+}
+
+/// What a server serves to its editors alone is not in a reader's palette, asked by its name or not.
+#[test]
+fn a_readers_palette_has_no_command_of_the_editors() {
+    let mut h = app(Caps::DESKTOP);
+    let listed = |app: &App| -> Vec<&'static str> {
+        ["", "history", "recoverable", "reader state"]
+            .iter()
+            .flat_map(|q| crate::palette::rows(app, q))
+            .map(|r| r.id)
+            .collect()
+    };
+    let all = listed(h.state());
+    h.state_mut().access = Some("reader".into());
+    let readers = listed(h.state());
+    for id in registry::EDITORS {
+        assert!(all.contains(id), "{id}");
+        assert!(!readers.contains(id), "{id}");
+    }
+    assert!(readers.contains(&"model.summary"));
 }
 
 /// The model diagram's menus list the objects their commands act on: a table's hierarchies,

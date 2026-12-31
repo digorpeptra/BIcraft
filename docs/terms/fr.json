@@ -1,7 +1,7 @@
 {
   "language": "fr",
   "name": "Français",
-  "about": "For each term: `to`, the word readers know in this language; `said`, how a phrase writes it when `to` alone does not say it (the start its forms share); `source`, the public page it was read on, empty for a proposal; `apart`, the phrases that rightly say it another way. docs/translating.md, \"Terms\".",
+  "about": "For each term: `to`, the word readers know in this language; `said`, how a phrase writes it when `to` alone does not say it (the start its forms share); `source`, the public page it was read on, empty for a proposal; `apart`, the phrases that rightly say it another way. docs/dev/translating.md, \"Terms\".",
   "terms": [
     {"en": "measure", "note": "", "to": "mesure", "source": "https://learn.microsoft.com/fr-fr/power-bi/visuals/power-bi-visualizations-overview"},
     {"en": "calculated column", "note": "a proposal: not read on a page", "to": "colonne calculée", "said": ["colonne calculée", "colonnes calculées"], "source": ""},

@@ -357,7 +357,7 @@ pub(crate) fn reader_params(
     let given_root = crate::datasrc::data_root_param(p)?;
     let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
     let allow_list = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-    let (conns, _) = crate::refresh::connectors(s, &allow_list, false)?;
+    let (conns, _) = crate::refresh::connectors(s, &allow_list, None)?;
     Ok((root, conns))
 }
 

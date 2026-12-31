@@ -399,7 +399,7 @@ fn two_branches_of_a_project_are_tried_then_merged_by_git() {
     let place = |key: &str, to: u32| {
         format!(r#"visual.set_position={{"page":"Page 1","visual":"{name}","{key}":{to}}}"#)
     };
-    // the lines of docs/diff.md, "Set up git"
+    // the lines of docs/dev/diff.md, "Set up git"
     std::fs::write(
         dir.join(".gitattributes"),
         "*.tmdl merge=bicraft\n**/*.Report/**/*.json merge=bicraft\n",

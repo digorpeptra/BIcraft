@@ -146,7 +146,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .seg button { border: 0; background: none; padding: 2px 10px; cursor: pointer; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .seg button + button { border-left: 1px solid var(--border); }
 .seg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-/* high contrast (the renderer's drawing of the page on black; docs/view-snapshot.md "High contrast") */
+/* high contrast (the renderer's drawing of the page on black; docs/dev/view-snapshot.md "High contrast") */
 .hcbtn { border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); padding: 2px 10px; cursor: pointer; font-size: 12px; white-space: nowrap; }
 .hcbtn.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
 .hcbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -428,7 +428,7 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 #ixmsg { position: fixed; z-index: 1002; right: 16px; bottom: 16px; background: #a4262c; color: #ffffff; font: 12px "Segoe UI", sans-serif;
   padding: 6px 10px; max-width: 420px; display: none; }
 .nod.pend { background: #fff4ce; color: #6d5700; }
-/* High contrast (docs/view-snapshot.md "High contrast"): the egui app's high-contrast UI tokens
+/* High contrast (docs/dev/view-snapshot.md "High contrast"): the egui app's high-contrast UI tokens
    (bicraft-ui Tokens::high_contrast: white text on black, yellow accent, cyan focus; the accent, focus,
    error, warning and success colours are the renderer's high-contrast report palette), applied while the
    system asks for more contrast unless the reader turned the High contrast button off, or while it is on.
@@ -494,7 +494,7 @@ const VIEW_ID = (() => {
   return /^[0-9a-f]{32}$/.test(t) ? t : '';
 })();
 const VQ = VIEW_ID ? '?v=' + VIEW_ID : '';
-// The language the server opened this page in (docs/server-mode.md, "The reader's language"), said on
+// The language the server opened this page in (docs/dev/server-mode.md, "The reader's language"), said on
 // every request so that the words inside the visuals are in the page's; '' for `bicraft-cli view`.
 const PAGE_LANGUAGE = (() => {
   const m = document.querySelector('meta[name="bicraft-language"]');
@@ -937,7 +937,7 @@ function renderConn() {
   fill(c, h('i'), h('span', null, S.connText));
 }
 
-// Server mode: a reader whose grant names model roles (`view.model_roles`, docs/auth.md "Model
+// Server mode: a reader whose grant names model roles (`view.model_roles`, docs/dev/auth.md "Model
 // roles") reads every visual through them. The banner says so with an icon and words, gives how
 // many roles (the reader's model part lists no role, so neither does the banner) and offers
 // nothing that turns them off. It is a polite live region present from the start, filled only
@@ -1078,7 +1078,7 @@ function openInDesktop() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Interactions (docs/view-snapshot.md, "Interactions"). The page is a report reader when the
+// Interactions (docs/dev/view-snapshot.md, "Interactions"). The page is a report reader when the
 // server embedded a token (`bicraft-cli view` without --read-only). Every rule lives in bicraft
 // (`view.interact`): the page only says what was clicked, then draws the next snapshot.
 const IX_TOKEN = (() => {
@@ -1126,7 +1126,7 @@ function ixRect(P, x, y, w, hh, act, tip) {
   return ixHit(r, act, tip);
 }
 // Equal values: the engine writes the values a selection or a colour names as the rows spell them
-// (docs/view-snapshot.md), a browser cannot tell which texts the model's language takes for one.
+// (docs/dev/view-snapshot.md), a browser cannot tell which texts the model's language takes for one.
 // (a long whole number is its digits in a point made here, a number in what the engine answers)
 const ixSame = (a, b) => a === b || (a == null && b == null) || (typeof a !== typeof b && /^-?\d{16,19}$/.test(a) && Number(a) === Number(b));
 // The grouping values of category i and series j of a chart (chartData) as a view.interact point.
@@ -1296,7 +1296,7 @@ function ixPopup(e, kids) {
   if (first) first.focus();
 }
 function ixClose() { const el = document.getElementById('ixpop'); if (el) el.remove(); }
-// Exports (docs/view-snapshot.md, "Exports"): with interactions on (`bicraft-cli view`, and
+// Exports (docs/dev/view-snapshot.md, "Exports"): with interactions on (`bicraft-cli view`, and
 // `bicraft-cli serve` for editors and readers alike), a visual's More options (⋯) exports its data
 // and the page bar exports the report to PDF. The page only asks: the front end runs
 // visual.export_data or report.export_pdf under this page's view, which apply the report's export
@@ -1885,7 +1885,7 @@ function dataSection(v) {
 // --k, so resizing never rebuilds anything. Built content is cached per visual and rebuilt only
 // when the visual's JSON (or the theme, culture or measure formats) changed.
 // The viewer's own words, in the page's language (the server's choice, else the browser's): French beside the English where they are
-// used, the other languages here, one line per English phrase (docs/translating.md). A piece of a
+// used, the other languages here, one line per English phrase (docs/dev/translating.md). A piece of a
 // sentence keeps its spaces, and says what follows it with a colon where the language orders the
 // sentence another way.
 const LANGS = ['de', 'es', 'pt', 'ja', 'zh'];
@@ -1996,6 +1996,7 @@ const WORDS = new Map([
   ["The value must fall on a step of ", ["Der Wert muss auf einem Schritt liegen von ", "El valor debe caer en un incremento de ", "O valor deve cair em um incremento de ", "値は次の刻みに合わせてください：", "值必须符合步长："]],
   ["The only value is ", ["Der einzige Wert ist ", "El único valor es ", "O único valor é ", "使用できる値は次の1つだけです：", "唯一的值为 "]],
   ["Text box (text not in the snapshot)", ["Textfeld (Text nicht im Snapshot)", "Cuadro de texto (el texto no está en la instantánea)", "Caixa de texto (texto ausente do instantâneo)", "テキストボックス（テキストはスナップショットにありません）", "文本框 (快照中没有文本)"]],
+  ["partly computed", ["teilweise berechnet", "calculado en parte", "calculado em parte", "一部のみ計算", "仅部分计算"]],
   ["filters ignored", ["Filter ignoriert", "filtros omitidos", "filtros ignorados", "フィルターを無視", "已忽略筛选器"]],
   ["Pending selection: click \"Apply all slicers\"", ["Ausstehende Auswahl: auf „Alle Datenschnitte anwenden“ klicken", "Selección pendiente: haga clic en «Aplicar todas las segmentaciones»", "Seleção pendente: clique em “Aplicar todas as segmentações de dados”", "保留中の選択：「すべてのスライサーを適用」をクリックしてください", "待处理的选择：请单击“应用所有切片器”"]],
   ["pending", ["ausstehend", "pendiente", "pendente", "保留中", "待处理"]],
@@ -2047,7 +2048,7 @@ const T = (fr, en) => {
 };
 // Generated visual text (auto titles, (Blank), Total, slicer All…) follows the snapshot's UI
 // language (`ui.strings`, M10.2); the viewer's own chrome follows the browser.
-const UI_KEYS = new Set(['and', 'list_separator', 'blank', 'total', 'all', 'multiple_selections', 'search', 'other', 'increase', 'decrease', 'goal', 'empty_visual', 'no_values', 'no_values_above_zero', 'no_items', 'visual_error', 'visual_error_calculation', 'visual_error_legend', 'visual_error_sparkline_group', 'visual_error_measure', 'visual_error_value', 'visual_error_too_large', 'visual_error_by_zero', 'cause_reading', 'cause_paused', 'cause_no_data', 'cause_memory', 'cause_time', 'cause_cancelled', 'cause_roles', 'cause_field', 'cause_source', 'cause_unsupported', 'cause_fault', 'no_filters_applied', 'negatives_not_drawn', 'first_rows_only', 'series_not_drawn', 'columns_not_drawn', 'lacks_order', 'lacks_totals', 'lacks_shares', 'lacks_items', 'lacks_sparklines', 'lacks_calculations', 'lacks_highlight', 'lacks_formatting', 'not_computed', 'infinity', 'open_in_desktop']);
+const UI_KEYS = new Set(['and', 'list_separator', 'blank', 'total', 'all', 'multiple_selections', 'search', 'other', 'increase', 'decrease', 'goal', 'empty_visual', 'no_values', 'no_values_above_zero', 'no_items', 'visual_error', 'visual_error_calculation', 'visual_error_legend', 'visual_error_sparkline_group', 'visual_error_measure', 'visual_error_value', 'visual_error_too_large', 'visual_error_by_zero', 'cause_reading', 'cause_paused', 'cause_no_data', 'cause_refresh_failed', 'cause_refresh_file', 'cause_memory', 'cause_time', 'cause_cancelled', 'cause_roles', 'cause_field', 'cause_source', 'cause_unsupported', 'cause_fault', 'no_filters_applied', 'negatives_not_drawn', 'first_rows_only', 'series_not_drawn', 'columns_not_drawn', 'lacks_order', 'lacks_totals', 'lacks_shares', 'lacks_items', 'lacks_sparklines', 'lacks_calculations', 'lacks_highlight', 'lacks_formatting', 'not_computed', 'infinity', 'open_in_desktop', 'cause_memory_machine']);
 function U(key, fr, en) {
   const st = isObj(S.snap) && isObj(S.snap.ui) && isObj(S.snap.ui.strings) ? S.snap.ui.strings : null;
   const x = st && UI_KEYS.has(key) ? st[key] : null;
@@ -2069,7 +2070,7 @@ const CLASSIC_TITLE = '#c8c8c8', CLASSIC_TITLE_PX = 12, CLASSIC_GOOD = '#3bb44a'
 const rd = x => Math.round(x * 10) / 10;
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
-// High contrast (docs/view-snapshot.md, "High contrast"): the page drawn by the renderer with the
+// High contrast (docs/dev/view-snapshot.md, "High contrast"): the page drawn by the renderer with the
 // app's high-contrast palette (`GET api/contrast/<page>`, as report.render {high_contrast} and the PDF
 // export draw it), its hit map clickable as a BIcraft visual's drawing. It follows the system
 // (`forced-colors: active`, `prefers-contrast: more`) until the reader turns it on or off.
@@ -2123,7 +2124,7 @@ function hcLayer(page, pi, pw, ph, pk) {
   else box.append(h('div', { class: 'hcnote', role: 'status' }, T('Dessin en contraste élevé…', 'Drawing in high contrast…')));
   return box;
 }
-// A visual that reads from right to left (`rtl`, docs/right-to-left.md): its part of the page as the
+// A visual that reads from right to left (`rtl`, docs/dev/right-to-left.md): its part of the page as the
 // renderer draws it (`GET api/drawn/<page>`), turned, in the box that keeps its buttons and menus. The
 // page is fetched once per snapshot and scroll position; until a new drawing comes the last one stays.
 const RTL = { snap: null, pk: '', s: '', state: '', d: null };
@@ -2261,9 +2262,9 @@ function nf(loc, o) {
   }
   return f;
 }
-// Arabic and Hebrew numbers and dates are written with the digits 0 to 9 and Gregorian years, as
+// Arabic, Hebrew, Persian, Pashto and Urdu numbers and dates are written with the digits 0 to 9 and Gregorian years, as
 // bicraft-locale writes them (docs/formats/locales.md), whatever the browser's custom is.
-const DIGITS = /^(ar|he)(-[A-Za-z]{2})?$/i;
+const DIGITS = /^(ar|he|fa|ps|ur)(-[A-Za-z]{2})?$/i;
 // The invisible marks a browser puts among them.
 const unmarked = s => s.replace(/[\u200e\u200f\u061c]/g, '');
 function locOf(culture) {
@@ -2702,6 +2703,9 @@ const MABBR = {
   'ar-DZ': 'جانفي فيفري مارس أفريل ماي جوان جويلية أوت سبتمبر أكتوبر نوفمبر ديسمبر',
   'ar-TN': 'جانفي فيفري مارس أفريل ماي جوان جويلية أوت سبتمبر أكتوبر نوفمبر ديسمبر',
   'he-IL': 'ינו׳ פבר׳ מרץ אפר׳ מאי יוני יולי אוג׳ ספט׳ אוק׳ נוב׳ דצמ׳',
+  'fa-IR': 'ژانویه فوریه مارس آوریل مه ژوئن ژوئیه اوت سپتامبر اکتبر نوامبر دسامبر',
+  'ur-PK': 'جنوری فروری مارچ اپریل مئی جون جولائی اگست ستمبر اکتوبر نومبر دسمبر',
+  'ps-AF': 'جنوري فبروري مارچ اپریل مۍ جون جولای اګست سېپتمبر اکتوبر نومبر دسمبر',
 };
 function monthNames(loc) {
   const c = str(loc).replace(/-u-.*$/, '').toLowerCase(), names = Object.keys(MABBR);
@@ -2748,6 +2752,7 @@ const AMPM = {
   'en-SG': ['am', 'pm'], 'hi-IN': ['पूर्वाह्न', 'अपराह्न'],
   'eu-ES': ['AM', 'PM'], 'gl-ES': ['a.m.', 'p.m.'], 'kk-KZ': ['AM', 'PM'], 'sr-Cyrl-RS': ['AM', 'PM'], 'th-TH': ['AM', 'PM'],
   'ar-SA': ['ص', 'م'], 'ar-EG': ['ص', 'م'], 'ar-AE': ['ص', 'م'], 'ar-MA': ['ص', 'م'], 'ar-JO': ['ص', 'م'], 'ar-DZ': ['ص', 'م'], 'ar-TN': ['ص', 'م'], 'he-IL': ['AM', 'PM'],
+  'fa-IR': ['ق.ظ.', 'ب.ظ.'], 'ur-PK': ['AM', 'PM'], 'ps-AF': ['غ.م.', 'غ.و.'],
 };
 function ampmOf(culture) {
   const c = str(culture).trim().replace(/_/g, '-').toLowerCase(), names = Object.keys(AMPM);
@@ -2879,6 +2884,9 @@ const DPAT = {
   'ar-DZ': ["dd/MM/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
   'ar-TN': ["dd/MM/yyyy", "dddd'، 'd' 'MMMM' 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
   'he-IL': ["dd/MM/yyyy", "dddd', 'd' ב'MMMM' 'yyyy", "H:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'fa-IR': ["yyyy/M/d", "dddd' 'd' 'MMMM' 'yyyy", "H:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'ur-PK': ["d/M/yyyy", "dddd'، 'd' 'MMMM'، 'yyyy", "h:mm:ss' 'tt", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
+  'ps-AF': ["yyyy/M/d", "dddd' د 'yyyy' د 'MMMM' 'd", "H:mm:ss", "dd'-'MMM'-'yy", "hh:mm' 'tt"],
 };
 // The date separator of the cultures bicraft-locale writes no `/` in (its data.rs): the exact culture,
 // else the first one of its language.
@@ -2944,6 +2952,7 @@ function plainDate(d, time, ctx) {
 // `whole`: the digits of a long whole number, as the engine gives them (`wholeOf`).
 function fmtCell(x, col, ctx, abbrev, whole) {
   if (x == null) return '';
+  if (typeof x === 'bigint') return fmtCell(Number(x), col, ctx, abbrev, String(x));
   if (whole && typeof x === 'number') { WHOLE = { n: x, t: whole }; try { return fmtVal(x, col, ctx, abbrev); } finally { WHOLE = null; } }
   if (typeof x === 'number') return fmtVal(x, col, ctx, abbrev);
   if (typeof x === 'boolean') return x ? 'True' : 'False';
@@ -3325,7 +3334,7 @@ function dataset(v, kind, ctx) {
         if (!Number.isInteger(o.r) || !Number.isInteger(o.c)) continue;
         const bar = obj(o.bar), bc = hexColor(bar.color, null), ic = obj(o.icon);
         styles.set(o.r + ':' + o.c, { bg: hexColor(o.bg, null), fg: hexColor(o.fg, null), fill: hexColor(o.fill, null), label: hexColor(o.label, null),
-          bar: bc ? { from: clamp(num(bar.from, 0), 0, 1), to: clamp(num(bar.to, 0), 0, 1), color: bc } : null,
+          bar: bc ? { from: clamp(num(bar.from, 0), 0, 1), to: clamp(num(bar.to, 0), 0, 1), color: bc, only: bar.only === true } : null,
           icon: /^[A-Za-z0-9_-]{1,100}$/.test(str(ic.name)) ? { name: str(ic.name), pos: str(ic.position), align: str(ic.align) } : null,
           url: webUrl(o.url) });
       }
@@ -3368,6 +3377,8 @@ const keyOf = x => typeof x + ':' + (x !== null && typeof x === 'object' ? safeJ
 function cmpRaw(a, b) {
   if (a == null || b == null) return a == null ? (b == null ? 0 : -1) : 1;
   if (typeof a === 'number' && typeof b === 'number') return a - b;
+  // (a long whole number with all its digits: matrixBody)
+  if (/^(number|bigint)$/.test(typeof a) && /^(number|bigint)$/.test(typeof b)) return a < b ? -1 : a > b ? 1 : 0;
   return String(a).localeCompare(String(b));
 }
 // The order of a column's values: the model's, which the engine gives (its language's collation
@@ -3628,7 +3639,7 @@ function multiplesOf(a, b, st) {
   for (let i = 0; i <= 60; i++) { const t = first + i * st; if (!(t <= b + st * 1e-6)) break; out.push(Math.abs(t) < st * 1e-9 ? 0 : t); }
   return out;
 }
-// Desktop's secondary value axis, a combo's lines (axes.rs `secondary`, docs/render.md "Secondary
+// Desktop's secondary value axis, a combo's lines (axes.rs `secondary`, docs/dev/render.md "Secondary
 // value axis"): made nice twice for 3.2 intervals, sparser ticks under 150 px, an end drawn in when
 // it is half a step or more from the data.
 function secondaryScale(lo, hi, len, ax) {
@@ -3678,7 +3689,7 @@ function mkBands(total, len, inner, minW, fluent2) {
   // Fluent 2's bars are a little wider on few categories (Desktop 2.161.732.0, `Bands::laid`)
   return bandsOf(n, total, step, fluent2 ? Math.max(len, 1) * (1 - inner) / (n + 2 * OUTER_PAD) : step * (1 - inner) * BAR_SLOT, OUTER_PAD * step, step * (1 - inner) / 2);
 }
-// The room beside a vertical chart's plot (axes.rs, docs/render.md "The plot's margins under Fluent 2"): its
+// The room beside a vertical chart's plot (axes.rs, docs/dev/render.md "The plot's margins under Fluent 2"): its
 // value axis' labels, the widest `w` px; without them; and at its right.
 const valueRoom = (ctx, w) => 10 + (ctx.fluent2 ? Math.ceil(w) : w), bareRoom = ctx => ctx.fluent2 ? 0 : 2, rightRoom = ctx => ctx.fluent2 ? 2 : 0;
 // Categories edge to edge, without outer padding: a column chart whose axes are both hidden
@@ -3697,7 +3708,7 @@ function cluster(group, m, ctx) { m = Math.max(1, m); if (!ctx.fluent2) return [
 // gets one (charts.rs); a column chart without axes: its plot's top and bottom, its scroll bar.
 const INSIDE_MARGIN = 7, MIN_INSIDE_BAR = 12.3, BARE = { top: 9, bottom: 1, scroll: 10, gap: 6 }, BARE_BAR = { t: BARE.scroll, track: '#f4f4f4', thumb: '#707070' };
 const stackGap = ctx => ctx.fluent2 ? 1 : 0;
-// Continuous category axes (the renderer's timeaxis.rs, docs/render.md "Continuous date axes"
+// Continuous category axes (the renderer's timeaxis.rs, docs/dev/render.md "Continuous date axes"
 // and "Continuous numeric axes"): a single date or number category column, unless the axis type
 // is Categorical, puts each category at its value. Dates are OLE serials (days).
 const serialOf = x => { const m = typeof x === 'string' ? ISO.exec(x) : null; if (!m) return null; const t = Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0)) / 864e5 + 25569; return Number.isFinite(t) ? t : null; };
@@ -4296,7 +4307,10 @@ const CAUSES = {
   reading: () => U('cause_reading', "Ses données n'ont pas encore été lues.", 'Its data has not been read yet.'),
   paused: () => U('cause_paused', "Ses données n'ont pas été lues : les visuels sont en pause.", 'Its data has not been read: the visuals are paused.'),
   no_data: () => U('cause_no_data', "Il n'y a pas encore de données : actualisez le rapport pour les charger.", 'There is no data yet: refresh the report to load it.'),
+  refresh_failed: () => U('cause_refresh_failed', "Il n'y a pas encore de données : la dernière actualisation a échoué.", 'There is no data yet: the last refresh failed.'),
+  refresh_file: () => U('cause_refresh_file', "Il n'y a pas encore de données : un fichier que l'actualisation doit lire est introuvable.", 'There is no data yet: a file that the refresh reads was not found.'),
   memory: () => U('cause_memory', "Ses données demandent plus de mémoire qu'il n'y en a pour elles.", 'Its data needs more memory than there is for it.'),
+  memory_machine: () => U('cause_memory_machine', "Ses données demandent plus de mémoire que les autres programmes n'en laissent. Fermez-en pour lui en donner davantage.", 'Its data needs more memory than the other programs leave. Close some of them to give it more.'),
   time: () => U('cause_time', 'Ses données sont trop longues à calculer.', 'Its data takes too long to compute.'),
   cancelled: () => U('cause_cancelled', 'La lecture de ses données a été annulée.', 'The reading of its data was cancelled.'),
   roles: () => U('cause_roles', "Les rôles de sécurité n'ont pas pu être appliqués.", 'The security roles could not be applied.'),
@@ -4311,7 +4325,8 @@ function withoutData(v) {
   const d = obj(v.data), status = str(d.status), cause = str(d.cause);
   if ((status === 'ok' && arr(d.columns).length) || !arr(v.fields).some(isObj)) return null;
   const why = Object.hasOwn(CAUSES, cause) ? cause : status === '' || status === 'pending' ? 'reading' : status === 'unavailable' ? 'no_data' : status === 'unsupported' ? 'unsupported' : null;
-  return { status: why === 'reading' || why === 'paused' ? 'pending' : why === 'no_data' ? 'no_data' : 'error', words: why ? CAUSES[why]() : clip(str(d.reason), 400), reason: clip(str(d.reason), 600) };
+  const none = why === 'no_data' || why === 'refresh_failed' || why === 'refresh_file';
+  return { status: why === 'reading' || why === 'paused' ? 'pending' : none ? 'no_data' : 'error', words: why ? CAUSES[why]() : clip(str(d.reason), 400), reason: clip(str(d.reason), 600) };
 }
 const CANNOT_SHOW = () => U('visual_error', 'Ce visuel ne peut pas afficher ses données', "This visual can't show its data");
 function withoutBody(box, ctx, v, l) {
@@ -5021,7 +5036,8 @@ function ribbonChart(ds, box, F, ctx, v) {
   const s = svgRoot(box.w, box.h, ctx);
   const cd = chartData(ds, ctx, { F, maxCats: MAX_SCROLLED_CATEGORIES }), ser = cd.series, n = cd.cats.length;
   if (!ser.length || !n) return sayNothing(box, ctx, v, ser.length ? 'no_values' : 'empty_visual', s);
-  const px = ctx.chartPx, lpx = px * 0.92, vpx = F.y.px || px;
+  const px = ctx.chartPx, lab = obj(F.raw.labels), own = Number.isFinite(lab.display_units) || Number.isFinite(lab.precision), cpx = F.x.px || px;
+  const lpx = Number.isFinite(lab.font_size) ? clamp(lab.font_size, 5, 72) * PT : px * 0.92, vpx = F.y.px || px;
   const legend = wantLegend(F, cd), beside = legend && sideLegend(F, ser, cd.legendName, box, ctx, false, (b, f) => ribbonChart(ds, b, f, ctx, v));
   if (beside) return beside;
   const [lt, lb] = legend ? legendRoom(F, ctx) : [0, 0];
@@ -5039,17 +5055,17 @@ function ribbonChart(ds, box, F, ctx, v) {
   const tpx = totals && Number.isFinite(tf.font_size) ? clamp(tf.font_size, 5, 72) * PT : lpx, showLab = F.labels === true;
   const t0 = lt + (totals ? tpx * 1.8 : showLab ? px * 1.4 : px), [place, cont] = ribbonPlaces(cd);
   // the columns of a plot starting at `l`, and the names under them: flat when they fit, else at 45°
-  const TURN = 0.71, widest = Math.min(Math.max(0, ...cd.cats.map(c => tw(c, px))), px * 14);
+  const TURN = 0.71, widest = Math.min(Math.max(0, ...cd.cats.map(c => tw(c, cpx))), cpx * 14);
   const lay = l => {
     const [step, cw, first] = ribbonColumns(r - l, n, cont, ctx.fluent2), across = step * (n - 1), band = n > 1 ? across / (n - 1) : step;
-    const flat = widest + px * 0.4 <= band, rot = !flat && !cont && band >= px * 1.1, len = Math.max(Math.min(widest, (span * 0.35 - px) / TURN), 0);
-    return { cw, first: l + first, across, band, rot, len, h: flat || !rot ? px * 1.8 : Math.max(px * 1.8, len * TURN + px),
-      every: Math.max(1, Math.ceil(rot ? px * 1.3 / band : Math.min(widest + px, px * 6) / band)) };
+    const flat = widest + cpx * 0.4 <= band, rot = !flat && !cont && band >= cpx * 1.1, len = Math.max(Math.min(widest, (span * 0.35 - cpx) / TURN), 0);
+    return { cw, first: l + first, across, band, rot, len, h: flat || !rot ? cpx * 1.8 : Math.max(cpx * 1.8, len * TURN + cpx),
+      every: Math.max(1, Math.ceil(rot ? cpx * 1.3 / band : Math.min(widest + cpx, cpx * 6) / band)) };
   };
   let l = axis ? Math.max(0, ...tl.map(t => tw(t, vpx))) + 10 : 0, G = lay(l);
   // a narrow visual's plot moves right for its first turned name
   for (let pass = 0; pass < 4 && F.x.show && G.rot; pass++) {
-    const over = (Math.min(tw(cd.cats[0], px), G.len) + lineH(px) / 2) * TURN - G.first - px * 0.2, to = Math.min(l + over + 0.5, box.w / 2);
+    const over = (Math.min(tw(cd.cats[0], cpx), G.len) + lineH(cpx) / 2) * TURN - G.first - cpx * 0.2, to = Math.min(l + over + 0.5, box.w / 2);
     if (over <= 0 || to <= l) break;
     l = to; G = lay(l);
   }
@@ -5089,7 +5105,7 @@ function ribbonChart(ds, box, F, ctx, v) {
       if (!lit) bars.append(el);
       else hlBar(bars, el, p ? svg('rect', { x: rd(x0), y: rd(Math.min(Y(p[0]), Y(p[1]))), width: rd(cw), height: rd(Math.max(Math.abs(Y(p[0]) - Y(p[1])), 0.5)), fill }) : null);
       if (!showLab || hh <= lpx * 1.2) continue;
-      const t = fmtVal(e <= 0 ? a - e : e - a, ser[j].col, ctx, true);
+      const val = e <= 0 ? a - e : e - a, t = own ? lblText(val, ser[j].col, F, ctx) : fmtVal(val, ser[j].col, ctx, true);
       // on its segment whole, or not at all
       if (tw(t, lpx) <= cw) labels.push(tx(cx(i), (ya + ye) / 2, t, Object.assign({ 'font-size': rd(lpx), fill: onColor(fill) }, MID)));
     }
@@ -5102,8 +5118,8 @@ function ribbonChart(ds, box, F, ctx, v) {
   });
   if (F.x.show) for (let i = 0; i < n; i += G.every) {
     const c = cd.cats[i], x = cx(i);
-    if (G.rot) s.append(tx(0, 0, fitText(c, Math.min(G.len, Math.max((x + px * 0.2) / TURN - lineH(px) / 2, px)), px), { 'text-anchor': 'end', 'dominant-baseline': 'central', transform: 'translate(' + rd(x + px * 0.2) + ' ' + rd(bb + px * 0.6) + ') rotate(-45)' }));
-    else { const t = fitText(c, G.band * G.every - 2, px); s.append(tx(Math.max(x, tw(t, px) / 2), bb + px * 0.85, t, MID)); }
+    if (G.rot) s.append(tx(0, 0, fitText(c, Math.min(G.len, Math.max((x + cpx * 0.2) / TURN - lineH(cpx) / 2, cpx)), cpx), { 'font-size': rd(cpx), 'text-anchor': 'end', 'dominant-baseline': 'central', transform: 'translate(' + rd(x + cpx * 0.2) + ' ' + rd(bb + cpx * 0.6) + ') rotate(-45)' }));
+    else { const t = fitText(c, G.band * G.every - 2, cpx); s.append(tx(Math.max(x, tw(t, cpx) / 2), bb + cpx * 0.85, t, Object.assign({ 'font-size': rd(cpx) }, MID))); }
   }
   if (xTH) s.append(tx((l + r) / 2, box.h - lb - px * 0.55, fitText(ctitle, r - l, px), Object.assign({ fill: ctx.fg2 }, MID)));
   return s;
@@ -5211,7 +5227,8 @@ function lineChart(ds, box, F, ctx, v, o) {
   const ctitle = axisTitle(F.x, cd.catName);
   const ytitle = axisTitle(F.y, cd.legendName ? lcol.name : joinAnd(leftS.slice(0, 3).map(x => x.name)));
   const xTH = ctitle ? px * 1.5 : 0, yTW = ytitle ? px * 1.5 : 0;
-  const lpx = px, lh = lineH(lpx);
+  // each series' labels at the size it is given
+  const lpxOf = j => (styles[j] && styles[j].px) || px, lpx = Math.max(px, ...styles.map((q, j) => q.show ? lpxOf(j) : px)), lh = lineH(lpx);
   const t0 = lt + (F.y.show ? lineH(vpx) / 2 + 2.5 : 4) + (lineLab && !colS.length ? lh : 0);
   const reserve = colOut ? lh + 8 : 0, ch = Math.max(1, box.h - lt - lb);
   const cont = !!ca && !colS.length;
@@ -5221,7 +5238,7 @@ function lineChart(ds, box, F, ctx, v, o) {
   // the names at the lines' ends: never more than a third of the visual
   const ends = endLabels(F, ctx, lineS), endW = ends ? Math.min(ends.width, box.w / 3) : 0;
   // lines and areas over a categorical axis scroll past the least category width as columns do
-  // (Desktop 2.161.851.0, docs/render.md "Categories past the plot's width")
+  // (Desktop 2.161.851.0, docs/dev/render.md "Categories past the plot's width")
   const ip = innerPad(F), minw = minCat(F);
   // where the first value sits and the px per unit: value t at l + a + (t - lo) * s
   const tmap = (l, r) => cont ? [10.5, Math.max(1, r - l - 21) / (ca.hi - ca.lo)] : (([sc, bar]) => [0.5 + bar / 2, sc])(contScale(ca, r - l, ip));
@@ -5291,11 +5308,12 @@ function lineChart(ds, box, F, ctx, v, o) {
         const st = styles[all.indexOf(se)];
         if (!st || !st.show) return;
         const topY = Math.min(ya, yb), baseY = Math.max(ya, yb), pos = st.pos || (o.stacked ? 'inCenter' : 'out'), inside = pos !== 'out';
+        const lpx = lpxOf(all.indexOf(se)), lh = lineH(lpx), more = (lpx - px) / 2;
         if (inside && baseY - topY < (o.stacked ? minSegment(st, lpx) : lh * 0.85)) return;
         let t = labelText(x, serCol(se, i), st, unitL, ctx);
         if (inside) t = fitValue(t, bw - INSIDE_MARGIN, lpx);
         if (!t) return;
-        const ly = pos === 'out' ? topY - 9 : pos === 'inEnd' ? topY + lh / 2 + 5.4 : pos === 'inCenter' ? (topY + baseY) / 2 : baseY - 12.5;
+        const ly = pos === 'out' ? topY - 9 - more : pos === 'inEnd' ? topY + lh / 2 + 5.4 : pos === 'inCenter' ? (topY + baseY) / 2 : baseY - 12.5 - more;
         labels.push({ x: bx + bw / 2, y: ly, text: t, anchor: 'middle', bg: st.bg, px: lpx, color: (se.lpts && se.lpts[i]) || (inside ? insideColor(st, ctx) : st.color || ctx.muted) });
       });
     }
@@ -5362,13 +5380,14 @@ function lineChart(ds, box, F, ctx, v, o) {
         if (hl !== undefined && st.rows.length < 12) { st.rows.push([T('Surligné', 'Highlighted'), hl == null ? U('blank', '(Vide)', '(Blank)') : fmtCell(hl, serCol(se, p[2]), ctx)]); st.marks.push(null); }
       }
     }
-    if (st.show && !o.stacked && band > lpx * 2) {
-      const unit = dual ? unitR : unitL;
+    if (st.show && !o.stacked && band > lpxOf(all.indexOf(se)) * 2) {
+      // a point's label keeps its distance whatever its size
+      const unit = dual ? unitR : unitL, lpx = lpxOf(all.indexOf(se)), lh = lineH(lpx), off = 9 + (lpx - px) / 2;
       for (let i = s0; i < s1; i++) {
         const x = se.vals[i];
-        if (x != null) labels.push({ x: X(i), y: Y(x) - 9 - (ls.marker || 0) * 0.5, text: labelText(x, serCol(se, i), st, unit, ctx), anchor: 'middle', bg: st.bg, px: lpx, color: (se.lpts && se.lpts[i]) || st.color || ctx.muted,
+        if (x != null) labels.push({ x: X(i), y: Y(x) - off - (ls.marker || 0) * 0.5, text: labelText(x, serCol(se, i), st, unit, ctx), anchor: 'middle', bg: st.bg, px: lpx, color: (se.lpts && se.lpts[i]) || st.color || ctx.muted,
           // under its point when another label is above it (a combo's columns are there)
-          other: !colS.length && Y(x) + 9 + (ls.marker || 0) * 0.5 + lh / 2 <= bb ? Y(x) + 9 + (ls.marker || 0) * 0.5 : null });
+          other: !colS.length && Y(x) + off + (ls.marker || 0) * 0.5 + lh / 2 <= bb ? Y(x) + off + (ls.marker || 0) * 0.5 : null });
       }
     }
   }
@@ -5456,7 +5475,7 @@ function sliceParts(x, v, share, style, F, ctx) {
     default: return [x.name, ''];
   }
 }
-// Fluent 2's pie labels, where Desktop 2.161.732.0 puts them (pie_labels.rs, docs/render.md "Pie and donut
+// Fluent 2's pie labels, where Desktop 2.161.732.0 puts them (pie_labels.rs, docs/dev/render.md "Pie and donut
 // labels"): a leader from just outside the arc, bent outward and then run across, the text after it. A label
 // that does not fit at its slice's middle moves a quarter of the slice along, wraps onto two lines, is cut at the
 // plot's edge, or is left out. In radii: where a leader starts and bends; in px: its run, the gap to the text and
@@ -5648,12 +5667,10 @@ function pieChart(ds, box, F, ctx, v, o) {
   // collision avoidance per side: drop the smallest slices' labels until they fit, then spread
   const top = vy - 2, bottom = vy + vh + 2;
   for (const right of [false, true]) {
-    for (let guard = 0; guard < 100; guard++) {
-      const side = labels.filter(l => l.right === right);
-      if (!side.length || side.reduce((t, l) => t + l.h + 1, 0) <= bottom - top) break;
-      const small = side.reduce((m, l) => l.v < m.v ? l : m);
-      labels = labels.filter(l => l !== small);
-    }
+    const side = labels.filter(l => l.right === right).sort((p, q) => p.v - q.v), dropped = new Set();
+    let high = side.reduce((t, l) => t + l.h + 1, 0);
+    for (const l of side) { if (high <= bottom - top) break; dropped.add(l); high -= l.h + 1; }
+    labels = labels.filter(l => !dropped.has(l));
     const idx = labels.filter(l => l.right === right).sort((p, q) => p.y - q.y);
     let prev = null;
     for (const l of idx) { l.y = Math.max(l.y, prev ? prev.y + (prev.h + l.h) / 2 + 1 : top + l.h / 2); prev = l; }
@@ -5724,7 +5741,7 @@ function gaugeChart(ds, box, F, ctx, v) {
   if (!(R >= 6)) return P.el;
   const inner = R - R * 0.3, cx = vw / 2;
   P.s.append(svg('path', { d: annulus(cx, cy, inner, R, PI, PI * 2), fill: ctx.track }));
-  if (ang(value) > PI + 1e-3) P.s.append(svg('path', { d: annulus(cx, cy, inner, R, PI, ang(value)), fill: ctx.colors[0] }));
+  if (ang(value) > PI + 1e-3) P.s.append(svg('path', { d: annulus(cx, cy, inner, R, PI, ang(value)), fill: hexColor(g.fill_color, ctx.colors[0]) }));
   const spx = 10.67 * 0.92, lab = obj(F.raw.labels), lcolor = hexColor(lab.color, ctx.muted), scale = Math.max(Math.abs(lo), Math.abs(hi));
   // the target label's box: an end's label under it is left out
   let over = null;
@@ -5799,6 +5816,7 @@ function fmtKpi(n, col, ctx, units, precision) {
 }
 // A classic KPI's value size without `indicator.fontSize` (page px).
 const KPI_VALUE_PX = 59.7;
+const KPI_SEEN_W = 180; // (narrower than any seen in Desktop: whole there, parts.rs)
 // Under Fluent 2: the value, the goal, and how far the goal's centre is under the value's line box's.
 const KPI_FLUENT2 = { value: 28, goal: 16.8, dy: 23 };
 // KPI (parts.rs `kpi_chart`): the trend area (none when flat), the value (classic: a fixed
@@ -5817,9 +5835,12 @@ function kpiChart(ds, box, F, ctx, v) {
   const gi = ds.cols.findIndex(c => c.rc === 'goal');
   let goal = null;
   if (gi >= 0) for (let k = ds.rows.length - 1; k >= 0; k--) { const x = ds.rows[k][gi]; if (finite(x)) { goal = x; goalRow = ds.rows[k]; break; } }
+  // the colours the visual sets (`format.kpi`): the status's, the value's, the goal's, the distance's
+  const own = (k, d) => hexColor(obj(F.raw.kpi)[k], d);
   const low = obj(F.raw.kpi).low_is_good === true;
   const status = goal != null && value != null ? (low ? value <= goal : value >= goal) : null;
-  const color = status === true ? ctx.good : status === false ? ctx.kpiBad : ctx.fg, alpha = status == null ? 0.15 : 0.2;
+  const good = own('good_color', ctx.good);
+  const color = status === true ? value === goal ? own('neutral_color', good) : good : status === false ? own('bad_color', ctx.kpiBad) : ctx.fg, alpha = status == null ? 0.15 : 0.2;
   const px = ctx.fluent2 ? KPI_FLUENT2.goal : 10.67, gwt = ctx.fluent2 ? 400 : 600, n = se.vals.length;
   const pts = se.vals.map((x, i) => [i, x]).filter(p => finite(p[1]));
   let lo = Infinity, hi = -Infinity;
@@ -5836,11 +5857,12 @@ function kpiChart(ds, box, F, ctx, v) {
   const text = value == null ? BLANK() : fmtKpi(value, vcol, ctx, finite(ind.display_units) ? ind.display_units : null, prec);
   const wt = ctx.classic ? 300 : 600, per = Math.max(tw(text, 10, wt), 1) / 10;
   const sizePt = finite(ind.font_size) ? ind.font_size : null;
-  const vpx = sizePt != null ? clamp(sizePt * PT, 6, 200) : ctx.classic ? KPI_VALUE_PX : ctx.fluent2 ? Math.max(Math.min(KPI_FLUENT2.value, box.w * 0.8 / per), 6) : clamp(Math.min(box.h * 0.19, box.w * 0.8 / per), 6, 72);
+  const whole = ctx.classic && box.w < KPI_SEEN_W ? Math.max(Math.min(KPI_VALUE_PX, box.w / (per + (status != null ? 0.194 : 0))), 6) : null;
+  const vpx = sizePt != null ? clamp(sizePt * PT, 6, 200) : whole != null ? whole : ctx.classic ? KPI_VALUE_PX : ctx.fluent2 ? Math.max(Math.min(KPI_FLUENT2.value, box.w * 0.8 / per), 6) : clamp(Math.min(box.h * 0.19, box.w * 0.8 / per), 6, 72);
   const mid = ctx.classic && sizePt == null ? box.h * 0.519 - 1.7 : box.h / 2;
   const vc = goal != null ? mid - vpx * 0.12 : mid;
   const cx = ctx.classic && status != null ? box.w / 2 - vpx * 0.097 : box.w / 2;
-  pText(P, cx, vc + vpx * 0.35, text, vpx, status != null ? color : ctx.fg, { anchor: 'middle', wt, base: true });
+  pText(P, cx, vc + vpx * 0.35, text, vpx, own('color', status != null ? color : ctx.fg), { anchor: 'middle', wt, base: true });
   // the status icon after the value: a check mark, or "!" drawn as a shape
   if (status != null) {
     const ix = cx + tw(text, vpx, wt) / 2 + vpx * 0.06, iy = vc - vpx * 0.2, s = vpx * 0.2, bw = Math.max(vpx * 0.035, 1);
@@ -5865,11 +5887,11 @@ function kpiChart(ds, box, F, ctx, v) {
     }
     // two runs, "Goal: …" and "(±x %)", centred together (Desktop's two text nodes)
     const whole = dist ? head + ' ' + dist : head, y = ctx.fluent2 ? vc + vpx * (0.35 - SEGOE_MID) + KPI_FLUENT2.dy : vc + vpx * 0.57, fullW = tw(whole, px, gwt);
-    if (!dist || fullW > box.w - 4) pText(P, box.w / 2, y, fitText(whole, box.w - 4, px, gwt), px, ctx.fg, { anchor: 'middle', wt: gwt });
+    if (!dist || fullW > box.w - 4) pText(P, box.w / 2, y, fitText(whole, box.w - 4, px, gwt), px, own('goal_color', ctx.fg), { anchor: 'middle', wt: gwt });
     else {
       const x0 = box.w / 2 - fullW / 2;
-      pText(P, x0, y, head, px, ctx.fg, { wt: gwt });
-      pText(P, x0 + tw(head + ' ', px, gwt), y, dist, px, ctx.fg, { wt: gwt });
+      pText(P, x0, y, head, px, own('goal_color', ctx.fg), { wt: gwt });
+      pText(P, x0 + tw(head + ' ', px, gwt), y, dist, px, own('distance_color', ctx.fg), { wt: gwt });
     }
   }
   return P.el;
@@ -6092,9 +6114,11 @@ function waterfallChart(ds, box, F, ctx, v) {
   const total = U('total', 'Total', 'Total');
   if (!broken) steps.push({ name: total, a: 0, b: run, x: run, kind: 'total', cat: cd.cats.length });
   const px = ctx.chartPx, n = steps.length;
+  // the steps' own colours, else the theme's
+  const own = (k, d) => hexColor(obj(F.raw.waterfall)[k], d), rise = own('increase_color', ctx.good), fall = own('decrease_color', ctx.bad), whole = own('total_color', ctx.colors[0]), rest = own('other_color', WATERFALL_OTHER);
   // Desktop's waterfall legend: increase, decrease, total (and Other with a breakdown)
-  const legend = [{ name: U('increase', 'Augmentation', 'Increase'), color: ctx.good }, { name: U('decrease', 'Diminution', 'Decrease'), color: ctx.bad }, { name: total, color: ctx.colors[0] }];
-  if (broken) legend.push({ name: U('other', 'Autre', 'Other'), color: WATERFALL_OTHER });
+  const legend = [{ name: U('increase', 'Augmentation', 'Increase'), color: rise }, { name: U('decrease', 'Diminution', 'Decrease'), color: fall }, { name: total, color: whole }];
+  if (broken) legend.push({ name: U('other', 'Autre', 'Other'), color: rest });
   const showLegend = F.legend.show !== false, beside = showLegend && sideLegend(F, legend, '', box, ctx, false, (b, f) => waterfallChart(ds, b, f, ctx, v));
   if (beside) return beside;
   const [lt, lb] = showLegend ? legendRoom(F, ctx) : [0, 0];
@@ -6134,7 +6158,7 @@ function waterfallChart(ds, box, F, ctx, v) {
   const gw = bands.bar, bcol = ds.cols.find(c => /^breakdown$/i.test(c.role));
   for (let i = bands.from; i < bands.end(); i++) {
     const st = steps[i], ya = Y(st.a), yb = Y(st.b), x0 = l + bands.x(i);
-    const fill = st.kind === 'total' || st.kind === 'column' ? ctx.colors[0] : st.kind === 'other' ? WATERFALL_OTHER : st.x >= 0 ? ctx.good : ctx.bad;
+    const fill = st.kind === 'total' || st.kind === 'column' ? whole : st.kind === 'other' ? rest : st.x >= 0 ? rise : fall;
     const bar = svg('rect', { x: rd(x0), y: rd(Math.min(ya, yb)), width: rd(gw), height: rd(Math.max(Math.abs(ya - yb), 0.5)), fill });
     // a category's step is a data point (the total is not); the selection fades the others; a
     // breakdown step's tip: its category, its item and its change
@@ -6164,7 +6188,7 @@ function waterfallChart(ds, box, F, ctx, v) {
 // only when the report turns data labels on. With details (a second category column) each tile sits
 // in its group's block and takes its colour, the groups largest first, as the legend lists them.
 const TREEMAP_FLUENT2 = { px: 14, detail: 12.67, at: [5, 3.66] };
-function treemapGroups(ds, cd, items, ctx) {
+function treemapGroups(ds, cd, se, items, ctx) {
   if (!cd.more.length) return null;
   const groups = new Map();
   items.forEach((it, k) => {
@@ -6174,7 +6198,7 @@ function treemapGroups(ds, cd, items, ctx) {
     g.v += it.v; g.at.push(k);
   });
   const list = [...groups.values()].sort((a, b) => b.v - a.v);
-  list.forEach((g, i) => { g.color = ctx.colors[i % ctx.colors.length]; for (const k of g.at) items[k].color = g.color; });
+  list.forEach((g, i) => { g.color = (se.pts && se.pts[items[g.at[0]].i]) || ctx.colors[i % ctx.colors.length]; for (const k of g.at) items[k].color = g.color; });
   return list;
 }
 function treemapChart(ds, box, F, ctx, v) {
@@ -6187,7 +6211,7 @@ function treemapChart(ds, box, F, ctx, v) {
   if (!items.length || !(total > 0)) return sayNothing(box, ctx, v, 'no_values_above_zero', s);
   // stable descending sort (d3 pops the largest of an ascending sort)
   items.sort((a, b) => b.v - a.v);
-  const groups = treemapGroups(ds, cd, items, ctx), named = groups || items;
+  const groups = treemapGroups(ds, cd, se, items, ctx), named = groups || items;
   const beside = F.legend.show === true && sideLegend(F, named, cd.catName, box, ctx, false, (b, f) => treemapChart(ds, b, f, ctx, v));
   if (beside) return beside;
   const [lt, lb] = F.legend.show === true && legendFits(F, ctx, box) ? placeLegend(s, F, named, cd.catName, box, ctx) : [0, 0], th = Math.max(1, box.h - lt - lb);
@@ -6202,7 +6226,8 @@ function treemapChart(ds, box, F, ctx, v) {
     blocks.push([g.name, gx, gy, gw, gh]);
   } else rects = squarify(areas(items), 0, lt, box.w, th);
   // (500 has no Segoe UI face: the browser would fall back to regular, the renderer to semibold)
-  const px = ctx.fluent2 ? TREEMAP_FLUENT2.px : 12, dpx = ctx.fluent2 ? TREEMAP_FLUENT2.detail : px, lw = ctx.fluent2 ? 400 : 600, vcolor = hexColor(obj(F.raw.labels).color, null);
+  const own = o => Number.isFinite(o.font_size) ? clamp(o.font_size, 5, 72) * PT : null, nameset = own(obj(F.raw.category_labels)), vset = own(obj(F.raw.labels));
+  const px = nameset || (ctx.fluent2 ? TREEMAP_FLUENT2.px : 12), dpx = nameset || (ctx.fluent2 ? TREEMAP_FLUENT2.detail : px), lw = ctx.fluent2 ? 400 : 600, vcolor = hexColor(obj(F.raw.labels).color, null);
   const say = (x, y, t, size, wt, fill) => s.append(tx(x, y, t, { 'font-size': rd(size), 'font-weight': wt === 400 ? null : wt, fill, 'dominant-baseline': 'central' }));
   for (const [k, rx, ry, rw, rh] of rects) {
     const it = items[k];
@@ -6211,17 +6236,17 @@ function treemapChart(ds, box, F, ctx, v) {
     const hx = hv(se, it.i);
     if (hx === undefined) s.append(el);
     else { const f = finite(hx) && it.v > 0 ? clamp(hx / it.v, 0, 1) : 0, hh2 = Math.max(rh - 1.5, 0.5) * f; hlBar(s, el, f > 0 ? svg('rect', { x: rd(rx), y: rd(ry + Math.max(rh - 1.5, 0.5) - hh2), width: rd(Math.max(rw - 1.5, 0.5)), height: rd(hh2), fill: it.color }) : null); }
-    const value = (y, size) => say(rx + px * 0.55, y, fitText(lblText(it.v, serCol(se, it.i), F, ctx), rw - size / 0.85 * 1.1, size), size, 400, vcolor || ctx.bg);
+    const value = (y, of) => { const size = vset || of * 0.85; say(rx + px * 0.55, y, fitText(lblText(it.v, serCol(se, it.i), F, ctx), rw - of * 1.1, size), size, 400, vcolor || ctx.bg); };
     if (groups) {
       // a detail's name at its tile's bottom left, its value above it, both under its group's name
       const room = rh - (underName.has(k) ? px * 2.1 : 0), base = ry + rh - dpx * 0.9;
       if (rw > dpx * 3 && room > dpx * 1.6) {
         say(rx + px * 0.55, base, fitText(cd.more.map((c, j) => fmtCell(cd.rawMore[it.i][j], ds.cols[c], ctx) || BLANK()).join(' '), rw - dpx * 1.1, dpx), dpx, 400, ctx.bg);
-        if (room > dpx * 4 && F.labels === true) value(base - dpx * 1.2, dpx * 0.85);
+        if (room > dpx * 4 && F.labels === true) value(base - dpx * 1.2, dpx);
       }
     } else if (rw > px * 3 && rh > px * 1.6) {
       say(rx + px * 0.55, ry + px * 1.05, fitText(it.name, rw - px * 1.1, px, lw), px, lw, ctx.bg);
-      if (rh > px * 3 && F.labels === true) value(ry + rh - 9, px * 0.85);
+      if (rh > px * 3 && F.labels === true) value(ry + rh - Math.max((vset || px * 0.85) * 0.7, 9), px);
     }
   }
   const [dx, dy] = ctx.fluent2 ? [TREEMAP_FLUENT2.at[0], TREEMAP_FLUENT2.at[1] + px * 2 / 3] : [px * 0.55, px * 1.05];
@@ -6303,8 +6328,8 @@ function scatterChart(ds, box, F, ctx, v) {
   if (xTitle) s.append(tx((L + R) / 2, box.h - lb - xpx * 0.55, fitText(cols[xi].name, R - L, xpx), Object.assign({ 'font-size': rd(xpx), fill: F.x.titleColor || ctx.fg2 }, MID)));
   if (yTitle) s.append(tx(0, 0, fitText(cols[yi].name, B - T0, ypx), Object.assign({ 'font-size': rd(ypx), fill: F.y.titleColor || ctx.fg2, transform: 'translate(' + rd(ypx * 0.7) + ' ' + rd((T0 + B) / 2) + ') rotate(-90)' }, MID)));
   const X = x => L + tkX.f(x) * (R - L), Y = y => B - tkY.f(y) * (B - T0);
-  tkY.ticks.forEach((t, k) => { if (F.y.grid) s.append(svg('line', Object.assign({ x1: rd(L), x2: rd(R), y1: rd(Y(t)), y2: rd(Y(t)) }, gridOf(F.y, ctx)))); if (tlY[k]) s.append(tx(L - ypx * 0.4, Y(t), tlY[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(ypx) })); });
-  tkX.ticks.forEach((t, k) => { if (F.x.grid) s.append(svg('line', Object.assign({ x1: rd(X(t)), x2: rd(X(t)), y1: rd(T0), y2: rd(B) }, gridOf(F.x.gridColor ? F.x : F.y, ctx)))); if (F.x.show && k % everyX === 0) s.append(tx(X(t), B + xpx * 0.85, tlX[k], Object.assign({ 'font-size': rd(xpx) }, MID))); });
+  tkY.ticks.forEach((t, k) => { if (F.y.grid) s.append(svg('line', Object.assign({ x1: rd(L), x2: rd(R), y1: rd(Y(t)), y2: rd(Y(t)) }, gridOf(F.y, ctx)))); if (tlY[k]) s.append(tx(L - ypx * 0.4, Y(t), tlY[k], { 'text-anchor': 'end', 'dominant-baseline': 'central', 'font-size': rd(ypx), fill: F.y.color || ctx.muted })); });
+  tkX.ticks.forEach((t, k) => { if (F.x.grid) s.append(svg('line', Object.assign({ x1: rd(X(t)), x2: rd(X(t)), y1: rd(T0), y2: rd(B) }, gridOf(F.x.gridColor ? F.x : F.y, ctx)))); if (F.x.show && k % everyX === 0) s.append(tx(X(t), B + xpx * 0.85, tlX[k], Object.assign({ 'font-size': rd(xpx), fill: F.x.color || ctx.muted }, MID))); });
   // symmetry shading: the plot above y = x and below it, under the points
   const kindOf = k => F.lines.find(l => str(l.kind) === k), sh = kindOf('symmetry_shading');
   if (sh) for (const [key, sign, c] of [['upper_color', 1, ctx.colors[0]], ['lower_color', -1, ctx.colors[1 % ctx.colors.length]]]) {
@@ -6469,16 +6494,20 @@ function cardBody(ds, box, F, ctx) {
   if (vi < 0) vi = 0;
   const cf = ds.styles && ds.styles.get('0:' + vi);
   const col = cellCol(rows[0], vi, cols[vi]), raw = rows.length ? rows[0][vi] : null;
-  const text = raw == null ? BLANK() : fmtCell(raw, col, ctx, true) || BLANK();
+  // the callout's and the category label's settings (`format.labels`, `format.category_labels`)
+  const lo = obj(F.raw.labels), cat = obj(F.raw.category_labels), size = o => finite(o.font_size) ? clamp(o.font_size, 4, 200) * PT : null;
+  const units = finite(lo.display_units) && lo.display_units !== 0 ? lo.display_units : null, prec = finite(lo.precision) ? Math.floor(clamp(lo.precision, 0, 10)) : null;
+  const text = raw == null ? BLANK() : (finite(raw) && (units != null || prec != null) ? fmtLabel(raw, col, ctx, units, prec) : fmtCell(raw, col, ctx, true)) || BLANK();
   const label = col ? col.name : '';
   // Desktop's defaults: callout 27 pt (36 px), category label 12 pt (16 px)
-  const lpx = clamp(box.h * 0.15, 8, 16), showL = !!label && box.h > lpx * 3;
-  const face = dinFace(ctx), per = Math.max(faceW(text, 10, face, 400), 1) / 10;
-  const vpx = clamp(Math.min((box.h - (showL ? lpx * 1.5 : 0)) * 0.78, box.w * 0.92 / per), 6, 36);
+  const lpx = size(cat) ?? clamp(box.h * 0.15, 8, 16), showL = !!label && cat.show !== false && box.h > lpx * 3;
+  const face = str(lo.font_family) ? { family: safeFont(lo.font_family), k: 1 } : dinFace(ctx), per = Math.max(faceW(text, 10, face, 400), 1) / 10;
+  // a size the report sets is kept, only narrowed to the card's width
+  const set = size(lo), vpx = set != null ? clamp(Math.min(set, box.w * 0.92 / per), 4, 200) : clamp(Math.min((box.h - (showL ? lpx * 1.5 : 0)) * 0.78, box.w * 0.92 / per), 6, 36);
   const block = vpx * 1.1 + (showL ? lpx * 1.25 + lpx * 0.25 : 0), top = (box.h - block) / 2;
   const P = plane(box.w, box.h);
-  pText(P, box.w / 2, top + vpx * 0.55, text, vpx, (cf && cf.fg) || ctx.fg, { anchor: 'middle', family: face.family, k: face.k });
-  if (showL) pText(P, box.w / 2, top + vpx * 1.1 + lpx * 0.25 + lpx * 0.625, fitText(label, box.w, lpx), lpx, ctx.muted, { anchor: 'middle' });
+  pText(P, box.w / 2, top + vpx * 0.55, text, vpx, (cf && cf.fg) || hexColor(lo.color, ctx.fg), { anchor: 'middle', family: face.family, k: face.k });
+  if (showL) pText(P, box.w / 2, top + vpx * 1.1 + lpx * 0.25 + lpx * 0.625, fitText(label, box.w, lpx), lpx, hexColor(cat.color, ctx.muted), { anchor: 'middle' });
   return P.el;
 }
 // The new card under Fluent 2 (bodies.rs `FLUENT2_TILE_*`): framed tiles side by side.
@@ -6912,7 +6941,7 @@ function gridTable(box, ctx, heads, body, total, top, rowHeader, lay) {
     const fw = c.bold ? Math.max(wt, 700) : wt, leftPad = pad + (c.ind || 0) * STEP_INDENT + (c.btn ? matrixButton(P, c, x + pad + (c.ind || 0) * STEP_INDENT, y, hh, px, color) : 0), isz = px;
     const only = !!c.icon && c.icon.pos === 'only', after = !!c.icon && c.icon.pos === 'after';
     const avail = w - leftPad - pad - (c.icon && !only ? isz + px * 0.3 : 0);
-    const t = only ? '' : fitText(c.t, avail, cpx, fw), twd = tw(t, cpx, fw);
+    const t = only || (c.bar && c.bar.only) ? '' : fitText(c.t, avail, cpx, fw), twd = tw(t, cpx, fw);
     const cw = twd + (c.icon ? isz + (only ? 0 : px * 0.3) : 0);
     let cx = al === 'right' ? x + w - pad - cw : al === 'center' ? x + (w - cw) / 2 : x + leftPad;
     const cy = y + hh / 2;
@@ -7062,7 +7091,7 @@ function expansionOf(v) {
     toggled: new Set(arr(v.toggled).slice(0, 2000).filter(Array.isArray).map(p => pathKey(p.slice(0, 8)))) };
 }
 // Whether the member at `p` (top value first) of an `n`-level hierarchy shows its children.
-const expandedIn = (e, p, n) => p.length > 0 && p.length < n && (e.open[p.length - 1] === true) !== e.toggled.has(pathKey(p));
+const expandedIn = (e, p, n) => p.length > 0 && p.length < n && (e.open[p.length - 1] === true) !== e.toggled.has(pathKey(p.map(x => typeof x === 'bigint' ? Number(x) : x)));
 const levelTotals = v => arr(v).slice(0, 8).map(l => ({ show: obj(l).show !== false, label: typeof obj(l).label === 'string' ? l.label.slice(0, 200) : null }));
 function matrixBody(ds, box, F, ctx, v) {
   const cols = ds.cols, rows = ds.rows;
@@ -7092,8 +7121,11 @@ function matrixBody(ds, box, F, ctx, v) {
   // the cube: every (row depth, column depth) level keyed by member path
   const cells = new Map(), order = new Map(), sent = new Set();
   const ck3 = (r, c, key) => r + '|' + c + '|' + key;
-  const path = (row, r, c) => pathKey(rI.slice(0, r).concat(cI.slice(0, c)).map(i => row[i]));
-  const prefix = (row, ix, d) => ix.slice(0, d).map(i => row[i] === undefined ? null : row[i]);
+  // a member: a long whole number with all its digits, two of which may share the nearest double
+  const member = (row, i) => { const w = wholeOf(row, i); return w ? BigInt(w) : row[i] === undefined ? null : row[i]; };
+  const inDigits = x => typeof x === 'bigint' ? String(x) : x === undefined ? null : x;
+  const path = (row, r, c) => pathKey(rI.slice(0, r).concat(cI.slice(0, c)).map(i => member(row, i)));
+  const prefix = (row, ix, d) => ix.slice(0, d).map(i => member(row, i));
   rows.forEach((row, k) => { const key = ck3(nr, nc, path(row, nr, nc)); if (!cells.has(key)) cells.set(key, [row, k]); });
   for (const l of arr(ds.subtotals)) {
     if (l.rows > nr || l.cols > nc || (l.rows === nr && l.cols === nc)) continue;
@@ -7229,15 +7261,15 @@ function matrixBody(ds, box, F, ctx, v) {
   const ixOnM = !!v;
   const hitsOf = (p, cells) => !ixOnM ? [] : slots.map(([s, j], g) => {
     const cp = slotsC[s].p, pt = [];
-    rI.forEach((c, d) => { if (d < p.length) pt.push({ c, v: p[d] === undefined ? null : p[d] }); });
-    cI.forEach((c, d) => { if (d < cp.length) pt.push({ c, v: cp[d] === undefined ? null : cp[d] }); });
+    rI.forEach((c, d) => { if (d < p.length) pt.push({ c, v: inDigits(p[d]) }); });
+    cI.forEach((c, d) => { if (d < cp.length) pt.push({ c, v: inDigits(cp[d]) }); });
     if (!pt.length) return null;
     const tip = rI.slice(0, p.length).map((c, d) => [cols[c].name, label(d, p[d])])
       .concat(cI.slice(0, cp.length).map((c, d) => [cols[c].name, colText(d, cp[d])]), [[vName(j), str(obj(cells[g]).t)]]);
     return [g + 1, pt, tip];
   }).filter(Boolean);
   // a row header is a data point too: its row members' values (a click selects it)
-  const headOf = p => !ixOnM || !p.length ? null : [rI.slice(0, p.length).map((c, d) => ({ c, v: p[d] === undefined ? null : p[d] })),
+  const headOf = p => !ixOnM || !p.length ? null : [rI.slice(0, p.length).map((c, d) => ({ c, v: inDigits(p[d]) })),
     rI.slice(0, p.length).map((c, d) => [cols[c].name, label(d, p[d])])];
   const body = [], cellHits = [], headHits = [];
   const push = (row, p, cells, head) => { body.push(row.concat(cells)); cellHits.push(p ? hitsOf(p, cells) : []); headHits.push(head || null); };
@@ -7247,7 +7279,7 @@ function matrixBody(ds, box, F, ctx, v) {
     // "Total" at the children's indent (Desktop 2.158)
     if (kind === 'closing') { push([{ t: rowLabel(d), bold: true, ind: d }], p, cellsOf(p, true)); continue; }
     const bold = d < deepest, row = [{ t: label(d - 1, p[d - 1]), bold, ind: Math.max(d - 1, 0) }];
-    if (btns && (d < nr || (d === nr && moreLevels))) row[0].btn = { open: kind === 'open', path: p.slice(), words: p.map((x, k) => label(k, x)).join(' › ') };
+    if (btns && (d < nr || (d === nr && moreLevels))) row[0].btn = { open: kind === 'open', path: p.map(inDigits), words: p.map((x, k) => label(k, x)).join(' › ') };
     const filled = kind === 'shut' || (!opt.bottom && rowSub(d));
     push(row, filled ? p : null, filled ? cellsOf(p, bold) : blankCells(), headOf(p));
   }
@@ -7425,7 +7457,7 @@ function searchGlass(P, x, y, size, c) {
   P.s.append(svg('path', { d: 'M7 1a4 4 0 1 1 0 8 4 4 0 0 1 0-8zM4.2 7.8L0.8 11.2', fill: 'none', stroke: c, 'stroke-width': rd2(1 / Math.max(k, 0.1)),
     transform: 'translate(' + rd(x) + ' ' + rd(y) + ') scale(' + rd2(k) + ')' }));
 }
-// The slicer state the snapshot gives (docs/view-snapshot.md, "slicer").
+// The slicer state the snapshot gives (docs/dev/view-snapshot.md, "slicer").
 function slState(v, dmode) {
   const sl = obj(v.slicer), sm = str(sl.mode).toLowerCase();
   const selRaw = arr(sl.selected).slice(0, 1000), sel = new Set(selRaw.map(keyOf)), inverted = sl.inverted === true;
@@ -8053,6 +8085,8 @@ function multiplesGrid(ds, box, F, ctx, v, kind, legend) {
   const pk = IXB.pk, held = IXB.panel ? null : smHeld(pk, v);
   if (held) { const w = dataset(Object.assign({}, v, { data: held.data }), kind, ctx); if (w.cols.length === ds.cols.length) ds = w; }
   const win = held ? obj(held.data.multiples) : {};
+  // (the legend's values over the whole result: a series keeps its colour in every panel)
+  if (arr(win.series).length) legend = win.series;
   const keys = [], groups = new Map();
   ds.rows.forEach((r, k) => {
     const key = keyOf(r[ci]);
@@ -8248,7 +8282,10 @@ function buildRendered(v, kind, ctx, pk) {
     }
     root.append(h('div', { class: 'rb', style: { left: box.x + 'px', top: box.y + 'px', width: rd(box.w) + 'px', height: rd(box.h) + 'px' } }, body));
   }
-  return { el: root, note };
+  // a text or a title that a measure gives has the filters that could not be read left out too
+  const unfiltered = v.filters_ignored === true || (note !== null && obj(v.data).filters_ignored === true);
+  if (v.filters_ignored === true && note === null) note = clip(str(v.filters_ignored_reason) || T('filtres non appliqués', 'filters not applied'), 600);
+  return { el: root, note, unfiltered };
 }
 
 // Build cache and job queue: a page renders within a frame budget, the rest over the next frames.
@@ -8272,7 +8309,7 @@ function pumpJobs(budget) {
 function attachRendered(box, e) {
   box.append(e.el);
   sayVisual(box, e.told);
-  if (e.note) box.append(h('span', { class: 'nod fil', title: e.note }, T('filtres ignorés', 'filters ignored')));
+  if (e.note) box.append(h('span', { class: 'nod fil', title: e.note }, e.unfiltered ? T('filtres ignorés', 'filters ignored') : T('calculé en partie', 'partly computed')));
   if (e.estimate) box.append(h('span', { class: 'nod est', title: ESTIMATE() }, T('estimation BIcraft', 'BIcraft estimate')));
   if (e.keys) box.setAttribute('aria-keyshortcuts', 'Control+ArrowRight');
   if (e.pending) box.append(h('span', { class: 'nod pend', title: T('Sélection en attente : cliquez sur « Appliquer tous les segments »', 'Pending selection: click "Apply all slicers"') }, T('en attente', 'pending')));
@@ -8287,7 +8324,7 @@ function shapeBox(sh) {
   if (Array.isArray(sh.rect)) return n(sh.rect);
   if (Array.isArray(sh.circle)) { const [x, y, r] = n(sh.circle); return [x - r, y - r, 2 * r, 2 * r]; }
   let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
-  for (const r of [sh.poly].concat(arr(sh.rings))) for (const p of arr(r)) {
+  for (const r of [sh.poly || sh.line].concat(arr(sh.rings))) for (const p of arr(r)) {
     const [x, y] = n(p);
     x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
   }
@@ -8307,7 +8344,7 @@ function mapPlaces(P, v, places) {
     el.onblur = ixTipOff;
   });
 }
-// BIcraft's own visuals and the maps (docs/view-snapshot.md, "BIcraft visuals"): the publisher's `drawing`,
+// BIcraft's own visuals and the maps (docs/dev/view-snapshot.md, "BIcraft visuals"): the publisher's `drawing`,
 // the renderer's image of the visual (its selection dimmed) and its hit map in the visual's
 // pixels; a click sends the hit's view.interact action (Ctrl adds), a hover shows its rows.
 const ownDrawn = v => isObj(v.drawing) && IMG_ID.test(str(v.drawing.asset));
@@ -8326,8 +8363,10 @@ function ownDrawing(v, pk) {
   const views = new Map(hits.map(x => obj(obj(x).scroll)).filter(m => str(m.visual) && str(m.key) === str(m.visual)).map(m => [str(m.visual), m]));
   const isMap = MAP_TYPES.has(str(v.type).toLowerCase()), places = [];
   const box4 = sh => { const r = arr(obj(sh).rect).map(Number); return r.length === 4 && r.every(Number.isFinite) && r[2] > 0 && r[3] > 0 ? r : null; };
+  let before = {};
   for (const x of hits) {
-    const o = obj(x), r = box4(o.shape), m = obj(o.scroll), c = obj(o.check), a = o.action;
+    // it selects what the hit before does, and says the same but for what it has: written once
+    const o = before = obj(x).same === true ? Object.assign({}, before, x) : obj(x), r = box4(o.shape), m = obj(o.scroll), c = obj(o.check), a = o.action;
     // a bar and an item are laid in a box; a point's circle and an area's outline go on below
     if (r && str(m.visual) && str(m.key)) {
       const num0 = k => Math.max(Math.round(num(m[k], 0)), 0);
@@ -8362,12 +8401,17 @@ function ownDrawing(v, pk) {
       const pts = ptsOf(sh.poly), more = arr(sh.rings).slice(0, 200).map(ptsOf).filter(r => r.length >= 3);
       if (pts.length >= 3) el = more.length ? svg('path', { 'fill-rule': 'evenodd', d: [pts].concat(more).map(r => 'M' + r.join('L') + 'Z').join('') }) : svg('polygon', { points: pts.join(' ') });
     }
+    // a line of the data: what is within `half` of it
+    else if (Array.isArray(sh.line)) {
+      const pts = arr(sh.line).filter(p => Array.isArray(p) && p.length === 2).slice(0, 20000).map(p => rd(Number(p[0])) + ',' + rd(Number(p[1])));
+      if (pts.length >= 2 && num(sh.half, 0) > 0) el = svg('polyline', { points: pts.join(' '), stroke: 'transparent', 'stroke-width': rd(2 * sh.half) });
+    }
     if (!el || [...el.attributes].some(at => /NaN|Infinity/.test(at.value))) continue;
-    el.setAttribute('fill', 'transparent');
+    el.setAttribute('fill', el.tagName === 'polyline' ? 'none' : 'transparent');
     s.append(el);
     let act = isObj(a) ? (o.ctrl === true ? e => Object.assign({}, a, { ctrl: !!(e.ctrlKey || e.metaKey) }) : () => a) : null;
     // a mark's point (all of them when it stands for several), for its report-page tooltip and menu
-    if (act && a.action === 'select' && Array.isArray(a.point)) act.ixPoint = { page: str(a.page), visual: str(a.visual), point: a.point, points: Array.isArray(a.points) ? a.points : null };
+    if (act && a.action === 'select' && Array.isArray(a.point)) act.ixPoint = { page: str(a.page), visual: str(a.visual), point: a.point, points: a.points && typeof a.points === 'object' ? a.points : null };
     if (isObj(o.popup) && str(o.popup.visual)) {
       IXB = { pk, name: str(o.popup.visual) };
       act = drawnPopup(o.popup);
@@ -8376,7 +8420,7 @@ function ownDrawing(v, pk) {
     }
     ixHit(el, act, tip.length ? tip.map(r => [str(r[0]), str(r[1])]) : null);
     if (o.stop === true) PLOTPT.add(el);
-    if (isMap && act && a.action === 'select' && arr(a.point).length) places.push({ el, act, tip, sel: ptSel(v, arr(a.point)), box: shapeBox(sh) });
+    if (isMap && act && !(x.same === true && x.tip === undefined) && a.action === 'select' && arr(a.point).length) places.push({ el, act, tip, sel: ptSel(v, arr(a.point)), box: shapeBox(sh) });
   }
   if (places.length) mapPlaces(P, v, places);
   for (const x of arr(d.plots).slice(0, 500)) {
@@ -8759,7 +8803,7 @@ function renderedBox(v, rank, pw, ph, pk, ctx) {
       if (told && told.table && !b.el.querySelector('[tabindex], [role="button"], a, input')) {
         for (const x of b.el.children) if (!x.matches('.rt, .rst')) x.setAttribute('aria-hidden', 'true');
       }
-      entry = { sig, ctx: ctx.id, told, estimate, keys: CHARTS.has(kind), el: b.el, note: b.note, pending: obj(v.slicer).pending === true, box, boxKey };
+      entry = { sig, ctx: ctx.id, told, estimate, keys: CHARTS.has(kind), el: b.el, note: b.note, unfiltered: b.unfiltered, pending: obj(v.slicer).pending === true, box, boxKey };
       RC.stats.built++;
     } catch (e) {
       // A visual that cannot be drawn says so; the rest of the page still renders.

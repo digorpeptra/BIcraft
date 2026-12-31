@@ -6,6 +6,7 @@
 import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, fit, fmtAuto, highlighted, hlNum, line, linkInk, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optTexts, optionsOf, outlined, rect, respelled, rowsOf, shownOr, text, textIn, twoLines, unitText, ownText, est } from "./kit";
 import { styled } from "./spec";
 import { accent, bold, card, color as colorOf, dot, gradTop, minimal, mix, onColor, pushCard, textW, valueWeight, ledBy } from "./runtime/style";
+import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
 import { word } from "./runtime/strings";
@@ -586,7 +587,7 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
         out.hits.push(hit);
         if (minimal(lk) && !lk.rounded && !lk.shadow) {
             // high contrast: an outline, which its texts read on
-            p.push(inked(outlined(rect(l, t, seenW, seenH, pc.color, 1), o, lk), "empty"));
+            p.push(marked(inked(outlined(rect(l, t, seenW, seenH, pc.color, 1), o, lk), "empty"), "plate"));
         } else {
             const box = inked(outlined(card(lk, l, t, seenW, seenH, pc.fill, pc.edge), o, lk), "empty");
             if (pc.grad !== "") {

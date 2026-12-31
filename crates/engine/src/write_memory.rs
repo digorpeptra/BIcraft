@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bicraft_env::aside::SetAside;
-use bicraft_mem::{Class, Pool, Reservation, size_text};
+use bicraft_mem::{Class, Pool, Reservation, WriteTicket, size_text};
 use bicraft_model::{SemanticModel, Table};
 use bicraft_pbix::structural::{
     DataModelEditor, ENCODE_AHEAD_BYTES, ENCODE_ROW_BYTES, EncodedTable, StructuralData, asked_again,
@@ -19,6 +19,9 @@ use bicraft_vertipaq::{CodedColumn, GrowingColumn, JoinedColumn};
 
 use crate::pbix_struct::Cols;
 use crate::preview::store::StoredPart;
+
+/// How long a write that lacks room waits for what works in the background.
+const BACKGROUND_ENDS: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The share of a source that must be read before the size of its table is estimated from it.
 const ESTIMATE_FROM: u64 = 16;
@@ -79,6 +82,8 @@ pub(crate) fn by_ranges() -> bicraft_pbix::DataModelLimits {
 /// The memory of one write, given back when it is dropped.
 pub(crate) struct WriteMemory {
     pool: &'static Pool,
+    /// Nothing begins in the background over the columns it may need the room of.
+    _writing: WriteTicket,
     held: Mutex<Reservation>,
     /// Bytes of the stored part, compressed, and of its backup when it is held.
     part: usize,
@@ -101,6 +106,7 @@ impl WriteMemory {
     ) -> Result<(Self, DataModelEditor<'s>), String> {
         let limits = bicraft_pbix::DataModelLimits::default();
         if let Some(source) = stored.source() {
+            let writing = pool.enter_write();
             let size = usize::try_from(part.len()).unwrap_or(usize::MAX);
             let work = work_beside().min(size.saturating_mul(2));
             let held = pool
@@ -112,6 +118,7 @@ impl WriteMemory {
                 let editor = editor.with_set_aside(Arc::clone(&aside), part_held(pool));
                 let memory = WriteMemory {
                     pool,
+                    _writing: writing,
                     held: Mutex::new(held),
                     part: size,
                     backup: 0,
@@ -141,6 +148,7 @@ impl WriteMemory {
             .map_err(|e| format!("the stored DataModel needs memory {e}"))?;
         Ok(WriteMemory {
             pool,
+            _writing: pool.enter_write(),
             held: Mutex::new(held),
             part,
             backup: 0,
@@ -183,10 +191,18 @@ impl WriteMemory {
     }
 
     fn grow(&self, bytes: usize) -> Result<(), bicraft_mem::Refused> {
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .grow(bytes, None, &mut |_| 0)
+        let since = std::time::Instant::now();
+        loop {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            let made = held.grow(bytes, None, &mut |_| 0);
+            drop(held);
+            // (what was begun in the background before the write ends soon, and holds columns that can go once it has)
+            let ends = self.pool.stats().class(Class::Background) > 0 && since.elapsed() < BACKGROUND_ENDS;
+            if made.is_ok() || !ends {
+                return made;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// Reserves the rows of a loaded table.
@@ -605,7 +621,10 @@ impl Loading {
             false => 0,
         };
         let least = least.saturating_add(files.min(HELD_FILES));
-        let others = self.pool.stats().used.saturating_sub(self.held.bytes());
+        // (what sessions keep gives way as the rows come)
+        let now = self.pool.stats();
+        let stays = now.used.saturating_sub(now.class(Class::Kept));
+        let others = stays.saturating_sub(self.held.bytes());
         if least > limit.saturating_sub(others) {
             return Err(format!(
                 "its rows, about {all}, need at least {} of memory, {} more than is left, over the memory limit of {} \
@@ -725,6 +744,20 @@ mod tests {
         assert_eq!(p.stats().used, 0);
     }
 
+    /// What a session keeps gives way to rows that fit without it: a refresh was refused for the questions asked before it.
+    #[test]
+    fn rows_that_fit_without_what_a_session_keeps_are_loaded() {
+        let first = cols(100_000);
+        let least = |kept: Class| {
+            let p = pool(held_bytes(&first) * 8);
+            let _held = p.reserve(kept, held_bytes(&first) * 3).unwrap();
+            // (a third of the file read: the whole takes more than five times these rows)
+            Loading::new(p).grown(100_000, &first, Some((35, 100)))
+        };
+        assert!(least(Class::Kept).is_ok());
+        assert!(least(Class::Io).is_err(), "what a write holds does not");
+    }
+
     #[test]
     fn rows_are_counted_as_they_load() {
         let some = cols(100_000);
@@ -732,5 +765,23 @@ mod tests {
         let e = Loading::new(p).grown(100_000, &some, None).unwrap_err();
         assert!(e.contains("first 100000 rows"), "{e}");
         assert_eq!(p.stats().used, 0);
+    }
+
+    /// A save that lacks room waits for what was begun in the background before it, which nothing begins again until it is
+    /// written: whether it was refused depended on what the session had begun on its columns.
+    #[test]
+    fn a_write_waits_for_what_works_in_the_background() {
+        let p = pool(1_000);
+        let begun = p.reserve(Class::Background, 600).unwrap();
+        let memory = WriteMemory::new(p, 100).unwrap();
+        assert!(p.is_writing());
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(begun);
+        });
+        assert!(memory.grow(800).is_ok());
+        ends.join().unwrap();
+        drop(memory);
+        assert!(!p.is_writing());
     }
 }

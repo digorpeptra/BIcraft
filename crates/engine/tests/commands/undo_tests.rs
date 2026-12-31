@@ -173,6 +173,11 @@ fn write_files(dir: &Path) {
         json!({"display_name": "Imported view"}),
     );
     run(&mut s, "theme.export", json!({"path": dir.join("theme.json")}));
+    run(
+        &mut s,
+        "identity.export",
+        json!({"name": "Press", "path": dir.join("identity.json")}),
+    );
     std::fs::write(dir.join("tiny.pbiviz"), pbiviz()).unwrap();
     run(&mut s, "project.new", json!({"dir": dir, "name": "Other"}));
 }
@@ -365,6 +370,12 @@ fn build(dir: &Path, n: usize) -> Base {
         "visual.add",
         json!({"page": second, "visual_type": "bicraftOrgChart", "x": 320, "y": 10, "width": 300, "height": 300,
                "fields": [{"role": "id", "field": "Product[Product]"}, {"role": "parent", "field": "Product[Colour]"}, {"role": "label", "field": "Product[Name]"}]}),
+    );
+    run(
+        &mut s,
+        "visual.add",
+        json!({"page": second, "visual_type": "bicraftLineAreaPlus", "x": 640, "y": 320, "width": 300, "height": 300,
+               "fields": [{"role": "axis", "field": q("Date")}, {"role": "value", "field": "[Total]"}]}),
     );
     run(
         &mut s,
@@ -774,6 +785,7 @@ fn answers(s: &mut Session, dir: &Path, base: &Base) -> Answers {
         "report.custom_visuals",
         "report.check",
         "theme.get",
+        "identity.list",
     ] {
         let a = s.execute(id, &json!({})).unwrap_or_else(|e| json!({"error": e}));
         out.push((id.into(), a));

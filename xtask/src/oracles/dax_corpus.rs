@@ -1,5 +1,5 @@
 //! `dax-corpus`: writes the DAX oracle corpus, `crates/dax/tests/oracle/corpus.json`, from its
-//! authoring source `dax_corpus_data.rs` (docs/dax-oracle.md). Entries are numbered per category
+//! authoring source `dax_corpus_data.rs` (docs/dev/dax-oracle.md). Entries are numbered per category
 //! (`<category>-NNN`) in source order, so new expressions go at the end of their category or in a
 //! new one. `--check` only compares with the committed file.
 

@@ -5,8 +5,8 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, namesOfColumns, ownFormatsOf, roleColumn, rowsOf, tipLine } from "./base";
-import { deepOf, layoutCalendar, stripeEnds, tintOf } from "./calendar";
+import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, namesOfColumns, ownFormatsOf, roleColumn, rowsOf, tipLine } from "./base";
+import { dayOf, deepOf, layoutCalendar, stripeEnds, tintOf } from "./calendar";
 import { Hit, Out } from "./kit";
 import { TextShown } from "./runtime/textsettings";
 import { objectValue, rowFormat } from "./runtime/data";
@@ -17,6 +17,8 @@ import { Look, bold } from "./runtime/style";
 
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
+    /** The rows of each day of `cols`, once a day is asked for. */
+    private days: Map<number, number[]> | null = null;
 
     constructor(options: VisualConstructorOptions) {
         super(options, "bicraft-calendar");
@@ -39,6 +41,7 @@ export class Visual extends PackVisual implements IVisual {
 
     protected input(dv: any): any {
         this.cols = [roleColumn(dv, "date"), roleColumn(dv, "value")];
+        this.days = null;
         return {
             rows: rowsOf(this.cols),
             formats: formatsOf(this.cols),
@@ -73,7 +76,19 @@ export class Visual extends PackVisual implements IVisual {
         // a day that one row gives keeps the format of its value
         const own = value && value.values[hit.row] === hit.value ? rowFormat(value.source, hit.row) : null;
         const v = value ? [{ displayName: value.name, value: formatValue(hit.value, own || value.format, this.locale) }] : [];
-        return { id: idOf(this.host, [date], hit.row), tip: tipLine(date, hit.row, this.locale).concat(v) };
+        // every row of the day: a date may have its hours
+        if (!this.days) {
+            this.days = new Map<number, number[]>();
+            for (let r = 0; date && r < date.values.length; r++) {
+                const z = dayOf(cellOf(date.values[r]));
+                if (z !== null) {
+                    this.days.set(z, (this.days.get(z) || []).concat(r));
+                }
+            }
+        }
+        const rows = this.days.get(hit.day) || [hit.row];
+        const ids = rows.map((r) => idOf(this.host, [date], r)).filter((id) => id !== undefined);
+        return { id: ids.length > 1 ? ids : ids[0], tip: tipLine(date, hit.row, this.locale).concat(v) };
     }
 
     protected textShown(text: any, k: Look): { [part: string]: TextShown } {

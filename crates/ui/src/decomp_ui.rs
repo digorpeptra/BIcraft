@@ -267,7 +267,7 @@ pub fn buttons(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
     match clicked {
         Some((HitAction::Send { action, .. }, _, say)) => {
             app.popup = None;
-            app.interact(action);
+            app.interact(Value::clone(&action));
             if let Some(label) = say {
                 app.status = crate::tr!(
                     app.lang,

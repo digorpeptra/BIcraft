@@ -39,6 +39,10 @@ One statement, one trailing `;` allowed, `--` and `/* */` comments:
 | `[INNER] JOIN … ON`, `LEFT [OUTER] JOIN … ON` | any number, evaluated left to right |
 | `JOIN … USING (a, …)` | the columns equal on both sides; the bare name and `*` give the left side's, the right side's only with its table (`o.id`, `o.*`); with several tables on the left SQLite takes the first that has the column, DuckDB refuses the ambiguity (2026-12-23) |
 | `WHERE`, `GROUP BY`, `HAVING` | `GROUP BY` takes expressions, result positions (`GROUP BY 1`) and result aliases; DuckDB's `GROUP BY ALL`, every result expression without an aggregate (2026-12-23) |
+| `RIGHT` and `FULL [OUTER] JOIN` | the rows of the right alone come last. With `USING` the bare name and `*` give the value of the side that has one; the left table's own column (`p.id`, `p.*`) is refused, and so in DuckDB are columns of two types (2026-12-31) |
+| `NATURAL [LEFT \| RIGHT \| FULL] JOIN` | by the columns both sides have; without any, SQLite joins every row and DuckDB refuses (2026-12-31) |
+| `WINDOW w AS (…)`, `OVER w`, `OVER (w ORDER BY …)` | a window may be made from one named before it, which has no frame (2026-12-31) |
+| `GROUPS` frames; `EXCLUDE CURRENT ROW`, `GROUP`, `TIES`, `NO OTHERS` | with an `ORDER BY` for `GROUPS` (2026-12-31) |
 | Comma joins and `CROSS JOIN` | every row with every row, `WHERE` choosing (2026-12-23) |
 | SQLite's `iif(a, b, c)`, DuckDB's `if(a, b, c)` | read as `CASE WHEN a THEN b ELSE c END` (2026-12-23) |
 | DuckDB's `FROM t`, `FROM t SELECT …` | the `FROM` first, `*` when there is no list (2026-12-23) |
@@ -59,11 +63,9 @@ One statement, one trailing `;` allowed, `--` and `/* */` comments:
 | Literals | numbers, `'text'`, `NULL`, `TRUE`, `FALSE`; DuckDB's `DATE '…'`, `TIME '…'`, `TIMESTAMP '…'` (a `CAST` of the text) and `INTERVAL` ([INTERVAL arithmetic](#interval-arithmetic)) |
 
 Refused by name: other statements, `WITH RECURSIVE` (and a `WITH` name its own query names),
-SQLite's `EXCEPT ALL` and `INTERSECT ALL` (no such syntax there), `UNION BY NAME`, `RIGHT`, `FULL`
-and `NATURAL` joins, `LATERAL`, a subquery of more than one column in `IN` or as a value, row
+SQLite's `EXCEPT ALL` and `INTERSECT ALL` (no such syntax there), `UNION BY NAME`, `LATERAL`, a subquery of more than one column in `IN` or as a value, row
 values, a correlated subquery in an aggregate query's result or `HAVING`, window functions outside
-the result, `ORDER BY` and `QUALIFY` of a query without aggregates, named windows (`WINDOW`,
-`OVER w`), frames other than those below (`RANGE` with offsets, `GROUPS`, a frame's `EXCLUDE`),
+the result, `ORDER BY` and `QUALIFY` of a query without aggregates, `RANGE` frames with offsets,
 `IGNORE NULLS`, `DISTINCT` and `ORDER BY` inside an aggregate over a window, `GROUP BY ALL` in
 SQLite or over `*`, `* REPLACE`, `* RENAME`, `COLLATE` in DuckDB, `ESCAPE`, `GLOB`, `REGEXP`, `IS`
 other than `IS [NOT] NULL`, parameters, table functions, other functions and casts, blob and escaped

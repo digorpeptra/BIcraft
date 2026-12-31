@@ -208,14 +208,28 @@ impl Engine<'_, '_> {
         }))
     }
 
-    /// What the value of `def` under the filters `fc` is known by; `None`: it depends on more than these, or it reads no
-    /// other measure.
-    pub(super) fn known_by(&mut self, def: &Rc<MeasureDef>, fc: &FCtx) -> Result<Option<Met>, Fail> {
+    /// What the value of `def` under the filters `fc` is known by, with the columns of the grouping it is told by when it
+    /// reads them, and whether it reads the filters `ALLSELECTED` restores, those around an iterator being the caller's to
+    /// tell; `None`: it depends on more than these, or it reads no other measure.
+    pub(super) fn known_by(
+        &mut self,
+        def: &Rc<MeasureDef>,
+        fc: &FCtx,
+        scope: &[ColId],
+    ) -> Result<Option<(Met, bool)>, Fail> {
         let told = self.told(def);
-        if told.outer || told.scope {
+        let Some(mut met) = self.met_key(def, fc)? else {
             return Ok(None);
+        };
+        if told.scope {
+            met.groups = scope.to_vec();
         }
-        self.met_key(def, fc)
+        Ok(Some((met, told.outer)))
+    }
+
+    /// Whether the expression of `def` reads other measures.
+    pub(super) fn reads_measures(&mut self, def: &Rc<MeasureDef>) -> bool {
+        self.told(def).measures
     }
 
     /// What `def` reads besides the filter context, each measure looked into once.
@@ -306,13 +320,24 @@ impl Engine<'_, '_> {
     /// What the calculation items read besides the measure selected; a measure one names is not
     /// looked into.
     fn items_told(&mut self) -> Told {
-        let items: Vec<Rc<Expr>> = self.groups.iter().flat_map(|g| g.expressions()).collect();
-        let mut out = Told::default();
-        for e in &items {
-            let mut reads = Vec::new();
-            out = out.or(self.told_of(e, true, &mut reads));
-            out.around |= !reads.is_empty();
+        if let Some(told) = self.items_told {
+            return told;
         }
+        let items: Vec<Rc<Expr>> = self.groups.iter().flat_map(|g| g.expressions()).collect();
+        let (mut out, mut reads) = (Told::default(), Vec::new());
+        for e in &items {
+            out = out.or(self.told_of(e, true, &mut reads));
+        }
+        // (what an item reads, the measures under it depend on: the measures it names, and those these read)
+        let mut seen: HashSet<usize> = HashSet::new();
+        while let Some(def) = reads.pop() {
+            if seen.insert(Rc::as_ptr(&def).addr()) {
+                let (own, more) = self.reads_of_body(&def);
+                out = out.or(own);
+                reads.extend(more);
+            }
+        }
+        self.items_told = Some(out);
         out
     }
 
@@ -557,5 +582,106 @@ mod tests {
         let shallow = ask(0);
         assert_eq!(shallow, json!({"[all]": 3, "[one]": 1}));
         assert_eq!(ask(super::DEEP + 1), shallow);
+    }
+
+    /// A measure deep in others that goes back to what is selected, asked for the same rows under the same filters where that is
+    /// not the same: the rows iterated, two of them, or each row alone, which an iterator in another leaves.
+    #[test]
+    fn a_deep_measure_is_kept_by_what_allselected_goes_back_to() {
+        for group in [false, true] {
+            let mut s = chain(1);
+            let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap();
+            if group {
+                run("calculation_group.add", json!({"name": "Calc"}));
+                let item = json!({"group": "Calc", "name": "a", "expression": "SELECTEDMEASURE()"});
+                run("calculation_item.add", item);
+            }
+            for i in 0..=12 {
+                let e = match i {
+                    0 => "COUNTROWS(ALLSELECTED(T))".to_string(),
+                    i => format!("[S{}]", i - 1),
+                };
+                run(
+                    "measure.add",
+                    json!({"table": "T", "name": format!("S{i}"), "expression": e}),
+                );
+            }
+            // (two rows of two selected; then one of one, twice)
+            let q = "EVALUATE ROW(\"x\", SUMX(VALUES(T[k]), [S12]), \"y\", SUMX(VALUES(T[k]), CALCULATE(SUMX(VALUES(T[k]), [S12]))))";
+            let mut ask =
+                || s.execute("dax.evaluate", &json!({"query": q})).unwrap()["results"][0]["rows"].clone();
+            let (got, left) = super::super::batch::by_plan(&mut ask);
+            assert_eq!(left, None);
+            assert_eq!(got, json!([{"[x]": 4, "[y]": 2}]), "{group}");
+        }
+    }
+
+    /// Measures that each read the one before twice, under an item: a value is made once, whatever else than the filters it
+    /// reads, by the plan and by the evaluator.
+    #[test]
+    fn measures_that_read_twice_under_an_item_are_evaluated_once() {
+        let evaluated = |item: &str, read: &str, depth: usize| {
+            let mut s = chain(1);
+            let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap();
+            run(
+                "measure.add",
+                json!({"table": "T", "name": "All", "expression": "COUNTROWS(ALL(T))"}),
+            );
+            run("calculation_group.add", json!({"name": "Calc"}));
+            run(
+                "calculation_item.add",
+                json!({"group": "Calc", "name": "a", "expression": item}),
+            );
+            run(
+                "measure.add",
+                json!({"table": "T", "name": "D0", "expression": "[M0]"}),
+            );
+            for i in 1..=depth {
+                let of = read.replace("[D]", &format!("[D{}]", i - 1));
+                // (each reference is in filters of its own, one of two)
+                let e = format!(
+                    "CALCULATE({of}, T[k] <= {}) - CALCULATE({of}, T[k] >= 1) / 2",
+                    i % 2 + 1
+                );
+                run(
+                    "measure.add",
+                    json!({"table": "T", "name": format!("D{i}"), "expression": e}),
+                );
+            }
+            let q = format!(
+                "EVALUATE SUMMARIZECOLUMNS(T[k], TREATAS({{\"a\"}}, Calc[Name]), \"x\", [D{depth}]) ORDER BY T[k]"
+            );
+            let mut ask = || {
+                RUN.with(|n| n.set(0));
+                let v =
+                    s.execute("dax.evaluate", &json!({"query": q})).unwrap()["results"][0]["rows"].clone();
+                (v, RUN.with(std::cell::Cell::get))
+            };
+            let ((planned, by_plan), left) = super::super::batch::by_plan(&mut ask);
+            let _evaluator = crate::preview::by_evaluator();
+            let (value, by_evaluator) = ask();
+            assert_eq!(left, None);
+            assert_eq!(planned, value, "{item}, {read}, {depth}");
+            [by_plan, by_evaluator]
+        };
+        for (item, read) in [
+            ("SELECTEDMEASURE() + 1", "[D]"),
+            // what `ALLSELECTED` goes back to: the question's own filters, and those around an iterator
+            ("SELECTEDMEASURE() + COUNTROWS(ALLSELECTED(T))", "[D]"),
+            (
+                "SELECTEDMEASURE() + COUNTROWS(ALLSELECTED(T))",
+                "SUMX(VALUES(T[k]), [D])",
+            ),
+            ("SELECTEDMEASURE() + [All]", "[D]"),
+            ("SELECTEDMEASURE() + IF(ISINSCOPE(T[k]), 1, 2)", "[D]"),
+        ] {
+            let (short, long) = (evaluated(item, read, 8), evaluated(item, read, 14));
+            for (way, (short, long)) in ["plan", "evaluator"].iter().zip(short.iter().zip(&long)) {
+                assert!(
+                    *short > 0 && *long < 4 * short,
+                    "{item}, {read}, {way}: {short} for 8 levels, {long} for 14"
+                );
+            }
+        }
     }
 }

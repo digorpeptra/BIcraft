@@ -74,6 +74,9 @@ pub struct Target<'a> {
     pub batch: i64,
 }
 
+/// Longest wait for the server to take a cancellation.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
 enum Inner {
     Plain(Timed<TcpStream>),
     Tls(Box<StreamOwned<ClientConnection, Timed<TcpStream>>>),
@@ -150,6 +153,13 @@ pub struct Conn {
 /// read (the connection is then not reused).
 pub type RowSink<'a> = &'a mut dyn FnMut(&[RemoteColumn], Vec<RemoteValue>) -> Result<(), ConnectError>;
 
+/// What a server's message says, without the Java stack trace Spark 4.3 sends after it (observed on
+/// 2026-12-31).
+fn said(message: &str) -> &str {
+    let at = message.find("\n\tat ").unwrap_or(message.len());
+    message.get(..at).unwrap_or(message).trim_end()
+}
+
 /// A failed `TStatus` as the M error Power Query shows (`DataSource.Error`, "Spark: error …");
 /// SQL state class 28 is a credentials error.
 pub fn status_error(product: &str, s: &Status) -> ConnectError {
@@ -161,7 +171,7 @@ pub fn status_error(product: &str, s: &Status) -> ConnectError {
     let message = if s.message.trim().is_empty() {
         "the server refused the request".to_string()
     } else {
-        s.message.chars().take(4000).collect()
+        said(&s.message).chars().take(4000).collect()
     };
     let state = if s.sql_state.is_empty() {
         String::new()
@@ -266,7 +276,7 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
             };
             Wire::Http {
                 agent: http_agent(t, t.command_timeout),
-                quick: http_agent(t, Duration::from_secs(5)),
+                quick: http_agent(t, CANCEL_TIMEOUT),
                 url: format!("{scheme}://{host}:{}{}", t.port, t.path),
                 authorization,
             }
@@ -480,8 +490,9 @@ impl Conn {
         let m = match self.exchange(&bytes, quick) {
             Ok(m) => m,
             Err(e) => {
-                // the stream may stop in the middle of an answer: no CloseSession on it
-                self.open = false;
+                // the stream may stop in the middle of an answer: no CloseSession on it (each HTTP
+                // request has an answer of its own)
+                self.open = self.open && matches!(self.wire, Wire::Http { .. });
                 return Err(e);
             }
         };
@@ -492,7 +503,7 @@ impl Conn {
                 format!(
                     "{}: the server failed {name}: {}",
                     self.product,
-                    why.chars().take(4000).collect::<String>()
+                    said(&why).chars().take(4000).collect::<String>()
                 ),
             ));
         }
@@ -520,19 +531,46 @@ impl Conn {
     }
 
     /// Waits for the operation `op` to finish, polling its status; one nobody waits for any more is cancelled.
+    /// A server may hold an answer back until the operation ends (HiveServer2 and Spark for 5 s, observed on
+    /// 2026-12-31), so the time is mostly over in the middle of one.
     fn wait(&mut self, op: &Fields) -> Result<(), ConnectError> {
-        let done = self.wait_for(op);
-        // (over TCP, a call whose answer was not read leaves the connection in the middle of it)
-        if done.is_err() && matches!(self.wire, Wire::Http { .. }) {
-            bicraft_env::deadline::tell_stopped(|| {
-                let _ = self.call(method::CANCEL_OPERATION, cli::on_operation(op));
-            });
+        let deadline = Instant::now().checked_add(self.command_timeout);
+        let is_late = || deadline.is_some_and(|d| Instant::now() >= d);
+        let Err(e) = self.wait_for(op, &is_late) else {
+            return Ok(());
+        };
+        let late = is_late() && matches!(e.kind, ConnectErrorKind::Network);
+        // (over TCP, a call whose answer was not read leaves the connection in the middle of it: closing it
+        // ends the session and what it runs)
+        if matches!(self.wire, Wire::Http { .. }) {
+            let mut cancel = || {
+                let _ = self.call_with(method::CANCEL_OPERATION, cli::on_operation(op), true);
+            };
+            match bicraft_env::deadline::passed() {
+                true => bicraft_env::deadline::tell_stopped(cancel),
+                false if late => cancel(),
+                false => {}
+            }
         }
-        done
+        Err(if late && !bicraft_env::deadline::passed() {
+            self.too_long()
+        } else {
+            e
+        })
     }
 
-    fn wait_for(&mut self, op: &Fields) -> Result<(), ConnectError> {
-        let deadline = Instant::now() + self.command_timeout;
+    fn too_long(&self) -> ConnectError {
+        ConnectError::new(
+            ConnectErrorKind::Limit,
+            format!(
+                "{}: the query did not finish within {} s (CommandTimeout)",
+                self.product,
+                self.command_timeout.as_secs()
+            ),
+        )
+    }
+
+    fn wait_for(&mut self, op: &Fields, is_late: &dyn Fn() -> bool) -> Result<(), ConnectError> {
         let mut delay = Duration::from_millis(10);
         loop {
             let r = self.call(method::GET_OPERATION_STATUS, cli::on_operation(op))?;
@@ -555,16 +593,10 @@ impl Conn {
                     return Err(status_error(self.product, &st));
                 }
             }
-            if Instant::now() >= deadline {
-                let _ = self.call(method::CANCEL_OPERATION, cli::on_operation(op));
-                return Err(ConnectError::new(
-                    ConnectErrorKind::Limit,
-                    format!(
-                        "{}: the query did not finish within {} s (CommandTimeout)",
-                        self.product,
-                        self.command_timeout.as_secs()
-                    ),
-                ));
+            if is_late() {
+                self.begin(CANCEL_TIMEOUT);
+                let _ = self.call_with(method::CANCEL_OPERATION, cli::on_operation(op), true);
+                return Err(self.too_long());
             }
             bicraft_env::deadline::sleep(delay);
             delay = (delay * 2).min(Duration::from_secs(1));
@@ -583,6 +615,7 @@ impl Conn {
     fn read_op(
         &mut self,
         op: &Fields,
+        names: &[&str],
         max_rows: usize,
         sink: RowSink<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
@@ -599,7 +632,8 @@ impl Conn {
         if desc.is_empty() {
             return Err(self.protocol("a result set without columns"));
         }
-        let columns: Vec<RemoteColumn> = desc.iter().map(types::column).collect();
+        let mut columns: Vec<RemoteColumn> = desc.iter().map(types::column).collect();
+        crate::sql::rename(&mut columns, names);
         let mut kept = 0usize;
         loop {
             let r = self.call(method::FETCH_RESULTS, cli::fetch(op, self.batch))?;
@@ -627,27 +661,30 @@ impl Conn {
         Ok(columns)
     }
 
-    /// Runs `sql`, handing each row to `sink`: the columns.
+    /// Runs `sql`, whose columns it names `names` ([`crate::sql::given`]), handing each row to `sink`: the
+    /// columns.
     pub fn query_each(
         &mut self,
         sql: &str,
+        names: &[&str],
         max_rows: usize,
         sink: RowSink<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.begin(self.command_timeout);
         let r = self.call(method::EXECUTE_STATEMENT, cli::execute(&self.session, sql))?;
         let op = self.operation(&r)?;
-        self.read_op(&op, max_rows, sink)
+        self.read_op(&op, names, max_rows, sink)
     }
 
     /// Runs `sql`: its columns and rows, at most `max_rows` (more is [`ConnectErrorKind::Limit`]).
     pub fn query(
         &mut self,
         sql: &str,
+        names: &[&str],
         max_rows: usize,
     ) -> Result<(Vec<RemoteColumn>, Vec<Vec<RemoteValue>>), ConnectError> {
         let mut rows = Vec::new();
-        let cols = self.query_each(sql, max_rows, &mut |_, r| {
+        let cols = self.query_each(sql, names, max_rows, &mut |_, r| {
             rows.push(r);
             Ok(())
         })?;
@@ -665,7 +702,7 @@ impl Conn {
         let r = self.call(name, request)?;
         let op = self.operation(&r)?;
         let mut rows = Vec::new();
-        let cols = self.read_op(&op, max_rows, &mut |_, r| {
+        let cols = self.read_op(&op, &[], max_rows, &mut |_, r| {
             rows.push(r);
             Ok(())
         })?;

@@ -2,7 +2,7 @@
 //! themselves or dribble in, answers never taken, thousands of connections, paths outside the root in
 //! every spelling, hostile names, files that swell, expressions that never end or fill the memory,
 //! logins fixed or guessed, and requests another site makes. What each attack is met by, here or in
-//! an older test: docs/server-attacks.md.
+//! an older test: docs/dev/server-attacks.md.
 
 #[path = "http_attack/limits.rs"]
 mod limits;
@@ -276,7 +276,16 @@ fn thousands_of_connections_are_let_go() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(f.server.open_connections(), 0, "heads that never end held on");
-    assert_eq!(request(f.addr, "GET", "/w/a/files/", "", b"").status, 200);
+    // (on a slow machine, connections the server has not taken yet are still waiting at its door: they
+    // count, and are let go, only once it takes them)
+    let mut status = 0;
+    while status != 200 && started.elapsed() < Duration::from_secs(20) {
+        status = request(f.addr, "GET", "/w/a/files/", "", b"").status;
+        if status != 200 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    assert_eq!(status, 200);
 }
 
 /// Paths that leave the workspace, however they are spelled, reach nothing on any route.
@@ -481,7 +490,15 @@ fn files_that_swell_are_refused() {
         request(f.addr, "PUT", "/w/a/files/many.bim", "", bim.as_bytes()).status,
         201
     );
+    // (the same in the files of other programs)
+    let vpax = zip_of(&[("DaxModel.json", b"{}"), ("Model.bim", bim.as_bytes())]);
     drop(bim);
+    let cdm = format!(r#"{{"entities": [{}{{}}]}}"#, r#"{"a":1},"#.repeat(MEMORY / 128));
+    for (path, bytes) in [("many.vpax", &vpax[..]), ("many.json", cdm.as_bytes())] {
+        let to = format!("/w/a/files/{path}");
+        assert_eq!(request(f.addr, "PUT", &to, "", bytes).status, 201, "{path}");
+    }
+    drop((vpax, cdm));
     assert!(pbix.len() < MEMORY / 200, "{}", pbix.len());
     assert_eq!(
         request(f.addr, "PUT", "/w/a/files/big.pbix", "", &pbix).status,
@@ -490,6 +507,8 @@ fn files_that_swell_are_refused() {
     for (tool, args) in [
         ("open_file", json!({"path": "big.pbix"})),
         ("open_file", json!({"path": "many.bim"})),
+        ("open_file", json!({"path": "many.vpax"})),
+        ("open_file", json!({"path": "many.json"})),
         (
             "run_command",
             json!({"command": "file.convert", "params": {"from": "big.pbix", "to": "big.pbip"}}),

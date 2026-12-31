@@ -1,6 +1,6 @@
 //! The fuzzers' entry to the local SQL engine: a statement is parsed in both dialects and, when
 //! it parses, run over a few small built-in tables and views, so the evaluator meets hostile
-//! statements as the parser does (docs/fuzzing.md, `local_sql`).
+//! statements as the parser does (docs/dev/fuzzing.md, `local_sql`).
 //!
 //! Role: test sql query
 
@@ -45,12 +45,14 @@ fn col(name: &str, fam: Fam, aff: char) -> ColMeta {
         aff,
         fam,
         int: None,
+        dec: None,
         unnamed: None,
         coll: match (name, aff) {
             ("b", 't') => Some(Coll::NoCase),
             _ => None,
         },
         merged: false,
+        filled: false,
     }
 }
 

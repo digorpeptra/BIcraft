@@ -1,4 +1,4 @@
-//! The memory budget (`docs/beyond-ram.md`, lot 1): under a budget the answers are the same as
+//! The memory budget (`docs/dev/beyond-ram.md`, lot 1): under a budget the answers are the same as
 //! without one, evicted columns are read again, nothing keeps an evicted column alive, a column
 //! that cannot fit is refused cleanly, and the backup's temporary file goes with its store.
 
@@ -510,7 +510,7 @@ fn a_broken_datamodel_under_a_budget_fails_cleanly() {
     });
 }
 
-/// The bench differential (`docs/beyond-ram.md`): with `BICRAFT_BUDGET_BENCH` naming a bench
+/// The bench differential (`docs/dev/beyond-ram.md`): with `BICRAFT_BUDGET_BENCH` naming a bench
 /// PBIX (`cargo xtask engine-bench`), the 22 queries of `xtask/engine-bench/queries.json` run
 /// twice in one session under each budget of `BICRAFT_BUDGET_LIST` (default
 /// `300M,80M,30M`; the budget is set before `file.open`) and must equal a session without a
