@@ -1,4 +1,4 @@
-//! The Power Query editor's commands (ROADMAP M11 lot 12, docs/mcp.md "Power Query editor"):
+//! The Power Query editor's commands (ROADMAP M11 lot 12, docs/dev/mcp.md "Power Query editor"):
 //!
 //! - `query.list`: the model's queries (tables loaded by an M partition, shared M expressions)
 //!   with their M;

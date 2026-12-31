@@ -61,8 +61,8 @@ fn refresh(h: &mut Harness<'_, App>) {
 }
 
 fn rows(h: &Harness<'_, App>) -> Option<Value> {
-    let answer = h.state().cmd.result.clone()?.1?;
-    answer.ok().map(|v| v["tables"][0]["rows"].clone())
+    let (_, v) = h.state().cmd.told.as_ref()?;
+    v.pointer("/tables/0/rows").cloned()
 }
 
 #[test]
@@ -77,9 +77,9 @@ fn a_refresh_asks_for_the_folder_of_its_files_once() {
     h.get_by_label("Allow and refresh").click();
     steps(&mut h, 6);
     assert_eq!(rows(&h), Some(json!(2)));
-    h.state_mut().cmd.result = None;
+    h.state_mut().cmd.told = None;
     refresh(&mut h);
-    assert!(h.state().cmd.file_access.is_none());
+    assert!(h.state().cmd.file_access.is_none() && h.state().cmd.result.is_none());
     assert_eq!(rows(&h), Some(json!(2)));
 }
 

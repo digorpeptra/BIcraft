@@ -13,7 +13,7 @@ spec:
     requests:
       storage: 20Gi
 ---
-# The recovery journals of unsaved edits (--recovery-dir, docs/recovery.md), apart from the files.
+# The recovery journals of unsaved edits (--recovery-dir, docs/dev/recovery.md), apart from the files.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

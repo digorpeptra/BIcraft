@@ -1,5 +1,5 @@
 //! The totals and subtotals of a table or a matrix that could not be computed, for want of time or of memory,
-//! or because nothing computes them (docs/drawing-limits.md "What was cut short").
+//! or because nothing computes them (docs/dev/drawing-limits.md "What was cut short").
 //!
 //! The renderer and the page add up the rows in the place of a total that is not there. That is the total
 //! where the value is a sum or a count of rows, over groups that share none, all of them there; anywhere else (an
@@ -14,6 +14,7 @@ use bicraft_report::{FieldBinding, FieldRef, Visual};
 use bicraft_vertipaq::CellValue;
 use serde_json::{Map, Value, json};
 
+use super::columns::ColumnRows;
 use super::filters::{Cond, Item, Operand, Val};
 use super::{Ctx, Fail, Grid, Out, Plan, Query, general, is_matrix, limit};
 
@@ -28,30 +29,45 @@ const FINE: f64 = 1e11;
 pub(super) type Level = (usize, usize);
 
 /// Says in `o`, the data of `v` whose grouping fields are `is_group`, which values have no total at `levels`, those
-/// that were not computed: all but the ones whose rows, there with none left out unless `part`, add up to it. Gives
-/// whether there are any.
+/// that were not computed: all but the ones whose rows add up to it, `held` where every one of them is kept apart, else
+/// those of `o`, there with none left out unless `part`. Gives whether there are any.
 pub(super) fn mark(
     ctx: &mut Ctx<'_>,
     v: &Visual,
     is_group: &[bool],
     o: &mut Map<String, Value>,
     levels: &[Level],
-    part: bool,
+    (part, held): (bool, Option<&ColumnRows>),
 ) -> bool {
     if levels.is_empty() {
         return false;
     }
-    let part = part || o.get("truncated").and_then(Value::as_bool) != Some(false);
+    let part = held.is_none() && (part || o.get("truncated").and_then(Value::as_bool) != Some(false));
     let fields: Vec<&FieldRef> = v.fields.iter().map(|b| &b.field).collect();
     let adding = match part {
         true => Vec::new(),
         false => general::adds::adding(ctx, &fields),
     };
     let rows = o.get("rows").and_then(Value::as_array);
+    // (a NaN is written as a blank, and the rows add up to no total then)
+    let nans = std::mem::take(&mut ctx.st.not_numbers);
+    let adds = |i: usize| match (held, rows) {
+        _ if nans.contains(&i) => false,
+        (Some(held), _) => add_up((0..held.len()).map(|r| match held.out(r, i) {
+            Out::Blank | Out::Cell(CellValue::Null) => Some(None),
+            x => super::out_num(&x).map(Some),
+        })),
+        (None, Some(rows)) => add_up(rows.iter().map(|r| match r.get(i) {
+            None | Some(Value::Null) => Some(None),
+            Some(x) => x.as_f64().map(Some),
+        })),
+        (None, None) => false,
+    };
     let missing: Vec<usize> = (0..fields.len())
         .filter(|i| is_group.get(*i) != Some(&true))
-        .filter(|i| adding.get(*i) != Some(&true) || !rows.is_some_and(|r| adds_up(r, *i)))
+        .filter(|i| adding.get(*i) != Some(&true) || !adds(*i))
         .collect();
+    ctx.st.not_numbers = nans;
     let columns = o.get_mut("columns").and_then(Value::as_array_mut);
     for c in columns.into_iter().flatten().enumerate() {
         if missing.contains(&c.0) {
@@ -72,7 +88,7 @@ pub(super) fn mark_calculations(d: &mut Value, levels: &[Level]) {
 }
 
 /// Most groups a total is filtered by ([`kept`]).
-const MAX_KEPT: usize = limit(100_000, 50);
+const MAX_KEPT: usize = limit(1_000_000, 50);
 
 /// Why the totals of a visual whose measure filters keep more of them are not computed, or the visual where its rows need them.
 pub(super) const MANY_KEPT: &str = "the filters on measures keep more groups than a total is filtered by, or groups that no column tells apart";
@@ -321,19 +337,16 @@ pub(super) fn put(c: &mut Value, levels: &[Level]) {
     }
 }
 
-/// Whether the values of `rows` at `i` are numbers whose sum, in doubles, is as exact as what is shown of it.
-fn adds_up(rows: &[Value], i: usize) -> bool {
+/// Whether `values` (a blank one is `Some(None)`, one that is no number `None`) are numbers whose sum, in doubles, is as
+/// exact as what is shown of it.
+fn add_up(values: impl Iterator<Item = Option<Option<f64>>>) -> bool {
     let (mut size, mut whole, mut some) = (0.0f64, true, false);
-    for x in rows.iter().map(|r| r.get(i).unwrap_or(&Value::Null)) {
-        match x {
-            Value::Null => {}
-            Value::Number(n) => {
-                let Some(n) = n.as_f64() else { return false };
-                size += n.abs();
-                whole &= n.fract() == 0.0;
-                some = true;
-            }
-            _ => return false,
+    for x in values {
+        let Some(x) = x else { return false };
+        if let Some(n) = x {
+            size += n.abs();
+            whole &= n.fract() == 0.0;
+            some = true;
         }
     }
     some && size < if whole { WHOLE } else { FINE }

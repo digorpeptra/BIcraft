@@ -4,7 +4,7 @@
 //! Role: filter row (fast-path)
 //!
 //! The groups' limits are known before the scan, so a row is read once, whatever the number of
-//! different values: no group of a value and a member is made (`docs/storage-engine.md`, "Rows beside a
+//! different values: no group of a value and a member is made (`docs/dev/storage-engine.md`, "Rows beside a
 //! value of their group").
 
 use crate::onepass::Added;

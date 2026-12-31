@@ -58,7 +58,7 @@ pub(crate) use part::StoredPart;
 pub(crate) use sought::MOST as MOST_SOUGHT;
 #[cfg(test)]
 pub(crate) use values::SIZED;
-pub(crate) use values::{ById, Decoded, Held, Kinds, Values};
+pub(crate) use values::{ById, Decoded, Held, Kinds, Stated, Values};
 #[cfg(test)]
 pub(crate) use waiting::ALWAYS_BY_ROW;
 pub(crate) use waiting::{ByRow, WaitingColumn, make_ready};
@@ -609,11 +609,30 @@ impl Derived {
             by_value: OnceLock::new(),
             ends_by_row: OnceLock::new(),
             reals: OnceLock::new(),
+            units: OnceLock::new(),
+            real_rows: OnceLock::new(),
             flat: OnceLock::new(),
             cuts: Arc::default(),
             tells: Arc::default(),
             ..old
         });
+    }
+
+    /// Drops the numbers by row that serve beside those by code: a question that comes back makes them again.
+    pub fn clear_rows(&self) {
+        self.replace(|old| DerivedSet {
+            real_rows: OnceLock::new(),
+            real_asked: Arc::default(),
+            ..old
+        });
+    }
+
+    /// Bytes of the numbers [`Derived::clear_rows`] drops.
+    pub fn rows_bytes(&self) -> usize {
+        let held = self.get();
+        held.real_rows
+            .get()
+            .map_or(0, |r| r.as_ref().map_or(0, |v| v.bytes()))
     }
 
     /// Replaces the first value's code (`last`: the last one's) (the model's language changed).
@@ -700,6 +719,24 @@ pub(crate) struct Flat {
     pub ends: (f64, f64),
 }
 
+/// The questions that came for something, the last one by its number.
+#[derive(Debug, Default)]
+pub(crate) struct Asked {
+    last: u64,
+    count: u32,
+}
+
+impl Asked {
+    /// How many came, `question` with them.
+    fn with(&mut self, question: u64) -> u32 {
+        if self.last != question {
+            self.last = question;
+            self.count = self.count.saturating_add(1);
+        }
+        self.count
+    }
+}
+
 /// See [`Derived`].
 #[derive(Default, Clone)]
 pub(crate) struct DerivedSet {
@@ -752,6 +789,13 @@ pub(crate) struct DerivedSet {
     /// The numbers of a column of doubles as its sums add them, by code or by row; `None`: they are too far
     /// apart for it.
     pub reals: OnceLock<Option<Arc<bicraft_scan::RealValues>>>,
+    /// The units of a column of amounts as the sums of their squares read them ([`Derived::reals`]).
+    pub units: OnceLock<Option<Arc<bicraft_scan::RealValues>>>,
+    /// The same by row, for a column whose table by code no core's cache holds, made once questions come back to it; the
+    /// first thing let go of when memory is short.
+    pub real_rows: OnceLock<Option<Arc<bicraft_scan::RealValues>>>,
+    /// The questions that added them up by code meanwhile.
+    pub real_asked: Arc<Mutex<Asked>>,
     /// The values of a column of numbers as the vectors of row expressions read them.
     pub flat: OnceLock<Option<Arc<Flat>>>,
     /// Its values in parts, each with its own numbers by row, beside those of the whole.
@@ -784,6 +828,14 @@ pub(crate) struct DerivedSet {
     pub facts: Arc<super::facts::Facts>,
     /// The columns of its table it tells.
     pub tells: Arc<super::facts::Tells>,
+}
+
+impl DerivedSet {
+    /// How many questions added its numbers up by code, `question` with them.
+    pub fn asked_by(&self, question: u64) -> u32 {
+        let mut asked = self.real_asked.lock().unwrap_or_else(PoisonError::into_inner);
+        asked.with(question)
+    }
 }
 
 impl std::fmt::Debug for Derived {
@@ -1117,17 +1169,41 @@ impl ColData {
         Self::build(values, stored_key)
     }
 
-    /// [`ColData::from_stored`] of rows that hold `values`, which are in the order the rows meet them, each at the
-    /// place `of` gives.
-    pub fn from_met(values: Vec<CellValue>, of: &[u32]) -> Result<Self, Miss> {
+    /// The column of the rows of the codes `codes` of `values`, the blank's first.
+    pub fn of_codes(codes: Vec<u32>, values: Values) -> Self {
+        ColData {
+            codes: Codes::Plain(codes),
+            values,
+            derived: Derived::default(),
+        }
+    }
+
+    /// [`ColData::from_stored`] of rows that hold `values`, which are in the order the rows meet them: that of a row of the
+    /// code `k` is at `place[k]`.
+    pub fn from_met(values: Vec<CellValue>, codes: Arc<Vec<u32>>, place: &[u32]) -> Result<Self, Miss> {
         let each = Self::from_stored(values)?;
         let to = each.codes.plain();
-        let code = |i: usize| of.get(i).and_then(|k| to.get(*k as usize)).copied().unwrap_or(0);
-        Ok(ColData {
-            codes: Codes::Plain(bicraft_scan::pool::table(of.len(), code)),
-            values: each.values,
-            derived: Derived::default(),
-        })
+        let of = |at: &u32| to.get(*at as usize).copied().unwrap_or(0);
+        let to: Vec<u32> = place.iter().map(of).collect();
+        // (rows numbered so already are not numbered again)
+        let same = (0u32..)
+            .zip(&to)
+            .zip(place)
+            .all(|((k, to), at)| k == *to || *at == u32::MAX);
+        let mut codes = Arc::unwrap_or_clone(codes);
+        if !same {
+            // (where they are: a second list of as many rows costs more than the numbers)
+            const PART: usize = 1 << 16;
+            let all = bicraft_scan::pool::each(codes.chunks_mut(PART).collect(), |_, codes| {
+                for k in codes {
+                    *k = to.get(*k as usize).copied().unwrap_or(0);
+                }
+            });
+            if !all {
+                return Err(Miss::Error("internal: a column could not be numbered".into()));
+            }
+        }
+        Ok(Self::of_codes(codes, each.values))
     }
 
     /// [`ColData::from_stored`] of the rows of `c` with each value replaced through `stored`
@@ -1463,8 +1539,8 @@ pub(crate) struct VertipaqStore {
 }
 
 /// Where a store's backup lives: decompressed in memory, compressed in memory and decompressed
-/// where a column is read (`docs/storage-engine.md`, "Opening a large PBIX"), or decompressed in a
-/// temporary file read by positional reads (under a memory budget, `docs/beyond-ram.md`).
+/// where a column is read (`docs/dev/storage-engine.md`, "Opening a large PBIX"), or decompressed in a
+/// temporary file read by positional reads (under a memory budget, `docs/dev/beyond-ram.md`).
 #[derive(Debug, Clone)]
 enum Backing {
     /// (shared with what reads it: a loop over a column's file starts outside the lock)
@@ -1620,7 +1696,7 @@ impl VertipaqStore {
     }
 
     /// Decompresses the `DataModel` part (or `cache.abf`) that `open` reads straight to a new
-    /// temporary file in `dir` (`docs/beyond-ram.md`, lot 2: neither the part nor the backup is
+    /// temporary file in `dir` (`docs/dev/beyond-ram.md`, lot 2: neither the part nor the backup is
     /// held whole in memory) and indexes its columns from the file. Returns the store and the
     /// backup's `metadata.sqlitedb` (the model). On any error the file is removed.
     pub fn open_streamed<'a>(
@@ -3280,6 +3356,74 @@ impl LateColumn {
     }
 }
 
+/// How many rows each row of a table stands for, the source having sent its different rows and their number.
+pub(crate) struct Repeats {
+    /// Where the rows of each start, then how many there are.
+    starts: Vec<usize>,
+}
+
+impl Repeats {
+    /// Each count of `counts`, at least one; `None`: more than `most` rows in all.
+    pub fn of(counts: impl Iterator<Item = usize>, most: usize) -> Option<Self> {
+        let mut starts = vec![0usize];
+        let mut end = 0usize;
+        for n in counts {
+            end = end.checked_add(n.max(1)).filter(|end| *end <= most)?;
+            starts.push(end);
+        }
+        Some(Repeats { starts })
+    }
+
+    pub fn rows(&self) -> usize {
+        self.starts.last().copied().unwrap_or(0)
+    }
+
+    /// Writes to `out` what `code` gives each row from row `from` on (the row it stands for, whether it is the first).
+    fn read(&self, from: usize, out: &mut [u32], code: impl Fn(usize, bool) -> u32) {
+        // the last start at or before `from`
+        let mut at = self.starts.partition_point(|s| *s <= from).saturating_sub(1);
+        let mut row = from;
+        let mut rest = out;
+        while !rest.is_empty() {
+            let (Some(start), Some(end)) = (self.starts.get(at), self.starts.get(at.saturating_add(1)))
+            else {
+                return;
+            };
+            let n = end.saturating_sub(row).min(rest.len());
+            let (now, later) = rest.split_at_mut(n);
+            now.fill(code(at, false));
+            if row == *start
+                && let Some(first) = now.first_mut()
+            {
+                *first = code(at, true);
+            }
+            (rest, row, at) = (later, *end, at.saturating_add(1));
+        }
+    }
+}
+
+impl ColData {
+    /// The column with each row as many times as `by` says; `once`: blank but the first time.
+    pub fn repeated(&self, by: &Repeats, once: bool) -> ColData {
+        let read = |from: usize, out: &mut [u32]| {
+            by.read(from, out, |row, first| match once && !first {
+                true => 0,
+                false => self.codes.get(row).unwrap_or(0),
+            });
+        };
+        let codes = Codes::packed_by(by.rows(), self.values.len(), read).unwrap_or_else(|| {
+            let mut codes = vec![0; by.rows()];
+            read(0, &mut codes);
+            Codes::Plain(codes)
+        });
+        ColData {
+            codes,
+            values: self.values.clone(),
+            derived: Derived::default(),
+        }
+    }
+}
+
 /// A table loaded from literal partitions.
 #[derive(Debug)]
 pub(crate) struct LiteralTable {
@@ -3438,6 +3582,7 @@ pub(crate) fn load_columns(
         imported |= p.source_type.eq_ignore_ascii_case("m");
         let mut opts = crate::datasrc::source_options(Some(model), privacy, &t.name, expr, root, limits);
         opts.trace = trace.cloned();
+        opts.currencies = crate::datasrc::currencies(&t.columns);
         let loading = Loading::to_be_asked(pool);
         let more = load_rows(p, &t.columns, only, &opts, &mut merged, loading).map_err(|e| {
             let text = crate::datasrc::describe(&e, root);

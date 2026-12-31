@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bicraft_dax::deps::{ObjectRef, expression_dependencies};
+use bicraft_dax::deps::{ObjectRef, References};
 use bicraft_model::SemanticModel;
 use bicraft_report::{FieldRef, Report};
 
@@ -77,6 +77,8 @@ fn columns_of(model: &SemanticModel, report: &Report) -> Vec<(String, String)> {
         }
     }
     let mut read: HashSet<(String, String)> = HashSet::new();
+    // (the names of the model are looked at once, not for each measure)
+    let names = (!measures.is_empty()).then(|| References::new(model));
     while let Some((table, name)) = measures.pop() {
         let key = (table.to_lowercase(), name.to_lowercase());
         if read.len() >= MOST_EXPRESSIONS || !read.insert(key) {
@@ -86,7 +88,8 @@ fn columns_of(model: &SemanticModel, report: &Report) -> Vec<(String, String)> {
         let Some(m) = of.and_then(|t| t.measures.iter().find(|m| m.name.eq_ignore_ascii_case(&name))) else {
             continue;
         };
-        for object in expression_dependencies(model, &m.expression, Some(&table), false) {
+        let objects = names.as_ref().map(|n| n.of(&m.expression, Some(&table), false));
+        for object in objects.unwrap_or_default() {
             match object {
                 ObjectRef::Column { table, name } => column(&table, &name),
                 ObjectRef::Measure { table, name } => measures.push((table, name)),

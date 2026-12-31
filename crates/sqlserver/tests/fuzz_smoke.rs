@@ -1,5 +1,5 @@
 //! Fuzz smoke test: mutated TDS token streams must give `Err` or tokens, never a panic, a hang or
-//! an unbounded allocation. Mirrors the `tds_tokens` cargo-fuzz target (docs/fuzzing.md).
+//! an unbounded allocation. Mirrors the `tds_tokens` cargo-fuzz target (docs/dev/fuzzing.md).
 
 use bicraft_sqlserver::fake::tok;
 use bicraft_sqlserver::token::Tokens;

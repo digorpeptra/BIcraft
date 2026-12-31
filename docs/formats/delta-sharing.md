@@ -127,4 +127,4 @@ egui_kittest against the fake server (`crates/ui/src/tests/get_data_service_ui_t
 
 Answer lines (16 MiB), files per query (100,000), answer bytes (256 MiB), each file (1 GiB),
 listing pages (10,000 of at most 16 MiB), items (100,000), names, URLs, page tokens and columns
-(4,096) are capped. The readers are fuzzed (`deltasharing_answers`, [fuzzing.md](../fuzzing.md)).
+(4,096) are capped. The readers are fuzzed (`deltasharing_answers`, [fuzzing.md](../dev/fuzzing.md)).

@@ -13,6 +13,9 @@ use bicraft_data::{CellValue, Error, SourceOptions, TableData};
 use bicraft_exasol::fake::{self, Col, FakeServer, Reply, Script};
 use bicraft_exasol::{Credential, ExasolConnector, Password, Settings, sql, tls};
 
+#[path = "fake_exasol/real_server.rs"]
+mod real_server;
+
 const USER: &str = "REPORTER";
 const PASSWORD: &str = "Exa-s3cret!é";
 const ORDERS: &str = "\"SHOP\".\"ORDERS\"";

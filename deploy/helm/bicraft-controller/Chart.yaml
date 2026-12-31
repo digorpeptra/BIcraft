@@ -19,4 +19,4 @@ keywords:
   - agents
   - controller
 annotations:
-  docs: docs/kubernetes.md
+  docs: docs/server/kubernetes.md

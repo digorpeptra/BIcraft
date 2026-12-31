@@ -3,9 +3,9 @@
 //! where it is in the query, and a suggested fix in BIcraft's own words for the common causes.
 //!
 //! The M error's reason and message are never changed: M code can match on them
-//! (docs/interoperability.md "Power Query error messages"). The context is found by evaluating
+//! (docs/dev/interoperability.md "Power Query error messages"). The context is found by evaluating
 //! the query at each of its steps, from the last one back, until one evaluates without the
-//! error: the step after it is where the error starts (docs/mcp.md "Error context").
+//! error: the step after it is where the error starts (docs/dev/mcp.md "Error context").
 
 use std::time::Instant;
 
@@ -311,7 +311,7 @@ fn suggestion(
         return Some(json!({"kind": "key_not_found", "text": text, "key": null, "closest": null}));
     }
     if reason == "DataSource.Error"
-        && (message.starts_with("Could not find '")
+        && (message.starts_with(bicraft_data::NO_SUCH_FILE)
             || message.starts_with("Could not read file '")
             || message.ends_with("is not a file."))
     {

@@ -61,14 +61,59 @@ struct Inner {
     unread: Vec<(String, usize)>,
     /// The columns a type step makes whole numbers, each with what it rounded.
     losing: Vec<(String, Losing)>,
+    /// The columns a type step makes dates, each with a time of day it dropped, when asked for.
+    timed: Vec<(String, Losing)>,
+    watching_times: bool,
 }
 
-/// The number that a column's type step rounded, as one that came with decimals: the first of them in their
-/// order, so that the threads of a load say the same whichever is ahead.
+/// What the type step of a column changed: a number it rounded, as it came (of a column of dates, a moment whose
+/// time of day it dropped), and one it read from a text whose separators are not where thousands are (`1,5`, read as 15).
 #[derive(Debug, Clone)]
-pub(crate) struct Losing(Arc<AtomicU64>);
+pub(crate) struct Losing {
+    rounded: Least,
+    grouped: Least,
+    /// Whether the type is one of whole numbers.
+    rounds: bool,
+    /// Whether it notes the dates that lose a time of day, not the numbers.
+    times: bool,
+}
 
 impl Losing {
+    fn new(times: bool) -> Self {
+        Self {
+            rounded: Least::new(),
+            grouped: Least::new(),
+            rounds: false,
+            times,
+        }
+    }
+
+    /// Whether it notes the dates that lose a time of day, not the numbers that lose decimals.
+    pub(crate) fn times(&self) -> bool {
+        self.times
+    }
+
+    /// Whether the type step rounds, so that the numbers with decimals are to be noted.
+    pub(crate) fn rounds(&self) -> bool {
+        self.rounds
+    }
+
+    /// Notes that `x` was rounded.
+    pub(crate) fn note(&self, x: f64) {
+        self.rounded.note(x);
+    }
+
+    /// Notes that `x` was read from a text with a separator out of place.
+    pub(crate) fn note_grouped(&self, x: f64) {
+        self.grouped.note(x);
+    }
+}
+
+/// The first of some numbers in their order, so that the threads of a load say the same whichever is ahead.
+#[derive(Debug, Clone)]
+struct Least(Arc<AtomicU64>);
+
+impl Least {
     /// Of no number yet: above every one.
     const NONE: u64 = u64::MAX;
     const SIGN: u64 = 1 << 63;
@@ -77,8 +122,7 @@ impl Losing {
         Self(Arc::new(AtomicU64::new(Self::NONE)))
     }
 
-    /// Notes that `x` was rounded.
-    pub(crate) fn note(&self, x: f64) {
+    fn note(&self, x: f64) {
         let bits = x.to_bits();
         // in the order of the numbers
         let key = if bits & Self::SIGN == 0 {
@@ -175,15 +219,46 @@ impl Trace {
         self.with(|i| i.unread.clone())
     }
 
-    /// Where the type step of the column `name` notes the numbers it rounds.
-    pub(crate) fn losing(&self, name: &str) -> Losing {
+    /// Where the type step of the column `name` notes the numbers it changes; `rounds`: to whole ones too.
+    pub(crate) fn losing(&self, name: &str, rounds: bool) -> Losing {
         self.with(|i| {
             if let Some((_, l)) = i.losing.iter().find(|(c, _)| c == name) {
-                return l.clone();
+                return Losing { rounds, ..l.clone() };
             }
-            let made = Losing::new();
+            let made = Losing::new(false);
             i.losing.push((name.to_string(), made.clone()));
-            made
+            Losing { rounds, ..made }
+        })
+    }
+
+    /// A record of the times of day that a type of dates drops too ([`Trace::timed_columns`]): a query that asks
+    /// for dates of moments is right to, so a load does not note them.
+    pub(crate) fn with_times() -> Self {
+        let t = Self::new();
+        t.with(|i| i.watching_times = true);
+        t
+    }
+
+    /// Where the type step to dates of the column `name` notes a time of day, when that is asked for.
+    pub(crate) fn timed(&self, name: &str) -> Option<Losing> {
+        self.with(|i| {
+            if !i.watching_times {
+                return None;
+            }
+            if let Some((_, l)) = i.timed.iter().find(|(c, _)| c == name) {
+                return Some(l.clone());
+            }
+            let made = Losing::new(true);
+            i.timed.push((name.to_string(), made.clone()));
+            Some(made)
+        })
+    }
+
+    /// The columns whose type step to dates met a time of day.
+    pub(crate) fn timed_columns(&self) -> Vec<String> {
+        self.with(|i| {
+            let noted = i.timed.iter().filter(|(_, l)| l.rounded.noted().is_some());
+            noted.map(|(c, _)| c.clone()).collect()
         })
     }
 
@@ -192,7 +267,20 @@ impl Trace {
     pub fn rounded_columns(&self) -> Vec<(String, f64)> {
         self.with(|i| {
             let noted = i.losing.iter();
-            noted.filter_map(|(c, l)| Some((c.clone(), l.noted()?))).collect()
+            noted
+                .filter_map(|(c, l)| Some((c.clone(), l.rounded.noted()?)))
+                .collect()
+        })
+    }
+
+    /// The columns with texts read as numbers although their separators are not where thousands are, each
+    /// with the smallest number so read.
+    pub fn misgrouped_columns(&self) -> Vec<(String, f64)> {
+        self.with(|i| {
+            let noted = i.losing.iter();
+            noted
+                .filter_map(|(c, l)| Some((c.clone(), l.grouped.noted()?)))
+                .collect()
         })
     }
 

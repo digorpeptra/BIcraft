@@ -49,8 +49,8 @@ pub const COMMAND: &str = "visual.conditional";
 
 /// Most fields the field lists offer.
 const MAX_FIELDS: usize = 2000;
-/// Most rules one format keeps (the engine allows 50 cases).
-const MAX_CASES: usize = 50;
+/// Most rules one format keeps: as many as the engine takes, so that a rule made elsewhere is shown whole.
+const MAX_CASES: usize = 5_000;
 /// The sample values the preview draws.
 const SAMPLES: usize = 5;
 

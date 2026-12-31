@@ -469,12 +469,9 @@ fn pane(app: &mut App, ui: &mut Ui) {
     }
     ui.add_space(4.0);
     ui.label(
-        RichText::new(l.t(
-            "BIcraft's own times, in milliseconds",
-            "Temps propres à BIcraft, en millisecondes",
-        ))
-        .small()
-        .color(t.text_dim),
+        RichText::new(l.t("Times in milliseconds", "Temps en millisecondes"))
+            .small()
+            .color(t.text_dim),
     );
     ui.separator();
     let events: Vec<Value> = app
@@ -592,7 +589,7 @@ fn row(app: &mut App, ui: &mut Ui, e: &Value, t: &Tokens) {
             };
             line(
                 ui,
-                l.t("Evaluation (BIcraft)", "Évaluation (BIcraft)"),
+                l.t("Evaluation", "Évaluation"),
                 num("evaluation_ms").map_or_else(|| "—".into(), |x| ms_text(x, l)),
             );
             line(

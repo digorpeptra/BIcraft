@@ -4,7 +4,7 @@ description = "The BIcraft desktop app: the native shell (egui/wgpu, no web engi
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-# Not on crates.io: it needs bicraft-ui, which is not published (docs/releasing.md).
+# Not on crates.io: it needs bicraft-ui, which is not published (docs/dev/releasing.md).
 publish = false
 rust-version.workspace = true
 
@@ -51,6 +51,10 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 rfd = "0.18"
 # The Paste button reads the OS clipboard (MIT OR Apache-2.0; already egui-winit's clipboard).
 arboard = { version = "3.6", default-features = false }
+
+# The screen kept on while the pages of a report turn by themselves (src/awake.rs; MIT): the system's own
+# requests, through `windows`, `objc2` and `zbus`, already in the build.
+keepawake = { version = "0.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # `--register` / `--unregister`: per-user (HKCU) entries (MIT OR Apache-2.0, safe API).

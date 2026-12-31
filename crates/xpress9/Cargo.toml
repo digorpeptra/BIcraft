@@ -3,7 +3,7 @@ name = "bicraft-xpress9"
 description = "Pure-Rust port of the XPress9 codec and the PBIX DataModel framing; part of BIcraft"
 version.workspace = true
 edition.workspace = true
-# The Microsoft-derived codec is MIT only (see THIRD_PARTY_NOTICES.md and docs/interoperability.md).
+# The Microsoft-derived codec is MIT only (see THIRD_PARTY_NOTICES.md and docs/dev/interoperability.md).
 license = "MIT"
 publish.workspace = true
 repository.workspace = true

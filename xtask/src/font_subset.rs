@@ -1,5 +1,5 @@
 //! Glyph subsets of TrueType fonts (`glyf` outlines) for BIcraft's bundled fallback faces
-//! (docs/design.md, "Typography"; docs/render.md, "Fonts").
+//! (docs/dev/design.md, "Typography"; docs/dev/render.md, "Fonts").
 //!
 //! - `cargo xtask font-subset IN.ttf OUT.ttf CHARS`: one subset. Glyph ids are kept as they are:
 //!   the glyphs of `CHARS` (and the components of composite glyphs) keep their outlines, every

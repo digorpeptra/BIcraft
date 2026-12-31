@@ -1,5 +1,5 @@
 //! The distinct values, the median and what else reads every value (a percentile, a deviation, a sum of
-//! doubles) of the rows of a running total (`docs/storage-engine.md`,
+//! doubles) of the rows of a running total (`docs/dev/storage-engine.md`,
 //! "Running distinct counts and medians"; G235, G490): `CALCULATE([Customers], FILTER(ALL('Date'[Date]),
 //! 'Date'[Date] <= MAX('Date'[Date])))` by day.
 //! Role: aggregate column value (fast-path)

@@ -1,4 +1,4 @@
-//! Rows of a frame evaluated one by one in the plan by blocks (`docs/batch-evaluation.md`, "One row at a time"): where an
+//! Rows of a frame evaluated one by one in the plan by blocks (`docs/dev/batch-evaluation.md`, "One row at a time"): where an
 //! operator cannot hold the filters of all the rows at once, each different row is a frame of its own, whose filters are common
 //! ones of the store. It is the same plan, slower: a scan for each row, stopped when asked to and within the memory of the query.
 //!
@@ -152,6 +152,22 @@ impl Run<'_, '_, '_> {
         }
     }
 
+    /// Keeps the one table `t` that `c` filters the rows of `f` by, which is made already.
+    pub(super) fn give(&mut self, c: &Calc, f: &Rc<Frame>, t: Tables) {
+        let rows = lists(&t.cell, t.rel.n, t.count);
+        let of = self.table_of_rows(&t, f.n);
+        self.given.push(Given {
+            of: std::ptr::from_ref(c),
+            at: Rc::clone(f),
+            tables: vec![(t, rows, of)],
+        });
+    }
+
+    /// Whether the tables that `c` filters by are made already, for all the rows that are asked one by one.
+    pub(super) fn is_given(&self, c: &Calc) -> bool {
+        self.given.iter().any(|g| std::ptr::eq(g.of, c))
+    }
+
     fn given_table(&mut self, c: &Calc, i: usize, f: &Rc<Frame>) -> Out<Option<Tables>> {
         let comes_from = |at: &Rc<Frame>| {
             let mut next = Some(f);
@@ -240,10 +256,10 @@ impl Run<'_, '_, '_> {
             _ => None,
         };
         let (mut rels, mut cell, mut empty) = (Vec::new(), Vec::new(), None);
-        let (mut which, mut each) = (Vec::new(), Vec::new());
+        let mut orders = Vec::new();
         let mut err: Vec<Option<Wrong>> = vec![None; g.n];
         let given = self.given.len();
-        for (k, (part, rows)) in self.in_parts_of(&g, under)?.into_iter().enumerate() {
+        for (part, rows) in self.in_parts_of(&g, under)? {
             let before = self.holding();
             let made = self.table(t, &part)?;
             if let Some(own) = made.failing(part.n) {
@@ -269,8 +285,7 @@ impl Run<'_, '_, '_> {
                 rel.n,
                 rel.n.saturating_mul(width.saturating_mul(8).saturating_add(48)),
             )?;
-            each.extend((0..rel.n).map(|i| order.place(i)));
-            which.resize(each.len(), row_number(k));
+            orders.push((rel.n, order));
             let home = |i: usize| rows.get(place(&own, i)).or(rows.first()).copied().unwrap_or(0);
             cell.extend((0..rel.n).map(home));
             rels.push(rel);
@@ -286,7 +301,7 @@ impl Run<'_, '_, '_> {
             count: g.n,
             of: map,
             err: wrongs(err),
-            order: Order::After(Arc::new(which), Arc::new(each)),
+            order: Order::after(orders.into_iter()),
         })
     }
 
@@ -566,7 +581,16 @@ impl Run<'_, '_, '_> {
                     });
                     continue;
                 }
-                let filters = self.eng.tab_filters(&around, &tab)?;
+                let filters = match self.made_by_rels(&k.table, &f.ctx.base.rels, 0) {
+                    Some(rels) => {
+                        let there = FCtx {
+                            rels,
+                            ..around.child()
+                        };
+                        self.eng.tab_filters(&there, &tab)?
+                    }
+                    None => self.eng.tab_filters(&around, &tab)?,
+                };
                 effects.push(match k.dates {
                     true => self.eng.set_effect(filters, k.keep),
                     false => ArgEff::Set {

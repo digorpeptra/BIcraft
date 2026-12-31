@@ -333,6 +333,11 @@ fn custom(r: &Report) -> Option<Custom> {
     })
 }
 
+/// The document of the report's custom theme.
+pub(crate) fn custom_doc(r: &Report) -> Option<Map<String, Value>> {
+    custom(r)?.doc
+}
+
 /// The embedded base theme document, when the report carries it.
 fn base_doc(r: &Report) -> Option<(usize, Map<String, Value>)> {
     let name = theme_entry(r, "baseTheme")?.get("name")?.as_str()?;
@@ -690,9 +695,14 @@ fn seed(r: &Report) -> Map<String, Value> {
     m
 }
 
+/// Whether the report has a custom theme.
+pub(crate) fn has_custom(r: &Report) -> bool {
+    custom(r).is_some()
+}
+
 /// Runs an edit on the custom theme (started from [`seed`] when the report has none) and
 /// installs the result.
-fn edit(
+pub(crate) fn edit(
     s: &mut Session,
     force: bool,
     f: impl FnOnce(&mut Map<String, Value>, &mut Vec<String>) -> Result<(), String>,
@@ -1039,9 +1049,9 @@ pub(crate) fn theme_param(p: &Value) -> Result<Option<Map<String, Value>>, Strin
 pub(crate) fn theme_set(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["theme", "builtin", "force"])?;
     let force = force(p)?;
-    let doc = theme_param(p)?
+    let mut doc = theme_param(p)?
         .ok_or("missing parameter `theme`: the theme JSON object (or `builtin`: a built-in theme id)")?;
-    report_ref(s)?;
+    crate::patterns::carry(report_ref(s)?, &mut doc);
     install(s, doc, force, &[], Vec::new()).map(Value::Object)
 }
 
@@ -1060,7 +1070,8 @@ pub(crate) fn theme_import(s: &mut Session, p: &Value) -> Result<Value, String> 
         ));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let doc = parse_doc(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut doc = parse_doc(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::patterns::carry(report_ref(s)?, &mut doc);
     install(s, doc, force, &[], Vec::new()).map(Value::Object)
 }
 
