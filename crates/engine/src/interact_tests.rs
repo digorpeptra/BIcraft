@@ -30,7 +30,7 @@ fn literals_follow_the_column_type() {
 }
 
 /// The built-in types that highlight are the ones Desktop highlighted in the highlight probe
-/// (`testsupport/interaction_oracle/highlight_types.json`, docs/interaction-oracle.md
+/// (`testsupport/interaction_oracle/highlight_types.json`, docs/dev/interaction-oracle.md
 /// "Highlight probe"): every type it saw highlight is in the table, no type it saw filter is, and
 /// the table holds no type the probe did not settle.
 #[test]

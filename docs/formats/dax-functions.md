@@ -320,12 +320,35 @@ so they are exact to the last unit: 922 337 203 685 477.5807 + 0 is itself, wher
 fixed decimal number is [a whole number of ten-thousandths](https://learn.microsoft.com/power-bi/connect-data/desktop-data-types). BIcraft applies it to `=`, `<` and the
 like, to sorts, `TOPN` and the windows too, which were not asked; beside a number of another type an amount is compared as a double.
 
-**`IF` and `SWITCH` of an amount and a whole number** are an amount by their type in `SUMX` and `AVERAGEX`; a value of one row, and that of `MINX` or
-`MAXX`, is still the whole number it was, which shows only once it is divided ([G656](../gaps-open.md#g656-a-branch-of-another-number-type-than-its-expression-keeps-its-own-2026-12-24)).
+### One type for an expression
+
+What a function that chooses gives has one type, told by all its results before one is computed, and each value is given that type where it is chosen (the plan by blocks and visual calculations, since 2026-12-29,
+[G656](../history/gaps-done.md#g656-a-branch-of-another-number-type-than-its-expression-keeps-its-own-2026-12-24-closed-2026-12-29)). So `IF([Units] = 5, 2, [Amount]) / 7` is 0.2857 where the 2 is taken, as an amount divided is, in a row, a card, a total and an export alike.
+
+| Function | Whole number and amount | Decimal number and one of the two | Source |
+|---|---|---|---|
+| `IF`, `IF.EAGER` | amount | decimal number | [its page](https://learn.microsoft.com/dax/if-function-dax): results that are numbers are converted to one type; the average of the session of 2026-12-28 (Desktop 2.161.851.0) |
+| `SWITCH` | amount | decimal number | as `IF`; [its page](https://learn.microsoft.com/dax/switch-function-dax) asks for results of one type |
+| `IFERROR` | amount | decimal number | Desktop: `IFERROR(CURRENCY(1) / 0, 7)` and `IFERROR(CURRENCY(1), 2.5)` (`fn-iferror-divcur`, `fn-iferror-cur-dbl` of `tests/dax_coverage`) |
+| `SELECTEDVALUE` with another result | amount | decimal number | [its page](https://learn.microsoft.com/dax/selectedvalue-function-dax): an `IF` of the column's value and the other result |
+| `MIN`, `MAX` of two values | amount | decimal number | Desktop (`fn-min-cur-int`, `fn-max-mixed`) |
+| `COALESCE` | amount where the amount is first; not told otherwise | not told | today's rule for sums (G656); [its page](https://learn.microsoft.com/dax/coalesce-function-dax) allows results of several types and says nothing of what they become |
+| `DIVIDE` with an alternate result | amount where the quotient is one | not told | the same |
+| `MINX`, `MAXX`, variables, measures, calculation items | that of their expression | that of their expression | |
+
+- **Not told**: each value keeps its own type, as before; the questions for Desktop are in [G1056](../gaps-open.md#g1056-the-type-of-coalesce-divide-and-lookupvalue-of-two-number-types-2026-12-28).
+- **Results that are not all numbers** (a text, a date, a truth beside a number) vary, as the page of `IF` says of `IF(…, TRUE(), 0)`: each keeps its own.
+- `BLANK()` and `ERROR()` among the results have no type of their own; a blank stays blank.
+- A decimal number is a double: an amount beside one has its nearest double, a whole number past 2^53 too.
+- `ISCURRENCY`, `ISINT64` and `ISDOUBLE` answer by this type.
+- Under a calculation item that changes the type of a measure, the type is told for each item, and under the one that a `CALCULATE` inside chooses (`G[Item] = "part"`).
+- **A column made in the question** has one type too: a list (`{CURRENCY(3), 2}`), or what `UNION` puts one under the other ([its page](https://learn.microsoft.com/dax/union-function-dax)). Each value is given it, so `MINX({CURRENCY(3), 2}, [Value]) / 7` is 0.2857 ([G1057](../history/gaps-done.md#g1057-a-column-of-a-table-made-in-a-question-holds-values-of-two-number-types-2026-12-29-closed-2026-12-31)).
+- **In the rows of an iterator** the column store gives each result that type too, on its arrays (`Op::As`, `preview_eval_blocks.rs`).
+- **Over DirectQuery** the source's `GROUP BY` follows: a sum or an average of an `IF` of an amount and a decimal number is a decimal number in every group (`preview_dq_row.rs`).
 
 ## Numbers as Desktop rounds them
 
-Seen on Desktop 2.161.851.0 on 2026-12-28 ([the session](../desktop-session.md#done-on-2026-12-28)), as the general evaluator and the plan by blocks have it since.
+Seen on Desktop 2.161.851.0 on 2026-12-28 ([the session](../dev/desktop-session.md#done-on-2026-12-28)), as the general evaluator and the plan by blocks have it since.
 
 ### Moments with a fraction of a second
 
@@ -400,7 +423,7 @@ Filter modifiers (2026-10-14) are typed inside the type checker, not in `types.r
 checker marks a call to `USERELATIONSHIP`, `CROSSFILTER`, `REMOVEFILTERS`, `ALLCROSSFILTERED`,
 `KEEPFILTERS`, `NONVISUAL`, or `ALL`/`ALLSELECTED` without arguments as a modifier and checks where
 it stands (`crates/dax/src/typecheck_modifiers.rs`; the engine's placement rules are in
-`docs/dax-oracle.md`).
+`docs/dev/dax-oracle.md`).
 
 Still open: `SAMPLEAXISWITHLOCALMINMAX`'s two repeating sections, which the engine lists without
 groups.
@@ -465,7 +488,7 @@ The catalog above is what the **validator** knows. The **evaluator** (`dax.evalu
 calculated tables and columns; `crates/engine/src/preview_eval*.rs`) evaluates a subset; anything
 else is refused with an error naming the function (`not supported by bicraft's DAX evaluator:
 F() is not supported`), never approximated. Values, blanks, errors and result types are checked
-against the engine of Power BI Desktop 2.159 (`tests/dax_coverage`, see `docs/dax-oracle.md`).
+against the engine of Power BI Desktop 2.159 (`tests/dax_coverage`, see `docs/dev/dax-oracle.md`).
 
 Added on 2026-10-23 (branch `feat/dax-coverage`):
 
@@ -626,7 +649,7 @@ context clearing), and for `TOPNSKIP` the public description on
 
 Checked against the engine on 2026-12-01 (Power BI Desktop 2.160.1151.0): every query of
 `crates/engine/tests/model/dax_leftovers_tests.rs` is in the `tests/dax_leftovers` corpus
-([dax-oracle.md](../dax-oracle.md) "Leftovers and calendars") and agrees, with the
+([dax-oracle.md](../dev/dax-oracle.md) "Leftovers and calendars") and agrees, with the
 `ADDMISSINGITEMS` and `TOPNSKIP` rules above taken from it and the wildcards (a lone `~`
 included) confirmed. `crates/engine/tests/local_clock.rs` is not oracle-checked.
 
@@ -767,7 +790,7 @@ expression's type (an integer measure gives an integer).
 
 Checked against the engine on 2026-12-01 (Power BI Desktop 2.160.1151.0): every query of
 `crates/engine/tests/model/dax_calendar_tests.rs` and probes of the choices below are in the
-`tests/dax_leftovers` corpus ([dax-oracle.md](../dax-oracle.md) "Leftovers and calendars") and
+`tests/dax_leftovers` corpus ([dax-oracle.md](../dev/dax-oracle.md) "Leftovers and calendars") and
 agree. The engine's results corrected the result rows and column order, `ENDALIGNED`,
 `DATESINPERIOD`'s start, the calendars without a Date category, the `ROLLUPISSUBTOTAL` filters
 and the types above.
@@ -793,7 +816,7 @@ blank is blank, `IF` and other conditions accept the texts `"TRUE"`, `"FALSE"` a
 What is still refused, and why: "Functions refused" below.
 
 `CUSTOMDATA()` (2026-12-22, G162) returns the text a server gives its reader (a grant's or an embed
-token's `custom_data`, [auth.md](../auth.md), "Model roles"), else blank, as Microsoft Learn's page of
+token's `custom_data`, [auth.md](../server/auth.md), "Model roles"), else blank, as Microsoft Learn's page of
 the function says of a connection without the property
 (<https://learn.microsoft.com/en-us/dax/customdata-function-dax>, read 2026-12-21).
 
@@ -960,7 +983,7 @@ settled in Power BI Desktop.
   Where only one of several row contexts holds the column, both are refused.
 - In the condition of a `FILTER` or the expression of an iterator, an `EARLIER` outside any inner row or
   filter context has one value for all the rows: it is read once and stands as a variable, so the
-  condition takes the paths of a comparison with one ([storage-engine.md](../storage-engine.md)
+  condition takes the paths of a comparison with one ([storage-engine.md](../dev/storage-engine.md)
   "Conditions of a `FILTER`").
 - `ISONORAFTER(a, b [, order], …)` tells whether a row sorts after the values `b`, or at them;
   `ISAFTER` the same without the equal ones. The first pair that differs decides, as `ORDER BY a, …
@@ -1076,7 +1099,7 @@ lists what to try there.
 - **Days that do not follow each other** (January and March of one year, a month of two years) are moved one by one by `DATEADD`
   and `SAMEPERIODLASTYEAR`. They are an error where the table of the dates is on the one side of a relationship in use that
   filters both ways, and only there: Desktop 2.161.851.0, 2026-12-29 (from 2026-12-28 to that day BIcraft refused them everywhere). Days that the column does not have, the Sundays of a table of
-  working days, leave nothing out: that reading is ours ([G986](../gaps-open.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28)).
+  working days, leave nothing out: that reading is ours ([G986](../history/gaps-done.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28-closed-2026-12-31)).
 - **A date table that stops early.** `ENDOF*` and `CLOSINGBALANCE*` read its last day in the period. `OPENINGBALANCE*`
   reads the day before the period, and is blank when the table lacks that very day (a Sunday, in a table of
   working days).
@@ -1090,7 +1113,7 @@ lists what to try there.
 Added on 2026-12-24 (G584). Blank, empty text, 0, negative, very large and very small numbers, dates before 1900,
 texts that look like numbers, True, empty tables, one row, ties, arguments left out, errors inside and
 totals, each compared with what a separate program works out from the reference pages
-([dax-oracle.md](../dax-oracle.md#every-function-at-its-edges-testsdax_edges-g584-2026-12-24)). Corrected, from
+([dax-oracle.md](../dev/dax-oracle.md#every-function-at-its-edges-testsdax_edges-g584-2026-12-24)). Corrected, from
 the page of each function unless said otherwise:
 
 - **A blank number.** `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC` and `SQRT` of a blank are blank, as the engine gave for
@@ -1183,7 +1206,7 @@ DAX, M and the VertiPaq storage share them, and the DAX and M functions accept 0
 before the epoch are negative serials, and `-1.25` is 1899-12-28 18:00 (the fraction counts
 forward from the floor).
 
-All calendar math goes through `bicraft_locale::calendar` (ROADMAP M11.9, docs/method.md
+All calendar math goes through `bicraft_locale::calendar` (ROADMAP M11.9, docs/dev/method.md
 decision 3), which is built on the `jiff` crate (`civil::Date`, dates only, `std` without its
 time zone features; it replaced `chrono`, flagged unmaintained, in M11.43): civil date ↔ day
 number, leap years, month lengths, month shifts with the day clipped (`EDATE`,
@@ -1254,7 +1277,7 @@ BIcraft applies the same rule, so a measure that BIcraft accepts is one Desktop 
 So `Last refresh = MAXX(INFO.PARTITIONS(), [RefreshedTime])` is **not** a measure Desktop
 accepts: `INFO.PARTITIONS` is query-only, and no `INFO.VIEW.*` function has a refresh time. The
 allowed way to show the last refresh in a visual is a table refreshed with the data:
-`table.add_refresh_info` adds one (`docs/mcp.md`, "Refresh info table"). `INFO.PARTITIONS` stays
+`table.add_refresh_info` adds one (`docs/agents/mcp.md`, "Refresh info table"). `INFO.PARTITIONS` stays
 the way to read the refresh state in a DAX query (`dax.evaluate`).
 
 ### Columns and values
@@ -1414,16 +1437,16 @@ does not hold, or a blank one. Since 2026-12-24 an inactive relationship counts 
 | Roles | a role that filters the table hides the member unless its condition keeps a blank; one that filters the related rows leaves it | Desktop, for active relationships (`tests/dax_rls`); taken alike |
 | A visual of columns alone | does not list the member, whatever a filter on a measure says of it; one that shows a measure does | Desktop 2.161.851.0, 2026-12-28 |
 | Several roles that hide the member while facts of its stay | `VALUES` and `ALL` do not list it, the groups of a value do, and a condition given as a filter (`ISBLANK(Dim[Key])`) keeps its facts | Desktop (`tests/dax_rls`) |
-| The same, a table given as a filter (`VALUES(Dim[Key])`) | it keeps the member's facts too, though it lists no blank; so does a variable that holds it | Desktop, `rls_several_roles_keep_a_blank_row_only_for_a_blank_key`; the variable taken alike ([G934](../gaps-open.md#g934-under-a-role-that-hides-a-blank-member-a-list-held-in-a-variable-filters-otherwise-than-the-same-list-written-in-place-2026-12-28)) |
+| The same, a table given as a filter (`VALUES(Dim[Key])`) | it keeps the member's facts too, though it lists no blank; so does a variable that holds it | Desktop, `rls_several_roles_keep_a_blank_row_only_for_a_blank_key`; the variable taken alike ([G934](../history/gaps-done.md#g934-under-a-role-that-hides-a-blank-member-a-list-held-in-a-variable-filters-otherwise-than-the-same-list-written-in-place-2026-12-28-closed-2026-12-31)) |
 
 Desktop 2.161.851.0 gave the first rows of this table on 2026-12-28, with an inactive relationship alone
-([the session](../desktop-session.md#done-on-2026-12-28)). `Engine::has_blank_row` (`preview_eval.rs`) decides it for the general evaluator, the storage engine and
+([the session](../dev/desktop-session.md#done-on-2026-12-28)). `Engine::has_blank_row` (`preview_eval.rs`) decides it for the general evaluator, the storage engine and
 the slicers; `preview_dq_others.rs` for the groups a DirectQuery source computes.
 
 ## What `ALLSELECTED` goes back to (2026-12-29)
 
 One rule gives every answer of Power BI Desktop 2.161.851.0 to the questions of [G1062](../gaps-open.md#g1062-what-allselected-goes-back-to-when-it-is-another-calculation-item-2026-12-29),
-[G986](../gaps-open.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28) (3 and 4) and [G1053](../gaps-open.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28) (iterators).
+[G986](../history/gaps-done.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28-closed-2026-12-31) (3 and 4) and [G1053](../gaps-open.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28) (iterators).
 **A filter is known by where it comes from**:
 
 | It comes from | `ALLSELECTED` |
@@ -1435,7 +1458,7 @@ One rule gives every answer of Power BI Desktop 2.161.851.0 to the questions of 
 
 So there are two filter contexts all along: the one the expression is read in, and the one `ALLSELECTED` goes back to. The groups and the rows iterated are in the first alone; the rows iterated,
 together, are in the second; a `CALCULATE` does what it does to both, its arguments being read in the first. `ALLSELECTED()` takes the second for the first, `ALLSELECTED(T[c])` the filters of the second on that column, and as a table
-it has the rows that the second leaves, by the relationships in use where it stands ([G942](../gaps-open.md#g942-what-only-power-bi-desktop-can-say-of-the-answers-of-the-engine-2026-12-28), 12).
+it has the rows that the second leaves, by the relationships in use where it stands ([G942](../history/gaps-done.md#g942-what-only-power-bi-desktop-can-say-of-the-answers-of-the-engine-2026-12-28-closed-2026-12-31), 12).
 
 What follows from it, by land under a slicer of 2024, `[Total by selection]` being `CALCULATE([Total], ALLSELECTED())`:
 
@@ -1479,12 +1502,13 @@ CG: [calculation groups](https://learn.microsoft.com/analysis-services/tabular-m
 
 ## Filters, windows and roles as Desktop answers (2026-12-28)
 
-Asked of Power BI Desktop 2.161.851.0 on synthetic models ([the session](../desktop-session.md#done-on-2026-12-28)), then made the rule of
+Asked of Power BI Desktop 2.161.851.0 on synthetic models ([the session](../dev/desktop-session.md#done-on-2026-12-28)), then made the rule of
 every way of evaluating. The questions and the answers are `crates/engine/tests/documented/desktop.json`, on `asked.bim` and three other models there.
 
 | Case | Rule |
 |---|---|
-| Pairs of values as a filter of `SUMMARIZECOLUMNS`, on columns that no one table leads to (a channel, and a panel reached through a bridge) | a group is one of the pairs. Each table is filtered by its part of the pairs, so `CALCULATE` alone counts a row that meets the parts of two of them ([open](../gaps-open.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28)) |
+| Pairs of values as a filter of `SUMMARIZECOLUMNS`, on columns that no one table leads to (a channel, and a panel reached through a bridge) | a group is one of the pairs, and a row counts where one pair shows it with the other filters there: a respondent of two panels meets a pair by one of them, that of the cell where the panels are the rows of a visual (2026-12-29, [G986](../history/gaps-done.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28-closed-2026-12-31)) |
+| Rows of a variable as a filter where another relationship is in use (`USERELATIONSHIP`) | they filter by the relationships in use where the variable is defined (2026-12-29, [G942](../history/gaps-done.md#g942-what-only-power-bi-desktop-can-say-of-the-answers-of-the-engine-2026-12-28-closed-2026-12-31)); rows written in place, by those in use around the `CALCULATE` |
 | `ALLSELECTED()` where neither an iterator nor a visual is around | it takes nothing away: the filters there are were written ([the rule](#what-allselected-goes-back-to-2026-12-29)) |
 | A window function that names no relation, inside an iterator | `ALLSELECTED` of its columns goes back to the iterator's rows |
 | `KEEP` as the blanks of a window | as `DEFAULT` |

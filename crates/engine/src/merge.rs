@@ -1,4 +1,4 @@
-//! `file.merge` (`docs/diff.md`, "Merging branches"): a three-way merge by object of one file of a
+//! `file.merge` (`docs/dev/diff.md`, "Merging branches"): a three-way merge by object of one file of a
 //! PBIP project, as git's merge driver calls it (a `.tmdl` file, `model.bim`, or a JSON file of the
 //! project), or of a whole project ([`crate::merge_project`]).
 //! Role: merge tmdl tmsl report

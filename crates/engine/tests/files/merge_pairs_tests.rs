@@ -8,7 +8,7 @@
 //!   side's.
 //!
 //! `BICRAFT_FUZZ_CASES=N` runs N pairs per format instead of the gate's (`cargo xtask heavy`,
-//! docs/ci.md), `BICRAFT_FUZZ_SEED=S` others.
+//! docs/dev/ci.md), `BICRAFT_FUZZ_SEED=S` others.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

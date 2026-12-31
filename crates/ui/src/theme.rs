@@ -1,5 +1,5 @@
 //! Design tokens (light and dark), their application to egui's style, the type scale and the
-//! BIcraft mark, after DeckCraft's design system with BIcraft's amber accent (docs/design.md).
+//! BIcraft mark, after DeckCraft's design system with BIcraft's amber accent (docs/dev/design.md).
 //!
 //! Ported from DeckCraft `crates/ui-egui/src/theme.rs` @ 0ec0cc5 (MIT OR Apache-2.0, © 2026
 //! ArtCraft Team and the DeckCraft contributors): the token names, the neutral values and the
@@ -60,7 +60,7 @@ const fn rgba(v: u32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied_const((v >> 16) as u8, (v >> 8) as u8, v as u8, a)
 }
 
-/// Every colour the chrome uses (docs/design.md §2).
+/// Every colour the chrome uses (docs/dev/design.md §2).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     pub dark: bool,
@@ -291,7 +291,7 @@ impl Tokens {
     }
 }
 
-/// Applies `t` to egui's style (docs/design.md §2.4).
+/// Applies `t` to egui's style (docs/dev/design.md §2.4).
 pub fn apply(ctx: &egui::Context, t: &Tokens) {
     let mut v = if t.dark { Visuals::dark() } else { Visuals::light() };
     v.panel_fill = t.chrome;
@@ -437,7 +437,7 @@ mod tests {
         }
     }
 
-    /// docs/design.md §11: every text/background pair reads (4.5:1), accent marks are visible.
+    /// docs/dev/design.md §11: every text/background pair reads (4.5:1), accent marks are visible.
     #[test]
     fn tokens_meet_their_contrast() {
         for (t, name) in [

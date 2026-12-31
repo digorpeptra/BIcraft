@@ -278,6 +278,34 @@ fn type_of_values(rows: &[Vec<V>], i: usize) -> &'static str {
     ty.unwrap_or("unknown")
 }
 
+/// `over`, made of `model` with the measures `defines` gives, with the model's own under their names: what a calculated table reads.
+/// `None`: the query gives none.
+fn with_own_measures(
+    over: &SemanticModel,
+    model: &SemanticModel,
+    defines: &[Define],
+) -> Option<SemanticModel> {
+    let names = defines.iter().filter_map(|d| match d {
+        Define::Measure { name, .. } => Some(name),
+        _ => None,
+    });
+    let mut out: Option<SemanticModel> = None;
+    for name in names {
+        let m = out.get_or_insert_with(|| over.clone());
+        for t in &mut m.tables {
+            t.measures.retain(|x| !x.name.eq_ignore_ascii_case(name));
+        }
+        for t in &model.tables {
+            let own = t.measures.iter().find(|x| x.name.eq_ignore_ascii_case(name));
+            let to = m.tables.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&t.name));
+            if let (Some(own), Some(to)) = (own, to) {
+                to.measures.push(own.clone());
+            }
+        }
+    }
+    out
+}
+
 /// The model with the query's measures added (replacing those of the model for the query's own references): the
 /// session's model itself, not a copy, when the query defines none.
 fn query_model<'m>(
@@ -722,6 +750,7 @@ fn evaluate(
     let st: &mut State = if *hit {
         apart = super::super::dq::isolated(st);
         apart.dq_model = Some(Arc::new(qm.clone().into_owned()));
+        apart.own_measures = with_own_measures(&qm, model, &q.defines).map(Arc::new);
         &mut apart
     } else {
         st
@@ -837,7 +866,15 @@ fn evaluate(
     }
     let used = std::mem::take(&mut ctx.st.dq_used);
     let mut value = Value::Object(o);
-    super::super::dq::note(s, model, &mut value, &used, &std::collections::HashMap::new());
+    let roles = ctx.st.security.as_deref();
+    super::super::dq::note(
+        s,
+        model,
+        &mut value,
+        &used,
+        &std::collections::HashMap::new(),
+        roles,
+    );
     crate::newest_rows::say(s, &mut value, &|| text.to_string());
     Ok(Answer { value, rows: texts })
 }
@@ -909,6 +946,7 @@ fn run_query(
                         env: env.clone(),
                         cell: std::cell::OnceCell::new(),
                         fact: None,
+                        rels: Vec::new(),
                     })))
                 } else if eng.is_table_expr(expr, &env) {
                     eng.table(expr, &scope).map(Bind::T)
@@ -1242,13 +1280,30 @@ fn define_column(
     close_column(eng, &made, values, None)
 }
 
-/// Gives the column `of` its values, one a row; `rows`: the place of each row's value among them, when they are the
-/// different ones, in the order the rows meet them.
+/// Gives the column `of` the different texts `texts`, which the rows of the codes `codes` hold.
+pub(super) fn close_texts(
+    eng: &mut Engine<'_, '_>,
+    of: &Opened,
+    codes: Vec<u32>,
+    texts: crate::preview::store::Values,
+) {
+    let ty = eng.static_type(&of.expr, 0).unwrap_or(DataType::String);
+    eng.col_types.insert(of.col, ty);
+    eng.measure_types.clear();
+    eng.var_types.clear();
+    if let Some(info) = eng.cols.get_mut(of.col) {
+        info.data = Some(Arc::new(ColData::of_codes(codes, texts)));
+        info.date = false;
+    }
+}
+
+/// Gives the column `of` its values, one a row; `rows`: the code of each row and the place of each code's value among
+/// them, when they are the different ones, in the order the rows meet them.
 pub(super) fn close_column(
     eng: &mut Engine<'_, '_>,
     of: &Opened,
     mut values: Vec<CellValue>,
-    rows: Option<&[u32]>,
+    rows: Option<(Arc<Vec<u32>>, &[u32])>,
 ) -> Result<(), Fail> {
     let ci = of.col;
     let typed = eng.static_type(&of.expr, 0);
@@ -1287,7 +1342,7 @@ pub(super) fn close_column(
     let values = crate::datasrc::stored_values(eng.model, false, &values);
     let data = match rows {
         None => ColData::from_stored(values),
-        Some(rows) => ColData::from_met(values, rows),
+        Some((codes, place)) => ColData::from_met(values, codes, place),
     };
     let data = data.map_err(Fail::Miss)?;
     if let Some(info) = eng.cols.get_mut(ci) {

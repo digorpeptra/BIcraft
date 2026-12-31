@@ -1,0 +1,42 @@
+{
+  "bicraft_macro": 1,
+  "name": "One look for tables",
+  "description": "Gives every table of the page the same title, background and border",
+  "steps": [
+    {
+      "command": "visual.set_title",
+      "params": {
+        "show": true,
+        "bold": true,
+        "font_size": 12,
+        "color": "#1F3A5F"
+      },
+      "target": {
+        "object": "visual",
+        "which": "each",
+        "page": "current",
+        "type": "tableEx"
+      }
+    },
+    {
+      "command": "visual.format",
+      "params": {
+        "background": {
+          "show": true,
+          "color": "#FFFFFF"
+        },
+        "border": {
+          "show": true,
+          "color": "#C9D3DF",
+          "radius": 6
+        }
+      },
+      "target": {
+        "object": "visual",
+        "which": "each",
+        "page": "current",
+        "type": "tableEx"
+      }
+    }
+  ]
+}

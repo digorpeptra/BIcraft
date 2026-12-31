@@ -122,6 +122,7 @@ fn cleared(s: &mut crate::Session, q: &str) -> Result<Value, String> {
 
 #[test]
 fn row_expressions_on_vectors_answer_as_the_general_evaluator() {
+    let _own = super::batch::own_types();
     let cases = setting("BICRAFT_FUZZ_CASES", 400);
     let start = setting("BICRAFT_FUZZ_SEED", 0x7EC7_0001);
     let (mut answered, mut fast) = (0u64, 0u64);
@@ -183,6 +184,7 @@ fn row_expressions_on_vectors_answer_as_the_general_evaluator() {
 /// one number for each row: on vectors, by blocks, and where a filter shows few rows.
 #[test]
 fn numbers_held_for_each_row_answer_as_the_general_evaluator() {
+    let _own = super::batch::own_types();
     let sp = Spec {
         rows: 6_000,
         ..big_spec()

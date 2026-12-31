@@ -1,5 +1,5 @@
 //! Visuals whose content overflows against what Power BI Desktop 2.161.851.0 drew
-//! (`tests/desktop/overflow_g165.json`, docs/render.md "What Desktop drew of overflowing
+//! (`tests/desktop/overflow_g165.json`, docs/dev/render.md "What Desktop drew of overflowing
 //! visuals", gap G165): how many text categories a column or line chart shows before it scrolls
 //! and the top of its value axis, and how many points a line over a continuous axis keeps.
 

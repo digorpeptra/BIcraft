@@ -1,5 +1,5 @@
 //! What is said of a visual whose answer lacks something for want of time, rows or memory
-//! (`data.cut_short`, docs/drawing-limits.md "What was cut short"): its order, its totals, items, points…
+//! (`data.cut_short`, docs/dev/drawing-limits.md "What was cut short"): its order, its totals, items, points…
 //! A line under the visual, a warning sign and words, the reasons in its tooltip and in the visual's note.
 //!
 //! Role: format visual warning

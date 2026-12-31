@@ -103,7 +103,7 @@ fn box_side(k: &Look) -> f64 {
 /// chosen), ink `ink` when chosen; its mark keeps its shape from right to left.
 fn check_box(out: &mut Out, k: &Look, x: f64, y: f64, state: u8, single: bool, ink: &str) -> Vec<usize> {
     let at = out.prims.len();
-    let edge = if state == 1 { ink } else { k.text };
+    let edge = if state == 1 { ink } else { &k.text };
     let side = box_side(k);
     let mid = side / 2.0;
     // its strokes, and the shape of its mark, grow with it
@@ -161,12 +161,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     k.push_card(&mut out.prims, w, h);
     let single = opt_bool(o, "single", false);
     let buttons = opt_enum(o, "slicerMode", &["list", "buttons"], "list") == "buttons";
-    let it = opts_of(o, "item", k.name, k.label);
+    let it = opts_of(o, "item", k.name, &k.label);
     let size = it.set.size;
     let ink = opt_color(o, "itemFill", &k.color(0));
     let ink_on = opt_color(o, "itemChosenText", "");
     let back = opt_color(o, "itemBack", "");
-    let edge = opt_color(o, "itemEdge", k.text);
+    let edge = opt_color(o, "itemEdge", &k.text);
     // the space between two items, and above and below an item's text
     let gap = opt_num(o, "itemGap", 0.0, 40.0, if buttons { GAP } else { 0.0 });
     let mut pad = opt_num(
@@ -195,12 +195,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let at = out.prims.len();
         let f = rect(PAD, y, w - 2.0 * PAD, bh, &k.surface, 1.0);
         out.prims
-            .push(edged(f, k.text, 1.0, if k.rounded { 4.0 } else { 0.0 }));
+            .push(edged(f, &k.text, 1.0, if k.rounded { 4.0 } else { 0.0 }));
         let cy = y + bh / 2.0;
         let lens = circle(PAD + 11.0, cy - 1.0, 4.0, &k.surface, 1.0);
-        out.prims.push(edged(lens, k.text, 1.2, 0.0));
+        out.prims.push(edged(lens, &k.text, 1.2, 0.0));
         out.prims
-            .push(line(PAD + 14.0, cy + 2.0, PAD + 17.0, cy + 5.0, k.text, 1.4));
+            .push(line(PAD + 14.0, cy + 2.0, PAD + 17.0, cy + 5.0, &k.text, 1.4));
         let search = word(lang, "Search");
         let shown = if query.is_empty() { search } else { &query };
         let s = fit(shown, size, w - 2.0 * PAD - 32.0);
@@ -208,7 +208,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         if !s.is_empty() {
             with.push(out.prims.len());
             out.prims
-                .push(dressed(text(PAD + 24.0, cy, s, size, k.text, "start"), &it));
+                .push(dressed(text(PAD + 24.0, cy, s, size, &k.text, "start"), &it));
         }
         out.hit_at(
             -1,
@@ -239,7 +239,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         };
         if !s.is_empty() && room >= size + 2.0 {
             out.prims.push(dressed(
-                text(PAD, y + size / 2.0 + 4.0, s, size, k.text, "start"),
+                text(PAD, y + size / 2.0 + 4.0, s, size, &k.text, "start"),
                 &it,
             ));
         }
@@ -304,14 +304,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             } else {
                 back.as_str()
             };
-            let t = k.tile(x, top, bw, pitch - gap, fill, 6.0, false);
+            let t = k
+                .tile(x, top, bw, pitch - gap, fill, 6.0, false)
+                .marked(crate::identity::Mark::Plate);
             let edge = if state == 0 { &edge } else { &ink };
             out.prims
                 .push(edged(t, edge, if state == 2 { 2.0 } else { 1.0 }, 0.0));
             let s = fit(label, size, bw - 12.0);
             if !s.is_empty() {
                 let cy = top + (pitch - gap) / 2.0;
-                let mut t = dressed(text(x + bw / 2.0, cy, s, size, k.label, "middle"), &it);
+                let mut t = dressed(text(x + bw / 2.0, cy, s, size, &k.label, "middle"), &it);
                 if state == 1
                     && let Prim::Text { fill, .. } = &mut t
                 {
@@ -362,7 +364,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     cy,
                     s,
                     size,
-                    if chosen { &on_ink } else { k.label },
+                    if chosen { &on_ink } else { &k.label },
                     "start",
                     0.0,
                     if chosen { 700 } else { 400 },
@@ -403,7 +405,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     out
 }
 
-/// The slicer's own input: the selection the snapshot gives (`slicer`, docs/view-snapshot.md).
+/// The slicer's own input: the selection the snapshot gives (`slicer`, docs/dev/view-snapshot.md).
 pub(crate) fn add_input(input: &mut Value, v: &Value) {
     let sl = get(v, "slicer");
     input["selected"] = get(sl, "selected").clone();

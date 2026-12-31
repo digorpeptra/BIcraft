@@ -1,5 +1,5 @@
 //! Calendar math of the proleptic Gregorian calendar, through the `jiff` crate (ROADMAP M11.9,
-//! M11.43, docs/method.md decision 3). Every crate that turns day numbers into dates and back
+//! M11.43, docs/dev/method.md decision 3). Every crate that turns day numbers into dates and back
 //! (DAX, M, the readers and writers, the timestamps of logs and files) goes through these
 //! functions.
 //!

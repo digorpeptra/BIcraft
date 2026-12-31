@@ -1,4 +1,4 @@
-//! BIcraft's visual runtime (ROADMAP M12.2, docs/community-visuals.md "Runtime"): one TypeScript
+//! BIcraft's visual runtime (ROADMAP M12.2, docs/dev/community-visuals.md "Runtime"): one TypeScript
 //! library, written by us from Microsoft Learn's custom visual pages and the MIT
 //! `powerbi-visuals-api` 5.3.0 types, that BIcraft's own custom visuals import with relative
 //! imports (`./runtime/…`) and `bicraft_tsbuild` bundles into each of them: tooltips through
@@ -9,8 +9,10 @@
 //! need are merged by [`with_capabilities`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
 use bicraft_render::visual_words;
+use bicraft_scan::pool::Once as _;
 use serde_json::{Value, json};
 
 /// The folder the runtime takes in a visual's sources.
@@ -26,11 +28,14 @@ pub(crate) const FILES: &[(&str, &str)] = &[
     ("fills.ts", include_str!("visual_runtime/fills.ts")),
     ("format.ts", include_str!("visual_runtime/format.ts")),
     ("formatting.ts", include_str!("visual_runtime/formatting.ts")),
+    ("frame.ts", include_str!("visual_runtime/frame.ts")),
+    ("identity.ts", include_str!("visual_runtime/identity.ts")),
     ("index.ts", include_str!("visual_runtime/index.ts")),
     ("interactions.ts", include_str!("visual_runtime/interactions.ts")),
     ("keys.ts", include_str!("visual_runtime/keys.ts")),
     ("landing.ts", include_str!("visual_runtime/landing.ts")),
     ("legend.ts", include_str!("visual_runtime/legend.ts")),
+    ("marks.ts", include_str!("visual_runtime/marks.ts")),
     ("paint.ts", include_str!("visual_runtime/paint.ts")),
     ("readable.ts", include_str!("visual_runtime/readable.ts")),
     ("selection.ts", include_str!("visual_runtime/selection.ts")),
@@ -41,6 +46,7 @@ pub(crate) const FILES: &[(&str, &str)] = &[
     ("textsettings.ts", include_str!("visual_runtime/textsettings.ts")),
     ("tooltips.ts", include_str!("visual_runtime/tooltips.ts")),
     ("unchanged.ts", include_str!("visual_runtime/unchanged.ts")),
+    ("zones.ts", include_str!("visual_runtime/zones.ts")),
 ];
 
 /// The scroll of the items without room, a module only the visuals that have it take.
@@ -56,10 +62,14 @@ pub(crate) const CSS: &str = include_str!("visual_runtime/runtime.css");
 
 /// Adds the runtime's modules to a visual's sources, under [`FOLDER`], with the catalogue of the
 /// phrases they and the visual's own modules (already in `sources`) write.
-pub(crate) fn add_sources(sources: &mut BTreeMap<String, String>) {
+pub(crate) fn add_sources(sources: &mut BTreeMap<String, String>, kind: &str) {
     for (name, text) in FILES {
         sources.insert(format!("{FOLDER}/{name}"), (*text).to_string());
     }
+    sources.insert(
+        format!("{FOLDER}/identity_keys.ts"),
+        crate::identity::keys_ts(kind),
+    );
     let catalog = catalog_ts(sources);
     sources.insert(format!("{FOLDER}/catalog.ts"), catalog);
 }
@@ -69,14 +79,27 @@ pub(crate) fn add_sources(sources: &mut BTreeMap<String, String>) {
 /// `spec.ts` says of a broken spec (`fault("…"`) goes to the visual that shows it alone: the others
 /// take that module for its numbers and dates.
 fn catalog_ts(sources: &BTreeMap<String, String>) -> String {
+    static TEXTS: OnceLock<BTreeSet<String>> = OnceLock::new();
+    /// What the runtime's own modules write, the same in every visual.
+    static SHARED: OnceLock<Written<'static>> = OnceLock::new();
     let faults = sources.values().any(|s| s.contains("faultText("));
     let literal = |k: &str| json!(k).to_string();
-    let texts: BTreeSet<String> = visual_words::languages()
-        .filter_map(|(lang, _)| visual_words::phrases(lang))
-        .flat_map(BTreeMap::keys)
-        .map(|k| literal(k))
-        .collect();
-    let written = written(sources, &texts, faults);
+    let texts = TEXTS.once(|| {
+        visual_words::languages()
+            .filter_map(|(lang, _)| visual_words::phrases(lang))
+            .flat_map(BTreeMap::keys)
+            .map(|k| literal(k))
+            .collect()
+    });
+    let shared = SHARED.once(|| written(FILES.iter().map(|(_, text)| *text), texts));
+    let is_shared = |path: &str| {
+        path.strip_prefix(FOLDER)
+            .and_then(|p| p.strip_prefix('/'))
+            .is_some_and(|name| FILES.iter().any(|(n, _)| *n == name))
+    };
+    let own = sources.iter().filter(|(path, _)| !is_shared(path));
+    let own = written(own.map(|(_, text)| text.as_str()), texts);
+    let written = |text: &str| [shared, &own].iter().any(|w| w.has(text, faults));
     let mut cultures = serde_json::Map::new();
     let mut words = serde_json::Map::new();
     for (lang, _) in visual_words::languages() {
@@ -84,7 +107,7 @@ fn catalog_ts(sources: &BTreeMap<String, String>) -> String {
         let used: serde_json::Map<String, Value> = visual_words::phrases(lang)
             .into_iter()
             .flatten()
-            .filter(|(k, _)| written.contains(literal(k).as_str()))
+            .filter(|(k, _)| written(literal(k).as_str()))
             .map(|(k, v)| (k.clone(), json!(v)))
             .collect();
         if !used.is_empty() {
@@ -103,21 +126,32 @@ fn catalog_ts(sources: &BTreeMap<String, String>) -> String {
     )
 }
 
-/// Those of `texts` (string literals, their quotes included) that one of `sources` holds; without
-/// `faults`, more often than as what a `fault(` says. Each source is read once: a literal starts and
-/// ends with a quote, so only the stretches from a quote to one of the next can be one.
-fn written<'a>(
-    sources: &BTreeMap<String, String>,
-    texts: &'a BTreeSet<String>,
-    faults: bool,
-) -> HashSet<&'a str> {
+/// The phrases some sources write.
+#[derive(Default)]
+struct Written<'t> {
+    /// More often than as what a `fault(` says.
+    said: HashSet<&'t str>,
+    /// Only as that.
+    faults: HashSet<&'t str>,
+}
+
+impl Written<'_> {
+    /// Whether `text` is one of them; what a `fault(` says only with `faults`.
+    fn has(&self, text: &str, faults: bool) -> bool {
+        self.said.contains(text) || (faults && self.faults.contains(text))
+    }
+}
+
+/// Those of `texts` (string literals, their quotes included) that one of `sources` holds. Each source is read once:
+/// a literal starts and ends with a quote, so only the stretches from a quote to one of the next can be one.
+fn written<'s, 't>(sources: impl Iterator<Item = &'s str>, texts: &'t BTreeSet<String>) -> Written<'t> {
     let quotes_in = |t: &str| t.matches('"').count();
     let most = texts.iter().map(|t| quotes_in(t)).max().unwrap_or(0);
-    let mut found = HashSet::new();
-    for s in sources.values() {
+    let mut found = Written::default();
+    for s in sources {
         let quotes: Vec<usize> = s.match_indices('"').map(|(at, _)| at).collect();
         // of each text: how often it is written, how often after `fault(`, where the last one ends
-        let mut seen: HashMap<&str, (usize, usize, usize)> = HashMap::new();
+        let mut seen: HashMap<&'t str, (usize, usize, usize)> = HashMap::new();
         for (n, &from) in quotes.iter().enumerate() {
             for &to in quotes
                 .iter()
@@ -138,11 +172,14 @@ fn written<'a>(
                 *end = to.saturating_add(1);
             }
         }
-        found.extend(
-            seen.into_iter()
-                .filter(|(_, (times, of_faults, _))| faults || times > of_faults)
-                .map(|(text, _)| text),
-        );
+        for (text, (times, of_faults, _)) in seen {
+            let kind = if times > of_faults {
+                &mut found.said
+            } else {
+                &mut found.faults
+            };
+            kind.insert(text);
+        }
     }
     found
 }
@@ -597,7 +634,7 @@ pub(crate) fn localize(caps: &mut Value) -> Result<BTreeMap<String, Value>, Stri
 /// module's exports (BIcraft's tests run it under Node).
 pub fn helpers_script() -> Result<String, String> {
     let mut files = BTreeMap::new();
-    add_sources(&mut files);
+    add_sources(&mut files, "");
     bicraft_tsbuild::bundle(&files, &format!("{FOLDER}/index.ts")).map(|o| o.js)
 }
 
@@ -651,8 +688,9 @@ mod tests {
         let texts: BTreeSet<String> = phrases.keys().map(|k| json!(k).to_string()).collect();
         for (sources, texts) in [(own, own_texts), (of(FILES), texts)] {
             for faults in [false, true] {
-                let found = written(&sources, &texts, faults);
-                let found: BTreeSet<String> = found.into_iter().map(String::from).collect();
+                let found = written(sources.values().map(String::as_str), &texts);
+                let found: BTreeSet<String> =
+                    texts.iter().filter(|t| found.has(t, faults)).cloned().collect();
                 assert_eq!(found, one_by_one(&sources, &texts, faults), "faults: {faults}");
                 assert!(!found.is_empty() && found.len() < texts.len());
             }
@@ -664,10 +702,14 @@ mod tests {
     #[test]
     fn the_runtime_compiles() {
         let mut files = BTreeMap::new();
-        add_sources(&mut files);
+        add_sources(&mut files, "");
         let index = bicraft_tsbuild::bundle(&files, "src/runtime/index.ts").unwrap();
         assert!(index.js.contains("formatValue"), "{}", index.js.len());
-        for name in FILES.iter().map(|(name, _)| *name).chain(["catalog.ts"]) {
+        for name in FILES
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["catalog.ts", "identity_keys.ts"])
+        {
             let m = format!("{FOLDER}/{name}");
             assert!(index.modules.contains(&m), "{m}: {:?}", index.modules);
         }

@@ -736,13 +736,36 @@ impl<'a> Doc<'a> {
                 self.fill(out, path, tf, *c, *alpha);
                 out.push_str("EMC\n");
             }
+            Op::Bands {
+                bands,
+                clip,
+                tf,
+                alpha,
+            } => {
+                self.open_graphic(out);
+                out.push_str("q ");
+                if !tf.is_identity() {
+                    let _ = write!(out, "{} cm ", matrix(tf));
+                }
+                self.with_gs(out, *alpha, 1.0);
+                if let Some(c) = clip {
+                    path_ops(out, c);
+                    out.push_str("W n ");
+                }
+                for (c, p) in bands {
+                    let _ = write!(out, "{} rg ", color(*c));
+                    path_ops(out, p);
+                    out.push_str("f* ");
+                }
+                out.push_str("Q\nEMC\n");
+            }
             Op::Gradient {
                 path,
                 tf,
                 top,
                 bottom,
-                y0,
-                y1,
+                from: (x0, y0),
+                to: (x1, y1),
                 alpha,
             } => {
                 self.open_graphic(out);
@@ -758,7 +781,19 @@ impl<'a> Doc<'a> {
                 }
                 self.with_gs(out, *alpha, 1.0);
                 path_ops(out, path);
-                let _ = writeln!(out, "W n 1 0 0 {} 0 {} cm /{name} sh Q", num(*y1 - *y0), num(*y0));
+                // (the shading goes up from 0 to 1: turned to go from one point to the other)
+                let (dx, dy) = (*x1 - *x0, *y1 - *y0);
+                let across = if dx == 0.0 { (1.0, 0.0) } else { (dy, -dx) };
+                let _ = writeln!(
+                    out,
+                    "W n {} {} {} {} {} {} cm /{name} sh Q",
+                    num(across.0),
+                    num(across.1),
+                    num(dx),
+                    num(dy),
+                    num(*x0),
+                    num(*y0)
+                );
                 out.push_str(
                     "EMC
 ",

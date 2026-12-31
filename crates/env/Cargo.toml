@@ -17,6 +17,8 @@ drawn-seams = []
 # A save need not wait for the disk (`files::sync`): for the tests, which write thousands of projects that no power
 # cut concerns. It does so only where BICRAFT_TEST_UNSYNCED is set too, as `cargo xtask ci` does.
 unsynced-tests = []
+# What a test lets happen between two steps (`pause`): the tests of the crates above alone turn it on.
+test-pauses = []
 
 [dependencies]
 # The checksum of what is set aside (`aside`); already in the build (MIT/Apache-2.0).
@@ -38,6 +40,11 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"], optio
 # rustls's own certificate check, for the name of one of its errors (ISC).
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, optional = true }
 webpki-roots = { version = "1", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# a safe call for who runs this process (`scratch`), already in the tree. Apache-2.0 WITH LLVM-exception OR
+# Apache-2.0 OR MIT.
+rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
 
 [lints]
 workspace = true

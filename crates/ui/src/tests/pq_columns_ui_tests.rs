@@ -21,7 +21,7 @@ fn codes() -> Session {
 }
 
 /// The window as it looks now, drawn in software: the PNG `name` of `BICRAFT_FRAME_SHOTS`.
-fn shot(h: &mut Harness<'_, App>, name: &str) {
+pub(super) fn shot(h: &mut Harness<'_, App>, name: &str) {
     let Ok(dir) = bicraft_env::var("BICRAFT_FRAME_SHOTS") else {
         return;
     };

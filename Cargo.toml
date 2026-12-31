@@ -10,7 +10,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
 repository = "https://github.com/digorpeptra/BIcraft"
-# The library crates and bicraft-cli are published to crates.io (docs/releasing.md); the
+# The library crates and bicraft-cli are published to crates.io (docs/dev/releasing.md); the
 # desktop app, the UI, the browser app, xtask and the fuzz targets set `publish = false`.
 publish = true
 # Tests, their fixtures and the test TLS key stay out of the published packages (size, and no
@@ -99,7 +99,7 @@ bicraft-controller = { version = "0.16.1", path = "crates/controller" }
 
 # external
 # The one cryptography provider of the build: TLS (rustls, ureq) and BIcraft's own digests,
-# HMACs and signatures (docs/auth.md, "Cryptography and algorithms"). `prebuilt-nasm`: the Windows build uses the
+# HMACs and signatures (docs/server/auth.md, "Cryptography and algorithms"). `prebuilt-nasm`: the Windows build uses the
 # crate's prebuilt assembly objects, so no NASM is needed.
 aws-lc-rs = { version = "1.18", features = ["prebuilt-nasm"] }
 serde = { version = "1", features = ["derive"] }
@@ -138,7 +138,7 @@ unsafe_code = "forbid"
 dbg_macro = "warn"
 todo = "warn"
 
-# Dev and test builds (docs/ci.md, "Build profiles"). Most of the test time is spent in the
+# Dev and test builds (docs/dev/ci.md, "Build profiles"). Most of the test time is spent in the
 # storage engine, the DAX evaluator, the scan kernels, the codecs and the readers' fuzz loops, many
 # times slower unoptimised (the engine's differential tests: over 20 minutes each at opt-level 0,
 # about 90 s at 1, at full size). The workspace builds with opt-level 1 and every dependency with opt-level 2
@@ -150,7 +150,7 @@ todo = "warn"
 # debug info: CARGO_PROFILE_DEV_DEBUG=true.
 # `lto = "off"`: without it, a crate built at opt-level 1 or 2 is optimised a second time across its
 # own codegen units (thin local LTO): a sixth of the build's processor time, for tests of the engine
-# a tenth faster and of the data crate no faster (docs/ci.md, "What the build spends").
+# a tenth faster and of the data crate no faster (docs/dev/ci.md, "What the build spends").
 # `codegen-units = 8` instead of 16: less code generated twice, a sixth less again. It suits the full
 # builds of the gate, CI and the cloud sessions (`CARGO_INCREMENTAL=0`); to edit the engine with
 # incremental builds, CARGO_PROFILE_DEV_CODEGEN_UNITS=256 (cargo's own default there) recompiles less.
@@ -243,11 +243,20 @@ strip = true
 inherits = "release"
 lto = "fat"
 
-# The browser app (`cargo xtask webui`, docs/webui.md): release with fat LTO for a smaller module.
+# The browser app (`cargo xtask webui`, docs/dev/webui.md): release with fat LTO for a smaller module.
 # Speed is kept (opt-level 3): pages are rendered on the browser's main thread.
 [profile.webui]
 inherits = "release"
 lto = "fat"
-# The interface, a third of the module's code: for size (docs/webui.md, "Size").
+# The interface, a third of the module's code: for size (docs/dev/webui.md, "Size").
 [profile.webui.package.bicraft-ui]
+opt-level = "s"
+# What speaks to the graphics card and translates its shaders, once at the start: a few calls a frame.
+[profile.webui.package.naga]
+opt-level = "s"
+[profile.webui.package.wgpu]
+opt-level = "s"
+[profile.webui.package.wgpu-core]
+opt-level = "s"
+[profile.webui.package.wgpu-hal]
 opt-level = "s"

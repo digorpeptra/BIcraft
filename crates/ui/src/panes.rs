@@ -1,4 +1,4 @@
-//! The Report view's task panes on the right, as in Power BI Desktop (docs/design.md §5, §12):
+//! The Report view's task panes on the right, as in Power BI Desktop (docs/dev/design.md §5, §12):
 //!
 //! - **Data** (the rightmost): a search box, a toggle for hidden objects, and the model's tables
 //!   with their columns, measures (the calculator glyph), hierarchies and levels, grouped by
@@ -70,6 +70,7 @@ pub const COMMANDS: &[&str] = &[
     "visual.move_field",
     "visual.set_aggregation",
     "visual.set_type",
+    crate::heat_grid_ui::COMMAND,
     "measure.add",
     "table.rename",
     "table.entered_data",
@@ -384,7 +385,7 @@ fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
 
-fn arr(v: Option<&Value>) -> &[Value] {
+pub(crate) fn arr(v: Option<&Value>) -> &[Value] {
     v.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
 }
 
@@ -850,7 +851,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     let window = ui.ctx().content_rect().width();
     app.panes.narrow = window < FILTERS_FROM_WIDTH;
-    app.panes.small = window < BESIDE_FROM_WIDTH;
+    // (a phone on its side has no height for a pane beside its page either)
+    app.panes.small = window < BESIDE_FROM_WIDTH || crate::phone::reads(app, ui.ctx());
     if over_page(app) {
         pane_over(app, ui, frame);
         return;
@@ -977,8 +979,13 @@ fn pane_over(app: &mut App, ui: &mut Ui, frame: egui::Frame) {
         return;
     }
     let room = ui.available_rect_before_wrap();
-    // a strip of the page stays in sight beside it
-    let w = pane_width(app, pane).min(room.width() - STRIP_W);
+    // a strip of the page stays in sight beside it, but in a window as narrow as a phone
+    let phone = crate::phone::reads(app, &ctx);
+    let w = if crate::phone::narrow(&ctx) {
+        room.width()
+    } else {
+        pane_width(app, pane).min(room.width() - STRIP_W)
+    };
     let rect = egui::Rect::from_min_max(egui::pos2(room.max.x - w, room.min.y), room.max);
     if !rect.is_positive() {
         return;
@@ -991,6 +998,9 @@ fn pane_over(app: &mut App, ui: &mut Ui, frame: egui::Frame) {
             // the page under it takes no click
             ui.allocate_rect(rect, egui::Sense::hover());
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            if phone {
+                crate::phone::thumbs(&mut ui);
+            }
             let panel = egui::Panel::right("bicraft-pane-over")
                 .resizable(false)
                 .exact_size(w);
@@ -1381,7 +1391,13 @@ pub(crate) fn title_row(ui: &mut Ui, title: &str, collapse_tip: &str) -> bool {
             ui.add(egui::Label::new(title).wrap());
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            collapse = widgets::icon_toggle(ui, Icon::ChevronRight, collapse_tip, true, false).clicked();
+            // (a sheet over a phone's screen closes, a pane at the side of the page folds)
+            let mark = if widgets::thumb(ui) {
+                Icon::Close
+            } else {
+                Icon::ChevronRight
+            };
+            collapse = widgets::icon_toggle(ui, mark, collapse_tip, true, false).clicked();
         });
     });
     ui.add_space(4.0);
@@ -3052,6 +3068,8 @@ fn gallery(app: &mut App, ui: &mut Ui, sel: Option<&VisualSel>, current: &str) {
     let cols = (((ui.available_width() + gap) / (cell + gap)).floor() as usize).max(5);
     let w = cell;
     let mut picked: Option<String> = None;
+    let heat = ribbon::state(app, crate::heat_grid_ui::COMMAND);
+    let mut grid_picked = false;
     // Desktop's gallery is tall; our panes are shorter, so it scrolls and keeps room for the
     // wells under it (a third of the pane at most).
     let h = (ui.available_height() * 0.34).clamp(80.0, 400.0);
@@ -3187,6 +3205,40 @@ fn gallery(app: &mut App, ui: &mut Ui, sel: Option<&VisualSel>, current: &str) {
                             ui.end_row();
                         }
                     }
+                    // a heat grid: a matrix, its colours, sizes and order set in one step
+                    let (rect, resp) = ui.allocate_exact_size(
+                        vec2(w, 28.0),
+                        if heat.is_ok() {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
+                    );
+                    if resp.hovered() && heat.is_ok() {
+                        ui.painter().rect_filled(rect, CornerRadius::same(4), t.hover);
+                    }
+                    icons::paint_visual_type(
+                        ui.painter(),
+                        Rect::from_center_size(rect.center(), vec2(22.0, 22.0)),
+                        crate::heat_grid_ui::PICTURE,
+                        t.text,
+                        heat.is_err(),
+                    );
+                    let label = crate::heat_grid_ui::name(l);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, heat.is_ok(), label));
+                    let resp = resp.on_hover_text(format!(
+                        "{label}\n{}",
+                        l.t(
+                            "Two columns and a value: a matrix coloured by its values",
+                            "Deux colonnes et une valeur : une matrice colorée par ses valeurs"
+                        )
+                    ));
+                    grid_picked = resp.clicked() && heat.is_ok();
+                    resp.why_state(l, &heat);
+                    i += 1;
+                    if i.is_multiple_of(cols) {
+                        ui.end_row();
+                    }
                     // Desktop's "…" cell: Import a visual from a file, Remove a custom visual
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
                     if resp.hovered() {
@@ -3209,6 +3261,10 @@ fn gallery(app: &mut App, ui: &mut Ui, sel: Option<&VisualSel>, current: &str) {
                     }
                 });
         });
+    if grid_picked {
+        crate::heat_grid_ui::pick(app, sel);
+        return;
+    }
     let Some(n) = picked else { return };
     match sel {
         Some(sel) => {

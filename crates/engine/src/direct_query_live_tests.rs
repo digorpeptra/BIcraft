@@ -1,7 +1,7 @@
-//! G10, G141 and G482 against a real PostgreSQL, MySQL or MariaDB, SQL Server, ClickHouse and Trino, only
+//! G10, G141 and G482 against a real PostgreSQL, MySQL or MariaDB, SQL Server, ClickHouse, Trino and Spark, only
 //! when their `BICRAFT_POSTGRESQL_TEST_SERVER`, `BICRAFT_MYSQL_TEST_SERVER`,
-//! `BICRAFT_SQLSERVER_TEST_SERVER`, `BICRAFT_CLICKHOUSE_TEST_SERVER` or
-//! `BICRAFT_STARBURST_TEST_SERVER` (`host:port`), user and password variables are set (a note and
+//! `BICRAFT_SQLSERVER_TEST_SERVER`, `BICRAFT_CLICKHOUSE_TEST_SERVER`,
+//! `BICRAFT_STARBURST_TEST_SERVER` or `BICRAFT_SPARK_TEST_SERVER` (`host:port`; `BICRAFT_SPARK_TEST_HTTP_SERVER` a URL), user and password variables are set (a note and
 //! nothing else otherwise), over the star schema named by `BICRAFT_DQ_TEST_SCHEMA` in database
 //! `BICRAFT_POSTGRESQL_TEST_DATABASE` or `BICRAFT_SQLSERVER_TEST_DATABASE` (on MySQL and ClickHouse the
 //! schema is the database, on Trino it is one of the catalog `memory`): `sales`, `returns`,
@@ -174,7 +174,7 @@ impl Server {
 }
 
 fn servers() -> Vec<Server> {
-    let var = |name: &str| std::env::var(name).ok();
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let schema = var("BICRAFT_DQ_TEST_SCHEMA").unwrap_or_else(|| "star".into());
     let item = format!("Source{{[Schema=\"{schema}\", Item=\"{{t}}\"]}}[Data]");
     let mut out = Vec::new();
@@ -198,7 +198,7 @@ fn servers() -> Vec<Server> {
         out.push(Server {
             connector: "sqlserver",
             source: format!("Sql.Database(\"{server}\", \"{database}\")"),
-            table: item,
+            table: item.clone(),
         });
     }
     let by_name = |names: &[(&str, &str)]| {
@@ -221,11 +221,24 @@ fn servers() -> Vec<Server> {
             table: by_name(&[("memory", "Database"), (&schema, "Schema"), ("{t}", "Table")]),
         });
     }
+    // (one server, over TCP and over HTTP)
+    for (variable, connector, source) in [
+        ("SPARK_TEST_SERVER", "spark", "ApacheSpark.Tables(\"{}\", 0)"),
+        ("SPARK_TEST_HTTP_SERVER", "spark", "ApacheSpark.Tables(\"{}\", 2)"),
+    ] {
+        if let Some(server) = var(&format!("BICRAFT_{variable}")) {
+            out.push(Server {
+                connector,
+                source: source.replace("{}", &server),
+                table: item.clone(),
+            });
+        }
+    }
     if out.is_empty() {
         eprintln!(
             "note: no BICRAFT_POSTGRESQL_TEST_SERVER, BICRAFT_MYSQL_TEST_SERVER, \
-             BICRAFT_SQLSERVER_TEST_SERVER, BICRAFT_CLICKHOUSE_TEST_SERVER or \
-             BICRAFT_STARBURST_TEST_SERVER: skipped"
+             BICRAFT_SQLSERVER_TEST_SERVER, BICRAFT_CLICKHOUSE_TEST_SERVER, \
+             BICRAFT_STARBURST_TEST_SERVER, nor BICRAFT_SPARK_TEST_SERVER: skipped"
         );
     }
     out
@@ -679,7 +692,7 @@ fn live_schema_is_written() {
     }
     // file, how it starts, the odd column's name, the types it names otherwise, what stands for
     // `{T}`, `{D}`, `{M}`, `{Y}` and `{N}`
-    type Files<'a> = [(&'a str, String, &'a str, &'a [(&'a str, &'a str)], [&'a str; 5]); 5];
+    type Files<'a> = [(&'a str, String, &'a str, &'a [(&'a str, &'a str)], [&'a str; 5]); 6];
     let files: Files<'_> = [
         (
             "postgres.sql",
@@ -745,13 +758,30 @@ fn live_schema_is_written() {
             ],
             ["", "DATE ", "TIMESTAMP ", "true", "false"],
         ),
+        (
+            "spark.sql",
+            format!("DROP DATABASE IF EXISTS {schema} CASCADE;\nCREATE DATABASE {schema};\n"),
+            "`od\"d ``]n'ame`",
+            &[
+                (" primary key", ""),
+                (" unique", ""),
+                ("double precision", "double"),
+                ("varchar(50)", "string"),
+                ("varchar(60)", "string"),
+                ("varchar(20)", "string"),
+                ("varchar(5)", "string"),
+                ("timestamp(6)", "timestamp"),
+            ],
+            ["", "DATE ", "TIMESTAMP ", "true", "false"],
+        ),
     ];
     for (file, start, odd, types, marks) in files {
         let mut out = start;
-        let (server, trino, clickhouse) = (
+        let (server, trino, clickhouse, spark) = (
             file == "sqlserver.sql",
             file == "trino.sql",
             file == "clickhouse.sql",
+            file == "spark.sql",
         );
         let end = if server { ";\nGO" } else { ";" };
         for (name, columns, values) in &tables {
@@ -759,7 +789,7 @@ fn live_schema_is_written() {
             for (from, to) in types {
                 columns = columns.replace(from, to);
             }
-            let name = match (server || clickhouse, trino) {
+            let name = match (server || clickhouse || spark, trino) {
                 (true, _) => format!("{schema}.{name}"),
                 (_, true) => format!("memory.{schema}.{name}"),
                 _ => (*name).to_string(),
@@ -786,6 +816,10 @@ fn live_schema_is_written() {
                     ] {
                         rows = rows.replace(&format!("'{day}"), "'1950-06-07");
                     }
+                }
+                // two texts side by side are one there: a quote is `\'`
+                if spark {
+                    rows = rows.replace("O''Brien", "O\\'Brien").replace("\"''`", "\"\\'`");
                 }
                 for (mark, with) in ["{T}", "{D}", "{M}", "{Y}", "{N}"].iter().zip(marks) {
                     rows = rows.replace(mark, with);
@@ -1417,3 +1451,6 @@ fn live_filters_on_values_and_two_facts_are_those_of_the_data_imported() {
         }
     }
 }
+
+#[path = "direct_query_visuals_tests.rs"]
+mod visuals_tests;
