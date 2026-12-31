@@ -269,3 +269,36 @@ fn trace_overhead() {
         (on_sum / off_sum - 1.0) * 100.0
     );
 }
+
+/// A query with a table of its own reads what was kept of the model's tables, and leaves it for the next one: what it asks
+/// of them was scanned again each time. A table that hides one of the model starts from nothing, and has its own figures.
+#[test]
+fn a_query_with_a_table_of_its_own_answers_from_what_is_kept() {
+    let mut s = star_with(3_000, false, true);
+    let rows = |s: &mut Session, q: &str| {
+        let p = json!({"query": q, "detail": true});
+        let v = s.execute("dax.evaluate", &p).unwrap();
+        (
+            v["results"].clone(),
+            v["detail"]["rows_scanned"].as_u64().unwrap(),
+        )
+    };
+    let (want, read) = rows(&mut s, BY_CATEGORY);
+    assert!(read > 0);
+    let own = |defines: &str| format!("DEFINE {defines} {BY_CATEGORY}");
+    for defines in [
+        "TABLE U = {1, 2}",
+        "TABLE U = {1, 2} TABLE W = FILTER(U, U[Value] > 1)",
+    ] {
+        let (got, scanned) = rows(&mut s, &own(defines));
+        assert_eq!(got, want, "{defines}");
+        // (the rows of its own table alone are read)
+        assert!(scanned <= 2, "{defines}: {scanned}");
+    }
+    let (hidden, _) = rows(
+        &mut s,
+        &own("TABLE Produit = {(1, \"a\")}").replace("Produit[Categorie]", "Produit[Value2]"),
+    );
+    assert_ne!(hidden, want);
+    assert_eq!(rows(&mut s, BY_CATEGORY), (want, 0), "what the session kept");
+}

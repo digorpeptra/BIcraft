@@ -1,6 +1,6 @@
 # Use BIcraft's visuals in Power BI
 
-BIcraft has seventeen visuals of its own: a Sankey, an org chart, a box plot and others.
+BIcraft has nineteen visuals of its own: a Sankey, an org chart, a box plot and others.
 [The visuals page](../visuals.md) shows each one. They also work in Power BI, for people who do not have
 BIcraft.
 
@@ -23,7 +23,7 @@ Each ribbon is as wide as the amount that goes from a category to a store.
 You need the visual as a file. Download it from [the visuals page](../visuals.md), or take it out of
 BIcraft:
 
-1. Click **Insert › Visual projects › Export a BIcraft visual**.
+1. Click **Insert › Custom visuals › Export a BIcraft visual**.
 2. For **Name**, choose `bicraftSankey`. For **Save to**, click **Browse…** and name the file, for instance
    `BIcraft-Sankey.pbiviz`.
 3. Click **Export**.

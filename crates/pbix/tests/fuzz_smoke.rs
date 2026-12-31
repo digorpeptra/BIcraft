@@ -1,6 +1,6 @@
 //! Fuzz smoke test (M7.3): mutated PBIX/PBIT packages must give `Err` or a model and report, never
 //! a panic, a hang or an unbounded allocation. Mirrors the `pbix_package` (ZIP bytes) and
-//! `pbix_parts` (part contents, past the ZIP CRC check) cargo-fuzz targets (docs/fuzzing.md).
+//! `pbix_parts` (part contents, past the ZIP CRC check) cargo-fuzz targets (docs/dev/checks.md, "The smoke tests").
 
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;

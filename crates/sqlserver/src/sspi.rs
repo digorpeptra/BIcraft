@@ -62,6 +62,10 @@ impl Context {
     /// The next token to send (`input`: the server's last one; `None` at the start), or `None`
     /// when the exchange is complete.
     pub fn next(&mut self, input: Option<&[u8]>) -> Result<Option<Vec<u8>>, ConnectError> {
+        // (where a server says its parts are is checked before the crate that reads them makes room for them)
+        if input.is_some_and(|t| !bicraft_env::authority::ntlm_challenge_is_sound(t)) {
+            return Err(failed("the server's NTLM answer is not readable"));
+        }
         let inner = &mut self.0;
         match catch_unwind(AssertUnwindSafe(|| inner.next_bytes(input))) {
             Ok(Ok(out)) => Ok(out),
@@ -89,5 +93,10 @@ mod tests {
         assert_eq!(first[8], 1);
         // a malformed challenge is an error, not a panic
         assert!(c.next(Some(b"garbage")).is_err());
+        // so is one whose target name would be four gigabytes further
+        let mut far = b"NTLMSSP\0\x02\0\0\0\x06\0\x06\0\xf0\xff\xff\xff\x35\x82\x8a\xe2".to_vec();
+        far.resize(80, 0);
+        let e = c.next(Some(&far)).unwrap_err();
+        assert!(e.to_string().contains("not readable"), "{e}");
     }
 }

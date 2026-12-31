@@ -631,13 +631,25 @@ pub(crate) fn page_pairs(
     limits: &Limits,
     out: &mut Found,
 ) -> Result<(), String> {
-    let snap = s.snapshot_view_with(
+    let text = |page: &Value, k: &str| {
+        page.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (snap, picked) = s.snapshot_picked(
         &crate::Interactions::untouched(s.view_as_now()),
         &SnapshotLimits {
             data_budget_ms: DATA_BUDGET_MS,
             ..SnapshotLimits::default()
         },
-    );
+        |undrawn| {
+            let pages = undrawn.pointer("/report/pages").and_then(Value::as_array);
+            let pages = pages.into_iter().flatten().enumerate();
+            let kept = pages.filter(|(_, p)| wanted(&text(p, "name"), &text(p, "display_name")));
+            Ok(kept.map(|(i, _)| i).collect())
+        },
+    )?;
     if let Some(e) = snap.get("error").and_then(Value::as_str) {
         return Err(e.to_string());
     }
@@ -662,16 +674,10 @@ pub(crate) fn page_pairs(
         .and_then(Value::as_array)
         .unwrap_or(&empty);
     for (i, page) in pages.iter().enumerate() {
-        let text = |k: &str| {
-            page.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string()
-        };
-        let (name, display) = (text("name"), text("display_name"));
-        if !wanted(&name, &display) {
+        if !picked.contains(&i) {
             continue;
         }
+        let (name, display) = (text(page, "name"), text(page, "display_name"));
         let img = bicraft_render::render_page(&snap, i, &assets, &fonts, &opts).map_err(|e| e.to_string())?;
         let by_name: HashMap<&str, &Value> = page
             .get("visuals")

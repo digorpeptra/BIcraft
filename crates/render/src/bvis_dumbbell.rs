@@ -17,6 +17,7 @@ use crate::look::{Look, clip_to, mix};
 use crate::room::{self, SCALE};
 use crate::side_legend;
 use crate::spec::{Prim, TextOpts, dressed, est, inside, line, text, unit_text};
+use crate::zones::{Described, Pass};
 use serde_json::Value;
 
 /// Most rows in view, and the least pixels each one takes: the others scroll. A slope chart, whose
@@ -115,16 +116,16 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         start,
         end,
     };
-    let tl = text_at(o.0, "labels", if slope_mode { k.tick } else { k.value }, k.label);
+    let tl = text_at(o.0, "labels", if slope_mode { k.tick } else { k.value }, &k.label);
     let labels = tl.shown(o.flag("labels", "show", true));
     let place = o.get("legend", "position").and_then(Value::as_str);
     let mut places = side_legend::PLACES.iter().copied();
     let place = places.find(|p| Some(*p) == place).unwrap_or("Top");
     let tt = Texts {
         l: tl,
-        x: text_at(o.0, "x", k.name, k.label),
-        y: text_at(o.0, "y", k.tick, k.text),
-        g: text_at(o.0, "legend", k.name, k.text),
+        x: text_at(o.0, "x", k.name, &k.label),
+        y: text_at(o.0, "y", k.tick, &k.text),
+        g: text_at(o.0, "legend", k.name, &k.text),
         lang: lang_in(d).to_string(),
         axis: o.axis(true),
         lines: o.lines(&k),
@@ -132,7 +133,12 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             .title("xTitle", "x", &k, names_of(d, &["category"]), false)
             .within(h),
         yt: o.title("yTitle", "y", &k, names_of(d, VALUES), false).within(h),
-        at: room::legend(side_legend::placed(place, d.turned(o)), w, h),
+        at: if k.pass == Pass::Chart {
+            // (the legend stands in its own zone)
+            ""
+        } else {
+            room::legend(side_legend::placed(place, d.turned(o)), w, h)
+        },
         title: if o.flag("legend", "showTitle", false) {
             let s = o.get("legend", "titleText").and_then(Value::as_str).unwrap_or("");
             s.chars().take(200).collect::<String>().trim().to_string()
@@ -208,6 +214,22 @@ fn dumbbell(
         (r.field("start", "Start"), c.start.clone()),
         (r.field("end", "End"), c.end.clone()),
     ];
+    if show_g && k.pass == Pass::Key {
+        let items = keys.iter().enumerate().map(|(i, (n, c))| {
+            let ink = if i == 0 { Ink::Hollow } else { Ink::Plain };
+            (n.clone(), c.clone(), ink)
+        });
+        u.key = Some(Described {
+            title: tt.title.clone(),
+            items: items.collect(),
+            key: Key::Disc,
+            text: tt.g.clone(),
+            ink: k.text.to_string(),
+            place: tt.at,
+            tails: Vec::new(),
+            round: false,
+        });
+    }
     let side = if show_g && side_legend::aside(tt.at) {
         side_legend::width(
             k,
@@ -317,7 +339,7 @@ fn dumbbell(
             place: tt.at,
             wide: side,
             title: &tt.title,
-            ink: k.text,
+            ink: &k.text,
             key: Key::Disc,
         };
         let items = keys.iter().map(|(n, c)| (n.as_str(), c.as_str()));
@@ -327,6 +349,7 @@ fn dumbbell(
     }
     let plot = out.len();
     let xs = |v: f64| scale(&dom, left, right, v);
+    u.chart = Some([left, top, right - left, bottom - top]);
     plot_back(out, &tt.lines, left, right, top, bottom);
     if tt.axis.gridlines {
         x_grid(out, &tt.lines, &dom, left, right, top, bottom);
@@ -465,7 +488,10 @@ fn dumbbell(
         if show_x {
             let xs2 = tt.x.set.size;
             let s = names.get(i).map(|s| fit(s, lw - 6.0, xs2)).unwrap_or_default();
-            out.push(dressed(text(name_x - 6.0, y, s, xs2, k.label, "end", 0.0), &tt.x));
+            out.push(dressed(
+                text(name_x - 6.0, y, s, xs2, &k.label, "end", 0.0),
+                &tt.x,
+            ));
         }
         // a dot first: it takes the keyboard focus
         dots.extend(marks);
@@ -531,7 +557,7 @@ pub(crate) fn leader(k: &Look, cx: f64, cy: f64, rad: f64, x: f64, y: f64) -> Pr
     let (dx, dy) = (x - cx, y - cy);
     let len = (dx * dx + dy * dy).sqrt();
     let f = if len > rad { rad / len } else { 0.0 };
-    line(cx + dx * f, cy + dy * f, x, y, k.axis, 0.75)
+    line(cx + dx * f, cy + dy * f, x, y, &k.axis, 0.75)
 }
 
 /// Label positions `ys` (any order) moved apart as [`spread`] moves them, but only between
@@ -714,7 +740,7 @@ fn slope(
             };
             let cx = inside(cx, &name, gs, w);
             let cy = PAD + 7.0 + (gs - k.name).max(0.0) / 2.0;
-            out.push(dressed(text(cx, cy, name, gs, k.text, "middle", 0.0), &tt.g));
+            out.push(dressed(text(cx, cy, name, gs, &k.text, "middle", 0.0), &tt.g));
         }
         out.push(line(x, top, x, bottom, &tt.lines.axis, 1.0));
     }
@@ -757,7 +783,7 @@ fn slope(
                 }
                 if !s.is_empty() {
                     marks.push(out.len());
-                    out.push(dressed(text(x0 - 8.0, y, s, ls, k.label, "end", 0.0), &tt.l));
+                    out.push(dressed(text(x0 - 8.0, y, s, ls, &k.label, "end", 0.0), &tt.l));
                 }
             }
         }
@@ -783,7 +809,7 @@ fn slope(
                 }
                 if !s.is_empty() {
                     marks.push(out.len());
-                    out.push(dressed(text(x1 + 8.0, y, s, ls, k.label, "start", 0.0), &tt.l));
+                    out.push(dressed(text(x1 + 8.0, y, s, ls, &k.label, "start", 0.0), &tt.l));
                 }
             }
         }

@@ -1382,6 +1382,26 @@ fn matrix_keeps_its_column_widths() {
     assert!(m2.x > 350.0 && m2.x < 365.0, "{}", m2.x);
 }
 
+/// A matrix's figures stand where the value's column formatting puts them, in each of its columns.
+#[test]
+fn matrix_values_follow_their_alignment() {
+    let at = |align: Value| {
+        let mut m = matrix();
+        m["format"]["column_styles"] = json!([{"column": 2, "align": align}]);
+        m["format"]["table"]["column_widths"] = json!([{"column": 2, "width": 80}]);
+        let t = texts(m, theme());
+        let head = run_of(&t, "F03").x;
+        // the figure of the first row in that column
+        let cell = t.iter().filter(|r| r.text == "1" && r.x > head - 40.0);
+        cell.map(|r| r.x).fold(f32::MAX, f32::min)
+    };
+    let (left, center, right) = (at(json!("Left")), at(json!("Center")), at(json!("Right")));
+    assert!(
+        left + 10.0 < center && center + 10.0 < right,
+        "{left} {center} {right}"
+    );
+}
+
 /// R27: neighbouring cells filled by conditional formatting meet without a pale seam.
 #[test]
 fn neighbouring_cell_fills_leave_no_seam() {
@@ -2412,4 +2432,63 @@ fn a_named_format_and_a_zeros_section_are_written_as_format_does() {
     assert_eq!(text(18.0, "#,0.###"), "18");
     // a field's own format in the visual: its `m` are minutes in a date's, letters in a number's
     assert_eq!(crate::visual_date_format("General Number"), "General Number");
+}
+
+/// G1206: the totals a table or a matrix draws are in its words, those it does not draw are not.
+#[test]
+fn the_totals_drawn_are_in_the_words() {
+    let words = |v: &Value, ask: usize| -> Vec<Vec<String>> {
+        let s = json!({"version": 1, "model": {"culture": "en-US", "tables": []}, "report": {"pages": [
+            {"name": "p1", "width": 1200, "height": 600, "visuals": [v]}]}});
+        let all = crate::words::text_tables(&s, 0, &FontBook::bundled_only(), None, ask, &HashMap::new());
+        all.into_values().next().unwrap().totals
+    };
+    let drawn = |v: &Value, text: &str| texts(v.clone(), Value::Null).iter().any(|r| r.text == text);
+    let table = styled_table(json!({}), json!([]));
+    assert_eq!(words(&table, 50), [["Total", "", "60"]]);
+    // fewer rows given have the same total
+    assert_eq!(words(&table, 1), [["Total", "", "60"]]);
+    let mut missing = table.clone();
+    missing["data"]["totals"] = Value::Null;
+    missing["data"]["columns"][2]["total_missing"] = json!([[0, 0]]);
+    assert_eq!(words(&missing, 50)[0][2], "Not computed");
+    assert!(words(&styled_table(json!({"totals": false}), json!([])), 50).is_empty());
+
+    let all = words(&region_matrix(json!({})), 50);
+    assert_eq!(all.last().unwrap(), &["Total", "", "Total", "1,200", "41.0%"]);
+    assert!(
+        all.contains(
+            &["West", "Total", "Online", "400", "48.0%"]
+                .map(String::from)
+                .to_vec()
+        ),
+        "{all:?}"
+    );
+    assert!(
+        all.contains(
+            &["East", "Total", "Total", "400", "44.0%"]
+                .map(String::from)
+                .to_vec()
+        ),
+        "{all:?}"
+    );
+    // only those of the members given
+    let some = words(&region_matrix(json!({})), 1);
+    assert!(
+        !some.iter().any(|r| r[0] == "West") && some.last() == all.last(),
+        "{some:?}"
+    );
+    for (off, gone, kept) in [
+        ("row_subtotals", "42.0%", "44.0%"),
+        ("column_subtotals", "44.0%", "42.0%"),
+    ] {
+        let m = region_matrix(json!({ off: false }));
+        let said = words(&m, 50);
+        let has = |t: &str| said.iter().flatten().any(|x| x == t);
+        // the words follow the drawing
+        for t in [gone, "41.0%"] {
+            assert_eq!((has(t), drawn(&m, t)), (false, false), "{off} {t}: {said:?}");
+        }
+        assert_eq!((has(kept), drawn(&m, kept)), (true, true), "{off}: {said:?}");
+    }
 }

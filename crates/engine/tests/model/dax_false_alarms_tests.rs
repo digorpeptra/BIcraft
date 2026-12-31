@@ -47,14 +47,29 @@ fn flagged(s: &mut Session, source: &str, checked: &mut u64, out: &mut Vec<Strin
 /// Runs a batch of commands (`[{command, params}]`): an example, a recipe.
 fn run_steps(path: &Path) -> Session {
     let mut s = Session::new();
-    for step in parse(path).as_array().unwrap() {
+    // (an example names its images from the root of the repository, where it is run)
+    let images = format!("\"{}/examples/patterns/", crates().parent().unwrap().display()).replace('\\', "/");
+    let steps = read(path).replace("\"examples/patterns/", &images);
+    let steps: Value = serde_json::from_str(&steps).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    for step in steps.as_array().unwrap() {
         let id = step["command"].as_str().unwrap();
         // the DAX only: nothing is written
         if id.starts_with("file.") || id.starts_with("project.") {
             continue;
         }
-        let none = json!({});
-        match s.execute(id, step.get("params").unwrap_or(&none)) {
+        let mut params = step.get("params").cloned().unwrap_or_else(|| json!({}));
+        // an example names its images from the repository's folder
+        let from_root = |image: &mut Value| {
+            *image = json!(crates().parent().unwrap().join(image.as_str().unwrap()));
+        };
+        if let Some(list) = params.get_mut("images").and_then(Value::as_array_mut) {
+            list.iter_mut().for_each(from_root);
+        }
+        params
+            .get_mut("background_image_path")
+            .into_iter()
+            .for_each(from_root);
+        match s.execute(id, &params) {
             // `calculated.json` was written before a calculated table brought its own columns
             Err(e) if id == "column.add" && e.contains("already has a column named") => {}
             r => {
@@ -91,6 +106,10 @@ fn no_template_example_or_recipe_is_flagged() {
     }
     for dir in ["examples", "corpus/recipes"] {
         for f in files(&root.join(dir), "json") {
+            // the source the template of that name, checked above, is written from: no batch
+            if f.ends_with("inspiration.json") {
+                continue;
+            }
             flagged(
                 &mut run_steps(&f),
                 &f.display().to_string(),

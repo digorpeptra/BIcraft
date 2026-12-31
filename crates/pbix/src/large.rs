@@ -115,7 +115,8 @@ impl Ranges for FnRanges<'_> {
 }
 
 /// The file list and `metadata.sqlitedb` of a decompressed backup read through
-/// `fetch(offset, len)` (positional reads of a backup written to a file, `docs/beyond-ram.md`):
+/// `fetch(offset, len)` (positional reads of a backup written to a file, `docs/dev/memory-and-files.md`, "The backup
+/// under a limit"):
 /// the header page, the virtual directory, the BackupLog and `metadata.sqlitedb`, each within
 /// [`MAX_STREAMED_FILE_BYTES`].
 pub fn backup_index_at(

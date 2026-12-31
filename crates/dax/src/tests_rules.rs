@@ -1,6 +1,6 @@
 //! Engine rules found with the oracle (G4) and the run-time warnings (G20), against the full
 //! catalog. Each case mirrors an engine verdict recorded in `tests/oracle` (see
-//! `docs/dax-oracle.md`).
+//! `docs/dev/dax-oracle.md`).
 
 use bicraft_model::{Column, DataType, Measure, Partition, Relationship, SemanticModel, Table};
 
@@ -231,7 +231,7 @@ fn reserved_words() {
 }
 
 /// Engine keywords shared with MDX/DMX (`Typed`, `Status`, `Name`…) are reserved too, and most
-/// of them also refuse a bare table reference (Desktop 2.158 engine, `docs/dax-oracle.md`).
+/// of them also refuse a bare table reference (Desktop 2.158 engine, `docs/dev/dax-oracle.md`).
 #[test]
 fn keyword_table_names_need_quotes() {
     let mut m = model();

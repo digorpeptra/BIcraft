@@ -12,7 +12,9 @@ import { GRID_STYLES, MS_PER_DAY, PAD, langOf, cellNum, circle, dressed, est, fi
 import { TextOpts } from "./spec";
 import { inked } from "./runtime/contrast";
 import { dateLabel } from "./runtime/format";
-import { bold, color, mix, onColor, pushCard, textW } from "./runtime/style";
+import { bold, color, mix, onColor, pushCard, seen, textW } from "./runtime/style";
+import { based } from "./runtime/marks";
+import { tagged } from "./runtime/value_icons";
 import { BAR, Drawn, anchored, firstOf, heading, lineOf, namesIn, optsOf, scrollBar, valueText, whole, zone } from "./parts";
 
 /** Most rows, columns, levels and values read. */
@@ -98,9 +100,11 @@ function colOf(c: any): Col {
     return { path: path.slice(0, MAX_LEVELS).map((s) => lineOf(s, 200)), ids: path.slice(0, MAX_LEVELS).map((_, i) => whole(ids[i], 1e9, 0)), v: whole(c ? c.v : 0, MAX_VALUES, 0), time: c && typeof c.at === "string" ? parseIso(c.at) : null };
 }
 
-function rowOf(r: any): Row {
+function rowOf(input: any, r: any): Row {
     const s = r ? r.state : "";
-    return { depth: whole(r ? r.depth : 0, MAX_LEVELS, 0), label: lineOf(r ? r.label : "", 200), state: s === "open" || s === "closed" ? s : "", total: !!r && r.total === true, cells: r && Array.isArray(r.cells) ? r.cells : [], formats: r && Array.isArray(r.formats) ? r.formats : [] };
+    const label = lineOf(r ? r.label : "", 200);
+    const icons = input && !(r && r.total === true) && r && typeof r.label === "string" ? input.$icons : null;
+    return { depth: whole(r ? r.depth : 0, MAX_LEVELS, 0), label: tagged(icons, r ? r.label : "", label), state: s === "open" || s === "closed" ? s : "", total: !!r && r.total === true, cells: r && Array.isArray(r.cells) ? r.cells : [], formats: r && Array.isArray(r.formats) ? r.formats : [] };
 }
 
 /** Lays out `{body: [{depth, label, state, total, cells, formats?}…], cols: [{path, ids, v, at?}…], names, formats, rowName, options, text, first, firstAcross}` in a `w`×`h` visual. */
@@ -181,12 +185,12 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
         scale[0] = Math.min(scale[0], lo);
         scale[1] = Math.max(scale[1], hi);
         for (const i of [low, high]) {
-            scale[2] = Math.max(scale[2], i >= 0 ? est(cell(rowOf(body[i]), s.at), vs) : 0);
+            scale[2] = Math.max(scale[2], i >= 0 ? est(cell(rowOf(input, body[i]), s.at), vs) : 0);
         }
     }
-    const measured: Row[] = body.slice(0, Math.min(m, MEASURED, Math.max(Math.floor(MEASURED_CELLS / Math.max(cols.length, 1)), 8))).map(rowOf);
+    const measured: Row[] = body.slice(0, Math.min(m, MEASURED, Math.max(Math.floor(MEASURED_CELLS / Math.max(cols.length, 1)), 8))).map((r) => rowOf(input, r));
     if (pinned) {
-        measured.push(rowOf(body[n - 1]));
+        measured.push(rowOf(input, body[n - 1]));
     }
     const buttons = measured.some((r) => r.state !== "");
     // where a row's name starts
@@ -351,7 +355,7 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
     };
     const totalFill = optColor(o, "totalFill", "");
     const barFill = optColor(o, "barsColor", color(k, 0));
-    const lowFill = optColor(o, "barsNegative", NEGATIVE);
+    const lowFill = optColor(o, "barsNegative", seen(k, NEGATIVE));
     const lineFill = optColor(o, "lineColor", color(k, 0));
     const drawRow = (r: Row, at: number, y: number) => {
         const strong = r.total || r.state === "open";
@@ -409,7 +413,7 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
                     const xOf = (q: number) => xs[i] + 8 + ((q - lo) / (hi - lo)) * wide;
                     const a = Math.min(xOf(0), xOf(v));
                     const high = Math.min(Math.max(rowH - 8, 4), 16);
-                    const b = rect(a, cy - high / 2, Math.max(xOf(0), xOf(v)) - a, high, v < 0 ? lowFill : barFill, 1);
+                    const b = based(rect(a, cy - high / 2, Math.max(xOf(0), xOf(v)) - a, high, v < 0 ? lowFill : barFill, 1), v < 0 ? "r" : "l");
                     if (k.rounded) {
                         b.rx = 2;
                     }
@@ -422,12 +426,12 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
     };
     for (let i = from; i < Math.min(from + vis, m); i++) {
         const y = y0 + (i - from) * rowH;
-        drawRow(rowOf(body[i]), i, y);
+        drawRow(rowOf(input, body[i]), i, y);
         gridLine(out.prims, o, k, x0, y + rowH, right, y + rowH);
     }
     const foot = y0 + Math.min(vis, m) * rowH;
     if (pinned && foot + rowH <= y1 + 0.01) {
-        drawRow(rowOf(body[n - 1]), n - 1, foot);
+        drawRow(rowOf(input, body[n - 1]), n - 1, foot);
         // the total stands under a stroke
         put(line(x0, foot, right, foot, optColor(o, "axisColor", bold(k) ? k.label : totalFill === "" ? linkInk(k) : k.axis), bold(k) ? 3 : totalFill === "" ? 2 : 1), null);
     }

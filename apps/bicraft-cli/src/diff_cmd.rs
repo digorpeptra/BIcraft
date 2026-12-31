@@ -1,4 +1,4 @@
-//! `bicraft-cli diff` (`docs/diff.md`): the semantic diff (`file.diff`) and its git integrations.
+//! `bicraft-cli diff` (`docs/dev/diff.md`): the semantic diff (`file.diff`) and its git integrations.
 //!
 //! ```text
 //! bicraft-cli diff [OPTIONS] A B                   # two files of any format
@@ -22,7 +22,7 @@ use std::process::{Command, Stdio};
 use bicraft_engine::Session;
 use serde_json::{Map, Value, json};
 
-use super::{Failure, OK, USAGE_ERROR, print_json, usage};
+use super::{Failure, OK, USAGE_ERROR, print_json, say_warnings, usage};
 
 /// Exit code of `--exit-code` when the files differ (as `git diff --exit-code`).
 const DIFFERENT: u8 = 1;
@@ -152,6 +152,7 @@ fn run(
         Output::Text | Output::Markdown => {
             let text = v.get(format).and_then(Value::as_str).unwrap_or("");
             outln!("{}", text.trim_end_matches('\n'));
+            say_warnings(&v);
         }
     }
     let identical = v.get("identical").and_then(Value::as_bool).unwrap_or(true);

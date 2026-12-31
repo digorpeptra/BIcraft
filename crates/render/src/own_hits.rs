@@ -1,13 +1,14 @@
 //! The interactions of BIcraft's own visuals in the app (the ten of `crate::bvis`,
 //! `crate::chart_pack` and the Spec visual, `crate::spec`): what their TypeScript runtime does
-//! inside Power BI (docs/community-visuals.md "Runtime"), drawn and recorded by the renderer so
+//! inside Power BI (docs/dev/community-visuals.md "Runtime"), drawn and recorded by the renderer so
 //! the desktop and browser app, and the live viewer, behave the same.
 //!
 //! A layout says which primitives draw which data rows (a *target*: a bin, a box, a bullet, a
 //! node, a link, a set…). Here each target becomes hit regions (`crate::hits`) whose click is a
 //! `view.interact` `select` of the target's rows, as their selection ids over the visual's
 //! identity columns (the TypeScript's `idOf` / `idRole`): one point per row, `point` the first
-//! and `points` all of them when there are several. A target is drawn at [`crate::hits::DIM`]
+//! and `points` all of them when there are several (a list, or past 200 a set of rows,
+//! `crate::row_set`). A target is drawn at [`crate::hits::DIM`]
 //! when the visual is the source of a selection that leaves any of its rows out (the runtime's
 //! `rowsOf` / `dimmed`), or when the layout faded it because another visual's selection
 //! highlights none of its rows (`faded`, docs/formats/bicraft-visuals.md "Highlights"). Tooltips
@@ -20,10 +21,9 @@ use serde_json::{Value, json};
 use crate::canvas::Canvas;
 use crate::data::{Col, Ctx, Dataset, arr, get};
 use crate::hits::{DIM, HitAction, HitShape, cell};
+use crate::row_set::MAX_LISTED;
 use crate::spec::{Prim, est};
 
-/// Most selection points one target sends (the engine's cap on a selection).
-pub const MAX_POINTS: usize = 1_000;
 /// Most identity columns of a point (the engine's cap).
 const MAX_ID_COLUMNS: usize = 16;
 /// Half the thickness of the hit band around a line, in pixels.
@@ -39,11 +39,46 @@ pub struct Target {
     pub tip: Vec<(String, String)>,
     /// Drawn dimmed: another visual's selection highlights none of its rows.
     pub faded: bool,
+    /// The data column of the measure it shows: See records follows it, where the visual has several.
+    pub measure: Option<usize>,
     /// A `view.interact` action its click sends instead of selecting its rows (the org chart's
     /// collapse button: `{"action": "tree_toggle", "id"}`); the page and visual are added.
     pub send: Option<Value>,
     /// Its category in a line chart's plot ([`crate::hits::Hit::stop`]).
     pub stop: Option<(u32, u32)>,
+    /// A mark of events over a line chart: it selects nothing, the keyboard reaches it, and the web
+    /// address it opens (empty: none).
+    pub event: Option<String>,
+    /// The data column of its measure, when a click selects that measure's mark alone (a waterfall's
+    /// step beside other measures); without rows, the measure is all it selects.
+    pub mark: Option<usize>,
+}
+
+impl Target {
+    /// Whether a click on it does what a click on `other` does. (Every field is named: a new one says here whether a
+    /// click depends on it.)
+    fn selects_as(&self, other: &Target) -> bool {
+        let Target {
+            rows,
+            measure,
+            send,
+            event,
+            mark,
+            prims: _,
+            at: _,
+            tip: _,
+            faded: _,
+            stop: _,
+        } = self;
+        (rows, measure, send, event, mark)
+            == (
+                &other.rows,
+                &other.measure,
+                &other.send,
+                &other.event,
+                &other.mark,
+            )
+    }
 }
 
 /// The dataset columns of the visual's identity roles that can be selected (grouping columns:
@@ -60,7 +95,7 @@ pub fn id_cols(ds: &Dataset, roles: &[&str]) -> Vec<usize> {
 }
 
 /// The `view.interact` points of `rows`: each row's values in the identity columns, without
-/// duplicates, at most [`MAX_POINTS`].
+/// duplicates; one more than [`MAX_LISTED`] says that there are more than are listed.
 pub fn points(ds: &Dataset, ids: &[usize], rows: &[usize]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     if ids.is_empty() {
@@ -76,7 +111,7 @@ pub fn points(ds: &Dataset, ids: &[usize], rows: &[usize]) -> Vec<Value> {
         );
         if seen.insert(p.to_string()) {
             out.push(p);
-            if out.len() >= MAX_POINTS {
+            if out.len() > MAX_LISTED {
                 break;
             }
         }
@@ -100,13 +135,37 @@ fn selected_rows(v: &Value) -> Option<HashSet<usize>> {
     )
 }
 
+/// The marks of measures the visual's own selection holds (`interaction.selected.marks`): each its
+/// measure's data column and its rows. Empty: the selection is of whole rows.
+fn selected_marks(v: &Value) -> Vec<(usize, HashSet<usize>)> {
+    let index = |x: &Value| x.as_u64().and_then(|x| usize::try_from(x).ok());
+    arr(get(get(get(v, "interaction"), "selected"), "marks"))
+        .iter()
+        .take(MAX_LISTED)
+        .filter_map(|m| {
+            let rows = arr(get(m, "rows")).iter().take(100_000).filter_map(index);
+            Some((index(get(m, "measure"))?, rows.collect()))
+        })
+        .collect()
+}
+
 /// Whether a target is drawn dimmed: the visual has a selection and the target has rows not all
-/// of which it selects.
-fn dimmed(t: &Target, sel: Option<&HashSet<usize>>) -> bool {
+/// of which it selects; with marks of measures, when none of them is its own.
+fn dimmed(t: &Target, sel: Option<&HashSet<usize>>, marks: &[(usize, HashSet<usize>)]) -> bool {
+    if let (Some(m), false) = (t.mark, marks.is_empty()) {
+        return !marks.iter().any(|(measure, rows)| {
+            *measure == m && t.rows.is_empty() == rows.is_empty() && t.rows.iter().all(|r| rows.contains(r))
+        });
+    }
     match sel {
         Some(s) => !t.rows.is_empty() && !t.rows.iter().all(|r| s.contains(r)),
         None => false,
     }
+}
+
+/// Whether a column holds values worked out for each row: a measure's or an aggregation's.
+fn is_value(c: Option<&Col>) -> bool {
+    c.is_some_and(|c| matches!(c.kind.as_str(), "measure" | "aggregation"))
 }
 
 /// Draws `prims` with the targets' selection state and records each target's hits.
@@ -120,8 +179,12 @@ pub(crate) fn draw(
     ctx: &Ctx<'_>,
 ) {
     let sel = selected_rows(v);
+    let marks = selected_marks(v);
     let mut alpha = vec![1.0_f64; prims.len()];
-    for t in targets.iter().filter(|t| t.faded || dimmed(t, sel.as_ref())) {
+    for t in targets
+        .iter()
+        .filter(|t| t.faded || dimmed(t, sel.as_ref(), &marks))
+    {
         for p in &t.prims {
             if let Some(a) = alpha.get_mut(*p) {
                 *a = f64::from(DIM);
@@ -129,14 +192,39 @@ pub(crate) fn draw(
         }
     }
     crate::spec::draw_with(cv, prims, ctx, &|i| alpha.get(i).copied().unwrap_or(1.0));
+    // (a cell that is not drawn has its outline when it is chosen)
+    for t in targets
+        .iter()
+        .filter(|t| sel.is_some() && !dimmed(t, sel.as_ref(), &marks))
+    {
+        if let ([i], false) = (&t.prims[..], t.rows.is_empty())
+            && let Some(Prim::Poly { points, opacity, .. }) = prims.get(*i)
+            && *opacity <= 0.0
+        {
+            let l: Vec<(f32, f32)> = points.iter().map(|p| (p.0 as f32, p.1 as f32)).collect();
+            if let Some(p) = crate::canvas::poly(&l, true) {
+                cv.stroke_plain(&p, ctx.fg, 1.0, 2.0, None);
+            }
+        }
+    }
     if !ctx.ix.on() {
         return;
     }
     let off = ctx.ix.scope.borrow().panel.is_some();
     let (page, visual) = ctx.ix.page_visual();
+    let all = crate::row_set::Rows::new(&ds.rows, ids);
+    let several = ds.cols.iter().filter(|c| is_value(Some(c))).count() > 1;
+    let mut before: Option<(&Target, HitAction)> = None;
     for t in targets {
-        let pts = points(ds, ids, &t.rows);
+        // (a node and its name, the dots of a trend: they select the same, which is kept once)
+        let again = before.take().filter(|(b, _)| b.selects_as(t));
+        let pts = if again.is_some() {
+            Vec::new()
+        } else {
+            points(ds, ids, &t.rows)
+        };
         let action = match (pts.first(), &t.send) {
+            _ if again.is_some() => again.map_or(HitAction::None, |(_, action)| action),
             (_, Some(send)) if !off => {
                 let mut a = send.clone();
                 if let Some(o) = a.as_object_mut() {
@@ -144,36 +232,38 @@ pub(crate) fn draw(
                     o.insert("visual".into(), json!(visual));
                 }
                 HitAction::Send {
-                    action: a,
+                    action: a.into(),
                     ctrl: false,
                 }
             }
             (_, Some(_)) => HitAction::None,
+            _ if t.event.is_some() => {
+                HitAction::Menu(json!({"kind": "event", "page": page, "visual": visual, "link": t.event}))
+            }
             (Some(first), None) if !off => {
                 let mut a = json!({"action": "select", "page": page, "visual": visual, "point": first});
-                if pts.len() > 1 {
-                    a["points"] = Value::Array(pts.clone());
+                if let Some(m) = t.measure.filter(|m| several && is_value(ds.cols.get(*m))) {
+                    a["measure"] = json!(m);
+                }
+                if pts.len() > MAX_LISTED {
+                    a["points"] = all.set(&t.rows);
+                } else if pts.len() > 1 {
+                    a["points"] = Value::Array(pts);
+                }
+                if let Some(m) = t.mark {
+                    a["measure"] = json!(m);
                 }
                 HitAction::Send {
-                    action: a,
+                    action: a.into(),
                     ctrl: true,
                 }
             }
+            (None, None) if !off && t.rows.is_empty() && t.mark.is_some() => HitAction::Send {
+                action: json!({"action": "select", "page": page, "visual": visual, "point": [], "measure": t.mark}).into(),
+                ctrl: true,
+            },
             _ => HitAction::None,
         };
-        let mut tip = t.tip.clone();
-        if pts.len() >= MAX_POINTS && t.rows.len() > pts.len() {
-            // the engine takes no more points in one selection: never a part shown as the whole
-            let n = |n: usize| ctx.loc.number(n as f64, 0, 0, true);
-            tip.push((
-                word(ctx, "Selected by a click"),
-                crate::visual_words::fill(
-                    &ctx.ui_lang,
-                    "First {0} of {1} rows",
-                    &[&n(pts.len()), &n(t.rows.len())],
-                ),
-            ));
-        }
         let mut shapes: Vec<HitShape> = t
             .prims
             .iter()
@@ -186,11 +276,12 @@ pub(crate) fn draw(
             r: 5.0,
         }));
         for s in shapes {
-            cv.hit(ctx.ix.hit(s, action.clone(), tip.clone()).map(|mut h| {
+            cv.hit(ctx.ix.hit(s, action.clone(), t.tip.clone()).map(|mut h| {
                 h.stop = t.stop;
                 h
             }));
         }
+        before = Some((t, action));
     }
 }
 
@@ -212,7 +303,7 @@ pub(crate) fn shapes_of(p: &Prim) -> Vec<HitShape> {
         Prim::Poly { points, .. } if points.len() >= 3 => vec![HitShape::Polygon {
             rings: vec![points.iter().map(|(x, y)| (f(*x), f(*y))).collect()],
         }],
-        Prim::Poly { .. } => Vec::new(),
+        Prim::Poly { .. } | Prim::Bands { .. } | Prim::Icon { .. } => Vec::new(),
         Prim::Line {
             x1,
             y1,
@@ -221,14 +312,12 @@ pub(crate) fn shapes_of(p: &Prim) -> Vec<HitShape> {
             width,
             ..
         } => band((*x1, *y1), (*x2, *y2), *width).into_iter().collect(),
-        Prim::Path { points, width, .. } => points
-            .windows(2)
-            .take(2_000)
-            .filter_map(|w| match w {
-                [a, b] => band(*a, *b, *width),
-                _ => None,
-            })
-            .collect(),
+        // (what shows of a line of more points than a line takes)
+        Prim::Path { points, width, .. } if points.len() >= 2 => vec![HitShape::Band {
+            points: crate::sampling::in_pixels(points.iter().map(|(x, y)| (f(*x), f(*y))).collect(), 1.0),
+            half: f((width / 2.0).max(LINE_SLOP)),
+        }],
+        Prim::Path { .. } => Vec::new(),
         Prim::Text {
             x,
             y,
@@ -353,7 +442,16 @@ mod tests {
             width: 2.0,
             ink: crate::inks::Ink::Plain,
         };
-        assert_eq!(shapes_of(&p).len(), 2);
+        // one region holds the whole line, whatever its segments
+        let s = shapes_of(&p);
+        assert_eq!(s.len(), 1);
+        assert!(
+            [(5.0, 5.0), (10.0, 10.0), (15.0, 5.0)]
+                .iter()
+                .all(|p| s[0].contains(p.0, p.1))
+        );
+        assert!(!s[0].contains(10.0, 0.0));
+        assert!(s[0].distance(10.0, 0.0) > 1.0);
         // a degenerate segment still has an area
         assert!(band((5.0, 5.0), (5.0, 5.0), 1.0).is_some_and(|b| b.contains(5.0, 5.0)));
     }
@@ -364,10 +462,33 @@ mod tests {
             rows: vec![1, 2],
             ..Target::default()
         };
-        assert!(!dimmed(&t, None));
-        assert!(!dimmed(&t, Some(&HashSet::from([1, 2, 3]))));
-        assert!(dimmed(&t, Some(&HashSet::from([1]))));
-        assert!(dimmed(&t, Some(&HashSet::from([]))));
-        assert!(!dimmed(&Target::default(), Some(&HashSet::from([1]))));
+        assert!(!dimmed(&t, None, &[]));
+        assert!(!dimmed(&t, Some(&HashSet::from([1, 2, 3])), &[]));
+        assert!(dimmed(&t, Some(&HashSet::from([1])), &[]));
+        assert!(dimmed(&t, Some(&HashSet::from([])), &[]));
+        assert!(!dimmed(&Target::default(), Some(&HashSet::from([1])), &[]));
+    }
+
+    /// A flow of a map is drawn in pieces, each in its own shade: dimmed, it is as light where two
+    /// pieces meet as along them.
+    #[test]
+    fn a_dimmed_curve_in_pieces_has_no_bead_where_they_meet() {
+        let fonts = crate::FontBook::bundled_only();
+        let snap = json!({"report": {"theme": Value::Null, "pages": []}});
+        let ctx = Ctx::new(&snap, &fonts, None);
+        let piece = |a: f64, b: f64| Prim::Path {
+            points: vec![(a, 20.0), (b, 20.0)],
+            stroke: "#000000".into(),
+            width: 16.0,
+            ink: crate::inks::Ink::Plain,
+        };
+        let mut cv = Canvas::new(100.0, 40.0, 1.0).unwrap();
+        cv.rect(0.0, 0.0, 100.0, 40.0, crate::canvas::Rgb::WHITE, 1.0);
+        let pieces = [piece(10.0, 50.0), piece(50.0, 90.0)];
+        crate::spec::draw_with(&mut cv, &pieces, &ctx, &|_| f64::from(DIM));
+        let shade = |x: u32| cv.pm.pixel(x, 20).unwrap().red();
+        let meet: Vec<u8> = (44..56).map(shade).collect();
+        assert!(meet.iter().all(|s| *s == shade(30)), "{meet:?}, {}", shade(30));
+        assert!(shade(30) < 255);
     }
 }

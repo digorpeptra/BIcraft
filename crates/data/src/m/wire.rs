@@ -143,7 +143,12 @@ pub(crate) enum Pending {
 /// an unpivot): a load takes that one, or the one their values have. One entry for each column,
 /// `None` for one of the source's type.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Untyped(pub(super) Vec<Option<Made>>);
+pub(super) struct Untyped(
+    pub(super) Vec<Option<Made>>,
+    /// The decimal columns read as a currency, to its last digit, where M's number is a double
+    /// ([`crate::SourceOptions::currencies`]).
+    pub(super) Vec<String>,
+);
 
 /// One of them.
 #[derive(Debug, Clone, Default)]
@@ -590,6 +595,8 @@ impl<'a> ColumnChunks<'a> {
                     step
                 } else if self.untyped.holds(i) {
                     self.untyped.declared(i)
+                } else if c.ty == RemoteType::Decimal && self.untyped.1.contains(&c.name) {
+                    Some(DataType::Decimal)
                 } else {
                     super::column_type(&remote::column_of(c).ty).ok().flatten()
                 };

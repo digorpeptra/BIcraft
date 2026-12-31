@@ -5,8 +5,13 @@ use bicraft_data::m::navigate as n;
 use bicraft_engine::Session;
 use serde_json::{Value, json};
 
-/// The overlaps of the templates that are real: a table in front of a slicer (docs/gaps-open.md, G680).
-const KNOWN: &[(&str, &str)] = &[("cash-flow", "Receivables")];
+/// The overlaps of the templates that are real: a table in front of a slicer (docs/gaps-open.md, G680), and
+/// those drawn on purpose, buttons over a map that fills the page and a small chart in the empty corner of a large one.
+const KNOWN: &[(&str, &str)] = &[
+    ("cash-flow", "Receivables"),
+    ("coffee", "Where from"),
+    ("annual-letter", "The result"),
+];
 
 /// The rules of `model.analyze` on what cannot work, which no template is to break.
 const SOUND: &[&str] = &[

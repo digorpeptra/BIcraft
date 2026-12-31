@@ -134,6 +134,26 @@ pub(crate) fn compare(a: &Val, b: &Val) -> Result<Option<Ordering>, String> {
     }
 }
 
+/// The order an `ORDER BY` sorts by: nulls first, then what [`compare`] says of values it compares.
+/// It is total whatever the values, as a sort requires (the standard library's panics otherwise):
+/// NaN comes before the other numbers, and the values [`compare`] refuses have a place too.
+pub(crate) fn order(a: &Val, b: &Val) -> Ordering {
+    let kind = |v: &Val| match v {
+        Val::Null => 0,
+        Val::Num(_) | Val::Bool(_) | Val::Date(_) => 1,
+        Val::Text(_) => 2,
+        Val::Other(_) => 3,
+    };
+    match (a, b) {
+        (Val::Date(x), Val::Date(y)) => x.cmp(y),
+        (Val::Text(x), Val::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
+        _ => match (a.number(), b.number()) {
+            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or_else(|| y.is_nan().cmp(&x.is_nan())),
+            _ => kind(a).cmp(&kind(b)),
+        },
+    }
+}
+
 /// Whether two values are the same for a join, `DISTINCT` or `TOP`'s ties: nulls are the same as
 /// each other here, text ignores case.
 pub(crate) fn same(a: &Val, b: &Val) -> bool {
@@ -746,6 +766,41 @@ mod tests {
         assert!(like("abc", "[!x]*").unwrap() && !like("xbc", "[!x]*").unwrap());
         assert!(like("Mixed été Ωmega end", "*mega*").unwrap());
         assert!(like("", "*").unwrap() && !like("", "?").unwrap());
+    }
+
+    /// Texts whose order is refused were equal to every other, and so was NaN: a sort of more than
+    /// 20 such rows panicked.
+    #[test]
+    fn the_order_of_a_sort_is_total() {
+        let text = |s: &str| Val::Text(s.into());
+        let all = [
+            Val::Null,
+            Val::Num(f64::NAN),
+            Val::Num(-1.0),
+            Val::Num(2.0),
+            Val::Bool(true),
+            Val::Date(3),
+            text("a"),
+            text("B"),
+            text("b"),
+            text("a-b"),
+            text("\u{e9}t\u{e9}"),
+            Val::Other("a GUID"),
+        ];
+        for a in &all {
+            for b in &all {
+                let o = order(a, b);
+                assert_eq!(o, order(b, a).reverse(), "{a:?} {b:?}");
+                if let Ok(Some(c)) = compare(a, b) {
+                    assert_eq!(o, c, "{a:?} {b:?}");
+                }
+                for c in &all {
+                    if o == order(b, c) {
+                        assert_eq!(order(a, c), o, "{a:?} {b:?} {c:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

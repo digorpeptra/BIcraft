@@ -4,7 +4,7 @@
 //! ribbon collapsed, the tab shown). Where they are kept is the shell's
 //! ([`crate::shell::PrefsStore`]): the desktop keeps a settings file
 //! (`apps/bicraft-desktop/src/prefs.rs`), the browser keeps the UI preferences only ([`ui_only`],
-//! in `localStorage`; docs/webui.md, "Browser storage"), its recent list holding workspace ids and
+//! in `localStorage`; docs/dev/interface.md, "Browser storage"), its recent list holding workspace ids and
 //! workspace-relative file names only, never a path of the server's disk or a URL. A missing or
 //! damaged store is an empty one.
 
@@ -23,13 +23,14 @@ pub const MAX_SERVERS: usize = 10;
 
 /// The keys of the UI preferences: the only ones a browser keeps (`recent` there holds
 /// workspace-relative names only, see [`ui_only`]).
-pub const UI_KEYS: [&str; 17] = [
+pub const UI_KEYS: [&str; 19] = [
     "theme",
     "logo",
     "ribbon",
     "tab",
     "recent",
     "commands",
+    "data_source",
     "autosave",
     "panes",
     "snap",
@@ -41,6 +42,7 @@ pub const UI_KEYS: [&str; 17] = [
     "language",
     "developer",
     "query_editor",
+    "play",
 ];
 
 /// Privacy levels kept (as many as a session keeps).
@@ -141,7 +143,7 @@ pub const AUTOSAVE_MAX_SECS: u32 = 3600;
 pub const AUTOSAVE_EVERY_SECS: u32 = 300;
 pub const AUTOSAVE_IDLE_SECS: u32 = 30;
 
-/// "Save automatically" (docs/recovery.md, "Autosave"): off (the default), every N seconds while
+/// "Save automatically" (docs/dev/recovery.md, "Autosave"): off (the default), every N seconds while
 /// there are unsaved edits, or N seconds after the last edit. PBIP projects only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Autosave {
@@ -249,6 +251,8 @@ pub struct Prefs {
     pub tab: String,
     /// The commands run last from the palette or a form, most recent first (command ids).
     pub commands: Vec<String>,
+    /// The source Get data read last, where it opens next (its English name; empty: none yet).
+    pub data_source: String,
     /// Save PBIP projects automatically (off by default).
     pub autosave: Autosave,
     /// The tag of the interface's language; empty: the system's.
@@ -277,8 +281,13 @@ pub struct Prefs {
     pub developer: bool,
     /// The Power Query editor's View switches: its panes, its font, its marks.
     pub pq_look: crate::pq_columns::Look,
+    /// How long each page stays and the pages left out when the pages turn by themselves.
+    pub play: crate::play::Choice,
     /// The user's privacy levels of data sources, in the order set (desktop only).
     pub privacy: Vec<PrivacyLevel>,
+    /// The settings read that this version does not know, by their names: another version's, written back as they
+    /// were read.
+    pub others: serde_json::Map<String, Value>,
 }
 
 /// The Report view's right panes (Build and Data, `crate::panes`): open or collapsed, and how
@@ -306,8 +315,9 @@ pub struct PanePrefs {
     pub sync_width: f32,
 }
 
-/// The narrowest window that shows the Filters pane before the person chose.
-pub const FILTERS_FROM_WIDTH: f32 = 1280.0;
+/// The narrowest window that shows the Filters pane before the person chose: not one of 1366 × 768,
+/// where the page would be drawn at 40 %.
+pub const FILTERS_FROM_WIDTH: f32 = 1400.0;
 
 /// The widths a pane may have.
 pub const PANE_WIDTHS: std::ops::RangeInclusive<f32> = 180.0..=520.0;
@@ -413,6 +423,7 @@ pub fn ui_only(v: &Value) -> Value {
         "tab": p.tab,
         "recent": recent,
         "commands": p.commands,
+        "data_source": p.data_source,
         "autosave": p.autosave.to_json(),
         "panes": p.panes.to_json(),
         "snap": if p.snap_grid { "grid" } else { "guides" },
@@ -424,7 +435,57 @@ pub fn ui_only(v: &Value) -> Value {
         "language": p.language,
         "developer": p.developer,
         "query_editor": p.pq_look.to_json(),
+        "play": p.play.to_json(),
     })
+}
+
+/// Most bytes of the settings of other versions kept.
+const MAX_OTHERS: usize = 64 << 10;
+/// How deep a setting of another version is looked for inside those known.
+const OTHERS_DEPTH: usize = 4;
+
+/// The members of `read` that `known`, what this version writes for it, has not, inside the ones it has too.
+fn not_known(read: &Value, known: &Value) -> serde_json::Map<String, Value> {
+    fn of(read: &Value, known: &Value, depth: usize) -> serde_json::Map<String, Value> {
+        let (Some(read), Some(known)) = (read.as_object(), known.as_object()) else {
+            return serde_json::Map::new();
+        };
+        let mut out = serde_json::Map::new();
+        for (k, v) in read {
+            match known.get(k) {
+                None => {
+                    out.insert(k.clone(), v.clone());
+                }
+                Some(known) if depth > 0 => {
+                    let inside = of(v, known, depth.saturating_sub(1));
+                    if !inside.is_empty() {
+                        out.insert(k.clone(), Value::Object(inside));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        out
+    }
+    let out = of(read, known, OTHERS_DEPTH);
+    match serde_json::to_string(&out).is_ok_and(|t| t.len() <= MAX_OTHERS) {
+        true => out,
+        false => serde_json::Map::new(),
+    }
+}
+
+/// Puts the members [`not_known`] found back into `into`; what `into` has stays.
+fn put_back(into: &mut Value, others: &serde_json::Map<String, Value>) {
+    let Some(into) = into.as_object_mut() else { return };
+    for (k, v) in others {
+        match (into.get_mut(k), v) {
+            (None, v) => {
+                into.insert(k.clone(), v.clone());
+            }
+            (Some(known), Value::Object(inside)) => put_back(known, inside),
+            _ => {}
+        }
+    }
 }
 
 impl Prefs {
@@ -450,7 +511,7 @@ impl Prefs {
             })
             .take(MAX_SERVERS)
             .collect();
-        Prefs {
+        let mut prefs = Prefs {
             recent,
             servers,
             theme: Brightness::from_name(v.get("theme").and_then(Value::as_str).unwrap_or("")),
@@ -466,6 +527,12 @@ impl Prefs {
                 .get("tab")
                 .and_then(Value::as_str)
                 .filter(|t| TABS.contains(t))
+                .unwrap_or("")
+                .to_string(),
+            data_source: v
+                .get("data_source")
+                .and_then(Value::as_str)
+                .filter(|s| crate::get_data::Source::named(s).is_some())
                 .unwrap_or("")
                 .to_string(),
             commands: v
@@ -494,6 +561,7 @@ impl Prefs {
             no_type_detection: v.get("detect_types").and_then(Value::as_bool) == Some(false),
             developer: v.get("developer").and_then(Value::as_bool) == Some(true),
             pq_look: crate::pq_columns::Look::from_json(v.get("query_editor")),
+            play: crate::play::Choice::from_json(v.get("play")),
             privacy: v
                 .get("privacy")
                 .and_then(Value::as_array)
@@ -502,10 +570,20 @@ impl Prefs {
                 .take(MAX_PRIVACY)
                 .filter_map(PrivacyLevel::from_json)
                 .collect(),
-        }
+            others: serde_json::Map::new(),
+        };
+        prefs.others = not_known(v, &prefs.known());
+        prefs
     }
 
     pub fn to_json(&self) -> Value {
+        let mut out = self.known();
+        put_back(&mut out, &self.others);
+        out
+    }
+
+    /// The settings this version knows.
+    fn known(&self) -> Value {
         json!({
             "recent": self.recent.iter().map(Recent::to_json).collect::<Vec<_>>(),
             "servers": self.servers.iter().map(|(u, w)| json!({"url": u, "workspace": w})).collect::<Vec<_>>(),
@@ -515,6 +593,7 @@ impl Prefs {
             "ribbon": if self.ribbon_collapsed { "collapsed" } else { "open" },
             "tab": self.tab,
             "commands": self.commands,
+            "data_source": self.data_source,
             "autosave": self.autosave.to_json(),
             "panes": self.panes.to_json(),
             "snap": if self.snap_grid { "grid" } else { "guides" },
@@ -526,6 +605,7 @@ impl Prefs {
             "language": self.language,
             "developer": self.developer,
             "query_editor": self.pq_look.to_json(),
+            "play": self.play.to_json(),
             "privacy": self.privacy.iter().map(PrivacyLevel::to_json).collect::<Vec<_>>(),
         })
     }
@@ -655,7 +735,7 @@ mod tests {
                 continue;
             };
             let then: Value = serde_json::from_slice(&bytes).unwrap();
-            let now = Prefs::from_json(&then).to_json();
+            let now = Prefs::from_json(&then).known();
             for (k, v) in then.as_object().unwrap() {
                 match (v.as_object(), &now[k]) {
                     (Some(o), now) => {
@@ -669,6 +749,28 @@ mod tests {
             read += 1;
         }
         assert!(read > 0);
+    }
+
+    /// What a later version, or an older one, wrote and this one does not know is written back as it was; a value
+    /// this version knows follows the window.
+    #[test]
+    fn settings_of_another_version_are_written_back() {
+        let then = json!({"theme": "dark", "comet": {"tail": [1, "b"]}, "gridlines": true,
+            "panes": {"data": "open", "orbit": 3}, "query_editor": {"monospaced": true, "ruler": "cm"}});
+        let mut p = Prefs::from_json(&then);
+        p.show_gridlines = false;
+        let now = p.to_json();
+        assert_eq!(now["comet"], then["comet"]);
+        assert_eq!(
+            (&now["panes"]["orbit"], &now["query_editor"]["ruler"]),
+            (&json!(3), &json!("cm"))
+        );
+        assert_eq!(now["gridlines"], false);
+        assert_eq!(Prefs::from_json(&now), p);
+        // what is known is not kept twice, and not without a limit
+        assert!(!p.others.contains_key("theme") && !p.others.contains_key("gridlines"));
+        let long = json!({"long": "x".repeat(MAX_OTHERS)});
+        assert!(Prefs::from_json(&long).others.is_empty());
     }
 
     #[test]

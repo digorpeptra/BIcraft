@@ -1,5 +1,5 @@
 //! What a server gives each call: the time its commands have together and the disk its workspace
-//! may take (`docs/server-mode.md`, "Caps"). Both are set on the calling thread around a command
+//! may take (`docs/dev/server-mode.md`, "Caps"). Both are set on the calling thread around a command
 //! ([`Session::within_limits`]); the work asks for the time where it already asks whether its
 //! caller left ([`Session::is_cancelled`]), and the file writers ask for both before they put
 //! anything in place (`bicraft_env::deadline`, `bicraft_env::quota`).

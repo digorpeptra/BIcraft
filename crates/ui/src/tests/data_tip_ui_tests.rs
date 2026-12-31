@@ -350,3 +350,41 @@ fn the_left_arrow_goes_to_the_next_data_point_from_right_to_left() {
     steps(&mut h, 2);
     assert_eq!(at(&h), Some(0));
 }
+
+/// G1091, G332: the order of the visuals and the points of a chart are listed once for a snapshot and its
+/// drawing, and again when either changes.
+#[test]
+fn the_keyboards_lists_are_made_once_for_what_is_shown() {
+    use std::sync::Arc;
+    let mut h = app();
+    let order = |h: &Harness<'_, App>| crate::visual_focus::order(h.state()).unwrap().1;
+    let first = order(&h);
+    let name = first[0].name.clone();
+    let points = crate::point_keys::targets(h.state(), &name);
+    assert!(!points.is_empty());
+    steps(&mut h, 3);
+    assert!(Arc::ptr_eq(&first, &order(&h)));
+    assert!(Arc::ptr_eq(
+        &points,
+        &crate::point_keys::targets(h.state(), &name)
+    ));
+    h.state_mut().lang = crate::i18n::Lang::Fr;
+    assert!(
+        !Arc::ptr_eq(&first, &order(&h)),
+        "its names are in the window's language"
+    );
+    h.state_mut().lang = crate::i18n::Lang::En;
+    let page = h.state().loaded.as_ref().unwrap().snap["report"]["pages"][0]["name"].clone();
+    crate::panes::exec(
+        h.state_mut(),
+        "visual.set_title",
+        json!({"page": page, "visual": name, "title": "Renamed"}),
+    );
+    steps(&mut h, 12);
+    let stop = order(&h).iter().find(|s| s.name == name).cloned();
+    assert!(stop.unwrap().label.starts_with("Renamed"));
+    assert!(!Arc::ptr_eq(
+        &points,
+        &crate::point_keys::targets(h.state(), &name)
+    ));
+}

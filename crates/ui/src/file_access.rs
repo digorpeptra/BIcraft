@@ -1,5 +1,5 @@
 //! A refresh, or a query shown in the Power Query editor, that needs files of this computer asks first. A report reads no local file until a
-//! folder is allowed (docs/threat-model.md), so a report opened again cannot refresh its CSV files
+//! folder is allowed (docs/dev/security.md), so a report opened again cannot refresh its CSV files
 //! or workbooks: this dialog says which folder they are in (`sources.list`) and runs
 //! `model.refresh {data_root}` with it, or with another one, once the user agrees. The engine keeps
 //! the folder as long as the report stays open.
@@ -46,6 +46,14 @@ pub fn can_allow(app: &App) -> bool {
     app.local_session() && app.shell.pick_folder.is_some()
 }
 
+/// What allowing a folder means.
+pub(crate) fn trust(l: crate::i18n::Lang) -> &'static str {
+    l.t(
+        "Allow it only if you trust the report. It may read this folder and those inside it until you close it.",
+        "N'autorisez que si vous faites confiance au rapport. Il pourra lire ce dossier et ceux qu'il contient jusqu'à sa fermeture.",
+    )
+}
+
 /// Asks for the folder of the query the Power Query editor shows.
 pub fn ask_for_query(app: &mut App) {
     if can_allow(app) {
@@ -84,6 +92,10 @@ pub fn refused(app: &mut App, id: &str, answer: &Result<Value, String>) -> bool 
         }
         params["data_root"] = json!(folder);
         crate::ribbon::send(app, c, params);
+        return true;
+    }
+    // databases to allow as well: one question for both
+    if crate::data_age::ask_with_files(app, &params) {
         return true;
     }
     ask(app, After::Refresh(params));
@@ -188,11 +200,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(l.t(
-                        "Allow it only if you trust the report. It may read this folder and those inside it until you close it.",
-                        "N'autorisez que si vous faites confiance au rapport. Il pourra lire ce dossier et ceux qu'il contient jusqu'à sa fermeture.",
-                    ))
-                    .color(t.text_dim),
+                    RichText::new(trust(l)).color(t.text_dim),
                 );
             });
             let other = l.t("Choose a folder…", "Choisir un dossier…");

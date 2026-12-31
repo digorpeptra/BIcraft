@@ -354,7 +354,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         input,
         "labels",
         opt_num(o, "fontSize", 8.0, 24.0, lk.name.min(12.0)),
-        lk.text,
+        &lk.text,
     );
     let size = tl.set.size;
     let show_values = tl.shown(opt_bool(o, "showValues", true));
@@ -793,7 +793,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let hit_at = out.hits.len() - 1;
         if lk.minimal() && !lk.rounded && !lk.shadow {
             // high contrast: an outline, which its texts read on
-            let node = rect(l, t, seen_w, seen_h, &pc.color, 1.0);
+            let node = rect(l, t, seen_w, seen_h, &pc.color, 1.0).marked(crate::identity::Mark::Plate);
             out.prims.push(outlined(node, o, &lk).inked(Ink::Empty));
         } else {
             let mut card = lk.card(l, t, seen_w, seen_h, &pc.fill, &pc.edge);
@@ -960,7 +960,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         if rw <= vw && rh <= vh {
             out.hit(-1, json!({"reset": true}));
             out.prims.push(
-                lk.card(x1 - rw, y0, rw, rh, &lk.surface, lk.axis)
+                lk.card(x1 - rw, y0, rw, rh, &lk.surface, &lk.axis)
                     .inked(Ink::Empty),
             );
             out.prims.push(text(
@@ -968,7 +968,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 y0 + rh / 2.0,
                 label,
                 lk.name,
-                lk.label,
+                &lk.label,
                 "middle",
             ));
         }

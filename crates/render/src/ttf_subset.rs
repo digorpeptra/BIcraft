@@ -169,7 +169,7 @@ pub(crate) fn info(data: &[u8], index: u32) -> Option<FaceInfo> {
     let cap = os2
         .filter(|o| u16_at(o, 0).is_some_and(|v| v >= 2))
         .and_then(|o| i16_at(o, 88))
-        .unwrap_or_else(|| (i32::from(upem) * 7 / 10) as i16);
+        .unwrap_or((i32::from(upem) * 7 / 10) as i16);
     let italic = post
         .and_then(|p| u32_at(p, 4))
         .map(|f| (f as i32) as f32 / 65536.0)

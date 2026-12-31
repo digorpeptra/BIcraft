@@ -1,5 +1,5 @@
 # Kubernetes: the container image, the Helm charts and the workspace controller in a throwaway
-# cluster on the runner (docs/kubernetes.md "Validation").
+# cluster on the runner (docs/dev/kubernetes.md "Validation").
 #
 # - `cargo xtask deploy kind-smoke`: the image and the server's chart;
 # - `cargo xtask deploy controller-smoke`: the workspace controller's chart.

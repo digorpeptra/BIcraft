@@ -291,3 +291,32 @@ fn exact_micro() {
         });
     }
 }
+
+/// The sum of the values from one place to another is that before the last without that before the first, to the last bit,
+/// however far apart they are.
+#[test]
+fn values_taken_off_leave_the_sum_of_the_others() {
+    let mut r = Draw(0x7a4e);
+    for case in 0..200 {
+        let span = [4, 60, 900][case % 3];
+        let values: Vec<f64> = (0..60)
+            .map(|_| {
+                let x = (r.next() >> 11) as f64 * power((r.next() % span) as i32 - span as i32 / 2 - 52);
+                if r.next().is_multiple_of(2) { -x } else { x }
+            })
+            .collect();
+        let from = (r.next() % 60) as usize;
+        let of = |v: &[f64]| {
+            let mut s = RealSum::NEW;
+            v.iter().for_each(|x| s.add(*x));
+            s
+        };
+        let mut whole = of(&values);
+        whole.take_off(&of(&values[..from]));
+        assert_eq!(
+            whole.value(),
+            of(&values[from..]).value(),
+            "case {case}, from {from}: {values:?}"
+        );
+    }
+}

@@ -386,7 +386,7 @@ fn value_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             None => Value::DateTime(ticks),
         });
     }
-    if let Some(ticks) = convert::time_from_text(t) {
+    if let Some(ticks) = convert::time_from_text(t, &c) {
         return Ok(Value::Time(ticks));
     }
     if t.contains(':')
