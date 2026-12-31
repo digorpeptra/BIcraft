@@ -1575,8 +1575,8 @@ fn the_packaged_visuals_run_under_node() {
             "role": "listbox",
             "label": "Month: Feb, Profit: -4, Running total: 6, Change: -40.0%",
             "tip": ["show", 4], "selected": ["Feb"], "menu": "Feb",
-            "contrast": "#FFFF00", "cards": ["waterfall", "colors", "labels", "target", "valueAxis", "legend", "categoryAxis", "plotArea", "outline", "style"],
-            "fr_cards": ["Cascade", "Couleurs", "Étiquettes", "Cible", "Axe Y", "Légende", "Axe X", "Zone de traçage", "Contour", "Style"]
+            "contrast": "#FFFF00", "cards": ["waterfall", "idBars", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idIcons", "idTitleZone", "idLegendZone", "idChartZone", "idAxesZone", "idNoticeZone", "colors", "labels", "target", "valueAxis", "legend", "categoryAxis", "plotArea", "outline", "style"],
+            "fr_cards": ["Cascade", "Barres", "Remplissage", "Contour et ombre", "Titre", "Toutes les valeurs", "Tous les noms", "Fond et lignes", "Ce qui ressort", "Icônes", "Zone du titre", "Zone de la légende", "Zone du graphique", "Zone des axes", "Zone de l'avis", "Couleurs", "Étiquettes", "Cible", "Axe Y", "Légende", "Axe X", "Zone de traçage", "Contour", "Style"]
         },
         "gauge": {
             "landing": "BIcraft Gauge / KPI+|Add fields to Value to draw this visual.",
@@ -1584,8 +1584,8 @@ fn the_packaged_visuals_run_under_node() {
             "role": "listbox",
             "label": "Day: 2024-01-01, Sales: 50",
             "tip": ["show", 2], "selected": ["2024-01-01"], "menu": "2024-01-01",
-            "contrast": "#FFFF00", "cards": ["gauge", "range", "colors", "scaleLabels", "targetLabel", "labels", "style"],
-            "fr_cards": ["Jauge", "Échelle", "Couleurs", "Étiquettes de l'échelle", "Étiquette de la cible", "Étiquettes de données", "Style"]
+            "contrast": "#FFFF00", "cards": ["gauge", "idBars", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idIcons", "idTitleZone", "idChartZone", "idNoticeZone", "range", "colors", "scaleLabels", "targetLabel", "labels", "style"],
+            "fr_cards": ["Jauge", "Barres", "Remplissage", "Contour et ombre", "Titre", "Toutes les valeurs", "Tous les noms", "Fond et lignes", "Icônes", "Zone du titre", "Zone du graphique", "Zone de l'avis", "Échelle", "Couleurs", "Étiquettes de l'échelle", "Étiquette de la cible", "Étiquettes de données", "Style"]
         },
         // the Tooltips well (G151): its field after the point's own lines
         "waterfall_tooltips": {"label": "Month: Feb, Profit: -4, Running total: 6, Change: -40.0%, Units: 42"},
@@ -2104,7 +2104,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "2.0.0.0"), ("gauge", "2.0.0.0")] {
+    for (kind, version) in [("waterfall", "2.4.0.0"), ("gauge", "2.4.0.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));

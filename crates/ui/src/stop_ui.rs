@@ -1,6 +1,6 @@
 //! The status bar's Stop: it ends the refresh, the save, the pictures or the export that runs, and says
 //! so until the engine has let go of it. What was stopped changed nothing: the file, the rows and the
-//! undo steps are those of before (docs/desktop.md, "Stopping a long command").
+//! undo steps are those of before (docs/dev/desktop.md, "Stopping a long command").
 //!
 //! Role: render command (ui)
 

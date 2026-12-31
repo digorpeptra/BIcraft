@@ -2,7 +2,7 @@
 //! does, so a native front end (`apps/bicraft-desktop`) behaves like the live viewer. The
 //! regions and their actions are the ones `crates/view/src/page.html` registers (`ixHit`,
 //! `ixMark`, `ixRect`, `slActs`): the same `view.interact` actions
-//! (`docs/view-snapshot.md`, "Interactions"), the same tooltip rows. Rules stay in the engine:
+//! (`docs/dev/view-snapshot.md`, "Interactions"), the same tooltip rows. Rules stay in the engine:
 //! a hit only says what was clicked.
 
 use std::cell::RefCell;
@@ -45,6 +45,21 @@ pub enum HitShape {
     Polygon {
         rings: Vec<Vec<(f32, f32)>>,
     },
+    /// A line of any number of points: what is within `half` of it. One region for the whole line, so what its
+    /// click selects is kept once, not once a segment.
+    Band {
+        points: Vec<(f32, f32)>,
+        half: f32,
+    },
+}
+
+/// How far `p` is from the line through `points`.
+fn to_line(p: (f32, f32), points: &[(f32, f32)]) -> f32 {
+    let alone = points.first().map_or(f32::MAX, |a| to_segment(p, *a, *a));
+    points.windows(2).fold(alone, |best, w| match w {
+        [a, b] => best.min(to_segment(p, *a, *b)),
+        _ => best,
+    })
 }
 
 /// Whether `(px, py)` is inside `rings` (even-odd rule).
@@ -86,8 +101,14 @@ impl HitShape {
                     .collect(),
             };
         }
+        if let HitShape::Band { points, half } = self {
+            return HitShape::Band {
+                points: points.iter().map(|(x, y)| (x + dx, y + dy)).collect(),
+                half: *half,
+            };
+        }
         match *self {
-            HitShape::Polygon { .. } => self.clone(),
+            HitShape::Polygon { .. } | HitShape::Band { .. } => self.clone(),
             HitShape::Rect { x, y, w, h } => HitShape::Rect {
                 x: x + dx,
                 y: y + dy,
@@ -120,6 +141,10 @@ impl HitShape {
     /// The shape as in a mirror: what was at `x` is at `axis - x`.
     fn mirrored(&self, axis: f32) -> HitShape {
         match *self {
+            HitShape::Band { ref points, half } => HitShape::Band {
+                points: points.iter().map(|(x, y)| (axis - x, *y)).collect(),
+                half,
+            },
             HitShape::Polygon { ref rings } => HitShape::Polygon {
                 rings: rings
                     .iter()
@@ -156,6 +181,7 @@ impl HitShape {
     pub fn contains(&self, px: f32, py: f32) -> bool {
         match *self {
             HitShape::Polygon { ref rings } => in_rings(rings, px, py),
+            HitShape::Band { ref points, half } => to_line((px, py), points) <= half,
             HitShape::Rect { x, y, w, h } => px >= x && px <= x + w && py >= y && py <= y + h,
             HitShape::Circle { cx, cy, r } => (px - cx).powi(2) + (py - cy).powi(2) <= r * r,
             HitShape::Sector {
@@ -187,6 +213,7 @@ impl HitShape {
             return 0.0;
         }
         match *self {
+            HitShape::Band { ref points, half } => to_line((px, py), points) - half,
             HitShape::Polygon { ref rings } => {
                 let mut best = f32::MAX;
                 for r in rings {
@@ -238,21 +265,23 @@ impl HitShape {
 
     /// The bounding box `(x, y, w, h)`.
     pub fn bounds(&self) -> (f32, f32, f32, f32) {
-        match *self {
-            HitShape::Polygon { ref rings } => {
-                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                for &(x, y) in rings.iter().flatten() {
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x);
-                    y1 = y1.max(y);
-                }
-                if x1 < x0 {
-                    (0.0, 0.0, 0.0, 0.0)
-                } else {
-                    (x0, y0, x1 - x0, y1 - y0)
-                }
+        let around = |points: &mut dyn Iterator<Item = &(f32, f32)>, half: f32| {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(x, y) in points {
+                x0 = x0.min(x - half);
+                y0 = y0.min(y - half);
+                x1 = x1.max(x + half);
+                y1 = y1.max(y + half);
             }
+            if x1 < x0 {
+                (0.0, 0.0, 0.0, 0.0)
+            } else {
+                (x0, y0, x1 - x0, y1 - y0)
+            }
+        };
+        match *self {
+            HitShape::Polygon { ref rings } => around(&mut rings.iter().flatten(), 0.0),
+            HitShape::Band { ref points, half } => around(&mut points.iter(), half),
             HitShape::Rect { x, y, w, h } => (x, y, w, h),
             HitShape::Circle { cx, cy, r } => (cx - r, cy - r, 2.0 * r, 2.0 * r),
             HitShape::Sector { cx, cy, r1, .. } => (cx - r1, cy - r1, 2.0 * r1, 2.0 * r1),
@@ -273,7 +302,8 @@ pub enum HitAction {
     /// `slRelativePopup`, `slTextPopup`).
     Popup(Value),
     /// No click action of its own; a right click opens a menu about it: `{"kind": "matrix_row",
-    /// "page", "visual", "path": [values], "open": bool|null}` (a matrix row header).
+    /// "page", "visual", "path": [values], "open": bool|null}` (a matrix row header); `"kind":
+    /// "event", "link": string}`: a mark of events over a line chart and the web address it opens.
     Menu(Value),
 }
 
@@ -433,7 +463,7 @@ impl Hit {
         }
     }
 
-    /// The hit as the live viewer's page reads it (`drawing.hits`, docs/view-snapshot.md
+    /// The hit as the live viewer's page reads it (`drawing.hits`, docs/dev/view-snapshot.md
     /// "BIcraft visuals"): its shape (`rect`, `circle` or `poly`; a sector as its bounds), the
     /// `view.interact` action of a click and whether Ctrl adds, the tooltip rows, and a slicer
     /// item's `check` (G175). A `scroll_view` region (#35) comes as its shape and its `scroll`
@@ -445,6 +475,9 @@ impl Hit {
             HitAction::Send { action, ctrl } => (action.clone(), *ctrl),
             HitAction::None if !self.tip.is_empty() => (Value::Null, false),
             HitAction::Popup(_) => (Value::Null, false),
+            HitAction::Menu(m) if m.get("kind").and_then(Value::as_str) == Some("event") => {
+                (Value::Null, false)
+            }
             HitAction::Menu(m) if m.get("kind").and_then(Value::as_str) == Some("scroll_view") => {
                 return Some(json!({"shape": self.shape_json(), "scroll": m}));
             }
@@ -474,8 +507,8 @@ impl Hit {
         Some(out)
     }
 
-    /// The shape as the page reads it: `rect`, `circle` or `poly` (with its other `rings`); a
-    /// sector as its bounds.
+    /// The shape as the page reads it: `rect`, `circle`, `poly` (with its other `rings`) or
+    /// `line` (what is within `half` of it); a sector as its bounds.
     fn shape_json(&self) -> Value {
         match &self.shape {
             HitShape::Rect { x, y, w, h } => json!({"rect": [x, y, w, h]}),
@@ -490,6 +523,9 @@ impl Hit {
                     o.insert("rings".into(), rings.iter().skip(1).map(ring).collect());
                 }
                 out
+            }
+            HitShape::Band { points, half } => {
+                json!({"line": points.iter().map(|(x, y)| json!([x, y])).collect::<Vec<_>>(), "half": half})
             }
             s @ HitShape::Sector { .. } => {
                 let (x, y, w, h) = s.bounds();
@@ -821,6 +857,12 @@ impl ScrollView {
 /// column shown, beside its first row under the visual's name).
 pub fn across_key(visual: &str) -> String {
     format!("{visual}\u{1f}across")
+}
+
+/// The keys of a map's view in `RenderOptions::scroll`: its centre across and down
+/// ([`crate::chart_pack::map::UNIT`]) and the world's side in pixels, whole numbers.
+pub fn map_keys(visual: &str) -> [String; 3] {
+    ["x", "y", "side"].map(|part| format!("{visual}\u{1f}map-{part}"))
 }
 
 /// The key of a chart legend's scroll position in `RenderOptions::scroll` (the first entry shown),

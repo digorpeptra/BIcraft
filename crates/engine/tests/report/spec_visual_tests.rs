@@ -6,6 +6,7 @@
 //! the PATH (a development check; it prints a note and passes when Node is missing).
 //! `BICRAFT_BLESS=1` rewrites the golden file from the Rust layout.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use bicraft_engine::Session;
@@ -1584,6 +1585,20 @@ fn the_packaged_visual_draws_what_its_format_pane_says() {
         got[4]["cards"],
         json!([
             "spec",
+            "idBars",
+            "idFills",
+            "idEdges",
+            "idTitle",
+            "idValues",
+            "idNames",
+            "idGround",
+            "idAccent",
+            "idIcons",
+            "idTitleZone",
+            "idLegendZone",
+            "idChartZone",
+            "idAxesZone",
+            "idNoticeZone",
             "valueAxis",
             "legend",
             "labels",
@@ -1817,11 +1832,17 @@ fn the_spec_template_scaffolds_a_project_that_packs() {
             "src/runtime/direction.ts",
             "src/runtime/format.ts",
             "src/runtime/formatting.ts",
+            "src/runtime/frame.ts",
+            "src/runtime/icon_list.ts",
+            "src/runtime/identity.ts",
+            "src/runtime/identity_keys.ts",
             "src/runtime/interactions.ts",
             "src/runtime/keys.ts",
             "src/runtime/landing.ts",
             "src/runtime/legend.ts",
+            "src/runtime/marks.ts",
             "src/runtime/paint.ts",
+            "src/runtime/pictures.ts",
             "src/runtime/readable.ts",
             "src/runtime/room.ts",
             "src/runtime/selection.ts",
@@ -1831,6 +1852,8 @@ fn the_spec_template_scaffolds_a_project_that_packs() {
             "src/runtime/textsettings.ts",
             "src/runtime/tooltips.ts",
             "src/runtime/unchanged.ts",
+            "src/runtime/value_icons.ts",
+            "src/runtime/zones.ts",
             "src/spec.ts",
             "src/visual.ts"
         ]),
@@ -1850,4 +1873,95 @@ fn the_spec_template_scaffolds_a_project_that_packs() {
         )
         .unwrap_err();
     assert!(e.contains("template"), "{e}");
+}
+
+/// G1267: a table whose values were put in another order, made a drawing, lists the same columns in the session
+/// as in the file saved from it.
+#[test]
+fn a_reordered_table_made_a_drawing_reads_back_in_its_order() {
+    let dir = TempDir::new("spec-reordered");
+    let path = dir.join("Shop.pbip");
+    let mut s = session();
+    run(
+        &mut s,
+        "file.save_as",
+        json!({"path": path, "format": "pbip-tmsl"}),
+    );
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let fields = json!([{"role": "Values", "field": "T[K]"}, {"role": "Values", "field": "Sum(T[V])"},
+                        {"role": "Values", "field": "[Total]"}]);
+    let added = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": fields}),
+    );
+    let v = added["visual"].clone();
+    let shown = |s: &Session| {
+        let all = s.snapshot()["report"]["pages"][0]["visuals"].clone();
+        let one = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == v)
+            .unwrap()
+            .clone();
+        (one["fields"].clone(), one["data"]["columns"].clone())
+    };
+    // (seen at each step, as in a window)
+    shown(&s);
+    run(&mut s, "file.save", json!({}));
+    run(
+        &mut s,
+        "visual.move_field",
+        json!({"page": page, "visual": v, "role": "Values", "index": 1, "to_index": 0}),
+    );
+    shown(&s);
+    run(&mut s, "file.save", json!({}));
+    let spec = json!({"marks": [{"type": "bar", "y": "value"}]});
+    run(
+        &mut s,
+        "visual.set_spec",
+        json!({"page": page, "visual": v, "spec": spec}),
+    );
+    run(&mut s, "file.save", json!({}));
+    let mut again = Session::new();
+    run(&mut again, "file.open", json!({"path": path}));
+    assert_eq!(shown(&s), shown(&again));
+}
+
+/// The fields of a visual are listed role by role as soon as it is made, as the file gives them back, whatever
+/// the order they are given in: a new chart, and a table made one of BIcraft's visuals.
+#[test]
+fn fields_given_out_of_their_roles_read_back_in_the_same_order() {
+    let dir = TempDir::new("roles-reordered");
+    let path = dir.join("Shop.pbip");
+    let mut s = session();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let given = |a: &str, b: &str| json!([{"role": a, "field": "Sum(T[V])"}, {"role": b, "field": "T[K]"}, {"role": a, "field": "[Total]"}]);
+    let mut add = |ty: &str, fields: Value| {
+        let p = json!({"page": page, "visual_type": ty, "x": 0, "y": 0, "width": 300, "height": 200, "fields": fields});
+        run(&mut s, "visual.add", p)["visual"].clone()
+    };
+    add("clusteredColumnChart", given("Y", "Category"));
+    let table = add("tableEx", given("Values", "Values"));
+    run(
+        &mut s,
+        "visual.set_bicraft_visual",
+        json!({"page": page, "visual": table, "kind": "dumbbell"}),
+    );
+    // (by name: a page's folders have no order)
+    let bindings = |s: &Session| -> BTreeMap<String, Vec<(String, String)>> {
+        let page = &s.report.as_ref().unwrap().pages[0];
+        let of = |v: &bicraft_report::Visual| {
+            let fields = v.fields.iter();
+            let fields = fields.map(|b| (b.role.clone(), format!("{:?}", b.field)));
+            (v.name.clone(), fields.collect())
+        };
+        page.visuals.iter().map(of).collect()
+    };
+    assert!(bindings(&s).values().all(|f| f.len() == 3), "{:?}", bindings(&s));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut again = Session::new();
+    run(&mut again, "file.open", json!({"path": path}));
+    assert_eq!(bindings(&s), bindings(&again));
 }

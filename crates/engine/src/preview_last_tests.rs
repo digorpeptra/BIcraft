@@ -501,6 +501,108 @@ fn two_windows_on_a_report_keep_what_both_saw() {
     assert!(kept(&snap, &shop.other).is_some());
 }
 
+/// Two windows that end at the same moment: the file is whole each time, with the page and the values of one of them.
+#[test]
+fn two_windows_that_end_together_leave_what_one_saw() {
+    let shop = build(300);
+    for round in 0..12 {
+        let [one, two] = [&shop.main, &shop.second].map(|page| {
+            let mut s = shop.window();
+            run(&mut s, "view.interact", json!({"action": "page", "page": page}));
+            whole(&s);
+            s
+        });
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|t| {
+            for s in [one, two] {
+                let gate = &gate;
+                t.spawn(move || {
+                    gate.wait();
+                    s.keep_last_state();
+                    drop(s);
+                });
+            }
+        });
+        let kept = read(&shop.file()).unwrap_or_else(|| panic!("round {round}: the file is not whole"));
+        let on = match kept["view"]["page"].as_str() {
+            Some(page) => page.to_string(),
+            None => shop.main.clone(),
+        };
+        let values: Vec<String> = listed(&kept).map(|((_, v, _), ..)| v).collect();
+        let theirs = if on == shop.second {
+            &shop.other
+        } else {
+            &shop.total
+        };
+        assert!(values.contains(theirs), "round {round}, {on}: {values:?}");
+        std::fs::remove_file(shop.file()).unwrap();
+    }
+}
+
+/// `BICRAFT_CHECK_LATER=1`: an answer waits for no check of the file, nor for one made before. It is kept only once the
+/// file was checked whole, and never when it is not right.
+#[test]
+fn an_answer_that_waits_for_no_check_is_kept_after_it_alone() {
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            crate::preview::store::part::set_check_later(None);
+            crate::preview::set_ranged_min(crate::preview::RANGED_FROM);
+        }
+    }
+    let _unset = Unset;
+    let shop = build(60_000);
+    let blocks = crate::preview::open_seed_tests::in_small_chunks(&shop.path);
+    std::fs::write(&shop.path, blocks).unwrap();
+    crate::preview::set_ranged_min(0);
+    crate::preview::store::part::set_check_later(Some("1"));
+    let s = shop.window();
+    whole(&s);
+    assert!(unchecked(&s), "answers come before the check");
+    s.keep_last_state();
+    let names = answers_within(&shop, std::time::Duration::from_secs(60));
+    assert!(!unchecked(&s), "kept before the check ended");
+    assert!(names.contains(&shop.total), "{names:?}");
+    drop(s);
+    std::fs::remove_file(shop.file()).unwrap();
+
+    // damaged where no answer reads: its visuals show what they read, and nothing of it is kept
+    let part = bicraft_opc::Package::open(&shop.path)
+        .unwrap()
+        .get("DataModel")
+        .unwrap()
+        .data
+        .clone();
+    let sound = std::fs::read(&shop.path).unwrap();
+    let head = part.len().min(200);
+    let at = sound.windows(head).position(|w| w == &part[..head]).unwrap();
+    let mut shown = 0;
+    for i in 1..16 {
+        let mut file = sound.clone();
+        file[at + part.len() * i / 16] ^= 0x04;
+        std::fs::write(&shop.path, &file).unwrap();
+        let mut s = Session::new();
+        s.set_kept_folder(shop.home());
+        s.set_last_state();
+        if s.execute("file.open", &json!({"path": shop.path})).is_err() || s.model.is_none() {
+            continue;
+        }
+        s.restore_last_state();
+        shown += usize::from(data(&whole(&s), &shop.total)["status"] == "ok");
+        s.keep_last_state();
+        drop(s);
+        assert_eq!(
+            answers_within(&shop, std::time::Duration::ZERO),
+            [""; 0],
+            "damage {i}"
+        );
+        for f in ours(&shop.kept()) {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+    assert!(shown > 0, "no damage was beside what the visuals read");
+}
+
 #[test]
 fn a_report_too_large_loses_its_largest_answer() {
     let dir = TempDir::new("last-large");

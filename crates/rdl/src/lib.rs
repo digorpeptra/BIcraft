@@ -266,7 +266,7 @@ pub fn outline(bytes: &[u8]) -> Result<Outline, Error> {
     })
 }
 
-/// Outlines `bytes` and drops the result: the fuzz entry point (`docs/fuzzing.md`).
+/// Outlines `bytes` and drops the result: the fuzz entry point (`docs/dev/fuzzing.md`).
 pub fn fuzz(bytes: &[u8]) {
     let _ = outline(bytes);
 }

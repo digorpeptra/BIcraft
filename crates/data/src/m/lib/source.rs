@@ -295,6 +295,11 @@ fn first_records(
 }
 
 fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    csv_of(interp, a, None)
+}
+
+/// `Csv.Document` of `text` in the place of its first argument.
+pub(crate) fn csv_of(interp: &mut Interp, a: &[Value], text: Option<String>) -> Res<Value> {
     let mut columns = arg(a, 1).clone();
     let mut delimiter = arg(a, 2).clone();
     let mut extra = opt_number(arg(a, 3))?;
@@ -328,11 +333,14 @@ fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     };
     let max = interp.row_hint.take();
     let records = match (max, arg(a, 0)) {
-        (Some(n), Value::Binary(bin)) if bin.unread().is_some() => {
+        (Some(n), Value::Binary(bin)) if text.is_none() && bin.unread().is_some() => {
             first_records(interp, bin, encoding, &rules, n)?
         }
         (_, v) => {
-            let mut src = source_text(interp, v, encoding)?;
+            let mut src = match text {
+                Some(text) => text,
+                None => source_text(interp, v, encoding)?,
+            };
             if max.is_none()
                 && !interp.by_rows
                 && !quote_anywhere

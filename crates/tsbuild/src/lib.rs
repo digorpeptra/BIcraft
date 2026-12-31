@@ -107,6 +107,53 @@ pub fn bundle(files: &BTreeMap<String, String>, entry: &str) -> Result<Output, S
     bundle_with(files, entry, &Options::default())
 }
 
+/// The visual a [`plugin_module`] registers.
+#[derive(Debug, Clone, Copy)]
+pub struct Plugin<'a> {
+    /// The module that exports its class, and the class.
+    pub entry: &'a str,
+    pub class: &'a str,
+    pub guid: &'a str,
+    pub display_name: &'a str,
+    pub api_version: &'a str,
+}
+
+/// The registration module: imports the visual's class and registers a plugin for it with the
+/// host page's `powerbi.visuals.plugins`, under the visual's guid (the plugin object's fields
+/// are those of `IVisualPlugin` in the MIT powerbi-visuals-api), and exports it as `default`.
+pub fn plugin_module(p: &Plugin<'_>) -> String {
+    let import = p
+        .entry
+        .strip_suffix(".ts")
+        .or_else(|| p.entry.strip_suffix(".js"))
+        .unwrap_or(p.entry);
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    let class = p.class;
+    format!(
+        "import {{ {class} }} from {import};\n\
+         var host = typeof window !== \"undefined\" ? window[\"powerbi\"] : undefined;\n\
+         var plugin = {{\n\
+         \x20   name: {guid},\n\
+         \x20   displayName: {display},\n\
+         \x20   class: {class_q},\n\
+         \x20   apiVersion: {api},\n\
+         \x20   create: function (options) {{ return new {class}(options); }},\n\
+         \x20   custom: true\n\
+         }};\n\
+         if (host) {{\n\
+         \x20   host.visuals = host.visuals || {{}};\n\
+         \x20   host.visuals.plugins = host.visuals.plugins || {{}};\n\
+         \x20   host.visuals.plugins[{guid}] = plugin;\n\
+         }}\n\
+         export default plugin;\n",
+        import = q(&format!("./{import}")),
+        guid = q(p.guid),
+        display = q(p.display_name),
+        class_q = q(class),
+        api = q(p.api_version),
+    )
+}
+
 /// [`bundle`], with `options`.
 pub fn bundle_with(
     files: &BTreeMap<String, String>,

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- AppStream metadata of the BIcraft desktop app (installed as
-     share/metainfo/io.github.digorpeptra.bicraft.metainfo.xml; docs/releasing.md). -->
+     share/metainfo/io.github.digorpeptra.bicraft.metainfo.xml; docs/dev/releasing.md). -->
 <component type="desktop-application">
   <id>io.github.digorpeptra.bicraft</id>
   <metadata_license>CC0-1.0</metadata_license>

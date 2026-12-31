@@ -9,7 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 exclude.workspace = true
 # Every test binary links all the crate uses again, so the files of `tests/` are modules of `it`
-# (docs/ci.md, "Fewer test binaries"). A file no binary holds fails `every_test_file_is_in_a_binary`.
+# (docs/dev/ci.md, "Fewer test binaries"). A file no binary holds fails `every_test_file_is_in_a_binary`.
 autotests = false
 
 [[test]]

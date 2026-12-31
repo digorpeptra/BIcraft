@@ -208,6 +208,25 @@ impl Regions {
         self.iso.get(&fold(&format!("{iso2}-{}", key.trim()))).copied()
     }
 
+    /// The keys as they are matched: the countries' names and codes, the regions' names, their
+    /// abbreviations and their ISO 3166-2 codes.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn keys(
+        &self,
+    ) -> (
+        &HashMap<String, usize>,
+        &HashMap<String, Vec<usize>>,
+        &HashMap<String, Vec<usize>>,
+        &HashMap<String, usize>,
+    ) {
+        (&self.nation_named, &self.named, &self.coded, &self.iso)
+    }
+
+    /// The borders' points.
+    pub(crate) fn all_borders(&self) -> &[Vec<(f64, f64)>] {
+        &self.borders
+    }
+
     /// The points of border `n` (longitude, latitude).
     pub fn border(&self, n: usize) -> Option<&[(f64, f64)]> {
         self.borders.get(n).map(Vec::as_slice)
@@ -307,7 +326,7 @@ impl Regions {
 }
 
 /// Whether (`x`, `y`) is inside `rings` (their holes left out).
-fn crosses(rings: &[Vec<(f64, f64)>], x: f64, y: f64) -> bool {
+pub(crate) fn crosses(rings: &[Vec<(f64, f64)>], x: f64, y: f64) -> bool {
     rings
         .iter()
         .flat_map(|r| r.iter().zip(r.iter().cycle().skip(1)))

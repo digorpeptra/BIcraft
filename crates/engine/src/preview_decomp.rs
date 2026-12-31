@@ -5,7 +5,7 @@
 //! The state is the PBIR `expansionStates` entry of role `ExplainBy` (public visualConfiguration
 //! schema: `levels[].queryRefs / isPinned / AIInformation.method`, `root.children[].
 //! identityValues / isToggled`), with the shapes Desktop 2.159 saved after the same actions in
-//! its UI (docs/render.md, "Decomposition tree"):
+//! its UI (docs/dev/render.md, "Decomposition tree"):
 //! - the pinned levels are shown, in order;
 //! - the selected path is the chain of toggled members under `root`, one per level;
 //! - an AI level (`MaxSplit`: "High value", `MinSplit`: "Low value") is re-chosen whenever it is
@@ -485,7 +485,7 @@ fn path_item(v: &Visual, field: usize, value: &Value, model: &bicraft_model::Sem
 
 /// The value of the root: the measure `m` alone. A filter on a measure is on the groups of all the columns
 /// `explain`, as in a table of them, and the root is the total of the groups it keeps, whatever levels are shown
-/// (Power BI Desktop 2.161.851.0, 2026-12-29, docs/render.md "Decomposition tree").
+/// (Power BI Desktop 2.161.851.0, 2026-12-29, docs/dev/render.md "Decomposition tree").
 fn root_of(
     ctx: &mut Ctx<'_>,
     v: &Visual,

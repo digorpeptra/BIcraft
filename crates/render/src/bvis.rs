@@ -28,6 +28,7 @@ use crate::spec::{
     Domain, Prim, TextOpts, date_text, dressed, est, fmt_auto, fmt_fixed, local_num, parse_iso, r2, text,
     text_opts, tick_decimals, unit_text,
 };
+use crate::zones::{self, Described, Drawing, Zones};
 
 #[path = "bvis_box.rs"]
 pub mod box_plot;
@@ -80,6 +81,10 @@ pub struct Column {
     pub hl: Option<Vec<Cell>>,
     /// Each row's own format string, when its measure's is dynamic (else empty).
     pub own: Vec<Option<String>>,
+    /// The tags of its values that have an icon (`crate::value_icons`).
+    pub(crate) tags: Option<std::sync::Arc<crate::value_icons::Tags>>,
+    /// Whether its rows do not add up to its total: a visual that adds them says so.
+    pub not_adding: bool,
 }
 
 impl Column {
@@ -123,6 +128,9 @@ impl Column {
                     parse_iso(s).and_then(|ms| crate::fmt::date_label(ms, &self.format, &self.lang))
                 {
                     return l;
+                }
+                if let Some(t) = &self.tags {
+                    return t.on(s, s.clone());
                 }
             }
             Some(Cell::Num(_)) => return local_num(&self.text(i), &self.lang),
@@ -207,6 +215,7 @@ impl Data {
                 l.iter()
                     .take(MAX_COLUMNS)
                     .map(|c| Column {
+                        tags: None,
                         role: c.get("role").and_then(Value::as_str).unwrap_or("").to_string(),
                         name: c
                             .get("name")
@@ -236,6 +245,7 @@ impl Data {
                                     .collect()
                             })
                             .unwrap_or_default(),
+                        not_adding: c.get("notAdding") == Some(&Value::Bool(true)),
                     })
                     .collect()
             })
@@ -341,6 +351,7 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> Data {
         .map(|(k, c)| {
             let date = c.is_date();
             Column {
+                tags: None,
                 role: c.role.clone(),
                 name: c.name.chars().take(MAX_CELL).collect(),
                 format: format_of(&c.fmt),
@@ -375,6 +386,7 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> Data {
                 } else {
                     Vec::new()
                 },
+                not_adding: c.not_adding,
             }
         })
         .collect();
@@ -460,15 +472,17 @@ impl Opts<'_> {
     /// the look's.
     pub fn lines(&self, k: &Look) -> Lines {
         let style = self.get("axis", "gridStyle").and_then(Value::as_str);
+        let (show, width, own) = crate::identity::grid_of(k);
         Lines {
-            grid: self.color("colors", "grid", k.grid),
-            grid_width: self.num("axis", "gridWidth", 1.0, 0.5, 10.0),
+            hide: !show && !self.flag("axis", "gridlines", false),
+            grid: self.color("colors", "grid", &k.grid),
+            grid_width: self.num("axis", "gridWidth", width, 0.5, 10.0),
             grid_style: crate::chart_pack::GRID_STYLES
                 .iter()
                 .copied()
                 .find(|s| Some(*s) == style)
-                .unwrap_or("solid"),
-            axis: self.color("axis", "color", k.axis),
+                .unwrap_or(own),
+            axis: self.color("axis", "color", &k.axis),
             plot: self.color("plotArea", "color", ""),
             plot_opacity: r2(1.0 - self.num("plotArea", "transparency", 0.0, 0.0, 100.0) / 100.0),
         }
@@ -479,8 +493,9 @@ impl Opts<'_> {
         if self.flag("outline", "show", false)
             && let Prim::Rect { deco, .. } | Prim::Circle { deco, .. } = &mut p
         {
-            deco.stroke = self.color("outline", "color", k.label);
+            deco.stroke = self.color("outline", "color", &k.label);
             deco.sw = r2(self.num("outline", "width", 1.0, 0.5, 10.0));
+            deco.own = true;
         }
         p
     }
@@ -501,10 +516,10 @@ impl Opts<'_> {
         let mut all = of(axis);
         all.remove("show");
         all.extend(own.clone());
-        let t = text_opts(&json!({"t": all}), "t", k.tick, k.text);
+        let t = text_opts(&json!({"t": all}), "t", k.tick, &k.text);
         let s = if t.shown(show) { name } else { String::new() };
         // a size of its own takes the room it needs, the labels' keeps the row
-        let sized = text_opts(&json!({"t": own}), "t", 0.0, k.text).set.size;
+        let sized = text_opts(&json!({"t": own}), "t", 0.0, &k.text).set.size;
         Title {
             h: if s.is_empty() {
                 0.0
@@ -521,6 +536,8 @@ impl Opts<'_> {
 #[derive(Clone, Debug)]
 pub struct Lines {
     pub grid: String,
+    /// The identity draws no gridlines, and the visual does not ask for them.
+    pub hide: bool,
     pub grid_width: f64,
     pub grid_style: &'static str,
     pub axis: String,
@@ -657,7 +674,7 @@ pub(crate) fn axis_title(
             y,
             fit(s, room, t.set.size),
             t.set.size,
-            k.text,
+            &k.text,
             "middle",
             rotate,
         ),
@@ -690,6 +707,7 @@ pub(crate) fn poly(points: &[(f64, f64)], fill: &str, opacity: f64) -> Prim {
         fill: fill.to_string(),
         opacity,
         ink: Ink::Plain,
+        deco: crate::spec::Deco::default(),
     }
 }
 
@@ -804,7 +822,7 @@ pub(crate) fn y_labels(
                 scale(d, bottom, top, *v),
                 tick_text(t, d, *v, lang, sfx),
                 t.set.size,
-                k.text,
+                &k.text,
                 "end",
                 0.0,
             ),
@@ -823,7 +841,7 @@ pub(crate) fn y_grid(
     top: f64,
     bottom: f64,
 ) {
-    for t in &d.ticks {
+    for t in d.ticks.iter().filter(|_| !l.hide) {
         let y = scale(d, bottom, top, *t);
         crate::chart_pack::styled_line(out, (left, y), (right, y), &l.grid, l.grid_width, l.grid_style);
     }
@@ -839,7 +857,7 @@ pub(crate) fn x_grid(
     top: f64,
     bottom: f64,
 ) {
-    for t in &d.ticks {
+    for t in d.ticks.iter().filter(|_| !l.hide) {
         let x = scale(d, left, right, *t);
         crate::chart_pack::styled_line(out, (x, top), (x, bottom), &l.grid, l.grid_width, l.grid_style);
     }
@@ -882,7 +900,7 @@ pub(crate) fn x_axis(
                 bottom + 9.0 + (size - k.tick) / 2.0,
                 s,
                 size,
-                k.text,
+                &k.text,
                 "middle",
                 0.0,
             ),
@@ -929,7 +947,7 @@ pub(crate) fn legend(
         let s = fit(title, 140.0, size);
         let wd = est(&s, size);
         if PAD + wd <= w - PAD {
-            let p = crate::look::text_w(PAD, cy, s, size, k.label, "start", 0.0, 600);
+            let p = crate::look::text_w(PAD, cy, s, size, &k.label, "start", 0.0, 600);
             out.push(dressed(p, t));
             x0 += wd + 14.0;
         }
@@ -946,7 +964,7 @@ pub(crate) fn legend(
         size,
         key: Key::Disc.reach(k),
     };
-    let row = crate::legends::row(&names, &|s| crate::look::clip_to(s, 30), at, first, k.text);
+    let row = crate::legends::row(&names, &|s| crate::look::clip_to(s, 30), at, first, &k.text);
     for (j, x, name) in row.entries {
         let c = items.get(j).map_or("", |(_, c)| c.as_str());
         let ink = if hollow == Some(j) {
@@ -955,10 +973,13 @@ pub(crate) fn legend(
             Ink::Plain
         };
         Key::Disc.push(out, k, x, cy, c, ink);
-        out.push(dressed(text(x + at.key, cy, name, size, k.text, "start", 0.0), t));
+        out.push(dressed(
+            text(x + at.key, cy, name, size, &k.text, "start", 0.0),
+            t,
+        ));
     }
     if let Some((x, s)) = row.mark {
-        out.push(dressed(text(x, cy, s, size, k.text, "start", 0.0), t));
+        out.push(dressed(text(x, cy, s, size, &k.text, "start", 0.0), t));
     }
     crate::legends::settle(out, from, row.end, w - PAD, k);
     row.view
@@ -1010,6 +1031,38 @@ pub struct Units {
     pub scroll: Option<crate::chart_pack::table::Scroll>,
     /// What the layout leaves out past its limits.
     pub cuts: crate::cuts::Cuts,
+    /// The plot area (x, y, w, h).
+    pub(crate) chart: Option<[f64; 4]>,
+    /// Its legend, for a layout run for it (`crate::zones`).
+    pub(crate) key: Option<Described>,
+    /// Where its zones stand, when one is set.
+    pub zones: Option<Zones>,
+}
+
+impl Drawing for (Vec<Prim>, Units) {
+    fn prims(&mut self) -> &mut Vec<Prim> {
+        &mut self.0
+    }
+
+    fn plot(&self) -> Option<[f64; 4]> {
+        self.1.chart
+    }
+
+    fn take_key(&mut self) -> Option<Described> {
+        self.1.key.take()
+    }
+
+    fn move_rest(&mut self, dx: f64, dy: f64) {
+        if let Some(s) = &mut self.1.scroll {
+            s.shift_x(dx);
+            s.shift_y(dy);
+        }
+    }
+
+    fn put(&mut self, legend: Option<crate::legends::LegendView>, zones: Zones) {
+        self.1.legend = legend;
+        self.1.zones = Some(zones);
+    }
 }
 
 impl Units {
@@ -1038,27 +1091,100 @@ pub fn layout_units(
     if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
         return Ok((Vec::new(), Units::default()));
     }
-    let (mut out, mut u) = laid_out(kind, data, o, w, h)?;
-    // what it leaves out is said on a line under it: laid out again a line lower
-    let room = u.cuts.room(h);
-    let mut said = room < h;
-    if said {
-        let lower = laid_out(kind, data, o, w, room)?;
-        said = !lower.0.is_empty() || out.is_empty();
-        if said {
-            (out, u) = lower;
+    let k = o.look();
+    let icons = icons_of(data, &k);
+    let notice = zones::Notice::of(&k, w, h);
+    // what an icon of a pictogram stands for is said under it
+    let each = icons.as_ref().map_or(0.0, |t| t.repeat()).max(0.0);
+    let run = |data: &Data, room: f64| -> Result<(Vec<Prim>, Units), String> {
+        let mut out = zoned(kind, data, o, &k, (w, h), room)?;
+        if let (true, Some(c)) = (each > 0.0, data.col("value", 0)) {
+            out.1.cuts.unit(each, &c.name, lang_in(data));
+        }
+        Ok(out)
+    };
+    let laid = |data: &Data| -> Result<(Vec<Prim>, Units, bool), String> {
+        let (out, u) = run(data, h)?;
+        // what it leaves out is said on a line under it: laid out again a line lower
+        let room = u.cuts.room(h, notice.as_ref());
+        if room < h {
+            let lower = run(data, room)?;
+            if !lower.0.is_empty() || out.is_empty() {
+                return Ok((lower.0, lower.1, true));
+            }
+        }
+        Ok((out, u, false))
+    };
+    let (mut out, mut u, said) = match &icons {
+        Some(t) => {
+            let tags = std::sync::Arc::new(t.tags());
+            let mut own = data.clone();
+            own.cols.iter_mut().for_each(|c| c.tags = Some(tags.clone()));
+            let (with, plain) = (laid(&own)?, laid(data)?);
+            // a name goes before its icon does
+            if t.keeps_names(&with.0, &plain.0) {
+                with
+            } else {
+                plain
+            }
+        }
+        None => laid(data)?,
+    };
+    let mut drawn_rows = Vec::new();
+    if k.id.is_some() || icons.is_some() {
+        let mut rows = crate::identity::rows_drawn(u.hits.iter().copied(), |i| {
+            let r = u.units.get(i).and_then(|x| x.rows.first()).copied();
+            let name = |c: &Column| match r.and_then(|r| c.cells.get(r)) {
+                Some(Cell::Text(t)) => t.clone(),
+                _ => String::new(),
+            };
+            let rule = r.and_then(|r| data.row_color(crate::identity::ACCENT_RULE, r));
+            (data.cols.iter().map(name).collect(), rule.map(str::to_string))
+        });
+        for x in &mut rows {
+            // a box's median, the end of a pair: the marks' size does not say them
+            let s = u.units.get(x.row).map_or(&[][..], |u| u.stats.as_slice());
+            let first = x.prims.first().and_then(|i| out.get(*i));
+            if s.len() == 8 {
+                x.value = s.get(3).copied();
+            } else if matches!(first, Some(Prim::Circle { .. })) {
+                x.value = Some(s.get(1).copied().unwrap_or(f64::NAN));
+            }
+        }
+        if icons.is_some() {
+            drawn_rows.clone_from(&rows);
+        }
+        crate::identity::stand_out(&mut out, &k, rows);
+    }
+    crate::readable::settle(&mut out, &k, w, h);
+    if let Some(t) = &icons {
+        if each > 0.0 {
+            let first = |i: usize| u.units.get(i).and_then(|x| x.rows.first()).copied();
+            let figure = |i: usize| data.col("value", 0)?.num(first(i)?);
+            if !crate::value_icons::repeat(&mut out, &k, t, &drawn_rows, 0.45, &figure) {
+                u.cuts.no_unit();
+            }
+        }
+        let scene = crate::value_icons::Scene {
+            w,
+            h,
+            rows: &drawn_rows,
+            kept: &mut Vec::new(),
+        };
+        crate::value_icons::put(&mut out, &k, t, scene);
+        if let Some(l) = &mut u.legend {
+            l.untag();
         }
     }
-    let k = o.look();
-    crate::readable::settle(&mut out, &k, h);
     if said {
-        u.cuts.say(&mut out, &k, lang_in(data), w, h);
+        u.cuts.say(&mut out, &k, lang_in(data), (w, h), notice.as_ref());
     }
     let items = data.cols.iter().map(|c| c.cells.len()).max().unwrap_or(0);
     let unplaced = u.cuts.unplaced(!u.hits.is_empty(), items, w, h);
     if u.cuts.empty() || unplaced {
         out.clear();
         u.scroll = None;
+        u.zones = None;
         if unplaced {
             u.units.clear();
             u.legend = None;
@@ -1075,8 +1201,67 @@ pub fn layout_units(
         if let Some(s) = &mut u.scroll {
             s.mirror(w);
         }
+        if let Some(z) = &mut u.zones {
+            z.mirror(w);
+        }
     }
     Ok((out, u))
+}
+
+/// The icons of the values of `data`, when look `k` has some.
+fn icons_of(data: &Data, k: &Look) -> Option<crate::value_icons::Table> {
+    use crate::value_icons::{Given, Table};
+    k.icons.as_ref()?;
+    let num = |roles: [&str; 2], i: usize| roles.iter().find_map(|r| data.col(r, 0)).and_then(|c| c.num(i));
+    let n = data
+        .cols
+        .iter()
+        .map(|c| c.cells.len())
+        .max()
+        .unwrap_or(0)
+        .min(MAX_ROWS);
+    Table::of(
+        k,
+        (0..n).map(|i| Given {
+            names: data
+                .cols
+                .iter()
+                .filter_map(|c| match c.cells.get(i) {
+                    Some(Cell::Text(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            // (a change is read against where it started)
+            figure: num(["value", "end"], i),
+            target: num(["target", "start"], i),
+        }),
+    )
+}
+
+/// [`laid_out`] of a `w`×`h` visual whose notice leaves `room` of its height, each part in its zone when
+/// one is set (`crate::zones`).
+fn zoned(
+    kind: &str,
+    data: &Data,
+    o: Opts<'_>,
+    k: &Look,
+    (w, h): (f64, f64),
+    room: f64,
+) -> Result<(Vec<Prim>, Units), String> {
+    if !zones::inside(k) {
+        return laid_out(kind, data, o, w, room);
+    }
+    let mut own = o.0.clone();
+    let first = crate::chart_pack::table::whole(o.0.get("$legendFirst"), 1_000_000, 0);
+    let mut fault = None;
+    let drawn = zones::arrange(k, data.turned(o), first, (w, h), room, &mut |pass, w, h| {
+        pass.put(&mut own["$theme"]);
+        laid_out(kind, data, Opts(&own), w, h).unwrap_or_else(|e| {
+            fault = Some(e);
+            Default::default()
+        })
+    });
+    fault.map_or(Ok(drawn), Err)
 }
 
 fn laid_out(kind: &str, data: &Data, o: Opts<'_>, w: f64, h: f64) -> Result<(Vec<Prim>, Units), String> {
@@ -1175,6 +1360,7 @@ pub(crate) fn body(
     let ids = own_hits::id_cols(ds, &[id_role]);
     own_hits::draw(cv, &prims, &targets, v, ds, &ids, ctx);
     crate::legends::regions(cv, units.legend.as_ref(), ctx);
+    cv.zones = units.zones;
     crate::chart_pack::table::scroll_regions(cv, ctx, units.scroll.as_slice(), 0);
     Ok(units.cuts.note())
 }

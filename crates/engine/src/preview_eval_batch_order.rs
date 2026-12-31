@@ -1,5 +1,5 @@
 //! The order in which the evaluator reads the rows of a table that a plan by blocks holds in another
-//! (`docs/batch-evaluation.md`): asked only where several rows are errors, to tell the first one's.
+//! (`docs/dev/batch-evaluation.md`): asked only where several rows are errors, to tell the first one's.
 //!
 //! Role: sort dax-expression row
 

@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): one object per visual that
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): one object per visual that
 // wires its drawn data points to the host. Hover shows the point's tooltip; a click selects its
 // category value (Ctrl or ⌘ adds or removes it) and the host cross-filters the page's other
 // visuals; a click on the background clears; the context menu is the host's; Tab reaches each

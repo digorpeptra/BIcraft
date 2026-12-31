@@ -298,7 +298,7 @@ pub fn run(path: &Path, lang: &str, journal: Option<RecoveryConfig>, link: &Link
 }
 
 /// Runs a model never saved, recovered from journal `id` of `journal`'s folder into a new,
-/// empty session (`recovery.apply {id}`; docs/recovery.md): no file until Save As.
+/// empty session (`recovery.apply {id}`; docs/dev/recovery.md): no file until Save As.
 pub fn run_recovered(id: &str, lang: &str, journal: Option<RecoveryConfig>, link: &Link) {
     serve(
         PathBuf::new(),
@@ -388,7 +388,7 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
     if let Some(dir) = path.parent().filter(|d| d.is_absolute()) {
         session.set_kept_folder(dir.join("kept"));
     }
-    // unsaved edits are journaled in the per-user recovery folder (docs/recovery.md)
+    // unsaved edits are journaled in the per-user recovery folder (docs/dev/recovery.md)
     session.set_recovery(journal);
     // the window's Cancel stops a running DAX query before the queue reaches `dax.cancel`
     session.set_cancel(Some(Arc::clone(&link.cancel)));
@@ -405,6 +405,7 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
         told.store(true, Ordering::SeqCst);
         say(match now {
             Writing::Loading(table) => Update::Loading(table.to_string()),
+            Writing::Read(table, rows) => Update::Reading(table.to_string(), rows),
             Writing::Table(table, rows) => Update::Writing(Some((table.to_string(), rows))),
             Writing::File => Update::Writing(None),
             Writing::Drawing(done, of) => Update::Drawing(done, of),

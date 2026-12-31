@@ -127,7 +127,7 @@ that do not read are fatal.
 | Kind | How |
 |---|---|
 | Account key | `source.credentials {kind: "azurestorage", account, key}`: each request signed with Shared Key: the verb, eleven empty standard header lines (`Content-Length` empty for a GET), the `x-ms-` headers in lower case and sorted, then `/<account><encoded path>` and the query parameters in lower case, sorted, one per line; HMAC-SHA256 under the decoded key, in base64, sent as `Authorization: SharedKey <account>:<signature>`. In path style the account appears twice in the resource, as Learn says for the emulator. |
-| Organizational account | `source.sign_in {kind: "azurestorage", account}` (scope `https://storage.azure.com/.default`, renewed; [sign-in.md](../sign-in.md)), or a token entered with `source.credentials {kind: "azurestorage", account, authentication: "token", token}` (used as given, not renewed): `Authorization: Bearer` |
+| Organizational account | `source.sign_in {kind: "azurestorage", account}` (scope `https://storage.azure.com/.default`, renewed; [sign-in.md](../dev/sign-in.md)), or a token entered with `source.credentials {kind: "azurestorage", account, authentication: "token", token}` (used as given, not renewed): `Authorization: Bearer` |
 | Shared access signature | `source.credentials {…, authentication: "sas", token}`: the token as the portal gives it (`sv=…&sig=…`, a leading `?` dropped; `name=value` pairs, one a non-empty `sig`, at most 64, visible ASCII, no `#`, not a URL), appended as given to each request's query string after the request's own parameters, with no `Authorization` header. It is sent only over HTTPS, or to a loopback address (the emulator, the tests' fake): a plain-HTTP address elsewhere is refused before any request. A parameter the request sets itself (`comp`, `marker`…) is refused. Error messages mask the token's values. |
 | Anonymous | `source.credentials {…, authentication: "anonymous"}`: no authorization (public containers) |
 
@@ -214,7 +214,7 @@ and plain HTTP to a remote host refused before any request. Get data's two entri
 (`crates/ui/src/tests/get_data_storage_ui_tests.rs`): a container's CSV files combined, previewed
 and loaded with the account key, the containers with a token, a Data Lake folder anonymously and
 with a shared access signature. The readers are fuzzed (`azstorage_answers`,
-[fuzzing.md](../fuzzing.md)).
+[fuzzing.md](../dev/fuzzing.md)).
 
 Table Storage and HDInsight (2026-12-15), against the fake only: the Table service's string to
 sign (Learn's layout, the fake's own canonicalization), tables and entities over several pages

@@ -1261,6 +1261,7 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
             field,
         });
     }
+    crate::visual_fields::role_by_role(&mut fields);
     role_verdict(
         crate::roles::check_bindings(model, typed, &fields),
         force,
@@ -1491,14 +1492,44 @@ pub(crate) fn visual_bind(s: &mut Session, p: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+/// Whether [`store_queries`] has nothing to store of `v`.
+fn has_its_query(v: &Visual) -> bool {
+    use bicraft_report::query;
+    let raw = v.visual_extra.get("query");
+    raw.is_none() || query::yields(raw, &v.fields) || !query::duplicate_refs(raw).is_empty()
+}
+
+/// Whether [`store_queries`] has nothing to store: what holds after a command that is not one of
+/// [`may_change_fields`].
+pub(crate) fn queries_stored(r: &Report) -> bool {
+    r.pages.iter().flat_map(|p| &p.visuals).all(has_its_query)
+}
+
+/// Whether command `id` may change the fields of a visual: those that do not only set how one visual, its place on a
+/// phone or its page looks, and are the most of a template's, a macro's or an agent's steps. The others leave
+/// nothing for [`store_queries`], which reads every visual of the report.
+pub(crate) fn may_change_fields(id: &str) -> bool {
+    const LOOKS: &[&str] = &[
+        "identity.apply",
+        "page.format",
+        "textbox.set",
+        "translation.set",
+        "visual.format",
+        "visual.mobile",
+        "visual.mobile_format",
+        "visual.set_action",
+        "visual.set_title",
+    ];
+    !LOOKS.contains(&id)
+}
+
 /// Stores the query of each visual whose fields a command changed as it will be written: a field the
 /// visual no longer shows is not in the report any more. One that selects a field twice stays:
 /// `report.repair` finds in it which references of the visual to correct.
 pub(crate) fn store_queries(r: &mut Report) {
     use bicraft_report::query;
     for v in r.pages.iter_mut().flat_map(|p| &mut p.visuals) {
-        let raw = v.visual_extra.get("query");
-        if raw.is_none() || query::derive(raw) == v.fields || !query::duplicate_refs(raw).is_empty() {
+        if has_its_query(v) {
             continue;
         }
         match query::effective(v) {
