@@ -127,6 +127,10 @@ icons! {
     Mobile => "mobile",
     Palette => "palette",
     Play => "play",
+    // BIcraft, View › Macros
+    Record => "record",
+    Stop => "stop",
+    Pause => "pause",
     Redo => "redo",
     Rename => "rename",
     SaveAs => "save-as",
@@ -1225,6 +1229,15 @@ fn draw(p: &Pen, icon: Icon) {
                 p.dot((x, y), 1.8, c);
             }
         }
+        I::Record => {
+            p.circle((12.0, 12.0), 8.5, N, K);
+            p.dot((12.0, 12.0), 5.0, C::Acc(RED, 1.0));
+        }
+        I::Stop => p.rect(5.5, 5.5, 18.5, 18.5, 2.0, C::Acc(RED, 1.0), N),
+        I::Pause => {
+            p.seg((8.5, 5.0), (8.5, 19.0), B);
+            p.seg((15.5, 5.0), (15.5, 19.0), B);
+        }
         I::Play => p.rshape(&[(7.0, 4.0), (19.5, 12.0), (7.0, 20.0)], 1.5, G, N),
         I::Undo | I::Redo => {
             let redo = icon == I::Redo;
@@ -1360,6 +1373,16 @@ fn draw_visual_type(p: &Pen, ty: &str) {
         "pivotTable" => {
             p.table(3.0, 4.0, 21.0, 20.0, 4, 3, B);
             p.rect(3.0, 9.0, 9.0, 20.0, 0.6, tint(B), N);
+        }
+        // a heat grid: a matrix's cells, from pale to strong
+        "heatGrid" => {
+            for (row, y) in [4.0, 9.5, 15.0].into_iter().enumerate() {
+                for (col, x) in [3.0, 9.2, 15.4].into_iter().enumerate() {
+                    let strong = [0.2, 0.45, 0.9, 0.45, 0.9, 0.3, 0.7, 0.2, 0.55];
+                    let a = strong.get(row * 3 + col).copied().unwrap_or(0.5);
+                    p.rect(x, y, x + 5.4, y + 4.7, 0.6, B.a(a), N);
+                }
+            }
         }
         "card" => {
             p.rect(3.0, 5.0, 21.0, 19.5, 2.0, N, K.a(0.6));

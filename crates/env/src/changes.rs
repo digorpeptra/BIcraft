@@ -460,6 +460,12 @@ pub fn recover(root: &Path, allowed: &dyn Fn(&str) -> bool) -> io::Result<Option
     }
 }
 
+/// Whether [`recover`] has a save to finish or to take back in `root`.
+pub fn is_unfinished(root: &Path) -> bool {
+    let staging = root.join(STAGING);
+    [COMMIT, UNDO].iter().any(|list| staging.join(list).exists())
+}
+
 fn recover_held(root: &Path, allowed: &dyn Fn(&str) -> bool) -> io::Result<Option<Recovered>> {
     let staging = root.join(STAGING);
     match staging.symlink_metadata() {

@@ -234,6 +234,7 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     let placed = placed_legend_cases(&all);
     all.extend(placed);
     all.extend(crate::story_tests::line_cases());
+    all.extend(crate::events_tests::cases());
     all.extend(crate::story_tests::pack_cases());
     all
 }
@@ -2385,7 +2386,9 @@ fn the_text_cards_reach_every_visual() {
     let all = cases()
         .into_iter()
         .chain(crate::waterfall_gauge_tests::cases())
-        .chain(crate::table_pack_tests::cases());
+        .chain(crate::table_pack_tests::cases())
+        .chain(crate::map_tests::text_cases())
+        .chain(crate::ring_tests::text_cases());
     for (name, kind, input, w, h) in all.filter(|c| c.0.starts_with("text_")) {
         let mut plain = input.clone();
         plain.as_object_mut().unwrap().remove("text");
@@ -3429,7 +3432,7 @@ fn the_packaged_visuals_run_under_node() {
             "rects": 4, "targets": 4, "role": "listbox", "label": "Label: B, Id: b, Parent: a, Value: 2",
             "tip": ["show", 4], "selected": ["b|a|B"], "dimmed": 3, "menu": "b|a|B",
             "toggle": ["button", "true", "Collapse A"], "persisted": "[\"a\"]", "after_toggle": 1,
-            "contrast": "#FFFF00", "cards": ["nodes", "tree", "links", "labels", "outline", "style"],
+            "contrast": "#FFFF00", "cards": ["nodes", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idTitleZone", "idChartZone", "idNoticeZone", "tree", "links", "labels", "outline", "style"],
             "images": [["data:image/png;base64,iVBORw0KGgo=", "circle(50%)", "true"]], "avatars": 3,
             // a tree larger than the visual: two labelled bars, no button at the start
             "bars": [["vertical", "Move the tree up or down"], ["horizontal", "Move the tree sideways"]],
@@ -3448,7 +3451,7 @@ fn the_packaged_visuals_run_under_node() {
             "rects": 0, "targets": 5, "role": "listbox", "label": "Set: Q, Items: 2",
             "tip": ["show", 2], "selected": ["2|Q", "3|Q"], "dimmed": 4, "menu": "2|Q",
             "region": "Region: P ∩ Q, Items: 1",
-            "contrast": "#FFFF00", "cards": ["sets", "labels", "legend", "outline", "style"]
+            "contrast": "#FFFF00", "cards": ["sets", "idBars", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idTitleZone", "idLegendZone", "idChartZone", "idNoticeZone", "labels", "legend", "outline", "style"]
         },
         "mekko": {
             "landing": "BIcraft Marimekko|Add fields to Category and Value to draw this visual.",
@@ -3456,14 +3459,14 @@ fn the_packaged_visuals_run_under_node() {
             "rects": 5, "targets": 3, "role": "listbox", "label": "Region: N, Kind: y, Amount: 3.0, Share of the category: 75.0%",
             "tooltips": "Region: N, Kind: y, Amount: 3.0, Share of the category: 75.0%, Units: 42",
             "tip": ["show", 4], "selected": ["N|y"], "dimmed": 2, "menu": "N|y",
-            "contrast": "#FFFF00", "cards": ["colors", "labels", "legend", "columns", "valueAxis", "categoryAxis", "plotArea", "outline", "style"]
+            "contrast": "#FFFF00", "cards": ["colors", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idTitleZone", "idLegendZone", "idChartZone", "idAxesZone", "idNoticeZone", "labels", "legend", "columns", "valueAxis", "categoryAxis", "plotArea", "outline", "style"]
         },
         "calendar": {
             "landing": "BIcraft Calendar Heatmap|Add fields to Date and Value to draw this visual.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "rects": 371, "targets": 2, "role": "listbox", "label": "Day: 2024-01-03, Count: 9",
             "tip": ["show", 2], "selected": ["2024-01-03"], "dimmed": 1, "menu": "2024-01-03",
-            "contrast": "#FFFF00", "cards": ["colors", "legend", "range", "labels", "categoryAxis", "style"]
+            "contrast": "#FFFF00", "cards": ["colors", "idFills", "idTitle", "idValues", "idNames", "idGround", "idTitleZone", "idChartZone", "idNoticeZone", "legend", "range", "labels", "categoryAxis", "style"]
         },
         "sankey": {
             "landing": "BIcraft Sankey|Add fields to Source, Destination and Weight to draw this visual.",
@@ -3473,7 +3476,7 @@ fn the_packaged_visuals_run_under_node() {
             "link": ["From: a, To: b, Flow: 1", 34], "link_selected": ["a|b"],
             "swatches": [["a", "sourceFill", "a|b"], ["b", "destinationFill", "a|b"], ["c", "destinationFill", "a|c"]],
             "one_node": ["Node: A, Outgoing: 5", "Node: Nord, Incoming: 5, Outgoing: 3", "Node: Z, Incoming: 3"], "one_selected": 2,
-            "contrast": "#FFFF00", "cards": ["nodes", "colors", "links", "labels", "outline", "style"]
+            "contrast": "#FFFF00", "cards": ["nodes", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idTitleZone", "idChartZone", "idNoticeZone", "colors", "links", "labels", "outline", "style"]
         },
         "scatter": {
             "landing": "BIcraft Scatter+|Add fields to Details, X axis and Y axis to draw this visual.",
@@ -3484,7 +3487,7 @@ fn the_packaged_visuals_run_under_node() {
             // labels on the selected points: none before, the clicked point's after
             "labels": [0, ["q"]], "cells": 3,
             "contrast": "#FFFF00",
-            "cards": ["markers", "density", "marginals", "trend", "quadrants", "labels", "legend", "valueAxis", "categoryAxis", "plotArea", "style"]
+            "cards": ["markers", "idBars", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idTitleZone", "idLegendZone", "idChartZone", "idAxesZone", "idNoticeZone", "density", "marginals", "trend", "quadrants", "labels", "legend", "valueAxis", "categoryAxis", "plotArea", "style"]
         },
         "linearea": {
             "landing": "BIcraft Line / Area+|Add fields to Axis and Value to draw this visual.",
@@ -3493,7 +3496,7 @@ fn the_packaged_visuals_run_under_node() {
             "tooltips": "Day: 2024-01-02, Sales: 7, Units: 42",
             "tip": ["show", 2], "selected": ["2024-01-02"], "dimmed": 2, "menu": "2024-01-02",
             "lines": 1, "contrast": "#FFFF00",
-            "cards": ["lines", "seriesColors", "notes", "area", "band", "threshold", "threshold2", "threshold3", "rule", "rule2", "rule3", "forecast", "labels", "axes", "legend", "valueAxis", "categoryAxis", "plotArea", "style"]
+            "cards": ["lines", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idTitleZone", "idLegendZone", "idChartZone", "idAxesZone", "idNoticeZone", "seriesColors", "notes", "events", "area", "band", "threshold", "threshold2", "threshold3", "rule", "rule2", "rule3", "forecast", "labels", "axes", "legend", "valueAxis", "categoryAxis", "plotArea", "style"]
         }
     });
     let mut errors = Vec::new();
@@ -3536,6 +3539,19 @@ fn the_packaged_visuals_run_under_node() {
         if got[k]["pane_size"] != json!(size) {
             errors.push(format!("{k}: the pane shows {} for {size}", got[k]["pane_size"]));
         }
+    }
+    let event = &got["linearea"]["event"];
+    let open = json!(["open", "https://example.com/fair"]);
+    if !event[0]
+        .as_str()
+        .is_some_and(|l| l.contains("Fair") && l.contains("2024-01-02"))
+        || event[1]
+            .as_array()
+            .map(|l| l.iter().filter(|x| **x == open).count())
+            != Some(2)
+        || event[2] != 0
+    {
+        errors.push(format!("linearea: a mark of events: {event}"));
     }
     assert!(errors.is_empty(), "{}\nall: {got}", errors.join("\n"));
 }
@@ -3703,6 +3719,13 @@ Object.keys(CASES).forEach(function (kind) {
   }
   if (kind === "linearea") {
     r.lines = svg.all("polyline").length;
+    // a mark of events: said by the tooltip and the keyboard, its link opened, nothing selected
+    var gEl = new El("div"); var gh = makeHost("en-US"); gh.cats = c.cats; gh.launchUrl = function (u) { gh.log.push(["open", u]); };
+    var gv = PLUGINS[kind].create({ element: gEl, host: gh });
+    gv.update({ dataViews: [dataView(c.cats, c.vals.concat([col("What", "events", ["Fair\t2024-01-02\t\t\t\thttps://example.com/fair", null, null], "")]))], viewport: { width: 600, height: 300 } });
+    var mark = gEl.all("polygon").filter(function (e) { return e.attrs.tabindex === "0"; })[0];
+    fire(mark, "mousemove"); fire(mark, "click"); fire(mark, "keydown", { key: "Enter" });
+    r.event = [mark.attrs["aria-label"], gh.log, gh.sel.length];
   }
   if (kind === "org") {
     var btn = svg.all("circle").filter(function (e) { return e.attrs.role === "button"; })[0];
@@ -3948,7 +3971,16 @@ fn rendered(s: &mut Session) -> Value {
 /// there, and the renderer shows them after a point's own tooltip lines; the others have none.
 #[test]
 fn the_tooltips_well_adds_its_fields_to_the_tooltips() {
-    let with_well = ["mekko", "scatter", "linearea", "waterfall", "gauge", "card"];
+    let with_well = [
+        "mekko",
+        "scatter",
+        "linearea",
+        "waterfall",
+        "gauge",
+        "card",
+        "map",
+        "ring",
+    ];
     for d in VISUALS {
         let caps = bicraft_engine::chart_pack::capabilities(d);
         let has = caps["dataRoles"]

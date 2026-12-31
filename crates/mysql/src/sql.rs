@@ -157,6 +157,10 @@ impl Dialect for MySql {
             format!("{operand} COLLATE {collation}")
         }
     }
+
+    fn beyond_ascii(&self, operand: &str) -> Option<String> {
+        Some(format!("({operand}) REGEXP '[^ -~]'"))
+    }
 }
 
 /// The `FROM` text of a [`RemoteQuery::union`]: `(SELECT … FROM t1 … UNION ALL SELECT … FROM t2
@@ -431,6 +435,21 @@ mod tests {
         };
         assert!(select(&missing, "t", &cols(), &[]).is_err());
         assert_eq!(path(&["a`", "b"]), "`a```.`b`");
+    }
+
+    /// A text in any case, whatever is beyond ASCII with it, and the rows a condition does not keep.
+    #[test]
+    fn texts_in_any_case_and_contraries() {
+        let p = Pred::Not(Box::new(Pred::AnyCase {
+            column: "c".into(),
+            values: vec!["O'Neil".into()],
+            collation: Some("utf8mb4_bin"),
+        }));
+        assert_eq!(
+            sql_text::predicate(&mut MySql::default(), &p).unwrap(),
+            "CASE WHEN (UPPER(RTRIM(`c` COLLATE utf8mb4_bin)) COLLATE utf8mb4_bin IN (_utf8mb4 X'4F274E45494C') \
+             OR (`c` COLLATE utf8mb4_bin) REGEXP '[^ -~]') THEN 0 ELSE 1 END = 1"
+        );
     }
 
     /// A zero date is null for M: it counts for nothing, is no minimum and passes no condition a null

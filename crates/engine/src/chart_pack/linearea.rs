@@ -27,8 +27,8 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A",
     name: "bicraftLineAreaPlus",
     display_name: "BIcraft Line / Area+",
-    version: "2.0.0.0",
-    description: "Lines or areas on a continuous date axis, stacked or stacked to 100 %, with a band between two measures, shading beyond up to three thresholds, labels on the last or extreme points, colours by series or by up to three rules, a dashed forecast and series named at the line ends (BIcraft, docs/formats/chart-pack.md)",
+    version: "2.2.0.0",
+    description: "Lines or areas on a continuous date axis, stacked or stacked to 100 %, with a band between two measures, shading beyond up to three thresholds, labels on the last or extreme points, colours by series or by up to three rules, a dashed forecast and series named at the line ends and events over the curve (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
             name: "axis",
@@ -59,6 +59,13 @@ pub(crate) const DEF: Def = Def {
             name: "note",
             kind: "Measure",
             display: "Note",
+            required: false,
+        },
+        // what happened, over the curve: a text measure (docs/formats/chart-pack.md "Events")
+        Role {
+            name: "events",
+            kind: "Measure",
+            display: "Events",
             required: false,
         },
         super::TOOLTIPS,
@@ -97,6 +104,16 @@ pub(crate) const DEF: Def = Def {
                 prop("at3", "Third note: date or axis value", PropKind::Text, "note3At"),
                 prop("text3", "Third note: text", PropKind::Text, "note3Text"),
             ],
+        },
+        Object {
+            name: "events",
+            display: "Events",
+            props: &[prop(
+                "titles",
+                "Titles beside the marks",
+                PropKind::Bool,
+                "eventTitles",
+            )],
         },
         Object {
             name: "area",
@@ -292,6 +309,6 @@ fn categorical() -> Value {
             "select": [{"bind": {"to": "axis"}}, {"bind": {"to": "series"}}],
             "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::linearea::MAX_ROWS}}
         },
-        "values": {"select": [{"bind": {"to": "value"}}, {"bind": {"to": "value2"}}, {"bind": {"to": "note"}}, {"bind": {"to": "tooltips"}}]}
+        "values": {"select": [{"bind": {"to": "value"}}, {"bind": {"to": "value2"}}, {"bind": {"to": "note"}}, {"bind": {"to": "events"}}, {"bind": {"to": "tooltips"}}]}
     })
 }

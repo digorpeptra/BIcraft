@@ -435,11 +435,12 @@ pub(crate) const SUBS: &[Sub] = &[
         &[
             "PATH [--port N] [--open] [--data-root DIR] [--lang TAG] [--culture NAME] \
            [--as-of YYYY-MM-DD] [--cache-abf CACHE.abf] [--no-open-button] [--read-only] \
-           [--ui html|egui] [--control] [--control-file FILE] [--font-dir DIR]...",
+           [--ui html|egui] [--control] [--control-file FILE] [--font-dir DIR]... [--play TIME]",
         ],
         "The desktop app's UI in the browser at /app/, read again when the file changes (docs/webui.md). \
          --ui html: the HTML page it replaced, removed in a later version; --control: the UI control channel \
-         relayed to that page, its token in an owner-only file.",
+         relayed to that page, its token in an owner-only file; --play: the pages one after the other in a \
+         loop, TIME each (20s, 2m, 1h).",
         "bicraft-cli view sales.pbip --port 8080",
     ),
     sub(

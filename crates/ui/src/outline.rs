@@ -200,10 +200,13 @@ impl Source {
     }
 }
 
-/// The window's message: what went wrong, else what became of a frame's last export.
+/// The window's message: what the loop of the pages says ([`crate::play`]), else what went wrong, else what became of
+/// a frame's last export.
 fn message(app: &App) -> Option<String> {
     let said = || crate::reading::frame_said(app).map(str::to_string);
-    app.error.clone().or_else(said)
+    crate::play::message(app)
+        .or_else(|| app.error.clone())
+        .or_else(said)
 }
 
 /// Follows the window: gives its outline each time it changes.
@@ -287,7 +290,7 @@ pub fn outline(app: &App, fonts: &FontBook) -> Outline {
         })
         .collect();
     let mut tables = text_tables(&loaded.snap, page, fonts, None, MAX_ROWS, &windows);
-    let (_, stops) = crate::visual_focus::order(app).unwrap_or_default();
+    let (_, stops) = crate::visual_focus::order_drawn(app).unwrap_or_default();
     for s in stops.into_iter().take(MAX_VISUALS) {
         let v = visual(&loaded.snap, page, &s.name);
         let mut values = tables.remove(&s.name);
@@ -496,7 +499,12 @@ fn point(l: Lang, name: &str, i: usize, t: &crate::point_keys::Target, selected:
         .any(|p| !p.is_empty() && p.len() == here.len() && p.iter().all(|x| here.iter().any(|y| same(x, y))));
     let what = |k: &str| action.get(k).map(Value::to_string).unwrap_or_default();
     Operable {
-        key: format!("point/{name}/{}/{}", what("point"), what("measure")),
+        key: if action.get("point").is_some() {
+            format!("point/{name}/{}/{}", what("point"), what("measure"))
+        } else {
+            // a mark of events
+            format!("event/{name}/{label}")
+        },
         label: if label.is_empty() {
             crate::tr!(
                 l,

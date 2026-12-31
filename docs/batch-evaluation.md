@@ -68,6 +68,17 @@ Rules of step 6, each chosen from the inputs of an operator, none from a wording
 - **A few rows are read alone.** A column asked for in fewer than one row in sixteen of its table is read there, and a relationship is followed from these rows' keys.
 - **The values an order does not read are made for the rows it keeps.** Over the cells of a visual, the value of the first key is made for all, the others for the cells left. Only where no cell can be left out for its blanks, and where the others are
   aggregations, which hide no error.
+- **The first groups by several columns are the only ones made** (`preview_eval_batch_firsts.rs`, 2026-12-28, G980). `TOPN` over `SUMMARIZECOLUMNS` by two columns or more of the facts, ordered by a count, a sum or an average of one of their
+  columns: the rows are added up as their groups are told apart ([storage-engine.md](storage-engine.md#groups-counted-while-they-are-told-apart-cratesscansrcfirstsrs-2026-12-28-g980)). Up to half a million groups the columns could make, or one for four rows, a scan
+  with a place for each is faster and is asked, as for columns of a dimension, whose members without a row have rules of their own. A group whose first value is blank and that another value would show is left to the cells made whole.
+- **Every group with all that its values are made of, in one reading** (`Run::every_group`, 2026-12-29, G1072, [how](storage-engine.md#every-group-in-one-reading-cratesscansrceveryrs-2026-12-29-g1072)). A grouping by two columns or more, of the facts or of tables they lead to, whose
+  values are any expression of sums, counts, averages, least and greatest numbers of the facts: the aggregations are made with the cells and the expressions read them. The first groups of a `TOPN` go through columns of a dimension too. Not where all the columns are told by one
+  column of the rows (its values are fewer to number), where a scan has a place for each group, where an aggregation kept in memory has these columns, nor where a role hides the blank that rows without a match lead to.
+- **The cells of a grouping are members like others.** `MAXX(SUMMARIZECOLUMNS(…), [a])`, `COUNTROWS(FILTER(SUMMARIZECOLUMNS(…), [a] > 1))` are folds (`Run::cells_as_members`), of the groups as they are met where 32 bits do not tell the pairs or where there are several aggregations
+  (`Engine::fold_as_met`).
+- **Plain numbers are computed as such** (`preview_eval_batch_plain.rs`). What a fold makes of a group, or a condition on its values, is asked millions of times: where each number is a decimal one far from what a double may not hold, arithmetic, comparisons and `IF` are done
+  on doubles; a blank, an amount or a division by zero sends that group to the general way. The same conditions leave cells out of a `FILTER` over a grouping before they are written; the filter then judges those left as ever.
+- **The rows shown are chosen before the answer is written out** (`Run::shown_of`). A query shows some rows of an answer (`max_rows`) and counts the others: they are the first ones by its `ORDER BY`, chosen on the columns; no value of the others is made.
 - **What is the same for every cell is done once.** A condition on a table's rows that does not depend on the cell is judged once a row, then the rows are dealt out, or counted by the store under a filter by row. A filter whose value is one for all the
   rows (`T[c] = one`) is a filter of the store.
 - **Limits before rows.** An aggregation under a condition that compares a column with a value of the cell (`x > mean`) is a join of the cells with the rows they see. Where a row is seen from one cell at most, the limits of each cell are
@@ -133,6 +144,8 @@ Filters whose value differs by cell, or that are rows of a table, make no pair o
 - **Types.** The seven kinds of values are kept as they are. A column of one kind of number is an array, whole numbers past 2^53 among them; anything else is a list of values. The operators are the evaluator's functions.
   Where a type that only the expression tells changes a result (whole numbers whose sum passes 2^53, a Currency beside a decimal number without a fraction), it is told at translation, by the evaluator's own rules, and the
   operator has it: an iterator knows whether it adds whole numbers, an operator of arithmetic the types of its sides.
+  What a function that chooses gives has one type too, told by all its results (`given_type`), and each result is turned into it where it is chosen (`Planner::of_one_type`, 2026-12-29; [the rules](formats/dax-functions.md#one-type-for-an-expression)). The store does the same
+  in the rows of an iterator it is given as it is written (`Engine::one_type`, `Op::As`): on arrays of one type an `IF` of an amount and 0 is amounts alone.
 - **Sums** are the exact ones of `bicraft-scan` (`RealSum`, 128 bits for Currency), which do not depend on order or threads.
 - **Errors** are carried beside the values, each different one once, with its text. A function reads its arguments in the evaluator's order and none that the evaluator would not read, so a branch not taken, `IFERROR`, `COALESCE` or a blank text
   drop the errors of the others. The error of a column is that of its table; the error of a table, or of a filter of `CALCULATE`, is that of each row that reads it. Where several rows of a table are errors the first is told, in the order in which the
@@ -195,12 +208,45 @@ days (`moved_dates`, `period_from`, `period_around`). `TOTALYTD` and its like ar
 again at each level, so one that does not add up (a distinct count, an average of customers) needs no rule; its *scans* are added up from the finer level's by the store where the aggregation allows it. `SUMMARIZE` with `ROLLUP` is
 a grouping for each level.
 
+**Levels from one reading** (2026-12-28, G643, `preview_eval_batch_finer.rs`). The levels are made the finest first. What an expression depends on is known (*narrow*, above), so before it is
+asked in the cells of a level it is compared with what a finer level had asked: the filters all the cells share, the values of the variables, the codes that filter what it reads, the limits and the lists of its conditions.
+
+- **A level is kept for the coarser ones** where the largest table has four rows or more for each of its cells (`ROWS_A_CELL`): to add up nearly as many cells as there are rows costs as much as reading these.
+- **Nothing it depends on is rolled up**: its values are those of the finer cells, whatever it is (a median, a rank).
+- **Only columns rolled up differ, and it adds up**: `SUMX`, `AVERAGEX`, `MINX`, `MAXX`, `COUNTX`, `COUNTROWS` over the rows of a table, conditions and added columns included, or an aggregation of a column under limits. Each row must
+  lead to one value of these columns, and what is computed for a row must not read them, or read them only where the row itself is the filter and leads to that value. The finer cells are added: exact sums (`RealSum`, before they are rounded), amounts and
+  whole numbers as such, ends and counts. So the last digit is that of a single reading.
+- **Every row is in one of the finer cells.** A combination that rows have may not be a cell (the grouping lists those with a value). So the rows seen by a cell are counted, and those of the finer cells it is made of; where they differ, the level is asked.
+- **It spares more than it costs** (2026-12-30). Counting the rows seen is a reading for each level: values that took fewer than three readings of the table are not added up, the level is asked.
+- Otherwise the level is asked again, as before: a distinct count over what is rolled up, the last day of a year where the months are rolled up, `ISINSCOPE` inside.
+
+Where a question reads what `ALLSELECTED` goes back to, no level is made of another. An expression that visited fewer rows than there are cells (4,096 at least) is not kept: asking again costs no more. A page asks for the cells of a matrix, then for each of its levels: the first question is told which will
+follow and answers them all (`preview_eval_level_values.rs`); each level takes its values when it asks the very same (items, cells, filters), and has the work and the time of a visual of its own.
+
+### The rows of a cell in order
+
+(2026-12-28, G643, `preview_eval_batch_ordered.rs`.) The next stay of the same patient, the calls of the same caller within a day, the stock of a lot at the end of each quarter: many cells see the rows of one *place* (a patient, a lot) and differ
+by a limit on one column. A pass that gives each row to the cells that see it costs their product, on one thread where there are as many cells as rows, since each worker would have cells of its own.
+
+- **In order.** The rows a cell may see are put by place, then by the column compared, each thread some places. The rows of a cell are then next to one another, between two places found by halving. A count is a difference, a sum of amounts or of whole
+  numbers the difference of two running sums (a sum of decimal numbers is not exact that way and keeps the pass), an end the running end where the limit is on one side only, or the first or the last row where the column compared is the one asked for.
+- **When.** One column compared, one place for each row, and as many cells as a quarter of the rows, or four pairs for each row and cell.
+- **The last value of each cell**, `MAXX(TOPN(1, T, T[a], DESC), T[b])` or `MINX`, by any keys: the row that comes first by the keys, and by `b` among those that tie, is one end of a number made of their places. It is asked as the greatest of a column is,
+  limits, places and order included. Where the rows are more than sixteen for each cell, the first value is found, then the rows that hold it, as before.
+- **Conditions on two columns** (begun by a day, not ended or without an end) are two lists of values for each cell. Where they hold too many groups of values for one scan and are of 64 kinds at most, a scan reads the rows of each kind; the rows were
+  joined with the cells.
+- **The least and the greatest** of many cells are read from their scan on every thread, as sums and counts are (they were read one after the other).
+- **Filters that do not reach a table** no longer part its cells: `MAX('Date'[Date])` asked for each lot, warehouse and quarter is one value a quarter.
+
 ### Calculation groups
 
 In a model that has some, a reference to a measure is a node: the measure's expression and that of each item, translated once whoever refers to it, `SELECTEDMEASURE()` being the node itself. When a frame reaches it, the item of each row is read from the filter
 context (one value of the item column, several, none), the rows are parted by it, and each part is evaluated with its group marked as applied. A filter set on the group's column takes the mark away, as in the evaluator (sideways
 recursion). `ALLSELECTED` takes it away too, but what was applied stays known: where a row goes back to it, it is not applied within itself ([cases](formats/dax-functions.md#calculation-items-and-what-is-selected-2026-12-29)). An item the plan cannot translate refuses the question only when a row is under it. The type of a measure decides some sums (Currency beside a decimal number, a blank amount plus one): where the
 items could change it, it is told while running, for the items each row is under.
+
+From the fifth measure down, what a measure gives is kept by all that it depends on (`Run::deep`): the filters common to the rows, the codes that tell the rows apart, the groups applied, and, where it or an item reads them, the columns of the grouping (`ISINSCOPE`) and what
+`ALLSELECTED` goes back to, the filters around the innermost iterator and its rows, each a number (`Run::backs_of`). Rows of a frame with the same of these are asked once.
 
 ### Rows as filters
 
@@ -215,6 +261,30 @@ by the evaluator's own rule. A row without a match across a one-to-one relations
 context around `CALCULATE`, never among the rows another filter, or a `FILTER` inside, keeps; two filters of rows of one table that meet stay rows of that table. **One operator does it since 2026-12-27** (two branches had each made one), whether the rows
 are given to `CALCULATE`, counted or iterated over, held by a variable, or kept by several `FILTER`s: a condition that no cell changes is a filter by value or, where it reads several columns, a mask the store judges whole on its vectors; a column compared with a value of the
 cell stays such a comparison, which one pass over the rows, or the lists of a column of few values, answers (`preview_eval_batch_places.rs`: the values after `w` are a run of places in the order of the column, so one scan by that column answers every cell).
+
+### Rows between two limits
+
+What a member asks of the others is often a stretch of them: the five before it, those up to it, those that sold more. `FILTER(ALL(T[k]), T[k] >= c - 5 && T[k] < c)` is one, as are `[Net] >= m`, `TOPN(5, …)` of either by the same number, and a `WINDOW` over
+one relation (`preview_eval_batch_between.rs`, 2026-12-29, [G1094](gaps-open.md#g1094-what-each-of-a-million-members-asks-of-the-others-2026-12-29)). No pair of a row and a cell is written:
+
+1. the number compared is computed once for each row of the table, whose rows are sorted by it, within the values they must equal (`T[g] = g`);
+2. each row of the frame finds its two places by two searches: what it keeps is a **run** of that order. `TOPN` cuts the run, ties included; a window is one already;
+3. what reads the run is chosen by who asks. A filter of `CALCULATE` is a list of values whose runs are those ([Lists of values](#lists-of-values)): a difference of two running totals where sums are exact, a tree of the best of two for a least or a greatest.
+   An iterator folds its value by blocks of 16 places put together two by two, and each run is some twenty of these. Anything else has the rows written out, those kept alone.
+
+| Condition | Because |
+|---|---|
+| One side of each comparison reads the row and nothing that tells the cells apart, the other nothing of the row; all compare the same number | the order is one for all the cells |
+| Numbers, dates and blanks (as zeros), none of them NaN | as a comparison takes them |
+| `TOPN` by the same number, which has no blank | a blank is before zero there |
+| A value, or a row of a table that leads to no other, once in the order | a list has each value once |
+
+A condition of another kind after the limits (`T[k] <> c`) is judged on the rows written out; one before them leaves the question as it was, since its errors are those of every row.
+
+**A row around that filters nothing.** In `RANKX(ALL(T[k]), [M])` in the rows of `T[k]`, the filter of the outer row is replaced by that of the inner one, and that of a row around `CALCULATE([M], FILTER(…))` by the argument on the same columns. Such a row is left out of what the expression depends on
+(`Run::left_as_filters`): the values ranked are computed once, not once for each row that asks. So is a filter around that the arguments, or the row of a table, replace: `CALCULATE([M], FILTER(ALL(Facts), [M] > 1))` in each cell of a dimension is one value. Rows of a table lead to others by relationships that `USERELATIONSHIP` may change: where the question has one, only a row of the same table replaces another.
+
+**A filter on columns of several tables that is one for every cell** is held as numbers of combinations. Where its columns have more combinations than 64 bits number (the rows of `NATURALINNERJOIN`), it is folded over its rows instead, from a scan by its columns, as one that differs by cell is.
 
 ### Expressions of rows, and numbers
 
@@ -398,6 +468,8 @@ One build each. The browser's viewer holds no engine: nothing changes there. The
 - **The first cells of a grouping whose list does not fit are listed by ranges** of the values of one of its columns (`preview_eval_batch_ranges.rs`), the first of each range beside those before. Where the order asked begins with that column, the ranges after enough rows are not read. A list asked whole, without a number of rows, goes by parts of its groups where something is made of them, and is refused where its rows are the answer. The first range tried is as many values as what did not fit says there is room for; what a value lists itself sees no range.
 - **No pair of a row and a cell is written where the rows can be added as they are read** (`preview_eval_batch_stream.rs`): a row belongs to a group of cells, by the columns it leads to one value of and by the class of members it leads to
   several of; the limits of each of these cells tell which take it.
+- **What is computed for a row is computed once for it** (2026-12-28): an iterator over rows that several cells see, whose expression reads the row alone, computes it for each row of the table, not for each pair. Under limits of the cells, no pair is made at all: the rows are added
+  as they are read (`expressed_in_a_pass`). Where a row is in three cells or more on average, it is added once, to the stretch between two limits it falls in, and the cells are made of the stretches (`Stretches`): a running total by month costs a row one addition, not one for each later month.
 - A join says how many rows it will give before it makes them. Past 16 million (some 400 MB with what is made of them) its cells are taken a part at a time, whatever is computed from it, and what was remembered for a part is let go with it. The plan
   gives up past 134 million for one cell alone, or for a table that the query itself returns.
 - Roles take hidden rows out of the columns before anybody reads them, and a plan reads rows only through the store: it sees what the store shows ([rows that lead to several members](#rows-that-lead-to-several-members), Roles).
@@ -413,7 +485,7 @@ two ways, by what is kept of the groups, and one never goes on within a part of 
 | | Ranges (`preview_eval_batch_ranges.rs`) | Regions (`preview_eval_batch_regions.rs`) |
 |---|---|---|
 | What is asked | the first cells of one `SUMMARIZECOLUMNS`, or the rows shown of an answer and how many there are of all | a count, a condition, an iterator, or first rows by any order |
-| Order | that asked, where it begins with a column of the grouping: the ranges after enough rows are not read | any |
+| Order | that asked, where it begins with a column of the grouping: the ranges after enough rows are not read | any; a short answer (4,096 rows) is then put in that of the whole: the combinations of each table by their first row (G1289) |
 | First tried | for the rows shown; for `TOPN`, where it can stop early | for the rest |
 
 Regions:
@@ -817,6 +889,7 @@ before this step, "present" the engine as it is, both built from the same tree. 
   begin with the same bits are decoded once a page.
 - **Numbers in the order of the rows.** Whole numbers, amounts and (since 2026-12-27) decimal numbers of nearly as many values as rows are read one a row (`ByValue`, `RealValues`, which the store keeps with the column), the others by a table; no trip through row numbers. Sums are exact, in 64 bits emptied
   before they can be full: a decimal number is cut in two whole ones on the grid of its column, as the store's own sums do, or in the parts of `CellSums` when it is computed as the rows are read.
+- **A condition on whether a column has a value** (2026-12-29, [G1122](gaps-open.md#g1122-a-filter-around-the-rows-and-deviations-in-one-pass-what-is-left-2026-12-29)), `NOT(ISBLANK(T[c]))` around the rows of most keys, is asked twice, of a blank and of any other value, not of each of ten million: it is dropped where no row is blank, else read off the numbers that tell the key.
 - **No more than is asked** (2026-12-27). A condition that every value of its column meets is dropped before the pass. Where only sums and counts are asked, and all the rows together stay below 2^53, a whole number costs its sum and its count: neither ends nor sizes are kept.
 - **Rows left before they are read** (2026-12-27). The conditions are those of any scan of the store (`Plan`): a stretch of rows whose least and greatest code keep nothing is left out, a run of one value is judged once, the most selective condition goes first. Where fewer than one row in eight of a block is kept, only these are unpacked.
 - **Several columns of many values** (`T[a] * T[b]`, a key made of two of them) are computed in the rows of each block, their codes unpacked there.
@@ -870,6 +943,19 @@ The release build, in strict turns with the plan before (`claude/engine-join` at
 - Whole numbers whose total passes 2^53, a text made by one table function and read by another, texts of columns made in memory, `WEEKNUM`: the operators of before.
 - Only `GROUPBY` and iterators over rows take it: a measure's grouped scan (`SUMMARIZECOLUMNS` by a stored column) is the store's, and the scans of a frame's measures are still one each.
 - Windows, macOS and the browser were not run.
+
+### Keys made in the question
+
+**What it is (2026-12-29, [G1124](gaps-open.md#g1124-a-key-that-the-question-itself-computes-what-is-left-2026-12-29)).** `DEFINE COLUMN 'Sales'[Band] = SWITCH(TRUE(), 'Sales'[Amount] < 100, "low", …)` gives a table a column that no load numbered. It was computed for each value, written as texts, hashed, looked up and
+numbered again, three passes over the rows on one thread. It is told now as `GROUPBY` tells its groups (`preview_eval_batch_defined.rs`): the number of each row's value, made on every thread, and each different value once.
+
+- **By the column it reads.** An expression of one column is known by the values of that column: through a part of them (the month of a date, the first letters of a text), each value where there are few, else the small numbers of [One pass](#one-pass). One of several columns, few itself, is numbered in the rows. A sample says first whether the values
+  are few: a million texts nearly all different are numbered as they are made, and kept so when the rows meet them in that order: nothing is hashed a second time.
+- **Bands** (`preview_eval_batch_bands.rs`). An expression that only compares a column of numbers with constants, or asks whether it is blank, has one value between two of these constants, whatever `IF`, `SWITCH`, `AND` or `NOT` make of the comparisons. The first number of each band is found by halves with the comparison DAX itself makes, so an amount beside
+  a decimal number stays right to its last ten-thousandth; the expression is computed for one number of each band and for the blank, by the functions it always had; and a number's band is a few comparisons of plain numbers, by vectors.
+- **Steps.** `INT(DIVIDE([x], k))`, an `INT` of the column plus, minus, times or over a constant, and a limit on such a sum or quotient only rise or only fall: where each step begins is found by halves too, up to 256 steps, and no row is divided. Rounding keeps the order, so the numbers on each side of a step are those the function itself says.
+- **What does not follow** goes as before: a number that is none (`NaN`), an error in any value, `==` where several numbers are equal by `<`, more than 32 constants.
+- **Who reads them**: columns of a query; `GROUPBY`, `DISTINCT` and `SUMMARIZE` over `ADDCOLUMNS` or `SELECTCOLUMNS`; a calculated column that the data does not hold, computed when a question first reads it, under a role too.
 
 ### Columns in parts
 

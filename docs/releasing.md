@@ -141,7 +141,7 @@ folder, or System Settings › Privacy & Security › Open Anyway).
 
 Common to all:
 
-- **Visuals.** BIcraft's seventeen Power BI visuals as `.pbiviz` files (ROADMAP M12.5), written
+- **Visuals.** BIcraft's nineteen Power BI visuals as `.pbiviz` files (ROADMAP M12.5), written
   by the release `bicraft-cli visual export --all` while the archive is made, for Desktop's
   Import a visual from a file and for organizational visuals; their README lists them and says
   where their TypeScript sources are in this repository (`crates/engine/src/spec_visual/`,

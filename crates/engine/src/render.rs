@@ -356,6 +356,23 @@ fn render_on(
     // (whatever the page shows of them: it is the picture's reader who is told)
     warnings.extend(crate::newest_rows::told(s));
     let mut r = json!({"pages": results, "font": drawn_by});
+    // a font a visual identity asks for and this machine lacks, with the one drawn instead
+    let families: std::collections::BTreeSet<&str> = snap["report"]["pages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p["visuals"].as_array().into_iter().flatten())
+        .flat_map(|v| ["title", "values", "names"].map(|s| v["identity"][s]["family"].as_str()))
+        .flatten()
+        .collect();
+    let lacking: Vec<Value> = families
+        .into_iter()
+        .filter_map(|f| fonts.stand_in(f))
+        .map(|(font, drawn)| json!({"font": font, "drawn_with": drawn}))
+        .collect();
+    if !lacking.is_empty() {
+        r["fonts_missing"] = json!(lacking);
+    }
     // characters no font has: drawn as boxes, listed once per render (docs/render.md, "Text")
     let missing = fonts.missing_glyphs();
     if !missing.is_empty() {

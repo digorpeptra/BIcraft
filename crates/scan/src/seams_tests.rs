@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use bicraft_env::seams::{Draw, met, with};
 
-use crate::{groups_tests, kernel_tests, tests};
+use crate::{every, groups_tests, kernel_tests, tests};
 
 const COMPARISONS: &[(&str, fn())] = &[
     (
@@ -49,7 +49,11 @@ const COMPARISONS: &[(&str, fn())] = &[
     ("lookups", tests::a_column_is_looked_up_as_row_by_row),
     (
         "combinations",
-        groups_tests::combinations_are_numbered_in_the_order_of_their_codes,
+        groups_tests::combinations_are_numbered_in_the_order_of_their_first_rows,
+    ),
+    (
+        "every group",
+        every::tests::every_group_is_what_its_rows_add_up_to,
     ),
     (
         "counts by pieces",

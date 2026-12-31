@@ -132,9 +132,9 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let curve_c = o.color("colors", "curve", &curve_ink(&k, &fill));
     let ln = o.lines(&k);
     let lang = lang_in(d);
-    let tl = text_at(o.0, "labels", k.value, k.label);
-    let tx = text_at(o.0, "x", k.tick, k.text);
-    let ty = text_at(o.0, "y", k.tick, k.text);
+    let tl = text_at(o.0, "labels", k.value, &k.label);
+    let tx = text_at(o.0, "x", k.tick, &k.text);
+    let ty = text_at(o.0, "y", k.tick, &k.text);
     let labels = tl.shown(o.flag("labels", "show", false));
     let cumulative = o.flag("bins", "cumulative", false);
     let dens = o.flag("bins", "density", false);
@@ -208,6 +208,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         return;
     }
     k.push_card(out, w, h);
+    u.chart = Some([left, top, right - left, bottom - top]);
     plot_back(out, &ln, left, right, top, bottom);
     if ax.gridlines {
         y_grid(out, &ln, &yd, left, right, top, bottom);
