@@ -51,7 +51,7 @@ on 2026-12-15); the connector pages do not give the navigation tables' columns.
 
 Both connectors sign in with a Microsoft Entra ID organizational account only, as their Learn
 pages say. A request is sent only when the credential the session holds for its URL is a bearer
-token: the access token of `source.sign_in {kind: odata, url}` ([../sign-in.md](../sign-in.md);
+token: the access token of `source.sign_in {kind: odata, url}` ([../sign-in.md](../dev/sign-in.md);
 scope `https://<org>.crm.dynamics.com/.default` for an environment's URL,
 `https://api.businesscentral.dynamics.com/.default` for Business Central's) or an organizational
 account's token stored by `source.credentials {kind: web, authentication: organizational}`.

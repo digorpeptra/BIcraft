@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 use super::super::store::{Codes, ColData};
 use super::storage_tests::evaluate;
 use crate::Session;
+use crate::direct_query::agg_tests::fold_tests::postgres::Source;
+
+/// A column a source holds: its name, its type and its values.
+type Told<'a> = (&'a str, &'a str, Vec<CellValue>);
 
 fn expected() -> Value {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/odd_calendars/expected.json");
@@ -36,8 +40,9 @@ fn values(c: &Value) -> Vec<CellValue> {
 }
 
 /// The model `name` of the expected rows with its data in memory: `Sales` related to `Cal` on
-/// its order date, and on its ship date by an inactive relationship.
-fn session(all: &Value, name: &str) -> Session {
+/// its order date, and on its ship date by an inactive relationship. The tables `live` names are queried from the source
+/// beside, which holds them.
+fn session_over(all: &Value, name: &str, live: Option<(&Source, &[&str])>) -> Session {
     let m = all["models"]
         .as_array()
         .unwrap()
@@ -61,10 +66,17 @@ fn session(all: &Value, name: &str) -> Session {
                     col
                 })
                 .collect();
-            let mut table = json!({
-                "name": t["name"], "columns": columns,
-                "partitions": [{"name": t["name"], "source": {"type": "m", "expression": "#table({}, {})"}}]
-            });
+            let mut part = json!({"name": t["name"], "source": {"type": "m", "expression": "#table({}, {})"}});
+            if let Some((source, _)) = live.filter(|(_, of)| of.iter().any(|x| t["name"] == *x)) {
+                part["mode"] = json!("directQuery");
+                part["source"]["expression"] = json!(format!(
+                    "let\n    Source = PostgreSQL.Database(\"{}\", \"shop\"),\n    \
+                     T = Source{{[Schema=\"public\", Item=\"{}\"]}}[Data]\nin\n    T",
+                    source.server(),
+                    t["name"].as_str().unwrap()
+                ));
+            }
+            let mut table = json!({"name": t["name"], "columns": columns, "partitions": [part]});
             if t["name"] == "Cal" {
                 let calendars: Vec<Value> = m["calendars"]
                     .as_array()
@@ -113,14 +125,44 @@ fn session(all: &Value, name: &str) -> Session {
     if auto {
         run(&mut s, "model.set", json!({"auto_date_time": true}));
     }
-    fill(&s, m);
+    if let Some((source, of)) = live {
+        let all = m["tables"].as_array().unwrap();
+        let tables: Vec<(&str, Vec<Told<'_>>)> = (all.iter())
+            .filter(|t| of.iter().any(|x| t["name"] == *x))
+            .map(|t| {
+                let columns = t["columns"].as_array().unwrap().iter();
+                let columns = columns.map(|c| {
+                    (
+                        c["name"].as_str().unwrap(),
+                        c["type"].as_str().unwrap(),
+                        values(c),
+                    )
+                });
+                (t["name"].as_str().unwrap(), columns.collect())
+            })
+            .collect();
+        let held: Vec<_> = (tables.iter())
+            .map(|(n, c)| (*n, c.iter().map(|(n, t, v)| (*n, *t, v.as_slice())).collect()))
+            .collect();
+        source.hold(&held, false);
+        source.allow(&mut s);
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["postgresql"]}),
+        );
+    }
+    fill(&s, m, live.map_or(&[], |(_, of)| of));
     s
 }
 
-/// Puts the data of the model `m` in memory, in small segments as a file's.
-fn fill(s: &Session, m: &Value) {
+/// Puts the data of the model `m` in memory, in small segments as a file's, but that of the tables `live`.
+fn fill(s: &Session, m: &Value, live: &[&str]) {
     let model = s.model.clone().unwrap();
     for t in m["tables"].as_array().unwrap() {
+        if live.iter().any(|x| t["name"] == *x) {
+            continue;
+        }
         let mut rows = 0;
         let cols = t["columns"]
             .as_array()
@@ -256,8 +298,15 @@ fn wrong(ask: &Ask, by: &[&str], a: &Result<Value, String>) -> Option<String> {
 }
 
 fn compare(model: &str) {
+    compare_over(model, None);
+}
+
+/// The same with the tables `live` names queried from the source beside.
+fn compare_over(model: &str, live: Option<(&Source, &[&str])>) {
     let all = expected();
-    let mut s = session(&all, model);
+    let mut s = session_over(&all, model, live);
+    // (sales of days the imported calendar lacks are under no member: the relationship is limited)
+    let limited = live.is_some_and(|(_, of)| of == ["Sales"]);
     let m = all["models"]
         .as_array()
         .unwrap()
@@ -297,7 +346,14 @@ fn compare(model: &str) {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        for ask in asks(q, base, time) {
+        for mut ask in asks(q, base, time) {
+            // (nor is the blank date the first with a value)
+            if limited && ask.query.contains("FIRSTNONBLANK") {
+                continue;
+            }
+            if limited {
+                ask.want.retain(|k, _| !k.contains("null"));
+            }
             // (in the gate one question of five, two ways of the five, in turn)
             n += 1;
             if !every && !n.is_multiple_of(5) {
@@ -310,6 +366,9 @@ fn compare(model: &str) {
             };
             // (once when its two turns are the same way)
             ways.dedup();
+            if live.is_some() {
+                ways = vec!["storage"];
+            }
             for way in ways {
                 s.execute("dax.clear_cache", &json!({})).unwrap();
                 super::factrows::set_facts_off(way == "no facts");
@@ -354,6 +413,18 @@ fn a_date_table_cut_inside_its_months_follows_the_reference() {
 #[test]
 fn working_days_with_a_month_missing_follow_the_reference() {
     compare("holes");
+}
+
+/// The same with the facts, or every table, queried live from a source: the periods of a visual are those of the rows
+/// imported. (The fake source holds days without a time.)
+#[test]
+fn the_periods_of_a_source_follow_the_reference() {
+    let source = Source::start();
+    for model in ["retail", "iso", "fiscal"] {
+        for live in [&["Sales"][..], &["Cal", "Sales"]] {
+            compare_over(model, Some((&source, live)));
+        }
+    }
 }
 
 #[test]
@@ -410,10 +481,24 @@ fn same_rows(what: &str, mut want: Vec<Vec<Value>>, mut got: Vec<Vec<Value>>) {
 /// a line of the same by day; a table under every kind of relative date slicer.
 #[test]
 fn visuals_show_the_same_periods() {
+    visuals_over(None);
+}
+
+/// The same visuals with the facts, or every table, queried live.
+#[test]
+fn visuals_of_a_source_show_the_same_periods() {
+    let source = Source::start();
+    for live in [&["Sales"][..], &["Cal", "Sales"]] {
+        visuals_over(Some((&source, live)));
+    }
+}
+
+fn visuals_over(live: Option<(&Source, &[&str])>) {
+    let limited = live.is_some_and(|(_, of)| of == ["Sales"]);
     let all = expected();
     for v in all["visuals"].as_array().unwrap() {
         let model = v["model"].as_str().unwrap();
-        let mut s = session(&all, model);
+        let mut s = session_over(&all, model, live);
         let m = all["models"]
             .as_array()
             .unwrap()
@@ -471,14 +556,20 @@ fn visuals_show_the_same_periods() {
                 }
             }
             let want = |r: &Value| [cells(&r[0]), cells(&r[1])].concat();
-            let want = v["matrix"].as_array().unwrap().iter().map(want).collect();
+            let want = v["matrix"].as_array().unwrap().iter().map(want);
+            let want = want
+                .filter(|r: &Vec<Value>| !limited || !r[0].is_null())
+                .collect();
             same_rows(&format!("{model} matrix, storage {storage}"), want, got);
             let (got, _) = rows(&mut s, &line);
             let want = |r: &Value| {
                 let d = r[0].as_i64().map_or(Value::Null, |n| json!(day(base, n).1));
                 vec![d, r[1].clone(), r[2].clone()]
             };
-            let want = v["line"].as_array().unwrap().iter().map(want).collect();
+            let want = v["line"].as_array().unwrap().iter().map(want);
+            let want = want
+                .filter(|r: &Vec<Value>| !limited || !r[0].is_null())
+                .collect();
             same_rows(&format!("{model} line, storage {storage}"), want, got);
             super::set_storage_engine(true);
         }

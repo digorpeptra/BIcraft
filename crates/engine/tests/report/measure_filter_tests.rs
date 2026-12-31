@@ -414,3 +414,176 @@ fn a_click_lights_up_a_part_of_the_largest_items_as_they_were() {
     let r = run(&mut s, "visual.records", of);
     assert_eq!(r["rows"].as_array().map(Vec::len), Some(2), "{r}");
 }
+
+/// The records of a visual, how many of each quarter and channel.
+fn records(s: &mut Session, v: &str) -> BTreeMap<String, usize> {
+    let on = page(s);
+    let r = run(s, "visual.records", json!({"page": on, "visual": v}));
+    assert_eq!(r["not_applied"].as_array().map_or(0, Vec::len), 0, "{r}");
+    let names: Vec<&str> = r["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    let at = |n: &str| {
+        names
+            .iter()
+            .position(|c| c.contains(n))
+            .unwrap_or_else(|| panic!("{n}: {names:?}"))
+    };
+    let (quarter, channel) = (at("Quarter"), at("Channel"));
+    let mut out = BTreeMap::new();
+    for row in r["rows"].as_array().unwrap() {
+        let key = format!(
+            "{} {}",
+            row[quarter].as_str().unwrap(),
+            row[channel].as_str().unwrap()
+        );
+        *out.entry(key).or_default() += 1;
+    }
+    out
+}
+
+/// The groups that the query of the performance analyzer for `v` gives a value.
+fn asked_by_its_query(s: &mut Session, v: &str) -> Vec<String> {
+    let on = page(s);
+    run(s, "perf.start", json!({}));
+    let r = run(s, "perf.refresh", json!({"page": on, "visual": v}));
+    let event = &r["visuals"][0];
+    assert_eq!(event["query_notes"].as_array().map_or(0, Vec::len), 0, "{event}");
+    let query = event["query"].as_str().unwrap().to_string();
+    let r = run(s, "dax.evaluate", json!({"query": query}));
+    let mut out: Vec<String> = Vec::new();
+    for row in r["results"][0]["rows"].as_array().unwrap() {
+        let row = row.as_object().unwrap();
+        let of = |n: &str| row[n].as_str().unwrap().to_string();
+        let mut values = row.iter().filter(|(k, _)| !k.starts_with("Sales["));
+        if values.any(|(_, x)| !x.is_null()) {
+            out.push(format!("{} {}", of("Sales[Quarter]"), of("Sales[Channel]")));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A title that a measure gives, See records and the performance analyzer's query are of the groups that such a visual shows,
+/// as its totals are: the whole rows of a matrix with a cell that passes, the pairs of a combo that have a column. They were
+/// of each pair that passes by itself.
+#[test]
+fn a_title_the_records_and_the_query_are_of_the_groups_shown() {
+    let sales = |of: &[&str]| -> BTreeMap<String, usize> {
+        let sold = SOLD
+            .iter()
+            .map(|(q, c, s)| (format!("{q} {c}"), s.split(", ").count()));
+        sold.filter(|(k, _)| of.iter().any(|o| k.starts_with(o)))
+            .collect()
+    };
+    let matrix = [
+        ("Rows", "Sales[Quarter]"),
+        ("Columns", "Sales[Channel]"),
+        ("Values", "[Products Five]"),
+    ];
+    let combo = [
+        ("Category", "Sales[Quarter]"),
+        ("Series", "Sales[Channel]"),
+        ("Y", "[Bikes]"),
+        ("Y2", "[Products]"),
+    ];
+    let cases = [
+        (
+            "pivotTable",
+            matrix.as_slice(),
+            "10",
+            ["Q4"].as_slice(),
+            ["Q4 Phone", "Q4 Store"].as_slice(),
+        ),
+        (
+            "lineStackedColumnComboChart",
+            &combo,
+            // (A, B, C and four of the gear)
+            "7",
+            &["Q2 Store", "Q3 Web", "Q4 Store"],
+            &["Q2 Store", "Q3 Web", "Q4 Store"],
+        ),
+    ];
+    for (ty, fields, title, kept, valued) in cases {
+        let mut s = session();
+        let v = add(&mut s, ty, fields);
+        above_five(&mut s, &v);
+        assert_eq!(records(&mut s, &v), sales(kept), "{ty}");
+        assert_eq!(asked_by_its_query(&mut s, &v), valued, "{ty}");
+        assert_eq!(titled(&mut s, &v), title, "{ty}");
+    }
+}
+
+/// A matrix filtered by a measure that it shows keeps the whole rows that pass, and so do its records and its query.
+#[test]
+fn a_matrix_filtered_by_a_measure_it_shows_has_the_records_of_its_rows() {
+    let mut s = session();
+    let fields = [
+        ("Rows", "Sales[Quarter]"),
+        ("Columns", "Sales[Channel]"),
+        ("Values", "[Lowest Sale]"),
+    ];
+    let v = add(&mut s, "pivotTable", &fields);
+    let of = json!({"page": page(&s), "visual": v, "field": "[Lowest Sale]", "op": ">", "value": 2});
+    run(&mut s, "visual.filter", of);
+    // (2 is the least of Q1 and of Q3)
+    let shown: Vec<String> = figures(&data(&s, &v))
+        .iter()
+        .filter_map(|f| f.split(':').next().map(str::to_string))
+        .collect();
+    let quarters: Vec<String> = records(&mut s, &v).into_keys().collect();
+    assert_eq!(quarters.len(), 6);
+    assert!(
+        quarters.iter().all(|q| shown.contains(q)),
+        "{quarters:?} {shown:?}"
+    );
+    assert_eq!(asked_by_its_query(&mut s, &v), quarters);
+}
+
+/// The title of `v` once it is `[Products]`: every place of the snapshot that says it, the one drawn too, says the same.
+fn titled(s: &mut Session, v: &str) -> String {
+    let of = json!({"table": "Sales", "name": "Said", "expression": "\"kept \" & [Products] & \".\""});
+    run(s, "measure.add", of);
+    let text =
+        json!({"expr": {"Measure": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Said"}}});
+    let shown =
+        json!({"title": [{"properties": {"show": {"expr": {"Literal": {"Value": "true"}}}, "text": text}}]});
+    let visuals = &mut s.report.as_mut().unwrap().pages[0].visuals;
+    let visual = visuals.iter_mut().find(|x| x.name == v).unwrap();
+    visual.visual_extra.insert("visualContainerObjects".into(), shown);
+    let snap = alone(s, v);
+    let drawn = drawn(&snap).texts.into_iter().map(|t| t.text);
+    let drawn = drawn.filter(|t| t.starts_with("kept ")).collect::<Vec<_>>();
+    assert_eq!(drawn.len(), 1, "{drawn:?}");
+    let snap = snap.to_string();
+    let said = snap
+        .match_indices("kept ")
+        .filter_map(|(i, _)| snap[i..].split('.').next());
+    let said: Vec<&str> = said
+        .filter(|t| t["kept ".len()..].parse::<u32>().is_ok())
+        .collect();
+    assert!(!said.is_empty(), "{snap}");
+    let one = drawn[0].trim_end_matches('.').to_string();
+    assert!(said.iter().all(|t| *t == one), "{said:?}, drawn {one}");
+    one["kept ".len()..].to_string()
+}
+
+/// The title of a table filtered by a measure it does not show is of its rows, as its total is (Power BI Desktop's: 11, where
+/// the groups that pass have 13 products); it was of every sale.
+#[test]
+fn the_title_of_a_filtered_table_is_of_its_rows() {
+    let mut s = session();
+    let fields = [
+        ("Values", "Sales[Quarter]"),
+        ("Values", "Sales[Channel]"),
+        ("Values", "[Products Five]"),
+    ];
+    let v = add(&mut s, "tableEx", &fields);
+    above_five(&mut s, &v);
+    let total = data(&s, &v)["totals"][2].clone();
+    assert_eq!(titled(&mut s, &v), total.to_string());
+    assert_eq!(total, 11);
+}

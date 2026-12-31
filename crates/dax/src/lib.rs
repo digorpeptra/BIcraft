@@ -21,6 +21,7 @@ pub mod info;
 mod lexer;
 mod parser;
 mod query;
+mod query_order;
 pub mod query_tables;
 pub mod rename;
 mod reserved;
@@ -41,6 +42,7 @@ pub use index::ModelIndex;
 pub use lexer::{Token, TokenKind};
 pub use parser::MAX_DEPTH;
 pub use query::{parse_query, validate_query, validate_query_parsed};
+pub use query_order::put_definitions_in_order;
 pub use reserved::table_needs_quotes;
 
 use bicraft_model::SemanticModel;

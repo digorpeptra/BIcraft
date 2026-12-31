@@ -211,7 +211,8 @@ fn shipped(f: &str) -> bool {
     let name = f.rsplit('/').next().unwrap_or(f);
     f.ends_with(".rs")
         && (f.starts_with("crates/") || f.starts_with("apps/"))
-        && !["/tests/", "/examples/", "/benches/"]
+        // `m/tests_columns/pieces.rs` is a test as `m/tests_columns.rs` is
+        && !["/tests/", "/tests_", "/examples/", "/benches/"]
             .iter()
             .any(|d| f.contains(d))
         && !name.starts_with("tests")
@@ -310,6 +311,8 @@ mod tests {
         "#;
         let mut out = Vec::new();
         texts(source.parse().unwrap(), false, &mut out);
+        assert!(shipped("crates/data/src/m/columns.rs"));
+        assert!(!shipped("crates/data/src/m/tests_columns/pieces.rs"));
         let faults: Vec<_> = out.iter().filter(|t| t.error).map(|t| fault(&t.text)).collect();
         assert_eq!(
             faults,

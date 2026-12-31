@@ -331,3 +331,153 @@ fn the_formula_bar_checks_as_the_object_and_lists_functions() {
         .unwrap();
     assert_eq!(big["calculated"], true);
 }
+
+/// Orders(CustomerID, ProductID, At) with a customer the customers lack and moments with a time of day.
+fn orders() -> Session {
+    let mut s = Session::new();
+    s.execute("model.new", &json!({"name": "Shop"})).unwrap();
+    for (name, m) in [
+        (
+            "Orders",
+            "#table(type table [CustomerID = number, ProductID = number, At = datetime], \
+             {{1, 71, #datetime(2026, 1, 1, 9, 30, 0)}, {2, 72, #datetime(2026, 1, 2, 10, 0, 0)}, \
+             {3, 73, #datetime(2026, 1, 3, 0, 0, 0)}, {9, 71, #datetime(2026, 1, 3, 8, 0, 0)}})",
+        ),
+        (
+            "Customers",
+            "#table(type table [ID = number, Name = text], {{1, \"A\"}, {2, \"B\"}, {3, \"C\"}, {4, \"D\"}, \
+             {5, \"E\"}, {6, \"F\"}, {7, \"G\"}, {8, \"H\"}})",
+        ),
+        (
+            "Products",
+            "#table(type table [ID = number, Name = text], {{71, \"X\"}, {72, \"Y\"}, {73, \"Z\"}})",
+        ),
+        (
+            "Days",
+            "#table(type table [Day = datetime], {{#datetime(2026, 1, 1, 0, 0, 0)}, \
+             {#datetime(2026, 1, 2, 0, 0, 0)}, {#datetime(2026, 1, 3, 0, 0, 0)}})",
+        ),
+    ] {
+        s.execute("table.import", &json!({"name": name, "m": m})).unwrap();
+    }
+    s
+}
+
+/// The relationships of the warnings about keys without a match, with their rows and what to do.
+fn unmatched(s: &mut Session) -> Vec<(String, u64, u64, String)> {
+    let v = s.execute("model.validate", &json!({})).unwrap();
+    assert_eq!(v["valid"], true, "a warning, not an error: {v}");
+    v["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| w["kind"] == "unmatched_keys")
+        .map(|w| {
+            (
+                w["from"].as_str().unwrap().to_string(),
+                w["unmatched_rows"].as_u64().unwrap(),
+                w["rows"].as_u64().unwrap(),
+                w["next"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Customers' keys related to products' (G474): the model is valid, and every total by product is blank. A few keys
+/// without a match, and customers without an order, are ordinary.
+#[test]
+fn keys_that_mostly_find_no_match_are_a_warning() {
+    let mut s = orders();
+    let relate = |s: &mut Session, from: &str, to: &str| {
+        s.execute("relationship.add", &json!({"from": from, "to": to}))
+            .unwrap();
+    };
+    relate(&mut s, "Orders[CustomerID]", "Customers[ID]");
+    relate(&mut s, "Orders[ProductID]", "Products[ID]");
+    assert!(unmatched(&mut s).is_empty(), "{:?}", unmatched(&mut s));
+
+    s.execute(
+        "relationship.remove",
+        &json!({"from": "Orders[ProductID]", "to": "Products[ID]"}),
+    )
+    .unwrap();
+    relate(&mut s, "Orders[CustomerID]", "Products[ID]");
+    let found = unmatched(&mut s);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].1, found[0].2), (4, 4));
+    assert!(found[0].3.contains("relationship.set"), "{found:?}");
+}
+
+/// A moment never equals its day: what to do is about the time, not about another column.
+#[test]
+fn moments_related_to_days_say_that_the_time_is_in_the_way() {
+    let mut s = orders();
+    s.execute(
+        "relationship.add",
+        &json!({"from": "Orders[At]", "to": "Days[Day]"}),
+    )
+    .unwrap();
+    let found = unmatched(&mut s);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].1, found[0].2), (3, 4));
+    assert!(found[0].3.contains("time of day"), "{found:?}");
+}
+
+/// One table that holds a part of the other's keys is no fault, whichever end of a one-to-one it is.
+#[test]
+fn a_part_of_the_keys_in_a_one_to_one_is_no_warning() {
+    for (from, to) in [("Extra[ID]", "Customers[ID]"), ("Customers[ID]", "Extra[ID]")] {
+        let mut s = orders();
+        let m = "#table(type table [ID = number, Note = text], {{1, \"a\"}, {2, \"b\"}})";
+        s.execute("table.import", &json!({"name": "Extra", "m": m}))
+            .unwrap();
+        s.execute(
+            "relationship.add",
+            &json!({"from": from, "to": to, "from_cardinality": "one", "to_cardinality": "one", "cross_filter": "both"}),
+        )
+        .unwrap();
+        assert!(unmatched(&mut s).is_empty(), "{from} {:?}", unmatched(&mut s));
+    }
+}
+
+/// A table that only links two others repeats its values on purpose (a customer's several accounts): no warning. The
+/// same relationship to a table with something to add up is one (G602).
+#[test]
+fn a_bridge_table_related_many_to_many_is_no_warning() {
+    let warned = |bridge: &str| {
+        let mut s = Session::new();
+        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        run("model.new", json!({"name": "Bank"}));
+        for (name, m) in [
+            (
+                "Customers",
+                "#table(type table [Customer = text], {{\"A\"}, {\"B\"}})",
+            ),
+            (
+                "Balances",
+                "#table(type table [Account = number, Amount = number], {{1, 10}, {1, 20}, {2, 5}})",
+            ),
+            ("Holders", bridge),
+        ] {
+            run("table.import", json!({"name": name, "m": m}));
+        }
+        run(
+            "relationship.add",
+            json!({"from": "Holders[Customer]", "to": "Customers[Customer]"}),
+        );
+        run(
+            "relationship.add",
+            json!({"from": "Balances[Account]", "to": "Holders[Account]",
+                   "from_cardinality": "many", "to_cardinality": "many"}),
+        );
+        let v = run("model.validate", json!({}));
+        let list = v["warnings"].as_array().cloned().unwrap_or_default();
+        list.iter().any(|w| w["kind"] == "many_to_many")
+    };
+    assert!(!warned(
+        "#table(type table [Customer = text, Account = number], {{\"A\", 1}, {\"B\", 1}, {\"A\", 2}})"
+    ));
+    assert!(warned(
+        "#table(type table [Customer = text, Account = number, Fee = number], {{\"A\", 1, 2}, {\"B\", 1, 2}})"
+    ));
+}

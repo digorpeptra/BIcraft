@@ -43,7 +43,25 @@ pub(crate) struct Imported {
     pub info: Value,
 }
 
+/// Why a workbook was not read: with the memory limit `limit` its caps follow, what to do about it.
+fn too_large(e: &bicraft_powerpivot::Error, limit: Option<usize>) -> String {
+    let full = bicraft_powerpivot::Limits::default() == crate::sandbox::workbook_limits(limit);
+    match (e, limit) {
+        (bicraft_powerpivot::Error::Limit(_), Some(limit)) if !full => format!(
+            "{e}: its data model takes at most a quarter of the memory limit of {} (BICRAFT_MEMORY_LIMIT; closing other \
+             programs gives BIcraft more memory)",
+            bicraft_mem::size_text(limit)
+        ),
+        _ => e.to_string(),
+    }
+}
+
 pub(crate) fn open(path: &Path) -> Result<Imported, String> {
+    open_within(path, bicraft_mem::limit())
+}
+
+/// [`open`] under the memory limit `limit`.
+fn open_within(path: &Path, limit: Option<usize>) -> Result<Imported, String> {
     // the file's name only: callers (the app, `file.convert`) already name the full path
     let name = path.file_name().map_or_else(
         || path.display().to_string(),
@@ -55,8 +73,8 @@ pub(crate) fn open(path: &Path) -> Result<Imported, String> {
         return Err(at(&format!("{size} bytes, more than a workbook bicraft imports")));
     }
     let bytes = std::fs::read(path).map_err(|e| at(&e))?;
-    let wb = bicraft_powerpivot::read_workbook(&bytes, &bicraft_powerpivot::Limits::default())
-        .map_err(|e| at(&e))?;
+    let wb = bicraft_powerpivot::read_workbook(&bytes, &crate::sandbox::workbook_limits(limit))
+        .map_err(|e| at(&too_large(&e, limit)))?;
     drop(bytes);
     let mut model = wb.model;
     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {

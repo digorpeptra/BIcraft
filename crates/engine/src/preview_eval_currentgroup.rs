@@ -1,4 +1,4 @@
-//! `GROUPBY` of rows held by column (`docs/storage-engine.md`, "Columns made of an expression"): the groups are
+//! `GROUPBY` of rows held by column (`docs/dev/engine.md`, "Columns made of an expression"): the groups are
 //! the combinations of the codes of its columns, numbered in the order of their first rows, and an iterator over
 //! `CURRENTGROUP()` whose body is a column of the rows is added up for all the groups in one pass, on the
 //! worker pool. An expression of such iterators (`DIVIDE(SUMX(CURRENTGROUP(), [v]), COUNTX(CURRENTGROUP(),

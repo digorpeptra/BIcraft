@@ -611,8 +611,10 @@ pub(crate) fn entra_source(
         conn: None,
         pool: pool.clone(),
         key: None,
+        told: None,
         listings: HashMap::new(),
         tables: HashMap::new(),
+        keys: HashMap::new(),
     }
 }
 

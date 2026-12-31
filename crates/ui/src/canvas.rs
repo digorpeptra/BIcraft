@@ -103,7 +103,7 @@ impl Handle {
         pos2(r.min.x + r.width() * fx, r.min.y + r.height() * fy)
     }
 
-    fn cursor(self) -> CursorIcon {
+    pub(crate) fn cursor(self) -> CursorIcon {
         match self {
             Handle::N | Handle::S => CursorIcon::ResizeVertical,
             Handle::E | Handle::W => CursorIcon::ResizeHorizontal,
@@ -240,6 +240,9 @@ fn live_every(app: &App) -> f64 {
     (ms * 5.0 / 1000.0).clamp(LIVE_EVERY, 1.0)
 }
 
+/// The live drawings whose rectangles are known.
+const LIVE_KNOWN: usize = 8;
+
 /// The view key of live drawings (its high bit; the rest a hash of the rectangles).
 const LIVE_VIEW: u64 = 1 << 62;
 
@@ -332,8 +335,12 @@ pub struct Item {
 
 /// The page shown: its name, size and visuals.
 pub fn page_items(app: &App) -> Option<(String, Vec2, Vec<Item>)> {
-    let snap = &app.loaded.as_ref()?.snap;
-    let page = snap.pointer(&format!("/report/pages/{}", app.active_page()))?;
+    items_of(&app.loaded.as_ref()?.snap, app.active_page())
+}
+
+/// [`page_items`] of page `at` of `snap`.
+fn items_of(snap: &Value, at: usize) -> Option<(String, Vec2, Vec<Item>)> {
+    let page = snap.pointer(&format!("/report/pages/{at}"))?;
     let name = page.get("name")?.as_str()?.to_string();
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite());
     let size = vec2(
@@ -457,6 +464,22 @@ pub(crate) fn hit(items: &[Item], p: Pos2) -> Option<&Item> {
         .iter()
         .filter(|i| i.pickable && i.rect.contains(p))
         .max_by(|a, b| a.z.total_cmp(&b.z))
+}
+
+/// The visual a click of the editor at screen point `p` selects, on the page as it is drawn.
+pub(crate) fn at_screen(app: &App, p: Pos2) -> Option<String> {
+    let placed = app.placed.filter(|q| q.zoom > 0.0 && q.rect.contains(p))?;
+    if app.chrome.reading() {
+        return None;
+    }
+    // (the phone canvas is drawn of a snapshot of its own)
+    let snap = match crate::mobile::drawn(app) {
+        true => crate::mobile::drawn_of(app)?,
+        false => &app.loaded.as_ref()?.snap,
+    };
+    let (_, _, items) = items_of(snap, app.active_page())?;
+    let at = ((p - placed.rect.min) / placed.zoom).to_pos2();
+    hit(&items, at).map(|i| i.name.clone())
 }
 
 /// The groups above visual `name`, outermost first, then `name` itself (bounded, cycles cut).
@@ -585,7 +608,12 @@ pub fn pointer(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
         && !crate::press::page_left(app)
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        let at = hit(&items, to_report(pos)).map(|i| i.name.clone());
+        // (one moved by somebody else during the press is still the one clicked)
+        let pressed = crate::press::clicked_visual(app).filter(|_| resp.clicked());
+        let at = match pressed {
+            Some(v) => v.filter(|v| names.contains(*v)).map(str::to_string),
+            None => hit(&items, to_report(pos)).map(|i| i.name.clone()),
+        };
         match at {
             Some(n) if ctrl && resp.clicked() => {
                 // Ctrl+click adds or removes the visual's outermost group (or what of its
@@ -1281,8 +1309,14 @@ pub(crate) fn live(app: &mut App, now: f64) -> Option<(crate::source::Loaded, u6
                 let view = LIVE_VIEW | (h.finish() >> 2);
                 app.canvas.live_drawn.retain(|(v, _)| *v != view);
                 app.canvas.live_drawn.push((view, rects.clone()));
-                if app.canvas.live_drawn.len() > 8 {
-                    let _ = app.canvas.live_drawn.remove(0);
+                // the one on screen stays known however many are made before the next is drawn:
+                // without its rectangles the visuals would lose their content
+                let on_screen = app.shown.as_ref().map(|(k, _)| k.view);
+                let drawn = &mut app.canvas.live_drawn;
+                if drawn.len() > LIVE_KNOWN
+                    && let Some(old) = drawn.iter().position(|(v, _)| on_screen != Some(*v))
+                {
+                    let _ = drawn.remove(old);
                 }
                 app.canvas.live = Some(Live {
                     seq: l.seq,
@@ -1330,6 +1364,14 @@ pub(crate) fn live_behind(app: &App, now: f64) -> Option<f64> {
 /// Whether `view` is one of the latest live drawings of a resize.
 pub(crate) fn is_live_view(app: &App, view: u64) -> bool {
     view & LIVE_VIEW != 0 && app.canvas.live_drawn.iter().any(|(v, _)| *v == view)
+}
+
+/// Whether the live drawing on screen stays while the page of snapshot `seq` is drawn after a
+/// release: the older drawing of the page itself has the resized visuals at their old size.
+pub(crate) fn keeps_live(app: &App, page: usize, seq: u64) -> bool {
+    let on_screen = app.shown.as_ref().map(|(k, _)| *k);
+    app.canvas.resized.is_some()
+        && on_screen.is_some_and(|k| k.page == page && k.seq < seq && is_live_view(app, k.view))
 }
 
 /// Where the live drawing on screen has the resized visuals (report pixels), when the page
@@ -2027,6 +2069,7 @@ pub fn pasted(app: &mut App, v: &Value) {
             w = warnings
         )
     };
+    crate::fields_dialog::after_paste(app, v);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -165,7 +165,7 @@ pub fn query(sql: &str) -> Result<Vec<u8>, ConnectError> {
 
 /// A parameter bound to a statement: its type (0: left for the server to infer from where the
 /// parameter stands, as for a quoted constant) and its value in text format (`None`: NULL).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Param {
     pub type_oid: u32,
     pub value: Option<Vec<u8>>,

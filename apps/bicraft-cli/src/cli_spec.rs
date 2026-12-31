@@ -21,7 +21,7 @@ pub(crate) struct Sub {
     /// A command line that works (`tests/misuse/examples.rs` runs each).
     pub example: &'static str,
     /// Whether the last of a repeated option counts, as for the servers: their charts append
-    /// `extraArgs` to the arguments they write (docs/kubernetes.md).
+    /// `extraArgs` to the arguments they write (docs/server/kubernetes.md).
     pub last_wins: bool,
     /// Whether the arguments are git's, never options of ours.
     pub raw: bool,
@@ -44,7 +44,7 @@ const fn sub(
     }
 }
 
-/// The authentication flags `serve` and `controller` share (docs/auth.md).
+/// The authentication flags `serve` and `controller` share (docs/server/auth.md).
 macro_rules! auth_flags {
     () => {
         "[--auth-config FILE] [--public-url URL] [--allow-host HOST]... \
@@ -96,7 +96,7 @@ pub(crate) const SUBS: &[Sub] = &[
         ..sub(
             "refresh",
             &[
-                "PATH [--allow-connector databricks]... [--table TABLE]... [--external-links] \
+                "PATH [--allow-connector databricks]... [--table TABLE]... [--external-links | --no-external-links] \
                [--data-root DIR] [--backup] [--full] [--apply-refresh-policy] \
                [--effective-date YYYY-MM-DD] [--partition NAME]...",
             ],
@@ -185,7 +185,7 @@ pub(crate) const SUBS: &[Sub] = &[
            [--no-dependencies] [--no-relationships] [--allow-broken] [--dry-run] [--no-backup] [--json]",
         ],
         "Copies objects from SOURCE into TARGET with what they use, then saves TARGET. Selectors are names, \
-         Table[Name] or * ? patterns (docs/mcp.md, Importing objects).",
+         Table[Name] or * ? patterns (docs/agents/mcp.md, Importing objects).",
         "bicraft-cli import model-new.bim sales.pbip --measure Profit --dry-run",
     ),
     sub(
@@ -252,7 +252,7 @@ pub(crate) const SUBS: &[Sub] = &[
             "[PATH] [--tests FILE] [--format text|json|junit|sarif] [-o|--output FILE] \
            [--fail-on error|warning]",
         ],
-        "CI quality gates from bicraft.tests.yaml (docs/ci-tests.md); exit 0 passed, 1 a test failed, 2 \
+        "CI quality gates from bicraft.tests.yaml (docs/agents/ci-tests.md); exit 0 passed, 1 a test failed, 2 \
          usage error, invalid test file or unreadable project. PATH: a .pbip, project folder, .pbix, .pbit \
          or model.bim (default: the current folder); --tests: the test file (default: bicraft.tests.yaml, \
          .yml or .json next to the project); --output: write the report to FILE, the text summary still \
@@ -263,7 +263,7 @@ pub(crate) const SUBS: &[Sub] = &[
     sub(
         "sources",
         &["PATH"],
-        "The M data sources (JSON): files, folders, databases, Databricks, web (docs/sources-env.md).",
+        "The M data sources (JSON): files, folders, databases, Databricks, web (docs/guide/sources-env.md).",
         "bicraft-cli sources sales.pbip",
     ),
     sub(
@@ -294,14 +294,14 @@ pub(crate) const SUBS: &[Sub] = &[
     sub(
         "mcp",
         &["[--view] [--view-port N] [--open] [--lang TAG] [--no-open-button] [--read-only] [--ui html|egui]"],
-        "The MCP server on standard input and output (docs/mcp.md). --view, or any other option here: the \
+        "The MCP server on standard input and output (docs/agents/mcp.md). --view, or any other option here: the \
          live viewer too.",
         "bicraft-cli mcp",
     ),
     sub(
         "lsp",
         &["[--model PATH]"],
-        "The language server on standard input and output for .tmdl, .dax and .m files (docs/lsp.md).",
+        "The language server on standard input and output for .tmdl, .dax and .m files (docs/agents/lsp.md).",
         "bicraft-cli lsp --model sales.pbip",
     ),
     Sub {
@@ -323,27 +323,27 @@ pub(crate) const SUBS: &[Sub] = &[
                  [--max-viewers N] [--viewer-logins-dir DIR] [--font-dir DIR]... [--max-concurrent-reads N] \
                  [--max-waiting-reads N] [--max-views-per-user N] [--max-views N] [--view-idle SECS] [--recovery-dir DIR] \
                  [--allow-autosave] [--read-only] [--viewer-control] [--viewer-control-file FILE] \
-                 [--local-offset ±HH:MM|MIN|UTC|machine]"
+                 [--local-offset ±HH:MM|MIN|ZONE|UTC|machine]"
             )],
             "MCP over Streamable HTTP, revision 2026-07-28, at /w/<WORKSPACE>/mcp, one workspace per subfolder \
              of DIR, tool paths confined to it; loopback only unless an authentication mode is configured \
-             (docs/auth.md). Files at /w/<WORKSPACE>/files/, the live viewer at /w/<WORKSPACE>/view/ (private \
+             (docs/server/auth.md). Files at /w/<WORKSPACE>/files/, the live viewer at /w/<WORKSPACE>/view/ (private \
              views; readers see saved files; --ui html: the HTML page the app replaced, for this version \
              only). --lang: the language of the words in a report's visuals for a reader whose browser, page or \
              embed token gives none. --connect-near, with --allow-network: an address of this machine or its link the \
              connectors may reach. --proxy: the network's proxy for web requests (else HTTPS_PROXY, HTTP_PROXY, \
-             ALL_PROXY and NO_PROXY; its sign-in in BICRAFT_PROXY_USER and BICRAFT_PROXY_PASSWORD; docs/proxy.md). \
+             ALL_PROXY and NO_PROXY; its sign-in in BICRAFT_PROXY_USER and BICRAFT_PROXY_PASSWORD; docs/guide/proxy.md). \
              --viewer-control: the UI control channel relayed to editors' app pages; --read-only: every \
              caller a reader, nothing written (read replicas of one folder). Probes /healthz and /readyz, \
              graceful drain on SIGTERM or Ctrl+C, exit 3 when it cut requests or dropped unsaved changes \
-             (docs/web-deployment.md). An option given twice counts as given last.",
+             (docs/server/web-deployment.md). An option given twice counts as given last.",
             "bicraft-cli serve --root workspaces",
         )
     },
     sub(
         "serve token create",
         &["--name NAME [--role ROLE]... [--group GROUP]..."],
-        "A new API token, shown once, and its entry for the tokens file (docs/auth.md).",
+        "A new API token, shown once, and its entry for the tokens file (docs/server/auth.md).",
         "bicraft-cli serve token create --name ci --role agent",
     ),
     sub(
@@ -358,7 +358,7 @@ pub(crate) const SUBS: &[Sub] = &[
             "--secret-file FILE --workspace ID --file PATH [--ttl SECS] [--role ROLE]... [--user NAME] \
            [--custom-data TEXT] [--allow-export pdf|data]... [--lang TAG]",
         ],
-        "A short-lived embed token for one report, reader access (docs/embedding.md).",
+        "A short-lived embed token for one report, reader access (docs/server/embedding.md).",
         "bicraft-cli serve token embed --secret-file embed.key --workspace sales --file sales.pbip",
     ),
     sub(
@@ -377,7 +377,7 @@ pub(crate) const SUBS: &[Sub] = &[
                 auth_flags!()
             )],
             "The Kubernetes workspace controller: reconciles BicraftWorkspace resources, gateway with wake on \
-             request and idle scale to zero, admin API (docs/kubernetes.md). --lease: one of several \
+             request and idle scale to zero, admin API (docs/server/kubernetes.md). --lease: one of several \
              controllers, of which the one that holds the Kubernetes Lease NAME acts and the others stand by. \
              Exit 3 when the end of the grace period cut connections, 4 when another controller took the \
              lease. An option given twice counts as given last.",
@@ -435,11 +435,12 @@ pub(crate) const SUBS: &[Sub] = &[
         &[
             "PATH [--port N] [--open] [--data-root DIR] [--lang TAG] [--culture NAME] \
            [--as-of YYYY-MM-DD] [--cache-abf CACHE.abf] [--no-open-button] [--read-only] \
-           [--ui html|egui] [--control] [--control-file FILE] [--font-dir DIR]...",
+           [--ui html|egui] [--control] [--control-file FILE] [--font-dir DIR]... [--play TIME]",
         ],
-        "The desktop app's UI in the browser at /app/, read again when the file changes (docs/webui.md). \
-         --ui html: the HTML page it replaced, removed in a later version; --control: the UI control channel \
-         relayed to that page, its token in an owner-only file.",
+        "The desktop app's UI in the browser at /app/, read again when the file changes (docs/dev/interface.md). \
+         --ui html: the HTML page it replaced, removed in 0.17.0; --control: the UI control channel \
+         relayed to that page, its token in an owner-only file; --play: the pages one after the other in a \
+         loop, TIME each (20s, 2m, 1h).",
         "bicraft-cli view sales.pbip --port 8080",
     ),
     sub(
@@ -450,7 +451,7 @@ pub(crate) const SUBS: &[Sub] = &[
         ],
         "Drives a running app through its control channel: bicraft --control, bicraft-cli view --control, \
          bicraft-cli serve --viewer-control (credential: BICRAFT_SERVER_TOKEN). `bicraft-cli ui methods` \
-         lists the methods; `ui command ID [PARAMS-JSON]` runs an engine command (docs/desktop.md).",
+         lists the methods; `ui command ID [PARAMS-JSON]` runs an engine command (docs/dev/interface.md).",
         "bicraft-cli ui ui.screenshot --out shot.png",
     ),
     sub(
@@ -461,7 +462,7 @@ pub(crate) const SUBS: &[Sub] = &[
            [--format-culture NAME] [--text-json] [--lcd-text] [--high-contrast] [--as-of YYYY-MM-DD] \
            [--cache-abf CACHE.abf] [--fail-on-empty] [--key-influencers placeholder|estimate]",
         ],
-        "The report's pages as PNG files. --fail-on-empty: exit 1 when a visual has no data (docs/render.md).",
+        "The report's pages as PNG files. --fail-on-empty: exit 1 when a visual has no data (docs/dev/render.md).",
         "bicraft-cli render sales.pbip --out pages",
     ),
     sub(
@@ -507,7 +508,7 @@ pub(crate) const SUBS: &[Sub] = &[
     sub(
         "completions",
         &["bash|zsh|fish|powershell"],
-        "A completion script for the shell (docs/cli.md, Shell completions).",
+        "A completion script for the shell (docs/agents/cli.md, Shell completions).",
         "bicraft-cli completions bash",
     ),
     sub(
@@ -552,4 +553,4 @@ pub(crate) const SHARED: &str = "\
       translations, or the model's own, shows the stored names and a warning)";
 
 pub(crate) const EXIT_CODES: &str =
-    "Exit codes: 0 success/valid, 1 invalid or a command failed, 2 usage or I/O error (docs/cli.md).";
+    "Exit codes: 0 success/valid, 1 invalid or a command failed, 2 usage or I/O error (docs/agents/cli.md).";

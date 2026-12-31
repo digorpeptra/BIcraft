@@ -158,7 +158,7 @@ fn slicer_clicks_follow_desktop_and_never_touch_the_report() {
         json!(["Wheels"])
     );
     // the slicer is not filtered by its own selection; its blank item is the sales of Kite, which has
-    // no product row (`VALUES`, docs/interaction-oracle.md rule 3)
+    // no product row (`VALUES`, docs/dev/interaction-oracle.md rule 3)
     assert_eq!(
         rows_of(&snap, &slicer),
         vec![json!([null]), json!(["Toys"]), json!(["Wheels"])]
@@ -1196,7 +1196,7 @@ fn exported_rows(s: &mut Session, visual: &str) -> u64 {
         .unwrap_or_else(|| panic!("no row count in {r}"))
 }
 
-/// Desktop 2.161.732.0 (docs/render.md, "Titles, line width, action buttons and single select"):
+/// Desktop 2.161.732.0 (docs/dev/render.md, "Slicers"):
 /// a single-select slicer with nothing selected selects its first item, and the page's other
 /// visuals show only that item's rows, in the snapshot and in the export alike. A multi-select
 /// slicer with nothing selected filters nothing; a reader's click replaces the item; the report

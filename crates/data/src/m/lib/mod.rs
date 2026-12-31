@@ -32,6 +32,7 @@ pub(crate) mod host;
 pub(crate) mod infer;
 pub(crate) mod list;
 pub(crate) mod list_more;
+pub(crate) mod lookup;
 pub(crate) mod misc;
 pub(crate) mod misc_more;
 pub(crate) mod native_query;
@@ -53,6 +54,7 @@ pub(crate) mod spatial;
 pub(crate) mod table;
 pub(crate) mod table_more;
 pub(crate) mod text;
+pub(crate) mod totals;
 pub(crate) mod traits;
 pub(crate) mod types;
 pub(crate) mod unfold;
@@ -355,6 +357,9 @@ pub(crate) fn constant(name: &str, interp: &Interp) -> Option<Value> {
         "SparkProtocol.Azure" | "HiveProtocol.Standard" => Some(num(1.0)),
         "SparkProtocol.HTTP" | "HiveProtocol.HTTP" => Some(num(2.0)),
         "SparkProtocol.Type" | "HiveProtocol.Type" => ty(Kind::Number),
+        // (Learn, *ODataOmitValues.Type*: a text)
+        "ODataOmitValues.Nulls" => Some(Value::text("nulls")),
+        "ODataOmitValues.Type" => ty(Kind::Text),
         "Number.PI" => Some(num(std::f64::consts::PI)),
         "Number.E" => Some(num(std::f64::consts::E)),
         "Number.Epsilon" => Some(num(f64::from_bits(1))),

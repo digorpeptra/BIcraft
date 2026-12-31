@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Queries of the skewed variant of the engine bench (`engine-bench gen --variant skew`; docs/benchmarks.md, section \"Big dimension and skewed data\"): Zipf-like keys (100,000 products, customers and stores: a few huge groups, many tiny ones), sales in date order with mostly one unit and no discount (long runs), an order number per few lines (high-cardinality text in the fact), anonymous sales (blank customer). Every query has a full ORDER BY, or a single row.",
+  "note": "Queries of the skewed variant of the engine bench (`engine-bench gen --variant skew`; docs/dev/benches.md, section \"Big dimension and skewed data\"): Zipf-like keys (100,000 products, customers and stores: a few huge groups, many tiny ones), sales in date order with mostly one unit and no discount (long runs), an order number per few lines (high-cardinality text in the fact), anonymous sales (blank customer). Every query has a full ORDER BY, or a single row.",
   "queries": [
     {"id": "S01", "kind": "bar", "title": "SUMMARIZECOLUMNS by category (skewed products)", "dax": "EVALUATE SUMMARIZECOLUMNS(Produit[Categorie], \"CA\", [CA], \"Qte\", [Qte]) ORDER BY Produit[Categorie]"},
     {"id": "S02", "kind": "table", "title": "Table by product, 100,000 products (TOPN 501)", "dax": "EVALUATE TOPN(501, SUMMARIZECOLUMNS(Produit[Produit], \"CA\", [CA], \"Qte\", [Qte]), [CA], DESC, Produit[Produit], ASC) ORDER BY [CA] DESC, Produit[Produit]"},

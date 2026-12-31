@@ -252,7 +252,8 @@ fn connector_of(s: &Session, flavor: Flavor) -> Result<Arc<PostgresConnector>, S
             )
         }
     };
-    Ok(Arc::new(c.with_pool(s.pg_pool.clone())))
+    let c = c.with_pool(s.pg_pool.clone());
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: postgresql | vertica | datavirtuality, server, user, password?,
@@ -260,7 +261,15 @@ fn connector_of(s: &Session, flavor: Flavor) -> Result<Arc<PostgresConnector>, S
 pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> Result<Value, String> {
     allow(
         p,
-        &["kind", "server", "authentication", "user", "password", "clear"],
+        &[
+            "kind",
+            "server",
+            "authentication",
+            "user",
+            "password",
+            "ca_file",
+            "clear",
+        ],
     )?;
     let (kind, label) = (flavor.kind(), flavor.label());
     let server = str_param(p, "server")?;
@@ -304,6 +313,14 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value, flavor: Flavor) -> 
         return Err(format!(
             "`password` is longer than {MAX_PASSWORD} characters or holds a NUL character"
         ));
+    }
+    if let Some(roots) = crate::source_settings::authority(p)? {
+        let mut settings = match &s.pg_settings {
+            Some(st) => st.clone(),
+            None => Settings::from_env()?,
+        };
+        crate::source_settings::trust(&mut settings.extra_roots, roots);
+        s.pg_settings = Some(settings);
     }
     let c = Credential {
         user: user.to_string(),

@@ -70,7 +70,7 @@ pub(crate) fn check(s: &Session, r: &Report, evaluate: bool) -> Found {
         on: false,
         main: false,
         only: &HashSet::new(),
-        shown_page: false,
+        pages: preview::PagesAsked::Every,
         last: None,
     };
     // (a visual without its data was not reached)

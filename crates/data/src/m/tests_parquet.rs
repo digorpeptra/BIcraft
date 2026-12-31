@@ -337,7 +337,7 @@ fn packed_columns_are_the_evaluators_values() {
                 chunks.push(c);
                 Ok(())
             };
-            let whole = super::load_m_chunks(&query, &opts, &mut sink).unwrap();
+            let whole = super::fast_chunks(&query, &opts, &mut sink).unwrap();
             assert!(matches!(whole, super::Chunked::Streamed { .. }), "{query}");
             if query == doc {
                 let cells = |c: &crate::Chunk| {
@@ -403,7 +403,7 @@ fn rows_given_on_by_blocks_take_few_steps() {
             read += chunk.row_count();
             Ok(())
         };
-        super::load_m_chunks(expr, opts, &mut sink).map(|c| match c {
+        super::fast_chunks(expr, opts, &mut sink).map(|c| match c {
             super::Chunked::Streamed { rows, .. } => assert_eq!(rows, 4_000),
             super::Chunked::Whole(_) => panic!("not read by blocks"),
         })?;
@@ -419,6 +419,29 @@ fn rows_given_on_by_blocks_take_few_steps() {
     assert!(refused(by_blocks(endless, &opts).unwrap_err()));
     opts.limits.max_steps = 50;
     assert!(refused(by_blocks(&file, &opts).unwrap_err()));
+}
+
+/// G464: a receiver of rows that panics ends the load with an error; the threads that read ahead waited for ever.
+#[test]
+fn a_receiver_that_panics_ends_the_load() {
+    let rows = 40_000i64;
+    let bytes = File::new()
+        .group_rows(200)
+        .column(C::int64("Id", (0..rows).map(Some).collect()).required())
+        .to_bytes();
+    let (_dir, opts, p) = setup(&bytes);
+    let file = format!(
+        "let Source = Parquet.Document(File.Contents(\"{p}\")), Typed = Table.TransformColumnTypes(Source, \
+         {{{{\"Id\", Int64.Type}}}}, \"en-US\") in Typed"
+    );
+    let (tx, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut sink = |_: crate::Chunk| -> Result<(), Error> { panic!("the receiver") };
+        let load = std::panic::AssertUnwindSafe(|| super::fast_chunks(&file, &opts, &mut sink).is_ok());
+        let _ = tx.send(std::panic::catch_unwind(load).unwrap_or(false));
+    });
+    let loaded = ended.recv_timeout(std::time::Duration::from_secs(20));
+    assert_eq!(loaded, Ok(false), "the load goes on without its receiver");
 }
 
 /// A file with nested columns: records, lists and maps in the editor, left out of a load as a binary

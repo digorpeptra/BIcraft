@@ -34,19 +34,19 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         input,
         "labels",
         opt_num(o, "fontSize", 8.0, 20.0, k.value),
-        k.label,
+        &k.label,
     );
-    let tg = text_in(input, "legend", k.name, k.label);
-    let tx = text_in(input, "x", k.tick, k.text);
-    let ty = text_in(input, "y", k.tick, k.text);
+    let tg = text_in(input, "legend", k.name, &k.label);
+    let tx = text_in(input, "x", k.tick, &k.text);
+    let ty = text_in(input, "y", k.tick, &k.text);
     let show_labels = tl.shown(opt_bool(o, "showLabels", true));
     let show_legend = tg.shown(opt_bool(o, "showLegend", true));
     let place = legend_place(input, "Top", w, h);
     let legend_top = place != "Bottom";
     let lg_title = legend_title(input, 1);
     // the axis titles, drawn when their card's Title switch is on: the fields' names
-    let txt = text_in(input, "xTitle", k.tick, k.text);
-    let tyt = text_in(input, "yTitle", k.tick, k.text);
+    let txt = text_in(input, "xTitle", k.tick, &k.text);
+    let tyt = text_in(input, "yTitle", k.tick, &k.text);
     let titled = |t: &TextOpts, f: usize| {
         if t.shown(false) && room::titled(h) {
             names_of(input, &[f])
@@ -71,6 +71,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     out.cuts.add("Series grouped as Other: {0}", more_series);
     // the values below zero, and whether there is a value
     let (mut negative, mut any) = (0, false);
+    let several = rows.len() > 1;
     let mut cats: Vec<String> = Vec::new();
     let mut series: Vec<String> = Vec::new();
     // (value, first row, highlighted part) by category, then series; the part is `None` when
@@ -121,6 +122,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     out.cuts.add("Negative values not drawn: {0}", negative);
+    out.cuts.sums(input, several);
     if !cell.iter().flatten().flatten().any(|c| c.0 > 0.0) {
         out.cuts.nothing(any);
         return out;
@@ -258,6 +260,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     if pw < 8.0 || ph < 8.0 {
         return out;
     }
+    out.chart = Some([x0, y0, pw, ph]);
     plot_back(&mut out.prims, o, x0, y0, pw, ph);
     let axis = axis_ink(o, &k);
     let every = room::every(5, ph / 4.0, ty.set.size + 1.0);
@@ -266,7 +269,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         grid_line(&mut out.prims, o, &k, x0, y, x1, y);
         if show_y && i % every == 0 {
             out.prims.push(dressed(
-                text(x0 - 4.0, y, pct_label(t, 0, lang), ty.set.size, k.text, "end"),
+                text(x0 - 4.0, y, pct_label(t, 0, lang), ty.set.size, &k.text, "end"),
                 &ty,
             ));
         }
@@ -292,7 +295,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 y0 - 9.0,
                 pct_label(t, 0, lang),
                 k.tick - 1.0,
-                k.text,
+                &k.text,
                 anchor,
             ));
         }
@@ -348,7 +351,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     .unwrap_or_else(|| k.color(0));
                 // the gap under every segment but the lowest, when the segment keeps 2 px
                 let g = if !lowest && sh - gap >= 2.0 { gap } else { 0.0 };
-                let tile = outlined(k.tile(x, base - sh, inner, sh - g, &color, corner, true), o, &k);
+                let tile = k
+                    .tile(x, base - sh, inner, sh - g, &color, corner, true)
+                    .marked(crate::identity::Mark::Tile);
+                let tile = outlined(tile, o, &k);
                 let top = match &tile {
                     Prim::Rect { deco, .. } if !deco.grad.is_empty() => deco.grad.clone(),
                     _ => color.clone(),
@@ -364,6 +370,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     out.hit(row, extra);
                     out.prims.push(
                         k.tile(x, base - g - hp, inner, hp, &color, corner, true)
+                            .marked(crate::identity::Mark::Tile)
                             .inked(Ink::Hatch(si)),
                     );
                 }
@@ -401,7 +408,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                         y1 + 9.0 + (tx.set.size - k.tick) / 2.0 + n as f64 * (tx.set.size + 2.0),
                         line,
                         tx.set.size,
-                        k.text,
+                        &k.text,
                         "middle",
                     ),
                     &tx,

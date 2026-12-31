@@ -2,7 +2,7 @@
 //! holds, and what a running total carries from a day to the next (`preview_eval_sweep.rs`).
 //! Role: aggregate number
 
-use super::super::{V, currency, spread};
+use super::super::{Scale, V, currency, deviation, spread};
 use super::{Acc, Agg, ColData, ColId, Engine, Fail, scan};
 
 /// The groups added so far.
@@ -14,6 +14,9 @@ pub(super) enum Total {
     Exact(bool, i128, u64),
     /// The exact sum of doubles, in the unit of their grid, and how many.
     Real(scan::Grid, i128, u64),
+    /// How many numbers, their exact sum and that of their squares ([`Acc::Moments`]): apart, for a total is kept for
+    /// every cell and nearly none is of these.
+    Moments(Scale, Box<scan::Moments>),
     /// The least or largest rank.
     Rank(Option<u32>),
     /// The rows of each code.
@@ -24,9 +27,13 @@ impl Total {
     /// Whether the groups of `acc` give `agg` by adding them one after another.
     pub(super) fn carries(agg: Agg, acc: &Acc) -> bool {
         match acc {
-            Acc::Rows(_) | Acc::Blanks(_) | Acc::Cur(_) | Acc::Int(_) | Acc::Real(..) | Acc::Ranks { .. } => {
-                true
-            }
+            Acc::Rows(_)
+            | Acc::Blanks(_)
+            | Acc::Cur(_)
+            | Acc::Int(_)
+            | Acc::Real(..)
+            | Acc::Moments(..)
+            | Acc::Ranks { .. } => true,
             // (a median and a percentile keep the values in their order: [`super::running`])
             Acc::Hist(..) | Acc::Counts(..) => !matches!(agg, Agg::Median | Agg::Percentile(_)),
             Acc::Distinct(_) | Acc::Sparse(_) | Acc::Numbers(..) | Acc::Value(_) | Acc::Values(_) => false,
@@ -39,6 +46,7 @@ impl Total {
             Acc::Cur(_) => Total::Exact(true, 0, 0),
             Acc::Int(_) => Total::Exact(false, 0, 0),
             Acc::Real(grid, _) => Total::Real(*grid, 0, 0),
+            Acc::Moments(grid, _) => Total::Moments(*grid, Box::default()),
             Acc::Ranks { .. } => Total::Rank(None),
             Acc::Hist(h, _) => Total::Values(vec![0; h.card]),
             Acc::Counts(k, _) => Total::Values(vec![0; k.card()]),
@@ -65,6 +73,11 @@ impl Total {
                 let (x, k) = v.get(g);
                 *sum = sum.saturating_add(x);
                 *n = n.saturating_add(k);
+            }
+            (Total::Moments(_, all), Acc::Moments(_, v)) => {
+                if let Some(own) = v.get(g) {
+                    all.merge(own);
+                }
             }
             (Total::Rank(best), Acc::Ranks { min, max, seen, .. }) => {
                 if seen.get(g).copied().unwrap_or(false) {
@@ -140,6 +153,7 @@ impl Engine<'_, '_> {
                     _ => V::Num(total),
                 }
             }
+            Total::Moments(grid, all) => return deviation(agg, all, *grid),
             Total::Rank(Some(r)) => {
                 let order = match acc {
                     Acc::Ranks { order, .. } => order.as_ref(),

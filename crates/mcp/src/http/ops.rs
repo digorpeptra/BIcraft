@@ -1,5 +1,5 @@
 //! Operations of `bicraft-cli serve`: the probes, the graceful drain, the idle close of workspaces
-//! and the lazy reopen of their file (`docs/web-deployment.md`, "Operating `bicraft-cli serve`").
+//! and the lazy reopen of their file (`docs/dev/web-deployment.md`, "Probes, stop and idle close").
 //!
 //! - `GET /healthz` (liveness) answers 200 while the accept loop dispatches connections, and
 //!   `GET /readyz` (readiness) 200 unless the server drains (or, with
@@ -279,7 +279,7 @@ impl Reopen {
         &self.path
     }
 
-    /// The file a reader's `file.open` names (`docs/auth.md`, "Roles": a reader's open is
+    /// The file a reader's `file.open` names (`docs/dev/auth.md`, "What readers read": its open is
     /// private), each path resolved by the workspace sandbox exactly as `file.open` would, so the
     /// key matches [`Reopen::of`] of a session that opened it. Unknown parameters and paths the
     /// sandbox refuses are errors (nothing is read yet).

@@ -1,5 +1,5 @@
 //! `cargo xtask lang`: the catalogue files behind the interface's languages
-//! (`crates/ui/lang/<tag>.json`, docs/translating.md).
+//! (`crates/ui/lang/<tag>.json`, docs/dev/translating.md).
 //!
 //! `cargo xtask lang` collects every phrase of the interface ([`extract`]) into `template.json`,
 //! adds the missing ones to each language's file, writes `fr.json` from the French in the code,
@@ -561,7 +561,7 @@ fn template(code: &[Phrase]) -> Catalogue {
     let mut c = Catalogue::new("", "");
     c.head.insert(
         "about".into(),
-        json!("Every phrase of the interface, written by `cargo xtask lang`. Start a language with `cargo xtask lang --new TAG NAME`; docs/translating.md."),
+        json!("Every phrase of the interface, written by `cargo xtask lang`. Start a language with `cargo xtask lang --new TAG NAME`; docs/dev/translating.md."),
     );
     c.phrases = code.iter().map(|p| p.entry(p.blank("en"))).collect();
     c

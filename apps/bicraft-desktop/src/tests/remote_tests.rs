@@ -210,6 +210,29 @@ fn authentication_failures_are_shown() {
     assert!(h.state().error.clone().unwrap().contains("cannot reach"));
 }
 
+/// A server writes the words of its visuals in the language of the window that reads it, and in the new one when
+/// that changes.
+#[test]
+fn a_window_on_a_server_reads_in_its_own_language() {
+    let t = Tokens {
+        editor: tokens::generate().unwrap(),
+        reader: tokens::generate().unwrap(),
+    };
+    let (dir, _) = workspace("remote-language");
+    let server = start(dir.path(), &t, "127.0.0.1:0");
+    let addr = server.addr();
+    run(addr, &t.editor, "file.open", json!({"path": "shop.pbip"}));
+    let mut h = harness(app_for(addr, &t.reader), (900.0, 600.0));
+    let words = |a: &App| {
+        let snap = &a.loaded.as_ref()?.snap;
+        snap.pointer("/ui/language")?.as_str().map(str::to_string)
+    };
+    for tag in ["fr-FR", "de-DE"] {
+        h.state_mut().set_language(tag);
+        wait(&mut h, tag, |a| words(a).as_deref() == Some(tag));
+    }
+}
+
 /// Raising one command's flag closes its connection only: the server stops that preview, and
 /// another user's runs on.
 #[test]

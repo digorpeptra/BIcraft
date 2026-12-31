@@ -1,4 +1,4 @@
-//! The key influencers visual (`keyDriversVisual`) in the snapshot (`docs/key-influencers.md`):
+//! The key influencers visual (`keyDriversVisual`) in the snapshot (`docs/dev/key-influencers.md`):
 //! what the visual analyses (its target, explain-by and expand-by fields, the goal it was saved
 //! with), and, only when the viewer or `report.render {key_influencers: "estimate"}` asks for it,
 //! **BIcraft's own estimate**: a transparent analysis of the session's data through the preview
@@ -131,7 +131,7 @@ impl Spec {
             }
             _ => false,
         };
-        // 0 = increase, 1 = decrease (docs/key-influencers.md)
+        // 0 = increase, 1 = decrease (docs/dev/key-influencers.md)
         let goal = if categorical {
             Goal::Class
         } else if option(&o, "numericTargetSelectedKind").as_deref() == Some("1") {
@@ -184,6 +184,7 @@ pub(crate) fn report_estimates(
     pages: usize,
     visuals_per_page: usize,
     limits: &PreviewLimits,
+    asked: super::PagesAsked<'_>,
 ) -> HashMap<(String, String), Value> {
     let mut out = HashMap::new();
     let has_any = report
@@ -196,11 +197,16 @@ pub(crate) fn report_estimates(
     }
     let start = Instant::now();
     let mut st = s.preview.acquire(s);
-    let (generation, model_hash) = (st.generation, st.model_hash(s));
+    let now = (st.generation, st.model_hash(s));
+    let (generation, model_hash) = s.preview.answers.version_of(now);
     let now = limits.now;
     let clock = super::clock_key(s, limits);
     let moments = super::moment::Moments::of(s);
-    for page in report.pages.iter().take(pages) {
+    let shown = super::shown_page(report, pages);
+    for (i, page) in report.pages.iter().take(pages).enumerate() {
+        if !asked.has(i, shown) {
+            continue;
+        }
         for v in page
             .visuals
             .iter()

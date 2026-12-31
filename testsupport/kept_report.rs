@@ -1,5 +1,5 @@
 //! The report that the states of a reader are put back in by the `kept_files` cargo-fuzz target and its smoke test
-//! (docs/fuzzing.md): the names in its seeds are its own, the same on every run.
+//! (docs/dev/checks.md, "Fuzzing"): the names in its seeds are its own, the same on every run.
 
 use serde_json::{Value, json};
 

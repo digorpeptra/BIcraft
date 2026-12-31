@@ -1,5 +1,5 @@
 //! A table's data: its statistics, its row groups, each column's segments and NULL mask, and
-//! the rows deleted since (docs/formats/duckdb.md, *Table data*). Rows come out one row group
+//! the rows deleted since (docs/formats/duckdb.md, *Serialization*). Rows come out one row group
 //! at a time, with the changes a replayed `.wal` made applied.
 //!
 //! Role: parse duckdb table

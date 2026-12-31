@@ -500,6 +500,10 @@ enum E {
     NullIf(Box<E>, Box<E>),
     IsNull(Box<E>, bool),
     In(Box<E>, Vec<E>),
+    /// `e IN (SELECT c FROM …)`: the values the select gives, asked once a statement ([`settled`]).
+    Among(Box<E>, Arc<Select>),
+    /// The same once the select is answered (the bits of a number, a day).
+    OneOf(Box<E>, Arc<std::collections::HashSet<i64>>),
     Case(Vec<(E, E)>, Option<Box<E>>),
     Coalesce(Vec<E>),
     Cast(Box<E>, Ty),
@@ -514,12 +518,15 @@ enum E {
     /// under an explicit collation, PostgreSQL's `COLLATE "C"`) or `RTRIM` (trailing spaces) of a
     /// text, under its operand's collation.
     Text(String, Box<E>),
+    /// Whether a text holds a character that is not printable ASCII (PostgreSQL's `x ~ '[^ -~]'`).
+    Odd(Box<E>),
     Agg(String, Option<Box<E>>),
 }
 
 /// A statement: its items, table (or the `UNION ALL` of statements), joins (select of a table,
 /// alias, ON left = right, each side with its `COLLATE` if any), filter, group keys and whether
 /// it has `HAVING COUNT(*) > 0`.
+#[derive(Debug, Clone)]
 struct Select {
     items: Vec<(E, Option<String>)>,
     /// `TOP (n)`.
@@ -897,11 +904,20 @@ impl Sql {
             if !self.sym("(") {
                 return None;
             }
+            if self.peek() == Some(&Tok::Word("SELECT".into())) {
+                let of = Arc::new(self.select()?);
+                return self.sym(")").then(|| E::Among(Box::new(a), of));
+            }
             let mut list = vec![self.additive()?];
             while self.sym(",") {
                 list.push(self.additive()?);
             }
             return self.sym(")").then(|| E::In(Box::new(a), list));
+        }
+        if self.sym("~") {
+            let odd = matches!(self.peek(), Some(Tok::Str(t)) if t == "[^ -~]");
+            self.at += 1;
+            return odd.then(|| E::Odd(Box::new(a)));
         }
         for op in ["=", "<>", "<=", ">=", "<", ">"] {
             if self.sym(op) {
@@ -989,8 +1005,23 @@ impl Sql {
                 self.sym(")").then_some(E::Lit(V::Day(day)))?
             }
             // a text, or SQL Server's `N'…'`
-            Tok::Str(t) => E::Lit(V::T(text_id(&t))),
+            Tok::Str(t) => {
+                // PostgreSQL's `'2.5'::float8`
+                if self.sym(":") {
+                    let float = self.sym(":") && self.word("FLOAT8");
+                    return float.then(|| t.parse().ok().map(|x| E::Lit(V::F(x))))?;
+                }
+                E::Lit(V::T(text_id(&t)))
+            }
             Tok::Word(w) if w == "N" && matches!(self.peek(), Some(Tok::Str(_))) => return self.primary(),
+            // PostgreSQL's `E'…'`, whose only escape here is a backslash's own
+            Tok::Word(w) if w == "E" && matches!(self.peek(), Some(Tok::Str(_))) => {
+                let Some(Tok::Str(t)) = self.peek().cloned() else {
+                    return None;
+                };
+                self.at += 1;
+                E::Lit(V::T(text_id(&t.replace("\\\\", "\\"))))
+            }
             // MySQL's `_utf8mb4 X'…'`: the text's UTF-8 bytes in hexadecimal
             Tok::Word(w) if w == "_UTF8MB4" => {
                 if !self.word("X") {
@@ -1050,6 +1081,9 @@ impl Sql {
                 let filled = self.floats && !nullable;
                 let ty = if self.word("BIGINT") || self.word("SIGNED") || self.word("INT64") {
                     Ty::I
+                } else if self.word("INT256") {
+                    // (its whole numbers past 64 bits are held as decimals are)
+                    Ty::D
                 } else if self.word("DOUBLE") {
                     self.word("PRECISION");
                     Ty::F
@@ -1313,6 +1347,11 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
             }
             V::B(found)
         }
+        E::Among(..) => return Err("a select within a condition of no filter".into()),
+        E::OneOf(x, of) => match whole_key(eval(x, env, group, d)?)? {
+            None => V::Null,
+            Some(k) => V::B(of.contains(&k)),
+        },
         E::Case(arms, other) => {
             for (c, v) in arms {
                 if eval(c, env, group, d)? == V::B(true) {
@@ -1375,6 +1414,16 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
                     _ => x.abs(),
                 })
             }
+        },
+        E::Odd(x) => match eval(x, env, group, d)? {
+            V::Null => V::Null,
+            V::T(i) => V::B(
+                text_at(i)
+                    .ok_or("no such text")?
+                    .chars()
+                    .any(|c| !(' '..='~').contains(&c)),
+            ),
+            _ => return Err("~ of a value that is not a text".into()),
         },
         E::Text(f, x) => match eval(x, env, group, d)? {
             V::Null => V::Null,
@@ -1478,6 +1527,7 @@ fn ty_of(e: &E, cols: &[(String, Ty)]) -> Option<Ty> {
         E::Cast(_, ty) => Some(*ty),
         E::Fn(..) => Some(Ty::F),
         E::Text(..) => Some(Ty::T),
+        E::Odd(..) => Some(Ty::B),
         E::Agg(f, Some(x)) if f != "COUNT" && f != "COUNT_BIG" => t(x),
         _ => Some(Ty::I),
     }
@@ -1622,6 +1672,47 @@ fn table(name: &str, narrow: bool, many: bool) -> Option<Rows> {
     }
 }
 
+/// A whole number or a day as a key; `None`: null.
+fn whole_key(v: V) -> Result<Option<i64>, String> {
+    match v.wide() {
+        V::Null => Ok(None),
+        V::I(n) | V::Day(n) => Ok(Some(n)),
+        _ => Err("the fake looks whole numbers and days up in a select".into()),
+    }
+}
+
+/// The condition `e` with each select within it answered.
+fn settled(e: &E, d: &Dialect) -> Result<E, String> {
+    let all = |v: &[E]| v.iter().map(|x| settled(x, d)).collect::<Result<Vec<_>, _>>();
+    let one = |x: &E| settled(x, d).map(Box::new);
+    Ok(match e {
+        E::Among(x, of) => {
+            let (cols, rows) = answer_select(of, d)?;
+            let mut keys = std::collections::HashSet::new();
+            if cols.len() != 1 {
+                return Err("subquery has too many columns".into());
+            }
+            for r in rows {
+                // (one null among them and nothing is out of the list: none is sent)
+                let k = whole_key(r.first().ok_or("no column")?.1)?;
+                keys.insert(k.ok_or("a null key in the select within")?);
+            }
+            E::OneOf(x.clone(), Arc::new(keys))
+        }
+        E::And(v) => E::And(all(v)?),
+        E::Or(v) => E::Or(all(v)?),
+        E::Not(x) => E::Not(one(x)?),
+        E::Cmp(op, a, b) => E::Cmp(op.clone(), one(a)?, one(b)?),
+        E::Case(arms, other) => E::Case(
+            (arms.iter())
+                .map(|(c, v)| Ok((settled(c, d)?, settled(v, d)?)))
+                .collect::<Result<_, String>>()?,
+            other.as_deref().map(one).transpose()?,
+        ),
+        e => e.clone(),
+    })
+}
+
 /// The rows and columns of `q` (the joined columns after the table's).
 fn rows_of(q: &Select, d: &Dialect) -> Result<Rows, String> {
     if (!q.order.is_empty() || q.limit.is_some()) && !q.group.is_empty() {
@@ -1688,6 +1779,7 @@ fn rows_of(q: &Select, d: &Dialect) -> Result<Rows, String> {
         cols.extend(icols);
     }
     if let Some(f) = &q.filter {
+        let f = &settled(f, d)?;
         let mut kept = Vec::new();
         for r in rows {
             if eval(f, &r, &[], d)? == V::B(true) {
@@ -2098,6 +2190,11 @@ const MIXES: &[(&str, &str)] = &[
         "MixCount",
         "COUNTX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
     ),
+    // (one type, a decimal number, in every group: G656)
+    (
+        "MixLeast",
+        "MINX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
+    ),
 ];
 
 /// A grouped statement among `queries` with the Currency column's ten-thousandths as a double
@@ -2310,11 +2407,13 @@ fn third_joins(queries: &[String], open: char, close: char) {
 }
 
 /// The counts by sign of `Inf`'s rows divided by a blank or 0 (`price` the source's PRICE, `zero`
-/// its 0): positive, negative and 0 dividends.
+/// its 0): positive (a source that takes NaN for one is told not to), negative and 0 dividends.
 fn sent_signs(queries: &[String], price: &str, zero: &str) {
     for op in [">", "<", "="] {
         let want = format!("COALESCE({price}, {zero}) {op} {zero}) THEN ");
-        assert!(queries.iter().any(|x| x.contains(&want)), "{want}\n{queries:#?}");
+        let nan = format!("COALESCE({price}, {zero}) {op} {zero} AND (COALESCE({price}, {zero})) <> 'NaN')");
+        let sent = |x: &String| x.contains(&want) || op == ">" && x.contains(&nan);
+        assert!(queries.iter().any(sent), "{want}\n{queries:#?}");
     }
 }
 
@@ -2345,7 +2444,7 @@ const KEPT: &[(&str, &str)] = &[
     ),
     (
         "MixMin",
-        "MINX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
+        "MINX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[QTY]))",
     ),
     (
         "Halves",
@@ -5163,11 +5262,14 @@ pub(crate) mod postgres {
     /// A column of a table given to a [`Source`]: its name, its type in the model, its values.
     pub(crate) type Given<'a> = (&'a str, &'a str, &'a [CellValue]);
 
+    /// A statement a [`Source`] answered: the connection that sent it (each has its thread), its text, its rows.
+    type Received = (std::thread::ThreadId, String, usize);
+
     /// A fake PostgreSQL server of the tables given to it, for the comparisons of random models.
     pub(crate) struct Source {
         server: fake::FakeServer,
         tables: Arc<std::sync::Mutex<Arc<Served>>>,
-        asked: Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+        asked: Arc<std::sync::Mutex<Vec<Received>>>,
         /// The network to it.
         pub(crate) network: fake::Network,
     }
@@ -5176,7 +5278,7 @@ pub(crate) mod postgres {
         pub(crate) fn start() -> Source {
             let tables: Arc<std::sync::Mutex<Arc<Served>>> = Arc::default();
             let held = Arc::clone(&tables);
-            let asked: Arc<std::sync::Mutex<Vec<(String, usize)>>> = Arc::default();
+            let asked: Arc<std::sync::Mutex<Vec<Received>>> = Arc::default();
             let told = Arc::clone(&asked);
             let answer = move |q: &str| {
                 let now = Arc::clone(&held.lock().unwrap());
@@ -5201,7 +5303,8 @@ pub(crate) mod postgres {
                     Reply::Rows { rows, .. } => rows.len(),
                     _ => 0,
                 };
-                told.lock().unwrap().push((q.to_string(), rows));
+                let by = std::thread::current().id();
+                told.lock().unwrap().push((by, q.to_string(), rows));
                 r
             };
             let script = Script::new(USER, PASSWORD, Arc::new(answer));
@@ -5216,7 +5319,20 @@ pub(crate) mod postgres {
 
         /// The statements it answered since this was last asked, each with its number of rows.
         pub(crate) fn asked(&self) -> Vec<(String, usize)> {
-            std::mem::take(&mut *self.asked.lock().unwrap())
+            let asked = std::mem::take(&mut *self.asked.lock().unwrap());
+            asked.into_iter().map(|(_, q, n)| (q, n)).collect()
+        }
+
+        /// [`Source::asked`], a statement described then run told once. Several connections are answered at once: what
+        /// follows a statement is what follows it on its own.
+        pub(crate) fn sent(&self) -> Vec<(String, usize)> {
+            let mut asked = std::mem::take(&mut *self.asked.lock().unwrap());
+            let mut last = std::collections::HashMap::new();
+            asked.retain(|(by, q, n)| {
+                let now = Some((q.clone(), *n));
+                last.insert(*by, now.clone()) != Some(now)
+            });
+            asked.into_iter().map(|(_, q, n)| (q, n)).collect()
         }
 
         /// `host:port`.
@@ -5908,12 +6024,24 @@ pub(crate) mod postgres {
         );
     }
 
+    /// The relationship between tables of two databases is limited: the products are listed with their sales, those of no
+    /// product under none, and `RELATED` says that it does not follow it.
     #[test]
-    fn postgresql_related_columns_of_another_connection_read_the_rows() {
-        let (srv, _dir, s, visuals) = start("other", &PG, MEASURES);
+    fn postgresql_related_columns_of_another_connection_are_not_joined() {
+        let (srv, _dir, mut s, visuals) = start("other", &PG, MEASURES);
         let d = data(&s, &visuals[0]);
+        assert_eq!(d["status"], "error", "{d}");
+        assert!(
+            d["reason"].to_string().contains("the relationship is limited"),
+            "{d}"
+        );
+        let by_product = table_visual(&mut s, &["Product[PK]", "Sum(Sales[QTY])"]);
+        let d = data(&s, &by_product);
         assert_eq!(d["status"], "ok", "{d}");
-        assert_ne!(path(&d), "aggregate", "{d}");
+        assert!(
+            d["rows"].as_array().unwrap().iter().all(|r| !r[0].is_null()),
+            "{d}"
+        );
         assert!(srv.seen().prepared.iter().all(|q| !is_joined_group(q)));
     }
 
@@ -7356,6 +7484,8 @@ mod sqlserver {
     /// to `nvarchar`.
     const VC_CYRILLIC_CI_AS: &[u8] = &[0xA7, 200, 0, 0x19, 0x04, 0xD0, 0x00, 0x00];
     const VC_TURKISH_CI_AS: &[u8] = &[0xA7, 200, 0, 0x1F, 0x04, 0xD0, 0x00, 0x00];
+    /// `varchar` under `Turkish_BIN2`, whose `UPPER` of `i` is `İ` too.
+    const VC_TURKISH_BIN2: &[u8] = &[0xA7, 200, 0, 0x1F, 0x04, 0x00, 0x02, 0x00];
     /// `varchar` of a case-insensitive collation in the double-byte code pages 932
     /// (`Japanese_CI_AS`, LCID 0x0411) and 936 (`Chinese_PRC_CI_AS`, LCID 0x0804).
     const VC_JAPANESE_CI_AS: &[u8] = &[0xA7, 200, 0, 0x11, 0x04, 0xD0, 0x00, 0x00];
@@ -7419,12 +7549,15 @@ mod sqlserver {
         let code_pages = [
             (VC_CYRILLIC_CI_AS, "CYRILLIC"),
             (VC_TURKISH_CI_AS, "TURKISH"),
+            (VC_TURKISH_BIN2, "TURKISH"),
             (VC_JAPANESE_CI_AS, "JAPANESE"),
             (VC_CHINESE_CI_AS, "CHINESE"),
         ];
         let charset = code_pages.iter().find(|(t, _)| *t == text).map(|(_, cs)| *cs);
         let d = Dialect {
-            region: if text == NV_CI_AS || charset.is_some() {
+            region: if text == VC_TURKISH_BIN2 {
+                Coll::Exact
+            } else if text == NV_CI_AS || charset.is_some() {
                 Coll::Ci
             } else {
                 Coll::Exact
@@ -7661,6 +7794,13 @@ mod sqlserver {
         text_ascii_i(&mut s, "sqlserver");
         let (_srv, _dir, mut s, _) = start_with(MEASURES, VC_TURKISH_CI_AS);
         text_whole(&mut s, "sqlserver", true);
+    }
+
+    /// A binary Turkish collation compares exactly and upper-cases `i` to `İ` all the same: `izmir` met no `Izmir`.
+    #[test]
+    fn sql_server_keys_of_a_binary_turkish_collation_meet_whatever_the_case_of_i() {
+        let (_srv, _dir, mut s, _) = start_with(MEASURES, VC_TURKISH_BIN2);
+        text_ascii_i(&mut s, "sqlserver");
     }
 
     /// `varchar` in the double-byte code pages 932 (`Japanese_CI_AS`) and 936

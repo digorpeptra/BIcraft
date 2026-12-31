@@ -6,7 +6,7 @@ use super::steps::{
     self, at_step, extract_previous, insert_step, movable, move_step, remove_step, remove_until_end,
     rename_step, set_description, set_step,
 };
-use super::transform::{Aggregate, ColumnType, FilterOp, JoinKind, Literal, Transform};
+use super::transform::{Aggregate, ColumnType, FilterOp, JoinKind, Literal, SplitAt, SplitTo, Transform};
 use super::*;
 use CellValue::{Int, Null, Real, Text};
 
@@ -456,19 +456,34 @@ fn columns_remove_keep_rename_type() {
     assert_eq!(names(&t), ["Name", "Quantity \"n\"", "City", "Tags"]);
     let t = apply(
         T,
-        &Transform::ChangeType(vec![
-            ("Qty".into(), ColumnType::Text),
-            ("Name".into(), ColumnType::Text),
-        ]),
+        &Transform::ChangeType(
+            vec![
+                ("Qty".into(), ColumnType::Text),
+                ("Name".into(), ColumnType::Text),
+            ],
+            None,
+        ),
     );
     assert_eq!(col(&t, "Qty")[1], s("5"));
     assert_eq!(t.columns()[1].data_type, DataType::String);
     for ty in ColumnType::ALL {
-        assert!(
-            Transform::ChangeType(vec![("Qty".into(), ty)])
+        // and the step's settings read back, with the culture it reads texts in
+        for culture in [None, Some("fr-FR".to_string())] {
+            let m = Transform::ChangeType(vec![("Qty".into(), ty)], culture.clone())
                 .m("Source")
-                .is_ok()
-        );
+                .unwrap();
+            let (from, v) = super::transform_parse::settings(&m, &Limits::default()).unwrap();
+            assert_eq!(
+                (from.as_str(), &v["kind"]),
+                ("Source", &serde_json::json!("change_type"))
+            );
+            assert_eq!(
+                v["columns"],
+                serde_json::json!([{"column": "Qty", "type": ty.name()}]),
+                "{m}"
+            );
+            assert_eq!(v.get("culture").and_then(|c| c.as_str()), culture.as_deref());
+        }
     }
 }
 
@@ -616,7 +631,8 @@ fn custom_column_split_unpivot_pivot() {
         &Transform::SplitColumn {
             column: "Tags".into(),
             delimiter: ",".into(),
-            parts: 2,
+            at: SplitAt::Each,
+            to: SplitTo::Columns(2),
         },
     );
     assert_eq!(col(&t, "Tags.1")[0], s("x"));
@@ -681,4 +697,40 @@ fn literals_and_fields_are_escaped() {
         },
     );
     assert_eq!(t.row_count(), 1);
+}
+
+/// Change type with a culture: the texts of another country read, and the step read back by the gear, each
+/// type as it was written.
+#[test]
+fn change_type_with_a_culture_reads_its_texts_and_reads_back() {
+    let m = "let\n    Source = #table({\"Day\", \"Price\", \"At\"}, {{\"05/01/2026\", \"1.234,5\", \"10:30\"}})\nin\n    Source";
+    let typed = |culture: Option<&str>| {
+        let columns = vec![
+            ("Day".to_string(), ColumnType::Date),
+            ("Price".to_string(), ColumnType::Decimal),
+            ("At".to_string(), ColumnType::Time),
+        ];
+        Transform::ChangeType(columns, culture.map(str::to_string))
+            .m("Source")
+            .unwrap()
+    };
+    let read = |culture: Option<&str>| {
+        let m = m.replace(
+            "in\n    Source",
+            &format!(",\n    T = {}\nin\n    T", typed(culture)),
+        );
+        let m = m.replace("}})\n,", "}}),");
+        let t = crate::m::load_m(&m, &Limits::default()).unwrap();
+        (col(&t, "Day")[0].clone(), col(&t, "Price")[0].clone())
+    };
+    let (day, price) = read(Some("de-DE"));
+    assert_eq!(price, CellValue::Real(1234.5));
+    assert_ne!((day, price), read(Some("en-US")));
+    for ty in ColumnType::ALL {
+        let step = Transform::ChangeType(vec![("A \"b\"".into(), ty)], Some("de-DE".into()));
+        let back = super::transform_parse::settings(&step.m("Prev step").unwrap(), &Limits::default());
+        let want = serde_json::json!({"kind": "change_type", "culture": "de-DE",
+            "columns": [{"column": "A \"b\"", "type": ty.name()}]});
+        assert_eq!(back, Some(("Prev step".to_string(), want)));
+    }
 }
