@@ -1,5 +1,5 @@
 //! Values that a row of a table finds among the rows of its group, for every row at once
-//! (`docs/storage-engine.md`, "Ranks within groups"; G833, G846): the ranks written without a window
+//! (`docs/dev/engine.md`, "Ranks and places in a group"; G833, G846): the ranks written without a window
 //! function, and any of them inside a larger expression.
 //!
 //! Role: rank row (fast-path)

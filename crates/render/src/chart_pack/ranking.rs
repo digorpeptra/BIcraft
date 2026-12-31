@@ -81,7 +81,7 @@ fn say(out: &mut Out, k: &Look, input: &Value, key: &'static str, w: f64, h: f64
     }
     for (i, l) in lines.into_iter().enumerate() {
         let y = h - high + (i as f64 + 0.5) * row;
-        out.prims.push(text(PAD, y, l, k.tick, k.text, "start", 0.0));
+        out.prims.push(text(PAD, y, l, k.tick, &k.text, "start", 0.0));
     }
     high
 }
@@ -258,6 +258,11 @@ pub(super) fn layout(
     if least_name + takes(wm) + takes(wv) > left {
         wm = 0.0;
     }
+    // its title is written whole where the names leave it the room
+    if wg > 0.0 && head > 0.0 {
+        let free = left - least_name - takes(wm) - takes(wv) - COL;
+        wg = wg.max(est(to_first, ls).min(free));
+    }
     wv = wv.min((left - ns * 0.55 * 4.0 - COL).max(left * 0.4)).max(0.0);
     // a value too wide for its column is written smaller, before it is cut
     let long = widest(&|r| &r.value, 1.0).max(0.55);
@@ -275,7 +280,7 @@ pub(super) fn layout(
             let s = room::name(s, ls, room);
             if !s.is_empty() {
                 out.prims
-                    .push(dressed(text_w(x, y, s, ls, k.text, a, 0.0, 400), t.labels));
+                    .push(dressed(text_w(x, y, s, ls, &k.text, a, 0.0, 400), t.labels));
             }
         };
         if wm > 0.0 {
@@ -286,7 +291,7 @@ pub(super) fn layout(
             title(end, to_first, wg, "end");
         }
     }
-    let ground = opt_color(o, "cardFill", &mix(&k.surface, k.text, 0.07));
+    let ground = opt_color(o, "cardFill", &mix(&k.surface, &k.text, 0.07));
     let (up, down) = if k.night {
         ("#6FDCC4", "#FFA79B")
     } else {
@@ -309,7 +314,7 @@ pub(super) fn layout(
         let fill = if r.first {
             k.color(0)
         } else {
-            mix(k.text, &k.surface, 0.1)
+            mix(&k.text, &k.surface, 0.1)
         };
         // (a chip: high contrast draws it as one, the rank readable on it)
         let mut under = round(rect(0.0, oy, chip, rh, &fill, 1.0));
@@ -330,7 +335,7 @@ pub(super) fn layout(
         let name = room::name(&r.name, ns, wn);
         if !name.is_empty() {
             out.prims.push(dressed(
-                text_w(x_name, y, name, ns, k.label, "start", 0.0, 600),
+                text_w(x_name, y, name, ns, &k.label, "start", 0.0, 600),
                 t.names,
             ));
         }
@@ -338,7 +343,7 @@ pub(super) fn layout(
             let ink = match r.won.cmp(&0) {
                 Ordering::Greater => up.as_str(),
                 Ordering::Less => down.as_str(),
-                Ordering::Equal => k.text,
+                Ordering::Equal => &k.text,
             };
             if r.won != 0 {
                 let (m, tip) = (MARK / 2.0, if r.won > 0 { -1.0 } else { 1.0 });
@@ -363,13 +368,13 @@ pub(super) fn layout(
         let value = room::name(&r.value, vs, wv);
         if !value.is_empty() {
             out.prims.push(dressed(
-                text_w(x_value, y, value, vs, k.label, "end", 0.0, 700),
+                text_w(x_value, y, value, vs, &k.label, "end", 0.0, 700),
                 t.values,
             ));
         }
         if wg > 0.0 && !r.gap.is_empty() {
             out.prims
-                .push(text_w(end, y, r.gap.clone(), small, k.text, "end", 0.0, 400));
+                .push(text_w(end, y, r.gap.clone(), small, &k.text, "end", 0.0, 400));
         }
         let with: Vec<usize> = (mark + 1..out.prims.len()).collect();
         let mut extra = json!({"with": with, "part": "card", "field": -1, "item": r.item, "rank": r.rank});

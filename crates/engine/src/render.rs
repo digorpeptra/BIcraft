@@ -1,5 +1,5 @@
 //! `report.render`: report pages to PNG through `bicraft-render`, from the same snapshot the live
-//! viewer draws (`docs/render.md`).
+//! viewer draws (`docs/dev/render.md`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -221,20 +221,22 @@ fn render_on(
     // the windows below are read under the same overrides as the snapshot
     let _view = crate::call_scope::view(ui_language, display, as_of);
     let _ki = crate::call_scope::key_influencers(key_influencers);
-    let snap = match view {
-        Some(v) => s.snapshot_view_with(v, &limits),
-        None => s.snapshot_with(&limits),
-    };
-    let pages: Vec<usize> = match &page_sel {
-        Some(sel) => vec![
-            bicraft_render::find_page(&snap, sel)
-                .ok_or_else(|| format!("no page `{sel}` (use a page name, display name or 0-based index)"))?,
-        ],
-        None => (0..bicraft_render::page_count(&snap)).collect(),
+    let shown = view.unwrap_or(&s.interactions);
+    let (snap, pages) = match &page_sel {
+        Some(sel) => s.snapshot_picked(shown, &limits, |undrawn| {
+            let i = bicraft_render::find_page(undrawn, sel)
+                .ok_or_else(|| format!("no page `{sel}` (use a page name, display name or 0-based index)"))?;
+            Ok(vec![i])
+        })?,
+        None => {
+            let snap = s.snapshot_view_with(shown, &limits);
+            let every = (0..bicraft_render::page_count(&snap)).collect();
+            (snap, every)
+        }
     };
     // each visual drawn as on screen: from the reader's scroll position, its rows past the
     // snapshot's read as the app reads them (#35)
-    let drawn = crate::export_windows::windows(s, view.unwrap_or(&s.interactions), &snap, &pages, &scroll);
+    let drawn = crate::export_windows::windows(s, shown, &snap, &pages, &scroll);
     let assets: HashMap<String, Arc<[u8]>> =
         s.snapshot_assets().into_iter().map(|a| (a.id, a.bytes)).collect();
     let fonts = FontBook::with(dirs, system);
@@ -356,7 +358,24 @@ fn render_on(
     // (whatever the page shows of them: it is the picture's reader who is told)
     warnings.extend(crate::newest_rows::told(s));
     let mut r = json!({"pages": results, "font": drawn_by});
-    // characters no font has: drawn as boxes, listed once per render (docs/render.md, "Text")
+    // a font a visual identity asks for and this machine lacks, with the one drawn instead
+    let families: std::collections::BTreeSet<&str> = snap["report"]["pages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p["visuals"].as_array().into_iter().flatten())
+        .flat_map(|v| ["title", "values", "names"].map(|s| v["identity"][s]["family"].as_str()))
+        .flatten()
+        .collect();
+    let lacking: Vec<Value> = families
+        .into_iter()
+        .filter_map(|f| fonts.stand_in(f))
+        .map(|(font, drawn)| json!({"font": font, "drawn_with": drawn}))
+        .collect();
+    if !lacking.is_empty() {
+        r["fonts_missing"] = json!(lacking);
+    }
+    // characters no font has: drawn as boxes, listed once per render (docs/dev/render.md, "Characters no face has")
     let missing = fonts.missing_glyphs();
     if !missing.is_empty() {
         let shown: Vec<String> = missing
@@ -390,7 +409,7 @@ fn render_on(
 }
 
 /// One visual of the result: what was drawn (`status`, `note`) and what its evaluated dataset
-/// holds (`data`, `rows`, `value_cells`, `blank_cells`; `docs/render.md`, "Data states").
+/// holds (`data`, `rows`, `value_cells`, `blank_cells`; `docs/dev/render.md`, "Data states").
 fn visual_json(v: &bicraft_render::VisualNote) -> Value {
     let mut o = json!({
         "name": v.name, "type": v.visual_type, "status": v.status, "note": v.note,

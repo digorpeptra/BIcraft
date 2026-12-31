@@ -4,8 +4,8 @@ Sources: our own format. Each visual is a custom visual of BIcraft's, built as
 [pbiviz.md](pbiviz.md) "Visual projects" describes (Microsoft Learn's custom visual pages and the
 MIT `powerbi-visuals-api` 5.3.0 types: `IVisual`, `VisualUpdateOptions`, the categorical data
 view, `FormattingModel`, `IVisualHost.persistProperties`), on BIcraft's visual runtime
-([community-visuals.md](../community-visuals.md) "Runtime"). The chart types come from the M12.1
-needs ledger; the drawings, names and code are BIcraft's (no existing visual's code, text or
+([community-visuals.md](../dev/community-visuals.md) "Runtime"). The chart types come from the M12.1
+[needs ledger](../history/community-visuals.md#ledger); the drawings, names and code are BIcraft's (no existing visual's code, text or
 image was read or copied). ROADMAP M12.3, part B of the first pack; the Sankey diagram (ledger
 row 12) was added to it on 2026-11-24 at the user's request. The Waterfall+ and Gauge / KPI+,
 built the same way, have their own note ([waterfall-gauge.md](waterfall-gauge.md)).
@@ -34,7 +34,7 @@ Sankey draw highlighted parts, the org chart dims nodes ([bicraft-visuals.md](bi
 `bicraft_engine::chart_pack::install(session, name)` builds the package once per process and
 embeds it as `visual.import_custom` does, when the report lacks it or holds an older build (a
 newer one is kept). Since M12.4 the pack's visuals are in BIcraft's visual registry
-(`crate::builtin_visuals`, docs/community-visuals.md "Built in by default"): the Visualizations
+(`crate::builtin_visuals`, docs/dev/community-visuals.md "Built in by default"): the Visualizations
 pane lists them, and `visual.add {visual_type: <name or guid>, fields: [{role, field}]}` embeds the
 package on first use and places a visual (e.g. `bicraftOrgChart`, `bicraftCalendarHeatmap`,
 `bicraftSankey`).
@@ -211,7 +211,8 @@ list in its view state, as the visual does where the host persists nothing.
 - Sets: the distinct non-empty `set` values (in row order), each with its distinct
   non-empty items (at most 30,000 rows read). The four largest are drawn (ties: the first seen;
   three until 1.3.5.0), in the order they were seen; `N more sets not drawn` / `N autres
-  ensembles non dessinés` says how many were left out.
+  ensembles non dessinés` says how many were left out. The names of the bars beside the drawing are as high as their rows
+  let them be, then one row in two, in three… has its name (since 2026-12-31, in the build 2.1.0.0).
 - Four sets (since 1.3.6.0; BIcraft's own approximate layout, not area-proportional): four equal
   ellipses of semi-axes 1.43 and 0.68 tilted 45°, the first centred at (−0.33, 0.38) and leaning
   down to the right, the second and third crossed at (0, 0) leaning down to the right and to the
@@ -387,7 +388,7 @@ field's format; selection by date).
 ### Sankey
 
 Added 2026-11-24 at the user's request (ledger row 12 in
-[community-visuals.md](../community-visuals.md)). The layout is the textbook layered drawing of a
+[community-visuals.md](../history/community-visuals.md#ledger)). The layout is the textbook layered drawing of a
 flow graph: columns by longest path, barycentre ordering, ribbons between cubic Bézier edges; no
 Sankey visual's code, text or drawing was looked at.
 
@@ -499,15 +500,15 @@ identity per row of the categories, as for the Venn diagram); both cross-filter 
 Added 2026-11-24 at the user's request: a scatter chart for many points, with the textbook
 additions (hexagonal binning, marginal distributions, least-squares fit, quadrants); no scatter
 visual's code, text or drawing was looked at. Display name BIcraft Scatter+, guid
-`bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F`, version 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.0.19.0 (1.0.19.0, how it gives way in a small place (G1016), 2026-12-28; 1.0.18.0, only the shared code it bundles (G151), 2026-12-28; 1.0.17.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.16.0, each value's own dynamic format string (G345), the legend's title and sides (G151), 2026-12-23; 1.0.15.0, G315, a legend that scrolls and says how many entries are out of view; numbers shortened in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.14.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.13.0, the shared runtime's high contrast and selection, 2026-12-23; 1.0.12.0, the reading direction (G274), 2026-12-23; 1.0.11.0, one marker colour and marker colours from a measure (fx, G151), 2026-12-03; 1.0.10.0, the Tooltips well (G151), 2026-12-03; 1.0.9.0, 2026-12-03, the gridlines, axis line, plot area, marker border, density, marginal, trend and quadrant colours in the format pane, G151, "Format panes against Power BI's own" below; 1.0.8.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.7.0, 2026-12-02, French marks in its axes, notes, quadrant shares and R², "French marks"; 1.0.6.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.5.0, 2026-12-02, the text cards, legend position and axis ranges, G119; 1.0.1.0 and 1.0.0.0 until
+`bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F`, version 2.2.0.0 (zones coloured by thresholds, "Threshold zones" below, G1301, 2026-12-31); before it 2.1.0.0, and 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.0.19.0 (1.0.19.0, how it gives way in a small place (G1016), 2026-12-28; 1.0.18.0, only the shared code it bundles (G151), 2026-12-28; 1.0.17.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.16.0, each value's own dynamic format string (G345), the legend's title and sides (G151), 2026-12-23; 1.0.15.0, G315, a legend that scrolls and says how many entries are out of view; numbers shortened in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.14.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.13.0, the shared runtime's high contrast and selection, 2026-12-23; 1.0.12.0, the reading direction (G274), 2026-12-23; 1.0.11.0, one marker colour and marker colours from a measure (fx, G151), 2026-12-03; 1.0.10.0, the Tooltips well (G151), 2026-12-03; 1.0.9.0, 2026-12-03, the gridlines, axis line, plot area, marker border, density, marginal, trend and quadrant colours in the format pane, G151, "Format panes against Power BI's own" below; 1.0.8.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.7.0, 2026-12-02, French marks in its axes, notes, quadrant shares and R², "French marks"; 1.0.6.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.5.0, 2026-12-02, the text cards, legend position and axis ranges, G119; 1.0.1.0 and 1.0.0.0 until
 2026-11-25; 1.0.2.0 changes only its package icon, G111; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0,
 2026-11-27, only the runtime's scaling commas after the decimals).
 
 - Roles: `details` (Grouping, required: one point per value), `legend` (Grouping: the point's
   colour, at most 12 groups, the later ones together as a grey Other since 1.0.17.0), `x`, `y` (Measure, required),
-  `size` (Measure), since 1.0.10.0 `tooltips` (Measure, up to 10 fields, shown after a point's
+  `size` (Measure), since 2.2.0.0 `xThresholds` and `yThresholds` (Measure, up to 4 each, "Threshold zones"), since 1.0.10.0 `tooltips` (Measure, up to 10 fields, shown after a point's
   own tooltip lines). Data view: categories `details`, `legend` (top 30,000, of which 10,000 are drawn), values `x`, `y`,
-  `size`, `tooltips`. A row whose x or y is not a number is not drawn.
+  `size`, `xThresholds`, `yThresholds`, `tooltips`. A row whose x or y is not a number is not drawn.
 - Every point up to 10,000 (`MAX_POINTS`), none sampled; past it the rows after the first
   10,000 are left out and a note at the bottom left says so (`First 10,000 of 12,000 points`,
   `10,000 premiers points sur 12,000`; the digits are grouped the English way in both).
@@ -565,18 +566,48 @@ visual's code, text or drawing was looked at. Display name BIcraft Scatter+, gui
 - Highlights: a point without a highlighted value is dimmed; a cell is dimmed when none of its
   points is highlighted.
 
+#### Threshold zones
+
+Since 2.2.0.0 (G1301, 2026-12-31; `crates/render/src/chart_pack/bands.rs`, `crates/engine/src/chart_pack/bands.ts`): up to
+four thresholds on each axis cut the plot in zones, bands when one axis has some, cells when both do. Off by default, and a
+report without the setting draws as before, to the byte.
+
+- **Thresholds**: format objects `zonesX` and `zonesY`, `at1`–`at4` (`none`, `value`, `average`, `median`, `percentile`) with
+  `value1`–`value4` (the value, or the percentile from 0 to 100). The average, the median and the percentiles are those of the
+  **points drawn**, one for each item, not of the rows under them (linear interpolation, as the box strips). A measure in the wells
+  `xThresholds` and `yThresholds` (four each) is a threshold too. It must give one number, the same for every point: `Target` as a constant, or a
+  total freed from the items with `ALL`. One that changes from point to point is not drawn, and "Thresholds not drawn: 1" says so
+  under the drawing, as for those past the fourth of an axis (the measures come first).
+- Without a threshold of their own, the zones are cut by the **quadrants** when those are on: a threshold on each axis, at the averages or
+  the given values, with the quadrants' names. The zones then take the quadrants' place.
+- **Order**: thresholds are sorted, so they may be given in any order; two equal ones leave an empty zone between them, so that
+  the other zones keep their numbers. **Numbers**: zone 1 is at the bottom left; they go along X, then up Y.
+- **A point on a threshold** belongs to the zone after it: to its right, or above it. The format pane says so.
+- An automatic axis reaches the thresholds; with a start or an end set, a zone outside the axis is not seen, and its points still count.
+- **Colours** (`zones.colors`): `scale`, from bad to good (red, amber, green: a zone's place is the number of thresholds passed on both
+  axes; `lowGood` of an axis turns it round); `tone`, from pale to strong in `zones.color`; `one`, `zones.pick` in that colour and
+  the others grey (0: the best one). `zones.opacity` (20 %) is for all. `zoneList` gives a zone its own `name`, `color` and `opacity` (`name1`…`opacity25`).
+- **Names** (`zones.names`): `inside`, each in the outer corner of its zone or at the nearest place no point is under, else on a plate; `legend`,
+  in up to three rows over the plot, each with the number written in its zone, so that no zone is told by its colour alone; `none`.
+  `zones.count` adds the share or the number of its points. A name too long loses its count first, then is cut. In a plot under 160 x 60 px
+  a name that would hide points is left out; under 176 px in height the legend is, and the names go in the zones.
+- **Points** (`zones.points`): in the colour of their zone (the legend of the groups then goes), else they keep theirs. A point whose fill and edge are both
+  under 3:1 on the zone's colour gets an edge that is not, unless its border has a colour of its own. A name keeps 4.5:1.
+- The tooltip of a point, or of a density cell, says its zone. A click on a zone's name selects its points.
+- In high contrast the fills go and the dashed lines, the names and the numbers stay.
+
 ### Line / Area+
 
 Added 2026-11-24 at the user's request: lines and areas with the additions report authors
 build by hand (bands, thresholds, forecast stretches, line-end names); no line visual's code,
 text or drawing was looked at. Display name BIcraft Line / Area+, guid
-`bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A`, version 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.0.20.0 (1.0.20.0, how it gives way in a small place (G1016), 2026-12-28; 1.0.19.0, only the shared code it bundles (G151), 2026-12-28; 1.0.18.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.17.0, each value's own dynamic format string (G345), the legend's title and sides (G151), 2026-12-23; 1.0.16.0, G315, a legend that scrolls and says how many entries are out of view; numbers shortened in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.15.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.14.0, the axis titles (G151) and the shared runtime's high contrast and selection, 2026-12-23; 1.0.13.0, the reading direction (G274), 2026-12-23; 1.0.12.0, the Tooltips well (G151), 2026-12-03; 1.0.11.0, 2026-12-03, the gridlines, axis line, plot area and forecast line colour in the format pane, G151, "Format panes against Power BI's own" below; 1.0.10.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.9.0, 2026-12-02, French marks in its value and numeric axes, threshold values and labels, "French marks"; 1.0.8.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.7.0, 2026-12-02, stacking to 100 %, the band when stacked, three thresholds and three rules, a colour per series, G116; 1.0.6.0, 2026-12-02, the text cards, legend position and the value axis range, G119; 1.0.5.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.0.4.0 only the runtime it bundles, G119; 1.0.3.0, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until
+`bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A`, version 2.3.0.0 (zones between two values or dates, G1301, 2026-12-31); 2.1.0.0 (events over the curve, G1241, 2026-12-30); before it 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.0.20.0 (1.0.20.0, how it gives way in a small place (G1016), 2026-12-28; 1.0.19.0, only the shared code it bundles (G151), 2026-12-28; 1.0.18.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.17.0, each value's own dynamic format string (G345), the legend's title and sides (G151), 2026-12-23; 1.0.16.0, G315, a legend that scrolls and says how many entries are out of view; numbers shortened in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.15.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.14.0, the axis titles (G151) and the shared runtime's high contrast and selection, 2026-12-23; 1.0.13.0, the reading direction (G274), 2026-12-23; 1.0.12.0, the Tooltips well (G151), 2026-12-03; 1.0.11.0, 2026-12-03, the gridlines, axis line, plot area and forecast line colour in the format pane, G151, "Format panes against Power BI's own" below; 1.0.10.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.9.0, 2026-12-02, French marks in its value and numeric axes, threshold values and labels, "French marks"; 1.0.8.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.7.0, 2026-12-02, stacking to 100 %, the band when stacked, three thresholds and three rules, a colour per series, G116; 1.0.6.0, 2026-12-02, the text cards, legend position and the value axis range, G119; 1.0.5.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.0.4.0 only the runtime it bundles, G119; 1.0.3.0, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until
 2026-11-25; 1.0.3.0 changes only its package icon, G111).
 
 - Roles: `axis` (Grouping, required), `series` (Grouping: one line per value, at most 12; stacked, the 12th is Other and holds the rest),
-  `value` (Measure, required), `value2` (Measure: the second measure of the band), `note` (Measure: a text on the curve), since
+  `value` (Measure, required), `value2` (Measure: the second measure of the band), `note` (Measure: a text on the curve), `events` (Measure: what happened, "Events" below; since 2.1.0.0), since
   1.0.12.0 `tooltips` (Measure, up to 10 fields, shown after a point's own tooltip lines). Data
-  view: categories `axis`, `series` (top 30,000), values `value`, `value2`, `note`, `tooltips`. Rows of the same series
+  view: categories `axis`, `series` (top 30,000), values `value`, `value2`, `note`, `events`, `tooltips`. Rows of the same series
   and axis value add up; at most 2,000 points a series.
 - The axis: dates when every axis cell is a date, numbers when every one is a number, else
   categories in the order seen; `axes.type: category` keeps one slot per value. The date axis is
@@ -622,6 +653,13 @@ text or drawing was looked at. Display name BIcraft Line / Area+, guid
   keys `threshold2`, `thresholdValue2`, `thresholdSide2`, `thresholdColor2` and the same with 3;
   default colours `#BF8700` and `#1C8FCC`) add a second and a third, each shaded and drawn the
   same way, in order.
+- `zones` (since 2.3.0.0, G1301; Colored zones, Zones colorées; the Scatter+'s twin files, "Threshold zones" above): up to four bands behind the
+  curve, each `on` (`values`: between two values, the whole width; `axis`: between two dates or two values of the axis, the whole
+  height), `from`, `to` (texts: a number with a point or a comma, a date as `2025-03-01`, a category's name; in either order; one left empty is the edge
+  of the plot), `name`, `color`, `opacity` (0–50 %, 15 when unset, so that the lines are seen over it). `on1`, `from1`… `opacity4`; layout keys
+  `zoneOn1`… A threshold shades what a line has beyond it; a zone is there whatever the line does. The value axis reaches the zones' values. A dashed line at each
+  end inside the plot and the name, where no line crosses it, tell a zone without its colour. An end that says nothing, or a zone outside
+  the plot, is said under the drawing ("Zones not drawn: 1"). The dates are instants: a zone to `2025-03-31` ends as that day begins.
 - `rule`: `mode` (`none`, `above`, `below` a value), `value`, `color`: the stretches of a line
   beyond the value take the rule's colour, split exactly where the line crosses it. Since
   1.0.7.0 `rule2` and `rule3` (Second color rule, Third color rule; layout keys `colorRule2`,
@@ -657,6 +695,27 @@ text or drawing was looked at. Display name BIcraft Line / Area+, guid
   crosses (`crates/render/src/chart_pack/story.rs` `write_notes`); without such a place it stands on a plate of the surface's colour at
   the plot's edge. At most 12 are written; the others are counted ("Notes not written: 3"), as is a note whose date is not in the
   data ("Notes outside the data: 1").
+- **Events** (G1241, 2026-12-30; Événements; since 2.1.0.0): what happened that day, over the lines. The role `events` takes one text
+  measure, because Power BI gives a visual one query: a table of events beside the values would repeat them. Its text holds one event
+  a line, the fields apart by tabs: title, start, end, kind, detail, link (dates in ISO, a time when it has one). A plain text is the title of
+  an event at its row's own axis value, so `SELECTEDVALUE(Events[Title])` does too. An event with its own date
+  stands there on a date axis whatever row gives it, and is read once whatever the series; one of another time than the lines show is
+  left out; one after the last date and before the next would come stands at the last. On another axis it stands at its row's value, and
+  one with an end is a band over the neighbouring values that give it. A row that holds events alone is no point: it neither breaks a
+  line nor stretches the axis.
+  - **Drawn** behind the lines: a mark in a strip of 20 px over the plot (over the plot's top in a visual under 140 px high), a thin
+    line down to the axis, a neutral band (10 %) up to an end; bands that overlap are one shade. Marks nearer than 18 px are one, with
+    their number. Titles stand beside single marks where there is room (`events.titles`, on by default, layout key `eventTitles`), so a
+    page on paper names them. Inks are the look's: texts at 4.5:1, no meaning by colour.
+  - **Read** by a tooltip (title, date, kind, detail, link; the first 10 of several, then "and 6 more"), by the keyboard and by a screen
+    reader, as a point is. A mark selects nothing. A click or Enter opens an `http` or `https` link (`host.launchUrl` in Power BI;
+    Ctrl+click while editing in BIcraft).
+  - **The measure** is written by `visual.set_events` (`crates/engine/src/chart_events.rs`), hidden, in the table of the events, with
+    the annotation `BIcraft_Events`. On an axis of dates it gives every event at the first date shown, the first
+    of those that a filter of the visual keeps; on another axis each value gives the events of its days. Filters, relationships and roles apply
+    as to any table: an event they hide is neither in a number nor in exported data.
+  - **Added from the chart** by `visual.add_event`: a row of the entered table the events come from, else of a new one ("Events").
+    Refused, with the reason, when the table is loaded from a source.
 - **Words kept clear** (G1216, by default since version 2.0.0.0; a report that holds an earlier version keeps its drawing, [visual-look.md](visual-look.md)): the last value is written after its series' name at the line's end, where the two
   take at most a third of the width, and at its point otherwise; names that have no room one under the other are left out and counted
   ("Names not written: 4"), the series in colour and the largest last values first; the word Forecast is whole, at the left of
@@ -676,11 +735,79 @@ polyline since that release, so the other five were rebuilt as 1.3.1.0 (the cale
 outlines, `path` primitives, now show in Power BI too); the Sankey, Marimekko, org chart and Venn
 are 1.3.2.0 since, for their label size ("Seen in Desktop").
 
+### Map
+
+`bicraftMap5C8E1A3D7F9B2C4E6A8D0F1B` (display name BIcraft Map, 2.0.0.0, 2026-12-30, [G1263](../gaps-open.md#g1263-bicraft-map-2026-12-30)): one map whose style is a setting. Our own drawing; no
+other map product was looked at or copied.
+
+- **Roles** (one field each): `location`, `latitude`, `longitude`, `destination`, `legend` (Grouping), `value` (Measure), `tooltips` (up to 10). `location`, or
+  `latitude` and `longitude`, is needed: the landing page names the one that is missing. Categories in that order (top 30,000). `privileges` is empty: no web access.
+- **Input**: `{rows: [[location, latitude, longitude, destination, legend, value]…], names, formats, meanings, options, view}`: `meanings` the columns' data categories (Power BI gives them in the
+  column's `type.geography`), `view` the reader's (`[x, y, side]`, absent: the view that fits the data). A role without a field has an empty name.
+- **Styles** (`map.style`, the option `mapStyle`): `light`, `flows`, `areas`, `density`. Each is one arm of a `match`; the places, the frame, the land, the words and the legend are shared, so that another
+  style (a land of points, a tilted map) is one more arm.
+- **What it carries** (`map_data.rs`, `map_data.ts`): Natural Earth's outlines and names, from the files of [maps.md](maps.md), made lighter once per process, never a file of its own. The world from its
+  1:110m countries; under 70° of longitude, countries and regions from the 1:10m borders of the regions, each border shared by both sides, moved by 0.04° at most, islands under 0.01 square degree left out. A country's
+  outline is the borders that only one of its regions has. Whole hundredths of a degree, five bits a letter (as source maps do), and the names as they are matched. The text is 1.3 MB and packs to 0.7 MB:
+  names of regions about 190 KB of it, towns 130 KB, borders 250 KB, the 1:110m countries 26 KB. The renderer reads the same whole numbers, so both draw the same.
+- **Places**: as the native map ([maps.md](maps.md#which-place-a-name-means)): `map_places.ts` is the twin of `places.rs`. In which regions each town and region lies is worked out when the text is written, so the visual needs no
+  test of a point in an outline. The legend beside a location settles namesakes when it holds countries or states. Locations on no place are counted and named under the map
+  (three names, ten in `report.render`'s note), as are those that could be another place.
+- **Frame**: Web Mercator, latitudes within 85°; sine and logarithm are our own series, computed alike by both languages. The view is the shortest stretch of the globe that holds the data, at least 8° wide, so data around the Pacific
+  has the Pacific in its middle. Land is cut at the map's edges and at half a turn from its centre; no border is drawn along the 180th meridian.
+- **Plan and centre** (since 2026-12-30, [G1279](../gaps-open.md#g1279-bicraft-map-the-plan-of-the-world-and-its-centre-2026-12-30)): `map.plan` (`mapPlan`): `mercator` (the default), `equalEarth`, `naturalEarth`, `globe`; `map.center` (`mapCenter`): `auto` (the default: as above),
+  `data` (the largest empty span at the edges even when the data is all round the world), `africa` (11° E, so that the cut is in the Bering Strait), `americas` (90° W), `pacific` (150° E, cut in the Atlantic), `custom` with `map.centerLongitude` (which alone means `custom`);
+  `map.centerLatitude` for the globe. Without a plan or a centre the map is drawn as before, equal to the byte; with one, by `map_plan.rs` and its twin `map_plan.ts`:
+  - **Formulas**, from their publications: Equal Earth (Šavrič, Patterson, Jenny, 2019, [doi:10.1080/13658816.2018.1504949](https://doi.org/10.1080/13658816.2018.1504949)), Natural Earth by its polynomial (Šavrič, Jenny, Patterson, Petrovič, Hurni, 2011,
+    [doi:10.1559/15230406384363](https://doi.org/10.1559/15230406384363)), orthographic (Snyder, USGS Professional Paper 1395, 1987, chapter 20). Each plan is a table by hundredths of a degree of latitude, written once, read both ways.
+  - **A view turns the world**: its centre is always the middle meridian, and the world is cut half a turn away; `y` is half a turn less the height on the plan (on the globe, less the latitude), `side` the length of the equator in pixels, and `view.plan` names the plan unless it is
+    Mercator's. A centre is the middle of the first view, which still holds all the data; a globe is seen whole.
+  - **Outlines** are cut in degrees at the new edge and closed along it (on the globe, along its circle); edges over 3° are drawn in pieces, since they are curves. Both sides of the 180th meridian go 0.6 pixel over it, so that no line shows through Russia, Fiji or Antarctica.
+  - **Flows** take the shortest way over the earth, in 32 pieces, and go on from the other edge; on Mercator's plan they keep their curve. **Density**: its cells are of the page, so on Equal Earth each stands for the same surface of the earth.
+  - Round worlds have an outline, and their sea is inside it. Flows, tiles, dots and the halo are cut at it; a bubble whose centre is in sight may go over it. On the globe, marks on the far side are counted ("On the far side of the globe: 7").
+  - `map.fairAreas`: the switch "Compare areas fairly" of Power BI's pane, there when areas are coloured on Mercator's plan; the visual turns it into the plan. BIcraft's pane has a button that sets the plan.
+- **Light**: rows of one place (and legend) are one bubble, its area as the value, the 2,000 largest; the names of the largest, on the first free side. **Flows**: 500 at most, a curve bent by a fifth of its length to the left of its
+  direction, so that both ways are apart; 14 pieces turn from the origin's colour to the destination's. **Coloured areas**: five steps of as many places each (equal values together); the name and value where the outline holds them, in the
+  ink that reads best; a town or a place without an outline is a point. A level of regions draws all the regions of its countries.
+- **Density** (`density.*`, since 2026-12-31 in place of one style of hexagons, `byValue` gone; `map_density.rs` and its twin `map_density.ts`): `look` (`densityLook`): `tiles` (the default: a report saved without it opens so), `dots`, `halo`.
+  - **Cells**: hexagons of the page, anchored to the world so that moving keeps them; radius `size` (`hexSize`), else an 85th of the smaller side (3 to 9 px) for tiles and a 58th (4 to 14 px) for the others, larger where over 20,000 would be in sight. Each point goes to one cell, so the cells' sum is the data's; a cell cut by the edge of the map says its whole value.
+  - **Tiles**: a cell is land when two of its five points (the centre, half a radius on each side) are in an outline. A country none of whose outlines takes a cell has the one its label is in (not south of 45° S, where nobody lives). A point at sea goes to the nearest tile of land at most three cells away, else its own cell is a tile. A tile takes 88 % of
+    its cell; the empty ones are one primitive (`bands`). No coast or border is drawn. The colour is the value's rank among the tiles.
+  - **Dots**: the largest has a radius of half the step less 0.6 px, so two are 1.2 px apart at least; the area is the value's part of the greatest, 1.1 px of radius at least; the shade is the square root of that part.
+  - **Halo**: the values spread by three box averages both ways, `reach` (`haloReach`, else a 17th of the smaller side, 10 to 60 px) from each point, drawn as some sixty filled outlines at levels in the square of their place on the scale, closer where it is pale, the lowest fading into the land, cut together at the outlines of the lands. A point at sea is put in its cell on the coast; where no land is drawn within two cells
+    the halo of its cell is whole. The lowest level is under the smallest point alone. The legend's values are those of a surface as large as a cell. The cells take the pointer and the focus, unseen.
+  - **Colours**: `ramp` (`densityRamp`): `theme` (six tones of `map.color`), `two`, `warm`, `safe`, `custom` with `low`, `middle`, `high` (one of them set alone means `custom`); on a dark ground the greatest value is the lightest. `steps` (`densitySteps`) from 2 to 9, else continuous, the legend then telling up to five values in their colours. Tiles take steps of as many tiles each.
+  - A visual identity gives these marks its colours, and neither its patterns nor its outlines: the shade is the value and the gap is what parts them.
+- **`bands`**, a primitive for shapes of many outlines: `{t: "bands", bands: [{fill, rings}], clip}`, painted in order by the even-odd rule and cut together at `clip` (non-zero) when it has outlines. One vector path a band in a PDF and in SVG.
+- **Moves**: the wheel and two fingers around the pointer, a drag, `+`, `-`, `0`, Shift and the arrows, and labelled buttons (`map_moves.ts`; `crates/ui/src/map_moves.rs` in the app, where a drag moves the map in Reading view and focus mode).
+  Between the whole world and 400,000 pixels around it. The layout gives the view it drew (`view`: `x`, `y` in ten-millionths of the world's square, `side` in pixels, `least`, `most`, `area`, `whole`); the app keeps it as a scroll position and an export
+  shows it; nothing is written to the report.
+- **High contrast**: areas and their legend by hatching, the density by the size of its cells (empty tiles are outlines, the halo is its cells), groups by shape. Read from right to left, the legend changes sides and the map stays.
+- **In a visual identity** (2.1.0.0, [visual-identity.md](visual-identity.md#on-a-map)): title, values, names, ground, outline, colours, patterns and what stands out.
+
+### Ring
+
+`bicraftRing3A7C5E9B1D8F2A6C4E0B7D` (display name BIcraft Ring, 2.1.0.0, 2026-12-30, [G1287](../gaps-open.md#g1287-bicraft-ring-2026-12-30)): each category's share of a total, as a ring or a pie. Our own drawing.
+
+- **Roles** (one field each): `category` (Grouping) and `value` (Measure), both needed, and `tooltips` (up to 10). Categories: the top 30,000.
+- **Input**: `{rows: [[category, value]…], names, formats, options, fills}`. The rows of one category are added up. Values below zero are left out and counted under the drawing; a part without a value above zero is not drawn.
+- **Parts**: the largest first (`ring.sort`: `largest`) or in the data's order (`data`), clockwise from `ring.startAngle` (degrees from the top). Past `ring.maxParts` (2 to 24, 8 by default) the smallest are one part, "Other (n)",
+  in grey, always the last: it has no row, so it selects nothing and says its sum. Every share is of the whole.
+- **Shape**: `ring.innerRadius` in percent of the radius (0: a pie; 62 by default, 95 at most), `ring.gap` in pixels between two parts, the same at both radii, `ring.corner` in percent of what there is room for (100: half circles). Gap, corners and an
+  outline are taken from the part itself, so none goes over its neighbour; a part too small for the gap keeps a third of its angle. An angle's sine and cosine are the series of the gauge (`arcs.ts`), so both drawers agree to the last bit.
+- **Labels** (`labels.place`): `outside`, each at the end of a line, the figures of a side in one column and the names beside them, the lines pushed apart and the smallest parts' left out where the height is short; `inside`, the figure in the part when its four
+  corners are in it, the names in the legend; `legend`, names and figures there. `outside` turns into `legend` where the names would leave the ring less than half its size. `labels.figures`: `share`, `value`, `both` or `none`; `labels.names` on or off.
+  A share under 1 % has one decimal, so that a small part is not said to be 0 %.
+- **Middle** (`middle.show`): the total in the measure's format with the measure's name under it, or the share of the largest part with its name (`middle.figure`: `total`, `largest`); `middle.text` replaces the name. Under another visual's selection it is the
+  total of what is highlighted. Left out where the hole has no room for 9 px.
+- **Highlights**: each part dimmed, its highlighted part over it from its start. **High contrast**: parts by hatching. Read from right to left the legend changes sides and the parts still go clockwise.
+- **Colours**: `colors.part1` to `part8`, `colors.default` for all, which a measure's rule may give row by row.
+
 ## In a small place (G1016)
 
 Since 2026-12-28 each visual gives way as its place gets smaller: axis titles, the legend's row, the axes' values and names,
 the marks' values, then the items, which are counted. The order and the thresholds are in
-[drawing-limits.md](../drawing-limits.md#in-a-small-place). Also since then:
+[render.md](../dev/render.md#in-a-small-place). Also since then:
 
 - **Organization chart**: a box's texts end over its collapse button, which hid the value under the name; a tree that moves
   has boxes a few pixels higher for it.
@@ -696,7 +823,7 @@ the marks' values, then the items, which are counted. The order and the threshol
 Since 2026-12-24 (org chart, Venn and Sankey 1.4.11.0, Marimekko 1.3.19.0, calendar 1.3.17.0, Scatter+ 1.0.17.0,
 Line / Area+ 1.0.18.0) a visual that leaves data out says so on a line under its drawing, and its totals and shares
 are of all the data. Each limit, what happens past it and the words are in
-[drawing-limits.md](../drawing-limits.md#bicrafts-own-visuals).
+[render.md](../dev/render.md#limits-of-bicrafts-own-visuals).
 
 - **The input.** Every layout may be given `unread`, `{"all": n}`: the rows are the first ones of `n`, or of a number
   nobody told (`null`). BIcraft writes it from the result's row count, the packaged visual from the data view's
@@ -903,7 +1030,7 @@ Power BI Desktop 2.159.1231.0 (2026-11-24) drew the four from a PBIX `bicraft` w
 tooltips, selection and cross-filtering, context menu, landing page, format pane cards (French)
 and the org chart's collapse saved in `tree.toggled` and read back by BIcraft; the Venn circle
 selected one row until 1.0.1.0, and the org chart and calendar were titled "Total" by the renderer
-only ([community-visuals.md](../community-visuals.md) Runtime, "Seen in Desktop"). High contrast
+only ([community-visuals.md](../history/community-visuals.md#seen-in-desktop-215912310-2026-11-24) "Seen in Desktop"). High contrast
 was not checked. A second run the same day (1.1.0.0) saw their roles in French in the Build pane
 (Id, Id du parent, Étiquette, Valeur; Élément, Ensemble; Catégorie, Série, Valeur; Date, Valeur).
 
@@ -916,7 +1043,7 @@ the format pane showed the new options as toggles, on (Arbre compact; Surfaces s
 (deux ensembles); Les plus larges d'abord, Axe des largeurs; Seulement les mois avec des données,
 Semaines commençant le dimanche). The Venn package exported by `bicraft-cli visual export` also
 imported through Desktop's Import a visual from a file and drew its sets
-([community-visuals.md](../community-visuals.md) "Outside BIcraft").
+([community-visuals.md](../dev/community-visuals.md) "Outside BIcraft").
 
 The Sankey in Power BI Desktop 2.159.1231.0 (Store edition, French UI, 2026-11-24), from a PBIX
 `bicraft` wrote with energy flows (Coal, Gas, Solar → Power → Industry, Homes; Gas → Heating →
@@ -935,7 +1062,7 @@ sandbox frame's DOM, the report view's tooltip and menu texts and screenshots we
   Gas 80, Solar 30, Power 230); a background click clears; a bar of the column chart filters the
   Sankey (no `supportsHighlight`). Ctrl+click on Gas with Power selected toggled the shared row
   Gas → Power off (Gas 45 in the column chart): fixed in the runtime (`multiIds`, Gas 125 then;
-  [community-visuals.md](../community-visuals.md) "Interactions with built-in visuals").
+  [community-visuals.md](../dev/community-visuals.md) "Interactions with built-in visuals").
 - **Context menu and keyboard.** A right click opens Desktop's data point menu; with the focus on
   a ribbon, Enter selects it and Escape clears the selection.
 - **Format pane.** The cards and options in French; the Couleur selon drop-down opens on Source,

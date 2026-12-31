@@ -645,7 +645,8 @@ pub struct Packed {
     /// segment's start (a zone map, computed in the same pass as the statistics; empty for
     /// segments read on demand).
     zones: Vec<Vec<(u32, u32)>>,
-    /// Segments read on demand (`docs/beyond-ram.md`, lot 3): `segs` then hold only each
+    /// Segments read on demand (`docs/dev/memory-and-files.md`, "Segments on demand"): `segs` then hold only
+    /// each
     /// segment's rows and id range, the data comes from here.
     lazy: Option<Arc<Lazy>>,
     value_ids: ValueIds,
@@ -804,7 +805,8 @@ impl Packed {
         }
     }
 
-    /// A column whose segments are read on demand from `lazy` (`docs/beyond-ram.md`, lot 3):
+    /// A column whose segments are read on demand from `lazy` (`docs/dev/memory-and-files.md`, "Segments on demand",
+    /// lot 3):
     /// `segs` give each segment's rows and id range (their data is not read: an empty
     /// placeholder), `stats` each segment's [`Packed::segment_stats`], computed when the column
     /// was read. `None` when the lengths disagree.

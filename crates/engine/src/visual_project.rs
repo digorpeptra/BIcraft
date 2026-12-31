@@ -644,40 +644,15 @@ fn read_string_resources(
 // Building and packaging
 // ---------------------------------------------------------------------------------------------
 
-/// The registration module: imports the visual's class and registers a plugin for it with the
-/// host page's `powerbi.visuals.plugins`, under the visual's guid (the plugin object's fields
-/// are those of `IVisualPlugin` in the MIT powerbi-visuals-api), and exports it as `default`.
+/// The module that registers the project's visual.
 fn plugin_module(p: &Project) -> String {
-    let import = p
-        .entry
-        .strip_suffix(".ts")
-        .or_else(|| p.entry.strip_suffix(".js"))
-        .unwrap_or(&p.entry);
-    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
-    let class = &p.class_name;
-    format!(
-        "import {{ {class} }} from {import};\n\
-         var host = typeof window !== \"undefined\" ? window[\"powerbi\"] : undefined;\n\
-         var plugin = {{\n\
-         \x20   name: {guid},\n\
-         \x20   displayName: {display},\n\
-         \x20   class: {class_q},\n\
-         \x20   apiVersion: {api},\n\
-         \x20   create: function (options) {{ return new {class}(options); }},\n\
-         \x20   custom: true\n\
-         }};\n\
-         if (host) {{\n\
-         \x20   host.visuals = host.visuals || {{}};\n\
-         \x20   host.visuals.plugins = host.visuals.plugins || {{}};\n\
-         \x20   host.visuals.plugins[{guid}] = plugin;\n\
-         }}\n\
-         export default plugin;\n",
-        import = q(&format!("./{import}")),
-        guid = q(&p.guid),
-        display = q(&p.display_name),
-        class_q = q(class),
-        api = q(&p.api_version),
-    )
+    bicraft_tsbuild::plugin_module(&bicraft_tsbuild::Plugin {
+        entry: &p.entry,
+        class: &p.class_name,
+        guid: &p.guid,
+        display_name: &p.display_name,
+        api_version: &p.api_version,
+    })
 }
 
 /// Whether the entry module exports the visual's class (checked on its text; the bundler does
@@ -708,6 +683,12 @@ pub(crate) struct Style {
 }
 
 impl Style {
+    /// That of BIcraft's own visuals: a report holds their packages, and a page reads a script before the visual draws.
+    pub(crate) const OWN: Self = Self {
+        minify: true,
+        source_map: false,
+    };
+
     fn of(p: &Value) -> Result<Self, String> {
         Ok(Self {
             minify: opt_bool(p, "minify")?.unwrap_or(false),
@@ -716,12 +697,8 @@ impl Style {
     }
 }
 
-/// Compiles the project's TypeScript with its registration module into one script.
-pub(crate) fn build(p: &Project) -> Result<bicraft_tsbuild::Output, String> {
-    build_with(p, Style::default())
-}
-
-/// [`build`], after the project's `externalJS` scripts, written in `style`.
+/// Compiles the project's TypeScript with its registration module into one script, after the project's
+/// `externalJS` scripts, written in `style`.
 pub(crate) fn build_with(p: &Project, style: Style) -> Result<bicraft_tsbuild::Output, String> {
     if !exports_class(p) {
         return Err(format!(
@@ -761,13 +738,8 @@ pub(crate) fn build_with(p: &Project, style: Style) -> Result<bicraft_tsbuild::O
     Ok(out)
 }
 
-/// The `.pbiviz` bytes of a built project: `package.json` and `resources/<guid>.pbiviz.json`
-/// (docs/formats/pbiviz.md "The file").
-pub(crate) fn package(p: &Project, js: &str) -> Result<Vec<u8>, String> {
-    zip(package_files(p, js)?)
-}
-
-fn zip(files: Vec<(String, Vec<u8>)>) -> Result<Vec<u8>, String> {
+/// The `.pbiviz` file that holds `files` (docs/formats/pbiviz.md "The file").
+pub(crate) fn zip(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Result<Vec<u8>, String> {
     let mut pkg = bicraft_opc::Package::default();
     for (name, bytes) in files {
         pkg.put(&name, bytes, false);
@@ -785,12 +757,8 @@ fn zip(files: Vec<(String, Vec<u8>)>) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The entries of a built project's `.pbiviz`: `package.json`, then the `.pbiviz.json`.
-pub(crate) fn package_files(p: &Project, js: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
-    package_files_in(p, js, Style::default())
-}
-
-fn package_files_in(p: &Project, js: &str, style: Style) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// The entries of a built project's `.pbiviz`: `package.json`, then the `.pbiviz.json`, written in `style`.
+pub(crate) fn package_files(p: &Project, js: &str, style: Style) -> Result<[(String, Vec<u8>); 2], String> {
     let mut visual = p.pbiviz.get("visual").cloned().unwrap_or_else(|| json!({}));
     if let Value::Object(v) = &mut visual {
         v.insert("guid".into(), json!(p.guid));
@@ -839,7 +807,7 @@ fn package_files_in(p: &Project, js: &str, style: Style) -> Result<Vec<(String, 
         }
         .map_err(|e| format!("cannot write JSON: {e}"))
     };
-    Ok(vec![
+    Ok([
         ("package.json".to_string(), json_bytes(&manifest)?),
         (file, json_bytes(&body)?),
     ])
@@ -908,7 +876,7 @@ pub(crate) fn visual_pack(_s: &mut Session, p: &Value) -> Result<Value, String> 
     let default = format!("dist/{}.{}.pbiviz", project.guid, project.version);
     let out = out_path(p, &project.folder, &default)?;
     let built = build_with(&project, style)?;
-    let bytes = zip(package_files_in(&project, &built.js, style)?)?;
+    let bytes = zip(package_files(&project, &built.js, style)?)?;
     write_out(&out, &bytes)?;
     Ok(json!({
         "guid": project.guid,
@@ -1711,7 +1679,7 @@ pub(crate) fn visual_scaffold(_s: &mut Session, p: &Value) -> Result<Value, Stri
             ),
             ("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string()),
         ]);
-        crate::visual_runtime::add_sources(&mut extra);
+        crate::visual_runtime::add_sources(&mut extra, "spec");
         extra.remove("src/visual.ts");
         let extra: Vec<(String, Vec<u8>)> = extra.into_iter().map(|(n, t)| (n, t.into_bytes())).collect();
         files.splice(5..5, extra);

@@ -746,6 +746,10 @@ impl Source for Db2Source {
         true
     }
 
+    fn folds_not(&self) -> bool {
+        self.folds_group()
+    }
+
     fn folds_products(&self) -> bool {
         true
     }

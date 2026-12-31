@@ -1,5 +1,5 @@
-//! The reader's drill on the canvas, as Power BI Desktop offers it (docs/desktop.md, "Drill,
-//! drillthrough and page tooltips"): the visual header's drill icons on hover (drill up, drill
+//! The reader's drill on the canvas, as Power BI Desktop offers it (docs/dev/interface.md, "The visual header, focus
+//! mode and drill"): the visual header's drill icons on hover (drill up, drill
 //! mode, go to the next level, expand all down one level), the right-click entries (Drill down,
 //! Drill up, Show next level, Expand to next level, a matrix's Expand and Collapse, Drill
 //! through), and report-page tooltips drawn small under the pointer. Every action is a
@@ -296,7 +296,11 @@ fn paint(ui: &Ui, ic: Icon, r: Rect, color: Color32) {
 pub fn header(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
     // a reader's window of a report that hides the visual header (menus.rs)
     // nor while visuals are moved or resized (their old place)
-    if crate::menus::header_hidden(app) || crate::canvas::moving(app) {
+    // nor over a phone's screen, whose icons are under the drawing ([`thumbs`])
+    if crate::menus::header_hidden(app)
+        || crate::canvas::moving(app)
+        || crate::phone_visual::shown(app, ui.ctx())
+    {
         return false;
     }
     let Some(pointer) = ui.ctx().pointer_hover_pos() else {
@@ -420,6 +424,63 @@ pub fn header(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
     on_icon
 }
 
+/// The drill icons of visual `name`, as large as a thumb, in a row of their own: what the header's do.
+pub(crate) fn thumbs(app: &mut App, ui: &mut Ui, name: &str) {
+    let (Some((all, interaction)), Some(page)) = (visual_of(app, name), page_name(app)) else {
+        return;
+    };
+    let t = Tokens::of(app.prefs.theme);
+    let l = app.lang;
+    let (role, drill) = drill_on(app, name, &all);
+    let flag = |k: &str| drill.get(k).and_then(Value::as_bool) == Some(true);
+    let selected = one_selected(&interaction).filter(|_| !flag("mode") && flag("can_down"));
+    let mut send = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let wide = crate::phone::THUMB + 20.0;
+        ui.add_space(((ui.available_width() - 4.0 * wide - 12.0) / 2.0).max(4.0));
+        for ic in Icon::ALL {
+            let enabled = match ic {
+                Icon::Up => flag("can_up"),
+                Icon::Mode => true,
+                Icon::Next => flag("can_next"),
+                Icon::Expand => flag("can_expand"),
+            };
+            let on = ic == Icon::Mode && flag("mode");
+            let label = match ic {
+                Icon::Mode if selected.is_some() => Icon::label_selection(l),
+                _ => ic.label(l, on),
+            };
+            let sense = if enabled { Sense::click() } else { Sense::hover() };
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(wide, crate::phone::THUMB), sense);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, label));
+            let resp = resp.why(enabled, no_level(l));
+            if on || resp.has_focus() || (enabled && resp.is_pointer_button_down_on()) {
+                let bg = if on { t.accent_soft } else { t.hover };
+                ui.painter().rect_filled(r, egui::CornerRadius::same(4), bg);
+            }
+            let mark = Rect::from_center_size(r.center(), Vec2::splat(22.0));
+            paint(ui, ic, mark, if enabled { t.text } else { t.disabled });
+            if resp.on_hover_text(label).clicked() {
+                // the engine drills the visual's selected point (`drill_down` without `point`)
+                let step = if ic == Icon::Mode && selected.is_some() {
+                    "drill_down"
+                } else {
+                    ic.action()
+                };
+                let mut a = json!({"action": step, "page": page, "visual": name});
+                if let Some(r) = &role {
+                    a["role"] = json!(r);
+                }
+                send = Some(a);
+            }
+        }
+    });
+    if let Some(a) = send {
+        app.interact(a);
+    }
+}
+
 /// A drill role's name as the header shows it (Desktop's "Drill on" choices).
 fn role_word(l: Lang, role: &str) -> &'static str {
     if role.eq_ignore_ascii_case("Columns") {
@@ -536,13 +597,34 @@ fn plus_minus(app: &App) -> Vec<(String, Rect, bool, Vec<Value>, Value)> {
         .collect()
 }
 
+/// The +/- buttons of matrix `visual` in view, in words: a name, a label and the action of each.
+pub(crate) fn rows_worded(app: &App, visual: &str) -> Vec<(String, String, Value)> {
+    let l = app.lang;
+    let mine = plus_minus(app).into_iter().filter(|(v, ..)| v == visual);
+    mine.map(|(_, _, open, path, action)| {
+        let name = format!("row/{}", Value::Array(path.clone()));
+        (name, fold_words(l, open, &path), action)
+    })
+    .collect()
+}
+
+/// What a +/- button does, with the member it is of.
+fn fold_words(l: Lang, open: bool, path: &[Value]) -> String {
+    let words = path_words(l, path);
+    if open {
+        crate::tr!(l, "Collapse {words}", "Réduire {words}", words)
+    } else {
+        crate::tr!(l, "Expand {words}", "Développer {words}", words)
+    }
+}
+
 /// A member path as the words of a +/- button's label (`North › Bikes`).
-fn path_words(path: &[Value]) -> String {
+fn path_words(l: Lang, path: &[Value]) -> String {
     path.iter()
         .take(8)
         .map(|x| match x {
             Value::String(s) => crate::app::clip(s, 40),
-            Value::Null => "(Blank)".to_string(),
+            Value::Null => l.t("(Blank)", "(Vide)").to_string(),
             other => crate::app::clip(&other.to_string(), 40),
         })
         .collect::<Vec<_>>()
@@ -562,12 +644,8 @@ pub fn expand_buttons(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> boo
         if !page_rect.intersects(screen) {
             continue;
         }
-        let words = path_words(&path);
-        let label = if open {
-            crate::tr!(l, "Collapse {words}", "Réduire {words}", words)
-        } else {
-            crate::tr!(l, "Expand {words}", "Développer {words}", words)
-        };
+        let words = path_words(l, &path);
+        let label = fold_words(l, open, &path);
         let id = ui.scope_id().with(("bicraft-matrix-pm", &visual, &words));
         let resp = ui.interact(screen, id, Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
@@ -666,13 +744,16 @@ fn drillthrough_targets(interaction: &Value, p: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// The point of a hit (`select` hits), `None` for other regions.
+/// The point of a hit (`select` hits), `None` for other regions and the mark of a measure alone.
 fn point_of(hit: &bicraft_render::hits::Hit) -> Option<Value> {
     match &hit.action {
         bicraft_render::hits::HitAction::Send { action, .. }
             if action.get("action") == Some(&json!("select")) =>
         {
-            action.get("point").cloned()
+            action
+                .get("point")
+                .filter(|p| p.as_array().is_none_or(|p| !p.is_empty()))
+                .cloned()
         }
         _ => None,
     }

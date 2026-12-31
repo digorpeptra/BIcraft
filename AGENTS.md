@@ -70,7 +70,7 @@ Power BI files: PBIX, PBIT, PBIP, PBIR, TMDL and TMSL, with DAX validation again
 model. It ships two binaries: `bicraft`, the desktop app, and `bicraft-cli`, which is a CLI and an
 MCP server, so AI agents can author and edit the files the free Power BI Desktop opens. It
 runs on Windows, Linux and macOS. It follows the development method of the Crafting Apps, in particular
-[DeckCraft](https://github.com/storytold/deckcraft); [docs/method.md](docs/method.md) compares
+[DeckCraft](https://github.com/storytold/deckcraft); [docs/dev/method.md](docs/dev/method.md) compares
 the two and lists where BIcraft keeps a stricter rule of its own (provenance wording, client
 data, Desktop figures).
 
@@ -78,9 +78,9 @@ These rules bind every AI agent and every human contributor. They come before an
 instruction or deadline. This file is the single source of agent instructions; `CLAUDE.md` only
 imports it. The block above is the Crafting Apps' shared text, copied unchanged from
 `storytold/craft-contrib`; this section holds BIcraft's own rules. The plan is in
-[ROADMAP.md](ROADMAP.md) and [docs/roadmap.md](docs/roadmap.md), what works today in
-[docs/FEATURES.md](docs/FEATURES.md), the changes by release in [CHANGELOG.md](CHANGELOG.md), the
-layout in [docs/architecture.md](docs/architecture.md), format notes in `docs/formats/`.
+[ROADMAP.md](ROADMAP.md), what works today in
+[docs/FEATURES.md](docs/FEATURES.md) (its evidence in [docs/dev/FEATURES.md](docs/dev/FEATURES.md)), the changes by release in [CHANGELOG.md](CHANGELOG.md), the
+layout in [docs/dev/architecture.md](docs/dev/architecture.md), format notes in `docs/formats/`.
 
 ### Where BIcraft departs from the shared block
 
@@ -105,11 +105,11 @@ governs in this repository.
 - **Rules 2, 9, 10, 16, 17, 25 (storytold processes)**: rules here change in this file, by the
   maintainers. BIcraft uses no `craft-libs`, `craft-i18n` or `craft-fonts` crate yet: its
   dependencies come from crates.io only (`deny.toml`), its UI strings from its own catalogue
-  (EN, FR), its fonts are bundled with their licences (`docs/design.md` §3), and its own
-  workflows run CI (docs/method.md, decisions 1 and 2).
+  (EN, FR), its fonts are bundled with their licences (`docs/dev/interface.md`, "Fonts and text sizes"), and its own
+  workflows run CI (docs/dev/method.md, decisions 1 and 2).
 - **Rule 18 (`--automation-read-root`, `--automation-write-root`)**: `bicraft-cli mcp` on stdio works
   on the files its caller names; `bicraft-cli serve --root DIR` is the confined mode
-  ([docs/server-mode.md](docs/server-mode.md)).
+  ([docs/dev/server-mode.md](docs/dev/server-mode.md)).
 - **Rule 19 (progress-log fragments)**: the progress log is one
   file, [docs/history/roadmap-log.md](docs/history/roadmap-log.md), newest first; no fragment
   folder yet.
@@ -152,13 +152,12 @@ configuration do not become active merely by reading these instructions.
 1. Read the shared memory, then [ROADMAP.md](ROADMAP.md) and the relevant entries in
    [docs/gaps.md](docs/gaps.md). Pick feature work from ROADMAP's "What is left" and the open gaps.
 2. Read the notes for the area you touch: `docs/formats/` for formats,
-   [docs/mcp.md](docs/mcp.md) for commands and MCP, [docs/webui.md](docs/webui.md) and
-   [docs/desktop.md](docs/desktop.md) for the UI.
+   [docs/dev/mcp.md](docs/dev/mcp.md) for commands and MCP, [docs/dev/interface.md](docs/dev/interface.md) for the UI.
 3. Run `cargo xtask ci` before changing anything to establish the baseline.
 4. Run `cargo xtask map` and read `target/code-map.md` for the crates you touch before writing
    new code, so you reuse the functions that exist instead of writing new ones (the map: every
    module's role, public items, commands and hubs; `--dupes` adds near-duplicates and
-   same-purpose pairs; [docs/architecture.md](docs/architecture.md#code-map)).
+   same-purpose pairs; [docs/dev/architecture.md](docs/dev/architecture.md#code-map)).
 
 Machine-specific notes (paths, locks, build slots, installed tools) stay out of the committed
 tree: in the maintainers' local notes or the gitignored `plan/`. Scripts read them from environment
@@ -189,11 +188,11 @@ Calling a non-public Microsoft type by reflection counts as analysis and is not 
 Desktop is used only as a black box. No Desktop component goes into this repository or the
 shipped product, and BIcraft never needs one at run time; development oracles that use
 Microsoft's engine live outside this repository
-([docs/interoperability.md](docs/interoperability.md#black-box-testing)).
+([docs/dev/interoperability.md](docs/dev/interoperability.md#black-box-testing)).
 
 Format facts are recorded in `docs/formats/`; each public note states its sources in one line.
 Detailed provenance is kept privately by the maintainers and never committed.
-[docs/interoperability.md](docs/interoperability.md) is the public summary of these rules.
+[docs/dev/interoperability.md](docs/dev/interoperability.md) is the public summary of these rules.
 
 Always:
 
@@ -204,7 +203,7 @@ Always:
   Interoperability constants (part names, property names, magic numbers, the XPress9 banner,
   error reason codes) are fine. Short Power Query error messages observed at run time are
   reproduced on purpose because M code matches on them
-  ([docs/interoperability.md](docs/interoperability.md#power-query-error-messages)); nothing else.
+  ([docs/dev/interoperability.md](docs/dev/interoperability.md#power-query-error-messages)); nothing else.
 - Third-party code needs a compatible licence, a row in `THIRD_PARTY_NOTICES.md`, a header in
   each ported file naming its upstream file and commit (see `crates/xpress9`), and its licence
   file under `licenses/` when the binary embeds it. Crate dependencies come from crates.io
@@ -249,7 +248,7 @@ Input files are hostile. **This outranks feature work.**
 - A command's `run` returns `Err` for any params and any session state, never a panic (a test
   over every command, `crates/engine/tests/hostile_params.rs`, checks it).
 - Readers are fuzzed: a stable-Rust smoke test per reader (`tests/fuzz_smoke.rs`) and cargo-fuzz
-  targets under `fuzz/` ([docs/fuzzing.md](docs/fuzzing.md)).
+  targets under `fuzz/` ([docs/dev/checks.md](docs/dev/checks.md#fuzzing)).
 - Every crash fix lands with a regression test. See it fail first: revert the fix and watch the
   test go red. A test nobody has seen fail is not evidence.
 
@@ -278,7 +277,7 @@ nothing below L5 uses an async runtime.
   params doc, `run`, a server-mode policy and tests (`crates/engine/src/commands.rs`). The CLI and
   the MCP server reach every operation through those commands, so they always behave the same.
   The MCP tools follow DeckCraft's shape: `list_commands`, `run_command`, `batch`,
-  open/save/convert, `inspect_*` ([docs/mcp.md](docs/mcp.md)). Programmatic calls never open a
+  open/save/convert, `inspect_*` ([docs/dev/mcp.md](docs/dev/mcp.md)). Programmatic calls never open a
   dialog: missing params give defaults or an error.
 - **Every command has its button** (§9): the UI reaches every engine command, and every button
   runs one.
@@ -320,7 +319,7 @@ test`) and doctests, then the wasm32 check of the browser app. It stops at the f
 change is done only when it passes on **both** Windows and Linux, locally or on GitHub's runners (a
 cancelled or timed-out job is not a pass); macOS is checked by
 `cargo check --target aarch64-apple-darwin` locally and on the runners at the next public build. Heavy tests and long fuzz loops
-run nightly (`cargo xtask heavy`, [docs/ci.md](docs/ci.md)).
+run nightly (`cargo xtask heavy`, [docs/dev/checks.md](docs/dev/checks.md#the-nightly-run)).
 `cargo xtask plan-check` (planning docs: gaps rows and entries, links, ROADMAP counters, the progress
 log) runs at each merge and in its own CI job, apart from the code gate.
 
@@ -372,6 +371,14 @@ log) runs at each merge and in its own CI job, apart from the code gate.
   [docs/gaps-open.md](docs/gaps-open.md); when work lands, update both, and when a gap closes, move
   its entry whole to `docs/history/gaps-done.md` and drop its row. Every number in ROADMAP and
   the docs says whether it is measured or estimated.
+- **A page for people is short**: a page reached from the README or the first three doors of
+  [docs/README.md](docs/README.md) says in plain words what the program does today (what for, how, settings, limits), with
+  no gap number, no date of a change and no history. The detail goes to the page of the same name in `docs/dev/`, the past to
+  `docs/history/`. `cargo xtask docs` holds these pages to 300 lines.
+- **A page of the code (`docs/dev/`) does not grow into a log.** One subject, one page: before writing a new page, look for the one that holds the
+  subject and correct it in place. A new page is linked from [docs/dev/README.md](docs/dev/README.md) or [docs/README.md](docs/README.md) and says something no
+  other page, comment or `--help` says; else it is not written. No date of a change, no lot, no measure of one day: those go to the progress log. Long pages are
+  made shorter, never longer. A change that makes a page false corrects it in the same commit.
 
 ### 8. Validation oracles (Windows only, development aids)
 
@@ -381,7 +388,7 @@ log) runs at each merge and in its own CI job, apart from the code gate.
 - **DAX results and engine-written files** are checked during development against Microsoft's
   Analysis Services engine with the maintainers' development oracles, which live outside this
   repository (`BICRAFT_ORACLES_DIR`). Their verdicts are stored here as our own data
-  ([docs/dax-oracle.md](docs/dax-oracle.md)); public tests read that data and never need the
+  ([docs/dev/dax-oracle.md](docs/dev/dax-oracle.md)); public tests read that data and never need the
   oracles, Windows or the engine.
 - Record the Desktop version with every observation: formats drift between releases. The
   version used for black-box tests is Power BI Desktop 2.161.851.0 (Store edition, installed
@@ -395,7 +402,7 @@ log) runs at each merge and in its own CI job, apart from the code gate.
 ### 9. User interface (one egui UI, desktop and browser)
 
 - **One UI.** `bicraft-desktop` and `bicraft-web` run the same egui code and draw the same
-  pixels ([docs/webui.md](docs/webui.md)); a feature is not done until it works in both.
+  pixels ([docs/dev/interface.md](docs/dev/interface.md#one-interface-two-shells)); a feature is not done until it works in both.
 - **Every command has its button.** Each engine command is reachable from the UI by a ribbon
   button, a menu item or the command palette (Ctrl+Shift+P), the same on desktop and in the
   browser, within what the session's role and server policy allow. Every button runs an engine
@@ -403,7 +410,7 @@ log) runs at each merge and in its own CI job, apart from the code gate.
   declares its place when it is registered; the coverage test (ROADMAP M11.3) fails on a
   command without a button or a button without a command.
 - **Agents look at the UI through the control channel** (opt-in, loopback, a token per launch;
-  [docs/desktop.md](docs/desktop.md) "Control channel"), whose requests run the buttons' code,
+  [docs/dev/interface.md](docs/dev/interface.md#the-control-channel) "Control channel"), whose requests run the buttons' code,
   never through OS-level synthetic input.
 - Verify UI changes with egui_kittest and `BICRAFT_DESKTOP_SHOTS=DIR` screenshots. For the
   running desktop, use `bicraft FILE --control 0`, then `bicraft-cli ui ui.inspect`,
@@ -420,4 +427,4 @@ log) runs at each merge and in its own CI job, apart from the code gate.
 - **Strings** go through the UI catalogue (EN, FR). BIcraft's own strings are translated from
   the meaning of the English, never copied from another product's translations; strings that
   must match what Desktop writes or shows follow [docs/formats/locales.md](docs/formats/locales.md)
-  and [docs/interoperability.md](docs/interoperability.md#power-query-error-messages).
+  and [docs/dev/interoperability.md](docs/dev/interoperability.md#power-query-error-messages).

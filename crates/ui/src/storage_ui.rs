@@ -217,8 +217,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
             ui.add_space(4.0);
             ui.label(l.t(
-                "The table's rows will be loaded into the model on the next refresh. Power BI Desktop cannot switch an Import table back to DirectQuery (BIcraft can undo it).",
-                "Les lignes de la table seront chargées dans le modèle à la prochaine actualisation. Power BI Desktop ne peut pas repasser une table en importation en DirectQuery (BIcraft peut l'annuler).",
+                "The table's rows will be loaded into the model on the next refresh. Power BI Desktop cannot switch an Import table back to DirectQuery: Undo does it here.",
+                "Les lignes de la table seront chargées dans le modèle à la prochaine actualisation. Power BI Desktop ne peut pas repasser une table en importation en DirectQuery : ici, Annuler le fait.",
             ));
             ui.add_space(6.0);
             if c.candidates.is_empty() {

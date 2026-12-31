@@ -1,4 +1,4 @@
-//! The desktop's UI control transport (docs/desktop.md, "Control channel"): JSON lines on a
+//! The desktop's UI control transport (docs/dev/interface.md, "The control channel"): JSON lines on a
 //! loopback socket, each request carrying the launch's random token. Off unless
 //! `--control PORT` or `BICRAFT_CONTROL_PORT` asks for it.
 //!

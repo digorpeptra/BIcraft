@@ -57,7 +57,7 @@ pub(crate) fn query_set_refresh(s: &mut Session, p: &Value) -> Result<Value, Str
         }
         return Err(crate::not_found::query(m, name));
     };
-    if !t.partitions.iter().any(|x| is_m(&x.source_type)) {
+    if crate::refresh_policy::table_query(t).is_none() {
         return Err(format!(
             "table `{}` is not loaded by a Power Query (M) query",
             t.name
@@ -357,7 +357,7 @@ pub(crate) fn reader_params(
     let given_root = crate::datasrc::data_root_param(p)?;
     let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
     let allow_list = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-    let (conns, _) = crate::refresh::connectors(s, &allow_list, false)?;
+    let (conns, _) = crate::refresh::connectors(s, &allow_list, None)?;
     Ok((root, conns))
 }
 

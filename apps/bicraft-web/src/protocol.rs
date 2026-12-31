@@ -3,7 +3,8 @@
 //! tested natively (`cargo test -p bicraft-web`); `web.rs` only moves bytes with `fetch` and
 //! `EventSource`.
 //!
-//! The routes are the HTML page's (`docs/view-snapshot.md`, `docs/kubernetes.md`, "Viewer"):
+//! The routes are the HTML page's (`docs/dev/interface.md`, "Routes, tokens and limits", `docs/dev/web-deployment.md`,
+//! "The pages on a server"):
 //!
 //! ```text
 //! page                          API root          view query
@@ -27,6 +28,9 @@ pub struct Config {
     /// the relayed requests and posts its replies with it. `None`: no control channel.
     pub control_token: Option<String>,
 }
+
+/// What `boot.js` leaves for the app on the window: the first page on a phone (`crate::first`).
+pub const FIRST: &str = "bicraftFirst";
 
 fn hex32(t: &str) -> Option<String> {
     let t = t.trim();
@@ -67,7 +71,7 @@ pub fn api_root(pathname: &str) -> String {
     root
 }
 
-/// Whether `pathname` is a server's embed page (`/w/<id>/view/embed/`, docs/embedding.md): the
+/// Whether `pathname` is a server's embed page (`/w/<id>/view/embed/`, docs/dev/embedding.md): the
 /// report alone, opened with the embed token of the page's URL fragment.
 pub fn is_embed(pathname: &str) -> bool {
     workspace_of(pathname).is_some()
@@ -98,7 +102,7 @@ pub fn embed_token(hash: &str) -> Option<String> {
 }
 
 /// The `type` of the message an embedding page posts to hand the frame a new token
-/// (docs/embedding.md, "Renewal in the frame"): `{"type": "bicraft-embed-token", "token": "bce_…"}`.
+/// (docs/dev/embedding.md, "Renewal in the frame"): `{"type": "bicraft-embed-token", "token": "bce_…"}`.
 pub const RENEW_MESSAGE: &str = "bicraft-embed-token";
 /// The `type` of the frame's answer to it, posted back to the embedding page's origin:
 /// `{"type": "bicraft-embed-token-result", "accepted": true}` or `{…, "accepted": false,
@@ -148,7 +152,7 @@ pub fn embed_scope(token: &str) -> Option<(String, String)> {
     Some((ws.to_string(), file.to_string()))
 }
 
-/// The header the page says its reader's language in to a server (docs/server-mode.md, "The reader's
+/// The header the page says its reader's language in to a server (docs/dev/server-mode.md, "The reader's
 /// language").
 pub const LANGUAGE_HEADER: &str = "X-Bicraft-Language";
 
@@ -217,61 +221,7 @@ pub fn renewal(
     Ok(Some(token))
 }
 
-/// Most bytes of an unfinished event the stream reader keeps (the events are small: an inline
-/// snapshot is never sent on the viewer's stream).
-const MAX_PENDING_EVENT: usize = 1 << 20;
-
-/// An event stream read as bytes (`text/event-stream` over `fetch`, for the embed page, whose
-/// token goes in a header `EventSource` cannot send): the events whole, by name and data.
-#[derive(Debug, Default)]
-pub struct EventReader {
-    buf: Vec<u8>,
-    /// Bytes of `buf` already searched for an event's end.
-    searched: usize,
-}
-
-impl EventReader {
-    /// Takes a chunk; answers the events it completed (`event:` name, `data:` lines joined
-    /// with newlines). Comments and unknown fields are skipped; an event larger than the cap is
-    /// dropped whole.
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<(String, String)> {
-        self.buf.extend_from_slice(chunk);
-        let mut out = Vec::new();
-        let mut start = 0usize;
-        let mut from = self.searched;
-        while let Some(at) = self
-            .buf
-            .get(from..)
-            .and_then(|rest| rest.windows(2).position(|w| w == b"\n\n"))
-        {
-            let end = from.saturating_add(at).saturating_add(2);
-            let text = String::from_utf8_lossy(self.buf.get(start..end).unwrap_or_default());
-            (start, from) = (end, end);
-            let mut name = String::from("message");
-            let mut data: Vec<&str> = Vec::new();
-            for line in text.lines() {
-                let line = line.strip_suffix('\r').unwrap_or(line);
-                let (field, value) = line.split_once(':').unwrap_or((line, ""));
-                let value = value.strip_prefix(' ').unwrap_or(value);
-                match field {
-                    "event" => name = value.to_string(),
-                    "data" => data.push(value),
-                    _ => {}
-                }
-            }
-            if !data.is_empty() {
-                out.push((name, data.join("\n")));
-            }
-        }
-        self.buf.drain(..start.min(self.buf.len()));
-        if self.buf.len() > MAX_PENDING_EVENT {
-            self.buf.clear();
-        }
-        // the last byte may be the first of the two that end an event
-        self.searched = self.buf.len().saturating_sub(1);
-        out
-    }
-}
+pub use bicraft_ui::remote::EventReader;
 
 /// Whether the page's query asks for the WebGL2 backend (`?webgl`, `?a=1&webgl`).
 pub fn wants_webgl(search: &str) -> bool {
@@ -312,7 +262,7 @@ pub enum Route<'a> {
 /// Most bytes of an export's file (the server offers at most 64 MB).
 pub const MAX_EXPORT_BYTES: u64 = 64 << 20;
 
-/// The file a view's export answer offers (docs/server-mode.md, "Exports from the viewer"): the
+/// The file a view's export answer offers (docs/dev/server-mode.md, "Exports from the viewer"): the
 /// download id of its `download` (`api/download/<32 hex digits>`) and the name to save it under
 /// (the base name of its `name`, `export` when it has none). `None`: the answer offers no file.
 pub fn offered(result: &Value) -> Option<(String, String)> {
@@ -347,7 +297,52 @@ pub fn url(root: &str, route: &Route<'_>, cfg: &Config) -> String {
     }
 }
 
-/// The answer of [`Route::OpenInDesktop`] (docs/view-snapshot.md): the path opened and whether
+/// Largest list of reports read, and largest picture of one.
+pub const MAX_REPORTS_BYTES: u64 = 4 << 20;
+pub const MAX_PICTURE_BYTES: u64 = 8 << 20;
+
+/// The reports the reader of `view` may open (docs/dev/server-mode.md); `names`: without more.
+pub fn reports_url(root: &str, view: &str, names: bool) -> String {
+    let names = if names { "&names=1" } else { "" };
+    format!("{root}api/reports?v={view}{names}")
+}
+
+/// The picture of one of them.
+pub fn report_picture_url(root: &str, view: &str, name: &str) -> String {
+    format!("{root}api/reports/picture/{name}?v={view}")
+}
+
+/// The query of the page's address that names a report.
+const REPORT: &str = "report";
+
+/// The report the page's address asks for (`?report=north/Sales.pbix`).
+pub fn asked_report(search: &str) -> Option<String> {
+    let q = search.strip_prefix('?').unwrap_or(search);
+    let value = q
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(REPORT)?.strip_prefix('='))?;
+    bicraft_ui::reading::percent_decode(value).filter(|r| bicraft_ui::remote::safe_relative(r))
+}
+
+/// `search` with `report` for the one it asks for, and without the page of another one.
+pub fn with_report(search: &str, report: &str) -> String {
+    let q = search.strip_prefix('?').unwrap_or(search);
+    let mut all: Vec<String> = q
+        .split('&')
+        .filter(|kv| !kv.is_empty() && !matches!(kv.split('=').next(), Some(REPORT | "page")))
+        .map(str::to_string)
+        .collect();
+    all.push(format!("{REPORT}={}", encoded(report)));
+    format!("?{}", all.join("&"))
+}
+
+/// The address that opens `report` for somebody else: the page's own, with nothing of what its search or
+/// its fragment may hold (a token, a choice of this reader).
+pub fn report_link(origin: &str, pathname: &str, report: &str) -> String {
+    format!("{origin}{pathname}{}", with_report("", report))
+}
+
+/// The answer of [`Route::OpenInDesktop`] (docs/dev/interface.md): the path opened and whether
 /// the session has changes that file does not hold, or why nothing was opened.
 pub fn opened(status: u16, body: &[u8]) -> Result<(String, bool), String> {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -372,7 +367,7 @@ pub const NO_START_WHY: &str = "data-why";
 pub const MAX_PART_BYTES: u64 = bicraft_parts::MAX_PART_BYTES as u64;
 
 /// The URL of part `name` of the app, relative to the page (`…/app/`, `…/embed/`), whose files it
-/// is one of (docs/webui.md, "Parts loaded when asked for").
+/// is one of (docs/dev/interface.md, "Parts loaded when asked for").
 pub fn part_url(name: &str) -> String {
     format!("parts/{name}")
 }
@@ -393,8 +388,8 @@ pub fn limit(route: &Route<'_>) -> u64 {
 }
 
 /// The parts of the app page (`bicraft-view`'s `webui/app.html`) that hold the report in words for
-/// screen readers: the hidden copy, its live region and the report (docs/webui.md, "Screen
-/// readers").
+/// screen readers: the hidden copy, its live region and the report (docs/dev/interface.md, "Screen readers in the
+/// browser").
 pub const WORDS_ID: &str = "bicraft_words";
 pub const WORDS_STATUS_ID: &str = "bicraft_words_status";
 /// Where the control the keyboard reached is said (`bicraft_ui::spoken`).
@@ -437,12 +432,73 @@ fn error_code(body: &[u8]) -> Option<i64> {
 }
 
 /// Whether a refused snapshot means that the caller's access to the report has ended, so the page
-/// stops asking and says so (docs/embedding.md, "When access ends"): an embed token or a reader's
+/// stops asking and says so (docs/dev/embedding.md, "When access ends"): an embed token or a reader's
 /// sign-in refused, or the workspace closed to them. `reader`: the page is an embed page, or its
 /// caller a reader (an editor keeps the window, with its unsaved input, and an error). A server
 /// that cannot be reached, is busy or forgot the view is not an end: those are retried.
 pub fn access_ended(f: &Failure, reader: bool) -> bool {
     reader && matches!(f, Failure::Unauthorized | Failure::NoWorkspace)
+}
+
+/// What a reader does, one thing at a time and in its order: the browser has several connections, over which
+/// two actions sent at once could arrive in the other order.
+///
+/// It also remembers what changed the view, so that a frame whose view the server lost (a restart, a workspace
+/// that slept) finds its page, slicers and selections in the new one ([`Turns::again`]).
+#[derive(Debug, Default)]
+pub struct Turns {
+    waiting: std::collections::VecDeque<Value>,
+    /// One is on its way.
+    busy: bool,
+    done: Vec<Value>,
+}
+
+/// Most actions done again in a new view; a frame that did more opens on the report as it was saved.
+pub const MAX_AGAIN: usize = 200;
+
+impl Turns {
+    /// A new action: whether the caller sends what waits (else whoever is sending already does).
+    pub fn add(&mut self, action: Value) -> bool {
+        self.waiting.push_back(action);
+        !std::mem::replace(&mut self.busy, true)
+    }
+
+    /// The next one to send; `None` ends the turn.
+    pub fn take_next(&mut self) -> Option<Value> {
+        let next = self.waiting.pop_front();
+        self.busy = next.is_some();
+        next
+    }
+
+    /// `action` was answered with `result`: kept when it changed the view.
+    pub fn answered(&mut self, action: &Value, result: &Value) {
+        let changed = result.get("changed").and_then(Value::as_bool) == Some(true);
+        // (one past the most, by which `again` knows that some are missing)
+        if changed && self.done.len() <= MAX_AGAIN {
+            self.done.push(action.clone());
+        }
+    }
+
+    /// `action` found no view: it is the first of what a new one is told after the others.
+    pub fn lost(&mut self, action: Value) {
+        self.waiting.push_front(action);
+    }
+
+    /// The actions that give a new view the state of the one that is gone. What is done meanwhile waits
+    /// until [`Turns::take_next`] is asked.
+    pub fn again(&mut self) -> Vec<Value> {
+        self.busy = true;
+        if self.done.len() > MAX_AGAIN {
+            self.done.clear();
+        }
+        self.done.clone()
+    }
+
+    /// Another reader's view: nothing of the first one's.
+    pub fn forget(&mut self) {
+        self.waiting.clear();
+        self.done.clear();
+    }
 }
 
 /// An interaction's answer as the window takes it: the action's result, or the reason it was
@@ -529,7 +585,7 @@ pub fn session_url(root: &str, page_view: Option<&str>) -> String {
 }
 
 /// The body of `POST …/api/session` that opens a document view on workspace file `file` (a
-/// browser document tab, docs/webui.md, "Document tabs").
+/// browser document tab, docs/dev/interface.md, "Document tabs in the browser").
 pub fn session_body(file: &str) -> String {
     serde_json::json!({ "file": file }).to_string()
 }
@@ -601,7 +657,7 @@ pub fn close_url(root: &str, cfg: &Config) -> Option<String> {
 }
 
 /// The document views this page holds open on the server, so that the page going away
-/// (`pagehide`) releases them now instead of leaving them to `--view-idle` (docs/webui.md,
+/// (`pagehide`) releases them now instead of leaving them to `--view-idle` (docs/dev/interface.md,
 /// "Document tabs in the browser"). Each entry is a view's close request: its URL and token.
 #[derive(Debug, Default)]
 pub struct Held(std::collections::BTreeMap<String, String>);
@@ -651,15 +707,22 @@ pub fn file_url(ws: &str, rel: &str) -> Option<String> {
     let mut out = format!("/w/{ws}/files");
     for s in segs {
         out.push('/');
-        for b in s.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                out.push(char::from(b));
-            } else {
-                out.push_str(&format!("%{b:02X}"));
-            }
-        }
+        out.push_str(&encoded(s));
     }
     Some(out)
+}
+
+/// `s` percent-encoded, for a part of a URL.
+fn encoded(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// The server's cap on document views per user (`view.limits.views_per_user` of a snapshot).
@@ -738,8 +801,8 @@ pub fn file_name(rel: &str) -> &str {
 }
 
 /// Whether the page stops the browser's own action for a key press (`code` is the physical key,
-/// `KeyN`): F5 alone (the browser's reload; the app's Refresh or Reload, docs/webui.md "Keyboard
-/// in the browser") and Alt+N (the app's New in a browser, which never hands Ctrl+N to a page).
+/// `KeyN`): F5 alone (the browser's reload; the app's Refresh or Reload, docs/dev/interface.md "Keyboard in the
+/// browser") and Alt+N (the app's New in a browser, which never hands Ctrl+N to a page).
 /// Ctrl+F5, Shift+F5 and Ctrl+R still reload the page. F6, Ctrl+F6 and with Shift too are the
 /// window's sections (Firefox moves the focus out of the page), Ctrl+M a new page (Firefox mutes the
 /// tab) and Alt+Q the palette.
@@ -763,6 +826,38 @@ pub fn is_find_key(key: &str, ctrl: bool, shift: bool, alt: bool, meta: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_readers_actions_go_in_turn_and_once_more_in_a_new_view() {
+        let act = |n: u32| serde_json::json!({"action": "slicer_toggle", "value": n});
+        let changed = serde_json::json!({"changed": true});
+        let mut t = Turns::default();
+        assert!(t.add(act(1)), "nobody was sending");
+        assert!(!t.add(act(2)), "the first is on its way");
+        assert_eq!(t.take_next(), Some(act(1)));
+        t.answered(&act(1), &changed);
+        assert_eq!(t.take_next(), Some(act(2)));
+        t.answered(&act(2), &serde_json::json!({"changed": false}));
+        assert_eq!(t.take_next(), None);
+        // the view is gone when the third arrives; the fourth waits behind it
+        assert!(t.add(act(3)));
+        let third = t.take_next().unwrap();
+        t.lost(third);
+        assert!(!t.add(act(4)));
+        assert_eq!(t.again(), [act(1)], "what changed nothing is not done again");
+        assert_eq!(
+            (t.take_next(), t.take_next(), t.take_next()),
+            (Some(act(3)), Some(act(4)), None)
+        );
+        // toggles with some missing would give another state: none is done again
+        for n in 0..MAX_AGAIN as u32 {
+            t.answered(&act(n), &changed);
+        }
+        assert!(t.again().is_empty());
+        t.answered(&act(5), &changed);
+        t.forget();
+        assert!(t.again().is_empty(), "another reader's");
+    }
     use serde_json::json;
 
     const V: &str = "0123456789abcdef0123456789abcdef";
@@ -1098,6 +1193,27 @@ mod tests {
         assert_eq!(url("/", &Route::ControlReply, &local), "/api/control/reply");
         assert!(wants_webgl("?webgl") && wants_webgl("?a=1&webgl=1"));
         assert!(!wants_webgl("") && !wants_webgl("?nowebgl") && !wants_webgl("?x=webgl"));
+    }
+
+    #[test]
+    fn the_address_names_the_report_shown_and_gives_it_back() {
+        let q = with_report("?lang=fr&report=old.pbix&page=Two&webgl", "nord/Été & co=1.pbix");
+        assert_eq!(asked_report(&q).as_deref(), Some("nord/Été & co=1.pbix"));
+        assert!(q.starts_with("?lang=fr&webgl&") && !q.contains("page=") && !q.contains("old"));
+        let link = report_link("https://bi.example.com", "/w/shops/view/app/", "nord/a b.pbix");
+        let (path, search) = link.split_at(link.find('?').unwrap());
+        assert_eq!(path, "https://bi.example.com/w/shops/view/app/");
+        assert_eq!(asked_report(search).as_deref(), Some("nord/a b.pbix"));
+        assert_eq!(asked_report(""), None);
+        for bad in [
+            "?report=",
+            "?report=../x.pbix",
+            "?report=%2Fetc%2Fx",
+            "?reports=a.pbix",
+            "?report=%",
+        ] {
+            assert_eq!(asked_report(bad), None, "{bad}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! `bicraft-cli sources PATH` (sources.list), `bicraft-cli sources rebase PATH --from A [--to B]
 //! [--param NAME] [--server OLD=NEW]... [--dry-run]` (sources.rebase), `bicraft-cli env apply PATH
 //! PROFILE [--env-file F] [--dry-run]` (env.apply) and `bicraft-cli env check PATH PROFILE
-//! [--env-file F]` (env.check). Data sources and environment profiles: docs/sources-env.md.
+//! [--env-file F]` (env.check). Data sources and environment profiles: docs/dev/sources-env.md.
 //!
 //! Rebase and apply save the file unless `--dry-run`. Output is JSON on stdout. Exit codes:
 //! 0 done (check: the profile covers the model); 1 check found gaps or errors, or the edit or

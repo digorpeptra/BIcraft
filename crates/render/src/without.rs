@@ -1,7 +1,7 @@
 //! What a visual says when the snapshot gives no values for it: that its data has not been read
 //! yet, that the report has none yet, or that it failed, and why, in the words of the UI language.
-//! Never a value: nothing here or elsewhere in the renderer makes one up (docs/render.md, "A visual
-//! without its data"). The HTML viewer's page says the same (`page.html`, `withoutData`).
+//! Never a value: nothing here or elsewhere in the renderer makes one up (docs/dev/render.md, "A visual without its
+//! data"). The HTML viewer's page says the same (`page.html`, `withoutData`).
 //! Role: format visual warning
 
 use serde_json::Value;
@@ -14,7 +14,7 @@ const LANGUAGES: [&str; 9] = ["en", "fr", "de", "es", "it", "nl", "pt", "ja", "z
 
 /// Why a visual has no values, by the code of `data.cause`, with its key in `ui.strings` and its
 /// words in [`LANGUAGES`].
-const WORDS: [(&str, &str, [&str; 9]); 11] = [
+const WORDS: [(&str, &str, [&str; 9]); 14] = [
     (
         "reading",
         "cause_reading",
@@ -60,6 +60,37 @@ const WORDS: [(&str, &str, [&str; 9]); 11] = [
             "尚无数据：刷新报表即可加载。",
         ],
     ),
+    // (the report has none yet, and its last refresh loaded none)
+    (
+        "refresh_failed",
+        "cause_refresh_failed",
+        [
+            "There is no data yet: the last refresh failed.",
+            "Il n'y a pas encore de données : la dernière actualisation a échoué.",
+            "Es gibt noch keine Daten: Die letzte Aktualisierung ist fehlgeschlagen.",
+            "Aún no hay datos: la última actualización falló.",
+            "Non ci sono ancora dati: l'ultimo aggiornamento non è riuscito.",
+            "Er zijn nog geen gegevens: de laatste vernieuwing is mislukt.",
+            "Ainda não há dados: a última atualização falhou.",
+            "データがまだありません。前回の更新に失敗しました。",
+            "尚无数据：上次刷新失败。",
+        ],
+    ),
+    (
+        "refresh_file",
+        "cause_refresh_file",
+        [
+            "There is no data yet: a file that the refresh reads was not found.",
+            "Il n'y a pas encore de données : un fichier que l'actualisation doit lire est introuvable.",
+            "Es gibt noch keine Daten: Eine Datei, die die Aktualisierung liest, wurde nicht gefunden.",
+            "Aún no hay datos: no se encontró un archivo que lee la actualización.",
+            "Non ci sono ancora dati: un file letto dall'aggiornamento non è stato trovato.",
+            "Er zijn nog geen gegevens: een bestand dat de vernieuwing leest, is niet gevonden.",
+            "Ainda não há dados: um arquivo lido pela atualização não foi encontrado.",
+            "データがまだありません。更新で読み込むファイルが見つかりませんでした。",
+            "尚无数据：找不到刷新要读取的文件。",
+        ],
+    ),
     (
         "memory",
         "cause_memory",
@@ -73,6 +104,22 @@ const WORDS: [(&str, &str, [&str; 9]); 11] = [
             "Seus dados precisam de mais memória do que a disponível.",
             "データに必要なメモリが足りません。",
             "其数据所需的内存超过可用内存。",
+        ],
+    ),
+    // (under the limit that follows the machine: what it follows, and what gives it more)
+    (
+        "memory_machine",
+        "cause_memory_machine",
+        [
+            "Its data needs more memory than the other programs leave. Close some of them to give it more.",
+            "Ses données demandent plus de mémoire que les autres programmes n'en laissent. Fermez-en pour lui en donner davantage.",
+            "Seine Daten brauchen mehr Arbeitsspeicher, als die anderen Programme übrig lassen. Schließen Sie einige davon, um mehr freizugeben.",
+            "Sus datos necesitan más memoria de la que dejan los demás programas. Cierre algunos para darle más.",
+            "I suoi dati richiedono più memoria di quella lasciata dagli altri programmi. Chiuderne alcuni per liberarne altra.",
+            "De gegevens hebben meer geheugen nodig dan de andere programma's overlaten. Sluit er enkele om meer vrij te maken.",
+            "Seus dados precisam de mais memória do que a deixada pelos outros programas. Feche alguns deles para liberar mais.",
+            "データに必要なメモリが、ほかのプログラムが残しているメモリを超えています。いくつか終了すると、使えるメモリが増えます。",
+            "其数据所需的内存超过其他程序留下的内存。关闭其中一些程序可腾出更多内存。",
         ],
     ),
     (
@@ -220,7 +267,7 @@ pub(crate) fn why(v: &Value) -> Option<Without> {
     Some(Without {
         status: match cause {
             Some("reading" | "paused") => "pending",
-            Some("no_data") => "no_data",
+            Some("no_data" | "refresh_failed" | "refresh_file") => "no_data",
             _ => "error",
         },
         cause,
