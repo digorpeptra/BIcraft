@@ -49,8 +49,14 @@ pub trait PrefsStore {
     fn save(&self, v: &Value) -> Result<(), String>;
 }
 
+/// Puts the logo chosen on the browser tab.
+pub type SetIcon = Box<dyn Fn(crate::logo::Logo)>;
+
 /// Sets the window's title (the browser: `document.title`).
 pub type SetTitle = Box<dyn Fn(&egui::Context, &str)>;
+
+/// Takes the tag of the reader's language ([`Shell::tell_language`]).
+pub type TellLanguage = Box<dyn Fn(&str)>;
 
 /// Where a shell puts a dialog's answer, at once or on a later frame: the app looks at it each
 /// frame. The desktop's native dialogs answer later, so no dialog's modal loop runs inside the
@@ -194,6 +200,8 @@ pub struct Shell {
     pub prefs: Option<Box<dyn PrefsStore>>,
     /// Sets the title; none: egui's viewport title.
     pub set_title: Option<SetTitle>,
+    /// Shows the logo's style outside the window's own drawing; none: egui's viewport icon.
+    pub set_icon: Option<SetIcon>,
     /// The token Connect to server starts with (the desktop: `BICRAFT_SERVER_TOKEN`).
     pub server_token: String,
     /// Lists the recoverable journals without an open document (the desktop's start screen);
@@ -222,6 +230,14 @@ pub struct Shell {
     /// `POST /w/<id>/view/api/logout`, docs/auth.md, "Signing out"), offered beside the role in
     /// the status bar; none: no sign-out (the desktop's token is its own to drop).
     pub sign_out: Option<SignOut>,
+    /// The screen is touched with a finger, not pointed at with a mouse (a phone, a tablet): a window
+    /// too low folds its bars into one line for a reader ([`crate::phone`]).
+    pub touch: bool,
+    /// Whether the system asks for less motion, looked at while something moves; none: nothing moves
+    /// ([`crate::phone_visual`]).
+    pub less_motion: Option<Box<dyn Fn() -> bool>>,
+    /// The browser's back button, which closes a visual open over a phone's screen; none: no such button.
+    pub back: Option<crate::phone_visual::Back>,
     /// Asks the viewer the page came from to open the session's saved file with this computer's
     /// default application, Power BI Desktop (the page of `bicraft-cli view`, whose launch gave
     /// it a token for that alone); none: the window has a command for it, or no right to.
@@ -236,6 +252,10 @@ pub struct Shell {
     /// The language given to [`crate::App::new`] was asked for (the desktop's `--lang`), not the
     /// system's: it is used whatever the settings say.
     pub lang_given: bool,
+    /// Tells the page's server the reader's language, whose words it then writes in the visuals: called
+    /// when the reader chooses another. None: the window's own sessions, and a server whose sessions
+    /// keep theirs.
+    pub tell_language: Option<TellLanguage>,
     /// Finds faces for the characters the bundled ones lack; none: they draw as boxes.
     pub find_faces: Option<FindFaces>,
     /// Loads the parts the browser app leaves out of its first download ([`crate::parts`]); none:
@@ -247,6 +267,11 @@ pub struct Shell {
     /// Windows' contrast themes and, on Linux, the desktop portal's contrast preference at start
     /// (`bicraft_desktop::contrast`).
     pub system_high_contrast: bool,
+    /// The window's full screen, for the pages that turn by themselves ([`crate::play`]); none: egui's
+    /// viewport does it.
+    pub full_screen: Option<crate::play::FullScreen>,
+    /// Keeps the screen on while they do, by the system's public way; none: nothing is asked of it.
+    pub keep_awake: Option<crate::play::KeepAwake>,
     /// The system's high-contrast setting as it changes while the app runs: called each frame, it
     /// gives the new setting once after a change (`None`: no change). The desktop watches the
     /// same settings as at start (`bicraft_desktop::contrast::watch`); none: not followed.
@@ -277,6 +302,7 @@ impl Shell {
             ws_tabs: false,
             prefs: None,
             set_title: None,
+            set_icon: None,
             server_token: String::new(),
             recovery_list: None,
             read_clipboard: None,
@@ -284,14 +310,20 @@ impl Shell {
             print: None,
             view_exports: false,
             sign_out: None,
+            touch: false,
+            less_motion: None,
+            back: None,
             open_in_desktop: None,
             no_commands: false,
             view_only: false,
             lang_given: false,
+            tell_language: None,
             find_faces: None,
             load_part: None,
             system_high_contrast: false,
             system_contrast: None,
+            full_screen: None,
+            keep_awake: None,
             placement: bicraft_env::Placement::PerUser,
         }
     }

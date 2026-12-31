@@ -74,7 +74,10 @@ fn sums_by_group_are_those_of_the_rows() {
         let ways = [
             RealValues::of_codes(grid, &nums),
             RealValues::of_rows(grid, &nums, col).unwrap(),
+            RealValues::beside(grid, &nums, col, RealValues::row_bytes(&nums)).unwrap(),
         ];
+        // (whole numbers and amounts take half the room)
+        assert_eq!(ways[2].bytes() * 2 == ways[1].bytes(), bits < 2, "case {case}");
         for threads in [1, 3] {
             set_threads(Some(threads));
             for values in &ways {
@@ -198,5 +201,61 @@ fn reals_micro() {
                 );
             }
         }
+    }
+}
+
+/// The numbers read from the rows are held as those of their codes are; one that is no number, or infinite, is not.
+#[test]
+fn numbers_read_by_row_are_held_as_those_of_codes() {
+    let rows = 150_000usize;
+    let number = |i: usize| match i % 1_000 {
+        3 => None,
+        i => Some(i as f64 * 0.37 - 50.0),
+    };
+    let codes: Vec<u32> = (0..rows).map(|i| (i * 7_919 % 90_000) as u32).collect();
+    for odd in [None, Some(-0.0), Some(f64::INFINITY), Some(f64::NAN)] {
+        let mut nums: Vec<Option<f64>> = (0..90_000).map(number).collect();
+        if let Some(odd) = odd {
+            nums[77] = Some(odd);
+        }
+        let read = |from: usize, out: &mut [f64]| {
+            for (o, c) in out.iter_mut().zip(&codes[from..]) {
+                *o = nums[*c as usize].unwrap_or(f64::from_bits(Added::NO_REAL));
+            }
+        };
+        let read = RealValues::of_read(rows, read);
+        let of = RealValues::grid(&nums, rows);
+        let of = of.map(|grid| RealValues::of_rows(grid, &nums, Col::Plain(&codes)).unwrap());
+        assert_eq!(read.is_some(), of.is_some(), "{odd:?}");
+        let (Some((read, blank)), Some(of)) = (read, of) else {
+            continue;
+        };
+        assert!(blank);
+        let bits = |v: &RealValues| v.by_rows().iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert!(bits(&read) == bits(&of), "{odd:?}");
+        assert_eq!(read.keeps_every_row(), odd.is_none());
+        assert_eq!((read.most(), read.wholes()), (of.most(), of.wholes()));
+    }
+}
+
+#[test]
+fn a_number_in_parts_is_the_same_number() {
+    // (the last ones: not the double nearest to a decimal number, too many parts, no number)
+    let odd = [0.1 + 0.2, 1e10 + 0.01, 2f64.powi(-30), f64::INFINITY, f64::NAN];
+    let even = [0.0, -0.0, 0.07, -1.1, 19.99, 21_474_836.47, -21_474_836.47];
+    let codes: Vec<u32> = (0..even.len() as u32 + 1).collect();
+    let col = Col::Plain(&codes);
+    let by_code: Vec<Option<f64>> = std::iter::once(None).chain(even.map(Some)).collect();
+    assert_eq!(RealValues::row_bytes(&by_code), 4);
+    let grid = RealValues::grid(&by_code, codes.len()).unwrap();
+    let made = RealValues::beside(grid, &by_code, col, 4).unwrap();
+    let mut room = Vec::new();
+    let read = made.rows_at(0, codes.len(), &mut room);
+    let own: Vec<Option<f64>> = read.iter().map(|x| RealValues::present(*x)).collect();
+    // (a zero has no sign there, as in every other form)
+    assert_eq!(own, by_code);
+    for x in odd {
+        let with: Vec<Option<f64>> = by_code.iter().copied().chain([Some(x)]).collect();
+        assert_eq!(RealValues::row_bytes(&with), 8, "{x}");
     }
 }

@@ -3,15 +3,19 @@
 "use strict";
 
 import { Prim, dressed, est, inside, line, shownOr, text, unitText } from "./spec";
-import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, linesOf, namesOf, num, optColor, optFlag, path, plotBack, poly, roomFor, rowExtra, rows, scale, textAt, textOf, titleBelow, titleBeside, titleOf, titleWithin, valueText, xAxis, xGrid, yGrid, yLabels } from "./common";
+import { Data, Out, axisDomain, axisOf, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, linesOf, namesOf, num, optChoice, optColor, optFlag, path, plotBack, poly, roomFor, rowExtra, rows, scale, textAt, textOf, titleBelow, titleBeside, titleOf, titleWithin, valueText, xAxis, xGrid, yGrid, yLabels } from "./common";
+import { ranges, values } from "./box_spread";
 import { cut, nothing } from "./runtime/cuts";
 import { bandNames } from "./runtime/room";
-import { boxPlain, boxed, clipTo, color, dot, lookOf, minimal, mix, pushCard } from "./runtime/style";
+import { Look, bold, boxPlain, boxed, clipTo, color, dot, lookOf, minimal, mix, pushCard } from "./runtime/style";
+import { marked } from "./runtime/marks";
 import { LEFT, SEEN, SIDE, View } from "./runtime/scroll";
 
 /** Most boxes in view: the others scroll. */
 export const MAX_BOXES = 100;
 export const MAX_OUTLIERS = 500;
+/** The shapes a category takes: its box, its range, each of its values. */
+export const SHAPES = ["boxes", "ranges", "values"];
 /** Points along each side of a violin. */
 const VIOLIN_POINTS = 32;
 
@@ -104,6 +108,11 @@ export function groups(d: Data): Group[] {
     return out;
 }
 
+/** The median's colour: a shade of the boxes' that stands out on the page. */
+export function medianInk(k: Look, fill: string): string {
+    return minimal(k) ? fill : k.night ? mix(fill, "#FFFFFF", 0.6) : mix(fill, "#000000", 0.25);
+}
+
 /** Lays the box plot out (`draw`). Another visual's selection dims the boxes none of whose rows it highlights (`fade`; docs/formats/bicraft-visuals.md "Highlights"). */
 export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const prims = draw(d, o, w, h, out);
@@ -119,9 +128,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const k = lookOf(o && o.style, o && o.$theme);
     const fill = optColor(o, "colors", "fill", color(k, 0));
     const plain = boxPlain(k);
-    const whisker = minimal(k) ? 1 : 1.5;
-    const medianW = minimal(k) ? 2 : 2.5;
-    const medianC = optColor(o, "colors", "median", minimal(k) ? fill : mix(fill, "#000000", 0.25));
+    const whisker = minimal(k) ? 1 : bold(k) ? 3 : 1.5;
+    const medianW = minimal(k) ? 2 : bold(k) ? 5 : 2.5;
+    const medianC = optColor(o, "colors", "median", medianInk(k, fill));
     const meanC = optColor(o, "colors", "mean", k.label);
     const outC = optColor(o, "colors", "outliers", fill);
     const ln = linesOf(o, k);
@@ -141,6 +150,13 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     if (boxes.length === 0) {
         nothing(cuts, false);
         return prims;
+    }
+    const shape = optChoice(o, "box", "shape", SHAPES);
+    if (shape === "ranges") {
+        return ranges(d, o, k, boxes, fill, w, h, out);
+    }
+    if (shape === "values") {
+        return values(d, o, k, boxes, fill, medianC, w, h, out);
     }
     const hasCat = col(d, "category", 0) !== null;
     const lang = langIn(d);
@@ -235,7 +251,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
                     for (let i = ds.length - 1; i >= 0; i--) {
                         pts.push(pt(at(i), c + half(ds[i])));
                     }
-                    prims.push(poly(pts, fill, minimal(k) ? 0.2 : 0.16));
+                    prims.push(marked(poly(pts, fill, minimal(k) ? 0.2 : 0.16), "area"));
                     prims.push(path(pts.concat([pts[0]]), fill, lineW));
                 }
             }
@@ -258,7 +274,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
             const na = c - bw / 4;
             const nb = c + bw / 4;
             const pts = [pt(s.q1, a), pt(nLo, a), pt(s.median, na), pt(nHi, a), pt(s.q3, a), pt(s.q3, b), pt(nHi, b), pt(s.median, nb), pt(nLo, b), pt(s.q1, b)];
-            prims.push(poly(pts, fill, plain ? 0.3 : 0.22));
+            prims.push(marked(poly(pts, fill, plain ? 0.3 : 0.22), "area"));
             prims.push(path(pts.concat([pt(s.q1, a)]), fill, lineW));
         } else {
             prims.push(boxed(k, Math.min(q1[0], q3[0]), Math.min(q1[1], q3[1]), Math.abs(q3[0] - q1[0]), Math.abs(q3[1] - q1[1]), fill));
@@ -270,7 +286,8 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         const mb = pt(s.median, c + half);
         prims.push(line(ma[0], ma[1], mb[0], mb[1], medianC, medianW));
         if (showMean) {
-            const m = pt(s.mean, c);
+            // beside a notch, whose waist it would hide
+            const m = pt(s.mean, notch ? c + bw / 4 + 5 : c);
             prims.push(dot(k, m[0], m[1], minimal(k) ? 3 : 3.5, meanC, 1));
         }
         if (showOut) {

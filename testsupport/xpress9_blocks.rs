@@ -139,6 +139,9 @@ pub fn seeds() -> Vec<Vec<u8>> {
     // two chunks, one of each form, as one session
     let (a, b) = (drawn(chunk, 0, 7), drawn(65_600, 256, 8));
     seeds.push(part(&[a, b].concat(), chunk));
+    // blocks that say how many bytes they take in the part
+    let small = FramingPlan::new(None).with_fine(Some(Vec::new()));
+    seeds.push(compress_with_plan(&drawn(5_000, 20, 9), &small).unwrap());
     assert!(seeds.iter().all(|s| s.len() > BANNER_SIZE));
     seeds
 }

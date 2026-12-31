@@ -725,6 +725,7 @@ fn make(s: &Session, p: &Value) -> Result<Made, String> {
             ));
         }
         let mut names = Vec::new();
+        let _ends = crate::server_limits::all_of_it()?;
         for (rel, body) in &files {
             write_file(&dir.join(rel), body.as_bytes())?;
             names.push(rel.clone());

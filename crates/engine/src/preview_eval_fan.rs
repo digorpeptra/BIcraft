@@ -697,6 +697,17 @@ pub(in crate::preview::general) struct Through {
     pub(in crate::preview::general) base: FCtx,
 }
 
+/// A grouping some columns of which lead a row to several codes, for a scan that adds up what no code tells ([`Engine::by_classes`]).
+pub(in crate::preview::general) struct ByClasses {
+    /// The columns of that scan: one code per row each.
+    pub(in crate::preview::general) scanned: Vec<(ColId, Arc<Lut>)>,
+    /// The columns of a cell, by their places in the grouping, and how many codes each has.
+    pub(in crate::preview::general) cards: Vec<(usize, usize)>,
+    fans: Arc<Vec<Fan>>,
+    all: Vec<(usize, ColId)>,
+    pos: Vec<usize>,
+}
+
 /// The combinations [`Engine::fanned_combos`] lists.
 pub(in crate::preview::general) struct Listed {
     pub(in crate::preview::general) codes: Combos,
@@ -989,6 +1000,7 @@ fn holds_row(acc: &Acc, g: usize) -> bool {
         Acc::Sparse(s) => s.count(g).0 > 0,
         Acc::Ranks { seen, .. } => seen.get(g).copied().unwrap_or(false),
         Acc::Cur(s) | Acc::Int(s) | Acc::Real(_, s) => s.get(g).1 > 0,
+        Acc::Moments(_, v) => v.get(g).is_some_and(|m| m.count() > 0),
         Acc::Hist(h, _) => h.group(g).iter().any(|n| *n > 0),
         Acc::Counts(k, _) => k.held(g) > 0,
         Acc::Numbers(x, _) => x.held(g) > 0,
@@ -1699,6 +1711,100 @@ impl Engine<'_, '_> {
         }))
     }
 
+    /// What a scan of `t` by the classes of the columns that lead a row to several codes takes, and what gives its groups to their
+    /// members ([`Engine::dealt`]). `None`: the cells are few enough, or too many, to be evaluated otherwise.
+    pub(in crate::preview::general) fn by_classes(
+        &mut self,
+        t: TabId,
+        through: &Through,
+    ) -> Result<Option<ByClasses>, Fail> {
+        if off() {
+            return Ok(None);
+        }
+        let (fps, _) = self.context_fps(&through.base)?;
+        let cols: Vec<ColId> = through.fanned.iter().map(|(_, g)| *g).collect();
+        let Some(fans) = self.fans(t, &through.base, &fps, &cols, false)? else {
+            return Ok(None);
+        };
+        let n = self.rows(t)?;
+        let apart = self.apart(&through.keys, n)?;
+        let scanned = with_classes(&through.keys, &fans);
+        let groups = product(&scanned.iter().map(|(_, l)| l.card).collect::<Vec<_>>());
+        let own = through
+            .pos
+            .iter()
+            .copied()
+            .zip(through.keys.iter().map(|(g, _)| *g));
+        let mut all: Vec<(usize, ColId)> = own.chain(through.fanned.iter().copied()).collect();
+        all.sort_unstable();
+        let mut cards = Vec::with_capacity(all.len());
+        for (at, g) in &all {
+            cards.push((*at, self.col(*g)?.values.len()));
+        }
+        let cells = product(&cards.iter().map(|(_, card)| *card).collect::<Vec<_>>());
+        let few = cells
+            .zip(groups)
+            .is_some_and(|(cells, groups)| adds_at_once(cells, groups));
+        if !few || !worth(&through.keys, &fans, n, &apart) {
+            return Ok(None);
+        }
+        Ok(Some(ByClasses {
+            scanned,
+            cards,
+            fans,
+            all,
+            pos: through.pos.clone(),
+        }))
+    }
+
+    /// What the groups `made` of a scan by `by` add up to for each cell, whose place is that of its codes as digits, the first one highest.
+    /// `None`: they hold too much.
+    pub(in crate::preview::general) fn dealt(
+        &mut self,
+        by: &ByClasses,
+        made: Vec<scan::Cell>,
+    ) -> Result<Option<Vec<scan::Total>>, Fail> {
+        let cards: Vec<usize> = by.cards.iter().map(|(_, card)| *card).collect();
+        let scanned: Vec<usize> = by.scanned.iter().map(|(_, l)| l.card).collect();
+        let (Some(count), Some(groups)) = (product(&cards), product(&scanned)) else {
+            return Ok(None);
+        };
+        let bytes = size_of::<scan::Total>().saturating_mul(count.saturating_add(groups));
+        let Some(_held) = self.room_for(&|| format!("the sums of {count} cells"), bytes) else {
+            return Ok(None);
+        };
+        let (mut totals, mut rows) = (vec![scan::Total::None; groups], vec![0u64; groups]);
+        for cell in made {
+            let slot = totals.get_mut(cell.cell).zip(rows.get_mut(cell.cell));
+            if let (Some((total, rows)), Some(sum)) = (slot, cell.totals.into_iter().next()) {
+                (*total, *rows) = (sum, cell.rows);
+            }
+        }
+        let fine = Entry {
+            cards: scanned,
+            by: None,
+            acc: Acc::Rows(rows),
+        };
+        let cells = Cells {
+            most: usize::MAX,
+            ..Cells::of(&fine, &by.fans, (&by.all, &by.pos), &cards)
+        };
+        let mut out = vec![scan::Total::None; count];
+        // (sums of doubles are exact until they are read: the order does not matter)
+        for task in 0..cells.tasks() {
+            let given = cells.each(task, |g, cell| {
+                out.get_mut(place(cell, &cards))?.merge(totals.get(g)?);
+                Some(())
+            });
+            if given.is_none() {
+                return internal();
+            }
+            self.tick(cells.step())?;
+        }
+        hit();
+        Ok(Some(out))
+    }
+
     /// The exact sums or the counts of a grouping whose scan by classes would have about a group for each
     /// row (a set of members a key, by month): each row is added to the cells of its members as it is
     /// read. `None`: the groups cost less, or another aggregation.
@@ -1960,6 +2066,19 @@ impl Engine<'_, '_> {
         n: usize,
     ) -> Result<Option<Entry>, Fail> {
         let d = self.col(c)?;
+        // (a deviation adds three numbers of each group, not the rows of its values)
+        let squared = match agg.is_deviation() {
+            true => self.moments_of(&fine.acc, (c, &d), n)?,
+            false => None,
+        };
+        let squared = squared.map(|acc| {
+            Arc::new(Entry {
+                cards: fine.cards.clone(),
+                by: fine.by.clone(),
+                acc,
+            })
+        });
+        let fine = squared.as_ref().unwrap_or(fine);
         let mut cards = Vec::with_capacity(at.0.len());
         for (_, g) in at.0 {
             cards.push(self.col(*g)?.values.len());
@@ -2006,6 +2125,15 @@ impl Engine<'_, '_> {
             Acc::Int(v) => return entry(Acc::Int(sums(v))),
             Acc::Real(grid, v) => return entry(Acc::Real(*grid, sums(v))),
             Acc::Rows(v) => return entry(Acc::Rows(counts(v))),
+            Acc::Moments(grid, v) => {
+                let each = spread.cells().map(|groups| {
+                    let mut all = scan::Moments::default();
+                    let own = groups.iter().filter_map(|g| v.get(*g as usize));
+                    own.for_each(|m| all.merge(m));
+                    all
+                });
+                return entry(Acc::Moments(*grid, each.collect()));
+            }
             _ => {}
         }
         let mut values = Vec::with_capacity(cells);
@@ -2476,7 +2604,7 @@ impl Engine<'_, '_> {
             if !scan::Combined::fits(&cards) {
                 return Ok(None);
             }
-            let Some(held) = scan::Combined::of(&scan::Selection::all(pairs), &parts, pairs) else {
+            let Some(held) = scan::Combined::of(&scan::Selection::all(pairs), &parts) else {
                 return internal();
             };
             cells = held.ids().to_vec();

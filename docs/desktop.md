@@ -470,7 +470,8 @@ Light by default; dark from the title row's moon, high contrast from the arrow b
   Recorded in `crates/ui/tests/desktop/canvas_editing.json`, which the canvas tests replay
   (`canvas_desktop_tests.rs`). BIcraft keeps Smart guides on its View tab, beside the other page
   options.
-  The page image stays as it is during the drag; ghost outlines show where the visuals go and the
+  The page image stays as it is during a move, and a resized visual is laid out again at its outline as
+  it goes, the last drawing stretched to it until the next is there; ghost outlines show where the visuals go and the
   status bar shows `x · y · width × height`; on release one `visual.move` is sent (one undo
   step) and the outlines stay until the next snapshot draws the moved visuals. The selection
   stays on the page and at least 10 px wide and high. **Arrow keys** nudge the selection 1 px
@@ -485,8 +486,9 @@ Light by default; dark from the title row's moon, high contrast from the arrow b
   down while a visual is there; on another page or in another open document too), falling back
   to the in-app clipboard when the OS one is empty; Home > **Paste** and the menus' Paste read the
   OS clipboard (the `arboard` crate) and fall back the same way; Ctrl+D or **Duplicate** runs
-  `visual.duplicate`. The pasted visuals are selected; fields the document's model lacks are kept
-  as broken references and the status bar says how many warnings the paste gave. The clip
+  `visual.duplicate`. The pasted visuals are selected; when the document's model lacks fields they show, **Choose the fields**
+  opens (`fields_dialog.rs`): one of the document's own for each, or none (`visual.replace_fields`; the visual's menu opens it later as
+  **Replace fields**). Cancel keeps them as broken references, and the status bar says how many warnings the paste gave. The clip
   carries the report images its visuals show (up to 4 MB), so an image visual pasted into another
   document keeps its picture. Clipboard text
   is untrusted: more than 8 MiB, text that is not a clip, or a clip the engine refuses pastes
@@ -592,7 +594,7 @@ mode (below). A missing or damaged file is an empty one. Tokens are never writte
 ### Where settings live
 
 `bicraft` and `bicraft-cli` keep three folders (`bicraft_env::app_dir`): settings (`desktop.json`,
-the control channel's token files), state (the recovery journals) and cache (rows of loaded tables, sums and counts,
+the control channel's token files, the [macros](macros.md)), state (the recovery journals) and cache (rows of loaded tables, sums and counts,
 what reports last showed, files already checked: Options › Global › Kept on this computer). A portable copy keeps
 nothing in its `data/cache` unless a variable names a folder.
 
@@ -1331,6 +1333,11 @@ keyboard on the BIcraft bullet filtering a table) and
 `crates/engine/tests/report/own_visual_interactions_tests.rs` (each of the ten as the source and
 the target, the bookmark round trip, the viewer's drawing).
 
+**A press belongs to what was under the pointer when it went down** (`crates/ui/src/press.rs`, G1224), in the window, the browser and the
+embed page. What the window draws before the release (the look of a button under the pointer, an answer of the server) neither loses the
+click nor gives it to what took the place; and a press is as long as the hand made it: what frames took over 0.1 s does not count in the
+0.8 s past which egui sees no click. A press held, dragged or let go elsewhere still clicks nothing.
+
 ### Edit interactions (M11.15)
 
 Desktop's mode for setting how a selection in one visual reaches the others. **Edit
@@ -1540,6 +1547,17 @@ with its data. A PBIX and a server's workspace are left to **Refresh**: there it
 policy decides. A refresh that lacks a user name and password opens **Data source settings** on that source and
 goes on once they are given.
 
+## Stopping a long command (2026-12-29, G1103)
+
+While a save, a refresh, a conversion, a render or an export runs, the status bar says what is being done (the
+table that loads or is written, its rows, the file being put together, the pages drawn), and after half a second
+a **Stop** button stands beside it. It stops that command only, not those behind it; the bar says "Stopping…"
+until the engine has let go of it, a second or two at most, then "Stopped. Nothing was changed.": the file on the
+disk, the rows, the unsaved edits and the undo steps are those of before, and no temporary file is left. A command
+whose file is in its place already is done, and says so as usual. The browser app has the same button: the request
+is given up, which stops the command on the server. Closing the document's tab stops its previews, never a save.
+The code is `crates/ui/src/stop_ui.rs`; the query view's own Cancel stops queries only.
+
 ## The last state of a report (2026-12-27, G936)
 
 A report opened again shows at once the page, the slicers and the filters it was left with, and the values its visuals had, while the file is
@@ -1555,6 +1573,43 @@ shown). `crates/ui/src/last_state.rs`, the same in the browser:
   one), the request is answered, then the rest goes on. What was computed is not computed again.
 
 The control channel does not say the app is idle while a value of an earlier session is shown.
+
+## Pages that turn by themselves (2026-12-30)
+
+For a report on a screen in a hall: full screen, the pages one after the other in a loop, their figures kept
+fresh. The same in the browser app. It is view state of the window (`crates/ui/src/play.rs`): the report is never
+changed and no engine command runs.
+
+To start it:
+
+| From | How |
+|---|---|
+| The View tab, the reading view's toolbar | **Play pages**; the arrow beside it opens the time of each page and the list of pages |
+| The keyboard | Ctrl+Shift+F |
+| The command line | `bicraft Sales.pbix --play 20s`; `bicraft-cli view Sales.pbix --open --play 20s` |
+| An address | `…/view/app/?play=20s`, or `&play=20s` on an embedded report ([server-mode.md](server-mode.md#a-report-on-a-wall-screen-2026-12-30)) |
+| An agent | `ui.set {"play": true}`, or `{"play": {"seconds": 20, "pages": ["Overview"]}}`; `{"play": false}` ends it |
+
+- **The pages** are those a reader is shown, in the report's order: never a hidden page, nor one of a tooltip or a
+  drillthrough. The list of the arrow leaves some out. Each stays 20 s, or from 5 s to 1 h. The choice is kept with the
+  preferences, a page left out as a number that names neither the report nor the page.
+- **With the keyboard and the pointer.** A click, a key, the wheel or a touch pauses: a bar at the foot of the page says
+  so, with the page's place and the buttons Previous page, Continue, Next page and End. The click does what it always
+  does. Space goes on, and so does a minute without anything; the filters the reader set stay. Left and Right (or Page Up
+  and Page Down) turn the page, paused or not, and the new page has its whole time. Escape ends: the window comes back as it was, on
+  the page shown. The pointer goes away after 3 s without moving, with the tooltip and the buttons it had opened.
+- **Figures.** A page's time starts once its figures are on screen, and the page before it stays while they are being computed (a minute
+  more at most). A page that never gets them gives way after 5 minutes. A visual that says it has no data holds nothing back.
+  The next page is drawn ahead, so a turn shows it at once.
+- **Refresh.** New figures come on the page shown, and its time goes on. Those on screen stay while the new ones are computed (a minute at most), so the page does not empty itself. A page taken out of the report gives way to the
+  one after.
+- **A connection lost** is said on the page with the seconds before the next try (0.5 s, then twice as long each time, up to 15 s); the pages go on turning with the
+  figures there are.
+- **Accessibility.** One page replaces the other without any movement, whatever the system's setting for reduced motion. A screen
+  reader hears each page's name once, and finds the Pause button even while it is not drawn.
+- **The screen stays on** while the loop runs, paused or not, and is given back at its end: `SetThreadExecutionState` on Windows, an IOKit
+  assertion on macOS, `org.freedesktop.ScreenSaver` on Linux (crate `keepawake`), the
+  [Screen Wake Lock API](https://www.w3.org/TR/screen-wake-lock/) in a browser. Where the system refuses, the screen goes off as usual.
 
 ## Live reload
 
@@ -1602,7 +1657,7 @@ Current file › Query reduction). With a file, Options and the title row's Sett
 on Current file › Data load, the page with the most settings. With no file the File view has the
 page too and the Settings button works: the dialog shows over the File view with the GLOBAL pages
 only (the search too), on Global › Regional settings, and Data source settings says why it cannot
-run. The Options dialog, at most 980 × 828 and smaller in a smaller
+run. The Options dialog, at most 980 × 832 and smaller in a smaller
 window (the whole page list shows without scrolling once the window is about 900 points high),
 follows Desktop's arrangement: the title and a close button, the page list under GLOBAL and CURRENT
 FILE (a row of the shown page filled in `selected` with a 3 px `accent` bar and its name in
@@ -1613,7 +1668,7 @@ right, and at the bottom left how many changes OK will apply. Every page is
 drawn from one table (`options_dialog::ITEMS`): each row has its page, section, label, helper
 text and control. Changes are pending until OK, which runs one command per target with every
 value changed (`model.set`, `report.settings`, `report.query_reduction`, `source.firewall`) and
-saves the window preferences (type detection for Get data, Save automatically); a change taken
+saves the window preferences (type detection for Get data, Save automatically, the language, the logo); a change taken
 back is no change. Cancel, the close button and Escape drop everything. Each page reads its values
 back from the snapshot (`model.*`, `report.settings`, `report.export_data_mode`), so it always
 shows the file's state. Desktop's options BIcraft does not apply stay on their page, under one
@@ -1625,7 +1680,7 @@ Show command ids and revision numbers. Page by
 page: Global › Data load has type detection (a window preference Get data sends as
 `source.navigate {detect_types}`); Global › Kept on this computer lists, once a file is open, what BIcraft keeps between two sessions, each kind with what it is
 for, the room it takes, whether it is kept and a button that removes it at once, then the most they take together (`view.kept`,
-[storage-engine.md](storage-engine.md#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976)); Global › Save and recover has Save automatically; Global › Network opens the form of the network's
+[storage-engine.md](storage-engine.md#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976)); Global › Appearance has [the logo's style](#the-logos-style); Global › Save and recover has Save automatically; Global › Network opens the form of the network's
 proxy (`source.proxy`, [proxy.md](proxy.md)), once a file is open; Current file
 › Data load has the three relationship options, auto date/time and parallel loading of tables
 (Default, One table at a time, Custom with the most tables loaded at once); Current file ›
@@ -1657,7 +1712,30 @@ Tests: `crates/ui/src/tests/options_dialog_ui_tests.rs` (pages, OK, Cancel and E
 search in English and French, every row found by its own label and drawn on its page),
 `report_settings_ui_tests.rs`, `privacy_options_ui_tests.rs`, `optimize_ui_tests.rs`.
 
-**What still differs from Desktop.** BIcraft adds the page title, the search box and the count
+### The logo's style
+
+BIcraft's own (2026-12-30). Options › Appearance, which the theme's menu in the title row opens too
+(**Logo…**), shows the nine styles as pictures over their names: Modern (the main logo), Retro, Glass,
+Paper, Pixel, Blueprint, Relief, Bevel and Classic. They are one group of radio buttons, reached by Tab
+and the arrow keys and taken with Space. A style shows on the window as soon as it is picked; OK keeps
+it with the other preferences (`logo`), Cancel and Escape bring back the one before. A name this version
+does not know gives the main logo. Agents: `ui.set {"logo": "paper"}`; `ui.inspect` says it.
+
+| Where | What follows the choice |
+|---|---|
+| Title row, start screen, File › Home | at once |
+| Browser tab | at once |
+| Window icon on Windows | the title bar at once, the taskbar and Alt-Tab at the next start |
+| Window icon on Linux, X11 | at once |
+| Window icon on Linux, Wayland | never: the bar shows the icon of the menu entry |
+| Dock on macOS | at the next start |
+| The program's file, shortcuts, menu entries, pinned buttons | never: the main logo |
+
+Seen on X11 (the icon the window has at the start) and in Chromium (the tab, also after a reload). The
+others are what winit 0.30 and eframe 0.38 do by their code; not looked at yet on a real desktop ([G1208](gaps-open.md#g1208-the-logos-style-on-real-desktops-2026-12-30)). Tests:
+`crates/ui/src/logo.rs`, `crates/ui/src/tests/logo_ui_tests.rs`.
+
+**What still differs from Desktop.** BIcraft adds the page title, the Appearance page, the search box and the count
 of pending changes; it has no information icons with tooltips nor "Learn more" links (the helper
 text is shown under the control instead); Desktop's Global › Data load and Privacy offer choices
 BIcraft does not keep (notes); Data source settings keeps its own layout (a list with each source's
@@ -1782,6 +1860,77 @@ options nor the drill icons; the right-click menu stays.
   keyboard focus); screenshots `focus_mode_screenshots` and `spotlight_screenshots` in
   `apps/bicraft-desktop/src/tests/shots.rs`.
 
+## On a phone (2026-12-30)
+
+`crates/ui/src/phone.rs`; the same code in the browser and in a desktop window that narrow. Two frames, asked by
+`phone::frame`, for the reading views alone; any other window is drawn as if it were not there.
+
+- **Upright** (narrower than 600 points, any screen). One bar of 48 points holds the report's name, Filters, Bookmarks,
+  Mobile layout (the page as on the computer, and back), Fit width once the page was brought nearer, and **More**, whose menu
+  has the rest: Reset view, View as, Export to PDF and Print (the whole report, at once, from a server), Report only, the
+  theme, Download, the role and Sign out. The page tabs, 48 points high,
+  are at the foot, and a line under them while there is something to say (a message, a lost connection, a question to stop).
+- **On its side** (a screen for fingers, `Shell::touch`, lower than 480 points and at least 600 wide). The page tabs and the
+  messages are in the bar: nothing else is around the page, which is the computer's, fitted to the screen. A desktop window
+  as low keeps its bars.
+- **The page** opens on its [mobile layout](#mobile-layout-2026-11-19) upright when its author made one, else laid out again
+  in one column ([below](#a-page-laid-out-again-for-a-phone-2026-12-30)), until the reader switches to the page as on the
+  computer, which is fitted to the width. Two fingers bring it nearer (up to 4 points for a report pixel),
+  the place between them staying there; a finger moves it; two taps bring it near and back; a swipe turns the page while its
+  whole width is in sight. A table, a map or a Gantt under the finger moves first; at its end a table leaves the finger to the page.
+- **Turned while it is open**, the page, what is picked, an open sheet and the place read in each layout stay, and nothing is
+  asked of the server; the zoom fits again unless the reader had chosen one. The browser's page keeps clear of the notch and
+  of the rounded corners (`safe-area-inset-*`), and gives its room to the keyboard on screen where the browser allows it.
+- **A tap on a visual** of either phone page opens it over the whole screen
+  ([below](#a-visual-over-the-whole-screen-2026-12-30)); on the page as on the computer a tap selects, as a click does.
+- **Sheets.** Filters and Bookmarks open over the whole width upright. A tap on a slicer whose items are smaller than 44
+  points opens its values at the foot of the screen, each on or off by itself, until Close or a tap beside it.
+- **Targets** of the bars, the menu, the sheets and a visual's header are 44 points at least.
+- **The editor** in a window that narrow keeps Save, Undo, Redo and the document's name in its title row, the page, the
+  messages, Fit width and the problems in its status bar, and has the same More menu for what has no room.
+
+### A page laid out again for a phone (2026-12-30)
+
+`crates/ui/src/recompose.rs` (G1283). A page without a mobile layout is read as one column, 324 report pixels wide as the phone
+canvas, so its smallest texts are 13 report pixels and 15 to 18 points on a phone. It is a derived snapshot, as focus mode's
+page: nothing is written in the report, and a mobile layout made by the author is shown in its place.
+
+![A page read on a phone](images/phone/reading.png) ![A page of panels](images/phone/panels.png) ![In the dark theme](images/phone/dark.png)
+
+- **The ground is read, not guessed.** What the page draws under its visuals (its colour, its picture, its shapes) is drawn at
+  a quarter of its size and cut in parts of one colour. The colour of most of the page's sides and foot is the page's; a part of
+  another colour is a panel. What stood on one panel stays together on a box of its colour, from edge to edge when the panel
+  takes more than a fifth of the page. The picture itself, and shapes that say and do nothing, are left out.
+- **What belongs together stays together.** A figure with the name over it and the note under it is one tile, with the small
+  curve beside it; a title over a chart goes with the chart; the days or the hours written along a drawing keep their places.
+- **Order.** The page is cut where nothing is drawn, across then down (from the right on a page read so). The first figure takes the
+  whole width, the others stand two to a row, or three when their words leave them room; the figures and the slicers go before the
+  first large visual, and the notes at the foot stay last.
+- **Heights** follow the data: a bar for each category, a line for each row up to a height a table then scrolls in.
+- A slicer that is a list is its drop-down box, whose values open in a sheet. Buttons that only turn the page are left to the
+  page tabs, unless the page is made of them.
+- **Drawn in pieces** (`phone_tiles.rs`): in the browser, where the window draws the page itself, the whole page is drawn small at once,
+  then sharp piece by piece while no finger moves, those in sight first.
+- An author's mobile layout keeps its places; a picture drawn for the wide page gives it its colours and is left out.
+- The rules are BIcraft's own: nothing here claims to be what the Power BI mobile apps draw.
+
+### A visual over the whole screen (2026-12-30)
+
+`crates/ui/src/phone_visual.rs` (G1283): focus mode (`view.interact` `focus`, `show_table`, the drill actions) in the phone's frames.
+
+![A visual over the whole screen](images/phone/visual.png) ![The phone turned](images/phone/turned.png)
+
+- **The value** stands in large over the drawing: the category, the first value and the next one, in the words of the visual's
+  tooltip. A finger slid along the visual reads the nearest category wherever it is across it, and the place read stays marked.
+  Before a finger comes, a line says its last value and another visual its first mark. When the second value is the same measure of
+  an earlier period (its expression asks the first one through `SAMEPERIODLASTYEAR`, `DATEADD` or the like), the change between the two
+  figures shown is said too, with an arrow. A card, a table and a matrix have no value over them.
+- **Within reach**: Show as a table, the visual's menu (sort, export) in the bar, the drill icons under the drawing.
+- **Back** by the arrow, Escape, a finger from the left edge, or the browser's back button, to the page where it was read.
+- **Turned**, the drawing takes the width and the value stands beside it; what is read and the state of the visual are kept.
+- It unfolds from its place on the page in 0.16 s, and at once where the system asks for less motion (`prefers-reduced-motion`),
+  and in the desktop window, which cannot ask it.
+
 ## Mobile layout (2026-11-19)
 
 View › **Mobile layout** switches the Report view to the page's phone canvas, as Power BI
@@ -1872,7 +2021,7 @@ every edit is an engine command, one undo step.
 
 ## Performance analyzer (review lot 14)
 
-**Analyze › Performance › Performance analyzer** (`perf.results`) opens or closes a pane left of
+**Optimize › Performance › Performance analyzer** (`perf.results`) opens or closes a pane left of
 the other panes, as Desktop's: *Start recording* (`perf.start`), *Refresh visuals*
 (`perf.refresh`, the page shown), *Stop* (`perf.stop`), *Clear* (`perf.clear`), *Export*
 (`perf.export`, a JSON file through the Save dialog). One row per visual evaluated, the latest
@@ -2042,11 +2191,11 @@ bicraft-cli ui ui.screenshot --out window.png
 | Method | Params | What it does |
 |---|---|---|
 | `methods` | | the list |
-| `ui.inspect` | | the window's state: view, ribbon tab and the tabs shown, File view page, documents, pages and the page shown, the selected visual and model object, palette (query, first rows), form (fields, required, running, result), answer window, title, error, status, revision, unsaved state, pending commands, `idle` |
+| `ui.inspect` | | the window's state: view, ribbon tab and the tabs shown, File view page, documents, pages, the page shown and where it is (`pageAt`: its corner in the window, in points, and its zoom), the selected visual and model object, palette (query, first rows), form (fields, required, running, result), answer window, title, error, status, revision, unsaved state, pending commands, `idle` |
 | `ui.commands` | `{query?}` | the palette's rows: id, label, place, shortcut, enabled or the reason |
 | `command` | `{command, params?}` | with every required value in `params`, runs the command as the form's Run does; without `params`, clicks its button (`ribbon::invoke`: the selection's values, the File view's flow, the form when values are missing; `measure.add` without an expression opens the formula bar: `{command, opened: "formula_bar", text}`); waits for the engine's answer: `{command, result}` or its error. `file.open` takes a `path` and never opens a dialog |
 | `app.open` | `{path}` | opens a file or project in a document tab, as Open does; waits for its first snapshot, its data and its page drawn |
-| `ui.set` | `{doc?, theme?, view?, backstage?, page?, visual?, model?, ribbonTab?, buildTab?}` | what a click would switch: a document tab, `light`, `dark` or `high-contrast`, a view (`report`, `data`, `model`, `query`, `tmdl`; `validation` opens the Problems pane), a File view page (`home`, `open`, `info`, `export`, null), a page (name, display name or index: the page tab's `view.interact`), a visual (`name` or `{page, visual}`, null), a model object (`{table}`, `{table, column}`, `{table, measure}`, `{relationship}`), a ribbon tab (`file` … `measure`, as the tab row), the Build pane's sub-tab (`build`, `format`, `analytics`, `theme`; `build` only for a reader); waits until the page is shown; returns `ui.inspect` |
+| `ui.set` | `{doc?, theme?, logo?, view?, backstage?, page?, visual?, model?, ribbonTab?, buildTab?, play?}` | what a click would switch: a document tab, `light`, `dark` or `high-contrast`, the logo's style (`modern`, `retro`, `glass`, `paper`, `pixel`, `blueprint`, `relief`, `bevel`, `classic`), a view (`report`, `data`, `model`, `query`, `tmdl`; `validation` opens the Problems pane), a File view page (`home`, `open`, `info`, `export`, null), a page (name, display name or index: the page tab's `view.interact`), a visual (`name` or `{page, visual}`, null), a model object (`{table}`, `{table, column}`, `{table, measure}`, `{relationship}`), a ribbon tab (`file` … `measure`, as the tab row), the Build pane's sub-tab (`build`, `format`, `analytics`, `theme`; `build` only for a reader), the [pages that turn by themselves](#pages-that-turn-by-themselves-2026-12-30) (`play`: true, false or `{seconds?, pages?}`); waits until the page is shown; returns `ui.inspect` |
 | `ui.palette` | `{open?, query?}` | opens (or closes) the palette with a query |
 | `ui.palette.choose` | `{command, form?}` | Enter (Shift+Enter with `form`) on a palette row |
 | `ui.form.open` | `{command, prefill?}` | the command's parameters form (prefill: the selection's) |
@@ -2146,6 +2295,9 @@ It never changes the default application of a type: no `ProgId` becomes the defa
 BIcraft as the default is the user's choice, in "Open with > Always". `--unregister` removes
 exactly these keys and the shortcut. Both print what they did (when standard output is
 redirected: `bicraft.exe --register | more`) and answer with their exit code.
+
+Since 0.16.1 the shortcut carries the path of the program where Windows looks for it; the one an earlier
+version wrote started nothing, and is replaced by running `--register` again.
 
 The shortcut is written by BIcraft itself from the public specifications [MS-SHLLINK] (Shell
 Link Binary File Format) and [MS-PROPSTORE] (the property store carrying

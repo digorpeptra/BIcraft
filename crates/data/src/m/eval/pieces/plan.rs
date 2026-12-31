@@ -1,0 +1,686 @@
+//! The tree of steps of a query evaluated in pieces: which steps it has, and which columns of its files are read
+//! (G1074).
+//!
+//! Role: parse m-expression (streaming)
+//!
+//! The bindings of the query are followed from its result down to its files without being evaluated; only the
+//! arguments of the steps are, once. What a step names among its arguments, or two steps read, is evaluated whole,
+//! as the evaluator does it, and is a leaf of the tree.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use super::super::stream::{Base as CsvFile, builtin};
+use super::super::{Env, Frame, Interp, blocks, lib};
+use super::{Carry, Join, Joining, Node, PIECE_ROWS, Step};
+use crate::m::ast::{Expr, ListItem};
+use crate::m::check::free_references;
+use crate::m::value::{Flow, Func, Value};
+
+/// Deepest tree of steps read.
+const MAX_DEPTH: usize = 200;
+/// The steps whose rows out are, for each row in, those it gives alone, of the same columns whatever the rows.
+const ROW_WISE: &[&str] = &[
+    "Table.AddColumn",
+    "Table.Buffer",
+    "Table.CombineColumns",
+    "Table.CombineColumnsToRecord",
+    "Table.DuplicateColumn",
+    "Table.ExpandListColumn",
+    "Table.ExpandRecordColumn",
+    "Table.ExpandTableColumn",
+    "Table.PrefixColumns",
+    "Table.RemoveColumns",
+    "Table.RemoveRowsWithErrors",
+    "Table.RenameColumns",
+    "Table.ReorderColumns",
+    "Table.ReplaceErrorValues",
+    "Table.ReplaceValue",
+    "Table.SelectColumns",
+    "Table.SelectRows",
+    "Table.SelectRowsWithErrors",
+    "Table.SplitColumn",
+    "Table.StopFolding",
+    "Table.TransformColumnNames",
+    "Table.TransformColumnTypes",
+    "Table.TransformColumns",
+    "Table.Unpivot",
+    "Table.UnpivotOtherColumns",
+];
+
+/// The steps called on all the rows, once every piece is there.
+const WHOLE: &[&str] = &[
+    "Table.AddRankColumn",
+    "Table.FillUp",
+    "Table.LastN",
+    "Table.Pivot",
+    "Table.RemoveLastN",
+    "Table.ReverseRows",
+    "Table.Sort",
+];
+
+/// The functions whose result is another each time they are called: the steps are not called as often here.
+const DRAWN: &[&str] = &[
+    "List.Random",
+    "Number.Random",
+    "Number.RandomBetween",
+    "Text.NewGuid",
+];
+
+/// The bindings of a `let`.
+type Steps = Vec<(Rc<str>, Rc<Expr>)>;
+
+/// The query read into a tree.
+#[derive(Default)]
+pub(super) struct Planner {
+    /// The bindings read whole, and those whose expression is in the tree.
+    whole: HashSet<*const Expr>,
+    inside: HashSet<*const Expr>,
+    /// The bindings the arguments name, by the steps they do.
+    named: HashSet<*const Expr>,
+    /// The scopes of the `let`s read, by their bindings: made once, however often the tree is.
+    frames: HashMap<*const Steps, Rc<Frame>>,
+    pub(super) slots: Vec<(Rc<Frame>, usize)>,
+    stages: usize,
+    /// The bytes of the files read in pieces, and whether files are read one after the other.
+    bytes: u64,
+    files: bool,
+    /// Whether a step asks for all the rows of its table (`Table.Buffer`).
+    pub(super) buffered: bool,
+    depth: usize,
+}
+
+/// Why the tree is not made.
+enum Unplanned {
+    /// A binding is both in the tree and read whole: the tree is made again without it.
+    Again,
+    Other,
+}
+
+impl From<Flow> for Unplanned {
+    fn from(_: Flow) -> Self {
+        Unplanned::Other
+    }
+}
+
+type Planned<T> = Result<T, Unplanned>;
+
+fn is_table_function(f: &Value) -> bool {
+    matches!(f, Value::Function(f) if matches!(&**f, Func::Builtin(_)))
+}
+
+impl Planner {
+    fn stage(&mut self) -> usize {
+        self.stages += 1;
+        self.stages
+    }
+
+    fn step(&mut self, f: Value, name: &'static str, args: Vec<Value>, carry: Carry) -> Step {
+        let stage = self.stage();
+        Step {
+            stage,
+            f,
+            name,
+            args,
+            carry,
+        }
+    }
+
+    fn base(&mut self, e: &Expr, env: &Env) -> Node {
+        Node::Base {
+            stage: self.stage(),
+            e: e.clone(),
+            env: env.clone(),
+            made: None,
+        }
+    }
+
+    /// Notes the bindings `e` names, and those their expressions do: they are evaluated whole, none of them in
+    /// the tree.
+    fn names(&mut self, interp: &Interp, e: &Expr, env: &Env) -> Planned<()> {
+        let mut todo: Vec<(Rc<Expr>, Env)> = vec![(Rc::new(e.clone()), env.clone())];
+        while let Some((e, env)) = todo.pop() {
+            for r in free_references(&e, &[]) {
+                if let Some((frame, i)) = interp.pending(&env, &r.name)
+                    && let Some(x) = Interp::pending_expr(&frame, i)
+                    && self.named.insert(Rc::as_ptr(&x))
+                {
+                    if self.inside.contains(&Rc::as_ptr(&x)) {
+                        self.whole.insert(Rc::as_ptr(&x));
+                        return Err(Unplanned::Again);
+                    }
+                    let (inner, env) = Interp::initializer(&frame, i, &x);
+                    todo.push((Rc::new(inner.clone()), env));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn values(&mut self, interp: &mut Interp, args: &[&Expr], env: &Env) -> Planned<Vec<Value>> {
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            self.names(interp, a, env)?;
+            out.push(interp.eval(a, env)?);
+        }
+        Ok(out)
+    }
+
+    fn walk(&mut self, interp: &mut Interp, e: &Expr, env: &Env) -> Planned<Node> {
+        if self.depth >= MAX_DEPTH {
+            return Err(Unplanned::Other);
+        }
+        self.depth += 1;
+        let node = self.walk_inner(interp, e, env);
+        self.depth -= 1;
+        node
+    }
+
+    fn walk_inner(&mut self, interp: &mut Interp, e: &Expr, env: &Env) -> Planned<Node> {
+        match e {
+            Expr::Ident(name) => {
+                let Some((frame, i)) = interp.pending(env, name) else {
+                    return Ok(self.base(e, env));
+                };
+                let Some(x) = Interp::pending_expr(&frame, i) else {
+                    return Ok(self.base(e, env));
+                };
+                let at = Rc::as_ptr(&x);
+                if self.whole.contains(&at) || self.named.contains(&at) {
+                    self.names(interp, e, env)?;
+                    return Ok(self.base(e, env));
+                }
+                if !self.inside.insert(at) {
+                    self.whole.insert(at);
+                    return Err(Unplanned::Again);
+                }
+                self.slots.push((Rc::clone(&frame), i));
+                let (inner, env) = Interp::initializer(&frame, i, &x);
+                self.walk(interp, inner, &env)
+            }
+            Expr::Let(bindings, body) => {
+                let frame = match self.frames.get(&Rc::as_ptr(bindings)) {
+                    Some(frame) => Rc::clone(frame),
+                    None => interp.lazy_frame(bindings, env),
+                };
+                self.frames.insert(Rc::as_ptr(bindings), Rc::clone(&frame));
+                self.walk(interp, body, &Some(frame))
+            }
+            Expr::Call(fe, args) => {
+                let named = matches!(&**fe, Expr::Ident(n) if n.contains('.'));
+                let f = match named {
+                    true => interp.eval(fe, env)?,
+                    false => Value::Null,
+                };
+                let name = builtin(&f).unwrap_or("");
+                match self.call(interp, f, name, args, env)? {
+                    Some(node) => Ok(node),
+                    None => {
+                        self.names(interp, e, env)?;
+                        Ok(self.base(e, env))
+                    }
+                }
+            }
+            e => {
+                self.names(interp, e, env)?;
+                Ok(self.base(e, env))
+            }
+        }
+    }
+
+    /// The node of a call of the library function `f`; `None`: its value is evaluated whole.
+    fn call(
+        &mut self,
+        interp: &mut Interp,
+        f: Value,
+        name: &'static str,
+        args: &[Expr],
+        env: &Env,
+    ) -> Planned<Option<Node>> {
+        if !is_table_function(&f) {
+            return Ok(None);
+        }
+        let rest = |from: usize| args.iter().skip(from).collect::<Vec<_>>();
+        match (name, args) {
+            ("Csv.Document", _) => {
+                for a in args {
+                    self.names(interp, a, env)?;
+                }
+                let Some(file) = CsvFile::of(interp, &f, args, env)? else {
+                    return Ok(None);
+                };
+                self.bytes = self.bytes.saturating_add(file.size());
+                let stage = self.stage();
+                Ok(Some(Node::Csv {
+                    stage,
+                    file: Box::new(file),
+                    promote: None,
+                }))
+            }
+            ("Parquet.Document", [file, options @ ..]) => {
+                let vals = self.values(interp, &options.iter().collect::<Vec<_>>(), env)?;
+                if !vals.iter().all(Value::is_null) {
+                    return Ok(None);
+                }
+                self.names(interp, file, env)?;
+                let file = interp.eval(file, env)?;
+                let Value::Binary(b) = &file else { return Ok(None) };
+                if b.file_path().is_none() {
+                    return Ok(None);
+                }
+                let Some(open) = lib::parquet::Columnar::of(interp, &file, Some(PIECE_ROWS))? else {
+                    return Ok(None);
+                };
+                self.bytes = self.bytes.saturating_add(open.bytes() as u64);
+                let stage = self.stage();
+                Ok(Some(Node::Parquet {
+                    stage,
+                    f,
+                    file,
+                    names: open.names().map(Rc::from).collect(),
+                    keep: None,
+                }))
+            }
+            ("Table.Combine", [Expr::List(items), columns @ ..]) if !items.is_empty() => {
+                let one = |i: &ListItem| match i {
+                    ListItem::One(e) => Some(e.clone()),
+                    ListItem::Range(..) => None,
+                };
+                let Some(items) = items.iter().map(one).collect::<Option<Vec<_>>>() else {
+                    return Ok(None);
+                };
+                let columns = self.values(interp, &columns.iter().collect::<Vec<_>>(), env)?;
+                let mut of = Vec::with_capacity(items.len());
+                for e in &items {
+                    of.push(self.walk(interp, e, env)?);
+                }
+                let step = self.step(f, name, columns, Carry::Alone);
+                Ok(Some(Node::Combine { step, of }))
+            }
+            ("Table.NestedJoin" | "Table.Join", [left, lk, right, others @ ..]) => {
+                let nested = name == "Table.NestedJoin";
+                let mut vals = self.values(interp, &[lk], env)?;
+                vals.extend(self.values(interp, &others.iter().collect::<Vec<_>>(), env)?);
+                // (an algorithm or a comparer after the kind is the evaluator's)
+                let kind_at = if nested { 3 } else { 2 };
+                if vals.iter().skip(kind_at + 1).any(|v| !v.is_null()) {
+                    return Ok(None);
+                }
+                let kind = match vals.get(kind_at) {
+                    None | Some(Value::Null) if !nested => 0,
+                    kind => lib::table::join_kind(kind.unwrap_or(&Value::Null))?,
+                };
+                let left = self.walk(interp, left, env)?;
+                let right = self.walk(interp, right, env)?;
+                let by = Joining {
+                    stage: self.stage(),
+                    f,
+                    nested,
+                    args: vals,
+                    kind,
+                };
+                Ok(Some(Node::Join(Box::new(Join {
+                    by,
+                    left,
+                    right,
+                    read: None,
+                }))))
+            }
+            (_, [input, ..]) => {
+                let carry = |vals: &[Value]| Self::carry(name, vals);
+                let known = matches!(
+                    name,
+                    "Table.PromoteHeaders"
+                        | "Table.Group"
+                        | "Table.Distinct"
+                        | "Table.AddIndexColumn"
+                        | "Table.Skip"
+                        | "Table.RemoveFirstN"
+                        | "Table.FillDown"
+                );
+                if !known && !ROW_WISE.contains(&name) && !WHOLE.contains(&name) {
+                    return Ok(None);
+                }
+                self.buffered |= name == "Table.Buffer";
+                let vals = self.values(interp, &rest(1), env)?;
+                let of = self.walk(interp, input, env)?;
+                if name == "Table.PromoteHeaders" {
+                    let step = self.step(f, name, vals, Carry::Alone);
+                    return Ok(Some(match of {
+                        Node::Csv {
+                            stage,
+                            file,
+                            promote: None,
+                        } => Node::Csv {
+                            stage,
+                            file,
+                            promote: Some(step),
+                        },
+                        of => Node::Whole(step, Box::new(of)),
+                    }));
+                }
+                let made = carry(&vals);
+                let step = self.step(f, name, vals, Carry::Alone);
+                Ok(Some(match (name, made) {
+                    ("Table.Group", _) => Node::Group(step, Box::new(of)),
+                    ("Table.Distinct", _) => Node::Distinct(step, Box::new(of)),
+                    (_, Some(carry)) => self.over(Step { carry, ..step }, of),
+                    (_, None) => Node::Whole(step, Box::new(of)),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// What the step `name` of arguments `vals` keeps from piece to piece; `None`: it takes every row at once.
+    fn carry(name: &str, vals: &[Value]) -> Option<Carry> {
+        let whole = |v: Option<&Value>, none: f64| match v {
+            None | Some(Value::Null) => Some(none),
+            Some(Value::Number(n)) => Some(n.f()).filter(|x| x.fract() == 0.0 && x.abs() < 1e9),
+            _ => None,
+        };
+        match name {
+            // the names of the columns are given, not found in the texts
+            "Table.SplitColumn" => vals.get(2).filter(|v| !v.is_null()).map(|_| Carry::Alone),
+            "Table.AddIndexColumn" => {
+                whole(vals.get(1), 0.0)?;
+                whole(vals.get(2), 1.0)?;
+                Some(Carry::Index(0))
+            }
+            "Table.Skip" | "Table.RemoveFirstN" => {
+                let n = whole(vals.first(), 1.0).filter(|n| *n >= 0.0)?;
+                Some(Carry::Skip(n as usize))
+            }
+            "Table.FillDown" => Some(Carry::Fill(None)),
+            name => ROW_WISE.contains(&name).then_some(Carry::Alone),
+        }
+    }
+
+    /// The step over the node `of`.
+    fn over(&mut self, step: Step, mut of: Node) -> Node {
+        // the column of a merge that this step takes the place of
+        let of_join = match (&mut of, step.args.first(), step.args.get(1)) {
+            (Node::Join(j), Some(Value::Text(c)), Some(Value::List(fields)))
+                if step.name == "Table.ExpandTableColumn" && j.by.names(c) =>
+            {
+                let text = |v: &Value| match v {
+                    Value::Text(t) => Some(Rc::clone(t)),
+                    _ => None,
+                };
+                fields.iter().map(text).collect::<Option<Vec<_>>>()
+            }
+            (Node::Join(j), Some(removed), None) if step.name == "Table.RemoveColumns" => {
+                let names = lib::names(removed).unwrap_or_default();
+                names.iter().any(|c| j.by.names(c)).then(Vec::new)
+            }
+            _ => None,
+        };
+        if let (Node::Join(j), Some(read)) = (&mut of, of_join) {
+            j.read = Some(read);
+        }
+        let alone = matches!(step.carry, Carry::Alone);
+        match of {
+            Node::Files {
+                base,
+                mut steps,
+                first,
+            } if alone => {
+                steps.push(step);
+                Node::Files { base, steps, first }
+            }
+            of if alone && step.name == "Table.ExpandTableColumn" => match self.listed(&step, of) {
+                Ok((base, mut steps)) => {
+                    self.files = true;
+                    steps.push(step);
+                    Node::Files {
+                        base: Box::new(base),
+                        steps,
+                        first: None,
+                    }
+                }
+                Err(of) => Node::Step(step, Box::new(of)),
+            },
+            of => Node::Step(step, Box::new(of)),
+        }
+    }
+
+    /// The table and the steps between it and `expand`, when one of these adds the column it expands to a table
+    /// evaluated whole.
+    fn listed(&self, expand: &Step, of: Node) -> Result<(Node, Vec<Step>), Node> {
+        fn is(node: &Node, column: &str) -> bool {
+            match node {
+                Node::Step(s, below) if matches!(s.carry, Carry::Alone) => {
+                    let adds = s.name == "Table.AddColumn"
+                        && matches!(s.args.first(), Some(Value::Text(t)) if **t == *column);
+                    match (adds, &**below) {
+                        (true, Node::Base { .. }) => true,
+                        (true, below) => over_base(below),
+                        (false, below) => is(below, column),
+                    }
+                }
+                _ => false,
+            }
+        }
+        fn over_base(node: &Node) -> bool {
+            match node {
+                Node::Base { .. } => true,
+                Node::Step(s, below) => matches!(s.carry, Carry::Alone) && over_base(below),
+                _ => false,
+            }
+        }
+        let Some(Value::Text(column)) = expand.args.first() else {
+            return Err(of);
+        };
+        if !is(&of, column) {
+            return Err(of);
+        }
+        let (mut steps, mut node) = (Vec::new(), of);
+        while let Node::Step(s, below) = node {
+            steps.push(s);
+            node = *below;
+        }
+        steps.reverse();
+        Ok((node, steps))
+    }
+}
+
+/// Whether `e` and the bindings it reads name a function of files, and none but those that give the same however
+/// often they are called and send nothing to a connector.
+fn reads_files(e: &Expr, env: &Env, interp: &Interp) -> bool {
+    let mut found = false;
+    let mut seen: HashSet<*const Expr> = HashSet::new();
+    let mut todo: Vec<(Rc<Expr>, Env)> = vec![(Rc::new(e.clone()), env.clone())];
+    while let Some((e, env)) = todo.pop() {
+        for r in free_references(&e, &[]) {
+            if let Some((frame, i)) = interp.pending(&env, &r.name) {
+                if let Some(x) = Interp::pending_expr(&frame, i)
+                    && seen.insert(Rc::as_ptr(&x))
+                {
+                    todo.push((x, Some(frame)));
+                }
+                continue;
+            }
+            if !blocks::unbound(interp, &env, &r.name) {
+                if let Some(v) = interp.known(&env, &r.name)
+                    && let Value::Function(f) = v.plain()
+                    && let Func::Closure { body, env, .. } = &**f
+                    && seen.insert(Rc::as_ptr(body))
+                {
+                    todo.push((Rc::clone(body), env.clone()));
+                }
+                continue;
+            }
+            if r.name.starts_with('#')
+                && !matches!(
+                    &*r.name,
+                    "#date"
+                        | "#datetime"
+                        | "#datetimezone"
+                        | "#duration"
+                        | "#table"
+                        | "#time"
+                        | "#infinity"
+                        | "#nan"
+                        | "#binary"
+                )
+                || r.name == "Expression.Evaluate"
+                || DRAWN.contains(&r.name.as_str())
+                || interp.connectors.find(&r.name).is_some()
+            {
+                return false;
+            }
+            found |= matches!(&*r.name, "File.Contents" | "Folder.Files" | "Folder.Contents");
+        }
+    }
+    found
+}
+
+/// The tree of `e`; `None` when it is as well evaluated whole. `min`: the fewest bytes of files worth it.
+pub(super) fn plan(e: &Expr, env: &Env, interp: &mut Interp, min: u64) -> Option<(Node, Planner)> {
+    if interp.by_rows || interp.describes || !interp.prefix_ok() || !reads_files(e, env, interp) {
+        return None;
+    }
+    let counted = interp.counted();
+    let made = plan_of(e, env, interp, min);
+    if made.is_none() {
+        // the evaluator counts them again
+        interp.set_counted(counted);
+    }
+    made
+}
+
+fn plan_of(e: &Expr, env: &Env, interp: &mut Interp, min: u64) -> Option<(Node, Planner)> {
+    let mut p = Planner::default();
+    for _ in 0..16 {
+        p = Planner {
+            whole: p.whole,
+            frames: p.frames,
+            ..Planner::default()
+        };
+        let node = match p.walk(interp, e, env) {
+            Ok(node) => node,
+            Err(Unplanned::Again) => continue,
+            Err(Unplanned::Other) => return None,
+        };
+        return (p.files || (p.bytes > 0 && p.bytes >= min)).then_some((node, p));
+    }
+    None
+}
+
+/// Reads of a Parquet file the columns a group above it uses, when each step between says which it reads.
+pub(super) fn prune(node: &mut Node, interp: &Interp) {
+    match node {
+        Node::Group(step, of) => {
+            let mut called = vec![Value::Null];
+            called.extend(step.args.iter().cloned());
+            if let Some(names) = names_under(of) {
+                let t = lib::table::of_names(&names);
+                if let Some(places) = lib::totals::columns_read(interp, &t, &called) {
+                    let read = places.iter().filter_map(|&c| names.get(c).cloned()).collect();
+                    narrow(of, &names, read);
+                    return;
+                }
+            }
+            prune(of, interp);
+        }
+        Node::Step(_, of) | Node::Whole(_, of) | Node::Distinct(_, of) => prune(of, interp),
+        Node::Combine { of, .. } => of.iter_mut().for_each(|n| prune(n, interp)),
+        Node::Join(j) => {
+            prune(&mut j.left, interp);
+            prune(&mut j.right, interp);
+        }
+        Node::Csv { .. } | Node::Parquet { .. } | Node::Base { .. } | Node::Files { .. } => {}
+    }
+}
+
+/// The names of the columns of `node`, a Parquet file through steps that say them; `None` for any other.
+fn names_under(node: &Node) -> Option<Vec<Rc<str>>> {
+    match node {
+        Node::Parquet { names, .. } => Some(names.clone()),
+        Node::Step(step, of) => {
+            let mut names = names_under(of)?;
+            match (step.name, step.args.as_slice()) {
+                ("Table.SelectRows", [_]) => {}
+                ("Table.AddColumn", [Value::Text(n), ..]) => names.push(Rc::clone(n)),
+                ("Table.SelectColumns", [v]) => names = lib::names(v).ok()?,
+                ("Table.TransformColumnTypes", [v] | [v, Value::Null]) => {
+                    let known = lib::table::pairs(v).ok()?;
+                    let text =
+                        |p: &Vec<Value>| matches!(p.first(), Some(Value::Text(n)) if names.contains(n));
+                    known.iter().all(text).then_some(())?;
+                }
+                _ => return None,
+            }
+            // a name that is there twice, or not at all, is the evaluator's to refuse
+            let mut once = HashSet::new();
+            names.iter().all(|n| once.insert(n.clone())).then_some(names)
+        }
+        _ => None,
+    }
+}
+
+/// Leaves out of `node`, whose columns are `names`, those that are not in `read`.
+fn narrow(node: &mut Node, names: &[Rc<str>], read: Vec<Rc<str>>) {
+    match node {
+        Node::Parquet { keep, .. } => {
+            let places = (0..).zip(names).filter(|(_, n)| read.contains(n));
+            let places: Vec<usize> = places.map(|(i, _)| i).collect();
+            // (a table without a column has no rows)
+            if !places.is_empty() {
+                *keep = Some(places);
+            }
+        }
+        Node::Step(step, of) => {
+            let mut read = read;
+            let mut below: Vec<Rc<str>> = names.to_vec();
+            match step.name {
+                "Table.SelectRows" => {
+                    let t = lib::table::of_names(names);
+                    match step.args.first().and_then(|f| blocks::fields_read(f, &t)) {
+                        Some(used) => read.extend(marked(names, &used)),
+                        None => return,
+                    }
+                }
+                "Table.AddColumn" => {
+                    below.pop();
+                    let t = lib::table::of_names(&below);
+                    match step.args.get(1).and_then(|f| blocks::fields_read(f, &t)) {
+                        Some(used) => read.extend(marked(&below, &used)),
+                        None => return,
+                    }
+                    let added = names.last();
+                    read.retain(|n| Some(n) != added);
+                }
+                "Table.TransformColumnTypes" => {
+                    let Some(Ok(pairs)) = step.args.first().map(lib::table::pairs) else {
+                        return;
+                    };
+                    let kept = pairs
+                        .into_iter()
+                        .filter(|p| matches!(p.first(), Some(Value::Text(n)) if read.contains(n)));
+                    if let Some(a) = step.args.first_mut() {
+                        *a = Value::list(kept.map(Value::list).collect());
+                    }
+                }
+                "Table.SelectColumns" => {
+                    let kept = names.iter().filter(|n| read.contains(n)).cloned();
+                    if let Some(a) = step.args.first_mut() {
+                        *a = Value::list(kept.map(Value::Text).collect());
+                    }
+                    match names_under(of) {
+                        Some(under) => below = under,
+                        None => return,
+                    }
+                }
+                _ => return,
+            }
+            narrow(of, &below, read);
+        }
+        _ => {}
+    }
+}
+
+fn marked(names: &[Rc<str>], used: &[bool]) -> Vec<Rc<str>> {
+    let used = names.iter().zip(used).filter(|(_, u)| **u);
+    used.map(|(n, _)| Rc::clone(n)).collect()
+}

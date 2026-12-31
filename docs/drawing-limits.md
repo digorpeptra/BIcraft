@@ -72,15 +72,26 @@ gives it in its `warnings`. A question refused for the visual's own rows is a re
 | Line / Area+, stacked or 100 % | 12 series | the 12th is Other, the sum of the rest | "Series grouped as Other: 9" | stacks and shares of the first 12 |
 | Line / Area+, lines | 12 series | the later ones are not drawn (their sum would be no line of the data) | "Series not drawn: 8" | silent |
 | Line / Area+ | 2,000 points a series (2,000 axis values when stacked, the same for every series) | the later ones are not drawn | "Points not drawn: 100" | silent; stacked series could each stop elsewhere |
+| Line / Area+, names at the lines' ends | as many as stand one under the other | the series in colour, then the largest last values keep theirs; the tooltips name the others | "Names not written: 4" | one over another |
+| Line / Area+, events over the curve | 1,000 events | the later ones are not drawn | "Events not drawn: 103"; one given at a category the lines do not have: "Events outside the data: 1" (one of another year than a date axis shows is not counted) | a crowd of lines |
+| Line / Area+, events close together | one mark each 18 px or so | one mark with their number; its tooltip names the first 10 and counts the others | "and 6 more" | marks one over another |
+| Line / Area+, notes on the curve | 12 notes, and the room for each | the later ones, and those without a place, are not written | "Notes not written: 3"; a date that is not in the data: "Notes outside the data: 1" | no notes |
 | Scatter+ | 10,000 points | the later rows are not drawn | "First 10,000 of 12,000 points" (its own note) | said, up to the 1,000 rows it was given |
 | Scatter+ | 12 legend values | the 12th is Other, grey | "Series grouped as Other: 4" | the later ones took the 12th one's colour and name |
 | Calendar | the 4 latest years, or as many as the height has room for (a day at least 3 px) | the earlier ones are not drawn | "Years not drawn: 3" | silent |
+| Calendar, stripes | the 10 latest years, or as many as get 24 px each | the earlier ones are not drawn | "Years not drawn: 3" | (new on 2026-12-30) |
 | Calendar | the latest weeks, of 6 px each, where the width does not hold all of those with a value | the earlier days are not drawn | "Days not drawn: 196" | no drawing, and no word under 180 px in width |
 | Venn | the counts that do not lie over a larger one, in small circles | the others are not written | "2 more combinations not drawn" | one over the other |
 | Venn | 4 circles, or 8 sets and 40 combinations in the matrix | the largest are drawn | "3 more sets not drawn", "2 more combinations not drawn" (its own note) | said, but sets past the 50th were not counted |
 | Sankey | 100 nodes, 1,000 links | the later ones are not drawn; a node's incoming and outgoing totals (its tooltip) count every link | "Nodes not drawn: 35", "Links not drawn: 35" | silent, the totals of the links drawn |
 | Sankey | negative values | no link: a flow has no negative width | "Negative values not drawn: 1" | silent |
 | Sankey | links that close a cycle | not drawn, counted in the nodes' totals | "2 links in cycles not drawn" (its own note) | said; not in the totals |
+| BIcraft Map | 2,000 bubbles, 500 flows | the smallest are not drawn | "Smallest bubbles not drawn: 35", "Smallest flows not drawn: 35" | new (G1263) |
+| BIcraft Map | locations on no place, or that could be another | no mark (another place could be meant: the likeliest) | "Places not found: 2 (Atlantis, Utopia)", "Places to check: 1 (Georgia)" | new (G1263) |
+| BIcraft Ring | 8 parts, 2 to 24 by its setting | the smallest are added up | "Other (5)" among the parts | new (G1287) |
+| BIcraft Ring | negative values | not drawn, the shares are of the others | "Negative values not drawn: 1" | new (G1287) |
+| BIcraft Map | places on the far side of a globe | not drawn until the globe is turned | "On the far side of the globe: 7" | new (G1279) |
+| BIcraft Map | negative values, as bubbles or flows | not drawn; the coloured areas and the density take them | "Negative values not drawn: 1" | new (G1263) |
 | Org chart | 1,000 nodes | the later ones are not drawn | "Nodes not drawn: 3" | silent |
 | Gauge / KPI+ | 36 small multiples in view, or as many as have the room for a dial (64 x 74 px with its name) | the others scroll, by rows; where no one can scroll they are not drawn | "Small multiples 9–16 of 40"; "Small multiples not drawn: 4" | silent |
 | Matrix | 1,000 columns | the later ones are not drawn | "Columns not drawn: 1,200" | silent |
@@ -88,6 +99,7 @@ gives it in its `warnings`. A question refused for the visual's own rows is a re
 | Histogram | 200 bins | a smaller bin size is widened over the same range; every value is counted | "Bins widened: at most 200" | silent |
 | Box plot | 100 boxes in view, or as many as have room (14 px across, a line of text down; 6 px without names) | the others scroll; where no one can scroll they are not drawn | "Categories 5–12 of 40"; "Categories not drawn: 4" | silent |
 | Box plot | 500 outliers a box | the later ones have no dot (the tooltip counts them all) | "Outliers not drawn: 100" | silent |
+| Box plot, each value | 3,000 points a visual, shared between the categories in view (30 each at least) | a sample of each category's values, its lowest and highest among them; the shape and the median are of every value | "Values without a point, a sample is drawn: 1,000" | (new on 2026-12-30) |
 | Bullet, dumbbell | 100 and 200 rows in view, or as many as have room (a line of text a row, 14 px a column; 3 px without names) | the others scroll; where no one can scroll they are not drawn | "Categories 5–12 of 40"; "Categories not drawn: 30" | silent; with less than 3 px a row, nothing was drawn at all |
 | Slope chart | 200 rows: its lines share one room, so none scrolls | the first ones are drawn | "Categories not drawn: 100" | silent |
 
@@ -96,7 +108,8 @@ gives it in its `warnings`. A question refused for the visual's own rows is a re
 A visual gives way in this order as its place gets smaller, the same in BIcraft and in Power BI
 (`crates/render/src/room.rs`, `crates/engine/src/visual_runtime/room.ts`; G1016, 2026-12-28):
 
-1. **Axis titles**: none under 140 px in height. The Scatter+'s marginal strips go under 200 x 160 px, its quadrants'
+1. **Axis titles**: none under 140 px in height, nor the line that says which series is in colour (Line / Area+), nor the second line of
+   a Marimekko's names. The Scatter+'s marginal strips go under 200 x 160 px, its quadrants'
    shares where the plot is under 160 x 60 px.
 2. **The legend's row**, under 110 px: it goes to the right of the drawing when the visual is at least 300 px wide, and is
    left out under 96 px otherwise. A legend placed at a side stays there. The tooltips name the series. The calendar's
@@ -109,7 +122,10 @@ A visual gives way in this order as its place gets smaller, the same in BIcraft 
 5. **The items**: those without room are reached by a scroll bar (card, list slicer, matrix, organization chart, and since
    2026-12-28 bullet, dumbbell, box plot and gauge, below), or counted on the line under the drawing (the table above).
 
-The calendar first gives up the room beside its days (the year then heads its row), then the years but the last, then the
+A ranking of cards gives up its gap to the first, then the places won and lost, and last cuts the names; under three rows of room its
+columns are not named.
+
+The calendar of a year alone first goes on two to four rows of months (G1219). Then it gives up the room beside its days (the year then heads its row), then the years but the last, then the
 weeks without a value, and last its earliest weeks. A legend at a side that is too low for its entries says how many are
 left ("+3").
 
@@ -136,7 +152,7 @@ Since 2026-12-28 (G1017; `crates/render/src/item_scroll.rs`, `crates/engine/src/
   the items from the reader's place, or the first ones, and "Categories not drawn: 25". The HTML viewer's pages in high
   contrast and read from right to left are drawn again as one scrolls: they have the bar.
 
-Every one of the seventeen is drawn at twelve sizes from 120 x 80 px to 1280 x 720 px, with 1, 3, 30 and 300 items, short
+Every one of the nineteen is drawn at twelve sizes from 120 x 80 px to 1280 x 720 px, with 1, 3, 30 and 300 items, short
 and very long names, negative values and blanks, light and dark, both reading directions and its other modes:
 `crates/render/src/own_sizes_tests.rs` checks that it draws its data, that no text leaves it, lies over another or has a
 contrast under 4.5:1, and that no item is missing without a word; `crates/engine/tests/report/own_sizes_tests.rs` that the
@@ -201,7 +217,7 @@ What shows by itself, without a line:
 |---|---|
 | Rows of a snapshot's visual: 1,000, or what one of BIcraft's visuals reads | `data.truncated`, `data.total_rows` (or `total_rows_over`); the visual says it as above |
 | Gantt tasks: 1,000 | the same |
-| Rows of a result kept whole for windows: 5,000,000; written one by one: 1,000,000 | `data.unread` with the reason; "First rows only" |
+| Rows of a result kept whole for windows: 5,000,000, or 16,000,000 with the plan by blocks (a table of columns alone has no such limit); written one by one: 1,000,000 | `data.unread` with the reason; "First rows only" |
 | Groups, candidates, work and time of one evaluation (`preview_eval*.rs`, 2 M to 1 G) | the evaluation is not cut: another plan is tried, or the visual's `status` is not `ok` and it says that it can't show its data, and why |
 | Filter conditions: 200, values of one: 100,000 | the filter is not read: the visual says "filters ignored", with the reason in the note |
 | Values a top N filter ranks one by one: 20,000; combinations a selection over unrelated tables is tested on: 1,000,000 | no figure: the visual says that it can't show its data, and why |

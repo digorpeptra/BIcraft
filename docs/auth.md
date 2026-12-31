@@ -701,10 +701,16 @@ without roles.
   detail table, which a role's filter does not reach. The server's roles hide it as object security does: no
   query or visual of the reader reads it, and what is computed from it goes too (Microsoft Learn,
   "User-defined aggregations", has it closed to users with read-only access).
-- **DirectQuery tables (2026-12-24, G566).** Under roles, View as included, a visual over a DirectQuery table
-  is evaluated over the table read whole, then filtered by the roles: no filter, group or top N of it is
-  sent to the source. Until then such a visual read its columns apart, without the roles' row filters. A
-  reader's answer names the table read, not how many rows the source gave nor the statement sent.
+- **DirectQuery tables (2026-12-24, G566; 2026-12-29, G1116).** Under roles, View as included, a DirectQuery table is
+  read with the roles' own condition, then filtered by the roles here as a table read whole is: what the source
+  sends is a first cut, never the guard ([model-objects.md](formats/model-objects.md#the-roles-condition-at-the-source-2026-12-29)).
+  What a caller gives (`CUSTOMDATA()`, the user name) is a value in the statement, quoted or bound by the
+  connector, never text put into it. Since G1152 a visual is asked of the source as groups where the roles' filters can be
+  written whole ([how](formats/model-objects.md#groups-under-a-role-2026-12-29)): **there the condition in the statement is the guard**, as a sum
+  cannot be filtered afterwards; anywhere else the rows come and are filtered here.
+  Rows read under a condition are kept apart by that condition, and never shared with a caller kept other rows. A
+  reader's answer names the table read, not how many rows the source gave, the statement, nor the parts of
+  the filters that stayed here; View as shows them.
 - **What the roles do not filter.** As in Power BI, a calculated table or column holds what its formula gave over
   every row when the data was refreshed: a total per region stored in a column shows to who sees the
   region, whatever sales the roles hide. Secure the calculated table, or use a measure.

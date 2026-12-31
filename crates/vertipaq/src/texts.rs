@@ -10,8 +10,9 @@ use bicraft_env::seams::Seam;
 use std::sync::OnceLock;
 
 use crate::CellValue;
-use crate::coded::{BEYOND_ASCII, Index, MAY_LOSE, same_text, text_tag};
+use crate::coded::{BEYOND_ASCII, Index, MAY_LOSE, NOT_UTF8, same_text, text_tag};
 use crate::textpool::Buffer;
+use crate::utf8::Utf8;
 
 /// The rows of a dictionary read together.
 const BLOCK: usize = if cfg!(test) { 8 } else { 256 };
@@ -24,6 +25,9 @@ const SOME: Seam = Seam::new("vertipaq::texts::SOME", if cfg!(test) { 64 } else 
     .or(1 << 12)
     .of(2);
 
+/// A page of [`TextRows::shared_pages`]: its bytes, where its first text's gap starts, and where each text ends.
+type PageTexts<'t> = (&'t [u8], u32, &'t [u32]);
+
 /// Whether nothing of a text is lost when it is stored, as its bytes tell at once for most: no character
 /// below the space, none of those that start as U+FFFE and U+FFFF do, no blank at its end.
 #[inline]
@@ -34,12 +38,25 @@ pub(crate) fn is_kept_whole(text: &[u8]) -> bool {
             .fold(true, |kept, c| kept & (*c >= b' ') & (*c != 0xef))
 }
 
+/// Texts one after the other in a buffer, to be searched together.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TextBlock<'a> {
+    /// They are UTF-8, seen to be so when they were read.
+    pub all: &'a [u8],
+    /// Where each ends in `all`.
+    pub ends: &'a [u32],
+    /// Where the first starts, with the bytes before it.
+    pub start: u32,
+    /// The bytes of `all` before each that are no part of it.
+    pub gap: u32,
+}
+
 /// Texts by row. A text met twice is kept once while that saves enough: once more than three
 /// quarters of the rows had a text of their own, the texts that follow are kept as they come.
 #[derive(Debug, Clone, Default)]
 pub struct TextRows {
     /// The texts kept, one after the other.
-    bytes: String,
+    bytes: Utf8,
     /// Where each ends in `bytes`.
     ends: Vec<u32>,
     /// Where the first starts, with the bytes before it.
@@ -156,10 +173,10 @@ impl TextRows {
     /// or blank where `valid` says it has none: each text is kept as it comes, where it is. Both back when
     /// a row is out of the buffer.
     pub fn of_buffer(
-        text: String,
+        text: Utf8,
         mut offsets: Vec<u32>,
         valid: impl Fn(usize) -> bool,
-    ) -> Result<Self, (String, Vec<u32>)> {
+    ) -> Result<Self, (Utf8, Vec<u32>)> {
         let rows = offsets.len().saturating_sub(1);
         let mut codes = Vec::with_capacity(rows);
         let (mut from, mut odd, mut held) = (0u32, false, 0usize);
@@ -171,11 +188,13 @@ impl TextRows {
                 continue;
             };
             if valid(row) {
-                let Some(t) = text.get(from as usize..to as usize) else {
+                let whole = text.is_char_boundary(from as usize) && text.is_char_boundary(to as usize);
+                let t = text.as_bytes().get(from as usize..to as usize);
+                let Some(t) = t.filter(|_| whole) else {
                     return Err((text, offsets));
                 };
                 held = held.saturating_add(1);
-                odd |= !is_kept_whole(t.as_bytes());
+                odd |= !is_kept_whole(t);
                 // (no more texts than offsets, which are counted in 32 bits)
                 codes.push(u32::try_from(held).unwrap_or(0));
             } else if to == from {
@@ -213,12 +232,12 @@ impl TextRows {
     /// comes, where it is. `marks`: what [`text_marks`](crate::text_marks) says of all of them. The buffer and the
     /// ends back when a text is out of the buffer or cuts a character, or there is another number of them.
     pub fn of_pages(
-        text: String,
+        text: Utf8,
         (ends, marks): (Vec<u32>, u8),
         (start, gap): (u32, u32),
         rows: usize,
         valid: impl Fn(usize) -> bool,
-    ) -> Result<Self, (String, Vec<u32>)> {
+    ) -> Result<Self, (Utf8, Vec<u32>)> {
         let whole = ends.last().map_or(0, |end| *end as usize) == text.len();
         let counted = ends.len() <= rows && u32::try_from(rows).is_ok();
         // (with the last one the buffer's, no text ends past it)
@@ -304,12 +323,28 @@ impl TextRows {
                     continue;
                 }
                 let t = text(place as usize)?;
-                if !out.add(text_tag(t.as_bytes()), t) {
+                // (their tags are made when somebody tells them apart)
+                if !out.keep(t) {
                     return None;
                 }
                 *code = u32::try_from(out.ends.len()).ok()?;
             }
         }
+        Some(out)
+    }
+
+    /// `texts`, each once, that no row has yet; `None` when they are too long to be held so.
+    pub(crate) fn of_distinct<'t>(texts: impl Iterator<Item = &'t str>) -> Option<Self> {
+        let mut out = Self {
+            apart: true,
+            ..Self::default()
+        };
+        for text in texts {
+            if !out.keep(text) {
+                return None;
+            }
+        }
+        out.take_codes();
         Some(out)
     }
 
@@ -364,17 +399,18 @@ impl TextRows {
     }
 
     /// The rows of the pages `parts` of one column, which follow one another, each text kept once; `None` when fewer than half
-    /// of them come again in any of the pages, or when a text is not UTF-8 or out of its page. Only the texts kept are checked.
+    /// of them come again in any of the pages, or when a text is not UTF-8 or out of its page.
     /// Of each page: its bytes, its first text being `gap` bytes after the first number, and where each of its texts ends, as
-    /// for [`TextRows::of_pages`]. A text for each of the `rows` rows that `valid` does not say is blank.
+    /// for [`TextRows::of_pages`]. `marks`: what [`page_marks`](crate::page_marks) says of all of them. A text for each of the
+    /// `rows` rows that `valid` does not say is blank.
     pub fn shared_pages(
-        parts: &[(&[u8], u32, &[u32])],
+        (parts, marks): (&[PageTexts<'_>], u8),
         gap: u32,
         rows: usize,
         valid: impl Fn(usize) -> bool,
     ) -> Option<Self> {
         let texts = parts.iter().map(|(_, _, ends)| ends.len()).sum::<usize>();
-        if !(COUNTED.get()..=rows).contains(&texts) || u32::try_from(rows).is_err() {
+        if !(COUNTED.get()..=rows).contains(&texts) || u32::try_from(rows).is_err() || marks & NOT_UTF8 != 0 {
             return None;
         }
         // (the places grow: the page of each is that of the one before, or comes after it)
@@ -393,7 +429,7 @@ impl TextRows {
         let most = texts / 2;
         let held = parts.iter().map(|(bytes, _, _)| bytes.len()).sum::<usize>();
         let mut out = Self {
-            bytes: String::with_capacity(held / 2),
+            bytes: Utf8::with_capacity(held / 2),
             ends: Vec::with_capacity(most),
             index: Index::with_room(most),
             apart: true,
@@ -415,7 +451,7 @@ impl TextRows {
                 }
                 for (t, tag, first) in some.into_iter().take(count) {
                     // (bytes that are those of a text are a text)
-                    let again = |held: u32| out.text(held as usize).is_some_and(|held| held.as_bytes() == t);
+                    let again = |held: u32| out.text_bytes_at(held as usize) == Some(t);
                     let first = Some(first).filter(|&held| again(held));
                     if let Some(held) = first.or_else(|| out.index.find(tag, again)) {
                         of.push(held.saturating_add(1));
@@ -425,7 +461,7 @@ impl TextRows {
                         return None;
                     }
                     let held = u32::try_from(out.ends.len()).ok()?;
-                    out.bytes.push_str(std::str::from_utf8(t).ok()?);
+                    out.bytes.push_marked(t, marks);
                     out.ends.push(u32::try_from(out.bytes.len()).ok()?);
                     out.odd |= !is_kept_whole(t);
                     tags.push(tag);
@@ -511,9 +547,14 @@ impl TextRows {
         self.bytes.len().saturating_sub(gaps)
     }
 
-    /// The buffer of the texts, and where each ends in it.
-    pub(crate) fn bytes_and_ends(&self) -> (&[u8], &[u32]) {
-        (self.bytes.as_bytes(), &self.ends)
+    /// The texts kept, where they are.
+    pub(crate) fn block(&self) -> TextBlock<'_> {
+        TextBlock {
+            all: self.bytes.as_bytes(),
+            ends: &self.ends,
+            start: self.start,
+            gap: self.gap,
+        }
     }
 
     /// The code of each row: 0 for a blank, else 1 + the place of its text among
@@ -541,21 +582,21 @@ impl TextRows {
 
     /// The [`text_tag`] of each text kept, made now where nobody asked for them yet.
     pub(crate) fn tags(&self) -> &[u32] {
-        self.tags
-            .get_or_init(|| self.texts().map(|t| text_tag(t.as_bytes())).collect())
+        self.tags.get_or_init(|| {
+            (0..self.ends.len())
+                .map(|place| text_tag(self.text_bytes_at(place).unwrap_or_default()))
+                .collect()
+        })
     }
 
-    /// Notes the tag of the text that is about to be kept.
+    /// Makes the tags of the texts kept, with room for others.
     #[inline]
-    fn note(&mut self, tag: u32) {
-        if let Some(tags) = self.tags.get_mut() {
-            tags.push(tag);
-            return;
+    fn start_tags(&mut self) {
+        if self.tags.get().is_none() {
+            let mut tags = self.tags().to_vec();
+            tags.reserve(self.codes.list_mut().capacity());
+            self.tags = OnceLock::from(tags);
         }
-        let mut tags = self.tags().to_vec();
-        tags.reserve(self.codes.list_mut().capacity());
-        tags.push(tag);
-        self.tags = OnceLock::from(tags);
     }
 
     /// How many texts are kept.
@@ -578,7 +619,7 @@ impl TextRows {
         }
         self.ends.shrink_to_fit();
         let buffer = Buffer {
-            bytes: self.bytes,
+            bytes: self.bytes.into_string(),
             ends: self.ends,
             start: self.start,
             gap: self.gap,
@@ -596,6 +637,22 @@ impl TextRows {
         };
         self.bytes
             .get(from.saturating_add(self.gap) as usize..to as usize)
+    }
+
+    /// Whether each row has the text of its place, and none is blank.
+    pub(crate) fn has_one_each(&self) -> bool {
+        self.codes.each > 0
+    }
+
+    /// The places of the texts whose bytes `is` says so of, in their order.
+    pub(crate) fn places_where(&self, is: impl Fn(&[u8]) -> bool) -> impl Iterator<Item = u32> {
+        let all = self.bytes.as_bytes();
+        let mut before = self.start;
+        (0u32..).zip(&self.ends).filter_map(move |(place, &to)| {
+            let from = before.saturating_add(self.gap) as usize;
+            before = to;
+            all.get(from..to as usize).filter(|text| is(text)).map(|_| place)
+        })
     }
 
     /// The bytes of the text at `place`, not checked to be whole characters.
@@ -681,25 +738,40 @@ impl TextRows {
 
     /// Appends a row whose text is kept again whether or not it was met.
     fn add(&mut self, tag: u32, t: &str) -> bool {
-        let start = self.bytes.len().saturating_add(self.gap as usize);
-        let end = start.saturating_add(t.len());
-        let (Ok(end), Ok(code)) = (u32::try_from(end), u32::try_from(self.ends.len() + 1)) else {
+        // (the tags there are, then its own once it is kept)
+        self.start_tags();
+        if !self.keep(t) {
             return false;
-        };
+        }
+        if let Some(tags) = self.tags.get_mut() {
+            tags.push(tag);
+        }
+        let code = self.ends.len() as u32;
         if !self.apart {
             self.index.add(tag, code - 1);
         }
-        self.odd = self.odd || !is_kept_whole(t.as_bytes());
-        self.note(tag);
-        self.bytes.extend((0..self.gap).map(|_| '\0'));
-        self.bytes.push_str(t);
-        self.ends.push(end);
-        self.codes.list_mut().push(code);
         let rows = self.codes.len();
         if !self.apart && rows >= COUNTED.get() && self.ends.len() > rows / 4 * 3 {
             self.apart = true;
             self.index = Index::default();
         }
+        true
+    }
+
+    /// The same, nothing being said of its tag: only before any was asked for.
+    fn keep(&mut self, t: &str) -> bool {
+        let start = self.bytes.len().saturating_add(self.gap as usize);
+        let end = start.saturating_add(t.len());
+        let (Ok(end), Ok(code)) = (u32::try_from(end), u32::try_from(self.ends.len() + 1)) else {
+            return false;
+        };
+        self.odd = self.odd || !is_kept_whole(t.as_bytes());
+        for _ in 0..self.gap {
+            self.bytes.push_str("\0");
+        }
+        self.bytes.push_str(t);
+        self.ends.push(end);
+        self.codes.list_mut().push(code);
         true
     }
 
@@ -728,7 +800,7 @@ impl TextRows {
 
 /// The text at `place` of a page ([`TextRows::shared_pages`]).
 #[inline]
-fn in_page<'t>((bytes, start, ends): &(&'t [u8], u32, &[u32]), gap: u32, place: usize) -> Option<&'t [u8]> {
+fn in_page<'t>((bytes, start, ends): &PageTexts<'t>, gap: u32, place: usize) -> Option<&'t [u8]> {
     let from = match place.checked_sub(1) {
         Some(before) => ends.get(before)?,
         None => start,
@@ -845,7 +917,7 @@ mod tests {
                 text.push_str(&format!("a{of}"));
                 offsets.push(text.len() as u32);
             }
-            TextRows::of_buffer(text, offsets, |_| true).unwrap()
+            TextRows::of_buffer(text.into(), offsets, |_| true).unwrap()
         };
         for (distinct, together) in [
             (4_000, false),
@@ -895,7 +967,7 @@ mod tests {
                 offsets.push(text.len() as u32);
             }
             let valid = |row: usize| given[row].is_some();
-            let got = TextRows::of_buffer(text.clone(), offsets.clone(), valid).unwrap();
+            let got = TextRows::of_buffer(text.clone().into(), offsets.clone(), valid).unwrap();
             assert_eq!(got.to_vec(), want.to_vec());
             assert_eq!(
                 (got.len(), got.texts().len()),
@@ -913,7 +985,13 @@ mod tests {
                 ends.push(paged.len() as u32);
             }
             let pages = |ends: &[u32]| {
-                TextRows::of_pages(paged.clone(), (ends.to_vec(), 3), (0, 4), given.len(), valid)
+                TextRows::of_pages(
+                    paged.clone().into(),
+                    (ends.to_vec(), 3),
+                    (0, 4),
+                    given.len(),
+                    valid,
+                )
             };
             let mut rows = pages(&ends).unwrap();
             assert_eq!((rows.to_vec(), rows.tags()), (want.to_vec(), want.tags()));
@@ -931,7 +1009,7 @@ mod tests {
             let from = |start: u32| {
                 let shifted = ends.iter().map(|end| end + start).collect();
                 let text = format!("{}{paged}", " ".repeat(start as usize));
-                TextRows::of_pages(text, (shifted, 3), (start, 4), given.len(), valid).unwrap()
+                TextRows::of_pages(text.into(), (shifted, 3), (start, 4), given.len(), valid).unwrap()
             };
             let mut far = from(9);
             assert_eq!(
@@ -943,7 +1021,7 @@ mod tests {
             for (at, to) in [(1, 1), (ends.len() - 1, 1 << 20), (300, 0), (0, 2)] {
                 let mut wrong = ends.clone();
                 wrong[at] = to;
-                assert_eq!(pages(&wrong).unwrap_err(), (paged.clone(), wrong));
+                assert_eq!(pages(&wrong).unwrap_err(), (paged.clone().into(), wrong));
             }
             assert!(pages(&ends[1..]).is_err() && pages(&ends[..9]).is_err());
             // the same rows given by their places in a dictionary in another order, some of it not used
@@ -959,7 +1037,9 @@ mod tests {
                 TextRows::of_dictionary(entries.len(), |at| entries.get(at).copied(), rows, valid)
             };
             let mut c = CodedColumn::default();
-            c.append_texts(&read(&rows).unwrap()).unwrap();
+            let made = read(&rows).unwrap();
+            assert!(made.tags.get().is_none(), "nobody asked for them");
+            c.append_texts(&made).unwrap();
             assert_eq!((c.codes(), c.distinct()), (b.codes(), b.distinct()));
             rows[0] = entries.len() as u32;
             assert!(read(&rows).is_none());
@@ -968,8 +1048,8 @@ mod tests {
                 let mut wrong = offsets.clone();
                 let at = at.min(wrong.len() - 1);
                 wrong[at] = to;
-                let back = TextRows::of_buffer(text.clone(), wrong.clone(), valid).unwrap_err();
-                assert_eq!(back, (text.clone(), wrong));
+                let back = TextRows::of_buffer(text.clone().into(), wrong.clone(), valid).unwrap_err();
+                assert_eq!(back, (text.clone().into(), wrong));
             }
         }
     }
@@ -1030,7 +1110,10 @@ mod tests {
                     .iter()
                     .map(|(b, e)| (b.as_slice(), 3, e.as_slice()))
                     .collect();
-                TextRows::shared_pages(&pages, 4, rows, |row| all.get(row) != Some(&CellValue::Null))
+                let marks = (pages.iter()).fold(0, |all, (bytes, ..)| all | crate::page_marks(bytes, false));
+                TextRows::shared_pages((&pages, marks), 4, rows, |row| {
+                    all.get(row) != Some(&CellValue::Null)
+                })
             };
             let once = read(&pages, all.len());
             assert_eq!(once.is_some(), texts < 1000, "{texts} texts");

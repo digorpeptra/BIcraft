@@ -193,7 +193,7 @@ fn settle(h: &mut Harness<'_, App>) {
 }
 
 /// Selects `sel` and shows the Format visual tab on `group`, by clicks.
-fn format_tab(h: &mut Harness<'_, App>, sel: &VisualSel, group: &str) {
+pub(super) fn format_tab(h: &mut Harness<'_, App>, sel: &VisualSel, group: &str) {
     h.state_mut().cmd.visual = Some(sel.clone());
     steps(h, 3);
     h.get_by_role_and_label(Role::Button, "Format visual").click();
@@ -204,7 +204,7 @@ fn format_tab(h: &mut Harness<'_, App>, sel: &VisualSel, group: &str) {
 }
 
 /// Opens card `title` (its header).
-fn open_card(h: &mut Harness<'_, App>, title: &str) {
+pub(super) fn open_card(h: &mut Harness<'_, App>, title: &str) {
     h.get_by_role_and_label(Role::Button, title).click();
     steps(h, 3);
 }
@@ -1938,6 +1938,9 @@ fn a_pack_visual_has_its_format_cards() {
     );
     assert_eq!(snap_visual(&h, &mekko)["chart_pack"]["options"]["fontSize"], 14.0);
     // Default removes the property again
+    h.get_by_role_and_label(Role::ComboBox, "Legend Show")
+        .scroll_to_me();
+    steps(&mut h, 3);
     h.get_by_role_and_label(Role::ComboBox, "Legend Show").click();
     steps(&mut h, 2);
     h.get_by_label("Default").click();
@@ -2004,6 +2007,8 @@ fn bind_a_colour(
     open_card(&mut h, "Colors");
     let list = format!("Colors {row} Bind to a measure");
     let list = list.as_str();
+    h.get_by_role_and_label(Role::ComboBox, list).scroll_to_me();
+    steps(&mut h, 3);
     h.get_by_role_and_label(Role::ComboBox, list).focus();
     steps(&mut h, 1);
     h.get_by_role_and_label(Role::ComboBox, list).click();

@@ -6,7 +6,7 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import { Unit, optColor, optFlag, optNum, textAt } from "./common";
 import { paneText } from "./spec";
-import { Look, color as colorOf, lookOf, minimal } from "./runtime/style";
+import { Look, bold, color as colorOf, lookOf, targetWidth } from "./runtime/style";
 import { layout } from "./bullet";
 import { BVisual, Def, axisCard, outlineCard, plotCard, rowTooltip, titlePane } from "./host";
 import { card, color, colorRule, group, number, toggle } from "./runtime/formatting";
@@ -48,7 +48,7 @@ const DEF: Def = {
                     pct("third", "Third band", 100),
                 ]),
                 group("bands_look", word(locale, "Band look"), [
-                    color("bands", "color", word(locale, "Band color"), optColor(o, "bands", "color", value)),
+                    color("bands", "color", word(locale, "Band color"), optColor(o, "bands", "color", bold(k) ? colorOf(k, 1) : value)),
                     number("bands", "opacity", word(locale, "Lowest band opacity (%)"), optNum(o, "bands", "opacity", 30, 0, 100), 0, 100),
                 ]),
             ]),
@@ -59,7 +59,7 @@ const DEF: Def = {
             ]),
             card("target", word(locale, "Target"), [
                 group("target_group", word(locale, "Target tick"), [
-                    number("target", "width", word(locale, "Width (px)"), optNum(o, "target", "width", minimal(k) ? 2 : 3, 1, 12), 1, 12),
+                    number("target", "width", word(locale, "Width (px)"), optNum(o, "target", "width", targetWidth(k), 1, 12), 1, 12),
                     number("target", "length", word(locale, "Length (% of the bands' thickness)"), optNum(o, "target", "length", 70, 10, 100), 10, 100),
                 ]),
             ]),

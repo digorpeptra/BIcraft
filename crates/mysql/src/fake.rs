@@ -27,6 +27,9 @@ use crate::auth;
 use crate::proto::{Layout, MAX_CHUNK, Rd, cap, layout, put_lenenc};
 use crate::types::{field, flag};
 
+/// The number the fake server gives every connection.
+pub const CONNECTION_ID: u32 = 7;
+
 /// The test CA that signed the fake server's certificate.
 pub const CA_PEM: &[u8] = include_bytes!("../testdata/ca.pem");
 const CERT_PEM: &[u8] = include_bytes!("../testdata/server.pem");
@@ -154,6 +157,8 @@ pub struct Script {
     /// Greet as MariaDB 10.11 (version `5.5.5-10.11.6-MariaDB-…`, `CLIENT_MYSQL` cleared, MariaDB's
     /// capabilities offered) and refuse a client that asks for a MariaDB capability.
     pub mariadb: bool,
+    /// A statement that has this text in it is never answered, as one that takes hours.
+    pub endless: Option<String>,
     pub answer: Answer,
 }
 
@@ -168,6 +173,7 @@ impl Script {
             close_after: None,
             silent_checks: false,
             mariadb: false,
+            endless: None,
             answer,
         }
     }
@@ -619,7 +625,7 @@ pub fn greeting(tls: bool, plugin: &str) -> Vec<u8> {
     }
     let mut v = vec![10];
     v.extend_from_slice(b"8.4.0-bicraft-fake\0");
-    v.extend_from_slice(&7u32.to_le_bytes());
+    v.extend_from_slice(&CONNECTION_ID.to_le_bytes());
     v.extend_from_slice(&NONCE[..8]);
     v.push(0);
     v.extend_from_slice(&((caps & 0xFFFF) as u16).to_le_bytes());
@@ -800,6 +806,9 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
             Some(&crate::proto::COM_QUERY) => {
                 let sql = String::from_utf8_lossy(&p[1..]).into_owned();
                 note(seen, |s| s.queries.push(sql.clone()));
+                if script.endless.as_ref().is_some_and(|e| sql.contains(e)) {
+                    continue;
+                }
                 answered += 1;
                 let r = (script.answer)(&sql);
                 reply(&mut out, &r, false, false);

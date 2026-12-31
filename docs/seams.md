@@ -37,6 +37,11 @@ How the tests draw them, what is asked and what was found: [storage-engine.md](s
 | `batch::expressions::FEW_TEXTS` | 65,536 | A text column of at most so many values is read by a function in no time, whatever the rows are | yes | yes |
 | **`crates/engine/src/preview_eval_batch_filters.rs`** | | | | |
 | `batch::filters::FEW_ROWS` | 16 | Rows of a table for each row of a frame, from which the frame's rows are compared with the table's by their limits rather than sorted among them | yes | yes |
+| **`crates/engine/src/preview_eval_batch_firsts.rs`** | | | | |
+| `batch::firsts::LEAST` | 4,096 | Fewest rows whose groups are added up as they are told apart | yes | yes |
+| `batch::firsts::PLACES` | 524,288 | Groups the columns could make up to which a scan has a place for each | yes | yes |
+| `batch::firsts::ROWS_PER_GROUP` | 4 | Rows for each such group past which it has one too | yes | yes |
+| `batch::firsts::FEW_TEXTS` | 4,096 | Texts whose order is made to tell apart groups that tie | yes | yes |
 | **`crates/engine/src/preview_eval_batch_group.rs`** | | | | |
 | `batch::group::FEW_COMPARED` | 256 | Values of a column by which a scan groups in less time than a pass compares each row | yes | yes |
 | `batch::group::FEW_OF` | 16 | Values of a column for each row read, from which these are read one by one | yes | yes |
@@ -182,6 +187,8 @@ How the tests draw them, what is asked and what was found: [storage-engine.md](s
 | `percell::ROWS_PER_PAIR` | 4 | Rows for each such place above it | yes | yes |
 | `percell::TASK` | 65,536 | Groups folded by a task (fixed | no | yes |
 | `percell::MAX_KEPT_CELLS` | 4,096 |  | no | yes |
+| **`crates/engine/src/preview_eval_percell_fold.rs`** | | | | |
+| `percell::fold::FOLDED_CELLS` | 1,024 | Most cells that each task of a scan folds its groups into | no | yes |
 | **`crates/engine/src/preview_eval_pred.rs`** | | | | |
 | `pred::FEW_WANTED` | 8 | Constants compared with each value of a column one after the other | yes | yes |
 | `pred::MIN_GROUPS` | 64 | The same over the rows of a grouping by several columns | yes | yes |
@@ -234,10 +241,8 @@ How the tests draw them, what is asked and what was found: [storage-engine.md](s
 | **`crates/scan/src/between.rs`** | | | | |
 | `scan::between::ROWS` | 1,048,576 | Rows a sum of ids or numbers takes before it is emptied | no | no |
 | **`crates/scan/src/combined.rs`** | | | | |
-| `scan::combined::RANGE_ROWS` | 16,384 | Rows a range holds, about | no | yes |
-| `scan::combined::MAX_RANGES` | 1,024 | Most ranges | no | yes |
-| `scan::combined::SAMPLED` | 32 | Rows of the sample per range | yes | yes |
 | `scan::combined::PLACES_PER_ROW` | 8 | Combinations the columns could make, for each row kept, up to which a bit for each tells those the rows meet `Combined::met`, and most of them | yes | yes |
+| `scan::combined::NEAR_PER_ROW` | 128 | The same where a core's own cache holds the bits: a filter that leaves few rows | yes | yes |
 | `scan::combined::OWN_PLACES` | 4,096 | Places of a column from which it is read by its ids | no | no |
 | **`crates/scan/src/counts.rs`** | | | | |
 | `scan::counts::TABLE_PLACES` | 4 | Places of a part per row it holds up to which they are counted in a table, not sorted | yes | yes |
@@ -262,6 +267,11 @@ How the tests draw them, what is asked and what was found: [storage-engine.md](s
 | `scan::firstmet::PUT_OFF` | 262,144 | The largest id from which a column is numbered once a code is asked for `Numbering` | own tests | no |
 | `scan::firstmet::SAMPLED` | 16 | Blocks looked at to tell whether the ids are many, and rows for each id under which they are | yes | at night |
 | `scan::firstmet::REPEATED` | 16 |  | yes | at night |
+| **`crates/scan/src/firsts.rs`** | | | | |
+| `scan::firsts::PART_ROWS` | 16,384 | Rows a part has, about, whose groups are told apart together | own tests | yes |
+| `scan::firsts::MOST_PARTS` | 1,024 | Most parts | no | yes |
+| `scan::firsts::ROWS_TO_ORDER` | 16 | Codes put in order for each row kept, at most, to tell ties apart | own tests | yes |
+| `scan::firsts::CUT_AT` | 4,096 | Groups kept from which those of several parts are looked at together | own tests | yes |
 | **`crates/scan/src/grouped.rs`** | | | | |
 | `scan::grouped::PARTS` | 256 | Parts the rows are written to | yes | yes |
 | `scan::grouped::SAMPLED_FROM` | 4,096 | Numbers of a group from which a sample says where to look | no | yes |
@@ -383,6 +393,7 @@ How the tests draw them, what is asked and what was found: [storage-engine.md](s
 | `vertipaq::firsts::SMALL` | 262,144 | The slots of the table of hashes, which stays in the processor's caches, and those looked at for a number before the table is known to be too small | own tests | yes |
 | `vertipaq::firsts::NEAR` | 64 |  | yes | yes |
 | `vertipaq::firsts::SAMPLE` | 32,768 | The rows looked at to tell whether they have few numbers | own tests | yes |
+| `vertipaq::firsts::SPARSE_PLACES` | 1,048,576 | The fewest places from which those that some row has are numbered first | own tests | yes |
 | **`crates/vertipaq/src/growing.rs`** | | | | |
 | `vertipaq::growing::MANY` | 131,072 | The distinct values from which the rows that follow wait (few in tests) | own tests | yes |
 | `vertipaq::growing::MANY_APART` | 16,384 | The texts of some rows from which they wait whatever the column holds, most having one of their own | own tests | yes |

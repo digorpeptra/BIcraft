@@ -86,6 +86,14 @@ fn parse_port(text: &str, flag: &str) -> Result<u16, Failure> {
         .map_err(|_| usage(format!("{flag} needs a port number (0-65535), got `{text}`")))
 }
 
+/// The time of `--play`, as the page's address takes it (`bicraft_ui::play::duration`).
+fn play_time(text: &str) -> Result<&str, Failure> {
+    let number = text.strip_suffix(['s', 'm', 'h']).unwrap_or(text);
+    let ok = (1..=9).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit());
+    ok.then_some(text)
+        .ok_or_else(|| usage(format!("--play needs a time (20s, 2m, 1h), got `{text}`")))
+}
+
 fn next<'a>(it: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<&'a str, Failure> {
     it.next()
         .map(String::as_str)
@@ -157,7 +165,7 @@ impl Ui {
 
 /// Starts the viewer and announces it on stderr; `open` also launches the browser.
 /// `open_button`: the page's "Open in Power BI Desktop" button (`--no-open-button` turns it off).
-/// `ui`: the page announced and opened.
+/// `ui`: the page announced and opened; `play`: with its pages turning by themselves (`--play`).
 /// `control`: the UI control channel's relay to the app page (`--control`), its token written to
 /// that file. `font_dirs`: `--font-dir`.
 fn start_viewer(
@@ -165,7 +173,7 @@ fn start_viewer(
     open: bool,
     open_button: bool,
     interactions: bool,
-    ui: Ui,
+    (ui, play): (Ui, Option<&str>),
     control: Option<&Path>,
     font_dirs: Vec<PathBuf>,
 ) -> Result<ViewHandle, Failure> {
@@ -174,6 +182,13 @@ fn start_viewer(
         Arc::new(|path: &Path| bicraft_engine::open_with_default_app(path))
     });
     let (html, note) = ui.html(bicraft_view::webui::available())?;
+    if play.is_some() && html {
+        return Err((
+            USAGE_ERROR,
+            "--play: only the browser app turns the pages by itself, not the HTML page (docs/webui.md)"
+                .into(),
+        ));
+    }
     let options = bicraft_view::ViewOptions {
         opener,
         interactions,
@@ -190,7 +205,10 @@ fn start_viewer(
     if let Some(note) = note {
         errln!("bicraft: {note}");
     }
-    let url = handle.page_url();
+    let mut url = handle.page_url();
+    if let Some(time) = play {
+        url.push_str(&format!("?play={time}"));
+    }
     errln!("bicraft: live viewer at {url}");
     if let (Some(file), Some(token)) = (control, handle.control_token()) {
         let text = json!({
@@ -285,7 +303,7 @@ fn publish_with(handle: &ViewHandle, session: &Session, limits: &SnapshotLimits)
 }
 
 /// `--lang TAG`: the UI language of the generated visual text (M10.2).
-fn parse_lang(text: &str) -> Result<UiLanguage, Failure> {
+pub(crate) fn parse_lang(text: &str) -> Result<UiLanguage, Failure> {
     let lang = UiLanguage::parse(text).map_err(|e| usage(format!("--lang: {e}")))?;
     if let Some(note) = lang.not_translated() {
         errln!("bicraft: --lang: {note}");
@@ -323,7 +341,7 @@ pub(crate) fn mcp(args: &[String]) -> Result<u8, Failure> {
         open,
         open_button,
         interactions,
-        ui,
+        (ui, None),
         None,
         Vec::new(),
     )?);
@@ -369,7 +387,7 @@ fn republishing_server(handle: Arc<ViewHandle>) -> bicraft_mcp::Server {
 
 /// `bicraft-cli view PATH [--port N] [--open] [--data-root DIR] [--lang TAG] [--culture NAME]
 /// [--as-of YYYY-MM-DD] [--cache-abf CACHE.abf] [--no-open-button] [--read-only] [--ui html|egui]
-/// [--control [--control-file F]]`.
+/// [--control [--control-file F]] [--play TIME]`.
 pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     let mut path = None;
     let mut port = 0;
@@ -384,6 +402,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     let mut as_of = None;
     let mut control = false;
     let mut control_file = None;
+    let mut play = None;
     let mut font_dirs = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -395,6 +414,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
             "--font-dir" => font_dirs.push(PathBuf::from(next(&mut it, "--font-dir")?)),
             "--control" => control = true,
             "--control-file" => control_file = Some(PathBuf::from(next(&mut it, "--control-file")?)),
+            "--play" => play = Some(play_time(next(&mut it, "--play")?)?),
             "--ui" => ui = Ui::parse(next(&mut it, "--ui")?)?,
             "--lang" => lang = parse_lang(next(&mut it, "--lang")?)?,
             "--culture" => culture = Some(next(&mut it, "--culture")?.to_string()),
@@ -476,7 +496,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         open,
         open_button,
         interactions,
-        ui,
+        (ui, play),
         control_file.as_deref(),
         font_dirs,
     )?;
@@ -734,6 +754,17 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn the_time_of_play_goes_to_the_address_as_it_is_or_not_at_all() {
+        assert_eq!(play_time("20s"), Ok("20s"));
+        assert_eq!(play_time("2m"), Ok("2m"));
+        for odd in ["", "s", "-5s", "20s&embed=1", "20 s", "soon"] {
+            assert!(play_time(odd).is_err(), "{odd}");
+        }
+        // the HTML page turns nothing
+        assert!(start_viewer(0, false, false, true, (Ui::Html, Some("20s")), None, Vec::new()).is_err());
+    }
+
+    #[test]
     fn ports_are_checked() {
         assert_eq!(parse_port("8080", "--port").unwrap(), 8080);
         assert!(parse_port("70000", "--port").is_err());
@@ -977,7 +1008,7 @@ mod tests {
         let (mut s, page, slicer, card) = slicer_and_card();
         let stored = s.report.clone();
 
-        let handle = start_viewer(0, false, false, true, Ui::default(), None, Vec::new()).unwrap();
+        let handle = start_viewer(0, false, false, true, (Ui::default(), None), None, Vec::new()).unwrap();
         let addr = handle.addr();
         publish(&handle, &s);
         assert_eq!(card_value(addr, &card), json!(155));
@@ -1075,7 +1106,8 @@ mod tests {
         // page's clicks on the agent's session, which the agent's next call sees
         let (s, page, slicer, card) = slicer_and_card();
         let stored = s.report.clone();
-        let handle = Arc::new(start_viewer(0, false, false, true, Ui::default(), None, Vec::new()).unwrap());
+        let handle =
+            Arc::new(start_viewer(0, false, false, true, (Ui::default(), None), None, Vec::new()).unwrap());
         let addr = handle.addr();
         let mut server = republishing_server(Arc::clone(&handle));
         *server.session() = s;
@@ -1100,7 +1132,7 @@ mod tests {
         let reply = server.handle_line(&call.to_string()).unwrap();
         assert!(reply.contains("Toys"), "{reply}");
         // read-only: the hook stops once the data are in
-        let quiet = start_viewer(0, false, false, false, Ui::default(), None, Vec::new()).unwrap();
+        let quiet = start_viewer(0, false, false, false, (Ui::default(), None), None, Vec::new()).unwrap();
         let mut ro = republishing_server(Arc::new(quiet));
         ro.run_idle();
         assert!(!ro.idle_pending());

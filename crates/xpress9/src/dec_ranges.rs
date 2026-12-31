@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::datamodel::{CHUNK_HEADER_SIZE, Layout, framing};
+use crate::dec_cells::{Cells, List};
 use crate::dec_fast::{
     Beside, BlockRef, Job, Pending, PlanState, SIDE_BY_SIDE, Scratch, copy_local, decode_beside, jobs_of,
     mostly_literals,
@@ -133,9 +134,7 @@ impl PartSource for Vec<u8> {
 /// A compressed `DataModel` (or `cache.abf`) whose decompressed bytes are read by ranges.
 pub struct RangedDataModel<'s> {
     source: Box<dyn PartSource + 's>,
-    /// Each block: its range in the part and its header.
-    blocks: PieceBlocks,
-    jobs: Vec<Job>,
+    list: List,
     len: usize,
     /// [`KEPT_BYTES`]; tests keep less.
     kept: usize,
@@ -315,6 +314,12 @@ impl<'s> RangedDataModel<'s> {
     /// Reads and checks every block header of the part. An error: it cannot be read, it is not
     /// compressed, or its framing is not one the fast decoder reads.
     pub fn new(source: impl PartSource + 's) -> Result<RangedDataModel<'s>, Error> {
+        if source.heads().is_none()
+            && let Some(cells) = Cells::of(&source)
+        {
+            let len = cells.len();
+            return Ok(Self::with(Box::new(source), List::Cells(cells), len, Vec::new()));
+        }
         let odd = || Error::Framing("not one the fast decoder reads");
         let size = source.size();
         let mut told = Vec::new();
@@ -363,19 +368,32 @@ impl<'s> RangedDataModel<'s> {
             }
             (blocks, jobs_of(places.into_iter(), JOB_BYTES), state.out_pos)
         };
-        Ok(RangedDataModel {
-            source: Box::new(source),
-            blocks,
-            jobs,
+        Ok(Self::with(
+            Box::new(source),
+            List::All { blocks, jobs },
+            len,
+            told,
+        ))
+    }
+
+    fn with(source: Box<dyn PartSource + 's>, list: List, len: usize, heads: Vec<u8>) -> Self {
+        RangedDataModel {
+            source,
+            list,
             len,
             kept: KEPT_BYTES,
             piece: PIECE_BYTES,
             lead_back: AtomicBool::new(false),
-            heads: told,
+            heads,
             unsaid: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             came: Condvar::new(),
-        })
+        }
+    }
+
+    /// Job `j`; `None`: there is none.
+    fn job_of(&self, j: usize) -> Option<Job> {
+        self.list.job(j, &*self.source)
     }
 
     /// Size of the decompressed data.
@@ -387,7 +405,8 @@ impl<'s> RangedDataModel<'s> {
         self.len == 0
     }
 
-    /// Where the chunks are and how they start, for a source that keeps it ([`PartSource::heads`]).
+    /// Where the chunks are and how they start, for a source that keeps it ([`PartSource::heads`]); nothing of a part
+    /// that says it itself ([`crate::dec_cells`]).
     pub fn heads(&self) -> &[u8] {
         &self.heads
     }
@@ -419,6 +438,8 @@ impl<'s> RangedDataModel<'s> {
         let mut out = Vec::new();
         out.try_reserve_exact(range.len())
             .map_err(|_| Error::LimitExceeded(range.len()))?;
+        self.list
+            .prepare(std::slice::from_ref(&range), true, &*self.source);
         let mut state = self.arrived(self.lock(), &self.jobs_in(&range));
         for from in range.clone().step_by(self.piece.max(1)) {
             let piece = from..from.saturating_add(self.piece.max(1)).min(range.end);
@@ -449,19 +470,27 @@ impl<'s> RangedDataModel<'s> {
     /// of it. `None`: a short range, blocks that lead back to others,
     /// or many decoded already.
     fn read_in_place(&self, range: &Range<usize>) -> Result<Option<Vec<u8>>, Error> {
-        let whole =
-            |j: &Job| range.start <= j.out_start && j.out_start.saturating_add(j.out_len) <= range.end;
-        let first = self.jobs.partition_point(|j| j.out_start < range.start);
-        let rest = self.jobs.get(first..).unwrap_or_default();
-        let jobs = rest.get(..rest.partition_point(whole)).unwrap_or_default();
-        let (Some(head), Some(last)) = (jobs.first(), jobs.last()) else {
+        if range.len() < IN_PLACE_FROM || self.lead_back.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        self.list
+            .prepare(std::slice::from_ref(range), true, &*self.source);
+        // the jobs whole in the range
+        let mut jobs: Vec<(usize, Job)> = Vec::new();
+        self.split(range.clone(), |j, job, r| {
+            if r.len() == job.out_len {
+                jobs.push((j, job.clone()));
+            }
+            Ok(())
+        })?;
+        let (Some((first, head)), Some((end, last))) = (jobs.first(), jobs.last()) else {
             return Ok(None);
         };
-        if range.len() < IN_PLACE_FROM || jobs.len() < 2 || self.lead_back.load(Ordering::Relaxed) {
+        if jobs.len() < 2 {
             return Ok(None);
         }
         // (blocks decoded ahead for this read are not decoded again, but for one or two of many)
-        let these = first..first.saturating_add(jobs.len());
+        let these = *first..end.saturating_add(1);
         let state = self.arrived(self.lock(), &these);
         if state.slots.range(these).count().saturating_mul(4) >= jobs.len() {
             return Ok(None);
@@ -475,7 +504,7 @@ impl<'s> RangedDataModel<'s> {
             .ok_or_else(outside)?;
         let (mut left, after) = rest.split_at_mut_checked(end - start).ok_or_else(outside)?;
         let mut places = Vec::with_capacity(jobs.len());
-        for job in jobs {
+        for (_, job) in &jobs {
             let (dst, others) = left.split_at_mut_checked(job.out_len).ok_or_else(outside)?;
             places.push(Mutex::new(dst));
             left = others;
@@ -496,7 +525,8 @@ impl<'s> RangedDataModel<'s> {
                     .map(|p| p.lock().unwrap_or_else(PoisonError::into_inner))
                     .collect();
                 let to_fill = held.iter_mut().map(|dst| &mut ***dst).collect();
-                let these: Vec<usize> = (first.saturating_add(from)..first.saturating_add(to)).collect();
+                let these = jobs.get(from..to).unwrap_or_default();
+                let these: Vec<usize> = these.iter().map(|(j, _)| *j).collect();
                 let left = self.decode_into(&these, &*reader, to_fill, &mut room)?;
                 if left.iter().any(|(pending, _)| !pending.is_empty()) {
                     // (the others stop too)
@@ -541,6 +571,8 @@ impl<'s> RangedDataModel<'s> {
             return Err(Error::BadArgument("a range outside the decompressed data"));
         }
         let len = range.len();
+        self.list
+            .prepare(std::slice::from_ref(&range), true, &*self.source);
         let mut state = self.arrived(self.lock(), &self.jobs_in(&range));
         state.clock = state.clock.wrapping_add(1);
         self.load(&mut state, &range)?;
@@ -559,6 +591,7 @@ impl<'s> RangedDataModel<'s> {
     /// (an error shows when one of them is read). They are kept until [`RangedDataModel::read_ahead`] is given
     /// what this gives. Other reads go on meanwhile, but those of these blocks, which wait for them.
     pub fn decode_ahead(&self, ranges: &[Range<usize>]) -> Awaited {
+        self.list.prepare(ranges, true, &*self.source);
         let mut jobs = BTreeSet::new();
         for r in ranges {
             let r = r.start.min(self.len)..r.end.min(self.len);
@@ -622,10 +655,11 @@ impl<'s> RangedDataModel<'s> {
 
     /// The jobs that the bytes `range` are in.
     fn jobs_in(&self, range: &Range<usize>) -> Range<usize> {
-        let first = self
-            .jobs
-            .partition_point(|j| j.out_start.saturating_add(j.out_len) <= range.start);
-        first..self.jobs.partition_point(|j| j.out_start < range.end).max(first)
+        let at = |at: usize| self.list.at(at, &*self.source);
+        match (at(range.start), at(range.end.saturating_sub(1))) {
+            (Some(first), Some(last)) if !range.is_empty() => first..last.saturating_add(1),
+            _ => 0..0,
+        }
     }
 
     /// What was decoded ahead is read.
@@ -647,6 +681,7 @@ impl<'s> RangedDataModel<'s> {
 
     /// Bytes of the blocks that `range` is in: what reading it decodes, matches aside.
     pub fn decoded_with(&self, ranges: &[Range<usize>]) -> usize {
+        self.list.prepare(ranges, false, &*self.source);
         let mut jobs = BTreeMap::new();
         for r in ranges {
             let r = r.start.min(self.len)..r.end.min(self.len);
@@ -671,14 +706,13 @@ impl<'s> RangedDataModel<'s> {
     #[doc(hidden)]
     pub fn decoded_jobs(&self) -> (usize, usize) {
         let state = self.lock();
-        (state.decoded, self.jobs.len())
+        (state.decoded, self.list.count(&*self.source))
     }
 
     /// The job that holds byte `at` of the output.
-    fn job_at(&self, at: usize) -> Option<(usize, &Job)> {
-        let jobs = &self.jobs;
-        let j = jobs.partition_point(|j| j.out_start <= at).checked_sub(1)?;
-        jobs.get(j).map(|job| (j, job))
+    fn job_at(&self, at: usize) -> Option<(usize, Job)> {
+        let j = self.list.at(at, &*self.source)?;
+        self.job_of(j).map(|job| (j, job))
     }
 
     /// Runs `f(job, its bytes)` over the bytes `range` of the output, in order.
@@ -695,7 +729,7 @@ impl<'s> RangedDataModel<'s> {
             if to <= from {
                 return Err(Error::Internal("job of a byte"));
             }
-            f(j, job, from..to)?;
+            f(j, &job, from..to)?;
             at = job.out_start.saturating_add(to);
         }
         Ok(())
@@ -714,15 +748,15 @@ impl<'s> RangedDataModel<'s> {
         need(&mut needs, range.clone())?;
         // the jobs that are asked for whole, and the bytes they give: what leads there is known already
         let full = |j: usize| {
-            let job = self.jobs.get(j);
+            let job = self.job_of(j);
             job.is_some_and(|j| {
                 range.start <= j.out_start && j.out_start.saturating_add(j.out_len) <= range.end
             })
         };
-        let starts = self
-            .jobs
-            .get(self.jobs.partition_point(|j| j.out_start < range.start));
-        let known = starts.map_or(self.len, |j| j.out_start);
+        let known = match self.job_at(range.start) {
+            Some((_, job)) if job.out_start < range.start => job.out_start.saturating_add(job.out_len),
+            _ => range.start,
+        };
         // the matches to copy, per job
         let mut found: BTreeMap<usize, Found> = BTreeMap::new();
         let mut rounds = 0usize;
@@ -733,19 +767,20 @@ impl<'s> RangedDataModel<'s> {
                 let away = |k: &usize| !state.slots.contains_key(k);
                 let mut missing: Vec<usize> = needs.keys().copied().filter(away).collect();
                 let first = missing.first().copied().unwrap_or(0);
-                let start = self.jobs.get(first).map_or(0, |job| job.session_start);
+                let start = self.job_of(first).map_or(0, |job| job.session_start);
                 rounds += 1;
                 let spare = match rounds > LONG_CHAIN {
                     true => thread_count(0).saturating_sub(missing.len()),
                     false => 0,
                 };
-                let before = (0..first).rev().take(spare).filter(away);
-                let same = |k: &usize| self.jobs.get(*k).is_some_and(|job| job.session_start == start);
+                let earlier = std::iter::successors(Some(first), |j| self.list.before(*j, &*self.source));
+                let before = earlier.skip(1).take(spare).filter(away);
+                let same = |k: &usize| self.job_of(*k).is_some_and(|job| job.session_start == start);
                 missing.extend(before.take_while(same));
                 self.decode(state, &missing)?;
             }
             let (Some(mut asked), Some(job), Some(slot)) =
-                (needs.remove(&j), self.jobs.get(j), state.slots.get_mut(&j))
+                (needs.remove(&j), self.job_of(j), state.slots.get_mut(&j))
             else {
                 return Err(Error::Internal("a job not decoded"));
             };
@@ -833,7 +868,7 @@ impl<'s> RangedDataModel<'s> {
     /// Copies the matches `matches` (the last first) that job `j` recorded, the bytes they read known, or those asked
     /// for of a match [`IN_PART`].
     fn replay(&self, state: &mut State, j: usize, matches: &Found) -> Result<(), Error> {
-        let start = self.jobs.get(j).map_or(0, |job| job.out_start);
+        let start = self.job_of(j).map_or(0, |job| job.out_start);
         let mut slot = state
             .slots
             .remove(&j)
@@ -925,8 +960,8 @@ impl<'s> RangedDataModel<'s> {
         part: &'p mut Vec<u8>,
     ) -> Result<(Vec<BlockRef<'p>>, Job), Error> {
         let missing = || Error::Internal("job blocks");
-        let job = self.jobs.get(j).ok_or_else(missing)?;
-        let blocks = self.blocks.get(job.blocks.clone()).ok_or_else(missing)?;
+        let job = self.job_of(j).ok_or_else(missing)?;
+        let blocks = self.list.blocks(j, &job, &*self.source).ok_or_else(missing)?;
         let from = blocks.first().map_or(0, |(r, _)| r.start);
         let size = blocks.last().map_or(0, |(r, _)| r.end).saturating_sub(from);
         // (the bytes of the job before are written over)
@@ -949,7 +984,7 @@ impl<'s> RangedDataModel<'s> {
         let blocks = blocks.ok_or(Error::Framing("a block changed since the part was opened"))?;
         let local = Job {
             blocks: 0..blocks.len(),
-            ..job.clone()
+            ..job
         };
         Ok((blocks, local))
     }
@@ -1021,15 +1056,15 @@ impl<'s> RangedDataModel<'s> {
         // (those that take the longest first, for the threads to end together: a block that takes as much room as its
         // bytes is read in a quarter of the time of another)
         let quick = |j: &usize| {
-            let blocks = self
-                .jobs
-                .get(*j)
-                .and_then(|job| self.blocks.get(job.blocks.clone()));
-            let mut blocks = blocks.unwrap_or_default().iter();
-            blocks.all(|(_, h)| h.block_size() >= h.original_size as usize)
+            let job = self.job_of(*j);
+            let blocks = job.and_then(|job| self.list.blocks(*j, &job, &*self.source));
+            let blocks = blocks.unwrap_or_default();
+            blocks
+                .iter()
+                .all(|(_, h)| h.block_size() >= h.original_size as usize)
         };
         let mut jobs = jobs.to_vec();
-        jobs.sort_by_key(quick);
+        jobs.sort_by_cached_key(quick);
         let threads = thread_count(0).min(jobs.len());
         let next = AtomicUsize::new(0);
         let reader = self.source.reader()?;
@@ -1037,7 +1072,7 @@ impl<'s> RangedDataModel<'s> {
         let decode_some = |some: &[usize], room: &mut Vec<Room>| -> Result<Vec<Slot>, Error> {
             let mut outs = Vec::with_capacity(some.len());
             for j in some {
-                let size = self.jobs.get(*j).map_or(0, |job| job.out_len);
+                let size = self.job_of(*j).map_or(0, |job| job.out_len);
                 outs.push(zeroed(size).ok_or(Error::LimitExceeded(size))?);
             }
             let to_fill = outs.iter_mut().map(Vec::as_mut_slice).collect();

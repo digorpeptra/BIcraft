@@ -543,17 +543,25 @@ fn ranges_of_rows_decode_to_the_rows_of_the_column() {
         .column(all.encoding(E::Dictionary))
         .to_bytes();
     files.push(("few".into(), few));
-    let mark: crate::Marks = |t| {
-        let of = t.iter().fold(7, |h, b| h * 31 % 65_521 + u32::from(*b));
-        1 << (of % 8)
+    let mark: crate::Marks = |texts, spaces| {
+        let of = texts.iter().filter(|b| **b != b' ');
+        of.fold(u8::from(spaces) << 7, |all, b| all | 1 << (b % 7))
     };
-    let (mut coded, mut paged, mut kept, mut apart) = (0, 0, 0, 0);
+    let (mut coded, mut paged, mut kept, mut apart, mut narrow) = (0, 0, 0, 0, 0);
     for (name, f) in &files {
         let caps = Caps::default();
         let mut r = crate::Reader::open(&f[..], &caps).unwrap();
         let (marked, several) = (below(4) > 0, below(2) > 0);
         if marked {
             r.mark_texts(mark, several);
+        }
+        if below(4) > 0 {
+            let few = crate::Few {
+                scale: (below(2) > 0).then_some(4),
+                most_scale: 4,
+                parts: &[1.0, 100.0],
+            };
+            r.keep_few(vec![Some(few); r.width()]);
         }
         for (i, rows) in r.groups().to_vec().into_iter().enumerate() {
             let mut budget = crate::Budget::new(caps.max_value_bytes, caps.max_value_total);
@@ -576,7 +584,7 @@ fn ranges_of_rows_decode_to_the_rows_of_the_column() {
                     assert_eq!(got.to_values(), want[w[0]..w[1]], "{name} rows {w:?}");
                     if let crate::ColumnValues::Text(crate::TextValues::Pages { parts, .. }) = &got {
                         let texts = want[w[0]..w[1]].iter().filter_map(|v| match v {
-                            crate::Value::Text(t) => Some(mark(t.as_bytes())),
+                            crate::Value::Text(t) => Some(mark(t.as_bytes(), t.ends_with(' '))),
                             _ => None,
                         });
                         let some: Vec<u8> = texts.collect();
@@ -601,10 +609,11 @@ fn ranges_of_rows_decode_to_the_rows_of_the_column() {
                         paged += 1;
                         apart += usize::from(parts.len() > 1);
                     }
+                    narrow += usize::from(matches!(got, crate::ColumnValues::Few { .. }));
                     if let crate::ColumnValues::Coded { codes, .. } = &got {
                         // in the order the rows first have them
                         let mut most = 0;
-                        assert!(codes.iter().all(|code| {
+                        assert!(codes.to_wide().iter().all(|code| {
                             let next = *code <= most + 1;
                             most = most.max(*code);
                             next
@@ -616,8 +625,8 @@ fn ranges_of_rows_decode_to_the_rows_of_the_column() {
         }
     }
     assert!(
-        coded > 5 && paged > 5 && kept > 1 && apart > 5,
-        "{coded} {paged} {kept} {apart}"
+        coded > 5 && paged > 5 && kept > 1 && apart > 5 && narrow > 5,
+        "{coded} {paged} {kept} {apart} {narrow}"
     );
 }
 
@@ -949,9 +958,9 @@ fn a_column_given_by_its_codes_holds_the_same_rows() {
         assert_eq!(got.to_values(), want.to_values(), "round {round}");
         if let crate::ColumnValues::Coded { entries, codes } = &got {
             let mut most = 0;
-            for code in codes {
-                assert!(*code <= most + 1, "round {round}");
-                most = most.max(*code);
+            for code in codes.to_wide() {
+                assert!(code <= most + 1, "round {round}");
+                most = most.max(code);
             }
             assert!(entries.rows() >= most as usize && entries.nulls() == 0);
             assert!(len * crate::typed::ROWS_PER_ENTRY <= rows);

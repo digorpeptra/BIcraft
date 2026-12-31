@@ -35,11 +35,8 @@ use crate::row_slots::Slots;
 pub(crate) const MAX_WINDOW: usize = 1_000;
 /// Largest offset taken: the storage engine's row limit (`preview::STORAGE_TABLE_ROWS`).
 pub(crate) const MAX_OFFSET: usize = 2_000_000_000;
-/// Most rows of a result kept whole for its windows: the combinations the evaluators compute at once
-/// (`general::MAX_COLUMN_CANDIDATES`). A plain table's window past them is evaluated on its own.
-const WHOLE_ROWS: usize = 5_000_000;
 /// Most rows of a result that needs them written one by one (sparklines, estimates, the groups a
-/// DirectQuery source answers), and the last row read of a table past [`WHOLE_ROWS`].
+/// DirectQuery source answers), and the last row read of a table with values past [`whole_rows`].
 const WRITTEN_ROWS: usize = 1_000_000;
 /// Most whole results kept between window reads, for all the callers of a session.
 pub(crate) const MAX_WHOLES: usize = 16;
@@ -64,13 +61,14 @@ pub(crate) const NOT_OF_A_TABLE: &[&str] = &[
     "row_colors",
 ];
 
-/// [`WHOLE_ROWS`], fewer in some tests.
+/// Most rows of a result kept whole for its windows: the combinations the evaluators compute at once
+/// (fewer in some tests). A plain table's window past them is evaluated on its own.
 pub(crate) fn whole_rows() -> usize {
     #[cfg(test)]
     if let Some(n) = CAPS.with(std::cell::Cell::get).0 {
         return n;
     }
-    WHOLE_ROWS
+    crate::preview::most_rows()
 }
 
 /// [`WRITTEN_ROWS`], fewer in some tests.

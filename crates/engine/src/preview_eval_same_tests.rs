@@ -1059,7 +1059,7 @@ fn numbers_as_rows(ty: &str, values: &[CellValue]) -> Option<Rows> {
                 marks |= bicraft_vertipaq::text_marks(t.as_bytes());
             }
             let held = |row: usize| !matches!(values[row], CellValue::Null);
-            Rows::Texts(TextRows::of_pages(bytes, (ends, marks), (0, 4), values.len(), held).unwrap())
+            Rows::Texts(TextRows::of_pages(bytes.into(), (ends, marks), (0, 4), values.len(), held).unwrap())
         }
         _ => return None,
     })
@@ -3503,6 +3503,7 @@ fn compare_drawn(query: fn(&mut Draw) -> Part) -> usize {
 /// [`compare_drawn`] over models that `change` changes, the first ones from the seeds `kept`: they showed a wrong
 /// answer once.
 fn compare_drawn_over(kept: &[u64], change: fn(&mut Rng, &mut Data), query: fn(&mut Draw) -> Part) -> usize {
+    let _own = super::batch::own_types();
     let cases = var("BICRAFT_FUZZ_CASES", 240);
     let start = var("BICRAFT_FUZZ_SEED", 0x5A3E_0301);
     let most = var("BICRAFT_FUZZ_FAILURES", 3) as usize;
@@ -3550,6 +3551,7 @@ fn compare_drawn_over(kept: &[u64], change: fn(&mut Rng, &mut Data), query: fn(&
 /// The model of `d` written as M, saved as a PBIX and opened again, whole or by ranges.
 #[test]
 fn a_saved_and_reopened_model_answers_as_before() {
+    let _own = super::batch::own_types();
     let cases = var("BICRAFT_FUZZ_CASES", 96);
     let start = var("BICRAFT_FUZZ_SEED", 0x5A3E_7001);
     let dir = TempDir::new("same-answers");
@@ -3838,6 +3840,8 @@ fn list(r: &mut Draw) -> Shown {
 /// as the table's first rows alone.
 #[test]
 fn every_way_to_a_visuals_rows_gives_the_same_windows() {
+    // (a chosen value keeps its own type, as in the evaluator, G656)
+    let _own = super::batch::own_types();
     let cases = var("BICRAFT_FUZZ_CASES", 60);
     let start = var("BICRAFT_FUZZ_SEED", 0x5A3E_9501);
     let mut failures: Vec<String> = Vec::new();
@@ -4240,7 +4244,12 @@ fn parted(a: &Value, b: &Value, size: f64) -> (Value, Value) {
             let at = x.iter().zip(y).take_while(|(a, b)| close(a, b, size)).count();
             let from = |v: &[Value]| v.get(at..).unwrap_or_default().to_vec();
             match (x.get(at), y.get(at)) {
-                (Some(v @ Value::Object(_)), Some(w @ Value::Object(_))) => parted(v, w, size),
+                (Some(v @ Value::Object(_)), Some(w @ Value::Object(_))) => {
+                    // (which of them it is)
+                    let (p, q) = parted(v, w, size);
+                    let named = |p: Value| json!({"at": at, "name": v["name"], "parted": p});
+                    (named(p), named(q))
+                }
                 _ => (
                     json!({"from": at, "is": from(x)}),
                     json!({"from": at, "is": from(y)}),
@@ -6447,6 +6456,8 @@ fn groups_of_rows_and_their_sums_are_read_at_once() {
 
 #[path = "preview_eval_dq_same_tests.rs"]
 mod direct_query;
+#[path = "preview_eval_exported_tests.rs"]
+mod exported;
 #[path = "preview_eval_page_tests.rs"]
 mod page;
 #[path = "preview_eval_sequence_tests.rs"]

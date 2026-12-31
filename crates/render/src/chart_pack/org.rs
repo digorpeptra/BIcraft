@@ -1,6 +1,6 @@
 //! BIcraft Org Chart (docs/formats/chart-pack.md "Organization chart"): a hierarchy from id and
-//! parent id columns drawn as a compact tidy tree, top-down or left to right (or with the leaves in equal slots),
-//! each node a box with its label (and value), collapsible; a tree larger than the visual is moved. The Rust twin of `crates/engine/src/chart_pack/org.ts`.
+//! parent id columns drawn as a compact tidy tree, top-down or left to right, by itself where
+//! more names stand whole (or with the leaves in equal slots), each node a box with its label (and value), collapsible; a tree larger than the visual is moved. The Rust twin of `crates/engine/src/chart_pack/org.ts`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 
 use super::table::{BAR, Scroll, scroll_bar};
 use super::{
-    Out, PAD, cell_label, cell_num, cell_text, circle, est, fit, highlighted, hl_num, line, look_of,
-    opt_bool, opt_color, opt_num, opt_texts, options_of, outlined, rect, respelled_in, rows_of, text,
-    text_in,
+    Out, PAD, cell_label, cell_num, cell_text, circle, est, fit, highlighted, hl_num, line, link_ink,
+    look_of, opt_bool, opt_color, opt_enum, opt_num, opt_texts, options_of, outlined, rect, respelled_in,
+    rows_of, text, text_in, two_lines,
 };
 use crate::hits::ScrollView;
 use crate::inks::Ink;
@@ -30,6 +30,11 @@ const MIN_BOX: (f64, f64) = (32.0, 16.0);
 const BUTTON: f64 = 7.0;
 /// The smallest box of a tree that is moved: it has the room to be read (its value too).
 const ROOMY_BOX: (f64, f64) = (72.0, 30.0);
+/// The widest box, wider for a name that needs it, and the highest, higher for one on two lines.
+const WIDE: (f64, f64) = (160.0, 220.0);
+const HIGH: f64 = 44.0;
+/// Which way the tree grows (`auto`: down, unless more names are whole from left to right).
+const DIRECTIONS: &[&str] = &["auto", "down", "across"];
 /// The pixels one step of a tree's scroll bars moves it.
 pub const STEP: f64 = 8.0;
 /// Longest image URL drawn (about 370 KB of picture).
@@ -315,7 +320,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             String::new()
         };
         let auto_ink = if lk.minimal() {
-            "#FFFFFF".to_string()
+            lk.since(lk.on(&color, &color), "#FFFFFF".to_string())
         } else if modern {
             lk.label.to_string()
         } else {
@@ -339,23 +344,22 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let (label_weight, link) = if lk.minimal() {
         (400, 1.0)
     } else {
-        (lk.value_weight(), 1.5)
+        (lk.value_weight(), if lk.staged() { 3.0 } else { 1.5 })
     };
     let link = opt_num(o, "linkWidth", 0.5, 10.0, link);
-    let link_ink = opt_color(o, "linkColor", lk.axis);
+    let link_ink = opt_color(o, "linkColor", &link_ink(&lk));
     // the Data labels card: the values (show, colour, units, decimals) and the font of names and
     // values
     let tl = text_in(
         input,
         "labels",
-        opt_num(o, "fontSize", 8.0, 24.0, lk.name),
-        lk.text,
+        opt_num(o, "fontSize", 8.0, 24.0, lk.name.min(12.0)),
+        &lk.text,
     );
     let size = tl.set.size;
     let show_values = tl.shown(opt_bool(o, "showValues", true));
     let levels = opt_num(o, "levels", 0.0, 20.0, 0.0).floor() as usize;
     let compact = opt_bool(o, "compact", true);
-    let ltr = opt_bool(o, "leftToRight", false);
     let mut out = Out::default();
     let mut nodes: Vec<Node> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
@@ -514,7 +518,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // the slots and levels of a tree in a room `rw` × `rh`, at least `min` boxes large: a slot's
     // and a level's length, and the tree's width and height. Top-down: the leaves' slots across,
     // the levels down; left to right: the slots down, the levels across
-    let sized = |rw: f64, rh: f64, min: (f64, f64)| {
+    let sized = |ltr: bool, rw: f64, rh: f64, min: (f64, f64)| {
         if ltr {
             let slot = f64::max(rh / units, min.1 / 0.85);
             let lh = f64::max(rw / levels, min.0 / 0.75);
@@ -526,15 +530,76 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     };
     // top-down, a node's button takes the foot of its box
-    let foot = if ltr { 0.0 } else { BUTTON };
-    let mut min = (
-        MIN_BOX.0,
-        f64::max(MIN_BOX.1, size + if ltr { 4.0 } else { foot }),
-    );
+    let foot_of = |ltr: bool| if ltr { 0.0 } else { BUTTON };
+    let min_of = |ltr: bool| {
+        let texts = size + if ltr { 4.0 } else { foot_of(ltr) };
+        (MIN_BOX.0, f64::max(MIN_BOX.1, texts))
+    };
+    // what a box has besides its name: its margins, its strip and its avatar
+    let strip_of = |bw: f64| if modern && bw >= 16.0 { 4.0 } else { 0.0 };
+    let beside = |n: &Node, bw: f64, bh: f64| {
+        let av = avatar_of(0.0, 0.0, bw, bh, strip_of(bw)).filter(|_| n.image);
+        8.0 + av.map_or(0.0, |(ax, _, ar)| ax + ar + 2.0)
+    };
+    let shown = || vis.iter().filter_map(|n| nodes.get(*n));
+    let longest = shown().map(|n| est(&n.label, size) + if n.image { 48.0 } else { 8.0 });
+    let longest = longest.fold(0.0, f64::max);
+    let valued = show_values && shown().any(|n| n.value.is_some());
+    // a box of a tree's slots and levels
+    let box_of = |ltr: bool, slot: f64, lh: f64| {
+        let (across, along) = if ltr {
+            (lh * 0.75, slot * 0.85)
+        } else {
+            (slot * 0.85, lh * 0.6)
+        };
+        let bw = across.min(longest.clamp(WIDE.0, lk.since(WIDE.1, WIDE.0)));
+        let texts = size * if valued { 3.3 } else { 2.2 } + foot_of(ltr) + 4.0;
+        let high = if longest > bw && !lk.earlier {
+            texts.max(HIGH)
+        } else {
+            HIGH
+        };
+        (bw, along.min(high))
+    };
+    // the height a node's name may take, over its value (`valued`) and its button (`foot`)
+    let name_high = |bh: f64, foot: f64, valued: bool| {
+        // (an earlier version had them on one line)
+        lk.since(bh - foot - if valued { size * 1.1 } else { 0.0 }, 0.0)
+    };
+    let valued_in = |n: &Node, bh: f64, foot: f64| {
+        show_values
+            && n.value.is_some()
+            && bh >= 2.0 * size + 6.0
+            && (foot == 0.0 || bh >= 2.15 * size + foot)
+    };
+    // whether the tree is larger than the visual, and how many of its names are not whole
+    let judged = |ltr: bool| {
+        let (slot, lh, tw, th) = sized(ltr, aw, ah, min_of(ltr));
+        let (bw, bh) = box_of(ltr, slot, lh);
+        let cut = |n: &&Node| {
+            let foot = if n.tree.is_empty() { 0.0 } else { foot_of(ltr) };
+            let high = name_high(bh, foot, valued_in(n, bh, foot));
+            bh < size + 2.0 || two_lines(&n.label, size, bw - beside(n, bw, bh), high).join(" ") != n.label
+        };
+        (tw > aw + 0.01 || th > ah + 0.01, shown().filter(cut).count())
+    };
+    let ltr = match opt_enum(o, "treeDirection", DIRECTIONS, "auto") {
+        "across" => true,
+        "down" => false,
+        _ => o.get("leftToRight").and_then(Value::as_bool).unwrap_or_else(|| {
+            let (moves, cut) = judged(false);
+            (moves || cut > 0) && !lk.earlier && {
+                let (m, c) = judged(true);
+                !m && (moves || c < cut)
+            }
+        }),
+    };
+    let foot = foot_of(ltr);
+    let mut min = min_of(ltr);
     // the room left by the scroll bars: one along each side the tree is larger than
     let (mut down, mut sideways) = (false, false);
     let (mut vw, mut vh) = (aw, ah);
-    let (mut slot, mut lh, mut tw, mut th) = sized(aw, ah, min);
+    let (mut slot, mut lh, mut tw, mut th) = sized(ltr, aw, ah, min);
     for _ in 0..4 {
         let (d, s) = (down || th > vh + 0.01, sideways || tw > vw + 0.01);
         if (d, s) == (down, sideways) {
@@ -549,20 +614,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         min = (ROOMY_BOX.0, f64::clamp(texts, ROOMY_BOX.1, 44.0));
         vw = if down { aw - BAR } else { aw };
         vh = if sideways { ah - BAR } else { ah };
-        (slot, lh, tw, th) = sized(vw, vh, min);
+        (slot, lh, tw, th) = sized(ltr, vw, vh, min);
     }
     // a front end that cannot move the tree, or a room smaller than a box: the whole tree
     if opt_bool(o, "whole", false) || vw < min.0 || vh < min.1 {
         (down, sideways) = (false, false);
         (vw, vh) = (aw, ah);
-        (slot, lh, _, _) = sized(aw, ah, (0.0, 0.0));
+        (slot, lh, _, _) = sized(ltr, aw, ah, (0.0, 0.0));
     }
     let moves = down || sideways;
-    let (bw, bh) = if ltr {
-        ((lh * 0.75).min(160.0), (slot * 0.85).min(44.0))
-    } else {
-        ((slot * 0.85).min(160.0), (lh * 0.6).min(44.0))
-    };
+    let (bw, bh) = box_of(ltr, slot, lh);
     if bw < 2.0 || bh < 2.0 {
         return out;
     }
@@ -643,6 +704,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         branch.insert(n, cur);
     }
+    // under Bold the root or the branch named is the one in colour
+    let heads = vis.iter().filter_map(|n| nodes.get(*n));
+    let heads = heads.filter(|n| n.depth <= 1).map(|n| n.label.as_str());
+    let hued = lk.clone().led_by(heads);
     // connectors: the parent's stem, the bar over its children, each child's stem (left to
     // right: from the parent's right edge, the bar left of the children)
     for &n in &vis {
@@ -708,12 +773,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             continue;
         }
         let pc = match branch.get(&n) {
-            Some(b) if by_branch => paint(lk.color((b + 1).max(0) as usize)),
+            Some(b) if by_branch => paint(hued.color((b + 1).max(0) as usize)),
             _ => paint(color0.clone()),
         };
         // a node with an image: a round avatar at the box's left (its picture is drawn over it), the
         // texts centred in the rest of the box
-        let strip = if modern && bw >= 16.0 { 4.0 } else { 0.0 };
+        let strip = strip_of(bw);
         let av = if node.image && whole {
             avatar_of(x - bw / 2.0, y, bw, bh, strip)
         } else {
@@ -728,7 +793,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let hit_at = out.hits.len() - 1;
         if lk.minimal() && !lk.rounded && !lk.shadow {
             // high contrast: an outline, which its texts read on
-            let node = rect(l, t, seen_w, seen_h, &pc.color, 1.0);
+            let node = rect(l, t, seen_w, seen_h, &pc.color, 1.0).marked(crate::identity::Mark::Plate);
             out.prims.push(outlined(node, o, &lk).inked(Ink::Empty));
         } else {
             let mut card = lk.card(l, t, seen_w, seen_h, &pc.fill, &pc.edge);
@@ -787,51 +852,28 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 y + bh / 2.0 - over.max(0.0).min((bh / 2.0 - up).max(0.0))
             };
             let value = match node.value {
-                Some(v)
-                    if show_values && bh >= 2.0 * size + 6.0 && (foot == 0.0 || bh >= 2.15 * size + foot) =>
-                {
+                Some(v) if valued_in(node, bh, foot) => {
                     let s = super::own_text(input, 3, node.row, v)
                         .unwrap_or_else(|| local_num(&fmt_auto(v), lang));
                     unit_text(&tl, v, most, lang, s)
                 }
                 _ => String::new(),
             };
-            let label = fit(&node.label, size, tw);
-            if !value.is_empty() {
-                if !label.is_empty() {
-                    out.prims.push(styled(
-                        text_w(
-                            tx0,
-                            mid(size * 1.05, size * 1.1) - size * 0.55,
-                            label,
-                            size,
-                            &pc.ink,
-                            "middle",
-                            0.0,
-                            label_weight,
-                        ),
-                        &tl.set,
-                    ));
-                }
-                let vt = fit(&value, size - 1.0, tw);
-                if !vt.is_empty() {
-                    out.prims.push(dressed(
-                        text(
-                            tx0,
-                            mid(size * 1.05, size * 1.1) + size * 0.6,
-                            vt,
-                            size - 1.0,
-                            &pc.value_ink,
-                            "middle",
-                        ),
-                        &tl,
-                    ));
-                }
-            } else if !label.is_empty() {
+            let names = two_lines(&node.label, size, tw, name_high(bh, foot, !value.is_empty()));
+            // the rows' middles, in heights of the text, and how far they reach over and under theirs
+            let two = names.len() > 1;
+            let (rows, vy, up, down) = match (two, value.is_empty()) {
+                (false, true) => ([0.0, 0.0], 0.0, 0.5, 0.5),
+                (false, false) => ([-0.55, 0.0], 0.6, 1.05, 1.1),
+                (true, true) => ([-0.55, 0.55], 0.0, 1.05, 1.05),
+                (true, false) => ([-1.1, 0.0], 1.1, 1.6, 1.6),
+            };
+            let middle = mid(size * up, size * down);
+            for (label, by) in names.into_iter().zip(rows) {
                 out.prims.push(styled(
                     text_w(
                         tx0,
-                        mid(size * 0.5, size * 0.5),
+                        middle + size * by,
                         label,
                         size,
                         &pc.ink,
@@ -840,6 +882,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                         label_weight,
                     ),
                     &tl.set,
+                ));
+            }
+            let vt = fit(&value, size - 1.0, tw);
+            if !vt.is_empty() {
+                out.prims.push(dressed(
+                    text(tx0, middle + size * vy, vt, size - 1.0, &pc.value_ink, "middle"),
+                    &tl,
                 ));
             }
         }
@@ -911,7 +960,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         if rw <= vw && rh <= vh {
             out.hit(-1, json!({"reset": true}));
             out.prims.push(
-                lk.card(x1 - rw, y0, rw, rh, &lk.surface, lk.axis)
+                lk.card(x1 - rw, y0, rw, rh, &lk.surface, &lk.axis)
                     .inked(Ink::Empty),
             );
             out.prims.push(text(
@@ -919,7 +968,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 y0 + rh / 2.0,
                 label,
                 lk.name,
-                lk.label,
+                &lk.label,
                 "middle",
             ));
         }

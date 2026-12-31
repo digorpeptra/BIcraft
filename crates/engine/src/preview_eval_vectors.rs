@@ -650,13 +650,17 @@ impl Typed {
                 };
                 match long {
                     Some(at) => at,
-                    None => self.arith(op, a, b, told(op, of))?,
+                    None => self.arith(op, a, b, (told(op, of), decimal(of)))?,
                 }
             }
             Op::Cmp(cmp, a, b) => self.compare(Rel::of(cmp)?, reg(a)?, reg(b)?)?,
             Op::Case(v, c) => {
                 let (v, c) = (reg(v)?, reg(c)?);
                 let (tv, tc) = (self.ty(v)?, self.ty(c)?);
+                // (a condition is the truth it is compared with)
+                if matches!(self.ops.get(v), Some((Do::Flag(true), _))) && tc.kd == Kd::Bool && !tc.st {
+                    return Some(c);
+                }
                 // (a blank is a case of its own)
                 if tc.st || tv.kd == Kd::Null {
                     return None;
@@ -707,6 +711,18 @@ impl Typed {
                 };
                 self.push(of, Ty { st, ..ty })
             }
+            Op::As(amount, a) => {
+                let a = reg(a)?;
+                let ty = self.ty(a)?;
+                match (ty.kd, amount) {
+                    (Kd::Null, _) | (Kd::Cur, true) | (Kd::Num, false) => a,
+                    (Kd::Num, true) if ty.whole && ty.most * currency::SCALE < HELD => {
+                        self.push(Do::Units(a), Ty::cur(ty.most * currency::SCALE, ty.st))
+                    }
+                    (Kd::Cur, false) => self.double(a)?,
+                    _ => return None,
+                }
+            }
             Op::Coalesce(a, b) => {
                 let (a, b, ty) = self.alike(reg(a)?, reg(b)?)?;
                 if ty.kd == Kd::Bool {
@@ -716,7 +732,7 @@ impl Typed {
             }
             Op::Divide(a, b, alt) => {
                 let (a, b, alt) = (reg(a)?, reg(b)?, reg(alt)?);
-                let quotient = self.arith(Ar::Div, a, b, None)?;
+                let quotient = self.arith(Ar::Div, a, b, (None, false))?;
                 let (quotient, alt, ty) = self.alike(quotient, alt)?;
                 if ty.kd == Kd::Bool {
                     return None;
@@ -912,8 +928,15 @@ impl Typed {
         Some(self.push(of, ty))
     }
 
-    /// `a op b`, `of` the types of the sides by their expressions where they matter.
-    fn arith(&mut self, op: Ar, a: usize, b: usize, of: Option<super::Sides>) -> Option<usize> {
+    /// `a op b`, `of` the types of the sides by their expressions where they matter; `real`: one of them is of decimal
+    /// numbers, so that two numbers make one however large, whole or not.
+    fn arith(
+        &mut self,
+        op: Ar,
+        a: usize,
+        b: usize,
+        (of, real): (Option<super::Sides>, bool),
+    ) -> Option<usize> {
         let (ta, tb) = (self.ty(a)?, self.ty(b)?);
         let st = ta.st || tb.st;
         let whole = ta.whole && tb.whole;
@@ -938,10 +961,12 @@ impl Typed {
                 if doubles || of.is_some_and(|(l, r)| l == Some(Kind::Real) || r == Some(Kind::Real)) {
                     let (a, b) = (self.double(a)?, self.double(b)?);
                     let most = self.ty(a)?.most + self.ty(b)?.most;
-                    let look = most.is_nan() || most >= whole::FROM as f64;
+                    let past = most.is_nan() || most >= whole::FROM as f64;
+                    let look = past && !(real && doubles);
                     if look && whole {
                         return None;
                     }
+                    let whole = whole && !past;
                     let of = if add { Do::Add } else { Do::Sub };
                     return Some(self.push(of(a, b, look), Ty::num(whole && doubles, most, st)));
                 }
@@ -965,10 +990,12 @@ impl Typed {
                 (Kd::Num, Kd::Num) | (Kd::Cur, Kd::Cur) => {
                     let (a, b) = (self.double(a)?, self.double(b)?);
                     let most = self.ty(a)?.most * self.ty(b)?.most;
-                    let look = most.is_nan() || most >= whole::FROM as f64;
+                    let past = most.is_nan() || most >= whole::FROM as f64;
+                    let look = past && !(real && doubles);
                     if look && whole {
                         return None;
                     }
+                    let whole = whole && !past;
                     self.push(Do::Mul(a, b, look), Ty::num(whole && doubles, most, st))
                 }
                 (Kd::Cur, Kd::Num) | (Kd::Num, Kd::Cur) => {
@@ -1033,6 +1060,11 @@ fn told(op: Ar, of: super::Sides) -> Option<super::Sides> {
     let date = is(Kind::Date);
     let alone = decimal.0 || decimal.1 || date.0 || date.1 || currency.0 != currency.1;
     (alone && matches!(op, Ar::Add | Ar::Sub)).then_some(of)
+}
+
+/// Whether one of the sides is of decimal numbers by its expression.
+fn decimal(of: super::Sides) -> bool {
+    of.0 == Some(Kind::Real) || of.1 == Some(Kind::Real)
 }
 
 /// How the ids the column `d` is stored as say its values, when `f` holds them: each is `a + b` times its
